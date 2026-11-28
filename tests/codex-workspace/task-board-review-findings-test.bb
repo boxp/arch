@@ -66,7 +66,13 @@
                         ["{\"access_token\": \"tok123SYNTH\", \"x\": 1}" "tok123SYNTH"]
                         ["config password=\"abc\\\"esc1SYNTH\" set" "esc1SYNTH"]
                         ["config secret='abc\\'esc2SYNTH' set" "esc2SYNTH"]
-                        ["escaped {\\\"token\\\":\\\"a\\\\\\\"esc3SYNTH\\\"} printed" "esc3SYNTH"]]]
+                        ["escaped {\\\"token\\\":\\\"a\\\\\\\"esc3SYNTH\\\"} printed" "esc3SYNTH"]
+                        ["json {\"Authorization\":\"Bearer auth1SYNTH\"} sent" "auth1SYNTH"]
+                        ["escaped {\\\"Authorization\\\": \\\"Bearer auth2SYNTH\\\"} sent" "auth2SYNTH"]
+                        ["header Authorization: Basic auth3SYNTH sent" "auth3SYNTH"]
+                        ["yaml authorization = \"Token auth4SYNTH\" set" "auth4SYNTH"]
+                        ["curl -H 'Proxy-Authorization: Bearer auth5SYNTH' x" "auth5SYNTH"]
+                        ["single {'authorization': 'Bearer auth6SYNTH'}" "auth6SYNTH"]]]
     (let [e (first (review-findings-entries "BOXP-1" "r1"
                                             (blocking-gate :blocking-items [{:severity "P1" :location "src/a.bb:1" :description desc}]) {}))]
       (is (not (str/includes? (:note e) value)) desc)

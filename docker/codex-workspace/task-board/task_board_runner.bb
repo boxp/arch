@@ -5336,7 +5336,10 @@
   (let [value (-> (or reason "reason unavailable")
                   str
                   (str/replace #"[\r\n\t]+" " ")
-                  (str/replace #"(?i)(authorization:\s*(?:bearer\s+)?)[^\s]+" "$1[REDACTED]")
+                  ;; Authorization header in any shape: the name may be prefixed (HTTP_, Proxy-) and
+                  ;; closed by a quote (JSON, escaped JSON), separated by ':' or '='; a quoted value is
+                  ;; redacted through its closing quote, an unquoted one with its auth scheme.
+                  (str/replace #"(?i)(\b[A-Z0-9_-]*authorization(?:\\?[\"'])?\s*[=:]\s*)(?:\\?\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|(?:(?:bearer|basic|token|digest|negotiate|ntlm|hoba|mutual|vapid|scram-sha-\d+|aws4-hmac-sha256)\s+)?[^\s,;]+)" "$1[REDACTED]")
                   ;; The key may be closed by a quote (JSON, escaped JSON) and the value may be
                   ;; quoted with spaces inside: redact through the closing quote; a backslash escapes
                   ;; the next character, so an escaped quote does not end the value.
