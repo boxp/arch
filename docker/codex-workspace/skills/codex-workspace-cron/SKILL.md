@@ -61,6 +61,15 @@ bb ~/.codex/skills/codex-workspace-cron/scripts/codex_cron_jobs.bb update daily-
   --model claude-4.6-sonnet-medium
 ```
 
+Use the Antigravity CLI (`agy`, the Owner's subscription login; API-key / ADC / gateway / pay-as-you-go
+environment is stripped and AI credits are not used after the quota runs out):
+
+```bash
+bb ~/.codex/skills/codex-workspace-cron/scripts/codex_cron_jobs.bb update daily-report \
+  --runner agy \
+  --model gemini-4-hydrogen-medium
+```
+
 Update metadata or prompt:
 
 ```bash
