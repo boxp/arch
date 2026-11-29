@@ -35,14 +35,26 @@ it('PC・横画面は 5 体、スマホ縦は 3 体まで、残りは +N（D5）
   expect(dollsView(status(six.slice(0, 5)), false, 'pc')).toMatchObject({ more: 0 })
 })
 it('絵は家の中の決まった場所だけを指し、形の違う鍵は無地にする（D3）', () => {
-  // D7・D8: 机で作業する版 2。版 1 は配備の切り替わり中のために残す。
-  expect(dollImage('opus', 2)).toBe('./kohako/dolls/opus-v2.webp')
-  expect(dollImage('opus', 1)).toBe('./kohako/dolls/opus-v1.webp')
-  expect(dollImage('plain', 2)).toBe('./kohako/dolls/plain-v2.webp')
-  expect(dollImage('../x', 2)).toBe('./kohako/dolls/plain-v2.webp')
-  expect(dollImage('newfamily', 2)).toBe('./kohako/dolls/plain-v2.webp')
-  expect(dollImage('opus', 3)).toBe('./kohako/dolls/plain-v2.webp')
-  expect(dollImage('opus', 0)).toBe('./kohako/dolls/plain-v2.webp')
+  // D7・D8: 机で作業する版 2。版 1 は配備の切り替わり中のために残す。?h= は絵の中身の sha256 先頭 8 桁（BOXP-793 TD-01）。
+  const plain = './kohako/dolls/plain-v2.webp?h=0e5478a5'
+  expect(dollImage('opus', 2)).toBe('./kohako/dolls/opus-v2.webp?h=4bc2d29b')
+  expect(dollImage('opus', 1)).toBe('./kohako/dolls/opus-v1.webp?h=3b456974')
+  expect(dollImage('plain', 2)).toBe(plain)
+  expect(dollImage('../x', 2)).toBe(plain)
+  expect(dollImage('newfamily', 2)).toBe(plain)
+  expect(dollImage('opus', 3)).toBe(plain)
+  expect(dollImage('opus', 0)).toBe(plain)
+})
+it('絵の URL の ?h= は置いてある絵の中身の sha256 先頭 8 桁と一致する（D8, BOXP-793 TD-01）', async () => {
+  // 同じ名前のまま絵を差し替えても、URL が変わるので保存済みの旧い絵が出ない。差し替えて表を直し忘れるとここで落ちる。
+  const { readFileSync } = await import('node:fs')
+  const { createHash } = await import('node:crypto')
+  for (const key of ['fable', 'opus', 'sonnet', 'terra', 'sol', 'luna', 'astra', 'neon', 'plain'])
+    for (const v of [1, 2]) {
+      const file = new URL(`../../public/kohako/dolls/${key}-v${v}.webp`, import.meta.url)
+      const h = createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 8)
+      expect(dollImage(key, v)).toBe(`./kohako/dolls/${key}-v${v}.webp?h=${h}`)
+    }
 })
 it('何分前の記録か（T4）', () => {
   const now = Date.parse('2026-11-28T11:00:00Z')
