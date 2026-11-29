@@ -8507,6 +8507,52 @@ test_handoff_resume_block_write_failure() {
   done
 }
 
+# BOXP-826 (codex review of arch#15920): a resume transition that wrote the card
+# but failed before the ticket keeps its record with the planned revision, so
+# the next tick finishes the same transition instead of reading the new card
+# revision as an external update and dropping the record.
+test_handoff_resume_partial_write() {
+  local tmp vault state bin id
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}/assignment-runs"
+  make_fake_codex "${bin}"
+  for id in BOXP-878 BOXP-879; do
+    write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::in-progress assignee::codex-sol"
+    write_ticket "${vault}" "${id}" in-progress codex-sol
+    [[ "${id}" == BOXP-879 ]] && handoff_approve "${vault}" "${id}" codex-sol
+    printf '{:run-id "20260101T000000Z" :agent "codex" :start-rev nil}\n' >"${state}/assignment-runs/${id}.edn"
+    rm -f "${tmp}/starts"
+    PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_TASK_BOARD_TEST_FAIL_RESUME_TICKET_WRITE=true \
+      run_tick "${vault}" "${state}" env >"${tmp}/tick1-${id}" 2>&1
+    [[ ! -e "${tmp}/starts" ]] || fail "${id}: started after a partial resume transition"
+    [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail "${id}: record removed after a partial resume transition"
+    assert_file_contains "${vault}/Tickets/${id}.md" '^status: in-progress$'
+    PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2-${id}" 2>&1
+    [[ ! -e "${tmp}/starts" ]] || fail "${id}: started in the tick that finished the resume transition"
+    [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail "${id}: resume record not cleared"
+    assert_ticket_card_rev_match "${vault}" "${id}"
+    if [[ "${id}" == BOXP-878 ]]; then
+      assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+      assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+      assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::blocked assignee::boxp"
+      [[ "$(grep -c "transition-id=${id}/20260101T000000Z/resume;" "${vault}/Tickets/${id}.md")" == 1 ]] ||
+        fail "${id}: expected exactly one resume Blocked note"
+      [[ "$(find "${state}/outbox/pending" -name "${id}-*-blocked.edn" 2>/dev/null | wc -l)" == 1 ]] ||
+        fail "${id}: expected exactly one Owner event for the resume block"
+    else
+      assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+      assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*assignee::codex-sol"
+      [[ "$(grep -c '再開時確認: 引き継ぎ: codex → codex-sol' "${vault}/Tickets/${id}.md")" == 1 ]] ||
+        fail "${id}: expected exactly one resume handoff note"
+      PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+      [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail "${id}: expected one start after the resume handoff"
+    fi
+  done
+}
+
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.
 mapfile -t cases <"${ROOT_DIR}/tests/codex-workspace/task-board-runner-cases.txt"

@@ -6279,18 +6279,21 @@
 (defn assignment-run-path [ticket-id]
   (fs/path (root) "assignment-runs" (str ticket-id ".edn")))
 
+(defn save-assignment-run! [ticket-id record]
+  (let [path (assignment-run-path ticket-id)
+        tmp (fs/path (fs/parent path) (str "." ticket-id "-" (random-uuid) ".tmp"))]
+    (fs/create-dirs (fs/parent path))
+    (spit (str tmp) (str (pr-str record) "\n"))
+    (fs/move tmp path {:replace-existing true :atomic-move true})))
+
 (defn write-assignment-run!
   "Returns true once the start record is durable. A run must not start without
   it: an interruption would leave nothing for the resume check (fail-closed,
   codex review of arch#15920)."
   [ticket-id run-id agent start-rev]
   (try
-    (let [path (assignment-run-path ticket-id)
-          tmp (fs/path (fs/parent path) (str "." ticket-id "-" (random-uuid) ".tmp"))]
-      (fs/create-dirs (fs/parent path))
-      (spit (str tmp) (str (pr-str {:run-id run-id :agent agent :start-rev start-rev}) "\n"))
-      (fs/move tmp path {:replace-existing true :atomic-move true})
-      true)
+    (save-assignment-run! ticket-id {:run-id run-id :agent agent :start-rev start-rev})
+    true
     (catch Exception e
       (log! (str "not starting " ticket-id ": could not save the run assignment: " (.getMessage e)))
       false)))
@@ -6312,6 +6315,22 @@
        (catch Exception e
          (log! (str "WARN: could not clear the run assignment of " ticket-id ": " (.getMessage e))))))
 
+(defn apply-resume-transition!
+  "Write a resume transition whose target was saved into the record first
+  (:apply). The card and the ticket get the planned revision, so a repeat after
+  a write that stopped halfway (card written, ticket not) finishes the same
+  transition instead of reading the new card revision as an external update
+  (codex review of arch#15920). The record is removed last."
+  [ticket-id record {:keys [rev status assignee note-marker note]}]
+  (move-card! ticket-id status assignee rev)
+  ;; Deterministic black-box failure hook; unset in deployment.
+  (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_RESUME_TICKET_WRITE"))
+    (throw (ex-info "forced resume ticket write failure" {})))
+  (update-frontmatter! ticket-id {:status status :assignee assignee :board_rev rev})
+  (when note (append-note-once! ticket-id note-marker note))
+  (when (= (:run-id record) (:run-id (read-assignment-run ticket-id)))
+    (fs/delete-if-exists (assignment-run-path ticket-id))))
+
 (defn resume-assignment-check!
   "Called right after a new lock was taken. When an earlier run of this ticket
   ended without its lifecycle commit, judge the assignee change since its start
@@ -6319,24 +6338,37 @@
   or stopped here, so this tick does not start a run."
   [ticket-id lock]
   (try
-  (when-let [{:keys [run-id agent start-rev unreadable?]} (read-assignment-run ticket-id)]
-    (if unreadable?
+  (when-let [{:keys [run-id agent start-rev unreadable?] :as record} (read-assignment-run ticket-id)]
+    (cond
+      unreadable?
       (do (log! (str "not starting " ticket-id ": the start assignment record of an earlier run cannot be read; the record is kept"))
           true)
-    (when (not= run-id (:run-id lock))
+
+      (= run-id (:run-id lock)) nil
+
+      ;; A transition decided by an earlier check but not fully written:
+      ;; finish it as planned without judging again.
+      (:apply record)
+      (do (apply-resume-transition! ticket-id record (:apply record))
+          (log! (str "not starting " ticket-id ": finished the resume transition planned after run " run-id))
+          true)
+
+      :else
       (let [t (end-assignment-transition ticket-id agent (superseded-revision ticket-id start-rev)
                                          {:handoffs [] :continue-ready? false})
             kind (:kind t)
             from-status (or (:card-status t) "in-progress")
-            ;; Removed only after the transition below is durable: a crash
-            ;; before that repeats this check on the next lock (codex review).
-            ;; A repeat after the writes sees the new revision as :superseded
-            ;; and does nothing.
-            done! #(fs/delete-if-exists (assignment-run-path ticket-id))]
+            ;; The planned target is saved into the record before the card
+            ;; and ticket are written; a failure before that keeps the card
+            ;; as it was, a failure after it is finished by the :apply branch
+            ;; on the next lock (codex review of arch#15920).
+            plan! (fn [target]
+                    (let [record (assoc record :apply target)]
+                      (save-assignment-run! ticket-id record)
+                      (apply-resume-transition! ticket-id record target)))]
         (cond
           (#{:invalid :unapproved} kind)
-          (let [rev (new-rev)
-                category (str "assignment-" (name kind))
+          (let [category (str "assignment-" (name kind))
                 marker (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
                             "; transition-id=" ticket-id "/" run-id "/resume;")]
             ;; The Owner-facing reason and the notification are written
@@ -6352,26 +6384,24 @@
                                     "; reason=中断した run の再開時確認: " (sanitize-blocker-reason (assignment-block-note t))
                                     (blocker-contract category)))
             (record-task-board-event-strict! ticket-id run-id from-status "blocked" "blocked")
-            (move-card! ticket-id "blocked" "boxp" rev)
-            (update-frontmatter! ticket-id {:status "blocked" :assignee "boxp" :board_rev rev})
-            (done!)
+            (plan! {:rev (new-rev) :status "blocked" :assignee "boxp"})
             (log! (str "not starting " ticket-id ": " category " found when resuming after run " run-id))
             true)
 
           (= :handoff kind)
-          (let [rev (new-rev)]
-            (move-card! ticket-id from-status (:to t) rev)
-            (update-frontmatter! ticket-id {:status from-status :assignee (:to t) :board_rev rev})
-            (append-note! ticket-id (str "中断した run " run-id " の再開時確認: 引き継ぎ: " agent " → " (:to t)
-                                         "（根拠 " (:basis t) "、票の担当の直接変更）。lane はそのまま、新しい rev " rev " を票とカードへ書いた。"))
-            (done!)
+          (let [rev (new-rev)
+                marker (str "中断した run " run-id " の再開時確認: 引き継ぎ: ")]
+            (plan! {:rev rev :status from-status :assignee (:to t)
+                    :note-marker marker
+                    :note (str marker agent " → " (:to t)
+                               "（根拠 " (:basis t) "、票の担当の直接変更）。lane はそのまま、新しい rev " rev " を票とカードへ書いた。")})
             true)
 
           (= :unchecked kind)
           (do (log! (str "not starting " ticket-id ": the assignment after run " run-id " could not be checked; the record is kept"))
               true)
 
-          :else (do (done!) false))))))
+          :else (do (fs/delete-if-exists (assignment-run-path ticket-id)) false)))))
   (catch Exception e
     ;; The record is kept, so the next tick repeats the check; starting the
     ;; run here would let an unchecked assignee run (codex review).
