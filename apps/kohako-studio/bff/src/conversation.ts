@@ -902,6 +902,12 @@ export function createConversation({
       // 停止は runId が分かっている時だけ依頼できる。
       const releaseUpstream = async (result: { status: string; error?: string }) => {
         if (result.status !== 'unknown' && result.error !== 'internal_error') return
+        // BOXP-811: 古い発言を手動再確認した結果は、その発言の session が今の session の時だけ切り替える。
+        // 既に別の session へ移っていれば、先の run が今の session で並行することはなく、新しい会話の文脈を捨てない。
+        if (deliverable && entry.sessionId !== `${prefix}-${sessionStartedAt.toString(36)}`) {
+          if (entry.runId) await hermes.stop(entry.runId)
+          return
+        }
         sessionStartedAt = Math.max(now(), sessionStartedAt + 1)
         save()
         console.warn('kohako_web_conv session_rotated upstream_unconfirmed')
@@ -974,6 +980,9 @@ export function createConversation({
             },
             undefined,
             route,
+            // 作成の待ち・照会の連続不通の待ちも期限で打ち切る（hermes.run が戻ってからの確認だけだと、
+            // 実行が長引いた後の不通で Hermes 側の 3 分待ちが期限を越え、家の画面の照会期限を超える）。
+            deadline,
           )
           const kind = outage(result)
           if (kind === 'unconfirmed') {

@@ -19,6 +19,8 @@ export const CREATE_RUN_TIMEOUT_MS = 240_000
 // （2026-11-12 09:09 実測: 画像 run 開始直後に約 15 秒無応答）。1 回の失敗で結果不明とすると、
 // BFF 自身が run を止めて session を切り替え、返答を捨ててしまう。連続失敗がこの時間を超えるまでは再確認する。
 export const POLL_OUTAGE_MS = 180_000
+// BOXP-811: 照合の期限（until）がある時でも、run 受付直後の一時停止程度の無応答は待つ（期限ちょうどの瞬断で受付不明にしない）。
+export const OUTAGE_FLOOR_MS = 20_000
 export type HermesInput =
   | string
   | { role: 'user'; content: ({ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } })[] }[]
@@ -32,6 +34,8 @@ export type RunOptions = {
   polls?: number
   onApproval?: (runId: string, approval: Approval | null) => void
   onRun?: (runId: string) => void
+  /** BOXP-811: 照合の期限（epoch ms）。作成の待ち・照会の連続不通の待ちをこの時刻で打ち切る（実行中の run 自体は打ち切らない）。 */
+  until?: number
 }
 export type SessionInfo = { id: string; userId: string; endedAt: unknown; lastActive: number; messageCount: number }
 export type SessionMessage = { role: string; content: string; toolCalls: boolean; at: number }
@@ -179,7 +183,9 @@ export function createHermes({
           }),
         },
         65536,
-        createTimeoutMs,
+        options.until === undefined
+          ? createTimeoutMs
+          : Math.min(createTimeoutMs, Math.max(OUTAGE_FLOOR_MS, options.until - now())),
       )
       if (post.code) return { status: 'failed', error: post.code }
       const id = post.data?.run_id
@@ -192,7 +198,10 @@ export function createHermes({
     }
   }
   /** 既に受理済みの run を追跡し直す（BFF 再起動後に通知返信の会話を再開する用。新しい run は作らない）。 */
-  async function poll(id: string, options: Pick<RunOptions, 'pollMs' | 'polls' | 'onApproval'>): Promise<Result> {
+  async function poll(
+    id: string,
+    options: Pick<RunOptions, 'pollMs' | 'polls' | 'onApproval' | 'until'>,
+  ): Promise<Result> {
     try {
       let waiting = false,
         pollErrors = 0,
@@ -207,7 +216,11 @@ export function createHermes({
             return { status: 'unknown', error: 'hermes_schema' }
           // timeout・切断・5xx は一時的な無応答として、連続 POLL_OUTAGE_MS までは同じ run を再確認する（停止・再作成しない）。
           outageSince ??= now()
-          if (now() - outageSince >= POLL_OUTAGE_MS) return { status: 'unknown', error: 'hermes_unreachable' }
+          const limit =
+            options.until === undefined
+              ? POLL_OUTAGE_MS
+              : Math.min(POLL_OUTAGE_MS, Math.max(OUTAGE_FLOOR_MS, options.until - outageSince))
+          if (now() - outageSince >= limit) return { status: 'unknown', error: 'hermes_unreachable' }
           await sleep(options.pollMs ?? 2000)
           continue
         }
@@ -504,6 +517,7 @@ export function createHermes({
       onRun?: RunOptions['onRun'],
       stableKey?: string,
       route?: RunOptions['route'],
+      until?: number,
     ): Promise<Result> {
       // stableKey は session を跨いで同じ返信を一度だけ受理させるための鍵（通知返信の再送用）。
       return execute({
@@ -515,6 +529,7 @@ export function createHermes({
         onApproval,
         onRun,
         ...(route ? { route } : {}),
+        ...(until === undefined ? {} : { until }),
       })
     },
     execute,

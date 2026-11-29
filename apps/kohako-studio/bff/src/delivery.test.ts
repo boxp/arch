@@ -453,3 +453,44 @@ it('仕様5: 照会の不通（Hermes 側で 3 分待つ）があっても、自
   expect(conv.get('req-00033')).toMatchObject({ status: 'unknown', error: 'delivery_unconfirmed' })
   expect(runsCreated(h)).toBe(1)
 })
+
+it('仕様5: 実行が長引いた後に照会が不通になっても、Hermes 側の 3 分待ちを待たずに照合の期限で打ち切る', async () => {
+  const h = fakeHermes()
+  h.s.autoComplete = false
+  const conv = make(h, { baseMs: 5, maxMs: 10, windowMs: 480_000 }, () => Date.now() + h.s.clock)
+  conv.submit(text('req-00034'), 'inst')
+  await until(() => conv.get('req-00034')?.runId === 'run1')
+  // 9 分間は普通に実行中（照会は届く）
+  h.s.clock += 540_000
+  await new Promise((r) => setTimeout(r, 10))
+  h.s.up = false
+  await new Promise((r) => setTimeout(r, 10))
+  // 不通になってから 3 分よりずっと短い時間で、期限切れとして受付不明で終える
+  h.s.clock += 60_000
+  await until(() => conv.get('req-00034')?.status !== 'pending')
+  expect(conv.get('req-00034')).toMatchObject({ status: 'unknown', error: 'delivery_unconfirmed' })
+  expect(runsCreated(h)).toBe(1)
+})
+
+it('仕様7: 古い発言の手動再確認が再び受付不明になっても、その間に別 session で終わった新しい会話の session は切り替えない', async () => {
+  const h = fakeHermes()
+  h.s.loseAck = 1
+  h.s.thenStatus = 503
+  const conv = make(h, { baseMs: 5, maxMs: 10, windowMs: 60 })
+  conv.submit(text('req-00035', '古い話'), 'inst')
+  await until(() => conv.get('req-00035')?.status !== 'pending')
+  expect(conv.get('req-00035')).toMatchObject({ status: 'unknown', error: 'delivery_unconfirmed' })
+  h.s.postStatus = null
+  const fresh = conv.submit(text('req-00036', '新しい話'), 'inst')
+  if ('error' in fresh) throw Error()
+  await until(() => conv.get('req-00036')?.status === 'done')
+  expect(fresh.sessionId).not.toBe(conv.get('req-00035')?.sessionId)
+  h.s.postStatus = 503
+  expect(conv.retry('req-00035')).toBe('ok')
+  await until(() => conv.get('req-00035')?.status !== 'pending')
+  expect(conv.get('req-00035')).toMatchObject({ status: 'unknown', error: 'delivery_unconfirmed' })
+  h.s.postStatus = null
+  const next = conv.submit(text('req-00037', '続きの話'), 'inst')
+  if ('error' in next) throw Error()
+  expect(next.sessionId).toBe(fresh.sessionId)
+})
