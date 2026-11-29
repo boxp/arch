@@ -53,7 +53,10 @@ it('絵のファイル名の 8 桁は置いてある絵の中身の sha256 先�
     for (const v of [1, 2]) {
       const url = dollImage(key, v)
       expect(url).toMatch(new RegExp(`^\\./kohako/dolls/${key}-v${v}\\.[0-9a-f]{8}\\.webp$`))
-      const h = createHash('sha256').update(readFileSync(new URL(`../../public${url.slice(1)}`, import.meta.url))).digest('hex').slice(0, 8)
+      const h = createHash('sha256')
+        .update(readFileSync(new URL(`../../public${url.slice(1)}`, import.meta.url)))
+        .digest('hex')
+        .slice(0, 8)
       expect(url).toBe(`./kohako/dolls/${key}-v${v}.${h}.webp`)
     }
 })
