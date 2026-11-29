@@ -63,6 +63,7 @@ import {
   type Status,
 } from './status'
 import { validateViews, mapsUrl, osmUrl, htmlSrcdoc, sanitizeHtml, type View } from './views'
+import { canRedeliver, deliveryEndText, deliveryLabel, parseDelivery } from './delivery'
 import { clipHold, isPetting, petEyesWanted, petFollow, petShown, zeroPet } from './petfollow'
 import { makeVisemes, visemeAt, boundaryTime, spokenSeconds, type VisemeSequence } from '../live2d/viseme'
 import {
@@ -383,6 +384,13 @@ let authExpired = false,
   intentionalReload = false,
   typedSinceLoad = false
 const reconnect = el<HTMLButtonElement>('reconnect')
+// BOXP-811: 照合できずに終わった発言を、同じ発言（同じ key・同じ本文）のまま BFF に照合し直してもらうボタン。
+const redeliver = el<HTMLButtonElement>('redeliver')
+let redeliverId = ''
+const offerRedeliver = (id: string) => {
+  redeliverId = id
+  redeliver.hidden = !id
+}
 const rawReauth = tab.get(REAUTH_KEY)
 let reauth = parseReauth(rawReauth, Date.now())
 if (rawReauth && !reauth) tab.set(REAUTH_KEY, null)
@@ -1581,6 +1589,13 @@ async function poll(id: string, deadline = Date.now() + 11 * 60_000) {
       show('approval')
     } else if (next.state === 'thinking') {
       if (state !== 'thinking') show('thinking')
+      // BOXP-811: Hermes に届けられず待っている間は、再接続待ち・受付確認中を出す（発言は BFF が持ち続けている）。
+      const delivery = parseDelivery(result.data)
+      if (delivery && !result.data.visit) {
+        const activity = el('activity')
+        activity.hidden = false
+        activity.textContent = deliveryLabel(delivery)
+      }
     } else {
       busy = false
       requestId = ''
@@ -1600,7 +1615,8 @@ async function poll(id: string, deadline = Date.now() + 11 * 60_000) {
         )
       else if (next.state === 'failed') {
         seen.markEnd(id)
-        setError('処理の結果を確認できませんでした。')
+        setError(deliveryEndText(result.data) ?? '処理の結果を確認できませんでした。')
+        if (canRedeliver(result.data)) offerRedeliver(id)
         show('failed')
       } else if (next.state === 'stopped') {
         seen.markEnd(id)
@@ -1784,6 +1800,7 @@ function deliver(text: string, views: View[] = [], id = '', quiet = false) {
   closeViewer(false)
   voiceTrouble = false
   error.textContent = ''
+  offerRedeliver('')
   trouble.hidden = true
   lastReply = text
   lastActivity = Date.now()
@@ -2586,6 +2603,7 @@ async function sendText(
   if (actingEnabled) interruptActing()
   voiceTrouble = false
   error.textContent = ''
+  offerRedeliver('')
   busy = true
   accepted = false
   started = Date.now()
@@ -2782,6 +2800,37 @@ setInterval(() => {
       : '期限が切れました。'
   }
 }, 1000)
+redeliver.addEventListener('click', async () => {
+  const id = redeliverId
+  if (!id || busy) return
+  offerRedeliver('')
+  try {
+    const result = await call(`requests/${id}/retry`, { method: 'POST' })
+    if (result.status !== 202) {
+      setError(
+        result.status === 409
+          ? 'この発言はもう照合し直せません（時間が経ったか、BFF が再起動して本文が残っていません）。'
+          : problem(result.status, result.data),
+      )
+      show('failed')
+      return
+    }
+  } catch {
+    setError('再確認を頼めませんでした。もう一度お試しください。')
+    offerRedeliver(id)
+    show('failed')
+    return
+  }
+  error.textContent = ''
+  busy = true
+  accepted = true
+  requestId = id
+  started = Date.now()
+  setInflight({ requestId: id, expiresAt: Date.now() + 11 * 60_000, accepted: true })
+  addHistory('お知らせ', '同じ発言として照合し直しています（二重には実行しません）。', Date.now(), id)
+  show('thinking')
+  void poll(id)
+})
 stop.addEventListener('click', async () => {
   if (!requestId || !accepted) return
   if (actingEnabled) interruptActing()
@@ -4040,6 +4089,7 @@ function followRequest(id: string, text: string): boolean {
   if (actingEnabled) interruptActing()
   voiceTrouble = false
   error.textContent = ''
+  offerRedeliver('')
   busy = true
   accepted = true
   started = Date.now()
