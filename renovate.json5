@@ -19,6 +19,18 @@
   constraints: {
     ghActionsLock: "v0.2.0",
   },
+  // BOXP-813: tfaction (GitHub App boxp-tfaction) が Renovate PR に aqua-checksums.json /
+  // lock などの生成 commit を積む。Renovate は自分以外の作者の commit を見ると
+  // 「Edited/Blocked」として以後の rebase・版の更新を止めるため、base が進むと PR が
+  // 取り残されていた (arch#15848 等)。この App の commit だけを無視して追従を続ける。
+  // 生成 commit は rebase で捨てられ、新しい head で tfaction が作り直して検証する。
+  // 人の commit (この email 以外) は従来どおり Edited/Blocked として上書きしない。
+  // App の commit を無視すると Renovate 自身の automerge (branch status が green なら
+  // merge) も BranchModified で止まらなくなる。plan 差分などで automerge しない PR は
+  // wc-enable-auto-merge.yaml が check を失敗にして green にしない。
+  gitIgnoredAuthors: [
+    '162872338+boxp-tfaction[bot]@users.noreply.github.com',
+  ],
   prHourlyLimit: 10,
   prConcurrentLimit: 10,
   branchConcurrentLimit: 20,
