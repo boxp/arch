@@ -926,7 +926,8 @@ export function createConversation({
           timer.unref?.()
           entry.wake = done
         })
-      const deliver = async (route: RunOptions['route']): Promise<RunResult> => {
+      // again: 手動再試行の照合。前の照合で送った可能性があるので、最初の再送の 409 も受付済みの別内容とみなす。
+      const deliver = async (route: RunOptions['route'], again = false): Promise<RunResult> => {
         recoverable = false
         let since: number | undefined,
           attempts = 0,
@@ -967,7 +968,7 @@ export function createConversation({
           if (!kind) {
             entry.delivery = undefined
             // 同じ本文の照合で 409 は起きないはず。受付済みの別内容とみなし、確認できないまま終える（再確認も受けない）。
-            if (attempts > 0 && result.status === 'failed' && result.error === '409')
+            if ((attempts > 0 || again) && result.status === 'failed' && result.error === '409')
               return { status: 'unknown', error: 'delivery_conflict' }
             return result
           }
@@ -1015,7 +1016,7 @@ export function createConversation({
           })
           save()
           void (async () => {
-            const result = await deliver(route)
+            const result = await deliver(route, true)
             await releaseUpstream(result)
             await applyResult(result)
             offerRedelivery(route)

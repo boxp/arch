@@ -294,6 +294,25 @@ it('仕様8: 照合の再送が 409 なら unknown/delivery_conflict で終え�
   expect(conv.retry('req-00015')).toBe('not_retryable')
 })
 
+it('仕様8: 期限切れ後の手動再確認でも、最初の再送が 409 なら unknown/delivery_conflict で終え、次の発言は別 session', async () => {
+  const h = fakeHermes()
+  h.s.loseAck = 1
+  h.s.thenStatus = 503
+  const conv = make(h, { baseMs: 5, maxMs: 10, windowMs: 60 })
+  conv.submit(text('req-00025'), 'inst')
+  await until(() => conv.get('req-00025')?.status !== 'pending')
+  expect(conv.get('req-00025')).toMatchObject({ status: 'unknown', error: 'delivery_unconfirmed' })
+  h.s.postStatus = 409
+  expect(conv.retry('req-00025')).toBe('ok')
+  await until(() => conv.get('req-00025')?.status !== 'pending')
+  expect(conv.get('req-00025')).toMatchObject({ status: 'unknown', error: 'delivery_conflict' })
+  expect(conv.retry('req-00025')).toBe('not_retryable')
+  h.s.postStatus = null
+  const next = conv.submit(text('req-00026', '次の話'), 'inst')
+  if ('error' in next) throw Error()
+  expect(next.sessionId).not.toBe(conv.get('req-00025')?.sessionId)
+})
+
 it('対象外: 眼鏡（G2）の発言は今までどおり、届かなければその場で failed/hermes_unavailable', async () => {
   const h = fakeHermes()
   h.s.up = false
