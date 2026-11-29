@@ -49,6 +49,19 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "k8s_tunnel" {
         }
       },
       {
+        # BOXP-815 (drive_broker.tf): drive-broker admin page (port 8081). cloudflared
+        # requires this application's Access JWT.
+        hostname = local.drive_broker_hostname
+        service  = "http://drive-broker-admin.drive-broker.svc.cluster.local:8081"
+        origin_request = {
+          access = {
+            required  = true
+            team_name = local.zero_trust_team_name
+            aud_tag   = [cloudflare_zero_trust_access_application.drive_broker.aud]
+          }
+        }
+      },
+      {
         service = "http_status:404"
       },
     ]
