@@ -86,6 +86,8 @@ export function createGeocoder({
     const key = `${requested}:${municipal}:${within?.join(',') ?? ''}:${q}`,
       cached = cache.get(key)
     if (cached && Date.now() - cached.at < 86400_000) return cached.value
+    // BOXP-751: 期限を過ぎてからは共有キューに並ばない。
+    if (Date.now() >= deadline) return null
     let resolve!: (v: Geo | null) => void
     const result = new Promise<Geo | null>((r) => {
       resolve = r
@@ -210,7 +212,13 @@ export function createGeocoder({
         resolve(value)
       })
       .catch(() => resolve(null))
-    return result
+    // BOXP-751 優先順位 1: 共有キューで他の会話の検索の後ろに並んでいても、呼び出し側は自分の期限で待つのをやめる
+    //（位置なし＝印なし）。キューに残った検索は順番が来た時に期限切れとして送らずに捨てられる。
+    let expire: ReturnType<typeof setTimeout> | undefined
+    const expired = new Promise<null>((r) => {
+      expire = setTimeout(() => r(null), Math.max(0, deadline - Date.now()))
+    })
+    return Promise.race([result, expired]).finally(() => clearTimeout(expire))
   }
   // 住所が与えられた時は住所由来の位置を正とし、名称検索の結果はその範囲内にある時だけ採用する（同名の別店舗を避ける）。
   // 各検索は timeoutMs で打ち切られ（失敗は未検出として次の段へ進む）、キューを塞がない。

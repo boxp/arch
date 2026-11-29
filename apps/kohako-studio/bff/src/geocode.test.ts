@@ -420,3 +420,30 @@ it('sends no search after the deadline and leaves the places without position', 
   expect(fetcher).not.toHaveBeenCalled()
   expect(result.places.every((p) => !p.geo)).toBe(true)
 })
+it('returns at its own deadline even when searches of a later conversation are queued ahead of its next stage', async () => {
+  // 仕様「検索の期限」優先順位 1（BOXP-751）: 期限は共有キューの順番を待つ時間も含めて呼び出しから数える。
+  // 先に呼ばれた地図の 2 段目以降の検索が、後から呼ばれた別の会話（期限が後）の検索の後ろに並んでも、
+  // 先の geocode() は自分の期限（＋僅かな遅れ）以内に返る。
+  const fetcher = vi.fn(async () => {
+    await new Promise((r) => setTimeout(r, 195))
+    return response([])
+  })
+  const geocode = createGeocoder({ fetcher, intervalMs: 10, timeoutMs: 200, deadlineMs: 600 })
+  const started = Date.now()
+  const first = geocode([
+    {
+      kind: 'map',
+      title: '先',
+      destination: { name: 'Cafe Renoir 芝大門店', address: '東京都港区芝大門2-3-1 常泉ビル2F' },
+    },
+  ]).then(() => Date.now() - started)
+  await new Promise((r) => setTimeout(r, 300))
+  const later = (k: string): View => ({
+    kind: 'map',
+    title: k,
+    places: [1, 2, 3, 4, 5].map((i) => ({ name: `後の店${k}${i}` })),
+  })
+  const rest = geocode([later('C'), later('D')])
+  expect(await first).toBeLessThan(600 + 100)
+  await rest
+})

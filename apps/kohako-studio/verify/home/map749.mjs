@@ -43,7 +43,7 @@ for (const [name, viewport, mobile] of [['pc', { width: 1280, height: 800 }, fal
       check(JSON.stringify(info.pins.map((p) => p.label)) === JSON.stringify(c.pins), `${tag}: pins ${JSON.stringify(info.pins.map((p) => p.label))}`)
       check(info.pins.every((p, i) => p.badge === String(i + 1) && p.visible === 'visible'), `${tag}: pin numbers`)
       check(info.areas.length === c.areas, `${tag}: areas ${info.areas.length}`)
-      if (c.nomap) check(!info.map && info.text.includes('地図上の位置を特定できませんでした'), `${tag}: no map`)
+      if (c.nomap) check(!info.map && info.text.includes('地図上の位置を確認できませんでした'), `${tag}: no map`)
       else {
         check(!!info.map && info.tiles.length > 0 && info.tiles.every((t) => t.ok), `${tag}: tiles ${info.tiles.filter((t) => t.ok).length}/${info.tiles.length}`)
         check(info.tiles.every((t) => t.ref === 'strict-origin'), `${tag}: referrer`)
