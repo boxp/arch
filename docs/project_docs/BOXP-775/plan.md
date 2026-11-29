@@ -18,5 +18,6 @@ PR gate の codex review が P0/P1 を返しても、票の Notes には「inspe
 ## 検証
 - `tests/codex-workspace/task-board-review-findings-test.bb`（合成データ）: 内容・伏字・P0 非記載、停止状態ごとの id、取得不能の明示、
   重複なし・再処理、書き込み失敗→保留→再送、8 並行で 1 行、lifecycle 内の順序・lock 喪失・異常終了。
+  CI では runner ケース `test_review_findings_direct_suite` から実行する（merge token が workflow を更新できないため workflow は変えない）。
 - Lean モデルは作らない: 単一関数の冪等追記で、順序の組み合わせは直接テストで列挙する（実並行性は単一プロセスのスレッドのみ）。
 - 配備後、実 run の票で記録を確認する。
