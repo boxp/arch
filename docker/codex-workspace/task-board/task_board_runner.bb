@@ -6136,6 +6136,31 @@
 ;; an approval in Conditions. Otherwise nobody is started (Blocked / boxp), and
 ;; the start assignee is never written back.
 
+;; The helpers a worker of this container calls (its prompt names them). Each
+;; must refuse an assignee change of the run ticket in every command that
+;; changes the assignee (update and request-codex): the marker counts the
+;; definition and its two uses. A missing or unreadable helper is unguarded
+;; (fail-closed); CODEX_TASK_BOARD_WORKER_HELPERS (colon-separated) overrides
+;; the paths.
+(def worker-helper-guard-marker "refuse-own-handoff!")
+
+(defn worker-helper-paths []
+  (let [v (System/getenv "CODEX_TASK_BOARD_WORKER_HELPERS")]
+    (if (str/blank? v)
+      (let [home (System/getProperty "user.home")]
+        [(str home "/.claude/skills/obsidian-task-board/bin/task-board.bb")
+         (str home "/.codex/skills/obsidian-task-board/bin/task-board.bb")])
+      (remove str/blank? (str/split v #":")))))
+
+(defn worker-helpers-guarded? []
+  (try
+    (every? (fn [p] (and (fs/exists? p)
+                         (>= (count (re-seq (re-pattern (java.util.regex.Pattern/quote worker-helper-guard-marker)) (slurp (str p)))) 3)))
+            (worker-helper-paths))
+    (catch Exception e
+      (log! (str "worker helper guard check failed: " (.getMessage e)))
+      false)))
+
 (defn valid-end-assignee? [assignee]
   (or (supported-assignee? assignee) (= "boxp" assignee)))
 
@@ -6180,7 +6205,7 @@
   assignee written with that revision, nil when the card and ticket revisions
   differ), :handoffs H values, :continue-ready? (continue whose gate passed),
   :basis target -> CD id. Returns {:kind :to :basis}."
-  [{:keys [start end external? rev-assignee handoffs continue-ready? basis]}]
+  [{:keys [start end external? rev-assignee handoffs continue-ready? basis unguarded?]}]
   (let [end (when-not (str/blank? end) end)]
     (if external?
       (let [b (or end rev-assignee start)
@@ -6188,6 +6213,11 @@
         (cond
           (not= b c) {:kind :unapproved :to b}
           (not (valid-end-assignee? b)) {:kind :invalid :to b}
+          ;; A worker helper without the own-ticket refusal can write a new
+          ;; revision itself, so a revision alone does not show the Owner
+          ;; made the change: only an Owner-named target starts (boxp starts
+          ;; nobody, so it needs no basis).
+          (and unguarded? (not= b start) (supported-assignee? b) (not (get basis b))) {:kind :unapproved :to b :unguarded? true}
           :else {:kind :superseded}))
       (if (and end (not= end start))
         (cond
@@ -6205,6 +6235,8 @@
                 (not (get basis h)) {:kind :handoff-refused :to h :reason "Owner の引き継ぎ先の明示（【承認】引き継ぎ先: 担当名）が無い"}
                 (not continue-ready?) {:kind :handoff-refused :to h :reason "結果が gate 通過済みの continue ではない"}
                 :else {:kind :handoff :to h :basis (get basis h)}))))))))
+
+(declare read-assignment-run)
 
 (defn end-assignment-transition
   "`assignment-transition` on the ticket and card as they are now (called
@@ -6227,17 +6259,22 @@
                               (attr-value (:line card) "assignee"))
               :handoffs (vec handoffs)
               :continue-ready? (boolean continue-ready?)
-              :basis (handoff-basis text)})]
+              :basis (handoff-basis text)
+              :unguarded? (not (and (true? (:helper-guarded? (read-assignment-run ticket-id)))
+                                    (worker-helpers-guarded?)))})]
       (assoc t :revision revision :from start-assignee :card-status (:status card) :end (:assignee fm)))
     (catch Exception e
       (log! (str "assignment transition check failed for " ticket-id ": " (.getMessage e)))
       {:kind :unchecked :revision revision})))
 
-(defn assignment-block-note [{:keys [kind from to reason]}]
+(defn assignment-block-note [{:keys [kind from to reason unguarded?]}]
   ;; `to` can come from the final message: never copy it unless it is a name.
   (let [safe #(if (and (string? %) (re-matches #"[A-Za-z0-9._@,-]{1,64}" %)) % "<不正な値>")
-        from (safe from) to (safe to)]
+        from (safe from) to (safe to)
+        kind (if (and (= :unapproved kind) unguarded?) :unapproved-unguarded kind)]
   (case kind
+    :unapproved-unguarded (str "run 中に担当変更 " from " → " to " を検出。worker の helper に自票の担当変更の拒否が無い（未配備）ため、新しい rev が付いていても Owner の更新と区別できない。"
+                               "Owner の引き継ぎ先の明示（Conditions の【承認】「引き継ぎ先: " to "」）が無いので " from " にも " to " にも渡さない。Owner が担当を確認して再割当てする。")
     :invalid (str "無効な担当 " to "（直前 " from "）。旧担当にも戻さず、誰も起動しない。Owner が有効な担当を割り当てるまで Blocked。")
     :unapproved (str "run 中に rev を伴わない担当変更 " from " → " to " を検出。Owner の引き継ぎ先の明示（Conditions の【承認】「引き継ぎ先: " to "」）が無い、"
                      "または Owner の更新の後の変更のため、" from " にも " to " にも渡さない。担当を変えるなら Owner 経路の helper で再割当てする。")
@@ -6296,7 +6333,8 @@
   codex review of arch#15920)."
   [ticket-id run-id agent start-rev]
   (try
-    (save-assignment-run! ticket-id {:run-id run-id :agent agent :start-rev start-rev})
+    (save-assignment-run! ticket-id {:run-id run-id :agent agent :start-rev start-rev
+                                     :helper-guarded? (worker-helpers-guarded?)})
     true
     (catch Exception e
       (log! (str "not starting " ticket-id ": could not save the run assignment: " (.getMessage e)))

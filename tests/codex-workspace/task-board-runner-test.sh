@@ -16,6 +16,9 @@ export TASK_BOARD_DELEGATION_HELPER="${ROOT_DIR}/docker/codex-workspace/task-boa
 # BOXP-604: the existing delegation cases describe the required contract; the
 # optional mode (the default since BOXP-611) has its own case and sets it explicitly.
 export CODEX_TASK_BOARD_DELEGATION_MODE=required
+# BOXP-826: the worker helpers the runner checks for the own-ticket refusal.
+# The shipped Hermes helper is guarded; one case points this at an unguarded one.
+export CODEX_TASK_BOARD_WORKER_HELPERS="${HELPER}"
 
 root_guard_test() {
   local t bin before after cmd mode
@@ -8624,6 +8627,46 @@ test_handoff_resume_event_module_unavailable() {
 # path), the start assignee is not written back to the ticket. The Blocked
 # transition is planned into the start record and finished, now or on the next
 # tick, so neither the old nor the new assignee starts.
+# codex review of arch#15920: the worker helper (dotfiles) is not yet guarded,
+# so the worker itself can write a new revision with another assignee. That
+# revision alone is not taken as the Owner: only an Owner-named target starts.
+test_handoff_unguarded_worker_helper() {
+  local tmp vault state bin id=BOXP-886 unguarded
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  unguarded="${tmp}/unguarded-task-board.bb"
+  # A helper without the refusal: renamed, and called as it would run without it.
+  sed "s/refuse-own-handoff!/legacy-helper-noop!/g" "${HELPER}" >"${unguarded}"
+  handoff_setup "${vault}" "${id}"
+  # The worker calls the unguarded helper on its own ticket: a new rev with codex-sol.
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_WORKER_HELPERS="${unguarded}" \
+    CODEX_FAKE_HOOK="env -u CODEX_TASK_BOARD_TICKET bb '${unguarded}' update ${id} --vault '${vault}' --assignee codex-sol --note self >/dev/null" \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-unapproved'
+  assert_file_contains "${vault}/Tickets/${id}.md" '自票の担当変更の拒否が無い'
+  assert_file_not_contains "${vault}/Tickets/${id}.md" 'newer assignment \(board_rev'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_WORKER_HELPERS="${unguarded}" CODEX_FAKE_START_LOG="${tmp}/starts" \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 0 ]] || fail 'a self-written revision started the new assignee'
+  # The same kind of update naming an Owner-approved target is accepted: superseded.
+  id=BOXP-887
+  handoff_setup "${vault}" "${id}"
+  handoff_approve "${vault}" "${id}" codex-sol
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_WORKER_HELPERS="${unguarded}" \
+    CODEX_FAKE_HOOK="env -u CODEX_TASK_BOARD_TICKET bb '${HELPER}' update ${id} --vault '${vault}' --lane Ready --assignee codex-sol --note 'owner reassign' >/dev/null" \
+    CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'newer assignment \(board_rev'
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::ready.*assignee::codex-sol"
+}
+
 test_handoff_end_block_write_failure() {
   local tmp vault state bin id hook
   tmp="$(mktemp -d)"

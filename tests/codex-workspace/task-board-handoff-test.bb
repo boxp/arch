@@ -35,6 +35,41 @@
     (is (= {:kind :unapproved :to "claude-opus"} (decide {:external? true :end "claude-opus" :rev-assignee "claude-fable"
                                                          :basis {"claude-opus" "CD-01"}})))))
 
+(deftest row-1-unguarded-worker-helper
+  ;; codex review of arch#15920: a worker helper without the own-ticket refusal
+  ;; writes a new revision itself, so the revision does not show the Owner.
+  (testing "1-u: external rev with an unguarded helper, B != A without a basis: unapproved"
+    (is (= {:kind :unapproved :to "codex-sol"} (decide {:external? true :end "codex-sol" :rev-assignee "codex-sol" :unguarded? true})))
+    (is (= {:kind :unapproved :to "codex-sol"} (decide {:external? true :end "codex-sol" :rev-assignee "codex-sol" :unguarded? true
+                                                         :basis {"claude-opus" "CD-01"}}))))
+  (testing "an Owner-named target or an unchanged assignee is still superseded"
+    (is (= {:kind :superseded} (decide {:external? true :end "codex-sol" :rev-assignee "codex-sol" :unguarded? true
+                                        :basis {"codex-sol" "CD-01"}})))
+    (is (= {:kind :superseded} (decide {:external? true :end "claude-fable" :rev-assignee "claude-fable" :unguarded? true})))
+    (is (= {:kind :superseded} (decide {:external? true :end "boxp" :rev-assignee "boxp" :unguarded? true})) "boxp starts nobody"))
+  (testing "the invalid and B != C rows are unchanged"
+    (is (= {:kind :invalid :to "claude-opsu"} (decide {:external? true :end "claude-opsu" :rev-assignee "claude-opsu" :unguarded? true})))))
+
+(deftest worker-helper-guard
+  (let [dir (str (fs/create-temp-dir))
+        guarded (str dir "/g.bb") partial (str dir "/p.bb") none (str dir "/n.bb")]
+    (spit guarded "(defn refuse-own-handoff! [])\n(refuse-own-handoff! a)\n(refuse-own-handoff! b)\n")
+    (spit partial "(defn refuse-own-handoff! [])\n(refuse-own-handoff! a)\n")
+    (spit none "(defn cmd-update [])\n")
+    (with-redefs [worker-helper-paths (constantly [guarded])]
+      (is (true? (worker-helpers-guarded?))))
+    (testing "update only, request-codex not guarded"
+      (with-redefs [worker-helper-paths (constantly [guarded partial])]
+        (is (false? (worker-helpers-guarded?)))))
+    (testing "no refusal, or a missing helper: unguarded (fail-closed)"
+      (with-redefs [worker-helper-paths (constantly [none])]
+        (is (false? (worker-helpers-guarded?))))
+      (with-redefs [worker-helper-paths (constantly [(str dir "/missing.bb")])]
+        (is (false? (worker-helpers-guarded?)))))
+    (testing "the helpers this repository ships are guarded"
+      (with-redefs [worker-helper-paths (constantly ["docker/hermes-agent/skills/obsidian-task-board/bin/task-board.bb"])]
+        (is (true? (worker-helpers-guarded?)))))))
+
 (deftest rows-2-4-revisionless-change
   (testing "2: B != A, B invalid"
     (is (= {:kind :invalid :to "claude-opsu"} (decide {:end "claude-opsu"})))
