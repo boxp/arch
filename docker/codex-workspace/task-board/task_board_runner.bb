@@ -1218,12 +1218,21 @@
     (catch Exception e
       (log! (str "WARN: could not save the assignee observation for " ticket-id ": " (.getMessage e))))))
 
+(declare lock-path with-ticket-lock-guard)
+
 (defn project-ticket-assignee!
   "Write the ticket's assignee onto the card's assignee:: in one board write,
   only when the card line is still the observed one and the ticket assignee
-  and board_rev are still the observed ones. Lock order: board mutex, vault
-  lock. Nothing else on the card or the ticket changes."
+  and board_rev are still the observed ones. Lock order: ticket guard,
+  board mutex, vault lock. Nothing else on the card or the ticket changes."
   [ticket-id observed-line cur]
+  ;; BOXP-826 (codex review of arch#15920): the run lock is re-checked here,
+  ;; inside the ticket guard that `acquire-lock!` creates the lock under, so a
+  ;; run that starts between the observation and this write never has its
+  ;; card assignee replaced. The ticket guard is the outermost lock.
+  (with-ticket-lock-guard
+   ticket-id
+   (fn []
   (locking board-mutex
     (with-vault-writer-lock
      (fn []
@@ -1232,7 +1241,10 @@
              cards (filter #(= ticket-id (:ticket-id %)) (parse-board-cards lines))
              card (when (= 1 (count cards)) (first cards))
              fm (ticket-frontmatter ticket-id)]
-         (if (and card
+         (cond
+           (fs/exists? (lock-path ticket-id))
+           (log! (str "assignee projection for " ticket-id " skipped: a run holds the ticket lock"))
+           (and card
                   (= observed-line (:line card))
                   (= cur (assignee-observation card fm)))
            (let [new-line (replace-or-add-attr (:line card) "assignee" (:ticket cur))]
@@ -1240,9 +1252,8 @@
              (write-assignee-observation! ticket-id (assoc cur :card (:ticket cur)))
              (log! (str "projected the ticket assignee of " ticket-id " onto its card: "
                         (:card cur) " -> " (:ticket cur) " (rev unchanged)")))
-           (log! (str "assignee projection for " ticket-id " skipped: the card or ticket changed since the observation"))))))))
-
-(declare lock-path)
+           :else
+           (log! (str "assignee projection for " ticket-id " skipped: the card or ticket changed since the observation"))))))))))
 
 (defn observe-assignee!
   "Record the observation of a consistent (not held) card / ticket pair and
@@ -6989,9 +7000,21 @@
                                " interrupted by planned workspace shutdown; lock kept for the next owner")))
 
                   :else
-                  (if-let [revision (when-not @docs-applied? (superseded-revision ticket-id start-rev))]
+                  (let [revision (when-not @docs-applied? (superseded-revision ticket-id start-rev))
+                        ;; BOXP-826 (codex review of arch#15920): a newer revision
+                        ;; does not end the run as superseded on its own; the
+                        ;; assignee is compared with the one written with that
+                        ;; revision first, as on the normal end.
+                        transition (when revision
+                                     (end-assignment-transition ticket-id assignee revision
+                                                                {:handoffs [] :continue-ready? false}))
+                        assignment-block (when (#{:invalid :unapproved} (:kind transition)) transition)]
+                  (if (and revision (not assignment-block))
                     (record-superseded! ticket-id (:run-id lock) action assignee effective-lane nil nil nil revision)
                     (do
+                    (when assignment-block
+                      (log! (str "run " (:run-id lock) " for " ticket-id " failed (" (sanitize-blocker-reason (.getMessage e))
+                                 ") after an unapproved assignee change; blocking it as " (name (:kind assignment-block)))))
                     (when @docs-applied?
                       ;; The target notes were written but the transition did
                       ;; not complete: restore them from this run's backup
@@ -7012,10 +7035,12 @@
                     (when (and @findings-gate (not @findings-recorded?))
                       (try (record-review-findings! ticket-id (:run-id lock) @findings-gate)
                            (catch Throwable re (log! (str "review findings recording failed: " (sanitize-blocker-reason (.getMessage re)))))))
-                    (if (block-ticket! ticket-id (:run-id lock) action nil nil nil e nil)
+                    (if (block-ticket! ticket-id (:run-id lock) action nil nil
+                                       (when assignment-block {:assignment-block assignment-block})
+                                       (when-not assignment-block e) nil)
                       (do (record-task-board-event! ticket-id (:run-id lock) status "blocked" nil)
                           (record-ai-ops-finish! ticket-id (:run-id lock) assignee action (ai-ops-run-lane status) "blocked" "blocked" {}))
-                      (restore-card-state! ticket-id status assignee)))))))
+                      (restore-card-state! ticket-id status assignee))))))))
                 true)
               (finally
                 ;; R10: leave the commit's critical section before waiting for the

@@ -201,5 +201,28 @@
         (is @observed)
         (is (str/includes? (card-of env "BOXP-10") "assignee::fable"))))))
 
+(deftest run-started-after-the-observation-is-not-projected
+  ;; BOXP-826 (codex review of arch#15920): the lock check at the observation
+  ;; is not enough; a run that takes the lock between the observation and the
+  ;; board write keeps the card assignee written with its revision.
+  (with-env
+    (fn [env]
+      (write-ticket! env "BOXP-11" "ready" "claude-fable" "r1")
+      (write-board! env [(card-line "BOXP-11" "ready" "claude-fable" "r1")])
+      (sync-ticket-statuses!)
+      (write-ticket! env "BOXP-11" "ready" "claude-opus" "r1")
+      (let [observed (atom nil)]
+        (with-redefs [project-ticket-assignee!
+                      (let [orig project-ticket-assignee!]
+                        (fn [& args]
+                          (let [lock (fs/path (:root env) "locks" "BOXP-11.edn")]
+                            (fs/create-dirs (fs/parent lock))
+                            (spit (str lock) "{:ticket \"BOXP-11\" :run-id \"r\"}"))
+                          (reset! observed true)
+                          (apply orig args)))]
+          (sync-ticket-statuses!))
+        (is @observed "the projection was reserved before the run took the lock")
+        (is (str/includes? (card-of env "BOXP-11") "assignee::claude-fable"))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

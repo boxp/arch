@@ -40,3 +40,9 @@ Owner は選択 1（本人が引き継ぎ先を明示した場合に限り、担
 - localllm の文書更新を適用した run でも担当の判定をする。超過と引き継ぎはせず、開始時と違う担当なら Blocked・boxp（`docs-applied-transition`）。回帰: `localllm-docs-test.sh` の `test_assignee_changed_during_a_docs_run_blocks`。
 - 再開時確認の記録は遷移を書き終えてから消す。失敗したらその tick は着手しない。回帰: `task-board-handoff-test.bb` の `resume-record-survives-a-failed-transition`。
 - どちらのテストも修正前の runner では失敗し、修正後は通る。
+
+## codex review 指摘への対応（2回目、P1 2件）
+
+- 票→カードの投影は、書き込みの直前にも ticket guard の中で run lock を確かめる（`project-ticket-assignee!`）。観測の後に run が始まったらカードの担当を書き換えない。回帰: `task-board-assignee-projection-test.bb` の `run-started-after-the-observation-is-not-projected`。
+- 例外の経路でも、外部 rev 変化があるときは超過で終える前に担当を判定し、rev と共に書かれた担当と違えば Blocked・boxp にする。回帰: runner-test `test_handoff_change_after_owner_update_blocks` に BOXP-868（Owner 更新 → 担当の書き換え → runner 例外）を追加。
+- どちらのテストも修正前の runner では失敗し、修正後は通る（証跡 `/home/boxp/verification-artifacts/BOXP-826/review-fix2-20261129/`）。

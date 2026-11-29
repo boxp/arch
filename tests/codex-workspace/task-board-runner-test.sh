@@ -8331,6 +8331,21 @@ test_handoff_change_after_owner_update_blocks() {
   assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
   assert_file_contains "${vault}/Tickets/${id}.md" 'newer assignment \(board_rev'
   assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::ready.*assignee::codex-sol"
+  # The same order with a runner exception after the agent exited (codex review
+  # of arch#15920): the exception path compares the assignee as well and does
+  # not end the run as superseded with the unapproved assignee.
+  id=BOXP-868
+  handoff_setup "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TEST_FORCE_RUNNER_EXCEPTION=true \
+    CODEX_FAKE_HOOK="env -u CODEX_TASK_BOARD_TICKET bb '${HELPER}' update ${id} --vault '${vault}' --lane Ready --note 'owner lane change' >/dev/null; sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'" \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-unapproved'
+  assert_file_not_contains "${vault}/Tickets/${id}.md" 'newer assignment \(board_rev'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick4" 2>&1
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 0 ]] || fail 'an unapproved assignee started after a runner exception'
 }
 
 # Spec: 再開時の確認. A run that ended without its lifecycle commit left its start record.
