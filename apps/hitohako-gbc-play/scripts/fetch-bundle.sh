@@ -4,7 +4,8 @@
 # ログは公開されるので、出すのは配布物のコミットと ROM の sha256 と大きさだけ。中身や commit message は出さない。
 # GITHUB_OUTPUT に ready (true/false)、rev、rom_sha256、action_rom_sha256（アクションのページが無ければ none）、
 # next_rom_sha256（候補のページ /action-next/ が無ければ none）、trial_rom_sha256（原画の小試験のページ /action-trial/ が無ければ none）、
-# gpt_rom_sha256（ChatGPT の原画からの候補のページ /action-gpt/ が無ければ none）を書く。
+# gpt_rom_sha256（ChatGPT の原画からの候補のページ /action-gpt/ が無ければ none）、
+# turret_rom_sha256（ドリーム砲台の動きの試作のページ /turret/ が無ければ none）を書く。
 set -euo pipefail
 
 out=${1:?usage: fetch-bundle.sh OUT_DIR}
@@ -104,6 +105,15 @@ action-gpt/play.js
 action-gpt/rom/hitohako_action.gbc
 action-gpt/version.json
 '
+# ドリーム砲台の動きの試作を本人が試すページ（/turret/、BOXP-804）。本編とは別の ROM（rom/dream_turret.gbc）で、ページの形は /action/ と同じ 5 つ。
+# 本編の ROM（rom/・action*/）は上書きしない。無ければ今までどおり。1 つでもあれば 5 つ全部がそろっていることを求める。
+turret_files='
+turret/NOTICE.txt
+turret/index.html
+turret/play.js
+turret/rom/dream_turret.gbc
+turret/version.json
+'
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -126,7 +136,7 @@ if [ ! -f "$out/index.html" ]; then
   exit 0
 fi
 
-unexpected=$(cd "$out" && find . -type f -o -type l | sed 's|^\./||' | LC_ALL=C sort | grep -vxF -f <(printf '%s%s%s%s%s' "$allowed" "$action_files" "$next_files" "$trial_files" "$gpt_files" | sed '/^$/d') || true)
+unexpected=$(cd "$out" && find . -type f -o -type l | sed 's|^\./||' | LC_ALL=C sort | grep -vxF -f <(printf '%s%s%s%s%s%s' "$allowed" "$action_files" "$next_files" "$trial_files" "$gpt_files" "$turret_files" | sed '/^$/d') || true)
 if [ -n "$unexpected" ]; then
   echo "the bundle has $(wc -l <<<"$unexpected") file(s) outside the allowlist; refusing to deploy" >&2
   exit 1
@@ -171,8 +181,8 @@ got=$(sha256sum "$out/rom/hitohako_gbc.gbc" | cut -d' ' -f1)
 }
 # アクションのページ（action/ と、候補の action-next/、原画の小試験の action-trial/）: 5 つのうち 1 つでもあれば、全部そろって空でなく、
 # ページが自分の物を参照し、version.json と ROM が合うこと。
-check_action_dir() { # check_action_dir DIR FILES → ROM の sha256 を出す
-  local d=$1 files=$2 f ref want sha
+check_action_dir() { # check_action_dir DIR FILES [ROM] → ROM の sha256 を出す（ROM は DIR の中の道。既定 rom/hitohako_action.gbc）
+  local d=$1 files=$2 rom=${3:-rom/hitohako_action.gbc} f ref want sha
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     [ -f "$out/$f" ] && [ -s "$out/$f" ] || {
@@ -191,7 +201,11 @@ check_action_dir() { # check_action_dir DIR FILES → ROM の sha256 を出す
     return 1
   }
   want=$(jq -r '.rom_sha256' "$out/$d/version.json")
-  sha=$(sha256sum "$out/$d/rom/hitohako_action.gbc" | cut -d' ' -f1)
+  [ "$(jq -r .rom "$out/$d/version.json")" = "$rom" ] || {
+    echo "$d/version.json does not name $rom" >&2
+    return 1
+  }
+  sha=$(sha256sum "$out/$d/$rom" | cut -d' ' -f1)
   [[ "$want" =~ ^[0-9a-f]{64}$ ]] && [ "$want" = "$sha" ] || {
     echo "$d/version.json does not match the $d ROM" >&2
     return 1
@@ -214,13 +228,17 @@ gpt_sha256=""
 if [ -e "$out/action-gpt" ]; then
   gpt_sha256=$(check_action_dir action-gpt "$gpt_files") || exit 1
 fi
+turret_sha256=""
+if [ -e "$out/turret" ]; then
+  turret_sha256=$(check_action_dir turret "$turret_files" rom/dream_turret.gbc) || exit 1
+fi
 size=$(du -sb "$out" | cut -f1)
 [ "$size" -lt 8000000 ] || {
   echo "the bundle is unexpectedly large ($size bytes)" >&2
   exit 1
 }
 
-echo "bundle rev $rev, ROM sha256 $got, action ROM sha256 ${action_sha256:-none}, action-next ROM sha256 ${next_sha256:-none}, action-trial ROM sha256 ${trial_sha256:-none}, action-gpt ROM sha256 ${gpt_sha256:-none}, $size bytes"
+echo "bundle rev $rev, ROM sha256 $got, action ROM sha256 ${action_sha256:-none}, action-next ROM sha256 ${next_sha256:-none}, action-trial ROM sha256 ${trial_sha256:-none}, action-gpt ROM sha256 ${gpt_sha256:-none}, turret ROM sha256 ${turret_sha256:-none}, $size bytes"
 {
   echo "ready=true"
   echo "rev=$rev"
@@ -229,4 +247,5 @@ echo "bundle rev $rev, ROM sha256 $got, action ROM sha256 ${action_sha256:-none}
   echo "next_rom_sha256=${next_sha256:-none}"
   echo "trial_rom_sha256=${trial_sha256:-none}"
   echo "gpt_rom_sha256=${gpt_sha256:-none}"
+  echo "turret_rom_sha256=${turret_sha256:-none}"
 } >>"$output"
