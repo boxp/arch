@@ -178,7 +178,8 @@ it('stops the upstream run and rotates the session when the run outcome is unkno
       return 'ok'
     },
   } as unknown as ReturnType<typeof createHermes>
-  const server = createServer(createApp({ authenticate: async () => 'owner', hermes }))
+  // BOXP-811: 照合の期間を 0 にして、確認できないまま終わった時の扱い（session 切替）だけを見る。
+  const server = createServer(createApp({ authenticate: async () => 'owner', hermes, delivery: { windowMs: 0 } }))
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   try {
     const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/`
@@ -266,7 +267,8 @@ it('rotates the session even without a run id when the create request outcome is
       return 'ok'
     },
   } as unknown as ReturnType<typeof createHermes>
-  const server = createServer(createApp({ authenticate: async () => 'owner', hermes }))
+  // BOXP-811: 照合の期間を 0 にして、確認できないまま終わった時の扱い（session 切替）だけを見る。
+  const server = createServer(createApp({ authenticate: async () => 'owner', hermes, delivery: { windowMs: 0 } }))
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   try {
     const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/`

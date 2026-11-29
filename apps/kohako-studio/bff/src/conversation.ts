@@ -17,7 +17,7 @@ export function partialNote(meta: Attachment): string {
         : '本文上限（約48KB）までの途中'
   return ` 【注意: 本文は${where}を読みました。残りは読んでいません。全文を読んだようには答えず、読んだ範囲を伝えてください】`
 }
-import type { createHermes } from './hermes.js'
+import type { createHermes, RunOptions } from './hermes.js'
 import type { ModelTrial } from './model-trial.js'
 import { type Choice, extractChoices } from './choices.js'
 /**
@@ -71,6 +71,16 @@ type Entry = {
   /** 上流 run の終了を確認できたか（なでるの表示上の failed 置換とは独立に、Hermes の実結果で判定する）。 */
   upstreamEnded?: boolean
   settled?: Promise<void>
+  /** BOXP-811: 家の発言を Hermes に届けられず待っている段階（pending の間だけ・保存しない）。 */
+  delivery?: { phase: 'reconnecting' | 'confirming'; since: number; attempts: number }
+  /** BOXP-811: 一度でも POST /v1/runs を出したか（一度 true になったら戻らない）。 */
+  sent?: boolean
+  /** BOXP-811: 最初に POST /v1/runs を出した時刻（Hermes の予約が残る 24 時間の起点）。 */
+  firstPostAt?: number
+  /** BOXP-811: 同じ key・同じ本文で照合をやり直す手段。本文はこの closure（メモリ）にだけ持つ。BFF 再起動で消える。 */
+  redeliver?: () => void
+  /** BOXP-811: 待ち中なら待ちを今すぐ終える。 */
+  wake?: () => void
   approval?: {
     approvalId: string
     runId: string
@@ -137,6 +147,19 @@ export function approvalSummary(approval: { description: string; command: string
 }
 /** Hermes へ run を送る前の失敗。モデルの試行（BOXP-706）の失敗には数えない。 */
 const PRE_RUN_ERRORS = new Set(['toolsets_open', 'hermes_unavailable'])
+/** BOXP-811: 家の発言を照合し直す時の待ち方。仕様: vault Projects/kohako-home/delivery-recovery-spec.md */
+export type DeliveryTimings = {
+  /** 最初の待ち時間。倍にしていく */
+  baseMs?: number
+  /** 待ち時間の上限 */
+  maxMs?: number
+  /** 最初の不通から自動で照合し続ける期間（家の画面の照会 11 分より前に確定させる） */
+  windowMs?: number
+  /** 手動再試行を受ける期間（Hermes の予約が消える 24 時間より前） */
+  horizonMs?: number
+}
+/** BOXP-811: 手動再試行（同じ key での照合）を受ける終わり方。cancelled は未送信のまま取り消した時だけ（redeliver がある時）。 */
+const RETRYABLE_ERRORS = new Set(['hermes_unavailable', 'cancelled', 'delivery_unconfirmed'])
 export function createConversation({
   now,
   hermes,
@@ -148,6 +171,8 @@ export function createConversation({
   argsIntervalMs = 1500,
   sweepMs = 60_000,
   modelTrial,
+  delivery: timings = {},
+  recover = false,
 }: {
   now: () => number
   hermes: ReturnType<typeof createHermes>
@@ -161,13 +186,23 @@ export function createConversation({
   sweepMs?: number
   /** BOXP-706: 家の会話の run にだけ別のモデルを回数・期限つきで指定する試行。無ければ今までと同じ。 */
   modelTrial?: ModelTrial
+  /** BOXP-811: 家の発言の照合の待ち方（テストで短くする）。 */
+  delivery?: DeliveryTimings
+  /** BOXP-811: 家（owner）の会話だけ true。検証用（verifier）の会話は今までどおり不通で即座に終える。 */
+  recover?: boolean
 }) {
+  const baseMs = timings.baseMs ?? 2000,
+    maxMs = timings.maxMs ?? 30_000,
+    windowMs = timings.windowMs ?? 480_000,
+    horizonMs = timings.horizonMs ?? 23 * 3600_000
   const entries = new Map<string, Entry>()
   let sessionStartedAt = now(),
     lastUse = sessionStartedAt,
     lastExchange: { kind: 'text' | 'touch'; text: string; reply: string } | null = null
   // 会話ファイルに保存する直前の会話。通知返信（resume）の本文・返信は保存しない。
   let persistedExchange: { kind: 'text' | 'touch'; text: string; reply: string } | null = null
+  // BOXP-811: 直前の会話を書いた発言の受付時刻。手動再確認で後から終わった古い発言が、より新しい直前の会話を上書きしないようにする。
+  let exchangeFrom = 0
   const boot = randomBytes(4).toString('hex')
   let counter = 0
   let queue = Promise.resolve()
@@ -254,6 +289,7 @@ export function createConversation({
       ![...entries.values()].some((e) => e.status === 'pending')
     ) {
       lastExchange = persistedExchange = null
+      exchangeFrom = now()
       changed = true
     }
     if (changed) save()
@@ -366,6 +402,7 @@ export function createConversation({
         sessionStartedAt = now()
         lastUse = now()
         lastExchange = persistedExchange = null
+        exchangeFrom = now()
         save()
       }
       return sessionStartedAt
@@ -380,6 +417,26 @@ export function createConversation({
     /** BOXP-658: 進行中の run があるか（新しい submit が busy になるか）。通知返信は claim を保存する前にこれで判定する。 */
     busy() {
       return [...entries.values()].some((e) => e.status === 'pending')
+    },
+    /** BOXP-811: 同じ発言で照合し直せるか（待ち中、または未送信・確認できずに終わり、本文をメモリに持ち、予約が残る期間内）。 */
+    retryable(e: Entry) {
+      if (e.status === 'pending') return !!e.delivery
+      return !!e.redeliver && RETRYABLE_ERRORS.has(e.error ?? '') && now() - (e.firstPostAt ?? e.createdAt) < horizonMs
+    },
+    /** BOXP-811: 手動再試行。待ち中ならすぐ照合し、終わっていれば同じ key・同じ本文で新しい自動照合を始める。新しい key では送らない。 */
+    retry(requestId: string): 'ok' | 'busy' | 'not_retryable' | 'unknown_request' {
+      clean()
+      const entry = entries.get(requestId)
+      if (!entry) return 'unknown_request'
+      if (entry.status === 'pending') {
+        if (!entry.delivery) return 'not_retryable'
+        entry.wake?.()
+        return 'ok'
+      }
+      if (!conversation.retryable(entry)) return 'not_retryable'
+      if (conversation.busy()) return 'busy'
+      must(entry.redeliver)()
+      return 'ok'
     },
     check(input: Input) {
       clean()
@@ -410,6 +467,8 @@ export function createConversation({
       if (entry?.status !== 'pending') return 'not_pending'
       entry.cancelRequested = true
       save()
+      // BOXP-811: 照合の待ち中なら待ちを終える（未送信なら止めました、送った可能性があれば確認できないまま終える）。
+      entry.wake?.()
       // 停止前に未回答の承認を deny で消費する（Hermes は stop だけでは保留中の承認を解かず、停止後の once で実行されうるため）。
       const pending = entry.approval
       if (pending?.active && !pending.consumed) {
@@ -455,6 +514,7 @@ export function createConversation({
         sessionStartedAt = now()
         lastExchange = null
         persistedExchange = null
+        exchangeFrom = now()
       }
       if (!restored) lastUse = now()
       const isVisit = input.kind === 'text' && input.visit === true
@@ -756,6 +816,7 @@ export function createConversation({
       const onRun = (runId: string) => {
         watchActivity(runId)
         entry.runId = runId
+        entry.delivery = undefined
         save()
         try {
           resume?.onRun?.(runId)
@@ -817,7 +878,8 @@ export function createConversation({
           // BOXP-657: 返答の選択肢（A／B…）は BFF が取り出して返す（端末ごとに抽出規則の写しを持たない）。
           const choices = input.kind === 'text' && !entry.visit ? extractChoices(reply) : null
           entry.reply = { text: reply, at: now(), ...(views.length ? { views } : {}), ...(choices ? { choices } : {}) }
-          if (!entry.visit) {
+          if (!entry.visit && entry.createdAt >= exchangeFrom) {
+            exchangeFrom = entry.createdAt
             lastExchange = { kind: input.kind, text: text.slice(0, 500), reply: reply.slice(0, 1000) }
             if (!entry.resume) persistedExchange = lastExchange
           }
@@ -840,6 +902,12 @@ export function createConversation({
       // 停止は runId が分かっている時だけ依頼できる。
       const releaseUpstream = async (result: { status: string; error?: string }) => {
         if (result.status !== 'unknown' && result.error !== 'internal_error') return
+        // BOXP-811: 古い発言を手動再確認した結果は、その発言の session が今の session の時だけ切り替える。
+        // 既に別の session へ移っていれば、先の run が今の session で並行することはなく、新しい会話の文脈を捨てない。
+        if (deliverable && entry.sessionId !== `${prefix}-${sessionStartedAt.toString(36)}`) {
+          if (entry.runId) await hermes.stop(entry.runId)
+          return
+        }
         sessionStartedAt = Math.max(now(), sessionStartedAt + 1)
         save()
         console.warn('kohako_web_conv session_rotated upstream_unconfirmed')
@@ -849,6 +917,138 @@ export function createConversation({
       entry.settled = new Promise<void>((r) => {
         markSettled = r
       })
+      // BOXP-811: 家の通常の発言（text）だけ、Hermes の一時不通の間も本文を持ち続け、同じ key・同じ本文で照合する。
+      // 眼鏡（G2）・なでる・現場・通知返信・再起動後の追跡は今までどおり。
+      const deliverable = recover && !resume && !restored && !isVisit && input.kind === 'text' && entry.origin !== 'g2'
+      /** 最後の deliver が「同じ発言で再確認」を受けられる終わり方だったか。 */
+      let recoverable = false
+      type RunResult = Awaited<ReturnType<typeof hermes.run>>
+      // 送る前の確認が届かない（hermes_unavailable）・受付前に断られた（429）= 未送信。POST の timeout・5xx・切断、照会の連続不通 = 受付不明。
+      const outage = (r: RunResult) =>
+        r.status === 'failed' && (r.error === 'hermes_unavailable' || r.error === '429')
+          ? ('unsent' as const)
+          : r.status === 'unknown' && r.error === 'hermes_unreachable'
+            ? ('unconfirmed' as const)
+            : null
+      const pause = (ms: number) =>
+        new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer)
+            if (entry.wake === done) entry.wake = undefined
+            resolve()
+          }
+          const timer = setTimeout(done, Math.max(0, ms))
+          timer.unref?.()
+          entry.wake = done
+        })
+      // again: 手動再試行の照合。前の照合で送った可能性がある。
+      // 自動照合は照合を始めた時（送り始め・手動再試行の時）から windowMs で打ち切る。最初の不通から数えると、
+      // 照会の不通を Hermes 側で POLL_OUTAGE_MS 待った分だけ家の画面の照会期限（11 分）を超えるため。
+      const deliver = async (route: RunOptions['route'], again = false): Promise<RunResult> => {
+        recoverable = false
+        const deadline = now() + windowMs
+        let since: number | undefined,
+          attempts = 0,
+          wait = baseMs
+        // 照合できないまま終える時の結果。送った可能性があれば「届いたか確認できない」（止めたとも送っていないとも言わない）。
+        const giveUp = (): RunResult => {
+          recoverable = true
+          entry.delivery = undefined
+          return entry.sent
+            ? { status: 'unknown', error: 'delivery_unconfirmed' }
+            : entry.cancelRequested
+              ? { status: 'failed', error: 'cancelled' }
+              : { status: 'failed', error: 'hermes_unavailable' }
+        }
+        for (;;) {
+          const startedAt = now(),
+            maybeSent = !!entry.sent || again
+          let acceptedNow = false
+          // key（session と requestId から決まる）・本文・instructions・モデル指定は毎回同じ。Hermes は受付済みなら元の run を返す。
+          const result = await hermes.run(
+            input.requestId,
+            runInput,
+            must(entry.sessionId),
+            instructions,
+            onApproval,
+            undefined,
+            (runId) => {
+              acceptedNow = true
+              entry.sent = true
+              entry.firstPostAt ??= startedAt
+              onRun(runId)
+            },
+            undefined,
+            route,
+            // 作成の待ち・照会の連続不通の待ちも期限で打ち切る（hermes.run が戻ってからの確認だけだと、
+            // 実行が長引いた後の不通で Hermes 側の 3 分待ちが期限を越え、家の画面の照会期限を超える）。
+            deadline,
+          )
+          const kind = outage(result)
+          if (kind === 'unconfirmed') {
+            entry.sent = true
+            entry.firstPostAt ??= startedAt
+          } else if (result.status === 'failed' && result.error === '429') entry.firstPostAt ??= startedAt
+          if (!kind) {
+            entry.delivery = undefined
+            // 送った可能性がある後（前の試行・前の照合）に、この試行で run を受け取れないまま failed（409・400・toolsets_open など）が
+            // 返ったら、先の run が動いている可能性を否定できない。どの失敗でも failed で確定せず受付不明として終える（再確認も受けない）。
+            // 列挙ではなく既定で閉じる: 「この試行で run_id を受け取った後の run 自体の失敗」だけが確定した failed。
+            if (result.status === 'failed' && !acceptedNow && (maybeSent || (attempts > 0 && result.error === '409')))
+              return { status: 'unknown', error: 'delivery_conflict' }
+            return result
+          }
+          if (entry.cancelRequested) return giveUp()
+          since ??= now()
+          if (now() >= deadline) return giveUp()
+          attempts++
+          entry.delivery = { phase: entry.sent ? 'confirming' : 'reconnecting', since, attempts }
+          save()
+          console.warn(`kohako_web_conv delivery_waiting phase=${entry.delivery.phase} attempts=${attempts}`)
+          await pause(Math.min(wait, deadline - now()))
+          wait = Math.min(wait * 2, maxMs)
+          if (entry.cancelRequested) return giveUp()
+        }
+      }
+      const failInternal = async (e: unknown) => {
+        console.error('conversation settle failed', e instanceof Error ? e.message : 'unknown')
+        if (entry.status !== 'pending') return
+        const result = { status: 'failed' as const, error: 'internal_error' }
+        try {
+          await releaseUpstream(result)
+        } catch {
+          /* rotate 済み */
+        }
+        await applyResult(result)
+      }
+      const offerRedelivery = (route: RunOptions['route']) => {
+        if (!recoverable) {
+          entry.redeliver = undefined
+          return
+        }
+        // 手動再試行: pending に戻して同じ key・同じ本文で新しい自動照合を始める（session は元の発言のまま）。
+        entry.redeliver = () => {
+          entry.redeliver = undefined
+          entry.status = 'pending'
+          entry.error = undefined
+          entry.cancelRequested = undefined
+          entry.cancelUnconfirmed = undefined
+          entry.upstreamEnded = undefined
+          entry.lateDenies = undefined
+          activityRun = undefined
+          lastUse = now()
+          entry.settled = new Promise<void>((r) => {
+            markSettled = r
+          })
+          save()
+          void (async () => {
+            const result = await deliver(route, true)
+            await releaseUpstream(result)
+            await applyResult(result)
+            offerRedelivery(route)
+          })().catch(failInternal)
+        }
+      }
       void (async () => {
         if (store && !restored) await queue
         // BOXP-706: 家の会話の新しい発言にだけ付ける（現場・通知返信・再起動後の追跡には付けず、回数も増やさない）。
@@ -859,17 +1059,19 @@ export function createConversation({
         let result =
           restored?.runId || resume?.runId
             ? await hermes.watch(must(restored?.runId ?? must(resume).runId), onApproval)
-            : await hermes.run(
-                input.requestId,
-                runInput,
-                must(entry.sessionId),
-                instructions,
-                onApproval,
-                undefined,
-                onRun,
-                resume?.idempotencyKey,
-                route,
-              )
+            : deliverable
+              ? await deliver(route)
+              : await hermes.run(
+                  input.requestId,
+                  runInput,
+                  must(entry.sessionId),
+                  instructions,
+                  onApproval,
+                  undefined,
+                  onRun,
+                  resume?.idempotencyKey,
+                  route,
+                )
         // 通知返信は本文・session を変えると別 run として再実行されうるので、別 session での自動再送はしない。
         if (
           !resume &&
@@ -917,17 +1119,8 @@ export function createConversation({
           )
         await releaseUpstream(result)
         await applyResult(result)
-      })().catch(async (e) => {
-        console.error('conversation settle failed', e instanceof Error ? e.message : 'unknown')
-        if (entry.status !== 'pending') return
-        const result = { status: 'failed' as const, error: 'internal_error' }
-        try {
-          await releaseUpstream(result)
-        } catch {
-          /* rotate 済み */
-        }
-        await applyResult(result)
-      })
+        if (deliverable) offerRedelivery(route)
+      })().catch(failInternal)
       return entry
     },
   }

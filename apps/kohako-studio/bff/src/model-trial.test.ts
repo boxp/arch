@@ -745,7 +745,14 @@ it('例3: 家の会話で 2 回続けて失敗したら、次の発言から付�
     { status: 'failed', error: 'failed' },
     { status: 'failed', error: '400' },
   ])
-  const owner = createConversation({ now: () => clock.now, hermes: f.hermes, prefix: 'kohako-web', modelTrial: trial })
+  // BOXP-811: 送る前の失敗をその場で確定させる（照合の待ちは delivery.test.ts で見る）。
+  const owner = createConversation({
+    now: () => clock.now,
+    hermes: f.hermes,
+    prefix: 'kohako-web',
+    modelTrial: trial,
+    delivery: { windowMs: 0 },
+  })
   for (let i = 1; i <= 2; i++) await settled(owner, text(`request-home-${i}`))
   expect(await recorded(trial)).toEqual({ id: 't1', turns: 2, streak: 0 })
   await settled(owner, text('request-home-3'))

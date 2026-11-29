@@ -9,7 +9,7 @@ import type { createDeviceTrial } from './device-trial.js'
 import { VIEW_INSTRUCTIONS } from './views.js'
 import type { StatusPayload, TicketResult } from './status.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createConversation, type Input, VIAS, type Via } from './conversation.js'
+import { createConversation, type DeliveryTimings, type Input, VIAS, type Via } from './conversation.js'
 import type { createHermes } from './hermes.js'
 import { type createDrama3Tts, type createTts, TtsError } from './tts.js'
 import { pcmToWav, STT_FINAL_FIELDS } from './stt.js'
@@ -81,6 +81,8 @@ export function createApp(opts: {
   now?: () => number
   fetch?: typeof fetch
   attachments?: ReturnType<typeof createAttachments>
+  /** BOXP-811: 家の発言の照合の待ち方（テスト用。未設定なら仕様の既定）。 */
+  delivery?: DeliveryTimings
 }) {
   const now = opts.now ?? Date.now,
     fetcher = opts.fetch ?? fetch
@@ -92,13 +94,29 @@ export function createApp(opts: {
     opts.conversations ??
     (opts.hermes
       ? {
-          owner: createConversation({ now, hermes: opts.hermes, prefix: 'kohako-web', geocode }),
-          verifier: createConversation({ now, hermes: opts.hermes, prefix: 'kohako-verify', geocode }),
+          owner: createConversation({
+            now,
+            hermes: opts.hermes,
+            prefix: 'kohako-web',
+            geocode,
+            delivery: opts.delivery,
+            recover: true,
+          }),
+          verifier: createConversation({
+            now,
+            hermes: opts.hermes,
+            prefix: 'kohako-verify',
+            geocode,
+            delivery: opts.delivery,
+          }),
         }
       : undefined)
   const awaitingApproval = (e: NonNullable<ReturnType<NonNullable<typeof conversations>['owner']['get']>>) =>
     e.status === 'pending' && !!e.approval?.active && !e.approval.consumed
-  const view = (e: NonNullable<ReturnType<NonNullable<typeof conversations>['owner']['get']>>) => {
+  const view = (
+    e: NonNullable<ReturnType<NonNullable<typeof conversations>['owner']['get']>>,
+    conv?: NonNullable<typeof conversations>['owner'],
+  ) => {
     const activity = e.visit ? undefined : e.activity?.snapshot()
     return {
       ...(activity ? { activity } : {}),
@@ -109,6 +127,9 @@ export function createApp(opts: {
       status: awaitingApproval(e) ? 'approval' : e.status,
       ...(e.reply ? { reply: e.reply } : {}),
       ...(e.error ? { error: e.error } : {}),
+      // BOXP-811: Hermes に届けられず待っている段階（再接続待ち・受付確認中）と、同じ発言で照合し直せるか。
+      ...(e.status === 'pending' && e.delivery ? { delivery: { ...e.delivery } } : {}),
+      ...(conv?.retryable(e) ? { retryable: true } : {}),
       ...(awaitingApproval(e) && e.approval
         ? {
             approval: {
@@ -509,11 +530,23 @@ export function createApp(opts: {
         const detail = target?.visit ? undefined : target?.activity?.detail(step[2])
         return detail ? json(200, detail) : json(404, { error: 'unknown_step' })
       }
+      // BOXP-811: 同じ発言（同じ key・同じ本文）での照合のやり直し。本人の家だけ（眼鏡・検証用は受けない）。
+      const again = /^requests\/([A-Za-z0-9-]{8,64})\/retry$/.exec(route)
+      if (again && conv && method === 'POST') {
+        if (principal !== 'owner') return json(403, { error: 'forbidden' })
+        const result = conv.retry(again[1])
+        if (result === 'ok') return json(202, view(must(conv.get(again[1])), conv))
+        return result === 'unknown_request'
+          ? json(404, { error: result })
+          : result === 'busy'
+            ? json(429, { error: 'busy' })
+            : json(409, { error: result })
+      }
       const match = /^requests\/([A-Za-z0-9-]{8,64})(\/cancel)?$/.exec(route)
       if (match && conv && ((method === 'GET' && !match[2]) || (method === 'POST' && match[2]))) {
         const entry = conv.get(match[1])
         if (!entry) return json(404, { error: 'unknown_request' })
-        if (!match[2]) return json(200, view(entry))
+        if (!match[2]) return json(200, view(entry, conv))
         const result = await conv.cancel(match[1])
         return result === 'not_pending'
           ? json(409, { error: 'not_pending' })
@@ -707,7 +740,7 @@ export function createApp(opts: {
         input,
         principal === 'owner' && input.kind === 'text' ? turnInstructions + ownerTaskInstructions : turnInstructions,
       )
-      return 'payloadHash' in entry ? json(202, view(entry)) : json(entry.error === 'busy' ? 429 : 409, entry)
+      return 'payloadHash' in entry ? json(202, view(entry, conv)) : json(entry.error === 'busy' ? 429 : 409, entry)
     } catch {
       if (!res.headersSent) json(500, { error: 'internal_error' })
       else res.end()
