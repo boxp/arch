@@ -84,6 +84,11 @@ jobs:
           repositories: >-
             ["${{github.event.repository.name}}"]
 
+      # BOXP-813: this can fail for a moment ("Pull request is in unstable status",
+      # "Base branch was modified") when other pull requests are merged at the same
+      # time. It is not retried here: the failed check keeps Renovate from merging,
+      # and Renovate rebases the branch when the base branch moves, which runs this
+      # workflow (checksum update, plan and this judgement) again on the new head.
       - if: steps.judge.outputs.decision == 'enable'
         run: gh -R "$GITHUB_REPOSITORY" pr merge --squash --auto --delete-branch "$PR_NUMBER"
         env:
@@ -110,7 +115,14 @@ jobs:
             cat "${RUNNER_TEMP}/judge.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::warning::Auto-merge was not enabled because the tfaction plan results do not allow it. See the job summary."
+          # BOXP-813: fail this check. Renovate ignores the boxp-tfaction commits
+          # (gitIgnoredAuthors in renovate.json5), so it no longer treats the branch
+          # as modified and would merge the pull request by itself once every check
+          # is green. A failed check keeps the branch status red, so Renovate cannot
+          # bypass this judgement. status-check (the required check) does not depend
+          # on this job, so a person can still merge after reviewing the plan.
+          echo "::error::Auto-merge was not enabled because the tfaction plan results do not allow it. See the job summary."
+          exit 1
         env:
           GITHUB_TOKEN: ${{steps.generate_token.outputs.token}}
           PR_NUMBER: ${{github.event.pull_request.number}}
