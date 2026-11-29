@@ -8553,7 +8553,6 @@ test_handoff_resume_partial_write() {
   done
 }
 
-
 # BOXP-826 (codex review of arch#15920): a resume transition stopped after the
 # card write is not finished over an Owner update made in between: the newer
 # revision is the Owner's instruction, so the planned values are dropped and
