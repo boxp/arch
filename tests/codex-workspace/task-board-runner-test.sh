@@ -2382,6 +2382,12 @@ test_review_with_codex_review_issue_is_blocked() {
   assert_no_review_budget
 }
 
+# BOXP-775: the direct review-findings suite runs as a runner case so CI covers it
+# without editing the workflow file (the merge token cannot update workflows).
+test_review_findings_direct_suite() {
+  bb "${ROOT_DIR}/tests/codex-workspace/task-board-review-findings-test.bb"
+}
+
 # BOXP-621: P0 takes the same blocking path (retry, one budget failure); that P0 is
 # blocking like P1 is pinned in task-board-runner-boundary-test.bb.
 test_review_p1_finding_retries_and_consumes_budget() {
