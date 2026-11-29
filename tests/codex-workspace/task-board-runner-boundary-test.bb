@@ -319,6 +319,22 @@
     (is (str/includes? p "Do not attach a Lean file for form"))
     (is (str/includes? p "real concurrency is not covered") "the limits of the guarantee are recorded")))
 
+(deftest spec-first-contract-asks-for-the-tla-decision-at-the-lean-point
+  ;; BOXP-805: TLA+ is weighed at the same point as Lean, never required unconditionally, and the reason is recorded.
+  (let [p (spec-first-contract-prompt)
+        lean (str/index-of p "(2)")
+        tla (str/index-of p "TLA+")
+        exempt (str/index-of p "Lean step does not apply")]
+    (is (and tla (< lean tla exempt)) "the TLA+ decision sits beside the Lean decision, before the exemption line")
+    (is (str/includes? p "At the same point as the Lean decision"))
+    (doseq [c ["interleaving" "retries" "duplicates" "interruption and resume" "out-of-order" "safety and liveness"]]
+      (is (str/includes? p c) (str "candidate condition named: " c)))
+    (is (str/includes? p "TLA+ is not required by default") "no unconditional TLA+")
+    (is (str/includes? p "does not replace Lean or the tests"))
+    (is (re-find #"whether TLA\+ is used and why" p) "used or not, with the reason")
+    (is (re-find #"properties checked and what TLA\+, Lean and the implementation tests each cover" p) "the split when used")
+    (is (not (re-find #"(?i)owner" p)) "no Owner confirmation is added")))
+
 ;; ---------------------------------------------------------------------------
 ;; BOXP-781: the measure-only criteria trial (spec: Projects/codex-workspace-disk-growth/criteria-trial-spec.md)
 
