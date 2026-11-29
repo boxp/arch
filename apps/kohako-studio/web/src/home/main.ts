@@ -64,7 +64,15 @@ import {
 } from './status'
 import { validateViews, mapsUrl, htmlSrcdoc, sanitizeHtml, type View } from './views'
 import { layoutMap, mapPlaces, markable, renderMap } from './mapview'
-import { deliveryEndText, deliveryLabel, parseDelivery, redeliverOffered } from './delivery'
+import {
+  deliveryEndText,
+  deliveryLabel,
+  parseDelivery,
+  parseRedeliverable,
+  redeliverOffered,
+  restoredRedeliver,
+  STOPPED_REDELIVER_TEXT,
+} from './delivery'
 import { clipHold, isPetting, petEyesWanted, petFollow, petShown, zeroPet } from './petfollow'
 import { makeVisemes, visemeAt, boundaryTime, spokenSeconds, type VisemeSequence } from '../live2d/viseme'
 import {
@@ -176,7 +184,8 @@ const cardsBox = el('cards'),
 // ---- 設定（このブラウザにだけ保存） ----
 const PREFS_KEY = 'kohako-home-prefs',
   INFLIGHT_KEY = 'kohako-home-inflight',
-  UNCONFIRMED_KEY = 'kohako-home-unconfirmed'
+  UNCONFIRMED_KEY = 'kohako-home-unconfirmed',
+  REDELIVER_KEY = 'kohako-home-redeliver'
 const storage = (s: () => Storage) => ({
   get: (k: string) => {
     try {
@@ -388,8 +397,10 @@ const reconnect = el<HTMLButtonElement>('reconnect')
 // BOXP-811: 照合できずに終わった発言を、同じ発言（同じ key・同じ本文）のまま BFF に照合し直してもらうボタン。
 const redeliver = el<HTMLButtonElement>('redeliver')
 let redeliverId = ''
+// BOXP-811: 再読み込み後も「同じ発言で再確認」を戻せるよう、出している間は依頼 ID だけをタブ内に控える（照合し直せるかは BFF が決める）。
 const offerRedeliver = (id: string) => {
   redeliverId = id
+  tab.set(REDELIVER_KEY, id ? JSON.stringify({ requestId: id, expiresAt: Date.now() + 24 * 60 * 60_000 }) : null)
   redeliver.hidden = !id
   updateTrouble()
 }
@@ -1504,6 +1515,7 @@ async function resumeInflight() {
   if (!saved) {
     setInflight(null)
     if (unconfirmed && !busy) await resumeUnconfirmed(unconfirmed)
+    else if (!busy) await restoreRedeliver()
     return
   }
   if (busy) return
@@ -1539,6 +1551,31 @@ async function resumeInflight() {
   // 401/403 は認証切れ。控えを残したまま未認証表示にして送信を止め、再ログイン後の再接続で続きを追う。それ以外の終端は控えを消して失敗を表示する。
   if (r.status !== 401 && r.status !== 403) setInflight(null)
   fail(r.status, r.data)
+}
+/** BOXP-811: 再読み込み前に「同じ発言で再確認」を出していた終わった依頼を照会し、まだ照合し直せるならボタンを戻す。 */
+async function restoreRedeliver() {
+  const saved = parseRedeliverable(tab.get(REDELIVER_KEY), Date.now())
+  if (!saved) {
+    tab.set(REDELIVER_KEY, null)
+    return
+  }
+  let r: Awaited<ReturnType<typeof call>> | null = null
+  try {
+    r = await call(`requests/${saved.requestId}`)
+  } catch {
+    return // 通信できない間は控えを残し、次の再接続で照会し直す
+  }
+  // 照会を待つ間に別の送信・追跡が始まっていたら戻さない（今の依頼を取り違えないため）。
+  if (busy || requestId) return
+  const restored = restoredRedeliver(r.status, r.data)
+  if (restored === 'keep') return
+  if (restored === 'drop') {
+    tab.set(REDELIVER_KEY, null)
+    return
+  }
+  setError(restored.text)
+  offerRedeliver(saved.requestId)
+  show(restored.state)
 }
 async function poll(id: string, deadline = Date.now() + 11 * 60_000) {
   let misses = 0
@@ -1647,7 +1684,7 @@ async function poll(id: string, deadline = Date.now() + 11 * 60_000) {
         addHistory('お知らせ', '依頼を止めました。', Date.now(), id)
         // BOXP-811: 未送信のまま取り消した発言は、同じ発言のまま再確認できる（新しい発言としては送らない）。
         if (redeliverOffered('stopped', result.data)) {
-          setError('送る前に取り消しました。発言は残っていて、同じ発言で再確認できます。')
+          setError(STOPPED_REDELIVER_TEXT)
           offerRedeliver(id)
         }
       }

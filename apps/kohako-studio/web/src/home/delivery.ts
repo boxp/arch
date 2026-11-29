@@ -38,3 +38,44 @@ export function redeliverOffered(state: string, data: Record<string, unknown> | 
   if (state === 'thinking') return parseDelivery(data) !== null
   return state === 'failed' || state === 'stopped'
 }
+/** 再読み込み後も「同じ発言で再確認」を戻すための控え（本文は持たない。照合し直せるかは BFF が決める）。 */
+export type Redeliverable = { requestId: string; expiresAt: number }
+const REQUEST_ID = /^[A-Za-z0-9-]{8,64}$/
+export function parseRedeliverable(raw: string | null, now: number): Redeliverable | null {
+  try {
+    const v = JSON.parse(raw ?? 'null')
+    return v &&
+      typeof v.requestId === 'string' &&
+      REQUEST_ID.test(v.requestId) &&
+      typeof v.expiresAt === 'number' &&
+      v.expiresAt > now
+      ? { requestId: v.requestId, expiresAt: v.expiresAt }
+      : null
+  } catch {
+    return null
+  }
+}
+export const STOPPED_REDELIVER_TEXT = '送る前に取り消しました。発言は残っていて、同じ発言で再確認できます。'
+/**
+ * 再読み込み後、控えの依頼を照会した結果から再確認ボタンを戻すか。
+ * 終わっていて retryable なら戻す。一時的な失敗・認証切れは控えを残し、それ以外は控えを消す。
+ */
+export function restoredRedeliver(
+  status: number,
+  data: Record<string, unknown> | null,
+): { state: 'failed' | 'stopped'; text: string } | 'keep' | 'drop' {
+  if (status === 401 || status === 403 || status === 408 || status === 429 || status >= 500) return 'keep'
+  if (status !== 200 || !data) return 'drop'
+  const state =
+    data.status === 'failed' && data.error === 'cancelled'
+      ? 'stopped'
+      : data.status === 'pending' || data.status === 'done' || data.status === 'approval'
+        ? ''
+        : 'failed'
+  if (!state || !redeliverOffered(state, data)) return 'drop'
+  return {
+    state,
+    text:
+      state === 'stopped' ? STOPPED_REDELIVER_TEXT : (deliveryEndText(data) ?? '処理の結果を確認できませんでした。'),
+  }
+}
