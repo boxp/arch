@@ -31,6 +31,14 @@
   gitIgnoredAuthors: [
     '162872338+boxp-tfaction[bot]@users.noreply.github.com',
   ],
+  // BOXP-813: Renovate に GitHub の auto-merge を有効にさせない (suzuki-shunsuke/renovate-config
+  // の既定 platformAutomerge: true を上書き)。GitHub の auto-merge は required check
+  // (status-check) だけを見るため、Renovate が rebase 後などに有効にすると、enable-auto-merge
+  // の判定 (必須ではない check) の失敗を無視して plan 差分のある PR が merge され得る。
+  // GitHub の auto-merge を有効にするのは wc-enable-auto-merge.yaml の判定が enable の時だけ。
+  // Renovate 自身の automerge は全 check が green の時だけ merge するので、判定の失敗で止まる。
+  platformAutomerge: false,
+  reattemptPlatformAutomerge: false,
   prHourlyLimit: 10,
   prConcurrentLimit: 10,
   branchConcurrentLimit: 20,

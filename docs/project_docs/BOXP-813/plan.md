@@ -19,6 +19,13 @@
      plan 差分などで automerge しない PR（BOXP-651 の判定、BOXP-670 の hold 等）を Renovate が merge しないよう、
      check を red にする。required check は `status-check` で、この job に依存しないため人による merge は従来どおり可能。
 
+3. `renovate.json5` に `platformAutomerge: false` / `reattemptPlatformAutomerge: false` を追加（codex review P1 対応）。
+   - GitHub の auto-merge は required check（`status-check`）しか見ないので、Renovate が rebase 後などに
+     auto-merge を有効にすると、2 の失敗（必須でない check）を無視して plan 差分のある PR が merge され得る。
+   - GitHub の auto-merge を有効にするのは `wc-enable-auto-merge.yaml` の判定が enable の時だけにする。
+     Renovate 自身の automerge は全 check が green の時だけなので 2 の失敗で止まる。
+   - `test.yaml` の `disable-auto-merge`（BOXP-651）は多重防御として残す。
+
 ## 維持するもの
 
 - チェックサム検証・署名検証・main 保護・既存 hold（BOXP-670）・人の手動変更。権限は増やさない。
