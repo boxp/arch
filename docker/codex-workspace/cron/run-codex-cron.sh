@@ -56,7 +56,7 @@ trap cleanup EXIT
 
 runner="$(printf '%s' "${runner}" | tr '[:upper:]' '[:lower:]')"
 case "${runner}" in
-  codex | cursor | claude) ;;
+  codex | cursor | claude | agy) ;;
   command) ;;
   *)
     echo "unsupported codex cron runner '${runner}' for job '${job_name}'" >&2
@@ -70,7 +70,7 @@ if [[ "${runner}" != "command" && -z "${prompt_file}" ]]; then
 fi
 
 started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-if [[ "${runner}" == "cursor" || "${runner}" == "claude" || "${runner}" == "command" ]]; then
+if [[ "${runner}" == "cursor" || "${runner}" == "claude" || "${runner}" == "agy" || "${runner}" == "command" ]]; then
   stdout_log="${run_dir}/stdout.log"
 else
   stdout_log="${run_dir}/events.jsonl"
@@ -107,6 +107,27 @@ elif [[ "${runner}" == "cursor" ]]; then
     args+=(--force --sandbox disabled)
   else
     args+=(--sandbox "${CODEX_CRON_CURSOR_SANDBOX:-enabled}")
+  fi
+
+  if [[ -n "${CODEX_CRON_MODEL:-}" ]]; then
+    args+=(--model "${CODEX_CRON_MODEL}")
+  fi
+
+  if [[ -n "${CODEX_CRON_PROFILE:-}" ]]; then
+    echo "CODEX_CRON_PROFILE is only supported by the codex runner" >&2
+    exit 2
+  fi
+elif [[ "${runner}" == "agy" ]]; then
+  # BOXP-787: Antigravity CLI (Owner の定額契約ログイン)。useG1Credits=false で
+  # 枠切れ後に AI クレジットを使わない。prompt は実行時に末尾へ足す。
+  args=(--output-format text
+    --settings "{\"useG1Credits\":false}"
+    --disable-slash-commands
+    --print-timeout "${CODEX_CRON_AGY_PRINT_TIMEOUT:-45m}"
+    --add-dir "${workdir}")
+
+  if [[ "${CODEX_CRON_BYPASS_APPROVALS:-true}" == "true" ]]; then
+    args+=(--dangerously-skip-permissions)
   fi
 
   if [[ -n "${CODEX_CRON_MODEL:-}" ]]; then
@@ -160,13 +181,20 @@ elif [[ "${runner}" == "codex" ]]; then
   codex "${args[@]}" - <"${prompt_file}" >"${stdout_log}" 2>"${stderr_log}"
 elif [[ "${runner}" == "cursor" ]]; then
   cursor-agent "${args[@]}" "$(<"${prompt_file}")" >"${stdout_log}" 2>"${stderr_log}"
+elif [[ "${runner}" == "agy" ]]; then
+  # API キー・ADC・gateway・従量 tier へ切り替わり得る環境変数は渡さない
+  # (task_board_runner.bb の antigravity-stripped-env-keys と同じ集合)。
+  (cd "${workdir}" && env -u GEMINI_API_KEY -u GOOGLE_API_KEY -u GOOGLE_GENAI_USE_VERTEXAI \
+    -u GOOGLE_APPLICATION_CREDENTIALS -u AGY_ADC_AUTH -u AGY_ACCOUNT -u AGY_LLM_GATEWAY_URL \
+    -u AGY_LLM_GATEWAY_MODELS -u AGY_BUSINESS_PAYGO_TIER \
+    agy "${args[@]}" --print "$(<"${prompt_file}")") >"${stdout_log}" 2>"${stderr_log}"
 else
   (cd "${workdir}" && claude "${args[@]}" "$(<"${prompt_file}")") >"${stdout_log}" 2>"${stderr_log}"
 fi
 exit_code=$?
 set -e
 
-if [[ ("${runner}" == "cursor" || "${runner}" == "claude" || "${runner}" == "command") && -f "${stdout_log}" ]]; then
+if [[ ("${runner}" == "cursor" || "${runner}" == "claude" || "${runner}" == "agy" || "${runner}" == "command") && -f "${stdout_log}" ]]; then
   cp "${stdout_log}" "${last_message}"
 fi
 

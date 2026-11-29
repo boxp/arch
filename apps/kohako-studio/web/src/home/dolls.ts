@@ -1,4 +1,5 @@
 /** BOXP-766: 作業中の AI モデルの人形（現行仕様 Projects/kohako-home/model-dolls-home-spec.md）。表示の決まりだけ。 */
+import { obsidianNoteUrl } from './markdown'
 export type DollGroup = {
   key: string
   name: string
@@ -24,12 +25,12 @@ export type TicketResult = { state: 'ok'; fetchedAt: string; item: TicketDetail 
 type Tasks = { state: string; dolls?: DollGroup[] }
 export type DollsState = 'loading' | 'working' | 'none' | 'stale' | 'unavailable'
 
-/** 家に置いてある絵（本人が採用した 9 案）。ここに無い鍵は無地の絵を使う。 */
+/** 家に置いてある絵（本人が採用した 9 案）。版 2 は机で作業する姿（D7）、版 1 は配備の切り替わり中のために残す（D8）。ここに無い鍵・版は無地の版 2。 */
 const art = new Set(['fable', 'opus', 'sonnet', 'terra', 'sol', 'luna', 'astra', 'neon', 'plain'])
 export function dollImage(key: string, version: number): string {
-  return art.has(key) && Number.isInteger(version) && version === 1
+  return art.has(key) && (version === 1 || version === 2)
     ? `./kohako/dolls/${key}-v${version}.webp`
-    : './kohako/dolls/plain-v1.webp'
+    : './kohako/dolls/plain-v2.webp'
 }
 
 /** 状態（3 章）と、いま並べる人形・「+N」の数（D5）。 */
@@ -108,4 +109,13 @@ export function dollsKey(v: { state: DollsState; shown: DollGroup[]; more: numbe
     v.more,
     v.shown.map((d) => [d.key, d.version, d.plainLabel, d.tickets.map((t) => [t.id, t.assignee, t.model])]),
   ])
+}
+
+/**
+ * カードの「Obsidianで開く」（T7, BOXP-766 TD-04）。いま選んでいる票の詳細が取れ、返った票の番号が同じで、
+ * 番号の形が BOXP-N（1〜6 桁、先頭 0 なし）の時だけ、BOXP vault の Tickets/BOXP-N.md を開く URL を返す。
+ */
+export function ticketLink(id: string, detail: TicketResult | 'error' | null): { id: string; href: string } | null {
+  if (!detail || detail === 'error' || detail.item?.id !== id || !/^BOXP-[1-9]\d{0,5}$/.test(id)) return null
+  return { id, href: obsidianNoteUrl(`Tickets/${id}.md`) }
 }
