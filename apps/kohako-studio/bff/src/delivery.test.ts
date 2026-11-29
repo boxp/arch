@@ -89,7 +89,7 @@ const fast = { baseMs: 5, maxMs: 20, windowMs: 400 }
 const text = (requestId: string, t = '明日の天気は？') =>
   ({ requestId, kind: 'text', text: t, expiresAt: Date.now() + 60000 }) as const
 const make = (h: ReturnType<typeof fakeHermes>, delivery: Record<string, number> = fast, now = Date.now) =>
-  createConversation({ now, hermes: h.hermes, prefix: 'kohako-web', delivery, cancelSettleMs: 20 })
+  createConversation({ now, hermes: h.hermes, prefix: 'kohako-web', delivery, cancelSettleMs: 20, recover: true })
 const runsCreated = (h: ReturnType<typeof fakeHermes>) => h.s.reservations.size
 
 it('仕様例1: 送る前に Hermes に届かない間は「再接続待ち」で待ち、復帰後に 1 回だけ届けて返事を出す', async () => {
@@ -378,4 +378,41 @@ it('同じ発言の再送は本文の hash が変わらない（instructions・�
   const hashes = h.s.posts.map((p) => createHash('sha256').update(p.body).digest('hex'))
   expect(new Set(hashes).size).toBe(1)
   expect(runsCreated(h)).toBe(1)
+})
+
+it('対象外: 検証用（verifier）の会話は照合せず、届かなければその場で failed/hermes_unavailable', async () => {
+  const h = fakeHermes()
+  h.s.up = false
+  const conv = createConversation({
+    now: Date.now,
+    hermes: h.hermes,
+    prefix: 'kohako-verify',
+    delivery: { baseMs: 5, maxMs: 10, windowMs: 60_000 },
+    cancelSettleMs: 20,
+  })
+  conv.submit(text('req-00027'), 'inst')
+  await until(() => conv.get('req-00027')?.status !== 'pending', 500)
+  expect(conv.get('req-00027')).toMatchObject({ status: 'failed', error: 'hermes_unavailable' })
+  expect(conv.get('req-00027')?.delivery).toBeUndefined()
+  expect(conv.retryable(conv.get('req-00027') as never)).toBe(false)
+})
+
+it('仕様7: 古い発言を後から再確認して返事を回収しても、その後に終わった新しい会話を「直前の会話」から上書きしない', async () => {
+  const h = fakeHermes()
+  h.s.up = false
+  let t = 0
+  const conv = make(h, { baseMs: 5, maxMs: 10, windowMs: 60 }, () => Date.now() + t)
+  conv.submit(text('req-00028', '古い話'), 'inst')
+  await until(() => conv.get('req-00028')?.status !== 'pending')
+  expect(conv.get('req-00028')).toMatchObject({ status: 'failed', error: 'hermes_unavailable' })
+  h.s.up = true
+  t += 1000
+  conv.submit(text('req-00029', '新しい話'), 'inst')
+  await until(() => conv.get('req-00029')?.status === 'done')
+  expect(conv.lastExchange?.text).toBe('新しい話')
+  t += 1000
+  expect(conv.retry('req-00028')).toBe('ok')
+  await until(() => conv.get('req-00028')?.status === 'done')
+  expect(conv.get('req-00028')?.reply?.text).toBeTruthy()
+  expect(conv.lastExchange?.text).toBe('新しい話')
 })

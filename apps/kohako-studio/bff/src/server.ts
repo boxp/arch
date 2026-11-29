@@ -82,6 +82,7 @@ const conversations = hermes
         store: config.dataDir,
         geocode,
         modelTrial,
+        recover: true,
       }),
       verifier: createConversation({ now: Date.now, hermes, prefix: 'kohako-verify', store: config.dataDir, geocode }),
     }

@@ -100,6 +100,7 @@ export function createApp(opts: {
             prefix: 'kohako-web',
             geocode,
             delivery: opts.delivery,
+            recover: true,
           }),
           verifier: createConversation({
             now,

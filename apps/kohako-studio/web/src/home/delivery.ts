@@ -29,3 +29,12 @@ export function deliveryEndText(data: Record<string, unknown> | null): string | 
 export function canRedeliver(data: Record<string, unknown> | null): boolean {
   return data?.retryable === true
 }
+/**
+ * 「同じ発言で再確認」を出す場面。BFF が retryable と言った時だけで、
+ * 待ち中（delivery あり。押すと待ち時間を切り上げて照合する）・確認できずに終わった・未送信のまま取り消した時。
+ */
+export function redeliverOffered(state: string, data: Record<string, unknown> | null): boolean {
+  if (!canRedeliver(data)) return false
+  if (state === 'thinking') return parseDelivery(data) !== null
+  return state === 'failed' || state === 'stopped'
+}

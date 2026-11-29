@@ -64,7 +64,7 @@ import {
 } from './status'
 import { validateViews, mapsUrl, htmlSrcdoc, sanitizeHtml, type View } from './views'
 import { layoutMap, mapPlaces, markable, renderMap } from './mapview'
-import { canRedeliver, deliveryEndText, deliveryLabel, parseDelivery } from './delivery'
+import { deliveryEndText, deliveryLabel, parseDelivery, redeliverOffered } from './delivery'
 import { clipHold, isPetting, petEyesWanted, petFollow, petShown, zeroPet } from './petfollow'
 import { makeVisemes, visemeAt, boundaryTime, spokenSeconds, type VisemeSequence } from '../live2d/viseme'
 import {
@@ -391,6 +391,13 @@ let redeliverId = ''
 const offerRedeliver = (id: string) => {
   redeliverId = id
   redeliver.hidden = !id
+  updateTrouble()
+}
+// 失敗・不通の説明、または待ち中・未送信の取消の「同じ発言で再確認」がある時だけ出す。再接続は失敗・不通の時だけ。
+function updateTrouble() {
+  const failing = state === 'failed' || state === 'offline' || netDown
+  trouble.hidden = !(failing && error.textContent) && !(redeliverId && (state === 'thinking' || state === 'stopped'))
+  reconnect.hidden = !failing
 }
 const rawReauth = tab.get(REAUTH_KEY)
 let reauth = parseReauth(rawReauth, Date.now())
@@ -935,7 +942,7 @@ function show(next: State) {
   // 音声エラーは本文の後に置き、黙読する返答をパネルで覆わない。
   el('voice-error').textContent = voiceTrouble ? error.textContent : ''
   el('voice-error').hidden = !voiceTrouble
-  trouble.hidden = !(next === 'failed' || next === 'offline' || netDown) || !error.textContent
+  updateTrouble()
   refreshScene()
   renderQueue()
   scheduleDispatch()
@@ -1606,6 +1613,7 @@ async function poll(id: string, deadline = Date.now() + 11 * 60_000) {
       if (state !== 'thinking') show('thinking')
       // BOXP-811: Hermes に届けられず待っている間は、再接続待ち・受付確認中を出す（発言は BFF が持ち続けている）。
       const delivery = parseDelivery(result.data)
+      offerRedeliver(redeliverOffered('thinking', result.data) && !result.data.visit ? id : '')
       if (delivery && !result.data.visit) {
         const activity = el('activity')
         activity.hidden = false
@@ -1631,12 +1639,17 @@ async function poll(id: string, deadline = Date.now() + 11 * 60_000) {
       else if (next.state === 'failed') {
         seen.markEnd(id)
         setError(deliveryEndText(result.data) ?? '処理の結果を確認できませんでした。')
-        if (canRedeliver(result.data)) offerRedeliver(id)
+        if (redeliverOffered('failed', result.data)) offerRedeliver(id)
         show('failed')
       } else if (next.state === 'stopped') {
         seen.markEnd(id)
         setBubble('処理を止めました、ご主人さま。ほかに何かお手伝いできることはありますか？')
         addHistory('お知らせ', '依頼を止めました。', Date.now(), id)
+        // BOXP-811: 未送信のまま取り消した発言は、同じ発言のまま再確認できる（新しい発言としては送らない）。
+        if (redeliverOffered('stopped', result.data)) {
+          setError('送る前に取り消しました。発言は残っていて、同じ発言で再確認できます。')
+          offerRedeliver(id)
+        }
       }
       remoteIds.delete(id)
       void syncTranscript()
@@ -2817,7 +2830,20 @@ setInterval(() => {
 }, 1000)
 redeliver.addEventListener('click', async () => {
   const id = redeliverId
-  if (!id || busy) return
+  if (!id) return
+  // 待ち中（同じ発言を BFF が照合し続けている間）は、待ち時間を切り上げて今すぐ照合してもらうだけ。追跡は今の poll が続ける。
+  if (busy) {
+    if (requestId !== id || state !== 'thinking') return
+    offerRedeliver('')
+    try {
+      const result = await call(`requests/${id}/retry`, { method: 'POST' })
+      if (result.status === 202)
+        addHistory('お知らせ', '同じ発言として今すぐ照合し直しています（二重には実行しません）。', Date.now(), id)
+    } catch {
+      /* 次の照会で待ち中なら、また出す */
+    }
+    return
+  }
   offerRedeliver('')
   try {
     const result = await call(`requests/${id}/retry`, { method: 'POST' })

@@ -172,6 +172,7 @@ export function createConversation({
   sweepMs = 60_000,
   modelTrial,
   delivery: timings = {},
+  recover = false,
 }: {
   now: () => number
   hermes: ReturnType<typeof createHermes>
@@ -187,6 +188,8 @@ export function createConversation({
   modelTrial?: ModelTrial
   /** BOXP-811: 家の発言の照合の待ち方（テストで短くする）。 */
   delivery?: DeliveryTimings
+  /** BOXP-811: 家（owner）の会話だけ true。検証用（verifier）の会話は今までどおり不通で即座に終える。 */
+  recover?: boolean
 }) {
   const baseMs = timings.baseMs ?? 2000,
     maxMs = timings.maxMs ?? 30_000,
@@ -198,6 +201,8 @@ export function createConversation({
     lastExchange: { kind: 'text' | 'touch'; text: string; reply: string } | null = null
   // 会話ファイルに保存する直前の会話。通知返信（resume）の本文・返信は保存しない。
   let persistedExchange: { kind: 'text' | 'touch'; text: string; reply: string } | null = null
+  // BOXP-811: 直前の会話を書いた発言の受付時刻。手動再確認で後から終わった古い発言が、より新しい直前の会話を上書きしないようにする。
+  let exchangeFrom = 0
   const boot = randomBytes(4).toString('hex')
   let counter = 0
   let queue = Promise.resolve()
@@ -284,6 +289,7 @@ export function createConversation({
       ![...entries.values()].some((e) => e.status === 'pending')
     ) {
       lastExchange = persistedExchange = null
+      exchangeFrom = now()
       changed = true
     }
     if (changed) save()
@@ -396,6 +402,7 @@ export function createConversation({
         sessionStartedAt = now()
         lastUse = now()
         lastExchange = persistedExchange = null
+        exchangeFrom = now()
         save()
       }
       return sessionStartedAt
@@ -507,6 +514,7 @@ export function createConversation({
         sessionStartedAt = now()
         lastExchange = null
         persistedExchange = null
+        exchangeFrom = now()
       }
       if (!restored) lastUse = now()
       const isVisit = input.kind === 'text' && input.visit === true
@@ -870,7 +878,8 @@ export function createConversation({
           // BOXP-657: 返答の選択肢（A／B…）は BFF が取り出して返す（端末ごとに抽出規則の写しを持たない）。
           const choices = input.kind === 'text' && !entry.visit ? extractChoices(reply) : null
           entry.reply = { text: reply, at: now(), ...(views.length ? { views } : {}), ...(choices ? { choices } : {}) }
-          if (!entry.visit) {
+          if (!entry.visit && entry.createdAt >= exchangeFrom) {
+            exchangeFrom = entry.createdAt
             lastExchange = { kind: input.kind, text: text.slice(0, 500), reply: reply.slice(0, 1000) }
             if (!entry.resume) persistedExchange = lastExchange
           }
@@ -904,7 +913,7 @@ export function createConversation({
       })
       // BOXP-811: 家の通常の発言（text）だけ、Hermes の一時不通の間も本文を持ち続け、同じ key・同じ本文で照合する。
       // 眼鏡（G2）・なでる・現場・通知返信・再起動後の追跡は今までどおり。
-      const deliverable = !resume && !restored && !isVisit && input.kind === 'text' && entry.origin !== 'g2'
+      const deliverable = recover && !resume && !restored && !isVisit && input.kind === 'text' && entry.origin !== 'g2'
       /** 最後の deliver が「同じ発言で再確認」を受けられる終わり方だったか。 */
       let recoverable = false
       type RunResult = Awaited<ReturnType<typeof hermes.run>>
