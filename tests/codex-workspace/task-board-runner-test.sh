@@ -8618,6 +8618,50 @@ test_handoff_resume_event_module_unavailable() {
     fail 'expected exactly one Owner event for the resume block'
   [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'resume record not cleared'
 }
+
+# BOXP-826 (codex review of arch#15920): when the Blocked write for an
+# unapproved assignee change fails at the end of a run (normal or exception
+# path), the start assignee is not written back to the ticket. The Blocked
+# transition is planned into the start record and finished, now or on the next
+# tick, so neither the old nor the new assignee starts.
+test_handoff_end_block_write_failure() {
+  local tmp vault state bin id hook
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  for id in BOXP-882 BOXP-883; do
+    handoff_setup "${vault}" "${id}"
+    rm -f "${tmp}/starts"
+    if [[ "${id}" == BOXP-882 ]]; then
+      hook="sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'; sed -i 's/assignee::codex\$/assignee::codex-sol/' '${vault}/Boards/Task Board.md'"
+      PATH="${bin}:$PATH" CODEX_FAKE_HOOK="${hook}" CODEX_TASK_BOARD_TEST_FAIL_BLOCKED_STATE_UPDATE=true \
+        CODEX_TASK_BOARD_TEST_FAIL_RESUME_TICKET_WRITE=true \
+        CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick1-${id}" 2>&1
+      [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail "${id}: start record removed after a failed Blocked write"
+    else
+      hook="env -u CODEX_TASK_BOARD_TICKET bb '${HELPER}' update ${id} --vault '${vault}' --lane Ready --note 'owner lane change' >/dev/null; sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'"
+      PATH="${bin}:$PATH" CODEX_FAKE_HOOK="${hook}" CODEX_TASK_BOARD_TEST_FAIL_BLOCKED_STATE_UPDATE=true \
+        CODEX_TASK_BOARD_TEST_FORCE_RUNNER_EXCEPTION=true \
+        CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick1-${id}" 2>&1
+    fi
+    ! grep -q '^assignee: codex$' "${vault}/Tickets/${id}.md" || fail "${id}: the start assignee was written back after a failed Blocked write"
+    PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2-${id}" 2>&1
+    PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick3-${id}" 2>&1
+    [[ ! -e "${tmp}/starts" ]] || fail "${id}: a worker started after an unapproved assignee change"
+    assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+    assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+    assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::blocked.*assignee::boxp"
+    assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-unapproved'
+    assert_ticket_card_rev_match "${vault}" "${id}"
+    [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail "${id}: start record not cleared"
+    [[ "$(find "${state}/outbox/pending" -name "${id}-*-blocked.edn" 2>/dev/null | wc -l)" == 1 ]] ||
+      fail "${id}: expected exactly one Owner event for the Blocked transition"
+  done
+}
+
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.
 mapfile -t cases <"${ROOT_DIR}/tests/codex-workspace/task-board-runner-cases.txt"

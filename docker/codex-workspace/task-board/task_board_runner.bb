@@ -6343,7 +6343,11 @@
   a write that stopped halfway (card written, ticket not) finishes the same
   transition instead of reading the new card revision as an external update
   (codex review of arch#15920). The record is removed last."
-  [ticket-id record {:keys [rev status assignee note-marker note]}]
+  [ticket-id record {:keys [rev status assignee note-marker note event-from]}]
+  ;; A transition planned after a failed end-of-run Blocked write carries its
+  ;; Owner event; a failure here keeps the record (the dedupe keeps one event).
+  (when event-from
+    (record-task-board-event-strict! ticket-id (:run-id record) event-from "blocked" "blocked"))
   (move-card! ticket-id status assignee rev)
   ;; Deterministic black-box failure hook; unset in deployment.
   (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_RESUME_TICKET_WRITE"))
@@ -6352,6 +6356,40 @@
   (when note (append-note-once! ticket-id note-marker note))
   (when (= (:run-id record) (:run-id (read-assignment-run ticket-id)))
     (fs/delete-if-exists (assignment-run-path ticket-id))))
+
+(defn plan-block-after-failed-end-block!
+  "The end of a run found an unapproved or invalid assignee (`t`) but its
+  Blocked write failed. The start assignee must not be written back (the
+  resume check would then see no change and start it again; codex review of
+  arch#15920). The Blocked transition is saved into this run's start record as
+  a planned target from the card and ticket as they are now, and applied; a
+  failure keeps the record, so the next lock finishes it (or judges again
+  after a newer Owner revision). The caller must not clear the record."
+  [ticket-id run-id from-status t]
+  (try
+    (let [record (read-assignment-run ticket-id)]
+      (if (not= run-id (:run-id record))
+        (log! (str "WARN: no start record of run " run-id " for " ticket-id "; the failed Blocked write is left to the resume check"))
+        (let [category (str "assignment-" (name (:kind t)))
+              marker (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
+                          "; transition-id=" ticket-id "/" run-id "/end-retry;")
+              target {:rev (new-rev) :status "blocked" :assignee "boxp"
+                      :seen (resume-revisions ticket-id)
+                      :event-from from-status
+                      :note-marker marker
+                      :note (str marker " at=" (now-str)
+                                 "; category=" category
+                                 "; reason=" (sanitize-blocker-reason (assignment-block-note t))
+                                 (blocker-contract category))}
+              record (assoc record :apply target)]
+          (save-assignment-run! ticket-id record)
+          (try (apply-resume-transition! ticket-id record target)
+               (catch Exception e
+                 (log! (str "planned Blocked transition of " ticket-id " after run " run-id
+                            " failed; the next lock finishes it: " (.getMessage e))))))))
+    (catch Exception e
+      (log! (str "could not plan the Blocked transition of " ticket-id " after run " run-id
+                 "; the start record is kept for the resume check: " (.getMessage e))))))
 
 (defn resume-assignment-check!
   "Called right after a new lock was taken. When an earlier run of this ticket
@@ -6757,7 +6795,10 @@
                 ;; BOXP-826 (fail-closed): set only by a path that judged the
                 ;; assignment at the end and wrote its result. Otherwise the
                 ;; start record stays and the next tick repeats the judgement.
-                assignment-settled? (atom false)]
+                assignment-settled? (atom false)
+                ;; BOXP-826: an unapproved assignee whose Blocked write failed
+                ;; was planned into the start record; that record stays.
+                assignment-planned? (atom false)]
             (try
               ;; The start transition (lane, frontmatter, start Note) is a
               ;; lifecycle commit as well: a TERM that lands right after the
@@ -7007,7 +7048,10 @@
                         (do (record-task-board-event! ticket-id run-id status "blocked" result)
                             (record-ai-ops-finish! ticket-id run-id assignee action (ai-ops-run-lane status) "blocked" "blocked"
                                                    {:result result :exit_code exit}))))
-                    (restore-card-state! ticket-id status assignee))
+                    (if assignment-block
+                      (do (reset! assignment-planned? true)
+                          (plan-block-after-failed-end-block! ticket-id run-id status assignment-block))
+                      (restore-card-state! ticket-id status assignee)))
                   (let [;; A continuation stays with its worker; a groom or a
                         ;; result waiting for the Owner goes to the Owner.
                         continuing? (and (= "ready" next-status) (= "continue" intended))
@@ -7094,7 +7138,8 @@
                                              (= "blocked" next-status) "blocked"
                                              :else "succeeded")
                                            {:result (if (= "done" next-status) result (if (= "held" (get-in (read-edn-file (fs/path dir "summary.edn") {}) [:todo :gate])) "continue" result)) :exit_code exit :idle_timeout (boolean idle-timeout?)})))))))
-                (reset! assignment-settled? true)
+                (when-not @assignment-planned?
+                  (reset! assignment-settled? true))
                 true)
               (catch Exception e
                 ;; BOXP-737 (spec R10): the ownership check and the writes of the
@@ -7177,7 +7222,9 @@
                       (do (reset! assignment-settled? true)
                           (record-task-board-event! ticket-id (:run-id lock) status "blocked" nil)
                           (record-ai-ops-finish! ticket-id (:run-id lock) assignee action (ai-ops-run-lane status) "blocked" "blocked" {}))
-                      (restore-card-state! ticket-id status assignee))))))))
+                      (if assignment-block
+                        (plan-block-after-failed-end-block! ticket-id (:run-id lock) status assignment-block)
+                        (restore-card-state! ticket-id status assignee)))))))))
                 true)
               (finally
                 ;; R10: leave the commit's critical section before waiting for the
