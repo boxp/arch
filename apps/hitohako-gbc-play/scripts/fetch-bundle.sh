@@ -114,6 +114,12 @@ turret/play.js
 turret/rom/dream_turret.gbc
 turret/version.json
 '
+# 無い道を開いた時のページ（404.html、BOXP-804 TD-02）。これが配布物に無いと Cloudflare Pages は無い道すべてに index.html を 200 で返し、
+# その道からはスクリプトを読めないので、ページが「版を確かめています…」のまま黙って止まる。
+# boxp/hitohako-gbc の CI が足すまでは無いので、無ければ今までどおり配備する。あれば、空でなく、スクリプトを持たないことを求める。
+optional_files='
+404.html
+'
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -136,7 +142,7 @@ if [ ! -f "$out/index.html" ]; then
   exit 0
 fi
 
-unexpected=$(cd "$out" && find . -type f -o -type l | sed 's|^\./||' | LC_ALL=C sort | grep -vxF -f <(printf '%s%s%s%s%s%s' "$allowed" "$action_files" "$next_files" "$trial_files" "$gpt_files" "$turret_files" | sed '/^$/d') || true)
+unexpected=$(cd "$out" && find . -type f -o -type l | sed 's|^\./||' | LC_ALL=C sort | grep -vxF -f <(printf '%s%s%s%s%s%s%s' "$allowed" "$action_files" "$next_files" "$trial_files" "$gpt_files" "$turret_files" "$optional_files" | sed '/^$/d') || true)
 if [ -n "$unexpected" ]; then
   echo "the bundle has $(wc -l <<<"$unexpected") file(s) outside the allowlist; refusing to deploy" >&2
   exit 1
@@ -154,6 +160,17 @@ while IFS= read -r f; do
     exit 1
   }
 done <<<"$allowed"
+if [ -e "$out/404.html" ]; then
+  [ -s "$out/404.html" ] || {
+    echo "the bundle's 404.html is empty" >&2
+    exit 1
+  }
+  # 無い道はどの深さでも開かれるので、道によって読めなくなる物（スクリプト）に頼らないこと。
+  if grep -qi '<script' "$out/404.html"; then
+    echo "the bundle's 404.html has a script" >&2
+    exit 1
+  fi
+fi
 # ページが読む物が、ページから実際に参照されていること（名前だけ合って中身が別物、を減らす）。
 for ref in play.css save.js play.js; do
   grep -qF "$ref" "$out/index.html" || {
