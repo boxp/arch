@@ -38,7 +38,6 @@
   // GitHub の auto-merge を有効にするのは wc-enable-auto-merge.yaml の判定が enable の時だけ。
   // Renovate 自身の automerge は全 check が green の時だけ merge するので、判定の失敗で止まる。
   platformAutomerge: false,
-  reattemptPlatformAutomerge: false,
   prHourlyLimit: 10,
   prConcurrentLimit: 10,
   branchConcurrentLimit: 20,
