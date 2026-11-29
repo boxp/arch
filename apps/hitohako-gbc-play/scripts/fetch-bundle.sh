@@ -6,7 +6,8 @@
 # next_rom_sha256（候補のページ /action-next/ が無ければ none）、trial_rom_sha256（原画の小試験のページ /action-trial/ が無ければ none）、
 # gpt_rom_sha256（ChatGPT の原画からの候補のページ /action-gpt/ が無ければ none）、
 # turret_rom_sha256（ドリーム砲台の動きの試作のページ /turret/ が無ければ none）、
-# stage2_rom_sha256（2 面とドリーム砲台の候補版のページ /action-stage2/ が無ければ none）を書く。
+# stage2_rom_sha256（2 面とドリーム砲台の候補版のページ /action-stage2/ が無ければ none）、
+# stage2v2_rom_sha256（作り直した 2 面とボスの候補版のページ /action-stage2-v2/ が無ければ none）を書く。
 set -euo pipefail
 
 out=${1:?usage: fetch-bundle.sh OUT_DIR}
@@ -125,6 +126,16 @@ action-stage2/play.js
 action-stage2/rom/hitohako_action.gbc
 action-stage2/version.json
 '
+# アクションの、作り直した 2 面とボスの候補版（v0.20）を本人が確かめるページ（/action-stage2-v2/、BOXP-821）。/action/ と同じ 5 つで、ROM の名前も同じ。
+# 作り直す前の候補（/action-stage2/ = v0.19）も、/action/ の公開中の ROM も、ほかの道も上書きしない。
+# 無ければ今までどおり。1 つでもあれば 5 つ全部がそろっていることを求める（/action/ と同じ確かめ方）。
+stage2v2_files='
+action-stage2-v2/NOTICE.txt
+action-stage2-v2/index.html
+action-stage2-v2/play.js
+action-stage2-v2/rom/hitohako_action.gbc
+action-stage2-v2/version.json
+'
 # 無い道を開いた時のページ（404.html、BOXP-804 TD-02）。これが配布物に無いと Cloudflare Pages は無い道すべてに index.html を 200 で返し、
 # その道からはスクリプトを読めないので、ページが「版を確かめています…」のまま黙って止まる。
 # boxp/hitohako-gbc の CI が足すまでは無いので、無ければ今までどおり配備する。あれば、空でなく、スクリプトを持たないことを求める。
@@ -153,7 +164,7 @@ if [ ! -f "$out/index.html" ]; then
   exit 0
 fi
 
-unexpected=$(cd "$out" && find . -type f -o -type l | sed 's|^\./||' | LC_ALL=C sort | grep -vxF -f <(printf '%s%s%s%s%s%s%s%s' "$allowed" "$action_files" "$next_files" "$trial_files" "$gpt_files" "$turret_files" "$stage2_files" "$optional_files" | sed '/^$/d') || true)
+unexpected=$(cd "$out" && find . -type f -o -type l | sed 's|^\./||' | LC_ALL=C sort | grep -vxF -f <(printf '%s%s%s%s%s%s%s%s%s' "$allowed" "$action_files" "$next_files" "$trial_files" "$gpt_files" "$turret_files" "$stage2_files" "$stage2v2_files" "$optional_files" | sed '/^$/d') || true)
 if [ -n "$unexpected" ]; then
   echo "the bundle has $(wc -l <<<"$unexpected") file(s) outside the allowlist; refusing to deploy" >&2
   exit 1
@@ -264,13 +275,20 @@ stage2_sha256=""
 if [ -e "$out/action-stage2" ]; then
   stage2_sha256=$(check_action_dir action-stage2 "$stage2_files") || exit 1
 fi
+stage2v2_sha256=""
+if [ -e "$out/action-stage2-v2" ]; then
+  stage2v2_sha256=$(check_action_dir action-stage2-v2 "$stage2v2_files") || exit 1
+fi
+# 大きさの見張り。1 MiB の ROM が 2 本（/action-stage2/ の v0.19 と /action-stage2-v2/ の v0.20、BOXP-821）入って約 8.8 MB になるので、
+# 8,000,000 から 12,000,000 へ上げた。Cloudflare Pages の制限（1 ファイル 25 MiB・無料枠のファイル数）よりずっと小さいままで、
+# ここは「思っていない物が混ざって急に大きくなった」事に気づくための線。
 size=$(du -sb "$out" | cut -f1)
-[ "$size" -lt 8000000 ] || {
+[ "$size" -lt 12000000 ] || {
   echo "the bundle is unexpectedly large ($size bytes)" >&2
   exit 1
 }
 
-echo "bundle rev $rev, ROM sha256 $got, action ROM sha256 ${action_sha256:-none}, action-next ROM sha256 ${next_sha256:-none}, action-trial ROM sha256 ${trial_sha256:-none}, action-gpt ROM sha256 ${gpt_sha256:-none}, turret ROM sha256 ${turret_sha256:-none}, action-stage2 ROM sha256 ${stage2_sha256:-none}, $size bytes"
+echo "bundle rev $rev, ROM sha256 $got, action ROM sha256 ${action_sha256:-none}, action-next ROM sha256 ${next_sha256:-none}, action-trial ROM sha256 ${trial_sha256:-none}, action-gpt ROM sha256 ${gpt_sha256:-none}, turret ROM sha256 ${turret_sha256:-none}, action-stage2 ROM sha256 ${stage2_sha256:-none}, action-stage2-v2 ROM sha256 ${stage2v2_sha256:-none}, $size bytes"
 {
   echo "ready=true"
   echo "rev=$rev"
@@ -281,4 +299,5 @@ echo "bundle rev $rev, ROM sha256 $got, action ROM sha256 ${action_sha256:-none}
   echo "gpt_rom_sha256=${gpt_sha256:-none}"
   echo "turret_rom_sha256=${turret_sha256:-none}"
   echo "stage2_rom_sha256=${stage2_sha256:-none}"
+  echo "stage2v2_rom_sha256=${stage2v2_sha256:-none}"
 } >>"$output"
