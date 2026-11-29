@@ -2382,6 +2382,12 @@ test_review_with_codex_review_issue_is_blocked() {
   assert_no_review_budget
 }
 
+# BOXP-775: the direct review-findings suite runs as a runner case so CI covers it
+# without editing the workflow file (the merge token cannot update workflows).
+test_review_findings_direct_suite() {
+  bb "${ROOT_DIR}/tests/codex-workspace/task-board-review-findings-test.bb"
+}
+
 # BOXP-621: P0 takes the same blocking path (retry, one budget failure); that P0 is
 # blocking like P1 is pinned in task-board-runner-boundary-test.bb.
 test_review_p1_finding_retries_and_consumes_budget() {
@@ -2391,7 +2397,12 @@ test_review_p1_finding_retries_and_consumes_budget() {
   assert_file_contains "${vault}/Tickets/BOXP-405.md" '^status: in-progress$'
   assert_file_contains "${vault}/Tickets/BOXP-405.md" 'Retrying with Codex instruction 1/2'
   assert_file_contains "${vault}/Tickets/BOXP-405.md" 'category=codex-review-findings'
-  assert_file_not_contains "${vault}/Tickets/BOXP-405.md" 'nil deref'
+  # BOXP-775: the ticket keeps a one-line sanitized summary (marker, severity,
+  # location, impact, retry state), never the raw codex output.
+  assert_file_contains "${vault}/Tickets/BOXP-405.md" 'review-findings:[0-9a-f]{12} レビュー未解決所見 PR https://github.com/boxp/example/pull/123'
+  assert_file_contains "${vault}/Tickets/BOXP-405.md" '\[P1\] src/a.clj:10 — nil deref on empty input; 再試行 1/2'
+  [[ "$(grep -c 'review-findings:' "${vault}/Tickets/BOXP-405.md")" == 1 ]] || fail "expected one review findings line"
+  assert_file_not_contains "${vault}/Tickets/BOXP-405.md" 'CODEX_REVIEW_FINDING'
   artifact="$(find "${state}/runs/BOXP-405" -name codex-review-boxp__example-123-blocking.md -print -quit)"
   assert_file_contains "${artifact}" 'nil deref on empty input'
   assert_file_contains "${state}/gate-failure-budget.edn" 'BOXP-405'
