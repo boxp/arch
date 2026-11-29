@@ -97,21 +97,30 @@ export function createHermes({
       clearTimeout(timer)
     }
   }
+  // BOXP-799: Hermes の toolset が許可リストと違っても送信は止めず、警告ログだけにする（Owner 判断 2026-11-29）。
+  // G2 で書き込み系の道具を止めるのは Hermes 側 kohako-g2-context plugin の gate の役目。
+  // Hermes に届かない（接続失敗・timeout・5xx）時だけ例外を投げ、呼出し側で hermes_unavailable にする。
   let toolsetsCheckedAt = -Infinity
-  async function toolsetsAllowed() {
-    if (now() - toolsetsCheckedAt < 600_000) return true
+  async function checkToolsets() {
+    if (now() - toolsetsCheckedAt < 600_000) return
     const result = await request('/v1/toolsets', { headers: auth })
+    toolsetsCheckedAt = now()
     const data = result.data?.data
     if (
       !Array.isArray(data) ||
       !data.every((x) => x && typeof x === 'object' && (x.enabled !== true || typeof x.name === 'string'))
-    )
-      return false
+    ) {
+      console.warn(`kohako bff: hermes toolsets unreadable (${result.code ?? 'invalid'}); sending anyway`)
+      return
+    }
     const enabled = new Set<string>(data.filter((x) => x.enabled === true).map((x) => x.name))
     const allowed = new Set(allowedToolsets)
-    const matches = enabled.size === allowed.size && [...enabled].every((x) => allowed.has(x))
-    if (matches) toolsetsCheckedAt = now()
-    return matches
+    const added = [...enabled].filter((x) => !allowed.has(x)).sort()
+    const missing = [...allowed].filter((x) => !enabled.has(x)).sort()
+    if (added.length || missing.length)
+      console.warn(
+        `kohako bff: hermes toolsets differ from KOHAKO_HERMES_TOOLSETS added=${added.join(',')} missing=${missing.join(',')}; sending anyway`,
+      )
   }
   // 稼働中の Hermes（session authority あり）は pending_controls の prompt_id と execution_generation を
   // そのまま返す形だけを受け付ける（{request_id, execution_generation, choice} の 3 項目ちょうど）。
@@ -141,7 +150,7 @@ export function createHermes({
   }
   async function execute(options: RunOptions): Promise<Result> {
     try {
-      if (!(await toolsetsAllowed())) return { status: 'failed', error: 'toolsets_open' }
+      await checkToolsets()
     } catch {
       return { status: 'failed', error: 'hermes_unavailable' }
     }
