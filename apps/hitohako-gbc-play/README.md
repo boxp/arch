@@ -7,6 +7,7 @@
 - 同じ置き場の `/action-next/` には、アクションの人物の絵の候補（BOXP-740）を本人が確かめるための別の ROM を、`/action/` と同じ 5 つで載せる（`/action/` の公開中の ROM は上書きしない）。確かめ方は `/action/` と同じで、無ければ何もしない。
 - 同じ置き場の `/action-trial/` には、人物原画の小試験（BOXP-740 TD-01）の ROM（`/action/` と同じ 5 つ）と、原画と GBC の実寸を比べるページ（`compare.html`・`compare.css`・`art/` の絵 3 つ）を載せる。`/action/` と `/action-next/` は上書きしない。10 個そろっていなければ配備しない。無ければ何もしない。
 - 同じ置き場の `/action-gpt/` には、ChatGPT の完成原画から変換した人物の絵の候補（BOXP-740 TD-01 rev 853aeec4）の ROM（`/action/` と同じ 5 つ）と、15 枚の原画と GBC の実寸を比べるページ（`compare.html`・`compare.css`・`art/` の絵 30 個）を載せる。`/action/`・`/action-next/`・`/action-trial/` は上書きしない。37 個そろっていなければ配備しない。無ければ何もしない。
+- 同じ置き場の `/turret/` には、ドリーム砲台の動きの試作（BOXP-804。本編とは別の独立した ROM `turret/rom/dream_turret.gbc`）を、`/action/` と同じ形の 5 つで載せる: `https://hitohako-gbc.b0xp.io/turret/`。本編の ROM（`rom/`・`action*/`）は上書きしない。5 つそろっていて `turret/version.json` と ROM の sha256 が合わなければ配備しない。無ければ何もしない。
 - このディレクトリにあるのは配備のスクリプトだけ。ページ・エミュレーター・ROM はこのリポジトリに置かない。
 
 ## 流れ
@@ -27,7 +28,7 @@ gh workflow run deploy-hitohako-gbc-play.yml -R boxp/arch -f force=true   # 同�
 
 - このリポジトリは公開で、Actions のログも公開。配布物の中身・commit message・ROM をログや artifact に出さない（出すのは配布物のコミットと ROM の sha256 まで）。
 - Access を外さない。`scripts/access-check.sh` が失敗する状態では配備しない。
-- 配布物に入ってよいファイルの一覧（`scripts/fetch-bundle.sh` の `allowed`・`action_files`・`next_files`・`trial_files`・`gpt_files`）を広げる時は、`boxp/hitohako-gbc` の README「ブラウザーで試遊」と合わせて直す。
+- 配布物に入ってよいファイルの一覧（`scripts/fetch-bundle.sh` の `allowed`・`action_files`・`next_files`・`trial_files`・`gpt_files`・`turret_files`）を広げる時は、`boxp/hitohako-gbc` の README「ブラウザーで試遊」と合わせて直す。
 
 ## 撤去
 

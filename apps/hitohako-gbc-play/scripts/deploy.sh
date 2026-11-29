@@ -69,6 +69,13 @@ entrances=(
   "https://$domain/action-gpt/art/face_hito_serious_orig.jpg"
   "https://$domain/action-gpt/rom/hitohako_action.gbc"
   "https://$project.pages.dev/action-gpt/art/demo_hero_orig.jpg"
+  # ドリーム砲台の動きの試作のページ（/turret/、BOXP-804）。ページも ROM も Access の内側であること。
+  "https://$domain/turret/"
+  "https://$domain/turret/version.json"
+  "https://$domain/turret/rom/dream_turret.gbc"
+  "https://$project.pages.dev/turret/"
+  "https://$project.pages.dev/turret/rom/dream_turret.gbc"
+  "https://main.$project.pages.dev/turret/rom/dream_turret.gbc"
 )
 
 project_json=$(api "")
@@ -134,6 +141,7 @@ echo "== after deploy: every entrance, and this deployment's own URL, must be be
   "$(jq -r .url <<<"$after")/action/" "$(jq -r .url <<<"$after")/action/rom/hitohako_action.gbc" \
   "$(jq -r .url <<<"$after")/action-next/rom/hitohako_action.gbc" \
   "$(jq -r .url <<<"$after")/action-trial/art/hito_serious_orig.jpg" \
-  "$(jq -r .url <<<"$after")/action-gpt/art/face_hito_serious_orig.jpg"
+  "$(jq -r .url <<<"$after")/action-gpt/art/face_hito_serious_orig.jpg" \
+  "$(jq -r .url <<<"$after")/turret/" "$(jq -r .url <<<"$after")/turret/rom/dream_turret.gbc"
 echo "live: bundle $rev (deployment $(jq -r .id <<<"$after"))"
 echo "deployed=true" >>"$output"

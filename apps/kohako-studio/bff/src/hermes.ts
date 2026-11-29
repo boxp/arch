@@ -42,6 +42,8 @@ export type SessionToolRow = {
   tool_calls: unknown
   timestamp: number
 }
+// BOXP-799: 構造化警告の surface（家の BFF）。G2 の BFF（even-g2-lab）は "g2"。
+const SURFACE = 'home'
 export function createHermes({
   url,
   key,
@@ -97,21 +99,38 @@ export function createHermes({
       clearTimeout(timer)
     }
   }
+  // BOXP-799: Hermes の toolset が許可リストと違っても送信は止めず、構造化した警告ログだけにする（Owner 判断 2026-11-29）。
+  // 警告は lolice の Loki ruler（KohakoHermesToolsetsWarning）が surface ごとに拾って Alertmanager へ送る。
+  // Hermes に届かない（接続失敗・timeout・5xx）時は警告を出さずに例外を投げ、呼出し側で hermes_unavailable にする。
   let toolsetsCheckedAt = -Infinity
-  async function toolsetsAllowed() {
-    if (now() - toolsetsCheckedAt < 600_000) return true
+  let toolsetsChecking: Promise<void> | undefined
+  function warnToolsets(reason: 'mismatch' | 'unreadable', added = '', missing = '') {
+    console.warn(
+      JSON.stringify({ level: 'warn', event: 'hermes_toolsets_warning', surface: SURFACE, reason, added, missing }),
+    )
+  }
+  async function readToolsets() {
     const result = await request('/v1/toolsets', { headers: auth })
+    toolsetsCheckedAt = now()
     const data = result.data?.data
     if (
       !Array.isArray(data) ||
       !data.every((x) => x && typeof x === 'object' && (x.enabled !== true || typeof x.name === 'string'))
     )
-      return false
+      return warnToolsets('unreadable')
     const enabled = new Set<string>(data.filter((x) => x.enabled === true).map((x) => x.name))
     const allowed = new Set(allowedToolsets)
-    const matches = enabled.size === allowed.size && [...enabled].every((x) => allowed.has(x))
-    if (matches) toolsetsCheckedAt = now()
-    return matches
+    const added = [...enabled].filter((x) => !allowed.has(x)).sort()
+    const missing = [...allowed].filter((x) => !enabled.has(x)).sort()
+    if (added.length || missing.length) warnToolsets('mismatch', added.join(','), missing.join(','))
+  }
+  async function checkToolsets() {
+    if (now() - toolsetsCheckedAt < 600_000) return
+    // 同時に来た発言は同じ確認を待つ（確認・警告は 10 分に 1 回まで）
+    toolsetsChecking ??= readToolsets().finally(() => {
+      toolsetsChecking = undefined
+    })
+    return toolsetsChecking
   }
   // 稼働中の Hermes（session authority あり）は pending_controls の prompt_id と execution_generation を
   // そのまま返す形だけを受け付ける（{request_id, execution_generation, choice} の 3 項目ちょうど）。
@@ -141,7 +160,7 @@ export function createHermes({
   }
   async function execute(options: RunOptions): Promise<Result> {
     try {
-      if (!(await toolsetsAllowed())) return { status: 'failed', error: 'toolsets_open' }
+      await checkToolsets()
     } catch {
       return { status: 'failed', error: 'hermes_unavailable' }
     }

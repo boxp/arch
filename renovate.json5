@@ -19,6 +19,25 @@
   constraints: {
     ghActionsLock: "v0.2.0",
   },
+  // BOXP-813: tfaction (GitHub App boxp-tfaction) が Renovate PR に aqua-checksums.json /
+  // lock などの生成 commit を積む。Renovate は自分以外の作者の commit を見ると
+  // 「Edited/Blocked」として以後の rebase・版の更新を止めるため、base が進むと PR が
+  // 取り残されていた (arch#15848 等)。この App の commit だけを無視して追従を続ける。
+  // 生成 commit は rebase で捨てられ、新しい head で tfaction が作り直して検証する。
+  // 人の commit (この email 以外) は従来どおり Edited/Blocked として上書きしない。
+  // App の commit を無視すると Renovate 自身の automerge (branch status が green なら
+  // merge) も BranchModified で止まらなくなる。plan 差分などで automerge しない PR は
+  // wc-enable-auto-merge.yaml が check を失敗にして green にしない。
+  gitIgnoredAuthors: [
+    '162872338+boxp-tfaction[bot]@users.noreply.github.com',
+  ],
+  // BOXP-813: Renovate に GitHub の auto-merge を有効にさせない (suzuki-shunsuke/renovate-config
+  // の既定 platformAutomerge: true を上書き)。GitHub の auto-merge は required check
+  // (status-check) だけを見るため、Renovate が rebase 後などに有効にすると、enable-auto-merge
+  // の判定 (必須ではない check) の失敗を無視して plan 差分のある PR が merge され得る。
+  // GitHub の auto-merge を有効にするのは wc-enable-auto-merge.yaml の判定が enable の時だけ。
+  // Renovate 自身の automerge は全 check が green の時だけ merge するので、判定の失敗で止まる。
+  platformAutomerge: false,
   prHourlyLimit: 10,
   prConcurrentLimit: 10,
   branchConcurrentLimit: 20,
