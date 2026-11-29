@@ -8430,6 +8430,33 @@ test_handoff_resume_check_without_candidate() {
   [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'a run that could not write its assignment judgement cleared its record'
 }
 
+
+# BOXP-826 (codex review of arch#15920): a run whose start assignment record
+# cannot be saved must not start, so an interruption cannot skip the resume check.
+test_handoff_start_record_write_failure() {
+  local tmp vault state bin id=BOXP-874
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}"
+  make_fake_codex "${bin}"
+  # A regular file where the record directory belongs: every record write fails.
+  : >"${state}/assignment-runs"
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: record]] #ticket status::in-progress assignee::codex"
+  write_ticket "${vault}" "${id}" in-progress codex
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'started a run without a durable start assignment record'
+  assert_file_contains "${tmp}/tick" "not starting ${id}: could not save the run assignment"
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex$'
+  ! grep -q "started from" "${vault}/Tickets/${id}.md" || fail 'start transition written without a start record'
+  [[ ! -e "${state}/locks/${id}.lock" ]] || fail 'lock left behind after the refused start'
+  # Once the record can be written the ticket starts normally.
+  rm -f "${state}/assignment-runs"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: continue
+TASK_BOARD_REVIEW_PR: none' run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ -s "${tmp}/starts" ]] || fail 'did not start once the record could be saved'
+}
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.
 mapfile -t cases <"${ROOT_DIR}/tests/codex-workspace/task-board-runner-cases.txt"

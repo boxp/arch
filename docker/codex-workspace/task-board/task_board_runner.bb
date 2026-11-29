@@ -6268,15 +6268,21 @@
 (defn assignment-run-path [ticket-id]
   (fs/path (root) "assignment-runs" (str ticket-id ".edn")))
 
-(defn write-assignment-run! [ticket-id run-id agent start-rev]
+(defn write-assignment-run!
+  "Returns true once the start record is durable. A run must not start without
+  it: an interruption would leave nothing for the resume check (fail-closed,
+  codex review of arch#15920)."
+  [ticket-id run-id agent start-rev]
   (try
     (let [path (assignment-run-path ticket-id)
           tmp (fs/path (fs/parent path) (str "." ticket-id "-" (random-uuid) ".tmp"))]
       (fs/create-dirs (fs/parent path))
       (spit (str tmp) (str (pr-str {:run-id run-id :agent agent :start-rev start-rev}) "\n"))
-      (fs/move tmp path {:replace-existing true :atomic-move true}))
+      (fs/move tmp path {:replace-existing true :atomic-move true})
+      true)
     (catch Exception e
-      (log! (str "WARN: could not save the run assignment of " ticket-id ": " (.getMessage e))))))
+      (log! (str "not starting " ticket-id ": could not save the run assignment: " (.getMessage e)))
+      false)))
 
 (defn read-assignment-run [ticket-id]
   (try (let [path (assignment-run-path ticket-id)]
@@ -6613,6 +6619,9 @@
                    (cond
                      (resume-assignment-check! ticket-id lock)
                      (do (release-lock! ticket-id lock) nil)
+                     ;; BOXP-826 (fail-closed): no durable start record, no run.
+                     (not (write-assignment-run! ticket-id (:run-id lock) assignee start-rev))
+                     (do (release-lock! ticket-id lock) nil)
                      (or (not (#{:implement :review-fix :blocked-retry} action))
                            (reserve-gate-budget-run!
                             ticket-id (:run-id lock)
@@ -6620,7 +6629,8 @@
                                  (catch Exception _ nil))))
                      lock
                      :else
-                     (do (release-lock! ticket-id lock) nil)))]
+                     (do (clear-assignment-run! ticket-id (:run-id lock))
+                         (release-lock! ticket-id lock) nil)))]
         (when lock
           (let [stop? (atom false)
                 hb (heartbeat! ticket-id lock stop?)
@@ -6666,7 +6676,6 @@
               (begin-lifecycle-commit!)
               (reset! committing? true)
               (try
-                (write-assignment-run! ticket-id (:run-id lock) assignee start-rev)
                 ;; The runner hands a stopped card to boxp, so seeing it with a
                 ;; worker again means someone explicitly resumed it.
                 (when (= :blocked-retry action)
