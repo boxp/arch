@@ -129,7 +129,11 @@
   caller that must not lose the notification can keep its retry state
   (BOXP-826 resume check). A duplicate inside the dedupe window is success."
   [ticket-id run-id from-status to-status result]
-  (when (and (= "true" (env "CODEX_TASK_BOARD_EVENTS_ENABLED" "true")) @events-module-loaded?)
+  (when (= "true" (env "CODEX_TASK_BOARD_EVENTS_ENABLED" "true"))
+    ;; An enabled outbox whose module cannot be loaded did not record the
+    ;; event: fail like a write failure (codex review of arch#15920).
+    (when-not @events-module-loaded?
+      (throw (ex-info "event outbox module unavailable" {})))
     (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_RESUME_EVENT"))
       ;; Deterministic black-box failure hook; unset in deployment.
       (throw (ex-info "forced resume event write failure" {})))
@@ -6315,6 +6319,24 @@
        (catch Exception e
          (log! (str "WARN: could not clear the run assignment of " ticket-id ": " (.getMessage e))))))
 
+(defn resume-revisions
+  "The board_rev of the ticket and the rev of its card as they are now."
+  [ticket-id]
+  (let [card (when (fs/exists? (board-path))
+               (first (filter #(= ticket-id (:ticket-id %)) (parse-board-cards (vec (read-lines (board-path)))))))]
+    {:ticket (:board_rev (ticket-frontmatter ticket-id)) :card (card-rev card)}))
+
+(defn resume-plan-current?
+  "True while the ticket and the card carry only the revision seen when the
+  resume transition was planned or its own planned revision. Any other
+  revision is a newer instruction (an Owner helper update made after a
+  partial write) that the planned values must not overwrite (codex review
+  of arch#15920)."
+  [ticket-id {:keys [rev seen]}]
+  (let [now (resume-revisions ticket-id)]
+    (and (contains? #{(:ticket seen) rev} (:ticket now))
+         (contains? #{(:card seen) rev} (:card now)))))
+
 (defn apply-resume-transition!
   "Write a resume transition whose target was saved into the record first
   (:apply). The card and the ticket get the planned revision, so a repeat after
@@ -6348,10 +6370,19 @@
 
       ;; A transition decided by an earlier check but not fully written:
       ;; finish it as planned without judging again.
-      (:apply record)
+      (and (:apply record) (resume-plan-current? ticket-id (:apply record)))
       (do (apply-resume-transition! ticket-id record (:apply record))
           (log! (str "not starting " ticket-id ": finished the resume transition planned after run " run-id))
           true)
+
+      ;; A newer revision arrived after a partial write: drop the planned
+      ;; values and judge the record again against the start revision, so the
+      ;; newer instruction is read like any other external update.
+      (:apply record)
+      (do (save-assignment-run! ticket-id (dissoc record :apply))
+          (log! (str "dropped the planned resume transition of " ticket-id " after run " run-id
+                     ": a newer revision arrived; judging again"))
+          (resume-assignment-check! ticket-id lock))
 
       :else
       (let [t (end-assignment-transition ticket-id agent (superseded-revision ticket-id start-rev)
@@ -6363,7 +6394,8 @@
             ;; as it was, a failure after it is finished by the :apply branch
             ;; on the next lock (codex review of arch#15920).
             plan! (fn [target]
-                    (let [record (assoc record :apply target)]
+                    (let [target (assoc target :seen (resume-revisions ticket-id))
+                          record (assoc record :apply target)]
                       (save-assignment-run! ticket-id record)
                       (apply-resume-transition! ticket-id record target)))]
         (cond

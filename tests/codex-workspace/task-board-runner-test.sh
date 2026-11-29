@@ -8553,6 +8553,72 @@ test_handoff_resume_partial_write() {
   done
 }
 
+
+# BOXP-826 (codex review of arch#15920): a resume transition stopped after the
+# card write is not finished over an Owner update made in between: the newer
+# revision is the Owner's instruction, so the planned values are dropped and
+# the record is judged again (superseded by the consistent Owner update).
+test_handoff_resume_apply_after_owner_update() {
+  local tmp vault state bin id=BOXP-880
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}/assignment-runs"
+  make_fake_codex "${bin}"
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::in-progress assignee::codex-sol"
+  write_ticket "${vault}" "${id}" in-progress codex-sol
+  printf '{:run-id "20260101T000000Z" :agent "codex" :start-rev nil}\n' >"${state}/assignment-runs/${id}.edn"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_TASK_BOARD_TEST_FAIL_RESUME_TICKET_WRITE=true \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'record removed after a partial resume transition'
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::blocked"
+  # The Owner reassigns through the helper before the next tick.
+  env -u CODEX_TASK_BOARD_RUN_ID -u CODEX_TASK_BOARD_TICKET bb "${HELPER}" update "${id}" --vault "${vault}" \
+    --status ready --assignee codex >/dev/null
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  local owner_rev
+  owner_rev="$(sed -n 's/^board_rev: //p' "${vault}/Tickets/${id}.md")"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  ! grep -q '^assignee: boxp$' "${vault}/Tickets/${id}.md" || fail 'the planned Blocked transition overwrote the Owner update'
+  assert_file_not_contains "${vault}/Boards/Task Board.md" "${id}:.*assignee::boxp"
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail 'the Owner-assigned worker did not start once'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'with action [a-z-]* using codex\.'
+  [[ -n "${owner_rev}" ]] || fail 'helper wrote no revision'
+}
+
+# BOXP-826 (codex review of arch#15920): with events enabled, an event module
+# that cannot be loaded is a failed notification for the resume Blocked
+# transition, so the record and the card stay until the event can be written.
+test_handoff_resume_event_module_unavailable() {
+  local tmp vault state bin id=BOXP-881 broken
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  broken="${tmp}/runner"
+  mkdir -p "${bin}" "${state}/assignment-runs" "${broken}"
+  make_fake_codex "${bin}"
+  cp "${ROOT_DIR}"/docker/codex-workspace/task-board/*.bb "${broken}/"
+  printf '(ns task-board-events)\n(this is not valid\n' >"${broken}/task_board_events.bb"
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::ready assignee::boxp"
+  write_ticket "${vault}" "${id}" ready boxp
+  printf '{:run-id "20260101T000000Z" :agent "codex" :start-rev nil}\n' >"${state}/assignment-runs/${id}.edn"
+  (
+    RUNNER="${broken}/task_board_runner.bb"
+    PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  )
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'record removed although the event module could not be loaded'
+  ! grep -q '^status: blocked$' "${vault}/Tickets/${id}.md" || fail 'ticket Blocked without its Owner event'
+  ! grep -q "${id}:.*status::blocked" "${vault}/Boards/Task Board.md" || fail 'card Blocked without its Owner event'
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'started after the interruption'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  [[ "$(find "${state}/outbox/pending" -name "${id}-*-blocked.edn" 2>/dev/null | wc -l)" == 1 ]] ||
+    fail 'expected exactly one Owner event for the resume block'
+  [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'resume record not cleared'
+}
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.
 mapfile -t cases <"${ROOT_DIR}/tests/codex-workspace/task-board-runner-cases.txt"
