@@ -416,3 +416,40 @@ it('仕様7: 古い発言を後から再確認して返事を回収しても、�
   expect(conv.get('req-00028')?.reply?.text).toBeTruthy()
   expect(conv.lastExchange?.text).toBe('新しい話')
 })
+
+it.each([400, 422, 500])(
+  '仕様8（類）: 送った可能性がある後の照合で受付前の失敗（%i）が返ったら failed で確定せず unknown/delivery_conflict、次の発言は別 session',
+  async (code) => {
+    const h = fakeHermes()
+    h.s.loseAck = 1
+    h.s.thenStatus = code
+    const conv = make(h, { baseMs: 5, maxMs: 10, windowMs: 60 })
+    conv.submit(text('req-00031'), 'inst')
+    await until(() => conv.get('req-00031')?.status !== 'pending')
+    // 500 は不通として照合を続け、期限で delivery_unconfirmed。それ以外は照合の食い違いとして delivery_conflict。
+    expect(conv.get('req-00031')).toMatchObject({
+      status: 'unknown',
+      error: code === 500 ? 'delivery_unconfirmed' : 'delivery_conflict',
+    })
+    h.s.postStatus = null
+    const next = conv.submit(text('req-00032', '次の話'), 'inst')
+    if ('error' in next) throw Error()
+    expect(next.sessionId).not.toBe(conv.get('req-00031')?.sessionId)
+  },
+)
+
+it('仕様5: 照会の不通（Hermes 側で 3 分待つ）があっても、自動照合は送り始めから 8 分で打ち切る（家の画面の 11 分より前）', async () => {
+  const h = fakeHermes()
+  h.s.autoComplete = false
+  const conv = make(h, { baseMs: 5, maxMs: 10, windowMs: 480_000 }, () => Date.now() + h.s.clock)
+  conv.submit(text('req-00033'), 'inst')
+  await until(() => conv.get('req-00033')?.runId === 'run1')
+  h.s.up = false
+  await new Promise((r) => setTimeout(r, 10))
+  h.s.clock += 200_000
+  await until(() => conv.get('req-00033')?.delivery?.phase === 'confirming')
+  h.s.clock += 290_000
+  await until(() => conv.get('req-00033')?.status !== 'pending')
+  expect(conv.get('req-00033')).toMatchObject({ status: 'unknown', error: 'delivery_unconfirmed' })
+  expect(runsCreated(h)).toBe(1)
+})

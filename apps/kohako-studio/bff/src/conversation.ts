@@ -935,9 +935,12 @@ export function createConversation({
           timer.unref?.()
           entry.wake = done
         })
-      // again: 手動再試行の照合。前の照合で送った可能性があるので、最初の再送の 409 も受付済みの別内容とみなす。
+      // again: 手動再試行の照合。前の照合で送った可能性がある。
+      // 自動照合は照合を始めた時（送り始め・手動再試行の時）から windowMs で打ち切る。最初の不通から数えると、
+      // 照会の不通を Hermes 側で POLL_OUTAGE_MS 待った分だけ家の画面の照会期限（11 分）を超えるため。
       const deliver = async (route: RunOptions['route'], again = false): Promise<RunResult> => {
         recoverable = false
+        const deadline = now() + windowMs
         let since: number | undefined,
           attempts = 0,
           wait = baseMs
@@ -952,7 +955,9 @@ export function createConversation({
               : { status: 'failed', error: 'hermes_unavailable' }
         }
         for (;;) {
-          const startedAt = now()
+          const startedAt = now(),
+            maybeSent = !!entry.sent || again
+          let acceptedNow = false
           // key（session と requestId から決まる）・本文・instructions・モデル指定は毎回同じ。Hermes は受付済みなら元の run を返す。
           const result = await hermes.run(
             input.requestId,
@@ -962,6 +967,7 @@ export function createConversation({
             onApproval,
             undefined,
             (runId) => {
+              acceptedNow = true
               entry.sent = true
               entry.firstPostAt ??= startedAt
               onRun(runId)
@@ -976,19 +982,21 @@ export function createConversation({
           } else if (result.status === 'failed' && result.error === '429') entry.firstPostAt ??= startedAt
           if (!kind) {
             entry.delivery = undefined
-            // 同じ本文の照合で 409 は起きないはず。受付済みの別内容とみなし、確認できないまま終える（再確認も受けない）。
-            if ((attempts > 0 || again) && result.status === 'failed' && result.error === '409')
+            // 送った可能性がある後（前の試行・前の照合）に、この試行で run を受け取れないまま failed（409・400・toolsets_open など）が
+            // 返ったら、先の run が動いている可能性を否定できない。どの失敗でも failed で確定せず受付不明として終える（再確認も受けない）。
+            // 列挙ではなく既定で閉じる: 「この試行で run_id を受け取った後の run 自体の失敗」だけが確定した failed。
+            if (result.status === 'failed' && !acceptedNow && (maybeSent || (attempts > 0 && result.error === '409')))
               return { status: 'unknown', error: 'delivery_conflict' }
             return result
           }
           if (entry.cancelRequested) return giveUp()
           since ??= now()
-          if (now() - since >= windowMs) return giveUp()
+          if (now() >= deadline) return giveUp()
           attempts++
           entry.delivery = { phase: entry.sent ? 'confirming' : 'reconnecting', since, attempts }
           save()
           console.warn(`kohako_web_conv delivery_waiting phase=${entry.delivery.phase} attempts=${attempts}`)
-          await pause(Math.min(wait, since + windowMs - now()))
+          await pause(Math.min(wait, deadline - now()))
           wait = Math.min(wait * 2, maxMs)
           if (entry.cancelRequested) return giveUp()
         }
