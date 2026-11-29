@@ -3,6 +3,8 @@ WORKDIR /src
 COPY web/package*.json ./
 RUN npm ci
 COPY web/ ./
+# web のテスト (dolls.test.ts) は ../nginx.conf の旧い人形名の表を突き合わせる。/src の一つ上に置く (BOXP-793)
+COPY nginx.conf /nginx.conf
 RUN npm run typecheck && npm run check && npm test && npm run build
 
 # 試作候補: candidates/fetch.sh が取り出した各版を /kohako/candidates/<id>/ 用に個別ビルドする。
