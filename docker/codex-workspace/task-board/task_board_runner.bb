@@ -5338,8 +5338,9 @@
                   (str/replace #"[\r\n\t]+" " ")
                   ;; Authorization header in any shape: the name may be prefixed (HTTP_, Proxy-) and
                   ;; closed by a quote (JSON, escaped JSON), separated by ':' or '='; a quoted value is
-                  ;; redacted through its closing quote, an unquoted one with its auth scheme.
-                  (str/replace #"(?i)(\b[A-Z0-9_-]*authorization(?:\\?[\"'])?\s*[=:]\s*)(?:\\?\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|(?:(?:bearer|basic|token|digest|negotiate|ntlm|hoba|mutual|vapid|scram-sha-\d+|aws4-hmac-sha256)\s+)?[^\s,;]+)" "$1[REDACTED]")
+                  ;; redacted through its closing quote; an unquoted one with any auth scheme word (not a fixed
+                  ;; list, so ApiKey or custom schemes are covered) and any following ", k=v" params.
+                  (str/replace #"(?i)(\b[A-Z0-9_-]*authorization(?:\\?[\"'])?\s*[=:]\s*)(?:\\?\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|(?:[A-Za-z][A-Za-z0-9._~+/-]*\s+)?[^\s,;]+(?:\s*,\s*[A-Za-z0-9_-]+=(?:\"(?:\\.|[^\"\\])*\"?|[^\s,;]+))*)" "$1[REDACTED]")
                   ;; The key may be closed by a quote (JSON, escaped JSON) and the value may be
                   ;; quoted with spaces inside: redact through the closing quote; a backslash escapes
                   ;; the next character, so an escaped quote does not end the value.

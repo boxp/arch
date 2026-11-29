@@ -72,7 +72,11 @@
                         ["header Authorization: Basic auth3SYNTH sent" "auth3SYNTH"]
                         ["yaml authorization = \"Token auth4SYNTH\" set" "auth4SYNTH"]
                         ["curl -H 'Proxy-Authorization: Bearer auth5SYNTH' x" "auth5SYNTH"]
-                        ["single {'authorization': 'Bearer auth6SYNTH'}" "auth6SYNTH"]]]
+                        ["single {'authorization': 'Bearer auth6SYNTH'}" "auth6SYNTH"]
+                        ["header Authorization: ApiKey auth7SYNTH sent" "auth7SYNTH"]
+                        ["header Authorization: X-Custom-Scheme auth8SYNTH, more" "auth8SYNTH"]
+                        ["header Authorization: Digest username=\"u\", response=\"auth9SYNTH\" sent" "auth9SYNTH"]
+                        ["header Authorization: Digest username=u, nonce=n1, response=auth10SYNTH sent" "auth10SYNTH"]]]
     (let [e (first (review-findings-entries "BOXP-1" "r1"
                                             (blocking-gate :blocking-items [{:severity "P1" :location "src/a.bb:1" :description desc}]) {}))]
       (is (not (str/includes? (:note e) value)) desc)
