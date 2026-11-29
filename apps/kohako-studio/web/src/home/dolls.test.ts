@@ -35,25 +35,26 @@ it('PC・横画面は 5 体、スマホ縦は 3 体まで、残りは +N（D5）
   expect(dollsView(status(six.slice(0, 5)), false, 'pc')).toMatchObject({ more: 0 })
 })
 it('絵は家の中の決まった場所だけを指し、形の違う鍵は無地にする（D3）', () => {
-  // D7・D8: 机で作業する版 2。版 1 は配備の切り替わり中のために残す。?h= は絵の中身の sha256 先頭 8 桁（BOXP-793 TD-01）。
-  const plain = './kohako/dolls/plain-v2.webp?h=0e5478a5'
-  expect(dollImage('opus', 2)).toBe('./kohako/dolls/opus-v2.webp?h=4bc2d29b')
-  expect(dollImage('opus', 1)).toBe('./kohako/dolls/opus-v1.webp?h=3b456974')
+  // D7・D8: 机で作業する版 2。版 1 は配備の切り替わり中のために残す。ファイル名の 8 桁は絵の中身の sha256 先頭 8 桁（BOXP-793 TD-01）。
+  const plain = './kohako/dolls/plain-v2.0e5478a5.webp'
+  expect(dollImage('opus', 2)).toBe('./kohako/dolls/opus-v2.4bc2d29b.webp')
+  expect(dollImage('opus', 1)).toBe('./kohako/dolls/opus-v1.3b456974.webp')
   expect(dollImage('plain', 2)).toBe(plain)
   expect(dollImage('../x', 2)).toBe(plain)
   expect(dollImage('newfamily', 2)).toBe(plain)
   expect(dollImage('opus', 3)).toBe(plain)
   expect(dollImage('opus', 0)).toBe(plain)
 })
-it('絵の URL の ?h= は置いてある絵の中身の sha256 先頭 8 桁と一致する（D8, BOXP-793 TD-01）', async () => {
-  // 同じ名前のまま絵を差し替えても、URL が変わるので保存済みの旧い絵が出ない。差し替えて表を直し忘れるとここで落ちる。
+it('絵のファイル名の 8 桁は置いてある絵の中身の sha256 先頭 8 桁と一致し、?h= は付けない（D8, BOXP-793 TD-01）', async () => {
+  // 絵の中身か版が変わるとファイル名（URL のパス）が変わるので、保存済みの旧い絵が出ない。差し替えて名前と表を直し忘れるとここで落ちる。
   const { readFileSync } = await import('node:fs')
   const { createHash } = await import('node:crypto')
   for (const key of ['fable', 'opus', 'sonnet', 'terra', 'sol', 'luna', 'astra', 'neon', 'plain'])
     for (const v of [1, 2]) {
-      const file = new URL(`../../public/kohako/dolls/${key}-v${v}.webp`, import.meta.url)
-      const h = createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 8)
-      expect(dollImage(key, v)).toBe(`./kohako/dolls/${key}-v${v}.webp?h=${h}`)
+      const url = dollImage(key, v)
+      expect(url).toMatch(new RegExp(`^\\./kohako/dolls/${key}-v${v}\\.[0-9a-f]{8}\\.webp$`))
+      const h = createHash('sha256').update(readFileSync(new URL(`../../public${url.slice(1)}`, import.meta.url))).digest('hex').slice(0, 8)
+      expect(url).toBe(`./kohako/dolls/${key}-v${v}.${h}.webp`)
     }
 })
 it('何分前の記録か（T4）', () => {
@@ -153,10 +154,14 @@ it('カードに非公式の添え書きを出さない (BOXP-766 TD-02)', () =>
 })
 
 it('家に置く絵は 9 体とも版 1・版 2 がそろっている（D7・D8）', async () => {
-  const { existsSync } = await import('node:fs')
+  const { existsSync, readdirSync } = await import('node:fs')
   for (const key of ['fable', 'opus', 'sonnet', 'terra', 'sol', 'luna', 'astra', 'neon', 'plain'])
     for (const v of [1, 2])
-      expect(existsSync(new URL(`../../public/kohako/dolls/${key}-v${v}.webp`, import.meta.url))).toBe(true)
+      expect(existsSync(new URL(`../../public${dollImage(key, v).slice(1)}`, import.meta.url))).toBe(true)
+  // 旧い名前（8 桁の無いもの）は置かない（D8）。
+  const names = readdirSync(new URL('../../public/kohako/dolls/', import.meta.url))
+  expect(names.filter((n) => !/^[a-z]+-v[12]\.[0-9a-f]{8}\.webp$/.test(n))).toEqual([])
+  expect(names).toHaveLength(18)
 })
 
 it('Obsidianで開く: 選んだ票の詳細が取れた時だけ、BOXP vault の票を開くリンク（T7, BOXP-766 TD-04）', () => {

@@ -27,8 +27,8 @@ export type DollsState = 'loading' | 'working' | 'none' | 'stale' | 'unavailable
 
 /** 家に置いてある絵（本人が採用した 9 案）。版 2 は机で作業する姿（D7）、版 1 は配備の切り替わり中のために残す（D8）。ここに無い鍵・版は無地の版 2。 */
 const art = new Set(['fable', 'opus', 'sonnet', 'terra', 'sol', 'luna', 'astra', 'neon', 'plain'])
-/** D8: 絵の中身の sha256 先頭 8 桁。URL に付けて、同じ名前のまま差し替えた絵も保存済みの旧版に負けないようにする（BOXP-793 TD-01）。
- *  絵を差し替えたらここも直す（dolls.test.ts が中身と突き合わせる）。 */
+/** D8: 絵の中身の sha256 先頭 8 桁。ファイル名に入れ、絵の中身か版が変わるたびに URL のパスを変えて、保存済みの旧版に負けないようにする（BOXP-793 TD-01）。
+ *  絵を差し替えたらファイル名とここを直す（dolls.test.ts が中身と突き合わせる）。 */
 const artHash: Record<string, string> = {
   'astra-v1': '4f9edbb7',
   'astra-v2': 'b571408c',
@@ -51,7 +51,7 @@ const artHash: Record<string, string> = {
 }
 export function dollImage(key: string, version: number): string {
   const name = art.has(key) && (version === 1 || version === 2) ? `${key}-v${version}` : 'plain-v2'
-  return `./kohako/dolls/${name}.webp?h=${artHash[name]}`
+  return `./kohako/dolls/${name}.${artHash[name]}.webp`
 }
 
 /** 状態（3 章）と、いま並べる人形・「+N」の数（D5）。 */
