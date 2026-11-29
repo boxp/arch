@@ -124,6 +124,17 @@
         (log! (str "localllm docs module unavailable (" localllm-docs-module-path "): " (.getMessage e)))
         false))))
 
+(defn record-task-board-event-strict!
+  "Like record-task-board-event!, but a failed outbox write throws, so a
+  caller that must not lose the notification can keep its retry state
+  (BOXP-826 resume check). A duplicate inside the dedupe window is success."
+  [ticket-id run-id from-status to-status result]
+  (when (and (= "true" (env "CODEX_TASK_BOARD_EVENTS_ENABLED" "true")) @events-module-loaded?)
+    (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_RESUME_EVENT"))
+      ;; Deterministic black-box failure hook; unset in deployment.
+      (throw (ex-info "forced resume event write failure" {})))
+    ((resolve 'task-board-events/record-run-event!) ticket-id run-id from-status to-status result)))
+
 (defn record-task-board-event!
   "Record a minimal event after a run's final transition was committed. Only
   blocked / done transitions are triggers; the module skips the rest."
@@ -6325,15 +6336,24 @@
         (cond
           (#{:invalid :unapproved} kind)
           (let [rev (new-rev)
-                category (str "assignment-" (name kind))]
+                category (str "assignment-" (name kind))
+                marker (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
+                            "; transition-id=" ticket-id "/" run-id "/resume;")]
+            ;; The Owner-facing reason and the notification are written
+            ;; before the card and ticket (codex review of arch#15920): once
+            ;; the new revision is on them, a repeat of this check sees
+            ;; :superseded and would drop the record with neither. A failure
+            ;; here keeps the record and the card as they were, so the next
+            ;; tick repeats the whole transition; the marker and the event
+            ;; dedupe keep the repeat to one Note and one event.
+            (append-note-once! ticket-id marker
+                               (str marker " at=" (now-str)
+                                    "; category=" category
+                                    "; reason=中断した run の再開時確認: " (sanitize-blocker-reason (assignment-block-note t))
+                                    (blocker-contract category)))
+            (record-task-board-event-strict! ticket-id run-id from-status "blocked" "blocked")
             (move-card! ticket-id "blocked" "boxp" rev)
             (update-frontmatter! ticket-id {:status "blocked" :assignee "boxp" :board_rev rev})
-            (append-note! ticket-id (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
-                                         "; transition-id=" ticket-id "/" run-id "/resume; at=" (now-str)
-                                         "; category=" category
-                                         "; reason=中断した run の再開時確認: " (sanitize-blocker-reason (assignment-block-note t))
-                                         (blocker-contract category)))
-            (record-task-board-event! ticket-id run-id from-status "blocked" "blocked")
             (done!)
             (log! (str "not starting " ticket-id ": " category " found when resuming after run " run-id))
             true)

@@ -8468,6 +8468,45 @@ TASK_BOARD_REVIEW_PR: none' run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2
   [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'unreadable record removed'
   ! grep -q "started from" "${vault}/Tickets/${id}.md" || fail 'start transition written over an unreadable record'
 }
+
+# BOXP-826 (codex review of arch#15920): when the Notes or the event write of a
+# resume Blocked transition fails, the card and ticket keep their revision and
+# the record stays, so the next tick repeats the transition with one Note and
+# one Owner event instead of dropping the record as superseded.
+test_handoff_resume_block_write_failure() {
+  local tmp vault state bin id hook
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}/assignment-runs"
+  make_fake_codex "${bin}"
+  for pair in BOXP-876:CODEX_TASK_BOARD_TEST_FAIL_BLOCKER_NOTE BOXP-877:CODEX_TASK_BOARD_TEST_FAIL_RESUME_EVENT; do
+    id="${pair%%:*}"
+    hook="${pair#*:}"
+    write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::ready assignee::boxp"
+    write_ticket "${vault}" "${id}" ready boxp
+    printf '{:run-id "20260101T000000Z" :agent "codex" :start-rev nil}\n' >"${state}/assignment-runs/${id}.edn"
+    (
+      export "${hook}=true"
+      PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick-${id}" 2>&1
+    )
+    [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail "${id}: record removed after a failed ${hook} write"
+    ! grep -q '^status: blocked$' "${vault}/Tickets/${id}.md" || fail "${id}: ticket Blocked without its ${hook} write"
+    ! grep -q "${id}:.*status::blocked" "${vault}/Boards/Task Board.md" || fail "${id}: card Blocked without its ${hook} write"
+    PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2-${id}" 2>&1
+    [[ ! -e "${tmp}/starts" ]] || fail "${id}: started after the interruption"
+    assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+    assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::blocked"
+    assert_ticket_card_rev_match "${vault}" "${id}"
+    [[ "$(grep -c "transition-id=${id}/20260101T000000Z/resume;" "${vault}/Tickets/${id}.md")" == 1 ]] ||
+      fail "${id}: expected exactly one resume Blocked note"
+    [[ "$(find "${state}/outbox/pending" -name "${id}-*-blocked.edn" 2>/dev/null | wc -l)" == 1 ]] ||
+      fail "${id}: expected exactly one Owner event for the resume block"
+    [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail "${id}: resume record not cleared"
+  done
+}
+
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.
 mapfile -t cases <"${ROOT_DIR}/tests/codex-workspace/task-board-runner-cases.txt"

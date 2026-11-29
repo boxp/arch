@@ -170,7 +170,7 @@
         record (str state "/assignment-runs/BOXP-1.edn")]
     ;; No event or ledger record leaves the fixture (those modules use their own root).
     (with-redefs [vault (constantly vault) root (constantly state)
-                  record-task-board-event! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+                  record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
       (binding [*err* (java.io.StringWriter.)]
         (with-redefs [move-card! (fn [& _] (throw (ex-info "crash before the lane move" {})))]
           (is (true? (resume-assignment-check! "BOXP-1" {:run-id "20260102T000000Z"}))
