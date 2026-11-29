@@ -8390,6 +8390,46 @@ test_handoff_resume_check_after_interruption() {
   [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'a finished run left its start record'
 }
 
+# Spec: 再開時の確認 (codex review of arch#15920). The check runs for every card
+# whose interrupted run left its record, also when the current assignee would
+# not start a run (boxp, an invalid value): it ends Blocked / boxp with an
+# event, never left in its lane. The record is removed only by a path that
+# judged and wrote the assignment.
+test_handoff_resume_check_without_candidate() {
+  local tmp vault state bin id
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}/assignment-runs"
+  make_fake_codex "${bin}"
+  for pair in BOXP-871:boxp BOXP-872:nobody-model; do
+    id="${pair%%:*}"
+    local who="${pair#*:}"
+    write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::ready assignee::${who}"
+    write_ticket "${vault}" "${id}" ready "${who}"
+    printf '{:run-id "20260101T000000Z" :agent "codex" :start-rev nil}\n' >"${state}/assignment-runs/${id}.edn"
+    PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick-${id}" 2>&1
+    [[ ! -e "${tmp}/starts" ]] || fail "${id}: started after the interruption"
+    assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+    assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+    assert_file_contains "${vault}/Tickets/${id}.md" '中断した run の再開時確認'
+    assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::blocked"
+    assert_ticket_card_rev_match "${vault}" "${id}"
+    [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail "${id}: resume record not cleared"
+    ls "${state}"/outbox/pending/${id}-*-blocked.edn >/dev/null 2>&1 || fail "${id}: no Owner event for the resume block"
+  done
+
+  # A run whose lifecycle failed before the assignment judgement keeps its record.
+  id=BOXP-873
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: keep]] #ticket status::in-progress assignee::codex"
+  write_ticket "${vault}" "${id}" in-progress codex
+  PATH="${bin}:$PATH" CODEX_FAKE_HOOK="chmod a-w '${vault}/Tickets/${id}.md' '${vault}/Tickets' '${vault}/Boards/Task Board.md' '${vault}/Boards'" \
+    CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick-keep" 2>&1 || true
+  chmod u+w "${vault}/Tickets" "${vault}/Tickets/${id}.md" "${vault}/Boards" "${vault}/Boards/Task Board.md"
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'a run that could not write its assignment judgement cleared its record'
+}
+
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.
 mapfile -t cases <"${ROOT_DIR}/tests/codex-workspace/task-board-runner-cases.txt"

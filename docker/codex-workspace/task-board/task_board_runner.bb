@@ -6194,7 +6194,8 @@
 (defn end-assignment-transition
   "`assignment-transition` on the ticket and card as they are now (called
   inside the lifecycle commit's ticket guard). `revision` is the result of
-  `superseded-revision`. An unreadable state keeps the previous behaviour."
+  `superseded-revision`. An unreadable state is :unchecked (fail-closed: the
+  caller neither continues nor supersedes on it)."
   [ticket-id start-assignee revision {:keys [handoffs continue-ready?]}]
   (try
     (let [text (slurp (str (ticket-path ticket-id)))
@@ -6215,7 +6216,7 @@
       (assoc t :revision revision :from start-assignee :card-status (:status card) :end (:assignee fm)))
     (catch Exception e
       (log! (str "assignment transition check failed for " ticket-id ": " (.getMessage e)))
-      (when revision {:kind :superseded :revision revision}))))
+      {:kind :unchecked :revision revision})))
 
 (defn assignment-block-note [{:keys [kind from to reason]}]
   ;; `to` can come from the final message: never copy it unless it is a name.
@@ -6333,12 +6334,39 @@
             (done!)
             true)
 
+          (= :unchecked kind)
+          (do (log! (str "not starting " ticket-id ": the assignment after run " run-id " could not be checked; the record is kept"))
+              true)
+
           :else (do (done!) false)))))
   (catch Exception e
     ;; The record is kept, so the next tick repeats the check; starting the
     ;; run here would let an unchecked assignee run (codex review).
     (log! (str "resume assignment check failed for " ticket-id "; not starting this tick: " (.getMessage e)))
     true)))
+
+;; BOXP-826 (codex review of arch#15920): the resume check is not attached to
+;; the paths that may start a run. A record of an earlier run whose lock is no
+;; longer live is judged first for every card, also when the current assignee
+;; or lane would not start anything (boxp, an invalid value, Done), so no
+;; assignee change made while the run was interrupted stays unjudged.
+(defn pending-assignment-check?
+  [ticket-id]
+  (when-let [{:keys [run-id]} (read-assignment-run ticket-id)]
+    (let [lock (try (read-edn-file (lock-path ticket-id) nil) (catch Exception _ ::corrupt))]
+      (or (nil? lock) (= ::corrupt lock) (not= run-id (:run-id lock)) (stale-lock? lock)))))
+
+(defn resume-assignment-gate!
+  "Run the resume check of `ticket-id` under its own ticket lock when a record
+  is pending. Returns true when this tick must not start the ticket (the card
+  was handed over or stopped, the check failed, or the lock is held)."
+  [ticket-id lane]
+  (if-not (pending-assignment-check? ticket-id)
+    false
+    (if-let [lock (acquire-lock! ticket-id :assignment-check lane)]
+      (try (boolean (resume-assignment-check! ticket-id lock))
+           (finally (release-lock! ticket-id lock)))
+      true)))
 
 (defn record-superseded! [ticket-id run-id action agent lane result exit review-gate revision]
   ;; :superseded, not :succeeded / :blocked: the lane was left to the newer
@@ -6552,6 +6580,7 @@
          true)))))
 
 (defn process-card-inner! [{:keys [ticket-id lane status] :as card}]
+  (when-not (resume-assignment-gate! ticket-id lane)
   (let [fm (ticket-frontmatter ticket-id)
         assignee (:assignee fm)
         start-rev (:board_rev fm)
@@ -6624,7 +6653,11 @@
                 ;; Set once a localllm docs-edit wrote its target notes inside
                 ;; this commit; a later failure of the lane / frontmatter /
                 ;; Notes transition rolls that write back (Blocked == unapplied).
-                docs-applied? (atom false)]
+                docs-applied? (atom false)
+                ;; BOXP-826 (fail-closed): set only by a path that judged the
+                ;; assignment at the end and wrote its result. Otherwise the
+                ;; start record stays and the next tick repeats the judgement.
+                assignment-settled? (atom false)]
             (try
               ;; The start transition (lane, frontmatter, start Note) is a
               ;; lifecycle commit as well: a TERM that lands right after the
@@ -6814,6 +6847,8 @@
                       review-gate (cond-> review-gate assignment-block (assoc :assignment-block assignment-block))
                       next-status (if assignment-block "blocked" next-status)]
                 (cond
+                  (= :unchecked (:kind transition))
+                  (throw (ex-info "the end-of-run assignment could not be checked" {}))
                   (= :superseded (:kind transition))
                   (record-superseded! ticket-id run-id action assignee effective-lane result exit review-gate (:revision transition))
                   (:direct? transition)
@@ -6960,6 +6995,7 @@
                                              (= "blocked" next-status) "blocked"
                                              :else "succeeded")
                                            {:result (if (= "done" next-status) result (if (= "held" (get-in (read-edn-file (fs/path dir "summary.edn") {}) [:todo :gate])) "continue" result)) :exit_code exit :idle_timeout (boolean idle-timeout?)})))))))
+                (reset! assignment-settled? true)
                 true)
               (catch Exception e
                 ;; BOXP-737 (spec R10): the ownership check and the writes of the
@@ -7009,8 +7045,9 @@
                                      (end-assignment-transition ticket-id assignee revision
                                                                 {:handoffs [] :continue-ready? false}))
                         assignment-block (when (#{:invalid :unapproved} (:kind transition)) transition)]
-                  (if (and revision (not assignment-block))
-                    (record-superseded! ticket-id (:run-id lock) action assignee effective-lane nil nil nil revision)
+                  (if (and revision (= :superseded (:kind transition)))
+                    (do (record-superseded! ticket-id (:run-id lock) action assignee effective-lane nil nil nil revision)
+                        (reset! assignment-settled? true))
                     (do
                     (when assignment-block
                       (log! (str "run " (:run-id lock) " for " ticket-id " failed (" (sanitize-blocker-reason (.getMessage e))
@@ -7038,7 +7075,8 @@
                     (if (block-ticket! ticket-id (:run-id lock) action nil nil
                                        (when assignment-block {:assignment-block assignment-block})
                                        (when-not assignment-block e) nil)
-                      (do (record-task-board-event! ticket-id (:run-id lock) status "blocked" nil)
+                      (do (reset! assignment-settled? true)
+                          (record-task-board-event! ticket-id (:run-id lock) status "blocked" nil)
                           (record-ai-ops-finish! ticket-id (:run-id lock) assignee action (ai-ops-run-lane status) "blocked" "blocked" {}))
                       (restore-card-state! ticket-id status assignee))))))))
                 true)
@@ -7061,10 +7099,11 @@
                 (reset! stop? true)
                 @hb
                 (when-not @keep-lock?
-                  (clear-assignment-run! ticket-id (:run-id lock))
+                  (when @assignment-settled?
+                    (clear-assignment-run! ticket-id (:run-id lock)))
                   (release-lock! ticket-id lock))
                 (when @committing?
-                  (swap! committing-cards dec))))))))))
+                  (swap! committing-cards dec)))))))))))
 
 (defn ticket-assignee [ticket-id]
   (let [path (ticket-path ticket-id)]
@@ -7091,8 +7130,9 @@
          (filter (fn [{:keys [ticket-id] :as card}]
                    (and (not (duplicates ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
                         (let [assignee (ticket-assignee ticket-id)]
-                          (and assignee (not (rev-mismatch? card (ticket-frontmatter ticket-id)))
-                               (some? (candidate-action card assignee)))))))
+                          (or (pending-assignment-check? ticket-id)
+                              (and assignee (not (rev-mismatch? card (ticket-frontmatter ticket-id)))
+                                   (some? (candidate-action card assignee))))))))
          vec)))
 
 ;; ---------------------------------------------------------------------------
