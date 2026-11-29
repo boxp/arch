@@ -8632,7 +8632,7 @@ test_handoff_end_block_write_failure() {
   bin="${tmp}/bin"
   mkdir -p "${bin}"
   make_fake_codex "${bin}"
-  for id in BOXP-882 BOXP-883; do
+  for id in BOXP-882 BOXP-883 BOXP-884; do
     handoff_setup "${vault}" "${id}"
     rm -f "${tmp}/starts"
     if [[ "${id}" == BOXP-882 ]]; then
@@ -8641,6 +8641,12 @@ test_handoff_end_block_write_failure() {
         CODEX_TASK_BOARD_TEST_FAIL_RESUME_TICKET_WRITE=true \
         CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick1-${id}" 2>&1
       [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail "${id}: start record removed after a failed Blocked write"
+    elif [[ "${id}" == BOXP-884 ]]; then
+      # Rev-less change on the exception path (no newer revision).
+      hook="sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'; sed -i 's/assignee::codex\$/assignee::codex-sol/' '${vault}/Boards/Task Board.md'"
+      PATH="${bin}:$PATH" CODEX_FAKE_HOOK="${hook}" CODEX_TASK_BOARD_TEST_FAIL_BLOCKED_STATE_UPDATE=true \
+        CODEX_TASK_BOARD_TEST_FORCE_RUNNER_EXCEPTION=true \
+        CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick1-${id}" 2>&1
     else
       hook="env -u CODEX_TASK_BOARD_TICKET bb '${HELPER}' update ${id} --vault '${vault}' --lane Ready --note 'owner lane change' >/dev/null; sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'"
       PATH="${bin}:$PATH" CODEX_FAKE_HOOK="${hook}" CODEX_TASK_BOARD_TEST_FAIL_BLOCKED_STATE_UPDATE=true \

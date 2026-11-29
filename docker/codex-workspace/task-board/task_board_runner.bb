@@ -7185,13 +7185,26 @@
                         ;; does not end the run as superseded on its own; the
                         ;; assignee is compared with the one written with that
                         ;; revision first, as on the normal end.
-                        transition (when revision
-                                     (end-assignment-transition ticket-id assignee revision
-                                                                {:handoffs [] :continue-ready? false}))
-                        assignment-block (when (#{:invalid :unapproved} (:kind transition)) transition)]
-                  (if (and revision (= :superseded (:kind transition)))
+                        ;; The assignee is compared also without a newer
+                        ;; revision: a rev-less change made during the run is
+                        ;; judged here as on the normal end, so a failed Blocked
+                        ;; write never restores the start assignee over it
+                        ;; (codex review of arch#15920).
+                        transition (cond->> (end-assignment-transition ticket-id assignee revision
+                                                                       {:handoffs [] :continue-ready? false})
+                                     @docs-applied? (docs-applied-transition assignee))
+                        assignment-block (when (#{:invalid :unapproved :docs-assignee-changed} (:kind transition)) transition)
+                        unchecked? (= :unchecked (:kind transition))]
+                  (cond
+                    (= :superseded (:kind transition))
                     (do (record-superseded! ticket-id (:run-id lock) action assignee effective-lane nil nil nil revision)
                         (reset! assignment-settled? true))
+                    (:direct? transition)
+                    (do (log! (str "run " (:run-id lock) " for " ticket-id " failed (" (sanitize-blocker-reason (.getMessage e))
+                                   ") after an approved handoff to " (:to transition) "; handing it over"))
+                        (record-direct-handoff! ticket-id (:run-id lock) action assignee effective-lane nil nil nil transition)
+                        (reset! assignment-settled? true))
+                    :else
                     (do
                     (when assignment-block
                       (log! (str "run " (:run-id lock) " for " ticket-id " failed (" (sanitize-blocker-reason (.getMessage e))
@@ -7222,8 +7235,16 @@
                       (do (reset! assignment-settled? true)
                           (record-task-board-event! ticket-id (:run-id lock) status "blocked" nil)
                           (record-ai-ops-finish! ticket-id (:run-id lock) assignee action (ai-ops-run-lane status) "blocked" "blocked" {}))
-                      (if assignment-block
+                      (cond
+                        assignment-block
                         (plan-block-after-failed-end-block! ticket-id (:run-id lock) status assignment-block)
+                        ;; The assignee could not be read: do not write the
+                        ;; start one back; the start record stays and the
+                        ;; next lock's resume check judges the ticket again.
+                        unchecked?
+                        (log! (str "run " (:run-id lock) " for " ticket-id
+                                   ": the assignee could not be checked after a failure; keeping the start record for the resume check"))
+                        :else
                         (restore-card-state! ticket-id status assignee)))))))))
                 true)
               (finally
