@@ -1,0 +1,15 @@
+impl	AtMostOneRun	ok
+impl	UnsentIsTrue	ok
+impl	ReplyFromRun	ok
+impl	NeverDone	violated
+impl	NeverRecoveredAfterLostAck	violated
+bad-new-key	AtMostOneRun	violated
+bad-new-key	UnsentIsTrue	ok
+bad-new-key	ReplyFromRun	ok
+bad-new-key	NeverDone	violated
+bad-new-key	NeverRecoveredAfterLostAck	violated
+bad-unsent-claim	AtMostOneRun	ok
+bad-unsent-claim	UnsentIsTrue	violated
+bad-unsent-claim	ReplyFromRun	ok
+bad-unsent-claim	NeverDone	violated
+bad-unsent-claim	NeverRecoveredAfterLostAck	violated
