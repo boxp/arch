@@ -2,6 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { createHermes } from './hermes.js'
 
+const SURFACE = 'home'
 const allowed = ['file', 'memory']
 function fake(toolsets: () => Response | Promise<Response>) {
   const calls: string[] = []
@@ -45,7 +46,14 @@ it('Hermes に toolset が増えた・減った時は警告を出して送る（
   expect(await h.execute(run)).toEqual({ status: 'done', text: 'ok' })
   expect(f.calls).toContain('POST /v1/runs')
   expect(warn).toHaveBeenCalledTimes(1)
-  expect(String(warn.mock.calls[0][0])).toMatch(/added=kohako-hikae missing=memory/)
+  expect(JSON.parse(String(warn.mock.calls[0][0]))).toEqual({
+    level: 'warn',
+    event: 'hermes_toolsets_warning',
+    surface: SURFACE,
+    reason: 'mismatch',
+    added: 'kohako-hikae',
+    missing: 'memory',
+  })
 })
 it('応答の形が読めない時（404・data が配列でない）も警告を出して送る', async () => {
   for (const body of [() => new Response('{}', { status: 404 }), () => Response.json({ data: 'x' })]) {
@@ -60,6 +68,11 @@ it('応答の形が読めない時（404・data が配列でない）も警告�
     })
     expect(await h.execute(run)).toEqual({ status: 'done', text: 'ok' })
     expect(warn).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(String(warn.mock.calls[0][0]))).toMatchObject({
+      event: 'hermes_toolsets_warning',
+      surface: SURFACE,
+      reason: 'unreadable',
+    })
     vi.restoreAllMocks()
   }
 })
@@ -99,4 +112,49 @@ it('確認と警告は 10 分に 1 回まで', async () => {
   await h.execute(run)
   expect(f.calls.filter((c) => c === 'GET /v1/toolsets')).toHaveLength(2)
   expect(warn).toHaveBeenCalledTimes(2)
+})
+it('同時に来た発言でも確認と警告は 1 回だけ', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  let release: () => void = () => {}
+  const gate = new Promise<void>((r) => {
+    release = r
+  })
+  const f = fake(async () => {
+    await gate
+    return list('file', 'kohako-hikae')
+  })
+  const h = createHermes({
+    url: 'http://h',
+    key: 'k',
+    fetch: f.fetcher,
+    allowedToolsets: allowed,
+    sleep: async () => {},
+  })
+  const a = h.execute(run)
+  const b = h.execute(run)
+  release()
+  expect(await a).toEqual({ status: 'done', text: 'ok' })
+  expect(await b).toEqual({ status: 'done', text: 'ok' })
+  expect(f.calls.filter((c) => c === 'GET /v1/toolsets')).toHaveLength(1)
+  expect(warn).toHaveBeenCalledTimes(1)
+})
+it('Hermes に届かない時は警告を出さず（接続障害と区別）、次の発言で確認し直す', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  let down = true
+  const f = fake(() => {
+    if (down) throw Error('network')
+    return list('memory', 'file')
+  })
+  const h = createHermes({
+    url: 'http://h',
+    key: 'k',
+    fetch: f.fetcher,
+    allowedToolsets: allowed,
+    sleep: async () => {},
+  })
+  expect(await h.execute(run)).toEqual({ status: 'failed', error: 'hermes_unavailable' })
+  down = false
+  expect(await h.execute(run)).toEqual({ status: 'done', text: 'ok' })
+  expect(f.calls.filter((c) => c === 'GET /v1/toolsets')).toHaveLength(2)
+  expect(warn).not.toHaveBeenCalled()
 })
