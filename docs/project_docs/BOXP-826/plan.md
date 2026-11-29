@@ -34,3 +34,9 @@ Owner は選択 1（本人が引き継ぎ先を明示した場合に限り、担
 - 担当 process が票とカードの rev まで偽造する書き換え（Owner の helper 更新と区別できない）。
 - Obsidian Sync の後勝ち同期など実際の並行性。
 - run 外で票に書かれた無効な担当の Blocked 化（BOXP-824 案 R4 の run 外部分）。現行どおり着手候補にしないだけ。
+
+## codex review 指摘への対応（P1 2件）
+
+- localllm の文書更新を適用した run でも担当の判定をする。超過と引き継ぎはせず、開始時と違う担当なら Blocked・boxp（`docs-applied-transition`）。回帰: `localllm-docs-test.sh` の `test_assignee_changed_during_a_docs_run_blocks`。
+- 再開時確認の記録は遷移を書き終えてから消す。失敗したらその tick は着手しない。回帰: `task-board-handoff-test.bb` の `resume-record-survives-a-failed-transition`。
+- どちらのテストも修正前の runner では失敗し、修正後は通る。

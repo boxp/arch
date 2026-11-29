@@ -40,7 +40,7 @@ class PartitionTest(unittest.TestCase):
         script = (ROOT / 'tests/codex-workspace/localllm-docs-test.sh').read_text()
         definitions = set(re.findall(r'^(test_\w+)\(\) \{', script, re.M))
         def validate(items):
-            if len(items) != 85 or len(set(items)) != len(items) or set(items) != definitions:
+            if len(items) != 86 or len(set(items)) != len(items) or set(items) != definitions:
                 raise ValueError('missing, duplicate or unknown localllm case')
             if collections.Counter(items[::2] + items[1::2]) != collections.Counter(items):
                 raise ValueError('partition coverage error')

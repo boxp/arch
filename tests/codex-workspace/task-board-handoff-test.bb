@@ -132,5 +132,58 @@
     (testing "an approval without the handoff phrase"
       (is (= {} (handoff-basis (add-condition base-ticket "承認" "claude-opus を使ってよい" "hermes-agent" :reply-id "r1")))))))
 
+;; ---------------------------------------------------------------------------
+;; A localllm docs write already applied (spec: 「文書更新を適用した run」).
+;; It keeps its journaled transition, but an assignee that differs from the
+;; start one is never written back with it: Blocked / boxp instead.
+
+(deftest docs-applied-run
+  (let [f #(select-keys (docs-applied-transition "localllm" %) [:kind :from :to])]
+    (testing "a newer revision that kept the start assignee: the journaled transition"
+      (is (= {:kind :normal} (f {:kind :superseded :end "localllm"}))))
+    (testing "a newer revision with another assignee: nobody is started"
+      (is (= {:kind :docs-assignee-changed :from "localllm" :to "claude-opus"}
+             (f {:kind :superseded :end "claude-opus"}))))
+    (testing "an approved direct change is not made together with the docs transition"
+      (is (= {:kind :docs-assignee-changed :from "localllm" :to "claude-opus"}
+             (f {:kind :handoff :to "claude-opus" :basis "CD-01" :direct? true}))))
+    (testing "the rest of the table is unchanged"
+      (is (= {:kind :unapproved :to "claude-opus"} (f {:kind :unapproved :to "claude-opus"})))
+      (is (= {:kind :invalid :to "x"} (f {:kind :invalid :to "x"})))
+      (is (= {:kind :normal} (f {:kind :normal}))))))
+
+;; ---------------------------------------------------------------------------
+;; 再開時の確認: the start record is removed only after the transition is durable.
+
+(defn resume-fixture []
+  (let [dir (str (fs/create-temp-dir {:prefix "handoff-resume-"}))
+        vault (str dir "/vault") state (str dir "/state")]
+    (fs/create-dirs (str vault "/Tickets")) (fs/create-dirs (str vault "/Boards")) (fs/create-dirs (str state "/assignment-runs"))
+    (spit (str vault "/Boards/Task Board.md")
+          "# Task Board\n\n## Ready\n\n## In Progress\n- [ ] [[Tickets/BOXP-1|BOXP-1: t]] #ticket status::in-progress assignee::codex-sol\n\n## Blocked\n\n## Done\n")
+    (spit (str vault "/Tickets/BOXP-1.md") (str/replace base-ticket "assignee: claude-fable" "assignee: codex-sol"))
+    (spit (str state "/assignment-runs/BOXP-1.edn") "{:run-id \"20260101T000000Z\" :agent \"codex\" :start-rev nil}\n")
+    {:vault vault :state state}))
+
+(deftest resume-record-survives-a-failed-transition
+  (let [{:keys [vault state]} (resume-fixture)
+        record (str state "/assignment-runs/BOXP-1.edn")]
+    ;; No event or ledger record leaves the fixture (those modules use their own root).
+    (with-redefs [vault (constantly vault) root (constantly state)
+                  record-task-board-event! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+      (binding [*err* (java.io.StringWriter.)]
+        (with-redefs [move-card! (fn [& _] (throw (ex-info "crash before the lane move" {})))]
+          (is (true? (resume-assignment-check! "BOXP-1" {:run-id "20260102T000000Z"}))
+              "a failed check does not start the unchecked assignee")
+          (is (fs/exists? record) "the record stays for the next lock"))
+        (testing "the next lock repeats the check and stops the unapproved assignee"
+          (is (true? (resume-assignment-check! "BOXP-1" {:run-id "20260103T000000Z"})))
+          (is (re-find #"(?m)^assignee: boxp$" (slurp (str vault "/Tickets/BOXP-1.md"))))
+          (is (not (fs/exists? record))))
+        (testing "a repeat after the writes does nothing"
+          (spit record "{:run-id \"20260101T000000Z\" :agent \"codex\" :start-rev nil}\n")
+          (is (false? (resume-assignment-check! "BOXP-1" {:run-id "20260104T000000Z"})))
+          (is (not (fs/exists? record))))))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
