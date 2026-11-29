@@ -1169,6 +1169,90 @@
                     (= expected-ticket-rev (:board_rev (ticket-frontmatter ticket-id))))
            (update-frontmatter! ticket-id updates)))))))
 
+;; BOXP-814 (spec: Projects/task-board-assignment-integrity/spec.md in the
+;; vault). The ticket frontmatter assignee is the source of truth and the
+;; card's assignee:: is its display copy, but a hand edit of the ticket keeps
+;; its rev, so nothing used to copy it to the card. The runner remembers the
+;; last observation per ticket and copies the ticket assignee only on the one
+;; transition that cannot be an older mismatch or a card-side intent: both
+;; sides agreed, the rev pair is unchanged, the card is unchanged and only the
+;; ticket moved to a non-blank value.
+
+(defn- blank->nil [s] (when-not (str/blank? s) s))
+
+(defn assignee-observation
+  "{:revs [card-rev board_rev] :ticket assignee :card assignee::} of a card and its ticket frontmatter."
+  [card fm]
+  {:revs [(blank->nil (card-rev card)) (blank->nil (:board_rev fm))]
+   :ticket (blank->nil (:assignee fm))
+   :card (blank->nil (attr-value (:line card) "assignee"))})
+
+(defn assignee-projection-decision
+  ":project when the card's assignee:: must follow the ticket, else :record."
+  [prev cur]
+  (if (and prev
+           (= (:revs prev) (:revs cur))
+           (= (:ticket prev) (:card prev))
+           (= (:card prev) (:card cur))
+           (:ticket cur)
+           (not= (:ticket prev) (:ticket cur)))
+    :project
+    :record))
+
+(defn assignee-observation-path [ticket-id]
+  (fs/path (root) "assignee-observations" (str ticket-id ".edn")))
+
+(defn read-assignee-observation [ticket-id]
+  (try (let [path (assignee-observation-path ticket-id)]
+         (when (fs/exists? path)
+           (let [v (edn/read-string (slurp (str path)))]
+             (when (and (map? v) (vector? (:revs v))) v))))
+       (catch Exception _ nil)))
+
+(defn write-assignee-observation! [ticket-id observation]
+  (try
+    (when (not= observation (read-assignee-observation ticket-id))
+      (let [path (assignee-observation-path ticket-id)]
+        (fs/create-dirs (fs/parent path))
+        (spit (str path) (str (pr-str observation) "\n"))))
+    (catch Exception e
+      (log! (str "WARN: could not save the assignee observation for " ticket-id ": " (.getMessage e))))))
+
+(defn project-ticket-assignee!
+  "Write the ticket's assignee onto the card's assignee:: in one board write,
+  only when the card line is still the observed one and the ticket assignee
+  and board_rev are still the observed ones. Lock order: board mutex, vault
+  lock. Nothing else on the card or the ticket changes."
+  [ticket-id observed-line cur]
+  (locking board-mutex
+    (with-vault-writer-lock
+     (fn []
+       (let [path (board-path)
+             lines (vec (read-lines path))
+             cards (filter #(= ticket-id (:ticket-id %)) (parse-board-cards lines))
+             card (when (= 1 (count cards)) (first cards))
+             fm (ticket-frontmatter ticket-id)]
+         (if (and card
+                  (= observed-line (:line card))
+                  (= cur (assignee-observation card fm)))
+           (let [new-line (replace-or-add-attr (:line card) "assignee" (:ticket cur))]
+             (write-lines! path (assoc lines (:idx card) new-line))
+             (write-assignee-observation! ticket-id (assoc cur :card (:ticket cur)))
+             (log! (str "projected the ticket assignee of " ticket-id " onto its card: "
+                        (:card cur) " -> " (:ticket cur) " (rev unchanged)")))
+           (log! (str "assignee projection for " ticket-id " skipped: the card or ticket changed since the observation"))))))))
+
+(defn observe-assignee!
+  "Record the observation of a consistent (not held) card / ticket pair and
+  return a fn that projects the ticket assignee when the transition allows it.
+  The caller runs the fn after releasing its ticket / vault locks."
+  [card fm]
+  (let [id (:ticket-id card)
+        cur (assignee-observation card fm)]
+    (if (= :project (assignee-projection-decision (read-assignee-observation id) cur))
+      #(project-ticket-assignee! id (:line card) cur)
+      (do (write-assignee-observation! id cur) nil))))
+
 (declare only-ticket)
 
 (defn synced-card?
@@ -1345,15 +1429,19 @@
                                                           (parse-board-cards (vec (read-lines (board-path)))))]
                                              (when (= 1 (count matches)) (first matches)))]
                           (when (fs/exists? path)
-                            (let [held (sync-revision! current (ticket-frontmatter ticket-id))]
-                              (when-not held
-                                (project-ticket-status! ticket-id current))
-                              held))))))]
+                            (let [fm (ticket-frontmatter ticket-id)
+                                  held (sync-revision! current fm)]
+                              (if held
+                                held
+                                (do (project-ticket-status! ticket-id current)
+                                    (observe-assignee! current fm)))))))))]
           (when (fn? held) (held)))
-        (let [held (sync-revision! card (ticket-frontmatter ticket-id))]
+        (let [fm (ticket-frontmatter ticket-id)
+              held (sync-revision! card fm)]
           (cond
             (fn? held) (held)
-            (not held) (project-ticket-status! ticket-id card)))))))
+            (not held) (do (project-ticket-status! ticket-id card)
+                           (when-let [project (observe-assignee! card fm)] (project)))))))))
 
 (defn sync-all! []
   (sync-board-statuses!)
