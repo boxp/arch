@@ -2878,11 +2878,14 @@
 
 (defn spec-first-contract-prompt
   "BOXP-673: the standard order of work for new behaviour and behaviour changes. It asks
-  for a stated reason when the order does not apply, never for a Lean file as a form."
+  for a stated reason when the order does not apply, never for a Lean file as a form.
+  BOXP-805: the TLA+ decision is made at the same point as the Lean one; it is never required
+  unconditionally, only reasoned."
   []
   (str "Spec-first development (standard for new behaviour and behaviour changes; details: $CODEX_TASK_BOARD_VAULT/" spec-first-standard-note "):\n"
        "- Order: (1) a short Japanese spec with concrete examples in the feature's current-spec note in the Obsidian vault (find it with: bb " spec-index-module-path " show <feature> --vault \"$CODEX_TASK_BOARD_VAULT\", or list; a note marked proposal or history is not the current spec), with a state transition diagram plus conditions and exceptions when state and order matter; (2) for rules that must hold in every order over a small state machine, a Lean model and its properties; (3) tests whose expected results come from the spec or the model, not from the implementation, seen failing first; (4) the implementation, changed until they pass.\n"
        "- Keep the three claims apart: the spec is right / the model's proofs hold / the implementation agreed with the model on the enumerated sequences only. Record what the model leaves out, the enumeration depth and that real concurrency is not covered.\n"
+       "- At the same point as the Lean decision, also decide whether a TLA+ model checked with TLC is needed. Candidates: interleaving between processes or concurrent runs, retries, duplicates, interruption and resume, out-of-order events, or safety and liveness properties across steps (the Lean replay runs one operation at a time and cannot show interleavings; example: tests/codex-workspace/tla-lock-model/). TLA+ is not required by default, is not added for form, and does not replace Lean or the tests. Record in one line, in the existing spec note, PR body or Notes, whether TLA+ is used and why; if used, also the properties checked and what TLA+, Lean and the implementation tests each cover.\n"
        "- When this order or the Lean step does not apply (wording, configuration or documentation only, a plain input-output function already covered by direct tests, a flow decided by an external response, no rule that can be stated), say so in one line with the reason in the PR body or Notes. Do not attach a Lean file for form, and do not copy expected values from the implementation.\n"))
 
 (defn delegation-route? [agent]
