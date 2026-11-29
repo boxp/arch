@@ -8456,6 +8456,18 @@ test_handoff_start_record_write_failure() {
   PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: continue
 TASK_BOARD_REVIEW_PR: none' run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
   [[ -s "${tmp}/starts" ]] || fail 'did not start once the record could be saved'
+
+  # An unreadable record of an earlier run is not treated as absent.
+  id=BOXP-875
+  rm -f "${tmp}/starts"
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: unreadable]] #ticket status::in-progress assignee::codex"
+  write_ticket "${vault}" "${id}" in-progress codex
+  printf '{:run-id' >"${state}/assignment-runs/${id}.edn"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'started a run over an unreadable start assignment record'
+  assert_file_contains "${tmp}/tick3" "not starting ${id}: the start assignment record of an earlier run cannot be read"
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'unreadable record removed'
+  ! grep -q "started from" "${vault}/Tickets/${id}.md" || fail 'start transition written over an unreadable record'
 }
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.

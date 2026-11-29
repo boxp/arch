@@ -6284,12 +6284,16 @@
       (log! (str "not starting " ticket-id ": could not save the run assignment: " (.getMessage e)))
       false)))
 
-(defn read-assignment-run [ticket-id]
+(defn read-assignment-run
+  "nil when there is no record. A record that exists but cannot be read is
+  {:unreadable? true}, never nil: treating it as absent would start a run
+  without the resume check (fail-closed)."
+  [ticket-id]
   (try (let [path (assignment-run-path ticket-id)]
          (when (fs/exists? path)
            (let [v (edn/read-string (slurp (str path)))]
-             (when (and (map? v) (string? (:run-id v))) v))))
-       (catch Exception _ nil)))
+             (if (and (map? v) (string? (:run-id v))) v {:unreadable? true}))))
+       (catch Exception _ {:unreadable? true})))
 
 (defn clear-assignment-run! [ticket-id run-id]
   (try (when (= run-id (:run-id (read-assignment-run ticket-id)))
@@ -6304,7 +6308,10 @@
   or stopped here, so this tick does not start a run."
   [ticket-id lock]
   (try
-  (when-let [{:keys [run-id agent start-rev]} (read-assignment-run ticket-id)]
+  (when-let [{:keys [run-id agent start-rev unreadable?]} (read-assignment-run ticket-id)]
+    (if unreadable?
+      (do (log! (str "not starting " ticket-id ": the start assignment record of an earlier run cannot be read; the record is kept"))
+          true)
     (when (not= run-id (:run-id lock))
       (let [t (end-assignment-transition ticket-id agent (superseded-revision ticket-id start-rev)
                                          {:handoffs [] :continue-ready? false})
@@ -6344,7 +6351,7 @@
           (do (log! (str "not starting " ticket-id ": the assignment after run " run-id " could not be checked; the record is kept"))
               true)
 
-          :else (do (done!) false)))))
+          :else (do (done!) false))))))
   (catch Exception e
     ;; The record is kept, so the next tick repeats the check; starting the
     ;; run here would let an unchecked assignee run (codex review).
@@ -6358,9 +6365,10 @@
 ;; assignee change made while the run was interrupted stays unjudged.
 (defn pending-assignment-check?
   [ticket-id]
-  (when-let [{:keys [run-id]} (read-assignment-run ticket-id)]
+  (when-let [{:keys [run-id unreadable?]} (read-assignment-run ticket-id)]
+    (or unreadable?
     (let [lock (try (read-edn-file (lock-path ticket-id) nil) (catch Exception _ ::corrupt))]
-      (or (nil? lock) (= ::corrupt lock) (not= run-id (:run-id lock)) (stale-lock? lock)))))
+      (or (nil? lock) (= ::corrupt lock) (not= run-id (:run-id lock)) (stale-lock? lock))))))
 
 (defn resume-assignment-gate!
   "Run the resume check of `ticket-id` under its own ticket lock when a record
