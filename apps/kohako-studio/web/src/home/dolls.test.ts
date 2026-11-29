@@ -167,6 +167,22 @@ it('家に置く絵は 9 体とも版 1・版 2 がそろっている（D7・D8�
   expect(names).toHaveLength(18)
 })
 
+it('配備前から開いている頁の旧い名前は、nginx で現行の絵に付け替えて 404 にしない（D8, BOXP-793 TD-01）', async () => {
+  // 旧い頁は <鍵>-v<版>.webp（?h= 付きを含む）を読む。nginx の表が 18 枚の現行ファイル名と一致していること。
+  const { readFileSync } = await import('node:fs')
+  const conf = readFileSync(new URL('../../../nginx.conf', import.meta.url), 'utf8')
+  const table = Object.fromEntries(
+    [...conf.matchAll(/^\s*\/kohako\/kohako\/dolls\/([a-z]+-v[12])\.webp ([^;\s]+);$/gm)].map((m) => [m[1], m[2]]),
+  )
+  const expected: Record<string, string> = {}
+  for (const key of ['fable', 'opus', 'sonnet', 'terra', 'sol', 'luna', 'astra', 'neon', 'plain'])
+    for (const v of [1, 2]) expected[`${key}-v${v}`] = dollImage(key, v).replace('./kohako/dolls/', '')
+  expect(table).toEqual(expected)
+  expect(conf).toContain(
+    'location ~ ^/kohako/kohako/dolls/[a-z]+-v[0-9]+\\.webp$ { try_files /kohako/kohako/dolls/$kohako_doll_current =404; }',
+  )
+})
+
 it('Obsidianで開く: 選んだ票の詳細が取れた時だけ、BOXP vault の票を開くリンク（T7, BOXP-766 TD-04）', () => {
   const ok = (id: string) => ({
     state: 'ok' as const,
