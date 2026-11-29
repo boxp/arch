@@ -163,6 +163,8 @@ if [[ -n "${CODEX_FAKE_TODO_VAULT:-}" ]]; then
   bb "${CODEX_FAKE_TODO_MODULE}" ack "${ticket}" --vault "${CODEX_FAKE_TODO_VAULT}" --rev "${rev}" >/dev/null
   bb "${CODEX_FAKE_TODO_MODULE}" done "${ticket}" TD-01 --vault "${CODEX_FAKE_TODO_VAULT}" --evidence test >/dev/null
 fi
+# BOXP-826: the agent process itself acts on the vault during its run.
+if [[ -n "${CODEX_FAKE_HOOK:-}" ]]; then bash -c "${CODEX_FAKE_HOOK}"; fi
 sleep "${CODEX_FAKE_SLEEP:-0}"
 printf '%s\n' "${CODEX_FAKE_MESSAGE:-TASK_BOARD_RESULT: done}" >"${last_message}"
 rm -f "${prompt}"
@@ -8185,6 +8187,192 @@ test_prune_salvage_reclaim() {
   git -C "${restore}" fetch -q "${archive}/0/commits.bundle" 'refs/salvage/*:refs/salvage/*' ||
     fail "BOXP-712 bundle must apply to a default-branch clone"
   [[ "$(git -C "${restore}" rev-list --count "${head712}" --not main)" == 150 ]] || fail "BOXP-712 local commits not restored"
+}
+
+# ---------------------------------------------------------------------------
+# BOXP-826: the end-of-run handoff. Expected values come from the vault spec
+# Projects/task-board-assignment-integrity/spec.md 「run 終了時の担当引き継ぎ」.
+
+handoff_setup() {
+  local vault="$1" id="$2"
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: handoff]] #ticket status::in-progress assignee::codex"
+  write_ticket "${vault}" "${id}" in-progress codex
+}
+
+handoff_approve() {
+  env -u CODEX_TASK_BOARD_RUN_ID -u CODEX_TASK_BOARD_TICKET bb "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_todos.bb" \
+    conditions add "$2" --vault "$1" --kind 承認 --text "引き継ぎ先: $3（残りは別モデルで）" --source hermes-agent --reply-id r1 >/dev/null
+}
+
+assert_ticket_card_rev_match() {
+  local vault="$1" id="$2" rev
+  rev="$(sed -n 's/^board_rev: //p' "${vault}/Tickets/${id}.md")"
+  [[ -n "${rev}" ]] || fail "${id}: no board_rev"
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*rev::${rev}"
+}
+
+start_count() {
+  if [[ -e "$1" ]]; then grep -c "$2" "$1" || true; else echo 0; fi
+}
+
+# BOXP-822 type: the worker rewrites its own ticket's assignee during the run.
+test_handoff_unapproved_change_blocks() {
+  local tmp vault state bin id=BOXP-861
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  handoff_setup "${vault}" "${id}"
+  # The helper refuses inside the run (exit 4, nothing written); then the process edits the files by hand.
+  PATH="${bin}:$PATH" CODEX_FAKE_HOOK="bb '${HELPER}' update ${id} --vault '${vault}' --assignee codex-sol >/dev/null 2>'${tmp}/helper-err'; echo \$? >'${tmp}/helper-exit'; sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'; sed -i 's/assignee::codex\$/assignee::codex-sol/' '${vault}/Boards/Task Board.md'" \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  [[ "$(cat "${tmp}/helper-exit")" == 4 ]] || fail "helper did not refuse the own-ticket assignee change: $(cat "${tmp}/helper-exit")"
+  assert_file_contains "${tmp}/helper-err" 'TASK_BOARD_HANDOFF: codex-sol'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::blocked.*assignee::boxp"
+  assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-unapproved'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'rev を伴わない担当変更 codex → codex-sol'
+  assert_file_not_contains "${vault}/Tickets/${id}.md" 'Ready継続'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  # Neither the old nor the new assignee starts.
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'an unapproved assignee change started a run'
+}
+
+test_handoff_marker_with_owner_approval() {
+  local tmp vault state bin id=BOXP-862
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}"
+  make_fake_codex "${bin}"
+  handoff_setup "${vault}" "${id}"
+  handoff_approve "${vault}" "${id}" codex-sol
+  printf '{"%s" {:count 3}}\n' "${id}" >"${state}/continuation-budget.edn"
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: ready$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::ready.*assignee::codex-sol"
+  assert_file_contains "${vault}/Tickets/${id}.md" '引き継ぎ: codex → codex-sol（根拠 CD-01'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  # The budget is carried over, not reset by the change of assignee.
+  assert_file_contains "${state}/continuation-budget.edn" ':count 4'
+  # The new assignee starts once; the old one does not.
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail "expected one start of the new assignee"
+  assert_file_contains "${vault}/Tickets/${id}.md" "started from Ready with action implement using codex-sol"
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: done$'
+
+  # Without the Owner's approval the request is refused and nobody starts.
+  id=BOXP-863
+  handoff_setup "${vault}" "${id}"
+  sed -i "s/^## In Progress$/## In Progress\n- [ ] [[Tickets\/BOXP-862|BOXP-862: handoff]] #ticket status::done/" "${vault}/Boards/Task Board.md"
+  rm -f "${tmp}/starts"
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-handoff-refused'
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick4" 2>&1
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 0 ]] || fail 'a refused handoff started a run'
+}
+
+test_handoff_direct_change_with_owner_approval() {
+  local tmp vault state bin id=BOXP-864
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  handoff_setup "${vault}" "${id}"
+  handoff_approve "${vault}" "${id}" codex-sol
+  # The ticket alone is rewritten during the run (the Owner in Obsidian, or anyone): approved target.
+  PATH="${bin}:$PATH" CODEX_FAKE_HOOK="sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'" \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: in-progress$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::in-progress.*assignee::codex-sol"
+  assert_file_contains "${vault}/Tickets/${id}.md" '引き継ぎ: codex → codex-sol（根拠 CD-01、票の担当の直接変更）'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  assert_run_summary_contains "${state}" "${id}" ':status :superseded'
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail "expected one start of the new assignee"
+  assert_file_contains "${vault}/Tickets/${id}.md" "with action implement using codex-sol"
+}
+
+# 1'': an Owner helper update arrived during the run, then the ticket alone was rewritten.
+test_handoff_change_after_owner_update_blocks() {
+  local tmp vault state bin id=BOXP-865
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  handoff_setup "${vault}" "${id}"
+  handoff_approve "${vault}" "${id}" codex-sol
+  PATH="${bin}:$PATH" CODEX_FAKE_HOOK="env -u CODEX_TASK_BOARD_TICKET bb '${HELPER}' update ${id} --vault '${vault}' --lane Ready --note 'owner lane change' >/dev/null; sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'" \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-unapproved'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  # The Owner's helper update alone (same assignee) is still superseded as before.
+  id=BOXP-866
+  handoff_setup "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_FAKE_HOOK="env -u CODEX_TASK_BOARD_TICKET bb '${HELPER}' update ${id} --vault '${vault}' --lane Ready --assignee codex-sol --note 'owner reassign' >/dev/null" \
+    CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'newer assignment \(board_rev'
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::ready.*assignee::codex-sol"
+}
+
+# Spec: 再開時の確認. A run that ended without its lifecycle commit left its start record.
+test_handoff_resume_check_after_interruption() {
+  local tmp vault state bin id=BOXP-867
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}/assignment-runs"
+  make_fake_codex "${bin}"
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::in-progress assignee::codex-sol"
+  write_ticket "${vault}" "${id}" in-progress codex-sol
+  printf '{:run-id "20260101T000000Z" :agent "codex" :start-rev nil}\n' >"${state}/assignment-runs/${id}.edn"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'the changed assignee started after the interruption'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '中断した run の再開時確認'
+  [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'resume record not cleared'
+
+  # With the Owner's approval the new assignee gets a new revision and starts once on the next tick.
+  id=BOXP-868
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::in-progress assignee::codex-sol"
+  write_ticket "${vault}" "${id}" in-progress codex-sol
+  handoff_approve "${vault}" "${id}" codex-sol
+  printf '{:run-id "20260101T000000Z" :agent "codex" :start-rev nil}\n' >"${state}/assignment-runs/${id}.edn"
+  rm -f "${tmp}/starts"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'started in the tick that handed the ticket over'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '再開時確認: 引き継ぎ: codex → codex-sol（根拠 CD-01'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail "expected one start after the resume handoff"
+
+  # A normal run leaves no record behind.
+  id=BOXP-869
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: normal]] #ticket status::in-progress assignee::codex"
+  write_ticket "${vault}" "${id}" in-progress codex
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick4" 2>&1
+  [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'a finished run left its start record'
 }
 
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a

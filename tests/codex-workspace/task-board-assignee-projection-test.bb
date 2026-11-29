@@ -89,6 +89,21 @@
         (sync-ticket-statuses!)
         (is (str/includes? (card-of env "BOXP-1") "assignee::codex"))))))
 
+(deftest locked-ticket-is-not-projected
+  ;; BOXP-826 (spec: run 中は票→カードの投影をしない): while the ticket has a run
+  ;; lock, the card keeps the assignee written with its revision.
+  (with-env
+    (fn [env]
+      (write-ticket! env "BOXP-9" "in-progress" "claude-fable" "r1")
+      (write-board! env [(card-line "BOXP-9" "in-progress" "claude-fable" "r1")])
+      (sync-ticket-statuses!)
+      (let [lock (fs/path (:root env) "locks" "BOXP-9.edn")]
+        (fs/create-dirs (fs/parent lock))
+        (spit (str lock) "{:ticket \"BOXP-9\" :run-id \"r\"}")
+        (write-ticket! env "BOXP-9" "in-progress" "claude-opus" "r1")
+        (sync-ticket-statuses!)
+        (is (str/includes? (card-of env "BOXP-9") "assignee::claude-fable") "card kept while the run holds the lock")))))
+
 (deftest existing-mismatch-is-not-overwritten
   (with-env
     (fn [env]
