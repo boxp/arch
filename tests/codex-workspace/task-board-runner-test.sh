@@ -8430,7 +8430,6 @@ test_handoff_resume_check_without_candidate() {
   [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'a run that could not write its assignment judgement cleared its record'
 }
 
-
 # BOXP-826 (codex review of arch#15920): a run whose start assignment record
 # cannot be saved must not start, so an interruption cannot skip the resume check.
 test_handoff_start_record_write_failure() {
