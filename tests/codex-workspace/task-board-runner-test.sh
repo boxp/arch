@@ -8417,7 +8417,7 @@ test_handoff_resume_check_without_candidate() {
     assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::blocked"
     assert_ticket_card_rev_match "${vault}" "${id}"
     [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail "${id}: resume record not cleared"
-    ls "${state}"/outbox/pending/${id}-*-blocked.edn >/dev/null 2>&1 || fail "${id}: no Owner event for the resume block"
+    ls "${state}"/outbox/pending/"${id}"-*-blocked.edn >/dev/null 2>&1 || fail "${id}: no Owner event for the resume block"
   done
 
   # A run whose lifecycle failed before the assignment judgement keeps its record.

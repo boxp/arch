@@ -10923,6 +10923,9 @@
                         record-pr-gate-failure! (fn [& _] (record! :record-pr-gate-failure!) nil)
                         clear-pr-gate-retries! (partial record! :clear-pr-gate-retries!)
                         reserve-gate-budget-run! (fn [& _] true)
+                        ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
+                        end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
+                        pending-assignment-check? (fn [_] false)
                         log! (fn [& _] nil)
                         run-agent! (fn [& _]
                                      (record! :run-agent!)
@@ -11020,6 +11023,9 @@
                         record-pr-gate-failure! (fn [& _] (record! :record-pr-gate-failure!) nil)
                         clear-pr-gate-retries! (partial record! :clear-pr-gate-retries!)
                         reserve-gate-budget-run! (fn [& _] true)
+                        ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
+                        end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
+                        pending-assignment-check? (fn [_] false)
                         log! (fn [& _] nil)
                         run-agent! (fn [& _]
                                      {:exit 0 :result "continue" :run-id (:run-id lock)
@@ -11081,6 +11087,9 @@
                       record-pr-gate-failure! (fn [_ _ _ gate] (record! :record-pr-gate-failure!) gate)
                       clear-pr-gate-retries! (partial record! :clear-pr-gate-retries!)
                       reserve-gate-budget-run! (fn [& _] true)
+                      ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
+                      end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
+                      pending-assignment-check? (fn [_] false)
                       log! (fn [& _] nil)
                       run-agent! (fn [& _]
                                    {:exit 0 :result "continue" :run-id (:run-id lock)
@@ -11175,6 +11184,9 @@
                       record-pr-gate-failure! (fn [_ _ _ gate] gate)
                       clear-pr-gate-retries! (fn [& _] nil)
                       reserve-gate-budget-run! (fn [& _] true)
+                      ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
+                      end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
+                      pending-assignment-check? (fn [_] false)
                       superseded-revision (fn [& _] nil)
                       final-status (fn [& _] "ready")
                       log! (fn [& _] nil)
@@ -11247,6 +11259,9 @@
                     record-pr-gate-failure! (fn [_ _ _ gate] gate)
                     clear-pr-gate-retries! (fn [& _] nil)
                     reserve-gate-budget-run! (fn [& _] true)
+                    ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
+                    end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
+                    pending-assignment-check? (fn [_] false)
                     superseded-revision (fn [& _] nil)
                     final-status (fn [& _] "ready")
                     log! (fn [& _] nil)
@@ -11393,6 +11408,9 @@
                       record-pr-gate-failure! (fn [_ _ _ gate] gate)
                       clear-pr-gate-retries! (fn [& _] nil)
                       reserve-gate-budget-run! (fn [& _] true)
+                      ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
+                      end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
+                      pending-assignment-check? (fn [_] false)
                       final-status (fn [& _] "ready")
                       log! (fn [msg]
                              (when (str/includes? (str msg) "conflict observation PR record skipped")
