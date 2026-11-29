@@ -1,4 +1,5 @@
 [
+  { "id": "kohako-hikae", "repo": "boxp/kohako-hikae", "name": "kohako-hikae", "description": "Hermes Agent のコンテキスト圧縮後に識別子や決定事項を添え、会話の原文を検索できるプラグイン。", "language": "Python", "tags": ["Python", "Hermes Agent", "AI agents"], "lastUpdated": "2026-11-29", "stars": 1 },
   { "id": "lolice", "repo": "boxp/lolice", "name": "lolice", "description": "自宅オンプレ Kubernetes クラスタの manifests。ARM/x86 混成 6 ノード、Argo CD による GitOps、Longhorn + S3 バックアップ。", "language": "Shell", "tags": ["Kubernetes", "Argo CD", "Homelab"], "lastUpdated": "2026-10-23", "stars": 3 },
   { "id": "arch", "repo": "boxp/arch", "name": "arch", "description": "個人インフラの IaC。Cloudflare / AWS などを Terraform + tfaction で管理し、Babashka 製のタスクボードランナーも同居。", "language": "Clojure / Terraform", "tags": ["Terraform", "Cloudflare", "IaC"], "lastUpdated": "2026-10-23", "stars": 0 },
   { "id": "vr-match", "repo": "boxp/vr-match", "name": "vr-match", "description": "VR アバター向けオンラインマッチングサービス。Clojure でサーバーからフロントまでを一貫して実装。", "language": "Clojure", "tags": ["Clojure", "Web", "VR"], "lastUpdated": "2026-10-22", "stars": 3 },
