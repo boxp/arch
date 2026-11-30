@@ -373,8 +373,9 @@
     :source (:source event)
     :revision (:revision event)
     :created_at (:created-at event)
-    :attempt (inc (:attempts event 0))
-    :redelivery (:redeliveries event 0)
+    ;; BOXP-844 A1: no attempt/redelivery counters here. Hermes compares the body of a
+    ;; resent id; a changed body is admission_conflict (503). The count goes in a header.
+    :redelivery_of (or (:redelivery-of event) "")
     :notify_mode (or (:notify-mode event) "normal")
     :digest_items (if (:digest-items event) (json/generate-string (:digest-items event)) "")}))
 
@@ -397,7 +398,8 @@
       :else
       (let [body (payload-json event)
             headers (assoc (signed-headers secret body)
-                           "x-request-id" (:event-id event))]
+                           "x-request-id" (:event-id event)
+                           "x-delivery-attempt" (str (inc (:attempts event 0))))]
         (try
           (let [resp (http/post url {:headers headers
                                      :body body
@@ -453,7 +455,10 @@
                         (and quiet? (or (digest? event) (nil? (night-mode config event)))))
                   (do (when (and quiet? (due? event)) (log! "pending event deferred by quiet hours"))
                       (update acc :deferred inc))
-                  (let [mode (if quiet? (night-mode config event) "normal")
+                  (let [;; BOXP-844 A2: the mode is fixed by the first send of a delivery, so a
+                        ;; resend that crosses the quiet window keeps the same body.
+                        mode (or (and (:delivery-started-at event) (:notify-mode event))
+                                 (if quiet? (night-mode config event) "normal"))
                         ;; The start of this delivery, kept across retries and saved before the
                         ;; POST: Hermes can finish and write its receipt before we see the response,
                         ;; and a lost response or a crash here ends in a retry of the same delivery.
@@ -481,7 +486,7 @@
                                              :last-http-status status
                                              :last-attempt-at (now-str)))]
                         (if (>= attempts (max-attempts))
-                          (do (move-event! (assoc event :status :failed :failed-at (now-str)) (failed-dir))
+                          (do (move-event! (assoc event :status :failed :failed-at (now-str) :lost-check true) (failed-dir))
                               (log! (str "giving up on " (:event-id event) " after " attempts
                                          " attempt(s): " error))
                               (update acc :failed inc))
@@ -561,6 +566,32 @@
     (move-event! (assoc digest :status :superseded :superseded-by id :superseded-at (now-str)) (done-dir))
     (log! (str "quiet-held digest " old-id " reissued as " id))))
 
+(declare publish-claim! digest-claim-grace-seconds)
+
+(defn redeliver!
+  "BOXP-844 B4/B6/B9: continue under `<root>-rd<N>`. The id depends only on the root and N,
+  so a crash between the steps resumes without a second event."
+  [event]
+  (let [old-id (:event-id event)
+        root (or (:redelivery-of event) old-id)
+        n (inc (:redeliveries event 0))
+        id (str root "-rd" n)]
+    (when-not (some #(fs/exists? (fs/path % (str id ".edn")))
+                    [(pending-dir) (done-dir) (failed-dir) (unhandled-dir)])
+      (write-event! (pending-dir)
+                    (-> event
+                        (dissoc ::path :delivery-started-at :accepted-at :processed-at :last-http-status :hermes-status
+                                :notify-mode :redelivery-claimed-at :last-error :next-attempt-at :last-attempt-at)
+                        (assoc :event-id id :status :pending :attempts 0 :redeliveries n :redelivery-of root
+                               :prior-ids (vec (distinct (conj (vec (:prior-ids event)) old-id)))))))
+    (when (digest? event)
+      (doseq [path (event-files (pending-dir))
+              :let [item (read-event path)]
+              :when (and item (= old-id (:digest-id item)))]
+        (write-event! (pending-dir) (assoc item :digest-id id))))
+    (move-event! (assoc event :status :superseded :superseded-by id :superseded-at (now-str)) (done-dir))
+    (log! (str "redelivered " old-id " as " id))))
+
 (defn reconcile-accepted! []
   ;; Finish orphaned items after a crash or a digest transport failure.
   (let [events (vec (all-events))
@@ -627,31 +658,39 @@
                   (do (write-event! (pending-dir) (-> event (dissoc ::path) (assoc :status :notify-pending :processed-at (now-str))))
                       (log! (str "no delivery receipt, returning to digest " (:event-id event)))
                       (update acc :waiting inc))
-                  (not timeout?) (update acc :waiting inc)
+                  ;; A claim is only made after the timeout; it stays past it.
+                  (and (not timeout?) (not (:redelivery-claimed-at event))) (update acc :waiting inc)
+                  ;; BOXP-844 B4-B5: Hermes never runs an id twice, so claim the id (a late reply
+                  ;; is then held, not sent) and, after the grace, redeliver under a derived id.
+                  (and (not marker) (< (:redeliveries event 0) (max-redeliveries)) (not (:redelivery-claimed-at event)))
+                  (do (publish-claim! (:event-id event) "redelivery")
+                      (write-event! (pending-dir) (-> event (dissoc ::path) (assoc :redelivery-claimed-at (now-str))))
+                      (log! (str "claimed for redelivery " (:event-id event)))
+                      (update acc :waiting inc))
                   (and (not marker) (< (:redeliveries event 0) (max-redeliveries)))
-                  (do (write-event! (pending-dir) (-> event (dissoc ::path :delivery-started-at :accepted-at)
-                                                     (assoc :status :pending :redeliveries (inc (:redeliveries event 0)))))
-                      (update acc :redelivered inc))
+                  (if (>= (seconds-since (:redelivery-claimed-at event)) (digest-claim-grace-seconds))
+                    (do (redeliver! event) (update acc :redelivered inc))
+                    (update acc :waiting inc))
                   :else
                   (do (when digest (finish-items! event (unhandled-dir) :notify-undelivered))
-                      (move-event! (assoc event :status :unhandled :unhandled-at (now-str)) (unhandled-dir))
+                      (move-event! (assoc event :status :unhandled :unhandled-at (now-str) :lost-check true) (unhandled-dir))
                       (update acc :unhandled inc)))))
             {:handled 0 :waiting 0 :redelivered 0 :unhandled 0}
             (filter #(= :accepted (:status %)) events))))
 
 (defn digest-claim-grace-seconds [] (env-long "CODEX_TASK_BOARD_EVENT_DIGEST_CLAIM_GRACE_SECONDS" "300"))
 
-(defn publish-digest-claim!
+(defn publish-claim!
   "Tell the gate this event's report now belongs to the digest, so a late reply is
   held instead of sent. The replicas allow no exclusive claim: a send that crossed
   this note in flight shows up as a receipt during the grace period and takes the
   item out of the digest. Only a sync stalled longer than the grace can still send
   twice, and that never loses the report."
-  [event-id]
+  [event-id owner]
   (let [path (fs/path (vault) "Projects/task-board-events/delivery-claims" (str event-id ".md"))]
     (fs/create-dirs (fs/parent path))
     (let [temporary (fs/create-temp-file {:dir (fs/parent path) :prefix ".claim-"})]
-      (try (spit (str temporary) (json/generate-string {:event event-id :owner "digest"}))
+      (try (spit (str temporary) (json/generate-string {:event event-id :owner owner}))
            (fs/move temporary path {:replace-existing true :atomic-move true})
            (finally (fs/delete-if-exists temporary))))))
 
@@ -661,7 +700,7 @@
   (if (:digest-claimed-at item)
     item
     (let [claimed (assoc item :digest-claimed-at (now-str))]
-      (publish-digest-claim! (:event-id item))
+      (publish-claim! (:event-id item) "digest")
       (write-event! (pending-dir) (dissoc claimed ::path))
       claimed)))
 
@@ -747,6 +786,7 @@
 (defn home-dir [] (str (fs/path (outbox-dir) "home")))
 (defn home-max-age-seconds [] (env-long "CODEX_TASK_BOARD_EVENT_HOME_MAX_AGE_SECONDS" "21600"))
 (defn home-max-attempts [] (env-long "CODEX_TASK_BOARD_EVENT_HOME_MAX_ATTEMPTS" "20"))
+(declare send-home-copy!)
 
 (defn ticket-title [ticket-id]
   (let [path (ticket-path ticket-id)]
@@ -788,7 +828,7 @@
         (let [resp (http/post (home-url) {:headers {"content-type" "application/json"
                                                     "authorization" (str "Bearer " token)
                                                     "x-request-id" home-id}
-                                          :body (json/generate-string (if (#{"hermes-cron" "alertmanager"} (:source copy)) (:payload copy) (home-payload event home-id copy)))
+                                          :body (json/generate-string (if (#{"hermes-cron" "alertmanager" "task-board-lost"} (:source copy)) (:payload copy) (home-payload event home-id copy)))
                                           :timeout (* 1000 (env-long "CODEX_TASK_BOARD_EVENT_HTTP_TIMEOUT_SECONDS" "15"))
                                           :throw false})
               status (:status resp)
@@ -1050,6 +1090,91 @@
 
 
 ;; ---------------------------------------------------------------------------
+;; BOXP-844 C: report a notification nobody can deliver any more, outside Hermes
+;; ---------------------------------------------------------------------------
+;; Only events parked by this version (:lost-check) are looked at, so the events that
+;; were parked before it are not reported in bulk.
+
+(defn lost-ids [event] (vec (distinct (conj (vec (:prior-ids event)) (:event-id event)))))
+
+(defn raw-receipt-state [id]
+  (try (let [r (json/parse-string (slurp (str (fs/path (vault) "Projects/task-board-events/delivery-receipts" (str id ".md")))) true)]
+         (when (= id (:event r)) (:state r)))
+       (catch Exception _ nil)))
+
+(defn lost-text [event reason]
+  (let [tid (:ticket-id event)
+        what (if (digest? event)
+               (str "朝のまとめ（" (str/join "・" (map :ticket-id (:digest-items event))) "）")
+               (str tid " の " (:to-status event) " 通知"))]
+    (str "【Task Board 通知の取りこぼし】" what "を届けられませんでした（" reason "）。"
+         "Hermes が処理を終えた記録がありません。票の最新の Notes を直接確認してください。\n"
+         "event=" (or (:redelivery-of event) (:event-id event)))))
+
+(defn flush-lost!
+  "Returns the number of losses reported on this tick."
+  []
+  (reduce
+   (fn [acc path]
+     (let [event (some-> (read-event path) (assoc ::path path))
+           dir (str (fs/parent path))]
+       (if-not (and event (:lost-check event) (#{:failed :unhandled} (:status event)) (not (:lost-home event)))
+         acc
+         (let [ids (lost-ids event)
+               root (or (:redelivery-of event) (:event-id event))
+               states (set (keep raw-receipt-state ids))
+               markers (set (keep #(handled-in-notes? (assoc event :event-id %)) ids))
+               save! (fn [e] (write-event! dir (dissoc e ::path)) e)]
+           (cond
+             ;; C13: sent, maybe sent, or nothing to tell: not a loss.
+             (or (some states ["sent" "uncertain"]) (some markers [:silent :continued]))
+             (do (save! (assoc event :lost-check false :lost-skipped (if (some states ["sent" "uncertain"]) "receipt" "silent")))
+                 acc)
+             :else
+             (let [reason (if (= :failed (:status event))
+                            (str "送信 " (:attempts event 0) " 回とも失敗")
+                            (str "再配送 " (:redeliveries event 0) " 回でも処理記録なし"))
+                   ;; C12: claim every id first, so a late reply is held instead of sent.
+                   event (if (:lost-reported-at event)
+                           event
+                           (do (doseq [id ids] (publish-claim! id "lost"))
+                               (save! (assoc event :lost-reported-at (now-str)))))
+                   home-id (str root ".lost")
+                   first? (not (:lost-logged event))
+                   event (if first? (save! (assoc event :lost-logged true)) event)
+                   n (if first? 1 0)]
+               (if (str/blank? (home-url))
+                 (do (log! (str "ERROR notify-lost " root " ticket=" (:ticket-id event) " ids=" (str/join "," ids)
+                                " reason=" reason " undelivered: home inbox unavailable"))
+                     (save! (assoc event :lost-home "unavailable"))
+                     (inc acc))
+                 (let [state (read-home-state home-id)]
+                   (when first?
+                     (log! (str "ERROR notify-lost " root " ticket=" (:ticket-id event) " ids=" (str/join "," ids) " reason=" reason)))
+                   (cond
+                     (= :sent (:status state)) (do (save! (assoc event :lost-home "sent")) (+ acc n))
+                     (= :failed (:status state))
+                     (do (log! (str "ERROR notify-lost " root " undelivered: home inbox gave up"))
+                         (save! (assoc event :lost-home "failed")) (+ acc n))
+                     (home-waiting? state) (+ acc n)
+                     :else
+                     (let [tid (:ticket-id event)
+                           payload (cond-> {:eventId home-id :source "task-board-report" :eventType "task-board.notify-lost"
+                                            :title (clip (if (digest? event) "Task Board 朝のまとめ" (str tid ": " (or (ticket-title tid) tid))) 200)
+                                            :body (lost-text event reason) :createdAt (now-str)}
+                                     (and tid (re-matches #"[A-Z]+-\d+" tid)) (assoc :ticketId tid)
+                                     (:run-id event) (assoc :runId (clip (:run-id event) 120)))
+                           _ (send-home-copy! {:home-sent 0} nil home-id state {:source "task-board-lost" :payload payload})
+                           after (read-home-state home-id)]
+                       (cond (= :sent (:status after)) (save! (assoc event :lost-home "sent"))
+                             (= :failed (:status after))
+                             (do (log! (str "ERROR notify-lost " root " undelivered: home inbox gave up"))
+                                 (save! (assoc event :lost-home "failed"))))
+                       (+ acc n)))))))))))
+   0
+   (concat (event-files (failed-dir)) (event-files (unhandled-dir)))))
+
+;; ---------------------------------------------------------------------------
 ;; Entry points
 ;; ---------------------------------------------------------------------------
 
@@ -1062,9 +1187,10 @@
                         (catch Exception e (log! (str "reconcile failed: " (.getMessage e))) {}))
         digest (try (build-digest!) (catch Exception e (log! (str "digest failed: " (.getMessage e))) 0))
         flushed (try (flush-pending!)
-                     (catch Exception e (log! (str "flush failed: " (.getMessage e))) {}))]
+                     (catch Exception e (log! (str "flush failed: " (.getMessage e))) {}))
+        lost (try (flush-lost!) (catch Exception e (log! (str "lost report failed: " (.getMessage e))) 0))]
     (try (prune-done!) (prune-home!) (catch Exception e (log! (str "prune failed: " (.getMessage e)))))
-    {:lane-events (count changes) :reconciled reconciled :digest digest :flushed flushed
+    {:lane-events (count changes) :reconciled reconciled :digest digest :flushed flushed :lost lost
      :home (try (flush-home!) (catch Exception e (log! (str "home inbox flush failed: " (.getMessage e))) {}))
      :cron-home (try (flush-cron-home!) (catch Exception e (log! (str "cron home flush failed: " (.getMessage e))) {}))
      :alert-home (try (flush-alert-home!) (catch Exception e (log! (str "alert home flush failed: " (.getMessage e))) {}))}))
@@ -1129,7 +1255,7 @@
            (= :deferred (marker-result "handled event=BOXP-1 result=deferred summary=test" "BOXP-1")))
     (check "payload uses snake_case named fields only"
            (= #{"schema_version" "event_type" "event_id" "ticket_id" "run_id" "from_status" "to_status"
-                "result" "source" "revision" "created_at" "attempt" "redelivery" "notify_mode" "digest_items"}
+                "result" "source" "revision" "created_at" "redelivery_of" "notify_mode" "digest_items"}
               (set (keys (json/parse-string (payload-json {:schema-version 1 :event-id "e" :ticket-id "BOXP-1"
                                                            :attempts 0 :redeliveries 0}))))))
     (check "quiet window wraps midnight when start > end"
