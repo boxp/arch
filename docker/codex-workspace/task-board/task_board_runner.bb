@@ -3940,7 +3940,8 @@
   (->> (-> (str text)
            (str/replace #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)" "[REDACTED PRIVATE KEY]")
            (str/replace review-context-key-shaped-re "[REDACTED]")
-           str/split-lines)
+           ;; -1 keeps trailing empty lines, so a whole file is a fixed point.
+           (str/split #"\n" -1))
        (map redact-secret-text)
        (str/join "\n")))
 
@@ -4016,7 +4017,9 @@
       (or (nil? prefix) (some #{".." "."} (str/split rel #"/")) (str/starts-with? rel "/"))
       {:status :unavailable :reason "outside-allowed"}
 
-      (or (re-find review-context-sensitive-re rel) (re-find review-context-key-shaped-re rel))
+      ;; Fail-closed: any name the redaction would change is a secret-bearing name.
+      (or (re-find review-context-sensitive-re rel) (re-find review-context-key-shaped-re rel)
+          (not= rel (redact-secret-lines rel)))
       {:status :unavailable :reason "sensitive-name"}
 
       (not (fs/regular-file? path))
@@ -4058,6 +4061,17 @@
                          (str "\n  files: " (str/join ", " (map redact-secret-lines files)))))))))))
        "\n"))
 
+(defn review-context-write!
+  "The only way text enters the bundle (spec rule 3, fail-closed): the whole
+  text is redacted right before it is written, and a file whose relative path
+  the redaction would change is refused (the build then fails)."
+  [dir rel text]
+  (when (not= rel (redact-secret-lines rel))
+    (throw (ex-info "secret-bearing bundle path" {})))
+  (let [target (fs/path dir rel)]
+    (fs/create-dirs (fs/parent target))
+    (spit (str target) (redact-secret-lines text))))
+
 (defn build-review-context!
   "Write the review context bundle for `pr-url` into the run directory.
   Returns {:dir :core :refs :unavailable :pr-urls} or {:error reason}; never throws."
@@ -4087,17 +4101,15 @@
                    review-context-core-limit))]
         (when (fs/exists? dir) (fs/delete-tree dir))
         (fs/create-dirs (fs/path dir "refs"))
-        (spit (str (fs/path dir "ticket.md")) (review-context-ticket-md parts))
-        (spit (str (fs/path dir "related-prs.md")) (review-context-related-md pr-url pr-urls))
+        (review-context-write! dir "ticket.md" (review-context-ticket-md parts))
+        (review-context-write! dir "related-prs.md" (review-context-related-md pr-url pr-urls))
         (doseq [{:keys [rel path]} refs]
-          (let [target (fs/path dir "refs" rel)
-                text (slurp (str path))]
-            (fs/create-dirs (fs/parent target))
-            (spit (str target)
-                  (if (str/starts-with? rel "Tickets/")
-                    (review-context-ticket-md (review-context-ticket-parts text false))
-                    (redact-secret-lines text)))))
-        (spit (str (fs/path dir "manifest.md"))
+          (let [text (slurp (str path))]
+            (review-context-write! dir (str "refs/" rel)
+                                   (if (str/starts-with? rel "Tickets/")
+                                     (review-context-ticket-md (review-context-ticket-parts text false))
+                                     text))))
+        (review-context-write! dir "manifest.md"
               (str "# Review context manifest (" ticket-id ")\n\n"
                    "## Provided\n\n- ticket.md\n- related-prs.md\n"
                    (str/join "" (map #(str "- refs/" (:rel %) "\n") refs))
@@ -4113,6 +4125,8 @@
       {:error "build-failed"})))
 
 (defn review-context-prompt [ctx]
+  ;; Spec rule 3 (fail-closed): the whole context part is redacted at once.
+  (redact-secret-lines
   (if-let [err (:error ctx)]
     (str "TASK CONTEXT: unavailable (" err "). Judge the diff alone. If a point cannot be judged without the ticket's premises, "
          "do not pass it on assumption: add CODEX_REVIEW_UNVERIFIED: <point> | <what could not be confirmed>.\n\n")
@@ -4129,15 +4143,14 @@
                 (str/join "" (map #(str "- " (:ref %) " — " (:reason %) "\n") (:unavailable ctx)))))
          "Open files read-only and only inside the current working directory when you need more detail; do not open other notes, the vault or home directories, and do not copy their contents into the output.\n"
          "This context does not lower the severity policy: P0 stays always blocking and a concrete P1 defect stays blocking even if the ticket records it as known or out of scope.\n"
-         "If judging a point needs a document or premise that is missing, unreadable or not provided, do not pass it on assumption: add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n")))
+         "If judging a point needs a document or premise that is missing, unreadable or not provided, do not pass it on assumption: add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n"))))
 
 (defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls]}]]
   (let [diff (run-string! ["gh" "pr" "diff" pr-url] {})
         artifact-base (codex-review-artifact-base pr-url)
         review-path (fs/path run-dir (str artifact-base ".md"))
         ctx (build-review-context! run-dir ticket-id pr-url (or pr-urls [pr-url]))
-        context-note (if-let [err (:error ctx)]
-                       (str " review context unavailable (" err ").")
+        context-note (when-not (:error ctx)
                        (str " review context: " (count (:refs ctx)) " reference(s) provided, "
                             (count (:unavailable ctx)) " unavailable (" (:dir ctx) "/manifest.md)."))
         prompt (str "CODEX_REVIEW_GATE\n"
@@ -4218,14 +4231,23 @@
                                   "review artifact: " review-path)})))
       ;; BOXP-837: unverified points never pass silently as verified.
       (seq unverified)
-      (-> (assoc :unverified {:count (count unverified) :path (str unverified-path)})
-          (update :message str " 未確認 " (count unverified) " 件 (unverified, not verified by the review; " unverified-path ")."))
+      (assoc :unverified {:count (count unverified) :path (str unverified-path)})
 
       (:error ctx)
       (assoc :review-context {:error (:error ctx)})
 
+      ;; BOXP-837 (spec rule 6): everything that lowers the assurance of a
+      ;; passing review is a pass-note; the gate carries every pass-note
+      ;; without knowing its kind, so a new kind cannot be dropped there.
       true
-      (update :message str context-note))))
+      (as-> r (let [notes (cond-> []
+                            (seq unverified)
+                            (conj (str "未確認 " (count unverified) " 件 (unverified, not verified by the review; " unverified-path ")"))
+                            (:error ctx)
+                            (conj (str "review context unavailable (" (:error ctx) ")")))]
+                (cond-> (update r :message str (when-not (:error ctx) context-note)
+                                (str/join "" (map #(str " " % ".") notes)))
+                  (and (:ok? r) (seq notes)) (assoc :pass-notes notes)))))))
 
 (defn pr-head-oid
   "Head SHA of a PR, or nil when it cannot be read; only ever used as a hint."
@@ -4252,7 +4274,8 @@
                low-info {:count 0 :paths []}
                results [["pr-url" "pass"]]
                unverified []
-               ctx-missing []]
+               ctx-missing []
+               pass-notes []]
           (if-let [pr-url (first remaining)]
             (let [pr-state (wait-for-pr-state! pr-url)]
               (cond
@@ -4274,7 +4297,7 @@
                 (:merged? pr-state)
                 (recur (rest remaining) passed (conj merged pr-url) heads low-info
                        (into results [["mergeability" "skip"] ["conflict" "skip"] ["ci" "skip"] ["codex-review" "skip"]])
-                       unverified ctx-missing)
+                       unverified ctx-missing pass-notes)
 
                 :else
                 (let [;; Read before the review so the recorded head is never newer
@@ -4310,7 +4333,8 @@
                                     :path (get-in review [:unverified :path])}))
                            (cond-> ctx-missing
                              (get-in review [:review-context :error])
-                             (conj {:pr-url pr-url :reason (get-in review [:review-context :error])})))))))
+                             (conj {:pr-url pr-url :reason (get-in review [:review-context :error])}))
+                           (into pass-notes (map #(str pr-url ": " %) (:pass-notes review))))))))
             (cond-> {:ok? true
              :skipped? (empty? passed)
              :gate-results results
@@ -4321,20 +4345,13 @@
              :message (str "PR gates passed."
                            (when (seq merged)
                              (str " Merged PR(s) skipped: " (str/join ", " merged) "."))
-                           ;; BOXP-837: unverified points stay visible in the passing result.
-                           (when (seq unverified)
-                             (str " 未確認 " (reduce + (map :count unverified)) " 件 (unverified): "
-                                  (str/join ", " (map (fn [{:keys [pr-url count path]}] (str pr-url " " count " 件 " path)) unverified))
-                                  "."))
-                           ;; BOXP-837: reviews run without the context bundle stay visible too.
-                           (when (seq ctx-missing)
-                             (str " review context unavailable: "
-                                  (str/join ", " (map (fn [{:keys [pr-url reason]}] (str pr-url " (" reason ")")) ctx-missing))
-                                  ".")))}
+                           ;; BOXP-837: every pass-note of a passing review stays visible.
+                           (str/join "" (map #(str " " % ".") pass-notes)))}
               (pos? (:count low-info)) (assoc :low-priority-findings low-info)
               (seq unverified) (assoc :unverified {:count (reduce + (map :count unverified))
                                                    :paths (mapv :path unverified)})
-              (seq ctx-missing) (assoc :review-context-unavailable ctx-missing))))
+              (seq ctx-missing) (assoc :review-context-unavailable ctx-missing)
+              (seq pass-notes) (assoc :pass-notes pass-notes))))
 
         (no-repo-review-marker? last-message)
         {:ok? true

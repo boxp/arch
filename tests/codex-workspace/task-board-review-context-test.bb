@@ -315,15 +315,15 @@
                   run-codex-review! (fn [_ u & _] (if (= u dot-pr)
                                                 {:ok? true :gate-results [["codex-review" "pass"]]
                                                  :unverified {:count 1 :path "/p/dot-unverified.md"}
+                                                 :pass-notes ["未確認 1 件 (unverified, not verified by the review; /p/dot-unverified.md)"]
                                                  :message "clean 未確認 1 件"}
                                                 {:ok? true :gate-results [["codex-review" "pass"]]}))]
       (let [g (review-gate! "/nonexistent" (str arch-pr " " dot-pr) "BOXP-1")]
         (is (:ok? g))
         (is (str/includes? (:message g) "PR gates passed."))
-        (is (str/includes? (:message g) "未確認 1 件"))
-        (is (str/includes? (:message g) dot-pr))
+        (is (str/includes? (:message g) (str dot-pr ": 未確認 1 件")))
         (is (str/includes? (:message g) "/p/dot-unverified.md"))
-        (is (not (str/includes? (:message g) (str arch-pr " 1"))))
+        (is (not (str/includes? (:message g) (str arch-pr ": "))))
         (is (= 1 (get-in g [:unverified :count])))
         (is (= ["/p/dot-unverified.md"] (get-in g [:unverified :paths])))))))
 
@@ -334,13 +334,14 @@
                   run-codex-review! (fn [_ u & _] (if (= u arch-pr)
                                                 {:ok? true :gate-results [["codex-review" "pass"]]
                                                  :review-context {:error "ticket-not-found"}
+                                                 :pass-notes ["review context unavailable (ticket-not-found)"]
                                                  :message "clean review context unavailable (ticket-not-found)."}
                                                 {:ok? true :gate-results [["codex-review" "pass"]]}))]
       (let [g (review-gate! "/nonexistent" (str arch-pr " " dot-pr) "BOXP-1")]
         (is (:ok? g))
         (is (str/includes? (:message g) "PR gates passed."))
-        (is (str/includes? (:message g) (str "review context unavailable: " arch-pr " (ticket-not-found)")))
-        (is (not (str/includes? (:message g) (str dot-pr " ("))))
+        (is (str/includes? (:message g) (str arch-pr ": review context unavailable (ticket-not-found)")))
+        (is (not (str/includes? (:message g) (str dot-pr ": "))))
         (is (= [{:pr-url arch-pr :reason "ticket-not-found"}] (:review-context-unavailable g))))))
   (testing "run-codex-review! exposes the context error as data"
     (with-env
@@ -350,5 +351,60 @@
           (is (= {:error "ticket-not-found"}
                  (:review-context (run-codex-review! (str run) arch-pr {:ticket-id "BOXP-404" :pr-urls [arch-pr]})))))))))
 
+
+(deftest secret-bearing-reference-names-class
+  (testing "rule 3 (fail-closed): any reference name that redaction would change is refused and never output in clear"
+    (with-env
+      (fn [{:keys [vault run]}]
+        (doseq [n ["authorization=SYNTHAUTH1" "token=SYNTHTOK2" "api_key=SYNTHKEY3" "db-password:SYNTHPW4"]]
+          (spit (str (fs/path vault "Projects" (str n ".md"))) "BODY-MUST-NOT-COPY\n"))
+        (spit (str (fs/path vault "Tickets" "BOXP-1.md"))
+              (str "---\nid: BOXP-1\n---\n\n# BOXP-1: t\n\n## Context\n\n"
+                   "[[Projects/authorization=SYNTHAUTH1]] [[Projects/token=SYNTHTOK2]] Projects/api_key=SYNTHKEY3.md [[Projects/db-password:SYNTHPW4]]\n"))
+        (let [ctx (build-review-context! (str run) "BOXP-1" arch-pr [arch-pr])
+              t (str (all-text (:dir ctx)) (review-context-prompt ctx) (pr-str ctx))]
+          (is (empty? (:refs ctx)))
+          (is (every? #(= "sensitive-name" %) (map :reason (:unavailable ctx))))
+          (is (= 4 (count (:unavailable ctx))))
+          (doseq [s ["SYNTHAUTH1" "SYNTHTOK2" "SYNTHKEY3" "SYNTHPW4" "BODY-MUST-NOT-COPY"]]
+            (is (not (str/includes? t s)) s)))))))
+
+(deftest bundle-and-prompt-are-redaction-fixed-points
+  (testing "rule 3 (fail-closed): every file in the bundle and the prompt context is unchanged by redaction"
+    (with-env
+      (fn [{:keys [vault run]}]
+        (with-redefs [review-context-pr-info (fn [_] {:title "fix token=SYNTHPRTOKEN" :state "OPEN"
+                                                      :headRefOid "abc" :files [{:path "x/authorization=SYNTHFILE.md"}]})]
+          (let [ctx (build-review-context! (str run) "BOXP-1" arch-pr [arch-pr dot-pr])
+                files (for [p (fs/glob (:dir ctx) "**") :when (fs/regular-file? p)] (slurp (str p)))
+                prompt (review-context-prompt ctx)]
+            (is (seq files))
+            (doseq [text (cons prompt files)]
+              (is (= text (redact-secret-lines text))))
+            (is (not (str/includes? (str/join files) "SYNTHPRTOKEN")))
+            (is (not (str/includes? (str/join files) "SYNTHFILE")))))))))
+
+(deftest gate-pass-carries-any-pass-note
+  (testing "rule 6 (generic): the gate keeps every :pass-notes entry of a passing review without knowing its kind"
+    (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
+                  pr-head-oid (fn [_] nil)
+                  run-codex-review! (fn [_ u & _] (if (= u dot-pr)
+                                                {:ok? true :gate-results [["codex-review" "pass"]]
+                                                 :pass-notes ["SOME-FUTURE-NOTE-KIND x"]}
+                                                {:ok? true :gate-results [["codex-review" "pass"]]}))]
+      (let [g (review-gate! "/nonexistent" (str arch-pr " " dot-pr) "BOXP-1")]
+        (is (:ok? g))
+        (is (str/includes? (:message g) (str dot-pr ": SOME-FUTURE-NOTE-KIND x")))
+        (is (= [(str dot-pr ": SOME-FUTURE-NOTE-KIND x")] (:pass-notes g))))))
+  (testing "run-codex-review! reports unverified points and a missing context as pass-notes"
+    (with-env
+      (fn [{:keys [run]}]
+        (with-redefs [run-string! (fn [& _] "diff\n")
+                      p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: clean\nCODEX_REVIEW_UNVERIFIED: Projects/x.md | not provided\n")]
+          (let [r (run-codex-review! (str run) arch-pr {:ticket-id "BOXP-404" :pr-urls [arch-pr]})]
+            (is (:ok? r))
+            (is (= 2 (count (:pass-notes r))))
+            (is (some #(str/includes? % "未確認 1 件") (:pass-notes r)))
+            (is (some #(str/includes? % "review context unavailable (ticket-not-found)") (:pass-notes r)))))))))
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
