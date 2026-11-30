@@ -25,3 +25,4 @@ grep -E '"level":(40|50|60)|WARN|ERROR|FATAL' "$tmp/renovate.log" >&2 || true
 
 exceptions=".github/renovate-coverage-exceptions.yaml"
 bb "$here/check.bb" --root "$root" --report "$report" --exceptions "$exceptions" "$@"
+# probe (BOXP-852): merge しない

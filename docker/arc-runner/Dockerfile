@@ -51,3 +51,4 @@ RUN apt-get update \
     && rm -rf /tmp/aws /tmp/awscliv2.zip
 
 USER runner
+ARG PROBE_TOOL_VERSION=1.2.3
