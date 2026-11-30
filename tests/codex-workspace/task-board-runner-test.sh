@@ -5816,6 +5816,56 @@ test_terminal_revision_lww_and_duplicates() {
   assert_file_contains "${tmp}/move" 'duplicate board cards for BOXP-992'
 }
 
+# BOXP-847 (spec: task-board-assignment-integrity D1-D3): a duplicate card that
+# appears while the agent runs (Obsidian Sync merge) makes the terminal
+# transition fail. The runner must not exit, must record the returned result
+# as transition-pending and must not dispatch the ticket again from In Progress.
+test_duplicate_at_terminal_transition_is_not_rerun() {
+  local tmp vault state bin board pid rc starts
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  board="${vault}/Boards/Task Board.md"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  write_board "${vault}" ''
+  sed -i '/^## Ready/a - [ ] [[Tickets/BOXP-993|BOXP-993: test]] #ticket status::ready assignee::codex rev::r1' "${board}"
+  write_ticket "${vault}" BOXP-993 ready codex
+  sed -i '/^status:/a board_rev: r1' "${vault}/Tickets/BOXP-993.md"
+  PATH="${bin}:$PATH" CODEX_FAKE_SLEEP=4 CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 100); do
+    [[ -e "${tmp}/starts" ]] && break
+    sleep 0.1
+  done
+  [[ -e "${tmp}/starts" ]] || fail 'agent did not start'
+  # the merge keeps the pre-move Ready line next to the moved In Progress line
+  sed -i '/^## Ready/a - [ ] [[Tickets/BOXP-993|BOXP-993: test]] #ticket status::ready assignee::codex rev::r1' "${board}"
+  rc=0
+  wait "${pid}" || rc=$?
+  [[ "${rc}" == 0 ]] || {
+    cat "${tmp}/tick1" >&2
+    fail "runner exited with ${rc} on a duplicate card"
+  }
+  assert_run_summary_contains "${state}" BOXP-993 ':status :transition-pending'
+  assert_run_summary_contains "${state}" BOXP-993 ':result "done"'
+  assert_file_contains "${vault}/Tickets/BOXP-993.md" '結果未適用: run '
+  [[ "$(grep -c 'Tickets/BOXP-993|' "${board}")" == 2 ]] || fail 'cards were rewritten'
+  # still duplicated, then cleaned up by hand to one In Progress card: never re-run
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  sed -i '/^## Ready/,/^## In Progress/{/Tickets\/BOXP-993|/d}' "${board}"
+  [[ "$(grep -c 'Tickets/BOXP-993|' "${board}")" == 1 ]] || fail 'expected one In Progress card'
+  for _ in 1 2; do PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1; done
+  starts="$(wc -l <"${tmp}/starts")"
+  [[ "${starts}" == 1 ]] || fail "re-dispatched from In Progress (${starts} starts)"
+  [[ "$(grep -c "結果返却済みの保留" "${vault}/Tickets/BOXP-993.md")" == 1 ]] || {
+    cat "${tmp}/tick3" "${vault}/Tickets/BOXP-993.md" "${board}" >&2
+    fail "expected one held note"
+  }
+}
+
 test_workspace_reuse() {
   local tmp source state bin old new known
   tmp="$(mktemp -d)"
