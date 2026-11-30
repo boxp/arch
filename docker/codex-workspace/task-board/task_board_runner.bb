@@ -3583,6 +3583,22 @@
     (when (seq val)
       (set (map str/trim (str/split val #","))))))
 
+(defn redact-secret-text
+  "Redact credentials in one line of text (shared by the Notes diagnostics and
+  the review context bundle, BOXP-837)."
+  [value]
+  (-> (str value)
+                  ;; Authorization header in any shape: the name may be prefixed (HTTP_, Proxy-) and
+                  ;; closed by a quote (JSON, escaped JSON), separated by ':' or '='; a quoted value is
+                  ;; redacted through its closing quote; an unquoted one with any auth scheme word (not a fixed
+                  ;; list, so ApiKey or custom schemes are covered) and any following ", k=v" params.
+                  (str/replace #"(?i)(\b[A-Z0-9_-]*authorization(?:\\?[\"'])?\s*[=:]\s*)(?:\\?\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|(?:[A-Za-z][A-Za-z0-9._~+/-]*\s+)?[^\s,;]+(?:\s*,\s*[A-Za-z0-9_-]+=(?:\"(?:\\.|[^\"\\])*\"?|[^\s,;]+))*)" "$1[REDACTED]")
+                  ;; The key may be closed by a quote (JSON, escaped JSON) and the value may be
+                  ;; quoted with spaces inside: redact through the closing quote; a backslash escapes
+                  ;; the next character, so an escaped quote does not end the value.
+                  (str/replace #"(?i)\b[A-Z0-9_]*(?:token|secret|password|api(?:[_-]|\s)+key|credential)[A-Z0-9_]*(?:\\?[\"'])?\s*[=:]\s*(?:\\?\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|[^\s,;]+)" "[REDACTED]")
+                  (str/replace #"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+)\b" "[REDACTED]")))
+
 (defn run-string! [args opts]
   (let [proc @(p/process args (merge {:out :string :err :string} opts))]
     (if (zero? (:exit proc))
@@ -3827,9 +3843,18 @@
         findings (codex-review-findings text)
         blocking (filterv #(contains? #{"P0" "P1"} (:severity %)) findings)
         low (filterv #(contains? #{"P2" "P3" "nit"} (:severity %)) findings)
+        ;; BOXP-837: a point the reviewer could not verify (missing context) is
+        ;; part of the contract, not a finding.
+        unverified (vec (keep (fn [line]
+                                (when-let [[_ body] (re-find #"(?i)^CODEX_REVIEW_UNVERIFIED:(.*)$" line)]
+                                  (let [[reference detail] (map str/trim (str/split body #"\|" 2))]
+                                    {:reference reference :detail detail :line (str/trim line)
+                                     :malformed? (or (str/blank? reference) (str/blank? detail))})))
+                              (str/split-lines (or text ""))))
         unstructured? (some #(and (not (str/blank? %))
                                   (not (re-matches #"(?i)^CODEX_REVIEW_RESULT:\s*(clean|issues)\s*$" %))
-                                  (not (re-find #"(?i)^CODEX_REVIEW_FINDING:" %)))
+                                  (not (re-find #"(?i)^CODEX_REVIEW_FINDING:" %))
+                                  (not (re-find #"(?i)^CODEX_REVIEW_UNVERIFIED:" %)))
                             (str/split-lines (or text "")))
         reason (cond (str/blank? text) :empty-output
                      (nil? marker) :missing-result-marker
@@ -3837,12 +3862,13 @@
                      (some #(and (nil? (:severity %)) (str/blank? (:severity-token %))) findings) :missing-severity
                      (some #(nil? (:severity %)) findings) :unknown-severity
                      (some :malformed? findings) :malformed-finding
+                     (some :malformed? unverified) :malformed-unverified
                      (and (= marker "issues") (empty? findings)) :missing-severity
                      ;; Prose outside the contract may be an unformatted finding, so the output
                      ;; cannot be judged whatever the marker or other lines say.
                      unstructured? :unstructured-findings)]
     {:verdict (cond reason :invalid (seq blocking) :blocking (seq low) :pass-low :else :clean)
-     :reason reason :blocking blocking :low low}))
+     :reason reason :blocking blocking :low low :unverified (filterv (complement :malformed?) unverified)}))
 
 (defn record-codex-review-usage! [run-dir artifact-base pr-url proc duration-ms]
   (try
@@ -3875,24 +3901,231 @@
                  (str/replace #"^(?:\./|a/|b/)+" ""))]
     (if (str/blank? path) original path)))
 
-(defn run-codex-review! [run-dir pr-url]
+;; ---------------------------------------------------------------------------
+;; BOXP-837: review context bundle
+;; (spec: Projects/task-board-review-context/spec.md in the vault)
+;;
+;; The PR gate review used to see only the PR URL and its diff. The runner now
+;; copies the ticket sections the review needs, the related PRs of the same
+;; gate, and the Projects/ / Tickets/ notes the ticket refers to (one hop,
+;; bounded, redacted) into a directory inside the run directory, and runs codex
+;; there. The vault location is never handed over and codex permissions are
+;; unchanged; a reference that could not be provided is listed as unverified.
+
+(declare ticket-section-range)
+
+(def review-context-sections ["## Summary" "## Acceptance Criteria" "## Conditions" "## Context" "## Plan"])
+(def review-context-core-sections #{"## Summary" "## Acceptance Criteria" "## Conditions"})
+(def review-context-section-limit 6000)
+(def review-context-notes-lines 12)
+(def review-context-note-line-limit 400)
+(def review-context-max-refs 12)
+(def review-context-max-ref-bytes (* 256 1024))
+(def review-context-core-limit 8000)
+(def review-context-pr-files-limit 50)
+(def review-context-allowed-prefixes ["Projects/" "Tickets/"])
+(def review-context-sensitive-re #"(?i)secret|credential|password|token|private|\.env")
+
+(defn- review-context-bounded [s n]
+  (let [s (str s)] (if (> (count s) n) (str (subs s 0 n) " …(truncated)") s)))
+
+(defn redact-secret-lines [text]
+  (str/join "\n" (map redact-secret-text (str/split-lines (str text)))))
+
+(defn review-context-ticket-parts
+  "Title, the review sections (bounded) and, when asked, the last Notes lines."
+  [text include-notes?]
+  (let [lines (vec (str/split-lines (str text)))
+        section (fn [heading]
+                  (when-let [[start end] (ticket-section-range lines heading)]
+                    (str/trim (str/join "\n" (subvec lines start end)))))]
+    {:title (some #(when (str/starts-with? % "# ") %) lines)
+     :sections (vec (keep (fn [h] (when-let [body (section h)]
+                                    [h (review-context-bounded body review-context-section-limit)]))
+                          review-context-sections))
+     :notes (when include-notes?
+              (when-let [[start end] (ticket-section-range lines "## Notes")]
+                (->> (subvec lines start end)
+                     (remove str/blank?)
+                     (take-last review-context-notes-lines)
+                     (mapv #(review-context-bounded % review-context-note-line-limit)))))}))
+
+(defn review-context-ticket-md [{:keys [title sections notes]}]
+  (redact-secret-lines
+   (str (or title "# (no title)") "\n\n"
+        (str/join "\n\n" (map (fn [[h body]] (str h "\n\n" body)) sections))
+        (when (seq notes)
+          (str "\n\n## Notes (last " (count notes) " lines)\n\n" (str/join "\n" notes)))
+        "\n")))
+
+(def review-context-ref-re
+  ;; [[target|alias]] / [[target#heading]], a bare Projects/....md path or
+  ;; Tickets/BOXP-N, or a bare BOXP-N id (only used in the core sections).
+  #"\[\[([^\]|#]+)[^\]]*\]\]|(?<![\w/.-])(Projects/[^\s\[\]|()<>,;'\"`]+?\.md|Tickets/BOXP-\d+(?:\.md)?)(?![\w.])|(?<![\w/-])(BOXP-\d+)(?!\d)")
+
+(defn review-context-ref-candidates
+  "Ordered, distinct references of the ticket sections: [{:ref original :rel vault-relative}]."
+  [{:keys [sections notes]} own-id]
+  (let [texts (concat sections (when (seq notes) [["## Notes" (str/join "\n" notes)]]))
+        found (for [[heading body] texts
+                    [_ wiki path id] (re-seq review-context-ref-re body)
+                    :let [ref (some-> (or wiki path (when (review-context-core-sections heading) id)) str/trim)]
+                    :when (and (seq ref) (not= ref own-id))]
+                {:ref ref
+                 :rel (let [r (if id (str "Tickets/" ref) ref)]
+                        (if (str/ends-with? r ".md") r (str r ".md")))})]
+    (->> found
+         (reduce (fn [[seen acc] c] (if (seen (:rel c)) [seen acc] [(conj seen (:rel c)) (conj acc c)]))
+                 [#{(str "Tickets/" own-id ".md")} []])
+         second)))
+
+(defn review-context-resolve-ref
+  "{:status :ok :path} or {:status :unavailable :reason ...} for a vault-relative ref."
+  [vault-dir rel]
+  (let [vault-real (fs/canonicalize vault-dir)
+        prefix (some #(when (str/starts-with? rel %) %) review-context-allowed-prefixes)
+        path (fs/path vault-dir rel)]
+    (cond
+      (or (nil? prefix) (some #{".." "."} (str/split rel #"/")) (str/starts-with? rel "/"))
+      {:status :unavailable :reason "outside-allowed"}
+
+      (re-find review-context-sensitive-re rel)
+      {:status :unavailable :reason "sensitive-name"}
+
+      (not (fs/regular-file? path))
+      {:status :unavailable :reason "not-found"}
+
+      (not (str/starts-with? (str (fs/canonicalize path))
+                             (str (fs/path vault-real prefix))))
+      {:status :unavailable :reason "outside-allowed"}
+
+      (> (fs/size path) review-context-max-ref-bytes)
+      {:status :unavailable :reason "too-large"}
+
+      :else {:status :ok :path path})))
+
+(defn review-context-pr-info [url]
+  (-> (run-string! ["gh" "pr" "view" url "--json" "title,state,headRefOid,files"] {})
+      (json/parse-string true)))
+
+(defn review-context-related-md [pr-url pr-urls]
+  (str "# Related PRs in this PR gate\n\n"
+       (str/join
+        "\n"
+        (for [url (distinct (cons pr-url pr-urls))]
+          (if (= url pr-url)
+            (str "- " url " (審査中 / this review)")
+            (let [info (try (review-context-pr-info url) (catch Exception _ nil))]
+              (if-not (map? info)
+                (str "- " url " (取得不能 / could not be read)")
+                (str "- " url " — " (redact-secret-text (review-context-bounded (:title info) 200))
+                     " [state " (:state info) ", head " (some-> (:headRefOid info) str (subs 0 (min 12 (count (str (:headRefOid info)))))) "]"
+                     (let [files (take review-context-pr-files-limit (keep :path (:files info)))]
+                       (when (seq files)
+                         (str "\n  files: " (str/join ", " (map redact-secret-text files)))))))))))
+       "\n"))
+
+(defn build-review-context!
+  "Write the review context bundle for `pr-url` into the run directory.
+  Returns {:dir :core :refs :unavailable :pr-urls} or {:error reason}; never throws."
+  [run-dir ticket-id pr-url pr-urls]
+  (try
+    (cond
+      (str/blank? (str ticket-id)) {:error "ticket-unknown"}
+      (not (fs/regular-file? (ticket-path ticket-id))) {:error "ticket-not-found"}
+      :else
+      (let [base (subs (codex-review-artifact-base pr-url) (count "codex-review-"))
+            dir (fs/path run-dir (str "review-context-" base))
+            parts (review-context-ticket-parts (slurp (str (ticket-path ticket-id))) true)
+            candidates (review-context-ref-candidates parts ticket-id)
+            resolved (map-indexed (fn [i c]
+                                    (merge c (if (< i review-context-max-refs)
+                                               (review-context-resolve-ref (vault) (:rel c))
+                                               {:status :unavailable :reason "over-limit"})))
+                                  candidates)
+            refs (filterv #(= :ok (:status %)) resolved)
+            unavailable (mapv #(select-keys % [:ref :reason]) (remove #(= :ok (:status %)) resolved))
+            core (redact-secret-lines
+                  (review-context-bounded
+                   (str (:title parts) "\n\n"
+                        (str/join "\n\n" (for [[h body] (:sections parts)
+                                               :when (review-context-core-sections h)]
+                                           (str h "\n\n" body))))
+                   review-context-core-limit))]
+        (when (fs/exists? dir) (fs/delete-tree dir))
+        (fs/create-dirs (fs/path dir "refs"))
+        (spit (str (fs/path dir "ticket.md")) (review-context-ticket-md parts))
+        (spit (str (fs/path dir "related-prs.md")) (review-context-related-md pr-url pr-urls))
+        (doseq [{:keys [rel path]} refs]
+          (let [target (fs/path dir "refs" rel)
+                text (slurp (str path))]
+            (fs/create-dirs (fs/parent target))
+            (spit (str target)
+                  (if (str/starts-with? rel "Tickets/")
+                    (review-context-ticket-md (review-context-ticket-parts text false))
+                    (redact-secret-lines text)))))
+        (spit (str (fs/path dir "manifest.md"))
+              (str "# Review context manifest (" ticket-id ")\n\n"
+                   "## Provided\n\n- ticket.md\n- related-prs.md\n"
+                   (str/join "" (map #(str "- refs/" (:rel %) "\n") refs))
+                   "\n## 未確認 (not provided)\n\n"
+                   (if (seq unavailable)
+                     (str/join "" (map #(str "- " (:ref %) " — " (:reason %) "\n") unavailable))
+                     "- (none)\n")))
+        {:dir (str dir) :ticket-id ticket-id :core core :pr-url pr-url
+         :pr-urls (vec (distinct (cons pr-url pr-urls)))
+         :refs (mapv #(select-keys % [:ref :rel]) refs) :unavailable unavailable}))
+    (catch Exception e
+      (log! (str "review context build failed: " (.getMessage e)))
+      {:error "build-failed"})))
+
+(defn review-context-prompt [ctx]
+  (if-let [err (:error ctx)]
+    (str "TASK CONTEXT: unavailable (" err "). Judge the diff alone. If a point cannot be judged without the ticket's premises, "
+         "do not pass it on assumption: add CODEX_REVIEW_UNVERIFIED: <point> | <what could not be confirmed>.\n\n")
+    (str "TASK CONTEXT (from the Task Board ticket " (:ticket-id ctx) "; use it to judge acceptance criteria, approved scope and dependencies):\n\n"
+         (:core ctx) "\n\n"
+         "Related PRs in this PR gate (this review judges only the PR above; use the others to understand cross-repository dependencies and deployment order):\n"
+         (str/join "" (map #(str "- " % (when (= % (:pr-url ctx)) " (this PR)") "\n") (:pr-urls ctx)))
+         "\nContext bundle: the current working directory holds read-only copies prepared for this review: ticket.md (ticket sections and the last Notes lines), related-prs.md (titles, states and changed files of the related PRs), manifest.md"
+         (if (seq (:refs ctx))
+           (str ", and these referenced notes:\n" (str/join "" (map #(str "- refs/" (:rel %) "\n") (:refs ctx))))
+           ". No referenced notes were provided.\n")
+         (when (seq (:unavailable ctx))
+           (str "References that were NOT provided (unverified; do not assume their content):\n"
+                (str/join "" (map #(str "- " (:ref %) " — " (:reason %) "\n") (:unavailable ctx)))))
+         "Open files read-only and only inside the current working directory when you need more detail; do not open other notes, the vault or home directories, and do not copy their contents into the output.\n"
+         "This context does not lower the severity policy: P0 stays always blocking and a concrete P1 defect stays blocking even if the ticket records it as known or out of scope.\n"
+         "If judging a point needs a document or premise that is missing, unreadable or not provided, do not pass it on assumption: add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n")))
+
+(defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls]}]]
   (let [diff (run-string! ["gh" "pr" "diff" pr-url] {})
         artifact-base (codex-review-artifact-base pr-url)
         review-path (fs/path run-dir (str artifact-base ".md"))
+        ctx (build-review-context! run-dir ticket-id pr-url (or pr-urls [pr-url]))
+        context-note (if-let [err (:error ctx)]
+                       (str " review context unavailable (" err ").")
+                       (str " review context: " (count (:refs ctx)) " reference(s) provided, "
+                            (count (:unavailable ctx)) " unavailable (" (:dir ctx) "/manifest.md)."))
         prompt (str "CODEX_REVIEW_GATE\n"
                     "Review this GitHub PR diff for actionable bugs, regressions, missing tests, or acceptance-criteria gaps.\n"
                     "Severity policy: P0 is a critical safety problem (secret/credential leakage, data loss, destructive or irreversible operation, security hole); always blocking.\n"
                     "P1 is a concrete defect in this diff with real impact and reproducible evidence (wrong behavior, regression, broken required test, unmet acceptance criterion); blocking.\n"
                     "P2 is an improvement worth considering, not blocking. P3 / nit is style, naming, wording or optional cleanup, not blocking.\n"
                     "Do not inflate severity: a hypothetical future risk, a preference, or a re-worded P2 is not a P1.\n"
-                    "Exactly one CODEX_REVIEW_RESULT line must appear. For a clean result, output exactly the single line CODEX_REVIEW_RESULT: clean and nothing else. Otherwise return CODEX_REVIEW_RESULT: issues followed by exactly one line per finding: CODEX_REVIEW_FINDING: <P0|P1|P2|P3|nit> | <file:line or area> | <one-line description>. Every CODEX_REVIEW_FINDING line must carry one of the allowed severities and contain all three fields separated by \" | \", with a non-empty location and description. Every finding must have such a line. Output nothing else: no prose, headings, or bullet lines outside those CODEX_REVIEW_FINDING lines.\n\n"
+                    "Exactly one CODEX_REVIEW_RESULT line must appear. For a clean result, output the single line CODEX_REVIEW_RESULT: clean and nothing else except optional CODEX_REVIEW_UNVERIFIED lines. Otherwise return CODEX_REVIEW_RESULT: issues followed by exactly one line per finding: CODEX_REVIEW_FINDING: <P0|P1|P2|P3|nit> | <file:line or area> | <one-line description>. Every CODEX_REVIEW_FINDING line must carry one of the allowed severities and contain all three fields separated by \" | \", with a non-empty location and description. Every finding must have such a line. A point that could not be verified gets one line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>, with both fields non-empty; it is not a finding. Output nothing else: no prose, headings, or bullet lines outside those CODEX_REVIEW_FINDING and CODEX_REVIEW_UNVERIFIED lines.\n\n"
                     "PR: " pr-url "\n\n"
+                    (review-context-prompt ctx)
                     diff)
         started-ns (System/nanoTime)
         proc @(p/process (cond-> ["codex" "exec"
                                   "--json"
                                   "--skip-git-repo-check"
                                   "--output-last-message" (str review-path)]
+                           ;; BOXP-837: run inside the context bundle; permissions unchanged.
+                           (:dir ctx)
+                           (into ["--cd" (:dir ctx)])
+
                            true
                            (into (codex-model-profile-args "codex"))
 
@@ -3902,8 +4135,15 @@
         duration-ms (quot (- (System/nanoTime) started-ns) 1000000)
         _ (record-codex-review-usage! run-dir artifact-base pr-url proc duration-ms)
         last-message (when (fs/exists? review-path)
-                       (slurp (str review-path)))]
-    (cond
+                       (slurp (str review-path)))
+        unverified (when (zero? (:exit proc))
+                     (:unverified (classify-codex-review last-message)))
+        unverified-path (fs/path run-dir (str artifact-base "-unverified.md"))
+        _ (when (seq unverified)
+            (spit (str unverified-path)
+                  (str "Unverified points reported by codex review (not findings):\n"
+                       (str/join "\n" (map :line unverified)) "\n")))]
+    (cond-> (cond
       (not (zero? (:exit proc)))
       {:ok? false
        :gate :codex-review
@@ -3941,7 +4181,15 @@
                     :message (str "codex review output could not be judged (" (name reason) "); "
                                   (when (= reason :conflicting-result-marker) "The output contains more than one CODEX_REVIEW_RESULT line; exactly one is required. ")
                                   (when (= reason :malformed-finding) "A CODEX_REVIEW_FINDING line is missing its location or description. ")
-                                  "review artifact: " review-path)})))))
+                                  (when (= reason :malformed-unverified) "A CODEX_REVIEW_UNVERIFIED line is missing its reference or detail. ")
+                                  "review artifact: " review-path)})))
+      ;; BOXP-837: unverified points never pass silently as verified.
+      (seq unverified)
+      (-> (assoc :unverified {:count (count unverified) :path (str unverified-path)})
+          (update :message str " 未確認 " (count unverified) " 件 (unverified, not verified by the review; " unverified-path ")."))
+
+      true
+      (update :message str context-note))))
 
 (defn pr-head-oid
   "Head SHA of a PR, or nil when it cannot be read; only ever used as a hint."
@@ -3956,7 +4204,7 @@
 (defn review-gate!
   "Evaluate the PR gates. :gate-results lists every individual gate result as
   [gate pass|fail|skip] so per-gate success is counted, not only failures."
-  [run-dir last-message]
+  [run-dir last-message & [ticket-id]]
   (try
     (let [pr-urls (github-pr-urls last-message)]
       (cond
@@ -3993,7 +4241,7 @@
                 (let [;; Read before the review so the recorded head is never newer
                       ;; than the reviewed one (BOXP-395).
                       head (pr-head-oid pr-url)
-                      review (run-codex-review! run-dir pr-url)
+                      review (run-codex-review! run-dir pr-url {:ticket-id ticket-id :pr-urls pr-urls})
                       results (into results (:gate-results pr-state))]
                   (if-not (:ok? review)
                     (assoc review
@@ -5427,16 +5675,7 @@
   (let [value (-> (or reason "reason unavailable")
                   str
                   (str/replace #"[\r\n\t]+" " ")
-                  ;; Authorization header in any shape: the name may be prefixed (HTTP_, Proxy-) and
-                  ;; closed by a quote (JSON, escaped JSON), separated by ':' or '='; a quoted value is
-                  ;; redacted through its closing quote; an unquoted one with any auth scheme word (not a fixed
-                  ;; list, so ApiKey or custom schemes are covered) and any following ", k=v" params.
-                  (str/replace #"(?i)(\b[A-Z0-9_-]*authorization(?:\\?[\"'])?\s*[=:]\s*)(?:\\?\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|(?:[A-Za-z][A-Za-z0-9._~+/-]*\s+)?[^\s,;]+(?:\s*,\s*[A-Za-z0-9_-]+=(?:\"(?:\\.|[^\"\\])*\"?|[^\s,;]+))*)" "$1[REDACTED]")
-                  ;; The key may be closed by a quote (JSON, escaped JSON) and the value may be
-                  ;; quoted with spaces inside: redact through the closing quote; a backslash escapes
-                  ;; the next character, so an escaped quote does not end the value.
-                  (str/replace #"(?i)\b[A-Z0-9_]*(?:token|secret|password|api(?:[_-]|\s)+key|credential)[A-Z0-9_]*(?:\\?[\"'])?\s*[=:]\s*(?:\\?\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|[^\s,;]+)" "[REDACTED]")
-                  (str/replace #"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+)\b" "[REDACTED]"))]
+                  redact-secret-text)]
     (if (str/blank? (str/trim value))
       "reason unavailable"
       (subs value 0 (min 600 (count value))))))
@@ -6423,7 +6662,7 @@
                     ;; frontmatter, Notes, lock) happens after the single
                     ;; commit boundary below.
                     gate-result (when (= "continue" intended)
-                                  (review-gate! dir last-message))
+                                  (review-gate! dir last-message ticket-id))
                     _ (when gate-result
                         (try (reset! pr-observation (future
                                (try (doseq [url (:pr-urls gate-result)]
