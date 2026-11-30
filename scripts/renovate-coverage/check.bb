@@ -155,13 +155,25 @@
          (when-let [[_ ref] (re-find #"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)" line)] [ref])
          (when-let [[_ ref] (re-find #"^\s*-?\s*image:\s*[\"']?([^\s\"']+)" line)] [ref]))))
 
+(def url-key-re
+  #"(?:^|[\s,{(])(?:export\s+|ARG\s+|ENV\s+)?[\"']?([A-Za-z_][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*[\"']?https?://")
+(def url-suffix-re #"(?i)(url|uri)$")
+
+(defn url-base
+  "JAR_URL=https://… → JAR。名前を持たない url (curl https://…) や名前が url だけなら nil。"
+  [line]
+  (when-let [[_ k] (re-find url-key-re line)]
+    (let [b (key-base k url-suffix-re)]
+      (when-not (str/blank? b) b))))
+
 (defn url-candidates [line]
-  (for [url (re-seq #"https?://[^\s\"'<>)`]+" line)
-        :when (not (re-find #"\$|\{\{|%" url))
-        :let [path (str/replace url #"^https?://[^/]+" "")
-              m (re-find #"(?:/|-|_|@)(v?\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.]+)?)(?=[/._-]|$)" path)]
-        :when m]
-    {:kind "url" :key url :value (second m)}))
+  (let [base (url-base line)]
+    (for [url (re-seq #"https?://[^\s\"'<>)`]+" line)
+          :when (not (re-find #"\$|\{\{|%" url))
+          :let [path (str/replace url #"^https?://[^/]+" "")
+                m (re-find #"(?:/|-|_|@)(v?\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.]+)?)(?=[/._-]|$)" path)]
+          :when m]
+      (cond-> {:kind "url" :key url :value (second m)} base (assoc :base base)))))
 
 (defn action-candidates [line]
   (for [[_ action ref] (re-seq #"\buses:\s*[\"']?([^\s@\"']+)@([^\s\"'#]+)" line)
@@ -222,20 +234,40 @@
                      [(conj acc r) claimed']))
                  [[] #{}] cands)))
 
+(defn owner-prefix?
+  "持ち主の接頭辞 owner が checksum の接頭辞 cb の先頭部分 (同じか、続きが _)。"
+  [owner cb]
+  (and (not (str/blank? owner))
+       (or (= owner cb) (str/starts-with? cb (str owner "_")))))
+
+(defn checksum-owners
+  "checksum 候補 r の持ち主 (仕様 §4.3)。(a) 同じファイルで接頭辞が同じ pin、
+  (b) 無ければ前後 3 行以内で接頭辞が先頭部分になる url・pin のうち接頭辞の最も長いもの。"
+  [same-file r]
+  (let [cb (:base r)
+        same (filter #(and (= "pin" (:kind %)) (= cb (:base %))) same-file)
+        near (filter #(and (#{"url" "pin"} (:kind %))
+                           (<= (abs (- (:line %) (:line r))) 3)
+                           (owner-prefix? (:base %) cb))
+                     same-file)]
+    (if (seq same)
+      same
+      (when (seq near)
+        (let [longest (apply max (map (comp count :base) near))]
+          (filter #(= longest (count (:base %))) near))))))
+
 (defn resolve-checksums
-  "checksum 候補は、同じファイルの同じ接頭辞の版 (pin) か、前後 3 行以内の url・pin が
-  covered/excepted なら checksum-companion。"
+  "uncovered な checksum 候補は、持ち主がすべて covered/excepted なら checksum-companion。"
   [results]
   (let [ok? #(#{"covered" "excepted"} (:status %))
-        ok-bases (set (for [r results :when (and (= "pin" (:kind r)) (ok? r))]
-                        [(:file r) (:base r)]))
-        ok-urls (group-by :file (filter #(and (#{"url" "pin"} (:kind %)) (ok? %)) results))
-        near-url? (fn [r] (some #(<= (abs (- (:line %) (:line r))) 3) (get ok-urls (:file r))))]
+        by-file (group-by :file results)]
     (mapv (fn [r]
-            (if (and (= "checksum" (:kind r)) (= "uncovered" (:status r))
-                     (or (ok-bases [(:file r) (:base r)]) (near-url? r)))
-              (assoc r :status "checksum-companion" :detail (str "version " (:base r) " is monitored"))
-              r))
+            (let [owners (when (and (= "checksum" (:kind r)) (= "uncovered" (:status r)))
+                           (checksum-owners (by-file (:file r)) r))]
+              (if (and (seq owners) (every? ok? owners))
+                (assoc r :status "checksum-companion"
+                       :detail (str "owner " (str/join ", " (map #(str (:file %) ":" (:line %)) owners)) " is monitored"))
+                r)))
           results)))
 
 (def comment-line-re #"^\s*(#|//|;)")
@@ -245,13 +277,46 @@
   [text]
   (str/replace text #"\s#(\s.*)?$" ""))
 
+(def block-start-re
+  #"^(\s*)(?:-\s+)?[\"']?([A-Za-z_][A-Za-z0-9_.-]*)[\"']?\s*:\s*[>|][-+0-9]*\s*$")
+(def quoted-value-re (re-pattern (str "[\"'](" value-re-str ")[\"']")))
+
+(defn indent-of [text] (count (re-find #"^\s*" text)))
+
+(defn block-candidates
+  "YAML の複数行の値 (KEY: >- / KEY: |) で KEY が pin の名前規則に当たるとき、KEY より深い
+  後続行の引用符付きの版らしい値を pin 候補にする (仕様 §3 block)。→ {行 index [候補 ..]}"
+  [lines]
+  (loop [i 0 cur nil acc {}]
+    (if (>= i (count lines))
+      acc
+      (let [text (nth lines i)]
+        (if (and cur (or (str/blank? text) (> (indent-of text) (:indent cur))))
+          (recur (inc i) cur
+                 (if (or (str/blank? text) (re-find comment-line-re text))
+                   acc
+                   (assoc acc i (vec (for [[_ v] (re-seq quoted-value-re (strip-trailing-comment text))]
+                                       {:kind "pin" :key (:key cur) :value v
+                                        :base (key-base (:key cur) pin-suffix-re)})))))
+          (let [[_ ind k] (re-find block-start-re text)]
+            (recur (inc i)
+                   (when (and k (re-find pin-suffix-re k)
+                              (not (str/includes? (str/lower-case k) "apiversion")))
+                     {:indent (count ind) :key k})
+                   acc)))))))
+
+(defn dedupe-by-value [cands]
+  (reduce (fn [acc c] (if (some #(= (:value %) (:value c)) acc) acc (conj acc c))) [] cands))
+
 (defn scan [root files]
   (for [rel files
         :let [content (try (slurp (str (fs/path root rel))) (catch Exception _ nil))]
         :when (and content (not (str/includes? (subs content 0 (min 8000 (count content))) "\u0000")))
-        [i text] (map-indexed vector (str/split-lines content))
+        :let [lines (str/split-lines content)
+              blocks (if (re-find #"\.ya?ml$" rel) (block-candidates lines) {})]
+        [i text] (map-indexed vector lines)
         :when (and (< (count text) 2000) (not (re-find comment-line-re text)))
-        c (line-candidates (strip-trailing-comment text))]
+        c (dedupe-by-value (concat (line-candidates (strip-trailing-comment text)) (get blocks i)))]
     (assoc c :file rel :line (inc i) :text text)))
 
 (def failing #{"uncovered" "detected-skipped"})

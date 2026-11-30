@@ -4,8 +4,9 @@
 #
 # 新しく版・commit・digest・checksum を固定するときは、原則として renovate.json5 に
 # manager を足して Renovate に追わせる。ここに足すのは「追わない理由」があるものだけで、
-# 4 欄 (reason / alternative / review) を必ず書く。どの行にも当たらなくなった項目は
-# 検査が stale として失敗させるので、固定を消したら台帳からも消す。
+# 4 欄 (reason / alternative / review) を必ず書く。alternative には実際に稼働している
+# 監視だけを書く (未稼働の定期棚卸し renovate-coverage-audit を代替監視にしない)。
+# どの行にも当たらなくなった項目は検査が stale として失敗させるので、固定を消したら台帳からも消す。
 #
 # exceptions: path (glob) + match (行の正規表現) に当たる行を excepted にする。
 # exclude-paths: 置かれた版が依存の固定ではないディレクトリ (test fixture 等) を検査対象から外す。
@@ -48,20 +49,6 @@ exceptions:
     alternative: base image (docker.io/nousresearch/hermes-agent) は dockerfile manager が tag + digest で追い、更新 PR の build でこの下限を検査する。
     review: 下限を課す理由 (curl の CVE) が base image 側で恒久的に解消したとき。
 
-  - path: docker/llama-sycl/Dockerfile
-    match: '^ARG LLAMA_REF='
-    reason: >-
-      llama.cpp の main commit 固定。上流 main は 1 日に何度も進み、Intel GPU (SYCL) 実機での動作確認が
-      要るので、Renovate で commit ごとに PR を作らない。
-    alternative: BOXP-314 の定期棚卸し (renovate-coverage-audit) が台帳の例外を見直し、上流との差を報告する。GPU worker の更新票で手動で上げる。
-    review: llama.cpp の release tag (bNNNN) を追う運用に切り替えるとき、または GPU 実機の自動試験ができたとき。
-
-  - path: docker/sdnext-ipex/Dockerfile
-    match: '^ARG SDNEXT_REF='
-    reason: SD.Next の commit 固定。Intel GPU (IPEX) 実機での動作確認が要るので Renovate で自動 PR を作らない。
-    alternative: BOXP-314 の定期棚卸しが例外を見直す。GPU worker の更新票で手動で上げる。
-    review: SD.Next の release tag を追う運用に切り替えるとき、または GPU 実機の自動試験ができたとき。
-
   - path: .github/scripts/build-babashka-arm32.sh
     match: '^(LLVM_SHA|MX_SHA)='
     reason: >-
@@ -69,12 +56,6 @@ exceptions:
       GRAAL_SHA / LABSJDK_TAG と組で固定している。片方だけ上げると build が壊れる。
     alternative: Babashka 本体の版は babashka/babashka (github-releases) を Renovate が追う。組の更新はその build 票で行う。
     review: armv7 build の手順を変えるとき、または上流が armv7 を正式に配布したとき。
-
-  - path: .github/workflows/actions-lock-verify.yml
-    match: 'GH_ACTIONS_LOCK_VERSION: '
-    reason: renovate.json5 の constraints.ghActionsLock と同じ版でなければならず、片方だけを Renovate が上げると actions.lock の検証が壊れる (BOXP-235)。
-    alternative: BOXP-235 の手順 (docs/project_docs/BOXP-235/plan.md) で両方を同時に上げる。定期棚卸しが上流の新版を報告する。
-    review: constraints と workflow の版を 1 つの manager で同時に更新できるようにしたとき。
 
   - path: tests/codex-workspace/tla-notify-redelivery-model/run-tlc.sh
     match: '^JAR_SHA256='

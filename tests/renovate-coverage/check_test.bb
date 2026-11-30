@@ -334,6 +334,69 @@
   (check "例24 FOO は covered" (contains? r ["1.2.3" "covered"]))
   (check "例24 BAR は uncovered" (contains? r ["2.3.4" "uncovered"])))
 
+;; 例 25: covered な FOO_VERSION の次行に無関係な BAR_SHA256 → 持ち主が無く uncovered (codex review P1)
+(let [sha (apply str (repeat 64 "e"))
+      dir (make-repo {"docker/x/Dockerfile" (str "FROM scratch\nARG FOO_VERSION=1.2.3\nARG BAR_SHA256=" sha "\n")}
+                     {:regex [(regex-dep "docker/x/Dockerfile" "ARG FOO_VERSION=1.2.3" "1.2.3" "foo")]}
+                     nil)
+      res (run-check dir)
+      st (statuses res)]
+  (check "例25 exit 1" (= 1 (:exit res)))
+  (check "例25 FOO は covered" (contains? st ["docker/x/Dockerfile" 2 "covered"]))
+  (check "例25 無関係な BAR_SHA256 は uncovered" (contains? st ["docker/x/Dockerfile" 3 "uncovered"])))
+
+;; 例 26: 接頭辞が同じ版 (XTERM_ADDON_FIT_VERSION) が uncovered なら、隣の covered な XTERM_VERSION があっても checksum は uncovered
+(let [sha (apply str (repeat 128 "f"))
+      dir (make-repo {"docker/x/Dockerfile" (str "FROM scratch\nARG XTERM_VERSION=5.5.0\nARG XTERM_ADDON_FIT_VERSION=0.10.0\n"
+                                                 "ARG XTERM_ADDON_FIT_SHA512=" sha "\n")}
+                     {:regex [(regex-dep "docker/x/Dockerfile" "ARG XTERM_VERSION=5.5.0" "5.5.0" "@xterm/xterm")]}
+                     nil)
+      res (run-check dir)
+      st (statuses res)]
+  (check "例26 exit 1" (= 1 (:exit res)))
+  (check "例26 XTERM_ADDON_FIT_VERSION は uncovered" (contains? st ["docker/x/Dockerfile" 3 "uncovered"]))
+  (check "例26 XTERM_ADDON_FIT_SHA512 も uncovered" (contains? st ["docker/x/Dockerfile" 4 "uncovered"])))
+
+;; 例 27: 名前を持たない url の次行の checksum は持ち主が無く uncovered
+(let [sha (apply str (repeat 64 "a"))
+      url "https://github.com/x/y/releases/download/v1.2.3/y.tgz"
+      dir (make-repo {"scripts/i.sh" (str "#!/bin/bash\ncurl -fsSL " url " -o y.tgz\nZ_SHA256=" sha "\n")}
+                     {:regex [{:packageFile "scripts/i.sh"
+                               :deps [{:depName "x/y" :currentValue "1.2.3" :datasource "github-releases"
+                                       :replaceString "releases/download/v1.2.3/y.tgz"}]}]}
+                     nil)
+      res (run-check dir)
+      st (statuses res)]
+  (check "例27 exit 1" (= 1 (:exit res)))
+  (check "例27 url は covered" (contains? st ["scripts/i.sh" 2 "covered"]))
+  (check "例27 checksum は uncovered" (contains? st ["scripts/i.sh" 3 "uncovered"])))
+
+(def crio-block
+  (str "- role: k\n  vars:\n    crio_version: >-\n      {{\n        {\n"
+       "          'shanghai-1': '1.37.4',\n          'shanghai-2': '1.37.4',\n          'shanghai-3': '1.37.4'\n"
+       "        }[node_name]\n      }}\n    other: x\n"))
+
+;; 例 28: crio_version: >- の複数行ブロック、custom manager なし → 3 行とも uncovered
+(let [dir (make-repo {"ansible/playbooks/cp.yml" crio-block}
+                     {:regex [{:packageFile "ansible/playbooks/cp.yml" :deps []}]}
+                     nil)
+      res (run-check dir)
+      st (statuses res)]
+  (check "例28 exit 1" (= 1 (:exit res)))
+  (check "例28 3 行とも uncovered" (every? #(contains? st ["ansible/playbooks/cp.yml" % "uncovered"]) [6 7 8]))
+  (check "例28 ブロックの外は候補にしない" (= 3 (count (:results res)))))
+
+;; 例 29: 同じブロックを recursive の regex manager が抽出 (replaceString '1.37.4') → covered
+(let [dir (make-repo {"ansible/playbooks/cp.yml" crio-block}
+                     {:regex [{:packageFile "ansible/playbooks/cp.yml"
+                               :deps (vec (repeat 3 {:depName "cri-o/cri-o" :currentValue "1.37.4"
+                                                     :datasource "github-releases" :replaceString "'1.37.4'"}))}]}
+                     nil)
+      res (run-check dir)
+      st (statuses res)]
+  (check "例29 exit 0" (= 0 (:exit res)))
+  (check "例29 3 行とも covered" (every? #(contains? st ["ansible/playbooks/cp.yml" % "covered"]) [6 7 8])))
+
 (println)
 (if (zero? @failures)
   (println "all passed")
