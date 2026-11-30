@@ -139,8 +139,20 @@ class WorkflowGraphTests(unittest.TestCase):
         self.assertIn("node: golyat-4", worker)
         self.assertNotIn("needs:", worker)
         self.assertIn("needs: [control-plane, worker]", comment)
-        self.assertIn("if: ${{ always() }}", comment)
+        # BOXP-845: 置き換えられた (キャンセルされた) run はコメントを出さない。
+        # job の失敗・timeout は workflow のキャンセルではないので、従来どおり集約してコメントする。
+        self.assertIn("if: ${{ !cancelled() }}", comment)
+        self.assertNotIn("always()", comment.split("steps:", 1)[0])
         self.assertIn("pattern: plan-*", comment)
+
+    def test_superseded_run_of_same_pr_is_cancelled(self):
+        workflow = (ROOT / ".github/workflows/plan-ansible.yml").read_text()
+        header = workflow.split("\njobs:\n", 1)[0]
+        self.assertIn("concurrency:", header)
+        self.assertIn("group: ${{ github.workflow }}-${{ github.event.pull_request.number }}", header)
+        self.assertIn("cancel-in-progress: true", header)
+        # pull_request 以外のトリガーを足すと PR 番号が空になり、全 run が1つの group で取り消し合う。
+        self.assertEqual(re.findall(r"^  ([a-z_]+):", header.split("on:", 1)[1].split("concurrency:", 1)[0], re.M), ["pull_request"])
 
     def test_shared_node_workflow_keeps_safety_guards_and_always_artifact(self):
         workflow = (ROOT / ".github/workflows/plan-ansible-node.yml").read_text()

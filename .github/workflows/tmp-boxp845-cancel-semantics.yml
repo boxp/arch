@@ -1,0 +1,30 @@
+name: TMP BOXP-845 cancel semantics
+on:
+  pull_request:
+    branches: [main]
+permissions: {}
+jobs:
+  times-out:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: sleep 120
+  long:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: sleep 240
+  after-timeout:
+    needs: [times-out]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "ran; times-out=${{ needs.times-out.result }}"
+  after-long:
+    needs: [long]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "ran; long=${{ needs.long.result }}"
