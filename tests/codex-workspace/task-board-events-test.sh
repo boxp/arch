@@ -700,7 +700,6 @@ test_resend_keeps_the_same_body() {
   stop_receiver
 }
 
-
 test_redelivery_resume_ignores_a_late_hold() {
   # BOXP-844 rule B6: a crash after the derived event was written and before the original was
   # superseded. A quiet-held receipt that arrived meanwhile must not return the original to
