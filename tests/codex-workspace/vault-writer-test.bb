@@ -712,5 +712,12 @@
                 (str/replace "## Done\n" (str "## Review\n\n" (card "BOXP-904" "Review") "\n\n## Done\n"))))
       (is (ok? (writer/transition! w {:ticket "BOXP-904" :from-lane "Review" :to-lane "Blocked"})))
       (is (= "Blocked" (lane-of env "BOXP-904"))))))
+;; BOXP-849: the S1 intake suite exercises this same helper. It is run from here
+;; because adding it to the workflow needs a token with the workflow scope.
+(deftest s1-intake-suite-passes
+  (let [{:keys [exit out err]} (p/shell {:continue true :out :string :err :string :dir root}
+                                        "bb" "tests/codex-workspace/task-board-s1-intake-test.bb")]
+    (is (zero? exit) (str out err))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error)) (System/exit 1)))

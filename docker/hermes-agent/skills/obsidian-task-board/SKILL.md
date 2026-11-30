@@ -76,6 +76,35 @@ Create a ticket:
   --dry-run
 ```
 
+### S1 限定試行（Sonnet）の起票（BOXP-585 / BOXP-849）
+
+仕様: vault `Projects/model-usage-attribution/s1-intake-spec.md`。対象条件と台帳は `Projects/model-usage-attribution/trial-s1.md`。
+
+担当付きで新しい票を起票するときは毎回、次の 1〜5 を**すべて**満たすか判断する。満たし、迷いがなければ `--assignee claude-opus` に `--s1-trial "<適合の理由（1行）>"` を足して create する。
+
+1. 設計を含まない小型の手順票（CI・lint 導入、テスト移管、設定値の変更、読み取りだけの実測調査など。手順を票に書ける）
+2. 削除・権限変更・PVC/ストレージ操作・障害復旧・秘密の扱いの変更など、本番を壊す操作を含まない
+3. UI・表示・文言の設計、創作、方式選び、安全境界・権限の設計、停滞レビュー・最終判断ではない
+4. 小型（Opus なら 15M token 以下・数 run で終わる見込み。どちらか一方でも超えそうなら対象外）
+5. Owner が担当モデルを指定していない（「Opus で」「Fable で」などがあれば付けない）
+
+- 迷う票（規模が 15M token を超えるか分からない票を含む）・Owner 指定の票・Fable や codex が担当の票には `--s1-trial` を付けない（今までどおり）。迷った理由は BOXP-585 の Notes に 1 行残す。
+- 枠の空き確認・二重使用の防止・台帳と BOXP-585 への記録は helper が lock の中で行う（`--s1-trial` がない起票は台帳にも台帳 lock にも触れない。台帳 lock が取れないときは `kept:ledger-unavailable`）。Hermes が台帳を手で書き換えたり、既存の票を後から Sonnet に変えたりしない。
+- 出力の `s1` を見る: `assigned`（`claude-sonnet` に割り当て、`s1-slot` が枠番号）、`kept:slots-full`（枠が埋まった・閉じた）、`kept:not-default`、`kept:lane`、`kept:ledger-unavailable`、`kept:ledger-unwritable`（台帳が書けず枠を取れなかった）。`kept:*` のときは指定した担当のまま起票されている。 `assigned` のときは `s1-origin-note` も見る（`appended`＝BOXP-585 へ記録済み、`failed`＝585 が無い・書けないなどで未記録）。`failed` なら起票と枠は済んでいるので create を再実行せず、BOXP-585 の Notes へ割り当てを手で追記する。
+- 試行のためだけの票は作らない。
+
+```bash
+"$TASK_BOARD_HELPER" create \
+  --vault /home/boxp/Documents/obsidian-headless/BOXP \
+  --title "Renovate PR の型チェック修正" \
+  --summary "..." \
+  --lane Ready \
+  --priority medium \
+  --assignee claude-opus \
+  --s1-trial "既存の CI 追従と同じ手順で直せる小型の修正" \
+  --json
+```
+
 Update only explicit fields:
 
 ```bash
