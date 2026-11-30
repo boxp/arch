@@ -602,7 +602,8 @@
         reason (when s1? (s1-clean (:s1-trial opts)))
         _ (when (and s1? (str/blank? reason)) (die "--s1-trial requires a non-blank reason"))
         bpath (board-path vault)
-        result-atom (atom nil)]
+        result-atom (atom nil)
+        origin-note-failed? (atom false)]
     (with-board-lock bpath
       (fn []
         (with-s1-ledger-lock opts vault
@@ -614,7 +615,12 @@
                   rev (new-rev)
                   requested (or (:assignee opts) "boxp")
                   lpath (s1-ledger-path vault)
-                  ledger (when (and s1? (fs/exists? lpath)) (slurp (str lpath)))
+                  ledger (when (and s1? (fs/exists? lpath))
+                           ;; 仕様2章: 読めない台帳（権限なしなど）は「無い」と同じ扱い（kept:ledger-unavailable）。
+                           (try (slurp (str lpath))
+                                (catch Exception e
+                                  (binding [*out* *err*] (println "S1: ledger read failed, keeping assignee:" (.getMessage e)))
+                                  nil)))
                   decision0 (when s1? (s1-decision {:assignee requested :lane lane :slots (some-> ledger s1-slots)}))
                   ;; 仕様3章: 台帳を票・盤より先に書く。書けなければ割り当てない（空き枠のまま Sonnet 票を残さない）。
                   ledger-written? (and (= "assigned" (:s1 decision0)) (not (:dry-run opts))
@@ -654,15 +660,23 @@
                       (write-text! lpath ledger)
                       (fs/delete-if-exists path))
                     (throw e)))
+                ;; 仕様3章: 585 への追記は付随。台帳・票・盤は書けているので、失敗しても起票は成功として返す
+                ;; （エラー終了すると呼び出し側の再試行で票と枠が重複する）。失敗は :s1-origin-note "failed" で知らせる。
                 (when assigned?
                   (let [opath (ticket-path vault s1-origin)]
                     (when (fs/exists? opath)
-                      (with-ticket-lock opts opath
-                        (fn []
-                          (write-text! opath (apply-ticket-update (ticket-data vault s1-origin)
-                                                                  {:append-note (str marker " の枠を " id " に割り当てた（起票入口 create --s1-trial、担当 claude-sonnet）。適合の理由: " reason)
-                                                                   :note-source (or (:source opts) "hermes-agent")}))))))))
-              (reset! result-atom result))))))
+                      (try
+                        ;; die（System/exit）も例外に変えて捕まえる（壊れた 585 で起票全体を失敗させない）。
+                        (with-redefs [die (fn [message] (throw (ex-info (str message) {})))]
+                          (with-ticket-lock opts opath
+                            (fn []
+                              (write-text! opath (apply-ticket-update (ticket-data vault s1-origin)
+                                                                      {:append-note (str marker " の枠を " id " に割り当てた（起票入口 create --s1-trial、担当 claude-sonnet）。適合の理由: " reason)
+                                                                       :note-source (or (:source opts) "hermes-agent")})))))
+                        (catch Throwable e
+                          (binding [*out* *err*] (println "S1: origin note failed (ticket created):" (.getMessage e)))
+                          (reset! origin-note-failed? true)))))))
+              (reset! result-atom (cond-> result @origin-note-failed? (assoc :s1-origin-note "failed"))))))))
     (print-result opts @result-atom)))
 
 (defn cmd-update [opts id]

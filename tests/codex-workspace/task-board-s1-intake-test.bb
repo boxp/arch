@@ -226,5 +226,46 @@
         (is (= before (ledger v)) "枠は空きに戻る")
         (is (= board-before (board v)))))))
 
+
+(deftest unreadable-ledger-is-kept-without-error
+  ;; 仕様2章: 台帳が読めない（権限なしなど）ときも kept:ledger-unavailable で指定担当のまま起票する。
+  (if root-user?
+    (println "skip unreadable-ledger-is-kept-without-error: root ignores file permissions")
+    (let [v (new-vault) lpath (apply fs/path v ledger-rel) origin-before (ticket v "BOXP-585")]
+      (fs/set-posix-file-permissions lpath "-w-------")
+      (let [{:keys [exit result err]} (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由")]
+        (fs/set-posix-file-permissions lpath "rw-r--r--")
+        (is (zero? exit) err)
+        (is (= "kept:ledger-unavailable" (:s1 result)))
+        (is (= "claude-opus" (fm-assignee (ticket v (:id result)))))
+        (is (= "claude-opus" (card-assignee v (:id result))))
+        (is (= (ledger-content [free-row-1 free-row-2]) (ledger v)))
+        (is (= origin-before (ticket v "BOXP-585")))))))
+
+(deftest origin-note-failure-does-not-fail-create
+  ;; 仕様3章: 台帳・票・盤を書いた後の BOXP-585 Notes 追記は付随。失敗しても起票は成功として返し、
+  ;; 呼び出し側の再試行で票と枠が重複しないようにする。
+  (let [v (new-vault {:origin? false})
+        opath (fs/path v "Tickets" "BOXP-585.md")]
+    (fs/create-dirs opath) ;; 票の場所がディレクトリ＝読めも書けもしない（root でも失敗する）
+    (let [{:keys [exit result err]} (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由")]
+      (is (zero? exit) err)
+      (is (= "assigned" (:s1 result)))
+      (is (= 1 (:s1-slot result)))
+      (is (= "failed" (:s1-origin-note result)))
+      (is (= "claude-sonnet" (fm-assignee (ticket v (:id result)))))
+      (is (= "claude-sonnet" (card-assignee v (:id result))))
+      (is (str/includes? (ledger v) (str "| 1 | [[Tickets/" (:id result) "]]"))))))
+
+(deftest malformed-origin-ticket-does-not-fail-create
+  ;; 585 の frontmatter が壊れていても、起票は成功として返す（helper の die で終了しない）。
+  (let [v (new-vault {:origin? false})]
+    (spit (str (fs/path v "Tickets" "BOXP-585.md")) "# BOXP-585: frontmatter なし\n")
+    (let [{:keys [exit result err]} (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由")]
+      (is (zero? exit) err)
+      (is (= "assigned" (:s1 result)))
+      (is (= "failed" (:s1-origin-note result)))
+      (is (= "# BOXP-585: frontmatter なし\n" (ticket v "BOXP-585"))))))
+
 (let [{:keys [fail error]} (run-tests 'task-board-s1-intake-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
