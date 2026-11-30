@@ -1,0 +1,99 @@
+# BOXP-852: Renovate で意図的に追わない固定依存の台帳。
+# scripts/renovate-coverage/check.bb (test.yaml の job renovate-coverage) が読む。
+# 仕様: Obsidian Projects/renovate-coverage-audit/coverage-gate-spec.md
+#
+# 新しく版・commit・digest・checksum を固定するときは、原則として renovate.json5 に
+# manager を足して Renovate に追わせる。ここに足すのは「追わない理由」があるものだけで、
+# 4 欄 (reason / alternative / review) を必ず書く。どの行にも当たらなくなった項目は
+# 検査が stale として失敗させるので、固定を消したら台帳からも消す。
+#
+# exceptions: path (glob) + match (行の正規表現) に当たる行を excepted にする。
+# exclude-paths: 置かれた版が依存の固定ではないディレクトリ (test fixture 等) を検査対象から外す。
+
+exceptions:
+  - path: ansible/{inventories,playbooks}/**
+    match: '(kubernetes|crio)_package_version:'
+    reason: >-
+      pkgs.k8s.io / OBS の deb revision (例 1.37.2-1.1)。Renovate の datasource で追えず、
+      kubernetes_version / crio_version と同じクラスタ upgrade の手順でしか上げない (BOXP-590 K8S-HOLD)。
+    alternative: >-
+      同じ行群の kubernetes_version / crio_version を custom.regex で抽出し、Dependency Dashboard
+      の承認制 (dependencyDashboardApproval) と BOXP-590 の blocker watch で新版を検知する。
+      upgrade 票で版と一緒に deb revision を更新する。
+    review: K8S-HOLD を解除するとき、または deb datasource で pkgs.k8s.io を引けると確認できたとき。
+
+  - path: ansible/roles/kubernetes_components/defaults/main.yml
+    match: '^(kubernetes_version|kubernetes_package_version|crio_version):'
+    reason: role の既定値 (playbooks / inventories が必ず上書きする)。実際に入る版ではない。
+    alternative: 実際の版は ansible/playbooks・ansible/inventories の kubernetes_version / crio_version を Renovate が抽出している。
+    review: role を playbooks 以外から既定値のまま使うようになったとき。
+
+  - path: ansible/roles/*/meta/main.yml
+    match: 'min_ansible_version:'
+    reason: Ansible Galaxy の role メタデータ (動作する ansible の下限)。依存の固定ではない。
+    alternative: ansible 本体は ansible/pyproject.toml・uv.lock を pep621 manager が追っている。
+    review: role を Galaxy に公開するとき。
+
+  - path: ansible/pyproject.toml
+    match: '^version = '
+    reason: この project 自身の版 (arch-ansible)。依存ではない。
+    alternative: 不要 (依存は同ファイルの dependencies を pep621 manager が追っている)。
+    review: project を配布するようになったとき。
+
+  - path: docker/hermes-agent/Dockerfile
+    match: '^ARG CURL_FIXED_VERSION='
+    reason: >-
+      base image の curl が既知の脆弱性修正版を下回っていないかを build で確かめる下限 (この版以上で通る)。
+      固定して入れる版ではない。
+    alternative: base image (docker.io/nousresearch/hermes-agent) は dockerfile manager が tag + digest で追い、更新 PR の build でこの下限を検査する。
+    review: 下限を課す理由 (curl の CVE) が base image 側で恒久的に解消したとき。
+
+  - path: docker/llama-sycl/Dockerfile
+    match: '^ARG LLAMA_REF='
+    reason: >-
+      llama.cpp の main commit 固定。上流 main は 1 日に何度も進み、Intel GPU (SYCL) 実機での動作確認が
+      要るので、Renovate で commit ごとに PR を作らない。
+    alternative: BOXP-314 の定期棚卸し (renovate-coverage-audit) が台帳の例外を見直し、上流との差を報告する。GPU worker の更新票で手動で上げる。
+    review: llama.cpp の release tag (bNNNN) を追う運用に切り替えるとき、または GPU 実機の自動試験ができたとき。
+
+  - path: docker/sdnext-ipex/Dockerfile
+    match: '^ARG SDNEXT_REF='
+    reason: SD.Next の commit 固定。Intel GPU (IPEX) 実機での動作確認が要るので Renovate で自動 PR を作らない。
+    alternative: BOXP-314 の定期棚卸しが例外を見直す。GPU worker の更新票で手動で上げる。
+    review: SD.Next の release tag を追う運用に切り替えるとき、または GPU 実機の自動試験ができたとき。
+
+  - path: .github/scripts/build-babashka-arm32.sh
+    match: '^(LLVM_SHA|MX_SHA)='
+    reason: >-
+      armv7 向け Babashka native build の再現性のため、boxp の fork (llvm-project) と graalvm/mx を
+      GRAAL_SHA / LABSJDK_TAG と組で固定している。片方だけ上げると build が壊れる。
+    alternative: Babashka 本体の版は babashka/babashka (github-releases) を Renovate が追う。組の更新はその build 票で行う。
+    review: armv7 build の手順を変えるとき、または上流が armv7 を正式に配布したとき。
+
+  - path: .github/workflows/actions-lock-verify.yml
+    match: 'GH_ACTIONS_LOCK_VERSION: '
+    reason: renovate.json5 の constraints.ghActionsLock と同じ版でなければならず、片方だけを Renovate が上げると actions.lock の検証が壊れる (BOXP-235)。
+    alternative: BOXP-235 の手順 (docs/project_docs/BOXP-235/plan.md) で両方を同時に上げる。定期棚卸しが上流の新版を報告する。
+    review: constraints と workflow の版を 1 つの manager で同時に更新できるようにしたとき。
+
+  - path: tests/codex-workspace/tla-notify-redelivery-model/run-tlc.sh
+    match: '^JAR_SHA256='
+    reason: tla-lock-model の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い。
+    alternative: 同じ jar の版 (tests/codex-workspace/tla-lock-model/run-tlc.sh の URL) を tlaplus/tlaplus として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
+    review: この script が自分で jar を取得するようになったとき。
+
+exclude-paths:
+  - path: ansible/roles/*/molecule/**
+    reason: molecule の試験シナリオが再現する版 (例 kube-apiserver v1.36.1、upgrade 前後の版)。本番に入る版の固定ではない。
+    alternative: 本番の版は ansible/playbooks・ansible/inventories を Renovate が抽出している。
+    review: molecule の版を本番と揃えて追う必要が出たとき。
+
+  - path: docker/codex-workspace/task-board/harness-eval-tasks/**
+    reason: harness 評価用の課題 fixture (example.invalid の架空 image)。依存ではない。
+    alternative: 不要。
+    review: fixture に実在の image を使うようになったとき。
+
+  - path: tests/renovate-coverage/**
+    reason: 監視漏れ検査そのもののテストで、検出させるための架空の版・commit・URL を書いている。
+    alternative: 不要 (検査の動作はこのテストと CI の実抽出で確かめる)。
+    review: テストを別の場所へ移すとき。

@@ -105,6 +105,7 @@ jobs:
       - lock-model
       - opa-fmt
       - renovate-config-validator
+      - renovate-coverage
       - test
       - test-ansible
       - update-aqua-checksums
@@ -180,6 +181,16 @@ jobs:
       ref: ${{needs.path-filter.outputs.merge_commit_sha}}
     permissions:
       contents: read
+
+  renovate-coverage:
+    # BOXP-852: every PR. A pinned version / commit / digest / checksum that Renovate does
+    # not extract fails here unless the exceptions ledger states reason / alternative / review.
+    uses: ./.github/workflows/wc-renovate-coverage.yaml
+    needs: path-filter
+    permissions:
+      contents: read
+    with:
+      ref: ${{needs.path-filter.outputs.merge_commit_sha}}
 
   test:
     uses: ./.github/workflows/wc-test.yaml

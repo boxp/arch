@@ -1,0 +1,22 @@
+---
+name: Test Renovate coverage
+# BOXP-852: 監視漏れ検査そのもの (checker・例外台帳・Renovate 設定・workflow) を変える PR で、
+# 変更後の検査を PR の head で実行する。test.yaml (pull_request_target) は main の定義で動くため、
+# 検査の追加・変更はここで merge 前に確かめる。全 PR の必須ゲートは test.yaml の renovate-coverage。
+on:
+  pull_request:
+    paths:
+      - scripts/renovate-coverage/**
+      - tests/renovate-coverage/**
+      - renovate.json5
+      - .github/renovate-coverage-exceptions.yaml
+      - .github/workflows/wc-renovate-coverage.yaml
+      - .github/workflows/test-renovate-coverage.yml
+
+permissions: {}
+
+jobs:
+  renovate-coverage:
+    uses: ./.github/workflows/wc-renovate-coverage.yaml
+    permissions:
+      contents: read
