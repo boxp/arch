@@ -615,7 +615,21 @@
                   requested (or (:assignee opts) "boxp")
                   lpath (s1-ledger-path vault)
                   ledger (when (and s1? (fs/exists? lpath)) (slurp (str lpath)))
-                  decision (when s1? (s1-decision {:assignee requested :lane lane :slots (some-> ledger s1-slots)}))
+                  decision0 (when s1? (s1-decision {:assignee requested :lane lane :slots (some-> ledger s1-slots)}))
+                  ;; 仕様3章: 台帳を票・盤より先に書く。書けなければ割り当てない（空き枠のまま Sonnet 票を残さない）。
+                  ledger-written? (and (= "assigned" (:s1 decision0)) (not (:dry-run opts))
+                                       (try
+                                         (let [lines (vec (str/split-lines ledger))
+                                               row (str "| " (:slot decision0) " | [[Tickets/" id "]] | claude-sonnet | " (now-date) " 起票 | " reason " | 進行中 |")]
+                                           (write-text! lpath (str (str/join "\n" (assoc lines (:line-index decision0) row))
+                                                                   (when (str/ends-with? ledger "\n") "\n")))
+                                           true)
+                                         (catch Exception e
+                                           (binding [*out* *err*] (println "S1: ledger write failed, keeping assignee:" (.getMessage e)))
+                                           false)))
+                  decision (if (and (= "assigned" (:s1 decision0)) (not (:dry-run opts)) (not ledger-written?))
+                             {:s1 "kept:ledger-unwritable" :assignee requested}
+                             decision0)
                   assigned? (= "assigned" (:s1 decision))
                   marker (when assigned? (s1-marker decision))
                   assignee (if assigned? (:assignee decision) (:assignee opts))
@@ -630,13 +644,17 @@
                            s1? (assoc :s1 (:s1 decision) :assignee (or assignee "boxp"))
                            assigned? (assoc :s1-slot (:slot decision)))]
               (when-not (:dry-run opts)
-                (write-text! path ticket-content)
-                (write-text! bpath new-board)
+                (try
+                  (write-text! path ticket-content)
+                  (write-text! bpath new-board)
+                  (catch Exception e
+                    ;; 票か盤が書けなかったら、先に埋めた枠を元に戻し、この起票で作った票も消してから失敗させる
+                    ;; （盤に載らない Sonnet 票が残ると枠の外で試行が走るため）。
+                    (when ledger-written?
+                      (write-text! lpath ledger)
+                      (fs/delete-if-exists path))
+                    (throw e)))
                 (when assigned?
-                  (let [lines (vec (str/split-lines ledger))
-                        row (str "| " (:slot decision) " | [[Tickets/" id "]] | claude-sonnet | " (now-date) " 起票 | " reason " | 進行中 |")]
-                    (write-text! lpath (str (str/join "\n" (assoc lines (:line-index decision) row))
-                                            (when (str/ends-with? ledger "\n") "\n"))))
                   (let [opath (ticket-path vault s1-origin)]
                     (when (fs/exists? opath)
                       (with-ticket-lock opts opath

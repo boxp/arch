@@ -191,5 +191,40 @@
       (let [winner (first (filter #(= "assigned" (:s1 %)) results))]
         (is (str/includes? (ledger v) (str "[[Tickets/" (:id winner) "]]")))))))
 
+(def root-user? (= "0" (str/trim (:out (p/sh ["id" "-u"])))))
+
+(deftest unwritable-ledger-keeps-default-and-leaves-slot
+  ;; 仕様3章: 台帳を先に書き、書けなければ割り当てない（枠が空きのまま Sonnet 票が残らない）。
+  (if root-user?
+    (println "skip unwritable-ledger-keeps-default-and-leaves-slot: root ignores file permissions")
+    (let [v (new-vault) lpath (apply fs/path v ledger-rel) before (ledger v) origin-before (ticket v "BOXP-585")]
+      (fs/set-posix-file-permissions lpath "r--r--r--")
+      (let [{:keys [exit result err]} (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由")]
+        (is (zero? exit) err)
+        (is (= "kept:ledger-unwritable" (:s1 result)))
+        (is (= "claude-opus" (:assignee result)))
+        (is (= "claude-opus" (fm-assignee (ticket v (:id result)))))
+        (is (= "claude-opus" (card-assignee v (:id result))))
+        (is (not (str/includes? (ticket v (:id result)) "S1試行")))
+        (is (= before (ledger v)))
+        (is (= origin-before (ticket v "BOXP-585"))))
+      (fs/set-posix-file-permissions lpath "rw-r--r--")
+      (testing "書けるようになれば同じ枠1が使われる"
+        (let [{:keys [result]} (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由")]
+          (is (= "assigned" (:s1 result)))
+          (is (= 1 (:s1-slot result))))))))
+
+(deftest ticket-write-failure-restores-ledger
+  ;; 仕様3章: 台帳を書いた後に票か盤の書き込みが失敗したら、台帳を元に戻してエラーにする。
+  (if root-user?
+    (println "skip ticket-write-failure-restores-ledger: root ignores file permissions")
+    (let [v (new-vault) tdir (fs/path v "Tickets") before (ledger v) board-before (board v)]
+      (fs/set-posix-file-permissions tdir "r-xr-xr-x")
+      (let [{:keys [exit]} (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由")]
+        (fs/set-posix-file-permissions tdir "rwxr-xr-x")
+        (is (not (zero? exit)))
+        (is (= before (ledger v)) "枠は空きに戻る")
+        (is (= board-before (board v)))))))
+
 (let [{:keys [fail error]} (run-tests 'task-board-s1-intake-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
