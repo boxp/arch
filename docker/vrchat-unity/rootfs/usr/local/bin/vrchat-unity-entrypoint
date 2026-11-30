@@ -1,0 +1,27 @@
+#!/bin/bash
+# BOXP-865: 画面（Xvfb / openbox / x11vnc / noVNC）と Unity Hub を supervisord で起動する。
+# HOME（/home/unity）と /work は PVC。ここではディレクトリを用意するだけで、中身は消さない。
+set -euo pipefail
+
+: "${HOME:=/home/unity}"
+: "${XDG_RUNTIME_DIR:=/tmp/runtime-unity}"
+
+if ! touch "$HOME/.vrchat-unity-write-test" 2>/dev/null; then
+  echo "vrchat-unity: HOME ($HOME) is not writable" >&2
+  exit 1
+fi
+rm -f "$HOME/.vrchat-unity-write-test"
+
+mkdir -p "$XDG_RUNTIME_DIR" "$HOME/.config" "$HOME/.local/share" "$HOME/.cache" "$HOME/logs"
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+# GameCI の base は /etc/machine-id に全員共通の固定値を書いている。lolice では HOME の PVC 上の
+# 値を差し込む。差し込まれていなければ（ライセンスが Pod ごとに外れる恐れがあるので）警告だけ出す。
+machine_id="$(cat /etc/machine-id 2>/dev/null || true)"
+if [ "$machine_id" = "576562626572264761624c65526f7578" ] || [ -z "$machine_id" ]; then
+  echo "vrchat-unity: WARNING /etc/machine-id is the image default; mount a persistent one" >&2
+else
+  echo "vrchat-unity: machine-id ${machine_id:0:8}… (persistent)"
+fi
+
+exec /usr/bin/supervisord -n -c /etc/vrchat-unity/supervisord.conf
