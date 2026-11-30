@@ -291,6 +291,18 @@
   (check "例20 exit 1" (= 1 (:exit res)))
   (check "例20 stale を報告" (some #(str/includes? % "stale") (:errors res))))
 
+;; 例 21: covered な pin の次行の別名 checksum → checksum-companion、4 行以上離れた別名は uncovered
+(let [sha (apply str (repeat 64 "d"))
+      dir (make-repo {".github/workflows/c.yaml" (str "run: |\n  PROM_OPERATOR_VERSION=0.94.1\n  PROM_OPERATOR_CRD_SHA256=" sha "\n"
+                                                    "  a\n  b\n  c\n  BAR_SHA256=" sha "\n")}
+                     {:regex [(regex-dep ".github/workflows/c.yaml" "PROM_OPERATOR_VERSION=0.94.1" "0.94.1" "prometheus-operator/prometheus-operator")]}
+                     nil)
+      res (run-check dir)
+      st (statuses res)]
+  (check "例21 exit 1" (= 1 (:exit res)))
+  (check "例21 次行の別名 checksum は companion" (contains? st [".github/workflows/c.yaml" 3 "checksum-companion"]))
+  (check "例21 離れた別名 checksum は uncovered" (contains? st [".github/workflows/c.yaml" 7 "uncovered"])))
+
 (println)
 (if (zero? @failures)
   (println "all passed")

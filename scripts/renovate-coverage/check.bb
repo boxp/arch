@@ -202,13 +202,13 @@
       :else (assoc cand :status "uncovered"))))
 
 (defn resolve-checksums
-  "checksum 候補は、同じファイルの同じ接頭辞の版 (pin) か、前後 3 行以内の url が
+  "checksum 候補は、同じファイルの同じ接頭辞の版 (pin) か、前後 3 行以内の url・pin が
   covered/excepted なら checksum-companion。"
   [results]
   (let [ok? #(#{"covered" "excepted"} (:status %))
         ok-bases (set (for [r results :when (and (= "pin" (:kind r)) (ok? r))]
                         [(:file r) (:base r)]))
-        ok-urls (group-by :file (filter #(and (= "url" (:kind %)) (ok? %)) results))
+        ok-urls (group-by :file (filter #(and (#{"url" "pin"} (:kind %)) (ok? %)) results))
         near-url? (fn [r] (some #(<= (abs (- (:line %) (:line r))) 3) (get ok-urls (:file r))))]
     (mapv (fn [r]
             (if (and (= "checksum" (:kind r)) (= "uncovered" (:status r))
