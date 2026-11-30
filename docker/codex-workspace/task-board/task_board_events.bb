@@ -600,6 +600,35 @@
     (move-event! (assoc event :status :superseded :superseded-by id :superseded-at (now-str)) (done-dir))
     (log! (str "redelivered " old-id " as " id))))
 
+(defn written-redelivery
+  "BOXP-844 B6: the derived event redeliver! already wrote for this claimed original, when a
+  crash stopped it before the original was superseded. A cancelled one does not count."
+  [event]
+  (let [old-id (:event-id event) root (or (:redelivery-of event) old-id) from (inc (:redeliveries event 0))]
+    (when (:redelivery-claimed-at event)
+      (some (fn [n] (some #(let [path (fs/path % (str root "-rd" n ".edn"))]
+                             (when-let [e (and (fs/exists? path) (read-event path))]
+                               (when (and (some #{old-id} (:prior-ids e)) (not= old-id (:superseded-by e)))
+                                 (assoc e ::path path))))
+                          [(pending-dir) (done-dir) (failed-dir) (unhandled-dir)]))
+            (range from (+ from (max-redeliveries) 1))))))
+
+(defn unsent-redelivery? [derived]
+  (and (= :pending (:status derived)) (zero? (:attempts derived 0))
+       (= (str (fs/canonicalize (pending-dir))) (str (fs/canonicalize (fs/parent (::path derived)))))))
+
+(defn cancel-redelivery!
+  "BOXP-844 B6 exception: the original went out after all, so the never-sent derived event is
+  dropped and a digest's items point back at the original."
+  [event derived]
+  (when (digest? event)
+    (doseq [path (event-files (pending-dir))
+            :let [item (read-event path)]
+            :when (and item (= (:event-id derived) (:digest-id item)))]
+      (write-event! (pending-dir) (assoc item :digest-id (:event-id event)))))
+  (move-event! (assoc derived :status :superseded :superseded-by (:event-id event) :superseded-at (now-str)) (done-dir))
+  (log! (str "cancelled redelivery " (:event-id derived) ", " (:event-id event) " was sent")))
+
 (defn reconcile-accepted! []
   ;; Finish orphaned items after a crash or a digest transport failure.
   (let [events (vec (all-events))
@@ -621,8 +650,15 @@
                     receipt (receipt-state event)
                     digest (digest? event)
                     unconfirmed (unconfirmed-send? event)
-                    timeout? (>= (seconds-since (:accepted-at event)) (handle-timeout-seconds))]
+                    timeout? (>= (seconds-since (:accepted-at event)) (handle-timeout-seconds))
+                    derived (written-redelivery event)
+                    cancel? (and derived (#{"sent" "uncertain"} receipt) (unsent-redelivery? derived))]
+                (when cancel? (cancel-redelivery! event derived))
                 (cond
+                  ;; BOXP-844 B6: finish an interrupted redelivery before reading the original's late
+                  ;; records: returning it to the digest beside the derived event would report twice.
+                  (and derived (not cancel?))
+                  (do (redeliver! event) (update acc :redelivered inc))
                   ;; A hold proves nothing was sent, marker or not.
                   (and digest (= receipt "quiet-held"))
                   (do (reissue-digest! event)

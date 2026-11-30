@@ -700,6 +700,38 @@ test_resend_keeps_the_same_body() {
   stop_receiver
 }
 
+
+test_redelivery_resume_ignores_a_late_hold() {
+  # BOXP-844 rule B6: a crash after the derived event was written and before the original was
+  # superseded. A quiet-held receipt that arrived meanwhile must not return the original to
+  # the digest (the derived event delivers it); a send of the original cancels an unsent one.
+  local at="2026-11-04T18:00:00Z"
+  local base=(CODEX_TASK_BOARD_EVENT_CLOCK_OVERRIDE="2026-11-04T19:00:00Z" CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down"
+    CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000)
+  local orig=":accepted-at \"${at}\" :delivery-started-at \"${at}\" :redelivery-claimed-at \"${at}\""
+  new_case
+  seed_event "${CASE_STATE}" cut BOXP-901 :accepted "${at}" "${orig}"
+  seed_event "${CASE_STATE}" cut-rd1 BOXP-901 :pending "${at}" ':redelivery-of "cut" :prior-ids ["cut"]'
+  sed -i 's/:redeliveries 0/:redeliveries 1/' "${CASE_STATE}/outbox/pending/cut-rd1.edn"
+  note_marker "${CASE_VAULT}" BOXP-901 cut notified
+  write_receipt "${CASE_VAULT}" cut quiet-held "2026-11-04T18:50:00+00:00"
+  day_tick "${base[@]}"
+  [[ -f "${CASE_STATE}/outbox/done/cut.edn" ]] || fail "the interrupted redelivery must supersede the original"
+  assert_file_contains "${CASE_STATE}/outbox/done/cut.edn" ':superseded-by "cut-rd1"'
+  [[ ! -e "${CASE_STATE}/outbox/pending/cut.edn" ]] || fail "the original must not return to the digest"
+  [[ -f "${CASE_STATE}/outbox/pending/cut-rd1.edn" ]] || fail "the derived event must stay to deliver"
+  [[ ! -e "${CASE_STATE}/outbox/pending/cut-rd2.edn" ]] || fail "no second derived event"
+  # The original went out after all, and the derived event was never sent: cancel it.
+  new_case
+  seed_event "${CASE_STATE}" late BOXP-901 :accepted "${at}" "${orig}"
+  seed_event "${CASE_STATE}" late-rd1 BOXP-901 :pending "${at}" ':redelivery-of "late" :prior-ids ["late"]'
+  note_marker "${CASE_VAULT}" BOXP-901 late notified
+  write_receipt "${CASE_VAULT}" late sent "2026-11-04T18:50:00+00:00"
+  day_tick "${base[@]}"
+  [[ ! -e "${CASE_STATE}/outbox/pending/late-rd1.edn" ]] || fail "an unsent derived event must be cancelled when the original was sent"
+  assert_file_contains "${CASE_STATE}/outbox/done/late-rd1.edn" ':superseded-by "late"'
+  assert_file_contains "${CASE_STATE}/outbox/done/late.edn" ':status :handled'
+}
 test_redelivery_claim_yields_to_late_evidence() {
   # BOXP-844 rule B5/B8: evidence that arrives during the grace wins over the redelivery.
   local at="2026-11-04T18:00:00Z"
@@ -1483,6 +1515,7 @@ test_handled_marker_completes_event
 test_unhandled_event_is_redelivered_then_parked
 test_resend_keeps_the_same_body
 test_redelivery_claim_yields_to_late_evidence
+test_redelivery_resume_ignores_a_late_hold
 test_digest_redelivery_moves_its_items
 test_lost_report_skips_delivered_and_old_events
 test_lost_report_waits_for_the_claim_grace
