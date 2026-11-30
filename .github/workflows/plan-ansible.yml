@@ -9,6 +9,13 @@ on:
       - '.github/workflows/plan-ansible-node.yml'
       - '.github/workflows/apply-ansible.yml'
 
+# BOXP-845 (A1): 同じ PR の新しい push で古い Plan を止める。
+# 別 PR の run は group が違うので取り消さない (別 PR の Plan 結果は欠けない)。
+# check mode のため途中で止めても node に変更は残らない。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   control-plane:
     name: Plan ${{ matrix.node }}
@@ -40,7 +47,9 @@ jobs:
 
   comment:
     needs: [control-plane, worker]
-    if: ${{ always() }}
+    # 置き換えられた run (workflow のキャンセル) はコメントせず、最新 run のコメントを隠さない。
+    # node job の失敗・timeout は従来どおり集約して "要確認" としてコメントする。
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
