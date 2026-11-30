@@ -3945,19 +3945,34 @@
        (str/join "\n")))
 
 (defn review-context-ticket-parts
-  "Title, the review sections (bounded) and, when asked, the last Notes lines."
+  "Title, the review sections (bounded) and, when asked, the last Notes lines.
+  Each section is redacted as a whole before it is bounded or cut to its last
+  lines, so a key block whose BEGIN line falls outside the cut is still removed.
+  :ref-texts keeps the unredacted sections only to detect references (a
+  key-shaped reference name must still be refused as sensitive-name); it is
+  never written to the bundle."
   [text include-notes?]
   (let [lines (vec (str/split-lines (str text)))
-        section (fn [heading]
-                  (when-let [[start end] (ticket-section-range lines heading)]
-                    (str/trim (str/join "\n" (subvec lines start end)))))]
-    {:title (some #(when (str/starts-with? % "# ") %) lines)
+        raw-section (fn [heading]
+                      (when-let [[start end] (ticket-section-range lines heading)]
+                        (str/trim (str/join "\n" (subvec lines start end)))))
+        section (fn [heading] (some-> (raw-section heading) redact-secret-lines))]
+    {:ref-texts (cond-> (vec (keep (fn [h] (when-let [body (raw-section h)]
+                                            [h (review-context-bounded body review-context-section-limit)]))
+                                   review-context-sections))
+                  include-notes?
+                  (into (when-let [body (raw-section "## Notes")]
+                          [["## Notes" (->> (str/split-lines body)
+                                             (remove str/blank?)
+                                             (take-last review-context-notes-lines)
+                                             (str/join "\n"))]])))
+     :title (some #(when (str/starts-with? % "# ") %) lines)
      :sections (vec (keep (fn [h] (when-let [body (section h)]
                                     [h (review-context-bounded body review-context-section-limit)]))
                           review-context-sections))
      :notes (when include-notes?
-              (when-let [[start end] (ticket-section-range lines "## Notes")]
-                (->> (subvec lines start end)
+              (when-let [body (section "## Notes")]
+                (->> (str/split-lines body)
                      (remove str/blank?)
                      (take-last review-context-notes-lines)
                      (mapv #(review-context-bounded % review-context-note-line-limit)))))}))
@@ -3977,8 +3992,8 @@
 
 (defn review-context-ref-candidates
   "Ordered, distinct references of the ticket sections: [{:ref original :rel vault-relative}]."
-  [{:keys [sections notes]} own-id]
-  (let [texts (concat sections (when (seq notes) [["## Notes" (str/join "\n" notes)]]))
+  [{:keys [sections notes ref-texts]} own-id]
+  (let [texts (or ref-texts (concat sections (when (seq notes) [["## Notes" (str/join "\n" notes)]])))
         found (for [[heading body] texts
                     [_ wiki path id] (re-seq review-context-ref-re body)
                     :let [ref (some-> (or wiki path (when (review-context-core-sections heading) id)) str/trim)]
@@ -4232,7 +4247,8 @@
                merged []
                heads {}
                low-info {:count 0 :paths []}
-               results [["pr-url" "pass"]]]
+               results [["pr-url" "pass"]]
+               unverified []]
           (if-let [pr-url (first remaining)]
             (let [pr-state (wait-for-pr-state! pr-url)]
               (cond
@@ -4253,7 +4269,8 @@
                 ;; summaries and must stay URL-only.
                 (:merged? pr-state)
                 (recur (rest remaining) passed (conj merged pr-url) heads low-info
-                       (into results [["mergeability" "skip"] ["conflict" "skip"] ["ci" "skip"] ["codex-review" "skip"]]))
+                       (into results [["mergeability" "skip"] ["conflict" "skip"] ["ci" "skip"] ["codex-review" "skip"]])
+                       unverified)
 
                 :else
                 (let [;; Read before the review so the recorded head is never newer
@@ -4282,7 +4299,11 @@
                              (cond-> (-> low-info (update :count + n) (update :paths into paths))
                                ;; BOXP-775: per-PR count and evidence for the Notes record.
                                (pos? n) (assoc-in [:by-pr pr-url] {:count n :paths (vec paths)})))
-                           (into results (:gate-results review)))))))
+                           (into results (:gate-results review))
+                           (cond-> unverified
+                             (pos? (get-in review [:unverified :count] 0))
+                             (conj {:pr-url pr-url :count (get-in review [:unverified :count])
+                                    :path (get-in review [:unverified :path])})))))))
             (cond-> {:ok? true
              :skipped? (empty? passed)
              :gate-results results
@@ -4292,8 +4313,15 @@
              :merged-pr-urls merged
              :message (str "PR gates passed."
                            (when (seq merged)
-                             (str " Merged PR(s) skipped: " (str/join ", " merged) ".")))}
-              (pos? (:count low-info)) (assoc :low-priority-findings low-info))))
+                             (str " Merged PR(s) skipped: " (str/join ", " merged) "."))
+                           ;; BOXP-837: unverified points stay visible in the passing result.
+                           (when (seq unverified)
+                             (str " 未確認 " (reduce + (map :count unverified)) " 件 (unverified): "
+                                  (str/join ", " (map (fn [{:keys [pr-url count path]}] (str pr-url " " count " 件 " path)) unverified))
+                                  ".")))}
+              (pos? (:count low-info)) (assoc :low-priority-findings low-info)
+              (seq unverified) (assoc :unverified {:count (reduce + (map :count unverified))
+                                                   :paths (mapv :path unverified)}))))
 
         (no-repo-review-marker? last-message)
         {:ok? true

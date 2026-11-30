@@ -294,5 +294,38 @@
       (is (= [[arch-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr]}]
               [dot-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr]}]] @seen)))))
 
+(deftest notes-tail-redacted-before-cut
+  (testing "rule 3: a PEM block whose BEGIN line falls outside the last 12 Notes lines is still redacted"
+    (let [body-lines (map #(str "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ" % "SYNTHETICKEYBODY") (range 30))
+          text (str "# BOXP-9: t\n\n## Summary\n\ns\n\n## Notes\n\n- 2026-11-30: pasted\n"
+                    "-----BEGIN PRIVATE KEY-----\n" (str/join "\n" body-lines) "\n-----END PRIVATE KEY-----\n")
+          md (review-context-ticket-md (review-context-ticket-parts text true))]
+      (is (not (str/includes? md "SYNTHETICKEYBODY")) md)
+      (is (str/includes? md "[REDACTED PRIVATE KEY]"))))
+  (testing "rule 3: a section cut by the length bound still has no key body after the BEGIN line"
+    (let [text (str "# BOXP-9: t\n\n## Summary\n\n" (apply str (repeat 5990 "a")) "\n"
+                    "-----BEGIN PRIVATE KEY-----\nMIIEvQSYNTHETICKEYBODY2\n-----END PRIVATE KEY-----\n")
+          md (review-context-ticket-md (review-context-ticket-parts text false))]
+      (is (not (str/includes? md "SYNTHETICKEYBODY2"))))))
+
+(deftest gate-pass-keeps-unverified
+  (testing "rule 5: the final passing gate message and result keep the unverified count"
+    (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
+                  pr-head-oid (fn [_] "1111111111111111111111111111111111111111")
+                  run-codex-review! (fn [_ u & _] (if (= u dot-pr)
+                                                {:ok? true :gate-results [["codex-review" "pass"]]
+                                                 :unverified {:count 1 :path "/p/dot-unverified.md"}
+                                                 :message "clean 未確認 1 件"}
+                                                {:ok? true :gate-results [["codex-review" "pass"]]}))]
+      (let [g (review-gate! "/nonexistent" (str arch-pr " " dot-pr) "BOXP-1")]
+        (is (:ok? g))
+        (is (str/includes? (:message g) "PR gates passed."))
+        (is (str/includes? (:message g) "未確認 1 件"))
+        (is (str/includes? (:message g) dot-pr))
+        (is (str/includes? (:message g) "/p/dot-unverified.md"))
+        (is (not (str/includes? (:message g) (str arch-pr " 1"))))
+        (is (= 1 (get-in g [:unverified :count])))
+        (is (= ["/p/dot-unverified.md"] (get-in g [:unverified :paths])))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
