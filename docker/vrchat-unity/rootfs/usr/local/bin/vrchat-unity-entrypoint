@@ -24,4 +24,15 @@ else
   echo "vrchat-unity: machine-id ${machine_id:0:8}… (persistent)"
 fi
 
+# Unity Hub（Electron）はサインイン情報を Secret Service（gnome-keyring）に保存する。
+# session bus を立て、HOME の PVC 上の login keyring（~/.local/share/keyrings）を開く。
+# 空パスワードでは keyring が作られず保存が止まったので、固定の合言葉で開く。合言葉はイメージに
+# 書いてあるので、keyring の中身は「HOME の PVC を読める人には読める」扱いになる。HOME の PVC は
+# 認証状態専用で、バックアップ対象にせず、vrchat-unity namespace の Pod からだけ mount する。
+eval "$(dbus-launch --sh-syntax)"
+export DBUS_SESSION_BUS_ADDRESS
+printf 'vrchat-unity' | gnome-keyring-daemon --daemonize --login >/dev/null
+eval "$(gnome-keyring-daemon --start --components=secrets)"
+export GNOME_KEYRING_CONTROL
+
 exec /usr/bin/supervisord -n -c /etc/vrchat-unity/supervisord.conf
