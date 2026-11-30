@@ -327,5 +327,28 @@
         (is (= 1 (get-in g [:unverified :count])))
         (is (= ["/p/dot-unverified.md"] (get-in g [:unverified :paths])))))))
 
+(deftest gate-pass-keeps-context-unavailable
+  (testing "rule 6: the final passing gate message and result keep the review-context-unavailable reason"
+    (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
+                  pr-head-oid (fn [_] nil)
+                  run-codex-review! (fn [_ u & _] (if (= u arch-pr)
+                                                {:ok? true :gate-results [["codex-review" "pass"]]
+                                                 :review-context {:error "ticket-not-found"}
+                                                 :message "clean review context unavailable (ticket-not-found)."}
+                                                {:ok? true :gate-results [["codex-review" "pass"]]}))]
+      (let [g (review-gate! "/nonexistent" (str arch-pr " " dot-pr) "BOXP-1")]
+        (is (:ok? g))
+        (is (str/includes? (:message g) "PR gates passed."))
+        (is (str/includes? (:message g) (str "review context unavailable: " arch-pr " (ticket-not-found)")))
+        (is (not (str/includes? (:message g) (str dot-pr " ("))))
+        (is (= [{:pr-url arch-pr :reason "ticket-not-found"}] (:review-context-unavailable g))))))
+  (testing "run-codex-review! exposes the context error as data"
+    (with-env
+      (fn [{:keys [run]}]
+        (with-redefs [run-string! (fn [& _] "diff\n")
+                      p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: clean\n")]
+          (is (= {:error "ticket-not-found"}
+                 (:review-context (run-codex-review! (str run) arch-pr {:ticket-id "BOXP-404" :pr-urls [arch-pr]})))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

@@ -4221,6 +4221,9 @@
       (-> (assoc :unverified {:count (count unverified) :path (str unverified-path)})
           (update :message str " 未確認 " (count unverified) " 件 (unverified, not verified by the review; " unverified-path ")."))
 
+      (:error ctx)
+      (assoc :review-context {:error (:error ctx)})
+
       true
       (update :message str context-note))))
 
@@ -4248,7 +4251,8 @@
                heads {}
                low-info {:count 0 :paths []}
                results [["pr-url" "pass"]]
-               unverified []]
+               unverified []
+               ctx-missing []]
           (if-let [pr-url (first remaining)]
             (let [pr-state (wait-for-pr-state! pr-url)]
               (cond
@@ -4270,7 +4274,7 @@
                 (:merged? pr-state)
                 (recur (rest remaining) passed (conj merged pr-url) heads low-info
                        (into results [["mergeability" "skip"] ["conflict" "skip"] ["ci" "skip"] ["codex-review" "skip"]])
-                       unverified)
+                       unverified ctx-missing)
 
                 :else
                 (let [;; Read before the review so the recorded head is never newer
@@ -4303,7 +4307,10 @@
                            (cond-> unverified
                              (pos? (get-in review [:unverified :count] 0))
                              (conj {:pr-url pr-url :count (get-in review [:unverified :count])
-                                    :path (get-in review [:unverified :path])})))))))
+                                    :path (get-in review [:unverified :path])}))
+                           (cond-> ctx-missing
+                             (get-in review [:review-context :error])
+                             (conj {:pr-url pr-url :reason (get-in review [:review-context :error])})))))))
             (cond-> {:ok? true
              :skipped? (empty? passed)
              :gate-results results
@@ -4318,10 +4325,16 @@
                            (when (seq unverified)
                              (str " 未確認 " (reduce + (map :count unverified)) " 件 (unverified): "
                                   (str/join ", " (map (fn [{:keys [pr-url count path]}] (str pr-url " " count " 件 " path)) unverified))
+                                  "."))
+                           ;; BOXP-837: reviews run without the context bundle stay visible too.
+                           (when (seq ctx-missing)
+                             (str " review context unavailable: "
+                                  (str/join ", " (map (fn [{:keys [pr-url reason]}] (str pr-url " (" reason ")")) ctx-missing))
                                   ".")))}
               (pos? (:count low-info)) (assoc :low-priority-findings low-info)
               (seq unverified) (assoc :unverified {:count (reduce + (map :count unverified))
-                                                   :paths (mapv :path unverified)}))))
+                                                   :paths (mapv :path unverified)})
+              (seq ctx-missing) (assoc :review-context-unavailable ctx-missing))))
 
         (no-repo-review-marker? last-message)
         {:ok? true
