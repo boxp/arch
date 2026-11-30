@@ -47,6 +47,7 @@ write_fake_receiver() {
 (def log-path (System/getenv "FAKE_LOG"))
 (def mode-file (System/getenv "FAKE_MODE_FILE"))
 (def seen (atom #{}))
+(def bodies (atom {}))
 
 (defn hmac-hex [s msg]
   (let [mac (Mac/getInstance "HmacSHA256")]
@@ -75,9 +76,21 @@ write_fake_receiver() {
       (do (record! {:id id :outcome "invalid-signature"})
           {:status 401 :headers {"content-type" "application/json"} :body "{\"error\":\"Invalid signature\"}"})
 
+      ;; Hermes (webhook_ingress._webhook_retry): the same id with another body is admission_conflict.
+      (and (contains? @bodies id) (not= body (get @bodies id)))
+      (do (record! {:id id :outcome "conflict"})
+          {:status 503 :headers {"content-type" "application/json"} :body "{\"error\":\"Durable admission failed\"}"})
+
+      ;; Admitted, but the response never reaches the dispatcher (timeout / restart).
+      (and (= mode "admit-500") (not (contains? @seen id)))
+      (do (swap! seen conj id) (swap! bodies assoc id body)
+          (record! {:id id :outcome "admitted-no-response" :payload (json/parse-string body)})
+          {:status 500 :headers {"content-type" "application/json"} :body "{}"})
+
       :else
       (let [dup? (contains? @seen id)]
         (swap! seen conj id)
+        (swap! bodies assoc id body)
         ;; Hermes finishing before the dispatcher sees the response.
         (when (and (not dup?) (= mode "receipt-first"))
           (let [dir (str (System/getenv "FAKE_RECEIPT_DIR"))]
@@ -85,7 +98,7 @@ write_fake_receiver() {
             (spit (str (fs/path dir (str id ".md")))
                   (json/generate-string {:event id :state "sent" :updated_at (str (java.time.Instant/now))})))
           (Thread/sleep 50))
-        (record! {:id id :outcome (if dup? "duplicate" "accepted") :payload (json/parse-string body)})
+        (record! {:id id :outcome (if dup? "duplicate" "accepted") :payload (json/parse-string body) :attempt (get headers "x-delivery-attempt")})
         (if dup?
           {:status 200 :headers {"content-type" "application/json"} :body (json/generate-string {:status "duplicate" :delivery_id id})}
           {:status 202 :headers {"content-type" "application/json"} :body (json/generate-string {:status "accepted" :delivery_id id})})))))
@@ -585,31 +598,272 @@ test_handled_marker_completes_event() {
 }
 
 test_unhandled_event_is_redelivered_then_parked() {
+  # BOXP-844 rules B4-B7 / C11-C14: Hermes never runs an id twice, so an accepted event
+  # without any record is claimed first, then redelivered under a derived id; when the
+  # redeliveries run out, the loss is reported once to the home inbox (not via Hermes).
   new_case
   start_receiver "${CASE_TMP}" "${CASE_PORT}"
-  record "${CASE_VAULT}" "${CASE_STATE}" BOXP-901 r1 in-progress blocked blocked >/dev/null
-  run_events "${CASE_VAULT}" "${CASE_STATE}" env \
-    CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="${CASE_URL}" CODEX_TASK_BOARD_EVENT_WEBHOOK_SECRET="${SECRET}" >/dev/null
-  # Still inside the handle timeout: nothing happens.
-  run_events "${CASE_VAULT}" "${CASE_STATE}" env CODEX_TASK_BOARD_EVENT_HANDLE_TIMEOUT_SECONDS=1800 \
-    CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="${CASE_URL}" CODEX_TASK_BOARD_EVENT_WEBHOOK_SECRET="${SECRET}" >/dev/null
-  [[ "$(grep -c '"id":"BOXP-901-r1-blocked"' "${CASE_TMP}/receiver.log")" -eq 1 ]] || fail "no redelivery before the handle timeout"
-
-  # Handle timeout elapsed (timeout shortened instead of moving the clock so the
-  # signature timestamp stays valid): redeliver with the same id, twice at most.
-  sleep 1
-  for _ in 1 2; do
-    run_events "${CASE_VAULT}" "${CASE_STATE}" env CODEX_TASK_BOARD_EVENT_HANDLE_TIMEOUT_SECONDS=0 CODEX_TASK_BOARD_EVENT_MAX_REDELIVERIES=2 \
-      CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="${CASE_URL}" CODEX_TASK_BOARD_EVENT_WEBHOOK_SECRET="${SECRET}" >/dev/null
+  local home_port home_pid
+  home_port="$(free_port)"
+  write_fake_home "${CASE_TMP}/home.clj"
+  : >"${CASE_TMP}/home.log"
+  printf 'home-token\n' >"${CASE_TMP}/token"
+  FAKE_PORT="${home_port}" FAKE_LOG="${CASE_TMP}/home.log" FAKE_MODE_FILE="${CASE_TMP}/home-mode" \
+    bb "${CASE_TMP}/home.clj" >"${CASE_TMP}/home.out" 2>&1 &
+  home_pid=$!
+  for _ in $(seq 1 50); do
+    grep -q listening "${CASE_TMP}/home.out" 2>/dev/null && break
+    sleep 0.2
   done
-  [[ "$(grep -c '"id":"BOXP-901-r1-blocked"' "${CASE_TMP}/receiver.log")" -eq 3 ]] || fail "expected two redeliveries with the same id"
-  [[ "$(grep -c '"outcome":"duplicate"' "${CASE_TMP}/receiver.log")" -eq 2 ]] || fail "receiver dedupes redeliveries while its cache holds the id"
-  assert_file_contains "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked.edn" ':redeliveries 2'
-  run_events "${CASE_VAULT}" "${CASE_STATE}" env CODEX_TASK_BOARD_EVENT_HANDLE_TIMEOUT_SECONDS=0 CODEX_TASK_BOARD_EVENT_MAX_REDELIVERIES=2 \
-    CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="${CASE_URL}" CODEX_TASK_BOARD_EVENT_WEBHOOK_SECRET="${SECRET}" >/dev/null
-  [[ -f "${CASE_STATE}/outbox/unhandled/BOXP-901-r1-blocked.edn" ]] || fail "exhausted redeliveries must park the event in unhandled/"
+  local env_base=(CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="${CASE_URL}" CODEX_TASK_BOARD_EVENT_WEBHOOK_SECRET="${SECRET}"
+    CODEX_TASK_BOARD_EVENT_HOME_URL="http://127.0.0.1:${home_port}/kohako/api/v1/notifications/ingest"
+    CODEX_TASK_BOARD_EVENT_HOME_TOKEN_FILE="${CASE_TMP}/token" CODEX_TASK_BOARD_EVENT_MAX_REDELIVERIES=2)
+  local claims="${CASE_VAULT}/Projects/task-board-events/delivery-claims"
+  record "${CASE_VAULT}" "${CASE_STATE}" BOXP-901 r1 in-progress blocked blocked >/dev/null
+  run_events "${CASE_VAULT}" "${CASE_STATE}" env "${env_base[@]}" >/dev/null
+  # Still inside the handle timeout: nothing happens.
+  run_events "${CASE_VAULT}" "${CASE_STATE}" env "${env_base[@]}" CODEX_TASK_BOARD_EVENT_HANDLE_TIMEOUT_SECONDS=1800 >/dev/null
+  [[ "$(grep -c '"id":"BOXP-901-r1-blocked"' "${CASE_TMP}/receiver.log")" -eq 1 ]] || fail "no redelivery before the handle timeout"
+  [[ ! -e "${claims}/BOXP-901-r1-blocked.md" ]] || fail "no claim before the handle timeout"
+
+  # Timeout: the old id is claimed first (B5), nothing is sent yet.
+  sleep 1
+  run_events "${CASE_VAULT}" "${CASE_STATE}" env "${env_base[@]}" CODEX_TASK_BOARD_EVENT_HANDLE_TIMEOUT_SECONDS=0 \
+    CODEX_TASK_BOARD_EVENT_DIGEST_CLAIM_GRACE_SECONDS=300 >/dev/null
+  assert_file_contains "${claims}/BOXP-901-r1-blocked.md" '"owner":"redelivery"'
+  assert_file_contains "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked.edn" ':redelivery-claimed-at'
+  # Inside the grace: still nothing.
+  run_events "${CASE_VAULT}" "${CASE_STATE}" env "${env_base[@]}" CODEX_TASK_BOARD_EVENT_HANDLE_TIMEOUT_SECONDS=0 \
+    CODEX_TASK_BOARD_EVENT_DIGEST_CLAIM_GRACE_SECONDS=300 >/dev/null
+  [[ "$(wc -l <"${CASE_TMP}/receiver.log")" -eq 1 ]] || fail "nothing may be sent inside the grace"
+
+  # After the grace: a derived id (B4), never the same id again; the old event is superseded (B6).
+  run_events "${CASE_VAULT}" "${CASE_STATE}" env "${env_base[@]}" CODEX_TASK_BOARD_EVENT_HANDLE_TIMEOUT_SECONDS=1800 >/dev/null
+  [[ "$(grep -c '"id":"BOXP-901-r1-blocked"' "${CASE_TMP}/receiver.log")" -eq 1 ]] || fail "the same id must never be redelivered"
+  assert_file_contains "${CASE_TMP}/receiver.log" '"id":"BOXP-901-r1-blocked-rd1","outcome":"accepted"'
+  assert_file_contains "${CASE_TMP}/receiver.log" '"redelivery_of":"BOXP-901-r1-blocked"'
+  assert_file_contains "${CASE_STATE}/outbox/done/BOXP-901-r1-blocked.edn" ':superseded-by "BOXP-901-r1-blocked-rd1"'
+  assert_file_contains "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked-rd1.edn" ':redeliveries 1'
+  # A crash after the derived event was written: replaying the step makes no second one (B6).
+  cp "${CASE_STATE}/outbox/done/BOXP-901-r1-blocked.edn" "${CASE_TMP}/old.edn"
+  bb -e '(let [[src dst] *command-line-args* e (clojure.edn/read-string (slurp src))] (spit dst (pr-str (-> e (dissoc :superseded-by :superseded-at) (assoc :status :accepted)))))' \
+    "${CASE_TMP}/old.edn" "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked.edn"
+  rm -f "${CASE_STATE}/outbox/done/BOXP-901-r1-blocked.edn"
+  run_events "${CASE_VAULT}" "${CASE_STATE}" env "${env_base[@]}" CODEX_TASK_BOARD_EVENT_HANDLE_TIMEOUT_SECONDS=1800 >/dev/null
+  [[ "$(grep -c '"id":"BOXP-901-r1-blocked-rd1"' "${CASE_TMP}/receiver.log")" -eq 1 ]] || fail "a replayed redelivery must not send twice"
+  [[ ! -e "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked.edn" ]] || fail "the replayed old event must be superseded"
+
+  # Second redelivery, then the redeliveries are used up: parked and reported once (C11).
+  sleep 1
+  for _ in 1 2 3 4 5 6; do
+    run_events "${CASE_VAULT}" "${CASE_STATE}" env "${env_base[@]}" CODEX_TASK_BOARD_EVENT_HANDLE_TIMEOUT_SECONDS=0 >>"${CASE_TMP}/events.log" 2>&1
+  done
+  assert_file_contains "${CASE_TMP}/receiver.log" '"id":"BOXP-901-r1-blocked-rd2","outcome":"accepted"'
+  assert_file_not_contains "${CASE_TMP}/receiver.log" 'rd3'
+  [[ -f "${CASE_STATE}/outbox/unhandled/BOXP-901-r1-blocked-rd2.edn" ]] || fail "exhausted redeliveries must park the event in unhandled/"
   [[ "$(count_files "${CASE_STATE}/outbox/pending")" -eq 0 ]] || fail "pending must be empty after parking"
+  # Every id is claimed before the report, so a late Hermes reply is held (C12).
+  for id in BOXP-901-r1-blocked BOXP-901-r1-blocked-rd1 BOXP-901-r1-blocked-rd2; do
+    [[ -f "${claims}/${id}.md" ]] || fail "claim missing for ${id}"
+  done
+  [[ "$(grep -c '"eventId":"BOXP-901-r1-blocked.lost"' "${CASE_TMP}/home.log")" -eq 1 ]] || fail "the loss must be reported to home once"
+  assert_file_contains "${CASE_TMP}/home.log" '"eventType":"task-board.notify-lost"'
+  assert_file_contains "${CASE_TMP}/home.log" '"ticketId":"BOXP-901"'
+  assert_file_contains "${CASE_TMP}/events.log" 'notify-lost BOXP-901-r1-blocked'
+  [[ "$(grep -c 'notify-lost BOXP-901-r1-blocked' "${CASE_TMP}/events.log")" -eq 1 ]] || fail "notify-lost must be logged once"
+  kill "${home_pid}" 2>/dev/null || true
+  wait "${home_pid}" 2>/dev/null || true
   stop_receiver
+}
+
+test_resend_keeps_the_same_body() {
+  # BOXP-844 rules A1-A2: Hermes admitted the first send but the response was lost. The
+  # resend must be the same body (duplicate, 200), not a conflict (503).
+  new_case
+  start_receiver "${CASE_TMP}" "${CASE_PORT}"
+  echo admit-500 >"${CASE_TMP}/mode"
+  record "${CASE_VAULT}" "${CASE_STATE}" BOXP-901 r1 in-progress blocked blocked >/dev/null
+  night_tick CODEX_TASK_BOARD_EVENT_NIGHT_INBOX=true
+  assert_file_contains "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked.edn" ':attempts 1'
+  rm -f "${CASE_TMP}/mode"
+  sed -i 's/:next-attempt-at "[^"]*"/:next-attempt-at "2000-01-01T00:00:00Z"/' "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked.edn"
+  # The resend crosses the end of the quiet window: notify_mode stays the first one.
+  day_tick
+  assert_file_not_contains "${CASE_TMP}/receiver.log" '"outcome":"conflict"'
+  assert_file_contains "${CASE_TMP}/receiver.log" '"outcome":"duplicate"'
+  assert_file_contains "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked.edn" ':status :accepted'
+  assert_file_contains "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked.edn" ':attempts 2'
+  assert_file_contains "${CASE_STATE}/outbox/pending/BOXP-901-r1-blocked.edn" ':notify-mode "inbox"'
+  # The count travels in a header only.
+  assert_file_contains "${CASE_TMP}/receiver.log" '"attempt":"2"'
+  assert_file_not_contains "${CASE_TMP}/receiver.log" '"redelivery":'
+  stop_receiver
+}
+
+test_redelivery_resume_ignores_a_late_hold() {
+  # BOXP-844 rule B6: a crash after the derived event was written and before the original was
+  # superseded. A quiet-held receipt that arrived meanwhile must not return the original to
+  # the digest (the derived event delivers it); a send of the original cancels an unsent one.
+  local at="2026-11-04T18:00:00Z"
+  local base=(CODEX_TASK_BOARD_EVENT_CLOCK_OVERRIDE="2026-11-04T19:00:00Z" CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down"
+    CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000)
+  local orig=":accepted-at \"${at}\" :delivery-started-at \"${at}\" :redelivery-claimed-at \"${at}\""
+  new_case
+  seed_event "${CASE_STATE}" cut BOXP-901 :accepted "${at}" "${orig}"
+  seed_event "${CASE_STATE}" cut-rd1 BOXP-901 :pending "${at}" ':redelivery-of "cut" :prior-ids ["cut"]'
+  sed -i 's/:redeliveries 0/:redeliveries 1/' "${CASE_STATE}/outbox/pending/cut-rd1.edn"
+  note_marker "${CASE_VAULT}" BOXP-901 cut notified
+  write_receipt "${CASE_VAULT}" cut quiet-held "2026-11-04T18:50:00+00:00"
+  day_tick "${base[@]}"
+  [[ -f "${CASE_STATE}/outbox/done/cut.edn" ]] || fail "the interrupted redelivery must supersede the original"
+  assert_file_contains "${CASE_STATE}/outbox/done/cut.edn" ':superseded-by "cut-rd1"'
+  [[ ! -e "${CASE_STATE}/outbox/pending/cut.edn" ]] || fail "the original must not return to the digest"
+  [[ -f "${CASE_STATE}/outbox/pending/cut-rd1.edn" ]] || fail "the derived event must stay to deliver"
+  [[ ! -e "${CASE_STATE}/outbox/pending/cut-rd2.edn" ]] || fail "no second derived event"
+  # The original went out after all, and the derived event was never sent: cancel it.
+  new_case
+  seed_event "${CASE_STATE}" late BOXP-901 :accepted "${at}" "${orig}"
+  seed_event "${CASE_STATE}" late-rd1 BOXP-901 :pending "${at}" ':redelivery-of "late" :prior-ids ["late"]'
+  note_marker "${CASE_VAULT}" BOXP-901 late notified
+  write_receipt "${CASE_VAULT}" late sent "2026-11-04T18:50:00+00:00"
+  day_tick "${base[@]}"
+  [[ ! -e "${CASE_STATE}/outbox/pending/late-rd1.edn" ]] || fail "an unsent derived event must be cancelled when the original was sent"
+  assert_file_contains "${CASE_STATE}/outbox/done/late-rd1.edn" ':superseded-by "late"'
+  assert_file_contains "${CASE_STATE}/outbox/done/late.edn" ':status :handled'
+}
+test_redelivery_claim_yields_to_late_evidence() {
+  # BOXP-844 rule B5/B8: evidence that arrives during the grace wins over the redelivery.
+  local at="2026-11-04T18:00:00Z"
+  local base=(CODEX_TASK_BOARD_EVENT_CLOCK_OVERRIDE="2026-11-04T19:00:00Z" CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down")
+  # A slow original reply was held by the claim: the digest carries it, no derived id.
+  new_case
+  seed_event "${CASE_STATE}" slow BOXP-901 :accepted "${at}" ":accepted-at \"${at}\" :delivery-started-at \"${at}\""
+  day_tick "${base[@]}"
+  assert_file_contains "${CASE_STATE}/outbox/pending/slow.edn" ':redelivery-claimed-at'
+  note_marker "${CASE_VAULT}" BOXP-901 slow notified
+  write_receipt "${CASE_VAULT}" slow quiet-held "2026-11-04T19:01:00+00:00"
+  day_tick "${base[@]}"
+  assert_file_contains "${CASE_STATE}/outbox/pending/slow.edn" ':status :notify-pending'
+  [[ ! -e "${CASE_STATE}/outbox/pending/slow-rd1.edn" ]] || fail "a held original must not be redelivered"
+  # A send that went out during the grace ends the event, no derived id.
+  new_case
+  seed_event "${CASE_STATE}" crossed BOXP-901 :accepted "${at}" ":accepted-at \"${at}\" :delivery-started-at \"${at}\""
+  day_tick "${base[@]}"
+  note_marker "${CASE_VAULT}" BOXP-901 crossed notified
+  write_receipt "${CASE_VAULT}" crossed sent "2026-11-04T19:01:00+00:00"
+  day_tick "${base[@]}" CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000
+  [[ -f "${CASE_STATE}/outbox/done/crossed.edn" ]] || fail "a crossed send must finish the event"
+  [[ ! -e "${CASE_STATE}/outbox/pending/crossed-rd1.edn" ]] || fail "a sent original must not be redelivered"
+  # An uncertain send during the grace is parked, never redelivered.
+  new_case
+  seed_event "${CASE_STATE}" unsure BOXP-901 :accepted "${at}" ":accepted-at \"${at}\" :delivery-started-at \"${at}\""
+  day_tick "${base[@]}"
+  write_receipt "${CASE_VAULT}" unsure uncertain "2026-11-04T19:01:00+00:00"
+  day_tick "${base[@]}"
+  assert_file_contains "${CASE_STATE}/outbox/unhandled/unsure.edn" ':status :notify-undelivered'
+  [[ ! -e "${CASE_STATE}/outbox/pending/unsure-rd1.edn" ]] || fail "an uncertain original must not be redelivered"
+}
+
+test_digest_redelivery_moves_its_items() {
+  # BOXP-844 rule B9: a digest accepted without any record is redelivered under a derived id.
+  new_case
+  local id
+  id="$(accepted_digest "2026-11-04T18:00:00Z")"
+  day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down" CODEX_TASK_BOARD_EVENT_CLOCK_OVERRIDE="2026-11-05T19:00:00Z"
+  assert_file_contains "${CASE_VAULT}/Projects/task-board-events/delivery-claims/${id}.md" '"owner":"redelivery"'
+  day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down" CODEX_TASK_BOARD_EVENT_CLOCK_OVERRIDE="2026-11-05T19:00:00Z" \
+    CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000
+  [[ -f "${CASE_STATE}/outbox/pending/${id}-rd1.edn" ]] || fail "derived digest missing"
+  assert_file_contains "${CASE_STATE}/outbox/pending/item.edn" ":digest-id \"${id}-rd1\""
+  assert_file_contains "${CASE_STATE}/outbox/done/${id}.edn" ':status :superseded'
+  [[ "$(digest_count)" -eq 1 ]] || fail "only the derived digest may be pending"
+}
+
+test_lost_report_skips_delivered_and_old_events() {
+  # BOXP-844 rules C13-C14 and the cut-over: only events that are parked by this version,
+  # without any send, are reported; a missing home URL leaves one ERROR log line.
+  new_case
+  local at="2026-11-04T18:00:00Z"
+  mkdir -p "${CASE_STATE}/outbox/failed" "${CASE_STATE}/outbox/unhandled"
+  printf '{:event-id "old" :ticket-id "BOXP-901" :event-type "task-board.run-finished" :to-status "blocked" :created-at "%s" :status :failed :attempts 40 :redeliveries 0}' "${at}" >"${CASE_STATE}/outbox/failed/old.edn"
+  printf '{:event-id "seen" :ticket-id "BOXP-901" :event-type "task-board.run-finished" :to-status "blocked" :created-at "%s" :status :failed :attempts 40 :redeliveries 0 :lost-check true}' "${at}" >"${CASE_STATE}/outbox/failed/seen.edn"
+  write_receipt "${CASE_VAULT}" seen sent "${at}"
+  printf '{:event-id "quiet-rd1" :redelivery-of "quiet" :prior-ids ["quiet"] :ticket-id "BOXP-901" :event-type "task-board.run-finished" :to-status "blocked" :created-at "%s" :status :unhandled :attempts 1 :redeliveries 1 :lost-check true}' "${at}" >"${CASE_STATE}/outbox/unhandled/quiet-rd1.edn"
+  note_marker "${CASE_VAULT}" BOXP-901 quiet silent
+  printf '{:event-id "gone" :ticket-id "BOXP-901" :event-type "task-board.run-finished" :to-status "blocked" :created-at "%s" :status :failed :attempts 40 :redeliveries 0 :lost-check true}' "${at}" >"${CASE_STATE}/outbox/failed/gone.edn"
+  day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down"
+  cp "${CASE_TMP}/tick.out" "${CASE_TMP}/lost1.out"
+  day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down"
+  assert_file_contains "${CASE_TMP}/lost1.out" "notify-lost gone .*undelivered"
+  assert_file_not_contains "${CASE_TMP}/tick.out" "notify-lost"
+  assert_file_not_contains "${CASE_TMP}/lost1.out" "notify-lost (old|seen|quiet)"
+  local claims="${CASE_VAULT}/Projects/task-board-events/delivery-claims"
+  [[ -f "${claims}/gone.md" ]] || fail "a lost event must be claimed"
+  for id in old seen quiet quiet-rd1; do
+    [[ ! -e "${claims}/${id}.md" ]] || fail "${id} must not be reported as lost"
+  done
+  assert_file_contains "${CASE_STATE}/outbox/failed/gone.edn" ':lost-reported-at'
+  assert_file_contains "${CASE_STATE}/outbox/failed/gone.edn" ':lost-home "unavailable"'
+  assert_file_not_contains "${CASE_STATE}/outbox/failed/old.edn" ':lost-'
+}
+
+test_lost_report_waits_for_the_claim_grace() {
+  # BOXP-844 rule C12: every id is claimed first, then the grace passes before the report.
+  # A send that crossed the claim (receipt during the grace) is not reported as lost.
+  new_case
+  local at="2026-11-04T18:00:00Z" claims="${CASE_VAULT}/Projects/task-board-events/delivery-claims"
+  local down=(CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down")
+  mkdir -p "${CASE_STATE}/outbox/failed"
+  for id in cross still; do
+    printf '{:event-id "%s" :ticket-id "BOXP-901" :event-type "task-board.run-finished" :to-status "blocked" :created-at "%s" :status :failed :attempts 40 :redeliveries 0 :lost-check true}' "${id}" "${at}" >"${CASE_STATE}/outbox/failed/${id}.edn"
+  done
+  day_tick "${down[@]}" CODEX_TASK_BOARD_EVENT_DIGEST_CLAIM_GRACE_SECONDS=300
+  assert_file_contains "${claims}/cross.md" '"owner":"lost"'
+  assert_file_contains "${claims}/still.md" '"owner":"lost"'
+  assert_file_not_contains "${CASE_TMP}/tick.out" "notify-lost"
+  assert_file_not_contains "${CASE_STATE}/outbox/failed/cross.edn" ':lost-home'
+  # Inside the grace: still no report.
+  day_tick "${down[@]}" CODEX_TASK_BOARD_EVENT_DIGEST_CLAIM_GRACE_SECONDS=300
+  assert_file_not_contains "${CASE_TMP}/tick.out" "notify-lost"
+  # The original reply was sent before the claim reached the gate.
+  write_receipt "${CASE_VAULT}" cross sent "${at}"
+  day_tick "${down[@]}"
+  assert_file_not_contains "${CASE_TMP}/tick.out" "notify-lost cross"
+  assert_file_contains "${CASE_STATE}/outbox/failed/cross.edn" ':lost-skipped "receipt"'
+  assert_file_not_contains "${CASE_STATE}/outbox/failed/cross.edn" ':lost-home'
+  # Without any record after the grace, the loss is reported.
+  assert_file_contains "${CASE_TMP}/tick.out" "notify-lost still .*undelivered"
+}
+
+test_reissued_redelivery_digest_gets_a_fresh_derived_id() {
+  # BOXP-844 rule B9: a redelivered digest reissued after quiet-held is a new root, so its
+  # own redelivery is not swallowed by the already superseded `<root>-rd1`.
+  new_case
+  local root="BOXP-901-digest-20261104T180000Z-abc123" rd new_digest new_id
+  local at="2026-11-04T18:00:00Z"
+  rd="${root}-rd1"
+  seed_event "${CASE_STATE}" item BOXP-901 :notify-pending "${at}" ":digest-id \"${rd}\""
+  mkdir -p "${CASE_STATE}/outbox/done"
+  printf '{:event-id "%s" :ticket-id "BOXP-901" :event-type "task-board.morning-digest" :created-at "%s" :status :superseded :superseded-by "%s" :attempts 1 :redeliveries 0 :digest-items [{:ticket-id "BOXP-901" :event-id "item" :superseded []}]}' \
+    "${root}" "${at}" "${rd}" >"${CASE_STATE}/outbox/done/${root}.edn"
+  printf '{:event-id "%s" :redelivery-of "%s" :prior-ids ["%s"] :ticket-id "BOXP-901" :event-type "task-board.morning-digest" :created-at "%s" :status :accepted :accepted-at "2026-11-04T16:59:00Z" :delivery-started-at "2026-11-04T16:59:00Z" :attempts 1 :redeliveries 1 :digest-items [{:ticket-id "BOXP-901" :event-id "item" :superseded []}]}' \
+    "${rd}" "${root}" "${root}" "${at}" >"${CASE_STATE}/outbox/pending/${rd}.edn"
+  write_receipt "${CASE_VAULT}" "${rd}" quiet-held "2026-11-04T17:01:00+00:00"
+  night_tick CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000
+  [[ "$(digest_count)" -eq 1 ]] || fail "the held redelivery must continue as one digest"
+  new_digest="$(find "${CASE_STATE}/outbox/pending" -name '*-digest-*.edn')"
+  new_id="$(basename "${new_digest}" .edn)"
+  assert_file_not_contains "${new_digest}" ':redelivery-of'
+  [[ "${new_id}" =~ ^BOXP-901-digest-[0-9]{8}T[0-9]{6}Z-[a-f0-9]+$ && "${new_id}" != "${root}" ]] || fail "reissue id must be new and match the gate pattern: ${new_id}"
+  # The reissue is accepted and then lost by a Hermes restart.
+  bb -e '(let [[p at] *command-line-args* e (clojure.edn/read-string (slurp p))] (spit p (pr-str (assoc e :status :accepted :accepted-at at :delivery-started-at at :attempts 1))))' \
+    "${new_digest}" "${at}"
+  day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down" CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000
+  day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down" CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000
+  [[ -f "${CASE_STATE}/outbox/pending/${new_id}-rd1.edn" ]] || fail "the reissued digest must be redelivered under its own derived id"
+  [[ "$(digest_count)" -eq 1 ]] || fail "exactly one digest must stay pending"
+  assert_file_contains "${CASE_STATE}/outbox/pending/item.edn" ":digest-id \"${new_id}-rd1\""
+  assert_file_contains "${CASE_STATE}/outbox/done/${new_id}.edn" ":superseded-by \"${new_id}-rd1\""
 }
 
 test_non_trigger_statuses_are_ignored() {
@@ -1187,12 +1441,14 @@ test_delivery_start_survives_retry_and_is_cleared_for_a_new_delivery() {
   day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:${CASE_PORT}/down"
   assert_file_contains "${CASE_STATE}/outbox/pending/first.edn" ':delivery-started-at'
 
-  # A redelivery is a new delivery: the earlier receipt no longer speaks for it.
+  # A redelivery is a new delivery under a derived id (BOXP-844): claim, then a fresh start.
   new_case
   seed_event "${CASE_STATE}" again BOXP-901 :accepted "${started}" ":delivery-started-at \"${started}\" :accepted-at \"${started}\""
   day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:${CASE_PORT}/down" CODEX_TASK_BOARD_EVENT_CLOCK_OVERRIDE="2026-11-04T19:00:00Z"
-  assert_file_contains "${CASE_STATE}/outbox/pending/again.edn" ':redeliveries 1'
-  assert_file_contains "${CASE_STATE}/outbox/pending/again.edn" ':delivery-started-at "2026-11-04T19:00:00Z"'
+  day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:${CASE_PORT}/down" CODEX_TASK_BOARD_EVENT_CLOCK_OVERRIDE="2026-11-04T19:00:00Z"
+  assert_file_contains "${CASE_STATE}/outbox/pending/again-rd1.edn" ':redeliveries 1'
+  assert_file_contains "${CASE_STATE}/outbox/pending/again-rd1.edn" ':delivery-started-at "2026-11-04T19:00:00Z"'
+  assert_file_not_contains "${CASE_STATE}/outbox/pending/again-rd1.edn" ':accepted-at'
 
   # Mid-delivery evidence: after the start but before :accepted-at still counts.
   new_case
@@ -1256,6 +1512,13 @@ test_manual_board_edit_is_detected_once
 test_runner_event_and_board_diff_collapse
 test_handled_marker_completes_event
 test_unhandled_event_is_redelivered_then_parked
+test_resend_keeps_the_same_body
+test_redelivery_claim_yields_to_late_evidence
+test_redelivery_resume_ignores_a_late_hold
+test_digest_redelivery_moves_its_items
+test_lost_report_skips_delivered_and_old_events
+test_lost_report_waits_for_the_claim_grace
+test_reissued_redelivery_digest_gets_a_fresh_derived_id
 test_non_trigger_statuses_are_ignored
 test_missing_secret_never_sends
 test_review_lane_migration_is_silent
