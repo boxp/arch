@@ -10,8 +10,8 @@
 ## 変更（runner `docker/codex-workspace/task-board/task_board_runner.bb`）
 
 - D1: `move-card!` の重複・カード不在・不正 lane を `:board-conflict` 例外にする（プロセスを終了しない）。
-- D2: 終了遷移が D1 で失敗し、担当が結果を返していたら、カード・票は変えず run を `:transition-pending` と記録、Notes に1回書く。
-- D3: 最新 run が `:transition-pending`、または `:interrupted` で結果 done/blocked を返していた票は、In Progress から着手しない（Ready の再依頼は通常どおり）。
+- D2: 終了遷移が D1 で失敗し、担当が結果を返していたら、カード・票は変えず run を `:transition-pending` と記録、Notes に1回書く。結果が continue なら保留しない（1枚に戻れば続行）。
+- D3: 最新 run が `:transition-pending`、または `:interrupted` で結果 done/blocked を返していた票は、In Progress から着手しない（Ready の再依頼は通常どおり）。保留一覧は保留が生まれた時点（`mark-run!`）で記録し、起動ごとに1回全票から補う。解除は重複も含めた票の全カードを見て「1枚以上あり In Progress が無い」とき（カード0枚では解除しない）。
 - D4: 同じ票の重複カードが 60 秒同じ内容（レーンとカード行の組）のまま続き、票 frontmatter で一意に決まるとき（K1: 票の lane と rev に一致する1種類 / K2: 全行が同一）だけ1枚に収束。rev の無い旧カード・票より新しい rev のカード・票の無いカードは触らない。
 
 ## 検証
@@ -23,4 +23,4 @@
 ## 配備後の確認
 
 - runner ログに `converged duplicate board cards for BOXP-817`、817 が Done 1枚・票と rev 一致（既存の rev 修復 300 秒後）。
-- BOXP-459 は In Progress 1枚に収束し、`holding BOXP-459` で再着手しない。BOXP-210/211/408（rev なし）は変わらない。
+- BOXP-459 は TD-01 で整理済み（2026-11-30 の日次 run 開始済み）。保留ログが出ないこと。BOXP-210/211/408（rev なし）は変わらない。

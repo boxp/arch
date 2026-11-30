@@ -1667,6 +1667,36 @@
    ticket-id
    #(delete-lock-if-matches-under-guard! ticket-id expected)))
 
+;; BOXP-847 (spec D3): runs whose final result (done / blocked) never reached
+;; the Board. The index {ticket-id run-id} is written where the hold is born
+;; (here, in `mark-run!`), so it exists even when the card was duplicated or
+;; already cleaned up before the next poll, and it survives a restart.
+(declare result-marker write-edn-atomically!)
+
+(def held-final-results #{"done" "blocked"})
+
+(defn held-summary?
+  "True when the summary of `run-id` is a hold: the run ended as
+  `:transition-pending` or `:interrupted` after a final result, and the hold
+  was not released. `continue` is not final: that run resumes from In Progress
+  as before once its card is a single card again."
+  [ticket-id run-id summary]
+  (boolean
+   (and (not (:hold-released-at summary))
+        (#{:transition-pending :interrupted} (:status summary))
+        (held-final-results
+         (result-marker (try (slurp (str (fs/path (run-dir ticket-id run-id) "last-message.md")))
+                             (catch Exception _ nil)))))))
+
+(def held-result-index-mutex (Object.))
+(defn held-result-index-path [] (fs/path (root) "held-result-runs.edn"))
+(defn read-held-result-index []
+  (try (read-edn-file (held-result-index-path) {}) (catch Exception _ {})))
+(defn update-held-result-index! [f & args]
+  (locking held-result-index-mutex
+    (let [before (read-held-result-index) after (apply f before args)]
+      (when (not= before after) (write-edn-atomically! (held-result-index-path) after)))))
+
 (defn mark-run! [ticket-id run-id status extra]
   (let [path (fs/path (run-dir ticket-id run-id) "summary.edn")
         ;; Later lifecycle transitions replace the summary. Keep the selected
@@ -1674,7 +1704,8 @@
         ;; `:shutdown` is written by the terminating runner itself; keep it when
         ;; the next owner re-marks the same run as interrupted.
         previous-agent (try
-                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source])
+                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source
+                                                              :hold-released-at :hold-released-lanes])
                          (catch Exception _ {}))
         summary (merge previous-agent
                        {:ticket ticket-id
@@ -1684,7 +1715,10 @@
                        extra)
         summary (if (= "held" (get-in summary [:todo :gate]))
                   (assoc summary :result "continue") summary)]
-    (write-edn-file! path summary)))
+    (write-edn-file! path summary)
+    ;; BOXP-847 (spec D3): index a hold where it is born.
+    (when (held-summary? ticket-id run-id summary)
+      (update-held-result-index! assoc ticket-id run-id))))
 
 (defn localllm-commit-marker-path [ticket-id run-id]
   (fs/path (run-dir ticket-id run-id) "localllm-committed.edn"))
@@ -6808,7 +6842,8 @@
                   ;; Blocking or restoring would hit the same conflict, so the
                   ;; card and ticket stay as they are and the run is recorded as
                   ;; transition-pending; `held-result-run` keeps it from being
-                  ;; dispatched again from In Progress.
+                  ;; dispatched again from In Progress when the result is final (done /
+                  ;; blocked); a `continue` resumes once the card is single again.
                   (and (= :board-conflict (:type (ex-data e)))
                        (not @docs-applied?)
                        (result-marker (try (slurp (str (fs/path (run-dir ticket-id (:run-id lock)) "last-message.md")))
@@ -6821,11 +6856,13 @@
                                 :reason (sanitize-blocker-reason (.getMessage e))
                                 :finished-at (now-str)})
                     (log! (str "run " run-id " for " ticket-id " returned " result
-                               " but the board transition failed: " (.getMessage e) "; card left as is, not re-dispatched"))
+                               " but the board transition failed: " (.getMessage e) "; card left as is" (when (held-final-results result) ", not re-dispatched")))
                     (try (append-note-once! ticket-id (str "結果未適用: run " run-id)
                                             (str "結果未適用: run " run-id " は結果 " result " を返したが、盤の遷移ができなかった（"
-                                                 (sanitize-blocker-reason (.getMessage e)) "）。カード・票は変えず、In Progress からは再実行しない。"
-                                                 "重複が解けたら Owner / helper で Done（受入）か Ready（再依頼）へ移す。"))
+                                                 (sanitize-blocker-reason (.getMessage e)) "）。カード・票は変えず、"
+                                                 (if (held-final-results result)
+                                                   "In Progress からは再実行しない。重複が解けたら Owner / helper で Done（受入）か Ready（再依頼）へ移す。"
+                                                   "結果は最終ではないため、カードが1枚に戻れば In Progress から続行する。")))
                          (catch Exception ne (log! (str "transition-pending note failed: " (.getMessage ne))))))
 
                   :else
@@ -6904,79 +6941,88 @@
       (some->> (fs/list-dir dir) (filter fs/directory?) (map (comp str fs/file-name)) sort last))))
 
 (defn held-result-run
-  "BOXP-847 (spec D3): the run id when the latest run of the ticket returned a
-  result whose Board transition never happened (`:transition-pending`, or
-  `:interrupted` after a final `TASK_BOARD_RESULT: done|blocked`). Resuming it
-  from In Progress would run finished work again; only a new request (Ready)
-  or the Owner's Done / Blocked releases it."
+  "BOXP-847 (spec D3): the run id when the latest run of the ticket is a hold
+  (`held-summary?`). Resuming it from In Progress would run finished work
+  again; only the card leaving In Progress (Owner / helper: Done, Blocked,
+  Ready, Backlog) releases it."
   [ticket-id]
   (when-let [run-id (latest-run-id ticket-id)]
-    (let [summary (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {})
-          result (delay (result-marker (try (slurp (str (fs/path (run-dir ticket-id run-id) "last-message.md")))
-                                            (catch Exception _ nil))))]
-      (when (and (not (:hold-released-at summary))
-                 (or (= :transition-pending (:status summary))
-                     (and (= :interrupted (:status summary)) (#{"done" "blocked"} @result))))
-        run-id))))
+    (when (held-summary? ticket-id run-id (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {}))
+      run-id)))
 
 (def held-result-notices (atom {}))
 
-;; Tickets currently held, persisted so a release survives a runner restart:
-;; {ticket-id run-id}. Only these tickets are checked outside In Progress.
-(def held-result-index-mutex (Object.))
-(defn held-result-index-path [] (fs/path (root) "held-result-runs.edn"))
-(defn read-held-result-index []
-  (try (read-edn-file (held-result-index-path) {}) (catch Exception _ {})))
-(defn- update-held-result-index! [f & args]
-  (locking held-result-index-mutex
-    (let [before (read-held-result-index) after (apply f before args)]
-      (when (not= before after) (write-edn-atomically! (held-result-index-path) after)))))
+;; Holds born before this runner version, or while no runner process wrote
+;; them through `mark-run!`, are not in the index. Seed it once per process from
+;; the latest run of every ticket, so that their release is observed too.
+(def held-result-index-seeded? (atom false))
+(defn seed-held-result-index! []
+  (when (compare-and-set! held-result-index-seeded? false true)
+    (let [dir (fs/path (root) "runs")]
+      (when (fs/directory? dir)
+        (doseq [ticket-id (->> (fs/list-dir dir) (filter fs/directory?) (map (comp str fs/file-name)))
+                :let [run-id (try (held-result-run ticket-id) (catch Exception _ nil))]
+                :when run-id]
+          (update-held-result-index! #(if (contains? % ticket-id) % (assoc % ticket-id run-id))))))))
 
 (defn release-held-result-run!
-  "BOXP-847 (spec D3): the held card left In Progress (the Owner / helper moved
-  it to Done, Blocked, Ready or Backlog). Record the release on the held run so
-  that a later return to In Progress is a new request and is dispatched."
-  [{:keys [ticket-id status]} run-id]
+  "Record the release on the held run, so that a later return to In Progress is
+  a new request and is dispatched, and drop it from the index."
+  [ticket-id run-id lanes]
   (let [path (fs/path (run-dir ticket-id run-id) "summary.edn")
         summary (try (read-edn-file path nil) (catch Exception _ nil))]
     (when (and summary (not (:hold-released-at summary)))
-      (write-edn-atomically! path (assoc summary :hold-released-at (now-str) :hold-released-lane status)))
+      (write-edn-atomically! path (assoc summary :hold-released-at (now-str) :hold-released-lanes (vec lanes))))
     (update-held-result-index! dissoc ticket-id)
     (swap! held-result-notices dissoc ticket-id)
-    (log! (str "released hold of " ticket-id " run " run-id ": card moved to " status))))
+    (log! (str "released hold of " ticket-id " run " run-id ": card in " (str/join ", " lanes)))))
 
-(defn hold-result-run!
-  "True (and log / Notes once per run) when an In Progress card must not be
-  dispatched because of `held-result-run`."
-  ([card] (hold-result-run! card (read-held-result-index)))
-  ([{:keys [ticket-id status] :as card} index]
-  (if (not= "in-progress" status)
-    (do (when-let [run-id (get index ticket-id)] (release-held-result-run! card run-id))
-        false)
-    (when-let [run-id (held-result-run ticket-id)]
-      (when-not (= run-id (get index ticket-id)) (update-held-result-index! assoc ticket-id run-id))
-      (when-not (= run-id (get @held-result-notices ticket-id))
-        (swap! held-result-notices assoc ticket-id run-id)
-        (log! (str "holding " ticket-id ": latest run " run-id " already returned its result; not re-dispatching from In Progress"))
-        (try (append-note-once! ticket-id (str "結果返却済みの保留: run " run-id)
-                                (str "結果返却済みの保留: run " run-id " は最新の run で、結果を返し終えているため、In Progress からは再実行しない。"
-                                     "受入なら Done、やり直しなら Ready（再依頼）へ Owner / helper で移す。"))
-             (catch Exception e (log! (str "held-result note failed: " (.getMessage e))))))
-      true))))
+(defn held-ticket-ids!
+  "BOXP-847 (spec D3). Observes every card of the Board, duplicates included,
+  and returns the ticket ids that must not be dispatched from In Progress.
+  - an indexed hold whose ticket has at least one card and none in In Progress
+    is released (a ticket with no card at all stays held: the card may only be
+    missing while a sync is in flight);
+  - an indexed run that is no longer the latest run is dropped;
+  - a ticket with an In Progress card whose latest run is a hold is held (and
+    indexed, which also covers holds born before this runner version)."
+  ([cards] (seed-held-result-index!) (held-ticket-ids! cards (read-held-result-index)))
+  ([cards index]
+   (let [by-ticket (group-by :ticket-id cards)
+         in-progress? (fn [cs] (some #(= "in-progress" (:status %)) cs))]
+     (doseq [[ticket-id run-id] index
+             :let [cs (get by-ticket ticket-id)]]
+       (cond
+         (not= run-id (latest-run-id ticket-id)) (update-held-result-index! dissoc ticket-id)
+         (and (seq cs) (not (in-progress? cs))) (release-held-result-run! ticket-id run-id (distinct (map :lane cs)))))
+     (set
+      (for [[ticket-id cs] by-ticket
+            :when (in-progress? cs)
+            :let [run-id (held-result-run ticket-id)]
+            :when run-id]
+        (do
+          (when-not (= run-id (get index ticket-id)) (update-held-result-index! assoc ticket-id run-id))
+          (when-not (= run-id (get @held-result-notices ticket-id))
+            (swap! held-result-notices assoc ticket-id run-id)
+            (log! (str "holding " ticket-id ": latest run " run-id " already returned its result; not re-dispatching from In Progress"))
+            (try (append-note-once! ticket-id (str "結果返却済みの保留: run " run-id)
+                                    (str "結果返却済みの保留: run " run-id " は最新の run で、結果を返し終えているため、In Progress からは再実行しない。"
+                                         "受入なら Done、やり直しなら Ready（再依頼）へ Owner / helper で移す。"))
+                 (catch Exception e (log! (str "held-result note failed: " (.getMessage e))))))
+          ticket-id))))))
 
 (defn candidate-cards []
   (let [cards (parse-board-cards (vec (read-lines (board-path))))
         duplicates (duplicate-ids! cards)
-        held-index (read-held-result-index)]
+        held (held-ticket-ids! cards)]
     (->> cards
-         (filter (fn [{:keys [ticket-id] :as card}]
+         (filter (fn [{:keys [ticket-id status] :as card}]
                    (and (not (duplicates ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
-                        (not (hold-result-run! card held-index))
+                        (not (and (= "in-progress" status) (held ticket-id)))
                         (let [assignee (ticket-assignee ticket-id)]
                           (and assignee (not (rev-mismatch? card (ticket-frontmatter ticket-id)))
                                (some? (candidate-action card assignee)))))))
          vec)))
-
 ;; ---------------------------------------------------------------------------
 ;; Run workspace pruning (BOXP-209)
 ;;

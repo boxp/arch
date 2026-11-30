@@ -95,6 +95,7 @@
     (fs/create-dirs (fs/path root-dir "runs"))
     (reset! duplicate-observations {})
     (reset! held-result-notices {})
+    (reset! held-result-index-seeded? false)
     (try
       (with-redefs [root (fn [] (str root-dir)) vault (fn [] (str vault-dir)) log! (fn [& _] nil)
                     now (fn [] @clock)]
@@ -273,11 +274,70 @@
           (write-run! env "BOXP-1" "20261129T000000Z-a" :transition-pending "TASK_BOARD_RESULT: done")
           (is (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards))))))))
 
+
+;; BOXP-847 round 4 (spec D2/D3 改訂): only a final result (done / blocked) is
+;; held, and the hold is recorded when it is born and released by observing
+;; the ticket's cards, duplicates included.
+
+(deftest a-continue-result-is-not-held
+  (with-env
+    (fn [env]
+      (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R1)
+      (write-run! env "BOXP-1" "20261129T000000Z-a" :transition-pending "TASK_BOARD_RESULT: continue")
+      (write-board! env {"In Progress" [(card-line "BOXP-1" "in-progress" "claude-opus" R1)]})
+      (is (nil? (held-result-run "BOXP-1")) "continue is not a final result")
+      (is (some #(= "BOXP-1" (:ticket-id %)) (candidate-cards)) "continues from In Progress once the duplicate is gone"))))
+
+(defn back-to-in-progress-dispatches? [env]
+  (reset! held-result-notices {})
+  (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R1)
+  (write-board! env {"In Progress" [(card-line "BOXP-1" "in-progress" "claude-opus" R1)]})
+  (boolean (some #(= "BOXP-1" (:ticket-id %)) (candidate-cards))))
+
+(deftest a-held-duplicate-cleaned-to-one-final-card-releases-the-hold
+  (doseq [[lane status] [["Done" "done"] ["Blocked" "blocked"]]]
+    (testing lane
+      (with-env
+        (fn [env]
+          (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R1)
+          (write-run! env "BOXP-1" "20261129T000000Z-a" :transition-pending "TASK_BOARD_RESULT: done")
+          (write-board! env {"In Progress" [(card-line "BOXP-1" "in-progress" "claude-opus" R1)]
+                             "Done" [(card-line "BOXP-1" "done" "claude-opus" R1)]})
+          (is (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)) "duplicate: not dispatched")
+          (write-ticket! env "BOXP-1" status "boxp" R1)
+          (write-board! env {lane [(card-line "BOXP-1" status "boxp" R1)]})
+          (candidate-cards)
+          (is (back-to-in-progress-dispatches? env) "a later In Progress is a new request"))))))
+
+(deftest a-hold-born-before-any-poll-is-released
+  (with-env
+    (fn [env]
+      (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R1)
+      (fs/create-dirs (fs/path (:root env) "runs" "BOXP-1" "20261129T000000Z-a"))
+      (spit (str (fs/path (:root env) "runs" "BOXP-1" "20261129T000000Z-a" "last-message.md")) "TASK_BOARD_RESULT: done")
+      (mark-run! "BOXP-1" "20261129T000000Z-a" :transition-pending {:result "done"})
+      ;; the Owner cleans the duplicate straight to Done before the next poll
+      (write-ticket! env "BOXP-1" "done" "boxp" R1)
+      (write-board! env {"Done" [(card-line "BOXP-1" "done" "boxp" R1)]})
+      (candidate-cards)
+      (is (back-to-in-progress-dispatches? env)))))
+
+(deftest a-missing-card-does-not-release-the-hold
+  (with-env
+    (fn [env]
+      (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R1)
+      (write-run! env "BOXP-1" "20261129T000000Z-a" :transition-pending "TASK_BOARD_RESULT: done")
+      (write-board! env {"In Progress" [(card-line "BOXP-1" "in-progress" "claude-opus" R1)]})
+      (candidate-cards)
+      (write-board! env {})
+      (candidate-cards)
+      (is (not (back-to-in-progress-dispatches? env)) "a card that only vanished (sync in flight) stays held"))))
 ;; ---------------------------------------------------------------------------
 ;; Bounded enumeration (depth 4, every order) over the real functions. The
 ;; Obsidian merge itself is outside: it is an input that adds a card line.
 
-(def events [:merge-old-lane :merge-copy :helper-ready-r2 :tick :restart :owner-done])
+(def events [:merge-old-lane :merge-copy :helper-ready-r2 :tick :restart :owner-done
+             :owner-clean-to-done :owner-back-in-progress])
 
 (defn apply-event! [env ev]
   (let [lines (vec (read-lines (board-path)))]
@@ -290,10 +350,17 @@
       :helper-ready-r2 (do (write-lines! (board-path) (insert-after-heading lines "Ready" (card-line "BOXP-1" "ready" "codex" R2)))
                            (write-ticket! env "BOXP-1" "ready" "codex" R2))
       :tick (do (advance! 61) (converge-duplicate-cards!) (converge-duplicate-cards!))
-      :restart (do (reset! duplicate-observations {}) (reset! held-result-notices {}))
+      :restart (do (reset! duplicate-observations {}) (reset! held-result-notices {}) (reset! held-result-index-seeded? false))
       :owner-done (when (= 1 (count (cards-of env "BOXP-1")))
                     (move-card! "BOXP-1" "done" "boxp" R3)
-                    (update-frontmatter! "BOXP-1" {:status "done" :assignee "boxp" :board_rev R3})))))
+                    (update-frontmatter! "BOXP-1" {:status "done" :assignee "boxp" :board_rev R3}))
+      ;; the Owner replaces a duplicate set by hand with one Done card
+      :owner-clean-to-done (do (write-board! env {"Done" [(card-line "BOXP-1" "done" "boxp" R3)]})
+                               (write-ticket! env "BOXP-1" "done" "boxp" R3))
+      ;; the Owner later asks again by moving the single card to In Progress
+      :owner-back-in-progress (when (= 1 (count (cards-of env "BOXP-1")))
+                                (write-board! env {"In Progress" [(card-line "BOXP-1" "in-progress" "claude-opus" R3)]})
+                                (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R3)))))
 
 (deftest enumerated-orders-keep-the-invariants
   (let [seqs (reduce (fn [acc _] (for [s acc e events] (conj s e))) [[]] (range 4))
@@ -305,22 +372,28 @@
           (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R1)
           (write-run! env "BOXP-1" "20261129T000000Z-a" :transition-pending "TASK_BOARD_RESULT: done")
           (write-board! env {"In Progress" [(card-line "BOXP-1" "in-progress" "claude-opus" R1)]})
+          (let [left? (atom false)]
           (doseq [ev s]
             (apply-event! env ev)
             (let [cs (cards-of env "BOXP-1")
                   fmv (ticket-frontmatter "BOXP-1")
                   dispatched? (some #(= "BOXP-1" (:ticket-id %)) (candidate-cards))
-                  latest-lane (when (= 1 (count cs)) (:lane (first cs)))]
+                  latest-lane (when (= 1 (count cs)) (:lane (first cs)))
+                  _ (when (and (seq cs) (not-any? #(= "In Progress" (:lane %)) cs)) (reset! left? true))]
               (when (empty? cs) (swap! failures conj [s ev :no-card]))
               ;; a card with a rev newer than the ticket is never removed
               (when (and (some #{ev} [:helper-ready-r2]) (not-any? #(= R2 (card-rev %)) cs))
                 (swap! failures conj [s ev :newer-card-lost]))
               ;; never re-dispatched from In Progress without a new request
-              (when (and dispatched? (= "In Progress" latest-lane))
+              (when (and dispatched? (= "In Progress" latest-lane) (not @left?))
                 (swap! failures conj [s ev :redispatched]))
+              ;; after the card left In Progress, a return to In Progress is a new request
+              (when (and @left? (= "In Progress" latest-lane) (= R3 (:board_rev fmv)) (not dispatched?))
+                (swap! failures conj [s ev :new-request-not-dispatched]))
               ;; dispatched only as the Owner's new request (Ready R2, ticket R2)
-              (when (and dispatched? (not (and (= "Ready" latest-lane) (= R2 (:board_rev fmv)))))
-                (swap! failures conj [s ev :unexpected-dispatch])))))))
+              (when (and dispatched? (not (or (and (= "Ready" latest-lane) (= R2 (:board_rev fmv)))
+                                              (and @left? (= "In Progress" latest-lane) (= R3 (:board_rev fmv))))))
+                (swap! failures conj [s ev :unexpected-dispatch]))))))))
     (is (= [] (take 5 @failures)) (str (count seqs) " sequences"))))
 
 (let [{:keys [fail error]} (run-tests)]
