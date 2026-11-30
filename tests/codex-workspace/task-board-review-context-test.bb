@@ -151,6 +151,18 @@
         (is (= ["Tickets/BOXP-2.md"] (mapv :rel (:refs ctx))))
         (is (empty? (:unavailable ctx)))))))
 
+(deftest key-shaped-reference-names
+  (with-env
+    (fn [{:keys [vault run]}]
+      (spit (str (fs/path vault "Projects" "ghp_REFNAMESYNTHabcdefghijkl.md")) "x\n")
+      (spit (str (fs/path vault "Tickets" "BOXP-1.md"))
+            "---\nid: BOXP-1\n---\n\n# BOXP-1: t\n\n## Context\n\n[[Projects/ghp_REFNAMESYNTHabcdefghijkl]] [[Projects/xoxb-1234567890-REFNAMESYNTH2]]\n")
+      (let [ctx (build-review-context! (str run) "BOXP-1" arch-pr [arch-pr])
+            t (str (all-text (:dir ctx)) (review-context-prompt ctx) (pr-str (:unavailable ctx)))]
+        (is (empty? (:refs ctx)))
+        (is (= ["sensitive-name" "sensitive-name"] (mapv :reason (:unavailable ctx))))
+        (is (not (str/includes? t "REFNAMESYNTH")))))))
+
 (deftest reference-limit
   (with-env
     (fn [{:keys [vault run]}]

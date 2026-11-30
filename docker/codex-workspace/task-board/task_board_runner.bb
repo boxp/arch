@@ -3983,7 +3983,7 @@
                     [_ wiki path id] (re-seq review-context-ref-re body)
                     :let [ref (some-> (or wiki path (when (review-context-core-sections heading) id)) str/trim)]
                     :when (and (seq ref) (not= ref own-id))]
-                {:ref ref
+                {:ref (redact-secret-lines ref)
                  :rel (let [r (if (re-matches #"BOXP-\d+" ref) (str "Tickets/" ref) ref)]
                         (if (str/ends-with? r ".md") r (str r ".md")))})]
     (->> found
@@ -4001,7 +4001,7 @@
       (or (nil? prefix) (some #{".." "."} (str/split rel #"/")) (str/starts-with? rel "/"))
       {:status :unavailable :reason "outside-allowed"}
 
-      (re-find review-context-sensitive-re rel)
+      (or (re-find review-context-sensitive-re rel) (re-find review-context-key-shaped-re rel))
       {:status :unavailable :reason "sensitive-name"}
 
       (not (fs/regular-file? path))
