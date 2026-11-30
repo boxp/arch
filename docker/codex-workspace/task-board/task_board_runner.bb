@@ -1105,6 +1105,14 @@
     (reset! duplicate-warnings duplicates)
     (set (keys duplicates))))
 
+(defn board-conflict!
+  "BOXP-847 (spec D1): a card the runner cannot move is an error of this one
+  transition, not of the runner. `fail` would `System/exit` the loop and, via
+  the shutdown hook, interrupt every other in-flight run (BOXP-817/804/821 on
+  2026-11-29), whose agents had already finished or were mid-run."
+  [ticket-id target-status message]
+  (throw (ex-info message {:type :board-conflict :ticket ticket-id :target-status target-status})))
+
 (defn move-card!
   ([ticket-id target-status] (move-card! ticket-id target-status nil))
   ([ticket-id target-status assignee] (move-card! ticket-id target-status assignee nil))
@@ -1115,12 +1123,13 @@
        (let [path (board-path)
              lines (vec (read-lines path))
              cards (filter #(= ticket-id (:ticket-id %)) (parse-board-cards lines))
-             _ (when (> (count cards) 1) (fail (str "duplicate board cards for " ticket-id "; cannot move")))
+             _ (when (> (count cards) 1)
+                 (board-conflict! ticket-id target-status (str "duplicate board cards for " ticket-id "; cannot move")))
              card (first cards)
              target-lane (or (status->lane target-status)
-                             (fail (str "invalid target status: " target-status)))]
+                             (board-conflict! ticket-id target-status (str "invalid target status: " target-status)))]
          (when-not card
-           (fail (str "ticket card not found: " ticket-id)))
+           (board-conflict! ticket-id target-status (str "ticket card not found: " ticket-id)))
          (let [new-line (cond-> (normalize-card-line (:line card) target-status)
                           assignee (replace-or-add-attr "assignee" assignee)
                           (= ::remove-rev rev) (remove-attr "rev")
@@ -1443,7 +1452,86 @@
             (not held) (do (project-ticket-status! ticket-id card)
                            (when-let [project (observe-assignee! card fm)] (project)))))))))
 
+;; BOXP-847 (spec: Projects/task-board-assignment-integrity/spec.md, D4).
+;; Obsidian Sync merges the Board line by line, so a card move that races
+;; another replica's Board write can leave the old and the new line (or two
+;; copies of one line). Duplicates were only held (no move, projection or
+;; dispatch) and never went away. A duplicate set is reduced to one card only
+;; when the ticket frontmatter decides it without doubt, after the same set
+;; was observed unchanged for the settle window.
+
+(defn duplicate-settle-seconds []
+  (max 10 (try (Long/parseLong (env "CODEX_TASK_BOARD_DUPLICATE_SETTLE_SECONDS" "60"))
+               (catch Exception _ 60))))
+
+(defn duplicate-resolution
+  "{:keep card :drop [cards] :rule :k1|:k2} for the cards of one ticket, or nil
+  when they must be left alone. `fm` is the ticket frontmatter (nil when the
+  ticket file is missing)."
+  [cards fm]
+  (let [text #(str/trim (:line %))
+        trev (when fm (blank->nil (:board_rev fm)))
+        newer-than-ticket? (fn [card]
+                             (let [r (card-rev card)]
+                               (and (not= r trev)
+                                    (let [a (rev-epoch r) b (rev-epoch trev)]
+                                      (or (nil? a) (nil? b) (> a b))))))]
+    (when (and fm trev (> (count cards) 1)
+               (every? #(blank->nil (card-rev %)) cards)
+               (not-any? newer-than-ticket? cards))
+      (let [lane (status->lane (:status fm))
+            matches (filter #(and (= lane (:lane %)) (= trev (card-rev %))) cards)
+            [keep rule] (cond
+                          (and (seq matches) (apply = (map text matches))) [(first matches) :k1]
+                          (apply = (map text cards)) [(first cards) :k2])]
+        (when keep
+          {:keep keep :rule rule :drop (vec (remove #(= (:idx %) (:idx keep)) cards))})))))
+
+(def duplicate-observations (atom {}))
+
+(defn- duplicate-signature [cards] (vec (sort (map #(str/trim (:line %)) cards))))
+
+(defn converge-duplicate-cards!
+  "Apply `duplicate-resolution` to every duplicate set that stayed the same for
+  `duplicate-settle-seconds`. The Board is re-read inside the board mutex and
+  the vault lock and written only when the set is still the observed one."
+  []
+  (let [groups (->> (parse-board-cards (vec (read-lines (board-path))))
+                    (group-by :ticket-id)
+                    (filter #(> (count (val %)) 1))
+                    (into {}))]
+    (swap! duplicate-observations select-keys (keys groups))
+    (doseq [[id cards] groups
+            :let [sig (duplicate-signature cards)
+                  entry (get (swap! duplicate-observations
+                                    (fn [m] (if (= sig (get-in m [id :sig])) m
+                                                (assoc m id {:sig sig :first-seen (now)}))))
+                             id)]
+            :when (>= (.getSeconds (java.time.Duration/between (:first-seen entry) (now)))
+                      (duplicate-settle-seconds))
+            :when (fs/exists? (ticket-path id))]
+      (when-let [{:keys [keep drop rule]}
+                 (locking board-mutex
+                   (with-vault-writer-lock
+                    (fn []
+                      (let [path (board-path)
+                            lines (vec (read-lines path))
+                            current (filter #(= id (:ticket-id %)) (parse-board-cards lines))]
+                        (when (and (= sig (duplicate-signature current)) (fs/exists? (ticket-path id)))
+                          (when-let [res (duplicate-resolution current (ticket-frontmatter id))]
+                            (write-lines! path (reduce remove-index lines (sort > (map :idx (:drop res)))))
+                            res))))))]
+        (swap! duplicate-observations dissoc id)
+        (log! (str "converged duplicate board cards for " id ": kept " (:lane keep) " rev=" (card-rev keep)
+                   ", removed " (count drop) " (" (name rule) ")"))
+        (append-note! id (str "重複カード" (inc (count drop)) "枚を1枚に収束（runner、規則 " (str/upper-case (name rule))
+                              "）: 残したカード " (:lane keep) " rev=" (card-rev keep) "、消したカード "
+                              (str/join ", " (map #(str (:lane %) " rev=" (card-rev %)) drop))
+                              "。仕様 task-board-assignment-integrity D4。"))))))
+
 (defn sync-all! []
+  (try (converge-duplicate-cards!)
+       (catch Exception e (log! (str "duplicate card convergence failed: " (.getMessage e)))))
   (sync-board-statuses!)
   (sync-ticket-statuses!))
 
@@ -6713,6 +6801,31 @@
                     (log! (str "run " (:run-id lock) " for " ticket-id
                                " interrupted by planned workspace shutdown; lock kept for the next owner")))
 
+                  ;; BOXP-847 (spec D2): the agent returned its result but the
+                  ;; Board cannot take the transition (duplicate / missing card).
+                  ;; Blocking or restoring would hit the same conflict, so the
+                  ;; card and ticket stay as they are and the run is recorded as
+                  ;; transition-pending; `held-result-run` keeps it from being
+                  ;; dispatched again from In Progress.
+                  (and (= :board-conflict (:type (ex-data e)))
+                       (not @docs-applied?)
+                       (result-marker (try (slurp (str (fs/path (run-dir ticket-id (:run-id lock)) "last-message.md")))
+                                           (catch Exception _ nil))))
+                  (let [run-id (:run-id lock)
+                        result (result-marker (slurp (str (fs/path (run-dir ticket-id run-id) "last-message.md"))))]
+                    (mark-run! ticket-id run-id :transition-pending
+                               {:action action :agent assignee :lane effective-lane :result result
+                                :target-status (:target-status (ex-data e))
+                                :reason (sanitize-blocker-reason (.getMessage e))
+                                :finished-at (now-str)})
+                    (log! (str "run " run-id " for " ticket-id " returned " result
+                               " but the board transition failed: " (.getMessage e) "; card left as is, not re-dispatched"))
+                    (try (append-note-once! ticket-id (str "結果未適用: run " run-id)
+                                            (str "結果未適用: run " run-id " は結果 " result " を返したが、盤の遷移ができなかった（"
+                                                 (sanitize-blocker-reason (.getMessage e)) "）。カード・票は変えず、In Progress からは再実行しない。"
+                                                 "重複が解けたら Owner / helper で Done（受入）か Ready（再依頼）へ移す。"))
+                         (catch Exception ne (log! (str "transition-pending note failed: " (.getMessage ne))))))
+
                   :else
                   (if-let [revision (when-not @docs-applied? (superseded-revision ticket-id start-rev))]
                     (record-superseded! ticket-id (:run-id lock) action assignee effective-lane nil nil nil revision)
@@ -6783,12 +6896,50 @@
   (binding [*run-revisions* (atom #{})]
     (process-card-inner! card)))
 
+(defn latest-run-id [ticket-id]
+  (let [dir (fs/path (root) "runs" ticket-id)]
+    (when (fs/directory? dir)
+      (some->> (fs/list-dir dir) (filter fs/directory?) (map (comp str fs/file-name)) sort last))))
+
+(defn held-result-run
+  "BOXP-847 (spec D3): the run id when the latest run of the ticket returned a
+  result whose Board transition never happened (`:transition-pending`, or
+  `:interrupted` after a final `TASK_BOARD_RESULT: done|blocked`). Resuming it
+  from In Progress would run finished work again; only a new request (Ready)
+  or the Owner's Done / Blocked releases it."
+  [ticket-id]
+  (when-let [run-id (latest-run-id ticket-id)]
+    (let [summary (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {})
+          result (delay (result-marker (try (slurp (str (fs/path (run-dir ticket-id run-id) "last-message.md")))
+                                            (catch Exception _ nil))))]
+      (when (or (= :transition-pending (:status summary))
+                (and (= :interrupted (:status summary)) (#{"done" "blocked"} @result)))
+        run-id))))
+
+(def held-result-notices (atom {}))
+
+(defn hold-result-run!
+  "True (and log / Notes once per run) when an In Progress card must not be
+  dispatched because of `held-result-run`."
+  [{:keys [ticket-id status]}]
+  (when (= "in-progress" status)
+    (when-let [run-id (held-result-run ticket-id)]
+      (when-not (= run-id (get @held-result-notices ticket-id))
+        (swap! held-result-notices assoc ticket-id run-id)
+        (log! (str "holding " ticket-id ": latest run " run-id " already returned its result; not re-dispatching from In Progress"))
+        (try (append-note-once! ticket-id (str "結果返却済みの保留: run " run-id)
+                                (str "結果返却済みの保留: run " run-id " は最新の run で、結果を返し終えているため、In Progress からは再実行しない。"
+                                     "受入なら Done、やり直しなら Ready（再依頼）へ Owner / helper で移す。"))
+             (catch Exception e (log! (str "held-result note failed: " (.getMessage e))))))
+      true)))
+
 (defn candidate-cards []
   (let [cards (parse-board-cards (vec (read-lines (board-path))))
         duplicates (duplicate-ids! cards)]
     (->> cards
          (filter (fn [{:keys [ticket-id] :as card}]
                    (and (not (duplicates ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
+                        (not (hold-result-run! card))
                         (let [assignee (ticket-assignee ticket-id)]
                           (and assignee (not (rev-mismatch? card (ticket-frontmatter ticket-id)))
                                (some? (candidate-action card assignee)))))))
