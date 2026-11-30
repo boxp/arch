@@ -267,5 +267,36 @@
       (is (= "failed" (:s1-origin-note result)))
       (is (= "# BOXP-585: frontmatter なし\n" (ticket v "BOXP-585"))))))
 
+
+;; BOXP-588 の類型テスト: S1 の副経路（台帳 lock・読み・書き）の失敗は本来の起票へ漏らさない。
+(defn block-vault-lock-dir!
+  "vault/.task-board-locks を通常ファイルにして、lock dir を作れない状態にする（root でも効く）。"
+  [vault]
+  (spit (str (fs/path vault ".task-board-locks")) "not a directory"))
+
+(deftest without-flag-does-not-touch-ledger-lock
+  ;; 仕様2章: --s1-trial なしの起票は台帳にも台帳 lock にも触れない。
+  (let [v (new-vault) before (ledger v)]
+    (block-vault-lock-dir! v)
+    (let [{:keys [exit result err]} (create! v "--lane" "Ready" "--assignee" "claude-opus")]
+      (is (zero? exit) err)
+      (is (nil? (:s1 result)))
+      (is (= "claude-opus" (fm-assignee (ticket v (:id result)))))
+      (is (= "claude-opus" (card-assignee v (:id result))))
+      (is (= before (ledger v)))
+      (is (= "not a directory" (slurp (str (fs/path v ".task-board-locks"))))))))
+
+(deftest ledger-lock-failure-is-kept-without-error
+  ;; 仕様2章: 台帳 lock が取れないときも kept:ledger-unavailable で指定担当のまま起票する。
+  (let [v (new-vault) before (ledger v) origin-before (ticket v "BOXP-585")]
+    (block-vault-lock-dir! v)
+    (let [{:keys [exit result err]} (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由")]
+      (is (zero? exit) err)
+      (is (= "kept:ledger-unavailable" (:s1 result)))
+      (is (= "claude-opus" (fm-assignee (ticket v (:id result)))))
+      (is (= "claude-opus" (card-assignee v (:id result))))
+      (is (= before (ledger v)))
+      (is (= origin-before (ticket v "BOXP-585"))))))
+
 (let [{:keys [fail error]} (run-tests 'task-board-s1-intake-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

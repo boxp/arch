@@ -85,11 +85,11 @@ Create a ticket:
 1. 設計を含まない小型の手順票（CI・lint 導入、テスト移管、設定値の変更、読み取りだけの実測調査など。手順を票に書ける）
 2. 削除・権限変更・PVC/ストレージ操作・障害復旧・秘密の扱いの変更など、本番を壊す操作を含まない
 3. UI・表示・文言の設計、創作、方式選び、安全境界・権限の設計、停滞レビュー・最終判断ではない
-4. 小型（Opus なら数 run で終わる見込み）
+4. 小型（Opus なら 15M token 以下・数 run で終わる見込み。どちらか一方でも超えそうなら対象外）
 5. Owner が担当モデルを指定していない（「Opus で」「Fable で」などがあれば付けない）
 
-- 迷う票・Owner 指定の票・Fable や codex が担当の票には `--s1-trial` を付けない（今までどおり）。迷った理由は BOXP-585 の Notes に 1 行残す。
-- 枠の空き確認・二重使用の防止・台帳と BOXP-585 への記録は helper が lock の中で行う。Hermes が台帳を手で書き換えたり、既存の票を後から Sonnet に変えたりしない。
+- 迷う票（規模が 15M token を超えるか分からない票を含む）・Owner 指定の票・Fable や codex が担当の票には `--s1-trial` を付けない（今までどおり）。迷った理由は BOXP-585 の Notes に 1 行残す。
+- 枠の空き確認・二重使用の防止・台帳と BOXP-585 への記録は helper が lock の中で行う（`--s1-trial` がない起票は台帳にも台帳 lock にも触れない。台帳 lock が取れないときは `kept:ledger-unavailable`）。Hermes が台帳を手で書き換えたり、既存の票を後から Sonnet に変えたりしない。
 - 出力の `s1` を見る: `assigned`（`claude-sonnet` に割り当て、`s1-slot` が枠番号）、`kept:slots-full`（枠が埋まった・閉じた）、`kept:not-default`、`kept:lane`、`kept:ledger-unavailable`、`kept:ledger-unwritable`（台帳が書けず枠を取れなかった）。`kept:*` のときは指定した担当のまま起票されている。 `assigned` で `s1-origin-note: "failed"` が付いたら起票と枠は済んでいるので create を再実行せず、BOXP-585 の Notes へ割り当てを手で追記する。
 - 試行のためだけの票は作らない。
 

@@ -582,17 +582,29 @@
 (defn s1-marker [{:keys [slot total]}] (str "S1試行 " slot "/" total "（" s1-origin "）"))
 
 (defn with-s1-ledger-lock
-  "Vault-volume lock for the ledger (shared with other containers), then the local lock."
-  [opts vault f]
+  "Vault-volume lock for the ledger (shared with other containers), then the local lock.
+  Calls (f ledger-ok?). Without --s1-trial, in a dry-run or with no ledger it takes no lock
+  (a create without --s1-trial never touches the ledger). When the lock cannot be taken,
+  f runs with ledger-ok? false and the S1 path keeps the requested assignee
+  (spec 2章: every failure of the S1 side path stays out of the create itself)."
+  [opts vault s1? f]
   (let [path (s1-ledger-path vault)]
-    (if (or (:dry-run opts) (not (fs/exists? path)))
-      (f)
-      (let [lock-file (fs/path vault ".task-board-locks" "trial-s1.md.lock")]
-        (fs/create-dirs (fs/parent lock-file))
-        (with-open [raf (RandomAccessFile. (str lock-file) "rw")
-                    channel (.getChannel raf)]
-          (let [_lock (.lock channel)]
-            (with-file-lock path f)))))))
+    (if (or (not s1?) (:dry-run opts) (not (fs/exists? path)))
+      (f true)
+      (let [held (try
+                   (let [lock-file (fs/path vault ".task-board-locks" "trial-s1.md.lock")
+                         _ (fs/create-dirs (fs/parent lock-file))
+                         raf (RandomAccessFile. (str lock-file) "rw")]
+                     (try
+                       (.lock (.getChannel raf))
+                       raf
+                       (catch Throwable e (.close raf) (throw e))))
+                   (catch Exception e
+                     (binding [*out* *err*] (println "S1: ledger lock failed, keeping assignee:" (.getMessage e)))
+                     nil))]
+        (if held
+          (try (with-file-lock path #(f true)) (finally (.close held)))
+          (f false))))))
 
 (defn cmd-create [opts]
   (let [vault (vault-path opts)
@@ -606,8 +618,8 @@
         origin-note-failed? (atom false)]
     (with-board-lock bpath
       (fn []
-        (with-s1-ledger-lock opts vault
-          (fn []
+        (with-s1-ledger-lock opts vault s1?
+          (fn [ledger-ok?]
             (let [board (read-text bpath)
                   id (next-ticket-id vault board)
                   path (ticket-path vault id)
@@ -615,7 +627,7 @@
                   rev (new-rev)
                   requested (or (:assignee opts) "boxp")
                   lpath (s1-ledger-path vault)
-                  ledger (when (and s1? (fs/exists? lpath))
+                  ledger (when (and s1? ledger-ok? (fs/exists? lpath))
                            ;; 仕様2章: 読めない台帳（権限なしなど）は「無い」と同じ扱い（kept:ledger-unavailable）。
                            (try (slurp (str lpath))
                                 (catch Exception e
