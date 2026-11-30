@@ -14,6 +14,12 @@ FROM unityci/editor:ubuntu-2022.3.22f1-windows-mono-3.2.2@sha256:f4094f8a651b02a
 ARG UNITYHUB_VERSION=3.22.6
 ARG UNITYHUB_SHA256=f16b3441c6a5062245eef490415102b65d2034c491658f0b54b96cbba081f768
 
+# Hub 3.x の Sign in は「外部ブラウザで Unity ID のページを開き、終わると unityhub:// で Hub に戻る」方式。
+# ブラウザが無いと xdg-open が失敗し「Signing in...」のまま止まる（BOXP-865 TD-02 で再現）。
+# Ubuntu 22.04 の firefox は snap なので、Mozilla 公式の ESR tarball を版と sha256 で固定して入れる。
+ARG FIREFOX_VERSION=153.8.0esr
+ARG FIREFOX_SHA256=fd891ec2b4f8bfce970a82f6c6eb4de7395f4bcbd97c83c7aee6d11db7a98419
+
 LABEL org.opencontainers.image.title="vrchat-unity" \
       org.opencontainers.image.description="Unity 2022.3.22f1 + Unity Hub on Xvfb/noVNC for lolice vrchat-unity (no project content)" \
       org.opencontainers.image.source="https://github.com/boxp/arch"
@@ -46,6 +52,11 @@ RUN apt-get update \
       supervisor \
       tini \
       unzip \
+      xdg-utils \
+      xz-utils \
+      libdbus-glib-1-2 \
+      libasound2 \
+      libpci3 \
       x11-utils \
       x11vnc \
       xdotool \
@@ -63,7 +74,19 @@ RUN echo "unityhub unityhub/add-apt-repo boolean false" | debconf-set-selections
     && apt-get install -y --no-install-recommends /tmp/unityhub.deb \
     && rm -f /tmp/unityhub.deb /etc/apt/sources.list.d/unityhub.* \
     && rm -rf /var/lib/apt/lists/* \
-    && test -x /usr/bin/unityhub
+    && test -x /usr/bin/unityhub \
+    && sed -i "s|^Exec=.*|Exec=/usr/bin/unityhub --no-sandbox --disable-gpu %U|" /usr/share/applications/unityhub.desktop \
+    && grep -qx "Exec=/usr/bin/unityhub --no-sandbox --disable-gpu %U" /usr/share/applications/unityhub.desktop
+
+# Sign in 用のブラウザ（Firefox ESR、日本語版）。ログインは Owner が noVNC で行う。
+# 既定ブラウザと unityhub:// の受け手は /etc/xdg/mimeapps.list（rootfs）で決める。
+RUN curl -fsSL -o /tmp/firefox.tar.xz \
+      "https://ftp.mozilla.org/pub/firefox/releases/${FIREFOX_VERSION}/linux-x86_64/ja/firefox-${FIREFOX_VERSION}.tar.xz" \
+    && echo "${FIREFOX_SHA256}  /tmp/firefox.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/firefox.tar.xz -C /opt \
+    && rm -f /tmp/firefox.tar.xz \
+    && ln -sf /opt/firefox/firefox /usr/local/bin/firefox \
+    && /opt/firefox/firefox --version
 
 RUN groupadd --gid 1000 unity \
     && useradd --uid 1000 --gid 1000 --home-dir /home/unity --no-create-home --shell /bin/bash unity \
@@ -77,6 +100,7 @@ ENV HOME=/home/unity \
     DISPLAY=:1 \
     UNITY_EDITOR=/opt/unity/Editor/Unity \
     VRCHAT_UNITY_WORK=/work \
+    BROWSER=/usr/local/bin/firefox \
     XDG_RUNTIME_DIR=/tmp/runtime-unity
 
 USER 1000:1000

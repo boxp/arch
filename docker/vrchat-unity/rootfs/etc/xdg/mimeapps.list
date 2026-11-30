@@ -1,0 +1,7 @@
+# BOXP-865: Unity Hub の Sign in は xdg-open で https のページを開き、ログイン後に
+# unityhub:// で Hub に戻る。既定の開き先をここで決める。
+[Default Applications]
+x-scheme-handler/http=firefox.desktop
+x-scheme-handler/https=firefox.desktop
+text/html=firefox.desktop
+x-scheme-handler/unityhub=unityhub.desktop
