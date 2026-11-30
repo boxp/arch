@@ -397,6 +397,41 @@
   (check "例29 exit 0" (= 0 (:exit res)))
   (check "例29 3 行とも covered" (every? #(contains? st ["ansible/playbooks/cp.yml" % "covered"]) [6 7 8])))
 
+;; 例 30: 1 行に同じ値の FOO_VERSION=1.2.3 BAR_VERSION=1.2.3、FOO だけ抽出 → BAR は uncovered (codex review P1)
+(let [dir (make-repo {"scripts/e.sh" "export FOO_VERSION=1.2.3 BAR_VERSION=1.2.3\n"}
+                     {:regex [(regex-dep "scripts/e.sh" "FOO_VERSION=1.2.3" "1.2.3" "foo")]}
+                     nil)
+      res (run-check dir)
+      r (set (map (juxt :key :status) (:results res)))]
+  (check "例30 exit 1" (= 1 (:exit res)))
+  (check "例30 候補は 2 つ" (= 2 (count (:results res))))
+  (check "例30 FOO は covered" (contains? r ["FOO_VERSION" "covered"]))
+  (check "例30 BAR は uncovered" (contains? r ["BAR_VERSION" "uncovered"])))
+
+;; 例 31: 複数行の replaceString が行全体を含む依存 1 件と、その行の同じ値の固定 2 つ → 先だけ covered
+(let [dir (make-repo {"scripts/e.sh" "# renovate: datasource=npm depName=foo\nexport FOO_VERSION=1.2.3 BAR_VERSION=1.2.3\n"}
+                     {:regex [(regex-dep "scripts/e.sh"
+                                         "# renovate: datasource=npm depName=foo\nexport FOO_VERSION=1.2.3 BAR_VERSION=1.2.3"
+                                         "1.2.3" "foo")]}
+                     nil)
+      res (run-check dir)
+      r (set (map (juxt :key :status) (:results res)))]
+  (check "例31 exit 1" (= 1 (:exit res)))
+  (check "例31 FOO は covered" (contains? r ["FOO_VERSION" "covered"]))
+  (check "例31 BAR は uncovered" (contains? r ["BAR_VERSION" "uncovered"])))
+
+;; 例 32: 同じ箇所を別規則で二重に拾わない (ARG の値と FROM は別行、同じ行の url と kv は位置が違えば別候補)
+(let [dir (make-repo {"scripts/i.sh" "JAR_VERSION=1.2.3 JAR_URL=https://x.example/r/v1.2.3/a.jar\n"}
+                     {:regex [{:packageFile "scripts/i.sh"
+                               :deps [{:depName "a" :currentValue "1.2.3" :datasource "npm"
+                                       :replaceString "JAR_VERSION=1.2.3"}]}]}
+                     nil)
+      res (run-check dir)
+      r (set (map (juxt :kind :status) (:results res)))]
+  (check "例32 exit 1" (= 1 (:exit res)))
+  (check "例32 pin は covered" (contains? r ["pin" "covered"]))
+  (check "例32 同じ値でも別の箇所の url は uncovered" (contains? r ["url" "uncovered"])))
+
 (println)
 (if (zero? @failures)
   (println "all passed")

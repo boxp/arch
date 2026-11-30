@@ -78,3 +78,9 @@ exclude-paths:
     reason: 監視漏れ検査そのもののテストで、検出させるための架空の版・commit・URL を書いている。
     alternative: 不要 (検査の動作はこのテストと CI の実抽出で確かめる)。
     review: テストを別の場所へ移すとき。
+
+# lookup-exceptions: 週次 lookup 検査 (scripts/renovate-coverage/lookup.sh、仕様 9 章) で、Renovate が
+# 抽出はしているが lookup に失敗する (warnings が付く) 依存のうち、既知で理由のあるもの。
+# dep (depName の正規表現) + path (packageFile の glob) に当たる lookup 失敗は known として一覧に出すが通す。
+# 4 欄 (reason / alternative / review) 必須。当たらなくなった項目は stale として失敗する。
+lookup-exceptions: []

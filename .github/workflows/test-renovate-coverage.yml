@@ -3,8 +3,10 @@ name: Test Renovate coverage
 # BOXP-852: 監視漏れ検査そのもの (checker・例外台帳・Renovate 設定・workflow) を変える PR で、
 # 変更後の検査を PR の head で実行する。test.yaml (pull_request_target) は main の定義で動くため、
 # 検査の追加・変更はここで merge 前に確かめる。全 PR の必須ゲートは test.yaml の renovate-coverage。
-# 週 1 回 main でも実行し、main に漏れ・stale 例外・抽出失敗が入っていないことを確かめる
-# (定期棚卸しの機械的な部分。agent の週次棚卸し renovate-coverage-audit の有効化は Owner 判断)。
+# 週 1 回 main でも実行し、抽出の照合 (漏れ・stale 例外・抽出失敗) に加えて実 lookup を行い、
+# lookup 失敗で失敗・更新停滞を job summary に報告する (定期棚卸しの機械的な部分、仕様 9 章)。
+# PR でも lookup を実行し、検査そのものの変更を merge 前に確かめる。agent の週次棚卸し
+# renovate-coverage-audit (Recurring Event) はこれで見えないものを扱う補完で、有効化は BOXP-314 の設計どおり Owner 承認後。
 on:
   pull_request:
     paths:
@@ -25,3 +27,5 @@ jobs:
     uses: ./.github/workflows/wc-renovate-coverage.yaml
     permissions:
       contents: read
+    with:
+      lookup: true
