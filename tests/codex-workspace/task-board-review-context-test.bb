@@ -142,6 +142,15 @@
           (doseq [bad ["SLACKSYNTHAAA" "SLACKSYNTHBBB" "SLACKSYNTHCCC" "SLACKSYNTHDDD"]]
             (is (not (str/includes? t bad)) bad)))))))
 
+(deftest bare-ticket-wikilink
+  (with-env
+    (fn [{:keys [vault run]}]
+      (spit (str (fs/path vault "Tickets" "BOXP-1.md"))
+            "---\nid: BOXP-1\n---\n\n# BOXP-1: t\n\n## Context\n\n[[BOXP-2]] [[BOXP-2|again]]\n")
+      (let [ctx (build-review-context! (str run) "BOXP-1" arch-pr [arch-pr])]
+        (is (= ["Tickets/BOXP-2.md"] (mapv :rel (:refs ctx))))
+        (is (empty? (:unavailable ctx)))))))
+
 (deftest reference-limit
   (with-env
     (fn [{:keys [vault run]}]

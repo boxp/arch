@@ -3984,7 +3984,7 @@
                     :let [ref (some-> (or wiki path (when (review-context-core-sections heading) id)) str/trim)]
                     :when (and (seq ref) (not= ref own-id))]
                 {:ref ref
-                 :rel (let [r (if id (str "Tickets/" ref) ref)]
+                 :rel (let [r (if (re-matches #"BOXP-\d+" ref) (str "Tickets/" ref) ref)]
                         (if (str/ends-with? r ".md") r (str r ".md")))})]
     (->> found
          (reduce (fn [[seen acc] c] (if (seen (:rel c)) [seen acc] [(conj seen (:rel c)) (conj acc c)]))
