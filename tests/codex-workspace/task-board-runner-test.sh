@@ -5816,7 +5816,6 @@ test_terminal_revision_lww_and_duplicates() {
   assert_file_contains "${tmp}/move" 'duplicate board cards for BOXP-992'
 }
 
-
 # BOXP-847 (spec: task-board-assignment-integrity D1-D3): a duplicate card that
 # appears while the agent runs (Obsidian Sync merge) makes the terminal
 # transition fail. The runner must not exit, must record the returned result
@@ -5846,7 +5845,10 @@ test_duplicate_at_terminal_transition_is_not_rerun() {
   sed -i '/^## Ready/a - [ ] [[Tickets/BOXP-993|BOXP-993: test]] #ticket status::ready assignee::codex rev::r1' "${board}"
   rc=0
   wait "${pid}" || rc=$?
-  [[ "${rc}" == 0 ]] || { cat "${tmp}/tick1" >&2; fail "runner exited with ${rc} on a duplicate card"; }
+  [[ "${rc}" == 0 ]] || {
+    cat "${tmp}/tick1" >&2
+    fail "runner exited with ${rc} on a duplicate card"
+  }
   assert_run_summary_contains "${state}" BOXP-993 ':status :transition-pending'
   assert_run_summary_contains "${state}" BOXP-993 ':result "done"'
   assert_file_contains "${vault}/Tickets/BOXP-993.md" '結果未適用: run '
@@ -5858,8 +5860,12 @@ test_duplicate_at_terminal_transition_is_not_rerun() {
   for _ in 1 2; do PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1; done
   starts="$(wc -l <"${tmp}/starts")"
   [[ "${starts}" == 1 ]] || fail "re-dispatched from In Progress (${starts} starts)"
-  [[ "$(grep -c "結果返却済みの保留" "${vault}/Tickets/BOXP-993.md")" == 1 ]] || { cat "${tmp}/tick3" "${vault}/Tickets/BOXP-993.md" "${board}" >&2; fail "expected one held note"; }
+  [[ "$(grep -c "結果返却済みの保留" "${vault}/Tickets/BOXP-993.md")" == 1 ]] || {
+    cat "${tmp}/tick3" "${vault}/Tickets/BOXP-993.md" "${board}" >&2
+    fail "expected one held note"
+  }
 }
+
 test_workspace_reuse() {
   local tmp source state bin old new known
   tmp="$(mktemp -d)"
