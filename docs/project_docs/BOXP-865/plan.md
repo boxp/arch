@@ -43,3 +43,16 @@
 インフラ構成（マニフェスト・イメージ・Terraform）と、外部（Unity / VRChat SDK）の応答で決まる試験手順だけで、
 小さな状態機械として述べられる規則が無いので、Lean モデルと TLA+ は使わない。検証は kustomize build /
 kubectl dry-run / 静的ゲート / ローカルのイメージ build と起動、配備後の実機確認で行う。
+
+## TD-02: Unity Hub の Sign in が「Signing in...」で止まる
+
+- 原因（配備中イメージ `sha-4137839` で再現）: Hub 3.x の Sign in は外部ブラウザで Unity ID のページを開き、
+  ログイン後に `unityhub://` で Hub に戻る方式。イメージにブラウザが無く、`xdg-open https://…` が
+  `no method available`（rc=3）で失敗するため、Hub は待ったまま進まない。`unityhub://` の受け手（unityhub.desktop）は登録済み。
+- 対処: Firefox ESR 153.8.0esr（日本語版、Mozilla 公式 tarball を sha256 固定）を入れ、`/etc/xdg/mimeapps.list` と
+  `BROWSER` で既定ブラウザにする。`unityhub://` で起動される Hub は `--no-sandbox --disable-gpu` を付ける
+  （Pod は no_new_privs なので SUID sandbox が使えない）。Firefox の自動更新・テレメトリ・パスワード保存は policies.json で切る。
+- 確認（ローカル、Pod と同じく no-new-privileges / cap-drop ALL）: `xdg-open https://example.com/` で Firefox が開いて描画、
+  `xdg-open unityhub://v1/…` で 2 つ目の Hub が起動直後に閉じ、URL が先に動いている Hub に渡ることを Hub のログで確認。
+  利用規約の同意・Unity ID でのログインはしていない（Owner が noVNC で行う）。
+- Firefox のプロファイル（Unity ID のセッションを含み得る）は HOME の PVC（`vrchat-unity-home`、バックアップ対象外）に残る。
