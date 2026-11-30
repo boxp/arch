@@ -75,5 +75,20 @@
     (doseq [needle ["pstack" "/pstack:" "TASK_BOARD_RESULT" "Conditions" "setup-pstack" "fast"]]
       (is (str/includes? text needle) needle))))
 
+(deftest summary-keeps-the-plugin-record-across-later-transitions
+  ;; spec rule 7: a later rewrite (blocked, held, interrupted) keeps :agent-plugins.
+  (let [root (str (fs/create-temp-dir))
+        rec {:requested ["pstack"] :loaded ["pstack"] :skipped []}
+        read-summary (fn [run] (clojure.edn/read-string (slurp (str (fs/path root "runs" "BOXP-1" run "summary.edn")))))]
+    (with-redefs [root (constantly root)]
+      (fs/create-dirs (fs/path root "runs" "BOXP-1" "r1"))
+      (mark-run! "BOXP-1" "r1" :succeeded {:agent "claude-opus" :result "blocked" :agent-plugins rec})
+      (mark-run! "BOXP-1" "r1" :blocked {:result "blocked" :blocker-reason "x"})
+      (is (= rec (:agent-plugins (read-summary "r1"))))
+      (fs/create-dirs (fs/path root "runs" "BOXP-1" "r2"))
+      (mark-run! "BOXP-1" "r2" :succeeded {:agent "claude-opus" :result "blocked"})
+      (mark-run! "BOXP-1" "r2" :blocked {:result "blocked"})
+      (is (not (contains? (read-summary "r2") :agent-plugins)) "no request, no record"))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (pos? (+ fail error)) 1 0)))
