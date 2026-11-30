@@ -252,6 +252,27 @@
       (candidate-cards)
       (is (= 1 (count (re-seq #"結果返却済みの保留" (ticket env "BOXP-1")))) "Notes once"))))
 
+(deftest moving-a-held-card-out-of-in-progress-releases-the-hold
+  (with-env
+    (fn [env]
+      (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R1)
+      (write-run! env "BOXP-1" "20261129T000000Z-a" :transition-pending "TASK_BOARD_RESULT: done")
+      (write-board! env {"In Progress" [(card-line "BOXP-1" "in-progress" "claude-opus" R1)]})
+      (is (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)) "held while In Progress")
+      (doseq [[lane status] [["Done" "done"] ["Blocked" "blocked"]]]
+        (testing (str "Owner moves it to " lane ", restart, then back to In Progress")
+          (write-ticket! env "BOXP-1" status "claude-opus" R1)
+          (write-board! env {lane [(card-line "BOXP-1" status "claude-opus" R1)]})
+          (candidate-cards)
+          (reset! held-result-notices {})
+          (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R1)
+          (write-board! env {"In Progress" [(card-line "BOXP-1" "in-progress" "claude-opus" R1)]})
+          (is (some #(= "BOXP-1" (:ticket-id %)) (candidate-cards)) "the new request is dispatched")
+          (is (nil? (held-result-run "BOXP-1")))
+          ;; re-arm for the next lane
+          (write-run! env "BOXP-1" "20261129T000000Z-a" :transition-pending "TASK_BOARD_RESULT: done")
+          (is (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Bounded enumeration (depth 4, every order) over the real functions. The
 ;; Obsidian merge itself is outside: it is an input that adds a card line.

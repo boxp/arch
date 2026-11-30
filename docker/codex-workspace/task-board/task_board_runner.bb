@@ -6914,18 +6914,47 @@
     (let [summary (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {})
           result (delay (result-marker (try (slurp (str (fs/path (run-dir ticket-id run-id) "last-message.md")))
                                             (catch Exception _ nil))))]
-      (when (or (= :transition-pending (:status summary))
-                (and (= :interrupted (:status summary)) (#{"done" "blocked"} @result)))
+      (when (and (not (:hold-released-at summary))
+                 (or (= :transition-pending (:status summary))
+                     (and (= :interrupted (:status summary)) (#{"done" "blocked"} @result))))
         run-id))))
 
 (def held-result-notices (atom {}))
 
+;; Tickets currently held, persisted so a release survives a runner restart:
+;; {ticket-id run-id}. Only these tickets are checked outside In Progress.
+(def held-result-index-mutex (Object.))
+(defn held-result-index-path [] (fs/path (root) "held-result-runs.edn"))
+(defn read-held-result-index []
+  (try (read-edn-file (held-result-index-path) {}) (catch Exception _ {})))
+(defn- update-held-result-index! [f & args]
+  (locking held-result-index-mutex
+    (let [before (read-held-result-index) after (apply f before args)]
+      (when (not= before after) (write-edn-atomically! (held-result-index-path) after)))))
+
+(defn release-held-result-run!
+  "BOXP-847 (spec D3): the held card left In Progress (the Owner / helper moved
+  it to Done, Blocked, Ready or Backlog). Record the release on the held run so
+  that a later return to In Progress is a new request and is dispatched."
+  [{:keys [ticket-id status]} run-id]
+  (let [path (fs/path (run-dir ticket-id run-id) "summary.edn")
+        summary (try (read-edn-file path nil) (catch Exception _ nil))]
+    (when (and summary (not (:hold-released-at summary)))
+      (write-edn-atomically! path (assoc summary :hold-released-at (now-str) :hold-released-lane status)))
+    (update-held-result-index! dissoc ticket-id)
+    (swap! held-result-notices dissoc ticket-id)
+    (log! (str "released hold of " ticket-id " run " run-id ": card moved to " status))))
+
 (defn hold-result-run!
   "True (and log / Notes once per run) when an In Progress card must not be
   dispatched because of `held-result-run`."
-  [{:keys [ticket-id status]}]
-  (when (= "in-progress" status)
+  ([card] (hold-result-run! card (read-held-result-index)))
+  ([{:keys [ticket-id status] :as card} index]
+  (if (not= "in-progress" status)
+    (do (when-let [run-id (get index ticket-id)] (release-held-result-run! card run-id))
+        false)
     (when-let [run-id (held-result-run ticket-id)]
+      (when-not (= run-id (get index ticket-id)) (update-held-result-index! assoc ticket-id run-id))
       (when-not (= run-id (get @held-result-notices ticket-id))
         (swap! held-result-notices assoc ticket-id run-id)
         (log! (str "holding " ticket-id ": latest run " run-id " already returned its result; not re-dispatching from In Progress"))
@@ -6933,15 +6962,16 @@
                                 (str "結果返却済みの保留: run " run-id " は最新の run で、結果を返し終えているため、In Progress からは再実行しない。"
                                      "受入なら Done、やり直しなら Ready（再依頼）へ Owner / helper で移す。"))
              (catch Exception e (log! (str "held-result note failed: " (.getMessage e))))))
-      true)))
+      true))))
 
 (defn candidate-cards []
   (let [cards (parse-board-cards (vec (read-lines (board-path))))
-        duplicates (duplicate-ids! cards)]
+        duplicates (duplicate-ids! cards)
+        held-index (read-held-result-index)]
     (->> cards
          (filter (fn [{:keys [ticket-id] :as card}]
                    (and (not (duplicates ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
-                        (not (hold-result-run! card))
+                        (not (hold-result-run! card held-index))
                         (let [assignee (ticket-assignee ticket-id)]
                           (and assignee (not (rev-mismatch? card (ticket-frontmatter ticket-id)))
                                (some? (candidate-action card assignee)))))))
