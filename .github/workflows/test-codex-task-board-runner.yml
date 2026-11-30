@@ -129,6 +129,7 @@ jobs:
           time bb tests/codex-workspace/task-board-same-file-review-test.bb
           time bb tests/codex-workspace/task-board-review-context-test.bb
           time bb tests/codex-workspace/task-board-runner-boundary-test.bb
+          time bb tests/codex-workspace/task-board-agent-plugins-test.bb
           time bb tests/codex-workspace/task-board-assignee-projection-test.bb
           time TASK_BOARD_VAULT_WRITER_LOCK_DIR="${RUNNER_TEMP}/assignee-projection-lock" bb tests/codex-workspace/task-board-assignee-projection-test.bb
           time bb tests/codex-workspace/task-board-duplicate-cards-test.bb

@@ -32,6 +32,10 @@ ARG XTERM_ADDON_FIT_SHA512=5056240e6e0751a85fda59c4c87be2a39d5334688b2baea6a8fd8
 ARG KUBECTL_VERSION=1.37.2
 ARG KUSTOMIZE_VERSION=5.8.3
 ARG NODE_MAJOR=26
+# BOXP-851: Poteto official pstack (cursor/plugins). Claude Code loads the generated
+# harness/pstack/claude-code tree, only for tickets with `agent-plugins: pstack`.
+# Update by changing the commit (pstack 0.15.49 at this commit).
+ARG PSTACK_COMMIT=4d5593ed7f5d978ab643800443aad3d8c131d289
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV CODEX_TASK_BOARD_CLAUDE_BIN=/usr/bin/claude
@@ -165,6 +169,23 @@ RUN set -eux; \
     tar -xzf "$tmp/agy.tar.gz" -C /opt/antigravity-cli antigravity; \
     chmod 0755 /opt/antigravity-cli/antigravity; \
     ln -sf /opt/antigravity-cli/antigravity /usr/local/bin/agy; \
+    rm -rf "$tmp"
+
+# BOXP-851: fetch exactly PSTACK_COMMIT; the checked-out HEAD must equal it.
+RUN set -eux; \
+    tmp="$(mktemp -d)"; \
+    git -C "$tmp" init -q; \
+    git -C "$tmp" remote add origin https://github.com/cursor/plugins.git; \
+    git -C "$tmp" fetch -q --depth 1 origin "${PSTACK_COMMIT}"; \
+    git -C "$tmp" checkout -q FETCH_HEAD; \
+    test "$(git -C "$tmp" rev-parse HEAD)" = "${PSTACK_COMMIT}"; \
+    test -f "$tmp/harness/pstack/claude-code/.claude-plugin/plugin.json"; \
+    rm -rf /opt/codex-workspace/plugins/pstack; \
+    mkdir -p /opt/codex-workspace/plugins; \
+    cp -a "$tmp/harness/pstack/claude-code" /opt/codex-workspace/plugins/pstack; \
+    printf "%s\n" "${PSTACK_COMMIT}" > /opt/codex-workspace/plugins/pstack/.source-commit; \
+    chown -R root:root /opt/codex-workspace/plugins; \
+    chmod -R go-w /opt/codex-workspace/plugins; \
     rm -rf "$tmp"
 
 RUN locale-gen en_US.UTF-8 \
