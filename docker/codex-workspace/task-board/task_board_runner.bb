@@ -3929,8 +3929,19 @@
 (defn- review-context-bounded [s n]
   (let [s (str s)] (if (> (count s) n) (str (subs s 0 n) " …(truncated)") s)))
 
-(defn redact-secret-lines [text]
-  (str/join "\n" (map redact-secret-text (str/split-lines (str text)))))
+(def review-context-key-shaped-re
+  #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|\bxox[abposr]-[A-Za-z0-9-]{10,}")
+
+(defn redact-secret-lines
+  "Multi-line redaction for the review context: PEM private key blocks (even
+  when cut off) and AWS access keys, then the per-line Notes redaction."
+  [text]
+  (->> (-> (str text)
+           (str/replace #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)" "[REDACTED PRIVATE KEY]")
+           (str/replace #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b" "[REDACTED]")
+           str/split-lines)
+       (map redact-secret-text)
+       (str/join "\n")))
 
 (defn review-context-ticket-parts
   "Title, the review sections (bounded) and, when asked, the last Notes lines."
@@ -3995,12 +4006,18 @@
       (not (fs/regular-file? path))
       {:status :unavailable :reason "not-found"}
 
-      (not (str/starts-with? (str (fs/canonicalize path))
-                             (str (fs/path vault-real prefix))))
+      ;; Path.startsWith compares whole components, so Projects-private/ is
+      ;; not under Projects/ (a string prefix check would accept it).
+      (not (.startsWith ^java.nio.file.Path (fs/canonicalize path)
+                        ^java.nio.file.Path (fs/path vault-real (subs prefix 0 (dec (count prefix))))))
       {:status :unavailable :reason "outside-allowed"}
 
       (> (fs/size path) review-context-max-ref-bytes)
       {:status :unavailable :reason "too-large"}
+
+      ;; A key-shaped body is excluded as a whole rather than redacted.
+      (re-find review-context-key-shaped-re (slurp (str path)))
+      {:status :unavailable :reason "sensitive-content"}
 
       :else {:status :ok :path path})))
 

@@ -106,6 +106,29 @@
             (is (str/includes? r "a/b.bb"))
             (is (re-find #"(?m)^.*15920.*審査中" r))))))))
 
+(deftest sibling-directory-and-key-shaped-content
+  (with-env
+    (fn [{:keys [vault run]}]
+      (fs/create-dirs (fs/path vault "Projects-private"))
+      (spit (str (fs/path vault "Projects-private" "x.md")) "SIBLING-MUST-NOT-COPY\n")
+      (fs/create-sym-link (fs/path vault "Projects" "link2.md") (fs/path vault "Projects-private" "x.md"))
+      (spit (str (fs/path vault "Projects/flow/keys.md"))
+            "# keys\n-----BEGIN OPENSSH PRIVATE KEY-----\nPEMBODYSYNTH\n-----END OPENSSH PRIVATE KEY-----\n")
+      (spit (str (fs/path vault "Projects/flow/aws.md")) "id AKIAABCDEFGHIJKLMNOP here\n")
+      (spit (str (fs/path vault "Tickets" "BOXP-1.md"))
+            (str "---\nid: BOXP-1\n---\n\n# BOXP-1: t\n\n## Context\n\n[[Projects/link2]] [[Projects/flow/keys]] [[Projects/flow/aws]]\n"
+                 "inline key AKIAQRSTUVWXYZABCDEF and\n-----BEGIN RSA PRIVATE KEY-----\nTICKETPEMSYNTH\n-----END RSA PRIVATE KEY-----\n"))
+      (let [ctx (build-review-context! (str run) "BOXP-1" arch-pr [arch-pr])
+            u (into {} (map (juxt :ref :reason) (:unavailable ctx)))
+            t (all-text (:dir ctx))]
+        (is (= "outside-allowed" (get u "Projects/link2")))
+        (is (= "sensitive-content" (get u "Projects/flow/keys")))
+        (is (= "sensitive-content" (get u "Projects/flow/aws")))
+        (is (empty? (:refs ctx)))
+        (doseq [bad ["SIBLING-MUST-NOT-COPY" "PEMBODYSYNTH" "AKIAABCDEFGHIJKLMNOP" "AKIAQRSTUVWXYZABCDEF" "TICKETPEMSYNTH"]]
+          (is (not (str/includes? t bad)) bad)
+          (is (not (str/includes? (review-context-prompt ctx) bad)) bad))))))
+
 (deftest reference-limit
   (with-env
     (fn [{:keys [vault run]}]
