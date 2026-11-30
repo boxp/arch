@@ -396,5 +396,49 @@
                 (swap! failures conj [s ev :unexpected-dispatch]))))))))
     (is (= [] (take 5 @failures)) (str (count seqs) " sequences"))))
 
+;; BOXP-847 round 5 (spec D3 改訂): the hold follows the result the runner
+;; applied, not the raw marker. A TODO gate that turned done / blocked into
+;; continue (summary :todo :gate "held", :result "continue") is not final.
+
+(defn write-summary! [env id run-id summary message]
+  (let [dir (fs/path (:root env) "runs" id run-id)]
+    (fs/create-dirs dir)
+    (spit (str (fs/path dir "summary.edn")) (pr-str (merge {:ticket id :run-id run-id} summary)))
+    (when message (spit (str (fs/path dir "last-message.md")) message))))
+
+(deftest a-todo-gate-continue-is-not-held
+  (with-env
+    (fn [env]
+      (testing "gate held + continue, raw done, transition-pending -> not held"
+        (write-summary! env "BOXP-1" "20261129T000000Z-a"
+                        {:status :transition-pending :result "continue" :todo {:gate "held"}} "TASK_BOARD_RESULT: done")
+        (is (nil? (held-result-run "BOXP-1"))))
+      (testing "gate held, raw blocked, interrupted -> not held"
+        (write-summary! env "BOXP-2" "20261129T000000Z-b"
+                        {:status :interrupted :todo {:gate "held"}} "TASK_BOARD_RESULT: blocked")
+        (is (nil? (held-result-run "BOXP-2"))))
+      (testing "recorded result continue, raw done -> not held"
+        (write-summary! env "BOXP-3" "20261129T000000Z-c"
+                        {:status :transition-pending :result "continue"} "TASK_BOARD_RESULT: done")
+        (is (nil? (held-result-run "BOXP-3"))))
+      (testing "gate clear, recorded done -> held"
+        (write-summary! env "BOXP-4" "20261129T000000Z-d"
+                        {:status :transition-pending :result "done" :todo {:gate "clear"}} "TASK_BOARD_RESULT: done")
+        (is (some? (held-result-run "BOXP-4")))))))
+
+(deftest a-todo-gate-held-run-hitting-a-duplicate-continues
+  (with-env
+    (fn [env]
+      (write-ticket! env "BOXP-1" "in-progress" "claude-opus" R1)
+      (write-summary! env "BOXP-1" "20261129T000000Z-a" {:status :running} "TASK_BOARD_RESULT: done")
+      ;; the TODO gate converts done -> continue and records it before the lane move
+      (mark-run! "BOXP-1" "20261129T000000Z-a" :running {:result "done" :todo {:gate "held"}})
+      ;; the move hits a duplicate: the conflict branch records the raw marker
+      (mark-run! "BOXP-1" "20261129T000000Z-a" :transition-pending {:result "done" :target-status "ready"})
+      (is (= "continue" (:result (read-edn-file (fs/path (:root env) "runs" "BOXP-1" "20261129T000000Z-a" "summary.edn") {}))))
+      (is (not (contains? (read-held-result-index) "BOXP-1")) "not indexed as a hold")
+      (write-board! env {"In Progress" [(card-line "BOXP-1" "in-progress" "claude-opus" R1)]})
+      (is (some #(= "BOXP-1" (:ticket-id %)) (candidate-cards)) "continues from In Progress once the card is single"))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

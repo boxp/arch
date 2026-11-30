@@ -1671,22 +1671,42 @@
 ;; the Board. The index {ticket-id run-id} is written where the hold is born
 ;; (here, in `mark-run!`), so it exists even when the card was duplicated or
 ;; already cleaned up before the next poll, and it survives a restart.
-(declare result-marker write-edn-atomically!)
+(declare result-marker write-edn-atomically! mark-run!)
 
 (def held-final-results #{"done" "blocked"})
 
+(defn applied-run-result
+  "The result the runner applies for `run-id`, not the raw marker: a TODO gate
+  that held the result (`:todo :gate \"held\"`) turned it into `continue`;
+  otherwise the recorded `:result`; only a summary without one (an agent
+  stopped by a planned shutdown) falls back to the marker in last-message.md."
+  [ticket-id run-id summary]
+  (cond
+    (= "held" (get-in summary [:todo :gate])) "continue"
+    (some? (:result summary)) (:result summary)
+    :else (result-marker (try (slurp (str (fs/path (run-dir ticket-id run-id) "last-message.md")))
+                              (catch Exception _ nil)))))
+
 (defn held-summary?
   "True when the summary of `run-id` is a hold: the run ended as
-  `:transition-pending` or `:interrupted` after a final result, and the hold
-  was not released. `continue` is not final: that run resumes from In Progress
-  as before once its card is a single card again."
+  `:transition-pending` or `:interrupted` after a final result
+  (`applied-run-result`), and the hold was not released. `continue`, also one
+  a TODO gate made from done / blocked, is not final: that run resumes from In
+  Progress as before once its card is a single card again."
   [ticket-id run-id summary]
   (boolean
    (and (not (:hold-released-at summary))
         (#{:transition-pending :interrupted} (:status summary))
-        (held-final-results
-         (result-marker (try (slurp (str (fs/path (run-dir ticket-id run-id) "last-message.md")))
-                             (catch Exception _ nil)))))))
+        (held-final-results (applied-run-result ticket-id run-id summary)))))
+
+(defn record-todo-gate-hold!
+  "BOXP-847 (spec D3): record that the TODO gate turned this run's result into
+  `continue` before the lane move, so a Board conflict in that move does not
+  read the raw done / blocked marker as the applied result."
+  [ticket-id run-id todo]
+  (let [summary (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {})]
+    (mark-run! ticket-id run-id (:status summary)
+               (assoc (dissoc summary :status) :result "continue" :todo todo))))
 
 (def held-result-index-mutex (Object.))
 (defn held-result-index-path [] (fs/path (root) "held-result-runs.edn"))
@@ -6702,6 +6722,7 @@
                           ;; A held result is not a terminal transition: the
                           ;; assignment (and its revision) stays as it was.
                           (when-not exhausted?
+                            (record-todo-gate-hold! ticket-id run-id todo)
                             (move-card! ticket-id "ready" assignee)
                             (update-frontmatter! ticket-id {:status "ready" :assignee assignee}))
                           (mark-run! ticket-id run-id (if exhausted? :blocked :succeeded)
@@ -6757,6 +6778,11 @@
                                       gate (cond-> gate exhausted? (assoc :todo-gate-exhausted? true))
                                       final (if exhausted? "blocked" "ready")
                                       states (frequencies (map :state (:items latest)))]
+                                  ;; Recorded before the move: a Board conflict in it must
+                                  ;; see continue, not the raw done marker (spec D3).
+                                  (record-todo-gate-hold! ticket-id run-id
+                                                          {:rev (:rev latest) :mode (:mode latest)
+                                                           :unreceived (get states :unreceived 0) :open (get states :received 0) :gate "held"})
                                   (if exhausted?
                                     (if (block-ticket! ticket-id run-id action "continue" exit gate nil last-message)
                                       (update-frontmatter! ticket-id {:closed ""})
@@ -6849,12 +6875,19 @@
                        (result-marker (try (slurp (str (fs/path (run-dir ticket-id (:run-id lock)) "last-message.md")))
                                            (catch Exception _ nil))))
                   (let [run-id (:run-id lock)
-                        result (result-marker (slurp (str (fs/path (run-dir ticket-id run-id) "last-message.md"))))]
-                    (mark-run! ticket-id run-id :transition-pending
-                               {:action action :agent assignee :lane effective-lane :result result
-                                :target-status (:target-status (ex-data e))
-                                :reason (sanitize-blocker-reason (.getMessage e))
-                                :finished-at (now-str)})
+                        summary-path (fs/path (run-dir ticket-id run-id) "summary.edn")
+                        previous (read-edn-file summary-path {})
+                        ;; The applied result (a TODO gate may have turned done /
+                        ;; blocked into continue before the move), not the raw marker.
+                        result (if (= "held" (get-in previous [:todo :gate]))
+                                 "continue"
+                                 (result-marker (slurp (str (fs/path (run-dir ticket-id run-id) "last-message.md")))))
+                        _ (mark-run! ticket-id run-id :transition-pending
+                                     {:action action :agent assignee :lane effective-lane :result result
+                                      :target-status (:target-status (ex-data e))
+                                      :reason (sanitize-blocker-reason (.getMessage e))
+                                      :finished-at (now-str)})
+                        result (applied-run-result ticket-id run-id (read-edn-file summary-path {}))]
                     (log! (str "run " run-id " for " ticket-id " returned " result
                                " but the board transition failed: " (.getMessage e) "; card left as is" (when (held-final-results result) ", not re-dispatched")))
                     (try (append-note-once! ticket-id (str "結果未適用: run " run-id)
