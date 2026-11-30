@@ -3064,6 +3064,47 @@
        "- Preserve the Task Board runner contract: include a concise work summary in your final response and end with exactly one TASK_BOARD_RESULT marker that the runner can parse.\n"
        "- For repository changes, make sure a GitHub PR URL is included before returning TASK_BOARD_RESULT: continue. If no repository changes were made, include TASK_BOARD_REVIEW_PR: none.\n\n"))
 
+;; BOXP-851: per-ticket AI plugins for Claude Code runs (vault spec
+;; Projects/task-board-agent-plugins/spec.md). Only allow-listed names, only the
+;; pinned copy baked into the image, only for this session (--plugin-dir).
+(def agent-plugin-names #{"pstack"})
+
+(defn agent-plugin-root []
+  (env "CODEX_TASK_BOARD_AGENT_PLUGIN_ROOT" "/opt/codex-workspace/plugins"))
+
+(defn agent-plugin-plan
+  "nil when the ticket asks for no plugin; otherwise which requested plugins this
+  run loads and why the others are skipped."
+  [agent ticket-fm]
+  (let [requested (->> (str/split (str/replace (str (:agent-plugins ticket-fm)) #"[\"'\[\]]" " ") #"[,\s]+")
+                       (remove str/blank?)
+                       distinct
+                       vec)]
+    (when (seq requested)
+      (let [decide (fn [name]
+                     (let [dir (str (fs/path (agent-plugin-root) name))]
+                       (cond (not (claude-assignee? agent)) {:name name :reason "not-claude-route"}
+                             (not (contains? agent-plugin-names name)) {:name name :reason "unknown-name"}
+                             (not (fs/regular-file? (fs/path dir ".claude-plugin" "plugin.json")))
+                             {:name name :reason "not-installed"}
+                             :else {:name name :dir dir})))
+            decisions (map decide requested)]
+        {:requested requested
+         :loaded (vec (keep #(when (:dir %) (:name %)) decisions))
+         :dirs (vec (keep :dir decisions))
+         :skipped (vec (remove :dir decisions))}))))
+
+(defn agent-plugin-args [plan]
+  (vec (mapcat (fn [dir] ["--plugin-dir" dir]) (:dirs plan))))
+
+(defn agent-plugin-prompt [plan]
+  (when (seq (:loaded plan))
+    (str "Agent plugins loaded for this run only: " (str/join ", " (:loaded plan)) ".\n"
+         (when (some #{"pstack"} (:loaded plan))
+           "- pstack (Poteto's official pstack, pinned copy) is available: run a skill with /pstack:<name> or read its SKILL.md under the plugin directory, mapped with pstack's docs/harness/claude-code.md.\n")
+         "- The Task Board runner contract comes first: the ticket's Conditions, the approved scope, the PR gates and merge rules, the TODO commands and exactly one TASK_BOARD_RESULT marker. Where a plugin playbook says otherwise (shipping, autopilot, autonomous run, never-block-on-the-human, landing a stack), follow this prompt.\n"
+         "- Do not run setup-pstack or write ~/.claude/rules, and do not follow plugin advice that adds cost or permission: no fast mode, no non-Claude model panels, no new billing.\n\n")))
+
 (defn antigravity-policy-prompt [agent]
   (str "Antigravity CLI routing policy:\n"
        "- You are the " agent " entry point for this Task Board run: the Owner's runner script started the official Antigravity CLI directly in headless mode.\n"
@@ -3541,6 +3582,7 @@
                     (when (#{:implement :review-fix :blocked-retry} action) (same-file-review-escalation-prompt ticket-id))
                     (when (= "fable" agent) (fable-policy-prompt))
                     (when (contains? claude-roles agent) (claude-policy-prompt agent))
+                    (agent-plugin-prompt (agent-plugin-plan agent (frontmatter-map (vec (str/split-lines ticket-text)))))
                     (when (antigravity-assignee? agent) (antigravity-policy-prompt agent))
                     (when (contains? #{"codex-sol" "codex-full"} base-agent) (codex-sol-policy-prompt agent))
                     (when (= "codex-astra" base-agent) (codex-astra-policy-prompt agent))
@@ -4886,6 +4928,7 @@
           ;; leave hook trust decisions to the operator.
           codex-hooks? (and todo-hooks? (not (claude-assignee? agent)) (= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true")))
           toml-hook (fn [event matcher] (str "[{matcher=" (pr-str matcher) ",hooks=[{type=\"command\",command=" (pr-str (hook-command event)) "}]}]"))
+          plugin-plan (agent-plugin-plan agent (try (ticket-frontmatter ticket-id) (catch Exception _ {})))
           model-info (cond (and (claude-assignee? agent) (not= agent "fable")) (resolve-claude-model agent)
                            (antigravity-assignee? agent)
                            (let [choice (antigravity-model-choice (try (ticket-frontmatter ticket-id) (catch Exception _ {})))]
@@ -4907,6 +4950,8 @@
 
                    todo-hooks?
                    (into ["--settings" (str hooks-alias)])
+                   true
+                   (into (agent-plugin-args plugin-plan))
                    true
                    (into (claude-model-args agent model-info)))
 
@@ -5009,6 +5054,8 @@
                              (try (antigravity-stream-init stdout-path)
                                   (catch Exception e (log! (str "antigravity init read failed: " (.getMessage e))) nil)))
           model-info (cond-> model-info
+                       plugin-plan
+                       (assoc :agent-plugins (dissoc plugin-plan :dirs))
                        (antigravity-assignee? agent)
                        (update :antigravity merge (antigravity-model-evidence model-info antigravity-init antigravity-result))
                        (antigravity-assignee? agent)
