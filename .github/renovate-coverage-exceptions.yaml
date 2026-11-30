@@ -63,6 +63,19 @@ exceptions:
     alternative: 同じ jar の版 (tests/codex-workspace/tla-lock-model/run-tlc.sh の URL) を tlaplus/tlaplus として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
     review: この script が自分で jar を取得するようになったとき。
 
+  # 以下 BOXP-852 (codex review P1): 検査対象を拡張子の許可リストから全追跡ファイルに広げて見えた、依存ではない値。
+  - path: '**/package.json'
+    match: '^  "version": '
+    reason: npm package 自身の版 (package.json 最上位の version)。依存の固定ではない。
+    alternative: 不要 (依存は同ファイルの dependencies / devDependencies を npm manager が追っている)。
+    review: package を npm に公開して版を上げる運用にするとき。
+
+  - path: apps/kohako-studio/candidates/candidates.json
+    match: '^\s*"commit": "[0-9a-f]{40}"'
+    reason: kohako-studio の試作候補一覧で、この repo 自身の試作 commit を ID ごとに固定する (候補は追加のみで差し替えない)。外部依存ではない。
+    alternative: 不要 (自 repo の commit で上流の更新が無い)。
+    review: 候補に外部 repo の commit を載せるようになったとき。
+
 exclude-paths:
   - path: ansible/roles/*/molecule/**
     reason: molecule の試験シナリオが再現する版 (例 kube-apiserver v1.36.1、upgrade 前後の版)。本番に入る版の固定ではない。
@@ -78,6 +91,16 @@ exclude-paths:
     reason: 監視漏れ検査そのもののテストで、検出させるための架空の版・commit・URL を書いている。
     alternative: 不要 (検査の動作はこのテストと CI の実抽出で確かめる)。
     review: テストを別の場所へ移すとき。
+
+  - path: ansible/tests/**
+    reason: ansible の upgrade 入力検査・GPU worker image 検査の unittest で、検査させるための版 (1.37.1、1.36.1 等) を書いている。本番に入る版ではない。
+    alternative: 本番の版は ansible/playbooks・ansible/inventories を Renovate が抽出している。
+    review: テストの版を本番と揃えて追う必要が出たとき。
+
+  - path: '**/*.test.ts'
+    reason: TypeScript の単体テスト (例 kohako-studio の候補一覧テスト) の fixture 値。依存の固定ではない。
+    alternative: 不要。
+    review: テストが実在の外部依存の版を固定して取得するようになったとき。
 
 # lookup-exceptions: 週次 lookup 検査 (scripts/renovate-coverage/lookup.sh、仕様 9 章) で、Renovate が
 # 抽出はしているが lookup に失敗する (warnings が付く) 依存のうち、既知で理由のあるもの。

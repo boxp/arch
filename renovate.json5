@@ -439,6 +439,40 @@
       depNameTemplate: "github/gh-actions-lock",
       datasourceTemplate: "github-releases"
     },
+    // BOXP-852 (codex review P1: 検査対象を全追跡ファイルにして見えた固定):
+    // - pi-web-ui: pi-web-trial の gate の許可リストがこの版のプロトコルに従う。承認制 (下の packageRules)。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^scripts/pi-web-trial/bin/pi-web-trial$/"],
+      matchStrings: [
+        "PWU_VERSION=\"(?<currentValue>[0-9][0-9.]*)\""
+      ],
+      depNameTemplate: "pi-web-ui",
+      datasourceTemplate: "npm"
+    },
+    // - Qwen-Image model revision: qwen-eval の評価基準で、model file の sha256 (canonical.json) と組。
+    //   検知だけを Dashboard に出し (承認制)、更新は sha256 を取り直す評価票で行う。sha256 の検証は弱めない。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^docker/codex-workspace/qwen-eval/canonical\\.json$/"],
+      matchStrings: [
+        "\"revision\": \"(?<currentDigest>[0-9a-f]{40})\""
+      ],
+      depNameTemplate: "Qwen/Qwen-Image-2.1-Turbo",
+      packageNameTemplate: "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo",
+      currentValueTemplate: "main",
+      datasourceTemplate: "git-refs"
+    },
+    // - @ffmpeg/core: video-rotator が unpkg から読む wasm core。@ffmpeg/ffmpeg と組で動くので自動 merge しない。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^apps/video-rotator/src/main\\.ts$/"],
+      matchStrings: [
+        "https://unpkg\\.com/@ffmpeg/core@(?<currentValue>[0-9][0-9.]*)/"
+      ],
+      depNameTemplate: "@ffmpeg/core",
+      datasourceTemplate: "npm"
+    },
     // 監視漏れ検査 (scripts/renovate-coverage/run.sh) が使う Renovate 本体。
     {
       customType: "regex",
@@ -652,10 +686,19 @@
     // Owner が Dashboard でチェックするまで PR を作らない (チェックは PR 作成の許可で merge の承認ではない)。
     // - ggml-org/llama.cpp・vladmandic/sdnext: GPU worker 実機の確認を伴う更新票で上げる。
     // - github/gh-actions-lock: BOXP-235 の再検証手順 (docs/project_docs/BOXP-235/plan.md) で上げる。
+    // - pi-web-ui: gate の許可リストを新版のプロトコルに合わせる票で上げる。
+    // - Qwen/Qwen-Image-2.1-Turbo: canonical.json の sha256 を取り直す評価票で上げる。
     {
       matchManagers: ["custom.regex"],
-      matchPackageNames: ["ggml-org/llama.cpp", "vladmandic/sdnext", "github/gh-actions-lock"],
+      matchPackageNames: ["ggml-org/llama.cpp", "vladmandic/sdnext", "github/gh-actions-lock", "pi-web-ui", "Qwen/Qwen-Image-2.1-Turbo"],
       dependencyDashboardApproval: true,
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
+    // BOXP-852: @ffmpeg/core は @ffmpeg/ffmpeg と組で動くので PR までで自動 merge しない。
+    {
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["@ffmpeg/core"],
       automerge: false,
       addLabels: ["manual-review-required"],
     },
