@@ -1489,7 +1489,9 @@
 
 (def duplicate-observations (atom {}))
 
-(defn- duplicate-signature [cards] (vec (sort (map #(str/trim (:line %)) cards))))
+;; The lane is part of the signature: moving a line in Obsidian keeps its text,
+;; and such a move must restart the settle window.
+(defn- duplicate-signature [cards] (vec (sort (map #(str (:lane %) "\t" (str/trim (:line %))) cards))))
 
 (defn converge-duplicate-cards!
   "Apply `duplicate-resolution` to every duplicate set that stayed the same for

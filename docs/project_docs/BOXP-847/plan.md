@@ -12,7 +12,7 @@
 - D1: `move-card!` の重複・カード不在・不正 lane を `:board-conflict` 例外にする（プロセスを終了しない）。
 - D2: 終了遷移が D1 で失敗し、担当が結果を返していたら、カード・票は変えず run を `:transition-pending` と記録、Notes に1回書く。
 - D3: 最新 run が `:transition-pending`、または `:interrupted` で結果 done/blocked を返していた票は、In Progress から着手しない（Ready の再依頼は通常どおり）。
-- D4: 同じ票の重複カードが 60 秒同じ内容のまま続き、票 frontmatter で一意に決まるとき（K1: 票の lane と rev に一致する1種類 / K2: 全行が同一）だけ1枚に収束。rev の無い旧カード・票より新しい rev のカード・票の無いカードは触らない。
+- D4: 同じ票の重複カードが 60 秒同じ内容（レーンとカード行の組）のまま続き、票 frontmatter で一意に決まるとき（K1: 票の lane と rev に一致する1種類 / K2: 全行が同一）だけ1枚に収束。rev の無い旧カード・票より新しい rev のカード・票の無いカードは触らない。
 
 ## 検証
 

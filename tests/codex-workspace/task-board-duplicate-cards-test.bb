@@ -147,6 +147,26 @@
       ;; rev-mismatch repair (not part of this change) aligns them later.
       (is (= R1 (card-rev (first (cards-of env "BOXP-1"))))))))
 
+(deftest moving-a-card-line-to-another-lane-restarts-the-window
+  ;; Moving a line in Obsidian keeps its text. The observed set must include
+  ;; the lane, otherwise the window is not restarted and the moved card could
+  ;; be removed before the ticket frontmatter of that move arrives.
+  (with-env
+    (fn [env]
+      (write-ticket! env "BOXP-1" "done" "boxp" R1)
+      (write-board! env {"Done" (repeat 2 (card-line "BOXP-1" "done" "boxp" R1))})
+      (converge-duplicate-cards!)
+      (advance! 50)
+      (write-board! env {"Ready" [(card-line "BOXP-1" "done" "boxp" R1)]
+                         "Done" [(card-line "BOXP-1" "done" "boxp" R1)]})
+      (converge-duplicate-cards!)
+      (advance! 10)
+      (converge-duplicate-cards!)
+      (is (= ["Done" "Ready"] (lanes-of env "BOXP-1")) "60 s after the first set, 10 s after the move: no write")
+      (advance! 50)
+      (converge-duplicate-cards!)
+      (is (= ["Done"] (lanes-of env "BOXP-1")) "the moved set stayed 60 s and the ticket still says done: K1"))))
+
 (deftest untouched-sets-stay-as-written
   (with-env
     (fn [env]
