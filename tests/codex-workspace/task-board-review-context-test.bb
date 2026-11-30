@@ -129,6 +129,19 @@
           (is (not (str/includes? t bad)) bad)
           (is (not (str/includes? (review-context-prompt ctx) bad)) bad))))))
 
+(deftest slack-tokens-in-ticket-and-pr-titles
+  (with-env
+    (fn [{:keys [vault run]}]
+      (spit (str (fs/path vault "Tickets" "BOXP-1.md"))
+            "---\nid: BOXP-1\n---\n\n# BOXP-1: t\n\n## Summary\n\nbot xoxb-1111111111-SLACKSYNTHAAA uses\n\n## Notes\n\n- note xoxp-2222222222-SLACKSYNTHBBB\n")
+      (with-redefs [review-context-pr-info (fn [_] {:title "fix xoxb-3333333333-SLACKSYNTHCCC" :state "OPEN"
+                                                    :headRefOid "0e01838aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                                    :files [{:path "a/xoxa-4444444444-SLACKSYNTHDDD.md"}]})]
+        (let [ctx (build-review-context! (str run) "BOXP-1" arch-pr [arch-pr dot-pr])
+              t (str (all-text (:dir ctx)) (review-context-prompt ctx))]
+          (doseq [bad ["SLACKSYNTHAAA" "SLACKSYNTHBBB" "SLACKSYNTHCCC" "SLACKSYNTHDDD"]]
+            (is (not (str/includes? t bad)) bad)))))))
+
 (deftest reference-limit
   (with-env
     (fn [{:keys [vault run]}]

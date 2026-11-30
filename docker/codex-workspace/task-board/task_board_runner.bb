@@ -3934,11 +3934,12 @@
 
 (defn redact-secret-lines
   "Multi-line redaction for the review context: PEM private key blocks (even
-  when cut off) and AWS access keys, then the per-line Notes redaction."
+  when cut off) and every key-shaped token (AWS, GitHub, OpenAI, Slack), then
+  the per-line Notes redaction."
   [text]
   (->> (-> (str text)
            (str/replace #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)" "[REDACTED PRIVATE KEY]")
-           (str/replace #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b" "[REDACTED]")
+           (str/replace review-context-key-shaped-re "[REDACTED]")
            str/split-lines)
        (map redact-secret-text)
        (str/join "\n")))
@@ -4035,11 +4036,11 @@
             (let [info (try (review-context-pr-info url) (catch Exception _ nil))]
               (if-not (map? info)
                 (str "- " url " (取得不能 / could not be read)")
-                (str "- " url " — " (redact-secret-text (review-context-bounded (:title info) 200))
+                (str "- " url " — " (redact-secret-lines (review-context-bounded (:title info) 200))
                      " [state " (:state info) ", head " (some-> (:headRefOid info) str (subs 0 (min 12 (count (str (:headRefOid info)))))) "]"
                      (let [files (take review-context-pr-files-limit (keep :path (:files info)))]
                        (when (seq files)
-                         (str "\n  files: " (str/join ", " (map redact-secret-text files)))))))))))
+                         (str "\n  files: " (str/join ", " (map redact-secret-lines files)))))))))))
        "\n"))
 
 (defn build-review-context!
