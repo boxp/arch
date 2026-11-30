@@ -225,7 +225,7 @@
   (testing "a later PR failing keeps the head of the PR that passed before it"
     (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
                   pr-head-oid (fn [u] (if (= u url) head head2))
-                  run-codex-review! (fn [_ u] (if (= u url)
+                  run-codex-review! (fn [_ u & _] (if (= u url)
                                                 {:ok? true :gate-results [["codex-review" "pass"]]}
                                                 {:ok? false :gate :codex-review :failure-kind :findings :url u
                                                  :blocking-items [{:severity "P1" :location "x.bb:1" :description "d"}]
@@ -241,7 +241,7 @@
   (testing "each PR gets its own count and evidence; a PR without findings is not listed"
     (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
                   pr-head-oid (fn [u] (if (= u url) head head2))
-                  run-codex-review! (fn [_ u] (if (= u url)
+                  run-codex-review! (fn [_ u & _] (if (= u url)
                                                 {:ok? true :gate-results [] :low-priority-findings {:count 2 :paths ["/p/7.md"]}}
                                                 {:ok? true :gate-results []}))]
       (let [g (review-gate! "/nonexistent" (str url " " url2))
@@ -385,7 +385,7 @@
   (testing "a later PR failing does not drop the earlier passed PR's P2/P3/nit record"
     (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
                   pr-head-oid (fn [u] (if (= u url) head head2))
-                  run-codex-review! (fn [_ u] (if (= u url)
+                  run-codex-review! (fn [_ u & _] (if (= u url)
                                                 {:ok? true :gate-results [] :low-priority-findings {:count 2 :paths ["/p/7.md"]}}
                                                 (blocking-gate :url url2)))]
       (let [g (review-gate! "/nonexistent" (str url " " url2))
@@ -404,7 +404,7 @@
     (with-redefs [wait-for-pr-state! (fn [u] (if (= u url) {:ok? true :gate-results []}
                                                {:ok? false :gate :ci :url u :retryable? true :gate-results [["ci" "fail"]]}))
                   pr-head-oid (fn [_] head)
-                  run-codex-review! (fn [_ _] {:ok? true :gate-results [] :low-priority-findings {:count 1 :paths ["/p/7.md"]}})]
+                  run-codex-review! (fn [_ _ & _] {:ok? true :gate-results [] :low-priority-findings {:count 1 :paths ["/p/7.md"]}})]
       (let [entries (review-findings-entries "BOXP-1" "r6" (review-gate! "/nonexistent" (str url " " url2)) {})]
         (is (= [[:low-only url]] (mapv (juxt :kind :pr-url) entries)))))))
 
