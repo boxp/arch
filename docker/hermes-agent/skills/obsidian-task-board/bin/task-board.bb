@@ -114,6 +114,7 @@
           "--priority" (recur (nnext xs) (assoc opts :priority (first more)))
           "--assignee" (recur (nnext xs) (assoc opts :assignee (first more)))
           "--repo" (recur (nnext xs) (assoc opts :repo (first more)))
+          "--s1-trial" (recur (nnext xs) (assoc opts :s1-trial (or (first more) "")))
           "--force-plan" (recur more (assoc opts :force-plan true))
           "--dry-run" (recur more (assoc opts :dry-run true))
           "--confirm" (recur more (assoc opts :confirm true))
@@ -533,27 +534,117 @@
     (when-let [code ({"duplicate-cards" 3 "reverted" 4 "pending-sync" 5 "unknown" 6} state)]
       (System/exit code))))
 
+;; BOXP-849: S1 限定試行の起票入口。仕様: vault Projects/model-usage-attribution/s1-intake-spec.md
+;; 適合の判断は起票者（Hermes）が --s1-trial で示し、枠の空きと重複防止はここで台帳を見て決める。
+(def s1-origin "BOXP-585")
+(def s1-ledger-rel ["Projects" "model-usage-attribution" "trial-s1.md"])
+(def s1-row-re #"^\|\s*(\d+)\s*\|.*\|\s*$")
+
+(defn s1-ledger-path [vault] (apply fs/file vault s1-ledger-rel))
+
+(defn s1-ledger-section
+  "[start end) of the ledger table section (2章), or nil."
+  [lines]
+  (when-let [start (first (keep-indexed (fn [i l] (when (and (str/starts-with? l "## ") (str/includes? l "試行枠の台帳")) i)) lines))]
+    [start (or (first (keep-indexed (fn [i l] (when (and (> i start) (str/starts-with? l "## ")) i)) lines))
+               (count lines))]))
+
+(defn s1-row-cells [line]
+  (mapv str/trim (str/split (subs (str/trim line) 1 (dec (count (str/trim line)))) #"\|" -1)))
+
+(defn s1-slots
+  "Slot rows of the ledger as [{:n :line-index :free?}], or nil when the table cannot be read."
+  [content]
+  (let [lines (vec (str/split-lines content))]
+    (when-let [[start end] (s1-ledger-section lines)]
+      (let [rows (for [i (range start end)
+                       :let [line (nth lines i)]
+                       :when (re-matches s1-row-re line)
+                       :let [cells (s1-row-cells line)]
+                       :when (= 6 (count cells))]
+                   {:n (parse-long (first cells)) :line-index i
+                    :free? (and (= "（空き）" (nth cells 1)) (= "待ち" (nth cells 5)))})]
+        (when (seq rows) (vec rows))))))
+
+(defn s1-decision
+  "Pure decision for create --s1-trial (spec 2章). slots is nil when the ledger is unavailable."
+  [{:keys [assignee lane slots]}]
+  (cond
+    (not= "claude-opus" assignee) {:s1 "kept:not-default" :assignee assignee}
+    (not (#{"Backlog" "Ready"} lane)) {:s1 "kept:lane" :assignee assignee}
+    (nil? slots) {:s1 "kept:ledger-unavailable" :assignee assignee}
+    :else (if-let [slot (first (filter :free? slots))]
+            {:s1 "assigned" :assignee "claude-sonnet" :slot (:n slot) :total (count slots) :line-index (:line-index slot)}
+            {:s1 "kept:slots-full" :assignee assignee})))
+
+(defn s1-clean [s] (str/trim (str/replace (str s) #"[|\r\n]+" " ")))
+
+(defn s1-marker [{:keys [slot total]}] (str "S1試行 " slot "/" total "（" s1-origin "）"))
+
+(defn with-s1-ledger-lock
+  "Vault-volume lock for the ledger (shared with other containers), then the local lock."
+  [opts vault f]
+  (let [path (s1-ledger-path vault)]
+    (if (or (:dry-run opts) (not (fs/exists? path)))
+      (f)
+      (let [lock-file (fs/path vault ".task-board-locks" "trial-s1.md.lock")]
+        (fs/create-dirs (fs/parent lock-file))
+        (with-open [raf (RandomAccessFile. (str lock-file) "rw")
+                    channel (.getChannel raf)]
+          (let [_lock (.lock channel)]
+            (with-file-lock path f)))))))
+
 (defn cmd-create [opts]
   (let [vault (vault-path opts)
         title (or (:title opts) (die "create requires --title"))
         lane (require-lane (or (:lane opts) "Backlog"))
+        s1? (contains? opts :s1-trial)
+        reason (when s1? (s1-clean (:s1-trial opts)))
+        _ (when (and s1? (str/blank? reason)) (die "--s1-trial requires a non-blank reason"))
         bpath (board-path vault)
         result-atom (atom nil)]
     (with-board-lock bpath
       (fn []
-        (let [board (read-text bpath)
-              id (next-ticket-id vault board)
-              path (ticket-path vault id)
-              done-date (when (= lane "Done") (now-date))
-              rev (new-rev)
-              ticket-content (create-ticket-content (assoc opts :id id :title title :lane lane :closed-date done-date :rev rev))
-              card {:id id :title title :lane lane :priority (:priority opts) :assignee (or (:assignee opts) "boxp") :repo (:repo opts) :done-date done-date :rev rev}
-              new-board (insert-card board id card)
-              result {:action "create" :rev rev :id id :ticket-path (str path) :lane lane :dry-run (boolean (:dry-run opts))}]
-          (when-not (:dry-run opts)
-            (write-text! path ticket-content)
-            (write-text! bpath new-board))
-          (reset! result-atom result))))
+        (with-s1-ledger-lock opts vault
+          (fn []
+            (let [board (read-text bpath)
+                  id (next-ticket-id vault board)
+                  path (ticket-path vault id)
+                  done-date (when (= lane "Done") (now-date))
+                  rev (new-rev)
+                  requested (or (:assignee opts) "boxp")
+                  lpath (s1-ledger-path vault)
+                  ledger (when (and s1? (fs/exists? lpath)) (slurp (str lpath)))
+                  decision (when s1? (s1-decision {:assignee requested :lane lane :slots (some-> ledger s1-slots)}))
+                  assigned? (= "assigned" (:s1 decision))
+                  marker (when assigned? (s1-marker decision))
+                  assignee (if assigned? (:assignee decision) (:assignee opts))
+                  opts* (cond-> (assoc opts :assignee assignee)
+                          assigned? (assoc :summary (str marker (when (present (:summary opts)) (str "\n\n" (:summary opts))))
+                                           :notes (str (or (:notes opts) "作業ログや判断メモを書く。") "\n- " (now-timestamp) " [" (or (:source opts) "hermes-agent") "]: "
+                                                       marker "。評価は " s1-origin " の Opus、試行票の作業は Sonnet。適合の理由: " reason)))
+                  ticket-content (create-ticket-content (assoc opts* :id id :title title :lane lane :closed-date done-date :rev rev))
+                  card {:id id :title title :lane lane :priority (:priority opts) :assignee (or assignee "boxp") :repo (:repo opts) :done-date done-date :rev rev}
+                  new-board (insert-card board id card)
+                  result (cond-> {:action "create" :rev rev :id id :ticket-path (str path) :lane lane :dry-run (boolean (:dry-run opts))}
+                           s1? (assoc :s1 (:s1 decision) :assignee (or assignee "boxp"))
+                           assigned? (assoc :s1-slot (:slot decision)))]
+              (when-not (:dry-run opts)
+                (write-text! path ticket-content)
+                (write-text! bpath new-board)
+                (when assigned?
+                  (let [lines (vec (str/split-lines ledger))
+                        row (str "| " (:slot decision) " | [[Tickets/" id "]] | claude-sonnet | " (now-date) " 起票 | " reason " | 進行中 |")]
+                    (write-text! lpath (str (str/join "\n" (assoc lines (:line-index decision) row))
+                                            (when (str/ends-with? ledger "\n") "\n"))))
+                  (let [opath (ticket-path vault s1-origin)]
+                    (when (fs/exists? opath)
+                      (with-ticket-lock opts opath
+                        (fn []
+                          (write-text! opath (apply-ticket-update (ticket-data vault s1-origin)
+                                                                  {:append-note (str marker " の枠を " id " に割り当てた（起票入口 create --s1-trial、担当 claude-sonnet）。適合の理由: " reason)
+                                                                   :note-source (or (:source opts) "hermes-agent")}))))))))
+              (reset! result-atom result))))))
     (print-result opts @result-atom)))
 
 (defn cmd-update [opts id]
