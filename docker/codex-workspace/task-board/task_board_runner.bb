@@ -1723,8 +1723,10 @@
         ;; assignee so failed and blocked runs remain attributable in history.
         ;; `:shutdown` is written by the terminating runner itself; keep it when
         ;; the next owner re-marks the same run as interrupted.
+        ;; `:agent-plugins` (BOXP-851 spec rule 7) marks a plugin-trial run and must
+        ;; survive the later blocked/held rewrite.
         previous-agent (try
-                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source
+                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source :agent-plugins
                                                               :hold-released-at :hold-released-lanes])
                          (catch Exception _ {}))
         summary (merge previous-agent
