@@ -15,8 +15,8 @@ Hermes は同じ event id を新しい処理にせず、再起動で切れた受
 | 規則 | 内容 | 場所 |
 |---|---|---|
 | A | 送り直しで本文を変えない（`attempt`・`redelivery` を本文と文面から外し、回数は header `x-delivery-attempt`。`notify_mode` は配送の最初の送信で固定） | arch `task_board_events.bb`、lolice `configmap.yaml` |
-| B | handled も受領記録も無いまま timeout した id は、取り置き印（`delivery-claims`、owner `redelivery`）→ 猶予 → 派生 id `<元 id>-rd<N>` で再配送。猶予中の記録が優先。朝のまとめも同じ | arch、lolice gate（取り置き印の id は家にも写さない） |
-| C | 送信・再配送を使い切って送信の記録が無い通知は、全 id に取り置き印を出してから、Hermes を通さず家の受信箱へ `<元 id>.lost` を 1 件と ERROR log `notify-lost`。この版で `failed/`・`unhandled/` に入ったもの（`:lost-check`）だけが対象 | arch |
+| B | handled も受領記録も無いまま timeout した id は、取り置き印（`delivery-claims`、owner `redelivery`）→ 猶予 → 派生 id `<元 id>-rd<N>` で再配送。猶予中の記録が優先。朝のまとめも同じ。quiet-held で再発行したまとめは新しい元 id として数え直し、既に他の連鎖が使った派生 id には重ねない | arch、lolice gate（取り置き印の id は家にも写さない） |
+| C | 送信・再配送を使い切って送信の記録が無い通知は、全 id に取り置き印を出し、猶予（300 秒）後に記録を見直してから、Hermes を通さず家の受信箱へ `<元 id>.lost` を 1 件と ERROR log `notify-lost`。この版で `failed/`・`unhandled/` に入ったもの（`:lost-check`）だけが対象 | arch |
 
 対象外（票の Acceptance Criteria のとおり）: Hermes 本体への patch、過去の実通知の一括再送、権限拡大、既存の重複防止の緩和。
 過去に `failed/`・`unhandled/` へ入った event は `:lost-check` が無いので知らせない（一括の再通知にならない）。

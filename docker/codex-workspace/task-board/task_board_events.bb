@@ -550,14 +550,17 @@
   one: an interrupted reissue resumes on the next tick without a second digest."
   [digest]
   (let [old-id (:event-id digest)
-        id (str/replace old-id #"[a-f0-9]+$" (subs (sha256-hex old-id) 0 12))]
+        ;; BOXP-844 B9: a reissued redelivery is a new root (keeps the gate pattern of the root).
+        id (str/replace (or (:redelivery-of digest) old-id) #"[a-f0-9]+$" (subs (sha256-hex old-id) 0 12))]
     (when-not (some #(fs/exists? (fs/path % (str id ".edn")))
                     [(pending-dir) (done-dir) (failed-dir) (unhandled-dir)])
       (write-event! (pending-dir)
                     (-> digest
-                        (dissoc ::path :delivery-started-at :accepted-at :processed-at :last-http-status :hermes-status)
+                        (dissoc ::path :delivery-started-at :accepted-at :processed-at :last-http-status :hermes-status
+                                :redelivery-of :redelivery-claimed-at :notify-mode)
                         (assoc :event-id id :status :pending :attempts 0 :redeliveries 0
-                               :created-at (now-str) :reissue-of old-id))))
+                               :created-at (now-str) :reissue-of old-id
+                               :prior-ids (vec (distinct (conj (vec (:prior-ids digest)) old-id)))))))
     (doseq [path (event-files (pending-dir))
             :let [item (read-event path)]
             :when (and item (= :notify-pending (:status item))
@@ -574,10 +577,15 @@
   [event]
   (let [old-id (:event-id event)
         root (or (:redelivery-of event) old-id)
-        n (inc (:redeliveries event 0))
+        existing (fn [id] (some #(let [path (fs/path % (str id ".edn"))] (when (fs/exists? path) (or (read-event path) {})))
+                                [(pending-dir) (done-dir) (failed-dir) (unhandled-dir)]))
+        ;; A derived id held by another chain is never reused: superseding into it would lose
+        ;; this notification. Ours (it lists old-id) is a crash resume.
+        [n found] (loop [n (inc (:redeliveries event 0))]
+                    (let [e (existing (str root "-rd" n))]
+                      (if (and e (not (some #{old-id} (:prior-ids e)))) (recur (inc n)) [n e])))
         id (str root "-rd" n)]
-    (when-not (some #(fs/exists? (fs/path % (str id ".edn")))
-                    [(pending-dir) (done-dir) (failed-dir) (unhandled-dir)])
+    (when-not found
       (write-event! (pending-dir)
                     (-> event
                         (dissoc ::path :delivery-started-at :accepted-at :processed-at :last-http-status :hermes-status
@@ -1138,39 +1146,43 @@
                    event (if (:lost-reported-at event)
                            event
                            (do (doseq [id ids] (publish-claim! id "lost"))
-                               (save! (assoc event :lost-reported-at (now-str)))))
-                   home-id (str root ".lost")
-                   first? (not (:lost-logged event))
-                   event (if first? (save! (assoc event :lost-logged true)) event)
-                   n (if first? 1 0)]
-               (if (str/blank? (home-url))
-                 (do (log! (str "ERROR notify-lost " root " ticket=" (:ticket-id event) " ids=" (str/join "," ids)
-                                " reason=" reason " undelivered: home inbox unavailable"))
-                     (save! (assoc event :lost-home "unavailable"))
-                     (inc acc))
-                 (let [state (read-home-state home-id)]
-                   (when first?
-                     (log! (str "ERROR notify-lost " root " ticket=" (:ticket-id event) " ids=" (str/join "," ids) " reason=" reason)))
-                   (cond
-                     (= :sent (:status state)) (do (save! (assoc event :lost-home "sent")) (+ acc n))
-                     (= :failed (:status state))
-                     (do (log! (str "ERROR notify-lost " root " undelivered: home inbox gave up"))
-                         (save! (assoc event :lost-home "failed")) (+ acc n))
-                     (home-waiting? state) (+ acc n)
-                     :else
-                     (let [tid (:ticket-id event)
-                           payload (cond-> {:eventId home-id :source "task-board-report" :eventType "task-board.notify-lost"
-                                            :title (clip (if (digest? event) "Task Board 朝のまとめ" (str tid ": " (or (ticket-title tid) tid))) 200)
-                                            :body (lost-text event reason) :createdAt (now-str)}
-                                     (and tid (re-matches #"[A-Z]+-\d+" tid)) (assoc :ticketId tid)
-                                     (:run-id event) (assoc :runId (clip (:run-id event) 120)))
-                           _ (send-home-copy! {:home-sent 0} nil home-id state {:source "task-board-lost" :payload payload})
-                           after (read-home-state home-id)]
-                       (cond (= :sent (:status after)) (save! (assoc event :lost-home "sent"))
-                             (= :failed (:status after))
-                             (do (log! (str "ERROR notify-lost " root " undelivered: home inbox gave up"))
-                                 (save! (assoc event :lost-home "failed"))))
-                       (+ acc n)))))))))))
+                               (save! (assoc event :lost-reported-at (now-str)))))]
+               ;; C12: a reply sent before the claim reached the gate shows up as a receipt
+               ;; during the grace; the top branch then skips the report on a later tick.
+               (if (< (seconds-since (:lost-reported-at event)) (digest-claim-grace-seconds))
+                 acc
+               (let [home-id (str root ".lost")
+                     first? (not (:lost-logged event))
+                     event (if first? (save! (assoc event :lost-logged true)) event)
+                     n (if first? 1 0)]
+                 (if (str/blank? (home-url))
+                   (do (log! (str "ERROR notify-lost " root " ticket=" (:ticket-id event) " ids=" (str/join "," ids)
+                                  " reason=" reason " undelivered: home inbox unavailable"))
+                       (save! (assoc event :lost-home "unavailable"))
+                       (inc acc))
+                   (let [state (read-home-state home-id)]
+                     (when first?
+                       (log! (str "ERROR notify-lost " root " ticket=" (:ticket-id event) " ids=" (str/join "," ids) " reason=" reason)))
+                     (cond
+                       (= :sent (:status state)) (do (save! (assoc event :lost-home "sent")) (+ acc n))
+                       (= :failed (:status state))
+                       (do (log! (str "ERROR notify-lost " root " undelivered: home inbox gave up"))
+                           (save! (assoc event :lost-home "failed")) (+ acc n))
+                       (home-waiting? state) (+ acc n)
+                       :else
+                       (let [tid (:ticket-id event)
+                             payload (cond-> {:eventId home-id :source "task-board-report" :eventType "task-board.notify-lost"
+                                              :title (clip (if (digest? event) "Task Board 朝のまとめ" (str tid ": " (or (ticket-title tid) tid))) 200)
+                                              :body (lost-text event reason) :createdAt (now-str)}
+                                       (and tid (re-matches #"[A-Z]+-\d+" tid)) (assoc :ticketId tid)
+                                       (:run-id event) (assoc :runId (clip (:run-id event) 120)))
+                             _ (send-home-copy! {:home-sent 0} nil home-id state {:source "task-board-lost" :payload payload})
+                             after (read-home-state home-id)]
+                         (cond (= :sent (:status after)) (save! (assoc event :lost-home "sent"))
+                               (= :failed (:status after))
+                               (do (log! (str "ERROR notify-lost " root " undelivered: home inbox gave up"))
+                                   (save! (assoc event :lost-home "failed"))))
+                         (+ acc n)))))))))))))
    0
    (concat (event-files (failed-dir)) (event-files (unhandled-dir)))))
 

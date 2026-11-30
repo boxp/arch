@@ -776,6 +776,65 @@ test_lost_report_skips_delivered_and_old_events() {
   assert_file_not_contains "${CASE_STATE}/outbox/failed/old.edn" ':lost-'
 }
 
+test_lost_report_waits_for_the_claim_grace() {
+  # BOXP-844 rule C12: every id is claimed first, then the grace passes before the report.
+  # A send that crossed the claim (receipt during the grace) is not reported as lost.
+  new_case
+  local at="2026-11-04T18:00:00Z" claims="${CASE_VAULT}/Projects/task-board-events/delivery-claims"
+  local down=(CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down")
+  mkdir -p "${CASE_STATE}/outbox/failed"
+  for id in cross still; do
+    printf '{:event-id "%s" :ticket-id "BOXP-901" :event-type "task-board.run-finished" :to-status "blocked" :created-at "%s" :status :failed :attempts 40 :redeliveries 0 :lost-check true}' "${id}" "${at}" >"${CASE_STATE}/outbox/failed/${id}.edn"
+  done
+  day_tick "${down[@]}" CODEX_TASK_BOARD_EVENT_DIGEST_CLAIM_GRACE_SECONDS=300
+  assert_file_contains "${claims}/cross.md" '"owner":"lost"'
+  assert_file_contains "${claims}/still.md" '"owner":"lost"'
+  assert_file_not_contains "${CASE_TMP}/tick.out" "notify-lost"
+  assert_file_not_contains "${CASE_STATE}/outbox/failed/cross.edn" ':lost-home'
+  # Inside the grace: still no report.
+  day_tick "${down[@]}" CODEX_TASK_BOARD_EVENT_DIGEST_CLAIM_GRACE_SECONDS=300
+  assert_file_not_contains "${CASE_TMP}/tick.out" "notify-lost"
+  # The original reply was sent before the claim reached the gate.
+  write_receipt "${CASE_VAULT}" cross sent "${at}"
+  day_tick "${down[@]}"
+  assert_file_not_contains "${CASE_TMP}/tick.out" "notify-lost cross"
+  assert_file_contains "${CASE_STATE}/outbox/failed/cross.edn" ':lost-skipped "receipt"'
+  assert_file_not_contains "${CASE_STATE}/outbox/failed/cross.edn" ':lost-home'
+  # Without any record after the grace, the loss is reported.
+  assert_file_contains "${CASE_TMP}/tick.out" "notify-lost still .*undelivered"
+}
+
+test_reissued_redelivery_digest_gets_a_fresh_derived_id() {
+  # BOXP-844 rule B9: a redelivered digest reissued after quiet-held is a new root, so its
+  # own redelivery is not swallowed by the already superseded `<root>-rd1`.
+  new_case
+  local root="BOXP-901-digest-20261104T180000Z-abc123" rd new_digest new_id
+  local at="2026-11-04T18:00:00Z"
+  rd="${root}-rd1"
+  seed_event "${CASE_STATE}" item BOXP-901 :notify-pending "${at}" ":digest-id \"${rd}\""
+  mkdir -p "${CASE_STATE}/outbox/done"
+  printf '{:event-id "%s" :ticket-id "BOXP-901" :event-type "task-board.morning-digest" :created-at "%s" :status :superseded :superseded-by "%s" :attempts 1 :redeliveries 0 :digest-items [{:ticket-id "BOXP-901" :event-id "item" :superseded []}]}' \
+    "${root}" "${at}" "${rd}" >"${CASE_STATE}/outbox/done/${root}.edn"
+  printf '{:event-id "%s" :redelivery-of "%s" :prior-ids ["%s"] :ticket-id "BOXP-901" :event-type "task-board.morning-digest" :created-at "%s" :status :accepted :accepted-at "2026-11-04T16:59:00Z" :delivery-started-at "2026-11-04T16:59:00Z" :attempts 1 :redeliveries 1 :digest-items [{:ticket-id "BOXP-901" :event-id "item" :superseded []}]}' \
+    "${rd}" "${root}" "${root}" "${at}" >"${CASE_STATE}/outbox/pending/${rd}.edn"
+  write_receipt "${CASE_VAULT}" "${rd}" quiet-held "2026-11-04T17:01:00+00:00"
+  night_tick CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000
+  [[ "$(digest_count)" -eq 1 ]] || fail "the held redelivery must continue as one digest"
+  new_digest="$(find "${CASE_STATE}/outbox/pending" -name '*-digest-*.edn')"
+  new_id="$(basename "${new_digest}" .edn)"
+  assert_file_not_contains "${new_digest}" ':redelivery-of'
+  [[ "${new_id}" =~ ^BOXP-901-digest-[0-9]{8}T[0-9]{6}Z-[a-f0-9]+$ && "${new_id}" != "${root}" ]] || fail "reissue id must be new and match the gate pattern: ${new_id}"
+  # The reissue is accepted and then lost by a Hermes restart.
+  bb -e '(let [[p at] *command-line-args* e (clojure.edn/read-string (slurp p))] (spit p (pr-str (assoc e :status :accepted :accepted-at at :delivery-started-at at :attempts 1))))' \
+    "${new_digest}" "${at}"
+  day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down" CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000
+  day_tick CODEX_TASK_BOARD_EVENT_WEBHOOK_URL="http://127.0.0.1:1/down" CODEX_TASK_BOARD_EVENT_DONE_RETENTION_DAYS=100000
+  [[ -f "${CASE_STATE}/outbox/pending/${new_id}-rd1.edn" ]] || fail "the reissued digest must be redelivered under its own derived id"
+  [[ "$(digest_count)" -eq 1 ]] || fail "exactly one digest must stay pending"
+  assert_file_contains "${CASE_STATE}/outbox/pending/item.edn" ":digest-id \"${new_id}-rd1\""
+  assert_file_contains "${CASE_STATE}/outbox/done/${new_id}.edn" ":superseded-by \"${new_id}-rd1\""
+}
+
 test_non_trigger_statuses_are_ignored() {
   new_case
   record "${CASE_VAULT}" "${CASE_STATE}" BOXP-901 r1 ready in-progress "" >"${CASE_TMP}/rec1.out"
@@ -1426,6 +1485,8 @@ test_resend_keeps_the_same_body
 test_redelivery_claim_yields_to_late_evidence
 test_digest_redelivery_moves_its_items
 test_lost_report_skips_delivered_and_old_events
+test_lost_report_waits_for_the_claim_grace
+test_reissued_redelivery_digest_gets_a_fresh_derived_id
 test_non_trigger_statuses_are_ignored
 test_missing_secret_never_sends
 test_review_lane_migration_is_silent
