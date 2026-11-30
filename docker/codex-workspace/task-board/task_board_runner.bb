@@ -3930,7 +3930,7 @@
   (let [s (str s)] (if (> (count s) n) (str (subs s 0 n) " …(truncated)") s)))
 
 (def review-context-key-shaped-re
-  #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|\bxox[abposr]-[A-Za-z0-9-]{10,}")
+  #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|\bxox[abposr]-[A-Za-z0-9-]{10,}")
 
 (defn redact-secret-lines
   "Multi-line redaction for the review context: PEM private key blocks (even
@@ -3938,7 +3938,7 @@
   the per-line Notes redaction."
   [text]
   (->> (-> (str text)
-           (str/replace #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)" "[REDACTED PRIVATE KEY]")
+           (str/replace #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)" "[REDACTED PRIVATE KEY]")
            (str/replace review-context-key-shaped-re "[REDACTED]")
            str/split-lines)
        (map redact-secret-text)

@@ -115,8 +115,9 @@
       (spit (str (fs/path vault "Projects/flow/keys.md"))
             "# keys\n-----BEGIN OPENSSH PRIVATE KEY-----\nPEMBODYSYNTH\n-----END OPENSSH PRIVATE KEY-----\n")
       (spit (str (fs/path vault "Projects/flow/aws.md")) "id AKIAABCDEFGHIJKLMNOP here\n")
+      (spit (str (fs/path vault "Projects/flow/pgp.md")) "-----BEGIN PGP PRIVATE KEY BLOCK-----\nPGPBODYSYNTH\n-----END PGP PRIVATE KEY BLOCK-----\n")
       (spit (str (fs/path vault "Tickets" "BOXP-1.md"))
-            (str "---\nid: BOXP-1\n---\n\n# BOXP-1: t\n\n## Context\n\n[[Projects/link2]] [[Projects/flow/keys]] [[Projects/flow/aws]]\n"
+            (str "---\nid: BOXP-1\n---\n\n# BOXP-1: t\n\n## Context\n\n[[Projects/link2]] [[Projects/flow/keys]] [[Projects/flow/aws]] [[Projects/flow/pgp]]\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nTICKETPGPSYNTH\n-----END PGP PRIVATE KEY BLOCK-----\n"
                  "inline key AKIAQRSTUVWXYZABCDEF and\n-----BEGIN RSA PRIVATE KEY-----\nTICKETPEMSYNTH\n-----END RSA PRIVATE KEY-----\n"))
       (let [ctx (build-review-context! (str run) "BOXP-1" arch-pr [arch-pr])
             u (into {} (map (juxt :ref :reason) (:unavailable ctx)))
@@ -124,8 +125,9 @@
         (is (= "outside-allowed" (get u "Projects/link2")))
         (is (= "sensitive-content" (get u "Projects/flow/keys")))
         (is (= "sensitive-content" (get u "Projects/flow/aws")))
+        (is (= "sensitive-content" (get u "Projects/flow/pgp")))
         (is (empty? (:refs ctx)))
-        (doseq [bad ["SIBLING-MUST-NOT-COPY" "PEMBODYSYNTH" "AKIAABCDEFGHIJKLMNOP" "AKIAQRSTUVWXYZABCDEF" "TICKETPEMSYNTH"]]
+        (doseq [bad ["SIBLING-MUST-NOT-COPY" "PEMBODYSYNTH" "AKIAABCDEFGHIJKLMNOP" "AKIAQRSTUVWXYZABCDEF" "TICKETPEMSYNTH" "PGPBODYSYNTH" "TICKETPGPSYNTH"]]
           (is (not (str/includes? t bad)) bad)
           (is (not (str/includes? (review-context-prompt ctx) bad)) bad))))))
 
