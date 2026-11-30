@@ -615,7 +615,7 @@
         _ (when (and s1? (str/blank? reason)) (die "--s1-trial requires a non-blank reason"))
         bpath (board-path vault)
         result-atom (atom nil)
-        origin-note-failed? (atom false)]
+        origin-note (atom nil)]
     (with-board-lock bpath
       (fn []
         (with-s1-ledger-lock opts vault s1?
@@ -673,10 +673,13 @@
                       (fs/delete-if-exists path))
                     (throw e)))
                 ;; 仕様3章: 585 への追記は付随。台帳・票・盤は書けているので、失敗しても起票は成功として返す
-                ;; （エラー終了すると呼び出し側の再試行で票と枠が重複する）。失敗は :s1-origin-note "failed" で知らせる。
+                ;; （エラー終了すると呼び出し側の再試行で票と枠が重複する）。結果は :s1-origin-note に必ず出す:
+                ;; 追記できたときだけ "appended"、それ以外（585 が無い・読めない・壊れている・書けない）はすべて "failed"（fail-closed）。
                 (when assigned?
+                  (reset! origin-note "failed")
                   (let [opath (ticket-path vault s1-origin)]
-                    (when (fs/exists? opath)
+                    (if-not (fs/exists? opath)
+                      (binding [*out* *err*] (println "S1: origin note failed (ticket created):" s1-origin "not found"))
                       (try
                         ;; die（System/exit）も例外に変えて捕まえる（壊れた 585 で起票全体を失敗させない）。
                         (with-redefs [die (fn [message] (throw (ex-info (str message) {})))]
@@ -684,11 +687,12 @@
                             (fn []
                               (write-text! opath (apply-ticket-update (ticket-data vault s1-origin)
                                                                       {:append-note (str marker " の枠を " id " に割り当てた（起票入口 create --s1-trial、担当 claude-sonnet）。適合の理由: " reason)
-                                                                       :note-source (or (:source opts) "hermes-agent")})))))
+                                                                       :note-source (or (:source opts) "hermes-agent")}))))
+                          (reset! origin-note "appended"))
                         (catch Throwable e
                           (binding [*out* *err*] (println "S1: origin note failed (ticket created):" (.getMessage e)))
-                          (reset! origin-note-failed? true)))))))
-              (reset! result-atom (cond-> result @origin-note-failed? (assoc :s1-origin-note "failed"))))))))
+                          (reset! origin-note "failed")))))))
+              (reset! result-atom (cond-> result @origin-note (assoc :s1-origin-note @origin-note))))))))
     (print-result opts @result-atom)))
 
 (defn cmd-update [opts id]

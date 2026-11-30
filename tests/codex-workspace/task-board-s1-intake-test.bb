@@ -175,7 +175,20 @@
         {:keys [exit result]} (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由")]
     (is (zero? exit))
     (is (= "assigned" (:s1 result)))
+    ;; 仕様1章4: 585 が無いときも追記できていないので failed（成功を確認できたときだけ appended）。
+    (is (= "failed" (:s1-origin-note result)))
     (is (not (fs/exists? (fs/path v "Tickets" "BOXP-585.md"))))))
+
+(deftest origin-note-success-is-reported-as-appended
+  (let [v (new-vault)
+        {:keys [exit result]} (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由")]
+    (is (zero? exit))
+    (is (= "appended" (:s1-origin-note result)))))
+
+(deftest kept-or-dry-run-has-no-origin-note-status
+  (let [v (new-vault)]
+    (is (nil? (:s1-origin-note (:result (create! v "--lane" "Ready" "--assignee" "claude-fable" "--s1-trial" "理由")))))
+    (is (nil? (:s1-origin-note (:result (create! v "--lane" "Ready" "--assignee" "claude-opus" "--s1-trial" "理由" "--dry-run")))))))
 
 (deftest concurrent-creates-never-share-a-slot
   (dotimes [_ 3]
