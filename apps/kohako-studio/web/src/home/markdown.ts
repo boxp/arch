@@ -60,6 +60,76 @@ export function obsidianNotePath(raw: string): string | undefined {
     return undefined
   }
 }
+// BOXP-879: 同じノートを非公開 boxp/obsidian-vault の main で見るリンク。obsidianNotePath の検査を通った
+// vault 相対パスだけを区切りごとにエンコードして組み立てる（他 repo・任意 URL・vault 外は作らない）。
+export type NoteOpen = 'obsidian' | 'github'
+const GITHUB_VAULT = 'https://github.com/boxp/obsidian-vault/blob/main/'
+export function githubNoteUrl(path: string): string | undefined {
+  const note = obsidianNotePath(obsidianNoteUrl(path))
+  return note === undefined ? undefined : GITHUB_VAULT + note.split('/').map(encodePathParam).join('/')
+}
+const GITHUB_HINT =
+  '非公開リポジトリのため、GitHubにログインした端末で、同期済みのノートだけ見られます（同期前・未ログインでは見られません）'
+let noteOpen: NoteOpen = 'obsidian'
+/** 端末の既定（設定「ノートを開く先」）。以後に描くノートリンクの主リンクに使う。 */
+export function setNoteOpen(target: NoteOpen): void {
+  noteOpen = target === 'github' ? 'github' : 'obsidian'
+}
+type Anchor = Pick<HTMLAnchorElement, 'href' | 'title' | 'referrerPolicy' | 'target' | 'rel'>
+function aim(a: Anchor, kind: NoteOpen, path: string, url: string) {
+  a.href = url
+  a.referrerPolicy = 'no-referrer'
+  if (kind === 'github') {
+    // 押したときだけ新しいタブで GitHub を開く（先読み・存在確認はしない）。
+    a.title = `GitHubで見る: ${path}（${GITHUB_HINT}）`
+    a.target = '_blank'
+    a.rel = 'noopener noreferrer'
+  } else a.title = `Obsidianで開く: ${path}`
+}
+const NOTE_BADGE: Record<NoteOpen, string> = { obsidian: 'Obsidianで開く', github: 'GitHubで見る' }
+function fillNoteLink(doc: Document, wrap: HTMLElement, path: string, text: string, target: NoteOpen) {
+  const urls: Record<NoteOpen, string | undefined> = { obsidian: obsidianNoteUrl(path), github: githubNoteUrl(path) },
+    other: NoteOpen = target === 'github' ? 'obsidian' : 'github',
+    main = doc.createElement('a'),
+    label = doc.createElement('span'),
+    badge = doc.createElement('span'),
+    alt = doc.createElement('a')
+  // Obsidian は新規タブにすると端末によって空タブが残るため、同じタブのままアプリへ渡す（ページ遷移はしない）。
+  main.className = 'obsidian-note'
+  aim(main, target, path, must(urls[target]))
+  label.textContent = text
+  badge.className = 'obsidian-note-badge'
+  badge.textContent = NOTE_BADGE[target]
+  main.append(label, badge)
+  alt.className = 'note-alt'
+  aim(alt, other, path, must(urls[other]))
+  alt.textContent = NOTE_BADGE[other]
+  wrap.replaceChildren(main, alt)
+}
+/** 検査済みの vault 相対パスから「主リンク＋もう一方の副リンク」を作る。検査を通らなければ作らない。 */
+export function noteLinkElement(
+  doc: Document,
+  path: string,
+  text: string,
+  target: NoteOpen = noteOpen,
+): HTMLElement | undefined {
+  const note = obsidianNotePath(obsidianNoteUrl(path))
+  if (note === undefined) return undefined
+  const wrap = doc.createElement('span')
+  wrap.className = 'note-link'
+  fillNoteLink(doc, wrap, note, text, target)
+  return wrap
+}
+/** 表示済みのノートリンクを新しい既定で描き直す（Obsidian 側の href から検査済みパスを取り直す）。 */
+export function refreshNoteLinks(root: ParentNode, target: NoteOpen, doc: Document = document): void {
+  for (const wrap of Array.from(root.querySelectorAll<HTMLElement>('.note-link'))) {
+    const anchors = Array.from(wrap.children) as HTMLAnchorElement[],
+      obsidian = anchors.find((a) => (a.getAttribute('href') ?? '').startsWith('obsidian:')),
+      path = obsidian ? obsidianNotePath(obsidian.getAttribute('href') ?? '') : undefined,
+      text = anchors[0]?.children[0]?.textContent ?? ''
+    if (path !== undefined) fillNoteLink(doc, wrap, path, text, target)
+  }
+}
 export function vaultImageUrl(raw: string): string | undefined {
   if (!raw.startsWith('kohako-vault:')) return undefined
   try {
@@ -272,20 +342,10 @@ export function renderMarkdown(src: string, doc: Document = document): DocumentF
         parent.append(wrap)
         continue
       }
-      if (n.type === 'note' && n.url) {
-        // 新規タブにすると端末によって空タブが残るため、同じタブのままアプリへ渡す（ページ遷移はしない）。
-        const a = doc.createElement('a'),
-          label = doc.createElement('span'),
-          badge = doc.createElement('span')
-        a.className = 'obsidian-note'
-        a.href = n.url
-        a.title = `Obsidianで開く: ${n.path}`
-        a.referrerPolicy = 'no-referrer'
-        label.textContent = n.text
-        badge.className = 'obsidian-note-badge'
-        badge.textContent = 'Obsidianで開く'
-        a.append(label, badge)
-        parent.append(a)
+      // BOXP-879: 端末の既定（Obsidian / GitHub）を主リンクに、もう一方を横の副リンクにする。
+      const note = n.type === 'note' && n.url && n.path ? noteLinkElement(doc, n.path, n.text) : undefined
+      if (note) {
+        parent.append(note)
         continue
       }
       const tag =

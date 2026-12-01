@@ -39,7 +39,7 @@ import {
 } from './readfollow'
 import { chatEntries } from './chatlog'
 import { TouchBubble } from './touch-bubble'
-import { renderMarkdown, plainText } from './markdown'
+import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './markdown'
 import { initInbox, noticeChoiceValues, noticeChoices, type Item as InboxItem } from './inbox'
 import { type Choice, choiceButtonText, choiceMessage, extractChoices } from './choices'
 // BOXP-500: コハコの家（kohako-home）。Studio と同じ BFF・認証・Web 専用会話を使う全画面 UI。
@@ -224,12 +224,24 @@ const voiceSelect = el<HTMLSelectElement>('pref-voice'),
   volumeInput = el<HTMLInputElement>('pref-volume'),
   volumeValue = el('pref-volume-value')
 const subtleBox = el<HTMLInputElement>('pref-subtle')
+// BOXP-879: ノートリンクの主リンク（Obsidian / GitHub）。この端末だけの既定で、変えたら表示済みのリンクも描き直す。
+const noteOpenSelect = el<HTMLSelectElement>('pref-note-open')
+let shownNoteOpen = prefs.noteOpen
+setNoteOpen(prefs.noteOpen)
+function applyNoteOpen() {
+  noteOpenSelect.value = prefs.noteOpen
+  if (shownNoteOpen === prefs.noteOpen) return
+  shownNoteOpen = prefs.noteOpen
+  setNoteOpen(prefs.noteOpen)
+  refreshNoteLinks(document, prefs.noteOpen)
+}
 function applyPrefs() {
   for (const [key, box] of prefBoxes) box.checked = prefs[key] as boolean
   voiceSelect.value = prefs.voice
   volumeInput.value = String(prefs.volume)
   volumeValue.textContent = `${prefs.volume}%`
   subtleBox.checked = prefs.intensity === 'subtle'
+  applyNoteOpen()
   body.classList.toggle('reduce', reduced())
   body.classList.toggle('bg-still', !prefs.bgMotion || reduced())
   local.set(PREFS_KEY, JSON.stringify(prefs))
@@ -261,6 +273,10 @@ volumeInput.addEventListener('change', () => {
 })
 subtleBox.addEventListener('change', () => {
   prefs = { ...prefs, intensity: subtleBox.checked ? 'subtle' : 'normal' }
+  applyPrefs()
+})
+noteOpenSelect.addEventListener('change', () => {
+  prefs = { ...prefs, noteOpen: noteOpenSelect.value === 'github' ? 'github' : 'obsidian' }
   applyPrefs()
 })
 systemReduce.addEventListener?.('change', applyPrefs)
@@ -329,7 +345,11 @@ function syncLocationPref(): boolean {
   return stored
 }
 addEventListener('storage', (e) => {
-  if (e.key === PREFS_KEY || e.key === null) syncLocationPref()
+  if (e.key !== PREFS_KEY && e.key !== null) return
+  syncLocationPref()
+  // 別タブで変えたノートを開く先もこのタブに反映する（保存値が無い・壊れていれば Obsidian）。
+  prefs = { ...prefs, noteOpen: parsePrefs(local.get(PREFS_KEY)).noteOpen }
+  applyNoteOpen()
 })
 /** 発言に添える位置。OFF なら取得せず 'off'。直近 2 分以内に取れていればそれを使い、なければ取り直す。 */
 async function locationForSend(): Promise<LocationPayload> {

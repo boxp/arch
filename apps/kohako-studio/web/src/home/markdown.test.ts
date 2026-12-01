@@ -119,6 +119,9 @@ const fakeDocument = () => {
     tag,
     children: [],
     listeners: {},
+    replaceChildren(...children: Node[]) {
+      this.children = children
+    },
     append(...children: Node[]) {
       this.children.push(...children)
     },
@@ -210,7 +213,7 @@ describe('renderMarkdown の DOM 出力', () => {
   })
 
   it('Obsidian ノートは同じタブで開くリンクにし、パスを title に示す', () => {
-    const a = render('Tickets/BOXP-1.md').children[0].children[0]
+    const a = render('Tickets/BOXP-1.md').children[0].children[0].children[0]
     expect(a).toMatchObject({
       tag: 'a',
       className: 'obsidian-note',

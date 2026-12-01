@@ -77,6 +77,7 @@ it('renders wiki links as Obsidian note anchors without a new tab', () => {
     title: string
     textContent: string
     append: (...c: El[]) => void
+    replaceChildren: (...c: El[]) => void
   }
   const make = (tag: string): El => ({
     tag,
@@ -85,13 +86,16 @@ it('renders wiki links as Obsidian note anchors without a new tab', () => {
     href: '',
     title: '',
     textContent: '',
+    replaceChildren(...c: El[]) {
+      this.children = c
+    },
     append(...c) {
       this.children.push(...c)
     },
   })
   const doc = { createDocumentFragment: () => make('fragment'), createElement: make } as unknown as Document
   const p = (renderMarkdown(`BOXP-768 の報告\n\n${delivered}`, doc) as unknown as El).children[1]
-  const [a, , b] = p.children
+  const [a, , b] = p.children.map((w) => w.children[0])
   expect(a).toMatchObject({ tag: 'a', className: 'obsidian-note', href: obsidianNoteUrl(owner) })
   expect(a).not.toHaveProperty('target')
   expect(a.children.map((c) => c.textContent)).toEqual(['ご主人さま向けの概要', 'Obsidianで開く'])
