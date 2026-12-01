@@ -6799,7 +6799,10 @@
       ;; An interrupted `wait-cancel` (review P1): the cancellation was written
       ;; ahead on the record, so it is finished with the requested destination
       ;; before anything else (never fired, never handed to the orphan check).
-      (and pending? (:cancel r)) (finish-cancel! ticket r)
+      ;; This holds for a :firing record too (review P1, 5th): `wait-cancel`
+      ;; accepts an interrupted hand-back, so the cancel written over it wins
+      ;; and the hand-back is not resumed.
+      (:cancel r) (finish-cancel! ticket r)
 
       changed
       (do (put! (assoc r :state :superseded :reason changed))
@@ -11149,6 +11152,34 @@
                         (not (str/includes? (notes-of "BOXP-1") "条件成立"))
                         (not (str/includes? (notes-of "BOXP-1") "waiting-without-record"))
                         (empty? @events)))))
+        ;; review P1 (5th): a cancel of a record whose hand-back was interrupted (:firing)
+        ;; and that is itself interrupted is finished as a cancel by the next sweep, never
+        ;; as the hand-back (the record is not :pending there).
+        (doseq [[label fire-stop cancel-stop expect-lane]
+                [["firing before the card, after the cancel write-ahead" :write-ahead :cancel-write-ahead "blocked"]
+                 ["firing before the card, after the cancel card" :write-ahead :cancel-card "blocked"]
+                 ["firing after the card, after the cancel write-ahead" :lane :cancel-write-ahead "ready"]]]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+          (reset! clk (.plusSeconds t0 (* 2 3600)))
+          (with-redefs [wait-fire-checkpoint! #(when (= fire-stop %) (throw (ex-info "crash" {})))]
+            (sweep-waits!))
+          (let [fired-rev (:fired-rev (rec-of "BOXP-1"))]
+            (with-redefs [wait-fire-checkpoint! #(when (= cancel-stop %) (throw (ex-info "crash" {})))]
+              (try (wait-cancel! "BOXP-1" "t" "blocked") (catch clojure.lang.ExceptionInfo _ nil)))
+            (sweep-waits!) (sweep-waits!)
+            (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+              (check (str "wait-cancel of a firing record resumed (" label "): record cancelled, not fired")
+                     (and (= :cancelled (:state r)) (= "cancelled" (:wait_state fm))
+                          (not (str/includes? (notes-of "BOXP-1") "条件成立"))
+                          (= 1 (count (re-seq #"を t が取消" (notes-of "BOXP-1"))))
+                          (empty? @events)))
+              (check (str "wait-cancel of a firing record resumed (" label "): card and ticket " expect-lane)
+                     (and (= expect-lane (:status c) (:status fm)) (= (card-rev c) (:board_rev fm))
+                          (if (= "blocked" expect-lane)
+                            (and (= "boxp" (attr-value (:line c) "assignee") (:assignee fm))
+                                 (= (get-in r [:cancel :rev]) (card-rev c)))
+                            (= fired-rev (card-rev c))))))))
         (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
         (wait-reserve! "BOXP-1" {:until (hrs 2) :assignee "claude-opus" :by "t"})
         (wait-cancel! "BOXP-1" "t" "ready")
