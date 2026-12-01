@@ -15,6 +15,11 @@ import {
   id = local.project_id
 }
 
+# GCP-0010: auto_create_network は作成時だけ効く属性。既存プロジェクトの import で変える対象ではなく、
+#   ネットワーク設定の変更は CD-01（import と API 有効化のみ）の範囲外。VM 等のネットワーク資源は作らない。
+# GCP-0079: 監査ログ設定（google_project_iam_audit_config）の追加は IAM 変更で CD-01 の範囲外。
+#trivy:ignore:GCP-0010
+#trivy:ignore:GCP-0079
 resource "google_project" "longhorn_drive" {
   project_id = local.project_id
   name       = "boxp-longhorn-drive"
