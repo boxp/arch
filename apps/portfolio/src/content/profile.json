@@ -1,8 +1,8 @@
 {
   "name": "Keitaro Takeuchi",
   "handle": "BOXP",
-  "tagline": "Clojure と Kubernetes が好きなソフトウェアエンジニア。自宅 k8s クラスタとその上で動くサービスを趣味で運用しています。",
-  "taglineEn": "Software engineer who writes Clojure and runs a homelab Kubernetes cluster.",
+  "tagline": "Web フロントエンド開発から SRE まで手がけるソフトウェアエンジニア。Clojure と Kubernetes を軸に、自宅クラスタや IaC、開発支援ツールの設計・運用にも取り組んでいます。",
+  "taglineEn": "Software engineer experienced in Web frontend and SRE, building with Clojure, Kubernetes, and IaC—including a homelab cluster.",
   "location": "Tokyo, Japan",
   "links": {
     "github": "https://github.com/boxp",
