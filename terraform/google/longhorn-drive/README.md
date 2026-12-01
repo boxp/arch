@@ -20,7 +20,13 @@ apply 用 SA の権限は Longhorn 試験の範囲（`roles/viewer` と `roles/s
 
 `bootstrap.sh` の出力（プロジェクト番号 19284973664・Provider `github-actions/boxp-arch`・SA `tfaction-plan` / `tfaction-apply`）を受け、
 `tfaction-root.yaml` に `terraform/google/**` の target group を足し、この作業ディレクトリに `tfaction.yaml` を置いた。
-CI の plan で import と API 有効化だけ（削除・再作成・name の差分なし、billing_account は ignore_changes で差分に出ない）を確かめるまで merge しない。
+CI の plan で import と API 有効化だけ（削除・再作成・name の差分なし、billing_account は ignore_changes で差分に出ない）を確かめてから merge した（#15963）。
+
+## 反映結果（2026-12-01）
+
+- plan（#15963、run 46692777362）: `1 to import, 7 to add, 0 to change, 0 to destroy`。請求先・name は既存のまま。
+- apply（main push、run 46693861916）: `Apply complete! Resources: 1 imported, 7 added, 0 changed, 0 destroyed.`
+- import 完了後に `import` ブロックを外し、再 plan で差分なしを確かめる。
 
 ## コード化しないもの（公式に API / Terraform で作れない）
 
