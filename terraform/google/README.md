@@ -45,8 +45,3 @@ bash arch/terraform/google/bootstrap.sh boxp-longhorn-drive
 bash arch/terraform/google/grant-project.sh <PROJECT_ID> roles/editor
 ```
 
-## AWS との対応（現状）
-
-AWS はアカウント `839695154978` 1 つに tfaction 用ロール（apply=`AdministratorAccess`、plan/tfmigrate=`ReadOnlyAccess`、`terraform/aws/tfaction`）があり、
-`terraform/aws|cloudflare|github|tailscale/**` が同じロールを使う。本人管理下の AWS がこのアカウントだけならすでに全対象を書き込める。
-別の AWS アカウントを足すときは、そのアカウントに同じ形の OIDC ロールを作り target group を分ける必要がある（今回はしない）。

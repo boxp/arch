@@ -20,7 +20,6 @@ BOXP-891（Longhorn の Google Drive バックアップ試験）の Google Cloud
 
 - `terraform/google/bootstrap.sh` を共通基盤（WIF Pool/Provider と SA 2 つ、基盤プロジェクト既定 `boxp-longhorn-drive`）に移し、各プロジェクトへの権限は `terraform/google/grant-project.sh` でプロジェクトごとに付ける。target group は `terraform/google/**` 1 つで全プロジェクトを扱う。
 - 組織なしの個人アカウントではプロジェクトより上に継承点がなく、SA は組織外でプロジェクトを作れない（公式）。そのため将来のプロジェクトは本人が作成し、1 回 `grant-project.sh` を実行する。
-- AWS はアカウント 839695154978 の tfaction ロール（apply=AdministratorAccess）で全 target group を扱っており、本人管理下がこのアカウントだけなら前提に合う。別アカウント追加時はロール追加が必要（今回はしない）。
 - Longhorn の import 対象は `boxp-longhorn-drive` だけのまま。
 
 ## 境界
