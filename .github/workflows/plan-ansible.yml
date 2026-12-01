@@ -29,7 +29,7 @@ jobs:
     with:
       # BOXP-855: 同時に Plan する CP の上限 (1 = 従来の直列)。安全条件を満たさない時・異常時は
       # supervisor が直列に戻す。段階導入は 2 -> 3。戻す時はここを '1' にする。
-      max_parallel: '2'
+      max_parallel: '3'
     secrets:
       ANSIBLE_SSH_PRIVATE_KEY: ${{ secrets.ANSIBLE_SSH_PRIVATE_KEY }}
 
