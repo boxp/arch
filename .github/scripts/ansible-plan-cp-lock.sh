@@ -21,5 +21,6 @@ fi
 
 # shellcheck disable=SC2016 # remote 側で展開する
 remote="exec flock -w $wait_seconds $CP_PLAN_REMOTE_LOCK bash -c 'echo ACQUIRED; while IFS= read -r -t 120 _; do :; done'"
-(while sleep 30; do echo hb; done) |
+# SIGPIPE が無視される環境 (GitHub Actions など) でも、相手が終われば書き込み失敗で止まるようにする
+(while sleep 30 && echo hb; do :; done) |
   ssh -o ConnectTimeout=60 -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$ip" "$remote"

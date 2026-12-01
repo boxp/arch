@@ -5,6 +5,8 @@
 # 偽の Plan は 0.1 秒ずつ進む loop なので、SIGSTOP 中は進まない。sampler が /proc の状態から
 # 「実際に動いている (T でない) 偽 Plan の数」を 0.05 秒ごとに数える。
 set -uo pipefail
+# GitHub Actions の runner は子に SIGPIPE 無視を引き継ぐ。ローカルでも同じ条件で走らせる。
+trap "" PIPE
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SUPERVISOR="$SCRIPT_DIR/ansible-plan-cp-supervisor.sh"
@@ -74,7 +76,7 @@ cat >"$FAKES/lock.sh" <<'EOF'
 node="$1"; wait="$2"
 if [ -f "$SCEN/$node.unreachable" ]; then echo UNREACHABLE; exit 2; fi
 # 本物と同じく、lock 保持側は heartbeat が途切れたら外す。supervisor はプロセスグループごと kill して外す。
-(while sleep 1; do echo hb; done) |
+(while sleep 1 && echo hb; do :; done) |
   flock -w "$wait" "$LOCKDIR/$node.lock" bash -c 'echo ACQUIRED; while IFS= read -r -t 120 _; do :; done'
 EOF
 
