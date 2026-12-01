@@ -37,6 +37,82 @@ die() {
   exit 1
 }
 
+# 作成直後のプロジェクトでは、作成者の owner 権限や API 有効化が全体に届くまで数分かかり、
+# その間 IAM 系の作成が IAM_PERMISSION_DENIED になる（Google の案内では通常 2 分、最大 7 分程度）。
+# 権限拒否のときだけ、実行中のアカウントの役割を基盤プロジェクトの IAM ポリシーで確かめて切り分ける:
+# - owner / iam.workloadIdentityPoolAdmin がある → 反映待ち。間隔を空けて再試行する（権限は足さない）
+# - どちらもない → 実際の権限不足。何も足さずに止め、必要な最小の操作を表示する
+# 待つ上限は BOOTSTRAP_IAM_WAIT_SECONDS（既定 600 秒）、間隔は BOOTSTRAP_IAM_RETRY_INTERVAL（既定 30 秒）。
+IAM_WAIT_SECONDS="${BOOTSTRAP_IAM_WAIT_SECONDS:-600}"
+IAM_RETRY_INTERVAL="${BOOTSTRAP_IAM_RETRY_INTERVAL:-30}"
+
+active_account() { gcloud config get-value account 2>/dev/null || true; }
+
+# 実行中のアカウントに直接付いている基盤プロジェクトの役割（読めなければ空）
+account_roles() {
+  local acct="$1"
+  [[ -n "$acct" ]] || return 0
+  gcloud projects get-iam-policy "$HOST_PROJECT" \
+    --flatten='bindings[].members' \
+    --filter="bindings.members:${acct}" \
+    --format='value(bindings.role)' 2>/dev/null || true
+}
+
+# 権限拒否を、反映待ち（wait）・実際の不足（lack）・読めない（unknown）に分ける
+classify_denied() {
+  local roles="$1"
+  if [[ -z "$roles" ]]; then
+    printf 'unknown'
+  elif grep -qxE 'roles/owner|roles/iam\.workloadIdentityPoolAdmin' <<<"$roles"; then
+    printf 'wait'
+  else
+    printf 'lack'
+  fi
+}
+
+# IAM 系の作成・付与を、権限拒否のときだけ反映待ちとして再試行する
+run_iam() {
+  local what="$1"
+  shift
+  local waited=0 err rc acct roles kind
+  err="$(mktemp)"
+  while :; do
+    rc=0
+    "$@" 2>"$err" || rc=$?
+    if ((rc == 0)); then
+      rm -f "$err"
+      return 0
+    fi
+    if ! grep -qE 'PERMISSION_DENIED|Permission .* denied|does not have permission' "$err"; then
+      cat "$err" >&2
+      rm -f "$err"
+      die "$what に失敗しました（権限拒否ではないエラー。上の表示を確認してください）"
+    fi
+    acct="$(active_account)"
+    roles="$(account_roles "$acct")"
+    kind="$(classify_denied "$roles")"
+    if [[ "$kind" == lack ]]; then
+      cat "$err" >&2
+      rm -f "$err"
+      log "診断: 実行中のアカウント ${acct:-（不明）} に $HOST_PROJECT で直接付いている役割: $(tr '\n' ' ' <<<"$roles")"
+      die "$what: 実際の権限不足です（owner / iam.workloadIdentityPoolAdmin がありません）。$HOST_PROJECT を作ったアカウントで gcloud auth login してから同じコマンドを再実行してください。スクリプトは権限を足しません"
+    fi
+    if ((waited >= IAM_WAIT_SECONDS)); then
+      cat "$err" >&2
+      rm -f "$err"
+      log "診断: アカウント ${acct:-（不明）}、$HOST_PROJECT での直接の役割: $(tr '\n' ' ' <<<"${roles:-（読めません）}")"
+      die "$what: ${IAM_WAIT_SECONDS} 秒待っても権限拒否が続きました。数分おいて同じコマンドを再実行してください（作成済みのものは作り直しません）"
+    fi
+    if [[ "$kind" == wait ]]; then
+      log "$what: 権限拒否。${acct} は owner 等を持っているので作成直後の反映待ちとみて ${IAM_RETRY_INTERVAL} 秒後に再試行します（${waited}/${IAM_WAIT_SECONDS} 秒）"
+    else
+      log "$what: 権限拒否。IAM ポリシーをまだ読めないため反映待ちとみて ${IAM_RETRY_INTERVAL} 秒後に再試行します（${waited}/${IAM_WAIT_SECONDS} 秒）"
+    fi
+    sleep "$IAM_RETRY_INTERVAL"
+    waited=$((waited + (IAM_RETRY_INTERVAL > 0 ? IAM_RETRY_INTERVAL : 1)))
+  done
+}
+
 command -v gcloud >/dev/null || die "gcloud がありません（Google Cloud Shell で実行してください）"
 
 case "$HOST_PROJECT" in
@@ -67,7 +143,7 @@ gcloud services enable \
 if ! gcloud iam workload-identity-pools describe "$POOL_ID" \
   --project "$HOST_PROJECT" --location global >/dev/null 2>&1; then
   log "Workload Identity Pool $POOL_ID を作ります"
-  gcloud iam workload-identity-pools create "$POOL_ID" \
+  run_iam "Workload Identity Pool の作成" gcloud iam workload-identity-pools create "$POOL_ID" \
     --project "$HOST_PROJECT" --location global \
     --display-name "GitHub Actions"
 fi
@@ -78,14 +154,14 @@ attribute_condition="assertion.repository_id=='${GITHUB_REPOSITORY_ID}' && asser
 if ! gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
   --project "$HOST_PROJECT" --location global --workload-identity-pool "$POOL_ID" >/dev/null 2>&1; then
   log "OIDC Provider $PROVIDER_ID を作ります（boxp/arch だけ）"
-  gcloud iam workload-identity-pools providers create-oidc "$PROVIDER_ID" \
+  run_iam "OIDC Provider の作成" gcloud iam workload-identity-pools providers create-oidc "$PROVIDER_ID" \
     --project "$HOST_PROJECT" --location global --workload-identity-pool "$POOL_ID" \
     --display-name "boxp/arch" \
     --issuer-uri "https://token.actions.githubusercontent.com" \
     --attribute-mapping "$attribute_mapping" \
     --attribute-condition "$attribute_condition"
 else
-  gcloud iam workload-identity-pools providers update-oidc "$PROVIDER_ID" \
+  run_iam "OIDC Provider の更新" gcloud iam workload-identity-pools providers update-oidc "$PROVIDER_ID" \
     --project "$HOST_PROJECT" --location global --workload-identity-pool "$POOL_ID" \
     --attribute-mapping "$attribute_mapping" \
     --attribute-condition "$attribute_condition" >/dev/null
@@ -96,7 +172,7 @@ ensure_sa() {
   local email="${id}@${HOST_PROJECT}.iam.gserviceaccount.com"
   if ! gcloud iam service-accounts describe "$email" --project "$HOST_PROJECT" >/dev/null 2>&1; then
     log "サービスアカウント $email を作ります"
-    gcloud iam service-accounts create "$id" --project "$HOST_PROJECT" --display-name "$display"
+    run_iam "サービスアカウント $id の作成" gcloud iam service-accounts create "$id" --project "$HOST_PROJECT" --display-name "$display" >/dev/null
   fi
   printf '%s' "$email"
 }
@@ -112,9 +188,9 @@ plan_member="principalSet://iam.googleapis.com/${pool_name}/attribute.repository
 apply_member="principalSet://iam.googleapis.com/${pool_name}/attribute.event_ref/push:refs/heads/main"
 
 log "GitHub Actions からの借用を許可します"
-gcloud iam service-accounts add-iam-policy-binding "$plan_sa" --project "$HOST_PROJECT" \
+run_iam "plan SA の借用許可" gcloud iam service-accounts add-iam-policy-binding "$plan_sa" --project "$HOST_PROJECT" \
   --role roles/iam.workloadIdentityUser --member "$plan_member" --condition None >/dev/null
-gcloud iam service-accounts add-iam-policy-binding "$apply_sa" --project "$HOST_PROJECT" \
+run_iam "apply SA の借用許可" gcloud iam service-accounts add-iam-policy-binding "$apply_sa" --project "$HOST_PROJECT" \
   --role roles/iam.workloadIdentityUser --member "$apply_member" --condition None >/dev/null
 
 # Longhorn 試験のプロジェクトにだけ、CD-01 の範囲で新ペアの権限を付ける（旧ペアの権限はそのまま残す）。

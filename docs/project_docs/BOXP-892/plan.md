@@ -51,3 +51,12 @@ BOXP-891（Longhorn の Google Drive バックアップ試験）の Google Cloud
 - 切替: 4 行を受けて `tfaction-root.yaml` を新ペアへ切り替える PR → CI plan（新 plan SA）で No changes → merge 後 apply（新 apply SA）で 0 changed。旧ペア・既存 state はこの確認まで残す。旧ペアの削除は確認後に本人が行う。
 - `grant-project.sh --all` は新ペアで、切替確認の後に実行する（基盤プロジェクトと `boxp-longhorn-drive` は除外）。旧ペアへの `--all` 案内は取り下げる。
 - Lean / TLA+: 使わない（gcloud 呼び出しの手順で、規則として述べる状態機械がない）。gcloud スタブで作成・権限付与先・再実行時の冪等・`longhorn` 名の拒否・`--all` の除外を確かめた。
+
+## 2026-12-01 追記: 基盤作成直後の IAM_PERMISSION_DENIED（TD-05）
+
+- 事象: 本人の Cloud Shell 実行で `boxp-terraform-ci`（894902024592）の作成と API 有効化は成功し、直後の Workload Identity Pool 作成が `IAM_PERMISSION_DENIED`（iam.workloadIdentityPools.create）。
+- 判断: プロジェクト作成者には owner が付くが、作成直後や iam API 有効化直後は反映に数分かかる。旧版は 1 回の拒否で止まっていた。
+- 修正: IAM 系の作成・付与（Pool / Provider / SA / 借用許可）を `run_iam` で包み、権限拒否のときだけ実行中のアカウントの基盤プロジェクトでの役割を読んで切り分ける。owner / iam.workloadIdentityPoolAdmin あり（または IAM ポリシーをまだ読めない）→ 反映待ちとして 30 秒間隔・最大 600 秒再試行。どちらも無い → 実際の権限不足として診断（アカウントと役割）を出して止める。権限拒否以外のエラーは即停止。権限の追加・プロジェクトの再作成・旧ペアや Longhorn の認証切替はしない。
+- 再開: 同じコマンドの再実行で既存プロジェクトを再利用（`projects create` は呼ばれない）。
+- 確認: gcloud スタブで (1) owner で 2 回拒否→3 回目成功・rc=0・4 行出力 (2) viewer のみ→1 回で「実際の権限不足」停止 (3) 上限超過→再実行案内で停止 (4) IAM ポリシー読めず→待って成功。いずれも `projects create` 0 回、本人アカウントへの権限付与 0 回。
+- Lean / TLA+: 使わない（外部の応答で決まる再試行で、述べるべき状態機械の規則がない）。

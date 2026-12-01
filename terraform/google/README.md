@@ -48,6 +48,7 @@ bash arch/terraform/google/bootstrap.sh
 
 - プロジェクト ID は全世界で一意。`boxp-terraform-ci` が使えないと出たら、別の中立名を引数に渡す（例 `bash arch/terraform/google/bootstrap.sh boxp-terraform-ci-2`）。`longhorn` を含む名前は拒否する。
 - Cloud Shell 起動時のプロジェクト選択や請求先の案内は無視してよい（スクリプトは `--project` で対象を明示する）。
+- 基盤プロジェクトを作った直後は、作成者の owner 権限や API 有効化が届くまで数分かかり、Workload Identity Pool 等の作成が `IAM_PERMISSION_DENIED` になることがある。スクリプトは権限拒否のとき実行中のアカウントの役割を確かめ、owner（または iam.workloadIdentityPoolAdmin）があれば反映待ちとして最大 10 分再試行する。役割が無ければ「実際の権限不足」と表示して止まる（権限は足さない）。どちらで止まっても、同じコマンドを再実行すれば作成済みのプロジェクト・API・Pool を再利用して続きから進む（プロジェクトは作り直さない）。
 - 最後に出る 4 行（プロジェクト番号・Provider 名・SA のメール。秘密ではない）を作業担当に返す。
 
 本人管理下の既存プロジェクトすべてに、同じ SA ペアで権限を付ける（移行 2. の後に 1 回。`boxp-longhorn-drive` と基盤プロジェクトは自動で除外）:
