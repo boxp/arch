@@ -17,7 +17,7 @@ export const THUMBNAIL_HEIGHT = 525;
 
 export const lineage: Diagram = {
   title: 'lolice lineage',
-  lead: '自宅 Kubernetes クラスタ lolice と周辺インフラを構成要素の単位で分解し、由来、依存、データの流れを根拠つきで辿れるようにした図です。',
+  lead: '自宅 Kubernetes クラスタ「lolice」と周辺インフラを構成要素ごとに分解し、由来・依存関係・データの流れを根拠付きで辿れる構成図です。',
   url: 'https://lolice-lineage.b0xp.io/',
   access: 'public',
   thumbnail: '/diagrams/lolice-lineage.webp',
@@ -27,7 +27,7 @@ export const lineage: Diagram = {
 // サムネイルは repo に置かない。stage と本番の deploy がビルド後に環境 secret から dist/diagrams/ へ復元する。
 export const architecture: Diagram = {
   title: 'lolice architecture',
-  lead: '同じクラスタを役割の単位で束ね、利用者、エッジと認証、アプリと基盤、CI と GitOps、データ、外部サービスの構造と主な流れを一望できるようにした図です。',
+  lead: '同じクラスタを役割ごとに整理し、利用者・エッジと認証・アプリと基盤・CI / GitOps・データ・外部サービスの全体像と流れを一望できるアーキテクチャ図です。',
   url: 'https://lolice-architecture.b0xp.io/',
   access: 'public',
   thumbnail: '/diagrams/lolice-architecture.webp',

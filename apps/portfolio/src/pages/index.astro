@@ -72,7 +72,7 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
         ))}
       </ul>
       <div data-theme-controls hidden class="relative ml-auto text-sm">
-        <button type="button" data-theme-trigger aria-label="配色テーマ" title="配色テーマ" aria-haspopup="menu" aria-expanded="false" class="flex h-10 w-10 items-center justify-center rounded-full text-muted hover:bg-panel hover:text-fg">
+        <button type="button" data-theme-trigger aria-label="配色テーマを切り替え" title="配色テーマを切り替え" aria-haspopup="menu" aria-expanded="false" class="flex h-10 w-10 items-center justify-center rounded-full text-muted hover:bg-panel hover:text-fg">
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>
         </button>
         <div data-theme-menu hidden role="menu" aria-label="配色テーマ" class="absolute right-0 top-full z-20 mt-1 min-w-48 whitespace-nowrap rounded-lg border border-line bg-ink p-1 shadow-lg">
@@ -104,7 +104,7 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
           <p class="mt-4 text-sm text-muted">{profile.location}</p>
         </div>
       </div>
-      <ul class="mt-8 flex flex-wrap gap-3" aria-label="SNS リンク">
+      <ul class="mt-8 flex flex-wrap gap-3" aria-label="プロフィール・SNS リンク">
         {socialLinks.map((link) => (
           <li>
             <a
@@ -120,7 +120,7 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
       </ul>
     </section>
 
-    <Section id="experience" title="Experience" subtitle="本人の公開記事など、公開されている情報で確認できる範囲の要約です。期間は確認できた粒度（年）で表記しています。">
+    <Section id="experience" title="Experience" subtitle="公開記事などの公開情報をもとにまとめた職務経歴の要約です（期間は年単位で表記しています）。">
       {experienceRendered.length === 0 ? (
         <p class="rounded-lg border border-dashed border-line p-5 text-sm text-muted">
           経歴は準備中です。{profile.links.linkedin ? (<>詳細は <ExternalLink href={profile.links.linkedin}>LinkedIn</ExternalLink> をご覧ください。</>) : null}
@@ -138,11 +138,11 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
                   <Content />
                 </div>
                 <p class="mt-2 text-xs text-muted">
-                  出典:
+                  出典:{' '}
                   {entry.data.sources.map((src, i) => (
                     <>
                       {i > 0 && ' / '}
-                      <ExternalLink href={src} label={`${entry.data.company} の経歴の出典 ${i + 1}`}>{i + 1}</ExternalLink>
+                      <ExternalLink href={src} label={`${entry.data.company} の経歴の出典（公開記事 ${i + 1}）`}>公開記事 {i + 1}</ExternalLink>
                     </>
                   ))}
                 </p>
@@ -153,12 +153,12 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
       )}
       {profile.links.linkedin && experienceRendered.length > 0 && (
         <p class="mt-8 text-sm text-muted">
-          詳細な職歴は <ExternalLink href={profile.links.linkedin}>LinkedIn</ExternalLink> を参照してください。
+          最新の職歴や詳細は <ExternalLink href={profile.links.linkedin}>LinkedIn プロフィール</ExternalLink>をご覧ください。
         </p>
       )}
     </Section>
 
-    <Section id="skills" title="Skills" subtitle="公開リポジトリで実績のある技術を中心に掲載しています。">
+    <Section id="skills" title="Skills" subtitle="公開リポジトリに裏付けのある技術を中心にまとめています。各リポジトリ名から実際のコードを参照できます。">
       <div class="grid gap-6 sm:grid-cols-3">
         {skills.map((group) => (
           <div>
@@ -185,7 +185,7 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
       </div>
     </Section>
 
-    <Section id="projects" title="Projects" subtitle="最終更新が新しい順に掲載しています。">
+    <Section id="projects" title="Projects" subtitle="GitHub で公開している主なリポジトリです。最終更新が新しい順に並べています。">
       <ul class="grid gap-4 sm:grid-cols-2">
         {activeProjects.map((p) => <ProjectCard project={p.data} />)}
       </ul>
@@ -198,11 +198,11 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
         </details>
       )}
       <p class="mt-6 text-sm text-muted">
-        その他のリポジトリは <ExternalLink href={profile.links.github}>GitHub</ExternalLink> を参照してください。
+        その他の公開リポジトリは <ExternalLink href={profile.links.github}>GitHub プロフィール</ExternalLink>をご覧ください。
       </p>
     </Section>
 
-    <Section id="infrastructure" title="Infrastructure" subtitle="自宅 Kubernetes クラスタ lolice と周辺インフラを可視化した図です。">
+    <Section id="infrastructure" title="Infrastructure" subtitle="自宅 Kubernetes クラスタ「lolice」と周辺インフラの構成を可視化した図です。各カードから実画面を新しいタブで開けます。">
       <ul class="grid gap-4 sm:grid-cols-2">
         {diagrams.map((d) => (
           <li class="h-full">
@@ -233,7 +233,7 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
       </ul>
     </Section>
 
-    <Section id="writing" title="Writing & Talks">
+    <Section id="writing" title="Writing & Talks" subtitle="技術ブログの記事と、イベントでの登壇資料を新しい順にまとめています。">
       <h3 class="font-mono text-sm font-semibold text-accent">Articles</h3>
       <ul class="mt-3 space-y-4">
         {articles.map((a) => (
@@ -261,7 +261,7 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
       </ul>
       {hobbyTalks.length > 0 && (
         <details class="mt-6 rounded-lg border border-line p-4">
-          <summary class="cursor-pointer text-sm font-semibold text-muted">VR / アバター関連の登壇（趣味）</summary>
+          <summary class="cursor-pointer text-sm font-semibold text-muted">VR / アバター関連の登壇資料（趣味分野）</summary>
           <ul class="mt-4 space-y-3">
             {hobbyTalks.map((t) => (
               <li class="grid gap-1 sm:grid-cols-[7rem_1fr]">
@@ -273,12 +273,12 @@ const formatPeriod = (start: string, end: string | null, qualifier: 'exact' | 'b
         </details>
       )}
       <p class="mt-6 text-sm text-muted">
-        すべての登壇資料は <ExternalLink href={profile.links.speakerdeck}>Speaker Deck</ExternalLink> にあります。
+        すべての登壇資料は <ExternalLink href={profile.links.speakerdeck}>Speaker Deck</ExternalLink> で公開しています。
       </p>
     </Section>
 
     <Section id="contact" title="Contact">
-      <p class="text-sm leading-relaxed">お仕事のご相談やご連絡は、以下の SNS の DM からお願いします。</p>
+      <p class="text-sm leading-relaxed">お仕事のご相談やご連絡は、X の DM または LinkedIn のメッセージからお願いします。日々の活動や発信は以下の各リンクからもご覧いただけます。</p>
       <ul class="mt-4 flex flex-wrap gap-3">
         {socialLinks.map((link) => (
           <li>

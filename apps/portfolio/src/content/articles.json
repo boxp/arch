@@ -5,7 +5,7 @@
     "url": "https://medium.com/eureka-engineering/asa-incident-93c14991691b",
     "publishedAt": "2025-12-23",
     "publisher": "Eureka Engineering (Medium)",
-    "summary": "AI コーディングエージェントに調査を頼んだら Argo CD プロジェクトごと PV を削除された話と、Longhorn の S3 バックアップなど再発防止策。"
+    "summary": "AI コーディングエージェントへの調査依頼をきっかけに Argo CD プロジェクトごと PV を削除してしまった経緯と、Longhorn の S3 バックアップなどの再発防止策をまとめた記事です。"
   },
   {
     "id": "2024-homelab-k8s",
@@ -13,7 +13,7 @@
     "url": "https://medium.com/eureka-engineering/2024-homelab-k8s-three-software-a000be1dbe73",
     "publishedAt": "2024-12-23",
     "publisher": "Eureka Engineering (Medium)",
-    "summary": "自宅オンプレ Kubernetes クラスタを立ち上げて役立ったソフトウェアの紹介。"
+    "summary": "自宅オンプレミス Kubernetes クラスタを立ち上げる中で、特に役立った 3 つのソフトウェアを紹介しています。"
   },
   {
     "id": "2023-immersed-vr",
