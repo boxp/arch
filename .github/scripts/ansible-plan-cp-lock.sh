@@ -36,6 +36,15 @@ if [ "${CP_PLAN_LOCK_IDLE_CHECK:-1}" = 0 ]; then
   held='echo ACQUIRED; while IFS= read -r -t 120 _; do :; done'
 fi
 remote="exec flock -w $wait_seconds $CP_PLAN_REMOTE_LOCK bash -c '$held' _ $wait_seconds $poll $stable_ms"
-# SIGPIPE が無視される環境 (GitHub Actions など) でも、相手が終われば書き込み失敗で止まるようにする
-(while sleep 30 && echo hb; do :; done) |
-  ssh -o ConnectTimeout=60 -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$ip" "$remote"
+# heartbeat はプロセス置換で送り、待つのは ssh だけにする。パイプラインだと SSH が切れても
+# heartbeat 側の sleep (最大30秒) が終わるまでこのスクリプトが終わらず、supervisor の lock-lost 検知が
+# 遅れて、その間に別 run が lock を取れてしまう (spec §5.1、2026-12-01 codex P1)。
+# sleep の stdout は heartbeat のパイプにつながず、heartbeat を kill したらパイプがすぐ閉じるようにする。
+# SIGPIPE が無視される環境 (GitHub Actions など) でも、相手が終われば書き込み失敗で止まる。
+exec 3< <(while sleep 30 >/dev/null 2>&1 && echo hb; do :; done)
+hb_pid=$!
+ssh -o ConnectTimeout=60 -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$ip" "$remote" <&3
+rc=$?
+exec 3<&-
+kill "$hb_pid" 2>/dev/null
+exit "$rc"

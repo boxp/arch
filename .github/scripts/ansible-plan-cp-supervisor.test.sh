@@ -843,7 +843,32 @@ check "run-lock-script: released after kill" "free" "$(flock -n "$SCEN/run.lock"
 rm -f "$SCEN/pgrep-busy"
 wait
 
-# 27. lock を取った直後に Apply の run が見えたら、Plan を始めずに lock を外して未開始に戻す (spec §5.1 yield)
+# 26c. 本物の lock スクリプト: 保持中に SSH が切れたら、heartbeat の送信待ち (30秒) を待たずにすぐ終わる (spec §5.1)
+# supervisor は lock スクリプトの終了で lock-lost を知るため。偽 ssh の pid を残して KILL で切断の代わりにする
+cat >"$SCEN/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+echo $$ >"$SCEN/ssh.pid"
+exec bash -c "${!#}"
+EOF
+rm -f "$SCEN/ssh.pid"
+lock_script 5
+for _ in $(seq 1 50); do grep -q ACQUIRED "$SCEN/lock.out" 2>/dev/null && break; sleep 0.1; done
+check "lock-script-ssh-drop: ACQUIRED" "yes" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
+kill -KILL "$(cat "$SCEN/ssh.pid")" 2>/dev/null
+gone=no
+for _ in $(seq 1 20); do kill -0 "$LSP" 2>/dev/null || {
+  gone=yes
+  break
+}; sleep 0.1; done
+check "lock-script-ssh-drop: script exits within 2s of SSH end" "yes" "$gone"
+kill -TERM -- "-$LSP" 2>/dev/null
+pkill -f "$SCEN/remote.lock" 2>/dev/null
+cat >"$SCEN/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+exec bash -c "${!#}"
+EOF
+
+# 27.lock を取った直後に Apply の run が見えたら、Plan を始めずに lock を外して未開始に戻す (spec §5.1 yield)
 new_scenario recheck-after-lock
 echo "apply-ansible-running:27" >"$SCEN/shanghai-2.conflict-on-acquire"
 (
