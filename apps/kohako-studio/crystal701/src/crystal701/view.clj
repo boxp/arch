@@ -185,33 +185,32 @@
 
 ;; ---------- SVG ----------
 
-(def ^:private C 240)
-(def ^:private R 231)
 (def ^:private col {:ok "#ffffff" :near "#ffd36b" :out "#ff9db5" :stale "#c9c2dc" :unknown "#c9c2dc"})
-
-(defn- pt [deg r] [(+ C (* r (Math/cos (Math/toRadians deg)))) (+ C (* r (Math/sin (Math/toRadians deg))))])
-(defn- arc [a0 a1]
-  (let [[x0 y0] (pt a0 R) [x1 y1] (pt a1 R)]
-    (format "M%.1f %.1fA%d %d 0 0 0 %.1f %.1f" x0 y0 R R x1 y1)))
 
 (defn- esc [s] (-> (str s) (str/replace "&" "&amp;") (str/replace "<" "&lt;") (str/replace ">" "&gt;")))
 
-(defn- block [r [cx cy a]]
-  (let [c (col (:q r))
+(def ^:private rows
+  "下の帯の配置（spec §1 配置）。701 の実効表示に収まるよう、全部を中心から r≤165 に置く。
+  1 runner 1 行: 名前（左）・作業（中）・残り（右）、行の下に残りの割合の細い横ゲージ。"
+  {:x0 122 :x-work 180 :x1 358 :ys [292 318 344] :fs 18 :asof-y 371})
+
+(defn- row [r y]
+  (let [{:keys [x0 x-work x1 fs]} rows
+        c (col (:q r))
         {:keys [work remain]} (cell-text r)
-        a0 (+ a 17)
         fill (if (or (nil? (:remain r)) (= :out (:q r))) 0 (/ (:remain r) 100.0))
-        [mark body] (if-let [[_ m b] (re-matches #"([▲古]) ?(.*)" remain)] [m b] [nil remain])]
-    (str "<path d=\"" (arc a0 (- a 17)) "\" stroke=\"#ffffff\" stroke-opacity=\".22\" stroke-width=\"8\" fill=\"none\" stroke-linecap=\"round\""
-         (when (nil? (:remain r)) " stroke-dasharray=\"3 9\"") "/>"
+        [mark body] (if-let [[_ m b] (re-matches #"([▲古]) ?(.*)" remain)] [m b] [nil remain])
+        gy (+ y 5) gw (- x1 x0)]
+    (str "<rect x=\"" x0 "\" y=\"" gy "\" width=\"" gw "\" height=\"3\" rx=\"1.5\" fill=\"#ffffff\" fill-opacity=\".18\""
+         (when (nil? (:remain r)) " stroke=\"#c9c2dc\" stroke-opacity=\".5\" stroke-width=\".8\" stroke-dasharray=\"2 4\"") "/>"
          (when (pos? fill)
-           (str "<path d=\"" (arc a0 (- a0 (* 34 fill))) "\" stroke=\"" c "\" stroke-width=\"8\" fill=\"none\" stroke-linecap=\"round\"/>"))
-         "<g text-anchor=\"middle\" filter=\"url(#sh)\">"
-         "<text x=\"" cx "\" y=\"" cy "\" font-family=\"Rajdhani\" font-weight=\"700\" font-size=\"21\" fill=\"#f6d98f\" letter-spacing=\"1\">" (esc (:name r)) "</text>"
-         "<text x=\"" cx "\" y=\"" (+ cy 26) "\" font-family=\"BIZ UDPGothic\" font-weight=\"" (if (and (:work r) (pos? (:work r))) 700 400)
-         "\" font-size=\"22\" fill=\"" (if (nil? (:work r)) (col :unknown) "#fff") "\">" (esc work) "</text>"
-         "<text x=\"" cx "\" y=\"" (+ cy 52) "\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"21\" fill=\"" c "\">"
-         (when mark (str "<tspan font-size=\"14\">" mark " </tspan>")) (esc body) "</text></g>")))
+           (format "<rect x=\"%d\" y=\"%d\" width=\"%.1f\" height=\"3\" rx=\"1.5\" fill=\"%s\"/>" x0 gy (* gw fill) c))
+         "<g filter=\"url(#sh)\">"
+         "<text x=\"" x0 "\" y=\"" y "\" text-anchor=\"start\" font-family=\"Rajdhani\" font-weight=\"700\" font-size=\"" (+ fs 2) "\" fill=\"#f6d98f\" letter-spacing=\".5\">" (esc (:name r)) "</text>"
+         "<text x=\"" x-work "\" y=\"" y "\" text-anchor=\"start\" font-family=\"BIZ UDPGothic\" font-weight=\"" (if (and (:work r) (pos? (:work r))) 700 400)
+         "\" font-size=\"" fs "\" fill=\"" (if (nil? (:work r)) (col :unknown) "#fff") "\">" (esc work) "</text>"
+         "<text x=\"" x1 "\" y=\"" y "\" text-anchor=\"end\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"" fs "\" fill=\"" c "\">"
+         (when mark (str "<tspan font-size=\"13\">" mark " </tspan>")) (esc body) "</text></g>")))
 
 (defn svg
   "d = {:date :clock :seconds :asof :stale :other :runners}"
@@ -219,17 +218,17 @@
   (str "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"480\" viewBox=\"0 0 480 480\"><defs>"
        "<clipPath id=\"disc\"><circle cx=\"240\" cy=\"240\" r=\"240\"/></clipPath>"
        "<linearGradient id=\"top\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#150d30\" stop-opacity=\".72\"/><stop offset=\"1\" stop-color=\"#150d30\" stop-opacity=\"0\"/></linearGradient>"
-       "<linearGradient id=\"bot\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#150d30\" stop-opacity=\"0\"/><stop offset=\".22\" stop-color=\"#150d30\" stop-opacity=\".80\"/><stop offset=\"1\" stop-color=\"#150d30\" stop-opacity=\".93\"/></linearGradient>"
+       "<linearGradient id=\"bot\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#150d30\" stop-opacity=\"0\"/><stop offset=\".14\" stop-color=\"#150d30\" stop-opacity=\".80\"/><stop offset=\"1\" stop-color=\"#150d30\" stop-opacity=\".93\"/></linearGradient>"
        "<filter id=\"sh\" x=\"-20%\" y=\"-20%\" width=\"140%\" height=\"140%\"><feDropShadow dx=\"0\" dy=\"1\" stdDeviation=\"2.2\" flood-color=\"#0c0620\" flood-opacity=\".9\"/></filter></defs>"
        "<g clip-path=\"url(#disc)\"><rect x=\"0\" y=\"0\" width=\"480\" height=\"118\" fill=\"url(#top)\"/>"
-       "<path d=\"M0 296 Q240 372 480 296 L480 480 L0 480Z\" fill=\"url(#bot)\"/>"
-       "<path d=\"M34 318 Q240 371 446 318\" stroke=\"#f3d58a\" stroke-opacity=\".55\" stroke-width=\"1.2\" fill=\"none\"/></g>"
+       "<path d=\"M0 246 Q240 282 480 246 L480 480 L0 480Z\" fill=\"url(#bot)\"/>"
+       "<path d=\"M92 268 Q240 282 388 268\" stroke=\"#f3d58a\" stroke-opacity=\".55\" stroke-width=\"1.2\" fill=\"none\"/></g>"
        "<g text-anchor=\"middle\" filter=\"url(#sh)\">"
        "<text x=\"240\" y=\"33\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"17\" fill=\"#fff\" letter-spacing=\"1\">" (esc (:date d)) "</text>"
        "<text x=\"240\" y=\"90\" font-family=\"Rajdhani\" font-weight=\"600\" font-size=\"72\" fill=\"#fff\" letter-spacing=\"3\">" (esc (or (:clock d) "--:--")) "</text>"
        (when (:seconds d)
          (str "<text x=\"240\" y=\"150\" font-family=\"Rajdhani\" font-weight=\"700\" font-size=\"56\" fill=\"#ffd36b\">" (esc (:seconds d)) "</text>"))
        "</g>"
-       (apply str (map block (:runners d) [[130 350 130] [240 396 90] [350 350 50]]))
-       "<g text-anchor=\"middle\" filter=\"url(#sh)\"><text x=\"240\" y=\"367\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"14\" fill=\""
+       (apply str (map row (:runners d) (:ys rows)))
+       "<g text-anchor=\"middle\" filter=\"url(#sh)\"><text x=\"240\" y=\"" (:asof-y rows) "\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"14\" fill=\""
        (if (:stale d) (col :near) "#fff") "\">" (esc (:asof d)) (when (:other d) (str "・ほか" (:other d))) "</text></g></svg>"))

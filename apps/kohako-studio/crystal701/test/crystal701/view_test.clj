@@ -110,3 +110,48 @@
   (testing "T0 は 90 秒以上先の最初の 10 分ちょうど"
     (is (= (+ jst-2350 600) (v/next-t0 (+ jst-2350 510) 90)))
     (is (= (+ jst-2350 1200) (v/next-t0 (+ jst-2350 511) 90)))))
+
+;; ---------- 配置（spec §1 配置: 下の帯は r≤165 に収める） ----------
+
+(def safe-r 165)
+
+(defn- char-w
+  "字幅の見積もり（大きめ）: 全角・記号は 1em、ASCII は 0.62em。"
+  [ch fs] (* fs (if (< (int ch) 0x2000) 0.62 1.0)))
+
+(defn- boxes
+  "y が 240 より下の <text> と <rect> の外接矩形 [x0 y0 x1 y1]。"
+  [svg]
+  (concat
+   (for [[_ attrs body] (re-seq #"<text([^>]*)>(.*?)</text>" svg)
+         :let [num #(some-> (re-find (re-pattern (str " " % "=\"([-\\d.]+)\"")) attrs) second parse-double)
+               x (num "x") y (num "y") fs (num "font-size")
+               txt (-> body (str/replace #"<[^>]+>" "") (str/replace "&amp;" "&") (str/replace "&lt;" "<") (str/replace "&gt;" ">"))
+               w (reduce + 0 (map #(char-w % fs) txt))
+               anchor (second (re-find #"text-anchor=\"(\w+)\"" attrs))
+               x0 (case anchor "end" (- x w) "start" x (- x (/ w 2)))]
+         :when (> y 240)]
+     [x0 (- y (* 0.88 fs)) (+ x0 w) (+ y (* 0.25 fs))])
+   (for [[_ attrs] (re-seq #"<rect([^>]*)/>" svg)
+         :let [num #(some-> (re-find (re-pattern (str " " % "=\"([-\\d.]+)\"")) attrs) second parse-double)
+               x (num "x") y (num "y") w (num "width") h (num "height")]
+         :when (and y (> y 240))]
+     [x y (+ x w) (+ y h)])))
+
+(defn- inside? [[x0 y0 x1 y1]]
+  (every? (fn [[x y]] (<= (Math/hypot (- x 240) (- y 240)) safe-r)) [[x0 y0] [x1 y0] [x0 y1] [x1 y1]]))
+
+(deftest bottom-band-fits-visible-circle
+  (let [long-cols [{:name "Opus" :work 12 :remain 100 :q :stale}
+                   {:name "Fable" :work 12 :remain 100 :q :near}
+                   {:name "Codex" :work 12 :remain 100 :q :stale}]
+        cases {"長い値" {:date "12月31日 水" :clock "23:59" :asof "23:59 時点" :other 12 :runners long-cols}
+               "欠測" (assoc (v/status-view nil nil 1796136000) :date "12月1日 火" :clock "23:40")
+               "枠切れ・待機" {:date "12月1日 火" :clock "23:40" :asof "23:40 時点"
+                              :runners (mapv #(assoc % :work 0 :q :out :remain 0) long-cols)}
+               "更新待ち" (v/wait-view)}]
+    (doseq [[label d] cases]
+      (testing label
+        (let [svg (v/svg d) bs (boxes svg)]
+          (is (>= (count bs) 10) "3 行 × (名前・作業・残り・ゲージ) と時点の行がある")
+          (doseq [b bs] (is (inside? b) (pr-str b))))))))
