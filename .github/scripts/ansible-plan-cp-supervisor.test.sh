@@ -459,7 +459,9 @@ check "degrade-api: all success" "success,success,success" "$(all_status)"
 new_scenario api-at-start
 touch "$SCEN/conflict-fail"
 (
-  sleep 1.5
+  # 開始判断 (mode) の後に戻す。runner の速さに依らず「開始判断の時点では読めない」を作る
+  until grep -q "	mode	" "$SCEN/state/events.tsv" 2>/dev/null; do sleep 0.05; done
+  sleep 1.0
   date +%s%N >"$SCEN/api-back"
   rm -f "$SCEN/conflict-fail"
 ) &
