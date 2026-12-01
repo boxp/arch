@@ -33,3 +33,12 @@ BOXP-891（Longhorn の Google Drive バックアップ試験）の Google Cloud
 ## Lean / TLA+
 
 使わない。状態機械の規則はなく、宣言的な設定と外部（Google）の応答で結果が決まるため。検証は terraform validate と CI plan / 適用後の再 plan で行う。
+
+## 2026-12-01 追記: plan の認証ステップを先行 PR に分割
+
+- `terraform/google/**` の target group を足した後の CI plan（run 46688212243）は `could not find default credentials` で失敗した。
+  plan は `pull_request_target` で **main 側の** `wc-plan.yaml` を使うため、この PR で足した `google-github-actions/auth` が効かない。
+- 認証ステップ（`wc-plan.yaml` / `apply.yaml` / `actions.lock` / `.gitignore`）だけを先行 PR #15965 に分け、先に main に入れる。
+  `gcp_service_account` のない既存 target ではスキップされ、Terraform 対象を含まないので apply も走らない。
+- #15965 の merge 後、この PR の plan を再実行し、import と API 有効化だけ・billing/name 差分なしを確かめる（CD-02 のとおりそれまで merge しない）。
+- TD-03: CI の実行主体は共通の 1 ペア（`tfaction-plan` / `tfaction-apply`）のまま。既存プロジェクトは `grant-project.sh --all` で 1 回、将来分は作成時に 1 回。`boxp-longhorn-drive` は CD-01 の範囲のため除外。
