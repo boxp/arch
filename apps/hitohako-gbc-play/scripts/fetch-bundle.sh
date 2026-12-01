@@ -8,7 +8,8 @@
 # turret_rom_sha256（ドリーム砲台の動きの試作のページ /turret/ が無ければ none）、
 # stage2_rom_sha256（2 面とドリーム砲台の候補版のページ /action-stage2/ が無ければ none）、
 # rush_rom_sha256（疾走版 P1 の候補のページ /action-rush/ が無ければ none）、
-# sprite_rom_sha256（走りの絵の作り方の見比べのページ /action-sprite/ が無ければ none）を書く。
+# sprite_rom_sha256（走りの絵の作り方の見比べのページ /action-sprite/ が無ければ none）、
+# sprite_c_rom_sha256（走りの比較の候補 C のページ /action-sprite-c/ が無ければ none）を書く。
 set -euo pipefail
 
 out=${1:?usage: fetch-bundle.sh OUT_DIR}
@@ -154,6 +155,23 @@ action-sprite/play.js
 action-sprite/rom/hitohako_action.gbc
 action-sprite/version.json
 '
+# ひとはこの走りの比較の候補 C（/action-sprite-c/、BOXP-875 TD-01。足運びを見直した脚）。/action/ と同じ 5 つ（ROM の名前も同じ）と、
+# B（/action-sprite/）と C の ROM を同じ操作で動かして撮った画面を並べるページ（compare.html・compare.css・compare.js、動画の PNG 2 つ (loop_b.png・loop_c.png)・loops.json・frames.png）。
+# /action-sprite/ (B) も、ほかの道も上書きしない。無ければ今までどおり。1 つでもあれば 12 個全部がそろっていることを求める。
+sprite_c_files='
+action-sprite-c/NOTICE.txt
+action-sprite-c/compare.css
+action-sprite-c/compare.html
+action-sprite-c/compare.js
+action-sprite-c/frames.png
+action-sprite-c/index.html
+action-sprite-c/loop_b.png
+action-sprite-c/loop_c.png
+action-sprite-c/loops.json
+action-sprite-c/play.js
+action-sprite-c/rom/hitohako_action.gbc
+action-sprite-c/version.json
+'
 # 無い道を開いた時のページ（404.html、BOXP-804 TD-02）。これが配布物に無いと Cloudflare Pages は無い道すべてに index.html を 200 で返し、
 # その道からはスクリプトを読めないので、ページが「版を確かめています…」のまま黙って止まる。
 # boxp/hitohako-gbc の CI が足すまでは無いので、無ければ今までどおり配備する。あれば、空でなく、スクリプトを持たないことを求める。
@@ -182,7 +200,7 @@ if [ ! -f "$out/index.html" ]; then
   exit 0
 fi
 
-unexpected=$(cd "$out" && find . -type f -o -type l | sed 's|^\./||' | LC_ALL=C sort | grep -vxF -f <(printf '%s%s%s%s%s%s%s%s%s%s' "$allowed" "$action_files" "$next_files" "$trial_files" "$gpt_files" "$turret_files" "$stage2_files" "$rush_files" "$sprite_files" "$optional_files" | sed '/^$/d') || true)
+unexpected=$(cd "$out" && find . -type f -o -type l | sed 's|^\./||' | LC_ALL=C sort | grep -vxF -f <(printf '%s%s%s%s%s%s%s%s%s%s%s' "$allowed" "$action_files" "$next_files" "$trial_files" "$gpt_files" "$turret_files" "$stage2_files" "$rush_files" "$sprite_files" "$sprite_c_files" "$optional_files" | sed '/^$/d') || true)
 if [ -n "$unexpected" ]; then
   echo "the bundle has $(wc -l <<<"$unexpected") file(s) outside the allowlist; refusing to deploy" >&2
   exit 1
@@ -306,6 +324,14 @@ if [ -e "$out/action-sprite" ]; then
     exit 1
   }
 fi
+sprite_c_sha256=""
+if [ -e "$out/action-sprite-c" ]; then
+  sprite_c_sha256=$(check_action_dir action-sprite-c "$sprite_c_files") || exit 1
+  jq -e '(.frames | type == "number") and .width == 160 and .height == 144' "$out/action-sprite-c/loops.json" >/dev/null || {
+    echo "the bundle's action-sprite-c/loops.json is not the expected JSON" >&2
+    exit 1
+  }
+fi
 # 大きさの上限 (思いがけず大きい配布物を止めるため)。/action-rush/ (BOXP-872。256 KiB の ROM) を足すと 8,000,000 に近づく
 # (2026-12-01 の配布物は約 7.7 MB + ディレクトリ) ので、10,000,000 にした。Cloudflare Pages の 1 ファイル 25 MiB の上限よりずっと小さい。
 size=$(du -sb "$out" | cut -f1)
@@ -314,7 +340,7 @@ size=$(du -sb "$out" | cut -f1)
   exit 1
 }
 
-echo "bundle rev $rev, ROM sha256 $got, action ROM sha256 ${action_sha256:-none}, action-next ROM sha256 ${next_sha256:-none}, action-trial ROM sha256 ${trial_sha256:-none}, action-gpt ROM sha256 ${gpt_sha256:-none}, turret ROM sha256 ${turret_sha256:-none}, action-stage2 ROM sha256 ${stage2_sha256:-none}, action-rush ROM sha256 ${rush_sha256:-none}, action-sprite ROM sha256 ${sprite_sha256:-none}, $size bytes"
+echo "bundle rev $rev, ROM sha256 $got, action ROM sha256 ${action_sha256:-none}, action-next ROM sha256 ${next_sha256:-none}, action-trial ROM sha256 ${trial_sha256:-none}, action-gpt ROM sha256 ${gpt_sha256:-none}, turret ROM sha256 ${turret_sha256:-none}, action-stage2 ROM sha256 ${stage2_sha256:-none}, action-rush ROM sha256 ${rush_sha256:-none}, action-sprite ROM sha256 ${sprite_sha256:-none}, action-sprite-c ROM sha256 ${sprite_c_sha256:-none}, $size bytes"
 {
   echo "ready=true"
   echo "rev=$rev"
@@ -327,4 +353,5 @@ echo "bundle rev $rev, ROM sha256 $got, action ROM sha256 ${action_sha256:-none}
   echo "stage2_rom_sha256=${stage2_sha256:-none}"
   echo "rush_rom_sha256=${rush_sha256:-none}"
   echo "sprite_rom_sha256=${sprite_sha256:-none}"
+  echo "sprite_c_rom_sha256=${sprite_c_sha256:-none}"
 } >>"$output"
