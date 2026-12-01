@@ -83,7 +83,8 @@ if [ -f "$SCEN/$node.lock-drop-after" ]; then
 fi
 # 本物と同じく、lock 保持側は heartbeat が途切れたら外す。supervisor はプロセスグループごと kill して外す。
 (while sleep 1 && echo hb; do :; done) |
-  flock -w "$wait" "$LOCKDIR/$node.lock" bash -c 'echo ACQUIRED; while IFS= read -r -t 120 _; do :; done'
+# $SCEN/<node>.conflict-on-acquire があれば、取れた瞬間にその内容を競合 run として出す (取得と再確認の間に Apply が始まる)
+  flock -w "$wait" "$LOCKDIR/$node.lock" bash -c '[ -f "$SCEN/$0.conflict-on-acquire" ] && cp "$SCEN/$0.conflict-on-acquire" "$SCEN/conflict"; echo ACQUIRED; while IFS= read -r -t 120 _; do :; done' "$node"
 EOF
 
 # 偽 conflict: $SCEN/conflict の内容を出す。$SCEN/conflict-fail があれば API 失敗。
@@ -213,9 +214,9 @@ check "max2: mode parallel" "parallel" "$(event_field mode)"
 check "max2: at most two plans" "2" "$(max_running)"
 check "max2: all success" "success,success,success" "$(all_status)"
 
-# 4. 開始時に Apply の run がある -> 直列。Apply が消えるまで1台も始めない (hold)
+# 4. 開始時に Apply の run がある -> 直列。Apply が消えるまで1台も lock を取りに行かない (yield)
 new_scenario apply-at-start
-echo "apply-running:123" >"$SCEN/conflict"
+echo "apply-ansible-running:123" >"$SCEN/conflict"
 (
   sleep 1.5
   date +%s%N >"$SCEN/conflict-cleared"
@@ -224,7 +225,10 @@ echo "apply-running:123" >"$SCEN/conflict"
 run_supervisor 3
 wait
 check "apply-at-start: mode serial" "serial" "$(event_field mode)"
-check "apply-at-start: reason recorded" "conflict:apply-running:123" "$(awk -F'\t' '$2=="mode"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "apply-at-start: reason recorded" "conflict:apply-ansible-running:123" "$(awk -F'\t' '$2=="mode"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "apply-at-start: yield (not hold)" "conflict:apply-ansible-running:123|" "$(event_field yield)|$(event_field hold)"
+check "apply-at-start: unyield before first lock" "yes" \
+  "$([ -n "$(first_ms unyield)" ] && [ "$(first_ms lock-wait)" -ge "$(first_ms unyield)" ] && echo yes || echo no)"
 check "apply-at-start: no lock/plan before conflict cleared" "yes" \
   "$([ "$(first_ms lock-wait)" -ge "$(rel_ms "$(cat "$SCEN/conflict-cleared")")" ] && echo yes || echo no)"
 check "apply-at-start: one at a time" "1" "$(max_running)"
@@ -238,19 +242,55 @@ check "legacy-never-clears: no lock taken" "" "$(event_field lock-wait)"
 check "legacy-never-clears: statuses" "cancelled,cancelled,cancelled" "$(all_status)"
 check "legacy-never-clears: supervisor exit 1" "1" "$SUP_RC"
 
-# 4c. 上限1で Plan 中に Apply が現れる -> 実行中も止めて (hold)、消えてから再開
+# 4c. 上限1で Plan 中に Apply が現れる -> 実行中の shanghai-1 は止めずに完走 (yield)。
+#     Apply が消えるまで shanghai-2 の lock を取りに行かない (spec §5.3)
+new_scenario serial-apply-midrun
+echo 15 >"$SCEN/shanghai-1.ticks"
+(
+  sleep 0.6
+  echo "apply-ansible-running:5" >"$SCEN/conflict"
+  sleep 2.5
+  date +%s%N >"$SCEN/conflict-cleared"
+  rm -f "$SCEN/conflict"
+) &
+run_supervisor 1
+wait
+check "serial-apply: yield reason" "conflict:apply-ansible-running:5" "$(event_field yield)"
+check "serial-apply: no hold, no stop" "|" "$(event_field hold)|$(event_field stop)"
+check "serial-apply: shanghai-1 kept running during yield" "1" "$(max_running_between "$(first_ms yield)" "$(ev_ms finish shanghai-1)")"
+check "serial-apply: shanghai-2 not locked before apply cleared" "yes" \
+  "$([ "$(ev_ms lock-wait shanghai-2)" -ge "$(rel_ms "$(cat "$SCEN/conflict-cleared")")" ] && echo yes || echo no)"
+check "serial-apply: one at a time" "1" "$(max_running)"
+check "serial-apply: all success" "success,success,success" "$(all_status)"
+
+# 4d. Upgrade Kubernetes の run も Apply と同じく yield
+new_scenario serial-upgrade-midrun
+echo 15 >"$SCEN/shanghai-1.ticks"
+(
+  sleep 0.6
+  echo "upgrade-k8s-running:6" >"$SCEN/conflict"
+  sleep 1.5
+  rm -f "$SCEN/conflict"
+) &
+run_supervisor 1
+wait
+check "serial-upgrade: yield reason" "conflict:upgrade-k8s-running:6" "$(event_field yield)"
+check "serial-upgrade: no hold" "" "$(event_field hold)"
+check "serial-upgrade: all success" "success,success,success" "$(all_status)"
+
+# 4e. 上限1で Plan 中に旧形式 Plan が現れる -> 実行中も止めて (hold)、消えてから再開
 new_scenario serial-conflict-midrun
 echo 20 >"$SCEN/shanghai-1.ticks"
 (
   sleep 0.8
-  echo "apply-running:5" >"$SCEN/conflict"
+  echo "legacy-plan-running:5" >"$SCEN/conflict"
   sleep 2.0
   date +%s%N >"$SCEN/conflict-cleared"
   rm -f "$SCEN/conflict"
 ) &
 run_supervisor 1
 wait
-check "serial-conflict: hold reason" "conflict:apply-running:5" "$(event_field hold)"
+check "serial-conflict: hold reason" "conflict:legacy-plan-running:5" "$(event_field hold)"
 check "serial-conflict: nothing runs during hold" "0" "$(max_running_between "$(first_ms hold)" "$(rel_ms "$(cat "$SCEN/conflict-cleared")")")"
 check "serial-conflict: resumed after unhold" "yes" \
   "$([ "$(first_ms resume)" -ge "$(first_ms unhold)" ] && echo yes || echo no)"
@@ -315,21 +355,63 @@ run_supervisor 3
 check "degrade-leader: reason" "leader-change:shanghai-1" "$(event_field degrade)"
 check "degrade-leader: <=1 running after degrade" "1" "$(max_running_after_degrade)"
 
-# 9. 並列中に Apply の run が現れる -> hold: 全台止め、消えてから1台ずつ
+# 9. 並列中に Apply の run が現れる -> yield: 実行中の3台は止めずに完走 (Apply は lock で待つ)
+new_scenario parallel-apply
+echo 25 >"$SCEN/shanghai-1.ticks"
+echo 25 >"$SCEN/shanghai-2.ticks"
+echo 25 >"$SCEN/shanghai-3.ticks"
+(
+  sleep 1.0
+  echo "apply-ansible-running:9" >"$SCEN/conflict"
+  sleep 3.0
+  rm -f "$SCEN/conflict"
+) &
+run_supervisor 3
+wait
+check "parallel-apply: yield reason" "conflict:apply-ansible-running:9" "$(event_field yield)"
+check "parallel-apply: no hold, no stop" "|" "$(event_field hold)|$(event_field stop)"
+check "parallel-apply: 3 keep running during yield" "3" "$(max_running_between "$(first_ms yield)" "$(($(first_ms yield) + 800))")"
+check "parallel-apply: all success" "success,success,success" "$(all_status)"
+
+# 9b. degrade で止めた CP は yield 中でも再開する (lock を持っているため。止めたままだと Apply と互いに待つ)
+new_scenario yield-resume
+echo 15 >"$SCEN/shanghai-1.ticks"
+echo 15 >"$SCEN/shanghai-2.ticks"
+echo 15 >"$SCEN/shanghai-3.ticks"
+(
+  sleep 0.6
+  echo "etcd=false readyz=200 leader=0" >"$SCEN/shanghai-3.probe"
+  sleep 0.8
+  rm -f "$SCEN/shanghai-3.probe"
+  echo "apply-ansible-running:10" >"$SCEN/conflict"
+  sleep 6.0
+  date +%s%N >"$SCEN/conflict-cleared"
+  rm -f "$SCEN/conflict"
+) &
+run_supervisor 3
+wait
+check "yield-resume: degraded first" "etcd-unhealthy:shanghai-3" "$(event_field degrade)"
+check "yield-resume: yield seen" "conflict:apply-ansible-running:10" "$(event_field yield)"
+check "yield-resume: stopped nodes resumed during yield" "yes" \
+  "$(c=$(rel_ms "$(cat "$SCEN/conflict-cleared")"); [ -n "$(ev_ms resume shanghai-2)" ] && [ -n "$(ev_ms resume shanghai-3)" ] && [ "$(ev_ms resume shanghai-3)" -lt "$c" ] && echo yes || echo no)"
+check "yield-resume: <=1 running after degrade" "1" "$(max_running_after_degrade)"
+check "yield-resume: all success" "success,success,success" "$(all_status)"
+
+# 9c. 並列中に旧形式 Plan が現れる -> hold: 全台止め、消えてから1台ずつ
 new_scenario degrade-conflict
 echo 25 >"$SCEN/shanghai-1.ticks"
 echo 25 >"$SCEN/shanghai-2.ticks"
 echo 25 >"$SCEN/shanghai-3.ticks"
 (
   sleep 1.0
-  echo "apply-running:9" >"$SCEN/conflict"
+  echo "legacy-plan-running:9" >"$SCEN/conflict"
   sleep 2.0
   date +%s%N >"$SCEN/conflict-cleared"
   rm -f "$SCEN/conflict"
 ) &
 run_supervisor 3
 wait
-check "degrade-conflict: hold reason" "conflict:apply-running:9" "$(event_field hold)"
+check "degrade-conflict: hold reason" "conflict:legacy-plan-running:9" "$(event_field hold)"
 check "degrade-conflict: nothing runs during hold" "0" "$(max_running_between "$(first_ms hold)" "$(rel_ms "$(cat "$SCEN/conflict-cleared")")")"
 check "degrade-conflict: <=1 running after unhold" "1" "$(max_running_between "$(first_ms unhold)" 999999999)"
 check "degrade-conflict: all success" "success,success,success" "$(all_status)"
@@ -621,6 +703,43 @@ sleep 2.5
 check "lock-script: busy beyond wait -> no ACQUIRED" "no" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
 check "lock-script: busy beyond wait -> lock released" "free" "$(flock -n "$SCEN/remote.lock" true && echo free || echo held)"
 kill -TERM -- "-$LSP" 2>/dev/null
+
+# 27. lock を取った直後に Apply の run が見えたら、Plan を始めずに lock を外して未開始に戻す (spec §5.1 yield)
+new_scenario recheck-after-lock
+echo "apply-ansible-running:27" >"$SCEN/shanghai-2.conflict-on-acquire"
+(
+  while [ ! -f "$SCEN/conflict" ]; do sleep 0.05; done
+  rm -f "$SCEN/shanghai-2.conflict-on-acquire"
+  sleep 1.5
+  date +%s%N >"$SCEN/conflict-cleared"
+  rm -f "$SCEN/conflict"
+) &
+run_supervisor 1
+wait
+check "recheck-after-lock: unlocked shanghai-2 for yield" "yield" \
+  "$(awk -F'\t' '$2=="unlock" && $3=="shanghai-2"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "recheck-after-lock: shanghai-2 started only after apply cleared" "yes" \
+  "$([ "$(ev_ms start shanghai-2)" -ge "$(rel_ms "$(cat "$SCEN/conflict-cleared")")" ] && echo yes || echo no)"
+check "recheck-after-lock: all success" "success,success,success" "$(all_status)"
+
+# 28. lock 待ち中に Apply の run が見えたら、lock 待ちを取りやめて未開始に戻す (yield)。消えてから取り直す
+new_scenario yield-cancels-locking
+(flock "$LOCKDIR/shanghai-3.lock" sleep 2) &
+sleep 0.2
+(
+  sleep 0.6
+  echo "apply-ansible-running:28" >"$SCEN/conflict"
+  sleep 2.5
+  date +%s%N >"$SCEN/conflict-cleared"
+  rm -f "$SCEN/conflict"
+) &
+run_supervisor 3
+wait
+check "yield-cancels-locking: shanghai-3 lock wait cancelled" "yield" \
+  "$(awk -F'\t' '$2=="unlock" && $3=="shanghai-3"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "yield-cancels-locking: shanghai-3 started after apply cleared" "yes" \
+  "$([ "$(ev_ms start shanghai-3)" -ge "$(rel_ms "$(cat "$SCEN/conflict-cleared")")" ] && echo yes || echo no)"
+check "yield-cancels-locking: all success" "success,success,success" "$(all_status)"
 
 # 18. 上限の値が不正 -> 直列にする (安全側)
 new_scenario bad-max

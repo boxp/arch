@@ -6,7 +6,10 @@
 #   - 開始時に全 CP 健全・競合 run なしの時だけ並列。そうでなければ直列。
 #   - 並列中に etcd/readyz 異常・probe 欠測・leader change・API 欠測を見たら degrade:
 #     新規開始を止め、実行中は開始の早い1台だけ残して SIGSTOP、1台終わるたびに健全確認して1台ずつ再開。
-#   - 競合 run (Apply/Upgrade/旧形式 Plan) が見えている間は hold: 並列・直列を問わず実行中をすべて SIGSTOP し、
+#   - Apply/Upgrade の run が見えている間は yield: 新しい lock を取りに行かない (lock 待ちは取りやめ、lock を取った
+#     直後に見えたら外す)。lock を持って実行中・停止中の Plan は止めずに続ける (Apply/Upgrade も同じ lock を取って
+#     待つので重ならない。止めると互いに待つ)。
+#   - 旧形式 Plan (lock を取らない) が見えている間は hold: 並列・直列を問わず実行中をすべて SIGSTOP し、
 #     新しい開始・再開をしない。競合の確認は30秒ごとと、各 CP の開始・再開の直前に毎回。
 #   - 止めた・強制終了した CP は、CP 上のモジュール実行が無いこと (quiet) を確かめるまで次を始めない (待ち上限なし)。
 #   - 各 CP に status.json を必ず残す (success|failure|cancelled)。lock 待ち超えは skip cp-plan-lock。
@@ -210,15 +213,27 @@ all_healthy() {
 
 CONFLICT_FAILS=0
 HOLD=0
-check_conflicts() { # sets CONFLICT_ISSUE (conflict:... | conflict-check-missing | "") and CONFLICT_REAL
-  local out
+YIELD=0
+# sets CONFLICT_ISSUE (conflict:... | conflict-check-missing | ""), CONFLICT_REAL (最初の競合),
+# CONFLICT_LEGACY (旧形式 Plan -> hold), CONFLICT_MUTATION (Apply/Upgrade、その他 -> yield)
+check_conflicts() {
+  local out line
   CONFLICT_ISSUE=""
   CONFLICT_REAL=""
+  CONFLICT_LEGACY=""
+  CONFLICT_MUTATION=""
   LAST_CONFLICT_MS=$(now_ms)
   if out=$("$CONFLICT_CMD" 2>"$STATE/conflict.err"); then
     CONFLICT_FAILS=0
-    out=$(grep -m1 . <<<"$out")
-    [ -n "$out" ] && CONFLICT_ISSUE="conflict:$out" && CONFLICT_REAL="$CONFLICT_ISSUE"
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      [ -z "$CONFLICT_REAL" ] && CONFLICT_REAL="conflict:$line"
+      case "$line" in
+        legacy-plan-running:*) [ -z "$CONFLICT_LEGACY" ] && CONFLICT_LEGACY="conflict:$line" ;;
+        *) [ -z "$CONFLICT_MUTATION" ] && CONFLICT_MUTATION="conflict:$line" ;;
+      esac
+    done <<<"$out"
+    CONFLICT_ISSUE="$CONFLICT_REAL"
   else
     CONFLICT_FAILS=$((CONFLICT_FAILS + 1))
     [ "$CONFLICT_FAILS" -ge 2 ] && CONFLICT_ISSUE="conflict-check-missing"
@@ -232,9 +247,12 @@ if [ "$MAX_PARALLEL" -gt 1 ]; then
   check_conflicts
   if [ "$CONFLICT_FAILS" -gt 0 ]; then
     REASON="conflict-check-missing"
-  elif [ -n "$CONFLICT_REAL" ]; then
-    REASON="$CONFLICT_REAL"
+  elif [ -n "$CONFLICT_LEGACY" ]; then
+    REASON="$CONFLICT_LEGACY"
     HOLD=1
+  elif [ -n "$CONFLICT_MUTATION" ]; then
+    REASON="$CONFLICT_MUTATION"
+    YIELD=1
   else
     for ((attempt = 1; attempt <= ADMISSION_ATTEMPTS; attempt++)); do
       probe_all
@@ -269,6 +287,7 @@ LIMIT=1
 [ "$MODE" = parallel ] && LIMIT="$MAX_PARALLEL"
 event mode "$MODE" "$REASON"
 [ "$HOLD" = 1 ] && event hold "$REASON"
+[ "$YIELD" = 1 ] && event yield "$REASON"
 
 degrade() { # degrade REASON [KEEP_ONE=1]  (KEEP_ONE=0 は hold: 1台も残さない)
   local reason="$1" keep_one="${2:-1}" n keep="" keep_ms=""
@@ -317,6 +336,39 @@ enter_hold() {
   if [ "$busy" = 1 ] || [ "$MODE" = parallel ]; then degrade "$reason" 0; fi
 }
 
+# Apply/Upgrade の run を見たら譲る: lock 待ちは取りやめ、以後1台ずつ。lock を持つ実行中・停止中は止めない。
+enter_yield() {
+  local reason="$1" n
+  YIELD=1
+  event yield "$reason"
+  echo "::warning::Apply/Upgrade run detected ($reason); no new control plane plan starts until it finishes (running plans keep their locks and finish)" >&2
+  for n in "${NODES[@]}"; do
+    if [ "${ST[$n]}" = locking ]; then
+      release_lock "$n"
+      ST[$n]=pending
+      event unlock "$n" yield
+    fi
+  done
+  if [ "$MODE" = parallel ]; then
+    MODE=degraded
+    LIMIT=1
+  fi
+}
+
+# check_conflicts の結果で hold / yield に入る。hold・yield のどちらかに入ったら 1
+apply_conflicts() {
+  local entered=1
+  if [ -n "$CONFLICT_LEGACY" ]; then
+    [ "$HOLD" = 0 ] && enter_hold "$CONFLICT_LEGACY"
+    entered=0
+  fi
+  if [ -n "$CONFLICT_MUTATION" ]; then
+    [ "$YIELD" = 0 ] && enter_yield "$CONFLICT_MUTATION"
+    entered=0
+  fi
+  return "$entered"
+}
+
 # 止めた・強制終了した CP がすべて CP 上で静止しているか (待ち上限なし)
 all_quiet() {
   local n
@@ -324,15 +376,20 @@ all_quiet() {
   return 0
 }
 
-# 開始・再開の直前の確認: hold 中でなく、その場で確かめた競合 run も無いこと
+# 新しい CP の lock を取りに行く直前の確認: hold・yield 中でなく、その場で確かめた競合 run も無いこと
 start_allowed() {
+  [ "$HOLD" = 0 ] && [ "$YIELD" = 0 ] || return 1
+  check_conflicts
+  if apply_conflicts; then return 1; fi
+  return 0
+}
+
+# 止めた CP を再開する直前の確認: hold (旧形式 Plan) だけが止める。yield 中は再開してよい (lock を持っているため)
+resume_allowed() {
   [ "$HOLD" = 0 ] || return 1
   check_conflicts
-  if [ -n "$CONFLICT_REAL" ]; then
-    enter_hold "$CONFLICT_REAL"
-    return 1
-  fi
-  return 0
+  apply_conflicts
+  [ "$HOLD" = 0 ]
 }
 
 force_stop() { # force_stop NODE  (CONT→TERM→KILL。CP 上のモジュールは残りうるので quiet を確かめ直す)
@@ -390,6 +447,15 @@ while :; do
       locking)
         if grep -q '^ACQUIRED' "$STATE/$n.lock.out" 2>/dev/null; then
           event locked "$n"
+          # lock 待ちの間に Apply/Upgrade・旧形式 Plan が始まっていないか、Plan を始める前に確かめ直す
+          check_conflicts
+          if [ -n "$CONFLICT_REAL" ]; then
+            release_lock "$n"
+            ST[$n]=pending
+            if [ -n "$CONFLICT_MUTATION" ]; then event unlock "$n" yield; else event unlock "$n" hold; fi
+            apply_conflicts
+            continue
+          fi
           start_work "$n"
         elif grep -q '^UNREACHABLE' "$STATE/$n.lock.out" 2>/dev/null; then
           # 従来の "Verify SSH connectivity" 失敗と同じ skip 記録にする
@@ -421,11 +487,16 @@ while :; do
   # 競合 run の確認はどの mode でも30秒ごと。競合があれば hold、消えたら unhold。
   if [ $((now - LAST_CONFLICT_MS)) -ge "$CONFLICT_INTERVAL_MS" ]; then
     check_conflicts
-    if [ -n "$CONFLICT_REAL" ]; then
-      [ "$HOLD" = 0 ] && enter_hold "$CONFLICT_REAL"
-    elif [ "$HOLD" = 1 ] && [ "$CONFLICT_FAILS" = 0 ]; then
-      HOLD=0
-      event unhold
+    apply_conflicts
+    if [ "$CONFLICT_FAILS" = 0 ]; then
+      if [ "$HOLD" = 1 ] && [ -z "$CONFLICT_LEGACY" ]; then
+        HOLD=0
+        event unhold
+      fi
+      if [ "$YIELD" = 1 ] && [ -z "$CONFLICT_MUTATION" ]; then
+        YIELD=0
+        event unyield
+      fi
     elif [ "$MODE" = parallel ] && [ -n "$CONFLICT_ISSUE" ]; then
       degrade "$CONFLICT_ISSUE"
     fi
@@ -464,7 +535,7 @@ while :; do
         next_seq="${STOP_SEQ[$n]}"
       fi
     done
-    if [ -z "$next" ]; then
+    if [ -z "$next" ] && [ "$YIELD" = 0 ]; then
       for n in "${NODES[@]}"; do
         if [ "${ST[$n]}" = pending ]; then
           next="$n"
@@ -483,7 +554,13 @@ while :; do
           why=health-wait-exceeded
         fi
       fi
-      if [ -n "$why" ] && ! start_allowed; then why=""; fi
+      if [ -n "$why" ]; then
+        if [ "${ST[$next]}" = stopped ]; then
+          resume_allowed || why=""
+        else
+          start_allowed || why=""
+        fi
+      fi
       if [ "$why" = health-wait-exceeded ]; then
         echo "::warning::control plane health did not recover within ${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}s; continuing serially like the previous behaviour" >&2
       fi
