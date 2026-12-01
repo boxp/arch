@@ -13,6 +13,7 @@
 #   CP_PLAN_PROBE_CMD NODE       1行 "etcd=true|false readyz=<code> leader=<n|none>"。非0/空=欠測。
 #   CP_PLAN_LOCK_CMD NODE WAIT   lock を取れたら "ACQUIRED" を出し、kill まで保持。SSH 不達なら "UNREACHABLE"。
 #   CP_PLAN_CONFLICT_CMD         競合があれば理由を1行ずつ出す。非0=API 欠測。
+#   CP_PLAN_IDLE_CMD NODE        CP 上で ansible のモジュールが動いていなければ 0。それ以外は「動いている」。
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,6 +26,7 @@ NODE_CMD="${CP_PLAN_NODE_CMD:-$SCRIPT_DIR/ansible-plan-cp-node.sh}"
 PROBE_CMD="${CP_PLAN_PROBE_CMD:-$SCRIPT_DIR/ansible-plan-cp-probe.sh}"
 LOCK_CMD="${CP_PLAN_LOCK_CMD:-$SCRIPT_DIR/ansible-plan-cp-lock.sh}"
 CONFLICT_CMD="${CP_PLAN_CONFLICT_CMD:-$SCRIPT_DIR/ansible-plan-cp-conflicts.sh}"
+IDLE_CMD="${CP_PLAN_IDLE_CMD:-$SCRIPT_DIR/ansible-plan-cp-idle.sh}"
 PLAYBOOKS_DIR="${CP_PLAN_EXPECTED_PLAYBOOKS_DIR:-ansible/playbooks}"
 
 to_ms() { awk -v s="$1" 'BEGIN{printf "%d", s * 1000}'; }
@@ -70,7 +72,7 @@ esac
 
 # ---- per-node state -----------------------------------------------------------
 # state: pending | locking | running | stopped | done
-declare -A ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE LEADER HEALTHY MISSED
+declare -A ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE LEADER HEALTHY MISSED QUIET
 for n in "${NODES[@]}"; do
   ST[$n]=pending
   BAD_ETCD[$n]=0
@@ -278,6 +280,7 @@ degrade() {
           STOP_COUNTER=$((STOP_COUNTER + 1))
           STOP_SEQ[$n]=$STOP_COUNTER
           ST[$n]=stopped
+          QUIET[$n]=0
           event stop "$n"
         fi
         ;;
@@ -313,6 +316,15 @@ while :; do
           sleep 0.2
           kill_group KILL "${WORK_PID[$n]}"
           finish "$n" cancelled
+        elif ! kill -0 "${LOCK_PID[$n]:-0}" 2>/dev/null; then
+          # lock を失った (SSH 断・heartbeat 切れ)。別 run が同じ CP の lock を取れるので止めて failure。
+          event lock-lost "$n"
+          LOCK_PID[$n]=""
+          kill_group CONT "${WORK_PID[$n]}"
+          kill_group TERM "${WORK_PID[$n]}"
+          sleep 0.2
+          kill_group KILL "${WORK_PID[$n]}"
+          finish "$n" failure
         fi
         ;;
       locking)
@@ -337,6 +349,15 @@ while :; do
 
   # 2. 見張り
   probe_all
+  # 止めた CP の静止確認: runner 側を止めても CP 上の実行中モジュールは終わるまで続く
+  for n in "${NODES[@]}"; do
+    if [ "${ST[$n]}" = stopped ] && [ "${QUIET[$n]}" = 0 ]; then
+      if timeout "$PROBE_TIMEOUT_S" "$IDLE_CMD" "$n" >/dev/null 2>&1 </dev/null; then
+        QUIET[$n]=1
+        event quiet "$n"
+      fi
+    fi
+  done
   if [ "$MODE" = parallel ]; then
     issue="$PROBE_ISSUE"
     if [ -z "$issue" ] && [ $((now - LAST_CONFLICT_MS)) -ge "$CONFLICT_INTERVAL_MS" ]; then
@@ -380,11 +401,20 @@ while :; do
     if [ -n "$next" ]; then
       [ -z "$IDLE_SINCE_MS" ] && IDLE_SINCE_MS=$now
       why=""
-      if all_healthy; then
+      all_quiet=1
+      for n in "${NODES[@]}"; do
+        [ "${ST[$n]}" = stopped ] && [ "${QUIET[$n]}" != 1 ] && all_quiet=0
+      done
+      if all_healthy && [ "$all_quiet" = 1 ]; then
         why=healthy
       elif [ $((now - IDLE_SINCE_MS)) -ge "$RESUME_WAIT_MS" ]; then
-        why=health-wait-exceeded
-        echo "::warning::control plane health did not recover within ${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}s; continuing serially like the previous behaviour" >&2
+        if all_healthy; then
+          why=quiet-wait-exceeded
+          echo "::warning::stopped control plane still had a running ansible module after ${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}s; continuing serially" >&2
+        else
+          why=health-wait-exceeded
+          echo "::warning::control plane health did not recover within ${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}s; continuing serially like the previous behaviour" >&2
+        fi
       fi
       if [ -n "$why" ]; then
         IDLE_SINCE_MS=""

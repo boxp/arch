@@ -75,6 +75,12 @@ cat >"$FAKES/lock.sh" <<'EOF'
 #!/usr/bin/env bash
 node="$1"; wait="$2"
 if [ -f "$SCEN/$node.unreachable" ]; then echo UNREACHABLE; exit 2; fi
+# $SCEN/<node>.lock-drop-after があれば、取得からその秒数で保持側が終わる (SSH 断の代わり)
+if [ -f "$SCEN/$node.lock-drop-after" ]; then
+  (while sleep 1 && echo hb; do :; done) |
+    flock -w "$wait" "$LOCKDIR/$node.lock" bash -c "echo ACQUIRED; sleep $(cat "$SCEN/$node.lock-drop-after")"
+  exit 1
+fi
 # 本物と同じく、lock 保持側は heartbeat が途切れたら外す。supervisor はプロセスグループごと kill して外す。
 (while sleep 1 && echo hb; do :; done) |
   flock -w "$wait" "$LOCKDIR/$node.lock" bash -c 'echo ACQUIRED; while IFS= read -r -t 120 _; do :; done'
@@ -86,6 +92,12 @@ cat >"$FAKES/conflict.sh" <<'EOF'
 [ -f "$SCEN/conflict-fail" ] && exit 1
 cat "$SCEN/conflict" 2>/dev/null || true
 EOF
+# 偽 idle: CP 上でモジュールが動いているか。$SCEN/<node>.busy があれば動いている (1)、無ければ静止 (0)。
+cat >"$FAKES/idle.sh" <<'EOF2'
+#!/usr/bin/env bash
+[ -f "$SCEN/$1.busy" ] && exit 1
+exit 0
+EOF2
 chmod +x "$FAKES"/*.sh
 
 # ---- runner ------------------------------------------------------------------
@@ -132,6 +144,7 @@ run_supervisor() { # run_supervisor MAX_PARALLEL [extra env...]
     CP_PLAN_PROBE_CMD="$FAKES/probe.sh" \
     CP_PLAN_LOCK_CMD="$FAKES/lock.sh" \
     CP_PLAN_CONFLICT_CMD="$FAKES/conflict.sh" \
+    CP_PLAN_IDLE_CMD="$FAKES/idle.sh" \
     CP_PLAN_PROBE_INTERVAL_SECONDS=0.2 \
     CP_PLAN_CONFLICT_INTERVAL_SECONDS=0.4 \
     CP_PLAN_LOCK_WAIT_SECONDS=30 \
@@ -439,6 +452,65 @@ check "admission-always-missing: mode serial" "serial" "$(event_field mode)"
 check "admission-always-missing: reason" "unhealthy-at-start:shanghai-3" "$(awk -F'\t' '$2=="mode"{print $4; exit}' "$SCEN/state/events.tsv")"
 check "admission-always-missing: tried 4 rounds" "4" "$(admission_rounds shanghai-3)"
 check "admission-always-missing: all success" "success,success,success" "$(all_status)"
+
+# 22. Plan 中に lock を失う -> その CP は止めて failure (lock-lost)、他は続ける (spec §5.1/§5.3)
+new_scenario lock-lost
+echo 40 >"$SCEN/shanghai-1.ticks"
+echo 40 >"$SCEN/shanghai-2.ticks"
+echo 40 >"$SCEN/shanghai-3.ticks"
+echo 0.5 >"$SCEN/shanghai-2.lock-drop-after"
+run_supervisor 3
+check "lock-lost: event" "shanghai-2" "$(event_field lock-lost)"
+check "lock-lost: statuses" "success,failure,success" "$(all_status)"
+check "lock-lost: shanghai-2 plan did not complete" "no" "$(grep -qx shanghai-2 "$SCEN/finished" && echo yes || echo no)"
+check "lock-lost: supervisor exit 1" "1" "$SUP_RC"
+left=0
+for f in "$SCEN"/run/*.pid; do [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && left=$((left + 1)); done
+check "lock-lost: no fake plan left" "0" "$left"
+
+# 23. degrade で止めた CP は CP 上が静止 (quiet) してから再開 (spec §5.1/§5.3)
+new_scenario degrade-quiet
+echo 30 >"$SCEN/shanghai-1.ticks"
+echo 30 >"$SCEN/shanghai-2.ticks"
+echo 30 >"$SCEN/shanghai-3.ticks"
+touch "$SCEN/shanghai-2.busy"
+(
+  sleep 1.0
+  echo "etcd=false readyz=200 leader=0" >"$SCEN/shanghai-3.probe"
+  sleep 1.5
+  rm -f "$SCEN/shanghai-3.probe"
+  sleep 3.0
+  date +%s%N >"$SCEN/busy-cleared"
+  rm -f "$SCEN/shanghai-2.busy"
+) &
+run_supervisor 3
+wait
+ev_ms() { awk -F'\t' -v e="$1" -v n="$2" '$2==e && $3==n{print $1; exit}' "$SCEN/state/events.tsv"; }
+cleared_rel=$(($(cat "$SCEN/busy-cleared") / 1000000 - $(event_field clock)))
+check "degrade-quiet: degraded" "etcd-unhealthy:shanghai-3" "$(event_field degrade)"
+check "degrade-quiet: shanghai-2 quiet after busy cleared" "yes" "$([ "$(ev_ms quiet shanghai-2)" -ge "$cleared_rel" ] && echo yes || echo no)"
+check "degrade-quiet: resume shanghai-2 after quiet" "yes" "$([ "$(ev_ms resume shanghai-2)" -ge "$(ev_ms quiet shanghai-2)" ] && echo yes || echo no)"
+check "degrade-quiet: shanghai-3 (stopped, idle) also quiet before resume" "yes" "$([ -n "$(ev_ms quiet shanghai-3)" ] && echo yes || echo no)"
+check "degrade-quiet: <=1 running after degrade" "1" "$(max_running_after_degrade)"
+check "degrade-quiet: all success" "success,success,success" "$(all_status)"
+
+# 24. 止めた CP の静止がいつまでも確かめられない -> 待ち上限で警告して進む
+new_scenario quiet-wait-exceeded
+echo 20 >"$SCEN/shanghai-1.ticks"
+echo 20 >"$SCEN/shanghai-2.ticks"
+echo 20 >"$SCEN/shanghai-3.ticks"
+touch "$SCEN/shanghai-2.busy"
+(
+  sleep 0.8
+  echo "etcd=false readyz=200 leader=0" >"$SCEN/shanghai-3.probe"
+  sleep 1.2
+  rm -f "$SCEN/shanghai-3.probe"
+) &
+run_supervisor 3 CP_PLAN_RESUME_HEALTH_WAIT_SECONDS=2
+wait
+check "quiet-wait-exceeded: resume reason" "quiet-wait-exceeded" \
+  "$(awk -F'\t' '$2=="resume" && $3=="shanghai-2"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "quiet-wait-exceeded: all success" "success,success,success" "$(all_status)"
 
 # 18. 上限の値が不正 -> 直列にする (安全側)
 new_scenario bad-max
