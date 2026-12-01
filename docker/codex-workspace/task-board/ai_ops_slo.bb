@@ -179,7 +179,7 @@
      :stops_with_unknown_resume unknown-resume
      :migration_ledger_read ledger-read?}))
 
-(def board-states ["running" "ready_not_started" "ready_assignee_mismatch" "waiting_owner" "waiting_owner_acceptance" "blocked_owner_decision" "blocked_external_hold" "blocked_new_scope" "blocked_agent_recoverable" "blocked_unrecorded" "backlog" "done" "other"])
+(def board-states ["running" "ready_not_started" "ready_assignee_mismatch" "waiting_owner" "waiting_owner_acceptance" "blocked_owner_decision" "blocked_external_hold" "blocked_new_scope" "blocked_agent_recoverable" "blocked_unrecorded" "waiting" "backlog" "done" "other"])
 (def wait-reasons ["owner-decision" "external-hold" "new-scope" "agent-recoverable" "unrecorded"])
 (defn board-tasks [board runs assignee-of]
   (let [counts (frequencies
@@ -193,6 +193,8 @@
                               (if (= "owner-acceptance" (:result latest)) "waiting_owner_acceptance" "waiting_owner")
                               (if (= assignee (assignee-of t)) "ready_not_started" "ready_assignee_mismatch"))
                     "Blocked" (str "blocked_" (str/replace (or (:wait-reason blocked) "unrecorded") "-" "_"))
+                    ;; BOXP-883: waiting for a machine-checkable condition (time / dependency ticket).
+                    "Waiting" "waiting"
                     "Backlog" "backlog" "Done" "done" "other")))]
     (into {} (map (fn [state] [state (get counts state 0)]) board-states))))
 

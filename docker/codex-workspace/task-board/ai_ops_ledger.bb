@@ -43,10 +43,10 @@
    :agent #{"codex" "codex-terra" "codex-sol" "codex-full" "codex-mini" "codex-astra"
             "claude-fable" "claude-opus" "claude-sonnet" "fable" "localllm" "localllm-coder" "antigravity"}
    :action #{"implement" "groom" "review-fix" "blocked-retry" "docs-edit" "docs-groom"}
-   :status #{"succeeded" "retrying" "blocked" "interrupted" "failed" "running" "superseded"}
-   :result #{"review" "continue" "owner-acceptance" "blocked" "done" "ready"}
-   :lane_from #{"ready" "review" "blocked" "backlog" "in-progress" "done"}
-   :lane_to #{"ready" "review" "blocked" "backlog" "in-progress" "done"}
+   :status #{"succeeded" "retrying" "blocked" "waiting" "interrupted" "failed" "running" "superseded"}
+   :result #{"review" "continue" "owner-acceptance" "blocked" "waiting" "done" "ready"}
+   :lane_from #{"ready" "review" "blocked" "waiting" "backlog" "in-progress" "done"}
+   :lane_to #{"ready" "review" "blocked" "waiting" "backlog" "in-progress" "done"}
    :occurred_precision #{"ns"}
    :blocker_category #{"external" "agent-reported-blocked" "agent-process-error" "pr-gate-pr-url"}
    :correction_class #{"gate_defect" "unknown"}
@@ -695,10 +695,10 @@
    :runtime #{"codex-cli" "claude-cli" "localllm" "localllm-coder" "antigravity-cli" "hermes" "unknown"}
    :agent #{"codex" "codex-terra" "codex-sol" "codex-sol-xhigh" "codex-full" "codex-mini" "codex-astra" "claude-opus" "claude-fable" "claude-sonnet" "fable" "localllm" "localllm-coder" "antigravity"}
    :action #{"implement" "groom" "review-fix" "blocked-retry" "docs-edit" "docs-groom"}
-   :status #{"done" "closed" "succeeded" "retrying" "accepted" "blocked" "interrupted" "review" "ready" "backlog" "failed" "in-progress" "running" "duplicate" "hold" "cancelled" "superseded"}
-   :result #{"review" "continue" "owner-acceptance" "blocked" "done" "ready"}
-   :lane_from #{"ready" "review" "blocked" "backlog" "in-progress" "done"}
-   :lane_to #{"ready" "review" "blocked" "backlog" "in-progress" "done"}
+   :status #{"done" "closed" "succeeded" "retrying" "accepted" "blocked" "waiting" "interrupted" "review" "ready" "backlog" "failed" "in-progress" "running" "duplicate" "hold" "cancelled" "superseded"}
+   :result #{"review" "continue" "owner-acceptance" "blocked" "waiting" "done" "ready"}
+   :lane_from #{"ready" "review" "blocked" "waiting" "backlog" "in-progress" "done"}
+   :lane_to #{"ready" "review" "blocked" "waiting" "backlog" "in-progress" "done"}
    :correction_class #{"gate_defect" "unknown" "done_claim_without_execution" "instruction_violation" "source_mismatch" "assignee_regression" "preference_adjustment" "scope_addition" "unavoidable_safety_decision" "external_failure"}
    :correction_origin #{"agent-system" "non-agent" "unknown"} :classifier #{"rule" "human" "model"}
    :confidence #{"high" "medium" "low"} :severity #{"critical" "high" "medium" "low"}

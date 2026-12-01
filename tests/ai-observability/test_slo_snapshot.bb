@@ -397,6 +397,15 @@
     (doseq [state ["blocked_owner_decision" "blocked_external_hold" "blocked_new_scope" "blocked_agent_recoverable" "blocked_unrecorded" "ready_not_started" "ready_assignee_mismatch" "waiting_owner_acceptance" "running"]]
       (is (= 1 (get-in snapshot [:board_tasks state])) state))))
 
+(deftest waiting-lane-is-its-own-board-state
+  ;; BOXP-883 spec 7 (集計): a Waiting card is state "waiting", not "other", whatever its run history.
+  (let [board {"BOXP-1" {:lane "Waiting" :assignee "claude-opus"} "BOXP-2" {:lane "Waiting" :assignee "codex"}}
+        runs {"BOXP-1" [{:status "blocked" :result "blocked" :wait-reason "external-hold" :finished-at "2026-11-04T00:00:00Z"}]}
+        snapshot (ai-ops-slo/snapshot runs {} board (constantly "codex") (java.time.Instant/parse "2026-11-04T12:00:00Z") {})]
+    (is (= 2 (get-in snapshot [:board_tasks "waiting"])))
+    (is (= 0 (get-in snapshot [:board_tasks "other"])))
+    (is (= 0 (get-in snapshot [:board_tasks "blocked_external_hold"])))))
+
 (deftest prom-empty-board-and-unreadable-ledger
   (fs/with-temp-dir [d {}]
     (let [root (fs/path d "root") vault (fs/path d "vault")]
@@ -405,6 +414,7 @@
       (let [out (ai-ops-slo/prom (str root) (str vault))]
         (is (not (re-find #"BOXP-[0-9]+" out)))
         (is (str/includes? out "ai_ops_v2_board_tasks{state=\"done\"} 0"))
+        (is (str/includes? out "ai_ops_v2_board_tasks{state=\"waiting\"} 0"))
         (is (str/includes? out "ai_ops_v2_owner_rescue_status{status=\"no_observations\"} 1"))
         (is (str/includes? out "ai_ops_v2_migration_ledger_read 0"))
         (is (not (str/includes? out "ai_ops_v2_migration{part=")))))))

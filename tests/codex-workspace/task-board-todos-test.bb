@@ -118,6 +118,8 @@
         decision (fn [text result] (task-board-todos/gate-decision {:view (task-board-todos/ticket-view text) :start-rev (:rev original) :result result}))]
     (is (not (:hold? (decision received "blocked"))))
     (is (:hold? (decision (str/replace received "work" "changed") "blocked")))
+    (is (not (:hold? (decision received "waiting"))))
+    (is (:hold? (decision (str/replace received "work" "changed") "waiting")))
     (is (:hold? (decision (str/replace received "work" "changed") "done")))
     (is (:hold? (decision (str/replace received "【必須】" "【取消】") "done")))
     (is (not (:hold? (decision (str/replace received "【必須】" "【任意】") "done"))))
@@ -165,7 +167,9 @@
     (testing "done is held, blocked is not since the items are already received"
       (is (:hold? (gate "done")))
       (is (= ["TD-01"] (:blocking-ids (gate "done"))))
-      (is (not (:hold? (gate "blocked")))))
+      (is (not (:hold? (gate "blocked"))))
+      ;; BOXP-883: a waiting result is a hand-off like blocked (spec 7: todos).
+      (is (not (:hold? (gate "waiting")))))
     (testing "a repaired ID is judged again and can pass"
       (spit (str path) (str/replace (slurp (str path)) "TD-01【必須】second" "TD-02【必須】second"))
       (is (zero? (:exit (run "ack" "BOXP-12" "--vault" d "--rev" (:rev (view))))))
@@ -608,7 +612,8 @@
           (is (= ["CD-08:approval-without-owner-reply"] (:blocking-ids (decide text "done"))))
           (is (:hold? (decide text "done")))
           (is (not (:hold? (decide text "continue"))))
-          (is (not (:hold? (decide text "blocked")))))))
+          (is (not (:hold? (decide text "blocked"))))
+          (is (not (:hold? (decide text "waiting")))))))
     (testing "this check compares with nothing: a deleted or rewritten item is found by the seal (conditions-seal), not here"
       (is (= [] (check (swap "- CD-01【承認】design only\n  - 由来: hermes-agent reply_id=r1\n" ""))))
       (is (= [] (check (swap "do not touch docker/hermes-agent" "do not touch docker")))))))
