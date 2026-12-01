@@ -20,13 +20,14 @@ GitHub Actions は Workload Identity Federation の短期資格情報だけで G
 
 - plan 用 `tfaction-plan`: このプロジェクトの `roles/viewer` だけ。boxp/arch のワークフローから借用可。
 - apply 用 `tfaction-apply`: このプロジェクトの `roles/viewer` と `roles/serviceusage.serviceUsageAdmin` だけ。
-  main への push（`repo:boxp/arch:ref:refs/heads/main`）からだけ借用可。
+  main への push（`event_name:ref` が `push:refs/heads/main`）からだけ借用可。subject だけだと main 上の
+  workflow_dispatch / schedule も通るため、event_name も見る。
 - Provider は boxp/arch の不変 ID（repository_id / repository_owner_id）以外のトークンを受け付けない。
 - 請求先が紐づいていたら止まる（課金を追加しない）。
 
 実行後に出る 4 行（プロジェクト番号・Provider 名・サービスアカウントのメール、秘密ではない）を受け取ったら、
-`tfaction-root.yaml` に `terraform/google/**` の target group を足し、この作業ディレクトリに `tfaction.yaml` を置く。
-それまでは tfaction の対象外（CI はこのディレクトリを plan しない）。
+同じ PR で `tfaction-root.yaml` に `terraform/google/**` の target group を足し、この作業ディレクトリに `tfaction.yaml` を置く。
+CI の plan で import と API 有効化だけ（削除・再作成・billing_account / name の差分なし）を確かめるまで merge しない。
 
 ## コード化しないもの（公式に API / Terraform で作れない）
 

@@ -59,7 +59,7 @@ if ! gcloud iam workload-identity-pools describe "$POOL_ID" \
     --display-name "GitHub Actions"
 fi
 
-attribute_mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_id=assertion.repository_id,attribute.ref=assertion.ref"
+attribute_mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_id=assertion.repository_id,attribute.ref=assertion.ref,attribute.event_ref=assertion.event_name + ':' + assertion.ref"
 attribute_condition="assertion.repository_id=='${GITHUB_REPOSITORY_ID}' && assertion.repository_owner_id=='${GITHUB_REPOSITORY_OWNER_ID}'"
 
 if ! gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
@@ -105,14 +105,19 @@ grant_project_role "$apply_sa" roles/serviceusage.serviceUsageAdmin
 pool_name="projects/${project_number}/locations/global/workloadIdentityPools/${POOL_ID}"
 # plan: boxp/arch のどのワークフローからでも（読取専用）
 plan_member="principalSet://iam.googleapis.com/${pool_name}/attribute.repository_id/${GITHUB_REPOSITORY_ID}"
-# apply: main への push で動くワークフローだけ
-apply_member="principal://iam.googleapis.com/${pool_name}/subject/repo:${GITHUB_REPOSITORY}:ref:refs/heads/main"
+# apply: main への push で動くワークフローだけ。subject（repo:boxp/arch:ref:refs/heads/main）は
+# main 上の workflow_dispatch / schedule でも同じになるため、event_name と ref の組（push:refs/heads/main）で絞る。
+apply_member="principalSet://iam.googleapis.com/${pool_name}/attribute.event_ref/push:refs/heads/main"
+# 以前の版で付けた subject 単位の許可（main の push 以外も通る）が残っていれば外す
+legacy_apply_member="principal://iam.googleapis.com/${pool_name}/subject/repo:${GITHUB_REPOSITORY}:ref:refs/heads/main"
 
 log "GitHub Actions からの借用を許可します"
 gcloud iam service-accounts add-iam-policy-binding "$plan_sa" --project "$PROJECT_ID" \
   --role roles/iam.workloadIdentityUser --member "$plan_member" --condition None >/dev/null
 gcloud iam service-accounts add-iam-policy-binding "$apply_sa" --project "$PROJECT_ID" \
   --role roles/iam.workloadIdentityUser --member "$apply_member" --condition None >/dev/null
+gcloud iam service-accounts remove-iam-policy-binding "$apply_sa" --project "$PROJECT_ID" \
+  --role roles/iam.workloadIdentityUser --member "$legacy_apply_member" --all >/dev/null 2>&1 || true
 
 cat <<EOF
 

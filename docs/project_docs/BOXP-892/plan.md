@@ -12,9 +12,9 @@ BOXP-891（Longhorn の Google Drive バックアップ試験）の Google Cloud
 
 ## 方針
 
-1. PR 1（この PR）: `terraform/google/longhorn-drive`（本人作成済みプロジェクト `boxp-longhorn-drive` を import、API 有効化）、WIF の一度きりの準備スクリプト `bootstrap.sh`、plan / apply ワークフローへの Google 認証ステップ（target が Google のときだけ動く）。`tfaction.yaml` はまだ置かないので CI の対象外で、既存 target に影響しない。
+1. この PR（#15963）: `terraform/google/longhorn-drive`（本人作成済みプロジェクト `boxp-longhorn-drive` を import、API 有効化）、WIF の一度きりの準備スクリプト `bootstrap.sh`、plan / apply ワークフローへの Google 認証ステップ（target が Google のときだけ動く）。
 2. 本人: Cloud Shell で `bootstrap.sh` を 1 回実行し、出力 4 行（秘密ではない）を返す。Google Auth Platform で同意画面とデスクトップ アプリのクライアントを作る（API がないため）。
-3. PR 2: `tfaction-root.yaml` に `terraform/google/**` target group（WIF provider / SA）、作業ディレクトリに `tfaction.yaml`。CI の plan で import のみ・削除や再作成なし・billing_account/name の差分なしを確認してから merge → apply → 再 plan で差分なしを読み戻す。
+3. 同じ PR に `tfaction-root.yaml` の `terraform/google/**` target group（WIF provider / SA）と作業ディレクトリの `tfaction.yaml` を足す（プロジェクト番号が要るため 2. の出力待ち）。CI の plan で import のみ・削除や再作成なし・billing_account/name の差分なしを確認するまで **この PR は merge しない**。確認後に merge → apply → 再 plan で差分なしを読み戻す。
 
 ## 境界
 
