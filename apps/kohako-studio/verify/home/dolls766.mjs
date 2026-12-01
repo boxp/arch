@@ -21,7 +21,7 @@ const token = local ? '' : fs.readFileSync(process.env.TOKEN_FILE, 'utf8').trim(
 // 見本（MODE=local）: 仕様 5 章の例に近い 6 種の人形。
 const sample = [
   ['opus', '楽長の人形', 'claude-opus-5-5', null, ['BOXP-1', 'BOXP-2']], ['fable', '語り部の人形', 'claude-fable-5-2', null, ['BOXP-3']],
-  ['sol', '灯守りの人形', 'gpt-6.1-sol', null, ['BOXP-4']], ['neon', '灯り細工の人形', null, null, ['BOXP-5']],
+  ['sol', '灯守りの人形', 'gpt-6.2-sol', null, ['BOXP-4']], ['neon', '灯り細工の人形', null, null, ['BOXP-5']],
   ['plain', '無地の人形', null, 'モデル未確認', ['BOXP-6']], ['luna', '月見の人形', 'gpt-5.6-luna', null, ['BOXP-7']],
 ].map(([key, name, model, plainLabel, ids]) => ({ key, name, version: 2, model, plainLabel, tickets: ids.map((id) => ({ id, assignee: key === 'sol' ? 'codex-sol-xhigh' : `claude-${key}`, model })) }))
 const statusBody = () => ({ schema: 'kohako-home-status/v1', generatedAt: new Date().toISOString(), quota: { state: 'ok', pools: [] }, tasks: { state: 'ok', fetchedAt: new Date().toISOString(), boardUpdatedAt: null, inProgress: { total: 7, complete: true, byAgent: [{ agent: 'claude-opus', count: 2 }], conflicts: [], laneStatusMismatch: 0 }, ids: [], dolls: sample } })

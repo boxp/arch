@@ -48,6 +48,23 @@ sys.exit(int(os.environ.get("CHILD_EXIT", "0")))
         self.assertEqual(self.call('verify'), 0)
         self.env['CODEX_TASK_BOARD_MODEL'] = 'another-model'
         self.assertNotEqual(self.call('verify'), 0)
+    def test_sol_route_delegation_verifies_without_override(self):
+        # BOXP-881: an agent may pick the Sol route (gpt-6.2-sol) for one delegated
+        # subtask; the runner verifies it without CODEX_TASK_BOARD_MODEL set.
+        self.env['CODEX_TASK_BOARD_MODEL'] = 'gpt-6.2-sol'
+        self.assertEqual(self.call('run'), 0)
+        del self.env['CODEX_TASK_BOARD_MODEL']
+        self.assertEqual(self.call('verify'), 0)
+    def test_old_sol_or_mismatched_session_is_rejected(self):
+        self.env['CODEX_TASK_BOARD_MODEL'] = 'gpt-6.1-sol'
+        self.assertEqual(self.call('run'), 0)
+        del self.env['CODEX_TASK_BOARD_MODEL']
+        self.assertNotEqual(self.call('verify'), 0)
+    def test_sol_evidence_with_other_session_model_is_rejected(self):
+        self.env.update(CODEX_TASK_BOARD_MODEL='gpt-6.2-sol', ACTUAL_MODEL='gpt-6.1-terra')
+        self.assertNotEqual(self.call('run'), 0)
+        del self.env['CODEX_TASK_BOARD_MODEL']
+        self.assertNotEqual(self.call('verify'), 0)
     def test_sandbox_add_dirs(self):
         args_file = Path(self.tmp.name) / 'args.json'
         self.env.update(CODEX_TASK_BOARD_BYPASS_APPROVALS='false',

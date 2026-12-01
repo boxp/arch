@@ -46,6 +46,11 @@ class JoinTest(unittest.TestCase):
         self.assertIsNone(row['run_total_known'])
         self.assertIn('child_session_ambiguous', row['unknown_reasons'])
 
+    def test_sol_models_map_to_codex_sol(self):
+        # BOXP-881: codex-sol moved to gpt-6.2-sol; gpt-6.1-sol stays for older runs.
+        self.assertEqual(module.MODELS['gpt-6.2-sol'], 'codex-sol')
+        self.assertEqual(module.MODELS['gpt-6.1-sol'], 'codex-sol')
+
     def test_claude_counts_and_missing(self):
         u = {'input_tokens': 10, 'output_tokens': 2, 'cache_read_input_tokens': 3, 'cache_creation_input_tokens': 4}
         (self.path / 'summary.edn').write_text('{:status :succeeded}')
