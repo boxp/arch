@@ -25,7 +25,8 @@ GITHUB_REPOSITORY_OWNER_ID="1819576"
 
 log() { printf '[bootstrap] %s\n' "$*" >&2; }
 die() {
-  printf '[bootstrap] 停止: %s\n' "$*" >&2; exit 1
+  printf '[bootstrap] 停止: %s\n' "$*" >&2
+  exit 1
 }
 
 command -v gcloud >/dev/null || die "gcloud がありません（Google Cloud Shell で実行してください）"
