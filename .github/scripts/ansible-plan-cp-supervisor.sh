@@ -87,12 +87,13 @@ esac
 
 # ---- per-node state -----------------------------------------------------------
 # state: pending | locking | running | stopped | done
-declare -A RUNLOCK_PID ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE LEADER HEALTHY MISSED QUIET
+declare -A RUNLOCK_PID ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE BAD_LEADER LEADER HEALTHY MISSED QUIET
 for n in "${NODES[@]}"; do
   ST[$n]=pending
   BAD_ETCD[$n]=0
   BAD_READYZ[$n]=0
   BAD_PROBE[$n]=0
+  BAD_LEADER[$n]=0
   LEADER[$n]=""
   HEALTHY[$n]=0
   QUIET[$n]=1
@@ -188,6 +189,8 @@ probe_all() {
     line=$(head -n1 "$STATE/$n.probe" 2>/dev/null)
     echo "$(($(now_ms) - T0))"$'\t'"$n"$'\t'"${line:-MISSING}" >>"$PROBES"
     MISSED[$n]=0
+    # 形が合わない行は欠測 (fail-closed)。leader は数値 (読めた) / skip (取らない回) / それ以外 (読めない)
+    if ! [[ "$line" =~ ^etcd=([^ ]+)\ readyz=([0-9]{3})\ leader=([^ ]+)$ ]]; then line=""; fi
     if [ -z "$line" ]; then
       MISSED[$n]=1
       BAD_PROBE[$n]=$((BAD_PROBE[$n] + 1))
@@ -196,14 +199,21 @@ probe_all() {
       continue
     fi
     BAD_PROBE[$n]=0
-    etcd=$(sed -n 's/.*etcd=\([^ ]*\).*/\1/p' <<<"$line")
-    readyz=$(sed -n 's/.*readyz=\([^ ]*\).*/\1/p' <<<"$line")
-    leader=$(sed -n 's/.*leader=\([^ ]*\).*/\1/p' <<<"$line")
+    etcd="${BASH_REMATCH[1]}"
+    readyz="${BASH_REMATCH[2]}"
+    leader="${BASH_REMATCH[3]}"
     if [ "$etcd" = true ]; then BAD_ETCD[$n]=0; else BAD_ETCD[$n]=$((BAD_ETCD[$n] + 1)); fi
     if [ "$readyz" = 200 ]; then BAD_READYZ[$n]=0; else BAD_READYZ[$n]=$((BAD_READYZ[$n] + 1)); fi
-    if [ "$etcd" = true ] && [ "$readyz" = 200 ]; then HEALTHY[$n]=1; else HEALTHY[$n]=0; fi
+    if [[ "$leader" =~ ^[0-9]+$ ]]; then
+      BAD_LEADER[$n]=0
+    elif [ "$leader" != skip ]; then
+      BAD_LEADER[$n]=$((BAD_LEADER[$n] + 1))
+    fi
+    # leader を読めなかった回は健全とみなさない (開始判断・再開判断)
+    if [ "$etcd" = true ] && [ "$readyz" = 200 ] && { [ "$leader" = skip ] || [[ "$leader" =~ ^[0-9]+$ ]]; }; then HEALTHY[$n]=1; else HEALTHY[$n]=0; fi
     [ "${BAD_ETCD[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-etcd-unhealthy:$n}"
     [ "${BAD_READYZ[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-readyz-unhealthy:$n}"
+    [ "${BAD_LEADER[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-leader-missing:$n}"
     if [[ "$leader" =~ ^[0-9]+$ ]]; then
       if [[ "${LEADER[$n]}" =~ ^[0-9]+$ ]] && [ "$leader" -gt "${LEADER[$n]}" ]; then
         PROBE_ISSUE="${PROBE_ISSUE:-leader-change:$n}"
@@ -272,9 +282,12 @@ conflicts_readable() {
 }
 
 # ---- run lock (spec §5.1) ------------------------------------------------------
-# shanghai-1 → 2 → 3 の順に1台ずつ取り、run の終わりまで保持する。待ちは全体で LOCK_WAIT_S まで。不達の CP は飛ばす。
+# shanghai-1 → 2 → 3 の順に1台ずつ取り、run の終わりまで保持する。待ちは全体で LOCK_WAIT_S まで。
+# 不達の CP は飛ばして RUNLOCK_MISSING に入れる (その CP はこの run では Plan しない)。
+# 0=過半数を保持、1=待ち上限超え、2=保持が過半数未満 (fail-closed: run どうしの排他を確かめられない)
+RUNLOCK_MISSING=()
 acquire_run_locks() {
-  local n pid begin left
+  local n pid begin left held=0
   begin=$(now_ms)
   for n in "${NODES[@]}"; do
     left=$((LOCK_WAIT_S - ($(now_ms) - begin) / 1000))
@@ -286,10 +299,12 @@ acquire_run_locks() {
     while :; do
       if grep -q '^ACQUIRED' "$STATE/$n.runlock.out" 2>/dev/null; then
         RUNLOCK_PID[$n]=$pid
+        held=$((held + 1))
         event runlock "$n"
         break
       elif grep -q '^UNREACHABLE' "$STATE/$n.runlock.out" 2>/dev/null; then
         event runlock-unreachable "$n"
+        RUNLOCK_MISSING+=("$n")
         break
       elif ! kill -0 "$pid" 2>/dev/null; then
         event runlock-timeout "$n" "$(tr '\n' ' ' <"$STATE/$n.runlock.err" 2>/dev/null | cut -c1-200)"
@@ -298,10 +313,31 @@ acquire_run_locks() {
       sleep 0.1
     done
   done
+  if [ $((held * 2)) -le "${#NODES[@]}" ]; then
+    event runlock-minority "held=$held/${#NODES[@]}"
+    return 2
+  fi
   return 0
 }
 
-if ! acquire_run_locks; then
+runlock_missing() { # runlock_missing NODE -> 0 なら run lock を持てなかった CP
+  local m
+  for m in "${RUNLOCK_MISSING[@]}"; do [ "$m" = "$1" ] && return 0; done
+  return 1
+}
+
+acquire_run_locks
+RUNLOCK_RC=$?
+if [ "$RUNLOCK_RC" = 2 ]; then
+  echo "::warning::control plane plan run lock is held on less than a majority of control planes; no control plane plan runs (fail-closed)" >&2
+  for n in "${NODES[@]}"; do
+    if runlock_missing "$n"; then write_skip "$n" ssh-connectivity 1; else write_skip "$n" cp-plan-lock 0; fi
+    finish "$n" success
+  done
+  event end none failed=0
+  exit 0
+fi
+if [ "$RUNLOCK_RC" != 0 ]; then
   echo "::warning::could not take the control plane plan run lock within ${LOCK_WAIT_S}s; control plane plans are skipped" >&2
   for n in "${NODES[@]}"; do
     write_skip "$n" cp-plan-lock 0
@@ -310,6 +346,13 @@ if ! acquire_run_locks; then
   event end none failed=0
   exit 0
 fi
+
+# run lock を持てなかった CP は、後で届いてもこの run では Plan しない (従来の SSH 不達と同じ skip 記録)
+for n in "${RUNLOCK_MISSING[@]}"; do
+  echo "::warning::control plane $n was unreachable when taking the plan run lock; it is not planned in this run" >&2
+  write_skip "$n" ssh-connectivity 1
+  finish "$n" success
+done
 
 # run lock の保持プロセスがどれか終わっていれば 0 (その CP を RUNLOCK_LOST に)
 run_lock_lost() {
@@ -364,7 +407,10 @@ if [ "$MAX_PARALLEL" -gt 1 ]; then
       [ "$attempt" -lt "$ADMISSION_ATTEMPTS" ] && sleep "$PROBE_INTERVAL_S"
     done
     # 開始判断の欠測は見張りの連続回数に数えない
-    for n in "${NODES[@]}"; do BAD_PROBE[$n]=0; done
+    for n in "${NODES[@]}"; do
+      BAD_PROBE[$n]=0
+      BAD_LEADER[$n]=0
+    done
   fi
 fi
 LIMIT=1

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # BOXP-855: CP の健全性を1行で返す (spec §5.1)。
 #   usage: ansible-plan-cp-probe.sh NODE
-#   stdout: "etcd=true|false readyz=<HTTP code> leader=<etcd_server_leader_changes_seen_total|none>"
+#   stdout: "etcd=true|false readyz=<HTTP code> leader=<etcd_server_leader_changes_seen_total|skip|missing>"
+#   leader は取らない回が skip、取って読めなかった回が missing (supervisor は数値と skip 以外を「読めない」と数える)。
 # etcd /health は quorum を要する読み取り (etcd_health_gate.yml と同じ metrics port 2381)。
 # /readyz は system:public-info-viewer により未認証で読める (apiserver_goaway.yml)。
 # leader change の metrics は応答が大きいので5回に1回だけ取る。SSH は ControlMaster で使い回す。
@@ -24,10 +25,11 @@ want_leader=0
 remote='h=$(curl -s -m 2 http://127.0.0.1:2381/health 2>/dev/null)
 case "$h" in *"\"health\":\"true\""*) e=true ;; *) e=false ;; esac
 r=$(curl -sk -o /dev/null -w "%{http_code}" -m 2 https://127.0.0.1:6443/readyz 2>/dev/null)
-l=none
+l=skip
 if [ "'"$want_leader"'" = 1 ]; then
   l=$(curl -s -m 2 http://127.0.0.1:2381/metrics 2>/dev/null | awk "/^etcd_server_leader_changes_seen_total /{print \$2; exit}")
+  case "$l" in [0-9]*) ;; *) l=missing ;; esac
 fi
-echo "etcd=$e readyz=${r:-000} leader=${l:-none}"'
+echo "etcd=$e readyz=${r:-000} leader=${l:-missing}"'
 exec ssh -o ControlMaster=auto -o "ControlPath=$ctl_dir/%C" -o ControlPersist=900 \
   -o ConnectTimeout=5 -o BatchMode=yes "$ip" "$remote" </dev/null

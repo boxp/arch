@@ -93,6 +93,8 @@ cat >"$FAKES/runlock.sh" <<'EOF'
 #!/usr/bin/env bash
 node="$1"; wait="$2"
 if [ -f "$SCEN/$node.unreachable" ]; then echo UNREACHABLE; exit 2; fi
+# $SCEN/<node>.runlock-unreachable: run lock を取る時だけ不達 (後の CP lock・Plan では届く)
+if [ -f "$SCEN/$node.runlock-unreachable" ]; then echo UNREACHABLE; exit 2; fi
 drop=$(cat "$SCEN/$node.runlock-drop-after" 2>/dev/null || echo "")
 (while sleep 1 && echo hb; do :; done) |
   flock -w "$wait" "$LOCKDIR/$node.run.lock" bash -c 'echo "$0" >>"$SCEN/runlock-order"; echo ACQUIRED; if [ -n "$1" ]; then sleep "$1"; exit 0; fi; while IFS= read -r -t 120 _; do :; done' "$node" "$drop"
@@ -876,6 +878,118 @@ check "runlock-lost: supervisor exit 1" "1" "$SUP_RC"
 left=0
 for f in "$SCEN"/run/*.pid; do [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && left=$((left + 1)); done
 check "runlock-lost: no fake plan left" "0" "$left"
+
+# 32. run lock を取れなかった CP は、後で届いてもその run では Plan しない (spec §5.1 fail-closed)
+new_scenario runlock-unreachable-later
+touch "$SCEN/shanghai-1.runlock-unreachable"
+run_supervisor 3
+check "runlock-unreachable-later: shanghai-1 plan never ran" "no" "$(grep -qx shanghai-1 "$SCEN/finished" 2>/dev/null && echo yes || echo no)"
+check "runlock-unreachable-later: skip record" "ssh-connectivity" \
+  "$(jq -r .playbook "$SCEN/out/shanghai-1-ssh-connectivity.fmt.json" 2>/dev/null)"
+check "runlock-unreachable-later: unreachable count" "1" \
+  "$(jq -r '.stats["shanghai-1"].unreachable' "$SCEN/out/shanghai-1-ssh-connectivity.fmt.json" 2>/dev/null)"
+check "runlock-unreachable-later: others planned" "shanghai-2,shanghai-3" "$(sort "$SCEN/finished" 2>/dev/null | paste -sd,)"
+check "runlock-unreachable-later: statuses" "success,success,success" "$(all_status)"
+
+# 33. run lock の保持が過半数未満 -> CP を1台も Plan しない
+new_scenario runlock-minority
+touch "$SCEN/shanghai-2.runlock-unreachable" "$SCEN/shanghai-3.runlock-unreachable"
+run_supervisor 3
+check "runlock-minority: no plan ran" "0" "$(cat "$SCEN/finished" 2>/dev/null | wc -l | tr -d " ")"
+check "runlock-minority: skip records" "cp-plan-lock,ssh-connectivity,ssh-connectivity" \
+  "$(for n in 1 2 3; do for f in "$SCEN/out/shanghai-$n-"*.fmt.json; do [ -e "$f" ] && echo "$f"; done | sed 's/.*shanghai-[0-9]-\(.*\)\.fmt\.json/\1/'; done | paste -sd,)"
+check "runlock-minority: statuses" "success,success,success" "$(all_status)"
+check "runlock-minority: supervisor exit 0" "0" "$SUP_RC"
+
+# 34. 2つの run で違う CP が run lock 不達 (A は 1・3、B は 2) -> 過半数を持つ B だけが Plan し、重ならない
+LOCKDIR_OVERRIDE="$ROOT/shared-locks-q"
+new_scenario quorum-a
+SCEN_A="$SCEN"
+new_scenario quorum-b
+SCEN_B="$SCEN"
+unset LOCKDIR_OVERRIDE
+touch "$SCEN_A/shanghai-1.runlock-unreachable" "$SCEN_A/shanghai-3.runlock-unreachable" "$SCEN_B/shanghai-2.runlock-unreachable"
+for s in "$SCEN_A" "$SCEN_B"; do for n in 1 2 3; do echo 8 >"$s/shanghai-$n.ticks"; done; done
+: >"$ROOT/quorum-samples"
+quorum_sampler() {
+  while :; do
+    local line=""
+    for s in "$SCEN_A" "$SCEN_B"; do
+      for f in "$s"/run/*.pid; do
+        [ -e "$f" ] || continue
+        local pid st
+        pid=$(cat "$f" 2>/dev/null) || continue
+        st=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null) || continue
+        [ -n "$st" ] && [ "$st" != T ] && line="$line $(basename "$s"):$(basename "$f" | cut -d. -f1)"
+      done
+    done
+    echo "$line" >>"$ROOT/quorum-samples"
+    sleep 0.05
+  done
+}
+quorum_sampler &
+QSP=$!
+(
+  SCEN="$SCEN_A"
+  LOCKDIR="$ROOT/shared-locks-q"
+  export SCEN LOCKDIR
+  run_supervisor 3
+) &
+PA=$!
+(
+  SCEN="$SCEN_B"
+  LOCKDIR="$ROOT/shared-locks-q"
+  export SCEN LOCKDIR
+  run_supervisor 3
+) &
+PB=$!
+wait "$PA" "$PB"
+kill "$QSP" 2>/dev/null
+wait "$QSP" 2>/dev/null
+SCEN="$SCEN_B"
+check "quorum: plans of the two runs never at once" "no" \
+  "$(grep -q "quorum-a:.*quorum-b:\|quorum-b:.*quorum-a:" "$ROOT/quorum-samples" && echo yes || echo no)"
+check "quorum: run A (minority) planned nothing" "0" "$(cat "$SCEN_A/finished" 2>/dev/null | wc -l | tr -d " ")"
+check "quorum: run B planned only its run-locked CPs" "shanghai-1,shanghai-3" "$(sort "$SCEN_B/finished" 2>/dev/null | paste -sd,)"
+
+# 35. 並列中に leader metrics が2回続けて読めない -> degrade (監視欠測)
+new_scenario degrade-leader-missing
+for n in 1 2 3; do echo 25 >"$SCEN/shanghai-$n.ticks"; done
+(
+  sleep 1.0
+  echo "etcd=true readyz=200 leader=missing" >"$SCEN/shanghai-2.probe"
+) &
+run_supervisor 3
+check "degrade-leader-missing: reason" "leader-missing:shanghai-2" "$(event_field degrade)"
+check "degrade-leader-missing: <=1 running after degrade" "1" "$(max_running_after_degrade)"
+wait
+
+# 36. 開始判断で leader metrics が読めない CP は健全とみなさない -> 直列
+new_scenario admission-leader-missing
+echo "etcd=true readyz=200 leader=missing" >"$SCEN/shanghai-1.probe"
+run_supervisor 3 CP_PLAN_RESUME_HEALTH_WAIT_SECONDS=1
+check "admission-leader-missing: mode" "serial" "$(event_field mode)"
+check "admission-leader-missing: reason" "unhealthy-at-start:shanghai-1" \
+  "$(awk -F'\t' '$2=="mode"{print $4; exit}' "$SCEN/state/events.tsv")"
+
+# 37. 形の合わない probe 行は欠測 -> 2回続けば degrade (probe-missing)
+new_scenario degrade-malformed
+for n in 1 2 3; do echo 25 >"$SCEN/shanghai-$n.ticks"; done
+(
+  sleep 1.0
+  echo "etcd=true readyz=200" >"$SCEN/shanghai-3.probe"
+) &
+run_supervisor 3
+check "degrade-malformed: reason" "probe-missing:shanghai-3" "$(event_field degrade)"
+wait
+
+# 38. leader を取らない回 (leader=skip) は正常 -> 並列のまま
+new_scenario leader-skip
+for n in 1 2 3; do echo "etcd=true readyz=200 leader=skip" >"$SCEN/shanghai-$n.probe"; done
+run_supervisor 3
+check "leader-skip: mode is parallel" "parallel" "$(event_field mode)"
+check "leader-skip: no degrade" "" "$(event_field degrade)"
+check "leader-skip: all success" "success,success,success" "$(all_status)"
 
 # 18. 上限の値が不正 -> 直列にする (安全側)
 new_scenario bad-max
