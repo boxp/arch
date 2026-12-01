@@ -17,7 +17,8 @@ on:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    # 直列でも 3台 × (lock 待ち + Plan) が収まる長さ。CP ごとの上限は supervisor が持つ。
+    # supervisor は開始から CP_PLAN_DEADLINE_SECONDS (6300秒) で未完了の CP を cancelled にして終わる。
+    # 直列・degrade で CP ごとの上限 (45分) や lock 待ち (40分) が重なっても、job の打ち切りで status が欠けない。
     timeout-minutes: 120
     permissions:
       id-token: write
@@ -128,6 +129,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CP_PLAN_MAX_PARALLEL: ${{ inputs.max_parallel }}
+          CP_PLAN_DEADLINE_SECONDS: "6300"
           CP_PLAN_OUTPUT_DIR: ansible/plan_outputs
           CP_PLAN_STATE_DIR: ${{ runner.temp }}/cp-plan-supervisor
         run: .github/scripts/ansible-plan-cp-supervisor.sh

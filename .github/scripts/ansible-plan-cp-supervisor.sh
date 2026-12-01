@@ -36,6 +36,8 @@ CONFLICT_INTERVAL_MS=$(to_ms "${CP_PLAN_CONFLICT_INTERVAL_SECONDS:-30}")
 LOCK_WAIT_S="${CP_PLAN_LOCK_WAIT_SECONDS:-2400}"
 NODE_TIMEOUT_MS=$(to_ms "${CP_PLAN_NODE_TIMEOUT_SECONDS:-2700}")
 RESUME_WAIT_MS=$(to_ms "${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}")
+# 全体の締め切り (job 上限 120分から準備・後始末の分を引く)。過ぎたら未完了の CP は cancelled (spec §5.1)
+DEADLINE_MS=$(to_ms "${CP_PLAN_DEADLINE_SECONDS:-6300}")
 # 2回続けて異常なら degrade (BOXP-850 §5: 1s×3 では検出前に健全 member へ影響が出たため短くする)
 BAD_THRESHOLD="${CP_PLAN_BAD_PROBE_THRESHOLD:-2}"
 # 開始判断の probe 回数。初回 SSH 確立 (5〜30秒) で欠測になるため、欠測だけの回は確かめ直す (spec §5.1)
@@ -303,6 +305,23 @@ while :; do
   [ "$remaining" -eq 0 ] && break
 
   now=$(now_ms)
+  if [ $((now - T0)) -ge "$DEADLINE_MS" ]; then
+    event deadline "$((now - T0))"
+    echo "::warning::control plane plan reached the overall deadline; unfinished nodes are cancelled" >&2
+    for n in "${NODES[@]}"; do
+      case "${ST[$n]}" in
+        running | stopped)
+          kill_group CONT "${WORK_PID[$n]}"
+          kill_group TERM "${WORK_PID[$n]}"
+          sleep 0.2
+          kill_group KILL "${WORK_PID[$n]}"
+          finish "$n" cancelled
+          ;;
+        locking | pending) finish "$n" cancelled ;;
+      esac
+    done
+    break
+  fi
   # 1. 終わった Plan・時間切れ
   for n in "${NODES[@]}"; do
     case "${ST[$n]}" in

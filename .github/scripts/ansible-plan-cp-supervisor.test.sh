@@ -512,6 +512,18 @@ check "quiet-wait-exceeded: resume reason" "quiet-wait-exceeded" \
   "$(awk -F'\t' '$2=="resume" && $3=="shanghai-2"{print $4; exit}' "$SCEN/state/events.tsv")"
 check "quiet-wait-exceeded: all success" "success,success,success" "$(all_status)"
 
+# 25. 全体の締め切りを過ぎた -> 未完了の CP は止めて cancelled、全 CP の status が残る (spec §5.1/§5.3)
+new_scenario deadline
+echo 100 >"$SCEN/shanghai-1.ticks"
+run_supervisor 1 CP_PLAN_DEADLINE_SECONDS=2
+check "deadline: event" "deadline" "$(awk -F'\t' '$2=="deadline"{print $2; exit}' "$SCEN/state/events.tsv")"
+check "deadline: statuses" "cancelled,cancelled,cancelled" "$(all_status)"
+check "deadline: supervisor exit 1" "1" "$SUP_RC"
+check "deadline: finished within a few seconds" "yes" "$([ "$(awk -F'\t' '$2=="end"{print $1}' "$SCEN/state/events.tsv")" -lt 6000 ] && echo yes || echo no)"
+left=0
+for f in "$SCEN"/run/*.pid; do [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && left=$((left + 1)); done
+check "deadline: no fake plan left" "0" "$left"
+
 # 18. 上限の値が不正 -> 直列にする (安全側)
 new_scenario bad-max
 run_supervisor 7
