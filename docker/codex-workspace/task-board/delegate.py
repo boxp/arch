@@ -16,8 +16,16 @@ REASONS = {'small-task', 'shared-context', 'elevated-permissions', 'final-judgme
 def evidence_path():
     return Path(os.environ['TASK_BOARD_DELEGATION_EVIDENCE'])
 
+# BOXP-881: the Sol route (codex-sol / codex-full) that an agent may pick for a
+# delegated subtask with CODEX_TASK_BOARD_MODEL. Keep in sync with the runner's
+# assignee->model; rollback target is gpt-6.1-sol.
+SOL_MODEL = 'gpt-6.2-sol'
+
 def model():
     return os.environ.get('CODEX_TASK_BOARD_MODEL') or 'gpt-6.1-terra'
+
+def accepted_models():
+    return {model(), SOL_MODEL}
 
 def session_model(thread):
     if not isinstance(thread, str) or not __import__('re').fullmatch(r'[0-9a-fA-F-]{36}', thread):
@@ -55,8 +63,8 @@ def verify():
         if data.get('kind') == 'exempt':
             return data.get('reason') in REASONS
         return (data.get('kind') == 'delegated' and data.get('exit') == 0
-                and data.get('completed') is True and data.get('model') == model()
-                and all(m == model() for m in (session_model(data.get('thread')) or [None])))
+                and data.get('completed') is True and data.get('model') in accepted_models()
+                and all(m == data.get('model') for m in (session_model(data.get('thread')) or [None])))
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
