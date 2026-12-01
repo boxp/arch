@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
 import {
   githubNoteUrl,
   noteLinkElement,
@@ -157,5 +158,47 @@ describe('ノートリンクの表示', () => {
     expect(wrap.children.map((c) => c.href)).toEqual([obsidianNoteUrl('Tickets/BOXP-1.md'), `${GH}Tickets/BOXP-1.md`])
     expect(noteLinkElement(doc, '../x.md', 'x', 'github')).toBeUndefined()
     expect(obsidianNotePath(wrap.children[0].href)).toBe('Tickets/BOXP-1.md')
+  })
+})
+
+// BOXP-879 改訂（本人の実画面の指摘）: 主リンクの印と副リンクは同じ枠付きの押しボタン。既定の区別は印の塗りと太字だけ。
+describe('BOXP-879 印と副リンクの見た目', () => {
+  const css = readFileSync('src/home/style.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+  function decls(selector: string): Record<string, string> {
+    const out: Record<string, string> = {}
+    for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (!m[1].split(',').some((s) => s.trim() === selector)) continue
+      for (const d of m[2].split(';')) {
+        const i = d.indexOf(':')
+        if (i > 0) out[d.slice(0, i).trim()] = d.slice(i + 1).trim()
+      }
+    }
+    return out
+  }
+  const badge = decls('.obsidian-note-badge'),
+    alt = decls('.note-alt')
+  it('文字サイズ・余白・枠線・角丸・高さ・改行しないことが揃っている', () => {
+    for (const p of ['font-size', 'padding', 'border', 'border-radius', 'min-height', 'line-height', 'white-space']) {
+      expect(badge[p], p).toBeDefined()
+      expect(alt[p], p).toBe(badge[p])
+    }
+    expect(alt.border).toMatch(/1px solid/)
+    expect(alt['white-space']).toBe('nowrap')
+  })
+  it('押せる高さは 28px 以上で、副リンクは下線だけの文字にしない', () => {
+    expect(Number.parseFloat(alt['min-height'])).toBeGreaterThanOrEqual(28)
+    expect(alt['min-height']).toMatch(/px$/)
+    expect(alt['text-decoration']).toBe('none')
+  })
+  it('既定の区別: 主リンクの印だけ塗りと太字、副リンクは枠だけ', () => {
+    expect(badge.background).toBeDefined()
+    expect(badge['font-weight']).toMatch(/^(600|700|bold)$/)
+    expect(alt.background ?? 'none').toMatch(/^(none|transparent)$/)
+    expect(alt['font-weight'] ?? 'normal').not.toMatch(/^(600|700|bold)$/)
+  })
+  it('枠ごと折り返し、枠どうしの間を空ける', () => {
+    const wrap = decls('.note-link')
+    expect(wrap['flex-wrap']).toBe('wrap')
+    expect(wrap.gap).toBeDefined()
   })
 })
