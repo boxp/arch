@@ -121,7 +121,8 @@
                      (sh "sudo" "-n" "sh" "-c" (str "echo 0 > " port "/disable")))
      :wait-device (fn []
                     (loop [i 0]
-                      (let [blk (first (fs/glob usb "*/host*/target*/*/block/*"))]
+                      ;; 3-5 は symlink。fs/glob は symlink の根をたどらないので実体のパスから探す
+                      (let [blk (when (fs/exists? usb) (first (fs/glob (fs/real-path usb) "*/host*/target*/*/block/*")))]
                         (cond
                           (and (= u/device-id (id)) blk)
                           (let [dev (str "/dev/" (fs/file-name blk))
