@@ -64,6 +64,21 @@
           (and (= mode :clock) (= v (:clock-name ctx)) (= (:clock-sha ctx) (dev ctx :sha v))) :clock
           (and (= v wait-name) (= (:wait-sha ctx) (dev ctx :sha v))) :wait)))))
 
+(defn- umount-ok?
+  "R5: アンマウントに失敗したら false。マウント中の端末は取り出さない。"
+  [ctx]
+  (try (dev ctx :umount!) true
+       (catch Exception e (log ctx "umount failed; not ejecting" (ex-message e)) false)))
+
+(defn- prepare
+  "mode の動画だけにして R3 を確かめ、eject してよい種類を返す（だめなら nil）。"
+  [ctx mode]
+  (let [fb (when (= mode :wait)
+             (try (fallback! ctx) true
+                  (catch Exception e (log ctx "fallback failed:" (ex-message e)) false)))]
+    (or (try (ejectable ctx mode) (catch Exception _ nil))
+        (do (log ctx "R3 not satisfied (screen stays on 接続中)" (pr-str fb)) nil))))
+
 (defn run!
   "1 回の差し替え。戻り値 {:result kw :shown :clock|:wait|nil :ready-sec n}。例外は投げない。"
   [ctx]
@@ -78,33 +93,40 @@
       (let [start (now)
             d (try (when (= state "not attached") (dev ctx :toggle-port!))
                    (dev ctx :wait-device)
-                   (catch Exception e (log ctx "port5 toggle / wait failed" (ex-message e)) nil))]
+                   (catch Exception e (log ctx "port5 toggle / wait failed" (ex-message e)) nil))
+            mount! #(try (dev ctx :mount! (:dev d)) true
+                         (catch Exception e (log ctx "mount failed" (ex-message e)) false))]
         (cond
           (nil? d) (do (log ctx "701 did not appear") {:result :no-device})
           (not (and (= device-id (:id d)) (= device-label (:label d)) (= device-uuid (:uuid d))))
           (do (log ctx "unexpected device" (pr-str d)) {:result :wrong-device})
+          (not (mount!)) {:result :mount-failed}
           :else
-          (let [mounted (try (dev ctx :mount! (:dev d)) true
-                             (catch Exception e (log ctx "mount failed" (ex-message e)) false))]
-            (if-not mounted
-              {:result :mount-failed}
-              (let [wrote (try (write-clock! ctx) true
-                               (catch Exception e (log ctx "write failed:" (ex-message e)) false))
-                    mode (if (and wrote (not (late?))) :clock :wait)
-                    _ (when (and wrote (= mode :wait)) (log ctx "late; showing wait video"))
-                    fb (when (= mode :wait)
-                         (try (fallback! ctx) true
-                              (catch Exception e (log ctx "fallback failed:" (ex-message e)) false)))
-                    shown (try (ejectable ctx mode) (catch Exception _ nil))
-                    ready (now)]
-                (try (dev ctx :umount!) (catch Exception e (log ctx "umount failed" (ex-message e))))
-                (if-not shown
-                  (do (log ctx "R3 not satisfied; not ejecting (screen stays on 接続中)" (pr-str fb))
-                      {:result :not-ejected :ready-sec (- ready start)})
+          (let [wrote (try (write-clock! ctx) true
+                           (catch Exception e (log ctx "write failed:" (ex-message e)) false))
+                mode (if (and wrote (not (late?))) :clock :wait)
+                _ (when (and wrote (= mode :wait)) (log ctx "late; showing wait video"))
+                shown (prepare ctx mode)
+                ready (now)
+                ;; [見せる種類 アンマウント済みか]
+                [shown unmounted]
+                (if-not (umount-ok? ctx)
+                  [shown false]
                   (do (when (= shown :clock) (sleep-until (- t0 delta)))
-                      (try (dev ctx :eject! (:dev d))
-                           (log ctx "ejected showing" (name shown))
-                           {:result (if (= shown :clock) :ok :wait) :shown shown :ready-sec (- ready start)}
-                           (catch Exception e
-                             (log ctx "eject failed" (ex-message e))
-                             {:result :eject-failed :ready-sec (- ready start)}))))))))))))
+                      ;; R3: アンマウントや待ちで T0+5 秒を過ぎたら時計動画は出さず、更新待ち動画に替える
+                      (if (and (= shown :clock) (late?))
+                        (do (log ctx "late before eject; switching to wait video")
+                            (if (mount!)
+                              (let [s (prepare ctx :wait)] [s (umount-ok? ctx)])
+                              [nil true]))
+                        [shown true])))]
+            (cond
+              (not unmounted) {:result :umount-failed :ready-sec (- ready start)}
+              (not shown) {:result :not-ejected :ready-sec (- ready start)}
+              :else
+              (try (dev ctx :eject! (:dev d))
+                   (log ctx "ejected showing" (name shown))
+                   {:result (if (= shown :clock) :ok :wait) :shown shown :ready-sec (- ready start)}
+                   (catch Exception e
+                     (log ctx "eject failed" (ex-message e))
+                     {:result :eject-failed :ready-sec (- ready start)})))))))))

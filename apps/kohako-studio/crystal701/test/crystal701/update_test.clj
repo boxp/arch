@@ -11,7 +11,7 @@
 
 (defn fake
   "opts: :port {:state :id} :appear dev|nil :fail #{op} :corrupt #{name} :clock-at 書込にかかる秒 :files 初期の端末
-  :base-copy-sha"
+  :base-copy-sha :umount-sec アンマウントにかかる秒"
   [opts]
   (let [st (atom {:files (or (:files opts) {"kohako-idle-home.mp4" "IDLE" "PICTURES/a.jpg" "JPG"})
                   :clock (- t0 60) :ops [] :mounted false :ejected nil})
@@ -29,7 +29,8 @@
                  :toggle-port! (fn [] (op! :toggle))
                  :wait-device (fn [] (op! :wait) (if (contains? opts :appear) (:appear opts) good-dev))
                  :mount! (fn [_] (op! :mount) (swap! st assoc :mounted true))
-                 :umount! (fn [] (op! :umount) (swap! st assoc :mounted false))
+                 :umount! (fn [] (op! :umount)
+                            (swap! st #(-> % (assoc :mounted false) (update :clock + (get opts :umount-sec 0)))))
                  :list (fn [] (op! :list) (root))
                  :sha (fn [n] (op! :sha) (sha (get-in @st [:files n])))
                  :base-copy-sha (fn [] (get opts :base-copy-sha "i-sha"))
@@ -124,4 +125,31 @@
         (is (not= :threw (:result r)) "例外を外へ出さない")
         (is (r3-holds? res) (pr-str r (:files st)))
         (is (= "JPG" (get-in st [:files "PICTURES/a.jpg"])) "R7")
-        (when-not (= k :umount) (is (false? (:mounted st))))))))
+        (if (= k :umount)
+          (is (nil? (:ejected st)) "R5: アンマウントできなければ eject しない")
+          (is (false? (:mounted st))))))))
+
+(deftest umount-failure-never-ejects
+  (let [[r st] (run {:fail #{:umount}})]
+    (is (= :umount-failed (:result r)))
+    (is (nil? (:ejected st)))
+    (is (not (some #{:eject} (:ops st))))))
+
+(deftest late-after-umount-switches-to-wait
+  (testing "入替完了は T0+4 秒だが、アンマウントに 3 秒かかり T0+7 秒 → 時計動画を出さず更新待ち動画で eject"
+    (let [[r st] (run {:clock-at 64 :umount-sec 3})]
+      (is (= :wait (:result r)))
+      (is (= ["kohako-wait.mp4"] (root-videos st)))
+      (is (false? (:mounted st)))
+      (is (r3-holds? [r st]))))
+  (testing "その再マウントも失敗 → eject しない"
+    (let [{:keys [st ctx]} (fake {:clock-at 64 :umount-sec 3})
+          n (atom 0)
+          ctx (update-in ctx [:dev :mount!] (fn [f] (fn [d] (when (= 2 (swap! n inc)) (throw (ex-info "x" {}))) (f d))))
+          r (u/run! ctx)]
+      (is (= :not-ejected (:result r)))
+      (is (nil? (:ejected @st)))))
+  (testing "アンマウントに 30 秒かかっても T0 前に終われば時計動画"
+    (let [[r st] (run {:umount-sec 30})]
+      (is (= :ok (:result r)))
+      (is (= t0 (second (:ejected st)))))))

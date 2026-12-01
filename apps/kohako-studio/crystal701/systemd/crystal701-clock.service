@@ -8,5 +8,6 @@ User=boxp
 Group=boxp
 Nice=10
 Environment=CRYSTAL701_HOME=/home/boxp/crystal701
-ExecStart=/usr/bin/flock -n /home/boxp/crystal701/state/lock /home/boxp/crystal701/bin/bb -cp /home/boxp/crystal701/app/src -m crystal701.main run
+# 重ねない仕組み(R8)は crystal701.main の with-lock（手動 run にも効く）
+ExecStart=/home/boxp/crystal701/bin/bb -cp /home/boxp/crystal701/app/src -m crystal701.main run
 TimeoutStartSec=540

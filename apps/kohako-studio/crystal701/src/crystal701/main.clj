@@ -132,7 +132,11 @@
                             {:dev dev :id (id) :label (kv "LABEL") :uuid (kv "UUID")})
                           (>= i 40) nil
                           :else (do (Thread/sleep 500) (recur (inc i)))))))
-     :mount! (fn [dev] (sh "sudo" "-n" "mount" "-t" "vfat" "-o" "uid=1000,gid=1000,umask=077,iocharset=utf8,noexec,nosuid,nodev" dev mnt))
+     :mount! (fn [dev]
+               ;; 前回アンマウントに失敗して残ったマウントは、先に外してから付け直す（外せなければ mount-failed）
+               (when (zero? (:exit (p/shell {:continue true :out :string :err :string} "mountpoint" "-q" mnt)))
+                 (sh "sudo" "-n" "umount" mnt))
+               (sh "sudo" "-n" "mount" "-t" "vfat" "-o" "uid=1000,gid=1000,umask=077,iocharset=utf8,noexec,nosuid,nodev" dev mnt))
      :umount! (fn [] (sh "sudo" "-n" "umount" mnt))
      :list (fn [] (vec (sort (map fs/file-name (fs/list-dir mnt)))))
      :sha (fn [n] (or (@shas n)
@@ -147,6 +151,19 @@
      :eject! (fn [dev] (sh "sudo" "-n" "eject" dev))}))
 
 ;; ---------- 入口 ----------
+
+(defn with-lock
+  "R8: 手動の run と timer の run を重ねない。state/lock の排他ロック（fcntl）を取れなければ何もせず終える。
+  ロックはプロセス終了（System/exit を含む）で OS が外す。"
+  [f]
+  (let [lf (fs/file home "state" "lock")]
+    (fs/create-dirs (fs/parent lf))
+    (with-open [ch (java.nio.channels.FileChannel/open
+                    (.toPath lf) (into-array java.nio.file.OpenOption
+                                             [java.nio.file.StandardOpenOption/CREATE java.nio.file.StandardOpenOption/WRITE]))]
+      (if (.tryLock ch)
+        (f)
+        (do (log "another run holds" (str lf) "; exiting without touching 701") (System/exit 75))))))
 
 (defn state-file [] (fs/file home "state" "last.edn"))
 (defn read-state [] (let [f (state-file)] (when (fs/exists? f) (edn/read-string (slurp f)))))
@@ -185,8 +202,8 @@
 (defn -main [& args]
   (let [flags {:seconds (some #{"--seconds"} args) :no-device (some #{"--no-device"} args)}]
     (case (first args)
-      "prepare-wait" (prepare-wait! (cfg))
-      "run" (run! flags)
+      "prepare-wait" (with-lock #(prepare-wait! (cfg)))
+      "run" (with-lock #(run! flags))
       "preview" (let [t (long (now))]
                   (render-png (merge (status-now (cfg) t) {:date (v/date-label t) :clock (v/hhmm t)}) (fs/file (second args))))
       (do (println "usage: <prepare-wait|run|preview OUT.png> [--seconds] [--no-device]") (System/exit 64)))))
