@@ -67,6 +67,7 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
 - 本人・helper の移動が sweep の **1 回の書き込みの最中** に入ること。sweep のカード・frontmatter の書き込みは helper と同じ lock の中で「レーンと rev が期待どおりのときだけ」書く（`*expect-card*`）ので、
   割り込みは「書き込みの間」に入ったのと同じになり、それは `xa`/`xb` の後の移動として手順に含まれる。単体テスト「R6: a helper move during the sweep is kept」も見る。
 - run の開始の配線（`process-card!` が `:implement` で `consume-recheck!` を呼ぶこと）。再生は `consume-recheck!` を直接呼ぶ。
+- 実行候補の選定（`candidate-cards`）。モデルは中断を 1 手で表すので「書きかけの遷移（`reserve`・`cancel`・`blocking` の write-ahead）が残る票を候補にしない」は単体テスト「P1 reserve from Ready interrupted」「wait-cancel written ahead over a fired Ready card」で見る。
 - run の結果から Waiting へ入る経路（R1 の C3〜C5、flag `CODEX_TASK_BOARD_WAITING_LANE`）は後続の変更で足す。そのとき `enter` 操作をモデルに加える。
 
 ## TLA+ を使うか

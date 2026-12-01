@@ -7973,11 +7973,14 @@
   (let [cards (parse-board-cards (vec (read-lines (board-path))))
         duplicates (duplicate-ids! cards)
         held (held-ticket-ids! cards)
-        ;; A wait-cancel written ahead but not finished yet (the sweep of this
-        ;; tick failed on it) must not start a run on a card the hand-back had
-        ;; already put in Ready (review P1, 6th); the next sweep finishes it.
+        ;; A wait transition written ahead but not finished yet (the sweep of this
+        ;; tick failed on it) must not start a run: a wait-cancel over a card the
+        ;; hand-back had already put in Ready (review P1, 6th), or a wait-reserve
+        ;; of a Ready card whose move to Waiting did not land (review P1, 7th).
+        ;; Any unfinished write-ahead (:reserve, :cancel, :blocking) counts. The
+        ;; next sweep finishes it; the reserved conditions then decide.
         cancelling (with-recheck-lock
-                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (:cancel r))] t)))]
+                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (some r [:reserve :cancel :blocking]))] t)))]
     (->> cards
          (filter (fn [{:keys [ticket-id status] :as card}]
                    (and (not (duplicates ticket-id)) (not (cancelling ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
@@ -11108,6 +11111,33 @@
           (sweep-waits!)
           (check (str "P1 reserve interrupted " label ": the reserved time condition still resumes the card")
                  (and (= :fired (:state (rec-of "BOXP-1"))) (= "ready" (:status (card-of "BOXP-1"))) (empty? @events))))
+        ;; review P1 (7th): a Ready card whose wait-reserve was interrupted after the
+        ;; record was saved (and whose sweep fails to move it too) is not a run candidate
+        ;; until the move to Waiting is finished; the reserved conditions still decide.
+        (doseq [[label crash] [["at the card" :card] ["at the frontmatter" :fm]]]
+          (setup! true [["BOXP-1" "ready" "claude-opus" "r0"]])
+          (check (str "P1 reserve from Ready interrupted " label ": a candidate before the reserve")
+                 (some #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+          (let [orig-fm update-frontmatter! orig-move move-card!
+                fail! (fn [] (with-redefs [update-frontmatter! (fn [t u] (if (and (= :fm crash) (= "waiting" (:status u))) (throw (ex-info "crash" {})) (orig-fm t u)))
+                                           move-card! (fn [t st & a] (if (and (= :card crash) (= "waiting" st)) (throw (ex-info "crash" {})) (apply orig-move t st a)))]
+                               (try (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"}) (catch Exception _ nil))
+                               (try (sweep-waits!) (catch Exception _ nil))))]
+            (fail!))
+          (check (str "P1 reserve from Ready interrupted " label ": the record keeps the write-ahead")
+                 (and (= :pending (:state (rec-of "BOXP-1"))) (some? (:reserve (rec-of "BOXP-1")))))
+          (check (str "P1 reserve from Ready interrupted " label ": not a run candidate while the reserve is unfinished")
+                 (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+          (sweep-waits!)
+          (check (str "P1 reserve from Ready interrupted " label ": the sweep finishes it to Waiting, still not a candidate")
+                 (and (= "waiting" (:status (card-of "BOXP-1")) (:status (ticket-frontmatter "BOXP-1")))
+                      (nil? (:reserve (rec-of "BOXP-1")))
+                      (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards))))
+          (reset! clk (.plusSeconds t0 (* 2 3600)))
+          (sweep-waits!)
+          (check (str "P1 reserve from Ready interrupted " label ": the reserved time condition resumes it once")
+                 (and (= :fired (:state (rec-of "BOXP-1"))) (= "ready" (:status (card-of "BOXP-1")))
+                      (some #(= "BOXP-1" (:ticket-id %)) (candidate-cards)) (empty? @events))))
         ;; R6 inside one sweep: a helper move (which does not take the ticket guard)
         ;; landing between the write-ahead and the card write is not overwritten.
         (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
