@@ -1,0 +1,11 @@
+[Unit]
+Description=Crystal701 clock/status video update every 10 minutes (BOXP-888)
+
+[Timer]
+# T0 = 次の 10 分ちょうど。2 分前に始めて、取得・生成を 701 に触れる前に済ませる。
+OnCalendar=*-*-* *:08,18,28,38,48,58:00
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
