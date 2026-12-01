@@ -82,9 +82,9 @@
 ;; 必須 field 欠落・不正型・未知値・不正時刻・ディレクトリ不一致の summary は読めない run (unreadable) として扱い、
 ;; その task を v1 集計から除外する (`{}` を :status nil の正常 run にしない)。
 (def summary-enums
-  {:status #{"done" "closed" "succeeded" "retrying" "accepted" "blocked" "interrupted" "review" "ready" "backlog" "failed" "in-progress" "running" "duplicate" "hold" "cancelled" "superseded"}
+  {:status #{"done" "closed" "succeeded" "retrying" "accepted" "blocked" "waiting" "interrupted" "review" "ready" "backlog" "failed" "in-progress" "running" "duplicate" "hold" "cancelled" "superseded"}
    :action #{"implement" "groom" "review-fix" "blocked-retry" "docs-edit" "docs-groom"}
-   :result #{"review" "continue" "owner-acceptance" "blocked" "done" "ready"}})
+   :result #{"review" "continue" "owner-acceptance" "blocked" "waiting" "done" "ready"}})
 
 (defn parse-inst [s] (try (java.time.Instant/parse s) (catch Exception _ nil)))
 

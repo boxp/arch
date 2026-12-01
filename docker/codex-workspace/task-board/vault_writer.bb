@@ -31,7 +31,10 @@
    "Done" "done"})
 
 ;; BOXP-395: Review is retired as a destination; a leftover card can still be moved out.
-(def ^:private source-lanes (conj (set (keys lane->status)) "Review"))
+;; BOXP-883: Waiting is a source only. A Waiting card must carry exactly one wait
+;; record, which only the runner's wait-reserve writes, so the writer moves a card
+;; out of Waiting (an Owner or helper taking it back) but never into it.
+(def ^:private source-lanes (conj (set (keys lane->status)) "Review" "Waiting"))
 
 (def ^:private diagnostic-codes
   {:ok "ok"
@@ -191,7 +194,9 @@
 
 (defn- normalize-card-line [line status today]
   (let [line (str/replace line #"^\s*-\s+\[[ xX]\]" (if (= "done" status) "- [x]" "- [ ]"))
-        line (replace-or-add-attr line "status" status)]
+        line (replace-or-add-attr line "status" status)
+        ;; BOXP-883: the wait:: summary belongs to a Waiting card only (runner's rule).
+        line (if (= "waiting" status) line (remove-attr line "wait"))]
     (if (= "done" status)
       (if (re-find #"(?:^|\s)done::[^\s]+" line) line (replace-or-add-attr line "done" today))
       (remove-attr line "done"))))
