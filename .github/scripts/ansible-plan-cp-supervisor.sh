@@ -532,6 +532,14 @@ force_stop() { # force_stop NODE  (CONT→TERM→KILL。CP 上のモジュール
   QUIET[$1]=0
 }
 
+# 並列中か: mode が parallel、または mode に関わらず Plan が2台以上実行中 (yield 後も lock を持つ Plan は並列のまま続くため)
+multi_running() {
+  local n c=0
+  [ "$MODE" = parallel ] && return 0
+  for n in "${NODES[@]}"; do [ "${ST[$n]}" = running ] && c=$((c + 1)); done
+  [ "$c" -ge 2 ]
+}
+
 # ---- main loop ---------------------------------------------------------------
 LAST_CONFLICT_MS=$(now_ms)
 IDLE_SINCE_MS=""
@@ -654,11 +662,11 @@ while :; do
         YIELD=0
         event unyield
       fi
-    elif [ "$MODE" = parallel ] && [ -n "$CONFLICT_ISSUE" ]; then
+    elif multi_running && [ -n "$CONFLICT_ISSUE" ]; then
       degrade "$CONFLICT_ISSUE"
     fi
   fi
-  if [ "$MODE" = parallel ] && [ -n "$PROBE_ISSUE" ]; then
+  if multi_running && [ -n "$PROBE_ISSUE" ]; then
     degrade "$PROBE_ISSUE"
   fi
 

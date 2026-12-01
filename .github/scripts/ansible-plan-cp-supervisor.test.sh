@@ -27,6 +27,16 @@ check() { # check NAME EXPECTED ACTUAL
   if [ "$2" = "$3" ]; then ok "$1"; else ng "$1 (expected '$2', got '$3')"; fi
 }
 
+# 偽 Plan が N 本以上始まるまで待つ (最大 20 秒)
+wait_started() {
+  local i
+  for ((i = 0; i < 400; i++)); do
+    set -- "$1" "$SCEN"/run/*.pid
+    [ -e "$2" ] && [ $(($# - 1)) -ge "$1" ] && return 0
+    sleep 0.05
+  done
+}
+
 # ---- fakes -------------------------------------------------------------------
 FAKES="$ROOT/fakes"
 mkdir -p "$FAKES"
@@ -376,7 +386,8 @@ echo 25 >"$SCEN/shanghai-1.ticks"
 echo 25 >"$SCEN/shanghai-2.ticks"
 echo 25 >"$SCEN/shanghai-3.ticks"
 (
-  sleep 1.0
+  # 3台とも始まってから Apply を出す (起動の遅れで yield が3台目の開始より先になると例の前提が崩れる)
+  wait_started 3
   echo "apply-ansible-running:9" >"$SCEN/conflict"
   sleep 3.0
   rm -f "$SCEN/conflict"
@@ -387,6 +398,28 @@ check "parallel-apply: yield reason" "conflict:apply-ansible-running:9" "$(event
 check "parallel-apply: no hold, no stop" "|" "$(event_field hold)|$(event_field stop)"
 check "parallel-apply: 3 keep running during yield" "3" "$(max_running_between "$(first_ms yield)" "$(($(first_ms yield) + 800))")"
 check "parallel-apply: all success" "success,success,success" "$(all_status)"
+
+# 9a. 並列中に Apply の run で yield した後に異常が起きても degrade する (spec §5.1: mode に関わらず2台以上実行中なら見張る)
+new_scenario yield-then-unhealthy
+echo 30 >"$SCEN/shanghai-1.ticks"
+echo 30 >"$SCEN/shanghai-2.ticks"
+echo 30 >"$SCEN/shanghai-3.ticks"
+(
+  wait_started 3
+  echo "apply-ansible-running:11" >"$SCEN/conflict"
+  sleep 0.8
+  echo "etcd=false readyz=200 leader=0" >"$SCEN/shanghai-2.probe"
+  sleep 0.8
+  rm -f "$SCEN/shanghai-2.probe"
+  sleep 4.0
+  rm -f "$SCEN/conflict"
+) &
+run_supervisor 3
+wait
+check "yield-then-unhealthy: yield seen" "conflict:apply-ansible-running:11" "$(event_field yield)"
+check "yield-then-unhealthy: degraded after yield" "etcd-unhealthy:shanghai-2" "$(event_field degrade)"
+check "yield-then-unhealthy: <=1 running after degrade" "1" "$(max_running_after_degrade)"
+check "yield-then-unhealthy: all success" "success,success,success" "$(all_status)"
 
 # 9b. degrade で止めた CP は yield 中でも再開する (lock を持っているため。止めたままだと Apply と互いに待つ)
 new_scenario yield-resume
