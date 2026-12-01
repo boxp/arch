@@ -84,7 +84,18 @@ fi
 # 本物と同じく、lock 保持側は heartbeat が途切れたら外す。supervisor はプロセスグループごと kill して外す。
 (while sleep 1 && echo hb; do :; done) |
 # $SCEN/<node>.conflict-on-acquire があれば、取れた瞬間にその内容を競合 run として出す (取得と再確認の間に Apply が始まる)
-  flock -w "$wait" "$LOCKDIR/$node.lock" bash -c '[ -f "$SCEN/$0.conflict-on-acquire" ] && cp "$SCEN/$0.conflict-on-acquire" "$SCEN/conflict"; echo ACQUIRED; while IFS= read -r -t 120 _; do :; done' "$node"
+  flock -w "$wait" "$LOCKDIR/$node.lock" bash -c '[ -f "$SCEN/$0.conflict-on-acquire" ] && cp "$SCEN/$0.conflict-on-acquire" "$SCEN/conflict"; [ -f "$SCEN/$0.conflict-fail-on-acquire" ] && touch "$SCEN/conflict-fail"; echo ACQUIRED; while IFS= read -r -t 120 _; do :; done' "$node"
+EOF
+
+# 偽 run lock: CP 上の run lock (run どうしの相互排他) を run をまたいで共有するローカルファイルで取る。
+# $SCEN/<node>.runlock-drop-after があれば取得からその秒数で保持側が終わる (SSH 断の代わり)。順番を $SCEN/runlock-order に残す。
+cat >"$FAKES/runlock.sh" <<'EOF'
+#!/usr/bin/env bash
+node="$1"; wait="$2"
+if [ -f "$SCEN/$node.unreachable" ]; then echo UNREACHABLE; exit 2; fi
+drop=$(cat "$SCEN/$node.runlock-drop-after" 2>/dev/null || echo "")
+(while sleep 1 && echo hb; do :; done) |
+  flock -w "$wait" "$LOCKDIR/$node.run.lock" bash -c 'echo "$0" >>"$SCEN/runlock-order"; echo ACQUIRED; if [ -n "$1" ]; then sleep "$1"; exit 0; fi; while IFS= read -r -t 120 _; do :; done' "$node" "$drop"
 EOF
 
 # 偽 conflict: $SCEN/conflict の内容を出す。$SCEN/conflict-fail があれば API 失敗。
@@ -144,6 +155,8 @@ run_supervisor() { # run_supervisor MAX_PARALLEL [extra env...]
     CP_PLAN_NODE_CMD="$FAKES/node.sh" \
     CP_PLAN_PROBE_CMD="$FAKES/probe.sh" \
     CP_PLAN_LOCK_CMD="$FAKES/lock.sh" \
+    CP_PLAN_RUN_LOCK_CMD="$FAKES/runlock.sh" \
+    CP_PLAN_CONFLICT_RETRY_SECONDS=0.3 \
     CP_PLAN_CONFLICT_CMD="$FAKES/conflict.sh" \
     CP_PLAN_IDLE_CMD="$FAKES/idle.sh" \
     CP_PLAN_PROBE_INTERVAL_SECONDS=0.2 \
@@ -427,17 +440,77 @@ echo 25 >"$SCEN/shanghai-3.ticks"
 (
   sleep 1.0
   touch "$SCEN/conflict-fail"
+  sleep 3.0
+  date +%s%N >"$SCEN/api-back"
+  rm -f "$SCEN/conflict-fail"
 ) &
 run_supervisor 3
+wait
 check "degrade-api: reason" "conflict-check-missing" "$(event_field degrade)"
 check "degrade-api: <=1 running after degrade" "1" "$(max_running_after_degrade)"
+# 読めない間は止めた CP を再開しない (fail-closed、spec §5.1)
+check "degrade-api: no resume while API unreadable" "yes" \
+  "$([ "$(first_ms resume)" -ge "$(rel_ms "$(cat "$SCEN/api-back")")" ] && echo yes || echo no)"
+check "degrade-api: all success" "success,success,success" "$(all_status)"
 
-# 11. 開始時に GitHub API が読めない -> 直列で開始
+# 11. 開始時に GitHub API が読めない -> 直列。読めるまで1台も lock を取りに行かない (fail-closed、spec §5.1/§5.3)
 new_scenario api-at-start
 touch "$SCEN/conflict-fail"
+(
+  sleep 1.5
+  date +%s%N >"$SCEN/api-back"
+  rm -f "$SCEN/conflict-fail"
+) &
 run_supervisor 3
+wait
 check "api-at-start: serial" "serial" "$(event_field mode)"
+check "api-at-start: wait recorded" "conflict-check-missing" "$(event_field wait)"
+check "api-at-start: no lock before API readable" "yes" \
+  "$([ "$(first_ms lock-wait)" -ge "$(rel_ms "$(cat "$SCEN/api-back")")" ] && echo yes || echo no)"
 check "api-at-start: one at a time" "1" "$(max_running)"
+check "api-at-start: all success" "success,success,success" "$(all_status)"
+
+# 11b. 上限1で shanghai-1 の Plan 中に API が読めなくなる -> shanghai-1 は完走、読めるまで shanghai-2 を始めない
+new_scenario api-midrun-serial
+echo 10 >"$SCEN/shanghai-1.ticks"
+(
+  sleep 0.5
+  touch "$SCEN/conflict-fail"
+  sleep 2.5
+  date +%s%N >"$SCEN/api-back"
+  rm -f "$SCEN/conflict-fail"
+) &
+run_supervisor 1
+wait
+check "api-midrun: shanghai-1 not stopped" "" "$(event_field stop)"
+check "api-midrun: shanghai-2 not locked before API readable" "yes" \
+  "$([ "$(ev_ms lock-wait shanghai-2)" -ge "$(rel_ms "$(cat "$SCEN/api-back")")" ] && echo yes || echo no)"
+check "api-midrun: all success" "success,success,success" "$(all_status)"
+
+# 11c. API が読めないまま締め切り -> 1台も始めず全 CP cancelled
+new_scenario api-never-back
+touch "$SCEN/conflict-fail"
+run_supervisor 1 CP_PLAN_DEADLINE_SECONDS=2
+check "api-never-back: no lock taken" "" "$(event_field lock-wait)"
+check "api-never-back: statuses" "cancelled,cancelled,cancelled" "$(all_status)"
+
+# 11d. lock を取った直後の確認で API が読めない -> Plan を始めずに lock を外し、読めてから取り直す
+new_scenario api-fail-on-acquire
+touch "$SCEN/shanghai-1.conflict-fail-on-acquire"
+(
+  while [ ! -f "$SCEN/conflict-fail" ]; do sleep 0.05; done
+  rm -f "$SCEN/shanghai-1.conflict-fail-on-acquire"
+  sleep 1.5
+  date +%s%N >"$SCEN/api-back"
+  rm -f "$SCEN/conflict-fail"
+) &
+run_supervisor 1
+wait
+check "api-fail-on-acquire: unlocked" "check-missing" \
+  "$(awk -F"\t" '$2=="unlock" && $3=="shanghai-1"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "api-fail-on-acquire: start after API readable" "yes" \
+  "$([ "$(ev_ms start shanghai-1)" -ge "$(rel_ms "$(cat "$SCEN/api-back")")" ] && echo yes || echo no)"
+check "api-fail-on-acquire: all success" "success,success,success" "$(all_status)"
 
 # 12. shanghai-2 の Plan が失敗 -> その CP だけ failure、他は success、supervisor は非0
 new_scenario node-failure
@@ -477,7 +550,7 @@ check "unreachable: unreachable count" "1" \
   "$(jq -r '.stats["shanghai-1"].unreachable' "$SCEN/out/shanghai-1-ssh-connectivity.fmt.json" 2>/dev/null)"
 check "unreachable: statuses" "success,success,success" "$(all_status)"
 
-# 15. 2つの run が同時 (別 PR) -> 同じ CP に同時に2本は走らない、合計は3以下
+# 15. 2つの run が同時 (別 PR) -> run lock で CP Plan を動かす run は同時に1本 (spec §5.1 run lock)
 LOCKDIR_OVERRIDE="$ROOT/shared-locks"
 new_scenario cross-a
 SCEN_A="$SCEN"
@@ -495,7 +568,7 @@ cross_sampler() {
         local pid st
         pid=$(cat "$f" 2>/dev/null) || continue
         st=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null) || continue
-        [ -n "$st" ] && [ "$st" != T ] && line="$line $(basename "$f" | cut -d. -f1)"
+        [ -n "$st" ] && [ "$st" != T ] && line="$line $(basename "$s"):$(basename "$f" | cut -d. -f1)"
       done
     done
     echo "$line" >>"$ROOT/cross-run/samples"
@@ -521,8 +594,10 @@ PB=$!
 wait "$PA" "$PB"
 kill "$CSP" 2>/dev/null
 wait "$CSP" 2>/dev/null
-check "cross-run: same CP never twice at once" "1" \
-  "$(awk '{delete c; for(i=1;i<=NF;i++){c[$i]++; if(c[$i]>m)m=c[$i]}} END{print m+0}' "$ROOT/cross-run/samples")"
+check "cross-run: plans of the two runs never at once" "no" \
+  "$(grep -q "cross-a:.*cross-b:\|cross-b:.*cross-a:" "$ROOT/cross-run/samples" && echo yes || echo no)"
+check "cross-run: both runs ran in parallel mode" "parallel,parallel" \
+  "$(awk -F"\t" '$2=="mode"{print $3; exit}' "$SCEN_A/state/events.tsv"),$(awk -F"\t" '$2=="mode"{print $3; exit}' "$SCEN_B/state/events.tsv")"
 check "cross-run: total concurrent plans <= 3" "yes" \
   "$(awk 'NF>m{m=NF} END{print (m<=3)?"yes":"no"}' "$ROOT/cross-run/samples")"
 SCEN="$SCEN_A"
@@ -715,6 +790,22 @@ check "lock-script: busy beyond wait -> no ACQUIRED" "no" "$(grep -q ACQUIRED "$
 check "lock-script: busy beyond wait -> lock released" "free" "$(flock -n "$SCEN/remote.lock" true && echo free || echo held)"
 kill -TERM -- "-$LSP" 2>/dev/null
 
+# 26b. 本物の run lock スクリプト: CP lock とは別のファイルで、CP 上が動いていても静止を待たずに取れる (spec §5.1 run lock)
+touch "$SCEN/pgrep-busy"
+(flock "$SCEN/remote.lock" sleep 3) &
+sleep 0.2
+PATH="$SCEN/bin:$PATH" CP_PLAN_REMOTE_LOCK="$SCEN/remote.lock" CP_PLAN_RUN_REMOTE_LOCK="$SCEN/run.lock" \
+  setsid "$SCRIPT_DIR/ansible-plan-cp-run-lock.sh" shanghai-1 5 >"$SCEN/runlock.out" 2>"$SCEN/runlock.err" </dev/null &
+RLP=$!
+sleep 1.0
+check "run-lock-script: ACQUIRED while CP busy and CP lock held" "yes" "$(grep -q ACQUIRED "$SCEN/runlock.out" && echo yes || echo no)"
+check "run-lock-script: holds its own file" "held" "$(flock -n "$SCEN/run.lock" true && echo free || echo held)"
+kill -TERM -- "-$RLP" 2>/dev/null
+sleep 0.3
+check "run-lock-script: released after kill" "free" "$(flock -n "$SCEN/run.lock" true && echo free || echo held)"
+rm -f "$SCEN/pgrep-busy"
+wait
+
 # 27. lock を取った直後に Apply の run が見えたら、Plan を始めずに lock を外して未開始に戻す (spec §5.1 yield)
 new_scenario recheck-after-lock
 echo "apply-ansible-running:27" >"$SCEN/shanghai-2.conflict-on-acquire"
@@ -752,6 +843,37 @@ check "yield-cancels-locking: shanghai-3 lock wait cancelled" "yield" \
 check "yield-cancels-locking: shanghai-3 started after apply cleared" "yes" \
   "$([ "$(ev_ms start shanghai-3)" -ge "$(rel_ms "$(cat "$SCEN/conflict-cleared")")" ] && echo yes || echo no)"
 check "yield-cancels-locking: all success" "success,success,success" "$(all_status)"
+
+# 29. run lock は shanghai-1 -> 2 -> 3 の順に取り、取ってから開始判断 (spec §5.1 run lock)
+new_scenario runlock-order
+run_supervisor 3
+check "runlock-order: order" "shanghai-1,shanghai-2,shanghai-3" "$(paste -sd, "$SCEN/runlock-order")"
+check "runlock-order: run lock before mode" "yes" \
+  "$([ -n "$(first_ms runlock)" ] && [ "$(first_ms mode)" -ge "$(awk -F"\t" '$2=="runlock"{t=$1} END{print t}' "$SCEN/state/events.tsv")" ] && echo yes || echo no)"
+check "runlock-order: all success" "success,success,success" "$(all_status)"
+
+# 30. run lock 待ち上限 -> 全 CP skip cp-plan-lock (Plan しない)
+new_scenario runlock-timeout
+(flock "$SCEN/locks/shanghai-2.run.lock" sleep 5) &
+sleep 0.2
+run_supervisor 3 CP_PLAN_LOCK_WAIT_SECONDS=1
+check "runlock-timeout: skip records" "cp-plan-lock,cp-plan-lock,cp-plan-lock" \
+  "$(for n in 1 2 3; do jq -r .playbook "$SCEN/out/shanghai-$n-cp-plan-lock.fmt.json" 2>/dev/null || echo none; done | paste -sd,)"
+check "runlock-timeout: no plan ran" "0" "$(cat "$SCEN/finished" 2>/dev/null | wc -l | tr -d " ")"
+check "runlock-timeout: statuses" "success,success,success" "$(all_status)"
+wait
+
+# 31. run lock を失う -> 未完了の CP をすべて止めて failure (run-lock-lost)
+new_scenario runlock-lost
+for n in 1 2 3; do echo 40 >"$SCEN/shanghai-$n.ticks"; done
+echo 1.5 >"$SCEN/shanghai-2.runlock-drop-after"
+run_supervisor 3
+check "runlock-lost: event" "shanghai-2" "$(event_field run-lock-lost)"
+check "runlock-lost: statuses" "failure,failure,failure" "$(all_status)"
+check "runlock-lost: supervisor exit 1" "1" "$SUP_RC"
+left=0
+for f in "$SCEN"/run/*.pid; do [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && left=$((left + 1)); done
+check "runlock-lost: no fake plan left" "0" "$left"
 
 # 18. 上限の値が不正 -> 直列にする (安全側)
 new_scenario bad-max

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # BOXP-855: control plane の Ansible Plan を安全条件付きで並列に流す supervisor。
 # 仕様: Obsidian Projects/arch-ansible-plan/spec.md §5。要点:
+#   - 最初に CP 上の run lock を shanghai-1→3 の順に取り run の終わりまで保持する (別 PR の run と CP Plan が重ならない)。
+#     どれか1つでも失ったら未完了の CP をすべて止めて failure。待ち上限を超えたら全 CP skip cp-plan-lock。
+#   - 競合確認 (GitHub API) が読めない時は、lock 取得・再開・lock 取得直後の確認で始めない (fail-closed)。
 #   - 同時に Plan する CP の数は CP_PLAN_MAX_PARALLEL (1..3、不正値は 1)。
 #   - 各 CP の Plan 前に CP 上の lock を取る (run・PR をまたいで同じ CP に1本)。
 #   - 開始時に全 CP 健全・競合 run なしの時だけ並列。そうでなければ直列。
@@ -17,6 +20,7 @@
 # 差し替え可能なコマンド (テストは偽物を使う):
 #   CP_PLAN_NODE_CMD NODE        lock 取得後の Plan 本体。0=成功、それ以外=失敗。
 #   CP_PLAN_PROBE_CMD NODE       1行 "etcd=true|false readyz=<code> leader=<n|none>"。非0/空=欠測。
+#   CP_PLAN_RUN_LOCK_CMD NODE WAIT  run lock (CP_PLAN_LOCK_CMD と同じ約束、静止待ちなし)。
 #   CP_PLAN_LOCK_CMD NODE WAIT   lock を取れたら "ACQUIRED" を出し、kill まで保持。SSH 不達なら "UNREACHABLE"。
 #   CP_PLAN_CONFLICT_CMD         競合があれば理由を1行ずつ出す。非0=API 欠測。
 #   CP_PLAN_IDLE_CMD NODE        CP 上で ansible のモジュールが動いていなければ 0。それ以外は「動いている」。
@@ -31,6 +35,7 @@ STATE="${CP_PLAN_STATE_DIR:?CP_PLAN_STATE_DIR is required}"
 NODE_CMD="${CP_PLAN_NODE_CMD:-$SCRIPT_DIR/ansible-plan-cp-node.sh}"
 PROBE_CMD="${CP_PLAN_PROBE_CMD:-$SCRIPT_DIR/ansible-plan-cp-probe.sh}"
 LOCK_CMD="${CP_PLAN_LOCK_CMD:-$SCRIPT_DIR/ansible-plan-cp-lock.sh}"
+RUN_LOCK_CMD="${CP_PLAN_RUN_LOCK_CMD:-$SCRIPT_DIR/ansible-plan-cp-run-lock.sh}"
 CONFLICT_CMD="${CP_PLAN_CONFLICT_CMD:-$SCRIPT_DIR/ansible-plan-cp-conflicts.sh}"
 IDLE_CMD="${CP_PLAN_IDLE_CMD:-$SCRIPT_DIR/ansible-plan-cp-idle.sh}"
 PLAYBOOKS_DIR="${CP_PLAN_EXPECTED_PLAYBOOKS_DIR:-ansible/playbooks}"
@@ -39,6 +44,8 @@ to_ms() { awk -v s="$1" 'BEGIN{printf "%d", s * 1000}'; }
 PROBE_INTERVAL_S="${CP_PLAN_PROBE_INTERVAL_SECONDS:-2}"
 PROBE_TIMEOUT_S="${CP_PLAN_PROBE_TIMEOUT_SECONDS:-5}"
 CONFLICT_INTERVAL_MS=$(to_ms "${CP_PLAN_CONFLICT_INTERVAL_SECONDS:-30}")
+# 競合確認が読めなかった後、開始・再開の前に確かめ直す間隔
+CONFLICT_RETRY_MS=$(to_ms "${CP_PLAN_CONFLICT_RETRY_SECONDS:-5}")
 LOCK_WAIT_S="${CP_PLAN_LOCK_WAIT_SECONDS:-2400}"
 NODE_TIMEOUT_MS=$(to_ms "${CP_PLAN_NODE_TIMEOUT_SECONDS:-2700}")
 RESUME_WAIT_MS=$(to_ms "${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}")
@@ -80,7 +87,7 @@ esac
 
 # ---- per-node state -----------------------------------------------------------
 # state: pending | locking | running | stopped | done
-declare -A ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE LEADER HEALTHY MISSED QUIET
+declare -A RUNLOCK_PID ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE LEADER HEALTHY MISSED QUIET
 for n in "${NODES[@]}"; do
   ST[$n]=pending
   BAD_ETCD[$n]=0
@@ -104,6 +111,7 @@ cleanup() {
       kill_group TERM "${WORK_PID[$n]}"
     fi
     [ -n "${LOCK_PID[$n]:-}" ] && kill_group TERM "${LOCK_PID[$n]}"
+    [ -n "${RUNLOCK_PID[$n]:-}" ] && kill_group TERM "${RUNLOCK_PID[$n]}"
   done
 }
 trap cleanup EXIT
@@ -238,6 +246,82 @@ check_conflicts() {
     CONFLICT_FAILS=$((CONFLICT_FAILS + 1))
     [ "$CONFLICT_FAILS" -ge 2 ] && CONFLICT_ISSUE="conflict-check-missing"
   fi
+}
+
+# 競合確認が読めないことを1回だけ記録する (読めたら戻す)
+WAIT_NOTED=0
+note_wait() {
+  if [ "$WAIT_NOTED" = 0 ]; then
+    WAIT_NOTED=1
+    event wait conflict-check-missing
+    echo "::warning::GitHub API for conflicting runs is unreadable; no control plane plan starts or resumes until it is readable" >&2
+  fi
+}
+# その場で競合確認をして、読めたら 0。読めなければ 1 (fail-closed)。読めなかった直後は RETRY 間隔まで確かめ直さない。
+conflicts_readable() {
+  if [ "$CONFLICT_FAILS" -gt 0 ] && [ $(($(now_ms) - LAST_CONFLICT_MS)) -lt "$CONFLICT_RETRY_MS" ]; then
+    return 1
+  fi
+  check_conflicts
+  if [ "$CONFLICT_FAILS" -gt 0 ]; then
+    note_wait
+    return 1
+  fi
+  WAIT_NOTED=0
+  return 0
+}
+
+# ---- run lock (spec §5.1) ------------------------------------------------------
+# shanghai-1 → 2 → 3 の順に1台ずつ取り、run の終わりまで保持する。待ちは全体で LOCK_WAIT_S まで。不達の CP は飛ばす。
+acquire_run_locks() {
+  local n pid begin left
+  begin=$(now_ms)
+  for n in "${NODES[@]}"; do
+    left=$((LOCK_WAIT_S - ($(now_ms) - begin) / 1000))
+    [ "$left" -ge 1 ] || left=1
+    : >"$STATE/$n.runlock.out"
+    setsid "$RUN_LOCK_CMD" "$n" "$left" >"$STATE/$n.runlock.out" 2>"$STATE/$n.runlock.err" </dev/null &
+    pid=$!
+    event runlock-wait "$n"
+    while :; do
+      if grep -q '^ACQUIRED' "$STATE/$n.runlock.out" 2>/dev/null; then
+        RUNLOCK_PID[$n]=$pid
+        event runlock "$n"
+        break
+      elif grep -q '^UNREACHABLE' "$STATE/$n.runlock.out" 2>/dev/null; then
+        event runlock-unreachable "$n"
+        break
+      elif ! kill -0 "$pid" 2>/dev/null; then
+        event runlock-timeout "$n" "$(tr '\n' ' ' <"$STATE/$n.runlock.err" 2>/dev/null | cut -c1-200)"
+        return 1
+      fi
+      sleep 0.1
+    done
+  done
+  return 0
+}
+
+if ! acquire_run_locks; then
+  echo "::warning::could not take the control plane plan run lock within ${LOCK_WAIT_S}s; control plane plans are skipped" >&2
+  for n in "${NODES[@]}"; do
+    write_skip "$n" cp-plan-lock 0
+    finish "$n" success
+  done
+  event end none failed=0
+  exit 0
+fi
+
+# run lock の保持プロセスがどれか終わっていれば 0 (その CP を RUNLOCK_LOST に)
+run_lock_lost() {
+  local n
+  RUNLOCK_LOST=""
+  for n in "${NODES[@]}"; do
+    if [ -n "${RUNLOCK_PID[$n]:-}" ] && ! kill -0 "${RUNLOCK_PID[$n]}" 2>/dev/null; then
+      RUNLOCK_LOST="$n"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # ---- admission ---------------------------------------------------------------
@@ -379,7 +463,7 @@ all_quiet() {
 # 新しい CP の lock を取りに行く直前の確認: hold・yield 中でなく、その場で確かめた競合 run も無いこと
 start_allowed() {
   [ "$HOLD" = 0 ] && [ "$YIELD" = 0 ] || return 1
-  check_conflicts
+  conflicts_readable || return 1
   if apply_conflicts; then return 1; fi
   return 0
 }
@@ -387,7 +471,7 @@ start_allowed() {
 # 止めた CP を再開する直前の確認: hold (旧形式 Plan) だけが止める。yield 中は再開してよい (lock を持っているため)
 resume_allowed() {
   [ "$HOLD" = 0 ] || return 1
-  check_conflicts
+  conflicts_readable || return 1
   apply_conflicts
   [ "$HOLD" = 0 ]
 }
@@ -426,6 +510,22 @@ while :; do
     done
     break
   fi
+  # 0. run lock を失ったら別 run が CP Plan を始められる。未完了の CP をすべて止めて failure
+  if run_lock_lost; then
+    event run-lock-lost "$RUNLOCK_LOST"
+    RUNLOCK_PID[$RUNLOCK_LOST]=""
+    echo "::error::control plane plan run lock was lost on $RUNLOCK_LOST; unfinished control plane plans are stopped and marked failure" >&2
+    for n in "${NODES[@]}"; do
+      case "${ST[$n]}" in
+        running | stopped)
+          force_stop "$n"
+          finish "$n" failure
+          ;;
+        locking | pending) finish "$n" failure ;;
+      esac
+    done
+    break
+  fi
   # 1. 終わった Plan・時間切れ
   for n in "${NODES[@]}"; do
     case "${ST[$n]}" in
@@ -449,6 +549,15 @@ while :; do
           event locked "$n"
           # lock 待ちの間に Apply/Upgrade・旧形式 Plan が始まっていないか、Plan を始める前に確かめ直す
           check_conflicts
+          if [ "$CONFLICT_FAILS" -gt 0 ]; then
+            # 読めなければ始めない (fail-closed)。lock を外して未開始に戻し、読めてから取り直す
+            release_lock "$n"
+            ST[$n]=pending
+            event unlock "$n" check-missing
+            note_wait
+            continue
+          fi
+          WAIT_NOTED=0
           if [ -n "$CONFLICT_REAL" ]; then
             release_lock "$n"
             ST[$n]=pending

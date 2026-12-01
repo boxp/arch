@@ -31,6 +31,10 @@ stable_ms=$(awk -v s="${CP_PLAN_LOCK_IDLE_STABLE_SECONDS:-15}" 'BEGIN{printf "%d
 # shellcheck disable=SC2016 # remote 側で展開する
 # 時刻は ms。$1=待ち上限(秒) $2=確認間隔(秒) $3=静止を続けて確かめる長さ(ms)
 held='ms() { local t; t=$(date +%s%N); echo $((t / 1000000)); }; w=$(ms); q=""; while :; do n=$(ms); if pgrep -f "[B]ECOME-SUCCESS-" >/dev/null; then q=""; else [ -z "$q" ] && q=$n; [ $((n - q)) -ge "$3" ] && break; fi; if [ $((n - w)) -ge $(($1 * 1000)) ]; then echo BUSY >&2; exit 3; fi; sleep "$2"; done; echo ACQUIRED; while IFS= read -r -t 120 _; do :; done'
+# run lock (ansible-plan-cp-run-lock.sh) は静止を待たずにすぐ ACQUIRED
+if [ "${CP_PLAN_LOCK_IDLE_CHECK:-1}" = 0 ]; then
+  held='echo ACQUIRED; while IFS= read -r -t 120 _; do :; done'
+fi
 remote="exec flock -w $wait_seconds $CP_PLAN_REMOTE_LOCK bash -c '$held' _ $wait_seconds $poll $stable_ms"
 # SIGPIPE が無視される環境 (GitHub Actions など) でも、相手が終われば書き込み失敗で止まるようにする
 (while sleep 30 && echo hb; do :; done) |
