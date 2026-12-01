@@ -17,7 +17,13 @@
 
 ;; BOXP-395: Review is retired and cannot be a destination. A leftover card stays
 ;; readable so it can be moved out rather than vanish from the board.
-(def readable-lanes (assoc lanes "Review" "review"))
+(def readable-lanes (assoc lanes "Review" "review" "Waiting" "waiting"))
+
+;; BOXP-883: a Waiting card must carry exactly one wait record, which only the
+;; runner's wait-reserve writes. The helper never puts a card into Waiting, but a
+;; card already there can be edited in place (same lane, rev and wait:: summary)
+;; or moved out like any other card.
+(def card-lanes (assoc lanes "Waiting" "waiting"))
 
 (def status->lane (into {} (map (fn [[lane status]] [status lane]) lanes)))
 
@@ -136,6 +142,10 @@
   (fs/file (tickets-dir vault) (str id ".md")))
 
 (defn require-lane [lane]
+  (when (= "Waiting" lane)
+    (die (str "A card cannot be put into Waiting by hand: Waiting needs a wait record. Use "
+              "`bb /opt/codex-workspace/task-board/task_board_runner.bb wait-reserve BOXP-N "
+              "(--until ISO|--for BOXP-M) --assignee AGENT --by NAME` instead.")))
   (when-not (contains? lanes lane)
     (die (str "Unsupported lane: " lane ". Expected one of " (str/join ", " (keys lanes)))))
   lane)
@@ -327,6 +337,7 @@
      :assignee (second (re-find #"assignee::([^\s]+)" rest))
      :rev (second (re-find #"(?:^|\s)rev::([^\s]+)" rest))
      :done-date (second (re-find #"done::([^\s]+)" rest))
+     :wait (second (re-find #"(?:^|\s)wait::([^\s]+)" rest))
      :repo (vec (map second (re-seq #"repo::([^\s]+)" rest)))
      :raw line}))
 
@@ -372,21 +383,22 @@
     (sequential? repo) (vec (remove str/blank? repo))
     :else (vec (remove str/blank? (map str/trim (str/split (str repo) #","))))))
 
-(defn card-line [{:keys [id title lane priority assignee repo rev done done-date]}]
-  (let [status (lanes (require-lane lane))
+(defn card-line [{:keys [id title lane priority assignee repo rev done done-date wait]}]
+  (let [status (or (card-lanes lane) (lanes (require-lane lane)))
         checkbox (if (or done (= lane "Done")) "x" " ")
         done-date (or done-date (when (= lane "Done") (now-date)))
         meta (cond-> [(str "status::" status)
                       (str "priority::" (or priority "medium"))]
                (seq assignee) (conj (str "assignee::" assignee))
                (seq (repo-values repo)) (into (map #(str "repo::" %) (repo-values repo)))
-               (seq rev) (conj (str "rev::" rev)))]
+               (seq rev) (conj (str "rev::" rev))
+               (and (= lane "Waiting") (seq wait)) (conj (str "wait::" wait)))]
     (str "- [" checkbox "] [[Tickets/" id "|" id ": " (encode-card-title title) "]] #ticket " (str/join " " meta)
          (when (and (= lane "Done") (seq done-date)) (str " done::" done-date)))))
 
 (defn insert-card [board id card]
   (let [lane (:lane card)
-        _ (require-lane lane)
+        _ (when-not (contains? card-lanes lane) (require-lane lane))
         lines (remove-card (vec (str/split-lines board)) id)
         heading (str "## " lane)
         idx (first (keep-indexed #(when (= %2 heading) %1) lines))]
@@ -510,7 +522,7 @@
         card (first cards)
         notes (when-let [[start end] (find-section-range (:body-lines ticket) "Notes")]
                 (subvec (:body-lines ticket) start end))
-        started (when (#{"In Progress" "Review" "Blocked" "Done"} (:lane card))
+        started (when (#{"In Progress" "Review" "Waiting" "Blocked" "Done"} (:lane card))
                   (some (fn [[_ run timestamp agent]]
                           (try
                             (let [fmt (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'")
@@ -714,8 +726,9 @@
                           (die "update --plan changes existing TD items; use --force-plan to override"))))
                   board (read-text bpath)
                   old-card (card-for board id)
-                  lane (or (:lane opts) (:lane old-card) (status->lane (:status ticket)) "Backlog")
-                  status (lanes (require-lane lane))
+                  lane (or (some-> (:lane opts) require-lane) (:lane old-card) (status->lane (:status ticket)) "Backlog")
+                  ;; BOXP-883: an edit without --lane keeps a Waiting card in Waiting.
+                  status (or (card-lanes lane) (lanes (require-lane lane)))
                   title (or (:title opts) (:title ticket))
                   done-date (or (present (:done-date old-card))
                                 (present (fm-get (:frontmatter-lines ticket) "closed"))
@@ -746,7 +759,8 @@
                         :priority (or (:priority opts) (:priority ticket) (:priority old-card))
                         :assignee (or (:assignee opts) (:assignee ticket) (:assignee old-card))
                         :repo (or (:repo opts) (:repo old-card) (:repo ticket))
-                        :done-date done-date :rev rev}
+                        :done-date done-date :rev rev
+                        :wait (:wait old-card)}
                   new-board (insert-card board id card)
                   result {:action "update" :rev rev :id id :lane lane :status status :dry-run (boolean (:dry-run opts))}]
               (when-not (:dry-run opts)

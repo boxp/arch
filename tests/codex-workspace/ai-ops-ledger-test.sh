@@ -37,6 +37,18 @@ AI_OPS_REPO="${repo_root}" AI_OPS_MODULE="${module}" AI_OPS_TMP="${tmp}" bb -e '
   (check "schema and source added" (= ["ai-ops-event/v0" "task-board-runner"]
                                       ((juxt :schema_version :source) (first (events root))))))
 
+;; BOXP-883: the Waiting lane and a waiting result are known values, not redactions
+(let [root (str (fs/path tmp "w"))]
+  (ev root "lane" {:event_type "lane.changed" :lane_from "blocked" :lane_to "waiting"})
+  (ai-ops-ledger/emit! root {:event_id (ai-ops-ledger/event-id "BOXP-2" run "lane") :task_id "BOXP-2" :request_id "req:BOXP-2"
+                             :run_id run :agent "codex" :runtime "codex-cli" :action "implement"
+                             :event_type "lane.changed" :lane_from "waiting" :lane_to "ready"})
+  (ev root "finished" {:event_type "run.finished" :status "succeeded" :result "waiting"})
+  (check "waiting lane and result kept"
+         (= [["blocked" "waiting" nil] ["waiting" "ready" nil] [nil nil "waiting"]]
+            (mapv (juxt :lane_from :lane_to :result) (events root))))
+  (check "waiting values not counted as redaction" (zero? (or (:redacted-values (stats root)) 0))))
+
 ;; reasoning-level assignees (runner accepts e.g. codex-sol-xhigh) keep their base agent
 (let [root (str (fs/path tmp "h"))]
   (ev root "started" {:event_type "run.started" :agent "codex-sol-xhigh"})
@@ -97,7 +109,13 @@ AI_OPS_REPO="${repo_root}" AI_OPS_MODULE="${module}" AI_OPS_TMP="${tmp}" bb -e '
     (check "unmarked run after the Review retirement is continue"
            (= "continue" (effective (assoc unmarked :finished-at "2026-11-03T21:12:00Z"))))
     (check "unmarked run without a readable finish time stays review"
-           (= "review" (effective unmarked))))
+           (= "review" (effective unmarked)))
+    ;; BOXP-883: a Waiting task resumes by itself, so it is unfinished work in flight, not unobserved
+    (check "waiting task state is in-flight"
+           (= ["in-flight" "in-flight"]
+              (mapv (resolve (quote ai-ops-sli/task-outcome))
+                    [[{:event_type "task.state" :snapshot "current" :status "waiting"}]
+                     [{:event_type "lane.changed" :lane_from "blocked" :lane_to "waiting" :occurred_at "2026-11-04T00:00:00Z"}]]))))
   (ev root "started" {:event_type "run.started"})
   (ev root "finished" {:event_type "run.finished" :status "succeeded" :result "review"})
   (let [f (ai-ops-ledger/day-file root)

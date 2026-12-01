@@ -201,6 +201,29 @@
     (is (= before (vault-snapshot env)))
     (is (= "" (journal env)))))
 
+(deftest waiting-lane-is-a-source-only-lane
+  ;; BOXP-883: a Waiting card must have exactly one wait record (W0), which only
+  ;; the runner's wait-reserve writes. The writer moves a card out of Waiting
+  ;; (an Owner or helper taking it back) but never into it.
+  (let [env (new-vault)
+        board-file (str (fs/path (:vault env) "Boards" "Task Board.md"))]
+    (spit board-file
+          (-> (board env)
+              (str/replace (str (card "BOXP-904" "Ready") "\n") "")
+              (str/replace "## Blocked\n" (str "## Waiting\n\n" (str/replace (card "BOXP-904" "Ready") "status::ready" "status::waiting wait::2026-12-02T00:05Z") "\n\n## Blocked\n"))))
+    (let [w (new-writer env)]
+      (testing "into Waiting is refused and writes nothing"
+        (let [before (vault-snapshot env)]
+          (is (rejected? :invalid-request
+                         (writer/transition! w {:ticket "BOXP-903" :from-lane "Ready" :to-lane "Waiting"})))
+          (is (= before (vault-snapshot env)))))
+      (testing "out of Waiting moves the card and projects the status"
+        (is (ok? (writer/transition! w {:ticket "BOXP-904" :from-lane "Waiting" :to-lane "Ready"})))
+        (is (= "Ready" (lane-of env "BOXP-904")))
+        (is (str/includes? (board env) "status::ready"))
+        (is (not (str/includes? (board env) "wait::")) "the wait summary leaves with the card")
+        (is (str/includes? (ticket env "BOXP-904") "status: ready"))))))
+
 (deftest broken-vault-state-is-reported-not-repaired
   (let [env (new-vault)
         w (new-writer env)]

@@ -37,10 +37,10 @@
    :runtime #{"codex-cli" "claude-cli" "localllm" "localllm-coder" "antigravity-cli" "hermes" "unknown"}
    :agent #{"codex" "codex-terra" "codex-sol" "codex-sol-xhigh" "codex-full" "codex-mini" "codex-astra" "claude-opus" "claude-fable" "claude-sonnet" "fable" "localllm" "localllm-coder" "antigravity"}
    :action #{"implement" "groom" "review-fix" "blocked-retry" "docs-edit" "docs-groom"}
-   :status #{"done" "closed" "succeeded" "retrying" "accepted" "blocked" "interrupted" "review" "ready" "backlog" "failed" "in-progress" "running" "duplicate" "hold" "cancelled" "superseded"}
-   :result #{"review" "continue" "owner-acceptance" "blocked" "done" "ready"}
-   :lane_from #{"ready" "review" "blocked" "backlog" "in-progress" "done"}
-   :lane_to #{"ready" "review" "blocked" "backlog" "in-progress" "done"}
+   :status #{"done" "closed" "succeeded" "retrying" "accepted" "blocked" "waiting" "interrupted" "review" "ready" "backlog" "failed" "in-progress" "running" "duplicate" "hold" "cancelled" "superseded"}
+   :result #{"review" "continue" "owner-acceptance" "blocked" "waiting" "done" "ready"}
+   :lane_from #{"ready" "review" "blocked" "waiting" "backlog" "in-progress" "done"}
+   :lane_to #{"ready" "review" "blocked" "waiting" "backlog" "in-progress" "done"}
    :correction_class #{"gate_defect" "unknown" "done_claim_without_execution" "instruction_violation" "source_mismatch" "assignee_regression" "preference_adjustment" "scope_addition" "unavoidable_safety_decision" "external_failure"}
    :correction_origin #{"agent-system" "non-agent" "unknown"} :classifier #{"rule" "human" "model"}
    :confidence #{"high" "medium" "low"} :severity #{"critical" "high" "medium" "low"}
@@ -142,7 +142,7 @@
   (when-let [[_ y mo d h mi s] (re-find #"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z" (str run-id))]
     (str y "-" mo "-" d "T" h ":" mi ":" s "Z")))
 
-(def ticket-statuses #{"ready" "review" "blocked" "backlog" "in-progress" "done" "cancelled"})
+(def ticket-statuses #{"ready" "review" "blocked" "waiting" "backlog" "in-progress" "done" "cancelled"})
 
 (def frontmatter-max-lines 200)
 
@@ -569,7 +569,7 @@
         ;; aggregate の是正再分類と同じ照合条件 (evidence の一致のみ。evidence event 自体の有無は問わない)
         evs (remove #(let [evidence (evidence-of %)]
                        (and (= "human" (:classifier %)) (reclassifiable? %) evidence (contains? ruled evidence))) evs)
-        latest (last (sort-by #(conj (if (and (= "task.state" (:event_type %)) (= "current" (:snapshot %))) [2 java.time.Instant/MIN] (event-time-key %)) (if (= "task.reopened" (:event_type %)) 1 0)) (filter #(or (#{"task.state" "task.accepted" "task.reopened" "task.cancelled"} (:event_type %)) (and (= "lane.changed" (:event_type %)) (#{"ready" "review" "blocked" "backlog" "in-progress" "done"} (:lane_to %)))) evs)))
+        latest (last (sort-by #(conj (if (and (= "task.state" (:event_type %)) (= "current" (:snapshot %))) [2 java.time.Instant/MIN] (event-time-key %)) (if (= "task.reopened" (:event_type %)) 1 0)) (filter #(or (#{"task.state" "task.accepted" "task.reopened" "task.cancelled"} (:event_type %)) (and (= "lane.changed" (:event_type %)) (#{"ready" "review" "blocked" "waiting" "backlog" "in-progress" "done"} (:lane_to %)))) evs)))
         state (if (= "lane.changed" (:event_type latest)) (:lane_to latest) (:status latest))]
     (cond
       ;; 時刻なし再open/取消/lane 遷移があり現在状態 snapshot も無い: 前後不明のため受入済みと確定しない (未完了側に数える)
@@ -579,7 +579,8 @@
       (or (= "task.accepted" (:event_type latest)) (#{"done" "closed" "accepted"} state)) "accepted"
       (= state "blocked") "blocked"
       (= state "review") "awaiting-review"
-      (#{"ready" "in-progress"} state) "in-flight"
+      ;; BOXP-883: Waiting resumes by itself when its recorded condition holds
+      (#{"ready" "in-progress" "waiting"} state) "in-flight"
       (= state "backlog") "backlog"
       (some #(= "hold" (:status %)) evs) "on-hold"
       :else "unobserved")))
