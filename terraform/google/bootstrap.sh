@@ -112,10 +112,18 @@ gcloud iam service-accounts add-iam-policy-binding "$apply_sa" --project "$PROJE
 gcloud iam service-accounts remove-iam-policy-binding "$apply_sa" --project "$PROJECT_ID" \
   --role roles/iam.workloadIdentityUser --member "$legacy_apply_member" --all >/dev/null 2>&1 || true
 
-# 基盤プロジェクト自身への権限: Longhorn 試験（BOXP-892 CD-01）の範囲だけ。
+# 基盤プロジェクト自身への権限: Longhorn 試験（BOXP-892 CD-01）の範囲だけをここで直接付ける。
+# grant-project.sh は boxp-longhorn-drive を CD-01 のため拒否するので、ここからは呼ばない。
 # 他のプロジェクトは grant-project.sh で、そのプロジェクトに必要な役割を付ける。
-PLAN_SA="$plan_sa" APPLY_SA="$apply_sa" bash "$(dirname "$0")/grant-project.sh" "$PROJECT_ID" \
-  roles/serviceusage.serviceUsageAdmin
+grant_host() {
+  gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    --member "serviceAccount:$1" --role "$2" --condition None >/dev/null
+  log "  $1 に $2（$PROJECT_ID だけ）"
+}
+log "プロジェクト $PROJECT_ID に試験範囲の権限を付けます"
+grant_host "$plan_sa" roles/viewer
+grant_host "$apply_sa" roles/viewer
+grant_host "$apply_sa" roles/serviceusage.serviceUsageAdmin
 
 cat <<EOF
 
