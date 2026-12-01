@@ -852,7 +852,10 @@ exec bash -c "${!#}"
 EOF
 rm -f "$SCEN/ssh.pid"
 lock_script 5
-for _ in $(seq 1 50); do grep -q ACQUIRED "$SCEN/lock.out" 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 50); do
+  grep -q ACQUIRED "$SCEN/lock.out" 2>/dev/null && break
+  sleep 0.1
+done
 check "lock-script-ssh-drop: ACQUIRED" "yes" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
 kill -KILL "$(cat "$SCEN/ssh.pid")" 2>/dev/null
 gone=no
