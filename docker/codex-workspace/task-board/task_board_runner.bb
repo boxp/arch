@@ -6658,6 +6658,7 @@
     (and (:reserve r) (= :pending (:state r)) (= (get-in r [:reserve side]) [status assignee rev])) :reserving
     (and (:fired-rev r) (= "ready" status) (= (:resume-assignee r) assignee) (= (:fired-rev r) rev)) :fired
     (and (:blocking r) (= "blocked" status) (= "boxp" assignee) (= (get-in r [:blocking :rev]) rev)) :blocked
+    (and (get-in r [:revert :rev]) (= "blocked" status) (= "boxp" assignee) (= (get-in r [:revert :rev]) rev)) :reverted
     (and (get-in r [:cancel :rev]) (= [(get-in r [:cancel :status]) (get-in r [:cancel :assignee]) (get-in r [:cancel :rev])]
                                       [status assignee rev])) :cancelled))
 
@@ -6703,7 +6704,8 @@
    "wait-deadline-exceeded" ["依存票が期限内に終わらなかった。待ち続けるか、依存を外して進めるか" "wait-reserve で延長、または担当を戻して再開"]
    "wait-dependency-missing" ["依存票の所在確認" "wait-reserve で条件を直す、または担当を戻して再開"]
    "waiting-without-record" ["Waiting に置いた意図（条件）の確認" "wait-reserve で条件を登録、または Ready へ"]
-   "wait-record-failed" ["記録の保存失敗の確認" "担当を戻すと再開"]})
+   "wait-record-failed" ["記録の保存失敗の確認" "担当を戻すと再開"]
+   "wait-reverted" ["依存票の条件の待機を切戻しで旧形式に戻せなかった。待ち続けるか、依存を外して進めるか" "wait-reserve で条件を登録し直す、または担当を戻して再開"]})
 
 (defn wait-blocked-marker
   "The leading words of `wait-blocked-note`, followed by a space there: the
@@ -6799,6 +6801,68 @@
       (write-rechecks! (assoc (read-rechecks) ticket r))
       r)))
 
+(declare migrate-log!)
+
+(defn finish-revert!
+  "Finish a `waiting-migrate --revert` written ahead on the still-valid record
+  (:revert {:rev :to}) (BOXP-883 S4, review P1): each side still at the
+  record's Waiting (:original) goes to Blocked/boxp at the revert revision, a
+  side already there (:reverted) is skipped. :legacy turns the record back into
+  the legacy recheck reservation; :owner records the Blocked transition and
+  one Owner notification (as R4) and supersedes the record. A side someone
+  else moved is not overwritten: the record is superseded instead. Called under
+  the ticket guard and the recheck lock (by `revert-one!` and by the sweep).
+  Returns the destination, or nil when the revert was abandoned."
+  [ticket r]
+  (let [{:keys [rev to]} (:revert r)
+        legacy? (= :legacy to)
+        at (wait-until r)
+        cards (board-cards-of ticket)
+        card (when (= 1 (count cards)) (first cards))
+        fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))
+        card-side (when card (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card)))
+        fm-side (when fm (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)))
+        put! (fn [r'] (write-rechecks! (assoc (read-rechecks) ticket r')))
+        ours #{:original :reverted}]
+    (if-not (and (ours card-side) (ours fm-side))
+      (let [after (assoc (dissoc r :revert) :state :superseded :reason "changed during revert")]
+        (put! after)
+        (when fm
+          (update-frontmatter! ticket {:wait_state "superseded"})
+          (let [note (str "[BOXP-883 切戻し] 待機記録 " (:id r) " は切戻し中に票が動いたため取消（旧形式に戻さない）")]
+            (append-note-once! ticket note note)))
+        (migrate-log! :revert ticket r after)
+        nil)
+      (do
+        (if legacy?
+          (do
+            (when (= :original card-side)
+              (binding [*expect-card* ["waiting" (:board-rev r)]] (move-card! ticket "blocked" "boxp" rev)))
+            (wait-fire-checkpoint! :revert-card)
+            (when (= :original fm-side)
+              (binding [*expect-card* ["waiting" (:board-rev r)]]
+                (update-frontmatter! ticket {:status "blocked" :assignee "boxp" :board_rev rev :wait_state "reverted"
+                                             :recheck_id (:id r) :recheck_at at :recheck_assignee (:resume-assignee r)
+                                             :recheck_state "pending"}))))
+          (do
+            (update-frontmatter! ticket {:wait_state "reverted"})
+            (block-from-waiting! ticket (str "wait-revert:" (:id r)) "wait-reverted"
+                                 (str "切戻しで依存票 " (str/join "," (wait-dependency-ids r)) " の条件を旧形式に戻せません")
+                                 (:resume-assignee r) ["waiting" (:board-rev r)] ["waiting" (:board-rev r)]
+                                 rev (mapv #(if (= :reverted %) :blocked %) [card-side fm-side]))))
+        (let [after (if legacy?
+                      (merge (select-keys r [:id :ticket :chain :resume-assignee :run-id :created-at])
+                             {:kind (get-in r [:migrated :kind] :agent) :due at :board-rev rev :state :pending})
+                      (assoc (dissoc r :revert) :state :superseded :reason "reverted"))]
+          (append-note-once! ticket (str "[BOXP-883 切戻し] 待機記録 " (:id r))
+                             (str "[BOXP-883 切戻し] 待機記録 " (:id r)
+                                  (if legacy?
+                                    (str " を旧形式の再確認予約（期限 " at "、再開担当 " (:resume-assignee r) "）へ戻しました")
+                                    " は依存票の条件で旧形式に戻せないため Blocked にしました（本人確認が必要）")))
+          (put! after)
+          (migrate-log! :revert ticket r after)
+          to)))))
+
 (defn wait-fire-checkpoint!
   "No-op between the writes of a hand-back; the model replay replaces it to
   stop the sweep there (the interruption points of the Lean model)."
@@ -6848,6 +6912,10 @@
       ;; accepts an interrupted hand-back, so the cancel written over it wins
       ;; and the hand-back is not resumed.
       (:cancel r) (finish-cancel! ticket r)
+
+      ;; An interrupted `waiting-migrate --revert` (review P1, S4): finished the
+      ;; same way as a second `--revert --apply`, never fired.
+      (:revert r) (finish-revert! ticket r)
 
       changed
       (do (put! (assoc r :state :superseded :reason changed))
@@ -6909,7 +6977,7 @@
        (let [sides [(wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card))
                     (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm))]]
          (or (every? #{:original :reserving} sides)
-             (and (or (= :firing (:state r)) (:blocking r) (:cancel r)) (every? some? sides))))))
+             (and (or (= :firing (:state r)) (:blocking r) (:cancel r) (:revert r)) (every? some? sides))))))
 
 (defn sweep-waiting-orphan!
   "Spec R8 for one Waiting card, under its ticket guard: a card in Waiting
@@ -7196,6 +7264,117 @@
                 :when (not (wait-armed? r (when (= 1 (count cs)) (first cs)) (fm-of ticket)))]
             {:ticket ticket :problem :record-without-waiting-card :id (:id r)})))))
 
+
+;; BOXP-883 S4 (spec 8, 12): move the legacy recheck reservations of Blocked
+;; tickets to the Waiting lane, and back (`--revert`) before an image rollback.
+;; Without :apply? nothing is written and the same lists are returned.
+(defn migrate-log! [op ticket before after]
+  (let [path (fs/path (root) "metrics" "waiting-migrate.log")]
+    (fs/create-dirs (fs/parent path))
+    (spit (str path) (str (pr-str {:at (now-str) :op op :ticket ticket :before before :after after}) "\n") :append true)))
+
+(defn migrate-skip-reason
+  "Why a legacy reservation is not moved to Waiting (nil: it is moved)."
+  [ticket r]
+  (let [cards (board-cards-of ticket)
+        card (when (= 1 (count cards)) (first cards))
+        fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))]
+    (cond
+      (not= :pending (:state r)) (str "state-" (name (:state r)))
+      ;; C5: a time-less external-hold is not a condition the runner can check.
+      (not= :agent (:kind r)) (name (or (:kind r) :unknown))
+      (nil? (parse-wait-instant (:due r))) "due"
+      (nil? fm) "ticket-file"
+      (nil? card) "card"
+      (or (fs/exists? (lock-path ticket)) (contains? @in-flight-futures ticket)) "running"
+      (not (and (= "blocked" (:status card) (:status fm))
+                (= "boxp" (attr-value (:line card) "assignee") (:assignee fm)))) "lane"
+      (not (= (:board-rev r) (card-rev card) (:board_rev fm))) "revision")))
+
+(defn migrate-one! [ticket]
+  (with-ticket-lock-guard ticket
+    (fn []
+      (with-recheck-lock
+        (fn []
+          (let [r (get (read-rechecks) ticket)]
+            (when (and r (not (wait-record? r)) (nil? (migrate-skip-reason ticket r)))
+              (let [card (first (board-cards-of ticket)) fm (ticket-frontmatter ticket)
+                    at (str (parse-wait-instant (:due r)))
+                    w (merge (dissoc r :due :kind)
+                             {:lane :waiting :conditions [{:kind :time :at at}] :deadline nil
+                              :source :migrated :board-rev (new-rev)
+                              :migrated {:kind (:kind r) :due (:due r) :board-rev (:board-rev r)}
+                              :reason "by waiting-migrate"
+                              :reserve {:card [(:status card) (attr-value (:line card) "assignee") (card-rev card)]
+                                        :fm [(:status fm) (:assignee fm) (:board_rev fm)]}})]
+                (write-rechecks! (assoc (read-rechecks) ticket w))
+                (wait-fire-checkpoint! :migrate-write-ahead)
+                (update-frontmatter! ticket {:recheck_state "migrated"})
+                (let [after (arm-wait! ticket w :reserving :reserving)]
+                  (append-note-once! ticket (str "[BOXP-883 移行] 再確認予約 " (:id r))
+                                     (str "[BOXP-883 移行] 再確認予約 " (:id r) " (期限 " (:due r)
+                                          ") を Waiting の待機記録へ移しました（時刻条件は同じ期限、再開担当 "
+                                          (:resume-assignee r) "）"))
+                  (migrate-log! :migrate ticket r after)
+                  ticket)))))))))
+
+(defn revert-plan
+  "nil (reverted to the legacy form), :owner (a ticket condition) or a skip reason."
+  [ticket r]
+  (let [cards (board-cards-of ticket)
+        card (when (= 1 (count cards)) (first cards))
+        fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))
+        side #(wait-side r %1 (:status %2) %3 %4)
+        to (if (seq (wait-dependency-ids r)) :owner :legacy)]
+    (cond
+      (:revert r) to
+      (= :firing (:state r)) "firing"
+      (some r [:reserve :cancel :blocking]) "transition"
+      (not (and card fm (= :original (side :card card (attr-value (:line card) "assignee") (card-rev card)))
+                (= :original (side :fm fm (:assignee fm) (:board_rev fm))))) "moved"
+      :else to)))
+
+(defn revert-one! [ticket]
+  (with-ticket-lock-guard ticket
+    (fn []
+      (with-recheck-lock
+        (fn []
+          (let [r0 (get (read-rechecks) ticket)
+                to (when (and (wait-record? r0) (or (wait-valid? r0) (:revert r0))) (revert-plan ticket r0))]
+            (when (keyword? to)
+              ;; Write-ahead: the destination and its revision, so an interruption
+              ;; is finished by the next sweep or a second `--revert --apply`
+              ;; (`finish-revert!`), never fired in between (review P1).
+              (let [r (if (:revert r0) r0 (assoc r0 :revert {:rev (new-rev) :to to :at (now-str)}))]
+                (write-rechecks! (assoc (read-rechecks) ticket r))
+                (finish-revert! ticket r)))))))))
+
+
+(defn waiting-migrate!
+  "Spec S4. opts: :apply? :revert? :tickets (set or nil) :limit."
+  [{:keys [apply? revert? tickets limit]}]
+  (let [db (with-recheck-lock read-rechecks)
+        pick (fn [t] (or (nil? tickets) (contains? tickets t)))]
+    (if revert?
+      (let [rows (for [[t r] (sort-by key db)
+                       :when (and (pick t) (wait-record? r) (or (wait-valid? r) (:revert r)))]
+                   [t (revert-plan t r)])
+            todo (filter (comp keyword? second) rows)
+            done (if apply? (doall (keep (fn [[t _]] (when-let [to (revert-one! t)] [t to])) todo)) todo)]
+        {:apply? (boolean apply?) :revert? true
+         :revert (vec (keep #(when (= :legacy (second %)) (first %)) done))
+         :owner (vec (keep #(when (= :owner (second %)) (first %)) done))
+         :skip (vec (for [[t reason] rows :when (string? reason)] {:ticket t :reason reason}))})
+      (do
+        (when-not (section-range (vec (read-lines (board-path))) "Waiting") (wait-error "the board has no ## Waiting heading"))
+        (let [rows (for [[t r] (sort-by key db)
+                         :when (and (pick t) (not (wait-record? r)) (contains? #{:pending :firing :fired} (:state r)))]
+                     [t (migrate-skip-reason t r)])
+              targets (cond->> (map first (remove second rows)) limit (take limit))
+              done (if apply? (doall (keep migrate-one! targets)) targets)]
+          {:apply? (boolean apply?)
+           :migrate (vec done)
+           :skip (vec (for [[t reason] rows :when reason] {:ticket t :reason reason}))})))))
 (defn block-ticket! [ticket-id run-id action result exit review-gate exception last-message]
   (when (record-blocked-transition! ticket-id run-id action result exit review-gate exception)
     ;; Keep the post-audit transition inside this boundary.  Otherwise a
@@ -8172,7 +8351,7 @@
         ;; Any unfinished write-ahead (:reserve, :cancel, :blocking) counts. The
         ;; next sweep finishes it; the reserved conditions then decide.
         cancelling (with-recheck-lock
-                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (some r [:reserve :cancel :blocking]))] t)))]
+                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (some r [:reserve :cancel :blocking :revert]))] t)))]
     (->> cards
          (filter (fn [{:keys [ticket-id status] :as card}]
                    (and (not (duplicates ticket-id)) (not (cancelling ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
@@ -11030,7 +11209,7 @@
                         :wait-reason (:wait-reason (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {}))}))))) vec)))
 
 (defn usage []
-  (println "usage: task_board_runner.bb <wait-list|wait-audit|wait-reserve BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] --assignee AGENT --by NAME|wait-cancel BOXP-N --by NAME [--to blocked|ready]|recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE>")
+  (println "usage: task_board_runner.bb <wait-list|wait-audit|wait-reserve BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] --assignee AGENT --by NAME|wait-cancel BOXP-N --by NAME [--to blocked|ready]|waiting-migrate [--revert] [--apply] [--ticket BOXP-N]... [--limit N]|recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE>")
   (System/exit 2))
 
 (defn arg-value [args flag]
@@ -11228,6 +11407,122 @@
                (enter-wait-from-run! "BOXP-1" "run-1" "claude-opus" {:conditions [{:kind :time :at (hrs 1)}] :source :agent :chain 1}))
              (catch Exception _ (abandon-wait-entry! "BOXP-1" "run-1")))
         (check "S3: abandoned entry is superseded" (= :superseded (:state (rec-of "BOXP-1"))))
+        ;; BOXP-883 S4 (spec 12): waiting-migrate / --revert, examples (a)-(g).
+        (let [legacy (fn [id kind due rev] {:id (str "rc-" id) :ticket id :kind kind :due due :chain 2
+                                            :resume-assignee "claude-opus" :board-rev rev :run-id "run-1"
+                                            :created-at "2026-11-30T00:00:00Z" :state :pending})
+              seed! (fn [recs] (with-recheck-lock #(write-rechecks! (into {} (map (juxt :ticket identity)) recs))))
+              snapshot (fn [] [(slurp (str (board-path))) (with-recheck-lock read-rechecks) (mapv #(when (fs/exists? (ticket-path %)) (slurp (str (ticket-path %)))) ["BOXP-1" "BOXP-2" "BOXP-3" "BOXP-4"])])]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "blocked" "boxp" "r2"] ["BOXP-3" "blocked" "boxp" "other"] ["BOXP-4" "blocked" "boxp" "r4"]])
+          (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0") (legacy "BOXP-2" :fallback (hrs 20) "r2")
+                  (legacy "BOXP-3" :agent (hrs 2) "r3") (legacy "BOXP-4" :agent (hrs 2) "r4")])
+          (let [lock (lock-path "BOXP-4")] (fs/create-dirs (fs/parent lock)) (spit (str lock) "{}"))
+          (let [before (snapshot) dry (waiting-migrate! {})]
+            (check "S4 (a) dry-run lists the target and writes nothing"
+                   (and (= ["BOXP-1"] (:migrate dry)) (not (:apply? dry)) (= before (snapshot))))
+            (check "S4 (b)(c)(d) skipped with reasons"
+                   (= {"BOXP-2" "fallback" "BOXP-3" "revision" "BOXP-4" "running"}
+                      (into {} (map (juxt :ticket :reason)) (:skip dry))))
+            (let [applied (waiting-migrate! {:apply? true}) r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+              (check "S4 A8 apply moves the same set as the dry-run" (= (:migrate dry) (:migrate applied)))
+              (check "S4 (a) Waiting with the resume assignee, same id, time condition = old due"
+                     (and (= "waiting" (:status c) (:status fm)) (= "claude-opus" (attr-value (:line c) "assignee") (:assignee fm))
+                          (= "rc-BOXP-1" (:id r) (:wait_id fm)) (= :pending (:state r)) (wait-record? r) (= :migrated (:source r))
+                          (= [{:kind :time :at (hrs 2)}] (:conditions r)) (nil? (:reserve r)) (= 2 (:chain r))
+                          (= (:board-rev r) (card-rev c) (:board_rev fm)) (not= "r0" (:board-rev r))
+                          (= "migrated" (:recheck_state fm))
+                          (str/includes? (notes-of "BOXP-1") "[BOXP-883 移行]")))
+              (check "S4 (a) untouched tickets stay as they were"
+                     (and (= :pending (:state (rec-of "BOXP-2"))) (nil? (:lane (rec-of "BOXP-2"))) (= "blocked" (:status (card-of "BOXP-2")))
+                          (= "blocked" (:status (card-of "BOXP-3"))) (= "blocked" (:status (card-of "BOXP-4")))))
+              (check "S4 (a) no event, wait-audit clean" (and (empty? @events) (empty? (wait-audit))))
+              (check "S4 (a) the log keeps before and after"
+                     (str/includes? (slurp (str (fs/path (root) "metrics" "waiting-migrate.log"))) "rc-BOXP-1")))
+            (check "S4 (e) a second apply changes nothing" (let [s (snapshot)] (and (empty? (:migrate (waiting-migrate! {:apply? true}))) (= s (snapshot)))))
+            (reset! clk (.plusSeconds t0 (* 3 3600)))
+            (sweep-waits!)
+            (check "S4 (a) the old due resumes it once" (and (= :fired (:state (rec-of "BOXP-1"))) (= "ready" (:status (card-of "BOXP-1"))) (empty? @events))))
+          (fs/delete-if-exists (lock-path "BOXP-4"))
+          ;; --ticket / --limit: small batches.
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "blocked" "boxp" "r2"]])
+          (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0") (legacy "BOXP-2" :agent (hrs 2) "r2")])
+          (check "S4 --ticket narrows" (= ["BOXP-2"] (:migrate (waiting-migrate! {:tickets #{"BOXP-2"}}))))
+          (check "S4 --limit narrows" (= 1 (count (:migrate (waiting-migrate! {:limit 1})))))
+          ;; An apply interrupted after the write-ahead is finished by the sweep.
+          (try (with-redefs [wait-fire-checkpoint! (fn [k] (when (= k :migrate-write-ahead) (throw (ex-info "crash" {}))))]
+                 (waiting-migrate! {:apply? true :tickets #{"BOXP-1"}}))
+               (catch Exception _ nil))
+          (check "S4 interrupted: not a run candidate" (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+          (sweep-waits!)
+          (check "S4 interrupted: the sweep finishes the move to Waiting"
+                 (and (= "waiting" (:status (card-of "BOXP-1")) (:status (ticket-frontmatter "BOXP-1")))
+                      (= :pending (:state (rec-of "BOXP-1"))) (nil? (:reserve (rec-of "BOXP-1")))))
+          ;; (f) revert of a migrated record; (g) a ticket condition goes to the Owner.
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "blocked" "boxp" "r2"] ["BOXP-3" "in-progress" "codex" "c0"]])
+          (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0")])
+          (waiting-migrate! {:apply? true})
+          (wait-reserve! "BOXP-2" {:for "BOXP-3" :assignee "claude-opus" :by "t"})
+          (let [before (snapshot) dry (waiting-migrate! {:revert? true})]
+            (check "S4 revert dry-run writes nothing" (and (= ["BOXP-1"] (:revert dry)) (= ["BOXP-2"] (:owner dry)) (= before (snapshot))))
+            (let [out (waiting-migrate! {:revert? true :apply? true}) r1 (rec-of "BOXP-1") c1 (card-of "BOXP-1") fm1 (ticket-frontmatter "BOXP-1")]
+              (check "S4 (f) back to Blocked boxp and a legacy pending record, same id and due"
+                     (and (= ["BOXP-1"] (:revert out)) (= "blocked" (:status c1) (:status fm1)) (= "boxp" (attr-value (:line c1) "assignee") (:assignee fm1))
+                          (= "rc-BOXP-1" (:id r1)) (not (wait-record? r1)) (= :pending (:state r1)) (= :agent (:kind r1)) (= (hrs 2) (:due r1))
+                          (= (:board-rev r1) (card-rev c1) (:board_rev fm1)) (= "pending" (:recheck_state fm1))))
+              (check "S4 (g) a ticket condition goes to the Owner"
+                     (and (= ["BOXP-2"] (:owner out)) (= "blocked" (:status (card-of "BOXP-2")) (:status (ticket-frontmatter "BOXP-2")))
+                          (= :superseded (:state (rec-of "BOXP-2"))) (str/includes? (notes-of "BOXP-2") "[BOXP-883 切戻し]")))
+              (check "S4 (j) only the Owner-bound revert notifies, once; nothing left in Waiting"
+                     (and (= 1 (count @events)) (= "BOXP-2" (ffirst @events)) (empty? (wait-audit))
+                          (str/includes? (notes-of "BOXP-2") "category=wait-reverted")))
+              (waiting-migrate! {:revert? true :apply? true})
+              (check "S4 (j) a second revert does not notify again" (= 1 (count @events)))
+              (reset! clk (.plusSeconds t0 (* 3 3600)))
+              (sweep-rechecks!)
+              (check "S4 (f) the legacy rule resumes it" (and (= :fired (:state (rec-of "BOXP-1"))) (= "claude-opus" (:assignee (ticket-frontmatter "BOXP-1")))))))
+          ;; An interrupted revert is finished by running it again.
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0")])
+          (waiting-migrate! {:apply? true})
+          (try (with-redefs [wait-fire-checkpoint! (fn [k] (when (= k :revert-card) (throw (ex-info "crash" {}))))]
+                 (waiting-migrate! {:revert? true :apply? true}))
+               (catch Exception _ nil))
+          (sweep-waits!)
+          (waiting-migrate! {:revert? true :apply? true})
+          (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+            (check "S4 interrupted revert: a second run finishes it"
+                   (and (= "blocked" (:status c) (:status fm)) (= "boxp" (:assignee fm)) (not (wait-record? r)) (= :pending (:state r))
+                        (nil? (:revert r)) (= (:board-rev r) (card-rev c) (:board_rev fm)))))
+          ;; (h) interrupted right after the write-ahead, old due passed: the sweep
+          ;; neither fires nor starts a run; it finishes the revert (review P1).
+          (let [crash-after-revert-write (fn [real] (fn [db] (real db) (when (get-in db ["BOXP-1" :revert]) (throw (ex-info "crash" {})))))]
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0")])
+            (waiting-migrate! {:apply? true})
+            (try (with-redefs [write-rechecks! (crash-after-revert-write write-rechecks!)]
+                   (waiting-migrate! {:revert? true :apply? true}))
+                 (catch Exception _ nil))
+            (reset! clk (.plusSeconds t0 (* 3 3600)))
+            (check "S4 (h) a half-reverted ticket is not a run candidate" (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+            (sweep-waits!)
+            (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+              (check "S4 (h) the sweep finishes the revert instead of firing"
+                     (and (= "blocked" (:status c) (:status fm)) (= "boxp" (attr-value (:line c) "assignee") (:assignee fm))
+                          (not (wait-record? r)) (= :pending (:state r)) (= (str (.plusSeconds t0 7200)) (:due r)) (nil? (:revert r))
+                          (= (:board-rev r) (card-rev c) (:board_rev fm)) (empty? @events))))
+            ;; (i) the Owner moved the card after the write-ahead: no legacy record over it.
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0")])
+            (waiting-migrate! {:apply? true})
+            (try (with-redefs [write-rechecks! (crash-after-revert-write write-rechecks!)]
+                   (waiting-migrate! {:revert? true :apply? true}))
+                 (catch Exception _ nil))
+            (move-card! "BOXP-1" "in-progress" "claude-opus" "owner-rev")
+            (waiting-migrate! {:revert? true :apply? true})
+            (let [r (rec-of "BOXP-1")]
+              (check "S4 (i) no legacy record over a card the Owner moved"
+                     (and (wait-record? r) (= :superseded (:state r)) (nil? (:revert r))
+                          (= "in-progress" (:status (card-of "BOXP-1"))))))))
         ;; E14 + R1 shape: a dependency already Done fires on the next sweep; card, frontmatter and Notes.
         (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "done" "boxp" "d0"]])
         (let [r (wait-reserve! "BOXP-1" {:for "BOXP-2" :assignee "claude-opus" :by "t"})
@@ -13660,6 +13955,21 @@
                   (try (prn (wait-cancel! ticket by to))
                        (catch clojure.lang.ExceptionInfo e
                          (if (= :wait-refused (:type (ex-data e))) (fail (.getMessage e)) (throw e)))))
+  ;; BOXP-883 S4: legacy reservations of Blocked tickets to Waiting (dry-run unless --apply).
+  "waiting-migrate" (let [args (vec (rest *command-line-args*))
+                          tickets (not-empty (set (keep-indexed (fn [i a] (when (= "--ticket" (get args (dec i))) a)) args)))
+                          limit (some-> (arg-value args "--limit") parse-long)
+                          known (fn [i a] (or (#{"--apply" "--revert"} a)
+                                              (and (#{"--ticket" "--limit"} a) (< (inc i) (count args)))
+                                              (#{"--ticket" "--limit"} (get args (dec i)))))]
+                      (when-not (and (every? true? (map-indexed (fn [i a] (boolean (known i a))) args))
+                                     (every? #(re-matches #"BOXP-\d+" %) (or tickets []))
+                                     (or (nil? (arg-value args "--limit")) (and limit (pos? limit)))
+                                     (not (and limit (some #{"--revert"} args)))) (usage))
+                      (try (prn (waiting-migrate! {:apply? (boolean (some #{"--apply"} args)) :revert? (boolean (some #{"--revert"} args))
+                                                   :tickets tickets :limit limit}))
+                           (catch clojure.lang.ExceptionInfo e
+                             (if (= :wait-refused (:type (ex-data e))) (fail (.getMessage e)) (throw e)))))
   "recheck-list" (do (when (seq (rest *command-line-args*)) (usage)) (prn (with-recheck-lock read-rechecks)))
   "recheck-audit" (do (when (seq (rest *command-line-args*)) (usage)) (prn (recheck-audit)))
   "recheck-reserve" (let [args (vec (rest *command-line-args*)) ticket (first args)
