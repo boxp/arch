@@ -20,12 +20,12 @@ workflows:
         - 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
         - 'aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047'
         - 'astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d'
-        - 'aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd'
+        - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
         - 'tj-actions/changed-files@48d8f15b2aaa3d255ca5af3eba4870f807ce6b3c'
     '.github/workflows/apply.yaml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047'
-        - 'aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd'
+        - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
         - 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'
         - 'suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138'
         - 'tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a'
@@ -34,7 +34,7 @@ workflows:
         - 'aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047'
     '.github/workflows/aws-cost-snapshot.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd'
+        - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
     '.github/workflows/build-arc-runner-image.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc'
@@ -196,7 +196,7 @@ workflows:
     '.github/workflows/schedule-detect-drifts.yaml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047'
-        - 'aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd'
+        - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
         - 'suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138'
         - 'tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a'
     '.github/workflows/schedule-infra-diagram-refresh.yml':
@@ -206,7 +206,7 @@ workflows:
         - 'suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138'
     '.github/workflows/tailscale-wif-plan.yaml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd'
+        - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
         - 'hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e'
     '.github/workflows/test-ansible.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -252,7 +252,7 @@ workflows:
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047'
         - 'astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d'
-        - 'aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd'
+        - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
     '.github/workflows/wc-adr.yaml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047'
@@ -285,7 +285,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047'
-        - 'aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd'
+        - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
         - 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'
         - 'suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138'
         - 'tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a'
@@ -300,7 +300,7 @@ workflows:
     '.github/workflows/write-sdcard-image.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047'
-        - 'aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd'
+        - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
 dependencies:
     'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9':
         ref: 'v6.1.0'
@@ -379,6 +379,11 @@ dependencies:
         commit: 'sha1-1db35dd8eee11c5894872e0b383ae6c406cf738d'
         owner_id: 115962839
         repo_id: 846733598
+    'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5':
+        ref: 'v6.3.1'
+        commit: 'sha1-45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
+        owner_id: 57468012
+        repo_id: 220391287
     'aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd':
         ref: 'v6.3.0'
         commit: 'sha1-e1253824e5c10ff9df46874f81ed3ec929e19cfd'
