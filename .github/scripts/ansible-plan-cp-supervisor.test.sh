@@ -393,7 +393,10 @@ wait
 check "yield-resume: degraded first" "etcd-unhealthy:shanghai-3" "$(event_field degrade)"
 check "yield-resume: yield seen" "conflict:apply-ansible-running:10" "$(event_field yield)"
 check "yield-resume: stopped nodes resumed during yield" "yes" \
-  "$(c=$(rel_ms "$(cat "$SCEN/conflict-cleared")"); [ -n "$(ev_ms resume shanghai-2)" ] && [ -n "$(ev_ms resume shanghai-3)" ] && [ "$(ev_ms resume shanghai-3)" -lt "$c" ] && echo yes || echo no)"
+  "$(
+    c=$(rel_ms "$(cat "$SCEN/conflict-cleared")")
+    [ -n "$(ev_ms resume shanghai-2)" ] && [ -n "$(ev_ms resume shanghai-3)" ] && [ "$(ev_ms resume shanghai-3)" -lt "$c" ] && echo yes || echo no
+  )"
 check "yield-resume: <=1 running after degrade" "1" "$(max_running_after_degrade)"
 check "yield-resume: all success" "success,success,success" "$(all_status)"
 
@@ -724,7 +727,8 @@ check "recheck-after-lock: all success" "success,success,success" "$(all_status)
 
 # 28. lock 待ち中に Apply の run が見えたら、lock 待ちを取りやめて未開始に戻す (yield)。消えてから取り直す
 new_scenario yield-cancels-locking
-(flock "$LOCKDIR/shanghai-3.lock" sleep 2) &
+# new_scenario の既定の lock 置き場 ($SCEN/locks) を直接使う
+(flock "$SCEN/locks/shanghai-3.lock" sleep 2) &
 sleep 0.2
 (
   sleep 0.6

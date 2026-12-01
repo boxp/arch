@@ -73,7 +73,10 @@ acquire() {
       fi
       out="$STATE/$n.out"
       : >"$out"
-      # 別セッションにして、step の終了や job の他のプロセスへのシグナルに巻き込まれないようにする
+      # 別セッションにして、job の他のプロセスへのシグナルに巻き込まれないようにする。
+      # GitHub Actions は背景プロセスを step の終わりでは止めず、job の終わり (Cleaning up orphan processes) で止める
+      # (upgrade-k8s.yml の readyz watch が同じ前提で step をまたいで動いている。例: run 44634914816)。
+      # 万一 step の終わりで止まっても、変更 step 直前の check が失敗し何も適用しない (安全側)。
       setsid "$LOCK_CMD" "$n" "$(((remaining_ms + 999) / 1000))" >"$out" 2>"$STATE/$n.err" </dev/null &
       pid=$!
       echo "$pid" >"$STATE/$n.pid"
@@ -108,7 +111,7 @@ acquire() {
       done
     done
   done
-  log "holding: $(cd "$STATE" && ls -- *.acquired 2>/dev/null | sed 's/\.acquired$//' | paste -sd, -)"
+  log "holding: $(find "$STATE" -maxdepth 1 -name '*.acquired' -printf '%f\n' | sed 's/\.acquired$//' | sort | paste -sd, -)"
   return 0
 }
 
