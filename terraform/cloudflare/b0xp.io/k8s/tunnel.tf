@@ -62,20 +62,6 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "k8s_tunnel" {
         }
       },
       {
-        # BOXP-869 (longhorn_gdrive_test.tf, test only): drive.file consent page
-        # for the Longhorn -> rclone -> Google Drive test. cloudflared requires
-        # this application's Access JWT.
-        hostname = local.longhorn_gdrive_test_hostname
-        service  = "http://consent.longhorn-gdrive-test.svc.cluster.local:8081"
-        origin_request = {
-          access = {
-            required  = true
-            team_name = local.zero_trust_team_name
-            aud_tag   = [cloudflare_zero_trust_access_application.longhorn_gdrive_test.aud]
-          }
-        }
-      },
-      {
         service = "http_status:404"
       },
     ]

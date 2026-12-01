@@ -17,7 +17,8 @@
 ## 段階 3: 後片付け
 
 - `MODE=cleanup` の Job で SSM パラメータを削除するだけ。Google 側の許可取り消し（revoke）はしない: rclone 既定 client は共有のため、取り消すと Owner の他の rclone 利用の許可まで消える（仕様 §2-10）。
-- lolice の試験資源、arch の IAM user・DNS・Access を削除。本番の保存先は切り替えない。
+- 2026-12-01: cleanup-2 で Drive の試験データ・Longhorn の試験資源・SSM トークンを削除済み。lolice は段 2a（#1572、prune）・段 2b（#1574、定義削除）で試験一式を外す。
+- arch（このPR、段 3）: `terraform/aws/longhorn/gdrive_test.tf`（writer IAM user・ポリシー・アクセスキー・その鍵を置く SSM 2 件）と `terraform/cloudflare/b0xp.io/k8s/longhorn_gdrive_test.tf`（Access policy/application・DNS）、tunnel の ingress 1 件を削除。既存の Longhorn S3 バックアップ資源・drive-broker は不変。本番の保存先は切り替えない。
 
 ## 検証方針
 
