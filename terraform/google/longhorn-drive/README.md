@@ -15,7 +15,7 @@ state は他の作業ディレクトリと同じ S3（`tfaction-state`）。秘�
 
 ## CI の認証
 
-共通基盤（[`../README.md`](../README.md)、[`../bootstrap.sh`](../bootstrap.sh)）を使う。このプロジェクトは基盤プロジェクトも兼ね、
+共通基盤（[`../README.md`](../README.md)、[`../bootstrap.sh`](../bootstrap.sh)）を使う。基盤プロジェクトは用途中立な `boxp-terraform-ci`（TD-04 で移行。移行前は旧ペアがこのプロジェクトにある）。
 apply 用 SA の権限は Longhorn 試験の範囲（`roles/viewer` と `roles/serviceusage.serviceUsageAdmin`）だけ。
 
 `bootstrap.sh` の出力（プロジェクト番号 19284973664・Provider `github-actions/boxp-arch`・SA `tfaction-plan` / `tfaction-apply`）を受け、
@@ -55,3 +55,11 @@ Longhorn の rclone が使う「通常のユーザー同意」用の設定は、
 2. 「対象」: 外部 →「アプリを公開」で本番。
 3. 「データアクセス」: `https://www.googleapis.com/auth/drive.file` だけ。
 4. 「クライアント」→ 作成 → **デスクトップ アプリ**。ID とシークレットは同意ページ（Cloudflare Access で本人だけ）にだけ入れる。
+
+## CI の実行用アカウントの切替（TD-04、2026-12-01）
+
+本人が `boxp-terraform-ci`（プロジェクト番号 894902024592）で `bootstrap.sh` を完了し、新しい共通ペア
+`tfaction-plan@boxp-terraform-ci.iam.gserviceaccount.com` / `tfaction-apply@boxp-terraform-ci.iam.gserviceaccount.com`
+（Provider `projects/894902024592/locations/global/workloadIdentityPools/github-actions/providers/boxp-arch`）を作った。
+`tfaction-root.yaml` の `terraform/google/**` をこのペアに切り替え、新 plan SA の CI plan で No changes、merge 後の新 apply SA の apply で 0 changed を確かめる。
+旧ペア（`boxp-longhorn-drive` 内）は確認が済むまで残す。
