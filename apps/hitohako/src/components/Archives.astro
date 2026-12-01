@@ -10,7 +10,7 @@ const twitch = links.find((l) => l.id === "twitch")!;
 <section id="archives" class="section archives-band">
   <div class="container">
     <SectionHeading eyebrow="Streams" title="配信・アーカイブ" />
-    <p class="section-intro">最近の配信から。サムネイルを押すとその場で再生できます。</p>
+    <p class="section-intro">これまでの配信アーカイブからピックアップしています。サムネイルをクリックすると、このページ上でそのまま再生できます。</p>
     <ul class="archive-grid">
       {sorted.map((v, i) => (
         <li class:list={["archive-card", { featured: i === 0 }]}>
@@ -39,7 +39,7 @@ const twitch = links.find((l) => l.id === "twitch")!;
             <h3>{v.title}</h3>
             {v.note && <p class="archive-note">{v.note}</p>}
             <a href={`https://www.youtube.com/watch?v=${v.id}`} target="_blank" rel="noopener noreferrer">
-              YouTube で見る
+              YouTube で開く ↗
             </a>
           </div>
         </li>
@@ -47,10 +47,10 @@ const twitch = links.find((l) => l.id === "twitch")!;
     </ul>
     <div class="archive-more">
       <a class="button" href={youtube.url} target="_blank" rel="noopener noreferrer">
-        YouTube チャンネルでもっと見る
+        YouTube チャンネルですべて見る
       </a>
       <a href={twitch.url} target="_blank" rel="noopener noreferrer">
-        Twitch ↗
+        Twitch チャンネルを見る ↗
       </a>
     </div>
   </div>
