@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# BOXP-892: 共通基盤（bootstrap.sh）の plan / apply 用サービスアカウントに、
+# 本人管理下の Google Cloud プロジェクト 1 つへの権限を付ける。
+#
+# - 個人アカウント（組織なし）では、プロジェクトより上に権限を継承させる場所がない。
+#   そのため既存・将来のプロジェクトそれぞれで、本人が 1 回ずつ実行する。
+#   （サービスアカウントは組織の外でプロジェクトを作れないため、新しいプロジェクトは本人が作る）
+# - plan 用には必ず roles/viewer だけを付ける。
+# - apply 用には roles/viewer と、引数で渡した役割だけを付ける（引数がなければ viewer だけ）。
+#   例: 一般的なリソースを Terraform で作る → roles/editor
+#       IAM の許可もコードで管理する       → roles/resourcemanager.projectIamAdmin も
+# - 請求先には触れない。鍵ファイルは作らない。何度実行しても同じ結果になる。
+#
+# 使い方: bash grant-project.sh PROJECT_ID [APPLY_ROLE ...]
+#   環境変数 HOST_PROJECT（既定: boxp-longhorn-drive）で基盤プロジェクトを指定できる。
+set -euo pipefail
+
+log() { printf '[grant-project] %s\n' "$*" >&2; }
+die() {
+  printf '[grant-project] 停止: %s\n' "$*" >&2
+  exit 1
+}
+
+[[ $# -ge 1 ]] || die "使い方: bash grant-project.sh PROJECT_ID [APPLY_ROLE ...]"
+TARGET_PROJECT="$1"
+shift
+HOST_PROJECT="${HOST_PROJECT:-boxp-longhorn-drive}"
+PLAN_SA="${PLAN_SA:-tfaction-plan@${HOST_PROJECT}.iam.gserviceaccount.com}"
+APPLY_SA="${APPLY_SA:-tfaction-apply@${HOST_PROJECT}.iam.gserviceaccount.com}"
+
+command -v gcloud >/dev/null || die "gcloud がありません（Google Cloud Shell で実行してください）"
+gcloud projects describe "$TARGET_PROJECT" --format='value(projectId)' >/dev/null 2>&1 ||
+  die "プロジェクト $TARGET_PROJECT が見つからないか、読む権限がありません（新規作成はしません）"
+
+for role in "$@"; do
+  case "$role" in
+    roles/owner) die "roles/owner は付けません（必要な役割を個別に指定してください）" ;;
+    roles/*) ;;
+    *) die "役割は roles/ で始まる名前で指定してください: $role" ;;
+  esac
+done
+
+grant() {
+  gcloud projects add-iam-policy-binding "$TARGET_PROJECT" \
+    --member "serviceAccount:$1" --role "$2" --condition None >/dev/null
+  log "  $1 に $2（$TARGET_PROJECT だけ）"
+}
+
+log "プロジェクト $TARGET_PROJECT に権限を付けます"
+grant "$PLAN_SA" roles/viewer
+grant "$APPLY_SA" roles/viewer
+for role in "$@"; do
+  grant "$APPLY_SA" "$role"
+done

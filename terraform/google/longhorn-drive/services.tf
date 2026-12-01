@@ -1,4 +1,4 @@
-# 有効にする API。どれも請求先なしで使える。
+# 有効にする API。請求先の有無に関係なく有効化できるもの（課金が発生する資源は作らない）。
 # disable_on_destroy = false: コードから外しても API は止めない（WIF 認証の自己切断を避ける）。
 locals {
   enabled_services = toset([

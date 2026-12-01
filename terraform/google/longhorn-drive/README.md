@@ -8,26 +8,19 @@ Longhorn の Google Drive バックアップ試験（BOXP-891）で使う Google
 | 対象 | 方法 |
 | --- | --- |
 | プロジェクト `boxp-longhorn-drive` | 本人が作成済み。`import` で取り込む（新規作成しない）。`prevent_destroy` |
-| API の有効化（Drive・WIF 用・読取用） | `google_project_service`（請求先なしで使えるものだけ） |
+| API の有効化（Drive・WIF 用・読取用） | `google_project_service`（課金が発生する資源は作らない） |
+| 請求先 | 管理しない。既存の請求有効状態と請求先をそのまま維持する（`ignore_changes = [billing_account]`。書かずに管理すると provider が請求先を外す差分を出すため） |
 
 state は他の作業ディレクトリと同じ S3（`tfaction-state`）。秘密は入らない（プロジェクトと API の状態だけ）。
 
-## CI の認証（一度きりの準備）
+## CI の認証
 
-GitHub Actions は Workload Identity Federation の短期資格情報だけで Google Cloud に入る（鍵ファイルなし）。
-その土台（Pool / Provider / サービスアカウント 2 つ）は、Terraform 自身が使う認証なので
-本人が一度だけ [`bootstrap.sh`](./bootstrap.sh) を Google Cloud Shell で実行して作る。
+共通基盤（[`../README.md`](../README.md)、[`../bootstrap.sh`](../bootstrap.sh)）を使う。このプロジェクトは基盤プロジェクトも兼ね、
+apply 用 SA の権限は Longhorn 試験の範囲（`roles/viewer` と `roles/serviceusage.serviceUsageAdmin`）だけ。
 
-- plan 用 `tfaction-plan`: このプロジェクトの `roles/viewer` だけ。boxp/arch のワークフローから借用可。
-- apply 用 `tfaction-apply`: このプロジェクトの `roles/viewer` と `roles/serviceusage.serviceUsageAdmin` だけ。
-  main への push（`event_name:ref` が `push:refs/heads/main`）からだけ借用可。subject だけだと main 上の
-  workflow_dispatch / schedule も通るため、event_name も見る。
-- Provider は boxp/arch の不変 ID（repository_id / repository_owner_id）以外のトークンを受け付けない。
-- 請求先が紐づいていたら止まる（課金を追加しない）。
-
-実行後に出る 4 行（プロジェクト番号・Provider 名・サービスアカウントのメール、秘密ではない）を受け取ったら、
+`bootstrap.sh` の実行後に出る 4 行（プロジェクト番号・Provider 名・サービスアカウントのメール、秘密ではない）を受け取ったら、
 同じ PR で `tfaction-root.yaml` に `terraform/google/**` の target group を足し、この作業ディレクトリに `tfaction.yaml` を置く。
-CI の plan で import と API 有効化だけ（削除・再作成・billing_account / name の差分なし）を確かめるまで merge しない。
+CI の plan で import と API 有効化だけ（削除・再作成・name の差分なし、billing_account は ignore_changes で差分に出ない）を確かめるまで merge しない。
 
 ## コード化しないもの（公式に API / Terraform で作れない）
 

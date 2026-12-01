@@ -7,7 +7,8 @@
 # - 作るもの: Workload Identity Pool / OIDC Provider（boxp/arch だけを受け付ける）と、
 #   このプロジェクトだけに権限を持つサービスアカウント 2 つ（plan=閲覧のみ、apply=閲覧+API 有効化）。
 # - 作らないもの: 鍵ファイル・トークン（GitHub Actions は短期の資格情報だけを使う）、
-#   請求先の紐づけ、組織・他プロジェクトへの権限。
+#   請求先の紐づけ・変更・解除（既存の請求先はそのまま維持し、課金が有効でも止めない）、
+#   組織・他プロジェクトへの権限。
 # - 出力は秘密ではない（プロジェクト番号・Provider 名・サービスアカウントのメール）。
 #
 # 使い方: bash bootstrap.sh [PROJECT_ID]
@@ -35,7 +36,7 @@ project_number="$(gcloud projects describe "$PROJECT_ID" --format='value(project
 [[ -n "$project_number" ]] || die "プロジェクト $PROJECT_ID が見つからないか、読む権限がありません（新規作成はしません）"
 log "プロジェクト $PROJECT_ID (number=$project_number) を使います"
 
-log "WIF と Terraform の読取に要る API を有効化します（請求先は不要）"
+log "WIF と Terraform の読取に要る API を有効化します（請求先の有無に関係なく有効化できる）"
 gcloud services enable \
   iam.googleapis.com \
   iamcredentials.googleapis.com \
@@ -45,10 +46,13 @@ gcloud services enable \
   cloudbilling.googleapis.com \
   --project "$PROJECT_ID"
 
+# 請求先は読むだけで、紐づけ・変更・解除はしない（BOXP-892 CD-03: 既存の請求有効状態と請求先を維持する）。
+# 課金が有効でも止めない。読めなくても、このスクリプトは請求先に触れないので続ける。
 billing_enabled="$(gcloud billing projects describe "$PROJECT_ID" --format='value(billingEnabled)' 2>/dev/null || echo unknown)"
 case "$billing_enabled" in
-  False | false | "") log "請求先: 紐づいていません（想定どおり）" ;;
-  *) die "請求先の状態が「$billing_enabled」です。課金を追加しない前提に反するので、ここで止めます" ;;
+  True | true) log "請求先: 有効（既存のまま維持します。変更・解除はしません）" ;;
+  False | false | "") log "請求先: 紐づいていません（このまま。紐づけはしません）" ;;
+  *) log "請求先: 状態を読めませんでした（請求先には触れないので続けます）" ;;
 esac
 
 if ! gcloud iam workload-identity-pools describe "$POOL_ID" \
@@ -89,18 +93,7 @@ ensure_sa() {
 }
 
 plan_sa="$(ensure_sa "$PLAN_SA_ID" "tfaction plan (read only)")"
-apply_sa="$(ensure_sa "$APPLY_SA_ID" "tfaction apply (this project only)")"
-
-grant_project_role() {
-  gcloud projects add-iam-policy-binding "$PROJECT_ID" \
-    --member "serviceAccount:$1" --role "$2" --condition None >/dev/null
-  log "  $1 に $2（このプロジェクトだけ）"
-}
-
-log "プロジェクト単位の権限を付けます"
-grant_project_role "$plan_sa" roles/viewer
-grant_project_role "$apply_sa" roles/viewer
-grant_project_role "$apply_sa" roles/serviceusage.serviceUsageAdmin
+apply_sa="$(ensure_sa "$APPLY_SA_ID" "tfaction apply (granted per project by grant-project.sh)")"
 
 pool_name="projects/${project_number}/locations/global/workloadIdentityPools/${POOL_ID}"
 # plan: boxp/arch のどのワークフローからでも（読取専用）
@@ -118,6 +111,11 @@ gcloud iam service-accounts add-iam-policy-binding "$apply_sa" --project "$PROJE
   --role roles/iam.workloadIdentityUser --member "$apply_member" --condition None >/dev/null
 gcloud iam service-accounts remove-iam-policy-binding "$apply_sa" --project "$PROJECT_ID" \
   --role roles/iam.workloadIdentityUser --member "$legacy_apply_member" --all >/dev/null 2>&1 || true
+
+# 基盤プロジェクト自身への権限: Longhorn 試験（BOXP-892 CD-01）の範囲だけ。
+# 他のプロジェクトは grant-project.sh で、そのプロジェクトに必要な役割を付ける。
+PLAN_SA="$plan_sa" APPLY_SA="$apply_sa" bash "$(dirname "$0")/grant-project.sh" "$PROJECT_ID" \
+  roles/serviceusage.serviceUsageAdmin
 
 cat <<EOF
 
