@@ -298,6 +298,7 @@
   (if (#{"ready" "review" "blocked"} status) "in-progress" status))
 
 (def ai-ops-metrics-last-ms (atom 0))
+(declare write-wait-metrics!)
 
 (defn maybe-write-ai-ops-metrics!
   ;; sync? (one-shot `tick`): Babashka exits without waiting for futures, so the
@@ -329,7 +330,10 @@
         (when (and (not= "false" (env "CODEX_TASK_BOARD_AGENT_AUTH_METRICS" "true"))
                    @agent-auth-module-loaded?)
           ((resolve 'agent-auth-expiry/write-metrics!) (root)))
-        (catch Exception _ (log! "agent auth metrics write failed")))))))
+        (catch Exception _ (log! "agent auth metrics write failed")))
+      ;; BOXP-883 spec 7: Waiting observation (ai-ops/wait.prom).
+      (when-not (= "false" (env "CODEX_TASK_BOARD_WAIT_METRICS" "true"))
+        (write-wait-metrics!))))))
 
 ;; BOXP-737 (spec R13): lock layers. Outer locks (gate budget, owner lock guard)
 ;; -> ticket guard -> inner locks (recheck reservations, same-file review
@@ -6905,6 +6909,40 @@
         (binding [*expect-card* ["waiting" (card-rev card)]] (move-card! ticket "blocked" "boxp" rev))
         (swap! waiting-orphans dissoc ticket)))))
 
+(defn wait-metrics-text
+  "Spec 7 「Waiting の観測」: low-cardinality series from the wait records only
+  (no ticket ids, no bodies)."
+  [db now]
+  (let [valid (filter wait-valid? (vals db))
+        count-state #(count (filter (fn [r] (= % (:state r))) valid))
+        age #(if-let [t (parse-wait-instant (:created-at %))] (max 0 (.getSeconds (java.time.Duration/between t now))) 0)
+        past-deadline? #(when-let [d (parse-wait-instant (:deadline %))] (not (.isAfter d now)))
+        due? #(or (= :firing (:state %)) (past-deadline? %) (wait-conditions-met? % now))
+        expired (frequencies (keep #(when (and (wait-record? %) (= :expired (:state %)))
+                                      (or (get-in % [:blocking :category]) "unknown"))
+                                   (vals db)))
+        clean #(str/replace (str %) #"[^a-z0-9-]" "_")
+        gauge (fn [name help] (str "# HELP " name " " help "\n# TYPE " name " gauge\n"))]
+    (str (gauge "codex_task_board_wait_records" "Valid wait records by state.")
+         "codex_task_board_wait_records{state=\"pending\"} " (count-state :pending) "\n"
+         "codex_task_board_wait_records{state=\"firing\"} " (count-state :firing) "\n"
+         (gauge "codex_task_board_wait_oldest_age_seconds" "Seconds since the oldest valid wait record was created (0 if none).")
+         "codex_task_board_wait_oldest_age_seconds " (reduce max 0 (map age valid)) "\n"
+         (gauge "codex_task_board_wait_due_unprocessed" "Valid wait records whose conditions are met or whose deadline passed (the sweep should already have handled them).")
+         "codex_task_board_wait_due_unprocessed " (count (filter due? valid)) "\n"
+         (gauge "codex_task_board_wait_expired" "Latest wait records per ticket that went from Waiting to Blocked, by category.")
+         (apply str (for [[c n] (sort expired)] (str "codex_task_board_wait_expired{category=\"" (clean c) "\"} " n "\n")))
+         (gauge "codex_task_board_wait_generated_timestamp_seconds" "When this file was written.")
+         "codex_task_board_wait_generated_timestamp_seconds " (.getEpochSecond now) "\n")))
+
+(defn write-wait-metrics!
+  "Write `<root>/ai-ops/wait.prom` atomically. Never throws."
+  []
+  (try
+    (write-lines! (fs/path (root) "ai-ops" "wait.prom")
+                  (str/split-lines (wait-metrics-text (with-recheck-lock read-rechecks) (now))))
+    (catch Exception e (log! (str "wait metrics write failed: " (.getMessage e))))))
+
 (defn sweep-waits!
   "Every tick (not while draining): first the valid wait records (R3-R6, R9),
   then Waiting cards without a record (R8). Locks: read the records under the
@@ -11250,7 +11288,38 @@
             (check (str "wait-cancel keeps an Owner move to Waiting at another revision (" label ")")
                    (and (= "waiting" (:status c) (:status fm)) (= "owner-rev" (card-rev c) (:board_rev fm))
                         (= :cancelled (:state (rec-of "BOXP-1"))) (empty? @events)))))
-        (check "flag: creating Waiting from run results is off by default" (not (waiting-lane-enabled?)))))
+        (check "flag: creating Waiting from run results is off by default" (not (waiting-lane-enabled?)))
+        ;; spec 7 "Waiting の観測": the example from the spec, expected values from the spec.
+        (setup! true [["BOXP-2" "done" "boxp" "d0"] ["BOXP-3" "in-progress" "boxp" "d1"]])
+        (let [at #(str (.plusSeconds t0 (* 3600 %)))
+              db {"BOXP-10" {:lane :waiting :state :pending :created-at (at 9) :conditions [{:kind :time :at (at 13)}]}
+                  "BOXP-11" {:lane :waiting :state :pending :created-at (at 11) :conditions [{:kind :ticket :id "BOXP-2"}]}
+                  "BOXP-12" {:lane :waiting :state :firing :created-at (at 10) :conditions [{:kind :time :at (at 11)}]}
+                  "BOXP-13" {:lane :waiting :state :expired :created-at (at 1) :blocking {:category "wait-deadline-exceeded"}
+                             :conditions [{:kind :ticket :id "BOXP-3"}]}
+                  "BOXP-14" {:lane :waiting :state :fired :created-at (at 2) :conditions [{:kind :time :at (at 3)}]}
+                  "BOXP-15" {:state :pending :due (at 1)}
+                  "BOXP-16" {:lane :waiting :state :pending :created-at (at 11) :deadline (at 11)
+                             :conditions [{:kind :ticket :id "BOXP-3"}]}}
+              text (wait-metrics-text db (.plusSeconds t0 (* 3600 12)))
+              has? #(str/includes? text (str % "\n"))]
+          (check "wait metrics: records by state" (and (has? "codex_task_board_wait_records{state=\"pending\"} 3")
+                                                       (has? "codex_task_board_wait_records{state=\"firing\"} 1")))
+          (check "wait metrics: oldest valid record age" (has? "codex_task_board_wait_oldest_age_seconds 10800"))
+          (check "wait metrics: met or past-deadline records the sweep has not handled" (has? "codex_task_board_wait_due_unprocessed 3"))
+          (check "wait metrics: expired by category" (has? "codex_task_board_wait_expired{category=\"wait-deadline-exceeded\"} 1"))
+          (check "wait metrics: generated timestamp" (has? (str "codex_task_board_wait_generated_timestamp_seconds " (.getEpochSecond (.plusSeconds t0 (* 3600 12))))))
+          (check "wait metrics: no ticket ids in the exposition" (not (str/includes? text "BOXP-")))
+          (with-recheck-lock #(write-rechecks! db))
+          (write-wait-metrics!)
+          (check "wait metrics: written to ai-ops/wait.prom"
+                 (let [p (fs/path (root) "ai-ops" "wait.prom")]
+                   (and (fs/exists? p) (str/includes? (slurp (str p)) "codex_task_board_wait_records{state=\"pending\"} 3\n"))))
+          (let [empty-text (wait-metrics-text {} (.plusSeconds t0 60))]
+            (check "wait metrics: zeros without records" (and (str/includes? empty-text "codex_task_board_wait_records{state=\"pending\"} 0\n")
+                                                              (str/includes? empty-text "codex_task_board_wait_records{state=\"firing\"} 0\n")
+                                                              (str/includes? empty-text "codex_task_board_wait_oldest_age_seconds 0\n")
+                                                              (str/includes? empty-text "codex_task_board_wait_due_unprocessed 0\n")))))))
     ;; BOXP-448: isolated in-memory persistence, including duplicate and merged registrations.
     (let [db (atom {:failures {} :grants [] :pr-registrations {} :pr-exclusions []})
           check (fn [label ok] (if ok (println (str "PASS: " label))
