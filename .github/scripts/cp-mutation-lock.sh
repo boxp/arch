@@ -7,6 +7,9 @@
 #            待ちの合計が CP_MUTATION_LOCK_WAIT_SECONDS を超えた・lock 取得が異常終了した -> 取った lock を外して 1。
 #            SSH 不達は CP_MUTATION_LOCK_UNREACHABLE_ATTEMPTS 回試し、だめなら警告してその CP の lock なしで次へ。
 #   check:   取った lock がすべて保持されたままなら 0。失っていれば 1 (変更 step の前に止める)。
+#            変更 step の開始後は確かめない: 適用中に lock を失っても Apply は止めない (部分適用を避ける)。
+#            その間に Plan が lock を取っても、Plan 側は取得直後に Apply/Upgrade の run を確かめて外し、
+#            GitHub API が読めなければ始めない (fail-closed、spec §5.1/§5.5) ので CP 上で重ならない。
 #   release: 保持を終える。失っていた lock は警告だけ残す。常に 0。
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

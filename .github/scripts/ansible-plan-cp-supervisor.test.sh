@@ -827,10 +827,12 @@ check "recheck-after-lock: all success" "success,success,success" "$(all_status)
 # 28. lock 待ち中に Apply の run が見えたら、lock 待ちを取りやめて未開始に戻す (yield)。消えてから取り直す
 new_scenario yield-cancels-locking
 # new_scenario の既定の lock 置き場 ($SCEN/locks) を直接使う
-(flock "$SCEN/locks/shanghai-3.lock" sleep 2) &
+(flock "$SCEN/locks/shanghai-3.lock" sleep 3) &
 sleep 0.2
 (
-  sleep 0.6
+  # run lock の取得で開始時刻がずれるため、shanghai-3 の lock 待ちが始まってから Apply を出す
+  until grep -qP "\tlock-wait\tshanghai-3" "$SCEN/state/events.tsv" 2>/dev/null; do sleep 0.05; done
+  sleep 0.3
   echo "apply-ansible-running:28" >"$SCEN/conflict"
   sleep 2.5
   date +%s%N >"$SCEN/conflict-cleared"
