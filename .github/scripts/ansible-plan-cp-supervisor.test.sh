@@ -1018,13 +1018,44 @@ run_supervisor 3
 check "degrade-malformed: reason" "probe-missing:shanghai-3" "$(event_field degrade)"
 wait
 
-# 38. leader を取らない回 (leader=skip) は正常 -> 並列のまま
+# 38. 1回目に leader を読めた後の leader=skip は直近の結果を引き継ぐ -> 並列のまま
 new_scenario leader-skip
-for n in 1 2 3; do echo "etcd=true readyz=200 leader=skip" >"$SCEN/shanghai-$n.probe"; done
+for n in 1 2 3; do
+  echo "etcd=true readyz=200 leader=0" >"$SCEN/shanghai-$n.probe-seq"
+  echo "etcd=true readyz=200 leader=skip" >"$SCEN/shanghai-$n.probe"
+done
 run_supervisor 3
 check "leader-skip: mode is parallel" "parallel" "$(event_field mode)"
 check "leader-skip: no degrade" "" "$(event_field degrade)"
 check "leader-skip: all success" "success,success,success" "$(all_status)"
+
+# 38b. leader を一度も読めない (skip だけ) CP は健全とみなさない -> 上限回数まで確かめて直列 (spec §5.1)
+new_scenario leader-never-read
+for n in 1 2 3; do echo "etcd=true readyz=200 leader=skip" >"$SCEN/shanghai-$n.probe"; done
+run_supervisor 3 CP_PLAN_ADMISSION_PROBE_ATTEMPTS=3
+check "leader-never-read: mode serial" "serial" "$(event_field mode)"
+check "leader-never-read: reason" "unhealthy-at-start:shanghai-1,shanghai-2,shanghai-3" \
+  "$(awk -F'\t' '$2=="mode"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "leader-never-read: tried 3 rounds" "3" "$(admission_rounds shanghai-1)"
+check "leader-never-read: one at a time" "1" "$(max_running)"
+
+# 38c. leader 欠測で degrade した後、skip だけの回では健全に戻らない -> 再開は健全待ち超え (spec §5.1)
+new_scenario leader-missing-then-skip
+for n in 1 2 3; do echo 25 >"$SCEN/shanghai-$n.ticks"; done
+(
+  sleep 1.0
+  echo "etcd=true readyz=200 leader=missing" >"$SCEN/shanghai-2.probe"
+  while ! grep -q degrade "$SCEN/state/events.tsv" 2>/dev/null; do sleep 0.1; done
+  echo "etcd=true readyz=200 leader=skip" >"$SCEN/shanghai-2.probe"
+) &
+run_supervisor 3 CP_PLAN_RESUME_HEALTH_WAIT_SECONDS=3
+check "leader-missing-then-skip: degraded" "leader-missing:shanghai-2" "$(event_field degrade)"
+check "leader-missing-then-skip: never resumed as healthy" "no" \
+  "$(awk -F'\t' '$2=="resume" && $4=="healthy"{f=1} END{print f?"yes":"no"}' "$SCEN/state/events.tsv")"
+check "leader-missing-then-skip: resumed after health wait" "yes" \
+  "$(awk -F'\t' '$2=="resume" && $4=="health-wait-exceeded"{f=1} END{print f?"yes":"no"}' "$SCEN/state/events.tsv")"
+check "leader-missing-then-skip: all success" "success,success,success" "$(all_status)"
+wait
 
 # 18. 上限の値が不正 -> 直列にする (安全側)
 new_scenario bad-max

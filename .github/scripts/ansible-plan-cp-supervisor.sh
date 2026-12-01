@@ -19,7 +19,8 @@
 #
 # 差し替え可能なコマンド (テストは偽物を使う):
 #   CP_PLAN_NODE_CMD NODE        lock 取得後の Plan 本体。0=成功、それ以外=失敗。
-#   CP_PLAN_PROBE_CMD NODE       1行 "etcd=true|false readyz=<code> leader=<n|none>"。非0/空=欠測。
+#   CP_PLAN_PROBE_CMD NODE       1行 "etcd=true|false readyz=<code> leader=<n|skip|missing>"。非0/空=欠測。
+#                                skip は直近に取りに行った回の結果を引き継ぐ (未確認・読めないなら健全とみなさない)。
 #   CP_PLAN_RUN_LOCK_CMD NODE WAIT  run lock (CP_PLAN_LOCK_CMD と同じ約束、静止待ちなし)。
 #   CP_PLAN_LOCK_CMD NODE WAIT   lock を取れたら "ACQUIRED" を出し、kill まで保持。SSH 不達なら "UNREACHABLE"。
 #   CP_PLAN_CONFLICT_CMD         競合があれば理由を1行ずつ出す。非0=API 欠測。
@@ -87,7 +88,7 @@ esac
 
 # ---- per-node state -----------------------------------------------------------
 # state: pending | locking | running | stopped | done
-declare -A RUNLOCK_PID ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE BAD_LEADER LEADER HEALTHY MISSED QUIET
+declare -A RUNLOCK_PID ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE BAD_LEADER LEADER LEADER_OK HEALTHY MISSED QUIET
 for n in "${NODES[@]}"; do
   ST[$n]=pending
   BAD_ETCD[$n]=0
@@ -95,6 +96,7 @@ for n in "${NODES[@]}"; do
   BAD_PROBE[$n]=0
   BAD_LEADER[$n]=0
   LEADER[$n]=""
+  LEADER_OK[$n]=unknown # 直近に取りに行った回の結果: unknown (未確認) | ok | bad
   HEALTHY[$n]=0
   QUIET[$n]=1
 done
@@ -206,11 +208,13 @@ probe_all() {
     if [ "$readyz" = 200 ]; then BAD_READYZ[$n]=0; else BAD_READYZ[$n]=$((BAD_READYZ[$n] + 1)); fi
     if [[ "$leader" =~ ^[0-9]+$ ]]; then
       BAD_LEADER[$n]=0
+      LEADER_OK[$n]=ok
     elif [ "$leader" != skip ]; then
       BAD_LEADER[$n]=$((BAD_LEADER[$n] + 1))
+      LEADER_OK[$n]=bad
     fi
-    # leader を読めなかった回は健全とみなさない (開始判断・再開判断)
-    if [ "$etcd" = true ] && [ "$readyz" = 200 ] && { [ "$leader" = skip ] || [[ "$leader" =~ ^[0-9]+$ ]]; }; then HEALTHY[$n]=1; else HEALTHY[$n]=0; fi
+    # skip の回は直近に取りに行った回の結果を引き継ぐ。未確認・直近が読めない CP は健全とみなさない (spec §5.1)
+    if [ "$etcd" = true ] && [ "$readyz" = 200 ] && [ "${LEADER_OK[$n]}" = ok ]; then HEALTHY[$n]=1; else HEALTHY[$n]=0; fi
     [ "${BAD_ETCD[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-etcd-unhealthy:$n}"
     [ "${BAD_READYZ[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-readyz-unhealthy:$n}"
     [ "${BAD_LEADER[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-leader-missing:$n}"
@@ -395,7 +399,8 @@ if [ "$MAX_PARALLEL" -gt 1 ]; then
       missing=""
       for n in "${NODES[@]}"; do
         [ "${HEALTHY[$n]}" = 1 ] && continue
-        if [ "${MISSED[$n]}" = 1 ]; then
+        # 欠測と leader 未確認 (etcd/readyz は健全) は次の回で確かめ直す
+        if [ "${MISSED[$n]}" = 1 ] || { [ "${LEADER_OK[$n]}" = unknown ] && [ "${BAD_ETCD[$n]}" = 0 ] && [ "${BAD_READYZ[$n]}" = 0 ]; }; then
           missing="${missing:+$missing,}$n"
         else
           responded_bad="${responded_bad:+$responded_bad,}$n"
