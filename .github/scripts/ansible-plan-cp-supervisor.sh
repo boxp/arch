@@ -270,6 +270,8 @@ note_wait() {
 # その場で競合確認をして、読めたら 0。読めなければ 1 (fail-closed)。読めなかった直後は RETRY 間隔まで確かめ直さない。
 conflicts_readable() {
   if [ "$CONFLICT_FAILS" -gt 0 ] && [ $(($(now_ms) - LAST_CONFLICT_MS)) -lt "$CONFLICT_RETRY_MS" ]; then
+    # 直前 (見張りの確認を含む) に読めなかった。確かめ直さずに見送るが、見送ったことは記録する
+    note_wait
     return 1
   fi
   check_conflicts
