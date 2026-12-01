@@ -16,7 +16,7 @@
 
 ## 段階 3: 後片付け
 
-- `MODE=cleanup` の Job で Google 側の許可取り消し → SSM パラメータ削除。
+- `MODE=cleanup` の Job で SSM パラメータを削除するだけ。Google 側の許可取り消し（revoke）はしない: rclone 既定 client は共有のため、取り消すと Owner の他の rclone 利用の許可まで消える（仕様 §2-10）。
 - lolice の試験資源、arch の IAM user・DNS・Access を削除。本番の保存先は切り替えない。
 
 ## 検証方針

@@ -3,8 +3,9 @@
 #
 # The Owner-only consent page (longhorn-gdrive-test.b0xp.io) writes the
 # drive.file rclone token to one SSM SecureString. This user may only put /
-# read / delete that single parameter (read and delete are for the cleanup:
-# revoke at Google, then delete). The parameter itself is created by the page,
+# read / delete that single parameter (read checks whether a token is already
+# stored; delete is for the cleanup, which never revokes at Google because the
+# rclone client is shared, spec 2-10). The parameter itself is created by the page,
 # not by Terraform, so the token never enters the Terraform state.
 # Existing Longhorn S3 backup resources in this directory are not changed.
 
