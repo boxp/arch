@@ -84,13 +84,17 @@ jobs:
     needs: select-targets
     if: needs.select-targets.outputs.nodes != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # BOXP-855: 従来の30分 + CP の Plan lock 待ち step の上限 (50分) + 余裕10分。
+    # 待ちが従来の適用の持ち時間を食わないようにする
+    timeout-minutes: 90
     permissions:
       id-token: write
       contents: read
     strategy:
       matrix:
         node: ${{ fromJSON(needs.select-targets.outputs.nodes) }}
+      # 1台ずつ (従来どおり)。BOXP-855: 各 job が CP 3台の Plan lock を取って release するので、
+      # この直列が前提 (並列にすると同じ run の job どうしで lock を待ち合う)。cp-mutation-lock.test.sh で確認。
       max-parallel: 1
       fail-fast: true
     env:
@@ -186,6 +190,15 @@ jobs:
           echo "Testing SSH connectivity to ${{ matrix.node }} (${NODE_IP}) via bastion..."
           ssh -o ConnectTimeout=60 "${NODE_IP}" "echo 'SSH connection successful to ${{ matrix.node }}'"
 
+      # BOXP-855 (Owner 選択 A): CP の並列 Plan と重ならないよう、適用の前に CP 3台の Plan lock を
+      # shanghai-1 -> 2 -> 3 の順に取る (対象が worker でも取る)。実行中の Plan の完了を最大45分待ち、
+      # 超えたら何も適用せずに失敗する。保持は job の最後の release まで続く。
+      # matrix は max-parallel: 1 なので、同じ run の前の job は release 済み (待つ相手は Plan だけ)。
+      # 仕様: Obsidian Projects/arch-ansible-plan/spec.md §5.1
+      - name: Take control plane Plan locks
+        timeout-minutes: 50
+        run: .github/scripts/cp-mutation-lock.sh acquire
+
       # BOXP-225 P2b: control plane に Ansible を走らせる前に memory の余力を待つ。
       # MemAvailable が閾値未満の CP で Ansible を走らせると etcd の major fault / apiserver stall を誘発し、
       # leader change や liveness kill に至った実績がある (plan 側は PR #13491 で待機 + skip)。
@@ -255,6 +268,9 @@ jobs:
           cd ansible
           uv sync
 
+      - name: Check control plane Plan locks are still held
+        run: .github/scripts/cp-mutation-lock.sh check
+
       - name: Run primary node playbook
         run: |
           cd ansible
@@ -304,3 +320,7 @@ jobs:
           else
             echo "No node-specific playbook found for: $NODE (skipping)"
           fi
+
+      - name: Release control plane Plan locks
+        if: always()
+        run: .github/scripts/cp-mutation-lock.sh release
