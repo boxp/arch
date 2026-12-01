@@ -10,6 +10,8 @@ on:
       - '.github/workflows/plan-ansible-control-plane.yml'
       - '.github/scripts/ansible-plan-cp-*.sh'
       - '.github/scripts/cp-mutation-lock*.sh'
+      - '.github/workflows/apply-ansible.yml'
+      - '.github/workflows/upgrade-k8s.yml'
       - '.github/workflows/test-plan-ansible-aggregation.yml'
       - '.github-comment-ansible.yaml'
       - 'tests/test_plan_ansible_aggregation.py'

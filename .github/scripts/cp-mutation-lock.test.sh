@@ -165,6 +165,39 @@ check "ssh-config: missing CP hosts added" "1,1,1" \
 check "ssh-config: added hosts use bastion" "2" "$(grep -c 'ProxyJump bastion' "$SCEN/ssh_config")"
 locker release
 
+# 9. 前提 (spec §5.1): lock を取る job は1つの run の中で同時に動かない。
+#    matrix なら max-parallel: 1、後ろの job は前の lock を取る job をすべて needs に持つ。
+#    WORKFLOW_DIR で読む場所を差し替えられる (違反した写しで失敗することの確認用)。
+WF_DIR="${CP_MUTATION_LOCK_TEST_WORKFLOW_DIR:-$SCRIPT_DIR/../workflows}"
+lock_jobs() { # lock_jobs FILE -> "name|matrix|max-parallel|needs" (cp-mutation-lock.sh acquire を含む job のみ)
+  awk '
+    function flush() { if (name != "" && a) print name "|" m "|" mp "|" nd }
+    /^jobs:/ { in_jobs = 1; next }
+    in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { flush(); name = $1; sub(":", "", name); m = 0; mp = ""; a = 0; nd = ""; next }
+    in_jobs && name != "" {
+      if ($0 ~ /^      matrix:/) m = 1
+      if ($0 ~ /^      max-parallel:/) mp = $2
+      if ($0 ~ /cp-mutation-lock\.sh acquire/) a = 1
+      if ($0 ~ /^    needs:/) { nd = $0; sub(/^    needs:[[:space:]]*/, "", nd); gsub(/[][ ]/, "", nd) }
+    }
+    END { flush() }
+  ' "$1"
+}
+lock_jobs_violations() { # lock_jobs_violations FILE -> 違反の一覧 (無ければ空)
+  local prev=() name m mp nd p
+  while IFS='|' read -r name m mp nd; do
+    [ "$m" = 1 ] && [ "$mp" != 1 ] && echo "$name: matrix without max-parallel: 1"
+    for p in "${prev[@]}"; do
+      case ",$nd," in *",$p,"*) ;; *) echo "$name: does not need $p" ;; esac
+    done
+    prev+=("$name")
+  done < <(lock_jobs "$1")
+}
+for wf in apply-ansible.yml upgrade-k8s.yml; do
+  check "serial-jobs: $wf has lock-taking jobs" "yes" "$([ -n "$(lock_jobs "$WF_DIR/$wf")" ] && echo yes || echo no)"
+  check "serial-jobs: $wf lock-taking jobs never overlap" "" "$(lock_jobs_violations "$WF_DIR/$wf" | paste -sd';' -)"
+done
+
 echo
 echo "passed=$PASS failed=$FAIL"
 [ "$FAIL" -eq 0 ]

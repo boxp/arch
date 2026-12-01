@@ -93,6 +93,8 @@ jobs:
     strategy:
       matrix:
         node: ${{ fromJSON(needs.select-targets.outputs.nodes) }}
+      # 1台ずつ (従来どおり)。BOXP-855: 各 job が CP 3台の Plan lock を取って release するので、
+      # この直列が前提 (並列にすると同じ run の job どうしで lock を待ち合う)。cp-mutation-lock.test.sh で確認。
       max-parallel: 1
       fail-fast: true
     env:
@@ -191,6 +193,7 @@ jobs:
       # BOXP-855 (Owner 選択 A): CP の並列 Plan と重ならないよう、適用の前に CP 3台の Plan lock を
       # shanghai-1 -> 2 -> 3 の順に取る (対象が worker でも取る)。実行中の Plan の完了を最大45分待ち、
       # 超えたら何も適用せずに失敗する。保持は job の最後の release まで続く。
+      # matrix は max-parallel: 1 なので、同じ run の前の job は release 済み (待つ相手は Plan だけ)。
       # 仕様: Obsidian Projects/arch-ansible-plan/spec.md §5.1
       - name: Take control plane Plan locks
         timeout-minutes: 50
