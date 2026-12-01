@@ -18,8 +18,8 @@ state は他の作業ディレクトリと同じ S3（`tfaction-state`）。秘�
 共通基盤（[`../README.md`](../README.md)、[`../bootstrap.sh`](../bootstrap.sh)）を使う。このプロジェクトは基盤プロジェクトも兼ね、
 apply 用 SA の権限は Longhorn 試験の範囲（`roles/viewer` と `roles/serviceusage.serviceUsageAdmin`）だけ。
 
-`bootstrap.sh` の実行後に出る 4 行（プロジェクト番号・Provider 名・サービスアカウントのメール、秘密ではない）を受け取ったら、
-同じ PR で `tfaction-root.yaml` に `terraform/google/**` の target group を足し、この作業ディレクトリに `tfaction.yaml` を置く。
+`bootstrap.sh` の出力（プロジェクト番号 19284973664・Provider `github-actions/boxp-arch`・SA `tfaction-plan` / `tfaction-apply`）を受け、
+`tfaction-root.yaml` に `terraform/google/**` の target group を足し、この作業ディレクトリに `tfaction.yaml` を置いた。
 CI の plan で import と API 有効化だけ（削除・再作成・name の差分なし、billing_account は ignore_changes で差分に出ない）を確かめるまで merge しない。
 
 ## コード化しないもの（公式に API / Terraform で作れない）
