@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# BOXP-855: control plane の Ansible Plan を安全条件付きで並列に流す supervisor。
+# 仕様: Obsidian Projects/arch-ansible-plan/spec.md §5。要点:
+#   - 同時に Plan する CP の数は CP_PLAN_MAX_PARALLEL (1..3、不正値は 1)。
+#   - 各 CP の Plan 前に CP 上の lock を取る (run・PR をまたいで同じ CP に1本)。
+#   - 開始時に全 CP 健全・競合 run なしの時だけ並列。そうでなければ直列。
+#   - 並列中に etcd/readyz 異常・probe 欠測・leader change・競合 run・API 欠測を見たら degrade:
+#     新規開始を止め、実行中は開始の早い1台だけ残して SIGSTOP、1台終わるたびに健全確認して1台ずつ再開。
+#   - 各 CP に status.json を必ず残す (success|failure|cancelled)。lock 待ち超えは skip cp-plan-lock。
+#
+# 差し替え可能なコマンド (テストは偽物を使う):
+#   CP_PLAN_NODE_CMD NODE        lock 取得後の Plan 本体。0=成功、それ以外=失敗。
+#   CP_PLAN_PROBE_CMD NODE       1行 "etcd=true|false readyz=<code> leader=<n|none>"。非0/空=欠測。
+#   CP_PLAN_LOCK_CMD NODE WAIT   lock を取れたら "ACQUIRED" を出し、kill まで保持。SSH 不達なら "UNREACHABLE"。
+#   CP_PLAN_CONFLICT_CMD         競合があれば理由を1行ずつ出す。非0=API 欠測。
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+read -r -a NODES <<<"${CP_PLAN_NODES:-shanghai-1 shanghai-2 shanghai-3}"
+MAX_PARALLEL_RAW="${CP_PLAN_MAX_PARALLEL:-1}"
+OUT="${CP_PLAN_OUTPUT_DIR:?CP_PLAN_OUTPUT_DIR is required}"
+STATE="${CP_PLAN_STATE_DIR:?CP_PLAN_STATE_DIR is required}"
+NODE_CMD="${CP_PLAN_NODE_CMD:-$SCRIPT_DIR/ansible-plan-cp-node.sh}"
+PROBE_CMD="${CP_PLAN_PROBE_CMD:-$SCRIPT_DIR/ansible-plan-cp-probe.sh}"
+LOCK_CMD="${CP_PLAN_LOCK_CMD:-$SCRIPT_DIR/ansible-plan-cp-lock.sh}"
+CONFLICT_CMD="${CP_PLAN_CONFLICT_CMD:-$SCRIPT_DIR/ansible-plan-cp-conflicts.sh}"
+PLAYBOOKS_DIR="${CP_PLAN_EXPECTED_PLAYBOOKS_DIR:-ansible/playbooks}"
+
+to_ms() { awk -v s="$1" 'BEGIN{printf "%d", s * 1000}'; }
+PROBE_INTERVAL_S="${CP_PLAN_PROBE_INTERVAL_SECONDS:-2}"
+PROBE_TIMEOUT_S="${CP_PLAN_PROBE_TIMEOUT_SECONDS:-5}"
+CONFLICT_INTERVAL_MS=$(to_ms "${CP_PLAN_CONFLICT_INTERVAL_SECONDS:-30}")
+LOCK_WAIT_S="${CP_PLAN_LOCK_WAIT_SECONDS:-2400}"
+NODE_TIMEOUT_MS=$(to_ms "${CP_PLAN_NODE_TIMEOUT_SECONDS:-2700}")
+RESUME_WAIT_MS=$(to_ms "${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}")
+# 2回続けて異常なら degrade (BOXP-850 §5: 1s×3 では検出前に健全 member へ影響が出たため短くする)
+BAD_THRESHOLD="${CP_PLAN_BAD_PROBE_THRESHOLD:-2}"
+
+mkdir -p "$OUT" "$STATE"
+EVENTS="$STATE/events.tsv"
+PROBES="$STATE/probes.tsv"
+: >"$EVENTS"
+: >"$PROBES"
+
+now_ms() { local t; t=$(date +%s%N); echo $((t / 1000000)); }
+T0=$(now_ms)
+event() { # event NAME [FIELDS...]  (列: 経過ms, name, fields...)
+  local IFS=$'\t'
+  echo "$(($(now_ms) - T0))"$'\t'"$*" >>"$EVENTS"
+  echo "[cp-plan-supervisor] +$(($(now_ms) - T0))ms $*" >&2
+}
+
+event clock "$T0"
+
+case "$MAX_PARALLEL_RAW" in
+  1 | 2 | 3) MAX_PARALLEL="$MAX_PARALLEL_RAW" ;;
+  *)
+    MAX_PARALLEL=1
+    event invalid-max-parallel "$MAX_PARALLEL_RAW"
+    ;;
+esac
+
+# ---- per-node state -----------------------------------------------------------
+# state: pending | locking | running | stopped | done
+declare -A ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE LEADER HEALTHY
+for n in "${NODES[@]}"; do
+  ST[$n]=pending
+  BAD_ETCD[$n]=0
+  BAD_READYZ[$n]=0
+  BAD_PROBE[$n]=0
+  LEADER[$n]=""
+  HEALTHY[$n]=0
+done
+STOP_COUNTER=0
+
+kill_group() { # kill_group SIGNAL PGID
+  kill "-$1" -- "-$2" 2>/dev/null || true
+}
+
+cleanup() {
+  for n in "${NODES[@]}"; do
+    if [ -n "${WORK_PID[$n]:-}" ] && [ "${ST[$n]}" != done ]; then
+      kill_group CONT "${WORK_PID[$n]}"
+      kill_group TERM "${WORK_PID[$n]}"
+    fi
+    [ -n "${LOCK_PID[$n]:-}" ] && kill_group TERM "${LOCK_PID[$n]}"
+  done
+}
+trap cleanup EXIT
+trap 'event signal TERM; exit 143' TERM INT
+
+write_status() { # write_status NODE STATUS
+  local node="$1" status="$2" expected='["control-plane"]'
+  if [ -f "$PLAYBOOKS_DIR/node-${node}.yml" ]; then
+    expected="[\"control-plane\",\"node-${node}\"]"
+  fi
+  printf '{"node":"%s","job_status":"%s","expected_playbooks":%s}\n' "$node" "$status" "$expected" \
+    >"$OUT/${node}-status.json"
+}
+
+write_skip() { # write_skip NODE PLAYBOOK UNREACHABLE(0|1)
+  local node="$1" playbook="$2" unreachable="$3"
+  printf '{"node":"%s","playbook":"%s","has_changes":false,"stats":{"%s":{"ok":0,"changed":0,"skipped":1,"failures":0,"unreachable":%s}},"changed_tasks":[],"failed_tasks":[]}\n' \
+    "$node" "$playbook" "$node" "$unreachable" >"$OUT/${node}-${playbook}.fmt.json"
+}
+
+release_lock() {
+  local node="$1"
+  if [ -n "${LOCK_PID[$node]:-}" ]; then
+    kill_group TERM "${LOCK_PID[$node]}"
+    LOCK_PID[$node]=""
+  fi
+}
+
+finish() { # finish NODE STATUS
+  local node="$1" status="$2"
+  ST[$node]=done
+  RESULT[$node]="$status"
+  release_lock "$node"
+  write_status "$node" "$status"
+  event finish "$node" "$status"
+}
+
+start_lock() {
+  local node="$1"
+  : >"$STATE/$node.lock.out"
+  # 別セッション (= 別プロセスグループ) にして、Plan への SIGSTOP が heartbeat を止めないようにする
+  setsid "$LOCK_CMD" "$node" "$LOCK_WAIT_S" >"$STATE/$node.lock.out" 2>"$STATE/$node.lock.err" </dev/null &
+  LOCK_PID[$node]=$!
+  ST[$node]=locking
+  event lock-wait "$node"
+}
+
+start_work() {
+  local node="$1"
+  rm -f "$STATE/$node.rc"
+  setsid bash -c '"$1" "$2"; echo $? >"$3"' _ "$NODE_CMD" "$node" "$STATE/$node.rc" \
+    >"$STATE/$node.log" 2>&1 </dev/null &
+  WORK_PID[$node]=$!
+  START_MS[$node]=$(now_ms)
+  ST[$node]=running
+  event start "$node"
+}
+
+# ---- probes ------------------------------------------------------------------
+probe_all() {
+  local n pids=()
+  for n in "${NODES[@]}"; do
+    (
+      line=$(timeout "$PROBE_TIMEOUT_S" "$PROBE_CMD" "$n" 2>/dev/null) || line=""
+      echo "$line" >"$STATE/$n.probe"
+    ) &
+    pids+=($!)
+  done
+  wait "${pids[@]}" 2>/dev/null
+  PROBE_ISSUE=""
+  for n in "${NODES[@]}"; do
+    local line etcd readyz leader
+    line=$(head -n1 "$STATE/$n.probe" 2>/dev/null)
+    echo "$(($(now_ms) - T0))"$'\t'"$n"$'\t'"${line:-MISSING}" >>"$PROBES"
+    if [ -z "$line" ]; then
+      BAD_PROBE[$n]=$((BAD_PROBE[$n] + 1))
+      HEALTHY[$n]=0
+      [ "${BAD_PROBE[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-probe-missing:$n}"
+      continue
+    fi
+    BAD_PROBE[$n]=0
+    etcd=$(sed -n 's/.*etcd=\([^ ]*\).*/\1/p' <<<"$line")
+    readyz=$(sed -n 's/.*readyz=\([^ ]*\).*/\1/p' <<<"$line")
+    leader=$(sed -n 's/.*leader=\([^ ]*\).*/\1/p' <<<"$line")
+    if [ "$etcd" = true ]; then BAD_ETCD[$n]=0; else BAD_ETCD[$n]=$((BAD_ETCD[$n] + 1)); fi
+    if [ "$readyz" = 200 ]; then BAD_READYZ[$n]=0; else BAD_READYZ[$n]=$((BAD_READYZ[$n] + 1)); fi
+    if [ "$etcd" = true ] && [ "$readyz" = 200 ]; then HEALTHY[$n]=1; else HEALTHY[$n]=0; fi
+    [ "${BAD_ETCD[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-etcd-unhealthy:$n}"
+    [ "${BAD_READYZ[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-readyz-unhealthy:$n}"
+    if [[ "$leader" =~ ^[0-9]+$ ]]; then
+      if [[ "${LEADER[$n]}" =~ ^[0-9]+$ ]] && [ "$leader" -gt "${LEADER[$n]}" ]; then
+        PROBE_ISSUE="${PROBE_ISSUE:-leader-change:$n}"
+      fi
+      LEADER[$n]="$leader"
+    fi
+  done
+}
+
+all_healthy() {
+  local n
+  for n in "${NODES[@]}"; do [ "${HEALTHY[$n]}" = 1 ] || return 1; done
+  return 0
+}
+
+CONFLICT_FAILS=0
+check_conflicts() { # sets CONFLICT_ISSUE
+  local out
+  CONFLICT_ISSUE=""
+  if out=$("$CONFLICT_CMD" 2>"$STATE/conflict.err"); then
+    CONFLICT_FAILS=0
+    out=$(grep -m1 . <<<"$out")
+    [ -n "$out" ] && CONFLICT_ISSUE="conflict:$out"
+  else
+    CONFLICT_FAILS=$((CONFLICT_FAILS + 1))
+    [ "$CONFLICT_FAILS" -ge 2 ] && CONFLICT_ISSUE="conflict-check-missing"
+  fi
+}
+
+# ---- admission ---------------------------------------------------------------
+MODE=serial
+REASON="max-parallel=1"
+if [ "$MAX_PARALLEL" -gt 1 ]; then
+  check_conflicts
+  if [ "$CONFLICT_FAILS" -gt 0 ]; then
+    REASON="conflict-check-missing"
+  elif [ -n "$CONFLICT_ISSUE" ]; then
+    REASON="$CONFLICT_ISSUE"
+  else
+    probe_all
+    if all_healthy; then
+      MODE=parallel
+      REASON="max-parallel=$MAX_PARALLEL"
+    else
+      unhealthy=""
+      for n in "${NODES[@]}"; do [ "${HEALTHY[$n]}" = 1 ] || unhealthy="${unhealthy:+$unhealthy,}$n"; done
+      REASON="unhealthy-at-start:$unhealthy"
+    fi
+  fi
+fi
+LIMIT=1
+[ "$MODE" = parallel ] && LIMIT="$MAX_PARALLEL"
+event mode "$MODE" "$REASON"
+
+degrade() {
+  local reason="$1" n keep="" keep_ms=""
+  MODE=degraded
+  LIMIT=1
+  event degrade "$reason"
+  for n in "${NODES[@]}"; do
+    if [ "${ST[$n]}" = running ]; then
+      if [ -z "$keep" ] || [ "${START_MS[$n]}" -lt "$keep_ms" ]; then
+        keep="$n"
+        keep_ms="${START_MS[$n]}"
+      fi
+    fi
+  done
+  for n in "${NODES[@]}"; do
+    case "${ST[$n]}" in
+      running)
+        if [ "$n" != "$keep" ]; then
+          kill_group STOP "${WORK_PID[$n]}"
+          STOP_COUNTER=$((STOP_COUNTER + 1))
+          STOP_SEQ[$n]=$STOP_COUNTER
+          ST[$n]=stopped
+          event stop "$n"
+        fi
+        ;;
+      locking)
+        # Plan 前の lock 待ちは取りやめて未開始に戻す (lock を握ったまま待たない)
+        release_lock "$n"
+        ST[$n]=pending
+        event unlock "$n" degraded
+        ;;
+    esac
+  done
+}
+
+# ---- main loop ---------------------------------------------------------------
+LAST_CONFLICT_MS=$(now_ms)
+IDLE_SINCE_MS=""
+while :; do
+  remaining=0
+  for n in "${NODES[@]}"; do [ "${ST[$n]}" != done ] && remaining=$((remaining + 1)); done
+  [ "$remaining" -eq 0 ] && break
+
+  now=$(now_ms)
+  # 1. 終わった Plan・時間切れ
+  for n in "${NODES[@]}"; do
+    case "${ST[$n]}" in
+      running | stopped)
+        if [ -s "$STATE/$n.rc" ]; then
+          rc=$(cat "$STATE/$n.rc")
+          if [ "$rc" = 0 ]; then finish "$n" success; else finish "$n" failure; fi
+        elif [ $((now - START_MS[$n])) -ge "$NODE_TIMEOUT_MS" ]; then
+          kill_group TERM "${WORK_PID[$n]}"
+          kill_group CONT "${WORK_PID[$n]}"
+          sleep 0.2
+          kill_group KILL "${WORK_PID[$n]}"
+          finish "$n" cancelled
+        fi
+        ;;
+      locking)
+        if grep -q '^ACQUIRED' "$STATE/$n.lock.out" 2>/dev/null; then
+          event locked "$n"
+          start_work "$n"
+        elif grep -q '^UNREACHABLE' "$STATE/$n.lock.out" 2>/dev/null; then
+          # 従来の "Verify SSH connectivity" 失敗と同じ skip 記録にする
+          event unreachable "$n"
+          LOCK_PID[$n]=""
+          write_skip "$n" ssh-connectivity 1
+          finish "$n" success
+        elif ! kill -0 "${LOCK_PID[$n]}" 2>/dev/null; then
+          event lock-timeout "$n" "$(tr '\n' ' ' <"$STATE/$n.lock.err" 2>/dev/null | cut -c1-200)"
+          LOCK_PID[$n]=""
+          write_skip "$n" cp-plan-lock 0
+          finish "$n" success
+        fi
+        ;;
+    esac
+  done
+
+  # 2. 見張り
+  probe_all
+  if [ "$MODE" = parallel ]; then
+    issue="$PROBE_ISSUE"
+    if [ -z "$issue" ] && [ $((now - LAST_CONFLICT_MS)) -ge "$CONFLICT_INTERVAL_MS" ]; then
+      LAST_CONFLICT_MS=$now
+      check_conflicts
+      issue="$CONFLICT_ISSUE"
+    fi
+    [ -n "$issue" ] && degrade "$issue"
+  fi
+
+  # 3. 開始・再開
+  active=0
+  for n in "${NODES[@]}"; do
+    case "${ST[$n]}" in running | locking) active=$((active + 1)) ;; esac
+  done
+  if [ "$MODE" = parallel ] || [ "$MODE" = serial ]; then
+    for n in "${NODES[@]}"; do
+      [ "$active" -ge "$LIMIT" ] && break
+      if [ "${ST[$n]}" = pending ]; then
+        start_lock "$n"
+        active=$((active + 1))
+      fi
+    done
+  elif [ "$active" -eq 0 ]; then
+    # degraded: 止めた順 → 未開始の順に1台。全 CP の健全を確認してから (待ち上限あり)。
+    next="" next_seq=""
+    for n in "${NODES[@]}"; do
+      if [ "${ST[$n]}" = stopped ] && { [ -z "$next" ] || [ "${STOP_SEQ[$n]}" -lt "$next_seq" ]; }; then
+        next="$n"
+        next_seq="${STOP_SEQ[$n]}"
+      fi
+    done
+    if [ -z "$next" ]; then
+      for n in "${NODES[@]}"; do
+        if [ "${ST[$n]}" = pending ]; then next="$n"; break; fi
+      done
+    fi
+    if [ -n "$next" ]; then
+      [ -z "$IDLE_SINCE_MS" ] && IDLE_SINCE_MS=$now
+      why=""
+      if all_healthy; then
+        why=healthy
+      elif [ $((now - IDLE_SINCE_MS)) -ge "$RESUME_WAIT_MS" ]; then
+        why=health-wait-exceeded
+        echo "::warning::control plane health did not recover within ${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}s; continuing serially like the previous behaviour" >&2
+      fi
+      if [ -n "$why" ]; then
+        IDLE_SINCE_MS=""
+        if [ "${ST[$next]}" = stopped ]; then
+          kill_group CONT "${WORK_PID[$next]}"
+          ST[$next]=running
+          event resume "$next" "$why"
+        else
+          event resume "$next" "$why"
+          start_lock "$next"
+        fi
+      fi
+    fi
+  fi
+
+  sleep "$PROBE_INTERVAL_S"
+done
+
+failed=0
+for n in "${NODES[@]}"; do
+  [ "${RESULT[$n]}" = success ] || failed=1
+done
+event end "$MODE" "failed=$failed"
+exit "$failed"

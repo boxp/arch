@@ -7,6 +7,8 @@ on:
       - '.github/scripts/aggregate_ansible_plan.py'
       - '.github/workflows/plan-ansible.yml'
       - '.github/workflows/plan-ansible-node.yml'
+      - '.github/workflows/plan-ansible-control-plane.yml'
+      - '.github/scripts/ansible-plan-cp-*.sh'
       - '.github/workflows/test-plan-ansible-aggregation.yml'
       - '.github-comment-ansible.yaml'
       - 'tests/test_plan_ansible_aggregation.py'
@@ -25,3 +27,5 @@ jobs:
           persist-credentials: false
       - name: Run aggregation regression tests
         run: python3 -m unittest discover -s tests -p test_plan_ansible_aggregation.py -v
+      - name: Run control plane supervisor tests (BOXP-855)
+        run: .github/scripts/ansible-plan-cp-supervisor.test.sh

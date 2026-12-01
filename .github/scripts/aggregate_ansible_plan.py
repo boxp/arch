@@ -5,6 +5,10 @@ import argparse
 import json
 from pathlib import Path
 
+# 名前で認める skip。新しい理由を足す時は Obsidian の Projects/arch-ansible-plan/spec.md §3 も直す。
+# cp-plan-lock: BOXP-855 の CP lock 待ちが上限を超えた。
+SKIP_PLAYBOOKS = {"ssh-connectivity", "cp-memory-headroom", "cp-plan-lock"}
+
 
 def aggregate(input_dir: Path, expected_nodes: list[str], job_results: dict[str, str]) -> dict:
     plans_by_key: dict[tuple[str, str], dict] = {}
@@ -49,7 +53,7 @@ def aggregate(input_dir: Path, expected_nodes: list[str], job_results: dict[str,
                     plan["status"] = "partial" if status != "success" else "complete"
         else:
             required = status_record.get("expected_playbooks") or ["worker-image" if node.startswith("golyat-") else "control-plane"]
-            skipped = any(p["node"] == node and p.get("playbook") in {"ssh-connectivity", "cp-memory-headroom"} for p in plans)
+            skipped = any(p["node"] == node and p.get("playbook") in SKIP_PLAYBOOKS for p in plans)
             if not skipped:
                 for required_playbook in required:
                     if not any(p["node"] == node and p["playbook"] == required_playbook for p in plans):
@@ -65,7 +69,7 @@ def aggregate(input_dir: Path, expected_nodes: list[str], job_results: dict[str,
             problems.append(f"{group} job group ended with status: {result}")
 
     for plan in plans:
-        if plan.get("playbook") in {"ssh-connectivity", "cp-memory-headroom"}:
+        if plan.get("playbook") in SKIP_PLAYBOOKS:
             plan["status"] = "skipped"
             problems.append(f"Plan skipped for {plan['node']}: {plan['playbook']}")
             continue
