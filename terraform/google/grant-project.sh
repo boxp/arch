@@ -15,7 +15,7 @@
 #         bash grant-project.sh --all [APPLY_ROLE ...]
 #   --all: 実行者が見える ACTIVE なプロジェクトすべてに、同じ plan / apply の SA ペアで付ける（既存分を 1 回で）。
 #          将来のプロジェクトは作成後に PROJECT_ID 指定で 1 回実行する（組織がないため自動継承はない）。
-#   環境変数 HOST_PROJECT（既定: boxp-longhorn-drive）で基盤プロジェクトを指定できる。
+#   環境変数 HOST_PROJECT（既定: boxp-terraform-ci、bootstrap.sh と同じ）で基盤プロジェクトを指定できる。
 set -euo pipefail
 
 log() { printf '[grant-project] %s\n' "$*" >&2; }
@@ -27,7 +27,7 @@ die() {
 [[ $# -ge 1 ]] || die "使い方: bash grant-project.sh PROJECT_ID|--all [APPLY_ROLE ...]"
 TARGET="$1"
 shift
-HOST_PROJECT="${HOST_PROJECT:-boxp-longhorn-drive}"
+HOST_PROJECT="${HOST_PROJECT:-boxp-terraform-ci}"
 PLAN_SA="${PLAN_SA:-tfaction-plan@${HOST_PROJECT}.iam.gserviceaccount.com}"
 APPLY_SA="${APPLY_SA:-tfaction-apply@${HOST_PROJECT}.iam.gserviceaccount.com}"
 # Longhorn 試験のプロジェクトは CD-01 の範囲だけ（bootstrap.sh が付ける）。ここでは付けない。
@@ -67,6 +67,10 @@ if [[ "$TARGET" == "--all" ]]; then
   for p in "${projects[@]}"; do
     if [[ "$p" == "$LONGHORN_PROJECT" ]]; then
       log "$p は除外（bootstrap.sh が試験範囲の権限だけを付ける。BOXP-892 CD-01）"
+      continue
+    fi
+    if [[ "$p" == "$HOST_PROJECT" ]]; then
+      log "$p は除外（基盤プロジェクト。Terraform で管理するリソースを置かない）"
       continue
     fi
     grant_project "$p" "$@"

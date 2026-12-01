@@ -15,7 +15,7 @@ state は他の作業ディレクトリと同じ S3（`tfaction-state`）。秘�
 
 ## CI の認証
 
-共通基盤（[`../README.md`](../README.md)、[`../bootstrap.sh`](../bootstrap.sh)）を使う。このプロジェクトは基盤プロジェクトも兼ね、
+共通基盤（[`../README.md`](../README.md)、[`../bootstrap.sh`](../bootstrap.sh)）を使う。基盤プロジェクトは用途中立な `boxp-terraform-ci`（TD-04 で移行。移行前は旧ペアがこのプロジェクトにある）。
 apply 用 SA の権限は Longhorn 試験の範囲（`roles/viewer` と `roles/serviceusage.serviceUsageAdmin`）だけ。
 
 `bootstrap.sh` の出力（プロジェクト番号 19284973664・Provider `github-actions/boxp-arch`・SA `tfaction-plan` / `tfaction-apply`）を受け、
