@@ -8,12 +8,12 @@ repo="${GITHUB_REPOSITORY:?}"
 self="${GITHUB_RUN_ID:-0}"
 
 for wf in apply-ansible.yml upgrade-k8s.yml; do
-  ids=$(gh api "repos/$repo/actions/workflows/$wf/runs?per_page=20" \
+  ids=$(gh api "repos/$repo/actions/workflows/$wf/runs?per_page=100" \
     --jq '.workflow_runs[] | select(.status != "completed") | .id')
   for id in $ids; do echo "${wf%.yml}-running:$id"; done
 done
 
-ids=$(gh api "repos/$repo/actions/workflows/plan-ansible.yml/runs?per_page=30" \
+ids=$(gh api "repos/$repo/actions/workflows/plan-ansible.yml/runs?per_page=100" \
   --jq ".workflow_runs[] | select(.status != \"completed\" and .id != $self) | .id")
 for id in $ids; do
   legacy=$(gh api "repos/$repo/actions/runs/$id/jobs?per_page=50" \

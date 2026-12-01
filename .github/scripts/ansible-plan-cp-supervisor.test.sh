@@ -688,7 +688,7 @@ cat >"$SCEN/bin/pgrep" <<'EOF'
 EOF
 chmod +x "$SCEN/bin/ssh" "$SCEN/bin/pgrep"
 lock_script() { # lock_script WAIT -> 背景で起動、pid を LSP に
-  PATH="$SCEN/bin:$PATH" CP_PLAN_REMOTE_LOCK="$SCEN/remote.lock" CP_PLAN_LOCK_IDLE_POLL_SECONDS=0.2 \
+  PATH="$SCEN/bin:$PATH" CP_PLAN_REMOTE_LOCK="$SCEN/remote.lock" CP_PLAN_LOCK_IDLE_POLL_SECONDS=0.2 CP_PLAN_LOCK_IDLE_STABLE_SECONDS=1.5 \
     setsid "$SCRIPT_DIR/ansible-plan-cp-lock.sh" shanghai-1 "$1" >"$SCEN/lock.out" 2>"$SCEN/lock.err" </dev/null &
   LSP=$!
 }
@@ -696,8 +696,16 @@ touch "$SCEN/pgrep-busy"
 lock_script 10
 sleep 1.0
 check "lock-script: no ACQUIRED while CP busy" "no" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
+# 静止が 1.5秒続くまでは返さない。途中で1度動けば数え直す (lock を失った Plan の runner が止まるまでの次の task を見逃さない)
+rm -f "$SCEN/pgrep-busy"
+sleep 0.8
+check "lock-script: no ACQUIRED before quiet is stable" "no" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
+touch "$SCEN/pgrep-busy"
+sleep 0.4
 rm -f "$SCEN/pgrep-busy"
 sleep 1.0
+check "lock-script: busy blip restarts the quiet window" "no" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
+sleep 1.5
 check "lock-script: ACQUIRED after CP quiet" "yes" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
 kill -TERM -- "-$LSP" 2>/dev/null
 touch "$SCEN/pgrep-busy"
