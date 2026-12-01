@@ -61,6 +61,7 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
 
 - 実時間の長さ（範囲の検査 5 分〜14 日・期限 1 時間〜14 日・記録なしの settle 10 分は単体テスト）、依存票が複数のとき、依存票の票ファイルが消えたとき（R9）、連続上限（R10）。
 - 期限超過・依存票消失で Blocked へ渡す途中で落ちる場合（モデルでは 1 手。実装は `blocking` の write-ahead で再開し、単体テスト「R4 interrupted/resumed」で 3 か所の中断を見る）。
+- `wait-reserve` の途中で落ちる場合と、記録のない Waiting（R8）を Blocked へ移す途中で落ちる場合、通知の記録の失敗（単体テスト「P1 reserve/orphan/event」）。
 - カードと frontmatter が別々に書かれる途中状態（E6 の単体テスト）、Obsidian Sync による行の merge、ファイル書き込みの原子性。
 - 本人・helper の移動が sweep の **1 回の書き込みの最中** に入ること。sweep のカード・frontmatter の書き込みは helper と同じ lock の中で「レーンと rev が期待どおりのときだけ」書く（`*expect-card*`）ので、
   割り込みは「書き込みの間」に入ったのと同じになり、それは `xa`/`xb` の後の移動として手順に含まれる。単体テスト「R6: a helper move during the sweep is kept」も見る。
