@@ -20,6 +20,13 @@ ARG UNITYHUB_SHA256=f16b3441c6a5062245eef490415102b65d2034c491658f0b54b96cbba081
 ARG FIREFOX_VERSION=153.8.0esr
 ARG FIREFOX_SHA256=fd891ec2b4f8bfce970a82f6c6eb4de7395f4bcbd97c83c7aee6d11db7a98419
 
+# Unity 公式の CLI（unity-cli）。BOXP-865 TD-05（Owner 選択 A）でイメージに入れるだけ。
+# runner はこの CLI でサインイン・Editor 操作・ビルドをしない（チケットの CD-01/CD-02）。使うのは Owner 本人。
+# 公式 apt（hub.unity3d.com、suite unstable）の 1.1.0 の deb を sha256 固定で入れる。sha256 は
+# Unity の鍵（A08C A7CD 4D00 6A41 28EC 2850 BE3E 6EA5 34E8 243F）で署名された InRelease → Packages の値。
+ARG UNITY_CLI_VERSION=1.1.0
+ARG UNITY_CLI_SHA256=191c017cc52d11dcf0b02a5aa01b206f7da69358c1a372fcc2790e31719497ec
+
 LABEL org.opencontainers.image.title="vrchat-unity" \
       org.opencontainers.image.description="Unity 2022.3.22f1 + Unity Hub on Xvfb/noVNC for lolice vrchat-unity (no project content)" \
       org.opencontainers.image.source="https://github.com/boxp/arch"
@@ -88,6 +95,18 @@ RUN curl -fsSL -o /tmp/firefox.tar.xz \
     && ln -sf /opt/firefox/firefox /usr/local/bin/firefox \
     && /opt/firefox/firefox --version
 
+# Unity CLI。postinst は apt の更新元（unity-cli.sources）を足すので、Hub と同じく消して版を固定する。
+# UNITY_CLI_SKIP_SETUP=1 で AI クライアント向けの自動設定（install.sh 相当）をしない。
+# auth-broker（systemd / polkit）はコンテナに無いので動かない（CLI は per-user の扱いになる）。
+RUN curl -fsSL -o /tmp/unity-cli.deb \
+      "https://hub.unity3d.com/linux/repos/deb/pool/main/u/unity-cli/unity-cli_amd64/unity-cli_${UNITY_CLI_VERSION}_amd64.deb" \
+    && echo "${UNITY_CLI_SHA256}  /tmp/unity-cli.deb" | sha256sum -c - \
+    && apt-get update \
+    && UNITY_CLI_SKIP_SETUP=1 apt-get install -y --no-install-recommends /tmp/unity-cli.deb \
+    && rm -f /tmp/unity-cli.deb /etc/apt/sources.list.d/unity-cli.* \
+    && rm -rf /var/lib/apt/lists/* \
+    && test "$(dpkg-query -W -f='${Version}' unity-cli)" = "${UNITY_CLI_VERSION}" \
+    && ! ls /etc/apt/sources.list.d/ | grep -qi unity
 RUN groupadd --gid 1000 unity \
     && useradd --uid 1000 --gid 1000 --home-dir /home/unity --no-create-home --shell /bin/bash unity \
     && mkdir -p /home/unity /work \
@@ -102,6 +121,16 @@ ENV HOME=/home/unity \
     VRCHAT_UNITY_WORK=/work \
     BROWSER=/usr/local/bin/firefox \
     XDG_RUNTIME_DIR=/tmp/runtime-unity
+
+# Unity CLI の送信を止める（起動ごとの匿名の利用回数送信・クラッシュ報告・更新確認・AI 向けの案内）。
+# Pod の egress は 443 が開いているので、イメージの既定にしておく（noVNC の端末から使うときも効く）。
+ENV DO_NOT_TRACK=1 \
+    UNITY_NO_CLI_INVOKED_TELEMETRY=1 \
+    UNITY_NO_CRASH_REPORT=1 \
+    UNITY_NO_UPDATE_CHECK=1 \
+    UGS_CLI_TELEMETRY_DISABLED=1 \
+    UNITY_NO_AGENT_HINTS=1 \
+    UNITY_CLI_SKIP_SETUP=1
 
 USER 1000:1000
 WORKDIR /home/unity
