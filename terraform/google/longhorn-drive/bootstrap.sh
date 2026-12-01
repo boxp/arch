@@ -24,7 +24,9 @@ GITHUB_REPOSITORY_ID="755165769"
 GITHUB_REPOSITORY_OWNER_ID="1819576"
 
 log() { printf '[bootstrap] %s\n' "$*" >&2; }
-die() { printf '[bootstrap] 停止: %s\n' "$*" >&2; exit 1; }
+die() {
+  printf '[bootstrap] 停止: %s\n' "$*" >&2; exit 1
+}
 
 command -v gcloud >/dev/null || die "gcloud がありません（Google Cloud Shell で実行してください）"
 
@@ -44,7 +46,7 @@ gcloud services enable \
 
 billing_enabled="$(gcloud billing projects describe "$PROJECT_ID" --format='value(billingEnabled)' 2>/dev/null || echo unknown)"
 case "$billing_enabled" in
-  False|false|"") log "請求先: 紐づいていません（想定どおり）" ;;
+  False | false | "") log "請求先: 紐づいていません（想定どおり）" ;;
   *) die "請求先の状態が「$billing_enabled」です。課金を追加しない前提に反するので、ここで止めます" ;;
 esac
 
