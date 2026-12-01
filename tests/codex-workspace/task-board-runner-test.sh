@@ -7697,12 +7697,18 @@ test_waiting_lane_from_run_result() {
   assert_file_contains "${v}/Tickets/BOXP-984.md" '^status: blocked$'
   assert_file_contains "${v}/Tickets/BOXP-984.md" 'category=agent-reported-blocked'
   [[ ! -e "${s}/recheck-reservations.edn" ]] || assert_file_not_contains "${s}/recheck-reservations.edn" ':lane :waiting'
-  # (e) C5: external-hold without a time -> Waiting with the 24h fallback.
+  # (e) C5 (review P1): external-hold without a time is not a condition the
+  # runner can check, so it stays Blocked (boxp), notifies once and keeps the
+  # legacy 24h fallback recheck reservation; no wait record.
   s3_case "${tmp}" BOXP-985 on $'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: external-hold'
   v="${tmp}/vault-BOXP-985"
   s="${tmp}/state-BOXP-985"
-  assert_file_contains "${v}/Tickets/BOXP-985.md" '^status: waiting$'
-  assert_file_contains "${s}/recheck-reservations.edn" ':source :fallback'
+  assert_file_contains "${v}/Tickets/BOXP-985.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-985.md" '^assignee: boxp$'
+  assert_file_not_contains "${v}/Boards/Task Board.md" 'status::waiting'
+  assert_file_contains "${s}/recheck-reservations.edn" ':kind :fallback'
+  assert_file_not_contains "${s}/recheck-reservations.edn" ':lane :waiting'
+  ls "${s}"/outbox/pending/BOXP-985-*-blocked.edn >/dev/null 2>&1 || fail 'external-hold without a time did not notify'
   # (f) flag off: a waiting marker is read as blocked (legacy path, no Waiting).
   s3_case "${tmp}" BOXP-986 off $'TASK_BOARD_RESULT: waiting\nTASK_BOARD_WAIT_UNTIL: '"${soon}"
   v="${tmp}/vault-BOXP-986"

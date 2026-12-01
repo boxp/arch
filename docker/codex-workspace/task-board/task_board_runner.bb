@@ -7139,9 +7139,9 @@
           (#{"owner-decision" "new-scope"} reason) nil
           over? nil
           (and plan (not (:error plan))) (accept plan :agent)
-          (= "external-hold" reason)
-          (let [hours (max 1 (env-long "CODEX_TASK_BOARD_RECHECK_FALLBACK_HOURS" "24"))]
-            (accept {:conditions [{:kind :time :at (str (.plusSeconds now (* 3600 (min hours 336))))}]} :fallback))
+          ;; C5 (review P1): external-hold without a readable time is not a
+          ;; condition the runner can check; it stays on the legacy Blocked path
+          ;; (Owner event + the 24h fallback recheck reservation), never Waiting.
           :else nil))
       nil)))
 
@@ -11192,9 +11192,8 @@
           (check "S3 C4: blocked + agent-recoverable + recheck time"
                  (some? (:wait (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: agent-recoverable" (str "TASK_BOARD_RECHECK_AT: " (hrs 2)))))))
           (check "S3 C2/E13: owner-decision wins" (nil? (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: owner-decision" (str "TASK_BOARD_RECHECK_AT: " (hrs 2))))))
-          (check "S3 C5: external-hold without a time is the 24h fallback"
-                 (let [w (:wait (plan {} "blocked" "TASK_BOARD_WAIT_REASON: external-hold"))]
-                   (and (= :fallback (:source w)) (= [{:kind :time :at (hrs 24)}] (:conditions w)))))
+          (check "S3 C5 (review P1): external-hold without a time stays legacy Blocked"
+                 (nil? (plan {} "blocked" "TASK_BOARD_WAIT_REASON: external-hold")))
           (check "S3 C7: other blocked stays legacy" (nil? (plan {} "blocked" "TASK_BOARD_WAIT_REASON: agent-recoverable")))
           (let [consumed {"BOXP-1" {:lane :waiting :state :consumed :consumed-run-id "run-2" :chain (recheck-max-chain)}}]
             (check "S3 R10: chain grows only from the run that consumed the record"
