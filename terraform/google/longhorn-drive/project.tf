@@ -1,6 +1,6 @@
 # BOXP-892: Longhorn の Google Drive バックアップ試験（BOXP-891）専用の Google Cloud プロジェクト。
 #
-# プロジェクトは本人がコンソールで作成済み（TD-01）。新規作成せず import で取り込む。
+# プロジェクトは本人がコンソールで作成済み（TD-01）。新規作成せず import で取り込んだ（完了済み）。
 # 請求先は本人がコンソールで設定した既存の状態をそのまま維持する（BOXP-892 CD-03）。
 # Terraform は請求先を設定・変更・解除しない（ignore_changes）。
 # OAuth の同意画面・クライアントは公式に API / Terraform で作れないため、ここでは管理しない
@@ -10,10 +10,7 @@ locals {
   project_id = "boxp-longhorn-drive"
 }
 
-import {
-  to = google_project.longhorn_drive
-  id = local.project_id
-}
+# import は apply run 46693861916（2026-12-01）で完了し state に入ったため、import ブロックは外した。
 
 # GCP-0010: auto_create_network は作成時だけ効く属性。既存プロジェクトの import で変える対象ではなく、
 #   ネットワーク設定の変更は CD-01（import と API 有効化のみ）の範囲外。VM 等のネットワーク資源は作らない。
