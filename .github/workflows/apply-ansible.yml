@@ -84,8 +84,9 @@ jobs:
     needs: select-targets
     if: needs.select-targets.outputs.nodes != '[]'
     runs-on: ubuntu-latest
-    # BOXP-855: 30分 + CP の Plan lock 待ち (最大45分)
-    timeout-minutes: 75
+    # BOXP-855: 従来の30分 + CP の Plan lock 待ち step の上限 (50分) + 余裕10分。
+    # 待ちが従来の適用の持ち時間を食わないようにする
+    timeout-minutes: 90
     permissions:
       id-token: write
       contents: read
@@ -192,6 +193,7 @@ jobs:
       # 超えたら何も適用せずに失敗する。保持は job の最後の release まで続く。
       # 仕様: Obsidian Projects/arch-ansible-plan/spec.md §5.1
       - name: Take control plane Plan locks
+        timeout-minutes: 50
         run: .github/scripts/cp-mutation-lock.sh acquire
 
       # BOXP-225 P2b: control plane に Ansible を走らせる前に memory の余力を待つ。
