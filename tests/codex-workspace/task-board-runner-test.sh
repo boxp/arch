@@ -7626,6 +7626,90 @@ test_recheck_reservation_fires_and_retries() {
   assert_file_contains "${state}/recheck-reservations.edn" ':state :consumed'
 }
 
+
+# BOXP-883 S3 (vault Projects/task-board-waiting-lane/spec.md 2 / 12): with the
+# flag on, a run result the runner can check by itself enters Waiting (no
+# Owner event); an unreadable condition or an Owner decision stays Blocked.
+waiting_board() {
+  local vault="$1" body="$2"
+  write_board "${vault}" "${body}"
+  sed -i 's/^## Blocked$/## Waiting\n\n## Blocked/' "${vault}/Boards/Task Board.md"
+}
+
+s3_case() {
+  local tmp="$1" id="$2" flag="$3" message="$4"
+  local vault="${tmp}/vault-${id}" state="${tmp}/state-${id}" bin="${tmp}/bin"
+  waiting_board "${vault}" "- [ ] [[Tickets/${id}|${id}: waiting]] #ticket status::in-progress"
+  write_ticket "${vault}" "${id}" in-progress codex
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_WAITING_LANE="${flag}" CODEX_FAKE_MESSAGE="${message}" \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick-${id}" 2>&1 || fail "tick failed for ${id}"
+}
+
+test_waiting_lane_from_run_result() {
+  local tmp bin soon v s
+  tmp="$(mktemp -d)"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  sed -i "/^if grep -q .*Delegation contract:/,/^fi$/d" "${bin}/codex"
+  soon="$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)"
+  # (a) C3: waiting + WAIT_UNTIL -> Waiting, assignee kept, no Owner event.
+  s3_case "${tmp}" BOXP-981 on $'done for now\nTASK_BOARD_RESULT: waiting\nTASK_BOARD_WAIT_UNTIL: '"${soon}"
+  v="${tmp}/vault-BOXP-981"; s="${tmp}/state-BOXP-981"
+  assert_file_contains "${v}/Boards/Task Board.md" 'BOXP-981.*status::waiting.*'
+  assert_file_contains "${v}/Boards/Task Board.md" 'BOXP-981.*assignee::codex'
+  assert_file_contains "${v}/Boards/Task Board.md" 'BOXP-981.*wait::until='
+  assert_file_contains "${v}/Tickets/BOXP-981.md" '^status: waiting$'
+  assert_file_contains "${v}/Tickets/BOXP-981.md" '^assignee: codex$'
+  assert_file_contains "${v}/Tickets/BOXP-981.md" '^wait_state: pending$'
+  assert_file_contains "${v}/Tickets/BOXP-981.md" 'finished with result waiting'
+  assert_file_not_contains "${v}/Tickets/BOXP-981.md" 'Blocked transition recorded'
+  assert_file_contains "${s}/recheck-reservations.edn" ':lane :waiting'
+  assert_file_contains "${s}/recheck-reservations.edn" ':source :agent'
+  assert_file_contains "${s}/recheck-reservations.edn" ':state :pending'
+  assert_file_not_contains "${s}/recheck-reservations.edn" ':reserve'
+  assert_run_summary_contains "${s}" BOXP-981 ':status :waiting'
+  assert_run_summary_contains "${s}" BOXP-981 ':result "waiting"'
+  [[ -z "$(ls "${s}"/outbox/pending/BOXP-981-* 2>/dev/null)" ]] || fail 'entering Waiting created an Owner event'
+  # A second tick does not start a run for the Waiting card.
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_WAITING_LANE=on run_tick "${v}" "${s}" env >"${tmp}/again" 2>&1
+  [[ "$(find "${s}/runs/BOXP-981" -mindepth 1 -maxdepth 1 -type d | wc -l)" == 1 ]] || fail 'a Waiting card started a run'
+  # (b) C6/E9: an unreadable time -> Blocked (boxp), wait-condition-invalid, no record.
+  s3_case "${tmp}" BOXP-982 on $'TASK_BOARD_RESULT: waiting\nTASK_BOARD_WAIT_UNTIL: tomorrow'
+  v="${tmp}/vault-BOXP-982"; s="${tmp}/state-BOXP-982"
+  assert_file_contains "${v}/Tickets/BOXP-982.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-982.md" '^assignee: boxp$'
+  assert_file_contains "${v}/Tickets/BOXP-982.md" 'category=wait-condition-invalid'
+  [[ ! -e "${s}/recheck-reservations.edn" ]] || assert_file_not_contains "${s}/recheck-reservations.edn" 'BOXP-982'
+  ls "${s}"/outbox/pending/BOXP-982-*-blocked.edn >/dev/null 2>&1 || fail 'invalid wait did not notify once'
+  # (c) C4/E12: legacy blocked + external-hold + RECHECK_AT -> Waiting.
+  s3_case "${tmp}" BOXP-983 on $'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: external-hold\nTASK_BOARD_RECHECK_AT: '"${soon}"
+  v="${tmp}/vault-BOXP-983"; s="${tmp}/state-BOXP-983"
+  assert_file_contains "${v}/Tickets/BOXP-983.md" '^status: waiting$'
+  assert_file_contains "${v}/Tickets/BOXP-983.md" '^assignee: codex$'
+  [[ -z "$(ls "${s}"/outbox/pending/BOXP-983-* 2>/dev/null)" ]] || fail 'legacy time wait created an Owner event'
+  # (d) C2/E13: owner-decision wins over RECHECK_AT -> Blocked, no record.
+  s3_case "${tmp}" BOXP-984 on $'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: owner-decision\nTASK_BOARD_RECHECK_AT: '"${soon}"
+  v="${tmp}/vault-BOXP-984"; s="${tmp}/state-BOXP-984"
+  assert_file_contains "${v}/Tickets/BOXP-984.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-984.md" 'category=agent-reported-blocked'
+  [[ ! -e "${s}/recheck-reservations.edn" ]] || assert_file_not_contains "${s}/recheck-reservations.edn" ':lane :waiting'
+  # (e) C5: external-hold without a time -> Waiting with the 24h fallback.
+  s3_case "${tmp}" BOXP-985 on $'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: external-hold'
+  v="${tmp}/vault-BOXP-985"; s="${tmp}/state-BOXP-985"
+  assert_file_contains "${v}/Tickets/BOXP-985.md" '^status: waiting$'
+  assert_file_contains "${s}/recheck-reservations.edn" ':source :fallback'
+  # (f) flag off: a waiting marker is read as blocked (legacy path, no Waiting).
+  s3_case "${tmp}" BOXP-986 off $'TASK_BOARD_RESULT: waiting\nTASK_BOARD_WAIT_UNTIL: '"${soon}"
+  v="${tmp}/vault-BOXP-986"; s="${tmp}/state-BOXP-986"
+  assert_file_contains "${v}/Tickets/BOXP-986.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-986.md" 'category=agent-reported-blocked'
+  assert_file_not_contains "${v}/Boards/Task Board.md" 'status::waiting'
+  # Prompt contract: the waiting markers are offered only with the flag on.
+  assert_file_contains "$(find "${tmp}/state-BOXP-981/runs" -name prompt.md -print -quit)" 'TASK_BOARD_WAIT_UNTIL'
+  assert_file_not_contains "$(find "${tmp}/state-BOXP-986/runs" -name prompt.md -print -quit)" 'TASK_BOARD_WAIT_UNTIL'
+  rm -rf "${tmp}"
+}
 # BOXP-621: the Owner's manual recheck commands had no test (no case reached
 # recheck-reserve!/recheck-cancel!/recheck-audit). A reservation hands a Blocked
 # card back to an agent, so only a Blocked card assigned to boxp whose ticket and

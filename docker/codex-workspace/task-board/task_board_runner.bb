@@ -1699,7 +1699,7 @@
 ;; already cleaned up before the next poll, and it survives a restart.
 (declare result-marker write-edn-atomically! mark-run!)
 
-(def held-final-results #{"done" "blocked"})
+(def held-final-results #{"done" "blocked" "waiting"})
 
 (defn applied-run-result
   "The result the runner applies for `run-id`, not the raw marker: a TODO gate
@@ -3177,6 +3177,21 @@
 (def spec-first-standard-note "Projects/lean-spec-driven-testing/standard.md")
 (def spec-index-module-path "/opt/codex-workspace/task-board/spec_index.bb")
 
+(declare waiting-lane-enabled?)
+(def legacy-result-marker-contract
+  "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, or TASK_BOARD_RESULT: blocked\nWhen returning blocked, also add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\nIf you return blocked only because time must pass (observation window, scheduled job, rollout), also add exactly one line TASK_BOARD_RECHECK_AT: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead; the runner stores a recheck reservation and hands the card back to you as blocked-retry at that time without Owner action. Do not register your own cron for it.\n")
+
+(defn result-marker-contract
+  "The final-marker contract of implement / blocked-retry / review-fix runs.
+  BOXP-883 S3: with the Waiting flag on, a stop the runner can check by itself
+  (a time, other tickets reaching Done) is `waiting`; blocked is for the Owner."
+  []
+  (if-not (waiting-lane-enabled?)
+    legacy-result-marker-contract
+    (str "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, TASK_BOARD_RESULT: waiting, or TASK_BOARD_RESULT: blocked\n"
+         "Return waiting when the work can only continue after a condition the runner checks by itself: a time (observation window, scheduled job, rollout) or other tickets reaching Done. Add TASK_BOARD_WAIT_UNTIL: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead and/or TASK_BOARD_WAIT_FOR: BOXP-N[, BOXP-M] (at most 5 tickets, optionally TASK_BOARD_WAIT_DEADLINE: <UTC ISO-8601 instant> between 1 hour and 14 days ahead; without it the deadline is 14 days). The card moves to Waiting with you as assignee, no one is notified, and the runner hands it back to you once when every condition holds; a dependency still open at the deadline goes to the Owner instead. Before returning waiting, append to Notes what you wait for and what the next run checks. Do not register your own cron for it.\n"
+         "Return blocked only when the Owner must decide, accept or act (or the work is outside the approved scope, or failed in a way you cannot recover): add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\n")))
+
 (defn spec-first-contract-prompt
   "BOXP-673: the standard order of work for new behaviour and behaviour changes. It asks
   for a stated reason when the order does not apply, never for a Lean file as a form.
@@ -3215,7 +3230,7 @@
        "If one lower-cost Codex child clearly helps, `python3 " delegation-helper " run` with the subtask on stdin is still available (one attempt per run, it stops itself after 30 minutes); verify its result. "
        "Never substitute another API key or account.\n\n"))
 
-(def lane-contract
+(defn lane-contract []
   ;; BOXP-395: there is no Review lane. PR code review and the runner's gates remain.
   (str "Task Board contract: a run ending is not the task ending, and the board has no Review lane (PR code review and the runner's independent gates remain).\n"
        "- continue: approved work remains and you can keep going. The runner evaluates the PR gates (draft, mergeability, CI, codex review) for every PR URL in your final message; on a pass the card returns to Ready with the same assignee and you continue in the next run without waiting for a person.\n"
@@ -3223,7 +3238,10 @@
        "- done: the original request's goal is demonstrated with evidence. A merge alone does not prove deployment or acceptance. If the work became unnecessary or moved to a successor, say so with the reason and successor; do not present it as achieved.\n"
        "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an external dependency, an unrecoverable failure or a finite retry limit. Before returning it, append to Notes: reason, required input or clearing condition, who resolves it, and the next action after it clears. 'PR created', 'reported', or fixable review findings are not blockers.\n"
        "- Outside the approved scope, or anything needing new permission, billing or an unapproved production change: do not perform it; return blocked.\n"
-       "- Do not return continue just to wait for time to pass or an outside event: the next run starts right away and automatic continuations are limited. Return blocked and give the clearing condition.\n"))
+       "- Do not return continue just to wait for time to pass or an outside event: the next run starts right away and automatic continuations are limited. "
+       (if (waiting-lane-enabled?)
+         "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when the Owner or an outside person must act.\n"
+         "Return blocked and give the clearing condition.\n")))
 
 (defn continuation-gate-prompt
   "Tell a continuation run which PR heads the runner's gates passed, so a merge
@@ -3632,7 +3650,7 @@
                              "When repository changes are part of the work, create or update a GitHub PR before returning TASK_BOARD_RESULT: continue.\n"
                              "If you return TASK_BOARD_RESULT: continue, include either a GitHub PR URL or exactly one line TASK_BOARD_REVIEW_PR: none when no repository changes were made.\n"
                              (continuation-gate-prompt ticket-id)
-                             lane-contract)]
+                             (lane-contract))]
     (case action
       :groom
       (str common
@@ -3652,7 +3670,7 @@
            (append-note-instruction agent ticket-id)
            (conflict-declare-instruction ticket-id)
            review-contract
-           "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, or TASK_BOARD_RESULT: blocked\nWhen returning blocked, also add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\nIf you return blocked only because time must pass (observation window, scheduled job, rollout), also add exactly one line TASK_BOARD_RECHECK_AT: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead; the runner stores a recheck reservation and hands the card back to you as blocked-retry at that time without Owner action. Do not register your own cron for it.\n")
+           (result-marker-contract))
 
       :blocked-retry
       (str common
@@ -3663,7 +3681,7 @@
            (append-note-instruction agent ticket-id)
            (conflict-declare-instruction ticket-id)
            review-contract
-           "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, or TASK_BOARD_RESULT: blocked\nWhen returning blocked, also add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\nIf you return blocked only because time must pass (observation window, scheduled job, rollout), also add exactly one line TASK_BOARD_RECHECK_AT: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead; the runner stores a recheck reservation and hands the card back to you as blocked-retry at that time without Owner action. Do not register your own cron for it.\n")
+           (result-marker-contract))
 
       :implement
       (str common
@@ -3674,16 +3692,22 @@
            (append-note-instruction agent ticket-id)
            (conflict-declare-instruction ticket-id)
            review-contract
-           "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, or TASK_BOARD_RESULT: blocked\nWhen returning blocked, also add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\nIf you return blocked only because time must pass (observation window, scheduled job, rollout), also add exactly one line TASK_BOARD_RECHECK_AT: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead; the runner stores a recheck reservation and hands the card back to you as blocked-retry at that time without Owner action. Do not register your own cron for it.\n")))))
+           (result-marker-contract))))))
 
+(declare waiting-lane-enabled?)
 (defn normalize-result
   "BOXP-395: `review` is the retired spelling of `continue`. Runs started before
-  the rollout, or agents with an old prompt, may still return it."
+  the rollout, or agents with an old prompt, may still return it. BOXP-883 (S3):
+  `waiting` is read as `blocked` while the Waiting flag is off, so the legacy
+  Blocked + recheck path handles it."
   [result]
-  (if (= "review" result) "continue" result))
+  (cond
+    (= "review" result) "continue"
+    (and (= "waiting" result) (not (waiting-lane-enabled?))) "blocked"
+    :else result))
 
 (defn result-marker [text]
-  (when-let [[_ value] (re-find #"(?im)^TASK_BOARD_RESULT:\s*(done|continue|review|blocked)\s*$" (or text ""))]
+  (when-let [[_ value] (re-find #"(?im)^TASK_BOARD_RESULT:\s*(done|continue|review|blocked|waiting)\s*$" (or text ""))]
     (normalize-result value)))
 
 (defn wait-reason-marker [text]
@@ -5097,7 +5121,7 @@
           delegation-ok? (or (not (delegation-required? agent))
                              (not (zero? raw-exit))
                              shutdown? idle-timeout?
-                             (= "blocked" marker)
+                             (#{"blocked" "waiting"} marker)
                              ;; BOXP-395: continue is not a finished result. A failed attempt stays in
                              ;; the evidence, the next run gets its own, and done still has to verify.
                              ;; The continuation limit keeps this finite.
@@ -5850,6 +5874,9 @@
       ;; clarified, Blocked when it stopped with a question.
       (= :docs-groom action) (if (= "blocked" result) "blocked" "ready")
       (#{"done" "continue" "blocked" "owner-acceptance"} result) result
+      ;; BOXP-883 (S3): a wait is a stop without PR gates, like blocked; the
+      ;; blocked branch of the lifecycle commit decides Waiting or Blocked.
+      (= "waiting" result) "blocked"
       :else "continue")))
 
 (defn final-status [action result exit review-gate]
@@ -5921,7 +5948,7 @@
            "the run was stopped and will be retried automatically.")
 
       (and (= "blocked" next-status)
-           (not (#{"done" "blocked"} result))
+           (not (#{"done" "blocked" "waiting"} result))
            (not (:ok? review-gate)))
       (str base " Review gate failed"
            (when-let [gate (:gate review-gate)]
@@ -5955,6 +5982,7 @@
       :else
       base)))
 
+(declare wait-blocker-contracts)
 (defn blocker-contract
   "BOXP-395: every Blocked transition names the input it needs, who resolves it
   and what happens next. Fixed strings per category; never agent output."
@@ -5965,7 +5993,9 @@
           "todo-gate-exhausted" ["未受領 TODO の確認と続行可否" "boxp" "担当を戻して再開"]
           "continuation-limit" ["自動継続上限の原因確認と続行可否" "boxp" "続行するなら Blocked のまま担当を戻す（blocked-retry で継続回数を再設定）"]
           "gate-failure-budget-exhausted" ["Owner の ticket gate-budget-grant" "boxp" "ticket grant 後に担当を戻すと再開"]
-          ["参照先の run artifacts を確認し原因を解消" "boxp" "解消後に担当を戻すと blocked-retry で再開"])]
+          (if-let [[needed next-action] (get wait-blocker-contracts category)]
+            [needed "boxp" next-action]
+            ["参照先の run artifacts を確認し原因を解消" "boxp" "解消後に担当を戻すと blocked-retry で再開"]))]
     (str "; needed-input=" needed "; resolver=" resolver "; next-action=" next-action)))
 
 (defn sanitize-blocker-reason [reason]
@@ -6298,10 +6328,17 @@
            results))))))
 
 
+(def ^:dynamic *wait-blocker*
+  "BOXP-883 (S3): {:category :reason} when a run's wait could not enter
+  Waiting (spec 6: wait-condition-invalid, wait-chain-limit, wait-record-failed)."
+  nil)
+
 (defn blocker-category [result exit review-gate exception]
   (cond
     exception "runner-internal-error"
     (not (zero? (long (or exit 0)))) "agent-process-error"
+    *wait-blocker* (:category *wait-blocker*)
+    (= "waiting" result) "wait-condition-invalid"
     (:todo-gate-exhausted? review-gate) "todo-gate-exhausted"
     (= "blocked" result) "agent-reported-blocked"
     (:continuation-exhausted? review-gate) "continuation-limit"
@@ -6318,7 +6355,8 @@
   (cond
     exception "Runner internal error; inspect the referenced run artifacts."
     (not (zero? (long (or exit 0)))) "Agent process exited unsuccessfully; inspect the referenced run artifacts."
-    (:todo-gate-exhausted? review-gate) "TODO gate continuation limit reached."
+    *wait-blocker* (:reason *wait-blocker*)
+    (= "waiting" result) "The wait conditions could not be read."
     (= "blocked" result) "Agent reported blocked; inspect the referenced run artifacts."
     (:continuation-exhausted? review-gate) (:message review-gate)
     (:gate-budget-report review-gate) (:gate-budget-report review-gate)
@@ -7055,6 +7093,89 @@
               (wait-fire-checkpoint! :cancel-write-ahead)
               (finish-cancel! ticket r))))))))
 
+
+;; BOXP-883 S3 (spec 2, 12): a run's own result enters Waiting. Only with the
+;; flag on; the classification C1-C7 is a pure function of the record store,
+;; the result and the final message, so it is tested directly.
+(defn wait-marker
+  "The value of a single `TASK_BOARD_<name>:` line; :invalid when it appears
+  more than once (an ambiguous condition is never guessed)."
+  [text name]
+  (let [lines (re-seq (re-pattern (str "(?im)^TASK_BOARD_" name ":[^\\r\\n]*")) (or text ""))]
+    (case (count lines)
+      0 nil
+      1 (str/trim (subs (first lines) (count (str "TASK_BOARD_" name ":"))))
+      :invalid)))
+
+(defn wait-result-plan
+  "Spec C2-C7 and R10 for a run that ended `result` (waiting / blocked) with
+  `message`. Returns {:wait {...record fields}}, {:block {:category :reason}}
+  or nil (the legacy Blocked path, with its recheck reservation)."
+  [db ticket run-id result message now]
+  (let [previous (get db ticket)
+        chain (if (and (= :consumed (:state previous)) (= run-id (:consumed-run-id previous)))
+                (inc (or (:chain previous) 0)) 1)
+        over? (> chain (recheck-max-chain))
+        accept (fn [plan source]
+                 {:wait {:conditions (:conditions plan) :deadline (:deadline plan) :source source :chain chain}})]
+    (case result
+      "waiting"
+      (let [[until for deadline] (map #(wait-marker message %) ["WAIT_UNTIL" "WAIT_FOR" "WAIT_DEADLINE"])]
+        (cond
+          (some #{:invalid} [until for deadline])
+          {:block {:category "wait-condition-invalid" :reason "待機条件の行が重複しています"}}
+          over? {:block {:category "wait-chain-limit" :reason (str "連続待機が上限 " (recheck-max-chain) " を超えました")}}
+          :else
+          (let [plan (wait-plan db ticket {:until (not-empty until) :for (not-empty for) :deadline (not-empty deadline)} now)]
+            (if-let [error (:error plan)]
+              {:block {:category "wait-condition-invalid" :reason error}}
+              (accept plan :agent)))))
+
+      "blocked"
+      (let [reason (wait-reason-marker message)
+            at (recheck-at-marker message)
+            plan (when at (wait-plan db ticket {:until at} now))]
+        (cond
+          (#{"owner-decision" "new-scope"} reason) nil
+          over? nil
+          (and plan (not (:error plan))) (accept plan :agent)
+          (= "external-hold" reason)
+          (let [hours (max 1 (env-long "CODEX_TASK_BOARD_RECHECK_FALLBACK_HOURS" "24"))]
+            (accept {:conditions [{:kind :time :at (str (.plusSeconds now (* 3600 (min hours 336))))}]} :fallback))
+          :else nil))
+      nil)))
+
+(defn enter-wait-from-run!
+  "Spec R1 inside the lifecycle commit (ticket guard held): save the record
+  with the card's and the frontmatter's current state written ahead
+  (`:reserve`), then move both to Waiting with the run's assignee. An
+  interrupted entry is finished by the sweep once the run's lock is gone."
+  [ticket run-id assignee wait]
+  (with-recheck-lock
+    (fn []
+      (let [fm (ticket-frontmatter ticket)
+            cards (board-cards-of ticket)
+            card (when (= 1 (count cards)) (first cards))
+            _ (when-not card (throw (ex-info "the ticket has no single card" {:type :board-conflict})))
+            r (merge wait
+                     {:id (str "wt-" (random-uuid)) :ticket ticket :lane :waiting
+                      :resume-assignee assignee :board-rev (new-rev) :run-id run-id
+                      :created-at (now-str) :state :pending :reason (str "run " run-id)
+                      :reserve {:card [(:status card) (attr-value (:line card) "assignee") (card-rev card)]
+                                :fm [(:status fm) (:assignee fm) (:board_rev fm)]}})]
+        (write-rechecks! (assoc (read-rechecks) ticket r))
+        (wait-fire-checkpoint! :run-entry-write-ahead)
+        (arm-wait! ticket r :reserving :reserving)))))
+
+(defn abandon-wait-entry!
+  "After a failed `enter-wait-from-run!`: the record written for `run-id` no
+  longer describes the ticket (it goes to Blocked instead)."
+  [ticket run-id]
+  (with-recheck-lock
+    (fn []
+      (let [r (get (read-rechecks) ticket)]
+        (when (and (wait-valid? r) (= run-id (:run-id r)))
+          (write-rechecks! (assoc (read-rechecks) ticket (assoc (dissoc r :reserve) :state :superseded :reason "entry failed"))))))))
 (defn wait-audit
   "Spec W0, read only: Waiting cards without a record pointing at them, and
   valid records whose card is elsewhere."
@@ -7650,7 +7771,7 @@
                   (record-superseded! ticket-id run-id action assignee effective-lane result exit review-gate revision)
                   (let [start-todo (read-edn-file (fs/path dir "todo-start.edn") nil)
                         view (when start-todo (todo-view ticket-id))
-                        decision (when (and view (zero? (long (or exit 1))) (not idle-timeout?) (:ok? review-gate) (#{"done" "blocked"} result))
+                        decision (when (and view (zero? (long (or exit 1))) (not idle-timeout?) (:ok? review-gate) (#{"done" "blocked" "waiting"} result))
                                    ((resolve 'task-board-todos/gate-decision) {:view view :start-rev (:rev start-todo) :result result}))
                         held? (:hold? decision)
                         review-gate (if held? (let [g (consume-continuation! ticket-id run-id review-gate)]
@@ -7666,6 +7787,39 @@
                           held? (assoc :result "continue")))))
                     (when held? (append-note! ticket-id (str "runの結果を保留: " (str/join ", " (:blocking-ids decision)))))
                   (if (and (= "blocked" next-status) (not= "owner-acceptance" outcome))
+                  ;; BOXP-883 S3 (spec 2 C3-C6, R1, R10): with the flag on, a stop
+                  ;; the runner can check by itself enters Waiting (no Owner event);
+                  ;; a wait it cannot accept goes to Blocked with its own category.
+                  (let [run-wait (when (and (waiting-lane-enabled?) (not held?)
+                                             (#{"waiting" "blocked"} result)
+                                             (#{"agent-reported-blocked" "wait-condition-invalid"}
+                                              (blocker-category result exit review-gate nil))
+                                             (or (nil? review-gate) (:ok? review-gate)))
+                                    (wait-result-plan (with-recheck-lock read-rechecks) ticket-id run-id result last-message (now)))
+                        entered (when-let [wait (:wait run-wait)]
+                                  (try (enter-wait-from-run! ticket-id run-id assignee wait)
+                                       (catch Exception e
+                                         (log! (str "wait entry failed for " ticket-id "/" run-id ": " (.getMessage e)))
+                                         (try (abandon-wait-entry! ticket-id run-id)
+                                              (catch Exception ae (log! (str "wait entry cleanup failed: " (.getMessage ae)))))
+                                         (when (= :board-conflict (:type (ex-data e))) (throw e))
+                                         ::wait-entry-failed)))]
+                  (if (map? entered)
+                    (do (mark-run! ticket-id run-id :waiting
+                                   {:action action :agent assignee :lane effective-lane :exit-code exit
+                                    :result "waiting" :review-gate (persisted-review-gate review-gate)
+                                    :wait (select-keys entered [:id :conditions :deadline :source :chain])
+                                    :finished-at (now-str)})
+                        (append-note! ticket-id (str (final-note run-id "waiting" "waiting" last-message review-gate false)
+                                                     " 待機記録 " (:id entered) "（" (wait-summary entered) "）。"
+                                                     (when-let [progress (progress-marker last-message)]
+                                                       (str " 進展記録: " progress))))
+                        ;; No task-board event: entering Waiting never notifies (spec 5).
+                        (record-ai-ops-finish! ticket-id run-id assignee action (ai-ops-run-lane status) "waiting" "waiting"
+                                               {:result "waiting" :exit_code exit}))
+                  (binding [*wait-blocker* (cond (= ::wait-entry-failed entered)
+                                                 {:category "wait-record-failed" :reason "待機記録の保存またはWaitingへの移動に失敗しました"}
+                                                 :else (:block run-wait))]
                   (if (block-ticket! ticket-id run-id action result exit review-gate nil last-message)
                     ;; Same re-read as Done: a required item added while the card was
                     ;; moving must not stay unreceived behind this Blocked result.
@@ -7703,7 +7857,7 @@
                         (do (record-task-board-event! ticket-id run-id status "blocked" result)
                             (record-ai-ops-finish! ticket-id run-id assignee action (ai-ops-run-lane status) "blocked" "blocked"
                                                    {:result result :exit_code exit}))))
-                    (restore-card-state! ticket-id status assignee))
+                    (restore-card-state! ticket-id status assignee)))))
                   (let [;; A continuation stays with its worker; a groom or a
                         ;; result waiting for the Owner goes to the Owner.
                         continuing? (and (= "ready" next-status) (= "continue" intended))
@@ -11019,6 +11173,62 @@
         (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "blocked" "boxp" "d0"]])
         (wait-reserve! "BOXP-2" {:for "BOXP-1" :assignee "claude-opus" :by "t"})
         (check "E10 cycle refused" (some? (refusal #(wait-reserve! "BOXP-1" {:for "BOXP-2" :assignee "claude-opus" :by "t"}))))
+        ;; BOXP-883 S3: classification of a run's own result (spec 2 C2-C7, R10).
+        (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+        (let [plan (fn [db result msg] (wait-result-plan db "BOXP-1" "run-2" result msg @clk))
+              msg (fn [& ls] (str/join "\n" ls))]
+          (check "S3 C3: waiting + until" (= [{:kind :time :at (hrs 1)}] (get-in (plan {} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :conditions])))
+          (check "S3 C3: waiting + for gets the 14 day deadline"
+                 (let [w (:wait (plan {} "waiting" "TASK_BOARD_WAIT_FOR: BOXP-2"))]
+                   (and (= [{:kind :ticket :id "BOXP-2"}] (:conditions w)) (= (hrs (* 24 14)) (:deadline w)) (= :agent (:source w)))))
+          (check "S3 C6: waiting without a condition" (= "wait-condition-invalid" (get-in (plan {} "waiting" "") [:block :category])))
+          (check "S3 C6: a duplicated line is not guessed"
+                 (= "wait-condition-invalid" (get-in (plan {} "waiting" (msg (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1)) (str "TASK_BOARD_WAIT_UNTIL: " (hrs 2)))) [:block :category])))
+          (check "S3 C6/E10: a cycle"
+                 (= "wait-condition-invalid" (get-in (plan {"BOXP-2" {:lane :waiting :state :pending :conditions [{:kind :ticket :id "BOXP-1"}]}}
+                                                           "waiting" "TASK_BOARD_WAIT_FOR: BOXP-2") [:block :category])))
+          (check "S3 C4/E12: blocked + external-hold + recheck time"
+                 (= :agent (get-in (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: external-hold" (str "TASK_BOARD_RECHECK_AT: " (hrs 2)))) [:wait :source])))
+          (check "S3 C4: blocked + agent-recoverable + recheck time"
+                 (some? (:wait (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: agent-recoverable" (str "TASK_BOARD_RECHECK_AT: " (hrs 2)))))))
+          (check "S3 C2/E13: owner-decision wins" (nil? (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: owner-decision" (str "TASK_BOARD_RECHECK_AT: " (hrs 2))))))
+          (check "S3 C5: external-hold without a time is the 24h fallback"
+                 (let [w (:wait (plan {} "blocked" "TASK_BOARD_WAIT_REASON: external-hold"))]
+                   (and (= :fallback (:source w)) (= [{:kind :time :at (hrs 24)}] (:conditions w)))))
+          (check "S3 C7: other blocked stays legacy" (nil? (plan {} "blocked" "TASK_BOARD_WAIT_REASON: agent-recoverable")))
+          (let [consumed {"BOXP-1" {:lane :waiting :state :consumed :consumed-run-id "run-2" :chain (recheck-max-chain)}}]
+            (check "S3 R10: chain grows only from the run that consumed the record"
+                   (and (= 2 (get-in (plan {"BOXP-1" {:state :consumed :consumed-run-id "run-2" :chain 1}} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :chain]))
+                        (= 1 (get-in (plan {"BOXP-1" {:state :consumed :consumed-run-id "other" :chain 1}} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :chain]))))
+            (check "S3 R10/E11: over the limit"
+                   (and (= "wait-chain-limit" (get-in (plan consumed "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:block :category]))
+                        (nil? (plan consumed "blocked" "TASK_BOARD_WAIT_REASON: external-hold"))))))
+        ;; S3 R1: an entry interrupted after the write-ahead is finished by the
+        ;; sweep only once the run's lock is gone, and never starts a run meanwhile.
+        (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"]])
+        (let [lock (lock-path "BOXP-1")]
+          (fs/create-dirs (fs/parent lock)) (spit (str lock) "{}")
+          (try (with-redefs [wait-fire-checkpoint! (fn [k] (when (= k :run-entry-write-ahead) (throw (ex-info "crash" {}))))]
+                 (enter-wait-from-run! "BOXP-1" "run-1" "claude-opus" {:conditions [{:kind :time :at (hrs 1)}] :source :agent :chain 1}))
+               (catch Exception _ nil))
+          (check "S3 R1 interrupted: card left In Progress, record written ahead"
+                 (and (= "in-progress" (:status (card-of "BOXP-1"))) (:reserve (rec-of "BOXP-1"))))
+          (check "S3 R1 interrupted: not a run candidate" (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+          (sweep-waits!)
+          (check "S3 R1 interrupted: the sweep waits for the run's lock" (= "in-progress" (:status (card-of "BOXP-1"))))
+          (fs/delete-if-exists lock)
+          (sweep-waits!)
+          (check "S3 R1 interrupted: finished to Waiting after the lock is gone"
+                 (and (= "waiting" (:status (card-of "BOXP-1")) (:status (ticket-frontmatter "BOXP-1")))
+                      (= "claude-opus" (attr-value (:line (card-of "BOXP-1")) "assignee"))
+                      (= :pending (:state (rec-of "BOXP-1"))) (nil? (:reserve (rec-of "BOXP-1")))))
+          (check "S3 R1: no notification" (empty? @events)))
+        ;; S3: a failed entry leaves no valid record behind.
+        (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"]])
+        (try (with-redefs [wait-fire-checkpoint! (fn [k] (when (= k :reserve-card) (throw (ex-info "crash" {}))))]
+               (enter-wait-from-run! "BOXP-1" "run-1" "claude-opus" {:conditions [{:kind :time :at (hrs 1)}] :source :agent :chain 1}))
+             (catch Exception _ (abandon-wait-entry! "BOXP-1" "run-1")))
+        (check "S3: abandoned entry is superseded" (= :superseded (:state (rec-of "BOXP-1"))))
         ;; E14 + R1 shape: a dependency already Done fires on the next sweep; card, frontmatter and Notes.
         (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "done" "boxp" "d0"]])
         (let [r (wait-reserve! "BOXP-1" {:for "BOXP-2" :assignee "claude-opus" :by "t"})
