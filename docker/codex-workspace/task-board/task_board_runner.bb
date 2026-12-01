@@ -6738,13 +6738,16 @@
     ;; the Owner put in Waiting at another revision is the Owner's change and is
     ;; left as it is (the orphan check R8 looks at it). A side already at the
     ;; destination (:cancelled) is skipped, so a resumed cancel is idempotent.
-    (when (and rev card (= :original (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card))))
-      (binding [*expect-card* ["waiting" (card-rev card)]] (move-card! ticket status assignee rev)))
+    ;; A side an interrupted hand-back already put in Ready (:fired) is still
+    ;; the record's (review P1, 6th): it goes to the destination too, so a
+    ;; cancel over a :firing record never leaves the ticket to start a run.
+    (when (and rev card (#{:original :fired} (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card))))
+      (binding [*expect-card* [(:status card) (card-rev card)]] (move-card! ticket status assignee rev)))
     (wait-fire-checkpoint! :cancel-card)
     (when fm?
       (if-let [fm (let [fm (ticket-frontmatter ticket)]
-                    (when (and rev (= :original (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)))) fm))]
-        (binding [*expect-card* ["waiting" (:board_rev fm)]]
+                    (when (and rev (#{:original :fired} (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)))) fm))]
+        (binding [*expect-card* [(:status fm) (:board_rev fm)]]
           (update-frontmatter! ticket {:status status :assignee assignee :board_rev rev :wait_state "cancelled"}))
         (update-frontmatter! ticket {:wait_state "cancelled"})))
     (wait-fire-checkpoint! :cancel-fm)
@@ -6979,8 +6982,9 @@
               (arm-wait! ticket r :reserving :reserving))))))))
 
 (defn wait-cancel!
-  "Cancel a valid wait record; the card the record still points at (Waiting,
-  reserved revision) goes to Blocked (boxp) or, with to=ready, back to Ready
+  "Cancel a valid wait record; the card the record still points at (Waiting at
+  the reserved revision, or Ready at the fired revision of an interrupted
+  hand-back) goes to Blocked (boxp) or, with to=ready, back to Ready
   with the record's assignee. A card the Owner moved is left as it is."
   [ticket by to]
   (when (str/blank? by) (wait-error "--by is required"))
@@ -7007,7 +7011,7 @@
                   ;; saved on the still-valid record before the card and the
                   ;; frontmatter are moved, so the sweep finishes an interrupted
                   ;; cancel with the same destination instead of the orphan check.
-                  r (assoc r :cancel {:rev (when (some #{:original} [card-side fm-side]) (new-rev))
+                  r (assoc r :cancel {:rev (when (some #{:original :fired} [card-side fm-side]) (new-rev))
                                       :status status :assignee assignee :by by :to (or to "blocked") :at (now-str)})]
               (write-rechecks! (assoc (read-rechecks) ticket r))
               (wait-fire-checkpoint! :cancel-write-ahead)
@@ -7968,10 +7972,15 @@
 (defn candidate-cards []
   (let [cards (parse-board-cards (vec (read-lines (board-path))))
         duplicates (duplicate-ids! cards)
-        held (held-ticket-ids! cards)]
+        held (held-ticket-ids! cards)
+        ;; A wait-cancel written ahead but not finished yet (the sweep of this
+        ;; tick failed on it) must not start a run on a card the hand-back had
+        ;; already put in Ready (review P1, 6th); the next sweep finishes it.
+        cancelling (with-recheck-lock
+                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (:cancel r))] t)))]
     (->> cards
          (filter (fn [{:keys [ticket-id status] :as card}]
-                   (and (not (duplicates ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
+                   (and (not (duplicates ticket-id)) (not (cancelling ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
                         (not (and (= "in-progress" status) (held ticket-id)))
                         (let [assignee (ticket-assignee ticket-id)]
                           (and assignee (not (rev-mismatch? card (ticket-frontmatter ticket-id)))
@@ -11158,7 +11167,9 @@
         (doseq [[label fire-stop cancel-stop expect-lane]
                 [["firing before the card, after the cancel write-ahead" :write-ahead :cancel-write-ahead "blocked"]
                  ["firing before the card, after the cancel card" :write-ahead :cancel-card "blocked"]
-                 ["firing after the card, after the cancel write-ahead" :lane :cancel-write-ahead "ready"]]]
+                 ["firing after the card, after the cancel write-ahead" :lane :cancel-write-ahead "blocked"]
+                 ["firing after the card, after the cancel card" :lane :cancel-card "blocked"]
+                 ["firing after the card, cancel not interrupted" :lane nil "blocked"]]]
           (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
           (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
           (reset! clk (.plusSeconds t0 (* 2 3600)))
@@ -11167,6 +11178,12 @@
           (let [fired-rev (:fired-rev (rec-of "BOXP-1"))]
             (with-redefs [wait-fire-checkpoint! #(when (= cancel-stop %) (throw (ex-info "crash" {})))]
               (try (wait-cancel! "BOXP-1" "t" "blocked") (catch clojure.lang.ExceptionInfo _ nil)))
+            ;; review P1 (6th): until the sweep finishes the cancel, the card the
+            ;; hand-back put in Ready is not a candidate (no run starts on it).
+            (when (= [:lane :cancel-write-ahead] [fire-stop cancel-stop])
+              (check "wait-cancel written ahead over a fired Ready card: not a run candidate before the sweep"
+                     (and (= "ready" (:status (card-of "BOXP-1")))
+                          (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))))
             (sweep-waits!) (sweep-waits!)
             (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
               (check (str "wait-cancel of a firing record resumed (" label "): record cancelled, not fired")

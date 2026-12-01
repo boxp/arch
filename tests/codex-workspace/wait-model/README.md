@@ -10,7 +10,7 @@ Task Board runner の **Waiting レーン（機械で判定できる条件を待
 | ファイル | 役割 | 要るもの |
 |---|---|---|
 | `WaitModel.lean` | モデル（規則）、定理、手順の生成器 | Lean（版は `../lock-model/lean-toolchain`）。外部ライブラリなし |
-| `wait-traces.txt.gz` | 生成済みの手順（深さ 7、27,613 本・174,738 手）。展開後の 1 行 = `操作列\|各操作後の期待` | なし（生成物。手で編集しない） |
+| `wait-traces.txt.gz` | 生成済みの手順（深さ 7、27,444 本・173,568 手）。展開後の 1 行 = `操作列\|各操作後の期待` | なし（生成物。手で編集しない） |
 | `../task-board-wait-trace-test.bb` | 手順を runner の実関数に再生して比べる | bb だけ |
 
 ## モデルが言っていること
@@ -53,7 +53,7 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
 | `or` `ob` `ow` | 本人・helper の移動 | `move-card!` と `update-frontmatter!`（新しい rev） |
 | `S` | run の開始 | Ready か Waiting のカードで `candidate-action` が `:implement` のときだけ、`consume-recheck!` → In Progress（rev は変えない） |
 | `E` | run の Blocked での終了 | `move-card!` と `update-frontmatter!`（boxp、新しい rev） |
-| `C` | 取消（記録が指しているカードだけ動かす。本人が別の rev で置いた Waiting は動かさない） | `wait-cancel!`（既定の Blocked へ） |
+| `C` | 取消（記録が指しているカードだけ動かす: 登録時の rev の Waiting、または発火途中で fired-rev の Ready。本人が別の rev で置いたカードは動かさない） | `wait-cancel!`（既定の Blocked へ） |
 
 観測は 1 操作ごとに `レーン 担当(a/b) 記録の状態 rev(r=登録時/f=発火時/-) 開始数 通知数`。
 

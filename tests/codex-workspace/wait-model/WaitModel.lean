@@ -193,9 +193,11 @@ def step (s : St) : Ev → St
     | some r =>
       if valid r then
         let s1 := setRec s { r with st := .cancelled }
-        -- 記録が指している Waiting（担当・rev とも登録時のまま）だけを動かす。本人が別の rev で
-        -- Waiting に置いたカードは本人の変更なので取消では動かさない（記録なしの Waiting として R8 に任せる）。
-        if s.lane = .waiting ∧ s.agent ∧ s.rev = r.rev then
+        -- 記録が指しているカードだけを動かす: 登録時のままの Waiting、または発火の途中（`firing`）で
+        -- 既に fired-rev の Ready へ戻ったカード（review P1: 取消を指定どおり Blocked へ出し、run を始めさせない）。
+        -- 本人が別の rev で Waiting/Ready に置いたカードは本人の変更なので取消では動かさない（Waiting なら R8 に任せる）。
+        if (s.lane = .waiting ∧ s.agent ∧ s.rev = r.rev)
+           ∨ (r.st = .firing ∧ s.lane = .ready ∧ s.agent ∧ some s.rev = r.firedRev) then
           let (s2, nr) := freshRev s1
           { s2 with lane := .blocked, rev := nr, agent := false }
         else s1
