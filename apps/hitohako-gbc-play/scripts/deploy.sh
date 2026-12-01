@@ -98,6 +98,14 @@ entrances=(
   "https://$project.pages.dev/action-sprite/compare.html"
   "https://$project.pages.dev/action-sprite/rom/hitohako_action.gbc"
   "https://main.$project.pages.dev/action-sprite/rom/hitohako_action.gbc"
+  # 走りの比較の候補 C のページ（/action-sprite-c/、BOXP-875 TD-01）。ページも ROM も動画も Access の内側であること。
+  "https://$domain/action-sprite-c/"
+  "https://$domain/action-sprite-c/compare.html"
+  "https://$domain/action-sprite-c/loop_c.png"
+  "https://$domain/action-sprite-c/rom/hitohako_action.gbc"
+  "https://$project.pages.dev/action-sprite-c/compare.html"
+  "https://$project.pages.dev/action-sprite-c/rom/hitohako_action.gbc"
+  "https://main.$project.pages.dev/action-sprite-c/rom/hitohako_action.gbc"
 )
 
 project_json=$(api "")
@@ -167,6 +175,7 @@ echo "== after deploy: every entrance, and this deployment's own URL, must be be
   "$(jq -r .url <<<"$after")/turret/" "$(jq -r .url <<<"$after")/turret/rom/dream_turret.gbc" \
   "$(jq -r .url <<<"$after")/action-stage2/" "$(jq -r .url <<<"$after")/action-stage2/rom/hitohako_action.gbc" \
   "$(jq -r .url <<<"$after")/action-rush/" "$(jq -r .url <<<"$after")/action-rush/rom/hitohako_action.gbc" \
-  "$(jq -r .url <<<"$after")/action-sprite/compare.html" "$(jq -r .url <<<"$after")/action-sprite/rom/hitohako_action.gbc"
+  "$(jq -r .url <<<"$after")/action-sprite/compare.html" "$(jq -r .url <<<"$after")/action-sprite/rom/hitohako_action.gbc" \
+  "$(jq -r .url <<<"$after")/action-sprite-c/compare.html" "$(jq -r .url <<<"$after")/action-sprite-c/rom/hitohako_action.gbc"
 echo "live: bundle $rev (deployment $(jq -r .id <<<"$after"))"
 echo "deployed=true" >>"$output"
