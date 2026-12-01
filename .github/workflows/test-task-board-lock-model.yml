@@ -1,7 +1,7 @@
 name: Test Task Board Lock Model
 
-# BOXP-650 / BOXP-652 / BOXP-673: checks of the Lean models of the Task Board runner
-# (tests/codex-workspace/lock-model/ and tests/codex-workspace/gate-budget-model/).
+# BOXP-650 / BOXP-652 / BOXP-673 / BOXP-883: checks of the Lean models of the Task Board runner
+# (tests/codex-workspace/lock-model/, gate-budget-model/ and wait-model/).
 #
 # - job `lean`: checks the proofs of every model and that the committed operation
 #   sequences are what the model generates.
@@ -99,6 +99,7 @@ jobs:
           models=(
             "lock-model LockModel lock-traces.txt.gz 5"
             "gate-budget-model GateBudgetModel gate-budget-traces.txt.gz 5"
+            "wait-model WaitModel wait-traces.txt.gz 7"
           )
           # Lean exits 0 for a theorem whose proof is `sorry` (a warning only) and for a
           # statement added as an `axiom`. So the compiled model is loaded again and every
@@ -197,6 +198,7 @@ jobs:
           tests=(
             tests/codex-workspace/task-board-lock-trace-test.bb
             tests/codex-workspace/task-board-gate-budget-trace-test.bb
+            tests/codex-workspace/task-board-wait-trace-test.bb
           )
           failed=0
           {

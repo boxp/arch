@@ -10,6 +10,7 @@ Obsidian vault の `Projects/lean-spec-driven-testing/standard.md`。ここに�
 |---|---|---|---|
 | ticket lock・計画停止・再起動（BOXP-650 / 652） | [lock-model/](lock-model/README.md) | `task-board-lock-trace-test.bb` | `lock-model/README.md` の規則表 |
 | PR gate 失敗予算（ticket pool）と run 開始の予約（BOXP-673） | [gate-budget-model/](gate-budget-model/README.md) | `task-board-gate-budget-trace-test.bb` | vault `Projects/task-board-gate-budget/spec.md` |
+| Waiting レーンと待機記録の sweep（BOXP-883） | [wait-model/](wait-model/README.md) | `task-board-wait-trace-test.bb` | vault `Projects/task-board-waiting-lane/spec.md` |
 
 ## 進め方（新しい振る舞い・振る舞いの変更）
 
