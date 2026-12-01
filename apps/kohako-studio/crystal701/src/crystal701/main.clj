@@ -37,8 +37,8 @@
     (:body r)))
 
 (defn status-now [c t]
-  (let [q (try (v/parse-quota (fetch (:quota-url c)) (* 1000 t)) (catch Exception e (log "quota unavailable:" (ex-message e)) nil))
-        b (try (v/parse-board (json/parse-string (fetch (:board-url c)))) (catch Exception e (log "board unavailable:" (ex-message e)) nil))]
+  (let [q (try (v/parse-quota (fetch (:quota-url c)) (* 1000 t)) (catch Exception e (log "quota unavailable:" (or (ex-message e) (str e))) nil))
+        b (try (v/parse-board (json/parse-string (fetch (:board-url c)))) (catch Exception e (log "board unavailable:" (or (ex-message e) (str e))) nil))]
     (v/status-view q b (long t))))
 
 ;; ---------- 書き出し ----------
