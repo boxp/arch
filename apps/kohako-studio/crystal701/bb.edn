@@ -1,0 +1,7 @@
+{:paths ["src"]
+ :tasks {test {:extra-paths ["test"]
+               :requires ([clojure.test :as t]
+                          [crystal701.view-test]
+                          [crystal701.update-test])
+               :task (let [{:keys [fail error]} (t/run-tests 'crystal701.view-test 'crystal701.update-test)]
+                       (System/exit (if (zero? (+ fail error)) 0 1)))}}}
