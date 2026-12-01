@@ -6,7 +6,7 @@
 # 出力は ansible/plan_outputs/ (CP_PLAN_OUTPUT_DIR) に node ごとのファイル名で書くので並列でも衝突しない。
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=ansible-plan-cp-common.sh
+# shellcheck source=ansible-plan-cp-common.sh disable=SC1091
 source "$SCRIPT_DIR/ansible-plan-cp-common.sh"
 
 NODE="$1"

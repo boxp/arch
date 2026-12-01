@@ -7,7 +7,7 @@
 # leader change の metrics は応答が大きいので5回に1回だけ取る。SSH は ControlMaster で使い回す。
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=ansible-plan-cp-common.sh
+# shellcheck source=ansible-plan-cp-common.sh disable=SC1091
 source "$SCRIPT_DIR/ansible-plan-cp-common.sh"
 
 node="$1"

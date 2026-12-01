@@ -43,7 +43,11 @@ PROBES="$STATE/probes.tsv"
 : >"$EVENTS"
 : >"$PROBES"
 
-now_ms() { local t; t=$(date +%s%N); echo $((t / 1000000)); }
+now_ms() {
+  local t
+  t=$(date +%s%N)
+  echo $((t / 1000000))
+}
 T0=$(now_ms)
 event() { # event NAME [FIELDS...]  (列: 経過ms, name, fields...)
   local IFS=$'\t'
@@ -78,9 +82,10 @@ kill_group() { # kill_group SIGNAL PGID
   kill "-$1" -- "-$2" 2>/dev/null || true
 }
 
+# shellcheck disable=SC2329 # trap から呼ぶ
 cleanup() {
   for n in "${NODES[@]}"; do
-    if [ -n "${WORK_PID[$n]:-}" ] && [ "${ST[$n]}" != done ]; then
+    if [ -n "${WORK_PID[$n]:-}" ] && [ "${ST[$n]}" != "done" ]; then
       kill_group CONT "${WORK_PID[$n]}"
       kill_group TERM "${WORK_PID[$n]}"
     fi
@@ -115,7 +120,7 @@ release_lock() {
 
 finish() { # finish NODE STATUS
   local node="$1" status="$2"
-  ST[$node]=done
+  ST[$node]="done"
   RESULT[$node]="$status"
   release_lock "$node"
   write_status "$node" "$status"
@@ -135,6 +140,7 @@ start_lock() {
 start_work() {
   local node="$1"
   rm -f "$STATE/$node.rc"
+  # shellcheck disable=SC2016 # 子の bash で展開する
   setsid bash -c '"$1" "$2"; echo $? >"$3"' _ "$NODE_CMD" "$node" "$STATE/$node.rc" \
     >"$STATE/$node.log" 2>&1 </dev/null &
   WORK_PID[$node]=$!
@@ -267,7 +273,7 @@ LAST_CONFLICT_MS=$(now_ms)
 IDLE_SINCE_MS=""
 while :; do
   remaining=0
-  for n in "${NODES[@]}"; do [ "${ST[$n]}" != done ] && remaining=$((remaining + 1)); done
+  for n in "${NODES[@]}"; do [ "${ST[$n]}" != "done" ] && remaining=$((remaining + 1)); done
   [ "$remaining" -eq 0 ] && break
 
   now=$(now_ms)
@@ -342,7 +348,10 @@ while :; do
     done
     if [ -z "$next" ]; then
       for n in "${NODES[@]}"; do
-        if [ "${ST[$n]}" = pending ]; then next="$n"; break; fi
+        if [ "${ST[$n]}" = pending ]; then
+          next="$n"
+          break
+        fi
       done
     fi
     if [ -n "$next" ]; then

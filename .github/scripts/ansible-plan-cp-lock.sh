@@ -7,7 +7,7 @@
 # runner が無通知で消えても lock は残り続けない (BOXP-845 evidence §5 T4a)。
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=ansible-plan-cp-common.sh
+# shellcheck source=ansible-plan-cp-common.sh disable=SC1091
 source "$SCRIPT_DIR/ansible-plan-cp-common.sh"
 
 node="$1"

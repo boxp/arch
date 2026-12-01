@@ -13,8 +13,14 @@ trap 'pkill -P $$ 2>/dev/null; rm -rf "$ROOT"' EXIT
 
 PASS=0
 FAIL=0
-ok() { echo "ok   $*"; PASS=$((PASS + 1)); }
-ng() { echo "FAIL $*"; FAIL=$((FAIL + 1)); }
+ok() {
+  echo "ok   $*"
+  PASS=$((PASS + 1))
+}
+ng() {
+  echo "FAIL $*"
+  FAIL=$((FAIL + 1))
+}
 check() { # check NAME EXPECTED ACTUAL
   if [ "$2" = "$3" ]; then ok "$1"; else ng "$1 (expected '$2', got '$3')"; fi
 }
@@ -104,7 +110,8 @@ sampler() {
 }
 
 run_supervisor() { # run_supervisor MAX_PARALLEL [extra env...]
-  local max="$1"; shift
+  local max="$1"
+  shift
   sampler "$SCEN/samples" &
   local spid=$!
   env CP_PLAN_NODES="shanghai-1 shanghai-2 shanghai-3" \
@@ -133,7 +140,10 @@ max_running_after_degrade() {
   local t t0
   t0=$(event_field clock)
   t=$(awk -F'\t' '$2=="degrade"{print $1; exit}' "$SCEN/state/events.tsv")
-  [ -n "$t" ] || { echo "no-degrade"; return; }
+  [ -n "$t" ] || {
+    echo "no-degrade"
+    return
+  }
   awk -v t="$((t0 + t))" 'BEGIN{m=0} $1>t+300 && $2>m{m=$2} END{print m}' "$SCEN/samples"
 }
 event_field() { awk -F'\t' -v e="$1" '$2==e{print $3; exit}' "$SCEN/state/events.tsv"; }
@@ -184,8 +194,15 @@ check "unhealthy-at-start: all success" "success,success,success" "$(all_status)
 
 # 6. 並列中に shanghai-3 の etcd /health が false -> degrade、以後動くのは1台以下、全 CP 完了
 new_scenario degrade-etcd
-echo 30 >"$SCEN/shanghai-1.ticks"; echo 30 >"$SCEN/shanghai-2.ticks"; echo 30 >"$SCEN/shanghai-3.ticks"
-( sleep 1.0; echo "etcd=false readyz=200 leader=0" >"$SCEN/shanghai-3.probe"; sleep 1.5; rm -f "$SCEN/shanghai-3.probe" ) &
+echo 30 >"$SCEN/shanghai-1.ticks"
+echo 30 >"$SCEN/shanghai-2.ticks"
+echo 30 >"$SCEN/shanghai-3.ticks"
+(
+  sleep 1.0
+  echo "etcd=false readyz=200 leader=0" >"$SCEN/shanghai-3.probe"
+  sleep 1.5
+  rm -f "$SCEN/shanghai-3.probe"
+) &
 run_supervisor 3
 check "degrade-etcd: started parallel" "parallel" "$(event_field mode)"
 check "degrade-etcd: degrade reason" "etcd-unhealthy:shanghai-3" "$(event_field degrade)"
@@ -198,8 +215,15 @@ check "degrade-etcd: resume waited for health" "yes" \
 
 # 7. probe 欠測 (2回続けて取れない) -> degrade
 new_scenario degrade-missing
-echo 25 >"$SCEN/shanghai-1.ticks"; echo 25 >"$SCEN/shanghai-2.ticks"; echo 25 >"$SCEN/shanghai-3.ticks"
-( sleep 1.0; touch "$SCEN/shanghai-2.probe-fail"; sleep 1.5; rm -f "$SCEN/shanghai-2.probe-fail" ) &
+echo 25 >"$SCEN/shanghai-1.ticks"
+echo 25 >"$SCEN/shanghai-2.ticks"
+echo 25 >"$SCEN/shanghai-3.ticks"
+(
+  sleep 1.0
+  touch "$SCEN/shanghai-2.probe-fail"
+  sleep 1.5
+  rm -f "$SCEN/shanghai-2.probe-fail"
+) &
 run_supervisor 3
 check "degrade-missing: reason" "probe-missing:shanghai-2" "$(event_field degrade)"
 check "degrade-missing: <=1 running after degrade" "1" "$(max_running_after_degrade)"
@@ -207,16 +231,26 @@ check "degrade-missing: all success" "success,success,success" "$(all_status)"
 
 # 8. leader change -> degrade
 new_scenario degrade-leader
-echo 25 >"$SCEN/shanghai-1.ticks"; echo 25 >"$SCEN/shanghai-2.ticks"; echo 25 >"$SCEN/shanghai-3.ticks"
-( sleep 1.0; echo 1 >"$SCEN/shanghai-1.leader" ) &
+echo 25 >"$SCEN/shanghai-1.ticks"
+echo 25 >"$SCEN/shanghai-2.ticks"
+echo 25 >"$SCEN/shanghai-3.ticks"
+(
+  sleep 1.0
+  echo 1 >"$SCEN/shanghai-1.leader"
+) &
 run_supervisor 3
 check "degrade-leader: reason" "leader-change:shanghai-1" "$(event_field degrade)"
 check "degrade-leader: <=1 running after degrade" "1" "$(max_running_after_degrade)"
 
 # 9. 途中で Apply の run が現れる -> degrade
 new_scenario degrade-conflict
-echo 25 >"$SCEN/shanghai-1.ticks"; echo 25 >"$SCEN/shanghai-2.ticks"; echo 25 >"$SCEN/shanghai-3.ticks"
-( sleep 1.0; echo "apply-running:9" >"$SCEN/conflict" ) &
+echo 25 >"$SCEN/shanghai-1.ticks"
+echo 25 >"$SCEN/shanghai-2.ticks"
+echo 25 >"$SCEN/shanghai-3.ticks"
+(
+  sleep 1.0
+  echo "apply-running:9" >"$SCEN/conflict"
+) &
 run_supervisor 3
 check "degrade-conflict: reason" "conflict:apply-running:9" "$(event_field degrade)"
 check "degrade-conflict: <=1 running after degrade" "1" "$(max_running_after_degrade)"
@@ -224,8 +258,13 @@ check "degrade-conflict: all success" "success,success,success" "$(all_status)"
 
 # 10. GitHub API が2回続けて読めない -> degrade (欠測)
 new_scenario degrade-api
-echo 25 >"$SCEN/shanghai-1.ticks"; echo 25 >"$SCEN/shanghai-2.ticks"; echo 25 >"$SCEN/shanghai-3.ticks"
-( sleep 1.0; touch "$SCEN/conflict-fail" ) &
+echo 25 >"$SCEN/shanghai-1.ticks"
+echo 25 >"$SCEN/shanghai-2.ticks"
+echo 25 >"$SCEN/shanghai-3.ticks"
+(
+  sleep 1.0
+  touch "$SCEN/conflict-fail"
+) &
 run_supervisor 3
 check "degrade-api: reason" "conflict-check-missing" "$(event_field degrade)"
 check "degrade-api: <=1 running after degrade" "1" "$(max_running_after_degrade)"
@@ -256,7 +295,7 @@ check "node-timeout: no fake plan left" "0" "$left"
 
 # 14. lock 待ち上限 -> skip cp-plan-lock (他の run が shanghai-3 の lock を握っている)
 new_scenario lock-timeout
-( flock "$LOCKDIR/shanghai-3.lock" sleep 6 ) &
+(flock "$LOCKDIR/shanghai-3.lock" sleep 6) &
 sleep 0.2
 run_supervisor 3 CP_PLAN_LOCK_WAIT_SECONDS=1
 check "lock-timeout: shanghai-3 skip record" "cp-plan-lock" \
@@ -302,23 +341,41 @@ cross_sampler() {
 }
 cross_sampler &
 CSP=$!
-( SCEN="$SCEN_A"; LOCKDIR="$ROOT/shared-locks"; export SCEN LOCKDIR; run_supervisor 3 ) &
+(
+  SCEN="$SCEN_A"
+  LOCKDIR="$ROOT/shared-locks"
+  export SCEN LOCKDIR
+  run_supervisor 3
+) &
 PA=$!
-( SCEN="$SCEN_B"; LOCKDIR="$ROOT/shared-locks"; export SCEN LOCKDIR; run_supervisor 3 ) &
+(
+  SCEN="$SCEN_B"
+  LOCKDIR="$ROOT/shared-locks"
+  export SCEN LOCKDIR
+  run_supervisor 3
+) &
 PB=$!
 wait "$PA" "$PB"
-kill "$CSP" 2>/dev/null; wait "$CSP" 2>/dev/null
+kill "$CSP" 2>/dev/null
+wait "$CSP" 2>/dev/null
 check "cross-run: same CP never twice at once" "1" \
   "$(awk '{delete c; for(i=1;i<=NF;i++){c[$i]++; if(c[$i]>m)m=c[$i]}} END{print m+0}' "$ROOT/cross-run/samples")"
 check "cross-run: total concurrent plans <= 3" "yes" \
   "$(awk 'NF>m{m=NF} END{print (m<=3)?"yes":"no"}' "$ROOT/cross-run/samples")"
-SCEN="$SCEN_A"; check "cross-run: run A all success" "success,success,success" "$(all_status)"
-SCEN="$SCEN_B"; check "cross-run: run B all success" "success,success,success" "$(all_status)"
+SCEN="$SCEN_A"
+check "cross-run: run A all success" "success,success,success" "$(all_status)"
+SCEN="$SCEN_B"
+check "cross-run: run B all success" "success,success,success" "$(all_status)"
 
 # 16. degrade 後に不健全のまま -> 健全待ち上限で次へ進む (警告を残す)、全 CP 完了
 new_scenario resume-unhealthy
-echo 25 >"$SCEN/shanghai-1.ticks"; echo 25 >"$SCEN/shanghai-2.ticks"; echo 25 >"$SCEN/shanghai-3.ticks"
-( sleep 1.0; echo "etcd=true readyz=500 leader=0" >"$SCEN/shanghai-2.probe" ) &
+echo 25 >"$SCEN/shanghai-1.ticks"
+echo 25 >"$SCEN/shanghai-2.ticks"
+echo 25 >"$SCEN/shanghai-3.ticks"
+(
+  sleep 1.0
+  echo "etcd=true readyz=500 leader=0" >"$SCEN/shanghai-2.probe"
+) &
 run_supervisor 3 CP_PLAN_RESUME_HEALTH_WAIT_SECONDS=1
 check "resume-unhealthy: degrade reason" "readyz-unhealthy:shanghai-2" "$(event_field degrade)"
 check "resume-unhealthy: resumed after health wait" "health-wait-exceeded" \
@@ -328,7 +385,8 @@ check "resume-unhealthy: all success" "success,success,success" "$(all_status)"
 
 # 17. status.json の expected_playbooks に node 固有 playbook を含める
 new_scenario expected-playbooks
-mkdir -p "$SCEN/playbooks"; touch "$SCEN/playbooks/node-shanghai-2.yml"
+mkdir -p "$SCEN/playbooks"
+touch "$SCEN/playbooks/node-shanghai-2.yml"
 run_supervisor 3
 check "expected-playbooks: shanghai-2 includes node playbook" '["control-plane","node-shanghai-2"]' \
   "$(jq -c .expected_playbooks "$SCEN/out/shanghai-2-status.json")"
