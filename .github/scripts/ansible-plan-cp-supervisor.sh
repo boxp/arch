@@ -4,8 +4,11 @@
 #   - 同時に Plan する CP の数は CP_PLAN_MAX_PARALLEL (1..3、不正値は 1)。
 #   - 各 CP の Plan 前に CP 上の lock を取る (run・PR をまたいで同じ CP に1本)。
 #   - 開始時に全 CP 健全・競合 run なしの時だけ並列。そうでなければ直列。
-#   - 並列中に etcd/readyz 異常・probe 欠測・leader change・競合 run・API 欠測を見たら degrade:
+#   - 並列中に etcd/readyz 異常・probe 欠測・leader change・API 欠測を見たら degrade:
 #     新規開始を止め、実行中は開始の早い1台だけ残して SIGSTOP、1台終わるたびに健全確認して1台ずつ再開。
+#   - 競合 run (Apply/Upgrade/旧形式 Plan) が見えている間は hold: 並列・直列を問わず実行中をすべて SIGSTOP し、
+#     新しい開始・再開をしない。競合の確認は30秒ごとと、各 CP の開始・再開の直前に毎回。
+#   - 止めた・強制終了した CP は、CP 上のモジュール実行が無いこと (quiet) を確かめるまで次を始めない (待ち上限なし)。
 #   - 各 CP に status.json を必ず残す (success|failure|cancelled)。lock 待ち超えは skip cp-plan-lock。
 #
 # 差し替え可能なコマンド (テストは偽物を使う):
@@ -82,6 +85,7 @@ for n in "${NODES[@]}"; do
   BAD_PROBE[$n]=0
   LEADER[$n]=""
   HEALTHY[$n]=0
+  QUIET[$n]=1
 done
 STOP_COUNTER=0
 
@@ -205,13 +209,16 @@ all_healthy() {
 }
 
 CONFLICT_FAILS=0
-check_conflicts() { # sets CONFLICT_ISSUE
+HOLD=0
+check_conflicts() { # sets CONFLICT_ISSUE (conflict:... | conflict-check-missing | "") and CONFLICT_REAL
   local out
   CONFLICT_ISSUE=""
+  CONFLICT_REAL=""
+  LAST_CONFLICT_MS=$(now_ms)
   if out=$("$CONFLICT_CMD" 2>"$STATE/conflict.err"); then
     CONFLICT_FAILS=0
     out=$(grep -m1 . <<<"$out")
-    [ -n "$out" ] && CONFLICT_ISSUE="conflict:$out"
+    [ -n "$out" ] && CONFLICT_ISSUE="conflict:$out" && CONFLICT_REAL="$CONFLICT_ISSUE"
   else
     CONFLICT_FAILS=$((CONFLICT_FAILS + 1))
     [ "$CONFLICT_FAILS" -ge 2 ] && CONFLICT_ISSUE="conflict-check-missing"
@@ -225,8 +232,9 @@ if [ "$MAX_PARALLEL" -gt 1 ]; then
   check_conflicts
   if [ "$CONFLICT_FAILS" -gt 0 ]; then
     REASON="conflict-check-missing"
-  elif [ -n "$CONFLICT_ISSUE" ]; then
-    REASON="$CONFLICT_ISSUE"
+  elif [ -n "$CONFLICT_REAL" ]; then
+    REASON="$CONFLICT_REAL"
+    HOLD=1
   else
     for ((attempt = 1; attempt <= ADMISSION_ATTEMPTS; attempt++)); do
       probe_all
@@ -260,14 +268,15 @@ fi
 LIMIT=1
 [ "$MODE" = parallel ] && LIMIT="$MAX_PARALLEL"
 event mode "$MODE" "$REASON"
+[ "$HOLD" = 1 ] && event hold "$REASON"
 
-degrade() {
-  local reason="$1" n keep="" keep_ms=""
+degrade() { # degrade REASON [KEEP_ONE=1]  (KEEP_ONE=0 は hold: 1台も残さない)
+  local reason="$1" keep_one="${2:-1}" n keep="" keep_ms=""
   MODE=degraded
   LIMIT=1
-  event degrade "$reason"
+  if [ "$keep_one" = 1 ]; then event degrade "$reason"; fi
   for n in "${NODES[@]}"; do
-    if [ "${ST[$n]}" = running ]; then
+    if [ "$keep_one" = 1 ] && [ "${ST[$n]}" = running ]; then
       if [ -z "$keep" ] || [ "${START_MS[$n]}" -lt "$keep_ms" ]; then
         keep="$n"
         keep_ms="${START_MS[$n]}"
@@ -294,6 +303,44 @@ degrade() {
         ;;
     esac
   done
+}
+
+enter_hold() {
+  local reason="$1" n busy=0
+  HOLD=1
+  event hold "$reason"
+  echo "::warning::conflicting run detected ($reason); control plane plans are paused until it finishes" >&2
+  for n in "${NODES[@]}"; do
+    case "${ST[$n]}" in running | stopped | locking) busy=1 ;; esac
+  done
+  # 何も走っていなければ mode はそのまま (直列の開始待ち)。走っていれば全台止めて以後1台ずつ。
+  if [ "$busy" = 1 ] || [ "$MODE" = parallel ]; then degrade "$reason" 0; fi
+}
+
+# 止めた・強制終了した CP がすべて CP 上で静止しているか (待ち上限なし)
+all_quiet() {
+  local n
+  for n in "${NODES[@]}"; do [ "${QUIET[$n]}" = 1 ] || return 1; done
+  return 0
+}
+
+# 開始・再開の直前の確認: hold 中でなく、その場で確かめた競合 run も無いこと
+start_allowed() {
+  [ "$HOLD" = 0 ] || return 1
+  check_conflicts
+  if [ -n "$CONFLICT_REAL" ]; then
+    enter_hold "$CONFLICT_REAL"
+    return 1
+  fi
+  return 0
+}
+
+force_stop() { # force_stop NODE  (CONT→TERM→KILL。CP 上のモジュールは残りうるので quiet を確かめ直す)
+  kill_group CONT "${WORK_PID[$1]}"
+  kill_group TERM "${WORK_PID[$1]}"
+  sleep 0.2
+  kill_group KILL "${WORK_PID[$1]}"
+  QUIET[$1]=0
 }
 
 # ---- main loop ---------------------------------------------------------------
@@ -330,19 +377,13 @@ while :; do
           rc=$(cat "$STATE/$n.rc")
           if [ "$rc" = 0 ]; then finish "$n" success; else finish "$n" failure; fi
         elif [ $((now - START_MS[$n])) -ge "$NODE_TIMEOUT_MS" ]; then
-          kill_group TERM "${WORK_PID[$n]}"
-          kill_group CONT "${WORK_PID[$n]}"
-          sleep 0.2
-          kill_group KILL "${WORK_PID[$n]}"
+          force_stop "$n"
           finish "$n" cancelled
         elif ! kill -0 "${LOCK_PID[$n]:-0}" 2>/dev/null; then
           # lock を失った (SSH 断・heartbeat 切れ)。別 run が同じ CP の lock を取れるので止めて failure。
           event lock-lost "$n"
           LOCK_PID[$n]=""
-          kill_group CONT "${WORK_PID[$n]}"
-          kill_group TERM "${WORK_PID[$n]}"
-          sleep 0.2
-          kill_group KILL "${WORK_PID[$n]}"
+          force_stop "$n"
           finish "$n" failure
         fi
         ;;
@@ -368,23 +409,29 @@ while :; do
 
   # 2. 見張り
   probe_all
-  # 止めた CP の静止確認: runner 側を止めても CP 上の実行中モジュールは終わるまで続く
+  # 止めた・強制終了した CP の静止確認: runner 側を止めても CP 上の実行中モジュールは終わるまで続く
   for n in "${NODES[@]}"; do
-    if [ "${ST[$n]}" = stopped ] && [ "${QUIET[$n]}" = 0 ]; then
+    if [ "${QUIET[$n]}" = 0 ]; then
       if timeout "$PROBE_TIMEOUT_S" "$IDLE_CMD" "$n" >/dev/null 2>&1 </dev/null; then
         QUIET[$n]=1
         event quiet "$n"
       fi
     fi
   done
-  if [ "$MODE" = parallel ]; then
-    issue="$PROBE_ISSUE"
-    if [ -z "$issue" ] && [ $((now - LAST_CONFLICT_MS)) -ge "$CONFLICT_INTERVAL_MS" ]; then
-      LAST_CONFLICT_MS=$now
-      check_conflicts
-      issue="$CONFLICT_ISSUE"
+  # 競合 run の確認はどの mode でも30秒ごと。競合があれば hold、消えたら unhold。
+  if [ $((now - LAST_CONFLICT_MS)) -ge "$CONFLICT_INTERVAL_MS" ]; then
+    check_conflicts
+    if [ -n "$CONFLICT_REAL" ]; then
+      [ "$HOLD" = 0 ] && enter_hold "$CONFLICT_REAL"
+    elif [ "$HOLD" = 1 ] && [ "$CONFLICT_FAILS" = 0 ]; then
+      HOLD=0
+      event unhold
+    elif [ "$MODE" = parallel ] && [ -n "$CONFLICT_ISSUE" ]; then
+      degrade "$CONFLICT_ISSUE"
     fi
-    [ -n "$issue" ] && degrade "$issue"
+  fi
+  if [ "$MODE" = parallel ] && [ -n "$PROBE_ISSUE" ]; then
+    degrade "$PROBE_ISSUE"
   fi
 
   # 3. 開始・再開
@@ -392,7 +439,15 @@ while :; do
   for n in "${NODES[@]}"; do
     case "${ST[$n]}" in running | locking) active=$((active + 1)) ;; esac
   done
-  if [ "$MODE" = parallel ] || [ "$MODE" = serial ]; then
+  if [ "$HOLD" = 1 ]; then
+    : # 競合 run が消えるまで始めない・再開しない
+  elif [ "$MODE" = parallel ] || [ "$MODE" = serial ]; then
+    want=0
+    for n in "${NODES[@]}"; do [ "${ST[$n]}" = pending ] && want=1; done
+    if [ "$want" = 1 ] && [ "$active" -lt "$LIMIT" ]; then
+      # 強制終了した CP の静止と、その場での競合確認が済むまで始めない
+      if ! all_quiet || ! start_allowed; then active=$LIMIT; fi
+    fi
     for n in "${NODES[@]}"; do
       [ "$active" -ge "$LIMIT" ] && break
       if [ "${ST[$n]}" = pending ]; then
@@ -420,26 +475,24 @@ while :; do
     if [ -n "$next" ]; then
       [ -z "$IDLE_SINCE_MS" ] && IDLE_SINCE_MS=$now
       why=""
-      all_quiet=1
-      for n in "${NODES[@]}"; do
-        [ "${ST[$n]}" = stopped ] && [ "${QUIET[$n]}" != 1 ] && all_quiet=0
-      done
-      if all_healthy && [ "$all_quiet" = 1 ]; then
-        why=healthy
-      elif [ $((now - IDLE_SINCE_MS)) -ge "$RESUME_WAIT_MS" ]; then
+      # 静止 (quiet) は待ち上限なしの必須条件。健全だけは待ち上限を超えたら従来の直列と同じく進む。
+      if all_quiet; then
         if all_healthy; then
-          why=quiet-wait-exceeded
-          echo "::warning::stopped control plane still had a running ansible module after ${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}s; continuing serially" >&2
-        else
+          why=healthy
+        elif [ $((now - IDLE_SINCE_MS)) -ge "$RESUME_WAIT_MS" ]; then
           why=health-wait-exceeded
-          echo "::warning::control plane health did not recover within ${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}s; continuing serially like the previous behaviour" >&2
         fi
+      fi
+      if [ -n "$why" ] && ! start_allowed; then why=""; fi
+      if [ "$why" = health-wait-exceeded ]; then
+        echo "::warning::control plane health did not recover within ${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}s; continuing serially like the previous behaviour" >&2
       fi
       if [ -n "$why" ]; then
         IDLE_SINCE_MS=""
         if [ "${ST[$next]}" = stopped ]; then
           kill_group CONT "${WORK_PID[$next]}"
           ST[$next]=running
+          QUIET[$next]=1
           event resume "$next" "$why"
         else
           event resume "$next" "$why"

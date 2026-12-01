@@ -177,6 +177,15 @@ admission_rounds() {
   m=$(awk -F'\t' '$2=="mode"{print $1; exit}' "$SCEN/state/events.tsv")
   awk -F'\t' -v n="$1" -v m="$m" '$2==n && $1<=m' "$SCEN/state/probes.tsv" | wc -l | tr -d ' '
 }
+first_ms() { awk -F'\t' -v e="$1" '$2==e{print $1; exit}' "$SCEN/state/events.tsv"; }
+ev_ms() { awk -F'\t' -v e="$1" -v n="$2" '$2==e && $3==n{print $1; exit}' "$SCEN/state/events.tsv"; }
+rel_ms() { echo $(($1 / 1000000 - $(event_field clock))); } # epoch ns -> supervisor 経過 ms
+# 経過 ms の区間 [FROM+300, TO) で動いていた偽 Plan の最大数 (FROM 直後は停止の反映待ち)
+max_running_between() {
+  local t0
+  t0=$(event_field clock)
+  awk -v a="$((t0 + $1 + 300))" -v b="$((t0 + $2))" 'BEGIN{m=0} $1>a && $1<b && $2>m{m=$2} END{print m}' "$SCEN/samples"
+}
 all_status() { echo "$(status_of shanghai-1),$(status_of shanghai-2),$(status_of shanghai-3)"; }
 
 # ---- cases (spec §5.3 / §5.1) --------------------------------------------------
@@ -204,14 +213,49 @@ check "max2: mode parallel" "parallel" "$(event_field mode)"
 check "max2: at most two plans" "2" "$(max_running)"
 check "max2: all success" "success,success,success" "$(all_status)"
 
-# 4. 開始時に Apply の run がある -> 直列で開始
+# 4. 開始時に Apply の run がある -> 直列。Apply が消えるまで1台も始めない (hold)
 new_scenario apply-at-start
 echo "apply-running:123" >"$SCEN/conflict"
+(
+  sleep 1.5
+  date +%s%N >"$SCEN/conflict-cleared"
+  rm -f "$SCEN/conflict"
+) &
 run_supervisor 3
+wait
 check "apply-at-start: mode serial" "serial" "$(event_field mode)"
 check "apply-at-start: reason recorded" "conflict:apply-running:123" "$(awk -F'\t' '$2=="mode"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "apply-at-start: no lock/plan before conflict cleared" "yes" \
+  "$([ "$(first_ms lock-wait)" -ge "$(rel_ms "$(cat "$SCEN/conflict-cleared")")" ] && echo yes || echo no)"
 check "apply-at-start: one at a time" "1" "$(max_running)"
 check "apply-at-start: all success" "success,success,success" "$(all_status)"
+
+# 4b. 開始時に旧形式 Plan が消えないまま締め切り -> 1台も始めず全 CP cancelled
+new_scenario legacy-never-clears
+echo "legacy-plan-running:77" >"$SCEN/conflict"
+run_supervisor 1 CP_PLAN_DEADLINE_SECONDS=2
+check "legacy-never-clears: no lock taken" "" "$(event_field lock-wait)"
+check "legacy-never-clears: statuses" "cancelled,cancelled,cancelled" "$(all_status)"
+check "legacy-never-clears: supervisor exit 1" "1" "$SUP_RC"
+
+# 4c. 上限1で Plan 中に Apply が現れる -> 実行中も止めて (hold)、消えてから再開
+new_scenario serial-conflict-midrun
+echo 20 >"$SCEN/shanghai-1.ticks"
+(
+  sleep 0.8
+  echo "apply-running:5" >"$SCEN/conflict"
+  sleep 2.0
+  date +%s%N >"$SCEN/conflict-cleared"
+  rm -f "$SCEN/conflict"
+) &
+run_supervisor 1
+wait
+check "serial-conflict: hold reason" "conflict:apply-running:5" "$(event_field hold)"
+check "serial-conflict: nothing runs during hold" "0" "$(max_running_between "$(first_ms hold)" "$(rel_ms "$(cat "$SCEN/conflict-cleared")")")"
+check "serial-conflict: resumed after unhold" "yes" \
+  "$([ "$(first_ms resume)" -ge "$(first_ms unhold)" ] && echo yes || echo no)"
+check "serial-conflict: one at a time" "1" "$(max_running)"
+check "serial-conflict: all success" "success,success,success" "$(all_status)"
 
 # 5. 開始時に shanghai-2 の etcd が不健全 -> 直列で開始
 new_scenario unhealthy-at-start
@@ -271,7 +315,7 @@ run_supervisor 3
 check "degrade-leader: reason" "leader-change:shanghai-1" "$(event_field degrade)"
 check "degrade-leader: <=1 running after degrade" "1" "$(max_running_after_degrade)"
 
-# 9. 途中で Apply の run が現れる -> degrade
+# 9. 並列中に Apply の run が現れる -> hold: 全台止め、消えてから1台ずつ
 new_scenario degrade-conflict
 echo 25 >"$SCEN/shanghai-1.ticks"
 echo 25 >"$SCEN/shanghai-2.ticks"
@@ -279,10 +323,15 @@ echo 25 >"$SCEN/shanghai-3.ticks"
 (
   sleep 1.0
   echo "apply-running:9" >"$SCEN/conflict"
+  sleep 2.0
+  date +%s%N >"$SCEN/conflict-cleared"
+  rm -f "$SCEN/conflict"
 ) &
 run_supervisor 3
-check "degrade-conflict: reason" "conflict:apply-running:9" "$(event_field degrade)"
-check "degrade-conflict: <=1 running after degrade" "1" "$(max_running_after_degrade)"
+wait
+check "degrade-conflict: hold reason" "conflict:apply-running:9" "$(event_field hold)"
+check "degrade-conflict: nothing runs during hold" "0" "$(max_running_between "$(first_ms hold)" "$(rel_ms "$(cat "$SCEN/conflict-cleared")")")"
+check "degrade-conflict: <=1 running after unhold" "1" "$(max_running_between "$(first_ms unhold)" 999999999)"
 check "degrade-conflict: all success" "success,success,success" "$(all_status)"
 
 # 10. GitHub API が2回続けて読めない -> degrade (欠測)
@@ -485,7 +534,6 @@ touch "$SCEN/shanghai-2.busy"
 ) &
 run_supervisor 3
 wait
-ev_ms() { awk -F'\t' -v e="$1" -v n="$2" '$2==e && $3==n{print $1; exit}' "$SCEN/state/events.tsv"; }
 cleared_rel=$(($(cat "$SCEN/busy-cleared") / 1000000 - $(event_field clock)))
 check "degrade-quiet: degraded" "etcd-unhealthy:shanghai-3" "$(event_field degrade)"
 check "degrade-quiet: shanghai-2 quiet after busy cleared" "yes" "$([ "$(ev_ms quiet shanghai-2)" -ge "$cleared_rel" ] && echo yes || echo no)"
@@ -494,7 +542,7 @@ check "degrade-quiet: shanghai-3 (stopped, idle) also quiet before resume" "yes"
 check "degrade-quiet: <=1 running after degrade" "1" "$(max_running_after_degrade)"
 check "degrade-quiet: all success" "success,success,success" "$(all_status)"
 
-# 24. 止めた CP の静止がいつまでも確かめられない -> 待ち上限で警告して進む
+# 24. 止めた CP の静止がいつまでも確かめられない -> 再開しない。締め切りで cancelled
 new_scenario quiet-wait-exceeded
 echo 20 >"$SCEN/shanghai-1.ticks"
 echo 20 >"$SCEN/shanghai-2.ticks"
@@ -506,11 +554,28 @@ touch "$SCEN/shanghai-2.busy"
   sleep 1.2
   rm -f "$SCEN/shanghai-3.probe"
 ) &
-run_supervisor 3 CP_PLAN_RESUME_HEALTH_WAIT_SECONDS=2
+run_supervisor 3 CP_PLAN_RESUME_HEALTH_WAIT_SECONDS=1 CP_PLAN_DEADLINE_SECONDS=6
 wait
-check "quiet-wait-exceeded: resume reason" "quiet-wait-exceeded" \
-  "$(awk -F'\t' '$2=="resume" && $3=="shanghai-2"{print $4; exit}' "$SCEN/state/events.tsv")"
-check "quiet-wait-exceeded: all success" "success,success,success" "$(all_status)"
+check "quiet-never: no resume" "" "$(event_field resume)"
+check "quiet-never: statuses" "success,cancelled,cancelled" "$(all_status)"
+check "quiet-never: supervisor exit 1" "1" "$SUP_RC"
+
+# 24b. 上限1で lock を失って止めた CP の静止を確かめるまで次の CP を始めない
+new_scenario lock-lost-quiet
+echo 40 >"$SCEN/shanghai-1.ticks"
+echo 0.5 >"$SCEN/shanghai-1.lock-drop-after"
+touch "$SCEN/shanghai-1.busy"
+(
+  sleep 2.5
+  date +%s%N >"$SCEN/busy-cleared"
+  rm -f "$SCEN/shanghai-1.busy"
+) &
+run_supervisor 1
+wait
+check "lock-lost-quiet: shanghai-1 failure" "failure" "$(status_of shanghai-1)"
+check "lock-lost-quiet: shanghai-2 lock after shanghai-1 quiet" "yes" \
+  "$([ "$(ev_ms lock-wait shanghai-2)" -ge "$(rel_ms "$(cat "$SCEN/busy-cleared")")" ] && echo yes || echo no)"
+check "lock-lost-quiet: others success" "success,success" "$(status_of shanghai-2),$(status_of shanghai-3)"
 
 # 25. 全体の締め切りを過ぎた -> 未完了の CP は止めて cancelled、全 CP の status が残る (spec §5.1/§5.3)
 new_scenario deadline
@@ -523,6 +588,39 @@ check "deadline: finished within a few seconds" "yes" "$([ "$(awk -F'\t' '$2=="e
 left=0
 for f in "$SCEN"/run/*.pid; do [ -e "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && left=$((left + 1)); done
 check "deadline: no fake plan left" "0" "$left"
+
+# 26. 本物の lock スクリプト: lock を取っても CP 上にモジュール実行が残る間は ACQUIRED を返さない (spec §5.1)
+# ssh と pgrep は偽物 (ssh は最後の引数をローカルの bash で実行、pgrep は $SCEN/pgrep-busy があれば「動いている」)
+new_scenario lock-script-idle
+mkdir -p "$SCEN/bin"
+cat >"$SCEN/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+exec bash -c "${!#}"
+EOF
+cat >"$SCEN/bin/pgrep" <<'EOF'
+#!/usr/bin/env bash
+[ -f "$SCEN/pgrep-busy" ]
+EOF
+chmod +x "$SCEN/bin/ssh" "$SCEN/bin/pgrep"
+lock_script() { # lock_script WAIT -> 背景で起動、pid を LSP に
+  PATH="$SCEN/bin:$PATH" CP_PLAN_REMOTE_LOCK="$SCEN/remote.lock" CP_PLAN_LOCK_IDLE_POLL_SECONDS=0.2 \
+    setsid "$SCRIPT_DIR/ansible-plan-cp-lock.sh" shanghai-1 "$1" >"$SCEN/lock.out" 2>"$SCEN/lock.err" </dev/null &
+  LSP=$!
+}
+touch "$SCEN/pgrep-busy"
+lock_script 10
+sleep 1.0
+check "lock-script: no ACQUIRED while CP busy" "no" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
+rm -f "$SCEN/pgrep-busy"
+sleep 1.0
+check "lock-script: ACQUIRED after CP quiet" "yes" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
+kill -TERM -- "-$LSP" 2>/dev/null
+touch "$SCEN/pgrep-busy"
+lock_script 1
+sleep 2.5
+check "lock-script: busy beyond wait -> no ACQUIRED" "no" "$(grep -q ACQUIRED "$SCEN/lock.out" && echo yes || echo no)"
+check "lock-script: busy beyond wait -> lock released" "free" "$(flock -n "$SCEN/remote.lock" true && echo free || echo held)"
+kill -TERM -- "-$LSP" 2>/dev/null
 
 # 18. 上限の値が不正 -> 直列にする (安全側)
 new_scenario bad-max
