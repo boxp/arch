@@ -6724,7 +6724,7 @@
 
 (defn finish-cancel!
   "Finish a `wait-cancel` written ahead on the still-valid record (:cancel):
-  move the side(s) still in Waiting (at any revision) to the requested
+  move the side(s) the record still points at (:original) to the requested
   lane, write the Notes line once, then mark the record :cancelled. Called
   under the ticket guard and the recheck lock (by `wait-cancel!` and by the
   sweep after an interruption), so the requested destination is kept."
@@ -6733,13 +6733,17 @@
         fm? (fs/exists? (ticket-path ticket))
         cards (board-cards-of ticket)
         card (when (= 1 (count cards)) (first cards))]
-    ;; A side still in Waiting (at any revision, as before the write-ahead) goes
-    ;; to the destination; the destination is never Waiting, so this is idempotent.
-    (when (and rev (= "waiting" (:status card)))
+    ;; Only a side the record still points at (Waiting, resume assignee, the
+    ;; reserved revision: :original) goes to the destination (review P1): a card
+    ;; the Owner put in Waiting at another revision is the Owner's change and is
+    ;; left as it is (the orphan check R8 looks at it). A side already at the
+    ;; destination (:cancelled) is skipped, so a resumed cancel is idempotent.
+    (when (and rev card (= :original (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card))))
       (binding [*expect-card* ["waiting" (card-rev card)]] (move-card! ticket status assignee rev)))
     (wait-fire-checkpoint! :cancel-card)
     (when fm?
-      (if-let [fm (let [fm (ticket-frontmatter ticket)] (when (and rev (= "waiting" (:status fm))) fm))]
+      (if-let [fm (let [fm (ticket-frontmatter ticket)]
+                    (when (and rev (= :original (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)))) fm))]
         (binding [*expect-card* ["waiting" (:board_rev fm)]]
           (update-frontmatter! ticket {:status status :assignee assignee :board_rev rev :wait_state "cancelled"}))
         (update-frontmatter! ticket {:wait_state "cancelled"})))
@@ -6972,8 +6976,9 @@
               (arm-wait! ticket r :reserving :reserving))))))))
 
 (defn wait-cancel!
-  "Cancel a valid wait record; a card still in Waiting goes to Blocked (boxp)
-  or, with to=ready, back to Ready with the record's assignee."
+  "Cancel a valid wait record; the card the record still points at (Waiting,
+  reserved revision) goes to Blocked (boxp) or, with to=ready, back to Ready
+  with the record's assignee. A card the Owner moved is left as it is."
   [ticket by to]
   (when (str/blank? by) (wait-error "--by is required"))
   (with-ticket-lock-guard ticket
@@ -6999,7 +7004,7 @@
                   ;; saved on the still-valid record before the card and the
                   ;; frontmatter are moved, so the sweep finishes an interrupted
                   ;; cancel with the same destination instead of the orphan check.
-                  r (assoc r :cancel {:rev (when (some #{"waiting"} [(:status card) (:status fm)]) (new-rev))
+                  r (assoc r :cancel {:rev (when (some #{:original} [card-side fm-side]) (new-rev))
                                       :status status :assignee assignee :by by :to (or to "blocked") :at (now-str)})]
               (write-rechecks! (assoc (read-rechecks) ticket r))
               (wait-fire-checkpoint! :cancel-write-ahead)
@@ -11151,6 +11156,22 @@
                (and (= "ready" (:status (card-of "BOXP-1")) (:status (ticket-frontmatter "BOXP-1")))
                     (= "claude-opus" (attr-value (:line (card-of "BOXP-1")) "assignee"))
                     (= :cancelled (:state (rec-of "BOXP-1"))) (empty? @events)))
+        ;; review P1: a card the Owner put in Waiting at another revision (before the
+        ;; cancel, or between its write-ahead and the card write) is the Owner's change
+        ;; and is not moved by wait-cancel; only the record is cancelled.
+        (doseq [[label before? hook] [["before the cancel" true nil]
+                                      ["after the write-ahead" false :cancel-write-ahead]]]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (wait-reserve! "BOXP-1" {:until (hrs 2) :assignee "claude-opus" :by "t"})
+          (let [owner! (fn [] (move-card! "BOXP-1" "waiting" "claude-opus" "owner-rev")
+                         (update-frontmatter! "BOXP-1" {:status "waiting" :assignee "claude-opus" :board_rev "owner-rev"}))]
+            (when before? (owner!))
+            (with-redefs [wait-fire-checkpoint! (fn [stage] (when (= hook stage) (owner!)))]
+              (wait-cancel! "BOXP-1" "t" "ready")))
+          (let [c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+            (check (str "wait-cancel keeps an Owner move to Waiting at another revision (" label ")")
+                   (and (= "waiting" (:status c) (:status fm)) (= "owner-rev" (card-rev c) (:board_rev fm))
+                        (= :cancelled (:state (rec-of "BOXP-1"))) (empty? @events)))))
         (check "flag: creating Waiting from run results is off by default" (not (waiting-lane-enabled?)))))
     ;; BOXP-448: isolated in-memory persistence, including duplicate and merged registrations.
     (let [db (atom {:failures {} :grants [] :pr-registrations {} :pr-exclusions []})

@@ -51,6 +51,10 @@
 (alter-var-root #'vault (constantly (fn [] (str tmp "/vault"))))
 (alter-var-root #'now (constantly (fn [] (.plusSeconds base (* 3600 @clock)))))
 (alter-var-root #'log! (constantly (fn [& _] nil)))
+;; Revisions are unique by a counter: the runner's time+16-bit random rev can collide
+;; once in ~170k steps inside one millisecond, which would read as a false mismatch.
+(def rev-counter (atom 0))
+(alter-var-root #'new-rev (constantly (fn [] (str (Long/toString (swap! rev-counter inc) 36) "-0000"))))
 (alter-var-root #'record-wait-event! (constantly (fn [& _] (swap! notices inc) nil)))
 (alter-var-root #'wait-fire-checkpoint!
                 (constantly (fn [stage] (when (= stage @crash-at) (throw (ex-info "crash" {:type ::crash}))))))

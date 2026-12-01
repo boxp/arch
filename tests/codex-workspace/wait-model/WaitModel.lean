@@ -78,7 +78,7 @@ inductive Ev
   | start
   /-- 動いている run が Blocked で終わる。 -/
   | runEnd
-  /-- wait-cancel（既定の行き先 Blocked・担当 boxp）。 -/
+  /-- wait-cancel（既定の行き先 Blocked・担当 boxp）。動かすのは記録が指しているカードだけ。 -/
   | cancel
   deriving Repr
 
@@ -193,7 +193,9 @@ def step (s : St) : Ev → St
     | some r =>
       if valid r then
         let s1 := setRec s { r with st := .cancelled }
-        if s.lane = .waiting then
+        -- 記録が指している Waiting（担当・rev とも登録時のまま）だけを動かす。本人が別の rev で
+        -- Waiting に置いたカードは本人の変更なので取消では動かさない（記録なしの Waiting として R8 に任せる）。
+        if s.lane = .waiting ∧ s.agent ∧ s.rev = r.rev then
           let (s2, nr) := freshRev s1
           { s2 with lane := .blocked, rev := nr, agent := false }
         else s1
