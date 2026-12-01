@@ -12,6 +12,7 @@ export const defaults = {
   chestSway: true,
   idleActs: true,
   location: false,
+  noteOpen: 'obsidian',
 } as const
 export type Prefs = {
   /** BOXP-715: drama3 は本人限定の試用声（Drama-3-Japanese）。既定はコハク。 */
@@ -29,6 +30,8 @@ export type Prefs = {
   idleActs: boolean
   /** BOXP-648: 送信時に現在地をコハコへ添える（既定 OFF・本人が ON にした端末だけ）。 */
   location: boolean
+  /** BOXP-879: ノートリンクの主リンクを Obsidian / GitHub のどちらにするか（端末ごと・既定 Obsidian）。 */
+  noteOpen: 'obsidian' | 'github'
 }
 /** 読み上げ音量（0〜100 の整数 %）。範囲外・数値以外は既定に戻す。 */
 export function parseVolume(raw: unknown): number {
@@ -54,6 +57,7 @@ export function parsePrefs(raw: string | null): Prefs {
       chestSway: typeof v.chestSway === 'boolean' ? v.chestSway : defaults.chestSway,
       idleActs: typeof v.idleActs === 'boolean' ? v.idleActs : defaults.idleActs,
       location: typeof v.location === 'boolean' ? v.location : defaults.location,
+      noteOpen: v.noteOpen === 'github' ? 'github' : defaults.noteOpen,
     }
   } catch {
     return { ...defaults }

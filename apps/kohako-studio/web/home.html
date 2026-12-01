@@ -52,6 +52,9 @@
     <label class="opt"><span class="opt-text"><b>現在地をコハコに伝える</b><small>ONの間だけ、送信するたびにこの端末の位置を1回取得し、その発言の参考としてコハコに渡します（取得時刻と精度つき）。常時の追跡や移動履歴の記録はせず、会話履歴・記憶・この端末にも保存しません。初回はブラウザの許可が必要です。OFFにするとすぐ伝えなくなります。</small></span><input id="pref-location" type="checkbox" class="switch"></label>
     <p id="location-status" class="note" role="status"></p>
   </section>
+  <section class="group"><h3>ノートのリンク</h3>
+    <label class="opt"><span class="opt-text"><b>ノートを開く先</b><small>通知や会話のノート・票リンクを押したときの開き方です。もう一方もリンクの横から選べます。GitHubは非公開の boxp/obsidian-vault にある同じノートで、GitHubにログインした端末で、同期済みのノートだけ見られます（同期前・未ログインでは見られません）。この端末にだけ保存します。</small></span><select id="pref-note-open"><option value="obsidian">Obsidianで開く</option><option value="github">GitHubで見る</option></select></label>
+  </section>
   <section class="group"><h3>画面と動き</h3>
     <label class="opt"><span class="opt-text"><b>配置を固定</b><small>待機中や会話中でもレイアウトを自動で切り替えません（確認・エラー時を除く）。</small></span><input id="pref-pinned" type="checkbox" class="switch"></label>
     <label class="opt"><span class="opt-text"><b>動きを減らす</b></span><input id="pref-reduce" type="checkbox" class="switch"></label>
