@@ -170,7 +170,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       BABASHKA_VERSION: 1.12.218
     steps:
@@ -191,7 +191,7 @@ jobs:
           tar -xzf "${tmp}/bb.tar.gz" -C "${tmp}"
           sudo install -m 0755 "$(find "${tmp}" -type f -name bb | head -n 1)" /usr/local/bin/bb
       - name: Replay the generated sequences against the runner
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           set -uo pipefail
           # One replay test per model; the list is read from the base branch like `models` above.

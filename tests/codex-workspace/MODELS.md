@@ -45,7 +45,7 @@ main の必須 check は `status-check`（`.github/workflows/test.yaml`、`pull_
 | job | 中身 | 動く条件（`wc-path-filter.yaml`） | 目安 |
 |---|---|---|---|
 | `lock-model / lean` | 全モデルの定理の検査（`sorry`・足した公理があれば失敗）と、生成物がモデルから作り直したものと同じか | `lock-model`: モデルのディレクトリ、検査の workflow、`wc-path-filter.yaml`、`test.yaml` | Lean の取得を含め 5 分前後 |
-| `lock-model / replay` | 生成物を runner の実関数に流す（bb だけ） | `model-replay`: 上に加えて、再生テストと `docker/codex-workspace/task-board/**` | 1〜2 分 |
+| `lock-model / replay` | 生成物を runner の実関数に流す（bb だけ） | `model-replay`: 上に加えて、再生テストと `docker/codex-workspace/task-board/**` | 8〜13 分（lock 1〜2、gate-budget 4〜7、wait 3〜4。step 上限 20 分） |
 
 - どちらかが失敗すると `status-check` が失敗し、merge できない。対象外の PR では job は skip され、`status-check` に影響しない。
 - runner だけを変えた PR では Lean は入れず、再生だけが動く。モデルを変えた PR では両方が動く。
