@@ -56,6 +56,14 @@ cat >"$FAKES/probe.sh" <<'EOF'
 #!/usr/bin/env bash
 node="$1"
 [ -f "$SCEN/$node.probe-fail" ] && exit 1
+# $SCEN/<node>.probe-seq があれば呼ばれた回数目の行を使う (MISSING なら欠測)。行が尽きたら下へ。
+if [ -f "$SCEN/$node.probe-seq" ]; then
+  k=$(($(cat "$SCEN/$node.probe-count" 2>/dev/null || echo 0) + 1))
+  echo "$k" >"$SCEN/$node.probe-count"
+  line=$(sed -n "${k}p" "$SCEN/$node.probe-seq")
+  [ "$line" = MISSING ] && exit 1
+  [ -n "$line" ] && { echo "$line"; exit 0; }
+fi
 leader=$(cat "$SCEN/$node.leader" 2>/dev/null || echo 0)
 if [ -f "$SCEN/$node.probe" ]; then cat "$SCEN/$node.probe"; else echo "etcd=true readyz=200 leader=$leader"; fi
 EOF
@@ -148,6 +156,12 @@ max_running_after_degrade() {
 }
 event_field() { awk -F'\t' -v e="$1" '$2==e{print $3; exit}' "$SCEN/state/events.tsv"; }
 status_of() { jq -r .job_status "$SCEN/out/$1-status.json" 2>/dev/null || echo missing; }
+# 開始判断 (mode イベント) までに記録された NODE の probe 回数
+admission_rounds() {
+  local m
+  m=$(awk -F'\t' '$2=="mode"{print $1; exit}' "$SCEN/state/events.tsv")
+  awk -F'\t' -v n="$1" -v m="$m" '$2==n && $1<=m' "$SCEN/state/probes.tsv" | wc -l | tr -d ' '
+}
 all_status() { echo "$(status_of shanghai-1),$(status_of shanghai-2),$(status_of shanghai-3)"; }
 
 # ---- cases (spec §5.3 / §5.1) --------------------------------------------------
@@ -392,6 +406,37 @@ check "expected-playbooks: shanghai-2 includes node playbook" '["control-plane",
   "$(jq -c .expected_playbooks "$SCEN/out/shanghai-2-status.json")"
 check "expected-playbooks: shanghai-1 only control-plane" '["control-plane"]' \
   "$(jq -c .expected_playbooks "$SCEN/out/shanghai-1-status.json")"
+
+# 19. 開始時の初回欠測 (SSH 確立待ち) は次の回で確かめ直す -> 3回目に全台健全なら並列 (spec §5.3)
+new_scenario admission-missing-then-healthy
+H='etcd=true readyz=200 leader=0'
+printf 'MISSING\n%s\n' "$H" >"$SCEN/shanghai-1.probe-seq"
+printf 'MISSING\n%s\n' "$H" >"$SCEN/shanghai-2.probe-seq"
+printf 'MISSING\nMISSING\n%s\n' "$H" >"$SCEN/shanghai-3.probe-seq"
+run_supervisor 2
+check "admission-missing: mode parallel" "parallel" "$(event_field mode)"
+check "admission-missing: two at once" "2" "$(max_running)"
+check "admission-missing: missing recorded" "4" "$(awk -F'\t' 'NR<=9 && $3=="MISSING"' "$SCEN/state/probes.tsv" | wc -l | tr -d ' ')"
+check "admission-missing: all success" "success,success,success" "$(all_status)"
+
+# 20. 開始時に応答して不健全ならそれ以上試さず直列
+new_scenario admission-missing-then-unhealthy
+printf 'MISSING\n' >"$SCEN/shanghai-1.probe-seq"
+printf '%s\netcd=true readyz=503 leader=0\n' "$H" >"$SCEN/shanghai-2.probe-seq"
+run_supervisor 2
+check "admission-unhealthy: mode serial" "serial" "$(event_field mode)"
+check "admission-unhealthy: reason" "unhealthy-at-start:shanghai-2" "$(awk -F'\t' '$2=="mode"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "admission-unhealthy: two rounds only" "2" "$(admission_rounds shanghai-2)"
+check "admission-unhealthy: one at a time" "1" "$(max_running)"
+
+# 21. 開始時に上限回数まで欠測が残る -> 直列
+new_scenario admission-missing-always
+touch "$SCEN/shanghai-3.probe-fail"
+run_supervisor 2 CP_PLAN_ADMISSION_PROBE_ATTEMPTS=4
+check "admission-always-missing: mode serial" "serial" "$(event_field mode)"
+check "admission-always-missing: reason" "unhealthy-at-start:shanghai-3" "$(awk -F'\t' '$2=="mode"{print $4; exit}' "$SCEN/state/events.tsv")"
+check "admission-always-missing: tried 4 rounds" "4" "$(admission_rounds shanghai-3)"
+check "admission-always-missing: all success" "success,success,success" "$(all_status)"
 
 # 18. 上限の値が不正 -> 直列にする (安全側)
 new_scenario bad-max

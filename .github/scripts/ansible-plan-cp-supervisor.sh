@@ -36,6 +36,9 @@ NODE_TIMEOUT_MS=$(to_ms "${CP_PLAN_NODE_TIMEOUT_SECONDS:-2700}")
 RESUME_WAIT_MS=$(to_ms "${CP_PLAN_RESUME_HEALTH_WAIT_SECONDS:-300}")
 # 2回続けて異常なら degrade (BOXP-850 §5: 1s×3 では検出前に健全 member へ影響が出たため短くする)
 BAD_THRESHOLD="${CP_PLAN_BAD_PROBE_THRESHOLD:-2}"
+# 開始判断の probe 回数。初回 SSH 確立 (5〜30秒) で欠測になるため、欠測だけの回は確かめ直す (spec §5.1)
+ADMISSION_ATTEMPTS="${CP_PLAN_ADMISSION_PROBE_ATTEMPTS:-8}"
+[[ "$ADMISSION_ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || ADMISSION_ATTEMPTS=8
 
 mkdir -p "$OUT" "$STATE"
 EVENTS="$STATE/events.tsv"
@@ -67,7 +70,7 @@ esac
 
 # ---- per-node state -----------------------------------------------------------
 # state: pending | locking | running | stopped | done
-declare -A ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE LEADER HEALTHY
+declare -A ST LOCK_PID WORK_PID START_MS RESULT STOP_SEQ BAD_ETCD BAD_READYZ BAD_PROBE LEADER HEALTHY MISSED
 for n in "${NODES[@]}"; do
   ST[$n]=pending
   BAD_ETCD[$n]=0
@@ -165,7 +168,9 @@ probe_all() {
     local line etcd readyz leader
     line=$(head -n1 "$STATE/$n.probe" 2>/dev/null)
     echo "$(($(now_ms) - T0))"$'\t'"$n"$'\t'"${line:-MISSING}" >>"$PROBES"
+    MISSED[$n]=0
     if [ -z "$line" ]; then
+      MISSED[$n]=1
       BAD_PROBE[$n]=$((BAD_PROBE[$n] + 1))
       HEALTHY[$n]=0
       [ "${BAD_PROBE[$n]}" -ge "$BAD_THRESHOLD" ] && PROBE_ISSUE="${PROBE_ISSUE:-probe-missing:$n}"
@@ -219,15 +224,33 @@ if [ "$MAX_PARALLEL" -gt 1 ]; then
   elif [ -n "$CONFLICT_ISSUE" ]; then
     REASON="$CONFLICT_ISSUE"
   else
-    probe_all
-    if all_healthy; then
-      MODE=parallel
-      REASON="max-parallel=$MAX_PARALLEL"
-    else
-      unhealthy=""
-      for n in "${NODES[@]}"; do [ "${HEALTHY[$n]}" = 1 ] || unhealthy="${unhealthy:+$unhealthy,}$n"; done
-      REASON="unhealthy-at-start:$unhealthy"
-    fi
+    for ((attempt = 1; attempt <= ADMISSION_ATTEMPTS; attempt++)); do
+      probe_all
+      if all_healthy; then
+        MODE=parallel
+        REASON="max-parallel=$MAX_PARALLEL"
+        break
+      fi
+      # 応答して不健全な CP があればそこで直列。欠測だけなら次の回へ (最後の回は欠測の CP を理由に直列)
+      responded_bad=""
+      missing=""
+      for n in "${NODES[@]}"; do
+        [ "${HEALTHY[$n]}" = 1 ] && continue
+        if [ "${MISSED[$n]}" = 1 ]; then
+          missing="${missing:+$missing,}$n"
+        else
+          responded_bad="${responded_bad:+$responded_bad,}$n"
+        fi
+      done
+      if [ -n "$responded_bad" ]; then
+        REASON="unhealthy-at-start:$responded_bad"
+        break
+      fi
+      REASON="unhealthy-at-start:$missing"
+      [ "$attempt" -lt "$ADMISSION_ATTEMPTS" ] && sleep "$PROBE_INTERVAL_S"
+    done
+    # 開始判断の欠測は見張りの連続回数に数えない
+    for n in "${NODES[@]}"; do BAD_PROBE[$n]=0; done
   fi
 fi
 LIMIT=1
