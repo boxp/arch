@@ -5,8 +5,9 @@
 #   acquire: shanghai-1 → 2 → 3 の決まった順に lock を取る (ansible-plan-cp-lock.sh。取った後 CP 上の
 #            モジュール実行が無くなるのを待つ)。保持プロセスは背景に残り、release か job 終了まで続く。
 #            待ちの合計が CP_MUTATION_LOCK_WAIT_SECONDS を超えた・lock 取得が異常終了した -> 取った lock を外して 1。
-#            SSH 不達は CP_MUTATION_LOCK_UNREACHABLE_ATTEMPTS 回試し、だめなら警告してその CP の lock なしで次へ。
-#   check:   取った lock がすべて保持されたままなら 0。失っていれば 1 (変更 step の前に止める)。
+#            SSH 不達は CP_MUTATION_LOCK_UNREACHABLE_ATTEMPTS 回試し、だめなら取った lock を外して 1 (fail-closed。
+#            runner から届かなくても別 runner の Plan からは届いて lock を持っているかもしれないため)。
+#   check:   acquire が3台とも取り終えていて、すべて保持されたままなら 0。そうでなければ 1 (変更 step の前に止める)。
 #            変更 step の開始後は確かめない: 適用中に lock を失っても Apply は止めない (部分適用を避ける)。
 #            その間に Plan が lock を取っても、Plan 側は取得直後に Apply/Upgrade の run を確かめて外し、
 #            GitHub API が読めなければ始めない (fail-closed、spec §5.1/§5.5) ので CP 上で重ならない。
@@ -47,6 +48,7 @@ ensure_ssh_hosts() {
 
 release_all() {
   local n pid
+  rm -f "$STATE/complete"
   for n in "${NODES[@]}"; do
     [ -f "$STATE/$n.pid" ] || continue
     pid=$(cat "$STATE/$n.pid")
@@ -94,9 +96,9 @@ acquire() {
           rm -f "$STATE/$n.pid"
           if grep -q '^UNREACHABLE' "$out" 2>/dev/null; then
             if [ "$attempt" -ge "$ATTEMPTS" ]; then
-              echo "::warning::$n is unreachable over SSH after $attempt attempts; continuing without its lock (Plans cannot reach it either)"
-              touch "$STATE/$n.unreachable"
-              break 2
+              echo "::error::$n is unreachable over SSH after $attempt attempts; cannot take its control plane Plan lock, so nothing was applied (a Plan on another runner may still reach it; re-run once it is reachable)"
+              release_all
+              return 1
             fi
             sleep "$RETRY_SLEEP_S"
             continue 2
@@ -114,12 +116,17 @@ acquire() {
       done
     done
   done
+  touch "$STATE/complete"
   log "holding: $(find "$STATE" -maxdepth 1 -name '*.acquired' -printf '%f\n' | sed 's/\.acquired$//' | sort | paste -sd, -)"
   return 0
 }
 
 check_held() {
   local n lost=""
+  if [ ! -f "$STATE/complete" ]; then
+    echo "::error::control plane Plan locks were not taken (acquire did not finish); nothing was applied (re-run)"
+    return 1
+  fi
   for n in "${NODES[@]}"; do
     [ -f "$STATE/$n.acquired" ] || continue
     kill -0 "$(cat "$STATE/$n.pid" 2>/dev/null || echo 0)" 2>/dev/null || lost="${lost:+$lost,}$n"

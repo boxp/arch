@@ -110,16 +110,19 @@ check "remaining-wait: shanghai-3 got less than the total" "yes" \
 locker release
 wait
 
-# 4. shanghai-2 が SSH 不達のまま -> 3回試して警告、shanghai-2 の lock なしで 0
+# 4. shanghai-2 が SSH 不達のまま -> 3回試して、取った shanghai-1 を外し、非0 (何も適用させない。
+#    別 runner の Plan からは届いて lock を持っているかもしれないので lock なしで進まない。spec §5.1)
 new_scenario unreachable
 echo 99 >"$SCEN/shanghai-2.unreachable-count"
 locker acquire
-check "unreachable: acquire exit 0" "0" "$?"
+check "unreachable: acquire exit non-zero" "1" "$?"
 check "unreachable: tried 3 times" "3" "$(cat "$SCEN/shanghai-2.attempts")"
-check "unreachable: warning annotation" "yes" "$(grep -q '::warning::.*shanghai-2' "$SCEN/out" && echo yes || echo no)"
-check "unreachable: 1 and 3 held" "held,held" "$(held shanghai-1),$(held shanghai-3)"
+check "unreachable: error annotation" "yes" "$(grep -q '::error::.*shanghai-2' "$SCEN/out" && echo yes || echo no)"
+check "unreachable: shanghai-3 not attempted" "no" "$([ -f "$SCEN/shanghai-3.attempts" ] && echo yes || echo no)"
+sleep 0.3
+check "unreachable: all free (shanghai-1 released)" "free,free,free" "$(all_held)"
 locker check
-check "unreachable: check passes (unreachable is not lost)" "0" "$?"
+check "unreachable: check fails after failed acquire" "1" "$?"
 locker release
 
 # 4b. 1回目だけ不達 -> 取り直して3台とも取る
