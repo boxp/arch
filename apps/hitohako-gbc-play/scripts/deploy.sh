@@ -83,6 +83,13 @@ entrances=(
   "https://$project.pages.dev/action-stage2/"
   "https://$project.pages.dev/action-stage2/rom/hitohako_action.gbc"
   "https://main.$project.pages.dev/action-stage2/rom/hitohako_action.gbc"
+  # アクションの疾走版 P1 の候補のページ（/action-rush/、BOXP-872）。ページも ROM も Access の内側であること。
+  "https://$domain/action-rush/"
+  "https://$domain/action-rush/version.json"
+  "https://$domain/action-rush/rom/hitohako_action.gbc"
+  "https://$project.pages.dev/action-rush/"
+  "https://$project.pages.dev/action-rush/rom/hitohako_action.gbc"
+  "https://main.$project.pages.dev/action-rush/rom/hitohako_action.gbc"
 )
 
 project_json=$(api "")
@@ -150,6 +157,7 @@ echo "== after deploy: every entrance, and this deployment's own URL, must be be
   "$(jq -r .url <<<"$after")/action-trial/art/hito_serious_orig.jpg" \
   "$(jq -r .url <<<"$after")/action-gpt/art/face_hito_serious_orig.jpg" \
   "$(jq -r .url <<<"$after")/turret/" "$(jq -r .url <<<"$after")/turret/rom/dream_turret.gbc" \
-  "$(jq -r .url <<<"$after")/action-stage2/" "$(jq -r .url <<<"$after")/action-stage2/rom/hitohako_action.gbc"
+  "$(jq -r .url <<<"$after")/action-stage2/" "$(jq -r .url <<<"$after")/action-stage2/rom/hitohako_action.gbc" \
+  "$(jq -r .url <<<"$after")/action-rush/" "$(jq -r .url <<<"$after")/action-rush/rom/hitohako_action.gbc"
 echo "live: bundle $rev (deployment $(jq -r .id <<<"$after"))"
 echo "deployed=true" >>"$output"

@@ -84,6 +84,7 @@ jobs:
           GPT_ROM_SHA256: ${{ steps.bundle.outputs.gpt_rom_sha256 }}
           TURRET_ROM_SHA256: ${{ steps.bundle.outputs.turret_rom_sha256 }}
           STAGE2_ROM_SHA256: ${{ steps.bundle.outputs.stage2_rom_sha256 }}
+          RUSH_ROM_SHA256: ${{ steps.bundle.outputs.rush_rom_sha256 }}
           DEPLOYED: ${{ steps.deploy.outputs.deployed }}
         run: |
           {
@@ -96,5 +97,6 @@ jobs:
             echo "- action-gpt (ChatGPT art candidate) ROM sha256: \`$GPT_ROM_SHA256\`"
             echo "- turret (dream turret motion prototype) ROM sha256: \`$TURRET_ROM_SHA256\`"
             echo "- action-stage2 (stage 2 + dream turret boss candidate) ROM sha256: \`$STAGE2_ROM_SHA256\`"
+            echo "- action-rush (rush P1 candidate: first half of stage 1) ROM sha256: \`$RUSH_ROM_SHA256\`"
             echo "- deployed in this run: \`$DEPLOYED\`"
           } >>"$GITHUB_STEP_SUMMARY"
