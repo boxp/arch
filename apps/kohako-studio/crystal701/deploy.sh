@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2029 # $dest などはこちら側で展開して送る（意図どおり）
 # BOXP-888: golyat-4 へ配る。DIST に bin/{bb,ffmpeg,resvg}（静的版）・fonts/・base/kohako-idle-home.mp4 を置いて実行する。
 # 使い方: DIST=/path/to/dist HOST=boxp@192.168.10.107 ./deploy.sh [--enable-timer]
 set -eu

@@ -37,6 +37,11 @@ DIST=/path/to/dist ./deploy.sh --enable-timer     # 常設（BOXP-888 CD-04 の�
 - 設定は `~/crystal701/config.edn`（`:quota-url` `:board-url` `:delta` など。既定は `main.clj` の `defaults`）。
 - 記録: `journalctl -u crystal701-clock`、`~/crystal701/state/last.edn`・`history.edn`（各段の時刻、`ready-sec` = 接続〜入替完了の秒）。
 
+## 使う実行形式（golyat-4 の `~/crystal701/bin/`）
+
+- `bb` 1.13.230（linux-amd64-static）、`ffmpeg` 7.0.2（johnvansickle static）、`resvg` **0.47.0**（0.50.0 は GLIBC 2.43 を要し Ubuntu 24.04 で動かない。0.47.0 は 2.34）。
+- フォント: Rajdhani SemiBold/Bold、BIZ UDPGothic Regular/Bold（いずれも OFL）。
+
 ## 守ること
 
 - 書くのは 10d6:1101・ActDisk・UUID 30B3-0FEA の機器だけ。切り替えるのは `usb3-port5` だけ。カードリーダ（05e3:0749）ほか他の USB には触れない。
