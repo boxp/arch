@@ -1,0 +1,38 @@
+#!/bin/bash
+# BOXP-865: 画面（Xvfb / openbox / x11vnc / noVNC）と Unity Hub を supervisord で起動する。
+# HOME（/home/unity）と /work は PVC。ここではディレクトリを用意するだけで、中身は消さない。
+set -euo pipefail
+
+: "${HOME:=/home/unity}"
+: "${XDG_RUNTIME_DIR:=/tmp/runtime-unity}"
+
+if ! touch "$HOME/.vrchat-unity-write-test" 2>/dev/null; then
+  echo "vrchat-unity: HOME ($HOME) is not writable" >&2
+  exit 1
+fi
+rm -f "$HOME/.vrchat-unity-write-test"
+
+mkdir -p "$XDG_RUNTIME_DIR" "$HOME/.config" "$HOME/.local/share" "$HOME/.cache" "$HOME/logs"
+chmod 0700 "$XDG_RUNTIME_DIR"
+
+# GameCI の base は /etc/machine-id に全員共通の固定値を書いている。lolice では HOME の PVC 上の
+# 値を差し込む。差し込まれていなければ（ライセンスが Pod ごとに外れる恐れがあるので）警告だけ出す。
+machine_id="$(cat /etc/machine-id 2>/dev/null || true)"
+if [ "$machine_id" = "576562626572264761624c65526f7578" ] || [ -z "$machine_id" ]; then
+  echo "vrchat-unity: WARNING /etc/machine-id is the image default; mount a persistent one" >&2
+else
+  echo "vrchat-unity: machine-id ${machine_id:0:8}… (persistent)"
+fi
+
+# Unity Hub（Electron）はサインイン情報を Secret Service（gnome-keyring）に保存する。
+# session bus を立て、HOME の PVC 上の login keyring（~/.local/share/keyrings）を開く。
+# 空パスワードでは keyring が作られず保存が止まったので、固定の合言葉で開く。合言葉はイメージに
+# 書いてあるので、keyring の中身は「HOME の PVC を読める人には読める」扱いになる。HOME の PVC は
+# 認証状態専用で、バックアップ対象にせず、vrchat-unity namespace の Pod からだけ mount する。
+eval "$(dbus-launch --sh-syntax)"
+export DBUS_SESSION_BUS_ADDRESS
+printf 'vrchat-unity' | gnome-keyring-daemon --daemonize --login >/dev/null
+eval "$(gnome-keyring-daemon --start --components=secrets)"
+export GNOME_KEYRING_CONTROL
+
+exec /usr/bin/supervisord -n -c /etc/vrchat-unity/supervisord.conf
