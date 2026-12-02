@@ -1763,7 +1763,7 @@
         ;; `:agent-plugins` (BOXP-851 spec rule 7) marks a plugin-trial run and must
         ;; survive the later blocked/held rewrite.
         previous-agent (try
-                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source :agent-plugins
+                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source :agent-plugins :codex-plugins
                                                               :hold-released-at :hold-released-lanes])
                          (catch Exception _ {}))
         summary (merge previous-agent
@@ -3144,6 +3144,140 @@
          "- The Task Board runner contract comes first: the ticket's Conditions, the approved scope, the PR gates and merge rules, the TODO commands and exactly one TASK_BOARD_RESULT marker. Where a plugin playbook says otherwise (shipping, autopilot, autonomous run, never-block-on-the-human, landing a stack), follow this prompt.\n"
          "- Do not run setup-pstack or write ~/.claude/rules, and do not follow plugin advice that adds cost or permission: no fast mode, no non-Claude model panels, no new billing.\n\n")))
 
+;; BOXP-908: the same pinned plugin for Codex that writes code (vault spec
+;; Projects/task-board-agent-plugins/spec.md, "Codex 経路"). Codex reads the
+;; official `.claude-plugin` tree natively from its plugin cache; the runner keeps
+;; an unchanged copy under its own namespace and enables it per session with -c.
+;; `agent-plugins` (Claude Code) is a different key and is not read here.
+(def codex-plugin-namespace "codex-task-board")
+(def codex-plugin-actions #{:implement :review-fix :blocked-retry})
+
+;; The installed plan of the current run, read by prompt-for (nil elsewhere).
+(def ^:dynamic *codex-plugin-plan* nil)
+
+(defn codex-home []
+  (env "CODEX_HOME" (str (System/getProperty "user.home") "/.codex")))
+
+(defn- direct-codex-route? [agent]
+  (and (some? (parse-codex-assignee agent))
+       (not (claude-assignee? agent))
+       (not (antigravity-assignee? agent))
+       (not (localllm-assignee? agent))
+       (not= localllm-coder-assignee agent)))
+
+(declare delegation-route?)
+
+(defn- plugin-source-commit [dir]
+  (let [f (fs/path dir ".source-commit")]
+    (when (fs/regular-file? f)
+      (let [c (str/trim (slurp (str f)))]
+        (when (re-matches #"[0-9a-f]{40}" c) c)))))
+
+(defn codex-plugin-plan
+  "nil when the ticket asks for no Codex plugin; otherwise which requested
+  plugins Codex loads in this run, for which targets (direct run, delegated
+  children), and why the others are skipped. Does not touch the cache."
+  [agent action ticket-fm]
+  (let [requested (->> (str/split (str/replace (str (:codex-plugins ticket-fm)) #"[\"'\[\]]" " ") #"[,\s]+")
+                       (remove str/blank?)
+                       distinct
+                       vec)]
+    (when (seq requested)
+      (let [targets (cond-> []
+                      (direct-codex-route? agent) (conj "direct")
+                      (delegation-route? agent) (conj "delegated"))
+            decide (fn [name]
+                     (let [dir (str (fs/path (agent-plugin-root) name))]
+                       (cond (not (contains? codex-plugin-actions action)) {:name name :reason "not-implementation-action"}
+                             (empty? targets) {:name name :reason "no-codex-route"}
+                             (not (contains? agent-plugin-names name)) {:name name :reason "unknown-name"}
+                             (not (and (fs/regular-file? (fs/path dir ".claude-plugin" "plugin.json"))
+                                       (plugin-source-commit dir)))
+                             {:name name :reason "not-installed"}
+                             :else {:name name :dir dir :commit (plugin-source-commit dir)})))
+            decisions (map decide requested)]
+        {:requested requested
+         :loaded (vec (keep #(when (:dir %) (:name %)) decisions))
+         :skipped (vec (remove :dir decisions))
+         :targets targets
+         :sources (vec (filter :dir decisions))}))))
+
+(defn- install-codex-plugin!
+  "Put an unchanged copy of the pinned tree at
+  $CODEX_HOME/plugins/cache/<ns>/<name>/<commit>, keeping only that version.
+  Returns the installed path, or nil on failure."
+  [{:keys [name dir commit]}]
+  (try
+    (let [cache (fs/path (codex-home) "plugins" "cache" codex-plugin-namespace name)
+          target (fs/path cache commit)
+          ready? #(= commit (plugin-source-commit target))]
+      (when-not (ready?)
+        (let [staging-root (fs/path (codex-home) "plugins" ".codex-task-board-staging")
+              _ (fs/create-dirs staging-root)
+              staging (fs/path staging-root (str (java.util.UUID/randomUUID)))]
+          (try
+            (fs/copy-tree dir staging {:copy-attributes true})
+            (fs/create-dirs cache)
+            ;; Another run may have put the same version in place meanwhile.
+            (when-not (ready?)
+              (when (fs/exists? target) (fs/delete-tree target))
+              (try (fs/move staging target {:atomic-move true})
+                   (catch Exception e (when-not (ready?) (throw e)))))
+            (finally (when (fs/exists? staging) (fs/delete-tree staging))))))
+      (when (ready?)
+        (doseq [other (fs/list-dir cache)
+                :when (not= (str (fs/file-name other)) commit)]
+          (fs/delete-tree other))
+        (str target)))
+    (catch Exception e
+      (log! (str "codex plugin install failed for " name ": " (.getMessage e)))
+      nil)))
+
+(defn install-codex-plugins!
+  "Install every loadable plugin of the plan into the Codex cache; a failed copy
+  moves that plugin to :skipped with install-failed. The run always continues."
+  [plan]
+  (when plan
+    (let [results (map (fn [src] (assoc src :path (install-codex-plugin! src))) (:sources plan))
+          ok (filter :path results)
+          failed (remove :path results)]
+      (-> plan
+          (assoc :loaded (vec (map :name ok))
+                 :sources (vec ok))
+          (update :skipped into (map (fn [s] {:name (:name s) :reason "install-failed"}) failed))))))
+
+(defn- codex-plugin-ids [plan]
+  (vec (for [n (:loaded plan)] (str n "@" codex-plugin-namespace))))
+
+(defn codex-plugin-args [plan]
+  (if (some #{"direct"} (:targets plan))
+    (vec (mapcat (fn [id] ["-c" (str "plugins." id ".enabled=true")]) (codex-plugin-ids plan)))
+    []))
+
+(defn codex-plugin-env [plan]
+  (if (and (some #{"delegated"} (:targets plan)) (seq (:loaded plan)))
+    {"TASK_BOARD_DELEGATION_CODEX_PLUGINS" (str/join "," (codex-plugin-ids plan))}
+    {}))
+
+(defn codex-plugin-prompt [plan]
+  (when (seq (:loaded plan))
+    (let [direct? (some #{"direct"} (:targets plan))
+          delegated? (some #{"delegated"} (:targets plan))]
+      (str (when direct?
+             (str "Codex plugins loaded for this run only: " (str/join ", " (:loaded plan)) ".\n"
+                  (when (some #{"pstack"} (:loaded plan))
+                    (let [src (first (filter #(= "pstack" (:name %)) (:sources plan)))]
+                      (str "- pstack (Poteto's official pstack, pinned copy " (:commit src) ") is listed in your skills as pstack:<name>; "
+                           "read its SKILL.md under " (codex-home) "/plugins/cache/" codex-plugin-namespace "/pstack/" (:commit src) "/skills/<name>/SKILL.md. "
+                           "Its skills are written for Cursor/Claude Code: map tool names to your own tools.\n")))
+                  "- Use a plugin skill only when it fits this task, and name the skills you used in your final summary.\n"
+                  "- The Task Board runner contract comes first: the ticket's Conditions, the approved scope, the PR gates and merge rules, the TODO commands and exactly one TASK_BOARD_RESULT marker. Where a plugin playbook says otherwise (shipping, autopilot, autonomous run, never-block-on-the-human, landing a stack), follow this prompt.\n"
+                  "- Do not run setup-pstack or write ~/.claude or ~/.cursor rules, and do not follow plugin advice that adds cost or permission: no fast mode, no other model panels, no new billing.\n"))
+           (when delegated?
+             (str "- Codex children you delegate with the Task Board delegation helper in this run get "
+                  (str/join ", " (:loaded plan)) " (pinned) loaded; this does not change your own tools.\n"))
+           "\n"))))
+
 (defn antigravity-policy-prompt [agent]
   (str "Antigravity CLI routing policy:\n"
        "- You are the " agent " entry point for this Task Board run: the Owner's runner script started the official Antigravity CLI directly in headless mode.\n"
@@ -3652,6 +3786,7 @@
                     (when (= "fable" agent) (fable-policy-prompt))
                     (when (contains? claude-roles agent) (claude-policy-prompt agent))
                     (agent-plugin-prompt (agent-plugin-plan agent (frontmatter-map (vec (str/split-lines ticket-text)))))
+                    (codex-plugin-prompt *codex-plugin-plan*)
                     (when (antigravity-assignee? agent) (antigravity-policy-prompt agent))
                     (when (contains? #{"codex-sol" "codex-full"} base-agent) (codex-sol-policy-prompt agent))
                     (when (= "codex-astra" base-agent) (codex-astra-policy-prompt agent))
@@ -4975,12 +5110,15 @@
         evidence-path (str (fs/path dir "delegation.json"))
         ai-ops (fetch-ai-ops-alerts)
         ai-ops-fields (merge (ai-ops-summary-fields ai-ops)
-                             (provider-quota-summary-fields (provider-quota-status agent)))]
+                             (provider-quota-summary-fields (provider-quota-status agent)))
+        ;; BOXP-908: copy the pinned plugin into the Codex cache before the prompt
+        ;; says it is loaded; a failed copy is recorded and the run continues.
+        codex-plan (install-codex-plugins! (codex-plugin-plan agent action (try (ticket-frontmatter ticket-id) (catch Exception _ {}))))]
     (fs/create-dirs dir)
     (when-let [view (and (#{:implement :review-fix :blocked-retry} action) (todo-contract-agent? agent) (todo-view ticket-id))]
       (spit (str (fs/path dir "todo-start.edn")) (pr-str (select-keys view [:rev :mode])))
       (refresh-todo-state! ticket-id))
-    (spit (str prompt-path) (prompt-for action ticket-id lane workspace agent ai-ops))
+    (spit (str prompt-path) (binding [*codex-plugin-plan* codex-plan] (prompt-for action ticket-id lane workspace agent ai-ops)))
     (mark-run! ticket-id run :running (merge {:action action :agent agent :lane lane :started-at (now-str)} ai-ops-fields))
     (let [todo-hooks? (and @todo-module-loaded? (#{:implement :review-fix :blocked-retry} action)
                            (not= "false" (env "CODEX_TASK_BOARD_TODO_HOOKS" "true")))
@@ -5050,6 +5188,9 @@
                    (into (codex-model-profile-args agent))
 
                    true
+                   (into (codex-plugin-args codex-plan))
+
+                   true
                    (conj "-")))
           idle-timeout-seconds (agent-idle-timeout-seconds)
           ;; Fix the account before the process can start using it: events carry
@@ -5064,6 +5205,10 @@
                                                           "TASK_BOARD_DELEGATION_EVIDENCE" evidence-path
                                                           "TASK_BOARD_DELEGATION_ADD_DIRS" (json/generate-string
                                                                                            (vec (cons (vault) (workspace-add-dirs workspace))))}}
+                                       ;; BOXP-908: delegated Codex children get the plugin.
+                                       true
+                                       (update :extra-env merge (codex-plugin-env codex-plan))
+
                                        (claude-assignee? agent)
                                        (assoc :dir (:workspace-dir workspace))
 
@@ -5131,6 +5276,8 @@
           model-info (cond-> model-info
                        plugin-plan
                        (assoc :agent-plugins (dissoc plugin-plan :dirs))
+                       codex-plan
+                       (assoc :codex-plugins (dissoc codex-plan :sources))
                        (antigravity-assignee? agent)
                        (update :antigravity merge (antigravity-model-evidence model-info antigravity-init antigravity-result))
                        (antigravity-assignee? agent)
