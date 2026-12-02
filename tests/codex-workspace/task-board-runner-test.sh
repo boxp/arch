@@ -4179,7 +4179,7 @@ EOF
   # for a full disk). Neither a lock nor anything else is left behind.
   local admin349
   admin349="$(sed 's/^gitdir: //' "${ws}/BOXP-349/${old}/ghq/github.com/boxp/example/.git")"
-  ls -A "${admin349}" >"${tmp}/admin349.before"
+  find "${admin349}" | sort >"${tmp}/admin349.before"
   (
     trap '' XFSZ
     ulimit -f 0
@@ -4189,7 +4189,7 @@ EOF
       (System/exit (if (= :failed (try (lock-worktree! (fs/path (System/getenv "TEST_ADMIN")) (fs/path "/box/run-349")) (catch java.io.IOException _ :failed)))
                      0 1))' >/dev/null 2>&1
   ) || fail "BOXP-349: expected the lock to fail with an I/O error"
-  ls -A "${admin349}" | cmp -s - "${tmp}/admin349.before" ||
+  find "${admin349}" | sort | cmp -s - "${tmp}/admin349.before" ||
     fail "BOXP-349: a lock without its reason was left behind"
   env -C "${tmp}" CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" \
     TEST_RUNNER="${RUNNER}" TEST_WS="${ws}" TEST_OLD="${old}" TEST_TMP="${tmp}" TEST_SOURCE="${source}" bb -e '
