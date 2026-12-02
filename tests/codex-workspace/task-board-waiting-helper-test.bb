@@ -55,6 +55,14 @@
     (is (= {:lane "Waiting" :status "waiting" :assignee "claude-opus"}
            (select-keys (first (filter #(= "BOXP-1" (:id %)) cards)) [:lane :status :assignee])))))
 
+(deftest list-can-filter-the-waiting-lane
+  ;; spec 7 章: Waiting は読める（書き込みだけ拒否）。dotfiles#101 の review P2 と同じ契約。
+  (let [r (run (new-vault) "list" "--lane" "Waiting" "--json")]
+    (is (zero? (:exit r)) (:err r))
+    (is (= ["BOXP-1"] (map :id (:tickets (json/parse-string (:out r) true))))))
+  (let [r (run (new-vault) "list" "--lane" "Nope" "--json")]
+    (is (not (zero? (:exit r))))))
+
 (deftest a-waiting-card-cannot-be-made-by-hand
   (let [vault (new-vault)
         before [(board vault) (ticket vault "BOXP-2")]]

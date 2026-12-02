@@ -494,7 +494,9 @@
   (let [vault (vault-path opts)
         board (read-text (board-path vault))
         lane (:lane opts)
-        _ (when lane (require-lane lane))
+        ;; Listing is reading: Waiting (and the retired Review) may be filtered on.
+        _ (when (and lane (not (contains? readable-lanes lane)))
+            (die (str "Unsupported lane: " lane ". Expected one of " (str/join ", " (keys readable-lanes)))))
         cards (cond->> (board-cards board)
                 lane (filter #(= lane (:lane %))))]
     (print-result opts {:tickets (vec cards)})))
