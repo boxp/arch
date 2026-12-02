@@ -10099,8 +10099,10 @@
                              (some #(inspect-ignored (:path %) (:repo %)) checkouts)))
             ;; BOXP-923: nothing vouches for files next to the checkouts, so a
             ;; done run holding one is kept as well. Asked again right before
-            ;; deletion, as measuring and the recheck take a while.
-            outside-hold #(when (and (= mode :done) (not held))
+            ;; deletion, as measuring and the recheck take a while. A run that
+            ;; is a checkout itself has no outside.
+            outside-hold #(when (and (= mode :done) (not held)
+                                     (not-any? (fn [c] (= (str run-path) (str (:path c)))) checkouts))
                             (outside-checkout-hold run-path (map :path checkouts)))
             done-hold (outside-hold)
             final-hold (delay (outside-hold))

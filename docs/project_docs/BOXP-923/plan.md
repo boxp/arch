@@ -9,7 +9,7 @@
 
 ## 変更
 
-- `:done` でも `outside-checkout-hold` を見て、当たれば run を丸ごと残す。削除の直前にもう一度見る。
+- `:done` でも `outside-checkout-hold` を見て、当たれば run を丸ごと残す。削除の直前にもう一度見る。run 自体が checkout なら外は無いので見ない（従来どおり checkout の検査で決まる）。
 - 削除では run の元のパスをたどらない。1 回の rename で run を `<root>/prune-quarantine/` へ移し、そこで検査時の inode・
   入れ子の checkout・checkout 外のファイル・動作中のプロセスを確かめてから消す。違えば元の場所へ戻す。
   元のパスのどの階層を差し替えられても、消えるのは検査した run だけになる（レビューで 4 回続いた指摘の共通原因への対処）。

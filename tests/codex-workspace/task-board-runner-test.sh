@@ -4163,6 +4163,27 @@ EOF
     fail "prune-workspaces after a late file failed"
   [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
 
+  # BOXP-351/352: the run itself is a checkout (worktree, clone): its tracked
+  # files are not outside, so it goes away; an untracked file still keeps it (353).
+  for ticket in BOXP-351 BOXP-352 BOXP-353; do
+    write_prune_ticket "${vault}" "${ticket}" "done" 2020-01-01
+    mkdir -p "${ws}/${ticket}"
+  done
+  git -C "${source}" worktree add -q --detach "${ws}/BOXP-351/${old}" HEAD
+  for ticket in BOXP-352 BOXP-353; do
+    git clone -q "${source}" "${ws}/${ticket}/${old}"
+    git -C "${ws}/${ticket}/${old}" remote set-url origin git@github.com:boxp/example.git
+  done
+  printf 'memo\n' >"${ws}/BOXP-353/${old}/notes.txt"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune-workspaces with checkouts at the run root failed"
+  for ticket in BOXP-351 BOXP-352; do
+    [[ ! -e "${ws}/${ticket}" ]] || fail "expected ${ticket}, a clean checkout at the run root, to be deleted"
+    assert_file_contains "${out}" "^prune: delete ${ws}/${ticket}/${old}$"
+  done
+  [[ -f "${ws}/BOXP-353/${old}/notes.txt" ]] || fail "expected an untracked file in a root checkout to remain"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-353/${old} reason=uncommitted-changes checkout=$"
+
   # BOXP-320..350: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
