@@ -9313,6 +9313,8 @@
       (when (= (fs/parent dir) (fs/path (fs/real-path common-dir) "worktrees")) dir))
     (catch Exception _ nil)))
 
+(defn worktree-locked? [admin] (fs/exists? (fs/path admin "locked") {:nofollow-links true}))
+
 (defn point-worktree-registration! [admin checkout]
   (let [tmp (fs/path admin (str "gitdir." (random-uuid) ".tmp"))]
     (spit (str tmp) (str (fs/path checkout ".git") "\n"))
@@ -9379,12 +9381,18 @@
                 from (if (= "" rel) run (fs/path run rel))
                 to (fs/path box (str "c" i))
                 replaced (str "checkout-replaced path=" (one-line (str path)))]
-            (if-not (and identity
-                         (= identity (checkout-identity from))
-                         ;; No symlink on the way: it is inside the taken run.
-                         (= (str (fs/real-path from)) (str from))
-                         (or (nil? external-common-dir) admin))
+            (cond
+              (not (and identity
+                        (= identity (checkout-identity from))
+                        ;; No symlink on the way: it is inside the taken run.
+                        (= (str (fs/real-path from)) (str from))
+                        (or (nil? external-common-dir) admin)))
               replaced
+
+              (and admin (worktree-locked? admin))
+              (str "worktree-locked checkout=" (one-line (str path)))
+
+              :else
               (do
                 (fs/move from to {:atomic-move true})
                 (when admin (point-worktree-registration! admin to))
@@ -9408,7 +9416,8 @@
                     (when-not (zero? (:exit removed))
                       (str "worktree-remove-failed checkout=" path " " (one-line (:err removed)))))
                   (do (fs/delete-tree taken) nil))))
-            (map-indexed vector checkouts))
+            ;; Worktrees first: git can refuse one, and then the rest is whole.
+            (sort-by (fn [[i c]] [(if (:external-common-dir c) 0 1) i]) (map-indexed vector checkouts)))
       (when (fs/exists? run {:nofollow-links true})
         ;; rmdir(2) refuses anything but an empty directory.
         (let [removed (command-result ["find" (str run) "-depth" "-type" "d"

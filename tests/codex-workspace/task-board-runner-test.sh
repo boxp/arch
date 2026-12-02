@@ -4265,7 +4265,12 @@ EOF
       (held "BOXP-327" (fn [run] (write! (fs/path run "scratch/clone/new/.git/late.txt"))) "nested-checkout")
       (late (fs/path (run-of "BOXP-327") "scratch/clone/new/.git/late.txt"))
       ;; git refuses a locked worktree, so the run is put back.
-      (held "BOXP-329" (fn [_]) "worktree-remove-failed")
+      (held "BOXP-329" (fn [_]) "worktree-locked")
+      (assert (fs/exists? (fs/path (run-of "BOXP-329") "scratch/clone/nested/.git")))
+      ;; A worktree git will not remove is found out before anything else goes.
+      (with-redefs [worktree-locked? (fn [_] false)]
+        (held "BOXP-329" (fn [_]) "worktree-remove-failed"))
+      (assert (fs/exists? (fs/path (run-of "BOXP-329") "scratch/clone/nested/.git")))
       (usable "BOXP-329")
       ;; A process starts working in the run.
       (let [proc (atom nil)]

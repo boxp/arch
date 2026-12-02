@@ -55,7 +55,7 @@ Task Board runner（`docker/codex-workspace/task-board/task_board_runner.bb`）�
 | `run-id-timestamp-unparseable` | run-id からタイムスタンプを読めない |
 | `unsafe-path` | 実パスが `<root>/workspaces/<ticket>/<run-id>` と一致しない（symlink など） |
 | `worktree-remove-failed` / `delete-failed` / `error` | 削除中の失敗（run は元の場所へ戻す） |
-| `run-replaced` / `checkout-replaced` / `nested-checkout` / `process-active` / `mount-present` / `quarantine-busy` / `run-path-recreated` | 削除の直前・最中に中身や場所が変わった、使われている（BOXP-923） |
+| `worktree-locked` / `run-replaced` / `checkout-replaced` / `nested-checkout` / `process-active` / `mount-present` / `quarantine-busy` / `run-path-recreated` | 削除の直前・最中に中身や場所が変わった、使われている（BOXP-923） |
 
 ## 削除の手順
 
