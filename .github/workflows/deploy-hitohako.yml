@@ -1,7 +1,7 @@
 name: Deploy Hitohako Site
 
 # PR: stage 設定でビルドだけ行う。
-# main push / workflow_dispatch: stage（boxp-hitohako-stage）へ配備し、続けて同じ commit を本番設定で
+# main push / workflow_dispatch: stage（Worker boxp-hitohako-stage、BOXP-876 で Pages から移行）へ配備し、続けて同じ commit を本番設定で
 # 本番（boxp-hitohako、https://hitohako.b0xp.io/）へ配備する。
 # BOXP-539: Owner は更新ごとの本番承認を求めず、main への merge で本番まで反映する。
 # 配備前に配信中の本番 deployment を記録し、実 URL の HTML が build と一致しなければその版へ戻す。
@@ -51,13 +51,37 @@ jobs:
           SITE_URL: https://hitohako-stage.b0xp.io
           PUBLIC_SITE_STAGE: 'true'
 
-      - name: Deploy to Cloudflare Pages (stage)
+      # BOXP-876: stage は Workers Static Assets（Worker boxp-hitohako-stage、route hitohako-stage.b0xp.io/*）へ出す。
+      # 旧 Pages project boxp-hitohako-stage は切り戻し先として最後の配備のまま残し、ここからは配備しない。
+      - name: Deploy to Workers Static Assets (stage)
         if: github.event_name != 'pull_request'
         working-directory: apps/hitohako
-        run: npx wrangler pages deploy dist --project-name boxp-hitohako-stage --branch main
+        run: >-
+          npx wrangler deploy
+          --config wrangler.workers.jsonc
+          --env stage
+          --message "stage ${GITHUB_REF_NAME}@${GITHUB_SHA}"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Read back that the stage Worker has no other URL and stays behind Access
+        if: github.event_name != 'pull_request'
+        env:
+          STAGE_WORKER: boxp-hitohako-stage
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          scripts/workers-site.sh private "$STAGE_WORKER" 'hitohako-stage.b0xp.io/*'
+          for url in https://hitohako-stage.b0xp.io/ https://hitohako-stage.b0xp.io/no-such-page "https://${STAGE_WORKER}.pages.dev/"; do
+            out="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$url")"
+            echo "Access check (${url}): ${out%%\?*}"
+            case "$out" in
+              "302 https://boxp.cloudflareaccess.com/"*) ;;
+              *) echo "not behind Cloudflare Access: ${url}" >&2; exit 1 ;;
+            esac
+          done
 
   deploy-production:
     needs: deploy

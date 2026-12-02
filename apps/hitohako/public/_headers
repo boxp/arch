@@ -2,13 +2,16 @@
 # Caching: HTML and non-hashed assets must be revalidated on every request so a
 # new deployment shows up immediately; content-hashed files (Astro's /_astro/
 # bundle and the hero illustration hitohako-hero-<hash>.*) never change under
-# the same URL and may be cached for a year.
+# the same URL and may be cached for a year. "! Cache-Control" drops the /* value
+# first: Workers Static Assets would otherwise join both values (BOXP-876).
 /*
   X-Robots-Tag: noindex, nofollow
   Cache-Control: public, max-age=0, must-revalidate
 
 /_astro/*
+  ! Cache-Control
   Cache-Control: public, max-age=31536000, immutable
 
 /illust/hitohako-hero-*
+  ! Cache-Control
   Cache-Control: public, max-age=31536000, immutable

@@ -1,8 +1,8 @@
 name: Deploy Portfolio Site
 
-# apps/portfolio（b0xp.io ポートフォリオ新サイト, BOXP-275）のビルドと Cloudflare Pages デプロイ。
+# apps/portfolio（b0xp.io ポートフォリオ新サイト, BOXP-275）のビルドと Cloudflare への配備（stage は Workers Static Assets、本番は Pages）。
 # PR: 本番設定でビルド + Lighthouse CI（モバイル）のみ。
-# main push / workflow_dispatch: stage 設定でビルドし stage プロジェクト boxp-portfolio-stage
+# main push / workflow_dispatch: stage 設定でビルドし stage の Worker boxp-portfolio-stage（BOXP-876 で Pages から移行）
 # （https://portfolio-stage.b0xp.io/、Cloudflare Access で本人限定）へデプロイする。
 # 続けて同じ commit を本番設定でビルドし、本番プロジェクト shanghai（b0xp.io / www.b0xp.io）へデプロイする。
 # BOXP-539: Owner は更新ごとの本番承認を求めず、main への merge で本番まで反映する。
@@ -85,6 +85,7 @@ jobs:
     environment: portfolio-stage-private
     env:
       STAGE_PROJECT_NAME: boxp-portfolio-stage
+      STAGE_WORKER: boxp-portfolio-stage
       STAGE_SITE_URL: https://portfolio-stage.b0xp.io
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,12 +137,34 @@ jobs:
           test ! -e dist/lineage.html
           test ! -e dist/architecture.html
 
-      - name: Deploy to Cloudflare Pages (stage)
+      # BOXP-876: stage は Workers Static Assets（Worker boxp-portfolio-stage、route portfolio-stage.b0xp.io/*）へ出す。
+      # 旧 Pages project boxp-portfolio-stage は切り戻し先として最後の配備のまま残し、ここからは配備しない。
+      - name: Deploy to Workers Static Assets (stage)
         working-directory: apps/portfolio
-        run: npx wrangler pages deploy dist --project-name "$STAGE_PROJECT_NAME" --branch main
+        run: >-
+          npx wrangler deploy
+          --config wrangler.workers.jsonc
+          --env stage
+          --message "stage main@${GITHUB_SHA}"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Read back that the stage Worker has no other URL and stays behind Access
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          scripts/workers-site.sh private "$STAGE_WORKER" 'portfolio-stage.b0xp.io/*'
+          for url in "${STAGE_SITE_URL}/" "${STAGE_SITE_URL}/diagrams/lolice-architecture.webp" "https://${STAGE_PROJECT_NAME}.pages.dev/"; do
+            out="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$url")"
+            echo "Access check (${url}): ${out%%\?*}"
+            case "$out" in
+              "302 https://boxp.cloudflareaccess.com/"*) ;;
+              *) echo "not behind Cloudflare Access: ${url}" >&2; exit 1 ;;
+            esac
+          done
 
   # BOXP-539: stage の配備が通った同じ commit を本番へ出す。build や検査で止まれば配備せず、前の本番が配信を続ける。
   deploy-production:
