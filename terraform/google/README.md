@@ -66,3 +66,8 @@ bash arch/terraform/google/grant-project.sh <PROJECT_ID>
 ## 旧ペア
 
 BOXP-892 で最初に `boxp-longhorn-drive` に置いた旧ペア（同プロジェクト内の WIF Pool と `tfaction-plan` / `tfaction-apply`）は tfaction から使っていない。撤去は本人の判断で後日（BOXP-902 の対象外）。
+
+## 反映結果（BOXP-902、2026-12-02）
+
+- 本人が Cloud Shell で `bootstrap.sh` → `grant-project.sh --all` を実行。読み戻しの表は 14 プロジェクトで、すべて `plan=roles/viewer:OK  apply=roles/owner:OK`（`boxp-terraform-ci`・`boxp-longhorn-drive` を含む）。
+- `--all` は実行したアカウントから見える ACTIVE なプロジェクトだけが対象。表に出なかったプロジェクト（例: 後から作ったもの、別アカウントのもの）には付いていないので、`grant-project.sh <PROJECT_ID>` で個別に付ける。
