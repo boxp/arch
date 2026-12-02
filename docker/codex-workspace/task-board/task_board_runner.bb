@@ -9387,7 +9387,7 @@
         (fs/create-dirs (fs/parent to))
         (fs/move from to {:atomic-move true}))
       ;; Cut off while the registration of a deleted checkout was dropped.
-      (doseq [taken (fs/glob box "a*") :when (locked-by-box? box taken)]
+      (doseq [taken (fs/list-dir box) :when (and (str/starts-with? (fs/file-name taken) "a") (locked-by-box? box taken))]
         (fs/delete-tree taken))
       (if (or (not (exists? run))
               (and run-path
