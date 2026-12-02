@@ -4137,6 +4137,32 @@ test_prune_workspaces() {
     fail "second prune-workspaces failed"
   assert_file_contains "${out}" '^prune: summary deleted=0 stale-deleted=0 held=9 skipped=4 recent-runs=1 branches=0 empty-dirs=0 dry-run=false '
 
+  # BOXP-319: evidence written while `git worktree remove` runs (after the last
+  # outside-checkout check) is never swept away with the run.
+  write_prune_ticket "${vault}" BOXP-319 "done" 2020-01-01
+  co="$(add_prune_run "${state}" "${source}" BOXP-319 "${old}")"
+  git clone -q "${source}" "${ws}/BOXP-319/${old}/scratch/clone"
+  git -C "${ws}/BOXP-319/${old}/scratch/clone" remote set-url origin git@github.com:boxp/example.git
+  mkdir -p "${tmp}/racebin"
+  cat >"${tmp}/racebin/git" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" worktree remove "*"/BOXP-319/"* ]]; then
+  mkdir -p "${ws}/BOXP-319/${old}/deploy-evidence"
+  printf 'late\n' >"${ws}/BOXP-319/${old}/deploy-evidence/late.txt"
+fi
+exec "$(command -v git)" "\$@"
+EOF
+  chmod +x "${tmp}/racebin/git"
+  PATH="${tmp}/racebin:${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune-workspaces with a late file failed"
+  [[ "$(cat "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" 2>/dev/null)" == late ]] ||
+    fail "a file written during worktree removal must remain"
+  [[ ! -e "${co}" ]] || fail "expected the late-file fixture to reach worktree removal"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-319/${old} reason=outside-checkout path=deploy-evidence/late.txt$"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune-workspaces after a late file failed"
+  [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
+
   # gh failures (auth, rate limit, network) are not treated as proof either way.
   write_prune_ticket "${vault}" BOXP-313 "done" 2020-01-01
   co="$(add_prune_run "${state}" "${source}" BOXP-313 "${old}")"

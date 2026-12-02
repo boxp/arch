@@ -9273,11 +9273,24 @@
                   (when-not (zero? (:exit removed))
                     (str "worktree-remove-failed checkout=" path " " (one-line (:err removed)))))))
             checkouts)
+      ;; BOXP-923: only the checkouts are deleted as trees. Everything else goes
+      ;; by plain rmdir, which refuses a directory holding a file that appeared
+      ;; after the last outside-checkout check.
       (try
-        (fs/delete-tree run-path)
+        (doseq [{:keys [path external-common-dir]} checkouts
+                :when (not external-common-dir)]
+          (fs/delete-tree path))
+        (letfn [(rmdir [dir]
+                  (doseq [entry (fs/list-dir dir)
+                          :when (fs/directory? entry {:nofollow-links true})]
+                    (rmdir entry))
+                  (fs/delete dir))]
+          (when (fs/exists? run-path {:nofollow-links true})
+            (rmdir run-path)))
         nil
         (catch Exception e
-          (str "delete-failed " (one-line (.getMessage e)))))))
+          (or (outside-checkout-hold run-path [])
+              (str "delete-failed " (one-line (.getMessage e))))))))
 
 (defn ticket-frontmatter-or-nil [ticket-id]
   ;; `ticket-frontmatter` exits the process on a missing file; pruning also
