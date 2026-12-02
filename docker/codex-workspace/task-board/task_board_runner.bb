@@ -8458,8 +8458,20 @@
         ;; of a Ready card whose move to Waiting did not land (review P1, 7th).
         ;; Any unfinished write-ahead (:reserve, :cancel, :blocking) counts. The
         ;; next sweep finishes it; the reserved conditions then decide.
+        ;; BOXP-903 R6' (review P1, 2nd): a pending record whose card and
+        ;; frontmatter a sync put back on the lines before the reservation (a
+        ;; Ready card of an agent) holds the ticket during the settle time too;
+        ;; the wait condition has not held yet. After the settle time the record
+        ;; is superseded and the card is read as it stands.
+        by-ticket (group-by :ticket-id cards)
+        rolled-back (fn [t r]
+                      (let [cs (get by-ticket t) card (when (= 1 (count cs)) (first cs))
+                            fm (when (and card (fs/exists? (ticket-path t))) (ticket-frontmatter t))]
+                        (and card fm
+                             (wait-rolled-back? r (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card))
+                                                (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)) card fm))))
         cancelling (with-recheck-lock
-                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (some r [:reserve :cancel :blocking :revert]))] t)))]
+                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (or (some r [:reserve :cancel :blocking :revert]) (rolled-back t r)))] t)))]
     (->> cards
          (filter (fn [{:keys [ticket-id status] :as card}]
                    (and (not (duplicates ticket-id)) (not (cancelling ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
@@ -11829,6 +11841,28 @@
             (mins 1) (sweep-waits!)
             (check "BOXP-903 R6' legacy 例: no :from, a revision that is not a board revision is not a rollback"
                    (= :superseded (:state (rec-of "BOXP-1"))))
+            ;; Review P1 (2nd): a card reserved from Ready with an agent assignee that the
+            ;; sync puts back on that Ready line (card and frontmatter) is not a run
+            ;; candidate during the settle time: the wait condition has not held yet.
+            (setup! true [["BOXP-1" "ready" "claude-opus" "r0"]])
+            (let [r (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+                  ready-back! (fn [] (move-card! "BOXP-1" "ready" "claude-opus" "r0")
+                                (update-frontmatter! "BOXP-1" {:status "ready" :assignee "claude-opus" :board_rev "r0"}))
+                  candidate? #(boolean (some (fn [c] (= "BOXP-1" (:ticket-id c))) (candidate-cards)))]
+              (ready-back!) (mins 1)
+              (check "BOXP-903 R6' Ready 例: rolled back to the Ready line, not a candidate before any sweep"
+                     (not (candidate?)))
+              (sweep-waits!) (mins 7) (sweep-waits!)
+              (check "BOXP-903 R6' Ready 例: still not a candidate inside the settle time, record pending"
+                     (and (not (candidate?)) (= :pending (:state (rec-of "BOXP-1"))) (empty? @events)))
+              (restore! r) (update-frontmatter! "BOXP-1" {:status "waiting" :assignee "claude-opus" :board_rev (:board-rev r)})
+              (mins 8) (sweep-waits!)
+              (check "BOXP-903 R6' Ready 例: back on the Waiting line, still armed and not a candidate"
+                     (and (not (candidate?)) (nil? (:rollback-seen-at (rec-of "BOXP-1")))
+                          (wait-armed? (rec-of "BOXP-1") (card-of "BOXP-1") (ticket-frontmatter "BOXP-1"))))
+              (ready-back!) (mins 9) (sweep-waits!) (mins 20) (sweep-waits!)
+              (check "BOXP-903 R6' Ready 例: past the settle time the record is superseded and the Ready card is a candidate as before"
+                     (and (= :superseded (:state (rec-of "BOXP-1"))) (candidate?))))
             (check "BOXP-903 R6' rev-instant reads new-rev and rejects others"
                    (and (= (java.time.Instant/parse "2026-12-02T02:35:33.066Z") (rev-instant "mx5ik6ru-bd0d"))
                         (nil? (rev-instant "r0")) (nil? (rev-instant "owner-rev")) (nil? (rev-instant nil)))))
