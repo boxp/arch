@@ -7812,6 +7812,11 @@
           {:apply? (boolean apply?)
            :migrate (vec done)
            :skip (vec (for [[t reason] rows :when reason] {:ticket t :reason reason}))})))))
+(def ^:dynamic *planned-block-rev*
+  "The revision of a Blocked transition saved into the start record before it
+  is written (BOXP-918), so a repeat finishes the same one."
+  nil)
+
 (defn block-ticket! [ticket-id run-id action result exit review-gate exception last-message]
   (when (record-blocked-transition! ticket-id run-id action result exit review-gate exception)
     ;; Keep the post-audit transition inside this boundary.  Otherwise a
@@ -7823,7 +7828,7 @@
       ;; the prior lane by process-card!, so recording :blocked beforehand
       ;; would leave summary.edn contradicting the restored ticket state.
       (let [resume-assignee (when (fs/exists? (ticket-path ticket-id)) (:assignee (ticket-frontmatter ticket-id)))
-            rev (new-rev)]
+            rev (or *planned-block-rev* (new-rev))]
         (move-card! ticket-id "blocked" "boxp" rev)
         ;; Deterministic black-box failure hook; unset in deployment.
         (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_BLOCKED_STATE_UPDATE"))
@@ -8133,7 +8138,7 @@
 
 (def handoff-rule-labels
   {"H1" "形式（引き継ぎ先が1つで理由がある）"
-   "H2" "結果が gate 通過済みの continue"
+   "H2" "結果が gate 通過済みの continue（TODO の未受領なし）"
    "H3" "引き継ぎ先が起動できる担当（localllm 系以外）"
    "H4" "本人指定（Conditions の引き継ぎ不可・引き継ぎ先）"
    "H5" "移譲連鎖の上限"
@@ -8201,6 +8206,17 @@
           (and (supported-assignee? end) (get basis end)) {:kind :handoff :to end :basis (get basis end) :direct? true}
           :else {:kind :unapproved :to end})
         (handoff-decision m)))))
+
+(defn handoff-todo-clear?
+  "H2: nothing of the ticket's latest revision is unreceived (the check a blocked
+  result passes; open work does not stop a handoff). A run without a recorded
+  start revision has no TODO gate; a ticket that cannot be read is not clear."
+  [start-todo view]
+  (cond
+    (nil? start-todo) true
+    (nil? view) false
+    :else (not (:hold? ((resolve 'task-board-todos/gate-decision)
+                        {:view view :start-rev (:rev start-todo) :result "blocked"})))))
 
 (declare read-assignment-run)
 
@@ -8461,7 +8477,7 @@
   a write that stopped halfway (card written, ticket not) finishes the same
   transition instead of reading the new card revision as an external update
   (codex review of arch#15920). The record is removed last."
-  [ticket-id record {:keys [rev status assignee note-marker note event-from] :as target}]
+  [ticket-id record {:keys [rev status assignee note-marker note event-from blocked-summary] :as target}]
   ;; Every path that writes a planned target (the end of a run, its exception
   ;; path, the resume check) re-checks here that no newer revision came in
   ;; since the plan: the Owner's newer instruction is never overwritten by an
@@ -8487,58 +8503,87 @@
     (update-frontmatter! ticket-id {:status status :assignee assignee :board_rev rev}))
   (write-planned-handoff-summary! ticket-id (:run-id record) target)
   (when note (append-note-once! ticket-id note-marker note))
+  ;; The run's provisional status (:succeeded) is corrected by whoever finishes
+  ;; the planned Blocked transition.
+  (when blocked-summary
+    (let [summary (read-edn-file (fs/path (run-dir ticket-id (:run-id record)) "summary.edn") nil)]
+      (when (map? summary)
+        (mark-run! ticket-id (:run-id record) :blocked
+                   (merge (dissoc summary :status :updated-at) blocked-summary)))))
   (when (= (:run-id record) (:run-id (read-assignment-run ticket-id)))
     (fs/delete-if-exists (assignment-run-path ticket-id))))))
 
+(defn plan-end-block!
+  "Save the Blocked transition of an unapproved or invalid assignee or a refused
+  handoff (`t`) into this run's start record, from the card and ticket as they
+  are now, and return it. Nothing else is written. nil without a start record
+  of this run. The Notes marker is the run's own transition id, the one
+  `block-ticket!` writes, so the reason is recorded once whoever writes it."
+  [ticket-id run-id from-status t]
+  (let [record (read-assignment-run ticket-id)]
+    (if (not= run-id (:run-id record))
+      (do (log! (str "WARN: no start record of run " run-id " for " ticket-id "; the Blocked write is not planned"))
+          nil)
+      (let [{:keys [seen own-revs]} (plan-revisions ticket-id t)
+            category (str "assignment-" (name (:kind t)))
+            reason (sanitize-blocker-reason (assignment-block-note t))
+            marker (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
+                        "; transition-id=" ticket-id "/" run-id ";")
+            target {:seen seen :own-revs own-revs
+                    :rev (new-rev) :status "blocked" :assignee "boxp"
+                    :event-from from-status
+                    :blocked-summary {:blocker-category category :blocker-reason reason}
+                    :note-marker marker
+                    :note (str marker " at=" (now-str) "; category=" category "; reason=" reason (blocker-contract category))}]
+        (save-assignment-run! ticket-id (assoc record :apply target))
+        target))))
+
 (defn plan-block-after-failed-end-block!
-  "The end of a run found an unapproved or invalid assignee (`t`) but its
-  Blocked write failed. The start assignee must not be written back (the
-  resume check would then see no change and start it again; codex review of
-  arch#15920). The Blocked transition is saved into this run's start record as
-  a planned target from the card and ticket as they are now, and applied; a
-  failure keeps the record, so the next lock finishes it (or judges again
-  after a newer Owner revision). The caller must not clear the record."
+  "The end of a run found an unapproved or invalid assignee or refused a handoff
+  (`t`) but its Blocked write failed. The start assignee must not be written
+  back (the resume check would then see no change and start it again; codex
+  review of arch#15920). The planned Blocked transition (saved now when it was
+  not yet) is applied; a failure keeps the record, so the next lock finishes it
+  (or judges again after a newer Owner revision). The caller must not clear the
+  record."
   [ticket-id run-id from-status t]
   (try
-    (let [record (read-assignment-run ticket-id)]
-      (if (not= run-id (:run-id record))
-        (log! (str "WARN: no start record of run " run-id " for " ticket-id "; the failed Blocked write is left to the resume check"))
-        (let [plan-revs (plan-revisions ticket-id t)
-              category (str "assignment-" (name (:kind t)))
-              marker (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
-                          "; transition-id=" ticket-id "/" run-id "/end-retry;")
-              target {:seen (:seen plan-revs) :own-revs (:own-revs plan-revs)
-                      :rev (new-rev) :status "blocked" :assignee "boxp"
-                      :event-from from-status
-                      :note-marker marker
-                      :note (str marker " at=" (now-str)
-                                 "; category=" category
-                                 "; reason=" (sanitize-blocker-reason (assignment-block-note t))
-                                 (blocker-contract category))}
-              record (assoc record :apply target)]
-          (save-assignment-run! ticket-id record)
-          (try (apply-resume-transition! ticket-id record target)
-               (catch Exception e
-                 (log! (str "planned Blocked transition of " ticket-id " after run " run-id
-                            " failed; the next lock finishes it: " (.getMessage e))))))))
+    (when-let [target (or (let [record (read-assignment-run ticket-id)]
+                            (when (= run-id (:run-id record)) (:apply record)))
+                          (plan-end-block! ticket-id run-id from-status t))]
+      (try (apply-resume-transition! ticket-id (read-assignment-run ticket-id) target)
+           (catch Exception e
+             (log! (str "planned Blocked transition of " ticket-id " after run " run-id
+                        " failed; the next lock finishes it: " (.getMessage e))))))
     (catch Exception e
       (log! (str "could not plan the Blocked transition of " ticket-id " after run " run-id
                  "; the start record is kept for the resume check: " (.getMessage e))))))
 
+(def handoff-reason-words
+  #{"opus" "sonnet" "haiku" "fable" "claude" "codex" "sol" "terra" "gpt" "gemini" "grok" "cursor"
+    "pr" "ci" "todo" "tla" "tlc" "lean" "api" "ui" "git" "github" "task" "board" "owner" "runner"
+    "helper" "review" "gate" "run" "reset" "merge" "notes" "p0" "p1" "p2" "p3" "redacted"})
+
 (defn handoff-reason-text
   "The worker's handoff reason as it is copied into the shared Notes and the run
-  summary: the shared redaction, then every ASCII run of 20 or more characters
-  with a digit, whatever its shape (fail-closed: a short Japanese reason needs
-  no such run; codex review of arch#16000). A URL (through the next space) and an
-  ASCII run with `@` are removed whole first, before the text is cut to length:
-  a short password in URL userinfo has no shape of its own."
+  summary. An allowlist, not a search for credential shapes (fail-closed; codex
+  review of arch#16000): Japanese text and known short words, assignee names,
+  ticket / PR numbers and numbers of up to two digits stay; every other run of
+  characters is [REDACTED]. A run with `=`, `@` or a URL goes whole, through the
+  next space. The full text stays in the run's final message."
   [reason]
-  (str/replace (sanitize-blocker-reason
-                (-> (str reason)
-                    (str/replace #"[A-Za-z][A-Za-z0-9+.-]*://\S*" "[REDACTED]")
-                    (str/replace #"[!-~]*@[!-~]*" "[REDACTED]")))
-               #"[A-Za-z0-9_+=~-]{20,}"
-               #(if (re-find #"[0-9]" %) "[REDACTED]" %)))
+  (let [word? (fn [w] (or (str/blank? w)
+                          (contains? handoff-reason-words (str/lower-case w))
+                          (valid-end-assignee? w)
+                          (re-matches #"(?:BOXP-|(?:PR|arch)?#)[0-9]{1,6}|[0-9]{1,2}" w)))
+        keep? (fn [run] (or (word? run) (every? word? (str/split run #"[\[\](),.:;!?/+（）：！？／]+"))))]
+    (-> (str reason)
+        (str/replace #"[A-Za-z][A-Za-z0-9+.-]*://\S*" "[REDACTED]")
+        (str/replace #"[!-~]*[@＠=＝]\S*" "[REDACTED]")
+        (str/replace #"[^\s\p{IsHiragana}\p{IsKatakana}\p{IsHan}ー、。・「」『』〜～…→々]+"
+                     #(if (keep? %) % "[REDACTED]"))
+        (str/replace #"\[REDACTED\](?:[ \t]*\[REDACTED\])+" "[REDACTED]")
+        sanitize-blocker-reason)))
 
 (defn handoff-note-marker [ticket-id run-id]
   (str "移譲記録: ticket=" ticket-id "; run=" run-id ";"))
@@ -8970,6 +9015,18 @@
                (log! (str "could not note stagnation review hold for " ticket-id ": " (.getMessage e))))))
          true)))))
 
+(defn start-state-current?
+  "Re-read under the ticket lock: the card's lane and rev and the ticket's
+  assignee and rev are still those read before the lock was taken. A parallel
+  tick may have handed the ticket over in between (codex review of arch#16000)."
+  [{:keys [ticket-id lane status] :as card} fm]
+  (let [cards (filter #(= ticket-id (:ticket-id %)) (parse-board-cards (vec (read-lines (board-path)))))
+        now (first cards)
+        fm-now (ticket-frontmatter ticket-id)]
+    (and (= 1 (count cards))
+         (= [lane status (card-rev card)] [(:lane now) (:status now) (card-rev now)])
+         (= [(:assignee fm) (:board_rev fm)] [(:assignee fm-now) (:board_rev fm-now)]))))
+
 (defn process-card-inner! [{:keys [ticket-id lane status assignment-check-only?] :as card}]
   (when-not (or (resume-assignment-gate! ticket-id lane) assignment-check-only?)
   (let [fm (ticket-frontmatter ticket-id)
@@ -9004,6 +9061,9 @@
                    (cond
                      (resume-assignment-check! ticket-id lock)
                      (do (release-lock! ticket-id lock) nil)
+                     (not (start-state-current? card fm))
+                     (do (log! (str "not starting " ticket-id ": its card or assignment changed before the lock was taken"))
+                         (release-lock! ticket-id lock) nil)
                      ;; BOXP-826 (fail-closed): no durable start record, no run.
                      (not (write-assignment-run! ticket-id (:run-id lock) assignee start-rev))
                      (do (release-lock! ticket-id lock) nil)
@@ -9250,7 +9310,9 @@
                                             ;; for the lane (codex review of arch#16000).
                                             :continue-ready? (and (= "continue" intended) (explicit-continue-marker? last-message)
                                                                   (= "ready" next-status)
-                                                                  (not idle-timeout?) (:ok? review-gate))})
+                                                                  (not idle-timeout?) (:ok? review-gate)
+                                                                  (handoff-todo-clear? (read-edn-file (fs/path dir "todo-start.edn") nil)
+                                                                                       (todo-view ticket-id)))})
                                    @docs-applied? (docs-applied-transition assignee))
                       ;; A handoff keeps the PR gate retry history with the
                       ;; ticket (spec H7); every other passed gate clears it
@@ -9335,8 +9397,11 @@
                   (binding [*wait-blocker* (cond (= ::wait-entry-failed entered)
                                                  {:category "wait-record-failed" :reason "待機記録の保存またはWaitingへの移動に失敗しました"}
                                                  :else (:block run-wait))]
-                  (if (binding [*expect-revs* (when (:seen assignment-block) (expected-revs assignment-block))]
-                        (block-ticket! ticket-id run-id action result exit review-gate nil last-message))
+                  (if (let [planned (when assignment-block (plan-end-block! ticket-id run-id status assignment-block))]
+                        (binding [*planned-block-rev* (:rev planned)
+                                  *expect-revs* (cond planned (expected-revs planned)
+                                                      (:seen assignment-block) (expected-revs assignment-block))]
+                        (block-ticket! ticket-id run-id action result exit review-gate nil last-message)))
                     ;; Same re-read as Done: a required item added while the card was
                     ;; moving must not stay unreceived behind this Blocked result.
                     (let [_ (when decision (todo-recheck-rendezvous!))
@@ -14405,6 +14470,7 @@
                         ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
                         end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
                         pending-assignment-check? (fn [_] false)
+                        start-state-current? (fn [& _] true)
                         log! (fn [& _] nil)
                         run-agent! (fn [& _]
                                      (record! :run-agent!)
@@ -14505,6 +14571,7 @@
                         ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
                         end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
                         pending-assignment-check? (fn [_] false)
+                        start-state-current? (fn [& _] true)
                         log! (fn [& _] nil)
                         run-agent! (fn [& _]
                                      {:exit 0 :result "continue" :run-id (:run-id lock)
@@ -14569,6 +14636,7 @@
                       ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
                       end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
                       pending-assignment-check? (fn [_] false)
+                      start-state-current? (fn [& _] true)
                       log! (fn [& _] nil)
                       run-agent! (fn [& _]
                                    {:exit 0 :result "continue" :run-id (:run-id lock)
@@ -14666,6 +14734,7 @@
                       ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
                       end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
                       pending-assignment-check? (fn [_] false)
+                      start-state-current? (fn [& _] true)
                       superseded-revision (fn [& _] nil)
                       final-status (fn [& _] "ready")
                       log! (fn [& _] nil)
@@ -14741,6 +14810,7 @@
                     ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
                     end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
                     pending-assignment-check? (fn [_] false)
+                    start-state-current? (fn [& _] true)
                     superseded-revision (fn [& _] nil)
                     final-status (fn [& _] "ready")
                     log! (fn [& _] nil)
@@ -14890,6 +14960,7 @@
                       ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
                       end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
                       pending-assignment-check? (fn [_] false)
+                      start-state-current? (fn [& _] true)
                       final-status (fn [& _] "ready")
                       log! (fn [msg]
                              (when (str/includes? (str msg) "conflict observation PR record skipped")

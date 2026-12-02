@@ -708,5 +708,104 @@
     (is (not (re-find #"pw1|user:" (handoff-reason-text truncated)))))
   (is (str/starts-with? (handoff-reason-text "枠切れ https://u:pw1@h 残りは CI 修正") "枠切れ [REDACTED] 残りは CI 修正")))
 
+;; ---------------------------------------------------------------------------
+;; codex review of arch#16000 (sixth round). Expected values come from spec.md
+;; (p) to (s), not from the implementation.
+
+(deftest handoff-reason-is-an-allowlist
+  (doseq [secret ["Server=db;UID=deploy;PWD=abc" "PWD=abc" "hunter" "ＰＷＤ＝ａｂｃ" "pässwörd" "key:abc" "PWD=ひみつ" "AKIAABCD"]
+          text [(str "枠切れ " secret " 残りは CI 修正") (str "理由は" secret) (str secret "のため")]]
+    (let [out (handoff-reason-text text)]
+      (is (not (re-find #"deploy|PWD|abc|hunter|ａｂｃ|pässwörd|ひみつ|AKIA" out)) text)))
+  (is (= "枠切れ [REDACTED] 残りは CI 修正" (handoff-reason-text "枠切れ Server=db;UID=deploy;PWD=abc 残りは CI 修正")))
+  (doseq [plain ["Opus の週枠が reset まで足りない、残りは PR の CI 修正" "BOXP-918（#16000）の残り 3 件を codex-sol へ"]]
+    (is (= plain (handoff-reason-text plain)))))
+
+(deftest start-state-is-read-again-under-the-lock
+  (let [{:keys [vault]} (resume-fixture)
+        board (str vault "/Boards/Task Board.md") ticket (str vault "/Tickets/BOXP-1.md")]
+    (with-redefs [vault (constantly vault)]
+      (let [card (first (parse-board-cards (vec (read-lines (board-path)))))
+            fm (ticket-frontmatter "BOXP-1")
+            same? #(start-state-current? card fm)]
+        (is (true? (same?)))
+        (doseq [[label f change] [["assignee" ticket #(str/replace % "assignee: codex-sol" "assignee: claude-fable")]
+                                  ["ticket rev" ticket #(str/replace % "assignee: codex-sol" "assignee: codex-sol\nboard_rev: n1")]
+                                  ["card rev" board #(str/replace % "assignee::codex-sol" "assignee::codex-sol rev::n1")]
+                                  ["lane" board #(-> % (str/replace #"(?m)^- \[ \].*\n" "")
+                                                     (str/replace "## Ready\n" "## Ready\n- [ ] [[Tickets/BOXP-1|BOXP-1: t]] #ticket status::ready assignee::codex-sol\n"))]]]
+          (testing label
+            (let [old (slurp f)]
+              (spit f (change old))
+              (is (false? (same?)))
+              (spit f old))))))))
+
+(deftest parallel-handoff-before-the-lock-starts-nobody
+  (let [{:keys [vault state]} (resume-fixture)
+        ticket (str vault "/Tickets/BOXP-1.md") board (str vault "/Boards/Task Board.md")
+        started (atom []) real-acquire acquire-lock!]
+    (fs/delete (str state "/assignment-runs/BOXP-1.edn"))
+    (spit board (str/replace (slurp board) #"(?s)## Ready.*## Blocked"
+                             "## Ready\n- [ ] [[Tickets/BOXP-1|BOXP-1: t]] #ticket status::ready assignee::codex-sol\n\n## In Progress\n\n## Blocked"))
+    (spit ticket (str/replace (slurp ticket) "status: in-progress" "status: ready"))
+    (with-redefs [vault (constantly vault) root (constantly state)
+                  provider-quota-hold! (constantly false) stagnation-review-hold! (constantly false)
+                  run-agent! (fn [& a] (swap! started conj a) (throw (ex-info "started" {})))
+                  record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)
+                  acquire-lock! (fn [& a]
+                                  ;; The other tick's handoff A -> B, completed before this lock.
+                                  (spit ticket (str/replace (slurp ticket) "assignee: codex-sol" "assignee: claude-fable\nboard_rev: h1"))
+                                  (spit board (str/replace (slurp board) "assignee::codex-sol" "assignee::claude-fable rev::h1"))
+                                  (apply real-acquire a))]
+      (binding [*err* (java.io.StringWriter.)]
+        (process-card! (first (parse-board-cards (vec (read-lines (board-path))))))
+        (is (empty? @started))
+        (is (nil? (read-assignment-run "BOXP-1")))
+        (is (not (fs/exists? (lock-path "BOXP-1"))))
+        (is (re-find #"(?m)^assignee: claude-fable$" (slurp ticket)))
+        (is (re-find #"(?m)^status: ready$" (slurp ticket)))))))
+
+(deftest h2-includes-the-todo-gate
+  (let [view (fn [text] ((todos 'ticket-view) text))
+        start (view base-ticket)]
+    (is (true? (handoff-todo-clear? nil nil)) "a run without a recorded revision has no TODO gate")
+    (is (true? (handoff-todo-clear? start start)))
+    (is (false? (handoff-todo-clear? start nil)) "an unreadable ticket refuses")
+    (is (false? (handoff-todo-clear? start (view (str/replace base-ticket "## Notes" "本人の追加\n\n## Notes")))))))
+
+(deftest refused-handoff-block-is-planned-first
+  (let [{:keys [vault state]} (resume-fixture)
+        record (str state "/assignment-runs/BOXP-1.edn")
+        ticket (str vault "/Tickets/BOXP-1.md") board (str vault "/Boards/Task Board.md")
+        t {:kind :handoff-refused :from "codex-sol" :to "codex" :rules ["H5"]}
+        events (atom [])
+        fixture-board (slurp board) fixture-ticket (slurp ticket)]
+    (doseq [stop [:before-notes :ticket-write]]
+      (testing stop
+        (spit board fixture-board) (spit ticket fixture-ticket) (reset! events [])
+        (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+        (with-redefs [vault (constantly vault) root (constantly state)
+                      record-task-board-event! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)
+                      record-task-board-event-strict! (fn [& a] (swap! events conj a))]
+          (binding [*err* (java.io.StringWriter.)]
+            (mark-run! "BOXP-1" "r1" :succeeded {:result "continue"})
+            (let [target (plan-end-block! "BOXP-1" "r1" "in-progress" t)]
+              (is (= target (:apply (read-assignment-run "BOXP-1"))) "saved before anything is written")
+              (when (= :ticket-write stop)
+                (with-redefs [update-frontmatter! (fn [& _] (throw (ex-info "stop" {})))]
+                  (binding [*planned-block-rev* (:rev target)]
+                    (is (false? (block-ticket! "BOXP-1" "r1" :implement "continue" 0 {:ok? true :assignment-block t} nil ""))))))
+              (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
+              (is (re-find #"(?m)^assignee: boxp$" (slurp ticket)))
+              (is (re-find #"(?m)^status: blocked$" (slurp ticket)))
+              (is (= (:rev target) (second (re-find #"rev::(\S+)" (slurp board))) (second (re-find #"(?m)^board_rev: (\S+)" (slurp ticket)))))
+              (is (= 1 (count (re-seq #"category=assignment-handoff-refused" (slurp ticket)))))
+              (is (= 1 (count @events)))
+              (let [summary (read-edn-file (fs/path (run-dir "BOXP-1" "r1") "summary.edn") {})]
+                (is (= :blocked (:status summary)))
+                (is (= "assignment-handoff-refused" (:blocker-category summary)))
+                (is (str/includes? (str (:blocker-reason summary)) "H5")))
+              (is (not (fs/exists? record))))))))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
