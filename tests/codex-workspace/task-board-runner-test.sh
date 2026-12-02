@@ -4146,7 +4146,7 @@ test_prune_workspaces() {
   mkdir -p "${tmp}/racebin"
   cat >"${tmp}/racebin/git" <<EOF
 #!/usr/bin/env bash
-if [[ " \$* " == *" worktree remove "* ]]; then
+if [[ " \$* " == *" worktree prune"* ]]; then
   mkdir -p "${ws}/BOXP-319/${old}/deploy-evidence"
   printf 'late\n' >"${ws}/BOXP-319/${old}/deploy-evidence/late.txt"
 fi
@@ -4156,17 +4156,17 @@ EOF
   PATH="${tmp}/racebin:${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
     fail "prune-workspaces with a late file failed"
   [[ "$(cat "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" 2>/dev/null)" == late ]] ||
-    fail "a file written during worktree removal must remain"
-  [[ ! -e "${co}" ]] || fail "expected the late-file fixture to reach worktree removal"
+    fail "a file written while the run is deleted must remain"
+  [[ ! -e "${co}" ]] || fail "expected the late-file fixture to be deleted first"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-319/${old} reason=outside-checkout path=deploy-evidence/late.txt$"
   PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
     fail "prune-workspaces after a late file failed"
   [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
 
-  # BOXP-320..333: what changes between the last checks and the rename that
+  # BOXP-320..336: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
-  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333; do
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336; do
     add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
@@ -4205,6 +4205,7 @@ EOF
                    (let [co (fs/path (run-of t) wt)]
                      (assert (registered? co) t)
                      (assert (= 0 (:exit (command-result ["git" "-C" (str co) "status"]))) t)))
+          locked? (fn [t] (fs/exists? (fs/path (str/trim (subs (slurp (str (fs/path (run-of t) wt ".git"))) 8)) "locked")))
           late (fn [p] (assert (= "late" (slurp (str p))) (str p)))]
       ;; The parent of a clone is moved out of the run, a symlink takes its place.
       (held "BOXP-320" (fn [run]
@@ -4267,11 +4268,41 @@ EOF
       ;; git refuses a locked worktree, so the run is put back.
       (held "BOXP-329" (fn [_]) "worktree-locked")
       (assert (fs/exists? (fs/path (run-of "BOXP-329") "scratch/clone/nested/.git")))
-      ;; A worktree git will not remove is found out before anything else goes.
-      (with-redefs [worktree-locked? (fn [_] false)]
-        (held "BOXP-329" (fn [_]) "worktree-remove-failed"))
-      (assert (fs/exists? (fs/path (run-of "BOXP-329") "scratch/clone/nested/.git")))
+      (assert (locked? "BOXP-329") "a lock somebody else put stays")
       (usable "BOXP-329")
+      ;; The .git file (same inode) comes to name another worktree, before the
+      ;; rename or already before deletion starts. That worktree is not touched.
+      (doseq [[t how] [["BOXP-334" :before] ["BOXP-335" :during]]]
+        (let [dot-git (fn [t] (fs/path (run-of t) wt ".git"))
+              own (slurp (str (dot-git t)))
+              other (slurp (str (dot-git "BOXP-336")))
+              gitdir (fn [] (slurp (str (fs/path (str/trim (subs other 8)) "gitdir"))))
+              gitdir-before (gitdir)
+              rewrite (fn [run] (spit (str (fs/path run wt ".git")) other))
+              run (run-of t) checkouts (checkouts-of run)]
+          (if (= how :before)
+            (do (rewrite run)
+                (assert (str/starts-with? (str (delete-run-workspace! {:affected-repos (atom #{})} run (run-identity run) checkouts))
+                                          "checkout-replaced")))
+            (held t rewrite "checkout-replaced"))
+          (assert (= [] (boxes)))
+          (assert (= gitdir-before (gitdir)))
+          (assert (not (locked? "BOXP-336")))
+          (usable "BOXP-336")
+          (spit (str (dot-git t)) own)
+          (assert (not (locked? t)))
+          (usable t)))
+      ;; Cut off right after the rename: a prune of the source repository does
+      ;; not drop the registration, and the next pass puts the run back.
+      (with-redefs [restore-quarantined-run! (fn [_] "cut off")
+                    take-quarantined-checkouts! (fn [& _] "cut off")]
+        (assert (= "cut off cut off" (attempt "BOXP-336" (fn [_])))))
+      (assert (not (fs/exists? (run-of "BOXP-336"))))
+      (assert (= 0 (:exit (command-result ["git" "--git-dir" common "worktree" "prune" "--expire" "now"]))))
+      (restore-quarantined-runs!)
+      (assert (= [] (boxes)))
+      (assert (not (locked? "BOXP-336")))
+      (usable "BOXP-336")
       ;; A process starts working in the run.
       (let [proc (atom nil)]
         (try
@@ -4290,7 +4321,7 @@ EOF
       (restore-quarantined-runs!)
       (late (run-of "BOXP-331"))
       (assert (= 1 (count (boxes))) "never over something that took the path")
-      ;; A registration never points at a path that is not there.
+      ;; The registration of a run still in the quarantine is kept.
       (assert (= 0 (:exit (command-result ["git" "--git-dir" common "worktree" "prune"]))))
       (fs/delete (run-of "BOXP-331"))
       (restore-quarantined-runs!)
