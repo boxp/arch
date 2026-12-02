@@ -3463,7 +3463,7 @@
 
 (defn handoff-contract []
   (str "- Handing the remaining work to another model (handoff): never change this ticket's assignee yourself (the helper refuses it and a hand edit stops the ticket as Blocked). "
-       "When you judge another model should continue, add exactly these two lines and return continue: `TASK_BOARD_HANDOFF: <assignee>` and `TASK_BOARD_HANDOFF_REASON: <short Japanese reason>`. "
+       "When you judge another model should continue, add exactly these two lines and return continue: `TASK_BOARD_HANDOFF: <assignee>` and `TASK_BOARD_HANDOFF_REASON: <category>: <short Japanese reason>`, where the category is `利用枠` (usage limit), `得意分野` (the target model fits the remaining work) or `本人の依頼` (the Owner asked). Only the category is copied to Notes and the next run's prompt; write what the next model needs into Notes. "
        "After the gates pass the runner moves the card to Ready with that assignee. It refuses the handoff (the ticket goes Blocked to the Owner) when the result is not a gated continue, the target cannot be started or is a localllm worker, "
        "the ticket's Conditions forbid it (`引き継ぎ不可`) or name other targets (`引き継ぎ先: <assignee>`), " (handoff-limit) " handoffs since the Owner's last assignment were already made, "
        "a stagnation review is not yet received, or the target's usage limit is known to be rejected. "
@@ -3471,7 +3471,7 @@
        "Never hand off to reset the continuation or gate budgets, to avoid review findings or a stagnation review, or to push an Owner decision onto another model: use blocked or a stagnation review. "
        "For one part of a run, delegate to a child agent instead (you stay the assignee). Budgets, approvals, review findings and Conditions stay with the ticket.\n"))
 
-(declare read-handoff-chain effective-handoff-chain handoff-basis basis-ids)
+(declare read-handoff-chain effective-handoff-chain handoff-basis basis-ids handoff-reason-text)
 (defn handoff-received-prompt
   "Tell the model that received a handoff where it came from (BOXP-918)."
   [ticket-id agent ticket-text]
@@ -3480,8 +3480,10 @@
           last-entry (peek (:entries record))
           n (effective-handoff-chain record agent (basis-ids (handoff-basis ticket-text)))]
       (when (and last-entry (pos? n) (< n Long/MAX_VALUE) (= agent (:to last-entry)))
-        (str "This run continues a handoff from " (:from last-entry) " (chain " n "/" (handoff-limit)
-             "; the reason is in the ticket Notes). Budgets, approvals, review findings and Conditions carry over; acknowledge the latest TODO revision again.\n")))
+        (str "This run continues a handoff from " (:from last-entry)
+             " (reason: " (if (:direct? last-entry) "票の担当の直接変更" (handoff-reason-text (:reason last-entry)))
+             ", chain " n "/" (handoff-limit) "; the previous run's final message is "
+             (fs/path (run-dir ticket-id (:run last-entry)) "last-message.md") "). Budgets, approvals, review findings and Conditions carry over; acknowledge the latest TODO revision again.\n")))
     (catch Exception e
       (log! (str "handoff prompt read failed: " (.getMessage e)))
       nil)))
@@ -7990,6 +7992,20 @@
   (some-> (last (re-seq #"(?m)^[ \t]*TASK_BOARD_HANDOFF_REASON:[ \t]*([^\r\n]*?)[ \t]*$" (or text "")))
           second))
 
+(def handoff-reason-categories ["利用枠" "得意分野" "本人の依頼"])
+
+(defn handoff-reason-text
+  "The worker's handoff reason as it is copied into the shared Notes, the run
+  summary, the chain record and the receiver's prompt: one of the fixed
+  categories the reason starts with, else `区分なし`. Free text is never copied,
+  since no filter can tell a credential written in plain Japanese from prose
+  (fail-closed; codex review of arch#16000). The full text stays in the run's
+  final message."
+  [reason]
+  (or (second (re-find (re-pattern (str "^(" (str/join "|" handoff-reason-categories) ")(?:[:：、]|$)"))
+                       (str/trim (str reason))))
+      "区分なし"))
+
 (defn handoff-target?
   "H3: a runner-startable assignee other than the localllm workers (they have
   the docs-only flow). CODEX_TASK_BOARD_HANDOFF_TARGETS (comma-separated) can
@@ -8462,6 +8478,9 @@
                       {:seen (:seen target) :own-revs (vec (distinct (conj (vec (:own-revs target)) (:rev target))))
                        :rev (new-rev) :status "blocked" :assignee "boxp"
                        :event-from (or (:status card) "in-progress")
+                       ;; Saved with the plan: a stop before the summary write
+                       ;; below is completed by whoever finishes the plan.
+                       :blocked-summary {:blocker-category category :blocker-reason reason}
                        :note-marker marker
                        :note (str marker " at=" (now-str) "; category=" category "; reason=" reason (blocker-contract category))})]
     (save-assignment-run! ticket-id record)
@@ -8559,32 +8578,6 @@
       (log! (str "could not plan the Blocked transition of " ticket-id " after run " run-id
                  "; the start record is kept for the resume check: " (.getMessage e))))))
 
-(def handoff-reason-words
-  #{"opus" "sonnet" "haiku" "fable" "claude" "codex" "sol" "terra" "gpt" "gemini" "grok" "cursor"
-    "pr" "ci" "todo" "tla" "tlc" "lean" "api" "ui" "git" "github" "task" "board" "owner" "runner"
-    "helper" "review" "gate" "run" "reset" "merge" "notes" "p0" "p1" "p2" "p3" "redacted"})
-
-(defn handoff-reason-text
-  "The worker's handoff reason as it is copied into the shared Notes and the run
-  summary. An allowlist, not a search for credential shapes (fail-closed; codex
-  review of arch#16000): Japanese text and known short words, assignee names,
-  ticket / PR numbers and numbers of up to two digits stay; every other run of
-  characters is [REDACTED]. A run with `=`, `@` or a URL goes whole, through the
-  next space. The full text stays in the run's final message."
-  [reason]
-  (let [word? (fn [w] (or (str/blank? w)
-                          (contains? handoff-reason-words (str/lower-case w))
-                          (valid-end-assignee? w)
-                          (re-matches #"(?:BOXP-|(?:PR|arch)?#)[0-9]{1,6}|[0-9]{1,2}" w)))
-        keep? (fn [run] (or (word? run) (every? word? (str/split run #"[\[\](),.:;!?/+（）：！？／]+"))))]
-    (-> (str reason)
-        (str/replace #"[A-Za-z][A-Za-z0-9+.-]*://\S*" "[REDACTED]")
-        (str/replace #"[!-~]*[@＠=＝]\S*" "[REDACTED]")
-        (str/replace #"[^\s\p{IsHiragana}\p{IsKatakana}\p{IsHan}ー、。・「」『』〜～…→々]+"
-                     #(if (keep? %) % "[REDACTED]"))
-        (str/replace #"\[REDACTED\](?:[ \t]*\[REDACTED\])+" "[REDACTED]")
-        sanitize-blocker-reason)))
-
 (defn handoff-note-marker [ticket-id run-id]
   (str "移譲記録: ticket=" ticket-id "; run=" run-id ";"))
 
@@ -8613,7 +8606,8 @@
           target {:kind :handoff :rev rev :status "ready" :assignee (:to t)
                   :seen seen :own-revs own-revs
                   :chain {:start (:from t) :basis-ids (vec (sort (:basis-ids t)))
-                          :entry {:from (:from t) :to (:to t) :run run-id :rev rev}}
+                          :entry {:from (:from t) :to (:to t) :run run-id :rev rev
+                                  :reason (handoff-reason-text (:reason t))}}
                   :handoff-summary {:from (:from t) :to (:to t) :reason (handoff-reason-text (:reason t))
                                     :chain (:chain t)}
                   :note-marker (handoff-note-marker ticket-id run-id)

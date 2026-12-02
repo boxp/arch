@@ -51,3 +51,14 @@ TLA+ モデルは変更なし（`OwnerWins`・`ChainBounded` の前提に実装�
 4. 通常完了の Blocked（移譲の拒否・無断変更・無効担当）も行き先を開始時担当の記録へ先に保存し、同じ rev・同じ Notes マーカーで書く。書き終えた側が run summary を `:blocked` にする。
 
 TLA+ モデルは変更なし（lock 前後の読み取りはモデルでは 1 手。表テストで割込みを再現する）。
+
+## codex review 7 回目（head 3fb449ff1）4件への対応
+
+仕様は spec.md (t)〜(w)。
+
+1. 引き継ぎ理由の自由文は Notes・summary・連鎖記録・起動プロンプトへ写さず、固定の区分（利用枠・得意分野・本人の依頼、ほかは区分なし）だけを書く。日本語だけの認証情報は文字の許可リストでも見分けられないため、6 回目の 1 を置き換える。全文は run の `last-message.md` に残る。
+2. 計画後の本人の禁止で差し替えた Blocked 計画に `:blocked-summary` を含め、保存直後に停止しても summary が `:blocked` になる。
+3. 移譲先の起動プロンプトに理由の区分と、移譲元 run の `last-message.md` のパスを出す。
+4. 承認（Conditions・seal）と未解決のレビュー指摘・gate 再試行数が、実際の担当交代後の移譲先 run の開始時に残ることを runner-test で確かめる。
+
+TLA+ モデルは変更なし（理由の文字列と summary はモデル外）。

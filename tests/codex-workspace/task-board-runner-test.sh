@@ -8485,12 +8485,13 @@ test_handoff_worker_decision() {
   make_fake_codex "${bin}"
   handoff_setup "${vault}" "${id}"
   printf '{"%s" {:count 3}}\n' "${id}" >"${state}/continuation-budget.edn"
-  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 残りは難しい設計判断\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 得意分野: 残りは難しい設計判断\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
     run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
   assert_file_contains "${vault}/Tickets/${id}.md" '^status: ready$'
   assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
   assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::ready.*assignee::codex-sol"
-  assert_file_contains "${vault}/Tickets/${id}.md" '引き継ぎ: codex → codex-sol（担当の判断、理由: 残りは難しい設計判断、連鎖 1/2）'
+  assert_file_contains "${vault}/Tickets/${id}.md" '引き継ぎ: codex → codex-sol（担当の判断、理由: 得意分野、連鎖 1/2）'
+  assert_file_not_contains "${vault}/Tickets/${id}.md" '残りは難しい設計判断'
   assert_ticket_card_rev_match "${vault}" "${id}"
   assert_run_summary_contains "${state}" "${id}" ':handoff {:from "codex", :to "codex-sol"'
   # The budget is carried over, not reset by the change of assignee.
@@ -8501,7 +8502,7 @@ test_handoff_worker_decision() {
     run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
   [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail "expected one start of the new assignee"
   assert_file_contains "${vault}/Tickets/${id}.md" "started from Ready with action implement using codex-sol"
-  assert_file_contains "${vault}/Tickets/${id}.md" '引き継ぎ: codex-sol → codex（担当の判断、理由: CI 修正だけ残る、連鎖 2/2）'
+  assert_file_contains "${vault}/Tickets/${id}.md" '引き継ぎ: codex-sol → codex（担当の判断、理由: 区分なし、連鎖 2/2）'
   assert_file_contains "${state}/continuation-budget.edn" ':count 5'
   # A third handoff exceeds the limit: Blocked / boxp, nobody starts.
   PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: もう一度\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
@@ -8516,10 +8517,40 @@ test_handoff_worker_decision() {
   # Example 10: the Owner assigns again: the chain starts from 0.
   sed -i -e 's/^status: blocked$/status: ready/' -e 's/^assignee: boxp$/assignee: codex-full/' -e 's/^board_rev: .*/board_rev: owner-1/' "${vault}/Tickets/${id}.md"
   write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: handoff]] #ticket status::ready assignee::codex-full rev::owner-1"
-  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 本人の再割当て後\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 本人の依頼: 本人の再割当て後\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
     run_tick "${vault}" "${state}" env >"${tmp}/tick5" 2>&1
-  assert_file_contains "${vault}/Tickets/${id}.md" '理由: 本人の再割当て後、連鎖 1/2）'
+  assert_file_contains "${vault}/Tickets/${id}.md" '理由: 本人の依頼、連鎖 1/2）'
   assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+  # Spec (w): the Owner's approval in Conditions and an unresolved review finding
+  # are still there when the receiver starts, and the gate keeps counting.
+  id=BOXP-872
+  make_fake_gh "${bin}"
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: handoff]] #ticket status::in-progress assignee::codex"
+  write_ticket "${vault}" "${id}" in-progress codex boxp/example
+  env -u CODEX_TASK_BOARD_RUN_ID -u CODEX_TASK_BOARD_TICKET bb "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_todos.bb" \
+    conditions add "${id}" --vault "${vault}" --kind 承認 --text "検証環境での再起動まで可" --source hermes-agent --reply-id r1 >/dev/null
+  PATH="${bin}:$PATH" CODEX_FAKE_REVIEW_MESSAGE=$'CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | src/a.clj:10 | nil deref on empty input' \
+    CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/123\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick6" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" 'レビュー未解決所見 PR https://github.com/boxp/example/pull/123'
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 利用枠: 枠切れ\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick7" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+  grep -A3 '^## Conditions' "${vault}/Tickets/${id}.md" >"${tmp}/conditions-before"
+  grep '^conditions_seal:' "${vault}/Tickets/${id}.md" >"${tmp}/seal-before"
+  PATH="${bin}:$PATH" CODEX_FAKE_PROMPT_LOG="${tmp}/prompt" CODEX_FAKE_HOOK="cp '${vault}/Tickets/${id}.md' '${tmp}/during.md'" \
+    CODEX_FAKE_REVIEW_MESSAGE=$'CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | src/a.clj:10 | nil deref on empty input' \
+    CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/123\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick8" 2>&1
+  assert_file_contains "${tmp}/during.md" 'started from Ready with action implement using codex-sol'
+  assert_file_contains "${tmp}/during.md" 'CD-01【承認】検証環境での再起動まで可'
+  assert_file_contains "${tmp}/during.md" 'レビュー未解決所見 PR https://github.com/boxp/example/pull/123'
+  assert_file_contains "${tmp}/during.md" '^assignee: codex-sol$'
+  grep -A3 '^## Conditions' "${tmp}/during.md" | cmp - "${tmp}/conditions-before" || fail 'the handoff changed Conditions'
+  grep '^conditions_seal:' "${tmp}/during.md" | cmp - "${tmp}/seal-before" || fail 'the handoff changed the Conditions seal'
+  assert_file_contains "${tmp}/prompt" 'This run continues a handoff from codex \(reason: 利用枠, chain 1/2'
+  assert_file_contains "${tmp}/prompt" 'CD-01【承認】検証環境での再起動まで可'
+  assert_file_contains "${tmp}/prompt" 'nil deref on empty input'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'Retrying with Codex instruction 2/2'
+  assert_file_contains "${state}/state.edn" ":agent \"codex-sol\".*:count 2"
 }
 
 # Examples 3 and 8: an Owner-named target restricts the handoff; done and a
