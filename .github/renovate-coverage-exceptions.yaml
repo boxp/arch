@@ -76,6 +76,51 @@ exceptions:
     alternative: 不要 (自 repo の commit で上流の更新が無い)。
     review: 候補に外部 repo の commit を載せるようになったとき。
 
+
+  # 以下 BOXP-916: #15932 に main を取り込んだときに見えた、main 側で新しく入った固定。
+  - path: ansible/roles/crystal701_clock/defaults/main.yml
+    match: '^crystal701_clock_base_video_sha256:'
+    reason: repo に置かない本人の素材動画 (BOXP-878) の照合値。外部依存の版ではない。
+    alternative: 不要 (上流が無い。素材を差し替えるときに手で更新する)。
+    review: 素材動画を外部の配布物から取るようになったとき。
+
+  - path: ansible/roles/crystal701_clock/defaults/main.yml
+    match: '^\s+(archive_sha256|sha256): [0-9a-f]{64}$'
+    reason: >-
+      crystal701_clock_tools の各 tool の取得物 (archive) と展開後の実行ファイルの checksum。
+      Renovate は checksum を更新できず、検査の持ち主判定 (同じ接頭辞) にも当たらない。
+    alternative: >-
+      Babashka / resvg は同じ項目の url を custom.regex (github-releases) で Renovate が追い、その PR
+      (自動 merge しない、manual-review-required) で checksum も更新する。版の無い ffmpeg の URL は
+      上流が変わると checksum 不一致で role が失敗して止まる (fail-closed)。
+    review: tool の取得方法を変えるとき、または ffmpeg を版付きの URL にするとき。
+
+  - path: ansible/roles/crystal701_clock/defaults/main.yml
+    match: '^crystal701_clock_fonts_commit:'
+    reason: >-
+      時計表示の見た目の仕様として固定した google/fonts のフォント (Rajdhani / BIZ UDPGothic) の取得元 commit。
+      フォントは実行コードではなく、上流の更新を追う理由が無い。各フォントの sha256 と組で固定する。
+    alternative: 不要 (フォントの更新を取り込まない設計。取得物は sha256 で fail-closed に照合する)。
+    review: フォントや字形を差し替えるとき。
+
+  - path: docker/vrchat-unity/Dockerfile
+    match: '^ARG (UNITYHUB_VERSION|UNITYHUB_SHA256|UNITY_CLI_VERSION|UNITY_CLI_SHA256|FIREFOX_SHA256)='
+    reason: >-
+      Unity Hub は Xvfb で描画できた Electron 版の最終 3.22.6 に意図して固定 (4.x は黒画面、BOXP-865)。
+      unity-cli は公式 apt (suite unstable) の deb で、Renovate の datasource で追えない。
+      Firefox ESR の sha256 は Renovate では更新できない。
+    alternative: >-
+      Firefox ESR の版は custom.firefox-esr (Mozilla product-details) を Renovate が追い、その PR
+      (自動 merge しない) で FIREFOX_SHA256 も更新する。base image は dockerfile manager が digest で追う。
+      Unity Hub / unity-cli の新版検知は無い (Owner 選択で固定、BOXP-865)。
+    review: Unity Hub 4.x が Xvfb で描画できると確認できたとき、または unity-cli が安定版の配布元を持ったとき。
+
+  - path: docker/vrchat-unity/rootfs/etc/xdg/openbox/menu.xml
+    match: '(<\?xml version="1\.0"|xmlns="http://openbox\.org/3\.4/menu")'
+    reason: XML 宣言の版と openbox menu の名前空間 URI。依存の固定ではない。
+    alternative: 不要 (openbox 本体は base image 側の apt で入る)。
+    review: 不要。
+
 exclude-paths:
   - path: ansible/roles/*/molecule/**
     reason: molecule の試験シナリオが再現する版 (例 kube-apiserver v1.36.1、upgrade 前後の版)。本番に入る版の固定ではない。

@@ -482,6 +482,28 @@
       ],
       depNameTemplate: "renovate",
       datasourceTemplate: "npm"
+    },
+    // BOXP-916: crystal701_clock role が取得する Babashka / resvg (tools の url と archive_sha256 / sha256 を同じ PR で更新する)。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^ansible/roles/crystal701_clock/defaults/main\\.yml$/"],
+      matchStrings: [
+        "url: https://github\\.com/(?<depName>babashka/babashka|linebender/resvg)/releases/download/v(?<currentValue>[0-9.]+)/"
+      ],
+      datasourceTemplate: "github-releases",
+      extractVersionTemplate: "^v(?<version>.*)$"
+    },
+    // BOXP-916: vrchat-unity の Firefox ESR (Mozilla の product-details で ESR 系列の最新版を引く)。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^docker/vrchat-unity/Dockerfile$/"],
+      matchStrings: [
+        "ARG FIREFOX_VERSION=(?<currentValue>[0-9.]+esr)"
+      ],
+      depNameTemplate: "firefox-esr",
+      packageNameTemplate: "firefox-esr",
+      datasourceTemplate: "custom.firefox-esr",
+      versioningTemplate: "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)esr$"
     }
   ],
   customDatasources: {
@@ -490,6 +512,12 @@
       defaultRegistryUrlTemplate: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json",
       format: "json",
       transformTemplates: ["{\"releases\": [{\"version\": version}]}"]
+    },
+    // BOXP-916: Firefox ESR の現行版 (例 153.8.0esr) を release 1 件に変換する。
+    "firefox-esr": {
+      defaultRegistryUrlTemplate: "https://product-details.mozilla.org/1.0/firefox_versions.json",
+      format: "json",
+      transformTemplates: ["{\"releases\": [{\"version\": FIREFOX_ESR}]}"]
     },
     "cursor-agent": {
       defaultRegistryUrlTemplate: "https://cursor.com/install",
@@ -707,6 +735,13 @@
       matchFileNames: ["scripts/renovate-coverage/renovate-version.env"],
       matchPackageNames: ["renovate"],
       schedule: ["before 9am on monday"],
+    },
+    // BOXP-916: checksum を同じ PR で手で更新するため自動 merge しない。
+    {
+      matchManagers: ["custom.regex"],
+      matchFileNames: ["ansible/roles/crystal701_clock/defaults/main.yml", "docker/vrchat-unity/Dockerfile"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
     },
     // pstack は main の commit ごとに PR を作らないよう週 1 回にまとめる。
     {
