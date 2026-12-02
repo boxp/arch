@@ -63,7 +63,7 @@ Task Board runner（`docker/codex-workspace/task-board/task_board_runner.bb`）�
    `<root>/workspaces/<ticket>/` の下にあったことを照合する（BOXP-923）。
 2. その中で、checkout を深い方から別々に取り出して検査時の inode と照合し、残りに空ディレクトリ以外がないことと、
    中で動くプロセスがないことを確かめてから消す。checkout は木ごと、残りは `rmdir`。
-   worktree の登録は書き換えず、rename の前に git の worktree lock を付け、消した後にその lock だけを外す。
+   worktree の登録は書き換えず、rename の前に git の worktree lock を（理由を書き終えてから hard link で）付け、消した後にその lock だけを外す。
    1 つでも違えば元の場所へ戻す（すでに別の物があれば重ねずに置き場へ残し、次の回でまた戻す）。
    gitignore 済みのビルド成果物は checkout ごと消える。checkout の外にファイルがある run は残す。
 3. 5 の後で、その run のブランチ `codex-task-board/<ticket>-<run-id>` を、tip が GitHub 上にあるときだけ

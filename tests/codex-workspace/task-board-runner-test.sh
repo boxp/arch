@@ -4163,10 +4163,10 @@ EOF
     fail "prune-workspaces after a late file failed"
   [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
 
-  # BOXP-320..347: what changes between the last checks and the rename that
+  # BOXP-320..349: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
-  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347; do
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347 BOXP-348 BOXP-349; do
     add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
@@ -4175,7 +4175,23 @@ EOF
   git -C "${source}" worktree remove --force "${ws}/BOXP-337/${old}/ghq/github.com/boxp/example"
   git -C "${source}" worktree add -q --detach --relative-paths "${ws}/BOXP-337/${old}/ghq/github.com/boxp/example" HEAD
   git -C "${source}" worktree lock "${ws}/BOXP-329/${old}/ghq/github.com/boxp/example"
-  CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" \
+  # BOXP-349: the reason of a lock cannot be written (a file size limit stands
+  # for a full disk). Neither a lock nor anything else is left behind.
+  local admin349
+  admin349="$(sed 's/^gitdir: //' "${ws}/BOXP-349/${old}/ghq/github.com/boxp/example/.git")"
+  ls -A "${admin349}" >"${tmp}/admin349.before"
+  (
+    trap '' XFSZ
+    ulimit -f 0
+    CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" TEST_RUNNER="${RUNNER}" TEST_ADMIN="${admin349}" bb -e '
+      (System/setProperty "babashka.file" "/tmp/load-runner.bb")
+      (load-file (System/getenv "TEST_RUNNER"))
+      (System/exit (if (= :failed (try (lock-worktree! (fs/path (System/getenv "TEST_ADMIN")) (fs/path "/box/run-349")) (catch java.io.IOException _ :failed)))
+                     0 1))' >/dev/null 2>&1
+  ) || fail "BOXP-349: expected the lock to fail with an I/O error"
+  ls -A "${admin349}" | cmp -s - "${tmp}/admin349.before" ||
+    fail "BOXP-349: a lock without its reason was left behind"
+  env -C "${tmp}" CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" \
     TEST_RUNNER="${RUNNER}" TEST_WS="${ws}" TEST_OLD="${old}" TEST_TMP="${tmp}" TEST_SOURCE="${source}" bb -e '
     (System/setProperty "babashka.file" "/tmp/load-runner.bb")
     (load-file (System/getenv "TEST_RUNNER"))
@@ -4432,6 +4448,26 @@ EOF
               (assert (not (fs/exists? (fs/path other "run"))))
               (usable "BOXP-341"))
             (finally (fs/delete-tree other)))))
+      ;; A relative board root: cut off, put back by the next pass, deleted.
+      (let [relative (str (fs/relativize (fs/cwd) (fs/real-path (root))))]
+        (with-redefs [root (fn [] relative)]
+          (let [run (fs/path (workspaces-dir) "BOXP-348" (env "TEST_OLD"))
+                delete! #(delete-run-workspace! ctx run (run-identity run) (checkouts-of run))]
+            (assert (and (fs/relative? run) (fs/exists? run)))
+            (with-redefs [restore-quarantined-run! (fn [_] "cut off")
+                          delete-quarantined-run! (fn [& _] "cut off")]
+              (assert (= "cut off cut off" (delete!))))
+            (assert (not (fs/exists? run)))
+            (restore-quarantined-runs!)
+            (assert (= [] (boxes)) "BOXP-348 left in quarantine")
+            (assert (fs/exists? (fs/path run "scratch/clone/nested/.git")))
+            (usable "BOXP-348")
+            (assert (nil? (delete!)))
+            (assert (not (fs/exists? run))))))
+      ;; The reason of a lock could not be written before (see above): no lock
+      ;; is left, so the run goes away as usual.
+      (assert (not (locked? "BOXP-349")))
+      (assert (nil? (attempt "BOXP-349" (fn [_]))))
       ;; Undisturbed runs go away, also one that is a checkout itself.
       (assert (nil? (attempt "BOXP-328" (fn [_]))))
       (git-prune!)

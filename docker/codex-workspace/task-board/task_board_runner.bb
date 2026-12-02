@@ -9299,7 +9299,7 @@
   when `from` is no longer there."
   [ticket-dir from to]
   (let [real (str (fs/path (fs/real-path (workspaces-dir)) (fs/file-name ticket-dir)))
-        relative #(if (= (str ticket-dir) (str (fs/parent %))) (str "./" (fs/file-name %)) (str %))]
+        relative #(if (= (str ticket-dir) (str (fs/parent %))) (str "./" (fs/file-name %)) (str (fs/absolutize %)))]
     (command-result ["sh" "-c" "cd -P -- \"$1\" && [ \"$(pwd -P)\" = \"$2\" ] && mv -nT --no-copy -- \"$3\" \"$4\""
                      "sh" (str ticket-dir) real (relative from) (relative to)])
     (not (fs/exists? from {:nofollow-links true}))))
@@ -9333,15 +9333,19 @@
 ;; look and act without anything happening in between.
 (defn quarantine-lock-reason [box] (str "task-board prune " (fs/file-name box) "\n"))
 
+(defn unfinished-lock [box admin] (fs/path admin (str "task-board-prune-" (fs/file-name box))))
+
 (defn lock-worktree!
-  "False when the registration is locked already."
+  "False when the registration is locked already. The lock appears with its
+  reason in it or not at all: one without could not be told from others' later."
   [admin box]
-  (try
-    (java.nio.file.Files/write (fs/path admin "locked") (.getBytes ^String (quarantine-lock-reason box))
-                               (into-array java.nio.file.OpenOption [java.nio.file.StandardOpenOption/CREATE_NEW
-                                                                     java.nio.file.StandardOpenOption/WRITE]))
-    true
-    (catch java.nio.file.FileAlreadyExistsException _ false)))
+  (let [unfinished (unfinished-lock box admin)]
+    (try
+      (spit (str unfinished) (quarantine-lock-reason box))
+      (fs/create-link (fs/path admin "locked") unfinished)
+      true
+      (catch java.nio.file.FileAlreadyExistsException _ false)
+      (finally (fs/delete-if-exists unfinished)))))
 
 (defn locked-by-box? [box admin]
   (let [locked (fs/path admin "locked")]
@@ -9352,6 +9356,7 @@
   "Takes away the locks `box` put on registrations, and no others."
   [box checkouts]
   (doseq [{:keys [admin]} checkouts :when admin]
+    (fs/delete-if-exists (unfinished-lock box admin))
     (when (locked-by-box? box admin)
       (fs/delete (fs/path admin "locked")))))
 
