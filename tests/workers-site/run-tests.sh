@@ -19,7 +19,7 @@ while (($#)); do
   case "$1" in
     -X) method=$2; shift ;;
     -d | --data) body=$2; shift ;;
-    -H | -m | --max-time | -o | -w) shift ;;
+    -H | -m | --max-time | -o | -w | -D) shift ;;
     https://*) url=$1 ;;
   esac
   shift
@@ -172,6 +172,36 @@ expect "private: preview URLs enabled fails" fails "$subject" private site 'stag
 setup private-noroute GET "$api/accounts/acc/workers/scripts/site/subdomain" '{"success":true,"result":{"enabled":false,"previews_enabled":false}}' \
   GET "$api/zones" "$zone" GET "$api/zones/z1/workers/routes" '{"success":true,"result":[]}'
 expect "private: missing route fails" fails "$subject" private site 'stage.example.test/*'
+
+# rollback: an operator restores a known earlier version of this Worker at 100%.
+v1=0d5e0f6a-1111-4222-8333-944455556666
+setup rollback-ok GET "$api/accounts/acc/workers/scripts/site/versions/$v1" "{\"success\":true,\"result\":{\"id\":\"$v1\"}}" \
+  POST "$api/accounts/acc/workers/scripts/site/deployments" '{"success":true,"result":{"id":"d-new"}}'
+expect "rollback: known version succeeds" "$subject" rollback site "$v1"
+expect "rollback: deploys that version at 100%" \
+  called "POST $api/accounts/acc/workers/scripts/site/deployments {\"strategy\":\"percentage\",\"versions\":[{\"version_id\":\"$v1\",\"percentage\":100}]}"
+
+setup rollback-bad-id POST "$api/accounts/acc/workers/scripts/site/deployments" '{"success":true,"result":{}}'
+expect "rollback: a value that is not a version id fails" fails "$subject" rollback site 'v1; rm -rf /'
+expect "rollback: empty version id fails" fails "$subject" rollback site ''
+expect "rollback: nothing deployed for a bad id" not_called POST
+
+setup rollback-unknown GET "$api/accounts/acc/workers/scripts/site/versions/*" \
+  '{"success":false,"errors":[{"code":10007,"message":"version not found"}]}' \
+  POST "$api/accounts/acc/workers/scripts/site/deployments" '{"success":true,"result":{}}'
+expect "rollback: a version of another Worker or none fails" fails "$subject" rollback site "$v1"
+expect "rollback: nothing deployed for an unknown version" not_called POST
+
+# served: Pages adds access-control-allow-origin to every response and Workers Static Assets
+# does not, so its presence means the hostname is still answered by Pages.
+worker_headers=$'HTTP/2 200\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\n\r\n'
+pages_headers=$'HTTP/2 200\r\ncontent-type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\n\r\n'
+setup served-ok GET 'https://example.test/' "$worker_headers" GET 'https://www.example.test/' "$worker_headers"
+expect "served: Worker answers on every URL" "$subject" served site https://example.test/ https://www.example.test/
+setup served-pages GET 'https://example.test/' "$worker_headers" GET 'https://www.example.test/' "$pages_headers"
+expect "served: one URL still on Pages fails" fails "$subject" served site https://example.test/ https://www.example.test/
+setup served-down GET 'https://example.test/' "$worker_headers"
+expect "served: an unreachable URL fails" fails "$subject" served site https://example.test/ https://www.example.test/
 
 echo "failures: $failures"
 [ "$failures" = 0 ]

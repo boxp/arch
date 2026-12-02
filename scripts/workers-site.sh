@@ -12,6 +12,10 @@
 #     この Worker を指す ROUTE_PATTERN の route を消す（Pages への切り戻し）。
 #   workers-site.sh private SCRIPT [ROUTE_PATTERN...]
 #     workers.dev と preview URL が無効で、各 ROUTE_PATTERN がこの Worker を指すことを読み返す。
+#   workers-site.sh rollback SCRIPT VERSION
+#     VERSION（この Worker の version id）を 100% で配信する（手動の戻し）。
+#   workers-site.sh served SCRIPT URL...
+#     各 URL の応答に Pages の既定ヘッダー access-control-allow-origin が無いこと（= Worker が応答）を確かめる。
 #
 # CLOUDFLARE_API_TOKEN と CLOUDFLARE_ACCOUNT_ID を環境変数で受け取る。zone は ZONE_NAME（既定 b0xp.io）。
 set -euo pipefail
@@ -77,7 +81,7 @@ remove_routes() {
   return "$failed"
 }
 
-cmd=${1:?usage: workers-site.sh record|verify|fallback|private SCRIPT ...}
+cmd=${1:?usage: workers-site.sh record|verify|fallback|private|rollback|served SCRIPT ...}
 script=${2:?script}
 shift 2
 
@@ -141,6 +145,41 @@ case "$cmd" in
       exit 2
     }
     remove_routes "$script" "$@"
+    ;;
+  rollback)
+    version=${1:-}
+    [[ "$version" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || {
+      echo "not a version id: '${version}'" >&2
+      exit 2
+    }
+    api GET "$(script_path "$script")/versions/${version}" >/dev/null || {
+      echo "version ${version} is not a version of ${script}" >&2
+      exit 1
+    }
+    body=$(jq -cn --arg v "$version" '{strategy:"percentage",versions:[{version_id:$v,percentage:100}]}')
+    api POST "$(script_path "$script")/deployments" "$body" >/dev/null
+    echo "${script} serves version ${version} at 100%"
+    summary "## Rolled back by hand" "\`${script}\` serves version \`${version}\`"
+    ;;
+  served)
+    (($#)) || {
+      echo "served needs at least one URL" >&2
+      exit 2
+    }
+    failed=0
+    for url in "$@"; do
+      if ! headers=$(curl -sS -m 20 -o /dev/null -D - -H 'Cache-Control: no-cache' "$url"); then
+        echo "FAIL ${url} did not answer" >&2
+        failed=1
+      elif grep -qi '^access-control-allow-origin:' <<<"$headers"; then
+        echo "FAIL ${url} is still answered by Pages (access-control-allow-origin present)" >&2
+        failed=1
+      else
+        echo "PASS ${url} is answered by ${script} (no Pages default header)"
+      fi
+    done
+    [ "$failed" = 0 ] || summary "## Not served by the Worker" "a URL is still answered by Pages or did not answer"
+    exit "$failed"
     ;;
   private)
     failures=0
