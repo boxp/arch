@@ -11,6 +11,9 @@
   {"Backlog" "backlog"
    "Ready" "ready"
    "In Progress" "in-progress"
+   ;; BOXP-883: a card waiting for a machine-checkable condition (time, other
+   ;; tickets). Never started (`candidate-action`); only the wait sweep moves it.
+   "Waiting" "waiting"
    "Blocked" "blocked"
    "Done" "done"})
 
@@ -27,14 +30,14 @@
 (def default-vault "/home/boxp/Documents/obsidian-headless/BOXP")
 (def default-root "/home/boxp/.codex-task-board")
 (def assignee->model
-  ;; Model performance order: gpt-6-astra > gpt-6.1-sol > gpt-6.1-terra > gpt-5.6-luna.
+  ;; Model performance order: gpt-6-astra > gpt-6.2-sol > gpt-6.1-terra > gpt-5.6-luna.
   ;; codex (default) / codex-terra route to GPT-6.1 Terra, the cost-efficient default.
-  ;; codex-sol / codex-full route to gpt-6.1-sol (GPT-6.1 Sol, nearly matches Astra at lower cost; complex tasks only).
+  ;; codex-sol / codex-full route to gpt-6.2-sol (GPT-6.2 Sol, BOXP-881; rollback target gpt-6.1-sol; complex tasks only).
   ;; codex-mini routes to Luna (lightweight tier).
   ;; codex-astra routes to gpt-6-astra (GPT-6 generation, most capable, highest cost).
   {"codex"       "gpt-6.1-terra"
-   "codex-sol"   "gpt-6.1-sol"
-   "codex-full"  "gpt-6.1-sol"
+   "codex-sol"   "gpt-6.2-sol"
+   "codex-full"  "gpt-6.2-sol"
    "codex-terra" "gpt-6.1-terra"
    "codex-mini"  "gpt-5.6-luna"
    "codex-astra" "gpt-6-astra"})
@@ -48,7 +51,7 @@
 ;; gpt-6-astra supports only low/medium/high reasoning efforts.
 (def astra-reasoning-levels #{"low" "medium" "high"})
 
-;; gpt-6.1-sol rejects minimal; runner exposes low/medium/high/xhigh.
+;; gpt-6.2-sol (like gpt-6.1-sol) has no minimal effort; runner exposes low/medium/high/xhigh.
 (def sol-reasoning-levels #{"low" "medium" "high" "xhigh"})
 
 ;; Per-assignee override; assignees not listed here accept all reasoning-levels.
@@ -132,6 +135,17 @@
     (try
       (when @events-module-loaded?
         ((resolve 'task-board-events/record-run-event!) ticket-id run-id from-status to-status result))
+      (catch Exception e
+        (log! (str "event outbox record failed for " ticket-id "/" run-id ": " (.getMessage e)))))))
+
+(defn record-fallback-waiting-event!
+  "BOXP-903 N6: the one event of a run that entered Waiting on a time-less
+  external hold (spec 14 C5'). Same failure handling as the run events."
+  [ticket-id run-id from-status]
+  (when (= "true" (env "CODEX_TASK_BOARD_EVENTS_ENABLED" "true"))
+    (try
+      (when @events-module-loaded?
+        ((resolve 'task-board-events/record-fallback-waiting-event!) ticket-id run-id from-status))
       (catch Exception e
         (log! (str "event outbox record failed for " ticket-id "/" run-id ": " (.getMessage e)))))))
 
@@ -295,6 +309,7 @@
   (if (#{"ready" "review" "blocked"} status) "in-progress" status))
 
 (def ai-ops-metrics-last-ms (atom 0))
+(declare write-wait-metrics!)
 
 (defn maybe-write-ai-ops-metrics!
   ;; sync? (one-shot `tick`): Babashka exits without waiting for futures, so the
@@ -326,7 +341,10 @@
         (when (and (not= "false" (env "CODEX_TASK_BOARD_AGENT_AUTH_METRICS" "true"))
                    @agent-auth-module-loaded?)
           ((resolve 'agent-auth-expiry/write-metrics!) (root)))
-        (catch Exception _ (log! "agent auth metrics write failed")))))))
+        (catch Exception _ (log! "agent auth metrics write failed")))
+      ;; BOXP-883 spec 7: Waiting observation (ai-ops/wait.prom).
+      (when-not (= "false" (env "CODEX_TASK_BOARD_WAIT_METRICS" "true"))
+        (write-wait-metrics!))))))
 
 ;; BOXP-737 (spec R13): lock layers. Outer locks (gate budget, owner lock guard)
 ;; -> ticket guard -> inner locks (recheck reservations, same-file review
@@ -1071,7 +1089,9 @@
         line (replace-or-add-attr line "status" status)
         line (if (= "done" status)
                (if (attr-value line "done") line (replace-or-add-attr line "done" (today)))
-               (remove-attr line "done"))]
+               (remove-attr line "done"))
+        ;; BOXP-883: the wait summary belongs to the Waiting lane only.
+        line (if (= "waiting" status) line (remove-attr line "wait"))]
     line))
 
 (defn insert-after-heading [lines lane new-line]
@@ -1113,10 +1133,21 @@
   [ticket-id target-status message]
   (throw (ex-info message {:type :board-conflict :ticket ticket-id :target-status target-status})))
 
+(def ^:dynamic *expect-card*
+  "BOXP-883: when bound to [status rev], `move-card!` and `update-frontmatter!`
+  write only if the card (resp. the ticket) is still at that lane and revision,
+  checked under the lock the helper writes with. A helper move that lands in the
+  middle of a wait sweep is then never overwritten; the next sweep sees it."
+  nil)
+
+(defn expectation-failed! [ticket-id what]
+  (throw (ex-info (str ticket-id " changed during the wait sweep (" what ")") {:type :board-conflict :ticket ticket-id})))
+
 (defn move-card!
   ([ticket-id target-status] (move-card! ticket-id target-status nil))
   ([ticket-id target-status assignee] (move-card! ticket-id target-status assignee nil))
-  ([ticket-id target-status assignee rev]
+  ([ticket-id target-status assignee rev] (move-card! ticket-id target-status assignee rev nil))
+  ([ticket-id target-status assignee rev attrs]
   (locking board-mutex
     (with-vault-writer-lock
      (fn []
@@ -1130,10 +1161,13 @@
                              (board-conflict! ticket-id target-status (str "invalid target status: " target-status)))]
          (when-not card
            (board-conflict! ticket-id target-status (str "ticket card not found: " ticket-id)))
+         (when-let [[status rev] *expect-card*]
+           (when-not (and (= status (:status card)) (= rev (card-rev card))) (expectation-failed! ticket-id "card")))
          (let [new-line (cond-> (normalize-card-line (:line card) target-status)
                           assignee (replace-or-add-attr "assignee" assignee)
                           (= ::remove-rev rev) (remove-attr "rev")
                           (string? rev) (replace-or-add-attr "rev" rev))
+               new-line (reduce (fn [l [k v]] (replace-or-add-attr l k v)) new-line attrs)
                without (remove-index lines (:idx card))
                moved (insert-after-heading without target-lane new-line)]
            (record-superseded-card-line! ticket-id card new-line)
@@ -1327,6 +1361,9 @@
              before (subvec lines 0 (inc end))
              body (subvec lines (inc end))
              fm-lines (subvec before 1 end)
+             _ (when-let [[status rev] *expect-card*]
+                 (let [fm (frontmatter-map lines)]
+                   (when-not (and (= status (:status fm)) (= rev (:board_rev fm))) (expectation-failed! ticket-id "frontmatter"))))
              new-fm (reduce (fn [acc [k v]] (set-frontmatter-key acc k v))
                             fm-lines
                             updates)
@@ -1673,7 +1710,7 @@
 ;; already cleaned up before the next poll, and it survives a restart.
 (declare result-marker write-edn-atomically! mark-run!)
 
-(def held-final-results #{"done" "blocked"})
+(def held-final-results #{"done" "blocked" "waiting"})
 
 (defn applied-run-result
   "The result the runner applies for `run-id`, not the raw marker: a TODO gate
@@ -1723,8 +1760,10 @@
         ;; assignee so failed and blocked runs remain attributable in history.
         ;; `:shutdown` is written by the terminating runner itself; keep it when
         ;; the next owner re-marks the same run as interrupted.
+        ;; `:agent-plugins` (BOXP-851 spec rule 7) marks a plugin-trial run and must
+        ;; survive the later blocked/held rewrite.
         previous-agent (try
-                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source
+                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source :agent-plugins :codex-plugins
                                                               :hold-released-at :hold-released-lanes])
                          (catch Exception _ {}))
         summary (merge previous-agent
@@ -3047,7 +3086,7 @@
        "- Minimize fable token and limit consumption. Keep your own work focused on short judgment, routing, review perspective, and concise direction.\n"
        (if (delegation-optional-for? "fable")
          optional-delegation-policy-line
-         (str "- Delegate long investigation, implementation, file editing, and test execution to Codex whenever practical. If no explicit Codex model is supplied, use the default Codex route: gpt-6.1-terra (cost-efficient), unless CODEX_TASK_BOARD_MODEL overrides it. Reserve gpt-6.1-sol (via codex-sol/codex-full assignees) for high-complexity tasks. Reserve gpt-6-astra (via codex-astra assignee) for the most demanding tasks requiring the highest capability. Use the prepared workspace and repository worktrees from this prompt.\n"
+         (str "- Delegate long investigation, implementation, file editing, and test execution to Codex whenever practical. If no explicit Codex model is supplied, use the default Codex route: gpt-6.1-terra (cost-efficient), unless CODEX_TASK_BOARD_MODEL overrides it. Reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity tasks. Reserve gpt-6-astra (via codex-astra assignee) for the most demanding tasks requiring the highest capability. Use the prepared workspace and repository worktrees from this prompt.\n"
               "- If delegation is unavailable, report blocked. Do not fall back to another API key.\n"))
        "- If Codex is delegated work, preserve the Task Board runner contract: include a concise delegated-work summary in your final response and end with exactly one TASK_BOARD_RESULT marker that the runner can parse.\n"
        "- For repository changes, make sure a GitHub PR URL is included before returning TASK_BOARD_RESULT: continue. If no repository changes were made, include TASK_BOARD_REVIEW_PR: none.\n"
@@ -3059,7 +3098,7 @@
        (when (delegation-optional-for? agent)
          optional-delegation-policy-line)
        (when (and (contains? #{"claude-fable" "claude-opus"} agent) (not (delegation-optional-for? agent)))
-         (str "- Delegate independent investigation, implementation, file editing, and test execution to Codex whenever practical. Use the default Codex route (gpt-6.1-terra, unless CODEX_TASK_BOARD_MODEL overrides it); reserve gpt-6.1-sol for high-complexity work and gpt-6-astra for the most demanding work. Retain final judgment and verify delegated results.\n"
+         (str "- Delegate independent investigation, implementation, file editing, and test execution to Codex whenever practical. Use the default Codex route (gpt-6.1-terra, unless CODEX_TASK_BOARD_MODEL overrides it); reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity work and gpt-6-astra for the most demanding work. Retain final judgment and verify delegated results.\n"
               "- If delegation is unavailable, report blocked. Do not fall back to another API key.\n"))
        "- Preserve the Task Board runner contract: include a concise work summary in your final response and end with exactly one TASK_BOARD_RESULT marker that the runner can parse.\n"
        "- For repository changes, make sure a GitHub PR URL is included before returning TASK_BOARD_RESULT: continue. If no repository changes were made, include TASK_BOARD_REVIEW_PR: none.\n\n"))
@@ -3105,6 +3144,140 @@
          "- The Task Board runner contract comes first: the ticket's Conditions, the approved scope, the PR gates and merge rules, the TODO commands and exactly one TASK_BOARD_RESULT marker. Where a plugin playbook says otherwise (shipping, autopilot, autonomous run, never-block-on-the-human, landing a stack), follow this prompt.\n"
          "- Do not run setup-pstack or write ~/.claude/rules, and do not follow plugin advice that adds cost or permission: no fast mode, no non-Claude model panels, no new billing.\n\n")))
 
+;; BOXP-908: the same pinned plugin for Codex that writes code (vault spec
+;; Projects/task-board-agent-plugins/spec.md, "Codex 経路"). Codex reads the
+;; official `.claude-plugin` tree natively from its plugin cache; the runner keeps
+;; an unchanged copy under its own namespace and enables it per session with -c.
+;; `agent-plugins` (Claude Code) is a different key and is not read here.
+(def codex-plugin-namespace "codex-task-board")
+(def codex-plugin-actions #{:implement :review-fix :blocked-retry})
+
+;; The installed plan of the current run, read by prompt-for (nil elsewhere).
+(def ^:dynamic *codex-plugin-plan* nil)
+
+(defn codex-home []
+  (env "CODEX_HOME" (str (System/getProperty "user.home") "/.codex")))
+
+(defn- direct-codex-route? [agent]
+  (and (some? (parse-codex-assignee agent))
+       (not (claude-assignee? agent))
+       (not (antigravity-assignee? agent))
+       (not (localllm-assignee? agent))
+       (not= localllm-coder-assignee agent)))
+
+(declare delegation-route?)
+
+(defn- plugin-source-commit [dir]
+  (let [f (fs/path dir ".source-commit")]
+    (when (fs/regular-file? f)
+      (let [c (str/trim (slurp (str f)))]
+        (when (re-matches #"[0-9a-f]{40}" c) c)))))
+
+(defn codex-plugin-plan
+  "nil when the ticket asks for no Codex plugin; otherwise which requested
+  plugins Codex loads in this run, for which targets (direct run, delegated
+  children), and why the others are skipped. Does not touch the cache."
+  [agent action ticket-fm]
+  (let [requested (->> (str/split (str/replace (str (:codex-plugins ticket-fm)) #"[\"'\[\]]" " ") #"[,\s]+")
+                       (remove str/blank?)
+                       distinct
+                       vec)]
+    (when (seq requested)
+      (let [targets (cond-> []
+                      (direct-codex-route? agent) (conj "direct")
+                      (delegation-route? agent) (conj "delegated"))
+            decide (fn [name]
+                     (let [dir (str (fs/path (agent-plugin-root) name))]
+                       (cond (not (contains? codex-plugin-actions action)) {:name name :reason "not-implementation-action"}
+                             (empty? targets) {:name name :reason "no-codex-route"}
+                             (not (contains? agent-plugin-names name)) {:name name :reason "unknown-name"}
+                             (not (and (fs/regular-file? (fs/path dir ".claude-plugin" "plugin.json"))
+                                       (plugin-source-commit dir)))
+                             {:name name :reason "not-installed"}
+                             :else {:name name :dir dir :commit (plugin-source-commit dir)})))
+            decisions (map decide requested)]
+        {:requested requested
+         :loaded (vec (keep #(when (:dir %) (:name %)) decisions))
+         :skipped (vec (remove :dir decisions))
+         :targets targets
+         :sources (vec (filter :dir decisions))}))))
+
+(defn- install-codex-plugin!
+  "Put an unchanged copy of the pinned tree at
+  $CODEX_HOME/plugins/cache/<ns>/<name>/<commit>, keeping only that version.
+  Returns the installed path, or nil on failure."
+  [{:keys [name dir commit]}]
+  (try
+    (let [cache (fs/path (codex-home) "plugins" "cache" codex-plugin-namespace name)
+          target (fs/path cache commit)
+          ready? #(= commit (plugin-source-commit target))]
+      (when-not (ready?)
+        (let [staging-root (fs/path (codex-home) "plugins" ".codex-task-board-staging")
+              _ (fs/create-dirs staging-root)
+              staging (fs/path staging-root (str (java.util.UUID/randomUUID)))]
+          (try
+            (fs/copy-tree dir staging {:copy-attributes true})
+            (fs/create-dirs cache)
+            ;; Another run may have put the same version in place meanwhile.
+            (when-not (ready?)
+              (when (fs/exists? target) (fs/delete-tree target))
+              (try (fs/move staging target {:atomic-move true})
+                   (catch Exception e (when-not (ready?) (throw e)))))
+            (finally (when (fs/exists? staging) (fs/delete-tree staging))))))
+      (when (ready?)
+        (doseq [other (fs/list-dir cache)
+                :when (not= (str (fs/file-name other)) commit)]
+          (fs/delete-tree other))
+        (str target)))
+    (catch Exception e
+      (log! (str "codex plugin install failed for " name ": " (.getMessage e)))
+      nil)))
+
+(defn install-codex-plugins!
+  "Install every loadable plugin of the plan into the Codex cache; a failed copy
+  moves that plugin to :skipped with install-failed. The run always continues."
+  [plan]
+  (when plan
+    (let [results (map (fn [src] (assoc src :path (install-codex-plugin! src))) (:sources plan))
+          ok (filter :path results)
+          failed (remove :path results)]
+      (-> plan
+          (assoc :loaded (vec (map :name ok))
+                 :sources (vec ok))
+          (update :skipped into (map (fn [s] {:name (:name s) :reason "install-failed"}) failed))))))
+
+(defn- codex-plugin-ids [plan]
+  (vec (for [n (:loaded plan)] (str n "@" codex-plugin-namespace))))
+
+(defn codex-plugin-args [plan]
+  (if (some #{"direct"} (:targets plan))
+    (vec (mapcat (fn [id] ["-c" (str "plugins." id ".enabled=true")]) (codex-plugin-ids plan)))
+    []))
+
+(defn codex-plugin-env [plan]
+  (if (and (some #{"delegated"} (:targets plan)) (seq (:loaded plan)))
+    {"TASK_BOARD_DELEGATION_CODEX_PLUGINS" (str/join "," (codex-plugin-ids plan))}
+    {}))
+
+(defn codex-plugin-prompt [plan]
+  (when (seq (:loaded plan))
+    (let [direct? (some #{"direct"} (:targets plan))
+          delegated? (some #{"delegated"} (:targets plan))]
+      (str (when direct?
+             (str "Codex plugins loaded for this run only: " (str/join ", " (:loaded plan)) ".\n"
+                  (when (some #{"pstack"} (:loaded plan))
+                    (let [src (first (filter #(= "pstack" (:name %)) (:sources plan)))]
+                      (str "- pstack (Poteto's official pstack, pinned copy " (:commit src) ") is listed in your skills as pstack:<name>; "
+                           "read its SKILL.md under " (codex-home) "/plugins/cache/" codex-plugin-namespace "/pstack/" (:commit src) "/skills/<name>/SKILL.md. "
+                           "Its skills are written for Cursor/Claude Code: map tool names to your own tools.\n")))
+                  "- Use a plugin skill only when it fits this task, and name the skills you used in your final summary.\n"
+                  "- The Task Board runner contract comes first: the ticket's Conditions, the approved scope, the PR gates and merge rules, the TODO commands and exactly one TASK_BOARD_RESULT marker. Where a plugin playbook says otherwise (shipping, autopilot, autonomous run, never-block-on-the-human, landing a stack), follow this prompt.\n"
+                  "- Do not run setup-pstack or write ~/.claude or ~/.cursor rules, and do not follow plugin advice that adds cost or permission: no fast mode, no other model panels, no new billing.\n"))
+           (when delegated?
+             (str "- Codex children you delegate with the Task Board delegation helper in this run get "
+                  (str/join ", " (:loaded plan)) " (pinned) loaded; this does not change your own tools.\n"))
+           "\n"))))
+
 (defn antigravity-policy-prompt [agent]
   (str "Antigravity CLI routing policy:\n"
        "- You are the " agent " entry point for this Task Board run: the Owner's runner script started the official Antigravity CLI directly in headless mode.\n"
@@ -3149,6 +3322,28 @@
 (def spec-first-standard-note "Projects/lean-spec-driven-testing/standard.md")
 (def spec-index-module-path "/opt/codex-workspace/task-board/spec_index.bb")
 
+(declare waiting-lane-enabled? blocked-owner-only?)
+(def legacy-result-marker-contract
+  "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, or TASK_BOARD_RESULT: blocked\nWhen returning blocked, also add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\nIf you return blocked only because time must pass (observation window, scheduled job, rollout), also add exactly one line TASK_BOARD_RECHECK_AT: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead; the runner stores a recheck reservation and hands the card back to you as blocked-retry at that time without Owner action. Do not register your own cron for it.\n")
+
+(defn result-marker-contract
+  "The final-marker contract of implement / blocked-retry / review-fix runs.
+  BOXP-883 S3: with the Waiting flag on, a stop the runner can check by itself
+  (a time, other tickets reaching Done) is `waiting`; blocked is for the Owner."
+  []
+  (if-not (waiting-lane-enabled?)
+    legacy-result-marker-contract
+    (str "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, TASK_BOARD_RESULT: waiting, or TASK_BOARD_RESULT: blocked\n"
+         "Return waiting when the work can only continue after a condition the runner checks by itself: a time (observation window, scheduled job, rollout) or other tickets reaching Done. Add TASK_BOARD_WAIT_UNTIL: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead and/or TASK_BOARD_WAIT_FOR: BOXP-N[, BOXP-M] (at most 5 tickets, optionally TASK_BOARD_WAIT_DEADLINE: <UTC ISO-8601 instant> between 1 hour and 14 days ahead; without it the deadline is 14 days). The card moves to Waiting with you as assignee, no one is notified, and the runner hands it back to you once when every condition holds; "
+         (if (blocked-owner-only?)
+           "a dependency still open at the deadline, or deleted, hands the card back to you as Ready: then proceed without it, wait again with a new deadline, or return blocked owner-decision if only the Owner can settle it. "
+           "a dependency still open at the deadline goes to the Owner instead. ")
+         "Before returning waiting, append to Notes what you wait for and what the next run checks. Do not register your own cron for it.\n"
+         (if (blocked-owner-only?)
+           (str "Waiting on an external system or person that needs no Owner action is not an Owner block: if you know when to check again, return waiting with TASK_BOARD_WAIT_UNTIL; if you do not know a time, return blocked with TASK_BOARD_WAIT_REASON: external-hold and no time, which the runner turns into waiting with a 24-hour recheck (the Owner is not asked). Never return waiting without a time or ticket condition: it is only retried after 1 hour and repeated retries end in the Owner's Blocked. A run whose process fails is handed back to you after 1 hour (after the usage-limit reset when a limit stopped it).\n"
+                "Return blocked only when only the Owner can act (a decision, acceptance, input, physical check or permission; work outside the approved scope; raising a retry or budget limit), or as the timeless external-hold above: add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\n")
+           "Return blocked only when the Owner must decide, accept or act (or the work is outside the approved scope, or failed in a way you cannot recover): add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\n"))))
+
 (defn spec-first-contract-prompt
   "BOXP-673: the standard order of work for new behaviour and behaviour changes. It asks
   for a stated reason when the order does not apply, never for a Lean file as a form.
@@ -3187,15 +3382,23 @@
        "If one lower-cost Codex child clearly helps, `python3 " delegation-helper " run` with the subtask on stdin is still available (one attempt per run, it stops itself after 30 minutes); verify its result. "
        "Never substitute another API key or account.\n\n"))
 
-(def lane-contract
+(defn lane-contract []
   ;; BOXP-395: there is no Review lane. PR code review and the runner's gates remain.
   (str "Task Board contract: a run ending is not the task ending, and the board has no Review lane (PR code review and the runner's independent gates remain).\n"
        "- continue: approved work remains and you can keep going. The runner evaluates the PR gates (draft, mergeability, CI, codex review) for every PR URL in your final message; on a pass the card returns to Ready with the same assignee and you continue in the next run without waiting for a person.\n"
        "- Code review, fixes, merge, and deployment/verification inside the approved scope are part of this work. Merge only after the gates passed for the PR's current head and you confirmed approved scope, latest head, required CI, branch protection, and no unresolved P0/P1; GitHub mergeable=true alone is not enough.\n"
        "- done: the original request's goal is demonstrated with evidence. A merge alone does not prove deployment or acceptance. If the work became unnecessary or moved to a successor, say so with the reason and successor; do not present it as achieved.\n"
-       "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an external dependency, an unrecoverable failure or a finite retry limit. Before returning it, append to Notes: reason, required input or clearing condition, who resolves it, and the next action after it clears. 'PR created', 'reported', or fixable review findings are not blockers.\n"
+       (if (and (waiting-lane-enabled?) (blocked-owner-only?))
+         "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an unrecoverable failure or a finite retry limit (waiting on an external system or person is waiting, or a timeless external-hold that the runner turns into waiting). "
+         "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an external dependency, an unrecoverable failure or a finite retry limit. ")
+       "Before returning it, append to Notes: reason, required input or clearing condition, who resolves it, and the next action after it clears. 'PR created', 'reported', or fixable review findings are not blockers.\n"
        "- Outside the approved scope, or anything needing new permission, billing or an unapproved production change: do not perform it; return blocked.\n"
-       "- Do not return continue just to wait for time to pass or an outside event: the next run starts right away and automatic continuations are limited. Return blocked and give the clearing condition.\n"))
+       "- Do not return continue just to wait for time to pass or an outside event: the next run starts right away and automatic continuations are limited. "
+       (if (waiting-lane-enabled?)
+         (if (blocked-owner-only?)
+           "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when only the Owner can act.\n"
+           "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when the Owner or an outside person must act.\n")
+         "Return blocked and give the clearing condition.\n")))
 
 (defn continuation-gate-prompt
   "Tell a continuation run which PR heads the runner's gates passed, so a merge
@@ -3583,6 +3786,7 @@
                     (when (= "fable" agent) (fable-policy-prompt))
                     (when (contains? claude-roles agent) (claude-policy-prompt agent))
                     (agent-plugin-prompt (agent-plugin-plan agent (frontmatter-map (vec (str/split-lines ticket-text)))))
+                    (codex-plugin-prompt *codex-plugin-plan*)
                     (when (antigravity-assignee? agent) (antigravity-policy-prompt agent))
                     (when (contains? #{"codex-sol" "codex-full"} base-agent) (codex-sol-policy-prompt agent))
                     (when (= "codex-astra" base-agent) (codex-astra-policy-prompt agent))
@@ -3604,7 +3808,7 @@
                              "When repository changes are part of the work, create or update a GitHub PR before returning TASK_BOARD_RESULT: continue.\n"
                              "If you return TASK_BOARD_RESULT: continue, include either a GitHub PR URL or exactly one line TASK_BOARD_REVIEW_PR: none when no repository changes were made.\n"
                              (continuation-gate-prompt ticket-id)
-                             lane-contract)]
+                             (lane-contract))]
     (case action
       :groom
       (str common
@@ -3624,7 +3828,7 @@
            (append-note-instruction agent ticket-id)
            (conflict-declare-instruction ticket-id)
            review-contract
-           "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, or TASK_BOARD_RESULT: blocked\nWhen returning blocked, also add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\nIf you return blocked only because time must pass (observation window, scheduled job, rollout), also add exactly one line TASK_BOARD_RECHECK_AT: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead; the runner stores a recheck reservation and hands the card back to you as blocked-retry at that time without Owner action. Do not register your own cron for it.\n")
+           (result-marker-contract))
 
       :blocked-retry
       (str common
@@ -3635,7 +3839,7 @@
            (append-note-instruction agent ticket-id)
            (conflict-declare-instruction ticket-id)
            review-contract
-           "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, or TASK_BOARD_RESULT: blocked\nWhen returning blocked, also add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\nIf you return blocked only because time must pass (observation window, scheduled job, rollout), also add exactly one line TASK_BOARD_RECHECK_AT: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead; the runner stores a recheck reservation and hands the card back to you as blocked-retry at that time without Owner action. Do not register your own cron for it.\n")
+           (result-marker-contract))
 
       :implement
       (str common
@@ -3646,16 +3850,22 @@
            (append-note-instruction agent ticket-id)
            (conflict-declare-instruction ticket-id)
            review-contract
-           "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, or TASK_BOARD_RESULT: blocked\nWhen returning blocked, also add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\nIf you return blocked only because time must pass (observation window, scheduled job, rollout), also add exactly one line TASK_BOARD_RECHECK_AT: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead; the runner stores a recheck reservation and hands the card back to you as blocked-retry at that time without Owner action. Do not register your own cron for it.\n")))))
+           (result-marker-contract))))))
 
+(declare waiting-lane-enabled?)
 (defn normalize-result
   "BOXP-395: `review` is the retired spelling of `continue`. Runs started before
-  the rollout, or agents with an old prompt, may still return it."
+  the rollout, or agents with an old prompt, may still return it. BOXP-883 (S3):
+  `waiting` is read as `blocked` while the Waiting flag is off, so the legacy
+  Blocked + recheck path handles it."
   [result]
-  (if (= "review" result) "continue" result))
+  (cond
+    (= "review" result) "continue"
+    (and (= "waiting" result) (not (waiting-lane-enabled?))) "blocked"
+    :else result))
 
 (defn result-marker [text]
-  (when-let [[_ value] (re-find #"(?im)^TASK_BOARD_RESULT:\s*(done|continue|review|blocked)\s*$" (or text ""))]
+  (when-let [[_ value] (re-find #"(?im)^TASK_BOARD_RESULT:\s*(done|continue|review|blocked|waiting)\s*$" (or text ""))]
     (normalize-result value)))
 
 (defn wait-reason-marker [text]
@@ -4900,12 +5110,15 @@
         evidence-path (str (fs/path dir "delegation.json"))
         ai-ops (fetch-ai-ops-alerts)
         ai-ops-fields (merge (ai-ops-summary-fields ai-ops)
-                             (provider-quota-summary-fields (provider-quota-status agent)))]
+                             (provider-quota-summary-fields (provider-quota-status agent)))
+        ;; BOXP-908: copy the pinned plugin into the Codex cache before the prompt
+        ;; says it is loaded; a failed copy is recorded and the run continues.
+        codex-plan (install-codex-plugins! (codex-plugin-plan agent action (try (ticket-frontmatter ticket-id) (catch Exception _ {}))))]
     (fs/create-dirs dir)
     (when-let [view (and (#{:implement :review-fix :blocked-retry} action) (todo-contract-agent? agent) (todo-view ticket-id))]
       (spit (str (fs/path dir "todo-start.edn")) (pr-str (select-keys view [:rev :mode])))
       (refresh-todo-state! ticket-id))
-    (spit (str prompt-path) (prompt-for action ticket-id lane workspace agent ai-ops))
+    (spit (str prompt-path) (binding [*codex-plugin-plan* codex-plan] (prompt-for action ticket-id lane workspace agent ai-ops)))
     (mark-run! ticket-id run :running (merge {:action action :agent agent :lane lane :started-at (now-str)} ai-ops-fields))
     (let [todo-hooks? (and @todo-module-loaded? (#{:implement :review-fix :blocked-retry} action)
                            (not= "false" (env "CODEX_TASK_BOARD_TODO_HOOKS" "true")))
@@ -4975,6 +5188,9 @@
                    (into (codex-model-profile-args agent))
 
                    true
+                   (into (codex-plugin-args codex-plan))
+
+                   true
                    (conj "-")))
           idle-timeout-seconds (agent-idle-timeout-seconds)
           ;; Fix the account before the process can start using it: events carry
@@ -4989,6 +5205,10 @@
                                                           "TASK_BOARD_DELEGATION_EVIDENCE" evidence-path
                                                           "TASK_BOARD_DELEGATION_ADD_DIRS" (json/generate-string
                                                                                            (vec (cons (vault) (workspace-add-dirs workspace))))}}
+                                       ;; BOXP-908: delegated Codex children get the plugin.
+                                       true
+                                       (update :extra-env merge (codex-plugin-env codex-plan))
+
                                        (claude-assignee? agent)
                                        (assoc :dir (:workspace-dir workspace))
 
@@ -5056,6 +5276,8 @@
           model-info (cond-> model-info
                        plugin-plan
                        (assoc :agent-plugins (dissoc plugin-plan :dirs))
+                       codex-plan
+                       (assoc :codex-plugins (dissoc codex-plan :sources))
                        (antigravity-assignee? agent)
                        (update :antigravity merge (antigravity-model-evidence model-info antigravity-init antigravity-result))
                        (antigravity-assignee? agent)
@@ -5069,7 +5291,7 @@
           delegation-ok? (or (not (delegation-required? agent))
                              (not (zero? raw-exit))
                              shutdown? idle-timeout?
-                             (= "blocked" marker)
+                             (#{"blocked" "waiting"} marker)
                              ;; BOXP-395: continue is not a finished result. A failed attempt stays in
                              ;; the evidence, the next run gets its own, and done still has to verify.
                              ;; The continuation limit keeps this finite.
@@ -5777,6 +5999,10 @@
 
 (defn candidate-action [{:keys [lane status]} assignee]
   (cond
+    ;; BOXP-883 (spec R2): a Waiting card never starts a run, whoever it is
+    ;; assigned to. The wait sweep hands it back through Ready.
+    (= "waiting" status) nil
+
     ;; localllm (BOXP-277) only updates declared vault documents and never runs
     ;; a CLI agent. Every lane with work maps to the single docs-edit action
     ;; (a legacy Review card re-runs with the latest Notes). A Backlog card gets the
@@ -5818,6 +6044,9 @@
       ;; clarified, Blocked when it stopped with a question.
       (= :docs-groom action) (if (= "blocked" result) "blocked" "ready")
       (#{"done" "continue" "blocked" "owner-acceptance"} result) result
+      ;; BOXP-883 (S3): a wait is a stop without PR gates, like blocked; the
+      ;; blocked branch of the lifecycle commit decides Waiting or Blocked.
+      (= "waiting" result) "blocked"
       :else "continue")))
 
 (defn final-status [action result exit review-gate]
@@ -5889,7 +6118,7 @@
            "the run was stopped and will be retried automatically.")
 
       (and (= "blocked" next-status)
-           (not (#{"done" "blocked"} result))
+           (not (#{"done" "blocked" "waiting"} result))
            (not (:ok? review-gate)))
       (str base " Review gate failed"
            (when-let [gate (:gate review-gate)]
@@ -5923,6 +6152,7 @@
       :else
       base)))
 
+(declare wait-blocker-contracts)
 (defn blocker-contract
   "BOXP-395: every Blocked transition names the input it needs, who resolves it
   and what happens next. Fixed strings per category; never agent output."
@@ -5933,7 +6163,9 @@
           "todo-gate-exhausted" ["未受領 TODO の確認と続行可否" "boxp" "担当を戻して再開"]
           "continuation-limit" ["自動継続上限の原因確認と続行可否" "boxp" "続行するなら Blocked のまま担当を戻す（blocked-retry で継続回数を再設定）"]
           "gate-failure-budget-exhausted" ["Owner の ticket gate-budget-grant" "boxp" "ticket grant 後に担当を戻すと再開"]
-          ["参照先の run artifacts を確認し原因を解消" "boxp" "解消後に担当を戻すと blocked-retry で再開"])]
+          (if-let [[needed next-action] (get wait-blocker-contracts category)]
+            [needed "boxp" next-action]
+            ["参照先の run artifacts を確認し原因を解消" "boxp" "解消後に担当を戻すと blocked-retry で再開"]))]
     (str "; needed-input=" needed "; resolver=" resolver "; next-action=" next-action)))
 
 (defn sanitize-blocker-reason [reason]
@@ -6266,10 +6498,18 @@
            results))))))
 
 
+(def ^:dynamic *wait-blocker*
+  "BOXP-883 (S3): {:category :reason} when a run's wait could not enter
+  Waiting (spec 6: wait-condition-invalid, wait-chain-limit, wait-record-failed)."
+  nil)
+
 (defn blocker-category [result exit review-gate exception]
   (cond
     exception "runner-internal-error"
+    ;; BOXP-903 T1: a process failure that could not wait keeps its wait category.
+    *wait-blocker* (:category *wait-blocker*)
     (not (zero? (long (or exit 0)))) "agent-process-error"
+    (= "waiting" result) "wait-condition-invalid"
     (:todo-gate-exhausted? review-gate) "todo-gate-exhausted"
     (= "blocked" result) "agent-reported-blocked"
     (:continuation-exhausted? review-gate) "continuation-limit"
@@ -6285,8 +6525,9 @@
   ;; summaries.  Those strings are untrusted and can contain credentials.
   (cond
     exception "Runner internal error; inspect the referenced run artifacts."
+    *wait-blocker* (:reason *wait-blocker*)
     (not (zero? (long (or exit 0)))) "Agent process exited unsuccessfully; inspect the referenced run artifacts."
-    (:todo-gate-exhausted? review-gate) "TODO gate continuation limit reached."
+    (= "waiting" result) "The wait conditions could not be read."
     (= "blocked" result) "Agent reported blocked; inspect the referenced run artifacts."
     (:continuation-exhausted? review-gate) (:message review-gate)
     (:gate-budget-report review-gate) (:gate-budget-report review-gate)
@@ -6299,7 +6540,7 @@
   "The safe reason, naming the provider limit when one stopped the process. The
   category stays agent-process-error so the observed category enums do not change."
   [ticket-id run-id result exit review-gate exception]
-  (or (when (and (nil? exception) (not (zero? (long (or exit 0)))))
+  (or (when (and (nil? exception) (nil? *wait-blocker*) (not (zero? (long (or exit 0)))))
         (when-let [limit (run-provider-rate-limit (fs/path (run-dir ticket-id run-id) "events.jsonl"))]
           ((resolve 'ai-provider-quota/run-rate-limit-reason) limit)))
       (blocker-safe-reason result exit review-gate exception)))
@@ -6410,7 +6651,7 @@
       (let [db (read-rechecks) r (get db ticket)]
         (when (and (contains? #{:fired :firing} (:state r)) (= rev (:fired-rev r)))
           (write-rechecks! (assoc db ticket (assoc r :state :consumed :consumed-run-id run-id)))
-          (update-frontmatter! ticket {:recheck_state "consumed"})
+          (update-frontmatter! ticket (if (= :waiting (:lane r)) {:wait_state "consumed"} {:recheck_state "consumed"}))
           true)))))
 (defn prepare-blocked-retry! [ticket rev run-id]
   (when-not (consume-recheck! ticket rev run-id)
@@ -6435,7 +6676,8 @@
   ;; (the lifecycle commit's order) and act only if the reservation is still
   ;; the one that was read.
   (doseq [[ticket r0] (with-recheck-lock read-rechecks)
-          :when (and (recheck-due? r0)
+          ;; BOXP-883: Waiting-lane records have their own sweep (`sweep-waits!`).
+          :when (and (not= :waiting (:lane r0)) (recheck-due? r0)
                      (or (nil? @only-ticket) (= @only-ticket ticket)))]
     (try
       (with-ticket-lock-guard ticket
@@ -6479,6 +6721,961 @@
           (catch Exception e
             (log! (str "recheck sweep failed for " ticket ": " (.getMessage e)))))))
 
+;; ---------------------------------------------------------------------------
+;; BOXP-883: the Waiting lane (vault Projects/task-board-waiting-lane/spec.md).
+;; A Waiting card waits for conditions the runner can check by itself (a time,
+;; other tickets reaching Done). Its wait record lives in the recheck
+;; reservation file (`:lane :waiting`), so there is one store and one lock.
+;; The sweep hands a card whose conditions all hold back to Ready once
+;; (write-ahead, like the recheck sweep); a dependency that misses its deadline,
+;; a Waiting card without a record and a missing dependency go to Blocked with
+;; one Owner notification. Lean model: tests/codex-workspace/wait-model/.
+
+(defn waiting-lane-enabled?
+  "Whether runs may enter Waiting by their result (spec S3). The sweep and the
+  Owner entry `wait-reserve` work regardless, so turning this off never
+  strands a card that is already waiting."
+  []
+  (contains? #{"1" "true" "on"} (str/lower-case (str/trim (env "CODEX_TASK_BOARD_WAITING_LANE" "off")))))
+
+(defn blocked-owner-only?
+  "BOXP-903 (spec 14): Blocked only for what the Owner alone can clear. With
+  this on, a time-less external-hold run (C5') and an unreadable waiting
+  result (T2) enter Waiting with a fixed recheck time instead of Blocked."
+  []
+  (contains? #{"1" "true" "on"} (str/lower-case (str/trim (env "CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY" "off")))))
+
+(defn wait-record? [r] (= :waiting (:lane r)))
+(defn wait-valid? [r] (and (wait-record? r) (contains? #{:pending :firing} (:state r))))
+(def wait-max-dependencies 5)
+(defn wait-max-seconds [] (* 14 86400))
+(defn wait-orphan-settle-seconds [] (max 0 (env-long "CODEX_TASK_BOARD_WAIT_ORPHAN_SETTLE_SECONDS" "600")))
+
+(defn parse-wait-instant [s]
+  (try (.toInstant (java.time.OffsetDateTime/parse (str/trim (str s)))) (catch Exception _ nil)))
+
+(defn wait-dependency-ids [r]
+  (vec (keep #(when (= :ticket (:kind %)) (:id %)) (:conditions r))))
+(defn wait-until [r]
+  (some #(when (= :time (:kind %)) (:at %)) (:conditions r)))
+
+(defn wait-cycle?
+  "Whether waiting for `deps` from `ticket` closes a cycle through the valid
+  wait records in `db`."
+  [db ticket deps]
+  (loop [todo (vec deps) seen #{}]
+    (if-let [t (first todo)]
+      (cond
+        (= t ticket) true
+        (contains? seen t) (recur (subvec todo 1) seen)
+        :else (recur (into (subvec todo 1)
+                           (let [r (get db t)] (when (wait-valid? r) (wait-dependency-ids r))))
+                     (conj seen t)))
+      false)))
+
+(defn wait-plan
+  "Validate the conditions of a new wait record (spec 3). Returns
+  {:conditions [...] :deadline str-or-nil} or {:error reason}."
+  [db ticket {:keys [until for deadline]} now]
+  (let [min-seconds (max 0 (env-long "CODEX_TASK_BOARD_RECHECK_MIN_SECONDS" "300"))
+        max-at (.plusSeconds now (wait-max-seconds))
+        at (when until (parse-wait-instant until))
+        deps (vec (distinct (map str/trim (remove str/blank? (str/split (or for "") #"[,\s]+")))))
+        dl (when deadline (parse-wait-instant deadline))
+        dl (or dl (when (and (seq deps) (nil? deadline)) max-at))]
+    (cond
+      (and (nil? until) (empty? deps)) {:error "待機条件がありません（時刻か依存票が必要）"}
+      (and until (nil? at)) {:error "時刻条件を読めません"}
+      (and at (or (.isBefore at (.plusSeconds now min-seconds)) (.isAfter at max-at)))
+      {:error "時刻条件が範囲外です（5分後〜14日後）"}
+      (> (count deps) wait-max-dependencies) {:error "依存票が多すぎます（最大5件）"}
+      (some #(not (re-matches #"BOXP-\d+" %)) deps) {:error "依存票の id を読めません"}
+      (some #{ticket} deps) {:error "自分自身を依存票にはできません"}
+      (some #(not (fs/exists? (ticket-path %))) deps) {:error "依存票が存在しません"}
+      (wait-cycle? db ticket deps) {:error "依存票が循環しています"}
+      (and deadline (empty? deps)) {:error "期限は依存票の条件にだけ付けられます"}
+      (and deadline (nil? dl)) {:error "期限を読めません"}
+      (and dl (or (.isBefore dl (.plusSeconds now 3600)) (.isAfter dl max-at)
+                  (and at (not (.isAfter dl at)))))
+      {:error "期限が範囲外です（1時間後〜14日後、時刻条件より後）"}
+      :else {:conditions (vec (concat (when at [{:kind :time :at (str at)}])
+                                      (map (fn [d] {:kind :ticket :id d}) deps)))
+             :deadline (some-> dl str)})))
+
+(defn wait-local-time [inst-str]
+  (.format (java.time.format.DateTimeFormatter/ofPattern "yyyy-MM-dd'T'HH:mmxxx")
+           (.atZone (java.time.Instant/parse inst-str) (java.time.ZoneId/of "Asia/Tokyo"))))
+
+(defn wait-summary
+  "The card's `wait::` value (no spaces): BOXP-870&until=2026-12-03T09:00+09:00."
+  [r]
+  (str/join "&" (concat (wait-dependency-ids r)
+                        (when-let [at (wait-until r)] [(str "until=" (wait-local-time at))]))))
+
+(defn wait-note [r]
+  (str "待機記録: id=" (:id r)
+       (when-let [at (wait-until r)] (str "; 時刻=" at " (" (wait-local-time at) ")"))
+       (when-let [deps (seq (wait-dependency-ids r))] (str "; 依存票=" (str/join "," deps)))
+       (when (:deadline r) (str "; 期限=" (:deadline r)))
+       "; 再開担当=" (:resume-assignee r) "; 由来=" (name (:source r))
+       "; 条件が全部成立したら runner が1度だけ Ready へ戻す（本人通知なし）。取消は wait-cancel または票の担当/レーン変更"))
+
+(defn board-cards-of [ticket]
+  (filter #(= ticket (:ticket-id %)) (parse-board-cards (vec (read-lines (board-path))))))
+
+(defn wait-side
+  "One durable side (card or frontmatter) of a wait record: still at the
+  reserved revision (:original), already handed back to Ready (:fired),
+  already moved to Blocked by an interrupted R4/R9 hand-over (:blocked),
+  already moved to the destination of an interrupted `wait-cancel` (:cancelled), still
+  at the state before an interrupted `wait-reserve` (:reserving), or changed by
+  someone else (nil). `side` is :card or :fm."
+  [r side status assignee rev]
+  (cond
+    (and (= "waiting" status) (= (:resume-assignee r) assignee) (= (:board-rev r) rev)) :original
+    (and (:reserve r) (= :pending (:state r)) (= (get-in r [:reserve side]) [status assignee rev])) :reserving
+    (and (:fired-rev r) (= "ready" status) (= (:resume-assignee r) assignee) (= (:fired-rev r) rev)) :fired
+    (and (:blocking r) (= "blocked" status) (= "boxp" assignee) (= (get-in r [:blocking :rev]) rev)) :blocked
+    (and (get-in r [:revert :rev]) (= "blocked" status) (= "boxp" assignee) (= (get-in r [:revert :rev]) rev)) :reverted
+    (and (get-in r [:cancel :rev]) (= [(get-in r [:cancel :status]) (get-in r [:cancel :assignee]) (get-in r [:cancel :rev])]
+                                      [status assignee rev])) :cancelled))
+
+(defn wait-dependency-state
+  "Whether dependency ticket `id` is Done (:done), not yet (:waiting), or its
+  ticket file is gone (:missing). A missing, duplicated or revision-mismatched
+  card counts as not yet: it is usually a sync in progress (spec R9)."
+  [id]
+  (if-not (fs/exists? (ticket-path id))
+    :missing
+    (let [fm (ticket-frontmatter id)
+          cards (board-cards-of id)
+          card (when (= 1 (count cards)) (first cards))]
+      (if (and card (= "done" (:status card)) (= "done" (:status fm))
+               (or (str/blank? (:board_rev fm)) (nil? (card-rev card)) (= (:board_rev fm) (card-rev card))))
+        :done
+        :waiting))))
+
+(defn wait-conditions-met? [r now]
+  (and (if-let [at (wait-until r)] (not (.isAfter (java.time.Instant/parse at) now)) true)
+       (every? #(= :done (wait-dependency-state %)) (wait-dependency-ids r))))
+
+(defn record-wait-event!
+  "One Owner notification for a Waiting -> Blocked move made by the sweep (no
+  run). The id is fixed by the record, so a retried move cannot notify twice.
+  A failure is logged and rethrown (review P1): the caller has not finished
+  the hand-over yet, so the next sweep retries it instead of losing the
+  notification."
+  [ticket event-id]
+  (when (= "true" (env "CODEX_TASK_BOARD_EVENTS_ENABLED" "true"))
+    (try
+      (when @events-module-loaded?
+        ((resolve 'task-board-events/record-event!)
+         {:event-id event-id :ticket-id ticket :run-id nil :from-status "waiting" :to-status "blocked"
+          :result "blocked" :source "task-board-runner"}))
+      (catch Exception e
+        (log! (str "event outbox record failed for " ticket "/" event-id ": " (.getMessage e)))
+        (throw e)))))
+
+(def wait-blocker-contracts
+  {"wait-condition-invalid" ["待機条件の確認と再開方法の指示" "条件を直して wait-reserve、または担当を戻して再開"]
+   "wait-chain-limit" ["連続待機の原因確認と続行可否" "続行するなら担当を戻す"]
+   "wait-deadline-exceeded" ["依存票が期限内に終わらなかった。待ち続けるか、依存を外して進めるか" "wait-reserve で延長、または担当を戻して再開"]
+   "wait-dependency-missing" ["依存票の所在確認" "wait-reserve で条件を直す、または担当を戻して再開"]
+   "waiting-without-record" ["Waiting に置いた意図（条件）の確認" "wait-reserve で条件を登録、または Ready へ"]
+   "wait-record-failed" ["記録の保存失敗の確認" "担当を戻すと再開"]
+   "wait-reverted" ["依存票の条件の待機を切戻しで旧形式に戻せなかった。待ち続けるか、依存を外して進めるか" "wait-reserve で条件を登録し直す、または担当を戻して再開"]})
+
+(defn wait-blocked-marker
+  "The leading words of `wait-blocked-note`, followed by a space there: the
+  marker `append-note-once!` matches at the start of a Notes bullet."
+  [ticket transition]
+  (str "Blocked transition recorded: ticket=" ticket "; run=none; transition-id=" ticket "/" transition ";"))
+
+(defn wait-blocked-note [ticket transition category reason resume-assignee]
+  (let [[needed next-action] (get wait-blocker-contracts category)]
+    (str (wait-blocked-marker ticket transition)
+         " action=wait-sweep; at=" (now-str)
+         "; category=" category "; reason=" reason
+         "; needed-input=" needed "; resolver=boxp; next-action=" next-action
+         (when resume-assignee (str "; 元担当=" resume-assignee)))))
+
+(declare wait-fire-checkpoint!)
+
+(defn block-from-waiting!
+  "Move a Waiting card to Blocked/boxp with revision `rev` (a new one when nil),
+  record why once and notify the Owner once. Called under the ticket guard by
+  the sweep. `sides` [card fm] skips a side already moved (:blocked) when an
+  interrupted hand-over is resumed; the note and the event are idempotent."
+  [ticket transition category reason resume-assignee card-expect fm-expect & [rev sides]]
+  (let [rev (or rev (new-rev))
+        [card-side fm-side] (or sides [:original :original])]
+    (when (not= :blocked card-side)
+      (binding [*expect-card* card-expect] (move-card! ticket "blocked" "boxp" rev)))
+    (when (not= :blocked fm-side)
+      (binding [*expect-card* fm-expect] (update-frontmatter! ticket {:status "blocked" :assignee "boxp" :board_rev rev})))
+    (wait-fire-checkpoint! :blocked-lane)
+    (append-note-once! ticket (wait-blocked-marker ticket transition)
+                       (wait-blocked-note ticket transition category reason resume-assignee))
+    (record-wait-event! ticket (str ticket "-" (str/replace transition ":" "-") "-blocked"))
+    rev))
+
+(defn arm-wait!
+  "Move the side(s) of `r` still at the reserved-from state (:reserving) to
+  Waiting at the record's revision, write the Notes line once and drop the
+  write-ahead `:reserve` from the record. Called under the ticket guard and
+  the recheck lock (by `wait-reserve!` and by the sweep after an interruption)."
+  [ticket r card-side fm-side]
+  (let [rev (:board-rev r)
+        [card-from fm-from] [(get-in r [:reserve :card]) (get-in r [:reserve :fm])]]
+    (when (= :reserving card-side)
+      (binding [*expect-card* [(first card-from) (last card-from)]]
+        (move-card! ticket "waiting" (:resume-assignee r) rev {"wait" (wait-summary r)})))
+    (wait-fire-checkpoint! :reserve-card)
+    (when (= :reserving fm-side)
+      (binding [*expect-card* [(first fm-from) (last fm-from)]]
+        (update-frontmatter! ticket {:status "waiting" :assignee (:resume-assignee r) :board_rev rev
+                                     :wait_id (:id r) :wait_until (or (wait-until r) "")
+                                     :wait_for (str/join "," (wait-dependency-ids r))
+                                     :wait_deadline (or (:deadline r) "") :wait_state "pending"})))
+    (wait-fire-checkpoint! :reserve-fm)
+    (append-note-once! ticket (str "待機記録: id=" (:id r) ";")
+                       (str (wait-note r) " (登録: " (str/replace (str (:reason r)) #"^by " "") ")"))
+    (let [r (dissoc r :reserve)]
+      (write-rechecks! (assoc (read-rechecks) ticket r))
+      r)))
+
+(defn finish-cancel!
+  "Finish a `wait-cancel` written ahead on the still-valid record (:cancel):
+  move the side(s) the record still points at (:original) to the requested
+  lane, write the Notes line once, then mark the record :cancelled. Called
+  under the ticket guard and the recheck lock (by `wait-cancel!` and by the
+  sweep after an interruption), so the requested destination is kept."
+  [ticket r]
+  (let [{:keys [rev status assignee by]} (:cancel r)
+        fm? (fs/exists? (ticket-path ticket))
+        cards (board-cards-of ticket)
+        card (when (= 1 (count cards)) (first cards))]
+    ;; Only a side the record still points at (Waiting, resume assignee, the
+    ;; reserved revision: :original) goes to the destination (review P1): a card
+    ;; the Owner put in Waiting at another revision is the Owner's change and is
+    ;; left as it is (the orphan check R8 looks at it). A side already at the
+    ;; destination (:cancelled) is skipped, so a resumed cancel is idempotent.
+    ;; A side an interrupted hand-back already put in Ready (:fired) is still
+    ;; the record's (review P1, 6th): it goes to the destination too, so a
+    ;; cancel over a :firing record never leaves the ticket to start a run.
+    (when (and rev card (#{:original :fired} (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card))))
+      (binding [*expect-card* [(:status card) (card-rev card)]] (move-card! ticket status assignee rev)))
+    (wait-fire-checkpoint! :cancel-card)
+    (when fm?
+      (if-let [fm (let [fm (ticket-frontmatter ticket)]
+                    (when (and rev (#{:original :fired} (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)))) fm))]
+        (binding [*expect-card* [(:status fm) (:board_rev fm)]]
+          (update-frontmatter! ticket {:status status :assignee assignee :board_rev rev :wait_state "cancelled"}))
+        (update-frontmatter! ticket {:wait_state "cancelled"})))
+    (wait-fire-checkpoint! :cancel-fm)
+    (when fm?
+      (let [note (str "待機記録 " (:id r) " を " by " が取消")] (append-note-once! ticket note note)))
+    (let [r (assoc r :state :cancelled :reason (str "by " by))]
+      (write-rechecks! (assoc (read-rechecks) ticket r))
+      r)))
+
+(declare migrate-log!)
+
+(defn finish-revert!
+  "Finish a `waiting-migrate --revert` written ahead on the still-valid record
+  (:revert {:rev :to}) (BOXP-883 S4, review P1): each side still at the
+  record's Waiting (:original) goes to Blocked/boxp at the revert revision, a
+  side already there (:reverted) is skipped. :legacy turns the record back into
+  the legacy recheck reservation; :owner records the Blocked transition and
+  one Owner notification (as R4) and supersedes the record. A side someone
+  else moved is not overwritten: the record is superseded instead. Called under
+  the ticket guard and the recheck lock (by `revert-one!` and by the sweep).
+  Returns the destination, or nil when the revert was abandoned."
+  [ticket r]
+  (let [{:keys [rev to]} (:revert r)
+        legacy? (= :legacy to)
+        at (wait-until r)
+        cards (board-cards-of ticket)
+        card (when (= 1 (count cards)) (first cards))
+        fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))
+        card-side (when card (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card)))
+        fm-side (when fm (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)))
+        put! (fn [r'] (write-rechecks! (assoc (read-rechecks) ticket r')))
+        ours #{:original :reverted}]
+    (if-not (and (ours card-side) (ours fm-side))
+      (let [after (assoc (dissoc r :revert) :state :superseded :reason "changed during revert")]
+        (put! after)
+        (when fm
+          (update-frontmatter! ticket {:wait_state "superseded"})
+          (let [note (str "[BOXP-883 切戻し] 待機記録 " (:id r) " は切戻し中に票が動いたため取消（旧形式に戻さない）")]
+            (append-note-once! ticket note note)))
+        (migrate-log! :revert ticket r after)
+        nil)
+      (do
+        (if legacy?
+          (do
+            (when (= :original card-side)
+              (binding [*expect-card* ["waiting" (:board-rev r)]] (move-card! ticket "blocked" "boxp" rev)))
+            (wait-fire-checkpoint! :revert-card)
+            (when (= :original fm-side)
+              (binding [*expect-card* ["waiting" (:board-rev r)]]
+                (update-frontmatter! ticket {:status "blocked" :assignee "boxp" :board_rev rev :wait_state "reverted"
+                                             :recheck_id (:id r) :recheck_at at :recheck_assignee (:resume-assignee r)
+                                             :recheck_state "pending"}))))
+          (do
+            (update-frontmatter! ticket {:wait_state "reverted"})
+            (block-from-waiting! ticket (str "wait-revert:" (:id r)) "wait-reverted"
+                                 (str "切戻しで依存票 " (str/join "," (wait-dependency-ids r)) " の条件を旧形式に戻せません")
+                                 (:resume-assignee r) ["waiting" (:board-rev r)] ["waiting" (:board-rev r)]
+                                 rev (mapv #(if (= :reverted %) :blocked %) [card-side fm-side]))))
+        (let [after (if legacy?
+                      (merge (select-keys r [:id :ticket :chain :resume-assignee :run-id :created-at])
+                             {:kind (get-in r [:migrated :kind] :agent) :due at :board-rev rev :state :pending})
+                      (assoc (dissoc r :revert) :state :superseded :reason "reverted"))]
+          (append-note-once! ticket (str "[BOXP-883 切戻し] 待機記録 " (:id r))
+                             (str "[BOXP-883 切戻し] 待機記録 " (:id r)
+                                  (if legacy?
+                                    (str " を旧形式の再確認予約（期限 " at "、再開担当 " (:resume-assignee r) "）へ戻しました")
+                                    " は依存票の条件で旧形式に戻せないため Blocked にしました（本人確認が必要）")))
+          (put! after)
+          (migrate-log! :revert ticket r after)
+          to)))))
+
+(defn wait-fire-checkpoint!
+  "No-op between the writes of a hand-back; the model replay replaces it to
+  stop the sweep there (the interruption points of the Lean model)."
+  [_stage] nil)
+
+(defn rev-instant
+  "The time a board revision was made (`new-rev`: base-36 epoch ms, a dash and
+  4 hex digits), or nil for any other string."
+  [rev]
+  (when-let [[_ ms] (and (string? rev) (re-matches #"([0-9a-z]{1,12})-[0-9a-f]{4}" rev))]
+    (try (java.time.Instant/ofEpochMilli (Long/parseLong ms 36)) (catch Exception _ nil))))
+
+(defn wait-rolled-back?
+  "BOXP-903 R6' (spec 14, flag on): every side of the pending record `r` is
+  either still at the record's line (:original) or back on its line from
+  before the reservation (`:from`), and at least one is back there: a sync
+  that briefly restored the old line, not an Owner move (a new revision).
+  A record made before `:from` was kept (the reservations re-made on
+  2026-12-02) has no `:from`: there a side counts as back when its revision
+  was made before the record's own revision, since an Owner or helper move
+  always writes a newer one."
+  [r card-side fm-side card fm]
+  (let [older? (fn [rev] (let [t (rev-instant rev) t0 (rev-instant (:board-rev r))]
+                           (boolean (and t t0 (.isBefore t t0)))))
+        back? (fn [side status assignee rev]
+                (if (:from r)
+                  (= (get-in r [:from side]) [status assignee rev])
+                  (older? rev)))
+        sides [(or card-side (when (and card (back? :card (:status card) (attr-value (:line card) "assignee") (card-rev card))) :back))
+               (or fm-side (when (and fm (back? :fm (:status fm) (:assignee fm) (:board_rev fm))) :back))]]
+    (boolean (and (blocked-owner-only?) (= :pending (:state r))
+                  (not (:reserve r)) (not (:blocking r)) (not (:cancel r)) (not (:revert r))
+                  (every? #{:original :back} sides) (some #{:back} sides)))))
+
+(defn sweep-wait-record!
+  "Spec R3-R6 and R9 for one ticket's valid wait record. Called with the
+  ticket guard and the recheck lock held, `r` re-read under them."
+  [ticket r]
+  (let [now (now)
+        fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))
+        cards (board-cards-of ticket)
+        card (when (= 1 (count cards)) (first cards))
+        fm-side (when fm (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)))
+        card-side (when card (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card)))
+        pending? (= :pending (:state r))
+        blocking (:blocking r)
+        rolled-back? (and card fm (wait-rolled-back? r card-side fm-side card fm))
+        ;; R6': back on the record's line within the settle time: the watch is dropped.
+        r (if (and (:rollback-seen-at r) (= [:original :original] [card-side fm-side]))
+            (let [r (dissoc r :rollback-seen-at)] (write-rechecks! (assoc (read-rechecks) ticket r)) r)
+            r)
+        changed (cond (nil? fm) "票なし" (nil? card) "カードなし/重複"
+                      (nil? card-side) "カードのレーン/担当/rev"
+                      (nil? fm-side) "票のレーン/担当/rev"
+                      (and pending? blocking (not (every? #{:original :blocked} [card-side fm-side]))) "レーン/担当/rev"
+                      (and pending? (not blocking) (not (every? #{:original :reserving} [card-side fm-side]))) "レーン/担当/rev")
+        put! (fn [r'] (write-rechecks! (assoc (read-rechecks) ticket r')))
+        ;; Spec R4/R9 with write-ahead: the hand-over to the Owner is persisted
+        ;; on the still-valid record (:blocking) before the card, frontmatter,
+        ;; Notes and event are written, and the record becomes :expired only
+        ;; after all of them, so an interruption anywhere in between is resumed
+        ;; by the next sweep with the same revision, category and event id.
+        hand-over! (fn [r category reason]
+                     (let [b (or (:blocking r) {:rev (new-rev) :category category :reason reason :at (str now)})
+                           r (assoc r :blocking b)]
+                       (put! r)
+                       (wait-fire-checkpoint! :blocked-write-ahead)
+                       (update-frontmatter! ticket {:wait_state "expired"})
+                       (block-from-waiting! ticket (str "wait:" (:id r)) (:category b) (:reason b) (:resume-assignee r)
+                                            ["waiting" (:board-rev r)] ["waiting" (:board-rev r)]
+                                            (:rev b) [(or card-side :original) (or fm-side :original)])
+                       (put! (assoc r :state :expired :reason (case (:category b)
+                                                                "wait-dependency-missing" "dependency missing"
+                                                                "wait-deadline-exceeded" "deadline"
+                                                                (:category b))))))
+        ;; Write-ahead: persist the hand-back revision before touching the card
+        ;; and the frontmatter, so an interruption between those writes is
+        ;; resumed by the next sweep (each side is :original or :fired) instead
+        ;; of being read as an Owner change. A record with :late (BOXP-903
+        ;; R4'/R9') goes back the same way although its conditions do not
+        ;; hold; :late is part of the write-ahead, so a resumed hand-back keeps it.
+        fire! (fn [r]
+                (let [rev (or (:fired-rev r) (new-rev))
+                      r (assoc r :state :firing :fired-rev rev :firing-at (or (:firing-at r) (str now)))
+                      late (when-let [at (wait-until r)]
+                             (max 0 (quot (- (.getEpochSecond now) (.getEpochSecond (java.time.Instant/parse at))) 60)))]
+                  (put! r)
+                  (wait-fire-checkpoint! :write-ahead)
+                  (when (= :original card-side)
+                    (binding [*expect-card* ["waiting" (:board-rev r)]] (move-card! ticket "ready" (:resume-assignee r) rev)))
+                  (when (= :original fm-side)
+                    (binding [*expect-card* ["waiting" (:board-rev r)]]
+                      (update-frontmatter! ticket {:status "ready" :assignee (:resume-assignee r) :board_rev rev :wait_state "fired"})))
+                  (wait-fire-checkpoint! :lane)
+                  (if-let [{:keys [category reason]} (:late r)]
+                    (append-note-once! ticket (str "待機記録 " (:id r) " 期限超過:")
+                                       (str "待機記録 " (:id r) " 期限超過: " reason "。本人へは渡さず Ready へ戻し元担当 "
+                                            (:resume-assignee r) " が再開（category=" category
+                                            "。依存を外して進める／延長して waiting／本人判断なら blocked owner-decision を再開 run が決める）"))
+                    (append-note-once! ticket (str "待機記録 " (:id r) " 条件成立:")
+                                       (str "待機記録 " (:id r) " 条件成立: Waiting から Ready へ戻し元担当 " (:resume-assignee r)
+                                            " が再開（通常の開始確認を通る。継続予算は維持）"
+                                            (when late (str "; 時刻条件からの超過=" late "分")))))
+                  (put! (assoc r :state :fired :fired-at (now-str)))))]
+    (cond
+      ;; An interrupted `wait-cancel` (review P1): the cancellation was written
+      ;; ahead on the record, so it is finished with the requested destination
+      ;; before anything else (never fired, never handed to the orphan check).
+      ;; This holds for a :firing record too (review P1, 5th): `wait-cancel`
+      ;; accepts an interrupted hand-back, so the cancel written over it wins
+      ;; and the hand-back is not resumed.
+      (:cancel r) (finish-cancel! ticket r)
+
+      ;; An interrupted `waiting-migrate --revert` (review P1, S4): finished the
+      ;; same way as a second `--revert --apply`, never fired.
+      (:revert r) (finish-revert! ticket r)
+
+      ;; BOXP-903 R6' (spec 14, flag on): a side back on its line from before
+      ;; the reservation is a sync rolling back, not an Owner change, until it
+      ;; has stayed so for the settle time (R8's). The first sweep that sees it
+      ;; starts the watch; the record is superseded only after the settle time.
+      rolled-back?
+      (if-let [seen (some-> (:rollback-seen-at r) java.time.Instant/parse)]
+        (when-not (.isBefore now (.plusSeconds seen (wait-orphan-settle-seconds)))
+          (put! (assoc r :state :superseded :reason "登録前の行のまま"))
+          (update-frontmatter! ticket {:wait_state "superseded"})
+          (let [note (str "待機記録 " (:id r) " は登録前の行へ戻ったまま settle を超えたため取消（自動再開しない）")]
+            (append-note-once! ticket note note)))
+        (put! (assoc r :rollback-seen-at (str now))))
+
+      changed
+      (do (put! (assoc r :state :superseded :reason changed))
+          (when fm (update-frontmatter! ticket {:wait_state "superseded"})
+                (let [note (str "待機記録 " (:id r) " は票の状態変更(" changed ")により取消（自動再開しない）")]
+                  (append-note-once! ticket note note))))
+
+      (or (fs/exists? (lock-path ticket)) (contains? @in-flight-futures ticket)) nil
+
+      ;; An interrupted `wait-reserve` (review P1): the record was saved first,
+      ;; so the side(s) still at the reserved-from state are moved to Waiting
+      ;; now; the conditions are looked at by the next sweep.
+      (and pending? (or (:reserve r) (some #{:reserving} [card-side fm-side])))
+      (arm-wait! ticket r card-side fm-side)
+
+      ;; An interrupted hand-over to the Owner is finished first, whatever the
+      ;; conditions say now (it was already decided; never fire after it).
+      (and pending? blocking) (hand-over! r nil nil)
+
+      ;; BOXP-903 R9' (spec 14, flag on): a vanished dependency file goes back
+      ;; to the resume assignee in Ready instead of the Owner.
+      (and pending? (blocked-owner-only?) (some #(= :missing (wait-dependency-state %)) (wait-dependency-ids r)))
+      (fire! (assoc r :late {:category "wait-dependency-missing" :reason "依存票の票ファイルがありません"}))
+
+      (and pending? (some #(= :missing (wait-dependency-state %)) (wait-dependency-ids r)))
+      (hand-over! r "wait-dependency-missing" "依存票の票ファイルがありません")
+
+      (or (not pending?) (wait-conditions-met? r now))
+      (fire! r)
+
+      ;; BOXP-903 R4' (spec 14, flag on): the deadline hands the ticket back to
+      ;; the resume assignee in Ready (no Owner event); the resumed run decides
+      ;; to drop the dependency, wait longer, or ask the Owner.
+      (and (:deadline r) (.isAfter now (java.time.Instant/parse (:deadline r))) (blocked-owner-only?))
+      (fire! (assoc r :late {:category "wait-deadline-exceeded"
+                             :reason (str "期限 " (:deadline r) " までに依存票 " (str/join "," (wait-dependency-ids r)) " が Done になりませんでした")}))
+
+      (and (:deadline r) (.isAfter now (java.time.Instant/parse (:deadline r))))
+      ;; Spec R4: the deadline hands the ticket to the Owner; it never starts a run.
+      (hand-over! r "wait-deadline-exceeded"
+                  (str "期限 " (:deadline r) " までに依存票 " (str/join "," (wait-dependency-ids r)) " が Done になりませんでした")))))
+
+(def waiting-orphans
+  "ticket -> instant a Waiting card without a valid record was first seen (R8)."
+  (atom {}))
+
+(defn wait-armed?
+  "Whether a valid wait record points at the ticket's current card and frontmatter."
+  [r card fm]
+  (and (wait-valid? r) card fm
+       (let [sides [(wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card))
+                    (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm))]]
+         (or (every? #{:original :reserving} sides)
+             (and (or (= :firing (:state r)) (:blocking r) (:cancel r) (:revert r)) (every? some? sides))))))
+
+(defn sweep-waiting-orphan!
+  "Spec R8 for one Waiting card, under its ticket guard: a card in Waiting
+  without a record pointing at it goes to Blocked once it has been seen so for
+  the settle time."
+  [ticket]
+  (let [cards (board-cards-of ticket)
+        card (when (= 1 (count cards)) (first cards))
+        fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))
+        r (with-recheck-lock #(get (read-rechecks) ticket))]
+    (cond
+      (or (nil? card) (not= "waiting" (:status card)) (wait-armed? r card fm))
+      (swap! waiting-orphans dissoc ticket)
+
+      (or (nil? fm) (fs/exists? (lock-path ticket)) (contains? @in-flight-futures ticket)) nil
+
+      (nil? (get @waiting-orphans ticket))
+      (swap! waiting-orphans assoc ticket (now))
+
+      (not (.isBefore (now) (.plusSeconds (get @waiting-orphans ticket) (wait-orphan-settle-seconds))))
+      ;; No record to write ahead to, so the card (the only thing that makes
+      ;; this ticket found again) is written last (review P1): the frontmatter,
+      ;; Notes and the event first, each idempotent for the same card revision;
+      ;; an interruption before the card leaves it in Waiting for the next sweep.
+      (let [transition (str "wait:orphan-" (or (card-rev card) "norev"))
+            rev (new-rev)
+            agent (attr-value (:line card) "assignee")]
+        (if (and (blocked-owner-only?) (not= "boxp" agent) (supported-assignee? agent))
+          ;; BOXP-903 R8' (spec 14, flag on): an agent's Waiting card without a
+          ;; record goes back to Ready with the same assignee; nothing for the
+          ;; Owner (no event). Same write order: the card last.
+          (do
+            (binding [*expect-card* [(:status fm) (:board_rev fm)]]
+              (update-frontmatter! ticket {:status "ready" :assignee agent :board_rev rev}))
+            (wait-fire-checkpoint! :orphan-fm)
+            (append-note-once! ticket (str "Waiting without record returned: ticket=" ticket "; transition-id=" ticket "/" transition ";")
+                               (str "Waiting without record returned: ticket=" ticket "; transition-id=" ticket "/" transition
+                                    "; action=wait-sweep; at=" (now-str) "; category=waiting-without-record"
+                                    "; reason=Waiting のカードに有効な待機記録がないため担当 " agent " の Ready へ戻した（R8'、本人対応なし）"))
+            (binding [*expect-card* ["waiting" (card-rev card)]] (move-card! ticket "ready" agent rev))
+            (swap! waiting-orphans dissoc ticket))
+        (do
+          (binding [*expect-card* [(:status fm) (:board_rev fm)]]
+            (update-frontmatter! ticket {:status "blocked" :assignee "boxp" :board_rev rev}))
+          (wait-fire-checkpoint! :orphan-fm)
+          (append-note-once! ticket (wait-blocked-marker ticket transition)
+                             (wait-blocked-note ticket transition "waiting-without-record"
+                                                "Waiting のカードに有効な待機記録がありません" nil))
+          (record-wait-event! ticket (str ticket "-" (str/replace transition ":" "-") "-blocked"))
+          (wait-fire-checkpoint! :orphan-event)
+          (binding [*expect-card* ["waiting" (card-rev card)]] (move-card! ticket "blocked" "boxp" rev))
+          (swap! waiting-orphans dissoc ticket)))))))
+
+(defn wait-metrics-text
+  "Spec 7 「Waiting の観測」: low-cardinality series from the wait records only
+  (no ticket ids, no bodies)."
+  [db now]
+  (let [valid (filter wait-valid? (vals db))
+        count-state #(count (filter (fn [r] (= % (:state r))) valid))
+        age #(if-let [t (parse-wait-instant (:created-at %))] (max 0 (.getSeconds (java.time.Duration/between t now))) 0)
+        past-deadline? #(when-let [d (parse-wait-instant (:deadline %))] (not (.isAfter d now)))
+        due? #(or (= :firing (:state %)) (past-deadline? %) (wait-conditions-met? % now))
+        expired (frequencies (keep #(when (and (wait-record? %) (= :expired (:state %)))
+                                      (or (get-in % [:blocking :category]) "unknown"))
+                                   (vals db)))
+        clean #(str/replace (str %) #"[^a-z0-9-]" "_")
+        gauge (fn [name help] (str "# HELP " name " " help "\n# TYPE " name " gauge\n"))]
+    (str (gauge "codex_task_board_wait_records" "Valid wait records by state.")
+         "codex_task_board_wait_records{state=\"pending\"} " (count-state :pending) "\n"
+         "codex_task_board_wait_records{state=\"firing\"} " (count-state :firing) "\n"
+         (gauge "codex_task_board_wait_oldest_age_seconds" "Seconds since the oldest valid wait record was created (0 if none).")
+         "codex_task_board_wait_oldest_age_seconds " (reduce max 0 (map age valid)) "\n"
+         (gauge "codex_task_board_wait_due_unprocessed" "Valid wait records whose conditions are met or whose deadline passed (the sweep should already have handled them).")
+         "codex_task_board_wait_due_unprocessed " (count (filter due? valid)) "\n"
+         (gauge "codex_task_board_wait_expired" "Latest wait records per ticket that went from Waiting to Blocked, by category.")
+         (apply str (for [[c n] (sort expired)] (str "codex_task_board_wait_expired{category=\"" (clean c) "\"} " n "\n")))
+         (gauge "codex_task_board_wait_generated_timestamp_seconds" "When this file was written.")
+         "codex_task_board_wait_generated_timestamp_seconds " (.getEpochSecond now) "\n")))
+
+(defn write-wait-metrics!
+  "Write `<root>/ai-ops/wait.prom` atomically. Never throws."
+  []
+  (try
+    (write-lines! (fs/path (root) "ai-ops" "wait.prom")
+                  (str/split-lines (wait-metrics-text (with-recheck-lock read-rechecks) (now))))
+    (catch Exception e (log! (str "wait metrics write failed: " (.getMessage e))))))
+
+(defn sweep-waits!
+  "Every tick (not while draining): first the valid wait records (R3-R6, R9),
+  then Waiting cards without a record (R8). Locks: read the records under the
+  recheck lock, release it, then ticket guard -> recheck lock per ticket (R13)."
+  []
+  (doseq [[ticket r0] (with-recheck-lock read-rechecks)
+          :when (and (wait-valid? r0) (or (nil? @only-ticket) (= @only-ticket ticket)))]
+    (try
+      (with-ticket-lock-guard ticket
+        (fn []
+          (with-recheck-lock
+            (fn []
+              (let [r (get (read-rechecks) ticket)]
+                (when (and (= (:id r) (:id r0)) (wait-valid? r))
+                  (sweep-wait-record! ticket r)))))))
+      (catch Exception e
+        (log! (str "wait sweep failed for " ticket ": " (.getMessage e))))))
+  (let [waiting (->> (parse-board-cards (vec (read-lines (board-path))))
+                     (filter #(= "waiting" (:status %)))
+                     (map :ticket-id) distinct
+                     (filter #(or (nil? @only-ticket) (= @only-ticket %))))]
+    (swap! waiting-orphans select-keys waiting)
+    (doseq [ticket waiting]
+      (try
+        (with-ticket-lock-guard ticket #(sweep-waiting-orphan! ticket))
+        (catch Exception e
+          (log! (str "waiting orphan check failed for " ticket ": " (.getMessage e))))))))
+
+(defn wait-error [message] (throw (ex-info message {:type :wait-refused})))
+
+(defn wait-reserve!
+  "Spec R7: the Owner entry. A Blocked (boxp) or Ready ticket without a run
+  becomes Waiting for the given conditions; the record, the card and the
+  frontmatter are written under the ticket guard and the recheck lock."
+  [ticket {:keys [assignee by] :as opts}]
+  (when-not (supported-assignee? assignee) (wait-error "unsupported assignee"))
+  (when (str/blank? by) (wait-error "--by is required"))
+  (with-ticket-lock-guard ticket
+    (fn []
+      (with-recheck-lock
+        (fn []
+          (let [db (read-rechecks)
+                old (get db ticket)
+                fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))
+                lines (vec (read-lines (board-path)))
+                cards (filter #(= ticket (:ticket-id %)) (parse-board-cards lines))
+                card (when (= 1 (count cards)) (first cards))
+                plan (wait-plan db ticket opts (now))]
+            (when-not (section-range lines "Waiting") (wait-error "the board has no ## Waiting heading"))
+            (when-not (and fm card) (wait-error "ticket file or a single card is missing"))
+            ;; An older wait record of this ticket no longer points at the card (it
+            ;; is Blocked or Ready here): the new record replaces it (spec R6).
+            (when (and (not (wait-record? old)) (contains? #{:pending :firing} (:state old)))
+              (wait-error "a pending recheck reservation exists"))
+            (when (or (fs/exists? (lock-path ticket)) (contains? @in-flight-futures ticket)) (wait-error "the ticket has a run"))
+            (when-not (and (= (:status fm) (:status card))
+                           (or (and (= "blocked" (:status fm)) (= "boxp" (:assignee fm))
+                                    (= "boxp" (attr-value (:line card) "assignee")))
+                               (= "ready" (:status fm)))
+                           (= (:board_rev fm) (card-rev card)))
+              (wait-error "ticket must be Blocked (boxp) or Ready with the card and the ticket at the same revision"))
+            (when (:error plan) (wait-error (:error plan)))
+            (let [rev (new-rev)
+                  r {:id (str "wt-" (random-uuid)) :ticket ticket :lane :waiting
+                     :conditions (:conditions plan) :deadline (:deadline plan)
+                     :source :manual :resume-assignee assignee :board-rev rev :chain 1
+                     :run-id nil :created-at (now-str) :state :pending :reason (str "by " by)
+                     ;; Write-ahead (review P1): the states the card and the
+                     ;; frontmatter are moved from, so a sweep after an
+                     ;; interruption finishes the move instead of reading it as
+                     ;; an Owner change. Dropped once both sides are Waiting.
+                     :reserve {:card [(:status card) (attr-value (:line card) "assignee") (card-rev card)]
+                               :fm [(:status fm) (:assignee fm) (:board_rev fm)]}
+                     ;; BOXP-903 R6' (spec 14): the same lines kept after the move, so
+                     ;; a sync that briefly puts a side back on its line before the
+                     ;; reservation is told apart from an Owner change (a new revision).
+                     :from {:card [(:status card) (attr-value (:line card) "assignee") (card-rev card)]
+                            :fm [(:status fm) (:assignee fm) (:board_rev fm)]}}]
+              (write-rechecks! (assoc db ticket r))
+              (arm-wait! ticket r :reserving :reserving))))))))
+
+(defn wait-cancel!
+  "Cancel a valid wait record; the card the record still points at (Waiting at
+  the reserved revision, or Ready at the fired revision of an interrupted
+  hand-back) goes to Blocked (boxp) or, with to=ready, back to Ready
+  with the record's assignee. A card the Owner moved is left as it is."
+  [ticket by to]
+  (when (str/blank? by) (wait-error "--by is required"))
+  (with-ticket-lock-guard ticket
+    (fn []
+      (with-recheck-lock
+        (fn []
+          (let [r (get (read-rechecks) ticket)]
+            (when-not (wait-valid? r) (wait-error "no valid wait record"))
+            (let [fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))
+                  cards (board-cards-of ticket)
+                  card (when (= 1 (count cards)) (first cards))
+                  card-side (when card (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card)))
+                  fm-side (when fm (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)))
+                  ;; An interrupted reserve, hand-over or cancel, or a hand-back
+                  ;; applied to one side only, is finished by the next sweep;
+                  ;; cancelling over it would mix two destinations. A hand-back
+                  ;; interrupted before or after both sides is cancelled as usual.
+                  _ (when (or (:reserve r) (:blocking r) (:cancel r)
+                              (and (= :firing (:state r)) (not= card-side fm-side)))
+                      (wait-error "an interrupted wait transition is being finished by the sweep; retry after the next tick"))
+                  [status assignee] (if (= "ready" to) ["ready" (:resume-assignee r)] ["blocked" "boxp"])
+                  ;; Write-ahead (review P1): the destination and its revision are
+                  ;; saved on the still-valid record before the card and the
+                  ;; frontmatter are moved, so the sweep finishes an interrupted
+                  ;; cancel with the same destination instead of the orphan check.
+                  r (assoc r :cancel {:rev (when (some #{:original :fired} [card-side fm-side]) (new-rev))
+                                      :status status :assignee assignee :by by :to (or to "blocked") :at (now-str)})]
+              (write-rechecks! (assoc (read-rechecks) ticket r))
+              (wait-fire-checkpoint! :cancel-write-ahead)
+              (finish-cancel! ticket r))))))))
+
+
+;; BOXP-883 S3 (spec 2, 12): a run's own result enters Waiting. Only with the
+;; flag on; the classification C1-C7 is a pure function of the record store,
+;; the result and the final message, so it is tested directly.
+(defn wait-marker
+  "The value of a single `TASK_BOARD_<name>:` line; :invalid when it appears
+  more than once (an ambiguous condition is never guessed)."
+  [text name]
+  (let [lines (re-seq (re-pattern (str "(?im)^TASK_BOARD_" name ":[^\\r\\n]*")) (or text ""))]
+    (case (count lines)
+      0 nil
+      1 (str/trim (subs (first lines) (count (str "TASK_BOARD_" name ":"))))
+      :invalid)))
+
+(defn wait-result-plan
+  "Spec C2-C7 and R10 for a run that ended `result` (waiting / blocked) with
+  `message`. Returns {:wait {...record fields}}, {:block {:category :reason}}
+  or nil (the legacy Blocked path, with its recheck reservation)."
+  [db ticket run-id result message now]
+  (let [previous (get db ticket)
+        chain (if (and (= :consumed (:state previous)) (= run-id (:consumed-run-id previous)))
+                (inc (or (:chain previous) 0)) 1)
+        over? (> chain (recheck-max-chain))
+        accept (fn [plan source]
+                 {:wait {:conditions (:conditions plan) :deadline (:deadline plan) :source source :chain chain}})
+        retry (fn [hours source]
+                (accept {:conditions [{:kind :time :at (str (.plusSeconds now (* 3600 hours)))}] :deadline nil} source))]
+    (case result
+      "waiting"
+      (let [[until for deadline] (map #(wait-marker message %) ["WAIT_UNTIL" "WAIT_FOR" "WAIT_DEADLINE"])]
+        (cond
+          (and (some #{:invalid} [until for deadline]) (not (blocked-owner-only?)))
+          {:block {:category "wait-condition-invalid" :reason "待機条件の行が重複しています"}}
+          over? {:block {:category "wait-chain-limit" :reason (str "連続待機が上限 " (recheck-max-chain) " を超えました")}}
+          ;; BOXP-903 T2 (spec 14): the worker can rewrite its own condition, so
+          ;; an unreadable one retries in 1h instead of waiting for the Owner.
+          (some #{:invalid} [until for deadline]) (retry 1 :retry)
+          :else
+          (let [plan (wait-plan db ticket {:until (not-empty until) :for (not-empty for) :deadline (not-empty deadline)} now)]
+            (cond
+              (not (:error plan)) (accept plan :agent)
+              (blocked-owner-only?) (retry 1 :retry)
+              :else {:block {:category "wait-condition-invalid" :reason (:error plan)}}))))
+
+      "blocked"
+      (let [reason (wait-reason-marker message)
+            at (recheck-at-marker message)
+            plan (when at (wait-plan db ticket {:until at} now))]
+        (cond
+          (#{"owner-decision" "new-scope"} reason) nil
+          ;; BOXP-903: every automatic path stops at the chain limit with its
+          ;; own category (spec 14 B0); the legacy path keeps its note.
+          over? (when (and (blocked-owner-only?) (= "external-hold" reason))
+                  {:block {:category "wait-chain-limit" :reason (str "連続待機が上限 " (recheck-max-chain) " を超えました")}})
+          (and plan (not (:error plan))) (accept plan :agent)
+          ;; BOXP-903 C5' (spec 14): a time-less (or out-of-range) external-hold
+          ;; needs nobody but time; it waits 24h like the legacy fallback did.
+          (and (blocked-owner-only?) (= "external-hold" reason))
+          (retry (max 1 (env-long "CODEX_TASK_BOARD_RECHECK_FALLBACK_HOURS" "24")) :fallback)
+          ;; C5 (review P1, flag off): external-hold without a readable time is
+          ;; not a condition the runner can check; it stays on the legacy Blocked
+          ;; path (Owner event + the 24h fallback recheck reservation).
+          :else nil))
+      nil)))
+
+(defn process-error-wait-plan
+  "BOXP-903 T1 (spec 14): a run whose agent process exited non-zero needs no
+  Owner, so with the flag on it waits and retries with the same assignee: 1h
+  later, or at the reset of the provider limit that stopped it (never before),
+  counted in the chain. A reset beyond the 14 day range stays on the legacy
+  Blocked path; over the chain limit it is wait-chain-limit. nil = legacy."
+  [db ticket run-id limit now]
+  (when (blocked-owner-only?)
+    (let [previous (get db ticket)
+          chain (if (and (= :consumed (:state previous)) (= run-id (:consumed-run-id previous)))
+                  (inc (or (:chain previous) 0)) 1)
+          retry-at (.plusSeconds now 3600)
+          reset (when (number? (:resets-at limit)) (java.time.Instant/ofEpochSecond (long (:resets-at limit))))
+          at (if (and reset (.isAfter reset retry-at)) reset retry-at)]
+      (cond
+        (> chain (recheck-max-chain))
+        {:block {:category "wait-chain-limit"
+                 :reason (str "連続待機が上限 " (recheck-max-chain) " を超えました（元の停止: agent-process-error）")}}
+        (.isAfter at (.plusSeconds now (* 14 24 3600))) nil
+        :else {:wait {:conditions [{:kind :time :at (str at)}] :deadline nil :source :retry :chain chain}}))))
+
+(defn enter-wait-from-run!
+  "Spec R1 inside the lifecycle commit (ticket guard held): save the record
+  with the card's and the frontmatter's current state written ahead
+  (`:reserve`), then move both to Waiting with the run's assignee. An
+  interrupted entry is finished by the sweep once the run's lock is gone."
+  [ticket run-id assignee wait]
+  (with-recheck-lock
+    (fn []
+      (let [fm (ticket-frontmatter ticket)
+            cards (board-cards-of ticket)
+            card (when (= 1 (count cards)) (first cards))
+            _ (when-not card (throw (ex-info "the ticket has no single card" {:type :board-conflict})))
+            r (merge wait
+                     {:id (str "wt-" (random-uuid)) :ticket ticket :lane :waiting
+                      :resume-assignee assignee :board-rev (new-rev) :run-id run-id
+                      :created-at (now-str) :state :pending :reason (str "run " run-id)
+                      :reserve {:card [(:status card) (attr-value (:line card) "assignee") (card-rev card)]
+                                :fm [(:status fm) (:assignee fm) (:board_rev fm)]}})]
+        (write-rechecks! (assoc (read-rechecks) ticket r))
+        (wait-fire-checkpoint! :run-entry-write-ahead)
+        (arm-wait! ticket r :reserving :reserving)))))
+
+(defn abandon-wait-entry!
+  "After a failed `enter-wait-from-run!`: the record written for `run-id` no
+  longer describes the ticket (it goes to Blocked instead)."
+  [ticket run-id]
+  (with-recheck-lock
+    (fn []
+      (let [r (get (read-rechecks) ticket)]
+        (when (and (wait-valid? r) (= run-id (:run-id r)))
+          (write-rechecks! (assoc (read-rechecks) ticket (assoc (dissoc r :reserve) :state :superseded :reason "entry failed"))))))))
+(defn wait-audit
+  "Spec W0, read only: Waiting cards without a record pointing at them, and
+  valid records whose card is elsewhere."
+  []
+  (let [db (with-recheck-lock read-rechecks)
+        cards (parse-board-cards (vec (read-lines (board-path))))
+        by-ticket (group-by :ticket-id cards)
+        fm-of #(when (fs/exists? (ticket-path %)) (ticket-frontmatter %))]
+    (vec (concat
+          (for [{:keys [ticket-id status]} cards
+                :when (= "waiting" status)
+                :let [cs (get by-ticket ticket-id)]
+                :when (not (wait-armed? (get db ticket-id) (when (= 1 (count cs)) (first cs)) (fm-of ticket-id)))]
+            {:ticket ticket-id :problem :waiting-without-record})
+          (for [[ticket r] db
+                :when (wait-valid? r)
+                :let [cs (get by-ticket ticket)]
+                :when (not (wait-armed? r (when (= 1 (count cs)) (first cs)) (fm-of ticket)))]
+            {:ticket ticket :problem :record-without-waiting-card :id (:id r)})))))
+
+
+;; BOXP-883 S4 (spec 8, 12): move the legacy recheck reservations of Blocked
+;; tickets to the Waiting lane, and back (`--revert`) before an image rollback.
+;; Without :apply? nothing is written and the same lists are returned.
+(defn migrate-log! [op ticket before after]
+  (let [path (fs/path (root) "metrics" "waiting-migrate.log")]
+    (fs/create-dirs (fs/parent path))
+    (spit (str path) (str (pr-str {:at (now-str) :op op :ticket ticket :before before :after after}) "\n") :append true)))
+
+(defn migrate-skip-reason
+  "Why a legacy reservation is not moved to Waiting (nil: it is moved)."
+  [ticket r]
+  (let [cards (board-cards-of ticket)
+        card (when (= 1 (count cards)) (first cards))
+        fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))]
+    (cond
+      (not= :pending (:state r)) (str "state-" (name (:state r)))
+      ;; C5: a time-less external-hold is not a condition the runner can check.
+      (not= :agent (:kind r)) (name (or (:kind r) :unknown))
+      (nil? (parse-wait-instant (:due r))) "due"
+      (nil? fm) "ticket-file"
+      (nil? card) "card"
+      (or (fs/exists? (lock-path ticket)) (contains? @in-flight-futures ticket)) "running"
+      (not (and (= "blocked" (:status card) (:status fm))
+                (= "boxp" (attr-value (:line card) "assignee") (:assignee fm)))) "lane"
+      (not (= (:board-rev r) (card-rev card) (:board_rev fm))) "revision")))
+
+(defn migrate-one! [ticket]
+  (with-ticket-lock-guard ticket
+    (fn []
+      (with-recheck-lock
+        (fn []
+          (let [r (get (read-rechecks) ticket)]
+            (when (and r (not (wait-record? r)) (nil? (migrate-skip-reason ticket r)))
+              (let [card (first (board-cards-of ticket)) fm (ticket-frontmatter ticket)
+                    at (str (parse-wait-instant (:due r)))
+                    w (merge (dissoc r :due :kind)
+                             {:lane :waiting :conditions [{:kind :time :at at}] :deadline nil
+                              :source :migrated :board-rev (new-rev)
+                              :migrated {:kind (:kind r) :due (:due r) :board-rev (:board-rev r)}
+                              :reason "by waiting-migrate"
+                              :reserve {:card [(:status card) (attr-value (:line card) "assignee") (card-rev card)]
+                                        :fm [(:status fm) (:assignee fm) (:board_rev fm)]}})]
+                (write-rechecks! (assoc (read-rechecks) ticket w))
+                (wait-fire-checkpoint! :migrate-write-ahead)
+                (update-frontmatter! ticket {:recheck_state "migrated"})
+                (let [after (arm-wait! ticket w :reserving :reserving)]
+                  (append-note-once! ticket (str "[BOXP-883 移行] 再確認予約 " (:id r))
+                                     (str "[BOXP-883 移行] 再確認予約 " (:id r) " (期限 " (:due r)
+                                          ") を Waiting の待機記録へ移しました（時刻条件は同じ期限、再開担当 "
+                                          (:resume-assignee r) "）"))
+                  (migrate-log! :migrate ticket r after)
+                  ticket)))))))))
+
+(defn revert-plan
+  "nil (reverted to the legacy form), :owner (a ticket condition) or a skip reason."
+  [ticket r]
+  (let [cards (board-cards-of ticket)
+        card (when (= 1 (count cards)) (first cards))
+        fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))
+        side #(wait-side r %1 (:status %2) %3 %4)
+        to (if (seq (wait-dependency-ids r)) :owner :legacy)]
+    (cond
+      (:revert r) to
+      (= :firing (:state r)) "firing"
+      (some r [:reserve :cancel :blocking]) "transition"
+      (not (and card fm (= :original (side :card card (attr-value (:line card) "assignee") (card-rev card)))
+                (= :original (side :fm fm (:assignee fm) (:board_rev fm))))) "moved"
+      :else to)))
+
+(defn revert-one! [ticket]
+  (with-ticket-lock-guard ticket
+    (fn []
+      (with-recheck-lock
+        (fn []
+          (let [r0 (get (read-rechecks) ticket)
+                to (when (and (wait-record? r0) (or (wait-valid? r0) (:revert r0))) (revert-plan ticket r0))]
+            (when (keyword? to)
+              ;; Write-ahead: the destination and its revision, so an interruption
+              ;; is finished by the next sweep or a second `--revert --apply`
+              ;; (`finish-revert!`), never fired in between (review P1).
+              (let [r (if (:revert r0) r0 (assoc r0 :revert {:rev (new-rev) :to to :at (now-str)}))]
+                (write-rechecks! (assoc (read-rechecks) ticket r))
+                (finish-revert! ticket r)))))))))
+
+
+(defn waiting-migrate!
+  "Spec S4. opts: :apply? :revert? :tickets (set or nil) :limit."
+  [{:keys [apply? revert? tickets limit]}]
+  (let [db (with-recheck-lock read-rechecks)
+        pick (fn [t] (or (nil? tickets) (contains? tickets t)))]
+    (if revert?
+      (let [rows (for [[t r] (sort-by key db)
+                       :when (and (pick t) (wait-record? r) (or (wait-valid? r) (:revert r)))]
+                   [t (revert-plan t r)])
+            todo (filter (comp keyword? second) rows)
+            done (if apply? (doall (keep (fn [[t _]] (when-let [to (revert-one! t)] [t to])) todo)) todo)]
+        {:apply? (boolean apply?) :revert? true
+         :revert (vec (keep #(when (= :legacy (second %)) (first %)) done))
+         :owner (vec (keep #(when (= :owner (second %)) (first %)) done))
+         :skip (vec (for [[t reason] rows :when (string? reason)] {:ticket t :reason reason}))})
+      (do
+        (when-not (section-range (vec (read-lines (board-path))) "Waiting") (wait-error "the board has no ## Waiting heading"))
+        (let [rows (for [[t r] (sort-by key db)
+                         :when (and (pick t) (not (wait-record? r)) (contains? #{:pending :firing :fired} (:state r)))]
+                     [t (migrate-skip-reason t r)])
+              targets (cond->> (map first (remove second rows)) limit (take limit))
+              done (if apply? (doall (keep migrate-one! targets)) targets)]
+          {:apply? (boolean apply?)
+           :migrate (vec done)
+           :skip (vec (for [[t reason] rows :when reason] {:ticket t :reason reason}))})))))
 (defn block-ticket! [ticket-id run-id action result exit review-gate exception last-message]
   (when (record-blocked-transition! ticket-id run-id action result exit review-gate exception)
     ;; Keep the post-audit transition inside this boundary.  Otherwise a
@@ -6881,6 +8078,11 @@
                 ;; worker again means someone explicitly resumed it.
                 (when (= :blocked-retry action)
                   (prepare-blocked-retry! ticket-id start-rev (:run-id lock)))
+                ;; BOXP-883 (spec R3.4): a card the wait sweep handed back to Ready
+                ;; starts as a normal :implement run; its record is consumed here.
+                ;; The continuation budget is kept (spec R11).
+                (when (= :implement action)
+                  (consume-recheck! ticket-id start-rev (:run-id lock)))
                 (when (#{"ready" "review" "blocked"} status)
                   (move-card! ticket-id "in-progress")
                   (update-frontmatter! ticket-id {:status "in-progress"}))
@@ -7049,7 +8251,7 @@
                   (record-superseded! ticket-id run-id action assignee effective-lane result exit review-gate revision)
                   (let [start-todo (read-edn-file (fs/path dir "todo-start.edn") nil)
                         view (when start-todo (todo-view ticket-id))
-                        decision (when (and view (zero? (long (or exit 1))) (not idle-timeout?) (:ok? review-gate) (#{"done" "blocked"} result))
+                        decision (when (and view (zero? (long (or exit 1))) (not idle-timeout?) (:ok? review-gate) (#{"done" "blocked" "waiting"} result))
                                    ((resolve 'task-board-todos/gate-decision) {:view view :start-rev (:rev start-todo) :result result}))
                         held? (:hold? decision)
                         review-gate (if held? (let [g (consume-continuation! ticket-id run-id review-gate)]
@@ -7065,6 +8267,50 @@
                           held? (assoc :result "continue")))))
                     (when held? (append-note! ticket-id (str "runの結果を保留: " (str/join ", " (:blocking-ids decision)))))
                   (if (and (= "blocked" next-status) (not= "owner-acceptance" outcome))
+                  ;; BOXP-883 S3 (spec 2 C3-C6, R1, R10): with the flag on, a stop
+                  ;; the runner can check by itself enters Waiting (no Owner event);
+                  ;; a wait it cannot accept goes to Blocked with its own category.
+                  (let [run-wait (cond
+                                   (and (waiting-lane-enabled?) (not held?)
+                                        (#{"waiting" "blocked"} result)
+                                        (#{"agent-reported-blocked" "wait-condition-invalid"}
+                                         (blocker-category result exit review-gate nil))
+                                        (or (nil? review-gate) (:ok? review-gate)))
+                                   (wait-result-plan (with-recheck-lock read-rechecks) ticket-id run-id result last-message (now))
+                                   ;; BOXP-903 T1: a process failure retries with
+                                   ;; the same assignee (after the limit's reset).
+                                   (and (waiting-lane-enabled?) (not held?)
+                                        (= "agent-process-error" (blocker-category result exit review-gate nil)))
+                                   (process-error-wait-plan (with-recheck-lock read-rechecks) ticket-id run-id
+                                                            (run-provider-rate-limit (fs/path dir "events.jsonl")) (now)))
+                        entered (when-let [wait (:wait run-wait)]
+                                  (try (enter-wait-from-run! ticket-id run-id assignee wait)
+                                       (catch Exception e
+                                         (log! (str "wait entry failed for " ticket-id "/" run-id ": " (.getMessage e)))
+                                         (try (abandon-wait-entry! ticket-id run-id)
+                                              (catch Exception ae (log! (str "wait entry cleanup failed: " (.getMessage ae)))))
+                                         (when (= :board-conflict (:type (ex-data e))) (throw e))
+                                         ::wait-entry-failed)))]
+                  (if (map? entered)
+                    (do (mark-run! ticket-id run-id :waiting
+                                   {:action action :agent assignee :lane effective-lane :exit-code exit
+                                    :result "waiting" :review-gate (persisted-review-gate review-gate)
+                                    :wait (select-keys entered [:id :conditions :deadline :source :chain])
+                                    :finished-at (now-str)})
+                        (append-note! ticket-id (str (final-note run-id "waiting" "waiting" last-message review-gate false)
+                                                     " 待機記録 " (:id entered) "（" (wait-summary entered) "）。"
+                                                     (when-let [progress (progress-marker last-message)]
+                                                       (str " 進展記録: " progress))))
+                        ;; No Owner notification: entering Waiting never notifies (spec 5).
+                        ;; BOXP-903 N6: a fallback (time-less external hold) records one
+                        ;; run event for the outside party, never for the Owner.
+                        (when (= :fallback (:source entered))
+                          (record-fallback-waiting-event! ticket-id run-id status))
+                        (record-ai-ops-finish! ticket-id run-id assignee action (ai-ops-run-lane status) "waiting" "waiting"
+                                               {:result "waiting" :exit_code exit}))
+                  (binding [*wait-blocker* (cond (= ::wait-entry-failed entered)
+                                                 {:category "wait-record-failed" :reason "待機記録の保存またはWaitingへの移動に失敗しました"}
+                                                 :else (:block run-wait))]
                   (if (block-ticket! ticket-id run-id action result exit review-gate nil last-message)
                     ;; Same re-read as Done: a required item added while the card was
                     ;; moving must not stay unreceived behind this Blocked result.
@@ -7102,7 +8348,7 @@
                         (do (record-task-board-event! ticket-id run-id status "blocked" result)
                             (record-ai-ops-finish! ticket-id run-id assignee action (ai-ops-run-lane status) "blocked" "blocked"
                                                    {:result result :exit_code exit}))))
-                    (restore-card-state! ticket-id status assignee))
+                    (restore-card-state! ticket-id status assignee)))))
                   (let [;; A continuation stays with its worker; a groom or a
                         ;; result waiting for the Owner goes to the Owner.
                         continuing? (and (= "ready" next-status) (= "continue" intended))
@@ -7409,10 +8655,30 @@
 (defn candidate-cards []
   (let [cards (parse-board-cards (vec (read-lines (board-path))))
         duplicates (duplicate-ids! cards)
-        held (held-ticket-ids! cards)]
+        held (held-ticket-ids! cards)
+        ;; A wait transition written ahead but not finished yet (the sweep of this
+        ;; tick failed on it) must not start a run: a wait-cancel over a card the
+        ;; hand-back had already put in Ready (review P1, 6th), or a wait-reserve
+        ;; of a Ready card whose move to Waiting did not land (review P1, 7th).
+        ;; Any unfinished write-ahead (:reserve, :cancel, :blocking) counts. The
+        ;; next sweep finishes it; the reserved conditions then decide.
+        ;; BOXP-903 R6' (review P1, 2nd): a pending record whose card and
+        ;; frontmatter a sync put back on the lines before the reservation (a
+        ;; Ready card of an agent) holds the ticket during the settle time too;
+        ;; the wait condition has not held yet. After the settle time the record
+        ;; is superseded and the card is read as it stands.
+        by-ticket (group-by :ticket-id cards)
+        rolled-back (fn [t r]
+                      (let [cs (get by-ticket t) card (when (= 1 (count cs)) (first cs))
+                            fm (when (and card (fs/exists? (ticket-path t))) (ticket-frontmatter t))]
+                        (and card fm
+                             (wait-rolled-back? r (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card))
+                                                (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)) card fm))))
+        cancelling (with-recheck-lock
+                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (or (some r [:reserve :cancel :blocking :revert]) (rolled-back t r)))] t)))]
     (->> cards
          (filter (fn [{:keys [ticket-id status] :as card}]
-                   (and (not (duplicates ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
+                   (and (not (duplicates ticket-id)) (not (cancelling ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
                         (not (and (= "in-progress" status) (held ticket-id)))
                         (let [assignee (ticket-assignee ticket-id)]
                           (and assignee (not (rev-mismatch? card (ticket-frontmatter ticket-id)))
@@ -10155,6 +11421,7 @@
       (sync-all!)
       (let [done (collect-completed-futures!)
             _ (sweep-rechecks!)
+            _ (sweep-waits!)
             _ (flush-all-pending-review-findings!)
             in-flight-ids (set (keys @in-flight-futures))
             candidates (candidate-cards)
@@ -10266,7 +11533,7 @@
                         :wait-reason (:wait-reason (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {}))}))))) vec)))
 
 (defn usage []
-  (println "usage: task_board_runner.bb <recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE>")
+  (println "usage: task_board_runner.bb <wait-list|wait-audit|wait-reserve BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] --assignee AGENT --by NAME|wait-cancel BOXP-N --by NAME [--to blocked|ready]|waiting-migrate [--revert] [--apply] [--ticket BOXP-N]... [--limit N]|recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE>")
   (System/exit 2))
 
 (defn arg-value [args flag]
@@ -10338,6 +11605,808 @@
         (reset! fired false)
         (prepare-blocked-retry! "BOXP-1" "rev" "run")
         (if (= 1 @clears) (println "PASS: blocked retry budget behavior") (swap! failures conj "manual retry does not clear budget"))))
+    ;; BOXP-883: Waiting lane, cases from the spec (vault Projects/task-board-waiting-lane/spec.md 4).
+    ;; The orders of the state machine are replayed from the Lean model
+    ;; (tests/codex-workspace/task-board-wait-trace-test.bb); these are the cases outside it.
+    (let [check (fn [label ok] (if ok (println (str "PASS: " label)) (do (println (str "FAIL: " label)) (swap! failures conj label))))
+          t0 (java.time.Instant/parse "2026-12-01T00:00:00Z")
+          clk (atom t0) events (atom [])
+          hrs #(str (.plusSeconds @clk (* 3600 %)))
+          fm-text (fn [id status assignee rev] (str "---\nid: " id "\nstatus: " status "\nassignee: " assignee "\nboard_rev: " rev "\n---\n\n# " id "\n\n## Notes\n\n"))
+          card-line (fn [id status assignee rev] (str "- [ ] [[Tickets/" id "|" id ": t]] #ticket status::" status " assignee::" assignee " rev::" rev))
+          setup! (fn [waiting-heading? cards]
+                   (fs/delete-tree (str (fs/path (vault) "Tickets"))) (fs/create-dirs (fs/path (vault) "Tickets")) (fs/create-dirs (fs/path (vault) "Boards"))
+                   (with-recheck-lock #(write-rechecks! {}))
+                   (reset! clk t0) (reset! events []) (reset! waiting-orphans {})
+                   (doseq [[id status assignee rev] cards] (spit (str (ticket-path id)) (fm-text id status assignee rev)))
+                   (spit (str (board-path))
+                         (str/join "\n" (concat ["# Task Board" ""]
+                                                (mapcat (fn [[lane status]]
+                                                          (when (or waiting-heading? (not= "Waiting" lane))
+                                                            (concat [(str "## " lane) ""]
+                                                                    (for [[id s a r] cards :when (= s status)] (card-line id s a r)) [""])))
+                                                        [["Ready" "ready"] ["In Progress" "in-progress"] ["Waiting" "waiting"] ["Blocked" "blocked"] ["Done" "done"]])))))
+          card-of #(first (board-cards-of %))
+          rec-of #(get (with-recheck-lock read-rechecks) %)
+          refusal (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (when (= :wait-refused (:type (ex-data e))) (.getMessage e)))))
+          notes-of #(slurp (str (ticket-path %)))
+          ;; The real record-wait-event! over an outbox that fails `fail` times first.
+          real-record-wait-event! record-wait-event!
+          with-event-record! (fn [fail thunk]
+                               (when-not @events-module-loaded? (throw (ex-info "events module not loaded" {})))
+                               (with-redefs-fn {#'record-wait-event! real-record-wait-event!
+                                                (resolve 'task-board-events/record-event!)
+                                                (fn [{:keys [ticket-id event-id]}]
+                                                  (if (pos? @fail)
+                                                    (do (swap! fail dec) (throw (ex-info "outbox down" {})))
+                                                    (swap! events conj [ticket-id event-id])))}
+                                 thunk))]
+      (with-redefs [now (fn [] @clk)
+                    record-wait-event! (fn [ticket id] (swap! events conj [ticket id]))]
+        (check "waiting: candidate-action never starts a Waiting card"
+               (every? nil? (map #(candidate-action {:lane "Waiting" :status "waiting"} %)
+                                 (concat (keys assignee->model) claude-roles ["localllm" "boxp"]))))
+        (check "waiting: leaving Waiting drops the wait summary"
+               (let [l (normalize-card-line "- [ ] x status::waiting wait::BOXP-2 rev::a" "ready")]
+                 (and (not (str/includes? l "wait::")) (str/includes? l "status::ready"))))
+        (check "waiting: the summary stays in Waiting"
+               (str/includes? (normalize-card-line "- [ ] x status::waiting wait::BOXP-2" "waiting") "wait::BOXP-2"))
+        ;; E9 / E10 / spec 3: conditions the runner cannot accept are refused (Blocked side).
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"] ["BOXP-3" "blocked" "boxp" "c0"]])
+        (let [plan #(wait-plan (with-recheck-lock read-rechecks) "BOXP-1" % @clk)]
+          (check "E9 too soon" (:error (plan {:until (str (.plusSeconds @clk 180))})))
+          (check "E9 too late" (:error (plan {:until (hrs (* 24 30))})))
+          (check "E9 unreadable" (:error (plan {:until "tomorrow"})))
+          (check "E9 offset accepted" (= [{:kind :time :at "2026-12-01T03:00:00Z"}] (:conditions (plan {:until "2026-12-01T12:00:00+09:00"}))))
+          (check "spec 3: no condition" (:error (plan {})))
+          (check "spec 3: deadline without a dependency" (:error (plan {:until (hrs 1) :deadline (hrs 3)})))
+          (check "spec 3: self dependency" (:error (plan {:for "BOXP-1"})))
+          (check "spec 3: missing dependency" (:error (plan {:for "BOXP-99"})))
+          (check "spec 3: more than 5 dependencies" (:error (plan {:for "BOXP-2,BOXP-3,BOXP-4,BOXP-5,BOXP-6,BOXP-7"})))
+          (check "spec 3: default deadline is 14 days" (= (hrs (* 24 14)) (:deadline (plan {:for "BOXP-2"}))))
+          (check "spec 3: deadline at least 1 hour" (:error (plan {:for "BOXP-2" :deadline (str (.plusSeconds @clk 1800))})))
+          (check "spec 3: deadline after the time condition" (:error (plan {:for "BOXP-2" :until (hrs 5) :deadline (hrs 4)}))))
+        (check "R7: refused without a board Waiting heading"
+               (do (setup! false [["BOXP-1" "blocked" "boxp" "r0"]])
+                   (some? (refusal #(wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})))))
+        (check "R7: refused for an In Progress ticket"
+               (do (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"]])
+                   (some? (refusal #(wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})))))
+        ;; E10: the later of two tickets waiting for each other is refused.
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "blocked" "boxp" "d0"]])
+        (wait-reserve! "BOXP-2" {:for "BOXP-1" :assignee "claude-opus" :by "t"})
+        (check "E10 cycle refused" (some? (refusal #(wait-reserve! "BOXP-1" {:for "BOXP-2" :assignee "claude-opus" :by "t"}))))
+        ;; BOXP-883 S3: classification of a run's own result (spec 2 C2-C7, R10).
+        (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+        (let [plan (fn [db result msg] (wait-result-plan db "BOXP-1" "run-2" result msg @clk))
+              msg (fn [& ls] (str/join "\n" ls))]
+          (check "S3 C3: waiting + until" (= [{:kind :time :at (hrs 1)}] (get-in (plan {} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :conditions])))
+          (check "S3 C3: waiting + for gets the 14 day deadline"
+                 (let [w (:wait (plan {} "waiting" "TASK_BOARD_WAIT_FOR: BOXP-2"))]
+                   (and (= [{:kind :ticket :id "BOXP-2"}] (:conditions w)) (= (hrs (* 24 14)) (:deadline w)) (= :agent (:source w)))))
+          (check "S3 C6: waiting without a condition" (= "wait-condition-invalid" (get-in (plan {} "waiting" "") [:block :category])))
+          (check "S3 C6: a duplicated line is not guessed"
+                 (= "wait-condition-invalid" (get-in (plan {} "waiting" (msg (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1)) (str "TASK_BOARD_WAIT_UNTIL: " (hrs 2)))) [:block :category])))
+          (check "S3 C6/E10: a cycle"
+                 (= "wait-condition-invalid" (get-in (plan {"BOXP-2" {:lane :waiting :state :pending :conditions [{:kind :ticket :id "BOXP-1"}]}}
+                                                           "waiting" "TASK_BOARD_WAIT_FOR: BOXP-2") [:block :category])))
+          (check "S3 C4/E12: blocked + external-hold + recheck time"
+                 (= :agent (get-in (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: external-hold" (str "TASK_BOARD_RECHECK_AT: " (hrs 2)))) [:wait :source])))
+          (check "S3 C4: blocked + agent-recoverable + recheck time"
+                 (some? (:wait (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: agent-recoverable" (str "TASK_BOARD_RECHECK_AT: " (hrs 2)))))))
+          (check "S3 C2/E13: owner-decision wins" (nil? (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: owner-decision" (str "TASK_BOARD_RECHECK_AT: " (hrs 2))))))
+          (check "S3 C5 (review P1): external-hold without a time stays legacy Blocked"
+                 (nil? (plan {} "blocked" "TASK_BOARD_WAIT_REASON: external-hold")))
+          (check "S3 C7: other blocked stays legacy" (nil? (plan {} "blocked" "TASK_BOARD_WAIT_REASON: agent-recoverable")))
+          (let [consumed {"BOXP-1" {:lane :waiting :state :consumed :consumed-run-id "run-2" :chain (recheck-max-chain)}}]
+            (check "S3 R10: chain grows only from the run that consumed the record"
+                   (and (= 2 (get-in (plan {"BOXP-1" {:state :consumed :consumed-run-id "run-2" :chain 1}} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :chain]))
+                        (= 1 (get-in (plan {"BOXP-1" {:state :consumed :consumed-run-id "other" :chain 1}} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :chain]))))
+            (check "S3 R10/E11: over the limit"
+                   (and (= "wait-chain-limit" (get-in (plan consumed "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:block :category]))
+                        (nil? (plan consumed "blocked" "TASK_BOARD_WAIT_REASON: external-hold")))))
+          ;; BOXP-903 (spec 14, flag CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY): expected
+          ;; values come from the spec 14 table, not from the implementation.
+          (check "BOXP-903: flag is off by default" (not (blocked-owner-only?)))
+          ;; BOXP-903 第6段 (spec 14): the agent contract follows the flag. Expected
+          ;; phrases come from the spec example, not from the implementation.
+          (let [off-s3 (with-redefs [waiting-lane-enabled? (constantly true)] (str (result-marker-contract) (lane-contract)))
+                on-s3 (with-redefs [waiting-lane-enabled? (constantly true) blocked-owner-only? (constantly true)]
+                        (str (result-marker-contract) (lane-contract)))
+                legacy (with-redefs [waiting-lane-enabled? (constantly false) blocked-owner-only? (constantly true)]
+                         (result-marker-contract))]
+            (check "BOXP-903 第6段: flag on says an overdue dependency returns to the agent as Ready"
+                   (and (str/includes? on-s3 "hands the card back to you as Ready")
+                        (not (str/includes? on-s3 "goes to the Owner instead"))))
+            (check "BOXP-903 第6段: flag on reserves blocked for what only the Owner can clear"
+                   (and (str/includes? on-s3 "only the Owner can act")
+                        (not (str/includes? on-s3 "an external dependency,"))
+                        (str/includes? on-s3 "TASK_BOARD_RESULT: waiting")
+                        (str/includes? on-s3 "TASK_BOARD_WAIT_REASON: owner-decision")))
+            (check "BOXP-903 第6段: flag on sends a timeless external wait to blocked external-hold (C5 24h), never a conditionless waiting"
+                   (and (str/includes? on-s3 "TASK_BOARD_WAIT_REASON: external-hold and no time")
+                        (str/includes? on-s3 "24-hour recheck")
+                        (str/includes? on-s3 "Never return waiting without a time or ticket condition")
+                        (not (str/includes? on-s3 "is waiting, not blocked: give a time if you know one"))))
+            (check "BOXP-903 第6段: flag off keeps the S3 wording"
+                   (and (str/includes? off-s3 "goes to the Owner instead")
+                        (str/includes? off-s3 "an external dependency,")
+                        (str/includes? off-s3 "the Owner or an outside person must act")
+                        (not (str/includes? off-s3 "hands the card back to you as Ready"))))
+            (check "BOXP-903 第6段: Waiting off keeps the legacy wording" (= legacy-result-marker-contract legacy)))
+          (with-redefs [blocked-owner-only? (constantly true)]
+            (let [consumed {"BOXP-1" {:lane :waiting :state :consumed :consumed-run-id "run-2" :chain (recheck-max-chain)}}]
+              (check "BOXP-903 C5'/例(a): external-hold without a time waits 24h as fallback"
+                     (= {:wait {:conditions [{:kind :time :at (hrs 24)}] :deadline nil :source :fallback :chain 1}}
+                        (plan {} "blocked" "TASK_BOARD_WAIT_REASON: external-hold")))
+              (check "BOXP-903 C5': external-hold with an out-of-range time also waits 24h"
+                     (= [:fallback [{:kind :time :at (hrs 24)}]]
+                        ((juxt :source :conditions) (:wait (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: external-hold" (str "TASK_BOARD_RECHECK_AT: " (hrs (* 24 30)))))))))
+              (check "BOXP-903 C5': external-hold with a valid time keeps the agent's time"
+                     (= [:agent [{:kind :time :at (hrs 2)}]]
+                        ((juxt :source :conditions) (:wait (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: external-hold" (str "TASK_BOARD_RECHECK_AT: " (hrs 2))))))))
+              (check "BOXP-903 C5'/例(a): the 6th consecutive fallback is wait-chain-limit"
+                     (= "wait-chain-limit" (get-in (plan consumed "blocked" "TASK_BOARD_WAIT_REASON: external-hold") [:block :category])))
+              (check "BOXP-903 T2: an unreadable waiting condition retries in 1h"
+                     (= {:wait {:conditions [{:kind :time :at (hrs 1)}] :deadline nil :source :retry :chain 1}}
+                        (plan {} "waiting" "")))
+              (check "BOXP-903 T2: duplicated lines and a cycle also retry in 1h"
+                     (= [:retry :retry]
+                        [(get-in (plan {} "waiting" (msg (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1)) (str "TASK_BOARD_WAIT_UNTIL: " (hrs 2)))) [:wait :source])
+                         (get-in (plan {"BOXP-2" {:lane :waiting :state :pending :conditions [{:kind :ticket :id "BOXP-1"}]}}
+                                       "waiting" "TASK_BOARD_WAIT_FOR: BOXP-2") [:wait :source])]))
+              (check "BOXP-903 T2: over the limit stays wait-chain-limit"
+                     (= "wait-chain-limit" (get-in (plan consumed "waiting" "") [:block :category])))
+              (check "BOXP-903 据置/例(d): owner-decision and new-scope stay Blocked"
+                     (every? nil? [(plan {} "blocked" "TASK_BOARD_WAIT_REASON: owner-decision")
+                                   (plan {} "blocked" "TASK_BOARD_WAIT_REASON: new-scope")]))
+              (check "BOXP-903 据置: agent-recoverable or no reason without a time stays Blocked"
+                     (every? nil? [(plan {} "blocked" "TASK_BOARD_WAIT_REASON: agent-recoverable")
+                                   (plan {} "blocked" "")]))
+              (check "BOXP-903: a valid waiting result is unchanged"
+                     (= :agent (get-in (plan {} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :source])))
+              ;; T1/例(b): exit≠0 retries with the same assignee; a provider limit
+              ;; that stopped it is never retried before its reset.
+              (let [t1 (fn [db limit] (process-error-wait-plan db "BOXP-1" "run-2" limit @clk))
+                    epoch (fn [h] (+ (.getEpochSecond @clk) (* 3600 h)))]
+                (check "BOXP-903 T1/例(b): exit≠0 waits 1h as :retry"
+                       (= {:wait {:conditions [{:kind :time :at (hrs 1)}] :deadline nil :source :retry :chain 1}}
+                          (t1 {} nil)))
+                (check "BOXP-903 T1: a rejected limit waits until its reset"
+                       (= [{:kind :time :at (hrs 5)}] (get-in (t1 {} {:limit "five_hour" :scope :shared :resets-at (epoch 5)}) [:wait :conditions])))
+                (check "BOXP-903 T1: a reset sooner than 1h (or unknown) still waits 1h"
+                       (= [[{:kind :time :at (hrs 1)}] [{:kind :time :at (hrs 1)}]]
+                          [(get-in (t1 {} {:limit "five_hour" :scope :shared :resets-at (epoch 0)}) [:wait :conditions])
+                           (get-in (t1 {} {:limit "unknown" :scope :unknown}) [:wait :conditions])]))
+                (check "BOXP-903 T1: a reset beyond 14 days stays legacy Blocked"
+                       (nil? (t1 {} {:limit "seven_day" :scope :shared :resets-at (epoch (* 24 15))})))
+                (check "BOXP-903 T1: the 6th consecutive failure is wait-chain-limit"
+                       (= "wait-chain-limit" (get-in (t1 consumed nil) [:block :category])))
+                (check "BOXP-903 T1: the chain grows only from the run that consumed the record"
+                       (= [2 1] [(get-in (t1 {"BOXP-1" {:state :consumed :consumed-run-id "run-2" :chain 1}} nil) [:wait :chain])
+                                 (get-in (t1 {"BOXP-1" {:state :consumed :consumed-run-id "other" :chain 1}} nil) [:wait :chain])])))))
+          (check "BOXP-903 T1: flag off keeps exit≠0 on the legacy Blocked path"
+                 (nil? (process-error-wait-plan {} "BOXP-1" "run-2" nil @clk))))
+        ;; S3 R1: an entry interrupted after the write-ahead is finished by the
+        ;; sweep only once the run's lock is gone, and never starts a run meanwhile.
+        (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"]])
+        (let [lock (lock-path "BOXP-1")]
+          (fs/create-dirs (fs/parent lock)) (spit (str lock) "{}")
+          (try (with-redefs [wait-fire-checkpoint! (fn [k] (when (= k :run-entry-write-ahead) (throw (ex-info "crash" {}))))]
+                 (enter-wait-from-run! "BOXP-1" "run-1" "claude-opus" {:conditions [{:kind :time :at (hrs 1)}] :source :agent :chain 1}))
+               (catch Exception _ nil))
+          (check "S3 R1 interrupted: card left In Progress, record written ahead"
+                 (and (= "in-progress" (:status (card-of "BOXP-1"))) (:reserve (rec-of "BOXP-1"))))
+          (check "S3 R1 interrupted: not a run candidate" (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+          (sweep-waits!)
+          (check "S3 R1 interrupted: the sweep waits for the run's lock" (= "in-progress" (:status (card-of "BOXP-1"))))
+          (fs/delete-if-exists lock)
+          (sweep-waits!)
+          (check "S3 R1 interrupted: finished to Waiting after the lock is gone"
+                 (and (= "waiting" (:status (card-of "BOXP-1")) (:status (ticket-frontmatter "BOXP-1")))
+                      (= "claude-opus" (attr-value (:line (card-of "BOXP-1")) "assignee"))
+                      (= :pending (:state (rec-of "BOXP-1"))) (nil? (:reserve (rec-of "BOXP-1")))))
+          (check "S3 R1: no notification" (empty? @events)))
+        ;; S3: a failed entry leaves no valid record behind.
+        (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"]])
+        (try (with-redefs [wait-fire-checkpoint! (fn [k] (when (= k :reserve-card) (throw (ex-info "crash" {}))))]
+               (enter-wait-from-run! "BOXP-1" "run-1" "claude-opus" {:conditions [{:kind :time :at (hrs 1)}] :source :agent :chain 1}))
+             (catch Exception _ (abandon-wait-entry! "BOXP-1" "run-1")))
+        (check "S3: abandoned entry is superseded" (= :superseded (:state (rec-of "BOXP-1"))))
+        ;; BOXP-883 S4 (spec 12): waiting-migrate / --revert, examples (a)-(g).
+        (let [legacy (fn [id kind due rev] {:id (str "rc-" id) :ticket id :kind kind :due due :chain 2
+                                            :resume-assignee "claude-opus" :board-rev rev :run-id "run-1"
+                                            :created-at "2026-11-30T00:00:00Z" :state :pending})
+              seed! (fn [recs] (with-recheck-lock #(write-rechecks! (into {} (map (juxt :ticket identity)) recs))))
+              snapshot (fn [] [(slurp (str (board-path))) (with-recheck-lock read-rechecks) (mapv #(when (fs/exists? (ticket-path %)) (slurp (str (ticket-path %)))) ["BOXP-1" "BOXP-2" "BOXP-3" "BOXP-4"])])]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "blocked" "boxp" "r2"] ["BOXP-3" "blocked" "boxp" "other"] ["BOXP-4" "blocked" "boxp" "r4"]])
+          (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0") (legacy "BOXP-2" :fallback (hrs 20) "r2")
+                  (legacy "BOXP-3" :agent (hrs 2) "r3") (legacy "BOXP-4" :agent (hrs 2) "r4")])
+          (let [lock (lock-path "BOXP-4")] (fs/create-dirs (fs/parent lock)) (spit (str lock) "{}"))
+          (let [before (snapshot) dry (waiting-migrate! {})]
+            (check "S4 (a) dry-run lists the target and writes nothing"
+                   (and (= ["BOXP-1"] (:migrate dry)) (not (:apply? dry)) (= before (snapshot))))
+            (check "S4 (b)(c)(d) skipped with reasons"
+                   (= {"BOXP-2" "fallback" "BOXP-3" "revision" "BOXP-4" "running"}
+                      (into {} (map (juxt :ticket :reason)) (:skip dry))))
+            (let [applied (waiting-migrate! {:apply? true}) r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+              (check "S4 A8 apply moves the same set as the dry-run" (= (:migrate dry) (:migrate applied)))
+              (check "S4 (a) Waiting with the resume assignee, same id, time condition = old due"
+                     (and (= "waiting" (:status c) (:status fm)) (= "claude-opus" (attr-value (:line c) "assignee") (:assignee fm))
+                          (= "rc-BOXP-1" (:id r) (:wait_id fm)) (= :pending (:state r)) (wait-record? r) (= :migrated (:source r))
+                          (= [{:kind :time :at (hrs 2)}] (:conditions r)) (nil? (:reserve r)) (= 2 (:chain r))
+                          (= (:board-rev r) (card-rev c) (:board_rev fm)) (not= "r0" (:board-rev r))
+                          (= "migrated" (:recheck_state fm))
+                          (str/includes? (notes-of "BOXP-1") "[BOXP-883 移行]")))
+              (check "S4 (a) untouched tickets stay as they were"
+                     (and (= :pending (:state (rec-of "BOXP-2"))) (nil? (:lane (rec-of "BOXP-2"))) (= "blocked" (:status (card-of "BOXP-2")))
+                          (= "blocked" (:status (card-of "BOXP-3"))) (= "blocked" (:status (card-of "BOXP-4")))))
+              (check "S4 (a) no event, wait-audit clean" (and (empty? @events) (empty? (wait-audit))))
+              (check "S4 (a) the log keeps before and after"
+                     (str/includes? (slurp (str (fs/path (root) "metrics" "waiting-migrate.log"))) "rc-BOXP-1")))
+            (check "S4 (e) a second apply changes nothing" (let [s (snapshot)] (and (empty? (:migrate (waiting-migrate! {:apply? true}))) (= s (snapshot)))))
+            (reset! clk (.plusSeconds t0 (* 3 3600)))
+            (sweep-waits!)
+            (check "S4 (a) the old due resumes it once" (and (= :fired (:state (rec-of "BOXP-1"))) (= "ready" (:status (card-of "BOXP-1"))) (empty? @events))))
+          (fs/delete-if-exists (lock-path "BOXP-4"))
+          ;; --ticket / --limit: small batches.
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "blocked" "boxp" "r2"]])
+          (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0") (legacy "BOXP-2" :agent (hrs 2) "r2")])
+          (check "S4 --ticket narrows" (= ["BOXP-2"] (:migrate (waiting-migrate! {:tickets #{"BOXP-2"}}))))
+          (check "S4 --limit narrows" (= 1 (count (:migrate (waiting-migrate! {:limit 1})))))
+          ;; An apply interrupted after the write-ahead is finished by the sweep.
+          (try (with-redefs [wait-fire-checkpoint! (fn [k] (when (= k :migrate-write-ahead) (throw (ex-info "crash" {}))))]
+                 (waiting-migrate! {:apply? true :tickets #{"BOXP-1"}}))
+               (catch Exception _ nil))
+          (check "S4 interrupted: not a run candidate" (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+          (sweep-waits!)
+          (check "S4 interrupted: the sweep finishes the move to Waiting"
+                 (and (= "waiting" (:status (card-of "BOXP-1")) (:status (ticket-frontmatter "BOXP-1")))
+                      (= :pending (:state (rec-of "BOXP-1"))) (nil? (:reserve (rec-of "BOXP-1")))))
+          ;; (f) revert of a migrated record; (g) a ticket condition goes to the Owner.
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "blocked" "boxp" "r2"] ["BOXP-3" "in-progress" "codex" "c0"]])
+          (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0")])
+          (waiting-migrate! {:apply? true})
+          (wait-reserve! "BOXP-2" {:for "BOXP-3" :assignee "claude-opus" :by "t"})
+          (let [before (snapshot) dry (waiting-migrate! {:revert? true})]
+            (check "S4 revert dry-run writes nothing" (and (= ["BOXP-1"] (:revert dry)) (= ["BOXP-2"] (:owner dry)) (= before (snapshot))))
+            (let [out (waiting-migrate! {:revert? true :apply? true}) r1 (rec-of "BOXP-1") c1 (card-of "BOXP-1") fm1 (ticket-frontmatter "BOXP-1")]
+              (check "S4 (f) back to Blocked boxp and a legacy pending record, same id and due"
+                     (and (= ["BOXP-1"] (:revert out)) (= "blocked" (:status c1) (:status fm1)) (= "boxp" (attr-value (:line c1) "assignee") (:assignee fm1))
+                          (= "rc-BOXP-1" (:id r1)) (not (wait-record? r1)) (= :pending (:state r1)) (= :agent (:kind r1)) (= (hrs 2) (:due r1))
+                          (= (:board-rev r1) (card-rev c1) (:board_rev fm1)) (= "pending" (:recheck_state fm1))))
+              (check "S4 (g) a ticket condition goes to the Owner"
+                     (and (= ["BOXP-2"] (:owner out)) (= "blocked" (:status (card-of "BOXP-2")) (:status (ticket-frontmatter "BOXP-2")))
+                          (= :superseded (:state (rec-of "BOXP-2"))) (str/includes? (notes-of "BOXP-2") "[BOXP-883 切戻し]")))
+              (check "S4 (j) only the Owner-bound revert notifies, once; nothing left in Waiting"
+                     (and (= 1 (count @events)) (= "BOXP-2" (ffirst @events)) (empty? (wait-audit))
+                          (str/includes? (notes-of "BOXP-2") "category=wait-reverted")))
+              (waiting-migrate! {:revert? true :apply? true})
+              (check "S4 (j) a second revert does not notify again" (= 1 (count @events)))
+              (reset! clk (.plusSeconds t0 (* 3 3600)))
+              (sweep-rechecks!)
+              (check "S4 (f) the legacy rule resumes it" (and (= :fired (:state (rec-of "BOXP-1"))) (= "claude-opus" (:assignee (ticket-frontmatter "BOXP-1")))))))
+          ;; An interrupted revert is finished by running it again.
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0")])
+          (waiting-migrate! {:apply? true})
+          (try (with-redefs [wait-fire-checkpoint! (fn [k] (when (= k :revert-card) (throw (ex-info "crash" {}))))]
+                 (waiting-migrate! {:revert? true :apply? true}))
+               (catch Exception _ nil))
+          (sweep-waits!)
+          (waiting-migrate! {:revert? true :apply? true})
+          (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+            (check "S4 interrupted revert: a second run finishes it"
+                   (and (= "blocked" (:status c) (:status fm)) (= "boxp" (:assignee fm)) (not (wait-record? r)) (= :pending (:state r))
+                        (nil? (:revert r)) (= (:board-rev r) (card-rev c) (:board_rev fm)))))
+          ;; (h) interrupted right after the write-ahead, old due passed: the sweep
+          ;; neither fires nor starts a run; it finishes the revert (review P1).
+          (let [crash-after-revert-write (fn [real] (fn [db] (real db) (when (get-in db ["BOXP-1" :revert]) (throw (ex-info "crash" {})))))]
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0")])
+            (waiting-migrate! {:apply? true})
+            (try (with-redefs [write-rechecks! (crash-after-revert-write write-rechecks!)]
+                   (waiting-migrate! {:revert? true :apply? true}))
+                 (catch Exception _ nil))
+            (reset! clk (.plusSeconds t0 (* 3 3600)))
+            (check "S4 (h) a half-reverted ticket is not a run candidate" (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+            (sweep-waits!)
+            (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+              (check "S4 (h) the sweep finishes the revert instead of firing"
+                     (and (= "blocked" (:status c) (:status fm)) (= "boxp" (attr-value (:line c) "assignee") (:assignee fm))
+                          (not (wait-record? r)) (= :pending (:state r)) (= (str (.plusSeconds t0 7200)) (:due r)) (nil? (:revert r))
+                          (= (:board-rev r) (card-rev c) (:board_rev fm)) (empty? @events))))
+            ;; (i) the Owner moved the card after the write-ahead: no legacy record over it.
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (seed! [(legacy "BOXP-1" :agent (hrs 2) "r0")])
+            (waiting-migrate! {:apply? true})
+            (try (with-redefs [write-rechecks! (crash-after-revert-write write-rechecks!)]
+                   (waiting-migrate! {:revert? true :apply? true}))
+                 (catch Exception _ nil))
+            (move-card! "BOXP-1" "in-progress" "claude-opus" "owner-rev")
+            (waiting-migrate! {:revert? true :apply? true})
+            (let [r (rec-of "BOXP-1")]
+              (check "S4 (i) no legacy record over a card the Owner moved"
+                     (and (wait-record? r) (= :superseded (:state r)) (nil? (:revert r))
+                          (= "in-progress" (:status (card-of "BOXP-1"))))))))
+        ;; E14 + R1 shape: a dependency already Done fires on the next sweep; card, frontmatter and Notes.
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "done" "boxp" "d0"]])
+        (let [r (wait-reserve! "BOXP-1" {:for "BOXP-2" :assignee "claude-opus" :by "t"})
+              c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+          (check "R1: Waiting card with assignee, rev and summary"
+                 (and (= "waiting" (:status c)) (= "claude-opus" (attr-value (:line c) "assignee"))
+                      (= (:board-rev r) (card-rev c)) (= "BOXP-2" (attr-value (:line c) "wait"))))
+          (check "R1: frontmatter" (and (= "waiting" (:status fm)) (= (:id r) (:wait_id fm)) (= "pending" (:wait_state fm))))
+          (check "R1: no notification on entering Waiting" (empty? @events))
+          (sweep-waits!)
+          (check "E14 fires on the next sweep" (and (= "ready" (:status (card-of "BOXP-1"))) (= :fired (:state (rec-of "BOXP-1")))
+                                                    (not (str/includes? (:line (card-of "BOXP-1")) "wait::"))))
+          (check "R3: no notification on resuming" (empty? @events))
+          (sweep-waits!)
+          (check "R3: a fired record does not move the card again" (= "ready" (:status (card-of "BOXP-1")))))
+        ;; E6: interrupted between the card and the frontmatter; the next sweep finishes, once.
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+        (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+        (reset! clk (.plusSeconds t0 (* 3 3600)))
+        (with-redefs [update-frontmatter! (fn [& _] (throw (ex-info "crash" {})))]
+          (sweep-waits!))
+        (check "E6 interrupted: card moved, record firing" (and (= "ready" (:status (card-of "BOXP-1"))) (= :firing (:state (rec-of "BOXP-1")))
+                                                                (= "waiting" (:status (ticket-frontmatter "BOXP-1")))))
+        (sweep-waits!)
+        (let [r (rec-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+          (check "E6 resumed: both sides at the fired revision" (and (= :fired (:state r)) (= "ready" (:status fm))
+                                                                    (= (:fired-rev r) (:board_rev fm) (card-rev (card-of "BOXP-1")))))
+          (check "E15: lateness recorded" (str/includes? (notes-of "BOXP-1") "超過=120分"))
+          (check "R3.4: start consumes once" (and (consume-recheck! "BOXP-1" (:fired-rev r) "run-1")
+                                                  (not (consume-recheck! "BOXP-1" (:fired-rev r) "run-2"))))
+          (check "R3.4: consumed records the run" (= "run-1" (:consumed-run-id (rec-of "BOXP-1")))))
+        ;; R9: the dependency's ticket file disappears -> Blocked at once, notified once.
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+        (let [r (wait-reserve! "BOXP-1" {:for "BOXP-2" :assignee "claude-opus" :by "t"})]
+          (fs/delete (ticket-path "BOXP-2"))
+          (sweep-waits!) (sweep-waits!)
+          (check "R9: missing dependency goes to Blocked/boxp" (and (= "blocked" (:status (card-of "BOXP-1"))) (= "boxp" (attr-value (:line (card-of "BOXP-1")) "assignee"))
+                                                                   (= :expired (:state (rec-of "BOXP-1")))))
+          (check "R9: one notification with the record id" (= [["BOXP-1" (str "BOXP-1-wait-" (:id r) "-blocked")]] @events))
+          (check "N2: Notes carry the category for Kohako" (str/includes? (notes-of "BOXP-1") "category=wait-dependency-missing"))
+          (check "N3: the event id fits the notify plugin pattern" (re-matches #".*-(review|blocked|done)" (second (first @events)))))
+        ;; E3/R4 in the files: overdue dependency, no run, Notes once.
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+        (wait-reserve! "BOXP-1" {:for "BOXP-2" :deadline (hrs 2) :assignee "claude-opus" :by "t"})
+        (reset! clk (.plusSeconds t0 (* 3 3600)))
+        (sweep-waits!) (sweep-waits!)
+        (check "E3: deadline -> Blocked, one note, one event, no run dir"
+               (and (= "blocked" (:status (card-of "BOXP-1"))) (= 1 (count @events))
+                    (= 1 (count (re-seq #"category=wait-deadline-exceeded" (notes-of "BOXP-1"))))
+                    (not (fs/exists? (fs/path (root) "runs" "BOXP-1")))))
+        ;; BOXP-903 R4'/R9' (spec 14, flag on): expected values from the spec table and
+        ;; example (c): Ready with the resume assignee, no event, Notes once with the category.
+        (with-redefs [blocked-owner-only? (constantly true)]
+          (doseq [[label prep! category] [["R4' deadline" #(reset! clk (.plusSeconds t0 (* 3 3600))) "wait-deadline-exceeded"]
+                                          ["R9' missing dependency" #(fs/delete (ticket-path "BOXP-2")) "wait-dependency-missing"]]]
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+            (reset! events []) (reset! clk t0)
+            (wait-reserve! "BOXP-1" {:for "BOXP-2" :deadline (hrs 2) :assignee "claude-opus" :by "t"})
+            (prep!)
+            (sweep-waits!) (sweep-waits!)
+            (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+              (check (str "BOXP-903 " label ": Ready with the resume assignee at the fired revision")
+                     (and (= "ready" (:status c) (:status fm)) (= "claude-opus" (attr-value (:line c) "assignee") (:assignee fm))
+                          (= :fired (:state r)) (= (:fired-rev r) (card-rev c) (:board_rev fm)) (= category (get-in r [:late :category]))))
+              (check (str "BOXP-903 " label ": no Owner event, one note with the category")
+                     (and (empty? @events)
+                          (= 1 (count (re-seq (re-pattern (str "category=" category)) (notes-of "BOXP-1"))))))
+              (check (str "BOXP-903 " label ": the resumed run consumes it once")
+                     (and (consume-recheck! "BOXP-1" (:fired-rev r) "run-1") (not (consume-recheck! "BOXP-1" (:fired-rev r) "run-2"))))))
+          ;; Interrupted after the write-ahead: the next sweep finishes the same hand-back
+          ;; (still :late, never handed to the Owner), even if the dependency finished meanwhile.
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+          (reset! events []) (reset! clk t0)
+          (wait-reserve! "BOXP-1" {:for "BOXP-2" :deadline (hrs 2) :assignee "claude-opus" :by "t"})
+          (reset! clk (.plusSeconds t0 (* 3 3600)))
+          (with-redefs [wait-fire-checkpoint! #(when (= :write-ahead %) (throw (ex-info "crash" {})))] (sweep-waits!))
+          (check "BOXP-903 R4' interrupted: the record is firing with :late"
+                 (and (= :firing (:state (rec-of "BOXP-1"))) (some? (:late (rec-of "BOXP-1")))))
+          (move-card! "BOXP-2" "done" "boxp" "d1")
+          (update-frontmatter! "BOXP-2" {:status "done" :board_rev "d1"})
+          (sweep-waits!) (sweep-waits!)
+          (let [r (rec-of "BOXP-1") c (card-of "BOXP-1")]
+            (check "BOXP-903 R4' resumed: Ready/claude-opus once, note says 期限超過, no event"
+                   (and (= :fired (:state r)) (= "ready" (:status c)) (= (:fired-rev r) (card-rev c))
+                        (= 1 (count (re-seq #"期限超過:" (notes-of "BOXP-1")))) (empty? @events)))))
+        ;; BOXP-903 R8' (spec 14 表「R8 記録なし Waiting」, flag on): expected values from the
+        ;; spec: an agent-assigned Waiting card without a record goes to Ready with that
+        ;; assignee after the settle time (no Owner event, one note); a boxp card stays R8.
+        (with-redefs [blocked-owner-only? (constantly true)]
+          (doseq [[label assignee crash] [["agent" "claude-opus" nil] ["agent interrupted at the card" "codex" :card]
+                                          ["agent interrupted at the note" "claude-fable" :note]]]
+            (setup! true [["BOXP-3" "waiting" assignee "c0"]])
+            (let [fail (atom 1) orig-move move-card! orig-note append-note-once!
+                  once (fn [kind f] (fn [& a] (if (and (= crash kind) (pos? @fail)) (do (swap! fail dec) (throw (ex-info "crash" {}))) (apply f a))))]
+              (sweep-waits!)
+              (check (str "BOXP-903 R8' " label ": still Waiting within the settle time")
+                     (= "waiting" (:status (card-of "BOXP-3"))))
+              (reset! clk (.plusSeconds t0 (inc (wait-orphan-settle-seconds))))
+              (with-redefs [move-card! (once :card orig-move) append-note-once! (once :note orig-note)]
+                (try (sweep-waits!) (catch Exception _ nil)))
+              (sweep-waits!) (sweep-waits!)
+              (let [c (card-of "BOXP-3") fm (ticket-frontmatter "BOXP-3")]
+                (check (str "BOXP-903 R8' " label ": Ready with the same assignee at one revision")
+                       (and (= "ready" (:status c) (:status fm)) (= assignee (attr-value (:line c) "assignee") (:assignee fm))
+                            (= (card-rev c) (:board_rev fm)) (not= "c0" (card-rev c))))
+                (check (str "BOXP-903 R8' " label ": no Owner event, one note with the category")
+                       (and (empty? @events)
+                            (= 1 (count (re-seq #"category=waiting-without-record" (notes-of "BOXP-3")))))))))
+          (setup! true [["BOXP-3" "waiting" "boxp" "c0"]])
+          (sweep-waits!) (reset! clk (.plusSeconds t0 (inc (wait-orphan-settle-seconds)))) (sweep-waits!)
+          (check "BOXP-903 R8' boxp card: Blocked/boxp with one event as before"
+                 (and (= "blocked" (:status (card-of "BOXP-3"))) (= 1 (count @events)))))
+        (setup! true [["BOXP-3" "waiting" "claude-opus" "c0"]])
+        (sweep-waits!) (reset! clk (.plusSeconds t0 (inc (wait-orphan-settle-seconds)))) (sweep-waits!)
+        (check "BOXP-903 R8' flag off: an agent card still goes to Blocked/boxp"
+               (and (= "blocked" (:status (card-of "BOXP-3"))) (= "boxp" (attr-value (:line (card-of "BOXP-3")) "assignee"))))
+        ;; BOXP-903 R6' (spec 14 改訂案 R6' examples, settle = R8's 10 minutes): the sync
+        ;; puts only the board line back on its line from before the reservation (the
+        ;; 2026-12-02 01:17 case: frontmatter still Waiting). Expected values from the spec.
+        (let [rollback! (fn [] (move-card! "BOXP-1" "blocked" "boxp" "r0"))
+              restore! (fn [r] (move-card! "BOXP-1" "waiting" "claude-opus" (:board-rev r) {"wait" (wait-summary r)}))
+              mins #(reset! clk (.plusSeconds t0 (* 60 %)))]
+          (with-redefs [blocked-owner-only? (constantly true)]
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (let [r (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})]
+              (check "BOXP-903 R6': the record keeps the lines before the reservation"
+                     (and (= ["blocked" "boxp" "r0"] (get-in (rec-of "BOXP-1") [:from :card]) (get-in (rec-of "BOXP-1") [:from :fm]))
+                          (nil? (:reserve (rec-of "BOXP-1")))))
+              (rollback!) (mins 2) (sweep-waits!) (mins 7) (sweep-waits!)
+              (check "BOXP-903 R6' 例: board back on the old line within the settle time keeps the record pending, no event"
+                     (and (= :pending (:state (rec-of "BOXP-1"))) (some? (:rollback-seen-at (rec-of "BOXP-1")))
+                          (= "blocked" (:status (card-of "BOXP-1"))) (= "waiting" (:status (ticket-frontmatter "BOXP-1")))
+                          (empty? @events) (not (str/includes? (notes-of "BOXP-1") "により取消")) (not (str/includes? (notes-of "BOXP-1") "settle を超えた"))))
+              (restore! r) (mins 9) (sweep-waits!)
+              (check "BOXP-903 R6' 例: back on the Waiting line, the watch is dropped and the record still points at the card"
+                     (and (= :pending (:state (rec-of "BOXP-1"))) (nil? (:rollback-seen-at (rec-of "BOXP-1")))
+                          (wait-armed? (rec-of "BOXP-1") (card-of "BOXP-1") (ticket-frontmatter "BOXP-1"))))
+              (mins 61) (sweep-waits!)
+              (check "BOXP-903 R6' 例: the time condition still resumes it once, no event"
+                     (and (= :fired (:state (rec-of "BOXP-1"))) (= "ready" (:status (card-of "BOXP-1")))
+                          (= "claude-opus" (:assignee (ticket-frontmatter "BOXP-1"))) (empty? @events))))
+            ;; Stays on the old line past the settle time: superseded as before, the card is left as it is.
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+            (rollback!) (mins 1) (sweep-waits!) (mins 6) (sweep-waits!)
+            (check "BOXP-903 R6': 6 minutes on the old line is still inside the settle time"
+                   (= :pending (:state (rec-of "BOXP-1"))))
+            (mins 12) (sweep-waits!)
+            (check "BOXP-903 R6' 例: 11 minutes on the old line supersedes the record, card untouched, no event"
+                   (and (= :superseded (:state (rec-of "BOXP-1"))) (= "blocked" (:status (card-of "BOXP-1")))
+                        (= "r0" (card-rev (card-of "BOXP-1"))) (empty? @events)
+                        (str/includes? (notes-of "BOXP-1") "登録前の行へ戻ったまま settle を超えた")))
+            ;; An Owner/helper move (a new revision) is not a rollback: superseded at once.
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+            (move-card! "BOXP-1" "ready" "claude-opus" "owner-rev")
+            (update-frontmatter! "BOXP-1" {:status "ready" :board_rev "owner-rev"})
+            (mins 1) (sweep-waits!)
+            (check "BOXP-903 R6' 例: a move to a new revision supersedes at once"
+                   (= :superseded (:state (rec-of "BOXP-1"))))
+            ;; Review P1: a record made before `:from` was kept (BOXP-883/745/628/888,
+            ;; re-made 2026-12-02 02:35) is protected too. A side back on a line whose
+            ;; revision was made before the record's own counts as back.
+            (let [legacy! (fn [] (write-rechecks! (update (read-rechecks) "BOXP-1" dissoc :from)))
+                  older (fn [r] (str (Long/toString (- (.toEpochMilli (rev-instant (:board-rev r))) 3600000) 36) "-ab12"))]
+              (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+              (let [r (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})]
+                (legacy!)
+                (move-card! "BOXP-1" "blocked" "boxp" (older r))
+                (mins 1) (sweep-waits!) (mins 7) (sweep-waits!)
+                (check "BOXP-903 R6' legacy 例: no :from, board back on an older revision stays pending within the settle time"
+                       (and (nil? (:from (rec-of "BOXP-1"))) (= :pending (:state (rec-of "BOXP-1")))
+                            (some? (:rollback-seen-at (rec-of "BOXP-1"))) (empty? @events)))
+                (restore! r) (mins 9) (sweep-waits!)
+                (check "BOXP-903 R6' legacy 例: back on the Waiting line drops the watch, still armed"
+                       (and (= :pending (:state (rec-of "BOXP-1"))) (nil? (:rollback-seen-at (rec-of "BOXP-1")))
+                            (wait-armed? (rec-of "BOXP-1") (card-of "BOXP-1") (ticket-frontmatter "BOXP-1"))))
+                (move-card! "BOXP-1" "blocked" "boxp" (older r))
+                (mins 10) (sweep-waits!) (mins 21) (sweep-waits!)
+                (check "BOXP-903 R6' legacy 例: 11 minutes on the older revision supersedes the record"
+                       (= :superseded (:state (rec-of "BOXP-1"))))))
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+            (write-rechecks! (update (read-rechecks) "BOXP-1" dissoc :from))
+            (move-card! "BOXP-1" "ready" "claude-opus" (str (Long/toString (+ (System/currentTimeMillis) 1000) 36) "-cd34"))
+            (mins 1) (sweep-waits!)
+            (check "BOXP-903 R6' legacy 例: no :from, a move to a newer revision supersedes at once"
+                   (= :superseded (:state (rec-of "BOXP-1"))))
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+            (write-rechecks! (update (read-rechecks) "BOXP-1" dissoc :from))
+            (move-card! "BOXP-1" "ready" "claude-opus" "owner-rev")
+            (mins 1) (sweep-waits!)
+            (check "BOXP-903 R6' legacy 例: no :from, a revision that is not a board revision is not a rollback"
+                   (= :superseded (:state (rec-of "BOXP-1"))))
+            ;; Review P1 (2nd): a card reserved from Ready with an agent assignee that the
+            ;; sync puts back on that Ready line (card and frontmatter) is not a run
+            ;; candidate during the settle time: the wait condition has not held yet.
+            (setup! true [["BOXP-1" "ready" "claude-opus" "r0"]])
+            (let [r (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+                  ready-back! (fn [] (move-card! "BOXP-1" "ready" "claude-opus" "r0")
+                                (update-frontmatter! "BOXP-1" {:status "ready" :assignee "claude-opus" :board_rev "r0"}))
+                  candidate? #(boolean (some (fn [c] (= "BOXP-1" (:ticket-id c))) (candidate-cards)))]
+              (ready-back!) (mins 1)
+              (check "BOXP-903 R6' Ready 例: rolled back to the Ready line, not a candidate before any sweep"
+                     (not (candidate?)))
+              (sweep-waits!) (mins 7) (sweep-waits!)
+              (check "BOXP-903 R6' Ready 例: still not a candidate inside the settle time, record pending"
+                     (and (not (candidate?)) (= :pending (:state (rec-of "BOXP-1"))) (empty? @events)))
+              (restore! r) (update-frontmatter! "BOXP-1" {:status "waiting" :assignee "claude-opus" :board_rev (:board-rev r)})
+              (mins 8) (sweep-waits!)
+              (check "BOXP-903 R6' Ready 例: back on the Waiting line, still armed and not a candidate"
+                     (and (not (candidate?)) (nil? (:rollback-seen-at (rec-of "BOXP-1")))
+                          (wait-armed? (rec-of "BOXP-1") (card-of "BOXP-1") (ticket-frontmatter "BOXP-1"))))
+              (ready-back!) (mins 9) (sweep-waits!) (mins 20) (sweep-waits!)
+              (check "BOXP-903 R6' Ready 例: past the settle time the record is superseded and the Ready card is a candidate as before"
+                     (and (= :superseded (:state (rec-of "BOXP-1"))) (candidate?))))
+            (check "BOXP-903 R6' rev-instant reads new-rev and rejects others"
+                   (and (= (java.time.Instant/parse "2026-12-02T02:35:33.066Z") (rev-instant "mx5ik6ru-bd0d"))
+                        (nil? (rev-instant "r0")) (nil? (rev-instant "owner-rev")) (nil? (rev-instant nil)))))
+          ;; Flag off: unchanged, the first sweep supersedes a rollback.
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+          (rollback!) (mins 1) (sweep-waits!)
+          (check "BOXP-903 R6' flag off: the first sweep supersedes as before"
+                 (and (= :superseded (:state (rec-of "BOXP-1"))) (nil? (:rollback-seen-at (rec-of "BOXP-1"))))))
+        (reset! clk t0)
+        ;; R4/R9 interrupted (review P1): the hand-over to the Owner is resumed by the
+        ;; next sweep wherever it stopped; one Blocked move, one note, one event.
+        (doseq [[label crash] [["after the write-ahead" #(when (= :blocked-write-ahead %) (throw (ex-info "crash" {})))]
+                               ["after both lanes, before Notes/event" #(when (= :blocked-lane %) (throw (ex-info "crash" {})))]
+                               ["between the card and the frontmatter" :fm]]]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+          (reset! events [])
+          (reset! clk t0)
+          (wait-reserve! "BOXP-1" {:for "BOXP-2" :deadline (hrs 2) :assignee "claude-opus" :by "t"})
+          (reset! clk (.plusSeconds t0 (* 3 3600)))
+          (if (= :fm crash)
+            (let [orig update-frontmatter!]
+              (with-redefs [update-frontmatter! (fn [t u] (if (= "blocked" (:status u)) (throw (ex-info "crash" {})) (orig t u)))]
+                (sweep-waits!)))
+            (with-redefs [wait-fire-checkpoint! crash] (sweep-waits!)))
+          (check (str "R4 interrupted " label ": the record stays valid with the hand-over")
+                 (and (= :pending (:state (rec-of "BOXP-1"))) (some? (:blocking (rec-of "BOXP-1")))))
+          ;; The dependency finishing meanwhile does not turn the decided hand-over into a run.
+          (move-card! "BOXP-2" "done" "boxp" "d1")
+          (update-frontmatter! "BOXP-2" {:status "done" :board_rev "d1"})
+          (sweep-waits!) (sweep-waits!)
+          (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+            (check (str "R4 resumed " label ": Blocked/boxp at the write-ahead revision, record expired")
+                   (and (= :expired (:state r)) (= "blocked" (:status c) (:status fm))
+                        (= "boxp" (attr-value (:line c) "assignee") (:assignee fm))
+                        (= (get-in r [:blocking :rev]) (card-rev c) (:board_rev fm))))
+            (check (str "R4 resumed " label ": one note with the category and one event")
+                   (and (= 1 (count (re-seq #"category=wait-deadline-exceeded" (notes-of "BOXP-1"))))
+                        (= [["BOXP-1" (str "BOXP-1-wait-" (:id r) "-blocked")]] @events)))))
+        ;; Review P1 (2nd): a failed event record is not swallowed; the hand-over stays
+        ;; valid and the next sweep records the event, once.
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+        (wait-reserve! "BOXP-1" {:for "BOXP-2" :deadline (hrs 2) :assignee "claude-opus" :by "t"})
+        (reset! clk (.plusSeconds t0 (* 3 3600)))
+        (let [fail (atom 1)]
+          (with-event-record! fail #(sweep-waits!))
+          (check "P1 event failure: the record keeps the hand-over (not expired)"
+                 (and (= :pending (:state (rec-of "BOXP-1"))) (some? (:blocking (rec-of "BOXP-1"))) (empty? @events)))
+          (with-event-record! fail #(do (sweep-waits!) (sweep-waits!)))
+          (check "P1 event failure: the next sweep records one event and expires the record"
+                 (and (= :expired (:state (rec-of "BOXP-1"))) (= 1 (count (distinct @events))))))
+        ;; Review P1 (2nd): a Waiting card without a record, interrupted anywhere in its
+        ;; move to Blocked, is found again (the card is written last) and finished once.
+        (doseq [[label crash] [["at the frontmatter" :fm] ["at the event" :event] ["at the card" :card]]]
+          (setup! true [["BOXP-3" "waiting" "claude-opus" "c0"]])
+          (let [fail (atom 1)
+                orig-fm update-frontmatter! orig-move move-card!
+                once (fn [kind f] (fn [& a] (if (and (= crash kind) (pos? @fail)) (do (swap! fail dec) (throw (ex-info "crash" {}))) (apply f a))))]
+            (sweep-waits!)
+            (reset! clk (.plusSeconds t0 (inc (wait-orphan-settle-seconds))))
+            (with-redefs [update-frontmatter! (once :fm orig-fm) move-card! (once :card orig-move)]
+              (with-event-record! (if (= :event crash) fail (atom 0)) #(sweep-waits!)))
+            (with-event-record! (atom 0) #(do (sweep-waits!) (sweep-waits!)))
+            (let [c (card-of "BOXP-3") fm (ticket-frontmatter "BOXP-3")]
+              (check (str "P1 orphan interrupted " label ": card and ticket Blocked/boxp at one revision")
+                     (and (= "blocked" (:status c) (:status fm)) (= "boxp" (attr-value (:line c) "assignee") (:assignee fm))
+                          (= (card-rev c) (:board_rev fm))))
+              (check (str "P1 orphan interrupted " label ": one note and one event id")
+                     (and (= 1 (count (re-seq #"category=waiting-without-record" (notes-of "BOXP-3"))))
+                          (= 1 (count (distinct @events))))))))
+        ;; Review P1 (2nd): wait-reserve interrupted after saving the record is finished by
+        ;; the sweep (not superseded) and the reserved conditions still resume the card.
+        (doseq [[label crash] [["at the card" :card] ["at the frontmatter" :fm]]]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (let [orig-fm update-frontmatter! orig-move move-card!]
+            (try (with-redefs [update-frontmatter! (fn [t u] (if (and (= :fm crash) (= "waiting" (:status u))) (throw (ex-info "crash" {})) (orig-fm t u)))
+                               move-card! (fn [t st & a] (if (and (= :card crash) (= "waiting" st)) (throw (ex-info "crash" {})) (apply orig-move t st a)))]
+                   (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"}))
+                 (catch Exception _ nil)))
+          (sweep-waits!)
+          (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+            (check (str "P1 reserve interrupted " label ": the sweep finishes the move to Waiting")
+                   (and (= :pending (:state r)) (= "waiting" (:status c) (:status fm))
+                        (= "claude-opus" (attr-value (:line c) "assignee") (:assignee fm))
+                        (= (:board-rev r) (card-rev c) (:board_rev fm)) (= (:id r) (:wait_id fm))
+                        (= 1 (count (re-seq (re-pattern (str "待機記録: id=" (:id r))) (notes-of "BOXP-1")))))))
+          (reset! clk (.plusSeconds t0 (* 2 3600)))
+          (sweep-waits!)
+          (check (str "P1 reserve interrupted " label ": the reserved time condition still resumes the card")
+                 (and (= :fired (:state (rec-of "BOXP-1"))) (= "ready" (:status (card-of "BOXP-1"))) (empty? @events))))
+        ;; review P1 (7th): a Ready card whose wait-reserve was interrupted after the
+        ;; record was saved (and whose sweep fails to move it too) is not a run candidate
+        ;; until the move to Waiting is finished; the reserved conditions still decide.
+        (doseq [[label crash] [["at the card" :card] ["at the frontmatter" :fm]]]
+          (setup! true [["BOXP-1" "ready" "claude-opus" "r0"]])
+          (check (str "P1 reserve from Ready interrupted " label ": a candidate before the reserve")
+                 (some #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+          (let [orig-fm update-frontmatter! orig-move move-card!
+                fail! (fn [] (with-redefs [update-frontmatter! (fn [t u] (if (and (= :fm crash) (= "waiting" (:status u))) (throw (ex-info "crash" {})) (orig-fm t u)))
+                                           move-card! (fn [t st & a] (if (and (= :card crash) (= "waiting" st)) (throw (ex-info "crash" {})) (apply orig-move t st a)))]
+                               (try (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"}) (catch Exception _ nil))
+                               (try (sweep-waits!) (catch Exception _ nil))))]
+            (fail!))
+          (check (str "P1 reserve from Ready interrupted " label ": the record keeps the write-ahead")
+                 (and (= :pending (:state (rec-of "BOXP-1"))) (some? (:reserve (rec-of "BOXP-1")))))
+          (check (str "P1 reserve from Ready interrupted " label ": not a run candidate while the reserve is unfinished")
+                 (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))
+          (sweep-waits!)
+          (check (str "P1 reserve from Ready interrupted " label ": the sweep finishes it to Waiting, still not a candidate")
+                 (and (= "waiting" (:status (card-of "BOXP-1")) (:status (ticket-frontmatter "BOXP-1")))
+                      (nil? (:reserve (rec-of "BOXP-1")))
+                      (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards))))
+          (reset! clk (.plusSeconds t0 (* 2 3600)))
+          (sweep-waits!)
+          (check (str "P1 reserve from Ready interrupted " label ": the reserved time condition resumes it once")
+                 (and (= :fired (:state (rec-of "BOXP-1"))) (= "ready" (:status (card-of "BOXP-1")))
+                      (some #(= "BOXP-1" (:ticket-id %)) (candidate-cards)) (empty? @events))))
+        ;; R6 inside one sweep: a helper move (which does not take the ticket guard)
+        ;; landing between the write-ahead and the card write is not overwritten.
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+        (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+        (reset! clk (.plusSeconds t0 (* 2 3600)))
+        (with-redefs [wait-fire-checkpoint! (fn [stage] (when (= :write-ahead stage)
+                                                          (move-card! "BOXP-1" "blocked" "boxp" "owner-rev")
+                                                          (update-frontmatter! "BOXP-1" {:status "blocked" :assignee "boxp" :board_rev "owner-rev"})))]
+          (sweep-waits!))
+        (check "R6: a helper move during the sweep is kept" (and (= "blocked" (:status (card-of "BOXP-1"))) (= "owner-rev" (card-rev (card-of "BOXP-1")))
+                                                                (= "owner-rev" (:board_rev (ticket-frontmatter "BOXP-1")))))
+        (sweep-waits!)
+        (check "R6: the record is then superseded, no event" (and (= :superseded (:state (rec-of "BOXP-1"))) (= "blocked" (:status (card-of "BOXP-1"))) (empty? @events)))
+        ;; wait-cancel and wait-audit.
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-3" "waiting" "boxp" "c0"]])
+        (wait-reserve! "BOXP-1" {:until (hrs 2) :assignee "claude-opus" :by "t"})
+        (check "W0 audit: a Waiting card without a record is listed, a reserved one is not"
+               (= [{:ticket "BOXP-3" :problem :waiting-without-record}] (wait-audit)))
+        (wait-cancel! "BOXP-1" "t" "blocked")
+        (check "wait-cancel: Blocked/boxp, record cancelled, no event"
+               (and (= "blocked" (:status (card-of "BOXP-1"))) (= :cancelled (:state (rec-of "BOXP-1"))) (empty? @events)))
+        (check "wait-cancel refuses without a valid record" (some? (refusal #(wait-cancel! "BOXP-1" "t" "blocked"))))
+        ;; wait-cancel interrupted (review P1): the destination is written ahead on the
+        ;; still-valid record, so the next sweep finishes the cancel with --to ready even
+        ;; after the time condition and the orphan settle time have passed.
+        (doseq [[label crash] [["after the write-ahead" #(when (= :cancel-write-ahead %) (throw (ex-info "crash" {})))]
+                               ["after the card" #(when (= :cancel-card %) (throw (ex-info "crash" {})))]
+                               ["between the card and the frontmatter" :fm]]]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+          (if (= :fm crash)
+            (let [orig update-frontmatter!]
+              (with-redefs [update-frontmatter! (fn [t u] (if (= "ready" (:status u)) (throw (ex-info "crash" {})) (orig t u)))]
+                (refusal #(try (wait-cancel! "BOXP-1" "t" "ready") (catch clojure.lang.ExceptionInfo e (if (= "crash" (.getMessage e)) nil (throw e)))))))
+            (with-redefs [wait-fire-checkpoint! crash]
+              (try (wait-cancel! "BOXP-1" "t" "ready") (catch clojure.lang.ExceptionInfo _ nil))))
+          (check (str "wait-cancel interrupted " label ": the record stays valid with the cancel")
+                 (and (= :pending (:state (rec-of "BOXP-1"))) (= "ready" (get-in (rec-of "BOXP-1") [:cancel :status]))))
+          (check (str "wait-cancel interrupted " label ": a second cancel is refused")
+                 (some? (refusal #(wait-cancel! "BOXP-1" "t" "blocked"))))
+          (reset! clk (.plusSeconds t0 (* 3 3600)))
+          (sweep-waits!) (reset! clk (.plusSeconds t0 (* 4 3600))) (sweep-waits!) (sweep-waits!)
+          (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+            (check (str "wait-cancel resumed " label ": Ready/claude-opus at the write-ahead revision, record cancelled")
+                   (and (= :cancelled (:state r)) (= "ready" (:status c) (:status fm))
+                        (= "claude-opus" (attr-value (:line c) "assignee") (:assignee fm))
+                        (= (get-in r [:cancel :rev]) (card-rev c) (:board_rev fm))
+                        (= "cancelled" (:wait_state fm))))
+            (check (str "wait-cancel resumed " label ": one note, no event, not fired")
+                   (and (= 1 (count (re-seq #"を t が取消" (notes-of "BOXP-1"))))
+                        (not (str/includes? (notes-of "BOXP-1") "条件成立"))
+                        (not (str/includes? (notes-of "BOXP-1") "waiting-without-record"))
+                        (empty? @events)))))
+        ;; review P1 (5th): a cancel of a record whose hand-back was interrupted (:firing)
+        ;; and that is itself interrupted is finished as a cancel by the next sweep, never
+        ;; as the hand-back (the record is not :pending there).
+        (doseq [[label fire-stop cancel-stop expect-lane]
+                [["firing before the card, after the cancel write-ahead" :write-ahead :cancel-write-ahead "blocked"]
+                 ["firing before the card, after the cancel card" :write-ahead :cancel-card "blocked"]
+                 ["firing after the card, after the cancel write-ahead" :lane :cancel-write-ahead "blocked"]
+                 ["firing after the card, after the cancel card" :lane :cancel-card "blocked"]
+                 ["firing after the card, cancel not interrupted" :lane nil "blocked"]]]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+          (reset! clk (.plusSeconds t0 (* 2 3600)))
+          (with-redefs [wait-fire-checkpoint! #(when (= fire-stop %) (throw (ex-info "crash" {})))]
+            (sweep-waits!))
+          (let [fired-rev (:fired-rev (rec-of "BOXP-1"))]
+            (with-redefs [wait-fire-checkpoint! #(when (= cancel-stop %) (throw (ex-info "crash" {})))]
+              (try (wait-cancel! "BOXP-1" "t" "blocked") (catch clojure.lang.ExceptionInfo _ nil)))
+            ;; review P1 (6th): until the sweep finishes the cancel, the card the
+            ;; hand-back put in Ready is not a candidate (no run starts on it).
+            (when (= [:lane :cancel-write-ahead] [fire-stop cancel-stop])
+              (check "wait-cancel written ahead over a fired Ready card: not a run candidate before the sweep"
+                     (and (= "ready" (:status (card-of "BOXP-1")))
+                          (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards)))))
+            (sweep-waits!) (sweep-waits!)
+            (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+              (check (str "wait-cancel of a firing record resumed (" label "): record cancelled, not fired")
+                     (and (= :cancelled (:state r)) (= "cancelled" (:wait_state fm))
+                          (not (str/includes? (notes-of "BOXP-1") "条件成立"))
+                          (= 1 (count (re-seq #"を t が取消" (notes-of "BOXP-1"))))
+                          (empty? @events)))
+              (check (str "wait-cancel of a firing record resumed (" label "): card and ticket " expect-lane)
+                     (and (= expect-lane (:status c) (:status fm)) (= (card-rev c) (:board_rev fm))
+                          (if (= "blocked" expect-lane)
+                            (and (= "boxp" (attr-value (:line c) "assignee") (:assignee fm))
+                                 (= (get-in r [:cancel :rev]) (card-rev c)))
+                            (= fired-rev (card-rev c))))))))
+        (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+        (wait-reserve! "BOXP-1" {:until (hrs 2) :assignee "claude-opus" :by "t"})
+        (wait-cancel! "BOXP-1" "t" "ready")
+        (check "wait-cancel --to ready: Ready/claude-opus, record cancelled, no event"
+               (and (= "ready" (:status (card-of "BOXP-1")) (:status (ticket-frontmatter "BOXP-1")))
+                    (= "claude-opus" (attr-value (:line (card-of "BOXP-1")) "assignee"))
+                    (= :cancelled (:state (rec-of "BOXP-1"))) (empty? @events)))
+        ;; review P1: a card the Owner put in Waiting at another revision (before the
+        ;; cancel, or between its write-ahead and the card write) is the Owner's change
+        ;; and is not moved by wait-cancel; only the record is cancelled.
+        (doseq [[label before? hook] [["before the cancel" true nil]
+                                      ["after the write-ahead" false :cancel-write-ahead]]]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (wait-reserve! "BOXP-1" {:until (hrs 2) :assignee "claude-opus" :by "t"})
+          (let [owner! (fn [] (move-card! "BOXP-1" "waiting" "claude-opus" "owner-rev")
+                         (update-frontmatter! "BOXP-1" {:status "waiting" :assignee "claude-opus" :board_rev "owner-rev"}))]
+            (when before? (owner!))
+            (with-redefs [wait-fire-checkpoint! (fn [stage] (when (= hook stage) (owner!)))]
+              (wait-cancel! "BOXP-1" "t" "ready")))
+          (let [c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+            (check (str "wait-cancel keeps an Owner move to Waiting at another revision (" label ")")
+                   (and (= "waiting" (:status c) (:status fm)) (= "owner-rev" (card-rev c) (:board_rev fm))
+                        (= :cancelled (:state (rec-of "BOXP-1"))) (empty? @events)))))
+        (check "flag: creating Waiting from run results is off by default" (not (waiting-lane-enabled?)))
+        ;; spec 7 "Waiting の観測": the example from the spec, expected values from the spec.
+        (setup! true [["BOXP-2" "done" "boxp" "d0"] ["BOXP-3" "in-progress" "boxp" "d1"]])
+        (let [at #(str (.plusSeconds t0 (* 3600 %)))
+              db {"BOXP-10" {:lane :waiting :state :pending :created-at (at 9) :conditions [{:kind :time :at (at 13)}]}
+                  "BOXP-11" {:lane :waiting :state :pending :created-at (at 11) :conditions [{:kind :ticket :id "BOXP-2"}]}
+                  "BOXP-12" {:lane :waiting :state :firing :created-at (at 10) :conditions [{:kind :time :at (at 11)}]}
+                  "BOXP-13" {:lane :waiting :state :expired :created-at (at 1) :blocking {:category "wait-deadline-exceeded"}
+                             :conditions [{:kind :ticket :id "BOXP-3"}]}
+                  "BOXP-14" {:lane :waiting :state :fired :created-at (at 2) :conditions [{:kind :time :at (at 3)}]}
+                  "BOXP-15" {:state :pending :due (at 1)}
+                  "BOXP-16" {:lane :waiting :state :pending :created-at (at 11) :deadline (at 11)
+                             :conditions [{:kind :ticket :id "BOXP-3"}]}}
+              text (wait-metrics-text db (.plusSeconds t0 (* 3600 12)))
+              has? #(str/includes? text (str % "\n"))]
+          (check "wait metrics: records by state" (and (has? "codex_task_board_wait_records{state=\"pending\"} 3")
+                                                       (has? "codex_task_board_wait_records{state=\"firing\"} 1")))
+          (check "wait metrics: oldest valid record age" (has? "codex_task_board_wait_oldest_age_seconds 10800"))
+          (check "wait metrics: met or past-deadline records the sweep has not handled" (has? "codex_task_board_wait_due_unprocessed 3"))
+          (check "wait metrics: expired by category" (has? "codex_task_board_wait_expired{category=\"wait-deadline-exceeded\"} 1"))
+          (check "wait metrics: generated timestamp" (has? (str "codex_task_board_wait_generated_timestamp_seconds " (.getEpochSecond (.plusSeconds t0 (* 3600 12))))))
+          (check "wait metrics: no ticket ids in the exposition" (not (str/includes? text "BOXP-")))
+          (with-recheck-lock #(write-rechecks! db))
+          (write-wait-metrics!)
+          (check "wait metrics: written to ai-ops/wait.prom"
+                 (let [p (fs/path (root) "ai-ops" "wait.prom")]
+                   (and (fs/exists? p) (str/includes? (slurp (str p)) "codex_task_board_wait_records{state=\"pending\"} 3\n"))))
+          (let [empty-text (wait-metrics-text {} (.plusSeconds t0 60))]
+            (check "wait metrics: zeros without records" (and (str/includes? empty-text "codex_task_board_wait_records{state=\"pending\"} 0\n")
+                                                              (str/includes? empty-text "codex_task_board_wait_records{state=\"firing\"} 0\n")
+                                                              (str/includes? empty-text "codex_task_board_wait_oldest_age_seconds 0\n")
+                                                              (str/includes? empty-text "codex_task_board_wait_due_unprocessed 0\n")))))))
     ;; BOXP-448: isolated in-memory persistence, including duplicate and merged registrations.
     (let [db (atom {:failures {} :grants [] :pr-registrations {} :pr-exclusions []})
           check (fn [label ok] (if ok (println (str "PASS: " label))
@@ -10555,9 +12624,12 @@
         (swap! failures conj "codex review retry fingerprint")))
     ;; Route additions or model changes require an explicit delegation-policy review.
     (when-not (= assignee->model {"codex" "gpt-6.1-terra" "codex-terra" "gpt-6.1-terra"
-                                  "codex-sol" "gpt-6.1-sol" "codex-full" "gpt-6.1-sol"
+                                  "codex-sol" "gpt-6.2-sol" "codex-full" "gpt-6.2-sol"
                                   "codex-mini" "gpt-5.6-luna" "codex-astra" "gpt-6-astra"})
       (swap! failures conj "review delegation policy for changed Codex routes"))
+    ;; BOXP-881: the delegation helper accepts the same Sol model as codex-sol.
+    (when-not (str/includes? (slurp delegation-helper) (str "SOL_MODEL = '" (get assignee->model "codex-sol") "'"))
+      (swap! failures conj "delegate.py SOL_MODEL differs from codex-sol route"))
     (when-not (and (= claude-roles #{"claude-fable" "claude-opus" "claude-sonnet"})
                    (= claude-roles (set (keys claude-builtin-models)))
                    (every? (fn [[role model]] (re-matches (re-pattern (str "^" role "-[0-9]+-[0-9]+$")) model)) claude-builtin-models)
@@ -10682,8 +12754,8 @@
 
     (doseq [[assignee expected-model] [["codex-astra" "gpt-6-astra"]
                                        ["codex"       "gpt-6.1-terra"]
-                                       ["codex-sol"   "gpt-6.1-sol"]
-                                       ["codex-full"  "gpt-6.1-sol"]
+                                       ["codex-sol"   "gpt-6.2-sol"]
+                                       ["codex-full"  "gpt-6.2-sol"]
                                        ["codex-terra" "gpt-6.1-terra"]
                                        ["codex-mini"  "gpt-5.6-luna"]]]
       (let [actual-model (get-codex-model assignee nil)]
@@ -12441,6 +14513,46 @@
                                           :else nil)]
                         (when-not (and scope key amount (pos? amount) (not (str/blank? by))) (usage))
                         (prn (gate-budget-grant! scope key amount by)))
+  ;; BOXP-883: Owner entries of the Waiting lane (spec R7).
+  "wait-list" (do (when (seq (rest *command-line-args*)) (usage))
+                  (prn (into {} (filter (comp wait-record? val)) (with-recheck-lock read-rechecks))))
+  "wait-audit" (do (when (seq (rest *command-line-args*)) (usage)) (prn (wait-audit)))
+  "wait-reserve" (let [args (vec (rest *command-line-args*)) ticket (first args)
+                       flags (set (take-nth 2 (rest args)))
+                       opts {:until (arg-value args "--until") :for (arg-value args "--for")
+                             :deadline (arg-value args "--deadline")
+                             :assignee (arg-value args "--assignee") :by (arg-value args "--by")}]
+                   (when-not (and (re-matches #"BOXP-\d+" (or ticket "")) (odd? (count args))
+                                  (every? #{"--until" "--for" "--deadline" "--assignee" "--by"} flags)
+                                  (= (count flags) (quot (count args) 2))
+                                  (or (:until opts) (:for opts))
+                                  (every? #(not (str/blank? %)) [(:assignee opts) (:by opts)])) (usage))
+                   (try (prn (wait-reserve! ticket opts))
+                        (catch clojure.lang.ExceptionInfo e
+                          (if (= :wait-refused (:type (ex-data e))) (fail (.getMessage e)) (throw e)))))
+  "wait-cancel" (let [args (vec (rest *command-line-args*)) ticket (first args)
+                      by (arg-value args "--by") to (or (arg-value args "--to") "blocked")]
+                  (when-not (and (re-matches #"BOXP-\d+" (or ticket "")) (contains? #{3 5} (count args))
+                                 (every? #{"--by" "--to"} (take-nth 2 (rest args)))
+                                 (not (str/blank? by)) (contains? #{"blocked" "ready"} to)) (usage))
+                  (try (prn (wait-cancel! ticket by to))
+                       (catch clojure.lang.ExceptionInfo e
+                         (if (= :wait-refused (:type (ex-data e))) (fail (.getMessage e)) (throw e)))))
+  ;; BOXP-883 S4: legacy reservations of Blocked tickets to Waiting (dry-run unless --apply).
+  "waiting-migrate" (let [args (vec (rest *command-line-args*))
+                          tickets (not-empty (set (keep-indexed (fn [i a] (when (= "--ticket" (get args (dec i))) a)) args)))
+                          limit (some-> (arg-value args "--limit") parse-long)
+                          known (fn [i a] (or (#{"--apply" "--revert"} a)
+                                              (and (#{"--ticket" "--limit"} a) (< (inc i) (count args)))
+                                              (#{"--ticket" "--limit"} (get args (dec i)))))]
+                      (when-not (and (every? true? (map-indexed (fn [i a] (boolean (known i a))) args))
+                                     (every? #(re-matches #"BOXP-\d+" %) (or tickets []))
+                                     (or (nil? (arg-value args "--limit")) (and limit (pos? limit)))
+                                     (not (and limit (some #{"--revert"} args)))) (usage))
+                      (try (prn (waiting-migrate! {:apply? (boolean (some #{"--apply"} args)) :revert? (boolean (some #{"--revert"} args))
+                                                   :tickets tickets :limit limit}))
+                           (catch clojure.lang.ExceptionInfo e
+                             (if (= :wait-refused (:type (ex-data e))) (fail (.getMessage e)) (throw e)))))
   "recheck-list" (do (when (seq (rest *command-line-args*)) (usage)) (prn (with-recheck-lock read-rechecks)))
   "recheck-audit" (do (when (seq (rest *command-line-args*)) (usage)) (prn (recheck-audit)))
   "recheck-reserve" (let [args (vec (rest *command-line-args*)) ticket (first args)

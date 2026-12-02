@@ -1,7 +1,7 @@
 name: Test Task Board Lock Model
 
-# BOXP-650 / BOXP-652 / BOXP-673: checks of the Lean models of the Task Board runner
-# (tests/codex-workspace/lock-model/ and tests/codex-workspace/gate-budget-model/).
+# BOXP-650 / BOXP-652 / BOXP-673 / BOXP-883: checks of the Lean models of the Task Board runner
+# (tests/codex-workspace/lock-model/, gate-budget-model/ and wait-model/).
 #
 # - job `lean`: checks the proofs of every model and that the committed operation
 #   sequences are what the model generates.
@@ -99,6 +99,7 @@ jobs:
           models=(
             "lock-model LockModel lock-traces.txt.gz 5"
             "gate-budget-model GateBudgetModel gate-budget-traces.txt.gz 5"
+            "wait-model WaitModel wait-traces.txt.gz 7"
           )
           # Lean exits 0 for a theorem whose proof is `sorry` (a warning only) and for a
           # statement added as an `axiom`. So the compiled model is loaded again and every
@@ -169,7 +170,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       BABASHKA_VERSION: 1.12.218
     steps:
@@ -190,13 +191,14 @@ jobs:
           tar -xzf "${tmp}/bb.tar.gz" -C "${tmp}"
           sudo install -m 0755 "$(find "${tmp}" -type f -name bb | head -n 1)" /usr/local/bin/bb
       - name: Replay the generated sequences against the runner
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           set -uo pipefail
           # One replay test per model; the list is read from the base branch like `models` above.
           tests=(
             tests/codex-workspace/task-board-lock-trace-test.bb
             tests/codex-workspace/task-board-gate-budget-trace-test.bb
+            tests/codex-workspace/task-board-wait-trace-test.bb
           )
           failed=0
           {

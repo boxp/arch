@@ -3,7 +3,7 @@ company: "エウレカ (eureka)"
 title: "SRE（SRE & Data Platform Team）"
 start: "2024"
 end: null
-summary: "2024 年はじめから SRE & Data Platform Team のメンバーとして SRE を担当しています。"
+summary: "2024 年初めより SRE & Data Platform Team に所属し、SRE として従事しています。"
 verifiedAt: "2026-11-06"
 sources:
   - "https://medium.com/eureka-engineering/2024-homelab-k8s-three-software-a000be1dbe73"

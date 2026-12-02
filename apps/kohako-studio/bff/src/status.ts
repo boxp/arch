@@ -1,4 +1,4 @@
-import { groupDolls } from './dolls.js'
+import { groupDolls, groupRestingDolls } from './dolls.js'
 type WindowState =
   | 'ok'
   | 'near_limit'
@@ -244,6 +244,7 @@ export function parseQuota(text: string, now: number) {
 }
 const detailKeys = [
   'title',
+  'lane',
   'assignee',
   'status',
   'ticketUpdatedAt',
@@ -277,16 +278,21 @@ export function parseBoard(data: unknown, now: number) {
     x.items.some((i) => !i || typeof i !== 'object' || Array.isArray(i) || typeof i.lane !== 'string')
   )
     throw Error('invalid board')
-  const unique = new Map<string, { assignee: string; conflict: boolean; mismatch: boolean; detail: TicketDetail }>()
+  type Entry = { assignee: string; conflict: boolean; mismatch: boolean; detail: TicketDetail }
+  // BOXP-912: Waiting の票は作業中とは別に数え、休憩姿の人形にする（仕様 8 章 W1）。
+  const unique = new Map<string, Entry>(),
+    waiting = new Map<string, Entry>()
   for (const item of x.items) {
-    if (item.lane !== 'In Progress' || typeof item.id !== 'string' || !/^BOXP-\d+$/.test(item.id)) continue
+    if (typeof item.id !== 'string' || !/^BOXP-\d+$/.test(item.id)) continue
+    const lane = item.lane === 'In Progress' ? unique : item.lane === 'Waiting' ? waiting : null
+    if (!lane) continue
     const assignee = typeof item.assignee === 'string' && item.assignee.trim() ? item.assignee.trim() : 'unknown',
-      old = unique.get(item.id)
+      old = lane.get(item.id)
     if (old) {
       old.conflict ||= old.assignee !== assignee
       old.mismatch ||= item.laneStatusMismatch === true
     } else
-      unique.set(item.id, {
+      lane.set(item.id, {
         assignee,
         conflict: false,
         mismatch: item.laneStatusMismatch === true,
@@ -317,7 +323,12 @@ export function parseBoard(data: unknown, now: number) {
     },
     ids: [...unique.keys()].sort(),
     dolls: groupDolls([...unique].filter(([, i]) => !i.conflict).map(([id, i]) => ({ id, assignee: i.assignee }))),
-    details: new Map([...unique].filter(([, i]) => !i.conflict).map(([id, i]) => [id, i.detail])),
+    // W7: 投影が切られ、Done が 1 件も載っていない時は、Waiting の票が全部載っているとは限らない。
+    waiting: { total: waiting.size, complete: !(x.truncated && !x.items.some((i) => i.lane === 'Done')) },
+    restingDolls: groupRestingDolls(
+      [...waiting].filter(([, i]) => !i.conflict).map(([id, i]) => ({ id, assignee: i.assignee })),
+    ),
+    details: new Map([...unique, ...waiting].filter(([, i]) => !i.conflict).map(([id, i]) => [id, i.detail] as const)),
   }
 }
 const unavailableQuota = (now: number) => ({
@@ -335,6 +346,8 @@ const unavailableBoard = (now: number) => ({
   inProgress: { total: null, complete: false, byAgent: [], conflicts: [], laneStatusMismatch: null },
   ids: [],
   dolls: [] as ReturnType<typeof groupDolls>,
+  waiting: { total: null as number | null, complete: false },
+  restingDolls: [] as ReturnType<typeof groupRestingDolls>,
   details: new Map<string, TicketDetail>(),
 })
 export type StatusPayload = {
@@ -404,7 +417,7 @@ export function createStatus(opts: { fetch: typeof fetch; now: () => number; quo
       const [q, { details: _, ...tasks }] = await Promise.all([quota(), board()])
       return { schema: 'kohako-home-status/v1', generatedAt: new Date(opts.now()).toISOString(), quota: q, tasks }
     },
-    /** BOXP-766: 人形を押した時の票の中身。いま In Progress にある票だけ（同じ 60 秒のキャッシュから読む）。 */
+    /** BOXP-766/912: 人形を押した時の票の中身。いま In Progress か Waiting にある票だけ（同じ 60 秒のキャッシュから読む）。 */
     ticket: async (id: string): Promise<TicketResult> => {
       const b = await board()
       if (b.state !== 'ok') return { state: 'unavailable' }

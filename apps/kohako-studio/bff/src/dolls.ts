@@ -29,8 +29,8 @@ export const roles: Record<string, { model: string | null; family?: string }> = 
   'claude-sonnet': { model: 'claude-sonnet-5-5' },
   codex: { model: 'gpt-6.1-terra' },
   'codex-terra': { model: 'gpt-6.1-terra' },
-  'codex-sol': { model: 'gpt-6.1-sol' },
-  'codex-full': { model: 'gpt-6.1-sol' },
+  'codex-sol': { model: 'gpt-6.2-sol' },
+  'codex-full': { model: 'gpt-6.2-sol' },
   'codex-mini': { model: 'gpt-5.6-luna' },
   'codex-astra': { model: 'gpt-6-astra' },
   // 実行モデルは票の指定か CLI の既定（agy-default）で決まる。ほとんどが Gemini 4 Neon なので絵は neon を使う。
@@ -95,4 +95,20 @@ export function groupDolls(tickets: { id: string; assignee: string }[]): DollGro
       order.indexOf(a.key) - order.indexOf(b.key) ||
       String(a.plainLabel).localeCompare(String(b.plainLabel)),
   )
+}
+
+/** BOXP-912: 休憩姿の絵の版（仕様 8 章 W3）。作業中の版（designs の version）とは別に数える。 */
+export const restVersion = 1
+export type RestingDollGroup = Omit<DollGroup, 'version'> & { version: number; pose: 'rest' }
+/** Waiting の票を、作業中と同じ規則（D1〜D4）で人形ごとにまとめ、休憩姿の印（pose）と休憩姿の版を付ける。 */
+export function groupRestingDolls(tickets: { id: string; assignee: string }[]): RestingDollGroup[] {
+  return groupDolls(tickets).map(({ key, name, model, plainLabel, tickets }) => ({
+    key,
+    name,
+    version: restVersion,
+    pose: 'rest' as const,
+    model,
+    plainLabel,
+    tickets,
+  }))
 }

@@ -203,6 +203,7 @@ it('renders ticket links without opening a new tab', () => {
     href: string
     textContent: string
     append: (...children: Element[]) => void
+    replaceChildren: (...children: Element[]) => void
   }
   const make = (tag: string): Element => ({
     tag,
@@ -210,13 +211,16 @@ it('renders ticket links without opening a new tab', () => {
     className: '',
     href: '',
     textContent: '',
+    replaceChildren(...children: Element[]) {
+      this.children = children
+    },
     append(...children) {
       this.children.push(...children)
     },
   })
   const doc = { createDocumentFragment: () => make('fragment'), createElement: make } as unknown as Document
   const fragment = renderMarkdown('BOXP-590', doc) as unknown as Element
-  const link = fragment.children[0].children[0]
+  const link = fragment.children[0].children[0].children[0]
   expect(link).toMatchObject({
     tag: 'a',
     className: 'obsidian-note',

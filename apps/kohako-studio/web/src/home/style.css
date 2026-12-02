@@ -201,7 +201,10 @@ body[data-shape="portrait"] .trouble{top:29%}
 
 ::highlight(kohako-reading) { background-color: #ffe49b; color: #392600; }
 /* BOXP-581: vault notes open in the device's Obsidian app (same tab, no page navigation). */
-.obsidian-note{text-decoration:none;display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:.35em;overflow-wrap:anywhere}.obsidian-note-badge{display:inline-block;padding:.05em .5em;border:1px solid currentColor;border-radius:999px;font-size:.8em;line-height:1.5;white-space:nowrap}.obsidian-note>span:first-child{text-decoration:underline}
+.note-link{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.3em .5em;overflow-wrap:anywhere}
+/* BOXP-879: the default badge and the other target are the same bordered pill (same size, padding, tap height); only the default badge is filled and bold. */
+.obsidian-note-badge,.note-alt{display:inline-flex;align-items:center;box-sizing:border-box;min-height:28px;padding:.15em .7em;border:1px solid currentColor;border-radius:999px;font-size:.8em;line-height:1.5;white-space:nowrap;text-decoration:none}.obsidian-note-badge{background:color-mix(in srgb,currentColor 12%,transparent);font-weight:600}.note-alt{background:transparent}
+.obsidian-note{text-decoration:none;display:inline-flex;flex-wrap:wrap;align-items:center;gap:.3em .5em;overflow-wrap:anywhere}.obsidian-note>span:first-child{text-decoration:underline}
 /* BOXP-599 TD-01: 帰還の演出（転送ゲート）。出ている間・戻る途中のコハコは小さなドット絵（通信中の姿）で床のゲートの上に浮かび、
    戻った瞬間にドット絵がゲートへ降り、走査線が下から上へ走って本来の姿が現れる。段階は実際の処理状態（arrival.ts）だけで決まり、入力は待たせない。
    絵は既存のドット絵と動く姿だけ。動かすのは translate / scale / rotate / mask-position / opacity で、明滅はしない。「動きを減らす」では静止して切り替えるだけにする。 */

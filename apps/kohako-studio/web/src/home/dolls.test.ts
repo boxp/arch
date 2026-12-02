@@ -96,6 +96,7 @@ it('カードの中身: 担当名と実行モデル（見込み）を分け、�
   )
   expect(c).toEqual({
     name: 'opusの人形',
+    state: '作業中',
     assignee: '担当 a-opus',
     model: '実行モデル（見込み） m-opus',
     ticket: 'BOXP-1 人形を置く',
@@ -163,8 +164,9 @@ it('家に置く絵は 9 体とも版 1・版 2 がそろっている（D7・D8�
       expect(existsSync(new URL(`../../public${dollImage(key, v).slice(1)}`, import.meta.url))).toBe(true)
   // 旧い名前（8 桁の無いもの）は置かない（D8）。
   const names = readdirSync(new URL('../../public/kohako/dolls/', import.meta.url))
-  expect(names.filter((n) => !/^[a-z]+-v[12]\.[0-9a-f]{8}\.webp$/.test(n))).toEqual([])
-  expect(names).toHaveLength(18)
+  // BOXP-912 W3: 休憩姿の絵 9 枚（<鍵>-rest1.<8桁>.webp）を足して 27 枚。
+  expect(names.filter((n) => !/^[a-z]+-(?:v[12]|rest1)\.[0-9a-f]{8}\.webp$/.test(n))).toEqual([])
+  expect(names).toHaveLength(27)
 })
 
 it('配備前から開いている頁の旧い名前は、nginx で現行の絵に付け替えて 404 にしない（D8, BOXP-793 TD-01）', async () => {
@@ -201,4 +203,76 @@ it('Obsidianで開く: 選んだ票の詳細が取れた時だけ、BOXP vault �
   // 不正な番号では出さない
   for (const bad of ['BOXP-07', 'BOXP-0', 'BOXP-1234567', 'BOXP-1/../x', '../Boards', 'boxp-1', 'BOXP-1 ', ''])
     expect(ticketLink(bad, ok(bad))).toBeNull()
+})
+
+// BOXP-912: Waiting の票の休憩姿の人形（仕様 8 章 W1〜W8）。
+const rest = (key: string, n = 1): DollGroup => ({ ...doll(key, n), pose: 'rest' })
+const both = (dolls: DollGroup[], restingDolls: DollGroup[], complete = true) => ({
+  tasks: { state: 'ok', dolls, restingDolls, waiting: { total: restingDolls.length, complete } },
+})
+it('休憩姿の人形は作業中の人形の後に並び、両方 0 の時だけ作業なし（W5・W8）', () => {
+  expect(dollsView(both([], [rest('opus')]), false, 'pc')).toMatchObject({
+    state: 'working',
+    shown: [{ key: 'opus', pose: 'rest' }],
+  })
+  const v = dollsView(both([doll('opus')], [rest('opus', 2)]), false, 'pc')
+  // 同じモデルが両方にいる時は 2 体を別々に置く（W4）
+  expect(v.shown.map((d) => [d.key, d.pose ?? 'work', d.tickets.length])).toEqual([
+    ['opus', 'work', 1],
+    ['opus', 'rest', 2],
+  ])
+  expect(dollsView(both([], []), false, 'pc')).toMatchObject({ state: 'none', shown: [] })
+  expect(dollsView(both([], [rest('opus')]), true, 'pc')).toMatchObject({ state: 'stale', shown: [{ pose: 'rest' }] })
+  // 古い BFF（restingDolls が無い）では休憩姿を出さない
+  expect(dollsView(status([doll('opus')]), false, 'pc').shown).toHaveLength(1)
+})
+it('一度に見せる数は作業中と休憩中を合わせて数え、超えた分は +N（W5）', () => {
+  const working = ['fable', 'opus', 'sonnet', 'terra'].map((k) => doll(k))
+  const resting = ['opus', 'fable', 'terra'].map((k) => rest(k))
+  const pc = dollsView(both(working, resting), false, 'pc')
+  expect(pc.shown.map((d) => `${d.key}:${d.pose ?? 'work'}`)).toEqual([
+    'fable:work',
+    'opus:work',
+    'sonnet:work',
+    'terra:work',
+    'opus:rest',
+  ])
+  expect(pc.more).toBe(2)
+  expect(dollsView(both([doll('opus')], resting), false, 'portrait')).toMatchObject({ more: 1 })
+})
+it('休憩姿の絵は <鍵>-rest1 で、絵の無い鍵・版は無地の休憩姿（W3）', () => {
+  expect(dollImage('opus', 1, 'rest')).toMatch(/^\.\/kohako\/dolls\/opus-rest1\.[0-9a-f]{8}\.webp$/)
+  const plainRest = dollImage('plain', 1, 'rest')
+  expect(plainRest).toMatch(/^\.\/kohako\/dolls\/plain-rest1\.[0-9a-f]{8}\.webp$/)
+  expect(dollImage('newfamily', 1, 'rest')).toBe(plainRest)
+  expect(dollImage('../x', 1, 'rest')).toBe(plainRest)
+  expect(dollImage('opus', 2, 'rest')).toBe(plainRest)
+  // 作業中の絵は変えない
+  expect(dollImage('opus', 2)).toBe('./kohako/dolls/opus-v2.4bc2d29b.webp')
+})
+it('休憩姿の絵は 9 体そろい、ファイル名の 8 桁は中身の sha256 先頭 8 桁（W3・D8）', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { createHash } = await import('node:crypto')
+  for (const key of ['fable', 'opus', 'sonnet', 'terra', 'sol', 'luna', 'astra', 'neon', 'plain']) {
+    const url = dollImage(key, 1, 'rest')
+    expect(url).toMatch(new RegExp(`^\\./kohako/dolls/${key}-rest1\\.[0-9a-f]{8}\\.webp$`))
+    const h = createHash('sha256')
+      .update(readFileSync(new URL(`../../public${url.slice(1)}`, import.meta.url)))
+      .digest('hex')
+      .slice(0, 8)
+    expect(url).toBe(`./kohako/dolls/${key}-rest1.${h}.webp`)
+  }
+})
+it('カードに作業中か休憩中（自動再開待ち）かを書く（W6）', () => {
+  const now = Date.parse('2026-12-02T00:00:00Z')
+  const w = doll('opus'),
+    r = rest('opus')
+  expect(cardOf(w, w.tickets[0], null, now).state).toBe('作業中')
+  expect(cardOf(r, r.tickets[0], null, now).state).toBe('休憩中・自動再開待ち（時刻か他の票の完了で runner が再開）')
+  expect(cardOf(r, r.tickets[0], null, now).name).toBe('opusの人形')
+})
+it('並びの鍵は休憩姿かどうかも含める（W4）', () => {
+  expect(dollsKey(dollsView(both([doll('opus')], []), false, 'pc'))).not.toBe(
+    dollsKey(dollsView(both([], [rest('opus')]), false, 'pc')),
+  )
 })

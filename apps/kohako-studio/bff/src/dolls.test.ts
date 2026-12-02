@@ -17,7 +17,7 @@ it('推論段の違う担当名・別名は同じ人形で、担当名は票ご�
   const g = groupDolls([t(4, 'codex-sol-xhigh'), t(5, 'codex-full')])
   expect(view(g)).toEqual([['sol', null, ['BOXP-4', 'BOXP-5']]])
   expect(g[0].tickets.map((x) => x.assignee)).toEqual(['codex-sol-xhigh', 'codex-full'])
-  expect(g[0]).toMatchObject({ name: '灯守りの人形', model: 'gpt-6.1-sol' })
+  expect(g[0]).toMatchObject({ name: '灯守りの人形', model: 'gpt-6.2-sol' })
 })
 it('版上げは同じ系列（例 3）', () => {
   expect(familyOf('claude-fable-5-3')).toBe('fable')

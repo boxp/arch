@@ -17,7 +17,13 @@
 
 ;; BOXP-395: Review is retired and cannot be a destination. A leftover card stays
 ;; readable so it can be moved out rather than vanish from the board.
-(def readable-lanes (assoc lanes "Review" "review"))
+(def readable-lanes (assoc lanes "Review" "review" "Waiting" "waiting"))
+
+;; BOXP-883: a Waiting card must carry exactly one wait record, which only the
+;; runner's wait-reserve writes. The helper never puts a card into Waiting, but a
+;; card already there can be edited in place (same lane, rev and wait:: summary)
+;; or moved out like any other card.
+(def card-lanes (assoc lanes "Waiting" "waiting"))
 
 (def status->lane (into {} (map (fn [[lane status]] [status lane]) lanes)))
 
@@ -114,6 +120,7 @@
           "--priority" (recur (nnext xs) (assoc opts :priority (first more)))
           "--assignee" (recur (nnext xs) (assoc opts :assignee (first more)))
           "--repo" (recur (nnext xs) (assoc opts :repo (first more)))
+          "--s1-trial" (recur (nnext xs) (assoc opts :s1-trial (or (first more) "")))
           "--force-plan" (recur more (assoc opts :force-plan true))
           "--dry-run" (recur more (assoc opts :dry-run true))
           "--confirm" (recur more (assoc opts :confirm true))
@@ -135,6 +142,10 @@
   (fs/file (tickets-dir vault) (str id ".md")))
 
 (defn require-lane [lane]
+  (when (= "Waiting" lane)
+    (die (str "A card cannot be put into Waiting by hand: Waiting needs a wait record. Use "
+              "`bb /opt/codex-workspace/task-board/task_board_runner.bb wait-reserve BOXP-N "
+              "(--until ISO|--for BOXP-M) --assignee AGENT --by NAME` instead.")))
   (when-not (contains? lanes lane)
     (die (str "Unsupported lane: " lane ". Expected one of " (str/join ", " (keys lanes)))))
   lane)
@@ -326,6 +337,7 @@
      :assignee (second (re-find #"assignee::([^\s]+)" rest))
      :rev (second (re-find #"(?:^|\s)rev::([^\s]+)" rest))
      :done-date (second (re-find #"done::([^\s]+)" rest))
+     :wait (second (re-find #"(?:^|\s)wait::([^\s]+)" rest))
      :repo (vec (map second (re-seq #"repo::([^\s]+)" rest)))
      :raw line}))
 
@@ -371,21 +383,22 @@
     (sequential? repo) (vec (remove str/blank? repo))
     :else (vec (remove str/blank? (map str/trim (str/split (str repo) #","))))))
 
-(defn card-line [{:keys [id title lane priority assignee repo rev done done-date]}]
-  (let [status (lanes (require-lane lane))
+(defn card-line [{:keys [id title lane priority assignee repo rev done done-date wait]}]
+  (let [status (or (card-lanes lane) (lanes (require-lane lane)))
         checkbox (if (or done (= lane "Done")) "x" " ")
         done-date (or done-date (when (= lane "Done") (now-date)))
         meta (cond-> [(str "status::" status)
                       (str "priority::" (or priority "medium"))]
                (seq assignee) (conj (str "assignee::" assignee))
                (seq (repo-values repo)) (into (map #(str "repo::" %) (repo-values repo)))
-               (seq rev) (conj (str "rev::" rev)))]
+               (seq rev) (conj (str "rev::" rev))
+               (and (= lane "Waiting") (seq wait)) (conj (str "wait::" wait)))]
     (str "- [" checkbox "] [[Tickets/" id "|" id ": " (encode-card-title title) "]] #ticket " (str/join " " meta)
          (when (and (= lane "Done") (seq done-date)) (str " done::" done-date)))))
 
 (defn insert-card [board id card]
   (let [lane (:lane card)
-        _ (require-lane lane)
+        _ (when-not (contains? card-lanes lane) (require-lane lane))
         lines (remove-card (vec (str/split-lines board)) id)
         heading (str "## " lane)
         idx (first (keep-indexed #(when (= %2 heading) %1) lines))]
@@ -481,7 +494,9 @@
   (let [vault (vault-path opts)
         board (read-text (board-path vault))
         lane (:lane opts)
-        _ (when lane (require-lane lane))
+        ;; Listing is reading: Waiting (and the retired Review) may be filtered on.
+        _ (when (and lane (not (contains? readable-lanes lane)))
+            (die (str "Unsupported lane: " lane ". Expected one of " (str/join ", " (keys readable-lanes)))))
         cards (cond->> (board-cards board)
                 lane (filter #(= lane (:lane %))))]
     (print-result opts {:tickets (vec cards)})))
@@ -509,7 +524,7 @@
         card (first cards)
         notes (when-let [[start end] (find-section-range (:body-lines ticket) "Notes")]
                 (subvec (:body-lines ticket) start end))
-        started (when (#{"In Progress" "Review" "Blocked" "Done"} (:lane card))
+        started (when (#{"In Progress" "Review" "Waiting" "Blocked" "Done"} (:lane card))
                   (some (fn [[_ run timestamp agent]]
                           (try
                             (let [fmt (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'")
@@ -533,27 +548,165 @@
     (when-let [code ({"duplicate-cards" 3 "reverted" 4 "pending-sync" 5 "unknown" 6} state)]
       (System/exit code))))
 
+;; BOXP-849: S1 限定試行の起票入口。仕様: vault Projects/model-usage-attribution/s1-intake-spec.md
+;; 適合の判断は起票者（Hermes）が --s1-trial で示し、枠の空きと重複防止はここで台帳を見て決める。
+(def s1-origin "BOXP-585")
+(def s1-ledger-rel ["Projects" "model-usage-attribution" "trial-s1.md"])
+(def s1-row-re #"^\|\s*(\d+)\s*\|.*\|\s*$")
+
+(defn s1-ledger-path [vault] (apply fs/file vault s1-ledger-rel))
+
+(defn s1-ledger-section
+  "[start end) of the ledger table section (2章), or nil."
+  [lines]
+  (when-let [start (first (keep-indexed (fn [i l] (when (and (str/starts-with? l "## ") (str/includes? l "試行枠の台帳")) i)) lines))]
+    [start (or (first (keep-indexed (fn [i l] (when (and (> i start) (str/starts-with? l "## ")) i)) lines))
+               (count lines))]))
+
+(defn s1-row-cells [line]
+  (mapv str/trim (str/split (subs (str/trim line) 1 (dec (count (str/trim line)))) #"\|" -1)))
+
+(defn s1-slots
+  "Slot rows of the ledger as [{:n :line-index :free?}], or nil when the table cannot be read."
+  [content]
+  (let [lines (vec (str/split-lines content))]
+    (when-let [[start end] (s1-ledger-section lines)]
+      (let [rows (for [i (range start end)
+                       :let [line (nth lines i)]
+                       :when (re-matches s1-row-re line)
+                       :let [cells (s1-row-cells line)]
+                       :when (= 6 (count cells))]
+                   {:n (parse-long (first cells)) :line-index i
+                    :free? (and (= "（空き）" (nth cells 1)) (= "待ち" (nth cells 5)))})]
+        (when (seq rows) (vec rows))))))
+
+(defn s1-decision
+  "Pure decision for create --s1-trial (spec 2章). slots is nil when the ledger is unavailable."
+  [{:keys [assignee lane slots]}]
+  (cond
+    (not= "claude-opus" assignee) {:s1 "kept:not-default" :assignee assignee}
+    (not (#{"Backlog" "Ready"} lane)) {:s1 "kept:lane" :assignee assignee}
+    (nil? slots) {:s1 "kept:ledger-unavailable" :assignee assignee}
+    :else (if-let [slot (first (filter :free? slots))]
+            {:s1 "assigned" :assignee "claude-sonnet" :slot (:n slot) :total (count slots) :line-index (:line-index slot)}
+            {:s1 "kept:slots-full" :assignee assignee})))
+
+(defn s1-clean [s] (str/trim (str/replace (str s) #"[|\r\n]+" " ")))
+
+(defn s1-marker [{:keys [slot total]}] (str "S1試行 " slot "/" total "（" s1-origin "）"))
+
+(defn with-s1-ledger-lock
+  "Vault-volume lock for the ledger (shared with other containers), then the local lock.
+  Calls (f ledger-ok?). Without --s1-trial, in a dry-run or with no ledger it takes no lock
+  (a create without --s1-trial never touches the ledger). When the lock cannot be taken,
+  f runs with ledger-ok? false and the S1 path keeps the requested assignee
+  (spec 2章: every failure of the S1 side path stays out of the create itself)."
+  [opts vault s1? f]
+  (let [path (s1-ledger-path vault)]
+    (if (or (not s1?) (:dry-run opts) (not (fs/exists? path)))
+      (f true)
+      (let [held (try
+                   (let [lock-file (fs/path vault ".task-board-locks" "trial-s1.md.lock")
+                         _ (fs/create-dirs (fs/parent lock-file))
+                         raf (RandomAccessFile. (str lock-file) "rw")]
+                     (try
+                       (.lock (.getChannel raf))
+                       raf
+                       (catch Throwable e (.close raf) (throw e))))
+                   (catch Exception e
+                     (binding [*out* *err*] (println "S1: ledger lock failed, keeping assignee:" (.getMessage e)))
+                     nil))]
+        (if held
+          (try (with-file-lock path #(f true)) (finally (.close held)))
+          (f false))))))
+
 (defn cmd-create [opts]
   (let [vault (vault-path opts)
         title (or (:title opts) (die "create requires --title"))
         lane (require-lane (or (:lane opts) "Backlog"))
+        s1? (contains? opts :s1-trial)
+        reason (when s1? (s1-clean (:s1-trial opts)))
+        _ (when (and s1? (str/blank? reason)) (die "--s1-trial requires a non-blank reason"))
         bpath (board-path vault)
-        result-atom (atom nil)]
+        result-atom (atom nil)
+        origin-note (atom nil)]
     (with-board-lock bpath
       (fn []
-        (let [board (read-text bpath)
-              id (next-ticket-id vault board)
-              path (ticket-path vault id)
-              done-date (when (= lane "Done") (now-date))
-              rev (new-rev)
-              ticket-content (create-ticket-content (assoc opts :id id :title title :lane lane :closed-date done-date :rev rev))
-              card {:id id :title title :lane lane :priority (:priority opts) :assignee (or (:assignee opts) "boxp") :repo (:repo opts) :done-date done-date :rev rev}
-              new-board (insert-card board id card)
-              result {:action "create" :rev rev :id id :ticket-path (str path) :lane lane :dry-run (boolean (:dry-run opts))}]
-          (when-not (:dry-run opts)
-            (write-text! path ticket-content)
-            (write-text! bpath new-board))
-          (reset! result-atom result))))
+        (with-s1-ledger-lock opts vault s1?
+          (fn [ledger-ok?]
+            (let [board (read-text bpath)
+                  id (next-ticket-id vault board)
+                  path (ticket-path vault id)
+                  done-date (when (= lane "Done") (now-date))
+                  rev (new-rev)
+                  requested (or (:assignee opts) "boxp")
+                  lpath (s1-ledger-path vault)
+                  ledger (when (and s1? ledger-ok? (fs/exists? lpath))
+                           ;; 仕様2章: 読めない台帳（権限なしなど）は「無い」と同じ扱い（kept:ledger-unavailable）。
+                           (try (slurp (str lpath))
+                                (catch Exception e
+                                  (binding [*out* *err*] (println "S1: ledger read failed, keeping assignee:" (.getMessage e)))
+                                  nil)))
+                  decision0 (when s1? (s1-decision {:assignee requested :lane lane :slots (some-> ledger s1-slots)}))
+                  ;; 仕様3章: 台帳を票・盤より先に書く。書けなければ割り当てない（空き枠のまま Sonnet 票を残さない）。
+                  ledger-written? (and (= "assigned" (:s1 decision0)) (not (:dry-run opts))
+                                       (try
+                                         (let [lines (vec (str/split-lines ledger))
+                                               row (str "| " (:slot decision0) " | [[Tickets/" id "]] | claude-sonnet | " (now-date) " 起票 | " reason " | 進行中 |")]
+                                           (write-text! lpath (str (str/join "\n" (assoc lines (:line-index decision0) row))
+                                                                   (when (str/ends-with? ledger "\n") "\n")))
+                                           true)
+                                         (catch Exception e
+                                           (binding [*out* *err*] (println "S1: ledger write failed, keeping assignee:" (.getMessage e)))
+                                           false)))
+                  decision (if (and (= "assigned" (:s1 decision0)) (not (:dry-run opts)) (not ledger-written?))
+                             {:s1 "kept:ledger-unwritable" :assignee requested}
+                             decision0)
+                  assigned? (= "assigned" (:s1 decision))
+                  marker (when assigned? (s1-marker decision))
+                  assignee (if assigned? (:assignee decision) (:assignee opts))
+                  opts* (cond-> (assoc opts :assignee assignee)
+                          assigned? (assoc :summary (str marker (when (present (:summary opts)) (str "\n\n" (:summary opts))))
+                                           :notes (str (or (:notes opts) "作業ログや判断メモを書く。") "\n- " (now-timestamp) " [" (or (:source opts) "hermes-agent") "]: "
+                                                       marker "。評価は " s1-origin " の Opus、試行票の作業は Sonnet。適合の理由: " reason)))
+                  ticket-content (create-ticket-content (assoc opts* :id id :title title :lane lane :closed-date done-date :rev rev))
+                  card {:id id :title title :lane lane :priority (:priority opts) :assignee (or assignee "boxp") :repo (:repo opts) :done-date done-date :rev rev}
+                  new-board (insert-card board id card)
+                  result (cond-> {:action "create" :rev rev :id id :ticket-path (str path) :lane lane :dry-run (boolean (:dry-run opts))}
+                           s1? (assoc :s1 (:s1 decision) :assignee (or assignee "boxp"))
+                           assigned? (assoc :s1-slot (:slot decision)))]
+              (when-not (:dry-run opts)
+                (try
+                  (write-text! path ticket-content)
+                  (write-text! bpath new-board)
+                  (catch Exception e
+                    ;; 票か盤が書けなかったら、先に埋めた枠を元に戻し、この起票で作った票も消してから失敗させる
+                    ;; （盤に載らない Sonnet 票が残ると枠の外で試行が走るため）。
+                    (when ledger-written?
+                      (write-text! lpath ledger)
+                      (fs/delete-if-exists path))
+                    (throw e)))
+                ;; 仕様3章: 585 への追記は付随。台帳・票・盤は書けているので、失敗しても起票は成功として返す
+                ;; （エラー終了すると呼び出し側の再試行で票と枠が重複する）。結果は :s1-origin-note に必ず出す:
+                ;; 追記できたときだけ "appended"、それ以外（585 が無い・読めない・壊れている・書けない）はすべて "failed"（fail-closed）。
+                (when assigned?
+                  (reset! origin-note "failed")
+                  (let [opath (ticket-path vault s1-origin)]
+                    (if-not (fs/exists? opath)
+                      (binding [*out* *err*] (println "S1: origin note failed (ticket created):" s1-origin "not found"))
+                      (try
+                        ;; die（System/exit）も例外に変えて捕まえる（壊れた 585 で起票全体を失敗させない）。
+                        (with-redefs [die (fn [message] (throw (ex-info (str message) {})))]
+                          (with-ticket-lock opts opath
+                            (fn []
+                              (write-text! opath (apply-ticket-update (ticket-data vault s1-origin)
+                                                                      {:append-note (str marker " の枠を " id " に割り当てた（起票入口 create --s1-trial、担当 claude-sonnet）。適合の理由: " reason)
+                                                                       :note-source (or (:source opts) "hermes-agent")}))))
+                          (reset! origin-note "appended"))
+                        (catch Throwable e
+                          (binding [*out* *err*] (println "S1: origin note failed (ticket created):" (.getMessage e)))
+                          (reset! origin-note "failed")))))))
+              (reset! result-atom (cond-> result @origin-note (assoc :s1-origin-note @origin-note))))))))
     (print-result opts @result-atom)))
 
 (defn cmd-update [opts id]
@@ -575,8 +728,9 @@
                           (die "update --plan changes existing TD items; use --force-plan to override"))))
                   board (read-text bpath)
                   old-card (card-for board id)
-                  lane (or (:lane opts) (:lane old-card) (status->lane (:status ticket)) "Backlog")
-                  status (lanes (require-lane lane))
+                  lane (or (some-> (:lane opts) require-lane) (:lane old-card) (status->lane (:status ticket)) "Backlog")
+                  ;; BOXP-883: an edit without --lane keeps a Waiting card in Waiting.
+                  status (or (card-lanes lane) (lanes (require-lane lane)))
                   title (or (:title opts) (:title ticket))
                   done-date (or (present (:done-date old-card))
                                 (present (fm-get (:frontmatter-lines ticket) "closed"))
@@ -607,7 +761,8 @@
                         :priority (or (:priority opts) (:priority ticket) (:priority old-card))
                         :assignee (or (:assignee opts) (:assignee ticket) (:assignee old-card))
                         :repo (or (:repo opts) (:repo old-card) (:repo ticket))
-                        :done-date done-date :rev rev}
+                        :done-date done-date :rev rev
+                        :wait (:wait old-card)}
                   new-board (insert-card board id card)
                   result {:action "update" :rev rev :id id :lane lane :status status :dry-run (boolean (:dry-run opts))}]
               (when-not (:dry-run opts)

@@ -201,6 +201,29 @@
     (is (= before (vault-snapshot env)))
     (is (= "" (journal env)))))
 
+(deftest waiting-lane-is-a-source-only-lane
+  ;; BOXP-883: a Waiting card must have exactly one wait record (W0), which only
+  ;; the runner's wait-reserve writes. The writer moves a card out of Waiting
+  ;; (an Owner or helper taking it back) but never into it.
+  (let [env (new-vault)
+        board-file (str (fs/path (:vault env) "Boards" "Task Board.md"))]
+    (spit board-file
+          (-> (board env)
+              (str/replace (str (card "BOXP-904" "Ready") "\n") "")
+              (str/replace "## Blocked\n" (str "## Waiting\n\n" (str/replace (card "BOXP-904" "Ready") "status::ready" "status::waiting wait::2026-12-02T00:05Z") "\n\n## Blocked\n"))))
+    (let [w (new-writer env)]
+      (testing "into Waiting is refused and writes nothing"
+        (let [before (vault-snapshot env)]
+          (is (rejected? :invalid-request
+                         (writer/transition! w {:ticket "BOXP-903" :from-lane "Ready" :to-lane "Waiting"})))
+          (is (= before (vault-snapshot env)))))
+      (testing "out of Waiting moves the card and projects the status"
+        (is (ok? (writer/transition! w {:ticket "BOXP-904" :from-lane "Waiting" :to-lane "Ready"})))
+        (is (= "Ready" (lane-of env "BOXP-904")))
+        (is (str/includes? (board env) "status::ready"))
+        (is (not (str/includes? (board env) "wait::")) "the wait summary leaves with the card")
+        (is (str/includes? (ticket env "BOXP-904") "status: ready"))))))
+
 (deftest broken-vault-state-is-reported-not-repaired
   (let [env (new-vault)
         w (new-writer env)]
@@ -712,5 +735,12 @@
                 (str/replace "## Done\n" (str "## Review\n\n" (card "BOXP-904" "Review") "\n\n## Done\n"))))
       (is (ok? (writer/transition! w {:ticket "BOXP-904" :from-lane "Review" :to-lane "Blocked"})))
       (is (= "Blocked" (lane-of env "BOXP-904"))))))
+;; BOXP-849: the S1 intake suite exercises this same helper. It is run from here
+;; because adding it to the workflow needs a token with the workflow scope.
+(deftest s1-intake-suite-passes
+  (let [{:keys [exit out err]} (p/shell {:continue true :out :string :err :string :dir root}
+                                        "bb" "tests/codex-workspace/task-board-s1-intake-test.bb")]
+    (is (zero? exit) (str out err))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error)) (System/exit 1)))

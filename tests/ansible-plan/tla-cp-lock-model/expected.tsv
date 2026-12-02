@@ -1,0 +1,12 @@
+impl	NoOverlap	ok
+impl	ApplyProgress	ok
+impl-apply-lock-loss	NoOverlap	ok
+impl-apply-lock-loss	ApplyProgress	ok
+no-recheck-lock-loss	NoOverlap	violated
+no-recheck-lock-loss	ApplyProgress	ok
+no-yield	NoOverlap	ok
+no-yield	ApplyProgress	violated
+hold	NoOverlap	ok
+hold	ApplyProgress	violated
+no-idle-wait	NoOverlap	violated
+no-idle-wait	ApplyProgress	ok

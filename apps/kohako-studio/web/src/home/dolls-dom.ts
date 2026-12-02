@@ -1,6 +1,7 @@
 /** BOXP-766: 人形の列と、押した時のカード（現行仕様 Projects/kohako-home/model-dolls-home-spec.md）。 */
 import './dolls.css'
 import { cardOf, dollImage, dollsKey, dollsView, ticketLink, type DollGroup, type TicketResult } from './dolls'
+import { noteLinkElement } from './markdown'
 type Call = (path: string) => Promise<{ status: number; data: Record<string, unknown> | null }>
 const make = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text?: string) => {
   const e = document.createElement(tag)
@@ -9,10 +10,13 @@ const make = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text?:
   return e
 }
 const shortName = (d: DollGroup) => (d.key === 'plain' ? (d.plainLabel ?? '無地') : d.name.replace(/の人形$/, ''))
+type Tasks = { state: string; dolls?: DollGroup[]; restingDolls?: DollGroup[]; waiting?: { complete?: boolean } }
+/** BOXP-912: 作業中か休憩中か（W4）。同じ鍵でも別の人形として扱う。 */
+const sameDoll = (a: DollGroup, b: DollGroup) => a.key === b.key && a.plainLabel === b.plainLabel && a.pose === b.pose
 
 export function createDolls(opts: { host: HTMLElement; card: HTMLElement; call: Call }) {
   const { host, card } = opts
-  let last: { tasks: { state: string; dolls?: DollGroup[] } } | null = null,
+  let last: { tasks: Tasks } | null = null,
     failed = false,
     open: { doll: DollGroup; index: number } | 'list' | null = null,
     detail: TicketResult | 'error' | null = null,
@@ -28,8 +32,8 @@ export function createDolls(opts: { host: HTMLElement; card: HTMLElement; call: 
     // 開いているカードの人形も新しい中身へ差し替える（無くなった票・人形のカードは閉じる）。
     if (open && open !== 'list') {
       const cur = open
-      const fresh = (last?.tasks.dolls ?? []).find(
-        (d) => d.key === cur.doll.key && d.plainLabel === cur.doll.plainLabel,
+      const fresh = [...(last?.tasks.dolls ?? []), ...(last?.tasks.restingDolls ?? [])].find((d) =>
+        sameDoll(d, cur.doll),
       )
       const i = fresh ? fresh.tickets.findIndex((t) => t.id === cur.doll.tickets[cur.index]?.id) : -1
       if (fresh && i >= 0) {
@@ -42,18 +46,27 @@ export function createDolls(opts: { host: HTMLElement; card: HTMLElement; call: 
     if (v.state === 'unavailable') host.append(make('span', 'doll-tag', '人形：確認できません'))
     if (v.state === 'stale' && v.shown.length) host.append(make('span', 'doll-tag', '古い情報'))
     for (const d of v.shown) {
-      const b = make('button', 'doll')
+      const resting = d.pose === 'rest'
+      const b = make('button', resting ? 'doll is-rest' : 'doll')
       b.type = 'button'
       b.dataset.doll = d.key
-      b.setAttribute('aria-label', `${d.name}（${shortName(d)}・${d.tickets.length}件）の記録を見る`)
+      b.dataset.pose = resting ? 'rest' : 'work'
+      b.setAttribute(
+        'aria-label',
+        `${d.name}（${shortName(d)}・${resting ? '休憩中・自動再開待ち・' : '作業中・'}${d.tickets.length}件）の記録を見る`,
+      )
       const img = make('img', 'doll-img')
-      img.src = dollImage(d.key, d.version)
+      img.src = dollImage(d.key, d.version, d.pose)
       img.alt = ''
       img.width = 64
       img.height = 64
       img.decoding = 'async'
       img.draggable = false
-      b.append(img, make('span', 'doll-name', shortName(d)))
+      const label = make('span', 'doll-name')
+      // W4: 休憩姿の人形は名前の札の前に「休憩」の印。
+      if (resting) label.append(make('span', 'doll-rest-mark', '休憩'))
+      label.append(shortName(d))
+      b.append(img, label)
       if (d.tickets.length > 1) b.append(make('span', 'doll-count', String(d.tickets.length)))
       b.addEventListener('click', () => void show(d, 0))
       host.append(b)
@@ -99,28 +112,42 @@ export function createDolls(opts: { host: HTMLElement; card: HTMLElement; call: 
     close.setAttribute('aria-label', '閉じる')
     close.addEventListener('click', hide)
     if (open === 'list') {
-      body.append(make('strong', 'doll-card-name', '作業中の人形'))
-      const list = make('div', 'doll-list')
-      for (const d of (last?.tasks.dolls ?? []) as DollGroup[]) {
-        const b = make(
-          'button',
-          'secondary',
-          `${d.name}${d.key === 'plain' ? `（${d.plainLabel}）` : ''}・${d.tickets.length}件`,
-        )
-        b.type = 'button'
-        b.addEventListener('click', () => void show(d, 0))
-        list.append(b)
+      // W5・W7: 一覧は「作業中」「休憩中（自動再開待ち）」の 2 つの見出しに分ける。
+      const sections: [string, DollGroup[]][] = [
+        ['作業中の人形', last?.tasks.dolls ?? []],
+        [
+          `休憩中の人形（自動再開待ち）${last?.tasks.waiting?.complete === false ? '・一部だけ' : ''}`,
+          last?.tasks.restingDolls ?? [],
+        ],
+      ]
+      for (const [title, dolls] of sections) {
+        if (!dolls.length) continue
+        body.append(make('strong', 'doll-card-name doll-list-title', title))
+        const list = make('div', 'doll-list')
+        for (const d of dolls) {
+          const b = make(
+            'button',
+            'secondary',
+            `${d.name}${d.key === 'plain' ? `（${d.plainLabel}）` : ''}・${d.tickets.length}件`,
+          )
+          b.type = 'button'
+          b.addEventListener('click', () => void show(d, 0))
+          list.append(b)
+        }
+        body.append(list)
       }
-      body.append(list)
     } else {
       const { doll, index } = open,
         c = cardOf(doll, doll.tickets[index], detail, Date.now())
       const head = make('div', 'doll-card-head'),
         img = make('img', 'doll-card-img')
-      img.src = dollImage(doll.key, doll.version)
+      img.src = dollImage(doll.key, doll.version, doll.pose)
       img.alt = ''
       const names = make('div', 'doll-card-names')
-      names.append(make('strong', 'doll-card-name', c.name))
+      names.append(
+        make('strong', 'doll-card-name', c.name),
+        make('span', doll.pose === 'rest' ? 'doll-card-state is-rest' : 'doll-card-state', c.state),
+      )
       head.append(img, names)
       body.append(head)
       if (doll.tickets.length > 1) {
@@ -139,15 +166,13 @@ export function createDolls(opts: { host: HTMLElement; card: HTMLElement; call: 
         make('p', 'doll-line', c.model),
         make('p', 'doll-ticket', c.ticket),
       )
-      // T7: 選んでいる票の詳細が取れた時だけ、その票を端末の Obsidian で開くリンク（押した時だけ、同じタブのまま）。
+      // T7: 選んでいる票の詳細が取れた時だけ、その票を開くリンク（押した時だけ）。BOXP-879: 主リンクは端末の既定
+      // （Obsidian は同じタブのまま、GitHub は新しいタブ）、横にもう一方を出す。
       const link = ticketLink(doll.tickets[index].id, detail)
-      if (link) {
-        const a = make('a', 'obsidian-note doll-obsidian')
-        a.href = link.href
-        a.title = `Obsidianで開く: Tickets/${link.id}.md`
-        a.referrerPolicy = 'no-referrer'
-        a.append(make('span', '', link.id), make('span', 'obsidian-note-badge', 'Obsidianで開く'))
-        body.append(a)
+      const wrap = link ? noteLinkElement(document, `Tickets/${link.id}.md`, link.id) : undefined
+      if (wrap) {
+        wrap.classList.add('doll-obsidian')
+        body.append(wrap)
       }
       body.append(make('p', 'doll-note-head muted', c.noteHead))
       if (c.noteBody) body.append(make('p', 'doll-note', c.noteBody))
@@ -175,7 +200,7 @@ export function createDolls(opts: { host: HTMLElement; card: HTMLElement; call: 
   // 画面の形（PC・スマホ縦・横）が変わったら、並べる数（5 体・3 体）を引き直す。
   new MutationObserver(render).observe(document.body, { attributes: true, attributeFilter: ['data-shape'] })
   return {
-    update(status: { tasks: { state: string; dolls?: DollGroup[] } } | null, isFailed: boolean) {
+    update(status: { tasks: Tasks } | null, isFailed: boolean) {
       last = status
       failed = isFailed
       render()

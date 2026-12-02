@@ -106,6 +106,7 @@ jobs:
             lock-model:
               - tests/codex-workspace/lock-model/**
               - tests/codex-workspace/gate-budget-model/**
+              - tests/codex-workspace/wait-model/**
               - .github/workflows/test-task-board-lock-model.yml
               - .github/workflows/wc-path-filter.yaml
               - .github/workflows/test.yaml
@@ -115,8 +116,10 @@ jobs:
             model-replay:
               - tests/codex-workspace/lock-model/**
               - tests/codex-workspace/gate-budget-model/**
+              - tests/codex-workspace/wait-model/**
               - tests/codex-workspace/task-board-lock-trace-test.bb
               - tests/codex-workspace/task-board-gate-budget-trace-test.bb
+              - tests/codex-workspace/task-board-wait-trace-test.bb
               - docker/codex-workspace/task-board/**
               - .github/workflows/test-task-board-lock-model.yml
               - .github/workflows/wc-path-filter.yaml

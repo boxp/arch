@@ -3193,7 +3193,7 @@ test_assignee_model_routing() {
 
 test_assignee_model_tick_routing() {
   local tmp vault state bin args_log assignee expected_model
-  local pairs=("codex:gpt-6.1-terra" "codex-sol:gpt-6.1-sol" "codex-full:gpt-6.1-sol" "codex-terra:gpt-6.1-terra" "codex-mini:gpt-5.6-luna" "codex-astra:gpt-6-astra")
+  local pairs=("codex:gpt-6.1-terra" "codex-sol:gpt-6.2-sol" "codex-full:gpt-6.2-sol" "codex-terra:gpt-6.1-terra" "codex-mini:gpt-5.6-luna" "codex-astra:gpt-6-astra")
   for pair in "${pairs[@]}"; do
     assignee="${pair%%:*}"
     expected_model="${pair##*:}"
@@ -3217,9 +3217,9 @@ test_assignee_reasoning_tick_routing() {
   local tmp vault state bin args_log assignee expected_model level
   local pairs=(
     "codex-minimal:gpt-6.1-terra:minimal"
-    "codex-sol-low:gpt-6.1-sol:low"
-    "codex-full-medium:gpt-6.1-sol:medium"
-    "codex-sol-xhigh:gpt-6.1-sol:xhigh"
+    "codex-sol-low:gpt-6.2-sol:low"
+    "codex-full-medium:gpt-6.2-sol:medium"
+    "codex-sol-xhigh:gpt-6.2-sol:xhigh"
     "codex-terra-high:gpt-6.1-terra:high"
     "codex-mini-xhigh:gpt-5.6-luna:xhigh"
     "codex-astra-low:gpt-6-astra:low"
@@ -7626,6 +7626,157 @@ test_recheck_reservation_fires_and_retries() {
   assert_file_contains "${state}/recheck-reservations.edn" ':state :consumed'
 }
 
+# BOXP-883 S3 (vault Projects/task-board-waiting-lane/spec.md 2 / 12): with the
+# flag on, a run result the runner can check by itself enters Waiting (no
+# Owner event); an unreadable condition or an Owner decision stays Blocked.
+waiting_board() {
+  local vault="$1" body="$2"
+  write_board "${vault}" "${body}"
+  sed -i 's/^## Blocked$/## Waiting\n\n## Blocked/' "${vault}/Boards/Task Board.md"
+}
+
+s3_case() {
+  local tmp="$1" id="$2" flag="$3" message="$4"
+  local vault="${tmp}/vault-${id}" state="${tmp}/state-${id}" bin="${tmp}/bin"
+  waiting_board "${vault}" "- [ ] [[Tickets/${id}|${id}: waiting]] #ticket status::in-progress"
+  write_ticket "${vault}" "${id}" in-progress codex
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_WAITING_LANE="${flag}" CODEX_FAKE_MESSAGE="${message}" \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick-${id}" 2>&1 || fail "tick failed for ${id}"
+}
+
+test_waiting_lane_from_run_result() {
+  local tmp bin soon v s
+  tmp="$(mktemp -d)"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  sed -i "/^if grep -q .*Delegation contract:/,/^fi$/d" "${bin}/codex"
+  soon="$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)"
+  # (a) C3: waiting + WAIT_UNTIL -> Waiting, assignee kept, no Owner event.
+  s3_case "${tmp}" BOXP-981 on $'done for now\nTASK_BOARD_RESULT: waiting\nTASK_BOARD_WAIT_UNTIL: '"${soon}"
+  v="${tmp}/vault-BOXP-981"
+  s="${tmp}/state-BOXP-981"
+  assert_file_contains "${v}/Boards/Task Board.md" 'BOXP-981.*status::waiting.*'
+  assert_file_contains "${v}/Boards/Task Board.md" 'BOXP-981.*assignee::codex'
+  assert_file_contains "${v}/Boards/Task Board.md" 'BOXP-981.*wait::until='
+  assert_file_contains "${v}/Tickets/BOXP-981.md" '^status: waiting$'
+  assert_file_contains "${v}/Tickets/BOXP-981.md" '^assignee: codex$'
+  assert_file_contains "${v}/Tickets/BOXP-981.md" '^wait_state: pending$'
+  assert_file_contains "${v}/Tickets/BOXP-981.md" 'finished with result waiting'
+  assert_file_not_contains "${v}/Tickets/BOXP-981.md" 'Blocked transition recorded'
+  assert_file_contains "${s}/recheck-reservations.edn" ':lane :waiting'
+  assert_file_contains "${s}/recheck-reservations.edn" ':source :agent'
+  assert_file_contains "${s}/recheck-reservations.edn" ':state :pending'
+  assert_file_not_contains "${s}/recheck-reservations.edn" ':reserve'
+  assert_run_summary_contains "${s}" BOXP-981 ':status :waiting'
+  assert_run_summary_contains "${s}" BOXP-981 ':result "waiting"'
+  [[ -z "$(ls "${s}"/outbox/pending/BOXP-981-* 2>/dev/null)" ]] || fail 'entering Waiting created an Owner event'
+  # A second tick does not start a run for the Waiting card.
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_WAITING_LANE=on run_tick "${v}" "${s}" env >"${tmp}/again" 2>&1
+  [[ "$(find "${s}/runs/BOXP-981" -mindepth 1 -maxdepth 1 -type d | wc -l)" == 1 ]] || fail 'a Waiting card started a run'
+  # (b) C6/E9: an unreadable time -> Blocked (boxp), wait-condition-invalid, no record.
+  s3_case "${tmp}" BOXP-982 on $'TASK_BOARD_RESULT: waiting\nTASK_BOARD_WAIT_UNTIL: tomorrow'
+  v="${tmp}/vault-BOXP-982"
+  s="${tmp}/state-BOXP-982"
+  assert_file_contains "${v}/Tickets/BOXP-982.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-982.md" '^assignee: boxp$'
+  assert_file_contains "${v}/Tickets/BOXP-982.md" 'category=wait-condition-invalid'
+  [[ ! -e "${s}/recheck-reservations.edn" ]] || assert_file_not_contains "${s}/recheck-reservations.edn" 'BOXP-982'
+  ls "${s}"/outbox/pending/BOXP-982-*-blocked.edn >/dev/null 2>&1 || fail 'invalid wait did not notify once'
+  # (c) C4/E12: legacy blocked + external-hold + RECHECK_AT -> Waiting.
+  s3_case "${tmp}" BOXP-983 on $'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: external-hold\nTASK_BOARD_RECHECK_AT: '"${soon}"
+  v="${tmp}/vault-BOXP-983"
+  s="${tmp}/state-BOXP-983"
+  assert_file_contains "${v}/Tickets/BOXP-983.md" '^status: waiting$'
+  assert_file_contains "${v}/Tickets/BOXP-983.md" '^assignee: codex$'
+  [[ -z "$(ls "${s}"/outbox/pending/BOXP-983-* 2>/dev/null)" ]] || fail 'legacy time wait created an Owner event'
+  # (d) C2/E13: owner-decision wins over RECHECK_AT -> Blocked, no record.
+  s3_case "${tmp}" BOXP-984 on $'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: owner-decision\nTASK_BOARD_RECHECK_AT: '"${soon}"
+  v="${tmp}/vault-BOXP-984"
+  s="${tmp}/state-BOXP-984"
+  assert_file_contains "${v}/Tickets/BOXP-984.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-984.md" 'category=agent-reported-blocked'
+  [[ ! -e "${s}/recheck-reservations.edn" ]] || assert_file_not_contains "${s}/recheck-reservations.edn" ':lane :waiting'
+  # (e) C5 (review P1): external-hold without a time is not a condition the
+  # runner can check, so it stays Blocked (boxp), notifies once and keeps the
+  # legacy 24h fallback recheck reservation; no wait record.
+  s3_case "${tmp}" BOXP-985 on $'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: external-hold'
+  v="${tmp}/vault-BOXP-985"
+  s="${tmp}/state-BOXP-985"
+  assert_file_contains "${v}/Tickets/BOXP-985.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-985.md" '^assignee: boxp$'
+  assert_file_not_contains "${v}/Boards/Task Board.md" 'status::waiting'
+  assert_file_contains "${s}/recheck-reservations.edn" ':kind :fallback'
+  assert_file_not_contains "${s}/recheck-reservations.edn" ':lane :waiting'
+  ls "${s}"/outbox/pending/BOXP-985-*-blocked.edn >/dev/null 2>&1 || fail 'external-hold without a time did not notify'
+  # (f) flag off: a waiting marker is read as blocked (legacy path, no Waiting).
+  s3_case "${tmp}" BOXP-986 off $'TASK_BOARD_RESULT: waiting\nTASK_BOARD_WAIT_UNTIL: '"${soon}"
+  v="${tmp}/vault-BOXP-986"
+  s="${tmp}/state-BOXP-986"
+  assert_file_contains "${v}/Tickets/BOXP-986.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-986.md" 'category=agent-reported-blocked'
+  assert_file_not_contains "${v}/Boards/Task Board.md" 'status::waiting'
+  # Prompt contract: the waiting markers are offered only with the flag on.
+  assert_file_contains "$(find "${tmp}/state-BOXP-981/runs" -name prompt.md -print -quit)" 'TASK_BOARD_WAIT_UNTIL'
+  assert_file_not_contains "$(find "${tmp}/state-BOXP-986/runs" -name prompt.md -print -quit)" 'TASK_BOARD_WAIT_UNTIL'
+  rm -rf "${tmp}"
+}
+# BOXP-903 (spec 14, flag CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY): Blocked only
+# for what the Owner alone can clear. Expected values from the spec 14 table.
+test_blocked_owner_only_from_run_result() {
+  local tmp bin v s
+  tmp="$(mktemp -d)"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  sed -i "/^if grep -q .*Delegation contract:/,/^fi$/d" "${bin}/codex"
+  # (a) C5'/N6: external-hold without a time -> Waiting (assignee kept), a 24h
+  # time condition from :fallback, no legacy reservation, no Owner (blocked)
+  # event, exactly one `<ticket>-<run>-waiting` event.
+  CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY=on s3_case "${tmp}" BOXP-971 on $'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: external-hold'
+  v="${tmp}/vault-BOXP-971"
+  s="${tmp}/state-BOXP-971"
+  assert_file_contains "${v}/Tickets/BOXP-971.md" '^status: waiting$'
+  assert_file_contains "${v}/Tickets/BOXP-971.md" '^assignee: codex$'
+  assert_file_contains "${v}/Boards/Task Board.md" 'BOXP-971.*wait::until='
+  assert_file_contains "${s}/recheck-reservations.edn" ':source :fallback'
+  assert_file_not_contains "${s}/recheck-reservations.edn" ':kind :fallback'
+  [[ -z "$(ls "${s}"/outbox/pending/BOXP-971-*-blocked.edn 2>/dev/null)" ]] || fail 'C5 fallback wait notified the Owner'
+  [[ "$(find "${s}/outbox/pending" -maxdepth 1 -name 'BOXP-971-*-waiting.edn' 2>/dev/null | wc -l)" == 1 ]] || fail 'C5 fallback wait did not record one waiting event'
+  assert_run_summary_contains "${s}" BOXP-971 ':status :waiting'
+  # (b) T2: an unreadable waiting condition -> Waiting (+1h, :retry), no event.
+  CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY=on s3_case "${tmp}" BOXP-972 on $'TASK_BOARD_RESULT: waiting\nTASK_BOARD_WAIT_UNTIL: tomorrow'
+  v="${tmp}/vault-BOXP-972"
+  s="${tmp}/state-BOXP-972"
+  assert_file_contains "${v}/Tickets/BOXP-972.md" '^status: waiting$'
+  assert_file_contains "${v}/Tickets/BOXP-972.md" '^assignee: codex$'
+  assert_file_contains "${s}/recheck-reservations.edn" ':source :retry'
+  [[ -z "$(ls "${s}"/outbox/pending/BOXP-972-* 2>/dev/null)" ]] || fail 'T2 retry wait created an event'
+  # (c) 据置/例(d): owner-decision stays Blocked (boxp) with its Owner event.
+  CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY=on s3_case "${tmp}" BOXP-973 on $'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: owner-decision'
+  v="${tmp}/vault-BOXP-973"
+  s="${tmp}/state-BOXP-973"
+  assert_file_contains "${v}/Tickets/BOXP-973.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-973.md" '^assignee: boxp$'
+  ls "${s}"/outbox/pending/BOXP-973-*-blocked.edn >/dev/null 2>&1 || fail 'owner-decision did not notify'
+  # (d) T1/例(b): a process failure (exit 1) -> Waiting (+1h, :retry), assignee
+  # kept, no Owner event; with the flag off it stays Blocked (agent-process-error).
+  CODEX_FAKE_EXIT=1 CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY=on s3_case "${tmp}" BOXP-974 on 'crashed'
+  v="${tmp}/vault-BOXP-974"
+  s="${tmp}/state-BOXP-974"
+  assert_file_contains "${v}/Tickets/BOXP-974.md" '^status: waiting$'
+  assert_file_contains "${v}/Tickets/BOXP-974.md" '^assignee: codex$'
+  assert_file_contains "${v}/Boards/Task Board.md" 'BOXP-974.*wait::until='
+  assert_file_contains "${s}/recheck-reservations.edn" ':source :retry'
+  assert_file_not_contains "${v}/Tickets/BOXP-974.md" 'Blocked transition recorded'
+  [[ -z "$(ls "${s}"/outbox/pending/BOXP-974-* 2>/dev/null)" ]] || fail 'T1 retry wait created an event'
+  assert_run_summary_contains "${s}" BOXP-974 ':status :waiting'
+  CODEX_FAKE_EXIT=1 s3_case "${tmp}" BOXP-975 on 'crashed'
+  v="${tmp}/vault-BOXP-975"
+  assert_file_contains "${v}/Tickets/BOXP-975.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-975.md" 'category=agent-process-error'
+  rm -rf "${tmp}"
+}
 # BOXP-621: the Owner's manual recheck commands had no test (no case reached
 # recheck-reserve!/recheck-cancel!/recheck-audit). A reservation hands a Blocked
 # card back to an agent, so only a Blocked card assigned to boxp whose ticket and

@@ -40,6 +40,19 @@
         (is (= 1 (get-in w [:duration :reached_without_run_outcome])))
         (is (str/includes? p "ai_ops_outcome_hours{window=\"28d\""))
         (doseq [x [p j]] (is (not (str/includes? x "SECRET"))) (is (not (str/includes? x "BOXP-"))))))))
+(deftest waiting-over-budget-is-a-legitimate-wait
+  ;; BOXP-883 spec 7 (集計): a card waiting in Waiting past the budget is excluded_legitimate_wait,
+  ;; not not_reached, so Waiting does not push the outcome burn rate. A stale run there without a
+  ;; card lane of Waiting stays not_reached.
+  (fs/with-temp-dir [d {}]
+    (let [[root vault] (fixture d)]
+      (add-run root vault 60 "2026-10-20T00:00:00Z" "2026-10-20T01:00:00Z" "continue")
+      (add-run root vault 61 "2026-10-20T00:00:00Z" "2026-10-20T01:00:00Z" "continue")
+      (card vault "Waiting" 60 "claude-opus")
+      (card vault "In Progress" 61 "claude-opus")
+      (let [w (get-in (ai-ops-outcome/snapshot root vault now) [:windows "28d"])]
+        (is (= 1 (:excluded_legitimate_wait w)))
+        (is (= 1 (:not_reached w)))))))
 (deftest statuses-and-rework
   (fs/with-temp-dir [d {}]
     (let [[root vault] (fixture d)]

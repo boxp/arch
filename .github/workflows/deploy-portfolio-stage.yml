@@ -1,0 +1,319 @@
+name: Deploy Portfolio Stage Only
+
+# apps/portfolio（b0xp.io ポートフォリオ）の既存ステージング（boxp-portfolio-stage /
+# https://portfolio-stage.b0xp.io/、Cloudflare Access で本人限定）へ、本番（shanghai / b0xp.io）に
+# 触れずに任意ブランチ（未マージ PR ブランチや main）を反映するための手動専用ワークフロー（BOXP-874）。
+#
+# - deploy-portfolio.yml の main push 自動本番配備（BOXP-539）を変更せず、本ファイルの追加・更新で
+#   deploy-portfolio.yml を発火させない。
+# - 未マージブランチのコードに secret を渡さないため、build-stage（secret 無し）と
+#   deploy-stage（main 限定・既存 environment: portfolio-stage-private・trusted main の wrangler のみ実行）
+#   の 2 job に分離する。
+# - build-stage の artifact には全体図サムネイルを含めず、deploy-stage で復元した後の dist は
+#   artifact にアップロードしない。
+# - BOXP-876: 配備先は Workers Static Assets の Worker boxp-portfolio-stage（route portfolio-stage.b0xp.io/*、
+#   workers.dev と preview URL は無効）。旧 Pages project boxp-portfolio-stage は切り戻し先として残す。
+#   切り戻しは scripts/workers-site.sh fallback boxp-portfolio-stage 'portfolio-stage.b0xp.io/*'（route 削除）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: Branch in boxp/arch to build apps/portfolio from (e.g. a PR branch or main)
+        required: true
+        default: main
+        type: string
+      expected_sha:
+        description: Optional 40-char lowercase commit SHA to pin the exact commit on source_branch
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: deploy-portfolio-stage
+  cancel-in-progress: false
+
+jobs:
+  # 未マージブランチのビルドは secret と environment を持たない job に隔離する。
+  build-stage:
+    if: github.repository == 'boxp/arch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      source_sha: ${{ steps.resolve.outputs.sha }}
+      source_branch: ${{ steps.resolve.outputs.branch }}
+    env:
+      STAGE_SITE_URL: https://portfolio-stage.b0xp.io
+    steps:
+      - name: Validate and resolve source_branch
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          branch="$SOURCE_BRANCH"
+          if [ -z "$branch" ]; then
+            echo "source_branch must not be empty" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$branch" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$'; then
+            echo "source_branch contains disallowed characters: $branch" >&2
+            exit 1
+          fi
+          case "$branch" in
+            *..*|*//*|*/|*.lock|*./*|*/.*)
+              echo "source_branch has invalid path segment: $branch" >&2
+              exit 1
+              ;;
+          esac
+          git check-ref-format --branch "$branch" >/dev/null
+
+          ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${branch}")"
+          sha="$(printf '%s' "$ref_json" | jq -er --arg ref "refs/heads/${branch}" 'if type == "object" and .ref == $ref and .object.type == "commit" then .object.sha else empty end')"
+          if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Resolved SHA is not a valid 40-char commit hash: $sha" >&2
+            exit 1
+          fi
+
+          if [ -n "$EXPECTED_SHA" ]; then
+            if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "expected_sha must be a 40-char lowercase hex commit SHA" >&2
+              exit 1
+            fi
+            if [ "$sha" != "$EXPECTED_SHA" ]; then
+              echo "Branch $branch is at $sha, expected $EXPECTED_SHA" >&2
+              exit 1
+            fi
+          fi
+
+          echo "Resolved ${branch} -> ${sha}"
+          {
+            echo "sha=$sha"
+            echo "branch=$branch"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/portfolio/package-lock.json
+
+      - name: Install dependencies
+        working-directory: apps/portfolio
+        run: npm ci
+
+      - name: Build (stage settings)
+        working-directory: apps/portfolio
+        run: npm run build
+        env:
+          SITE_ENV: stage
+          SITE_URL: ${{ env.STAGE_SITE_URL }}
+
+      - name: Check built stage dist excludes private thumbnail and control files
+        working-directory: apps/portfolio
+        run: |
+          set -euo pipefail
+          test -d dist
+          test -z "$(find dist -type l)"
+          test ! -e dist/diagrams/lolice-architecture.webp
+          test ! -e dist/_worker.js
+          test ! -e dist/_routes.json
+          test ! -e dist/_headers
+          test ! -e dist/_redirects
+          test ! -e dist/functions
+          grep -q 'href="https://lolice-lineage.b0xp.io/"' dist/index.html
+          grep -q 'href="https://lolice-architecture.b0xp.io/"' dist/index.html
+          test -s dist/diagrams/lolice-lineage.webp
+          test ! -e dist/lineage.html
+          test ! -e dist/architecture.html
+          grep -q 'noindex' dist/index.html
+          grep -q "rel=\"canonical\" href=\"${STAGE_SITE_URL}/index.html\"" dist/index.html
+          grep -q '^Disallow: /$' dist/robots.txt
+
+      # 全体図サムネイルを含まない stage dist のみを deploy-stage へ受け渡す。
+      - name: Upload stage dist (without private thumbnail)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portfolio-stage-dist
+          path: apps/portfolio/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  # main 上の trusted コードと既存の main 限定 environment (portfolio-stage-private) で
+  # サムネイルを復元し、boxp-portfolio-stage のみへ配備する。dist を artifact に上げない。
+  deploy-stage:
+    needs: build-stage
+    if: github.repository == 'boxp/arch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      deployments: write
+    environment: portfolio-stage-private
+    env:
+      STAGE_PROJECT_NAME: boxp-portfolio-stage
+      STAGE_WORKER: boxp-portfolio-stage
+      STAGE_SITE_URL: https://portfolio-stage.b0xp.io
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/portfolio/package-lock.json
+
+      - name: Install wrangler from main
+        working-directory: apps/portfolio
+        run: npm ci
+
+      - name: Download built stage dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portfolio-stage-dist
+          path: ${{ runner.temp }}/portfolio-stage-dist
+
+      - name: Verify downloaded dist and restore the private thumbnail
+        id: thumbnail
+        env:
+          STAGE_DIST: ${{ runner.temp }}/portfolio-stage-dist
+          # One secret holds at most 48 KB, so the image arrives in ordered parts.
+          THUMBNAIL_B64_1: ${{ secrets.LOLICE_ARCHITECTURE_THUMBNAIL_B64 }}
+          THUMBNAIL_B64_2: ${{ secrets.LOLICE_ARCHITECTURE_THUMBNAIL_B64_2 }}
+        run: |
+          set -euo pipefail
+          test -d "$STAGE_DIST"
+          test -z "$(find "$STAGE_DIST" -type l)"
+          test ! -e "$STAGE_DIST/diagrams/lolice-architecture.webp"
+          test ! -e "$STAGE_DIST/_worker.js"
+          test ! -e "$STAGE_DIST/_routes.json"
+          test ! -e "$STAGE_DIST/_headers"
+          test ! -e "$STAGE_DIST/_redirects"
+          test ! -e "$STAGE_DIST/functions"
+          test -d "$STAGE_DIST/diagrams"
+          test ! -L "$STAGE_DIST/diagrams"
+
+          [ -n "$THUMBNAIL_B64_1" ] || { echo "LOLICE_ARCHITECTURE_THUMBNAIL_B64 is not set" >&2; exit 1; }
+          out="${STAGE_DIST}/diagrams/lolice-architecture.webp"
+          printf '%s' "$THUMBNAIL_B64_1" "$THUMBNAIL_B64_2" | base64 -d > "$out"
+          [ "$(head -c 4 "$out")" = RIFF ] && [ "$(tail -c +9 "$out" | head -c 4)" = WEBP ] \
+            || { echo "thumbnail is not a WebP file" >&2; exit 1; }
+          # 分割の欠落で切れた画像を通さない。RIFF のサイズ欄は全長 - 8。
+          [ "$(od -An -tu4 -j4 -N4 "$out" | tr -d ' ')" -eq "$(($(wc -c < "$out") - 8))" ] \
+            || { echo "thumbnail is truncated" >&2; exit 1; }
+          thumb_sha="$(sha256sum "$out" | awk '{print $1}')"
+          echo "Restored private thumbnail sha256=${thumb_sha}"
+          echo "sha256=${thumb_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Check stage output links both diagrams directly and keeps stage settings
+        env:
+          STAGE_DIST: ${{ runner.temp }}/portfolio-stage-dist
+        run: |
+          set -euo pipefail
+          grep -q 'href="https://lolice-lineage.b0xp.io/"' "$STAGE_DIST/index.html"
+          grep -q 'href="https://lolice-architecture.b0xp.io/"' "$STAGE_DIST/index.html"
+          test -s "$STAGE_DIST/diagrams/lolice-lineage.webp"
+          test -s "$STAGE_DIST/diagrams/lolice-architecture.webp"
+          test ! -e "$STAGE_DIST/lineage.html"
+          test ! -e "$STAGE_DIST/architecture.html"
+          grep -q 'noindex' "$STAGE_DIST/index.html"
+          grep -q "rel=\"canonical\" href=\"${STAGE_SITE_URL}/index.html\"" "$STAGE_DIST/index.html"
+          grep -q '^Disallow: /$' "$STAGE_DIST/robots.txt"
+
+      # BOXP-876: stage は Workers Static Assets（Worker boxp-portfolio-stage、route portfolio-stage.b0xp.io/*）へ出す。
+      # 旧 Pages project boxp-portfolio-stage は切り戻し先として最後の配備のまま残し、ここからは配備しない。
+      - name: Deploy to Workers Static Assets (stage only)
+        id: deploy
+        working-directory: apps/portfolio
+        env:
+          STAGE_DIST: ${{ runner.temp }}/portfolio-stage-dist
+          SOURCE_SHA: ${{ needs.build-stage.outputs.source_sha }}
+          SOURCE_BRANCH: ${{ needs.build-stage.outputs.source_branch }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "Invalid source_sha: $SOURCE_SHA" >&2
+            exit 1
+          fi
+          log_file="${RUNNER_TEMP}/wrangler-deploy.log"
+          npx wrangler deploy \
+            --config wrangler.workers.jsonc \
+            --env stage \
+            --assets "$STAGE_DIST" \
+            --message "stage ${SOURCE_BRANCH}@${SOURCE_SHA}" 2>&1 | tee "$log_file"
+          version_id="$(grep -Eo 'Current Version ID: [0-9a-f-]+' "$log_file" | tail -n 1 | cut -d' ' -f4 || true)"
+          echo "version_id=${version_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Read back that the Worker has no other URL and owns the stage route
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          scripts/workers-site.sh private "$STAGE_WORKER" 'portfolio-stage.b0xp.io/*'
+          subdomain="$(curl -sS -m 30 -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/subdomain" | jq -r '.result.subdomain // empty')"
+          if [ -n "$subdomain" ]; then
+            echo "::add-mask::${subdomain}"
+            code="$(curl -sS -m 20 -o /dev/null -w '%{http_code}' "https://${STAGE_WORKER}.${subdomain}.workers.dev/" || echo 000)"
+            echo "workers.dev URL: HTTP ${code}"
+            test "$code" != 200
+          fi
+
+      - name: Verify Cloudflare Access protection remains active
+        env:
+          SOURCE_BRANCH: ${{ needs.build-stage.outputs.source_branch }}
+          SOURCE_SHA: ${{ needs.build-stage.outputs.source_sha }}
+          THUMB_SHA256: ${{ steps.thumbnail.outputs.sha256 }}
+          VERSION_ID: ${{ steps.deploy.outputs.version_id }}
+        run: |
+          set -euo pipefail
+          check_access() {
+            local url="$1"
+            local out code redirect redirect_base
+            out="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$url")"
+            code="${out%% *}"
+            redirect="${out#* }"
+            redirect_base="${redirect%%\?*}"
+            echo "Access check (${url}): HTTP ${code} -> ${redirect_base}"
+            test "$code" = "302"
+            case "$redirect_base" in
+              https://boxp.cloudflareaccess.com/*) ;;
+              *)
+                echo "Unexpected redirect target for ${url}: ${redirect_base}" >&2
+                exit 1
+                ;;
+            esac
+          }
+          for path in / /index.html /diagrams/lolice-architecture.webp /no-such-page; do
+            check_access "${STAGE_SITE_URL}${path}"
+          done
+          # 切り戻し先として残す旧 Pages project も本人限定のままであること。
+          check_access "https://${STAGE_PROJECT_NAME}.pages.dev/"
+          {
+            echo "## Portfolio Stage-Only Deployment"
+            echo ""
+            echo "- Source branch: \`${SOURCE_BRANCH}\`"
+            echo "- Source commit: \`${SOURCE_SHA}\`"
+            echo "- Stage Worker: \`${STAGE_WORKER}\` version \`${VERSION_ID:-unknown}\`"
+            echo "- Stage URL: ${STAGE_SITE_URL}/"
+            echo "- Private thumbnail SHA-256: \`${THUMB_SHA256}\`"
+            echo "- Cloudflare Access check: HTTP \`302\` -> \`https://boxp.cloudflareaccess.com/...\`"
+            echo "- workers.dev / preview URLs: disabled (read back)"
+            echo "- Old Pages project \`${STAGE_PROJECT_NAME}\`: kept for rollback, not deployed"
+            echo "- Production (\`https://b0xp.io/\`): untouched"
+          } >> "$GITHUB_STEP_SUMMARY"

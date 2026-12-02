@@ -10,6 +10,7 @@ Obsidian vault の `Projects/lean-spec-driven-testing/standard.md`。ここに�
 |---|---|---|---|
 | ticket lock・計画停止・再起動（BOXP-650 / 652） | [lock-model/](lock-model/README.md) | `task-board-lock-trace-test.bb` | `lock-model/README.md` の規則表 |
 | PR gate 失敗予算（ticket pool）と run 開始の予約（BOXP-673） | [gate-budget-model/](gate-budget-model/README.md) | `task-board-gate-budget-trace-test.bb` | vault `Projects/task-board-gate-budget/spec.md` |
+| Waiting レーンと待機記録の sweep（BOXP-883） | [wait-model/](wait-model/README.md) | `task-board-wait-trace-test.bb` | vault `Projects/task-board-waiting-lane/spec.md` |
 
 ## 進め方（新しい振る舞い・振る舞いの変更）
 
@@ -44,7 +45,7 @@ main の必須 check は `status-check`（`.github/workflows/test.yaml`、`pull_
 | job | 中身 | 動く条件（`wc-path-filter.yaml`） | 目安 |
 |---|---|---|---|
 | `lock-model / lean` | 全モデルの定理の検査（`sorry`・足した公理があれば失敗）と、生成物がモデルから作り直したものと同じか | `lock-model`: モデルのディレクトリ、検査の workflow、`wc-path-filter.yaml`、`test.yaml` | Lean の取得を含め 5 分前後 |
-| `lock-model / replay` | 生成物を runner の実関数に流す（bb だけ） | `model-replay`: 上に加えて、再生テストと `docker/codex-workspace/task-board/**` | 1〜2 分 |
+| `lock-model / replay` | 生成物を runner の実関数に流す（bb だけ） | `model-replay`: 上に加えて、再生テストと `docker/codex-workspace/task-board/**` | 8〜13 分（lock 1〜2、gate-budget 4〜7、wait 3〜4。step 上限 20 分） |
 
 - どちらかが失敗すると `status-check` が失敗し、merge できない。対象外の PR では job は skip され、`status-check` に影響しない。
 - runner だけを変えた PR では Lean は入れず、再生だけが動く。モデルを変えた PR では両方が動く。

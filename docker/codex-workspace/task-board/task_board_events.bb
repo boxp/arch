@@ -35,8 +35,13 @@
   {"Backlog" "backlog"
    "Ready" "ready"
    "In Progress" "in-progress"
+   "Waiting" "waiting"
    "Blocked" "blocked"
    "Done" "done"})
+
+;; BOXP-883: Waiting is read (so the snapshot keeps the card and a later
+;; waiting -> blocked is seen as a change) but is not a trigger status: a card
+;; waiting for a machine-checkable condition needs nobody.
 
 ;; BOXP-395: Review is retired. A card under a leftover heading stays readable so
 ;; the lane snapshot keeps knowing where it came from (see `detect-lane-changes!`).
@@ -233,6 +238,24 @@
                   :to-status to-status
                   :result result
                   :source "task-board-runner"}))
+
+(defn record-fallback-waiting-event!
+  "BOXP-903 N6 (spec 14): a run that stopped on a time-less external hold
+  entered Waiting (C5'). Waiting is not a trigger status, but the outside
+  party (Kohako etc.) may still have to be asked, so this one run event is
+  recorded with the id `<ticket>-<run>-waiting`. It is not an Owner
+  notification; Hermes reads it per the BOXP-903 handoff."
+  [ticket-id run-id from-status]
+  (let [spec {:event-id (str ticket-id "-" run-id "-waiting")
+              :ticket-id ticket-id :run-id run-id :from-status from-status
+              :to-status "waiting" :result "blocked" :source "task-board-runner"}]
+    (if-let [dup (recent-duplicate ticket-id "waiting")]
+      (do (log! (str "skip duplicate event for " ticket-id " -> waiting (existing " (:event-id dup) ")"))
+          nil)
+      (let [event (build-event spec)
+            path (write-event! (pending-dir) event)]
+        (log! (str "recorded " (:event-type event) " " (:event-id event) " ticket=" ticket-id " " from-status "->waiting source=task-board-runner"))
+        path))))
 
 ;; ---------------------------------------------------------------------------
 ;; Manual Board edits: lane snapshot diff
@@ -1289,6 +1312,14 @@
               (parse-board-lanes ["# Task Board" "## Review" "- [ ] [[Tickets/BOXP-1|BOXP-1: a]] #ticket"
                                   "## Blocked" "- [ ] [[Tickets/BOXP-2|BOXP-2: b]] #ticket"
                                   "- [ ] [[Tickets/BOXP-1|BOXP-1: dup]] #ticket"])))
+    (check "BOXP-883: Waiting cards stay in the snapshot as waiting"
+           (= {"BOXP-4" "waiting" "BOXP-5" "blocked"}
+              (parse-board-lanes ["## Waiting" "- [ ] [[Tickets/BOXP-4|BOXP-4: w]] #ticket"
+                                  "## Blocked" "- [ ] [[Tickets/BOXP-5|BOXP-5: b]] #ticket"])))
+    (check "BOXP-883: waiting never wakes Kohako, blocked and done still do"
+           (and (not (contains? trigger-statuses "waiting"))
+                (contains? trigger-statuses "blocked")
+                (contains? trigger-statuses "done")))
     (check "unknown lanes are ignored"
            (= {} (parse-board-lanes ["## Draft" "- [ ] [[Tickets/BOXP-3|BOXP-3: c]]"])))
     (check "backoff grows and is capped"

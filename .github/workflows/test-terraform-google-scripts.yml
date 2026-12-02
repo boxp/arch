@@ -1,0 +1,25 @@
+name: Test terraform/google scripts
+
+# BOXP-902: grant-project.sh（全 GCP プロジェクトへ plan=roles/viewer / apply=roles/owner を付ける本人用スクリプト）を
+# gcloud のスタブで確かめる（tests/terraform-google/grant-project-test.sh）。実際の Google Cloud には触れない。
+
+on:
+  pull_request:
+    paths:
+      - terraform/google/*.sh
+      - tests/terraform-google/**
+      - .github/workflows/test-terraform-google-scripts.yml
+
+permissions: {}
+
+jobs:
+  stub-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash tests/terraform-google/grant-project-test.sh

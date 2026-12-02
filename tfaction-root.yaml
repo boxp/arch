@@ -158,6 +158,33 @@ target_groups:
   tfmigrate_apply_config:
     aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_apply
 
+# BOXP-892: Google Cloud の共通基盤（terraform/google/README.md）。
+# 鍵なし（Workload Identity Federation）。apply 用 SA は push:refs/heads/main のときだけ借用可。
+# state は他と同じ S3 なので、AWS の plan/apply ロールも併用する。
+# 実行用 SA は用途中立な基盤 boxp-terraform-ci の共通ペア（TD-04）。旧ペア（boxp-longhorn-drive 内）は新経路の確認後に本人が削除。
+- working_directory: terraform/google/**
+  aws_region: ap-northeast-1
+  s3_bucket_name_tfmigrate_history: 'tfaction-history'
+  terraform_command: terraform
+  drift_detection:
+    enabled: false
+  terraform_plan_config:
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan
+    gcp_service_account: tfaction-plan@boxp-terraform-ci.iam.gserviceaccount.com
+    gcp_workload_identity_provider: 'projects/894902024592/locations/global/workloadIdentityPools/github-actions/providers/boxp-arch'
+  tfmigrate_plan_config:
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan
+    gcp_service_account: tfaction-plan@boxp-terraform-ci.iam.gserviceaccount.com
+    gcp_workload_identity_provider: 'projects/894902024592/locations/global/workloadIdentityPools/github-actions/providers/boxp-arch'
+  terraform_apply_config:
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_apply
+    gcp_service_account: tfaction-apply@boxp-terraform-ci.iam.gserviceaccount.com
+    gcp_workload_identity_provider: 'projects/894902024592/locations/global/workloadIdentityPools/github-actions/providers/boxp-arch'
+  tfmigrate_apply_config:
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_apply
+    gcp_service_account: tfaction-apply@boxp-terraform-ci.iam.gserviceaccount.com
+    gcp_workload_identity_provider: 'projects/894902024592/locations/global/workloadIdentityPools/github-actions/providers/boxp-arch'
+
 # - working_directory: github/services/
 #   target: github/
 #   aws_region: ap-northeast-1

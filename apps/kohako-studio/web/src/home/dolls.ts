@@ -6,6 +6,8 @@ export type DollGroup = {
   version: number
   model: string | null
   plainLabel: string | null
+  /** BOXP-912: Waiting の票の休憩姿の人形（W1）。作業中の人形には付かない。 */
+  pose?: 'rest'
   tickets: { id: string; assignee: string; model: string | null }[]
 }
 export type TicketDetail = {
@@ -20,9 +22,11 @@ export type TicketDetail = {
   blocker: string | null
   decision: string | null
   readError: string | null
+  /** BOXP-912: In Progress か Waiting（W6）。古い BFF では無い。 */
+  lane?: string | null
 }
 export type TicketResult = { state: 'ok'; fetchedAt: string; item: TicketDetail }
-type Tasks = { state: string; dolls?: DollGroup[] }
+type Tasks = { state: string; dolls?: DollGroup[]; restingDolls?: DollGroup[] }
 export type DollsState = 'loading' | 'working' | 'none' | 'stale' | 'unavailable'
 
 /** 家に置いてある絵（本人が採用した 9 案）。版 2 は机で作業する姿（D7）、版 1 は配備の切り替わり中のために残す（D8）。ここに無い鍵・版は無地の版 2。 */
@@ -49,7 +53,23 @@ const artHash: Record<string, string> = {
   'terra-v1': 'd96ee55e',
   'terra-v2': 'bf69fe3c',
 }
-export function dollImage(key: string, version: number): string {
+/** BOXP-912 W3: 休憩姿の絵（版 1）の中身の sha256 先頭 8 桁。 */
+const restHash: Record<string, string> = {
+  'astra-rest1': '03525a8c',
+  'fable-rest1': '75bead32',
+  'luna-rest1': '708808dc',
+  'neon-rest1': '56948794',
+  'opus-rest1': 'f418bb5a',
+  'plain-rest1': '37c04b53',
+  'sol-rest1': 'c9c0afff',
+  'sonnet-rest1': 'b59220b3',
+  'terra-rest1': 'f76cd26e',
+}
+export function dollImage(key: string, version: number, pose?: 'rest'): string {
+  if (pose === 'rest') {
+    const rest = art.has(key) && version === 1 ? `${key}-rest1` : 'plain-rest1'
+    return `./kohako/dolls/${rest}.${restHash[rest]}.webp`
+  }
   const name = art.has(key) && (version === 1 || version === 2) ? `${key}-v${version}` : 'plain-v2'
   return `./kohako/dolls/${name}.${artHash[name]}.webp`
 }
@@ -61,7 +81,9 @@ export function dollsView(
   shape: string,
 ): { state: DollsState; shown: DollGroup[]; more: number } {
   const limit = shape === 'portrait' ? 3 : 5
-  const dolls = status?.tasks.state === 'ok' ? (status.tasks.dolls ?? []) : null
+  // W5: 作業中の人形を先に、続けて休憩姿の人形。見せる数は両方を合わせて数える。
+  const dolls =
+    status?.tasks.state === 'ok' ? [...(status.tasks.dolls ?? []), ...(status.tasks.restingDolls ?? [])] : null
   const state: DollsState = !status
     ? failed
       ? 'unavailable'
@@ -107,6 +129,7 @@ export function cardOf(
   ]
   return {
     name: doll.name,
+    state: doll.pose === 'rest' ? '休憩中・自動再開待ち（時刻か他の票の完了で runner が再開）' : '作業中',
     assignee: `担当 ${ticket.assignee}`,
     model,
     ticket: item?.title ? `${ticket.id} ${item.title}` : ticket.id,
@@ -128,7 +151,13 @@ export function dollsKey(v: { state: DollsState; shown: DollGroup[]; more: numbe
   return JSON.stringify([
     v.state,
     v.more,
-    v.shown.map((d) => [d.key, d.version, d.plainLabel, d.tickets.map((t) => [t.id, t.assignee, t.model])]),
+    v.shown.map((d) => [
+      d.key,
+      d.pose ?? 'work',
+      d.version,
+      d.plainLabel,
+      d.tickets.map((t) => [t.id, t.assignee, t.model]),
+    ]),
   ])
 }
 

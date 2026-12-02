@@ -294,7 +294,7 @@
                                                      (not= (get ack (:id i))
                                                            (subs (:hash i) 0 8)))
                                                 (and (#{:required :invalid} (:tag i))
-                                                     (if (= result "blocked")
+                                                     (if (#{"blocked" "waiting"} result)
                                                        (= :unreceived (:state i))
                                                        (not= :verified (:state i)))))
                                         (:id i)))
@@ -303,8 +303,10 @@
         ;; in both modes for as long as they stand in the ticket, whenever they were
         ;; written. A blocked result is not held by them: it is how the worker hands them
         ;; to the Owner, who is the one that can repair them.
-        ids (vec (concat ids (when (not= result "blocked") condition-problems)))
-        hold? (and (#{"done" "blocked"} result) (seq ids))]
+        ;; BOXP-883: a waiting result hands the ticket over like blocked (it resumes by
+        ;; itself later), so it is gated the same way: only unreceived items hold it.
+        ids (vec (concat ids (when-not (#{"blocked" "waiting"} result) condition-problems)))
+        hold? (and (#{"done" "blocked" "waiting"} result) (seq ids))]
     {:hold? (boolean hold?),
      :reason (if hold? :unreceived-or-open :clear),
      :blocking-ids ids}))

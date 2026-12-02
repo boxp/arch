@@ -26,8 +26,11 @@ import json, os, pathlib, sys
 assert not os.environ.get("OPENAI_API_KEY")
 assert not os.environ.get("TASK_BOARD_DELEGATION_EVIDENCE")
 assert not os.environ.get("TASK_BOARD_DELEGATION_ADD_DIRS")
+assert not os.environ.get("TASK_BOARD_DELEGATION_CODEX_PLUGINS")
 if os.environ.get("TEST_ARGUMENTS_FILE"):
     pathlib.Path(os.environ["TEST_ARGUMENTS_FILE"]).write_text(json.dumps(sys.argv))
+if os.environ.get("TEST_PROMPT_FILE"):
+    pathlib.Path(os.environ["TEST_PROMPT_FILE"]).write_text(sys.stdin.read())
 model = sys.argv[sys.argv.index("--model") + 1]
 id = "11111111-1111-4111-8111-111111111111"
 path = pathlib.Path(os.environ["CODEX_HOME"]) / "sessions" / ("rollout-" + id + ".jsonl")
@@ -48,6 +51,23 @@ sys.exit(int(os.environ.get("CHILD_EXIT", "0")))
         self.assertEqual(self.call('verify'), 0)
         self.env['CODEX_TASK_BOARD_MODEL'] = 'another-model'
         self.assertNotEqual(self.call('verify'), 0)
+    def test_sol_route_delegation_verifies_without_override(self):
+        # BOXP-881: an agent may pick the Sol route (gpt-6.2-sol) for one delegated
+        # subtask; the runner verifies it without CODEX_TASK_BOARD_MODEL set.
+        self.env['CODEX_TASK_BOARD_MODEL'] = 'gpt-6.2-sol'
+        self.assertEqual(self.call('run'), 0)
+        del self.env['CODEX_TASK_BOARD_MODEL']
+        self.assertEqual(self.call('verify'), 0)
+    def test_old_sol_or_mismatched_session_is_rejected(self):
+        self.env['CODEX_TASK_BOARD_MODEL'] = 'gpt-6.1-sol'
+        self.assertEqual(self.call('run'), 0)
+        del self.env['CODEX_TASK_BOARD_MODEL']
+        self.assertNotEqual(self.call('verify'), 0)
+    def test_sol_evidence_with_other_session_model_is_rejected(self):
+        self.env.update(CODEX_TASK_BOARD_MODEL='gpt-6.2-sol', ACTUAL_MODEL='gpt-6.1-terra')
+        self.assertNotEqual(self.call('run'), 0)
+        del self.env['CODEX_TASK_BOARD_MODEL']
+        self.assertNotEqual(self.call('verify'), 0)
     def test_sandbox_add_dirs(self):
         args_file = Path(self.tmp.name) / 'args.json'
         self.env.update(CODEX_TASK_BOARD_BYPASS_APPROVALS='false',
@@ -59,6 +79,38 @@ sys.exit(int(os.environ.get("CHILD_EXIT", "0")))
                          ['/vault with spaces', '/git/common'])
         self.assertIn('workspace-write', args)
         self.assertNotIn('--dangerously-bypass-approvals-and-sandbox', args)
+
+    def plugin_call(self, value):
+        args_file = Path(self.tmp.name) / 'args.json'
+        prompt_file = Path(self.tmp.name) / 'prompt.txt'
+        self.env.update(TEST_ARGUMENTS_FILE=str(args_file), TEST_PROMPT_FILE=str(prompt_file))
+        if value is not None:
+            self.env['TASK_BOARD_DELEGATION_CODEX_PLUGINS'] = value
+        self.assertEqual(self.call('run'), 0)
+        evidence = json.loads(Path(self.env['TASK_BOARD_DELEGATION_EVIDENCE']).read_text())
+        return json.loads(args_file.read_text()), prompt_file.read_text(), evidence
+    def test_codex_plugins_only_allow_listed_ids(self):
+        # BOXP-908 spec rule 9: only pstack@codex-task-board is enabled; others are ignored.
+        args, prompt, evidence = self.plugin_call('pstack@codex-task-board,evil@x, pstack@cursor-plugins')
+        enabled = [args[i + 1] for i, arg in enumerate(args) if arg == '-c' and args[i + 1].startswith('plugins.')]
+        self.assertEqual(enabled, ['plugins.pstack@codex-task-board.enabled=true'])
+        self.assertEqual(args[-1], '-')
+        self.assertIn('pstack', prompt)
+        self.assertIn('TASK_BOARD', prompt)
+        self.assertIn('setup-pstack', prompt)
+        self.assertNotIn('evil', prompt)
+        self.assertEqual(evidence['plugins'], ['pstack@codex-task-board'])
+        self.assertEqual(self.call('verify'), 0)
+    def test_no_codex_plugins_keeps_previous_behaviour(self):
+        args, prompt, evidence = self.plugin_call(None)
+        self.assertFalse(any(a.startswith('plugins.') for a in args))
+        self.assertNotIn('pstack', prompt)
+        self.assertEqual(evidence['plugins'], [])
+    def test_unknown_codex_plugins_only_are_ignored(self):
+        args, prompt, evidence = self.plugin_call('evil@x')
+        self.assertFalse(any(a.startswith('plugins.') for a in args))
+        self.assertNotIn('pstack', prompt)
+        self.assertEqual(evidence['plugins'], [])
 
     def test_failure_modes(self):
         self.assertNotEqual(self.call('verify'), 0)

@@ -1,0 +1,9 @@
+#!/bin/bash
+# BOXP-865: 決まった操作だけを動かすための口。lolice の ConfigMap が
+# /etc/vrchat-unity/ops/run.sh を置いたときだけ、それを 1 回実行する。
+# 置かれていなければ何もしないで終わる（イメージは操作の中身を持たない）。
+set -euo pipefail
+if [ -f /etc/vrchat-unity/ops/run.sh ]; then
+  exec /bin/bash /etc/vrchat-unity/ops/run.sh
+fi
+echo "vrchat-unity-ops: no ops configured"

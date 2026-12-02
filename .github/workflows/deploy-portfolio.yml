@@ -1,12 +1,13 @@
 name: Deploy Portfolio Site
 
-# apps/portfolio（b0xp.io ポートフォリオ新サイト, BOXP-275）のビルドと Cloudflare Pages デプロイ。
+# apps/portfolio（b0xp.io ポートフォリオ新サイト, BOXP-275）のビルドと Cloudflare への配備（stage・本番とも Workers Static Assets、BOXP-876 で Pages から移行）。
 # PR: 本番設定でビルド + Lighthouse CI（モバイル）のみ。
-# main push / workflow_dispatch: stage 設定でビルドし stage プロジェクト boxp-portfolio-stage
+# main push / workflow_dispatch: stage 設定でビルドし stage の Worker boxp-portfolio-stage（BOXP-876 で Pages から移行）
 # （https://portfolio-stage.b0xp.io/、Cloudflare Access で本人限定）へデプロイする。
-# 続けて同じ commit を本番設定でビルドし、本番プロジェクト shanghai（b0xp.io / www.b0xp.io）へデプロイする。
+# 続けて同じ commit を本番設定でビルドし、本番の Worker boxp-portfolio（route b0xp.io/* と www.b0xp.io/*）へデプロイする。
+# 旧 Pages project shanghai は custom domain と DNS ごと切り戻し先として残し、ここからは配備しない。
 # BOXP-539: Owner は更新ごとの本番承認を求めず、main への merge で本番まで反映する。
-# 配備前に配信中の本番 deployment を記録し、実 URL の HTML が build と一致しなければその版へ戻す。
+# 配備前に配信中の本番 version を記録し、実 URL の HTML が build と一致しなければその版へ戻す（初回は route を消して Pages へ戻す）。
 on:
   push:
     branches: [main]
@@ -85,6 +86,7 @@ jobs:
     environment: portfolio-stage-private
     env:
       STAGE_PROJECT_NAME: boxp-portfolio-stage
+      STAGE_WORKER: boxp-portfolio-stage
       STAGE_SITE_URL: https://portfolio-stage.b0xp.io
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,12 +138,34 @@ jobs:
           test ! -e dist/lineage.html
           test ! -e dist/architecture.html
 
-      - name: Deploy to Cloudflare Pages (stage)
+      # BOXP-876: stage は Workers Static Assets（Worker boxp-portfolio-stage、route portfolio-stage.b0xp.io/*）へ出す。
+      # 旧 Pages project boxp-portfolio-stage は切り戻し先として最後の配備のまま残し、ここからは配備しない。
+      - name: Deploy to Workers Static Assets (stage)
         working-directory: apps/portfolio
-        run: npx wrangler pages deploy dist --project-name "$STAGE_PROJECT_NAME" --branch main
+        run: >-
+          npx wrangler deploy
+          --config wrangler.workers.jsonc
+          --env stage
+          --message "stage main@${GITHUB_SHA}"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Read back that the stage Worker has no other URL and stays behind Access
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          scripts/workers-site.sh private "$STAGE_WORKER" 'portfolio-stage.b0xp.io/*'
+          for url in "${STAGE_SITE_URL}/" "${STAGE_SITE_URL}/diagrams/lolice-architecture.webp" "https://${STAGE_PROJECT_NAME}.pages.dev/"; do
+            out="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$url")"
+            echo "Access check (${url}): ${out%%\?*}"
+            case "$out" in
+              "302 https://boxp.cloudflareaccess.com/"*) ;;
+              *) echo "not behind Cloudflare Access: ${url}" >&2; exit 1 ;;
+            esac
+          done
 
   # BOXP-539: stage の配備が通った同じ commit を本番へ出す。build や検査で止まれば配備せず、前の本番が配信を続ける。
   deploy-production:
@@ -155,19 +179,21 @@ jobs:
     # 全体図サムネイルの secret を持つ既存の main 限定環境。方針は変えない。
     environment: portfolio-stage-private
     env:
-      PRODUCTION_PROJECT: shanghai
+      PRODUCTION_WORKER: boxp-portfolio
       PRODUCTION_URL: https://b0xp.io
+      WWW_URL: https://www.b0xp.io
+      PRODUCTION_ROUTES: b0xp.io/* www.b0xp.io/*
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Record the production deployment to restore on failure
+      - name: Record the production version to restore on failure
         id: production
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: scripts/pages-production.sh record "$PRODUCTION_PROJECT" b0xp.io
+        run: scripts/workers-site.sh record "$PRODUCTION_WORKER"
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -214,25 +240,66 @@ jobs:
           if grep -rIiE 'noindex|portfolio-stage|boxp-portfolio-stage' dist; then exit 1; fi
           if grep -q 'Disallow: /' dist/robots.txt; then exit 1; fi
 
-      - name: Deploy to Cloudflare Pages (production)
+      # Pages added these two headers by itself; Workers Static Assets does not, so keep them explicitly.
+      # Only this trusted job writes _headers (deploy-portfolio-stage.yml refuses one in an untrusted dist).
+      - name: Keep the security headers Pages used to add
+        working-directory: apps/portfolio
+        run: |
+          test ! -e dist/_headers
+          printf '%s\n' '/*' '  X-Content-Type-Options: nosniff' '  Referrer-Policy: strict-origin-when-cross-origin' > dist/_headers
+
+      # BOXP-876: b0xp.io and www.b0xp.io are served by the Worker through zone routes. The Pages project
+      # shanghai keeps its custom domains and last deployment; removing the routes falls back to it.
+      - name: Deploy to Workers Static Assets (production)
         working-directory: apps/portfolio
         env:
-          PRODUCTION_BRANCH: ${{ steps.production.outputs.branch }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: >-
-          npx wrangler pages deploy dist
-          --project-name "$PRODUCTION_PROJECT"
-          --branch "$PRODUCTION_BRANCH"
-          --commit-hash "$GITHUB_SHA"
-          --commit-dirty=true
+          npx wrangler deploy
+          --config wrangler.workers.jsonc
+          --env production
+          --message "production main@${GITHUB_SHA}"
+
+      # The Worker must have no other URL, own both routes and actually answer (not Pages).
+      # On the first deploy a failure removes the routes so both hostnames go back to Pages.
+      - name: Read back that the Worker answers both hostnames
+        env:
+          PREVIOUS_VERSION: ${{ steps.production.outputs.previous_version }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          read -ra routes <<<"$PRODUCTION_ROUTES"
+          ok=0
+          if scripts/workers-site.sh private "$PRODUCTION_WORKER" "${routes[@]}"; then
+            for _ in 1 2 3 4 5 6; do
+              if scripts/workers-site.sh served "$PRODUCTION_WORKER" "${PRODUCTION_URL}/" "${WWW_URL}/"; then ok=1; break; fi
+              sleep 10
+            done
+          fi
+          if [ "$ok" != 1 ]; then
+            # A failed check must not leave the new version serving: go back to the previous version,
+            # or on the first deploy remove the routes so the hostname(s) go back to Pages.
+            if [ -n "$PREVIOUS_VERSION" ]; then
+              scripts/workers-site.sh rollback "$PRODUCTION_WORKER" "$PREVIOUS_VERSION" || echo "rollback to $PREVIOUS_VERSION FAILED; run promote rollback by hand" >&2
+            else
+              scripts/workers-site.sh fallback "$PRODUCTION_WORKER" "${routes[@]}" || echo "route removal FAILED; run promote pages-fallback by hand" >&2
+            fi
+            exit 1
+          fi
 
       - name: Verify the live site and roll back on mismatch
         env:
-          PREVIOUS_ID: ${{ steps.production.outputs.previous_id }}
+          PREVIOUS_VERSION: ${{ steps.production.outputs.previous_version }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: scripts/pages-production.sh verify "$PRODUCTION_PROJECT" "${PRODUCTION_URL}/" apps/portfolio/dist "$PREVIOUS_ID"
+        run: |
+          set -euo pipefail
+          read -ra routes <<<"$PRODUCTION_ROUTES"
+          for url in "${PRODUCTION_URL}/" "${WWW_URL}/"; do
+            scripts/workers-site.sh verify "$PRODUCTION_WORKER" "$url" apps/portfolio/dist "$PREVIOUS_VERSION" "${routes[@]}"
+          done
 
   lighthouse:
     runs-on: ubuntu-latest

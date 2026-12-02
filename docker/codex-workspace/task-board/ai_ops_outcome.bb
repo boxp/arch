@@ -57,7 +57,10 @@
                                   (some unreadable? runs))))
         hours (when (and start out) (let [h (ai-ops-slo/hours-between start out)] (if outcome h (max 0 h))))
         blocked (last (filter #(or (= "blocked" (:status %)) (= "blocked" (:result %))) runs))
-        wait? (or (and (= "Blocked" (:lane card)) (#{"owner-decision" "external-hold" "new-scope"} (:wait-reason blocked)))
+        ;; BOXP-883: a Waiting card waits for a recorded machine-checkable condition, which the
+        ;; runner resumes or hands to the Owner by itself; past the budget it is a legitimate wait.
+        wait? (or (= "Waiting" (:lane card))
+                  (and (= "Blocked" (:lane card)) (#{"owner-decision" "external-hold" "new-scope"} (:wait-reason blocked)))
                   (and (= "Ready" (:lane card)) (= "boxp" (:assignee card))))
         class (cond uncertain? :unevaluated
                     out (if (<= hours budget-hours) :reached_in_budget :reached_over_budget)

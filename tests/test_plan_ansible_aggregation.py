@@ -65,6 +65,14 @@ class AggregationTests(unittest.TestCase):
         self.assertTrue(result["problems"])
         self.assertEqual(result["plans"][0]["status"], "skipped")
 
+    def test_cp_plan_lock_skip_is_a_named_skip_not_a_missing_result(self):
+        # BOXP-855 spec §5.1: lock 待ち超えは名前付き skip。必須結果の欠落ではなく skip 理由を出す。
+        result = self.aggregate([plan(playbook="cp-plan-lock")])
+        self.assertTrue(result["has_changes"])
+        self.assertEqual(result["plans"][0]["status"], "skipped")
+        self.assertIn("Plan skipped for shanghai-1: cp-plan-lock", result["problems"])
+        self.assertFalse(any("Required" in p for p in result["problems"]))
+
     def test_all_nodes_and_node_specific_results_are_complete_once(self):
         nodes = ["shanghai-1", "shanghai-2", "shanghai-3", "golyat-4"]
         records = []
@@ -128,13 +136,15 @@ class WorkflowGraphTests(unittest.TestCase):
         end = next((i for i in range(start + 1, len(lines)) if re.match(r"^  [a-zA-Z0-9_-]+:$", lines[i])), len(lines))
         return "\n".join(lines[start:end])
 
-    def test_control_plane_is_serial_worker_is_independent_and_comment_waits_for_both(self):
+    def test_control_plane_is_supervised_worker_is_independent_and_comment_waits_for_both(self):
         workflow = (ROOT / ".github/workflows/plan-ansible.yml").read_text()
         cp = self.job_block(workflow, "control-plane")
         worker = self.job_block(workflow, "worker")
         comment = self.job_block(workflow, "comment")
-        self.assertIn("node: [shanghai-1, shanghai-2, shanghai-3]", cp)
-        self.assertIn("max-parallel: 1", cp)
+        # BOXP-855: CP 3台は1つの job の supervisor が動かす。上限は 1..3 (1 = 従来の直列)。
+        self.assertIn("uses: ./.github/workflows/plan-ansible-control-plane.yml", cp)
+        self.assertRegex(cp, r"max_parallel: '[123]'")
+        self.assertIn("actions: read", cp)
         self.assertNotIn("needs:", cp)
         self.assertIn("node: golyat-4", worker)
         self.assertNotIn("needs:", worker)
@@ -165,6 +175,20 @@ class WorkflowGraphTests(unittest.TestCase):
             self.assertIn(expected, workflow)
 
 
+    def test_control_plane_workflow_keeps_safety_guards_and_always_artifact(self):
+        workflow = (ROOT / ".github/workflows/plan-ansible-control-plane.yml").read_text()
+        for expected in (
+            "CP_PLAN_MIN_MEMAVAILABLE_MIB: '600'", "CP_PLAN_HEADROOM_WAIT_SECONDS: '300'",
+            "CP_PLAN_HEADROOM_POLL_SECONDS: '30'", "ansible-plan-cp-supervisor.sh",
+            "CP_PLAN_MAX_PARALLEL: ${{ inputs.max_parallel }}", "Record missing node status",
+            "if: always()", "name: plan-control-planes", "expected_playbooks",
+        ):
+            self.assertIn(expected, workflow)
+        node_script = (ROOT / ".github/scripts/ansible-plan-cp-node.sh").read_text()
+        self.assertIn("--check --diff", node_script)
+        self.assertIn("cp-memory-headroom", node_script)
+
+
 class AnsibleExitTests(unittest.TestCase):
     def test_ansible_failures_fail_job_but_formatter_changes_do_not(self):
         workflow = (ROOT / ".github/workflows/plan-ansible-node.yml").read_text()
@@ -183,6 +207,47 @@ run_ansible fake.yml shanghai-1 control-plane plan_outputs/result.fmt.json
                 self.assertEqual(result.returncode, expected, result.stderr)
                 if ansible_exit in (0, 2):
                     self.assertTrue((Path(directory) / "plan_outputs/result.fmt.json").exists())
+
+    def test_cp_node_script_keeps_the_same_exit_rules(self):
+        # BOXP-855: CP 用に切り出した run_ansible も node workflow と同じ終了コードの決まりを守る。
+        script_path = ROOT / ".github/scripts/ansible-plan-cp-node.sh"
+        for ansible_exit, formatter_exit, expected in [(0, 0, 0), (0, 2, 0), (2, 2, 2), (0, 1, 1), (4, 0, 4)]:
+            with self.subTest(ansible=ansible_exit, formatter=formatter_exit), tempfile.TemporaryDirectory() as directory:
+                d = Path(directory)
+                (d / "ansible/.venv/bin").mkdir(parents=True)
+                (d / "ansible/.venv/bin/activate").write_text("")
+                (d / "ansible/playbooks").mkdir()
+                bin_dir = d / "bin"
+                bin_dir.mkdir()
+                for name, body in {
+                    "ssh": "echo 4000000",
+                    "ansible-playbook": f"echo '{{}}'; exit {ansible_exit}",
+                    "ansible-plan-formatter": f"cat; exit {formatter_exit}",
+                }.items():
+                    (bin_dir / name).write_text(f"#!/bin/sh\n{body}\n")
+                    (bin_dir / name).chmod(0o755)
+                env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "CP_PLAN_OUTPUT_DIR": "ansible/plan_outputs"}
+                result = subprocess.run(["bash", str(script_path), "shanghai-1"], cwd=directory,
+                                        capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if ansible_exit in (0, 2):
+                    self.assertTrue((d / "ansible/plan_outputs/shanghai-1-control-plane.fmt.json").exists())
+
+    def test_cp_node_script_skips_on_low_memory(self):
+        script_path = ROOT / ".github/scripts/ansible-plan-cp-node.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            bin_dir = d / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "ssh").write_text("#!/bin/sh\necho 100000\n")
+            (bin_dir / "ssh").chmod(0o755)
+            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "CP_PLAN_OUTPUT_DIR": "out",
+                   "CP_PLAN_HEADROOM_WAIT_SECONDS": "0"}
+            result = subprocess.run(["bash", str(script_path), "shanghai-2"], cwd=directory,
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            record = json.loads((d / "out/shanghai-2-cp-memory-headroom.fmt.json").read_text())
+            self.assertEqual(record["playbook"], "cp-memory-headroom")
 
 
 if __name__ == "__main__":

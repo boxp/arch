@@ -69,3 +69,6 @@ service-account*.json
 # Python bytecode (pytest/unittest runs leave these next to the sources)
 __pycache__/
 *.pyc
+
+# google-github-actions/auth credential config (BOXP-892)
+gha-creds-*.json

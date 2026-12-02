@@ -1,0 +1,66 @@
+---
+# BOXP-906: Crystal701 clock/status updater host deployment (golyat-4 only).
+# Spec: Obsidian Projects/kohako-home/crystal701-clock-spec.md §6
+crystal701_clock_user: boxp
+crystal701_clock_group: boxp
+crystal701_clock_home: /home/boxp/crystal701
+
+# Desired timer state: enabled | stopped. Even when "enabled", the role keeps
+# the timer stopped while the stop marker exists or the material is missing,
+# and never starts crystal701-clock.service itself (spec §6.2).
+crystal701_clock_timer: stopped
+
+# Controller-side path of the private base video (source of truth:
+# codex-workspace /home/boxp/verification-artifacts/BOXP-878/t6-home-idle/).
+# Never committed to the repository. Empty = do not copy (CI apply).
+crystal701_clock_base_video_src: ""
+crystal701_clock_base_video_sha256: f8247d389c492d093bfae643bd59d5efb99b9bf02ea25bd05bebfd8c9f6608a9
+
+# Controller-side file holding the timer state saved before a re-image ("enabled" or
+# "stopped", spec §6.2 P). Only read while the host awaits restore (clean OS or record
+# "pending"). Empty = unknown: a clean host then keeps the timer stopped.
+crystal701_clock_restore_state_src: ""
+
+# OS packages the update run needs via `sudo -n` (eject is absent on a clean Ubuntu).
+# Passwordless sudo for the user comes from worker-image.yml (user_management).
+crystal701_clock_packages: [eject, util-linux, mount, sudo, coreutils]
+crystal701_clock_runtime_commands: [eject, mount, umount, blkid, sudo, sha256sum, dd, sync]
+
+# Generate the "waiting" video from the base video (local only, no device access).
+crystal701_clock_prepare_wait: true
+
+# Application and unit sources in this repository.
+crystal701_clock_app_dir: "{{ role_path }}/../../../apps/kohako-studio/crystal701"
+crystal701_clock_systemd_dir: /etc/systemd/system
+crystal701_clock_units:
+  - crystal701-clock.service
+  - crystal701-clock.timer
+
+crystal701_clock_tools:
+  - name: bb
+    url: https://github.com/babashka/babashka/releases/download/v1.13.230/babashka-1.13.230-linux-amd64-static.tar.gz
+    archive_sha256: ffa98e905c75b6b13eb0b644b778219205180569bfe6004a3e35c3a9798a145d
+    member: bb
+    sha256: 248c8c4d250a3789cd92434c357d14a7f5f6658e19d769d545ce663108d80915
+  - name: resvg
+    url: https://github.com/linebender/resvg/releases/download/v0.47.0/resvg-linux-x86_64.tar.gz
+    archive_sha256: 5c84dcbcd032fe7e8d96e616fd6807a2f9df6561d2e6582b37e91e63c6cb4fe7
+    member: resvg
+    sha256: a53a45eafcaf3c04ceefc0c150c3d10fdf582d143d1ca5e4a7a64e661c55f02e
+  # Unversioned URL: pinned by checksum, fails closed when upstream moves on.
+  - name: ffmpeg
+    url: https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz
+    archive_sha256: abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67
+    member: ffmpeg-7.0.2-amd64-static/ffmpeg
+    sha256: e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99
+
+crystal701_clock_fonts_commit: 38f49ace70adb7c6cfa5953562eba3fd59a01cb7
+crystal701_clock_fonts:
+  - path: ofl/rajdhani/Rajdhani-SemiBold.ttf
+    sha256: 94bbd25a18ca665999feb05a537de9fd2b860dcfb78bbe9ca00270825bf235da
+  - path: ofl/rajdhani/Rajdhani-Bold.ttf
+    sha256: 691470dd3286a14e9677940d0bf75796179841ba5215cbda1a2c8910a3226afd
+  - path: ofl/bizudpgothic/BIZUDPGothic-Regular.ttf
+    sha256: 258d7156c165f2ff774b6efee637c22c3b950de0d8a10e501137061bc8085d01
+  - path: ofl/bizudpgothic/BIZUDPGothic-Bold.ttf
+    sha256: 30eba52fc837e8b62c97d4b82e6706583149fb7294e3712dd71a655eaea80a90
