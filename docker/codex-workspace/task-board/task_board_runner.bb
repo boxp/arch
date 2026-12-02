@@ -6921,7 +6921,36 @@
                        (put! (assoc r :state :expired :reason (case (:category b)
                                                                 "wait-dependency-missing" "dependency missing"
                                                                 "wait-deadline-exceeded" "deadline"
-                                                                (:category b))))))]
+                                                                (:category b))))))
+        ;; Write-ahead: persist the hand-back revision before touching the card
+        ;; and the frontmatter, so an interruption between those writes is
+        ;; resumed by the next sweep (each side is :original or :fired) instead
+        ;; of being read as an Owner change. A record with :late (BOXP-903
+        ;; R4'/R9') goes back the same way although its conditions do not
+        ;; hold; :late is part of the write-ahead, so a resumed hand-back keeps it.
+        fire! (fn [r]
+                (let [rev (or (:fired-rev r) (new-rev))
+                      r (assoc r :state :firing :fired-rev rev :firing-at (or (:firing-at r) (str now)))
+                      late (when-let [at (wait-until r)]
+                             (max 0 (quot (- (.getEpochSecond now) (.getEpochSecond (java.time.Instant/parse at))) 60)))]
+                  (put! r)
+                  (wait-fire-checkpoint! :write-ahead)
+                  (when (= :original card-side)
+                    (binding [*expect-card* ["waiting" (:board-rev r)]] (move-card! ticket "ready" (:resume-assignee r) rev)))
+                  (when (= :original fm-side)
+                    (binding [*expect-card* ["waiting" (:board-rev r)]]
+                      (update-frontmatter! ticket {:status "ready" :assignee (:resume-assignee r) :board_rev rev :wait_state "fired"})))
+                  (wait-fire-checkpoint! :lane)
+                  (if-let [{:keys [category reason]} (:late r)]
+                    (append-note-once! ticket (str "待機記録 " (:id r) " 期限超過:")
+                                       (str "待機記録 " (:id r) " 期限超過: " reason "。本人へは渡さず Ready へ戻し元担当 "
+                                            (:resume-assignee r) " が再開（category=" category
+                                            "。依存を外して進める／延長して waiting／本人判断なら blocked owner-decision を再開 run が決める）"))
+                    (append-note-once! ticket (str "待機記録 " (:id r) " 条件成立:")
+                                       (str "待機記録 " (:id r) " 条件成立: Waiting から Ready へ戻し元担当 " (:resume-assignee r)
+                                            " が再開（通常の開始確認を通る。継続予算は維持）"
+                                            (when late (str "; 時刻条件からの超過=" late "分")))))
+                  (put! (assoc r :state :fired :fired-at (now-str)))))]
     (cond
       ;; An interrupted `wait-cancel` (review P1): the cancellation was written
       ;; ahead on the record, so it is finished with the requested destination
@@ -6953,31 +6982,23 @@
       ;; conditions say now (it was already decided; never fire after it).
       (and pending? blocking) (hand-over! r nil nil)
 
+      ;; BOXP-903 R9' (spec 14, flag on): a vanished dependency file goes back
+      ;; to the resume assignee in Ready instead of the Owner.
+      (and pending? (blocked-owner-only?) (some #(= :missing (wait-dependency-state %)) (wait-dependency-ids r)))
+      (fire! (assoc r :late {:category "wait-dependency-missing" :reason "依存票の票ファイルがありません"}))
+
       (and pending? (some #(= :missing (wait-dependency-state %)) (wait-dependency-ids r)))
       (hand-over! r "wait-dependency-missing" "依存票の票ファイルがありません")
 
       (or (not pending?) (wait-conditions-met? r now))
-      ;; Write-ahead: persist the hand-back revision before touching the card
-      ;; and the frontmatter, so an interruption between those writes is
-      ;; resumed by the next sweep (each side is :original or :fired) instead
-      ;; of being read as an Owner change.
-      (let [rev (or (:fired-rev r) (new-rev))
-            r (assoc r :state :firing :fired-rev rev :firing-at (or (:firing-at r) (str now)))
-            late (when-let [at (wait-until r)]
-                   (max 0 (quot (- (.getEpochSecond now) (.getEpochSecond (java.time.Instant/parse at))) 60)))]
-        (put! r)
-        (wait-fire-checkpoint! :write-ahead)
-        (when (= :original card-side)
-          (binding [*expect-card* ["waiting" (:board-rev r)]] (move-card! ticket "ready" (:resume-assignee r) rev)))
-        (when (= :original fm-side)
-          (binding [*expect-card* ["waiting" (:board-rev r)]]
-            (update-frontmatter! ticket {:status "ready" :assignee (:resume-assignee r) :board_rev rev :wait_state "fired"})))
-        (wait-fire-checkpoint! :lane)
-        (append-note-once! ticket (str "待機記録 " (:id r) " 条件成立:")
-                           (str "待機記録 " (:id r) " 条件成立: Waiting から Ready へ戻し元担当 " (:resume-assignee r)
-                                " が再開（通常の開始確認を通る。継続予算は維持）"
-                                (when late (str "; 時刻条件からの超過=" late "分"))))
-        (put! (assoc r :state :fired :fired-at (now-str))))
+      (fire! r)
+
+      ;; BOXP-903 R4' (spec 14, flag on): the deadline hands the ticket back to
+      ;; the resume assignee in Ready (no Owner event); the resumed run decides
+      ;; to drop the dependency, wait longer, or ask the Owner.
+      (and (:deadline r) (.isAfter now (java.time.Instant/parse (:deadline r))) (blocked-owner-only?))
+      (fire! (assoc r :late {:category "wait-deadline-exceeded"
+                             :reason (str "期限 " (:deadline r) " までに依存票 " (str/join "," (wait-dependency-ids r)) " が Done になりませんでした")}))
 
       (and (:deadline r) (.isAfter now (java.time.Instant/parse (:deadline r))))
       ;; Spec R4: the deadline hands the ticket to the Owner; it never starts a run.
@@ -11642,6 +11663,42 @@
                (and (= "blocked" (:status (card-of "BOXP-1"))) (= 1 (count @events))
                     (= 1 (count (re-seq #"category=wait-deadline-exceeded" (notes-of "BOXP-1"))))
                     (not (fs/exists? (fs/path (root) "runs" "BOXP-1")))))
+        ;; BOXP-903 R4'/R9' (spec 14, flag on): expected values from the spec table and
+        ;; example (c): Ready with the resume assignee, no event, Notes once with the category.
+        (with-redefs [blocked-owner-only? (constantly true)]
+          (doseq [[label prep! category] [["R4' deadline" #(reset! clk (.plusSeconds t0 (* 3 3600))) "wait-deadline-exceeded"]
+                                          ["R9' missing dependency" #(fs/delete (ticket-path "BOXP-2")) "wait-dependency-missing"]]]
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+            (reset! events []) (reset! clk t0)
+            (wait-reserve! "BOXP-1" {:for "BOXP-2" :deadline (hrs 2) :assignee "claude-opus" :by "t"})
+            (prep!)
+            (sweep-waits!) (sweep-waits!)
+            (let [r (rec-of "BOXP-1") c (card-of "BOXP-1") fm (ticket-frontmatter "BOXP-1")]
+              (check (str "BOXP-903 " label ": Ready with the resume assignee at the fired revision")
+                     (and (= "ready" (:status c) (:status fm)) (= "claude-opus" (attr-value (:line c) "assignee") (:assignee fm))
+                          (= :fired (:state r)) (= (:fired-rev r) (card-rev c) (:board_rev fm)) (= category (get-in r [:late :category]))))
+              (check (str "BOXP-903 " label ": no Owner event, one note with the category")
+                     (and (empty? @events)
+                          (= 1 (count (re-seq (re-pattern (str "category=" category)) (notes-of "BOXP-1"))))))
+              (check (str "BOXP-903 " label ": the resumed run consumes it once")
+                     (and (consume-recheck! "BOXP-1" (:fired-rev r) "run-1") (not (consume-recheck! "BOXP-1" (:fired-rev r) "run-2"))))))
+          ;; Interrupted after the write-ahead: the next sweep finishes the same hand-back
+          ;; (still :late, never handed to the Owner), even if the dependency finished meanwhile.
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
+          (reset! events []) (reset! clk t0)
+          (wait-reserve! "BOXP-1" {:for "BOXP-2" :deadline (hrs 2) :assignee "claude-opus" :by "t"})
+          (reset! clk (.plusSeconds t0 (* 3 3600)))
+          (with-redefs [wait-fire-checkpoint! #(when (= :write-ahead %) (throw (ex-info "crash" {})))] (sweep-waits!))
+          (check "BOXP-903 R4' interrupted: the record is firing with :late"
+                 (and (= :firing (:state (rec-of "BOXP-1"))) (some? (:late (rec-of "BOXP-1")))))
+          (move-card! "BOXP-2" "done" "boxp" "d1")
+          (update-frontmatter! "BOXP-2" {:status "done" :board_rev "d1"})
+          (sweep-waits!) (sweep-waits!)
+          (let [r (rec-of "BOXP-1") c (card-of "BOXP-1")]
+            (check "BOXP-903 R4' resumed: Ready/claude-opus once, note says 期限超過, no event"
+                   (and (= :fired (:state r)) (= "ready" (:status c)) (= (:fired-rev r) (card-rev c))
+                        (= 1 (count (re-seq #"期限超過:" (notes-of "BOXP-1")))) (empty? @events)))))
+        (reset! clk t0)
         ;; R4/R9 interrupted (review P1): the hand-over to the Owner is resumed by the
         ;; next sweep wherever it stopped; one Blocked move, one note, one event.
         (doseq [[label crash] [["after the write-ahead" #(when (= :blocked-write-ahead %) (throw (ex-info "crash" {})))]

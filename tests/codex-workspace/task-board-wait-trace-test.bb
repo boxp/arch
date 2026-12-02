@@ -42,11 +42,13 @@
 (def runs (atom 0))
 (def notices (atom 0))
 (def crash-at (atom nil))
+;; BOXP-903: the model's `F` turns CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY on for the rest of the sequence.
+(def owner-only (atom false))
 (def T "BOXP-1")
 (def D "BOXP-2")
 (def agent "claude-opus")
 
-(alter-var-root #'env (constantly (fn [_ default] default)))
+(alter-var-root #'env (constantly (fn [k default] (if (and (= k "CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY") @owner-only) "on" default))))
 (alter-var-root #'root (constantly (fn [] (str tmp "/root"))))
 (alter-var-root #'vault (constantly (fn [] (str tmp "/vault"))))
 (alter-var-root #'now (constantly (fn [] (.plusSeconds base (* 3600 @clock)))))
@@ -70,7 +72,7 @@
   (assert (str/starts-with? (str (root)) tmp))
   (fs/delete-tree (str tmp "/root"))
   (fs/delete-tree (str tmp "/vault"))
-  (reset! clock 0) (reset! runs 0) (reset! notices 0) (reset! crash-at nil)
+  (reset! clock 0) (reset! runs 0) (reset! notices 0) (reset! crash-at nil) (reset! owner-only false)
   (reset! waiting-orphans {})
   (ensure-root!)
   (fs/create-dirs (str tmp "/vault/Tickets"))
@@ -139,7 +141,8 @@
             (update-frontmatter! T {:status "in-progress"})
             (swap! runs inc)))
     "E" (when (= "in-progress" (:status (card-of T))) (owner-move! "blocked"))
-    "C" (refused #(wait-cancel! T "trace" "blocked"))))
+    "C" (refused #(wait-cancel! T "trace" "blocked"))
+    "F" (reset! owner-only true)))
 
 (def lane-letter {"ready" "R" "in-progress" "P" "waiting" "W" "blocked" "B"})
 (def state-letter {:pending "p" :firing "f" :fired "F" :consumed "c" :expired "e" :superseded "s" :cancelled "x"})

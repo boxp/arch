@@ -31,6 +31,8 @@ structure Rec where
   /-- 依存票の条件があるか（あれば期限 `deadline` も必ずある）。 -/
   dep : Bool := false
   deadline : Nat := 0
+  /-- BOXP-903 R4': 期限超過で（条件不成立のまま）担当へ返す発火か。 -/
+  late : Bool := false
   deriving DecidableEq, Hashable, Repr
 
 structure St where
@@ -53,6 +55,8 @@ structure St where
   autoReady : Nat := 0
   /-- 今の記録が出した通知の数（P5）。 -/
   recNotices : Nat := 0
+  /-- BOXP-903: flag `CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY`（一度 on にしたら戻さない）。 -/
+  ownerOnly : Bool := false
   deriving DecidableEq, Hashable, Repr
 
 /-- 登録の種類: 時刻だけ・依存票だけ・両方。 -/
@@ -80,6 +84,8 @@ inductive Ev
   | runEnd
   /-- wait-cancel（既定の行き先 Blocked・担当 boxp）。動かすのは記録が指しているカードだけ。 -/
   | cancel
+  /-- BOXP-903: flag を on にする（R4': 期限超過は本人ではなく担当へ Ready で返す）。 -/
+  | flagOn
   deriving Repr
 
 def valid (r : Rec) : Bool := r.st == .pending || r.st == .firing
@@ -117,6 +123,7 @@ def sweepRec (s : St) (stage : Nat) : St :=
       if s.lane = .waiting ∧ s.agent ∧ s.rev = r.rev then
         if met s r then fire s r stage
         else if overdue s r then
+          if s.ownerOnly then fire s { r with late := true } stage else
           let (s1, nr) := freshRev s
           setRec { s1 with lane := .blocked, rev := nr, agent := false,
                            notices := s1.notices + 1, recNotices := s1.recNotices + 1 }
@@ -159,6 +166,7 @@ def newRec (s : St) (k : Kind) (rev : Nat) : Rec :=
 def step (s : St) : Ev → St
   | .tick => { s with clock := s.clock + 1 }
   | .depDone => { s with depDone := true }
+  | .flagOn => { s with ownerOnly := true }
   | .reserve k =>
     if s.lane = .blocked ∨ s.lane = .ready then
       let (s1, nr) := freshRev s
@@ -222,7 +230,8 @@ def Good (s : St) : Prop :=
       ∧ s.recNotices ≤ 1
       ∧ (s.recNotices = 1 → r.st = .expired)
       ∧ (s.autoReady = 1 → s.recNotices = 0)
-      ∧ (r.st = .firing → met s r = true))
+      ∧ (r.st = .firing → met s r = true ∨ r.late = true)
+      ∧ (r.late = true → overdue s r = true ∧ s.ownerOnly = true))
   ∧ (s.wr = none → s.autoReady = 0 ∧ s.recNotices = 0)
 
 inductive Reachable : St → Prop
@@ -238,7 +247,7 @@ macro "unfold_model" : tactic =>
 macro "good_one" : tactic =>
   `(tactic| (
     intro s h
-    obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices⟩ := s
+    obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
     obtain ⟨h1, h2, h3⟩ := h
     simp only at h1 h2 h3
     cases wr with
@@ -246,7 +255,7 @@ macro "good_one" : tactic =>
       have := h3 rfl
       unfold_model <;> simp only [Good, apply_ite St.rev, apply_ite St.nextRev, apply_ite St.wr, apply_ite St.autoReady, apply_ite St.recNotices] <;> grind (splits := 60) [valid, met, overdue]
     | some r =>
-      obtain ⟨st, rrev, fr, due, dep, dl⟩ := r
+      obtain ⟨st, rrev, fr, due, dep, dl, late⟩ := r
       have h2' := h2 _ rfl
       clear h2 h3
       cases st <;> cases fr <;> unfold_model <;> simp only [Good, apply_ite St.rev, apply_ite St.nextRev, apply_ite St.wr, apply_ite St.autoReady, apply_ite St.recNotices] <;> grind (splits := 60) [valid, met, overdue]))
@@ -263,6 +272,7 @@ theorem good_owner (l : Lane) : ∀ s, Good s → Good (step s (.owner l)) := by
 theorem good_start : ∀ s, Good s → Good (step s .start) := by good_one
 theorem good_runEnd : ∀ s, Good s → Good (step s .runEnd) := by good_one
 theorem good_cancel : ∀ s, Good s → Good (step s .cancel) := by good_one
+theorem good_flagOn : ∀ s, Good s → Good (step s .flagOn) := by good_one
 
 theorem good_step (s : St) (e : Ev) (h : Good s) : Good (step s e) := by
   cases e with
@@ -276,6 +286,7 @@ theorem good_step (s : St) (e : Ev) (h : Good s) : Good (step s e) := by
   | start => exact good_start s h
   | runEnd => exact good_runEnd s h
   | cancel => exact good_cancel s h
+  | flagOn => exact good_flagOn s h
 
 theorem good_reachable (s : St) (h : Reachable s) : Good s := by
   induction h with
@@ -290,31 +301,61 @@ theorem one_resume_per_record (s : St) (h : Reachable s) : s.autoReady ≤ 1 := 
   | none => have := h3 hr; omega
   | some r => exact (h2 r hr).2.2.2.2.1
 
-/-- P2: sweep が Waiting のカードを Ready へ移すのは、条件が全部成立しているときだけ。 -/
-theorem resume_only_when_met (s : St) (hs : Reachable s) (e : Ev) (he : e = .sweep ∨ e = .crashB)
+/-- P2: sweep が Waiting のカードを Ready へ移すのは、条件が全部成立しているときだけ（flag off）。
+flag on（BOXP-903 R4'）では、それに加えて依存票の期限を過ぎたとき（担当へ返す）だけ。 -/
+theorem resume_only_when_met_or_late (s : St) (hs : Reachable s) (e : Ev) (he : e = .sweep ∨ e = .crashB)
     (hw : s.lane = .waiting) (hr : (step s e).lane = .ready) :
-    ∃ r, s.wr = some r ∧ met s r = true := by
+    ∃ r, s.wr = some r ∧ (met s r = true ∨ (s.ownerOnly = true ∧ overdue s r = true)) := by
   have g := good_reachable s hs
-  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices⟩ := s
+  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
   obtain ⟨-, h2, -⟩ := g
   simp only at hw; subst hw
   cases wr with
   | none => rcases he with rfl | rfl <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
   | some r =>
-    obtain ⟨st, rrev, fr, due, dep, dl⟩ := r
+    obtain ⟨st, rrev, fr, due, dep, dl, late⟩ := r
     have h2' := h2 _ rfl
     clear h2
     cases st <;> rcases he with rfl | rfl <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
+
+theorem resume_only_when_met (s : St) (hs : Reachable s) (e : Ev) (he : e = .sweep ∨ e = .crashB)
+    (hoff : s.ownerOnly = false)
+    (hw : s.lane = .waiting) (hr : (step s e).lane = .ready) :
+    ∃ r, s.wr = some r ∧ met s r = true := by
+  obtain ⟨r, h1, h2⟩ := resume_only_when_met_or_late s hs e he hw hr
+  exact ⟨r, h1, by rcases h2 with h | ⟨h, -⟩ <;> simp_all⟩
+
+/-- BOXP-903 R4': flag on では、待機記録の判定（sweep の記録の部分）はカードを Blocked へ出さず、
+本人へも通知しない（期限超過は担当へ Ready で返す）。 -/
+theorem owner_only_record_never_blocks (s : St) (ho : s.ownerOnly = true) (hw : s.lane = .waiting) (k : Nat) :
+    (sweepRec s k).lane ≠ .blocked ∧ (sweepRec s k).notices = s.notices := by
+  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
+  simp only at ho hw; subst ho hw
+  cases wr with
+  | none => simp [sweepRec]
+  | some r =>
+    obtain ⟨st, rrev, fr, due, dep, dl, late⟩ := r
+    cases st <;> cases fr <;> simp only [sweepRec, fire, freshRev, setRec] <;> grind (splits := 60) [valid, met, overdue]
+
+/-- BOXP-903 R4': flag on で、期限を過ぎ条件が成立していない記録は、落ちない sweep で担当のまま Ready へ戻る。 -/
+theorem owner_only_overdue_returns_to_agent (s : St) (r : Rec) (ho : s.ownerOnly = true)
+    (hr : s.wr = some r) (hp : r.st = .pending) (hw : s.lane = .waiting) (ha : s.agent = true)
+    (hv : s.rev = r.rev) (hm : met s r = false) (hd : overdue s r = true) :
+    (step s .sweep).lane = .ready ∧ (step s .sweep).agent = true ∧ (step s .sweep).notices = s.notices := by
+  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
+  obtain ⟨st, rrev, fr, due, dep, dl, late⟩ := r
+  simp only at ho hr hp hw ha hv hm hd; subst ho hw ha hp; cases hr
+  cases fr <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
 
 /-- P2: sweep・落ちる sweep・時刻の進行・依存票の完了は run を始めない（期限超過で Blocked へ出しても run は起きない）。 -/
 theorem sweep_starts_no_run (s : St) (e : Ev)
     (he : e = .sweep ∨ e = .crashA ∨ e = .crashB ∨ e = .tick ∨ e = .depDone) :
     (step s e).runs = s.runs := by
-  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices⟩ := s
+  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
   cases wr with
   | none => rcases he with rfl | rfl | rfl | rfl | rfl <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
   | some r =>
-    obtain ⟨st, rrev, fr, due, dep, dl⟩ := r
+    obtain ⟨st, rrev, fr, due, dep, dl, late⟩ := r
     cases st <;> rcases he with rfl | rfl | rfl | rfl | rfl <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
 
 /-- P2: Waiting の票では run は始まらない（R2）。 -/
@@ -325,24 +366,24 @@ theorem waiting_never_starts (s : St) (h : s.lane = .waiting) : step s .start = 
 theorem sweep_finishes_firing (s : St) (h : Reachable s) (r : Rec)
     (hr : (step s .sweep).wr = some r) : r.st ≠ .firing := by
   have g := good_reachable s h
-  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices⟩ := s
+  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
   obtain ⟨-, h2, -⟩ := g
   simp only at h2
   cases wr with
   | none => unfold_model; grind (splits := 60) [valid, met, overdue, armed]
   | some r0 =>
-    obtain ⟨st, rrev, fr, due, dep, dl⟩ := r0
+    obtain ⟨st, rrev, fr, due, dep, dl, late⟩ := r0
     cases st <;> cases fr <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
 
 /-- P3: sweep の後、カードが Waiting なら、有効な記録がそのカードを指しているか、
 記録のない Waiting として見張られている（次の時刻以後の sweep で Blocked へ出る）。 -/
 theorem sweep_waiting_is_armed_or_watched (s : St) (hw : (step s .sweep).lane = .waiting) :
     armed (step s .sweep) = true ∨ (step s .sweep).orphanSeen.isSome := by
-  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices⟩ := s
+  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
   cases wr with
   | none => unfold_model; grind (splits := 60) [valid, met, overdue, armed]
   | some r =>
-    obtain ⟨st, rrev, fr, due, dep, dl⟩ := r
+    obtain ⟨st, rrev, fr, due, dep, dl, late⟩ := r
     cases st <;> cases fr <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
 
 /-- P3: 記録のない Waiting は、見張りを始めた後、時刻が進んだ次の sweep で Waiting を出る。 -/
@@ -358,25 +399,25 @@ theorem orphan_leaves_waiting (s : St) (hw : s.lane = .waiting) (ha : armed s = 
 theorem owner_move_disarms (s : St) (h : Reachable s) (l : Lane) (hl : l ≠ .prog) :
     armed (step s (.owner l)) = false := by
   have g := good_reachable s h
-  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices⟩ := s
+  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
   obtain ⟨-, h2, -⟩ := g
   simp only at h2
   cases wr with
   | none => cases l <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
   | some r =>
     have h2' := h2 _ rfl
-    obtain ⟨st, rrev, fr, due, dep, dl⟩ := r
+    obtain ⟨st, rrev, fr, due, dep, dl, late⟩ := r
     cases l <;> cases fr <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
 
 /-- P4: 記録がカードを指していなければ、sweep はその記録でカードを Ready へ動かさない
 （記録を superseded にするだけ。R8 による Blocked への移動は別の規則）。 -/
 theorem disarmed_record_does_not_resume (s : St) (ha : armed s = false) (hl : s.lane ≠ .ready) :
     (step s .sweep).lane ≠ .ready ∧ (step s .sweep).autoReady = s.autoReady := by
-  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices⟩ := s
+  obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
   cases wr with
   | none => unfold_model; grind (splits := 60) [valid, met, overdue, armed]
   | some r =>
-    obtain ⟨st, rrev, fr, due, dep, dl⟩ := r
+    obtain ⟨st, rrev, fr, due, dep, dl, late⟩ := r
     cases st <;> cases fr <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
 
 /-- P5: 1 つの記録による本人への通知は高々 1 回。 -/
@@ -405,7 +446,7 @@ def ev2s : Ev → String
   | .reserve .time => "Rt" | .reserve .dep => "Rd" | .reserve .both => "Rb"
   | .tick => "t" | .depDone => "D" | .sweep => "s" | .crashA => "xa" | .crashB => "xb"
   | .owner .ready => "or" | .owner .blocked => "ob" | .owner .waiting => "ow" | .owner .prog => "op"
-  | .start => "S" | .runEnd => "E" | .cancel => "C"
+  | .start => "S" | .runEnd => "E" | .cancel => "C" | .flagOn => "F"
 
 def lane2s : Lane → String
   | .ready => "R" | .prog => "P" | .waiting => "W" | .blocked => "B"
@@ -434,26 +475,31 @@ structure Key where
   lane : Lane
   agent : Bool
   wrk : Option (RS × Bool × Bool × Option Nat × Bool × Nat)
+  late : Option Bool
   depDone : Bool
   orphan : Option Nat
   runs : Nat
   notices : Nat
   autoReady : Nat
   recNotices : Nat
+  ownerOnly : Bool
   deriving DecidableEq, Hashable
 
 def key (s : St) : Key :=
   { clock := s.clock, lane := s.lane, agent := s.agent, depDone := s.depDone,
     orphan := s.orphanSeen.map (s.clock - ·), runs := s.runs, notices := s.notices,
-    autoReady := s.autoReady, recNotices := s.recNotices,
+    autoReady := s.autoReady, recNotices := s.recNotices, ownerOnly := s.ownerOnly,
     wrk := s.wr.map fun r => (r.st, s.rev = r.rev, some s.rev = r.firedRev,
-                               r.due.map (· - s.clock), r.dep, r.deadline - s.clock) }
+                               r.due.map (· - s.clock), r.dep, r.deadline - s.clock),
+    late := s.wr.map (·.late) }
 
 /-- 初期状態から `depth - 1` 手以内で届く全ての状態（`key` で同一視）について、
 そこからの全操作を 1 回ずつ通る手順の集合。 -/
 def cover (depth : Nat) : IO Unit := do
-  let mut seen : Std.HashSet Key := Std.HashSet.emptyWithCapacity.insert (key {})
-  let mut frontier : List (St × List Ev) := [({}, [])]
+  -- 初期状態は flag off と、最初の手で flag を on にしたもの（BOXP-903）の 2 つ。
+  let on := step {} .flagOn
+  let mut seen : Std.HashSet Key := (Std.HashSet.emptyWithCapacity.insert (key {})).insert (key on)
+  let mut frontier : List (St × List Ev) := [({}, []), (on, [.flagOn])]
   for _ in [0:depth] do
     let mut next : List (St × List Ev) := []
     for (s, p) in frontier do

@@ -10,7 +10,7 @@ Task Board runner の **Waiting レーン（機械で判定できる条件を待
 | ファイル | 役割 | 要るもの |
 |---|---|---|
 | `WaitModel.lean` | モデル（規則）、定理、手順の生成器 | Lean（版は `../lock-model/lean-toolchain`）。外部ライブラリなし |
-| `wait-traces.txt.gz` | 生成済みの手順（深さ 7、27,444 本・173,568 手）。展開後の 1 行 = `操作列\|各操作後の期待` | なし（生成物。手で編集しない） |
+| `wait-traces.txt.gz` | 生成済みの手順（深さ 7、54,940 本・375,000 手。flag off から始まる 27,444 本と、最初の手 `F` で flag を on にした 27,496 本）。展開後の 1 行 = `操作列\|各操作後の期待` | なし（生成物。手で編集しない） |
 | `../task-board-wait-trace-test.bb` | 手順を runner の実関数に再生して比べる | bb だけ |
 
 ## モデルが言っていること
@@ -18,7 +18,7 @@ Task Board runner の **Waiting レーン（機械で判定できる条件を待
 票 T（BOXP-1）1 件と依存先の票 D（BOXP-2）1 件。時間の単位 1 は再生で 1 時間。時刻条件は登録の 1 時間後、依存票の期限は 3 時間後。
 カードと frontmatter は 1 つにまとめて扱い（分かれる途中状態は runner の単体テストで見る）、rev は払い出しの通し番号。
 
-操作は 14 種: 本人入口 `wait-reserve`（時刻だけ・依存票だけ・両方）、時刻の進行、D の Done、sweep、
+操作は 15 種: flag `CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY` を on にする `F`（BOXP-903、一度 on にしたら戻さない）、本人入口 `wait-reserve`（時刻だけ・依存票だけ・両方）、時刻の進行、D の Done、sweep、
 発火の途中で落ちる sweep 2 種（write-ahead の直後／カードと frontmatter を Ready にした直後）、本人・helper のカード移動（Ready・Blocked・Waiting）、
 run の開始（Ready のエージェント担当だけ）、run の Blocked での終了、`wait-cancel`。
 
@@ -27,7 +27,8 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
 | 仕様 | 規則 | 定理 |
 |---|---|---|
 | R3 / P1 | 1 つの記録による自動の Ready 移動は、途中で落ちて続きから再開しても高々 1 回 | `one_resume_per_record`（不変条件 `Good`） |
-| R3 / P2 | sweep が Waiting を Ready へ移すのは条件が全部成立しているときだけ | `resume_only_when_met` |
+| R3 / P2 | sweep が Waiting を Ready へ移すのは条件が全部成立しているときだけ（flag off）。flag on では加えて依存票の期限超過のときだけ | `resume_only_when_met` `resume_only_when_met_or_late` |
+| R4' (BOXP-903) | flag on では記録の判定がカードを Blocked へ出さず本人通知もしない。期限超過・条件不成立の記録は担当のまま Ready へ戻る | `owner_only_record_never_blocks` `owner_only_overdue_returns_to_agent` |
 | R4 / P2 | sweep・落ちる sweep・時刻・依存票の完了は run を始めない（期限超過で Blocked へ出しても run は起きない） | `sweep_starts_no_run` |
 | R2 | Waiting の票では run は始まらない | `waiting_never_starts` |
 | P3 | 落ちずに終わった sweep の後に発火の途中の記録は残らない | `sweep_finishes_firing` |
@@ -53,13 +54,14 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
 | `or` `ob` `ow` | 本人・helper の移動 | `move-card!` と `update-frontmatter!`（新しい rev） |
 | `S` | run の開始 | Ready か Waiting のカードで `candidate-action` が `:implement` のときだけ、`consume-recheck!` → In Progress（rev は変えない） |
 | `E` | run の Blocked での終了 | `move-card!` と `update-frontmatter!`（boxp、新しい rev） |
+| `F` | flag on（BOXP-903 R4'/R9'） | 以後の `env` が `CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY=on` を返す |
 | `C` | 取消（記録が指しているカードだけ動かす: 登録時の rev の Waiting、または発火途中で fired-rev の Ready。本人が別の rev で置いたカードは動かさない） | `wait-cancel!`（既定の Blocked へ） |
 
 観測は 1 操作ごとに `レーン 担当(a/b) 記録の状態 rev(r=登録時/f=発火時/-) 開始数 通知数`。
 
 ## モデルが扱わないもの
 
-- 実時間の長さ（範囲の検査 5 分〜14 日・期限 1 時間〜14 日・記録なしの settle 10 分は単体テスト）、依存票が複数のとき、依存票の票ファイルが消えたとき（R9）、連続上限（R10）。
+- 実時間の長さ（範囲の検査 5 分〜14 日・期限 1 時間〜14 日・記録なしの settle 10 分は単体テスト）、依存票が複数のとき、依存票の票ファイルが消えたとき（R9。flag on の R9' も含め単体テスト「BOXP-903 R9'」）、連続上限（R10）。flag on での期限超過の担当返しが途中で落ちる場合は、通常の発火と同じ write-ahead で、単体テスト「BOXP-903 R4' interrupted/resumed」で見る（モデルの `xa`/`xb` も flag on の手順で通る）。
 - 期限超過・依存票消失で Blocked へ渡す途中で落ちる場合（モデルでは 1 手。実装は `blocking` の write-ahead で再開し、単体テスト「R4 interrupted/resumed」で 3 か所の中断を見る）。
 - `wait-reserve` の途中で落ちる場合と、記録のない Waiting（R8）を Blocked へ移す途中で落ちる場合、通知の記録の失敗（単体テスト「P1 reserve/orphan/event」）。
 - `wait-cancel` の途中で落ちる場合（モデルの取消は 1 手。実装は `cancel` の write-ahead で再開し、単体テスト「wait-cancel interrupted/resumed」で 3 か所の中断を見る。発火の途中（`firing`）の記録への取消が落ちた場合も、sweep は発火を再開せず取消を終える: 単体テスト「wait-cancel of a firing record resumed」）。
