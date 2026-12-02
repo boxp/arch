@@ -121,6 +121,10 @@
     (let [co (clone "BOXP-10")] (fs/create-link (fs/path (:state f) "workspaces" "BOXP-10" old "hard") (fs/path co "a.txt")))
     (let [co (clone "BOXP-11")]
       (sh "/" "git" "clone" "-q" "--shared" (str co) (str (fs/path (:state f) "workspaces" "BOXP-11" new-1 "borrower"))))
+    ;; A clone whose configuration would run a program is never inspected.
+    (let [co (clone "BOXP-16") ran (fs/path (:tmp f) "ran")]
+      (script! (fs/path (:tmp f) "monitor") (str "#!/bin/sh\ntouch " ran "\n"))
+      (sh co "git" "config" "core.fsmonitor" (str (fs/path (:tmp f) "monitor"))))
     ;; Tracked files: local edit, chmod and converted line endings stay.
     (let [co (clone "BOXP-12")] (spit (str (fs/path co "b.txt")) "edited\n") (fs/set-posix-file-permissions (fs/path co "a.txt") "rwxr-xr-x"))
     ;; Done tickets: inside and past retention; a held one.
@@ -131,23 +135,28 @@
           report (trial! f)
           got (found report)]
       (is (= before (snapshot f)) "nothing outside the report changed")
-      (when (System/getenv "SHOW") (prn (:protected report)))
       (is (= :done (:status report)))
       (is (zero? (:errors report)))
+      (is (not (fs/exists? (fs/path (:tmp f) "ran"))) "core.fsmonitor never ran")
       (is (= #{[:k2-clone "BOXP-1" "repo"] [:k2-clone "BOXP-14" "repo"]} (set (filter #(= :k2-clone (first %)) (keys got)))))
       (testing "tracked files of clones that stay"
         ;; a.txt b.txt .gitignore .gitattributes run.sh; crlf.txt is converted.
-        (doseq [[id n] {"BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3}]
+        (doseq [[id n] {"BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3 "BOXP-16" 5}]
           (is (= n (get got [:k1-tracked id "repo"])) id)))
       (doseq [id ["BOXP-3" "BOXP-4" "BOXP-13" "BOXP-15"]]
         (is (not-any? #(= id (second %)) (keys got)) (str id " is kept whole")))
       (doseq [reason ["run:kept-by-record" "run:latest-run" "run:done-within-retention" "run:locked" "outside-checkout" "hardlink"
-                      "git:unreachable-objects" "git:ref-not-on-github" "git:ignored-unproven" "git:symlink-dependency" "git:git-dir-unknown-entry"]]
+                      "git:unreachable-objects" "git:ref-not-on-github" "git:ignored-unproven" "git:symlink-dependency" "git:git-dir-unknown-entry" "git:git-config-runs-programs"]]
         (is (pos? (get-in report [:protected reason :files] 0)) reason))
       (testing "unreadable records keep every run"
         (fs/delete (fs/path (:state f) "partial-reclaim-keep.txt"))
         (Thread/sleep 1100)
         (is (= [] (:candidates (trial! f)))))
+      (testing "a directory that vanished during the link scan is not an error, anything else is"
+        (spit (str (fs/path (:state f) "partial-reclaim-keep.txt")) "")
+        (Thread/sleep 1100)
+        (script! (fs/path (:bin f) "find") "#!/bin/sh\n/usr/bin/find \"$@\" || exit $?\ncase \"$*\" in *alternates*) echo \"find: 'x': No such file or directory\" >&2; exit 1 ;; esac\n")
+        (is (= :done (:status (trial! f)))))
       (testing "an unfinished pass says so"
         (spit (str (fs/path (:state f) "partial-reclaim-keep.txt")) "")
         (Thread/sleep 1100)

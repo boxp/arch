@@ -10667,6 +10667,9 @@
 
 (defn partial-nul [out] (remove str/blank? (str/split (str out) #"\u0000")))
 
+;; Seconds the pass may still run; a git call never outlives the pass.
+(def ^:dynamic *partial-left* (constantly 600))
+
 (defn partial-git
   "Read-only git: no lock files, no fsmonitor, no hooks, no lazy fetch."
   ([co args] (partial-git co args nil))
@@ -10676,7 +10679,7 @@
                            (cond-> {:out :string :err :string
                                     :extra-env {"GIT_OPTIONAL_LOCKS" "0" "GIT_NO_LAZY_FETCH" "1" "GIT_TERMINAL_PROMPT" "0"}}
                              in (assoc :in in)))
-           result (deref proc 600000 ::timeout)]
+           result (deref proc (* 1000 (max 1 (min 600 (*partial-left*)))) ::timeout)]
        (if (= ::timeout result)
          (do (p/destroy-tree proc) {:exit -1 :out ""})
          {:exit (:exit result) :out (or (:out result) "")}))
@@ -10716,7 +10719,12 @@
   (let [roots (distinct (keep #(try (str (fs/real-path %)) (catch Exception _ nil)) [(root) (workspaces-dir)]))
         scan (command-result (vec (concat ["nice" "-n" "19" "find" "-P"] roots ["(" "-type" "l" "-o" "-type" "f" "-path" "*/objects/info/alternates" ")" "-print0"])) {:timeout-seconds 900})
         real #(try (str (fs/real-path %)) (catch Exception _ nil))]
-    (when (and (seq roots) (zero? (:exit scan)))
+    ;; Live runs create and remove directories during the scan; one that is gone
+    ;; holds no link any more. Any other error fails the scan.
+    (when (and (seq roots)
+               (or (zero? (:exit scan))
+                   (and (= 1 (:exit scan)) (not (str/blank? (:err scan)))
+                        (every? #(str/ends-with? % "No such file or directory") (str/split-lines (:err scan))))))
       (vec (distinct
             (mapcat (fn [path]
                       (if (fs/sym-link? path)
@@ -10801,6 +10809,8 @@
       ;; Links inside the clone go with it; only links from outside depend on it.
       (some (fn [[link target]] (and (not (inside link)) (or (= target (str real)) (inside target)))) link-pairs) "symlink-dependency"
       (partial-linked-in? targets run-real (fs/parent real)) "symlink-dependency"
+      ;; inspect-checkout runs git with the clone's own configuration.
+      (not= 1 (:exit (command-result ["git" "-C" (str co) "config" "--get-regexp" "^core\\.(fsmonitor|hookspath)$"]))) "git-config-runs-programs"
       :else
       (let [inspected (inspect-checkout run-real co gh-cache)]
         (or (some-> (:hold inspected) (str/split #" ") first)
@@ -10957,8 +10967,11 @@
                   report)
                 (recur more
                        (try
-                         (let [{:keys [candidates protected]} (partial-run-estimate env ticket run-id)]
-                           (-> acc (update :runs inc) (update :candidates into candidates) (update :protected partial-merge protected)))
+                         (let [{:keys [candidates protected]} (binding [*partial-left* #(- budget (seconds))]
+                                                                (partial-run-estimate env ticket run-id))]
+                           (if (>= (seconds) budget)
+                             acc ; cut short: what it found is not a judgement
+                             (-> acc (update :runs inc) (update :candidates into candidates) (update :protected partial-merge protected))))
                          (catch Exception _ (-> acc (update :runs inc) (update :errors inc))))))))))
       (catch Exception e
         (write! (assoc base :status :error :reason (one-line (.getMessage e))))))))
