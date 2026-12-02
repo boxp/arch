@@ -7090,17 +7090,33 @@
       ;; Notes and the event first, each idempotent for the same card revision;
       ;; an interruption before the card leaves it in Waiting for the next sweep.
       (let [transition (str "wait:orphan-" (or (card-rev card) "norev"))
-            rev (new-rev)]
-        (binding [*expect-card* [(:status fm) (:board_rev fm)]]
-          (update-frontmatter! ticket {:status "blocked" :assignee "boxp" :board_rev rev}))
-        (wait-fire-checkpoint! :orphan-fm)
-        (append-note-once! ticket (wait-blocked-marker ticket transition)
-                           (wait-blocked-note ticket transition "waiting-without-record"
-                                              "Waiting のカードに有効な待機記録がありません" nil))
-        (record-wait-event! ticket (str ticket "-" (str/replace transition ":" "-") "-blocked"))
-        (wait-fire-checkpoint! :orphan-event)
-        (binding [*expect-card* ["waiting" (card-rev card)]] (move-card! ticket "blocked" "boxp" rev))
-        (swap! waiting-orphans dissoc ticket)))))
+            rev (new-rev)
+            agent (attr-value (:line card) "assignee")]
+        (if (and (blocked-owner-only?) (not= "boxp" agent) (supported-assignee? agent))
+          ;; BOXP-903 R8' (spec 14, flag on): an agent's Waiting card without a
+          ;; record goes back to Ready with the same assignee; nothing for the
+          ;; Owner (no event). Same write order: the card last.
+          (do
+            (binding [*expect-card* [(:status fm) (:board_rev fm)]]
+              (update-frontmatter! ticket {:status "ready" :assignee agent :board_rev rev}))
+            (wait-fire-checkpoint! :orphan-fm)
+            (append-note-once! ticket (str "Waiting without record returned: ticket=" ticket "; transition-id=" ticket "/" transition ";")
+                               (str "Waiting without record returned: ticket=" ticket "; transition-id=" ticket "/" transition
+                                    "; action=wait-sweep; at=" (now-str) "; category=waiting-without-record"
+                                    "; reason=Waiting のカードに有効な待機記録がないため担当 " agent " の Ready へ戻した（R8'、本人対応なし）"))
+            (binding [*expect-card* ["waiting" (card-rev card)]] (move-card! ticket "ready" agent rev))
+            (swap! waiting-orphans dissoc ticket))
+        (do
+          (binding [*expect-card* [(:status fm) (:board_rev fm)]]
+            (update-frontmatter! ticket {:status "blocked" :assignee "boxp" :board_rev rev}))
+          (wait-fire-checkpoint! :orphan-fm)
+          (append-note-once! ticket (wait-blocked-marker ticket transition)
+                             (wait-blocked-note ticket transition "waiting-without-record"
+                                                "Waiting のカードに有効な待機記録がありません" nil))
+          (record-wait-event! ticket (str ticket "-" (str/replace transition ":" "-") "-blocked"))
+          (wait-fire-checkpoint! :orphan-event)
+          (binding [*expect-card* ["waiting" (card-rev card)]] (move-card! ticket "blocked" "boxp" rev))
+          (swap! waiting-orphans dissoc ticket)))))))
 
 (defn wait-metrics-text
   "Spec 7 「Waiting の観測」: low-cardinality series from the wait records only
@@ -11813,6 +11829,37 @@
             (check "BOXP-903 R4' resumed: Ready/claude-opus once, note says 期限超過, no event"
                    (and (= :fired (:state r)) (= "ready" (:status c)) (= (:fired-rev r) (card-rev c))
                         (= 1 (count (re-seq #"期限超過:" (notes-of "BOXP-1")))) (empty? @events)))))
+        ;; BOXP-903 R8' (spec 14 表「R8 記録なし Waiting」, flag on): expected values from the
+        ;; spec: an agent-assigned Waiting card without a record goes to Ready with that
+        ;; assignee after the settle time (no Owner event, one note); a boxp card stays R8.
+        (with-redefs [blocked-owner-only? (constantly true)]
+          (doseq [[label assignee crash] [["agent" "claude-opus" nil] ["agent interrupted at the card" "codex" :card]
+                                          ["agent interrupted at the note" "claude-fable" :note]]]
+            (setup! true [["BOXP-3" "waiting" assignee "c0"]])
+            (let [fail (atom 1) orig-move move-card! orig-note append-note-once!
+                  once (fn [kind f] (fn [& a] (if (and (= crash kind) (pos? @fail)) (do (swap! fail dec) (throw (ex-info "crash" {}))) (apply f a))))]
+              (sweep-waits!)
+              (check (str "BOXP-903 R8' " label ": still Waiting within the settle time")
+                     (= "waiting" (:status (card-of "BOXP-3"))))
+              (reset! clk (.plusSeconds t0 (inc (wait-orphan-settle-seconds))))
+              (with-redefs [move-card! (once :card orig-move) append-note-once! (once :note orig-note)]
+                (try (sweep-waits!) (catch Exception _ nil)))
+              (sweep-waits!) (sweep-waits!)
+              (let [c (card-of "BOXP-3") fm (ticket-frontmatter "BOXP-3")]
+                (check (str "BOXP-903 R8' " label ": Ready with the same assignee at one revision")
+                       (and (= "ready" (:status c) (:status fm)) (= assignee (attr-value (:line c) "assignee") (:assignee fm))
+                            (= (card-rev c) (:board_rev fm)) (not= "c0" (card-rev c))))
+                (check (str "BOXP-903 R8' " label ": no Owner event, one note with the category")
+                       (and (empty? @events)
+                            (= 1 (count (re-seq #"category=waiting-without-record" (notes-of "BOXP-3")))))))))
+          (setup! true [["BOXP-3" "waiting" "boxp" "c0"]])
+          (sweep-waits!) (reset! clk (.plusSeconds t0 (inc (wait-orphan-settle-seconds)))) (sweep-waits!)
+          (check "BOXP-903 R8' boxp card: Blocked/boxp with one event as before"
+                 (and (= "blocked" (:status (card-of "BOXP-3"))) (= 1 (count @events)))))
+        (setup! true [["BOXP-3" "waiting" "claude-opus" "c0"]])
+        (sweep-waits!) (reset! clk (.plusSeconds t0 (inc (wait-orphan-settle-seconds)))) (sweep-waits!)
+        (check "BOXP-903 R8' flag off: an agent card still goes to Blocked/boxp"
+               (and (= "blocked" (:status (card-of "BOXP-3"))) (= "boxp" (attr-value (:line (card-of "BOXP-3")) "assignee"))))
         ;; BOXP-903 R6' (spec 14 改訂案 R6' examples, settle = R8's 10 minutes): the sync
         ;; puts only the board line back on its line from before the reservation (the
         ;; 2026-12-02 01:17 case: frontmatter still Waiting). Expected values from the spec.

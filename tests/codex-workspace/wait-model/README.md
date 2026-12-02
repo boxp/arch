@@ -10,7 +10,7 @@ Task Board runner の **Waiting レーン（機械で判定できる条件を待
 | ファイル | 役割 | 要るもの |
 |---|---|---|
 | `WaitModel.lean` | モデル（規則）、定理、手順の生成器 | Lean（版は `../lock-model/lean-toolchain`）。外部ライブラリなし |
-| `wait-traces.txt.gz` | 生成済みの手順（深さ 7、113,147 本・786,794 手。flag off から始まる 52,261 本と、最初の手 `F` で flag を on にした 60,886 本）。展開後の 1 行 = `操作列\|各操作後の期待` | なし（生成物。手で編集しない） |
+| `wait-traces.txt.gz` | 生成済みの手順（深さ 7、112,877 本・784,661 手。flag off から始まる 52,261 本と、最初の手 `F` で flag を on にした 60,616 本）。展開後の 1 行 = `操作列\|各操作後の期待` | なし（生成物。手で編集しない） |
 | `../task-board-wait-trace-test.bb` | 手順を runner の実関数に再生して比べる | bb だけ |
 
 ## モデルが言っていること
@@ -35,7 +35,8 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
 | R2 | Waiting の票では run は始まらない | `waiting_never_starts` |
 | P3 | 落ちずに終わった sweep の後に発火の途中の記録は残らない | `sweep_finishes_firing` |
 | P3 / R8 | sweep の後の Waiting は、記録が指しているか、記録なしとして見張られている | `sweep_waiting_is_armed_or_watched` |
-| R8 | 見張り開始の後、時刻が進んだ次の sweep で記録なしの Waiting は Blocked へ出る | `orphan_leaves_waiting` |
+| R8 | 見張り開始の後、時刻が進んだ次の sweep で記録なしの Waiting は Blocked へ出る（flag off、または担当が boxp） | `orphan_leaves_waiting` |
+| R8' (BOXP-903) | flag on で担当がエージェントなら、記録なしの Waiting は同じ担当の Ready へ戻り、本人通知しない（記録による自動再開には数えない） | `owner_only_orphan_returns_to_agent` |
 | R6 / P4 | 本人・helper の移動の後、その時点の記録はもうカードを指さない | `owner_move_disarms` |
 | R6 / P4 | カードを指さない記録は sweep で Ready への移動を起こさない | `disarmed_record_does_not_resume` |
 | P5 | 1 つの記録による本人通知は高々 1 回。自動再開と期限超過の通知は両立しない | `one_notice_per_record` `resume_and_notice_exclusive` |
