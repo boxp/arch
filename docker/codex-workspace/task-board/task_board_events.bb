@@ -239,6 +239,24 @@
                   :result result
                   :source "task-board-runner"}))
 
+(defn record-fallback-waiting-event!
+  "BOXP-903 N6 (spec 14): a run that stopped on a time-less external hold
+  entered Waiting (C5'). Waiting is not a trigger status, but the outside
+  party (Kohako etc.) may still have to be asked, so this one run event is
+  recorded with the id `<ticket>-<run>-waiting`. It is not an Owner
+  notification; Hermes reads it per the BOXP-903 handoff."
+  [ticket-id run-id from-status]
+  (let [spec {:event-id (str ticket-id "-" run-id "-waiting")
+              :ticket-id ticket-id :run-id run-id :from-status from-status
+              :to-status "waiting" :result "blocked" :source "task-board-runner"}]
+    (if-let [dup (recent-duplicate ticket-id "waiting")]
+      (do (log! (str "skip duplicate event for " ticket-id " -> waiting (existing " (:event-id dup) ")"))
+          nil)
+      (let [event (build-event spec)
+            path (write-event! (pending-dir) event)]
+        (log! (str "recorded " (:event-type event) " " (:event-id event) " ticket=" ticket-id " " from-status "->waiting source=task-board-runner"))
+        path))))
+
 ;; ---------------------------------------------------------------------------
 ;; Manual Board edits: lane snapshot diff
 ;; ---------------------------------------------------------------------------

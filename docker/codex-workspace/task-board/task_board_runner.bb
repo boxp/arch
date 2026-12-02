@@ -138,6 +138,17 @@
       (catch Exception e
         (log! (str "event outbox record failed for " ticket-id "/" run-id ": " (.getMessage e)))))))
 
+(defn record-fallback-waiting-event!
+  "BOXP-903 N6: the one event of a run that entered Waiting on a time-less
+  external hold (spec 14 C5'). Same failure handling as the run events."
+  [ticket-id run-id from-status]
+  (when (= "true" (env "CODEX_TASK_BOARD_EVENTS_ENABLED" "true"))
+    (try
+      (when @events-module-loaded?
+        ((resolve 'task-board-events/record-fallback-waiting-event!) ticket-id run-id from-status))
+      (catch Exception e
+        (log! (str "event outbox record failed for " ticket-id "/" run-id ": " (.getMessage e)))))))
+
 ;; BOXP-360: metadata-only AI ops ledger. Loaded lazily like the event outbox;
 ;; a missing or broken module, a full disk or a privacy rejection only loses
 ;; (and counts) observation events and never affects a run.
@@ -6567,6 +6578,13 @@
   []
   (contains? #{"1" "true" "on"} (str/lower-case (str/trim (env "CODEX_TASK_BOARD_WAITING_LANE" "off")))))
 
+(defn blocked-owner-only?
+  "BOXP-903 (spec 14): Blocked only for what the Owner alone can clear. With
+  this on, a time-less external-hold run (C5') and an unreadable waiting
+  result (T2) enter Waiting with a fixed recheck time instead of Blocked."
+  []
+  (contains? #{"1" "true" "on"} (str/lower-case (str/trim (env "CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY" "off")))))
+
 (defn wait-record? [r] (= :waiting (:lane r)))
 (defn wait-valid? [r] (and (wait-record? r) (contains? #{:pending :firing} (:state r))))
 (def wait-max-dependencies 5)
@@ -7185,19 +7203,25 @@
                 (inc (or (:chain previous) 0)) 1)
         over? (> chain (recheck-max-chain))
         accept (fn [plan source]
-                 {:wait {:conditions (:conditions plan) :deadline (:deadline plan) :source source :chain chain}})]
+                 {:wait {:conditions (:conditions plan) :deadline (:deadline plan) :source source :chain chain}})
+        retry (fn [hours source]
+                (accept {:conditions [{:kind :time :at (str (.plusSeconds now (* 3600 hours)))}] :deadline nil} source))]
     (case result
       "waiting"
       (let [[until for deadline] (map #(wait-marker message %) ["WAIT_UNTIL" "WAIT_FOR" "WAIT_DEADLINE"])]
         (cond
-          (some #{:invalid} [until for deadline])
+          (and (some #{:invalid} [until for deadline]) (not (blocked-owner-only?)))
           {:block {:category "wait-condition-invalid" :reason "待機条件の行が重複しています"}}
           over? {:block {:category "wait-chain-limit" :reason (str "連続待機が上限 " (recheck-max-chain) " を超えました")}}
+          ;; BOXP-903 T2 (spec 14): the worker can rewrite its own condition, so
+          ;; an unreadable one retries in 1h instead of waiting for the Owner.
+          (some #{:invalid} [until for deadline]) (retry 1 :retry)
           :else
           (let [plan (wait-plan db ticket {:until (not-empty until) :for (not-empty for) :deadline (not-empty deadline)} now)]
-            (if-let [error (:error plan)]
-              {:block {:category "wait-condition-invalid" :reason error}}
-              (accept plan :agent)))))
+            (cond
+              (not (:error plan)) (accept plan :agent)
+              (blocked-owner-only?) (retry 1 :retry)
+              :else {:block {:category "wait-condition-invalid" :reason (:error plan)}}))))
 
       "blocked"
       (let [reason (wait-reason-marker message)
@@ -7205,11 +7229,18 @@
             plan (when at (wait-plan db ticket {:until at} now))]
         (cond
           (#{"owner-decision" "new-scope"} reason) nil
-          over? nil
+          ;; BOXP-903: every automatic path stops at the chain limit with its
+          ;; own category (spec 14 B0); the legacy path keeps its note.
+          over? (when (and (blocked-owner-only?) (= "external-hold" reason))
+                  {:block {:category "wait-chain-limit" :reason (str "連続待機が上限 " (recheck-max-chain) " を超えました")}})
           (and plan (not (:error plan))) (accept plan :agent)
-          ;; C5 (review P1): external-hold without a readable time is not a
-          ;; condition the runner can check; it stays on the legacy Blocked path
-          ;; (Owner event + the 24h fallback recheck reservation), never Waiting.
+          ;; BOXP-903 C5' (spec 14): a time-less (or out-of-range) external-hold
+          ;; needs nobody but time; it waits 24h like the legacy fallback did.
+          (and (blocked-owner-only?) (= "external-hold" reason))
+          (retry (max 1 (env-long "CODEX_TASK_BOARD_RECHECK_FALLBACK_HOURS" "24")) :fallback)
+          ;; C5 (review P1, flag off): external-hold without a readable time is
+          ;; not a condition the runner can check; it stays on the legacy Blocked
+          ;; path (Owner event + the 24h fallback recheck reservation).
           :else nil))
       nil)))
 
@@ -7993,7 +8024,11 @@
                                                      " 待機記録 " (:id entered) "（" (wait-summary entered) "）。"
                                                      (when-let [progress (progress-marker last-message)]
                                                        (str " 進展記録: " progress))))
-                        ;; No task-board event: entering Waiting never notifies (spec 5).
+                        ;; No Owner notification: entering Waiting never notifies (spec 5).
+                        ;; BOXP-903 N6: a fallback (time-less external hold) records one
+                        ;; run event for the outside party, never for the Owner.
+                        (when (= :fallback (:source entered))
+                          (record-fallback-waiting-event! ticket-id run-id status))
                         (record-ai-ops-finish! ticket-id run-id assignee action (ai-ops-run-lane status) "waiting" "waiting"
                                                {:result "waiting" :exit_code exit}))
                   (binding [*wait-blocker* (cond (= ::wait-entry-failed entered)
@@ -11380,7 +11415,41 @@
                         (= 1 (get-in (plan {"BOXP-1" {:state :consumed :consumed-run-id "other" :chain 1}} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :chain]))))
             (check "S3 R10/E11: over the limit"
                    (and (= "wait-chain-limit" (get-in (plan consumed "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:block :category]))
-                        (nil? (plan consumed "blocked" "TASK_BOARD_WAIT_REASON: external-hold"))))))
+                        (nil? (plan consumed "blocked" "TASK_BOARD_WAIT_REASON: external-hold")))))
+          ;; BOXP-903 (spec 14, flag CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY): expected
+          ;; values come from the spec 14 table, not from the implementation.
+          (check "BOXP-903: flag is off by default" (not (blocked-owner-only?)))
+          (with-redefs [blocked-owner-only? (constantly true)]
+            (let [consumed {"BOXP-1" {:lane :waiting :state :consumed :consumed-run-id "run-2" :chain (recheck-max-chain)}}]
+              (check "BOXP-903 C5'/例(a): external-hold without a time waits 24h as fallback"
+                     (= {:wait {:conditions [{:kind :time :at (hrs 24)}] :deadline nil :source :fallback :chain 1}}
+                        (plan {} "blocked" "TASK_BOARD_WAIT_REASON: external-hold")))
+              (check "BOXP-903 C5': external-hold with an out-of-range time also waits 24h"
+                     (= [:fallback [{:kind :time :at (hrs 24)}]]
+                        ((juxt :source :conditions) (:wait (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: external-hold" (str "TASK_BOARD_RECHECK_AT: " (hrs (* 24 30)))))))))
+              (check "BOXP-903 C5': external-hold with a valid time keeps the agent's time"
+                     (= [:agent [{:kind :time :at (hrs 2)}]]
+                        ((juxt :source :conditions) (:wait (plan {} "blocked" (msg "TASK_BOARD_WAIT_REASON: external-hold" (str "TASK_BOARD_RECHECK_AT: " (hrs 2))))))))
+              (check "BOXP-903 C5'/例(a): the 6th consecutive fallback is wait-chain-limit"
+                     (= "wait-chain-limit" (get-in (plan consumed "blocked" "TASK_BOARD_WAIT_REASON: external-hold") [:block :category])))
+              (check "BOXP-903 T2: an unreadable waiting condition retries in 1h"
+                     (= {:wait {:conditions [{:kind :time :at (hrs 1)}] :deadline nil :source :retry :chain 1}}
+                        (plan {} "waiting" "")))
+              (check "BOXP-903 T2: duplicated lines and a cycle also retry in 1h"
+                     (= [:retry :retry]
+                        [(get-in (plan {} "waiting" (msg (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1)) (str "TASK_BOARD_WAIT_UNTIL: " (hrs 2)))) [:wait :source])
+                         (get-in (plan {"BOXP-2" {:lane :waiting :state :pending :conditions [{:kind :ticket :id "BOXP-1"}]}}
+                                       "waiting" "TASK_BOARD_WAIT_FOR: BOXP-2") [:wait :source])]))
+              (check "BOXP-903 T2: over the limit stays wait-chain-limit"
+                     (= "wait-chain-limit" (get-in (plan consumed "waiting" "") [:block :category])))
+              (check "BOXP-903 据置/例(d): owner-decision and new-scope stay Blocked"
+                     (every? nil? [(plan {} "blocked" "TASK_BOARD_WAIT_REASON: owner-decision")
+                                   (plan {} "blocked" "TASK_BOARD_WAIT_REASON: new-scope")]))
+              (check "BOXP-903 据置: agent-recoverable or no reason without a time stays Blocked"
+                     (every? nil? [(plan {} "blocked" "TASK_BOARD_WAIT_REASON: agent-recoverable")
+                                   (plan {} "blocked" "")]))
+              (check "BOXP-903: a valid waiting result is unchanged"
+                     (= :agent (get-in (plan {} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :source]))))))
         ;; S3 R1: an entry interrupted after the write-ahead is finished by the
         ;; sweep only once the run's lock is gone, and never starts a run meanwhile.
         (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"]])
