@@ -5,12 +5,12 @@
 ;; whether the card is at the record's revision or its hand-back revision, the runs
 ;; started and the Owner notifications recorded.
 ;;
-;;   bb tests/codex-workspace/task-board-wait-trace-test.bb [--traces FILE] [--runner FILE] [--max-report N]
+;;   bb tests/codex-workspace/task-board-wait-trace-test.bb [--traces FILE] [--runner FILE] [--max-report N] [--jobs N]
 ;;
 ;; Every file is written under a fresh temporary directory. The loaded runner does not
 ;; read the process environment (`env` is replaced), so a real root or vault configured
 ;; in the shell is never touched. Event recording is replaced by a counter.
-(require '[babashka.fs :as fs] '[clojure.string :as str])
+(require '[babashka.fs :as fs] '[babashka.process] '[clojure.edn :as edn] '[clojure.string :as str])
 
 (def args (vec *command-line-args*))
 (defn arg [flag default] (or (second (drop-while #(not= flag %) args)) default))
@@ -36,7 +36,10 @@
 ;; The world: a temporary root and vault, a clock moved by the sequence (one model
 ;; unit = one hour), ticket T = BOXP-1 and its dependency D = BOXP-2.
 
-(def tmp (str (fs/create-temp-dir {:prefix "task-board-wait-trace-"})))
+;; BOXP-903: under /dev/shm when it is writable (the replay writes small files on every step).
+(def tmp (str (if (and (fs/directory? "/dev/shm") (fs/writable? "/dev/shm"))
+                 (fs/create-temp-dir {:dir "/dev/shm" :prefix "task-board-wait-trace-"})
+                 (fs/create-temp-dir {:prefix "task-board-wait-trace-"}))))
 (def base (java.time.Instant/parse "2026-01-01T00:00:00Z"))
 (def clock (atom 0))
 (def runs (atom 0))
@@ -170,14 +173,58 @@
             (recur (inc i))
             {:trace (str/join "," (take (inc i) evs)) :expected (nth exp i) :actual o}))))))
 
-(let [lines (remove str/blank? (str/split-lines (read-traces traces-file)))
-      t0 (System/currentTimeMillis)
-      bad (vec (keep replay-line lines))
-      steps (reduce + (map #(inc (count (filter #{\,} (first (str/split % #"\|"))))) lines))]
+;; BOXP-903: the sequences are split into shards replayed by child processes in parallel
+;; (`--jobs N`, default the number of processors up to 4), so the doubled sequence file
+;; stays inside the CI step's time limit. Every child has its own temporary directory and
+;; replays the lines whose index is k modulo N; the parent adds up the children's results.
+;; `--jobs 1` replays in this process as before.
+(def shard (when-let [s (arg "--shard" nil)] (mapv parse-long (str/split s #"/"))))
+(def jobs (or (some-> (arg "--jobs" nil) parse-long)
+              (min 4 (.availableProcessors (Runtime/getRuntime)))))
+
+(defn replay-lines [lines]
+  (let [bad (vec (keep replay-line lines))
+        steps (reduce + (map #(inc (count (filter #{\,} (first (str/split % #"\|"))))) lines))]
+    {:traces (count lines) :steps steps :bad bad}))
+
+(defn report-and-exit [{:keys [traces steps bad]} t0]
   (fs/delete-tree tmp)
-  (assert (seq lines) "no traces")
+  (assert (pos? traces) "no traces")
   (doseq [b (take max-report (sort-by (comp count :trace) bad))]
     (println "MISMATCH" (pr-str b)))
-  (println (pr-str {:traces (count lines) :steps steps :mismatches (count bad)
+  (println (pr-str {:traces traces :steps steps :mismatches (count bad)
                     :seconds (/ (- (System/currentTimeMillis) t0) 1000.0)}))
   (System/exit (if (seq bad) 1 0)))
+
+(let [t0 (System/currentTimeMillis)
+      all (remove str/blank? (str/split-lines (read-traces traces-file)))]
+  (cond
+    shard
+    (let [[k n] shard
+          mine (keep-indexed (fn [i l] (when (= k (mod i n)) l)) all)
+          r (replay-lines mine)]
+      (fs/delete-tree tmp)
+      ;; The child prints one EDN map; at most max-report mismatches are carried back.
+      (prn (update r :bad #(vec (take max-report (sort-by (comp count :trace) %)))))
+      (System/exit 0))
+
+    (<= jobs 1)
+    (report-and-exit (replay-lines all) t0)
+
+    :else
+    (let [self (str (fs/canonicalize *file*))
+          procs (doall
+                 (for [k (range jobs)]
+                   (babashka.process/process
+                    ["bb" self "--traces" (str traces-file) "--runner" (str runner-file)
+                     "--max-report" (str max-report) "--shard" (str k "/" jobs)]
+                    {:out :string :err :inherit})))
+          results (for [p procs]
+                    (let [{:keys [exit out]} @p]
+                      (assert (zero? exit) (str "a replay shard failed with exit " exit))
+                      (edn/read-string (last (remove str/blank? (str/split-lines out))))))
+          total (reduce (fn [a r] (-> a (update :traces + (:traces r)) (update :steps + (:steps r))
+                                      (update :bad into (:bad r))))
+                        {:traces 0 :steps 0 :bad []} results)]
+      (assert (= (:traces total) (count all)) "the shards did not replay every sequence")
+      (report-and-exit total t0))))
