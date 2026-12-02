@@ -4212,6 +4212,7 @@ EOF
     (let [clone (System/getenv "TEST_CLONE")
           real checkout-identity
           wanted (real clone)
+          checkout (fn [path] {:path path :identity wanted})
           calls (atom 0)]
       (with-redefs [checkout-identity (fn [path]
                                         (let [id (real path)]
@@ -4220,12 +4221,50 @@ EOF
                                             (fs/create-dirs clone)
                                             (spit (str clone "/late.txt") "late"))
                                           id))]
-        (assert (= (str "checkout-replaced path=" clone) (delete-own-checkout! clone wanted))))
+        (assert (= (str "checkout-replaced path=" clone) (delete-own-checkout! (checkout clone)))))
       (assert (= "late" (slurp (str clone "/late.txt"))))
       (assert (fs/exists? (str clone "-away/.git")))
-      (assert (nil? (delete-own-checkout! (str clone "-away") wanted)))
+      (assert (nil? (delete-own-checkout! (checkout (str clone "-away")))))
       (assert (= #{"clone"} (set (map fs/file-name (fs/list-dir (fs/parent clone)))))))' ||
     fail "delete-own-checkout! must only delete the inspected checkout"
+
+  # The same for a worktree of an outside repository, where a copy of `.git`
+  # makes a replacement look right to git. BOXP-323: swapped just before the
+  # worktree is taken. BOXP-324: the path is reused while it is being deleted.
+  for ticket in BOXP-323 BOXP-324; do
+    write_prune_ticket "${vault}" "${ticket}" "done" 2020-01-01
+    add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
+  done
+  cat >"${tmp}/racebin/git" <<EOF
+#!/usr/bin/env bash
+co="${ws}/BOXP-323/${old}/ghq/github.com/boxp/example"
+if [[ " \$* " == *" worktree "*"/BOXP-323/"* && ! -e "${tmp}/moved-worktree" ]]; then
+  mv "\${co}" "${tmp}/moved-worktree"
+  mkdir "\${co}"
+  cp "${tmp}/moved-worktree/.git" "\${co}/.git"
+  printf 'late\n' >"\${co}/late.txt"
+fi
+co="${ws}/BOXP-324/${old}/ghq/github.com/boxp/example"
+if [[ " \$* " == *" worktree remove "*"/BOXP-324/"* && ! -e "\${co}" ]]; then
+  mkdir "\${co}"
+  cp "\${!#}/.git" "\${co}/.git"
+  printf 'late\n' >"\${co}/late.txt"
+fi
+exec "$(command -v git)" "\$@"
+EOF
+  PATH="${tmp}/racebin:${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune-workspaces with replaced worktrees failed"
+  for ticket in BOXP-323 BOXP-324; do
+    [[ "$(cat "${ws}/${ticket}/${old}/ghq/github.com/boxp/example/late.txt" 2>/dev/null)" == late ]] ||
+      fail "evidence that took the path of a worktree must remain (${ticket})"
+  done
+  [[ -f "${tmp}/moved-worktree/.git" ]] || fail "expected the moved worktree to remain"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-323/${old} reason=checkout-replaced path=${ws}/BOXP-323/${old}/ghq/github.com/boxp/example$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-324/${old} reason=outside-checkout path=ghq/github.com/boxp/example/"
+  if find "${ws}/BOXP-323" "${ws}/BOXP-324" -name '*.prune-*' | grep -q . ||
+    git -C "${source}" worktree list --porcelain | grep -q '\.prune-'; then
+    fail "expected no temporary worktree name to remain"
+  fi
 
   # gh failures (auth, rate limit, network) are not treated as proof either way.
   write_prune_ticket "${vault}" BOXP-313 "done" 2020-01-01

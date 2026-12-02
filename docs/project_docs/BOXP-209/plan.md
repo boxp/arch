@@ -54,14 +54,15 @@ Task Board runner（`docker/codex-workspace/task-board/task_board_runner.bb`）�
 | `git-error` / `git-toplevel-mismatch` | git コマンドが失敗した、または `.git` が壊れている |
 | `run-id-timestamp-unparseable` | run-id からタイムスタンプを読めない |
 | `unsafe-path` | 実パスが `<root>/workspaces/<ticket>/<run-id>` と一致しない（symlink など） |
-| `worktree-remove-failed` / `delete-failed` / `error` | 削除中の失敗 |
+| `worktree-move-failed` / `worktree-remove-failed` / `delete-failed` / `error` | 削除中の失敗 |
 
 ## 削除の手順
 
-1. 元リポジトリが run の外にある worktree は `git --git-dir <元リポジトリ> worktree remove --force` で外す。
-   入れ子になっている場合は深い方から外す。
-2. 残りの checkout（独立 clone など）は検査時の inode と照合してから木ごと、その後の空ディレクトリは `rmdir` で
-   削除する（BOXP-923）。直前に、実パスが `<root>/workspaces/<ticket>/<run-id>` と一致することを確認する。
+1. checkout（独立 clone と、元リポジトリが run の外にある worktree）は深い方から 1 つずつ、検査時の inode と照合 →
+   別名へ rename → 再照合してから削除する（BOXP-923）。worktree の rename と削除は
+   `git --git-dir <元リポジトリ> worktree move` と `worktree remove --force` で行う
+   （`move` は submodule を持つ worktree を拒むので、その run は残る）。
+2. 残った空ディレクトリは `rmdir` で削除する（BOXP-923）。直前に、実パスが `<root>/workspaces/<ticket>/<run-id>` と一致することを確認する。
    gitignore 済みのビルド成果物は checkout ごと消える。checkout の外にファイルがある run は残す（BOXP-923）。
 3. その run のブランチ `codex-task-board/<ticket>-<run-id>` を、tip が GitHub 上にあるときだけ
    `git branch -D` する。ブランチを消すとブランチの reflog も消えるので、reflog に GitHub にない

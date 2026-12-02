@@ -9273,55 +9273,62 @@
 (defn delete-own-checkout!
   "Deletes the inspected checkout, never something that took its path since
   (BOXP-923). The rename makes the path useless to other processes first, and
-  the identity is checked on what was really moved. Returns a hold reason."
-  [path identity]
+  the identity is checked on what was really moved, so nothing is ever deleted
+  through a path that was only checked earlier. A worktree of an outside
+  repository is renamed and deleted by git, which keeps its registration in
+  step. Returns a hold reason."
+  [{:keys [path identity external-common-dir]}]
   (when (fs/exists? path {:nofollow-links true})
     (let [replaced (str "checkout-replaced path=" (one-line (str path)))
-          taken (fs/path (fs/parent path) (str (fs/file-name path) ".prune-" (random-uuid)))]
+          taken (fs/path (fs/parent path) (str (fs/file-name path) ".prune-" (random-uuid)))
+          worktree (fn [& args]
+                     (let [result (command-result
+                                   (into ["git" "--git-dir" external-common-dir "worktree"] args)
+                                   {:timeout-seconds 600})]
+                       (when-not (zero? (:exit result))
+                         (str "worktree-" (first args) "-failed checkout=" path " "
+                              (one-line (:err result))))))]
       (if (or (nil? identity) (not= identity (checkout-identity path)))
         replaced
-        (do
-          (fs/move path taken {:atomic-move true})
-          (if (= identity (checkout-identity taken))
-            (do (fs/delete-tree taken) nil)
-            (do
-              ;; Put it back unless the path is in use again (-n, atomically).
-              (command-result ["mv" "-nT" "--" (str taken) (str path)])
-              replaced)))))))
+        (or (if external-common-dir
+              (worktree "move" (str path) (str taken))
+              (do (fs/move path taken {:atomic-move true}) nil))
+            (if (= identity (checkout-identity taken))
+              (if external-common-dir
+                (worktree "remove" "--force" (str taken))
+                (do (fs/delete-tree taken) nil))
+              (do
+                ;; Put it back unless the path is in use again.
+                (if external-common-dir
+                  (worktree "move" (str taken) (str path))
+                  (command-result ["mv" "-nT" "--" (str taken) (str path)]))
+                replaced)))))))
 
 (defn delete-run-workspace!
   "Returns nil on success or a hold reason when the run could not be removed."
   [{:keys [affected-repos]} run-path checkouts]
-  (or (some (fn [{:keys [path external-common-dir]}]
-              (when external-common-dir
-                (swap! affected-repos conj external-common-dir)
-                (let [removed (command-result
-                               ["git" "--git-dir" external-common-dir
-                                "worktree" "remove" "--force" (str path)]
-                               {:timeout-seconds 600})]
-                  (when-not (zero? (:exit removed))
-                    (str "worktree-remove-failed checkout=" path " " (one-line (:err removed)))))))
-            checkouts)
-      ;; BOXP-923: only the checkouts are deleted as trees. Everything else goes
-      ;; by plain rmdir, which refuses a directory holding a file that appeared
-      ;; after the last outside-checkout check.
-      (try
-        (or (some (fn [{:keys [path external-common-dir identity]}]
-                    (when-not external-common-dir
-                      (delete-own-checkout! path identity)))
-                  checkouts)
-            (when (fs/exists? run-path {:nofollow-links true})
-              ;; rmdir(2) refuses anything but an empty directory; fs/delete
-              ;; would unlink a file that took a directory's place.
-              (let [removed (command-result ["find" (str run-path) "-depth" "-type" "d"
-                                             "-exec" "rmdir" "--" "{}" "+"]
-                                            {:timeout-seconds 600})]
-                (when-not (zero? (:exit removed))
-                  (or (outside-checkout-hold run-path [])
-                      (str "delete-failed " (one-line (:err removed))))))))
-        (catch Exception e
-          (or (outside-checkout-hold run-path [])
-              (str "delete-failed " (one-line (.getMessage e))))))))
+  ;; BOXP-923: only the checkouts (deepest first, see find-checkouts) are
+  ;; deleted as trees. Everything else goes by plain rmdir, which refuses a
+  ;; directory holding a file that appeared after the last outside-checkout
+  ;; check.
+  (try
+    (or (some (fn [{:keys [external-common-dir] :as checkout}]
+                (when external-common-dir
+                  (swap! affected-repos conj external-common-dir))
+                (delete-own-checkout! checkout))
+              checkouts)
+        (when (fs/exists? run-path {:nofollow-links true})
+          ;; rmdir(2) refuses anything but an empty directory; fs/delete
+          ;; would unlink a file that took a directory's place.
+          (let [removed (command-result ["find" (str run-path) "-depth" "-type" "d"
+                                         "-exec" "rmdir" "--" "{}" "+"]
+                                        {:timeout-seconds 600})]
+            (when-not (zero? (:exit removed))
+              (or (outside-checkout-hold run-path [])
+                  (str "delete-failed " (one-line (:err removed))))))))
+    (catch Exception e
+      (or (outside-checkout-hold run-path [])
+          (str "delete-failed " (one-line (.getMessage e)))))))
 
 (defn ticket-frontmatter-or-nil [ticket-id]
   ;; `ticket-frontmatter` exits the process on a missing file; pruning also
