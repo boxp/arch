@@ -16,7 +16,7 @@ state は他の作業ディレクトリと同じ S3（`tfaction-state`）。秘�
 ## CI の認証
 
 共通基盤（[`../README.md`](../README.md)、[`../bootstrap.sh`](../bootstrap.sh)）を使う。基盤プロジェクトは用途中立な `boxp-terraform-ci`（TD-04 で移行。移行前は旧ペアがこのプロジェクトにある）。
-apply 用 SA の権限は Longhorn 試験の範囲（`roles/viewer` と `roles/serviceusage.serviceUsageAdmin`）だけ。
+共通ペアの権限は BOXP-902 で全プロジェクト共通の plan=`roles/viewer`、apply=`roles/owner` になった（旧: apply=`roles/viewer` と `roles/serviceusage.serviceUsageAdmin`）。このディレクトリで管理する範囲（import と API 有効化のみ）は変わらない。
 
 `bootstrap.sh` の出力（プロジェクト番号 19284973664・Provider `github-actions/boxp-arch`・SA `tfaction-plan` / `tfaction-apply`）を受け、
 `tfaction-root.yaml` に `terraform/google/**` の target group を足し、この作業ディレクトリに `tfaction.yaml` を置いた。
@@ -63,3 +63,5 @@ Longhorn の rclone が使う「通常のユーザー同意」用の設定は、
 （Provider `projects/894902024592/locations/global/workloadIdentityPools/github-actions/providers/boxp-arch`）を作った。
 `tfaction-root.yaml` の `terraform/google/**` をこのペアに切り替え、新 plan SA の CI plan で No changes、merge 後の新 apply SA の apply で 0 changed を確かめる。
 旧ペア（`boxp-longhorn-drive` 内）は確認が済むまで残す。
+- BOXP-902（2026-12-02）: 共通ペアを plan=`roles/viewer`・apply=`roles/owner` に変えた後、この README だけを変える PR で
+  基盤（`boxp-terraform-ci`）と別のこのプロジェクトに対して、CI の plan と main push の apply が差分なしで通ることを確かめる。
