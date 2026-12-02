@@ -40,7 +40,7 @@
     - name: Assert timer follows the decision and the updater never ran
       ansible.builtin.assert:
         that:
-          - ('UnitFileState=' ~ expect_timer) in units.results[0].stdout
+          - ('UnitFileState=' ~ ('enabled' if expect_timer == 'enabled' else 'disabled')) in units.results[0].stdout
           - ('ActiveState=' ~ ('active' if expect_timer == 'enabled' else 'inactive')) in units.results[0].stdout
           - "'ActiveState=inactive' in units.results[1].stdout"
           - "'ExecMainStartTimestampMonotonic=0' in units.results[1].stdout"
