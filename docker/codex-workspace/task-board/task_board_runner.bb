@@ -7955,9 +7955,13 @@
           seal-problems (resolve 'task-board-todos/seal-problems)
           sealed (resolve 'task-board-todos/sealed)
           conditions (parse text)
+          sealp (when (sealed text) (seal-problems text conditions))
           bad (set (map #(first (str/split % #":" 2))
-                        (concat (problems conditions)
-                                (when (sealed text) (seal-problems text conditions)))))
+                        (concat (problems conditions) sealp)))
+          ;; A sealed item removed or rewritten by hand: its sealed text is
+          ;; only a hash, so it may have been 引き継ぎ不可 / 引き継ぎ先 (codex
+          ;; review of arch#16000). Fail-closed for any such item.
+          hand-edited? (some #(re-find #":(removed|changed)-outside-commands$" %) sealp)
           about? #(re-find #"引き継ぎ" (str (:line %) " " (:text %)))
           live (remove #(or (contains? bad (:id %)) (#{:cancelled :invalid} (:kind %))) conditions)]
       {:forbid? (boolean (some #(and (#{:constraint :approval :unconfirmed} (:kind %))
@@ -7968,8 +7972,9 @@
                                     :let [[_ t] (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (:text c))]
                                     :when t]
                                 t)))
-       :unreadable? (boolean (some #(and (or (contains? bad (:id %)) (= :invalid (:kind %))) (about? %))
-                                   conditions))})))
+       :unreadable? (boolean (or hand-edited?
+                                 (some #(and (or (contains? bad (:id %)) (= :invalid (:kind %))) (about? %))
+                                       conditions)))})))
 
 ;; H5: the handoffs made by the runner since the Owner's last assignment, one
 ;; file per ticket under the runner root (a worker process cannot write there).
@@ -8005,7 +8010,9 @@
   (let [record (read-handoff-chain ticket-id)
         n (effective-handoff-chain record start basis-ids)
         entries (if (or (zero? n) (:unreadable? record)) [] (:entries record))]
-    (when-not (some #(= (:run entry) (:run %)) entries)
+    ;; The run's entry may already be the last one (its :to is then not
+    ;; `start`, so n is 0): look in the record as stored, never re-start it.
+    (when-not (some #(= (:run entry) (:run %)) (:entries record))
       (let [path (handoff-chain-path ticket-id)
             tmp (fs/path (fs/parent path) (str "." ticket-id "-" (random-uuid) ".tmp"))]
         (fs/create-dirs (fs/parent path))
@@ -8262,17 +8269,24 @@
     (and (contains? #{(:ticket seen) rev} (:ticket now))
          (contains? #{(:card seen) rev} (:card now)))))
 
+(defn write-planned-handoff-chain!
+  "Add the chain entry a planned handoff carries (no-op without one)."
+  [ticket-id {:keys [chain]}]
+  (when chain
+    (append-handoff-chain! ticket-id (:start chain) (set (:basis-ids chain)) (:entry chain))))
+
 (defn apply-resume-transition!
   "Write a resume transition whose target was saved into the record first
   (:apply). The card and the ticket get the planned revision, so a repeat after
   a write that stopped halfway (card written, ticket not) finishes the same
   transition instead of reading the new card revision as an external update
   (codex review of arch#15920). The record is removed last."
-  [ticket-id record {:keys [rev status assignee note-marker note event-from]}]
+  [ticket-id record {:keys [rev status assignee note-marker note event-from] :as target}]
   ;; A transition planned after a failed end-of-run Blocked write carries its
   ;; Owner event; a failure here keeps the record (the dedupe keeps one event).
   (when event-from
     (record-task-board-event-strict! ticket-id (:run-id record) event-from "blocked" "blocked"))
+  (write-planned-handoff-chain! ticket-id target)
   (move-card! ticket-id status assignee rev)
   ;; Deterministic black-box failure hook; unset in deployment.
   (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_RESUME_TICKET_WRITE"))
@@ -8335,13 +8349,20 @@
   (let [record (read-assignment-run ticket-id)]
     (when (not= run-id (:run-id record))
       (throw (ex-info "no start record of this run; the handoff is not written" {})))
-    (append-handoff-chain! ticket-id (:from t) (:basis-ids t)
-                           {:from (:from t) :to (:to t) :run run-id :rev rev})
-    (save-assignment-run! ticket-id
-                          (assoc record :apply {:kind :handoff :rev rev :status "ready" :assignee (:to t)
-                                                :seen (resume-revisions ticket-id)
-                                                :note-marker (handoff-note-marker ticket-id run-id)
-                                                :note (handoff-note ticket-id run-id t)}))))
+    ;; The plan carries the chain entry and is saved first: a stop before
+    ;; the entry is written is finished by `apply-resume-transition!`, which
+    ;; adds it (idempotent per run) before the card and ticket move, so the
+    ;; target never starts with a chain that does not end at it (codex review
+    ;; of arch#16000).
+    (let [target {:kind :handoff :rev rev :status "ready" :assignee (:to t)
+                  :seen (resume-revisions ticket-id)
+                  :chain {:start (:from t) :basis-ids (vec (sort (:basis-ids t)))
+                          :entry {:from (:from t) :to (:to t) :run run-id :rev rev}}
+                  :note-marker (handoff-note-marker ticket-id run-id)
+                  :note (str (handoff-note ticket-id run-id t)
+                             (when-let [c (:continuation t)] (str "（自動継続 " c "）")))}]
+      (save-assignment-run! ticket-id (assoc record :apply target))
+      (write-planned-handoff-chain! ticket-id target))))
 
 (defn finish-planned-handoff!
   "The exception path of a run whose handoff was planned: write the same
@@ -8945,16 +8966,23 @@
                               :result (if (= "continue" intended) "continue" result)
                               :review-gate (persisted-review-gate review-gate)
                               :finished-at (now-str)}))
-                (when (:ok? review-gate)
-                  (clear-pr-gate-retries! ticket-id))
                 (let [;; BOXP-826: who gets the ticket (spec 「run 終了時の担当引き継ぎ」).
                       transition (cond->> (end-assignment-transition
                                            ticket-id assignee (superseded-revision ticket-id start-rev)
                                            {:handoffs (when-not idle-timeout? (handoff-markers last-message))
                                             :handoff-reason (handoff-reason-marker last-message)
-                                            :continue-ready? (and (= "continue" intended) (= "ready" next-status)
+                                            ;; H2 needs an explicit `TASK_BOARD_RESULT: continue`:
+                                            ;; a missing marker is only defaulted to continue
+                                            ;; for the lane (codex review of arch#16000).
+                                            :continue-ready? (and (= "continue" intended) (= "continue" (normalize-result result))
+                                                                  (= "ready" next-status)
                                                                   (not idle-timeout?) (:ok? review-gate))})
                                    @docs-applied? (docs-applied-transition assignee))
+                      ;; A handoff keeps the PR gate retry history with the
+                      ;; ticket (spec H7); every other passed gate clears it
+                      ;; (codex review of arch#16000).
+                      _ (when (and (:ok? review-gate) (not= :handoff (:kind transition)))
+                          (clear-pr-gate-retries! ticket-id))
                       assignment-block (when (#{:invalid :unapproved :handoff-refused :docs-assignee-changed} (:kind transition)) transition)
                       handoff-to (when (and (= :handoff (:kind transition)) (not (:direct? transition))) (:to transition))
                       review-gate (cond-> review-gate assignment-block (assoc :assignment-block assignment-block))
@@ -9092,7 +9120,8 @@
                     (when @docs-applied?
                       (record-localllm-commit! ticket-id run-id :committing next-status))
                     (when handoff-to
-                      (plan-handoff! ticket-id run-id rev transition)
+                      (plan-handoff! ticket-id run-id rev
+                                     (assoc transition :continuation (str (:continuation-count review-gate) "/" (continuation-limit))))
                       (mark-run! ticket-id run-id :succeeded
                                  (assoc (dissoc (read-edn-file (fs/path dir "summary.edn") {}) :status)
                                         :handoff {:from assignee :to handoff-to :reason (sanitize-blocker-reason (:reason transition))
@@ -9152,15 +9181,20 @@
                     (append-note! ticket-id (str (final-note run-id next-status result last-message review-gate idle-timeout?)
                                                  (when-let [progress (when-not idle-timeout? (progress-marker last-message))]
                                                    (str " 進展記録: " progress))
-                                                 (when handoff-to
-                                                   (str " " (handoff-note ticket-id run-id transition)
-                                                        "（自動継続 " (:continuation-count review-gate) "/" (continuation-limit) "）"))
                                                  (when (and continuing? (not handoff-to))
                                                    (str " Ready継続: 担当 " assignee " のまま次 run へ（自動継続 "
                                                         (:continuation-count review-gate) "/" (continuation-limit)
                                                         "）。次action: 残作業を確認し、gate 通過済みなら承認範囲内で merge・配備・検証を進める。"))
                                                  (when (= "owner-acceptance" outcome)
                                                    owner-acceptance-contract)))
+                    ;; The handoff record is its own bullet that starts with its
+                    ;; marker, the same one the resume path writes, so a stop
+                    ;; before the start record is removed never records it twice
+                    ;; (codex review of arch#16000).
+                    (when handoff-to
+                      (let [planned (get-in (read-assignment-run ticket-id) [:apply])]
+                        (when (= :handoff (:kind planned))
+                          (append-note-once! ticket-id (:note-marker planned) (:note planned)))))
                     ;; After lane, frontmatter and Notes are durable: wake Kohako.
                     (record-task-board-event! ticket-id run-id status next-status result)
                     (record-ai-ops-finish! ticket-id run-id assignee action (ai-ops-run-lane status) next-status

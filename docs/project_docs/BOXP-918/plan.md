@@ -17,3 +17,14 @@
 
 - arch#15920 のマージ、本番配備（今回の承認範囲外）。arch#15920 は本 PR を置き換えとして close する案を報告する（close は Owner 判断）。
 - dotfiles#96 の変更（別リポジトリ。案内文の変更は後続 run で同じ票の範囲として扱う）。配備順序（BOXP-826 CD-02: worker が読む helper の拒否を先に配備）は変えない。
+
+## codex review（arch#16000 head 502aca61f）P1 6件への対応
+
+1. 連鎖記録と復帰計画の順序: 連鎖の追記内容を復帰計画（`:apply :chain`）に含め、計画を先に保存してから連鎖を書く。再開時の `apply-resume-transition!` も同じ追記を行う。追記の冪等判定は保存済み記録の全件で行う（最後の移譲先が自分でない時に記録を数え直さない）。
+2. helper: run 中の自票で、票の担当がカードの担当と食い違う（手編集済み）とき `update`・`request-codex` を拒否する（lane 更新が手編集の担当を新しい rev でカードへ写すのを防ぐ）。
+3. H4: 封印済み Conditions の項目が手で削除・書換えされていれば、内容が分からないので移譲を拒否（fail-closed）。
+4. 移譲（:handoff）では PR gate 再試行数を消さない。それ以外の gate 通過は従来どおり消す。
+5. H2: 明示の `TASK_BOARD_RESULT: continue` を要求（マーカー無しの通常継続補正は lane 用だけ）。
+6. 移譲記録は行頭マーカーの独立した Notes bullet にし、再開時の重複判定と一致させる。
+
+TLA+ モデルは変更なし（連鎖の書込み順・helper・Notes 重複はモデルの抽象化の外。表テストと runner-test の fake agent で確認）。

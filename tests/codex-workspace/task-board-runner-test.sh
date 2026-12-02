@@ -9009,6 +9009,45 @@ test_handoff_end_block_write_failure() {
   done
 }
 
+
+# codex review of arch#16000 (P1): the regressions of the worker's handoff path.
+test_handoff_review_regressions() {
+  local tmp vault state bin id=BOXP-866
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}"
+  make_fake_codex "${bin}"
+  # H2: a final message without `TASK_BOARD_RESULT: continue` is not a gated continue.
+  handoff_setup "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 枠切れ\nTASK_BOARD_REVIEW_PR: none' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'H2 結果が gate 通過済みの continue'
+  # The PR gate retry history stays with the ticket across a handoff, and the
+  # handoff record is one Notes bullet that starts with its marker.
+  id=BOXP-867
+  handoff_setup "${vault}" "${id}"
+  printf '{:pr-gate-retries {"%s" {"fp-1" {:count 1 :gate "ci"}}}}\n' "${id}" >"${state}/state.edn"
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 枠切れ\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+  assert_file_contains "${state}/state.edn" "\"${id}\" \\{\"fp-1\""
+  [[ "$(grep -c "^- [^:]*: 移譲記録: ticket=${id}; " "${vault}/Tickets/${id}.md")" == 1 ]] || fail 'the handoff record is not one bullet that starts with its marker'
+  [[ "$(grep -c '移譲記録: ticket=' "${vault}/Tickets/${id}.md")" == 1 ]] || fail 'expected one handoff note'
+  # The helper refuses a lane update of the run's ticket whose assignee was
+  # already changed by hand (it would copy it onto the card with a new rev).
+  id=BOXP-868
+  handoff_setup "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_FAKE_HOOK="sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'; bb '${HELPER}' update ${id} --vault '${vault}' --lane Ready >/dev/null 2>'${tmp}/helper-err'; echo \$? >'${tmp}/helper-exit'" \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  [[ "$(cat "${tmp}/helper-exit")" == 4 ]] || fail "helper did not refuse the lane update after a hand edit: $(cat "${tmp}/helper-exit")"
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-unapproved'
+}
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.
 mapfile -t cases <"${ROOT_DIR}/tests/codex-workspace/task-board-runner-cases.txt"

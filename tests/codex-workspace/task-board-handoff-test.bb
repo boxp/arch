@@ -238,6 +238,13 @@
       (let [t (add-condition base-ticket "制約" "テストは CI で" "claude-opus")]
         (is (true? (:unreadable? (rules (str/replace t "テストは CI で" "引き継ぎ先: codex"))))))
       (is (true? (:unreadable? (rules (str/replace base-ticket "## Plan" "## Conditions\n\n- 引き継ぎ不可\n\n## Plan")))))
+      (testing "a sealed 引き継ぎ不可 deleted or rewritten by hand refuses (codex review of arch#16000)"
+        (let [t (add-condition base-ticket "制約" "引き継ぎ不可" "claude-opus")
+              deleted (str/replace t #"(?m)^- CD-01.*\n(  - .*\n)*" "")]
+          (is (not (re-find #"(?m)^- CD-01" deleted)))
+          (is (not (:forbid? (rules deleted))) "the deleted line itself is gone")
+          (is (true? (:unreadable? (rules deleted))))
+          (is (true? (:unreadable? (rules (str/replace t "引き継ぎ不可" "テストは CI で")))))))
       (testing "an unreadable line about something else does not"
         (is (false? (:unreadable? (rules (str/replace base-ticket "## Plan" "## Conditions\n\n- テストは CI で\n\n## Plan")))))))))
 
@@ -311,6 +318,40 @@
           (spit record "{:run-id \"20260101T000000Z\" :agent \"codex\" :start-rev nil}\n")
           (is (false? (resume-assignment-check! "BOXP-1" {:run-id "20260104T000000Z"})))
           (is (not (fs/exists? record))))))))
+
+;; codex review of arch#16000: a handoff stopped after its plan was saved.
+(deftest planned-handoff-carries-its-chain-entry
+  (let [{:keys [vault state]} (resume-fixture)
+        record (str state "/assignment-runs/BOXP-1.edn")
+        chain-path (str state "/handoff-chains/BOXP-1.edn")]
+    ;; A -> B was handed off before: the run of B (codex-sol) hands off to C.
+    (fs/create-dirs (str state "/handoff-chains"))
+    (spit chain-path (pr-str {:entries [{:from "claude-opus" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []}))
+    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil}\n")
+    (with-redefs [vault (constantly vault) root (constantly state)
+                  record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+      (binding [*err* (java.io.StringWriter.)]
+        (testing "a stop between the saved plan and the chain write"
+          (with-redefs [append-handoff-chain! (fn [& _] (throw (ex-info "stop" {})))]
+            (is (thrown? Exception (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2 :basis-ids #{}}))))
+          (is (= :handoff (get-in (read-assignment-run "BOXP-1") [:apply :kind])) "the plan is durable first"))
+        (testing "the next lock finishes the plan, and the chain then ends at C with both entries"
+          (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
+          (is (re-find #"(?m)^assignee: claude-fable$" (slurp (str vault "/Tickets/BOXP-1.md"))))
+          (is (= ["r0" "r1"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))))
+          (is (= 2 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" #{}))
+              "C's run sees chain 2, so a third handoff is refused by H5"))
+        (testing "writing the same entry again keeps the chain (idempotent per run)"
+          (append-handoff-chain! "BOXP-1" "codex-sol" #{} {:from "codex-sol" :to "claude-fable" :run "r1" :rev "rev-c"})
+          (is (= ["r0" "r1"] (mapv :run (:entries (read-handoff-chain "BOXP-1"))))))
+        (testing "a repeat of the planned transition records its Notes line once"
+          (let [marker (handoff-note-marker "BOXP-1" "r1")
+                notes #(count (re-seq (re-pattern (java.util.regex.Pattern/quote marker)) (slurp (str vault "/Tickets/BOXP-1.md"))))]
+            (is (= 1 (notes)))
+            (spit record (pr-str {:run-id "r1" :agent "codex-sol" :apply {:kind :handoff :rev "rev-c" :status "ready" :assignee "claude-fable"
+                                                                             :seen {} :note-marker marker :note (str marker " x")}}))
+            (apply-resume-transition! "BOXP-1" (read-assignment-run "BOXP-1") (:apply (read-assignment-run "BOXP-1")))
+            (is (= 1 (notes)))))))))
 
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

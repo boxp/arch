@@ -45,9 +45,14 @@
   "BOXP-826: a Task Board worker does not change the assignee of the ticket it
   is running (CODEX_TASK_BOARD_RUN_ID and CODEX_TASK_BOARD_TICKET are set by the
   runner). The handoff goes through TASK_BOARD_HANDOFF and its reason, which
-  the runner checks (BOXP-918)."
-  [id current requested]
-  (when (and requested (not= requested current)
+  the runner checks (BOXP-918). A ticket whose assignee was already changed by
+  hand (it differs from its card) is refused too: a lane update would copy it
+  onto the card with a new revision, which the runner reads as the Owner's
+  (codex review of arch#16000)."
+  [id current requested card-assignee]
+  (when (and (or (and requested (not= requested current))
+                 (and (not (str/blank? card-assignee)) (not (str/blank? current))
+                      (not= card-assignee current)))
              (seq (System/getenv "CODEX_TASK_BOARD_RUN_ID"))
              (= id (System/getenv "CODEX_TASK_BOARD_TICKET")))
     (binding [*out* *err*]
@@ -742,9 +747,9 @@
                             new (into {} (map (juxt :id hash-item) (parse (str "## Plan\n" (:plan opts)))))]
                         (when (some (fn [[id hash]] (not= hash (get new id))) old)
                           (die "update --plan changes existing TD items; use --force-plan to override"))))
-                  _ (refuse-own-handoff! id (:assignee ticket) (:assignee opts))
                   board (read-text bpath)
                   old-card (card-for board id)
+                  _ (refuse-own-handoff! id (:assignee ticket) (:assignee opts) (:assignee old-card))
                   lane (or (some-> (:lane opts) require-lane) (:lane old-card) (status->lane (:status ticket)) "Backlog")
                   ;; BOXP-883: an edit without --lane keeps a Waiting card in Waiting.
                   status (or (card-lanes lane) (lanes (require-lane lane)))
@@ -817,9 +822,9 @@
         (with-ticket-lock opts path
           (fn []
             (let [ticket (ticket-data vault id)
-                  _ (refuse-own-handoff! id (:assignee ticket) "codex")
                   board (read-text bpath)
                   old-card (card-for board id)
+                  _ (refuse-own-handoff! id (:assignee ticket) "codex" (:assignee old-card))
                   status (lanes lane)
                   rev (new-rev)
                   new-ticket (apply-ticket-update ticket {:rev rev :status status
