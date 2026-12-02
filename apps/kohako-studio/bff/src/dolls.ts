@@ -96,3 +96,19 @@ export function groupDolls(tickets: { id: string; assignee: string }[]): DollGro
       String(a.plainLabel).localeCompare(String(b.plainLabel)),
   )
 }
+
+/** BOXP-912: 休憩姿の絵の版（仕様 8 章 W3）。作業中の版（designs の version）とは別に数える。 */
+export const restVersion = 1
+export type RestingDollGroup = Omit<DollGroup, 'version'> & { version: number; pose: 'rest' }
+/** Waiting の票を、作業中と同じ規則（D1〜D4）で人形ごとにまとめ、休憩姿の印（pose）と休憩姿の版を付ける。 */
+export function groupRestingDolls(tickets: { id: string; assignee: string }[]): RestingDollGroup[] {
+  return groupDolls(tickets).map(({ key, name, model, plainLabel, tickets }) => ({
+    key,
+    name,
+    version: restVersion,
+    pose: 'rest' as const,
+    model,
+    plainLabel,
+    tickets,
+  }))
+}

@@ -33,3 +33,10 @@ body[data-shape="landscape"] .doll-card{bottom:auto;top:3%;max-height:80%}
 body[data-scene="confirm"] .doll-card,body[data-viewer="open"] .doll-card{display:none}
 @media (prefers-reduced-motion:reduce){.doll{transition:none}}
 .doll-obsidian{margin:.1em 0 .3em;font-size:.9em;color:#4a2f86;min-height:24px;align-items:center}
+/* BOXP-912: Waiting の票の休憩姿の人形。名前の札の前に「休憩」の印（W4）。 */
+.doll-rest-mark{display:inline-block;margin-right:2px;padding:0 3px;border-radius:4px;background:#5b7f9e;color:#fff;font-size:.5rem;line-height:1.4;vertical-align:1px}
+.doll.is-rest .doll-name{border-color:#b7c9d8;background:rgba(246,250,253,.95);color:#3c5468}
+.doll.is-rest .doll-count{background:#5b7f9e}
+.doll-card-state{font-size:.75rem;color:#7655a8}
+.doll-card-state.is-rest{color:#3c5468}
+.doll-list-title{display:block;margin-top:4px;font-size:.8125rem}
