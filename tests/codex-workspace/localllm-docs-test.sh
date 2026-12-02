@@ -320,6 +320,10 @@ cat >"${TMP}/fake-llm.bb" <<'EOF'
       (= mode "slow") (do (Thread/sleep 4000) (respond (proposal) "stop"))
       (= mode "conflict") (do (spit (str/trim (slurp conflict-file)) "---\ntitle: edited by human\n---\n\n# runbook\n\n## 現状\n\n人間が同時に編集した。\n")
                               (respond (proposal) "stop"))
+      ;; BOXP-826: the ticket assignee is rewritten without a revision while the run waits for the model
+      (= mode "reassign") (let [f (str/trim (slurp conflict-file))]
+                            (spit f (str/replace (slurp f) #"(?m)^assignee: .*$" "assignee: claude-opus"))
+                            (respond (proposal) "stop"))
       :else (respond (proposal) "stop"))))
 (def server (srv/run-server handler {:ip "127.0.0.1" :port 0}))
 (spit port-file (str (:local-port (meta server))))
@@ -943,6 +947,27 @@ test_concurrent_edit_is_detected_and_not_overwritten() {
   assert_blocked BOXP-724 '競合'
   assert_file_contains "${VAULT}/${PILOT}/runbook.md" '人間が同時に編集した'
   assert_file_not_contains "${VAULT}/${PILOT}/runbook.md" 'v1\.3'
+}
+
+# BOXP-826 (codex review of arch#15920): an applied docs write keeps its
+# journaled transition, but an assignee changed during the run without a
+# revision is neither overwritten with localllm nor started: Blocked / boxp.
+test_assignee_changed_during_a_docs_run_blocks() {
+  setup
+  echo reassign >"${MODE_FILE}"
+  printf '%s\n' "${VAULT}/Tickets/BOXP-826.md" >"${CONFLICT_FILE}"
+  write_board "${VAULT}" Ready "- [ ] [[Tickets/BOXP-826|BOXP-826: docs]] #ticket status::ready"
+  write_ticket "${VAULT}" BOXP-826 ready localllm "${PILOT}/runbook.md"
+  run_tick "${VAULT}" "${STATE}" env >"${CASE_DIR}/out"
+  assert_no_cloud
+  assert_file_contains "${VAULT}/Boards/Task Board.md" '\[\[Tickets/BOXP-826\|.*status::blocked.*assignee::boxp'
+  assert_file_contains "${VAULT}/Tickets/BOXP-826.md" '^status: blocked$'
+  assert_file_contains "${VAULT}/Tickets/BOXP-826.md" '^assignee: boxp$'
+  assert_file_contains "${VAULT}/Tickets/BOXP-826.md" 'category=assignment-unapproved'
+  assert_file_contains "${VAULT}/Tickets/BOXP-826.md" '担当変更 localllm → claude-opus を検出'
+  assert_file_not_contains "${VAULT}/Boards/Task Board.md" 'assignee::localllm'
+  run_tick "${VAULT}" "${STATE}" env >"${CASE_DIR}/out2"
+  assert_no_cloud
 }
 
 test_review_lane_reruns_as_revision() {
