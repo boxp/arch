@@ -12,7 +12,7 @@
   手動は `task_board_runner.bb partial-reclaim-trial`。
 - 是正した 2 点: 到達不能 object のあるクローンを保護（`git fsck --connectivity-only --unreachable`）、
   vault と人の一覧（`$ROOT/partial-reclaim-keep.txt`）の run-id を途中までの書き方でも前方一致で保護。
-- あわせて TD-02 の試算より厳しくした点: 全 ref を `ls-remote` か commit 照会で確認、`.git` 直下の見慣れないもの・独自 hook・
+- あわせて TD-02 の試算より厳しくした点: 全 ref を `ls-remote` か commit 照会で確認、`.git` 直下の見慣れないもの・独自 hook・fsmonitor や hooksPath の設定・
   partial clone を保護、実行ビットの食い違いと `core.autocrlf=true` を K1 から除外、object を借りている別のクローンを依存とみなす。
 
 ## 確かめ方
