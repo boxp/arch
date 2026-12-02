@@ -1,20 +1,26 @@
 name: Inspect or roll back hitohako production
 
 # BOXP-478 promoted the accepted fixed commit 1c1366ffa6 to hitohako.b0xp.io with this workflow.
-# BOXP-539: deploy-hitohako.yml now deploys every main push to production and rolls back
+# BOXP-539: deploy-hitohako.yml deploys every main push to production and rolls back
 # automatically when the live site does not match the build. This workflow keeps only the
-# manual inspect and rollback operations, so it can no longer redeploy the old fixed commit.
+# manual operations, so it can never redeploy an old commit.
+# BOXP-876: production is the Worker boxp-hitohako (route hitohako.b0xp.io/*).
+#   inspect        – print the serving version and read back that the Worker has no other URL.
+#   rollback       – serve an earlier version of the Worker at 100%.
+#   pages-fallback – remove the route so hitohako.b0xp.io is served by the kept Pages project
+#                    boxp-hitohako again (its last deployment). Then revert the deploy workflow
+#                    so later merges deploy to Pages.
 on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Inspect production or roll back
+        description: Inspect current production, roll back the Worker, or fall back to Pages
         required: true
         default: inspect
         type: choice
-        options: [inspect, rollback]
-      rollback_deployment_id:
-        description: Earlier production deployment UUID (required for rollback)
+        options: [inspect, rollback, pages-fallback]
+      rollback_version_id:
+        description: Earlier Worker version id (required for rollback)
         required: false
         type: string
 
@@ -25,46 +31,46 @@ concurrency:
   group: hitohako-production
   cancel-in-progress: false
 
-env:
-  PRODUCTION_PROJECT: boxp-hitohako
-
 jobs:
-  production:
+  operate:
     if: github.repository == 'boxp/arch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      OPERATION: ${{ inputs.operation }}
+      ROLLBACK_VERSION: ${{ inputs.rollback_version_id }}
+      PRODUCTION_WORKER: boxp-hitohako
+      PRODUCTION_ROUTES: hitohako.b0xp.io/*
     steps:
-      - name: Inspect production and roll back when requested
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Inspect production
         env:
-          OPERATION: ${{ inputs.operation }}
-          ROLLBACK_ID: ${{ inputs.rollback_deployment_id }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          base="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PRODUCTION_PROJECT}"
-          auth="Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"
+          set -euo pipefail
+          read -ra routes <<<"$PRODUCTION_ROUTES"
+          scripts/workers-site.sh record "$PRODUCTION_WORKER"
+          [ "$OPERATION" = pages-fallback ] || scripts/workers-site.sh private "$PRODUCTION_WORKER" "${routes[@]}"
 
-          current="$(curl --fail-with-body -sS -H "$auth" "$base" | jq '.result | {
-            name, production_branch, domains,
-            deployment_id: .canonical_deployment.id,
-            url: .canonical_deployment.url,
-            commit: .canonical_deployment.deployment_trigger.metadata.commit_hash
-          }')"
-          echo "$current"
-          {
-            echo '## Production before operation'
-            echo '```json'
-            echo "$current"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Roll back the Worker
+        if: inputs.operation == 'rollback'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: scripts/workers-site.sh rollback "$PRODUCTION_WORKER" "$ROLLBACK_VERSION"
 
-          if [ "$OPERATION" != rollback ]; then
-            exit 0
-          fi
-
-          echo "$ROLLBACK_ID" | grep -Eqi '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-          target="$(curl --fail-with-body -sS -H "$auth" "$base/deployments/$ROLLBACK_ID")"
-          test "$(echo "$target" | jq -r '.result.environment')" = production
-          test "$(echo "$target" | jq -r '.result.latest_stage.status')" = success
-          curl --fail-with-body -sS -X POST -H "$auth" -H 'Content-Type: application/json' \
-            -d '{}' "$base/deployments/$ROLLBACK_ID/rollback" | jq '.result | {id, url}'
+      - name: Fall back to Pages
+        if: inputs.operation == 'pages-fallback'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          read -ra routes <<<"$PRODUCTION_ROUTES"
+          scripts/workers-site.sh fallback "$PRODUCTION_WORKER" "${routes[@]}"

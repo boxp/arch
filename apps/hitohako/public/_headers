@@ -4,9 +4,12 @@
 # bundle and the hero illustration hitohako-hero-<hash>.*) never change under
 # the same URL and may be cached for a year. "! Cache-Control" drops the /* value
 # first: Workers Static Assets would otherwise join both values (BOXP-876).
+# Pages added nosniff and Referrer-Policy by itself; Workers Static Assets does not (BOXP-876).
 /*
   X-Robots-Tag: noindex, nofollow
   Cache-Control: public, max-age=0, must-revalidate
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
 
 /_astro/*
   ! Cache-Control
