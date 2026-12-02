@@ -9481,7 +9481,8 @@
                           (fs/delete-if-exists (fs/path box "layout.edn"))
                           (fs/delete box))]
        (write-edn-file! (fs/path box "layout.edn")
-                        {:run-path (str run-path)
+                        ;; Absolute: the pass that puts it back may start elsewhere.
+                        {:run-path (str (fs/absolutize run-path))
                          :checkouts (mapv (fn [{:keys [path admin]}]
                                             {:rel (str (fs/relativize run-path path))
                                              :admin (some-> admin str)})

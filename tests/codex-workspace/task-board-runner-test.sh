@@ -4163,10 +4163,10 @@ EOF
     fail "prune-workspaces after a late file failed"
   [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
 
-  # BOXP-320..349: what changes between the last checks and the rename that
+  # BOXP-320..350: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
-  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347 BOXP-348 BOXP-349; do
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347 BOXP-348 BOXP-349 BOXP-350; do
     add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
@@ -4451,17 +4451,20 @@ EOF
       ;; A relative board root: cut off, put back by the next pass, deleted.
       (let [relative (str (fs/relativize (fs/cwd) (fs/real-path (root))))]
         (with-redefs [root (fn [] relative)]
-          (let [run (fs/path (workspaces-dir) "BOXP-348" (env "TEST_OLD"))
-                delete! #(delete-run-workspace! ctx run (run-identity run) (checkouts-of run))]
+          (doseq [[t restore!] {"BOXP-348" restore-quarantined-runs!
+                                ;; The next pass starts elsewhere, with the same root as an absolute path.
+                                "BOXP-350" #(assert (= 0 (:exit (command-result ["env" "-C" "/" "bb" "-e" "(System/setProperty \"babashka.file\" \"/tmp/load-runner.bb\") (load-file (System/getenv \"TEST_RUNNER\")) (restore-quarantined-runs!)"]))))}
+                  :let [run (fs/path (workspaces-dir) t (env "TEST_OLD"))
+                        delete! #(delete-run-workspace! ctx run (run-identity run) (checkouts-of run))]]
             (assert (and (fs/relative? run) (fs/exists? run)))
             (with-redefs [restore-quarantined-run! (fn [_] "cut off")
                           delete-quarantined-run! (fn [& _] "cut off")]
               (assert (= "cut off cut off" (delete!))))
             (assert (not (fs/exists? run)))
-            (restore-quarantined-runs!)
-            (assert (= [] (boxes)) "BOXP-348 left in quarantine")
+            (restore!)
+            (assert (= [] (boxes)) (str t " left in quarantine"))
             (assert (fs/exists? (fs/path run "scratch/clone/nested/.git")))
-            (usable "BOXP-348")
+            (usable t)
             (assert (nil? (delete!)))
             (assert (not (fs/exists? run))))))
       ;; The reason of a lock could not be written before (see above): no lock
