@@ -4168,10 +4168,10 @@ EOF
     fail "prune-workspaces after a late file failed"
   [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
 
-  # BOXP-320..344: what changes between the last checks and the rename that
+  # BOXP-320..348: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
-  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-344; do
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-344 BOXP-345 BOXP-346 BOXP-347 BOXP-348; do
     add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
@@ -4384,6 +4384,34 @@ EOF
         (assert (registered? copy))
         (assert (str/includes? (git "status" "--porcelain") "A  staged.txt"))
         (assert (not (str/includes? (:out (command-result ["git" "--git-dir" common "worktree" "list" "--porcelain"])) "task-board prune"))))
+      ;; A new checkout uses the registration through the same .git file, at the
+      ;; old path (also one that staged nothing, or is found after a cut off) or
+      ;; elsewhere: lock and gitdir stay as they were, and so does what it staged.
+      (doseq [[t place stage? cut?] [["BOXP-345" :path true false] ["BOXP-346" :path false false]
+                                     ["BOXP-347" :path true true] ["BOXP-348" :aside true false]]]
+        (let [from (fs/path (run-of t) wt) pointer (slurp (str (fs/path from ".git")))
+              at (if (= :path place) from (aside t)) real drop-worktree-registration!
+              git (fn [& args] (let [r (command-result (into ["git" "-C" (str at)] args))]
+                                 (assert (= 0 (:exit r)) (str t (pr-str r)))
+                                 (:out r)))
+              result (with-redefs [drop-worktree-registration!
+                                   (fn [box i checkout]
+                                     (fs/create-dirs at)
+                                     (spit (str (fs/path at ".git")) pointer)
+                                     (when stage?
+                                       (spit (str (fs/path at "staged.txt")) "staged")
+                                       (git "add" "staged.txt"))
+                                     (if cut?
+                                       (do (fs/move (:admin checkout) (taken-registration box i (:admin checkout) ""))
+                                           (throw (ex-info "cut off" {})))
+                                       (real box i checkout)))]
+                       (attempt t (fn [_])))]
+          (assert (= (= :path place) (some? result)) (str t (pr-str result)))
+          (restore-quarantined-runs!)
+          (assert (= [] (boxes)) t)
+          (assert (registered? from) t)
+          (assert (= stage? (str/includes? (git "status" "--porcelain") "A  staged.txt")) t)
+          (assert (not (str/includes? (:out (command-result ["git" "--git-dir" common "worktree" "list" "--porcelain"])) "task-board prune")) t)))
       ;; The source repository is on another filesystem than the quarantine.
       (when (fs/writable? "/dev/shm")
         (let [far (fs/create-temp-dir {:dir "/dev/shm"}) repo (fs/path far "repo") run (run-of "BOXP-343")]

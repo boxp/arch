@@ -9304,9 +9304,24 @@
                      "sh" (str ticket-dir) real (relative from) (relative to)])
     (not (fs/exists? from {:nofollow-links true}))))
 
+(defn registration-contents
+  "What every file of a registration is, except git's worktree lock. git replaces
+  a file it changes, so any use that writes (git add, commit) shows up here."
+  [admin]
+  (let [found (atom [])]
+    (fs/walk-file-tree admin
+                       {:visit-file (fn [p _]
+                                      (let [rel (str (fs/relativize admin p))]
+                                        (when (not= "locked" rel)
+                                          (swap! found conj [rel (fs/get-attribute p "unix:ino" {:nofollow-links true})
+                                                             (fs/get-attribute p "size" {:nofollow-links true})
+                                                             (str (fs/get-attribute p "lastModifiedTime" {:nofollow-links true}))])))
+                                      :continue)})
+    (vec (sort @found))))
+
 (defn worktree-registration
-  "The registration directory a worktree's `.git` file names, with the text of
-  both links as read; nil unless it belongs to `common-dir` and names this very
+  "The registration directory a worktree's `.git` file names, with its contents
+  and the text of both links as read; nil unless it belongs to `common-dir` and names this very
   checkout back. git may write either link relative to the directory it is in."
   [checkout common-dir]
   (try
@@ -9319,7 +9334,7 @@
       (when (and (= (fs/parent admin) (fs/path (fs/real-path common-dir) "worktrees"))
                  (= ".git" (fs/file-name back))
                  (= (fs/real-path (fs/parent back)) (fs/real-path checkout)))
-        {:admin admin :git-file git-file :gitdir gitdir}))
+        {:admin admin :git-file git-file :gitdir gitdir :contents (registration-contents admin)}))
     (catch Exception _ nil)))
 
 (defn names-registration?
@@ -9362,15 +9377,20 @@
 
 (defn settle-registration!
   "Deletes a registration that was taken away when it still is the one `box`
-  locked and inspected (a `git worktree repair` can make it that of another
-  checkout, lock and all); anything else goes back to its place. Only what has
-  been verified gets the name that is deleted whatever is left of it."
-  [box i {:keys [path admin gitdir]}]
+  locked and inspected and nothing is at the checkout's path: a `git worktree
+  repair`, or a new checkout with the same `.git` file, can make it that of
+  another checkout, lock and all. Anything else goes back to its place. git
+  cannot use it while it is away, so this cannot change after the look. Only
+  what has been verified gets the name that is deleted whatever is left of it."
+  [box i {:keys [path admin gitdir contents]}]
   (let [taken (taken-registration box i admin "")
         verified (taken-registration box i admin "-verified")
         exists? #(fs/exists? % {:nofollow-links true})]
     (when (exists? taken)
-      (if (and gitdir (locked-by-box? box taken) (= gitdir (slurp (str (fs/path taken "gitdir")))))
+      (if (and gitdir (locked-by-box? box taken)
+               (= gitdir (slurp (str (fs/path taken "gitdir"))))
+               (= contents (registration-contents taken))
+               (not (exists? path)))
         (fs/move taken verified {:atomic-move true})
         (if (exists? admin)
           (throw (ex-info (str "registration-taken path=" taken) {}))
@@ -9514,9 +9534,9 @@
                           (fs/delete box))]
        (write-edn-file! (fs/path box "layout.edn")
                         {:run-path (str run-path)
-                         :checkouts (mapv (fn [{:keys [path admin gitdir]}]
+                         :checkouts (mapv (fn [{:keys [path admin gitdir contents]}]
                                             {:path (str path) :rel (str (fs/relativize run-path path))
-                                             :admin (some-> admin str) :gitdir gitdir})
+                                             :admin (some-> admin str) :gitdir gitdir :contents contents})
                                           checkouts)})
        (let [reason (try
                       (or (when (or (nil? identity) (not= identity (run-identity run-path))) replaced)
