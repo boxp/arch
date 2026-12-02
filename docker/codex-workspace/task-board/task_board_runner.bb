@@ -3188,7 +3188,7 @@
 (def spec-first-standard-note "Projects/lean-spec-driven-testing/standard.md")
 (def spec-index-module-path "/opt/codex-workspace/task-board/spec_index.bb")
 
-(declare waiting-lane-enabled?)
+(declare waiting-lane-enabled? blocked-owner-only?)
 (def legacy-result-marker-contract
   "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, or TASK_BOARD_RESULT: blocked\nWhen returning blocked, also add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\nIf you return blocked only because time must pass (observation window, scheduled job, rollout), also add exactly one line TASK_BOARD_RECHECK_AT: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead; the runner stores a recheck reservation and hands the card back to you as blocked-retry at that time without Owner action. Do not register your own cron for it.\n")
 
@@ -3200,8 +3200,15 @@
   (if-not (waiting-lane-enabled?)
     legacy-result-marker-contract
     (str "End your final message with exactly one marker line: TASK_BOARD_RESULT: done, TASK_BOARD_RESULT: continue, TASK_BOARD_RESULT: waiting, or TASK_BOARD_RESULT: blocked\n"
-         "Return waiting when the work can only continue after a condition the runner checks by itself: a time (observation window, scheduled job, rollout) or other tickets reaching Done. Add TASK_BOARD_WAIT_UNTIL: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead and/or TASK_BOARD_WAIT_FOR: BOXP-N[, BOXP-M] (at most 5 tickets, optionally TASK_BOARD_WAIT_DEADLINE: <UTC ISO-8601 instant> between 1 hour and 14 days ahead; without it the deadline is 14 days). The card moves to Waiting with you as assignee, no one is notified, and the runner hands it back to you once when every condition holds; a dependency still open at the deadline goes to the Owner instead. Before returning waiting, append to Notes what you wait for and what the next run checks. Do not register your own cron for it.\n"
-         "Return blocked only when the Owner must decide, accept or act (or the work is outside the approved scope, or failed in a way you cannot recover): add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\n")))
+         "Return waiting when the work can only continue after a condition the runner checks by itself: a time (observation window, scheduled job, rollout) or other tickets reaching Done. Add TASK_BOARD_WAIT_UNTIL: <UTC ISO-8601 instant> between 5 minutes and 14 days ahead and/or TASK_BOARD_WAIT_FOR: BOXP-N[, BOXP-M] (at most 5 tickets, optionally TASK_BOARD_WAIT_DEADLINE: <UTC ISO-8601 instant> between 1 hour and 14 days ahead; without it the deadline is 14 days). The card moves to Waiting with you as assignee, no one is notified, and the runner hands it back to you once when every condition holds; "
+         (if (blocked-owner-only?)
+           "a dependency still open at the deadline, or deleted, hands the card back to you as Ready: then proceed without it, wait again with a new deadline, or return blocked owner-decision if only the Owner can settle it. "
+           "a dependency still open at the deadline goes to the Owner instead. ")
+         "Before returning waiting, append to Notes what you wait for and what the next run checks. Do not register your own cron for it.\n"
+         (if (blocked-owner-only?)
+           (str "Waiting on an external system or person that needs no Owner action is waiting, not blocked: give a time if you know one (a blocked external-hold without a time is turned into waiting for 24 hours). A run whose process fails is handed back to you after 1 hour (after the usage-limit reset when a limit stopped it).\n"
+                "Return blocked only when only the Owner can act (a decision, acceptance, input, physical check or permission; work outside the approved scope; raising a retry or budget limit): add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\n")
+           "Return blocked only when the Owner must decide, accept or act (or the work is outside the approved scope, or failed in a way you cannot recover): add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\n"))))
 
 (defn spec-first-contract-prompt
   "BOXP-673: the standard order of work for new behaviour and behaviour changes. It asks
@@ -3247,11 +3254,16 @@
        "- continue: approved work remains and you can keep going. The runner evaluates the PR gates (draft, mergeability, CI, codex review) for every PR URL in your final message; on a pass the card returns to Ready with the same assignee and you continue in the next run without waiting for a person.\n"
        "- Code review, fixes, merge, and deployment/verification inside the approved scope are part of this work. Merge only after the gates passed for the PR's current head and you confirmed approved scope, latest head, required CI, branch protection, and no unresolved P0/P1; GitHub mergeable=true alone is not enough.\n"
        "- done: the original request's goal is demonstrated with evidence. A merge alone does not prove deployment or acceptance. If the work became unnecessary or moved to a successor, say so with the reason and successor; do not present it as achieved.\n"
-       "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an external dependency, an unrecoverable failure or a finite retry limit. Before returning it, append to Notes: reason, required input or clearing condition, who resolves it, and the next action after it clears. 'PR created', 'reported', or fixable review findings are not blockers.\n"
+       (if (and (waiting-lane-enabled?) (blocked-owner-only?))
+         "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an unrecoverable failure or a finite retry limit (waiting on an external system or person is waiting). "
+         "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an external dependency, an unrecoverable failure or a finite retry limit. ")
+       "Before returning it, append to Notes: reason, required input or clearing condition, who resolves it, and the next action after it clears. 'PR created', 'reported', or fixable review findings are not blockers.\n"
        "- Outside the approved scope, or anything needing new permission, billing or an unapproved production change: do not perform it; return blocked.\n"
        "- Do not return continue just to wait for time to pass or an outside event: the next run starts right away and automatic continuations are limited. "
        (if (waiting-lane-enabled?)
-         "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when the Owner or an outside person must act.\n"
+         (if (blocked-owner-only?)
+           "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when only the Owner can act.\n"
+           "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when the Owner or an outside person must act.\n")
          "Return blocked and give the clearing condition.\n")))
 
 (defn continuation-gate-prompt
@@ -11549,6 +11561,27 @@
           ;; BOXP-903 (spec 14, flag CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY): expected
           ;; values come from the spec 14 table, not from the implementation.
           (check "BOXP-903: flag is off by default" (not (blocked-owner-only?)))
+          ;; BOXP-903 第6段 (spec 14): the agent contract follows the flag. Expected
+          ;; phrases come from the spec example, not from the implementation.
+          (let [off-s3 (with-redefs [waiting-lane-enabled? (constantly true)] (str (result-marker-contract) (lane-contract)))
+                on-s3 (with-redefs [waiting-lane-enabled? (constantly true) blocked-owner-only? (constantly true)]
+                        (str (result-marker-contract) (lane-contract)))
+                legacy (with-redefs [waiting-lane-enabled? (constantly false) blocked-owner-only? (constantly true)]
+                         (result-marker-contract))]
+            (check "BOXP-903 第6段: flag on says an overdue dependency returns to the agent as Ready"
+                   (and (str/includes? on-s3 "hands the card back to you as Ready")
+                        (not (str/includes? on-s3 "goes to the Owner instead"))))
+            (check "BOXP-903 第6段: flag on reserves blocked for what only the Owner can clear"
+                   (and (str/includes? on-s3 "only the Owner can act")
+                        (not (str/includes? on-s3 "an external dependency,"))
+                        (str/includes? on-s3 "TASK_BOARD_RESULT: waiting")
+                        (str/includes? on-s3 "TASK_BOARD_WAIT_REASON: owner-decision")))
+            (check "BOXP-903 第6段: flag off keeps the S3 wording"
+                   (and (str/includes? off-s3 "goes to the Owner instead")
+                        (str/includes? off-s3 "an external dependency,")
+                        (str/includes? off-s3 "the Owner or an outside person must act")
+                        (not (str/includes? off-s3 "hands the card back to you as Ready"))))
+            (check "BOXP-903 第6段: Waiting off keeps the legacy wording" (= legacy-result-marker-contract legacy)))
           (with-redefs [blocked-owner-only? (constantly true)]
             (let [consumed {"BOXP-1" {:lane :waiting :state :consumed :consumed-run-id "run-2" :chain (recheck-max-chain)}}]
               (check "BOXP-903 C5'/例(a): external-hold without a time waits 24h as fallback"
