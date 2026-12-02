@@ -168,7 +168,13 @@ jobs:
             done
           fi
           if [ "$ok" != 1 ]; then
-            [ -n "$PREVIOUS_VERSION" ] || scripts/workers-site.sh fallback "$PRODUCTION_WORKER" "${routes[@]}" || true
+            # A failed check must not leave the new version serving: go back to the previous version,
+            # or on the first deploy remove the routes so the hostname(s) go back to Pages.
+            if [ -n "$PREVIOUS_VERSION" ]; then
+              scripts/workers-site.sh rollback "$PRODUCTION_WORKER" "$PREVIOUS_VERSION" || echo "rollback to $PREVIOUS_VERSION FAILED; run promote rollback by hand" >&2
+            else
+              scripts/workers-site.sh fallback "$PRODUCTION_WORKER" "${routes[@]}" || echo "route removal FAILED; run promote pages-fallback by hand" >&2
+            fi
             exit 1
           fi
 
