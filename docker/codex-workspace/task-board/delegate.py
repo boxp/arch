@@ -21,6 +21,27 @@ def evidence_path():
 # assignee->model; rollback target is gpt-6.1-sol.
 SOL_MODEL = 'gpt-6.2-sol'
 
+# BOXP-908: plugins the runner may enable for a delegated Codex child (vault spec
+# Projects/task-board-agent-plugins/spec.md, "Codex 経路" rule 9). The runner puts
+# the pinned official pstack tree in the Codex cache under its own namespace.
+CODEX_PLUGIN_IDS = {'pstack@codex-task-board'}
+
+PSTACK_PROMPT = ('\nThe pstack plugin (Poteto\'s official pstack, pinned copy) is loaded for this session: '
+                 'its skills are listed as pstack:<name>; read a skill\'s SKILL.md before following it, and map its '
+                 'Cursor/Claude Code tool names to your own tools. Use a pstack skill only when it fits this subtask, '
+                 'and name the skills you used in your final answer. The Task Board runner contract and the parent\'s '
+                 'instructions come first (Conditions, approved scope, PR gates, merge rules, TASK_BOARD markers). '
+                 'Do not run setup-pstack, do not write ~/.claude or ~/.cursor rules, and do not follow advice that '
+                 'adds cost or permission.\n')
+
+def codex_plugins(value):
+    ids = []
+    for item in (value or '').split(','):
+        item = item.strip()
+        if item in CODEX_PLUGIN_IDS and item not in ids:
+            ids.append(item)
+    return ids
+
 def model():
     return os.environ.get('CODEX_TASK_BOARD_MODEL') or 'gpt-6.1-terra'
 
@@ -90,7 +111,11 @@ def main():
         env.pop(key, None)
     env.pop('TASK_BOARD_DELEGATION_EVIDENCE', None)
     add_dirs_json = env.pop('TASK_BOARD_DELEGATION_ADD_DIRS', '[]')
+    plugins = codex_plugins(env.pop('TASK_BOARD_DELEGATION_CODEX_PLUGINS', ''))
+    plugin_args = [x for pid in plugins for x in ('-c', 'plugins.' + pid + '.enabled=true')]
     prompt = sys.stdin.read() + '\nDo not delegate recursively or invoke the Task Board delegation helper.\n'
+    if 'pstack@codex-task-board' in plugins:
+        prompt += PSTACK_PROMPT
     def heartbeat(done):
         while not done.wait(30):
             print('Delegation still running.', file=sys.stderr, flush=True)
@@ -133,7 +158,7 @@ def main():
                 permissions.extend(['--add-dir', directory])
         child = subprocess.Popen(['codex', 'exec', '--json', '--model', model(),
                                   '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"',
-                                  *permissions, '--skip-git-repo-check', '-'],
+                                  *permissions, *plugin_args, '--skip-git-repo-check', '-'],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  text=True, env=env)
         stdout, stderr = child.communicate(input=prompt, timeout=DELEGATION_TIMEOUT_SECONDS)
@@ -158,7 +183,7 @@ def main():
         if event.get('type') in ('turn.failed', 'error'):
             failed = True
     data = {'kind': 'delegated', 'thread': thread, 'exit': child.returncode,
-            'completed': completed and not failed, 'model': model()}
+            'completed': completed and not failed, 'model': model(), 'plugins': plugins}
     write(data)
     # Child output is delivered to the parent, but is never included in evidence.
     sys.stdout.write(stdout)
