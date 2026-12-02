@@ -9025,6 +9025,14 @@ test_handoff_review_regressions() {
   assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
   assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
   assert_file_contains "${vault}/Tickets/${id}.md" 'H2 結果が gate 通過済みの continue'
+  # H2 reads the marker before normalization: the retired `review` spelling
+  # carries no handoff (codex review of arch#16000).
+  id=BOXP-870
+  handoff_setup "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 枠切れ\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: review' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick1b" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'H2 結果が gate 通過済みの continue'
   # The PR gate retry history stays with the ticket across a handoff, and the
   # handoff record is one Notes bullet that starts with its marker.
   id=BOXP-867
@@ -9046,6 +9054,18 @@ test_handoff_review_regressions() {
   assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
   assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
   assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-unapproved'
+  # The card carries no assignee:: (an older card): the helper still refuses
+  # any lane update of the run's own ticket, since it would write a new rev
+  # (codex review of arch#16000). A note-only update is still allowed.
+  id=BOXP-871
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: handoff]] #ticket status::in-progress"
+  write_ticket "${vault}" "${id}" in-progress codex
+  PATH="${bin}:$PATH" CODEX_FAKE_HOOK="bb '${HELPER}' update ${id} --vault '${vault}' --note 'progress' >/dev/null 2>'${tmp}/note-err'; echo \$? >'${tmp}/note-exit'; sed -i -E 's/ assignee::[^ ]+//' '${vault}/Boards/Task Board.md'; sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'; bb '${HELPER}' update ${id} --vault '${vault}' --lane Ready >/dev/null 2>'${tmp}/helper-err-871'; echo \$? >'${tmp}/helper-exit-871'" \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick4" 2>&1
+  [[ "$(cat "${tmp}/note-exit")" == 0 ]] || fail "helper refused a note-only update: $(cat "${tmp}/note-err")"
+  [[ "$(cat "${tmp}/helper-exit-871")" == 4 ]] || fail "helper did not refuse the lane update of a card without assignee: $(cat "${tmp}/helper-exit-871")"
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
 }
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.

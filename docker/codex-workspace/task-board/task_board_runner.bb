@@ -3936,6 +3936,14 @@
   (when-let [[_ value] (re-find #"(?im)^TASK_BOARD_RESULT:\s*(done|continue|review|blocked|waiting)\s*$" (or text ""))]
     (normalize-result value)))
 
+(defn explicit-continue-marker?
+  "H2 (BOXP-918): the final message has exactly one `TASK_BOARD_RESULT:` line
+  and it is literally `continue`, read before any normalization. The retired
+  `review`, a missing marker defaulted to continue, or two result lines never
+  carry a handoff (fail-closed; codex review of arch#16000)."
+  [text]
+  (= ["continue"] (mapv second (re-seq #"(?im)^TASK_BOARD_RESULT:[ \t]*([^\r\n]*?)[ \t]*$" (or text "")))))
+
 (defn wait-reason-marker [text]
   (some-> (re-find #"(?im)^TASK_BOARD_WAIT_REASON:\s*(owner-decision|external-hold|new-scope|agent-recoverable)\s*$" (or text "")) second str/lower-case))
 
@@ -7922,6 +7930,15 @@
        distinct
        vec))
 
+(defn handoff-name-label
+  "How an assignee value from a final message or a hand-edited ticket is shown
+  in Notes, summaries and notifications: the name itself only when it is one
+  the runner knows (a supported assignee or boxp), otherwise `<不正な値>`. An
+  allowlist, not a character check: any other text (a token, a URL) is never
+  copied into the shared ticket (fail-closed; codex review of arch#16000)."
+  [v]
+  (if (and (string? v) (valid-end-assignee? v)) v "<不正な値>"))
+
 (defn handoff-reason-marker
   "The text of the last `TASK_BOARD_HANDOFF_REASON:` line, or nil."
   [text]
@@ -8047,7 +8064,7 @@
                 (and quota-hold? (quota-hold? h)) (conj "H8"))]
     (cond
       (empty? hs) {:kind :normal}
-      (seq rules) {:kind :handoff-refused :to (str/join "," hs) :rules rules}
+      (seq rules) {:kind :handoff-refused :to (str/join "," (map handoff-name-label hs)) :rules rules}
       :else (cond-> {:kind :handoff :to h :chain (inc chain) :reason handoff-reason}
               (get basis h) (assoc :basis (get basis h))))))
 
@@ -8171,7 +8188,7 @@
 
 (defn assignment-block-note [{:keys [kind from to rules unguarded?]}]
   ;; `to` can come from the final message: never copy it unless it is a name.
-  (let [safe #(if (and (string? %) (re-matches #"[A-Za-z0-9._@,-]{1,64}" %)) % "<不正な値>")
+  (let [safe #(if (string? %) (str/join "," (map handoff-name-label (str/split % #"," -1))) "<不正な値>")
         from (safe from) to (safe to)
         kind (if (and (= :unapproved kind) unguarded?) :unapproved-unguarded kind)]
   (case kind
@@ -8315,6 +8332,13 @@
   transition instead of reading the new card revision as an external update
   (codex review of arch#15920). The record is removed last."
   [ticket-id record {:keys [rev status assignee note-marker note event-from] :as target}]
+  ;; Every path that writes a planned target (the end of a run, its exception
+  ;; path, the resume check) re-checks here that no newer revision came in
+  ;; since the plan: the Owner's newer instruction is never overwritten by an
+  ;; old plan (fail-closed; codex review of arch#16000). The record is kept,
+  ;; so the resume check drops the plan and judges again.
+  (when-not (resume-plan-current? ticket-id target)
+    (throw (ex-info "a newer revision arrived after the transition was planned; the plan is not written" {})))
   ;; A transition planned after a failed end-of-run Blocked write carries its
   ;; Owner event; a failure here keeps the record (the dedupe keeps one event).
   (when event-from
@@ -9054,7 +9078,7 @@
                                             ;; H2 needs an explicit `TASK_BOARD_RESULT: continue`:
                                             ;; a missing marker is only defaulted to continue
                                             ;; for the lane (codex review of arch#16000).
-                                            :continue-ready? (and (= "continue" intended) (= "continue" (normalize-result result))
+                                            :continue-ready? (and (= "continue" intended) (explicit-continue-marker? last-message)
                                                                   (= "ready" next-status)
                                                                   (not idle-timeout?) (:ok? review-gate))})
                                    @docs-applied? (docs-applied-transition assignee))
@@ -9074,7 +9098,7 @@
                   (do (record-superseded! ticket-id run-id action assignee effective-lane result exit review-gate (:revision transition))
                       ;; BOXP-918 (H4-1): the Owner's update during the run wins.
                       (when-let [h (seq (remove #(= assignee %) (handoff-markers last-message)))]
-                        (append-note! ticket-id (str "本人の再割当てを優先し HANDOFF（→ " (str/join "," (map #(if (re-matches #"[A-Za-z0-9._@-]{1,64}" %) % "<不正な値>") h))
+                        (append-note! ticket-id (str "本人の再割当てを優先し HANDOFF（→ " (str/join "," (map handoff-name-label h))
                                                      "）は使わない（run " run-id "）。"))))
                   (:direct? transition)
                   (record-direct-handoff! ticket-id run-id action assignee effective-lane result exit review-gate transition)

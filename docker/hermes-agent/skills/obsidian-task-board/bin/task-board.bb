@@ -42,22 +42,22 @@
   (System/exit 1))
 
 (defn refuse-own-handoff!
-  "BOXP-826: a Task Board worker does not change the assignee of the ticket it
-  is running (CODEX_TASK_BOARD_RUN_ID and CODEX_TASK_BOARD_TICKET are set by the
-  runner). The handoff goes through TASK_BOARD_HANDOFF and its reason, which
-  the runner checks (BOXP-918). A ticket whose assignee was already changed by
-  hand (it differs from its card) is refused too: a lane update would copy it
-  onto the card with a new revision, which the runner reads as the Owner's
-  (codex review of arch#16000)."
-  [id current requested card-assignee]
-  (when (and (or (and requested (not= requested current))
-                 (and (not (str/blank? card-assignee)) (not (str/blank? current))
-                      (not= card-assignee current)))
+  "BOXP-826 / BOXP-918: inside a Task Board run (CODEX_TASK_BOARD_RUN_ID and
+  CODEX_TASK_BOARD_TICKET are set by the runner) the helper never writes a new
+  revision of the run's own ticket. A new revision is how the runner tells the
+  Owner's assignment, so any operation that would write one (an assignee
+  change, a lane or status change, request-codex) is refused, whatever the
+  ticket or card says: a hand edit of the ticket's assignee followed by a lane
+  update can no longer be copied onto the card as the Owner's (fail-closed;
+  codex review of arch#16000). The handoff goes through TASK_BOARD_HANDOFF and
+  its reason, which the runner checks; the runner moves the card itself."
+  [id requested new-rev?]
+  (when (and new-rev?
              (seq (System/getenv "CODEX_TASK_BOARD_RUN_ID"))
              (= id (System/getenv "CODEX_TASK_BOARD_TICKET")))
     (binding [*out* *err*]
-      (println (str "refused: " id " is the ticket of this Task Board run; its assignee is not changed from inside the run. "
-                    "To hand the remaining work to " requested ", end with TASK_BOARD_HANDOFF: " requested
+      (println (str "refused: " id " is the ticket of this Task Board run; the run does not change its assignee or lane. "
+                    "To hand the remaining work to another worker, end with TASK_BOARD_HANDOFF: " (or requested "<name>")
                     ", TASK_BOARD_HANDOFF_REASON: <reason> and TASK_BOARD_RESULT: continue; the runner checks it "
                     "(gates, the ticket's Conditions, the handoff chain limit) and moves the card itself.")))
     (System/exit 4)))
@@ -749,7 +749,6 @@
                           (die "update --plan changes existing TD items; use --force-plan to override"))))
                   board (read-text bpath)
                   old-card (card-for board id)
-                  _ (refuse-own-handoff! id (:assignee ticket) (:assignee opts) (:assignee old-card))
                   lane (or (some-> (:lane opts) require-lane) (:lane old-card) (status->lane (:status ticket)) "Backlog")
                   ;; BOXP-883: an edit without --lane keeps a Waiting card in Waiting.
                   status (or (card-lanes lane) (lanes (require-lane lane)))
@@ -763,6 +762,7 @@
                   reassigned? (or (not= lane (:lane old-card))
                                   (not= status (:status ticket))
                                   (and (:assignee opts) (not= (:assignee opts) (:assignee ticket))))
+                  _ (refuse-own-handoff! id (:assignee opts) reassigned?)
                   rev (if reassigned? (new-rev) (or (:rev ticket) (:rev old-card)))
                   updates {:rev rev :append-note (:note opts) :note-source (or (:source opts) "hermes-agent")
                            :title (:title opts)
@@ -824,7 +824,7 @@
             (let [ticket (ticket-data vault id)
                   board (read-text bpath)
                   old-card (card-for board id)
-                  _ (refuse-own-handoff! id (:assignee ticket) "codex" (:assignee old-card))
+                  _ (refuse-own-handoff! id "codex" true)
                   status (lanes lane)
                   rev (new-rev)
                   new-ticket (apply-ticket-update ticket {:rev rev :status status

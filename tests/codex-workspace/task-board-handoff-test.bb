@@ -452,5 +452,52 @@
           (with-redefs [pending-assignment-check? (constantly false)]
             (is (empty? (candidate-cards)))))))))
 
+;; codex review of arch#16000 (third round). Expected values from spec.md
+;; 「担当の判断による別モデルへの引き継ぎ」: H2 needs an explicit continue, only
+;; known names are copied, and no plan overwrites a newer revision.
+
+(deftest h2-reads-the-raw-result-marker
+  (is (true? (explicit-continue-marker? "x\nTASK_BOARD_HANDOFF: codex\nTASK_BOARD_RESULT: continue")))
+  (testing "the retired review spelling, a missing marker or two result lines carry no handoff"
+    (is (false? (explicit-continue-marker? "TASK_BOARD_RESULT: review")))
+    (is (false? (explicit-continue-marker? "TASK_BOARD_HANDOFF: codex")))
+    (is (false? (explicit-continue-marker? "TASK_BOARD_RESULT: continue\nTASK_BOARD_RESULT: done")))
+    (is (false? (explicit-continue-marker? "see `TASK_BOARD_RESULT: continue`")))))
+
+(deftest only-known-names-are-copied
+  (let [token (str "ghp_" (apply str (repeat 36 "A")))]
+    (is (= "codex-sol" (handoff-name-label "codex-sol")))
+    (is (= "boxp" (handoff-name-label "boxp")))
+    (is (= "<不正な値>" (handoff-name-label token)) "a token passes a character check but is not a known name")
+    (is (= "<不正な値>" (handoff-name-label "claude-opsu")))
+    (is (= "<不正な値>" (:to (decide {:handoffs [token]}))) "the refused value is not kept as written")
+    (let [note (assignment-block-note {:kind :handoff-refused :from "codex" :to (str "codex," token) :rules ["H1"]})]
+      (is (not (str/includes? note token)))
+      (is (str/includes? note "codex,<不正な値>")))
+    (is (not (str/includes? (assignment-block-note {:kind :invalid :from "codex" :to token}) token)))))
+
+(deftest planned-handoff-does-not-overwrite-a-newer-revision
+  (let [{:keys [vault state]} (resume-fixture)
+        record (str state "/assignment-runs/BOXP-1.edn")
+        board (str vault "/Boards/Task Board.md")
+        ticket (str vault "/Tickets/BOXP-1.md")]
+    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+    (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
+                  record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+      (binding [*err* (java.io.StringWriter.)]
+        (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 1 :basis-ids #{}})
+        ;; The first write failed; the Owner then saves a new assignee and rev
+        ;; with the helper before the exception path runs.
+        (spit board (str/replace (slurp board) "assignee::codex-sol" "assignee::claude-opus rev::owner-1"))
+        (spit ticket (str/replace (slurp ticket) "assignee: codex-sol" "assignee: claude-opus\nboard_rev: owner-1"))
+        (is (false? (finish-planned-handoff! "BOXP-1" "r1")) "the old plan is not written")
+        (is (re-find #"(?m)^assignee: claude-opus$" (slurp ticket)) "the Owner's assignee stays")
+        (is (re-find #"assignee::claude-opus rev::owner-1" (slurp board)))
+        (is (fs/exists? record) "the record stays for the resume check")
+        (testing "the resume check drops the plan and keeps the Owner's assignment"
+          (resume-assignment-check! "BOXP-1" {:run-id "r2"})
+          (is (re-find #"(?m)^assignee: claude-opus$" (slurp ticket)))
+          (is (not (str/includes? (slurp ticket) "移譲記録: ticket=BOXP-1; run=r1"))))))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
