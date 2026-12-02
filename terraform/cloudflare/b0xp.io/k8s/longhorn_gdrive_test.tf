@@ -2,7 +2,9 @@
 # longhorn-gdrive-test.b0xp.io, used once to enter the dedicated OAuth client and
 # consent to Google Drive drive.file for the Longhorn -> rclone capacity test.
 # The page (lolice argoproj/longhorn-gdrive-test) stores the client and the rclone
-# token in SSM server-side and never shows them. Remove this file after the test.
+# token server-side in Kubernetes Secrets of its own namespace (no AWS IAM key or
+# SSM, so no secret enters the Terraform state) and never shows them. Remove this
+# file after the test.
 #
 # Same three layers as codex_auth.tf:
 # 1. Access: the Owner's email AND a login through the existing GitHub IdP.
