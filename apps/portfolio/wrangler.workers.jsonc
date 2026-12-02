@@ -22,6 +22,17 @@
       "workers_dev": false,
       "preview_urls": false,
       "routes": [{ "pattern": "portfolio-stage.b0xp.io/*", "zone_name": "b0xp.io" }]
+    },
+    // b0xp.io and www.b0xp.io (both serve the same site; www is not redirected, same as Pages).
+    // The Pages project shanghai keeps its custom domains and DNS: removing these routes falls back to it.
+    "production": {
+      "name": "boxp-portfolio",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [
+        { "pattern": "b0xp.io/*", "zone_name": "b0xp.io" },
+        { "pattern": "www.b0xp.io/*", "zone_name": "b0xp.io" }
+      ]
     }
   }
 }
