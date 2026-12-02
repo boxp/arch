@@ -23,20 +23,11 @@ set -euo pipefail
 
 HOST_PROJECT="${1:-boxp-terraform-ci}"
 HOST_PROJECT_NAME="Terraform CI"
-POOL_ID="github-actions"
-PROVIDER_ID="boxp-arch"
 PLAN_SA_ID="tfaction-plan"
 APPLY_SA_ID="tfaction-apply"
-# boxp/arch と boxp の不変 ID（名前の付け替えで別リポジトリが同名になっても通さない）
-GITHUB_REPOSITORY_ID="755165769"
-GITHUB_REPOSITORY_OWNER_ID="1819576"
-# apply 用 SA を借りられる唯一の経路（BOXP-902）。main への push で動いた apply.yaml のジョブだけが
-# "trusted" になる。main の workflow_dispatch / schedule、main push で動く他のワークフロー
-# （apply-ansible.yml など）、PR・他ブランチは "untrusted"。job_workflow_ref はジョブ定義のファイルと ref。
-# 名前（boxp/arch）を含むが、Provider の attribute condition で不変 ID も照合しているので、
-# 改名後の別リポジトリは通らない（改名すると apply が止まる側に倒れる）。grant-project.sh はこの式を照合する。
-APPLY_WORKFLOW_REF="boxp/arch/.github/workflows/apply.yaml@refs/heads/main"
-TF_APPLY_EXPR="(assertion.event_name == 'push' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == '${APPLY_WORKFLOW_REF}') ? 'trusted' : 'untrusted'"
+# Provider の ID・不変 ID・apply 用 SA を借りられる唯一の経路（TF_APPLY_EXPR）は grant-project.sh と共有する。
+# shellcheck source=terraform/google/apply-path.sh
+source "$(dirname "${BASH_SOURCE[0]}")/apply-path.sh"
 
 log() { printf '[bootstrap] %s\n' "$*" >&2; }
 die() {
@@ -155,8 +146,8 @@ if ! gcloud iam workload-identity-pools describe "$POOL_ID" \
     --display-name "GitHub Actions"
 fi
 
-attribute_mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_id=assertion.repository_id,attribute.ref=assertion.ref,attribute.event_ref=assertion.event_name + ':' + assertion.ref,attribute.tf_apply=${TF_APPLY_EXPR}"
-attribute_condition="assertion.repository_id=='${GITHUB_REPOSITORY_ID}' && assertion.repository_owner_id=='${GITHUB_REPOSITORY_OWNER_ID}'"
+attribute_mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_id=assertion.repository_id,attribute.ref=assertion.ref,attribute.event_ref=assertion.event_name + ':' + assertion.ref,attribute.${APPLY_ATTRIBUTE}=${TF_APPLY_EXPR}"
+attribute_condition="$PROVIDER_ATTRIBUTE_CONDITION"
 
 if ! gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
   --project "$HOST_PROJECT" --location global --workload-identity-pool "$POOL_ID" >/dev/null 2>&1; then
@@ -191,7 +182,7 @@ pool_name="projects/${project_number}/locations/global/workloadIdentityPools/${P
 # plan: boxp/arch のどのワークフローからでも（読取専用）
 plan_member="principalSet://iam.googleapis.com/${pool_name}/attribute.repository_id/${GITHUB_REPOSITORY_ID}"
 # apply: main への push で動いた apply.yaml のジョブだけ（attribute.tf_apply。上の TF_APPLY_EXPR）。
-apply_member="principalSet://iam.googleapis.com/${pool_name}/attribute.tf_apply/trusted"
+apply_member="principalSet://iam.googleapis.com/${pool_name}/attribute.${APPLY_ATTRIBUTE}/${APPLY_ATTRIBUTE_VALUE}"
 # 旧条件（BOXP-892）。main push の全ワークフローが通るので、owner を付ける前に外す。
 old_apply_member="principalSet://iam.googleapis.com/${pool_name}/attribute.event_ref/push:refs/heads/main"
 

@@ -8,7 +8,7 @@ BOXP-892 で作った鍵なしの共通ペア（`boxp-terraform-ci` の `tfactio
 
 - main は ruleset で PR 必須・`status-check` 必須（承認数 0、admin のみバイパス）。
 - BOXP-892 の apply 借用条件は `attribute.event_ref == push:refs/heads/main` だけ。main への push で `id-token: write` を持つワークフローは `apply.yaml` と `apply-ansible.yml` の 2 つで、後者（とその中の第三者 action）も apply SA を借りられる状態だった。
-- → owner を付ける前に、借用条件を `event_name == 'push' && ref == 'refs/heads/main' && job_workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main'` に絞る（属性マッピングの三項演算子で `attribute.tf_apply = trusted`。三項演算子は GCP の公式例あり）。旧条件は外す。
+- → owner を付ける前に、借用条件を `event_name == 'push' && ref == 'refs/heads/main' && workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main'` に絞る（属性マッピングの三項演算子で `attribute.tf_apply = trusted`。三項演算子は GCP の公式例あり）。旧条件は外す。
 
 ## 変更
 
@@ -29,3 +29,10 @@ Cloud Shell で `bootstrap.sh` → `grant-project.sh --all` を 1 回。読み�
 ## 仕様駆動の適用判断
 
 IAM 付与と WIF 条件の設定（設定・運用スクリプト）で、状態機械として述べる規則はないため Lean / TLA+ は使わない。規則（付与する役割・前提確認・代用しない）はチケットから期待値を書いたスタブテストで確認する。
+
+## レビュー対応（codex review P1 ×3）
+
+- 借用条件は `job_workflow_ref`（再利用可能ワークフロー向け）ではなく `workflow_ref`（最上位ワークフロー）で照合する。apply.yaml の apply ジョブは通常のジョブのため。
+- 式は `terraform/google/apply-path.sh` に置き、bootstrap.sh と grant-project.sh が共有する。grant-project.sh は Provider の `attribute.tf_apply` と attribute condition を期待値と完全一致で比べる（部分一致では `|| true` 付きの式も通るため）。
+- ユーザー管理鍵の一覧取得に失敗したら「鍵なし」とみなさず止まる。
+- Lean / TLA+ は使わない（IAM 設定と運用スクリプトで、状態遷移の規則がない。挙動は gcloud スタブのテストで確認）。

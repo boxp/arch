@@ -14,7 +14,9 @@ APPLY="serviceAccount:tfaction-apply@boxp-terraform-ci.iam.gserviceaccount.com"
 POOL="projects/894902024592/locations/global/workloadIdentityPools/github-actions"
 TRUSTED="principalSet://iam.googleapis.com/$POOL/attribute.tf_apply/trusted"
 OLD="principalSet://iam.googleapis.com/$POOL/attribute.event_ref/push:refs/heads/main"
-GOOD_MAPPING="(assertion.event_name == 'push' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main') ? 'trusted' : 'untrusted'"
+# apply.yaml の apply ジョブは再利用可能ワークフローではないので、最上位ワークフローの workflow_ref で照合する
+GOOD_MAPPING="(assertion.event_name == 'push' && assertion.ref == 'refs/heads/main' && assertion.workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main') ? 'trusted' : 'untrusted'"
+GOOD_CONDITION="assertion.repository_id=='755165769' && assertion.repository_owner_id=='1819576'"
 
 mkdir -p "$WORK/bin"
 cat >"$WORK/bin/gcloud" <<'STUB'
@@ -37,11 +39,16 @@ case "$1 $2" in
   "projects get-iam-policy")
     { grep -F "$3"$'\t' "$STUB_DIR/bindings" 2>/dev/null || true; } | cut -f2,3 | sed 's/$/\t/' ;;
   "iam workload-identity-pools")
-    printf '{\n  "attributeMapping": {\n    "attribute.tf_apply": "%s",\n    "google.subject": "assertion.sub"\n  }\n}\n' "${STUB_MAPPING:-}" ;;
+    [[ -z "${STUB_PROVIDER_FAIL:-}" ]] || { echo "ERROR: PERMISSION_DENIED provider" >&2; exit 1; }
+    jq -n --arg m "${STUB_MAPPING:-}" --arg c "${STUB_CONDITION:-}" \
+      '{attributeMapping: ({"google.subject": "assertion.sub"} + (if $m == "" then {} else {"attribute.tf_apply": $m} end)),
+        attributeCondition: $c}' ;;
   "iam service-accounts")
     case "$3" in
       get-iam-policy) printf '%b' "${STUB_SA_POLICY:-}" ;;
-      keys) printf '%s' "${STUB_KEYS:-}" ;;
+      keys)
+        [[ -z "${STUB_KEYS_FAIL:-}" ]] || { echo "ERROR: PERMISSION_DENIED keys" >&2; exit 1; }
+        printf '%s' "${STUB_KEYS:-}" ;;
     esac ;;
   *) echo "unexpected: $*" >&2; exit 2 ;;
 esac
@@ -80,6 +87,7 @@ has() { grep -qxF "$2"$'\t'"$3"$'\t'"$4" "$WORK/$1/bindings"; }
 
 export STUB_PROJECTS="boxp-terraform-ci boxp-longhorn-drive other-app"
 export STUB_MAPPING="$GOOD_MAPPING"
+export STUB_CONDITION="$GOOD_CONDITION"
 export STUB_SA_POLICY="roles/iam.workloadIdentityUser\t$TRUSTED\n"
 export STUB_KEYS=""
 
@@ -129,6 +137,38 @@ if run single 0 boxp-longhorn-drive; then
   check single "Longhorn に owner" has single boxp-longhorn-drive roles/owner "$APPLY"
 fi
 run missing 1 no-such-project && check missing "付与 0 回" test "$(adds missing)" = 0
+
+# 10. Provider の式を緩めたもの（部分一致なら通ってしまう）→ 止まる
+STUB_MAPPING="$GOOD_MAPPING || true" run loose-mapping 1 --all &&
+  check loose-mapping "付与 0 回" test "$(adds loose-mapping)" = 0
+STUB_MAPPING="assertion.ref == 'refs/heads/main' ? 'trusted' : 'untrusted' /* $GOOD_MAPPING */" run comment-mapping 1 --all &&
+  check comment-mapping "付与 0 回" test "$(adds comment-mapping)" = 0
+
+# 11. 再利用可能ワークフロー向けの job_workflow_ref で照合する旧式（apply.yaml の通常ジョブでは一致しない）→ 止まる
+STUB_MAPPING="${GOOD_MAPPING/assertion.workflow_ref/assertion.job_workflow_ref}" run job-workflow-ref 1 --all &&
+  check job-workflow-ref "付与 0 回" test "$(adds job-workflow-ref)" = 0
+
+# 12. リポジトリの不変 ID 条件が緩められている → 止まる
+STUB_CONDITION="assertion.repository_owner_id=='1819576'" run loose-condition 1 --all &&
+  check loose-condition "付与 0 回" test "$(adds loose-condition)" = 0
+
+# 13. Provider を読めない → 止まる
+STUB_PROVIDER_FAIL=1 run provider-fail 1 --all && check provider-fail "付与 0 回" test "$(adds provider-fail)" = 0
+
+# 14. 鍵一覧の取得に失敗（権限不足など）→ 鍵なしとみなさず止まる
+if STUB_KEYS_FAIL=1 run keys-fail 1 --all; then
+  check keys-fail "付与 0 回" test "$(adds keys-fail)" = 0
+  check keys-fail "理由を表示" grep -q '鍵一覧を読めません' "$WORK/keys-fail/err"
+fi
+
+# 15. bootstrap.sh が Provider に書く式は、grant-project.sh が照合する式と同じ（workflow_ref、job_workflow_ref は使わない）
+check bootstrap-expr "bootstrap.sh が Provider に書く式が期待どおり" bash -c '
+  source "$1/terraform/google/apply-path.sh"
+  [[ "$TF_APPLY_EXPR" == "$2" && "$PROVIDER_ATTRIBUTE_CONDITION" == "$3" ]] &&
+    grep -qF "attribute.\${APPLY_ATTRIBUTE}=\${TF_APPLY_EXPR}" "$1/terraform/google/bootstrap.sh" &&
+    grep -qF "attribute_condition=\"\$PROVIDER_ATTRIBUTE_CONDITION\"" "$1/terraform/google/bootstrap.sh" &&
+    ! grep -rq "assertion.job_workflow_ref" "$1/terraform/google/"
+' _ "$ROOT" "$GOOD_MAPPING" "$GOOD_CONDITION"
 
 echo "pass=$pass fail=$fail"
 ((fail == 0))

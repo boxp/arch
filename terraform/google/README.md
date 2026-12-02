@@ -15,15 +15,15 @@ GitHub Actions は Workload Identity Federation の短期資格情報だけで G
 
 ### apply を信頼済み main の経路に限る（BOXP-902）
 
-`roles/owner` を付ける前提として、apply 用 SA の借用条件を次の 3 つすべてを満たすトークンに絞る（`bootstrap.sh` の `TF_APPLY_EXPR`）。
+`roles/owner` を付ける前提として、apply 用 SA の借用条件を次の 3 つすべてを満たすトークンに絞る（`apply-path.sh` の `TF_APPLY_EXPR`。`bootstrap.sh` と `grant-project.sh` が共有）。
 
 - `event_name == 'push'`（main の workflow_dispatch / schedule は不可）
 - `ref == 'refs/heads/main'`
-- `job_workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main'`（main push で動く他のワークフロー、例 `apply-ansible.yml` は不可）
+- `workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main'`（最上位ワークフロー。apply ジョブは再利用可能ワークフローではないので job_workflow_ref は使わない。main push で動く他のワークフロー、例 `apply-ansible.yml` は不可）
 
 main は ruleset で PR 必須・`status-check` 必須（admin のみバイパス可）。したがって apply で動くコードは PR を通って main に入ったものだけになる。
 BOXP-892 の旧条件（`attribute.event_ref/push:refs/heads/main`）は main push の全ワークフローを通すため、`bootstrap.sh` の再実行で外す。
-`grant-project.sh` は owner を付ける前に、apply 用 SA の許可が上の条件 1 つだけで、ユーザー管理の鍵がないことを読み取りで確かめ、満たさなければ何も付けずに止まる。
+`grant-project.sh` は owner を付ける前に、apply 用 SA の許可が上の条件 1 つだけで、ユーザー管理の鍵がないことを読み取りで確かめ（Provider の式と attribute condition は完全一致、鍵一覧を読めなければ確認できないものとして扱う）、満たさなければ何も付けずに止まる。
 
 ## 権限の範囲と継承
 

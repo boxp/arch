@@ -32,11 +32,9 @@ PLAN_SA="tfaction-plan@${HOST_PROJECT}.iam.gserviceaccount.com"
 APPLY_SA="tfaction-apply@${HOST_PROJECT}.iam.gserviceaccount.com"
 PLAN_ROLE="roles/viewer"
 APPLY_ROLE="roles/owner"
-POOL_ID="github-actions"
-PROVIDER_ID="boxp-arch"
-# bootstrap.sh と同じ。apply.yaml が main への push で動いたときだけ "trusted" になる属性。
-APPLY_ATTRIBUTE="tf_apply"
-APPLY_ATTRIBUTE_VALUE="trusted"
+# Provider の ID と、apply 用 SA を借りられる唯一の経路（TF_APPLY_EXPR 等）は bootstrap.sh と共有する。
+# shellcheck source=terraform/google/apply-path.sh
+source "$(dirname "${BASH_SOURCE[0]}")/apply-path.sh"
 
 [[ $# -ge 1 ]] || die "使い方: bash grant-project.sh --all | --check | PROJECT_ID ..."
 MODE="grant"
@@ -53,6 +51,7 @@ case "$1" in
 esac
 
 command -v gcloud >/dev/null || die "gcloud がありません（Google Cloud Shell で実行してください）"
+command -v jq >/dev/null || die "jq がありません（Google Cloud Shell で実行してください）"
 
 list_projects() {
   gcloud projects list --filter='lifecycleState:ACTIVE' --format='value(projectId)'
@@ -60,18 +59,27 @@ list_projects() {
 
 # owner を付ける前の確認: apply 用 SA を借りられる主体が、信頼済み main の経路だけか。
 verify_trusted_apply_path() {
-  local number mapping members expected
+  local number provider mapping condition members expected keys
   number="$(gcloud projects describe "$HOST_PROJECT" --format='value(projectNumber)' 2>/dev/null || true)"
   [[ -n "$number" ]] || die "基盤プロジェクト $HOST_PROJECT を読めません（bootstrap.sh を先に実行してください）"
 
-  mapping="$(gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
+  provider="$(gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
     --project "$HOST_PROJECT" --location global --workload-identity-pool "$POOL_ID" \
-    --format=json 2>/dev/null | grep -F "\"attribute.${APPLY_ATTRIBUTE}\":" || true)"
-  # 例: (assertion.event_name == 'push' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main') ? 'trusted' : 'untrusted'
-  if ! grep -qF "assertion.job_workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main'" <<<"$mapping" ||
-    ! grep -qF "assertion.event_name == 'push'" <<<"$mapping" ||
-    ! grep -qF "assertion.ref == 'refs/heads/main'" <<<"$mapping"; then
-    die "OIDC Provider に attribute.$APPLY_ATTRIBUTE（apply.yaml の main push だけ）がありません。先に bash bootstrap.sh を再実行してください（owner は付けていません）"
+    --format=json 2>/dev/null)" ||
+    die "OIDC Provider $PROVIDER_ID を読めません（bootstrap.sh を先に実行してください。owner は付けていません）"
+  # 部分一致では「既存の式 || true」のような緩い式も通ってしまうため、bootstrap.sh と同じ式と完全一致で比べる。
+  mapping="$(jq -er --arg k "attribute.${APPLY_ATTRIBUTE}" '.attributeMapping[$k] // empty' <<<"$provider" 2>/dev/null)" || mapping=""
+  if [[ "$mapping" != "$TF_APPLY_EXPR" ]]; then
+    log "Provider の attribute.$APPLY_ATTRIBUTE: ${mapping:-（なし）}"
+    log "期待する式: $TF_APPLY_EXPR"
+    die "OIDC Provider の attribute.$APPLY_ATTRIBUTE が「apply.yaml の main push だけ」の式と一致しません。先に bash bootstrap.sh を再実行してください（owner は付けていません）"
+  fi
+  # リポジトリを不変 ID で絞る条件も完全一致で確かめる（緩められていれば他リポジトリからも借りられる）
+  condition="$(jq -er '.attributeCondition // empty' <<<"$provider" 2>/dev/null)" || condition=""
+  if [[ "$condition" != "$PROVIDER_ATTRIBUTE_CONDITION" ]]; then
+    log "Provider の attribute condition: ${condition:-（なし）}"
+    log "期待する条件: $PROVIDER_ATTRIBUTE_CONDITION"
+    die "OIDC Provider の attribute condition が boxp/arch の不変 ID だけになっていません。先に bash bootstrap.sh を再実行してください（owner は付けていません）"
   fi
 
   expected="principalSet://iam.googleapis.com/projects/${number}/locations/global/workloadIdentityPools/${POOL_ID}/attribute.${APPLY_ATTRIBUTE}/${APPLY_ATTRIBUTE_VALUE}"
@@ -85,8 +93,11 @@ verify_trusted_apply_path() {
     die "apply 用 SA を借りられる主体が「apply.yaml の main push」だけではありません。bash bootstrap.sh を再実行して借用条件を絞ってから実行してください（owner は付けていません）"
   fi
 
-  if [[ -n "$(gcloud iam service-accounts keys list --iam-account "$APPLY_SA" --project "$HOST_PROJECT" \
-    --managed-by user --format='value(name)' 2>/dev/null)" ]]; then
+  # 一覧を取れないとき（権限不足・API エラー）を「鍵なし」と扱わない。確かめられなければ止まる。
+  keys="$(gcloud iam service-accounts keys list --iam-account "$APPLY_SA" --project "$HOST_PROJECT" \
+    --managed-by user --format='value(name)')" ||
+    die "$APPLY_SA の鍵一覧を読めません。ユーザー管理鍵がないことを確かめられないため止めます（owner は付けていません。上の gcloud の表示を作業担当に返してください）"
+  if [[ -n "$keys" ]]; then
     die "$APPLY_SA にユーザー管理の鍵があります。鍵なし運用の前提が崩れるため止めます（owner は付けていません）"
   fi
   log "確認: apply 用 SA を借りられるのは apply.yaml の main push だけ・鍵なし"
