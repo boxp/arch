@@ -3,7 +3,7 @@
 ;; run) and the Owner's explicit handoff target. Expected values come from
 ;; Projects/task-board-assignment-integrity/spec.md (Obsidian vault), section
 ;; 「run 終了時の担当引き継ぎ」, not from the implementation. All data is synthetic.
-(require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str] '[babashka.fs :as fs])
+(require '[babashka.process :as p] '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str] '[babashka.fs :as fs])
 (System/setProperty "babashka.file" "/tmp/load-runner.bb")
 (load-file "docker/codex-workspace/task-board/task_board_runner.bb")
 (load-file "docker/codex-workspace/task-board/task_board_todos.bb")
@@ -498,6 +498,131 @@
           (resume-assignment-check! "BOXP-1" {:run-id "r2"})
           (is (re-find #"(?m)^assignee: claude-opus$" (slurp ticket)))
           (is (not (str/includes? (slurp ticket) "移譲記録: ticket=BOXP-1; run=r1"))))))))
+
+;; codex review of arch#16000 (fourth round). Expected values from spec.md
+;; 「担当の判断による別モデルへの引き継ぎ」 (g)-(l).
+
+(defn owner-helper-reassign!
+  "What the Owner's helper leaves: both sides with a new revision."
+  [vault assignee]
+  (let [board (str vault "/Boards/Task Board.md") ticket (str vault "/Tickets/BOXP-1.md")]
+    (spit board (-> (slurp board) (str/replace #"( assignee::)\S+( rev::\S+)?" (str "$1" assignee " rev::owner-1"))))
+    (spit ticket (-> (slurp ticket) (str/replace #"(?m)^board_rev: .*\n" "")
+                     (str/replace #"(?m)^assignee: .*$" (str "assignee: " assignee "\nboard_rev: owner-1"))))))
+
+(deftest planned-write-is-a-compare-and-set
+  (doseq [window [:before-the-card :between-card-and-ticket :between-judgement-and-plan]]
+    (testing window
+      (let [{:keys [vault state]} (resume-fixture)
+            record (str state "/assignment-runs/BOXP-1.edn")
+            board (str vault "/Boards/Task Board.md")
+            ticket (str vault "/Tickets/BOXP-1.md")
+            real-current resume-plan-current? real-move move-card!]
+        (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+        (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
+                      record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+          (binding [*err* (java.io.StringWriter.)]
+            (let [t (end-assignment-transition "BOXP-1" "codex-sol" nil {:handoffs [] :continue-ready? false})
+                  t (merge t {:from "codex-sol" :to "claude-fable" :reason "r" :chain 1 :basis-ids #{}})]
+              (is (= {:ticket nil :card nil} (:seen t)) "the judgement keeps the revisions it read")
+              (when (= window :between-judgement-and-plan) (owner-helper-reassign! vault "claude-opus"))
+              (plan-handoff! "BOXP-1" "r1" "rev-c" t))
+            (case window
+              :before-the-card
+              (with-redefs [resume-plan-current? (fn [& a] (let [r (apply real-current a)] (owner-helper-reassign! vault "claude-opus") r))]
+                (is (false? (finish-planned-handoff! "BOXP-1" "r1"))))
+              :between-card-and-ticket
+              (with-redefs [move-card! (fn [& a] (apply real-move a) (owner-helper-reassign! vault "claude-opus"))]
+                (is (false? (finish-planned-handoff! "BOXP-1" "r1"))))
+              (is (false? (finish-planned-handoff! "BOXP-1" "r1"))))
+            (is (str/includes? (slurp board) "assignee::claude-opus rev::owner-1"))
+            (is (re-find #"(?m)^assignee: claude-opus$" (slurp ticket)))
+            (is (re-find #"(?m)^board_rev: owner-1$" (slurp ticket)))
+            (is (fs/exists? record) "the record stays for the resume check")))))))
+
+(deftest resume-check-waits-for-both-sides-of-a-revision
+  (let [{:keys [vault state]} (resume-fixture)
+        record (str state "/assignment-runs/BOXP-1.edn")
+        board (str vault "/Boards/Task Board.md")
+        ticket (str vault "/Tickets/BOXP-1.md")]
+    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+    ;; Only the card side of the Owner's reassignment has arrived.
+    (spit board (str/replace (slurp board) "assignee::codex-sol" "assignee::claude-opus rev::owner-1"))
+    (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
+                  record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+      (binding [*err* (java.io.StringWriter.)]
+        (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})) "nothing starts in this tick")
+        (is (fs/exists? record))
+        (is (re-find #"(?m)^assignee: codex-sol$" (slurp ticket)) "nothing is written")
+        (testing "both sides arrived: judged, and the Owner's assignee may start"
+          (owner-helper-reassign! vault "claude-opus")
+          (is (false? (resume-assignment-check! "BOXP-1" {:run-id "r3"})))
+          (is (not (fs/exists? record))))))))
+
+(deftest unreadable-chain-is-never-overwritten
+  (let [{:keys [vault state]} (resume-fixture)
+        path (str state "/handoff-chains/BOXP-1.edn")]
+    (fs/create-dirs (str state "/handoff-chains"))
+    (spit path "{:entries [")
+    (with-redefs [vault (constantly vault) root (constantly state)]
+      (append-handoff-chain! "BOXP-1" "codex" #{"CD-01"} {:from "codex" :to "codex-sol" :run "r1" :rev "x" :direct? true})
+      (is (= "{:entries [" (slurp path)))
+      (is (= Long/MAX_VALUE (effective-handoff-chain (read-handoff-chain "BOXP-1") "codex-sol" #{"CD-01"})))
+      (restart-handoff-chain! "BOXP-1" "claude-opus" #{"CD-09"})
+      (is (= "{:entries [" (slurp path)) "also not at the start of a run"))))
+
+(deftest owner-restart-of-the-chain-is-durable
+  (let [{:keys [vault state]} (resume-fixture)
+        path (str state "/handoff-chains/BOXP-1.edn")
+        full {:entries [{:from "codex" :to "codex-sol" :run "r1"} {:from "codex-sol" :to "claude-fable" :run "r2"}] :basis-ids []}
+        put! #(do (fs/create-dirs (str state "/handoff-chains")) (spit path (pr-str %)))
+        chain #(effective-handoff-chain (read-handoff-chain "BOXP-1") % #{})]
+    (with-redefs [vault (constantly vault) root (constantly state)]
+      (testing "A->B->C, the Owner's D starts, later the Owner's C: 0/2"
+        (put! full)
+        (restart-handoff-chain! "BOXP-1" "claude-opus" #{})
+        (is (= 0 (chain "claude-fable"))))
+      (testing "the handoff's own target starting does not restart it"
+        (put! full)
+        (restart-handoff-chain! "BOXP-1" "claude-fable" #{})
+        (is (= 2 (chain "claude-fable"))))
+      (testing "a new Owner approval restarts it"
+        (put! full)
+        (restart-handoff-chain! "BOXP-1" "claude-fable" #{"CD-07"})
+        (is (= 0 (chain "claude-fable"))))
+      (testing "a chain of only row-3 changes continues for its target"
+        (put! {:entries [{:from "codex" :to "codex-sol" :run "r1"} {:from "codex-sol" :to "claude-fable" :run "r2" :direct? true}] :basis-ids []})
+        (restart-handoff-chain! "BOXP-1" "claude-fable" #{})
+        (is (= 1 (chain "claude-fable")))))))
+
+(deftest handoff-reason-carries-no-secret
+  (let [slack (str "xoxb-" "123456789012-" "abcdefABCDEF")
+        unknown (str "zz9" (apply str (repeat 30 "q")))]
+    (is (not (str/includes? (sanitize-blocker-reason (str "枠切れ " slack)) slack)) "the shared redaction knows Slack tokens")
+    (doseq [s [slack unknown (str "ghp_" (apply str (repeat 36 "A")))]
+            text [s (str "理由" s "のため") (str "a " s)]]
+      (is (not (str/includes? (handoff-reason-text text) s)) text)
+      (is (not (str/includes? (handoff-note "BOXP-1" "r1" {:from "codex" :to "codex-sol" :reason text :chain 1}) s))))
+    (is (= "Opus の週枠が reset まで足りない、残りは PR の CI 修正"
+           (handoff-reason-text "Opus の週枠が reset まで足りない、残りは PR の CI 修正")))))
+
+(deftest own-run-note-update-keeps-the-card-assignee
+  (let [{:keys [vault]} (resume-fixture)
+        board (str vault "/Boards/Task Board.md") ticket (str vault "/Tickets/BOXP-1.md")
+        helper "docker/hermes-agent/skills/obsidian-task-board/bin/task-board.bb"
+        run! (fn [env & args]
+               (:exit (apply p/shell {:out :string :err :string :continue true :extra-env env}
+                             "bb" helper "update" "BOXP-1" "--vault" vault args)))]
+    (owner-helper-reassign! vault "codex")
+    ;; The ticket assignee is then edited by hand (no new revision).
+    (spit ticket (str/replace (slurp ticket) "assignee: codex" "assignee: codex-sol"))
+    (is (= 0 (run! {"CODEX_TASK_BOARD_RUN_ID" "r1" "CODEX_TASK_BOARD_TICKET" "BOXP-1"} "--note" "progress")))
+    (is (re-find #"assignee::codex rev::owner-1" (slurp board)) "the hand edit is not copied onto the card")
+    (is (re-find #"progress" (slurp ticket)))
+    (testing "a card without assignee:: gets none, and a revision is not copied either"
+      (spit board (str/replace (slurp board) " assignee::codex rev::owner-1" ""))
+      (is (= 0 (run! {"CODEX_TASK_BOARD_RUN_ID" "r1" "CODEX_TASK_BOARD_TICKET" "BOXP-1"} "--note" "again")))
+      (is (not (re-find #"assignee::|rev::" (slurp board)))))))
 
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

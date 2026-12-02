@@ -41,6 +41,10 @@
     (println message))
   (System/exit 1))
 
+(defn own-run? [id]
+  (boolean (and (seq (System/getenv "CODEX_TASK_BOARD_RUN_ID"))
+                (= id (System/getenv "CODEX_TASK_BOARD_TICKET")))))
+
 (defn refuse-own-handoff!
   "BOXP-826 / BOXP-918: inside a Task Board run (CODEX_TASK_BOARD_RUN_ID and
   CODEX_TASK_BOARD_TICKET are set by the runner) the helper never writes a new
@@ -52,9 +56,7 @@
   codex review of arch#16000). The handoff goes through TASK_BOARD_HANDOFF and
   its reason, which the runner checks; the runner moves the card itself."
   [id requested new-rev?]
-  (when (and new-rev?
-             (seq (System/getenv "CODEX_TASK_BOARD_RUN_ID"))
-             (= id (System/getenv "CODEX_TASK_BOARD_TICKET")))
+  (when (and new-rev? (own-run? id))
     (binding [*out* *err*]
       (println (str "refused: " id " is the ticket of this Task Board run; the run does not change its assignee or lane. "
                     "To hand the remaining work to another worker, end with TASK_BOARD_HANDOFF: " (or requested "<name>")
@@ -764,7 +766,12 @@
                                   (and (:assignee opts) (not= (:assignee opts) (:assignee ticket))))
                   _ (refuse-own-handoff! id (:assignee opts) reassigned?)
                   rev (if reassigned? (new-rev) (or (:rev ticket) (:rev old-card)))
-                  updates {:rev rev :append-note (:note opts) :note-source (or (:source opts) "hermes-agent")
+                  ;; BOXP-918: in the run's own ticket an update without a new
+                  ;; revision never copies the assignee or a revision between the
+                  ;; ticket and the card (a hand-edited assignee would look like
+                  ;; the Owner's; codex review of arch#16000).
+                  own? (own-run? id)
+                  updates {:rev (when-not own? rev) :append-note (:note opts) :note-source (or (:source opts) "hermes-agent")
                            :title (:title opts)
                            :summary (:summary opts)
                            :acceptance (:acceptance opts)
@@ -781,9 +788,9 @@
                         :title title
                         :lane lane
                         :priority (or (:priority opts) (:priority ticket) (:priority old-card))
-                        :assignee (or (:assignee opts) (:assignee ticket) (:assignee old-card))
+                        :assignee (if own? (:assignee old-card) (or (:assignee opts) (:assignee ticket) (:assignee old-card)))
                         :repo (or (:repo opts) (:repo old-card) (:repo ticket))
-                        :done-date done-date :rev rev
+                        :done-date done-date :rev (if own? (:rev old-card) rev)
                         :wait (:wait old-card)}
                   new-board (insert-card board id card)
                   result {:action "update" :rev rev :id id :lane lane :status status :dry-run (boolean (:dry-run opts))}]
