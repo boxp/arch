@@ -161,13 +161,17 @@ def armed (s : St) : Bool :=
                            || r.st == .firing && s.lane == .ready && s.agent && some s.rev == r.firedRev)
   | none => false
 
-/-- 記録のない Waiting（R8）。最初に見た時刻を覚え、次の時刻以後の sweep で Blocked へ出す。 -/
+/-- 記録のない Waiting（R8）。最初に見た時刻を覚え、次の時刻以後の sweep で Blocked へ出す。
+BOXP-903 R8'（flag on）: 担当がエージェントなら Blocked でなく同じ担当の Ready へ戻し、通知しない。 -/
 def sweepOrphan (s : St) : St :=
   if s.lane = .waiting ∧ ¬ armed s then
     match s.orphanSeen with
     | some t =>
       if t < s.clock then
         let (s1, nr) := freshRev s
+        if s.ownerOnly ∧ s.agent then
+          { s1 with lane := .ready, rev := nr, orphanSeen := none }
+        else
         { s1 with lane := .blocked, rev := nr, agent := false, orphanSeen := none,
                   notices := s1.notices + 1 }
       else s
@@ -342,10 +346,12 @@ theorem one_resume_per_record (s : St) (h : Reachable s) : s.autoReady ≤ 1 := 
   | some r => exact (h2 r hr).2.2.2.2.2.1
 
 /-- P2: sweep が Waiting のカードを Ready へ移すのは、条件が全部成立しているときだけ（flag off）。
-flag on（BOXP-903 R4'）では、それに加えて依存票の期限を過ぎたとき（担当へ返す）だけ。 -/
+flag on（BOXP-903 R4'）では、それに加えて依存票の期限を過ぎたとき（担当へ返す）だけ。
+flag on（BOXP-903 R8'）では、記録のない Waiting をエージェント担当のまま Ready へ返すこともある。 -/
 theorem resume_only_when_met_or_late (s : St) (hs : Reachable s) (e : Ev) (he : e = .sweep ∨ e = .crashB)
     (hw : s.lane = .waiting) (hr : (step s e).lane = .ready) :
-    ∃ r, s.wr = some r ∧ (met s r = true ∨ (s.ownerOnly = true ∧ overdue s r = true)) := by
+    (∃ r, s.wr = some r ∧ (met s r = true ∨ (s.ownerOnly = true ∧ overdue s r = true)))
+    ∨ (s.ownerOnly = true ∧ s.agent = true) := by
   have g := good_reachable s hs
   obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
   obtain ⟨-, h2, -⟩ := g
@@ -362,8 +368,9 @@ theorem resume_only_when_met (s : St) (hs : Reachable s) (e : Ev) (he : e = .swe
     (hoff : s.ownerOnly = false)
     (hw : s.lane = .waiting) (hr : (step s e).lane = .ready) :
     ∃ r, s.wr = some r ∧ met s r = true := by
-  obtain ⟨r, h1, h2⟩ := resume_only_when_met_or_late s hs e he hw hr
-  exact ⟨r, h1, by rcases h2 with h | ⟨h, -⟩ <;> simp_all⟩
+  rcases resume_only_when_met_or_late s hs e he hw hr with ⟨r, h1, h2⟩ | ⟨h, -⟩
+  · exact ⟨r, h1, by rcases h2 with h | ⟨h, -⟩ <;> simp_all⟩
+  · simp_all
 
 /-- BOXP-903 R4': flag on では、待機記録の判定（sweep の記録の部分）はカードを Blocked へ出さず、
 本人へも通知しない（期限超過は担当へ Ready で返す）。 -/
@@ -426,14 +433,25 @@ theorem sweep_waiting_is_armed_or_watched (s : St) (hw : (step s .sweep).lane = 
     obtain ⟨st, rrev, fr, due, dep, dl, late, fl, frv, fa, rbs⟩ := r
     cases st <;> cases fr <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
 
-/-- P3: 記録のない Waiting は、見張りを始めた後、時刻が進んだ次の sweep で Waiting を出る。 -/
+/-- P3: 記録のない Waiting は、見張りを始めた後、時刻が進んだ次の sweep で Waiting を出る。
+担当が boxp か flag off なら Blocked へ（R8）。 -/
 theorem orphan_leaves_waiting (s : St) (hw : s.lane = .waiting) (ha : armed s = false)
     (ho : ∃ t, s.orphanSeen = some t ∧ t < s.clock)
-    (hn : sweepRec s 2 = s) :
+    (hn : sweepRec s 2 = s) (hb : ¬ (s.ownerOnly = true ∧ s.agent = true)) :
     (step s .sweep).lane = .blocked := by
   obtain ⟨t, ht, hlt⟩ := ho
   simp only [step, hn, sweepOrphan, hw, ha, ht, hlt, freshRev]
-  simp
+  simp [hb]
+
+/-- BOXP-903 R8': flag on で担当がエージェントなら、記録のない Waiting は同じ担当の Ready へ戻り、
+本人へ通知しない。 -/
+theorem owner_only_orphan_returns_to_agent (s : St) (hw : s.lane = .waiting) (ha : armed s = false)
+    (ho : ∃ t, s.orphanSeen = some t ∧ t < s.clock)
+    (hn : sweepRec s 2 = s) (hf : s.ownerOnly = true) (hg : s.agent = true) :
+    (step s .sweep).lane = .ready ∧ (step s .sweep).agent = true ∧ (step s .sweep).notices = s.notices := by
+  obtain ⟨t, ht, hlt⟩ := ho
+  simp only [step, hn, sweepOrphan, hw, ha, ht, hlt, freshRev]
+  simp [hf, hg]
 
 /-- P4: 本人・helper がカードを動かした後、その時点の記録はもうカードを指さない（自動の移動はもう起きない）。 -/
 theorem owner_move_disarms (s : St) (h : Reachable s) (l : Lane) (hl : l ≠ .prog) :
@@ -450,9 +468,11 @@ theorem owner_move_disarms (s : St) (h : Reachable s) (l : Lane) (hl : l ≠ .pr
     cases l <;> cases fr <;> unfold_model <;> grind (splits := 60) [valid, met, overdue, armed]
 
 /-- P4: 記録がカードを指していなければ、sweep はその記録でカードを Ready へ動かさない
-（記録を superseded にするだけ。R8 による Blocked への移動は別の規則）。 -/
+（記録を superseded にするだけ。R8 による Blocked への移動は別の規則）。
+flag on でエージェント担当なら R8' が記録なしの Waiting を Ready へ返すが、記録による自動移動には数えない。 -/
 theorem disarmed_record_does_not_resume (s : St) (ha : armed s = false) (hl : s.lane ≠ .ready) :
-    (step s .sweep).lane ≠ .ready ∧ (step s .sweep).autoReady = s.autoReady := by
+    ((step s .sweep).lane ≠ .ready ∨ (s.ownerOnly = true ∧ s.agent = true))
+    ∧ (step s .sweep).autoReady = s.autoReady := by
   obtain ⟨clock, lane, rev, nextRev, agent, wr, depDone, orphanSeen, runs, notices, autoReady, recNotices, ownerOnly⟩ := s
   cases wr with
   | none => unfold_model; grind (splits := 60) [valid, met, overdue, armed]
