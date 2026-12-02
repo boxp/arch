@@ -3206,8 +3206,8 @@
            "a dependency still open at the deadline goes to the Owner instead. ")
          "Before returning waiting, append to Notes what you wait for and what the next run checks. Do not register your own cron for it.\n"
          (if (blocked-owner-only?)
-           (str "Waiting on an external system or person that needs no Owner action is waiting, not blocked: give a time if you know one (a blocked external-hold without a time is turned into waiting for 24 hours). A run whose process fails is handed back to you after 1 hour (after the usage-limit reset when a limit stopped it).\n"
-                "Return blocked only when only the Owner can act (a decision, acceptance, input, physical check or permission; work outside the approved scope; raising a retry or budget limit): add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\n")
+           (str "Waiting on an external system or person that needs no Owner action is not an Owner block: if you know when to check again, return waiting with TASK_BOARD_WAIT_UNTIL; if you do not know a time, return blocked with TASK_BOARD_WAIT_REASON: external-hold and no time, which the runner turns into waiting with a 24-hour recheck (the Owner is not asked). Never return waiting without a time or ticket condition: it is only retried after 1 hour and repeated retries end in the Owner's Blocked. A run whose process fails is handed back to you after 1 hour (after the usage-limit reset when a limit stopped it).\n"
+                "Return blocked only when only the Owner can act (a decision, acceptance, input, physical check or permission; work outside the approved scope; raising a retry or budget limit), or as the timeless external-hold above: add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\n")
            "Return blocked only when the Owner must decide, accept or act (or the work is outside the approved scope, or failed in a way you cannot recover): add exactly one line TASK_BOARD_WAIT_REASON: owner-decision | external-hold | new-scope | agent-recoverable (owner-decision = needs the Owner's decision or acceptance, external-hold = waiting on an external system/person, new-scope = work outside the approved scope, agent-recoverable = the agent could recover with a retry/fix).\n"))))
 
 (defn spec-first-contract-prompt
@@ -3255,7 +3255,7 @@
        "- Code review, fixes, merge, and deployment/verification inside the approved scope are part of this work. Merge only after the gates passed for the PR's current head and you confirmed approved scope, latest head, required CI, branch protection, and no unresolved P0/P1; GitHub mergeable=true alone is not enough.\n"
        "- done: the original request's goal is demonstrated with evidence. A merge alone does not prove deployment or acceptance. If the work became unnecessary or moved to a successor, say so with the reason and successor; do not present it as achieved.\n"
        (if (and (waiting-lane-enabled?) (blocked-owner-only?))
-         "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an unrecoverable failure or a finite retry limit (waiting on an external system or person is waiting). "
+         "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an unrecoverable failure or a finite retry limit (waiting on an external system or person is waiting, or a timeless external-hold that the runner turns into waiting). "
          "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an external dependency, an unrecoverable failure or a finite retry limit. ")
        "Before returning it, append to Notes: reason, required input or clearing condition, who resolves it, and the next action after it clears. 'PR created', 'reported', or fixable review findings are not blockers.\n"
        "- Outside the approved scope, or anything needing new permission, billing or an unapproved production change: do not perform it; return blocked.\n"
@@ -11576,6 +11576,11 @@
                         (not (str/includes? on-s3 "an external dependency,"))
                         (str/includes? on-s3 "TASK_BOARD_RESULT: waiting")
                         (str/includes? on-s3 "TASK_BOARD_WAIT_REASON: owner-decision")))
+            (check "BOXP-903 第6段: flag on sends a timeless external wait to blocked external-hold (C5 24h), never a conditionless waiting"
+                   (and (str/includes? on-s3 "TASK_BOARD_WAIT_REASON: external-hold and no time")
+                        (str/includes? on-s3 "24-hour recheck")
+                        (str/includes? on-s3 "Never return waiting without a time or ticket condition")
+                        (not (str/includes? on-s3 "is waiting, not blocked: give a time if you know one"))))
             (check "BOXP-903 第6段: flag off keeps the S3 wording"
                    (and (str/includes? off-s3 "goes to the Owner instead")
                         (str/includes? off-s3 "an external dependency,")
