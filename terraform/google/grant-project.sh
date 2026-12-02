@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
-# BOXP-892: 共通基盤（bootstrap.sh）の plan / apply 用サービスアカウントに、
-# 本人管理下の Google Cloud プロジェクト 1 つへの権限を付ける。
+# BOXP-902: 共通基盤（bootstrap.sh）の plan / apply 用サービスアカウントに、
+# 本人管理下の Google Cloud プロジェクトへの権限を付け、実効 IAM を読み戻す。
 #
-# - 個人アカウント（組織なし）では、プロジェクトより上に権限を継承させる場所がない。
-#   そのため既存・将来のプロジェクトそれぞれで、本人が 1 回ずつ実行する。
-#   （サービスアカウントは組織の外でプロジェクトを作れないため、新しいプロジェクトは本人が作る）
-# - plan 用には必ず roles/viewer だけを付ける。
-# - apply 用には roles/viewer と、引数で渡した役割だけを付ける（引数がなければ viewer だけ）。
-#   例: 一般的なリソースを Terraform で作る → roles/editor
-#       IAM の許可もコードで管理する       → roles/resourcemanager.projectIamAdmin も
-# - 請求先には触れない。鍵ファイルは作らない。何度実行しても同じ結果になる。
+# 方針（本人指示 BOXP-902。旧案の roles/editor・Longhorn / 基盤の除外は上書き）:
+# - plan 用 SA（tfaction-plan）には roles/viewer だけ。
+# - apply 用 SA（tfaction-apply）には roles/owner。
+# - 対象は本人が見える ACTIVE なプロジェクトすべて（boxp-longhorn-drive と基盤 boxp-terraform-ci も含む）。
+# - 個人アカウント（組織なし）では上位で継承させる場所がないため、将来のプロジェクトは作成後に
+#   PROJECT_ID を指定して 1 回実行する。
 #
-# 使い方: bash grant-project.sh PROJECT_ID [APPLY_ROLE ...]
-#         bash grant-project.sh --all [APPLY_ROLE ...]
-#   --all: 実行者が見える ACTIVE なプロジェクトすべてに、同じ plan / apply の SA ペアで付ける（既存分を 1 回で）。
-#          将来のプロジェクトは作成後に PROJECT_ID 指定で 1 回実行する（組織がないため自動継承はない）。
+# owner を付ける前に、apply 用 SA を借用できるのが信頼済みの main の実行経路
+# （boxp/arch の .github/workflows/apply.yaml が main への push で動いたときだけ）に限られていることを
+# 読み取りで確かめ、満たさなければ何も付けずに止まる（bootstrap.sh の再実行を案内する）。
+# 権限が拒否されたときに別の役割へ置き換えることはしない（理由を表示して止まる）。
+# 請求先には触れない。鍵ファイルは作らない。何度実行しても同じ結果になる。
+#
+# 使い方: bash grant-project.sh --all           見える ACTIVE なプロジェクトすべてに付けて読み戻す
+#         bash grant-project.sh PROJECT_ID ...  指定したプロジェクトに付けて読み戻す
+#         bash grant-project.sh --check         付けずに、見えるプロジェクトすべてを読み戻すだけ
 #   環境変数 HOST_PROJECT（既定: boxp-terraform-ci、bootstrap.sh と同じ）で基盤プロジェクトを指定できる。
 set -euo pipefail
 
@@ -24,63 +27,127 @@ die() {
   exit 1
 }
 
-[[ $# -ge 1 ]] || die "使い方: bash grant-project.sh PROJECT_ID|--all [APPLY_ROLE ...]"
-TARGET="$1"
-shift
 HOST_PROJECT="${HOST_PROJECT:-boxp-terraform-ci}"
-PLAN_SA="${PLAN_SA:-tfaction-plan@${HOST_PROJECT}.iam.gserviceaccount.com}"
-APPLY_SA="${APPLY_SA:-tfaction-apply@${HOST_PROJECT}.iam.gserviceaccount.com}"
-# Longhorn 試験のプロジェクトは CD-01 の範囲だけ（bootstrap.sh が付ける）。ここでは付けない。
-LONGHORN_PROJECT="boxp-longhorn-drive"
+PLAN_SA="tfaction-plan@${HOST_PROJECT}.iam.gserviceaccount.com"
+APPLY_SA="tfaction-apply@${HOST_PROJECT}.iam.gserviceaccount.com"
+PLAN_ROLE="roles/viewer"
+APPLY_ROLE="roles/owner"
+POOL_ID="github-actions"
+PROVIDER_ID="boxp-arch"
+# bootstrap.sh と同じ。apply.yaml が main への push で動いたときだけ "trusted" になる属性。
+APPLY_ATTRIBUTE="tf_apply"
+APPLY_ATTRIBUTE_VALUE="trusted"
+
+[[ $# -ge 1 ]] || die "使い方: bash grant-project.sh --all | --check | PROJECT_ID ..."
+MODE="grant"
+case "$1" in
+  --all)
+    [[ $# -eq 1 ]] || die "--all に役割などの引数は付けません（plan=$PLAN_ROLE / apply=$APPLY_ROLE で固定）"
+    ;;
+  --check)
+    [[ $# -eq 1 ]] || die "--check に引数は付けません"
+    MODE="check"
+    ;;
+  roles/*) die "役割は指定しません（plan=$PLAN_ROLE / apply=$APPLY_ROLE で固定。BOXP-902）" ;;
+  -*) die "不明なオプション: $1" ;;
+esac
 
 command -v gcloud >/dev/null || die "gcloud がありません（Google Cloud Shell で実行してください）"
 
-for role in "$@"; do
-  case "$role" in
-    roles/owner) die "roles/owner は付けません（必要な役割を個別に指定してください）" ;;
-    roles/*) ;;
-    *) die "役割は roles/ で始まる名前で指定してください: $role" ;;
-  esac
-done
+list_projects() {
+  gcloud projects list --filter='lifecycleState:ACTIVE' --format='value(projectId)'
+}
+
+# owner を付ける前の確認: apply 用 SA を借りられる主体が、信頼済み main の経路だけか。
+verify_trusted_apply_path() {
+  local number mapping members expected
+  number="$(gcloud projects describe "$HOST_PROJECT" --format='value(projectNumber)' 2>/dev/null || true)"
+  [[ -n "$number" ]] || die "基盤プロジェクト $HOST_PROJECT を読めません（bootstrap.sh を先に実行してください）"
+
+  mapping="$(gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
+    --project "$HOST_PROJECT" --location global --workload-identity-pool "$POOL_ID" \
+    --format=json 2>/dev/null | grep -F "\"attribute.${APPLY_ATTRIBUTE}\":" || true)"
+  # 例: (assertion.event_name == 'push' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main') ? 'trusted' : 'untrusted'
+  if ! grep -qF "assertion.job_workflow_ref == 'boxp/arch/.github/workflows/apply.yaml@refs/heads/main'" <<<"$mapping" ||
+    ! grep -qF "assertion.event_name == 'push'" <<<"$mapping" ||
+    ! grep -qF "assertion.ref == 'refs/heads/main'" <<<"$mapping"; then
+    die "OIDC Provider に attribute.$APPLY_ATTRIBUTE（apply.yaml の main push だけ）がありません。先に bash bootstrap.sh を再実行してください（owner は付けていません）"
+  fi
+
+  expected="principalSet://iam.googleapis.com/projects/${number}/locations/global/workloadIdentityPools/${POOL_ID}/attribute.${APPLY_ATTRIBUTE}/${APPLY_ATTRIBUTE_VALUE}"
+  # apply 用 SA 自身に付いた許可（借用・トークン作成など）すべての主体
+  members="$(gcloud iam service-accounts get-iam-policy "$APPLY_SA" --project "$HOST_PROJECT" \
+    --flatten='bindings[].members' --format='value(bindings.role,bindings.members)' 2>/dev/null)" ||
+    die "$APPLY_SA の IAM を読めません（bootstrap.sh を先に実行してください）"
+  if [[ "$members" != "roles/iam.workloadIdentityUser"$'\t'"$expected" ]]; then
+    log "apply 用 SA に付いている許可:"
+    printf '%s\n' "${members:-（なし）}" >&2
+    die "apply 用 SA を借りられる主体が「apply.yaml の main push」だけではありません。bash bootstrap.sh を再実行して借用条件を絞ってから実行してください（owner は付けていません）"
+  fi
+
+  if [[ -n "$(gcloud iam service-accounts keys list --iam-account "$APPLY_SA" --project "$HOST_PROJECT" \
+    --managed-by user --format='value(name)' 2>/dev/null)" ]]; then
+    die "$APPLY_SA にユーザー管理の鍵があります。鍵なし運用の前提が崩れるため止めます（owner は付けていません）"
+  fi
+  log "確認: apply 用 SA を借りられるのは apply.yaml の main push だけ・鍵なし"
+}
 
 grant() {
   gcloud projects add-iam-policy-binding "$1" \
     --member "serviceAccount:$2" --role "$3" --condition None >/dev/null
-  log "  $2 に $3（$1 だけ）"
 }
 
-grant_project() {
-  local project="$1"
-  shift
-  log "プロジェクト $project に権限を付けます"
-  grant "$project" "$PLAN_SA" roles/viewer
-  grant "$project" "$APPLY_SA" roles/viewer
-  for role in "$@"; do
-    grant "$project" "$APPLY_SA" "$role"
-  done
+# 実効 IAM の読戻し（条件なしの binding に入っているか）
+has_binding() {
+  local project="$1" member="$2" role="$3"
+  local policy
+  policy="$(gcloud projects get-iam-policy "$project" \
+    --flatten='bindings[].members' \
+    --format='value(bindings.role,bindings.members,bindings.condition.title)' 2>/dev/null)" || return 1
+  awk -F'\t' -v r="$role" -v m="serviceAccount:${member}" \
+    '$1 == r && $2 == m && $3 == "" { found = 1 } END { exit !found }' <<<"$policy"
 }
 
-if [[ "$TARGET" == "--all" ]]; then
-  mapfile -t projects < <(gcloud projects list --filter='lifecycleState:ACTIVE' --format='value(projectId)')
+readback() {
+  local project="$1" plan="NG" apply="NG"
+  has_binding "$project" "$PLAN_SA" "$PLAN_ROLE" && plan="OK"
+  has_binding "$project" "$APPLY_SA" "$APPLY_ROLE" && apply="OK"
+  printf '%s\tplan=%s:%s\tapply=%s:%s\n' "$project" "$PLAN_ROLE" "$plan" "$APPLY_ROLE" "$apply"
+  [[ "$plan" == OK && "$apply" == OK ]]
+}
+
+if [[ "$MODE" == check || "$1" == --all ]]; then
+  mapfile -t projects < <(list_projects)
   [[ ${#projects[@]} -gt 0 ]] || die "見えるプロジェクトがありません"
-  count=0
-  for p in "${projects[@]}"; do
-    if [[ "$p" == "$LONGHORN_PROJECT" ]]; then
-      log "$p は除外（bootstrap.sh が試験範囲の権限だけを付ける。BOXP-892 CD-01）"
-      continue
-    fi
-    if [[ "$p" == "$HOST_PROJECT" ]]; then
-      log "$p は除外（基盤プロジェクト。Terraform で管理するリソースを置かない）"
-      continue
-    fi
-    grant_project "$p" "$@"
-    count=$((count + 1))
-  done
-  log "完了: 同じ SA ペア（$PLAN_SA / $APPLY_SA）で ${count} 件"
 else
-  gcloud projects describe "$TARGET" --format='value(projectId)' >/dev/null 2>&1 ||
-    die "プロジェクト $TARGET が見つからないか、読む権限がありません（新規作成はしません）"
-  [[ "$TARGET" != "$LONGHORN_PROJECT" ]] ||
-    die "$TARGET の権限は bootstrap.sh が試験範囲（viewer + serviceUsageAdmin）だけで付けます（BOXP-892 CD-01）"
-  grant_project "$TARGET" "$@"
+  projects=("$@")
+  for p in "${projects[@]}"; do
+    gcloud projects describe "$p" --format='value(projectId)' >/dev/null 2>&1 ||
+      die "プロジェクト $p が見つからないか、読む権限がありません（新規作成はしません）"
+  done
 fi
+
+failed=()
+if [[ "$MODE" == grant ]]; then
+  verify_trusted_apply_path
+  for p in "${projects[@]}"; do
+    log "プロジェクト $p: plan 用に $PLAN_ROLE、apply 用に $APPLY_ROLE を付けます"
+    if ! grant "$p" "$PLAN_SA" "$PLAN_ROLE" || ! grant "$p" "$APPLY_SA" "$APPLY_ROLE"; then
+      # 別の役割へ置き換えない。理由（上の gcloud の表示）を残して次へ進み、最後に失敗として返す。
+      log "  $p への付与が拒否されました（別の役割では代用しません）"
+      failed+=("$p")
+    fi
+  done
+fi
+
+printf '\n読み戻し（project / plan / apply）:\n'
+ng=0
+for p in "${projects[@]}"; do
+  readback "$p" || ng=$((ng + 1))
+done
+
+if ((${#failed[@]} > 0)); then
+  die "付与できなかったプロジェクト: ${failed[*]}（上の gcloud のエラーを作業担当に返してください）"
+fi
+((ng == 0)) || die "読み戻しで ${ng} 件が方針どおりではありません"
+log "完了: ${#projects[@]} 件すべて plan=$PLAN_ROLE / apply=$APPLY_ROLE（$PLAN_SA / $APPLY_SA）"

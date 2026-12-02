@@ -8,9 +8,10 @@
 #   - 基盤プロジェクト（無ければ作る。請求先は紐づけない。WIF / IAM / SA は課金なしで使える）
 #   - Workload Identity Pool / OIDC Provider（boxp/arch の不変 ID だけを受け付ける）
 #   - 共通のサービスアカウント 2 つ（tfaction-plan / tfaction-apply。全プロジェクトでこの 1 ペアを使う）
-# - 権限: 基盤プロジェクト自身には付けない（Terraform で管理するリソースを置かない）。
-#   boxp-longhorn-drive にだけ、Longhorn 試験の範囲（plan=viewer、apply=viewer+serviceUsageAdmin。CD-01）を付ける。
-#   他のプロジェクトは grant-project.sh で付ける。
+# - 借用の条件: plan 用 SA は boxp/arch のどのワークフローからでも。apply 用 SA は
+#   .github/workflows/apply.yaml が main への push で動いたときだけ（BOXP-902。owner を付ける前提）。
+# - プロジェクトへの権限はここでは付けない。基盤・boxp-longhorn-drive を含む全プロジェクトに
+#   grant-project.sh で plan=roles/viewer / apply=roles/owner を付ける（BOXP-902）。
 # - 作らない・触らないもの: 鍵ファイル・トークン、請求先の紐づけ・変更・解除、組織、
 #   旧ペア（boxp-longhorn-drive 内の tfaction-plan / tfaction-apply と WIF。新経路の確認まで残す）。
 # - 出力は秘密ではない（プロジェクト番号・Provider 名・サービスアカウントのメール）。
@@ -22,7 +23,6 @@ set -euo pipefail
 
 HOST_PROJECT="${1:-boxp-terraform-ci}"
 HOST_PROJECT_NAME="Terraform CI"
-LONGHORN_PROJECT="boxp-longhorn-drive"
 POOL_ID="github-actions"
 PROVIDER_ID="boxp-arch"
 PLAN_SA_ID="tfaction-plan"
@@ -30,6 +30,13 @@ APPLY_SA_ID="tfaction-apply"
 # boxp/arch と boxp の不変 ID（名前の付け替えで別リポジトリが同名になっても通さない）
 GITHUB_REPOSITORY_ID="755165769"
 GITHUB_REPOSITORY_OWNER_ID="1819576"
+# apply 用 SA を借りられる唯一の経路（BOXP-902）。main への push で動いた apply.yaml のジョブだけが
+# "trusted" になる。main の workflow_dispatch / schedule、main push で動く他のワークフロー
+# （apply-ansible.yml など）、PR・他ブランチは "untrusted"。job_workflow_ref はジョブ定義のファイルと ref。
+# 名前（boxp/arch）を含むが、Provider の attribute condition で不変 ID も照合しているので、
+# 改名後の別リポジトリは通らない（改名すると apply が止まる側に倒れる）。grant-project.sh はこの式を照合する。
+APPLY_WORKFLOW_REF="boxp/arch/.github/workflows/apply.yaml@refs/heads/main"
+TF_APPLY_EXPR="(assertion.event_name == 'push' && assertion.ref == 'refs/heads/main' && assertion.job_workflow_ref == '${APPLY_WORKFLOW_REF}') ? 'trusted' : 'untrusted'"
 
 log() { printf '[bootstrap] %s\n' "$*" >&2; }
 die() {
@@ -148,7 +155,7 @@ if ! gcloud iam workload-identity-pools describe "$POOL_ID" \
     --display-name "GitHub Actions"
 fi
 
-attribute_mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_id=assertion.repository_id,attribute.ref=assertion.ref,attribute.event_ref=assertion.event_name + ':' + assertion.ref"
+attribute_mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.repository_id=assertion.repository_id,attribute.ref=assertion.ref,attribute.event_ref=assertion.event_name + ':' + assertion.ref,attribute.tf_apply=${TF_APPLY_EXPR}"
 attribute_condition="assertion.repository_id=='${GITHUB_REPOSITORY_ID}' && assertion.repository_owner_id=='${GITHUB_REPOSITORY_OWNER_ID}'"
 
 if ! gcloud iam workload-identity-pools providers describe "$PROVIDER_ID" \
@@ -183,30 +190,21 @@ apply_sa="$(ensure_sa "$APPLY_SA_ID" "tfaction apply (granted per project)")"
 pool_name="projects/${project_number}/locations/global/workloadIdentityPools/${POOL_ID}"
 # plan: boxp/arch のどのワークフローからでも（読取専用）
 plan_member="principalSet://iam.googleapis.com/${pool_name}/attribute.repository_id/${GITHUB_REPOSITORY_ID}"
-# apply: main への push で動くワークフローだけ。subject は main 上の workflow_dispatch / schedule でも
-# 同じになるため、event_name と ref の組（push:refs/heads/main）で絞る。
-apply_member="principalSet://iam.googleapis.com/${pool_name}/attribute.event_ref/push:refs/heads/main"
+# apply: main への push で動いた apply.yaml のジョブだけ（attribute.tf_apply。上の TF_APPLY_EXPR）。
+apply_member="principalSet://iam.googleapis.com/${pool_name}/attribute.tf_apply/trusted"
+# 旧条件（BOXP-892）。main push の全ワークフローが通るので、owner を付ける前に外す。
+old_apply_member="principalSet://iam.googleapis.com/${pool_name}/attribute.event_ref/push:refs/heads/main"
 
 log "GitHub Actions からの借用を許可します"
 run_iam "plan SA の借用許可" gcloud iam service-accounts add-iam-policy-binding "$plan_sa" --project "$HOST_PROJECT" \
   --role roles/iam.workloadIdentityUser --member "$plan_member" --condition None >/dev/null
 run_iam "apply SA の借用許可" gcloud iam service-accounts add-iam-policy-binding "$apply_sa" --project "$HOST_PROJECT" \
   --role roles/iam.workloadIdentityUser --member "$apply_member" --condition None >/dev/null
-
-# Longhorn 試験のプロジェクトにだけ、CD-01 の範囲で新ペアの権限を付ける（旧ペアの権限はそのまま残す）。
-# grant-project.sh は boxp-longhorn-drive を CD-01 のため拒否するので、ここで直接付ける。
-grant_longhorn() {
-  gcloud projects add-iam-policy-binding "$LONGHORN_PROJECT" \
-    --member "serviceAccount:$1" --role "$2" --condition None >/dev/null
-  log "  $1 に $2（$LONGHORN_PROJECT だけ）"
-}
-if gcloud projects describe "$LONGHORN_PROJECT" --format='value(projectId)' >/dev/null 2>&1; then
-  log "プロジェクト $LONGHORN_PROJECT に試験範囲の権限を付けます（請求先には触れません）"
-  grant_longhorn "$plan_sa" roles/viewer
-  grant_longhorn "$apply_sa" roles/viewer
-  grant_longhorn "$apply_sa" roles/serviceusage.serviceUsageAdmin
-else
-  die "$LONGHORN_PROJECT を読めません（Longhorn の取り込み済み設定を新ペアで扱えないため止めます）"
+if gcloud iam service-accounts get-iam-policy "$apply_sa" --project "$HOST_PROJECT" \
+  --flatten='bindings[].members' --format='value(bindings.members)' | grep -qxF "$old_apply_member"; then
+  log "apply SA の旧借用条件（main push の全ワークフロー）を外します"
+  run_iam "apply SA の旧借用条件の削除" gcloud iam service-accounts remove-iam-policy-binding "$apply_sa" --project "$HOST_PROJECT" \
+    --role roles/iam.workloadIdentityUser --member "$old_apply_member" --condition None >/dev/null
 fi
 
 cat <<EOF
@@ -216,4 +214,6 @@ project_id: ${HOST_PROJECT}
 project_number: ${project_number}
 workload_identity_provider: ${pool_name}/providers/${PROVIDER_ID}
 service_accounts: ${plan_sa} / ${apply_sa}
+
+続けて bash grant-project.sh --all で全プロジェクトに plan=roles/viewer / apply=roles/owner を付けて読み戻します。
 EOF
