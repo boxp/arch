@@ -11,6 +11,9 @@ name: Deploy Portfolio Stage Only
 #   の 2 job に分離する。
 # - build-stage の artifact には全体図サムネイルを含めず、deploy-stage で復元した後の dist は
 #   artifact にアップロードしない。
+# - BOXP-876: 配備先は Workers Static Assets の Worker boxp-portfolio-stage（route portfolio-stage.b0xp.io/*、
+#   workers.dev と preview URL は無効）。旧 Pages project boxp-portfolio-stage は切り戻し先として残す。
+#   切り戻しは scripts/workers-site.sh fallback boxp-portfolio-stage 'portfolio-stage.b0xp.io/*'（route 削除）。
 
 on:
   workflow_dispatch:
@@ -159,6 +162,7 @@ jobs:
     environment: portfolio-stage-private
     env:
       STAGE_PROJECT_NAME: boxp-portfolio-stage
+      STAGE_WORKER: boxp-portfolio-stage
       STAGE_SITE_URL: https://portfolio-stage.b0xp.io
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -228,12 +232,15 @@ jobs:
           grep -q "rel=\"canonical\" href=\"${STAGE_SITE_URL}/index.html\"" "$STAGE_DIST/index.html"
           grep -q '^Disallow: /$' "$STAGE_DIST/robots.txt"
 
-      - name: Deploy to Cloudflare Pages (stage only)
+      # BOXP-876: stage は Workers Static Assets（Worker boxp-portfolio-stage、route portfolio-stage.b0xp.io/*）へ出す。
+      # 旧 Pages project boxp-portfolio-stage は切り戻し先として最後の配備のまま残し、ここからは配備しない。
+      - name: Deploy to Workers Static Assets (stage only)
         id: deploy
         working-directory: apps/portfolio
         env:
           STAGE_DIST: ${{ runner.temp }}/portfolio-stage-dist
           SOURCE_SHA: ${{ needs.build-stage.outputs.source_sha }}
+          SOURCE_BRANCH: ${{ needs.build-stage.outputs.source_branch }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
@@ -243,20 +250,36 @@ jobs:
             exit 1
           fi
           log_file="${RUNNER_TEMP}/wrangler-deploy.log"
-          npx wrangler pages deploy "$STAGE_DIST" \
-            --project-name "$STAGE_PROJECT_NAME" \
-            --branch main \
-            --commit-hash "$SOURCE_SHA" \
-            --commit-dirty=true 2>&1 | tee "$log_file"
-          deploy_url="$(grep -Eo 'https://[a-z0-9-]+\.boxp-portfolio-stage\.pages\.dev' "$log_file" | tail -n 1 || true)"
-          echo "deployment_url=${deploy_url}" >> "$GITHUB_OUTPUT"
+          npx wrangler deploy \
+            --config wrangler.workers.jsonc \
+            --env stage \
+            --assets "$STAGE_DIST" \
+            --message "stage ${SOURCE_BRANCH}@${SOURCE_SHA}" 2>&1 | tee "$log_file"
+          version_id="$(grep -Eo 'Current Version ID: [0-9a-f-]+' "$log_file" | tail -n 1 | cut -d' ' -f4 || true)"
+          echo "version_id=${version_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Read back that the Worker has no other URL and owns the stage route
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          scripts/workers-site.sh private "$STAGE_WORKER" 'portfolio-stage.b0xp.io/*'
+          subdomain="$(curl -sS -m 30 -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/subdomain" | jq -r '.result.subdomain // empty')"
+          if [ -n "$subdomain" ]; then
+            echo "::add-mask::${subdomain}"
+            code="$(curl -sS -m 20 -o /dev/null -w '%{http_code}' "https://${STAGE_WORKER}.${subdomain}.workers.dev/" || echo 000)"
+            echo "workers.dev URL: HTTP ${code}"
+            test "$code" != 200
+          fi
 
       - name: Verify Cloudflare Access protection remains active
         env:
           SOURCE_BRANCH: ${{ needs.build-stage.outputs.source_branch }}
           SOURCE_SHA: ${{ needs.build-stage.outputs.source_sha }}
           THUMB_SHA256: ${{ steps.thumbnail.outputs.sha256 }}
-          DEPLOYMENT_URL: ${{ steps.deploy.outputs.deployment_url }}
+          VERSION_ID: ${{ steps.deploy.outputs.version_id }}
         run: |
           set -euo pipefail
           check_access() {
@@ -276,21 +299,21 @@ jobs:
                 ;;
             esac
           }
-          check_access "${STAGE_SITE_URL}/"
-          if [ -n "$DEPLOYMENT_URL" ]; then
-            check_access "${DEPLOYMENT_URL}/"
-          fi
+          for path in / /index.html /diagrams/lolice-architecture.webp /no-such-page; do
+            check_access "${STAGE_SITE_URL}${path}"
+          done
+          # 切り戻し先として残す旧 Pages project も本人限定のままであること。
+          check_access "https://${STAGE_PROJECT_NAME}.pages.dev/"
           {
             echo "## Portfolio Stage-Only Deployment"
             echo ""
             echo "- Source branch: \`${SOURCE_BRANCH}\`"
             echo "- Source commit: \`${SOURCE_SHA}\`"
-            echo "- Stage project: \`${STAGE_PROJECT_NAME}\`"
+            echo "- Stage Worker: \`${STAGE_WORKER}\` version \`${VERSION_ID:-unknown}\`"
             echo "- Stage URL: ${STAGE_SITE_URL}/"
-            if [ -n "$DEPLOYMENT_URL" ]; then
-              echo "- Pages deployment URL: ${DEPLOYMENT_URL}"
-            fi
             echo "- Private thumbnail SHA-256: \`${THUMB_SHA256}\`"
             echo "- Cloudflare Access check: HTTP \`302\` -> \`https://boxp.cloudflareaccess.com/...\`"
-            echo "- Production (\`shanghai\` / \`https://b0xp.io/\`): untouched"
+            echo "- workers.dev / preview URLs: disabled (read back)"
+            echo "- Old Pages project \`${STAGE_PROJECT_NAME}\`: kept for rollback, not deployed"
+            echo "- Production (\`https://b0xp.io/\`): untouched"
           } >> "$GITHUB_STEP_SUMMARY"
