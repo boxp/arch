@@ -10647,6 +10647,347 @@
       (workspace-metrics-write! (merge {:event :generated-reclaim-summary :mode mode :fs-free-bytes-before before :fs-free-bytes-after (free)} @stats))
       (log! (str "generated-reclaim: summary " (one-line (pr-str (assoc @stats :mode mode))))))))
 
+;; BOXP-923: read-only estimate of what could be removed from runs piece by
+;; piece. Nothing here deletes, moves or writes anything except its own report
+;; under metrics/partial-reclaim, and there is no setting that makes it delete.
+
+(def partial-reclaim-warnings (atom #{}))
+
+(defn partial-reclaim-mode
+  "`:partial` in $ROOT/generated-reclaim.edn: :off (default) or :dry-run. The
+  :mode of the deleting passes is not inherited, and :on does not exist."
+  []
+  (let [raw (try (:partial (read-edn-file (fs/path (root) "generated-reclaim.edn") nil)) (catch Exception _ ::invalid))]
+    (cond (nil? raw) :off
+          (contains? #{:off :dry-run} raw) raw
+          :else (do (when-not (contains? @partial-reclaim-warnings raw)
+                      (swap! partial-reclaim-warnings conj raw)
+                      (log! (str "partial-reclaim: warning invalid :partial " (pr-str raw) ", using off")))
+                    :off))))
+
+(defn partial-nul [out] (remove str/blank? (str/split (str out) #"\u0000")))
+
+(defn partial-git
+  "Read-only git: no lock files, no fsmonitor, no hooks, no lazy fetch."
+  ([co args] (partial-git co args nil))
+  ([co args in]
+   (try
+     (let [proc (p/process (into ["git" "-c" "core.fsmonitor=false" "-c" "core.hooksPath=/dev/null" "-C" (str co)] args)
+                           (cond-> {:out :string :err :string
+                                    :extra-env {"GIT_OPTIONAL_LOCKS" "0" "GIT_NO_LAZY_FETCH" "1" "GIT_TERMINAL_PROMPT" "0"}}
+                             in (assoc :in in)))
+           result (deref proc 600000 ::timeout)]
+       (if (= ::timeout result)
+         (do (p/destroy-tree proc) {:exit -1 :out ""})
+         {:exit (:exit result) :out (or (:out result) "")}))
+     (catch Exception _ {:exit -1 :out ""}))))
+
+(defn partial-record-tokens
+  "Run references of the form BOXP-N/<run-id> in text, run-id possibly cut
+  short. The runner's own records (runs/... and transition-id=...) name every
+  run ever started, so they are not a statement that the workspace is kept."
+  [text]
+  (->> (re-seq #"(runs/|transition-id=)?(BOXP-\d+/\d{8}T\d{6}Z(?:-[0-9a-f-]*)?)" (str text))
+       (remove second)
+       (map #(str/replace (nth % 2) #"-+$" ""))
+       set))
+
+(defn partial-kept-by-record? [tokens ticket run-id]
+  (let [k (str ticket "/" run-id)]
+    (boolean (some #(str/starts-with? k %) tokens))))
+
+(defn partial-record-set
+  "References from the operator's list and the vault notes, or nil when either
+  cannot be read: then every run is kept."
+  []
+  (try
+    (let [scan (command-result ["grep" "-rhoE" "--include=*.md" "(runs/|transition-id=)?BOXP-[0-9]+/[0-9]{8}T[0-9]{6}Z(-[0-9a-f-]*)?" (str (vault))]
+                               {:timeout-seconds 600})]
+      (when (contains? #{0 1} (:exit scan))
+        (into (partial-record-tokens (:out scan))
+              (partial-record-tokens (slurp (str (fs/path (root) "partial-reclaim-keep.txt")))))))
+    (catch Exception _ nil)))
+
+(defn partial-link-pairs
+  "[source real-target] of everything under the task-board state that depends
+  on another path: symlinks and clones borrowing objects (alternates). nil when
+  the scan failed."
+  []
+  (let [roots (distinct (keep #(try (str (fs/real-path %)) (catch Exception _ nil)) [(root) (workspaces-dir)]))
+        scan (command-result (vec (concat ["nice" "-n" "19" "find" "-P"] roots ["(" "-type" "l" "-o" "-type" "f" "-path" "*/objects/info/alternates" ")" "-print0"])) {:timeout-seconds 900})
+        real #(try (str (fs/real-path %)) (catch Exception _ nil))]
+    (when (and (seq roots) (zero? (:exit scan)))
+      (vec (distinct
+            (mapcat (fn [path]
+                      (if (fs/sym-link? path)
+                        (when-let [target (real path)] [[path target]])
+                        (for [line (try (str/split-lines (slurp path)) (catch Exception _ nil))
+                              :let [target (real (fs/path (fs/parent (fs/parent path)) line))]
+                              :when target]
+                          [path target])))
+                    (partial-nul (:out scan))))))))
+
+(defn partial-open-paths
+  "Paths under the workspaces that live processes hold open, or nil."
+  []
+  (let [r (command-result ["sh" "-c" "for p in /proc/[0-9]*; do readlink $p/fd/* $p/exe 2>/dev/null; done; true"] {:timeout-seconds 300})
+        prefix (str (fs/real-path (workspaces-dir)) "/")]
+    (when (zero? (:exit r))
+      (filterv #(str/starts-with? % prefix) (str/split-lines (:out r))))))
+
+(defn partial-run-hold
+  "Why the whole run is kept, or nil."
+  [{:keys [records open-paths]} ticket run-id]
+  (let [frontmatter (ticket-frontmatter-or-nil ticket)
+        days (workspace-retention-days)
+        done? (= "done" (some-> (:status frontmatter) str/trim))
+        done (when done? (prune-ticket-decision frontmatter (java.time.LocalDate/now java.time.ZoneOffset/UTC) days))
+        done-run (when done? (prune-run-decision run-id (now) days))]
+    (or (outside-copy-ticket-hold ticket true)
+        (outside-copy-run-hold ticket run-id)
+        (when (and done? (not (:eligible? done))) (str "done-" (:reason done)))
+        (when (and done? (not (:eligible? done-run))) (str "done-run-" (:reason done-run)))
+        (when (nil? records) "records-unreadable")
+        (when (partial-kept-by-record? records ticket run-id) "kept-by-record")
+        (when (nil? open-paths) "open-files-unreadable")
+        (when (some #(str/starts-with? % (str (fs/real-path (run-workspace-dir ticket run-id)) "/")) open-paths) "open-file"))))
+
+(defn partial-linked-in?
+  "True when a symlink resolves to path or to a directory above it inside the run."
+  [targets run-real path]
+  (loop [q (fs/path path)]
+    (cond (nil? q) false
+          (contains? targets (str q)) true
+          (= q run-real) false
+          :else (recur (fs/parent q)))))
+
+(def partial-clone-git-entries
+  #{"HEAD" "config" "description" "hooks" "info" "objects" "refs" "packed-refs" "logs" "index"
+    "FETCH_HEAD" "ORIG_HEAD" "COMMIT_EDITMSG" "shallow" "branches"})
+
+(def partial-clone-ignored-components
+  #{"node_modules" "__pycache__" ".terraform" ".cpcache" ".ruff_cache" ".pytest_cache"})
+
+(defn partial-clone-refs-hold
+  "Every ref tip must be advertised by GitHub or be a commit GitHub knows.
+  Remote-tracking refs are checked too: a clone made from a local path can
+  carry unpublished branches there."
+  [gh-cache repo co]
+  (let [refs (partial-git co ["for-each-ref" "--format=%(objecttype) %(objectname)"])
+        remote (partial-git co ["ls-remote" "origin"])]
+    (if (some #(not (zero? (:exit %))) [refs remote])
+      "refs-check-failed"
+      (let [advertised (set (map #(first (str/split % #"\s")) (str/split-lines (:out remote))))
+            missing (remove #(advertised (second %)) (distinct (map #(str/split % #" ") (remove str/blank? (str/split-lines (:out refs))))))]
+        (cond
+          (> (count missing) max-unpushed-commits-per-checkout) "too-many-unadvertised-refs"
+          (some (fn [[kind sha]] (not (and (= kind "commit") (= :exists (github-commit-status gh-cache repo sha))))) missing)
+          "ref-not-on-github")))))
+
+(defn partial-clone-hold
+  "Why a clone inside the run cannot be fetched again from GitHub as it is, or nil."
+  [gh-cache run-real co checkouts link-pairs targets]
+  (let [real (fs/real-path co)
+        git-dir (fs/path real ".git")
+        inside #(str/starts-with? % (str real "/"))]
+    (cond
+      (not (fs/directory? git-dir {:nofollow-links true})) "not-own-clone"
+      (some #(and (not= (str %) (str real)) (fs/starts-with? % real)) checkouts) "nested-checkout"
+      (some #(not (partial-clone-git-entries (fs/file-name %))) (fs/list-dir git-dir)) "git-dir-unknown-entry"
+      (some #(not (str/ends-with? (fs/file-name %) ".sample"))
+            (let [hooks (fs/path git-dir "hooks")] (when (fs/directory? hooks) (fs/list-dir hooks)))) "custom-hook"
+      (or (fs/exists? (fs/path git-dir "objects" "info" "alternates"))
+          (seq (let [pack (fs/path git-dir "objects" "pack")] (when (fs/directory? pack) (fs/glob pack "*.promisor"))))) "objects-elsewhere"
+      ;; Links inside the clone go with it; only links from outside depend on it.
+      (some (fn [[link target]] (and (not (inside link)) (or (= target (str real)) (inside target)))) link-pairs) "symlink-dependency"
+      (partial-linked-in? targets run-real (fs/parent real)) "symlink-dependency"
+      :else
+      (let [inspected (inspect-checkout run-real co gh-cache)]
+        (or (some-> (:hold inspected) (str/split #" ") first)
+            (let [status (partial-git co ["status" "--porcelain" "-z" "--ignored=matching"])]
+              (cond (not (zero? (:exit status))) "git-error"
+                    (some #(and (str/starts-with? % "!! ")
+                                (not (some partial-clone-ignored-components (str/split (subs % 3) #"/"))))
+                          (partial-nul (:out status))) "ignored-unproven"))
+            (let [tags (partial-git co ["ls-files" "-t" "-z"])]
+              (cond (not (zero? (:exit tags))) "git-error"
+                    (some #(or (str/starts-with? % "S ") (re-find #"^[a-z] " %)) (partial-nul (:out tags))) "hidden-index-flags"))
+            (partial-clone-refs-hold gh-cache (:repo inspected) co)
+            ;; Content that was staged and dropped, or a commit no ref or
+            ;; reflog reaches, exists only in this object store.
+            (let [fsck (partial-git co ["fsck" "--connectivity-only" "--unreachable" "--no-dangling" "--no-progress"])]
+              (cond (not (zero? (:exit fsck))) "fsck-failed"
+                    (re-find #"(?m)^unreachable " (:out fsck)) "unreachable-objects")))))))
+
+(defn partial-tracked-proof
+  "{:files #{relative paths}} of tracked files git can write back exactly as
+  they are from a HEAD that GitHub has, or {:hold reason}."
+  [gh-cache co]
+  (let [git #(partial-git co %)
+        head (str/trim (:out (git ["rev-parse" "--verify" "-q" "HEAD"])))
+        origin (git ["remote" "get-url" "origin"])
+        repo (when (zero? (:exit origin)) (github-repo-from-remote-url (:out origin)))
+        git-dir (git-path co "--git-dir")
+        autocrlf (git ["config" "--get" "core.autocrlf"])]
+    (cond
+      (str/blank? head) {:hold "no-head"}
+      (nil? repo) {:hold "origin-not-github"}
+      (nil? git-dir) {:hold "git-error"}
+      (some #(fs/exists? (fs/path git-dir %)) ["MERGE_HEAD" "rebase-merge" "rebase-apply" "CHERRY_PICK_HEAD" "REVERT_HEAD" "BISECT_LOG" "index.lock"]) {:hold "git-operation-in-progress"}
+      (not (contains? #{0 1} (:exit autocrlf))) {:hold "git-error"}
+      (not (contains? #{"" "false" "input"} (str/lower-case (str/trim (:out autocrlf))))) {:hold "autocrlf"}
+      (not= :exists (github-commit-status gh-cache repo head)) {:hold "head-not-on-github"}
+      :else
+      (let [tree (git ["ls-tree" "-r" "-z" head])
+            index (git ["ls-files" "-s" "-z"])
+            tags (git ["ls-files" "-t" "-z"])]
+        (if (some #(not (zero? (:exit %))) [tree index tags])
+          {:hold "git-error"}
+          (let [hidden (set (map #(subs % 2) (filter #(or (str/starts-with? % "S ") (re-find #"^[a-z] " %)) (partial-nul (:out tags)))))
+                staged (into {} (keep #(when-let [[_ mode sha rel] (re-matches #"(?s)(\d+) ([0-9a-f]+) 0\t(.*)" %)] [rel [mode sha]])) (partial-nul (:out index)))
+                want (into {} (keep #(when-let [[_ mode sha rel] (re-matches #"(?s)(100644|100755) blob ([0-9a-f]+)\t(.*)" %)]
+                                       (when (and (= [mode sha] (staged rel)) (not (hidden rel)) (not (re-find #"[\n\r\"\\]" rel))
+                                                  (fs/regular-file? (fs/path co rel) {:nofollow-links true})
+                                                  (= (= mode "100755") (owner-executable? (fs/path co rel))))
+                                         [rel sha])))
+                           (partial-nul (:out tree)))
+                paths (vec (keys want))
+                same (into #{}
+                           (mapcat (fn [chunk]
+                                     (let [r (partial-git co ["hash-object" "--no-filters" "--stdin-paths"] (str (str/join "\n" chunk) "\n"))
+                                           shas (when (zero? (:exit r)) (str/split-lines (:out r)))]
+                                       (when (= (count shas) (count chunk))
+                                         (keep (fn [[rel sha]] (when (= sha (want rel)) rel)) (map vector chunk shas))))))
+                           (partition-all 2000 paths))
+                attr (if (seq paths)
+                       (partial-git co ["check-attr" "-z" "--stdin" "filter" "text" "eol" "ident" "working-tree-encoding"] (str (str/join "\u0000" paths) "\u0000"))
+                       {:exit 0 :out ""})
+                converted (into #{} (keep (fn [[rel _ v]] (when-not (contains? #{"unspecified" "unset"} v) rel)))
+                                (partition 3 (str/split (:out attr) #"\u0000")))]
+            (if (zero? (:exit attr))
+              {:files (into #{} (remove converted) same)}
+              {:hold "git-error"})))))))
+
+(defn partial-files
+  "Every regular file of the run, or nil when the scan failed."
+  [run-real]
+  (let [r (command-result ["nice" "-n" "19" "ionice" "-c3" "find" "-P" (str run-real) "-type" "f" "-printf" "%b\\t%n\\t%p\\0"] {:timeout-seconds 1800})]
+    (when (zero? (:exit r))
+      (mapv (fn [entry] (let [[blocks links path] (str/split entry #"\t" 3)]
+                          {:bytes (* 512 (Long/parseLong blocks)) :links (Long/parseLong links) :path path}))
+            (partial-nul (:out r))))))
+
+(defn partial-merge [a b]
+  (merge-with (fn [x y] {:files (+ (:files x) (:files y)) :bytes (+ (:bytes x) (:bytes y))}) a b))
+
+(defn partial-run-estimate
+  "{:candidates [...] :protected {reason {:files n :bytes b}}} of one run."
+  [{:keys [gh-cache link-pairs targets] :as env} ticket run-id]
+  (let [run-real (fs/real-path (run-workspace-dir ticket run-id))
+        files (or (partial-files run-real) (throw (ex-info "scan failed" {})))
+        hold (some-> (partial-run-hold env ticket run-id) (str/split #" ") first)
+        add (fn [m k f] (update m k #(-> (or % {:files 0 :bytes 0}) (update :files inc) (update :bytes + (:bytes f)))))]
+    (if hold
+      {:candidates [] :protected (reduce #(add %1 (str "run:" hold) %2) {} files)}
+      (let [checkouts (mapv fs/real-path (find-checkouts run-real))
+            known (set (map str checkouts))
+            owner (fn [path] (some #(known (str %)) (rest (take-while some? (iterate fs/parent (fs/path path))))))
+            ;; A hardlinked file anywhere in a clone keeps the clone whole.
+            hardlinked (into #{} (comp (filter #(> (:links %) 1)) (keep #(owner (:path %)))) files)
+            clones (into {} (for [co checkouts]
+                              [(str co) (if (hardlinked (str co))
+                                          "hardlink"
+                                          (try (partial-clone-hold gh-cache run-real co checkouts link-pairs targets) (catch Exception _ "inspect-error")))]))
+            proofs (into {} (for [co checkouts :when (clones (str co))]
+                              [(str co) (try (partial-tracked-proof gh-cache co) (catch Exception _ {:hold "proof-error"}))]))
+            classify (fn [{:keys [path links]}]
+                       (let [co (owner path)
+                             rel (when co (subs path (inc (count co))))]
+                         (cond
+                           (nil? co) [:protect "outside-checkout"]
+                           (> links 1) [:protect "hardlink"]
+                           (nil? (clones co)) [:k2-clone co]
+                           (str/starts-with? rel ".git/") [:protect (str "git:" (clones co))]
+                           (= rel ".git") [:protect "git:worktree-link"]
+                           (partial-linked-in? targets run-real path) [:protect "symlink-target"]
+                           (:hold (proofs co)) [:protect (str "checkout:" (:hold (proofs co)))]
+                           (contains? (:files (proofs co)) rel) [:k1-tracked co]
+                           :else [:protect "not-proven-in-checkout"])))
+            grouped (reduce #(add %1 (classify %2) %2) {} files)]
+        {:candidates (vec (for [[[kind co] v] (sort-by (comp pr-str key) grouped) :when (not= :protect kind)]
+                            (merge {:kind kind :ticket ticket :run run-id :path (str (fs/relativize run-real co))} v)))
+         :protected (into {} (for [[[kind why] v] grouped :when (= :protect kind)] [why v]))}))))
+
+(defn partial-reclaim-dir [] (fs/path (root) "metrics" "partial-reclaim"))
+
+(defn partial-reclaim-trial!
+  "One read-only pass. Writes its report and returns it."
+  [{:keys [stop?] :or {stop? (constantly false)}}]
+  (let [budget (prune-setting "CODEX_TASK_BOARD_PARTIAL_RECLAIM_BUDGET_SECONDS" #(parse-bounded-long % 3600 1))
+        started (now)
+        started-nanos (System/nanoTime)
+        seconds #(quot (- (System/nanoTime) started-nanos) 1000000000)
+        stamp (.format (.withZone (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'") java.time.ZoneOffset/UTC) started)
+        report-path (fs/path (partial-reclaim-dir) (str stamp ".edn"))
+        write! (fn [report]
+                 (let [temp (fs/create-temp-file {:dir (fs/parent report-path) :prefix ".partial-"})]
+                   (spit (str temp) (str (pr-str report) "\n"))
+                   (fs/move temp report-path {:replace-existing true :atomic-move true})
+                   report))
+        base {:started-at (str started) :status :running}]
+    (fs/create-dirs (partial-reclaim-dir))
+    (write! base)
+    (doseq [old (drop 30 (reverse (sort-by str (fs/glob (partial-reclaim-dir) "*.edn"))))] (fs/delete-if-exists old))
+    (try
+      (let [link-pairs (partial-link-pairs)
+            env {:gh-cache (atom {}) :records (partial-record-set) :open-paths (partial-open-paths)
+                 :link-pairs link-pairs :targets (set (map second link-pairs))}
+            runs (for [ticket-dir (child-directories (workspaces-dir)) run (child-directories ticket-dir)]
+                   [(fs/file-name ticket-dir) (fs/file-name run)])]
+        (if (nil? link-pairs)
+          (write! (assoc base :status :error :reason "link-scan-failed"))
+          (loop [[[ticket run-id] & more] runs acc {:runs 0 :errors 0 :candidates [] :protected {}}]
+            (let [status (cond (nil? ticket) :done (stop?) :stopped (>= (seconds) budget) :budget)]
+              (if status
+                (let [report (write! (merge base acc {:status status :seconds (seconds)
+                                                      :candidate-bytes (reduce + 0 (map :bytes (:candidates acc)))}))]
+                  (log! (str "partial-reclaim: trial status=" (name status) " runs=" (:runs acc) " errors=" (:errors acc)
+                             " candidates=" (count (:candidates acc)) " candidate-bytes=" (:candidate-bytes report)
+                             " seconds=" (:seconds report) " (nothing deleted)"))
+                  report)
+                (recur more
+                       (try
+                         (let [{:keys [candidates protected]} (partial-run-estimate env ticket run-id)]
+                           (-> acc (update :runs inc) (update :candidates into candidates) (update :protected partial-merge protected)))
+                         (catch Exception _ (-> acc (update :runs inc) (update :errors inc))))))))))
+      (catch Exception e
+        (write! (assoc base :status :error :reason (one-line (.getMessage e))))))))
+
+(defn partial-reclaim-due?
+  "Once a day; two hours after a pass that was stopped or never finished."
+  [last-report now-instant]
+  (or (nil? last-report)
+      (let [hours (if (contains? #{:running :stopped} (:status last-report)) 2 24)]
+        (try (not (.isBefore now-instant (.plus (java.time.Instant/parse (:started-at last-report)) (java.time.Duration/ofHours hours))))
+             (catch Exception _ true)))))
+
+(defn partial-reclaim-last-report []
+  (when (fs/directory? (partial-reclaim-dir))
+    (when-let [path (last (sort-by str (fs/glob (partial-reclaim-dir) "*.edn")))]
+      (try (read-edn-file path nil) (catch Exception _ {:status :error})))))
+
+(def partial-reclaim-run (atom nil))
+
+(defn maybe-start-partial-reclaim-trial! [draining?]
+  (locking partial-reclaim-run
+    (when (and (= :dry-run (partial-reclaim-mode))
+               (or (nil? @partial-reclaim-run) (realized? @partial-reclaim-run))
+               (not (draining?))
+               (partial-reclaim-due? (partial-reclaim-last-report) (now)))
+      (reset! partial-reclaim-run
+              (future (try (partial-reclaim-trial! {:stop? draining?})
+                           (catch Throwable t (log! (str "partial-reclaim: failed: " (.getMessage t))))))))))
+
 (defn capacity-events []
   (let [path (fs/path (root) "metrics" "workspace-capacity.edn")]
     (if (fs/exists? path)
@@ -11501,6 +11842,10 @@
       (maybe-start-workspace-prune!)
       (catch Exception e
         (log! (str "prune: failed to start: " (.getMessage e)))))
+    (try
+      (maybe-start-partial-reclaim-trial! draining?)
+      (catch Exception e
+        (log! (str "partial-reclaim: failed to start: " (.getMessage e)))))
     (Thread/sleep (* 1000 (Long/parseLong (env "CODEX_TASK_BOARD_POLL_SECONDS" "60"))))
     (recur)))
 
@@ -11545,7 +11890,7 @@
                         :wait-reason (:wait-reason (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {}))}))))) vec)))
 
 (defn usage []
-  (println "usage: task_board_runner.bb <wait-list|wait-audit|wait-reserve BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] --assignee AGENT --by NAME|wait-cancel BOXP-N --by NAME [--to blocked|ready]|waiting-migrate [--revert] [--apply] [--ticket BOXP-N]... [--limit N]|recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE>")
+  (println "usage: task_board_runner.bb <wait-list|wait-audit|wait-reserve BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] --assignee AGENT --by NAME|wait-cancel BOXP-N --by NAME [--to blocked|ready]|waiting-migrate [--revert] [--apply] [--ticket BOXP-N]... [--limit N]|recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|partial-reclaim-trial|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE>")
   (System/exit 2))
 
 (defn arg-value [args flag]
@@ -14494,6 +14839,8 @@
   "reclaim-generated" (let [args (vec (rest *command-line-args*))]
                         (when-not (contains? #{[] ["--dry-run"]} args) (usage))
                         (reclaim-generated-outputs! {:dry-run? (= ["--dry-run"] args)}))
+  "partial-reclaim-trial" (do (when (seq (rest *command-line-args*)) (usage))
+                              (println (pr-str (dissoc (partial-reclaim-trial! {}) :candidates :protected))))
   "criteria-trial-report" (do (when (seq (rest *command-line-args*)) (usage)) (print-criteria-trial-report!))
   "workspace-metrics" (let [args (vec (rest *command-line-args*))
                             hours (if (empty? args) 48
