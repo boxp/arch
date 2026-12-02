@@ -23,6 +23,14 @@
       "workers_dev": false,
       "preview_urls": false,
       "routes": [{ "pattern": "hitohako-stage.b0xp.io/*", "zone_name": "b0xp.io" }]
+    },
+    // hitohako.b0xp.io. The Pages project boxp-hitohako keeps its custom domain and DNS:
+    // removing this route falls back to it.
+    "production": {
+      "name": "boxp-hitohako",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [{ "pattern": "hitohako.b0xp.io/*", "zone_name": "b0xp.io" }]
     }
   }
 }

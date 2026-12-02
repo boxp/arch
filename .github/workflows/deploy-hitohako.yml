@@ -90,21 +90,21 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      deployments: write
     env:
-      PRODUCTION_PROJECT: boxp-hitohako
+      PRODUCTION_WORKER: boxp-hitohako
       PRODUCTION_URL: https://hitohako.b0xp.io
+      PRODUCTION_ROUTES: hitohako.b0xp.io/*
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Record the production deployment to restore on failure
+      - name: Record the production version to restore on failure
         id: production
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: scripts/pages-production.sh record "$PRODUCTION_PROJECT" hitohako.b0xp.io
+        run: scripts/workers-site.sh record "$PRODUCTION_WORKER"
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -133,23 +133,57 @@ jobs:
           fi
           grep -q "property=\"og:url\" content=\"${PRODUCTION_URL}/\"" dist/index.html
           grep -q 'サイトの一部にAIを利用しています' dist/index.html
+          # Pages added these two headers by itself; Workers Static Assets needs them in _headers.
+          grep -q '^  X-Content-Type-Options: nosniff$' dist/_headers
+          grep -q '^  Referrer-Policy: strict-origin-when-cross-origin$' dist/_headers
 
-      - name: Deploy to Cloudflare Pages (production)
+      # BOXP-876: hitohako.b0xp.io is served by the Worker through a zone route. The Pages project
+      # boxp-hitohako keeps its custom domain and last deployment; removing the route falls back to it.
+      - name: Deploy to Workers Static Assets (production)
         working-directory: apps/hitohako
         env:
-          PRODUCTION_BRANCH: ${{ steps.production.outputs.branch }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: >-
-          npx wrangler pages deploy dist
-          --project-name "$PRODUCTION_PROJECT"
-          --branch "$PRODUCTION_BRANCH"
-          --commit-hash "$GITHUB_SHA"
-          --commit-dirty=true
+          npx wrangler deploy
+          --config wrangler.workers.jsonc
+          --env production
+          --message "production main@${GITHUB_SHA}"
+
+      # The Worker must have no other URL, own the route and actually answer (not Pages).
+      # On the first deploy a failure removes the route so the hostname goes back to Pages.
+      - name: Read back that the Worker answers the hostname
+        env:
+          PREVIOUS_VERSION: ${{ steps.production.outputs.previous_version }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          read -ra routes <<<"$PRODUCTION_ROUTES"
+          ok=0
+          if scripts/workers-site.sh private "$PRODUCTION_WORKER" "${routes[@]}"; then
+            for _ in 1 2 3 4 5 6; do
+              if scripts/workers-site.sh served "$PRODUCTION_WORKER" "${PRODUCTION_URL}/"; then ok=1; break; fi
+              sleep 10
+            done
+          fi
+          if [ "$ok" != 1 ]; then
+            # A failed check must not leave the new version serving: go back to the previous version,
+            # or on the first deploy remove the routes so the hostname(s) go back to Pages.
+            if [ -n "$PREVIOUS_VERSION" ]; then
+              scripts/workers-site.sh rollback "$PRODUCTION_WORKER" "$PREVIOUS_VERSION" || echo "rollback to $PREVIOUS_VERSION FAILED; run promote rollback by hand" >&2
+            else
+              scripts/workers-site.sh fallback "$PRODUCTION_WORKER" "${routes[@]}" || echo "route removal FAILED; run promote pages-fallback by hand" >&2
+            fi
+            exit 1
+          fi
 
       - name: Verify the live site and roll back on mismatch
         env:
-          PREVIOUS_ID: ${{ steps.production.outputs.previous_id }}
+          PREVIOUS_VERSION: ${{ steps.production.outputs.previous_version }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: scripts/pages-production.sh verify "$PRODUCTION_PROJECT" "${PRODUCTION_URL}/" apps/hitohako/dist "$PREVIOUS_ID"
+        run: |
+          set -euo pipefail
+          read -ra routes <<<"$PRODUCTION_ROUTES"
+          scripts/workers-site.sh verify "$PRODUCTION_WORKER" "${PRODUCTION_URL}/" apps/hitohako/dist "$PREVIOUS_VERSION" "${routes[@]}"
