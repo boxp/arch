@@ -9328,20 +9328,25 @@
     (let [{:keys [run-path checkouts]} (read-edn-file (fs/path box "layout.edn") nil)
           run (fs/path box "run")
           exists? #(fs/exists? % {:nofollow-links true})
-          in-run (fn [base rel] (if (= "" rel) (fs/path base) (fs/path base rel)))]
+          in-run (fn [base rel] (if (= "" rel) (fs/path base) (fs/path base rel)))
+          ;; Only ever pointed at what is there: `git worktree prune` drops a
+          ;; registration whose checkout is missing.
+          register! (fn [base]
+                      (doseq [{:keys [rel admin]} checkouts
+                              :when (and admin (fs/exists? admin) (exists? (fs/path (in-run base rel) ".git")))]
+                        (point-worktree-registration! admin (in-run base rel))))]
       (doseq [[i {:keys [rel]}] (reverse (map-indexed vector checkouts))
               :let [from (fs/path box (str "c" i)) to (in-run run rel)]
               :when (exists? from)]
         (fs/create-dirs (fs/parent to))
         (fs/move from to {:atomic-move true}))
-      (doseq [{:keys [rel admin]} checkouts
-              :when (and admin (fs/exists? admin) (exists? (in-run run rel)))]
-        (point-worktree-registration! admin (in-run run-path rel)))
+      (register! run)
       (if (or (not (exists? run))
               (and run-path
                    (do (when-not (exists? (fs/parent run-path)) (fs/create-dir (fs/parent run-path))) true)
                    (rename-run! (fs/parent run-path) run run-path)))
-        (do (fs/delete-if-exists (fs/path box "layout.edn"))
+        (do (register! run-path)
+            (fs/delete-if-exists (fs/path box "layout.edn"))
             (fs/delete box)
             nil)
         (str "quarantine-kept path=" box)))

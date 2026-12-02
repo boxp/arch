@@ -4285,6 +4285,8 @@ EOF
       (restore-quarantined-runs!)
       (late (run-of "BOXP-331"))
       (assert (= 1 (count (boxes))) "never over something that took the path")
+      ;; A registration never points at a path that is not there.
+      (assert (= 0 (:exit (command-result ["git" "--git-dir" common "worktree" "prune"]))))
       (fs/delete (run-of "BOXP-331"))
       (restore-quarantined-runs!)
       (assert (= [] (boxes)))
