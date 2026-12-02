@@ -9009,7 +9009,6 @@ test_handoff_end_block_write_failure() {
   done
 }
 
-
 # codex review of arch#16000 (P1): the regressions of the worker's handoff path.
 test_handoff_review_regressions() {
   local tmp vault state bin id=BOXP-866
