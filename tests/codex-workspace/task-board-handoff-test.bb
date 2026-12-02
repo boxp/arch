@@ -415,6 +415,8 @@
   (let [{:keys [vault state]} (resume-fixture)
         record (str state "/assignment-runs/BOXP-1.edn")
         ticket (str vault "/Tickets/BOXP-1.md")]
+    ;; Row 3 needs the Owner approval the basis names.
+    (spit ticket (add-condition (slurp ticket) "承認" "引き継ぎ先: codex-sol" "hermes-agent" :reply-id "r1"))
     (spit record "{:run-id \"r1\" :agent \"codex\" :start-rev nil}\n")
     (with-redefs [vault (constantly vault) root (constantly state)
                   record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)
@@ -623,6 +625,88 @@
       (spit board (str/replace (slurp board) " assignee::codex rev::owner-1" ""))
       (is (= 0 (run! {"CODEX_TASK_BOARD_RUN_ID" "r1" "CODEX_TASK_BOARD_TICKET" "BOXP-1"} "--note" "again")))
       (is (not (re-find #"assignee::|rev::" (slurp board)))))))
+
+;; ---------------------------------------------------------------------------
+;; codex review of arch#16000 (fifth round). Expected values come from spec.md
+;; (m), (n) and (o), not from the implementation.
+
+(defn forbid-handoff! [ticket]
+  (spit ticket (add-condition (slurp ticket) "制約" "引き継ぎ不可（本人）" "hermes-agent")))
+
+(deftest owner-rule-added-after-the-plan-stops-the-handoff
+  (doseq [window [:before-the-card :between-card-and-ticket :ticket-write-failed :exception-path]]
+    (testing window
+      (let [{:keys [vault state]} (resume-fixture)
+            record (str state "/assignment-runs/BOXP-1.edn")
+            board (str vault "/Boards/Task Board.md") ticket (str vault "/Tickets/BOXP-1.md")
+            events (atom [])
+            real-move move-card!]
+        (fs/create-dirs (str state "/handoff-chains"))
+        (spit (str state "/handoff-chains/BOXP-1.edn") (pr-str {:entries [{:from "codex" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []}))
+        (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+        (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
+                      record-task-board-event! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)
+                      record-task-board-event-strict! (fn [& a] (swap! events conj a))]
+          (binding [*err* (java.io.StringWriter.)]
+            (mark-run! "BOXP-1" "r1" :succeeded {:handoff {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2}})
+            (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2 :basis-ids #{}})
+            (case window
+              (:before-the-card :exception-path) (forbid-handoff! ticket)
+              :between-card-and-ticket
+              (with-redefs [move-card! (fn [& a] (apply real-move a) (forbid-handoff! ticket))]
+                (is (false? (finish-planned-handoff! "BOXP-1" "r1"))))
+              :ticket-write-failed
+              (with-redefs [update-frontmatter! (fn [& _] (throw (ex-info "stop" {})))]
+                (is (false? (finish-planned-handoff! "BOXP-1" "r1")))
+                (forbid-handoff! ticket)))
+            (is (true? (if (= window :exception-path)
+                         (finish-planned-handoff! "BOXP-1" "r1")
+                         (resume-assignment-check! "BOXP-1" {:run-id "r2"}))))
+            (is (re-find #"(?m)^assignee: boxp$" (slurp ticket)))
+            (is (re-find #"(?m)^status: blocked$" (slurp ticket)))
+            (is (re-find #"## Blocked\n+- \[ \] \[\[Tickets/BOXP-1\|[^\n]*assignee::boxp" (slurp board)))
+            (is (= (second (re-find #"rev::(\S+)" (slurp board))) (second (re-find #"(?m)^board_rev: (\S+)" (slurp ticket)))))
+            (is (not (str/includes? (slurp board) "rev-c")))
+            (is (= ["r0"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the unmade handoff is not counted")
+            (is (nil? (:handoff (read-edn-file (fs/path (run-dir "BOXP-1" "r1") "summary.edn") {}))))
+            (is (not (str/includes? (slurp ticket) (handoff-note-marker "BOXP-1" "r1"))))
+            (is (= 1 (count (re-seq #"category=assignment-handoff-refused" (slurp ticket)))))
+            (is (= 1 (count @events)))
+            (is (not (fs/exists? record)))))))))
+
+(deftest cancelled-approval-after-the-plan-stops-the-direct-handoff
+  (doseq [[label change! expected]
+          [["kept" identity "claude-fable"]
+           ["cancelled" #((todos 'conditions-cancel) % {:source "hermes-agent" :reason "撤回"} "CD-01") "boxp"]
+           ["forbidden" #(add-condition % "制約" "引き継ぎ不可" "hermes-agent") "boxp"]]]
+    (testing label
+      (let [{:keys [vault state]} (resume-fixture)
+            record (str state "/assignment-runs/BOXP-1.edn")
+            ticket (str vault "/Tickets/BOXP-1.md")]
+        (spit ticket (add-condition (slurp ticket) "承認" "引き継ぎ先: claude-fable" "hermes-agent" :reply-id "r1"))
+        (spit record (pr-str {:run-id "r1" :agent "codex-sol" :start-rev nil
+                              :apply {:kind :handoff :rev "rev-c" :status "in-progress" :assignee "claude-fable" :seen {}
+                                      :chain {:start "codex-sol" :basis-ids ["CD-01"]
+                                              :entry {:from "codex-sol" :to "claude-fable" :run "r1" :rev "rev-c" :direct? true}}}}))
+        (spit ticket (change! (slurp ticket)))
+        (with-redefs [vault (constantly vault) root (constantly state)
+                      record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+          (binding [*err* (java.io.StringWriter.)]
+            (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
+            (is (= expected (second (re-find #"(?m)^assignee: (\S+)$" (slurp ticket)))))))))))
+
+(deftest unreadable-chain-is-an-ordinary-h5-refusal
+  (is (= {:kind :handoff-refused :to "codex" :rules ["H5"]}
+         (decide {:handoffs ["codex"] :chain (effective-handoff-chain {:unreadable? true} "claude-fable" #{})}))))
+
+(deftest handoff-reason-carries-no-url-userinfo
+  (doseq [secret ["https://u:pw1@h.example/x" "https://u:ひみつ@h.example" "postgres://a:b@c" "u:pw1@h.example" "HTTPS://u:pw1@h"]
+          text [secret (str "理由は" secret) (str "a " secret " b") (str (apply str (repeat 590 "x ")) secret)]]
+    (let [out (handoff-reason-text text)]
+      (is (not (re-find #"pw1|ひみつ|a:b|u:p" out)) text)))
+  (let [truncated (str (apply str (repeat 298 "あ い")) "user:pw1@h.example")]
+    (is (not (re-find #"pw1|user:" (handoff-reason-text truncated)))))
+  (is (str/starts-with? (handoff-reason-text "枠切れ https://u:pw1@h 残りは CI 修正") "枠切れ [REDACTED] 残りは CI 修正")))
 
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

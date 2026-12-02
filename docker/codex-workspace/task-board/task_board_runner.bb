@@ -1163,9 +1163,13 @@
   written over an Owner update that lands between its check and its writes."
   nil)
 
-(declare resume-revisions)
+(declare resume-revisions planned-handoff-refused?)
 (defn check-expected-revs! [ticket-id]
   (when *expect-revs*
+    ;; A Conditions change carries no board_rev: the Owner's rules (H4) are
+    ;; re-read here too, inside the lock the conditions commands write under.
+    (when (planned-handoff-refused? ticket-id (:handoff *expect-revs*))
+      (throw (ex-info (str "the Owner's Conditions of " ticket-id " no longer allow the planned handoff; it is not written") {})))
     (let [{:keys [ticket card]} (resume-revisions ticket-id)
           own (or (some-> *run-revisions* deref) #{})
           ok? (fn [allowed rev] (or (contains? allowed rev) (contains? own rev)))]
@@ -8096,6 +8100,14 @@
   (when (handoff-chain-restarted? (read-handoff-chain ticket-id) start basis-ids)
     (clear-handoff-chain! ticket-id)))
 
+(defn owner-refuses-target?
+  "H4: what the Owner wrote in Conditions (`handoff-owner-rules`, `handoff-basis`)
+  does not allow a handoff to `to`."
+  [{:keys [forbid? unreadable? narrow]} basis to]
+  (boolean (or forbid? unreadable?
+               (and (seq basis) (not (contains? basis to)))
+               (and (seq narrow) (not (every? #(= to %) narrow))))))
+
 (defn handoff-decision
   "H1-H8 for a worker's own handoff request (B = A, no external revision: H7).
   Every failed rule is listed, in order, under :rules."
@@ -8105,15 +8117,12 @@
         h (first hs)
         limit (long (or limit 2))
         chain (long (or chain 0))
-        narrow (:narrow owner)
         rules (cond-> []
                 (or (> (count (distinct handoffs)) 1) (str/blank? handoff-reason)) (conj "H1")
                 (not continue-ready?) (conj "H2")
                 (not (if (some? targets) (handoff-target? h targets) (handoff-target? h))) (conj "H3")
-                (or (:forbid? owner) (:unreadable? owner)
-                    (and (seq basis) (not (contains? basis h)))
-                    (and (seq narrow) (not (every? #(= h %) narrow)))) (conj "H4")
-                (> (inc chain) limit) (conj "H5")
+                (owner-refuses-target? owner basis h) (conj "H4")
+                (>= chain limit) (conj "H5")
                 review-pending? (conj "H6")
                 (and quota-hold? (quota-hold? h)) (conj "H8"))]
     (cond
@@ -8331,10 +8340,32 @@
   {:seen (or (:seen t) (resume-revisions ticket-id))
    :own-revs (vec (some-> *run-revisions* deref))})
 
-(defn expected-revs [{:keys [rev seen own-revs]}]
-  (let [own (cond-> (set own-revs) rev (conj rev))]
-    {:ticket (conj own (:ticket seen))
-     :card (conj own (:card seen))}))
+(defn planned-handoff
+  "{:to :direct?} of a planned target that is a handoff, else nil."
+  [{:keys [kind assignee chain]}]
+  (when (or (= :handoff kind) chain)
+    {:to assignee :direct? (boolean (get-in chain [:entry :direct?]))}))
+
+(defn planned-handoff-refused?
+  "True when the Owner's rules (H4), re-read from the ticket as it is now, do not
+  allow the planned handoff any more: a Conditions change made after the plan
+  has no board_rev of its own (codex review of arch#16000). A direct change
+  (table row 3) needs its Owner approval and no 引き継ぎ不可."
+  [ticket-id {:keys [to direct?] :as handoff}]
+  (when handoff
+    (let [text (slurp (str (ticket-path ticket-id)))
+          owner (handoff-owner-rules text)
+          basis (handoff-basis text)]
+      (if direct?
+        (boolean (or (:forbid? owner) (not (contains? basis to))))
+        (owner-refuses-target? owner basis to)))))
+
+(defn expected-revs [{:keys [rev seen own-revs] :as target}]
+  (let [own (cond-> (set own-revs) rev (conj rev))
+        handoff (planned-handoff target)]
+    (cond-> {:ticket (conj own (:ticket seen))
+             :card (conj own (:card seen))}
+      handoff (assoc :handoff handoff))))
 
 (defn resume-plan-current?
   "True while the ticket and the card carry only the revision seen when the
@@ -8396,6 +8427,34 @@
         (write-edn-atomically! path (merge {:ticket ticket-id :run-id run-id} summary
                                            {:handoff handoff-summary :updated-at (now-str)}))))))
 
+(defn block-refused-plan!
+  "The Owner's Conditions no longer allow the planned handoff: it did not happen
+  (chain entry and summary :handoff removed). The plan is replaced by a Blocked
+  one saved first, so a stop anywhere is finished as Blocked by the next lock.
+  Returns the new record."
+  [ticket-id {:keys [run-id agent] :as record} target]
+  (drop-planned-handoff! ticket-id run-id target)
+  (let [summary (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") nil)
+        card (first (filter #(= ticket-id (:ticket-id %)) (parse-board-cards (vec (read-lines (board-path))))))
+        from (or (get-in target [:chain :start]) agent)
+        category "assignment-handoff-refused"
+        marker (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
+                    "; transition-id=" ticket-id "/" run-id "/handoff-refused;")
+        reason (str "計画した引き継ぎ " (handoff-name-label from) " → " (handoff-name-label (:assignee target))
+                    " は、書き込む前に Conditions の本人指定（H4）に反するようになったため成立させない。どちらにも渡さず、Owner が担当を決める。")
+        record (assoc record :apply
+                      {:seen (:seen target) :own-revs (vec (distinct (conj (vec (:own-revs target)) (:rev target))))
+                       :rev (new-rev) :status "blocked" :assignee "boxp"
+                       :event-from (or (:status card) "in-progress")
+                       :note-marker marker
+                       :note (str marker " at=" (now-str) "; category=" category "; reason=" reason (blocker-contract category))})]
+    (save-assignment-run! ticket-id record)
+    (when (map? summary)
+      (mark-run! ticket-id run-id :blocked
+                 (assoc (dissoc summary :status :updated-at) :blocker-category category :blocker-reason reason)))
+    (log! (str "planned handoff of " ticket-id " after run " run-id " is refused by the Owner's Conditions; blocking it"))
+    record))
+
 (defn apply-resume-transition!
   "Write a resume transition whose target was saved into the record first
   (:apply). The card and the ticket get the planned revision, so a repeat after
@@ -8410,6 +8469,10 @@
   ;; so the resume check drops the plan and judges again.
   (when-not (resume-plan-current? ticket-id target)
     (throw (ex-info "a newer revision arrived after the transition was planned; the plan is not written" {})))
+  (if (planned-handoff-refused? ticket-id (planned-handoff target))
+    (let [record (block-refused-plan! ticket-id record target)]
+      (apply-resume-transition! ticket-id record (:apply record)))
+    (do
   ;; A transition planned after a failed end-of-run Blocked write carries its
   ;; Owner event; a failure here keeps the record (the dedupe keeps one event).
   (when event-from
@@ -8425,7 +8488,7 @@
   (write-planned-handoff-summary! ticket-id (:run-id record) target)
   (when note (append-note-once! ticket-id note-marker note))
   (when (= (:run-id record) (:run-id (read-assignment-run ticket-id)))
-    (fs/delete-if-exists (assignment-run-path ticket-id))))
+    (fs/delete-if-exists (assignment-run-path ticket-id))))))
 
 (defn plan-block-after-failed-end-block!
   "The end of a run found an unapproved or invalid assignee (`t`) but its
@@ -8466,9 +8529,14 @@
   "The worker's handoff reason as it is copied into the shared Notes and the run
   summary: the shared redaction, then every ASCII run of 20 or more characters
   with a digit, whatever its shape (fail-closed: a short Japanese reason needs
-  no such run; codex review of arch#16000)."
+  no such run; codex review of arch#16000). A URL (through the next space) and an
+  ASCII run with `@` are removed whole first, before the text is cut to length:
+  a short password in URL userinfo has no shape of its own."
   [reason]
-  (str/replace (sanitize-blocker-reason reason)
+  (str/replace (sanitize-blocker-reason
+                (-> (str reason)
+                    (str/replace #"[A-Za-z][A-Za-z0-9+.-]*://\S*" "[REDACTED]")
+                    (str/replace #"[!-~]*@[!-~]*" "[REDACTED]")))
                #"[A-Za-z0-9_+=~-]{20,}"
                #(if (re-find #"[0-9]" %) "[REDACTED]" %)))
 
