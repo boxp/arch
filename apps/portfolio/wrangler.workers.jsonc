@@ -1,0 +1,27 @@
+// BOXP-876: Workers Static Assets settings (assets only, no Worker code).
+// Kept out of wrangler.jsonc/wrangler.toml lookup on purpose: while some environments still run
+// `wrangler pages deploy`, a wrangler.jsonc would take precedence over wrangler.toml for that command.
+// Always deploy with `--config wrangler.workers.jsonc --env <stage|production>`; the top level has no
+// route so a deploy without --env cannot take a public hostname.
+{
+  "name": "boxp-portfolio",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    // Same as Pages: /index.html redirects to /.
+    "html_handling": "auto-trailing-slash",
+    // Same as Pages without 404.html: unknown paths answer 200 with index.html.
+    "not_found_handling": "single-page-application"
+  },
+  "env": {
+    // portfolio-stage.b0xp.io stays behind the existing Cloudflare Access application.
+    "stage": {
+      "name": "boxp-portfolio-stage",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [{ "pattern": "portfolio-stage.b0xp.io/*", "zone_name": "b0xp.io" }]
+    }
+  }
+}
