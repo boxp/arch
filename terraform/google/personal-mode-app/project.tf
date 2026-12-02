@@ -9,7 +9,8 @@
 # - 既存の boxp-longhorn-drive（../longhorn-drive）とは別。そちらは変更しない。
 
 locals {
-  project_id = "personal-mode-app"
+  # 表示名 personal-mode-app の実 ID（番号 706050550888 から本人の Cloud Shell 照会で確認、BOXP-902）
+  project_id = "starry-minutia-516500-h5"
 }
 
 import {
