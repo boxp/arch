@@ -7742,7 +7742,7 @@ test_blocked_owner_only_from_run_result() {
   assert_file_contains "${s}/recheck-reservations.edn" ':source :fallback'
   assert_file_not_contains "${s}/recheck-reservations.edn" ':kind :fallback'
   [[ -z "$(ls "${s}"/outbox/pending/BOXP-971-*-blocked.edn 2>/dev/null)" ]] || fail 'C5 fallback wait notified the Owner'
-  [[ "$(ls "${s}"/outbox/pending/BOXP-971-*-waiting.edn 2>/dev/null | wc -l)" == 1 ]] || fail 'C5 fallback wait did not record one waiting event'
+  [[ "$(find "${s}/outbox/pending" -maxdepth 1 -name 'BOXP-971-*-waiting.edn' 2>/dev/null | wc -l)" == 1 ]] || fail 'C5 fallback wait did not record one waiting event'
   assert_run_summary_contains "${s}" BOXP-971 ':status :waiting'
   # (b) T2: an unreadable waiting condition -> Waiting (+1h, :retry), no event.
   CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY=on s3_case "${tmp}" BOXP-972 on $'TASK_BOARD_RESULT: waiting\nTASK_BOARD_WAIT_UNTIL: tomorrow'
