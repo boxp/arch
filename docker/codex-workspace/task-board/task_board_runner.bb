@@ -4025,6 +4025,18 @@
        (seq env-profile)
        (conj "--profile" env-profile)))))
 
+;; BOXP-919: the PR review gate runs on GPT-6.2 Sol (same Codex subscription route as
+;; BOXP-881; rollback target gpt-6.1-terra). Only the review gate uses this model; the
+;; direct/delegation default route (assignee->model "codex") stays gpt-6.1-terra.
+;; CODEX_TASK_BOARD_MODEL / CODEX_TASK_BOARD_PROFILE still override it as before.
+(def codex-review-model "gpt-6.2-sol")
+
+(defn codex-review-model-profile-args
+  ([] (codex-review-model-profile-args (env "CODEX_TASK_BOARD_MODEL" nil)
+                                       (env "CODEX_TASK_BOARD_PROFILE" nil)))
+  ([env-model env-profile]
+   (codex-model-profile-args nil (if (seq env-model) env-model codex-review-model) env-profile)))
+
 (defn repo-from-pr-url [pr-url]
   ;; Extract "owner/repo" from a GitHub PR URL like https://github.com/owner/repo/pull/N
   (second (re-find #"github\.com/([^/]+/[^/]+)/pull/" (str pr-url))))
@@ -4569,7 +4581,7 @@
                            (into ["--cd" (:dir ctx)])
 
                            true
-                           (into (codex-model-profile-args "codex"))
+                           (into (codex-review-model-profile-args))
 
                            true
                            (conj "-"))
@@ -12820,14 +12832,24 @@
         (do
           (println (str "FAIL: CODEX_TASK_BOARD_MODEL override expected=gpt-test-override actual=" actual-model))
           (swap! failures conj "CODEX_TASK_BOARD_MODEL override"))))
-    ;; Verify run-codex-review! default: codex-model-profile-args "codex" without env override
-    (let [args (codex-model-profile-args "codex" nil nil)
-          actual-model (arg-value args "--model")]
+    ;; BOXP-919: the PR review gate uses gpt-6.2-sol by default; the direct/delegation
+    ;; default route (codex) stays gpt-6.1-terra; CODEX_TASK_BOARD_MODEL/PROFILE still override.
+    (doseq [[label env-model env-profile expected]
+            [["default" nil nil ["--model" "gpt-6.2-sol"]]
+             ["empty env model" "" nil ["--model" "gpt-6.2-sol"]]
+             ["env override" "gpt-test" "review-profile" ["--model" "gpt-test" "--profile" "review-profile"]]]]
+      (let [args (codex-review-model-profile-args env-model env-profile)]
+        (if (= args expected)
+          (println (str "PASS: codex-review gate model (" label ") -> " args))
+          (do
+            (println (str "FAIL: codex-review gate model (" label ") expected=" expected " actual=" args))
+            (swap! failures conj (str "codex-review model " label))))))
+    (let [actual-model (arg-value (codex-model-profile-args "codex" nil nil) "--model")]
       (if (= actual-model "gpt-6.1-terra")
-        (println (str "PASS: codex-review gate default model -> " actual-model))
+        (println (str "PASS: default codex route unchanged by review gate model -> " actual-model))
         (do
-          (println (str "FAIL: codex-review gate default model expected=gpt-6.1-terra actual=" actual-model))
-          (swap! failures conj "codex-review default model"))))
+          (println (str "FAIL: default codex route expected=gpt-6.1-terra actual=" actual-model))
+          (swap! failures conj "default codex route"))))
 
     ;; Test: collect-completed-futures! collects done futures and leaves pending ones
     (reset! in-flight-futures {})
