@@ -24,6 +24,12 @@ OAuth クライアントの ID・シークレットはここにも state にも�
 - 実 ID は本人の Cloud Shell 照会で番号 `706050550888` → `starry-minutia-516500-h5`（ACTIVE）と確認済み（BOXP-902）。表示名 `personal-mode-app` は ID ではない。
 - CI plan の import 結果（`number`）と `project_number` 出力で照合する。一致しない・`name` に差分・削除や再作成が出たら apply しない。
 
+## 反映結果
+
+- PR #15974 の plan（run 46791506603）: `number = 706050550888` で本人申告と一致、`name` 差分なし。`1 to import, 1 to add, 0 to change, 0 to destroy`（追加は `drive.googleapis.com` だけ）。
+- merge 後の apply（run 46791975979、2026-12-02）: `Resources: 1 imported, 1 added, 0 changed, 0 destroyed`。
+- この README 更新 PR の plan で差分なし（`No changes`）を確認する。
+
 ## CI の認証
 
 共通基盤（[`../README.md`](../README.md)）の `tfaction-plan` / `tfaction-apply`（`boxp-terraform-ci`）を使う。
