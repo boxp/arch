@@ -1,0 +1,26 @@
+---
+- name: Prepare
+  hosts: all
+  become: true
+  tasks:
+    - name: Create boxp user like golyat-4
+      ansible.builtin.user:
+        name: boxp
+        shell: /bin/bash
+
+    - name: Create retained originals directory
+      ansible.builtin.file:
+        path: /home/boxp/crystal701-backup/20261201-BOXP-878/files
+        state: directory
+        owner: boxp
+        group: boxp
+        mode: "0700"
+
+    # Stand-in for the retained originals (BOXP-878). The role must not touch it.
+    - name: Create retained originals stand-in
+      ansible.builtin.copy:
+        dest: /home/boxp/crystal701-backup/20261201-BOXP-878/files/sample.mp4
+        content: "retained original stand-in\n"
+        owner: boxp
+        group: boxp
+        mode: "0600"

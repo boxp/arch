@@ -1,0 +1,91 @@
+---
+- name: Verify
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    home: /home/boxp/crystal701
+    expect_timer: "{{ 'enabled' if ansible_architecture == 'x86_64' else 'stopped' }}"
+  tasks:
+    - name: Stat pinned files
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        checksum_algorithm: sha256
+      loop:
+        - { path: "{{ home }}/bin/bb", sha: 248c8c4d250a3789cd92434c357d14a7f5f6658e19d769d545ce663108d80915 }
+        - { path: "{{ home }}/bin/resvg", sha: a53a45eafcaf3c04ceefc0c150c3d10fdf582d143d1ca5e4a7a64e661c55f02e }
+        - { path: "{{ home }}/bin/ffmpeg", sha: e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99 }
+        - { path: "{{ home }}/fonts/BIZUDPGothic-Bold.ttf", sha: 30eba52fc837e8b62c97d4b82e6706583149fb7294e3712dd71a655eaea80a90 }
+        - { path: "{{ home }}/fonts/Rajdhani-SemiBold.ttf", sha: 94bbd25a18ca665999feb05a537de9fd2b860dcfb78bbe9ca00270825bf235da }
+        - { path: "{{ home }}/base/kohako-idle-home.mp4", sha: 0e859b736195dfe4d4ef06af1cf220689895ee2000f9326d8af2bdf04cd313f3 }
+        - { path: /home/boxp/crystal701-backup/20261201-BOXP-878/files/sample.mp4,
+            sha: "{{ 'retained original stand-in\n' | hash('sha256') }}" }
+      register: pinned
+
+    - name: Assert pinned files
+      ansible.builtin.assert:
+        that: item.stat.checksum | default('') == item.item.sha
+        fail_msg: "{{ item.item.path }} sha256 mismatch"
+        quiet: true
+      loop: "{{ pinned.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+
+    - name: Read timer and service state
+      ansible.builtin.command: "systemctl show {{ item }} -p UnitFileState -p ActiveState -p NRestarts -p ExecMainStartTimestampMonotonic"
+      loop: [crystal701-clock.timer, crystal701-clock.service]
+      register: units
+      changed_when: false
+
+    - name: Assert timer follows the decision and the updater never ran
+      ansible.builtin.assert:
+        that:
+          - ('UnitFileState=' ~ expect_timer) in units.results[0].stdout
+          - ('ActiveState=' ~ ('active' if expect_timer == 'enabled' else 'inactive')) in units.results[0].stdout
+          - "'ActiveState=inactive' in units.results[1].stdout"
+          - "'ExecMainStartTimestampMonotonic=0' in units.results[1].stdout"
+
+    - name: Check that no update history exists (no device access)
+      ansible.builtin.stat:
+        path: "{{ home }}/state/history.edn"
+      register: history
+
+    - name: Assert no update ran
+      ansible.builtin.assert:
+        that: not history.stat.exists
+
+    # Owner stops the timer outside Ansible -> next apply must not re-enable it.
+    - name: Stop the timer outside Ansible
+      ansible.builtin.systemd_service:
+        name: crystal701-clock.timer
+        enabled: false
+        state: stopped
+      when: expect_timer == 'enabled'
+
+    - name: Re-apply after the outside stop
+      ansible.builtin.include_role:
+        name: crystal701_clock
+      vars:
+        crystal701_clock_timer: enabled
+        crystal701_clock_base_video_src: "{{ playbook_dir }}/files/fake-base.mp4"
+        crystal701_clock_base_video_sha256: 0e859b736195dfe4d4ef06af1cf220689895ee2000f9326d8af2bdf04cd313f3
+        crystal701_clock_prepare_wait: "{{ ansible_architecture == 'x86_64' }}"
+      when: expect_timer == 'enabled'
+
+    - name: Read timer after re-apply
+      ansible.builtin.command: systemctl is-enabled crystal701-clock.timer  # noqa: command-instead-of-module
+      register: after
+      changed_when: false
+      failed_when: false
+
+    - name: Stat stop marker
+      ansible.builtin.stat:
+        path: "{{ home }}/STOPPED"
+      register: marker
+
+    - name: Assert the outside stop is kept
+      ansible.builtin.assert:
+        that:
+          - after.stdout == 'disabled'
+          - marker.stat.exists
+      when: expect_timer == 'enabled'

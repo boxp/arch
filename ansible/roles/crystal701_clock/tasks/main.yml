@@ -1,0 +1,234 @@
+---
+# BOXP-906: restore the Crystal701 updater on golyat-4 idempotently.
+# Never starts/stops crystal701-clock.service (no USB port5 toggle, no device write)
+# and never touches ~/crystal701-backup (retained originals).
+- name: Create crystal701 home
+  ansible.builtin.file:
+    path: "{{ crystal701_clock_home }}"
+    state: directory
+    owner: "{{ crystal701_clock_user }}"
+    group: "{{ crystal701_clock_group }}"
+    mode: "0700"
+
+- name: Create crystal701 directories
+  ansible.builtin.file:
+    path: "{{ crystal701_clock_home }}/{{ item }}"
+    state: directory
+    owner: "{{ crystal701_clock_user }}"
+    group: "{{ crystal701_clock_group }}"
+    mode: "0755"
+  loop: [bin, fonts, base, state, app]
+
+# ---------- tools ----------
+- name: Check installed crystal701 tools
+  ansible.builtin.stat:
+    path: "{{ crystal701_clock_home }}/bin/{{ item.name }}"
+    checksum_algorithm: sha256
+  loop: "{{ crystal701_clock_tools }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: crystal701_clock_tool_stat
+
+- name: Install missing or mismatched crystal701 tools
+  ansible.builtin.include_tasks: tool.yml
+  loop: "{{ crystal701_clock_tool_stat.results }}"
+  loop_control:
+    loop_var: crystal701_clock_tool_result
+    label: "{{ crystal701_clock_tool_result.item.name }}"
+  when: crystal701_clock_tool_result.stat.checksum | default('') != crystal701_clock_tool_result.item.sha256
+
+- name: Set crystal701 tool modes
+  ansible.builtin.file:
+    path: "{{ crystal701_clock_home }}/bin/{{ item.name }}"
+    owner: "{{ crystal701_clock_user }}"
+    group: "{{ crystal701_clock_group }}"
+    mode: "0755"
+  loop: "{{ crystal701_clock_tools }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# ---------- fonts ----------
+- name: Install crystal701 fonts
+  ansible.builtin.get_url:
+    url: "https://raw.githubusercontent.com/google/fonts/{{ crystal701_clock_fonts_commit }}/{{ item.path }}"
+    dest: "{{ crystal701_clock_home }}/fonts/{{ item.path | basename }}"
+    checksum: "sha256:{{ item.sha256 }}"
+    owner: "{{ crystal701_clock_user }}"
+    group: "{{ crystal701_clock_group }}"
+    mode: "0644"
+  loop: "{{ crystal701_clock_fonts }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+# ---------- application ----------
+- name: Install crystal701 application
+  ansible.builtin.copy:
+    src: "{{ crystal701_clock_app_dir }}/src/"
+    dest: "{{ crystal701_clock_home }}/app/src/"
+    owner: "{{ crystal701_clock_user }}"
+    group: "{{ crystal701_clock_group }}"
+    mode: "0644"
+    directory_mode: "0755"
+
+# ---------- base video (private material) ----------
+- name: Check crystal701 base video
+  ansible.builtin.stat:
+    path: "{{ crystal701_clock_home }}/base/kohako-idle-home.mp4"
+    checksum_algorithm: sha256
+  register: crystal701_clock_base_stat
+
+- name: Verify controller-side base video before copying
+  ansible.builtin.stat:
+    path: "{{ crystal701_clock_base_video_src }}"
+    checksum_algorithm: sha256
+  delegate_to: localhost
+  become: false
+  register: crystal701_clock_base_src_stat
+  failed_when: crystal701_clock_base_src_stat.stat.checksum | default('') != crystal701_clock_base_video_sha256
+  when:
+    - not crystal701_clock_base_stat.stat.exists
+    - crystal701_clock_base_video_src | length > 0
+
+- name: Restore crystal701 base video from the controller-side source of truth
+  ansible.builtin.copy:
+    src: "{{ crystal701_clock_base_video_src }}"
+    dest: "{{ crystal701_clock_home }}/base/kohako-idle-home.mp4"
+    owner: "{{ crystal701_clock_user }}"
+    group: "{{ crystal701_clock_group }}"
+    mode: "0400"
+    force: false
+  when:
+    - not crystal701_clock_base_stat.stat.exists
+    - crystal701_clock_base_video_src | length > 0
+  register: crystal701_clock_base_copy
+
+- name: Re-check crystal701 base video
+  ansible.builtin.stat:
+    path: "{{ crystal701_clock_home }}/base/kohako-idle-home.mp4"
+    checksum_algorithm: sha256
+  register: crystal701_clock_base_stat2
+
+- name: Fail when the copied base video does not match the pinned sha256
+  ansible.builtin.fail:
+    msg: "copied base video sha256 {{ crystal701_clock_base_stat2.stat.checksum }} != {{ crystal701_clock_base_video_sha256 }}"
+  when:
+    - crystal701_clock_base_copy is changed
+    - crystal701_clock_base_stat2.stat.checksum != crystal701_clock_base_video_sha256
+
+- name: Keep crystal701 base video read-only
+  ansible.builtin.file:
+    path: "{{ crystal701_clock_home }}/base/kohako-idle-home.mp4"
+    owner: "{{ crystal701_clock_user }}"
+    group: "{{ crystal701_clock_group }}"
+    mode: "0400"
+  when: crystal701_clock_base_stat2.stat.checksum | default('') == crystal701_clock_base_video_sha256
+
+- name: Report base video state
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'base video OK' if crystal701_clock_base_stat2.stat.checksum | default('') == crystal701_clock_base_video_sha256
+         else ('base video has an unexpected sha256; left untouched' if crystal701_clock_base_stat2.stat.exists
+         else 'base video missing; pass crystal701_clock_base_video_src (see role README)') }}
+
+# ---------- waiting video (local generation, no device access) ----------
+- name: Generate crystal701 waiting video
+  ansible.builtin.command:
+    argv:
+      - "{{ crystal701_clock_home }}/bin/bb"
+      - -cp
+      - "{{ crystal701_clock_home }}/app/src"
+      - -m
+      - crystal701.main
+      - prepare-wait
+    creates: "{{ crystal701_clock_home }}/wait/wait.sha256"
+  environment:
+    CRYSTAL701_HOME: "{{ crystal701_clock_home }}"
+  become: true
+  become_user: "{{ crystal701_clock_user }}"
+  when:
+    - crystal701_clock_prepare_wait | bool
+    - crystal701_clock_base_stat2.stat.checksum | default('') == crystal701_clock_base_video_sha256
+
+- name: Check crystal701 waiting video
+  ansible.builtin.stat:
+    path: "{{ crystal701_clock_home }}/wait/wait.sha256"
+  register: crystal701_clock_wait_stat
+
+# ---------- systemd units ----------
+- name: Read crystal701 timer state before this apply
+  ansible.builtin.command: systemctl is-enabled crystal701-clock.timer  # noqa: command-instead-of-module
+  register: crystal701_clock_is_enabled
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Install crystal701 systemd units
+  ansible.builtin.copy:
+    src: "{{ crystal701_clock_app_dir }}/systemd/{{ item }}"
+    dest: "{{ crystal701_clock_systemd_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ crystal701_clock_units }}"
+  register: crystal701_clock_units_copy
+  notify: Reload systemd for crystal701 units
+
+- name: Reload systemd before changing the timer state
+  ansible.builtin.meta: flush_handlers
+
+# ---------- timer state (spec §6.2) ----------
+- name: Check crystal701 stop marker
+  ansible.builtin.stat:
+    path: "{{ crystal701_clock_home }}/STOPPED"
+  register: crystal701_clock_marker_stat
+
+- name: Read crystal701 Ansible timer record
+  ansible.builtin.slurp:
+    src: "{{ crystal701_clock_home }}/state/ansible-timer"
+  register: crystal701_clock_record
+  failed_when: false
+
+- name: Decide crystal701 timer state
+  ansible.builtin.include_tasks: decide.yml
+  vars:
+    crystal701_clock_in_stop_marker: "{{ crystal701_clock_marker_stat.stat.exists }}"
+    crystal701_clock_in_material: >-
+      {{ crystal701_clock_base_stat2.stat.checksum | default('') == crystal701_clock_base_video_sha256
+         and crystal701_clock_wait_stat.stat.exists }}
+    crystal701_clock_in_record: "{{ (crystal701_clock_record.content | default('') | b64decode | trim) }}"
+    crystal701_clock_in_enabled_before: "{{ crystal701_clock_is_enabled.stdout | default('') | trim == 'enabled' }}"
+
+- name: Create crystal701 stop marker (timer was stopped outside Ansible)
+  ansible.builtin.copy:
+    dest: "{{ crystal701_clock_home }}/STOPPED"
+    content: "stopped outside Ansible was detected; remove this file only by the owner's decision (BOXP-906)\n"
+    owner: "{{ crystal701_clock_user }}"
+    group: "{{ crystal701_clock_group }}"
+    mode: "0644"
+  when: crystal701_clock_decision.create_marker | bool
+
+- name: Enable crystal701 timer
+  ansible.builtin.systemd_service:
+    name: crystal701-clock.timer
+    enabled: true
+    state: "{{ 'restarted' if crystal701_clock_units_copy is changed else 'started' }}"
+  when: crystal701_clock_decision.timer == 'enabled'
+
+- name: Keep crystal701 timer stopped
+  ansible.builtin.systemd_service:
+    name: crystal701-clock.timer
+    enabled: false
+    state: stopped
+  when: crystal701_clock_decision.timer == 'stopped'
+
+- name: Record crystal701 timer state applied by Ansible
+  ansible.builtin.copy:
+    dest: "{{ crystal701_clock_home }}/state/ansible-timer"
+    content: "{{ crystal701_clock_decision.timer }}\n"
+    owner: "{{ crystal701_clock_user }}"
+    group: "{{ crystal701_clock_group }}"
+    mode: "0644"
+
+- name: Report crystal701 timer decision
+  ansible.builtin.debug:
+    msg: "crystal701-clock.timer -> {{ crystal701_clock_decision.timer }} ({{ crystal701_clock_decision.reason }})"

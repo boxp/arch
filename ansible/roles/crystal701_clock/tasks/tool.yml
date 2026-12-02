@@ -1,0 +1,48 @@
+---
+# Download one pinned tool archive, extract the binary, verify it, then install it.
+- name: Create temporary directory for tool {{ crystal701_clock_tool_result.item.name }}
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: crystal701
+  register: crystal701_clock_tool_tmp
+
+- name: Install tool {{ crystal701_clock_tool_result.item.name }}
+  block:
+    - name: Download archive for {{ crystal701_clock_tool_result.item.name }}
+      ansible.builtin.get_url:
+        url: "{{ crystal701_clock_tool_result.item.url }}"
+        dest: "{{ crystal701_clock_tool_tmp.path }}/archive"
+        checksum: "sha256:{{ crystal701_clock_tool_result.item.archive_sha256 }}"
+        mode: "0600"
+
+    - name: Extract tool {{ crystal701_clock_tool_result.item.name }}
+      ansible.builtin.command:
+        argv:
+          - tar
+          - -xf
+          - "{{ crystal701_clock_tool_tmp.path }}/archive"
+          - -C
+          - "{{ crystal701_clock_tool_tmp.path }}"
+          - "{{ crystal701_clock_tool_result.item.member }}"
+        creates: "{{ crystal701_clock_tool_tmp.path }}/{{ crystal701_clock_tool_result.item.member }}"
+
+    - name: Verify extracted tool {{ crystal701_clock_tool_result.item.name }}
+      ansible.builtin.stat:
+        path: "{{ crystal701_clock_tool_tmp.path }}/{{ crystal701_clock_tool_result.item.member }}"
+        checksum_algorithm: sha256
+      register: crystal701_clock_tool_extracted
+      failed_when: crystal701_clock_tool_extracted.stat.checksum | default('') != crystal701_clock_tool_result.item.sha256
+
+    - name: Place tool {{ crystal701_clock_tool_result.item.name }}
+      ansible.builtin.copy:
+        src: "{{ crystal701_clock_tool_tmp.path }}/{{ crystal701_clock_tool_result.item.member }}"
+        dest: "{{ crystal701_clock_home }}/bin/{{ crystal701_clock_tool_result.item.name }}"
+        remote_src: true
+        owner: "{{ crystal701_clock_user }}"
+        group: "{{ crystal701_clock_group }}"
+        mode: "0755"
+  always:
+    - name: Remove temporary directory for tool {{ crystal701_clock_tool_result.item.name }}
+      ansible.builtin.file:
+        path: "{{ crystal701_clock_tool_tmp.path }}"
+        state: absent

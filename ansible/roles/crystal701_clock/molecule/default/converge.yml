@@ -1,0 +1,16 @@
+---
+- name: Converge
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Include crystal701_clock
+      ansible.builtin.include_role:
+        name: crystal701_clock
+      vars:
+        crystal701_clock_timer: enabled
+        # A synthetic 1-second clip stands in for the private base video.
+        crystal701_clock_base_video_src: "{{ playbook_dir }}/files/fake-base.mp4"
+        crystal701_clock_base_video_sha256: 0e859b736195dfe4d4ef06af1cf220689895ee2000f9326d8af2bdf04cd313f3
+        # The pinned tools are amd64; the waiting video can only be generated there.
+        crystal701_clock_prepare_wait: "{{ ansible_architecture == 'x86_64' }}"

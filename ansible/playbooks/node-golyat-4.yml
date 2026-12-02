@@ -1,0 +1,22 @@
+---
+# BOXP-906: golyat-4 only. The apply workflow runs this after worker-image.yml.
+# Crystal701 clock/status updater (BOXP-888). Spec: Obsidian
+# Projects/kohako-home/crystal701-clock-spec.md §6. The private base video is
+# not in this repository; CI apply keeps the existing copy on the host and
+# never enables the timer while it is missing.
+- name: Configure golyat-4 host services
+  hosts: all
+  become: true
+  gather_facts: false
+  pre_tasks:
+    - name: Require golyat-4
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == 'golyat-4' or (crystal701_clock_allow_any_host | default(false) | bool)
+        fail_msg: node-golyat-4.yml must only run against golyat-4
+  roles:
+    - role: crystal701_clock
+      tags: [crystal701]
+      vars:
+        # BOXP-888 CD-04: owner approved the 10-minute updater on golyat-4.
+        crystal701_clock_timer: enabled

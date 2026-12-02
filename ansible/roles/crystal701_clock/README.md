@@ -1,0 +1,17 @@
+# crystal701_clock
+
+BOXP-906: golyat-4 の Crystal701 時計・状態の更新（BOXP-888, `apps/kohako-studio/crystal701`）をクリーンな OS から同じ構成に戻す role。
+仕様は Obsidian `Projects/kohako-home/crystal701-clock-spec.md` §6。
+
+- 置くもの: `~/crystal701/{bin,fonts,app/src,base}` と `/etc/systemd/system/crystal701-clock.{service,timer}`。
+  ツールとフォントは固定 URL＋sha256、アプリと unit はこのリポジトリから。
+- 下地動画 `kohako-idle-home.mp4`（sha256 f8247d38…）は非公開素材なのでリポジトリに無い。ホストに写しが無い時だけ、
+  制御側のパス `crystal701_clock_base_video_src`（正本: codex-workspace `/home/boxp/verification-artifacts/BOXP-878/t6-home-idle/`）から写す。
+  sha256 の違うファイルがホストにあれば触らない。
+- timer: `crystal701_clock_timer`（enabled/stopped）、停止印 `~/crystal701/STOPPED`、素材の有無、前回の記録 `state/ansible-timer` から決める
+  （§6.2）。停止中に勝手に有効化しない。role は `crystal701-clock.service` を起動も停止もしない（701 に触れない）。
+- 触らないもの: `~/crystal701-backup/`（退避原本）、`state/` の履歴、`work/`・`mnt/`。
+
+テスト: `cd ansible && uv run python -m unittest tests/test_crystal701_clock_decide.py`（判定の表）、
+`cd ansible/roles/crystal701_clock && uv run molecule test`（クリーン Ubuntu 24.04 → 2 回目 changed=0、外での停止の保持）。
+CI の molecule は arm64 なので、amd64 のツールを使う更新待ち動画の生成は省かれ、timer は「素材なし」で停止のままになることを確かめる。
