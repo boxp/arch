@@ -9292,36 +9292,40 @@
         busy))))
 
 (defn rename-run!
-  "Renames without ever replacing anything, with `ticket-dir` (the parent of
-  `from` or of `to`) as the working directory, so what a path on the way is
-  replaced with in between is not followed. Refuses a ticket directory that is
-  not really at its own path. True when `from` is no longer there."
+  "Renames without ever replacing or copying anything (another filesystem is an
+  error), with `ticket-dir` (the parent of `from` or of `to`) as the working
+  directory, so what a path on the way is replaced with in between is not
+  followed. Refuses a ticket directory that is not really at its own path. True
+  when `from` is no longer there."
   [ticket-dir from to]
   (let [real (str (fs/path (fs/real-path (workspaces-dir)) (fs/file-name ticket-dir)))
         relative #(if (= (str ticket-dir) (str (fs/parent %))) (str "./" (fs/file-name %)) (str %))]
-    (command-result ["sh" "-c" "cd -P -- \"$1\" && [ \"$(pwd -P)\" = \"$2\" ] && mv -nT -- \"$3\" \"$4\""
+    (command-result ["sh" "-c" "cd -P -- \"$1\" && [ \"$(pwd -P)\" = \"$2\" ] && mv -nT --no-copy -- \"$3\" \"$4\""
                      "sh" (str ticket-dir) real (relative from) (relative to)])
     (not (fs/exists? from {:nofollow-links true}))))
 
-(defn worktree-gitdir [checkout]
-  (let [[_ dir] (re-matches #"gitdir: (.+)\n?" (slurp (str (fs/path checkout ".git"))))]
-    (fs/real-path dir)))
-
-(defn worktree-admin-dir
-  "The registration directory a worktree's `.git` file names; nil unless it
-  belongs to `common-dir` and names this very checkout back."
+(defn worktree-registration
+  "The registration directory a worktree's `.git` file names, with the text of
+  both links as read; nil unless it belongs to `common-dir` and names this very
+  checkout back. git may write either link relative to the directory it is in."
   [checkout common-dir]
   (try
-    (let [dir (worktree-gitdir checkout)
-          back (fs/path (str/trim-newline (slurp (str (fs/path dir "gitdir")))))]
-      (when (and (= (fs/parent dir) (fs/path (fs/real-path common-dir) "worktrees"))
+    (let [resolve-in (fn [dir path] (.resolve ^java.nio.file.Path (fs/path dir) ^String path))
+          git-file (slurp (str (fs/path checkout ".git")))
+          [_ target] (re-matches #"gitdir: (.+)\n?" git-file)
+          admin (fs/real-path (resolve-in checkout target))
+          gitdir (slurp (str (fs/path admin "gitdir")))
+          back (resolve-in admin (str/trim-newline gitdir))]
+      (when (and (= (fs/parent admin) (fs/path (fs/real-path common-dir) "worktrees"))
                  (= ".git" (fs/file-name back))
                  (= (fs/real-path (fs/parent back)) (fs/real-path checkout)))
-        dir))
+        {:admin admin :git-file git-file :gitdir gitdir}))
     (catch Exception _ nil)))
 
-(defn names-worktree-admin? [checkout admin]
-  (try (= (fs/path admin) (worktree-gitdir checkout))
+(defn names-registration?
+  "Whether the `.git` of a checkout that was moved still is what was verified."
+  [checkout git-file]
+  (try (= git-file (slurp (str (fs/path checkout ".git"))))
        (catch Exception _ false)))
 
 ;; git's own worktree lock keeps `git worktree prune` away from the registration
@@ -9338,14 +9342,33 @@
     true
     (catch java.nio.file.FileAlreadyExistsException _ false)))
 
+(defn locked-by-box? [box admin]
+  (let [locked (fs/path admin "locked")]
+    (and (fs/regular-file? locked {:nofollow-links true})
+         (= (quarantine-lock-reason box) (slurp (str locked))))))
+
 (defn unlock-worktrees!
   "Takes away the locks `box` put on registrations, and no others."
   [box checkouts]
   (doseq [{:keys [admin]} checkouts :when admin]
-    (let [locked (fs/path admin "locked")]
-      (when (and (fs/regular-file? locked {:nofollow-links true})
-                 (= (quarantine-lock-reason box) (slurp (str locked))))
-        (fs/delete locked)))))
+    (when (locked-by-box? box admin)
+      (fs/delete (fs/path admin "locked")))))
+
+(defn drop-worktree-registration!
+  "Removes the registration of a deleted checkout, and no other (`git worktree
+  prune` also drops those of worktrees that are only away for a moment). It is
+  renamed into the box first, and put back unless it is the one `box` locked."
+  [box i {:keys [path admin gitdir]}]
+  (try
+    (when (locked-by-box? box admin)
+      (let [taken (fs/path box (str "a" i))]
+        (fs/move admin taken {:atomic-move true})
+        (if (and (locked-by-box? box taken) (= gitdir (slurp (str (fs/path taken "gitdir")))))
+          (fs/delete-tree taken)
+          (do (fs/move taken admin {:atomic-move true})
+              (log! (str "prune: registration-kept " path " reason=replaced"))))))
+    (catch Exception e
+      (log! (str "prune: registration-kept " path " " (one-line (.getMessage e)))))))
 
 (defn restore-quarantined-run!
   "Puts what is left in `box` back at the run path: the checkouts into the run
@@ -9363,6 +9386,9 @@
               :when (exists? from)]
         (fs/create-dirs (fs/parent to))
         (fs/move from to {:atomic-move true}))
+      ;; Cut off while the registration of a deleted checkout was dropped.
+      (doseq [taken (fs/glob box "a*") :when (locked-by-box? box taken)]
+        (fs/delete-tree taken))
       (if (or (not (exists? run))
               (and run-path
                    (do (when-not (exists? (fs/parent run-path)) (fs/create-dir (fs/parent run-path))) true)
@@ -9396,7 +9422,7 @@
   "Renames every checkout of the taken run out of it, deepest first, and proves
   each is the inspected one. Returns a hold reason, or nil."
   [box run run-path checkouts]
-  (some (fn [[i {:keys [path identity admin external-common-dir]}]]
+  (some (fn [[i {:keys [path identity admin git-file external-common-dir]}]]
           (let [rel (str (fs/relativize run-path path))
                 from (if (= "" rel) run (fs/path run rel))
                 to (fs/path box (str "c" i))
@@ -9406,7 +9432,7 @@
                         (= identity (checkout-identity from))
                         ;; No symlink on the way: it is inside the taken run.
                         (= (str (fs/real-path from)) (str from))
-                        (or (nil? external-common-dir) (and admin (names-worktree-admin? from admin)))))
+                        (or (nil? external-common-dir) (and admin (names-registration? from git-file)))))
               replaced
 
               :else
@@ -9450,7 +9476,7 @@
   processes know and can change at any level. One rename takes the whole run to
   a place nobody else knows; only then is it compared with what was inspected,
   and anything unexpected puts the run back as it was."
-  [{:keys [affected-repos]} run-path identity checkouts]
+  [run-path identity checkouts]
   (with-prune-quarantine-lock
    "quarantine-busy"
    (fn []
@@ -9461,12 +9487,11 @@
            run (fs/path box "run")
            replaced (str "run-replaced path=" (one-line (str run-path)))
            checkouts (mapv (fn [{:keys [path external-common-dir] :as c}]
-                             (assoc c :admin (when external-common-dir (worktree-admin-dir path external-common-dir))))
+                             (merge c (when external-common-dir (worktree-registration path external-common-dir))))
                            checkouts)
            drop-box! #(do (unlock-worktrees! box checkouts)
                           (fs/delete-if-exists (fs/path box "layout.edn"))
-                          (fs/delete box))
-           common-dirs (distinct (keep :external-common-dir checkouts))]
+                          (fs/delete box))]
        (write-edn-file! (fs/path box "layout.edn")
                         {:run-path (str run-path)
                          :checkouts (mapv (fn [{:keys [path admin]}]
@@ -9485,12 +9510,9 @@
            (let [kept (restore-quarantined-run! box)]
              (str reason (when kept (str " " kept))))
            (do
+             (doseq [[i {:keys [admin] :as checkout}] (map-indexed vector checkouts) :when admin]
+               (drop-worktree-registration! box i checkout))
              (drop-box!)
-             (swap! affected-repos into common-dirs)
-             ;; The checkouts are gone, so git itself drops their
-             ;; registrations, and nothing that still has a checkout.
-             (doseq [dir common-dirs]
-               (command-result ["git" "--git-dir" dir "worktree" "prune"]))
              ;; Something was written to the path meanwhile; it stays.
              (when (fs/exists? run-path {:nofollow-links true})
                (or (when (fs/directory? run-path {:nofollow-links true}) (outside-checkout-hold run-path []))
@@ -10135,7 +10157,7 @@
 
           :else
           (let [measurement @measurement]
-          (if-let [reason (delete-run-workspace! ctx run-path identity checkouts)]
+          (if-let [reason (delete-run-workspace! run-path identity checkouts)]
             (hold reason)
             (do
               (log! (str "prune: delete " run-path))
@@ -11232,7 +11254,6 @@
               :today-date (java.time.LocalDate/now java.time.ZoneOffset/UTC)
               :now-instant (now)
               :gh-cache (atom {})
-              :affected-repos (atom #{})
               :planned (atom #{})
               :measure-count (atom 0)
               :salvage-count (atom 0)
@@ -11256,10 +11277,6 @@
              :when (not (stop?))]
        (guarded "empty-dir" ticket-dir
                 #(prune-empty-ticket-dir! ctx ticket-dir)))
-     (doseq [common-dir (sort @(:affected-repos ctx))]
-       (let [pruned (command-result ["git" "--git-dir" common-dir "worktree" "prune"])]
-         (when-not (zero? (:exit pruned))
-           (log! (str "prune: error worktree-prune " common-dir " " (one-line (:err pruned)))))))
      (when-not (stop?)
        (try (reclaim-generated-outputs! ctx)
             (catch Exception e (log! (str "generated-reclaim: error " (one-line (.getMessage e)))))))

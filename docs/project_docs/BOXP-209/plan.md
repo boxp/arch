@@ -63,7 +63,7 @@ Task Board runner（`docker/codex-workspace/task-board/task_board_runner.bb`）�
    `<root>/workspaces/<ticket>/` の下にあったことを照合する（BOXP-923）。
 2. その中で、checkout を深い方から別々に取り出して検査時の inode と照合し、残りに空ディレクトリ以外がないことと、
    中で動くプロセスがないことを確かめてから消す。checkout は木ごと、残りは `rmdir`。
-   worktree の登録は書き換えず、rename の前に git の worktree lock を付ける。消した後に自分の lock を外して `git worktree prune` する。
+   worktree の登録は書き換えず、rename の前に git の worktree lock を付ける。消した後は、検査して lock を付けた登録だけを外す。
    1 つでも違えば元の場所へ戻す（すでに別の物があれば重ねずに置き場へ残し、次の回でまた戻す）。
    gitignore 済みのビルド成果物は checkout ごと消える。checkout の外にファイルがある run は残す。
 3. その run のブランチ `codex-task-board/<ticket>-<run-id>` を、tip が GitHub 上にあるときだけ
@@ -71,7 +71,7 @@ Task Board runner（`docker/codex-workspace/task-board/task_board_runner.bb`）�
    コミットがある場合（または 200 件を超える場合）もブランチを残す。それ以外の名前のブランチには触らない。
 4. 全チケットの処理後、空になった `workspaces/<ticket>/` を非再帰の delete で削除する
    （チケットファイルがない・done でないチケットの空ディレクトリも対象。空でなければ触らない）。
-5. worktree を外した元リポジトリごとに `git worktree prune` を実行する。
+5. 元リポジトリの `git worktree prune` は実行しない（一時的に離れているだけの worktree の登録も消えるため。BOXP-923）。
 
 `runs/`、`state.edn`、`locks/`、`owners/`、`terminating-owners/`、vault は読み取りだけで、書き込まない。
 `lock-guards/<ticket>.lock` は guard の取得で使う（既存ファイルの内容は変えない。無ければ空ファイルが
