@@ -4153,25 +4153,20 @@ fi
 exec "$(command -v find)" "\$@"
 EOF
   chmod +x "${tmp}/racebin/find"
-  # Another worktree of the same repository is away for the length of the pass.
-  git -C "${source}" worktree add -q --detach "${tmp}/elsewhere" HEAD
-  mv "${tmp}/elsewhere" "${tmp}/elsewhere-away"
   PATH="${tmp}/racebin:${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
     fail "prune-workspaces with a late file failed"
   [[ "$(cat "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" 2>/dev/null)" == late ]] ||
     fail "a file written while the run is deleted must remain"
   [[ ! -e "${co}" ]] || fail "expected the late-file fixture to be deleted first"
-  mv "${tmp}/elsewhere-away" "${tmp}/elsewhere"
-  git -C "${tmp}/elsewhere" status >/dev/null || fail "the registration of a worktree that is away must remain"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-319/${old} reason=outside-checkout path=deploy-evidence/late.txt$"
   PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
     fail "prune-workspaces after a late file failed"
   [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
 
-  # BOXP-320..348: what changes between the last checks and the rename that
+  # BOXP-320..347: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
-  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-344 BOXP-345 BOXP-346 BOXP-347 BOXP-348; do
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347; do
     add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
@@ -4193,6 +4188,10 @@ EOF
           boxes #(vec (fs/list-dir (prune-quarantine-dir)))
           registered? (fn [p] (str/includes? (:out (command-result ["git" "--git-dir" common "worktree" "list" "--porcelain"]))
                                              (str "worktree " p "\n")))
+          ctx {:affected-repos (atom #{})}
+          ;; What ends a pass.
+          git-prune! (fn [] (doseq [c @(:affected-repos ctx) :when (fs/exists? c)]
+                              (assert (= 0 (:exit (command-result ["git" "--git-dir" c "worktree" "prune"]))))))
           checkouts-of (fn [run] (mapv (fn [p] {:path p :identity (checkout-identity p)
                                                 :external-common-dir (when (str/ends-with? (str p) wt) common)})
                                        (find-checkouts run)))
@@ -4203,7 +4202,7 @@ EOF
                                                     (let [r (real p)]
                                                       (when (= 1 (clojure.core/swap! calls inc)) (swap!! run))
                                                       r))]
-                        (delete-run-workspace! run identity checkouts))))
+                        (delete-run-workspace! ctx run identity checkouts))))
           held (fn [t swap!! reason]
                  (let [r (attempt t swap!!)]
                    (assert (and r (str/starts-with? r reason)) (str t " " (pr-str r)))
@@ -4289,7 +4288,7 @@ EOF
               run (run-of t) checkouts (checkouts-of run)]
           (if (= how :before)
             (do (rewrite run)
-                (assert (str/starts-with? (str (delete-run-workspace! run (run-identity run) checkouts))
+                (assert (str/starts-with? (str (delete-run-workspace! ctx run (run-identity run) checkouts))
                                           "checkout-replaced")))
             (held t rewrite "checkout-replaced"))
           (assert (= [] (boxes)))
@@ -4341,76 +4340,69 @@ EOF
       (usable "BOXP-337")
       (fs/delete (fs/path (run-of "BOXP-337") "late.txt"))
       (assert (nil? (attempt "BOXP-337" (fn [_]))))
+      (git-prune!)
       (assert (not (registered? (fs/path (run-of "BOXP-337") wt))))
-      ;; Only the registration of the deleted checkout goes: not that of a
-      ;; worktree that is away, nor one that somebody else locked meanwhile.
-      (assert (nil? (attempt "BOXP-338" (fn [_] (fs/move (fs/path (run-of "BOXP-339") wt) (aside 339))))))
-      (assert (not (registered? (fs/path (run-of "BOXP-338") wt))))
-      (fs/move (aside 339) (fs/path (run-of "BOXP-339") wt))
-      (usable "BOXP-339")
-      (let [real drop-worktree-registration!]
-        (assert (nil? (with-redefs [drop-worktree-registration! (fn [box i checkout]
-                                                                  (spit (str (fs/path (:admin checkout) "locked")) "mine")
-                                                                  (real box i checkout))]
+      ;; Nothing was pruned for a run that was put back.
+      (assert (registered? (fs/path (run-of "BOXP-338") wt)))
+      ;; A lock that somebody else put meanwhile stays, with the registration.
+      (let [real unlock-worktrees!]
+        (assert (nil? (with-redefs [unlock-worktrees! (fn [box checkouts]
+                                                        (doseq [{:keys [admin]} checkouts :when admin]
+                                                          (spit (str (fs/path admin "locked")) "mine"))
+                                                        (real box checkouts))]
                         (attempt "BOXP-339" (fn [_])))))
+        (git-prune!)
         (assert (registered? (fs/path (run-of "BOXP-339") wt))))
-      ;; Cut off while a registration is dropped: the next pass finishes it.
-      (assert (nil? (with-redefs [drop-worktree-registration! (fn [box i checkout]
-                                                                           (fs/move (:admin checkout) (taken-registration box i (:admin checkout) ""))
-                                                                           (throw (ex-info "cut off" {})))]
-                                 (attempt "BOXP-340" (fn [_])))))
+      ;; Cut off before the locks are taken away: the next pass does that, and
+      ;; git drops the registration.
+      (assert (nil? (with-redefs [unlock-worktrees! (fn [& _] (throw (ex-info "cut off" {})))]
+                      (attempt "BOXP-340" (fn [_])))))
+      (assert (= 1 (count (boxes))))
+      (git-prune!)
+      (assert (registered? (fs/path (run-of "BOXP-340") wt)) "still locked")
       (restore-quarantined-runs!)
       (assert (= [] (boxes)))
+      (git-prune!)
       (assert (not (registered? (fs/path (run-of "BOXP-340") wt))))
-      (assert (not-any? #(str/starts-with? (fs/file-name %) "task-board-prune-") (fs/list-dir common)))
-      ;; The same, but git worktree repair made it the registration of a copy
-      ;; of the checkout first: it goes back, with what is staged there.
-      (let [from (fs/path (run-of "BOXP-342") wt) copy (aside 342)
-            git (fn [& args] (let [r (command-result (into ["git" "-C" (str copy)] args))]
-                               (assert (= 0 (:exit r)) (pr-str r))
-                               (:out r)))]
-        (fs/copy-tree from copy)
-        (assert (nil? (with-redefs [drop-worktree-registration! (fn [box i checkout]
-                                                                             (command-result ["git" "--git-dir" common "worktree" "repair" (str copy)])
-                                                                             (assert (registered? copy))
-                                                                             (spit (str (fs/path copy "staged.txt")) "staged")
-                                                                             (git "add" "staged.txt")
-                                                                             (fs/move (:admin checkout) (taken-registration box i (:admin checkout) ""))
-                                                                             (throw (ex-info "cut off" {})))]
-                                   (attempt "BOXP-342" (fn [_])))))
-        (assert (not (registered? copy)))
-        (restore-quarantined-runs!)
-        (assert (= [] (boxes)))
-        (assert (registered? copy))
-        (assert (str/includes? (git "status" "--porcelain") "A  staged.txt"))
-        (assert (not (str/includes? (:out (command-result ["git" "--git-dir" common "worktree" "list" "--porcelain"])) "task-board prune"))))
-      ;; A new checkout uses the registration through the same .git file, at the
-      ;; old path (also one that staged nothing, or is found after a cut off) or
-      ;; elsewhere: lock and gitdir stay as they were, and so does what it staged.
-      (doseq [[t place stage? cut?] [["BOXP-345" :path true false] ["BOXP-346" :path false false]
-                                     ["BOXP-347" :path true true] ["BOXP-348" :aside true false]]]
-        (let [from (fs/path (run-of t) wt) pointer (slurp (str (fs/path from ".git")))
-              at (if (= :path place) from (aside t)) real drop-worktree-registration!
-              git (fn [& args] (let [r (command-result (into ["git" "-C" (str at)] args))]
-                                 (assert (= 0 (:exit r)) (str t (pr-str r)))
-                                 (:out r)))
-              result (with-redefs [drop-worktree-registration!
-                                   (fn [box i checkout]
-                                     (fs/create-dirs at)
-                                     (spit (str (fs/path at ".git")) pointer)
-                                     (when stage?
-                                       (spit (str (fs/path at "staged.txt")) "staged")
-                                       (git "add" "staged.txt"))
-                                     (if cut?
-                                       (do (fs/move (:admin checkout) (taken-registration box i (:admin checkout) ""))
-                                           (throw (ex-info "cut off" {})))
-                                       (real box i checkout)))]
+      ;; The registration comes to be used again once the checkout is gone, up
+      ;; to the moment git prunes: by a copy git worktree repair was told of, or
+      ;; by a new checkout with the same .git file at the old path (with and
+      ;; without something staged). It keeps working, also next to a new
+      ;; worktree of the same base name, which cannot get the same registration.
+      (doseq [[t how when-] [["BOXP-338" :repair :locked] ["BOXP-342" :repair :unlocked]
+                             ["BOXP-345" :recreate :locked] ["BOXP-346" :recreate-only :locked]
+                             ["BOXP-347" :recreate :unlocked]]]
+        (let [from (fs/path (run-of t) wt)
+              pointer (slurp (str (fs/path from ".git")))
+              at (if (= :repair how) (aside (subs t 5)) from)
+              copy (aside (str "copy-" t)) _ (fs/copy-tree from copy)
+              git-at (fn [dir & args] (let [r (command-result (into ["git" "-C" (str dir)] args))]
+                                        (assert (= 0 (:exit r)) (str t (pr-str r)))
+                                        (:out r)))
+              fresh (aside (str "new-" t "/example"))
+              reuse! (fn []
+                       (if (= :repair how)
+                         (do (fs/move copy at)
+                             (git-at (env "TEST_SOURCE") "worktree" "repair" (str at)))
+                         (do (fs/create-dirs at) (spit (str (fs/path at ".git")) pointer)))
+                       (when (not= :recreate-only how)
+                         (spit (str (fs/path at "staged.txt")) "staged")
+                         (git-at at "add" "staged.txt"))
+                       (git-at (env "TEST_SOURCE") "worktree" "add" "-q" "--detach" (str fresh)))
+              real unlock-worktrees!
+              result (with-redefs [unlock-worktrees! (fn [box checkouts]
+                                                       (when (= :locked when-) (reuse!))
+                                                       (real box checkouts)
+                                                       (when (= :unlocked when-) (reuse!)))]
                        (attempt t (fn [_])))]
-          (assert (= (= :path place) (some? result)) (str t (pr-str result)))
-          (restore-quarantined-runs!)
+          (assert (= (= :repair how) (nil? result)) (str t (pr-str result)))
           (assert (= [] (boxes)) t)
-          (assert (registered? from) t)
-          (assert (= stage? (str/includes? (git "status" "--porcelain") "A  staged.txt")) t)
+          (git-prune!)
+          (assert (registered? at) t)
+          (git-at at "status")
+          (assert (= (not= :recreate-only how)
+                     (str/includes? (git-at at "status" "--porcelain") "A  staged.txt")) t)
+          (assert (= "" (git-at fresh "status" "--porcelain")) t)
           (assert (not (str/includes? (:out (command-result ["git" "--git-dir" common "worktree" "list" "--porcelain"])) "task-board prune")) t)))
       ;; The source repository is on another filesystem than the quarantine.
       (when (fs/writable? "/dev/shm")
@@ -4423,17 +4415,12 @@ EOF
                                        (assoc % :external-common-dir (str (fs/real-path (fs/path repo ".git"))))
                                        %)
                                     (checkouts-of run))]
-                (assert (nil? (delete-run-workspace! run (run-identity run) checkouts))))
+                (assert (nil? (delete-run-workspace! ctx run (run-identity run) checkouts))))
+              (git-prune!)
               (assert (not (fs/exists? run)))
               (assert (= [] (boxes)))
               (assert (= 0 (:exit (command-result ["git" "--git-dir" (str (fs/path repo ".git")) "branch" "-D" "far"])))))
             (finally (fs/delete-tree far)))))
-      ;; Where the registration cannot be renamed, nothing is deleted.
-      (let [real path-identity]
-        (with-redefs [path-identity (fn [p] (if (= (str p) common) [:elsewhere 0] (real p)))]
-          (held "BOXP-344" (fn [_]) "worktree-registration-on-other-filesystem")))
-      (usable "BOXP-344")
-      (assert (not (locked? "BOXP-344")))
       ;; Another filesystem is refused, never copied to.
       (let [run (run-of "BOXP-341") before (run-identity run)
             other (when (fs/writable? "/dev/shm") (fs/create-temp-dir {:dir "/dev/shm"}))]
@@ -4447,6 +4434,7 @@ EOF
             (finally (fs/delete-tree other)))))
       ;; Undisturbed runs go away, also one that is a checkout itself.
       (assert (nil? (attempt "BOXP-328" (fn [_]))))
+      (git-prune!)
       (assert (not (fs/exists? (run-of "BOXP-328"))))
       (assert (not (registered? (fs/path (run-of "BOXP-328") wt))))
       (command-result ["git" "init" "-q" (str (run-of "BOXP-332"))])
