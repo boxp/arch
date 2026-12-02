@@ -120,6 +120,26 @@
                                         "d" {:for D :deadline dl}
                                         "b" {:until at :for D :deadline dl}))))))
 
+;; BOXP-903 R6': the sync puts the card and the frontmatter back on the line they had
+;; before the reservation (`rb`), and later back on the record's Waiting line (`rr`).
+;; Only while the record is pending and the card is on its Waiting line (`rb`), or on the
+;; line before the reservation (`rr`), as in the model; otherwise nothing changes.
+(defn sync-line! [[status assignee rev] extra]
+  (move-card! T status assignee rev extra)
+  (update-frontmatter! T {:status status :assignee assignee :board_rev rev}))
+
+(defn rollback! []
+  (let [r (with-recheck-lock #(get (read-rechecks) T)) c (card-of T)]
+    (when (and (= :pending (:state r)) (:from r) (= "waiting" (:status c)) (= (:board-rev r) (card-rev c))
+               (= agent (attr-value (:line c) "assignee")))
+      (sync-line! (get-in r [:from :card]) nil))))
+
+(defn restore! []
+  (let [r (with-recheck-lock #(get (read-rechecks) T)) c (card-of T)]
+    (when (and (= :pending (:state r)) (:from r)
+               (= (get-in r [:from :card]) [(:status c) (attr-value (:line c) "assignee") (card-rev c)]))
+      (sync-line! ["waiting" (:resume-assignee r) (:board-rev r)] {"wait" (wait-summary r)}))))
+
 (defn apply-ev! [ev]
   (case ev
     ("Rt" "Rd" "Rb") (reserve! (subs ev 1))
@@ -145,7 +165,9 @@
             (swap! runs inc)))
     "E" (when (= "in-progress" (:status (card-of T))) (owner-move! "blocked"))
     "C" (refused #(wait-cancel! T "trace" "blocked"))
-    "F" (reset! owner-only true)))
+    "F" (reset! owner-only true)
+    "rb" (rollback!)
+    "rr" (restore!)))
 
 (def lane-letter {"ready" "R" "in-progress" "P" "waiting" "W" "blocked" "B"})
 (def state-letter {:pending "p" :firing "f" :fired "F" :consumed "c" :expired "e" :superseded "s" :cancelled "x"})
@@ -157,7 +179,8 @@
     (str (get lane-letter (:status c) "?")
          (case (attr-value (:line c) "assignee") "boxp" "b" "claude-opus" "a" "?")
          (if r (state-letter (:state r) "?") "-")
-         (cond (nil? r) "-" (= rev (:board-rev r)) "r" (= rev (:fired-rev r)) "f" :else "-")
+         (cond (nil? r) "-" (= rev (:board-rev r)) "r" (= rev (:fired-rev r)) "f"
+               (= rev (get-in r [:from :card 2])) "o" :else "-")
          @runs @notices)))
 
 (defn replay-line [line]
