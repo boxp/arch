@@ -4363,7 +4363,7 @@ EOF
       (assert (= [] (boxes)))
       (assert (not (registered? (fs/path (run-of "BOXP-340") wt))))
       (assert (not-any? #(str/starts-with? (fs/file-name %) "task-board-prune-") (fs/list-dir common)))
-      ;; The same, but `git worktree repair` made it the registration of a copy
+      ;; The same, but git worktree repair made it the registration of a copy
       ;; of the checkout first: it goes back, with what is staged there.
       (let [from (fs/path (run-of "BOXP-342") wt) copy (aside 342)
             git (fn [& args] (let [r (command-result (into ["git" "-C" (str copy)] args))]
