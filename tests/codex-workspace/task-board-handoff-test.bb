@@ -15,9 +15,10 @@
 
 (defn decide [m]
   (select-keys (assignment-transition (merge {:start "claude-fable" :end "claude-fable" :external? false
-                                              :rev-assignee nil :handoffs [] :continue-ready? true :basis {}}
+                                              :rev-assignee nil :handoffs [] :continue-ready? true :basis {}
+                                              :handoff-reason "理由" :chain 0 :limit 2 :owner {}}
                                              m))
-               [:kind :to :basis]))
+               [:kind :to :basis :chain :rules]))
 
 (deftest row-1-external-revision
   (testing "1: external rev, B = C, B valid: superseded (nothing is written)"
@@ -88,29 +89,77 @@
       (is (= {:kind :unapproved :to "claude-opus"} (decide {:end "claude-opus" :handoffs ["claude-opus"]}))))))
 
 (deftest rows-5-7-handoff-request
-  (testing "6: B = A, single H with a basis and a Ready continuation"
-    (is (= {:kind :handoff :to "claude-opus" :basis "CD-03"}
-           (decide {:handoffs ["claude-opus"] :basis {"claude-opus" "CD-03"}})))
+  ;; BOXP-918: the worker's own handoff (spec 「担当の判断による別モデルへの引き継ぎ」
+  ;; H1-H8 and 本人指定の優先). Expected values come from that section.
+  (testing "H1-H8 hold: handoff to H, chain + 1 (example 1)"
+    (is (= {:kind :handoff :to "codex" :chain 1}
+           (decide {:handoffs ["codex"] :handoff-reason "Opus の週枠が足りない"})))
     (testing "a blank B counts as B = A"
-      (is (= {:kind :handoff :to "claude-opus" :basis "CD-03"}
-             (decide {:end "" :handoffs ["claude-opus"] :basis {"claude-opus" "CD-03"}})))
-      (is (= {:kind :handoff :to "claude-opus" :basis "CD-03"}
-             (decide {:end nil :handoffs ["claude-opus"] :basis {"claude-opus" "CD-03"}})))))
-  (testing "5: refused"
-    (is (= {:kind :handoff-refused :to "claude-opus"} (decide {:handoffs ["claude-opus"]})) "no basis")
-    (is (= {:kind :handoff-refused :to "claude-opus"} (decide {:handoffs ["claude-opus"] :basis {"codex" "CD-01"}})) "basis for another name")
-    (is (= {:kind :handoff-refused :to "claude-opsu"} (decide {:handoffs ["claude-opsu"] :basis {"claude-opsu" "CD-01"}})) "not runnable")
-    (is (= {:kind :handoff-refused :to "boxp"} (decide {:handoffs ["boxp"] :basis {"boxp" "CD-01"}})) "boxp is not a worker")
-    (is (= {:kind :handoff-refused :to "claude-opus"}
-           (decide {:handoffs ["claude-opus"] :basis {"claude-opus" "CD-01"} :continue-ready? false})) "not a Ready continuation")
-    (is (= :handoff-refused (:kind (decide {:handoffs ["claude-opus" "codex"] :basis {"claude-opus" "CD-01" "codex" "CD-02"}})))
-        "two different targets"))
-  (testing "7: normal"
+      (is (= {:kind :handoff :to "codex" :chain 1} (decide {:end "" :handoffs ["codex"]})))
+      (is (= {:kind :handoff :to "codex" :chain 1} (decide {:end nil :handoffs ["codex"]}))))
+    (testing "no Owner approval is needed any more (replaces the BOXP-826 rows 5-6)"
+      (is (= :handoff (:kind (decide {:handoffs ["claude-opus"] :basis {}}))))))
+  (testing "H1 form"
+    (is (= ["H1"] (:rules (decide {:handoffs ["claude-opus" "codex"]}))) "two different targets")
+    (is (= {:kind :handoff-refused :to "codex"} (select-keys (decide {:handoffs ["codex"] :handoff-reason ""}) [:kind :to])) "empty reason")
+    (is (= ["H1"] (:rules (decide {:handoffs ["codex"] :handoff-reason nil}))) "missing reason"))
+  (testing "H2 result: only a continue whose gates passed (example 8)"
+    (is (= ["H2"] (:rules (decide {:handoffs ["codex"] :continue-ready? false})))))
+  (testing "H3 target (example 7)"
+    (is (= ["H3"] (:rules (decide {:handoffs ["claude-opsu"]}))) "typo: not runnable")
+    (is (= ["H3"] (:rules (decide {:handoffs ["boxp"]}))) "boxp is not a handoff target (return blocked)")
+    (is (= ["H3"] (:rules (decide {:handoffs ["localllm"]}))) "localllm is excluded by default")
+    (is (= ["H3"] (:rules (decide {:handoffs ["localllm-coder"]}))) "localllm-coder is excluded by default")
+    (testing "CODEX_TASK_BOARD_HANDOFF_TARGETS narrows the list"
+      (is (= ["H3"] (:rules (decide {:handoffs ["codex"] :targets #{"claude-opus"}}))))
+      (is (= :handoff (:kind (decide {:handoffs ["claude-opus"] :targets #{"claude-opus"}}))))
+      (is (= ["H3"] (:rules (decide {:handoffs ["localllm"] :targets #{"localllm"}}))) "it never widens past the default")))
+  (testing "H4 本人指定の優先"
+    (testing "an Owner approval naming targets: only those (example 3)"
+      (is (= ["H4"] (:rules (decide {:start "codex" :end "codex" :handoffs ["claude-fable"] :basis {"claude-opus" "CD-01"}}))))
+      (is (= {:kind :handoff :to "claude-opus" :chain 1 :basis "CD-01"}
+             (decide {:start "codex" :end "codex" :handoffs ["claude-opus"] :basis {"claude-opus" "CD-01"}}))))
+    (testing "引き継ぎ不可 (example 4)"
+      (is (= ["H4"] (:rules (decide {:handoffs ["codex"] :owner {:forbid? true}})))))
+    (testing "a 【制約】/【要確認】 引き継ぎ先 narrows to that name only"
+      (is (= ["H4"] (:rules (decide {:handoffs ["codex"] :owner {:narrow ["claude-opus"]}}))))
+      (is (= :handoff (:kind (decide {:handoffs ["claude-opus"] :owner {:narrow ["claude-opus"]}}))))
+      (is (= ["H4"] (:rules (decide {:handoffs ["claude-opus"] :owner {:narrow ["claude-opus" "codex"]}}))) "two narrowings leave nothing"))
+    (testing "an unreadable line about 引き継ぎ refuses"
+      (is (= ["H4"] (:rules (decide {:handoffs ["codex"] :owner {:unreadable? true}}))))))
+  (testing "H5 chain limit (example 2)"
+    (is (= {:kind :handoff :to "claude-fable" :chain 2} (decide {:start "codex" :end "codex" :handoffs ["claude-fable"] :chain 1})))
+    (is (= ["H5"] (:rules (decide {:start "claude-fable" :end "claude-fable" :handoffs ["codex"] :chain 2}))))
+    (is (= ["H5"] (:rules (decide {:handoffs ["codex"] :chain 0 :limit 0}))) "CODEX_TASK_BOARD_HANDOFF_LIMIT=0 turns it off"))
+  (testing "H6 an unreceived stagnation review (example 9)"
+    (is (= ["H6"] (:rules (decide {:handoffs ["codex"] :review-pending? true})))))
+  (testing "H8 the target's usage limit is known to reject"
+    (is (= ["H8"] (:rules (decide {:handoffs ["claude-opus"] :quota-hold? #{"claude-opus"}}))))
+    (is (= :handoff (:kind (decide {:handoffs ["claude-opus"] :quota-hold? #{"codex"}}))) "unknown/other routes do not refuse"))
+  (testing "every failed rule is reported"
+    (is (= ["H2" "H3"] (:rules (decide {:handoffs ["claude-opsu"] :continue-ready? false})))))
+  (testing "normal"
     (is (= {:kind :normal} (decide {})))
     (is (= {:kind :normal} (decide {:continue-ready? false})))
     (is (= {:kind :normal} (decide {:end ""})) "blank B keeps the current behaviour")
     (is (= {:kind :normal} (decide {:handoffs ["claude-fable"]})) "H = A is the same as no H")
     (is (= {:kind :normal} (decide {:handoffs ["claude-fable" "claude-fable"]})))))
+
+;; BOXP-918: the worker is told the formal route (spec 「担当が移譲を判断する目安」).
+(deftest handoff-prompt
+  (let [p (handoff-contract)]
+    (is (str/includes? p "TASK_BOARD_HANDOFF: <assignee>"))
+    (is (str/includes? p "TASK_BOARD_HANDOFF_REASON:"))
+    (is (str/includes? p "never change this ticket's assignee yourself"))
+    (is (str/includes? p "2 handoffs since the Owner's last assignment"))
+    (is (str/includes? p "Never hand off to reset the continuation or gate budgets"))
+    (is (not (str/includes? p "Only when the ticket's Conditions hold an Owner")) "the BOXP-826 approval requirement is gone"))
+  (let [dir (str (fs/create-temp-dir))]
+    (with-redefs [root (constantly dir)]
+      (fs/create-dirs (str dir "/handoff-chains"))
+      (spit (str dir "/handoff-chains/BOXP-1.edn") (pr-str {:entries [{:from "claude-opus" :to "codex" :run "r1"}] :basis-ids []}))
+      (is (str/includes? (str (handoff-received-prompt "BOXP-1" "codex" "")) "continues a handoff from claude-opus (chain 1/2"))
+      (is (nil? (handoff-received-prompt "BOXP-1" "claude-opus" "")) "not the receiver"))))
 
 ;; ---------------------------------------------------------------------------
 ;; TASK_BOARD_HANDOFF lines
@@ -166,6 +215,49 @@
       (is (nil? (get (handoff-basis approved) "claude-opus-x"))))
     (testing "an approval without the handoff phrase"
       (is (= {} (handoff-basis (add-condition base-ticket "承認" "claude-opus を使ってよい" "hermes-agent" :reply-id "r1")))))))
+
+;; BOXP-918 (spec 「本人指定の優先（H4）」): what Conditions say about a handoff.
+(deftest owner-rules-from-conditions
+  (let [rules #(select-keys (handoff-owner-rules %) [:forbid? :narrow :unreadable?])]
+    (testing "nothing written: the worker decides alone"
+      (is (= {:forbid? false :narrow [] :unreadable? false} (rules base-ticket))))
+    (testing "引き継ぎ不可 as a 【制約】 the worker registered itself (example 4)"
+      (is (true? (:forbid? (rules (add-condition base-ticket "制約" "引き継ぎ不可（PR の文脈を保つため）" "claude-opus"))))))
+    (testing "引き継ぎ不可 as an Owner 【承認】 or a 【要確認】"
+      (is (true? (:forbid? (rules (add-condition base-ticket "承認" "引き継ぎ不可" "hermes-agent" :reply-id "r1")))))
+      (is (true? (:forbid? (rules (add-condition base-ticket "要確認" "引き継ぎ不可" "claude-opus"))))))
+    (testing "a 【制約】/【要確認】 引き継ぎ先 narrows; an approval is the basis, not a narrowing"
+      (is (= ["codex"] (:narrow (rules (add-condition base-ticket "制約" "引き継ぎ先: codex" "claude-opus")))))
+      (is (= ["claude-opus"] (:narrow (rules (add-condition base-ticket "要確認" "引き継ぎ先：claude-opus" "claude-opus")))))
+      (is (= [] (:narrow (rules (add-condition base-ticket "承認" "引き継ぎ先: codex" "hermes-agent" :reply-id "r1"))))))
+    (testing "a cancelled item no longer applies"
+      (let [t (add-condition base-ticket "制約" "引き継ぎ不可" "claude-opus")
+            t ((todos 'conditions-cancel) t {:source "claude-opus" :reason "不要"} "CD-01")]
+        (is (= {:forbid? false :narrow [] :unreadable? false} (rules t)))))
+    (testing "a hand-written or rewritten line about 引き継ぎ refuses (fail-closed)"
+      (let [t (add-condition base-ticket "制約" "テストは CI で" "claude-opus")]
+        (is (true? (:unreadable? (rules (str/replace t "テストは CI で" "引き継ぎ先: codex"))))))
+      (is (true? (:unreadable? (rules (str/replace base-ticket "## Plan" "## Conditions\n\n- 引き継ぎ不可\n\n## Plan")))))
+      (testing "an unreadable line about something else does not"
+        (is (false? (:unreadable? (rules (str/replace base-ticket "## Plan" "## Conditions\n\n- テストは CI で\n\n## Plan")))))))))
+
+;; BOXP-918 (spec 「連鎖・予算・既存の承認やレビューの保全」): the chain since the
+;; Owner's last assignment.
+(deftest handoff-chain-length
+  (let [rec {:entries [{:from "claude-opus" :to "codex" :run "r1"}] :basis-ids #{"CD-01"}}]
+    (is (= 0 (effective-handoff-chain nil "codex" #{})))
+    (is (= 1 (effective-handoff-chain rec "codex" #{"CD-01"})) "the run started by the handoff continues the chain")
+    (is (= 2 (effective-handoff-chain (update rec :entries conj {:from "codex" :to "claude-fable" :run "r2"}) "claude-fable" #{"CD-01"})))
+    (testing "the Owner assigned someone else since (example 10): the chain starts again"
+      (is (= 0 (effective-handoff-chain rec "claude-opus" #{"CD-01"}))))
+    (testing "a new Owner approval 引き継ぎ先 since: the chain starts again"
+      (is (= 0 (effective-handoff-chain rec "codex" #{"CD-01" "CD-03"}))))
+    (testing "an approved rev-less change (row 3) continues the chain without counting (TLC counterexample)"
+      (let [rec (update rec :entries conj {:from "codex" :to "claude-opus" :run "r2" :direct? true})]
+        (is (= 1 (effective-handoff-chain rec "claude-opus" #{"CD-01"})))
+        (is (= 0 (effective-handoff-chain rec "codex" #{"CD-01"})) "not the last target: the Owner assigned again")))
+    (testing "an unreadable record counts as the limit (fail-closed)"
+      (is (= Long/MAX_VALUE (effective-handoff-chain {:unreadable? true} "codex" #{}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; A localllm docs write already applied (spec: 「文書更新を適用した run」).

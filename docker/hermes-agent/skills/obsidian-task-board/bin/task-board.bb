@@ -44,7 +44,8 @@
 (defn refuse-own-handoff!
   "BOXP-826: a Task Board worker does not change the assignee of the ticket it
   is running (CODEX_TASK_BOARD_RUN_ID and CODEX_TASK_BOARD_TICKET are set by the
-  runner). The handoff goes through TASK_BOARD_HANDOFF and an Owner approval."
+  runner). The handoff goes through TASK_BOARD_HANDOFF and its reason, which
+  the runner checks (BOXP-918)."
   [id current requested]
   (when (and requested (not= requested current)
              (seq (System/getenv "CODEX_TASK_BOARD_RUN_ID"))
@@ -52,8 +53,8 @@
     (binding [*out* *err*]
       (println (str "refused: " id " is the ticket of this Task Board run; its assignee is not changed from inside the run. "
                     "To hand the remaining work to " requested ", end with TASK_BOARD_HANDOFF: " requested
-                    " and TASK_BOARD_RESULT: continue; the runner accepts it only when the Owner registered "
-                    "a Conditions 【承認】 with 引き継ぎ先: " requested ". Otherwise return blocked for an Owner decision.")))
+                    ", TASK_BOARD_HANDOFF_REASON: <reason> and TASK_BOARD_RESULT: continue; the runner checks it "
+                    "(gates, the ticket's Conditions, the handoff chain limit) and moves the card itself.")))
     (System/exit 4)))
 
 (defn new-rev []

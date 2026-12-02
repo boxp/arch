@@ -3416,6 +3416,37 @@
        "If one lower-cost Codex child clearly helps, `python3 " delegation-helper " run` with the subtask on stdin is still available (one attempt per run, it stops itself after 30 minutes); verify its result. "
        "Never substitute another API key or account.\n\n"))
 
+;; BOXP-918 (spec 「担当の判断による別モデルへの引き継ぎ」): the worker may hand the
+;; ticket to another model by itself, through one marker the runner checks.
+(defn handoff-limit []
+  (let [v (System/getenv "CODEX_TASK_BOARD_HANDOFF_LIMIT")]
+    (or (when-not (str/blank? v) (parse-long (str/trim v))) 2)))
+
+(defn handoff-contract []
+  (str "- Handing the remaining work to another model (handoff): never change this ticket's assignee yourself (the helper refuses it and a hand edit stops the ticket as Blocked). "
+       "When you judge another model should continue, add exactly these two lines and return continue: `TASK_BOARD_HANDOFF: <assignee>` and `TASK_BOARD_HANDOFF_REASON: <short Japanese reason>`. "
+       "After the gates pass the runner moves the card to Ready with that assignee. It refuses the handoff (the ticket goes Blocked to the Owner) when the result is not a gated continue, the target cannot be started or is a localllm worker, "
+       "the ticket's Conditions forbid it (`引き継ぎ不可`) or name other targets (`引き継ぎ先: <assignee>`), " (handoff-limit) " handoffs since the Owner's last assignment were already made, "
+       "a stagnation review is not yet received, or the target's usage limit is known to be rejected. "
+       "Good reasons: your usage limit runs out before the work can finish, the remaining work clearly fits another model, or the Owner asked for that model. "
+       "Never hand off to reset the continuation or gate budgets, to avoid review findings or a stagnation review, or to push an Owner decision onto another model: use blocked or a stagnation review. "
+       "For one part of a run, delegate to a child agent instead (you stay the assignee). Budgets, approvals, review findings and Conditions stay with the ticket.\n"))
+
+(declare read-handoff-chain effective-handoff-chain handoff-basis)
+(defn handoff-received-prompt
+  "Tell the model that received a handoff where it came from (BOXP-918)."
+  [ticket-id agent ticket-text]
+  (try
+    (let [record (read-handoff-chain ticket-id)
+          last-entry (peek (:entries record))
+          n (effective-handoff-chain record agent (set (vals (handoff-basis ticket-text))))]
+      (when (and last-entry (pos? n) (< n Long/MAX_VALUE) (= agent (:to last-entry)))
+        (str "This run continues a handoff from " (:from last-entry) " (chain " n "/" (handoff-limit)
+             "; the reason is in the ticket Notes). Budgets, approvals, review findings and Conditions carry over; acknowledge the latest TODO revision again.\n")))
+    (catch Exception e
+      (log! (str "handoff prompt read failed: " (.getMessage e)))
+      nil)))
+
 (defn lane-contract []
   ;; BOXP-395: there is no Review lane. PR code review and the runner's gates remain.
   (str "Task Board contract: a run ending is not the task ending, and the board has no Review lane (PR code review and the runner's independent gates remain).\n"
@@ -3838,6 +3869,7 @@
                              (when (some #(= "held" (get-in % [:todo :gate])) previous) "The previous result was held: read back merges and external operations before proceeding; do not repeat them.\n")
                              (conditions-prompt ticket-id agent view))))
                     (notes-omission-prompt ticket-id agent contents)
+                    (handoff-received-prompt ticket-id agent ticket-text)
                     (stagnation-prompt action ticket-id ticket-text)
                     "Ticket contents:\n\n" (:text contents) "\n\n")
         review-contract (str "The codex review gate blocks only on P0/P1 findings; P2/P3/nit feedback is non-blocking and is not a reason to loop.\n"
@@ -7876,6 +7908,137 @@
        distinct
        vec))
 
+(defn handoff-reason-marker
+  "The text of the last `TASK_BOARD_HANDOFF_REASON:` line, or nil."
+  [text]
+  (some-> (last (re-seq #"(?m)^[ \t]*TASK_BOARD_HANDOFF_REASON:[ \t]*([^\r\n]*?)[ \t]*$" (or text "")))
+          second))
+
+(defn handoff-target?
+  "H3: a runner-startable assignee other than the localllm workers (they have
+  the docs-only flow). CODEX_TASK_BOARD_HANDOFF_TARGETS (comma-separated) can
+  only narrow this list."
+  ([assignee] (handoff-target? assignee (System/getenv "CODEX_TASK_BOARD_HANDOFF_TARGETS")))
+  ([assignee targets]
+   (and (string? assignee)
+        (supported-assignee? assignee)
+        (not (localllm-assignee? assignee))
+        (not= localllm-coder-assignee assignee)
+        (let [allowed (cond (set? targets) targets
+                            (str/blank? targets) nil
+                            :else (set (remove str/blank? (map str/trim (str/split targets #",")))))]
+          (or (nil? allowed) (contains? allowed assignee))))))
+
+(defn handoff-owner-rules
+  "H4 from Conditions: {:forbid? :narrow :unreadable?}. `引き継ぎ不可` in a
+  【制約】/【承認】/【要確認】 forbids; a 【制約】/【要確認】 `引き継ぎ先: <name>` narrows to
+  that name (any source: it can only narrow). An unreadable, hand-written or
+  rewritten line that mentions 引き継ぎ refuses (fail-closed). The Owner's
+  approved targets are `handoff-basis`."
+  [text]
+  (if-not @todo-module-loaded?
+    {:forbid? false :narrow [] :unreadable? (boolean (re-find #"引き継ぎ" (or text "")))}
+    (let [parse (resolve 'task-board-todos/parse-conditions)
+          problems (resolve 'task-board-todos/condition-problems)
+          seal-problems (resolve 'task-board-todos/seal-problems)
+          sealed (resolve 'task-board-todos/sealed)
+          conditions (parse text)
+          bad (set (map #(first (str/split % #":" 2))
+                        (concat (problems conditions)
+                                (when (sealed text) (seal-problems text conditions)))))
+          about? #(re-find #"引き継ぎ" (str (:line %) " " (:text %)))
+          live (remove #(or (contains? bad (:id %)) (#{:cancelled :invalid} (:kind %))) conditions)]
+      {:forbid? (boolean (some #(and (#{:constraint :approval :unconfirmed} (:kind %))
+                                     (re-find #"引き継ぎ不可" (:text %)))
+                               live))
+       :narrow (vec (distinct (for [c live
+                                    :when (#{:constraint :unconfirmed} (:kind c))
+                                    :let [[_ t] (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (:text c))]
+                                    :when t]
+                                t)))
+       :unreadable? (boolean (some #(and (or (contains? bad (:id %)) (= :invalid (:kind %))) (about? %))
+                                   conditions))})))
+
+;; H5: the handoffs made by the runner since the Owner's last assignment, one
+;; file per ticket under the runner root (a worker process cannot write there).
+(defn handoff-chain-path [ticket-id]
+  (fs/path (root) "handoff-chains" (str ticket-id ".edn")))
+
+(defn read-handoff-chain [ticket-id]
+  (try (let [p (handoff-chain-path ticket-id)]
+         (when (fs/exists? p)
+           (let [v (edn/read-string (slurp (str p)))]
+             (if (and (map? v) (vector? (:entries v))) v {:unreadable? true}))))
+       (catch Exception _ {:unreadable? true})))
+
+(defn effective-handoff-chain
+  "Chain length that still counts. The Owner's assignment (the run's assignee
+  is not the last handoff target) or a new Owner approval 引き継ぎ先 since the
+  last handoff starts it again. An unreadable record counts as unlimited."
+  [record start basis-ids]
+  (cond
+    (nil? record) 0
+    (:unreadable? record) Long/MAX_VALUE
+    (not= start (:to (peek (:entries record)))) 0
+    (seq (remove (set (:basis-ids record)) basis-ids)) 0
+    ;; An approved rev-less change (table row 3) continues the chain without
+    ;; counting: the runner cannot tell it from the worker's own edit, so it
+    ;; must not start the chain again (TLC counterexample, BOXP-918).
+    :else (count (remove :direct? (:entries record)))))
+
+(defn append-handoff-chain!
+  "Idempotent per run: the entry of a run already in the chain is not added
+  again (a repeated write after a partial failure)."
+  [ticket-id start basis-ids entry]
+  (let [record (read-handoff-chain ticket-id)
+        n (effective-handoff-chain record start basis-ids)
+        entries (if (or (zero? n) (:unreadable? record)) [] (:entries record))]
+    (when-not (some #(= (:run entry) (:run %)) entries)
+      (let [path (handoff-chain-path ticket-id)
+            tmp (fs/path (fs/parent path) (str "." ticket-id "-" (random-uuid) ".tmp"))]
+        (fs/create-dirs (fs/parent path))
+        (spit (str tmp) (str (pr-str {:entries (conj entries entry) :basis-ids (vec (sort basis-ids))}) "\n"))
+        (fs/move tmp path {:replace-existing true :atomic-move true})))))
+
+(defn clear-handoff-chain! [ticket-id]
+  (try (fs/delete-if-exists (handoff-chain-path ticket-id))
+       (catch Exception e (log! (str "WARN: could not clear the handoff chain of " ticket-id ": " (.getMessage e))))))
+
+(defn handoff-decision
+  "H1-H8 for a worker's own handoff request (B = A, no external revision: H7).
+  Every failed rule is listed, in order, under :rules."
+  [{:keys [start handoffs handoff-reason continue-ready? basis owner chain limit
+           review-pending? quota-hold? targets]}]
+  (let [hs (vec (distinct (remove #(= start %) handoffs)))
+        h (first hs)
+        limit (long (or limit 2))
+        chain (long (or chain 0))
+        narrow (:narrow owner)
+        rules (cond-> []
+                (or (> (count (distinct handoffs)) 1) (str/blank? handoff-reason)) (conj "H1")
+                (not continue-ready?) (conj "H2")
+                (not (if (some? targets) (handoff-target? h targets) (handoff-target? h))) (conj "H3")
+                (or (:forbid? owner) (:unreadable? owner)
+                    (and (seq basis) (not (contains? basis h)))
+                    (and (seq narrow) (not (every? #(= h %) narrow)))) (conj "H4")
+                (> (inc chain) limit) (conj "H5")
+                review-pending? (conj "H6")
+                (and quota-hold? (quota-hold? h)) (conj "H8"))]
+    (cond
+      (empty? hs) {:kind :normal}
+      (seq rules) {:kind :handoff-refused :to (str/join "," hs) :rules rules}
+      :else (cond-> {:kind :handoff :to h :chain (inc chain) :reason handoff-reason}
+              (get basis h) (assoc :basis (get basis h))))))
+
+(def handoff-rule-labels
+  {"H1" "形式（引き継ぎ先が1つで理由がある）"
+   "H2" "結果が gate 通過済みの continue"
+   "H3" "引き継ぎ先が起動できる担当（localllm 系以外）"
+   "H4" "本人指定（Conditions の引き継ぎ不可・引き継ぎ先）"
+   "H5" "移譲連鎖の上限"
+   "H6" "未受領の停滞レビューが無い"
+   "H8" "引き継ぎ先の利用枠が拒否中でない"})
+
 (defn handoff-basis
   "Target name -> CD id for every Owner approval in Conditions whose text names
   `引き継ぎ先: <name>`. Only an 【承認】 the commands wrote (the ticket is sealed,
@@ -7908,7 +8071,7 @@
   assignee written with that revision, nil when the card and ticket revisions
   differ), :handoffs H values, :continue-ready? (continue whose gate passed),
   :basis target -> CD id. Returns {:kind :to :basis}."
-  [{:keys [start end external? rev-assignee handoffs continue-ready? basis unguarded?]}]
+  [{:keys [start end external? rev-assignee basis unguarded?] :as m}]
   (let [end (when-not (str/blank? end) end)]
     (if external?
       (let [b (or end rev-assignee start)
@@ -7927,17 +8090,7 @@
           (not (valid-end-assignee? end)) {:kind :invalid :to end}
           (and (supported-assignee? end) (get basis end)) {:kind :handoff :to end :basis (get basis end) :direct? true}
           :else {:kind :unapproved :to end})
-        (let [hs (vec (distinct (remove #(= start %) handoffs)))]
-          (cond
-            (empty? hs) {:kind :normal}
-            (> (count (distinct handoffs)) 1) {:kind :handoff-refused :to (str/join "," hs) :reason "複数の引き継ぎ先"}
-            :else
-            (let [h (first hs)]
-              (cond
-                (not (supported-assignee? h)) {:kind :handoff-refused :to h :reason "起動できない担当"}
-                (not (get basis h)) {:kind :handoff-refused :to h :reason "Owner の引き継ぎ先の明示（【承認】引き継ぎ先: 担当名）が無い"}
-                (not continue-ready?) {:kind :handoff-refused :to h :reason "結果が gate 通過済みの continue ではない"}
-                :else {:kind :handoff :to h :basis (get basis h)}))))))))
+        (handoff-decision m)))))
 
 (declare read-assignment-run)
 
@@ -7946,9 +8099,13 @@
   inside the lifecycle commit's ticket guard). `revision` is the result of
   `superseded-revision`. An unreadable state is :unchecked (fail-closed: the
   caller neither continues nor supersedes on it)."
-  [ticket-id start-assignee revision {:keys [handoffs continue-ready?]}]
+  [ticket-id start-assignee revision {:keys [handoffs handoff-reason continue-ready?]}]
   (try
     (let [text (slurp (str (ticket-path ticket-id)))
+          basis (handoff-basis text)
+          ;; BOXP-918: the inputs of H4-H8 are read only for a real request.
+          request? (seq (remove #(= start-assignee %) handoffs))
+          candidate (first (remove #(= start-assignee %) handoffs))
           fm (ticket-frontmatter ticket-id)
           cards (when (fs/exists? (board-path))
                   (filter #(= ticket-id (:ticket-id %)) (parse-board-cards (vec (read-lines (board-path))))))
@@ -7961,16 +8118,28 @@
               :rev-assignee (when (and revision card (not (str/blank? cr)) (= cr (:board_rev fm)))
                               (attr-value (:line card) "assignee"))
               :handoffs (vec handoffs)
+              :handoff-reason handoff-reason
               :continue-ready? (boolean continue-ready?)
-              :basis (handoff-basis text)
+              :basis basis
+              :owner (when request? (handoff-owner-rules text))
+              :chain (when request? (effective-handoff-chain (read-handoff-chain ticket-id) start-assignee (set (vals basis))))
+              :limit (handoff-limit)
+              :review-pending? (when request?
+                                 (boolean (some #(or (stagnation-review-open? %)
+                                                     (and (= "done" (:status %)) (not (stagnation-review-received? text (:id %)))))
+                                                (stagnation-reviews-for ticket-id))))
+              :quota-hold? (when request?
+                             (let [hold? (= :hold (:decision (provider-quota-status candidate)))]
+                               #(and hold? (= candidate %))))
               :unguarded? (not (and (true? (:helper-guarded? (read-assignment-run ticket-id)))
                                     (worker-helpers-guarded?)))})]
-      (assoc t :revision revision :from start-assignee :card-status (:status card) :end (:assignee fm)))
+      (assoc t :revision revision :from start-assignee :card-status (:status card) :end (:assignee fm)
+             :basis-ids (set (vals basis))))
     (catch Exception e
       (log! (str "assignment transition check failed for " ticket-id ": " (.getMessage e)))
       {:kind :unchecked :revision revision})))
 
-(defn assignment-block-note [{:keys [kind from to reason unguarded?]}]
+(defn assignment-block-note [{:keys [kind from to rules unguarded?]}]
   ;; `to` can come from the final message: never copy it unless it is a name.
   (let [safe #(if (and (string? %) (re-matches #"[A-Za-z0-9._@,-]{1,64}" %)) % "<不正な値>")
         from (safe from) to (safe to)
@@ -7981,7 +8150,9 @@
     :invalid (str "無効な担当 " to "（直前 " from "）。旧担当にも戻さず、誰も起動しない。Owner が有効な担当を割り当てるまで Blocked。")
     :unapproved (str "run 中に rev を伴わない担当変更 " from " → " to " を検出。Owner の引き継ぎ先の明示（Conditions の【承認】「引き継ぎ先: " to "」）が無い、"
                      "または Owner の更新の後の変更のため、" from " にも " to " にも渡さない。担当を変えるなら Owner 経路の helper で再割当てする。")
-    :handoff-refused (str "引き継ぎ要求 TASK_BOARD_HANDOFF: " to " を受けない（" reason "）。" from " にも戻さず Owner 判断待ち。")
+    :handoff-refused (str "移譲の拒否: TASK_BOARD_HANDOFF: " to " を受けない（満たさない規則: "
+                          (str/join "、" (map #(str % " " (handoff-rule-labels %)) rules))
+                          "）。担当は自分では続けないと判断しているため " from " にも戻さず、引き継ぎ先にも渡さない。Owner が担当を決める。")
     :docs-assignee-changed (str "localllm の文書更新を適用した run の間に担当が " from " → " to " に変わった。文書更新の遷移と引き継ぎは両立しないため、"
                                 from " にも " to " にも渡さず Blocked。Owner が担当を確認して再割当てする。")
     nil)))
@@ -8003,9 +8174,10 @@
   revision to a worker the Owner named as the handoff target. The run is
   superseded; the lane stays where the card is, and the new assignee is
   written to both sides with a new revision so the next tick starts it once."
-  [ticket-id run-id action agent lane result exit review-gate {:keys [to basis card-status]}]
+  [ticket-id run-id action agent lane result exit review-gate {:keys [to basis card-status basis-ids]}]
   (let [rev (new-rev)
         status (or card-status "ready")]
+    (append-handoff-chain! ticket-id agent (set basis-ids) {:from agent :to to :run run-id :rev rev :direct? true})
     (mark-run! ticket-id run-id :superseded
                {:action action :agent agent :lane lane :exit-code exit :result result
                 :review-gate (persisted-review-gate review-gate) :finished-at (now-str)
@@ -8132,6 +8304,47 @@
       (log! (str "could not plan the Blocked transition of " ticket-id " after run " run-id
                  "; the start record is kept for the resume check: " (.getMessage e))))))
 
+(defn handoff-note-marker [ticket-id run-id]
+  (str "移譲記録: ticket=" ticket-id "; run=" run-id ";"))
+
+(defn handoff-note [ticket-id run-id {:keys [from to reason chain basis]}]
+  (str (handoff-note-marker ticket-id run-id) " 引き継ぎ: " from " → " to "（担当の判断、理由: "
+       (sanitize-blocker-reason reason) "、連鎖 " chain "/" (handoff-limit)
+       (when basis (str "、本人指定 " basis)) "）。Ready・新しい rev で次 run は " to
+       " が着手する。継続予算・PR gate の再試行数・Conditions・TODO はそのまま引き継ぐ。"))
+
+(defn plan-handoff!
+  "BOXP-918: before the card and the ticket are written, the handoff target
+  is saved into this run's start record (as the resume check's planned
+  transition) and the chain entry is added (idempotent per run). A write
+  that stops halfway is finished with the same target and revision by the
+  exception path or the next lock, never judged again nor written back to A."
+  [ticket-id run-id rev t]
+  (let [record (read-assignment-run ticket-id)]
+    (when (not= run-id (:run-id record))
+      (throw (ex-info "no start record of this run; the handoff is not written" {})))
+    (append-handoff-chain! ticket-id (:from t) (:basis-ids t)
+                           {:from (:from t) :to (:to t) :run run-id :rev rev})
+    (save-assignment-run! ticket-id
+                          (assoc record :apply {:kind :handoff :rev rev :status "ready" :assignee (:to t)
+                                                :seen (resume-revisions ticket-id)
+                                                :note-marker (handoff-note-marker ticket-id run-id)
+                                                :note (handoff-note ticket-id run-id t)}))))
+
+(defn finish-planned-handoff!
+  "The exception path of a run whose handoff was planned: write the same
+  target. Returns true when written (the record is then gone); false keeps the
+  record for the next lock."
+  [ticket-id run-id]
+  (let [record (read-assignment-run ticket-id)]
+    (when (and (= run-id (:run-id record)) (= :handoff (get-in record [:apply :kind])))
+      (try (apply-resume-transition! ticket-id record (:apply record))
+           true
+           (catch Exception e
+             (log! (str "planned handoff of " ticket-id " after run " run-id " failed; the next lock finishes it: " (.getMessage e)))
+             false)))))
+
+
 (defn resume-assignment-check!
   "Called right after a new lock was taken. When an earlier run of this ticket
   ended without its lifecycle commit, judge the assignee change since its start
@@ -8201,7 +8414,8 @@
 
           (= :handoff kind)
           (let [rev (new-rev)
-                marker (str "中断した run " run-id " の再開時確認: 引き継ぎ: ")]
+                marker (str "中断した run " run-id " の再開時確認: 引き継ぎ: ")
+                _ (append-handoff-chain! ticket-id agent (set (:basis-ids t)) {:from agent :to (:to t) :run run-id :rev rev :direct? true})]
             (plan! {:rev rev :status from-status :assignee (:to t)
                     :note-marker marker
                     :note (str marker agent " → " (:to t)
@@ -8725,6 +8939,7 @@
                       transition (cond->> (end-assignment-transition
                                            ticket-id assignee (superseded-revision ticket-id start-rev)
                                            {:handoffs (when-not idle-timeout? (handoff-markers last-message))
+                                            :handoff-reason (handoff-reason-marker last-message)
                                             :continue-ready? (and (= "continue" intended) (= "ready" next-status)
                                                                   (not idle-timeout?) (:ok? review-gate))})
                                    @docs-applied? (docs-applied-transition assignee))
@@ -8736,7 +8951,11 @@
                   (= :unchecked (:kind transition))
                   (throw (ex-info "the end-of-run assignment could not be checked" {}))
                   (= :superseded (:kind transition))
-                  (record-superseded! ticket-id run-id action assignee effective-lane result exit review-gate (:revision transition))
+                  (do (record-superseded! ticket-id run-id action assignee effective-lane result exit review-gate (:revision transition))
+                      ;; BOXP-918 (H4-1): the Owner's update during the run wins.
+                      (when-let [h (seq (remove #(= assignee %) (handoff-markers last-message)))]
+                        (append-note! ticket-id (str "本人の再割当てを優先し HANDOFF（→ " (str/join "," (map #(if (re-matches #"[A-Za-z0-9._@-]{1,64}" %) % "<不正な値>") h))
+                                                     "）は使わない（run " run-id "）。"))))
                   (:direct? transition)
                   (record-direct-handoff! ticket-id run-id action assignee effective-lane result exit review-gate transition)
                   :else
@@ -8860,6 +9079,12 @@
                     ;; back) by `recover-localllm-write!`.
                     (when @docs-applied?
                       (record-localllm-commit! ticket-id run-id :committing next-status))
+                    (when handoff-to
+                      (plan-handoff! ticket-id run-id rev transition)
+                      (mark-run! ticket-id run-id :succeeded
+                                 (assoc (dissoc (read-edn-file (fs/path dir "summary.edn") {}) :status)
+                                        :handoff {:from assignee :to handoff-to :reason (sanitize-blocker-reason (:reason transition))
+                                                  :chain (:chain transition)})))
                     (move-card! ticket-id next-status next-assignee rev)
                     (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_FORCE_POST_COMMIT_EXCEPTION"))
                       ;; Deterministic black-box failure hook after the document
@@ -8903,7 +9128,7 @@
                                                      :unreceived (get states :unreceived 0) :open (get states :received 0) :gate "held"}}))
                                   (append-note! ticket-id (str "判定直後の追加: runの結果を保留 " (str/join ", " (:blocking-ids recheck))))
                                   [final gate])
-                                (do (clear-continuation-budget! ticket-id) [next-status review-gate])))
+                                (do (clear-continuation-budget! ticket-id) (clear-handoff-chain! ticket-id) [next-status review-gate])))
                             [next-status review-gate])
                           result (if (and (= "done" result) (not= "done" next-status)) "continue" result)]
                     ;; localllm docs-edit: lane and frontmatter are durable, so
@@ -8916,10 +9141,8 @@
                                                  (when-let [progress (when-not idle-timeout? (progress-marker last-message))]
                                                    (str " 進展記録: " progress))
                                                  (when handoff-to
-                                                   (str " 引き継ぎ: " assignee " → " handoff-to "（根拠 " (:basis transition)
-                                                        "、TASK_BOARD_HANDOFF）。Ready・新しい rev で次 run は " handoff-to
-                                                        " が着手する（自動継続 " (:continuation-count review-gate) "/" (continuation-limit)
-                                                        "、予算は引き継がれる）。"))
+                                                   (str " " (handoff-note ticket-id run-id transition)
+                                                        "（自動継続 " (:continuation-count review-gate) "/" (continuation-limit) "）"))
                                                  (when (and continuing? (not handoff-to))
                                                    (str " Ready継続: 担当 " assignee " のまま次 run へ（自動継続 "
                                                         (:continuation-count review-gate) "/" (continuation-limit)
@@ -9009,6 +9232,16 @@
                                                    "In Progress からは再実行しない。重複が解けたら Owner / helper で Done（受入）か Ready（再依頼）へ移す。"
                                                    "結果は最終ではないため、カードが1枚に戻れば In Progress から続行する。")))
                          (catch Exception ne (log! (str "transition-pending note failed: " (.getMessage ne))))))
+
+                  ;; BOXP-918: a handoff whose target was planned before the
+                  ;; writes is finished with the same target and revision (never
+                  ;; judged again, never written back to the start assignee).
+                  (let [rec (read-assignment-run ticket-id)]
+                    (and (= (:run-id lock) (:run-id rec)) (= :handoff (get-in rec [:apply :kind]))))
+                  (do (log! (str "run " (:run-id lock) " for " ticket-id " failed (" (sanitize-blocker-reason (.getMessage e))
+                                 ") after its handoff was planned; finishing the handoff"))
+                      (when (finish-planned-handoff! ticket-id (:run-id lock))
+                        (reset! assignment-settled? true)))
 
                   :else
                   (let [revision (when-not @docs-applied? (superseded-revision ticket-id start-rev))

@@ -8446,7 +8446,9 @@ test_handoff_unapproved_change_blocks() {
   [[ ! -e "${tmp}/starts" ]] || fail 'an unapproved assignee change started a run'
 }
 
-test_handoff_marker_with_owner_approval() {
+# BOXP-918 (spec 「担当の判断による別モデルへの引き継ぎ」 example 1 and 2): the
+# worker's own handoff needs no Owner approval; the chain is limited to 2.
+test_handoff_worker_decision() {
   local tmp vault state bin id=BOXP-862
   tmp="$(mktemp -d)"
   vault="${tmp}/vault"
@@ -8455,35 +8457,103 @@ test_handoff_marker_with_owner_approval() {
   mkdir -p "${bin}" "${state}"
   make_fake_codex "${bin}"
   handoff_setup "${vault}" "${id}"
-  handoff_approve "${vault}" "${id}" codex-sol
   printf '{"%s" {:count 3}}\n' "${id}" >"${state}/continuation-budget.edn"
-  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 残りは難しい設計判断\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
     run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
   assert_file_contains "${vault}/Tickets/${id}.md" '^status: ready$'
   assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
   assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::ready.*assignee::codex-sol"
-  assert_file_contains "${vault}/Tickets/${id}.md" '引き継ぎ: codex → codex-sol（根拠 CD-01'
+  assert_file_contains "${vault}/Tickets/${id}.md" '引き継ぎ: codex → codex-sol（担当の判断、理由: 残りは難しい設計判断、連鎖 1/2）'
   assert_ticket_card_rev_match "${vault}" "${id}"
+  assert_run_summary_contains "${state}" "${id}" ':handoff {:from "codex", :to "codex-sol"'
   # The budget is carried over, not reset by the change of assignee.
   assert_file_contains "${state}/continuation-budget.edn" ':count 4'
-  # The new assignee starts once; the old one does not.
-  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  # The new assignee starts once (the old one does not) and hands over again: chain 2/2.
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex\nTASK_BOARD_HANDOFF_REASON: CI 修正だけ残る\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
   [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail "expected one start of the new assignee"
   assert_file_contains "${vault}/Tickets/${id}.md" "started from Ready with action implement using codex-sol"
-  assert_file_contains "${vault}/Tickets/${id}.md" '^status: done$'
-
-  # Without the Owner's approval the request is refused and nobody starts.
-  id=BOXP-863
-  handoff_setup "${vault}" "${id}"
-  sed -i "s/^## In Progress$/## In Progress\n- [ ] [[Tickets\/BOXP-862|BOXP-862: handoff]] #ticket status::done/" "${vault}/Boards/Task Board.md"
-  rm -f "${tmp}/starts"
-  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+  assert_file_contains "${vault}/Tickets/${id}.md" '引き継ぎ: codex-sol → codex（担当の判断、理由: CI 修正だけ残る、連鎖 2/2）'
+  assert_file_contains "${state}/continuation-budget.edn" ':count 5'
+  # A third handoff exceeds the limit: Blocked / boxp, nobody starts.
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: もう一度\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
     run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
   assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
   assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
   assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-handoff-refused'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'H5 移譲連鎖の上限'
+  rm -f "${tmp}/starts"
   PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick4" 2>&1
   [[ "$(start_count "${tmp}/starts" "${id}")" == 0 ]] || fail 'a refused handoff started a run'
+  # Example 10: the Owner assigns again: the chain starts from 0.
+  sed -i -e 's/^status: blocked$/status: ready/' -e 's/^assignee: boxp$/assignee: codex-full/' -e 's/^board_rev: .*/board_rev: owner-1/' "${vault}/Tickets/${id}.md"
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: handoff]] #ticket status::ready assignee::codex-full rev::owner-1"
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 本人の再割当て後\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick5" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '理由: 本人の再割当て後、連鎖 1/2）'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+}
+
+# Examples 3 and 8: an Owner-named target restricts the handoff; done and a
+# handoff do not go together. Neither A nor H gets the ticket.
+test_handoff_refusals() {
+  local tmp vault state bin id=BOXP-863
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}"
+  make_fake_codex "${bin}"
+  handoff_setup "${vault}" "${id}"
+  handoff_approve "${vault}" "${id}" codex-sol
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-mini\nTASK_BOARD_HANDOFF_REASON: 軽い作業\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'H4 本人指定'
+  id=BOXP-864
+  handoff_setup "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 完了\nTASK_BOARD_RESULT: done' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'H2 結果が gate 通過済みの continue'
+  [[ ! -e "${state}/handoff-chains/${id}.edn" ]] || fail 'a refused handoff was counted in the chain'
+}
+
+# Spec 条件と例外: a handoff write that stops halfway is finished with the same
+# target and revision on the next lock; the start assignee is never written back.
+test_handoff_partial_write() {
+  local tmp vault state bin id=BOXP-865 rev
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${state}"
+  make_fake_codex "${bin}"
+  handoff_setup "${vault}" "${id}"
+  # The card is written, then the run fails; the exception path's retry fails too.
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TEST_FORCE_POST_COMMIT_EXCEPTION=true CODEX_TASK_BOARD_TEST_FAIL_RESUME_TICKET_WRITE=true \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 枠切れ\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::ready.*assignee::codex-sol"
+  assert_file_not_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'the planned handoff record was not kept'
+  # The next lock finishes the same handoff and starts nobody in that tick.
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 0 ]] || fail 'started while finishing the handoff'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: ready$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex-sol$'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  [[ "$(grep -c '移譲記録: ticket=' "${vault}/Tickets/${id}.md")" == 1 ]] || fail 'expected one handoff note'
+  [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'the record was not removed'
+  [[ "$(grep -o ':run "' "${state}/handoff-chains/${id}.edn" | wc -l)" == 1 ]] || fail 'the chain counted the handoff twice'
+  # Then the new assignee starts once.
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail 'expected one start of the new assignee'
+  assert_file_contains "${vault}/Tickets/${id}.md" "started from Ready with action implement using codex-sol"
+  [[ ! -e "${state}/handoff-chains/${id}.edn" ]] || fail 'done did not clear the chain'
 }
 
 test_handoff_direct_change_with_owner_approval() {

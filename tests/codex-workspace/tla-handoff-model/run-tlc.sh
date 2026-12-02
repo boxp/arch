@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BOXP-826: TaskBoardHandoff.tla を版ごと・性質ごとに TLC にかけ、結果 (ok / 違反) を
+# BOXP-826 / BOXP-918: TaskBoardHandoff.tla を版ごと・性質ごとに TLC にかけ、結果 (ok / 違反) を
 # expected.tsv と比べる。expected.tsv は TLC を動かす前に仕様から書いた。CI の必須 check ではない。
 #
 # 使い方:
@@ -38,8 +38,8 @@ echo "${JAR_SHA256}  ${TLA2TOOLS_JAR}" | sha256sum -c --quiet - || {
 
 out="${TLC_OUT:-$(mktemp -d)}"
 mkdir -p "${out}/tmp"
-variants=(spec current proposal spec-no-resume-check bad-nobasis)
-props=(NoUnapprovedStart NoSilentRevert HandoffOnlyApproved NoRollback)
+variants=(spec current spec-no-resume-check bad-nobasis bad-nochain bad-ignore-owner bad-ext-handoff bad-stale-plan)
+props=(NoUnapprovedStart NoSilentRevert HandoffOnlyFormal ChainBounded OwnerWins)
 actual="${out}/actual-${size}.tsv"
 : >"${actual}"
 for name in "${variants[@]}"; do
@@ -51,6 +51,7 @@ for name in "${variants[@]}"; do
       echo "  Agents = {\"a\", \"b\"}"
       echo "  Variant = \"${name}\""
       echo "  MaxSteps = ${max_steps}"
+      echo "  Limit = 1"
       echo "INVARIANT TypeOK"
       echo "INVARIANT ${p}"
       echo "CHECK_DEADLOCK FALSE"
