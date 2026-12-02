@@ -1,4 +1,6 @@
 # shellcheck shell=bash
+# 読み込む側（bootstrap.sh / grant-project.sh）が使う定数だけを置く。
+# shellcheck disable=SC2034
 # BOXP-902: bootstrap.sh と grant-project.sh が共有する「apply 用 SA を借りられる唯一の経路」の定義。
 # bootstrap.sh はこの式で OIDC Provider を作り・更新し、grant-project.sh は owner を付ける前に
 # Provider の実際の値がこの式と完全に一致することを確かめる（部分一致では通さない）。

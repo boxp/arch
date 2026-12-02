@@ -162,6 +162,7 @@ if STUB_KEYS_FAIL=1 run keys-fail 1 --all; then
 fi
 
 # 15. bootstrap.sh が Provider に書く式は、grant-project.sh が照合する式と同じ（workflow_ref、job_workflow_ref は使わない）
+# shellcheck disable=SC2016 # 子の bash で展開する
 check bootstrap-expr "bootstrap.sh が Provider に書く式が期待どおり" bash -c '
   source "$1/terraform/google/apply-path.sh"
   [[ "$TF_APPLY_EXPR" == "$2" && "$PROVIDER_ATTRIBUTE_CONDITION" == "$3" ]] &&
