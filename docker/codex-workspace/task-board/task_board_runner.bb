@@ -6347,8 +6347,9 @@
 (defn blocker-category [result exit review-gate exception]
   (cond
     exception "runner-internal-error"
-    (not (zero? (long (or exit 0)))) "agent-process-error"
+    ;; BOXP-903 T1: a process failure that could not wait keeps its wait category.
     *wait-blocker* (:category *wait-blocker*)
+    (not (zero? (long (or exit 0)))) "agent-process-error"
     (= "waiting" result) "wait-condition-invalid"
     (:todo-gate-exhausted? review-gate) "todo-gate-exhausted"
     (= "blocked" result) "agent-reported-blocked"
@@ -6365,8 +6366,8 @@
   ;; summaries.  Those strings are untrusted and can contain credentials.
   (cond
     exception "Runner internal error; inspect the referenced run artifacts."
-    (not (zero? (long (or exit 0)))) "Agent process exited unsuccessfully; inspect the referenced run artifacts."
     *wait-blocker* (:reason *wait-blocker*)
+    (not (zero? (long (or exit 0)))) "Agent process exited unsuccessfully; inspect the referenced run artifacts."
     (= "waiting" result) "The wait conditions could not be read."
     (= "blocked" result) "Agent reported blocked; inspect the referenced run artifacts."
     (:continuation-exhausted? review-gate) (:message review-gate)
@@ -6380,7 +6381,7 @@
   "The safe reason, naming the provider limit when one stopped the process. The
   category stays agent-process-error so the observed category enums do not change."
   [ticket-id run-id result exit review-gate exception]
-  (or (when (and (nil? exception) (not (zero? (long (or exit 0)))))
+  (or (when (and (nil? exception) (nil? *wait-blocker*) (not (zero? (long (or exit 0)))))
         (when-let [limit (run-provider-rate-limit (fs/path (run-dir ticket-id run-id) "events.jsonl"))]
           ((resolve 'ai-provider-quota/run-rate-limit-reason) limit)))
       (blocker-safe-reason result exit review-gate exception)))
@@ -7317,6 +7318,27 @@
           :else nil))
       nil)))
 
+(defn process-error-wait-plan
+  "BOXP-903 T1 (spec 14): a run whose agent process exited non-zero needs no
+  Owner, so with the flag on it waits and retries with the same assignee: 1h
+  later, or at the reset of the provider limit that stopped it (never before),
+  counted in the chain. A reset beyond the 14 day range stays on the legacy
+  Blocked path; over the chain limit it is wait-chain-limit. nil = legacy."
+  [db ticket run-id limit now]
+  (when (blocked-owner-only?)
+    (let [previous (get db ticket)
+          chain (if (and (= :consumed (:state previous)) (= run-id (:consumed-run-id previous)))
+                  (inc (or (:chain previous) 0)) 1)
+          retry-at (.plusSeconds now 3600)
+          reset (when (number? (:resets-at limit)) (java.time.Instant/ofEpochSecond (long (:resets-at limit))))
+          at (if (and reset (.isAfter reset retry-at)) reset retry-at)]
+      (cond
+        (> chain (recheck-max-chain))
+        {:block {:category "wait-chain-limit"
+                 :reason (str "連続待機が上限 " (recheck-max-chain) " を超えました（元の停止: agent-process-error）")}}
+        (.isAfter at (.plusSeconds now (* 14 24 3600))) nil
+        :else {:wait {:conditions [{:kind :time :at (str at)}] :deadline nil :source :retry :chain chain}}))))
+
 (defn enter-wait-from-run!
   "Spec R1 inside the lifecycle commit (ticket guard held): save the record
   with the card's and the frontmatter's current state written ahead
@@ -8073,12 +8095,19 @@
                   ;; BOXP-883 S3 (spec 2 C3-C6, R1, R10): with the flag on, a stop
                   ;; the runner can check by itself enters Waiting (no Owner event);
                   ;; a wait it cannot accept goes to Blocked with its own category.
-                  (let [run-wait (when (and (waiting-lane-enabled?) (not held?)
-                                             (#{"waiting" "blocked"} result)
-                                             (#{"agent-reported-blocked" "wait-condition-invalid"}
-                                              (blocker-category result exit review-gate nil))
-                                             (or (nil? review-gate) (:ok? review-gate)))
-                                    (wait-result-plan (with-recheck-lock read-rechecks) ticket-id run-id result last-message (now)))
+                  (let [run-wait (cond
+                                   (and (waiting-lane-enabled?) (not held?)
+                                        (#{"waiting" "blocked"} result)
+                                        (#{"agent-reported-blocked" "wait-condition-invalid"}
+                                         (blocker-category result exit review-gate nil))
+                                        (or (nil? review-gate) (:ok? review-gate)))
+                                   (wait-result-plan (with-recheck-lock read-rechecks) ticket-id run-id result last-message (now))
+                                   ;; BOXP-903 T1: a process failure retries with
+                                   ;; the same assignee (after the limit's reset).
+                                   (and (waiting-lane-enabled?) (not held?)
+                                        (= "agent-process-error" (blocker-category result exit review-gate nil)))
+                                   (process-error-wait-plan (with-recheck-lock read-rechecks) ticket-id run-id
+                                                            (run-provider-rate-limit (fs/path dir "events.jsonl")) (now)))
                         entered (when-let [wait (:wait run-wait)]
                                   (try (enter-wait-from-run! ticket-id run-id assignee wait)
                                        (catch Exception e
@@ -11534,7 +11563,29 @@
                      (every? nil? [(plan {} "blocked" "TASK_BOARD_WAIT_REASON: agent-recoverable")
                                    (plan {} "blocked" "")]))
               (check "BOXP-903: a valid waiting result is unchanged"
-                     (= :agent (get-in (plan {} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :source]))))))
+                     (= :agent (get-in (plan {} "waiting" (str "TASK_BOARD_WAIT_UNTIL: " (hrs 1))) [:wait :source])))
+              ;; T1/例(b): exit≠0 retries with the same assignee; a provider limit
+              ;; that stopped it is never retried before its reset.
+              (let [t1 (fn [db limit] (process-error-wait-plan db "BOXP-1" "run-2" limit @clk))
+                    epoch (fn [h] (+ (.getEpochSecond @clk) (* 3600 h)))]
+                (check "BOXP-903 T1/例(b): exit≠0 waits 1h as :retry"
+                       (= {:wait {:conditions [{:kind :time :at (hrs 1)}] :deadline nil :source :retry :chain 1}}
+                          (t1 {} nil)))
+                (check "BOXP-903 T1: a rejected limit waits until its reset"
+                       (= [{:kind :time :at (hrs 5)}] (get-in (t1 {} {:limit "five_hour" :scope :shared :resets-at (epoch 5)}) [:wait :conditions])))
+                (check "BOXP-903 T1: a reset sooner than 1h (or unknown) still waits 1h"
+                       (= [[{:kind :time :at (hrs 1)}] [{:kind :time :at (hrs 1)}]]
+                          [(get-in (t1 {} {:limit "five_hour" :scope :shared :resets-at (epoch 0)}) [:wait :conditions])
+                           (get-in (t1 {} {:limit "unknown" :scope :unknown}) [:wait :conditions])]))
+                (check "BOXP-903 T1: a reset beyond 14 days stays legacy Blocked"
+                       (nil? (t1 {} {:limit "seven_day" :scope :shared :resets-at (epoch (* 24 15))})))
+                (check "BOXP-903 T1: the 6th consecutive failure is wait-chain-limit"
+                       (= "wait-chain-limit" (get-in (t1 consumed nil) [:block :category])))
+                (check "BOXP-903 T1: the chain grows only from the run that consumed the record"
+                       (= [2 1] [(get-in (t1 {"BOXP-1" {:state :consumed :consumed-run-id "run-2" :chain 1}} nil) [:wait :chain])
+                                 (get-in (t1 {"BOXP-1" {:state :consumed :consumed-run-id "other" :chain 1}} nil) [:wait :chain])])))))
+          (check "BOXP-903 T1: flag off keeps exit≠0 on the legacy Blocked path"
+                 (nil? (process-error-wait-plan {} "BOXP-1" "run-2" nil @clk))))
         ;; S3 R1: an entry interrupted after the write-ahead is finished by the
         ;; sweep only once the run's lock is gone, and never starts a run meanwhile.
         (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"]])

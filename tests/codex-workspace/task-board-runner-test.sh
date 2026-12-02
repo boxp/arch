@@ -7759,6 +7759,22 @@ test_blocked_owner_only_from_run_result() {
   assert_file_contains "${v}/Tickets/BOXP-973.md" '^status: blocked$'
   assert_file_contains "${v}/Tickets/BOXP-973.md" '^assignee: boxp$'
   ls "${s}"/outbox/pending/BOXP-973-*-blocked.edn >/dev/null 2>&1 || fail 'owner-decision did not notify'
+  # (d) T1/例(b): a process failure (exit 1) -> Waiting (+1h, :retry), assignee
+  # kept, no Owner event; with the flag off it stays Blocked (agent-process-error).
+  CODEX_FAKE_EXIT=1 CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY=on s3_case "${tmp}" BOXP-974 on 'crashed'
+  v="${tmp}/vault-BOXP-974"
+  s="${tmp}/state-BOXP-974"
+  assert_file_contains "${v}/Tickets/BOXP-974.md" '^status: waiting$'
+  assert_file_contains "${v}/Tickets/BOXP-974.md" '^assignee: codex$'
+  assert_file_contains "${v}/Boards/Task Board.md" 'BOXP-974.*wait::until='
+  assert_file_contains "${s}/recheck-reservations.edn" ':source :retry'
+  assert_file_not_contains "${v}/Tickets/BOXP-974.md" 'Blocked transition recorded'
+  [[ -z "$(ls "${s}"/outbox/pending/BOXP-974-* 2>/dev/null)" ]] || fail 'T1 retry wait created an event'
+  assert_run_summary_contains "${s}" BOXP-974 ':status :waiting'
+  CODEX_FAKE_EXIT=1 s3_case "${tmp}" BOXP-975 on 'crashed'
+  v="${tmp}/vault-BOXP-975"
+  assert_file_contains "${v}/Tickets/BOXP-975.md" '^status: blocked$'
+  assert_file_contains "${v}/Tickets/BOXP-975.md" 'category=agent-process-error'
   rm -rf "${tmp}"
 }
 # BOXP-621: the Owner's manual recheck commands had no test (no case reached
