@@ -402,6 +402,8 @@ it('取得できない時は値の無い unavailable を返し、URL の無い�
     inProgress: { total: null, complete: false, byAgent: [], conflicts: [], laneStatusMismatch: null },
     ids: [],
     dolls: [],
+    waiting: { total: null, complete: false },
+    restingDolls: [],
   })
 })
 it('成功は 60 秒、失敗は 15 秒ちょうどで期限切れにし、取得先ごとに数える', async () => {
@@ -625,6 +627,7 @@ it('定期の /status には Notes を載せず、票の詳細は In Progress �
     item: {
       id: 'BOXP-1',
       title: '題 BOXP-1',
+      lane: 'In Progress',
       assignee: 'claude-opus',
       status: 'in-progress',
       ticketUpdatedAt: '2026-11-28T10:00:00Z',
@@ -664,4 +667,91 @@ it('票の詳細は文字列でない値を null にし、取得できない時�
   })
   expect(await ng.ticket('BOXP-1')).toEqual({ state: 'unavailable' })
   expect((await ng.get()).tasks.dolls).toEqual([])
+})
+// BOXP-912: Waiting の票の休憩姿の人形（仕様 8 章 W1〜W8）。
+const waitingItem = (id: string, assignee: string, extra: object = {}) =>
+  full(id, assignee, { lane: 'Waiting', status: 'waiting', ...extra })
+it('Waiting の票は休憩姿の人形として別に返し、作業中の件数・人形に混ぜない（W1・W2・W4）', () => {
+  const r = parseBoard(
+    board([
+      full('BOXP-1', 'claude-opus'),
+      waitingItem('BOXP-2', 'claude-opus'),
+      waitingItem('BOXP-3', 'claude-opus'),
+      waitingItem('BOXP-5', 'codex'),
+      waitingItem('BOXP-7', 'boxp'),
+      { ...full('BOXP-6', 'claude-opus'), lane: 'Blocked', status: 'blocked' },
+    ]),
+    now,
+  )
+  expect(r.inProgress.total).toBe(1)
+  expect(r.inProgress.byAgent).toEqual([{ agent: 'claude-opus', count: 1 }])
+  expect(r.ids).toEqual(['BOXP-1'])
+  expect(r.dolls).toEqual([
+    {
+      key: 'opus',
+      name: '楽長の人形',
+      version: 2,
+      model: 'claude-opus-5-5',
+      plainLabel: null,
+      tickets: [{ id: 'BOXP-1', assignee: 'claude-opus', model: 'claude-opus-5-5' }],
+    },
+  ])
+  expect(r.waiting).toEqual({ total: 4, complete: true })
+  expect(r.restingDolls).toEqual([
+    {
+      key: 'opus',
+      name: '楽長の人形',
+      version: 1,
+      pose: 'rest',
+      model: 'claude-opus-5-5',
+      plainLabel: null,
+      tickets: [
+        { id: 'BOXP-2', assignee: 'claude-opus', model: 'claude-opus-5-5' },
+        { id: 'BOXP-3', assignee: 'claude-opus', model: 'claude-opus-5-5' },
+      ],
+    },
+    {
+      key: 'terra',
+      name: '庭師の人形',
+      version: 1,
+      pose: 'rest',
+      model: 'gpt-6.1-terra',
+      plainLabel: null,
+      tickets: [{ id: 'BOXP-5', assignee: 'codex', model: 'gpt-6.1-terra' }],
+    },
+  ])
+})
+it('投影が Ready までで切られ Done が 1 件も無い時は、Waiting が全部とは限らない（W7）', () => {
+  expect(parseBoard(board([full('BOXP-1', 'claude-opus')], true), now).waiting).toEqual({ total: 0, complete: false })
+  expect(
+    parseBoard(board([waitingItem('BOXP-2', 'codex'), { ...full('BOXP-3', 'codex'), lane: 'Done' }], true), now)
+      .waiting,
+  ).toEqual({ total: 1, complete: true })
+  expect(parseBoard(board([waitingItem('BOXP-2', 'codex')], false), now).waiting.complete).toBe(true)
+})
+it('票の詳細は In Progress と Waiting の票を lane 付きで返し、Blocked は 404（W6）', async () => {
+  const status = createStatus({
+    fetch: (async () =>
+      new Response(
+        JSON.stringify(
+          board([
+            full('BOXP-1', 'claude-opus'),
+            waitingItem('BOXP-2', 'claude-opus'),
+            { ...full('BOXP-6', 'claude-opus'), lane: 'Blocked' },
+          ]),
+        ),
+      )) as typeof fetch,
+    now: () => now,
+    quotaUrl: '',
+    boardUrl: 'board',
+  })
+  expect(await status.ticket('BOXP-1')).toMatchObject({ state: 'ok', item: { id: 'BOXP-1', lane: 'In Progress' } })
+  expect(await status.ticket('BOXP-2')).toMatchObject({
+    state: 'ok',
+    item: { id: 'BOXP-2', lane: 'Waiting', status: 'waiting' },
+  })
+  expect(await status.ticket('BOXP-6')).toEqual({ state: 'not_found' })
+  const s = await status.get()
+  expect(JSON.stringify(s)).not.toContain('最新の記録')
+  expect(s.tasks.restingDolls.map((d) => d.key)).toEqual(['opus'])
 })
