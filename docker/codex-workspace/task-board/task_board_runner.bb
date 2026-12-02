@@ -9291,12 +9291,17 @@
         (f)
         busy))))
 
-(defn move-back!
-  "Renames without ever replacing anything. True when `from` is no longer there."
-  [from to]
-  (fs/create-dirs (fs/parent to))
-  (command-result ["mv" "-nT" "--" (str from) (str to)])
-  (not (fs/exists? from {:nofollow-links true})))
+(defn rename-run!
+  "Renames without ever replacing anything, with `ticket-dir` (the parent of
+  `from` or of `to`) as the working directory, so what a path on the way is
+  replaced with in between is not followed. Refuses a ticket directory that is
+  not really at its own path. True when `from` is no longer there."
+  [ticket-dir from to]
+  (let [real (str (fs/path (fs/real-path (workspaces-dir)) (fs/file-name ticket-dir)))
+        relative #(if (= (str ticket-dir) (str (fs/parent %))) (str "./" (fs/file-name %)) (str %))]
+    (command-result ["sh" "-c" "cd -P -- \"$1\" && [ \"$(pwd -P)\" = \"$2\" ] && mv -nT -- \"$3\" \"$4\""
+                     "sh" (str ticket-dir) real (relative from) (relative to)])
+    (not (fs/exists? from {:nofollow-links true}))))
 
 (defn worktree-admin-dir
   "The registration directory a worktree's `.git` file names, when it really
@@ -9314,36 +9319,32 @@
     (fs/move tmp (fs/path admin "gitdir") {:replace-existing true :atomic-move true})))
 
 (defn restore-quarantined-run!
-  "Puts what is left in `box` back under the run path, deepest checkout last,
-  never over something that took the path since. Returns nil when everything is
-  back, otherwise where the rest is kept; a later pass tries again."
+  "Puts what is left in `box` back at the run path: the checkouts into the run
+  first, all inside the box, then the run by one rename that never replaces
+  anything. Returns nil when everything is back, otherwise where it is kept; a
+  later pass tries again."
   [box]
   (try
     (let [{:keys [run-path checkouts]} (read-edn-file (fs/path box "layout.edn") nil)
           run (fs/path box "run")
-          kept (str "quarantine-kept path=" box)
           exists? #(fs/exists? % {:nofollow-links true})
-          ;; A checkout at the run root is the run itself.
-          root-checkout? (some #(= "" (:rel %)) checkouts)
-          back! (fn []
-                  (and (or (not (exists? run)) (move-back! run run-path))
-                       (every? (fn [[i {:keys [rel admin]}]]
-                                 (let [from (fs/path box (str "c" i))
-                                       to (if (= "" rel) (fs/path run-path) (fs/path run-path rel))]
-                                   (or (not (exists? from))
-                                       (and (move-back! from to)
-                                            (do (when (and admin (fs/exists? admin))
-                                                  (point-worktree-registration! admin to))
-                                                true)))))
-                               (reverse (map-indexed vector checkouts)))))]
-      (cond
-        (nil? run-path) kept
-        ;; The path is in use again: keep both apart.
-        (and (exists? run-path) (exists? (if root-checkout? (fs/path box (str "c" (dec (count checkouts)))) run))) kept
-        (not (back!)) kept
-        :else (do (fs/delete-if-exists (fs/path box "layout.edn"))
-                  (fs/delete box)
-                  nil)))
+          in-run (fn [base rel] (if (= "" rel) (fs/path base) (fs/path base rel)))]
+      (doseq [[i {:keys [rel]}] (reverse (map-indexed vector checkouts))
+              :let [from (fs/path box (str "c" i)) to (in-run run rel)]
+              :when (exists? from)]
+        (fs/create-dirs (fs/parent to))
+        (fs/move from to {:atomic-move true}))
+      (doseq [{:keys [rel admin]} checkouts
+              :when (and admin (fs/exists? admin) (exists? (in-run run rel)))]
+        (point-worktree-registration! admin (in-run run-path rel)))
+      (if (or (not (exists? run))
+              (and run-path
+                   (do (when-not (exists? (fs/parent run-path)) (fs/create-dir (fs/parent run-path))) true)
+                   (rename-run! (fs/parent run-path) run run-path)))
+        (do (fs/delete-if-exists (fs/path box "layout.edn"))
+            (fs/delete box)
+            nil)
+        (str "quarantine-kept path=" box)))
     (catch Exception e (str "quarantine-kept path=" box " " (one-line (.getMessage e))))))
 
 (defn restore-quarantined-runs!
@@ -9444,8 +9445,8 @@
                            (run-busy-hold (fs/real-path run-path)))]
          (do (drop-box!) reason)
          (let [reason (try
-                        (fs/move run-path run {:atomic-move true})
-                        (or (when (not= identity [(path-identity (fs/parent run-path)) (path-identity run)]) replaced)
+                        (or (when-not (rename-run! (fs/parent run-path) run-path run) replaced)
+                            (when (not= identity [(path-identity (fs/parent run-path)) (path-identity run)]) replaced)
                             (take-quarantined-checkouts! box run run-path checkouts)
                             (delete-quarantined-run! box run run-path checkouts))
                         (catch Exception e (str "delete-failed " (one-line (.getMessage e)))))]

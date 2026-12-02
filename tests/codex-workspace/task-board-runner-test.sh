@@ -4163,10 +4163,10 @@ EOF
     fail "prune-workspaces after a late file failed"
   [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
 
-  # BOXP-320..332: what changes between the last checks and the rename that
+  # BOXP-320..333: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
-  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332; do
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333; do
     add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
@@ -4246,6 +4246,21 @@ EOF
                          (fs/create-sym-link (fs/parent run) (aside 326)))
             "run-replaced")
       (assert (fs/exists? (fs/path (aside 326) (env "TEST_OLD") "scratch/clone/.git")))
+      ;; The same before the run is put back: it stays in the quarantine until
+      ;; the ticket directory is a real one again.
+      (let [run (run-of "BOXP-333") real restore-quarantined-run!]
+        (assert (str/includes? (with-redefs [restore-quarantined-run! (fn [box]
+                                                                        (fs/move (fs/parent run) (aside 333))
+                                                                        (fs/create-sym-link (fs/parent run) (aside 333))
+                                                                        (real box))]
+                                 (attempt "BOXP-333" (fn [run] (write! (fs/path run "late.txt")))))
+                               "quarantine-kept"))
+        (assert (empty? (fs/list-dir (aside 333))))
+        (fs/delete (fs/parent run))
+        (restore-quarantined-runs!)
+        (assert (= [] (boxes)))
+        (late (fs/path run "late.txt"))
+        (usable "BOXP-333"))
       ;; A clone appears inside an inspected one.
       (held "BOXP-327" (fn [run] (write! (fs/path run "scratch/clone/new/.git/late.txt"))) "nested-checkout")
       (late (fs/path (run-of "BOXP-327") "scratch/clone/new/.git/late.txt"))
