@@ -10,11 +10,12 @@
 ## 変更
 
 - `:done` でも `outside-checkout-hold` を見て、当たれば run を丸ごと残す。削除の直前にもう一度見る。
-- 実際の削除は checkout だけを木ごと消し、残りは `rmdir(2)` だけで消す（空でない・directory でなくなったものは消えない）。
-  checkout は検査の前に取った inode（本体と `.git`）と照合し、別名に rename した後もう一度照合してから消す。
-  独立 clone も、外のリポジトリの worktree も（`git worktree move` → 再照合 → `remove`）同じ手順に揃え、
-  検査済みのパスを後から使う再帰削除を残さない。submodule を持つ worktree は `move` が拒むので残る。
-  別の物に替わっていたら `checkout-replaced` で残す。
+- 削除では run の元のパスをたどらない。1 回の rename で run を `<root>/prune-quarantine/` へ移し、そこで検査時の inode・
+  入れ子の checkout・checkout 外のファイル・動作中のプロセスを確かめてから消す。違えば元の場所へ戻す。
+  元のパスのどの階層を差し替えられても、消えるのは検査した run だけになる（レビューで 4 回続いた指摘の共通原因への対処）。
+- rename の前から中で動いていたプロセスは `process-active` で残す。cwd を読めないプロセスは、完了票では従来どおり理由にしない。
+- 途中で止まった分は、次の回収の最初に元の場所へ戻す。元の場所が使われていれば重ねずに残す。
+- 検査の後に checkout の中へ書かれたファイルは、この変更の対象外（従来どおり checkout ごと消える）。
 - BOXP-209 の plan の該当文も直した。
 - 設定・環境変数は足さない。戻すときはこの変更を revert する。
 - checkout の中の無視ファイルの扱いは変えない。

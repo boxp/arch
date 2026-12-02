@@ -4137,8 +4137,8 @@ test_prune_workspaces() {
     fail "second prune-workspaces failed"
   assert_file_contains "${out}" '^prune: summary deleted=0 stale-deleted=0 held=9 skipped=4 recent-runs=1 branches=0 empty-dirs=0 dry-run=false '
 
-  # BOXP-319: evidence written while `git worktree remove` runs (after the last
-  # outside-checkout check) is never swept away with the run.
+  # BOXP-319: evidence written to the run path while the run is being deleted
+  # stays there, and the pass reports it.
   write_prune_ticket "${vault}" BOXP-319 "done" 2020-01-01
   co="$(add_prune_run "${state}" "${source}" BOXP-319 "${old}")"
   git clone -q "${source}" "${ws}/BOXP-319/${old}/scratch/clone"
@@ -4146,7 +4146,7 @@ test_prune_workspaces() {
   mkdir -p "${tmp}/racebin"
   cat >"${tmp}/racebin/git" <<EOF
 #!/usr/bin/env bash
-if [[ " \$* " == *" worktree remove "*"/BOXP-319/"* ]]; then
+if [[ " \$* " == *" worktree remove "* ]]; then
   mkdir -p "${ws}/BOXP-319/${old}/deploy-evidence"
   printf 'late\n' >"${ws}/BOXP-319/${old}/deploy-evidence/late.txt"
 fi
@@ -4163,108 +4163,130 @@ EOF
     fail "prune-workspaces after a late file failed"
   [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
 
-  # BOXP-320: during worktree removal the clone is moved away and evidence takes
-  # its path. BOXP-321: an empty directory becomes a file just before rmdir.
-  # BOXP-322 is left alone and goes away as before.
-  for ticket in BOXP-320 BOXP-321 BOXP-322; do
-    write_prune_ticket "${vault}" "${ticket}" "done" 2020-01-01
-    co="$(add_prune_run "${state}" "${source}" "${ticket}" "${old}")"
+  # BOXP-320..332: what changes between the last checks and the rename that
+  # takes the run. Nothing but the inspected run is deleted, and a kept run is
+  # back exactly as it was. Each change happens right before that rename.
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332; do
+    add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
-    git -C "${ws}/${ticket}/${old}/scratch/clone" remote set-url origin git@github.com:boxp/example.git
+    git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
     mkdir -p "${ws}/${ticket}/${old}/tmp/empty"
   done
-  cat >"${tmp}/racebin/git" <<EOF
-#!/usr/bin/env bash
-if [[ " \$* " == *" worktree remove "*"/BOXP-320/"* ]]; then
-  mv "${ws}/BOXP-320/${old}/scratch/clone" "${tmp}/moved-clone"
-  mkdir "${ws}/BOXP-320/${old}/scratch/clone"
-  printf 'late\n' >"${ws}/BOXP-320/${old}/scratch/clone/late.txt"
-fi
-exec "$(command -v git)" "\$@"
-EOF
-  cat >"${tmp}/racebin/rmdir" <<EOF
-#!/usr/bin/env bash
-if [[ "\$*" == *"/BOXP-321/${old}/tmp/empty"* ]]; then
-  "$(command -v rmdir)" "${ws}/BOXP-321/${old}/tmp/empty"
-  printf 'late\n' >"${ws}/BOXP-321/${old}/tmp/empty"
-fi
-exec "$(command -v rmdir)" "\$@"
-EOF
-  chmod +x "${tmp}/racebin/git" "${tmp}/racebin/rmdir"
-  PATH="${tmp}/racebin:${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
-    fail "prune-workspaces with replaced paths failed"
-  [[ "$(cat "${ws}/BOXP-320/${old}/scratch/clone/late.txt" 2>/dev/null)" == late ]] ||
-    fail "evidence that took the path of a moved clone must remain"
-  [[ -d "${tmp}/moved-clone/.git" ]] || fail "expected the moved clone to remain"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-320/${old} reason=checkout-replaced path=${ws}/BOXP-320/${old}/scratch/clone$"
-  [[ "$(cat "${ws}/BOXP-321/${old}/tmp/empty" 2>/dev/null)" == late ]] ||
-    fail "a file that took the place of an empty directory must remain"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-321/${old} reason=outside-checkout path=tmp/empty$"
-  [[ ! -e "${ws}/BOXP-322" ]] || fail "expected the undisturbed run to be deleted"
-
-  # The same swap between the first identity check and the rename: what was
-  # really moved is put back untouched.
-  clone="${tmp}/swap/clone"
-  git clone -q "${source}" "${clone}"
-  TEST_RUNNER="${RUNNER}" TEST_CLONE="${clone}" bb -e '
+  git -C "${source}" worktree lock "${ws}/BOXP-329/${old}/ghq/github.com/boxp/example"
+  CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" \
+    TEST_RUNNER="${RUNNER}" TEST_WS="${ws}" TEST_OLD="${old}" TEST_TMP="${tmp}" TEST_SOURCE="${source}" bb -e '
     (System/setProperty "babashka.file" "/tmp/load-runner.bb")
     (load-file (System/getenv "TEST_RUNNER"))
-    (let [clone (System/getenv "TEST_CLONE")
-          real checkout-identity
-          wanted (real clone)
-          checkout (fn [path] {:path path :identity wanted})
-          calls (atom 0)]
-      (with-redefs [checkout-identity (fn [path]
-                                        (let [id (real path)]
-                                          (when (= 1 (swap! calls inc))
-                                            (fs/move clone (str clone "-away"))
-                                            (fs/create-dirs clone)
-                                            (spit (str clone "/late.txt") "late"))
-                                          id))]
-        (assert (= (str "checkout-replaced path=" clone) (delete-own-checkout! (checkout clone)))))
-      (assert (= "late" (slurp (str clone "/late.txt"))))
-      (assert (fs/exists? (str clone "-away/.git")))
-      (assert (nil? (delete-own-checkout! (checkout (str clone "-away")))))
-      (assert (= #{"clone"} (set (map fs/file-name (fs/list-dir (fs/parent clone)))))))' ||
-    fail "delete-own-checkout! must only delete the inspected checkout"
-
-  # The same for a worktree of an outside repository, where a copy of `.git`
-  # makes a replacement look right to git. BOXP-323: swapped just before the
-  # worktree is taken. BOXP-324: the path is reused while it is being deleted.
-  for ticket in BOXP-323 BOXP-324; do
-    write_prune_ticket "${vault}" "${ticket}" "done" 2020-01-01
-    add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
-  done
-  cat >"${tmp}/racebin/git" <<EOF
-#!/usr/bin/env bash
-co="${ws}/BOXP-323/${old}/ghq/github.com/boxp/example"
-if [[ " \$* " == *" worktree "*"/BOXP-323/"* && ! -e "${tmp}/moved-worktree" ]]; then
-  mv "\${co}" "${tmp}/moved-worktree"
-  mkdir "\${co}"
-  cp "${tmp}/moved-worktree/.git" "\${co}/.git"
-  printf 'late\n' >"\${co}/late.txt"
-fi
-co="${ws}/BOXP-324/${old}/ghq/github.com/boxp/example"
-if [[ " \$* " == *" worktree remove "*"/BOXP-324/"* && ! -e "\${co}" ]]; then
-  mkdir "\${co}"
-  cp "\${!#}/.git" "\${co}/.git"
-  printf 'late\n' >"\${co}/late.txt"
-fi
-exec "$(command -v git)" "\$@"
-EOF
-  PATH="${tmp}/racebin:${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
-    fail "prune-workspaces with replaced worktrees failed"
-  for ticket in BOXP-323 BOXP-324; do
-    [[ "$(cat "${ws}/${ticket}/${old}/ghq/github.com/boxp/example/late.txt" 2>/dev/null)" == late ]] ||
-      fail "evidence that took the path of a worktree must remain (${ticket})"
-  done
-  [[ -f "${tmp}/moved-worktree/.git" ]] || fail "expected the moved worktree to remain"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-323/${old} reason=checkout-replaced path=${ws}/BOXP-323/${old}/ghq/github.com/boxp/example$"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-324/${old} reason=outside-checkout path=ghq/github.com/boxp/example/"
-  if find "${ws}/BOXP-323" "${ws}/BOXP-324" -name '*.prune-*' | grep -q . ||
-    git -C "${source}" worktree list --porcelain | grep -q '\.prune-'; then
-    fail "expected no temporary worktree name to remain"
-  fi
+    (let [env #(System/getenv %)
+          aside (fn [t] (fs/path (env "TEST_TMP") (str "aside-" t)))
+          run-of (fn [t] (fs/path (env "TEST_WS") t (env "TEST_OLD")))
+          wt "ghq/github.com/boxp/example"
+          common (str (fs/real-path (fs/path (env "TEST_SOURCE") ".git")))
+          write! (fn [p] (fs/create-dirs (fs/parent p)) (spit (str p) "late"))
+          boxes #(vec (fs/list-dir (prune-quarantine-dir)))
+          registered? (fn [p] (str/includes? (:out (command-result ["git" "--git-dir" common "worktree" "list" "--porcelain"]))
+                                             (str "worktree " p "\n")))
+          checkouts-of (fn [run] (mapv (fn [p] {:path p :identity (checkout-identity p)
+                                                :external-common-dir (when (str/ends-with? (str p) wt) common)})
+                                       (find-checkouts run)))
+          attempt (fn [t swap!!]
+                    (let [run (run-of t) checkouts (checkouts-of run) identity (run-identity run)
+                          real run-busy-hold calls (atom 0)]
+                      (with-redefs [run-busy-hold (fn [p]
+                                                    (let [r (real p)]
+                                                      (when (= 1 (clojure.core/swap! calls inc)) (swap!! run))
+                                                      r))]
+                        (delete-run-workspace! {:affected-repos (atom #{})} run identity checkouts))))
+          held (fn [t swap!! reason]
+                 (let [r (attempt t swap!!)]
+                   (assert (and r (str/starts-with? r reason)) (str t " " (pr-str r)))
+                   (assert (= [] (boxes)) (str t " left in quarantine"))))
+          usable (fn [t]
+                   (let [co (fs/path (run-of t) wt)]
+                     (assert (registered? co) t)
+                     (assert (= 0 (:exit (command-result ["git" "-C" (str co) "status"]))) t)))
+          late (fn [p] (assert (= "late" (slurp (str p))) (str p)))]
+      ;; The parent of a clone is moved out of the run, a symlink takes its place.
+      (held "BOXP-320" (fn [run]
+                         (fs/move (fs/path run "scratch") (aside 320))
+                         (fs/create-sym-link (fs/path run "scratch") (aside 320)))
+            "checkout-replaced")
+      (assert (fs/exists? (fs/path (aside 320) "clone" "nested" ".git")))
+      (usable "BOXP-320")
+      ;; A file takes the place of the run.
+      (held "BOXP-321" (fn [run] (fs/move run (aside 321)) (write! run)) "run-replaced")
+      (late (run-of "BOXP-321"))
+      (assert (fs/exists? (fs/path (aside 321) "scratch/clone/.git")))
+      ;; Evidence takes the place of a clone.
+      (held "BOXP-322" (fn [run]
+                         (fs/move (fs/path run "scratch/clone") (aside 322))
+                         (write! (fs/path run "scratch/clone/late.txt")))
+            "checkout-replaced")
+      (late (fs/path (run-of "BOXP-322") "scratch/clone/late.txt"))
+      (usable "BOXP-322")
+      ;; A copy of `.git` makes a replaced worktree look right to git.
+      (held "BOXP-323" (fn [run]
+                         (fs/move (fs/path run wt) (aside 323))
+                         (write! (fs/path run wt "late.txt"))
+                         (fs/copy (fs/path (aside 323) ".git") (fs/path run wt ".git")))
+            "checkout-replaced")
+      (late (fs/path (run-of "BOXP-323") wt "late.txt"))
+      (assert (fs/exists? (fs/path (aside 323) ".git")))
+      ;; A late file next to the checkouts keeps the whole run, checkouts included.
+      (held "BOXP-324" (fn [run] (write! (fs/path run "evidence/late.txt"))) "outside-checkout path=evidence/late.txt")
+      (late (fs/path (run-of "BOXP-324") "evidence/late.txt"))
+      (assert (fs/exists? (fs/path (run-of "BOXP-324") "scratch/clone/nested/.git")))
+      (usable "BOXP-324")
+      ;; An empty directory becomes a file.
+      (held "BOXP-325" (fn [run] (fs/delete (fs/path run "tmp/empty")) (write! (fs/path run "tmp/empty"))) "outside-checkout path=tmp/empty")
+      (late (fs/path (run-of "BOXP-325") "tmp/empty"))
+      ;; The ticket directory is moved away, a symlink takes its place.
+      (held "BOXP-326" (fn [run]
+                         (fs/move (fs/parent run) (aside 326))
+                         (fs/create-sym-link (fs/parent run) (aside 326)))
+            "run-replaced")
+      (assert (fs/exists? (fs/path (aside 326) (env "TEST_OLD") "scratch/clone/.git")))
+      ;; A clone appears inside an inspected one.
+      (held "BOXP-327" (fn [run] (write! (fs/path run "scratch/clone/new/.git/late.txt"))) "nested-checkout")
+      (late (fs/path (run-of "BOXP-327") "scratch/clone/new/.git/late.txt"))
+      ;; git refuses a locked worktree, so the run is put back.
+      (held "BOXP-329" (fn [_]) "worktree-remove-failed")
+      (usable "BOXP-329")
+      ;; A process starts working in the run.
+      (let [proc (atom nil)]
+        (try
+          (held "BOXP-330" (fn [run] (reset! proc (p/process ["sleep" "60"] {:dir (str (fs/path run "tmp"))}))) "process-active")
+          (finally (p/destroy-tree @proc))))
+      (usable "BOXP-330")
+      ;; Another prune holds the quarantine.
+      (assert (= "quarantine-busy" (with-prune-quarantine-lock nil (fn [] (attempt "BOXP-331" (fn [_]))))))
+      (usable "BOXP-331")
+      ;; Deletion is cut off: the next pass puts the run back.
+      (with-redefs [restore-quarantined-run! (fn [_] "cut off")
+                    delete-quarantined-run! (fn [& _] "cut off")]
+        (assert (= "cut off cut off" (attempt "BOXP-331" (fn [_])))))
+      (assert (and (= 1 (count (boxes))) (not (fs/exists? (run-of "BOXP-331")))))
+      (write! (run-of "BOXP-331"))
+      (restore-quarantined-runs!)
+      (late (run-of "BOXP-331"))
+      (assert (= 1 (count (boxes))) "never over something that took the path")
+      (fs/delete (run-of "BOXP-331"))
+      (restore-quarantined-runs!)
+      (assert (= [] (boxes)))
+      (assert (fs/exists? (fs/path (run-of "BOXP-331") "scratch/clone/nested/.git")))
+      (usable "BOXP-331")
+      ;; Undisturbed runs go away, also one that is a checkout itself.
+      (assert (nil? (attempt "BOXP-328" (fn [_]))))
+      (assert (not (fs/exists? (run-of "BOXP-328"))))
+      (assert (not (registered? (fs/path (run-of "BOXP-328") wt))))
+      (command-result ["git" "init" "-q" (str (run-of "BOXP-332"))])
+      (held "BOXP-332" (fn [run] (write! (fs/path run "x/.git/late.txt"))) "nested-checkout")
+      (usable "BOXP-332")
+      (fs/delete-tree (fs/path (run-of "BOXP-332") "x"))
+      (assert (nil? (attempt "BOXP-332" (fn [_]))))
+      (assert (not (fs/exists? (run-of "BOXP-332"))))
+      (assert (= [] (boxes))))' ||
+    fail "delete-run-workspace! must only delete the inspected run"
 
   # gh failures (auth, rate limit, network) are not treated as proof either way.
   write_prune_ticket "${vault}" BOXP-313 "done" 2020-01-01

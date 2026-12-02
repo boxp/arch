@@ -9260,75 +9260,204 @@
                 (log! (str "prune: delete-branch " common-dir " " branch)))
               (keep! (str "branch-delete-failed " (one-line (:err deleted)))))))))))
 
+(defn path-identity [path]
+  (try (mapv #(fs/get-attribute path % {:nofollow-links true}) ["unix:dev" "unix:ino"])
+       (catch Exception _ nil)))
+
 (defn checkout-identity
   "Inode identity of a checkout and of its `.git`, or nil when either cannot be
   read. Both are needed: an inode number alone can be reused by a new directory."
   [checkout]
+  (let [ids (mapv path-identity [checkout (fs/path checkout ".git")])]
+    (when (every? some? ids) ids)))
+
+(defn run-identity
+  "Inode identity of a run directory and of the ticket directory holding it."
+  [run-path]
+  (let [ids (mapv path-identity [(fs/parent run-path) run-path])]
+    (when (every? some? ids) ids)))
+
+(defn prune-quarantine-dir [] (fs/path (root) "prune-quarantine"))
+
+(defn with-prune-quarantine-lock
+  "Runs `f` while no other prune uses the quarantine, else returns `busy`. Never
+  waits: the caller may hold a ticket guard a heartbeat needs."
+  [busy f]
+  (let [path (fs/path (root) "locks" "prune-quarantine.lock")]
+    (fs/create-dirs (fs/parent path))
+    (with-open [file (java.io.RandomAccessFile. (str path) "rw") channel (.getChannel file)]
+      ;; tryLock throws when another thread of this JVM holds the lock.
+      (if (try (.tryLock channel) (catch Exception _ nil))
+        (f)
+        busy))))
+
+(defn move-back!
+  "Renames without ever replacing anything. True when `from` is no longer there."
+  [from to]
+  (fs/create-dirs (fs/parent to))
+  (command-result ["mv" "-nT" "--" (str from) (str to)])
+  (not (fs/exists? from {:nofollow-links true})))
+
+(defn worktree-admin-dir
+  "The registration directory a worktree's `.git` file names, when it really
+  belongs to `common-dir`; nil otherwise."
+  [checkout common-dir]
   (try
-    (mapv #(vec (for [attr ["unix:dev" "unix:ino"]]
-                  (fs/get-attribute % attr {:nofollow-links true})))
-          [checkout (fs/path checkout ".git")])
+    (let [[_ dir] (re-matches #"gitdir: (.+)\n?" (slurp (str (fs/path checkout ".git"))))
+          dir (fs/real-path dir)]
+      (when (= (fs/parent dir) (fs/path (fs/real-path common-dir) "worktrees")) dir))
     (catch Exception _ nil)))
 
-(defn delete-own-checkout!
-  "Deletes the inspected checkout, never something that took its path since
-  (BOXP-923). The rename makes the path useless to other processes first, and
-  the identity is checked on what was really moved, so nothing is ever deleted
-  through a path that was only checked earlier. A worktree of an outside
-  repository is renamed and deleted by git, which keeps its registration in
-  step. Returns a hold reason."
-  [{:keys [path identity external-common-dir]}]
-  (when (fs/exists? path {:nofollow-links true})
-    (let [replaced (str "checkout-replaced path=" (one-line (str path)))
-          taken (fs/path (fs/parent path) (str (fs/file-name path) ".prune-" (random-uuid)))
-          worktree (fn [& args]
-                     (let [result (command-result
-                                   (into ["git" "--git-dir" external-common-dir "worktree"] args)
-                                   {:timeout-seconds 600})]
-                       (when-not (zero? (:exit result))
-                         (str "worktree-" (first args) "-failed checkout=" path " "
-                              (one-line (:err result))))))]
-      (if (or (nil? identity) (not= identity (checkout-identity path)))
-        replaced
-        (or (if external-common-dir
-              (worktree "move" (str path) (str taken))
-              (do (fs/move path taken {:atomic-move true}) nil))
-            (if (= identity (checkout-identity taken))
-              (if external-common-dir
-                (worktree "remove" "--force" (str taken))
-                (do (fs/delete-tree taken) nil))
+(defn point-worktree-registration! [admin checkout]
+  (let [tmp (fs/path admin (str "gitdir." (random-uuid) ".tmp"))]
+    (spit (str tmp) (str (fs/path checkout ".git") "\n"))
+    (fs/move tmp (fs/path admin "gitdir") {:replace-existing true :atomic-move true})))
+
+(defn restore-quarantined-run!
+  "Puts what is left in `box` back under the run path, deepest checkout last,
+  never over something that took the path since. Returns nil when everything is
+  back, otherwise where the rest is kept; a later pass tries again."
+  [box]
+  (try
+    (let [{:keys [run-path checkouts]} (read-edn-file (fs/path box "layout.edn") nil)
+          run (fs/path box "run")
+          kept (str "quarantine-kept path=" box)
+          exists? #(fs/exists? % {:nofollow-links true})
+          ;; A checkout at the run root is the run itself.
+          root-checkout? (some #(= "" (:rel %)) checkouts)
+          back! (fn []
+                  (and (or (not (exists? run)) (move-back! run run-path))
+                       (every? (fn [[i {:keys [rel admin]}]]
+                                 (let [from (fs/path box (str "c" i))
+                                       to (if (= "" rel) (fs/path run-path) (fs/path run-path rel))]
+                                   (or (not (exists? from))
+                                       (and (move-back! from to)
+                                            (do (when (and admin (fs/exists? admin))
+                                                  (point-worktree-registration! admin to))
+                                                true)))))
+                               (reverse (map-indexed vector checkouts)))))]
+      (cond
+        (nil? run-path) kept
+        ;; The path is in use again: keep both apart.
+        (and (exists? run-path) (exists? (if root-checkout? (fs/path box (str "c" (dec (count checkouts)))) run))) kept
+        (not (back!)) kept
+        :else (do (fs/delete-if-exists (fs/path box "layout.edn"))
+                  (fs/delete box)
+                  nil)))
+    (catch Exception e (str "quarantine-kept path=" box " " (one-line (.getMessage e))))))
+
+(defn restore-quarantined-runs!
+  "Puts back runs an earlier pass took but did not finish deleting."
+  []
+  (when (fs/directory? (prune-quarantine-dir) {:nofollow-links true})
+    (with-prune-quarantine-lock
+     nil
+     (fn []
+       (doseq [box (sort-by str (fs/list-dir (prune-quarantine-dir)))]
+         (if-let [kept (restore-quarantined-run! box)]
+           (log! (str "prune: error quarantine-restore " kept))
+           (log! (str "prune: quarantine-restored " box))))))))
+
+(defn run-busy-hold
+  "A process working inside the run, or a mount in it. A cwd this container
+  cannot read is no reason here: a done run never had a process check."
+  [run-real]
+  (some #{"process-active" "mount-present"} [(stale-process-hold run-real)]))
+
+(defn take-quarantined-checkouts!
+  "Renames every checkout of the taken run out of it, deepest first, and proves
+  each is the inspected one. Returns a hold reason, or nil."
+  [box run run-path checkouts]
+  (some (fn [[i {:keys [path identity admin external-common-dir]}]]
+          (let [rel (str (fs/relativize run-path path))
+                from (if (= "" rel) run (fs/path run rel))
+                to (fs/path box (str "c" i))
+                replaced (str "checkout-replaced path=" (one-line (str path)))]
+            (if-not (and identity
+                         (= identity (checkout-identity from))
+                         ;; No symlink on the way: it is inside the taken run.
+                         (= (str (fs/real-path from)) (str from))
+                         (or (nil? external-common-dir) admin))
+              replaced
               (do
-                ;; Put it back unless the path is in use again.
+                (fs/move from to {:atomic-move true})
+                (when admin (point-worktree-registration! admin to))
+                (cond
+                  (not= identity (checkout-identity to)) replaced
+                  (not= [(str to)] (mapv str (find-checkouts to))) (str "nested-checkout path=" (one-line (str path))))))))
+        (map-indexed vector checkouts)))
+
+(defn delete-quarantined-run!
+  "Deletes a run that is complete, quiet and exactly as inspected, once its
+  checkouts have been taken out of `run`. Returns a hold reason, or nil."
+  [box run run-path checkouts]
+  (or (when (fs/exists? run {:nofollow-links true}) (outside-checkout-hold run []))
+      (run-busy-hold box)
+      (some (fn [[i {:keys [path external-common-dir]}]]
+              (let [taken (fs/path box (str "c" i))]
                 (if external-common-dir
-                  (worktree "move" (str taken) (str path))
-                  (command-result ["mv" "-nT" "--" (str taken) (str path)]))
-                replaced)))))))
+                  (let [removed (command-result ["git" "--git-dir" external-common-dir
+                                                 "worktree" "remove" "--force" (str taken)]
+                                                {:timeout-seconds 600})]
+                    (when-not (zero? (:exit removed))
+                      (str "worktree-remove-failed checkout=" path " " (one-line (:err removed)))))
+                  (do (fs/delete-tree taken) nil))))
+            (map-indexed vector checkouts))
+      (when (fs/exists? run {:nofollow-links true})
+        ;; rmdir(2) refuses anything but an empty directory.
+        (let [removed (command-result ["find" (str run) "-depth" "-type" "d"
+                                       "-exec" "rmdir" "--" "{}" "+"]
+                                      {:timeout-seconds 600})]
+          (when (or (not (zero? (:exit removed))) (fs/exists? run {:nofollow-links true}))
+            (or (outside-checkout-hold run [])
+                (str "delete-failed " (one-line (:err removed)))))))))
 
 (defn delete-run-workspace!
-  "Returns nil on success or a hold reason when the run could not be removed."
-  [{:keys [affected-repos]} run-path checkouts]
-  ;; BOXP-923: only the checkouts (deepest first, see find-checkouts) are
-  ;; deleted as trees. Everything else goes by plain rmdir, which refuses a
-  ;; directory holding a file that appeared after the last outside-checkout
-  ;; check.
-  (try
-    (or (some (fn [{:keys [external-common-dir] :as checkout}]
-                (when external-common-dir
-                  (swap! affected-repos conj external-common-dir))
-                (delete-own-checkout! checkout))
-              checkouts)
-        (when (fs/exists? run-path {:nofollow-links true})
-          ;; rmdir(2) refuses anything but an empty directory; fs/delete
-          ;; would unlink a file that took a directory's place.
-          (let [removed (command-result ["find" (str run-path) "-depth" "-type" "d"
-                                         "-exec" "rmdir" "--" "{}" "+"]
-                                        {:timeout-seconds 600})]
-            (when-not (zero? (:exit removed))
-              (or (outside-checkout-hold run-path [])
-                  (str "delete-failed " (one-line (:err removed))))))))
-    (catch Exception e
-      (or (outside-checkout-hold run-path [])
-          (str "delete-failed " (one-line (.getMessage e)))))))
+  "Returns nil on success or a hold reason when the run could not be removed.
+
+  BOXP-923: nothing is ever deleted through the run's own path, which other
+  processes know and can change at any level. One rename takes the whole run to
+  a place nobody else knows; only then is it compared with what was inspected,
+  and anything unexpected puts the run back as it was."
+  [{:keys [affected-repos]} run-path identity checkouts]
+  (with-prune-quarantine-lock
+   "quarantine-busy"
+   (fn []
+     (let [parent (prune-quarantine-dir)
+           _ (fs/create-dirs parent {:posix-file-permissions "rwx------"})
+           box (fs/create-temp-dir {:dir (fs/real-path parent) :prefix "run-"
+                                    :posix-file-permissions "rwx------"})
+           run (fs/path box "run")
+           replaced (str "run-replaced path=" (one-line (str run-path)))
+           checkouts (mapv (fn [{:keys [path external-common-dir] :as c}]
+                             (assoc c :admin (when external-common-dir (worktree-admin-dir path external-common-dir))))
+                           checkouts)
+           drop-box! #(do (fs/delete-if-exists (fs/path box "layout.edn")) (fs/delete box))]
+       (doseq [{:keys [external-common-dir]} checkouts :when external-common-dir]
+         (swap! affected-repos conj external-common-dir))
+       (write-edn-file! (fs/path box "layout.edn")
+                        {:run-path (str run-path)
+                         :checkouts (mapv (fn [{:keys [path admin]}]
+                                            {:rel (str (fs/relativize run-path path)) :admin (some-> admin str)})
+                                          checkouts)})
+       (if-let [reason (or (when (or (nil? identity) (not= identity (run-identity run-path))) replaced)
+                           (run-busy-hold (fs/real-path run-path)))]
+         (do (drop-box!) reason)
+         (let [reason (try
+                        (fs/move run-path run {:atomic-move true})
+                        (or (when (not= identity [(path-identity (fs/parent run-path)) (path-identity run)]) replaced)
+                            (take-quarantined-checkouts! box run run-path checkouts)
+                            (delete-quarantined-run! box run run-path checkouts))
+                        (catch Exception e (str "delete-failed " (one-line (.getMessage e)))))]
+           (if reason
+             (let [kept (restore-quarantined-run! box)]
+               (str reason (when kept (str " " kept))))
+             (do
+               (drop-box!)
+               ;; Something was written to the path meanwhile; it stays.
+               (when (fs/exists? run-path {:nofollow-links true})
+                 (or (when (fs/directory? run-path {:nofollow-links true}) (outside-checkout-hold run-path []))
+                     "run-path-recreated"))))))))))
 
 (defn ticket-frontmatter-or-nil [ticket-id]
   ;; `ticket-frontmatter` exits the process on a missing file; pruning also
@@ -9886,6 +10015,7 @@
       (not (safe-run-workspace-path? ticket-id run-id run-path)) (hold "unsafe-path")
       :else
       (let [run-real (fs/real-path run-path)
+            identity (run-identity run-path)
             inspected (mapv (fn [checkout]
                               (let [identity (checkout-identity checkout)]
                                 (assoc (inspect-checkout run-real checkout gh-cache)
@@ -9968,7 +10098,7 @@
 
           :else
           (let [measurement @measurement]
-          (if-let [reason (delete-run-workspace! ctx run-path checkouts)]
+          (if-let [reason (delete-run-workspace! ctx run-path identity checkouts)]
             (hold reason)
             (do
               (log! (str "prune: delete " run-path))
@@ -11079,6 +11209,8 @@
                      (catch Exception e
                        (log! (str "prune: error " label " " path " " (one-line (.getMessage e)))))))]
      (log! (str "prune: start retention-days=" retention-days " dry-run=" dry-run?))
+     (when-not dry-run?
+       (guarded "quarantine" (prune-quarantine-dir) restore-quarantined-runs!))
      (doseq [ticket-dir (child-directories (workspaces-dir))
              :when (not (stop?))]
        (guarded "ticket" ticket-dir
