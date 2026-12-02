@@ -10,7 +10,7 @@ Task Board runner の **Waiting レーン（機械で判定できる条件を待
 | ファイル | 役割 | 要るもの |
 |---|---|---|
 | `WaitModel.lean` | モデル（規則）、定理、手順の生成器 | Lean（版は `../lock-model/lean-toolchain`）。外部ライブラリなし |
-| `wait-traces.txt.gz` | 生成済みの手順（深さ 7、54,940 本・375,000 手。flag off から始まる 27,444 本と、最初の手 `F` で flag を on にした 27,496 本）。展開後の 1 行 = `操作列\|各操作後の期待` | なし（生成物。手で編集しない） |
+| `wait-traces.txt.gz` | 生成済みの手順（深さ 7、113,147 本・786,794 手。flag off から始まる 52,261 本と、最初の手 `F` で flag を on にした 60,886 本）。展開後の 1 行 = `操作列\|各操作後の期待` | なし（生成物。手で編集しない） |
 | `../task-board-wait-trace-test.bb` | 手順を runner の実関数に再生して比べる | bb だけ |
 
 ## モデルが言っていること
@@ -18,9 +18,10 @@ Task Board runner の **Waiting レーン（機械で判定できる条件を待
 票 T（BOXP-1）1 件と依存先の票 D（BOXP-2）1 件。時間の単位 1 は再生で 1 時間。時刻条件は登録の 1 時間後、依存票の期限は 3 時間後。
 カードと frontmatter は 1 つにまとめて扱い（分かれる途中状態は runner の単体テストで見る）、rev は払い出しの通し番号。
 
-操作は 15 種: flag `CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY` を on にする `F`（BOXP-903、一度 on にしたら戻さない）、本人入口 `wait-reserve`（時刻だけ・依存票だけ・両方）、時刻の進行、D の Done、sweep、
+操作は 17 種: flag `CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY` を on にする `F`（BOXP-903、一度 on にしたら戻さない）、本人入口 `wait-reserve`（時刻だけ・依存票だけ・両方）、時刻の進行、D の Done、sweep、
 発火の途中で落ちる sweep 2 種（write-ahead の直後／カードと frontmatter を Ready にした直後）、本人・helper のカード移動（Ready・Blocked・Waiting）、
-run の開始（Ready のエージェント担当だけ）、run の Blocked での終了、`wait-cancel`。
+run の開始（Ready のエージェント担当だけ）、run の Blocked での終了、`wait-cancel`、
+同期による登録前の行への一時的な巻き戻し `rb` と記録の Waiting 行への復帰 `rr`（BOXP-903 R6'）。
 
 ### 規則と定理の対応
 
@@ -29,6 +30,7 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
 | R3 / P1 | 1 つの記録による自動の Ready 移動は、途中で落ちて続きから再開しても高々 1 回 | `one_resume_per_record`（不変条件 `Good`） |
 | R3 / P2 | sweep が Waiting を Ready へ移すのは条件が全部成立しているときだけ（flag off）。flag on では加えて依存票の期限超過のときだけ | `resume_only_when_met` `resume_only_when_met_or_late` |
 | R4' (BOXP-903) | flag on では記録の判定がカードを Blocked へ出さず本人通知もしない。期限超過・条件不成立の記録は担当のまま Ready へ戻る | `owner_only_record_never_blocks` `owner_only_overdue_returns_to_agent` |
+| R6' (BOXP-903) | flag on では、登録前の行（レーン・rev・担当）への巻き戻しは settle（巻き戻しを最初に見た時刻より後の sweep）まで記録を終端にせず、カードも動かさず通知もしない。settle を超えたら取消。記録の行へ戻れば再びカードを指す。新しい rev の移動は従来どおり次の sweep で取消 | `rollback_within_settle_keeps_record` `rollback_settled_supersedes` `restore_rearms` `owner_move_then_sweep_supersedes` |
 | R4 / P2 | sweep・落ちる sweep・時刻・依存票の完了は run を始めない（期限超過で Blocked へ出しても run は起きない） | `sweep_starts_no_run` |
 | R2 | Waiting の票では run は始まらない | `waiting_never_starts` |
 | P3 | 落ちずに終わった sweep の後に発火の途中の記録は残らない | `sweep_finishes_firing` |
@@ -54,13 +56,15 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
 | `or` `ob` `ow` | 本人・helper の移動 | `move-card!` と `update-frontmatter!`（新しい rev） |
 | `S` | run の開始 | Ready か Waiting のカードで `candidate-action` が `:implement` のときだけ、`consume-recheck!` → In Progress（rev は変えない） |
 | `E` | run の Blocked での終了 | `move-card!` と `update-frontmatter!`（boxp、新しい rev） |
-| `F` | flag on（BOXP-903 R4'/R9'） | 以後の `env` が `CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY=on` を返す |
+| `rb` `rr` | 同期の巻き戻しと復帰（BOXP-903 R6'。記録が pending で、`rb` はカードが記録の Waiting 行にあるとき、`rr` は登録前の行にあるときだけ） | `move-card!` と `update-frontmatter!` で記録の `:from`（登録前の行）／記録の Waiting 行へ書き戻す |
+| `F` | flag on（BOXP-903 R4'/R9'/R6'） | 以後の `env` が `CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY=on` を返す |
 | `C` | 取消（記録が指しているカードだけ動かす: 登録時の rev の Waiting、または発火途中で fired-rev の Ready。本人が別の rev で置いたカードは動かさない） | `wait-cancel!`（既定の Blocked へ） |
 
-観測は 1 操作ごとに `レーン 担当(a/b) 記録の状態 rev(r=登録時/f=発火時/-) 開始数 通知数`。
+観測は 1 操作ごとに `レーン 担当(a/b) 記録の状態 rev(r=登録時/f=発火時/o=登録前/-) 開始数 通知数`。
 
 ## モデルが扱わないもの
 
+- R6' の巻き戻しはカードと票の両方が戻る形だけ（モデルはカードと票を 1 つに扱う）。カードだけ戻る実際の形（2026-12-02 01:17 の事故）と settle 10 分の実時間は単体テスト「BOXP-903 R6'」で見る。
 - 実時間の長さ（範囲の検査 5 分〜14 日・期限 1 時間〜14 日・記録なしの settle 10 分は単体テスト）、依存票が複数のとき、依存票の票ファイルが消えたとき（R9。flag on の R9' も含め単体テスト「BOXP-903 R9'」）、連続上限（R10）。flag on での期限超過の担当返しが途中で落ちる場合は、通常の発火と同じ write-ahead で、単体テスト「BOXP-903 R4' interrupted/resumed」で見る（モデルの `xa`/`xb` も flag on の手順で通る）。
 - 期限超過・依存票消失で Blocked へ渡す途中で落ちる場合（モデルでは 1 手。実装は `blocking` の write-ahead で再開し、単体テスト「R4 interrupted/resumed」で 3 か所の中断を見る）。
 - `wait-reserve` の途中で落ちる場合と、記録のない Waiting（R8）を Blocked へ移す途中で落ちる場合、通知の記録の失敗（単体テスト「P1 reserve/orphan/event」）。
@@ -70,6 +74,7 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
   割り込みは「書き込みの間」に入ったのと同じになり、それは `xa`/`xb` の後の移動として手順に含まれる。単体テスト「R6: a helper move during the sweep is kept」も見る。
 - run の開始の配線（`process-card!` が `:implement` で `consume-recheck!` を呼ぶこと）。再生は `consume-recheck!` を直接呼ぶ。
 - 実行候補の選定（`candidate-cards`）。モデルは中断を 1 手で表すので「書きかけの遷移（`reserve`・`cancel`・`blocking` の write-ahead）が残る票を候補にしない」は単体テスト「P1 reserve from Ready interrupted」「wait-cancel written ahead over a fired Ready card」で見る。
+- `:from` を持たない旧記録の R6'（BOXP-903 review P1。`:from` 導入前に作った BOXP-883/745/628/888 の再登録分）。実装は「側の rev（`new-rev` の 36 進ミリ秒）が記録の `:board-rev` より古い」を登録前の行とみなす（Owner・helper の移動は必ず新しい rev を書く）。モデルの記録は常に `from` を持つので、この互換判定は入出力関数 `rev-instant` と単体テスト「R6' legacy 例」で見る。
 - run の結果から Waiting へ入る経路（R1 の C3〜C6・R10、flag `CODEX_TASK_BOARD_WAITING_LANE`、BOXP-883 S3）。モデルには `enter` 操作を足さなかった: 実装は `wait-reserve` と同じ「`reserve` を write-ahead した記録 → カード → 票 → Notes」（`arm-wait!` を共有）で、モデルの登録 1 手と同じ記録を作る。違いは移動前のレーンが In Progress であることと run の lock があることだけで、lock がある間 sweep は書きかけを終えない（既存の lock 検査）。分類（C2〜C7・R10）は入出力関数として単体テスト「S3 C…」、配線は黒箱テスト `test_waiting_lane_from_run_result`、中断は単体テスト「S3 R1 interrupted」で見る。
 
 ## TLA+ を使うか
