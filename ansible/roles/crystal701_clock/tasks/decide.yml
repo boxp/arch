@@ -2,7 +2,8 @@
 # Pure decision (spec §6.2). Inputs:
 #   crystal701_clock_timer (D), crystal701_clock_in_stop_marker (S),
 #   crystal701_clock_in_material (M), crystal701_clock_in_record (R: '', enabled, stopped),
-#   crystal701_clock_in_enabled_before (E).
+#   crystal701_clock_in_unit_present (U: timer unit file existed before this apply),
+#   crystal701_clock_in_running_before (E: timer was enabled AND active before this apply).
 - name: Validate desired crystal701 timer state
   ansible.builtin.assert:
     that:
@@ -15,7 +16,10 @@
   vars:
     _s: "{{ crystal701_clock_in_stop_marker | bool }}"
     _m: "{{ crystal701_clock_in_material | bool }}"
-    _outside: "{{ crystal701_clock_in_record == 'enabled' and not (crystal701_clock_in_enabled_before | bool) }}"
+    _outside: >-
+      {{ not (crystal701_clock_in_running_before | bool)
+         and (crystal701_clock_in_record == 'enabled'
+              or (crystal701_clock_in_record == '' and (crystal701_clock_in_unit_present | bool))) }}
   ansible.builtin.set_fact:
     crystal701_clock_decision:
       reason: >-

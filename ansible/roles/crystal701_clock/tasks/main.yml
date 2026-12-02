@@ -156,11 +156,17 @@
 
 # ---------- systemd units ----------
 - name: Read crystal701 timer state before this apply
-  ansible.builtin.command: systemctl is-enabled crystal701-clock.timer  # noqa: command-instead-of-module
-  register: crystal701_clock_is_enabled
+  ansible.builtin.command: "systemctl {{ item }} crystal701-clock.timer"  # noqa: command-instead-of-module
+  loop: [is-enabled, is-active]
+  register: crystal701_clock_timer_before
   changed_when: false
   failed_when: false
   check_mode: false
+
+- name: Check crystal701 timer unit before this apply
+  ansible.builtin.stat:
+    path: "{{ crystal701_clock_systemd_dir }}/crystal701-clock.timer"
+  register: crystal701_clock_unit_before
 
 - name: Install crystal701 systemd units
   ansible.builtin.copy:
@@ -196,7 +202,10 @@
       {{ crystal701_clock_base_stat2.stat.checksum | default('') == crystal701_clock_base_video_sha256
          and crystal701_clock_wait_stat.stat.exists }}
     crystal701_clock_in_record: "{{ (crystal701_clock_record.content | default('') | b64decode | trim) }}"
-    crystal701_clock_in_enabled_before: "{{ crystal701_clock_is_enabled.stdout | default('') | trim == 'enabled' }}"
+    crystal701_clock_in_unit_present: "{{ crystal701_clock_unit_before.stat.exists }}"
+    crystal701_clock_in_running_before: >-
+      {{ crystal701_clock_timer_before.results[0].stdout | default('') | trim == 'enabled'
+         and crystal701_clock_timer_before.results[1].stdout | default('') | trim == 'active' }}
 
 - name: Create crystal701 stop marker (timer was stopped outside Ansible)
   ansible.builtin.copy:

@@ -54,18 +54,18 @@
       ansible.builtin.assert:
         that: not history.stat.exists
 
-    # Owner stops the timer outside Ansible -> next apply must not re-enable it.
-    - name: Stop the timer outside Ansible
+    # Owner stops the timer outside Ansible with `systemctl stop` only (still enabled)
+    # -> next apply must not restart it (spec §6.2 rule 1, E = enabled AND active).
+    - name: Stop the timer outside Ansible (keep it enabled)
       ansible.builtin.systemd_service:
         name: crystal701-clock.timer
-        enabled: false
         state: stopped
       when: expect_timer == 'enabled'
 
     - name: Re-apply after the outside stop
       ansible.builtin.include_role:
         name: crystal701_clock
-      vars:
+      vars: &reapply_vars
         crystal701_clock_timer: enabled
         crystal701_clock_base_video_src: "{{ playbook_dir }}/files/fake-base.mp4"
         crystal701_clock_base_video_sha256: 0e859b736195dfe4d4ef06af1cf220689895ee2000f9326d8af2bdf04cd313f3
@@ -73,7 +73,8 @@
       when: expect_timer == 'enabled'
 
     - name: Read timer after re-apply
-      ansible.builtin.command: systemctl is-enabled crystal701-clock.timer  # noqa: command-instead-of-module
+      ansible.builtin.command: "systemctl {{ item }} crystal701-clock.timer"  # noqa: command-instead-of-module
+      loop: [is-enabled, is-active]
       register: after
       changed_when: false
       failed_when: false
@@ -86,6 +87,44 @@
     - name: Assert the outside stop is kept
       ansible.builtin.assert:
         that:
-          - after.stdout == 'disabled'
+          - after.results[0].stdout == 'disabled'
+          - after.results[1].stdout == 'inactive'
           - marker.stat.exists
+      when: expect_timer == 'enabled'
+
+    # Existing host without the Ansible record (hand-deployed) whose timer was stopped by hand
+    # -> the first apply must keep it stopped and create the marker.
+    - name: Forget the Ansible record and the marker (simulate a hand-deployed host)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ home }}/state/ansible-timer"
+        - "{{ home }}/STOPPED"
+      when: expect_timer == 'enabled'
+
+    - name: First apply on the hand-deployed host with a stopped timer
+      ansible.builtin.include_role:
+        name: crystal701_clock
+      vars: *reapply_vars
+      when: expect_timer == 'enabled'
+
+    - name: Read timer after the first apply on the hand-deployed host
+      ansible.builtin.command: "systemctl {{ item }} crystal701-clock.timer"  # noqa: command-instead-of-module
+      loop: [is-enabled, is-active]
+      register: after_first
+      changed_when: false
+      failed_when: false
+
+    - name: Stat stop marker again
+      ansible.builtin.stat:
+        path: "{{ home }}/STOPPED"
+      register: marker_first
+
+    - name: Assert the hand stop is kept on the first apply
+      ansible.builtin.assert:
+        that:
+          - after_first.results[0].stdout == 'disabled'
+          - after_first.results[1].stdout == 'inactive'
+          - marker_first.stat.exists
       when: expect_timer == 'enabled'
