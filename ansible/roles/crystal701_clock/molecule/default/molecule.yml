@@ -1,0 +1,28 @@
+---
+# BOXP-906: clean Ubuntu 24.04 (systemd) -> first apply -> idempotence (changed=0) -> verify.
+dependency:
+  name: galaxy
+driver:
+  name: docker
+platforms:
+  - name: instance
+    image: "geerlingguy/docker-ubuntu2404-ansible:latest"
+    pre_build_image: true
+    privileged: true
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+    cgroupns_mode: host
+    command: /lib/systemd/systemd
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    platform: "${MOLECULE_DOCKER_PLATFORM:-linux/amd64}"
+provisioner:
+  name: ansible
+  env:
+    ANSIBLE_ROLES_PATH: "${MOLECULE_PROJECT_DIRECTORY}/.."
+  inventory:
+    host_vars:
+      instance:
+        ansible_python_interpreter: /usr/bin/python3
+verifier:
+  name: ansible

@@ -35,6 +35,8 @@ BUILD_WORKFLOW = REPO_ROOT / '.github/workflows/build-worker-image.yml'
 APPLY_WORKFLOW = REPO_ROOT / '.github/workflows/apply-ansible.yml'
 PLAN_WORKFLOW = REPO_ROOT / '.github/workflows/plan-ansible.yml'
 PLAN_NODE_WORKFLOW = REPO_ROOT / '.github/workflows/plan-ansible-node.yml'
+PLAN_CP_WORKFLOW = REPO_ROOT / '.github/workflows/plan-ansible-control-plane.yml'
+PLAN_CP_SUPERVISOR = REPO_ROOT / '.github/scripts/ansible-plan-cp-supervisor.sh'
 
 WORKERS = ['golyat-1', 'golyat-2', 'golyat-3', 'golyat-4']
 EXPECTED = {
@@ -210,8 +212,15 @@ class WorkflowScopeGuardTest(unittest.TestCase):
                          {'shanghai-1': '192.168.10.102', 'shanghai-2': '192.168.10.103',
                           'shanghai-3': '192.168.10.104', 'golyat-4': '192.168.10.107'})
         plan = yaml.safe_load(PLAN_WORKFLOW.read_text())
-        self.assertEqual(plan['jobs']['control-plane']['strategy']['matrix']['node'],
+        # BOXP-855: CP の Plan は matrix ではなく1つの job の supervisor が回す。
+        # 対象は reusable workflow の NODE_IPS と supervisor の既定ノード列で縛る。
+        self.assertEqual(plan['jobs']['control-plane']['uses'],
+                         './.github/workflows/plan-ansible-control-plane.yml')
+        plan_cp = yaml.safe_load(PLAN_CP_WORKFLOW.read_text())
+        self.assertEqual(sorted(json.loads(plan_cp['jobs']['plan']['env']['NODE_IPS'])),
                          ['shanghai-1', 'shanghai-2', 'shanghai-3'])
+        self.assertIn('NODES <<<"${CP_PLAN_NODES:-shanghai-1 shanghai-2 shanghai-3}"',
+                      PLAN_CP_SUPERVISOR.read_text())
         self.assertEqual(plan['jobs']['worker']['with']['node'], 'golyat-4')
         plan_node = yaml.safe_load(PLAN_NODE_WORKFLOW.read_text())
         self.assertEqual(json.loads(plan_node['jobs']['plan']['env']['NODE_IPS']),

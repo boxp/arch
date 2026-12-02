@@ -1,0 +1,213 @@
+---
+- name: Verify
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    home: /home/boxp/crystal701
+    expect_timer: "{{ 'enabled' if ansible_architecture == 'x86_64' else 'stopped' }}"
+  tasks:
+    - name: Stat pinned files
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        checksum_algorithm: sha256
+      loop:
+        - { path: "{{ home }}/bin/bb", sha: 248c8c4d250a3789cd92434c357d14a7f5f6658e19d769d545ce663108d80915 }
+        - { path: "{{ home }}/bin/resvg", sha: a53a45eafcaf3c04ceefc0c150c3d10fdf582d143d1ca5e4a7a64e661c55f02e }
+        - { path: "{{ home }}/bin/ffmpeg", sha: e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99 }
+        - { path: "{{ home }}/fonts/BIZUDPGothic-Bold.ttf", sha: 30eba52fc837e8b62c97d4b82e6706583149fb7294e3712dd71a655eaea80a90 }
+        - { path: "{{ home }}/fonts/Rajdhani-SemiBold.ttf", sha: 94bbd25a18ca665999feb05a537de9fd2b860dcfb78bbe9ca00270825bf235da }
+        - { path: "{{ home }}/base/kohako-idle-home.mp4", sha: 0e859b736195dfe4d4ef06af1cf220689895ee2000f9326d8af2bdf04cd313f3 }
+        - { path: /home/boxp/crystal701-backup/20261201-BOXP-878/files/sample.mp4,
+            sha: "{{ 'retained original stand-in\n' | hash('sha256') }}" }
+      register: pinned
+
+    - name: Assert pinned files
+      ansible.builtin.assert:
+        that: item.stat.checksum | default('') == item.item.sha
+        fail_msg: "{{ item.item.path }} sha256 mismatch"
+        quiet: true
+      loop: "{{ pinned.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+
+    - name: Check runtime commands of the update run (eject is absent on a clean OS)
+      ansible.builtin.command: "sh -c 'command -v {{ item }}'"
+      loop: [eject, mount, umount, blkid, sudo, sha256sum, dd, sync]
+      changed_when: false
+
+    - name: Read timer and service state
+      ansible.builtin.command: "systemctl show {{ item }} -p UnitFileState -p ActiveState -p NRestarts -p ExecMainStartTimestampMonotonic"
+      loop: [crystal701-clock.timer, crystal701-clock.service]
+      register: units
+      changed_when: false
+
+    - name: Assert timer follows the decision and the updater never ran
+      ansible.builtin.assert:
+        that:
+          - ('UnitFileState=' ~ ('enabled' if expect_timer == 'enabled' else 'disabled')) in units.results[0].stdout
+          - ('ActiveState=' ~ ('active' if expect_timer == 'enabled' else 'inactive')) in units.results[0].stdout
+          - "'ActiveState=inactive' in units.results[1].stdout"
+          - "'ExecMainStartTimestampMonotonic=0' in units.results[1].stdout"
+
+    - name: Check that no update history exists (no device access)
+      ansible.builtin.stat:
+        path: "{{ home }}/state/history.edn"
+      register: history
+
+    - name: Assert no update ran
+      ansible.builtin.assert:
+        that: not history.stat.exists
+
+    # Owner stops the timer outside Ansible with `systemctl stop` only (still enabled)
+    # -> next apply must not restart it (spec §6.2 rule 1, E = enabled AND active).
+    - name: Stop the timer outside Ansible (keep it enabled)
+      ansible.builtin.systemd_service:
+        name: crystal701-clock.timer
+        state: stopped
+      when: expect_timer == 'enabled'
+
+    - name: Re-apply after the outside stop
+      ansible.builtin.include_role:
+        name: crystal701_clock
+      vars: &reapply_vars
+        crystal701_clock_timer: enabled
+        crystal701_clock_base_video_src: "{{ playbook_dir }}/files/fake-base.mp4"
+        crystal701_clock_base_video_sha256: 0e859b736195dfe4d4ef06af1cf220689895ee2000f9326d8af2bdf04cd313f3
+        crystal701_clock_prepare_wait: "{{ ansible_architecture == 'x86_64' }}"
+      when: expect_timer == 'enabled'
+
+    - name: Read timer after re-apply
+      ansible.builtin.command: "systemctl {{ item }} crystal701-clock.timer"  # noqa: command-instead-of-module
+      loop: [is-enabled, is-active]
+      register: after
+      changed_when: false
+      failed_when: false
+
+    - name: Stat stop marker
+      ansible.builtin.stat:
+        path: "{{ home }}/STOPPED"
+      register: marker
+
+    - name: Assert the outside stop is kept
+      ansible.builtin.assert:
+        that:
+          - after.results[0].stdout == 'disabled'
+          - after.results[1].stdout == 'inactive'
+          - marker.stat.exists
+      when: expect_timer == 'enabled'
+
+    # Existing host without the Ansible record (hand-deployed) whose timer was stopped by hand
+    # -> the first apply must keep it stopped and create the marker.
+    - name: Forget the Ansible record and the marker (simulate a hand-deployed host)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ home }}/state/ansible-timer"
+        - "{{ home }}/STOPPED"
+      when: expect_timer == 'enabled'
+
+    - name: First apply on the hand-deployed host with a stopped timer
+      ansible.builtin.include_role:
+        name: crystal701_clock
+      vars: *reapply_vars
+      when: expect_timer == 'enabled'
+
+    - name: Read timer after the first apply on the hand-deployed host
+      ansible.builtin.command: "systemctl {{ item }} crystal701-clock.timer"  # noqa: command-instead-of-module
+      loop: [is-enabled, is-active]
+      register: after_first
+      changed_when: false
+      failed_when: false
+
+    - name: Stat stop marker again
+      ansible.builtin.stat:
+        path: "{{ home }}/STOPPED"
+      register: marker_first
+
+    - name: Assert the hand stop is kept on the first apply
+      ansible.builtin.assert:
+        that:
+          - after_first.results[0].stdout == 'disabled'
+          - after_first.results[1].stdout == 'inactive'
+          - marker_first.stat.exists
+      when: expect_timer == 'enabled'
+
+    # Re-imaged host (marker and record gone with /home, units gone with /) -> apply without
+    # the state saved outside the host must keep the timer stopped and record "pending";
+    # apply with the saved "stopped" must restore the marker (spec §6.2 rules 2 and 5).
+    - name: Simulate a re-image (remove units, record, marker)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/crystal701-clock.timer
+        - /etc/systemd/system/crystal701-clock.service
+        - /etc/systemd/system/timers.target.wants/crystal701-clock.timer
+        - "{{ home }}/state/ansible-timer"
+        - "{{ home }}/STOPPED"
+
+    - name: Reload systemd after the simulated re-image
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Apply on the re-imaged host without the saved state
+      ansible.builtin.include_role:
+        name: crystal701_clock
+      vars:
+        <<: *reapply_vars
+        crystal701_clock_restore_state_src: ""
+
+    - name: Read timer and record after the apply without the saved state
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - systemctl is-enabled crystal701-clock.timer
+        - systemctl is-active crystal701-clock.timer
+        - cat {{ home }}/state/ansible-timer
+      register: reimaged
+      changed_when: false
+      failed_when: false
+
+    - name: Stat stop marker after the apply without the saved state
+      ansible.builtin.stat:
+        path: "{{ home }}/STOPPED"
+      register: marker_reimaged
+
+    - name: Assert the re-imaged host waits for the saved state
+      ansible.builtin.assert:
+        that:
+          - reimaged.results[0].stdout == 'disabled'
+          - reimaged.results[1].stdout == 'inactive'
+          - reimaged.results[2].stdout == 'pending'
+          - not marker_reimaged.stat.exists
+
+    - name: Apply with the saved state "stopped"
+      ansible.builtin.include_role:
+        name: crystal701_clock
+      vars:
+        <<: *reapply_vars
+        crystal701_clock_restore_state_src: "{{ playbook_dir }}/files/restore-stopped"
+
+    - name: Read timer and record after the apply with the saved "stopped"
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - systemctl is-enabled crystal701-clock.timer
+        - systemctl is-active crystal701-clock.timer
+        - cat {{ home }}/state/ansible-timer
+      register: restored_stopped
+      changed_when: false
+      failed_when: false
+
+    - name: Stat stop marker after the apply with the saved "stopped"
+      ansible.builtin.stat:
+        path: "{{ home }}/STOPPED"
+      register: marker_restored
+
+    - name: Assert the stop before the re-image is restored
+      ansible.builtin.assert:
+        that:
+          - restored_stopped.results[0].stdout == 'disabled'
+          - restored_stopped.results[1].stdout == 'inactive'
+          - restored_stopped.results[2].stdout == 'stopped'
+          - marker_restored.stat.exists
