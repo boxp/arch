@@ -9862,6 +9862,13 @@
                          (or (stale-process-hold run-real)
                              (outside-checkout-hold run-path (map :path checkouts))
                              (some #(inspect-ignored (:path %) (:repo %)) checkouts)))
+            ;; BOXP-923: nothing vouches for files next to the checkouts, so a
+            ;; done run holding one is kept as well. Asked again right before
+            ;; deletion, as measuring and the recheck take a while.
+            outside-hold #(when (and (= mode :done) (not held))
+                            (outside-checkout-hold run-path (map :path checkouts)))
+            done-hold (outside-hold)
+            final-hold (delay (outside-hold))
             branch (ticket-worktree-branch ticket-id run-id)
             branch-repos (distinct (keep (fn [{:keys [external-common-dir repo]}]
                                            (when external-common-dir
@@ -9879,6 +9886,8 @@
           (hold (str (:hold held) " checkout=" (fs/relativize run-path (:path held))))
 
           stale-hold (hold stale-hold)
+
+          done-hold (do (unsalvage!) (hold done-hold))
 
           dry-run?
           (do
@@ -9901,6 +9910,8 @@
                               (map fs/file-name (child-directories (fs/path (workspaces-dir) ticket-id)))
                               (now) (stale-retention-hours) (keep-latest-runs))))))))
           (do (unsalvage!) {:result :ticket-skipped :reason (:reason @recheck)})
+
+          @final-hold (do (unsalvage!) (hold @final-hold))
 
           :else
           (let [measurement @measurement]

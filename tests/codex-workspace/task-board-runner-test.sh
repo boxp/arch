@@ -3969,14 +3969,25 @@ test_prune_workspaces() {
   write_board "${vault}" ""
 
   # BOXP-301: old done, clean, commit is on GitHub -> run, branch and ticket dir are deleted.
-  # A second checkout (independent clone outside ghq/) and a loose file go with the run.
+  # A second checkout (independent clone outside ghq/) and empty directories go with the run.
   write_prune_ticket "${vault}" BOXP-301 "done" 2020-01-01
   co="$(add_prune_run "${state}" "${source}" BOXP-301 "${old}")"
   prune_commit "${co}" pushed >>"${known}"
   git clone -q "${source}" "${ws}/BOXP-301/${old}/scratch/clone"
   git -C "${ws}/BOXP-301/${old}/scratch/clone" remote set-url origin git@github.com:boxp/example.git
-  printf 'memo\n' >"${ws}/BOXP-301/${old}/notes.txt"
+  mkdir -p "${ws}/BOXP-301/${old}/tmp/empty"
   printf '{:status :succeeded}\n' >"${state}/runs/BOXP-301/${old}/summary.edn"
+
+  # BOXP-316/317/318: old done and clean, but something lies outside every
+  # checkout (loose file, nested evidence directory, symlink) -> held whole.
+  for ticket in BOXP-316 BOXP-317 BOXP-318; do
+    write_prune_ticket "${vault}" "${ticket}" "done" 2020-01-01
+    co="$(add_prune_run "${state}" "${source}" "${ticket}" "${old}")"
+  done
+  printf 'memo\n' >"${ws}/BOXP-316/${old}/notes.txt"
+  mkdir -p "${ws}/BOXP-317/${old}/deploy-evidence/shots"
+  printf 'png\n' >"${ws}/BOXP-317/${old}/deploy-evidence/shots/a.png"
+  ln -s /nowhere "${ws}/BOXP-318/${old}/link"
 
   # BOXP-302: done but closed today -> kept.
   write_prune_ticket "${vault}" BOXP-302 "done" "${today}"
@@ -4070,7 +4081,7 @@ test_prune_workspaces() {
   assert_file_contains "${out}" "^prune: delete-empty ${ws}/BOXP-301 \\(dry-run\\)$"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-305/${old} reason=uncommitted-changes checkout=ghq/github.com/boxp/example$"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-306/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=ghq/github.com/boxp/example$"
-  assert_file_contains "${out}" '^prune: summary deleted=2 stale-deleted=0 held=6 skipped=4 recent-runs=1 branches=1 empty-dirs=3 dry-run=true skipped-detail=locked:1,not-done:1,ticket-missing:1,within-retention:1( reclaimed-est-bytes=[0-9]+ held-bytes=[0-9]+)?$'
+  assert_file_contains "${out}" '^prune: summary deleted=2 stale-deleted=0 held=9 skipped=4 recent-runs=1 branches=1 empty-dirs=3 dry-run=true skipped-detail=locked:1,not-done:1,ticket-missing:1,within-retention:1( reclaimed-est-bytes=[0-9]+ held-bytes=[0-9]+)?$'
 
   PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" GH_FAKE_API_LOG="${tmp}/api.log" \
     run_prune "${vault}" "${state}" >"${out}" || fail "prune-workspaces failed"
@@ -4095,6 +4106,12 @@ test_prune_workspaces() {
   [[ -d "${ws}/BOXP-312/${old}" ]] || fail "expected clone with a local-only branch to remain"
   [[ -d "${ws}/BOXP-315/${old}" ]] || fail "expected clone with a local-only tag to remain"
   [[ -d "${ws}/BOXP-314/${old}" ]] || fail "expected run whose HEAD is only on a stale tracking ref to remain"
+  [[ -f "${ws}/BOXP-316/${old}/notes.txt" && -f "${ws}/BOXP-317/${old}/deploy-evidence/shots/a.png" && -L "${ws}/BOXP-318/${old}/link" ]] ||
+    fail "expected done runs with files outside the checkouts to remain"
+  [[ -d "${ws}/BOXP-316/${old}/ghq/github.com/boxp/example" ]] || fail "expected the checkout of a held done run to remain"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-316/${old} reason=outside-checkout path=notes.txt$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-317/${old} reason=outside-checkout path=deploy-evidence/shots/a.png$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-318/${old} reason=outside-checkout path=link$"
   for ticket in BOXP-301 BOXP-307; do
     if git -C "${source}" worktree list --porcelain | grep -q "/workspaces/${ticket}/"; then
       fail "expected ${ticket} worktree to be unregistered from the source repository"
@@ -4111,14 +4128,14 @@ test_prune_workspaces() {
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-311/${old} reason=origin-not-github checkout=clone$"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-312/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=clone$"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-314/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=ghq/github.com/boxp/example$"
-  assert_file_contains "${out}" '^prune: summary deleted=2 stale-deleted=0 held=6 skipped=4 recent-runs=1 branches=1 empty-dirs=3 dry-run=false '
+  assert_file_contains "${out}" '^prune: summary deleted=2 stale-deleted=0 held=9 skipped=4 recent-runs=1 branches=1 empty-dirs=3 dry-run=false '
   # Each SHA is looked up at most once per pass.
   [[ -z "$(sort "${tmp}/api.log" | uniq -d)" ]] || fail "expected GitHub lookups to be cached per prune pass"
 
   # A second pass is idempotent and keeps reporting held runs.
   PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
     fail "second prune-workspaces failed"
-  assert_file_contains "${out}" '^prune: summary deleted=0 stale-deleted=0 held=6 skipped=4 recent-runs=1 branches=0 empty-dirs=0 dry-run=false '
+  assert_file_contains "${out}" '^prune: summary deleted=0 stale-deleted=0 held=9 skipped=4 recent-runs=1 branches=0 empty-dirs=0 dry-run=false '
 
   # gh failures (auth, rate limit, network) are not treated as proof either way.
   write_prune_ticket "${vault}" BOXP-313 "done" 2020-01-01

@@ -62,7 +62,7 @@ Task Board runner（`docker/codex-workspace/task-board/task_board_runner.bb`）�
    入れ子になっている場合は深い方から外す。
 2. run ディレクトリを `fs/delete-tree` で削除する。直前に、実パスが
    `<root>/workspaces/<ticket>/<run-id>` と一致することを確認する。独立 clone、gitignore 済みの
-   ビルド成果物、run 直下に置かれたメモ類は run ごと消える。
+   ビルド成果物は run ごと消える。checkout の外にファイルがある run は残す（BOXP-923）。
 3. その run のブランチ `codex-task-board/<ticket>-<run-id>` を、tip が GitHub 上にあるときだけ
    `git branch -D` する。ブランチを消すとブランチの reflog も消えるので、reflog に GitHub にない
    コミットがある場合（または 200 件を超える場合）もブランチを残す。それ以外の名前のブランチには触らない。
