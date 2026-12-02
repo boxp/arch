@@ -9260,6 +9260,35 @@
                 (log! (str "prune: delete-branch " common-dir " " branch)))
               (keep! (str "branch-delete-failed " (one-line (:err deleted)))))))))))
 
+(defn checkout-identity
+  "Inode identity of a checkout and of its `.git`, or nil when either cannot be
+  read. Both are needed: an inode number alone can be reused by a new directory."
+  [checkout]
+  (try
+    (mapv #(vec (for [attr ["unix:dev" "unix:ino"]]
+                  (fs/get-attribute % attr {:nofollow-links true})))
+          [checkout (fs/path checkout ".git")])
+    (catch Exception _ nil)))
+
+(defn delete-own-checkout!
+  "Deletes the inspected checkout, never something that took its path since
+  (BOXP-923). The rename makes the path useless to other processes first, and
+  the identity is checked on what was really moved. Returns a hold reason."
+  [path identity]
+  (when (fs/exists? path {:nofollow-links true})
+    (let [replaced (str "checkout-replaced path=" (one-line (str path)))
+          taken (fs/path (fs/parent path) (str (fs/file-name path) ".prune-" (random-uuid)))]
+      (if (or (nil? identity) (not= identity (checkout-identity path)))
+        replaced
+        (do
+          (fs/move path taken {:atomic-move true})
+          (if (= identity (checkout-identity taken))
+            (do (fs/delete-tree taken) nil)
+            (do
+              ;; Put it back unless the path is in use again (-n, atomically).
+              (command-result ["mv" "-nT" "--" (str taken) (str path)])
+              replaced)))))))
+
 (defn delete-run-workspace!
   "Returns nil on success or a hold reason when the run could not be removed."
   [{:keys [affected-repos]} run-path checkouts]
@@ -9277,17 +9306,19 @@
       ;; by plain rmdir, which refuses a directory holding a file that appeared
       ;; after the last outside-checkout check.
       (try
-        (doseq [{:keys [path external-common-dir]} checkouts
-                :when (not external-common-dir)]
-          (fs/delete-tree path))
-        (letfn [(rmdir [dir]
-                  (doseq [entry (fs/list-dir dir)
-                          :when (fs/directory? entry {:nofollow-links true})]
-                    (rmdir entry))
-                  (fs/delete dir))]
-          (when (fs/exists? run-path {:nofollow-links true})
-            (rmdir run-path)))
-        nil
+        (or (some (fn [{:keys [path external-common-dir identity]}]
+                    (when-not external-common-dir
+                      (delete-own-checkout! path identity)))
+                  checkouts)
+            (when (fs/exists? run-path {:nofollow-links true})
+              ;; rmdir(2) refuses anything but an empty directory; fs/delete
+              ;; would unlink a file that took a directory's place.
+              (let [removed (command-result ["find" (str run-path) "-depth" "-type" "d"
+                                             "-exec" "rmdir" "--" "{}" "+"]
+                                            {:timeout-seconds 600})]
+                (when-not (zero? (:exit removed))
+                  (or (outside-checkout-hold run-path [])
+                      (str "delete-failed " (one-line (:err removed))))))))
         (catch Exception e
           (or (outside-checkout-hold run-path [])
               (str "delete-failed " (one-line (.getMessage e))))))))
@@ -9797,7 +9828,7 @@
                 {:salvaged (str target) :bytes bytes
                  :checkouts (mapv (fn [c]
                                     (if-let [r (first (filter #(= (:path c) (get-in % [:original :path])) results))]
-                                      {:path (:path c) :repo (get-in r [:checkout :repo])
+                                      {:path (:path c) :identity (:identity c) :repo (get-in r [:checkout :repo])
                                        :external-common-dir (get-in r [:checkout :external-common-dir])}
                                       c))
                                   checkouts)}))))
@@ -9849,7 +9880,9 @@
       :else
       (let [run-real (fs/real-path run-path)
             inspected (mapv (fn [checkout]
-                              (assoc (inspect-checkout run-real checkout gh-cache) :path checkout))
+                              (let [identity (checkout-identity checkout)]
+                                (assoc (inspect-checkout run-real checkout gh-cache)
+                                       :path checkout :identity identity)))
                             (find-checkouts run-path))
             ;; S4: a done run held only by local changes or commits missing on
             ;; GitHub is archived and the archive verified before it is deleted.

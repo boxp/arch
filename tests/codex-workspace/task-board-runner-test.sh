@@ -4163,6 +4163,70 @@ EOF
     fail "prune-workspaces after a late file failed"
   [[ -f "${ws}/BOXP-319/${old}/deploy-evidence/late.txt" ]] || fail "the late file must survive later passes"
 
+  # BOXP-320: during worktree removal the clone is moved away and evidence takes
+  # its path. BOXP-321: an empty directory becomes a file just before rmdir.
+  # BOXP-322 is left alone and goes away as before.
+  for ticket in BOXP-320 BOXP-321 BOXP-322; do
+    write_prune_ticket "${vault}" "${ticket}" "done" 2020-01-01
+    co="$(add_prune_run "${state}" "${source}" "${ticket}" "${old}")"
+    git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
+    git -C "${ws}/${ticket}/${old}/scratch/clone" remote set-url origin git@github.com:boxp/example.git
+    mkdir -p "${ws}/${ticket}/${old}/tmp/empty"
+  done
+  cat >"${tmp}/racebin/git" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *" worktree remove "*"/BOXP-320/"* ]]; then
+  mv "${ws}/BOXP-320/${old}/scratch/clone" "${tmp}/moved-clone"
+  mkdir "${ws}/BOXP-320/${old}/scratch/clone"
+  printf 'late\n' >"${ws}/BOXP-320/${old}/scratch/clone/late.txt"
+fi
+exec "$(command -v git)" "\$@"
+EOF
+  cat >"${tmp}/racebin/rmdir" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"/BOXP-321/${old}/tmp/empty"* ]]; then
+  "$(command -v rmdir)" "${ws}/BOXP-321/${old}/tmp/empty"
+  printf 'late\n' >"${ws}/BOXP-321/${old}/tmp/empty"
+fi
+exec "$(command -v rmdir)" "\$@"
+EOF
+  chmod +x "${tmp}/racebin/git" "${tmp}/racebin/rmdir"
+  PATH="${tmp}/racebin:${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune-workspaces with replaced paths failed"
+  [[ "$(cat "${ws}/BOXP-320/${old}/scratch/clone/late.txt" 2>/dev/null)" == late ]] ||
+    fail "evidence that took the path of a moved clone must remain"
+  [[ -d "${tmp}/moved-clone/.git" ]] || fail "expected the moved clone to remain"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-320/${old} reason=checkout-replaced path=${ws}/BOXP-320/${old}/scratch/clone$"
+  [[ "$(cat "${ws}/BOXP-321/${old}/tmp/empty" 2>/dev/null)" == late ]] ||
+    fail "a file that took the place of an empty directory must remain"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-321/${old} reason=outside-checkout path=tmp/empty$"
+  [[ ! -e "${ws}/BOXP-322" ]] || fail "expected the undisturbed run to be deleted"
+
+  # The same swap between the first identity check and the rename: what was
+  # really moved is put back untouched.
+  clone="${tmp}/swap/clone"
+  git clone -q "${source}" "${clone}"
+  TEST_RUNNER="${RUNNER}" TEST_CLONE="${clone}" bb -e '
+    (System/setProperty "babashka.file" "/tmp/load-runner.bb")
+    (load-file (System/getenv "TEST_RUNNER"))
+    (let [clone (System/getenv "TEST_CLONE")
+          real checkout-identity
+          wanted (real clone)
+          calls (atom 0)]
+      (with-redefs [checkout-identity (fn [path]
+                                        (let [id (real path)]
+                                          (when (= 1 (swap! calls inc))
+                                            (fs/move clone (str clone "-away"))
+                                            (fs/create-dirs clone)
+                                            (spit (str clone "/late.txt") "late"))
+                                          id))]
+        (assert (= (str "checkout-replaced path=" clone) (delete-own-checkout! clone wanted))))
+      (assert (= "late" (slurp (str clone "/late.txt"))))
+      (assert (fs/exists? (str clone "-away/.git")))
+      (assert (nil? (delete-own-checkout! (str clone "-away") wanted)))
+      (assert (= #{"clone"} (set (map fs/file-name (fs/list-dir (fs/parent clone)))))))' ||
+    fail "delete-own-checkout! must only delete the inspected checkout"
+
   # gh failures (auth, rate limit, network) are not treated as proof either way.
   write_prune_ticket "${vault}" BOXP-313 "done" 2020-01-01
   co="$(add_prune_run "${state}" "${source}" BOXP-313 "${old}")"
