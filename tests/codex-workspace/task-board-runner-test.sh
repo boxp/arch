@@ -2589,6 +2589,33 @@ test_review_gate_passes_codex_model_profile_to_review() {
   assert_file_contains "${vault}/Boards/Task Board.md" '\[\[Tickets/BOXP-413\|BOXP-413: review codex config\]\].*status::ready'
 }
 
+# BOXP-919: without overrides the PR review gate runs gpt-6.2-sol while the
+# direct codex run keeps the default route gpt-6.1-terra.
+test_review_gate_uses_sol_model_by_default() {
+  local tmp vault state bin log
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  log="${tmp}/codex-args.log"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  make_fake_gh "${bin}"
+  write_board "${vault}" "- [ ] [[Tickets/BOXP-919|BOXP-919: review sol model]] #ticket status::in-progress"
+  write_ticket "${vault}" BOXP-919 in-progress codex boxp/example
+
+  PATH="${bin}:$PATH" \
+    CODEX_FAKE_ARG_LOG="${log}" \
+    CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/123\nTASK_BOARD_RESULT: review' \
+    run_tick "${vault}" "${state}" env -u CODEX_TASK_BOARD_MODEL -u CODEX_TASK_BOARD_PROFILE >/tmp/task-board-review-sol-model.out
+
+  assert_file_contains "${log}" 'codex-review-boxp__example-123\.md.*--model gpt-6\.2-sol'
+  assert_file_not_contains "${log}" 'codex-review-boxp__example-123\.md.*--model gpt-6\.1-terra'
+  grep -v 'codex-review-' "${log}" | grep -q -- '--model gpt-6\.1-terra' ||
+    fail "direct codex run must keep gpt-6.1-terra"
+  assert_file_contains "${vault}/Boards/Task Board.md" '\[\[Tickets/BOXP-919\|BOXP-919: review sol model\]\].*status::ready'
+}
+
 test_review_gate_missing_usage_still_passes() {
   local tmp vault state bin usage_file
   review_severity_setup

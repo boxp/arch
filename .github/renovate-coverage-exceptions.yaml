@@ -1,0 +1,154 @@
+# BOXP-852: Renovate で意図的に追わない固定依存の台帳。
+# scripts/renovate-coverage/check.bb (test.yaml の job renovate-coverage) が読む。
+# 仕様: Obsidian Projects/renovate-coverage-audit/coverage-gate-spec.md
+#
+# 新しく版・commit・digest・checksum を固定するときは、原則として renovate.json5 に
+# manager を足して Renovate に追わせる。ここに足すのは「追わない理由」があるものだけで、
+# 4 欄 (reason / alternative / review) を必ず書く。alternative には実際に稼働している
+# 監視だけを書く (未稼働の定期棚卸し renovate-coverage-audit を代替監視にしない)。
+# どの行にも当たらなくなった項目は検査が stale として失敗させるので、固定を消したら台帳からも消す。
+#
+# exceptions: path (glob) + match (行の正規表現) に当たる行を excepted にする。
+# exclude-paths: 置かれた版が依存の固定ではないディレクトリ (test fixture 等) を検査対象から外す。
+
+exceptions:
+  - path: ansible/{inventories,playbooks}/**
+    match: '(kubernetes|crio)_package_version:'
+    reason: >-
+      pkgs.k8s.io / OBS の deb revision (例 1.37.2-1.1)。Renovate の datasource で追えず、
+      kubernetes_version / crio_version と同じクラスタ upgrade の手順でしか上げない (BOXP-590 K8S-HOLD)。
+    alternative: >-
+      同じ行群の kubernetes_version / crio_version を custom.regex で抽出し、Dependency Dashboard
+      の承認制 (dependencyDashboardApproval) と BOXP-590 の blocker watch で新版を検知する。
+      upgrade 票で版と一緒に deb revision を更新する。
+    review: K8S-HOLD を解除するとき、または deb datasource で pkgs.k8s.io を引けると確認できたとき。
+
+  - path: ansible/roles/kubernetes_components/defaults/main.yml
+    match: '^(kubernetes_version|kubernetes_package_version|crio_version):'
+    reason: role の既定値 (playbooks / inventories が必ず上書きする)。実際に入る版ではない。
+    alternative: 実際の版は ansible/playbooks・ansible/inventories の kubernetes_version / crio_version を Renovate が抽出している。
+    review: role を playbooks 以外から既定値のまま使うようになったとき。
+
+  - path: ansible/roles/*/meta/main.yml
+    match: 'min_ansible_version:'
+    reason: Ansible Galaxy の role メタデータ (動作する ansible の下限)。依存の固定ではない。
+    alternative: ansible 本体は ansible/pyproject.toml・uv.lock を pep621 manager が追っている。
+    review: role を Galaxy に公開するとき。
+
+  - path: ansible/pyproject.toml
+    match: '^version = '
+    reason: この project 自身の版 (arch-ansible)。依存ではない。
+    alternative: 不要 (依存は同ファイルの dependencies を pep621 manager が追っている)。
+    review: project を配布するようになったとき。
+
+  - path: docker/hermes-agent/Dockerfile
+    match: '^ARG CURL_FIXED_VERSION='
+    reason: >-
+      base image の curl が既知の脆弱性修正版を下回っていないかを build で確かめる下限 (この版以上で通る)。
+      固定して入れる版ではない。
+    alternative: base image (docker.io/nousresearch/hermes-agent) は dockerfile manager が tag + digest で追い、更新 PR の build でこの下限を検査する。
+    review: 下限を課す理由 (curl の CVE) が base image 側で恒久的に解消したとき。
+
+  - path: .github/scripts/build-babashka-arm32.sh
+    match: '^(LLVM_SHA|MX_SHA)='
+    reason: >-
+      armv7 向け Babashka native build の再現性のため、boxp の fork (llvm-project) と graalvm/mx を
+      GRAAL_SHA / LABSJDK_TAG と組で固定している。片方だけ上げると build が壊れる。
+    alternative: Babashka 本体の版は babashka/babashka (github-releases) を Renovate が追う。組の更新はその build 票で行う。
+    review: armv7 build の手順を変えるとき、または上流が armv7 を正式に配布したとき。
+
+  - path: tests/codex-workspace/tla-notify-redelivery-model/run-tlc.sh
+    match: '^JAR_SHA256='
+    reason: tla-lock-model の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い。
+    alternative: 同じ jar の版 (tests/codex-workspace/tla-lock-model/run-tlc.sh の URL) を tlaplus/tlaplus として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
+    review: この script が自分で jar を取得するようになったとき。
+
+  # 以下 BOXP-852 (codex review P1): 検査対象を拡張子の許可リストから全追跡ファイルに広げて見えた、依存ではない値。
+  - path: '**/package.json'
+    match: '^  "version": '
+    reason: npm package 自身の版 (package.json 最上位の version)。依存の固定ではない。
+    alternative: 不要 (依存は同ファイルの dependencies / devDependencies を npm manager が追っている)。
+    review: package を npm に公開して版を上げる運用にするとき。
+
+  - path: apps/kohako-studio/candidates/candidates.json
+    match: '^\s*"commit": "[0-9a-f]{40}"'
+    reason: kohako-studio の試作候補一覧で、この repo 自身の試作 commit を ID ごとに固定する (候補は追加のみで差し替えない)。外部依存ではない。
+    alternative: 不要 (自 repo の commit で上流の更新が無い)。
+    review: 候補に外部 repo の commit を載せるようになったとき。
+
+
+  # 以下 BOXP-916: #15932 に main を取り込んだときに見えた、main 側で新しく入った固定。
+  - path: ansible/roles/crystal701_clock/defaults/main.yml
+    match: '^crystal701_clock_base_video_sha256:'
+    reason: repo に置かない本人の素材動画 (BOXP-878) の照合値。外部依存の版ではない。
+    alternative: 不要 (上流が無い。素材を差し替えるときに手で更新する)。
+    review: 素材動画を外部の配布物から取るようになったとき。
+
+  - path: ansible/roles/crystal701_clock/defaults/main.yml
+    match: '^\s+(archive_sha256|sha256): [0-9a-f]{64}$'
+    reason: >-
+      crystal701_clock_tools の各 tool の取得物 (archive) と展開後の実行ファイルの checksum。
+      Renovate は checksum を更新できず、検査の持ち主判定 (同じ接頭辞) にも当たらない。
+    alternative: >-
+      Babashka / resvg は同じ項目の url を custom.regex (github-releases) で Renovate が追い、その PR
+      (自動 merge しない、manual-review-required) で checksum も更新する。版の無い ffmpeg の URL は
+      上流が変わると checksum 不一致で role が失敗して止まる (fail-closed)。
+    review: tool の取得方法を変えるとき、または ffmpeg を版付きの URL にするとき。
+
+  - path: ansible/roles/crystal701_clock/defaults/main.yml
+    match: '^crystal701_clock_fonts_commit:'
+    reason: >-
+      時計表示の見た目の仕様として固定した google/fonts のフォント (Rajdhani / BIZ UDPGothic) の取得元 commit。
+      フォントは実行コードではなく、上流の更新を追う理由が無い。各フォントの sha256 と組で固定する。
+    alternative: 不要 (フォントの更新を取り込まない設計。取得物は sha256 で fail-closed に照合する)。
+    review: フォントや字形を差し替えるとき。
+
+  - path: docker/vrchat-unity/Dockerfile
+    match: '^ARG (UNITYHUB_VERSION|UNITYHUB_SHA256|UNITY_CLI_VERSION|UNITY_CLI_SHA256|FIREFOX_SHA256)='
+    reason: >-
+      Unity Hub は Xvfb で描画できた Electron 版の最終 3.22.6 に意図して固定 (4.x は黒画面、BOXP-865)。
+      unity-cli は公式 apt (suite unstable) の deb で、Renovate の datasource で追えない。
+      Firefox ESR の sha256 は Renovate では更新できない。
+    alternative: >-
+      Firefox ESR の版は custom.firefox-esr (Mozilla product-details) を Renovate が追い、その PR
+      (自動 merge しない) で FIREFOX_SHA256 も更新する。base image は dockerfile manager が digest で追う。
+      Unity Hub / unity-cli の新版検知は無い (Owner 選択で固定、BOXP-865)。
+    review: Unity Hub 4.x が Xvfb で描画できると確認できたとき、または unity-cli が安定版の配布元を持ったとき。
+
+  - path: docker/vrchat-unity/rootfs/etc/xdg/openbox/menu.xml
+    match: '(<\?xml version="1\.0"|xmlns="http://openbox\.org/3\.4/menu")'
+    reason: XML 宣言の版と openbox menu の名前空間 URI。依存の固定ではない。
+    alternative: 不要 (openbox 本体は base image 側の apt で入る)。
+    review: 不要。
+
+exclude-paths:
+  - path: ansible/roles/*/molecule/**
+    reason: molecule の試験シナリオが再現する版 (例 kube-apiserver v1.36.1、upgrade 前後の版)。本番に入る版の固定ではない。
+    alternative: 本番の版は ansible/playbooks・ansible/inventories を Renovate が抽出している。
+    review: molecule の版を本番と揃えて追う必要が出たとき。
+
+  - path: docker/codex-workspace/task-board/harness-eval-tasks/**
+    reason: harness 評価用の課題 fixture (example.invalid の架空 image)。依存ではない。
+    alternative: 不要。
+    review: fixture に実在の image を使うようになったとき。
+
+  - path: tests/renovate-coverage/**
+    reason: 監視漏れ検査そのもののテストで、検出させるための架空の版・commit・URL を書いている。
+    alternative: 不要 (検査の動作はこのテストと CI の実抽出で確かめる)。
+    review: テストを別の場所へ移すとき。
+
+  - path: ansible/tests/**
+    reason: ansible の upgrade 入力検査・GPU worker image 検査の unittest で、検査させるための版 (1.37.1、1.36.1 等) を書いている。本番に入る版ではない。
+    alternative: 本番の版は ansible/playbooks・ansible/inventories を Renovate が抽出している。
+    review: テストの版を本番と揃えて追う必要が出たとき。
+
+  - path: '**/*.test.ts'
+    reason: TypeScript の単体テスト (例 kohako-studio の候補一覧テスト) の fixture 値。依存の固定ではない。
+    alternative: 不要。
+    review: テストが実在の外部依存の版を固定して取得するようになったとき。
+
+# lookup-exceptions: 週次 lookup 検査 (scripts/renovate-coverage/lookup.sh、仕様 9 章) で、Renovate が
+# 抽出はしているが lookup に失敗する (warnings が付く) 依存のうち、既知で理由のあるもの。
+# dep (depName の正規表現) + path (packageFile の glob) に当たる lookup 失敗は known として一覧に出すが通す。
+# 4 欄 (reason / alternative / review) 必須。当たらなくなった項目は stale として失敗する。
+lookup-exceptions: []
