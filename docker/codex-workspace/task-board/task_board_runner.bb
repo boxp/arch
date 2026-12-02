@@ -9354,21 +9354,38 @@
     (when (locked-by-box? box admin)
       (fs/delete (fs/path admin "locked")))))
 
-(defn drop-worktree-registration!
-  "Removes the registration of a deleted checkout, and no other (`git worktree
-  prune` also drops those of worktrees that are only away for a moment). It is
-  renamed into the box first, and put back unless it is the one `box` locked."
+(defn taken-registration
+  "Where the registration `admin` is renamed to before it is deleted: next to
+  `worktrees`, so in the filesystem it is in, where git does not look for it."
+  [box i admin suffix]
+  (fs/path (fs/parent (fs/parent admin)) (str "task-board-prune-" (fs/file-name box) "-" i suffix)))
+
+(defn settle-registration!
+  "Deletes a registration that was taken away when it still is the one `box`
+  locked and inspected (a `git worktree repair` can make it that of another
+  checkout, lock and all); anything else goes back to its place. Only what has
+  been verified gets the name that is deleted whatever is left of it."
   [box i {:keys [path admin gitdir]}]
-  (try
-    (when (locked-by-box? box admin)
-      (let [taken (fs/path box (str "a" i))]
-        (fs/move admin taken {:atomic-move true})
-        (if (and (locked-by-box? box taken) (= gitdir (slurp (str (fs/path taken "gitdir")))))
-          (fs/delete-tree taken)
+  (let [taken (taken-registration box i admin "")
+        verified (taken-registration box i admin "-verified")
+        exists? #(fs/exists? % {:nofollow-links true})]
+    (when (exists? taken)
+      (if (and gitdir (locked-by-box? box taken) (= gitdir (slurp (str (fs/path taken "gitdir")))))
+        (fs/move taken verified {:atomic-move true})
+        (if (exists? admin)
+          (throw (ex-info (str "registration-taken path=" taken) {}))
           (do (fs/move taken admin {:atomic-move true})
               (log! (str "prune: registration-kept " path " reason=replaced"))))))
-    (catch Exception e
-      (log! (str "prune: registration-kept " path " " (one-line (.getMessage e)))))))
+    (when (exists? verified)
+      (fs/delete-tree verified))))
+
+(defn drop-worktree-registration!
+  "Removes the registration of a deleted checkout, and no other (`git worktree
+  prune` also drops those of worktrees that are only away for a moment)."
+  [box i {:keys [admin] :as checkout}]
+  (when (locked-by-box? box admin)
+    (fs/move admin (taken-registration box i admin "") {:atomic-move true})
+    (settle-registration! box i checkout)))
 
 (defn restore-quarantined-run!
   "Puts what is left in `box` back at the run path: the checkouts into the run
@@ -9387,8 +9404,8 @@
         (fs/create-dirs (fs/parent to))
         (fs/move from to {:atomic-move true}))
       ;; Cut off while the registration of a deleted checkout was dropped.
-      (doseq [taken (fs/list-dir box) :when (and (str/starts-with? (fs/file-name taken) "a") (locked-by-box? box taken))]
-        (fs/delete-tree taken))
+      (doseq [[i {:keys [admin] :as checkout}] (map-indexed vector checkouts) :when admin]
+        (settle-registration! box i checkout))
       (if (or (not (exists? run))
               (and run-path
                    (do (when-not (exists? (fs/parent run-path)) (fs/create-dir (fs/parent run-path))) true)
@@ -9466,6 +9483,9 @@
           (cond
             (nil? external-common-dir) nil
             (nil? admin) (str "checkout-replaced path=" (one-line (str path)))
+            ;; Once the checkout is deleted, its registration is renamed into there.
+            (not= (first (path-identity admin)) (first (path-identity external-common-dir)))
+            (str "worktree-registration-on-other-filesystem checkout=" (one-line (str path)))
             (not (lock-worktree! admin box)) (str "worktree-locked checkout=" (one-line (str path)))))
         checkouts))
 
@@ -9494,8 +9514,9 @@
                           (fs/delete box))]
        (write-edn-file! (fs/path box "layout.edn")
                         {:run-path (str run-path)
-                         :checkouts (mapv (fn [{:keys [path admin]}]
-                                            {:rel (str (fs/relativize run-path path)) :admin (some-> admin str)})
+                         :checkouts (mapv (fn [{:keys [path admin gitdir]}]
+                                            {:path (str path) :rel (str (fs/relativize run-path path))
+                                             :admin (some-> admin str) :gitdir gitdir})
                                           checkouts)})
        (let [reason (try
                       (or (when (or (nil? identity) (not= identity (run-identity run-path))) replaced)
@@ -9510,9 +9531,14 @@
            (let [kept (restore-quarantined-run! box)]
              (str reason (when kept (str " " kept))))
            (do
-             (doseq [[i {:keys [admin] :as checkout}] (map-indexed vector checkouts) :when admin]
-               (drop-worktree-registration! box i checkout))
-             (drop-box!)
+             ;; A registration that could be neither dropped nor put back keeps
+             ;; the box, for the next pass to settle.
+             (try
+               (doseq [[i {:keys [admin] :as checkout}] (map-indexed vector checkouts) :when admin]
+                 (drop-worktree-registration! box i checkout))
+               (drop-box!)
+               (catch Exception e
+                 (log! (str "prune: error registration-kept box=" box " " (one-line (.getMessage e))))))
              ;; Something was written to the path meanwhile; it stays.
              (when (fs/exists? run-path {:nofollow-links true})
                (or (when (fs/directory? run-path {:nofollow-links true}) (outside-checkout-hold run-path []))
