@@ -1,32 +1,49 @@
 ---
 # Pure decision (spec §6.2). Inputs:
 #   crystal701_clock_timer (D), crystal701_clock_in_stop_marker (S),
-#   crystal701_clock_in_material (M), crystal701_clock_in_record (R: '', enabled, stopped),
+#   crystal701_clock_in_material (M), crystal701_clock_in_record (R: '', enabled, stopped, pending),
 #   crystal701_clock_in_unit_present (U: timer unit file existed before this apply),
-#   crystal701_clock_in_running_before (E: timer was enabled AND active before this apply).
+#   crystal701_clock_in_running_before (E: timer was enabled AND active before this apply),
+#   crystal701_clock_in_restore_state (P: '', enabled, stopped — saved outside the host before a re-image).
+# C (awaiting restore) = clean host (no R, no U) or R == pending. The stop marker and the record live
+# on the host and vanish with a re-image, so while C holds only P can say the timer may run.
 - name: Validate desired crystal701 timer state
   ansible.builtin.assert:
     that:
       - crystal701_clock_timer in ['enabled', 'stopped']
-      - crystal701_clock_in_record in ['', 'enabled', 'stopped']
-    fail_msg: "crystal701_clock_timer must be enabled or stopped (got {{ crystal701_clock_timer }})"
+      - crystal701_clock_in_record in ['', 'enabled', 'stopped', 'pending']
+      - (crystal701_clock_in_restore_state | default('')) in ['', 'enabled', 'stopped']
+    fail_msg: >-
+      crystal701_clock_timer must be enabled or stopped (got {{ crystal701_clock_timer }}),
+      restore state must be enabled or stopped (got {{ crystal701_clock_in_restore_state | default('') }})
     quiet: true
 
 - name: Decide crystal701 timer state
   vars:
+    _p: "{{ crystal701_clock_in_restore_state | default('') }}"
     _s: "{{ crystal701_clock_in_stop_marker | bool }}"
     _m: "{{ crystal701_clock_in_material | bool }}"
     _outside: >-
       {{ not (crystal701_clock_in_running_before | bool)
          and (crystal701_clock_in_record == 'enabled'
               or (crystal701_clock_in_record == '' and (crystal701_clock_in_unit_present | bool))) }}
+    _c: >-
+      {{ crystal701_clock_in_record == 'pending'
+         or (crystal701_clock_in_record == '' and not (crystal701_clock_in_unit_present | bool)) }}
+    _restore_stop: "{{ _c and _p == 'stopped' }}"
+    _timer: >-
+      {{ 'enabled' if (crystal701_clock_timer == 'enabled' and not _s and not _outside
+                       and not (_c and _p != 'enabled') and _m)
+         else 'stopped' }}
   ansible.builtin.set_fact:
     crystal701_clock_decision:
       reason: >-
         {{ 'desired-stopped' if crystal701_clock_timer == 'stopped'
-           else ('stop-marker' if (_s or _outside)
-           else ('material-missing' if not _m else 'enabled')) }}
-      timer: >-
-        {{ 'enabled' if (crystal701_clock_timer == 'enabled' and not _s and not _outside and _m)
-           else 'stopped' }}
-      create_marker: "{{ _outside and not _s }}"
+           else ('stop-marker' if (_s or _outside or _restore_stop)
+           else ('restore-state-unknown' if (_c and _p != 'enabled')
+           else ('material-missing' if not _m else 'enabled'))) }}
+      timer: "{{ _timer }}"
+      create_marker: "{{ (_outside or _restore_stop) and not _s }}"
+      record: >-
+        {{ 'enabled' if _timer == 'enabled'
+           else ('pending' if (_c and not _restore_stop) else 'stopped') }}

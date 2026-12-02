@@ -2,6 +2,20 @@
 # BOXP-906: restore the Crystal701 updater on golyat-4 idempotently.
 # Never starts/stops crystal701-clock.service (no USB port5 toggle, no device write)
 # and never touches ~/crystal701-backup (retained originals).
+# ---------- OS packages used by the update run (sudo -n eject/mount/umount/blkid) ----------
+- name: Install crystal701 OS packages
+  ansible.builtin.apt:
+    name: "{{ crystal701_clock_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 86400
+
+- name: Check crystal701 runtime commands
+  ansible.builtin.command: "sh -c 'command -v {{ item }}'"
+  loop: "{{ crystal701_clock_runtime_commands }}"
+  changed_when: false
+  check_mode: false
+
 - name: Create crystal701 home
   ansible.builtin.file:
     path: "{{ crystal701_clock_home }}"
@@ -194,6 +208,12 @@
   register: crystal701_clock_record
   failed_when: false
 
+- name: Read crystal701 timer state saved outside the host (re-image restore, spec §6.2 P)
+  ansible.builtin.set_fact:
+    crystal701_clock_restore_state: >-
+      {{ (lookup('ansible.builtin.file', crystal701_clock_restore_state_src) | trim)
+         if crystal701_clock_restore_state_src | length > 0 else '' }}
+
 - name: Decide crystal701 timer state
   ansible.builtin.include_tasks: decide.yml
   vars:
@@ -203,6 +223,7 @@
          and crystal701_clock_wait_stat.stat.exists }}
     crystal701_clock_in_record: "{{ (crystal701_clock_record.content | default('') | b64decode | trim) }}"
     crystal701_clock_in_unit_present: "{{ crystal701_clock_unit_before.stat.exists }}"
+    crystal701_clock_in_restore_state: "{{ crystal701_clock_restore_state }}"
     crystal701_clock_in_running_before: >-
       {{ crystal701_clock_timer_before.results[0].stdout | default('') | trim == 'enabled'
          and crystal701_clock_timer_before.results[1].stdout | default('') | trim == 'active' }}
@@ -210,7 +231,11 @@
 - name: Create crystal701 stop marker (timer was stopped outside Ansible)
   ansible.builtin.copy:
     dest: "{{ crystal701_clock_home }}/STOPPED"
-    content: "stopped outside Ansible was detected; remove this file only by the owner's decision (BOXP-906)\n"
+    content: >-
+      {{ 'stopped before the re-image (restore state from outside the host)'
+         if crystal701_clock_restore_state == 'stopped' else 'stopped outside Ansible was detected' }};
+      remove this file only by the owner's decision (BOXP-906)
+
     owner: "{{ crystal701_clock_user }}"
     group: "{{ crystal701_clock_group }}"
     mode: "0644"
@@ -233,7 +258,7 @@
 - name: Record crystal701 timer state applied by Ansible
   ansible.builtin.copy:
     dest: "{{ crystal701_clock_home }}/state/ansible-timer"
-    content: "{{ crystal701_clock_decision.timer }}\n"
+    content: "{{ crystal701_clock_decision.record }}\n"
     owner: "{{ crystal701_clock_user }}"
     group: "{{ crystal701_clock_group }}"
     mode: "0644"

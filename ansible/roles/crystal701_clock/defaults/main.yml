@@ -16,6 +16,16 @@ crystal701_clock_timer: stopped
 crystal701_clock_base_video_src: ""
 crystal701_clock_base_video_sha256: f8247d389c492d093bfae643bd59d5efb99b9bf02ea25bd05bebfd8c9f6608a9
 
+# Controller-side file holding the timer state saved before a re-image ("enabled" or
+# "stopped", spec §6.2 P). Only read while the host awaits restore (clean OS or record
+# "pending"). Empty = unknown: a clean host then keeps the timer stopped.
+crystal701_clock_restore_state_src: ""
+
+# OS packages the update run needs via `sudo -n` (eject is absent on a clean Ubuntu).
+# Passwordless sudo for the user comes from worker-image.yml (user_management).
+crystal701_clock_packages: [eject, util-linux, mount, sudo, coreutils]
+crystal701_clock_runtime_commands: [eject, mount, umount, blkid, sudo, sha256sum, dd, sync]
+
 # Generate the "waiting" video from the base video (local only, no device access).
 crystal701_clock_prepare_wait: true
 
