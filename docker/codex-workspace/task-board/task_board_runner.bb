@@ -6886,16 +6886,32 @@
   stop the sweep there (the interruption points of the Lean model)."
   [_stage] nil)
 
+(defn rev-instant
+  "The time a board revision was made (`new-rev`: base-36 epoch ms, a dash and
+  4 hex digits), or nil for any other string."
+  [rev]
+  (when-let [[_ ms] (and (string? rev) (re-matches #"([0-9a-z]{1,12})-[0-9a-f]{4}" rev))]
+    (try (java.time.Instant/ofEpochMilli (Long/parseLong ms 36)) (catch Exception _ nil))))
+
 (defn wait-rolled-back?
   "BOXP-903 R6' (spec 14, flag on): every side of the pending record `r` is
   either still at the record's line (:original) or back on its line from
   before the reservation (`:from`), and at least one is back there: a sync
-  that briefly restored the old line, not an Owner move (a new revision)."
+  that briefly restored the old line, not an Owner move (a new revision).
+  A record made before `:from` was kept (the reservations re-made on
+  2026-12-02) has no `:from`: there a side counts as back when its revision
+  was made before the record's own revision, since an Owner or helper move
+  always writes a newer one."
   [r card-side fm-side card fm]
-  (let [back? (fn [side status assignee rev] (= (get-in r [:from side]) [status assignee rev]))
+  (let [older? (fn [rev] (let [t (rev-instant rev) t0 (rev-instant (:board-rev r))]
+                           (boolean (and t t0 (.isBefore t t0)))))
+        back? (fn [side status assignee rev]
+                (if (:from r)
+                  (= (get-in r [:from side]) [status assignee rev])
+                  (older? rev)))
         sides [(or card-side (when (and card (back? :card (:status card) (attr-value (:line card) "assignee") (card-rev card))) :back))
                (or fm-side (when (and fm (back? :fm (:status fm) (:assignee fm) (:board_rev fm))) :back))]]
-    (boolean (and (blocked-owner-only?) (:from r) (= :pending (:state r))
+    (boolean (and (blocked-owner-only?) (= :pending (:state r))
                   (not (:reserve r)) (not (:blocking r)) (not (:cancel r)) (not (:revert r))
                   (every? #{:original :back} sides) (some #{:back} sides)))))
 
@@ -11777,7 +11793,45 @@
             (update-frontmatter! "BOXP-1" {:status "ready" :board_rev "owner-rev"})
             (mins 1) (sweep-waits!)
             (check "BOXP-903 R6' 例: a move to a new revision supersedes at once"
-                   (= :superseded (:state (rec-of "BOXP-1")))))
+                   (= :superseded (:state (rec-of "BOXP-1"))))
+            ;; Review P1: a record made before `:from` was kept (BOXP-883/745/628/888,
+            ;; re-made 2026-12-02 02:35) is protected too. A side back on a line whose
+            ;; revision was made before the record's own counts as back.
+            (let [legacy! (fn [] (write-rechecks! (update (read-rechecks) "BOXP-1" dissoc :from)))
+                  older (fn [r] (str (Long/toString (- (.toEpochMilli (rev-instant (:board-rev r))) 3600000) 36) "-ab12"))]
+              (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+              (let [r (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})]
+                (legacy!)
+                (move-card! "BOXP-1" "blocked" "boxp" (older r))
+                (mins 1) (sweep-waits!) (mins 7) (sweep-waits!)
+                (check "BOXP-903 R6' legacy 例: no :from, board back on an older revision stays pending within the settle time"
+                       (and (nil? (:from (rec-of "BOXP-1"))) (= :pending (:state (rec-of "BOXP-1")))
+                            (some? (:rollback-seen-at (rec-of "BOXP-1"))) (empty? @events)))
+                (restore! r) (mins 9) (sweep-waits!)
+                (check "BOXP-903 R6' legacy 例: back on the Waiting line drops the watch, still armed"
+                       (and (= :pending (:state (rec-of "BOXP-1"))) (nil? (:rollback-seen-at (rec-of "BOXP-1")))
+                            (wait-armed? (rec-of "BOXP-1") (card-of "BOXP-1") (ticket-frontmatter "BOXP-1"))))
+                (move-card! "BOXP-1" "blocked" "boxp" (older r))
+                (mins 10) (sweep-waits!) (mins 21) (sweep-waits!)
+                (check "BOXP-903 R6' legacy 例: 11 minutes on the older revision supersedes the record"
+                       (= :superseded (:state (rec-of "BOXP-1"))))))
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+            (write-rechecks! (update (read-rechecks) "BOXP-1" dissoc :from))
+            (move-card! "BOXP-1" "ready" "claude-opus" (str (Long/toString (+ (System/currentTimeMillis) 1000) 36) "-cd34"))
+            (mins 1) (sweep-waits!)
+            (check "BOXP-903 R6' legacy 例: no :from, a move to a newer revision supersedes at once"
+                   (= :superseded (:state (rec-of "BOXP-1"))))
+            (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+            (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+            (write-rechecks! (update (read-rechecks) "BOXP-1" dissoc :from))
+            (move-card! "BOXP-1" "ready" "claude-opus" "owner-rev")
+            (mins 1) (sweep-waits!)
+            (check "BOXP-903 R6' legacy 例: no :from, a revision that is not a board revision is not a rollback"
+                   (= :superseded (:state (rec-of "BOXP-1"))))
+            (check "BOXP-903 R6' rev-instant reads new-rev and rejects others"
+                   (and (= (java.time.Instant/parse "2026-12-02T02:35:33.066Z") (rev-instant "mx5ik6ru-bd0d"))
+                        (nil? (rev-instant "r0")) (nil? (rev-instant "owner-rev")) (nil? (rev-instant nil)))))
           ;; Flag off: unchanged, the first sweep supersedes a rollback.
           (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
           (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})

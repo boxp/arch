@@ -74,6 +74,7 @@ run の開始（Ready のエージェント担当だけ）、run の Blocked で
   割り込みは「書き込みの間」に入ったのと同じになり、それは `xa`/`xb` の後の移動として手順に含まれる。単体テスト「R6: a helper move during the sweep is kept」も見る。
 - run の開始の配線（`process-card!` が `:implement` で `consume-recheck!` を呼ぶこと）。再生は `consume-recheck!` を直接呼ぶ。
 - 実行候補の選定（`candidate-cards`）。モデルは中断を 1 手で表すので「書きかけの遷移（`reserve`・`cancel`・`blocking` の write-ahead）が残る票を候補にしない」は単体テスト「P1 reserve from Ready interrupted」「wait-cancel written ahead over a fired Ready card」で見る。
+- `:from` を持たない旧記録の R6'（BOXP-903 review P1。`:from` 導入前に作った BOXP-883/745/628/888 の再登録分）。実装は「側の rev（`new-rev` の 36 進ミリ秒）が記録の `:board-rev` より古い」を登録前の行とみなす（Owner・helper の移動は必ず新しい rev を書く）。モデルの記録は常に `from` を持つので、この互換判定は入出力関数 `rev-instant` と単体テスト「R6' legacy 例」で見る。
 - run の結果から Waiting へ入る経路（R1 の C3〜C6・R10、flag `CODEX_TASK_BOARD_WAITING_LANE`、BOXP-883 S3）。モデルには `enter` 操作を足さなかった: 実装は `wait-reserve` と同じ「`reserve` を write-ahead した記録 → カード → 票 → Notes」（`arm-wait!` を共有）で、モデルの登録 1 手と同じ記録を作る。違いは移動前のレーンが In Progress であることと run の lock があることだけで、lock がある間 sweep は書きかけを終えない（既存の lock 検査）。分類（C2〜C7・R10）は入出力関数として単体テスト「S3 C…」、配線は黒箱テスト `test_waiting_lane_from_run_result`、中断は単体テスト「S3 R1 interrupted」で見る。
 
 ## TLA+ を使うか
