@@ -131,6 +131,17 @@ expect "verify: keeps an unlisted route" not_called "routes/r3"
 expect "verify: keeps another Worker's route" not_called "routes/r4"
 expect "verify: no version rollback on first deploy" not_called POST
 
+# verify / fallback: a refused route DELETE is reported as a failure, not as "removed".
+setup delete-refused GET 'https://example.test/' '<html>old</html>' \
+  GET "$api/zones" "$zone" \
+  GET "$api/zones/z1/workers/routes" '{"success":true,"result":[{"id":"r1","pattern":"example.test/*","script":"site"}]}' \
+  DELETE "$api/zones/z1/workers/routes/*" '{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}'
+"$subject" verify site https://example.test/ "$FAKE/dist" "" 'example.test/*' 2>"$FAKE/err" || true
+expect "verify: refused DELETE is reported as FAILED" grep -q 'FAILED to remove route example.test/\*' "$FAKE/err"
+expect "verify: refused DELETE is not reported as removed" fails grep -q '^removed route' "$FAKE/err"
+expect "verify: refused DELETE tells to fall back by hand" grep -q 'Fallback\|fallback command by hand' "$FAKE/err"
+expect "fallback: refused DELETE fails" fails "$subject" fallback site 'example.test/*'
+
 # fallback: removes the listed routes of this Worker so the hostname goes back to Pages.
 setup fallback GET "$api/zones" "$zone" \
   GET "$api/zones/z1/workers/routes" '{"success":true,"result":[{"id":"r1","pattern":"example.test/*","script":"site"}]}' \

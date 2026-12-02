@@ -65,7 +65,12 @@ remove_routes() {
       failed=1
       continue
     fi
-    api DELETE "zones/${zone}/workers/routes/${id}" >/dev/null
+    if ! api DELETE "zones/${zone}/workers/routes/${id}" >/dev/null; then
+      echo "FAILED to remove route ${pattern} -> ${script}; the hostname may still be served by the Worker" >&2
+      summary "## Route removal FAILED" "\`${pattern}\` may still point at \`${script}\`"
+      failed=1
+      continue
+    fi
     echo "removed route ${pattern} -> ${script}; the hostname is served by its previous origin again" >&2
     summary "## Route removed" "\`${pattern}\` no longer points at \`${script}\`"
   done
@@ -121,7 +126,10 @@ case "$cmd" in
       echo "rolled ${script} back to version ${previous}" >&2
       summary "## Rolled back" "verification failed; \`${script}\` serves version \`${previous}\` again"
     elif (($#)); then
-      remove_routes "$script" "$@" || true
+      if ! remove_routes "$script" "$@"; then
+        echo "falling back to the previous origin FAILED; run the fallback command by hand" >&2
+        summary "## Fallback FAILED" "verification failed and the route removal did not complete"
+      fi
     else
       echo "no previous version and no route to remove" >&2
     fi
