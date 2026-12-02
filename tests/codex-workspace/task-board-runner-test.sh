@@ -4224,7 +4224,7 @@ EOF
             "checkout-replaced")
       (late (fs/path (run-of "BOXP-322") "scratch/clone/late.txt"))
       (usable "BOXP-322")
-      ;; A copy of `.git` makes a replaced worktree look right to git.
+      ;; A copy of .git makes a replaced worktree look right to git.
       (held "BOXP-323" (fn [run]
                          (fs/move (fs/path run wt) (aside 323))
                          (write! (fs/path run wt "late.txt"))
