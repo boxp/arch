@@ -110,7 +110,15 @@
       (spit dest (json/generate-string (assoc snap :runtime_routes (:runtime_routes prev)) {:pretty true}))
       (fs/delete tmp))))
 
+;; ── 公開の順番 (BOXP-948 CD-02、本人選択①)
+;; 公開と基準更新は一度に 1 票。順番は refresh.bb が vault の票から決める (担当を持つ票のうち番号が最も小さい票)。
+;; 後の票は先行票が done になり受入後の確認が済むまで stage も deploy も promote もできないので、先行票の公開の途中に
+;; 割り込まず、先行票より前の正本から作った staging で公開済みの版を上書きしない (stage は先行票の完了後に今の正本から作る)。
+(defn require-turn! [ticket]
+  (sh {} "bb" (str here "/refresh.bb") "require-turn" "--ticket" ticket))
+
 (defn cmd-stage [ticket]
+  (require-turn! ticket)
   (let [dir (stage-dir ticket) projects (str (fs/path dir "Projects"))]
     (when (fs/exists? dir) (fs/delete-tree dir))
     (fs/create-dirs projects)
@@ -210,11 +218,15 @@
 ;; 実 URL の確認、promote までを 1 プロセスで行う。promote 単独 (途中で止まった promote の再開) も同じロックを取る。
 ;; ロックはプロセスの終了で OS が外すので、古いロックの引継ぎや削除の手順が無い (引継ぎの競合が起きない)。
 ;; 取れなければ待たずに止まる。照合はロックの中で行うので、照合から promote までの間に別の票の配備は入らない。
-;; ロックは同じホストの ~/.cache で取る (配備は codex-workspace の 1 ホストで行う)。
-(defn publish-lock-path [] (str (fs/path (cache-root) "publish.lock")))
+;; ロックは作業領域 (INFRA_DIAGRAM_REFRESH_CACHE) によらず、vault ごとに同じホストの一時領域で取る (配備は codex-workspace の 1 ホストで行う)。
+;; 票の順番 (require-turn!) が票をまたぐ公開を止め、ロックは同じ票の deploy と promote の重なりを止める。
+(defn publish-lock-path []
+  (env "INFRA_DIAGRAM_REFRESH_PUBLISH_LOCK"
+       (str (fs/path (System/getProperty "java.io.tmpdir")
+                     (str "infra-diagram-refresh-publish-" (subs (sha256-bytes (.getBytes (str (fs/absolutize (vault))) "UTF-8")) 0 16) ".lock")))))
 
 (defn with-publish-lock [f]
-  (fs/create-dirs (cache-root))
+  (fs/create-dirs (fs/parent (publish-lock-path)))
   (let [ch (java.nio.channels.FileChannel/open
             (fs/path (publish-lock-path))
             (into-array java.nio.file.OpenOption [java.nio.file.StandardOpenOption/CREATE java.nio.file.StandardOpenOption/WRITE]))
@@ -417,12 +429,12 @@
 (defn cmd-deploy
   "配備から promote までを 1 つのロックの中で行う。"
   [ticket]
-  (with-publish-lock #(do (deploy! ticket) (promote! ticket))))
+  (with-publish-lock #(do (require-turn! ticket) (deploy! ticket) (promote! ticket))))
 
 (defn cmd-promote
   "途中で止まった promote の再開。deploy と同じロックを取る。"
   [ticket]
-  (with-publish-lock #(promote! ticket)))
+  (with-publish-lock #(do (require-turn! ticket) (promote! ticket))))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (let [[cmd a b] *command-line-args*]

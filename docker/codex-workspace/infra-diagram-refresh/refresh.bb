@@ -153,6 +153,9 @@
         ok (and (= "success" (:conclusion run)) (#{"no-change" "changed"} (:status res)))
         ;; 後から完了した古い run の結果で、新しい run の差分を巻き戻さない
         newest? (let [cur (get-in s [:ci :input-run-id])] (or (nil? cur) (> id cur)))
+        ;; 比較結果は成功した比較のうち最も新しい run のもの。新しい run が失敗して比較できなかった後に完了した古い run の
+        ;; 成功は、記録中の比較より新しければ比較結果にする (解消済みの差分を古い比較のまま再起票しない)。失敗の報告は残す。
+        newer-result? (let [cur (get-in s [:ci :result-run-id])] (or (nil? cur) (> id cur)))
         base {:run-id id :run-url (:url run) :run-at (:createdAt run) :head (:headSha run)
               :conclusion (:conclusion run) :api-error nil}
         input (assoc base :input-run-id id :new? true)
@@ -165,9 +168,9 @@
         newest? (assoc-in [:ci :run-id] id))
       ok
       (cond-> (update-in s [:ci :last-success-at] max-iso (:createdAt run))
-        true (assoc-in [:ci :compared] {:result res :run-id id :run-at (:createdAt run) :newest? newest?})
-        newest? (update :ci merge input {:result res :result-run-id id :result-run-at (:createdAt run)
-                                         :failure (get-in s [:ci :batch-failure])}))
+        true (assoc-in [:ci :compared] {:result res :run-id id :run-at (:createdAt run) :newest? newer-result?})
+        newer-result? (update :ci merge {:result res :result-run-id id :result-run-at (:createdAt run)})
+        newest? (update :ci merge input {:failure (get-in s [:ci :batch-failure])}))
       ;; 比較できなかった run は前の差分が解消した証拠にならないので、:result は残す
       :else
       (let [failure {:kind "ci" :detail (str "run " id " conclusion=" (:conclusion run) " status=" (:status res) " " (:reason res))
@@ -505,6 +508,11 @@
 
 (defn resolved? [t] (= [] (residual t)))
 
+(defn turn-holder
+  "公開と基準更新の順番 (BOXP-948 CD-02、本人選択①)。担当を持つ票のうち番号が最も小さい票。
+  担当を持つのは done でない票と受入後の確認待ちの票なので、先行票が done になり確認が済むまで次の票の番にならない。"
+  [ts] (:id (first (filter holds-claims? ts))))
+
 (defn migrate-legacy
   "BOXP-948 より前の state は処理中の票を :active に 1 枚だけ持ち、その票へ差分を集約していた。
   その票は今の差分をすべて Notes に持つので、今の差分の項目すべてをその票の担当にする。担当を書いてから :active を消す。"
@@ -655,6 +663,7 @@
     {:last_tick_at (:last-tick-at s)
      :last_result (:last-result s)
      :open (mapv (fn [t] {:ticket (:id t) :claims (count (:claims t)) :accepted (some? (:accepted t))}) holding)
+     :turn (turn-holder ts)
      :unclaimed (count (remove (set (mapcat :claims holding)) (signal-items (signals s))))
      :accepted (vec (keep (fn [t] (when (:accepted t) {:ticket (:id t) :at (get-in t [:accepted :at]) :residual (residual t)})) holding))
      :suppressed (:suppressed s)
@@ -680,6 +689,7 @@
             (str "- 最後に成功した live の比較: " (v (get-in s [:live :last-success-at])))
             (str "- 担当を持つチケット(担当の件数): "
                  (if (seq (:open m)) (str/join ", " (map #(str (:ticket %) "(" (:claims %) ")") (:open m))) "なし"))
+            (str "- 公開と基準更新の順番: " (or (:turn m) "なし"))
             (str "- 未割当の項目: " (:unclaimed m) " 件")
             (str "- 受入後の残り: "
                  (if (seq (:accepted m))
@@ -737,12 +747,12 @@
     (and (fs/exists? (live-candidate-path)) (= ticket (:ticket (read-json (live-candidate-path))))) (read-json (live-candidate-path))))
 
 (defn apply-claims
-  "基準に票の担当分だけを足し引きする。足すのは監査した候補にある事実、引くのは候補に無い事実だけ。同じ入力なら何度適用しても同じ。"
+  "基準に票の担当分だけを反映する。担当の事実 (+ と - の両方) は、監査した候補にあれば基準に入れ、無ければ基準から除く。
+  担当でない事実は変えない。結果は候補と担当だけで決まるので、候補を作り直して何度適用しても最後の候補の内容になる。"
   [base claims candidate]
   (let [cand (set candidate)
-        add (keep #(when (str/starts-with? % "+") (subs % 1)) claims)
-        del (keep #(when (str/starts-with? % "-") (subs % 1)) claims)]
-    (vec (sort (set/difference (into (set base) (filter cand add)) (set (remove cand del)))))))
+        facts (set (keep #(when (#{\+ \-} (first %)) (subs % 1)) claims))]
+    (vec (sort (into (set/difference (set base) facts) (filter cand facts))))))
 
 (defn drop-candidates! [ticket]
   ;; 旧形式の候補は、この票のもの、または開いている票のものでなければ消す (他の開いている票の候補は残す)
@@ -762,49 +772,62 @@
   (when (closed-status? (ticket-status ticket))
     (throw (ex-info (str "ticket is done or missing: " ticket " (its claims may belong to a newer ticket)") {}))))
 
+(defn require-turn!
+  "公開 (stage、deploy、promote) と基準更新 (live-candidate、iac-baseline、accept) は、順番の票だけが行う (BOXP-948 CD-02)。
+  後の票は先行票が done になり受入後の確認が済むまで待つ。担当を持たない票 (定期更新以外の票) は、担当を持つ票が無いときだけ行える。
+  一度に 1 票なので、別の票の公開や基準更新が途中に入らず、古い staging や古い候補で後の票の結果を上書きしない。"
+  [ticket]
+  (require-open-ticket! ticket)
+  (let [h (turn-holder (tickets))]
+    (when (and h (not= h ticket))
+      (throw (ex-info (str "waiting for " h ": publishing and baseline updates are one ticket at a time; "
+                           ticket " can stage, deploy, promote, live-candidate, iac-baseline and accept after " h " is done and verified")
+                      {:waiting-for h})))))
+
 (defn accept!
   "配備を確認した agent だけが呼ぶ。票の担当分だけ live の基準を進め、受入を記録する。IaC の基準は iac-baseline で作った PR の merge で進む。
-  state の比較結果、異常、live の連続失敗数は変えない (受入後の比較で確かめる)。"
+  state の比較結果、異常、live の連続失敗数は変えない (受入後の比較で確かめる)。
+  順番の票だけが行う (require-turn!)。その間は別の票が基準を変えないので、done になるまでは候補を作り直して何度でも受け入れ直せる
+  (最初の候補が誤っていても、正しい候補で基準と受入の記録を書き直す)。受け入れ直すと前の確認の記録は無効になる。"
   [ticket]
   (with-lock
     (fn []
       ;; System/exit だと lock を残すので例外で抜ける
-      (require-open-ticket! ticket)
+      (require-turn! ticket)
       (let [t (find-ticket ticket)
-            claims (:claims t)]
+            claims (:claims t)
+            prev (:accepted t)]
         (when (empty? claims)
           (throw (ex-info (str "no claims for " ticket ": not an infra-diagram-refresh ticket") {})))
-        (if (accepted-record ticket)
-          ;; 受入を記録した後に止まった再試行は、片付けだけ行う。基準は触らない。
-          (do (drop-candidates! ticket)
-              (write-status!)
-              (println "already accepted" ticket))
-          (let [live-claims (filter live-item? claims)
-                cand (own-candidate ticket)]
-            ;; 監査していない live の値で基準を進めない。候補は監査した snapshot から agent が作る。
-            (when (and (seq live-claims) (nil? cand))
-              (throw (ex-info (str "live has a diff but no candidate for " ticket ": run live-candidate with the audited snapshot") {})))
-            ;; 基準 → 受入の記録の順。基準には適用した票 (:applied) を同じファイルで原子的に書く。
-            ;; 記録の前に止まった再試行は基準を書き直さない (その間に後の回の票が受け入れた基準を古い候補で巻き戻さない)。
-            (let [b (when (fs/exists? (live-baseline-path)) (read-json (live-baseline-path)))]
-              (when (and (seq live-claims) (not (some #{ticket} (:applied b))))
-                (let [tmp (str (live-baseline-path) ".tmp")]
-                  (write-json! tmp {:schema 1 :facts (apply-claims (or (:facts b) []) live-claims (:facts cand))
-                                    :applied (conj (vec (:applied b)) ticket)})
-                  (fs/move tmp (live-baseline-path) {:replace-existing true :atomic-move true}))))
-            (stop-point! "baseline")
-            (spit-once! (accepted-path ticket)
-                        (pr-str {:ticket ticket :keys (:keys t) :claims claims :at (str (now))
-                                 :ci-run-id (get-in (read-state) [:ci :input-run-id])}))
-            (stop-point! "record")
-            (drop-candidates! ticket)
-            (write-status!)
-            (println "accepted" ticket)))))))
+        (let [live-claims (filter live-item? claims)
+              cand (own-candidate ticket)]
+          ;; 監査していない live の値で基準を進めない。候補は監査した snapshot から agent が作る。
+          (when (and (seq live-claims) (nil? cand))
+            (throw (ex-info (str "live has a diff but no candidate for " ticket
+                                 (when prev (str " (already accepted at " (:at prev) "; to accept again, make a new candidate)"))
+                                 ": run live-candidate with the audited snapshot") {})))
+          ;; 確認の記録 → 基準 → 受入の記録 → 候補の順。どこで止まっても同じ accept の再実行で同じ結果になる
+          ;; (基準は候補と担当だけで決まる。確認の記録は受入の記録より先に消すので、古い確認が新しい基準の確認に見えない)。
+          (doseq [src [:ci :live]] (fs/delete-if-exists (verified-path ticket src)))
+          (when (seq live-claims)
+            (let [b (when (fs/exists? (live-baseline-path)) (read-json (live-baseline-path)))
+                  tmp (str (live-baseline-path) ".tmp")]
+              (write-json! tmp {:schema 1 :facts (apply-claims (or (:facts b) []) live-claims (:facts cand))})
+              (fs/move tmp (live-baseline-path) {:replace-existing true :atomic-move true})))
+          (stop-point! "baseline")
+          (spit-atomic! (accepted-path ticket)
+                        (pr-str (cond-> {:ticket ticket :keys (:keys t) :claims claims :at (str (now))
+                                         :ci-run-id (get-in (read-state) [:ci :input-run-id])}
+                                  prev (assoc :previous (vec (take-last 20 (conj (vec (:previous prev)) (:at prev))))))))
+          (stop-point! "record")
+          (drop-candidates! ticket)
+          (write-status!)
+          (println "accepted" ticket))))))
 
 (defn iac-baseline!
   "票の担当分だけを IaC の基準へ反映したファイルを作る。facts は監査した staging の collect 結果。"
   [{:keys [ticket facts baseline out]}]
-  (require-open-ticket! ticket)
+  (require-turn! ticket)
   (let [claims (:claims (find-ticket ticket))]
     (when (empty? claims) (throw (ex-info (str "no claims for " ticket) {})))
     (let [b (read-json baseline)
@@ -822,10 +845,19 @@
 (defn set-live-candidate!
   "図の生成に使った snapshot を、監査した票の候補にする。監査中に変わった分は次の比較で差分になる。"
   [ticket snapshot]
-  (require-open-ticket! ticket)
-  (let [r (rules)]
+  (require-turn! ticket)
+  (let [r (rules)
+        facts (normalize-live (json/parse-string (slurp snapshot) true))
+        baseline (when (fs/exists? (live-baseline-path)) (:facts (read-json (live-baseline-path))))]
+    ;; 定期比較と同じ収集異常の検査。欠けた収集結果を担当の削除として基準へ入れない。
+    (if baseline
+      (let [res (compare-facts r (:min-live-facts r) facts baseline)]
+        (when (= "anomaly" (:status res))
+          (throw (ex-info (str "live collect anomaly in " snapshot ": " (:reason res) "; collect again before making the candidate") {}))))
+      (when (< (count facts) (:min-live-facts r))
+        (throw (ex-info (str "live facts too few in " snapshot ": " (count facts)) {}))))
     (write-json! (candidate-path ticket)
-                 {:schema 1 :ticket ticket :facts (vec (remove #(excluded? r %) (normalize-live (json/parse-string (slurp snapshot) true))))})))
+                 {:schema 1 :ticket ticket :facts (vec (remove #(excluded? r %) facts))})))
 
 (defn status! []
   (println (json/generate-string (status-map (read-state)) {:pretty true})))
@@ -858,4 +890,7 @@
                          (do (println "usage: live-candidate --ticket BOXP-N SNAPSHOT.json") (System/exit 2)))
       "seed-live" (seed-live! a)
       "mark-published" (try (mark-published! a) (catch clojure.lang.ExceptionInfo e (fail e)))
+      "require-turn" (if (and (= a "--ticket") b)
+                       (try (require-turn! b) (println "turn" b) (catch clojure.lang.ExceptionInfo e (fail e)))
+                       (do (println "usage: require-turn --ticket BOXP-N") (System/exit 2)))
       (do (println "usage: refresh.bb tick|status|accept --ticket BOXP-N|iac-baseline --ticket BOXP-N --facts F --baseline B --out O|live-candidate --ticket BOXP-N SNAPSHOT.json") (System/exit 2)))))
