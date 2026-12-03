@@ -4706,11 +4706,16 @@
                               ;; Seventh re-review: the saved gate judgment wins over re-parsing.
                               unjudged (when (and (= :codex-review (:gate gate)) (review-history-same-pr? pr-url (:url gate)))
                                          (some-> (:review-judgment-failure gate) str not-empty))
-                              art (try (review-history-artifact rp artifact) (catch Exception _ nil))]
+                              ;; Eighth re-review: an unlistable run directory is a gap, never nil.
+                              art (try (review-history-artifact rp artifact)
+                                       (catch Exception e
+                                         (log! (str "review history: run " run-id " directory unreadable: " (.getMessage e)))
+                                         ::unlistable))]
                         :when (or art (review-history-reviewed-pr? gate pr-url))]
                     ;; One unreadable run is a gap of its own; it never empties the rest.
                     (merge {:run-id run-id :head (review-history-head gate pr-url) :unjudged unjudged}
-                           (when art
+                           (when (= ::unlistable art) {:text :unlistable})
+                           (when (and art (not= ::unlistable art))
                              (try (let [text (slurp (str art))]
                                     {:text text :classified (classify-codex-review text)})
                                   (catch Exception e
@@ -4747,6 +4752,8 @@
                   {:run-id run-id :head head :reason "summary に審査の記録があるが成果物が無い"})
                 (for [{:keys [run-id head text]} scanned :when (= :unreadable text)]
                   {:run-id run-id :head head :reason "成果物を読めない"})
+                (for [{:keys [run-id head text]} scanned :when (= :unlistable text)]
+                  {:run-id run-id :head head :reason "run ディレクトリを読めない"})
                 (for [r runs :when (= "判定不能" (:verdict r))]
                   {:run-id (:run-id r) :head (:head r)
                    :reason (if (:unjudged r)
@@ -5030,6 +5037,10 @@
                             (conj (str "未確認 " (count unverified) " 件 (unverified, not verified by the review; " unverified-path ")"))
                             (:error ctx)
                             (conj (str "review context unavailable (" (:error ctx) ")"))
+                            ;; Eighth re-review: earlier findings left unverified count too.
+                            (pos? (+ (get-in history-breakdown [:prior :unverifiable] 0) (get-in history-breakdown [:prior :unconfirmed] 0)))
+                            (conj (str "過去指摘の未確認 " (+ (get-in history-breakdown [:prior :unverifiable] 0) (get-in history-breakdown [:prior :unconfirmed] 0))
+                                       " 件 (CODEX_REVIEW_PRIOR unverifiable/unconfirmed; " review-path ")"))
                             (pos? (:gaps history-breakdown))
                             (conj (str "過去レビュー証跡の欠落 " (:gaps history-breakdown) " 件 (" history-path ")"))
                             history-write-failed?

@@ -723,5 +723,45 @@
           (is (= ["H1"] (map :id (:items (first (:runs h)))))))))))
 
 
+(deftest unreadable-run-directory-is-a-gap
+  ;; spec rule 8 (eighth re-review): a run directory whose listing fails is a gap
+  ;; even without summary or Notes records; the other runs are still collected.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (standard-history! runs)
+      (fs/create-dirs (fs/path runs r-missing))
+      (let [orig fs/list-dir]
+        (with-redefs [fs/list-dir (fn [& args]
+                                    (if (= r-missing (str (fs/file-name (first args))))
+                                      (throw (java.io.IOException. "permission denied"))
+                                      (apply orig args)))]
+          (let [h (review-history (str run) pr "BOXP-1")]
+            (is (= [r1 r2 r3] (mapv :run-id (:runs h))) "readable runs are kept")
+            (is (= [r-missing] (mapv :run-id (:gaps h))))
+            (is (= "run ディレクトリを読めない" (:reason (first (:gaps h)))))))))))
+
+(deftest prior-unverifiable-is-a-pass-note
+  ;; spec rule 8 (eighth re-review): an earlier finding answered unverifiable is shown
+  ;; in the pass-notes even without a CODEX_REVIEW_UNVERIFIED line.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (standard-history! runs)
+      (let [line (fn [h s] (str "CODEX_REVIEW_PRIOR: " h " | " s " | 根拠\n"))
+            review (fn [out]
+                     (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n") pr-head-oid (fn [_] head-now)
+                                   p/process (fake-review (atom nil) out)]
+                       (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})))]
+        (testing "H3 unverifiable, no UNVERIFIED line: noted"
+          (let [r (review (str "CODEX_REVIEW_RESULT: clean\n" (line "H1" "resolved") (line "H2" "resolved")
+                               (line "H3" "unverifiable") (line "H4" "resolved")))]
+            (is (:ok? r))
+            (is (some #(str/includes? % "過去指摘の未確認 1 件") (:pass-notes r)))
+            (is (str/includes? (:message r) "過去指摘の未確認 1 件"))))
+        (testing "all resolved: no such note"
+          (let [r (review (str "CODEX_REVIEW_RESULT: clean\n" (line "H1" "resolved") (line "H2" "resolved")
+                               (line "H3" "resolved") (line "H4" "resolved")))]
+            (is (:ok? r))
+            (is (not-any? #(str/includes? % "過去指摘の未確認") (:pass-notes r)))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
