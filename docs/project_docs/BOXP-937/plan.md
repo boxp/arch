@@ -58,8 +58,11 @@ PR-A は `apply.yaml` に一回限りの job `tailscale-oneshot-add` を足す�
   `decision=apply` のときだけ保存した plan を apply し、新しい client ID（秘密ではない）を job summary に出す。
 - 検査（仕様 R1〜R5）: 変更は `tailscale_federated_identity.github_actions_arch_ci_plan_pr` の create 1件と
   output `arch_ci_plan_pr_wif_client_id` の create 1件だけ。scope は全て `:read`、tag は `tag:subnet-router` だけ、
-  issuer は GitHub、subject は `repo:boxp/arch:` で始まる。それ以外は何も適用せず失敗。変更なしは noop。
-- テスト: `.github/scripts/test-tailscale-oneshot-plan-check.sh`（仕様の例 P1〜P13。実装前 13件失敗 → 実装後全件成功）。
+  issuer は GitHub、subject はちょうど `repo:boxp/arch:pull_request`、`custom_claim_rules` は repository=boxp/arch・
+  event_name=pull_request・base_ref=main 必須（workflow_ref/job_workflow_ref は設計 5.1 の値のときだけ可）。
+  moved/import（actions が no-op でも `previous_address`・`importing` あり）も変更に数える。output は `after_sensitive: false`・
+  `sensitive` でなく、参照は新 identity の `.id` だけ（apply 後に値を表示するため）。それ以外は何も適用せず失敗。変更なしは noop。
+- テスト: `.github/scripts/test-tailscale-oneshot-plan-check.sh`（仕様の例 P1〜P23。P1〜P13 は実装前 13件失敗 → 成功、gate 指摘で足した P14〜P23 は修正前 9件失敗 → 全件成功）。
   `wc-path-filter.yaml` で PR ごとに実行し、job 内でも apply 前に実行する。
 - Lean / TLA+: 使わない（状態を持たない入力→出力の関数で、例の直接テストで規則を全て確かめられる）。
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for tailscale-oneshot-plan-check.sh (BOXP-937, stage 3 PR-A).
-# The expected values come from the spec examples P1-P13
+# The expected values come from the spec examples P1-P23
 # (Obsidian: Projects/arch-required-ci-migration/spec.md section 7), not from the script.
 # Usage: .github/scripts/test-tailscale-oneshot-plan-check.sh
 set -euo pipefail
@@ -28,7 +28,8 @@ identity() {
         issuer: "https://token.actions.githubusercontent.com",
         subject: $subject,
         scopes: $scopes,
-        tags: $tags
+        tags: $tags,
+        custom_claim_rules: {repository: "boxp/arch", event_name: "pull_request", base_ref: "main"}
       }
     }
   }'
@@ -43,13 +44,24 @@ existing_noop="$(identity github_actions_arch_ci_plan '["no-op"]' "$read_scopes"
 key_replace='{"address":"tailscale_tailnet_key.subnet_router","mode":"managed","type":"tailscale_tailnet_key","name":"subnet_router","change":{"actions":["delete","create"],"before":{},"after":{}}}'
 ssm_update='{"address":"aws_ssm_parameter.subnet_router_auth_key","mode":"managed","type":"aws_ssm_parameter","name":"subnet_router_auth_key","change":{"actions":["update"],"before":{},"after":{}}}'
 
-out_create="{\"${out_name}\":{\"actions\":[\"create\"],\"before\":null,\"after_unknown\":true}}"
+out_create="{\"${out_name}\":{\"actions\":[\"create\"],\"before\":null,\"after_unknown\":true,\"after_sensitive\":false}}"
 out_other_create='{"other_client_id":{"actions":["create"],"before":null,"after_unknown":true}}'
 out_existing_noop='{"arch_ci_plan_wif_client_id":{"actions":["no-op"],"before":"x","after":"x"}}'
 
 # plan RESOURCE_CHANGES_JSON_ARRAY OUTPUT_CHANGES_JSON_OBJECT
+# The configuration declares the expected output as a non-sensitive reference to the new identity id.
 plan() {
-  jq -n --argjson rc "$1" --argjson oc "$2" '{resource_changes: $rc, output_changes: $oc}'
+  jq -n --argjson rc "$1" --argjson oc "$2" --arg out "$out_name" --arg addr "$addr" '{
+    resource_changes: $rc,
+    output_changes: $oc,
+    configuration: {root_module: {outputs: {($out): {expression: {references: [($addr + ".id"), $addr]}}}}}
+  }'
+}
+
+p1="$(plan "[${new_identity},${existing_noop}]" "$(jq -n --argjson a "$out_create" --argjson b "$out_existing_noop" '$a + $b')")"
+# with_new_identity JQ_FILTER: P1 with the filter applied to the new identity change
+with_new_identity() {
+  jq --arg addr "$addr" "(.resource_changes[] | select(.address == \$addr)) |= ($1)" <<<"$p1"
 }
 
 # expect NAME EXPECTED(apply|noop|reject) PLAN_JSON_TEXT
@@ -76,7 +88,7 @@ expect() {
   fi
 }
 
-expect P1 apply "$(plan "[${new_identity},${existing_noop}]" "$(jq -n --argjson a "$out_create" --argjson b "$out_existing_noop" '$a + $b')")"
+expect P1 apply "$p1"
 expect P2 noop "$(plan "[${existing_noop}]" "$out_existing_noop")"
 expect P3 reject "$(plan "[${new_identity},${key_replace}]" "$out_create")"
 expect P4 reject "$(plan "[$(identity github_actions_arch_ci_plan_pr '["create"]' '["policy_file:read","auth_keys"]' "$subnet" "$pr_subject")]" "$out_create")"
@@ -89,6 +101,16 @@ expect P10 reject "$(plan "[${new_identity}]" "$out_create" | jq '. + {errored: 
 expect P11 reject '{"resource_changes": ['
 expect P12 reject "$(plan "[$(identity github_actions_arch_ci_plan_pr '["create"]' "$read_scopes" "$subnet" 'repo:other/arch:pull_request')]" "$out_create")"
 expect P13 reject "$(plan "[${new_identity},${ssm_update}]" "$out_create")"
+expect P14 reject "$(jq --arg o "$out_name" '.output_changes[$o].after_sensitive = true' <<<"$p1")"
+expect P15 reject "$(jq --arg o "$out_name" '.configuration.root_module.outputs[$o].expression.references = ["tailscale_tailnet_key.subnet_router.key", "tailscale_tailnet_key.subnet_router"]' <<<"$p1")"
+expect P16 reject "$(jq '(.resource_changes[] | select(.change.actions == ["no-op"])) |= (. + {previous_address: "tailscale_federated_identity.old_name"})' <<<"$p1")"
+expect P17 reject "$(jq '(.resource_changes[] | select(.change.actions == ["no-op"])).change.importing = {id: "k123"}' <<<"$p1")"
+expect P18 reject "$(with_new_identity '.change.after.subject = "repo:boxp/arch:*"')"
+expect P19 reject "$(with_new_identity 'del(.change.after.custom_claim_rules.base_ref)')"
+expect P20 reject "$(with_new_identity '.change.after.custom_claim_rules.event_name = "pull_request_target"')"
+expect P21 apply "$(with_new_identity '.change.after.custom_claim_rules += {workflow_ref: "boxp/arch/.github/workflows/test.yaml@refs/pull/*/merge", job_workflow_ref: "boxp/arch/.github/workflows/wc-plan.yaml@refs/pull/*/merge"}')"
+expect P22 reject "$(with_new_identity '.change.after.custom_claim_rules.workflow_ref = "boxp/arch/.github/workflows/test.yaml@refs/heads/feature"')"
+expect P23 reject "$(jq --arg o "$out_name" '.configuration.root_module.outputs[$o].sensitive = true' <<<"$p1")"
 
 if [ "$failures" -ne 0 ]; then
   echo "${failures} test(s) failed"
