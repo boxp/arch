@@ -1,6 +1,6 @@
 # BOXP-978: plan ファイルを公開 Artifacts に置かず非公開 S3 で受け渡す
 
-正本の仕様: Obsidian `Projects/arch-required-ci-migration/spec.md` §10（R16〜R27、例 Q1〜Q19）。
+正本の仕様: Obsidian `Projects/arch-required-ci-migration/spec.md` §10（R16〜R27、例 Q1〜Q19）と §2・§3（特権 plan の base 制限、例 E10〜E14）。
 旧方針（全 target の plan 一律停止、PR #16064）は本人が撤回しクローズ済み。再開・再作成はしない。
 
 ## 目的
@@ -26,8 +26,8 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
    1. `gh workflow disable test.yaml` と `gh workflow disable schedule-detect-drifts.yaml`（新しい plan run を起こさない。apply は `apply.yaml` で止まらない）。
    2. 両 workflow について `gh api --paginate repos/boxp/arch/actions/workflows/<file>/runs` で全ページを取得し、`status` が `completed` 以外（`requested`・`queued`・`pending`・`waiting`・`in_progress` を含む）の run をすべて `gh run cancel`、同じ取得をやり直して 0 件を確認（待って完了させると旧設定で公開されるので待たない）。cancel した run は Re-run しない（旧設定で走る）。
    3. PR-B をマージ → 続けて PR-A（本 PR）をマージ → `apply.yaml` の apply 成功を確認。無効化中なので、PR-B 後に他 target の plan が fail-closed で失敗し続ける期間も生じない。
-   4. 再有効化の前に、base が `main` 以外の open PR が 0 件であることを確認する（下記「未解決: 旧ブランチを base にした PR」）。両 workflow を `gh workflow enable`。無効化中に event があった PR は一覧にし、新しい push で plan し直す。
-   - 開始条件: 下記「未解決: 旧ブランチを base にした PR」（R27）の扱いを本人が決めるまで、手順 1 以降を始めない（CD-06/CD-09 の承認はこの経路の残余を含まない、CD-07）。旧 run の再実行（R28）は本人方針 CD-09 により後続対応とし、切替の前提にしない（旧 run は Re-run しない）。
+   4. 再有効化の前に、base が `main` 以外の open PR が 0 件であることを確認する（下記「旧ブランチを base にした PR」、R27 (b)）。両 workflow を `gh workflow enable`。無効化中に event があった PR は一覧にし、新しい push で plan し直す。
+   - 開始条件: 手順 1 の前に base が `main` 以外の open PR が 0 件であることを確認する（R27、本人決定 CD-10）。旧 run の再実行（R28）は本人方針 CD-09 により後続対応とし、切替の前提にしない（旧 run は Re-run しない）。
    - 中止条件: 手順 2 で 0 件にできない／手順 3 の apply が失敗 → 無効のまま止めて本人に報告（公開に戻して迂回しない）。
    - 無効化は本人了承（CD-06）のうえ切替の数分〜十数分だけで、撤回済みの一律停止ではない。
 3. PR-A（本 PR）: `terraform/aws/tfaction` に
@@ -59,12 +59,13 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
 - tfcmt の PR コメントの plan 出力（sensitive はマスクされる）は本対応の対象外。
 - S3 の plan は 30 日で失効するが、Artifacts のメタは約 90 日残り、tfaction の apply は鮮度を見ない。30 日を超えて放置した PR をマージすると apply は S3 取得で安全側に停止する（公開には戻らない）。回復は再 plan。
 
-## 未解決: 旧ブランチを base にした PR（レビュー S1、仕様 R27、本人判断待ち）
+## 旧ブランチを base にした PR（レビュー S1、仕様 R27、2026-12-03 本人決定 CD-10）
 
-- `pull_request` の plan は PR のマージコミット（head と base の合成）の workflow と `tfaction-root.yaml` で走り、特権 plan の判定（`.github/scripts/ci-trust-decision.sh`）は base ブランチを制限しない。
-- このため、切替前に切られた同一リポジトリのブランチ（`plan_file_s3` なし）を base にした Terraform PR を push 権限者が作ると、そのマージコミットは旧設定のままで、Longhorn などの json/binary が公開 Artifacts に上がりうる。main 側に base 制限を足しても、旧 base の PR はその base の workflow で走るので閉じない。
-- 閉じる手段は plan ロールの OIDC 信頼条件（base_ref）変更、または旧ブランチの削除・更新で、いずれも CD-03/CD-06 の範囲外で未承認。2026-12-03 時点で base が main 以外の open PR は 0 件。
-- 本人の決定（残余の受容、OIDC 信頼条件の変更、旧ブランチの扱いのいずれか）があるまで切替（段階 2）を始めない（CD-07）。CD-09 は R28 についての方針で、R27 の受容や信頼設定変更の承認ではない。2026-12-03 時点で同一リポジトリのブランチは 165 本あり、いずれも切替前に切られたもの。
+- `pull_request` の plan は PR のマージコミット（head と base の合成）の workflow と `tfaction-root.yaml` で走る。切替前に切られた同一リポジトリのブランチ（`plan_file_s3` なし）を base にした Terraform PR を push 権限者が作ると、旧設定で Longhorn などの json/binary が公開 Artifacts に上がりうる。
+- 本人決定（CD-10）による扱い:
+  - (a) 新しい設定では特権 plan を main 向けに限る。#16069 で `.github/scripts/ci-trust-decision.sh` に入力 `BASE_MAIN`（`github.event.pull_request.base.ref == 'main'`）を追加し、base が main 以外の Terraform PR は特権 plan を走らせず status-check を失敗させる（仕様 §2・§3 例 E10〜E14）。切替後に main から切られたブランチを base にした PR はこの判定を持つので閉じる。
+  - (b) 運用: 切替前の旧ブランチを base にした Terraform PR は作らない。切替の前（段階 2 開始条件）と後（手順 4）に base が `main` 以外の open PR が 0 件であることを確認する。2026-12-03 時点で 0 件。
+  - (c) 残余（後続対策、BOXP-937 へ返す）: 切替前に切られた既存の旧ブランチは旧 workflow を持つので (a) は効かない。旧ブランチ削除・plan ロールの OIDC 信頼条件変更・旧 run の再実行は今回しない（CD-10）。
 
 ## 後続対応: 旧 run の再実行（レビュー S1、仕様 R28、本人方針 CD-09 により今回の切替の前提にしない）
 
