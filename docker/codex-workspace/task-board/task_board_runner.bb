@@ -9265,350 +9265,30 @@
                 (log! (str "prune: delete-branch " common-dir " " branch)))
               (keep! (str "branch-delete-failed " (one-line (:err deleted)))))))))))
 
-(defn path-identity [path]
-  (try (mapv #(fs/get-attribute path % {:nofollow-links true}) ["unix:dev" "unix:ino"])
-       (catch Exception _ nil)))
-
-(defn checkout-identity
-  "Inode identity of a checkout and of its `.git`, or nil when either cannot be
-  read. Both are needed: an inode number alone can be reused by a new directory."
-  [checkout]
-  (let [ids (mapv path-identity [checkout (fs/path checkout ".git")])]
-    (when (every? some? ids) ids)))
-
-(defn run-identity
-  "Inode identity of a run directory and of the ticket directory holding it."
-  [run-path]
-  (let [ids (mapv path-identity [(fs/parent run-path) run-path])]
-    (when (every? some? ids) ids)))
-
-(defn prune-quarantine-dir [] (fs/path (root) "prune-quarantine"))
-
-(defn with-prune-quarantine-lock
-  "Runs `f` while no other prune uses the quarantine, else returns `busy`. Never
-  waits: the caller may hold a ticket guard a heartbeat needs."
-  [busy f]
-  (let [path (fs/path (root) "locks" "prune-quarantine.lock")]
-    (fs/create-dirs (fs/parent path))
-    (with-open [file (java.io.RandomAccessFile. (str path) "rw") channel (.getChannel file)]
-      ;; tryLock throws when another thread of this JVM holds the lock.
-      (if (try (.tryLock channel) (catch Exception _ nil))
-        (f)
-        busy))))
-
-(defn rename-run!
-  "Renames without ever replacing or copying anything (another filesystem is an
-  error), with `ticket-dir` (the parent of `from` or of `to`) as the working
-  directory, so what a path on the way is replaced with in between is not
-  followed. Refuses a ticket directory that is not really at its own path. True
-  when `from` is no longer there."
-  [ticket-dir from to]
-  (let [real (str (fs/path (fs/real-path (workspaces-dir)) (fs/file-name ticket-dir)))
-        relative #(if (= (str ticket-dir) (str (fs/parent %))) (str "./" (fs/file-name %)) (str (fs/absolutize %)))]
-    (command-result ["sh" "-c" "cd -P -- \"$1\" && [ \"$(pwd -P)\" = \"$2\" ] && mv -nT --no-copy -- \"$3\" \"$4\""
-                     "sh" (str ticket-dir) real (relative from) (relative to)])
-    (not (fs/exists? from {:nofollow-links true}))))
-
-(defn worktree-registration
-  "The registration directory a worktree's `.git` file names, with the text of
-  that file as read; nil unless it belongs to `common-dir` and names this very
-  checkout back. git may write either link relative to the directory it is in."
-  [checkout common-dir]
-  (try
-    (let [resolve-in (fn [dir path] (.resolve ^java.nio.file.Path (fs/path dir) ^String path))
-          git-file (slurp (str (fs/path checkout ".git")))
-          [_ target] (re-matches #"gitdir: (.+)\n?" git-file)
-          admin (fs/real-path (resolve-in checkout target))
-          back (resolve-in admin (str/trim-newline (slurp (str (fs/path admin "gitdir")))))]
-      (when (and (= (fs/parent admin) (fs/path (fs/real-path common-dir) "worktrees"))
-                 (= ".git" (fs/file-name back))
-                 (= (fs/real-path (fs/parent back)) (fs/real-path checkout)))
-        {:admin admin :git-file git-file}))
-    (catch Exception _ nil)))
-
-(defn names-registration?
-  "Whether the `.git` of a checkout that was moved still is what was verified."
-  [checkout git-file]
-  (try (= git-file (slurp (str (fs/path checkout ".git"))))
-       (catch Exception _ false)))
-
-;; git's own worktree lock keeps `git worktree prune` away from the registration
-;; of a checkout that is in the quarantine. The lock is all this code ever
-;; writes: what becomes of a registration is for git to decide, as only git can
-;; look and act without anything happening in between.
-(defn quarantine-lock-reason [box] (str "task-board prune " (fs/file-name box) "\n"))
-
-(defn unfinished-lock [box admin] (fs/path admin (str "task-board-prune-" (fs/file-name box))))
-
-(defn lock-worktree!
-  "False when the registration is locked already. The lock appears with its
-  reason in it or not at all: one without could not be told from others' later."
-  [admin box]
-  (let [unfinished (unfinished-lock box admin)]
-    (try
-      (spit (str unfinished) (quarantine-lock-reason box))
-      (fs/create-link (fs/path admin "locked") unfinished)
-      true
-      (catch java.nio.file.FileAlreadyExistsException _ false)
-      (finally (fs/delete-if-exists unfinished)))))
-
-(defn locked-by-box? [box admin]
-  (let [locked (fs/path admin "locked")]
-    (and (fs/regular-file? locked {:nofollow-links true})
-         (= (quarantine-lock-reason box) (slurp (str locked))))))
-
-(defn unlock-worktrees!
-  "Takes away the locks `box` put on registrations, and no others."
-  [box checkouts]
-  (doseq [{:keys [admin]} checkouts :when admin]
-    (fs/delete-if-exists (unfinished-lock box admin))
-    (when (locked-by-box? box admin)
-      (fs/delete (fs/path admin "locked")))))
-
-;; BOXP-923/945: one line splits a run in the quarantine. Before the box is
-;; marked committed nothing has been deleted or made, so a kept run goes back by
-;; renames alone and its directories are the very ones it had (inode, mode,
-;; owner, group, ACL). Once marked, nothing is ever put back: what could not go
-;; stays in the box as an error, and the next pass deletes the rest.
-(defn committed-marker [box] (fs/path box "committed"))
-
-(defn mark-committed! [box] (fs/create-file (committed-marker box)))
-
-(defn restore-quarantined-run!
-  "Puts an uncommitted run in `box` back at the run path: the checkouts into the
-  run first, all inside the box, then the run by one rename that never replaces
-  anything. Never makes a directory: a ticket directory that is gone keeps the
-  run in the box. Returns nil when everything is back, otherwise where it is
-  kept; a later pass tries again."
-  [box]
-  (try
-    (let [{:keys [run-path checkouts]} (read-edn-file (fs/path box "layout.edn") nil)
-          run (fs/path box "run")
-          exists? #(fs/exists? % {:nofollow-links true})
-          in-run (fn [base rel] (if (= "" rel) (fs/path base) (fs/path base rel)))]
-      (doseq [[i {:keys [rel]}] (reverse (map-indexed vector checkouts))
-              :let [from (fs/path box (str "c" i)) to (in-run run rel)]
-              :when (exists? from)]
-        (when-not (fs/directory? (fs/parent to) {:nofollow-links true})
-          (throw (ex-info (str "no-parent path=" rel) {})))
-        (fs/move from to {:atomic-move true}))
-      (if (or (not (exists? run))
-              (and run-path
-                   (fs/directory? (fs/parent run-path) {:nofollow-links true})
-                   (rename-run! (fs/parent run-path) run run-path)))
-        (do (unlock-worktrees! box checkouts)
-            (fs/delete-if-exists (fs/path box "layout.edn"))
-            (fs/delete box)
-            nil)
-        (str "quarantine-kept path=" box)))
-    (catch Exception e (str "quarantine-kept path=" box " " (one-line (.getMessage e))))))
-
-(defn finish-quarantined-run!
-  "Deletes what is left of a committed run in `box`: its empty directories
-  first, then its checkouts. Returns nil once all is gone, else an error; the
-  box stays with what is left and nothing goes back."
-  [box checkouts]
-  (let [run (fs/path box "run")
-        incomplete (str "delete-incomplete path=" box)]
-    (or
-     (when (fs/exists? run {:nofollow-links true})
-       ;; rmdir(2) refuses anything but an empty directory: a file written
-       ;; after the checks stops it, before any checkout goes.
-       (let [removed (command-result ["find" (str run) "-depth" "-type" "d"
-                                      "-exec" "rmdir" "--" "{}" "+"]
-                                     {:timeout-seconds 600})]
-         (when (fs/exists? run {:nofollow-links true})
-           (str incomplete " "
-                (or (outside-checkout-hold run [])
-                    (str "rmdir-failed " (one-line (:err removed))))))))
-     (let [deleted (volatile! []) current (volatile! nil)]
-       (try
-         (doseq [[i {:keys [rel]}] (map-indexed vector checkouts)
-                 :let [c (fs/path box (str "c" i))]
-                 :when (fs/exists? c {:nofollow-links true})]
-           (vreset! current rel)
-           (fs/delete-tree c)
-           (vswap! deleted conj rel))
-         nil
-         (catch Exception e
-           (str incomplete " " (one-line (.getMessage e))
-                " partial=" (one-line (str @current))
-                (when (seq @deleted) (str " deleted=" (one-line (str/join "," @deleted)))))))))))
-
-(defn drop-quarantine-box!
-  "Takes away the locks, the notes and the box itself once its run is gone."
-  [box checkouts]
-  (unlock-worktrees! box checkouts)
-  (fs/delete-if-exists (committed-marker box))
-  (fs/delete-if-exists (fs/path box "layout.edn"))
-  (fs/delete box))
-
-(defn restore-quarantined-runs!
-  "Settles the runs an earlier pass left in the quarantine: an uncommitted one
-  goes back, a committed one is deleted to the end, and its repositories and
-  branches join this pass's `git worktree prune` and branch deletion."
-  ([] (restore-quarantined-runs! {:affected-repos (atom #{}) :pending-branches (atom [])}))
-  ([{:keys [affected-repos pending-branches]}]
-   (when (fs/directory? (prune-quarantine-dir) {:nofollow-links true})
-     (with-prune-quarantine-lock
-      nil
-      (fn []
-        (doseq [box (sort-by str (fs/list-dir (prune-quarantine-dir)))]
-          (if (fs/exists? (committed-marker box) {:nofollow-links true})
-            (let [{:keys [checkouts branches]} (try (read-edn-file (fs/path box "layout.edn") nil)
-                                                    (catch Exception _ nil))]
-              (if-let [error (if checkouts
-                               (try (finish-quarantined-run! box checkouts)
-                                    (catch Exception e (str "delete-incomplete path=" box " " (one-line (.getMessage e)))))
-                               (str "delete-incomplete path=" box " layout-unreadable"))]
-                (log! (str "prune: error " error))
-                (do
-                  (when affected-repos (swap! affected-repos into (keep :external-common-dir checkouts)))
-                  (when pending-branches (swap! pending-branches into branches))
-                  (try
-                    (drop-quarantine-box! box checkouts)
-                    (log! (str "prune: quarantine-finished " box))
-                    (catch Exception e
-                      (log! (str "prune: error quarantine-unlock box=" box " " (one-line (.getMessage e)))))))))
-            (if-let [kept (restore-quarantined-run! box)]
-              (log! (str "prune: error quarantine-restore " kept))
-              (log! (str "prune: quarantine-restored " box))))))))))
-
 (defn run-busy-hold
   "A process working inside the run, or a mount in it. A cwd this container
   cannot read is no reason here: a done run never had a process check."
   [run-real]
   (some #{"process-active" "mount-present"} [(stale-process-hold run-real)]))
 
-(defn take-quarantined-checkouts!
-  "Renames every checkout of the taken run out of it, deepest first, and proves
-  each is the inspected one. Returns a hold reason, or nil."
-  [box run run-path checkouts]
-  (some (fn [[i {:keys [path identity admin git-file external-common-dir]}]]
-          (let [rel (str (fs/relativize run-path path))
-                from (if (= "" rel) run (fs/path run rel))
-                to (fs/path box (str "c" i))
-                replaced (str "checkout-replaced path=" (one-line (str path)))]
-            (cond
-              (not (and identity
-                        (= identity (checkout-identity from))
-                        ;; No symlink on the way: it is inside the taken run.
-                        (= (str (fs/real-path from)) (str from))
-                        (or (nil? external-common-dir) (and admin (names-registration? from git-file)))))
-              replaced
-
-              :else
-              (do
-                (fs/move from to {:atomic-move true})
-                (cond
-                  (not= identity (checkout-identity to)) replaced
-                  (not= [(str to)] (mapv str (find-checkouts to))) (str "nested-checkout path=" (one-line (str path))))))))
-        (map-indexed vector checkouts)))
-
-(defn delete-quarantined-run!
-  "Deletes a run that is complete, quiet and exactly as inspected, once its
-  checkouts have been taken out of `run`. Returns a hold reason while nothing
-  is deleted yet (the run goes back), or a delete-incomplete error after the
-  box is committed (it stays, for the next pass to finish)."
-  [box run checkouts]
-  (or (when (fs/exists? run {:nofollow-links true}) (outside-checkout-hold run []))
-      (run-busy-hold box)
-      ;; What usually keeps a directory from going (one that cannot be read,
-      ;; written or searched) is found here, while the run can still go back
-      ;; whole. It is no proof: what slips through ends as an error past the line.
-      (let [dirs (cond-> (mapv #(str (fs/path box (str "c" %))) (range (count checkouts)))
-                   (fs/exists? run {:nofollow-links true}) (conj (str run)))
-            found (when (seq dirs)
-                    (command-result (-> ["find"] (into dirs)
-                                        (into ["-type" "d" "(" "!" "-readable" "-o" "!" "-writable"
-                                               "-o" "!" "-executable" ")" "-print" "-quit"]))
-                                    {:timeout-seconds 600}))]
-        (when (and found (or (not (zero? (:exit found))) (not (str/blank? (:out found)))))
-          (str "delete-failed undeletable path="
-               (one-line (str/trim (if (str/blank? (:out found)) (:err found) (:out found)))))))
-      (do (mark-committed! box)
-          (finish-quarantined-run! box (mapv (fn [{:keys [rel]}] {:rel rel}) checkouts)))))
-
-(defn lock-run-worktrees!
-  "Locks the registration of every worktree of the run. Returns a hold reason, or nil."
-  [box checkouts]
-  (some (fn [{:keys [path admin external-common-dir]}]
-          (cond
-            (nil? external-common-dir) nil
-            (nil? admin) (str "checkout-replaced path=" (one-line (str path)))
-            (not (lock-worktree! admin box)) (str "worktree-locked checkout=" (one-line (str path)))))
-        checkouts))
-
 (defn delete-run-workspace!
-  "Returns nil on success or a reason when the run could not be removed.
-
-  BOXP-923: nothing is ever deleted through the run's own path, which other
-  processes know and can change at any level. One rename takes the whole run to
-  a place nobody else knows; only then is it compared with what was inspected,
-  and anything unexpected puts the run back by renames alone. Once everything
-  matched, the box is marked committed and nothing goes back any more: what
-  cannot be deleted stays in the box as a delete-incomplete error, finished by a
-  later pass. The registrations of deleted worktrees are left to the
-  `git worktree prune` that ends the pass; `branches` ([common-dir repo branch])
-  are noted so a later pass that finishes the run can delete them too."
-  ([ctx run-path identity checkouts] (delete-run-workspace! ctx run-path identity checkouts []))
-  ([{:keys [affected-repos]} run-path identity checkouts branches]
-   (with-prune-quarantine-lock
-    "quarantine-busy"
-    (fn []
-      (let [parent (prune-quarantine-dir)
-            _ (fs/create-dirs parent {:posix-file-permissions "rwx------"})
-            box (fs/create-temp-dir {:dir (fs/real-path parent) :prefix "run-"
-                                     :posix-file-permissions "rwx------"})
-            run (fs/path box "run")
-            replaced (str "run-replaced path=" (one-line (str run-path)))
-            checkouts (mapv (fn [{:keys [path external-common-dir] :as c}]
-                              (merge c
-                                     {:rel (str (fs/relativize run-path path))}
-                                     (when external-common-dir (worktree-registration path external-common-dir))))
-                            checkouts)]
-        (write-edn-file! (fs/path box "layout.edn")
-                         ;; Absolute: the pass that puts it back may start elsewhere.
-                         {:run-path (str (fs/absolutize run-path))
-                          :checkouts (mapv (fn [{:keys [rel admin external-common-dir]}]
-                                             {:rel rel
-                                              :admin (some-> admin str)
-                                              :external-common-dir external-common-dir})
-                                           checkouts)
-                          :branches (vec branches)})
-        (let [reason (try
-                       (or (when (or (nil? identity) (not= identity (run-identity run-path))) replaced)
-                           (lock-run-worktrees! box checkouts)
-                           (run-busy-hold (fs/real-path run-path))
-                           (when-not (rename-run! (fs/parent run-path) run-path run) replaced)
-                           (when (not= identity [(path-identity (fs/parent run-path)) (path-identity run)]) replaced)
-                           (take-quarantined-checkouts! box run run-path checkouts)
-                           (delete-quarantined-run! box run checkouts))
-                       (catch Exception e (str "delete-failed " (one-line (.getMessage e)))))]
-          (cond
-            (and reason (fs/exists? (committed-marker box) {:nofollow-links true}))
-            (let [error (if (str/starts-with? reason "delete-incomplete")
-                          reason
-                          (str "delete-incomplete path=" box " " reason))]
-              (log! (str "prune: error " error))
-              error)
-
-            reason
-            (let [kept (restore-quarantined-run! box)]
-              (str reason (when kept (str " " kept))))
-
-            :else
-            (do
-              (swap! affected-repos into (keep :external-common-dir checkouts))
-              ;; What cannot be unlocked keeps the box, for the next pass.
-              (try
-                (drop-quarantine-box! box checkouts)
-                (catch Exception e
-                  (log! (str "prune: error quarantine-unlock box=" box " " (one-line (.getMessage e))))))
-              ;; Something was written to the path meanwhile; it stays.
-              (when (fs/exists? run-path {:nofollow-links true})
-                (or (when (fs/directory? run-path {:nofollow-links true}) (outside-checkout-hold run-path []))
-                    "run-path-recreated"))))))))))
+  "Returns nil on success or a hold reason when the run could not be removed."
+  [{:keys [affected-repos]} run-path checkouts]
+  (or (some (fn [{:keys [path external-common-dir]}]
+              (when external-common-dir
+                (swap! affected-repos conj external-common-dir)
+                (let [removed (command-result
+                               ["git" "--git-dir" external-common-dir
+                                "worktree" "remove" "--force" (str path)]
+                               {:timeout-seconds 600})]
+                  (when-not (zero? (:exit removed))
+                    (str "worktree-remove-failed checkout=" path " " (one-line (:err removed)))))))
+            checkouts)
+      (try
+        (fs/delete-tree run-path)
+        nil
+        (catch Exception e
+          (str "delete-failed " (one-line (.getMessage e)))))))
 
 (defn ticket-frontmatter-or-nil [ticket-id]
   ;; `ticket-frontmatter` exits the process on a missing file; pruning also
@@ -10115,7 +9795,7 @@
                 {:salvaged (str target) :bytes bytes
                  :checkouts (mapv (fn [c]
                                     (if-let [r (first (filter #(= (:path c) (get-in % [:original :path])) results))]
-                                      {:path (:path c) :identity (:identity c) :repo (get-in r [:checkout :repo])
+                                      {:path (:path c) :repo (get-in r [:checkout :repo])
                                        :external-common-dir (get-in r [:checkout :external-common-dir])}
                                       c))
                                   checkouts)}))))
@@ -10166,11 +9846,8 @@
       (not (safe-run-workspace-path? ticket-id run-id run-path)) (hold "unsafe-path")
       :else
       (let [run-real (fs/real-path run-path)
-            identity (run-identity run-path)
             inspected (mapv (fn [checkout]
-                              (let [identity (checkout-identity checkout)]
-                                (assoc (inspect-checkout run-real checkout gh-cache)
-                                       :path checkout :identity identity)))
+                              (assoc (inspect-checkout run-real checkout gh-cache) :path checkout))
                             (find-checkouts run-path))
             ;; S4: a done run held only by local changes or commits missing on
             ;; GitHub is archived and the archive verified before it is deleted.
@@ -10197,17 +9874,17 @@
                              (outside-checkout-hold run-path (map :path checkouts))
                              (some #(inspect-ignored (:path %) (:repo %)) checkouts)))
             ;; BOXP-923: nothing vouches for files next to the checkouts, so a
-            ;; done run holding one is kept as well. Asked again right before
-            ;; deletion, as measuring and the recheck take a while. A run that
-            ;; is a checkout itself has no outside.
+            ;; done run holding one is kept whole: not moved, not deleted in
+            ;; part. Asked again right before deletion, as measuring and the
+            ;; recheck take a while. A run that is a checkout itself has no outside.
             outside-hold #(when (and (= mode :done) (not held)
                                      (not-any? (fn [c] (= (str run-path) (str (:path c)))) checkouts))
                             (outside-checkout-hold run-path (map :path checkouts)))
-            ;; A process or mount in a done run is asked here as well, so a
-            ;; dry run reports what a real pass would keep.
-            done-hold (or (outside-hold)
-                          (when (and (= mode :done) (not held)) (run-busy-hold run-real)))
-            final-hold (delay (outside-hold))
+            ;; A process or mount in a done run keeps it too, and a dry run
+            ;; reports what a real pass would keep.
+            done-hold (when (and (= mode :done) (not held))
+                        (or (outside-hold) (run-busy-hold run-real)))
+            final-hold (delay (when (= mode :done) (or (outside-hold) (run-busy-hold run-real))))
             branch (ticket-worktree-branch ticket-id run-id)
             branch-repos (distinct (keep (fn [{:keys [external-common-dir repo]}]
                                            (when external-common-dir
@@ -10254,13 +9931,12 @@
 
           :else
           (let [measurement @measurement]
-          (if-let [reason (delete-run-workspace! ctx run-path identity checkouts
-                                                  (map #(conj (vec %) branch) branch-repos))]
+          (if-let [reason (delete-run-workspace! ctx run-path checkouts)]
             (hold reason)
             (do
               (log! (str "prune: delete " run-path))
-              ;; git keeps a branch while a worktree of it is registered.
-              (swap! (:pending-branches ctx) into (map #(conj (vec %) branch) branch-repos))
+              (doseq [[common-dir repo] branch-repos]
+                (prune-run-branch! ctx common-dir repo branch))
               {:result :deleted :mode mode :measurement measurement}))))))))
 
 (defn child-directories [dir]
@@ -11353,7 +11029,6 @@
               :now-instant (now)
               :gh-cache (atom {})
               :affected-repos (atom #{})
-              :pending-branches (atom [])
               :planned (atom #{})
               :measure-count (atom 0)
               :salvage-count (atom 0)
@@ -11367,8 +11042,6 @@
                      (catch Exception e
                        (log! (str "prune: error " label " " path " " (one-line (.getMessage e)))))))]
      (log! (str "prune: start retention-days=" retention-days " dry-run=" dry-run?))
-     (when-not dry-run?
-       (guarded "quarantine" (prune-quarantine-dir) #(restore-quarantined-runs! ctx)))
      (doseq [ticket-dir (child-directories (workspaces-dir))
              :when (not (stop?))]
        (guarded "ticket" ticket-dir
@@ -11381,8 +11054,6 @@
        (let [pruned (command-result ["git" "--git-dir" common-dir "worktree" "prune"])]
          (when-not (zero? (:exit pruned))
            (log! (str "prune: error worktree-prune " common-dir " " (one-line (:err pruned)))))))
-     (doseq [[common-dir repo branch] @(:pending-branches ctx)]
-       (guarded "branch" branch #(prune-run-branch! ctx common-dir repo branch)))
      (when-not (stop?)
        (try (reclaim-generated-outputs! ctx)
             (catch Exception e (log! (str "generated-reclaim: error " (one-line (.getMessage e)))))))
