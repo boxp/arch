@@ -885,7 +885,7 @@
 
 (deftest history-urls-keep-only-the-host
   ;; spec rule 8 (thirteenth re-review): a URL in a history field keeps only its host,
-  ;; except github.com, so a secret in the path (Slack webhook) never reaches the reviewer.
+  ;; github.com included (fifteenth re-review), so a secret in the path (Slack webhook) never reaches the reviewer.
   (let [;; built by concatenation so the push protection does not see a literal webhook
         hook (str "https://hooks." "slack.com/services/" "T00000000/B00000000/" (apply str (repeat 24 "X")))
         md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
@@ -898,7 +898,8 @@
     (is (not (str/includes? md "T00000000")))
     (is (str/includes? md "https://hooks.slack.com/[REDACTED]"))
     (is (str/includes? md "[仕様](https://api.slack.com/[REDACTED])"))
-    (is (str/includes? md "https://github.com/boxp/arch/pull/100"))))
+    (is (not (str/includes? md "boxp/arch/pull/100")))
+    (is (str/includes? md "https://github.com/[REDACTED]"))))
 
 (deftest case-variant-artifacts-use-their-own-gate-record
   ;; spec rule 8 (thirteenth re-review): each case-variant artifact takes head and gate
@@ -950,6 +951,49 @@
           (is (= [[nil "ゲート不通過"]] (mapv (juxt :head :verdict) (:runs h))))
           (is (= 1 (count (:gaps h))))
           (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []})))))))))
+
+(deftest history-urls-adjacent-github-and-webhook
+  ;; spec rule 8 (fifteenth re-review): no host is an exception, so a webhook that follows
+  ;; a GitHub URL without a space is redacted with it.
+  (let [hook (str "https://hooks." "slack.com/services/" "T00000000/B00000000/" (apply str (repeat 24 "Y")))
+        md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
+                                       :items [{:id "H1" :severity "P0" :location "a.bb:1"
+                                                :description (str "[PR](https://github.com/boxp/arch/pull/100)" hook " と "
+                                                                  "https://github.com/boxp/arch/pull/100)" hook)}]}]
+                               :gaps []}
+                              {:head head-now})]
+    (is (not (str/includes? md "YYYYYYYYYYYYYYYYYYYYYYYY")))
+    (is (not (str/includes? md "T00000000")))
+    (is (not (str/includes? md "hooks.slack.com/services")))))
+
+(deftest case-variant-artifact-does-not-borrow-the-other-spelling-record
+  ;; spec rule 8 (fifteenth re-review): one artifact and one gate record of different
+  ;; spellings are two spellings; the artifact takes no head or pass from the other record.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (let [pr-b "https://github.com/Boxp/arch/pull/100"
+            d (fs/path runs r1)]
+        (fs/create-dirs d)
+        (spit (str (fs/path d "summary.edn")) (pr-str {:review-gate {:ok? true :checked-pr-urls [pr] :checked-pr-heads {pr head-a}}}))
+        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: clean\n")
+        (let [h (review-history (str run) pr "BOXP-1")]
+          (is (= [[nil "ゲート判定不明"]] (mapv (juxt :head :verdict) (:runs h))))
+          (is (not-any? #(= "clean" (:verdict %)) (:runs h)))
+          (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []})))))))))
+
+(deftest case-variant-artifacts-take-no-head-from-notes
+  ;; spec rule 8 (fifteenth re-review): Notes are matched by run ID only, so a run with
+  ;; several spellings never takes its head from Notes.
+  (with-env (str "- 2026-12-01: review-findings:abc レビュー未解決所見 PR " pr " head " head-a " run " r1 ": P0/P1 1件\n")
+    (fn [{:keys [runs run]}]
+      (let [d (fs/path runs r1)]
+        (fs/create-dirs d)
+        (spit (str (fs/path d "summary.edn")) "{:review-gate ")
+        (spit (str (fs/path d "codex-review-boxp__arch-100.md")) "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | x\n")
+        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:2 | y\n")
+        (let [h (review-history (str run) pr "BOXP-1")]
+          (is (= [nil nil] (mapv :head (:runs h))))
+          (is (= 1 (count (:gaps h)))))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

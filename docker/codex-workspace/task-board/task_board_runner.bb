@@ -4758,8 +4758,10 @@
                               ;; takes head and gate state only from its own URL spelling, and a
                               ;; recorded spelling whose artifact is gone is read as a missing one.
                               spellings (review-history-gate-spellings run-gate pr-url)
+                              ;; Fifteenth re-review: several spellings = artifact names and gate
+                              ;; spellings together (one artifact + one record of another spelling counts).
                               exact? (and (= (count paths) (count arts))
-                                          (or (> (count paths) 1) (> (count spellings) 1)))
+                                          (> (count (distinct (concat (map #(str (fs/file-name %)) paths) spellings))) 1))
                               ;; Twelfth re-review: every case variant is read, each as its own version.
                               pairs (if exact?
                                       (concat
@@ -4777,6 +4779,8 @@
                         :when (or art summary-unreadable (review-history-reviewed-pr? gate pr-url))]
                     ;; One unreadable run is a gap of its own; it never empties the rest.
                     (merge {:run-id run-id :head (review-history-head gate pr-url) :unjudged unjudged
+                            ;; Notes match by run ID only and cannot tell spellings apart.
+                            :spellings-ambiguous exact?
                             :summary-unreadable summary-unreadable
                             ;; Eleventh re-review: did the saved gate pass this PR, fail it,
                             ;; or keep no record of it (no summary, {}, another PR only)?
@@ -4790,7 +4794,7 @@
                                   (catch Exception e
                                     (log! (str "review history: run " run-id " unreadable: " (.getMessage e)))
                                     {:text :unreadable})))))
-          [runs _] (reduce (fn [[acc n] {:keys [run-id head text classified unjudged summary-unreadable gate-state]}]
+          [runs _] (reduce (fn [[acc n] {:keys [run-id head text classified unjudged summary-unreadable gate-state spellings-ambiguous]}]
                              (if-not (string? text)
                                [acc n]
                                (let [c classified
@@ -4800,6 +4804,7 @@
                                                                 :location (:location f) :description (:description f)})
                                                              found))]
                                  [(conj acc {:label (str "R" (inc (count acc))) :run-id run-id :head head
+                                             :spellings-ambiguous spellings-ambiguous
                                              :unjudged unjudged :summary-unreadable summary-unreadable
                                              :gate-state gate-state
                                              ;; Tenth re-review: the gate judgment lives only in summary.edn;
@@ -4821,8 +4826,10 @@
           noted (distinct noted)
           noted-head (into {} (map (juxt :run-id :head) noted))
           ;; Summaries written before BOXP-935 keep no :head for a failed gate.
-          runs (mapv #(cond-> % (nil? (:head %)) (assoc :head (noted-head (:run-id %)))) runs)
-          scanned (map #(cond-> % (nil? (:head %)) (assoc :head (noted-head (:run-id %)))) scanned)
+          from-notes #(cond-> % (and (nil? (:head %)) (not (:spellings-ambiguous %)))
+                        (assoc :head (noted-head (:run-id %))))
+          runs (mapv from-notes runs)
+          scanned (map from-notes scanned)
           gaps (concat
                 ;; Twelfth re-review: a run whose reviewed head is unknown is a gap even with
                 ;; issues; listed first, so another reason of the same run replaces it.
@@ -4858,10 +4865,9 @@
       (log! (str "review history build failed: " (.getMessage e)))
       {:runs [] :gaps [{:run-id "(全体)" :head nil :reason "履歴の収集に失敗"}] :error true})))
 
-(def review-history-url-kept-hosts #{"github.com" "www.github.com"})
-
 (defn review-history-url-host-only
-  "Every scheme:// URL keeps only its host (and port) unless the host is GitHub:
+  "Every scheme:// URL keeps only its host (and port), GitHub included (fifteenth
+  re-review: a webhook glued to a GitHub URL without a space was kept as its path):
   path, query and fragment become /[REDACTED] (thirteenth re-review: a secret in a
   URL path, as in Slack incoming webhooks, is closed as a class, not per service).
   Fourteenth re-review: the authority runs to the first / ? # or space (an IPv6
@@ -4872,12 +4878,8 @@
   (str/replace (str text)
                #"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#]+)([/?#]\S*)?"
                (fn [[whole scheme authority more]]
-                 (let [host (-> authority
-                                (str/replace #"^.*@" "")
-                                (str/replace #"[)\]>\"'.,;:!?]+$" "")
-                                (str/replace #":\d+$" "")
-                                str/lower-case)]
-                   (if (or (empty? more) (review-history-url-kept-hosts host))
+                 (do
+                   (if (empty? more)
                      whole
                      (str scheme authority "/[REDACTED]"
                           ;; the ] closing an earlier [REDACTED] is not a Markdown closer
