@@ -50,3 +50,11 @@ Task Board runner の PR gate 再レビュー（gpt-6.2-sol）に、現在の di
 - (A) head と CI の結び付け (1 次 #4930・2 次 #4976・3 次 #5009/#5025): CI 確認・diff・記録 head を別々の呼び出しで読み、後から「取り直し」で継ぎ足す設計が原因。取り直し経路 (`review-gate-recheck-head`) を廃止し、CI・マージ可否を判定した**同じ `gh pr view` 応答の `headRefOid`** を gate の head とし、審査した diff の head がそれと一致したときだけ通す。不一致・不明・head が取れないときは `:head-changed` (再試行可) で通さず、次の run が新しい head でやり直す。審査が走っていれば不通過でも `:review-history` を残す。
 - (B) 履歴の届け漏れ (1 次 #4635/#4759・3 次 #4830): 「全部届いたか」を確かめない設計が原因。履歴が prompt 上限を超えるのに資料束に `review-history.md` を置けないときはレビュワーを呼ばず `:review-history-unavailable` (再試行可) で通さない。上限内でファイルが書けないときは審査し、通過時の注記に残す。
 - TLA+/Lean は不使用: 判定は「CI 判定と同じ応答の SHA = 審査 diff の SHA」という 1 回の等値判定で、取り直しの順序規則を持たない。push との並行は単体テストの模擬でのみ確認。
+
+## 第 5 次差し戻しへの対応 (head 4c247307d の P1×4)
+
+- P1 (A 系統の残り、ABA force-push): diff を `gh pr diff <URL>` (常に最新版) ではなく、CI・マージ可否と**同じ応答の `baseRefOid`・`headRefOid`** を指定した `gh api repos/<repo>/compare/<base>...<head>` (diff 形式) で取る。SHA の内容は変わらないので、取得の前後で A→B→A と動いても審査するのは A そのもの。head の読み直しループは廃止。base/head/repo が無い・取得失敗のときは URL diff で審査するが head 不明 (→ `:head-changed` で不通過)。
+- P1: 履歴は `runs/*/<run>` の全票を run ID 順に走査し、別票で審査した同じ PR の指摘・欠落も含める (runner の `runs/` 配下にない run ディレクトリは従来どおり自分の票のみ)。票ディレクトリが読めなければ欠落「run 一覧を読めない」。
+- P1: 指摘の説明・場所を文字数で切らない (401 文字目以降の再現条件を残す)。全体が prompt 上限を超える分は従来どおり `review-history.md` で読ませ、置けなければ審査しない。
+- P1: 過去指摘が 1 件以上あれば clean でも全 `Hn` の `CODEX_REVIEW_PRIOR` 行を必須にし、欠ければ判定不能 (`prior-missing`)。基本の出力契約にも clean 時の PRIOR 行を許可と明記 (矛盾を解消)。
+- 停滞判定: head 系は連続 4 回だが、今回は「読み直しで一致を確かめる」から「内容が固定された取得」へ仮説を変えた。次の差し戻しで同系統が残れば停滞レビューを依頼する。

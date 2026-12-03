@@ -15,6 +15,7 @@
 (def head-b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 (def head-c "cccccccccccccccccccccccccccccccccccccccc")
 (def head-now "dddddddddddddddddddddddddddddddddddddddd")
+(def base-oid "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
 
 (def r1 "20261201T010000Z-11111111-1111-1111-1111-111111111111")
 (def r2 "20261201T020000Z-22222222-2222-2222-2222-222222222222")
@@ -190,6 +191,10 @@
     (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
       (is (= {pr {:runs 2 :items 3 :gaps 0}} (:review-history g))))))
 
+(def all-prior-clean
+  (str "CODEX_REVIEW_RESULT: clean\n"
+       (apply str (for [i (range 1 5)] (str "CODEX_REVIEW_PRIOR: H" i " | resolved | 直った\n")))))
+
 (defn fake-review [captured output]
   (fn [cmd opts]
     (reset! captured {:cmd cmd :opts opts})
@@ -206,8 +211,10 @@
                       p/process (fake-review captured (str "CODEX_REVIEW_RESULT: issues\n"
                                                            "CODEX_REVIEW_FINDING: P3 | docker/c.bb:1 | [prior:H4] typo\n"
                                                            "CODEX_REVIEW_PRIOR: H1 | resolved | 直った\n"
+                                                           "CODEX_REVIEW_PRIOR: H2 | resolved | 直った\n"
+                                                           "CODEX_REVIEW_PRIOR: H3 | unverifiable | 確かめられない\n"
                                                            "CODEX_REVIEW_PRIOR: H4 | unresolved | 残る\n"))]
-          (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now})
+          (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})
                 cmd (:cmd @captured)
                 cd (second (drop-while #(not= "--cd" %) cmd))
                 prompt (get-in @captured [:opts :in])]
@@ -229,7 +236,7 @@
               (is (= 3 (get-in r [:review-history :runs])))
               (is (= 4 (get-in r [:review-history :items])))
               (is (= 1 (get-in r [:review-history :gaps])))
-              (is (= {:resolved 1 :unresolved 1 :unverifiable 0 :unconfirmed 2} (get-in r [:review-history :prior])))
+              (is (= {:resolved 2 :unresolved 1 :unverifiable 1 :unconfirmed 0} (get-in r [:review-history :prior])))
               (is (str/includes? (:message r) "review history: 版 3 / 指摘 4 件 / 欠落 1 件"))
               (is (fs/exists? (fs/path run "codex-review-boxp__arch-100-history.md")))
               (is (some #(str/includes? % "過去レビュー証跡の欠落 1 件") (:pass-notes r))))))))))
@@ -274,7 +281,7 @@
         (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
                       pr-head-oid (fn [_] head-now)
                       p/process (fake-review captured "CODEX_REVIEW_RESULT: clean\n")]
-          (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now})
+          (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})
           (let [cd (second (drop-while #(not= "--cd" %) (:cmd @captured)))
                 bundle (slurp (str (fs/path cd "review-history.md")))]
             (is (> (count bundle) (* 200 1024)))
@@ -287,7 +294,7 @@
     (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
                   pr-head-oid (fn [_] head-now)
                   p/process (fake-review captured output)]
-      (:fingerprint-key (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now})))))
+      (:fingerprint-key (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})))))
 
 (deftest retry-identity-ignores-history-tags
   (with-env ""
@@ -300,26 +307,38 @@
         (is (= base h1 h2))
         (is (not= base other))))))
 
-(defn race-review [run heads]
-  (let [captured (atom nil) diffs (atom 0) hs (atom heads)]
-    (with-redefs [run-string! (fn [& _] (swap! diffs inc) (str "diff --git a/x" @diffs " b/x\n"))
+(defn pinned-review
+  "Runs a review whose head reads (if any were made) return `heads` in turn."
+  [run heads opts]
+  (let [calls (atom []) hs (atom heads)]
+    (with-redefs [run-string! (fn [args & _] (swap! calls conj args) (str "diff --git a/x" (count @calls) " b/x\n"))
                   pr-head-oid (fn [_] (let [h (first @hs)] (swap! hs #(if (next %) (rest %) %)) h))
-                  p/process (fake-review captured "CODEX_REVIEW_RESULT: clean\n")]
-      {:r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-a})
-       :diffs @diffs})))
+                  p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: clean\n")]
+      {:r (run-codex-review! (str run) pr (merge {:ticket-id "BOXP-1" :pr-urls [pr]} opts))
+       :calls @calls})))
 
 (deftest reviewed-head-matches-the-diff
   (with-env ""
     (fn [{:keys [run]}]
-      (testing "stable head: one diff, the given head"
-        (let [{:keys [r diffs]} (race-review run [head-a])]
-          (is (= 1 diffs)) (is (= head-a (:reviewed-head r)))))
-      (testing "push between head and diff: diff again, record the new head"
-        (let [{:keys [r diffs]} (race-review run [head-b head-b])]
-          (is (= 2 diffs)) (is (= head-b (:reviewed-head r)))))
-      (testing "never settles: head unknown"
-        (let [{:keys [r]} (race-review run [head-b head-c head-now head-b head-c])]
-          (is (nil? (:reviewed-head r)))))))
+      (testing "the diff is fetched pinned to the CI base and head SHAs, not by PR URL"
+        (let [{:keys [r calls]} (pinned-review run [head-b head-a] {:head head-a :base base-oid})]
+          (is (= 1 (count calls)))
+          (is (some #(= (str "repos/boxp/arch/compare/" base-oid "..." head-a) %) (first calls)))
+          (is (some #(str/includes? (str %) "application/vnd.github.v3.diff") (first calls)))
+          (is (not (some #{"pr"} (first calls))) "no `gh pr diff`, which returns the latest version")
+          (is (= head-a (:reviewed-head r)) "A->B->A force-push cannot swap the content of SHA A")))
+      (testing "base unknown: URL diff, head unknown"
+        (let [{:keys [r calls]} (pinned-review run [head-a] {:head head-a})]
+          (is (some #{"diff"} (first calls)))
+          (is (nil? (:reviewed-head r)))))
+      (testing "pinned fetch fails: URL diff, head unknown"
+        (let [calls (atom [])]
+          (with-redefs [run-string! (fn [args & _] (swap! calls conj args)
+                                      (if (some #{"api"} args) (throw (ex-info "too large" {})) "diff --git a/x b/x\n"))
+                        p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: clean\n")]
+            (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-a :base base-oid})]
+              (is (= 2 (count @calls)))
+              (is (nil? (:reviewed-head r)))))))))
   (testing "the gate records the reviewed head, not the earlier read"
     (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head (pr-head-oid url)})
                   pr-head-oid (fn [_] head-a)
@@ -329,6 +348,7 @@
                   pr-head-oid (fn [_] head-a)
                   run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head nil})]
       (is (nil? (get-in (review-gate! "/tmp/x" (str "done " pr) "BOXP-1") [:checked-pr-heads pr]))))))
+
 
 ;; --- BOXP-935 third re-review fixes (spec rule 8) ---
 
@@ -385,13 +405,14 @@
 
 ;; --- BOXP-935 fourth re-review: one SHA for CI and review, full history or no review ---
 
-(defn ok-state [head] (fn [url] {:ok? true :url url :gate-results [] :head head}))
+(defn ok-state [head] (fn [url] {:ok? true :url url :gate-results [] :head head :base base-oid}))
 
 (deftest state-head-comes-from-the-same-response
-  (with-redefs [pr-view (fn [_] {:mergeStateStatus "CLEAN" :headRefOid head-a
+  (with-redefs [pr-view (fn [_] {:mergeStateStatus "CLEAN" :headRefOid head-a :baseRefOid base-oid
                                  :statusCheckRollup [{:name "t" :status "COMPLETED" :conclusion "SUCCESS"}]})
                 no-ci-repo? (constantly false)]
-    (is (= head-a (:head (wait-for-pr-state! pr)))))
+    (is (= head-a (:head (wait-for-pr-state! pr))))
+    (is (= base-oid (:base (wait-for-pr-state! pr))) "the base of the same response pins the diff"))
   (with-redefs [pr-view (fn [_] {:mergeStateStatus "CLEAN" :statusCheckRollup [{:name "t" :status "COMPLETED" :conclusion "SUCCESS"}]})
                 no-ci-repo? (constantly false)]
     (is (nil? (:head (wait-for-pr-state! pr))))))
@@ -404,6 +425,7 @@
                     run-codex-review! (fn [_ _ & [o]] (reset! seen o) {:ok? true :gate-results [] :reviewed-head (:head o)})]
         (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
           (is (= head-a (:head @seen)))
+          (is (= base-oid (:base @seen)) "the base of the CI response pins the diff")
           (is (:ok? g))
           (is (= head-a (get-in g [:checked-pr-heads pr])))))))
   (testing "CI checked for A, B pushed before the review read: not passed, CI is not re-checked"
@@ -434,17 +456,19 @@
     (with-redefs [wait-for-pr-state! (ok-state head-a)
                   run-codex-review! (fn [_ _ & _] {:ok? false :gate :codex-review :failure-kind :findings :gate-results [] :reviewed-head head-b})]
       (is (= :findings (:failure-kind (review-gate! "/tmp/x" (str "done " pr) "BOXP-1"))))))
-  (testing "diff race inside the review against the CI head (A then B)"
+  (testing "pushes during the review (A, B, back to A): the reviewed diff is the content of SHA A itself"
     (with-env ""
       (fn [{:keys [run]}]
-        (let [hs (atom [head-b head-b])]
+        (let [hs (atom [head-b head-a]) calls (atom [])]
           (with-redefs [wait-for-pr-state! (ok-state head-a)
-                        run-string! (fn [& _] "diff --git a/x b/x\n")
+                        run-string! (fn [args & _] (swap! calls conj args) "diff --git a/x b/x\n")
                         pr-head-oid (fn [_] (let [h (first @hs)] (swap! hs #(if (next %) (rest %) %)) h))
                         p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: clean\n")]
             (let [g (review-gate! (str run) (str "done " pr) "BOXP-1")]
-              (is (= :head-changed (:failure-kind g)))
-              (is (empty? (:checked-pr-urls g))))))))))
+              (is (:ok? g))
+              (is (= head-a (get-in g [:checked-pr-heads pr])))
+              (is (= [(str "repos/boxp/arch/compare/" base-oid "..." head-a)]
+                     (keep #(some (fn [a] (when (str/starts-with? (str a) "repos/") a)) %) @calls))))))))))
 
 (defn long-history! [runs]
   (write-run! runs r1 {:review (apply str "CODEX_REVIEW_RESULT: issues\n"
@@ -460,7 +484,7 @@
           (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n") pr-head-oid (fn [_] head-now)
                         review-context-write! (fn [_ n _] (when (= n "review-history.md") (throw (ex-info "disk full" {}))))
                         p/process (fn [& _] (reset! called true) (delay {:exit 0 :out "" :err ""}))]
-            (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now})]
+            (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})]
               (is (false? (:ok? r)))
               (is (= :review-history-unavailable (:failure-kind r)))
               (is (:retryable? r))
@@ -474,7 +498,7 @@
                         build-review-context! (fn [& _] {:error "ticket-not-found"})
                         p/process (fn [& _] (reset! called true) (delay {:exit 0 :out "" :err ""}))]
             (is (= :review-history-unavailable
-                   (:failure-kind (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now}))))
+                   (:failure-kind (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid}))))
             (is (false? @called)))))))
   (testing "short history and the file cannot be written: reviewed with everything in the prompt, noted"
     (with-env ""
@@ -483,11 +507,69 @@
         (let [captured (atom nil)]
           (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n") pr-head-oid (fn [_] head-now)
                         review-context-write! (fn [_ n _] (when (= n "review-history.md") (throw (ex-info "disk full" {}))))
-                        p/process (fake-review captured "CODEX_REVIEW_RESULT: clean\n")]
-            (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now})]
+                        p/process (fake-review captured all-prior-clean)]
+            (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})]
               (is (:ok? r))
               (is (str/includes? (get-in @captured [:opts :in]) "typo"))
               (is (some #(str/includes? % "過去レビュー履歴ファイルを書けなかった") (:pass-notes r))))))))))
+
+;; --- BOXP-935 fifth re-review fixes (spec rule 8) ---
+
+(deftest other-ticket-runs-of-the-same-pr
+  (with-env ""
+    (fn [{:keys [runs]}]
+      (let [other-runs (fs/path (fs/parent runs) "BOXP-2")]
+        (write-run! other-runs r1 {:review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | z.bb:1 | 別票で見つけた欠陥\n"
+                                   :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-a}}})
+        ;; reviewed under another ticket, artifact missing: still a visible gap
+        (write-run! other-runs r2 {:summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-b}}})
+        ;; another PR under the other ticket stays out
+        (let [d (fs/create-dirs (fs/path other-runs r3))]
+          (spit (str (fs/path d "codex-review-boxp__arch-101.md"))
+                "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | o.bb:1 | OTHER-PR-MUST-NOT-MIX\n"))
+        (write-run! runs r3 {:review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | c.bb:1 | 同じ票の指摘\n"
+                             :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-c}}})
+        (let [h (review-history (str (fs/path runs r-now)) pr "BOXP-1")
+              descs (map :description (mapcat :items (:runs h)))]
+          (is (= ["別票で見つけた欠陥" "同じ票の指摘"] descs) "time order across tickets")
+          (is (= [head-a head-c] (map :head (:runs h))))
+          (is (= [r2] (map :run-id (:gaps h))))
+          (is (not-any? #(str/includes? % "OTHER-PR") descs)))))))
+
+(deftest long-description-is-not-cut
+  (let [tail-cond "末尾にある再現条件XYZ"
+        desc (str (apply str (repeat 600 "y")) " " tail-cond)
+        md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
+                                       :items [{:id "H1" :severity "P1" :location (str (apply str (repeat 450 "l")) "LOC-END")
+                                                :description desc}]}]
+                               :gaps []}
+                              {:head head-now})]
+    (is (str/includes? md tail-cond))
+    (is (str/includes? md "LOC-END"))))
+
+(deftest every-prior-finding-must-be-confirmed
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (standard-history! runs)
+      (let [review (fn [out]
+                     (let [captured (atom nil)]
+                       (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                                     p/process (fake-review captured out)]
+                         (assoc (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})
+                                :prompt (get-in @captured [:opts :in])))))]
+        (testing "clean without PRIOR lines while H1..H4 exist: cannot be judged"
+          (let [r (review "CODEX_REVIEW_RESULT: clean\n")]
+            (is (false? (:ok? r)))
+            (is (= :invalid-output (:failure-kind r)))
+            (is (= "prior-missing" (:review-judgment-failure r)))))
+        (testing "one PRIOR line missing (H3): cannot be judged"
+          (let [r (review (str/replace all-prior-clean #"CODEX_REVIEW_PRIOR: H3[^\n]*\n" ""))]
+            (is (= "prior-missing" (:review-judgment-failure r)))))
+        (testing "every Hn confirmed: passes"
+          (let [r (review all-prior-clean)]
+            (is (:ok? r))
+            (testing "the base contract allows PRIOR lines with a clean result (no contradiction)"
+              (is (re-find #"clean result[^\n]*CODEX_REVIEW_PRIOR" (:prompt r))))))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

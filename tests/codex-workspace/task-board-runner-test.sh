@@ -323,7 +323,8 @@ if [[ "$1 $2" == "pr view" && "$3" =~ ^https://github.com/boxp/example/pull/[0-9
   "isDraft": ${draft},
   "mergeStateStatus": "${merge_state}",
   "statusCheckRollup": ${checks},
-  "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "baseRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 }
 JSON
   exit 0
@@ -342,6 +343,12 @@ fi
 
 if [[ "$1" == "api" && "$2" =~ ^repos/boxp/(example|arch)$ && "$*" == *".default_branch"* ]]; then
   printf '%s\n' "${GH_FAKE_DEFAULT_BRANCH:-main}"
+  exit 0
+fi
+
+# BOXP-935: the review diff pinned to the base...head SHAs of the PR view above.
+if [[ "$1" == "api" && "$2" =~ ^repos/boxp/(example|arch)/compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}$ && "$*" == *"application/vnd.github.v3.diff"* ]]; then
+  printf "%s\n" "${GH_FAKE_DIFF:-diff --git a/file b/file}"
   exit 0
 fi
 

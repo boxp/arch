@@ -287,12 +287,12 @@
 
 (deftest gate-passes-ticket
   (let [seen (atom [])]
-    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head (pr-head-oid url)})
+    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head (pr-head-oid url) :base "2222222222222222222222222222222222222222"})
                   pr-head-oid (fn [_] "1111111111111111111111111111111111111111")
                   run-codex-review! (fn [_ url & [opts]] (swap! seen conj [url opts]) {:ok? true :gate-results []})]
       (review-gate! "/tmp/x" (str "done " arch-pr " " dot-pr) "BOXP-1")
-      (is (= [[arch-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr] :head "1111111111111111111111111111111111111111"}]
-              [dot-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr] :head "1111111111111111111111111111111111111111"}]] @seen)))))
+      (is (= [[arch-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr] :head "1111111111111111111111111111111111111111" :base "2222222222222222222222222222222222222222"}]
+              [dot-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr] :head "1111111111111111111111111111111111111111" :base "2222222222222222222222222222222222222222"}]] @seen)))))
 
 (deftest notes-tail-redacted-before-cut
   (testing "rule 3: a PEM block whose BEGIN line falls outside the last 12 Notes lines is still redacted"
