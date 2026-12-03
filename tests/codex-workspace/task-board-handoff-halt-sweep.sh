@@ -33,6 +33,16 @@ transitions=("$@")
 failures=0
 combos=0
 
+fakes_only() {
+  local a
+  for a in codex claude; do
+    [[ "$(PATH="$1:$PATH" command -v "${a}")" == "$1/${a}" ]] || {
+      echo "refusing: ${a} is not the fake in $1" >&2
+      exit 3
+    }
+  done
+}
+
 owner() { env -u CODEX_TASK_BOARD_RUN_ID -u CODEX_TASK_BOARD_TICKET "$@"; }
 
 setup() {
@@ -73,7 +83,7 @@ owner_op() {
   esac
 }
 
-started_agents() { grep -o 'started from [A-Za-z]* with action [a-z-]* using [A-Za-z0-9._-]*' "$1/Tickets/${id}.md" | awk '{print $NF}'; }
+started_agents() { grep -o 'started from [A-Za-z]* with action [a-z-]* using [A-Za-z0-9._-]*' "$1/Tickets/${id}.md" | awk '{sub(/\.$/, "", $NF); print $NF}'; }
 
 check() {
   local tr="$1" n="$2" op="$3" vault="$4" state="$5" snap_assignee="$6" label="$7"
@@ -112,17 +122,21 @@ check() {
   if ((${#why[@]})); then
     failures=$((failures + 1))
     printf 'FAIL %s N=%s op=%s: %s\n' "${tr}" "${n}" "${op}" "$(IFS='; '; echo "${why[*]}")"
+    return 1
   fi
 }
 
 run_combo() {
   local tr="$1" n="$2" op="$3" tmp vault state label snap k
-  why=()
   tmp="$(mktemp -d)"
   vault="${tmp}/vault"
   state="${tmp}/state"
   mkdir -p "${tmp}/bin"
   make_fake_codex "${tmp}/bin"
+  # Never the real claude CLI: claude-* assignees (the reassignment) run this fake.
+  make_fake_claude "${tmp}/bin"
+  export CODEX_TASK_BOARD_CLAUDE_BIN="${tmp}/bin/claude"
+  fakes_only "${tmp}/bin"
   setup "${tr}" "${vault}" "${state}"
   PATH="${tmp}/bin:$PATH" CODEX_TASK_BOARD_TEST_HALT_AT_WRITE="${n}" CODEX_FAKE_HOOK="$(worker_hook "${tr}" "${vault}")" \
     CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${vault}" "${state}" env >"${tmp}/halt" 2>&1
@@ -134,10 +148,12 @@ run_combo() {
     sleep 1
     PATH="${tmp}/bin:$PATH" CODEX_TASK_BOARD_LOCK_STALE_SECONDS=0 \
       CODEX_FAKE_MESSAGE=$'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: owner-decision' \
+      CLAUDE_FAKE_MESSAGE=$'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: owner-decision' \
       run_tick "${vault}" "${state}" env >"${tmp}/tick${k}" 2>&1
   done
-  check "${tr}" "${n}" "${op}" "${vault}" "${state}" "${snap}" "${label}"
-  if ((${#why[@]})) && [[ -n "${KEEP_FAILED:-}" ]]; then
+  local failed=0
+  check "${tr}" "${n}" "${op}" "${vault}" "${state}" "${snap}" "${label}" || failed=1
+  if ((failed)) && [[ -n "${KEEP_FAILED:-}" ]]; then
     echo "  kept ${tmp}"
   else
     rm -rf "${tmp}"
@@ -156,6 +172,10 @@ for tr in "${transitions[@]}"; do
   tmp="$(mktemp -d)"
   mkdir -p "${tmp}/bin"
   make_fake_codex "${tmp}/bin"
+  # Never the real claude CLI: claude-* assignees (the reassignment) run this fake.
+  make_fake_claude "${tmp}/bin"
+  export CODEX_TASK_BOARD_CLAUDE_BIN="${tmp}/bin/claude"
+  fakes_only "${tmp}/bin"
   setup "${tr}" "${tmp}/vault" "${tmp}/state"
   PATH="${tmp}/bin:$PATH" CODEX_TASK_BOARD_TEST_HALT_TRACE="${tmp}/trace" CODEX_FAKE_HOOK="$(worker_hook "${tr}" "${tmp}/vault")" \
     CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${tmp}/vault" "${tmp}/state" env >"${tmp}/log" 2>&1
