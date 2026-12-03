@@ -44,7 +44,7 @@ lineage 図、全体図、portfolio のサムネイルを実構成に追従さ�
    **コミット対象が無い場合:** 票の担当が live の項目 (`+live:` `-live:` `!live`) だけで図へ反映しない票は、`iac-baseline` も PR も要りません。IaC の担当があっても、作ったファイルが今の `iac-baseline.json` と同じでサムネイルも変わらなければ PR を作りません。どちらも `git status` でコミット対象が無いことと、その理由を Notes に残して 7 へ進みます。
 
    collect 結果に解析できない manifest や収集異常 (件数不足など) があれば、`iac-baseline` は基準を書かずに止まります。collect を直してからやり直します。
-7. live の差分を担当していて反映しない場合は `refresh.bb live-candidate --ticket BOXP-N <新しい snapshot>` で候補を作ります (反映した場合は promote が作ります)。候補は票ごとの `live-candidate-BOXP-N.json` で、accept はこの票の担当分だけを基準へ足し引きします。そのあと `refresh.bb accept --ticket BOXP-N` を実行します。 done にした票は accept できません。
+7. live の差分を担当していて反映しない場合は `refresh.bb live-candidate --ticket BOXP-N <新しい snapshot>` で候補を作ります (反映した場合は promote が作ります)。候補は票ごとの `live-candidate-BOXP-N.json` で、accept はこの票の担当分だけを基準へ足し引きします。そのあと `refresh.bb accept --ticket BOXP-N` を実行します。 done にした票は accept できません。 accept が途中で失敗・停止したら、同じ `refresh.bb accept --ticket BOXP-N` を再実行します (受入の記録を先に書くので、再試行で残りを完了します)。
 8. `gh workflow run schedule-infra-diagram-refresh.yml -R boxp/arch` を実行し、完了後に `refresh.bb tick` と `refresh.bb status` で、この票の `accepted[].residual` が空 (`[]`) になったことを確かめてから done にします。`unchecked` は受入後の成功した比較がまだ来ていない状態 (失敗した run は数えません) で、成功ではありません。他の票の担当分は残っていて構いません。
 
 ## 図の規則
@@ -85,7 +85,9 @@ public repo (arch、lolice) の IaC にある要素と既に公開済みの要�
 | 票の Markdown を消した | 担当を手放し、差分が残っていれば次の回で新しい票になります。vault の Tickets が見えないときは手放しません | 不要です |
 | 受入後も担当が差分に残った | 受入済みの票へ戻さず、次の回で新しい票にします。同じ差分が上限回数残れば自動起票を止めて通知します | 残った理由を新しい票で調べます |
 | 起票の失敗 | state を保存しないので、次の tick が同じ回をやり直します。起票回数も進みません | 不要です |
-| 同じ差分のチケットが 2 回閉じても基準が進まない | 自動起票を止め、Backlog に通知カードを置きます | 基準を直してから `refresh.bb accept --ticket <その差分を担当する票>`、または state の `:suppressed` を消します |
+| vault の `Tickets` が見えない | tick は何も保存せずに失敗します。担当、旧 `:active`、CI run の読取は変わりません | vault の同期を確認します |
+| 受入前に作られた CI run を受入後に読んだ | 受入後の確認にならないので、受入した票の担当で新しい票を作りません | 不要です |
+| 同じ差分のチケットが 2 回続けて閉じても基準が進まない (受入後の比較で解消した回は数えません) | 自動起票を止め、Backlog に通知カードを置きます | 基準を直してから `refresh.bb accept --ticket <その差分を担当する票>`、または state の `:suppressed` を消します |
 | tick の前に複数の run が完了した、または ID の順と完了の順が違う | 読んだ run の ID を記録し、未読の run を古い順にすべて読みます。後から完了した古い run も読み、その失敗は報告します。古い run の成功は新しい run の差分を巻き戻しません。同じ tick で失敗の後に成功を読んでも、失敗を報告します。後から完了した canary が通常 run の差分や失敗を隠しません | 不要です |
 | tick が長く止まり、その間に 30 件より多くの run が完了した | 未完了だった最小の run、または前回見た最大の run まで遡れるよう、一覧の取得件数を 1000 件まで倍に増やします。1000 件でも届かなければ、読めなかった範囲を `ci:run-backlog` の異常としてチケットにします | workflow の run 一覧で範囲内の失敗を確認します |
 | CI の成功が 36 時間無い | 欠測として異常のチケットを作ります | workflow の状態を確認します |

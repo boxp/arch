@@ -438,30 +438,45 @@
       (write-open! {:ticket ticket :key key :claims (signal-items (signals s))}))
     (dissoc s :active)))
 
+(defn require-tickets-dir!
+  "vault の Tickets が見えない tick は、票の有無を判断できないので何も保存せずに失敗する。
+  旧 :active を担当へ移さずに消したり、開いている票の担当を手放したり、CI run を読み済みにしたりしない。"
+  []
+  (when-not (tickets-dir-present?)
+    (throw (ex-info (str "Tickets directory is not visible: " (fs/path (vault) "Tickets")) {}))))
+
 (defn restore-pending!
-  "前の起票が担当を書く前に止まっていたら、key で見つけた票へ担当と起票回数を戻す。票が無ければ起票前に止まったので捨てる。"
+  "前の tick が起票してから state を保存する前に止まっていたら、key で見つけた票へ担当を戻し、起票回数を戻す。
+  起票回数は票が閉じていても戻す (2 枚目を閉じた後に 3 枚目を作らない)。票が無ければ起票前に止まったので何もしない。
+  pending は tick が state を保存した後に消す。"
   [s]
   (if-not (fs/exists? (pending-path))
     s
-    (let [{:keys [key claims filed]} (edn/read-string (slurp (pending-path)))
-          id (and key (adoptable-ticket s key))
-          s (if (and id (not (fs/exists? (open-path id))))
-              (do (write-open! {:ticket id :key key :claims claims})
-                  (cond-> s filed (update-in [:filed key] (fnil max 1) filed)))
-              s)]
-      (fs/delete-if-exists (pending-path))
-      s)))
+    (let [{:keys [key claims filed before]} (edn/read-string (slurp (pending-path)))
+          ;; 起票に失敗した pending の起票回数は戻さない。pending を書いた時点に無かった同じ key の票があれば起票済み。
+          filed? (and key (seq (remove (set before) (tickets-by-key key))))
+          id (and key (adoptable-ticket s key))]
+      (when (and id (not (fs/exists? (open-path id))))
+        (write-open! {:ticket id :key key :claims claims}))
+      (cond-> s (and filed? filed) (update-in [:filed key] (fnil max 1) filed)))))
+
+(defn awaiting-verification
+  "受入後の成功した比較をまだ待っている担当。受入前の比較 (受入前に作られた CI run など) で別票にしない。"
+  [s]
+  (set (mapcat (fn [{:keys [claims ci-residual live-residual]}]
+                 (concat (when-not ci-residual (remove live-source? claims))
+                         (when-not live-residual (filter live-source? claims))))
+               (:accepted s))))
 
 (defn dispatch-signal
   "回の差分から、開いている票の担当を引いた残り (U) だけで票を 1 枚作る。古い票へ追記しない。
   止まって再開しても U と key が同じになるので、key で既存の票を見つけて二重に起票しない。"
   [s]
-  (let [s (restore-pending! s)
-        sig (signals s)
+  (let [sig (signals s)
         opened (read-open)
         closed (filter #(released? (:ticket %)) opened)
         _ (doseq [o closed] (drop-open! (:ticket o)))
-        claimed (set (mapcat :claims (remove (set closed) opened)))
+        claimed (into (awaiting-verification s) (mapcat :claims (remove (set closed) opened)))
         u (vec (remove claimed (signal-items sig)))
         key (items-key u)]
     (cond
@@ -475,10 +490,10 @@
       (let [sub (restrict sig u)
             ;; 起票に失敗したら例外で抜け、state (起票回数と CI run の読取) を保存しない。次の tick が同じ回をやり直す。
             file! (fn [s]
-                    (spit-atomic! (pending-path) (pr-str {:key key :claims u :filed (get-in s [:filed key])}))
+                    (spit-atomic! (pending-path) (pr-str {:key key :claims u :filed (get-in s [:filed key]) :before (vec (tickets-by-key key))}))
+                    ;; pending は tick が state (起票回数) を保存した後に消す
                     (let [id (create-ticket! s key sub)]
                       (write-open! {:ticket id :key key :claims u})
-                      (fs/delete-if-exists (pending-path))
                       (assoc s :last-result "filed")))]
         (if-let [existing (adoptable-ticket s key)]
           (do (write-open! {:ticket existing :key key :claims u})
@@ -513,20 +528,28 @@
 (defn live-verified? [s {:keys [at]}]
   (boolean (and (get-in s [:live :result]) (after? (get-in s [:live :last-success-at]) at))))
 
+(declare residual)
+
 (defn observe-residuals
   "受入後の成功した比較が来るたびに、票の担当のうち差分に残る項目を比較元ごとに記録する。
-  別の票の accept が共有の比較結果を消しても、記録した結果は消えない。"
+  別の票の accept が共有の比較結果を消しても、記録した結果は消えない。
+  担当がすべて解消したと確かめた票の key は、起票回数を戻す (起票上限は未解消のまま続いた回数で数える)。"
   [s]
-  (let [items (set (signal-items (signals s)))]
-    (update s :accepted
-            (fn [xs]
-              (mapv (fn [a]
-                      (let [ci-claims (remove live-source? (:claims a))
-                            live-claims (filter live-source? (:claims a))]
-                        (cond-> a
-                          (and (seq ci-claims) (ci-verified? s a)) (assoc :ci-residual (vec (filter items ci-claims)))
-                          (and (seq live-claims) (live-verified? s a)) (assoc :live-residual (vec (filter items live-claims))))))
-                    xs)))))
+  (let [items (set (signal-items (signals s)))
+        s (update s :accepted
+                  (fn [xs]
+                    (mapv (fn [a]
+                            (let [ci-claims (remove live-source? (:claims a))
+                                  live-claims (filter live-source? (:claims a))
+                                  a (cond-> a
+                                      (and (seq ci-claims) (ci-verified? s a)) (assoc :ci-residual (vec (filter items ci-claims)))
+                                      (and (seq live-claims) (live-verified? s a)) (assoc :live-residual (vec (filter items live-claims))))]
+                              (cond-> a (= [] (residual s a)) (assoc :resolved true))))
+                          xs)))
+        resolved (keep #(when (and (:resolved %) (:key %)) (:key %)) (:accepted s))]
+    (cond-> s
+      (seq resolved) (update :filed #(apply dissoc % resolved))
+      (some #(= (get-in s [:suppressed :key]) %) resolved) (assoc :suppressed nil))))
 
 (defn residual
   "受入後に来た成功した比較で、受け入れた票の担当がまだ差分に残っているか。比較元のどれかがまだなら unchecked。"
@@ -585,10 +608,13 @@
 (defn tick! []
   (with-lock
     (fn []
+      (require-tickets-dir!)
       (let [s0 (read-state)
             s0 (cond-> s0 (nil? (:started-at s0)) (assoc :started-at (str (now))))
             ;; 旧 state の処理中票は、今回の入力を読む前の差分を担当として移す
             s0 (migrate-legacy s0)
+            ;; 前の tick が起票後 state を保存する前に止まっていれば、担当と起票回数を戻す
+            s0 (restore-pending! s0)
             before-live (get-in s0 [:live :attempted-at])
             s1 (observe-residuals (observe-live (observe-ci s0)))
             ;; canary は状態の確認だけ。前の未解決の差分を再起票や集約へ回さない。
@@ -600,6 +626,8 @@
                  (assoc s1 :last-result "no-new-input"))
             s3 (assoc s2 :last-tick-at (str (now)))]
         (write-state! s3)
+        ;; 起票回数を state に保存してから消す
+        (fs/delete-if-exists (pending-path))
         (write-status!)
         (println "tick:" (:last-result s3) (str/join "," (map :ticket (read-open))))))))
 
@@ -622,16 +650,37 @@
 
 (defn find-open [ticket] (some #(when (= ticket (:ticket %)) %) (read-open)))
 
+(defn stop-point!
+  "試験で accept の途中停止を再現する。"
+  [step]
+  (when (= step (System/getenv "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER"))
+    (throw (ex-info (str "stopped after " step) {}))))
+
+(defn drop-candidates! [ticket]
+  ;; 旧形式の候補は、この票のもの、または開いている票のものでなければ消す (他の開いている票の候補は残す)
+  (fs/delete-if-exists (candidate-path ticket))
+  (when (fs/exists? (live-candidate-path))
+    (let [owner (:ticket (read-json (live-candidate-path)))]
+      (when (or (= owner ticket) (not (find-open owner)))
+        (fs/delete-if-exists (live-candidate-path))))))
+
 (defn accept!
   "配備を確認した agent だけが呼ぶ。票の担当分だけ live の基準を進める。IaC の基準は iac-baseline で作った PR の merge で進む。"
   [ticket]
   (with-lock
     (fn []
       (let [s (read-state)
-            o (find-open ticket)]
+            o (find-open ticket)
+            recorded? (some #(= ticket (:ticket %)) (:accepted s))]
+        ;; 受入を記録し担当を外した後に止まった再試行は、残りの片付けだけ行う
+        (when (and (not o) recorded?)
+          (drop-candidates! ticket)
+          (write-status!)
+          (println "already accepted" ticket))
         ;; System/exit だと lock を残すので例外で抜ける
-        (when-not o
+        (when-not (or o recorded?)
           (throw (ex-info (str "not an open ticket: " ticket " open=" (str/join "," (map :ticket (read-open)))) {})))
+        (when o
         ;; Done にした票は、次の tick が担当を外す前でも受け入れない
         (when (closed-status? (ticket-status ticket))
           (throw (ex-info (str "ticket is done or missing: " ticket) {})))
@@ -640,32 +689,33 @@
           ;; 監査していない live の値で基準を進めない。候補は監査した snapshot から agent が作る。
           (when (and (seq live-claims) (nil? cand))
             (throw (ex-info (str "live has a diff but no candidate for " ticket ": run live-candidate with the audited snapshot") {})))
+          ;; 基準より先に受入を記録する。どこで止まっても、担当ファイルが残るので再試行で残りを行える。
+          ;; 結果を捨てるだけで、差分が解消したとは決めない。次の比較で担当が残れば residual に出る。
+          (write-state! (-> s
+                            (assoc-in [:ci :result] nil)
+                            (assoc-in [:live :result] nil)
+                            (assoc-in [:ci :failure] nil)
+                            (assoc-in [:live :failure] nil)
+                            (assoc-in [:live :failures] 0)
+                            ;; 次の tick で live を比べ直す
+                            (assoc-in [:live :attempted-at] nil)
+                            ;; 再試行は同じ票の記録を置き換え、受入時刻を新しくする
+                            (update :accepted #(vec (take-last 20 (conj (vec (remove (fn [a] (= ticket (:ticket a))) %))
+                                                                        {:ticket ticket :key (:key o) :at (str (now)) :claims (:claims o)
+                                                                         :ci-run-id (get-in s [:ci :input-run-id])}))))
+                            (assoc :suppressed nil :last-accepted {:ticket ticket :at (str (now))})))
+          (stop-point! "state")
           (when (and cand (seq live-claims))
             (let [base (if (fs/exists? (live-baseline-path)) (:facts (read-json (live-baseline-path))) [])
                   tmp (str (live-baseline-path) ".tmp")]
               (write-json! tmp {:schema 1 :ticket ticket :facts (apply-claims base live-claims (:facts cand))})
               (fs/move tmp (live-baseline-path) {:replace-existing true :atomic-move true})))
-          ;; 旧形式の候補は、この票のもの、または開いている票のものでなければ消す (他の開いている票の候補は残す)
-          (fs/delete-if-exists (candidate-path ticket))
-          (when (fs/exists? (live-candidate-path))
-            (let [owner (:ticket (read-json (live-candidate-path)))]
-              (when (or (= owner ticket) (not (find-open owner)))
-                (fs/delete-if-exists (live-candidate-path))))))
-        (drop-open! ticket)
-        ;; 結果を捨てるだけで、差分が解消したとは決めない。次の比較で担当が残れば residual に出る。
-        (write-state! (-> s
-                          (assoc-in [:ci :result] nil)
-                          (assoc-in [:live :result] nil)
-                          (assoc-in [:ci :failure] nil)
-                          (assoc-in [:live :failure] nil)
-                          (assoc-in [:live :failures] 0)
-                          ;; 次の tick で live を比べ直す
-                          (assoc-in [:live :attempted-at] nil)
-                          (update :accepted #(vec (take-last 20 (conj (vec %) {:ticket ticket :at (str (now)) :claims (:claims o)
-                                                                               :ci-run-id (get-in s [:ci :input-run-id])}))))
-                          (assoc :suppressed nil :last-accepted {:ticket ticket :at (str (now))})))
+          (stop-point! "baseline")
+          (drop-open! ticket)
+          (stop-point! "drop-open")
+          (drop-candidates! ticket))
         (write-status!)
-        (println "accepted" ticket)))))
+        (println "accepted" ticket))))))
 
 (defn claims-of [ticket]
   (or (:claims (find-open ticket))
