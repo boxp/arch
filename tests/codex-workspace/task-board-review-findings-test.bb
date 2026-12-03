@@ -189,6 +189,10 @@
                   record-pr-gate-failure! (fn [_ _ _ g] g)
                   clear-pr-gate-retries! (fn [& _] nil)
                   reserve-gate-budget-run! (fn [& _] true)
+                  ;; BOXP-826: these harnesses test the lifecycle order, not the assignment check.
+                  end-assignment-transition (fn [_ _ revision _] (if revision {:kind :superseded :revision revision} {:kind :normal}))
+                  pending-assignment-check? (fn [_] false)
+                  start-state-current? (fn [& _] true)
                   log! (fn [& _] nil)
                   run-agent! (fn [& _] {:exit 0 :result "continue" :run-id (:run-id lock) :dir "/nonexistent"
                                         :last-message url :idle-timeout? false :shutdown? false})
