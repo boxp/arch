@@ -131,6 +131,7 @@ jobs:
           time bb tests/codex-workspace/task-board-todos-test.bb
           time bb tests/codex-workspace/task-board-same-file-review-test.bb
           time bb tests/codex-workspace/task-board-review-context-test.bb
+          time bb tests/codex-workspace/task-board-review-criteria-test.bb
           time bb tests/codex-workspace/task-board-runner-boundary-test.bb
           time bb tests/codex-workspace/task-board-agent-plugins-test.bb
           time bb tests/codex-workspace/task-board-codex-plugins-test.bb
