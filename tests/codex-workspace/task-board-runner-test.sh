@@ -4189,6 +4189,7 @@ test_prune_workspaces() {
   git clone -q "${source}" "${ws}/BOXP-362/${old}/scratch/clone"
   git -C "${ws}/BOXP-362/${old}/scratch/clone" remote set-url origin git@github.com:boxp/example.git
   mkdir -p "${ws}/BOXP-362/${old}/tmp/empty" "${tmp}/gitwrap"
+  # shellcheck disable=SC2016
   printf '#!/usr/bin/env bash\nif [[ " $* " == *" worktree remove "* && -n "${LATE_WRITE:-}" ]]; then mkdir -p "$(dirname "${LATE_WRITE}")"; printf late >"${LATE_WRITE}"; fi\nexec %q "$@"\n' "$(command -v git)" >"${tmp}/gitwrap/git"
   chmod +x "${tmp}/gitwrap/git"
   PATH="${tmp}/gitwrap:${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" LATE_WRITE="${ws}/BOXP-362/${old}/evidence/late.txt" \
