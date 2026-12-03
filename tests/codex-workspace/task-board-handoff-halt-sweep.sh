@@ -135,7 +135,7 @@ check() {
 }
 
 run_combo() {
-  local tr="$1" n="$2" op="$3" tmp vault state label snap k in_run
+  local tr="$1" n="$2" op="$3" tmp vault state label snap k in_run halt_rc failed=0
   tmp="$(mktemp -d)"
   vault="${tmp}/vault"
   state="${tmp}/state"
@@ -148,6 +148,13 @@ run_combo() {
   setup "${tr}" "${vault}" "${state}"
   PATH="${tmp}/bin:$PATH" CODEX_TASK_BOARD_TEST_HALT_AT_WRITE="${n}" CODEX_FAKE_HOOK="$(worker_hook "${tr}" "${vault}")" \
   CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${vault}" "${state}" env >"${tmp}/halt" 2>&1
+  halt_rc=$?
+  # The stop must really happen (the runner halts with 137); otherwise the
+  # combination is unverified and must not count as passing.
+  if ((halt_rc != 137)); then
+    printf 'FAIL %s N=%s op=%s: halt tick exited %s, not the stop (137)\n' "${tr}" "${n}" "${op}" "${halt_rc}"
+    failed=1
+  fi
   label="$(find "${state}/runs/${id}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | head -1)"
   started_agents "${vault}" | wc -l >"${state}/.starts-before"
   in_run="$([[ -e "${state}/assignment-runs/${id}.edn" ]] && echo yes || echo no)"
@@ -160,19 +167,23 @@ run_combo() {
       CLAUDE_FAKE_MESSAGE=$'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: owner-decision' \
       run_tick "${vault}" "${state}" env >"${tmp}/tick${k}" 2>&1
   done
-  local failed=0
   check "${tr}" "${n}" "${op}" "${vault}" "${state}" "${snap}" "${label}" "${in_run}" || failed=1
   if ((failed)) && [[ -n "${KEEP_FAILED:-}" ]]; then
     echo "  kept ${tmp}"
   else
     rm -rf "${tmp}"
   fi
+  return "${failed}"
 }
 
 # Internal entry for one combination (used by the parallel driver below).
 if [[ "${1:-}" == --combo ]]; then
-  run_combo "$2" "$3" "$4"
-  exit 0
+  # A child that aborts (e.g. exit 3 from fakes_only) also counts as failing.
+  (run_combo "$2" "$3" "$4")
+  rc=$?
+  ((rc == 0)) && exit 0
+  ((rc == 1)) || printf 'FAIL %s N=%s op=%s: combination aborted (exit %s)\n' "$2" "$3" "$4" "${rc}"
+  exit 1
 fi
 
 jobs_max="${SWEEP_JOBS:-4}"
@@ -204,8 +215,14 @@ done
 combos="$(wc -l <"${SWEEP_LIST}")"
 [[ -z "${SWEEP_COUNT_ONLY:-}" ]] || exit 0
 results="$(xargs -P "${jobs_max}" -L 1 "${BASH_SOURCE[0]}" --combo <"${SWEEP_LIST}")"
+xargs_rc=$?
 rm -f "${SWEEP_LIST}"
 [[ -z "${results}" ]] || printf '%s\n' "${results}"
 failures="$(grep -c '^FAIL' <<<"${results}")"
+# xargs exits non-zero when any child failed or was killed: never report 0 then.
+if ((xargs_rc != 0 && failures == 0)); then
+  echo "FAIL xargs exited ${xargs_rc} with no FAIL line"
+  failures=1
+fi
 echo "sweep: ${combos} combinations, ${failures} failing"
 ((failures == 0))
