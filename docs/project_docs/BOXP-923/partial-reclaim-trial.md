@@ -22,6 +22,7 @@
   - 無視対象のファイルは node_modules なども含め一つでもあればクローンを K2 にしない（手で置いたファイルの再生成の根拠が無い）。
   - 権限が checkout で戻る形（100644 は rw-r--r--、100755 は rwxr-xr-x）と完全に一致しないファイルは K1 に入れず、そのクローンは K2 にしない。
   - 最後の run の途中で時間上限に達したら `:done` でなく `:budget` を記録する。
+  - gate 2回目（P1 4件）: 証明を git の正規化後の clean でなく bytes に寄せた。K2 は HEAD の追跡ファイルが全部 K1 の基準で証明できるときだけ（変換属性・symlink・submodule があれば保護 `tracked-not-proven`）。K1 は作業ツリーと HEAD（`check-attr --source`）両方の変換属性を見る。`.git` の `info/`・`hooks/`・`description` は既定テンプレートと bytes 一致、`branches/` は空、`COMMIT_EDITMSG` は HEAD の message と一致、`ORIG_HEAD`・`FETCH_HEAD` の commit は GitHub にあること（`git-dir-not-template`）。fsck は `--no-reflogs`（reflog にだけある commit を保護）。ファイル走査の find にも残り時間を上限として渡し、時間切れは `:budget`。
 
 ## 確かめ方
 

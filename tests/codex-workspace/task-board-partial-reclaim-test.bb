@@ -39,6 +39,9 @@
     (spit (str (fs/path seed ".gitignore")) "secret.env\nnode_modules/\n")
     (spit (str (fs/path seed "run.sh")) "#!/bin/sh\n") (fs/set-posix-file-permissions (fs/path seed "run.sh") "rwxr-xr-x")
     (sh seed "git" "add" ".") (sh seed "git" "commit" "-qm" "seed") (sh seed "git" "push" "-q" (str origin) "main")
+    ;; Branch plain: no line-ending attributes, so a clean clone of it can be K2.
+    (sh seed "git" "checkout" "-qb" "plain") (sh seed "git" "rm" "-q" "crlf.txt" ".gitattributes") (sh seed "git" "commit" "-qm" "plain")
+    (sh seed "git" "push" "-q" (str origin) "plain")
     ;; GitHub: ls-remote answers from the bare repository, gh knows its commits.
     (script! (fs/path bin "git") (str "#!/bin/sh\ncase \" $* \" in *' ls-remote origin '*) echo 'ls-remote read the clone config' >&2; exit 2 ;; *' ls-remote https://github.com/boxp/example.git '*) [ \"$PWD\" = / ] || exit 3; exec " real-git " ls-remote " origin " ;; esac\nexec " real-git " \"$@\"\n"))
     (script! (fs/path bin "gh") (str "#!/bin/sh\nsha=$(printf %s \"$2\" | sed 's#.*/commits/##')\nif " real-git " --git-dir=" origin " cat-file -e \"$sha^{commit}\" 2>/dev/null; then echo \"$sha\"; else echo 'HTTP 404' >&2; exit 1; fi\n"))
@@ -50,10 +53,10 @@
   (spit (str (fs/path vault "Tickets" (str id ".md"))) (str "---\nid: " id "\nstatus: " status "\nclosed: " closed "\n---\n"))
   (doseq [r [new-1 new-2 old]] (fs/create-dirs (fs/path state "workspaces" id r))))
 
-(defn clone! [{:keys [origin state]} id run rel]
+(defn clone! [{:keys [origin state]} id run rel & [branch]]
   (let [dir (fs/path state "workspaces" id run rel)]
     (fs/create-dirs (fs/parent dir))
-    (sh "/" "git" "clone" "-q" "--no-hardlinks" (str origin) (str dir))
+    (sh "/" "git" "clone" "-q" "--no-hardlinks" "-b" (or branch "main") (str origin) (str dir))
     (sh dir "git" "remote" "set-url" "origin" "https://github.com/boxp/example.git")
     (doseq [hook (fs/glob (fs/path dir ".git" "hooks") "*")] (fs/delete hook))
     dir))
@@ -105,7 +108,7 @@
   (let [f (fixture)
         clone (fn [id] (ticket! f id "ready" "") (clone! f id old "repo"))]
     (ticket! f "BOXP-1" "ready" "")
-    (clone! f "BOXP-1" old "repo") (clone! f "BOXP-1" new-1 "repo")
+    (clone! f "BOXP-1" old "repo" "plain") (clone! f "BOXP-1" new-1 "repo")
     (spit (str (fs/path (:state f) "workspaces" "BOXP-1" old "note.md")) "unique\n")
     ;; The two classes TD-02 corrected.
     (let [co (clone "BOXP-2")] (spit (str (fs/path co "a.txt")) "only here\n") (sh co "git" "add" "a.txt") (sh co "git" "reset" "-q" "--hard"))
@@ -131,11 +134,20 @@
     (let [co (clone "BOXP-18")] (sh co "git" "update-index" "--assume-unchanged" "a.txt") (spit (str (fs/path co "a.txt")) "edited\n"))
     (let [co (clone "BOXP-19")] (fs/create-dirs (fs/path co "node_modules")) (spit (str (fs/path co "node_modules" "local.js")) "mine\n"))
     (let [co (clone "BOXP-20")] (fs/set-posix-file-permissions (fs/path co "a.txt") "rw-------"))
+    ;; Gate findings on arch#16012, round 2: byte-level proof and .git contents.
+    (clone "BOXP-21") ; clean, but crlf.txt is converted on checkout: not proven byte for byte
+    (let [co (clone "BOXP-22")] (spit (str (fs/path co "crlf.txt")) "x\n"))
+    (let [co (clone "BOXP-23")] (spit (str (fs/path co ".gitattributes")) "") (spit (str (fs/path co "crlf.txt")) "x\n"))
+    (let [plain (fn [id] (ticket! f id "ready" "") (clone! f id old "repo" "plain"))]
+      (let [co (plain "BOXP-24")] (spit (str (fs/path co ".git" "info" "exclude")) "mine/\n" :append true))
+      (let [co (plain "BOXP-25")] (sh co "git" "commit" "-q" "--allow-empty" "-m" "unpushed") (sh co "git" "reset" "-q" "--hard" "HEAD~1") (fs/delete (fs/path co ".git" "ORIG_HEAD")) (fs/delete-if-exists (fs/path co ".git" "COMMIT_EDITMSG")))
+      (let [co (plain "BOXP-26")] (spit (str (fs/path co ".git" "COMMIT_EDITMSG")) "a draft only here\n"))
+      (let [co (plain "BOXP-27")] (spit (str (fs/path co ".git" "description")) "mine\n")))
     ;; Tracked files: local edit, chmod and converted line endings stay.
     (let [co (clone "BOXP-12")] (spit (str (fs/path co "b.txt")) "edited\n") (fs/set-posix-file-permissions (fs/path co "a.txt") "rwxr-xr-x"))
     ;; Done tickets: inside and past retention; a held one.
     (ticket! f "BOXP-13" "done" (str (java.time.LocalDate/now java.time.ZoneOffset/UTC))) (clone! f "BOXP-13" old "repo")
-    (ticket! f "BOXP-14" "done" "2020-01-01") (clone! f "BOXP-14" old "repo")
+    (ticket! f "BOXP-14" "done" "2020-01-01") (clone! f "BOXP-14" old "repo" "plain")
     (ticket! f "BOXP-15" "ready" "") (clone! f "BOXP-15" old "repo") (spit (str (fs/path (:state f) "locks" "BOXP-15.edn")) "broken")
     (let [before (snapshot f)
           report (trial! f)
@@ -147,12 +159,12 @@
       (is (= #{[:k2-clone "BOXP-1" "repo"] [:k2-clone "BOXP-14" "repo"]} (set (filter #(= :k2-clone (first %)) (keys got)))))
       (testing "tracked files of clones that stay"
         ;; a.txt b.txt .gitignore .gitattributes run.sh; crlf.txt is converted.
-        (doseq [[id n] {"BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3 "BOXP-16" 5 "BOXP-17" 5 "BOXP-18" 4 "BOXP-19" 5 "BOXP-20" 4}]
+        (doseq [[id n] {"BOXP-21" 5 "BOXP-22" 5 "BOXP-23" 4 "BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3 "BOXP-16" 5 "BOXP-17" 5 "BOXP-18" 4 "BOXP-19" 5 "BOXP-20" 4}]
           (is (= n (get got [:k1-tracked id "repo"])) id)))
       (doseq [id ["BOXP-3" "BOXP-4" "BOXP-13" "BOXP-15"]]
         (is (not-any? #(= id (second %)) (keys got)) (str id " is kept whole")))
       (doseq [reason ["run:kept-by-record" "run:latest-run" "run:done-within-retention" "run:locked" "outside-checkout" "hardlink"
-                      "git:unreachable-objects" "git:ref-not-on-github" "git:ignored-unproven" "git:symlink-dependency" "git:git-dir-unknown-entry" "git:git-config-unknown" "git:hidden-index-flags" "git:mode-not-restorable"]]
+                      "git:unreachable-objects" "git:ref-not-on-github" "git:ignored-unproven" "git:symlink-dependency" "git:git-dir-unknown-entry" "git:git-config-unknown" "git:hidden-index-flags" "git:mode-not-restorable" "git:tracked-not-proven" "git:git-dir-not-template"]]
         (is (pos? (get-in report [:protected reason :files] 0)) reason))
       (testing "unreadable records keep every run"
         (fs/delete (fs/path (:state f) "partial-reclaim-keep.txt"))
@@ -173,9 +185,11 @@
   (let [f (fixture) run (fs/path (:state f) "workspaces" "BOXP-1" old)]
     (spit (str (fs/path (:vault f) "Tickets" "BOXP-1.md")) "---\nid: BOXP-1\nstatus: ready\nclosed: \n---\n")
     (fs/create-dirs run) (spit (str (fs/path run "x")) "x\n")
-    (script! (fs/path (:bin f) "find") "#!/bin/sh\ncase \"$*\" in *-printf*) sleep 2 ;; esac\nexec /usr/bin/find \"$@\"\n")
+    (script! (fs/path (:bin f) "find") "#!/bin/sh\ncase \"$*\" in *-printf*) sleep 6 ;; esac\nexec /usr/bin/find \"$@\"\n")
     (let [report (trial! f {"CODEX_TASK_BOARD_PARTIAL_RECLAIM_BUDGET_SECONDS" "1"})]
       (is (= :budget (:status report)))
+      (is (< (:seconds report) 4) "the scan is cut at the budget, not run to its end")
+      (is (zero? (:errors report)))
       (is (zero? (:runs report))))))
 
 (deftest isolated-restore
@@ -183,7 +197,7 @@
   ;; back from GitHub's content only; every byte and mode must come back.
   (let [f (fixture)]
     (ticket! f "BOXP-1" "ready" "") (ticket! f "BOXP-2" "ready" "")
-    (let [k2 (clone! f "BOXP-1" old "repo") k1 (clone! f "BOXP-2" old "repo")]
+    (let [k2 (clone! f "BOXP-1" old "repo" "plain") k1 (clone! f "BOXP-2" old "repo")]
       (spit (str (fs/path k1 "b.txt")) "edited\n") (spit (str (fs/path k1 "mine.txt")) "mine\n")
       (let [got (found (trial! f))
             tree (fn [dir] (into {} (for [x (file-seq (fs/file dir)) :when (and (fs/regular-file? x) (not (str/includes? (str x) "/.git/")))]
@@ -194,7 +208,7 @@
         (is (= (count files) (get got [:k1-tracked "BOXP-2" "repo"])))
         (is (not (contains? files "b.txt")))
         (fs/delete-tree k2)
-        (sh "/" "git" "clone" "-q" (str (:origin f)) (str k2)) (sh k2 "git" "checkout" "-q" "--detach" head)
+        (sh "/" "git" "clone" "-q" "-b" "plain" (str (:origin f)) (str k2)) (sh k2 "git" "checkout" "-q" "--detach" head)
         (is (= k2-before (tree k2)))
         (doseq [x files] (fs/delete (fs/path k1 x)))
         (is (not= k1-before (tree k1)))
