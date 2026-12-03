@@ -281,5 +281,36 @@
         s (board-archive/summary lines (board-archive/plan-board lines p) p)]
     (is (= 0 (:moved s)))
     (is (= (:before s) (:after s)))))
+
+;; spec 5 (H1/H13): a card still anywhere on the board (e.g. inline Archive
+;; after an aborted pass whose month file was already written) is not Done
+;; through the archive copy.
+(deftest archived-copy-does-not-count-while-the-card-is-on-the-board
+  (let [tv (temp-vault (board :archive [(card "BOXP-6" "done" "2026-11-01" :rev R1)])
+                       {"BOXP-6" {:status "done" :board_rev R1}})]
+    (fs/create-dirs (fs/path (:vault tv) "Boards" "Task Board Archive"))
+    (spit (str (fs/path (:vault tv) "Boards" "Task Board Archive" "2026-11.md")) (str (card "BOXP-6" "done" "2026-11-01" :rev R1) "\n"))
+    (in-vault tv (is (= :waiting (wait-dependency-state "BOXP-6")) "inline Archive card + archive copy (aborted pass) still waits"))))
+
+(deftest aborted-pass-leaves-the-dependency-waiting
+  (let [tv (temp-vault sample-lines sample-fm)
+        orig-write write-lines!
+        n (atom 0)]
+    (in-vault tv
+      (with-redefs [write-lines! (fn [path lines]
+                                   (orig-write path lines)
+                                   ;; the sync rewrites the board right after the month file
+                                   (when (and (= 1 (swap! n inc)) (not= (str path) (str (board-path))))
+                                     (spit (str (board-path)) "- [ ] sync edit\n" :append true)))]
+        (is (= "board-changed" (:aborted (archive-board! "2026-12-03")))))
+      (is (= :waiting (wait-dependency-state "BOXP-1")) "card still on the board after the abort"))))
+
+;; spec 5: `rev::` inside the link title is not the card's revision.
+(deftest archived-rev-is-read-outside-the-link
+  (let [tv (temp-vault (board) {"BOXP-6" {:status "done" :board_rev R1}})
+        line (str "- [x] [[Tickets/BOXP-6|BOXP-6: rev::" R1 " t]] #ticket status::done priority::medium assignee::boxp rev::" R2 " done::2026-11-01")]
+    (fs/create-dirs (fs/path (:vault tv) "Boards" "Task Board Archive"))
+    (spit (str (fs/path (:vault tv) "Boards" "Task Board Archive" "2026-11.md")) (str line "\n"))
+    (in-vault tv (is (= :waiting (wait-dependency-state "BOXP-6")) "real rev R2 differs from the ticket R1"))))
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

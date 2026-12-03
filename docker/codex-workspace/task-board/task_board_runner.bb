@@ -7736,11 +7736,15 @@
              (or (str/blank? (:board_rev fm)) (nil? (card-rev card)) (= (:board_rev fm) (card-rev card))))
         :done
         ;; BOXP-976: a done card moved to `Boards/Task Board Archive/` is Done
-        ;; when no card is left on the board and the ticket is done with the
-        ;; same revision (a card missing for any other reason still waits).
+        ;; when no card of it is left anywhere on the board (any section,
+        ;; inline Archive included: an aborted pass leaves the card there with
+        ;; a copy in the month file) and the ticket is done with the same
+        ;; revision, read outside the `[[...]]` link (a card missing for any
+        ;; other reason still waits).
         (and (empty? cards) (= "done" (str/trim (str (:status fm))))
+             (not-any? #(and (card-line? %) (= id (ticket-id-from-card %))) (read-lines (board-path)))
              (when-let [archived (board-archive-fn 'archived-done-lines)]
-               (some #(let [rev (attr-value % "rev")]
+               (some #(let [rev ((board-archive-fn 'attr) % "rev")]
                         (or (nil? rev) (= (str/trim (str (:board_rev fm))) rev)))
                      (archived (vault) id))))
         :done
