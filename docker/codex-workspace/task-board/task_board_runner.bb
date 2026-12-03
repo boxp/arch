@@ -2477,7 +2477,12 @@
 ;; a failure since the previous refresh, or past the per-ticket cap.  See the
 ;; vault spec Projects/task-board-gate-budget/spec.md rule 11.
 
-(def gate-failure-budget-max 10)
+;; BOXP-933: the unit (ticket pool per own PR, max(1, N)) is 20; it was 10.
+;; The PR's historical audit-only limit keeps the old 10 (min(10, unit)).
+;; See docs/project_docs/BOXP-933/plan.md.
+(def gate-failure-budget-max 20)
+
+(def gate-failure-budget-legacy-pr-unit 10)
 
 (defn gate-failure-budget-limit []
   ;; The environment may only tighten the initial budget, never loosen it.
@@ -2714,7 +2719,7 @@
         (cond-> {:scope scope :key key :used used :limit limit :exhausted? (>= used limit)
                  :scope-prs prs :n n :base base :legacy-granted legacy :additive-granted additive}
           (seq refreshes) (assoc :review-refreshed refreshed :review-refreshes (count refreshes))))
-      (let [limit (+ unit (sum grants))]
+      (let [limit (+ (min gate-failure-budget-legacy-pr-unit unit) (sum grants))]
         {:scope scope :key key :used used :limit limit :exhausted? false
          :legacy-limit-reached? (>= used limit)}))))
 
@@ -13765,6 +13770,61 @@
                                                               (str/includes? empty-text "codex_task_board_wait_records{state=\"firing\"} 0\n")
                                                               (str/includes? empty-text "codex_task_board_wait_oldest_age_seconds 0\n")
                                                               (str/includes? empty-text "codex_task_board_wait_due_unprocessed 0\n")))))))
+    ;; BOXP-933: the ticket pool is unit 20 per PR (max(1, N)); expected values
+    ;; come from the examples in the vault spec Projects/task-board-gate-budget/spec.md.
+    ;; The PR's historical (audit-only) limit stays min(10, unit) + PR grants.
+    (let [check (fn [label ok] (if ok (println (str "PASS: " label))
+                                   (do (println (str "FAIL: " label)) (swap! failures conj label))))
+          with-env (fn [value f] (let [orig env]
+                                   (with-redefs [env (fn [k default]
+                                                       (if (= k "CODEX_TASK_BOARD_GATE_FAILURE_BUDGET")
+                                                         (or value default)
+                                                         (orig k default)))]
+                                     (f))))
+          regs (fn [ticket n] (into {} (for [i (range n)] [(str ticket i) {:ticket ticket :pr (str "o/r#" i) :registered-at "1"}])))
+          fails (fn [ticket pr n] (into {} (for [i (range n)] [(str ticket pr i) {:ticket ticket :pr pr :run-id (str i)}])))
+          lim (fn [b] (:limit (gate-budget-status b :ticket "BOXP-1")))]
+      (with-env nil
+        (fn []
+          (check "933 default unit is 20" (= 20 (gate-failure-budget-limit)))
+          (check "933 no PR yet keeps max(1, N): 20" (= 20 (lim {})))
+          (check "933 one PR: 20" (= 20 (lim {:pr-registrations (regs "BOXP-1" 1)})))
+          (check "933 two PRs: 40" (= 40 (lim {:pr-registrations (regs "BOXP-1" 2)})))
+          (check "933 other ticket's PR is not counted"
+                 (= 20 (lim {:pr-registrations (assoc (regs "BOXP-1" 1)
+                                                      "x" {:ticket "BOXP-2" :pr "o/r#9" :registered-at "0"}
+                                                      "y" {:ticket "BOXP-1" :pr "o/r#9" :registered-at "1"})})))
+          (check "933 legacy grant 5 with one PR: max(20, 25)"
+                 (= 25 (lim {:pr-registrations (regs "BOXP-1" 1) :grants [{:scope :ticket :key "BOXP-1" :amount 5}]})))
+          (check "933 legacy grant 5 with two PRs: max(40, 25)"
+                 (= 40 (lim {:pr-registrations (regs "BOXP-1" 2) :grants [{:scope :ticket :key "BOXP-1" :amount 5}]})))
+          (check "933 additive grant 3 on top: 43"
+                 (= 43 (lim {:pr-registrations (regs "BOXP-1" 2)
+                             :grants [{:scope :ticket :key "BOXP-1" :amount 5}
+                                      {:scope :ticket :key "BOXP-1" :amount 3 :kind :additive}]})))
+          (let [stopped {:pr-registrations (regs "BOXP-1" 1) :failures (fails "BOXP-1" "o/r#0" 10)}
+                st (gate-budget-status stopped :ticket "BOXP-1")
+                pr (gate-budget-status stopped :pr "o/r#0")]
+            (check "933 a ticket stopped at 10/10 before is 10/20 without a new grant"
+                   (and (= 10 (:used st)) (= 20 (:limit st)) (not (:exhausted? st))
+                        (= stopped {:pr-registrations (regs "BOXP-1" 1) :failures (fails "BOXP-1" "o/r#0" 10)})))
+            (check "933 PR historical limit stays 10 and is audit-only"
+                   (and (= 10 (:limit pr)) (:legacy-limit-reached? pr) (not (:exhausted? pr)))))
+          (let [b {:pr-registrations (regs "BOXP-1" 1) :failures (fails "BOXP-1" "o/r#0" 10)
+                   :grants [{:scope :ticket :key "BOXP-1" :amount 10 :kind :additive}]}]
+            (check "933 BOXP-918 shape: existing additive 10 gives 30, not re-granted" (= 30 (lim b))))
+          (check "933 20 failures on one PR exhausts the ticket"
+                 (:exhausted? (gate-budget-status {:pr-registrations (regs "BOXP-1" 1) :failures (fails "BOXP-1" "o/r#0" 20)}
+                                                  :ticket "BOXP-1")))
+          (check "933 stop report shows N x 20"
+                 (with-redefs [read-gate-failure-budget (constantly {})]
+                   (str/includes? (gate-budget-report "BOXP-1" nil
+                                                      [(gate-budget-status {:pr-registrations (regs "BOXP-1" 2)} :ticket "BOXP-1")])
+                                  "ticket BOXP-1 0/40 (PR数N=2×20)")))))
+      (with-env "50" (fn [] (check "933 env cannot loosen above 20" (= 20 (gate-failure-budget-limit)))))
+      (with-env "3" (fn [] (check "933 env can tighten; PR audit follows" (and (= 3 (gate-failure-budget-limit))
+                                                                                  (= 6 (lim {:pr-registrations (regs "BOXP-1" 2)}))
+                                                                                  (= 3 (:limit (gate-budget-status {} :pr "o/r#0"))))))))
     ;; BOXP-448: isolated in-memory persistence, including duplicate and merged registrations.
     (let [db (atom {:failures {} :grants [] :pr-registrations {} :pr-exclusions []})
           check (fn [label ok] (if ok (println (str "PASS: " label))
