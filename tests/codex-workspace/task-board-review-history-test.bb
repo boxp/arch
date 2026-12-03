@@ -184,7 +184,7 @@
     (is (nil? (:message g)))))
 
 (deftest gate-pass-carries-breakdown-by-pr
-  (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results []})
+  (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head (pr-head-oid url)})
                 pr-head-oid (fn [_] head-now)
                 run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :review-history {:runs 2 :items 3 :gaps 0}})]
     (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
@@ -236,7 +236,7 @@
 
 (deftest gate-passes-head
   (let [seen (atom [])]
-    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results []})
+    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head (pr-head-oid url)})
                   pr-head-oid (fn [_] head-now)
                   run-codex-review! (fn [_ url & [opts]] (swap! seen conj opts) {:ok? true :gate-results []})]
       (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")
@@ -321,11 +321,11 @@
         (let [{:keys [r]} (race-review run [head-b head-c head-now head-b head-c])]
           (is (nil? (:reviewed-head r)))))))
   (testing "the gate records the reviewed head, not the earlier read"
-    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results []})
+    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head (pr-head-oid url)})
                   pr-head-oid (fn [_] head-a)
                   run-codex-review! (fn [_ url & _] {:ok? false :gate :codex-review :gate-results [] :reviewed-head head-b})]
       (is (= head-b (:head (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")))))
-    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results []})
+    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head (pr-head-oid url)})
                   pr-head-oid (fn [_] head-a)
                   run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head nil})]
       (is (nil? (get-in (review-gate! "/tmp/x" (str "done " pr) "BOXP-1") [:checked-pr-heads pr]))))))
@@ -383,48 +383,111 @@
                                                "CODEX_REVIEW_FINDING: P1 | a.bb:1 | [prior:H2] 壊れる\n"))]
         (is (= base two))))))
 
-(deftest head-change-rechecks-ci-and-mergeability
-  (testing "B's CI failed: the CI failure is returned, not a pass"
-    (let [states (atom [{:ok? true :gate-results []}
-                        {:ok? false :gate :ci :failure-kind :check-failure :retryable? true :gate-results [["ci" "fail"]] :message "ci failed"}])]
-      (with-redefs [wait-for-pr-state! (fn [url] (let [s (first @states)] (swap! states #(if (next %) (rest %) %)) (assoc s :url url)))
-                    pr-head-oid (fn [_] head-a)
-                    run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head head-b})]
+;; --- BOXP-935 fourth re-review: one SHA for CI and review, full history or no review ---
+
+(defn ok-state [head] (fn [url] {:ok? true :url url :gate-results [] :head head}))
+
+(deftest state-head-comes-from-the-same-response
+  (with-redefs [pr-view (fn [_] {:mergeStateStatus "CLEAN" :headRefOid head-a
+                                 :statusCheckRollup [{:name "t" :status "COMPLETED" :conclusion "SUCCESS"}]})
+                no-ci-repo? (constantly false)]
+    (is (= head-a (:head (wait-for-pr-state! pr)))))
+  (with-redefs [pr-view (fn [_] {:mergeStateStatus "CLEAN" :statusCheckRollup [{:name "t" :status "COMPLETED" :conclusion "SUCCESS"}]})
+                no-ci-repo? (constantly false)]
+    (is (nil? (:head (wait-for-pr-state! pr))))))
+
+(deftest ci-and-review-are-bound-to-one-sha
+  (testing "the review starts from the CI response head, not a later separate read"
+    (let [seen (atom nil)]
+      (with-redefs [wait-for-pr-state! (ok-state head-a)
+                    pr-head-oid (fn [_] head-b)
+                    run-codex-review! (fn [_ _ & [o]] (reset! seen o) {:ok? true :gate-results [] :reviewed-head (:head o)})]
         (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
-          (is (false? (:ok? g)))
-          (is (= :ci (:gate g)))
-          (is (empty? (:checked-pr-urls g)))))))
-  (testing "B's CI passes and head is still B: pass with head B"
-    (let [heads (atom [head-a head-b])
-          calls (atom 0)]
-      (with-redefs [wait-for-pr-state! (fn [url] (swap! calls inc) {:ok? true :url url :gate-results []})
-                    pr-head-oid (fn [_] (let [h (first @heads)] (swap! heads #(if (next %) (rest %) %)) h))
-                    run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head head-b})]
-        (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
+          (is (= head-a (:head @seen)))
           (is (:ok? g))
-          (is (= 2 @calls))
-          (is (= head-b (get-in g [:checked-pr-heads pr])))))))
-  (testing "head moved again after the re-check: not passed"
-    (let [heads (atom [head-a head-c])]
-      (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results []})
-                    pr-head-oid (fn [_] (let [h (first @heads)] (swap! heads #(if (next %) (rest %) %)) h))
-                    run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head head-b})]
+          (is (= head-a (get-in g [:checked-pr-heads pr])))))))
+  (testing "CI checked for A, B pushed before the review read: not passed, CI is not re-checked"
+    (let [calls (atom 0)]
+      (with-redefs [wait-for-pr-state! (fn [url] (swap! calls inc) {:ok? true :url url :gate-results [] :head head-a})
+                    run-codex-review! (fn [_ _ & _] {:ok? true :gate-results [] :reviewed-head head-b
+                                                     :review-history {:runs 2 :items 3 :gaps 0}})]
         (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
           (is (false? (:ok? g)))
           (is (= :head-changed (:failure-kind g)))
-          (is (:retryable? g))))))
+          (is (:retryable? g))
+          (is (= 1 @calls))
+          (is (empty? (:checked-pr-urls g)))
+          (is (= head-b (:head g)))
+          (is (= {pr {:runs 2 :items 3 :gaps 0}} (:review-history g)) "the review breakdown is kept")))))
   (testing "reviewed head unknown: not passed"
-    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results []})
-                  pr-head-oid (fn [_] head-a)
-                  run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head nil})]
+    (with-redefs [wait-for-pr-state! (ok-state head-a)
+                  run-codex-review! (fn [_ _ & _] {:ok? true :gate-results [] :reviewed-head nil})]
       (is (= :head-changed (:failure-kind (review-gate! "/tmp/x" (str "done " pr) "BOXP-1"))))))
-  (testing "same head: state is read once"
-    (let [calls (atom 0)]
-      (with-redefs [wait-for-pr-state! (fn [url] (swap! calls inc) {:ok? true :url url :gate-results []})
-                    pr-head-oid (fn [_] head-a)
-                    run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head head-a})]
-        (is (:ok? (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")))
-        (is (= 1 @calls))))))
+  (testing "CI head unknown: not reviewed and not passed"
+    (let [called (atom false)]
+      (with-redefs [wait-for-pr-state! (ok-state nil)
+                    run-codex-review! (fn [& _] (reset! called true) {:ok? true :gate-results []})]
+        (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
+          (is (= :head-changed (:failure-kind g)))
+          (is (false? @called))))))
+  (testing "blocking findings stay the failure even when the head moved"
+    (with-redefs [wait-for-pr-state! (ok-state head-a)
+                  run-codex-review! (fn [_ _ & _] {:ok? false :gate :codex-review :failure-kind :findings :gate-results [] :reviewed-head head-b})]
+      (is (= :findings (:failure-kind (review-gate! "/tmp/x" (str "done " pr) "BOXP-1"))))))
+  (testing "diff race inside the review against the CI head (A then B)"
+    (with-env ""
+      (fn [{:keys [run]}]
+        (let [hs (atom [head-b head-b])]
+          (with-redefs [wait-for-pr-state! (ok-state head-a)
+                        run-string! (fn [& _] "diff --git a/x b/x\n")
+                        pr-head-oid (fn [_] (let [h (first @hs)] (swap! hs #(if (next %) (rest %) %)) h))
+                        p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: clean\n")]
+            (let [g (review-gate! (str run) (str "done " pr) "BOXP-1")]
+              (is (= :head-changed (:failure-kind g)))
+              (is (empty? (:checked-pr-urls g))))))))))
+
+(defn long-history! [runs]
+  (write-run! runs r1 {:review (apply str "CODEX_REVIEW_RESULT: issues\n"
+                                      (for [i (range 120)] (str "CODEX_REVIEW_FINDING: P2 | f.bb:" i " | " (apply str (repeat 380 "x")) "\n")))
+                       :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-a}}}))
+
+(deftest history-must-reach-the-reviewer
+  (testing "long history and the bundle file cannot be written: reviewer is not called"
+    (with-env ""
+      (fn [{:keys [runs run]}]
+        (long-history! runs)
+        (let [called (atom false)]
+          (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n") pr-head-oid (fn [_] head-now)
+                        review-context-write! (fn [_ n _] (when (= n "review-history.md") (throw (ex-info "disk full" {}))))
+                        p/process (fn [& _] (reset! called true) (delay {:exit 0 :out "" :err ""}))]
+            (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now})]
+              (is (false? (:ok? r)))
+              (is (= :review-history-unavailable (:failure-kind r)))
+              (is (:retryable? r))
+              (is (false? @called))))))))
+  (testing "long history and no review bundle at all: reviewer is not called"
+    (with-env ""
+      (fn [{:keys [runs run]}]
+        (long-history! runs)
+        (let [called (atom false)]
+          (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n") pr-head-oid (fn [_] head-now)
+                        build-review-context! (fn [& _] {:error "ticket-not-found"})
+                        p/process (fn [& _] (reset! called true) (delay {:exit 0 :out "" :err ""}))]
+            (is (= :review-history-unavailable
+                   (:failure-kind (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now}))))
+            (is (false? @called)))))))
+  (testing "short history and the file cannot be written: reviewed with everything in the prompt, noted"
+    (with-env ""
+      (fn [{:keys [runs run]}]
+        (standard-history! runs)
+        (let [captured (atom nil)]
+          (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n") pr-head-oid (fn [_] head-now)
+                        review-context-write! (fn [_ n _] (when (= n "review-history.md") (throw (ex-info "disk full" {}))))
+                        p/process (fake-review captured "CODEX_REVIEW_RESULT: clean\n")]
+            (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now})]
+              (is (:ok? r))
+              (is (str/includes? (get-in @captured [:opts :in]) "typo"))
+              (is (some #(str/includes? % "過去レビュー履歴ファイルを書けなかった") (:pass-notes r))))))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

@@ -4059,7 +4059,7 @@
     (and (seq repos) repo (contains? repos repo))))
 
 (defn pr-view [pr-url]
-  (-> (run-string! ["gh" "pr" "view" pr-url "--json" "url,state,mergedAt,isDraft,mergeStateStatus,statusCheckRollup"] {})
+  (-> (run-string! ["gh" "pr" "view" pr-url "--json" "url,state,mergedAt,isDraft,mergeStateStatus,statusCheckRollup,headRefOid"] {})
       (json/parse-string true)))
 
 (defn merged-pr? [pr]
@@ -4153,6 +4153,13 @@
 ;; both the mergeability and conflict gates count a success.
 (def merge-pass-results [["mergeability" "pass"] ["conflict" "pass"]])
 
+(defn pr-view-head
+  "BOXP-935: the head SHA of the same `gh pr view` response the CI and mergeability
+  were judged from, or nil."
+  [pr]
+  (let [sha (str/trim (str (:headRefOid pr)))]
+    (when (re-matches #"[0-9a-f]{40}" sha) sha)))
+
 (defn wait-for-pr-state! [pr-url]
   (let [deadline (+ (System/currentTimeMillis) (* 1000 (pr-gate-timeout-seconds)))
         skip-ci? (no-ci-repo? pr-url)]
@@ -4203,6 +4210,8 @@
                (= :passed (:state ci)))
           {:ok? true
            :url pr-url
+           ;; BOXP-935: the head these CI results belong to (same response).
+           :head (pr-view-head pr)
            :gate-results (conj merge-pass-results ["ci" "pass"])
            :message (str (:message merge) " " (:message ci))}
 
@@ -4212,6 +4221,7 @@
           (and skip-ci? no-checks? (= "CLEAN" (some-> (:mergeStateStatus pr) str/upper-case)))
           {:ok? true
            :url pr-url
+           :head (pr-view-head pr)
            :gate-results (conj merge-pass-results ["ci" "skip"])
            :message (str (:message merge) " CI skipped: repo listed in CODEX_TASK_BOARD_NO_CI_REPOS.")}
 
@@ -4827,9 +4837,17 @@
                                                                     pr-url (:head (last (:runs history))) head)
                                                                    (catch Exception _ nil))})
         history-path (fs/path run-dir (str artifact-base "-history.md"))
-        _ (try (spit (str history-path) history-md)
-               (when (:dir ctx) (review-context-write! (:dir ctx) "review-history.md" history-md))
-               (catch Exception e (log! (str "review history write failed: " (.getMessage e)))))
+        run-written? (try (spit (str history-path) history-md) true
+                          (catch Exception e (log! (str "review history write failed: " (.getMessage e))) false))
+        bundle-written? (boolean (when (:dir ctx)
+                                   (try (review-context-write! (:dir ctx) "review-history.md" history-md) true
+                                        (catch Exception e (log! (str "review history bundle write failed: " (.getMessage e))) false))))
+        ;; BOXP-935 (spec rule 8, fail-closed): the prompt carries only the first part
+        ;; of a long history and points to review-history.md for the rest; when that
+        ;; file is not in the bundle the reviewer cannot read every finding, so the
+        ;; review is not run at all.
+        undeliverable? (and (> (count history-md) review-history-prompt-limit) (not bundle-written?))
+        history-write-failed? (not (and run-written? (or bundle-written? (nil? (:dir ctx)))))
         prompt (str "CODEX_REVIEW_GATE\n"
                     "Review this GitHub PR diff for actionable bugs, regressions, missing tests, or acceptance-criteria gaps.\n"
                     "Severity policy: P0 is a critical safety problem (secret/credential leakage, data loss, destructive or irreversible operation, security hole); always blocking.\n"
@@ -4843,7 +4861,7 @@
                     (review-history-prompt history history-md)
                     diff)
         started-ns (System/nanoTime)
-        proc @(p/process (cond-> ["codex" "exec"
+        proc (when-not undeliverable? @(p/process (cond-> ["codex" "exec"
                                   "--json"
                                   "--skip-git-repo-check"
                                   "--output-last-message" (str review-path)]
@@ -4856,16 +4874,16 @@
 
                            true
                            (conj "-"))
-                         {:in prompt :out :string :err :string})
+                         {:in prompt :out :string :err :string}))
         duration-ms (quot (- (System/nanoTime) started-ns) 1000000)
-        _ (record-codex-review-usage! run-dir artifact-base pr-url proc duration-ms)
-        last-message (when (fs/exists? review-path)
+        _ (when proc (record-codex-review-usage! run-dir artifact-base pr-url proc duration-ms))
+        last-message (when (and proc (fs/exists? review-path))
                        (slurp (str review-path)))
-        history-breakdown (review-history-breakdown history (when (zero? (:exit proc))
+        history-breakdown (review-history-breakdown history (when (and proc (zero? (:exit proc)))
                                                              (classify-codex-review last-message)))
         history-note (str " review history: 版 " (:runs history-breakdown) " / 指摘 " (:items history-breakdown)
                           " 件 / 欠落 " (:gaps history-breakdown) " 件 (" history-path ").")
-        unverified (when (zero? (:exit proc))
+        unverified (when (and proc (zero? (:exit proc)))
                      (:unverified (classify-codex-review last-message)))
         unverified-path (fs/path run-dir (str artifact-base "-unverified.md"))
         _ (when (seq unverified)
@@ -4873,6 +4891,16 @@
                   (str "Unverified points reported by codex review (not findings):\n"
                        (str/join "\n" (map :line unverified)) "\n")))]
     (cond-> (assoc (cond
+      undeliverable?
+      {:ok? false
+       :gate :codex-review
+       :failure-kind :review-history-unavailable
+       :url pr-url
+       :retryable? true
+       :message (str "review history (" (count history-md) " chars) exceeds the prompt limit and review-history.md could not be placed in the review bundle"
+                     (when (:error ctx) (str " (review context unavailable: " (:error ctx) ")"))
+                     "; the review was not run because the reviewer could not read every earlier finding.")}
+
       (not (zero? (:exit proc)))
       {:ok? false
        :gate :codex-review
@@ -4934,7 +4962,9 @@
                             (:error ctx)
                             (conj (str "review context unavailable (" (:error ctx) ")"))
                             (pos? (:gaps history-breakdown))
-                            (conj (str "過去レビュー証跡の欠落 " (:gaps history-breakdown) " 件 (" history-path ")")))]
+                            (conj (str "過去レビュー証跡の欠落 " (:gaps history-breakdown) " 件 (" history-path ")"))
+                            history-write-failed?
+                            (conj (str "過去レビュー履歴ファイルを書けなかった (" history-path " または資料束の review-history.md)")))]
                 (cond-> (update r :message str (when-not (:error ctx) context-note) history-note
                                 (str/join "" (map #(str " " % ".") notes)))
                   (and (:ok? r) (seq notes)) (assoc :pass-notes notes)))))))
@@ -4949,22 +4979,20 @@
       (when (and (zero? exit) (re-matches #"[0-9a-f]{40}" sha)) sha))
     (catch Exception _ nil)))
 
-(defn review-gate-recheck-head
-  "BOXP-935: the review passed for `head`, but CI and mergeability were checked for
-  `head0`. Returns nil when they pass again for `head` and the head is still `head`
-  afterwards, otherwise the failure to return (never a pass for an unchecked head)."
+(defn review-gate-head-mismatch
+  "BOXP-935 (spec rule 8): CI and mergeability were judged for `head0` (the SHA of
+  the same GitHub response). The gate passes only for a review of that same SHA;
+  any other reviewed head, an unknown one, or an unknown `head0` is not passed and is
+  never re-checked here (fail-closed; the next run starts again for the new head).
+  Returns nil when the heads match, otherwise the failure."
   [pr-url head0 head]
-  (let [changed {:ok? false :gate :codex-review :failure-kind :head-changed :url pr-url :retryable? true
-                 :gate-results [["codex-review" "fail"]]}]
-    (if (nil? head)
-      (assoc changed :message (str "PR head changed during review (" (subs head0 0 (min 12 (count head0)))
-                                   " -> unknown); the reviewed version is not confirmed, so the gates are not passed."))
-      (let [state (wait-for-pr-state! pr-url)]
-        (cond
-          (not (:ok? state)) (update state :message #(str "after the PR head changed during review: " %))
-          (= head (pr-head-oid pr-url)) nil
-          :else (assoc changed :message (str "PR head changed again after the review of " (subs head 0 (min 12 (count head)))
-                                             "; the gates are not passed for an unreviewed version.")))))))
+  (when-not (and (some? head0) (= head0 head))
+    (let [short #(if % (subs % 0 (min 12 (count %))) "unknown")]
+      {:ok? false :gate :codex-review :failure-kind :head-changed :url pr-url :retryable? true
+       :gate-results [["codex-review" "fail"]]
+       :message (str "CI and mergeability were checked for head " (short head0)
+                     " but the reviewed diff belongs to " (short head)
+                     "; the gates are not passed for a version whose CI was not checked.")})))
 
 (defn review-gate!
   "Evaluate the PR gates. :gate-results lists every individual gate result as
@@ -5008,30 +5036,34 @@
                        unverified ctx-missing pass-notes histories)
 
                 :else
-                (let [;; Read before the review so the recorded head is never newer
-                      ;; than the reviewed one (BOXP-395).
-                      head0 (pr-head-oid pr-url)
-                      review (run-codex-review! run-dir pr-url {:ticket-id ticket-id :pr-urls pr-urls :head head0})
+                (let [;; BOXP-935 (spec rule 8): the head of the same response CI and
+                      ;; mergeability were judged from, never a separate later read
+                      ;; (it is never newer than the reviewed one either, BOXP-395).
+                      head0 (:head pr-state)
+                      ;; Without a known head nothing could be tied to CI: not reviewed.
+                      review (if head0
+                               (run-codex-review! run-dir pr-url {:ticket-id ticket-id :pr-urls pr-urls :head head0})
+                               {:ok? true :reviewed-head nil :gate-results []})
                       ;; BOXP-935: the head the reviewed diff was confirmed for (nil when a
                       ;; push came in and it did not settle), never the earlier read.
                       head (if (contains? review :reviewed-head) (:reviewed-head review) head0)
                       results (into results (:gate-results pr-state))
-                      ;; BOXP-935 (spec rule 8): CI and mergeability above were checked for
-                      ;; head0. When the reviewed head differs, check them again for it and
-                      ;; pass only if the head still is the reviewed one afterwards.
-                      recheck (when (and (:ok? review) (some? head0) (not= head head0))
-                                (review-gate-recheck-head pr-url head0 head))]
+                      ;; BOXP-935 (spec rule 8): a passing review counts only for head0.
+                      recheck (when (:ok? review) (review-gate-head-mismatch pr-url head0 head))]
                   (cond
                     recheck
                     (assoc recheck
                            :head head
-                           :gate-results (into results (or (not-empty (:gate-results recheck))
-                                                           [[(name (:gate recheck)) "fail"]]))
+                           :gate-results (into results (:gate-results recheck))
                            :checked-pr-urls passed
                            :checked-pr-heads heads
                            :passed-low-priority-findings low-info
                            :merged-pr-urls merged
-                           :pr-urls pr-urls)
+                           :pr-urls pr-urls
+                           ;; The review ran: keep its breakdown even though it is not passed.
+                           :review-history (cond-> histories
+                                             (:review-history review) (assoc pr-url (:review-history review)))
+                           :message (str pr-url ": " (:message pr-state) " " (:message recheck)))
 
                     (not (:ok? review))
                     (assoc review

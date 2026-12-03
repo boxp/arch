@@ -322,7 +322,8 @@ if [[ "$1 $2" == "pr view" && "$3" =~ ^https://github.com/boxp/example/pull/[0-9
   "mergedAt": ${merged_at},
   "isDraft": ${draft},
   "mergeStateStatus": "${merge_state}",
-  "statusCheckRollup": ${checks}
+  "statusCheckRollup": ${checks},
+  "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 }
 JSON
   exit 0
