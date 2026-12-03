@@ -763,5 +763,41 @@
             (is (:ok? r))
             (is (not-any? #(str/includes? % "過去指摘の未確認") (:pass-notes r)))))))))
 
+(deftest noted-head-must-be-a-sha
+  ;; spec rule 8 (ninth re-review): a head filled from Notes is used only when it is a
+  ;; SHA; anything else is 不明 and never cut before redaction.
+  (with-env (str "- 2026-11-30: review-findings:abc123 レビュー未解決所見 PR " pr " head ssh://u:pass@h.test run " r-noted ": P0/P1 1件\n"
+                 "- 2026-11-30: review-findings:abc125 レビュー未解決所見 PR " pr " head 6a84e41 run " r1 ": P0/P1 1件\n")
+    (fn [{:keys [runs run]}]
+      (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | 壊れる\n"})
+      (let [h (review-history (str run) pr "BOXP-1")
+            md (review-history-md h {:head head-now})]
+        (is (= "6a84e41" (:head (first (:runs h)))) "a SHA from Notes is still used")
+        (is (nil? (:head (first (filter #(= r-noted (:run-id %)) (:gaps h))))))
+        (is (not (str/includes? md "u:pass")))
+        (is (not (str/includes? md "ssh://u")))))))
+
+(deftest short-head-redacts-non-sha-whole
+  (let [md (review-history-md {:runs [{:label "R1" :run-id r1 :head "ssh://u:pass@h.test" :verdict "issues" :items []}]
+                               :gaps []}
+                              {:head head-now})]
+    (is (not (str/includes? md "u:pass")))))
+
+(deftest unreadable-summary-is-a-gap
+  ;; spec rule 8 (ninth re-review): an existing but unreadable summary.edn of a run
+  ;; without an artifact is a gap; a run with no summary at all is not.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (standard-history! runs)
+      (let [d (fs/path runs r-missing)
+            quiet (fs/path runs "20261201T035000Z-88888888-8888-8888-8888-888888888888")]
+        (fs/create-dirs d)
+        (fs/create-dirs quiet)
+        (spit (str (fs/path d "summary.edn")) "{:review-gate")
+        (let [h (review-history (str run) pr "BOXP-1")]
+          (is (= [r1 r2 r3] (mapv :run-id (:runs h))))
+          (is (= [r-missing] (mapv :run-id (:gaps h))))
+          (is (= "summary を読めない" (:reason (first (:gaps h))))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
