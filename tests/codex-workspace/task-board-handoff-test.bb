@@ -1236,5 +1236,37 @@
       (is (= 0 (run! "--lane" "Blocked")))
       (is (re-find #"status::blocked" (slurp board))))))
 
+;; BOXP-960 A'-2 (helper rule, spec 「遷移記録の一本化」 T4): an update that
+;; writes no new revision never copies the assignee or a revision between the
+;; ticket and the card, whoever calls it (with or without the run's
+;; environment). After the Owner's lane change (new revision) and a hand edit
+;; of the ticket's assignee only, the Owner's `update --note` leaves the card's
+;; assignee and both revisions as they were. With --assignee the Owner still
+;; writes both sides.
+(deftest helper-note-update-never-copies-the-assignee
+  (let [{:keys [vault]} (resume-fixture)
+        board (str vault "/Boards/Task Board.md") ticket (str vault "/Tickets/BOXP-1.md")
+        helper "docker/hermes-agent/skills/obsidian-task-board/bin/task-board.bb"
+        rev-of #(second (re-find #"(?m)^board_rev: (\S+)$" (slurp ticket)))
+        run! (fn [& args]
+               (:exit (apply p/shell {:out :string :err :string :continue true
+                                      :extra-env {"CODEX_TASK_BOARD_RUN_ID" "" "CODEX_TASK_BOARD_TICKET" ""}}
+                             "bb" helper "update" "BOXP-1" "--vault" vault args)))]
+    (owner-helper-reassign! vault "codex")
+    (is (= 0 (run! "--lane" "Ready")) "the Owner's lane change")
+    (let [rev (rev-of)]
+      (is (not= "owner-1" rev) "a new revision")
+      (spit ticket (str/replace (slurp ticket) "assignee: codex" "assignee: claude-fable"))
+      (is (= 0 (run! "--note" "memo")))
+      (is (re-find #"BOXP-1: t\]\].*assignee::codex rev::" (slurp board)) "the card keeps its assignee")
+      (is (not (re-find #"assignee::claude-fable" (slurp board))))
+      (is (str/includes? (slurp board) (str "rev::" rev)) "the card keeps its revision")
+      (is (= rev (rev-of)) "the ticket keeps its revision")
+      (is (re-find #"memo" (slurp ticket))))
+    (testing "the Owner names the assignee: both sides with a new revision"
+      (is (= 0 (run! "--lane" "Ready" "--assignee" "claude-fable")))
+      (is (re-find #"assignee::claude-fable" (slurp board)))
+      (is (re-find #"(?m)^assignee: claude-fable$" (slurp ticket))))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

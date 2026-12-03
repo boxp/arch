@@ -763,7 +763,11 @@
                   ;; edits and notes keep the current one.
                   reassigned? (or (not= lane (:lane old-card))
                                   (not= status (:status ticket))
-                                  (and (:assignee opts) (not= (:assignee opts) (:assignee ticket))))
+                                  ;; BOXP-960 A'-2: an explicit --assignee is a new assignment
+                                  ;; also when only the card names someone else (the update
+                                  ;; below no longer copies it without a new revision).
+                                  (and (:assignee opts) (or (not= (:assignee opts) (:assignee ticket))
+                                                            (and old-card (not= (:assignee opts) (:assignee old-card))))))
                   _ (refuse-own-handoff! id (:assignee opts) reassigned?)
                   ;; BOXP-950 (codex review of arch#16048): a new revision is how the
                   ;; runner tells the Owner's assignment. When the card and the ticket
@@ -777,12 +781,14 @@
                       (die (str "refused: the card (" (:assignee old-card) ") and the ticket (" (:assignee ticket)
                                 ") of " id " name different assignees; give --assignee to say who gets it")))
                   rev (if reassigned? (new-rev) (or (:rev ticket) (:rev old-card)))
-                  ;; BOXP-918: in the run's own ticket an update without a new
+                  ;; BOXP-918 / BOXP-950 (BOXP-960 A'-2): an update without a new
                   ;; revision never copies the assignee or a revision between the
-                  ;; ticket and the card (a hand-edited assignee would look like
-                  ;; the Owner's; codex review of arch#16000).
-                  own? (own-run? id)
-                  updates {:rev (when-not own? rev) :append-note (:note opts) :note-source (or (:source opts) "hermes-agent")
+                  ;; ticket and the card, whoever calls it (a hand-edited assignee
+                  ;; would look like the Owner's once it sits on both sides with a
+                  ;; newer revision; codex review of arch#16000 / arch#16048). Only
+                  ;; a new revision (lane or assignee change) writes both sides.
+                  keep? (not reassigned?)
+                  updates {:rev (when-not keep? rev) :append-note (:note opts) :note-source (or (:source opts) "hermes-agent")
                            :title (:title opts)
                            :summary (:summary opts)
                            :acceptance (:acceptance opts)
@@ -799,9 +805,9 @@
                         :title title
                         :lane lane
                         :priority (or (:priority opts) (:priority ticket) (:priority old-card))
-                        :assignee (if own? (:assignee old-card) (or (:assignee opts) (:assignee ticket) (:assignee old-card)))
+                        :assignee (if keep? (:assignee old-card) (or (:assignee opts) (:assignee ticket) (:assignee old-card)))
                         :repo (or (:repo opts) (:repo old-card) (:repo ticket))
-                        :done-date done-date :rev (if own? (:rev old-card) rev)
+                        :done-date done-date :rev (if keep? (:rev old-card) rev)
                         :wait (:wait old-card)}
                   new-board (insert-card board id card)
                   result {:action "update" :rev rev :id id :lane lane :status status :dry-run (boolean (:dry-run opts))}]

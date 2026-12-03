@@ -9540,6 +9540,70 @@ test_transition_owner_update_after_card_write_wins() {
   ! record_has_run "${state}" "${id}" || fail 'the start record was not removed'
 }
 
+
+# Example 8 (T6, BOXP-960 A'-1): a required item added right after the Done
+# reached the card and the ticket turns the Done into the held result in one
+# write of the record. Wherever the end stops after that write, the resume
+# check finishes the held result (Ready with the run's assignee); it never ends
+# as Done / boxp with the record gone.
+done_hold_tick() {
+  local d="$1" id="$2" bin="$3"
+  shift 3
+  mkdir -p "${d}/rdv"
+  (
+    for _ in $(seq 1 300); do
+      [[ -e "${d}/rdv/moved" ]] && break
+      sleep 0.1
+    done
+    if [[ -e "${d}/rdv/moved" ]]; then
+      env -u CODEX_TASK_BOARD_RUN_ID -u CODEX_TASK_BOARD_TICKET bb "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_todos.bb" \
+        add "${id}" --vault "${d}/vault" --required --text late --source test >/dev/null
+    fi
+    touch "${d}/rdv/continue"
+  ) &
+  local adder=$! rc=0
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TEST_TODO_RECHECK_DIR="${d}/rdv" run_tick "${d}/vault" "${d}/state" env "$@" >"${d}/log" 2>&1 || rc=$?
+  wait "${adder}"
+  return "${rc}"
+}
+
+test_transition_done_hold_survives_stop() {
+  local tmp bin id=BOXP-958 probe first total n d rc
+  tmp="$(mktemp -d)"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}" "${tmp}/base/state"
+  make_fake_codex "${bin}"
+  write_board "${tmp}/base/vault" "- [ ] [[Tickets/${id}|${id}: test]] #ticket status::in-progress assignee::codex"
+  write_ticket "${tmp}/base/vault" "${id}" in-progress codex
+  probe="${tmp}/probe"
+  cp -a "${tmp}/base" "${probe}"
+  done_hold_tick "${probe}" "${id}" "${bin}" CODEX_TASK_BOARD_TEST_HALT_TRACE="${probe}/trace" || fail 'the traced tick failed'
+  assert_file_contains "${probe}/vault/Tickets/${id}.md" '^status: ready$'
+  # The first record write after the Done reached the card is the hold.
+  first="$(awk '{l = substr($0, index($0, " ") + 1)} l == "vault Task Board.md" {m = 1} m && l == "transition-record" {print NR; exit}' "${probe}/trace")"
+  total="$(wc -l <"${probe}/trace")"
+  [[ -n "${first}" ]] || fail 'no record write after the Done move'
+  for ((n = first + 1; n <= total; n++)); do
+    d="${tmp}/at${n}"
+    cp -a "${tmp}/base" "${d}"
+    rc=0
+    done_hold_tick "${d}" "${id}" "${bin}" CODEX_TASK_BOARD_TEST_HALT_AT_WRITE="${n}" || rc=$?
+    ((rc == 137)) || fail "the tick did not stop before write ${n} (exit ${rc})"
+    sleep 1
+    PATH="${bin}:$PATH" CODEX_TASK_BOARD_LOCK_STALE_SECONDS=0 CODEX_FAKE_START_LOG="${d}/starts" \
+      CODEX_FAKE_MESSAGE=$'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: owner-decision' run_tick "${d}/vault" "${d}/state" env >"${d}/tick2" 2>&1
+    assert_file_not_contains "${d}/vault/Tickets/${id}.md" '^status: done$'
+    assert_file_not_contains "${d}/vault/Boards/Task Board.md" "${id}:.*status::done"
+    if [[ "$(start_count "${d}/starts" "${id}")" == 0 ]]; then
+      assert_file_contains "${d}/vault/Tickets/${id}.md" '^status: ready$'
+      assert_file_contains "${d}/vault/Tickets/${id}.md" '^assignee: codex$'
+    else
+      assert_file_contains "${d}/vault/Tickets/${id}.md" 'with action [a-z-]* using codex\.'
+    fi
+    ! record_has_run "${d}/state" "${id}" || fail "stop before write ${n}: the start record was left"
+  done
+}
+
 # Every invocation is recorded in the checked-in baseline. Each CI shard runs a
 # deterministic subset in its own job, so vaults, processes and locks are isolated.
 mapfile -t cases <"${ROOT_DIR}/tests/codex-workspace/task-board-runner-cases.txt"

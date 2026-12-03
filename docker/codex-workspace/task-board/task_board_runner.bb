@@ -9243,12 +9243,51 @@
     (assoc (:run new) :apply (:apply new))))
 
 (defn drop-done-target!
-  "Spec T6: a Done that the TODO re-check turns back into a held result did not
-  happen: its target is removed (the chain stays) before the card moves back."
+  "Spec T6: on the exception paths (a failed completion is Blocked, a Board
+  conflict is settled by the Owner) a Done committed by this run did not
+  happen: its target is removed (the chain stays)."
   [ticket-id run-id]
   (update-transition-record! ticket-id #(if (and (= run-id (get-in % [:run :run-id])) (= :done (get-in % [:apply :kind])))
                                           (dissoc % :apply)
                                           %)))
+
+(defn done-held-target
+  "Spec T6 (BOXP-960 A'-1): the held result that replaces a committed Done
+  when the TODO re-check finds a required item: Ready with the run's assignee
+  and its start revision, or Blocked / boxp once the continuation budget is
+  spent (the chain stays). The normal end and the resume check build it here
+  and put it into the record in one write (`replace-done-with-held!`), so a
+  stop anywhere leaves either the Done or the held result in the record."
+  [{:keys [ticket-id run-id agent start-rev done latest recheck exhausted? marker-prefix]}]
+  (let [states (frequencies (map :state (:items latest)))
+        todo {:rev (:rev latest) :mode (:mode latest) :unreceived (get states :unreceived 0)
+              :open (get states :received 0) :gate "held"}
+        ids (str/join ", " (:blocking-ids recheck))
+        marker (str marker-prefix ": ticket=" ticket-id "; run=" run-id ";")]
+    (merge (select-keys done [:seen])
+           {:kind :held
+            :own-revs (vec (distinct (remove nil? (conj (vec (:own-revs done)) (:rev done)))))
+            :closed ""
+            :todo todo
+            :note-marker marker
+            :note (str marker " 必須 TODO を検出。Done は成立しなかったものとし、"
+                       (if exhausted? "継続予算切れのため Blocked。未受領: " "担当の次 run へ継続: ") ids)}
+           (if exhausted?
+             {:rev (new-rev) :status "blocked" :assignee "boxp" :event-from "in-progress"
+              :blocked-summary {:blocker-category "todo-gate-exhausted"
+                                :blocker-reason (str "TODO 再判定で未受領: " ids)}}
+             {:rev (if (str/blank? start-rev) (new-rev) start-rev) :status "ready" :assignee agent}))))
+
+(defn replace-done-with-held!
+  "Spec T6 (BOXP-960 A'-1): the one write that turns the committed Done of
+  `run-id` into `target`. Throws when the record no longer holds that run."
+  [ticket-id run-id target]
+  (update-transition-record!
+   ticket-id
+   (fn [rec]
+     (when (not= run-id (get-in rec [:run :run-id]))
+       (throw (ex-info "the start record changed; the held result is not committed" {})))
+     (assoc rec :apply target))))
 
 (defn resume-revisions
   "The board_rev of the ticket and the rev of its card as they are now."
@@ -9694,30 +9733,11 @@
                 (if-not (:hold? recheck)
                   (clear!)
                   (let [gate (consume-continuation! ticket-id run-id {:ok? true})
-                        exhausted? (:continuation-exhausted? gate)
-                        states (frequencies (map :state (:items latest)))
-                        todo {:rev (:rev latest) :mode (:mode latest) :unreceived (get states :unreceived 0)
-                              :open (get states :received 0) :gate "held"}
-                        ids (str/join ", " (:blocking-ids recheck))
-                        target (merge (select-keys done [:seen])
-                                      {:kind :held
-                                       :own-revs (vec (distinct (conj (vec (:own-revs done)) (:rev done))))
-                                       :closed ""
-                                       :todo todo
-                                       :note-marker (str "復帰時の追加: ticket=" ticket-id "; run=" run-id ";")
-                                       :note (str "復帰時の追加: ticket=" ticket-id "; run=" run-id "; 中断前に成立した Done を書く前の再判定で必須 TODO を検出。Done は成立しなかったものとし、"
-                                                  (if exhausted? "継続予算切れのため Blocked。未受領: " "担当の次 run へ継続: ") ids)}
-                                      (if exhausted?
-                                        {:rev (new-rev) :status "blocked" :assignee "boxp" :event-from "in-progress"
-                                         :blocked-summary {:blocker-category "todo-gate-exhausted"
-                                                           :blocker-reason (str "復帰時の TODO 再判定で未受領: " ids)}}
-                                        {:rev (if (str/blank? start-rev) (new-rev) start-rev) :status "ready" :assignee agent}))]
-                    (update-transition-record!
-                     ticket-id
-                     (fn [rec]
-                       (when (not= run-id (get-in rec [:run :run-id]))
-                         (throw (ex-info "the start record changed; the held result is not committed" {})))
-                       (assoc rec :apply target)))
+                        target (done-held-target {:ticket-id ticket-id :run-id run-id :agent agent :start-rev start-rev
+                                                  :done done :latest latest :recheck recheck
+                                                  :exhausted? (:continuation-exhausted? gate)
+                                                  :marker-prefix "復帰時の追加"})]
+                    (replace-done-with-held! ticket-id run-id target)
                     target)))))))))))
 
 (defn resume-assignment-check!
@@ -10590,29 +10610,42 @@
                                       exhausted? (:continuation-exhausted? gate)
                                       gate (cond-> gate exhausted? (assoc :todo-gate-exhausted? true))
                                       final (if exhausted? "blocked" "ready")
-                                      states (frequencies (map :state (:items latest)))]
-                                  ;; BOXP-950 (spec T6): the Done did not happen; its target
-                                  ;; goes first (the chain stays).
-                                  (drop-done-target! ticket-id run-id)
+                                      states (frequencies (map :state (:items latest)))
+                                      ;; BOXP-950 (spec T6, BOXP-960 A'-1): the Done did not
+                                      ;; happen. One write replaces its target with the held
+                                      ;; result (the chain stays), the same write the resume
+                                      ;; check makes: a stop anywhere leaves the Done or the
+                                      ;; held result in the record, never neither.
+                                      rec (read-assignment-run ticket-id)
+                                      held (when (and (= run-id (:run-id rec)) (= :done (get-in rec [:apply :kind])))
+                                             (let [t (done-held-target {:ticket-id ticket-id :run-id run-id :agent assignee
+                                                                        :start-rev start-rev :done (:apply rec)
+                                                                        :latest latest :recheck recheck :exhausted? exhausted?
+                                                                        :marker-prefix "判定直後の追加"})]
+                                               (replace-done-with-held! ticket-id run-id t)
+                                               t))]
                                   ;; Recorded before the move: a Board conflict in it must
                                   ;; see continue, not the raw done marker (spec D3).
                                   (record-todo-gate-hold! ticket-id run-id
                                                           {:rev (:rev latest) :mode (:mode latest)
                                                            :unreceived (get states :unreceived 0) :open (get states :received 0) :gate "held"})
                                   (if exhausted?
-                                    (if (block-ticket! ticket-id run-id action "continue" exit gate nil last-message)
+                                    (if (binding [*planned-block-rev* (:rev held)]
+                                          (block-ticket! ticket-id run-id action "continue" exit gate nil last-message))
                                       (update-frontmatter! ticket-id {:closed ""})
                                       (throw (ex-info "could not record TODO gate block" {})))
                                     ;; The Done stamp is withdrawn: the held result keeps
                                     ;; the run's starting assignment revision.
-                                    (let [rev (if (str/blank? start-rev) (new-rev) start-rev)]
+                                    (let [rev (or (:rev held) (if (str/blank? start-rev) (new-rev) start-rev))]
                                       (move-card! ticket-id final assignee rev)
                                       (update-frontmatter! ticket-id {:status final :assignee assignee :closed "" :board_rev rev})))
                                   (mark-run! ticket-id run-id (if exhausted? :blocked :succeeded)
                                              (merge (dissoc (read-edn-file (fs/path dir "summary.edn") {}) :status)
                                                     {:result "continue" :todo {:rev (:rev latest) :mode (:mode latest)
                                                      :unreceived (get states :unreceived 0) :open (get states :received 0) :gate "held"}}))
-                                  (append-note! ticket-id (str "判定直後の追加: runの結果を保留 " (str/join ", " (:blocking-ids recheck))))
+                                  (if held
+                                    (append-note-once! ticket-id (:note-marker held) (:note held))
+                                    (append-note! ticket-id (str "判定直後の追加: runの結果を保留 " (str/join ", " (:blocking-ids recheck)))))
                                   [final gate])
                                 (do (clear-continuation-budget! ticket-id) [next-status review-gate])))
                             [next-status review-gate])
