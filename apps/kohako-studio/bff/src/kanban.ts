@@ -41,7 +41,8 @@ export type KanbanBoard = {
 }
 
 const CARD = /^\s*-\s+\[([ xX])\]\s?(.*)$/
-const WIKI = /\[\[Tickets\/(BOXP-\d{1,6})(?:\|([^\]]*))?\]\]/
+const WIKI = /\[\[Tickets\/(BOXP-\d{1,6})(?:\|((?:\\.|[^\]\\])*))?\]\]/
+const unescapeLabel = (s: string) => s.replace(/\\([[\]|\\])/g, '$1')
 const MDLINK = /\[([^\]]*)\]\(Tickets\/(BOXP-\d{1,6})(?:\.md)?\)/
 const attrs = (line: string, key: string) =>
   [...line.matchAll(new RegExp(`(?:^|\\s)${key}::(\\S+)`, 'g'))].map((m) => m[1])
@@ -60,7 +61,7 @@ function parseWait(raw: string | undefined): { until?: string; tickets?: string[
 }
 
 export function parseKanbanBoard(text: string): KanbanBoard {
-  const lines = text.split('\n')
+  const lines = text.split(/\r?\n/)
   let i = 0
   // 先頭の frontmatter は列にしない。
   if (lines[0]?.trim() === '---') {
@@ -109,15 +110,18 @@ export function parseKanbanBoard(text: string): KanbanBoard {
       current.items.push({ type: 'text', text: body, done, line, lineNo })
       continue
     }
+    // 札はリンクより後ろだけから読む（題名の中の `priority::` などを拾わない）。
+    const link = (wiki ?? md) as RegExpExecArray
+    const rest = body.slice(link.index + link[0].length)
     current.items.push({
       type: 'ticket',
       id,
-      title: stripId(wiki ? (wiki[2] ?? id) : (md?.[1] ?? id), id),
-      priority: attrs(body, 'priority')[0] ?? null,
-      assignee: attrs(body, 'assignee')[0] ?? null,
-      repos: attrs(body, 'repo'),
-      wait: parseWait(attrs(body, 'wait')[0]),
-      doneAt: attrs(body, 'done')[0] ?? null,
+      title: stripId(unescapeLabel(wiki ? (wiki[2] ?? id) : (md?.[1] ?? id)), id),
+      priority: attrs(rest, 'priority')[0] ?? null,
+      assignee: attrs(rest, 'assignee')[0] ?? null,
+      repos: attrs(rest, 'repo'),
+      wait: parseWait(attrs(rest, 'wait')[0]),
+      doneAt: attrs(rest, 'done')[0] ?? null,
       duplicate: false,
       done,
       line,
@@ -153,7 +157,7 @@ export type KanbanTicket = {
 }
 
 export function parseKanbanTicket(id: string, text: string): KanbanTicket {
-  const lines = text.split('\n')
+  const lines = text.split(/\r?\n/)
   const fields: KanbanTicket['fields'] = {}
   let i = 0
   if (lines[0]?.trim() === '---') {
