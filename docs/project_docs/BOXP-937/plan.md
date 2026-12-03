@@ -75,3 +75,19 @@ PR-A は `apply.yaml` に一回限りの job `tailscale-oneshot-add` を足す�
 
 マージは CI 定義の変更なので本人確認（D-4）。この PR 単体では何も作られない（PR-B のマージまで job は動かない）。
 PR-B 以降（trust 作成・`gh variable set`・旧 identity 削除）は D-2 / D-3 の本人回答後。
+
+### R0: HCL の変更の検査（2026-12-03 追加、gate 4回目の指摘）
+
+gate の指摘（ephemeral resource が plan JSON の `resource_changes` にも `configuration` にも出ない、`substr(.id, 0, 4)` が `.id` と同じ参照一覧になる）は、
+これまでの指摘と同じく「plan JSON は apply が実行する内容を完全には表さない」ことが原因と判断した。plan JSON の許可リストを足すのをやめ、
+権限付きの init/plan より前に `.github/scripts/tailscale-oneshot-source-check.sh` で push（`github.event.before`..`github.sha`）の HCL 変更そのものを fail-closed で検査する。
+
+- 変わったファイルは `wif.tf` と `outputs.tf`（両方必須）、ほかは `docs/project_docs/` だけ。
+- 両ファイルとも before の末尾への追記だけ（途中への挿入・既存行の変更は不可）。
+- 追記を正規化（コメント行・空行を除き空白を詰める）した結果が、設計 5.1 の identity 1件（読み取り5種、`tag:subnet-router`、subject `repo:boxp/arch:pull_request`、
+  repository/event_name/base_ref 必須、workflow_ref/job_workflow_ref は設計の値のときだけ任意）と output 1件（`value` はちょうど `.id`、`sensitive` 行なし）の雛形と完全一致。
+  `description` だけは式を含まない文字列なら可。
+- テスト: `.github/scripts/test-tailscale-oneshot-source-check.sh`（仕様の例 S1〜S19。実装前は ok の4件が失敗 → 全件成功、reject は全て意図した理由）。
+  Terraform 1.17.2 で `fmt -check`・`validate` を通る PR-B 想定のブロックが R0 を通ることも確認。
+- plan 検査 R1〜R8 は、state 側の差分（別の resource の drift など）を見る第2層として残す。
+- 限界: PR-B は単独の push（他の変更と一緒にマージしない）にする必要がある。

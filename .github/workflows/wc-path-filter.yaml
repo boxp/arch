@@ -71,6 +71,8 @@ jobs:
           sparse-checkout: |
             .github/scripts
             .github/workflows
+            # The source check test (R0) appends to the current wif.tf / outputs.tf.
+            terraform/tailscale/lolice
           # The merge commit and its two parents (ci-changed-files.sh diffs HEAD^1..HEAD).
           ref: ${{github.sha}}
           fetch-depth: 2
@@ -91,10 +93,12 @@ jobs:
       - name: Test the aggregation of status-check
         run: .github/scripts/test-status-check-needs.sh
 
-      # BOXP-937 stage 3 PR-A: the plan check of the one-time Tailscale job in apply.yaml
-      # (spec section 7, examples P1-P27 and C1-C6).
-      - name: Test the Tailscale one-shot plan check
-        run: .github/scripts/test-tailscale-oneshot-plan-check.sh
+      # BOXP-937 stage 3 PR-A: the source (R0) and plan checks of the one-time Tailscale job in apply.yaml
+      # (spec section 7, examples S1-S19, P1-P38 and C1-C6).
+      - name: Test the Tailscale one-shot source and plan checks
+        run: |
+          .github/scripts/test-tailscale-oneshot-source-check.sh
+          .github/scripts/test-tailscale-oneshot-plan-check.sh
 
       # The expected values of these tests come from the spec (examples E1-E9).
       - name: Test the decision script

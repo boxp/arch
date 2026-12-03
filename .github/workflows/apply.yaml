@@ -232,7 +232,9 @@ jobs:
   # BOXP-937 stage 3 PR-A (design BOXP-934 5.3.2). TEMPORARY: remove this job in PR-E.
   # Creates the read only Tailscale identity for pull_request plans once, after PR-B is
   # merged with the skip:terraform/tailscale/lolice label (so the normal apply job does
-  # not run terraform for this target). It plans with main's code, applies the saved plan
+  # not run terraform for this target). Before any privileged step it requires the pushed
+  # change to be only the append of that identity and its .id output (R0,
+  # .github/scripts/tailscale-oneshot-source-check.sh). It then plans with main's code, applies the saved plan
   # only when the plan creates exactly that identity and its output and nothing else
   # (.github/scripts/tailscale-oneshot-plan-check.sh, spec section 7), and prints the
   # non-secret client ID from the state to the job summary (also on a noop rerun, R8).
@@ -267,10 +269,24 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         with:
           persist-credentials: false
+          # R0 compares github.event.before with github.sha.
+          fetch-depth: 0
 
-      - name: Test the plan check
+      - name: Test the source and plan checks
         if: steps.gate.outputs.run == 'true'
-        run: .github/scripts/test-tailscale-oneshot-plan-check.sh
+        run: |
+          .github/scripts/test-tailscale-oneshot-source-check.sh
+          .github/scripts/test-tailscale-oneshot-plan-check.sh
+
+      # R0: before any privileged step, the pushed change must be only the append of the
+      # expected identity and its .id output (the plan JSON cannot show everything apply runs).
+      - name: Check the HCL change
+        if: steps.gate.outputs.run == 'true'
+        run: .github/scripts/tailscale-oneshot-source-check.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
 
       - uses: aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047 # v4.1.2
         if: steps.gate.outputs.run == 'true'
