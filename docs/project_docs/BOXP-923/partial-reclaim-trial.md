@@ -23,7 +23,7 @@
   - 権限が checkout で戻る形（100644 は rw-r--r--、100755 は rwxr-xr-x）と完全に一致しないファイルは K1 に入れず、そのクローンは K2 にしない。
   - 最後の run の途中で時間上限に達したら `:done` でなく `:budget` を記録する。
   - gate 2回目（P1 4件）: 証明を git の正規化後の clean でなく bytes に寄せた。K2 は HEAD の追跡ファイルが全部 K1 の基準で証明できるときだけ（変換属性・symlink・submodule があれば保護 `tracked-not-proven`）。K1 は作業ツリーと HEAD（`check-attr --source`）両方の変換属性を見る。`.git` の `info/`・`hooks/`・`description` は既定テンプレートと bytes 一致、`branches/` は空、`COMMIT_EDITMSG` は HEAD の message と一致、`ORIG_HEAD`・`FETCH_HEAD` の commit は GitHub にあること（`git-dir-not-template`）。fsck は `--no-reflogs`（reflog にだけある commit を保護）。ファイル走査の find にも残り時間を上限として渡し、時間切れは `:budget`。
-  - gate 3回目（P1 3件）と共通原因の判断: 3回続いた指摘の多くは「`.git` や git の見え方を、危ない物を列挙して除く」形の漏れ。列挙をやめ、`.git` の中は許可リストにあるファイルだけ（それ以外は1つでも保護）、ref は `refs/{heads,tags,remotes}/` だけ、検査の git は `GIT_NO_REPLACE_OBJECTS=1` に統一した。時間上限は事前走査を含む1つの時計にし、上限に達していれば `:done` より `:budget` を先に判定する。実データでは shallow clone（93件）なども新たに保護に回る（試算は小さく出る側）。
+  - gate 3回目（P1 3件）と共通原因の判断: 3回続いた指摘の多くは「`.git` や git の見え方を、危ない物を列挙して除く」形の漏れ。列挙をやめ、`.git` の中は許可リストにあるファイルだけ（それ以外は1つでも保護）、ref は `refs/{heads,tags,remotes}/` だけ、検査の git は `GIT_NO_REPLACE_OBJECTS=1` に統一した。時間上限は事前走査を含む1つの時計にし、上限に達していれば `:done` より `:budget` を先に判定する。残り時間が無くなった後は新しいコマンドを起動しない。run そのものを cwd にするプロセスも保護（ローカル review の P2 2件）。実データでは shallow clone（93件）なども新たに保護に回る（試算は小さく出る側）。
 
 ## 確かめ方
 

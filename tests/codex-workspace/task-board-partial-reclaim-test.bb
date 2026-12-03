@@ -216,6 +216,23 @@
       (is (= :budget (:status report)))
       (is (< (:seconds report) 4) "the vault scan is cut at the budget"))))
 
+(deftest no-command-after-the-budget
+  (let [f (fixture) ran (fs/path (:tmp f) "git-ran")]
+    (script! (fs/path (:bin f) "git") (str "#!/bin/sh\ntouch " ran "\n"))
+    (binding [*partial-left* (constantly 0)]
+      (is (not (zero? (:exit (partial-git (:tmp f) ["status"]))))))
+    (is (not (fs/exists? ran)) "no git started once the pass is out of time")))
+
+(deftest a-process-working-in-the-run-keeps-it
+  (let [f (fixture)]
+    (ticket! f "BOXP-1" "ready" "") (clone! f "BOXP-1" old "repo" "plain")
+    (let [proc (p/process ["sleep" "60"] {:dir (str (fs/path (:state f) "workspaces" "BOXP-1" old))})]
+      (try
+        (let [report (trial! f)]
+          (is (= [] (:candidates report)))
+          (is (pos? (get-in report [:protected "run:open-file" :files] 0))))
+        (finally (p/destroy-tree proc))))))
+
 (deftest isolated-restore
   ;; The candidates are really removed here, in a scratch copy, and written
   ;; back from GitHub's content only; every byte and mode must come back.

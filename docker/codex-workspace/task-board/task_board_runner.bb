@@ -10670,6 +10670,15 @@
 ;; Seconds the pass may still run; a git call never outlives the pass.
 (def ^:dynamic *partial-left* (constantly 600))
 
+(defn partial-seconds
+  "Seconds a new command of the pass may run, at most cap. Once the pass is
+  out of time no command starts: the caller sees an exception and the pass
+  ends as :budget."
+  [cap]
+  (let [left (*partial-left*)]
+    (when-not (pos? left) (throw (ex-info "partial-reclaim budget spent" {:budget true})))
+    (min cap left)))
+
 (defn partial-git
   "Read-only git: no lock files, no fsmonitor, no hooks, no lazy fetch."
   ([co args] (partial-git co args nil))
@@ -10681,7 +10690,7 @@
                                                 ;; A local replace ref would show git another object than GitHub has.
                                                 "GIT_NO_REPLACE_OBJECTS" "1"}}
                              in (assoc :in in)))
-           result (deref proc (* 1000 (max 1 (min 600 (*partial-left*)))) ::timeout)]
+           result (deref proc (* 1000 (partial-seconds 600)) ::timeout)]
        (if (= ::timeout result)
          (do (p/destroy-tree proc) {:exit -1 :out ""})
          {:exit (:exit result) :out (or (:out result) "")}))
@@ -10707,7 +10716,7 @@
   []
   (try
     (let [scan (command-result ["grep" "-rhoE" "--include=*.md" "(runs/|transition-id=)?BOXP-[0-9]+/[0-9]{8}T[0-9]{6}Z(-[0-9a-f-]*)?" (str (vault))]
-                               {:timeout-seconds (max 1 (min 600 (*partial-left*)))})]
+                               {:timeout-seconds (partial-seconds 600)})]
       (when (contains? #{0 1} (:exit scan))
         (into (partial-record-tokens (:out scan))
               (partial-record-tokens (slurp (str (fs/path (root) "partial-reclaim-keep.txt")))))))
@@ -10719,7 +10728,7 @@
   the scan failed."
   []
   (let [roots (distinct (keep #(try (str (fs/real-path %)) (catch Exception _ nil)) [(root) (workspaces-dir)]))
-        scan (command-result (vec (concat ["nice" "-n" "19" "find" "-P"] roots ["(" "-type" "l" "-o" "-type" "f" "-path" "*/objects/info/alternates" ")" "-print0"])) {:timeout-seconds (max 1 (min 900 (*partial-left*)))})
+        scan (command-result (vec (concat ["nice" "-n" "19" "find" "-P"] roots ["(" "-type" "l" "-o" "-type" "f" "-path" "*/objects/info/alternates" ")" "-print0"])) {:timeout-seconds (partial-seconds 900)})
         real #(try (str (fs/real-path %)) (catch Exception _ nil))]
     ;; Live runs create and remove directories during the scan; one that is gone
     ;; holds no link any more. Any other error fails the scan.
@@ -10740,7 +10749,7 @@
 (defn partial-open-paths
   "Paths under the workspaces that live processes hold open, or nil."
   []
-  (let [r (command-result ["sh" "-c" "for p in /proc/[0-9]*; do readlink $p/fd/* $p/exe 2>/dev/null; done; true"] {:timeout-seconds (max 1 (min 300 (*partial-left*)))})
+  (let [r (command-result ["sh" "-c" "for p in /proc/[0-9]*; do readlink $p/cwd $p/fd/* $p/exe 2>/dev/null; done; true"] {:timeout-seconds (partial-seconds 300)})
         prefix (str (fs/real-path (workspaces-dir)) "/")]
     (when (zero? (:exit r))
       (filterv #(str/starts-with? % prefix) (str/split-lines (:out r))))))
@@ -10760,7 +10769,7 @@
         (when (nil? records) "records-unreadable")
         (when (partial-kept-by-record? records ticket run-id) "kept-by-record")
         (when (nil? open-paths) "open-files-unreadable")
-        (when (some #(str/starts-with? % (str (fs/real-path (run-workspace-dir ticket run-id)) "/")) open-paths) "open-file"))))
+        (when (let [run (str (fs/real-path (run-workspace-dir ticket run-id)))] (some #(or (= % run) (str/starts-with? % (str run "/"))) open-paths)) "open-file"))))
 
 (defn partial-linked-in?
   "True when a symlink resolves to path or to a directory above it inside the run."
@@ -10804,7 +10813,7 @@
                     (let [proc (p/process ["git" "ls-remote" (str "https://github.com/" repo ".git")]
                                           {:dir "/" :out :string :err :string
                                            :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}})
-                          result (deref proc (* 1000 (max 1 (min 600 (*partial-left*)))) ::timeout)]
+                          result (deref proc (* 1000 (partial-seconds 600)) ::timeout)]
                       (if (= ::timeout result)
                         (do (p/destroy-tree proc) {:exit -1 :out ""})
                         {:exit (:exit result) :out (or (:out result) "")}))
@@ -10998,7 +11007,7 @@
   the pass's time."
   [run-real]
   (let [r (command-result ["nice" "-n" "19" "ionice" "-c3" "find" "-P" (str run-real) "-type" "f" "-printf" "%b\\t%n\\t%p\\0"]
-                          {:timeout-seconds (max 1 (min 1800 (*partial-left*)))})]
+                          {:timeout-seconds (partial-seconds 1800)})]
     (when (zero? (:exit r))
       (mapv (fn [entry] (let [[blocks links path] (str/split entry #"\t" 3)]
                           {:bytes (* 512 (Long/parseLong blocks)) :links (Long/parseLong links) :path path}))
@@ -11099,7 +11108,7 @@
                                               (assoc acc ::cut true)
                                               (-> acc (update :runs inc) (update :errors inc)))))))))))
       (catch Exception e
-        (write! (assoc base :status :error :reason (one-line (.getMessage e)))))))))
+        (write! (assoc base :status (if (>= (seconds) budget) :budget :error) :reason (one-line (.getMessage e)) :seconds (seconds))))))))
 
 (defn partial-reclaim-due?
   "Once a day; two hours after a pass that was stopped or never finished."
