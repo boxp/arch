@@ -11028,11 +11028,11 @@
   [pgid]
   ;; /proc/<pid>/stat: "pid (comm) state ppid pgrp ..."; comm may hold spaces
   ;; and parentheses, so the fields are read after the last ")". (slurp cannot
-  ;; read this file.)
+  ;; read this file. fs/glob does not list /proc directories in bb 1.12.218.)
   (boolean (some (fn [d] (try (let [stat (String. (java.nio.file.Files/readAllBytes (fs/path d "stat")))]
                                 (= (str pgid) (nth (str/split (str/trim (subs stat (inc (str/last-index-of stat ")")))) #"\s+") 2)))
                               (catch Exception _ false)))
-                 (fs/glob "/proc" "[0-9]*"))))
+                 (filter #(re-matches #"\d+" (str (fs/file-name %))) (fs/list-dir "/proc")))))
 
 (defn partial-kill-group!
   "Kills process group pgid until none of it is left (at most about 5 s). Only

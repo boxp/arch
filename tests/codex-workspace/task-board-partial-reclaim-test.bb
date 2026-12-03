@@ -216,7 +216,7 @@
   "Live processes whose command line has tag."
   [tag]
   (filter (fn [d] (try (str/includes? (slurp (str d "/cmdline")) tag) (catch Exception _ false)))
-          (fs/glob "/proc" "[0-9]*")))
+          (filter #(re-matches #"\d+" (str (fs/file-name %))) (fs/list-dir "/proc"))))
 
 (defn stubborn-find!
   "A find that starts a grandchild, both ignoring TERM, and never ends by itself."
