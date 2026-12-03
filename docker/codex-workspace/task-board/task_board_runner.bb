@@ -4736,7 +4736,7 @@
                                   (catch Exception e
                                     (log! (str "review history: run " run-id " unreadable: " (.getMessage e)))
                                     {:text :unreadable})))))
-          [runs _] (reduce (fn [[acc n] {:keys [run-id head text classified unjudged]}]
+          [runs _] (reduce (fn [[acc n] {:keys [run-id head text classified unjudged summary-unreadable]}]
                              (if-not (string? text)
                                [acc n]
                                (let [c classified
@@ -4746,8 +4746,11 @@
                                                                 :location (:location f) :description (:description f)})
                                                              found))]
                                  [(conj acc {:label (str "R" (inc (count acc))) :run-id run-id :head head
-                                             :unjudged unjudged
-                                             :verdict (cond (or unjudged (= :invalid (:verdict c))) "判定不能"
+                                             :unjudged unjudged :summary-unreadable summary-unreadable
+                                             ;; Tenth re-review: the gate judgment lives only in summary.edn;
+                                             ;; a readable artifact never stands in for an unreadable one.
+                                             :verdict (cond summary-unreadable "ゲート判定不明"
+                                                            (or unjudged (= :invalid (:verdict c))) "判定不能"
                                                             (= :clean (:verdict c)) "clean"
                                                             :else "issues")
                                              :items items})
@@ -4770,6 +4773,8 @@
                   {:run-id run-id :head head :reason "成果物を読めない"})
                 (for [{:keys [run-id head text]} scanned :when (= :unlistable text)]
                   {:run-id run-id :head head :reason "run ディレクトリを読めない"})
+                (for [r runs :when (:summary-unreadable r)]
+                  {:run-id (:run-id r) :head (:head r) :reason "summary を読めない（ゲート判定不明）"})
                 (for [r runs :when (= "判定不能" (:verdict r))]
                   {:run-id (:run-id r) :head (:head r)
                    :reason (if (:unjudged r)

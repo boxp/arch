@@ -799,5 +799,21 @@
           (is (= [r-missing] (mapv :run-id (:gaps h))))
           (is (= "summary を読めない" (:reason (first (:gaps h))))))))))
 
+(deftest unreadable-summary-with-clean-artifact-is-gate-unknown
+  ;; spec rule 8 (tenth re-review): a readable clean artifact does not stand in for the
+  ;; gate judgment of an unreadable summary.edn; the run is ゲート判定不明 and a gap.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (let [d (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: clean\n"})]
+        (spit (str (fs/path d "summary.edn")) "{:review-gate")
+        (let [h (review-history (str run) pr "BOXP-1")
+              md (review-history-md h {:head head-now})]
+          (is (= [r1] (mapv :run-id (:runs h))))
+          (is (= "ゲート判定不明" (:verdict (first (:runs h)))))
+          (is (= [r1] (mapv :run-id (:gaps h))))
+          (is (= "summary を読めない（ゲート判定不明）" (:reason (first (:gaps h)))))
+          (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []}))))
+          (is (not (re-find #"R1[^\n]*clean" md))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
