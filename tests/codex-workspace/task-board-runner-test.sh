@@ -9206,8 +9206,10 @@ test_handoff_resume_fail_closed_round11() {
   [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail '(ae) start record not kept'
   assert_file_contains "${tmp}/tick3" 'revisions differ'
 
-  # (af) An approved direct change resumed after a run held with done: the held
-  # run becomes superseded and the new assignee starts on the next tick.
+  # An approved direct change resumed after a run held with done: the change is
+  # recorded, but releasing the hold stays with BOXP-847 D3 (the Owner moves the
+  # card to Done or asks again from Ready); the held run is not superseded and
+  # nobody starts while the card stays In Progress (BOXP-941 review, spec (af)).
   id=BOXP-895
   write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::in-progress assignee::codex-sol"
   write_ticket "${vault}" "${id}" in-progress codex-sol
@@ -9219,9 +9221,9 @@ test_handoff_resume_fail_closed_round11() {
   rm -f "${tmp}/starts"
   PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick4" 2>&1
   assert_file_contains "${vault}/Tickets/${id}.md" '再開時確認: 引き継ぎ: codex → codex-sol（根拠 CD-01'
-  assert_file_contains "${state}/runs/${id}/${run}/summary.edn" ':status :superseded'
+  assert_file_contains "${state}/runs/${id}/${run}/summary.edn" ':status :interrupted'
   PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick5" 2>&1
-  [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail '(af) the new assignee did not start after the held run was superseded'
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 0 ]] || fail '(af) a worker started while a run held with done stays In Progress (D3)'
 }
 
 # codex review of arch#16000 (P1): the regressions of the worker's handoff path.

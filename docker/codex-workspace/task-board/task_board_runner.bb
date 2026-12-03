@@ -87,6 +87,21 @@
 (defn env [k default]
   (or (System/getenv k) default))
 
+;; BOXP-918 / BOXP-941 review: deterministic stop-position sweep. Unset in
+;; deployment. CODEX_TASK_BOARD_TEST_HALT_AT_WRITE=N ends the process (as a
+;; kill would, no cleanup) right before the N-th durable write of the run
+;; state or the vault; CODEX_TASK_BOARD_TEST_HALT_TRACE=<file> lists the writes.
+(def ^:private test-halt-writes (atom 0))
+
+(defn test-halt-point! [label]
+  (let [at (some-> (System/getenv "CODEX_TASK_BOARD_TEST_HALT_AT_WRITE") parse-long)
+        trace (System/getenv "CODEX_TASK_BOARD_TEST_HALT_TRACE")]
+    (when (or at trace)
+      (let [n (swap! test-halt-writes inc)]
+        (when trace (spit trace (str n " " label "\n") :append true))
+        (when (= at n)
+          (.halt (Runtime/getRuntime) 137))))))
+
 ;; BOXP-270: Task Board -> Hermes event outbox. The module lives next to this
 ;; script and is loaded lazily; a missing or broken module only disables event
 ;; recording and never affects a run. The runner only writes outbox files: the
@@ -132,6 +147,7 @@
   caller that must not lose the notification can keep its retry state
   (BOXP-826 resume check). A duplicate inside the dedupe window is success."
   [ticket-id run-id from-status to-status result]
+  (test-halt-point! "event-strict")
   (when (= "true" (env "CODEX_TASK_BOARD_EVENTS_ENABLED" "true"))
     ;; An enabled outbox whose module cannot be loaded did not record the
     ;; event: fail like a write failure (codex review of arch#15920).
@@ -146,6 +162,7 @@
   "Record a minimal event after a run's final transition was committed. Only
   blocked / done transitions are triggers; the module skips the rest."
   [ticket-id run-id from-status to-status result]
+  (test-halt-point! "event")
   (when (= "true" (env "CODEX_TASK_BOARD_EVENTS_ENABLED" "true"))
     (try
       (when @events-module-loaded?
@@ -610,6 +627,7 @@
     fallback))
 
 (defn write-edn-file! [path value]
+  (when (str/includes? (str path) "/runs/") (test-halt-point! (str "edn " (fs/file-name path))))
   (fs/create-dirs (fs/parent path))
   (spit (str path) (str (pr-str value) "\n")))
 
@@ -899,6 +917,7 @@
         dir (or (fs/parent target) (fs/path "."))
         tmp (fs/path dir (str "." (fs/file-name target) "." (random-uuid) ".tmp"))
         content (str (str/join "\n" lines) "\n")]
+    (test-halt-point! (str "vault " (fs/file-name target)))
     (fs/create-dirs dir)
     (try
       (spit (str tmp) content)
@@ -8109,34 +8128,53 @@
        (catch Exception _ {:unreadable? true})))
 
 (defn handoff-chain-restarted?
-  "The Owner assigned `start` (it is not the last handoff target), or approved a
-  引き継ぎ先 since the last handoff. Never true for an unreadable record."
-  [record start basis-ids]
+  "The Owner assigned `start` (it is not the last handoff target). Never true
+  for an unreadable record."
+  [record start _basis-ids]
   (boolean (and record (not (:unreadable? record))
-                (or (not= start (:to (peek (:entries record))))
-                    (seq (remove (set (:basis-ids record)) basis-ids))))))
+                (seq (:entries record))
+                (not= start (:to (peek (:entries record)))))))
 
-(defn effective-handoff-chain
-  "Chain length that still counts. The Owner's assignment (the run's assignee
-  is not the last handoff target) or a new Owner approval 引き継ぎ先 since the
-  last handoff starts it again. An unreadable record counts as unlimited."
+(defn handoff-approval-renewed?
+  "The Owner approved a 引き継ぎ先 that the record has not seen. Conditions carry
+  no revision, so the runner cannot tell an approval added before the last
+  handoff's write from one added after it (BOXP-941 review)."
+  [record basis-ids]
+  (boolean (and record (not (:unreadable? record))
+                (seq (remove (set (:basis-ids record)) basis-ids)))))
+
+(defn counted-handoff-entries
+  "Entries that still count toward H5. The Owner's assignment starts the chain
+  again (none). A new approval keeps the last entry, the handoff that made
+  `start` the assignee: whether the approval came before or after that write is
+  unknown, so it is counted (safe side: the limit is never exceeded; at worst
+  it is reached one handoff early; spec (ag), BOXP-941). nil for an unreadable
+  record."
   [record start basis-ids]
   (cond
-    (nil? record) 0
-    (:unreadable? record) Long/MAX_VALUE
-    (handoff-chain-restarted? record start basis-ids) 0
-    ;; An approved rev-less change (table row 3) continues the chain without
-    ;; counting: the runner cannot tell it from the worker's own edit, so it
-    ;; must not start the chain again (TLC counterexample, BOXP-918).
-    :else (count (remove :direct? (:entries record)))))
+    (nil? record) []
+    (:unreadable? record) nil
+    (handoff-chain-restarted? record start basis-ids) []
+    (handoff-approval-renewed? record basis-ids) (if-let [l (peek (:entries record))] [l] [])
+    :else (vec (:entries record))))
+
+(defn effective-handoff-chain
+  "Chain length that still counts (`counted-handoff-entries`). An unreadable
+  record counts as unlimited. An approved rev-less change (table row 3)
+  continues the chain without counting: the runner cannot tell it from the
+  worker's own edit, so it must not start the chain again (TLC counterexample,
+  BOXP-918)."
+  [record start basis-ids]
+  (if-let [entries (counted-handoff-entries record start basis-ids)]
+    (count (remove :direct? entries))
+    Long/MAX_VALUE))
 
 (defn append-handoff-chain!
   "Idempotent per run: the entry of a run already in the chain is not added
   again (a repeated write after a partial failure)."
   [ticket-id start basis-ids entry]
   (let [record (read-handoff-chain ticket-id)
-        n (effective-handoff-chain record start basis-ids)
-        entries (if (zero? n) [] (:entries record))]
+        entries (or (counted-handoff-entries record start basis-ids) [])]
     ;; The run's entry may already be the last one (its :to is then not
     ;; `start`, so n is 0): look in the record as stored, never re-start it.
     ;; An unreadable record stays as it is: H5 keeps reading it as the limit
@@ -8145,21 +8183,32 @@
                   (some #(= (:run entry) (:run %)) (:entries record)))
       (let [path (handoff-chain-path ticket-id)
             tmp (fs/path (fs/parent path) (str "." ticket-id "-" (random-uuid) ".tmp"))]
+        (test-halt-point! "chain-append")
         (fs/create-dirs (fs/parent path))
         (spit (str tmp) (str (pr-str {:entries (conj entries entry) :basis-ids (vec (sort basis-ids))}) "\n"))
         (fs/move tmp path {:replace-existing true :atomic-move true})))))
 
 (defn clear-handoff-chain! [ticket-id]
+  (test-halt-point! "chain-clear")
   (try (fs/delete-if-exists (handoff-chain-path ticket-id))
        (catch Exception e (log! (str "WARN: could not clear the handoff chain of " ticket-id ": " (.getMessage e))))))
 
 (defn restart-handoff-chain!
   "At the start of a run: make the Owner's restart of the chain durable, so a
   later assignment of the old last target does not count the entries from
-  before it (codex review of arch#16000)."
+  before it (codex review of arch#16000). A new approval keeps the entry that
+  made `start` the assignee (spec (ag))."
   [ticket-id start basis-ids]
-  (when (handoff-chain-restarted? (read-handoff-chain ticket-id) start basis-ids)
-    (clear-handoff-chain! ticket-id)))
+  (let [record (read-handoff-chain ticket-id)]
+    (cond
+      (handoff-chain-restarted? record start basis-ids) (clear-handoff-chain! ticket-id)
+      (handoff-approval-renewed? record basis-ids)
+      (let [path (handoff-chain-path ticket-id)
+            tmp (fs/path (fs/parent path) (str "." ticket-id "-" (random-uuid) ".tmp"))]
+        (test-halt-point! "chain-restart")
+        (spit (str tmp) (str (pr-str {:entries (counted-handoff-entries record start basis-ids)
+                                      :basis-ids (vec (sort basis-ids))}) "\n"))
+        (fs/move tmp path {:replace-existing true :atomic-move true})))))
 
 (defn owner-refuses-target?
   "H4: what the Owner wrote in Conditions (`handoff-owner-rules`, `handoff-basis`)
@@ -8362,6 +8411,7 @@
   (fs/path (root) "assignment-runs" (str ticket-id ".edn")))
 
 (defn save-assignment-run! [ticket-id record]
+  (test-halt-point! "assignment-run")
   (let [path (assignment-run-path ticket-id)
         tmp (fs/path (fs/parent path) (str "." ticket-id "-" (random-uuid) ".tmp"))]
     (fs/create-dirs (fs/parent path))
@@ -8394,7 +8444,7 @@
 
 (defn clear-assignment-run! [ticket-id run-id]
   (try (when (= run-id (:run-id (read-assignment-run ticket-id)))
-         (fs/delete-if-exists (assignment-run-path ticket-id)))
+         (do (test-halt-point! "assignment-run-delete") (fs/delete-if-exists (assignment-run-path ticket-id))))
        (catch Exception e
          (log! (str "WARN: could not clear the run assignment of " ticket-id ": " (.getMessage e))))))
 
@@ -8549,7 +8599,7 @@
   a write that stopped halfway (card written, ticket not) finishes the same
   transition instead of reading the new card revision as an external update
   (codex review of arch#15920). The record is removed last."
-  [ticket-id record {:keys [rev status assignee note-marker note event-from blocked-summary supersede-run?] :as target}]
+  [ticket-id record {:keys [rev status assignee note-marker note event-from blocked-summary] :as target}]
   ;; Every path that writes a planned target (the end of a run, its exception
   ;; path, the resume check) re-checks here that no newer revision came in
   ;; since the plan: the Owner's newer instruction is never overwritten by an
@@ -8582,17 +8632,8 @@
       (when (map? summary)
         (mark-run! ticket-id (:run-id record) :blocked
                    (merge (dissoc summary :status :updated-at) blocked-summary)))))
-  ;; Table row 3 on a resume: the earlier run (also one held after a final
-  ;; result as :transition-pending / :interrupted) ends as superseded, so the
-  ;; hold does not keep the new assignee from starting (spec (af)).
-  (when supersede-run?
-    (let [summary (read-edn-file (fs/path (run-dir ticket-id (:run-id record)) "summary.edn") nil)]
-      (when (and (map? summary) (not= :superseded (:status summary)))
-        (mark-run! ticket-id (:run-id record) :superseded
-                   (merge (dissoc summary :status :updated-at)
-                          {:superseded-by rev :handoff (:handoff-summary target)})))))
   (when (= (:run-id record) (:run-id (read-assignment-run ticket-id)))
-    (fs/delete-if-exists (assignment-run-path ticket-id))))))
+    (do (test-halt-point! "assignment-run-delete") (fs/delete-if-exists (assignment-run-path ticket-id)))))))
 
 (def test-end-block-plan-failures
   (atom (or (parse-long (or (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_END_BLOCK_PLAN") "")) 0)))
@@ -8854,7 +8895,6 @@
                     :chain {:start agent :basis-ids (vec (sort (:basis-ids t)))
                             :entry {:from agent :to (:to t) :run run-id :rev rev :direct? true}}
                     :handoff-summary {:from agent :to (:to t) :basis (:basis t) :direct? true :resumed? true}
-                    :supersede-run? true
                     :note-marker marker
                     :note (str marker agent " → " (:to t)
                                "（根拠 " (:basis t) "、票の担当の直接変更）。lane はそのまま、新しい rev " rev " を票とカードへ書いた。")})
@@ -8864,7 +8904,7 @@
           (do (log! (str "not starting " ticket-id ": the assignment after run " run-id " could not be checked; the record is kept"))
               true)
 
-          :else (do (fs/delete-if-exists (assignment-run-path ticket-id)) false)))))
+          :else (do (test-halt-point! "assignment-run-delete") (fs/delete-if-exists (assignment-run-path ticket-id)) false)))))
   (catch Exception e
     ;; The record is kept, so the next tick repeats the check; starting the
     ;; run here would let an unchecked assignee run (codex review).

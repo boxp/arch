@@ -264,8 +264,9 @@
     (is (= 2 (effective-handoff-chain (update rec :entries conj {:from "codex" :to "claude-fable" :run "r2"}) "claude-fable" #{"CD-01"})))
     (testing "the Owner assigned someone else since (example 10): the chain starts again"
       (is (= 0 (effective-handoff-chain rec "claude-opus" #{"CD-01"}))))
-    (testing "a new Owner approval 引き継ぎ先 since: the chain starts again"
-      (is (= 0 (effective-handoff-chain rec "codex" #{"CD-01" "CD-03"}))))
+    (testing "a new Owner approval 引き継ぎ先 since: only the handoff that made the assignee counts (spec (ag))"
+      (is (= 1 (effective-handoff-chain rec "codex" #{"CD-01" "CD-03"})))
+      (is (= 1 (effective-handoff-chain (update rec :entries conj {:from "codex" :to "claude-fable" :run "r2"}) "claude-fable" #{"CD-01" "CD-03"}))))
     (testing "an approved rev-less change (row 3) continues the chain without counting (TLC counterexample)"
       (let [rec (update rec :entries conj {:from "codex" :to "claude-opus" :run "r2" :direct? true})]
         (is (= 1 (effective-handoff-chain rec "claude-opus" #{"CD-01"})))
@@ -371,7 +372,7 @@
     (is (= :handoff-refused (:kind (decide {:handoffs [""]}))))
     (is (some #{"H3"} (:rules (decide {:handoffs [""]}))))))
 
-(deftest new-approval-of-the-same-target-restarts-the-chain
+(deftest new-approval-of-the-same-target-keeps-the-last-handoff
   (let [one (add-condition base-ticket "承認" "引き継ぎ先: claude-opus（初回）" "hermes-agent" :reply-id "r1")
         two (add-condition one "承認" "引き継ぎ先: claude-opus（上限到達後の追加）" "hermes-agent" :reply-id "r2")
         rec {:entries [{:from "codex" :to "codex-sol" :run "r1"} {:from "codex-sol" :to "claude-fable" :run "r2"}]
@@ -379,8 +380,8 @@
     (is (= #{"CD-01"} (basis-ids (handoff-basis one))))
     (is (= #{"CD-01" "CD-02"} (basis-ids (handoff-basis two))) "both approvals count")
     (is (= 2 (effective-handoff-chain rec "claude-fable" (basis-ids (handoff-basis one)))))
-    (is (= 0 (effective-handoff-chain rec "claude-fable" (basis-ids (handoff-basis two))))
-        "the Owner's new approval starts the chain again")))
+    (is (= 1 (effective-handoff-chain rec "claude-fable" (basis-ids (handoff-basis two))))
+        "the new approval starts the chain again from the handoff that made the assignee (spec (ag))")))
 
 (deftest planned-handoff-completes-the-run-summary
   (let [{:keys [vault state]} (resume-fixture)
@@ -595,14 +596,39 @@
         (put! full)
         (restart-handoff-chain! "BOXP-1" "claude-fable" #{})
         (is (= 2 (chain "claude-fable"))))
-      (testing "a new Owner approval restarts it"
+      (testing "a new Owner approval restarts it from the last handoff (spec (ag))"
         (put! full)
         (restart-handoff-chain! "BOXP-1" "claude-fable" #{"CD-07"})
-        (is (= 0 (chain "claude-fable"))))
+        (is (= 1 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" #{"CD-07"})))
+        (is (= ["r2"] (mapv :run (:entries (read-handoff-chain "BOXP-1"))))))
       (testing "a chain of only row-3 changes continues for its target"
         (put! {:entries [{:from "codex" :to "codex-sol" :run "r1"} {:from "codex-sol" :to "claude-fable" :run "r2" :direct? true}] :basis-ids []})
         (restart-handoff-chain! "BOXP-1" "claude-fable" #{})
         (is (= 1 (chain "claude-fable")))))))
+
+;; Spec (ag), BOXP-941 review: an approval added between the plan of B->C and
+;; its write. Whether it came before or after the write is unknown to the
+;; runner; the safe side keeps B->C, so the default limit 2 is never exceeded.
+(deftest approval-during-a-planned-handoff-does-not-exceed-the-limit
+  (let [{:keys [vault state]} (resume-fixture)
+        path (str state "/handoff-chains/BOXP-1.edn")
+        now #{"CD-01" "CD-02"}]
+    (fs/create-dirs (str state "/handoff-chains"))
+    (spit path (pr-str {:entries [{:from "codex" :to "codex-sol" :run "r1"}] :basis-ids ["CD-01"]}))
+    (with-redefs [vault (constantly vault) root (constantly state)]
+      ;; B->C is written with the basis ids of its plan (CD-01).
+      (append-handoff-chain! "BOXP-1" "codex-sol" #{"CD-01"} {:from "codex-sol" :to "claude-fable" :run "r2"})
+      ;; C starts after the Owner added CD-02.
+      (restart-handoff-chain! "BOXP-1" "claude-fable" now)
+      (is (= 1 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" now)) "B->C still counts")
+      (append-handoff-chain! "BOXP-1" "claude-fable" now {:from "claude-fable" :to "claude-opus" :run "r3"})
+      (restart-handoff-chain! "BOXP-1" "claude-opus" now)
+      (is (= 2 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-opus" now)))
+      (is (= "H5" (some #{"H5"} (:rules (handoff-decision {:start "claude-opus" :handoffs ["codex"] :handoff-reason "r"
+                                                               :continue-ready? true :basis {} :owner {}
+                                                               :chain (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-opus" now)
+                                                               :targets #{"codex"}}))))
+          "the third handoff after the approval is refused"))))
 
 (deftest own-run-note-update-keeps-the-card-assignee
   (let [{:keys [vault]} (resume-fixture)
