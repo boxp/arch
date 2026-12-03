@@ -206,6 +206,8 @@ export function createConversation({
   const boot = randomBytes(4).toString('hex')
   let counter = 0
   let queue = Promise.resolve()
+  // BOXP-944 TD-02: Crystal701 のひとことが同じ session で走っている間は進行中とみなす（本人の発言・通知返信と並べない）。
+  let held = false
   const save = () => {
     counter++
     if (!store) return
@@ -416,7 +418,25 @@ export function createConversation({
     },
     /** BOXP-658: 進行中の run があるか（新しい submit が busy になるか）。通知返信は claim を保存する前にこれで判定する。 */
     busy() {
-      return [...entries.values()].some((e) => e.status === 'pending')
+      return held || [...entries.values()].some((e) => e.status === 'pending')
+    },
+    /**
+     * BOXP-944 TD-02（仕様 crystal701-clock-spec §7.7.4）: Crystal701 のひとことを同じ session で走らせる間、進行中を立てる。
+     * 進行中なら null。判定と立てるのは同じ同期区間なので、本人の発言と並ばない。session は切り替えず、最後の発言時刻も変えない。
+     */
+    hold(): { sessionId: string; lastUse: number; release: () => void } | null {
+      if (conversation.busy()) return null
+      held = true
+      let released = false
+      return {
+        sessionId: `${prefix}-${sessionStartedAt.toString(36)}`,
+        lastUse,
+        release: () => {
+          if (released) return
+          released = true
+          held = false
+        },
+      }
     },
     /** BOXP-811: 同じ発言で照合し直せるか（待ち中、または未送信・確認できずに終わり、本文をメモリに持ち、予約が残る期間内）。 */
     retryable(e: Entry) {
@@ -508,7 +528,7 @@ export function createConversation({
     ): Entry | { error: 'request_conflict' | 'busy' } {
       const existing = restored ? undefined : this.check(input)
       if (existing) return existing
-      if (!restored && [...entries.values()].some((e) => e.status === 'pending')) return { error: 'busy' }
+      if (!restored && conversation.busy()) return { error: 'busy' }
       while (!restored && entries.size >= 200) entries.delete(must(entries.keys().next().value))
       if (!restored && now() - lastUse > 6 * 3600_000) {
         sessionStartedAt = now()

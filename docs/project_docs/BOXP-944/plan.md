@@ -54,3 +54,14 @@ TD-01 版の便り（例「新しい仕組みが実際の場で動き、確認�
 - 観測だけでは書かない: 新しい進展が無ければ `:no-news`（件数の繰り返しに戻さない）。
 - 変えないもの: 表示・面の切替・頻度（毎時 50 分・7〜23 時）・モデル（Hydrogen、既存 agy 経路）・返事待ちの決まった文・BOXP-888 の観察。新しい権限・資格情報は使わない（Grafana の token と Langfuse MCP は codex-workspace に既にある）。
 - Lean・TLA+: 使わない（spec §7.6。観測は 1 回読んで渡す 1 つの値で、検査と行への変換は入力から一意に決まる関数）。
+
+## 改訂: TD-02・CD-02・CD-03（2026-12-03、書き手を家の会話の Codex Sol に）
+
+本人の選択（CD-02）で、ひとことは本人と普段話している家の会話（Hermes の `kohako-web-…` セッション）の Codex Sol に書かせる。本人の承認（CD-03 案 A）で、家の BFF にひとこと専用の入口と、その入口だけを呼べる token 1 つを定期処理の中継だけに配る。
+
+- 家の BFF（`apps/kohako-studio/bff`）: principal `telop`（ServiceAccount 投影 token、audience `kohako-bff-telop`、TokenReview。既定は無効、`KOHAKO_TELOP_ENABLED=true` の時だけ）と `POST /kohako/api/v1/telop/generate`。telop はこの入口だけ、この入口は telop だけ。受けるのは紙（`slot`・`topics`・`facts`）だけで、依頼文は BFF が固定の枠で組む。本人の会話が進行中なら `busy`、最後の発言から 3 分以内なら `owner_recent`。走らせる間は会話を進行中にして本人の発言と並べない。セッションは家の会話のいまのもの（切り替えない・最後の発言時刻も変えない）、モデルは `openai-codex`/`gpt-6.2-sol` を明示、冪等キー `kohako-telop-<slot>`。家の画面の履歴には出さず、承認要求は即拒否、3 分で止める。
+- golyat-4（`crystal701`）: `telop-plan --writer sol` で Gemini の窓を見ない。標準出力に紙（`:slot`・`:topics`・`:facts`）を載せる。検査 `telop-accept` は不変。
+- 中継（`docker/codex-workspace/kohako-telop/relay.bb`）: 紙を BFF に送り、200 → accept、429 → 2 分おきに 3 回まで送り直し、それ以外 → `telop-fail sol-<理由>`。`relay.bb loop` で毎時 50 分（JST 6〜22 時）に tick。agy・Hydrogen は呼ばない。
+- lolice（別 PR）: codex-workspace Pod に専用コンテナ `kohako-telop-relay`（token はこのコンテナだけに投影）、BFF に `KOHAKO_TELOP_ENABLED`。配備後に vault Codex Cron の `kohako-telop`・`kohako-telop-write` を止める。
+- 変えないもの: 表示・面の切替・頻度・返事待ちの決まった文・話題の紙と観測の紙・BOXP-888 の観察。新しい課金・ほかの入口の権限・履歴の読み取りは無し。
+- 仕様: vault `crystal701-clock-spec` §7.7 を先に書き、表からテストを作った（BFF 8 件、中継、plan）。Lean・TLA+ は使わない（§7.7.5: 可否は入力と状態から一意な表、並走は BFF 1 プロセス内の進行中フラグ、再起動をまたぐ重複は Hermes の冪等キー）。

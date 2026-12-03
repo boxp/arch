@@ -283,18 +283,23 @@
   (try (let [x (edn/read-string {:readers {} :default (fn [_ _] nil)} (str text))] (when (map? x) x))
        (catch Exception _ nil)))
 
+(defn plan-output
+  "telop-plan の標準出力（§7.7.1）。:write の時は紙（:slot・:topics・:facts）も載せる。"
+  [p]
+  (merge (select-keys p [:action :prompt]) (select-keys (:pending p) [:slot :topics :facts])))
+
 (defn telop-plan!
-  "codex-workspace の中継から毎時 50 分に呼ばれる。標準出力は EDN 1 つだけ（{:action :prompt?}）。
-  obs? の時は標準入力の観測（§7.2a）を読む。"
-  [obs?]
+  "codex-workspace の中継から毎時 50 分に呼ばれる。標準出力は EDN 1 つだけ（plan-output）。
+  obs? の時は標準入力の観測（§7.2a）を読む。writer が :sol なら Gemini の窓を見ない（§7.7.1）。"
+  [obs? writer]
   (let [c (cfg) t (long (now))
         obs (when obs? (read-obs (slurp *in*)))
         {:keys [quota board-raw]} (binding [*out* *err*] (sources c t))
-        p (tl/plan {:now t :board-raw board-raw :gemini (tl/gemini-state quota) :current (read-edn* (telop-file "current.edn")) :obs obs})]
+        p (tl/plan {:now t :board-raw board-raw :gemini (tl/gemini-state quota) :current (read-edn* (telop-file "current.edn")) :obs obs :writer writer})]
     (when (:store p) (write-atomic! (telop-file "current.edn") (:store p)))
     (when (:pending p) (write-atomic! (telop-file "pending.edn") (:pending p)))
     (telop-log! {:at t :cmd :plan :action (:action p) :slot (tl/slot-of t) :topics (get-in p [:pending :topics]) :facts (get-in p [:pending :facts]) :obs? (some? obs) :gemini-used (gemini-used quota)})
-    (println (pr-str (select-keys p [:action :prompt])))))
+    (println (pr-str (plan-output p)))))
 
 (defn telop-accept!
   "標準入力 = Hydrogen の出力。検査して current を差し替える。"
@@ -377,7 +382,7 @@
     (case (first args)
       "prepare-wait" (with-lock #(prepare-wait! (cfg)))
       "run" (with-lock #(run! flags))
-      "telop-plan" (telop-plan! (some #{"--obs"} args))
+      "telop-plan" (telop-plan! (some #{"--obs"} args) (when (some #{"sol"} (drop-while #(not= "--writer" %) args)) :sol))
       "telop-accept" (telop-accept!)
       "telop-fail" (telop-fail! (second args))
       "preview" (let [t (long (now))]

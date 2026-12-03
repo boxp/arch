@@ -60,6 +60,9 @@ export function createAuth(options: {
   now: () => number
   notifierEnabled?: boolean
   notifierUsername?: string
+  /** BOXP-944 CD-03: Crystal701 のひとこと専用の入口（POST telop/generate）だけに使う principal。既定は無効。 */
+  telopEnabled?: boolean
+  telopUsername?: string
   /**
    * BOXP-657: 眼鏡の入口（G2 の BFF）用の principal。既定は無効。
    * 「G2 の Pod であること」（audience kohako-bff-g2 の ServiceAccount token）と「本人の操作であること」
@@ -73,7 +76,7 @@ export function createAuth(options: {
   const cache = new Map<string, number>()
   return async (
     headers: import('node:http').IncomingHttpHeaders,
-  ): Promise<'owner' | 'verifier' | 'notifier' | 'g2' | null> => {
+  ): Promise<'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | null> => {
     const jwt = headers['cf-access-jwt-assertion']
     if (typeof jwt === 'string') {
       const result = await verifyAccessJwt(jwt, { ...options, now: options.now })
@@ -88,6 +91,7 @@ export function createAuth(options: {
       [
         ['verifier', audience, options.verifierUsername, options.verifierEnabled],
         ['notifier', 'kohako-bff-notifier', options.notifierUsername, options.notifierEnabled],
+        ['telop', 'kohako-bff-telop', options.telopUsername, options.telopEnabled && !!options.telopUsername],
         [
           'g2',
           G2_TOKEN_AUDIENCE,

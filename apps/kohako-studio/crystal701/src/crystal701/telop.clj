@@ -237,13 +237,14 @@
 
 (defn plan
   "{:now :board-raw :gemini :current} → {:action :night|:no-board|:gemini-guard|:no-news|:write, :store?, :pending?, :prompt?}"
-  [{:keys [now board-raw gemini current obs]}]
+  [{:keys [now board-raw gemini current obs writer]}]
   (let [slot (slot-of now)
         seen (prune-seen (or (:seen current) #{}) now)]
     (cond
       (not (<= 7 (jst-hour slot) 23)) {:action :night}
       (not (board-ok? board-raw)) {:action :no-board}
-      (#{:out :near} gemini) {:action :gemini-guard :store {:status :failed :reason :gemini-guard :at now :seen seen}}
+      ;; §7.7.1: 書き手が家の会話の Sol（--writer sol）なら Gemini の窓は見ない。
+      (and (not= :sol writer) (#{:out :near} gemini)) {:action :gemini-guard :store {:status :failed :reason :gemini-guard :at now :seen seen}}
       :else
       (let [ts (new-topics (candidates board-raw now) seen)]
         (if (empty? ts)

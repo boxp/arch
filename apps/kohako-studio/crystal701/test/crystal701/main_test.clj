@@ -38,3 +38,9 @@
   (is (nil? (m/read-obs "[1 2]")))
   (is (nil? (m/read-obs "{:a")))
   (is (= {:a nil} (m/read-obs "{:a #x 1}")) "タグ付きの値は読まない"))
+
+(deftest plan-output-carries-the-paper
+  ;; §7.7.1: 中継は紙（S・話題の行・観測の行）を家の BFF に送るので、:write の時は紙を標準出力に載せる。
+  (let [p {:action :write :prompt "依頼" :pending {:slot 100 :created 1 :topics ["- 完了: a"] :facts ["- 観測: b"] :seen #{} :seen-before #{}}}]
+    (is (= {:action :write :prompt "依頼" :slot 100 :topics ["- 完了: a"] :facts ["- 観測: b"]} (m/plan-output p))))
+  (is (= {:action :no-news} (m/plan-output {:action :no-news :store {:status :ok}}))))

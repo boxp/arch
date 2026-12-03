@@ -1,8 +1,9 @@
 #!/usr/bin/env bb
 ;; BOXP-944: Crystal701 のコハコの便りの中継（仕様: vault crystal701-clock-spec §7.1）。
 ;; 判断・検査・保存は golyat-4 の crystal701（telop-plan / telop-accept / telop-fail）が行い、ここは中継だけ。
-;; Hydrogen は既存の定期ジョブ経路 run-codex-cron.sh <kohako-telop-write>（runner agy）で起動する。
-;; このスクリプト自身は agy を呼ばない（BOXP-630 CD-03）。
+;; TD-02・CD-03（§7.7）: 書き手は家の会話の Codex Sol。紙（S・話題の行・観測の行）だけを家の BFF の
+;; POST /kohako/api/v1/telop/generate に送る。token は専用コンテナ kohako-telop-relay にだけ投影された
+;; audience kohako-bff-telop の SA token（値はログ・コマンド行に出さない）。agy・Hydrogen はもう呼ばない。
 ;; CD-01: Langfuse（読み取り専用 MCP）・Grafana（AI Ops と同じ datasource proxy）の集計値だけを telop-plan --obs に渡す（§7.2a）。
 (require '[babashka.fs :as fs]
          '[babashka.http-client :as http]
@@ -15,17 +16,10 @@
 
 (def ssh (str/split (env "KOHAKO_TELOP_SSH" "ssh -o BatchMode=yes -o ConnectTimeout=10 boxp@192.168.10.107") #"\s+"))
 (def remote (env "KOHAKO_TELOP_REMOTE" "CRYSTAL701_HOME=/home/boxp/crystal701 /home/boxp/crystal701/bin/bb -cp /home/boxp/crystal701/app/src -m crystal701.main"))
-(def runner (env "KOHAKO_TELOP_RUNNER" "/opt/codex-workspace/cron/run-codex-cron.sh"))
-(def job-id (env "KOHAKO_TELOP_JOB" "kohako-telop-write"))
-(def root (env "KOHAKO_TELOP_ROOT" "/home/boxp/.codex-cron/kohako-telop"))
-(def runs
-  "Hydrogen の出力（<runs>/<job>/<run-id>/last-message.md）を探す場所。job の :output-root（登録では ~/.codex-cron/runs）と、
-  :output-root が無い時の run-codex-cron.sh の既定（vault の Infrastructure/Codex Cron/runs）。run-id は毎回新しいので最初に見つかったもの。"
-  (if-let [r (not-empty (System/getenv "KOHAKO_TELOP_RUNS"))]
-    [r]
-    ["/home/boxp/.codex-cron/runs"
-     (str (env "CODEX_TASK_BOARD_VAULT" "/home/boxp/Documents/obsidian-headless/BOXP") "/Infrastructure/Codex Cron/runs")]))
-(def print-timeout (env "KOHAKO_TELOP_AGY_TIMEOUT" "4m"))
+(def bff-url (env "KOHAKO_TELOP_BFF_URL" "http://kohako-studio.kohako-studio.svc.cluster.local/kohako/api/v1/telop/generate"))
+(def token-file (env "KOHAKO_TELOP_TOKEN_FILE" "/var/run/secrets/kohako-bff-telop/token"))
+(def retry-sec (parse-long (env "KOHAKO_TELOP_RETRY_SEC" "120")))
+(def max-retries 3)
 
 (defn log [& xs] (binding [*out* *err*] (println (str (java.time.Instant/now)) (str/join " " xs))))
 
@@ -127,32 +121,69 @@
     (not= "off" (env "KOHAKO_TELOP_OBS" "on")) (as-> m (let [l (langfuse-obs now) g (grafana-obs)]
                                                        (cond-> m l (assoc :langfuse l) g (assoc :grafana g))))))
 
-(defn write! []
-  (let [run-id (str (.format (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'")
-                             (java.time.ZonedDateTime/now java.time.ZoneOffset/UTC)))
-        r @(p/process [runner job-id] {:out :string :err :string
-                                       :extra-env {"CODEX_CRON_RUN_ID" run-id
-                                                   "CODEX_CRON_AGY_PRINT_TIMEOUT" print-timeout}})
-        msg (some #(let [f (fs/file % job-id run-id "last-message.md")] (when (fs/exists? f) f)) runs)]
-    (log "hydrogen run" run-id "exit" (:exit r))
-    (if (and (zero? (:exit r)) msg)
-      (on-golyat ["telop-accept"] (slurp msg))
-      (on-golyat ["telop-fail" (str "hydrogen-exit-" (:exit r))]))))
+(defn- ask-bff
+  "紙を 1 回送る → [:ok 文面] / [:retry 理由] / [:fail 理由]。"
+  [token paper]
+  (try
+    (let [r (http/post bff-url {:headers {"Content-Type" "application/json" "Authorization" (str "Bearer " token)}
+                                :body (json/generate-string paper) :timeout 240000 :throw false})
+          body (try (json/parse-string (str (:body r))) (catch Exception _ nil))
+          err (let [e (get body "error")] (if (and (string? e) (re-matches #"[a-z_]{1,40}" e)) e "failed"))]
+      (cond
+        (and (= 200 (:status r)) (string? (get body "text"))) [:ok (get body "text") (get body "model")]
+        (= 429 (:status r)) [:retry err]
+        :else [:fail err]))
+    (catch Exception _ [:fail "unreachable"])))
+
+(defn write!
+  "§7.7.1: 紙を家の BFF に送り、200 の文面を accept、429 は retry-sec おきに max-retries 回まで送り直し、それ以外は fail。"
+  [plan]
+  (let [token (some-> (fs/file token-file) (#(when (fs/exists? %) (str/trim (slurp %)))) not-empty)
+        paper {:slot (:slot plan) :topics (vec (:topics plan)) :facts (vec (or (:facts plan) []))}]
+    (cond
+      (not (and (integer? (:slot plan)) (seq (:topics plan)))) (on-golyat ["telop-fail" "sol-no-paper"])
+      (not token) (on-golyat ["telop-fail" "sol-no-token"])
+      :else
+      (loop [n 0]
+        (let [[k x model] (ask-bff token paper)]
+          (log "sol" (name k) (if (= k :ok) (str "model=" model) x) "try" (inc n))
+          (case k
+            :ok (on-golyat ["telop-accept"] x)
+            :retry (if (< n max-retries)
+                     (do (Thread/sleep (* 1000 retry-sec)) (recur (inc n)))
+                     (on-golyat ["telop-fail" (str "sol-" x)]))
+            (on-golyat ["telop-fail" (str "sol-" x)])))))))
+
+(def zone (java.time.ZoneId/of "Asia/Tokyo"))
+
+(defn next-run
+  "§7.7.1: いまより後の最初の、JST 6〜22 時の毎時 50 分（epoch 秒）。"
+  [now]
+  (let [t (.atZone (java.time.Instant/ofEpochSecond now) zone)]
+    (->> (iterate #(.plusHours % 1) (.withSecond (.withMinute (.truncatedTo t java.time.temporal.ChronoUnit/HOURS) 50) 0))
+         (filter #(and (< now (.toEpochSecond %)) (<= 6 (.getHour %) 22)))
+         first
+         .toEpochSecond)))
 
 (defn tick []
-  (fs/create-dirs (fs/file root "work"))
   (let [obs (observations (quot (System/currentTimeMillis) 1000))
         _ (log "obs" (pr-str (keys obs)))
-        plan (on-golyat ["telop-plan" "--obs"] (pr-str obs))]
+        plan (on-golyat ["telop-plan" "--obs" "--writer" "sol"] (pr-str obs))]
     (log "plan" (:action plan))
     (if (= :write (:action plan))
-      (do (spit (str (fs/file root "prompt.md")) (:prompt plan))
-          (let [res (write!)]
-            (println (pr-str {:action :write :result res}))))
+      (println (pr-str {:action :write :result (write! plan)}))
       (println (pr-str {:action (:action plan)})))))
 
 (case (first *command-line-args*)
   "tick" (try (tick) (catch Exception e (log (ex-message e)) (System/exit 1)))
+  ;; 専用コンテナ kohako-telop-relay の本体: 毎時 50 分（JST 6〜22 時）に tick。1 回の失敗で止まらない。
+  "loop" (loop []
+           (let [t (next-run (quot (System/currentTimeMillis) 1000))]
+             (log "next" (str (java.time.Instant/ofEpochSecond t)))
+             (Thread/sleep (max 0 (- (* 1000 t) (System/currentTimeMillis))))
+             (try (tick) (catch Exception e (log "tick failed:" (ex-message e))))
+             (recur)))
+  "next" (prn (next-run (parse-long (second *command-line-args*))))
   ;; テスト用: 標準入力の JSON {"now" 秒 "observations" [...]} を集計して EDN で出す
   "summarize" (let [j (json/parse-string (slurp *in*))] (prn (summarize-runs (get j "observations") (get j "now"))))
   ;; テスト用: 標準入力の Prometheus 応答から到達率を出す

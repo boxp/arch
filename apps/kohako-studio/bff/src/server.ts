@@ -27,6 +27,8 @@ const authenticate = createAuth({
   verifierUsername: config.verifierUsername,
   notifierEnabled: config.notifierEnabled,
   notifierUsername: config.notifierUsername,
+  telopEnabled: config.telopEnabled,
+  telopUsername: config.telopUsername,
   g2Enabled: !!config.g2Mode,
   g2Username: config.g2Username,
   g2Audience: config.g2Audience,
@@ -99,6 +101,7 @@ const server = createServer(
     push,
     notifications,
     deviceTrial,
+    telop: config.telopEnabled,
     status: createStatus({ fetch, now: Date.now, quotaUrl: config.quotaUrl, boardUrl: config.boardUrl }),
     sttUrl: config.sttUrl,
     tts: config.ttsUrl

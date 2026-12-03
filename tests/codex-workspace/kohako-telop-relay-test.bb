@@ -1,13 +1,30 @@
 #!/usr/bin/env bb
-;; BOXP-944: kohako-telop の中継（docker/codex-workspace/kohako-telop/relay.bb）を偽の ssh・偽の runner で確かめる。
-;; 期待値は vault crystal701-clock-spec §7.1（plan が :write の時だけ Hydrogen を起動し、結果を accept / fail で返す）。
-(require '[babashka.fs :as fs] '[babashka.process :as p] '[clojure.string :as str] '[clojure.test :refer [deftest is testing run-tests]])
+;; BOXP-944: kohako-telop の中継（docker/codex-workspace/kohako-telop/relay.bb）を偽の ssh・偽の家の BFF で確かめる。
+;; 期待値は vault crystal701-clock-spec §7.7.1（plan が :write の時だけ紙を家の BFF の telop/generate に送り、
+;; 200 の文面を accept に、429 は 2 分おきに 3 回まで送り直し、それ以外は fail に）と §7.2a。
+(require '[babashka.fs :as fs] '[babashka.process :as p] '[cheshire.core :as json] '[clojure.string :as str]
+         '[clojure.test :refer [deftest is testing run-tests]] '[org.httpkit.server :as hk])
 
 (def script (str (fs/absolutize "docker/codex-workspace/kohako-telop/relay.bb")))
 
+(defn fake-bff
+  "replies = 順に返す [status body-map]。受けた依頼を atom に記録する。"
+  [replies]
+  (let [seen (atom []) left (atom replies)
+        stop (hk/run-server (fn [req]
+                              (swap! seen conj {:uri (:uri req) :method (:request-method req)
+                                                :auth (get-in req [:headers "authorization"])
+                                                :type (get-in req [:headers "content-type"])
+                                                :body (json/parse-string (slurp (:body req)))})
+                              (let [[st b] (or (first @left) [500 {}])]
+                                (swap! left rest)
+                                {:status st :headers {"content-type" "application/json"} :body (json/generate-string b)}))
+                            {:port 0 :legacy-return-value? false})]
+    {:seen seen :stop stop :url (str "http://127.0.0.1:" (hk/server-port stop) "/kohako/api/v1/telop/generate")}))
+
 (defn sandbox
-  "plan = 偽 golyat-4 が telop-plan に返す EDN、runner-exit = 偽 runner の終了コード"
-  [plan runner-exit & [ssh-exit]]
+  "plan = 偽 golyat-4 が telop-plan に返す EDN"
+  [plan & [ssh-exit]]
   (let [d (str (fs/create-temp-dir))]
     (spit (str d "/ssh.sh")
           (str "#!/usr/bin/env bash\n"
@@ -18,21 +35,17 @@
                "echo 'noise on stdout'\n"
                "echo '" plan "'\n"
                "exit " (or ssh-exit 0) "\n"))
-    (spit (str d "/runner.sh")
-          (str "#!/usr/bin/env bash\n"
-               "echo \"$1 $CODEX_CRON_RUN_ID $CODEX_CRON_AGY_PRINT_TIMEOUT\" >> " d "/runner-calls\n"
-               "cp " d "/root/prompt.md " d "/prompt-seen\n"
-               "mkdir -p \"" d "/runs/$1/$CODEX_CRON_RUN_ID\"\n"
-               "printf '見出し: 近況\\n1: Opusは作業中です。\\n' > \"" d "/runs/$1/$CODEX_CRON_RUN_ID/last-message.md\"\n"
-               "exit " runner-exit "\n"))
     (spit (str d "/curl.sh")
           (str "#!/usr/bin/env bash\n"
                "echo \"$*\" >> " d "/curl-calls\n"
                "echo '{\"status\":\"success\",\"data\":{\"result\":[{\"metric\":{\"window\":\"7d\"},\"value\":[1,\"0.995\"]},{\"metric\":{\"window\":\"28d\"},\"value\":[1,\"0.9726\"]}]}}'\n"))
-    (doseq [f ["ssh.sh" "runner.sh" "curl.sh"]] (fs/set-posix-file-permissions (str d "/" f) "rwx------"))
+    (spit (str d "/token") "tok-123\n")
+    (doseq [f ["ssh.sh" "curl.sh"]] (fs/set-posix-file-permissions (str d "/" f) "rwx------"))
     {:d d :env {"KOHAKO_TELOP_SSH" (str d "/ssh.sh host") "KOHAKO_TELOP_REMOTE" "REMOTE"
-                "KOHAKO_TELOP_RUNNER" (str d "/runner.sh") "KOHAKO_TELOP_ROOT" (str d "/root")
-                "KOHAKO_TELOP_RUNS" (str d "/runs")
+                "KOHAKO_TELOP_ROOT" (str d "/root")
+                "KOHAKO_TELOP_TOKEN_FILE" (str d "/token")
+                "KOHAKO_TELOP_BFF_URL" "http://127.0.0.1:9/kohako/api/v1/telop/generate"
+                "KOHAKO_TELOP_RETRY_SEC" "0"
                 ;; Langfuse は繋がらない先（読めない部分は渡さない）、Grafana は偽の curl
                 "KOHAKO_TELOP_LANGFUSE_MCP" "http://127.0.0.1:9/mcp"
                 "KOHAKO_TELOP_CURL" (str d "/curl.sh") "GRAFANA_URL" "http://grafana.invalid/"
@@ -40,41 +53,80 @@
 
 (defn tick [s] @(p/process ["bb" script "tick"] {:extra-env (:env s) :out :string :err :string}))
 (defn lines [s f] (let [x (str (:d s) "/" f)] (if (fs/exists? x) (str/split-lines (slurp x)) [])))
+(def write-plan "{:action :write :prompt \"p\" :slot 1796281200 :topics [\"- 完了（12時40分）: 便りが届いた\"] :facts [\"- 観測（Grafana）: 割合は99%。\"]}")
+(def plan-call "host REMOTE telop-plan --obs --writer sol")
+
+(defn with-bff [replies plan f & [ssh-exit]]
+  (let [b (fake-bff replies) s (assoc-in (sandbox plan ssh-exit) [:env "KOHAKO_TELOP_BFF_URL"] (:url b))]
+    (try (f s (tick s) @(:seen b)) (finally (hk/server-stop! (:stop b))))))
 
 (deftest writes-only-when-planned
-  (testing ":unchanged → Hydrogen を起動しない"
-    (let [s (sandbox "{:action :unchanged}" 0) r (tick s)]
-      (is (zero? (:exit r)) (:err r))
-      (is (= ["host REMOTE telop-plan --obs"] (lines s "ssh-calls")))
-      (is (empty? (lines s "runner-calls")))))
-  (doseq [a [":night" ":no-facts" ":gemini-guard"]]
-    (let [s (sandbox (str "{:action " a "}") 0)]
-      (tick s)
-      (is (empty? (lines s "runner-calls")) a)))
-  (testing ":write → 既存 runner で kohako-telop-write を起動し、出力を accept に渡す"
-    (let [s (sandbox "{:action :write :prompt \"事実の紙\"}" 0) r (tick s)]
-      (is (zero? (:exit r)) (:err r))
-      (is (= "事実の紙" (slurp (str (:d s) "/prompt-seen"))))
-      (is (re-matches #"kohako-telop-write \d{8}T\d{6}Z 4m" (first (lines s "runner-calls"))))
-      (is (= ["host REMOTE telop-plan --obs" "host REMOTE telop-accept"] (lines s "ssh-calls")))
-      (is (= "見出し: 近況\n1: Opusは作業中です。\n" (slurp (str (:d s) "/accepted"))))))
-  (testing "既定では vault の runs も探す（job に :output-root が無い時の run-codex-cron.sh の既定）"
-    (let [s (sandbox "{:action :write :prompt \"p\"}" 0)
-          s (-> s (update :env dissoc "KOHAKO_TELOP_RUNS")
-                (assoc-in [:env "CODEX_TASK_BOARD_VAULT"] (str (:d s) "/vault")))]
-      (spit (str (:d s) "/runner.sh")
-            (str/replace (slurp (str (:d s) "/runner.sh")) (str (:d s) "/runs/") (str (:d s) "/vault/Infrastructure/Codex Cron/runs/")))
-      (let [r (tick s)]
+  (doseq [a [":no-news" ":night" ":no-board"]]
+    (with-bff [[200 {:status "ok" :text "x"}]] (str "{:action " a "}")
+      (fn [s r seen]
         (is (zero? (:exit r)) (:err r))
-        (is (= ["host REMOTE telop-plan --obs" "host REMOTE telop-accept"] (lines s "ssh-calls"))))))
-  (testing "Hydrogen が失敗 → telop-fail"
-    (let [s (sandbox "{:action :write :prompt \"p\"}" 3) r (tick s)]
+        (is (= [plan-call] (lines s "ssh-calls")) a)
+        (is (empty? seen) a))))
+  (testing ":write → 紙だけを token つきで家の BFF に送り、200 の文面を accept に渡す"
+    (with-bff [[200 {:status "ok" :text "見出し: 近況\n1: 便りが届きました。" :model "gpt-6.2-sol"}]] write-plan
+      (fn [s r seen]
+        (is (zero? (:exit r)) (:err r))
+        (is (= [{:uri "/kohako/api/v1/telop/generate" :method :post :auth "Bearer tok-123" :type "application/json"
+                 :body {"slot" 1796281200 "topics" ["- 完了（12時40分）: 便りが届いた"] "facts" ["- 観測（Grafana）: 割合は99%。"]}}]
+               seen))
+        (is (= [plan-call "host REMOTE telop-accept"] (lines s "ssh-calls")))
+        (is (= "見出し: 近況\n1: 便りが届きました。" (slurp (str (:d s) "/accepted"))))
+        (is (not (str/includes? (str (:out r) (:err r)) "tok-123")) "token をログに出さない"))))
+  (testing "429 → 送り直し、3 回目の送り直しで 200 なら accept"
+    (with-bff [[429 {:error "busy"}] [429 {:error "owner_recent"}] [429 {:error "busy"}] [200 {:status "ok" :text "見出し: a\n1: b"}]] write-plan
+      (fn [s _ seen]
+        (is (= 4 (count seen)))
+        (is (apply = (map :body seen)) "同じ S・同じ紙")
+        (is (= [plan-call "host REMOTE telop-accept"] (lines s "ssh-calls"))))))
+  (testing "429 が 4 回 → 送り直しは 3 回まで、fail"
+    (with-bff (repeat 5 [429 {:error "busy"}]) write-plan
+      (fn [s r seen]
+        (is (zero? (:exit r)) (:err r))
+        (is (= 4 (count seen)))
+        (is (= [plan-call "host REMOTE telop-fail sol-busy"] (lines s "ssh-calls"))))))
+  (testing "502 → 送り直さず fail"
+    (with-bff [[502 {:error "failed"}] [200 {:status "ok" :text "x"}]] write-plan
+      (fn [s _ seen]
+        (is (= 1 (count seen)))
+        (is (= [plan-call "host REMOTE telop-fail sol-failed"] (lines s "ssh-calls"))))))
+  (testing "token が無い → 送らず fail"
+    (let [b (fake-bff []) s (-> (sandbox write-plan) (assoc-in [:env "KOHAKO_TELOP_BFF_URL"] (:url b)))]
+      (fs/delete (str (:d s) "/token"))
+      (tick s)
+      (hk/server-stop! (:stop b))
+      (is (empty? @(:seen b)))
+      (is (= [plan-call "host REMOTE telop-fail sol-no-token"] (lines s "ssh-calls")))))
+  (testing "BFF に届かない → fail"
+    (let [s (sandbox write-plan) r (tick s)]
       (is (zero? (:exit r)) (:err r))
-      (is (= ["host REMOTE telop-plan --obs" "host REMOTE telop-fail hydrogen-exit-3"] (lines s "ssh-calls")))))
-  (testing "golyat-4 に届かない → 失敗で終わり、Hydrogen は起動しない"
-    (let [s (sandbox "{:action :write :prompt \"p\"}" 0 255) r (tick s)]
-      (is (= 1 (:exit r)))
-      (is (empty? (lines s "runner-calls"))))))
+      (is (= [plan-call "host REMOTE telop-fail sol-unreachable"] (lines s "ssh-calls")))))
+  (testing "golyat-4 に届かない → 失敗で終わり、BFF に送らない"
+    (with-bff [[200 {:status "ok" :text "x"}]] write-plan
+      (fn [_ r seen]
+        (is (= 1 (:exit r)))
+        (is (empty? seen)))
+      255))
+  (testing "紙の無い :write → 送らず fail"
+    (with-bff [[200 {:status "ok" :text "x"}]] "{:action :write :prompt \"p\"}"
+      (fn [s _ seen]
+        (is (empty? seen))
+        (is (= [plan-call "host REMOTE telop-fail sol-no-paper"] (lines s "ssh-calls")))))))
+
+(deftest schedule
+  ;; §7.7.1: 毎日 6:50〜22:50 JST の毎時 50 分。いまより後の最初の回。
+  (let [jst (fn [d h m s] (.toEpochSecond (java.time.ZonedDateTime/of 2026 12 d h m s 0 (java.time.ZoneId/of "Asia/Tokyo"))))
+        nxt (fn [t] (-> @(p/process ["bb" script "next" (str t)] {:out :string}) :out str/trim parse-long))]
+    (is (= (jst 3 12 50 0) (nxt (jst 3 12 49 0))))
+    (is (= (jst 3 13 50 0) (nxt (jst 3 12 50 0))) "ちょうどの時刻は次の回")
+    (is (= (jst 3 22 50 0) (nxt (jst 3 21 55 0))))
+    (is (= (jst 4 6 50 0) (nxt (jst 3 22 50 1))) "夜は翌朝 6:50")
+    (is (= (jst 4 6 50 0) (nxt (jst 4 3 0 0))))
+    (is (= (jst 4 6 50 0) (nxt (jst 4 6 49 59))))))
 
 (deftest passes-only-aggregates
   (testing "Grafana の到達率だけ渡り、読めない Langfuse は渡さない。token はコマンド行に載らない"

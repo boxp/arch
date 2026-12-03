@@ -1,0 +1,354 @@
+// BOXP-944 TD-02・CD-03: Crystal701 のひとこと専用の入口（仕様 vault crystal701-clock-spec §7.7）。
+// 期待値は仕様の表 §7.7.3・§7.7.4 から取る。
+import { it, expect } from 'vitest'
+import { createServer } from 'node:http'
+import { createApp } from './app.js'
+import { createAuth } from './auth.js'
+import type { createHermes } from './hermes.js'
+
+type RunCall = {
+  text: string
+  session: string
+  instructions: string
+  key?: string
+  route?: { provider: string; model: string }
+}
+const H = 3600
+// 2026-12-03 12:50 JST = 03:50 UTC。S = 13:00 JST = 04:00 UTC。
+const S = Date.UTC(2026, 11, 3, 4, 0, 0) / 1000
+const at50 = (S - 600) * 1000
+
+function setup(
+  opts: {
+    result?: () => Promise<{ status: 'done'; text: string; model?: string } | { status: 'failed'; error: string }>
+    approval?: boolean
+    telop?: boolean
+  } = {},
+) {
+  let clock = at50 - 20 * 60_000
+  const runs: RunCall[] = [],
+    approvals: string[] = [],
+    stops: string[] = []
+  let release: (() => void) | undefined
+  const hermes = {
+    run: (
+      _id: string,
+      text: string,
+      session: string,
+      instructions: string,
+      onApproval?: (runId: string, a: unknown) => void,
+      _attempt?: number,
+      onRun?: (runId: string) => void,
+      key?: string,
+      route?: { provider: string; model: string },
+    ) => {
+      runs.push({ text, session, instructions, key, route })
+      onRun?.('run-1')
+      if (opts.approval)
+        onApproval?.('run-1', {
+          requestId: 'p1',
+          generation: 1,
+          description: 'x',
+          command: 'rm',
+          choices: ['once', 'deny'],
+        })
+      if (opts.result) return opts.result()
+      if (session.startsWith('kohako-web') && text.startsWith('[System] Crystal701'))
+        return new Promise((resolve) => {
+          release = () =>
+            resolve({ status: 'done', text: '見出し: 便り\n1: 時計の便りが届きました。', model: 'gpt-6.2-sol' })
+        })
+      return Promise.resolve({ status: 'done', text: 'こんにちは' })
+    },
+    approve: async (runId: string, choice: string) => {
+      approvals.push(`${runId}:${choice}`)
+      return 'ok'
+    },
+    stop: async (runId: string) => {
+      stops.push(runId)
+      return 'ok'
+    },
+    events: async () => {},
+  } as unknown as ReturnType<typeof createHermes>
+  const app = createApp({
+    authenticate: async (h) =>
+      h.authorization === 'owner'
+        ? 'owner'
+        : h.authorization === 'telop'
+          ? 'telop'
+          : h.authorization === 'verifier'
+            ? 'verifier'
+            : h.authorization === 'notifier'
+              ? 'notifier'
+              : null,
+    hermes,
+    telop: opts.telop ?? true,
+    now: () => clock,
+  })
+  const server = createServer(app)
+  const ready = new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const call = async (who: string, method: string, path: string, body?: unknown, type = 'application/json') => {
+    await ready
+    const port = (server.address() as { port: number }).port
+    return fetch(`http://127.0.0.1:${port}/kohako/api/v1/${path}`, {
+      method,
+      headers: { authorization: who, 'content-type': type },
+      ...(body === undefined ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
+    })
+  }
+  const paper = (over: Record<string, unknown> = {}) => ({
+    slot: S,
+    topics: ['- 完了（12時40分）: 時計の便りが毎時届くようになった'],
+    facts: ['- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%。'],
+    ...over,
+  })
+  return {
+    runs,
+    approvals,
+    stops,
+    call,
+    paper,
+    set: (ms: number) => {
+      clock = ms
+    },
+    finish: async () => {
+      for (let i = 0; i < 50 && !release; i++) await new Promise((r) => setTimeout(r, 5))
+      release?.()
+    },
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  }
+}
+
+it('§7.7.3/7.7.4: telop がいまの家の会話のセッションで Sol を 1 回、冪等キーつきで走らせ、文面とモデルを返す', async () => {
+  const t = setup()
+  try {
+    t.set(at50 - 20 * 60_000)
+    expect(
+      (
+        await t.call('owner', 'POST', 'messages', {
+          requestId: 'owner-1234',
+          kind: 'text',
+          text: 'やあ',
+          expiresAt: at50 - 19 * 60_000,
+        })
+      ).status,
+    ).toBe(202)
+    t.set(at50)
+    const pending = t.call('telop', 'POST', 'telop/generate', t.paper())
+    await t.finish()
+    const res = await pending
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({
+      status: 'ok',
+      text: '見出し: 便り\n1: 時計の便りが届きました。',
+      model: 'gpt-6.2-sol',
+    })
+    const run = t.runs[1]
+    expect(run.session).toBe(t.runs[0].session)
+    expect(run.session).toMatch(/^kohako-web-/)
+    expect(run.key).toBe(`kohako-telop-${S}`)
+    expect(run.route).toEqual({ provider: 'openai-codex', model: 'gpt-6.2-sol' })
+    expect(run.text.startsWith('[System] Crystal701 のひとこと依頼')).toBe(true)
+    expect(run.text).toContain('ご主人さまの発言・指示・承認ではありません')
+    expect(run.text).toContain('時計の便りが毎時届くようになった')
+    expect(run.text).toContain('見出し:')
+    expect(run.instructions).toContain('Owner の発言')
+    expect(run.instructions).toContain('道具')
+    // 家の画面の履歴には載らない（本人の発言にしない）
+    const tr = (await (await t.call('owner', 'GET', 'conversation/transcript')).json()) as {
+      items: { text?: string }[]
+    }
+    expect(tr.items.map((x) => x.text)).toEqual(['やあ'])
+    // 同じ S をもう一度 → 同じ結果、Hermes は呼ばない
+    const again = await t.call('telop', 'POST', 'telop/generate', t.paper())
+    expect(again.status).toBe(200)
+    expect(((await again.json()) as { text: string }).text).toContain('時計の便り')
+    expect(t.runs.length).toBe(2)
+  } finally {
+    await t.close()
+  }
+})
+
+it('§7.7.4: 走っている間は本人の新しい発言が busy、終わったら通る。本人の最後の発言時刻は変えない', async () => {
+  const t = setup()
+  try {
+    t.set(at50)
+    const pending = t.call('telop', 'POST', 'telop/generate', t.paper())
+    for (let i = 0; i < 50 && t.runs.length === 0; i++) await new Promise((r) => setTimeout(r, 5))
+    const busy = await t.call('owner', 'POST', 'messages', {
+      requestId: 'owner-5678',
+      kind: 'text',
+      text: 'ねえ',
+      expiresAt: at50 + 60_000,
+    })
+    expect(busy.status).toBe(429)
+    await t.finish()
+    expect((await pending).status).toBe(200)
+    expect(
+      (
+        await t.call('owner', 'POST', 'messages', {
+          requestId: 'owner-5679',
+          kind: 'text',
+          text: 'ねえ',
+          expiresAt: at50 + 60_000,
+        })
+      ).status,
+    ).toBe(202)
+  } finally {
+    await t.close()
+  }
+})
+
+it('§7.7.3: 本人の最後の発言から 3 分以内は owner_recent、本人の発言が進行中は busy（どちらも記録しない）', async () => {
+  const t = setup({ result: () => new Promise(() => {}) })
+  try {
+    t.set(at50 - 2 * 60_000)
+    expect(
+      (
+        await t.call('owner', 'POST', 'messages', {
+          requestId: 'owner-0001',
+          kind: 'text',
+          text: 'a',
+          expiresAt: at50 - 60_000,
+        })
+      ).status,
+    ).toBe(202)
+    // 本人の発言が終わらない（進行中）
+    t.set(at50)
+    const r1 = await t.call('telop', 'POST', 'telop/generate', t.paper())
+    expect(r1.status).toBe(429)
+    expect(await r1.json()).toEqual({ error: 'busy' })
+    expect(t.runs.length).toBe(1)
+  } finally {
+    await t.close()
+  }
+  const u = setup()
+  try {
+    u.set(at50 - 2 * 60_000)
+    expect(
+      (
+        await u.call('owner', 'POST', 'messages', {
+          requestId: 'owner-0002',
+          kind: 'text',
+          text: 'a',
+          expiresAt: at50 - 60_000,
+        })
+      ).status,
+    ).toBe(202)
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 5))
+    u.set(at50)
+    const r2 = await u.call('telop', 'POST', 'telop/generate', u.paper())
+    expect(r2.status).toBe(429)
+    expect(await r2.json()).toEqual({ error: 'owner_recent' })
+    // 3 分を過ぎたら同じ S で通る（記録していない）
+    u.set(at50 - 2 * 60_000 + 3 * 60_000 + 1)
+    const pending = u.call('telop', 'POST', 'telop/generate', u.paper())
+    await u.finish()
+    expect((await pending).status).toBe(200)
+  } finally {
+    await u.close()
+  }
+})
+
+it('§7.7.3: principal telop はほかの入口を使えず、ほかの principal はこの入口を使えない', async () => {
+  const t = setup()
+  try {
+    t.set(at50)
+    for (const [m, p, b] of [
+      ['GET', 'conversation/transcript', undefined],
+      ['POST', 'messages', { requestId: 'telop-0001', kind: 'text', text: 'x', expiresAt: at50 + 1000 }],
+      ['GET', 'notifications', undefined],
+      ['GET', 'status', undefined],
+      ['GET', 'telop/generate', undefined],
+      ['POST', 'telop/other', t.paper()],
+    ] as const)
+      expect((await t.call('telop', m, p, b)).status).toBe(403)
+    for (const who of ['owner', 'verifier', 'notifier'])
+      expect((await t.call(who, 'POST', 'telop/generate', t.paper())).status).toBe(403)
+    expect((await t.call('nobody', 'POST', 'telop/generate', t.paper())).status).toBe(401)
+    expect(t.runs.length).toBe(0)
+  } finally {
+    await t.close()
+  }
+})
+
+it('§7.7.3: 紙の形が違えば 400・415・413', async () => {
+  const t = setup()
+  try {
+    t.set(at50)
+    const bad = [
+      t.paper({ slot: S + 1800 }),
+      t.paper({ slot: S + 2 * H }),
+      t.paper({ slot: String(S) }),
+      t.paper({ topics: [] }),
+      t.paper({ topics: Array(6).fill('- 完了: あ') }),
+      t.paper({ topics: ['x'.repeat(161)] }),
+      t.paper({ topics: ['改行\nあり'] }),
+      t.paper({ facts: Array(4).fill('- 観測: あ') }),
+      t.paper({ facts: [''] }),
+      t.paper({ prompt: '好きに書いて' }),
+      { slot: S, topics: ['- 完了: あ'] },
+    ]
+    for (const b of bad) expect((await t.call('telop', 'POST', 'telop/generate', b)).status).toBe(400)
+    expect((await t.call('telop', 'POST', 'telop/generate', 'x', 'text/plain')).status).toBe(415)
+    expect((await t.call('telop', 'POST', 'telop/generate', t.paper({ topics: ['あ'.repeat(3000)] }))).status).toBe(413)
+    // 20 分ちょうど離れているのは通る
+    t.set((S - 20 * 60) * 1000)
+    const ok = t.call('telop', 'POST', 'telop/generate', t.paper())
+    await t.finish()
+    expect((await ok).status).toBe(200)
+    expect(t.runs.length).toBe(1)
+  } finally {
+    await t.close()
+  }
+})
+
+it('§7.7.4: 承認を求められたら即拒否し、Hermes の失敗は 502 で同じ S は走らせ直さない', async () => {
+  const t = setup({ approval: true, result: async () => ({ status: 'failed', error: 'cancelled' }) })
+  try {
+    t.set(at50)
+    const r = await t.call('telop', 'POST', 'telop/generate', t.paper())
+    expect(r.status).toBe(502)
+    expect(await r.json()).toEqual({ error: 'failed' })
+    expect(t.approvals).toEqual(['run-1:deny'])
+    expect((await t.call('telop', 'POST', 'telop/generate', t.paper())).status).toBe(502)
+    expect(t.runs.length).toBe(1)
+  } finally {
+    await t.close()
+  }
+})
+
+it('§7.7.3: 入口が無効なら 503', async () => {
+  const t = setup({ telop: false })
+  try {
+    t.set(at50)
+    expect((await t.call('telop', 'POST', 'telop/generate', t.paper())).status).toBe(503)
+  } finally {
+    await t.close()
+  }
+})
+
+it('§7.7.2: audience kohako-bff-telop の SA token だけを principal telop とし、既定は無効', async () => {
+  const make = (enabled: boolean, aud: string, user = 'system:serviceaccount:codex-workspace:codex-workspace') =>
+    createAuth({
+      jwks: { getKey: async () => ({}) },
+      issuer: 'https://access.example.test',
+      audience: 'abc',
+      ownerEmails: ['owner@example.test'],
+      verifierEnabled: false,
+      verifierUsername: 'x',
+      now: Date.now,
+      telopEnabled: enabled,
+      telopUsername: 'system:serviceaccount:codex-workspace:codex-workspace',
+      review: async (_t, audience) =>
+        audience === aud
+          ? { status: { authenticated: true, user: { username: user }, audiences: [aud] } }
+          : { status: { authenticated: false } },
+    })
+  expect(await make(true, 'kohako-bff-telop')({ authorization: 'Bearer t1' })).toBe('telop')
+  expect(await make(false, 'kohako-bff-telop')({ authorization: 'Bearer t1' })).toBeNull()
+  expect(await make(true, 'kohako-bff-notifier')({ authorization: 'Bearer t1' })).toBeNull()
+  expect(
+    await make(true, 'kohako-bff-telop', 'system:serviceaccount:other:x')({ authorization: 'Bearer t1' }),
+  ).toBeNull()
+})

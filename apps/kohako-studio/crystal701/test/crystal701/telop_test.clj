@@ -307,3 +307,10 @@
     (is (= :ok (:status r)))
     (is (= {:status :failed :reason :numbers :at (+ now 30) :seen #{k1}}
            (t/accept {:pending pending :text "見出し: 近況\n1: 確認が3件そろいました" :now (+ now 30)})))))
+
+(deftest planning-for-sol
+  (testing "§7.3・§7.7.1: --writer sol では Gemini の窓を見ない（書き手は家の会話の Sol）"
+    (let [base {:now now :board-raw b1 :gemini :near :writer :sol}]
+      (is (= :write (:action (t/plan base))))
+      (is (= :write (:action (t/plan (assoc base :gemini :out)))))
+      (is (= :gemini-guard (:action (t/plan (dissoc base :writer)))) "既定は Hydrogen のまま"))))

@@ -92,6 +92,9 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     pushMinimal: env.KOHAKO_PUSH_CONTENT === 'minimal',
     notifierEnabled: env.KOHAKO_NOTIFIER_ENABLED === 'true',
     notifierUsername: env.KOHAKO_NOTIFIER_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',
+    // BOXP-944 CD-03: Crystal701 のひとこと専用の入口。audience kohako-bff-telop の SA token だけを通す（既定は無効）。
+    telopEnabled: env.KOHAKO_TELOP_ENABLED === 'true',
+    telopUsername: env.KOHAKO_TELOP_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',
     quotaUrl:
       env.KOHAKO_STATUS_QUOTA_URL ??
       'http://codex-workspace-ai-ops-metrics.codex-workspace.svc.cluster.local:9464/metrics',

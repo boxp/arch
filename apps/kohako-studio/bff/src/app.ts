@@ -16,6 +16,7 @@ import { pcmToWav, STT_FINAL_FIELDS } from './stt.js'
 import { isRecord } from './untrusted.js'
 import { locationInstructions, locationLogLine, parseLocation, type TurnLocation } from './location.js'
 import { parseWatch, watchInstructions } from './watch.js'
+import { createTelop, TELOP_BODY_MAX } from './telop.js'
 const BASE_INSTRUCTIONS = 'あなたの返答は Web UI の吹き出しに表示され、必要に応じて音声で読み上げられます。'
 export const vaultImageInstructions =
   ' vault内の画像を家の会話に表示するときは、実在確認したvault相対パスを encodeURIComponent 相当でURLエンコード（括弧も%28/%29へ変換）し、![短い説明](kohako-vault:エンコード済み相対パス) と返してください。絶対パスやMEDIA記法は表示できません。対応はPNG/JPEG/GIF/WebP各5MiBまで。SVG/PDF/動画/その他のファイルはインライン表示非対応です。画像を再生成したり、検証画像をvaultに保存したりしないでください。'
@@ -52,7 +53,7 @@ export const ownerTaskInstructions =
  */
 export const g2Instructions =
   'この発言は、Access 認証された Owner が眼鏡（Even G2）から送ったものです。Telegram と同等の公式指示窓口で、家（kohako-home）の画面と同じ会話に続きます（家での発言と返答はこの会話の履歴にあり、この返答は家の画面にも全文で出ます）。開発作業は Obsidian Task Board skill に依頼し、Kohako 自身はコードを書きません。Task Board の操作は「bb /opt/data/skills/note-taking/obsidian-task-board/bin/task-board.bb」を使います（list・show・create・update・append-note・request-codex は、この発言での Owner の依頼どおりなら会話での確認も許可画面もなしで実行してよい。書式は create --title "…" / update BOXP-N --lane "In Progress" / append-note BOXP-N --note "…" / request-codex BOXP-N --lane Ready --note "…" で、--help で調べない。値は引用符で囲み、$・`・\\ は使わず、--*-file・workdir・background も使わない。delete とその他の操作は 1 操作ずつ短いコマンドで、眼鏡の許可画面に全文が出せない長いものは実行できません）。この発言の turn で使える道具は眼鏡の範囲（読み取りと Task Board 操作、短いコマンドは許可画面）だけで、家の画面の機能（図表・画像・位置・現場）は使えません。メール、merge 等その他の外部に影響する操作の前に具体的な操作を示し、Owner の明示的な返答を得てください。ツール承認は許可画面でのみ行います。Owner の「はい」「いいえ」や選択肢への返答は会話の返答であり、ツール承認ではありません。Owner に複数の案から選んでもらう時は、行頭に「A：案」「B：案」の形で 2〜6 個を短く並べると選択肢として表示されます。眼鏡では小さな画面を頁送りで読むので、結論を先に書いてください。日本語で答えてください。'
-type Principal = 'owner' | 'verifier' | 'notifier' | 'g2'
+type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop'
 /** BOXP-657: principal g2 が使える route（設計 shared-backend-redesign §4-1）。ここに無いものは 403。受信箱は段3 で足す。 */
 export function g2Route(method: string | undefined, route: string, mode: 'read' | 'write' | undefined): boolean {
   if (!mode) return false
@@ -83,6 +84,8 @@ export function createApp(opts: {
   attachments?: ReturnType<typeof createAttachments>
   /** BOXP-811: 家の発言の照合の待ち方（テスト用。未設定なら仕様の既定）。 */
   delivery?: DeliveryTimings
+  /** BOXP-944 CD-03: Crystal701 のひとこと専用の入口（principal telop の POST telop/generate だけ）。未設定なら 503。 */
+  telop?: boolean
 }) {
   const now = opts.now ?? Date.now,
     fetcher = opts.fetch ?? fetch
@@ -111,6 +114,10 @@ export function createApp(opts: {
           }),
         }
       : undefined)
+  const telop =
+    opts.telop && conversations && opts.hermes
+      ? createTelop({ conversation: conversations.owner, hermes: opts.hermes, now })
+      : undefined
   const awaitingApproval = (e: NonNullable<ReturnType<NonNullable<typeof conversations>['owner']['get']>>) =>
     e.status === 'pending' && !!e.approval?.active && !e.approval.consumed
   const view = (
@@ -155,10 +162,37 @@ export function createApp(opts: {
       const principal = await opts.authenticate(req.headers)
       if (!principal) return json(401, { error: 'unauthenticated' })
       // 眼鏡の入口は本人の操作なので、家と同じ会話（owner）を使う。
-      const conv = principal === 'notifier' ? undefined : conversations?.[principal === 'g2' ? 'owner' : principal],
+      const conv =
+          principal === 'notifier' || principal === 'telop'
+            ? undefined
+            : conversations?.[principal === 'g2' ? 'owner' : principal],
         base = '/kohako/api/v1/'
       if (!path.startsWith(base)) return json(404, { error: 'not_found' })
       const route = path.slice(base.length)
+      // BOXP-944 CD-03（仕様 crystal701-clock-spec §7.7.3）: principal telop はこの入口だけ、この入口は principal telop だけ。
+      if (principal === 'telop' || route === 'telop' || route.startsWith('telop/')) {
+        if (principal !== 'telop' || method !== 'POST' || route !== 'telop/generate')
+          return json(403, { error: 'forbidden' })
+        if (!telop) return json(503, { error: 'telop_disabled' })
+        if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? ''))
+          return json(415, { error: 'content_type' })
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of req) {
+          const b = Buffer.from(chunk)
+          size += b.length
+          if (size > TELOP_BODY_MAX) return json(413, { error: 'too_large' })
+          chunks.push(b)
+        }
+        let x: unknown
+        try {
+          x = JSON.parse(Buffer.concat(chunks).toString())
+        } catch {
+          return json(400, { error: 'invalid' })
+        }
+        const result = await telop.generate(x)
+        return json(result.status, result.body)
+      }
       if (principal === 'g2') {
         // どの依頼・項目かは残さず、route の形と可否だけを記録する（本文・id・資格は出さない）。
         const allowed = g2Route(method, route, opts.g2Mode)
