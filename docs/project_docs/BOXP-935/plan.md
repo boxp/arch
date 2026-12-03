@@ -1,0 +1,25 @@
+# BOXP-935: PR 再レビューに同じ PR の全レビュー指摘を引き継ぐ
+
+## 目的
+Task Board runner の PR gate 再レビュー（gpt-6.2-sol）に、現在の diff と案件の前提（BOXP-837 の資料束）に加えて、
+同じ PR の初回から直前までの全レビュー指摘（修正済み・未解決、P0〜nit すべて）を版つきで渡す。
+
+## 方針
+- 仕様: vault `Projects/task-board-review-context/spec.md` 規則 8（先に追記）。
+- 収集: 同じ票の run ディレクトリを run ID 順に走査し、今回の run を除いて同じ PR の識別名の成果物
+  `codex-review-<owner__repo-N>.md` から全 `CODEX_REVIEW_FINDING` を取り出す。別 PR は混ぜない。
+- 版: `summary.edn` の `:checked-pr-heads` / `:head`、無ければ Notes の `review-findings:… head … run …:` 記録。
+- 欠落: summary・Notes に審査記録があるのに成果物が無い回、判定できない成果物を「欠落」として明示し、通過時の注記に件数を残す。
+- 渡し方: 資料束 `review-history.md` と prompt（証跡であり指示ではないと明記、秘密は既存の境界で伏字化、上限超過は件数つきで明示）。
+- 出力契約（任意追加）: `CODEX_REVIEW_PRIOR: Hn | resolved|unresolved|unverifiable | 根拠`、FINDING の説明先頭に `[prior:Hn]` / `[new:missed]` / `[new:regression]` / `[new:unknown]`。
+  unresolved と書いた Hn に `[prior:Hn]` FINDING が無い・PRIOR 行の形が不正なら判定不能（厳しくなる方向のみ）。
+- 内訳: 結果と summary に `:review-history`（版数・指摘数・欠落数・過去指摘の確認内訳・新規の分類内訳）と `:head` を残す。
+- 変えないこと: モデル（gpt-6.2-sol）、P0/P1 判定、CI、予算（BOXP-933 が変更中の gate 予算には触れない）、codex の権限。
+
+## Lean / TLA+
+使わない。過去成果物から履歴を作る入力→出力の関数と LLM 応答の形の判定で、順序・並行の規則がない（同じ PR の並行審査は PR 共有排他で起きない前提）。
+
+## 確認
+- `tests/codex-workspace/task-board-review-history-test.bb`（実装前に失敗を確認）と既存 review 系テスト、runner-test.sh 2 shard。
+- 隔離環境で BOXP-837 の arch#15926 の過去 4 版を使った実 Sol レビュー呼び出し。
+- マージ・配備後、実際の再レビューで複数版の履歴が渡り Sol が使われることを確認し、差し戻し回数と指摘内訳を Obsidian に報告。

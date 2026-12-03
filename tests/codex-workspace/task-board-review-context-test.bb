@@ -291,8 +291,8 @@
                   pr-head-oid (fn [_] nil)
                   run-codex-review! (fn [_ url & [opts]] (swap! seen conj [url opts]) {:ok? true :gate-results []})]
       (review-gate! "/tmp/x" (str "done " arch-pr " " dot-pr) "BOXP-1")
-      (is (= [[arch-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr]}]
-              [dot-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr]}]] @seen)))))
+      (is (= [[arch-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr] :head nil}]
+              [dot-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr] :head nil}]] @seen)))))
 
 (deftest notes-tail-redacted-before-cut
   (testing "rule 3: a PEM block whose BEGIN line falls outside the last 12 Notes lines is still redacted"
