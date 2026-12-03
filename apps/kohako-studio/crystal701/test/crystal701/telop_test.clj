@@ -83,10 +83,10 @@
                     (item "BOXP-11" "In Progress" "claude-opus" (- now 60) "再開: CI 実行中で、失敗はまだ無い")
                     (item "BOXP-9" "In Progress" "claude-fable" (+ now 600) "未来の時刻のメモです"))
         cs (t/candidates b now)]
-    (is (= ["- 次の予定: 次の予定の下ごしらえを済ませた"
-            "- 完了: v3本番稼働・実審査2件確認、本人対応不要"
-            "- 進行中: 便りが毎時の自動起動から701へ届き、障害も復旧した"
-            "- 待ち: merge 後の Build 成功(run )。 の も確認"]
+    (is (= ["- 次の予定（13時48分）: 次の予定の下ごしらえを済ませた"
+            "- 完了（13時40分）: v3本番稼働・実審査2件確認、本人対応不要"
+            "- 進行中（13時20分）: 便りが毎時の自動起動から701へ届き、障害も復旧した"
+            "- 待ち（13時0分）: merge 後の Build 成功(run )。 の も確認"]
            (map :line cs))
         "Blocked・hermes-agent・書き手不明・120 分より前・5 分より先・途中のメモは渡さない。新しい順")
     (is (= [["BOXP-8" (- now 120)] ["BOXP-1" (- now 600)] ["BOXP-2" (- now 1800)] ["BOXP-3" (- now 3000)]] (map :key cs)))
@@ -116,14 +116,14 @@
                                           "2: 止まっていた絵の更新もちゃんと直ったので、コハコはこれからの便りがとても楽しみです。")))))))
   (doseq [[label o reason] [["47 字ぶん" (out "見出し: 近況" (str "1: " (zen 47))) :too-long]
                             ["英字" (out "見出し: 近況" "1: BOXP-939 が終わりました") :letters]
-                            ["数字" (out "見出し: 近況" "1: 確認が2件そろいました") :numbers]
+                            ["紙に無い数字" (out "見出し: 近況" "1: 確認が2件そろいました") :numbers]
                             ["全角数字" (out "見出し: 近況" "1: 確認が２件そろいました") :numbers]
                             ["残り枠" (out "見出し: 近況" "1: Opusの残り枠が少なめです") :quota-word]
                             ["返事待ち" (out "見出し: 近況" "1: ご主人さまの返事待ちがあります") :reply-word]
                             ["見出し 15 字" (out (str "見出し: " (zen 15)) "1: Opusは作業中です。") :head]
                             ["見出しなし" (out "1: Opusは作業中です。") :format]
                             ["文なし" (out "見出し: 近況") :format]
-                            ["記号" (out "見出し: 近況" "1: 終わりました%") :chars]
+                            ["記号" (out "見出し: 近況" "1: 終わりました＃") :chars]
                             ["絵文字" (out "見出し: 近況" "1: Opusは作業中です😀") :chars]]]
     (testing label
       (is (= {:ok false :reason reason} (select-keys (t/check o) [:ok :reason]))))))
@@ -139,10 +139,10 @@
         p (t/plan base)]
     (is (= :write (:action p)))
     (is (= {:slot (jst 14 0) :created now
-            :topics ["- 完了: v3本番稼働・実審査2件確認、本人対応不要" "- 進行中: 便りが毎時の自動起動から701へ届き、障害も復旧した"]
-            :seen-before #{} :seen #{k1 k2}}
+            :topics ["- 完了（13時40分）: v3本番稼働・実審査2件確認、本人対応不要" "- 進行中（13時20分）: 便りが毎時の自動起動から701へ届き、障害も復旧した"]
+            :facts [] :seen-before #{} :seen #{k1 k2}}
            (:pending p)))
-    (is (str/includes? (:prompt p) "- 完了: v3本番稼働・実審査2件確認、本人対応不要"))
+    (is (str/includes? (:prompt p) "- 完了（13時40分）: v3本番稼働・実審査2件確認、本人対応不要"))
     (is (= :night (:action (t/plan (assoc base :now (jst 23 50))))))
     (is (= :night (:action (t/plan (assoc base :now (jst 5 50))))))
     (is (= :write (:action (t/plan (assoc base :now (jst 6 50) :board-raw (board-of (assoc ev-done "latestNoteAt" (iso (jst 6 40))))))))) "S 7:00 は書く"
@@ -163,7 +163,7 @@
     (testing "一部が新しい → 新しい分だけ書かせる。古い組は消す"
       (let [old ["BOXP-9" (- now 9000)]
             q (t/plan (assoc base :current {:status :ok :created (jst 12 50) :seen #{k1 old}}))]
-        (is (= ["- 進行中: 便りが毎時の自動起動から701へ届き、障害も復旧した"] (:topics (:pending q))))
+        (is (= ["- 進行中（13時20分）: 便りが毎時の自動起動から701へ届き、障害も復旧した"] (:topics (:pending q))))
         (is (= #{k1} (:seen-before (:pending q))))
         (is (= #{k1 k2} (:seen (:pending q))))))))
 
@@ -247,3 +247,63 @@
       (is (>= (count bs) 3))
       (is (= 5 (count dots)))
       (doseq [b (concat bs dots)] (is (#'vt/inside? b) (pr-str b))))))
+
+;; ---------- §7.2a 観測の紙（CD-01） ----------
+
+(def obs-full {:langfuse {:ended-1h {:succeeded 5 :blocked 2 :waiting 1 :other 0}
+                          :ended-prev-1h {:succeeded 3 :blocked 0 :waiting 1 :other 0} :longest-min 44}
+               :grafana {:reach-7d 99 :reach-28d 97}})
+
+(deftest observation-lines
+  (is (= ["- 観測（Langfuse・直近1時間）: 作業の回が8回終わった（その前の1時間は4回）。仕上がり5回、ご主人さまへの確認に回った2回、時間待ち1回。いちばん長い回は44分。"
+          "- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%、直近28日で97%。"]
+         (t/obs-lines obs-full)))
+  (testing "両方 0 回 → 行なし"
+    (is (= [] (t/obs-lines {:langfuse {:ended-1h {:succeeded 0 :blocked 0 :waiting 0 :other 0}
+                                        :ended-prev-1h {:succeeded 0 :blocked 0 :waiting 0 :other 0} :longest-min 0}}))))
+  (testing "直近 0 回・その前 3 回"
+    (is (= ["- 観測（Langfuse・直近1時間）: 作業の回は終わっていない（その前の1時間は3回）。"]
+           (t/obs-lines {:langfuse {:ended-1h {:succeeded 0} :ended-prev-1h {:succeeded 3} :longest-min 0}}))))
+  (testing "片方だけ"
+    (is (= ["- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%。"] (t/obs-lines {:grafana {:reach-7d 99}}))))
+  (testing "外れた部分は捨てる"
+    (is (= [] (t/obs-lines {:grafana {:reach-7d 140}})))
+    (is (= [] (t/obs-lines {:langfuse {:ended-1h {:succeeded -1}}})))
+    (is (= [] (t/obs-lines {:langfuse {:title "秘密の題名"}})))
+    (is (= [] (t/obs-lines {:grafana {:reach-7d 99.5}})) "整数でない")
+    (is (= ["- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%、直近28日で97%。"]
+           (t/obs-lines (assoc obs-full :langfuse {:ended-1h {:succeeded 3} :ended-prev-1h {:succeeded "x"}}))) "Langfuse だけ捨てる"))
+  (testing "入力が無い"
+    (is (= [] (t/obs-lines nil)))
+    (is (= [] (t/obs-lines "x")))))
+
+(deftest checking-with-numbers
+  (let [sheet ["- 完了（13時40分）: 便りが届いた"
+               "- 観測（Langfuse・直近1時間）: 作業の回が8回終わった（その前の1時間は4回）。仕上がり5回。いちばん長い回は44分。"
+               "- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%、直近28日で97%。"]
+        allowed (t/numbers-in sheet)]
+    (is (= #{"13" "40" "1" "8" "4" "5" "44" "7" "99" "28" "97"} allowed))
+    (is (:ok (t/check (out "見出し: 作業が進んだ一時間" "1: この1時間で8回の作業が終わりました。") allowed)))
+    (is (:ok (t/check (out "見出し: 便りの到着" "1: 割合は99%です。") allowed)))
+    (is (:ok (t/check (out "見出し: 便りの到着" "1: 割合は99％です。") allowed)) "全角の％")
+    (is (= :numbers (:reason (t/check (out "見出し: 近況" "1: 確認が2件そろいました") allowed))) "紙に無い数")
+    (is (= :numbers (:reason (t/check (out "見出し: 近況" "1: 確認が144回です") allowed))) "数の一部だけ一致しても駄目")
+    (is (= :numbers (:reason (t/check (out "見出し: 近況" "1: １時間で終わりました") allowed))) "全角数字")
+    (is (= :numbers (:reason (t/check (out "見出し: 8回の作業" "1: 作業が終わりました。") #{}))) "紙が無ければ数字なし")))
+
+(deftest planning-with-obs
+  (let [p (t/plan {:now now :board-raw b1 :gemini :ok :obs obs-full})]
+    (is (= :write (:action p)))
+    (is (= (t/obs-lines obs-full) (:facts (:pending p))))
+    (is (str/includes? (:prompt p) "作業の回が8回終わった"))
+    (is (str/includes? (:prompt p) "- 完了（13時40分）")))
+  (testing "観測だけでは書かない"
+    (is (= :no-news (:action (t/plan {:now now :board-raw b1 :gemini :ok :obs obs-full :current {:status :ok :seen #{k1 k2}}}))))))
+
+(deftest accepting-with-facts
+  (let [pending {:slot (jst 14 0) :created now :topics ["- 完了（13時40分）: 便りが届いた"]
+                 :facts (t/obs-lines obs-full) :seen-before #{k1} :seen #{k1 k2}}
+        r (t/accept {:pending pending :text "見出し: 作業が進んだ一時間\n1: この1時間で8回の作業が終わりました。" :now (+ now 30)})]
+    (is (= :ok (:status r)))
+    (is (= {:status :failed :reason :numbers :at (+ now 30) :seen #{k1}}
+           (t/accept {:pending pending :text "見出し: 近況\n1: 確認が3件そろいました" :now (+ now 30)})))))

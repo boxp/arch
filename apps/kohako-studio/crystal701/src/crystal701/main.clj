@@ -277,15 +277,23 @@
 (defn- gemini-used [quota]
   (into {} (for [k ["gemini_5h" "gemini_7d"]] [k (get-in quota [k :used])])))
 
+(defn read-obs
+  "中継が標準入力に渡す観測（§7.2a）。読めなければ nil（観測の行なし）。"
+  [text]
+  (try (let [x (edn/read-string {:readers {} :default (fn [_ _] nil)} (str text))] (when (map? x) x))
+       (catch Exception _ nil)))
+
 (defn telop-plan!
-  "codex-workspace の中継から毎時 50 分に呼ばれる。標準出力は EDN 1 つだけ（{:action :prompt?}）。"
-  []
+  "codex-workspace の中継から毎時 50 分に呼ばれる。標準出力は EDN 1 つだけ（{:action :prompt?}）。
+  obs? の時は標準入力の観測（§7.2a）を読む。"
+  [obs?]
   (let [c (cfg) t (long (now))
+        obs (when obs? (read-obs (slurp *in*)))
         {:keys [quota board-raw]} (binding [*out* *err*] (sources c t))
-        p (tl/plan {:now t :board-raw board-raw :gemini (tl/gemini-state quota) :current (read-edn* (telop-file "current.edn"))})]
+        p (tl/plan {:now t :board-raw board-raw :gemini (tl/gemini-state quota) :current (read-edn* (telop-file "current.edn")) :obs obs})]
     (when (:store p) (write-atomic! (telop-file "current.edn") (:store p)))
     (when (:pending p) (write-atomic! (telop-file "pending.edn") (:pending p)))
-    (telop-log! {:at t :cmd :plan :action (:action p) :slot (tl/slot-of t) :topics (get-in p [:pending :topics]) :gemini-used (gemini-used quota)})
+    (telop-log! {:at t :cmd :plan :action (:action p) :slot (tl/slot-of t) :topics (get-in p [:pending :topics]) :facts (get-in p [:pending :facts]) :obs? (some? obs) :gemini-used (gemini-used quota)})
     (println (pr-str (select-keys p [:action :prompt])))))
 
 (defn telop-accept!
@@ -369,7 +377,7 @@
     (case (first args)
       "prepare-wait" (with-lock #(prepare-wait! (cfg)))
       "run" (with-lock #(run! flags))
-      "telop-plan" (telop-plan!)
+      "telop-plan" (telop-plan! (some #{"--obs"} args))
       "telop-accept" (telop-accept!)
       "telop-fail" (telop-fail! (second args))
       "preview" (let [t (long (now))]
