@@ -9436,6 +9436,19 @@
   [box run run-path checkouts]
   (or (when (fs/exists? run {:nofollow-links true}) (outside-checkout-hold run []))
       (run-busy-hold box)
+      ;; Checkouts are deleted one after another, so each must be deletable
+      ;; before the first goes: a later failure would leave the run without
+      ;; the ones deleted earlier. A directory needs to be readable, writable
+      ;; and searchable for what is in it to go.
+      (let [dirs (mapv #(str (fs/path box (str "c" %))) (range (count checkouts)))
+            found (when (seq dirs)
+                    (command-result (-> ["find"] (into dirs)
+                                        (into ["-type" "d" "(" "!" "-readable" "-o" "!" "-writable"
+                                               "-o" "!" "-executable" ")" "-print" "-quit"]))
+                                    {:timeout-seconds 600}))]
+        (when (and found (or (not (zero? (:exit found))) (not (str/blank? (:out found)))))
+          (str "delete-failed undeletable path="
+               (one-line (str/trim (if (str/blank? (:out found)) (:err found) (:out found)))))))
       ;; What is left of the run goes first: when it cannot all go, the
       ;; checkouts are still whole and are put back with it.
       (when (fs/exists? run {:nofollow-links true})
@@ -9446,7 +9459,16 @@
           (when (or (not (zero? (:exit removed))) (fs/exists? run {:nofollow-links true}))
             (or (outside-checkout-hold run [])
                 (str "delete-failed " (one-line (:err removed)))))))
-      (run! #(fs/delete-tree (fs/path box (str "c" %))) (range (count checkouts)))))
+      ;; What is still left to fail (an I/O error) is told as it is.
+      (let [deleted (volatile! [])]
+        (try
+          (doseq [[i {:keys [path]}] (map-indexed vector checkouts)]
+            (fs/delete-tree (fs/path box (str "c" i)))
+            (vswap! deleted conj (str path)))
+          nil
+          (catch Exception e
+            (str "delete-failed " (one-line (.getMessage e))
+                 (when (seq @deleted) (str " deleted=" (one-line (str/join "," @deleted))))))))))
 
 (defn lock-run-worktrees!
   "Locks the registration of every worktree of the run. Returns a hold reason, or nil."
