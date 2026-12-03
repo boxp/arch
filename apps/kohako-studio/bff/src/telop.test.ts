@@ -352,3 +352,47 @@ it('§7.7.2: audience kohako-bff-telop の SA token だけを principal telop �
     await make(true, 'kohako-bff-telop', 'system:serviceaccount:other:x')({ authorization: 'Bearer t1' }),
   ).toBeNull()
 })
+
+it('§7.7.4: 3 分を過ぎても Hermes が作成中なら、進行中を外さず、run が判明した時点で止め、終わるまで本人の発言と並べない', async () => {
+  const { createTelop } = await import('./telop.js')
+  let held = false
+  const conversation = {
+    hold: () => {
+      if (held) return null
+      held = true
+      return { sessionId: 'kohako-web-x', lastUse: 0, release: () => (held = false) }
+    },
+  } as unknown as Parameters<typeof createTelop>[0]['conversation']
+  const stops: string[] = []
+  let accept: ((id: string) => void) | undefined
+  let settle: (() => void) | undefined
+  let until: number | undefined
+  const hermes = {
+    run: (...args: unknown[]) => {
+      const onRun = args[6] as (id: string) => void
+      until = args[9] as number
+      accept = onRun
+      return new Promise((resolve) => {
+        settle = () => resolve({ status: 'failed', error: 'cancelled' })
+      })
+    },
+    stop: async (id: string) => {
+      stops.push(id)
+      return 'ok'
+    },
+    approve: async () => 'ok',
+  } as unknown as ReturnType<typeof createHermes>
+  const telop = createTelop({ conversation, hermes, now: () => S * 1000, runLimitMs: 20 })
+  const r = await telop.generate({ slot: S, topics: ['- 完了: あいう'], facts: [] })
+  expect(r.status).toBe(502)
+  expect(until).toBe(S * 1000 + 20)
+  // 時間切れの後も、Hermes の作成が戻るまでは進行中のまま
+  expect(held).toBe(true)
+  accept?.('run-late')
+  await new Promise((r) => setTimeout(r, 5))
+  expect(stops).toEqual(['run-late'])
+  expect(held).toBe(true)
+  settle?.()
+  await new Promise((r) => setTimeout(r, 5))
+  expect(held).toBe(false)
+})
