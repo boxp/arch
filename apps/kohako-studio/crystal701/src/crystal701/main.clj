@@ -29,6 +29,18 @@
 (defn sha256 [f] (first (str/split (sh "sha256sum" (str f)) #"\s+")))
 (def bin #(str (fs/file home "bin" %)))
 
+(defn pmap-all
+  "pmap と同じく並列に f を当てて順に返す。ただし 1 つが失敗しても全部が終わるまで待ってから最初の例外を投げる
+  （途中で戻ると、残りが work/ に書いている間に現行の書き出しへ戻って work/ の削除が落ちる。BOXP-944）。"
+  [f coll]
+  (let [width (+ 2 (.availableProcessors (Runtime/getRuntime)))]
+    ;; 同時に動かすのは pmap と同じ CPU 数 + 2 まで。失敗した組を待ち終えたら次の組は始めない。
+    (loop [chunks (partition-all width coll) acc []]
+      (if-let [ch (first chunks)]
+        (let [rs (mapv deref (mapv #(future (try {:v (f %)} (catch Throwable e {:e e}))) ch))]
+          (if-let [e (some :e rs)] (throw e) (recur (rest chunks) (into acc (map :v) rs))))
+        acc))))
+
 ;; ---------- 取得 ----------
 
 (defn fetch [url]
@@ -95,7 +107,7 @@
         face-at (fn [a] (last (filter #(<= (:at %) a) faces)))
         key-of (fn [{:keys [a]}] (let [m (* 60 (quot a 60)) f (face-at a)] [m (:face f) (:idx f)]))
         keys* (distinct (map key-of segs))
-        files (into {} (pmap (fn [[m face idx :as k]]
+        files (into {} (pmap-all (fn [[m face idx :as k]]
                                (let [at (+ t0 m)
                                      f (fs/file dir (format "f%04d-%s-%s.png" m (name face) (or idx "q")))
                                      d {:date (v/date-label at) :clock (v/hhmm at)}]
@@ -152,7 +164,7 @@
                 (vec (for [s (range (:clock-sec c))] {:at (+ t0 s) :dur 1}))
                 (v/clock-schedule t0 (:clock-sec c)))
         pngs (when-not tel
-               (vec (pmap (fn [[i {:keys [at]}]]
+               (vec (pmap-all (fn [[i {:keys [at]}]]
                           (let [f (fs/file dir (format "m%04d.png" i))]
                             (render-png (merge status {:date (v/date-label at) :clock (v/hhmm at)
                                                        :seconds (when seconds? (v/hhmmss at))}) f)
