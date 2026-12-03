@@ -9385,14 +9385,16 @@
                                     (fs/posix-file-permissions dir {:nofollow-links true}))]))))
 
 (defn make-checkout-parents!
-  "Makes the directories missing between `run` and the checkout at `rel`, each
-  with the mode it had, or one only its owner can use when that is not known."
+  "Makes the directories missing between `run` and the checkout at `rel` with
+  a mode only its owner can use, and returns them with the mode each had (the
+  same when that is not known), to be given once everything is back: a mode
+  without the owner's write would keep the rest from being put back."
   [run rel modes]
-  (doseq [parent (checkout-parent-rels [{:rel rel}])
-          :let [dir (if (= "" parent) run (fs/path run parent))]
-          :when (not (fs/exists? dir {:nofollow-links true}))]
-    (fs/create-dir dir {:posix-file-permissions "rwx------"})
-    (fs/set-posix-file-permissions dir (get modes parent "rwx------"))))
+  (vec (for [parent (checkout-parent-rels [{:rel rel}])
+             :let [dir (if (= "" parent) run (fs/path run parent))]
+             :when (not (fs/exists? dir {:nofollow-links true}))]
+         (do (fs/create-dir dir {:posix-file-permissions "rwx------"})
+             [dir (get modes parent "rwx------")]))))
 
 (defn restore-quarantined-run!
   "Puts what is left in `box` back at the run path: the checkouts into the run
@@ -9407,11 +9409,17 @@
           in-run (fn [base rel] (if (= "" rel) (fs/path base) (fs/path base rel)))
           ;; A note cut short by a crash leaves only the owner's mode.
           modes (try (or (read-edn-file (fs/path box "modes.edn") nil) {}) (catch Exception _ {}))]
-      (doseq [[i {:keys [rel]}] (reverse (map-indexed vector checkouts))
-              :let [from (fs/path box (str "c" i)) to (in-run run rel)]
-              :when (exists? from)]
-        (make-checkout-parents! run rel modes)
-        (fs/move from to {:atomic-move true}))
+      (let [made (volatile! [])]
+        (try
+          (doseq [[i {:keys [rel]}] (reverse (map-indexed vector checkouts))
+                  :let [from (fs/path box (str "c" i)) to (in-run run rel)]
+                  :when (exists? from)]
+            (vswap! made into (make-checkout-parents! run rel modes))
+            (fs/move from to {:atomic-move true}))
+          (finally
+            ;; Deepest first, so each is still writable while those in it get theirs.
+            (doseq [[dir mode] (rseq @made)]
+              (fs/set-posix-file-permissions dir mode)))))
       (if (or (not (exists? run))
               (and run-path
                    (do (when-not (exists? (fs/parent run-path)) (fs/create-dir (fs/parent run-path))) true)
