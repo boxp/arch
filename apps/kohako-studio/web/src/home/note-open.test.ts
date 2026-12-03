@@ -88,12 +88,14 @@ describe('GitHub 側のファイル名（TD-02: obsidian:// の .md 省略）', 
   it('裸の obsidian:// URL と既定 github でも同じ', () => {
     setNoteOpen('github')
     const [main] = must(
-      linkOf('見て obsidian://open?vault=BOXP&file=Projects%2Fa%2F%E8%AA%BF%E6%9F%BB%20v1.2 です'),
+      linkOf('見て obsidian://open?vault=BOXP&file=Projects%2Fa%2F%E8%AA%BF%E6%9F%BB%20v2 です'),
     ).children
-    expect(main.href).toBe(`${GH}Projects/a/%E8%AA%BF%E6%9F%BB%20v1.2.md`)
+    expect(main.href).toBe(`${GH}Projects/a/%E8%AA%BF%E6%9F%BB%20v2.md`)
   })
   it('拡張子付きはそのまま（他の拡張子は推測しない）', () => {
     expect(githubNoteUrl('Projects/a/board.canvas')).toBe(`${GH}Projects/a/board.canvas`)
+    expect(githubNoteUrl('Projects/a/archive.7z')).toBe(`${GH}Projects/a/archive.7z`)
+    expect(githubNoteUrl('Projects/a/調査 v1.2')).toBe(`${GH}Projects/a/%E8%AA%BF%E6%9F%BB%20v1.2`)
     expect(githubNoteUrl('Projects/a/diagram.excalidraw')).toBe(`${GH}Projects/a/diagram.excalidraw`)
     expect(githubNoteUrl('Tickets/BOXP-768.md')).toBe(`${GH}Tickets/BOXP-768.md`)
     expect(githubNoteUrl('Projects/vrchat-avatar-on-lolice/upload-prep-spec')).toBe(

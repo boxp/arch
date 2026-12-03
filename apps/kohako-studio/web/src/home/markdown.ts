@@ -62,16 +62,16 @@ export function obsidianNotePath(raw: string): string | undefined {
 }
 // BOXP-879: 同じノートを非公開 boxp/obsidian-vault の main で見るリンク。obsidianNotePath の検査を通った
 // vault 相対パスだけを区切りごとにエンコードして組み立てる（他 repo・任意 URL・vault 外は作らない）。
-// TD-02: Obsidian URI は file= の .md を省いてよいが GitHub はファイル名そのものが要るので、最後の部分が拡張子で
-// 終わらないときだけ .md を付ける（省略できるのは .md だけ。他の拡張子は推測しない。Obsidian 側は書かれたまま）。
-// 拡張子の判定は長さを問わない（wiki リンクの 8 文字制限だと diagram.excalidraw が .md 付きに変わるため）。
-const GITHUB_EXT = /\.[A-Za-z][A-Za-z0-9]*$/
+// TD-02: Obsidian URI は file= の .md を省いてよいが GitHub はファイル名そのものが要るので、最後の部分に . が
+// 一つも無いときだけ .md を付ける（省略できるのは .md だけ。他の拡張子は推測しない。Obsidian 側は書かれたまま）。
+// . があれば拡張子の有無も推測せず書かれたまま（従来どおり）にする。拡張子のパターンで判定すると
+// diagram.excalidraw や archive.7z のような実在ファイルを .md 付きの別ファイルに変えてしまうため。
 export type NoteOpen = 'obsidian' | 'github'
 const GITHUB_VAULT = 'https://github.com/boxp/obsidian-vault/blob/main/'
 export function githubNoteUrl(path: string): string | undefined {
   const note = obsidianNotePath(obsidianNoteUrl(path))
   if (note === undefined) return undefined
-  const file = GITHUB_EXT.test(note) ? note : `${note}.md`
+  const file = note.slice(note.lastIndexOf('/') + 1).includes('.') ? note : `${note}.md`
   return GITHUB_VAULT + file.split('/').map(encodePathParam).join('/')
 }
 const GITHUB_HINT =
