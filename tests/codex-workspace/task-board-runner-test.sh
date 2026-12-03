@@ -9540,7 +9540,6 @@ test_transition_owner_update_after_card_write_wins() {
   ! record_has_run "${state}" "${id}" || fail 'the start record was not removed'
 }
 
-
 # Example 8 (T6, BOXP-960 A'-1): a required item added right after the Done
 # reached the card and the ticket turns the Done into the held result in one
 # write of the record. Wherever the end stops after that write, the resume
