@@ -319,11 +319,16 @@
          vec)
     []))
 
-(defn write-open! [{:keys [ticket] :as o}]
-  (fs/create-dirs (open-dir))
-  (let [p (open-path ticket) tmp (str p ".tmp")]
-    (spit tmp (pr-str (select-keys o [:ticket :key :claims])))
+(defn spit-atomic!
+  "途中で止まっても書きかけの中身を読ませないよう、一時ファイルから置き換える。"
+  [p content]
+  (fs/create-dirs (fs/parent p))
+  (let [tmp (str p ".tmp")]
+    (spit tmp content)
     (fs/move tmp p {:replace-existing true :atomic-move true})))
+
+(defn write-open! [{:keys [ticket] :as o}]
+  (spit-atomic! (open-path ticket) (pr-str (select-keys o [:ticket :key :claims]))))
 
 (defn drop-open! [id] (fs/delete-if-exists (open-path id)))
 
@@ -364,7 +369,8 @@
   (let [plan (str "- [ ] `/opt/codex-workspace/infra-diagram-refresh/README.md` の手順と規則を読み、下の差分の変更元を実読して意味を判断する\n"
                   "- [ ] 図へ反映する差分は staging で edn を直し、検査、実ブラウザ確認、配備、実 URL 確認まで行う\n"
                   "- [ ] 図に関係ないと判断した差分は、その理由を Notes に残して基準だけ進める\n"
-                  "- [ ] `refresh.bb iac-baseline --ticket` で作ったこの票の担当分だけの `iac-baseline.json` を通常 PR、CI、merge で反映し、`refresh.bb accept` で live の基準を進める")
+                  "- [ ] IaC の担当か図の反映があれば、`refresh.bb iac-baseline --ticket` で作ったこの票の担当分だけの `iac-baseline.json` (と反映したサムネイル) を通常 PR、CI、merge で反映する。コミット対象が無ければ (live だけの担当で反映しない等) PR を作らず、その理由を Notes に残す\n"
+                  "- [ ] `refresh.bb accept` で live の基準を進め、受入後の比較で `refresh.bb status` の residual が空になったことを確かめる")
         out (with-tmp-file (signal-body s key sig)
               (fn [body-file]
                 (sh "bb" (helper) "create" "--vault" (vault)
@@ -392,47 +398,68 @@
                 "--context-file" body-file)))
         true)))
 
+;; 集合 #{"done" nil} は nil を引くと nil を返すので、票が無い場合を明示して判定する
+(defn closed-status? [st] (or (nil? st) (= "done" st)))
+
 (defn ticket-status [id]
   (let [f (fs/path (vault) "Tickets" (str id ".md"))]
     (when (fs/exists? f)
       (some-> (re-find #"(?m)^status:\s*(\S+)" (slurp (str f))) second))))
 
-(defn find-ticket-by-key [key]
+(defn tickets-by-key [key]
   (let [dir (fs/path (vault) "Tickets")]
     (when (fs/exists? dir)
-      ;; 閉じた票と再起票した票が両方あるときは、開いている票を選ぶ
-      (let [ids (keep (fn [f] (when (str/includes? (slurp (str f)) (str "infra-diagram-refresh-key: " key))
-                                (second (re-find #"(BOXP-\d+)\.md$" (str f)))))
-                      (fs/glob dir "BOXP-*.md"))]
-        (or (first (remove #(= "done" (ticket-status %)) ids)) (first ids))))))
+      (vec (sort-by ticket-no
+                    (keep (fn [f] (when (str/includes? (slurp (str f)) (str "infra-diagram-refresh-key: " key))
+                                    (second (re-find #"(BOXP-\d+)\.md$" (str f)))))
+                          (fs/glob dir "BOXP-*.md")))))))
+
+(defn accepted-ids [s] (set (map :ticket (:accepted s))))
+
+(defn adoptable-ticket
+  "同じ key の票のうち、採用してよい票。done と受入済みの票は除く (受入後に残った差分は新しい票にする)。"
+  [s key]
+  ;; 同じ key の票が複数あれば一番新しい票を選ぶ (古い票は受入済みで、state を失っていても戻さない)
+  (last (remove #(or (= "done" (ticket-status %)) ((accepted-ids s) %)) (tickets-by-key key))))
+
+(defn tickets-dir-present? [] (fs/exists? (fs/path (vault) "Tickets")))
+
+(defn released?
+  "票が done か、票の Markdown が消えたなら担当を手放す。vault の Tickets が見えないときは手放さない。"
+  [id]
+  (and (tickets-dir-present?) (closed-status? (ticket-status id))))
 
 (defn migrate-legacy
   "BOXP-948 より前の state は処理中の票を :active に 1 枚だけ持ち、その票へ差分を集約していた。
   その票は今の差分をすべて Notes に持つので、今の差分の項目すべてを担当として票ごとのファイルへ移す。"
   [s]
   (let [{:keys [ticket key]} (:active s)]
-    (when (and ticket (not (fs/exists? (open-path ticket))) (not (#{"done" nil} (ticket-status ticket))))
+    (when (and ticket (not (fs/exists? (open-path ticket))) (not (closed-status? (ticket-status ticket))))
       (write-open! {:ticket ticket :key key :claims (signal-items (signals s))}))
     (dissoc s :active)))
 
 (defn restore-pending!
-  "前の起票が担当を書く前に止まっていたら、key で見つけた票へ担当を戻す。票が無ければ起票前に止まったので捨てる。"
-  []
-  (when (fs/exists? (pending-path))
-    (let [{:keys [key claims]} (edn/read-string (slurp (pending-path)))]
-      (when-let [id (and key (find-ticket-by-key key))]
-        (when-not (or (fs/exists? (open-path id)) (= "done" (ticket-status id)))
-          (write-open! {:ticket id :key key :claims claims})))
-      (fs/delete-if-exists (pending-path)))))
+  "前の起票が担当を書く前に止まっていたら、key で見つけた票へ担当と起票回数を戻す。票が無ければ起票前に止まったので捨てる。"
+  [s]
+  (if-not (fs/exists? (pending-path))
+    s
+    (let [{:keys [key claims filed]} (edn/read-string (slurp (pending-path)))
+          id (and key (adoptable-ticket s key))
+          s (if (and id (not (fs/exists? (open-path id))))
+              (do (write-open! {:ticket id :key key :claims claims})
+                  (cond-> s filed (update-in [:filed key] (fnil max 1) filed)))
+              s)]
+      (fs/delete-if-exists (pending-path))
+      s)))
 
 (defn dispatch-signal
   "回の差分から、開いている票の担当を引いた残り (U) だけで票を 1 枚作る。古い票へ追記しない。
   止まって再開しても U と key が同じになるので、key で既存の票を見つけて二重に起票しない。"
   [s]
-  (restore-pending!)
-  (let [sig (signals s)
+  (let [s (restore-pending! s)
+        sig (signals s)
         opened (read-open)
-        closed (filter #(= "done" (ticket-status (:ticket %))) opened)
+        closed (filter #(released? (:ticket %)) opened)
         _ (doseq [o closed] (drop-open! (:ticket o)))
         claimed (set (mapcat :claims (remove (set closed) opened)))
         u (vec (remove claimed (signal-items sig)))
@@ -446,26 +473,24 @@
 
       :else
       (let [sub (restrict sig u)
+            ;; 起票に失敗したら例外で抜け、state (起票回数と CI run の読取) を保存しない。次の tick が同じ回をやり直す。
             file! (fn [s]
-                    (fs/create-dirs (open-dir))
-                    (spit (pending-path) (pr-str {:key key :claims u}))
+                    (spit-atomic! (pending-path) (pr-str {:key key :claims u :filed (get-in s [:filed key])}))
                     (let [id (create-ticket! s key sub)]
                       (write-open! {:ticket id :key key :claims u})
                       (fs/delete-if-exists (pending-path))
                       (assoc s :last-result "filed")))]
-        (if-let [existing (find-ticket-by-key key)]
-          (if (= "done" (ticket-status existing))
-            ;; 同じ差分の票が閉じたのに基準が進んでいない。上限まで再起票し、そこで止めて status で知らせる。
+        (if-let [existing (adoptable-ticket s key)]
+          (do (write-open! {:ticket existing :key key :claims u})
+              (assoc s :last-result "adopted"))
+          (if-let [previous (last (tickets-by-key key))]
+            ;; 同じ差分の票が閉じた、または受入後も残ったのに基準が進んでいない。上限まで再起票し、そこで止めて status で知らせる。
             (if (>= (get-in s [:filed key] 1) max-tickets-per-key)
               (cond-> (assoc s :last-result "suppressed")
                 (not= key (get-in s [:suppressed :key]))
-                (assoc :suppressed {:key key :ticket existing :notice (create-suppressed-notice! key existing)}))
-              (let [s (update-in s [:filed key] (fnil inc 1))]
-                (write-state! s)
-                (file! s)))
-            (do (write-open! {:ticket existing :key key :claims u})
-                (assoc s :last-result "adopted")))
-          (file! (update-in s [:filed key] (fnil identity 1))))))))
+                (assoc :suppressed {:key key :ticket previous :notice (create-suppressed-notice! key previous)}))
+              (file! (update-in s [:filed key] (fnil inc 1))))
+            (file! (update-in s [:filed key] (fnil identity 1)))))))))
 
 (defn with-lock [f]
   (fs/create-dirs (root))
@@ -608,7 +633,7 @@
         (when-not o
           (throw (ex-info (str "not an open ticket: " ticket " open=" (str/join "," (map :ticket (read-open)))) {})))
         ;; Done にした票は、次の tick が担当を外す前でも受け入れない
-        (when (#{"done" nil} (ticket-status ticket))
+        (when (closed-status? (ticket-status ticket))
           (throw (ex-info (str "ticket is done or missing: " ticket) {})))
         (let [live-claims (filter live-item? (:claims o))
               cand (own-candidate ticket)]

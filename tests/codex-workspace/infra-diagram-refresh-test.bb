@@ -692,12 +692,18 @@
     (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-2")
     (let [st (json/parse-string (:out (run (:env s) "bb" refresh "status")) true)]
       (is (= "unchecked" (:residual (first (:accepted st))))))
-    (testing "受入後の比較に担当が残れば residual に出て、同じ票が担当に戻る"
-      (iac! s 3 ["arch:app:a"]) (tick s)
+    (testing "受入後の比較に担当が残れば residual に出て、受入済みの票へ戻さず新しい票にする"
+      (let [before (slurp (str (:root s) "/state.edn"))]
+        (iac! s 3 ["arch:app:a"]) (tick s)
+        (testing "その回の再試行 (新しい票の担当と state を失った) は新しい票を採用し、受入済みの票へ戻さない"
+          (fs/delete (str (:root s) "/open/BOXP-3.edn"))
+          (spit (str (:root s) "/state.edn") before)
+          (tick s)
+          (is (= ["BOXP-3"] (open-ids s)))))
       (let [st (json/parse-string (:out (run (:env s) "bb" refresh "status")) true)]
         (is (= ["+arch:app:a"] (:residual (first (:accepted st))))))
-      (is (= 1 (count (creates s))))
-      (is (= ["BOXP-2"] (open-ids s))))
+      (is (= 2 (count (creates s))))
+      (is (= ["BOXP-3"] (open-ids s))))
     (testing "残らなければ residual は空"
       (iac! s 4 []) (tick s)
       (let [st (json/parse-string (:out (run (:env s) "bb" refresh "status")) true)]
@@ -846,4 +852,39 @@
       (let [r (run (loose-rules s) "bb" refresh "iac-baseline" "--ticket" "BOXP-2" "--facts" facts "--baseline" base "--out" out)]
         (is (zero? (:exit r)) (:err r)))
       (is (= ["arch:app:keep"] (:facts (read-json out)))))))
+;; ── BOXP-948 review 2: codex review P1 の再現
+(deftest failed-refile-does-not-consume-the-round
+  (testing "同じ差分の再起票が一度失敗しても、起票回数と CI run の読取を進めず、再試行で 2 枚目を作る"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (close! s "BOXP-2")
+      (iac! s 3 ["arch:app:a"])
+      (spit (str (:d s) "/helper-fail") "")
+      (is (not (zero? (:exit (tick s)))))
+      (fs/delete (str (:d s) "/helper-fail"))
+      (tick s)
+      (is (= 2 (count (creates s))))
+      (is (= "filed" (:last-result (state s))))
+      (is (nil? (:suppressed (state s))))
+      (is (= [2] (vals (:filed (state s))))))))
+(deftest pending-is-written-atomically
+  (testing "担当の一時ファイルの書きかけが残っていても、次の tick は止まらない"
+    (let [s (sandbox)]
+      (tick s)
+      (fs/create-dirs (str (:root s) "/open"))
+      (spit (str (:root s) "/open/pending.edn.tmp") "{:key \"abc\" :claims [\"+arch")
+      (iac! s 2 ["arch:app:a"])
+      (let [r (tick s)] (is (zero? (:exit r)) (:err r)))
+      (is (= ["BOXP-2"] (open-ids s))))))
+(deftest deleted-ticket-releases-claims
+  (testing "票の Markdown が消えたら担当を手放し、同じ差分は次の回で新しい票になる"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (fs/delete (str (:vault s) "/Tickets/BOXP-2.md"))
+      (iac! s 3 ["arch:app:a"]) (tick s)
+      (is (= 2 (count (creates s))))
+      (is (= "filed" (:last-result (state s))))
+      (is (fs/exists? (str (:vault s) "/Tickets/" (first-open s) ".md"))))))
 (let [{:keys [pass fail error]} (run-tests)] (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))
