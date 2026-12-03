@@ -494,3 +494,46 @@ it('仕様7: 古い発言の手動再確認が再び受付不明になっても�
   if ('error' in next) throw Error()
   expect(next.sessionId).toBe(fresh.sessionId)
 })
+
+// BOXP-981: Hermes 再起動の後、受付再開から BFF の送信まで 5 秒以内（仕様 4: 1 秒から倍、最大 5 秒）。
+// 待ち時間の既定値（delivery を指定しない）で、偽の時計を進めて確かめる。期待値は仕様の 1・2・4・5・5… 秒から。
+it('仕様4（BOXP-981）: 既定の待ち時間は 1・2・4・5・5… 秒で、Hermes の受付再開から 5 秒以内に送る', async () => {
+  const { vi } = await import('vitest')
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  try {
+    for (const upAt of [31_000, 61_000, 121_000, 145_000]) {
+      const h = fakeHermes()
+      h.s.up = false
+      const calls: number[] = []
+      const start = Date.now()
+      const conv = make(h, {}, () => Date.now())
+      const id = `req-981-${upAt}`
+      conv.submit({ requestId: id, kind: 'text', text: '明日の天気は？', expiresAt: Date.now() + 600_000 }, 'inst')
+      let seen = 0
+      let postAt = Number.POSITIVE_INFINITY
+      for (let t = 0; t < upAt + 10_000; t += 100) {
+        if (Date.now() - start >= upAt) h.s.up = true
+        await vi.advanceTimersByTimeAsync(100)
+        if (h.s.toolsets !== seen) {
+          seen = h.s.toolsets
+          calls.push(Date.now() - start)
+        }
+        if (h.s.posts.length) {
+          postAt = Date.now() - start
+          break
+        }
+      }
+      // 送る前の確認の間隔（最初の確認の後）: 1・2・4・5・5… 秒（±100ms の刻み）
+      const gaps = calls.slice(1, 6).map((x, i) => Math.round((x - calls[i]) / 1000))
+      expect(gaps).toEqual([1, 2, 4, 5, 5])
+      // 受付再開から 5 秒以内に偽 Hermes が POST を受け（100ms 刻みで観測）、run は 1 つ
+      expect(h.s.posts).toHaveLength(1)
+      expect(postAt - upAt).toBeLessThanOrEqual(5_100)
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(conv.get(id)).toMatchObject({ status: 'done' })
+      expect(runsCreated(h)).toBe(1)
+    }
+  } finally {
+    vi.useRealTimers()
+  }
+})

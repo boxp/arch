@@ -147,6 +147,12 @@ export function approvalSummary(approval: { description: string; command: string
 }
 /** Hermes へ run を送る前の失敗。モデルの試行（BOXP-706）の失敗には数えない。 */
 const PRE_RUN_ERRORS = new Set(['toolsets_open', 'hermes_unavailable'])
+/**
+ * BOXP-981: 照合の待ち時間の既定（1 秒から倍、最大 5 秒）。Hermes の再起動（SIGTERM から API 受付再開まで実測 127〜164 秒）の後、
+ * 以前の最大 30 秒では受付再開から送信まで最大 30 秒空いた。不通の間の問い合わせは 1 件ずつで、接続拒否はすぐ返る。
+ */
+export const DELIVERY_BASE_MS = 1000
+export const DELIVERY_MAX_MS = 5000
 /** BOXP-811: 家の発言を照合し直す時の待ち方。仕様: vault Projects/kohako-home/delivery-recovery-spec.md */
 export type DeliveryTimings = {
   /** 最初の待ち時間。倍にしていく */
@@ -191,8 +197,8 @@ export function createConversation({
   /** BOXP-811: 家（owner）の会話だけ true。検証用（verifier）の会話は今までどおり不通で即座に終える。 */
   recover?: boolean
 }) {
-  const baseMs = timings.baseMs ?? 2000,
-    maxMs = timings.maxMs ?? 30_000,
+  const baseMs = timings.baseMs ?? DELIVERY_BASE_MS,
+    maxMs = timings.maxMs ?? DELIVERY_MAX_MS,
     windowMs = timings.windowMs ?? 480_000,
     horizonMs = timings.horizonMs ?? 23 * 3600_000
   const entries = new Map<string, Entry>()
