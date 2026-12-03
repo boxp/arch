@@ -148,6 +148,12 @@
       (sh "/" "git" "clone" "-q" (str (:origin f)) (str other))
       (sh co "git" "config" "core.worktree" (str other))
       (spit (str (fs/path co "a.txt")) "only in the clone\n"))
+    ;; Gate findings on arch#16012, round 3: files git itself never checks, and
+    ;; a local replace ref that shows git another tree than GitHub has.
+    (let [co (do (ticket! f "BOXP-29" "ready" "") (clone! f "BOXP-29" old "repo" "plain"))] (spit (str (fs/path co ".git" "objects" "info" "local-only")) "mine\n"))
+    (let [co (clone "BOXP-30") orig (sh co "git" "rev-parse" "HEAD")]
+      (spit (str (fs/path co "a.txt")) "replaced\n") (sh co "git" "commit" "-qam" "replacement")
+      (sh co "git" "replace" orig (sh co "git" "rev-parse" "HEAD")) (sh co "git" "update-ref" "refs/heads/main" orig))
     ;; Tracked files: local edit, chmod and converted line endings stay.
     (let [co (clone "BOXP-12")] (spit (str (fs/path co "b.txt")) "edited\n") (fs/set-posix-file-permissions (fs/path co "a.txt") "rwxr-xr-x"))
     ;; Done tickets: inside and past retention; a held one.
@@ -166,7 +172,7 @@
       (is (= #{[:k2-clone "BOXP-1" "repo"] [:k2-clone "BOXP-14" "repo"]} (set (filter #(= :k2-clone (first %)) (keys got)))))
       (testing "tracked files of clones that stay"
         ;; a.txt b.txt .gitignore .gitattributes run.sh; crlf.txt is converted.
-        (doseq [[id n] {"BOXP-21" 5 "BOXP-22" 5 "BOXP-23" 4 "BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3 "BOXP-18" 4 "BOXP-19" 5 "BOXP-20" 4}]
+        (doseq [[id n] {"BOXP-21" 5 "BOXP-22" 5 "BOXP-23" 4 "BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3 "BOXP-18" 4 "BOXP-19" 5 "BOXP-20" 4 "BOXP-30" 4}]
           (is (= n (get got [:k1-tracked id "repo"])) id)))
       (doseq [id ["BOXP-16" "BOXP-17" "BOXP-28"]]
         (is (nil? (get got [:k1-tracked id "repo"])) (str id ": unknown git settings keep every file")))
@@ -200,6 +206,15 @@
       (is (< (:seconds report) 4) "the scan is cut at the budget, not run to its end")
       (is (zero? (:errors report)))
       (is (zero? (:runs report))))))
+
+(deftest budget-in-the-pre-scan
+  ;; The vault scan before any run counts against the budget too: no :done after it.
+  (let [f (fixture)]
+    (fs/create-dirs (fs/path (:state f) "workspaces"))
+    (script! (fs/path (:bin f) "grep") "#!/bin/sh\ncase \"$*\" in *-rhoE*) sleep 6 ;; esac\nexec /usr/bin/grep \"$@\"\n")
+    (let [report (trial! f {"CODEX_TASK_BOARD_PARTIAL_RECLAIM_BUDGET_SECONDS" "1"})]
+      (is (= :budget (:status report)))
+      (is (< (:seconds report) 4) "the vault scan is cut at the budget"))))
 
 (deftest isolated-restore
   ;; The candidates are really removed here, in a scratch copy, and written
