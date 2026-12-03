@@ -510,6 +510,7 @@ it('仕様4（BOXP-981）: 既定の待ち時間は 1・2・4・5・5… 秒で�
       const id = `req-981-${upAt}`
       conv.submit({ requestId: id, kind: 'text', text: '明日の天気は？', expiresAt: Date.now() + 600_000 }, 'inst')
       let seen = 0
+      let postAt = Number.POSITIVE_INFINITY
       for (let t = 0; t < upAt + 10_000; t += 100) {
         if (Date.now() - start >= upAt) h.s.up = true
         await vi.advanceTimersByTimeAsync(100)
@@ -517,14 +518,17 @@ it('仕様4（BOXP-981）: 既定の待ち時間は 1・2・4・5・5… 秒で�
           seen = h.s.toolsets
           calls.push(Date.now() - start)
         }
-        if (h.s.posts.length) break
+        if (h.s.posts.length) {
+          postAt = Date.now() - start
+          break
+        }
       }
       // 送る前の確認の間隔（最初の確認の後）: 1・2・4・5・5… 秒（±100ms の刻み）
       const gaps = calls.slice(1, 6).map((x, i) => Math.round((x - calls[i]) / 1000))
       expect(gaps).toEqual([1, 2, 4, 5, 5])
-      // 受付再開から 5 秒以内に POST を出し、run は 1 つ
+      // 受付再開から 5 秒以内に偽 Hermes が POST を受け（100ms 刻みで観測）、run は 1 つ
       expect(h.s.posts).toHaveLength(1)
-      expect((calls.at(-1) ?? Number.POSITIVE_INFINITY) - upAt).toBeLessThanOrEqual(5_100)
+      expect(postAt - upAt).toBeLessThanOrEqual(5_100)
       await vi.advanceTimersByTimeAsync(5_000)
       expect(conv.get(id)).toMatchObject({ status: 'done' })
       expect(runsCreated(h)).toBe(1)
