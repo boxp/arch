@@ -3,7 +3,7 @@
 # pull_request_target by default since 2026-12-02). The workflow definition is the PR's.
 # Jobs that use secrets, write tokens or OIDC (the privileged jobs) run only when
 # path-filter decides `privileged` (a PR from this repository that does not change a CI
-# definition; .github/scripts/ci-trust-decision.sh). Fork PRs and CI definition changes
+# definition and targets main; .github/scripts/ci-trust-decision.sh). Fork PRs and CI definition changes
 # run only the checks without secrets. Spec: Obsidian Projects/arch-required-ci-migration/spec.md
 # Secrets boundary: a PR from this repository can only be opened by someone who can push a
 # branch here (boxp and Apps with contents:write), and pushing any branch with an `on: push`

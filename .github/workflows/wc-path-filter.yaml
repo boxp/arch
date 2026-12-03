@@ -9,7 +9,7 @@ on:
       merge_commit_sha:
         value: ${{jobs.path-filter.outputs.merge_commit_sha}}
       privileged:
-        description: true only for a PR from this repository that does not change a CI definition
+        description: true only for a PR from this repository into main that does not change a CI definition
         value: ${{jobs.path-filter.outputs.privileged}}
       guard:
         description: pass or fail (ci-definition-guard fails status-check on fail)
@@ -102,7 +102,7 @@ jobs:
           .github/scripts/test-apply-skip-terraform-gate.sh
           .github/scripts/test-plan-paused-target-guard.sh
 
-      # The expected values of these tests come from the spec (examples E1-E9).
+      # The expected values of these tests come from the spec (examples E1-E14).
       - name: Test the decision script
         run: .github/scripts/test-ci-trust-decision.sh
 
@@ -114,3 +114,5 @@ jobs:
           CI_DEFINITION: ${{steps.changes.outputs.ci-definition}}
           TERRAFORM: ${{steps.changes.outputs.terraform}}
           RENOVATE: ${{github.event.pull_request.user.login == 'renovate[bot]'}}
+          # BOXP-978 R27: the plan settings come from the base side, so only PRs into main are privileged.
+          BASE_MAIN: ${{github.event.pull_request.base.ref == 'main'}}

@@ -8,6 +8,8 @@
 #                  .github/actions/**, tfaction-root.yaml, aqua/aqua-policy.yaml, aqua/registry.yaml)
 #   TERRAFORM      the PR changes terraform/** (a plan is needed)
 #   RENOVATE       the PR author is renovate[bot]
+#   BASE_MAIN      the PR base branch is main (BOXP-978 R27: the plan settings come from the
+#                  base side of the merge commit, so only PRs into main get the privileged plan)
 # Outputs ($GITHUB_OUTPUT):
 #   privileged=true|false       secrets / write tokens / OIDC may be used
 #   guard=pass|fail             fail: the PR needs a plan that cannot run without privilege
@@ -24,13 +26,13 @@ check_bool() {
   fi
 }
 
-for v in SAME_REPO CI_DEFINITION TERRAFORM RENOVATE; do
+for v in SAME_REPO CI_DEFINITION TERRAFORM RENOVATE BASE_MAIN; do
   check_bool "$v"
 done
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 
 privileged=false
-if [[ "$SAME_REPO" == true && "$CI_DEFINITION" == false ]]; then
+if [[ "$SAME_REPO" == true && "$CI_DEFINITION" == false && "$BASE_MAIN" == true ]]; then
   privileged=true
 fi
 
@@ -40,8 +42,10 @@ if [[ "$privileged" == false && "$TERRAFORM" == true ]]; then
   guard=fail
   if [[ "$SAME_REPO" == false ]]; then
     message="This PR changes terraform/** from a fork. The plan needs credentials that fork PRs do not get. Open the PR again from a branch of the same repository."
-  else
+  elif [[ "$CI_DEFINITION" == true ]]; then
     message="This PR changes both a CI definition and terraform/**. The plan does not run when the CI definition changes (it would run the changed definition with credentials). Please split the PR: merge the CI definition change first."
+  else
+    message="This PR changes terraform/** but its base branch is not main. The privileged plan runs only for PRs into main (a different base can carry plan settings that publish plan files). Open the PR again with main as the base."
   fi
 fi
 
@@ -57,5 +61,5 @@ fi
   echo "auto_merge_hold=${hold}"
 } >>"$GITHUB_OUTPUT"
 
-echo "same_repo=${SAME_REPO} ci_definition=${CI_DEFINITION} terraform=${TERRAFORM} renovate=${RENOVATE}"
+echo "same_repo=${SAME_REPO} ci_definition=${CI_DEFINITION} terraform=${TERRAFORM} renovate=${RENOVATE} base_main=${BASE_MAIN}"
 echo "privileged=${privileged} guard=${guard} auto_merge_hold=${hold}"
