@@ -16,7 +16,8 @@
 - rename の前から中で動いていたプロセスは `process-active` で残す。cwd を読めないプロセスは、完了票では従来どおり理由にしない。
   完了票の判定の時点でも同じ検査をし、`--dry-run` も実行時と同じく `process-active` / `mount-present` で残すと報告する。
 - 消す順は checkout 以外の空ディレクトリが先、checkout が後。空ディレクトリを全部消せなければ（書き込み不可の親など）
-  `delete-failed` で、checkout を1つも消さずに run ごと戻す。
+  `delete-failed` で、checkout を1つも消さずに run ごと戻す。戻すときは、checkout と一緒に消えた親ディレクトリを
+  消す前に記録したモードで作り直す（記録が無ければ 0700。既定の 0755 で作ると中のファイルが他人に見えるため）。
 - checkout は1つずつ消すので、1つ目を消す前に全部の checkout の中のディレクトリが読み・書き・検索できることを確かめ、
   できなければ `delete-failed undeletable` で何も消さずに戻す（空ディレクトリを消すより前）。その後の I/O エラーで一部だけ消えたときは、
   理由に `deleted=` で消えた checkout、`partial=` で途中まで消えた checkout を書く（限界として残る）。

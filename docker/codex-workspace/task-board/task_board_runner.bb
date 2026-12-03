@@ -9360,6 +9360,40 @@
     (when (locked-by-box? box admin)
       (fs/delete (fs/path admin "locked")))))
 
+;; The directories a checkout sits in go with the empty ones when the run is
+;; being deleted. Their modes are noted first, so a run that is put back after
+;; all has them as they were: made again with the default mode, they would let
+;; others into what the checkout keeps closed.
+(defn checkout-parent-rels
+  "The run (\"\") and every directory between it and a checkout, as paths relative to the run."
+  [checkouts]
+  (distinct (mapcat (fn [{:keys [rel]}]
+                      (if (= "" rel)
+                        []
+                        (cons "" (rest (reductions (fn [acc part] (str acc (when (seq acc) "/") part))
+                                                     "" (butlast (str/split rel #"/")))))))
+                    checkouts)))
+
+(defn note-parent-modes!
+  "Writes the modes of the directories the checkouts sit in to the box."
+  [box run checkouts]
+  (write-edn-file! (fs/path box "modes.edn")
+                   (into {} (for [rel (checkout-parent-rels checkouts)
+                                  :let [dir (if (= "" rel) run (fs/path run rel))]
+                                  :when (fs/directory? dir {:nofollow-links true})]
+                              [rel (java.nio.file.attribute.PosixFilePermissions/toString
+                                    (fs/posix-file-permissions dir {:nofollow-links true}))]))))
+
+(defn make-checkout-parents!
+  "Makes the directories missing between `run` and the checkout at `rel`, each
+  with the mode it had, or one only its owner can use when that is not known."
+  [run rel modes]
+  (doseq [parent (checkout-parent-rels [{:rel rel}])
+          :let [dir (if (= "" parent) run (fs/path run parent))]
+          :when (not (fs/exists? dir {:nofollow-links true}))]
+    (fs/create-dir dir {:posix-file-permissions "rwx------"})
+    (fs/set-posix-file-permissions dir (get modes parent "rwx------"))))
+
 (defn restore-quarantined-run!
   "Puts what is left in `box` back at the run path: the checkouts into the run
   first, all inside the box, then the run by one rename that never replaces
@@ -9370,17 +9404,20 @@
     (let [{:keys [run-path checkouts]} (read-edn-file (fs/path box "layout.edn") nil)
           run (fs/path box "run")
           exists? #(fs/exists? % {:nofollow-links true})
-          in-run (fn [base rel] (if (= "" rel) (fs/path base) (fs/path base rel)))]
+          in-run (fn [base rel] (if (= "" rel) (fs/path base) (fs/path base rel)))
+          ;; A note cut short by a crash leaves only the owner's mode.
+          modes (try (or (read-edn-file (fs/path box "modes.edn") nil) {}) (catch Exception _ {}))]
       (doseq [[i {:keys [rel]}] (reverse (map-indexed vector checkouts))
               :let [from (fs/path box (str "c" i)) to (in-run run rel)]
               :when (exists? from)]
-        (fs/create-dirs (fs/parent to))
+        (make-checkout-parents! run rel modes)
         (fs/move from to {:atomic-move true}))
       (if (or (not (exists? run))
               (and run-path
                    (do (when-not (exists? (fs/parent run-path)) (fs/create-dir (fs/parent run-path))) true)
                    (rename-run! (fs/parent run-path) run run-path)))
         (do (unlock-worktrees! box checkouts)
+            (fs/delete-if-exists (fs/path box "modes.edn"))
             (fs/delete-if-exists (fs/path box "layout.edn"))
             (fs/delete box)
             nil)
@@ -9452,6 +9489,7 @@
       ;; What is left of the run goes first: when it cannot all go, the
       ;; checkouts are still whole and are put back with it.
       (when (fs/exists? run {:nofollow-links true})
+        (note-parent-modes! box run (mapv (fn [{:keys [path]}] {:rel (str (fs/relativize run-path path))}) checkouts))
         ;; rmdir(2) refuses anything but an empty directory.
         (let [removed (command-result ["find" (str run) "-depth" "-type" "d"
                                        "-exec" "rmdir" "--" "{}" "+"]
@@ -9504,6 +9542,7 @@
                              (merge c (when external-common-dir (worktree-registration path external-common-dir))))
                            checkouts)
            drop-box! #(do (unlock-worktrees! box checkouts)
+                          (fs/delete-if-exists (fs/path box "modes.edn"))
                           (fs/delete-if-exists (fs/path box "layout.edn"))
                           (fs/delete box))]
        (write-edn-file! (fs/path box "layout.edn")

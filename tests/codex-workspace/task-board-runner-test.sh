@@ -4207,10 +4207,10 @@ EOF
     fail "prune-workspaces after the process ended failed"
   [[ ! -e "${ws}/BOXP-354/${old}" ]] || fail "expected the done run to go once its process ended"
 
-  # BOXP-320..356: what changes between the last checks and the rename that
+  # BOXP-320..357: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
-  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347 BOXP-348 BOXP-349 BOXP-350 BOXP-355 BOXP-356; do
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347 BOXP-348 BOXP-349 BOXP-350 BOXP-355 BOXP-356 BOXP-357; do
     add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
@@ -4531,6 +4531,27 @@ EOF
           (fs/delete-tree stuck)
           (assert (nil? (attempt "BOXP-355" (fn [_]))))
           (assert (not (fs/exists? (run-of "BOXP-355"))))))
+      ;; BOXP-357: a run kept after its empty directories partly went is back
+      ;; with the modes it had: the parents of its checkouts, gone with them,
+      ;; are made again as they were, not with the default mode.
+      (when (not= "root" (System/getProperty "user.name"))
+        (let [run (run-of "BOXP-357") stuck (fs/path run "tmp" "stuck")
+              modes ["rwx------" "rwx--x---" "rwxr-x---"]
+              dirs [run (fs/path run "scratch") (fs/path run "ghq")]
+              mode #(java.nio.file.attribute.PosixFilePermissions/toString (fs/posix-file-permissions % {:nofollow-links true}))]
+          (try
+            (doseq [[d m] (map vector dirs modes)] (fs/set-posix-file-permissions d m))
+            (held "BOXP-357" (fn [run]
+                               (fs/create-dirs (fs/path run "tmp" "stuck" "empty"))
+                               (fs/set-posix-file-permissions (fs/path run "tmp" "stuck") "r-xr-xr-x"))
+                  "delete-failed")
+            (assert (fs/exists? (fs/path run "scratch/clone/nested/.git")))
+            (assert (= modes (mapv mode dirs)) (pr-str (mapv mode dirs)))
+            (usable "BOXP-357")
+            (finally (when (fs/exists? stuck) (fs/set-posix-file-permissions stuck "rwxr-xr-x"))))
+          (fs/delete-tree stuck)
+          (assert (nil? (attempt "BOXP-357" (fn [_]))))
+          (assert (not (fs/exists? run)))))
       ;; BOXP-356: a checkout that cannot be deleted (a directory in it is not
       ;; writable) keeps the run before any checkout is touched: the ones
       ;; deleted first in order are back whole too.
