@@ -11067,8 +11067,13 @@
   (let [report (partial-reclaim-last-report)
         pgid (:pgid report)
         path (some->> (fs/glob (partial-reclaim-dir) "*.edn") (sort-by str) last)
-        alive? #(try (str/includes? (String. (java.nio.file.Files/readAllBytes (fs/path "/proc" (str pgid) "cmdline"))) "partial-reclaim-trial")
-                     (catch Exception _ false))
+        ;; Ours while its leader is still the trial child, or while the leader is
+        ;; gone but members remain: a pid kept as a process group id by live
+        ;; members is never handed to a new process.
+        alive? #(if (fs/exists? (fs/path "/proc" (str pgid)))
+                  (try (str/includes? (String. (java.nio.file.Files/readAllBytes (fs/path "/proc" (str pgid) "cmdline"))) "partial-reclaim-trial")
+                       (catch Exception _ false))
+                  (partial-group-alive? pgid))
         overdue? (try (not (.isBefore (now) (.plusSeconds (java.time.Instant/parse (:started-at report)) (+ budget grace))))
                       (catch Exception _ true))]
     (cond

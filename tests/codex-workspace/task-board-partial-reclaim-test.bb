@@ -265,7 +265,17 @@
         (is (= :done (:status report)))
         (is (not (p/alive? proc)) "the overdue pass was killed")
         (is (= :stopped (:status (edn/read-string (slurp (str (fs/path dir "20200101T000000Z.edn"))))))))
-      (p/destroy-tree proc))))
+      (p/destroy-tree proc))
+    (testing "leader gone, members left"
+      (let [tag (str "orphan-" (random-uuid))
+            proc (p/process ["setsid" "sh" "-c" (str "sh -c \"sleep 300; : " tag "\" & exit 0")])]
+        @proc
+        (Thread/sleep 300)
+        (is (seq (group-left tag)))
+        (spit (str (fs/path dir "29990101T000000Z.edn")) (pr-str {:status :running :started-at "2020-01-01T00:00:00Z" :pgid (.pid (:proc proc))}))
+        (with-redefs [root (constantly (str (:state f)))] (partial-reclaim-supervise! {:budget 3600 :grace 60 :extra-env (trial-env f)}))
+        (Thread/sleep 300)
+        (is (empty? (group-left tag)) "orphans of a gone leader are killed")))))
 
 (deftest a-process-working-in-the-run-keeps-it
   (let [f (fixture)]
