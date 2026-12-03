@@ -9108,6 +9108,34 @@ test_handoff_refused_block_event_unavailable() {
   [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'start record not cleared'
 }
 
+# codex review of arch#16000 (ninth round), spec (aa): a refused handoff whose
+# Blocked plan could not be saved on the normal end keeps its refusal on the
+# exception path: the plan is saved there before the card, and the reason and
+# category are those of the refusal (not an internal error).
+test_handoff_refusal_carried_to_exception_path() {
+  local tmp vault state bin id=BOXP-891 run_dir
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  handoff_setup "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TEST_FAIL_END_BLOCK_PLAN=1 \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 利用枠\nTASK_BOARD_RESULT: done' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1 || true
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  [[ "$(grep -c 'H2 結果が gate 通過済みの continue' "${vault}/Tickets/${id}.md")" == 1 ]] || fail 'the refusal reason was not kept once'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-handoff-refused'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  run_dir="$(find "${state}/runs/${id}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  assert_file_contains "${run_dir}/summary.edn" ':blocker-category "assignment-handoff-refused"'
+  [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'start record not cleared'
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'a worker started after the refused handoff'
+}
+
 # codex review of arch#16000 (P1): the regressions of the worker's handoff path.
 test_handoff_review_regressions() {
   local tmp vault state bin id=BOXP-866

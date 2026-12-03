@@ -67,6 +67,13 @@
         (is (false? (worker-helpers-guarded?))))
       (with-redefs [worker-helper-paths (constantly [(str dir "/missing.bb")])]
         (is (false? (worker-helpers-guarded?)))))
+    (testing "(z) no helper path left to check: unguarded, not vacuously guarded"
+      (with-redefs [worker-helper-paths (constantly [])]
+        (is (false? (worker-helpers-guarded?))))
+      (doseq [v [":" "::" " : "]]
+        (with-redefs [getenv-helpers (constantly v)]
+          (is (empty? (worker-helper-paths)) v)
+          (is (false? (worker-helpers-guarded?)) v))))
     (testing "the helpers this repository ships are guarded"
       (with-redefs [worker-helper-paths (constantly ["docker/hermes-agent/skills/obsidian-task-board/bin/task-board.bb"])]
         (is (true? (worker-helpers-guarded?)))))))

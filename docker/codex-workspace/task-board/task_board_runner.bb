@@ -7955,8 +7955,10 @@
 ;; the paths.
 (def worker-helper-guard-marker "refuse-own-handoff!")
 
+(defn getenv-helpers [] (System/getenv "CODEX_TASK_BOARD_WORKER_HELPERS"))
+
 (defn worker-helper-paths []
-  (let [v (System/getenv "CODEX_TASK_BOARD_WORKER_HELPERS")]
+  (let [v (getenv-helpers)]
     (if (str/blank? v)
       (let [home (System/getProperty "user.home")]
         [(str home "/.claude/skills/obsidian-task-board/bin/task-board.bb")
@@ -7965,9 +7967,14 @@
 
 (defn worker-helpers-guarded? []
   (try
-    (every? (fn [p] (and (fs/exists? p)
-                         (>= (count (re-seq (re-pattern (java.util.regex.Pattern/quote worker-helper-guard-marker)) (slurp (str p)))) 3)))
-            (worker-helper-paths))
+    ;; No path left to check (e.g. `CODEX_TASK_BOARD_WORKER_HELPERS=:`) checks
+    ;; nothing: unguarded, never vacuously guarded (spec (z)).
+    (let [paths (worker-helper-paths)]
+      (boolean
+       (and (seq paths)
+            (every? (fn [p] (and (fs/exists? p)
+                                 (>= (count (re-seq (re-pattern (java.util.regex.Pattern/quote worker-helper-guard-marker)) (slurp (str p)))) 3)))
+                    paths))))
     (catch Exception e
       (log! (str "worker helper guard check failed: " (.getMessage e)))
       false)))
@@ -8541,6 +8548,9 @@
   (when (= (:run-id record) (:run-id (read-assignment-run ticket-id)))
     (fs/delete-if-exists (assignment-run-path ticket-id))))))
 
+(def test-end-block-plan-failures
+  (atom (or (parse-long (or (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_END_BLOCK_PLAN") "")) 0)))
+
 (defn plan-end-block!
   "Save the Blocked transition of an unapproved or invalid assignee or a refused
   handoff (`t`) into this run's start record, from the card and ticket as they
@@ -8552,7 +8562,10 @@
     (if (not= run-id (:run-id record))
       (do (log! (str "WARN: no start record of run " run-id " for " ticket-id "; the Blocked write is not planned"))
           nil)
-      (let [{:keys [seen own-revs]} (plan-revisions ticket-id t)
+      (let [;; Deterministic black-box failure hook (count of failures); unset in deployment.
+            _ (when (pos? (long (first (swap-vals! test-end-block-plan-failures #(max 0 (dec (long %)))))))
+                (throw (ex-info "forced end block plan failure" {})))
+            {:keys [seen own-revs]} (plan-revisions ticket-id t)
             category (str "assignment-" (name (:kind t)))
             reason (sanitize-blocker-reason (assignment-block-note t))
             marker (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
@@ -9141,7 +9154,11 @@
                 ;; BOXP-826: an unapproved assignee whose Blocked write failed
                 ;; was planned into the start record; that record stays.
                 assignment-planned? (atom false)
-                end-block-planned (atom nil)]
+                end-block-planned (atom nil)
+                ;; The normal end's Blocked judgement (a refused handoff
+                ;; included), carried to the exception path when its plan
+                ;; could not be saved (spec (aa)).
+                end-assignment-block (atom nil)]
             (try
               ;; The start transition (lane, frontmatter, start Note) is a
               ;; lifecycle commit as well: a TERM that lands right after the
@@ -9345,7 +9362,8 @@
                       assignment-block (when (#{:invalid :unapproved :handoff-refused :docs-assignee-changed} (:kind transition)) transition)
                       handoff-to (when (and (= :handoff (:kind transition)) (not (:direct? transition))) (:to transition))
                       review-gate (cond-> review-gate assignment-block (assoc :assignment-block assignment-block))
-                      next-status (if assignment-block "blocked" next-status)]
+                      next-status (if assignment-block "blocked" next-status)
+                      _ (reset! end-assignment-block assignment-block)]
                 (cond
                   (= :unchecked (:kind transition))
                   (throw (ex-info "the end-of-run assignment could not be checked" {}))
@@ -9669,10 +9687,15 @@
                         ;; (codex review of arch#15920).
                         seen (resume-revisions ticket-id)
                         revision (when-not @docs-applied? (superseded-revision ticket-id start-rev))
-                        transition (cond->> (end-assignment-transition ticket-id assignee revision
-                                                                       {:handoffs [] :continue-ready? false :seen seen})
-                                     @docs-applied? (docs-applied-transition assignee))
-                        assignment-block (when (#{:invalid :unapproved :docs-assignee-changed} (:kind transition)) transition)
+                        ;; A judgement the normal end already made (a refused
+                        ;; handoff, an unapproved assignee) is kept: judging
+                        ;; again without the HANDOFF lines would lose the
+                        ;; refusal (spec (aa), codex review of arch#16000).
+                        transition (or @end-assignment-block
+                                       (cond->> (end-assignment-transition ticket-id assignee revision
+                                                                           {:handoffs [] :continue-ready? false :seen seen})
+                                         @docs-applied? (docs-applied-transition assignee)))
+                        assignment-block (when (#{:invalid :unapproved :handoff-refused :docs-assignee-changed} (:kind transition)) transition)
                         unchecked? (= :unchecked (:kind transition))]
                   (cond
                     (= :superseded (:kind transition))
