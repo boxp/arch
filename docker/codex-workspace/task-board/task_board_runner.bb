@@ -2358,9 +2358,15 @@
                             :retry-limit :retry-exhausted? :checked-pr-urls
                             :merged-pr-urls :pr-urls :diagnostic
                             :budget-exhausted? :gate-budget :low-priority-findings :blocking-findings
-                            :review-judgment-failure :review-criteria
+                            :review-judgment-failure :review-judgment-ids :review-criteria
                             ;; BOXP-935: reviewed head (SHA) and the history breakdown (counts only).
                             :head :review-history]))
+
+(defn review-judgment-ids
+  "BOXP-984: the Hn named by an invalid-output gate, kept only when Hn-shaped."
+  [review-gate]
+  (when (= :invalid-output (:failure-kind review-gate))
+    (filterv #(and (string? %) (re-matches #"H[1-9][0-9]*" %)) (:review-judgment-ids review-gate))))
 
 (defn pr-gate-diagnostic [review-gate]
   ;; A gate's :message may contain gh stderr or review-agent text.  Keep a
@@ -2387,11 +2393,13 @@
                :conflict "The PR has merge conflicts. Resolve conflicts and update the PR."
                :codex-review (case (:failure-kind review-gate)
                                :findings (str "Codex review reported P0/P1 blocking finding(s). Fix only the findings listed in the blocking artifact; P2/P3/nit findings are non-blocking reference and are not retry conditions. Blocking artifact: " (get-in review-gate [:blocking-findings :path]))
-                               :invalid-output (str "Codex review output violated the result or finding format (" (:review-judgment-failure review-gate) "); the gate could not be judged and this is not treated as a finding. Inspect the review artifact and re-run review manually.")
+                               :invalid-output (str "Codex review output violated the result or finding format (" (:review-judgment-failure review-gate) (when-let [ids (seq (review-judgment-ids review-gate))] (str ": " (str/join ", " ids))) "); the gate could not be judged and this is not treated as a finding. Inspect the review artifact and re-run review manually.")
                                "Codex review command failed; the gate could not evaluate.")
                :pr-url "Review was requested without a GitHub PR URL."
                :pr-gate "PR gate evaluation failed. Re-run the gate after checking GitHub availability."
                "PR gate failed; inspect the PR and referenced run artifacts.")}
+     (when-let [ids (seq (review-judgment-ids review-gate))]
+       {:review-judgment-ids (vec ids)})
      (when (and (= :codex-review gate) (= :findings (:failure-kind review-gate)))
        {:blocking-findings-path (get-in review-gate [:blocking-findings :path])
         :blocking-findings-count (get-in review-gate [:blocking-findings :count])
@@ -4426,6 +4434,19 @@
             (Thread/sleep (* 1000 (pr-gate-poll-seconds)))
             (recur)))))))
 
+(def review-finding-prior-run-re
+  ;; BOXP-984 (spec rule 8): a finding may start with several [prior:Hn] tags
+  ;; (the same defect reported as several Hn on earlier versions).
+  #"^(?:\[prior:H[1-9][0-9]*\]\s*)+")
+
+(defn review-finding-prior-tags
+  "Every Hn of the leading run of [prior:Hn] tags of a finding description, in order.
+  A [prior:Hn] after other text is not a tag."
+  [description]
+  (if-let [run (re-find review-finding-prior-run-re (str description))]
+    (mapv second (re-seq #"\[prior:(H[1-9][0-9]*)\]" run))
+    []))
+
 (defn codex-review-findings [text]
   (->> (str/split-lines (or text ""))
        (keep (fn [line]
@@ -4469,7 +4490,8 @@
                                                 (not (contains? #{"resolved" "unresolved" "unverifiable"} status))
                                                 (str/blank? detail))})))
                          (str/split-lines (or text ""))))
-        tagged-prior (set (keep #(second (re-find #"^\[prior:(H[1-9][0-9]*)\]" (:description %))) findings))
+        tagged-prior (set (mapcat #(review-finding-prior-tags (:description %)) findings))
+        unresolved-untagged (vec (distinct (keep #(when (and (= "unresolved" (:status %)) (not (tagged-prior (:id %)))) (:id %)) prior)))
         unstructured? (some #(and (not (str/blank? %))
                                   (not (re-matches #"(?i)^CODEX_REVIEW_RESULT:\s*(clean|issues)\s*$" %))
                                   (not (re-find #"(?i)^CODEX_REVIEW_FINDING:" %))
@@ -4486,7 +4508,7 @@
                      (some :malformed? prior) :malformed-prior
                      ;; Stricter only: an earlier finding said to be still open must be
                      ;; reported again as a finding so its severity is judged as before.
-                     (some #(and (= "unresolved" (:status %)) (not (tagged-prior (:id %)))) prior)
+                     (seq unresolved-untagged)
                      :prior-unresolved-without-finding
                      (and (= marker "issues") (empty? findings)) :missing-severity
                      ;; Prose outside the contract may be an unformatted finding, so the output
@@ -4494,7 +4516,9 @@
                      unstructured? :unstructured-findings)]
     {:verdict (cond reason :invalid (seq blocking) :blocking (seq low) :pass-low :else :clean)
      :reason reason :blocking blocking :low low :unverified (filterv (complement :malformed?) unverified)
-     :findings findings :prior (filterv (complement :malformed?) prior)}))
+     :findings findings :prior (filterv (complement :malformed?) prior)
+     ;; BOXP-984: the Hn behind the reason (validated Hn shape only, no reviewer text).
+     :reason-ids (when (= reason :prior-unresolved-without-finding) unresolved-untagged)}))
 
 (defn record-codex-review-usage! [run-dir artifact-base pr-url proc duration-ms & [criteria]]
   (try
@@ -5223,7 +5247,7 @@
            (str (if (zero? n)
                   "There is no earlier finding in the readable history (every readable earlier review had no finding, or its evidence is missing), so output no CODEX_REVIEW_PRIOR line (any Hn is outside the history and cannot be judged). Every finding must still carry a [new:...] tag. "
                   (str "For EVERY earlier finding Hn (H1 to H" n ") output exactly one line CODEX_REVIEW_PRIOR: <Hn> | <resolved|unresolved|unverifiable> | <evidence>; this is required with a clean result too. An output that misses or repeats an Hn, names an Hn outside H1 to H" n ", reports a resolved Hn again as [prior:Hn], or has any finding without a [prior:Hn] or [new:...] tag cannot be judged. "))
-                "An earlier finding that is still present must ALSO be reported as a CODEX_REVIEW_FINDING whose description starts with [prior:Hn], with its severity judged by the usual policy. "
+                "An earlier finding that is still present must ALSO be reported as a CODEX_REVIEW_FINDING whose description starts with [prior:Hn], with its severity judged by the usual policy; when one defect still present is the same as several earlier findings, start that one finding with all of their tags, for example [prior:H2] [prior:H5] (only the tags at the very start count). "
                 "Start the description of every other finding with [new:missed] if it already existed in the last reviewed version, [new:regression] if it was caused by changes since then, or [new:unknown] if you cannot tell; a finding without a [prior:Hn] or [new:...] tag cannot be judged. "
                 "CODEX_REVIEW_PRIOR lines are allowed with both clean and issues results and are not findings. These tags do not change any severity: P0 stays always blocking and a concrete P1 stays blocking.\n"))
          (when (seq (:gaps history))
@@ -5277,8 +5301,9 @@
   (let [ids (map :id (mapcat :items (:runs history)))
         id-set (set ids)
         counts (frequencies (map :id (:prior classification)))
-        tagged (keep #(second (re-find #"^\[prior:(H[1-9][0-9]*)\]" (str (:description %))))
-                     (filter :severity (:findings classification)))
+        ;; BOXP-984: every Hn of the leading tag run, not only the first.
+        tagged (mapcat #(review-finding-prior-tags (:description %))
+                       (filter :severity (:findings classification)))
         resolved (set (keep #(when (= "resolved" (:status %)) (:id %)) (:prior classification)))
         ;; Seventh re-review: with a history every finding carries a valid tag.
         untagged (when (review-history-earlier? history)
@@ -5294,7 +5319,8 @@
     (when (seq problems) (vec problems))))
 
 (def review-finding-tag-re
-  #"^(CODEX_REVIEW_FINDING:[^|]*\|[^|]*\|\s*)\[(?:prior:H[1-9][0-9]*|new:(?:missed|regression|unknown))\]\s*")
+  ;; BOXP-984: the whole leading run of [prior:Hn] tags, or one [new:...] tag.
+  #"^(CODEX_REVIEW_FINDING:[^|]*\|[^|]*\|\s*)(?:(?:\[prior:H[1-9][0-9]*\]\s*)+|\[new:(?:missed|regression|unknown)\]\s*)")
 
 (defn review-finding-identity
   "A blocking finding line without its history tag, so the same defect keeps one
@@ -5423,10 +5449,13 @@
                                      (when (pos? (count low)) (str "; " (count low) " low-priority finding(s) (P2/P3/nit) are non-blocking and excluded from the retry instruction")))})
           :invalid {:ok? false :gate :codex-review :failure-kind :invalid-output :url pr-url :retryable? false
                     :review-judgment-failure (name reason)
+                    ;; BOXP-984: which Hn (validated shape only).
+                    :review-judgment-ids (when (= reason :prior-unresolved-without-finding) (:reason-ids c))
                     :review-artifact (str review-path)
                     :message (str "codex review output could not be judged (" (name reason) "); "
                                   (when (= reason :conflicting-result-marker) "The output contains more than one CODEX_REVIEW_RESULT line; exactly one is required. ")
                                   (when (= reason :malformed-finding) "A CODEX_REVIEW_FINDING line is missing its location or description. ")
+                                  (when (= reason :prior-unresolved-without-finding) (str "Earlier finding(s) marked unresolved without a CODEX_REVIEW_FINDING whose description starts with their [prior:Hn] tag: " (str/join ", " (:reason-ids c)) ". "))
                                   (when (= reason :malformed-unverified) "A CODEX_REVIEW_UNVERIFIED line is missing its reference or detail. ")
                                   (when (= reason :prior-mismatch) (str "CODEX_REVIEW_PRIOR lines must name each earlier finding exactly once: " (str/join ", " prior-mismatch) ". "))
                                   "review artifact: " review-path)})))

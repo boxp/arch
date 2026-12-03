@@ -1130,5 +1130,103 @@
         (testing "[new:unknown] P2: passes"
           (is (:ok? (review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | [new:unknown] 新しい問題\n"))))))))
 
+;; --- BOXP-984: one finding may carry several [prior:Hn] tags (spec rule 8) ---
+;; Expected values come from Projects/task-board-review-context/spec.md
+;; (「1 つの所見に複数の過去指摘のタグを並べてよい」「判定不能の診断に該当の Hn を残す」).
+;; Synthetic stand-in for arch#16068 run 20261203T183103Z: the same defect was reported
+;; as several Hn on earlier versions and is now one finding with all their tags.
+
+(deftest classify-accepts-several-prior-tags-on-one-finding
+  (testing "every leading [prior:Hn] counts as reported (spec example: H3 and H1 on one P0)"
+    (let [c (classify-codex-review (str "CODEX_REVIEW_RESULT: issues\n"
+                                        "CODEX_REVIEW_FINDING: P0 | a.bb:1 | [prior:H3] [prior:H1] 上書きできる\n"
+                                        "CODEX_REVIEW_PRIOR: H1 | unresolved | 残る\n"
+                                        "CODEX_REVIEW_PRIOR: H2 | resolved | 直った\n"
+                                        "CODEX_REVIEW_PRIOR: H3 | unresolved | 残る\n"))]
+      (is (nil? (:reason c)))
+      (is (= :blocking (:verdict c)) "P0 stays blocking")
+      (is (= 1 (count (:blocking c))))))
+  (testing "tags without a separating space are read too"
+    (is (nil? (:reason (classify-codex-review (str "CODEX_REVIEW_RESULT: issues\n"
+                                                   "CODEX_REVIEW_FINDING: P2 | a.bb:1 | [prior:H1][prior:H2] 残る\n"
+                                                   "CODEX_REVIEW_PRIOR: H1 | unresolved | 残る\n"
+                                                   "CODEX_REVIEW_PRIOR: H2 | unresolved | 残る\n"))))))
+  (testing "a [prior:Hn] that is not in the leading run is not a tag (stricter stays)"
+    (is (= :prior-unresolved-without-finding
+           (:reason (classify-codex-review (str "CODEX_REVIEW_RESULT: issues\n"
+                                                "CODEX_REVIEW_FINDING: P2 | a.bb:1 | [prior:H1] 残る、[prior:H2] も同じ\n"
+                                                "CODEX_REVIEW_PRIOR: H1 | unresolved | 残る\n"
+                                                "CODEX_REVIEW_PRIOR: H2 | unresolved | 残る\n"))))))
+  (testing "an unresolved Hn absent from every tag run still cannot be judged, and the Hn are named"
+    (let [c (classify-codex-review (str "CODEX_REVIEW_RESULT: issues\n"
+                                        "CODEX_REVIEW_FINDING: P2 | a.bb:1 | [prior:H1] [prior:H2] 残る\n"
+                                        "CODEX_REVIEW_PRIOR: H1 | unresolved | 残る\n"
+                                        "CODEX_REVIEW_PRIOR: H2 | unresolved | 残る\n"
+                                        "CODEX_REVIEW_PRIOR: H4 | unresolved | 残る\n"
+                                        "CODEX_REVIEW_PRIOR: H7 | unresolved | 残る\n"))]
+      (is (= :prior-unresolved-without-finding (:reason c)))
+      (is (= ["H4" "H7"] (:reason-ids c))))))
+
+(deftest prior-mismatch-reads-every-leading-tag
+  (let [h {:runs [{:items [{:id "H1"} {:id "H2"} {:id "H3"}]}] :gaps []}
+        out (fn [s1 finding]
+              (str "CODEX_REVIEW_RESULT: issues\n"
+                   "CODEX_REVIEW_FINDING: " finding "\n"
+                   "CODEX_REVIEW_PRIOR: H1 | " s1 " | 根拠\n"
+                   "CODEX_REVIEW_PRIOR: H2 | resolved | 根拠\n"
+                   "CODEX_REVIEW_PRIOR: H3 | unresolved | 根拠\n"))]
+    (testing "spec example: H3 and H1 on one finding, both unresolved → judgeable"
+      (is (nil? (review-prior-mismatch h (classify-codex-review (out "unresolved" "P0 | a.bb:1 | [prior:H3] [prior:H1] 上書き")))))
+      (is (= {:missed 0 :regression 0 :unknown 0 :untagged 0}
+             (:new (review-history-breakdown h (classify-codex-review (out "unresolved" "P0 | a.bb:1 | [prior:H3] [prior:H1] 上書き")))))))
+    (testing "spec example: same output with H1 resolved → prior-mismatch"
+      (is (some #(re-find #"H1 resolved" %)
+                (review-prior-mismatch h (classify-codex-review (out "resolved" "P0 | a.bb:1 | [prior:H3] [prior:H1] 上書き"))))))
+    (testing "a later tag outside the history → prior-mismatch"
+      (is (some #(re-find #"\[prior:H9\] not in the history" %)
+                (review-prior-mismatch h (classify-codex-review (out "unresolved" "P0 | a.bb:1 | [prior:H3] [prior:H1] [prior:H9] 上書き"))))))))
+
+(deftest retry-identity-ignores-every-leading-prior-tag
+  (with-env ""
+    (fn [{:keys [run]}]
+      (let [one (blocking-fingerprint run "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | [prior:H1] 壊れる\n")
+            many (blocking-fingerprint run "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | [prior:H1] [prior:H2] 壊れる\n")
+            tight (blocking-fingerprint run "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | [prior:H3][prior:H1] 壊れる\n")]
+        (is (some? one))
+        (is (= one many tight) "same defect keeps one retry identity and one retry limit")))))
+
+(deftest unresolved-without-finding-diagnostic-names-the-hn
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (standard-history! runs)
+      (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                    p/process (fake-review (atom nil)
+                                           (str "CODEX_REVIEW_RESULT: issues\n"
+                                                "CODEX_REVIEW_FINDING: P2 | a.bb:1 | [prior:H1] 残る\n"
+                                                "CODEX_REVIEW_PRIOR: H1 | unresolved | 根拠\n"
+                                                "CODEX_REVIEW_PRIOR: H2 | resolved | 根拠\n"
+                                                "CODEX_REVIEW_PRIOR: H3 | unresolved | 根拠 " fake-secret "\n"
+                                                "CODEX_REVIEW_PRIOR: H4 | resolved | 根拠\n"))]
+        (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})
+              d (pr-gate-diagnostic r)]
+          (is (false? (:ok? r)))
+          (is (= "prior-unresolved-without-finding" (:review-judgment-failure r)))
+          (is (= ["H3"] (:review-judgment-ids r)))
+          (is (= ["H3"] (:review-judgment-ids (persisted-review-gate r))))
+          (is (= ["H3"] (:review-judgment-ids d)))
+          (is (str/includes? (:detail d) "(prior-unresolved-without-finding: H3)"))
+          (is (not (str/includes? (pr-str d) fake-secret)) "no reviewer text in the diagnostic"))))))
+
+(deftest history-prompt-allows-several-prior-tags
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (standard-history! runs)
+      (let [captured (atom nil)]
+        (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                      p/process (fake-review captured "CODEX_REVIEW_RESULT: clean\n")]
+          (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})
+          (is (re-find #"\[prior:H2\] \[prior:H5\]" (str (get-in @captured [:opts :in])))
+              "the prompt shows how one finding names several earlier Hn"))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
