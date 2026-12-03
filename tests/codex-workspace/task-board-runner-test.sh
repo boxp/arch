@@ -4701,8 +4701,8 @@ test_gate_failure_budget_boundary_9_10_11() {
 
   # A distinct failure text every run keeps the short-term fingerprint limit
   # at 1/2 (the BOXP-360 pattern); assignees alternate (担当交代).  An env
-  # budget above 10 must not loosen the initial limit.
-  for i in 1 2 3 4 5 6 7 8 9; do
+  # budget above the unit (20, BOXP-933) must not loosen the initial limit.
+  for i in {1..19}; do
     if ((i % 2)); then assignee=codex; else assignee=codex-sol; fi
     sed -i "s/^assignee: .*/assignee: ${assignee}/" "${vault}/Tickets/BOXP-369.md"
     budget_fail_tick "${vault}" "${state}" "${bin}" "unit-${i}-token=super-secret-token" 123 CODEX_TASK_BOARD_GATE_FAILURE_BUDGET=50
@@ -4710,12 +4710,12 @@ test_gate_failure_budget_boundary_9_10_11() {
   assert_file_contains "${vault}/Boards/Task Board.md" 'BOXP-369: budget\]\].*status::in-progress'
   assert_file_not_contains "${vault}/Tickets/BOXP-369.md" 'gate-failure-budget-exhausted'
 
-  budget_fail_tick "${vault}" "${state}" "${bin}" "unit-10-token=super-secret-token" 123 CODEX_TASK_BOARD_GATE_FAILURE_BUDGET=50
+  budget_fail_tick "${vault}" "${state}" "${bin}" "unit-20-token=super-secret-token" 123 CODEX_TASK_BOARD_GATE_FAILURE_BUDGET=50
   assert_file_contains "${vault}/Boards/Task Board.md" 'BOXP-369: budget\]\].*status::blocked'
   assert_file_contains "${vault}/Tickets/BOXP-369.md" '^assignee: boxp$'
   assert_file_contains "${vault}/Tickets/BOXP-369.md" 'category=gate-failure-budget-exhausted'
   assert_file_contains "${vault}/Tickets/BOXP-369.md" 'ゲート累積失敗上限に到達したため自動再試行を停止しました'
-  assert_file_contains "${vault}/Tickets/BOXP-369.md" 'ticket BOXP-369 10/10 \(PR数N=1×10\), PR \(旧上限・監査\) boxp/example#123 10/10'
+  assert_file_contains "${vault}/Tickets/BOXP-369.md" 'ticket BOXP-369 20/20 \(PR数N=1×20\), PR \(旧上限・監査\) boxp/example#123 20/10'
   assert_file_contains "${vault}/Tickets/BOXP-369.md" '分類=ci-failure \(gate=ci; failure-kind=check-failure\)'
   assert_file_contains "${vault}/Tickets/BOXP-369.md" '未解決=ci-check-failure'
   assert_file_contains "${vault}/Tickets/BOXP-369.md" 'gate-budget-grant BOXP-369'
@@ -4723,18 +4723,18 @@ test_gate_failure_budget_boundary_9_10_11() {
   assert_file_not_contains "${vault}/Tickets/BOXP-369.md" 'gate-budget-grant boxp/example#123 --amount N'
   assert_file_not_contains "${vault}/Tickets/BOXP-369.md" 'super-secret-token'
   assert_file_not_contains "${state}/gate-failure-budget.edn" 'super-secret-token'
-  [[ "$(budget_run_count "${state}" BOXP-369)" == 10 ]] || fail "expected exactly 10 runs"
+  [[ "$(budget_run_count "${state}" BOXP-369)" == 20 ]] || fail "expected exactly 20 runs"
 
-  # 11th: moving the card / assignee back without a grant starts no run.
+  # 21st: moving the card / assignee back without a grant starts no run.
   budget_set_lane "${vault}" BOXP-369 budget codex
   budget_fail_tick "${vault}" "${state}" "${bin}" "unit-11" 123
-  [[ "$(budget_run_count "${state}" BOXP-369)" == 10 ]] || fail "11th automatic attempt must not start"
+  [[ "$(budget_run_count "${state}" BOXP-369)" == 20 ]] || fail "21st automatic attempt must not start"
   # A Notes-only PR does not increase the ticket budget.
   printf '%s\n' '- see https://github.com/boxp/example/pull/777' >>"${vault}/Tickets/BOXP-369.md"
   budget_set_lane "${vault}" BOXP-369 budget codex
   # A new PR for the same ticket cannot escape the ticket budget either.
   budget_fail_tick "${vault}" "${state}" "${bin}" "unit-11" 777
-  [[ "$(budget_run_count "${state}" BOXP-369)" == 10 ]] || fail "a new PR must not reopen the ticket budget"
+  [[ "$(budget_run_count "${state}" BOXP-369)" == 20 ]] || fail "a new PR must not reopen the ticket budget"
 }
 
 test_gate_failure_budget_evaluated_merged_pr() {
@@ -4751,7 +4751,7 @@ test_gate_failure_budget_evaluated_merged_pr() {
   PATH="${bin}:$PATH" GH_FAKE_PR_STATE_124=MERGED GH_FAKE_CHECKS='[{"name":"first","status":"COMPLETED","conclusion":"FAILURE"}]' CODEX_FAKE_MESSAGE=$'https://github.com/boxp/example/pull/124\nhttps://github.com/boxp/example/pull/123\nTASK_BOARD_RESULT: review' run_tick "${vault}" "${state}" env >/dev/null
   for i in {2..10}; do budget_fail_tick "${vault}" "${state}" "${bin}" "case-${i}" 123; done
   out="$(CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" gate-budget-status BOXP-448)"
-  [[ "${out}" == *':n 2'* && "${out}" == *':limit 20'* && "${out}" == *':used 10, :limit 10'* ]] || fail "expected ticket 10/20 and PR 10/10: ${out}"
+  [[ "${out}" == *':n 2'* && "${out}" == *':limit 40'* && "${out}" == *':used 10, :limit 10'* ]] || fail "expected ticket 10/40 (N=2 x 20) and PR 10/10: ${out}"
   [[ "${out}" == *':legacy-limit-reached? true'* && "${out}" == *':exhausted? false'* ]] || fail "PR threshold must be audit-only: ${out}"
   budget_fail_tick "${vault}" "${state}" "${bin}" continued 123
   [[ "$(budget_run_count "${state}" BOXP-448)" == 11 ]] || fail 'PR 10/10 must not stop the 11th run'
@@ -5091,7 +5091,7 @@ test_gate_failure_budget_concurrent_updates_do_not_lose_counts() {
   done
   wait
   out="$(CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" gate-budget-status BOXP-465)"
-  [[ "${out}" == *':used 0'* && "${out}" == *':limit 18'* ]] || fail "concurrent grants lost: ${out}"
+  [[ "${out}" == *':used 0'* && "${out}" == *':limit 28'* ]] || fail "concurrent grants lost: ${out}"
 }
 
 test_gate_failure_budget_concurrent_ticks_do_not_lose_counts() {
