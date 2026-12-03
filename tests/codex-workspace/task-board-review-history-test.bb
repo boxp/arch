@@ -1077,5 +1077,32 @@
           (is (= :invalid-output (:failure-kind r)))
           (is (= "malformed-finding" (:review-judgment-failure r))))))))
 
+(deftest re-review-with-zero-prior-findings
+  ;; spec rule 8 (eighteenth re-review): earlier runs exist but every one was clean, so
+  ;; there is no Hn. The prompt must not ask for H1 to H0, and untagged findings still
+  ;; cannot be judged because the review is not a first review.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (write-run! runs r3 {:review "CODEX_REVIEW_RESULT: clean\n"
+                            :summary {:review-gate {:ok? true :checked-pr-urls [pr] :checked-pr-heads {pr head-c}}}})
+      (let [captured (atom nil)
+            review (fn [out]
+                     (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                                   p/process (fake-review captured out)]
+                       (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})))]
+        (testing "untagged new P2: cannot be judged"
+          (let [r (review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | 新しい問題\n")]
+            (is (false? (:ok? r)))
+            (is (= "prior-mismatch" (:review-judgment-failure r)))))
+        (testing "the prompt does not ask for H1 to H0"
+          (let [in (str (get-in @captured [:opts :in]))]
+            (is (not (re-find #"H1 to H0" in)))
+            (is (re-find #"no earlier finding" in))))
+        (testing "[new:unknown] P2: passes"
+          (is (:ok? (review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | [new:unknown] 新しい問題\n"))))
+        (testing "a PRIOR line names an Hn not in the history"
+          (is (= "prior-mismatch"
+                 (:review-judgment-failure (review "CODEX_REVIEW_RESULT: clean\nCODEX_REVIEW_PRIOR: H1 | resolved | x\n")))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

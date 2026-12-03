@@ -149,8 +149,8 @@ if grep -q '^CODEX_REVIEW_GATE$' "${prompt}"; then
   # BOXP-943: name every earlier finding Hn of the prompt exactly once, like a real reviewer.
   if [[ "${CODEX_FAKE_REVIEW_PRIOR_FROM_PROMPT:-0}" == 1 ]]; then
     prior_n="$(sed -n 's/.*earlier finding Hn (H1 to H\([0-9][0-9]*\)).*/\1/p' "${prompt}" | head -n 1)"
-    # Seventh re-review: with a history every finding carries a [prior:Hn] or [new:...] tag.
-    if [[ "${prior_n:-0}" -gt 0 ]]; then
+    # Seventh/eighteenth re-review: with earlier reviews (even with 0 findings) every finding carries a tag.
+    if [[ "${prior_n:-0}" -gt 0 ]] || grep -q "There is no earlier finding" "${prompt}"; then
       sed -i "s/^\(CODEX_REVIEW_FINDING: [^|]*| [^|]*| \)/\1[new:unknown] /" "${last_message}"
     fi
     for ((prior_i = 1; prior_i <= ${prior_n:-0}; prior_i++)); do

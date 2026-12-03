@@ -4940,7 +4940,9 @@
          "In it, ▇ hides an ASCII word that this prompt does not otherwise contain (so that no secret of an earlier output is handed over) and [REDACTED] hides a secret-shaped value; judge each item from the current diff and the words left.\n"
          (if (empty? (:runs history))
            "No earlier review of this PR exists (first review); PRIOR lines and tags are not needed.\n"
-           (str "For EVERY earlier finding Hn (H1 to H" n ") output exactly one line CODEX_REVIEW_PRIOR: <Hn> | <resolved|unresolved|unverifiable> | <evidence>; this is required with a clean result too. An output that misses or repeats an Hn, names an Hn outside H1 to H" n ", reports a resolved Hn again as [prior:Hn], or has any finding without a [prior:Hn] or [new:...] tag cannot be judged. "
+           (str (if (zero? n)
+                  "There is no earlier finding: every earlier review of this PR had no finding, so output no CODEX_REVIEW_PRIOR line (any Hn is outside the history and cannot be judged). Every finding must still carry a [new:...] tag. "
+                  (str "For EVERY earlier finding Hn (H1 to H" n ") output exactly one line CODEX_REVIEW_PRIOR: <Hn> | <resolved|unresolved|unverifiable> | <evidence>; this is required with a clean result too. An output that misses or repeats an Hn, names an Hn outside H1 to H" n ", reports a resolved Hn again as [prior:Hn], or has any finding without a [prior:Hn] or [new:...] tag cannot be judged. "))
                 "An earlier finding that is still present must ALSO be reported as a CODEX_REVIEW_FINDING whose description starts with [prior:Hn], with its severity judged by the usual policy. "
                 "Start the description of every other finding with [new:missed] if it already existed in the last reviewed version, [new:regression] if it was caused by changes since then, or [new:unknown] if you cannot tell; a finding without a [prior:Hn] or [new:...] tag cannot be judged. "
                 "CODEX_REVIEW_PRIOR lines are allowed with both clean and issues results and are not findings. These tags do not change any severity: P0 stays always blocking and a concrete P1 stays blocking.\n"))
@@ -4999,7 +5001,7 @@
                      (filter :severity (:findings classification)))
         resolved (set (keep #(when (= "resolved" (:status %)) (:id %)) (:prior classification)))
         ;; Seventh re-review: with a history every finding carries a valid tag.
-        untagged (when (seq ids)
+        untagged (when (seq (:runs history))
                    (remove #(re-find #"^\[(?:prior:H[1-9][0-9]*|new:(?:missed|regression|unknown))\]" (str (:description %)))
                            (filter :severity (:findings classification))))
         problems (concat
