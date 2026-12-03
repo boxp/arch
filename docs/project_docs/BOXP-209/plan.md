@@ -54,24 +54,22 @@ Task Board runner（`docker/codex-workspace/task-board/task_board_runner.bb`）�
 | `git-error` / `git-toplevel-mismatch` | git コマンドが失敗した、または `.git` が壊れている |
 | `run-id-timestamp-unparseable` | run-id からタイムスタンプを読めない |
 | `unsafe-path` | 実パスが `<root>/workspaces/<ticket>/<run-id>` と一致しない（symlink など） |
-| `delete-failed` / `error` | 削除中の失敗（run は元の場所へ戻す） |
-| `worktree-locked` / `run-replaced` / `checkout-replaced` / `nested-checkout` / `process-active` / `mount-present` / `quarantine-busy` / `run-path-recreated` | 削除の直前・最中に中身や場所が変わった、使われている（BOXP-923） |
+| `worktree-remove-failed` / `delete-failed` / `error` | 削除中の失敗 |
+| `outside-checkout path=…` / `process-active` / `mount-present` | 完了票の run でも、checkout の外にファイルがある・中で動くプロセスやマウントがある（BOXP-923。run を丸ごと残す） |
 
 ## 削除の手順
 
-1. run を 1 回の rename で `<root>/prune-quarantine/run-*/`（0700）へ移す。移した物の inode と、run が
-   `<root>/workspaces/<ticket>/` の下にあったことを照合する（BOXP-923）。
-2. その中で、checkout を深い方から別々に取り出して検査時の inode と照合し、残りに空ディレクトリ以外がないことと、
-   中で動くプロセスがないことを確かめてから消す。checkout は木ごと、残りは `rmdir`。
-   worktree の登録は書き換えず、rename の前に git の worktree lock を（理由を書き終えてから hard link で）付け、消した後にその lock だけを外す。
-   1 つでも違えば元の場所へ戻す（すでに別の物があれば重ねずに置き場へ残し、次の回でまた戻す）。
-   gitignore 済みのビルド成果物は checkout ごと消える。checkout の外にファイルがある run は残す。
-3. 5 の後で、その run のブランチ `codex-task-board/<ticket>-<run-id>` を、tip が GitHub 上にあるときだけ
+1. 元リポジトリが run の外にある worktree は `git --git-dir <元リポジトリ> worktree remove --force` で外す。
+   入れ子になっている場合は深い方から外す。
+2. run ディレクトリを `fs/delete-tree` で削除する。直前に、実パスが
+   `<root>/workspaces/<ticket>/<run-id>` と一致することを確認する。独立 clone、gitignore 済みの
+   ビルド成果物は run ごと消える。run 直下に置かれたメモ類（checkout の外のファイル）がある run は、完了票でも消さずに丸ごと残す（BOXP-923）。
+3. その run のブランチ `codex-task-board/<ticket>-<run-id>` を、tip が GitHub 上にあるときだけ
    `git branch -D` する。ブランチを消すとブランチの reflog も消えるので、reflog に GitHub にない
    コミットがある場合（または 200 件を超える場合）もブランチを残す。それ以外の名前のブランチには触らない。
 4. 全チケットの処理後、空になった `workspaces/<ticket>/` を非再帰の delete で削除する
    （チケットファイルがない・done でないチケットの空ディレクトリも対象。空でなければ触らない）。
-5. run を消した元リポジトリごとに `git worktree prune` を実行する。登録を消すかどうかは git が決める。
+5. worktree を外した元リポジトリごとに `git worktree prune` を実行する。
 
 `runs/`、`state.edn`、`locks/`、`owners/`、`terminating-owners/`、vault は読み取りだけで、書き込まない。
 `lock-guards/<ticket>.lock` は guard の取得で使う（既存ファイルの内容は変えない。無ければ空ファイルが
