@@ -111,7 +111,11 @@
 ;; Ingress の backend の事実は host の * と ->接続先 を含む
 (def safe-fact-re #"[A-Za-z0-9._:/@+=*>\-]{1,300}")
 
-(defn safe-fact? [x] (and (string? x) (re-matches safe-fact-re x)))
+;; NetworkPolicy の selector と port 一覧だけに必要な記号を許す。
+(def netpol-fact-re #"lolice:netpol:[A-Za-z0-9._:/@+=*\-\[\]' ;,!()]+")
+(defn safe-fact? [x]
+  (and (string? x) (<= (count x) 300)
+       (or (re-matches safe-fact-re x) (re-matches netpol-fact-re x))))
 
 (defn sanitize-ci-result
   "public repo の artifact は機械の出力でも入力として疑い、形の合う事実だけを渡す。"
