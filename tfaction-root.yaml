@@ -82,7 +82,32 @@ available_providers:
   - name: registry.terraform.io/tailscale/tailscale
 
 target_groups:
+# BOXP-978 (spec section 10, R21): the bucket target itself stores its plan in the
+# Artifacts, as the bucket does not exist before its own apply. Its state has only
+# IAM and S3 settings (no secret). tfaction uses the first matching group, so this
+# entry must stay before terraform/aws/**. Keep the other settings equal to it.
+- working_directory: terraform/aws/tfaction
+  aws_region: ap-northeast-1
+  s3_bucket_name_tfmigrate_history: 'tfaction-history'
+  terraform_command: terraform
+  drift_detection:
+    enabled: false
+  terraform_plan_config:
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan
+  tfmigrate_plan_config:
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan
+  terraform_apply_config:
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_apply
+  tfmigrate_apply_config:
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_apply
+
 - working_directory: terraform/aws/**
+  # BOXP-978 TD-02 (spec section 10, R21): plan files go to the private S3 bucket
+  # (terraform/aws/tfaction), not to the public Artifacts. Set per group, not at the
+  # root: the root value would also apply to the terraform/aws/tfaction group.
+  plan_file_s3:
+    bucket: boxp-arch-tfaction-plan-file
+    key_prefix: tfaction_plan/
   aws_region: ap-northeast-1
   s3_bucket_name_tfmigrate_history: 'tfaction-history'
   template_dir: templates/aws # This is used by `scaffold-working-dir` action
@@ -99,6 +124,10 @@ target_groups:
     aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_apply
 
 - working_directory: terraform/cloudflare/**
+  # BOXP-978: the private plan file store (see terraform/aws/**).
+  plan_file_s3:
+    bucket: boxp-arch-tfaction-plan-file
+    key_prefix: tfaction_plan/
   aws_region: ap-northeast-1
   s3_bucket_name_tfmigrate_history: 'tfaction-history'
   template_dir: templates/cloudflare # This is used by `scaffold-working-dir` action
@@ -115,6 +144,10 @@ target_groups:
     aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_apply
 
 - working_directory: terraform/github/**
+  # BOXP-978: the private plan file store (see terraform/aws/**).
+  plan_file_s3:
+    bucket: boxp-arch-tfaction-plan-file
+    key_prefix: tfaction_plan/
   aws_region: ap-northeast-1
   s3_bucket_name_tfmigrate_history: 'tfaction-history'
   template_dir: templates/github
@@ -143,6 +176,10 @@ target_groups:
       secret_name: GH_TOKEN_APPLY
 
 - working_directory: terraform/tailscale/**
+  # BOXP-978: the private plan file store (see terraform/aws/**).
+  plan_file_s3:
+    bucket: boxp-arch-tfaction-plan-file
+    key_prefix: tfaction_plan/
   aws_region: ap-northeast-1
   s3_bucket_name_tfmigrate_history: 'tfaction-history'
   template_dir: templates/tailscale
@@ -163,6 +200,10 @@ target_groups:
 # state は他と同じ S3 なので、AWS の plan/apply ロールも併用する。
 # 実行用 SA は用途中立な基盤 boxp-terraform-ci の共通ペア（TD-04）。旧ペア（boxp-longhorn-drive 内）は新経路の確認後に本人が削除。
 - working_directory: terraform/google/**
+  # BOXP-978: the private plan file store (see terraform/aws/**).
+  plan_file_s3:
+    bucket: boxp-arch-tfaction-plan-file
+    key_prefix: tfaction_plan/
   aws_region: ap-northeast-1
   s3_bucket_name_tfmigrate_history: 'tfaction-history'
   terraform_command: terraform
