@@ -147,6 +147,32 @@ describe('parseKanbanBoard', () => {
       priority: 'urgent',
     })
   })
+  it('表示文の \\] は ] として読み、票のカードにする（Obsidian がエスケープした形）', () => {
+    const b = parseKanbanBoard(
+      '## Done\n- [x] [[Tickets/BOXP-7001|BOXP-7001: [合成\\] 見本の票]] #ticket priority::low\n',
+    )
+    expect(b.columns[0].items[0]).toMatchObject({
+      type: 'ticket',
+      id: 'BOXP-7001',
+      title: '[合成] 見本の票',
+      priority: 'low',
+    })
+  })
+  it('札はリンクの後ろだけから読む', () => {
+    const b = parseKanbanBoard(
+      '## Ready\n- [ ] [[Tickets/BOXP-9|BOXP-9: priority::low の説明]] #ticket priority::high\n',
+    )
+    expect(b.columns[0].items[0]).toMatchObject({ id: 'BOXP-9', title: 'priority::low の説明', priority: 'high' })
+  })
+  it('CRLF の盤は LF の盤と同じ列・カード・件数。版は元の入力の hash', () => {
+    const crlf = parseKanbanBoard(board.replace(/\n/g, '\r\n'))
+    const strip = (b: typeof parsed) =>
+      b.columns.map((c) => [c.name, c.kind, c.count, c.items.map((i) => [i.type, i.type === 'ticket' ? i.id : ''])])
+    expect(strip(crlf)).toEqual(strip(parsed))
+    expect(crlf.blocked).toBe(parsed.blocked)
+    expect(crlf.version).not.toBe(parsed.version)
+    expect(JSON.stringify(crlf)).not.toContain('\\r')
+  })
   it('見出しの無い盤・空の列', () => {
     expect(parseKanbanBoard('').columns).toEqual([])
     const empty = parseKanbanBoard('## Draft\n\n\n## Ready\n')
@@ -204,6 +230,10 @@ describe('parseKanbanTicket', () => {
     expect(t.sections[0].body).toBe('家に盤を作る。')
     expect(JSON.stringify(t)).not.toContain('board_rev')
     expect(JSON.stringify(t)).not.toContain('todo_rev')
+  })
+  it('CRLF の票も LF と同じ項目と節', () => {
+    const lf = parseKanbanTicket('BOXP-12', text)
+    expect(parseKanbanTicket('BOXP-12', text.replace(/\n/g, '\r\n'))).toEqual(lf)
   })
 })
 
