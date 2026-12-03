@@ -30,7 +30,9 @@
 (def v3-context-sentence
   "This context does not lower an S1-S4 defect: it stays P0 even if the ticket records it as known or out of scope. For other defects, a limit the ticket or spec records, with a way to notice it, is P2.\n")
 (def format-tail
-  "Output nothing else: no prose, headings, or bullet lines outside those CODEX_REVIEW_FINDING and CODEX_REVIEW_UNVERIFIED lines.\n\n")
+  ;; BOXP-935 (review history, spec rule 8) adds CODEX_REVIEW_PRIOR lines to the
+  ;; output contract of both versions; the policy text itself is unchanged.
+  "Output nothing else: no prose, headings, or bullet lines outside those CODEX_REVIEW_FINDING, CODEX_REVIEW_UNVERIFIED and CODEX_REVIEW_PRIOR lines.\n\n")
 
 (defn sha256 [s]
   (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes ^String s "UTF-8"))]
@@ -44,7 +46,9 @@
   "Runs run-codex-review! with a fake codex and a fake gh. `visibility` is what
   `gh repo view` prints, or :fail. Returns {:result :prompt :run :gh-calls}."
   [criteria-env visibility output]
-  (let [run (fs/create-temp-dir)
+  ;; BOXP-935: an isolated runs/<ticket>/<run> tree, so the review history of
+  ;; spec rule 8 never scans unrelated directories next to a bare temp dir.
+  (let [run (doto (fs/path (fs/create-temp-dir) "BOXP-1" "run") fs/create-dirs)
         captured (atom nil)
         gh-calls (atom [])]
     (with-redefs [env (env-with criteria-env)

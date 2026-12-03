@@ -289,12 +289,12 @@
 
 (deftest gate-passes-ticket
   (let [seen (atom [])]
-    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results []})
-                  pr-head-oid (fn [_] nil)
+    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head (pr-head-oid url) :base "2222222222222222222222222222222222222222"})
+                  pr-head-oid (fn [_] "1111111111111111111111111111111111111111")
                   run-codex-review! (fn [_ url & [opts]] (swap! seen conj [url opts]) {:ok? true :gate-results []})]
       (review-gate! "/tmp/x" (str "done " arch-pr " " dot-pr) "BOXP-1")
-      (is (= [[arch-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr]}]
-              [dot-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr]}]] @seen)))))
+      (is (= [[arch-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr] :head "1111111111111111111111111111111111111111" :base "2222222222222222222222222222222222222222"}]
+              [dot-pr {:ticket-id "BOXP-1" :pr-urls [arch-pr dot-pr] :head "1111111111111111111111111111111111111111" :base "2222222222222222222222222222222222222222"}]] @seen)))))
 
 (deftest notes-tail-redacted-before-cut
   (testing "rule 3: a PEM block whose BEGIN line falls outside the last 12 Notes lines is still redacted"
@@ -312,7 +312,7 @@
 
 (deftest gate-pass-keeps-unverified
   (testing "rule 5: the final passing gate message and result keep the unverified count"
-    (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
+    (with-redefs [wait-for-pr-state! (fn [u] {:ok? true :gate-results [] :head (pr-head-oid u)})
                   pr-head-oid (fn [_] "1111111111111111111111111111111111111111")
                   run-codex-review! (fn [_ u & _] (if (= u dot-pr)
                                                 {:ok? true :gate-results [["codex-review" "pass"]]
@@ -331,8 +331,8 @@
 
 (deftest gate-pass-keeps-context-unavailable
   (testing "rule 6: the final passing gate message and result keep the review-context-unavailable reason"
-    (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
-                  pr-head-oid (fn [_] nil)
+    (with-redefs [wait-for-pr-state! (fn [u] {:ok? true :gate-results [] :head (pr-head-oid u)})
+                  pr-head-oid (fn [_] "1111111111111111111111111111111111111111")
                   run-codex-review! (fn [_ u & _] (if (= u arch-pr)
                                                 {:ok? true :gate-results [["codex-review" "pass"]]
                                                  :review-context {:error "ticket-not-found"}
@@ -388,8 +388,8 @@
 
 (deftest gate-pass-carries-any-pass-note
   (testing "rule 6 (generic): the gate keeps every :pass-notes entry of a passing review without knowing its kind"
-    (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
-                  pr-head-oid (fn [_] nil)
+    (with-redefs [wait-for-pr-state! (fn [u] {:ok? true :gate-results [] :head (pr-head-oid u)})
+                  pr-head-oid (fn [_] "1111111111111111111111111111111111111111")
                   run-codex-review! (fn [_ u & _] (if (= u dot-pr)
                                                 {:ok? true :gate-results [["codex-review" "pass"]]
                                                  :pass-notes ["SOME-FUTURE-NOTE-KIND x"]}
