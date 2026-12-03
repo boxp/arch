@@ -150,22 +150,51 @@ else
   fail "R16 bucket name is not ${bucket}"
 fi
 
+# Prints the body of one top-level resource block of plan_file_s3.tf, so the
+# checks below cannot match text of a later resource.
+resource_block() {
+  awk -v hdr="resource \"$1\" \"$2\" {" '
+    index($0, hdr) == 1 { inside = 1; next }
+    inside && /^}/ { exit }
+    inside { print }
+  ' "$tf"
+}
+
 # Q13 / R23: versioning keeps a plan file overwritten by another run's plan role.
-if grep -Pzo '(?s)resource "aws_s3_bucket_versioning" "plan_file" \{.*?status[ \t]*=[ \t]*"Enabled"' "$tf" >/dev/null; then
+versioning="$(resource_block aws_s3_bucket_versioning plan_file)"
+if grep -Eq '^[[:space:]]*status[[:space:]]*=[[:space:]]*"Enabled"[[:space:]]*$' <<<"$versioning" &&
+  grep -Eq '^[[:space:]]*bucket[[:space:]]*=[[:space:]]*aws_s3_bucket\.plan_file\.id[[:space:]]*$' <<<"$versioning"; then
   echo "ok: Q13 versioning Enabled"
 else
   fail "Q13 versioning of the bucket is not Enabled"
 fi
-# Q14 / R20 / R23: current and noncurrent versions expire after 30 days.
-if grep -Eq '^[[:space:]]*days[[:space:]]*=[[:space:]]*30[[:space:]]*$' "$tf"; then
+# Q14 / R20 / R23: under the plan file prefix, current and noncurrent versions
+# expire after 30 days.
+lifecycle="$(resource_block aws_s3_bucket_lifecycle_configuration plan_file)"
+if grep -Eq '^[[:space:]]*prefix[[:space:]]*=[[:space:]]*local\.plan_file_key_prefix[[:space:]]*$' <<<"$lifecycle" &&
+  grep -Eq "^[[:space:]]*plan_file_key_prefix[[:space:]]*=[[:space:]]*\"tfaction_plan/\"" "$tf"; then
+  echo "ok: Q14 lifecycle rule targets tfaction_plan/"
+else
+  fail "Q14 lifecycle rule does not target tfaction_plan/"
+fi
+if grep -Pzo '(?s)expiration \{\s*days\s*=\s*30\s*\}' <<<"$lifecycle" >/dev/null; then
   echo "ok: Q14 current versions expire after 30 days"
 else
   fail "Q14 current versions do not expire after 30 days"
 fi
-if grep -Pzo '(?s)noncurrent_version_expiration \{\s*noncurrent_days\s*=\s*30\s*\}' "$tf" >/dev/null; then
+if grep -Pzo '(?s)noncurrent_version_expiration \{\s*noncurrent_days\s*=\s*30\s*\}' <<<"$lifecycle" >/dev/null; then
   echo "ok: Q14 noncurrent versions expire after 30 days"
 else
   fail "Q14 noncurrent versions do not expire after 30 days"
+fi
+# R26: the plan role gets PutObject only after the bucket policy (read Deny) and
+# versioning exist, so no plan file is written before they apply.
+put_grant="$(resource_block aws_iam_role_policy terraform_plan_put_plan_file)"
+if grep -Pzo '(?s)depends_on\s*=\s*\[[^]]*aws_s3_bucket_policy\.plan_file[^]]*\]' <<<"$put_grant" >/dev/null &&
+  grep -Pzo '(?s)depends_on\s*=\s*\[[^]]*aws_s3_bucket_versioning\.plan_file[^]]*\]' <<<"$put_grant" >/dev/null; then
+  echo "ok: R26 PutObject grant depends on bucket policy and versioning"
+else
+  fail "R26 PutObject grant does not depend on bucket policy and versioning"
 fi
 
 if [[ "$failures" -ne 0 ]]; then

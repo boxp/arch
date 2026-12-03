@@ -110,4 +110,10 @@ resource "aws_iam_role_policy" "terraform_plan_put_plan_file" {
     bucket     = aws_s3_bucket.plan_file.id
     key_prefix = local.plan_file_key_prefix
   })
+
+  # R26: no plan file is written before the read Deny and versioning are in place.
+  depends_on = [
+    aws_s3_bucket_policy.plan_file,
+    aws_s3_bucket_versioning.plan_file,
+  ]
 }
