@@ -667,5 +667,61 @@
           (is (= :pr-gate (:gate g)))
           (is (= {pr {:runs 1 :items 2 :gaps 0}} (:review-history g))))))))
 
+;; --- seventh re-review: every finding of a re-review is tagged; a gate-unjudged run stays unjudged ---
+
+(deftest re-review-findings-must-be-tagged
+  ;; spec rule 8: with a history, every finding needs a valid [prior:Hn] or [new:...] tag.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (standard-history! runs)
+      (let [review (fn [out]
+                     (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                                   p/process (fake-review (atom nil) out)]
+                       (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})))
+            line (fn [id st] (str "CODEX_REVIEW_PRIOR: " id " | " st " | 根拠\n"))
+            all4 (str (line "H1" "resolved") (line "H2" "resolved") (line "H3" "resolved") (line "H4" "resolved"))]
+        (testing "untagged new P2 after resolving every Hn: cannot be judged"
+          (let [r (review (str "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | 新しい問題\n" all4))]
+            (is (false? (:ok? r)))
+            (is (= "prior-mismatch" (:review-judgment-failure r)))))
+        (testing "unknown tag: cannot be judged"
+          (is (= "prior-mismatch"
+                 (:review-judgment-failure (review (str "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | [new:other] 新しい\n" all4))))))
+        (testing "[new:unknown] P2: passes"
+          (is (:ok? (review (str "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | [new:unknown] 新しい\n" all4)))))
+        (testing "the prompt asks for a tag on every finding"
+          (let [captured (atom nil)]
+            (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                          p/process (fake-review captured (str "CODEX_REVIEW_RESULT: clean\n" all4))]
+              (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid}))
+            (is (re-find #"finding without a \[prior:Hn\] or \[new:" (str (get-in @captured [:opts :in]))))))))))
+
+(deftest first-review-findings-need-no-tag
+  (with-env ""
+    (fn [{:keys [run]}]
+      (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                    p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | 初回\n")]
+        (is (:ok? (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})))))))
+
+(deftest gate-unjudged-run-stays-unjudged-in-history
+  ;; spec rule 8: a run whose saved gate judgment failed (e.g. prior-mismatch) is
+  ;; shown as 判定不能 and counted as a gap even though its artifact parses as clean.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | 壊れる\n"
+                            :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-a}}})
+      (write-run! runs r2 {:review "CODEX_REVIEW_RESULT: clean\n"
+                            :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-b
+                                                    :review-judgment-failure "prior-mismatch"}}})
+      (let [h (review-history (str run) pr "BOXP-1")
+            r (second (:runs h))]
+        (is (= "判定不能" (:verdict r)))
+        (is (= 1 (count (:gaps h))))
+        (is (= r2 (:run-id (first (:gaps h)))))
+        (is (str/includes? (:reason (first (:gaps h))) "prior-mismatch"))
+        (testing "the first run keeps its finding"
+          (is (= ["H1"] (map :id (:items (first (:runs h)))))))))))
+
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
