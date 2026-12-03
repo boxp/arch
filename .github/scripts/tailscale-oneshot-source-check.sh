@@ -60,9 +60,9 @@ appended() {
 # normalize: drop blank and comment-only lines, trim, collapse blanks, and replace a plain
 # description string by a placeholder. Any other text is kept as it is.
 normalize() {
-  sed -E -e 's/[[:space:]]+/ /g' -e 's/^ //' -e 's/ $//' \
-    | grep -Ev '^$|^#|^//' \
-    | sed -E 's|^description = "[A-Za-z0-9 ._:/()-]*"$|description = <DESCRIPTION>|' || true
+  sed -E -e 's/[[:space:]]+/ /g' -e 's/^ //' -e 's/ $//' |
+    grep -Ev '^$|^#|^//' |
+    sed -E 's|^description = "[A-Za-z0-9 ._:/()-]*"$|description = <DESCRIPTION>|' || true
 }
 
 work="$(mktemp -d)"

@@ -88,6 +88,6 @@ gate の指摘（ephemeral resource が plan JSON の `resource_changes` にも 
   repository/event_name/base_ref 必須、workflow_ref/job_workflow_ref は設計の値のときだけ任意）と output 1件（`value` はちょうど `.id`、`sensitive` 行なし）の雛形と完全一致。
   `description` だけは式を含まない文字列なら可。
 - テスト: `.github/scripts/test-tailscale-oneshot-source-check.sh`（仕様の例 S1〜S19。実装前は ok の4件が失敗 → 全件成功、reject は全て意図した理由）。
-  Terraform 1.17.2 で `fmt -check`・`validate` を通る PR-B 想定のブロックが R0 を通ることも確認。
+  Terraform 1.17.2 で `fmt -check`・`validate` を通る PR-B 想定のブロックが R0 を通ることも確認（Tailscale provider 0.30.0 は description を50字までに制限するので、PR-B の description は50字以内にする）。
 - plan 検査 R1〜R8 は、state 側の差分（別の resource の drift など）を見る第2層として残す。
 - 限界: PR-B は単独の push（他の変更と一緒にマージしない）にする必要がある。
