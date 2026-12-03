@@ -91,6 +91,11 @@ jobs:
       - name: Test the aggregation of status-check
         run: .github/scripts/test-status-check-needs.sh
 
+      # BOXP-937 stage 3 PR-A: the plan check of the one-time Tailscale job in apply.yaml
+      # (spec section 7, examples P1-P13).
+      - name: Test the Tailscale one-shot plan check
+        run: .github/scripts/test-tailscale-oneshot-plan-check.sh
+
       # The expected values of these tests come from the spec (examples E1-E9).
       - name: Test the decision script
         run: .github/scripts/test-ci-trust-decision.sh

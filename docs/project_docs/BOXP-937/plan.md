@@ -46,3 +46,22 @@ GitHub は 2026-12-02 から公開 repo の `pull_request_target` を既定で�
 
 単純な revert は不可（`pull_request_target` に戻すと遮断される）。修正は前へ進める PR で行う
 （この定義なら修正 PR は自分の定義で `status-check` を出せる）。
+
+## 段階3 PR-A（2026-12-03 追加）
+
+段階1（#16038）はマージ済み（c96cdbd5）。マージ後の他 PR の `pull_request` run で `status-check` が head に付くことを確認済み。
+
+PR-A は `apply.yaml` に一回限りの job `tailscale-oneshot-add` を足す（設計 5.3.2、PR-E で削除）。
+
+- 起動: main の push で、`setup` の targets に `terraform/tailscale/lolice` が `skip_terraform: true` で含まれるときだけ（PR-B を `skip:terraform/tailscale/lolice` 付きでマージしたとき）。
+- 中身: main のコードで init → `plan -out` → `show -json` → `.github/scripts/tailscale-oneshot-plan-check.sh` →
+  `decision=apply` のときだけ保存した plan を apply し、新しい client ID（秘密ではない）を job summary に出す。
+- 検査（仕様 R1〜R5）: 変更は `tailscale_federated_identity.github_actions_arch_ci_plan_pr` の create 1件と
+  output `arch_ci_plan_pr_wif_client_id` の create 1件だけ。scope は全て `:read`、tag は `tag:subnet-router` だけ、
+  issuer は GitHub、subject は `repo:boxp/arch:` で始まる。それ以外は何も適用せず失敗。変更なしは noop。
+- テスト: `.github/scripts/test-tailscale-oneshot-plan-check.sh`（仕様の例 P1〜P13。実装前 13件失敗 → 実装後全件成功）。
+  `wc-path-filter.yaml` で PR ごとに実行し、job 内でも apply 前に実行する。
+- Lean / TLA+: 使わない（状態を持たない入力→出力の関数で、例の直接テストで規則を全て確かめられる）。
+
+マージは CI 定義の変更なので本人確認（D-4）。この PR 単体では何も作られない（PR-B のマージまで job は動かない）。
+PR-B 以降（trust 作成・`gh variable set`・旧 identity 削除）は D-2 / D-3 の本人回答後。
