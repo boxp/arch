@@ -2,7 +2,7 @@
 # Download one pinned tool archive, extract the binary, verify it, then install it.
 # Check mode (Plan Ansible) does not create the temporary directory, so the download
 # chain cannot run there; report the pending install instead of failing on a missing path.
-- name: Report pending install of tool {{ crystal701_clock_tool_result.item.name }} (check mode)
+- name: Report pending install in check mode for tool {{ crystal701_clock_tool_result.item.name }}
   ansible.builtin.debug:
     msg: "would install {{ crystal701_clock_tool_result.item.url }} (sha256 {{ crystal701_clock_tool_result.item.sha256 }})"
   changed_when: true
