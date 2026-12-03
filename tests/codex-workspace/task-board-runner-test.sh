@@ -4181,7 +4181,6 @@ test_prune_workspaces() {
     fail "prune-workspaces after the process ended failed"
   [[ ! -e "${ws}/BOXP-354/${old}" ]] || fail "expected the done run to go once its process ended"
 
-
   # gh failures (auth, rate limit, network) are not treated as proof either way.
   write_prune_ticket "${vault}" BOXP-313 "done" 2020-01-01
   co="$(add_prune_run "${state}" "${source}" BOXP-313 "${old}")"
