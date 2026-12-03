@@ -41,19 +41,18 @@ jobs:
       matrix:
         target: ${{fromJSON(inputs.targets)}}
     steps:
-      # BOXP-937 TD-04 / CD-10 (spec section 8, R11/R12): the plan artifacts
-      # (tfplan.json/binary) are public and carry the target's secrets from
-      # prior_state. Stop the plan of a paused target before any credential,
-      # checkout or tfaction step, so that no new artifact is created. A PR that
-      # touches the target fails status-check (fail-closed) until it is resumed.
-      - name: Stop the plan of a paused target
+      # BOXP-978 (spec section 9, R13; extends BOXP-937 TD-04 R11): tfaction uploads
+      # the plan files (tfplan.json/binary) to the public Artifacts, and they can
+      # carry secrets (e.g. SSM parameter values) from prior_state. Until the plan
+      # files go to a private store (plan_file_s3 needs new IAM permissions), stop
+      # the plan of every target before any credential, checkout or tfaction step,
+      # so that no new plan artifact is created. A PR that touches a Terraform
+      # target fails status-check (fail-closed); PRs without targets do not call
+      # this workflow. Resume only by the owner decision (CI definition change).
+      - name: Stop the plan that uploads public plan artifacts
         run: |
-          case "${TFACTION_TARGET}" in
-            terraform/tailscale/lolice)
-              echo "::error::PR plan of ${TFACTION_TARGET} is paused (BOXP-937 TD-04): its public plan artifacts exposed secrets. Resume only by the owner's decision."
-              exit 1
-              ;;
-          esac
+          echo "::error::Terraform plan of ${TFACTION_TARGET:-<no target>} is stopped (BOXP-978): tfaction uploads the plan files (tfplan.json/binary) to the public Artifacts and they can carry secrets. Resume only by the owner decision after the plan files go to a private store."
+          exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

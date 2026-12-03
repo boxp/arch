@@ -63,6 +63,17 @@ jobs:
     env:
       TFACTION_SKIP_TERRAFORM: ${{matrix.issue.skip_terraform}}
     steps:
+      # BOXP-978 (spec section 9, R14): the tfaction plan below uploads the plan
+      # files (tfplan.json/binary) to the public Artifacts, and they can carry
+      # secrets from prior_state. Stop before any credential, checkout or tfaction
+      # step until the plan files go to a private store.
+      - name: Stop the plan that uploads public plan artifacts
+        env:
+          TFACTION_TARGET: ${{matrix.issue.target}}
+        run: |
+          echo "::error::Terraform plan of ${TFACTION_TARGET:-<no target>} is stopped (BOXP-978): tfaction uploads the plan files (tfplan.json/binary) to the public Artifacts and they can carry secrets. Resume only by the owner decision after the plan files go to a private store."
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
