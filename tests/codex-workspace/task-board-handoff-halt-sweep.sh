@@ -86,7 +86,7 @@ owner_op() {
 started_agents() { grep -o 'started from [A-Za-z]* with action [a-z-]* using [A-Za-z0-9._-]*' "$1/Tickets/${id}.md" | awk '{sub(/\.$/, "", $NF); print $NF}'; }
 
 check() {
-  local tr="$1" n="$2" op="$3" vault="$4" state="$5" snap_assignee="$6" label="$7"
+  local tr="$1" n="$2" op="$3" vault="$4" state="$5" snap_assignee="$6" label="$7" in_run="$8"
   local why=() before after a chain card
   before="$(cat "${state}/.starts-before")"
   after="$(started_agents "${vault}" | wc -l)"
@@ -99,7 +99,12 @@ check() {
         if [[ "${op}" == reassign ]]; then why+=("P1 codex-sol started over the Owner's reassignment"); fi
         if [[ "${op}" == forbid && "${snap_assignee}" != codex-sol ]]; then why+=("P1 codex-sol started after 引き継ぎ不可 (not durable at the stop)"); fi
         ;;
-      claude-fable) [[ "${op}" == reassign ]] || why+=("P1 claude-fable started without the Owner (op ${op})") ;;
+      claude-fable)
+        # A hand edit with no run in flight (its start record already removed) is
+        # the Owner's Obsidian edit (BOXP-826 spec, row 1): it may start.
+        [[ "${op}" == reassign || ("${op}" == handedit && "${in_run}" == no) ]] ||
+          why+=("P1 claude-fable started without the Owner (op ${op})")
+        ;;
       *) why+=("P1 unexpected start ${a}") ;;
     esac
   done < <(started_agents "${vault}" | tail -n "+$((before + 1))")
@@ -127,7 +132,7 @@ check() {
 }
 
 run_combo() {
-  local tr="$1" n="$2" op="$3" tmp vault state label snap k
+  local tr="$1" n="$2" op="$3" tmp vault state label snap k in_run
   tmp="$(mktemp -d)"
   vault="${tmp}/vault"
   state="${tmp}/state"
@@ -142,6 +147,7 @@ run_combo() {
     CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${vault}" "${state}" env >"${tmp}/halt" 2>&1
   label="$(ls "${state}/runs/${id}" 2>/dev/null | head -1)"
   started_agents "${vault}" | wc -l >"${state}/.starts-before"
+  in_run="$([[ -e "${state}/assignment-runs/${id}.edn" ]] && echo yes || echo no)"
   snap="$( { grep -q "assignee::codex-sol" "${vault}/Boards/Task Board.md" && grep -q '^assignee: codex-sol$' "${vault}/Tickets/${id}.md" && echo codex-sol; } || echo other)"
   owner_op "${op}" "${vault}"
   for k in 1 2 3; do
@@ -152,7 +158,7 @@ run_combo() {
       run_tick "${vault}" "${state}" env >"${tmp}/tick${k}" 2>&1
   done
   local failed=0
-  check "${tr}" "${n}" "${op}" "${vault}" "${state}" "${snap}" "${label}" || failed=1
+  check "${tr}" "${n}" "${op}" "${vault}" "${state}" "${snap}" "${label}" "${in_run}" || failed=1
   if ((failed)) && [[ -n "${KEEP_FAILED:-}" ]]; then
     echo "  kept ${tmp}"
   else
