@@ -2430,9 +2430,14 @@ test_review_mixed_findings_retry_targets_only_blocking() {
   assert_file_contains "${artifact}" 'real defect'
   assert_file_not_contains "${artifact}" 'optional wording'
   CODEX_FAKE_PROMPT_LOG="${tmp}/prompt" CODEX_FAKE_REVIEW_MESSAGE=$'CODEX_REVIEW_RESULT: clean' review_severity_tick
-  assert_file_contains "${tmp}/prompt" 'Severity policy \(BOXP-377\)'
-  assert_file_contains "${tmp}/prompt" 'codex-review-boxp__example-123-blocking.md'
-  assert_file_not_contains "${tmp}/prompt" 'optional wording'
+  # The log holds the worker prompt and then the PR gate review prompt.
+  sed '/^CODEX_REVIEW_GATE$/,$d' "${tmp}/prompt" >"${tmp}/worker-prompt"
+  sed -n '/^CODEX_REVIEW_GATE$/,$p' "${tmp}/prompt" >"${tmp}/review-prompt"
+  assert_file_contains "${tmp}/worker-prompt" 'Severity policy \(BOXP-377\)'
+  assert_file_contains "${tmp}/worker-prompt" 'codex-review-boxp__example-123-blocking.md'
+  assert_file_not_contains "${tmp}/worker-prompt" 'optional wording'
+  # BOXP-935: the re-review itself receives every earlier finding, P2 included.
+  assert_file_contains "${tmp}/review-prompt" 'H2 \[P2\] x — optional wording'
 }
 
 # BOXP-621: every invalid review output takes the same path (blocked, reason name only,
