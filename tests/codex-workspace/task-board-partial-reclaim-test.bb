@@ -152,7 +152,9 @@
     (let [co (clone "BOXP-12")] (spit (str (fs/path co "b.txt")) "edited\n") (fs/set-posix-file-permissions (fs/path co "a.txt") "rwxr-xr-x"))
     ;; Done tickets: inside and past retention; a held one.
     (ticket! f "BOXP-13" "done" (str (java.time.LocalDate/now java.time.ZoneOffset/UTC))) (clone! f "BOXP-13" old "repo")
-    (ticket! f "BOXP-14" "done" "2020-01-01") (clone! f "BOXP-14" old "repo" "plain")
+    (ticket! f "BOXP-14" "done" "2020-01-01")
+    ;; FETCH_HEAD and ORIG_HEAD naming only commits GitHub has do not keep a clone.
+    (let [co (clone! f "BOXP-14" old "repo" "plain")] (sh co "git" "fetch" "-q" (str (:origin f))) (sh co "git" "reset" "-q" "--hard" "HEAD"))
     (ticket! f "BOXP-15" "ready" "") (clone! f "BOXP-15" old "repo") (spit (str (fs/path (:state f) "locks" "BOXP-15.edn")) "broken")
     (let [before (snapshot f)
           report (trial! f)
