@@ -62,11 +62,15 @@ export function obsidianNotePath(raw: string): string | undefined {
 }
 // BOXP-879: 同じノートを非公開 boxp/obsidian-vault の main で見るリンク。obsidianNotePath の検査を通った
 // vault 相対パスだけを区切りごとにエンコードして組み立てる（他 repo・任意 URL・vault 外は作らない）。
+// TD-02: Obsidian URI は file= の .md を省いてよいが GitHub はファイル名そのものが要るので、最後の部分が拡張子で
+// 終わらないときだけ .md を付ける（省略できるのは .md だけ。他の拡張子は推測しない。Obsidian 側は書かれたまま）。
 export type NoteOpen = 'obsidian' | 'github'
 const GITHUB_VAULT = 'https://github.com/boxp/obsidian-vault/blob/main/'
 export function githubNoteUrl(path: string): string | undefined {
   const note = obsidianNotePath(obsidianNoteUrl(path))
-  return note === undefined ? undefined : GITHUB_VAULT + note.split('/').map(encodePathParam).join('/')
+  if (note === undefined) return undefined
+  const file = WIKI_EXT.test(note) ? note : `${note}.md`
+  return GITHUB_VAULT + file.split('/').map(encodePathParam).join('/')
 }
 const GITHUB_HINT =
   '非公開リポジトリのため、GitHubにログインした端末で、同期済みのノートだけ見られます（同期前・未ログインでは見られません）'
