@@ -1,0 +1,4 @@
+CODEX_REVIEW_RESULT: issues
+CODEX_REVIEW_FINDING: P3 | docker/c.bb:1 | [prior:H4] typo
+CODEX_REVIEW_PRIOR: H1 | resolved | 直った
+CODEX_REVIEW_PRIOR: H4 | unresolved | 残る

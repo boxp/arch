@@ -23,3 +23,12 @@ Task Board runner の PR gate 再レビュー（gpt-6.2-sol）に、現在の di
 - `tests/codex-workspace/task-board-review-history-test.bb`（実装前に失敗を確認）と既存 review 系テスト、runner-test.sh 2 shard。
 - 隔離環境で BOXP-837 の arch#15926 の過去 4 版を使った実 Sol レビュー呼び出し。
 - マージ・配備後、実際の再レビューで複数版の履歴が渡り Sol が使われることを確認し、差し戻し回数と指摘内訳を Obsidian に報告。
+
+## 再レビュー指摘への対応 (head 96290235c の P0×1・P1×4)
+
+- P0: URL の userinfo (`scheme://user:password@host`) の password を伏字化 (`redact-secret-text`、Notes 診断と資料束の共通経路)。
+- P1: 1 回分の成果物が読めなくても他の回の指摘は残し、その回だけ欠落「成果物を読めない」とする。
+- P1: 資料束・run の `review-history.md` は全体で切らない (各指摘 400 文字まで)。prompt で切った残りは必ずファイルで読める。
+- P1: 再試行の同一性 (fingerprint) は `[prior:Hn]`/`[new:…]` タグを除いた行で決め、同じ P1 が既存の再試行上限を使う。
+- P1: diff 取得後に head を読み直し、違えば取り直す (最大 3 回)。確定しなければ記録する head は nil。gate は審査した diff の head を記録する。
+- 仕様: vault `Projects/task-board-review-context/spec.md` 規則 8 に 5 項目を追記。テスト 5 件を先に追加し失敗を確認してから実装。

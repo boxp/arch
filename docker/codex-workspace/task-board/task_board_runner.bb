@@ -3986,6 +3986,8 @@
   the review context bundle, BOXP-837)."
   [value]
   (-> (str value)
+                  ;; BOXP-935: the password of a URL userinfo (scheme://user:password@host).
+                  (str/replace #"(?i)\b([a-z][a-z0-9+.-]*://[^\s/:@]*):[^\s/@]+@" "$1:[REDACTED]@")
                   ;; Authorization header in any shape: the name may be prefixed (HTTP_, Proxy-) and
                   ;; closed by a quote (JSON, escaped JSON), separated by ':' or '='; a quoted value is
                   ;; redacted through its closing quote; an unquoted one with any auth scheme word (not a fixed
@@ -4588,7 +4590,6 @@
 
 (def review-history-desc-limit 400)
 (def review-history-prompt-limit 30000)
-(def review-history-file-limit (* 200 1024))
 (def review-history-changed-files-limit 100)
 
 (defn- review-history-summary-gate [run-path]
@@ -4631,12 +4632,18 @@
                               gate (review-history-summary-gate rp)
                               art (fs/path rp artifact)]
                         :when (or (fs/regular-file? art) (review-history-reviewed-pr? gate pr-url))]
-                    {:run-id run-id :head (review-history-head gate pr-url)
-                     :text (when (fs/regular-file? art) (slurp (str art)))})
-          [runs _] (reduce (fn [[acc n] {:keys [run-id head text]}]
-                             (if (nil? text)
+                    ;; One unreadable run is a gap of its own; it never empties the rest.
+                    (merge {:run-id run-id :head (review-history-head gate pr-url)}
+                           (when (fs/regular-file? art)
+                             (try (let [text (slurp (str art))]
+                                    {:text text :classified (classify-codex-review text)})
+                                  (catch Exception e
+                                    (log! (str "review history: run " run-id " unreadable: " (.getMessage e)))
+                                    {:text :unreadable})))))
+          [runs _] (reduce (fn [[acc n] {:keys [run-id head text classified]}]
+                             (if-not (string? text)
                                [acc n]
-                               (let [c (classify-codex-review text)
+                               (let [c classified
                                      found (filterv :severity (:findings c))
                                      items (vec (map-indexed (fn [i f]
                                                                {:id (str "H" (+ n i 1)) :severity (:severity f)
@@ -4650,8 +4657,12 @@
                                   (+ n (count items))])))
                            [[] 0] scanned)
           seen (set (map :run-id scanned))
-          ticket-text (when (and (seq (str ticket-id)) (fs/regular-file? (ticket-path ticket-id)))
-                        (slurp (str (ticket-path ticket-id))))
+          ;; An unreadable ticket only loses the Notes records, not the runs read above.
+          ticket-text (try (when (and (seq (str ticket-id)) (fs/regular-file? (ticket-path ticket-id)))
+                             (slurp (str (ticket-path ticket-id))))
+                           (catch Exception e
+                             (log! (str "review history: ticket unreadable: " (.getMessage e)))
+                             nil))
           noted (review-history-noted-runs ticket-text pr-url)
           noted-head (into {} (map (juxt :run-id :head) noted))
           ;; Summaries written before BOXP-935 keep no :head for a failed gate.
@@ -4660,6 +4671,8 @@
           gaps (concat
                 (for [{:keys [run-id head text]} scanned :when (nil? text)]
                   {:run-id run-id :head head :reason "summary に審査の記録があるが成果物が無い"})
+                (for [{:keys [run-id head text]} scanned :when (= :unreadable text)]
+                  {:run-id run-id :head head :reason "成果物を読めない"})
                 (for [r runs :when (= "判定不能" (:verdict r))]
                   {:run-id (:run-id r) :head (:head r) :reason "成果物の所見行を判定できない"})
                 (for [{:keys [run-id head]} noted
@@ -4745,8 +4758,37 @@
      :new {:missed (count (filter #{"new:missed"} tags)) :regression (count (filter #{"new:regression"} tags))
            :unknown (count (filter #{"new:unknown"} tags)) :untagged (count (filter nil? tags))}}))
 
+(declare pr-head-oid)
+
+(def review-diff-head-attempts 3)
+
+(defn review-diff-at-head
+  "The PR diff together with the head it belongs to (BOXP-935). `gh pr diff` always
+  returns the latest version, so the head is read again after the diff; when a push
+  came in between, the diff is fetched again for the new head. When the head does
+  not settle, or cannot be read again, the reviewed head is unknown (nil) so findings
+  are never tied to an older SHA. Without a known head nothing is checked."
+  [pr-url head]
+  (loop [head head attempt 1]
+    (let [diff (run-string! ["gh" "pr" "diff" pr-url] {})]
+      (if (nil? head)
+        {:diff diff :head nil}
+        (let [after (pr-head-oid pr-url)]
+          (cond (= after head) {:diff diff :head head}
+                (or (nil? after) (>= attempt review-diff-head-attempts)) {:diff diff :head nil}
+                :else (recur after (inc attempt))))))))
+
+(def review-finding-tag-re
+  #"^(CODEX_REVIEW_FINDING:[^|]*\|[^|]*\|\s*)\[(?:prior:H[1-9][0-9]*|new:(?:missed|regression|unknown))\]\s*")
+
+(defn review-finding-identity
+  "A blocking finding line without its history tag, so the same defect keeps one
+  retry identity whether it is untagged, [prior:H1] or [prior:H2] (BOXP-935)."
+  [line]
+  (str/replace-first (str line) review-finding-tag-re "$1"))
+
 (defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head]}]]
-  (let [diff (run-string! ["gh" "pr" "diff" pr-url] {})
+  (let [{diff :diff head :head} (review-diff-at-head pr-url head)
         artifact-base (codex-review-artifact-base pr-url)
         review-path (fs/path run-dir (str artifact-base ".md"))
         ctx (build-review-context! run-dir ticket-id pr-url (or pr-urls [pr-url]))
@@ -4755,13 +4797,12 @@
                             (count (:unavailable ctx)) " unavailable (" (:dir ctx) "/manifest.md)."))
         ;; BOXP-935 (spec rule 8): every earlier finding of this PR, as evidence.
         history (review-history run-dir pr-url ticket-id)
+        ;; Not cut as a whole (each finding is bounded): the prompt points here for the rest.
         history-md (redact-secret-lines
-                    (review-context-bounded
-                     (review-history-md history {:head head
-                                                 :changed-files (try (review-history-changed-files
-                                                                      pr-url (:head (last (:runs history))) head)
-                                                                     (catch Exception _ nil))})
-                     review-history-file-limit))
+                    (review-history-md history {:head head
+                                                :changed-files (try (review-history-changed-files
+                                                                     pr-url (:head (last (:runs history))) head)
+                                                                    (catch Exception _ nil))}))
         history-path (fs/path run-dir (str artifact-base "-history.md"))
         _ (try (spit (str history-path) history-md)
                (when (:dir ctx) (review-context-write! (:dir ctx) "review-history.md" history-md))
@@ -4807,7 +4848,7 @@
             (spit (str unverified-path)
                   (str "Unverified points reported by codex review (not findings):\n"
                        (str/join "\n" (map :line unverified)) "\n")))]
-    (cond-> (cond
+    (cond-> (assoc (cond
       (not (zero? (:exit proc)))
       {:ok? false
        :gate :codex-review
@@ -4830,7 +4871,7 @@
                           lines (mapv :line blocking)]
                       (spit (str path) (str "Blocking codex review findings (P0/P1):\n" (str/join "\n" lines) "\n"))
                       {:ok? false :gate :codex-review :failure-kind :findings :url pr-url :retryable? true
-                       :fingerprint-key (str/join "\n" lines)
+                       :fingerprint-key (str/join "\n" (map review-finding-identity lines))
                        :blocking-files (vec (distinct (map #(review-finding-file (:location %)) blocking)))
                        :blocking-findings {:count (count blocking) :path (str path)}
                        ;; BOXP-775: structured fields only; the Notes record
@@ -4847,6 +4888,8 @@
                                   (when (= reason :malformed-finding) "A CODEX_REVIEW_FINDING line is missing its location or description. ")
                                   (when (= reason :malformed-unverified) "A CODEX_REVIEW_UNVERIFIED line is missing its reference or detail. ")
                                   "review artifact: " review-path)})))
+              ;; BOXP-935: the head the reviewed diff belongs to (nil = unknown).
+              :reviewed-head head)
       ;; BOXP-837: unverified points never pass silently as verified.
       (seq unverified)
       (assoc :unverified {:count (count unverified) :path (str unverified-path)})
@@ -4928,6 +4971,9 @@
                       ;; than the reviewed one (BOXP-395).
                       head (pr-head-oid pr-url)
                       review (run-codex-review! run-dir pr-url {:ticket-id ticket-id :pr-urls pr-urls :head head})
+                      ;; BOXP-935: the head the reviewed diff was confirmed for (nil when a
+                      ;; push came in and it did not settle), never the earlier read.
+                      head (if (contains? review :reviewed-head) (:reviewed-head review) head)
                       results (into results (:gate-results pr-state))]
                   (if-not (:ok? review)
                     (assoc review
