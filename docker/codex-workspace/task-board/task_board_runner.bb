@@ -10773,8 +10773,45 @@
   #{"HEAD" "config" "description" "hooks" "info" "objects" "refs" "packed-refs" "logs" "index"
     "FETCH_HEAD" "ORIG_HEAD" "COMMIT_EDITMSG" "shallow" "branches"})
 
-(def partial-clone-ignored-components
-  #{"node_modules" "__pycache__" ".terraform" ".cpcache" ".ruff_cache" ".pytest_cache"})
+(defn partial-github-refs
+  "GitHub's advertised refs of repo. git runs outside every checkout (cwd /)
+  against the canonical https URL, so no clone's configuration (sshCommand,
+  insteadOf, uploadpack, ...) takes part. Cached for one pass."
+  [gh-cache repo]
+  (let [k [:ls-remote repo]]
+    (or (get @gh-cache k)
+        (let [r (if (re-matches #"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" (str repo))
+                  (try
+                    (let [proc (p/process ["git" "ls-remote" (str "https://github.com/" repo ".git")]
+                                          {:dir "/" :out :string :err :string
+                                           :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}})
+                          result (deref proc (* 1000 (max 1 (min 600 (*partial-left*)))) ::timeout)]
+                      (if (= ::timeout result)
+                        (do (p/destroy-tree proc) {:exit -1 :out ""})
+                        {:exit (:exit result) :out (or (:out result) "")}))
+                    (catch Exception _ {:exit -1 :out ""}))
+                  {:exit -1 :out ""})]
+          (when (zero? (:exit r)) (swap! gh-cache assoc k r))
+          r))))
+
+(def partial-clone-config-keys
+  "Local settings a plain `git clone` + branch tracking writes. Anything else
+  (sshCommand, filters, includes, fsmonitor, worktree config, ...) can make git
+  run a program or read other files, so such a clone is not inspected."
+  #"(core\.(repositoryformatversion|filemode|bare|logallrefupdates)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge)|user\.(name|email))")
+
+(defn partial-clone-config-hold [co]
+  (let [r (command-result ["git" "config" "--file" (str (fs/path co ".git" "config")) "--no-includes" "--list" "--name-only" "-z"])]
+    (cond (not (zero? (:exit r))) "git-config-unknown"
+          (some #(not (re-matches partial-clone-config-keys (str/lower-case %))) (partial-nul (:out r))) "git-config-unknown")))
+
+(defn partial-restorable-mode?
+  "True when a fresh checkout writes the file back with the same permissions:
+  exactly rw-r--r-- for 100644 and rwxr-xr-x for 100755."
+  [path mode]
+  (try (= (set (fs/str->posix (if (= mode "100755") "rwxr-xr-x" "rw-r--r--")))
+          (set (fs/posix-file-permissions path {:nofollow-links true})))
+       (catch Exception _ false)))
 
 (defn partial-clone-refs-hold
   "Every ref tip must be advertised by GitHub or be a commit GitHub knows.
@@ -10782,7 +10819,7 @@
   carry unpublished branches there."
   [gh-cache repo co]
   (let [refs (partial-git co ["for-each-ref" "--format=%(objecttype) %(objectname)"])
-        remote (partial-git co ["ls-remote" "origin"])]
+        remote (partial-github-refs gh-cache repo)]
     (if (some #(not (zero? (:exit %))) [refs remote])
       "refs-check-failed"
       (let [advertised (set (map #(first (str/split % #"\s")) (str/split-lines (:out remote))))
@@ -10810,16 +10847,22 @@
       (some (fn [[link target]] (and (not (inside link)) (or (= target (str real)) (inside target)))) link-pairs) "symlink-dependency"
       (partial-linked-in? targets run-real (fs/parent real)) "symlink-dependency"
       ;; inspect-checkout runs git with the clone's own configuration.
-      (not= 1 (:exit (command-result ["git" "-C" (str co) "config" "--get-regexp" "^core\\.(fsmonitor|hookspath)$"]))) "git-config-runs-programs"
+      (partial-clone-config-hold real) "git-config-unknown"
       :else
       (let [inspected (inspect-checkout run-real co gh-cache)]
         (or (some-> (:hold inspected) (str/split #" ") first)
             (let [status (partial-git co ["status" "--porcelain" "-z" "--ignored=matching"])]
               (cond (not (zero? (:exit status))) "git-error"
-                    (some #(and (str/starts-with? % "!! ")
-                                (not (some partial-clone-ignored-components (str/split (subs % 3) #"/"))))
-                          (partial-nul (:out status))) "ignored-unproven"))
-            (let [tags (partial-git co ["ls-files" "-t" "-z"])]
+                    ;; Nothing ignored is proven to come back (node_modules can hold
+                    ;; files made by hand), so any ignored path keeps the clone.
+                    (some #(str/starts-with? % "!! ") (partial-nul (:out status))) "ignored-unproven"))
+            (let [index (partial-git co ["ls-files" "-s" "-z"])]
+              (cond (not (zero? (:exit index))) "git-error"
+                    (some #(when-let [[_ mode rel] (re-matches #"(?s)(100644|100755) [0-9a-f]+ \d+\t(.*)" %)]
+                             (and (fs/regular-file? (fs/path co rel) {:nofollow-links true})
+                                  (not (partial-restorable-mode? (fs/path co rel) mode))))
+                          (partial-nul (:out index))) "mode-not-restorable"))
+            (let [tags (partial-git co ["ls-files" "-v" "-z"])]
               (cond (not (zero? (:exit tags))) "git-error"
                     (some #(or (str/starts-with? % "S ") (re-find #"^[a-z] " %)) (partial-nul (:out tags))) "hidden-index-flags"))
             (partial-clone-refs-hold gh-cache (:repo inspected) co)
@@ -10850,7 +10893,7 @@
       :else
       (let [tree (git ["ls-tree" "-r" "-z" head])
             index (git ["ls-files" "-s" "-z"])
-            tags (git ["ls-files" "-t" "-z"])]
+            tags (git ["ls-files" "-v" "-z"])]
         (if (some #(not (zero? (:exit %))) [tree index tags])
           {:hold "git-error"}
           (let [hidden (set (map #(subs % 2) (filter #(or (str/starts-with? % "S ") (re-find #"^[a-z] " %)) (partial-nul (:out tags)))))
@@ -10858,7 +10901,7 @@
                 want (into {} (keep #(when-let [[_ mode sha rel] (re-matches #"(?s)(100644|100755) blob ([0-9a-f]+)\t(.*)" %)]
                                        (when (and (= [mode sha] (staged rel)) (not (hidden rel)) (not (re-find #"[\n\r\"\\]" rel))
                                                   (fs/regular-file? (fs/path co rel) {:nofollow-links true})
-                                                  (= (= mode "100755") (owner-executable? (fs/path co rel))))
+                                                  (partial-restorable-mode? (fs/path co rel) mode))
                                          [rel sha])))
                            (partial-nul (:out tree)))
                 paths (vec (keys want))
@@ -10957,9 +11000,9 @@
         (if (nil? link-pairs)
           (write! (assoc base :status :error :reason "link-scan-failed"))
           (loop [[[ticket run-id] & more] runs acc {:runs 0 :errors 0 :candidates [] :protected {}}]
-            (let [status (cond (nil? ticket) :done (stop?) :stopped (>= (seconds) budget) :budget)]
+            (let [status (cond (::cut acc) :budget (nil? ticket) :done (stop?) :stopped (>= (seconds) budget) :budget)]
               (if status
-                (let [report (write! (merge base acc {:status status :seconds (seconds)
+                (let [report (write! (merge base (dissoc acc ::cut) {:status status :seconds (seconds)
                                                       :candidate-bytes (reduce + 0 (map :bytes (:candidates acc)))}))]
                   (log! (str "partial-reclaim: trial status=" (name status) " runs=" (:runs acc) " errors=" (:errors acc)
                              " candidates=" (count (:candidates acc)) " candidate-bytes=" (:candidate-bytes report)
@@ -10970,7 +11013,7 @@
                          (let [{:keys [candidates protected]} (binding [*partial-left* #(- budget (seconds))]
                                                                 (partial-run-estimate env ticket run-id))]
                            (if (>= (seconds) budget)
-                             acc ; cut short: what it found is not a judgement
+                             (assoc acc ::cut true) ; cut short: what it found is not a judgement
                              (-> acc (update :runs inc) (update :candidates into candidates) (update :protected partial-merge protected))))
                          (catch Exception _ (-> acc (update :runs inc) (update :errors inc))))))))))
       (catch Exception e

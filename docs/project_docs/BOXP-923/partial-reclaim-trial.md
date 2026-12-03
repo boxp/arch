@@ -12,8 +12,16 @@
   手動は `task_board_runner.bb partial-reclaim-trial`。
 - 是正した 2 点: 到達不能 object のあるクローンを保護（`git fsck --connectivity-only --unreachable`）、
   vault と人の一覧（`$ROOT/partial-reclaim-keep.txt`）の run-id を途中までの書き方でも前方一致で保護。
-- あわせて TD-02 の試算より厳しくした点: 全 ref を `ls-remote` か commit 照会で確認、`.git` 直下の見慣れないもの・独自 hook・fsmonitor や hooksPath の設定・
-  partial clone を保護、実行ビットの食い違いと `core.autocrlf=true` を K1 から除外、object を借りている別のクローンを依存とみなす。
+- あわせて TD-02 の試算より厳しくした点: 全 ref を `ls-remote` か commit 照会で確認、`.git` 直下の見慣れないもの・独自 hook・
+  partial clone を保護、`core.autocrlf=true` を K1 から除外、object を借りている別のクローンを依存とみなす。
+- gate（codex review）の指摘で足した点（fail-closed に寄せる）:
+  - `ls-remote` はクローンの中で走らせず、cwd `/` から `https://github.com/<repo>.git` に対して行う（クローンの設定を読まない）。
+  - クローンの `.git/config` は `git clone` と branch 追跡が書く鍵（core の4つ・remote.origin.url/fetch・branch.*.remote/merge・user.name/email）だけを許し、
+    それ以外（sshCommand・filter・include・fsmonitor・hooksPath など）があれば `git-config-unknown` で丸ごと保護。
+  - assume-unchanged は `ls-files -v`（小文字）で見る（`-t` では出ない）。
+  - 無視対象のファイルは node_modules なども含め一つでもあればクローンを K2 にしない（手で置いたファイルの再生成の根拠が無い）。
+  - 権限が checkout で戻る形（100644 は rw-r--r--、100755 は rwxr-xr-x）と完全に一致しないファイルは K1 に入れず、そのクローンは K2 にしない。
+  - 最後の run の途中で時間上限に達したら `:done` でなく `:budget` を記録する。
 
 ## 確かめ方
 

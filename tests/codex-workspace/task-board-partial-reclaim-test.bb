@@ -40,7 +40,7 @@
     (spit (str (fs/path seed "run.sh")) "#!/bin/sh\n") (fs/set-posix-file-permissions (fs/path seed "run.sh") "rwxr-xr-x")
     (sh seed "git" "add" ".") (sh seed "git" "commit" "-qm" "seed") (sh seed "git" "push" "-q" (str origin) "main")
     ;; GitHub: ls-remote answers from the bare repository, gh knows its commits.
-    (script! (fs/path bin "git") (str "#!/bin/sh\ncase \" $* \" in *' ls-remote origin '*) exec " real-git " ls-remote " origin " ;; esac\nexec " real-git " \"$@\"\n"))
+    (script! (fs/path bin "git") (str "#!/bin/sh\ncase \" $* \" in *' ls-remote origin '*) echo 'ls-remote read the clone config' >&2; exit 2 ;; *' ls-remote https://github.com/boxp/example.git '*) [ \"$PWD\" = / ] || exit 3; exec " real-git " ls-remote " origin " ;; esac\nexec " real-git " \"$@\"\n"))
     (script! (fs/path bin "gh") (str "#!/bin/sh\nsha=$(printf %s \"$2\" | sed 's#.*/commits/##')\nif " real-git " --git-dir=" origin " cat-file -e \"$sha^{commit}\" 2>/dev/null; then echo \"$sha\"; else echo 'HTTP 404' >&2; exit 1; fi\n"))
     (spit (str (fs/path vault "Boards" "Task Board.md")) "## Ready\n")
     (spit (str (fs/path state "partial-reclaim-keep.txt")) "")
@@ -125,6 +125,12 @@
     (let [co (clone "BOXP-16") ran (fs/path (:tmp f) "ran")]
       (script! (fs/path (:tmp f) "monitor") (str "#!/bin/sh\ntouch " ran "\n"))
       (sh co "git" "config" "core.fsmonitor" (str (fs/path (:tmp f) "monitor"))))
+    ;; Gate findings on arch#16012: any other local setting, assume-unchanged edits,
+    ;; local files under node_modules and modes git cannot write back.
+    (let [co (clone "BOXP-17")] (sh co "git" "config" "core.sshCommand" (str (fs/path (:tmp f) "monitor"))))
+    (let [co (clone "BOXP-18")] (sh co "git" "update-index" "--assume-unchanged" "a.txt") (spit (str (fs/path co "a.txt")) "edited\n"))
+    (let [co (clone "BOXP-19")] (fs/create-dirs (fs/path co "node_modules")) (spit (str (fs/path co "node_modules" "local.js")) "mine\n"))
+    (let [co (clone "BOXP-20")] (fs/set-posix-file-permissions (fs/path co "a.txt") "rw-------"))
     ;; Tracked files: local edit, chmod and converted line endings stay.
     (let [co (clone "BOXP-12")] (spit (str (fs/path co "b.txt")) "edited\n") (fs/set-posix-file-permissions (fs/path co "a.txt") "rwxr-xr-x"))
     ;; Done tickets: inside and past retention; a held one.
@@ -141,12 +147,12 @@
       (is (= #{[:k2-clone "BOXP-1" "repo"] [:k2-clone "BOXP-14" "repo"]} (set (filter #(= :k2-clone (first %)) (keys got)))))
       (testing "tracked files of clones that stay"
         ;; a.txt b.txt .gitignore .gitattributes run.sh; crlf.txt is converted.
-        (doseq [[id n] {"BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3 "BOXP-16" 5}]
+        (doseq [[id n] {"BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3 "BOXP-16" 5 "BOXP-17" 5 "BOXP-18" 4 "BOXP-19" 5 "BOXP-20" 4}]
           (is (= n (get got [:k1-tracked id "repo"])) id)))
       (doseq [id ["BOXP-3" "BOXP-4" "BOXP-13" "BOXP-15"]]
         (is (not-any? #(= id (second %)) (keys got)) (str id " is kept whole")))
       (doseq [reason ["run:kept-by-record" "run:latest-run" "run:done-within-retention" "run:locked" "outside-checkout" "hardlink"
-                      "git:unreachable-objects" "git:ref-not-on-github" "git:ignored-unproven" "git:symlink-dependency" "git:git-dir-unknown-entry" "git:git-config-runs-programs"]]
+                      "git:unreachable-objects" "git:ref-not-on-github" "git:ignored-unproven" "git:symlink-dependency" "git:git-dir-unknown-entry" "git:git-config-unknown" "git:hidden-index-flags" "git:mode-not-restorable"]]
         (is (pos? (get-in report [:protected reason :files] 0)) reason))
       (testing "unreadable records keep every run"
         (fs/delete (fs/path (:state f) "partial-reclaim-keep.txt"))
@@ -161,6 +167,16 @@
         (spit (str (fs/path (:state f) "partial-reclaim-keep.txt")) "")
         (Thread/sleep 1100)
         (is (= :error (:status (do (script! (fs/path (:bin f) "find") "#!/bin/sh\nexit 1\n") (trial! f)))))))))
+
+(deftest budget-on-the-last-run
+  ;; A pass cut short on its last run is :budget, never :done.
+  (let [f (fixture) run (fs/path (:state f) "workspaces" "BOXP-1" old)]
+    (spit (str (fs/path (:vault f) "Tickets" "BOXP-1.md")) "---\nid: BOXP-1\nstatus: ready\nclosed: \n---\n")
+    (fs/create-dirs run) (spit (str (fs/path run "x")) "x\n")
+    (script! (fs/path (:bin f) "find") "#!/bin/sh\ncase \"$*\" in *-printf*) sleep 2 ;; esac\nexec /usr/bin/find \"$@\"\n")
+    (let [report (trial! f {"CODEX_TASK_BOARD_PARTIAL_RECLAIM_BUDGET_SECONDS" "1"})]
+      (is (= :budget (:status report)))
+      (is (zero? (:runs report))))))
 
 (deftest isolated-restore
   ;; The candidates are really removed here, in a scratch copy, and written
