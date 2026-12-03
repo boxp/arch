@@ -9460,14 +9460,16 @@
             (or (outside-checkout-hold run [])
                 (str "delete-failed " (one-line (:err removed)))))))
       ;; What is still left to fail (an I/O error) is told as it is.
-      (let [deleted (volatile! [])]
+      (let [deleted (volatile! []) current (volatile! nil)]
         (try
           (doseq [[i {:keys [path]}] (map-indexed vector checkouts)]
+            (vreset! current (str path))
             (fs/delete-tree (fs/path box (str "c" i)))
             (vswap! deleted conj (str path)))
           nil
           (catch Exception e
             (str "delete-failed " (one-line (.getMessage e))
+                 " partial=" (one-line @current)
                  (when (seq @deleted) (str " deleted=" (one-line (str/join "," @deleted))))))))))
 
 (defn lock-run-worktrees!
