@@ -21,8 +21,8 @@
           (str "#!/usr/bin/env bash\n"
                "echo \"$1 $CODEX_CRON_RUN_ID $CODEX_CRON_AGY_PRINT_TIMEOUT\" >> " d "/runner-calls\n"
                "cp " d "/root/prompt.md " d "/prompt-seen\n"
-               "mkdir -p " d "/runs/$1/$CODEX_CRON_RUN_ID\n"
-               "printf '見出し: 近況\\n1: Opusは作業中です。\\n' > " d "/runs/$1/$CODEX_CRON_RUN_ID/last-message.md\n"
+               "mkdir -p \"" d "/runs/$1/$CODEX_CRON_RUN_ID\"\n"
+               "printf '見出し: 近況\\n1: Opusは作業中です。\\n' > \"" d "/runs/$1/$CODEX_CRON_RUN_ID/last-message.md\"\n"
                "exit " runner-exit "\n"))
     (doseq [f ["ssh.sh" "runner.sh"]] (fs/set-posix-file-permissions (str d "/" f) "rwx------"))
     {:d d :env {"KOHAKO_TELOP_SSH" (str d "/ssh.sh host") "KOHAKO_TELOP_REMOTE" "REMOTE"
@@ -49,6 +49,15 @@
       (is (re-matches #"kohako-telop-write \d{8}T\d{6}Z 4m" (first (lines s "runner-calls"))))
       (is (= ["host REMOTE telop-plan" "host REMOTE telop-accept"] (lines s "ssh-calls")))
       (is (= "見出し: 近況\n1: Opusは作業中です。\n" (slurp (str (:d s) "/accepted"))))))
+  (testing "既定では vault の runs も探す（job に :output-root が無い時の run-codex-cron.sh の既定）"
+    (let [s (sandbox "{:action :write :prompt \"p\"}" 0)
+          s (-> s (update :env dissoc "KOHAKO_TELOP_RUNS")
+                (assoc-in [:env "CODEX_TASK_BOARD_VAULT"] (str (:d s) "/vault")))]
+      (spit (str (:d s) "/runner.sh")
+            (str/replace (slurp (str (:d s) "/runner.sh")) (str (:d s) "/runs/") (str (:d s) "/vault/Infrastructure/Codex Cron/runs/")))
+      (let [r (tick s)]
+        (is (zero? (:exit r)) (:err r))
+        (is (= ["host REMOTE telop-plan" "host REMOTE telop-accept"] (lines s "ssh-calls"))))))
   (testing "Hydrogen が失敗 → telop-fail"
     (let [s (sandbox "{:action :write :prompt \"p\"}" 3) r (tick s)]
       (is (zero? (:exit r)) (:err r))

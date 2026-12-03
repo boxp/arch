@@ -15,7 +15,13 @@
 (def runner (env "KOHAKO_TELOP_RUNNER" "/opt/codex-workspace/cron/run-codex-cron.sh"))
 (def job-id (env "KOHAKO_TELOP_JOB" "kohako-telop-write"))
 (def root (env "KOHAKO_TELOP_ROOT" "/home/boxp/.codex-cron/kohako-telop"))
-(def runs (env "KOHAKO_TELOP_RUNS" "/home/boxp/.codex-cron/runs"))
+(def runs
+  "Hydrogen の出力（<runs>/<job>/<run-id>/last-message.md）を探す場所。job の :output-root（登録では ~/.codex-cron/runs）と、
+  :output-root が無い時の run-codex-cron.sh の既定（vault の Infrastructure/Codex Cron/runs）。run-id は毎回新しいので最初に見つかったもの。"
+  (if-let [r (not-empty (System/getenv "KOHAKO_TELOP_RUNS"))]
+    [r]
+    ["/home/boxp/.codex-cron/runs"
+     (str (env "CODEX_TASK_BOARD_VAULT" "/home/boxp/Documents/obsidian-headless/BOXP") "/Infrastructure/Codex Cron/runs")]))
 (def print-timeout (env "KOHAKO_TELOP_AGY_TIMEOUT" "4m"))
 
 (defn log [& xs] (binding [*out* *err*] (println (str (java.time.Instant/now)) (str/join " " xs))))
@@ -36,9 +42,9 @@
         r @(p/process [runner job-id] {:out :string :err :string
                                        :extra-env {"CODEX_CRON_RUN_ID" run-id
                                                    "CODEX_CRON_AGY_PRINT_TIMEOUT" print-timeout}})
-        msg (fs/file runs job-id run-id "last-message.md")]
+        msg (some #(let [f (fs/file % job-id run-id "last-message.md")] (when (fs/exists? f) f)) runs)]
     (log "hydrogen run" run-id "exit" (:exit r))
-    (if (and (zero? (:exit r)) (fs/exists? msg))
+    (if (and (zero? (:exit r)) msg)
       (on-golyat ["telop-accept"] (slurp msg))
       (on-golyat ["telop-fail" (str "hydrogen-exit-" (:exit r))]))))
 
