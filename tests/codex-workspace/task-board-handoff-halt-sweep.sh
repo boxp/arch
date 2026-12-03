@@ -8,7 +8,9 @@
 #   P2 afterwards someone started, or the card is Blocked / boxp (no silent stop)
 #   P3 the chain never counts more than the default limit 2
 #   P4 the handoff Notes record and the Blocked record appear at most once
-# Usage: task-board-handoff-halt-sweep.sh [transition ...] (handoff refused direct)
+#   P5 (BOXP-950 T6) a Done that reached the ticket ends the chain once the record is finished
+#   P6 (BOXP-950 T3) a recorded handoff is never also refused (no taking back)
+# Usage: task-board-handoff-halt-sweep.sh [transition ...] (handoff refused direct done)
 # Prints one line per failing combination and a summary; exit 1 on any failure.
 set -uo pipefail
 
@@ -27,9 +29,9 @@ export CODEX_TASK_BOARD_CAPACITY_ATTRIBUTION=off
 
 TODOS="${ROOT_DIR}/docker/codex-workspace/task-board/task_board_todos.bb"
 id=BOXP-990
-ops=(none reassign forbid approve handedit)
+ops=(none reassign forbid approve handedit lane)
 transitions=("$@")
-[[ ${#transitions[@]} -gt 0 ]] || transitions=(handoff refused direct)
+[[ ${#transitions[@]} -gt 0 ]] || transitions=(handoff refused direct done)
 failures=0
 combos=0
 
@@ -48,12 +50,16 @@ owner() { env -u CODEX_TASK_BOARD_RUN_ID -u CODEX_TASK_BOARD_TICKET "$@"; }
 setup() {
   local tr="$1" vault="$2" state="$3"
   handoff_setup "${vault}" "${id}"
-  mkdir -p "${state}/handoff-chains"
+  mkdir -p "${state}/transitions"
   case "${tr}" in
     refused)
       # Chain at the limit: the worker's handoff is refused by H5 (Blocked / boxp).
-      printf '{:entries [{:from "claude-opus" :to "codex-sol" :run "r0"} {:from "codex-sol" :to "codex" :run "r1"}] :basis-ids []}\n' \
-        >"${state}/handoff-chains/${id}.edn"
+      printf '{:chain {:entries [{:from "claude-opus" :to "codex-sol" :run "r0"} {:from "codex-sol" :to "codex" :run "r1"}] :basis-ids []}}\n' \
+        >"${state}/transitions/${id}.edn"
+      ;;
+    done)
+      # One handoff before (claude-opus -> codex): the Done must end the chain.
+      printf '{:chain {:entries [{:from "claude-opus" :to "codex" :run "r0"}] :basis-ids []}}\n' >"${state}/transitions/${id}.edn"
       ;;
     direct) handoff_approve "${vault}" "${id}" codex-sol ;;
   esac
@@ -62,6 +68,7 @@ setup() {
 worker_message() {
   case "$1" in
     direct) printf 'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' ;;
+    done) printf 'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: done' ;;
     *) printf 'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 利用枠: 枠切れ\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' ;;
   esac
 }
@@ -80,13 +87,21 @@ owner_op() {
     forbid) owner bb "${TODOS}" conditions add "${id}" --vault "${vault}" --kind 制約 --text '引き継ぎ不可' --source hermes-agent >/dev/null 2>&1 ;;
     approve) owner bb "${TODOS}" conditions add "${id}" --vault "${vault}" --kind 承認 --text '引き継ぎ先: codex-sol（追加）' --source hermes-agent --reply-id r9 >/dev/null 2>&1 ;;
     handedit) sed -i 's/^assignee: .*/assignee: claude-fable/' "${vault}/Tickets/${id}.md" ;;
+    # The Owner moves only the lane (the helper keeps the assignee, new revision).
+    lane)
+      if grep -q "${id}:.*status::ready" "${vault}/Boards/Task Board.md"; then
+        owner bb "${HELPER}" update "${id}" --vault "${vault}" --lane 'In Progress' >/dev/null 2>&1
+      else
+        owner bb "${HELPER}" update "${id}" --vault "${vault}" --lane Ready >/dev/null 2>&1
+      fi
+      ;;
   esac
 }
 
 started_agents() { grep -o 'started from [A-Za-z]* with action [a-z-]* using [A-Za-z0-9._-]*' "$1/Tickets/${id}.md" | awk '{sub(/\.$/, "", $NF); print $NF}'; }
 
 check() {
-  local tr="$1" n="$2" op="$3" vault="$4" state="$5" snap_assignee="$6" label="$7" in_run="$8"
+  local tr="$1" n="$2" op="$3" vault="$4" state="$5" snap_assignee="$6" label="$7" in_run="$8" committed="$9"
   local why=() before after a chain card
   before="$(cat "${state}/.starts-before")"
   after="$(started_agents "${vault}" | wc -l)"
@@ -97,7 +112,9 @@ check() {
       codex-sol)
         if [[ "${tr}" == refused ]]; then why+=("P1 refused target codex-sol started"); fi
         if [[ "${op}" == reassign ]]; then why+=("P1 codex-sol started over the Owner's reassignment"); fi
-        if [[ "${op}" == forbid && "${snap_assignee}" != codex-sol ]]; then why+=("P1 codex-sol started after 引き継ぎ不可 (not durable at the stop)"); fi
+        # BOXP-950 (T3): a handoff committed before the stop is finished; the
+        # 引き継ぎ不可 added during the stop applies to later handoffs only.
+        if [[ "${op}" == forbid && "${snap_assignee}" != codex-sol && "${committed}" != yes ]]; then why+=("P1 codex-sol started after 引き継ぎ不可 (not committed at the stop)"); fi
         ;;
       claude-fable)
         # A hand edit with no run in flight (its start record already removed) is
@@ -110,16 +127,22 @@ check() {
   done < <(started_agents "${vault}" | tail -n "+$((before + 1))")
   # P2: someone started after the stop, or Blocked / boxp.
   card="$(grep "${id}:" "${vault}/Boards/Task Board.md")"
-  if ((after == before)) && ! grep -q '^status: blocked$' "${vault}/Tickets/${id}.md"; then
+  if ((after == before)) && ! grep -qE '^status: (blocked|done)$' "${vault}/Tickets/${id}.md"; then
     why+=("P2 silent stop: $(sed -n 's/^\(status\|assignee\): //p' "${vault}/Tickets/${id}.md" | tr '\n' ' ')card=[${card##*#ticket }]")
   fi
   if grep -q '^status: blocked$' "${vault}/Tickets/${id}.md" && ! grep -q '^assignee: boxp$' "${vault}/Tickets/${id}.md"; then
     why+=("P2 Blocked without boxp")
   fi
   # P3: the chain.
-  if [[ -e "${state}/handoff-chains/${id}.edn" ]]; then
-    chain="$(bb -e "(let [r (clojure.edn/read-string (slurp \"${state}/handoff-chains/${id}.edn\"))] (println (count (remove :direct? (:entries r)))))" 2>/dev/null)"
-    [[ -z "${chain}" || "${chain}" -le 2 ]] || why+=("P3 chain ${chain}")
+  chain="$(record_chain_count "${state}" "${id}" 2>/dev/null)"
+  [[ -z "${chain}" || "${chain}" -le 2 ]] || why+=("P3 chain ${chain}")
+  # P5: a Done that reached the ticket and a finished record leave no chain.
+  if [[ "${tr}" == done ]] && grep -q '^status: done$' "${vault}/Tickets/${id}.md" && ! record_has_run "${state}" "${id}"; then
+    [[ "${chain}" == 0 ]] || why+=("P5 chain ${chain} left after Done")
+  fi
+  # P6: a recorded handoff is not also refused.
+  if grep -q '移譲記録: ticket=' "${vault}/Tickets/${id}.md" && grep -q 'category=assignment-handoff-refused' "${vault}/Tickets/${id}.md"; then
+    why+=("P6 handoff recorded and refused")
   fi
   # P4: once each.
   [[ "$(grep -c '移譲記録: ticket=' "${vault}/Tickets/${id}.md")" -le 1 ]] || why+=("P4 handoff record twice")
@@ -157,7 +180,8 @@ run_combo() {
   fi
   label="$(find "${state}/runs/${id}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | head -1)"
   started_agents "${vault}" | wc -l >"${state}/.starts-before"
-  in_run="$([[ -e "${state}/assignment-runs/${id}.edn" ]] && echo yes || echo no)"
+  in_run="$(record_has_run "${state}" "${id}" && echo yes || echo no)"
+  committed="$(f="${state}/transitions/${id}.edn"; [[ -e "${f}" ]] && bb -e "(println (if (= :handoff (get-in (clojure.edn/read-string (slurp \"${f}\")) [:apply :kind])) \"yes\" \"no\"))" 2>/dev/null || echo no)"
   snap="$({ grep -q "assignee::codex-sol" "${vault}/Boards/Task Board.md" && grep -q '^assignee: codex-sol$' "${vault}/Tickets/${id}.md" && echo codex-sol; } || echo other)"
   owner_op "${op}" "${vault}"
   for k in 1 2 3; do
@@ -167,7 +191,7 @@ run_combo() {
       CLAUDE_FAKE_MESSAGE=$'TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: owner-decision' \
       run_tick "${vault}" "${state}" env >"${tmp}/tick${k}" 2>&1
   done
-  check "${tr}" "${n}" "${op}" "${vault}" "${state}" "${snap}" "${label}" "${in_run}" || failed=1
+  check "${tr}" "${n}" "${op}" "${vault}" "${state}" "${snap}" "${label}" "${in_run}" "${committed}" || failed=1
   if ((failed)) && [[ -n "${KEEP_FAILED:-}" ]]; then
     echo "  kept ${tmp}"
   else

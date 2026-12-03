@@ -9,6 +9,20 @@
 (load-file "docker/codex-workspace/task-board/task_board_todos.bb")
 (in-ns 'user)
 
+;; BOXP-950 (spec T1): the transition record holds :run, :apply and :chain.
+(defn put-record!
+  "Set one part of the transition record at `path`, keeping the others."
+  [path k v]
+  (let [old (if (fs/exists? path) (clojure.edn/read-string (slurp path)) {})]
+    (fs/create-dirs (fs/parent path))
+    (spit path (pr-str (assoc old k v)))))
+
+(defn run-left?
+  "The record at `path` still holds a start record."
+  [path]
+  (boolean (and (fs/exists? path) (:run (clojure.edn/read-string (slurp path))))))
+
+
 ;; ---------------------------------------------------------------------------
 ;; Decision table (spec: 「終了時の判定」の表). A = start, B = end, C = the
 ;; assignee written with the newer rev, H = TASK_BOARD_HANDOFF values.
@@ -163,8 +177,7 @@
     (is (not (str/includes? p "Only when the ticket's Conditions hold an Owner")) "the BOXP-826 approval requirement is gone"))
   (let [dir (str (fs/create-temp-dir))]
     (with-redefs [root (constantly dir)]
-      (fs/create-dirs (str dir "/handoff-chains"))
-      (spit (str dir "/handoff-chains/BOXP-1.edn") (pr-str {:entries [{:from "claude-opus" :to "codex" :run "r1"}] :basis-ids []}))
+      (put-record! (str dir "/transitions/BOXP-1.edn") :chain (identity {:entries [{:from "claude-opus" :to "codex" :run "r1"}] :basis-ids []}))
       (is (str/includes? (str (handoff-received-prompt "BOXP-1" "codex" "")) "continues a handoff from claude-opus (reason: 区分なし, chain 1/2") "an entry without a category")
       (is (nil? (handoff-received-prompt "BOXP-1" "claude-opus" "")) "not the receiver"))))
 
@@ -264,9 +277,9 @@
     (is (= 2 (effective-handoff-chain (update rec :entries conj {:from "codex" :to "claude-fable" :run "r2"}) "claude-fable" #{"CD-01"})))
     (testing "the Owner assigned someone else since (example 10): the chain starts again"
       (is (= 0 (effective-handoff-chain rec "claude-opus" #{"CD-01"}))))
-    (testing "a new Owner approval 引き継ぎ先 since: only the handoff that made the assignee counts (spec (ag))"
-      (is (= 1 (effective-handoff-chain rec "codex" #{"CD-01" "CD-03"})))
-      (is (= 1 (effective-handoff-chain (update rec :entries conj {:from "codex" :to "claude-fable" :run "r2"}) "claude-fable" #{"CD-01" "CD-03"}))))
+    (testing "a new Owner approval 引き継ぎ先 the last commit did not read: the chain starts again (spec T5, BOXP-950)"
+      (is (= 0 (effective-handoff-chain rec "codex" #{"CD-01" "CD-03"})))
+      (is (= 0 (effective-handoff-chain (update rec :entries conj {:from "codex" :to "claude-fable" :run "r2"}) "claude-fable" #{"CD-01" "CD-03"}))))
     (testing "an approved rev-less change (row 3) continues the chain without counting (TLC counterexample)"
       (let [rec (update rec :entries conj {:from "codex" :to "claude-opus" :run "r2" :direct? true})]
         (is (= 1 (effective-handoff-chain rec "claude-opus" #{"CD-01"})))
@@ -300,16 +313,16 @@
 (defn resume-fixture []
   (let [dir (str (fs/create-temp-dir {:prefix "handoff-resume-"}))
         vault (str dir "/vault") state (str dir "/state")]
-    (fs/create-dirs (str vault "/Tickets")) (fs/create-dirs (str vault "/Boards")) (fs/create-dirs (str state "/assignment-runs"))
+    (fs/create-dirs (str vault "/Tickets")) (fs/create-dirs (str vault "/Boards")) (fs/create-dirs (str state "/transitions"))
     (spit (str vault "/Boards/Task Board.md")
           "# Task Board\n\n## Ready\n\n## In Progress\n- [ ] [[Tickets/BOXP-1|BOXP-1: t]] #ticket status::in-progress assignee::codex-sol\n\n## Blocked\n\n## Done\n")
     (spit (str vault "/Tickets/BOXP-1.md") (str/replace base-ticket "assignee: claude-fable" "assignee: codex-sol"))
-    (spit (str state "/assignment-runs/BOXP-1.edn") "{:run-id \"20260101T000000Z\" :agent \"codex\" :start-rev nil}\n")
+    (put-record! (str state "/transitions/BOXP-1.edn") :run {:run-id "20260101T000000Z" :agent "codex" :start-rev nil})
     {:vault vault :state state}))
 
 (deftest resume-record-survives-a-failed-transition
   (let [{:keys [vault state]} (resume-fixture)
-        record (str state "/assignment-runs/BOXP-1.edn")]
+        record (str state "/transitions/BOXP-1.edn")]
     ;; No event or ledger record leaves the fixture (those modules use their own root).
     (with-redefs [vault (constantly vault) root (constantly state)
                   record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
@@ -317,47 +330,53 @@
         (with-redefs [move-card! (fn [& _] (throw (ex-info "crash before the lane move" {})))]
           (is (true? (resume-assignment-check! "BOXP-1" {:run-id "20260102T000000Z"}))
               "a failed check does not start the unchecked assignee")
-          (is (fs/exists? record) "the record stays for the next lock"))
+          (is (run-left? record) "the record stays for the next lock"))
         (testing "the next lock repeats the check and stops the unapproved assignee"
           (is (true? (resume-assignment-check! "BOXP-1" {:run-id "20260103T000000Z"})))
           (is (re-find #"(?m)^assignee: boxp$" (slurp (str vault "/Tickets/BOXP-1.md"))))
-          (is (not (fs/exists? record))))
+          (is (not (run-left? record))))
         (testing "a repeat after the writes does nothing"
-          (spit record "{:run-id \"20260101T000000Z\" :agent \"codex\" :start-rev nil}\n")
+          (put-record! record :run {:run-id "20260101T000000Z" :agent "codex" :start-rev nil})
           (is (false? (resume-assignment-check! "BOXP-1" {:run-id "20260104T000000Z"})))
-          (is (not (fs/exists? record))))))))
+          (is (not (run-left? record))))))))
 
-;; codex review of arch#16000: a handoff stopped after its plan was saved.
+;; BOXP-950 (spec T2): the target of a handoff and its chain entry are one
+;; write; a stop before it leaves neither, a stop after it leaves both.
 (deftest planned-handoff-carries-its-chain-entry
   (let [{:keys [vault state]} (resume-fixture)
-        record (str state "/assignment-runs/BOXP-1.edn")
-        chain-path (str state "/handoff-chains/BOXP-1.edn")]
+        record (str state "/transitions/BOXP-1.edn")]
     ;; A -> B was handed off before: the run of B (codex-sol) hands off to C.
-    (fs/create-dirs (str state "/handoff-chains"))
-    (spit chain-path (pr-str {:entries [{:from "claude-opus" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []}))
-    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil}\n")
+    (put-record! record :chain {:entries [{:from "claude-opus" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []})
+    (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil})
     (with-redefs [vault (constantly vault) root (constantly state)
                   record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
       (binding [*err* (java.io.StringWriter.)]
-        (testing "a stop between the saved plan and the chain write"
-          (with-redefs [append-handoff-chain! (fn [& _] (throw (ex-info "stop" {})))]
-            (is (thrown? Exception (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2 :basis-ids #{}}))))
-          (is (= :handoff (get-in (read-assignment-run "BOXP-1") [:apply :kind])) "the plan is durable first"))
-        (testing "the next lock finishes the plan, and the chain then ends at C with both entries"
+        (testing "a stop at the commit write: neither the target nor the entry"
+          (let [before (slurp record)]
+            (with-redefs [write-transition-record! (fn [& _] (throw (ex-info "stop" {})))]
+              (is (thrown? Exception (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2 :basis-ids #{}}))))
+            (is (= before (slurp record)))))
+        (testing "the commit writes both"
+          (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2 :basis-ids #{}})
+          (is (= :handoff (get-in (read-assignment-run "BOXP-1") [:apply :kind])))
+          (is (= ["r0" "r1"] (mapv :run (:entries (read-handoff-chain "BOXP-1"))))))
+        (testing "the next lock finishes it; the chain ends at C with both entries"
           (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
           (is (re-find #"(?m)^assignee: claude-fable$" (slurp (str vault "/Tickets/BOXP-1.md"))))
           (is (= ["r0" "r1"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))))
           (is (= 2 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" #{}))
-              "C's run sees chain 2, so a third handoff is refused by H5"))
-        (testing "writing the same entry again keeps the chain (idempotent per run)"
-          (append-handoff-chain! "BOXP-1" "codex-sol" #{} {:from "codex-sol" :to "claude-fable" :run "r1" :rev "rev-c"})
-          (is (= ["r0" "r1"] (mapv :run (:entries (read-handoff-chain "BOXP-1"))))))
-        (testing "a repeat of the planned transition records its Notes line once"
+              "C's run sees chain 2, so a third handoff is refused by H5")
+          (is (not (run-left? record))))
+        (testing "a repeated commit of the same run adds no entry (idempotent per run)"
+          (is (= ["r0" "r1"] (mapv :run (:entries (chain-with-entry (read-handoff-chain "BOXP-1")
+                                                                    {:from "codex-sol" :to "claude-fable" :run "r1"} #{}))))))
+        (testing "a repeat of the committed transition records its Notes line once"
           (let [marker (handoff-note-marker "BOXP-1" "r1")
                 notes #(count (re-seq (re-pattern (java.util.regex.Pattern/quote marker)) (slurp (str vault "/Tickets/BOXP-1.md"))))]
             (is (= 1 (notes)))
-            (spit record (pr-str {:run-id "r1" :agent "codex-sol" :apply {:kind :handoff :rev "rev-c" :status "ready" :assignee "claude-fable"
-                                                                             :seen {} :note-marker marker :note (str marker " x")}}))
+            (put-record! record :run {:run-id "r1" :agent "codex-sol"})
+            (put-record! record :apply {:kind :handoff :rev (:ticket (resume-revisions "BOXP-1")) :status "ready" :assignee "claude-fable"
+                                        :seen {} :note-marker marker :note (str marker " x")})
             (apply-resume-transition! "BOXP-1" (read-assignment-run "BOXP-1") (:apply (read-assignment-run "BOXP-1")))
             (is (= 1 (notes)))))))))
 
@@ -372,7 +391,7 @@
     (is (= :handoff-refused (:kind (decide {:handoffs [""]}))))
     (is (some #{"H3"} (:rules (decide {:handoffs [""]}))))))
 
-(deftest new-approval-of-the-same-target-keeps-the-last-handoff
+(deftest new-approval-after-the-commit-starts-the-chain-again
   (let [one (add-condition base-ticket "承認" "引き継ぎ先: claude-opus（初回）" "hermes-agent" :reply-id "r1")
         two (add-condition one "承認" "引き継ぎ先: claude-opus（上限到達後の追加）" "hermes-agent" :reply-id "r2")
         rec {:entries [{:from "codex" :to "codex-sol" :run "r1"} {:from "codex-sol" :to "claude-fable" :run "r2"}]
@@ -380,32 +399,33 @@
     (is (= #{"CD-01"} (basis-ids (handoff-basis one))))
     (is (= #{"CD-01" "CD-02"} (basis-ids (handoff-basis two))) "both approvals count")
     (is (= 2 (effective-handoff-chain rec "claude-fable" (basis-ids (handoff-basis one)))))
-    (is (= 1 (effective-handoff-chain rec "claude-fable" (basis-ids (handoff-basis two))))
-        "the new approval starts the chain again from the handoff that made the assignee (spec (ag))")))
+    (is (= 0 (effective-handoff-chain rec "claude-fable" (basis-ids (handoff-basis two))))
+        "an approval the last commit did not read came after it: the Owner's new instruction (spec T5)")))
 
 (deftest planned-handoff-completes-the-run-summary
   (let [{:keys [vault state]} (resume-fixture)
-        record (str state "/assignment-runs/BOXP-1.edn")]
-    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil}\n")
+        record (str state "/transitions/BOXP-1.edn")]
+    (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil})
     (with-redefs [vault (constantly vault) root (constantly state)
                   record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
       (binding [*err* (java.io.StringWriter.)]
-        (with-redefs [append-handoff-chain! (fn [& _] (throw (ex-info "stop after the plan" {})))]
-          (is (thrown? Exception (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "枠" :chain 1 :basis-ids #{}}))))
+        ;; A stop right after the commit (nothing else written).
+        (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "枠" :chain 1 :basis-ids #{}})
         (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
         (is (= {:from "codex-sol" :to "claude-fable" :reason "区分なし" :chain 1}
                (:handoff (read-edn-file (fs/path (run-dir "BOXP-1" "r1") "summary.edn") {})))
             "from, to, reason and chain reach the run summary")))))
 
-(deftest dropped-plan-leaves-no-chain-entry
+;; BOXP-950 (spec T4, example 3): the Owner's update after the commit wins on
+;; the card and the ticket, but the committed handoff stays in the chain.
+(deftest owner-update-after-the-commit-keeps-the-chain-entry
   (let [{:keys [vault state]} (resume-fixture)
-        record (str state "/assignment-runs/BOXP-1.edn")
+        record (str state "/transitions/BOXP-1.edn")
         board (str vault "/Boards/Task Board.md")
         ticket (str vault "/Tickets/BOXP-1.md")]
     ;; A -> B (codex -> codex-sol) was a handoff; B's run plans B -> C.
-    (fs/create-dirs (str state "/handoff-chains"))
-    (spit (str state "/handoff-chains/BOXP-1.edn") (pr-str {:entries [{:from "codex" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []}))
-    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil}\n")
+    (put-record! (str state "/transitions/BOXP-1.edn") :chain (identity {:entries [{:from "codex" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []}))
+    (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil})
     (with-redefs [vault (constantly vault) root (constantly state)
                   record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
       (binding [*err* (java.io.StringWriter.)]
@@ -414,18 +434,24 @@
         ;; The Owner reassigns B -> C before the card moves (a new revision).
         (spit board (str/replace (slurp board) "assignee::codex-sol" "assignee::claude-fable rev::owner-1"))
         (spit ticket (str/replace (slurp ticket) "assignee: codex-sol" "assignee: claude-fable\nboard_rev: owner-1"))
-        (resume-assignment-check! "BOXP-1" {:run-id "r2"})
-        (is (= ["r0"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the unmade B -> C is not in the chain")
-        (is (= 0 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" #{}))
-            "the Owner's C starts with chain 0, so its first handoff is not refused by H5")))))
+        (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
+        (is (re-find #"(?m)^board_rev: owner-1$" (slurp ticket)) "the Owner's revision stays")
+        (is (= ["r0" "r1"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the committed B -> C stays in the chain")
+        (is (= 2 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" #{}))
+            "C is the last target: the chain continues (safe side, spec T5)")
+        (is (str/includes? (slurp ticket) "遷移の後の本人の更新: ticket=BOXP-1; run=r1;"))
+        (is (not (str/includes? (slurp ticket) (handoff-note-marker "BOXP-1" "r1"))) "no note announces the replaced assignment")
+        (is (not (run-left? record)))
+        (testing "the Owner assigns someone else: the chain starts again at that start"
+          (is (= 0 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-opus" #{}))))))))
 
 (deftest direct-handoff-stopped-after-the-card-write
   (let [{:keys [vault state]} (resume-fixture)
-        record (str state "/assignment-runs/BOXP-1.edn")
+        record (str state "/transitions/BOXP-1.edn")
         ticket (str vault "/Tickets/BOXP-1.md")]
     ;; Row 3 needs the Owner approval the basis names.
     (spit ticket (add-condition (slurp ticket) "承認" "引き継ぎ先: codex-sol" "hermes-agent" :reply-id "r1"))
-    (spit record "{:run-id \"r1\" :agent \"codex\" :start-rev nil}\n")
+    (put-record! record :run {:run-id "r1" :agent "codex" :start-rev nil})
     (with-redefs [vault (constantly vault) root (constantly state)
                   record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)
                   record-ai-ops-finish! (fn [& _] nil)]
@@ -441,7 +467,7 @@
           (is (re-find #"(?m)^assignee: codex-sol$" (slurp ticket)))
           (is (= (:card (resume-revisions "BOXP-1")) (:ticket (resume-revisions "BOXP-1"))) "card and ticket share the planned rev")
           (is (= 1 (count (re-seq #"票の担当の直接変更" (slurp ticket)))) "the handoff Note is written once")
-          (is (not (fs/exists? record))))))))
+          (is (not (run-left? record))))))))
 
 (deftest held-result-still-gets-the-resume-check
   (let [{:keys [vault state]} (resume-fixture)]
@@ -488,10 +514,10 @@
 
 (deftest planned-handoff-does-not-overwrite-a-newer-revision
   (let [{:keys [vault state]} (resume-fixture)
-        record (str state "/assignment-runs/BOXP-1.edn")
+        record (str state "/transitions/BOXP-1.edn")
         board (str vault "/Boards/Task Board.md")
         ticket (str vault "/Tickets/BOXP-1.md")]
-    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+    (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
     (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
                   record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
       (binding [*err* (java.io.StringWriter.)]
@@ -503,8 +529,8 @@
         (is (false? (finish-planned-handoff! "BOXP-1" "r1")) "the old plan is not written")
         (is (re-find #"(?m)^assignee: claude-opus$" (slurp ticket)) "the Owner's assignee stays")
         (is (re-find #"assignee::claude-opus rev::owner-1" (slurp board)))
-        (is (fs/exists? record) "the record stays for the resume check")
-        (testing "the resume check drops the plan and keeps the Owner's assignment"
+        (is (run-left? record) "the record stays for the resume check")
+        (testing "the resume check keeps the Owner's assignment and finishes the record (spec T4)"
           (resume-assignment-check! "BOXP-1" {:run-id "r2"})
           (is (re-find #"(?m)^assignee: claude-opus$" (slurp ticket)))
           (is (not (str/includes? (slurp ticket) "移譲記録: ticket=BOXP-1; run=r1"))))))))
@@ -524,11 +550,11 @@
   (doseq [window [:before-the-card :between-card-and-ticket :between-judgement-and-plan]]
     (testing window
       (let [{:keys [vault state]} (resume-fixture)
-            record (str state "/assignment-runs/BOXP-1.edn")
+            record (str state "/transitions/BOXP-1.edn")
             board (str vault "/Boards/Task Board.md")
             ticket (str vault "/Tickets/BOXP-1.md")
             real-current resume-plan-current? real-move move-card!]
-        (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+        (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
         (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
                       record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
           (binding [*err* (java.io.StringWriter.)]
@@ -548,87 +574,100 @@
             (is (str/includes? (slurp board) "assignee::claude-opus rev::owner-1"))
             (is (re-find #"(?m)^assignee: claude-opus$" (slurp ticket)))
             (is (re-find #"(?m)^board_rev: owner-1$" (slurp ticket)))
-            (is (fs/exists? record) "the record stays for the resume check")))))))
+            (is (run-left? record) "the record stays for the resume check")))))))
 
 (deftest resume-check-waits-for-both-sides-of-a-revision
   (let [{:keys [vault state]} (resume-fixture)
-        record (str state "/assignment-runs/BOXP-1.edn")
+        record (str state "/transitions/BOXP-1.edn")
         board (str vault "/Boards/Task Board.md")
         ticket (str vault "/Tickets/BOXP-1.md")]
-    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+    (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
     ;; Only the card side of the Owner's reassignment has arrived.
     (spit board (str/replace (slurp board) "assignee::codex-sol" "assignee::claude-opus rev::owner-1"))
     (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
                   record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
       (binding [*err* (java.io.StringWriter.)]
         (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})) "nothing starts in this tick")
-        (is (fs/exists? record))
+        (is (run-left? record))
         (is (re-find #"(?m)^assignee: codex-sol$" (slurp ticket)) "nothing is written")
         (testing "both sides arrived: judged, and the Owner's assignee may start"
           (owner-helper-reassign! vault "claude-opus")
           (is (false? (resume-assignment-check! "BOXP-1" {:run-id "r3"})))
-          (is (not (fs/exists? record))))))))
+          (is (not (run-left? record))))))))
 
-(deftest unreadable-chain-is-never-overwritten
+(deftest unreadable-record-is-never-overwritten
+  ;; Spec T8: an unreadable record stays as it is; H5 reads it as the limit,
+  ;; no run starts on it and no transition is committed over it.
   (let [{:keys [vault state]} (resume-fixture)
-        path (str state "/handoff-chains/BOXP-1.edn")]
-    (fs/create-dirs (str state "/handoff-chains"))
-    (spit path "{:entries [")
+        path (str state "/transitions/BOXP-1.edn")]
+    (spit path "{:chain {:entries [")
     (with-redefs [vault (constantly vault) root (constantly state)]
-      (append-handoff-chain! "BOXP-1" "codex" #{"CD-01"} {:from "codex" :to "codex-sol" :run "r1" :rev "x" :direct? true})
-      (is (= "{:entries [" (slurp path)))
-      (is (= Long/MAX_VALUE (effective-handoff-chain (read-handoff-chain "BOXP-1") "codex-sol" #{"CD-01"})))
-      (restart-handoff-chain! "BOXP-1" "claude-opus" #{"CD-09"})
-      (is (= "{:entries [" (slurp path)) "also not at the start of a run"))))
+      (binding [*err* (java.io.StringWriter.)]
+        (is (thrown? Exception (commit-transition! "BOXP-1" "r1" {:kind :handoff :chain {:entry {:from "codex" :to "codex-sol" :run "r1"}}})))
+        (is (= "{:chain {:entries [" (slurp path)))
+        (is (= Long/MAX_VALUE (effective-handoff-chain (read-handoff-chain "BOXP-1") "codex-sol" #{"CD-01"})))
+        (is (false? (write-assignment-run! "BOXP-1" "r2" "claude-opus" nil #{"CD-09"})) "no run starts on it")
+        (is (= "{:chain {:entries [" (slurp path)) "also not at the start of a run")
+        (is (true? (transition-pending? "BOXP-1")) "no projection either")))))
 
 (deftest owner-restart-of-the-chain-is-durable
+  ;; Spec T5: the chain is started again in the same write as the start record.
   (let [{:keys [vault state]} (resume-fixture)
-        path (str state "/handoff-chains/BOXP-1.edn")
+        path (str state "/transitions/BOXP-1.edn")
         full {:entries [{:from "codex" :to "codex-sol" :run "r1"} {:from "codex-sol" :to "claude-fable" :run "r2"}] :basis-ids []}
-        put! #(do (fs/create-dirs (str state "/handoff-chains")) (spit path (pr-str %)))
-        chain #(effective-handoff-chain (read-handoff-chain "BOXP-1") % #{})]
-    (with-redefs [vault (constantly vault) root (constantly state)]
+        put! #(spit path (pr-str {:chain %}))
+        chain #(effective-handoff-chain (read-handoff-chain "BOXP-1") % #{})
+        start! (fn [agent ids] (is (true? (write-assignment-run! "BOXP-1" "r9" agent nil ids))))]
+    (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)]
       (testing "A->B->C, the Owner's D starts, later the Owner's C: 0/2"
         (put! full)
-        (restart-handoff-chain! "BOXP-1" "claude-opus" #{})
-        (is (= 0 (chain "claude-fable"))))
+        (start! "claude-opus" #{})
+        (is (= 0 (chain "claude-fable")))
+        (is (= "claude-opus" (:agent (read-assignment-run "BOXP-1"))) "the start record is in the same write"))
       (testing "the handoff's own target starting does not restart it"
         (put! full)
-        (restart-handoff-chain! "BOXP-1" "claude-fable" #{})
+        (start! "claude-fable" #{})
         (is (= 2 (chain "claude-fable"))))
-      (testing "a new Owner approval restarts it from the last handoff (spec (ag))"
+      (testing "an Owner approval the last commit did not read starts it again (T5)"
         (put! full)
-        (restart-handoff-chain! "BOXP-1" "claude-fable" #{"CD-07"})
-        (is (= 1 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" #{"CD-07"})))
-        (is (= ["r2"] (mapv :run (:entries (read-handoff-chain "BOXP-1"))))))
+        (start! "claude-fable" #{"CD-07"})
+        (is (nil? (read-handoff-chain "BOXP-1"))))
+      (testing "the approvals could not be read (nil): kept (safe side)"
+        (put! full)
+        (start! "claude-fable" nil)
+        (is (= 2 (chain "claude-fable"))))
       (testing "a chain of only row-3 changes continues for its target"
         (put! {:entries [{:from "codex" :to "codex-sol" :run "r1"} {:from "codex-sol" :to "claude-fable" :run "r2" :direct? true}] :basis-ids []})
-        (restart-handoff-chain! "BOXP-1" "claude-fable" #{})
+        (start! "claude-fable" #{})
         (is (= 1 (chain "claude-fable")))))))
 
-;; Spec (ag), BOXP-941 review: an approval added between the plan of B->C and
-;; its write. Whether it came before or after the write is unknown to the
-;; runner; the safe side keeps B->C, so the default limit 2 is never exceeded.
-(deftest approval-during-a-planned-handoff-does-not-exceed-the-limit
+;; BOXP-950 (spec T5, example 7): the approvals are read for the judgement and
+;; kept with the chain entry in the commit write, so an approval is ordered by
+;; that commit (BOXP-941's "before or after the write is unknown" is gone).
+(deftest approval-is-ordered-by-the-commit
   (let [{:keys [vault state]} (resume-fixture)
-        path (str state "/handoff-chains/BOXP-1.edn")
-        now #{"CD-01" "CD-02"}]
-    (fs/create-dirs (str state "/handoff-chains"))
-    (spit path (pr-str {:entries [{:from "codex" :to "codex-sol" :run "r1"}] :basis-ids ["CD-01"]}))
-    (with-redefs [vault (constantly vault) root (constantly state)]
-      ;; B->C is written with the basis ids of its plan (CD-01).
-      (append-handoff-chain! "BOXP-1" "codex-sol" #{"CD-01"} {:from "codex-sol" :to "claude-fable" :run "r2"})
-      ;; C starts after the Owner added CD-02.
-      (restart-handoff-chain! "BOXP-1" "claude-fable" now)
-      (is (= 1 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" now)) "B->C still counts")
-      (append-handoff-chain! "BOXP-1" "claude-fable" now {:from "claude-fable" :to "claude-opus" :run "r3"})
-      (restart-handoff-chain! "BOXP-1" "claude-opus" now)
-      (is (= 2 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-opus" now)))
-      (is (= "H5" (some #{"H5"} (:rules (handoff-decision {:start "claude-opus" :handoffs ["codex"] :handoff-reason "r"
-                                                               :continue-ready? true :basis {} :owner {}
-                                                               :chain (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-opus" now)
-                                                               :targets #{"codex"}}))))
-          "the third handoff after the approval is refused"))))
+        path (str state "/transitions/BOXP-1.edn")
+        both #{"CD-01" "CD-02"}
+        commit! (fn [run from to ids]
+                  (put-record! path :run {:run-id run :agent from})
+                  (commit-transition! "BOXP-1" run {:kind :handoff :chain {:basis-ids (vec (sort ids)) :entry {:from from :to to :run run}}})
+                  (put-record! path :apply nil))]
+    (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)]
+      (testing "added after the commit read: the Owner's new instruction starts the chain again"
+        (spit path (pr-str {:chain {:entries [{:from "codex" :to "codex-sol" :run "r1"}] :basis-ids ["CD-01"]}}))
+        (commit! "r2" "codex-sol" "claude-fable" #{"CD-01"})
+        (is (true? (write-assignment-run! "BOXP-1" "r3" "claude-fable" nil both)))
+        (is (= 0 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" both))))
+      (testing "added before the commit read: counted with it, the limit holds"
+        (spit path (pr-str {:chain {:entries [{:from "codex" :to "codex-sol" :run "r1"}] :basis-ids ["CD-01"]}}))
+        (commit! "r2" "codex-sol" "claude-fable" both)
+        (is (true? (write-assignment-run! "BOXP-1" "r3" "claude-fable" nil both)))
+        (is (= 2 (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" both)))
+        (is (= "H5" (some #{"H5"} (:rules (handoff-decision {:start "claude-fable" :handoffs ["codex"] :handoff-reason "r"
+                                                                 :continue-ready? true :basis {} :owner {}
+                                                                 :chain (effective-handoff-chain (read-handoff-chain "BOXP-1") "claude-fable" both)
+                                                                 :targets #{"codex"}}))))
+            "the third handoff is refused")))))
 
 (deftest own-run-note-update-keeps-the-card-assignee
   (let [{:keys [vault]} (resume-fixture)
@@ -655,20 +694,22 @@
 (defn forbid-handoff! [ticket]
   (spit ticket (add-condition (slurp ticket) "制約" "引き継ぎ不可（本人）" "hermes-agent")))
 
-(deftest owner-rule-added-after-the-plan-stops-the-handoff
+;; BOXP-950 (spec T3, example 2; replaces (m)): a 引き継ぎ不可 added after the
+;; commit is a later instruction. Wherever the stop falls, the committed
+;; handoff is finished as written: never replaced by a Blocked one, and the
+;; Notes never carry both the handoff and a refusal.
+(deftest owner-rule-added-after-the-commit-does-not-take-the-handoff-back
   (doseq [window [:before-the-card :between-card-and-ticket :ticket-write-failed :exception-path]]
     (testing window
       (let [{:keys [vault state]} (resume-fixture)
-            record (str state "/assignment-runs/BOXP-1.edn")
+            record (str state "/transitions/BOXP-1.edn")
             board (str vault "/Boards/Task Board.md") ticket (str vault "/Tickets/BOXP-1.md")
-            events (atom [])
             real-move move-card!]
-        (fs/create-dirs (str state "/handoff-chains"))
-        (spit (str state "/handoff-chains/BOXP-1.edn") (pr-str {:entries [{:from "codex" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []}))
-        (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+        (put-record! record :chain {:entries [{:from "codex" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []})
+        (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
         (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
                       record-task-board-event! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)
-                      record-task-board-event-strict! (fn [& a] (swap! events conj a))]
+                      record-task-board-event-strict! (fn [& _] nil)]
           (binding [*err* (java.io.StringWriter.)]
             (mark-run! "BOXP-1" "r1" :succeeded {:handoff {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2}})
             (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2 :basis-ids #{}})
@@ -676,46 +717,52 @@
               (:before-the-card :exception-path) (forbid-handoff! ticket)
               :between-card-and-ticket
               (with-redefs [move-card! (fn [& a] (apply real-move a) (forbid-handoff! ticket))]
-                (is (false? (finish-planned-handoff! "BOXP-1" "r1"))))
+                (is (true? (finish-planned-handoff! "BOXP-1" "r1"))))
               :ticket-write-failed
               (with-redefs [update-frontmatter! (fn [& _] (throw (ex-info "stop" {})))]
                 (is (false? (finish-planned-handoff! "BOXP-1" "r1")))
                 (forbid-handoff! ticket)))
-            (is (true? (if (= window :exception-path)
-                         (finish-planned-handoff! "BOXP-1" "r1")
-                         (resume-assignment-check! "BOXP-1" {:run-id "r2"}))))
-            (is (re-find #"(?m)^assignee: boxp$" (slurp ticket)))
-            (is (re-find #"(?m)^status: blocked$" (slurp ticket)))
-            (is (re-find #"## Blocked\n+- \[ \] \[\[Tickets/BOXP-1\|[^\n]*assignee::boxp" (slurp board)))
-            (is (= (second (re-find #"rev::(\S+)" (slurp board))) (second (re-find #"(?m)^board_rev: (\S+)" (slurp ticket)))))
-            (is (not (str/includes? (slurp board) "rev-c")))
-            (is (= ["r0"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the unmade handoff is not counted")
-            (is (nil? (:handoff (read-edn-file (fs/path (run-dir "BOXP-1" "r1") "summary.edn") {}))))
-            (is (not (str/includes? (slurp ticket) (handoff-note-marker "BOXP-1" "r1"))))
-            (is (= 1 (count (re-seq #"category=assignment-handoff-refused" (slurp ticket)))))
-            (is (= 1 (count @events)))
-            (is (not (fs/exists? record)))))))))
+            (when (run-left? record)
+              (is (true? (if (= window :exception-path)
+                           (finish-planned-handoff! "BOXP-1" "r1")
+                           (resume-assignment-check! "BOXP-1" {:run-id "r2"})))))
+            (is (re-find #"(?m)^assignee: claude-fable$" (slurp ticket)))
+            (is (re-find #"(?m)^status: ready$" (slurp ticket)))
+            (is (re-find #"(?m)^board_rev: rev-c$" (slurp ticket)))
+            (is (str/includes? (slurp board) "assignee::claude-fable rev::rev-c"))
+            (is (= ["r0" "r1"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the committed handoff is counted")
+            (is (= "claude-fable" (get-in (read-edn-file (fs/path (run-dir "BOXP-1" "r1") "summary.edn") {}) [:handoff :to])))
+            (is (= 1 (count (re-seq (re-pattern (java.util.regex.Pattern/quote (handoff-note-marker "BOXP-1" "r1"))) (slurp ticket)))))
+            (is (not (str/includes? (slurp ticket) "assignment-handoff-refused")) "no refusal next to the handoff")
+            (is (not (run-left? record)))
+            (testing "the 引き継ぎ不可 applies to the next handoff (H4)"
+              (is (some #{"H4"} (:rules (handoff-decision {:start "claude-fable" :handoffs ["codex"] :handoff-reason "r"
+                                                           :continue-ready? true :basis {} :chain 0
+                                                           :owner (handoff-owner-rules (slurp ticket)) :targets #{"codex"}})))))))))))
 
-(deftest cancelled-approval-after-the-plan-stops-the-direct-handoff
-  (doseq [[label change! expected]
-          [["kept" identity "claude-fable"]
-           ["cancelled" #((todos 'conditions-cancel) % {:source "hermes-agent" :reason "撤回"} "CD-01") "boxp"]
-           ["forbidden" #(add-condition % "制約" "引き継ぎ不可" "hermes-agent") "boxp"]]]
+(deftest owner-condition-change-after-a-committed-direct-handoff
+  ;; Spec T3: an approved direct change (row 3) committed before the Owner
+  ;; cancels its approval or forbids handoffs is finished as committed.
+  (doseq [[label change!]
+          [["kept" identity]
+           ["cancelled" #((todos 'conditions-cancel) % {:source "hermes-agent" :reason "撤回"} "CD-01")]
+           ["forbidden" #(add-condition % "制約" "引き継ぎ不可" "hermes-agent")]]]
     (testing label
       (let [{:keys [vault state]} (resume-fixture)
-            record (str state "/assignment-runs/BOXP-1.edn")
+            record (str state "/transitions/BOXP-1.edn")
             ticket (str vault "/Tickets/BOXP-1.md")]
         (spit ticket (add-condition (slurp ticket) "承認" "引き継ぎ先: claude-fable" "hermes-agent" :reply-id "r1"))
-        (spit record (pr-str {:run-id "r1" :agent "codex-sol" :start-rev nil
+        (spit record (pr-str {:run {:run-id "r1" :agent "codex-sol" :start-rev nil}
                               :apply {:kind :handoff :rev "rev-c" :status "in-progress" :assignee "claude-fable" :seen {}
                                       :chain {:start "codex-sol" :basis-ids ["CD-01"]
-                                              :entry {:from "codex-sol" :to "claude-fable" :run "r1" :rev "rev-c" :direct? true}}}}))
+                                              :entry {:from "codex-sol" :to "claude-fable" :run "r1" :rev "rev-c" :direct? true}}}
+                              :chain {:entries [{:from "codex-sol" :to "claude-fable" :run "r1" :rev "rev-c" :direct? true}] :basis-ids ["CD-01"]}}))
         (spit ticket (change! (slurp ticket)))
         (with-redefs [vault (constantly vault) root (constantly state)
                       record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
           (binding [*err* (java.io.StringWriter.)]
             (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
-            (is (= expected (second (re-find #"(?m)^assignee: (\S+)$" (slurp ticket)))))))))))
+            (is (= "claude-fable" (second (re-find #"(?m)^assignee: (\S+)$" (slurp ticket)))))))))))
 
 (deftest unreadable-chain-is-an-ordinary-h5-refusal
   (is (= {:kind :handoff-refused :to "codex" :rules ["H5"]}
@@ -748,7 +795,7 @@
   (let [{:keys [vault state]} (resume-fixture)
         ticket (str vault "/Tickets/BOXP-1.md") board (str vault "/Boards/Task Board.md")
         started (atom []) real-acquire acquire-lock!]
-    (fs/delete (str state "/assignment-runs/BOXP-1.edn"))
+    (fs/delete (str state "/transitions/BOXP-1.edn"))
     (spit board (str/replace (slurp board) #"(?s)## Ready.*## Blocked"
                              "## Ready\n- [ ] [[Tickets/BOXP-1|BOXP-1: t]] #ticket status::ready assignee::codex-sol\n\n## In Progress\n\n## Blocked"))
     (spit ticket (str/replace (slurp ticket) "status: in-progress" "status: ready"))
@@ -779,7 +826,7 @@
 
 (deftest refused-handoff-block-is-planned-first
   (let [{:keys [vault state]} (resume-fixture)
-        record (str state "/assignment-runs/BOXP-1.edn")
+        record (str state "/transitions/BOXP-1.edn")
         ticket (str vault "/Tickets/BOXP-1.md") board (str vault "/Boards/Task Board.md")
         t {:kind :handoff-refused :from "codex-sol" :to "codex" :rules ["H5"]}
         events (atom [])
@@ -787,7 +834,7 @@
     (doseq [stop [:before-notes :ticket-write]]
       (testing stop
         (spit board fixture-board) (spit ticket fixture-ticket) (reset! events [])
-        (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+        (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
         (with-redefs [vault (constantly vault) root (constantly state)
                       record-task-board-event! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)
                       record-task-board-event-strict! (fn [& a] (swap! events conj a))]
@@ -809,7 +856,7 @@
                 (is (= :blocked (:status summary)))
                 (is (= "assignment-handoff-refused" (:blocker-category summary)))
                 (is (str/includes? (str (:blocker-reason summary)) "H5")))
-              (is (not (fs/exists? record))))))))))
+              (is (not (run-left? record))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; codex review of arch#16000 (seventh round). Expected values come from spec.md
@@ -824,7 +871,7 @@
   (testing "no sink carries the free text: plan, chain, Notes, summary"
     (let [{:keys [vault state]} (resume-fixture)
           secret "青空の合言葉" t {:from "codex-sol" :to "claude-fable" :reason (str "利用枠: パスワード " secret) :chain 1 :basis-ids #{}}]
-      (spit (str state "/assignment-runs/BOXP-1.edn") "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+      (put-record! (str state "/transitions/BOXP-1.edn") :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
       (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
                     record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
         (plan-handoff! "BOXP-1" "r1" "rev-c" t)
@@ -841,8 +888,7 @@
 
 (deftest handoff-received-prompt-carries-the-reason
   (let [dir (str (fs/create-temp-dir))
-        put! #(spit (str dir "/handoff-chains/BOXP-1.edn") (pr-str {:entries % :basis-ids []}))]
-    (fs/create-dirs (str dir "/handoff-chains"))
+        put! #(put-record! (str dir "/transitions/BOXP-1.edn") :chain (identity {:entries % :basis-ids []}))]
     (with-redefs [root (constantly dir)]
       (put! [{:from "claude-opus" :to "codex" :run "r1" :reason "利用枠"}])
       (let [p (str (handoff-received-prompt "BOXP-1" "codex" ""))]
@@ -855,32 +901,6 @@
         (put! [{:from "claude-opus" :to "codex" :run "r1" :reason "利用枠"} {:from "codex" :to "codex-sol" :run "r2" :direct? true}])
         (is (str/includes? (str (handoff-received-prompt "BOXP-1" "codex-sol" "")) "(reason: 票の担当の直接変更, chain 1/2"))))))
 
-(deftest refused-plan-stop-keeps-the-blocked-summary
-  ;; (u): a stop right after the replacing Blocked plan was saved.
-  (let [{:keys [vault state]} (resume-fixture)
-        ticket (str vault "/Tickets/BOXP-1.md")
-        summary #(read-edn-file (fs/path (run-dir "BOXP-1" "r1") "summary.edn") {})
-        real-save save-assignment-run!]
-    (doseq [status [:succeeded :superseded]]
-      (spit ticket base-ticket)
-      (spit (str state "/assignment-runs/BOXP-1.edn") "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
-      (fs/delete-tree (str state "/handoff-chains"))
-      (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
-                    record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
-        (binding [*err* (java.io.StringWriter.)]
-          (mark-run! "BOXP-1" "r1" status {:result "continue"})
-          (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 1 :basis-ids #{}})
-          (forbid-handoff! ticket)
-          (with-redefs [save-assignment-run! (fn [id record] (real-save id record)
-                                               (when (= "blocked" (get-in record [:apply :status])) (throw (ex-info "stop" {}))))]
-            (is (false? (finish-planned-handoff! "BOXP-1" "r1"))))
-          (is (= status (:status (summary))))
-          (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
-          (is (re-find #"(?m)^status: blocked$" (slurp ticket)))
-          (is (= :blocked (:status (summary))))
-          (is (= "assignment-handoff-refused" (:blocker-category (summary))))
-          (is (str/includes? (str (:blocker-reason (summary))) "H4")))))))
-
 ;; ---------------------------------------------------------------------------
 ;; codex review of arch#16000 (eighth round). Expected values come from spec.md
 ;; (v) and (x), not from the implementation.
@@ -889,8 +909,7 @@
   ;; (v): an approved direct change is a handoff for its target even when it
   ;; does not count toward the chain (chain 0).
   (let [dir (str (fs/create-temp-dir))
-        put! #(spit (str dir "/handoff-chains/BOXP-1.edn") (pr-str {:entries % :basis-ids ["CD-01"]}))]
-    (fs/create-dirs (str dir "/handoff-chains"))
+        put! #(put-record! (str dir "/transitions/BOXP-1.edn") :chain (identity {:entries % :basis-ids ["CD-01"]}))]
     (with-redefs [root (constantly dir)]
       (put! [{:from "claude-opus" :to "codex" :run "r1" :direct? true}])
       (let [p (str (handoff-received-prompt "BOXP-1" "codex" "- CD-01【承認】引き継ぎ先: codex\n"))]
@@ -903,12 +922,12 @@
   ;; (x): the Owner event of a planned Blocked transition is part of the
   ;; transition: a failed write keeps the plan, and the next lock records it.
   (let [{:keys [vault state]} (resume-fixture)
-        record (str state "/assignment-runs/BOXP-1.edn")
+        record (str state "/transitions/BOXP-1.edn")
         ticket (str vault "/Tickets/BOXP-1.md")
         t {:kind :handoff-refused :from "codex-sol" :to "codex" :rules ["H5"]}
         events (atom [])
         outbox-up? (atom false)]
-    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+    (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
     (with-redefs [vault (constantly vault) root (constantly state)
                   record-task-board-event! (fn [& a] (swap! events conj [:best-effort a])) record-ai-ops-event! (fn [& _] nil)
                   record-task-board-event-strict! (fn [& a] (if @outbox-up? (swap! events conj [:strict a])
@@ -921,13 +940,13 @@
           (is (re-find #"(?m)^status: blocked$" (slurp ticket)) "the card and the ticket are Blocked")
           (is (false? (record-planned-block-event! "BOXP-1" "r1" "in-progress" "continue" target)) "the event is still owed")
           (is (empty? @events) "no best-effort write stands in for the strict one")
-          (is (fs/exists? record) "the plan stays for the next lock")
+          (is (run-left? record) "the plan stays for the next lock")
           (reset! outbox-up? true)
           (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
           (is (= 1 (count @events)))
           (is (= :strict (ffirst @events)))
           (is (= 1 (count (re-seq #"category=assignment-handoff-refused" (slurp ticket)))) "the reason is not written twice")
-          (is (not (fs/exists? record))))))
+          (is (not (run-left? record))))))
     (testing "without a plan the event stays best effort"
       (with-redefs [record-task-board-event! (fn [& _] nil)
                     record-task-board-event-strict! (fn [& _] (throw (ex-info "must not be called" {})))]
