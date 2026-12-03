@@ -164,8 +164,17 @@ printf '%s\n' "$(output_block)" >>"$r/${tf_dir}/outputs.tf"
 commit "$r"
 run_case S10 reject "$r"
 
+# S11 edits a line that already exists in "before". The line is a fixed fixture
+# committed here, so the case does not depend on the current wif.tf (PR-D removes
+# the old identity, and its subject line with it).
 r="$(new_repo s11)"
-sed -i 's|subject = "repo:boxp/arch:\*"|subject = "repo:boxp/*"|' "$r/${tf_dir}/wif.tf"
+printf '%s\n' '' 'locals {' '  s11_existing_subject = "repo:boxp/arch:*"' '}' >>"$r/${tf_dir}/wif.tf"
+commit "$r"
+sed -i 's|s11_existing_subject = "repo:boxp/arch:\*"|s11_existing_subject = "repo:boxp/*"|' "$r/${tf_dir}/wif.tf"
+if git -C "$r" diff --quiet; then
+  echo "FAIL S11: the fixture edit changed nothing"
+  failures=$((failures + 1))
+fi
 append "$r" "$(identity)" "$(output_block)"
 commit "$r"
 run_case S11 reject "$r"
