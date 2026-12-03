@@ -1104,5 +1104,28 @@
           (is (= "prior-mismatch"
                  (:review-judgment-failure (review "CODEX_REVIEW_RESULT: clean\nCODEX_REVIEW_PRIOR: H1 | resolved | x\n")))))))))
 
+(deftest re-review-with-only-missing-evidence
+  ;; spec rule 8 (nineteenth re-review): the earlier review of this PR survives only as a
+  ;; Notes record and every run artifact is gone, so the history has gaps but no runs.
+  ;; It is still a re-review: not "first review", and untagged findings cannot be judged.
+  (with-env (str "- 2026-11-30: review-findings:abc123 レビュー未解決所見 PR " pr " head ddddddd run " r-noted ": P0/P1 1件\n")
+    (fn [{:keys [run]}]
+      (let [captured (atom nil)
+            review (fn [out]
+                     (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                                   p/process (fake-review captured out)]
+                       (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})))]
+        (testing "untagged new P2: cannot be judged"
+          (let [r (review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | 新しい問題\n")]
+            (is (false? (:ok? r)))
+            (is (= "prior-mismatch" (:review-judgment-failure r)))))
+        (testing "the prompt does not call it a first review and asks for no H1 to H0"
+          (let [in (str (get-in @captured [:opts :in]))]
+            (is (not (re-find #"first review" in)))
+            (is (not (re-find #"H1 to H0" in)))
+            (is (re-find #"missing" in))))
+        (testing "[new:unknown] P2: passes"
+          (is (:ok? (review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | [new:unknown] 新しい問題\n"))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
