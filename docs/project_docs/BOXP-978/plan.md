@@ -19,9 +19,9 @@ tfaction（v2.3.5）は `plan_file_s3` 未設定のため、plan のたびに tf
 公開 Artifacts に秘密入り plan が新たに出る移行期間を作らないため、設定（PR-B）を先に入れ、バケット（PR-A）を後に apply する。
 PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM SecureString を管理）などの plan が従来どおり json/binary を公開しうるため。
 
-1. PR-B（CI 定義変更 = 特権 plan が走らず、本人確認後にマージ）: `tfaction-root.yaml` の root に `plan_file_s3`（bucket・`tfaction_plan/`）を設定。
+1. PR-B（CI 定義変更 = 特権 plan が走らず、本人確認後にマージ）: `tfaction-root.yaml` の各 target group に `plan_file_s3`（bucket・`tfaction_plan/`）を設定（root には置かない。tfaction は wd → group → root の順に解決するため、root に置くと tfaction target にも効く）。
    `terraform/aws/tfaction` だけは `terraform/aws/**` より前の専用 target group に置き `plan_file_s3` を付けない（tfaction は最初に一致した group を使う。この target の state は IAM・S3 設定だけで秘密を含まない）。
-   ポリシーのテストを CI（path-filter）へ組み込む。
+   設定のテスト `tests/plan-file-s3/test-root-config.bb`（Q12/Q12b、tfaction.yaml を持つ全 target の実効値を確認）を同梱。
 2. PR-B マージ後〜PR-A apply 完了まで: tfaction 以外の target の plan は S3 への PutObject に失敗して止まる（tfaction v2.3.5 `src/actions/plan/run.ts` は S3 保存に失敗すると json/binary を Artifacts に上げずに終わる = fail-closed）。
    期間を短くするため、PR-A（本 PR）は gate 通過済みの状態で待たせ、PR-B マージ直後にマージする。全 target の恒久停止ではない。
 3. PR-A（本 PR）: `terraform/aws/tfaction` に
