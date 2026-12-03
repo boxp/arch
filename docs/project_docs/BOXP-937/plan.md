@@ -91,3 +91,9 @@ gate の指摘（ephemeral resource が plan JSON の `resource_changes` にも 
   Terraform 1.17.2 で `fmt -check`・`validate` を通る PR-B 想定のブロックが R0 を通ることも確認（Tailscale provider 0.30.0 は description を50字までに制限するので、PR-B の description は50字以内にする）。
 - plan 検査 R1〜R8 は、state 側の差分（別の resource の drift など）を見る第2層として残す。
 - 限界: PR-B は単独の push（他の変更と一緒にマージしない）にする必要がある。
+
+### R10: 他 resource の drift（2026-12-03 追加、gate 指摘）
+
+保存済み plan の apply は、refresh で見つかった既存 resource の drift（`resource_drift`）の更新後の値も state へ保存する。
+apply にする plan は `resource_drift` が無いか空のときだけ通し、それ以外は reject（R2 の noop の後、R3 の前に判定。noop は apply しないので影響なし）。
+テスト P39〜P41（SSM パラメータの drift を含む P1 は reject、同じ drift の P2 は noop、空配列は apply）。P39 は修正前に失敗（apply）→ 全件成功。

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for tailscale-oneshot-plan-check.sh (BOXP-937, stage 3 PR-A).
-# The expected values come from the spec examples P1-P38 and C1-C6
+# The expected values come from the spec examples P1-P41 and C1-C6
 # (Obsidian: Projects/arch-required-ci-migration/spec.md section 7), not from the script.
 # Usage: .github/scripts/test-tailscale-oneshot-plan-check.sh
 set -euo pipefail
@@ -127,6 +127,11 @@ expect P35 reject "$(jq '. + {complete: false}' <<<"$p1")"
 expect P36 reject "$(jq '. + {deferred_changes: [{reason: "provider_config_unknown", resource_change: {address: "x"}}]}' <<<"$p2")"
 expect P37 reject "$(jq '.output_changes |= with_entries(.value.importing = {id: "x"})' <<<"$p2")"
 expect P38 apply "$(jq '. + {future_side_effects: null}' <<<"$p1")"
+# R10: drift of other resources is written to the state by apply, so an apply plan must have none.
+ssm_drift='[{"address":"aws_ssm_parameter.subnet_router_auth_key","mode":"managed","type":"aws_ssm_parameter","name":"subnet_router_auth_key","change":{"actions":["update"],"before":{"value":"old"},"after":{"value":"new"}}}]'
+expect P39 reject "$(jq --argjson d "$ssm_drift" '. + {resource_drift: $d}' <<<"$p1")"
+expect P40 noop "$(jq --argjson d "$ssm_drift" '. + {resource_drift: $d}' <<<"$p2")"
+expect P41 apply "$(jq '. + {resource_drift: []}' <<<"$p1")"
 
 # R7: the client ID printed after apply (tailscale-oneshot-client-id.sh).
 client_id_script="${script_dir}/tailscale-oneshot-client-id.sh"

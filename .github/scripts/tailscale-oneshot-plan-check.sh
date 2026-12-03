@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check the plan of the one-time Tailscale identity job in apply.yaml (BOXP-937, stage 3 PR-A).
-# Spec: Obsidian Projects/arch-required-ci-migration/spec.md section 7 (rules R1-R6, fail-closed).
+# Spec: Obsidian Projects/arch-required-ci-migration/spec.md section 7 (rules R1-R6 and R10, fail-closed).
 #
 # Inputs (environment):
 #   PLAN_JSON         path to `terraform show -json <planfile>` output
@@ -86,6 +86,12 @@ output_count="$(jq 'length' <<<"$outputs")"
 # R2: nothing to change (already created). The workflow still checks the state (R8).
 if [ "$resource_count" -eq 0 ] && [ "$output_count" -eq 0 ]; then
   decide noop "no resource or output changes"
+fi
+
+# R10: applying a saved plan also writes the refreshed values of drifted resources to the
+# state, so an apply plan must have no drift (a noop applies nothing and is not affected).
+if ! jq -e '.resource_drift == null or .resource_drift == []' "$PLAN_JSON" >/dev/null; then
+  decide reject "the plan has drift of existing resources: $(jq -c '[.resource_drift[]? | {address, actions: .change.actions}]' "$PLAN_JSON")"
 fi
 
 # R3: exactly one change, the creation of the expected federated identity.
