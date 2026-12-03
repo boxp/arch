@@ -9,12 +9,12 @@ name: Test Hermes Agent Candidate Image
 #   LLM and Telegram replaced by a loopback stub and --network none;
 # - judges the lab evidence with check-stage2.bb (any NG fails the job).
 #
-# Merge gate: test.yaml (pull_request_target) calls this workflow as the job
+# Merge gate: test.yaml (pull_request, BOXP-937) calls this workflow as the job
 # `hermes-agent-candidate` when a PR changes docker/hermes-agent/** (wc-path-filter.yaml:
 # hermes-agent-candidate). The required check `status-check` fails when that job fails
 # or is cancelled (a timeout is reported as cancelled), and enable-auto-merge enables
-# auto-merge only when the job succeeded. That run uses this file as it is on the base
-# branch, so a PR cannot turn the checks off for itself.
+# auto-merge only when the job succeeded. Since BOXP-937 that run uses this file as it is
+# in the PR; a PR that changes it is a CI definition change (owner-confirmed merge).
 # The pull_request trigger below runs only when this file changes, to try the changed
 # definition before it is merged. It is not the required check.
 #
