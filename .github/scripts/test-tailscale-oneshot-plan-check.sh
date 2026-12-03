@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for tailscale-oneshot-plan-check.sh (BOXP-937, stage 3 PR-A).
-# The expected values come from the spec examples P1-P27 and C1-C6
+# The expected values come from the spec examples P1-P38 and C1-C6
 # (Obsidian: Projects/arch-required-ci-migration/spec.md section 7), not from the script.
 # Usage: .github/scripts/test-tailscale-oneshot-plan-check.sh
 set -euo pipefail
@@ -115,6 +115,18 @@ expect P24 reject "$(jq '.configuration.root_module.resources = [{address: "tail
 expect P25 reject "$(jq '. + {action_invocations: [{address: "action.local_command.run", type: "local_command", name: "run"}]}' <<<"$p1")"
 expect P26 reject "$(jq '. + {deferred_action_invocations: [{action_invocation: {address: "action.local_command.run"}, reason: "deferred_prereq"}]}' <<<"$p1")"
 expect P27 reject "$(jq '.configuration.root_module.module_calls = {child: {module: {resources: [{address: "terraform_data.x", mode: "managed", type: "terraform_data", name: "x", provisioners: [{type: "local-exec"}]}]}}}' <<<"$p1")"
+p2="$(plan "[${existing_noop}]" "$out_existing_noop")"
+expect P28 reject "$(jq '. + {action_invocations: [{address: "action.local_command.run", type: "local_command", name: "run"}]}' <<<"$p2")"
+expect P29 reject "$(jq '.configuration.root_module.resources = [{address: "terraform_data.x", mode: "managed", type: "terraform_data", name: "x", provisioners: [{type: "local-exec"}]}]' <<<"$p2")"
+expect P30 reject "$(jq '. + {deferred_action_invocations: [{action_invocation: {address: "action.local_command.run"}, reason: "deferred_prereq"}]}' <<<"$p2")"
+expect P31 reject "$(jq '. + {future_side_effects: [{address: "x"}]}' <<<"$p1")"
+expect P32 reject "$(jq '. + {future_side_effects: [{address: "x"}]}' <<<"$p2")"
+expect P33 reject "$(jq '.resource_changes[0].deposed = "00000001"' <<<"$p2")"
+expect P34 reject "$(with_new_identity '.change.generated_config = "resource \"x\" \"y\" {}"')"
+expect P35 reject "$(jq '. + {complete: false}' <<<"$p1")"
+expect P36 reject "$(jq '. + {deferred_changes: [{reason: "provider_config_unknown", resource_change: {address: "x"}}]}' <<<"$p2")"
+expect P37 reject "$(jq '.output_changes |= with_entries(.value.importing = {id: "x"})' <<<"$p2")"
+expect P38 apply "$(jq '. + {future_side_effects: null}' <<<"$p1")"
 
 # R7: the client ID printed after apply (tailscale-oneshot-client-id.sh).
 client_id_script="${script_dir}/tailscale-oneshot-client-id.sh"

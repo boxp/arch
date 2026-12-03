@@ -67,6 +67,10 @@ PR-A は `apply.yaml` に一回限りの job `tailscale-oneshot-add` を足す�
   provisioner・Terraform actions の起動を含む plan は reject（R6）。apply 後に表示する client ID は output でなく state の resource の `id` から取り、
   機密でない output の値と一致するときだけ表示（R7、`.github/scripts/tailscale-oneshot-client-id.sh`）。
   `wc-path-filter.yaml` で PR ごとに実行し、job 内でも apply 前に実行する。
+  3回続いた同一ファイルの指摘（moved/import、provisioner/actions、actions だけの plan が noop で素通り）は「副作用を列挙して拒否し、列挙外と noop 判定の前段を素通りさせる」同じ原因と判断し、
+  検査を fail-closed に改めた: plan 全体の検査（errored/complete、トップレベルと各変更のキーを既知の許可リストに限定、provisioner/actions/deferred）を全て noop 判定より前に置く（R1・R6→R2）。
+  P28〜P38 は修正前 10件失敗 → 全件成功。Terraform 1.17.2 の実 plan（terraform_data）で noop/create が許可リストを通り、moved が reject されることも確認。
+  apply 後に中断した再実行（noop）でも既存 state に R7 を当てて client ID を出す（R8、job の表示 step を apply と noop の両方で実行）。
 - Lean / TLA+: 使わない（状態を持たない入力→出力の関数で、例の直接テストで規則を全て確かめられる）。
 
 マージは CI 定義の変更なので本人確認（D-4）。この PR 単体では何も作られない（PR-B のマージまで job は動かない）。

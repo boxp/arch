@@ -235,7 +235,7 @@ jobs:
   # not run terraform for this target). It plans with main's code, applies the saved plan
   # only when the plan creates exactly that identity and its output and nothing else
   # (.github/scripts/tailscale-oneshot-plan-check.sh, spec section 7), and prints the
-  # non-secret client ID to the job summary.
+  # non-secret client ID from the state to the job summary (also on a noop rerun, R8).
   tailscale-oneshot-add:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -314,8 +314,18 @@ jobs:
         run: |
           set -euo pipefail
           terraform apply -input=false -lock-timeout=5m "${RUNNER_TEMP}/oneshot.tfplan" >/dev/null
-          # R7: the id comes from the applied resource in the state, not from the output
-          # expression (the plan cannot tell .id from a truncated value).
+
+      # R7/R8: runs after an apply and also on a noop, so a rerun after an apply that was
+      # interrupted before printing still checks the saved state and prints the ID.
+      # The id comes from the resource in the state, not from the output expression (the
+      # plan cannot tell .id from a truncated value); a mismatch fails the job.
+      - name: Print the client ID from the state
+        if: steps.gate.outputs.run == 'true' && (steps.check.outputs.decision == 'apply' || steps.check.outputs.decision == 'noop')
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          set -euo pipefail
           terraform show -json >"${RUNNER_TEMP}/oneshot-state.json"
           client_id="$(STATE_JSON="${RUNNER_TEMP}/oneshot-state.json" "${GITHUB_WORKSPACE}/.github/scripts/tailscale-oneshot-client-id.sh")"
-          echo "New TAILSCALE_WIF_CI_PLAN_CLIENT_ID (not secret): \`${client_id}\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "TAILSCALE_WIF_CI_PLAN_CLIENT_ID (not secret, decision=${DECISION}): \`${client_id}\`" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          DECISION: ${{ steps.check.outputs.decision }}
