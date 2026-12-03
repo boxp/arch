@@ -1,15 +1,26 @@
 ---
 name: Path filter
+# BOXP-937: test.yaml runs on pull_request. This job runs without secrets (fork PRs get
+# none), lists the changed files of the run's merge commit with git and decides
+# whether the privileged jobs of test.yaml may run (.github/scripts/ci-trust-decision.sh).
 on:
   workflow_call:
-    secrets:
-      gh_app_id:
-        required: false
-      gh_app_private_key:
-        required: false
     outputs:
       merge_commit_sha:
         value: ${{jobs.path-filter.outputs.merge_commit_sha}}
+      privileged:
+        description: true only for a PR from this repository that does not change a CI definition
+        value: ${{jobs.path-filter.outputs.privileged}}
+      guard:
+        description: pass or fail (ci-definition-guard fails status-check on fail)
+        value: ${{jobs.path-filter.outputs.guard}}
+      guard_message:
+        value: ${{jobs.path-filter.outputs.guard_message}}
+      auto_merge_hold:
+        description: true for a Renovate PR whose auto-merge judgement cannot run
+        value: ${{jobs.path-filter.outputs.auto_merge_hold}}
+      ci-definition:
+        value: ${{jobs.path-filter.outputs.ci-definition}}
       update-aqua-checksums:
         value: ${{jobs.path-filter.outputs.update-aqua-checksums}}
       renovate-config-validator:
@@ -34,9 +45,16 @@ jobs:
     # Get changed files to filter jobs
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions: {}
+    permissions:
+      contents: read # Check out the merge commit and the decision scripts
     outputs:
-      merge_commit_sha: ${{steps.pr.outputs.merge_commit_sha}}
+      # pull_request: github.sha is the merge commit (refs/pull/N/merge).
+      merge_commit_sha: ${{github.sha}}
+      privileged: ${{steps.decide.outputs.privileged}}
+      guard: ${{steps.decide.outputs.guard}}
+      guard_message: ${{steps.decide.outputs.guard_message}}
+      auto_merge_hold: ${{steps.decide.outputs.auto_merge_hold}}
+      ci-definition: ${{steps.changes.outputs.ci-definition}}
       update-aqua-checksums: ${{steps.changes.outputs.update-aqua-checksums}}
       renovate-config-validator: ${{steps.changes.outputs.renovate-config-validator}}
       conftest-verify: ${{steps.changes.outputs.conftest-verify}}
@@ -47,86 +65,41 @@ jobs:
       model-replay: ${{steps.changes.outputs.model-replay}}
       hermes-agent-candidate: ${{steps.changes.outputs.hermes-agent-candidate}}
     steps:
-      - name: Generate token
-        id: token
-        uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          app_id: ${{secrets.gh_app_id}}
-          private_key: ${{secrets.gh_app_private_key}}
-          # pull_requests:read - Get a pull request and list changed files
-          permissions: >-
-            {
-              "pull_requests": "read"
-            }
-          repositories: >-
-            ["${{github.event.repository.name}}"]
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
+          # The merge commit and its two parents (ci-changed-files.sh diffs HEAD^1..HEAD).
+          ref: ${{github.sha}}
+          fetch-depth: 2
 
-      - uses: suzuki-shunsuke/get-pr-action@b002e41164d7a39586b41f17f9caca4e98a1efe4 # v0.1.0
-        id: pr
-        with:
-          github_token: ${{steps.token.outputs.token}}
+      # BOXP-937: the changed paths come from the merge commit of this run (github.sha,
+      # the same commit on a re-run), not from the changed-files API (current PR diff,
+      # at most 3,000 files). Spec: arch-required-ci-migration/spec.md section 2a.
+      - name: Test the changed-files script
+        run: .github/scripts/test-ci-changed-files.sh
 
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+      - name: List the changed paths of the merge commit
         id: changes
-        with:
-          token: ${{steps.token.outputs.token}}
-          filters: |
-            update-aqua-checksums:
-              - aqua/**
-              - .github/workflows/test.yaml
-              - .github/workflows/wc-update-aqua-checksums.yaml
+        run: .github/scripts/ci-changed-files.sh
+        env:
+          EXPECTED_SHA: ${{github.sha}}
 
-            renovate-config-validator:
-              - renovate.json5
-              - .github/workflows/test.yaml
-              - .github/workflows/wc-renovate-config-validator.yaml
+      # BOXP-937: status-check needs every job and fails on a cancelled one (spec 4a, S1-S2).
+      - name: Test the aggregation of status-check
+        run: .github/scripts/test-status-check-needs.sh
 
-            conftest-verify:
-              - "**.rego"
-              - aqua/imports/conftest.yaml
-              - .github/workflows/wc-conftest-verify.yaml
-              - .github/workflows/test.yaml
+      # The expected values of these tests come from the spec (examples E1-E9).
+      - name: Test the decision script
+        run: .github/scripts/test-ci-trust-decision.sh
 
-            opa-fmt:
-              - "**.rego"
-              - .github/workflows/wc-opa-fmt.yaml
-              - .github/workflows/test.yaml
-              - aqua/imports/opa.yaml
-
-            ghalint:
-              - .github/workflows/*
-              - aqua/imports/ghalint.yaml
-
-            test-ansible:
-              - ansible/**
-              - .github/workflows/test-ansible.yml
-              - .github/workflows/test.yaml
-
-            # Lean models of the Task Board runner: proofs and generated sequences.
-            lock-model:
-              - tests/codex-workspace/lock-model/**
-              - tests/codex-workspace/gate-budget-model/**
-              - tests/codex-workspace/wait-model/**
-              - .github/workflows/test-task-board-lock-model.yml
-              - .github/workflows/wc-path-filter.yaml
-              - .github/workflows/test.yaml
-
-            # Replay of the generated sequences against the runner: also when the
-            # implementation or a replay test changes.
-            model-replay:
-              - tests/codex-workspace/lock-model/**
-              - tests/codex-workspace/gate-budget-model/**
-              - tests/codex-workspace/wait-model/**
-              - tests/codex-workspace/task-board-lock-trace-test.bb
-              - tests/codex-workspace/task-board-gate-budget-trace-test.bb
-              - tests/codex-workspace/task-board-wait-trace-test.bb
-              - docker/codex-workspace/task-board/**
-              - .github/workflows/test-task-board-lock-model.yml
-              - .github/workflows/wc-path-filter.yaml
-              - .github/workflows/test.yaml
-
-            # BOXP-763: build the Hermes Agent candidate image and run the lolice notify
-            # lab on it (merge gate of the Renovate updates of the upstream image).
-            hermes-agent-candidate:
-              - docker/hermes-agent/**
-              - .github/workflows/test-hermes-agent-candidate.yml
+      - name: Decide whether the privileged jobs may run
+        id: decide
+        run: .github/scripts/ci-trust-decision.sh
+        env:
+          SAME_REPO: ${{github.event.pull_request.head.repo.full_name == github.repository}}
+          CI_DEFINITION: ${{steps.changes.outputs.ci-definition}}
+          TERRAFORM: ${{steps.changes.outputs.terraform}}
+          RENOVATE: ${{github.event.pull_request.user.login == 'renovate[bot]'}}

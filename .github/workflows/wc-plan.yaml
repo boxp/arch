@@ -222,7 +222,7 @@ jobs:
       # when the plan failed or was skipped so that the result of a re-run
       # overwrites the result of an earlier attempt.
       - name: Record plan result for auto-merge decision
-        if: always() && github.event_name == 'pull_request_target'
+        if: always() && github.event_name == 'pull_request'
         id: plan_result
         run: |
           set -euo pipefail
@@ -248,7 +248,7 @@ jobs:
       - name: Disable auto-merge unless the plan has no changes
         if: |
           always() &&
-          github.event_name == 'pull_request_target' &&
+          github.event_name == 'pull_request' &&
           github.event.pull_request.user.login == 'renovate[bot]' &&
           !(steps.plan.outcome == 'success' && steps.plan.outputs.detailed_exitcode == '0')
         run: |
@@ -276,7 +276,7 @@ jobs:
       - name: Create Renovate plan follow-up PR
         if: |
           failure() &&
-          github.event_name == 'pull_request_target' &&
+          github.event_name == 'pull_request' &&
           github.event.pull_request.user.login == 'renovate[bot]'
         run: ${{ github.workspace }}/.github/scripts/create-renovate-plan-follow-up-pr.sh
         env:
