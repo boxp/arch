@@ -2455,8 +2455,10 @@ test_review_mixed_findings_retry_targets_only_blocking() {
   assert_file_contains "${tmp}/worker-prompt" 'Severity policy \(BOXP-377\)'
   assert_file_contains "${tmp}/worker-prompt" 'codex-review-boxp__example-123-blocking.md'
   assert_file_not_contains "${tmp}/worker-prompt" 'optional wording'
-  # BOXP-935: the re-review itself receives every earlier finding, P2 included.
-  assert_file_contains "${tmp}/review-prompt" 'H2 \[P2\] x — optional wording'
+  # BOXP-935: the re-review itself receives every earlier finding, P2 included. An ASCII
+  # word the same prompt does not otherwise contain (the location `x`) becomes ▇, words
+  # the prompt already holds stay (BOXP-952 plan Y).
+  assert_file_contains "${tmp}/review-prompt" '^- H2 \[P2\] ▇ — optional wording$'
 }
 
 # BOXP-621: every invalid review output takes the same path (blocked, reason name only,
