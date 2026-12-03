@@ -8776,12 +8776,12 @@
           (append-note-once! ticket-id marker (:note target))))))
 
 (defn finish-planned-handoff!
-  "The exception path of a run whose handoff or Done was committed (spec T3):
-  write the same target. Returns true when written (the record is then gone); false keeps the
+  "The exception path of a run whose handoff was committed (spec T3): write the
+  same target. Returns true when written (the record is then gone); false keeps the
   record for the next lock."
   [ticket-id run-id]
   (let [record (read-assignment-run ticket-id)]
-    (when (and (= run-id (:run-id record)) (#{:handoff :done} (get-in record [:apply :kind])))
+    (when (and (= run-id (:run-id record)) (= :handoff (get-in record [:apply :kind])))
       (try (apply-resume-transition! ticket-id record (:apply record))
            true
            (catch Exception e
@@ -9799,6 +9799,13 @@
                        (result-marker (try (slurp (str (fs/path (run-dir ticket-id (:run-id lock)) "last-message.md")))
                                            (catch Exception _ nil))))
                   (let [run-id (:run-id lock)
+                        ;; BOXP-950 (spec T6): the Owner settles a result the Board could
+                        ;; not take (D2), so a Done committed by this run is not finished
+                        ;; by the resume check either: its target goes (the chain stays).
+                        _ (try (drop-done-target! ticket-id run-id)
+                               (catch Exception de
+                                 (log! (str "WARN: the Done target of " ticket-id " could not be removed: "
+                                            (sanitize-blocker-reason (.getMessage de))))))
                         summary-path (fs/path (run-dir ticket-id run-id) "summary.edn")
                         previous (read-edn-file summary-path {})
                         ;; The applied result (a TODO gate may have turned done /
@@ -9822,18 +9829,26 @@
                                                    "結果は最終ではないため、カードが1枚に戻れば In Progress から続行する。")))
                          (catch Exception ne (log! (str "transition-pending note failed: " (.getMessage ne))))))
 
-                  ;; BOXP-918 / BOXP-950 (spec T3): a handoff or Done committed before
-                  ;; the writes is finished with the same target and revision (never
+                  ;; BOXP-918 / BOXP-950 (spec T3): a handoff committed before the
+                  ;; writes is finished with the same target and revision (never
                   ;; judged again, never written back to the start assignee).
                   (let [rec (read-assignment-run ticket-id)]
-                    (and (= (:run-id lock) (:run-id rec)) (#{:handoff :done} (get-in rec [:apply :kind]))))
+                    (and (= (:run-id lock) (:run-id rec)) (= :handoff (get-in rec [:apply :kind]))))
                   (do (log! (str "run " (:run-id lock) " for " ticket-id " failed (" (sanitize-blocker-reason (.getMessage e))
                                  ") after its handoff was planned; finishing the handoff"))
                       (when (finish-planned-handoff! ticket-id (:run-id lock))
                         (reset! assignment-settled? true)))
 
                   :else
-                  (let [;; BOXP-826 (codex review of arch#15920): a newer revision
+                  (let [;; BOXP-950 (spec T6): a failure of the completion is Blocked as
+                        ;; before, so a Done committed by this run did not happen: its
+                        ;; target goes first (the chain stays). A failed write keeps the
+                        ;; record for the resume check.
+                        _ (try (drop-done-target! ticket-id (:run-id lock))
+                               (catch Exception de
+                                 (log! (str "WARN: the Done target of " ticket-id " could not be removed: "
+                                            (sanitize-blocker-reason (.getMessage de))))))
+                        ;; BOXP-826 (codex review of arch#15920): a newer revision
                         ;; does not end the run as superseded on its own; the
                         ;; assignee is compared with the one written with that
                         ;; revision first, as on the normal end.
