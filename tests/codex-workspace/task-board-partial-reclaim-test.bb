@@ -143,6 +143,11 @@
       (let [co (plain "BOXP-25")] (sh co "git" "commit" "-q" "--allow-empty" "-m" "unpushed") (sh co "git" "reset" "-q" "--hard" "HEAD~1") (fs/delete (fs/path co ".git" "ORIG_HEAD")) (fs/delete-if-exists (fs/path co ".git" "COMMIT_EDITMSG")))
       (let [co (plain "BOXP-26")] (spit (str (fs/path co ".git" "COMMIT_EDITMSG")) "a draft only here\n"))
       (let [co (plain "BOXP-27")] (spit (str (fs/path co ".git" "description")) "mine\n")))
+    ;; core.worktree elsewhere: git would hash that tree, not the clone's own edited file.
+    (let [co (clone "BOXP-28") other (fs/path (:tmp f) "other-tree")]
+      (sh "/" "git" "clone" "-q" (str (:origin f)) (str other))
+      (sh co "git" "config" "core.worktree" (str other))
+      (spit (str (fs/path co "a.txt")) "only in the clone\n"))
     ;; Tracked files: local edit, chmod and converted line endings stay.
     (let [co (clone "BOXP-12")] (spit (str (fs/path co "b.txt")) "edited\n") (fs/set-posix-file-permissions (fs/path co "a.txt") "rwxr-xr-x"))
     ;; Done tickets: inside and past retention; a held one.
@@ -159,8 +164,10 @@
       (is (= #{[:k2-clone "BOXP-1" "repo"] [:k2-clone "BOXP-14" "repo"]} (set (filter #(= :k2-clone (first %)) (keys got)))))
       (testing "tracked files of clones that stay"
         ;; a.txt b.txt .gitignore .gitattributes run.sh; crlf.txt is converted.
-        (doseq [[id n] {"BOXP-21" 5 "BOXP-22" 5 "BOXP-23" 4 "BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3 "BOXP-16" 5 "BOXP-17" 5 "BOXP-18" 4 "BOXP-19" 5 "BOXP-20" 4}]
+        (doseq [[id n] {"BOXP-21" 5 "BOXP-22" 5 "BOXP-23" 4 "BOXP-2" 5 "BOXP-5" 5 "BOXP-6" 5 "BOXP-7" 5 "BOXP-8" 4 "BOXP-9" 5 "BOXP-10" 4 "BOXP-11" 5 "BOXP-12" 3 "BOXP-18" 4 "BOXP-19" 5 "BOXP-20" 4}]
           (is (= n (get got [:k1-tracked id "repo"])) id)))
+      (doseq [id ["BOXP-16" "BOXP-17" "BOXP-28"]]
+        (is (nil? (get got [:k1-tracked id "repo"])) (str id ": unknown git settings keep every file")))
       (doseq [id ["BOXP-3" "BOXP-4" "BOXP-13" "BOXP-15"]]
         (is (not-any? #(= id (second %)) (keys got)) (str id " is kept whole")))
       (doseq [reason ["run:kept-by-record" "run:latest-run" "run:done-within-retention" "run:locked" "outside-checkout" "hardlink"

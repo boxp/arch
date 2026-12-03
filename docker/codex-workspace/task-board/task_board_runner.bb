@@ -10917,7 +10917,8 @@
   "{:files #{relative paths}} of tracked files git can write back exactly as
   they are from a HEAD that GitHub has, or {:hold reason}."
   [gh-cache co]
-  (let [git #(partial-git co %)
+  (let [pin #(partial-git co (into ["--work-tree" (str co)] %1) %2) ; the clone's own files, whatever core.worktree says
+        git #(pin % nil)
         head (str/trim (:out (git ["rev-parse" "--verify" "-q" "HEAD"])))
         origin (git ["remote" "get-url" "origin"])
         repo (when (zero? (:exit origin)) (github-repo-from-remote-url (:out origin)))
@@ -10948,14 +10949,14 @@
                 paths (vec (keys want))
                 same (into #{}
                            (mapcat (fn [chunk]
-                                     (let [r (partial-git co ["hash-object" "--no-filters" "--stdin-paths"] (str (str/join "\n" chunk) "\n"))
+                                     (let [r (pin ["hash-object" "--no-filters" "--stdin-paths"] (str (str/join "\n" chunk) "\n"))
                                            shas (when (zero? (:exit r)) (str/split-lines (:out r)))]
                                        (when (= (count shas) (count chunk))
                                          (keep (fn [[rel sha]] (when (= sha (want rel)) rel)) (map vector chunk shas))))))
                            (partition-all 2000 paths))
                 attr-of (fn [source]
                           (if (seq paths)
-                            (partial-git co (into ["check-attr" "-z" "--stdin"] (concat source ["filter" "text" "eol" "ident" "working-tree-encoding"]))
+                            (pin (into ["check-attr" "-z" "--stdin"] (concat source ["filter" "text" "eol" "ident" "working-tree-encoding"]))
                                          (str (str/join "\u0000" paths) "\u0000"))
                             {:exit 0 :out ""}))
                 ;; The working tree's attributes and HEAD's: a checkout from
@@ -11001,7 +11002,7 @@
                               [(str co) (if (hardlinked (str co))
                                           "hardlink"
                                           (try (partial-clone-hold gh-cache run-real co checkouts link-pairs targets) (catch Exception _ "inspect-error")))]))
-            proofs (into {} (for [co checkouts]
+            proofs (into {} (for [co checkouts :when (not= "git-config-unknown" (clones (str co)))]
                               [(str co) (try (partial-tracked-proof gh-cache co) (catch Exception _ {:hold "proof-error"}))]))
             ;; git status is clean after git's normalisation; a clone goes as a
             ;; whole only when each tracked file is proven byte for byte.
