@@ -22,8 +22,9 @@
 ;; A1: only `[[Tickets/BOXP-N|` links count as ticket cards.
 (defn ticket-id [line] (second (re-find #"\[\[Tickets/(BOXP-\d+)\|" line)))
 ;; Attributes are read outside `[[...]]` so a title such as `done::…` is ignored.
+;; The link ends at the first `]]` (a lone `]` in the title stays inside).
 (defn attr [line k]
-  (second (re-find (re-pattern (str "(?:^|\\s)" k "::([^\\s]+)")) (str/replace line #"\[\[[^\]]*\]\]" " "))))
+  (second (re-find (re-pattern (str "(?:^|\\s)" k "::([^\\s]+)")) (str/replace line #"\[\[.*?\]\]" " "))))
 (defn checked? [line] (boolean (re-find #"^\s*-\s+\[[xX]\]" line)))
 
 (defn parse-date [s]

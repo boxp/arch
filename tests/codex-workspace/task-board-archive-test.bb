@@ -312,5 +312,25 @@
     (fs/create-dirs (fs/path (:vault tv) "Boards" "Task Board Archive"))
     (spit (str (fs/path (:vault tv) "Boards" "Task Board Archive" "2026-11.md")) (str line "\n"))
     (in-vault tv (is (= :waiting (wait-dependency-state "BOXP-6")) "real rev R2 differs from the ticket R1"))))
+
+;; spec 5 / A6: a title holding a lone `]` and `rev::` still counts as inside
+;; the link; the real attribute (old R2) is what is compared.
+(def lone-bracket-line
+  (str "- [x] [[Tickets/BOXP-7|BOXP-7: a ] rev::" R1 " t]] #ticket status::done priority::medium assignee::boxp rev::" R2 " done::2026-11-01"))
+
+(deftest attr-skips-a-link-title-with-a-lone-bracket
+  (is (= R2 (board-archive/attr lone-bracket-line "rev")))
+  (is (= "2026-11-01" (board-archive/attr lone-bracket-line "done"))))
+
+(deftest a6-holds-a-lone-bracket-title-with-the-current-rev
+  (let [p (board-archive/plan (board :archive [lone-bracket-line]) {:today "2026-12-03"}
+                              (fms {"BOXP-7" {:status "done" :board_rev R1}}))]
+    (is (= :rev-mismatch (get (reasons p) "BOXP-7")))))
+
+(deftest archived-lone-bracket-title-still-waits
+  (let [tv (temp-vault (board) {"BOXP-7" {:status "done" :board_rev R1}})]
+    (fs/create-dirs (fs/path (:vault tv) "Boards" "Task Board Archive"))
+    (spit (str (fs/path (:vault tv) "Boards" "Task Board Archive" "2026-11.md")) (str lone-bracket-line "\n"))
+    (in-vault tv (is (= :waiting (wait-dependency-state "BOXP-7")) "real rev R2 differs from the ticket R1"))))
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
