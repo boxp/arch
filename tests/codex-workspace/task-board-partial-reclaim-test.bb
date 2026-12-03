@@ -248,6 +248,25 @@
       (Thread/sleep 300)
       (is (empty? (group-left tag))))))
 
+(deftest a-pass-left-running-by-a-runner
+  ;; Its child outlives the runner process: the next start kills it only past
+  ;; budget + grace, and never starts a second pass beside a live one.
+  (let [f (fixture) dir (fs/path (:state f) "metrics" "partial-reclaim")
+        left (fn [] (p/process ["setsid" "sh" "-c" "sleep 300" "partial-reclaim-trial"]))
+        stale! (fn [proc started] (spit (str (fs/path dir "20200101T000000Z.edn")) (pr-str {:status :running :started-at started :pgid (.pid (:proc proc))})))]
+    (fs/create-dirs dir) (fs/create-dirs (fs/path (:state f) "workspaces"))
+    (let [proc (left)]
+      (Thread/sleep 300)
+      (stale! proc (str (java.time.Instant/now)))
+      (is (thrown? Exception (with-redefs [root (constantly (str (:state f)))] (partial-reclaim-supervise! {:budget 3600 :grace 60 :extra-env (trial-env f)}))))
+      (is (p/alive? proc) "a live pass inside its budget is left alone")
+      (stale! proc "2020-01-01T00:00:00Z")
+      (let [report (with-redefs [root (constantly (str (:state f)))] (partial-reclaim-supervise! {:budget 3600 :grace 60 :extra-env (trial-env f)}))]
+        (is (= :done (:status report)))
+        (is (not (p/alive? proc)) "the overdue pass was killed")
+        (is (= :stopped (:status (edn/read-string (slurp (str (fs/path dir "20200101T000000Z.edn"))))))))
+      (p/destroy-tree proc))))
+
 (deftest a-process-working-in-the-run-keeps-it
   (let [f (fixture)]
     (ticket! f "BOXP-1" "ready" "") (clone! f "BOXP-1" old "repo" "plain")

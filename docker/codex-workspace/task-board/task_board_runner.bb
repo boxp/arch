@@ -10929,6 +10929,8 @@
                                     :let [path (fs/path co rel)]
                                     :when (and (not (re-find #"[\n\r\"]" rel))
                                                (fs/regular-file? path {:nofollow-links true})
+                                               ;; No directory on the way is a symlink: P is this very file.
+                                               (= (str (fs/real-path path)) (str (fs/real-path co) "/" rel))
                                                (partial-restorable-mode? path mode))]
                                 [rel [sha size]]))
                 converted (partial-converted attrs (keys want))]
@@ -11042,6 +11044,40 @@
       (Thread/sleep 100)
       (recur (inc tries)))))
 
+(defn partial-reclaim-due?
+  "Once a day; two hours after a pass that was stopped or never finished."
+  [last-report now-instant]
+  (or (nil? last-report)
+      (let [hours (if (contains? #{:running :stopped} (:status last-report)) 2 24)]
+        (try (not (.isBefore now-instant (.plus (java.time.Instant/parse (:started-at last-report)) (java.time.Duration/ofHours hours))))
+             (catch Exception _ true)))))
+
+(defn partial-reclaim-last-report []
+  (when (fs/directory? (partial-reclaim-dir))
+    (when-let [path (last (sort-by str (fs/glob (partial-reclaim-dir) "*.edn")))]
+      (try (read-edn-file path nil) (catch Exception _ {:status :error})))))
+
+(defn partial-stop-stale-trial!
+  "Handles a pass left :running by a runner that ended without stopping it (the
+  child is in its own process group, so it can outlive the runner process).
+  Returns true when a new pass may start: the old group is gone, or it was
+  past budget + grace and has been killed (recorded :stopped). A group is
+  signalled only while its leader is still a partial-reclaim-trial child."
+  [budget grace]
+  (let [report (partial-reclaim-last-report)
+        pgid (:pgid report)
+        path (some->> (fs/glob (partial-reclaim-dir) "*.edn") (sort-by str) last)
+        alive? #(try (str/includes? (String. (java.nio.file.Files/readAllBytes (fs/path "/proc" (str pgid) "cmdline"))) "partial-reclaim-trial")
+                     (catch Exception _ false))
+        overdue? (try (not (.isBefore (now) (.plusSeconds (java.time.Instant/parse (:started-at report)) (+ budget grace))))
+                      (catch Exception _ true))]
+    (cond
+      (not (and (= :running (:status report)) (integer? pgid) path)) true
+      (and (alive?) (not overdue?)) (do (log! "partial-reclaim: a pass is still running, not starting another") false)
+      :else (do (when (alive?) (partial-kill-group! pgid))
+                (partial-write-report! path (assoc report :status :stopped :reason "left-running"))
+                true))))
+
 (defn partial-reclaim-supervise!
   "Runs one pass as a child in its own process group (setsid) and kills the
   whole group at budget + grace seconds or as soon as stop? is true; then the
@@ -11056,11 +11092,14 @@
         report-path (fs/path (partial-reclaim-dir) (str stamp ".edn"))
         bb (or (some-> (fs/which "bb") str) "bb")]
     (fs/create-dirs (partial-reclaim-dir))
+    (when-not (partial-stop-stale-trial! budget grace)
+      (throw (ex-info "partial-reclaim: a pass is still running" {})))
     (partial-write-report! report-path {:started-at (str started) :status :running})
     (doseq [old (drop 30 (reverse (sort-by str (fs/glob (partial-reclaim-dir) "*.edn"))))] (fs/delete-if-exists old))
     (let [proc (p/process ["setsid" bb partial-runner-file "partial-reclaim-trial" "--child" (str report-path)]
                           (cond-> {:out :inherit :err :inherit} extra-env (assoc :extra-env extra-env)))
           pgid (.pid ^Process (:proc proc))
+          _ (partial-write-report! report-path {:started-at (str started) :status :running :pgid pgid})
           ended (loop []
                   (let [r (deref proc 500 ::running)]
                     (cond
@@ -11082,19 +11121,6 @@
                    " candidates=" (count (:candidates report)) " candidate-bytes=" (:candidate-bytes report 0)
                    " seconds=" (seconds) " (nothing deleted)"))
         report))))
-
-(defn partial-reclaim-due?
-  "Once a day; two hours after a pass that was stopped or never finished."
-  [last-report now-instant]
-  (or (nil? last-report)
-      (let [hours (if (contains? #{:running :stopped} (:status last-report)) 2 24)]
-        (try (not (.isBefore now-instant (.plus (java.time.Instant/parse (:started-at last-report)) (java.time.Duration/ofHours hours))))
-             (catch Exception _ true)))))
-
-(defn partial-reclaim-last-report []
-  (when (fs/directory? (partial-reclaim-dir))
-    (when-let [path (last (sort-by str (fs/glob (partial-reclaim-dir) "*.edn")))]
-      (try (read-edn-file path nil) (catch Exception _ {:status :error})))))
 
 (def partial-reclaim-run (atom nil))
 
