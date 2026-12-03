@@ -185,6 +185,10 @@ export function reorderMessage(
   if (r.status === 400 && r.result === 'rejected') return { text: 'この場所へは動かせません', alert: true }
   return { text: '通信が切れているため、今は動かせません', alert: true }
 }
+/** メモを送った後の入力欄の文。成功で送った文のままなら空、送信後に書き足されていれば残す、失敗はそのまま。 */
+export function noteFieldAfter(sent: string, current: string, applied: boolean): string {
+  return applied && current === sent ? '' : current
+}
 /** 操作ID（runner の形 [A-Za-z0-9_-]{8,64}）。 */
 export const newOpId = () => `home-${crypto.randomUUID()}`
 
@@ -219,7 +223,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     writable = false,
     saving: string | null = null,
     bandTimer = 0,
-    noteOp: { ticket: string; text: string; opId: string } | null = null
+    noteOp: { ticket: string; text: string; opId: string } | null = null,
+    noteDraft: { ticket: string; text: string } | null = null
   const cardTags = new Map<string, { text: string; until: number }>()
   const expanded = new Map<string, boolean>(),
     shown = new Map<string, number>()
@@ -669,7 +674,9 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     area.setAttribute('aria-label', 'メモを入力')
     area.maxLength = 4000
     area.rows = 3
-    if (noteOp?.ticket === id) area.value = noteOp.text
+    if (noteDraft?.ticket === id) area.value = noteDraft.text
+    else if (noteOp?.ticket === id) area.value = noteOp.text
+    noteDraft = null
     const send = document.createElement('button')
     send.type = 'submit'
     send.textContent = 'メモを追加'
@@ -682,10 +689,16 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       if (!(noteOp && noteOp.ticket === id && noteOp.text === text)) noteOp = { ticket: id, text, opId: newOpId() }
       const op = noteOp
       send.disabled = true
+      // 応答待ちの間は書けないようにする（成功時に欄を作り直しても、後から書いた文が消えない）。
+      area.readOnly = true
       void apply({ op: 'note', op_id: op.opId, ticket: id, text }).then((r) => {
         send.disabled = false
-        if (r.status === 200 && r.result === 'applied') {
+        area.readOnly = false
+        const applied = r.status === 200 && r.result === 'applied'
+        area.value = noteFieldAfter(text, area.value, applied)
+        if (applied) {
           noteOp = null
+          noteDraft = area.value ? { ticket: id, text: area.value } : null
           showBand('メモを追加しました', false)
           if (openId === id) void openTicket(id)
         } else showBand('メモを追加できませんでした', true)

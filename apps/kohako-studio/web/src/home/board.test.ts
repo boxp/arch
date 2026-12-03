@@ -14,6 +14,7 @@ import {
   reorderBefore,
   reorderMessage,
   reorderableLane,
+  noteFieldAfter,
 } from './board'
 
 // 期待値は vault Projects/kohako-home/kanban-board-spec.md と 974 の文言（W 番号）から作る。
@@ -196,5 +197,13 @@ describe('段 2a: 結果の帯（974 の W 番号）', () => {
     })
     for (const r of [{ status: 503 }, { status: 0 }, { status: 403 }])
       expect(reorderMessage('BOXP-7001', r)).toEqual({ text: '通信が切れているため、今は動かせません', alert: true })
+  })
+})
+
+describe('段 2a: メモの欄（送信後に残す文）', () => {
+  it('成功で欄が送った文のままなら空、書き足されていれば残す、失敗はそのまま', () => {
+    expect(noteFieldAfter('見たよ', '見たよ', true)).toBe('')
+    expect(noteFieldAfter('見たよ', '見たよ 次も', true)).toBe('見たよ 次も')
+    expect(noteFieldAfter('見たよ', '見たよ', false)).toBe('見たよ')
   })
 })
