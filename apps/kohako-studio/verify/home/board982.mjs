@@ -32,7 +32,10 @@ for (const [lane, count] of Object.entries(lanes)) {
 }
 lines.push('***', '', '## Archive', '', card(900, 'Done', 1), '', '%% kanban:settings', '```', '{}', '```', '%%')
 let text = lines.join('\n')
-const ticketText = (id) => `---\nid: ${id}\nstatus: blocked\npriority: high\nassignee: boxp\nrepo: boxp/arch\nboard_rev: x\n---\n\n# ${id}: 家の盤で票を開いて全文を読めるようにする\n\n## Summary\n\n合成の票です。**太字** と \`code\` と [[Projects/kohako-home/kanban-board-spec]]。\n\n## Acceptance Criteria\n\n- [ ] PC とスマホで読める\n\n## Conditions\n\n- CD-01 【制約】本番の票を試験に使わない\n\n## Notes\n\n- 2026-12-03: 合成のメモ\n`
+const writable = process.env.WRITABLE === '1'
+const ops = new Map(), notes = []
+let nextConflict = false
+const ticketText = (id) => `---\nid: ${id}\nstatus: blocked\npriority: high\nassignee: boxp\nrepo: boxp/arch\nboard_rev: x\n---\n\n# ${id}: 家の盤で票を開いて全文を読めるようにする\n\n## Summary\n\n合成の票です。**太字** と \`code\` と [[Projects/kohako-home/kanban-board-spec]]。\n\n## Acceptance Criteria\n\n- [ ] PC とスマホで読める\n\n## Conditions\n\n- CD-01 【制約】本番の票を試験に使わない\n\n## Notes\n\n- 2026-12-03: 合成のメモ\n${notes.map((x) => `${x}\n`).join('')}`
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json' }
 createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x')
@@ -42,7 +45,50 @@ createServer(async (req, res) => {
   }
   if (url.pathname === '/kohako/api/v1/board') {
     if (url.searchParams.has('fail')) return json(503, { error: 'board_unavailable' })
-    return json(200, { state: 'ok', fetchedAt: new Date().toISOString(), board: parseKanbanBoard(text), writable: false })
+    return json(200, { state: 'ok', fetchedAt: new Date().toISOString(), board: parseKanbanBoard(text), writable })
+  }
+  // 段 2a（WRITABLE=1 の時だけ）: runner の適用口の代わり。並べ替えは同じ列の行の位置だけを変え、メモは合成の票に足す。
+  // POST /__conflict で次の並べ替えを conflict にする（先に Obsidian 側で動いた想定）。
+  if (url.pathname === '/__conflict') {
+    nextConflict = true
+    return json(200, { ok: true })
+  }
+  if (url.pathname === '/kohako/api/v1/board/apply' && req.method === 'POST') {
+    if (!writable) return json(503, { error: 'board_read_only' })
+    let raw = ''
+    for await (const c of req) raw += c
+    const b = JSON.parse(raw)
+    if (ops.has(b.op_id)) return json(200, { ...ops.get(b.op_id), replayed: true })
+    const done = (result, reason) => {
+      const r = { op_id: b.op_id, result, replayed: false, ...(reason ? { reason } : {}) }
+      ops.set(b.op_id, r)
+      return json(result === 'rejected' ? 400 : 200, r)
+    }
+    if (b.op === 'note') {
+      notes.push(`- 2026-12-03: kohako-home op:${b.op_id} メモ: ${b.text.split('\n').filter(Boolean).join('\n  ')}`)
+      return done('applied')
+    }
+    if (nextConflict) {
+      nextConflict = false
+      return done('conflict', 'line_not_found')
+    }
+    const ls = text.split('\n'), start = ls.indexOf(`## ${b.lane}`)
+    let end = ls.findIndex((l, i) => i > start && (l.startsWith('## ') || l === '***'))
+    if (end < 0) end = ls.length
+    const from = ls.findIndex((l, i) => i > start && i < end && l === b.line)
+    if (start < 0 || from < 0) return done('conflict', 'line_not_found')
+    const [c] = ls.splice(from, 1)
+    end--
+    let at
+    if (b.before === null) {
+      at = start
+      for (let i = start + 1; i < end; i++) if (ls[i].startsWith('- [')) at = i
+      at++
+    } else at = ls.findIndex((l, i) => i > start && i < end && l === b.before)
+    if (at < 0) return done('conflict', 'before_not_found')
+    ls.splice(at, 0, c)
+    text = ls.join('\n')
+    return done('applied')
   }
   if (url.pathname === '/__move') {
     // Obsidian 側でカードを動かした想定: Ready の先頭を Blocked の先頭へ。

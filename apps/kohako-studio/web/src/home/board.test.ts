@@ -10,6 +10,10 @@ import {
   priorityBadge,
   statusLine,
   type BoardTicket,
+  applyLocalReorder,
+  reorderBefore,
+  reorderMessage,
+  reorderableLane,
 } from './board'
 
 // 期待値は vault Projects/kohako-home/kanban-board-spec.md と 974 の文言（W 番号）から作る。
@@ -125,5 +129,72 @@ describe('絞り込み（W-07・W-08）', () => {
     expect(matchesFilter(t(), 'all', 'lolice')).toBe(false)
     expect(matchesFilter({ type: 'text', text: 'メモ', done: false, line: '', lineNo: 1 }, 'all', 'メモ')).toBe(true)
     expect(matchesFilter({ type: 'text', text: 'メモ', done: false, line: '', lineNo: 1 }, 'mine', '')).toBe(false)
+  })
+})
+
+describe('段 2a: 並べ替えの before（仕様の「家の before」の例）', () => {
+  const col = (lines: string[]) => ({
+    name: 'Ready',
+    kind: 'lane' as const,
+    count: lines.length,
+    items: lines.map((l, i) =>
+      l.startsWith('?')
+        ? { type: 'unreadable' as const, line: l, lineNo: i }
+        : t({ id: `BOXP-${7001 + i}`, line: l, lineNo: i }),
+    ),
+  })
+  const c = col(['- [ ] A', '- [ ] B', '- [ ] C', '- [ ] D'])
+  it('いちばん上へ・上へ・下へ', () => {
+    expect(reorderBefore(c, '- [ ] C', 'top')).toEqual({ before: '- [ ] A' })
+    expect(reorderBefore(c, '- [ ] C', 'up')).toEqual({ before: '- [ ] B' })
+    expect(reorderBefore(c, '- [ ] B', 'down')).toEqual({ before: '- [ ] D' })
+    expect(reorderBefore(c, '- [ ] C', 'down')).toEqual({ before: null })
+  })
+  it('先頭は上へ動かせず、末尾は下へ動かせない', () => {
+    expect(reorderBefore(c, '- [ ] A', 'up')).toBeNull()
+    expect(reorderBefore(c, '- [ ] A', 'top')).toBeNull()
+    expect(reorderBefore(c, '- [ ] D', 'down')).toBeNull()
+    expect(reorderBefore(c, '- [ ] Z', 'up')).toBeNull()
+  })
+  it('読めない行は数えない', () => {
+    const u = col(['?? A', '- [ ] B', '?? C', '- [ ] D'])
+    expect(reorderBefore(u, '- [ ] D', 'up')).toEqual({ before: '- [ ] B' })
+    expect(reorderBefore(u, '- [ ] B', 'top')).toBeNull()
+    expect(reorderBefore(u, '- [ ] B', 'down')).toEqual({ before: null })
+  })
+  it('並べ替えられる列は Draft・Backlog・Ready・Waiting・Blocked だけ', () => {
+    for (const n of ['Draft', 'Backlog', 'Ready', 'Waiting', 'Blocked']) expect(reorderableLane(n)).toBe(true)
+    for (const n of ['In Progress', 'Done', 'Archive', 'Task Board']) expect(reorderableLane(n)).toBe(false)
+  })
+  it('画面の上で動かす（applyLocalReorder）', () => {
+    const moved = applyLocalReorder(c, '- [ ] C', { before: '- [ ] A' })
+    expect(moved.items.map((x) => x.line)).toEqual(['- [ ] C', '- [ ] A', '- [ ] B', '- [ ] D'])
+    const last = applyLocalReorder(c, '- [ ] B', { before: null })
+    expect(last.items.map((x) => x.line)).toEqual(['- [ ] A', '- [ ] C', '- [ ] D', '- [ ] B'])
+    expect(c.items.map((x) => x.line)).toEqual(['- [ ] A', '- [ ] B', '- [ ] C', '- [ ] D'])
+  })
+})
+
+describe('段 2a: 結果の帯（974 の W 番号）', () => {
+  it('並べ替え', () => {
+    expect(reorderMessage('BOXP-7001', { status: 200, result: 'applied' })).toEqual({
+      text: 'BOXP-7001 の並び順を変えました',
+      alert: false,
+    })
+    expect(reorderMessage('BOXP-7001', { status: 200, result: 'conflict' })).toEqual({
+      text: 'BOXP-7001 は先に更新されていました。最新の盤を表示しています',
+      alert: true,
+      tag: '先に更新されていました。動かしていません',
+    })
+    expect(reorderMessage('BOXP-7001', { status: 200, result: 'held' })).toEqual({
+      text: 'BOXP-7001 は保留中のため動かしていません',
+      alert: true,
+    })
+    expect(reorderMessage('BOXP-7001', { status: 400, result: 'rejected' })).toEqual({
+      text: 'この場所へは動かせません',
+      alert: true,
+    })
+    for (const r of [{ status: 503 }, { status: 0 }, { status: 403 }])
+      expect(reorderMessage('BOXP-7001', r)).toEqual({ text: '通信が切れているため、今は動かせません', alert: true })
   })
 })

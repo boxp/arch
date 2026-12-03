@@ -1,4 +1,4 @@
-import { type createKanban, syntheticBoard, syntheticTicket } from './kanban.js'
+import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { must } from './must.js'
 import { isVisitText } from './visit.js'
 import { createAttachments, AttachmentError, ATTACHMENT_IMAGE_TOTAL, ATTACHMENT_TEXT_TOTAL } from './attachments.js'
@@ -82,6 +82,7 @@ export function createApp(opts: {
   status?: { get: () => Promise<StatusPayload>; ticket: (id: string) => Promise<TicketResult> }
   /** BOXP-982 段 1: 家の盤（閲覧のみ）。本人は実際の盤、検証用は合成の盤。未設定なら 503。 */
   kanban?: ReturnType<typeof createKanban>
+  kanbanApply?: ReturnType<typeof createKanbanApply>
   now?: () => number
   fetch?: typeof fetch
   attachments?: ReturnType<typeof createAttachments>
@@ -543,6 +544,30 @@ export function createApp(opts: {
             : json(404, { error: 'not_found' })
       }
       // BOXP-982 段 1: 盤と票の全文（Notes を含む）。本人だけ。検証用の身元には合成の盤。ほかは 403。
+      // 段 2a: 並べ替え・メモを runner の適用口へ渡す。本人だけ。開いていなければ 503 board_read_only。
+      if (route === 'board/apply') {
+        if (principal !== 'owner') return json(403, { error: 'forbidden' })
+        if (method !== 'POST') return json(405, { error: 'method_not_allowed' })
+        if (!opts.kanbanApply) return json(503, { error: 'board_read_only' })
+        if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? ''))
+          return json(415, { error: 'content_type' })
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of req) {
+          const b = Buffer.from(chunk)
+          size += b.length
+          if (size > 65536) return json(413, { error: 'too_large' })
+          chunks.push(b)
+        }
+        let x: unknown
+        try {
+          x = JSON.parse(Buffer.concat(chunks).toString())
+        } catch {
+          return json(400, { result: 'rejected', reason: 'bad_request' })
+        }
+        const r = await opts.kanbanApply.apply(x)
+        return json(r.status, r.body)
+      }
       if (route === 'board' || route.startsWith('board/')) {
         if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
         if (method !== 'GET') return json(405, { error: 'method_not_allowed' })
@@ -566,8 +591,8 @@ export function createApp(opts: {
         if (r.state === 'disabled') return json(503, { error: 'board_disabled' })
         if (r.state === 'unavailable') return json(503, { error: 'board_unavailable' })
         if (r.state === 'not_found') return json(404, { error: 'not_found' })
-        // 段 1 は閲覧のみ。書き込みの入口は段 2 で足す。
-        return json(200, ticketMatch ? r : { ...r, writable: false })
+        // 書けるのは本人で、適用口が開いている時だけ（段 2a）。
+        return json(200, ticketMatch ? r : { ...r, writable: !!opts.kanbanApply })
       }
       if (method === 'GET' && route === 'me') return json(200, { authenticated: true })
       if (method === 'GET' && route === 'conversation/transcript') {

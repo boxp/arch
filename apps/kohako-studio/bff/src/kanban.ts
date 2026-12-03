@@ -302,3 +302,68 @@ export const syntheticTicket = (id: string): KanbanTicket | undefined =>
         ],
       }
     : undefined
+
+/**
+ * 段 2a: 家から runner の適用口（`POST /apply`）へ渡す並べ替え・メモ。
+ * 現行仕様: vault Projects/kohako-home/kanban-board-spec.md「段 2a の家と BFF」。BFF は盤を書かず、形を確かめて渡すだけ。
+ */
+export const REORDER_LANES = ['Draft', 'Backlog', 'Ready', 'Waiting', 'Blocked'] as const
+const LOCKED_LANES = ['In Progress', 'Done']
+const OP_ID = /^[A-Za-z0-9_-]{8,64}$/
+const TICKET_ID = /^BOXP-\d{1,6}$/
+export type ApplyBody =
+  | { op: 'reorder'; op_id: string; lane: string; line: string; before: string | null }
+  | { op: 'note'; op_id: string; ticket: string; text: string }
+
+export function validateApply(
+  x: unknown,
+): { ok: true; body: ApplyBody } | { ok: false; reason: 'bad_request' | 'lane_locked' } {
+  const bad = { ok: false as const, reason: 'bad_request' as const }
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return bad
+  const r = x as Record<string, unknown>
+  if (typeof r.op_id !== 'string' || !OP_ID.test(r.op_id)) return bad
+  if (r.op === 'reorder') {
+    if (typeof r.lane !== 'string' || typeof r.line !== 'string') return bad
+    if (!(r.before === null || typeof r.before === 'string')) return bad
+    if (LOCKED_LANES.includes(r.lane)) return { ok: false, reason: 'lane_locked' }
+    if (!(REORDER_LANES as readonly string[]).includes(r.lane)) return bad
+    return { ok: true, body: { op: 'reorder', op_id: r.op_id, lane: r.lane, line: r.line, before: r.before } }
+  }
+  if (r.op === 'note') {
+    if (typeof r.ticket !== 'string' || !TICKET_ID.test(r.ticket)) return bad
+    if (typeof r.text !== 'string' || !r.text.trim() || r.text.length > 4000) return bad
+    return { ok: true, body: { op: 'note', op_id: r.op_id, ticket: r.ticket, text: r.text } }
+  }
+  return bad
+}
+
+const RESULTS = ['applied', 'conflict', 'held', 'rejected']
+/** URL と token（16 文字以上）の両方がある時だけ開く。無ければ undefined（閲覧のみ）。 */
+export function createKanbanApply(opts: { url: string; token: string; fetch: typeof fetch }) {
+  if (!opts.url || opts.token.length < 16) return undefined
+  const unavailable = { status: 503, body: { error: 'apply_unavailable' } as Record<string, unknown> }
+  return {
+    async apply(x: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+      const v = validateApply(x)
+      if (!v.ok) return { status: 400, body: { result: 'rejected', reason: v.reason } }
+      try {
+        const r = await opts.fetch(opts.url, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${opts.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify(v.body),
+          signal: AbortSignal.timeout(10000),
+          redirect: 'error',
+        })
+        if (r.status !== 200 && r.status !== 400) return unavailable
+        const data = (await r.json()) as unknown
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return unavailable
+        const d = data as Record<string, unknown>
+        if (d.op_id !== v.body.op_id || typeof d.result !== 'string' || !RESULTS.includes(d.result)) return unavailable
+        if ((r.status === 400) !== (d.result === 'rejected')) return unavailable
+        return { status: r.status, body: d }
+      } catch {
+        return unavailable
+      }
+    },
+  }
+}
