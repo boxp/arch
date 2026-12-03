@@ -613,7 +613,14 @@
 (defn run-id []
   (unique-run-id (run-timestamp)))
 
+;; The home apply port binds this on its request thread so a
+;; missing file during one write request becomes an exception (HTTP 500) and
+;; does not exit the runner process with the poll loop in it.
+(def ^:dynamic *fail-throws?* false)
+
 (defn fail [message]
+  (when *fail-throws?*
+    (throw (ex-info (str "error: " message) {:type :fail})))
   (binding [*out* *err*]
     (println (str "error: " message)))
   (System/exit 1))
@@ -17005,6 +17012,58 @@
            (log! (str "error completing " ticket-id ": " (.getMessage e))))))
   (reset! in-flight-futures {}))
 
+;; 段 2a: the home apply port (home_apply.bb). Writes go through the
+;; runner's locks in the order of move-card!: ticket mutex, board mutex, vault
+;; writer lock, ticket file lock. Closed unless both settings exist.
+(def home-apply-module-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "home_apply.bb")))
+(def home-apply-loaded?
+  (delay (try (load-file home-apply-module-path) true
+              (catch Throwable e (log! (str "home apply module unavailable: " (.getMessage e))) false))))
+
+(defn- with-ticket-file-lock [ticket-id f]
+  (if ticket-id
+    (do @todo-module-loaded?
+        ((or (resolve 'task-board-todos/with-lock) (fn [_ f] (f))) (ticket-path ticket-id) f))
+    (f)))
+
+(defn home-apply-env [token ledger-path]
+  {:token token
+   :ledger-path ledger-path
+   :reorder! (fn [ticket-id f]
+               (binding [*fail-throws?* true]
+               (locking (if ticket-id (ticket-mutex ticket-id) board-mutex)
+                 (locking board-mutex
+                   (with-vault-writer-lock
+                    (fn []
+                      (with-ticket-file-lock
+                       ticket-id
+                       (fn []
+                         (let [path (board-path)
+                               out (f (vec (read-lines path)))]
+                           (when (= :applied (:result out))
+                             (write-lines! path (:lines out)))
+                           (dissoc out :lines))))))))))
+   :note! (fn [ticket-id text]
+            (binding [*fail-throws?* true]
+              (if-not (fs/exists? (ticket-path ticket-id))
+                {:result :rejected :reason "no_ticket"}
+                (do (append-note-once! ticket-id (str/join " " (take 2 (str/split text #" "))) text)
+                    {:result :applied}))))})
+
+(defn maybe-start-home-apply!
+  ([] (maybe-start-home-apply! (into {} (System/getenv))))
+  ([env-map]
+  (when-let [cfg (and (get env-map "CODEX_TASK_BOARD_HOME_APPLY_PORT")
+                      @home-apply-loaded?
+                      ((resolve 'home-apply/settings) env-map))]
+    ;; A bind failure (port in use etc.) only leaves the apply port closed;
+    ;; the runner's poll loop must still start.
+    (try
+      ((resolve 'home-apply/start!) cfg (home-apply-env (:token cfg) (str (fs/path (root) "home-apply" "ops.jsonl"))))
+      (log! (str "home apply port listening on " (:port cfg)))
+      (catch Throwable e
+        (log! (str "home apply port not started: " (.getMessage e))))))))
+
 ;; Only dispatch when executed as a script (`bb task_board_runner.bb ...`), so that
 ;; tests can `load-file` this file to exercise pure functions without side effects.
 (when (= *file* (System/getProperty "babashka.file"))
@@ -17040,7 +17099,7 @@
                                    (doseq [x (:results r)] (println (pr-str x)))
                                    (when (some #(= :skipped (:status %)) (:results r)) (System/exit 3)))
                                  (fail "localllm_docs.bb could not be loaded")))
-  "loop" (loop!)
+  "loop" (do (maybe-start-home-apply!) (loop!))
   "sync" (do (ensure-root!) (sync-all!))
   "prepare-shutdown" (prepare-shutdown!)
   "recover" (recover-locks!)
