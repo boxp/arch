@@ -6,6 +6,12 @@ on:
       ref:
         required: false
         type: string
+      privileged:
+        # BOXP-937: true only when test.yaml decided `privileged`. Otherwise no App
+        # token is generated and no comment is posted (the check itself still runs).
+        required: false
+        type: boolean
+        default: false
     secrets:
       gh_app_id:
         required: false
@@ -26,6 +32,7 @@ jobs:
           persist-credentials: false
 
       - id: generate_token
+        if: inputs.privileged
         uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2.1.0
         with:
           app_id: ${{secrets.gh_app_id}}
@@ -59,8 +66,12 @@ jobs:
           aqua_version: v2.66.1
           policy_allow: aqua/aqua-policy.yaml
         env:
-          AQUA_GITHUB_TOKEN: ${{steps.generate_token.outputs.token}}
+          AQUA_GITHUB_TOKEN: ${{steps.generate_token.outputs.token || github.token}}
 
-      - run: github-comment exec -- conftest verify --no-color -p policy/terraform
+      - if: inputs.privileged
+        run: github-comment exec -- conftest verify --no-color -p policy/terraform
         env:
           GITHUB_TOKEN: ${{steps.generate_token.outputs.token}}
+
+      - if: ${{ ! inputs.privileged }}
+        run: conftest verify --no-color -p policy/terraform
