@@ -765,6 +765,17 @@
                                   (not= status (:status ticket))
                                   (and (:assignee opts) (not= (:assignee opts) (:assignee ticket))))
                   _ (refuse-own-handoff! id (:assignee opts) reassigned?)
+                  ;; BOXP-950 (codex review of arch#16048): a new revision is how the
+                  ;; runner tells the Owner's assignment. When the card and the ticket
+                  ;; name different assignees (a hand edit of one side, or a runner
+                  ;; write stopped halfway) an update without --assignee would copy
+                  ;; the ticket's one onto both sides as the Owner's choice, so it is
+                  ;; refused: the Owner names the assignee (fail-closed).
+                  _ (when (and reassigned? (not (:assignee opts)) old-card
+                               (present (:assignee old-card)) (present (:assignee ticket))
+                               (not= (:assignee old-card) (:assignee ticket)))
+                      (die (str "refused: the card (" (:assignee old-card) ") and the ticket (" (:assignee ticket)
+                                ") of " id " name different assignees; give --assignee to say who gets it")))
                   rev (if reassigned? (new-rev) (or (:rev ticket) (:rev old-card)))
                   ;; BOXP-918: in the run's own ticket an update without a new
                   ;; revision never copies the assignee or a revision between the

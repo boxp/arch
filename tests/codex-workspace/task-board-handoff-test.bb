@@ -1028,8 +1028,6 @@
                                            {:handoffs ["claude-opus"] :handoff-reason "枠" :continue-ready? true})]
           (is (= :handoff-refused (:kind t)))
           (is (some #{"H5"} (:rules t)) "the end does not count the chain again: the third handoff is refused"))
-        (testing "a handoff committed in a run keeps the approvals its start read"
-          (is (= ["CD-01"] (chain-basis-ids (read-assignment-run "BOXP-1") {:basis-ids #{"CD-01" "CD-02"}}))))
         (testing "the next start reads the new approval and starts the chain again"
           (is (true? (write-assignment-run! "BOXP-1" "r4" "claude-fable" nil (basis-ids (handoff-basis (slurp ticket))))))
           (is (= 0 (committed-chain-length (read-handoff-chain "BOXP-1")))))))))
@@ -1114,6 +1112,129 @@
         (is (not (run-left? record)))
         (is (= ["r0"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the Done did not happen: the chain stays")
         (is (str/includes? (slurp ticket) "復帰時の追加: ticket=BOXP-1; run=r1;"))))))
+
+;; ---------------------------------------------------------------------------
+;; codex review of arch#16048 (second round). Expected values come from
+;; spec.md 「遷移記録の一本化」 T2, T5 and T6 and the helper rule, not from the
+;; implementation.
+
+;; T5 (example 7): an approval the Owner adds during a run, before that run's
+;; handoff is committed, is read under the commit's lock and kept with the
+;; entry. The next start does not see it as new, so the committed entry is
+;; never erased: the chain since the start goes on counting it.
+(deftest approval-added-before-the-commit-keeps-the-entry
+  (let [{:keys [vault state]} (resume-fixture)
+        ticket (str vault "/Tickets/BOXP-1.md")
+        record (str state "/transitions/BOXP-1.edn")
+        one (add-condition (slurp ticket) "承認" "引き継ぎ先: claude-fable" "hermes-agent" :reply-id "r1")]
+    (spit ticket one)
+    (spit record (pr-str {:chain {:entries [{:from "codex" :to "codex-sol" :run "r0"}] :basis-ids ["CD-01"]}}))
+    (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)]
+      (binding [*err* (java.io.StringWriter.)]
+        (is (true? (write-assignment-run! "BOXP-1" "r1" "codex-sol" nil (basis-ids (handoff-basis one)))))
+        (is (= 1 (committed-chain-length (read-handoff-chain "BOXP-1"))))
+        ;; While r1 runs the Owner approves the same target again.
+        (spit ticket (add-condition one "承認" "引き継ぎ先: claude-fable（追加）" "hermes-agent" :reply-id "r2"))
+        (is (= :handoff (:kind (end-assignment-transition "BOXP-1" "codex-sol" nil
+                                                          {:handoffs ["claude-fable"] :handoff-reason "枠" :continue-ready? true}))))
+        (is (map? (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2})))
+        (is (= ["CD-01" "CD-02"] (:basis-ids (read-handoff-chain "BOXP-1"))) "the ids read under the commit's lock")
+        (put-record! record :run nil) (put-record! record :apply nil)
+        (is (true? (write-assignment-run! "BOXP-1" "r2" "claude-fable" nil (basis-ids (handoff-basis (slurp ticket))))))
+        (is (= ["r0" "r1"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the committed entry stays")
+        (is (some #{"H5"} (:rules (handoff-decision {:start "claude-fable" :handoffs ["codex"] :handoff-reason "r"
+                                                     :continue-ready? true :basis {} :owner {}
+                                                     :chain (committed-chain-length (read-handoff-chain "BOXP-1"))
+                                                     :targets #{"codex"}})))
+            "a third handoff since the last approval is refused")))))
+
+;; T2 for a direct change (row 3): the approval is read again under the lock
+;; the commit is made in. An approval cancelled (or a 引き継ぎ不可 added) after
+;; the end's judgement leaves an unapproved change: Blocked / boxp, no entry.
+(deftest direct-change-approval-gone-before-the-commit
+  (doseq [[label change!]
+          [["cancelled" #((todos 'conditions-cancel) % {:source "hermes-agent" :reason "撤回"} "CD-01")]
+           ["forbidden" #(add-condition % "制約" "引き継ぎ不可" "hermes-agent")]]]
+    (testing label
+      (let [{:keys [vault state]} (resume-fixture)
+            record (str state "/transitions/BOXP-1.edn")
+            ticket (str vault "/Tickets/BOXP-1.md") board (str vault "/Boards/Task Board.md")]
+        (spit ticket (add-condition (slurp ticket) "承認" "引き継ぎ先: claude-fable" "hermes-agent" :reply-id "r1"))
+        (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
+        (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
+                      record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+          (binding [*err* (java.io.StringWriter.)]
+            ;; The worker changes the ticket assignee by hand (no revision).
+            (spit ticket (str/replace (slurp ticket) "assignee: codex-sol" "assignee: claude-fable"))
+            (let [t (end-assignment-transition "BOXP-1" "codex-sol" nil {:handoffs [] :continue-ready? true})]
+              (is (and (= :handoff (:kind t)) (:direct? t)) "the end's judgement saw the approval")
+              ;; The Owner withdraws it before the commit.
+              (spit ticket (change! (slurp ticket)))
+              (is (= :refused (record-direct-handoff! "BOXP-1" "r1" "implement" "codex-sol" "In Progress" "continue" 0 nil t))))
+            (is (re-find #"(?m)^assignee: boxp$" (slurp ticket)))
+            (is (re-find #"(?m)^status: blocked$" (slurp ticket)))
+            (is (str/includes? (slurp board) "assignee::boxp"))
+            (is (not (str/includes? (slurp board) "assignee::claude-fable")) "the target never starts")
+            (is (empty? (:entries (read-handoff-chain "BOXP-1"))) "no chain entry")
+            (is (not (run-left? record)))))))))
+
+;; T6: the resume check's Done passes the TODO re-check after the card and the
+;; ticket moved, and the record ends inside that check's lock. A required item
+;; added after the first re-check but before the record ends turns the Done
+;; into the held result (Ready, the run's assignee, chain kept).
+(deftest resumed-done-rechecks-after-the-writes
+  (let [{:keys [vault state]} (resume-fixture)
+        record (str state "/transitions/BOXP-1.edn")
+        ticket (str vault "/Tickets/BOXP-1.md") board (str vault "/Boards/Task Board.md")
+        real-move move-card!]
+    (put-record! record :chain {:entries [{:from "codex" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []})
+    (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
+    (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
+                  record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+      (binding [*err* (java.io.StringWriter.)]
+        (fs/create-dirs (run-dir "BOXP-1" "r1"))
+        (spit (str (fs/path (run-dir "BOXP-1" "r1") "todo-start.edn")) (pr-str ((todos 'ticket-view) (slurp ticket))))
+        (commit-transition! "BOXP-1" "r1" (merge {:kind :done :rev "rev-d" :status "done" :assignee "boxp" :closed "2026-01-01" :clear-chain? true}
+                                                 (plan-revisions "BOXP-1" {})))
+        ;; The Owner adds a required item while the Done is being written
+        ;; (after the resume check's first re-check passed).
+        (with-redefs [move-card! (fn [& a]
+                                   (apply real-move a)
+                                   (when (= "done" (second a))
+                                     (spit ticket (str/replace (slurp ticket) "## Notes" "本人の追加\n\n## Notes"))))]
+          (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"}))))
+        (is (re-find #"(?m)^status: ready$" (slurp ticket)) "not Done")
+        (is (re-find #"(?m)^assignee: codex-sol$" (slurp ticket)))
+        (is (re-find #"status::ready" (slurp board)))
+        (is (not (run-left? record)))
+        (is (= ["r0"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the Done did not happen: the chain stays")))))
+
+;; Helper rule: an Owner update that writes a new revision without --assignee
+;; is refused while the card and the ticket name different assignees (a hand
+;; edit of the ticket's assignee would be copied onto both sides as the
+;; Owner's choice). With --assignee, or when they agree, it goes through.
+(deftest helper-refuses-to-copy-a-disagreeing-assignee
+  (let [{:keys [vault]} (resume-fixture)
+        board (str vault "/Boards/Task Board.md") ticket (str vault "/Tickets/BOXP-1.md")
+        helper "docker/hermes-agent/skills/obsidian-task-board/bin/task-board.bb"
+        run! (fn [& args]
+               (:exit (apply p/shell {:out :string :err :string :continue true
+                                      :extra-env {"CODEX_TASK_BOARD_RUN_ID" "" "CODEX_TASK_BOARD_TICKET" ""}}
+                             "bb" helper "update" "BOXP-1" "--vault" vault args)))]
+    (owner-helper-reassign! vault "codex-sol")
+    (spit ticket (str/replace (slurp ticket) "assignee: codex-sol" "assignee: claude-fable"))
+    (let [before-board (slurp board) before-ticket (slurp ticket)]
+      (is (not= 0 (run! "--lane" "Ready")))
+      (is (= before-board (slurp board)) "nothing written")
+      (is (= before-ticket (slurp ticket))))
+    (testing "a note without a new revision is not refused"
+      (is (= 0 (run! "--note" "memo"))))
+    (testing "the Owner names the assignee"
+      (is (= 0 (run! "--lane" "Ready" "--assignee" "claude-fable")))
+      (is (re-find #"assignee::claude-fable" (slurp board))))
+    (testing "once they agree, a lane change without --assignee goes through"
+      (is (= 0 (run! "--lane" "Blocked")))
+      (is (re-find #"status::blocked" (slurp board))))))
 
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

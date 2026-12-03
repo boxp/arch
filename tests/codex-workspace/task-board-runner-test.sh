@@ -9510,9 +9510,11 @@ test_transition_no_projection_while_record() {
 }
 
 # T4 (Owner wins): the Owner's helper update lands after the card write of a
-# committed handoff. The helper writes the ticket's assignee to both sides
-# with a new revision, so that assignee is the Owner's: it starts once and
-# the planned target never does.
+# committed handoff. The card and the ticket disagree, so the helper refuses a
+# lane change without --assignee (it would copy the ticket's assignee as the
+# Owner's; codex review of arch#16048) and writes nothing. The Owner names the
+# assignee; that new revision is the Owner's: it starts once and the planned
+# target never does.
 test_transition_owner_update_after_card_write_wins() {
   local tmp vault state bin id=BOXP-956
   tmp="$(mktemp -d)"
@@ -9523,7 +9525,9 @@ test_transition_owner_update_after_card_write_wins() {
   make_fake_codex "${bin}"
   handoff_setup "${vault}" "${id}"
   PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE="$(handoff_message codex-sol)" tick_halt_after "${vault}" "${state}" 'vault Task' '*'
-  owner_helper update "${id}" --vault "${vault}" --lane Ready
+  ! owner_helper update "${id}" --vault "${vault}" --lane Ready 2>/dev/null || fail 'the helper copied a disagreeing assignee'
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*assignee::codex-sol"
+  owner_helper update "${id}" --vault "${vault}" --lane Ready --assignee codex
   assert_ticket_card_rev_match "${vault}" "${id}"
   sleep 1
   for k in 2 3; do
