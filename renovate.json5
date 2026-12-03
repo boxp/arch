@@ -618,6 +618,22 @@
       matchPackageNames: ["cri-o/cri-o"],
       allowedVersions: "<=1.36.6",
     },
+    // [XTERM-6.0.0] auth gateway の端末 (BOXP-634) は xterm 6.0.0 でタッチスクロールが効かない
+    // (xtermjs/xterm.js#5489: スマートフォンで端末をスワイプしても過去の出力へ戻れない)。
+    // 修正は 6.0.0 の後の版に入るため、6.0.0 と対の addon-fit 0.11.0 だけを外す。
+    // 次の安定版 (6.0.1 / 6.1.0 等) は通常どおり PR になる。その PR でタッチスクロールを確かめる。
+    {
+      matchFileNames: ["docker/codex-workspace/Dockerfile"],
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["@xterm/xterm"],
+      allowedVersions: "!/^6\\.0\\.0$/",
+    },
+    {
+      matchFileNames: ["docker/codex-workspace/Dockerfile"],
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["@xterm/addon-fit"],
+      allowedVersions: "!/^0\\.11\\.0$/",
+    },
     // [TS7-PORTFOLIO] apps/portfolio の `astro check` (@astrojs/check 0.9.12) は
     // peerDependencies typescript "^5.0.0 || ^6.0.0" で TS7 を受けず lock 更新も失敗する
     // (arch#13832)。TS 6.x までは通常どおり追従する。
