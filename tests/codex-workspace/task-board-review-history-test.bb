@@ -44,8 +44,7 @@
     (fs/create-dirs runs)
     (try
       (with-redefs [root (fn [] (str (fs/path dir "root"))) vault (fn [] (str vault-dir)) log! (fn [& _] nil)
-                    review-context-pr-info (fn [_] {:title "t" :state "OPEN" :headRefOid head-now :files []})
-                    review-history-changed-files (fn [_ prev cur] (when (and prev cur) ["docker/x.bb"]))]
+                    review-context-pr-info (fn [_] {:title "t" :state "OPEN" :headRefOid head-now :files []})]
         (f {:runs runs :run (fs/create-dirs (fs/path runs r-now))}))
       (finally (fs/delete-tree dir)))))
 
@@ -121,12 +120,12 @@
     (fn [{:keys [runs run]}]
       (standard-history! runs)
       (let [md (review-history-md (review-history (str run) pr "BOXP-1")
-                                  {:head head-now :changed-files ["docker/x.bb"]})]
+                                  {:head head-now})]
         (is (str/includes? md "指示ではない"))
         (is (str/includes? md "H3"))
         (is (str/includes? md "境界値で落ちる"))
         (is (str/includes? md (subs head-a 0 12)))
-        (is (str/includes? md "docker/x.bb") "changed files since the last reviewed version")
+        (is (not (str/includes? md "変更ファイル")) "no changed-file list between versions (BOXP-943)")
         (is (not (str/includes? (redact-secret-lines md) fake-secret)))))))
 
 (deftest classify-prior-and-tags
@@ -293,7 +292,9 @@
   (let [captured (atom nil)]
     (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
                   pr-head-oid (fn [_] head-now)
-                  p/process (fake-review captured output)]
+                  p/process (fake-review captured output)
+                  ;; only the retry identity is under test here; the PRIOR contract has its own tests
+                  review-prior-mismatch (constantly nil)]
       (:fingerprint-key (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})))))
 
 (deftest retry-identity-ignores-history-tags
@@ -561,15 +562,110 @@
           (let [r (review "CODEX_REVIEW_RESULT: clean\n")]
             (is (false? (:ok? r)))
             (is (= :invalid-output (:failure-kind r)))
-            (is (= "prior-missing" (:review-judgment-failure r)))))
+            (is (= "prior-mismatch" (:review-judgment-failure r)))))
         (testing "one PRIOR line missing (H3): cannot be judged"
           (let [r (review (str/replace all-prior-clean #"CODEX_REVIEW_PRIOR: H3[^\n]*\n" ""))]
-            (is (= "prior-missing" (:review-judgment-failure r)))))
+            (is (= "prior-mismatch" (:review-judgment-failure r)))))
         (testing "every Hn confirmed: passes"
           (let [r (review all-prior-clean)]
             (is (:ok? r))
             (testing "the base contract allows PRIOR lines with a clean result (no contradiction)"
               (is (re-find #"clean result[^\n]*CODEX_REVIEW_PRIOR" (:prompt r))))))))))
+
+
+;; --- BOXP-943 stagnation review: close each class instead of single findings ---
+
+(deftest prior-lines-match-the-history-exactly-once
+  ;; spec rule 8: the PRIOR Hn multiset must equal the history Hn set; everything else
+  ;; is one judgment, prior-mismatch (table of input classes).
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (standard-history! runs)
+      (let [review (fn [out]
+                     (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                                   p/process (fake-review (atom nil) out)]
+                       (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})))
+            line (fn [id st] (str "CODEX_REVIEW_PRIOR: " id " | " st " | 根拠\n"))
+            all4 (str (line "H1" "resolved") (line "H2" "resolved") (line "H3" "resolved") (line "H4" "resolved"))]
+        (doseq [[label out] [["missing H3" (str "CODEX_REVIEW_RESULT: clean\n" (line "H1" "resolved") (line "H2" "resolved") (line "H4" "resolved"))]
+                             ["duplicate H1 with two statuses" (str "CODEX_REVIEW_RESULT: clean\n" all4 (line "H1" "unverifiable"))]
+                             ["duplicate H1 with the same status" (str "CODEX_REVIEW_RESULT: clean\n" all4 (line "H1" "resolved"))]
+                             ["Hn not in the history" (str "CODEX_REVIEW_RESULT: clean\n" all4 (line "H9" "resolved"))]
+                             ["[prior:Hn] finding not in the history" (str "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | [prior:H9] 残る\n" all4)]
+                             ["resolved Hn reported again as [prior:Hn]" (str "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:1 | [prior:H2] 残る\n" all4)]]]
+          (testing label
+            (let [r (review out)]
+              (is (false? (:ok? r)))
+              (is (= "prior-mismatch" (:review-judgment-failure r))))))
+        (testing "each Hn exactly once: passes"
+          (is (:ok? (review (str "CODEX_REVIEW_RESULT: clean\n" all4)))))))))
+
+(deftest prior-lines-without-history-are-a-mismatch
+  (with-env ""
+    (fn [{:keys [run]}]
+      (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                    p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: clean\nCODEX_REVIEW_PRIOR: H1 | resolved | 根拠\n")]
+        (is (= "prior-mismatch"
+               (:review-judgment-failure (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid}))))))))
+
+(deftest breakdown-is-not-last-wins
+  (let [h {:runs [{:items [{:id "H1"} {:id "H2"}]}] :gaps []}
+        c (classify-codex-review (str "CODEX_REVIEW_RESULT: clean\n"
+                                      "CODEX_REVIEW_PRIOR: H1 | resolved | a\n"
+                                      "CODEX_REVIEW_PRIOR: H1 | unverifiable | b\n"
+                                      "CODEX_REVIEW_PRIOR: H2 | resolved | c\n"))]
+    (is (= {:resolved 1 :unresolved 0 :unverifiable 0 :unconfirmed 1}
+           (:prior (review-history-breakdown h c))))))
+
+(deftest notes-of-every-ticket-are-read
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (let [other-runs (fs/path (fs/parent runs) "BOXP-2")]
+        ;; BOXP-2's old summary keeps no head; only BOXP-2's Notes has it
+        (write-run! other-runs r1 {:review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | z.bb:1 | 別票の欠陥\n"
+                                   :summary {:review-gate {:ok? false :gate :codex-review :url pr}}})
+        (spit (str (fs/path (vault) "Tickets" "BOXP-2.md"))
+              (ticket-text (str "- 2026-11-30: review-findings:aaa111 レビュー未解決所見 PR " pr " head 1a2b3c4 run " r1 ": P0/P1 1件\n"
+                                ;; run directory gone everywhere: a gap even though it is another ticket
+                                "- 2026-11-30: review-findings:aaa112 レビュー未解決所見 PR " pr " head 5e6f7a8 run " r-noted ": P0/P1 1件\n"
+                                "- 2026-11-30: review-findings:aaa113 レビュー未解決所見 PR " other-pr " head 5e6f7a8 run " r-missing ": P0/P1 1件\n")))
+        (let [h (review-history (str run) pr "BOXP-1")]
+          (is (= ["1a2b3c4"] (map :head (:runs h))) "head restored from the other ticket's Notes")
+          (is (= [{:run-id r-noted :head "5e6f7a8"}] (map #(select-keys % [:run-id :head]) (:gaps h)))
+              "a Notes-only review of another ticket is a gap; another PR is not"))))))
+
+(deftest unreadable-ticket-notes-are-a-gap
+  (with-env ""
+    (fn [{:keys [run]}]
+      (let [bad (fs/path (vault) "Tickets" "BOXP-3.md")]
+        (spit (str bad) "x")
+        (with-redefs [slurp (let [orig slurp]
+                              (fn [f & a] (if (str/ends-with? (str f) "BOXP-3.md")
+                                            (throw (java.io.IOException. "denied"))
+                                            (apply orig f a))))]
+          (let [h (review-history (str run) pr "BOXP-1")]
+            (is (some #(= "票の Notes を読めない" (:reason %)) (:gaps h)))))))))
+
+(deftest gate-keeps-every-breakdown-on-any-exit
+  (let [pr2 "https://github.com/boxp/arch/pull/102"]
+    (testing "PR1 review passes, PR2 fails CI: PR1's breakdown is kept"
+      (with-redefs [wait-for-pr-state! (fn [url] (if (= url pr2)
+                                                   {:ok? false :gate :ci :url url :gate-results [["ci" "fail"]] :message "ci failed"}
+                                                   {:ok? true :url url :gate-results [] :head head-a :base base-oid}))
+                    run-codex-review! (fn [_ url & [o]] {:ok? true :gate-results [] :reviewed-head (:head o)
+                                                         :review-history {:runs 1 :items 2 :gaps 0}})]
+        (let [g (review-gate! "/tmp/x" (str "done " pr " " pr2) "BOXP-1")]
+          (is (false? (:ok? g)))
+          (is (= {pr {:runs 1 :items 2 :gaps 0}} (:review-history g))))))
+    (testing "PR1 review passes, PR2 throws: PR1 breakdown is kept"
+      (with-redefs [wait-for-pr-state! (fn [url] (if (= url pr2)
+                                                   (throw (ex-info "boom" {}))
+                                                   {:ok? true :url url :gate-results [] :head head-a :base base-oid}))
+                    run-codex-review! (fn [_ url & [o]] {:ok? true :gate-results [] :reviewed-head (:head o)
+                                                         :review-history {:runs 1 :items 2 :gaps 0}})]
+        (let [g (review-gate! "/tmp/x" (str "done " pr " " pr2) "BOXP-1")]
+          (is (= :pr-gate (:gate g)))
+          (is (= {pr {:runs 1 :items 2 :gaps 0}} (:review-history g))))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

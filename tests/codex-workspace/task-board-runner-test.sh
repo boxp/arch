@@ -146,6 +146,13 @@ fi
 mkdir -p "$(dirname "${last_message}")"
 if grep -q '^CODEX_REVIEW_GATE$' "${prompt}"; then
   printf '%s\n' "${CODEX_FAKE_REVIEW_MESSAGE:-CODEX_REVIEW_RESULT: clean}" >"${last_message}"
+  # BOXP-943: name every earlier finding Hn of the prompt exactly once, like a real reviewer.
+  if [[ "${CODEX_FAKE_REVIEW_PRIOR_FROM_PROMPT:-0}" == 1 ]]; then
+    prior_n="$(sed -n 's/.*earlier finding Hn (H1 to H\([0-9][0-9]*\)).*/\1/p' "${prompt}" | head -n 1)"
+    for ((prior_i = 1; prior_i <= ${prior_n:-0}; prior_i++)); do
+      printf 'CODEX_REVIEW_PRIOR: H%s | unverifiable | not checked by the fake\n' "${prior_i}" >>"${last_message}"
+    done
+  fi
   if [[ "${json}" == true && "${CODEX_FAKE_REVIEW_NO_JSON:-0}" != 1 ]]; then
     printf '%s\n' '{"type":"thread.started","thread_id":"fake-review-thread"}' '{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":20,"output_tokens":30,"reasoning_output_tokens":5}}'
   fi
@@ -2471,11 +2478,8 @@ test_review_same_p1_retry_count_survives_p2_changes() {
     for ((i = 1; i <= count; i++)); do
       message+=$'\nCODEX_REVIEW_FINDING: P2 | x | wording'
     done
-    # BOXP-935: a re-review must confirm every earlier finding Hn (up to H5 here).
-    for ((i = 1; i <= 6; i++)); do
-      message+=$'\nCODEX_REVIEW_PRIOR: H'"${i}"' | unverifiable | not checked by the fake'
-    done
-    CODEX_FAKE_REVIEW_MESSAGE="${message}" review_severity_tick
+    # BOXP-935/BOXP-943: a re-review names every earlier finding Hn exactly once.
+    CODEX_FAKE_REVIEW_PRIOR_FROM_PROMPT=1 CODEX_FAKE_REVIEW_MESSAGE="${message}" review_severity_tick
   done
   assert_file_contains "${vault}/Tickets/BOXP-405.md" 'Retrying with Codex instruction 2/2'
   assert_file_contains "${vault}/Tickets/BOXP-405.md" '^status: blocked$'
