@@ -918,5 +918,38 @@
           (is (= "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）" (gaps r1)))
           (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []})))))))))
 
+(deftest history-urls-ipv6-and-bracketed-paths
+  ;; spec rule 8 (fourteenth re-review): the host runs to the first / ? # or space, so an
+  ;; IPv6 literal does not stop it; the path is redacted up to the space.
+  (let [md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
+                                       :items [{:id "H1" :severity "P0" :location "a.bb:1"
+                                                :description (str "漏れる https://[2001:db8::1]/webhook/SYNTHETIC_CREDENTIAL "
+                                                                  "https://[2001:db8::2]:8443/x/SYNTH_TWO "
+                                                                  "https://hooks.example/a[b]/SYNTH_THREE "
+                                                                  "(https://hooks.example/p/SYNTH_FOUR).")}]}]
+                               :gaps []}
+                              {:head head-now})]
+    (is (not (str/includes? md "SYNTHETIC_CREDENTIAL")))
+    (is (not (str/includes? md "SYNTH_TWO")))
+    (is (not (str/includes? md "SYNTH_THREE")))
+    (is (not (str/includes? md "SYNTH_FOUR")))
+    (is (str/includes? md "https://[2001:db8::1]/[REDACTED]"))
+    (is (str/includes? md "https://[2001:db8::2]:8443/[REDACTED]"))
+    (is (str/includes? md "(https://hooks.example/[REDACTED])."))))
+
+(deftest case-variant-record-is-not-borrowed-when-its-artifact-is-gone
+  ;; spec rule 8 (fourteenth re-review): with two spellings in the gate record, the one
+  ;; artifact left takes only its own record, and the missing spelling is a gap.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (let [pr-b "https://github.com/Boxp/arch/pull/100"
+            d (write-run! runs r1 {:summary {:review-gate {:ok? false :gate :codex-review :url pr-b :head nil
+                                                          :checked-pr-urls [pr] :checked-pr-heads {pr head-a}}}})]
+        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: clean\n")
+        (let [h (review-history (str run) pr "BOXP-1")]
+          (is (= [[nil "ゲート不通過"]] (mapv (juxt :head :verdict) (:runs h))))
+          (is (= 1 (count (:gaps h))))
+          (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []})))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

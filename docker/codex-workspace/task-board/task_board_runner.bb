@@ -4665,6 +4665,19 @@
                   (update :checked-pr-heads #(into {} (filter (fn [[u _]] (own? u)) %))))
         (not (own? (:url gate))) (dissoc :url :head :review-judgment-failure)))))
 
+(defn review-history-gate-spellings
+  "The artifact names of every spelling of `pr-url` in a run's gate record
+  (fourteenth re-review), so a spelling whose artifact is gone is still known."
+  [gate pr-url]
+  (when (map? gate)
+    (->> (concat (:checked-pr-urls gate) (keys (:checked-pr-heads gate))
+                 (when (= :codex-review (:gate gate)) [(:url gate)]))
+         (filter #(and % (review-history-same-pr? pr-url %)))
+         (map #(str (codex-review-artifact-base (str %)) ".md"))
+         distinct
+         sort
+         vec)))
+
 (defn review-history-noted-runs
   "Run IDs that the ticket Notes record as a review of `pr-url`, each with its head."
   [ticket-text pr-url]
@@ -4739,14 +4752,25 @@
                                         (catch Exception e
                                           (log! (str "review history: run " run-id " directory unreadable: " (.getMessage e)))
                                           [::unlistable]))
+                              paths (filterv #(instance? java.nio.file.Path %) arts)
+                              ;; Thirteenth/fourteenth re-review: with several case-variant artifacts,
+                              ;; or several spellings of this PR in the gate record, each artifact
+                              ;; takes head and gate state only from its own URL spelling, and a
+                              ;; recorded spelling whose artifact is gone is read as a missing one.
+                              spellings (review-history-gate-spellings run-gate pr-url)
+                              exact? (and (= (count paths) (count arts))
+                                          (or (> (count paths) 1) (> (count spellings) 1)))
                               ;; Twelfth re-review: every case variant is read, each as its own version.
-                              art (or arts [nil])]
-                        art art
-                        :let [;; Thirteenth re-review: with several case-variant artifacts, each one
-                              ;; takes head and gate state only from its own URL spelling.
-                              gate (if (and (> (count arts) 1) (instance? java.nio.file.Path art))
-                                     (review-history-gate-for-artifact run-gate (str (fs/file-name art)))
-                                     run-gate)
+                              pairs (if exact?
+                                      (concat
+                                       (for [a paths]
+                                         [a (review-history-gate-for-artifact run-gate (str (fs/file-name a)))])
+                                       (for [s spellings
+                                             :when (not-any? #(= s (str (fs/file-name %))) paths)]
+                                         [nil (review-history-gate-for-artifact run-gate s)]))
+                                      (map (fn [a] [a run-gate]) (or arts [nil])))]
+                        [art gate] pairs
+                        :let [
                               ;; Seventh re-review: the saved gate judgment wins over re-parsing.
                               unjudged (when (and (= :codex-review (:gate gate)) (review-history-same-pr? pr-url (:url gate)))
                                          (some-> (:review-judgment-failure gate) str not-empty))]
@@ -4840,15 +4864,25 @@
   "Every scheme:// URL keeps only its host (and port) unless the host is GitHub:
   path, query and fragment become /[REDACTED] (thirteenth re-review: a secret in a
   URL path, as in Slack incoming webhooks, is closed as a class, not per service).
-  A closing ) ] > or quote of Markdown is not part of the URL."
+  Fourteenth re-review: the authority runs to the first / ? # or space (an IPv6
+  literal such as [2001:db8::1] never stops it) and everything after it up to the
+  space is redacted; only trailing ) ] > quotes and punctuation are kept so that
+  Markdown is not broken."
   [text]
   (str/replace (str text)
-               #"(?i)\b([a-z][a-z0-9+.-]*://)((?:\[REDACTED\]@)?)([^\s/?#)\]>\"'<]+)([/?#](?:\[REDACTED\]|[^\s\[\])>\"'<])*)?"
-               (fn [[whole scheme userinfo host more]]
-                 (if (or (empty? more)
-                         (review-history-url-kept-hosts (str/lower-case (str/replace host #":\d+$" ""))))
-                   whole
-                   (str scheme userinfo host "/[REDACTED]")))))
+               #"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#]+)([/?#]\S*)?"
+               (fn [[whole scheme authority more]]
+                 (let [host (-> authority
+                                (str/replace #"^.*@" "")
+                                (str/replace #"[)\]>\"'.,;:!?]+$" "")
+                                (str/replace #":\d+$" "")
+                                str/lower-case)]
+                   (if (or (empty? more) (review-history-url-kept-hosts host))
+                     whole
+                     (str scheme authority "/[REDACTED]"
+                          ;; the ] closing an earlier [REDACTED] is not a Markdown closer
+                          (second (re-find #"([)\]>\"'.,;:!?]*)$"
+                                           (str/replace more "[REDACTED]" "R")))))))))
 
 (defn review-history-field
   "One field of the history as one redacted line (BOXP-935): redacted before it is
