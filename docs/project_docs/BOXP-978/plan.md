@@ -1,0 +1,82 @@
+# BOXP-978: plan ファイルを公開 Artifacts に置かず非公開 S3 で受け渡す
+
+正本の仕様: Obsidian `Projects/arch-required-ci-migration/spec.md` §10（R16〜R27、例 Q1〜Q19）と §2・§3（特権 plan の base 制限、例 E10〜E14）。
+旧方針（全 target の plan 一律停止、PR #16064）は本人が撤回しクローズ済み。再開・再作成はしない。
+
+## 目的
+
+tfaction（v2.3.5）は `plan_file_s3` 未設定のため、plan のたびに tfplan.json / tfplan.binary を公開 Artifacts に上げている。
+どちらも prior_state 由来で SSM 値などの秘密を含みうる。plan/apply・drift を止めずに、plan ファイルを公開遮断した S3 で受け渡す。
+
+## 仕組み
+
+- plan: `plan.out` を `s3://boxp-arch-tfaction-plan-file/tfaction_plan/<run id>/<attempt>/<target>/plan.out` へ PutObject。
+  公開 Artifacts には非秘密のメタ（bucket・key・SHA-256・summary・plan_hash）だけ。JSON はどこにも上げない。
+- apply: 既存の照合（plan run の head SHA = PR head SHA）で選んだ run のメタを読み、S3 から取得して SHA-256 を照合（不一致なら停止）。
+
+## 段階（2026-12-03 改訂: レビュー S1/S2 対応、仕様 R21・R23）
+
+公開 Artifacts に秘密入り plan が新たに出る移行期間を作らないため、設定（PR-B）を先に入れ、バケット（PR-A）を後に apply する。
+PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM SecureString を管理）などの plan が従来どおり json/binary を公開しうるため。
+
+1. PR-B（CI 定義変更 = 特権 plan が走らず、本人確認後にマージ）: `tfaction-root.yaml` の各 target group に `plan_file_s3`（bucket・`tfaction_plan/`）を設定（root には置かない。tfaction は wd → group → root の順に解決するため、root に置くと tfaction target にも効く）。
+   `terraform/aws/tfaction` だけは `terraform/aws/**` より前の専用 target group に置き `plan_file_s3` を付けない（tfaction は最初に一致した group を使う。この target の state は IAM・S3 設定だけで秘密を含まない）。
+   設定のテスト `tests/plan-file-s3/test-root-config.bb`（Q12/Q12b、tfaction.yaml を持つ全 target の実効値を確認）を同梱。
+2. 切替（仕様 R24、レビュー S1 対応）: PR の plan は event 時点のマージコミットの設定で最後まで走るので、PR-B の直前に始まった run はマージ後も旧設定で json/binary を公開しうる。そこで旧設定の run が走っていない・始まらない状態を作ってからマージする。
+   1. `gh workflow disable test.yaml` と `gh workflow disable schedule-detect-drifts.yaml`（新しい plan run を起こさない。apply は `apply.yaml` で止まらない）。
+   2. 両 workflow について `gh api --paginate repos/boxp/arch/actions/workflows/<file>/runs` で全ページを取得し、`status` が `completed` 以外（`requested`・`queued`・`pending`・`waiting`・`in_progress` を含む）の run をすべて `gh run cancel`、同じ取得をやり直して 0 件を確認（待って完了させると旧設定で公開されるので待たない）。cancel した run は Re-run しない（旧設定で走る）。
+   3. PR-B をマージ → 続けて PR-A（本 PR）をマージ → `apply.yaml` の apply 成功を確認。無効化中なので、PR-B 後に他 target の plan が fail-closed で失敗し続ける期間も生じない。
+   4. 再有効化の前に、base が `main` 以外の open PR が 0 件であることを確認する（下記「旧ブランチを base にした PR」、R27 (b)）。両 workflow を `gh workflow enable`。無効化中に event があった PR は一覧にし、新しい push で plan し直す。
+   - 開始条件: 手順 1 の前に base が `main` 以外の open PR が 0 件であることを確認する（R27、本人決定 CD-10）。旧 run の再実行（R28）は本人方針 CD-09 により後続対応とし、切替の前提にしない（旧 run は Re-run しない）。
+   - 中止条件: 手順 2 で 0 件にできない／手順 3 の apply が失敗 → 無効のまま止めて本人に報告（公開に戻して迂回しない）。
+   - 無効化は本人了承（CD-06）のうえ切替の数分〜十数分だけで、撤回済みの一律停止ではない。
+3. PR-A（本 PR）: `terraform/aws/tfaction` に
+   - バケット（Block Public Access 4 項目、ACL 無効、SSE-S3、バージョニング有効、`tfaction_plan/` の現行版・非現行版とも 30 日失効）
+   - バケットポリシー: 非 TLS 拒否／object 読み取りは apply ロール以外を明示 Deny（plan ロールは ReadOnlyAccess を持つため）／`s3:PutObject*` は plan ロール以外を明示 Deny（Delete 系は Deny しない。既存の AdministratorAccess を持つ apply ロールは TLS 経由で object と版を削除できる）
+   - plan ロールに `tfaction_plan/*` への `s3:PutObject` だけの inline policy（apply ロールは既存の Administrator のまま変更なし）。読み取り Deny のバケットポリシーとバージョニングに `depends_on` し、それらより先に書き込み権限が付かないようにする（R26）
+   - CI 定義（`.github/**`、`tfaction-root.yaml`）には触れない（触れると特権 plan が走らず apply できない）。
+   - この PR の tfaction target の plan だけは公開 Artifacts に出る（IAM・S3 設定のみで秘密を含まない）。
+4. PR-A の apply 成功を確認（以後、他 target の plan は S3 に保存される）。
+5. 合成データ確認: 実秘密でない canary 値を state に持つ確認用 target の PR で、公開 Artifacts に `terraform_plan_json_*`・`terraform_plan_file_*` が無い（判定用の `tfaction-plan-result-*` などメタ以外の既存成果物は許容）・全公開成果物に canary が含まれない・マージ後 apply が S3 取得と hash 照合に通ることを確かめる。
+6. 結果と残る公開経路を BOXP-937 へ報告。
+
+## 書き込み権限の範囲（レビュー S2 対応、仕様 R23・R25）
+
+- 上書き禁止をバケットポリシーで強制できない: tfaction v2.3.5 の `uploadPlanToS3` は `PutObjectCommand` に `IfNoneMatch` を付けない（最新 main も同じ）ので、`s3:if-none-match` を必須にすると全 plan の保存が失敗する。plan ロールは全 PR branch で共有で、IAM で run 単位の key に絞る主体（session tag 等）もない。
+- よって残るのは「push 権限を持つ者が自分の branch の run から別 run の key を上書きし、その PR の apply を hash 不一致で止める」可用性への影響だけ。
+  - 機密性・完全性は守られる: apply は head SHA 照合で選んだ run のメタの key だけを読み SHA-256 を照合するので、上書きされた plan は apply されない。plan ロールは GetObject を拒否される。
+  - 新しい能力ではない: 同じ主体は既に state バケットの `*.tflock` への PutObject/DeleteObject（terraform-aws-tfaction v0.2.5 `lock_terraform_state`）で lock を置き任意 target の apply を止められ、ReadOnlyAccess と terraform plan で SSM 値も読める。
+  - 回復: 影響を受けた PR の plan を新しい attempt で実行し直し（key に attempt 番号が入るので別 key）、apply を再実行する。上書き前の版はバージョンとして 30 日残り調査に使える。
+- 本人了承済み（2026-12-03、チケット BOXP-978 Conditions CD-06「案A」）: この可用性の残余（照合不一致時に apply が安全側に停止し、新しい attempt で再 plan が必要になりうる）を受容し、R24 の切替手順の範囲で進める。代替案（tfaction に If-None-Match 送信を追加して上書き禁止）は方式変更のため本チケットでは採らない。tfaction が If-None-Match を送るようになれば、バケットポリシーで上書きを禁止して閉じる。
+
+## 対象外
+
+一般権限の拡大、無関係な apply、既存成果物の削除、鍵操作、tailscale/lolice 個別停止（BOXP-937 §8）の解除。
+
+## 残る経路（コードでは閉じない、報告対象）
+
+- 旧 run の Re-run: 下記「後続対応: 旧 run の再実行」（R28、CD-09 で後続対応）。
+- tfcmt の PR コメントの plan 出力（sensitive はマスクされる）は本対応の対象外。
+- S3 の plan は 30 日で失効するが、Artifacts のメタは約 90 日残り、tfaction の apply は鮮度を見ない。30 日を超えて放置した PR をマージすると apply は S3 取得で安全側に停止する（公開には戻らない）。回復は再 plan。
+
+## 旧ブランチを base にした PR（レビュー S1、仕様 R27、2026-12-03 本人決定 CD-10）
+
+- `pull_request` の plan は PR のマージコミット（head と base の合成）の workflow と `tfaction-root.yaml` で走る。切替前に切られた同一リポジトリのブランチ（`plan_file_s3` なし）を base にした Terraform PR を push 権限者が作ると、旧設定で Longhorn などの json/binary が公開 Artifacts に上がりうる。
+- 本人決定（CD-10）による扱い:
+  - (a) 新しい設定では特権 plan を main 向けに限る。#16069 で `.github/scripts/ci-trust-decision.sh` に入力 `BASE_MAIN`（`github.event.pull_request.base.ref == 'main'`）を追加し、base が main 以外の Terraform PR は特権 plan を走らせず status-check を失敗させる（仕様 §2・§3 例 E10〜E14）。切替後に main から切られたブランチを base にした PR はこの判定を持つので閉じる。
+  - (b) 運用: 切替前の旧ブランチを base にした Terraform PR は作らない。切替の前（段階 2 開始条件）と後（手順 4）に base が `main` 以外の open PR が 0 件であることを確認する。2026-12-03 時点で 0 件。
+  - (c) 残余（後続対策、BOXP-937 へ返す）: 切替前に切られた既存の旧ブランチは旧 workflow を持つので (a) は効かない。旧ブランチ削除・plan ロールの OIDC 信頼条件変更・旧 run の再実行は今回しない（CD-10）。
+
+## 後続対応: 旧 run の再実行（レビュー S1、仕様 R28、本人方針 CD-09 により今回の切替の前提にしない）
+
+- 切替前の test.yaml の run（例: run 46935640697 attempt 1、2026-12-02、Longhorn の json/binary 成果物あり。2026-11-03 以降の test.yaml run は 1000 件以上）は再実行可能期間内にある。再実行は元の SHA・ref・設定（plan_file_s3 なし）で走るため、手順 2-4 の再有効化後に書込権限者が Re-run すると、秘密を含みうる plan が新たに公開 Artifacts に上がる。
+- 無効化中の workflow の run は再実行できないが、再有効化で再び可能になる。main 側の設定変更では元 run の設定を変えられない。
+- 本人方針（2026-12-03、Conditions CD-09）: 既に公開された成果物と旧 run 再実行による再公開の恒久対処は、今回の非公開化の後の別対応とし、その完了を今回の切替の前提にしない。今回は旧 run を再実行しない。旧 run・成果物の削除、SSM 値の rotate（鍵操作）、OIDC 信頼条件の変更は今回実施しない。
+- 後続対応の選択肢（本チケット外で本人が決める）: (a) 旧 run・成果物の削除、(b) 公開済みでありうる SSM 値の rotate、(c) plan ロールの OIDC 信頼条件変更で旧設定 run の AWS 認証を拒否、(d) 旧 run を Re-run しない運用の継続。
+## 検証
+
+- `tests/plan-file-s3/test-policy.sh`（本 PR）: 仕様の Q1〜Q11・Q13・Q14 と R26 を簡略化した評価器で確認（実装前は失敗、実装後は全件成功。読み取り Deny を消すと Q1/Q2、バージョニングを `Suspended` にすると Q13、失効ルールの prefix を変えると Q14、`depends_on` を消すと R26 が失敗することも確認。Q13/Q14 は対象リソースのブロック内だけを検査）。
+- `tests/plan-file-s3/test-root-config.bb`（#16069）: Q12/Q12b。
+- `terraform fmt -check` / `terraform validate` 成功。
+- Lean/TLA+: 不要（固定のポリシー文書と設定値の評価で、状態機械・並行の規則ではない。受け渡しの順序は tfaction 既存の head SHA 照合と hash 照合に依存し、本変更はそこを変えない）。
+- 切替手順（R24）は run と merge の並行を扱うが、無効化＋cancel で 0 件を確認してからマージする順序で並行自体をなくす一回限りの手作業なので TLA+ は使わず、各段で `gh run list` の結果を記録して確認する。

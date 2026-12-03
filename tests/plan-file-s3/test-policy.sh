@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# Tests the private S3 store of Terraform plan files (BOXP-978 TD-02).
+# Expected values come from the spec (Obsidian Projects/arch-required-ci-migration/spec.md,
+# section 10, rules R16-R20 and R23, examples Q1-Q14), not from the implementation.
+#
+# The policies are evaluated by a simplified evaluator: same account, an explicit
+# Deny wins, an Allow comes from the identity policies of the role (modelled below)
+# or the bucket policy, and only the condition keys aws:PrincipalArn and
+# aws:SecureTransport are supported. It is not the real AWS evaluation.
+# Usage: tests/plan-file-s3/test-policy.sh [path/to/terraform/aws/tfaction]
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+dir="${1:-${script_dir}/../../terraform/aws/tfaction}"
+failures=0
+fail() {
+  echo "FAIL: $*"
+  failures=$((failures + 1))
+}
+
+bucket=boxp-arch-tfaction-plan-file
+account=839695154978
+plan_role="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_terraform_plan"
+apply_role="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_terraform_apply"
+tfmigrate_plan_role="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_tfmigrate_plan"
+
+render() {
+  sed -e "s|\${bucket}|${bucket}|g" \
+    -e "s|\${apply_role_arn}|${apply_role}|g" \
+    -e "s|\${plan_role_arn}|${plan_role}|g" \
+    -e "s|\${key_prefix}|tfaction_plan/|g" "$1"
+}
+
+bucket_policy_file="${dir}/policies/plan_file_bucket_policy.json.tftpl"
+put_policy_file="${dir}/policies/plan_file_put_policy.json.tftpl"
+for f in "$bucket_policy_file" "$put_policy_file" "${dir}/plan_file_s3.tf"; do
+  [[ -f "$f" ]] || {
+    echo "FAIL: missing ${f}"
+    exit 1
+  }
+done
+bucket_policy="$(render "$bucket_policy_file")"
+put_policy="$(render "$put_policy_file")"
+jq -e . >/dev/null <<<"$bucket_policy" || fail "the bucket policy is not JSON after rendering"
+jq -e . >/dev/null <<<"$put_policy" || fail "the put policy is not JSON after rendering"
+if grep -qF "\${" <<<"${bucket_policy}${put_policy}"; then
+  fail "an unrendered template variable is left"
+fi
+
+# Identity policies (Allow only) per principal. ReadOnlyAccess grants s3:Get* and
+# s3:List* on every resource; AdministratorAccess grants everything. The plan role
+# also gets the new put policy under test.
+identity_policies() {
+  case "$1" in
+    "$plan_role")
+      jq -n --argjson put "$put_policy" '[{Effect: "Allow", Action: ["s3:Get*", "s3:List*"], Resource: "*"}] + ($put.Statement | if type == "array" then . else [.] end)'
+      ;;
+    "$tfmigrate_plan_role")
+      jq -n '[{Effect: "Allow", Action: ["s3:Get*", "s3:List*"], Resource: "*"}]'
+      ;;
+    "$apply_role")
+      jq -n '[{Effect: "Allow", Action: "*", Resource: "*"}]'
+      ;;
+    *) jq -n '[]' ;;
+  esac
+}
+
+# decide PRINCIPAL ACTION KEY SECURE -> allow|deny
+decide() {
+  local principal="$1" action="$2" key="$3" secure="$4"
+  jq -r -n \
+    --argjson bp "$bucket_policy" \
+    --argjson idp "$(identity_policies "$principal")" \
+    --arg principal "$principal" --arg action "$action" \
+    --arg resource "arn:aws:s3:::${bucket}/${key}" --arg secure "$secure" '
+    def arr: if type == "array" then . else [.] end;
+    def glob($s): . as $p | ($p | gsub("[.+^$(){}|\\[\\]\\\\]"; "\\\\\(.)") | gsub("\\*"; ".*") | gsub("\\?"; ".")) as $re | $s | test("^" + $re + "$");
+    def matches_action: (.Action // [] | arr | any(glob($action))) and ((.NotAction // null) == null);
+    def matches_resource: (.Resource // [] | arr | any(glob($resource)));
+    def principal_ok: if has("Principal") then (.Principal == "*" or (.Principal.AWS // [] | arr | any(. == "*" or . == $principal))) else true end;
+    def cond_ok:
+      (.Condition // {}) | to_entries | all(
+        .key as $op | .value | to_entries | all(
+          .key as $k | (.value | arr) as $vals |
+          (if $k == "aws:PrincipalArn" then $principal elif $k == "aws:SecureTransport" then $secure else error("unsupported condition key " + $k) end) as $actual |
+          if $op == "ArnNotEquals" or $op == "StringNotEquals" then ($vals | all(. != $actual))
+          elif $op == "ArnEquals" or $op == "StringEquals" then ($vals | any(. == $actual))
+          elif $op == "Bool" then ($vals | any(tostring == $actual))
+          else error("unsupported condition operator " + $op) end));
+    def applies: matches_action and matches_resource and principal_ok and cond_ok;
+    ($bp.Statement | arr) as $bs |
+    if any($bs[]; .Effect == "Deny" and applies) then "deny"
+    elif $principal != "anonymous" and any($idp[]; .Effect == "Allow" and applies) then "allow"
+    elif any($bs[]; .Effect == "Allow" and applies) then "allow"
+    else "deny" end'
+}
+
+check() {
+  local label="$1" principal="$2" action="$3" key="$4" secure="$5" want="$6" got
+  got="$(decide "$principal" "$action" "$key" "$secure")" || {
+    fail "${label} evaluation error"
+    return
+  }
+  if [[ "$got" == "$want" ]]; then
+    echo "ok: ${label} ${action} ${key} -> ${got}"
+  else
+    fail "${label} ${action} ${key} (secure=${secure}) expected ${want}, got ${got}"
+  fi
+}
+
+key="tfaction_plan/1/1/terraform/aws/t/plan.out"
+check Q1 "$plan_role" s3:GetObject "$key" true deny
+check Q1b "$plan_role" s3:GetObjectVersion "$key" true deny
+check Q2 "$tfmigrate_plan_role" s3:GetObject "$key" true deny
+check Q3 "$apply_role" s3:GetObject "$key" true allow
+check Q4 "$apply_role" s3:GetObject "$key" false deny
+check Q5 "$plan_role" s3:PutObject "$key" true allow
+check Q5b "$plan_role" s3:PutObject "$key" false deny
+check Q6 "$plan_role" s3:PutObject other/x true deny
+check Q7 "$tfmigrate_plan_role" s3:PutObject "$key" true deny
+check Q8 "$apply_role" s3:PutObject "$key" true deny
+check Q9 anonymous s3:GetObject "$key" true deny
+
+# Q10: the new plan role policy allows only s3:PutObject on the prefix.
+q10="$(jq -c '[.Statement | if type == "array" then .[] else . end | {Effect, Action: (.Action | if type == "array" then . else [.] end), Resource: (.Resource | if type == "array" then . else [.] end)}]' <<<"$put_policy")"
+want_q10="[{\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\"],\"Resource\":[\"arn:aws:s3:::${bucket}/tfaction_plan/*\"]}]"
+if [[ "$q10" == "$want_q10" ]]; then
+  echo "ok: Q10 the plan role gets only s3:PutObject on the prefix"
+else
+  fail "Q10 the plan role policy is ${q10}, want ${want_q10}"
+fi
+
+# Q11 / R16: block public access (all four), ACLs disabled, the bucket name.
+tf="${dir}/plan_file_s3.tf"
+for attr in block_public_acls block_public_policy ignore_public_acls restrict_public_buckets; do
+  if grep -Eq "^[[:space:]]*${attr}[[:space:]]*=[[:space:]]*true[[:space:]]*$" "$tf"; then
+    echo "ok: Q11 ${attr} = true"
+  else
+    fail "Q11 ${attr} is not true"
+  fi
+done
+if grep -Eq 'object_ownership[[:space:]]*=[[:space:]]*"BucketOwnerEnforced"' "$tf"; then
+  echo "ok: R16 ACLs disabled"
+else
+  fail "R16 object_ownership is not BucketOwnerEnforced"
+fi
+if grep -Eq "bucket[[:space:]]*=[[:space:]]*\"${bucket}\"" "$tf"; then
+  echo "ok: R16 bucket name"
+else
+  fail "R16 bucket name is not ${bucket}"
+fi
+
+# Prints the body of one top-level resource block of plan_file_s3.tf, so the
+# checks below cannot match text of a later resource.
+resource_block() {
+  awk -v hdr="resource \"$1\" \"$2\" {" '
+    index($0, hdr) == 1 { inside = 1; next }
+    inside && /^}/ { exit }
+    inside { print }
+  ' "$tf"
+}
+
+# Q13 / R23: versioning keeps a plan file overwritten by another run's plan role.
+versioning="$(resource_block aws_s3_bucket_versioning plan_file)"
+if grep -Eq '^[[:space:]]*status[[:space:]]*=[[:space:]]*"Enabled"[[:space:]]*$' <<<"$versioning" &&
+  grep -Eq '^[[:space:]]*bucket[[:space:]]*=[[:space:]]*aws_s3_bucket\.plan_file\.id[[:space:]]*$' <<<"$versioning"; then
+  echo "ok: Q13 versioning Enabled"
+else
+  fail "Q13 versioning of the bucket is not Enabled"
+fi
+# Q14 / R20 / R23: under the plan file prefix, current and noncurrent versions
+# expire after 30 days.
+lifecycle="$(resource_block aws_s3_bucket_lifecycle_configuration plan_file)"
+if grep -Eq '^[[:space:]]*prefix[[:space:]]*=[[:space:]]*local\.plan_file_key_prefix[[:space:]]*$' <<<"$lifecycle" &&
+  grep -Eq "^[[:space:]]*plan_file_key_prefix[[:space:]]*=[[:space:]]*\"tfaction_plan/\"" "$tf"; then
+  echo "ok: Q14 lifecycle rule targets tfaction_plan/"
+else
+  fail "Q14 lifecycle rule does not target tfaction_plan/"
+fi
+if grep -Pzo '(?s)expiration \{\s*days\s*=\s*30\s*\}' <<<"$lifecycle" >/dev/null; then
+  echo "ok: Q14 current versions expire after 30 days"
+else
+  fail "Q14 current versions do not expire after 30 days"
+fi
+if grep -Pzo '(?s)noncurrent_version_expiration \{\s*noncurrent_days\s*=\s*30\s*\}' <<<"$lifecycle" >/dev/null; then
+  echo "ok: Q14 noncurrent versions expire after 30 days"
+else
+  fail "Q14 noncurrent versions do not expire after 30 days"
+fi
+# R26: the plan role gets PutObject only after the bucket policy (read Deny) and
+# versioning exist, so no plan file is written before they apply.
+put_grant="$(resource_block aws_iam_role_policy terraform_plan_put_plan_file)"
+if grep -Pzo '(?s)depends_on\s*=\s*\[[^]]*aws_s3_bucket_policy\.plan_file[^]]*\]' <<<"$put_grant" >/dev/null &&
+  grep -Pzo '(?s)depends_on\s*=\s*\[[^]]*aws_s3_bucket_versioning\.plan_file[^]]*\]' <<<"$put_grant" >/dev/null; then
+  echo "ok: R26 PutObject grant depends on bucket policy and versioning"
+else
+  fail "R26 PutObject grant does not depend on bucket policy and versioning"
+fi
+
+if [[ "$failures" -ne 0 ]]; then
+  echo "${failures} failure(s)"
+  exit 1
+fi
+echo "all passed"
