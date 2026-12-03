@@ -10,6 +10,7 @@ import {
   setNoteOpen,
 } from './markdown'
 import { parsePrefs } from './prefs'
+import { must } from '../must'
 // BOXP-879: ノートリンクを端末ごとの既定で Obsidian / GitHub のどちらで開くか選べるようにする（note-link-spec の例から）。
 type El = {
   tag: string
@@ -71,6 +72,42 @@ describe('GitHub で見る先', () => {
   it('検査を通らないパス（vault 外・.. ・ . で始まる部分・空）は作らない', () => {
     for (const bad of ['../x.md', '/etc/passwd', '.obsidian/app.json', 'a//b.md', '', 'a\\b.md'])
       expect(githubNoteUrl(bad)).toBeUndefined()
+  })
+})
+
+describe('GitHub 側のファイル名（TD-02: obsidian:// の .md 省略）', () => {
+  const linkOf = (src: string) => render(src).children[0].children.find((c) => c.className === 'note-link')
+  it('通知本文の .md 省略リンクは GitHub だけ .md を付け、Obsidian は書かれたまま', () => {
+    const wrap = linkOf(
+      '[Obsidian の操作手順](obsidian://open?vault=BOXP&file=Projects%2Fvrchat-avatar-on-lolice%2Fupload-prep-spec) に沿って',
+    )
+    const [main, alt] = must(wrap).children
+    expect(main.href).toBe('obsidian://open?vault=BOXP&file=Projects%2Fvrchat-avatar-on-lolice%2Fupload-prep-spec')
+    expect(alt.href).toBe(`${GH}Projects/vrchat-avatar-on-lolice/upload-prep-spec.md`)
+  })
+  it('裸の obsidian:// URL と既定 github でも同じ', () => {
+    setNoteOpen('github')
+    const [main] = must(
+      linkOf('見て obsidian://open?vault=BOXP&file=Projects%2Fa%2F%E8%AA%BF%E6%9F%BB%20v2 です'),
+    ).children
+    expect(main.href).toBe(`${GH}Projects/a/%E8%AA%BF%E6%9F%BB%20v2.md`)
+  })
+  it('拡張子付きはそのまま（他の拡張子は推測しない）', () => {
+    expect(githubNoteUrl('Projects/a/board.canvas')).toBe(`${GH}Projects/a/board.canvas`)
+    expect(githubNoteUrl('Projects/a/archive.7z')).toBe(`${GH}Projects/a/archive.7z`)
+    expect(githubNoteUrl('Projects/a/調査 v1.2')).toBe(`${GH}Projects/a/%E8%AA%BF%E6%9F%BB%20v1.2`)
+    expect(githubNoteUrl('Projects/a/diagram.excalidraw')).toBe(`${GH}Projects/a/diagram.excalidraw`)
+    expect(githubNoteUrl('Tickets/BOXP-768.md')).toBe(`${GH}Tickets/BOXP-768.md`)
+    expect(githubNoteUrl('Projects/vrchat-avatar-on-lolice/upload-prep-spec')).toBe(
+      `${GH}Projects/vrchat-avatar-on-lolice/upload-prep-spec.md`,
+    )
+  })
+  it('設定変更で描き直しても GitHub 側は .md 付き', () => {
+    const p = render('[x](obsidian://open?vault=BOXP&file=Projects%2Fb%2Fc)')
+    refreshNoteLinks(p as unknown as ParentNode, 'github', doc)
+    const [main, alt] = p.querySelectorAll('.note-link')[0].children
+    expect(main.href).toBe(`${GH}Projects/b/c.md`)
+    expect(alt.href).toBe('obsidian://open?vault=BOXP&file=Projects%2Fb%2Fc')
   })
 })
 
