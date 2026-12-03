@@ -52,7 +52,6 @@
   "nil when the card may move (spec A2-A4, A6), else a keyword."
   [{:keys [line]} cutoff fm cards-of-id]
   (let [done (attr line "done") date (parse-date done)
-        revs (keep #(attr (:line %) "rev") cards-of-id)
         board-rev (some-> (:board_rev fm) str str/trim not-empty)]
     (cond
       (not (and (checked? line) (= "done" (attr line "status")))) :not-done
@@ -60,7 +59,9 @@
       (.isAfter date cutoff) :retained
       (nil? fm) :ticket-missing
       (not= "done" (some-> (:status fm) str str/trim)) :ticket-not-done
-      (and board-rev (seq revs) (= (count revs) (count cards-of-id)) (not-any? #{board-rev} revs)) :rev-mismatch
+      ;; A6: keep it unless the archived dependency check (spec 5) would accept
+      ;; one of its lines: rev-less, or rev equal to a non-blank board_rev.
+      (not-any? #(let [rev (attr (:line %) "rev")] (or (nil? rev) (and board-rev (= board-rev rev)))) cards-of-id) :rev-mismatch
       :else nil)))
 
 (defn plan
@@ -102,6 +103,11 @@
   (let [drop-idx (set (map :idx moves))]
     (ensure-pointer (vec (keep-indexed (fn [i l] (when-not (drop-idx i) l)) lines)))))
 
+(defn plan-board
+  "The board after `p`: unchanged when nothing moves (the runner writes nothing then)."
+  [lines p]
+  (if (seq (:move p)) (apply-board lines (:move p)) lines))
+
 (defn archive-path [vault month]
   (fs/path vault "Boards" archive-dir-name (str month ".md")))
 
@@ -128,7 +134,7 @@
    "## 再オープン" ""
    "いつもどおり helper で `task-board.bb update BOXP-N --lane Ready --assignee …` を使う（盤にカードが無い票は票の内容からカードを作り直す）。" ""
    "## 全部戻す" ""
-   "`YYYY-MM.md` のカード行を盤の `## Archive` の末尾へ貼り戻し、runner の `CODEX_TASK_BOARD_ARCHIVE=off` にする。" ""])
+   "先に runner の `CODEX_TASK_BOARD_ARCHIVE=off` にして退避を止め、`YYYY-MM.md` のカード行のうち盤にまだ無い行だけを盤の `## Archive` の末尾へ貼り戻す（二重にしない）。" ""])
 
 (defn archived-done-lines
   "Card lines of `id` in the archive files that are done (for the runner's
@@ -176,6 +182,6 @@
           p (plan lines {:today (or (get opts "--today") (str (java.time.LocalDate/now java.time.ZoneOffset/UTC)))
                          :retain (retain-days (or (get opts "--retain-days") (System/getenv "CODEX_TASK_BOARD_ARCHIVE_RETAIN_DAYS")))}
                   #(read-fm vault %))]
-      (prn (summary lines (apply-board lines (:move p)) p)))))
+      (prn (summary lines (plan-board lines p) p)))))
 
 (when (= *file* (System/getProperty "babashka.file")) (apply -main *command-line-args*))

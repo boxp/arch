@@ -260,5 +260,26 @@
     (fs/create-dirs (fs/path (:vault tv) "Boards" "Task Board Archive"))
     (spit (str (fs/path (:vault tv) "Boards" "Task Board Archive" "2026-11.md")) (str (card "BOXP-6" "done" "2026-11-01" :rev R1) "\n"))
     (in-vault tv (is (= :waiting (wait-dependency-state "BOXP-6")) "spec 5: rev matches the ticket, or the line has no rev"))))
+
+(deftest a6-holds-what-the-archived-dependency-check-would-not-accept
+  ;; spec A6: a card moves only when 5章 would still call it Done after the move.
+  (let [lines (board :archive [(card "BOXP-1" "done" "2026-11-01" :rev R1)            ;; ticket board_rev blank
+                               (card "BOXP-2" "done" "2026-11-01" :rev R1)            ;; mixed: rev R1 + rev-less
+                               (card "BOXP-2" "done" "2026-10-01")
+                               (card "BOXP-3" "done" "2026-11-01" :rev R1)])          ;; matches
+        p (board-archive/plan lines {:today "2026-12-03"}
+                              (fms {"BOXP-1" {:status "done"}
+                                    "BOXP-2" {:status "done" :board_rev R2}
+                                    "BOXP-3" {:status "done" :board_rev R1}}))]
+    (is (= #{"BOXP-2" "BOXP-3"} (moved-ids p)))
+    (is (= {"BOXP-1" :rev-mismatch} (reasons p)))))
+
+(deftest zero-move-plan-reports-the-board-unchanged
+  ;; spec: with nothing to move the runner writes nothing, so :after = :before.
+  (let [lines (board :archive [(card "BOXP-3" "done" "2026-11-30")])
+        p (board-archive/plan lines {:today "2026-12-03"} (fms {"BOXP-3" {:status "done"}}))
+        s (board-archive/summary lines (board-archive/plan-board lines p) p)]
+    (is (= 0 (:moved s)))
+    (is (= (:before s) (:after s)))))
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
