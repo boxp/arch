@@ -9365,89 +9365,114 @@
     (when (locked-by-box? box admin)
       (fs/delete (fs/path admin "locked")))))
 
-;; The directories a checkout sits in go with the empty ones when the run is
-;; being deleted. Their modes are noted first, so a run that is put back after
-;; all has them as they were: made again with the default mode, they would let
-;; others into what the checkout keeps closed.
-(defn checkout-parent-rels
-  "The run (\"\") and every directory between it and a checkout, as paths relative to the run."
-  [checkouts]
-  (distinct (mapcat (fn [{:keys [rel]}]
-                      (if (= "" rel)
-                        []
-                        (cons "" (rest (reductions (fn [acc part] (str acc (when (seq acc) "/") part))
-                                                     "" (butlast (str/split rel #"/")))))))
-                    checkouts)))
+;; BOXP-923/945: one line splits a run in the quarantine. Before the box is
+;; marked committed nothing has been deleted or made, so a kept run goes back by
+;; renames alone and its directories are the very ones it had (inode, mode,
+;; owner, group, ACL). Once marked, nothing is ever put back: what could not go
+;; stays in the box as an error, and the next pass deletes the rest.
+(defn committed-marker [box] (fs/path box "committed"))
 
-(defn note-parent-modes!
-  "Writes the modes of the directories the checkouts sit in to the box."
-  [box run checkouts]
-  (write-edn-file! (fs/path box "modes.edn")
-                   (into {} (for [rel (checkout-parent-rels checkouts)
-                                  :let [dir (if (= "" rel) run (fs/path run rel))]
-                                  :when (fs/directory? dir {:nofollow-links true})]
-                              [rel (java.nio.file.attribute.PosixFilePermissions/toString
-                                    (fs/posix-file-permissions dir {:nofollow-links true}))]))))
-
-(defn make-checkout-parents!
-  "Makes the directories missing between `run` and the checkout at `rel` with
-  a mode only its owner can use, and returns them with the mode each had (the
-  same when that is not known), to be given once everything is back: a mode
-  without the owner's write would keep the rest from being put back."
-  [run rel modes]
-  (vec (for [parent (checkout-parent-rels [{:rel rel}])
-             :let [dir (if (= "" parent) run (fs/path run parent))]
-             :when (not (fs/exists? dir {:nofollow-links true}))]
-         (do (fs/create-dir dir {:posix-file-permissions "rwx------"})
-             [dir (get modes parent "rwx------")]))))
+(defn mark-committed! [box] (fs/create-file (committed-marker box)))
 
 (defn restore-quarantined-run!
-  "Puts what is left in `box` back at the run path: the checkouts into the run
-  first, all inside the box, then the run by one rename that never replaces
-  anything. Returns nil when everything is back, otherwise where it is kept; a
-  later pass tries again."
+  "Puts an uncommitted run in `box` back at the run path: the checkouts into the
+  run first, all inside the box, then the run by one rename that never replaces
+  anything. Never makes a directory: a ticket directory that is gone keeps the
+  run in the box. Returns nil when everything is back, otherwise where it is
+  kept; a later pass tries again."
   [box]
   (try
     (let [{:keys [run-path checkouts]} (read-edn-file (fs/path box "layout.edn") nil)
           run (fs/path box "run")
           exists? #(fs/exists? % {:nofollow-links true})
-          in-run (fn [base rel] (if (= "" rel) (fs/path base) (fs/path base rel)))
-          ;; A note cut short by a crash leaves only the owner's mode.
-          modes (try (or (read-edn-file (fs/path box "modes.edn") nil) {}) (catch Exception _ {}))]
-      (let [made (volatile! [])]
-        (try
-          (doseq [[i {:keys [rel]}] (reverse (map-indexed vector checkouts))
-                  :let [from (fs/path box (str "c" i)) to (in-run run rel)]
-                  :when (exists? from)]
-            (vswap! made into (make-checkout-parents! run rel modes))
-            (fs/move from to {:atomic-move true}))
-          (finally
-            ;; Deepest first, so each is still writable while those in it get theirs.
-            (doseq [[dir mode] (rseq @made)]
-              (fs/set-posix-file-permissions dir mode)))))
+          in-run (fn [base rel] (if (= "" rel) (fs/path base) (fs/path base rel)))]
+      (doseq [[i {:keys [rel]}] (reverse (map-indexed vector checkouts))
+              :let [from (fs/path box (str "c" i)) to (in-run run rel)]
+              :when (exists? from)]
+        (when-not (fs/directory? (fs/parent to) {:nofollow-links true})
+          (throw (ex-info (str "no-parent path=" rel) {})))
+        (fs/move from to {:atomic-move true}))
       (if (or (not (exists? run))
               (and run-path
-                   (do (when-not (exists? (fs/parent run-path)) (fs/create-dir (fs/parent run-path))) true)
+                   (fs/directory? (fs/parent run-path) {:nofollow-links true})
                    (rename-run! (fs/parent run-path) run run-path)))
         (do (unlock-worktrees! box checkouts)
-            (fs/delete-if-exists (fs/path box "modes.edn"))
             (fs/delete-if-exists (fs/path box "layout.edn"))
             (fs/delete box)
             nil)
         (str "quarantine-kept path=" box)))
     (catch Exception e (str "quarantine-kept path=" box " " (one-line (.getMessage e))))))
 
+(defn finish-quarantined-run!
+  "Deletes what is left of a committed run in `box`: its empty directories
+  first, then its checkouts. Returns nil once all is gone, else an error; the
+  box stays with what is left and nothing goes back."
+  [box checkouts]
+  (let [run (fs/path box "run")
+        incomplete (str "delete-incomplete path=" box)]
+    (or
+     (when (fs/exists? run {:nofollow-links true})
+       ;; rmdir(2) refuses anything but an empty directory: a file written
+       ;; after the checks stops it, before any checkout goes.
+       (let [removed (command-result ["find" (str run) "-depth" "-type" "d"
+                                      "-exec" "rmdir" "--" "{}" "+"]
+                                     {:timeout-seconds 600})]
+         (when (fs/exists? run {:nofollow-links true})
+           (str incomplete " "
+                (or (outside-checkout-hold run [])
+                    (str "rmdir-failed " (one-line (:err removed))))))))
+     (let [deleted (volatile! []) current (volatile! nil)]
+       (try
+         (doseq [[i {:keys [rel]}] (map-indexed vector checkouts)
+                 :let [c (fs/path box (str "c" i))]
+                 :when (fs/exists? c {:nofollow-links true})]
+           (vreset! current rel)
+           (fs/delete-tree c)
+           (vswap! deleted conj rel))
+         nil
+         (catch Exception e
+           (str incomplete " " (one-line (.getMessage e))
+                " partial=" (one-line (str @current))
+                (when (seq @deleted) (str " deleted=" (one-line (str/join "," @deleted)))))))))))
+
+(defn drop-quarantine-box!
+  "Takes away the locks, the notes and the box itself once its run is gone."
+  [box checkouts]
+  (unlock-worktrees! box checkouts)
+  (fs/delete-if-exists (committed-marker box))
+  (fs/delete-if-exists (fs/path box "layout.edn"))
+  (fs/delete box))
+
 (defn restore-quarantined-runs!
-  "Puts back runs an earlier pass took but did not finish deleting."
-  []
-  (when (fs/directory? (prune-quarantine-dir) {:nofollow-links true})
-    (with-prune-quarantine-lock
-     nil
-     (fn []
-       (doseq [box (sort-by str (fs/list-dir (prune-quarantine-dir)))]
-         (if-let [kept (restore-quarantined-run! box)]
-           (log! (str "prune: error quarantine-restore " kept))
-           (log! (str "prune: quarantine-restored " box))))))))
+  "Settles the runs an earlier pass left in the quarantine: an uncommitted one
+  goes back, a committed one is deleted to the end, and its repositories and
+  branches join this pass's `git worktree prune` and branch deletion."
+  ([] (restore-quarantined-runs! {:affected-repos (atom #{}) :pending-branches (atom [])}))
+  ([{:keys [affected-repos pending-branches]}]
+   (when (fs/directory? (prune-quarantine-dir) {:nofollow-links true})
+     (with-prune-quarantine-lock
+      nil
+      (fn []
+        (doseq [box (sort-by str (fs/list-dir (prune-quarantine-dir)))]
+          (if (fs/exists? (committed-marker box) {:nofollow-links true})
+            (let [{:keys [checkouts branches]} (try (read-edn-file (fs/path box "layout.edn") nil)
+                                                    (catch Exception _ nil))]
+              (if-let [error (if checkouts
+                               (try (finish-quarantined-run! box checkouts)
+                                    (catch Exception e (str "delete-incomplete path=" box " " (one-line (.getMessage e)))))
+                               (str "delete-incomplete path=" box " layout-unreadable"))]
+                (log! (str "prune: error " error))
+                (do
+                  (when affected-repos (swap! affected-repos into (keep :external-common-dir checkouts)))
+                  (when pending-branches (swap! pending-branches into branches))
+                  (try
+                    (drop-quarantine-box! box checkouts)
+                    (log! (str "prune: quarantine-finished " box))
+                    (catch Exception e
+                      (log! (str "prune: error quarantine-unlock box=" box " " (one-line (.getMessage e)))))))))
+            (if-let [kept (restore-quarantined-run! box)]
+              (log! (str "prune: error quarantine-restore " kept))
+              (log! (str "prune: quarantine-restored " box))))))))))
 
 (defn run-busy-hold
   "A process working inside the run, or a mount in it. A cwd this container
@@ -9482,15 +9507,17 @@
 
 (defn delete-quarantined-run!
   "Deletes a run that is complete, quiet and exactly as inspected, once its
-  checkouts have been taken out of `run`. Returns a hold reason, or nil."
-  [box run run-path checkouts]
+  checkouts have been taken out of `run`. Returns a hold reason while nothing
+  is deleted yet (the run goes back), or a delete-incomplete error after the
+  box is committed (it stays, for the next pass to finish)."
+  [box run checkouts]
   (or (when (fs/exists? run {:nofollow-links true}) (outside-checkout-hold run []))
       (run-busy-hold box)
-      ;; Checkouts are deleted one after another, so each must be deletable
-      ;; before the first goes: a later failure would leave the run without
-      ;; the ones deleted earlier. A directory needs to be readable, writable
-      ;; and searchable for what is in it to go.
-      (let [dirs (mapv #(str (fs/path box (str "c" %))) (range (count checkouts)))
+      ;; What usually keeps a directory from going (one that cannot be read,
+      ;; written or searched) is found here, while the run can still go back
+      ;; whole. It is no proof: what slips through ends as an error past the line.
+      (let [dirs (cond-> (mapv #(str (fs/path box (str "c" %))) (range (count checkouts)))
+                   (fs/exists? run {:nofollow-links true}) (conj (str run)))
             found (when (seq dirs)
                     (command-result (-> ["find"] (into dirs)
                                         (into ["-type" "d" "(" "!" "-readable" "-o" "!" "-writable"
@@ -9499,29 +9526,8 @@
         (when (and found (or (not (zero? (:exit found))) (not (str/blank? (:out found)))))
           (str "delete-failed undeletable path="
                (one-line (str/trim (if (str/blank? (:out found)) (:err found) (:out found)))))))
-      ;; What is left of the run goes first: when it cannot all go, the
-      ;; checkouts are still whole and are put back with it.
-      (when (fs/exists? run {:nofollow-links true})
-        (note-parent-modes! box run (mapv (fn [{:keys [path]}] {:rel (str (fs/relativize run-path path))}) checkouts))
-        ;; rmdir(2) refuses anything but an empty directory.
-        (let [removed (command-result ["find" (str run) "-depth" "-type" "d"
-                                       "-exec" "rmdir" "--" "{}" "+"]
-                                      {:timeout-seconds 600})]
-          (when (or (not (zero? (:exit removed))) (fs/exists? run {:nofollow-links true}))
-            (or (outside-checkout-hold run [])
-                (str "delete-failed " (one-line (:err removed)))))))
-      ;; What is still left to fail (an I/O error) is told as it is.
-      (let [deleted (volatile! []) current (volatile! nil)]
-        (try
-          (doseq [[i {:keys [path]}] (map-indexed vector checkouts)]
-            (vreset! current (str path))
-            (fs/delete-tree (fs/path box (str "c" i)))
-            (vswap! deleted conj (str path)))
-          nil
-          (catch Exception e
-            (str "delete-failed " (one-line (.getMessage e))
-                 " partial=" (one-line @current)
-                 (when (seq @deleted) (str " deleted=" (one-line (str/join "," @deleted))))))))))
+      (do (mark-committed! box)
+          (finish-quarantined-run! box (mapv (fn [{:keys [rel]}] {:rel rel}) checkouts)))))
 
 (defn lock-run-worktrees!
   "Locks the registration of every worktree of the run. Returns a hold reason, or nil."
@@ -9534,60 +9540,75 @@
         checkouts))
 
 (defn delete-run-workspace!
-  "Returns nil on success or a hold reason when the run could not be removed.
+  "Returns nil on success or a reason when the run could not be removed.
 
   BOXP-923: nothing is ever deleted through the run's own path, which other
   processes know and can change at any level. One rename takes the whole run to
   a place nobody else knows; only then is it compared with what was inspected,
-  and anything unexpected puts the run back as it was. The registrations of
-  deleted worktrees are left to the `git worktree prune` that ends the pass."
-  [{:keys [affected-repos]} run-path identity checkouts]
-  (with-prune-quarantine-lock
-   "quarantine-busy"
-   (fn []
-     (let [parent (prune-quarantine-dir)
-           _ (fs/create-dirs parent {:posix-file-permissions "rwx------"})
-           box (fs/create-temp-dir {:dir (fs/real-path parent) :prefix "run-"
-                                    :posix-file-permissions "rwx------"})
-           run (fs/path box "run")
-           replaced (str "run-replaced path=" (one-line (str run-path)))
-           checkouts (mapv (fn [{:keys [path external-common-dir] :as c}]
-                             (merge c (when external-common-dir (worktree-registration path external-common-dir))))
-                           checkouts)
-           drop-box! #(do (unlock-worktrees! box checkouts)
-                          (fs/delete-if-exists (fs/path box "modes.edn"))
-                          (fs/delete-if-exists (fs/path box "layout.edn"))
-                          (fs/delete box))]
-       (write-edn-file! (fs/path box "layout.edn")
-                        ;; Absolute: the pass that puts it back may start elsewhere.
-                        {:run-path (str (fs/absolutize run-path))
-                         :checkouts (mapv (fn [{:keys [path admin]}]
-                                            {:rel (str (fs/relativize run-path path))
-                                             :admin (some-> admin str)})
-                                          checkouts)})
-       (let [reason (try
-                      (or (when (or (nil? identity) (not= identity (run-identity run-path))) replaced)
-                          (lock-run-worktrees! box checkouts)
-                          (run-busy-hold (fs/real-path run-path))
-                          (when-not (rename-run! (fs/parent run-path) run-path run) replaced)
-                          (when (not= identity [(path-identity (fs/parent run-path)) (path-identity run)]) replaced)
-                          (take-quarantined-checkouts! box run run-path checkouts)
-                          (delete-quarantined-run! box run run-path checkouts))
-                      (catch Exception e (str "delete-failed " (one-line (.getMessage e)))))]
-         (if reason
-           (let [kept (restore-quarantined-run! box)]
-             (str reason (when kept (str " " kept))))
-           (do
-             (swap! affected-repos into (keep :external-common-dir checkouts))
-             ;; What cannot be unlocked keeps the box, for the next pass.
-             (try
-               (drop-box!)
-               (catch Exception e
-                 (log! (str "prune: error quarantine-unlock box=" box " " (one-line (.getMessage e))))))
-             ;; Something was written to the path meanwhile; it stays.
-             (when (fs/exists? run-path {:nofollow-links true})
-               (or (when (fs/directory? run-path {:nofollow-links true}) (outside-checkout-hold run-path []))
-                   "run-path-recreated")))))))))
+  and anything unexpected puts the run back by renames alone. Once everything
+  matched, the box is marked committed and nothing goes back any more: what
+  cannot be deleted stays in the box as a delete-incomplete error, finished by a
+  later pass. The registrations of deleted worktrees are left to the
+  `git worktree prune` that ends the pass; `branches` ([common-dir repo branch])
+  are noted so a later pass that finishes the run can delete them too."
+  ([ctx run-path identity checkouts] (delete-run-workspace! ctx run-path identity checkouts []))
+  ([{:keys [affected-repos]} run-path identity checkouts branches]
+   (with-prune-quarantine-lock
+    "quarantine-busy"
+    (fn []
+      (let [parent (prune-quarantine-dir)
+            _ (fs/create-dirs parent {:posix-file-permissions "rwx------"})
+            box (fs/create-temp-dir {:dir (fs/real-path parent) :prefix "run-"
+                                     :posix-file-permissions "rwx------"})
+            run (fs/path box "run")
+            replaced (str "run-replaced path=" (one-line (str run-path)))
+            checkouts (mapv (fn [{:keys [path external-common-dir] :as c}]
+                              (merge c
+                                     {:rel (str (fs/relativize run-path path))}
+                                     (when external-common-dir (worktree-registration path external-common-dir))))
+                            checkouts)]
+        (write-edn-file! (fs/path box "layout.edn")
+                         ;; Absolute: the pass that puts it back may start elsewhere.
+                         {:run-path (str (fs/absolutize run-path))
+                          :checkouts (mapv (fn [{:keys [rel admin external-common-dir]}]
+                                             {:rel rel
+                                              :admin (some-> admin str)
+                                              :external-common-dir external-common-dir})
+                                           checkouts)
+                          :branches (vec branches)})
+        (let [reason (try
+                       (or (when (or (nil? identity) (not= identity (run-identity run-path))) replaced)
+                           (lock-run-worktrees! box checkouts)
+                           (run-busy-hold (fs/real-path run-path))
+                           (when-not (rename-run! (fs/parent run-path) run-path run) replaced)
+                           (when (not= identity [(path-identity (fs/parent run-path)) (path-identity run)]) replaced)
+                           (take-quarantined-checkouts! box run run-path checkouts)
+                           (delete-quarantined-run! box run checkouts))
+                       (catch Exception e (str "delete-failed " (one-line (.getMessage e)))))]
+          (cond
+            (and reason (fs/exists? (committed-marker box) {:nofollow-links true}))
+            (let [error (if (str/starts-with? reason "delete-incomplete")
+                          reason
+                          (str "delete-incomplete path=" box " " reason))]
+              (log! (str "prune: error " error))
+              error)
+
+            reason
+            (let [kept (restore-quarantined-run! box)]
+              (str reason (when kept (str " " kept))))
+
+            :else
+            (do
+              (swap! affected-repos into (keep :external-common-dir checkouts))
+              ;; What cannot be unlocked keeps the box, for the next pass.
+              (try
+                (drop-quarantine-box! box checkouts)
+                (catch Exception e
+                  (log! (str "prune: error quarantine-unlock box=" box " " (one-line (.getMessage e))))))
+              ;; Something was written to the path meanwhile; it stays.
+              (when (fs/exists? run-path {:nofollow-links true})
+                (or (when (fs/directory? run-path {:nofollow-links true}) (outside-checkout-hold run-path []))
+                    "run-path-recreated"))))))))))
 
 (defn ticket-frontmatter-or-nil [ticket-id]
   ;; `ticket-frontmatter` exits the process on a missing file; pruning also
@@ -10233,7 +10254,8 @@
 
           :else
           (let [measurement @measurement]
-          (if-let [reason (delete-run-workspace! ctx run-path identity checkouts)]
+          (if-let [reason (delete-run-workspace! ctx run-path identity checkouts
+                                                  (map #(conj (vec %) branch) branch-repos))]
             (hold reason)
             (do
               (log! (str "prune: delete " run-path))
@@ -11346,7 +11368,7 @@
                        (log! (str "prune: error " label " " path " " (one-line (.getMessage e)))))))]
      (log! (str "prune: start retention-days=" retention-days " dry-run=" dry-run?))
      (when-not dry-run?
-       (guarded "quarantine" (prune-quarantine-dir) restore-quarantined-runs!))
+       (guarded "quarantine" (prune-quarantine-dir) #(restore-quarantined-runs! ctx)))
      (doseq [ticket-dir (child-directories (workspaces-dir))
              :when (not (stop?))]
        (guarded "ticket" ticket-dir

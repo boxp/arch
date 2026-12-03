@@ -4207,10 +4207,10 @@ EOF
     fail "prune-workspaces after the process ended failed"
   [[ ! -e "${ws}/BOXP-354/${old}" ]] || fail "expected the done run to go once its process ended"
 
-  # BOXP-320..357: what changes between the last checks and the rename that
+  # BOXP-320..361: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
-  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347 BOXP-348 BOXP-349 BOXP-350 BOXP-355 BOXP-356 BOXP-357; do
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347 BOXP-348 BOXP-349 BOXP-350 BOXP-355 BOXP-356 BOXP-357 BOXP-358 BOXP-359 BOXP-360 BOXP-361; do
     add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
@@ -4324,6 +4324,10 @@ EOF
                                "quarantine-kept"))
         (assert (empty? (fs/list-dir (aside 333))))
         (fs/delete (fs/parent run))
+        ;; Never made again (BOXP-945): the real one comes back.
+        (restore-quarantined-runs!)
+        (assert (= 1 (count (boxes))))
+        (fs/move (aside 333) (fs/parent run))
         (restore-quarantined-runs!)
         (assert (= [] (boxes)))
         (late (fs/path run "late.txt"))
@@ -4531,22 +4535,26 @@ EOF
           (fs/delete-tree stuck)
           (assert (nil? (attempt "BOXP-355" (fn [_]))))
           (assert (not (fs/exists? (run-of "BOXP-355"))))))
-      ;; BOXP-357: a run kept after its empty directories partly went is back
-      ;; with the modes it had: the parents of its checkouts, gone with them,
-      ;; are made again as they were, not with the default mode.
+      ;; BOXP-357: a run kept by the check before anything is deleted is back
+      ;; by renames alone: the ticket directory, the run and the parents of
+      ;; its checkouts are the very ones they were (inode, mode, setgid, group).
       (when (not= "root" (System/getProperty "user.name"))
         (let [run (run-of "BOXP-357") stuck (fs/path run "tmp" "stuck")
-              modes ["rwx------" "rwx--x---" "rwxr-x---"]
-              dirs [run (fs/path run "scratch") (fs/path run "ghq")]
-              mode #(java.nio.file.attribute.PosixFilePermissions/toString (fs/posix-file-permissions % {:nofollow-links true}))]
+              dirs [(fs/parent run) run (fs/path run "scratch") (fs/path run "ghq")]
+              group (second (str/split (str/trim (:out (command-result ["id" "-Gn"]))) #" "))
+              stat #(str/trim (:out (command-result ["stat" "-c" "%a:%G:%i" (str %)])))]
           (try
-            (doseq [[d m] (map vector dirs modes)] (fs/set-posix-file-permissions d m))
-            (held "BOXP-357" (fn [run]
-                               (fs/create-dirs (fs/path run "tmp" "stuck" "empty"))
-                               (fs/set-posix-file-permissions (fs/path run "tmp" "stuck") "r-xr-xr-x"))
-                  "delete-failed")
-            (assert (fs/exists? (fs/path run "scratch/clone/nested/.git")))
-            (assert (= modes (mapv mode dirs)) (pr-str (mapv mode dirs)))
+            (fs/set-posix-file-permissions run "rwx------")
+            (fs/set-posix-file-permissions (fs/path run "ghq") "rwx--x---")
+            (when group (assert (= 0 (:exit (command-result ["chgrp" group (str (fs/path run "scratch"))])))))
+            (assert (= 0 (:exit (command-result ["chmod" "2750" (str (fs/path run "scratch"))]))))
+            (let [before (mapv stat dirs)]
+              (held "BOXP-357" (fn [run]
+                                 (fs/create-dirs (fs/path run "tmp" "stuck" "empty"))
+                                 (fs/set-posix-file-permissions (fs/path run "tmp" "stuck") "r-xr-xr-x"))
+                    "delete-failed")
+              (assert (fs/exists? (fs/path run "scratch/clone/nested/.git")))
+              (assert (= before (mapv stat dirs)) (pr-str before (mapv stat dirs))))
             (usable "BOXP-357")
             (finally (when (fs/exists? stuck) (fs/set-posix-file-permissions stuck "rwxr-xr-x"))))
           (fs/delete-tree stuck)
@@ -4570,6 +4578,85 @@ EOF
           (fs/delete-tree stuck)
           (assert (nil? (attempt "BOXP-356" (fn [_]))))
           (assert (not (fs/exists? (run-of "BOXP-356"))))))
+      ;; BOXP-358: the ticket directory is gone when the run is to be put back.
+      ;; It is not made again: the run stays in the box until it is back.
+      (let [run (run-of "BOXP-358") tdir (fs/parent run)]
+        (with-redefs [restore-quarantined-run! (fn [_] "cut off")
+                      take-quarantined-checkouts! (fn [& _] "cut off")]
+          (assert (= "cut off cut off" (attempt "BOXP-358" (fn [_])))))
+        (fs/delete tdir)
+        (let [r (restore-quarantined-run! (first (boxes)))]
+          (assert (and r (str/starts-with? r "quarantine-kept")) (pr-str r)))
+        (assert (not (fs/exists? tdir)) "the ticket directory was made again")
+        (assert (= 1 (count (boxes))))
+        (fs/create-dir tdir {:posix-file-permissions "rwx------"})
+        (restore-quarantined-runs!)
+        (assert (= [] (boxes)))
+        (usable "BOXP-358"))
+      ;; Past the committed mark nothing goes back. What is left stays in the
+      ;; box as an error, and the next pass deletes the rest, then lets git
+      ;; prune the registration and deletes the branch of the run.
+      (let [finished! (fn [t]
+                        (let [run (run-of t) branch (str "codex-task-board/" t "-" (env "TEST_OLD"))
+                              ctx2 {:affected-repos (atom #{}) :pending-branches (atom [])}]
+                          (restore-quarantined-runs! ctx2)
+                          (assert (= [] (boxes)) t)
+                          (assert (not (fs/exists? run)) t)
+                          (assert (= #{common} @(:affected-repos ctx2)) t)
+                          (assert (= [[common "boxp/example" branch]] @(:pending-branches ctx2)) t)
+                          (assert (= 0 (:exit (command-result ["git" "--git-dir" common "worktree" "prune"]))) t)
+                          (assert (= 0 (:exit (command-result ["git" "--git-dir" common "branch" "-D" branch]))) t)))
+            delete-noting! (fn [t]
+                             (let [run (run-of t)]
+                               (delete-run-workspace! ctx run (run-identity run) (checkouts-of run)
+                                                      [[common "boxp/example" (str "codex-task-board/" t "-" (env "TEST_OLD"))]])))
+            real-mark mark-committed!]
+        ;; BOXP-359: a later checkout cannot be deleted after the mark (a
+        ;; directory not writable stands for a sticky one owned by another).
+        (when (not= "root" (System/getProperty "user.name"))
+          (let [stuck (atom nil)
+                r (with-redefs [mark-committed! (fn [box]
+                                                  (real-mark box)
+                                                  (let [last-c (last (sort-by str (filter #(re-matches #"c\d+" (str (fs/file-name %))) (fs/list-dir box))))
+                                                        d (fs/path last-c "stuck")]
+                                                    (write! (fs/path d "f"))
+                                                    (fs/set-posix-file-permissions d "r-xr-xr-x")
+                                                    (reset! stuck d)))]
+                    (delete-noting! "BOXP-359"))]
+            (try
+              (assert (and r (str/starts-with? r "delete-incomplete") (str/includes? r " partial=") (str/includes? r " deleted=")) (pr-str r))
+              (assert (not (fs/exists? (run-of "BOXP-359"))) "nothing goes back")
+              (assert (= 1 (count (boxes))))
+              (assert (fs/exists? (fs/path (first (boxes)) "committed")))
+              (restore-quarantined-runs!)
+              (assert (= 1 (count (boxes))) "still cannot be deleted")
+              (assert (not (fs/exists? (run-of "BOXP-359"))))
+              (finally (fs/set-posix-file-permissions @stuck "rwxr-xr-x")))
+            (finished! "BOXP-359")))
+        ;; BOXP-360: cut off right after the mark: the next pass deletes the rest.
+        (let [r (with-redefs [finish-quarantined-run! (fn [& _] "cut off")]
+                  (delete-noting! "BOXP-360"))]
+          (assert (and r (str/starts-with? r "delete-incomplete")) (pr-str r))
+          (assert (not (fs/exists? (run-of "BOXP-360"))))
+          (assert (= 1 (count (boxes))))
+          (finished! "BOXP-360"))
+        ;; BOXP-361: a file written into the run after the mark stops deletion
+        ;; before any checkout goes; the file stays, in the box.
+        (let [r (with-redefs [mark-committed! (fn [box]
+                                                (real-mark box)
+                                                (write! (fs/path box "run" "evidence" "late.txt")))]
+                  (attempt "BOXP-361" (fn [_])))
+              box (first (boxes))]
+          (assert (and r (str/starts-with? r "delete-incomplete") (str/includes? r "outside-checkout path=evidence/late.txt")) (pr-str r))
+          (assert (not (fs/exists? (run-of "BOXP-361"))))
+          (late (fs/path box "run" "evidence" "late.txt"))
+          (assert (= 3 (count (filter #(re-matches #"c\d+" (str (fs/file-name %))) (fs/list-dir box)))))
+          (assert (every? #(fs/exists? (fs/path % ".git")) (filter #(re-matches #"c\d+" (str (fs/file-name %))) (fs/list-dir box))))
+          ;; Somebody takes the file away; the next pass deletes the rest.
+          (fs/delete-tree (fs/path box "run" "evidence"))
+          (restore-quarantined-runs!)
+          (assert (= [] (boxes)))
+          (assert (not (fs/exists? (run-of "BOXP-361"))))))
       ;; Undisturbed runs go away, also one that is a checkout itself.
       (assert (nil? (attempt "BOXP-328" (fn [_]))))
       (git-prune!)
