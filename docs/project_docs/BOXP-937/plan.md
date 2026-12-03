@@ -97,3 +97,10 @@ gate の指摘（ephemeral resource が plan JSON の `resource_changes` にも 
 保存済み plan の apply は、refresh で見つかった既存 resource の drift（`resource_drift`）の更新後の値も state へ保存する。
 apply にする plan は `resource_drift` が無いか空のときだけ通し、それ以外は reject（R2 の noop の後、R3 の前に判定。noop は apply しないので影響なし）。
 テスト P39〜P41（SSM パラメータの drift を含む P1 は reject、同じ drift の P2 は noop、空配列は apply）。P39 は修正前に失敗（apply）→ 全件成功。
+
+## 段階3 追補: 手動作成した読み取り専用 trust の取り込み（CD-05）
+
+- apply 用 identity では `tag:subnet-router` 単独の trust を作れず（400）、本人が管理画面で `github_actions_arch_ci_plan_pr` と同じ条件の trust を手動作成した（client ID `TJTdCWbQQ911CNTRL-k4LVmHMEU611CNTRL`、非秘密）。
+- `TAILSCALE_WIF_CI_PLAN_CLIENT_ID` をこの ID へ切替（旧値は Obsidian の BOXP-937 Notes に控えた）。
+- `wif.tf` に `import` ブロックを足し、この PR 自身の pull_request plan で (1) 新 identity で認証できること、(2) import 対象の属性が `wif.tf` と一致し import 以外の差分がないことを確認する。マージ後は通常 apply が state に取り込むだけ。
+- 仕様・Lean・TLA+: 設定の取り込みだけで新しい規則はないため不要。照合は外部（Tailscale API）の応答で決まる。

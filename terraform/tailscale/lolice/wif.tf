@@ -133,3 +133,10 @@ resource "tailscale_federated_identity" "github_actions_arch_ci_plan_pr" {
 
   depends_on = [tailscale_acl.this]
 }
+
+# The identity above was created by hand in the admin console (BOXP-937 CD-05), because the
+# apply identity's tags cannot own a trust credential tagged only tag:subnet-router.
+import {
+  to = tailscale_federated_identity.github_actions_arch_ci_plan_pr
+  id = "TJTdCWbQQ911CNTRL-k4LVmHMEU611CNTRL"
+}
