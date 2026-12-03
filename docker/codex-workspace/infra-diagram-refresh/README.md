@@ -39,9 +39,9 @@ lineage 図、全体図、portfolio のサムネイルを実構成に追従さ�
      --baseline docs/infra-diagram-refresh/iac-baseline.json --out docs/infra-diagram-refresh/iac-baseline.json
    ```
 
-   反映した場合は `staging/BOXP-N/` の arch と lolice を使います。
-7. live の差分を担当していて反映しない場合は `refresh.bb live-candidate --ticket BOXP-N <新しい snapshot>` で候補を作ります (反映した場合は promote が作ります)。候補は票ごとの `live-candidate-BOXP-N.json` で、accept はこの票の担当分だけを基準へ足し引きします。そのあと `refresh.bb accept --ticket BOXP-N` を実行します。
-8. `gh workflow run schedule-infra-diagram-refresh.yml -R boxp/arch` を実行し、完了後に `refresh.bb tick` と `refresh.bb status` で、この票の `accepted[].residual` が空 (`[]`) になったことを確かめてから done にします。`unchecked` は受入後の比較がまだ来ていない状態で、成功ではありません。他の票の担当分は残っていて構いません。
+   反映した場合は `staging/BOXP-N/` の arch と lolice を使います。 collect 結果に解析できない manifest や収集異常 (件数不足など) があれば、`iac-baseline` は基準を書かずに止まります。collect を直してからやり直します。
+7. live の差分を担当していて反映しない場合は `refresh.bb live-candidate --ticket BOXP-N <新しい snapshot>` で候補を作ります (反映した場合は promote が作ります)。候補は票ごとの `live-candidate-BOXP-N.json` で、accept はこの票の担当分だけを基準へ足し引きします。そのあと `refresh.bb accept --ticket BOXP-N` を実行します。 done にした票は accept できません。
+8. `gh workflow run schedule-infra-diagram-refresh.yml -R boxp/arch` を実行し、完了後に `refresh.bb tick` と `refresh.bb status` で、この票の `accepted[].residual` が空 (`[]`) になったことを確かめてから done にします。`unchecked` は受入後の成功した比較がまだ来ていない状態 (失敗した run は数えません) で、成功ではありません。他の票の担当分は残っていて構いません。
 
 ## 図の規則
 
