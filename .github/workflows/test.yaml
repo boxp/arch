@@ -154,13 +154,16 @@ jobs:
   status-check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # BOXP-763: hermes-agent-candidate is also failed here when it was cancelled (a job
-    # that exceeds timeout-minutes is cancelled, and failure() does not see it).
+    # BOXP-763 / BOXP-937: a needed job that was cancelled also fails here (a job that
+    # exceeds timeout-minutes is cancelled, and failure() does not see it). Every job
+    # except enable-auto-merge (needs this job) and renovate-auto-merge-hold (not
+    # required by design) is needed. Checked by .github/scripts/test-status-check-needs.sh.
     needs:
       - adr
       - ci-definition-guard
       - conftest-verify
       - disable-auto-merge
+      - ghalint
       - hermes-agent-candidate
       - hide-comment
       - lock-model
@@ -171,7 +174,7 @@ jobs:
       - test
       - test-ansible
       - update-aqua-checksums
-    if: failure() || needs.hermes-agent-candidate.result == 'cancelled'
+    if: failure() || contains(needs.*.result, 'cancelled')
     steps:
       - run: exit 1
 

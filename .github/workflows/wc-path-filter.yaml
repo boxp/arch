@@ -68,7 +68,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
           # The merge commit and its two parents (ci-changed-files.sh diffs HEAD^1..HEAD).
           ref: ${{github.sha}}
           fetch-depth: 2
@@ -84,6 +86,10 @@ jobs:
         run: .github/scripts/ci-changed-files.sh
         env:
           EXPECTED_SHA: ${{github.sha}}
+
+      # BOXP-937: status-check needs every job and fails on a cancelled one (spec 4a, S1-S2).
+      - name: Test the aggregation of status-check
+        run: .github/scripts/test-status-check-needs.sh
 
       # The expected values of these tests come from the spec (examples E1-E9).
       - name: Test the decision script
