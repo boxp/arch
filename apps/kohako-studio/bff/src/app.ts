@@ -1,3 +1,4 @@
+import { type createKanban, syntheticBoard, syntheticTicket } from './kanban.js'
 import { must } from './must.js'
 import { isVisitText } from './visit.js'
 import { createAttachments, AttachmentError, ATTACHMENT_IMAGE_TOTAL, ATTACHMENT_TEXT_TOTAL } from './attachments.js'
@@ -79,6 +80,8 @@ export function createApp(opts: {
   ttsTrial?: ReturnType<typeof createDrama3Tts>
   conversations?: { owner: ReturnType<typeof createConversation>; verifier: ReturnType<typeof createConversation> }
   status?: { get: () => Promise<StatusPayload>; ticket: (id: string) => Promise<TicketResult> }
+  /** BOXP-982 段 1: 家の盤（閲覧のみ）。本人は実際の盤、検証用は合成の盤。未設定なら 503。 */
+  kanban?: ReturnType<typeof createKanban>
   now?: () => number
   fetch?: typeof fetch
   attachments?: ReturnType<typeof createAttachments>
@@ -538,6 +541,33 @@ export function createApp(opts: {
           : r.state === 'unavailable'
             ? json(503, { error: 'board_unavailable' })
             : json(404, { error: 'not_found' })
+      }
+      // BOXP-982 段 1: 盤と票の全文（Notes を含む）。本人だけ。検証用の身元には合成の盤。ほかは 403。
+      if (route === 'board' || route.startsWith('board/')) {
+        if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
+        if (method !== 'GET') return json(405, { error: 'method_not_allowed' })
+        const ticketMatch = /^board\/tickets\/(BOXP-\d{1,6})$/.exec(route)
+        if (route !== 'board' && !ticketMatch) return json(404, { error: 'not_found' })
+        if (principal === 'verifier') {
+          if (!ticketMatch)
+            return json(200, {
+              state: 'ok',
+              fetchedAt: new Date(now()).toISOString(),
+              board: syntheticBoard(),
+              writable: false,
+            })
+          const t = syntheticTicket(ticketMatch[1])
+          return t
+            ? json(200, { state: 'ok', fetchedAt: new Date(now()).toISOString(), ticket: t })
+            : json(404, { error: 'not_found' })
+        }
+        if (!opts.kanban) return json(503, { error: 'board_disabled' })
+        const r = ticketMatch ? await opts.kanban.ticket(ticketMatch[1]) : await opts.kanban.board()
+        if (r.state === 'disabled') return json(503, { error: 'board_disabled' })
+        if (r.state === 'unavailable') return json(503, { error: 'board_unavailable' })
+        if (r.state === 'not_found') return json(404, { error: 'not_found' })
+        // 段 1 は閲覧のみ。書き込みの入口は段 2 で足す。
+        return json(200, ticketMatch ? r : { ...r, writable: false })
       }
       if (method === 'GET' && route === 'me') return json(200, { authenticated: true })
       if (method === 'GET' && route === 'conversation/transcript') {

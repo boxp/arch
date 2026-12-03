@@ -1,0 +1,300 @@
+import { createHash } from 'node:crypto'
+
+/**
+ * BOXP-982 段 1: 家の盤（Kanban）の閲覧。
+ * 現行仕様: vault Projects/kohako-home/kanban-board-spec.md（kohako-home-kanban）。
+ * 盤・票の Markdown をそのまま読み、ファイルの順のまま列とカードにする。家は盤の状態を保存しない。
+ */
+
+export const KNOWN_LANES = ['Draft', 'Backlog', 'Ready', 'In Progress', 'Waiting', 'Blocked', 'Done'] as const
+
+export type KanbanItem =
+  | {
+      type: 'ticket'
+      id: string
+      title: string
+      priority: string | null
+      assignee: string | null
+      repos: string[]
+      wait: { until?: string; tickets?: string[]; text?: string } | null
+      doneAt: string | null
+      duplicate: boolean
+      done: boolean
+      line: string
+      lineNo: number
+    }
+  | { type: 'text'; text: string; done: boolean; line: string; lineNo: number }
+  | { type: 'unreadable'; line: string; lineNo: number }
+
+export type KanbanColumn = {
+  name: string
+  kind: 'rules' | 'lane' | 'archive' | 'unknown'
+  count: number
+  items: KanbanItem[]
+}
+
+export type KanbanBoard = {
+  schema: 'kohako-kanban/v1'
+  version: string
+  blocked: number
+  columns: KanbanColumn[]
+}
+
+const CARD = /^\s*-\s+\[([ xX])\]\s?(.*)$/
+const WIKI = /\[\[Tickets\/(BOXP-\d{1,6})(?:\|([^\]]*))?\]\]/
+const MDLINK = /\[([^\]]*)\]\(Tickets\/(BOXP-\d{1,6})(?:\.md)?\)/
+const attrs = (line: string, key: string) =>
+  [...line.matchAll(new RegExp(`(?:^|\\s)${key}::(\\S+)`, 'g'))].map((m) => m[1])
+const stripId = (label: string, id: string) =>
+  label.startsWith(`${id}:`) ? label.slice(id.length + 1).trim() : label.trim() || id
+
+function parseWait(raw: string | undefined): { until?: string; tickets?: string[]; text?: string } | null {
+  if (!raw) return null
+  const until = /until=([0-9T:.\-+Z]+)/.exec(raw)?.[1]
+  const tickets = [...new Set(raw.match(/BOXP-\d{1,6}/g) ?? [])]
+  return {
+    ...(until ? { until } : {}),
+    ...(tickets.length ? { tickets } : {}),
+    ...(!until && !tickets.length ? { text: raw } : {}),
+  }
+}
+
+export function parseKanbanBoard(text: string): KanbanBoard {
+  const lines = text.split('\n')
+  let i = 0
+  // 先頭の frontmatter は列にしない。
+  if (lines[0]?.trim() === '---') {
+    const end = lines.findIndex((l, k) => k > 0 && l.trim() === '---')
+    if (end > 0) i = end + 1
+  }
+  const columns: KanbanColumn[] = []
+  let current: KanbanColumn | undefined,
+    afterRule = false
+  for (; i < lines.length; i++) {
+    const line = lines[i]
+    if (/^%%\s*kanban:settings/.test(line)) break
+    const heading = /^##\s+(.+?)\s*$/.exec(line)
+    if (heading) {
+      const name = heading[1]
+      const kind: KanbanColumn['kind'] =
+        name === 'Task Board'
+          ? 'rules'
+          : name === 'Archive' && afterRule
+            ? 'archive'
+            : (KNOWN_LANES as readonly string[]).includes(name)
+              ? 'lane'
+              : 'unknown'
+      current = { name, kind, count: 0, items: [] }
+      columns.push(current)
+      afterRule = false
+      continue
+    }
+    if (/^\s*\*\*\*\s*$/.test(line)) {
+      afterRule = true
+      continue
+    }
+    if (!current || !line.trim()) continue
+    const lineNo = i + 1
+    const card = CARD.exec(line)
+    if (!card) {
+      current.items.push({ type: 'unreadable', line, lineNo })
+      continue
+    }
+    const body = card[2],
+      done = card[1] !== ' '
+    const wiki = WIKI.exec(body),
+      md = wiki ? null : MDLINK.exec(body)
+    const id = wiki?.[1] ?? md?.[2]
+    if (!id) {
+      current.items.push({ type: 'text', text: body, done, line, lineNo })
+      continue
+    }
+    current.items.push({
+      type: 'ticket',
+      id,
+      title: stripId(wiki ? (wiki[2] ?? id) : (md?.[1] ?? id), id),
+      priority: attrs(body, 'priority')[0] ?? null,
+      assignee: attrs(body, 'assignee')[0] ?? null,
+      repos: attrs(body, 'repo'),
+      wait: parseWait(attrs(body, 'wait')[0]),
+      doneAt: attrs(body, 'done')[0] ?? null,
+      duplicate: false,
+      done,
+      line,
+      lineNo,
+    })
+  }
+  const seen = new Map<string, number>()
+  for (const c of columns)
+    if (c.kind !== 'archive')
+      for (const it of c.items) if (it.type === 'ticket') seen.set(it.id, (seen.get(it.id) ?? 0) + 1)
+  for (const c of columns) {
+    c.count = c.items.filter((x) => x.type !== 'unreadable').length
+    if (c.kind !== 'archive')
+      for (const it of c.items) if (it.type === 'ticket' && (seen.get(it.id) ?? 0) > 1) it.duplicate = true
+  }
+  return {
+    schema: 'kohako-kanban/v1',
+    version: createHash('sha256').update(text).digest('hex'),
+    blocked: columns.find((c) => c.kind === 'lane' && c.name === 'Blocked')?.count ?? 0,
+    columns,
+  }
+}
+
+const SHOWN_FIELDS = ['status', 'priority', 'assignee', 'repo', 'created', 'closed', 'due'] as const
+const LOCKED_SECTIONS = new Set(['Conditions'])
+
+export type KanbanTicket = {
+  schema: 'kohako-kanban-ticket/v1'
+  id: string
+  title: string
+  fields: Partial<Record<(typeof SHOWN_FIELDS)[number], string>>
+  sections: { name: string; body: string; locked: boolean }[]
+}
+
+export function parseKanbanTicket(id: string, text: string): KanbanTicket {
+  const lines = text.split('\n')
+  const fields: KanbanTicket['fields'] = {}
+  let i = 0
+  if (lines[0]?.trim() === '---') {
+    const end = lines.findIndex((l, k) => k > 0 && l.trim() === '---')
+    if (end > 0) {
+      for (const l of lines.slice(1, end)) {
+        const m = /^([A-Za-z_]+):\s*(.*)$/.exec(l)
+        if (m && (SHOWN_FIELDS as readonly string[]).includes(m[1]) && m[2].trim())
+          fields[m[1] as (typeof SHOWN_FIELDS)[number]] = m[2].trim()
+      }
+      i = end + 1
+    }
+  }
+  let title = id
+  const sections: KanbanTicket['sections'] = []
+  let cur: { name: string; lines: string[] } | undefined
+  const flush = () => {
+    if (cur) sections.push({ name: cur.name, body: cur.lines.join('\n').trim(), locked: LOCKED_SECTIONS.has(cur.name) })
+  }
+  for (; i < lines.length; i++) {
+    const l = lines[i]
+    const h1 = /^#\s+(.+?)\s*$/.exec(l)
+    if (h1 && !cur) {
+      title = stripId(h1[1], id)
+      continue
+    }
+    const h2 = /^##\s+(.+?)\s*$/.exec(l)
+    if (h2) {
+      flush()
+      cur = { name: h2[1], lines: [] }
+      continue
+    }
+    cur?.lines.push(l)
+  }
+  flush()
+  return { schema: 'kohako-kanban-ticket/v1', id, title, fields, sections }
+}
+
+export type KanbanBoardResult =
+  | { state: 'ok'; fetchedAt: string; board: KanbanBoard }
+  | { state: 'disabled' }
+  | { state: 'unavailable' }
+export type KanbanTicketResult =
+  | { state: 'ok'; fetchedAt: string; ticket: KanbanTicket }
+  | { state: 'disabled' }
+  | { state: 'unavailable' }
+  | { state: 'not_found' }
+
+const MAX_BYTES = 4 * 1024 * 1024
+
+/**
+ * codex-workspace の読み取り口（`{base}/board`・`{base}/tickets/BOXP-N`）から Markdown を受ける。
+ * 受け取る形: `{ text: string }`（盤）・`{ id, text }`（票）。base が空なら無効。
+ */
+export function createKanban(opts: { base: string; fetch: typeof fetch; now: () => number }) {
+  async function read(url: string): Promise<{ status: number; data?: unknown }> {
+    const response = await opts.fetch(url, { signal: AbortSignal.timeout(4000), redirect: 'error' })
+    if (response.status === 404) return { status: 404 }
+    if (!response.ok || !response.body) throw Error('upstream')
+    const reader = response.body.getReader(),
+      chunks: Uint8Array[] = []
+    let size = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        size += value.length
+        if (size > MAX_BYTES) {
+          await reader.cancel()
+          throw Error('too large')
+        }
+        chunks.push(value)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    return { status: 200, data: JSON.parse(Buffer.concat(chunks).toString('utf8')) }
+  }
+  const textOf = (data: unknown) =>
+    data && typeof data === 'object' && typeof (data as { text?: unknown }).text === 'string'
+      ? (data as { text: string }).text
+      : undefined
+  const base = opts.base.replace(/\/+$/, '')
+  return {
+    async board(): Promise<KanbanBoardResult> {
+      if (!base) return { state: 'disabled' }
+      try {
+        const r = await read(`${base}/board`)
+        const text = textOf(r.data)
+        if (text === undefined) return { state: 'unavailable' }
+        return { state: 'ok', fetchedAt: new Date(opts.now()).toISOString(), board: parseKanbanBoard(text) }
+      } catch {
+        return { state: 'unavailable' }
+      }
+    },
+    async ticket(id: string): Promise<KanbanTicketResult> {
+      if (!base) return { state: 'disabled' }
+      if (!/^BOXP-\d{1,6}$/.test(id)) return { state: 'not_found' }
+      try {
+        const r = await read(`${base}/tickets/${id}`)
+        if (r.status === 404) return { state: 'not_found' }
+        const text = textOf(r.data)
+        if (text === undefined) return { state: 'unavailable' }
+        return { state: 'ok', fetchedAt: new Date(opts.now()).toISOString(), ticket: parseKanbanTicket(id, text) }
+      } catch {
+        return { state: 'unavailable' }
+      }
+    },
+  }
+}
+
+/** 検証用の身元に返す合成の盤。実在しない番号（BOXP-9xxxx）だけを使う。 */
+const SYNTHETIC = [
+  '## Task Board',
+  '- [ ] これは検証用の合成の盤です。',
+  '## Draft',
+  '- [ ] 題名だけのメモ（合成）',
+  '## Backlog',
+  '- [ ] [[Tickets/BOXP-90001|BOXP-90001: 合成の票（Backlog）]] #ticket priority::low assignee::boxp',
+  '## Ready',
+  '- [ ] [[Tickets/BOXP-90002|BOXP-90002: 合成の票（Ready）]] #ticket priority::high assignee::claude-opus repo::boxp/arch',
+  '## In Progress',
+  '- [ ] [[Tickets/BOXP-90003|BOXP-90003: 合成の票（作業中）]] #ticket priority::medium assignee::codex',
+  '## Waiting',
+  '- [ ] [[Tickets/BOXP-90004|BOXP-90004: 合成の票（待機）]] #ticket priority::medium assignee::claude-opus wait::until=2030-01-01T00:00:00Z',
+  '## Blocked',
+  '- [ ] [[Tickets/BOXP-90005|BOXP-90005: 合成の票（返事待ち）]] #ticket priority::critical assignee::boxp',
+  '## Done',
+  '- [x] [[Tickets/BOXP-90006|BOXP-90006: 合成の票（完了）]] #ticket priority::medium assignee::boxp',
+].join('\n')
+export const syntheticBoard = () => parseKanbanBoard(SYNTHETIC)
+export const syntheticTicket = (id: string): KanbanTicket | undefined =>
+  /^BOXP-9000[1-6]$/.test(id)
+    ? {
+        schema: 'kohako-kanban-ticket/v1',
+        id,
+        title: '合成の票',
+        fields: { status: 'backlog', priority: 'medium', assignee: 'boxp' },
+        sections: [
+          { name: 'Summary', body: '検証用の合成の票です。実在の票ではありません。', locked: false },
+          { name: 'Notes', body: '- 合成のメモ', locked: false },
+        ],
+      }
+    : undefined

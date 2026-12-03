@@ -40,6 +40,8 @@ import {
 import { chatEntries } from './chatlog'
 import { TouchBubble } from './touch-bubble'
 import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './markdown'
+import { initBoard } from './board'
+import './board.css'
 import { initInbox, noticeChoiceValues, noticeChoices, type Item as InboxItem } from './inbox'
 import { type Choice, choiceButtonText, choiceMessage, extractChoices } from './choices'
 // BOXP-500: コハコの家（kohako-home）。Studio と同じ BFF・認証・Web 専用会話を使う全画面 UI。
@@ -4425,3 +4427,8 @@ function pruneHistory(gone: string[]) {
     setBubble('（前の返答は保存期間を過ぎたため、表示を終了しました）')
   } else renderChat()
 }
+// BOXP-982 段 1: 家の盤（閲覧のみ）。書き込みの入口は段 2 で足す。
+initBoard({
+  call,
+  openInbox: () => el('inbox-open').click(),
+})
