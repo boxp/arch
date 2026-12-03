@@ -8556,7 +8556,7 @@ test_handoff_worker_decision() {
   write_ticket "${vault}" "${id}" in-progress codex boxp/example
   env -u CODEX_TASK_BOARD_RUN_ID -u CODEX_TASK_BOARD_TICKET bb "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_todos.bb" \
     conditions add "${id}" --vault "${vault}" --kind 承認 --text "検証環境での再起動まで可" --source hermes-agent --reply-id r1 >/dev/null
-  PATH="${bin}:$PATH" CODEX_FAKE_REVIEW_MESSAGE=$'CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | src/a.clj:10 | nil deref on empty input' \
+  PATH="${bin}:$PATH" CODEX_FAKE_REVIEW_PRIOR_FROM_PROMPT=1 CODEX_FAKE_REVIEW_MESSAGE=$'CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | src/a.clj:10 | nil deref on empty input' \
     CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/123\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick6" 2>&1
   assert_file_contains "${vault}/Tickets/${id}.md" 'レビュー未解決所見 PR https://github.com/boxp/example/pull/123'
   PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 利用枠: 枠切れ\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
@@ -8565,7 +8565,7 @@ test_handoff_worker_decision() {
   grep -A3 '^## Conditions' "${vault}/Tickets/${id}.md" >"${tmp}/conditions-before"
   grep '^conditions_seal:' "${vault}/Tickets/${id}.md" >"${tmp}/seal-before"
   PATH="${bin}:$PATH" CODEX_FAKE_PROMPT_LOG="${tmp}/prompt" CODEX_FAKE_HOOK="cp '${vault}/Tickets/${id}.md' '${tmp}/during.md'" \
-    CODEX_FAKE_REVIEW_MESSAGE=$'CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | src/a.clj:10 | nil deref on empty input' \
+    CODEX_FAKE_REVIEW_PRIOR_FROM_PROMPT=1 CODEX_FAKE_REVIEW_MESSAGE=$'CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | src/a.clj:10 | nil deref on empty input' \
     CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/123\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick8" 2>&1
   assert_file_contains "${tmp}/during.md" 'started from Ready with action implement using codex-sol'
   assert_file_contains "${tmp}/during.md" 'CD-01【承認】検証環境での再起動まで可'
