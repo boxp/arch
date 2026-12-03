@@ -204,8 +204,10 @@
         (is (not (str/includes? text fake-secret)))
         (testing "rule 7: the vault location is never handed to the reviewer"
           (is (not (str/includes? text (str (vault))))))
-        (testing "rule 4: context never lowers the severity policy"
-          (is (re-find #"(?i)does not (?:lower|relax|change) the severity" text)))))))
+        (testing "rule 4: context never lowers the stopping classes; the sentence follows the criteria version (BOXP-951)"
+          (is (re-find #"(?i)does not (?:lower|relax|change) the severity" (review-context-prompt ctx "v1")))
+          (is (re-find #"(?i)does not lower an S1-S4 defect: it stays P0" (review-context-prompt ctx "v3")))
+          (is (re-find #"(?i)does not lower an S1-S4 defect: it stays P0" text)))))))
 
 (deftest classify-unverified
   (testing "rule 5: unverified lines are part of the contract"

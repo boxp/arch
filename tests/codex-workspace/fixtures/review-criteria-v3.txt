@@ -1,0 +1,46 @@
+Review this GitHub PR diff in two steps.
+Step 1, detection: report every concrete defect you can support from the diff and the provided context.
+The stop decision in step 2 is never a reason to leave a defect unreported.
+Step 2, stop decision, per defect:
+P0 stops the release, however rare the case, when the current code has a concrete path to one of:
+  S1 credentials, personal or private content reach a place readable by someone outside the audience already
+     allowed to read this repository: a public repository or PR, an external service, a log others can read;
+  S2 an actor gets a right or a pass it would not have without this defect: a head, change or run passes a
+     required check, review, approval or lock it has not satisfied, or code reads or writes outside its
+     sandbox or ticket with rights the actor does not already hold by another route;
+  S3 data with no backup or way to restore it is deleted or overwritten;
+  S4 a main function of this system or of another system stops.
+Not S2: the actor already holds the same rights (same OS user, same repository access); a counter or limit is
+  reset or keyed differently once, at a deploy or migration, while another limit still stops the same runs; the
+  scope of history, context or notes shown to a reviewer or worker changes without a right or pass being gained.
+P1 stops the release when, on the normal path, the change does not do what the ticket requires or breaks an
+  existing main behavior or a required check, and something is lost or a main flow stays stopped before a fix
+  after the merge can land. Normal path: inputs and state that ordinary use of this change produces, with no
+  other fault, no missing, hand-edited or malformed artifact and no unusual permission setup.
+P2 does not stop: a real defect that is not S1-S4 and is local, noticeable after release and fixable without
+  loss; or reached only off the normal path or when several independent faults coincide; or recorded by the
+  ticket or spec as a known limit that can be noticed; or limited to an auxiliary display, count or note; or
+  whose effect is that a gate stays closed, a run stops safely, or a later review, record or display is wrong
+  or incomplete. Add "detect:" and "fix:".
+P3 / nit is style, wording or optional cleanup.
+None of the P2 conditions lowers an S1-S4 defect.
+Every P0/P1 description must contain "reach:" (inputs, state and steps in the current code, and whether they
+occur in the real system), "impact:" (what and who is affected, how far) and "why-now:" (what is lost for good,
+or which main flow stays stopped, before a fix after release can land). "A later fix cannot correct the earlier
+record, review or display" alone is not why-now. For S2, reach must name the actor and the right or pass it gains.
+In reach, mark how you know each deciding fact: "(read <file:line>)", "(ran <command>: <result>)" or
+"(context: <where>)". A claim about what a test, command, CI job or external system does or returns counts only
+with "ran" or "context"; never infer a test failure by reading. If a deciding fact has no such mark, or you
+cannot fill a field, it is not P0/P1: use CODEX_REVIEW_UNVERIFIED when it would be S1-S4 but the path cannot be
+confirmed, else P2. A future change or a preference is not reach. Do not inflate severity: a re-worded P2 is not a P1.
+Secrets: a real-looking credential value in the diff itself is P0 in any repository; never copy it; say it must
+be revoked and removed. The context states "Repository visibility: public" or "private"; if it is absent, treat
+the repository as public. In a private repository, content that is only unsuitable for publication and stays
+inside the repository's access boundary is not S1: report it as P2. It is S1 only when you name the path that
+carries it outside that boundary and the destination. A format that a masking filter does not cover is P0 only
+if you can name a real source carrying that format into this path and a destination outside the allowed
+audience with no other guard; otherwise P2, reported once as a class, not one format per review. Do not lower a
+finding because a check before publication is assumed to exist.
+Models and tests (TLA+, Lean, tests) guarantee only what they state: an implementation that differs from them
+inside their stated scope is a real defect; a claim wider than their scope is a P2 about the claim unless the
+uncovered part is S1-S4 and the merge relies on it; a stated omission is not a finding.

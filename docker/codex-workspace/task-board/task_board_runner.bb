@@ -2254,7 +2254,7 @@
                             :retry-limit :retry-exhausted? :checked-pr-urls
                             :merged-pr-urls :pr-urls :diagnostic
                             :budget-exhausted? :gate-budget :low-priority-findings :blocking-findings
-                            :review-judgment-failure]))
+                            :review-judgment-failure :review-criteria]))
 
 (defn pr-gate-diagnostic [review-gate]
   ;; A gate's :message may contain gh stderr or review-agent text.  Keep a
@@ -4283,7 +4283,7 @@
     {:verdict (cond reason :invalid (seq blocking) :blocking (seq low) :pass-low :else :clean)
      :reason reason :blocking blocking :low low :unverified (filterv (complement :malformed?) unverified)}))
 
-(defn record-codex-review-usage! [run-dir artifact-base pr-url proc duration-ms]
+(defn record-codex-review-usage! [run-dir artifact-base pr-url proc duration-ms & [criteria]]
   (try
     (let [events (keep (fn [line]
                          (try (json/parse-string line true)
@@ -4297,7 +4297,9 @@
           record {:schema "codex-review-usage/v0" :recorded_at (str (java.time.Instant/now))
                   :pr_url pr-url :exit_code (:exit proc) :duration_ms duration-ms
                   :thread_id (when (string? thread-id) thread-id)
-                  :usage (when recorded? allowed) :usage_status (if recorded? "recorded" "unrecorded")}]
+                  :usage (when recorded? allowed) :usage_status (if recorded? "recorded" "unrecorded")
+                  ;; BOXP-951: version of the stop criteria this review used.
+                  :criteria criteria}]
       (spit (str (fs/path run-dir (str artifact-base "-usage.jsonl")))
             (str (json/generate-string record) "\n") :append true))
     (catch Exception e
@@ -4537,7 +4539,113 @@
       (log! (str "review context build failed: " (.getMessage e)))
       {:error "build-failed"})))
 
-(defn review-context-prompt [ctx]
+;; ---------------------------------------------------------------------------
+;; BOXP-951: versioned stop criteria of the PR gate review
+;; (spec: Projects/task-board-review-stop-criteria/spec.md in the vault)
+;;
+;; The wording that tells the reviewer what stops a release is a version:
+;; v1 is the wording used until 2026-12-03, v3 the one adopted after the
+;; comparison in BOXP-951. The default is v3; CODEX_TASK_BOARD_REVIEW_CRITERIA=v1
+;; restores the previous prompt unchanged. The judgment of the output
+;; (classify-codex-review) is the same for every version: the runner never
+;; lowers a P0/P1 line.
+
+(def codex-review-criteria-default "v3")
+
+(defn codex-review-criteria
+  "Version of the stop criteria. No value selects the default; a value that is
+  neither v1 nor v3 selects v1, so a mistyped rollback never lands on the newer
+  wording."
+  ([] (codex-review-criteria (env "CODEX_TASK_BOARD_REVIEW_CRITERIA" nil)))
+  ([raw]
+   (let [v (str/lower-case (str/trim (str raw)))]
+     (cond
+       (str/blank? v) codex-review-criteria-default
+       (= "v3" v) "v3"
+       :else "v1"))))
+
+(def codex-review-policy-v1
+  (str "Review this GitHub PR diff for actionable bugs, regressions, missing tests, or acceptance-criteria gaps.\n"
+       "Severity policy: P0 is a critical safety problem (secret/credential leakage, data loss, destructive or irreversible operation, security hole); always blocking.\n"
+       "P1 is a concrete defect in this diff with real impact and reproducible evidence (wrong behavior, regression, broken required test, unmet acceptance criterion); blocking.\n"
+       "P2 is an improvement worth considering, not blocking. P3 / nit is style, naming, wording or optional cleanup, not blocking.\n"
+       "Do not inflate severity: a hypothetical future risk, a preference, or a re-worded P2 is not a P1.\n"))
+
+;; Byte-identical to tests/codex-workspace/fixtures/review-criteria-v3.txt, the
+;; file the comparison verified. Do not edit: a changed wording is a new version
+;; that needs its own comparison.
+(def codex-review-policy-v3
+  (str
+       "Review this GitHub PR diff in two steps.\n"
+       "Step 1, detection: report every concrete defect you can support from the diff and the provided context.\n"
+       "The stop decision in step 2 is never a reason to leave a defect unreported.\n"
+       "Step 2, stop decision, per defect:\n"
+       "P0 stops the release, however rare the case, when the current code has a concrete path to one of:\n"
+       "  S1 credentials, personal or private content reach a place readable by someone outside the audience already\n"
+       "     allowed to read this repository: a public repository or PR, an external service, a log others can read;\n"
+       "  S2 an actor gets a right or a pass it would not have without this defect: a head, change or run passes a\n"
+       "     required check, review, approval or lock it has not satisfied, or code reads or writes outside its\n"
+       "     sandbox or ticket with rights the actor does not already hold by another route;\n"
+       "  S3 data with no backup or way to restore it is deleted or overwritten;\n"
+       "  S4 a main function of this system or of another system stops.\n"
+       "Not S2: the actor already holds the same rights (same OS user, same repository access); a counter or limit is\n"
+       "  reset or keyed differently once, at a deploy or migration, while another limit still stops the same runs; the\n"
+       "  scope of history, context or notes shown to a reviewer or worker changes without a right or pass being gained.\n"
+       "P1 stops the release when, on the normal path, the change does not do what the ticket requires or breaks an\n"
+       "  existing main behavior or a required check, and something is lost or a main flow stays stopped before a fix\n"
+       "  after the merge can land. Normal path: inputs and state that ordinary use of this change produces, with no\n"
+       "  other fault, no missing, hand-edited or malformed artifact and no unusual permission setup.\n"
+       "P2 does not stop: a real defect that is not S1-S4 and is local, noticeable after release and fixable without\n"
+       "  loss; or reached only off the normal path or when several independent faults coincide; or recorded by the\n"
+       "  ticket or spec as a known limit that can be noticed; or limited to an auxiliary display, count or note; or\n"
+       "  whose effect is that a gate stays closed, a run stops safely, or a later review, record or display is wrong\n"
+       "  or incomplete. Add \"detect:\" and \"fix:\".\n"
+       "P3 / nit is style, wording or optional cleanup.\n"
+       "None of the P2 conditions lowers an S1-S4 defect.\n"
+       "Every P0/P1 description must contain \"reach:\" (inputs, state and steps in the current code, and whether they\n"
+       "occur in the real system), \"impact:\" (what and who is affected, how far) and \"why-now:\" (what is lost for good,\n"
+       "or which main flow stays stopped, before a fix after release can land). \"A later fix cannot correct the earlier\n"
+       "record, review or display\" alone is not why-now. For S2, reach must name the actor and the right or pass it gains.\n"
+       "In reach, mark how you know each deciding fact: \"(read <file:line>)\", \"(ran <command>: <result>)\" or\n"
+       "\"(context: <where>)\". A claim about what a test, command, CI job or external system does or returns counts only\n"
+       "with \"ran\" or \"context\"; never infer a test failure by reading. If a deciding fact has no such mark, or you\n"
+       "cannot fill a field, it is not P0/P1: use CODEX_REVIEW_UNVERIFIED when it would be S1-S4 but the path cannot be\n"
+       "confirmed, else P2. A future change or a preference is not reach. Do not inflate severity: a re-worded P2 is not a P1.\n"
+       "Secrets: a real-looking credential value in the diff itself is P0 in any repository; never copy it; say it must\n"
+       "be revoked and removed. The context states \"Repository visibility: public\" or \"private\"; if it is absent, treat\n"
+       "the repository as public. In a private repository, content that is only unsuitable for publication and stays\n"
+       "inside the repository's access boundary is not S1: report it as P2. It is S1 only when you name the path that\n"
+       "carries it outside that boundary and the destination. A format that a masking filter does not cover is P0 only\n"
+       "if you can name a real source carrying that format into this path and a destination outside the allowed\n"
+       "audience with no other guard; otherwise P2, reported once as a class, not one format per review. Do not lower a\n"
+       "finding because a check before publication is assumed to exist.\n"
+       "Models and tests (TLA+, Lean, tests) guarantee only what they state: an implementation that differs from them\n"
+       "inside their stated scope is a real defect; a claim wider than their scope is a P2 about the claim unless the\n"
+       "uncovered part is S1-S4 and the merge relies on it; a stated omission is not a finding.\n"))
+
+(defn codex-review-policy [criteria]
+  (if (= "v3" criteria) codex-review-policy-v3 codex-review-policy-v1))
+
+(def review-context-severity-sentence
+  {"v1" "This context does not lower the severity policy: P0 stays always blocking and a concrete P1 defect stays blocking even if the ticket records it as known or out of scope.\n"
+   "v3" "This context does not lower an S1-S4 defect: it stays P0 even if the ticket records it as known or out of scope. For other defects, a limit the ticket or spec records, with a way to notice it, is P2.\n"})
+
+(defn review-repo-visibility
+  "\"public\" or \"private\" for the repository of `pr-url`, or nil when it is
+  not known. nil adds no line, and the v3 wording then treats the repository as
+  public (the stricter side)."
+  [pr-url]
+  (try
+    (when-let [slug (repo-from-pr-url pr-url)]
+      (case (str/trim (str (run-string! ["gh" "repo" "view" slug "--json" "visibility" "--jq" ".visibility"] {})))
+        "PUBLIC" "public"
+        "PRIVATE" "private"
+        nil))
+    (catch Exception _ nil)))
+
+(defn review-context-prompt
+  ([ctx] (review-context-prompt ctx (codex-review-criteria)))
+  ([ctx criteria]
   ;; Spec rule 3 (fail-closed): the whole context part is redacted at once.
   (redact-secret-lines
   (if-let [err (:error ctx)]
@@ -4555,8 +4663,9 @@
            (str "References that were NOT provided (unverified; do not assume their content):\n"
                 (str/join "" (map #(str "- " (:ref %) " — " (:reason %) "\n") (:unavailable ctx)))))
          "Open files read-only and only inside the current working directory when you need more detail; do not open other notes, the vault or home directories, and do not copy their contents into the output.\n"
-         "This context does not lower the severity policy: P0 stays always blocking and a concrete P1 defect stays blocking even if the ticket records it as known or out of scope.\n"
-         "If judging a point needs a document or premise that is missing, unreadable or not provided, do not pass it on assumption: add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n"))))
+         ;; BOXP-951: the sentence follows the criteria version.
+         (get review-context-severity-sentence criteria (get review-context-severity-sentence "v1"))
+         "If judging a point needs a document or premise that is missing, unreadable or not provided, do not pass it on assumption: add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n")))))
 
 (defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls]}]]
   (let [diff (run-string! ["gh" "pr" "diff" pr-url] {})
@@ -4566,15 +4675,16 @@
         context-note (when-not (:error ctx)
                        (str " review context: " (count (:refs ctx)) " reference(s) provided, "
                             (count (:unavailable ctx)) " unavailable (" (:dir ctx) "/manifest.md)."))
+        ;; BOXP-951: the stop criteria are a version; v1 keeps the previous prompt unchanged.
+        criteria (codex-review-criteria)
+        visibility (when (= "v3" criteria) (review-repo-visibility pr-url))
         prompt (str "CODEX_REVIEW_GATE\n"
-                    "Review this GitHub PR diff for actionable bugs, regressions, missing tests, or acceptance-criteria gaps.\n"
-                    "Severity policy: P0 is a critical safety problem (secret/credential leakage, data loss, destructive or irreversible operation, security hole); always blocking.\n"
-                    "P1 is a concrete defect in this diff with real impact and reproducible evidence (wrong behavior, regression, broken required test, unmet acceptance criterion); blocking.\n"
-                    "P2 is an improvement worth considering, not blocking. P3 / nit is style, naming, wording or optional cleanup, not blocking.\n"
-                    "Do not inflate severity: a hypothetical future risk, a preference, or a re-worded P2 is not a P1.\n"
+                    (codex-review-policy criteria)
                     "Exactly one CODEX_REVIEW_RESULT line must appear. For a clean result, output the single line CODEX_REVIEW_RESULT: clean and nothing else except optional CODEX_REVIEW_UNVERIFIED lines. Otherwise return CODEX_REVIEW_RESULT: issues followed by exactly one line per finding: CODEX_REVIEW_FINDING: <P0|P1|P2|P3|nit> | <file:line or area> | <one-line description>. Every CODEX_REVIEW_FINDING line must carry one of the allowed severities and contain all three fields separated by \" | \", with a non-empty location and description. Every finding must have such a line. A point that could not be verified gets one line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>, with both fields non-empty; it is not a finding. Output nothing else: no prose, headings, or bullet lines outside those CODEX_REVIEW_FINDING and CODEX_REVIEW_UNVERIFIED lines.\n\n"
-                    "PR: " pr-url "\n\n"
-                    (review-context-prompt ctx)
+                    "PR: " pr-url "\n"
+                    (when visibility (str "Repository visibility: " visibility "\n"))
+                    "\n"
+                    (review-context-prompt ctx criteria)
                     diff)
         started-ns (System/nanoTime)
         proc @(p/process (cond-> ["codex" "exec"
@@ -4592,7 +4702,7 @@
                            (conj "-"))
                          {:in prompt :out :string :err :string})
         duration-ms (quot (- (System/nanoTime) started-ns) 1000000)
-        _ (record-codex-review-usage! run-dir artifact-base pr-url proc duration-ms)
+        _ (record-codex-review-usage! run-dir artifact-base pr-url proc duration-ms criteria)
         last-message (when (fs/exists? review-path)
                        (slurp (str review-path)))
         unverified (when (zero? (:exit proc))
@@ -4643,6 +4753,10 @@
                                   (when (= reason :malformed-unverified) "A CODEX_REVIEW_UNVERIFIED line is missing its reference or detail. ")
                                   "review artifact: " review-path)})))
       ;; BOXP-837: unverified points never pass silently as verified.
+      ;; BOXP-951: the version is recorded with every result.
+      true
+      (assoc :review-criteria criteria)
+
       (seq unverified)
       (assoc :unverified {:count (count unverified) :path (str unverified-path)})
 
@@ -4764,7 +4878,9 @@
               (seq unverified) (assoc :unverified {:count (reduce + (map :count unverified))
                                                    :paths (mapv :path unverified)})
               (seq ctx-missing) (assoc :review-context-unavailable ctx-missing)
-              (seq pass-notes) (assoc :pass-notes pass-notes))))
+              (seq pass-notes) (assoc :pass-notes pass-notes)
+              ;; BOXP-951: recorded only when a review actually ran in this gate.
+              (seq passed) (assoc :review-criteria (codex-review-criteria)))))
 
         (no-repo-review-marker? last-message)
         {:ok? true
