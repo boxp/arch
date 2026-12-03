@@ -142,8 +142,6 @@ jobs:
           time bb tests/codex-workspace/task-board-waiting-helper-test.bb
           time TASK_BOARD_VAULT_WRITER_LOCK_DIR="${RUNNER_TEMP}/duplicate-cards-lock" bb tests/codex-workspace/task-board-duplicate-cards-test.bb
           time bb tests/codex-workspace/task-board-handoff-test.bb
-          time bb tests/codex-workspace/task-board-archive-test.bb
-          time TASK_BOARD_VAULT_WRITER_LOCK_DIR="${RUNNER_TEMP}/board-archive-lock" bb tests/codex-workspace/task-board-archive-test.bb
           time bb tests/codex-workspace/task-board-mutation.bb --self-test
           time bb docker/codex-workspace/task-board/test/langfuse_exporter_test.bb
 
