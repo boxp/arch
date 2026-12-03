@@ -15,6 +15,7 @@ import {
   reorderMessage,
   reorderableLane,
   noteFieldAfter,
+  noteFieldInit,
 } from './board'
 
 // 期待値は vault Projects/kohako-home/kanban-board-spec.md と 974 の文言（W 番号）から作る。
@@ -205,5 +206,22 @@ describe('段 2a: メモの欄（送信後に残す文）', () => {
     expect(noteFieldAfter('見たよ', '見たよ', true)).toBe('')
     expect(noteFieldAfter('見たよ', '見たよ 次も', true)).toBe('見たよ 次も')
     expect(noteFieldAfter('見たよ', '見たよ', false)).toBe('見たよ')
+  })
+})
+
+describe('段 2a: メモの欄を作る時（送信中に開き直す）', () => {
+  it('送信中の票を開き直した欄は送った文で読み取り専用、別の票の欄は空で書ける', () => {
+    const sending = { ticket: 'BOXP-7001', text: '見たよ', opId: 'home-aaaaaaaa' }
+    expect(noteFieldInit('BOXP-7001', null, sending, true)).toEqual({ text: '見たよ', locked: true })
+    expect(noteFieldInit('BOXP-7002', null, sending, true)).toEqual({ text: '', locked: false })
+  })
+  it('送信中でなければ、下書き→失敗した文の順で残し、書ける', () => {
+    const failed = { ticket: 'BOXP-7001', text: '見たよ', opId: 'home-aaaaaaaa' }
+    expect(noteFieldInit('BOXP-7001', { ticket: 'BOXP-7001', text: '次も' }, failed, false)).toEqual({
+      text: '次も',
+      locked: false,
+    })
+    expect(noteFieldInit('BOXP-7001', null, failed, false)).toEqual({ text: '見たよ', locked: false })
+    expect(noteFieldInit('BOXP-7001', null, null, false)).toEqual({ text: '', locked: false })
   })
 })

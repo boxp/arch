@@ -189,6 +189,19 @@ export function reorderMessage(
 export function noteFieldAfter(sent: string, current: string, applied: boolean): string {
   return applied && current === sent ? '' : current
 }
+type NoteOp = { ticket: string; text: string; opId: string }
+/** メモの欄を作る時の文と読み取り専用か。送信中の票の欄は送った文で読み取り専用、そうでなければ下書き→失敗した文の順。 */
+export function noteFieldInit(
+  id: string,
+  draft: { ticket: string; text: string } | null,
+  op: NoteOp | null,
+  sending: boolean,
+): { text: string; locked: boolean } {
+  if (sending && op?.ticket === id) return { text: op.text, locked: true }
+  if (draft?.ticket === id) return { text: draft.text, locked: false }
+  if (op?.ticket === id) return { text: op.text, locked: false }
+  return { text: '', locked: false }
+}
 /** 操作ID（runner の形 [A-Za-z0-9_-]{8,64}）。 */
 export const newOpId = () => `home-${crypto.randomUUID()}`
 
@@ -223,8 +236,11 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     writable = false,
     saving: string | null = null,
     bandTimer = 0,
-    noteOp: { ticket: string; text: string; opId: string } | null = null,
-    noteDraft: { ticket: string; text: string } | null = null
+    noteOp: NoteOp | null = null,
+    noteDraft: { ticket: string; text: string } | null = null,
+    // 送信中か（noteOp の票）と、いま画面にあるメモの欄（開き直すと作り直される）。
+    noteSending = false,
+    noteField: { ticket: string; area: HTMLTextAreaElement; send: HTMLButtonElement } | null = null
   const cardTags = new Map<string, { text: string; until: number }>()
   const expanded = new Map<string, boolean>(),
     shown = new Map<string, number>()
@@ -674,31 +690,40 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     area.setAttribute('aria-label', 'メモを入力')
     area.maxLength = 4000
     area.rows = 3
-    if (noteDraft?.ticket === id) area.value = noteDraft.text
-    else if (noteOp?.ticket === id) area.value = noteOp.text
+    const init = noteFieldInit(id, noteDraft, noteOp, noteSending)
+    area.value = init.text
     noteDraft = null
     const send = document.createElement('button')
     send.type = 'submit'
     send.textContent = 'メモを追加'
+    area.readOnly = init.locked
+    send.disabled = init.locked
+    noteField = { ticket: id, area, send }
     form.append(area, send)
     form.addEventListener('submit', (e) => {
       e.preventDefault()
       const text = area.value
-      if (!text.trim() || send.disabled) return
+      if (!text.trim() || send.disabled || noteSending) return
       // 同じ票・同じ文のやり直しは同じ操作ID（runner が 2 回目を書かない）。文を変えたら新しい ID。
       if (!(noteOp && noteOp.ticket === id && noteOp.text === text)) noteOp = { ticket: id, text, opId: newOpId() }
       const op = noteOp
       send.disabled = true
       // 応答待ちの間は書けないようにする（成功時に欄を作り直しても、後から書いた文が消えない）。
       area.readOnly = true
+      noteSending = true
       void apply({ op: 'note', op_id: op.opId, ticket: id, text }).then((r) => {
-        send.disabled = false
-        area.readOnly = false
+        noteSending = false
+        // 結果は、その時に画面にある同じ票の欄に当てる（送信中に開き直していれば新しい欄）。
+        const cur = noteField?.ticket === id && noteField.area.isConnected ? noteField : { area, send }
+        for (const f of [{ area, send }, cur]) {
+          f.send.disabled = false
+          f.area.readOnly = false
+        }
         const applied = r.status === 200 && r.result === 'applied'
-        area.value = noteFieldAfter(text, area.value, applied)
+        cur.area.value = noteFieldAfter(text, cur.area.value, applied)
         if (applied) {
           noteOp = null
-          noteDraft = area.value ? { ticket: id, text: area.value } : null
+          noteDraft = cur.area.value ? { ticket: id, text: cur.area.value } : null
           showBand('メモを追加しました', false)
           if (openId === id) void openTicket(id)
         } else showBand('メモを追加できませんでした', true)
