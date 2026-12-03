@@ -4728,7 +4728,12 @@
                         :when (or art summary-unreadable (review-history-reviewed-pr? gate pr-url))]
                     ;; One unreadable run is a gap of its own; it never empties the rest.
                     (merge {:run-id run-id :head (review-history-head gate pr-url) :unjudged unjudged
-                            :summary-unreadable summary-unreadable}
+                            :summary-unreadable summary-unreadable
+                            ;; Eleventh re-review: did the saved gate pass this PR, fail it,
+                            ;; or keep no record of it (no summary, {}, another PR only)?
+                            :gate-state (cond (some #(review-history-same-pr? pr-url %) (:checked-pr-urls gate)) :passed
+                                              (review-history-reviewed-pr? gate pr-url) :failed
+                                              :else :none)}
                            (when (= ::unlistable art) {:text :unlistable})
                            (when (and art (not= ::unlistable art))
                              (try (let [text (slurp (str art))]
@@ -4736,7 +4741,7 @@
                                   (catch Exception e
                                     (log! (str "review history: run " run-id " unreadable: " (.getMessage e)))
                                     {:text :unreadable})))))
-          [runs _] (reduce (fn [[acc n] {:keys [run-id head text classified unjudged summary-unreadable]}]
+          [runs _] (reduce (fn [[acc n] {:keys [run-id head text classified unjudged summary-unreadable gate-state]}]
                              (if-not (string? text)
                                [acc n]
                                (let [c classified
@@ -4747,10 +4752,14 @@
                                                              found))]
                                  [(conj acc {:label (str "R" (inc (count acc))) :run-id run-id :head head
                                              :unjudged unjudged :summary-unreadable summary-unreadable
+                                             :gate-state gate-state
                                              ;; Tenth re-review: the gate judgment lives only in summary.edn;
                                              ;; a readable artifact never stands in for an unreadable one.
                                              :verdict (cond summary-unreadable "ゲート判定不明"
                                                             (or unjudged (= :invalid (:verdict c))) "判定不能"
+                                                            ;; Eleventh re-review: clean only when the gate passed it.
+                                                            (and (= :clean (:verdict c)) (= :none gate-state)) "ゲート判定不明"
+                                                            (and (= :clean (:verdict c)) (= :failed gate-state)) "ゲート不通過"
                                                             (= :clean (:verdict c)) "clean"
                                                             :else "issues")
                                              :items items})
@@ -4775,6 +4784,10 @@
                   {:run-id run-id :head head :reason "run ディレクトリを読めない"})
                 (for [r runs :when (:summary-unreadable r)]
                   {:run-id (:run-id r) :head (:head r) :reason "summary を読めない（ゲート判定不明）"})
+                (for [r runs :when (and (not (:summary-unreadable r)) (= "ゲート判定不明" (:verdict r)))]
+                  {:run-id (:run-id r) :head (:head r) :reason "summary にこの PR のゲート記録が無い（ゲート判定不明）"})
+                (for [r runs :when (= "ゲート不通過" (:verdict r))]
+                  {:run-id (:run-id r) :head (:head r) :reason "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）"})
                 (for [r runs :when (= "判定不能" (:verdict r))]
                   {:run-id (:run-id r) :head (:head r)
                    :reason (if (:unjudged r)

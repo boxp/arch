@@ -815,5 +815,31 @@
           (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []}))))
           (is (not (re-find #"R1[^\n]*clean" md))))))))
 
+(deftest clean-is-shown-only-for-a-passed-gate
+  ;; spec rule 8 (eleventh re-review): a clean artifact is shown as clean only when the
+  ;; saved gate passed this PR; no gate record is ゲート判定不明, a failed gate (e.g. the
+  ;; reviewed version could not be pinned) is ゲート不通過, both counted as gaps.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: clean\n"})
+      (write-run! runs r2 {:review "CODEX_REVIEW_RESULT: clean\n"
+                            :summary {:review-gate {:ok? false :gate :codex-review :url pr}}})
+      (write-run! runs r3 {:review "CODEX_REVIEW_RESULT: clean\n"
+                            :summary {:review-gate {:ok? true :checked-pr-urls [pr] :checked-pr-heads {pr head-c}}}})
+      (write-run! runs r-missing {:review "CODEX_REVIEW_RESULT: clean\n" :summary {}})
+      (let [h (review-history (str run) pr "BOXP-1")
+            by (into {} (map (juxt :run-id :verdict) (:runs h)))
+            gaps (into {} (map (juxt :run-id :reason) (:gaps h)))
+            md (review-history-md h {:head head-now})]
+        (is (= "ゲート判定不明" (by r1)))
+        (is (= "ゲート不通過" (by r2)))
+        (is (= "clean" (by r3)))
+        (is (= "ゲート判定不明" (by r-missing)))
+        (is (= #{r1 r2 r-missing} (set (keys gaps))))
+        (is (= "summary にこの PR のゲート記録が無い（ゲート判定不明）" (gaps r1) (gaps r-missing)))
+        (is (= "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）" (gaps r2)))
+        (is (= 3 (:gaps (review-history-breakdown h {:prior {} :findings []}))))
+        (is (not (re-find #"R1[^\n]*clean" md)))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
