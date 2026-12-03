@@ -45,7 +45,10 @@
   {"shared_5h" ["claude" "five_hour"]
    "shared_7d" ["claude" "seven_day"]
    "fable_7d" ["claude" "seven_day_overage_included"]
-   "primary" ["codex" "primary"]})
+   "primary" ["codex" "primary"]
+   ;; BOXP-944: 便りを書く Hydrogen の枠（Gemini 群）。列の表示には使わない
+   "gemini_5h" ["antigravity" "gemini_5h"]
+   "gemini_7d" ["antigravity" "gemini_weekly"]})
 
 (defn window-state
   "1 つの窓の状態。status.ts の parseQuota と同じ順の判定。now-ms はミリ秒。"
@@ -64,6 +67,7 @@
                         (get-in % [:labels "status"])) series)]
     {:name name
      :used value
+     :reset reset
      :state (cond
               (and present (== present 0)) :not_provided
               (empty? series) :unobserved
@@ -130,8 +134,8 @@
                 {:remain (remain-of (:used w))
                  :q (case (:state w) :near_limit :near :ok :ok :stale)})))))
 
-(def ^:private zone (ZoneId/of "Asia/Tokyo"))
-(def ^:private wdays ["月" "火" "水" "木" "金" "土" "日"])
+(def zone (ZoneId/of "Asia/Tokyo"))
+(def wdays ["月" "火" "水" "木" "金" "土" "日"])
 
 (defn- zdt [epoch-sec] (.atZone (Instant/ofEpochSecond epoch-sec) zone))
 (defn hhmm [epoch-sec] (let [z (zdt epoch-sec)] (format "%02d:%02d" (.getHour z) (.getMinute z))))
@@ -185,9 +189,9 @@
 
 ;; ---------- SVG ----------
 
-(def ^:private col {:ok "#ffffff" :near "#ffd36b" :out "#ff9db5" :stale "#c9c2dc" :unknown "#c9c2dc"})
+(def col {:ok "#ffffff" :near "#ffd36b" :out "#ff9db5" :stale "#c9c2dc" :unknown "#c9c2dc"})
 
-(defn- esc [s] (-> (str s) (str/replace "&" "&amp;") (str/replace "<" "&lt;") (str/replace ">" "&gt;")))
+(defn esc [s] (-> (str s) (str/replace "&" "&amp;") (str/replace "<" "&lt;") (str/replace ">" "&gt;")))
 
 (def ^:private rows
   "下の帯の配置（spec §1 配置）。701 の実効表示に収まるよう、全部を中心から r≤165 に置く。
@@ -212,8 +216,8 @@
          "<text x=\"" x1 "\" y=\"" y "\" text-anchor=\"end\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"" fs "\" fill=\"" c "\">"
          (when mark (str "<tspan font-size=\"13\">" mark " </tspan>")) (esc body) "</text></g>")))
 
-(defn svg
-  "d = {:date :clock :seconds :asof :stale :other :runners}"
+(defn frame
+  "重ね絵の共通部分（下地の暗がり・日付・時計）。閉じタグなし。残り枠の面と便りの面（crystal701.telop）で同じもの。"
   [d]
   (str "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"480\" height=\"480\" viewBox=\"0 0 480 480\"><defs>"
        "<clipPath id=\"disc\"><circle cx=\"240\" cy=\"240\" r=\"240\"/></clipPath>"
@@ -228,7 +232,12 @@
        "<text x=\"240\" y=\"90\" font-family=\"Rajdhani\" font-weight=\"600\" font-size=\"72\" fill=\"#fff\" letter-spacing=\"3\">" (esc (or (:clock d) "--:--")) "</text>"
        (when (:seconds d)
          (str "<text x=\"240\" y=\"150\" font-family=\"Rajdhani\" font-weight=\"700\" font-size=\"56\" fill=\"#ffd36b\">" (esc (:seconds d)) "</text>"))
-       "</g>"
+       "</g>"))
+
+(defn svg
+  "d = {:date :clock :seconds :asof :stale :other :runners}"
+  [d]
+  (str (frame d)
        (apply str (map row (:runners d) (:ys rows)))
        "<g text-anchor=\"middle\" filter=\"url(#sh)\"><text x=\"240\" y=\"" (:asof-y rows) "\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"14\" fill=\""
        (if (:stale d) (col :near) "#fff") "\">" (esc (:asof d)) (when (:other d) (str "・ほか" (:other d))) "</text></g></svg>"))

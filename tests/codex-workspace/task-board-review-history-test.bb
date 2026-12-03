@@ -312,7 +312,8 @@
   "Runs a review whose head reads (if any were made) return `heads` in turn."
   [run heads opts]
   (let [calls (atom []) hs (atom heads)]
-    (with-redefs [run-string! (fn [args & _] (swap! calls conj args) (str "diff --git a/x" (count @calls) " b/x\n"))
+    ;; BOXP-951: the repository visibility lookup is not a diff fetch and is not counted.
+    (with-redefs [run-string! (fn [args & _] (if (= ["gh" "repo" "view"] (take 3 args)) "PUBLIC\n" (do (swap! calls conj args) (str "diff --git a/x" (count @calls) " b/x\n"))))
                   pr-head-oid (fn [_] (let [h (first @hs)] (swap! hs #(if (next %) (rest %) %)) h))
                   p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: clean\n")]
       {:r (run-codex-review! (str run) pr (merge {:ticket-id "BOXP-1" :pr-urls [pr]} opts))
@@ -334,7 +335,9 @@
           (is (nil? (:reviewed-head r)))))
       (testing "pinned fetch fails: URL diff, head unknown"
         (let [calls (atom [])]
-          (with-redefs [run-string! (fn [args & _] (swap! calls conj args)
+          (with-redefs [run-string! (fn [args & _]
+                                      ;; BOXP-951: the visibility lookup is not a diff fetch.
+                                      (when-not (= ["gh" "repo" "view"] (take 3 args)) (swap! calls conj args))
                                       (if (some #{"api"} args) (throw (ex-info "too large" {})) "diff --git a/x b/x\n"))
                         p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: clean\n")]
             (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-a :base base-oid})]

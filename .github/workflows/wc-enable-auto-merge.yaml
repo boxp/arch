@@ -36,10 +36,11 @@ jobs:
       actions: read # Download plan result artifacts of this workflow run (all attempts)
       contents: read # Check out the judge script from the base branch
     steps:
-      # pull_request_target: the default ref is the base branch, so the script is
-      # taken from the trusted base branch, not from the pull request.
+      # BOXP-937: test.yaml runs on pull_request, whose default ref is the merge commit.
+      # Take the script from the base commit (trusted), not from the pull request.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{github.event.pull_request.base.sha}}
           persist-credentials: false
           sparse-checkout: .github/scripts
 

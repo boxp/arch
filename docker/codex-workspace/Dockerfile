@@ -5,7 +5,7 @@ ARG CODEX_VERSION=0.172.0
 ARG CLAUDE_CODE_VERSION=2.1.332
 # BOXP-735: official Grok Build CLI (xai-security). Used only for the Owner's device-code
 # login on codex-auth and the isolated X read check; never with XAI_API_KEY.
-ARG GROK_CLI_VERSION=1.0.94
+ARG GROK_CLI_VERSION=1.0.96
 ARG EVEN_TERMINAL_VERSION=0.10.5
 ARG PI_AGENT_VERSION=1.7.0
 ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
@@ -229,6 +229,7 @@ COPY model-catalog.edn /opt/codex-workspace/model-catalog.edn
 COPY model-updates/ /opt/codex-workspace/model-updates/
 COPY infra-diagram-refresh/ /opt/codex-workspace/infra-diagram-refresh/
 COPY site-refresh/ /opt/codex-workspace/site-refresh/
+COPY kohako-telop/ /opt/codex-workspace/kohako-telop/
 COPY skills/ /opt/codex-workspace/skills/
 # BOXP-634: Owner-only login page for the AI CLIs (codex-auth.b0xp.io).
 COPY auth-gateway/ /opt/codex-workspace/auth-gateway/

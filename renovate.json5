@@ -618,6 +618,32 @@
       matchPackageNames: ["cri-o/cri-o"],
       allowedVersions: "<=1.36.6",
     },
+    // [RESVG-GLIBC] Crystal701 (golyat-4, Ubuntu 24.04, glibc 2.39) の resvg は linebender の glibc 版を使う。
+    // v0.50.0 の linux-x86_64 は GLIBC_2.43 を要求し、golyat-4 で起動できず 701 の更新が止まった
+    // (arch#16003 を 2026-12-03 05:30 UTC に適用 → 05:38〜06:08 の回が全部失敗。BOXP-944 で 0.47.0 に戻した)。
+    // 0.48.0 / 0.49.0 は GLIBC_2.35 まで。解除: golyat-4 の glibc が 2.43 以上になるか、静的版へ切り替えた時。
+    {
+      matchFileNames: ["ansible/roles/crystal701_clock/**"],
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["linebender/resvg"],
+      allowedVersions: "<0.50.0",
+    },
+    // [XTERM-6.0.0] auth gateway の端末 (BOXP-634) は xterm 6.0.0 でタッチスクロールが効かない
+    // (xtermjs/xterm.js#5489: スマートフォンで端末をスワイプしても過去の出力へ戻れない)。
+    // 修正は 6.0.0 の後の版に入るため、6.0.0 と対の addon-fit 0.11.0 だけを外す。
+    // 次の安定版 (6.0.1 / 6.1.0 等) は通常どおり PR になる。その PR でタッチスクロールを確かめる。
+    {
+      matchFileNames: ["docker/codex-workspace/Dockerfile"],
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["@xterm/xterm"],
+      allowedVersions: "!/^6\\.0\\.0$/",
+    },
+    {
+      matchFileNames: ["docker/codex-workspace/Dockerfile"],
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["@xterm/addon-fit"],
+      allowedVersions: "!/^0\\.11\\.0$/",
+    },
     // [TS7-PORTFOLIO] apps/portfolio の `astro check` (@astrojs/check 0.9.12) は
     // peerDependencies typescript "^5.0.0 || ^6.0.0" で TS7 を受けず lock 更新も失敗する
     // (arch#13832)。TS 6.x までは通常どおり追従する。

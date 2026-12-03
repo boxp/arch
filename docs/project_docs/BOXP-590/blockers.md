@@ -14,6 +14,7 @@ Renovate の通常の PR と CI に戻す。
 | --- | --- | --- | --- | --- | --- | --- |
 | TS7-PORTFOLIO | npm / `apps/portfolio/package.json` / `typescript` | 7.0.0 以上 | 5.x と 6.x | `astro check` が使う `@astrojs/check` 0.9.12 の peerDependencies が `typescript: ^5.0.0 \|\| ^6.0.0` のため、Renovate が lock を更新できない（#13832 の build が `npm ci` で失敗） | npm `@astrojs/check@latest` の peerDependencies.typescript が 7 系を許可すること | #13832 |
 | K8S-HOLD（旧 K8S-137） | custom.regex / `ansible/playbooks/**` / `kubernetes/kubernetes`, `cri-o/cri-o` | 現行版より新しい版すべて（kubernetes `<=1.36.5`、cri-o `<=1.36.6` のみ許可）。2026-11-17 の Owner 選択 B で 1.36.x patch も今回は見送る | なし（クラスタ版は Owner 承認まで固定） | クラスタ本体の更新は、minor も patch も手動 upgrade（`upgrade-k8s.yml`）の承認境界。main への merge で apply-ansible が本番に反映され得るうえ、`kubernetes_package_version` / `crio_package_version` は Renovate の管理外なので test も失敗する | Owner が patch または minor の upgrade を承認すること（その票で上限を上げるか rule を削除する）。watch は main の版、1.36 の EOL（endoflife.date）、1.36 の最新 patch を毎日読み、EOL の 90 日前に 1 回だけ通知する。main の版が固定値から変わったら、rule の上限更新が必要だと通知する | #13440（1.37→1.36.6/1.36.8 patch。Owner 選択 B で Close） |
+| XTERM-6.0.0 | custom.regex / `docker/codex-workspace/Dockerfile` / `@xterm/xterm`, `@xterm/addon-fit` | xterm 6.0.0 と、対になる addon-fit 0.11.0 の版だけ | 6.0.0 より後の安定版（6.0.1 / 6.1.0 など）と、それと対になる addon-fit | auth gateway の端末（BOXP-634）で、xterm 6.0.0 ではタッチスクロールが効かない。xtermjs/xterm.js#5489（修正 #5563 は 6.0.0 より後に merge） | 解除しなくてよい。外しているのは 6.0.0 の版だけなので、次の安定版は Renovate の通常 PR になる。その PR でタッチスクロールを確かめる。watch の対象には入れていない | #16032（xterm 6.0.0）、#16002（addon-fit 0.11.0） |
 
 ## 運用
 
