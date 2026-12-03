@@ -3999,13 +3999,19 @@
       (try (str (.toInstant (java.time.OffsetDateTime/parse (str/trim (subs (first lines) (count "TASK_BOARD_RECHECK_AT:"))))))
            (catch Exception _ nil)))))
 
-(defn github-pr-url? [text]
-  (boolean (re-find #"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+" (or text ""))))
+(defn without-handoff-lines
+  "BOXP-918 spec (ac): the HANDOFF lines (target and reason) are not gate
+  inputs, so a PR URL quoted there is neither reviewed nor counted as one."
+  [text]
+  (str/replace (or text "") #"(?m)^[ \t]*TASK_BOARD_HANDOFF(?:_REASON)?:[^\r\n]*" ""))
 
 (defn github-pr-urls [text]
-  (->> (re-seq #"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+" (or text ""))
+  (->> (re-seq #"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+" (without-handoff-lines text))
        distinct
        vec))
+
+(defn github-pr-url? [text]
+  (boolean (seq (github-pr-urls text))))
 
 (defn no-repo-review-marker? [text]
   (boolean (re-find #"(?im)^TASK_BOARD_REVIEW_PR:\s*none\s*$" (or text ""))))
@@ -8019,7 +8025,10 @@
   [ticket-id run-id]
   (let [path (fs/path (run-dir ticket-id run-id) "last-message.md")]
     (if (fs/exists? path)
-      (let [text (slurp (str path))]
+      (let [;; Deterministic black-box failure hook; unset in deployment.
+            _ (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_HANDOFF_REREAD"))
+                (throw (ex-info "forced final message read failure" {})))
+            text (slurp (str path))]
         {:handoffs (handoff-markers text) :handoff-reason (handoff-reason-marker text)})
       {:handoffs []})))
 
@@ -8521,13 +8530,26 @@
     (log! (str "planned handoff of " ticket-id " after run " run-id " is refused by the Owner's Conditions; blocking it"))
     record))
 
+(defn resume-revision-pending?
+  "Spec (h)/(ae): the resume check waits while one side of a newer revision has
+  not arrived. A card with rev:: is compared as `rev-mismatch?` does; a
+  rev-less card waits while the ticket carries a board_rev other than the one
+  the run started with (the legacy exemption of `rev-mismatch?` would let the
+  resume judge an old card against a newer ticket)."
+  [card fm start-rev]
+  (boolean
+   (if (card-rev card)
+     (rev-mismatch? card fm)
+     (let [tr (:board_rev fm)]
+       (and (not (str/blank? tr)) (not= tr start-rev))))))
+
 (defn apply-resume-transition!
   "Write a resume transition whose target was saved into the record first
   (:apply). The card and the ticket get the planned revision, so a repeat after
   a write that stopped halfway (card written, ticket not) finishes the same
   transition instead of reading the new card revision as an external update
   (codex review of arch#15920). The record is removed last."
-  [ticket-id record {:keys [rev status assignee note-marker note event-from blocked-summary] :as target}]
+  [ticket-id record {:keys [rev status assignee note-marker note event-from blocked-summary supersede-run?] :as target}]
   ;; Every path that writes a planned target (the end of a run, its exception
   ;; path, the resume check) re-checks here that no newer revision came in
   ;; since the plan: the Owner's newer instruction is never overwritten by an
@@ -8560,6 +8582,15 @@
       (when (map? summary)
         (mark-run! ticket-id (:run-id record) :blocked
                    (merge (dissoc summary :status :updated-at) blocked-summary)))))
+  ;; Table row 3 on a resume: the earlier run (also one held after a final
+  ;; result as :transition-pending / :interrupted) ends as superseded, so the
+  ;; hold does not keep the new assignee from starting (spec (af)).
+  (when supersede-run?
+    (let [summary (read-edn-file (fs/path (run-dir ticket-id (:run-id record)) "summary.edn") nil)]
+      (when (and (map? summary) (not= :superseded (:status summary)))
+        (mark-run! ticket-id (:run-id record) :superseded
+                   (merge (dissoc summary :status :updated-at)
+                          {:superseded-by rev :handoff (:handoff-summary target)})))))
   (when (= (:run-id record) (:run-id (read-assignment-run ticket-id)))
     (fs/delete-if-exists (assignment-run-path ticket-id))))))
 
@@ -8763,8 +8794,10 @@
       ;; One side of a newer revision has not arrived: judge (and start) only
       ;; after both sides agree or the mismatch repair ran (codex review of
       ;; arch#16000).
+      ;; A rev-less card is not exempt here: the ticket side of a newer
+      ;; revision alone is waited for too (spec (ae)).
       (let [cards (filter #(= ticket-id (:ticket-id %)) (parse-board-cards (vec (read-lines (board-path)))))]
-        (and (= 1 (count cards)) (rev-mismatch? (first cards) (ticket-frontmatter ticket-id))))
+        (and (= 1 (count cards)) (resume-revision-pending? (first cards) (ticket-frontmatter ticket-id) start-rev)))
       (do (log! (str "not starting " ticket-id ": the card and ticket revisions differ; the resume check after run " run-id " waits"))
           true)
 
@@ -8821,6 +8854,7 @@
                     :chain {:start agent :basis-ids (vec (sort (:basis-ids t)))
                             :entry {:from agent :to (:to t) :run run-id :rev rev :direct? true}}
                     :handoff-summary {:from agent :to (:to t) :basis (:basis t) :direct? true :resumed? true}
+                    :supersede-run? true
                     :note-marker marker
                     :note (str marker agent " → " (:to t)
                                "（根拠 " (:basis t) "、票の担当の直接変更）。lane はそのまま、新しい rev " rev " を票とカードへ書いた。")})
@@ -9713,15 +9747,26 @@
                         ;; handoff, an unapproved assignee) is kept: judging
                         ;; again without the HANDOFF lines would lose the
                         ;; refusal (spec (aa), codex review of arch#16000).
-                        transition (or @end-assignment-block
-                                       (cond->> (end-assignment-transition ticket-id assignee revision
-                                                                           (assoc (if @docs-applied?
-                                                                                    {:handoffs []}
-                                                                                    (try (run-handoff-request ticket-id (:run-id lock))
-                                                                                         (catch Exception _ {:handoffs []})))
-                                                                                  :continue-ready? false :seen seen))
-                                         @docs-applied? (docs-applied-transition assignee)))
+                        ;; A final message that exists but cannot be read is
+                        ;; not "no request": nothing is written and the start
+                        ;; record stays for the resume check (spec (ad)).
+                        request (when-not (or @end-assignment-block @docs-applied?)
+                                  (try (run-handoff-request ticket-id (:run-id lock))
+                                       (catch Exception re
+                                         (log! (str "run " (:run-id lock) " for " ticket-id
+                                                    ": the final message cannot be read on the exception path: "
+                                                    (sanitize-blocker-reason (.getMessage re))))
+                                         ::unreadable)))
+                        transition (cond
+                                     @end-assignment-block @end-assignment-block
+                                     (= ::unreadable request) {:kind :unchecked :revision revision :unreadable-request? true}
+                                     :else
+                                     (cond->> (end-assignment-transition ticket-id assignee revision
+                                                                         (assoc (if @docs-applied? {:handoffs []} request)
+                                                                                :continue-ready? false :seen seen))
+                                       @docs-applied? (docs-applied-transition assignee)))
                         assignment-block (when (#{:invalid :unapproved :handoff-refused :docs-assignee-changed} (:kind transition)) transition)
+                        unreadable-request? (:unreadable-request? transition)
                         unchecked? (= :unchecked (:kind transition))]
                   (cond
                     (= :superseded (:kind transition))
@@ -9771,7 +9816,7 @@
                                                (log! (str "could not plan the Blocked transition of " ticket-id
                                                           "; not writing the card: " (sanitize-blocker-reason (.getMessage pe))))
                                                ::plan-failed)))]
-                          (if (= ::plan-failed planned)
+                          (if (or (= ::plan-failed planned) unreadable-request?)
                             false
                             (do (reset! end-block-planned planned)
                                 (binding [*planned-block-rev* (:rev planned)

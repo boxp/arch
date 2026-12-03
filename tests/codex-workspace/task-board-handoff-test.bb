@@ -929,5 +929,31 @@
         (fs/create-dirs (fs/path dir "r2" "last-message.md"))
         (is (thrown? Exception (run-handoff-request "BOXP-1" "r2")))))))
 
+(deftest handoff-lines-are-not-gate-inputs
+  ;; Spec (ac): a PR URL on a HANDOFF line is neither reviewed nor counted as
+  ;; "a PR URL is present".
+  (let [msg (str "作業メモ\nTASK_BOARD_HANDOFF: codex-sol\n"
+                 "TASK_BOARD_HANDOFF_REASON: 利用枠（参考 https://github.com/o/r/pull/1）\n"
+                 "TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue\n")]
+    (is (= [] (github-pr-urls msg)))
+    (is (false? (github-pr-url? msg)))
+    (is (true? (review-ready? msg)) "the none marker still makes it ready"))
+  (testing "without the none marker a reason URL alone is not ready"
+    (is (false? (review-ready? "TASK_BOARD_HANDOFF_REASON: 利用枠 https://github.com/o/r/pull/1\n"))))
+  (testing "a PR URL elsewhere is still reviewed"
+    (is (= ["https://github.com/o/r/pull/2"]
+           (github-pr-urls "PR: https://github.com/o/r/pull/2\nTASK_BOARD_HANDOFF_REASON: 利用枠 https://github.com/o/r/pull/1\n")))))
+
+(deftest resume-waits-for-a-rev-less-card
+  ;; Spec (ae): a rev-less card with a ticket board_rev other than the start
+  ;; revision is one side of a newer update: the resume waits.
+  (is (true? (resume-revision-pending? {:line "- [ ] x"} {:board_rev "r2"} "r1")))
+  (is (true? (resume-revision-pending? {:line "- [ ] x"} {:board_rev "r2"} nil)))
+  (is (false? (resume-revision-pending? {:line "- [ ] x"} {:board_rev "r1"} "r1")))
+  (is (false? (resume-revision-pending? {:line "- [ ] x"} {} nil)) "no revision anywhere: legacy, nothing to wait for")
+  (testing "a card with rev:: is compared as before"
+    (is (true? (resume-revision-pending? {:line "- [ ] x rev::r3"} {:board_rev "r2"} "r1")))
+    (is (false? (resume-revision-pending? {:line "- [ ] x rev::r2"} {:board_rev "r2"} "r1")))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

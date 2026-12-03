@@ -9168,6 +9168,62 @@ test_handoff_refusal_restored_on_resume() {
   [[ ! -e "${tmp}/starts" ]] || fail 'a worker started after the restored refusal'
 }
 
+# codex review of arch#16000 (eleventh round), spec (ad)-(af): the resume and
+# exception paths do not read an unknown state as "nothing".
+test_handoff_resume_fail_closed_round11() {
+  local tmp vault state bin id=BOXP-893 run=20260101T000000Z
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  # (ad) The final message cannot be read on the exception path: nothing is
+  # written (no internal-error Blocked), the start record stays, and the resume
+  # check does not start a worker until it can be read.
+  handoff_setup "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TEST_FORCE_RUNNER_EXCEPTION=true CODEX_TASK_BOARD_TEST_FAIL_HANDOFF_REREAD=true \
+    CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1 || true
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: in-progress$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: codex$'
+  assert_file_not_contains "${vault}/Tickets/${id}.md" 'Blocked transition recorded'
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail '(ad) start record not kept'
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TEST_FAIL_HANDOFF_REREAD=true CODEX_FAKE_START_LOG="${tmp}/starts" \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail '(ad) a worker started while the final message cannot be read'
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail '(ad) start record not kept by the resume check'
+
+  # (ae) A rev-less card while the ticket alone carries a newer revision: wait.
+  id=BOXP-894
+  mkdir -p "${state}/assignment-runs"
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::in-progress assignee::codex"
+  write_ticket "${vault}" "${id}" in-progress codex
+  sed -i 's/^closed:$/closed:\nboard_rev: rnew/' "${vault}/Tickets/${id}.md"
+  printf '{:run-id "%s" :agent "codex" :start-rev "rold"}\n' "${run}" >"${state}/assignment-runs/${id}.edn"
+  rm -f "${tmp}/starts"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail '(ae) started before both sides of the newer revision arrived'
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail '(ae) start record not kept'
+  assert_file_contains "${tmp}/tick3" 'revisions differ'
+
+  # (af) An approved direct change resumed after a run held with done: the held
+  # run becomes superseded and the new assignee starts on the next tick.
+  id=BOXP-895
+  write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::in-progress assignee::codex-sol"
+  write_ticket "${vault}" "${id}" in-progress codex-sol
+  handoff_approve "${vault}" "${id}" codex-sol
+  printf '{:run-id "%s" :agent "codex" :start-rev nil}\n' "${run}" >"${state}/assignment-runs/${id}.edn"
+  mkdir -p "${state}/runs/${id}/${run}"
+  printf '{:ticket "%s" :run-id "%s" :status :interrupted :result "done" :agent "codex"}\n' "${id}" "${run}" >"${state}/runs/${id}/${run}/summary.edn"
+  printf 'TASK_BOARD_RESULT: done\n' >"${state}/runs/${id}/${run}/last-message.md"
+  rm -f "${tmp}/starts"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick4" 2>&1
+  assert_file_contains "${vault}/Tickets/${id}.md" '再開時確認: 引き継ぎ: codex → codex-sol（根拠 CD-01'
+  assert_file_contains "${state}/runs/${id}/${run}/summary.edn" ':status :superseded'
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' run_tick "${vault}" "${state}" env >"${tmp}/tick5" 2>&1
+  [[ "$(start_count "${tmp}/starts" "${id}")" == 1 ]] || fail '(af) the new assignee did not start after the held run was superseded'
+}
+
 # codex review of arch#16000 (P1): the regressions of the worker's handoff path.
 test_handoff_review_regressions() {
   local tmp vault state bin id=BOXP-866
