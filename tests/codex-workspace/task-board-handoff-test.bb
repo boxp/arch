@@ -907,5 +907,27 @@
                     record-task-board-event-strict! (fn [& _] (throw (ex-info "must not be called" {})))]
         (is (true? (record-planned-block-event! "BOXP-1" "r1" "in-progress" "blocked" nil)))))))
 
+(deftest judgement-remade-from-the-run-final-message
+  ;; Spec (ab): a judgement remade without the normal end reads the run's own
+  ;; HANDOFF lines again; the resume (H2 not met) refuses instead of judging
+  ;; with no request.
+  (let [dir (str (fs/create-temp-dir {:prefix "handoff-ab-"}))]
+    (with-redefs [run-dir (fn [_ run-id] (fs/path dir run-id))]
+      (testing "no final message: no request"
+        (is (= {:handoffs []} (run-handoff-request "BOXP-1" "r0"))))
+      (fs/create-dirs (fs/path dir "r1"))
+      (spit (str (fs/path dir "r1" "last-message.md"))
+            "作業メモ\nTASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 利用枠\nTASK_BOARD_RESULT: continue\n")
+      (let [req (run-handoff-request "BOXP-1" "r1")]
+        (is (= ["codex-sol"] (:handoffs req)))
+        (is (= "利用枠" (:handoff-reason req)))
+        (testing "on a resume H2 is not met: the request is refused, never a normal start"
+          (let [d (handoff-decision (assoc req :start "claude-opus" :continue-ready? false :limit 2 :chain 2))]
+            (is (= :handoff-refused (:kind d)))
+            (is (= ["H2" "H5"] (:rules d)) "the end's own rule (H5) is restored with H2"))))
+      (testing "a final message that cannot be read throws (the caller keeps the record)"
+        (fs/create-dirs (fs/path dir "r2" "last-message.md"))
+        (is (thrown? Exception (run-handoff-request "BOXP-1" "r2")))))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

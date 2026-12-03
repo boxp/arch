@@ -9136,6 +9136,38 @@ test_handoff_refusal_carried_to_exception_path() {
   [[ ! -e "${tmp}/starts" ]] || fail 'a worker started after the refused handoff'
 }
 
+# codex review of arch#16000 (tenth round), spec (ab): when no Blocked plan of
+# a refused handoff can be saved at all (normal end and exception path), the
+# next lock's resume check judges again with the run's own HANDOFF lines read
+# from its final message (H2 not met), so the refusal is restored and the start
+# assignee is not started again.
+test_handoff_refusal_restored_on_resume() {
+  local tmp vault state bin id=BOXP-892 run_dir
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  handoff_setup "${vault}" "${id}"
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TEST_FAIL_END_BLOCK_PLAN=3 \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 利用枠\nTASK_BOARD_RESULT: done' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1 || true
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'start record not kept after the failed plans'
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'the start assignee started again after the refused handoff'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-handoff-refused'
+  [[ "$(grep -c 'H2 結果が gate 通過済みの continue' "${vault}/Tickets/${id}.md")" == 1 ]] || fail 'the refusal reason was not restored once'
+  run_dir="$(find "${state}/runs/${id}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  assert_file_contains "${run_dir}/summary.edn" ':blocker-category "assignment-handoff-refused"'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'start record not cleared'
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'a worker started after the restored refusal'
+}
+
 # codex review of arch#16000 (P1): the regressions of the worker's handoff path.
 test_handoff_review_regressions() {
   local tmp vault state bin id=BOXP-866

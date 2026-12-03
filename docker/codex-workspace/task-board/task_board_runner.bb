@@ -8008,6 +8008,21 @@
   (some-> (last (re-seq #"(?m)^[ \t]*TASK_BOARD_HANDOFF_REASON:[ \t]*([^\r\n]*?)[ \t]*$" (or text "")))
           second))
 
+(defn run-handoff-request
+  "Spec (ab): the HANDOFF lines of run `run-id` read again from its final
+  message, for a judgement remade without the normal end (the exception path,
+  the resume check). The final message is the run's durable output: a refusal
+  decided at the end whose Blocked plan could not be saved is decided again
+  from it, never lost by judging with no HANDOFF (codex review of arch#16000).
+  No final message is no request. A final message that exists but cannot be
+  read throws (the caller keeps the record and does not start)."
+  [ticket-id run-id]
+  (let [path (fs/path (run-dir ticket-id run-id) "last-message.md")]
+    (if (fs/exists? path)
+      (let [text (slurp (str path))]
+        {:handoffs (handoff-markers text) :handoff-reason (handoff-reason-marker text)})
+      {:handoffs []})))
+
 (def handoff-reason-categories ["利用枠" "得意分野" "本人の依頼"])
 
 (defn handoff-reason-text
@@ -8755,8 +8770,13 @@
 
       :else
       (let [seen (resume-revisions ticket-id)
+            ;; The run's own HANDOFF lines are judged again (H2 is not met on
+            ;; a resume: the gate result is not re-verified), so a request
+            ;; the end refused is refused again with its reasons instead of
+            ;; starting the start assignee (spec (ab)).
+            request (run-handoff-request ticket-id run-id)
             t (end-assignment-transition ticket-id agent (superseded-revision ticket-id start-rev)
-                                         {:handoffs [] :continue-ready? false :seen seen})
+                                         (assoc request :continue-ready? false :seen seen))
             kind (:kind t)
             from-status (or (:card-status t) "in-progress")
             ;; The planned target is saved into the record before the card
@@ -8769,7 +8789,7 @@
                       (save-assignment-run! ticket-id record)
                       (apply-resume-transition! ticket-id record target)))]
         (cond
-          (#{:invalid :unapproved} kind)
+          (#{:invalid :unapproved :handoff-refused} kind)
           (let [category (str "assignment-" (name kind))
                 marker (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
                             "; transition-id=" ticket-id "/" run-id "/resume;")]
@@ -8786,7 +8806,9 @@
                                     "; reason=中断した run の再開時確認: " (sanitize-blocker-reason (assignment-block-note t))
                                     (blocker-contract category)))
             (record-task-board-event-strict! ticket-id run-id from-status "blocked" "blocked")
-            (plan! {:rev (new-rev) :status "blocked" :assignee "boxp"})
+            (plan! {:rev (new-rev) :status "blocked" :assignee "boxp"
+                    :blocked-summary {:blocker-category category
+                                      :blocker-reason (str "中断した run の再開時確認: " (sanitize-blocker-reason (assignment-block-note t)))}})
             (log! (str "not starting " ticket-id ": " category " found when resuming after run " run-id))
             true)
 
@@ -9693,7 +9715,11 @@
                         ;; refusal (spec (aa), codex review of arch#16000).
                         transition (or @end-assignment-block
                                        (cond->> (end-assignment-transition ticket-id assignee revision
-                                                                           {:handoffs [] :continue-ready? false :seen seen})
+                                                                           (assoc (if @docs-applied?
+                                                                                    {:handoffs []}
+                                                                                    (try (run-handoff-request ticket-id (:run-id lock))
+                                                                                         (catch Exception _ {:handoffs []})))
+                                                                                  :continue-ready? false :seen seen))
                                          @docs-applied? (docs-applied-transition assignee)))
                         assignment-block (when (#{:invalid :unapproved :handoff-refused :docs-assignee-changed} (:kind transition)) transition)
                         unchecked? (= :unchecked (:kind transition))]
