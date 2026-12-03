@@ -1,9 +1,23 @@
 ---
-name: pull_request_target
-on: pull_request_target
+# BOXP-937: the required check status-check runs on pull_request (GitHub blocks
+# pull_request_target by default since 2026-12-02). The workflow definition is the PR's.
+# Jobs that use secrets, write tokens or OIDC (the privileged jobs) run only when
+# path-filter decides `privileged` (a PR from this repository that does not change a CI
+# definition; .github/scripts/ci-trust-decision.sh). Fork PRs and CI definition changes
+# run only the checks without secrets. Spec: Obsidian Projects/arch-required-ci-migration/spec.md
+# Secrets boundary: a PR from this repository can only be opened by someone who can push a
+# branch here (boxp and Apps with contents:write), and pushing any branch with an `on: push`
+# workflow already reads the repository secrets (the rulesets only cover main). This
+# workflow therefore gives secrets to no new actor; fork PRs get none. Moving the secrets
+# behind a boundary that a PR cannot change (environment secrets with protection rules)
+# is an owner decision (D-5, spec section 6).
+# The file name test.yaml (tfaction-root.yaml plan_workflow_name) and the job name
+# status-check (ruleset status-check) must not change.
+name: test
+on: pull_request
 
 concurrency:
-  group: ${{ github.workflow }}--${{ github.head_ref }} # github.ref is unavailable in case of pull_request_target
+  group: ${{ github.workflow }}--${{ github.head_ref }}
   cancel-in-progress: true
 
 permissions: {}
@@ -11,10 +25,54 @@ permissions: {}
 jobs:
   path-filter:
     uses: ./.github/workflows/wc-path-filter.yaml
+    permissions:
+      contents: read
+
+  ci-definition-guard:
+    # BOXP-937: a PR that needs a terraform plan but cannot run the privileged plan (a
+    # fork, or a PR that also changes a CI definition) fails status-check. A PR that
+    # changes a CI definition is shown so that its merge is confirmed by the owner (D-4).
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: path-filter
     permissions: {}
-    secrets:
-      gh_app_id: ${{secrets.APP_ID}}
-      gh_app_private_key: ${{secrets.APP_PRIVATE_KEY}}
+    steps:
+      - name: Report the decision
+        run: |
+          set -euo pipefail
+          {
+            echo "## CI trust decision"
+            echo
+            echo "- privileged jobs: ${PRIVILEGED}"
+            echo "- CI definition changed: ${CI_DEFINITION}"
+            echo "- guard: ${GUARD}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$CI_DEFINITION" == true ]]; then
+            echo "::warning::This PR changes a CI definition. The privileged jobs (plan, auto-merge, pushes, comments) did not run. Merge only after the owner confirmed it."
+          fi
+          if [[ "$GUARD" != pass ]]; then
+            echo "::error::${GUARD_MESSAGE:-the CI trust decision is missing}"
+            exit 1
+          fi
+        env:
+          PRIVILEGED: ${{needs.path-filter.outputs.privileged}}
+          CI_DEFINITION: ${{needs.path-filter.outputs.ci-definition}}
+          GUARD: ${{needs.path-filter.outputs.guard}}
+          GUARD_MESSAGE: ${{needs.path-filter.outputs.guard_message}}
+
+  renovate-auto-merge-hold:
+    # BOXP-937: a Renovate PR whose privileged jobs did not run (it changes a CI
+    # definition) gets no auto-merge judgement. Fail this check (not required) so that
+    # Renovate's own automerge, which waits for every check to be green, does not merge it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: path-filter
+    permissions: {}
+    if: needs.path-filter.outputs.auto_merge_hold == 'true'
+    steps:
+      - run: |
+          echo "::error::The auto-merge judgement did not run for this Renovate PR (a CI definition changed). Merge it manually after review."
+          exit 1
 
   disable-auto-merge:
     # BOXP-651: Renovate enables auto-merge when it creates the PR. Disable it at
@@ -26,8 +84,10 @@ jobs:
     # job has finished, and fails if this job fails.
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: path-filter
     permissions: {}
     if: |
+      needs.path-filter.outputs.privileged == 'true' &&
       github.event.pull_request.user.login == 'renovate[bot]'
     steps:
       - name: Generate token
@@ -87,29 +147,34 @@ jobs:
       gh_app_id: ${{secrets.APP_ID}}
       gh_app_private_key: ${{secrets.APP_PRIVATE_KEY}}
     if: |
-      ! cancelled() && github.event.pull_request.user.login == 'renovate[bot]' && contains(github.event.pull_request.body, ' **Automerge**: Enabled.')
+      ! cancelled() && needs.path-filter.outputs.privileged == 'true' && github.event.pull_request.user.login == 'renovate[bot]' && contains(github.event.pull_request.body, ' **Automerge**: Enabled.')
 
   # This job is used for branch protection rule
   # Add this job to `Status checks that are required`
   status-check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # BOXP-763: hermes-agent-candidate is also failed here when it was cancelled (a job
-    # that exceeds timeout-minutes is cancelled, and failure() does not see it).
+    # BOXP-763 / BOXP-937: a needed job that was cancelled also fails here (a job that
+    # exceeds timeout-minutes is cancelled, and failure() does not see it). Every job
+    # except enable-auto-merge (needs this job) and renovate-auto-merge-hold (not
+    # required by design) is needed. Checked by .github/scripts/test-status-check-needs.sh.
     needs:
       - adr
+      - ci-definition-guard
       - conftest-verify
       - disable-auto-merge
+      - ghalint
       - hermes-agent-candidate
       - hide-comment
       - lock-model
       - opa-fmt
+      - path-filter
       - renovate-config-validator
       - renovate-coverage
       - test
       - test-ansible
       - update-aqua-checksums
-    if: failure() || needs.hermes-agent-candidate.result == 'cancelled'
+    if: failure() || contains(needs.*.result, 'cancelled')
     steps:
       - run: exit 1
 
@@ -131,9 +196,11 @@ jobs:
       contents: read
     with:
       ref: ${{needs.path-filter.outputs.merge_commit_sha}}
+      privileged: ${{needs.path-filter.outputs.privileged == 'true'}}
     secrets:
-      gh_app_id: ${{secrets.APP_ID}}
-      gh_app_private_key: ${{secrets.APP_PRIVATE_KEY}}
+      # BOXP-937: the App credentials only for a privileged PR (comments).
+      gh_app_id: ${{needs.path-filter.outputs.privileged == 'true' && secrets.APP_ID || ''}}
+      gh_app_private_key: ${{needs.path-filter.outputs.privileged == 'true' && secrets.APP_PRIVATE_KEY || ''}}
 
   ghalint:
     uses: ./.github/workflows/wc-ghalint.yaml
@@ -144,13 +211,15 @@ jobs:
       contents: read
     with:
       ref: ${{needs.path-filter.outputs.merge_commit_sha}}
+      privileged: ${{needs.path-filter.outputs.privileged == 'true'}}
     secrets:
-      gh_app_id: ${{secrets.APP_ID}}
-      gh_app_private_key: ${{secrets.APP_PRIVATE_KEY}}
+      gh_app_id: ${{needs.path-filter.outputs.privileged == 'true' && secrets.APP_ID || ''}}
+      gh_app_private_key: ${{needs.path-filter.outputs.privileged == 'true' && secrets.APP_PRIVATE_KEY || ''}}
 
   hide-comment:
     uses: ./.github/workflows/wc-hide-comment.yaml
     needs: path-filter
+    if: needs.path-filter.outputs.privileged == 'true'
     permissions:
       contents: read
     with:
@@ -163,6 +232,7 @@ jobs:
     uses: ./.github/workflows/wc-opa-fmt.yaml
     needs: path-filter
     if: |
+      needs.path-filter.outputs.privileged == 'true' &&
       needs.path-filter.outputs.opa-fmt == 'true'
     permissions:
       contents: read
@@ -195,6 +265,7 @@ jobs:
   test:
     uses: ./.github/workflows/wc-test.yaml
     needs: path-filter
+    if: needs.path-filter.outputs.privileged == 'true'
     permissions:
       id-token: write
       contents: read
@@ -231,6 +302,7 @@ jobs:
       contents: read
     with:
       ref: ${{needs.path-filter.outputs.merge_commit_sha}}
+      gate: true
       lean: ${{needs.path-filter.outputs.lock-model == 'true'}}
       replay: ${{needs.path-filter.outputs.model-replay == 'true'}}
 
@@ -250,7 +322,9 @@ jobs:
   update-aqua-checksums:
     uses: ./.github/workflows/wc-update-aqua-checksums.yaml
     needs: path-filter
-    if: needs.path-filter.outputs.update-aqua-checksums == 'true'
+    if: |
+      needs.path-filter.outputs.privileged == 'true' &&
+      needs.path-filter.outputs.update-aqua-checksums == 'true'
     permissions:
       contents: write
     secrets:

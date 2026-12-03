@@ -1,0 +1,48 @@
+# BOXP-937: 必須 CI（test.yaml / status-check）を pull_request へ恒久移行する
+
+設計: Obsidian `Projects/arch-required-ci-migration/design-BOXP-934.md`（BOXP-934、TD-01 改訂版）。
+現行仕様: Obsidian `Projects/arch-required-ci-migration/spec.md`（feature `arch-required-ci`）。
+
+## 背景
+
+GitHub は 2026-12-02 から公開 repo の `pull_request_target` を既定で遮断し、arch の必須チェック
+`status-check`（`test.yaml`）が出なくなった（BOXP-923 / BOXP-931）。本人は既定遮断を解除しない
+（選択②）と決めたので、`test.yaml` を `pull_request` へ移す。
+
+## この PR（段階1 = 設計の PR-1）
+
+- `test.yaml` の起動を `pull_request` に変える。ファイル名・job 名 `status-check` は維持（ruleset 無変更）。
+- path-filter（secrets なし、`GITHUB_TOKEN` の pull-requests:read）が `.github/scripts/ci-trust-decision.sh`
+  で `privileged`（同一 repo の PR、かつ CI 定義を変えていない）を決める。
+- 権限付き job（test=plan、update-aqua-checksums、opa-fmt、hide-comment、disable/enable-auto-merge、
+  conftest-verify / ghalint のコメント投稿）は `privileged` のときだけ。
+- `ci-definition-guard`: plan が要るのに権限付きで動けない PR（fork、CI 定義と terraform の同時変更）は
+  `status-check` を失敗にする。CI 定義を変える PR には警告を出す（マージは本人確認、D-4）。
+- `renovate-auto-merge-hold`: 判定が走らない Renovate PR は必須でない check を失敗にして automerge を止める。
+- イベント名に依る箇所を直す: `wc-plan.yaml`（3か所）、`test-task-board-lock-model.yml`（`gate` 入力）、
+  `wc-enable-auto-merge.yaml`（判定スクリプトを base の commit から取る）、`wc-path-filter.yaml`（App token と
+  get-pr-action をやめ、merge commit は `github.sha`）。
+- `actions.lock` を `gh actions-lock` で再生成（path-filter の checkout 追加、get-pr-action / app-token 削除）。
+
+## テスト
+
+- `.github/scripts/test-ci-trust-decision.sh`: 期待値は仕様 3章の例 E1〜E9 と 2章の規則（4入力 16通り）、
+  不正入力の拒否。実装前に失敗を確認（29件中25件失敗）→ 実装後 29件成功。path-filter が毎回実行する。
+- Lean / TLA+ は使わない: 状態を持たない入出力の関数で、全組み合わせを直接のテストで確かめられるため。
+  並行・再試行・順序の規則は無い。
+
+## 検証（設計 6.3）
+
+- V-1（この PR 自身）: `status-check` が head に付き、権限付き job は動かない（CI 定義を変える PR）。
+- V-2 / V-8: 検証用 PR で確かめる。V-3〜V-5 はマージ後。V-10: event policy 0件のまま。
+
+## 後段（別 PR）
+
+- 段階3〜4: Tailscale の PR plan 用 identity の作り直し（設計 5.3.2: PR-A〜PR-E）。D-2 / D-3 の本人確認後。
+  それまで `terraform/tailscale/**` を変える PR の plan は失敗する。
+- BOXP-936 の暫定対策とは重複適用しない。
+
+## 切戻し
+
+単純な revert は不可（`pull_request_target` に戻すと遮断される）。修正は前へ進める PR で行う
+（この定義なら修正 PR は自分の定義で `status-check` を出せる）。
