@@ -349,7 +349,9 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   async function load() {
     try {
       const r = await opts.call('board')
-      const data = r.data as { state?: string; board?: Board } | null
+      const data = r.data as { state?: string; board?: Board; error?: string } | null
+      // 読み取り口が未設定（段 1 の配備前）なら入口を出さない。
+      entry.hidden = r.status === 503 && data?.error === 'board_disabled'
       if (r.status === 200 && data?.state === 'ok' && data.board) {
         const changed = !!board && board.version !== data.board.version
         board = data.board
