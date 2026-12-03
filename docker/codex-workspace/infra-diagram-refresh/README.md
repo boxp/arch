@@ -45,7 +45,7 @@ lineage 図、全体図、portfolio のサムネイルを実構成に追従さ�
    **コミット対象が無い場合:** 票の担当が live の項目 (`+live:` `-live:` `!live`) だけで図へ反映しない票は、`iac-baseline` も PR も要りません。IaC の担当があっても、作ったファイルが今の `iac-baseline.json` と同じでサムネイルも変わらなければ PR を作りません。どちらも `git status` でコミット対象が無いことと、その理由を Notes に残して 7 へ進みます。
 
    collect 結果に解析できない manifest や収集異常 (件数不足など) があれば、`iac-baseline` は基準を書かずに止まります。collect を直してからやり直します。
-7. live の差分を担当していて反映しない場合は `refresh.bb live-candidate --ticket BOXP-N <新しい snapshot>` で候補を作ります (反映した場合は promote が作ります)。候補は票ごとの `live-candidate-BOXP-N.json` で、accept はこの票の担当分だけを基準へ足し引きします。そのあと `refresh.bb accept --ticket BOXP-N` を実行します。 done にした票は accept できません。 accept が途中で失敗・停止したら、同じ `refresh.bb accept --ticket BOXP-N` を再実行します (基準の置き換えは同じ値になり、受入の記録が既にあれば片付けだけ行います)。tick が動いている間の accept は `retry later` で終了コード 1 になるので、少し待って再実行します。
+7. live の差分を担当していて反映しない場合は `refresh.bb live-candidate --ticket BOXP-N <新しい snapshot>` で候補を作ります (反映した場合は promote が作ります)。候補は票ごとの `live-candidate-BOXP-N.json` で、accept はこの票の担当分だけを基準へ足し引きします。そのあと `refresh.bb accept --ticket BOXP-N` を実行します。 done にした票は accept できません。 accept が途中で失敗・停止したら、同じ `refresh.bb accept --ticket BOXP-N` を再実行します (基準に適用済みならこの票の分を書き直さず、受入の記録が既にあれば片付けだけ行います。その間に後の回の票が受け入れた基準は巻き戻しません)。tick が動いている間の accept は `retry later` で終了コード 1 になるので、少し待って再実行します。
 8. `gh workflow run schedule-infra-diagram-refresh.yml -R boxp/arch` を実行し、完了後に `refresh.bb tick` と `refresh.bb status` で、この票の `accepted[].residual` が空 (`[]`) になったことを確かめてから done にします。`unchecked` は受入後の成功した比較がまだ来ていない状態 (失敗した run は数えません) で、成功ではありません。受入後の最初の成功した比較の結果を 1 回だけ記録し、後の比較で上書きしません。live を担当した票の受入後は、次の tick が間隔を待たずに live を比べます。他の票の担当分は残っていて構いません。
 
 ## 図の規則

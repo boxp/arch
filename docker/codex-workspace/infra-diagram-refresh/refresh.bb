@@ -165,6 +165,7 @@
         newest? (assoc-in [:ci :run-id] id))
       ok
       (cond-> (update-in s [:ci :last-success-at] max-iso (:createdAt run))
+        true (assoc-in [:ci :compared] {:result res :run-id id :run-at (:createdAt run) :newest? newest?})
         newest? (update :ci merge input {:result res :result-run-id id :result-run-at (:createdAt run)
                                          :failure (get-in s [:ci :batch-failure])}))
       ;; 比較できなかった run は前の差分が解消した証拠にならないので、:result は残す
@@ -179,7 +180,8 @@
 (defn observe-ci
   "未読の run を古い順に一度ずつ読み、state の :ci を進める。新しい run が無ければ何も変えない。
   :new-input? は canary 以外の run を 1 つ以上読んだときだけ真になる。
-  on-compared は成功した比較の run ごとに、その run の比較だけを表す state で呼ぶ (同じ tick の他の run の結果や失敗を混ぜない)。"
+  on-compared は成功した比較の run ごとに (on-compared state view newest?) で呼び、返した state で続ける。
+  view はその run の比較だけを表す state (同じ tick の他の run の結果や失敗を混ぜない)。後から完了した古い run (newest? が偽) も呼ぶ。"
   [s & [on-compared]]
   (try
     (let [{:keys [runs floor gap]} (unseen-runs (:ci s))
@@ -187,13 +189,17 @@
           ;; 遡れなかった run は黙って捨てず、収集の異常として依頼へ回す。同じ tick の後の成功でも消さない。
           s (cond-> s gap (update :ci assoc :failure gap :batch-failure gap :new-input? true))]
       (-> (reduce (fn [s run]
-                    (let [s' (observe-run s run)]
-                      ;; この run が比較の結果を更新したときだけ。同じ tick で先に読んだ失敗は通知用で、この比較の残りではない。
-                      (when (and on-compared (not= (get-in s [:ci :result-run-id]) (get-in s' [:ci :result-run-id])))
-                        (on-compared (assoc-in s' [:ci :failure] gap)))
-                      s'))
+                    (let [s' (observe-run (update s :ci dissoc :compared) run)
+                          c (get-in s' [:ci :compared])]
+                      ;; 成功した比較の run ごと。前の tick で新しい run の失敗を読んだ後に完了した古い run も、その run の比較で確かめる。
+                      ;; 同じ tick で先に読んだ失敗は通知用で、この比較の残りではない。
+                      (if (and on-compared c)
+                        (on-compared s' (update s' :ci merge {:result (:result c) :result-run-id (:run-id c)
+                                                              :result-run-at (:run-at c) :failure gap})
+                                     (:newest? c))
+                        s')))
                   s runs)
-          (update :ci dissoc :batch-failure)
+          (update :ci dissoc :batch-failure :compared)
           (assoc-in [:ci :scan-floor] floor)))
     (catch Exception e
       ;; 前の tick の :new-input? を持ち越して、同じ差分を再び依頼へ回さない
@@ -509,6 +515,7 @@
     (throw (ex-info (str "stopped after " step) {}))))
 
 (defn after? [a b] (boolean (and a b (.isAfter (java.time.Instant/parse a) (java.time.Instant/parse b)))))
+(defn not-before? [a b] (boolean (and a b (not (.isBefore (java.time.Instant/parse a) (java.time.Instant/parse b))))))
 
 (defn mark-cleared
   "票の key ごとに、担当の項目がどれも今の差分に無ければ、その時刻を :cleared に残す。
@@ -551,7 +558,8 @@
             unresolved (reverse (take-while (complement resolved?) (reverse same)))
             ;; 差分が一度消えた (担当の項目がどれも差分に無い比較があった) なら、その後に起票した票だけを数える
             cleared-at (get-in s [:cleared key])
-            unresolved (if cleared-at (filter #(after? (:filed-at %) cleared-at) unresolved) unresolved)
+            ;; 同じ tick で解消と再発を読んで起票した票は、解消と同じ時刻なので数える
+            unresolved (if cleared-at (filter #(not-before? (:filed-at %) cleared-at) unresolved) unresolved)
             closed (filter #(closed-status? (:status %)) unresolved)]
         (cond
           ;; 担当ファイルを失った開いている票: 担当を書き戻して採用する
@@ -676,7 +684,12 @@
             s0 (migrate-legacy s0)
             ts (tickets)
             before-live (get-in s0 [:live :attempted-at])
-            s1 (observe-live (observe-ci s0 #(record-verifications! % ts :ci)) (live-due? s0 ts))
+            ;; 成功した CI の比較ごとに受入後の確認を記録し、最新の比較になった run ごとに差分の解消を記録する
+            ;; (同じ tick で解消と再発を読んでも、解消を見落とさない。後から完了した古い run では解消にしない)
+            on-ci (fn [full view newest?]
+                    (record-verifications! view ts :ci)
+                    (cond-> full newest? (assoc :cleared (:cleared (mark-cleared view ts)))))
+            s1 (observe-live (observe-ci s0 on-ci) (live-due? s0 ts))
             _ (record-verifications! s1 ts :live)
             s1 (mark-cleared s1 ts)
             ;; canary は状態の確認だけ。前の未解決の差分を再起票へ回さない。
@@ -744,12 +757,14 @@
             ;; 監査していない live の値で基準を進めない。候補は監査した snapshot から agent が作る。
             (when (and (seq live-claims) (nil? cand))
               (throw (ex-info (str "live has a diff but no candidate for " ticket ": run live-candidate with the audited snapshot") {})))
-            ;; 基準 → 受入の記録の順。記録の前に止まれば、再試行が同じ値で基準を置き換えてから記録する。
-            (when (seq live-claims)
-              (let [base (if (fs/exists? (live-baseline-path)) (:facts (read-json (live-baseline-path))) [])
-                    tmp (str (live-baseline-path) ".tmp")]
-                (write-json! tmp {:schema 1 :ticket ticket :facts (apply-claims base live-claims (:facts cand))})
-                (fs/move tmp (live-baseline-path) {:replace-existing true :atomic-move true})))
+            ;; 基準 → 受入の記録の順。基準には適用した票 (:applied) を同じファイルで原子的に書く。
+            ;; 記録の前に止まった再試行は基準を書き直さない (その間に後の回の票が受け入れた基準を古い候補で巻き戻さない)。
+            (let [b (when (fs/exists? (live-baseline-path)) (read-json (live-baseline-path)))]
+              (when (and (seq live-claims) (not (some #{ticket} (:applied b))))
+                (let [tmp (str (live-baseline-path) ".tmp")]
+                  (write-json! tmp {:schema 1 :facts (apply-claims (or (:facts b) []) live-claims (:facts cand))
+                                    :applied (conj (vec (:applied b)) ticket)})
+                  (fs/move tmp (live-baseline-path) {:replace-existing true :atomic-move true}))))
             (stop-point! "baseline")
             (spit-once! (accepted-path ticket)
                         (pr-str {:ticket ticket :keys (:keys t) :claims claims :at (str (now))

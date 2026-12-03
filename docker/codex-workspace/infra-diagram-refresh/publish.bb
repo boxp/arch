@@ -194,13 +194,15 @@
 ;; 票は回ごとに別なので、A の stage 後に B が配備と promote を済ませることがある。A の古い staging で配備すると
 ;; B の公開済みの版を巻き戻すので、deploy の前にも正本を確かめる。票をまたぐ配備の直列化は別 PR (TLA+ で検査してから)。
 (defn assert-vault-unchanged!
-  "stage の後に別の作業が正本を変えていたら止める。完了後のやり直しと、途中で止まった promote の再開は許す。
-  片方の図だけ更新して止まらないよう、全ての図を検査してから進む。"
-  [m]
+  "stage の後に別の作業が正本を変えていたら止める。完了後のやり直しは許す。
+  途中で止まった promote の印 (:promoting) で照合を省くのは promote の再開 (resume? が真) だけ。deploy は印があっても照合する
+  (印を残した後に別の票が正本を更新していたら、古い staging で配信を上書きしない。promote の再開は配信の確認で止まる)。
+  片方の図だけ更新して止まらないよう、全ての図を検査してから進む。base と build が同じ図もあるので、集合リテラルを使わない。"
+  [m & [{:keys [resume?]}]]
   (doseq [{:keys [id project html]} diagrams
           :let [now-digest (project-digest (fs/path (vault) "Projects" project) html)]]
-    (when-not (or (get-in m [:promoting id])
-                  (#{(get-in m [:bases id]) (get-in m [:built-digests id])} now-digest))
+    (when-not (or (and resume? (get-in m [:promoting id]))
+                  (contains? (hash-set (get-in m [:bases id]) (get-in m [:built-digests id])) now-digest))
       (die "vault project changed since stage, stage again:" id))))
 
 ;; ── 配備
@@ -355,7 +357,7 @@
         (die "not deployed and verified:" id)))
     (assert-staged-unchanged! ticket m)
     ;; HTML が同じでも data、src、tools の変更は正本へ入れるので、全体の hash で比べる。
-    (assert-vault-unchanged! m)
+    (assert-vault-unchanged! m {:resume? true})
     ;; 配備の後に別の票が配備していたら、この票の版を正本にしない
     (assert-served! m "before promote")
     (doseq [{:keys [id project html]} diagrams

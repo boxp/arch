@@ -97,7 +97,7 @@
           (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" id))))
           (let [b (read-json (str (:root s) "/live-baseline.json"))]
             (is (some #{"live:ns:added"} (:facts b)))
-            (is (= id (:ticket b))))
+            (is (some #{id} (:applied b))))
           (is (not (fs/exists? cand))))))))
 (deftest ingress-diff-reaches-ticket
   (let [s (sandbox)
@@ -1147,5 +1147,77 @@
         (is (not (zero? (:exit r))))
         (is (str/includes? (:err r) "after writing the vault")))
       (is (not (fs/exists? (str (:root s) "/live-candidate-BOXP-9.json")))))))
+;; ── codex review 7 回目の P1 (BOXP-948)。期待値は仕様 (spec.md の決まり) から書く。
+(deftest accept-retry-does-not-rewind-baseline
+  (testing "票 A が +x を基準に書いて止まり、次の回の票 B が -x を受け入れた後で A を再試行しても、x を足し直さない"
+    (let [s (sandbox)
+          at (fn [h] (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (* h 3600)))))
+          live! (fn [xs] (write-json (str (:d s) "/live.json") {:namespaces (into (mapv #(str "ns" %) (range 60)) xs)}))
+          base (fn [] (set (:facts (read-json (str (:root s) "/live-baseline.json")))))]
+      (run (at 0) "bb" refresh "tick")
+      (live! ["x"]) (run (at 21) "bb" refresh "tick")
+      (is (= #{"+live:ns:x"} (open-claims s "BOXP-2")))
+      (run (at 21) "bb" refresh "live-candidate" "--ticket" "BOXP-2" (str (:d s) "/live.json"))
+      (is (not (zero? (:exit (run (assoc (at 21) "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER" "baseline") "bb" refresh "accept" "--ticket" "BOXP-2")))))
+      (is ((base) "live:ns:x"))
+      (live! []) (run (at 42) "bb" refresh "tick")
+      (is ((open-claims s "BOXP-3") "-live:ns:x") "42 時間後なので ci-stale も同じ票に入る")
+      (run (at 42) "bb" refresh "live-candidate" "--ticket" "BOXP-3" (str (:d s) "/live.json"))
+      (let [r (run (at 42) "bb" refresh "accept" "--ticket" "BOXP-3")] (is (zero? (:exit r)) (:err r)))
+      (is (not ((base) "live:ns:x")))
+      (let [r (run (at 43) "bb" refresh "accept" "--ticket" "BOXP-2")] (is (zero? (:exit r)) (:err r)))
+      (is (accepted? s "BOXP-2"))
+      (is (not ((base) "live:ns:x")) "後の回の受入を巻き戻さない"))))
+(deftest older-success-read-after-newer-failure-verifies
+  (testing "受入後に作られた run 3 の成功を、先に完了した run 4 の失敗の後で読んでも、run 3 の比較で確認する"
+    (let [s (sandbox)
+          run! (fn [id st concl] {:databaseId id :conclusion concl :status st :event "schedule" :headBranch "main"
+                                  :createdAt (format "2026-11-%02dT00:00:00Z" (+ 5 id)) :headSha "abc" :url (str "https://example.test/run/" id)})]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (is (zero? (:exit (accept s "BOXP-2"))))
+      (run-result! s 4 {:status "anomaly" :reason "bad"})
+      (write-json (str (:d s) "/run.json") [(run! 4 "completed" "failure") (run! 3 "in_progress" "")])
+      (tick s)
+      (is (= "unchecked" (residual-of s "BOXP-2")))
+      (run-result! s 3 {:status "no-change" :added [] :removed [] :new_categories []})
+      (write-json (str (:d s) "/run.json") [(run! 4 "completed" "failure") (run! 3 "completed" "success")])
+      (tick s)
+      (is (= [] (residual-of s "BOXP-2"))))))
+(deftest cleared-and-recurred-in-one-tick
+  (testing "起票停止の後、差分の無い run と再発した run を同じ tick で読んでも、再発した回は新しい票になる"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s) (close! s "BOXP-2")
+      (iac! s 3 ["arch:app:a"]) (tick s) (close! s "BOXP-3")
+      (iac! s 4 ["arch:app:a"]) (tick s)
+      (is (= "suppressed" (:last-result (state s))))
+      (run-result! s 5 {:status "no-change" :added [] :removed [] :new_categories []})
+      (run-result! s 6 {:status "changed" :added ["arch:app:a"] :removed [] :new_categories [] :fingerprint (sha 6)})
+      (runs-days! s [5 "success"] [6 "success"])
+      (tick s)
+      (is (= "filed" (:last-result (state s))))
+      (is (= 3 (count (creates s)))))))
+(deftest deploy-ignores-promoting-mark-of-old-stage
+  (testing "promote が印を書いて止まった後、別の票が正本を更新したら、deploy は印があっても古い staging で配備しない"
+    (let [s (publish-sandbox) lineage "/Projects/lolice-infrastructure-lineage/" f (str (:st s) "/manifest.edn")]
+      (run (:penv s) "bb" publish "build" "BOXP-9") (mark-deployed! s)
+      (spit f (pr-str (assoc-in (edn/read-string (slurp f)) [:promoting "lineage"] true)))
+      (spit (str (:vault s) lineage "data/a.edn") "published by another ticket")
+      (let [r (run (:penv s) "bb" publish "deploy" "BOXP-9")]
+        (is (not (zero? (:exit r))))
+        (is (str/includes? (:err r) "changed since stage")))
+      (is (= "published by another ticket" (slurp (str (:vault s) lineage "data/a.edn")))))))
+(deftest unchanged-diagram-does-not-break-vault-check
+  (testing "片方の図が stage 時と同じ (base と build のダイジェストが同じ) でも、正本の確認は通る"
+    (let [s (publish-sandbox) [project html] (diagram-dirs "lineage")
+          v (str (:vault s) "/Projects/" project) src (str (:st s) "/Projects/" project)]
+      (run (:penv s) "bb" publish "build" "BOXP-9") (mark-deployed! s)
+      (doseq [sub ["data" "src" "tools"]] (fs/delete-tree (str v "/" sub)) (fs/copy-tree (str src "/" sub) (str v "/" sub)))
+      (fs/copy (str src "/" html) (str v "/" html) {:replace-existing true})
+      (rebase! s)
+      (let [r (run (:penv s) "bb" publish "promote" "BOXP-9")]
+        (is (zero? (:exit r)) (:err r))
+        (is (not (str/includes? (:err r) "Duplicate key")))))))
 (let [{:keys [pass fail error]} (run-tests)]
  (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))
