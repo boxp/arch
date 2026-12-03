@@ -264,13 +264,45 @@
 (defn http-code [url]
   (sh {} "curl" "-sS" "-m" "20" "-o" "/dev/null" "-w" "%{http_code}" url))
 
+;; ── 配信中の版の確認 (BOXP-948)
+;; A と B が同じ正本から stage すると、A deploy → B deploy → A promote の順では A の promote が B の配信を正本と食い違わせる。
+;; promote は正本を書く前と後に、配信中の両図とサムネイルがこの票の build であることを確かめ、違えば止まる。
+;; 止まった票は今の正本から stage し直す。配信している側の票の promote は正本が stage のときのままなので通り、
+;; 配信と正本は最後に promote した票の版で揃う。票をまたぐ配備の直列化 (待たせる制御) は TLA+ で検査してから別 PR で入れる。
+(defn served-page-sha [id]
+  (sh {} "curl" "-fsS" "-m" "20" (str "https://lolice-" id ".b0xp.io/sha256")))
+
+(defn served-thumbnail-sha
+  "本番 portfolio が配信している全体図のサムネイル。deploy-portfolio.yml が stage と本番へ同じ secret から配備する。"
+  []
+  (let [tmp (str (fs/create-temp-file {:prefix "thumb-"}))]
+    (try (sh {} "curl" "-fsS" "-m" "20" "-o" tmp "https://b0xp.io/diagrams/lolice-architecture.webp")
+         (sha256-file tmp)
+         (finally (fs/delete-if-exists tmp)))))
+
+(defn served-mismatches
+  "配信中の版がこの票の build と違うもの。"
+  [m]
+  (concat
+   (for [{:keys [id]} diagrams
+         :when (not (str/includes? (served-page-sha id) (get-in m [:built id])))]
+     id)
+   (when (and (:thumbnail-sha m) (not= (:thumbnail-sha m) (served-thumbnail-sha)))
+     ["thumbnail"])))
+
+(defn assert-served! [m when-text]
+  (let [xs (served-mismatches m)]
+    (when (seq xs)
+      (die (str "live URL no longer serves this build " when-text ": " (str/join "," xs)
+                " (another ticket deployed after this one; stage, build and deploy again from the current vault)")))))
+
 (defn verify-boundaries!
   "配備後に公開境界を実 URL で確かめる。本文は表示しない。"
   [hashes]
   ;; 両図は一般公開 (lineage: BOXP-430, architecture: BOXP-435)。未認証で開け、配信中の hash が build と一致すること。
   (doseq [id ["lineage" "architecture"]]
     (let [host (str "https://lolice-" id ".b0xp.io")
-          body (sh {} "curl" "-fsS" "-m" "20" (str host "/sha256"))]
+          body (served-page-sha id)]
       (when-not (str/includes? body (get hashes id)) (die id "hash mismatch on the live URL"))
       (when-not (= "200" (http-code (str host "/"))) (die "anonymous access is not served:" host))))
   ;; portfolio stage は本人限定のまま。
@@ -286,7 +318,9 @@
     ;; 別の票が配備と promote を済ませた後なら、古い staging で本番を上書きしない
     (assert-vault-unchanged! m)
     (doseq [{:keys [id] :as d} diagrams]
-      (when-not (= (get hashes id) (get-in (manifest ticket) [:deployed id]))
+      ;; 配備済みでも、その後に別の票が配備していたらこの票の版を配備し直す
+      (when-not (and (= (get hashes id) (get-in (manifest ticket) [:deployed id]))
+                     (str/includes? (served-page-sha id) (get hashes id)))
         (let [run (deploy-page! ticket d (get hashes id))]
           (save-manifest! ticket (assoc-in (manifest ticket) [:deployed id] (get hashes id)))
           (println "deployed" id "run" run))))
@@ -322,6 +356,8 @@
     (assert-staged-unchanged! ticket m)
     ;; HTML が同じでも data、src、tools の変更は正本へ入れるので、全体の hash で比べる。
     (assert-vault-unchanged! m)
+    ;; 配備の後に別の票が配備していたら、この票の版を正本にしない
+    (assert-served! m "before promote")
     (doseq [{:keys [id project html]} diagrams
             :let [src (fs/path (stage-dir ticket) "Projects" project)
                   dst (fs/path (vault) "Projects" project)
@@ -343,6 +379,9 @@
       ;; 印は途中で止まった間だけ残す。残すと次の再実行が再開と見なし、正本の別作業を上書きする。
       (when (get-in (manifest ticket) [:promoting id])
         (save-manifest! ticket (update (manifest ticket) :promoting dissoc id))))
+    ;; 正本を書いている間に別の票が配備したら、配信済みの記録とサムネイルの更新へ進まない。
+    ;; 正本はこの票の版なので、配信している側の票の promote が stage し直しを求められ、今の正本から作り直す。
+    (assert-served! m "after writing the vault")
     (let [previews (fs/path (vault) "Projects/lolice-infrastructure-architecture/previews/portfolio-thumbnails")]
       (fs/create-dirs previews)
       (doseq [n ["lolice-lineage.webp" "lolice-architecture.webp"]]

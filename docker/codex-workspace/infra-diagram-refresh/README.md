@@ -29,7 +29,7 @@ lineage 図、全体図、portfolio のサムネイルを実構成に追従さ�
 3. `publish.bb prepare-tools` のあと `publish.bb stage BOXP-N` を実行します。`~/.cache/infra-diagram-refresh/staging/BOXP-N/` に複製と最新の snapshot ができます。`Projects/*/data/*.edn` は、ここで直します。根拠の無い要素は足しません。
 4. `publish.bb build BOXP-N` を実行します。根拠の検査、表記の検査、実ブラウザの検査、サムネイルの生成を通します。
 5. `publish.bb deploy BOXP-N` のあと `publish.bb promote BOXP-N` を実行します。配備は両図の Worker と portfolio の stage と本番で、公開境界を実 URL で確かめます。portfolio 本番は `deploy-portfolio.yml` が stage に続けて配備し、実 URL が build と一致しなければ前の版へ戻します (BOXP-539)。promote で vault の正本が新版になります。
-   stage の後に別の票が正本を更新していれば、deploy は配備の前に止まり、公開済みの版を古い staging で巻き戻しません。その場合は stage からやり直します。票をまたぐ配備の直列化はまだ入っていないので、他の票が deploy から promote の途中なら、その完了を待ってから stage します。
+   stage の後に別の票が正本を更新していれば、deploy は配備の前に止まり、公開済みの版を古い staging で巻き戻しません。その場合は stage からやり直します。promote は正本を書く前と後に、配信中の両図とサムネイルがこの票の build かを確かめ、別の票が後から配備していれば止まります。その場合も stage からやり直します。deploy は manifest で配備済みの図でも、配信中の版が違えば配備し直します。票をまたぐ配備の直列化はまだ入っていないので、他の票が deploy から promote の途中なら、その完了を待ってから stage します。
 6. 基準の更新を通常の PR にします (コミット対象が無い場合は下の注記のとおり PR を作りません)。下のコマンドで作ったファイルと、反映があれば `apps/portfolio/public/diagrams/lolice-lineage.webp` を入れます。CI と review gate を通して merge します。
    基準はこの票の担当分だけ進めます。他の票が担当する差分と、監査の途中に入った変更を基準へ入れないためです。
 
@@ -80,6 +80,7 @@ public repo (arch、lolice) の IaC にある要素と既に公開済みの要�
 | build の後に staging を変えた | deploy と promote が止まります。検査していない内容を配備や正本にしません | `publish.bb build` からやり直します |
 | 配備の失敗 | 前回の Worker が配信を続けます。配備用の secret は消します | `publish.bb deploy` をやり直します。配備済みの図は飛ばします |
 | stage の後に別の票が正本を更新した | deploy が配備の前に止まり、公開済みの版を巻き戻しません | `publish.bb stage` からやり直します |
+| 配備の後に別の票が配備した | promote が正本を書く前 (または書いた後) に止まり、配信と食い違う版を正本や配信済みの記録にしません | `publish.bb stage` からやり直します |
 | PR か CI の失敗 | 基準は進まず、次の run も同じ差分を出します | PR を直します |
 | 再起動 | tick は state と、チケットの key と担当ファイル (`claims/`) から再開します。担当ファイルを書いてから起票するので、起票の後に止まっても次の tick はその票の担当を引き、二重に起票しません。staging は home に残ります | 不要です |
 | 前の票が配備の検証などで止まっている | 止まった票の担当と記録はそのまま残り、新しい回の差分は別の票になります。新しい票は担当分だけで完了でき、止まった票の差分は基準に入りません | 止まった票の原因を個別に解きます |

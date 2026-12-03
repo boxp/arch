@@ -24,7 +24,9 @@
 (defn helper [] (env "TASK_BOARD_HELPER" (str (fs/path (System/getProperty "user.home") ".claude/skills/obsidian-task-board/bin/task-board.bb"))))
 (defn assignee [] (env "INFRA_DIAGRAM_REFRESH_ASSIGNEE" "codex"))
 (defn now [] (java.time.Instant/parse (env "INFRA_DIAGRAM_REFRESH_NOW" (str (java.time.Instant/now)))))
-(defn hours-since [iso] (when iso (/ (.getSeconds (java.time.Duration/between (java.time.Instant/parse iso) (now))) 3600.0)))
+(defn hours-since
+  ([iso] (hours-since iso (now)))
+  ([iso at] (when (and iso at) (/ (.getSeconds (java.time.Duration/between (java.time.Instant/parse iso) at)) 3600.0))))
 
 (def live-interval-hours 20)
 (def ci-stale-hours 36)
@@ -176,25 +178,35 @@
 
 (defn observe-ci
   "未読の run を古い順に一度ずつ読み、state の :ci を進める。新しい run が無ければ何も変えない。
-  :new-input? は canary 以外の run を 1 つ以上読んだときだけ真になる。"
-  [s]
+  :new-input? は canary 以外の run を 1 つ以上読んだときだけ真になる。
+  on-compared は成功した比較の run ごとに、その run の比較だけを表す state で呼ぶ (同じ tick の他の run の結果や失敗を混ぜない)。"
+  [s & [on-compared]]
   (try
     (let [{:keys [runs floor gap]} (unseen-runs (:ci s))
           s (update s :ci assoc :api-error nil :new-input? false :batch-failure nil)
           ;; 遡れなかった run は黙って捨てず、収集の異常として依頼へ回す。同じ tick の後の成功でも消さない。
           s (cond-> s gap (update :ci assoc :failure gap :batch-failure gap :new-input? true))]
-      (-> (reduce observe-run s runs)
+      (-> (reduce (fn [s run]
+                    (let [s' (observe-run s run)]
+                      ;; この run が比較の結果を更新したときだけ。同じ tick で先に読んだ失敗は通知用で、この比較の残りではない。
+                      (when (and on-compared (not= (get-in s [:ci :result-run-id]) (get-in s' [:ci :result-run-id])))
+                        (on-compared (assoc-in s' [:ci :failure] gap)))
+                      s'))
+                  s runs)
           (update :ci dissoc :batch-failure)
           (assoc-in [:ci :scan-floor] floor)))
     (catch Exception e
       ;; 前の tick の :new-input? を持ち越して、同じ差分を再び依頼へ回さない
       (update s :ci assoc :new-input? false :api-error (str (ex-message e) " " (:stderr (ex-data e)))))))
 
-(defn ci-stale-failure [s]
-  (let [at (or (get-in s [:ci :last-success-at]) (get s :started-at))
-        h (hours-since at)]
+(defn ci-stale-failure
+  "at の時点で CI の成功が途絶えているか。at が無ければ判断しない。"
+  ([s] (ci-stale-failure s (now)))
+  ([s at]
+  (let [from (or (get-in s [:ci :last-success-at]) (get s :started-at))
+        h (hours-since from at)]
     (when (and h (> h ci-stale-hours))
-      {:kind "ci-stale" :detail (str "最後に成功した run から " (long h) " 時間") :key "ci-stale"})))
+      {:kind "ci-stale" :detail (str "最後に成功した run から " (long h) " 時間") :key "ci-stale"}))))
 
 ;; ── 差分の材料: live metadata
 (defn normalize-live
@@ -262,7 +274,10 @@
         (finally (fs/delete-if-exists tmp))))))
 
 ;; ── 依頼: 1 回 1 票 (BOXP-948、仕様は vault の Projects/infra-diagram-refresh/spec.md)
-(defn signals [s]
+(defn signals
+  "at は CI の欠測を判断する時点。既定は今。"
+  ([s] (signals s (now)))
+  ([s at]
   (let [ci (get-in s [:ci :result])
         lv (get-in s [:live :result])
         ci-changed (when (= "changed" (:status ci)) ci)
@@ -271,8 +286,8 @@
         rejected (when (and ci-changed (pos? (or (:rejected ci) 0)))
                    {:kind "ci" :key (str "ci:rejected:" (or (:rejected-key ci) "unknown"))
                     :detail (str "形式が合わず省いた差分 " (:rejected ci) " 件(workflow run の artifact で確認)")})
-        failures (vec (keep identity [(get-in s [:ci :failure]) rejected (get-in s [:live :failure]) (ci-stale-failure s)]))]
-    {:iac ci-changed :live lv-changed :failures failures}))
+        failures (vec (keep identity [(get-in s [:ci :failure]) rejected (get-in s [:live :failure]) (ci-stale-failure s at)]))]
+    {:iac ci-changed :live lv-changed :failures failures})))
 
 (defn empty-signal? [{:keys [iac live failures]}]
   (and (nil? iac) (nil? live) (empty? failures)))
@@ -322,6 +337,7 @@
    (remove
     nil?
     [(str "infra-diagram-refresh-key: " key)
+     (str "infra-diagram-refresh-filed-at: " (now))
      "この票の担当は下の差分だけです。他の票が担当する差分は扱わず、基準にも入れません。"
      (when iac (str "### 公開 IaC の差分\n\n[workflow run](" (get-in s [:ci :run-url]) ")、head `" (get-in s [:ci :head]) "`\n\n" (fact-lines iac 60)))
      (when live (str "### live metadata の差分\n\n" (fact-lines live 60)))
@@ -419,6 +435,7 @@
       (some-> (re-find #"(?m)^status:\s*(\S+)" (slurp (str f))) second))))
 
 (def key-re #"infra-diagram-refresh-key: ([0-9a-f]{64})")
+(def filed-at-re #"infra-diagram-refresh-filed-at: (\S+)")
 
 (defn sources
   "担当を確かめる比較元。live の事実と live 収集の異常は live、それ以外は CI。"
@@ -435,7 +452,8 @@
                           id (second (re-find #"(BOXP-\d+)\.md$" (str f)))
                           ks (vec (distinct (map second (re-seq key-re text))))]
                       (when (or (seq ks) (fs/exists? (legacy-claims-path id)))
-                        {:id id :status (some-> (re-find #"(?m)^status:\s*(\S+)" text) second) :keys ks})))
+                        {:id id :status (some-> (re-find #"(?m)^status:\s*(\S+)" text) second) :keys ks
+                         :filed-at (second (re-find filed-at-re text))})))
                   (when (fs/exists? (tickets-dir)) (fs/glob (tickets-dir) "BOXP-*.md")))
         ids (set (map :id idx))
         gone (for [f (when (fs/exists? (accepted-dir)) (fs/glob (accepted-dir) "BOXP-*.edn"))
@@ -479,7 +497,9 @@
   [s]
   (let [{:keys [ticket]} (:active s)]
     (when (and ticket (not (closed-status? (ticket-status ticket))))
-      (spit-once! (legacy-claims-path ticket) (pr-str {:ticket ticket :claims (signal-items (signals s))})))
+      ;; 旧票が持つのは前回の tick までの差分。CI の欠測は前回の tick の時点で判断し、今初めて閾値を超えた欠測は新しい回にする。
+      (spit-once! (legacy-claims-path ticket)
+                  (pr-str {:ticket ticket :claims (signal-items (signals s (some-> (:last-tick-at s) java.time.Instant/parse)))})))
     (dissoc s :active :filed)))
 
 (defn stop-point!
@@ -487,6 +507,23 @@
   [step]
   (when (= step (System/getenv "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER"))
     (throw (ex-info (str "stopped after " step) {}))))
+
+(defn after? [a b] (boolean (and a b (.isAfter (java.time.Instant/parse a) (java.time.Instant/parse b)))))
+
+(defn mark-cleared
+  "票の key ごとに、担当の項目がどれも今の差分に無ければ、その時刻を :cleared に残す。
+  起票の上限はこの時刻より後に起票した票だけで数えるので、差分が消えてから再発した回は数え直しになる。"
+  [s ts]
+  (let [items (set (signal-items (signals s)))
+        ks (set (mapcat :keys ts))]
+    (assoc s :cleared
+           (into {} (for [k ks
+                          :let [claims (:claims (read-edn (claims-path k)))
+                                prev (get-in s [:cleared k])]
+                          :when (seq claims)
+                          :let [at (if (not-any? items claims) (str (now)) prev)]
+                          :when at]
+                      [k at])))))
 
 (defn find-notice [key]
   (some (fn [f] (when (str/includes? (slurp (str f)) (str "infra-diagram-refresh-notice: " key))
@@ -512,6 +549,9 @@
       (let [same (filter #(some #{key} (:keys %)) ts)
             ;; 最後に解消した票より後の、閉じた票の数が起票の回数
             unresolved (reverse (take-while (complement resolved?) (reverse same)))
+            ;; 差分が一度消えた (担当の項目がどれも差分に無い比較があった) なら、その後に起票した票だけを数える
+            cleared-at (get-in s [:cleared key])
+            unresolved (if cleared-at (filter #(after? (:filed-at %) cleared-at) unresolved) unresolved)
             closed (filter #(closed-status? (:status %)) unresolved)]
         (cond
           ;; 担当ファイルを失った開いている票: 担当を書き戻して採用する
@@ -549,7 +589,6 @@
         (println "another tick is running")
         (throw (ex-info "another tick or accept is running; retry later" {}))))))
 
-(defn after? [a b] (boolean (and a b (.isAfter (java.time.Instant/parse a) (java.time.Instant/parse b)))))
 
 (defn ci-verified?
   "受入時の run より新しく、受入後に作られた CI run の成功した比較があるか。失敗した run は確認にならない。"
@@ -569,11 +608,12 @@
                  ts)))
 
 (defn record-verifications!
-  "受入後の成功した比較が来た比較元ごとに、受入した担当のうち差分に残る項目を 1 回だけ記録する。"
-  [s ts]
+  "受入後の最初の成功した比較で、比較元 src について受入した担当のうち差分に残る項目を 1 回だけ記録する。
+  CI は run ごとに呼ぶので、同じ tick に成功した run が複数あっても最初の比較で確定する。"
+  [s ts src]
   (let [items (set (signal-items (signals s)))]
     (doseq [{:keys [id accepted] :as t} ts
-            src (awaiting t)
+            :when (some #{src} (awaiting t))
             :when (if (= src :live) (live-verified? s accepted) (ci-verified? s accepted))]
       (spit-once! (verified-path id src)
                   (pr-str {:at (str (now))
@@ -636,8 +676,9 @@
             s0 (migrate-legacy s0)
             ts (tickets)
             before-live (get-in s0 [:live :attempted-at])
-            s1 (observe-live (observe-ci s0) (live-due? s0 ts))
-            _ (record-verifications! s1 ts)
+            s1 (observe-live (observe-ci s0 #(record-verifications! % ts :ci)) (live-due? s0 ts))
+            _ (record-verifications! s1 ts :live)
+            s1 (mark-cleared s1 ts)
             ;; canary は状態の確認だけ。前の未解決の差分を再起票へ回さない。
             fresh? (or (get-in s1 [:ci :new-input?])
                        (and (not= before-live (get-in s1 [:live :attempted-at])) (get-in s1 [:live :new?]))

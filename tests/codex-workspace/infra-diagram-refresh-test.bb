@@ -178,12 +178,18 @@
                                (fs/set-posix-file-permissions (str p "/tools/run-browser.sh") "rwxr-xr-x")
                                [id (project-digest v html)])))]
       (spit (str st "/manifest.edn") (pr-str {:ticket "BOXP-9" :bases bases :built nil :deployed {}}))
+    (spit (str d "/bin/curl") "#!/bin/sh\n# 配信中の版の偽物。served-switch-after があれば、その回数を超えた呼び出しから別の票の版を返す\nout=\"\"; url=\"\"\nwhile [ $# -gt 0 ]; do case \"$1\" in -o|-m|-w) [ \"$1\" = -o ] && out=\"$2\"; shift;; -*) ;; *) url=\"$1\";; esac; shift; done\nn=$(( $(cat \"$FAKE/curl-count\" 2>/dev/null || echo 0) + 1 )); echo $n > \"$FAKE/curl-count\"\nsfx=\"\"; if [ -f \"$FAKE/served-switch-after\" ] && [ $n -gt $(cat \"$FAKE/served-switch-after\") ]; then sfx=\"-other\"; fi\ncase \"$url\" in\n *lolice-lineage.b0xp.io/sha256) cat \"$FAKE/served-lineage$sfx\";;\n *lolice-architecture.b0xp.io/sha256) cat \"$FAKE/served-architecture$sfx\";;\n *b0xp.io/diagrams/lolice-architecture.webp) cp \"$FAKE/served-thumb$sfx\" \"$out\";;\n *) exit 22;;\nesac\n")
+    (fs/set-posix-file-permissions (str d "/bin/curl") "rwxr-xr-x")
       (assoc s :st st :penv env))))
+(defn file-sha [p] (str/trim (first (str/split (:out (run {} "sha256sum" (str p))) #"\s+"))))
 (defn mark-deployed!
-  "実配備は gh が要るので、配備の確認が済んだ状態を manifest へ書く。"
-  [{:keys [st]}]
-  (let [f (str st "/manifest.edn") m (edn/read-string (slurp f))]
-    (spit f (pr-str (assoc m :deployed (:built m) :verified true)))))
+  "実配備は gh が要るので、配備の確認が済んだ状態を manifest へ書き、偽の配信先がこの票の版を返すようにする。"
+  [{:keys [st d]}]
+  (let [f (str st "/manifest.edn") m (edn/read-string (slurp f)) thumb (str st "/thumbnails/lolice-architecture.webp")]
+    (doseq [[id h] (:built m)] (spit (str d "/served-" id) (str h "  page\n")) (spit (str d "/served-" id "-other") "0000  page\n"))
+    (fs/copy thumb (str d "/served-thumb") {:replace-existing true})
+    (spit (str d "/served-thumb-other") "other thumbnail")
+    (spit f (pr-str (assoc m :deployed (:built m) :verified true :thumbnail-sha (file-sha thumb))))))
 (deftest promote-only-what-was-built
   (let [lineage "Projects/lolice-infrastructure-lineage/"
         cases {"data" (str lineage "data/a.edn") "src" (str lineage "src/s.txt") "tools" (str lineage "tools/build.bb")
@@ -1049,4 +1055,97 @@
       (let [r (run (:penv s) "bb" publish "deploy" "BOXP-9")]
         (is (not (zero? (:exit r))))
         (is (str/includes? (:err r) "changed since stage"))))))
-(let [{:keys [pass fail error]} (run-tests)] (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))
+;; ── codex review 6 回目の P1 (BOXP-948)。期待値は仕様 (spec.md の決まり) から書く。
+(defn runs-days!
+  "受入 (2026-11-05T01:00) より後に作られた run を並べる。"
+  [s & rs]
+  (write-json (str (:d s) "/run.json")
+              (for [[id conclusion] rs]
+                {:databaseId id :conclusion conclusion :status "completed" :event "schedule" :headBranch "main"
+                 :createdAt (format "2026-11-%02dT00:00:00Z" (+ 5 id)) :headSha "abc" :url (str "https://example.test/run/" id)})))
+(deftest first-success-after-accept-decides-residual
+  (testing "受入後の成功した run 2 件を同じ tick で読んだら、最初の比較で確認を確定する"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (is (zero? (:exit (accept s "BOXP-2"))))
+      (run-result! s 3 {:status "changed" :added ["arch:app:a"] :removed [] :new_categories [] :fingerprint (sha 3)})
+      (run-result! s 4 {:status "no-change" :added [] :removed [] :new_categories []})
+      (runs-days! s [3 "success"] [4 "success"])
+      (tick s)
+      (is (= ["+arch:app:a"] (residual-of s "BOXP-2"))))))
+(deftest failure-before-recovery-is-not-residual
+  (testing "CI 失敗の票の受入後、同じ失敗と復旧した成功を同じ tick で読んでも、成功した比較に失敗を混ぜない"
+    (let [s (sandbox)]
+      (tick s)
+      (run-result! s 2 {:status "anomaly" :reason "bad"})
+      (runs-days! s [2 "failure"]) (tick s)
+      (is (= #{"!ci:failure:anomaly"} (open-claims s "BOXP-2")))
+      (is (zero? (:exit (accept s "BOXP-2"))))
+      (run-result! s 3 {:status "anomaly" :reason "bad"})
+      (run-result! s 4 {:status "no-change" :added [] :removed [] :new_categories []})
+      (runs-days! s [3 "failure"] [4 "success"])
+      (tick s)
+      (is (= [] (residual-of s "BOXP-2"))))))
+(deftest cap-restarts-after-the-diff-clears
+  (testing "受入せずに 2 票を閉じて止まった後、差分の無い比較を挟めば、再発した回は新しい票になる (README の復旧)"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s) (close! s "BOXP-2")
+      (iac! s 3 ["arch:app:a"]) (tick s) (close! s "BOXP-3")
+      (iac! s 4 ["arch:app:a"]) (tick s)
+      (is (= "suppressed" (:last-result (state s))))
+      (is (= 2 (count (creates s))))
+      (iac! s 5 []) (tick s)
+      (iac! s 6 ["arch:app:a"]) (tick s)
+      (is (= "filed" (:last-result (state s))))
+      (is (= 3 (count (creates s))))
+      (testing "再発後も未解消の 2 票が閉じれば止まる"
+        (close! s (first-open s))
+        (iac! s 7 ["arch:app:a"]) (tick s)
+        (is (= 4 (count (creates s))))
+        (close! s (first-open s))
+        (iac! s 8 ["arch:app:a"]) (tick s)
+        (is (= 4 (count (creates s))))
+        (is (= "suppressed" (:last-result (state s))))))))
+(deftest legacy-migration-judges-ci-stale-at-the-last-tick
+  (testing "前回の tick では欠測の閾値内で、移行の tick で初めて超えた欠測は旧票の担当に入れず、新しい票にする"
+    (let [s (sandbox)]
+      (spit (str (:vault s) "/Tickets/BOXP-7.md") "---\nstatus: waiting\n---\nold notes\n")
+      (spit (str (:root s) "/state.edn")
+            (pr-str {:schema 1 :started-at "2026-11-01T00:00:00Z" :last-tick-at "2026-11-04T23:00:00Z"
+                     :active {:ticket "BOXP-7" :key "legacy"}
+                     :live {:attempted-at "2026-11-05T00:30:00Z" :last-success-at "2026-11-05T00:30:00Z" :failures 0}
+                     :ci {:seen-run-ids [1] :scan-floor 2 :run-id 1 :input-run-id 1 :last-success-at "2026-11-03T12:00:00Z"
+                          :result {:status "changed" :added ["arch:app:x"] :removed [] :new_categories [] :fingerprint (sha 1)}}}))
+      (tick s)
+      (is (= #{"+arch:app:x"} (open-claims s "BOXP-7")))
+      (is (= 1 (count (creates s))))
+      (is (= #{"!ci-stale"} (open-claims s (first (remove #{"BOXP-7"} (open-ids s)))))))))
+(deftest promote-refuses-when-another-ticket-deployed
+  (testing "A deploy → B deploy → A promote: 配信中が B の版なら A は正本を書かずに止まる"
+    (let [s (publish-sandbox) lineage "/Projects/lolice-infrastructure-lineage/"]
+      (run (:penv s) "bb" publish "build" "BOXP-9") (mark-deployed! s)
+      (spit (str (:d s) "/served-switch-after") "0")
+      (let [r (run (:penv s) "bb" publish "promote" "BOXP-9")]
+        (is (not (zero? (:exit r))))
+        (is (str/includes? (:err r) "no longer serves this build before promote")))
+      (is (= "old" (slurp (str (:vault s) lineage "lolice-lineage.html"))))))
+  (testing "サムネイルだけが別の票の版でも止まる"
+    (let [s (publish-sandbox) lineage "/Projects/lolice-infrastructure-lineage/"]
+      (run (:penv s) "bb" publish "build" "BOXP-9") (mark-deployed! s)
+      (fs/copy (str (:d s) "/served-thumb-other") (str (:d s) "/served-thumb") {:replace-existing true})
+      (let [r (run (:penv s) "bb" publish "promote" "BOXP-9")]
+        (is (not (zero? (:exit r))))
+        (is (str/includes? (:err r) "thumbnail")))
+      (is (= "old" (slurp (str (:vault s) lineage "lolice-lineage.html"))))))
+  (testing "正本を書いている間に別の票が配備したら、配信済みの記録と候補へ進まない"
+    (let [s (publish-sandbox)]
+      (run (:penv s) "bb" publish "build" "BOXP-9") (mark-deployed! s)
+      (spit (str (:d s) "/served-switch-after") "3")
+      (let [r (run (:penv s) "bb" publish "promote" "BOXP-9")]
+        (is (not (zero? (:exit r))))
+        (is (str/includes? (:err r) "after writing the vault")))
+      (is (not (fs/exists? (str (:root s) "/live-candidate-BOXP-9.json")))))))
+(let [{:keys [pass fail error]} (run-tests)]
+ (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))
