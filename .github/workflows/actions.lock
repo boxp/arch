@@ -285,9 +285,8 @@ workflows:
         - 'suzuki-shunsuke/github-action-opa-fmt@59d2b3726741e2aeb3fc96ba2cbdfd05ae879f28'
         - 'tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a'
     '.github/workflows/wc-path-filter.yaml':
+        - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d'
-        - 'suzuki-shunsuke/get-pr-action@b002e41164d7a39586b41f17f9caca4e98a1efe4'
-        - 'tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a'
     '.github/workflows/wc-plan.yaml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
@@ -459,11 +458,6 @@ dependencies:
         commit: 'sha1-3bb12739c298aeb8a4eeaf626c5b8d85266b0e65'
         owner_id: 2242
         repo_id: 204253808
-    'suzuki-shunsuke/get-pr-action@b002e41164d7a39586b41f17f9caca4e98a1efe4':
-        ref: 'v0.1.0'
-        commit: 'sha1-b002e41164d7a39586b41f17f9caca4e98a1efe4'
-        owner_id: 13323303
-        repo_id: 707075584
     'suzuki-shunsuke/github-action-actionlint@4f0298e8f8b13fffbdc13207463d65e92205ad0c':
         ref: 'v0.1.5'
         commit: 'sha1-4f0298e8f8b13fffbdc13207463d65e92205ad0c'
