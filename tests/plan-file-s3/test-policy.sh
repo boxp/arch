@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests the private S3 store of Terraform plan files (BOXP-978 TD-02).
 # Expected values come from the spec (Obsidian Projects/arch-required-ci-migration/spec.md,
-# section 10, rules R16-R19, examples Q1-Q11), not from the implementation.
+# section 10, rules R16-R20 and R23, examples Q1-Q14), not from the implementation.
 #
 # The policies are evaluated by a simplified evaluator: same account, an explicit
 # Deny wins, an Allow comes from the identity policies of the role (modelled below)
@@ -148,6 +148,25 @@ if grep -Eq "bucket[[:space:]]*=[[:space:]]*\"${bucket}\"" "$tf"; then
   echo "ok: R16 bucket name"
 else
   fail "R16 bucket name is not ${bucket}"
+fi
+
+
+# Q13 / R23: versioning keeps a plan file overwritten by another run's plan role.
+if grep -Pzo '(?s)resource "aws_s3_bucket_versioning" "plan_file" \{.*?status[ \t]*=[ \t]*"Enabled"' "$tf" >/dev/null; then
+  echo "ok: Q13 versioning Enabled"
+else
+  fail "Q13 versioning of the bucket is not Enabled"
+fi
+# Q14 / R20 / R23: current and noncurrent versions expire after 30 days.
+if grep -Eq '^[[:space:]]*days[[:space:]]*=[[:space:]]*30[[:space:]]*$' "$tf"; then
+  echo "ok: Q14 current versions expire after 30 days"
+else
+  fail "Q14 current versions do not expire after 30 days"
+fi
+if grep -Pzo '(?s)noncurrent_version_expiration \{\s*noncurrent_days\s*=\s*30\s*\}' "$tf" >/dev/null; then
+  echo "ok: Q14 noncurrent versions expire after 30 days"
+else
+  fail "Q14 noncurrent versions do not expire after 30 days"
 fi
 
 if [[ "$failures" -ne 0 ]]; then

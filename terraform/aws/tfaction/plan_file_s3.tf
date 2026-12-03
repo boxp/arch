@@ -42,9 +42,24 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "plan_file" {
   }
 }
 
+# The plan role is shared by every PR branch, so IAM cannot bind a run to its own
+# keys: a run can overwrite another run's plan file. apply reads only the key named
+# by the metadata artifact of the run it selected (head SHA check) and verifies its
+# SHA-256, so an overwritten file stops the apply (fail-closed) and a key created
+# for another run is never read. Versioning keeps the overwritten version (R23).
+resource "aws_s3_bucket_versioning" "plan_file" {
+  bucket = aws_s3_bucket.plan_file.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
 # Apply normally runs right after the merge. A PR older than this re-runs its plan.
 resource "aws_s3_bucket_lifecycle_configuration" "plan_file" {
   bucket = aws_s3_bucket.plan_file.id
+
+  depends_on = [aws_s3_bucket_versioning.plan_file]
 
   rule {
     id     = "expire-plan-files"
@@ -56,6 +71,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "plan_file" {
 
     expiration {
       days = 30
+    }
+
+    noncurrent_version_expiration {
+      noncurrent_days = 30
     }
 
     abort_incomplete_multipart_upload {
