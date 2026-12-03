@@ -1,0 +1,86 @@
+# BOXP-978 TD-02: private store of the Terraform plan files (tfaction plan_file_s3).
+# Spec: Obsidian Projects/arch-required-ci-migration/spec.md section 10 (R16-R21).
+# tfaction stores plan.out here instead of the public GitHub Artifacts and uploads
+# only a non-secret metadata file (bucket, key, SHA-256, summary) to the Artifacts.
+# The plan role can be assumed from any PR branch and has ReadOnlyAccess, so the
+# bucket policy explicitly denies reading objects to everyone but the apply role
+# (main branch only), and writing objects to everyone but the plan role.
+
+locals {
+  plan_file_bucket     = "boxp-arch-tfaction-plan-file"
+  plan_file_key_prefix = "tfaction_plan/"
+}
+
+resource "aws_s3_bucket" "plan_file" {
+  bucket = local.plan_file_bucket
+}
+
+resource "aws_s3_bucket_public_access_block" "plan_file" {
+  bucket = aws_s3_bucket.plan_file.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_ownership_controls" "plan_file" {
+  bucket = aws_s3_bucket.plan_file.id
+
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "plan_file" {
+  bucket = aws_s3_bucket.plan_file.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+# Apply normally runs right after the merge. A PR older than this re-runs its plan.
+resource "aws_s3_bucket_lifecycle_configuration" "plan_file" {
+  bucket = aws_s3_bucket.plan_file.id
+
+  rule {
+    id     = "expire-plan-files"
+    status = "Enabled"
+
+    filter {
+      prefix = local.plan_file_key_prefix
+    }
+
+    expiration {
+      days = 30
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "plan_file" {
+  bucket = aws_s3_bucket.plan_file.id
+  policy = templatefile("${path.module}/policies/plan_file_bucket_policy.json.tftpl", {
+    bucket         = aws_s3_bucket.plan_file.id
+    apply_role_arn = module.aws.aws_iam_role_terraform_apply_arn
+    plan_role_arn  = module.aws.aws_iam_role_terraform_plan_arn
+  })
+
+  depends_on = [aws_s3_bucket_public_access_block.plan_file]
+}
+
+# The only new permission of the plan role: put plan files under the prefix.
+resource "aws_iam_role_policy" "terraform_plan_put_plan_file" {
+  name = "put-plan-file"
+  role = module.aws.aws_iam_role_terraform_plan_name
+  policy = templatefile("${path.module}/policies/plan_file_put_policy.json.tftpl", {
+    bucket     = aws_s3_bucket.plan_file.id
+    key_prefix = local.plan_file_key_prefix
+  })
+}
