@@ -64,12 +64,14 @@ export function obsidianNotePath(raw: string): string | undefined {
 // vault 相対パスだけを区切りごとにエンコードして組み立てる（他 repo・任意 URL・vault 外は作らない）。
 // TD-02: Obsidian URI は file= の .md を省いてよいが GitHub はファイル名そのものが要るので、最後の部分が拡張子で
 // 終わらないときだけ .md を付ける（省略できるのは .md だけ。他の拡張子は推測しない。Obsidian 側は書かれたまま）。
+// 拡張子の判定は長さを問わない（wiki リンクの 8 文字制限だと diagram.excalidraw が .md 付きに変わるため）。
+const GITHUB_EXT = /\.[A-Za-z][A-Za-z0-9]*$/
 export type NoteOpen = 'obsidian' | 'github'
 const GITHUB_VAULT = 'https://github.com/boxp/obsidian-vault/blob/main/'
 export function githubNoteUrl(path: string): string | undefined {
   const note = obsidianNotePath(obsidianNoteUrl(path))
   if (note === undefined) return undefined
-  const file = WIKI_EXT.test(note) ? note : `${note}.md`
+  const file = GITHUB_EXT.test(note) ? note : `${note}.md`
   return GITHUB_VAULT + file.split('/').map(encodePathParam).join('/')
 }
 const GITHUB_HINT =

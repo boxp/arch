@@ -94,6 +94,7 @@ describe('GitHub 側のファイル名（TD-02: obsidian:// の .md 省略）', 
   })
   it('拡張子付きはそのまま（他の拡張子は推測しない）', () => {
     expect(githubNoteUrl('Projects/a/board.canvas')).toBe(`${GH}Projects/a/board.canvas`)
+    expect(githubNoteUrl('Projects/a/diagram.excalidraw')).toBe(`${GH}Projects/a/diagram.excalidraw`)
     expect(githubNoteUrl('Tickets/BOXP-768.md')).toBe(`${GH}Tickets/BOXP-768.md`)
     expect(githubNoteUrl('Projects/vrchat-avatar-on-lolice/upload-prep-spec')).toBe(
       `${GH}Projects/vrchat-avatar-on-lolice/upload-prep-spec.md`,
