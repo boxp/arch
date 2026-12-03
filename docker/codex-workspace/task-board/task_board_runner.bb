@@ -118,6 +118,13 @@
         (log! (str "event outbox module unavailable (" events-module-path "): " (.getMessage e)))
         false))))
 
+;; BOXP-976: old done cards move to `Boards/Task Board Archive/` (board_archive.bb).
+(def board-archive-module-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "board_archive.bb")))
+(def board-archive-loaded?
+  (delay (try (load-file board-archive-module-path) true
+              (catch Throwable e (log! (str "board archive module unavailable: " (.getMessage e))) false))))
+(defn board-archive-fn [sym] (when @board-archive-loaded? (resolve (symbol "board-archive" (name sym)))))
+
 (def todo-module-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "task_board_todos.bb")))
 (def todo-module-loaded?
   (delay (try (load-file todo-module-path) true
@@ -7724,10 +7731,24 @@
     (let [fm (ticket-frontmatter id)
           cards (board-cards-of id)
           card (when (= 1 (count cards)) (first cards))]
-      (if (and card (= "done" (:status card)) (= "done" (:status fm))
-               (or (str/blank? (:board_rev fm)) (nil? (card-rev card)) (= (:board_rev fm) (card-rev card))))
+      (cond
+        (and card (= "done" (:status card)) (= "done" (:status fm))
+             (or (str/blank? (:board_rev fm)) (nil? (card-rev card)) (= (:board_rev fm) (card-rev card))))
         :done
-        :waiting))))
+        ;; BOXP-976: a done card moved to `Boards/Task Board Archive/` is Done
+        ;; when no card of it is left anywhere on the board (any section,
+        ;; inline Archive included: an aborted pass leaves the card there with
+        ;; a copy in the month file) and the ticket is done with the same
+        ;; revision, read outside the `[[...]]` link (a card missing for any
+        ;; other reason still waits).
+        (and (empty? cards) (= "done" (str/trim (str (:status fm))))
+             (not-any? #(and (card-line? %) (= id (ticket-id-from-card %))) (read-lines (board-path)))
+             (when-let [archived (board-archive-fn 'archived-done-lines)]
+               (some #(let [rev ((board-archive-fn 'attr) % "rev")]
+                        (or (nil? rev) (= (str/trim (str (:board_rev fm))) rev)))
+                     (archived (vault) id))))
+        :done
+        :else :waiting))))
 
 (defn wait-conditions-met? [r now]
   (and (if-let [at (wait-until r)] (not (.isAfter (java.time.Instant/parse at) now)) true)
@@ -13782,6 +13803,76 @@
             {:start start :relief #{} :waiting (- (count new-candidates) (count start))})
     :else {:start new-candidates :relief #{} :waiting 0}))
 
+;; BOXP-976 (spec Projects/task-board-archive/spec.md): once per UTC day the
+;; runner, the only production writer, moves done cards older than the
+;; retention out of the board. Order: archive file first, read back, then the
+;; board only when it is unchanged since the plan (I1/I2); otherwise retried on
+;; the next loop. No notification.
+(defn board-archive-enabled? []
+  (not= "off" (some-> (env "CODEX_TASK_BOARD_ARCHIVE" "on") str/trim str/lower-case)))
+(defn board-archive-state-path [] (fs/path (root) "board-archive" "last.edn"))
+
+(defn archive-board!
+  "One pass. Returns the summary map (also written to last.edn), or
+  {:aborted reason} when the board changed under it."
+  [today]
+  (let [plan (board-archive-fn 'plan) apply-board (board-archive-fn 'apply-board)
+        merge-archive (board-archive-fn 'merge-archive) archive-path (board-archive-fn 'archive-path)
+        summary (board-archive-fn 'summary) retain-days (board-archive-fn 'retain-days)
+        readme (board-archive-fn 'readme-lines)]
+    (when-not plan (fail "board archive module unavailable"))
+    (locking board-mutex
+      (with-vault-writer-lock
+        (fn []
+          (let [lines (vec (read-lines (board-path)))
+                p (plan lines {:today today :retain (retain-days (env "CODEX_TASK_BOARD_ARCHIVE_RETAIN_DAYS" ""))}
+                        (fn [id] (when (fs/exists? (ticket-path id)) (ticket-frontmatter id))))
+                moves (:move p)
+                new-lines (apply-board lines moves)
+                result (summary lines new-lines p)]
+            (if (or (empty? moves) (= new-lines lines))
+              (assoc result :written false)
+              (do
+                (doseq [[month ms] (group-by :month moves)]
+                  (let [path (archive-path (vault) month)
+                        existing (when (fs/exists? path) (vec (read-lines path)))
+                        {merged :lines added :added} (merge-archive existing month (map :line ms))]
+                    (when (seq added) (write-lines! path merged))
+                    (let [back (set (read-lines path))]
+                      (when-not (every? back (map :line ms))
+                        (fail (str "board archive: " month " does not hold every moved card after write"))))))
+                (let [readme-path (fs/path (vault) "Boards" "Task Board Archive" "README.md")]
+                  (when-not (fs/exists? readme-path) (write-lines! readme-path @readme)))
+                (if (not= lines (vec (read-lines (board-path))))
+                  {:aborted "board-changed" :moved 0}
+                  (do (write-lines! (board-path) new-lines)
+                      (assoc result :written true)))))))))))
+
+(def board-archive-last-day (atom nil))
+
+(defn board-archive-recorded-day
+  "UTC day of the last completed pass recorded in last.edn (survives restarts)."
+  []
+  (try (let [m (edn/read-string (slurp (str (board-archive-state-path))))]
+         (when-not (:aborted m) (:day m)))
+       (catch Exception _ nil)))
+
+(defn maybe-archive-board! []
+  (let [day (today)]
+    (when (nil? @board-archive-last-day) (reset! board-archive-last-day (or (board-archive-recorded-day) "")))
+    (when (and (board-archive-enabled?) (not= day @board-archive-last-day))
+      (try
+        (let [r (archive-board! day)]
+          (fs/create-dirs (fs/parent (board-archive-state-path)))
+          (spit (str (board-archive-state-path)) (pr-str (assoc r :day day :at (now-str))))
+          (when-not (:aborted r) (reset! board-archive-last-day day))
+          (log! (str "board archive: " (if (:aborted r) (str "aborted " (:aborted r) ", retry next loop")
+                                          (str "moved=" (:moved r) " skipped=" (pr-str (:skipped r))
+                                               " lines " (get-in r [:before :lines]) "->" (get-in r [:after :lines])
+                                               " bytes " (get-in r [:before :bytes]) "->" (get-in r [:after :bytes]))))))
+        (catch Exception e
+          (log! (str "board archive failed: " (.getMessage e))))))))
+
 (defn tick! []
   (recover-locks!)
   (if (draining?)
@@ -13854,6 +13945,7 @@
     ;; After the tick so the first pass never delays startup; one-shot `tick`
     ;; does not prune.
     (maybe-write-ai-ops-metrics!)
+    (maybe-archive-board!)
     (try
       (maybe-start-workspace-prune!)
       (catch Exception e
