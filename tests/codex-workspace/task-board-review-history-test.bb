@@ -206,7 +206,7 @@
     (fn [{:keys [runs run]}]
       (standard-history! runs)
       (let [captured (atom nil)]
-        (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n") pr-head-oid (fn [_] head-now)
+        (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n+typo\n") pr-head-oid (fn [_] head-now)
                       p/process (fake-review captured (str "CODEX_REVIEW_RESULT: issues\n"
                                                            "CODEX_REVIEW_FINDING: P3 | docker/c.bb:1 | [prior:H4] typo\n"
                                                            "CODEX_REVIEW_PRIOR: H1 | resolved | 直った\n"
@@ -274,7 +274,7 @@
     (fn [{:keys [runs run]}]
       (let [many (apply str "CODEX_REVIEW_RESULT: issues\n"
                         (for [i (range 700)]
-                          (str "CODEX_REVIEW_FINDING: P2 | f.bb:" i " | " (apply str (repeat 390 "x")) " END" i "\n")))]
+                          (str "CODEX_REVIEW_FINDING: P2 | f.bb:" i " | " (apply str (repeat 390 "長")) " 終" i "\n")))]
         (write-run! runs r1 {:review many :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-a}}}))
       (let [captured (atom nil)]
         (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
@@ -376,7 +376,7 @@
                                                 :description "-----BEGIN RSA PRIVATE KEY----- を検出しない"}
                                                {:id "H2" :severity "P2" :location "b.bb:2" :description "境界値で落ちる"}]}]
                                :gaps [{:run-id r-missing :head head-c :reason "成果物を読めない"}]}
-                              {:head head-now})]
+                              {:head head-now :vocab #{"b" "bb" "2"}})]
     (is (not (str/includes? md "BEGIN RSA PRIVATE KEY")) "the quoting finding itself is redacted")
     (is (str/includes? md "H2 [P2] b.bb:2 — 境界値で落ちる"))
     (is (str/includes? md (str "run " r-missing)))
@@ -473,7 +473,7 @@
 
 (defn long-history! [runs]
   (write-run! runs r1 {:review (apply str "CODEX_REVIEW_RESULT: issues\n"
-                                      (for [i (range 120)] (str "CODEX_REVIEW_FINDING: P2 | f.bb:" i " | " (apply str (repeat 380 "x")) "\n")))
+                                      (for [i (range 120)] (str "CODEX_REVIEW_FINDING: P2 | f.bb:" i " | " (apply str (repeat 380 "長")) "\n")))
                        :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-a}}}))
 
 (deftest history-must-reach-the-reviewer
@@ -506,7 +506,7 @@
       (fn [{:keys [runs run]}]
         (standard-history! runs)
         (let [captured (atom nil)]
-          (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n") pr-head-oid (fn [_] head-now)
+          (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n+typo\n") pr-head-oid (fn [_] head-now)
                         review-context-write! (fn [_ n _] (when (= n "review-history.md") (throw (ex-info "disk full" {}))))
                         p/process (fake-review captured all-prior-clean)]
             (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})]
@@ -544,7 +544,7 @@
                                        :items [{:id "H1" :severity "P1" :location (str (apply str (repeat 450 "l")) "LOC-END")
                                                 :description desc}]}]
                                :gaps []}
-                              {:head head-now})]
+                              {:head head-now :vocab #{"END" (str (apply str (repeat 450 "l")) "LOC") (apply str (repeat 600 "y")) "XYZ"}})]
     (is (str/includes? md tail-cond))
     (is (str/includes? md "LOC-END"))))
 
@@ -718,7 +718,8 @@
         (is (= "判定不能" (:verdict r)))
         (is (= 1 (count (:gaps h))))
         (is (= r2 (:run-id (first (:gaps h)))))
-        (is (str/includes? (:reason (first (:gaps h))) "prior-mismatch"))
+        (is (= "ゲートが判定不能とした回" (:reason (first (:gaps h)))))
+        (is (= "prior-mismatch" (:detail (first (:gaps h)))))
         (testing "the first run keeps its finding"
           (is (= ["H1"] (map :id (:items (first (:runs h)))))))))))
 
@@ -811,7 +812,7 @@
           (is (= [r1] (mapv :run-id (:runs h))))
           (is (= "ゲート判定不明" (:verdict (first (:runs h)))))
           (is (= [r1] (mapv :run-id (:gaps h))))
-          (is (= "summary を読めない（ゲート判定不明）" (:reason (first (:gaps h)))))
+          (is (= "summary を読めない（ゲート判定不明）；審査した版を確定できない" (:reason (first (:gaps h)))))
           (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []}))))
           (is (not (re-find #"R1[^\n]*clean" md))))))))
 
@@ -836,8 +837,8 @@
         (is (= "clean" (by r3)))
         (is (= "ゲート判定不明" (by r-missing)))
         (is (= #{r1 r2 r-missing} (set (keys gaps))))
-        (is (= "summary にこの PR のゲート記録が無い（ゲート判定不明）" (gaps r1) (gaps r-missing)))
-        (is (= "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）" (gaps r2)))
+        (is (= "summary にこの PR のゲート記録が無い（ゲート判定不明）；審査した版を確定できない" (gaps r1) (gaps r-missing)))
+        (is (= "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）；審査した版を確定できない" (gaps r2)))
         (is (= 3 (:gaps (review-history-breakdown h {:prior {} :findings []}))))
         (is (not (re-find #"R1[^\n]*clean" md)))))))
 
@@ -850,22 +851,8 @@
                                :gaps []}
                               {:head head-now})]
     (is (str/includes? (redact-secret-text url) "?sv=2024-01-01&sp=r&sig=[REDACTED]"))
-    ;; thirteenth re-review: in the history a non-GitHub URL keeps only its host
-    (is (str/includes? md "漏れる https://a.blob.core.windows.net/[REDACTED]\n"))
     (is (not (str/includes? md "SYNTH%2Fabc")))
     (is (not (re-find #"AKSYNTH|deadbeef01" (redact-secret-text aws))))))
-
-(deftest every-case-variant-artifact-of-a-run-is-read
-  ;; spec rule 8 (twelfth re-review): artifacts whose names differ only in case are all read.
-  (with-env ""
-    (fn [{:keys [runs run]}]
-      (let [d (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | 境界値\n"
-                                   :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-a}}})]
-        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:2 | 命名\n")
-        (let [h (review-history (str run) pr "BOXP-1")]
-          (is (= [r1 r1] (mapv :run-id (:runs h))))
-          (is (= #{"境界値" "命名"} (set (map :description (mapcat :items (:runs h))))))
-          (is (= ["H1" "H2"] (mapv :id (mapcat :items (:runs h))))))))))
 
 (deftest unknown-reviewed-head-is-a-gap
   ;; spec rule 8 (twelfth re-review): a run whose reviewed head is unknown is a gap even with issues.
@@ -879,121 +866,216 @@
         (is (= "issues" (:verdict (first (:runs h)))))
         (is (= 1 (count (:items (first (:runs h))))))
         (is (= "審査した版を確定できない" (gaps r1)))
-        ;; one gap per run: the gate-unknown reason wins for r2
-        (is (= "summary にこの PR のゲート記録が無い（ゲート判定不明）" (gaps r2)))
+        ;; one gap per run, reasons joined (BOXP-952)
+        (is (= "summary にこの PR のゲート記録が無い（ゲート判定不明）；審査した版を確定できない" (gaps r2)))
         (is (= 2 (:gaps (review-history-breakdown h {:prior {} :findings []}))))))))
 
-(deftest history-urls-keep-only-the-host
-  ;; spec rule 8 (thirteenth re-review): a URL in a history field keeps only its host,
-  ;; github.com included (fifteenth re-review), so a secret in the path (Slack webhook) never reaches the reviewer.
-  (let [;; built by concatenation so the push protection does not see a literal webhook
-        hook (str "https://hooks." "slack.com/services/" "T00000000/B00000000/" (apply str (repeat 24 "X")))
-        md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
-                                       :items [{:id "H1" :severity "P0" :location "a.bb:1"
-                                                :description (str "漏れる " hook " [仕様](https://api.slack.com/messaging/webhooks) "
-                                                                  "https://github.com/boxp/arch/pull/100")}]}]
-                               :gaps [{:run-id r2 :head nil :reason (str "x " hook)}]}
-                              {:head head-now})]
-    (is (not (str/includes? md "XXXXXXXXXXXXXXXXXXXXXXXX")))
-    (is (not (str/includes? md "T00000000")))
-    (is (str/includes? md "https://hooks.slack.com/[REDACTED]"))
-    (is (str/includes? md "[仕様](https://api.slack.com/[REDACTED])"))
-    (is (not (str/includes? md "boxp/arch/pull/100")))
-    (is (str/includes? md "https://github.com/[REDACTED]"))))
 
-(deftest case-variant-artifacts-use-their-own-gate-record
-  ;; spec rule 8 (thirteenth re-review): each case-variant artifact takes head and gate
-  ;; state only from the gate record of its own URL spelling.
+;; --- BOXP-952 stagnation review: close the spelling and redaction classes as a whole ---
+
+(def pr-upper-zero "https://github.com/Boxp/Arch/pull/0100")
+
+(deftest pr-urls-are-one-spelling-at-gate-entry
+  ;; spec rule 8 (BOXP-952): the gate turns every PR URL into one spelling and reviews a PR once.
+  (is (= pr (normalize-pr-url pr-upper-zero)))
+  (is (= pr (normalize-pr-url "https://github.com/BOXP/ARCH/pull/100")))
+  (let [seen (atom [])]
+    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head head-a :base base-oid})
+                  run-codex-review! (fn [_ url & [o]] (swap! seen conj url)
+                                      {:ok? true :gate-results [] :reviewed-head (:head o) :review-history {:runs 0 :items 0 :gaps 0}})]
+      (let [g (review-gate! "/tmp/x" (str "done " pr-upper-zero " and " pr) "BOXP-1")]
+        (is (= [pr] @seen) "reviewed once, under the one spelling")
+        (is (= [pr] (:checked-pr-urls g)))
+        (is (= {pr head-a} (:checked-pr-heads g)))
+        (is (= [pr] (keys (:review-history g))))))))
+
+(defn write-artifact! [runs run-id name text]
+  (let [d (fs/path runs run-id)] (fs/create-dirs d) (spit (str (fs/path d name)) text) d))
+
+(deftest old-spellings-of-the-same-pr-are-matched
+  ;; spec rule 8 (BOXP-952): case and leading zeros never hide an earlier run.
   (with-env ""
     (fn [{:keys [runs run]}]
-      (let [pr-b "https://github.com/Boxp/arch/pull/100"
-            d (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: clean\n"
-                                   :summary {:review-gate {:ok? false :gate :codex-review :url pr-b :head nil
-                                                           :checked-pr-urls [pr] :checked-pr-heads {pr head-a}}}})]
-        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: clean\n")
-        (let [h (review-history (str run) pr "BOXP-1")
-              by (mapv (juxt :head :verdict) (:runs h))
-              gaps (into {} (map (juxt :run-id :reason) (:gaps h)))]
-          ;; name order: "codex-review-Boxp…" < "codex-review-boxp…"
-          (is (= [[nil "ゲート不通過"] [head-a "clean"]] by))
-          (is (= "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）" (gaps r1)))
-          (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []})))))))))
+      (write-artifact! runs r1 "codex-review-Boxp__arch-0100.md" "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | 先頭ゼロ\n")
+      (spit (str (fs/path runs r1 "summary.edn")) (pr-str {:review-gate {:ok? false :gate :codex-review :url "https://github.com/Boxp/arch/pull/0100" :head head-a}}))
+      (let [h (review-history (str run) pr "BOXP-1")]
+        (is (= [r1] (mapv :run-id (:runs h))))
+        (is (= head-a (:head (first (:runs h)))))
+        (is (= "先頭ゼロ" (:description (first (:items (first (:runs h)))))))
+        (is (empty? (:gaps h)))))))
 
-(deftest history-urls-ipv6-and-bracketed-paths
-  ;; spec rule 8 (fourteenth re-review): the host runs to the first / ? # or space, so an
-  ;; IPv6 literal does not stop it; the path is redacted up to the space.
-  (let [md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
-                                       :items [{:id "H1" :severity "P0" :location "a.bb:1"
-                                                :description (str "漏れる https://[2001:db8::1]/webhook/SYNTHETIC_CREDENTIAL "
-                                                                  "https://[2001:db8::2]:8443/x/SYNTH_TWO "
-                                                                  "https://hooks.example/a[b]/SYNTH_THREE "
-                                                                  "(https://hooks.example/p/SYNTH_FOUR).")}]}]
-                               :gaps []}
-                              {:head head-now})]
-    (is (not (str/includes? md "SYNTHETIC_CREDENTIAL")))
-    (is (not (str/includes? md "SYNTH_TWO")))
-    (is (not (str/includes? md "SYNTH_THREE")))
-    (is (not (str/includes? md "SYNTH_FOUR")))
-    (is (str/includes? md "https://[2001:db8::1]/[REDACTED]"))
-    (is (str/includes? md "https://[2001:db8::2]:8443/[REDACTED]"))
-    (is (str/includes? md "(https://hooks.example/[REDACTED])."))))
+(deftest several-spellings-in-one-run-are-treated-uniformly
+  ;; spec rule 8 (BOXP-952): two or more spellings in a run (artifact names and gate
+  ;; record together) -> every artifact read, head unknown, 判定不明, one gap.
+  (let [pr-b "https://github.com/Boxp/arch/pull/100"
+        reason #(str "同じ PR の表記が複数あり照合できない（成果物 " %1 " 個・記録 " %2 " 個）")]
+    (testing "two artifacts, no record"
+      (with-env ""
+        (fn [{:keys [runs run]}]
+          (write-artifact! runs r1 "codex-review-boxp__arch-100.md" "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | 境界値\n")
+          (write-artifact! runs r1 "codex-review-Boxp__arch-100.md" "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:2 | 命名\n")
+          (let [h (review-history (str run) pr "BOXP-1")]
+            (is (= [[r1 nil "判定不明"] [r1 nil "判定不明"]] (mapv (juxt :run-id :head :verdict) (:runs h))))
+            (is (= #{"境界値" "命名"} (set (map :description (mapcat :items (:runs h))))))
+            (is (= ["H1" "H2"] (mapv :id (mapcat :items (:runs h)))))
+            (is (= [[r1 (reason 2 0)]] (mapv (juxt :run-id :reason) (:gaps h))))))))
+    (testing "one artifact, one record of another spelling (no head, no clean borrowed)"
+      (with-env (str "- 2026-12-01: review-findings:abc レビュー未解決所見 PR " pr " head " head-b " run " r1 ": P0/P1 1件\n")
+        (fn [{:keys [runs run]}]
+          (write-artifact! runs r1 "codex-review-Boxp__arch-100.md" "CODEX_REVIEW_RESULT: clean\n")
+          (spit (str (fs/path runs r1 "summary.edn")) (pr-str {:review-gate {:ok? true :checked-pr-urls [pr] :checked-pr-heads {pr head-a}}}))
+          (let [h (review-history (str run) pr "BOXP-1")]
+            (is (= [[nil "判定不明"]] (mapv (juxt :head :verdict) (:runs h))) "no head from the record nor from Notes")
+            (is (= [[r1 (reason 1 1)]] (mapv (juxt :run-id :reason) (:gaps h))))))))
+    (testing "records only (artifacts gone): still one gap of the same kind"
+      (with-env ""
+        (fn [{:keys [runs run]}]
+          (fs/create-dirs (fs/path runs r1))
+          (spit (str (fs/path runs r1 "summary.edn"))
+                (pr-str {:review-gate {:ok? false :gate :codex-review :url pr-b :head nil :checked-pr-urls [pr] :checked-pr-heads {pr head-a}}}))
+          (let [h (review-history (str run) pr "BOXP-1")]
+            (is (empty? (:runs h)))
+            (is (= [[r1 (reason 0 2)]] (mapv (juxt :run-id :reason) (:gaps h))))))))
+    (testing "one spelling (artifact and record the same) is matched as before"
+      (with-env ""
+        (fn [{:keys [runs run]}]
+          (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: clean\n"
+                               :summary {:review-gate {:ok? true :checked-pr-urls [pr] :checked-pr-heads {pr head-a}}}})
+          (let [h (review-history (str run) pr "BOXP-1")]
+            (is (= [[head-a "clean"]] (mapv (juxt :head :verdict) (:runs h))))
+            (is (empty? (:gaps h)))))))))
 
-(deftest case-variant-record-is-not-borrowed-when-its-artifact-is-gone
-  ;; spec rule 8 (fourteenth re-review): with two spellings in the gate record, the one
-  ;; artifact left takes only its own record, and the missing spelling is a gap.
+(deftest gap-reasons-of-a-run-are-joined-not-overwritten
+  ;; spec rule 8 (BOXP-952): one gap per run, every reason kept.
   (with-env ""
     (fn [{:keys [runs run]}]
-      (let [pr-b "https://github.com/Boxp/arch/pull/100"
-            d (write-run! runs r1 {:summary {:review-gate {:ok? false :gate :codex-review :url pr-b :head nil
-                                                          :checked-pr-urls [pr] :checked-pr-heads {pr head-a}}}})]
-        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: clean\n")
-        (let [h (review-history (str run) pr "BOXP-1")]
-          (is (= [[nil "ゲート不通過"]] (mapv (juxt :head :verdict) (:runs h))))
-          (is (= 1 (count (:gaps h))))
-          (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []})))))))))
+      (write-artifact! runs r1 "codex-review-Boxp__arch-100.md" "CODEX_REVIEW_RESULT: clean\n")
+      (write-artifact! runs r1 "codex-review-boxp__arch-100.md" "CODEX_REVIEW_RESULT: clean\n")
+      (spit (str (fs/path runs r1 "summary.edn")) "{:review-gate ")
+      (let [h (review-history (str run) pr "BOXP-1")
+            [g & more] (:gaps h)]
+        (is (nil? more))
+        (is (= r1 (:run-id g)))
+        (is (str/includes? (str (:reason g)) "summary を読めない（ゲート判定不明）"))
+        (is (str/includes? (str (:reason g)) "；"))
+        (is (str/includes? (str (:reason g)) "同じ PR の表記が複数あり照合できない（成果物 2 個・記録 0 個）"))
+        (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []}))))))))
 
-(deftest history-urls-adjacent-github-and-webhook
-  ;; spec rule 8 (fifteenth re-review): no host is an exception, so a webhook that follows
-  ;; a GitHub URL without a space is redacted with it.
-  (let [hook (str "https://hooks." "slack.com/services/" "T00000000/B00000000/" (apply str (repeat 24 "Y")))
-        md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
-                                       :items [{:id "H1" :severity "P0" :location "a.bb:1"
-                                                :description (str "[PR](https://github.com/boxp/arch/pull/100)" hook " と "
-                                                                  "https://github.com/boxp/arch/pull/100)" hook)}]}]
-                               :gaps []}
-                              {:head head-now})]
-    (is (not (str/includes? md "YYYYYYYYYYYYYYYYYYYYYYYY")))
-    (is (not (str/includes? md "T00000000")))
-    (is (not (str/includes? md "hooks.slack.com/services")))))
+(def synthetic-shapes
+  ;; every value is synthetic; built by concatenation where a scanner could mistake it
+  ["Cookie: sessionid=SYNTHCOOKIE01" "Set-Cookie: sid=SYNTHCOOKIE02; Path=/"
+   "//hooks.example.test/webhook/SYNTHETIC_CREDENTIAL" "hooks.example.test/services/SYNTHHOST03"
+   "Bearer SYNTHBEARER04" "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTWU5USCJ9.SYNTHJWTSIG05"
+   "passwd=SYNTHPASS06" "Server=db;Uid=app;Pwd=SYNTHPWD07;" "値は SYNTHJA08 です"
+   (str "sk_" "live_SYNTHSTRIPE09") (str "glpat" "-SYNTHGITLAB10") (str "AI" "zaSYNTHGOOGLE11")
+   (str "npm" "_SYNTHNPM12") "curl -u user:SYNTHCURL13" "0123456789abcdef0123456789abcdef"
+   "sessionid SYNTHSESSION14" "git@SYNTHGIT15:x" "export DB_PASS=SYNTHEXPORT16"
+   "https://a.blob.core.windows.net/c/b?sv=1&sig=SYNTHSAS17"
+   (str "https://hooks." "slack.com/services/" "T00000000/B00000000/" (apply str (repeat 24 "X")))
+   "https://[2001:db8::1]/webhook/SYNTHIPV618" "https://github.com/boxp/arch/pull/100)https://h.test/SYNTHGLUED19"])
 
-(deftest case-variant-artifact-does-not-borrow-the-other-spelling-record
-  ;; spec rule 8 (fifteenth re-review): one artifact and one gate record of different
-  ;; spellings are two spellings; the artifact takes no head or pass from the other record.
+(deftest history-keeps-only-words-already-given-to-the-reviewer
+  ;; spec rule 8 (BOXP-952, plan Y): ASCII words of free-text fields that appear nowhere
+  ;; in the diff / bundle / fixed text become ▇; no per-shape rule.
+  (let [vocab (set (re-seq #"[A-Za-z0-9_]+" "diff a.bb review history"))
+        items (vec (map-indexed (fn [i s] {:id (str "H" (inc i)) :severity "P0" :location "a.bb:10"
+                                           :description (str "review-history で " s " が残る")})
+                                synthetic-shapes))
+        md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues" :items items}]
+                               :gaps [{:run-id r2 :head nil :reason "成果物を読めない" :detail "prior-mismatch SYNTHDETAIL20"}]}
+                              {:head head-now :vocab vocab})]
+    (doseq [w (concat (mapcat #(re-seq #"[A-Za-z0-9_]+" %) synthetic-shapes) ["SYNTHDETAIL20" "mismatch"])
+            :when (not (vocab w))]
+      (is (not (re-find (re-pattern (str "(?<![A-Za-z0-9_])" w "(?![A-Za-z0-9_])")) md)) w))
+    (testing "Japanese, symbols, given words and runner structure stay"
+      (is (str/includes? md "- H1 [P0] a.bb:▇ — review-history で ▇: ▇=▇ が残る"))
+      (is (str/includes? md "値は ▇ です"))
+      (is (str/includes? md (str "run " r1)))
+      (is (str/includes? md (subs head-a 0 12)))
+      (is (str/includes? md (str "run " r2 " (head 不明): 成果物を読めない"))))
+    (testing "the count of replaced words is on the first lines"
+      (is (re-find #"今回の資料に無い語として ▇ に置き換えた語: [1-9][0-9]* 個" (first (str/split md #"\n## " 2)))))
+    (testing "without a vocabulary every ASCII word of a free-text field is replaced (fail-closed)"
+      (let [md0 (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
+                                            :items [{:id "H1" :severity "P1" :location "a.bb:1" :description "review SYNTHX"}]}]
+                                    :gaps []}
+                                   {:head head-now})]
+        (is (str/includes? md0 "- H1 [P1] ▇.▇:▇ — ▇ ▇"))))))
+
+(deftest non-runner-run-ids-and-heads-are-free-text
+  ;; run IDs not of the runner's form and non-SHA heads go through the same replacement.
+  (let [md (review-history-md {:runs [{:label "R1" :run-id "SYNTHRUN21" :head "ssh://u:SYNTHHEAD22@h.test" :verdict "issues" :items []}]
+                               :gaps [{:run-id "(票 SYNTHTICKET23 の Notes)" :head nil :reason "票の Notes を読めない"}]}
+                              {:head head-now :vocab #{"Notes"}})]
+    (is (not (re-find #"SYNTHRUN21|SYNTHHEAD22|SYNTHTICKET23" md)))
+    (is (str/includes? md "票の Notes を読めない"))))
+
+(deftest run-review-hands-only-given-words
+  ;; the vocabulary is the diff, the bundle part and the fixed text of the same prompt.
   (with-env ""
     (fn [{:keys [runs run]}]
-      (let [pr-b "https://github.com/Boxp/arch/pull/100"
-            d (fs/path runs r1)]
-        (fs/create-dirs d)
-        (spit (str (fs/path d "summary.edn")) (pr-str {:review-gate {:ok? true :checked-pr-urls [pr] :checked-pr-heads {pr head-a}}}))
-        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: clean\n")
-        (let [h (review-history (str run) pr "BOXP-1")]
-          (is (= [[nil "ゲート判定不明"]] (mapv (juxt :head :verdict) (:runs h))))
-          (is (not-any? #(= "clean" (:verdict %)) (:runs h)))
-          (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []})))))))))
+      (write-run! runs r1 {:review (str "CODEX_REVIEW_RESULT: issues\n"
+                                        "CODEX_REVIEW_FINDING: P1 | docker/a.bb:10 | Cookie: sessionid=SYNTHCOOKIE01 と keepword が残る\n")
+                           :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-a}}})
+      (let [captured (atom nil)]
+        (with-redefs [run-string! (fn [& _] "diff --git a/docker/a.bb b/docker/a.bb\n+keepword\n")
+                      p/process (fake-review captured "CODEX_REVIEW_RESULT: clean\nCODEX_REVIEW_PRIOR: H1 | resolved | ok\n")]
+          (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})
+                prompt (get-in @captured [:opts :in])
+                cd (second (drop-while #(not= "--cd" %) (:cmd @captured)))
+                file (slurp (str (fs/path cd "review-history.md")))]
+            (is (:ok? r))
+            (doseq [t [prompt file]]
+              (is (not (str/includes? t "SYNTHCOOKIE01")))
+              (is (not (str/includes? t "sessionid")))
+              (is (str/includes? t "keepword"))
+              (is (str/includes? t "docker/a.bb:")))))))))
 
-(deftest case-variant-artifacts-take-no-head-from-notes
-  ;; spec rule 8 (fifteenth re-review): Notes are matched by run ID only, so a run with
-  ;; several spellings never takes its head from Notes.
-  (with-env (str "- 2026-12-01: review-findings:abc レビュー未解決所見 PR " pr " head " head-a " run " r1 ": P0/P1 1件\n")
-    (fn [{:keys [runs run]}]
-      (let [d (fs/path runs r1)]
-        (fs/create-dirs d)
-        (spit (str (fs/path d "summary.edn")) "{:review-gate ")
-        (spit (str (fs/path d "codex-review-boxp__arch-100.md")) "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | x\n")
-        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:2 | y\n")
+(deftest unstarted-review-is-not-a-review-record
+  ;; spec rule 8 (seventeenth re-review): the gate records which PRs it actually reviewed.
+  (testing "no head in the CI response: reviewer not started, :review-history {} kept"
+    (let [called (atom 0)]
+      (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head nil})
+                    run-codex-review! (fn [& _] (swap! called inc) {:ok? true :gate-results []})]
+        (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
+          (is (zero? @called))
+          (is (false? (:ok? g)))
+          (is (= {} (:review-history g)))))))
+  (testing "a later history does not count it; an old summary without the key still does"
+    (with-env ""
+      (fn [{:keys [runs run]}]
+        (write-run! runs r1 {:summary {:review-gate {:ok? false :gate :codex-review :url pr :failure-kind :head-changed :review-history {}}}})
+        (write-run! runs r2 {:summary {:review-gate {:ok? false :gate :codex-review :url pr :failure-kind :head-changed}}})
+        (write-run! runs r3 {:summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-c
+                                                     :review-history {pr {:runs 0 :items 0 :gaps 0}}}}})
         (let [h (review-history (str run) pr "BOXP-1")]
-          (is (= [nil nil] (mapv :head (:runs h))))
-          (is (= 1 (count (:gaps h)))))))))
+          (is (= [r2 r3] (mapv :run-id (:gaps h))))))))
+  (testing "a history that cannot be delivered starts no reviewer and carries no breakdown"
+    (with-env ""
+      (fn [{:keys [runs run]}]
+        (write-run! runs r1 {:review (str "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | "
+                                          (apply str (repeat 40000 "長")) "\n")
+                             :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-a}}})
+        (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                      build-review-context! (fn [& _] {:error "ticket-not-found"})
+                      p/process (fn [& _] (throw (ex-info "must not start" {})))]
+          (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})]
+            (is (= :review-history-unavailable (:failure-kind r)))
+            (is (not (contains? r :review-history)))))))))
+
+(deftest finding-without-description-is-malformed-not-an-exception
+  ;; seventeenth re-review: checked first with a failing test.
+  (doseq [out ["CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1\n"
+               "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1\n"]]
+    (is (= [:invalid :malformed-finding] ((juxt :verdict :reason) (classify-codex-review out))) out))
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (standard-history! runs)
+      (with-redefs [run-string! (fn [& _] "diff --git a/x b/x\n")
+                    p/process (fake-review (atom nil) "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1\n")]
+        (let [r (run-codex-review! (str run) pr {:ticket-id "BOXP-1" :pr-urls [pr] :head head-now :base base-oid})]
+          (is (= :invalid-output (:failure-kind r)))
+          (is (= "malformed-finding" (:review-judgment-failure r))))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
