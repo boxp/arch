@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check the plan of the one-time Tailscale identity job in apply.yaml (BOXP-937, stage 3 PR-A).
-# Spec: Obsidian Projects/arch-required-ci-migration/spec.md section 7 (rules R1-R5).
+# Spec: Obsidian Projects/arch-required-ci-migration/spec.md section 7 (rules R1-R6).
 #
 # Inputs (environment):
 #   PLAN_JSON         path to `terraform show -json <planfile>` output
@@ -90,6 +90,18 @@ if ! jq -e --arg name "$EXPECTED_OUTPUT" --arg addr "$EXPECTED_ADDRESS" '.config
         and index($addr + ".id") != null and all(.[]; . == $addr + ".id" or . == $addr))' \
   "$PLAN_JSON" >/dev/null; then
   decide reject "output ${EXPECTED_OUTPUT} is not a non-sensitive reference to ${EXPECTED_ADDRESS}.id"
+fi
+
+# R6: nothing other than the resource change may run at create or apply time:
+# no provisioners anywhere in the configuration (modules included) and no
+# Terraform action invocations (immediate or deferred) anywhere in the plan.
+if ! jq -e '[.configuration // {} | .. | objects | select(has("provisioners")) | .provisioners
+      | select(. != null and . != [])] | length == 0' "$PLAN_JSON" >/dev/null; then
+  decide reject "the configuration has provisioners"
+fi
+if ! jq -e '[.. | objects | to_entries[] | select(.key | test("action_invocations$")) | .value
+      | select(. != null and . != [] and . != {})] | length == 0' "$PLAN_JSON" >/dev/null; then
+  decide reject "the plan has action invocations"
 fi
 
 decide apply "only ${EXPECTED_ADDRESS} and output ${EXPECTED_OUTPUT} are created"

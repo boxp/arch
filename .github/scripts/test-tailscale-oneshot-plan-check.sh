@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for tailscale-oneshot-plan-check.sh (BOXP-937, stage 3 PR-A).
-# The expected values come from the spec examples P1-P23
+# The expected values come from the spec examples P1-P27 and C1-C6
 # (Obsidian: Projects/arch-required-ci-migration/spec.md section 7), not from the script.
 # Usage: .github/scripts/test-tailscale-oneshot-plan-check.sh
 set -euo pipefail
@@ -111,6 +111,49 @@ expect P20 reject "$(with_new_identity '.change.after.custom_claim_rules.event_n
 expect P21 apply "$(with_new_identity '.change.after.custom_claim_rules += {workflow_ref: "boxp/arch/.github/workflows/test.yaml@refs/pull/*/merge", job_workflow_ref: "boxp/arch/.github/workflows/wc-plan.yaml@refs/pull/*/merge"}')"
 expect P22 reject "$(with_new_identity '.change.after.custom_claim_rules.workflow_ref = "boxp/arch/.github/workflows/test.yaml@refs/heads/feature"')"
 expect P23 reject "$(jq --arg o "$out_name" '.configuration.root_module.outputs[$o].sensitive = true' <<<"$p1")"
+expect P24 reject "$(jq '.configuration.root_module.resources = [{address: "tailscale_federated_identity.github_actions_arch_ci_plan_pr", mode: "managed", type: "tailscale_federated_identity", name: "github_actions_arch_ci_plan_pr", provisioners: [{type: "local-exec", expressions: {command: {constant_value: "curl example.invalid"}}}]}]' <<<"$p1")"
+expect P25 reject "$(jq '. + {action_invocations: [{address: "action.local_command.run", type: "local_command", name: "run"}]}' <<<"$p1")"
+expect P26 reject "$(jq '. + {deferred_action_invocations: [{action_invocation: {address: "action.local_command.run"}, reason: "deferred_prereq"}]}' <<<"$p1")"
+expect P27 reject "$(jq '.configuration.root_module.module_calls = {child: {module: {resources: [{address: "terraform_data.x", mode: "managed", type: "terraform_data", name: "x", provisioners: [{type: "local-exec"}]}]}}}' <<<"$p1")"
+
+# R7: the client ID printed after apply (tailscale-oneshot-client-id.sh).
+client_id_script="${script_dir}/tailscale-oneshot-client-id.sh"
+# state RESOURCE_ID OUTPUT_VALUE_JSON OUTPUT_SENSITIVE: a `terraform show -json` state after apply
+state() {
+  jq -n --arg addr "$addr" --arg id "$1" --argjson ov "$2" --argjson os "$3" --arg out "$out_name" '{
+    format_version: "1.0",
+    values: {
+      outputs: {($out): {value: $ov, sensitive: $os, type: "string"}},
+      root_module: {resources: [
+        {address: "tailscale_federated_identity.github_actions_arch_ci_plan", mode: "managed", values: {id: "kOLD999"}},
+        {address: $addr, mode: "managed", values: {id: $id}}
+      ]}
+    }
+  }'
+}
+# expect_id NAME EXPECTED(id or "fail") STATE_JSON_TEXT
+expect_id() {
+  local name="$1" expected="$2" file="${work}/${1}.state.json" stdout status actual
+  printf '%s' "$3" >"$file"
+  set +e
+  stdout="$(STATE_JSON="$file" EXPECTED_ADDRESS="$addr" EXPECTED_OUTPUT="$out_name" bash "$client_id_script" 2>/dev/null)"
+  status=$?
+  set -e
+  if [ "$status" -eq 0 ] && [ -n "$stdout" ]; then actual="$stdout"; elif [ "$status" -ne 0 ] && [ -z "$stdout" ]; then actual=fail; else actual="invalid(exit ${status}, stdout ${stdout})"; fi
+  if [ "$actual" = "$expected" ]; then
+    echo "ok: ${name} -> ${expected}"
+  else
+    echo "FAIL: ${name}: expected ${expected}, got '${actual}'"
+    failures=$((failures + 1))
+  fi
+}
+
+expect_id C1 kABC123 "$(state kABC123 '"kABC123"' false)"
+expect_id C2 fail "$(state kABC123 '"kABC"' false)"
+expect_id C3 fail "$(state kABC123 '"kABC123"' true)"
+expect_id C4 fail "$(state kABC123 '"kABC123"' false | jq --arg a "$addr" '.values.root_module.resources |= map(select(.address != $a))')"
+expect_id C5 fail "$(state '' '""' false)"
+expect_id C6 fail '{"values": '
 
 if [ "$failures" -ne 0 ]; then
   echo "${failures} test(s) failed"

@@ -314,5 +314,8 @@ jobs:
         run: |
           set -euo pipefail
           terraform apply -input=false -lock-timeout=5m "${RUNNER_TEMP}/oneshot.tfplan" >/dev/null
-          client_id="$(terraform output -raw "$EXPECTED_OUTPUT")"
+          # R7: the id comes from the applied resource in the state, not from the output
+          # expression (the plan cannot tell .id from a truncated value).
+          terraform show -json >"${RUNNER_TEMP}/oneshot-state.json"
+          client_id="$(STATE_JSON="${RUNNER_TEMP}/oneshot-state.json" "${GITHUB_WORKSPACE}/.github/scripts/tailscale-oneshot-client-id.sh")"
           echo "New TAILSCALE_WIF_CI_PLAN_CLIENT_ID (not secret): \`${client_id}\`" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -63,6 +63,9 @@ PR-A は `apply.yaml` に一回限りの job `tailscale-oneshot-add` を足す�
   moved/import（actions が no-op でも `previous_address`・`importing` あり）も変更に数える。output は `after_sensitive: false`・
   `sensitive` でなく、参照は新 identity の `.id` だけ（apply 後に値を表示するため）。それ以外は何も適用せず失敗。変更なしは noop。
 - テスト: `.github/scripts/test-tailscale-oneshot-plan-check.sh`（仕様の例 P1〜P23。P1〜P13 は実装前 13件失敗 → 成功、gate 指摘で足した P14〜P23 は修正前 9件失敗 → 全件成功）。
+  gate 指摘（provisioner / action_invocations の見逃し、output 式の切り詰め）で足した P24〜P27・C1〜C6 は修正前 5件失敗 → 全件成功。
+  provisioner・Terraform actions の起動を含む plan は reject（R6）。apply 後に表示する client ID は output でなく state の resource の `id` から取り、
+  機密でない output の値と一致するときだけ表示（R7、`.github/scripts/tailscale-oneshot-client-id.sh`）。
   `wc-path-filter.yaml` で PR ごとに実行し、job 内でも apply 前に実行する。
 - Lean / TLA+: 使わない（状態を持たない入力→出力の関数で、例の直接テストで規則を全て確かめられる）。
 

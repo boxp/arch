@@ -92,7 +92,7 @@ jobs:
         run: .github/scripts/test-status-check-needs.sh
 
       # BOXP-937 stage 3 PR-A: the plan check of the one-time Tailscale job in apply.yaml
-      # (spec section 7, examples P1-P13).
+      # (spec section 7, examples P1-P27 and C1-C6).
       - name: Test the Tailscale one-shot plan check
         run: .github/scripts/test-tailscale-oneshot-plan-check.sh
 
