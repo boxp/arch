@@ -3262,7 +3262,7 @@ test_observation_routes_prompt_section() {
   PATH="${bin}:$PATH" \
     CODEX_FAKE_PROMPT_LOG="${prompt_log}" \
     CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' \
-    run_tick "${vault}" "${state}" env >/tmp/task-board-observation-routes.out
+    run_tick "${vault}" "${state}" env >"${tmp}/observation-routes.out"
 
   assert_file_contains "${prompt_log}" '^Observation routes \(観測経路\):'
   assert_file_contains "${prompt_log}" 'not required for every task'
