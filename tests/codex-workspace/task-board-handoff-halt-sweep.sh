@@ -125,9 +125,18 @@ check() {
       *) why+=("P1 unexpected start ${a}") ;;
     esac
   done < <(started_agents "${vault}" | tail -n "+$((before + 1))")
-  # P2: someone started after the stop, or Blocked / boxp.
+  # P2: someone started after the stop, or Blocked / boxp. Two outcomes that
+  # leave the next step to the Owner with a record are not silent either:
+  # - the card is assigned to boxp (e.g. the Owner moved a Blocked / Done card
+  #   back to Ready themselves; the runner never starts boxp);
+  # - BOXP-847 D3: the stopped run had returned its result but its transition
+  #   was not finished, the card is still In Progress and its Notes carry the
+  #   hold of that very run (the Owner moves it to Done or Ready).
   card="$(grep "${id}:" "${vault}/Boards/Task Board.md")"
-  if ((after == before)) && ! grep -qE '^status: (blocked|done)$' "${vault}/Tickets/${id}.md"; then
+  if ((after == before)) && ! grep -qE '^status: (blocked|done)$' "${vault}/Tickets/${id}.md" &&
+    ! grep -q '^assignee: boxp$' "${vault}/Tickets/${id}.md" &&
+    ! { grep -q '^status: in-progress$' "${vault}/Tickets/${id}.md" && [[ -n "${label}" ]] &&
+      grep -qF "結果返却済みの保留: run ${label} " "${vault}/Tickets/${id}.md"; }; then
     why+=("P2 silent stop: $(sed -n 's/^\(status\|assignee\): //p' "${vault}/Tickets/${id}.md" | tr '\n' ' ')card=[${card##*#ticket }]")
   fi
   if grep -q '^status: blocked$' "${vault}/Tickets/${id}.md" && ! grep -q '^assignee: boxp$' "${vault}/Tickets/${id}.md"; then
