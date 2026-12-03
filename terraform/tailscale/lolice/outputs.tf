@@ -32,3 +32,8 @@ output "subnet_router_auth_key_expires_at" {
   description = "Expiry metadata of the subnet router auth key (not the key itself)."
   value       = tailscale_tailnet_key.subnet_router.expires_at
 }
+
+output "arch_ci_plan_pr_wif_client_id" {
+  description = "Non-secret client ID for TAILSCALE_WIF_CI_PLAN_CLIENT_ID."
+  value       = tailscale_federated_identity.github_actions_arch_ci_plan_pr.id
+}

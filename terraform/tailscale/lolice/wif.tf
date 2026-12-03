@@ -106,3 +106,30 @@ resource "tailscale_federated_identity" "github_actions_arch_apply" {
 
   depends_on = [tailscale_acl.this]
 }
+
+# Production tfaction plan/tfmigrate plan on same-repo pull_request runs (BOXP-937).
+# Fork PRs get no OIDC token, so only same-repo PRs can use this read-only identity.
+resource "tailscale_federated_identity" "github_actions_arch_ci_plan_pr" {
+  description = "GitHub Actions arch PR plan read only"
+  issuer      = "https://token.actions.githubusercontent.com"
+  subject     = "repo:boxp/arch:pull_request"
+
+  scopes = [
+    "policy_file:read",
+    "devices:core:read",
+    "devices:posture_attributes:read",
+    "auth_keys:read",
+    "federated_keys:read",
+  ]
+  tags = ["tag:subnet-router"]
+
+  custom_claim_rules = {
+    repository       = "boxp/arch"
+    event_name       = "pull_request"
+    base_ref         = "main"
+    workflow_ref     = "boxp/arch/.github/workflows/test.yaml@refs/pull/*/merge"
+    job_workflow_ref = "boxp/arch/.github/workflows/wc-plan.yaml@refs/pull/*/merge"
+  }
+
+  depends_on = [tailscale_acl.this]
+}
