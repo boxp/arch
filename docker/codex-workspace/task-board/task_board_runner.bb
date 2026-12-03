@@ -4654,6 +4654,17 @@
          (sort-by #(str (fs/file-name %)))
          vec)))
 
+(defn review-history-gate-for-artifact
+  "The part of a run's gate record written for the URL spelling whose artifact name
+  is exactly `artifact-name` (thirteenth re-review); other spellings are dropped."
+  [gate artifact-name]
+  (when gate
+    (let [own? #(and % (= artifact-name (str (codex-review-artifact-base (str %)) ".md")))]
+      (cond-> (-> gate
+                  (update :checked-pr-urls #(vec (filter own? %)))
+                  (update :checked-pr-heads #(into {} (filter (fn [[u _]] (own? u)) %))))
+        (not (own? (:url gate))) (dissoc :url :head :review-judgment-failure)))))
+
 (defn review-history-noted-runs
   "Run IDs that the ticket Notes record as a review of `pr-url`, each with its head."
   [ticket-text pr-url]
@@ -4722,10 +4733,7 @@
                         :let [run-id (str (fs/file-name rp))
                               gate0 (review-history-summary-gate rp)
                               summary-unreadable (= ::unreadable gate0)
-                              gate (when-not summary-unreadable gate0)
-                              ;; Seventh re-review: the saved gate judgment wins over re-parsing.
-                              unjudged (when (and (= :codex-review (:gate gate)) (review-history-same-pr? pr-url (:url gate)))
-                                         (some-> (:review-judgment-failure gate) str not-empty))
+                              run-gate (when-not summary-unreadable gate0)
                               ;; Eighth re-review: an unlistable run directory is a gap, never nil.
                               arts (try (not-empty (review-history-artifacts rp artifact))
                                         (catch Exception e
@@ -4734,6 +4742,14 @@
                               ;; Twelfth re-review: every case variant is read, each as its own version.
                               art (or arts [nil])]
                         art art
+                        :let [;; Thirteenth re-review: with several case-variant artifacts, each one
+                              ;; takes head and gate state only from its own URL spelling.
+                              gate (if (and (> (count arts) 1) (instance? java.nio.file.Path art))
+                                     (review-history-gate-for-artifact run-gate (str (fs/file-name art)))
+                                     run-gate)
+                              ;; Seventh re-review: the saved gate judgment wins over re-parsing.
+                              unjudged (when (and (= :codex-review (:gate gate)) (review-history-same-pr? pr-url (:url gate)))
+                                         (some-> (:review-judgment-failure gate) str not-empty))]
                         :when (or art summary-unreadable (review-history-reviewed-pr? gate pr-url))]
                     ;; One unreadable run is a gap of its own; it never empties the rest.
                     (merge {:run-id run-id :head (review-history-head gate pr-url) :unjudged unjudged
@@ -4818,13 +4834,29 @@
       (log! (str "review history build failed: " (.getMessage e)))
       {:runs [] :gaps [{:run-id "(全体)" :head nil :reason "履歴の収集に失敗"}] :error true})))
 
+(def review-history-url-kept-hosts #{"github.com" "www.github.com"})
+
+(defn review-history-url-host-only
+  "Every scheme:// URL keeps only its host (and port) unless the host is GitHub:
+  path, query and fragment become /[REDACTED] (thirteenth re-review: a secret in a
+  URL path, as in Slack incoming webhooks, is closed as a class, not per service).
+  A closing ) ] > or quote of Markdown is not part of the URL."
+  [text]
+  (str/replace (str text)
+               #"(?i)\b([a-z][a-z0-9+.-]*://)((?:\[REDACTED\]@)?)([^\s/?#)\]>\"'<]+)([/?#](?:\[REDACTED\]|[^\s\[\])>\"'<])*)?"
+               (fn [[whole scheme userinfo host more]]
+                 (if (or (empty? more)
+                         (review-history-url-kept-hosts (str/lower-case (str/replace host #":\d+$" ""))))
+                   whole
+                   (str scheme userinfo host "/[REDACTED]")))))
+
 (defn review-history-field
   "One field of the history as one redacted line (BOXP-935): redacted before it is
   bounded, so a cut never leaves part of a secret, and per field, so a PEM start
   quoted by one finding only removes the rest of that finding."
   ([value] (review-history-field value nil))
   ([value limit]
-   (let [v (redact-secret-lines (str/replace (str value) #"\s+" " "))]
+   (let [v (review-history-url-host-only (redact-secret-lines (str/replace (str value) #"\s+" " ")))]
      (if limit (review-context-bounded v limit) v))))
 
 (defn review-history-md

@@ -849,7 +849,9 @@
                                        :items [{:id "H1" :severity "P1" :location "a.bb:1" :description (str "漏れる " url)}]}]
                                :gaps []}
                               {:head head-now})]
-    (is (str/includes? md "?sv=2024-01-01&sp=r&sig=[REDACTED]"))
+    (is (str/includes? (redact-secret-text url) "?sv=2024-01-01&sp=r&sig=[REDACTED]"))
+    ;; thirteenth re-review: in the history a non-GitHub URL keeps only its host
+    (is (str/includes? md "漏れる https://a.blob.core.windows.net/[REDACTED]\n"))
     (is (not (str/includes? md "SYNTH%2Fabc")))
     (is (not (re-find #"AKSYNTH|deadbeef01" (redact-secret-text aws))))))
 
@@ -880,6 +882,41 @@
         ;; one gap per run: the gate-unknown reason wins for r2
         (is (= "summary にこの PR のゲート記録が無い（ゲート判定不明）" (gaps r2)))
         (is (= 2 (:gaps (review-history-breakdown h {:prior {} :findings []}))))))))
+
+(deftest history-urls-keep-only-the-host
+  ;; spec rule 8 (thirteenth re-review): a URL in a history field keeps only its host,
+  ;; except github.com, so a secret in the path (Slack webhook) never reaches the reviewer.
+  (let [;; built by concatenation so the push protection does not see a literal webhook
+        hook (str "https://hooks." "slack.com/services/" "T00000000/B00000000/" (apply str (repeat 24 "X")))
+        md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
+                                       :items [{:id "H1" :severity "P0" :location "a.bb:1"
+                                                :description (str "漏れる " hook " [仕様](https://api.slack.com/messaging/webhooks) "
+                                                                  "https://github.com/boxp/arch/pull/100")}]}]
+                               :gaps [{:run-id r2 :head nil :reason (str "x " hook)}]}
+                              {:head head-now})]
+    (is (not (str/includes? md "XXXXXXXXXXXXXXXXXXXXXXXX")))
+    (is (not (str/includes? md "T00000000")))
+    (is (str/includes? md "https://hooks.slack.com/[REDACTED]"))
+    (is (str/includes? md "[仕様](https://api.slack.com/[REDACTED])"))
+    (is (str/includes? md "https://github.com/boxp/arch/pull/100"))))
+
+(deftest case-variant-artifacts-use-their-own-gate-record
+  ;; spec rule 8 (thirteenth re-review): each case-variant artifact takes head and gate
+  ;; state only from the gate record of its own URL spelling.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (let [pr-b "https://github.com/Boxp/arch/pull/100"
+            d (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: clean\n"
+                                   :summary {:review-gate {:ok? false :gate :codex-review :url pr-b :head nil
+                                                           :checked-pr-urls [pr] :checked-pr-heads {pr head-a}}}})]
+        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: clean\n")
+        (let [h (review-history (str run) pr "BOXP-1")
+              by (mapv (juxt :head :verdict) (:runs h))
+              gaps (into {} (map (juxt :run-id :reason) (:gaps h)))]
+          ;; name order: "codex-review-Boxp…" < "codex-review-boxp…"
+          (is (= [[nil "ゲート不通過"] [head-a "clean"]] by))
+          (is (= "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）" (gaps r1)))
+          (is (= 1 (:gaps (review-history-breakdown h {:prior {} :findings []})))))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
