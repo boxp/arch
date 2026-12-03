@@ -1797,3 +1797,64 @@ it('BOXP-982: 盤は本人に実際の盤、検証用に合成の盤。眼鏡・
     off.close()
   }
 })
+it('段 2a: board/apply は本人だけで、開いている時だけ runner へ渡す。GET board の writable も本人で開いている時だけ', async () => {
+  const seen: unknown[] = []
+  const kanban = {
+    board: async () => ({
+      state: 'ok' as const,
+      fetchedAt: 'f',
+      board: { schema: 'kohako-kanban/v1', version: 'v', blocked: 0, columns: [] },
+    }),
+    ticket: async () => ({ state: 'not_found' as const }),
+  }
+  const kanbanApply = {
+    apply: async (b: unknown) => {
+      seen.push(b)
+      return { status: 200, body: { op_id: 'op-0000001', result: 'applied', replayed: false } }
+    },
+  }
+  const mk = (a?: unknown) =>
+    createServer(
+      createApp({
+        authenticate: async (h) => (h.authorization as 'owner' | 'verifier' | 'g2' | 'notifier' | 'telop') ?? null,
+        g2Mode: 'write',
+        kanban: kanban as never,
+        kanbanApply: a as never,
+      }),
+    )
+  const server = mk(kanbanApply),
+    off = mk()
+  for (const s of [server, off]) await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve))
+  const at = (s: typeof server) => (s.address() as { port: number }).port
+  const body = { op: 'reorder', op_id: 'op-0000001', lane: 'Ready', line: '- [ ] A', before: null }
+  const post = (s: typeof server, who: string, b: unknown = body, type = 'application/json') =>
+    fetch(`http://127.0.0.1:${at(s)}/kohako/api/v1/board/apply`, {
+      method: 'POST',
+      headers: { authorization: who, 'content-type': type, 'x-kohako-request': '1' },
+      body: typeof b === 'string' ? b : JSON.stringify(b),
+    })
+  const get = (s: typeof server, who: string, path: string) =>
+    fetch(`http://127.0.0.1:${at(s)}/kohako/api/v1/${path}`, { headers: { authorization: who } })
+  try {
+    const r = await post(server, 'owner')
+    expect(r.status).toBe(200)
+    expect(r.headers.get('cache-control')).toBe('no-store')
+    expect(await r.json()).toEqual({ op_id: 'op-0000001', result: 'applied', replayed: false })
+    expect(seen).toEqual([body])
+    expect(await (await get(server, 'owner', 'board')).json()).toMatchObject({ writable: true })
+    expect(await (await get(server, 'verifier', 'board')).json()).toMatchObject({ writable: false })
+    expect(await (await get(off, 'owner', 'board')).json()).toMatchObject({ writable: false })
+    for (const who of ['verifier', 'g2', 'notifier', 'telop']) expect((await post(server, who)).status).toBe(403)
+    expect((await post(server, 'owner', '{', 'application/json')).status).toBe(400)
+    expect((await post(server, 'owner', body, 'text/plain')).status).toBe(415)
+    expect((await post(server, 'owner', { ...body, line: 'x'.repeat(70000) })).status).toBe(413)
+    expect((await get(server, 'owner', 'board/apply')).status).toBe(405)
+    const closed = await post(off, 'owner')
+    expect(closed.status).toBe(503)
+    expect(await closed.json()).toEqual({ error: 'board_read_only' })
+    expect(seen).toHaveLength(1)
+  } finally {
+    server.close()
+    off.close()
+  }
+})

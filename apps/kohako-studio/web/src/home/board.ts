@@ -130,7 +130,82 @@ const DOT: Record<string, string> = {
 }
 const columnLabel = (c: Pick<BoardColumn, 'name' | 'kind'>) => (c.kind === 'rules' ? 'Task Board（決まり）' : c.name)
 
-type Call = (path: string) => Promise<{ status: number; data: Record<string, unknown> | null }>
+/** 段 2a: 並べ替えられる列（作業中と Done は並べ替えない）。 */
+export const reorderableLane = (name: string) => ['Draft', 'Backlog', 'Ready', 'Waiting', 'Blocked'].includes(name)
+export type ReorderWhere = 'top' | 'up' | 'down'
+const isCard = (x: BoardItem) => x.type !== 'unreadable'
+/** 列のカード（票と文。読めない行は数えない）の並びから、runner へ送る before を決める。動かせなければ null。 */
+export function reorderBefore(
+  col: Pick<BoardColumn, 'items'>,
+  line: string,
+  where: ReorderWhere,
+): { before: string | null } | null {
+  const cards = col.items.filter(isCard)
+  const i = cards.findIndex((x) => x.line === line)
+  if (i < 0) return null
+  if (where === 'top' || where === 'up') {
+    if (i === 0) return null
+    return { before: cards[where === 'top' ? 0 : i - 1].line }
+  }
+  if (i === cards.length - 1) return null
+  return { before: i + 2 < cards.length ? cards[i + 2].line : null }
+}
+/** 画面の上で先に動かす（runner と同じ置き方。before=null なら最後のカードの後ろ）。元の列は変えない。 */
+export function applyLocalReorder<C extends Pick<BoardColumn, 'items'>>(
+  col: C,
+  line: string,
+  to: { before: string | null },
+): C {
+  const item = col.items.find((x) => isCard(x) && x.line === line)
+  if (!item) return col
+  const rest = col.items.filter((x) => x !== item)
+  let at: number
+  if (to.before === null) {
+    const last = rest.map(isCard).lastIndexOf(true)
+    at = last + 1
+  } else {
+    at = rest.findIndex((x) => isCard(x) && x.line === to.before)
+    if (at < 0) return col
+  }
+  return { ...col, items: [...rest.slice(0, at), item, ...rest.slice(at)] }
+}
+/** 並べ替えの結果の帯（974 の W-70・W-74・W-75・W-82・W-89）。 */
+export function reorderMessage(
+  id: string,
+  r: { status: number; result?: string },
+): { text: string; alert: boolean; tag?: string } {
+  if (r.status === 200 && r.result === 'applied') return { text: `${id} の並び順を変えました`, alert: false }
+  if (r.status === 200 && r.result === 'conflict')
+    return {
+      text: `${id} は先に更新されていました。最新の盤を表示しています`,
+      alert: true,
+      tag: '先に更新されていました。動かしていません',
+    }
+  if (r.status === 200 && r.result === 'held') return { text: `${id} は保留中のため動かしていません`, alert: true }
+  if (r.status === 400 && r.result === 'rejected') return { text: 'この場所へは動かせません', alert: true }
+  return { text: '通信が切れているため、今は動かせません', alert: true }
+}
+/** メモを送った後の入力欄の文。成功で送った文のままなら空、送信後に書き足されていれば残す、失敗はそのまま。 */
+export function noteFieldAfter(sent: string, current: string, applied: boolean): string {
+  return applied && current === sent ? '' : current
+}
+type NoteOp = { ticket: string; text: string; opId: string }
+/** メモの欄を作る時の文と読み取り専用か。送信中の票の欄は送った文で読み取り専用、そうでなければ下書き→失敗した文の順。 */
+export function noteFieldInit(
+  id: string,
+  draft: { ticket: string; text: string } | null,
+  op: NoteOp | null,
+  sending: boolean,
+): { text: string; locked: boolean } {
+  if (sending && op?.ticket === id) return { text: op.text, locked: true }
+  if (draft?.ticket === id) return { text: draft.text, locked: false }
+  if (op?.ticket === id) return { text: op.text, locked: false }
+  return { text: '', locked: false }
+}
+/** 操作ID（runner の形 [A-Za-z0-9_-]{8,64}）。 */
+export const newOpId = () => `home-${crypto.randomUUID()}`
+
+type Call = (path: string, init?: RequestInit) => Promise<{ status: number; data: Record<string, unknown> | null }>
 
 export function initBoard(opts: { call: Call; openInbox: () => void; now?: () => number }) {
   const now = opts.now ?? Date.now
@@ -144,7 +219,9 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     live = el('board-live'),
     search = el('board-search') as HTMLInputElement,
     pane = el('board-ticket'),
-    paneBody = el('board-ticket-body')
+    paneBody = el('board-ticket-body'),
+    readonlyTag = el('board-readonly'),
+    band = el('board-band')
   let board: Board | null = null,
     lastOk: number | null = null,
     failed = false,
@@ -154,10 +231,59 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     poll = 0,
     tick = 0,
     ticketSeq = 0,
-    scrolled = false
+    scrolled = false,
+    // 段 2a: 書けるか（本人で適用口が開いている）、保存中の行、メモの操作ID（同じ文のやり直しは同じ ID）。
+    writable = false,
+    saving: string | null = null,
+    bandTimer = 0,
+    noteOp: NoteOp | null = null,
+    noteDraft: { ticket: string; text: string } | null = null,
+    // 送信中か（noteOp の票）と、いま画面にあるメモの欄（開き直すと作り直される）。
+    noteSending = false,
+    noteField: { ticket: string; area: HTMLTextAreaElement; send: HTMLButtonElement } | null = null
+  const cardTags = new Map<string, { text: string; until: number }>()
   const expanded = new Map<string, boolean>(),
     shown = new Map<string, number>()
   const colKey = (c: BoardColumn, i: number) => `${i}:${c.name}`
+
+  function showBand(text: string, alert: boolean) {
+    window.clearTimeout(bandTimer)
+    band.textContent = text
+    band.setAttribute('role', alert ? 'alert' : 'status')
+    band.classList.toggle('alert', alert)
+    band.hidden = false
+    bandTimer = window.setTimeout(() => (band.hidden = true), 4000)
+  }
+  const isStale = () => lastOk === null || freshness(now() - lastOk).stale
+  async function apply(body: Record<string, unknown>) {
+    const r = await opts
+      .call('board/apply', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      .catch(() => ({ status: 0, data: null }))
+    return { status: r.status, result: typeof r.data?.result === 'string' ? r.data.result : undefined }
+  }
+  async function reorder(colIndex: number, item: BoardTicket, where: ReorderWhere) {
+    const col = board?.columns[colIndex]
+    if (!board || !col || saving || isStale()) return
+    const to = reorderBefore(col, item.line, where)
+    if (!to) return
+    cardTags.delete(item.line)
+    board = {
+      ...board,
+      columns: board.columns.map((c, i) => (i === colIndex ? applyLocalReorder(c, item.line, to) : c)),
+    }
+    saving = item.line
+    render()
+    const r = await apply({ op: 'reorder', op_id: newOpId(), lane: col.name, line: item.line, ...to })
+    const m = reorderMessage(item.id, r)
+    if (m.tag) cardTags.set(item.line, { text: m.tag, until: now() + 30000 })
+    saving = null
+    showBand(m.text, m.alert)
+    await load()
+  }
 
   function badgeUpdate() {
     const n = board?.blocked ?? null
@@ -240,8 +366,94 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     const spoken = [item.id, pb ? `優先度 ${pb}` : '', item.title, `担当 ${a.textContent}`, st?.text ?? '']
     btn.setAttribute('aria-label', spoken.filter(Boolean).join('、'))
     btn.addEventListener('click', () => openTicket(item.id))
+    if (saving === item.line) {
+      btn.classList.add('saving')
+      const sv = document.createElement('span')
+      sv.className = 'btag saving'
+      sv.textContent = '保存中…'
+      head.append(sv)
+    }
+    const tag = cardTags.get(item.line)
+    if (tag && tag.until > now()) {
+      const c = document.createElement('span')
+      c.className = 'bstatus conflict'
+      c.textContent = tag.text
+      btn.append(c)
+    }
     li.append(btn)
+    if (writable && col.kind === 'lane') li.append(menuEl(col, item))
     return li
+  }
+
+  function menuEl(col: BoardColumn, item: BoardTicket): HTMLElement {
+    const wrap = document.createElement('div')
+    wrap.className = 'bmenu-wrap'
+    const more = document.createElement('button')
+    more.type = 'button'
+    more.className = 'ghost bmenu-open'
+    more.textContent = '⋯'
+    more.setAttribute('aria-label', `${item.id} のメニュー`)
+    more.setAttribute('aria-expanded', 'false')
+    const menu = document.createElement('div')
+    menu.className = 'bmenu'
+    menu.setAttribute('role', 'menu')
+    menu.hidden = true
+    const colIndex = board?.columns.indexOf(col) ?? -1
+    const filtering = filter !== 'all' || !!query.trim()
+    const stale = isStale()
+    const item_ = (label: string, onClick: () => void, disabled: string | false) => {
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.setAttribute('role', 'menuitem')
+      b.textContent = label
+      if (disabled !== false) {
+        b.disabled = true
+        if (disabled) b.title = disabled
+      }
+      b.addEventListener('click', () => {
+        menu.hidden = true
+        more.setAttribute('aria-expanded', 'false')
+        onClick()
+      })
+      menu.append(b)
+    }
+    if (reorderableLane(col.name) && !item.duplicate) {
+      const why = (where: ReorderWhere): string | false =>
+        filtering
+          ? '絞り込み中は並べ替えできません'
+          : stale
+            ? '盤を取得できていません。古い情報のあいだは動かせません。'
+            : saving
+              ? '保存中…'
+              : reorderBefore(col, item.line, where)
+                ? false
+                : ''
+      item_('いちばん上へ', () => void reorder(colIndex, item, 'top'), why('top'))
+      item_('上へ', () => void reorder(colIndex, item, 'up'), why('up'))
+      item_('下へ', () => void reorder(colIndex, item, 'down'), why('down'))
+    }
+    item_(
+      'メモを追加',
+      () =>
+        void openTicket(item.id).then(() => paneBody.querySelector<HTMLTextAreaElement>('.bt-note textarea')?.focus()),
+      false,
+    )
+    more.addEventListener('click', (e) => {
+      e.stopPropagation()
+      menu.hidden = !menu.hidden
+      more.setAttribute('aria-expanded', String(!menu.hidden))
+      if (!menu.hidden) menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
+    })
+    menu.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        menu.hidden = true
+        more.setAttribute('aria-expanded', 'false')
+        more.focus()
+      }
+    })
+    wrap.append(more, menu)
+    return wrap
   }
 
   function render() {
@@ -347,14 +559,18 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   }
 
   async function load() {
+    // 保存中は読み直しを待たせる（画面で先に動かした位置を、結果の前に上書きしない）。結果の後に必ず読み直す。
+    if (saving) return
     try {
       const r = await opts.call('board')
-      const data = r.data as { state?: string; board?: Board; error?: string } | null
+      const data = r.data as { state?: string; board?: Board; error?: string; writable?: boolean } | null
       // 読み取り口が未設定（段 1 の配備前）なら入口を出さない。
       entry.hidden = r.status === 503 && data?.error === 'board_disabled'
       if (r.status === 200 && data?.state === 'ok' && data.board) {
         const changed = !!board && board.version !== data.board.version
         board = data.board
+        writable = data.writable === true
+        readonlyTag.hidden = writable
         lastOk = now()
         failed = false
         if (changed) live.textContent = '盤が更新されました'
@@ -463,6 +679,57 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     const link = noteLinkElement(document, `Tickets/${t.id}`, `Tickets/${t.id}`)
     if (link) paneBody.append(link)
     for (const s of t.sections) paneBody.append(section(s.name, s.body, s.locked))
+    if (writable) paneBody.append(noteForm(t.id))
+  }
+
+  function noteForm(id: string): HTMLElement {
+    const form = document.createElement('form')
+    form.className = 'bt-note'
+    const area = document.createElement('textarea')
+    area.placeholder = 'メモを入力…'
+    area.setAttribute('aria-label', 'メモを入力')
+    area.maxLength = 4000
+    area.rows = 3
+    const init = noteFieldInit(id, noteDraft, noteOp, noteSending)
+    area.value = init.text
+    noteDraft = null
+    const send = document.createElement('button')
+    send.type = 'submit'
+    send.textContent = 'メモを追加'
+    area.readOnly = init.locked
+    send.disabled = init.locked
+    noteField = { ticket: id, area, send }
+    form.append(area, send)
+    form.addEventListener('submit', (e) => {
+      e.preventDefault()
+      const text = area.value
+      if (!text.trim() || send.disabled || noteSending) return
+      // 同じ票・同じ文のやり直しは同じ操作ID（runner が 2 回目を書かない）。文を変えたら新しい ID。
+      if (!(noteOp && noteOp.ticket === id && noteOp.text === text)) noteOp = { ticket: id, text, opId: newOpId() }
+      const op = noteOp
+      send.disabled = true
+      // 応答待ちの間は書けないようにする（成功時に欄を作り直しても、後から書いた文が消えない）。
+      area.readOnly = true
+      noteSending = true
+      void apply({ op: 'note', op_id: op.opId, ticket: id, text }).then((r) => {
+        noteSending = false
+        // 結果は、その時に画面にある同じ票の欄に当てる（送信中に開き直していれば新しい欄）。
+        const cur = noteField?.ticket === id && noteField.area.isConnected ? noteField : { area, send }
+        for (const f of [{ area, send }, cur]) {
+          f.send.disabled = false
+          f.area.readOnly = false
+        }
+        const applied = r.status === 200 && r.result === 'applied'
+        cur.area.value = noteFieldAfter(text, cur.area.value, applied)
+        if (applied) {
+          noteOp = null
+          noteDraft = cur.area.value ? { ticket: id, text: cur.area.value } : null
+          showBand('メモを追加しました', false)
+          if (openId === id) void openTicket(id)
+        } else showBand('メモを追加できませんでした', true)
+      })
+    })
+    return form
   }
   function closeTicket() {
     openId = undefined

@@ -87,3 +87,22 @@
 }
 @media (prefers-reduced-motion:reduce){.board{animation:none}}
 body.reduce-motion .board{animation:none}
+/* 段 2a: 並べ替え・メモ */
+.bcol-list>li{position:relative}
+.bmenu-wrap{position:absolute;top:4px;right:4px}
+.bmenu-open{padding:0 8px;min-height:28px;font-size:1rem;line-height:1}
+.bmenu{position:absolute;right:0;top:30px;z-index:5;display:flex;flex-direction:column;min-width:148px;padding:4px;border-radius:12px;background:#fff;box-shadow:0 0 0 1px var(--hair,rgba(107,79,160,.16)),0 8px 24px -12px rgba(52,30,96,.35)}
+.bmenu[hidden]{display:none}
+.bmenu button{text-align:left;background:none;border:0;padding:8px 10px;border-radius:8px;color:inherit;font:inherit}
+.bmenu button:hover:not(:disabled),.bmenu button:focus-visible{background:#f1ecf7}
+.bmenu button:disabled{opacity:.45}
+.bcard.saving{opacity:.6}
+.btag.saving{background:#e3f3fb;color:#1f6f94}
+.bstatus.conflict{color:#c2364a;font-weight:600}
+.board-band{margin:0 12px 6px;padding:8px 14px;border-radius:12px;background:#3b2a5c;color:#fff;font-size:.86rem}
+.board-band.alert{background:#c2364a}
+.board-band[hidden]{display:none}
+.bt-note{display:flex;flex-direction:column;gap:6px;margin-top:16px}
+.bt-note textarea{width:100%;box-sizing:border-box;font:inherit;font-size:.86rem;padding:8px 10px;border-radius:12px;border:1px solid #e3d8ef;resize:vertical}
+.bt-note button{align-self:flex-end}
+.bcol-list>li:has(.bmenu-wrap) .bcard.ticket{padding-right:36px}

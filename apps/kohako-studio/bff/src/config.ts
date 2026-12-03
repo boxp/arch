@@ -103,6 +103,9 @@ export function readConfig(env: NodeJS.ProcessEnv) {
       'http://codex-task-board-kohako.codex-workspace.svc.cluster.local:8090/api/kohako/board',
     // BOXP-982: 盤・票の Markdown の読み取り口（{base}/board・{base}/tickets/BOXP-N）。未設定なら盤は 503。
     kanbanBase: env.KOHAKO_KANBAN_BASE_URL ?? '',
+    // 段 2a: runner の適用口（POST /apply）と Bearer token。両方ある時だけ並べ替え・メモを開く。
+    kanbanApplyUrl: env.KOHAKO_KANBAN_APPLY_URL ?? '',
+    kanbanApplyToken: env.KOHAKO_KANBAN_APPLY_TOKEN ?? '',
     team,
     audience,
     ownerEmails,

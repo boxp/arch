@@ -10,6 +10,12 @@ import {
   priorityBadge,
   statusLine,
   type BoardTicket,
+  applyLocalReorder,
+  reorderBefore,
+  reorderMessage,
+  reorderableLane,
+  noteFieldAfter,
+  noteFieldInit,
 } from './board'
 
 // 期待値は vault Projects/kohako-home/kanban-board-spec.md と 974 の文言（W 番号）から作る。
@@ -125,5 +131,97 @@ describe('絞り込み（W-07・W-08）', () => {
     expect(matchesFilter(t(), 'all', 'lolice')).toBe(false)
     expect(matchesFilter({ type: 'text', text: 'メモ', done: false, line: '', lineNo: 1 }, 'all', 'メモ')).toBe(true)
     expect(matchesFilter({ type: 'text', text: 'メモ', done: false, line: '', lineNo: 1 }, 'mine', '')).toBe(false)
+  })
+})
+
+describe('段 2a: 並べ替えの before（仕様の「家の before」の例）', () => {
+  const col = (lines: string[]) => ({
+    name: 'Ready',
+    kind: 'lane' as const,
+    count: lines.length,
+    items: lines.map((l, i) =>
+      l.startsWith('?')
+        ? { type: 'unreadable' as const, line: l, lineNo: i }
+        : t({ id: `BOXP-${7001 + i}`, line: l, lineNo: i }),
+    ),
+  })
+  const c = col(['- [ ] A', '- [ ] B', '- [ ] C', '- [ ] D'])
+  it('いちばん上へ・上へ・下へ', () => {
+    expect(reorderBefore(c, '- [ ] C', 'top')).toEqual({ before: '- [ ] A' })
+    expect(reorderBefore(c, '- [ ] C', 'up')).toEqual({ before: '- [ ] B' })
+    expect(reorderBefore(c, '- [ ] B', 'down')).toEqual({ before: '- [ ] D' })
+    expect(reorderBefore(c, '- [ ] C', 'down')).toEqual({ before: null })
+  })
+  it('先頭は上へ動かせず、末尾は下へ動かせない', () => {
+    expect(reorderBefore(c, '- [ ] A', 'up')).toBeNull()
+    expect(reorderBefore(c, '- [ ] A', 'top')).toBeNull()
+    expect(reorderBefore(c, '- [ ] D', 'down')).toBeNull()
+    expect(reorderBefore(c, '- [ ] Z', 'up')).toBeNull()
+  })
+  it('読めない行は数えない', () => {
+    const u = col(['?? A', '- [ ] B', '?? C', '- [ ] D'])
+    expect(reorderBefore(u, '- [ ] D', 'up')).toEqual({ before: '- [ ] B' })
+    expect(reorderBefore(u, '- [ ] B', 'top')).toBeNull()
+    expect(reorderBefore(u, '- [ ] B', 'down')).toEqual({ before: null })
+  })
+  it('並べ替えられる列は Draft・Backlog・Ready・Waiting・Blocked だけ', () => {
+    for (const n of ['Draft', 'Backlog', 'Ready', 'Waiting', 'Blocked']) expect(reorderableLane(n)).toBe(true)
+    for (const n of ['In Progress', 'Done', 'Archive', 'Task Board']) expect(reorderableLane(n)).toBe(false)
+  })
+  it('画面の上で動かす（applyLocalReorder）', () => {
+    const moved = applyLocalReorder(c, '- [ ] C', { before: '- [ ] A' })
+    expect(moved.items.map((x) => x.line)).toEqual(['- [ ] C', '- [ ] A', '- [ ] B', '- [ ] D'])
+    const last = applyLocalReorder(c, '- [ ] B', { before: null })
+    expect(last.items.map((x) => x.line)).toEqual(['- [ ] A', '- [ ] C', '- [ ] D', '- [ ] B'])
+    expect(c.items.map((x) => x.line)).toEqual(['- [ ] A', '- [ ] B', '- [ ] C', '- [ ] D'])
+  })
+})
+
+describe('段 2a: 結果の帯（974 の W 番号）', () => {
+  it('並べ替え', () => {
+    expect(reorderMessage('BOXP-7001', { status: 200, result: 'applied' })).toEqual({
+      text: 'BOXP-7001 の並び順を変えました',
+      alert: false,
+    })
+    expect(reorderMessage('BOXP-7001', { status: 200, result: 'conflict' })).toEqual({
+      text: 'BOXP-7001 は先に更新されていました。最新の盤を表示しています',
+      alert: true,
+      tag: '先に更新されていました。動かしていません',
+    })
+    expect(reorderMessage('BOXP-7001', { status: 200, result: 'held' })).toEqual({
+      text: 'BOXP-7001 は保留中のため動かしていません',
+      alert: true,
+    })
+    expect(reorderMessage('BOXP-7001', { status: 400, result: 'rejected' })).toEqual({
+      text: 'この場所へは動かせません',
+      alert: true,
+    })
+    for (const r of [{ status: 503 }, { status: 0 }, { status: 403 }])
+      expect(reorderMessage('BOXP-7001', r)).toEqual({ text: '通信が切れているため、今は動かせません', alert: true })
+  })
+})
+
+describe('段 2a: メモの欄（送信後に残す文）', () => {
+  it('成功で欄が送った文のままなら空、書き足されていれば残す、失敗はそのまま', () => {
+    expect(noteFieldAfter('見たよ', '見たよ', true)).toBe('')
+    expect(noteFieldAfter('見たよ', '見たよ 次も', true)).toBe('見たよ 次も')
+    expect(noteFieldAfter('見たよ', '見たよ', false)).toBe('見たよ')
+  })
+})
+
+describe('段 2a: メモの欄を作る時（送信中に開き直す）', () => {
+  it('送信中の票を開き直した欄は送った文で読み取り専用、別の票の欄は空で書ける', () => {
+    const sending = { ticket: 'BOXP-7001', text: '見たよ', opId: 'home-aaaaaaaa' }
+    expect(noteFieldInit('BOXP-7001', null, sending, true)).toEqual({ text: '見たよ', locked: true })
+    expect(noteFieldInit('BOXP-7002', null, sending, true)).toEqual({ text: '', locked: false })
+  })
+  it('送信中でなければ、下書き→失敗した文の順で残し、書ける', () => {
+    const failed = { ticket: 'BOXP-7001', text: '見たよ', opId: 'home-aaaaaaaa' }
+    expect(noteFieldInit('BOXP-7001', { ticket: 'BOXP-7001', text: '次も' }, failed, false)).toEqual({
+      text: '次も',
+      locked: false,
+    })
+    expect(noteFieldInit('BOXP-7001', null, failed, false)).toEqual({ text: '見たよ', locked: false })
+    expect(noteFieldInit('BOXP-7001', null, null, false)).toEqual({ text: '', locked: false })
   })
 })

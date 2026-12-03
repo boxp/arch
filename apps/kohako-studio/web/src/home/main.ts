@@ -4427,7 +4427,7 @@ function pruneHistory(gone: string[]) {
     setBubble('（前の返答は保存期間を過ぎたため、表示を終了しました）')
   } else renderChat()
 }
-// BOXP-982 段 1: 家の盤（閲覧のみ）。書き込みの入口は段 2 で足す。
+// 家の盤。段 1 は閲覧、段 2a で並べ替え・メモ（本人で適用口が開いている時だけ）。
 initBoard({
   call,
   openInbox: () => el('inbox-open').click(),
