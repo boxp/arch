@@ -281,19 +281,19 @@
   "codex-workspace の中継から毎時 50 分に呼ばれる。標準出力は EDN 1 つだけ（{:action :prompt?}）。"
   []
   (let [c (cfg) t (long (now))
-        {:keys [quota board]} (binding [*out* *err*] (sources c t))
-        f (tl/facts {:quota quota :board board :slot (tl/slot-of t)})
-        p (tl/plan {:now t :facts f :gemini (tl/gemini-state quota) :current (read-edn* (telop-file "current.edn"))})]
+        {:keys [quota board-raw]} (binding [*out* *err*] (sources c t))
+        p (tl/plan {:now t :board-raw board-raw :gemini (tl/gemini-state quota) :current (read-edn* (telop-file "current.edn"))})]
     (when (:store p) (write-atomic! (telop-file "current.edn") (:store p)))
     (when (:pending p) (write-atomic! (telop-file "pending.edn") (:pending p)))
-    (telop-log! {:at t :cmd :plan :action (:action p) :slot (tl/slot-of t) :facts f :gemini-used (gemini-used quota)})
+    (telop-log! {:at t :cmd :plan :action (:action p) :slot (tl/slot-of t) :topics (get-in p [:pending :topics]) :gemini-used (gemini-used quota)})
     (println (pr-str (select-keys p [:action :prompt])))))
 
 (defn telop-accept!
   "標準入力 = Hydrogen の出力。検査して current を差し替える。"
   []
   (let [c (cfg) t (long (now)) text (slurp *in*)
-        store (tl/accept {:pending (read-edn* (telop-file "pending.edn")) :text text :now t})
+        store (tl/accept {:pending (read-edn* (telop-file "pending.edn")) :text text :now t
+                           :current (read-edn* (telop-file "current.edn"))})
         {:keys [quota]} (binding [*out* *err*] (sources c t))]
     (write-atomic! (telop-file "current.edn") store)
     (fs/delete-if-exists (telop-file "pending.edn"))
@@ -302,7 +302,11 @@
     (println (pr-str (select-keys store [:status :reason :head :items])))))
 
 (defn telop-fail! [reason]
-  (let [t (long (now)) store {:status :failed :reason (keyword (or reason "unknown")) :at t}]
+  (let [t (long (now))
+        store {:status :failed :reason (keyword (or reason "unknown")) :at t
+               ;; 書かせられなかった話題は覚えない（次の回で残っていれば書き直せる）。前の組は引き継ぐ。
+               :seen (or (:seen-before (read-edn* (telop-file "pending.edn")))
+                         (:seen (read-edn* (telop-file "current.edn"))) #{})}]
     (write-atomic! (telop-file "current.edn") store)
     (fs/delete-if-exists (telop-file "pending.edn"))
     (telop-log! {:at t :cmd :fail :reason (:reason store)})
@@ -313,7 +317,7 @@
   [t0 {:keys [quota board board-raw]}]
   (try
     (when-let [m (tl/mode {:current (read-edn* (telop-file "current.edn"))
-                           :sig (:sig (tl/facts {:quota quota :board board :slot t0}))
+                           :blind (and (nil? quota) (nil? board))
                            :t0 t0})]
       (update m :items #(vec (concat % (keep identity [(tl/pending-sentence board-raw)])))))
     (catch Exception e (log "telop skipped:" (or (ex-message e) (str e))) nil)))

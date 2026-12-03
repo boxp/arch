@@ -12,7 +12,7 @@ Crystal701（480×480 の丸い動画再生機、golyat-4 の `usb3-port5`）に
 | ファイル | 役割 |
 |---|---|
 | `src/crystal701/view.clj` | 値 → 表示（家の BFF `status.ts` と同じ判定）と重ね絵の SVG。副作用なし |
-| `src/crystal701/telop.clj` | コハコの便り（BOXP-944、spec §7）: 事実の紙・Hydrogen 出力の検査・書くか／交互するかの判断・面の時刻表・便りの面の重ね絵。副作用なし |
+| `src/crystal701/telop.clj` | コハコの便り（BOXP-944、spec §7）: 話題の紙（最近の確認済みの進展）・Hydrogen 出力の検査・書くか／交互するかの判断・面の時刻表・便りの面の重ね絵。副作用なし |
 | `src/crystal701/update.clj` | 1 回の差し替え手順。端末の操作は渡された関数だけで行う |
 | `src/crystal701/main.clj` | golyat-4 での入口（取得・resvg・ffmpeg・sysfs/sudo の本物の端末操作） |
 | `test/` | 仕様の例の表から取った期待値のテストと、偽の端末で各段の失敗を列挙するテスト |
