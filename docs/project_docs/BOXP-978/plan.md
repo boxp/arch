@@ -80,3 +80,13 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
 - `terraform fmt -check` / `terraform validate` 成功。
 - Lean/TLA+: 不要（固定のポリシー文書と設定値の評価で、状態機械・並行の規則ではない。受け渡しの順序は tfaction 既存の head SHA 照合と hash 照合に依存し、本変更はそこを変えない）。
 - 切替手順（R24）は run と merge の並行を扱うが、無効化＋cancel で 0 件を確認してからマージする順序で並行自体をなくす一回限りの手作業なので TLA+ は使わず、各段で `gh run list` の結果を記録して確認する。
+
+## 反映後の確認（2026-12-03）
+
+- #16069（bf6655d）→ #16068（8381dce）の順にマージ済み（本人）。`apply` run 47188827914 の `apply (terraform/aws/tfaction)` が成功（8 added, 0 changed, 0 destroyed）。
+- 実 PR の plan（run 47189138929、`terraform/cloudflare/b0xp.io/video-rotator`）: 公開 Artifacts は `terraform_plan_meta_*` と `tfaction-plan-result-*` のみ。meta は `storage: s3`・key `tfaction_plan/<run>/<attempt>/<target>/plan.out`・SHA-256 を持つ。匿名の GET と一覧は 403。
+- 合成データ確認（手順 5）: `terraform/aws/boxp-978-plan-canary` は `terraform_data` だけを使う確認用 target（provider・クラウド資源なし）。sensitive な canary 値は実秘密ではない。確認すること:
+  1. この PR の plan run の公開 Artifacts に `terraform_plan_json_*`・`terraform_plan_file_*` が無く、全公開 Artifacts と PR コメントに canary 文字列が無い。
+  2. マージ後の apply が meta の key で S3 から plan を取得し hash 照合に通って成功する。
+  3. 確認後、この target は `destroy: true` の別 PR で片付ける。
+- Lean・TLA+ は使わない: 外部（GitHub Actions・S3）の応答で決まる確認手順で、状態機械として述べる規則がないため。
