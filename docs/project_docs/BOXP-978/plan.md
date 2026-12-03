@@ -27,7 +27,7 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
    2. 両 workflow について `gh api --paginate repos/boxp/arch/actions/workflows/<file>/runs` で全ページを取得し、`status` が `completed` 以外（`requested`・`queued`・`pending`・`waiting`・`in_progress` を含む）の run をすべて `gh run cancel`、同じ取得をやり直して 0 件を確認（待って完了させると旧設定で公開されるので待たない）。cancel した run は Re-run しない（旧設定で走る）。
    3. PR-B をマージ → 続けて PR-A（本 PR）をマージ → `apply.yaml` の apply 成功を確認。無効化中なので、PR-B 後に他 target の plan が fail-closed で失敗し続ける期間も生じない。
    4. 再有効化の前に、base が `main` 以外の open PR が 0 件であることを確認する（下記「未解決: 旧ブランチを base にした PR」）。両 workflow を `gh workflow enable`。無効化中に event があった PR は一覧にし、新しい push で plan し直す。
-   - 開始条件: 下記「未解決: 旧ブランチを base にした PR」（R27）と「未解決: 旧 run の再実行」（R28）の扱いを本人が決めるまで、手順 1 以降を始めない（CD-06 の承認はこの経路の残余を含まない）。
+   - 開始条件: 下記「未解決: 旧ブランチを base にした PR」（R27）の扱いを本人が決めるまで、手順 1 以降を始めない（CD-06/CD-09 の承認はこの経路の残余を含まない、CD-07）。旧 run の再実行（R28）は本人方針 CD-09 により後続対応とし、切替の前提にしない（旧 run は Re-run しない）。
    - 中止条件: 手順 2 で 0 件にできない／手順 3 の apply が失敗 → 無効のまま止めて本人に報告（公開に戻して迂回しない）。
    - 無効化は本人了承（CD-06）のうえ切替の数分〜十数分だけで、撤回済みの一律停止ではない。
 3. PR-A（本 PR）: `terraform/aws/tfaction` に
@@ -55,7 +55,7 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
 
 ## 残る経路（コードでは閉じない、報告対象）
 
-- 旧 run の Re-run: 下記「未解決: 旧 run の再実行」（R28）。
+- 旧 run の Re-run: 下記「後続対応: 旧 run の再実行」（R28、CD-09 で後続対応）。
 - tfcmt の PR コメントの plan 出力（sensitive はマスクされる）は本対応の対象外。
 - S3 の plan は 30 日で失効するが、Artifacts のメタは約 90 日残り、tfaction の apply は鮮度を見ない。30 日を超えて放置した PR をマージすると apply は S3 取得で安全側に停止する（公開には戻らない）。回復は再 plan。
 
@@ -64,15 +64,14 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
 - `pull_request` の plan は PR のマージコミット（head と base の合成）の workflow と `tfaction-root.yaml` で走り、特権 plan の判定（`.github/scripts/ci-trust-decision.sh`）は base ブランチを制限しない。
 - このため、切替前に切られた同一リポジトリのブランチ（`plan_file_s3` なし）を base にした Terraform PR を push 権限者が作ると、そのマージコミットは旧設定のままで、Longhorn などの json/binary が公開 Artifacts に上がりうる。main 側に base 制限を足しても、旧 base の PR はその base の workflow で走るので閉じない。
 - 閉じる手段は plan ロールの OIDC 信頼条件（base_ref）変更、または旧ブランチの削除・更新で、いずれも CD-03/CD-06 の範囲外で未承認。2026-12-03 時点で base が main 以外の open PR は 0 件。
-- 本人の決定（残余の受容、OIDC 信頼条件の変更、旧ブランチの扱いのいずれか）があるまで切替（段階 2）を始めない。
+- 本人の決定（残余の受容、OIDC 信頼条件の変更、旧ブランチの扱いのいずれか）があるまで切替（段階 2）を始めない（CD-07）。CD-09 は R28 についての方針で、R27 の受容や信頼設定変更の承認ではない。2026-12-03 時点で同一リポジトリのブランチは 165 本あり、いずれも切替前に切られたもの。
 
-## 未解決: 旧 run の再実行（レビュー S1、仕様 R28、本人判断待ち）
+## 後続対応: 旧 run の再実行（レビュー S1、仕様 R28、本人方針 CD-09 により今回の切替の前提にしない）
 
 - 切替前の test.yaml の run（例: run 46935640697 attempt 1、2026-12-02、Longhorn の json/binary 成果物あり。2026-11-03 以降の test.yaml run は 1000 件以上）は再実行可能期間内にある。再実行は元の SHA・ref・設定（plan_file_s3 なし）で走るため、手順 2-4 の再有効化後に書込権限者が Re-run すると、秘密を含みうる plan が新たに公開 Artifacts に上がる。
 - 無効化中の workflow の run は再実行できないが、再有効化で再び可能になる。main 側の設定変更では元 run の設定を変えられない。
-- 閉じる手段はいずれも CD-03/CD-06 の範囲外で未承認: (a) 旧 run・成果物の削除（既存成果物削除）、(b) 公開済みでありうる SSM 値の rotate（鍵操作）、(c) plan ロールの OIDC 信頼条件変更で旧設定 run の AWS 認証を拒否（信頼設定変更）、(d) 書込権限者の運用ルールとして旧 run を Re-run しないことを受容（残余受容）、(e) test.yaml を無効のまま維持（撤回済みの一律停止に近い）。
-- 本 PR の有無に関係なく現在も存在する経路だが、切替手順の再有効化がこの経路を閉じないことを明記し、本人の決定まで切替（段階 2）を始めない（CD-07/CD-08）。
-
+- 本人方針（2026-12-03、Conditions CD-09）: 既に公開された成果物と旧 run 再実行による再公開の恒久対処は、今回の非公開化の後の別対応とし、その完了を今回の切替の前提にしない。今回は旧 run を再実行しない。旧 run・成果物の削除、SSM 値の rotate（鍵操作）、OIDC 信頼条件の変更は今回実施しない。
+- 後続対応の選択肢（本チケット外で本人が決める）: (a) 旧 run・成果物の削除、(b) 公開済みでありうる SSM 値の rotate、(c) plan ロールの OIDC 信頼条件変更で旧設定 run の AWS 認証を拒否、(d) 旧 run を Re-run しない運用の継続。
 ## 検証
 
 - `tests/plan-file-s3/test-policy.sh`（本 PR）: 仕様の Q1〜Q11・Q13・Q14 と R26 を簡略化した評価器で確認（実装前は失敗、実装後は全件成功。読み取り Deny を消すと Q1/Q2、バージョニングを `Suspended` にすると Q13、失効ルールの prefix を変えると Q14、`depends_on` を消すと R26 が失敗することも確認。Q13/Q14 は対象リソースのブロック内だけを検査）。
