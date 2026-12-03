@@ -95,4 +95,5 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
 
 - #16078 の plan run 47190176539: 公開 Artifacts は `terraform_plan_meta_*` と `tfaction-plan-result-*` のみ、canary 文字列は全公開 Artifacts・PR コメント・run ログで 0 件。
 - マージ後の apply run 47190991726: 公開 Artifact からは meta（378 bytes）だけを取得し、S3 から取得した `plan.out` を hash 照合のうえ `terraform apply`（1 added）。apply のログ・Artifacts（0 件）にも canary は 0 件。
-- 片付け: `tfaction.yaml` を `destroy: true` にして canary target を destroy する（本 PR）。apply 成功後、ディレクトリを削除する別 PR を出す。
+- 片付け: #16079 で `destroy: true` にし、マージ後の apply run 47192879933 が S3 の plan を hash 照合して destroy（0 added, 0 changed, 1 destroyed）に成功。その後ディレクトリを削除（本 PR、削除のみで plan・apply は走らない）。
+- 残る別経路（本対応の範囲外・BOXP-937 へ後続として返す）: destroy plan では `terraform_data` の state 値が sensitive 扱いされず、tfcmt の PR コメントと run ログに平文で出た（#16079 の run 47192087363）。plan_file_s3 は planファイル（json・binary）の公開を閉じるが、plan 本文の PR コメント・ログ経由で sensitive 扱いされない値が出る経路は残る。
