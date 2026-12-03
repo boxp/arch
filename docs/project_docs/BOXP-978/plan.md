@@ -90,3 +90,9 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
   2. マージ後の apply が meta の key で S3 から plan を取得し hash 照合に通って成功する。
   3. 確認後、この target は `destroy: true` の別 PR で片付ける。
 - Lean・TLA+ は使わない: 外部（GitHub Actions・S3）の応答で決まる確認手順で、状態機械として述べる規則がないため。
+
+## 合成データ確認の結果（2026-12-03）
+
+- #16078 の plan run 47190176539: 公開 Artifacts は `terraform_plan_meta_*` と `tfaction-plan-result-*` のみ、canary 文字列は全公開 Artifacts・PR コメント・run ログで 0 件。
+- マージ後の apply run 47190991726: 公開 Artifact からは meta（378 bytes）だけを取得し、S3 から取得した `plan.out` を hash 照合のうえ `terraform apply`（1 added）。apply のログ・Artifacts（0 件）にも canary は 0 件。
+- 片付け: `tfaction.yaml` を `destroy: true` にして canary target を destroy する（本 PR）。apply 成功後、ディレクトリを削除する別 PR を出す。
