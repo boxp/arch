@@ -30,7 +30,7 @@
 
 ## 確かめ方
 
-- `tests/codex-workspace/task-board-partial-reclaim-test.bb`（9 test / 78 assertion）: 期待値は仕様 2 節の例から。
+- `tests/codex-workspace/task-board-partial-reclaim-test.bb`（9 test / 80 assertion）: 期待値は仕様 2 節の例から。
   - 手元の変更・chmod・0600・assume-unchanged・手元の `.gitattributes`・replace ref・fsmonitor/sshCommand/filter の設定・worktree・GitHub に無い HEAD・truncated な tree。
     クローンに仕込んだプログラムは1つも起動しないこと、書き込みが報告以外に無いこと（前後の全ファイル比較）。
   - 外から止める: TERM を無視する偽 `find` が孫を作り走り続けても、上限 1 秒＋猶予 1 秒で `:budget`、drain で `:stopped`、どちらもプロセスが1つも残らない。
