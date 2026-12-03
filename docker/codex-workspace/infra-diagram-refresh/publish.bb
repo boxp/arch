@@ -1,6 +1,6 @@
 #!/usr/bin/env bb
 ;; 監査した agent が両図とサムネイルを作り直して配備する手順。vault の正本と配信中の Worker は、検査と配備の確認が通るまで置き換えない。
-;; usage: publish.bb prepare-tools | stage BOXP-N | build BOXP-N | check-html FILE lineage|architecture | deploy BOXP-N | promote BOXP-N
+;; usage: publish.bb prepare-tools | stage BOXP-N | build BOXP-N | check-html FILE lineage|architecture | deploy BOXP-N (配備から promote まで) | promote BOXP-N (promote の再開)
 (require '[babashka.fs :as fs]
          '[babashka.process :refer [shell]]
          '[cheshire.core :as json]
@@ -192,7 +192,7 @@
 
 ;; ── 正本の確認 (BOXP-948)
 ;; 票は回ごとに別なので、A の stage 後に B が配備と promote を済ませることがある。A の古い staging で配備すると
-;; B の公開済みの版を巻き戻すので、deploy の前にも正本を確かめる。票をまたぐ配備の直列化は別 PR (TLA+ で検査してから)。
+;; B の公開済みの版を巻き戻すので、deploy の前にも正本を確かめる。照合は publish.lock の中で行う (with-publish-lock)。
 (defn assert-vault-unchanged!
   "stage の後に別の作業が正本を変えていたら止める。完了後のやり直しは許す。
   途中で止まった promote の印 (:promoting) で照合を省くのは promote の再開 (resume? が真) だけ。deploy は印があっても照合する
@@ -204,6 +204,26 @@
     (when-not (or (and resume? (get-in m [:promoting id]))
                   (contains? (hash-set (get-in m [:bases id]) (get-in m [:built-digests id])) now-digest))
       (die "vault project changed since stage, stage again:" id))))
+
+;; ── 票をまたぐ配備の直列化 (BOXP-948)
+;; 票は回ごとに別なので、2 票が同時に配備しうる。deploy は OS のファイルロック (flock) を取ったまま、正本の照合、配備、
+;; 実 URL の確認、promote までを 1 プロセスで行う。promote 単独 (途中で止まった promote の再開) も同じロックを取る。
+;; ロックはプロセスの終了で OS が外すので、古いロックの引継ぎや削除の手順が無い (引継ぎの競合が起きない)。
+;; 取れなければ待たずに止まる。照合はロックの中で行うので、照合から promote までの間に別の票の配備は入らない。
+;; ロックは同じホストの ~/.cache で取る (配備は codex-workspace の 1 ホストで行う)。
+(defn publish-lock-path [] (str (fs/path (cache-root) "publish.lock")))
+
+(defn with-publish-lock [f]
+  (fs/create-dirs (cache-root))
+  (let [ch (java.nio.channels.FileChannel/open
+            (fs/path (publish-lock-path))
+            (into-array java.nio.file.OpenOption [java.nio.file.StandardOpenOption/CREATE java.nio.file.StandardOpenOption/WRITE]))
+        lk (try (.tryLock ch) (catch Exception _ nil))]  ; 同じプロセスで重ねて取ると OverlappingFileLockException
+    (if-not lk
+      (do (.close ch)
+          (die "another ticket is deploying or promoting (publish.lock is held); wait for it to finish and run deploy again (stage again if it changed the vault)"))
+      ;; channel を閉じるとロックも外れる
+      (try (f) (finally (.close ch))))))
 
 ;; ── 配備
 (defn run-active? [workflow]
@@ -270,7 +290,7 @@
 ;; A と B が同じ正本から stage すると、A deploy → B deploy → A promote の順では A の promote が B の配信を正本と食い違わせる。
 ;; promote は正本を書く前と後に、配信中の両図とサムネイルがこの票の build であることを確かめ、違えば止まる。
 ;; 止まった票は今の正本から stage し直す。配信している側の票の promote は正本が stage のときのままなので通り、
-;; 配信と正本は最後に promote した票の版で揃う。票をまたぐ配備の直列化 (待たせる制御) は TLA+ で検査してから別 PR で入れる。
+;; 配信と正本は最後に promote した票の版で揃う。publish.lock の外で止まった後の再開 (promote 単独) に備えた確認として残す。
 (defn served-page-sha [id]
   (sh {} "curl" "-fsS" "-m" "20" (str "https://lolice-" id ".b0xp.io/sha256")))
 
@@ -313,7 +333,7 @@
   ;; ここでは本番が配信を続けていることを確かめる。
   (when-not (= "200" (http-code "https://b0xp.io/")) (die "production portfolio is not served")))
 
-(defn cmd-deploy [ticket]
+(defn deploy! [ticket]
   (let [m (manifest ticket) hashes (:built m)]
     (when-not hashes (die "not built:" ticket))
     (assert-staged-unchanged! ticket m)
@@ -350,7 +370,7 @@
             :when (and (fs/regular-file? f) (not (fs/exists? (fs/path src (fs/relativize dst f)))))]
       (fs/delete f))))
 
-(defn cmd-promote [ticket]
+(defn promote! [ticket]
   (let [m (manifest ticket) stamp (str/replace (subs (str (java.time.Instant/now)) 0 19) #"[-:]" "")]
     (doseq [{:keys [id]} diagrams]
       (when-not (and (:verified m) (get-in m [:built id]) (= (get-in m [:built id]) (get-in m [:deployed id])))
@@ -393,6 +413,16 @@
       (sh {} "bb" refresh "live-candidate" "--ticket" ticket snap)
       (sh {} "bb" refresh "mark-published" ticket))
     (println "promoted" ticket)))
+
+(defn cmd-deploy
+  "配備から promote までを 1 つのロックの中で行う。"
+  [ticket]
+  (with-publish-lock #(do (deploy! ticket) (promote! ticket))))
+
+(defn cmd-promote
+  "途中で止まった promote の再開。deploy と同じロックを取る。"
+  [ticket]
+  (with-publish-lock #(promote! ticket)))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (let [[cmd a b] *command-line-args*]

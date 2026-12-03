@@ -167,6 +167,7 @@
   (let [s (sandbox) d (:d s) cache (str d "/cache") st (str cache "/staging/BOXP-9") r (str d "/publish-rules.edn")
         env (merge (:env s) {"INFRA_DIAGRAM_REFRESH_CACHE" cache "INFRA_DIAGRAM_REFRESH_RULES" r})]
     (spit r "{:exclude-fact-patterns [\"(?i)ooedo\"]}")
+    (spit (str (:vault s) "/Tickets/BOXP-9.md") "---\nstatus: in-progress\n---\npublishing ticket\n")
     (let [bases (into {} (for [[id [project html]] diagram-dirs
                                :let [v (str (:vault s) "/Projects/" project) p (str st "/Projects/" project)]]
                            (do (doseq [x [(str v "/data") (str p "/data") (str p "/src") (str p "/tools")]] (fs/create-dirs x))
@@ -735,9 +736,9 @@
       (iac! s 3 ["arch:app:a"]) (tick s)
       (is (= ["+arch:app:a"] (residual-of s "BOXP-2")))
       (is (= 1 (count (creates s)))))
-    (testing "確認の記録は 1 回だけ書き、後の比較で上書きしない"
+    (testing "後の比較で解消すれば residual は空になる (受入後の最新の比較で決まる)"
       (iac! s 4 []) (tick s)
-      (is (= ["+arch:app:a"] (residual-of s "BOXP-2"))))
+      (is (= [] (residual-of s "BOXP-2"))))
     (testing "done にした後、残った差分は新しい票になる"
       (close! s "BOXP-2")
       (iac! s 5 ["arch:app:a"]) (tick s)
@@ -1063,8 +1064,8 @@
               (for [[id conclusion] rs]
                 {:databaseId id :conclusion conclusion :status "completed" :event "schedule" :headBranch "main"
                  :createdAt (format "2026-11-%02dT00:00:00Z" (+ 5 id)) :headSha "abc" :url (str "https://example.test/run/" id)})))
-(deftest first-success-after-accept-decides-residual
-  (testing "受入後の成功した run 2 件を同じ tick で読んだら、最初の比較で確認を確定する"
+(deftest latest-success-after-accept-decides-residual
+  (testing "受入後の成功した run 2 件を同じ tick で読んだら、新しい run の比較で residual を決め、先の残りは履歴に残す"
     (let [s (sandbox)]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
@@ -1073,7 +1074,8 @@
       (run-result! s 4 {:status "no-change" :added [] :removed [] :new_categories []})
       (runs-days! s [3 "success"] [4 "success"])
       (tick s)
-      (is (= ["+arch:app:a"] (residual-of s "BOXP-2"))))))
+      (is (= [] (residual-of s "BOXP-2")))
+      (is (= [["+arch:app:a"]] (mapv :residual (:history (edn/read-string (slurp (str (:root s) "/verified/BOXP-2-ci.edn"))))))))))
 (deftest failure-before-recovery-is-not-residual
   (testing "CI 失敗の票の受入後、同じ失敗と復旧した成功を同じ tick で読んでも、成功した比較に失敗を混ぜない"
     (let [s (sandbox)]
@@ -1219,5 +1221,83 @@
       (let [r (run (:penv s) "bb" publish "promote" "BOXP-9")]
         (is (zero? (:exit r)) (:err r))
         (is (not (str/includes? (:err r) "Duplicate key")))))))
+;; ── codex review 8 回目の P1 (BOXP-948)。期待値は仕様 (spec.md の決まり) から書く。
+(deftest retry-after-done-does-not-refile-the-same-round
+  (testing "起票直後に tick が止まり、再試行の前に票が未受入のまま done になっても、同じ回の票をもう一枚作らない"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"])
+      (is (not (zero? (:exit (run (assoc (:env s) "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER" "create") "bb" refresh "tick")))))
+      (is (= 1 (count (creates s))))
+      (close! s "BOXP-2")
+      (tick s)
+      (is (= 1 (count (creates s))) "同じ回の再試行")
+      (testing "保存できた次の回で同じ差分が残っていれば、新しい票になる"
+        (iac! s 3 ["arch:app:a"]) (tick s)
+        (is (= 2 (count (creates s))))
+        (is (= #{"+arch:app:a"} (open-claims s (first-open s))))))))
+(deftest residual-follows-the-latest-comparison
+  (testing "受入後の最初の比較で残っても、反映をやり直した後の比較が無差分なら residual は空になる"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (is (zero? (:exit (accept s "BOXP-2"))))
+      (run-result! s 3 {:status "changed" :added ["arch:app:a"] :removed [] :new_categories [] :fingerprint (sha 3)})
+      (runs-days! s [3 "success"]) (tick s)
+      (is (= ["+arch:app:a"] (residual-of s "BOXP-2")))
+      (run-result! s 4 {:status "no-change" :added [] :removed [] :new_categories []})
+      (runs-days! s [4 "success"]) (tick s)
+      (is (= [] (residual-of s "BOXP-2")))
+      (is (= [["+arch:app:a"]] (mapv :residual (:history (edn/read-string (slurp (str (:root s) "/verified/BOXP-2-ci.edn"))))))
+          "前の比較の残りは履歴に残す")))
+  (testing "後から完了した古い run の比較で、新しい run の確認を戻さない"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (is (zero? (:exit (accept s "BOXP-2"))))
+      (run-result! s 4 {:status "no-change" :added [] :removed [] :new_categories []})
+      (runs-days! s [4 "success"]) (tick s)
+      (is (= [] (residual-of s "BOXP-2")))
+      (run-result! s 3 {:status "changed" :added ["arch:app:a"] :removed [] :new_categories [] :fingerprint (sha 3)})
+      (runs-days! s [3 "success"] [4 "success"]) (tick s)
+      (is (= [] (residual-of s "BOXP-2"))))))
+(deftest done-ticket-cannot-write-baselines
+  (testing "未受入で done にした票 A の担当が票 B に移った後、A の iac-baseline と live-candidate を拒否する"
+    (let [s (sandbox) facts (str (:d s) "/facts.json") base (str (:d s) "/base.json") out (str (:d s) "/out.json")]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (close! s "BOXP-2")
+      (iac! s 3 ["arch:app:a"]) (tick s)
+      (is (= #{"+arch:app:a"} (open-claims s "BOXP-3")))
+      (write-json facts {:schema 1 :facts ["arch:app:a" "arch:app:keep"]})
+      (write-json base {:schema 1 :facts ["arch:app:keep"]})
+      (let [r (run (loose-rules s) "bb" refresh "iac-baseline" "--ticket" "BOXP-2" "--facts" facts "--baseline" base "--out" out)]
+        (is (not (zero? (:exit r))))
+        (is (str/includes? (:err r) "done or missing")))
+      (is (not (fs/exists? out)))
+      (is (not (zero? (:exit (run (:env s) "bb" refresh "live-candidate" "--ticket" "BOXP-2" (str (:d s) "/live.json"))))))
+      (is (not (fs/exists? (str (:root s) "/live-candidate-BOXP-2.json"))))
+      (testing "今の担当の票 B は作れる"
+        (let [r (run (loose-rules s) "bb" refresh "iac-baseline" "--ticket" "BOXP-3" "--facts" facts "--baseline" base "--out" out)]
+          (is (zero? (:exit r)) (:err r)))
+        (is (= ["arch:app:a" "arch:app:keep"] (:facts (read-json out))))))))
+(deftest publish-lock-serializes-tickets
+  (testing "別の票が publish.lock を持っている間は、deploy も promote も照合の前に止まり、正本を書かない"
+    (let [s (publish-sandbox) lineage "/Projects/lolice-infrastructure-lineage/"
+          lock (str (:d s) "/cache/publish.lock") ready (str (:d s) "/locked")]
+      (run (:penv s) "bb" publish "build" "BOXP-9") (mark-deployed! s)
+      (let [holder (p/process ["bb" "-e" (str "(let [ch (java.nio.channels.FileChannel/open (babashka.fs/path " (pr-str lock) ") (into-array java.nio.file.OpenOption [java.nio.file.StandardOpenOption/CREATE java.nio.file.StandardOpenOption/WRITE]))] (.tryLock ch) (spit " (pr-str ready) " \"\") (Thread/sleep 60000))")])]
+        (try
+          (loop [n 0] (when (and (< n 200) (not (fs/exists? ready))) (Thread/sleep 100) (recur (inc n))))
+          (doseq [cmd ["deploy" "promote"]]
+            (let [r (run (:penv s) "bb" publish cmd "BOXP-9")]
+              (is (not (zero? (:exit r))) cmd)
+              (is (str/includes? (:err r) "publish.lock is held") cmd)))
+          (is (= "old" (slurp (str (:vault s) lineage "lolice-lineage.html"))))
+          (finally (p/destroy-tree holder) @holder)))
+      (testing "持ち主のプロセスが終わればロックは外れ、残ったファイルは配備を止めない"
+        (is (fs/exists? lock))
+        (let [r (run (:penv s) "bb" publish "promote" "BOXP-9")] (is (zero? (:exit r)) (:err r)))
+        (is (= "new" (slurp (str (:vault s) lineage "lolice-lineage.html"))))))))
 (let [{:keys [pass fail error]} (run-tests)]
  (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))
