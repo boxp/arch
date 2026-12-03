@@ -9040,6 +9040,74 @@ test_handoff_end_block_write_failure() {
   done
 }
 
+# codex review of arch#16000 (eighth round): the exception path saves its
+# Blocked transition before the card write too. A process stop right after the
+# card write is finished by the next lock with the same revision.
+test_handoff_exception_block_stop_after_card() {
+  local tmp vault state bin id=BOXP-889 hook
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  handoff_setup "${vault}" "${id}"
+  hook="sed -i 's/^assignee: codex\$/assignee: codex-sol/' '${vault}/Tickets/${id}.md'; sed -i 's/assignee::codex\$/assignee::codex-sol/' '${vault}/Boards/Task Board.md'"
+  PATH="${bin}:$PATH" CODEX_FAKE_HOOK="${hook}" CODEX_TASK_BOARD_TEST_HALT_AFTER_BLOCKED_CARD=true \
+    CODEX_TASK_BOARD_TEST_FORCE_RUNNER_EXCEPTION=true \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1 || true
+  assert_file_contains "${vault}/Boards/Task Board.md" "${id}:.*status::blocked"
+  ! grep -q '^status: blocked$' "${vault}/Tickets/${id}.md" || fail 'the process stop did not happen between the card and the ticket'
+  grep -q ':apply' "${state}/assignment-runs/${id}.edn" || fail 'the Blocked transition was not planned before the card write'
+  # The stopped process left its lock behind: age it past the stale bound.
+  sed -i -E 's/:heartbeat-at "[^"]*"/:heartbeat-at "2000-01-01T00:00:00Z"/' "${state}/locks/${id}.edn"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick3" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'a worker started after the stopped Blocked write'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'category=assignment-unapproved'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'start record not cleared'
+  [[ "$(find "${state}/outbox/pending" -name "${id}-*-blocked.edn" 2>/dev/null | wc -l)" == 1 ]] ||
+    fail 'expected exactly one Owner event for the Blocked transition'
+}
+
+# codex review of arch#16000 (eighth round): the Owner event of a refused
+# handoff is part of its Blocked transition. An enabled outbox whose module
+# cannot be loaded keeps the plan; the next lock records the event once.
+test_handoff_refused_block_event_unavailable() {
+  local tmp vault state bin id=BOXP-890 broken
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  broken="${tmp}/runner"
+  mkdir -p "${bin}" "${state}" "${broken}"
+  make_fake_codex "${bin}"
+  cp "${ROOT_DIR}"/docker/codex-workspace/task-board/*.bb "${broken}/"
+  printf '(ns task-board-events)\n(this is not valid\n' >"${broken}/task_board_events.bb"
+  handoff_setup "${vault}" "${id}"
+  (
+    RUNNER="${broken}/task_board_runner.bb"
+    PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_HANDOFF: codex-sol\nTASK_BOARD_HANDOFF_REASON: 利用枠\nTASK_BOARD_RESULT: done' \
+      run_tick "${vault}" "${state}" env >"${tmp}/tick1" 2>&1
+  )
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" 'H2 結果が gate 通過済みの continue'
+  [[ -e "${state}/assignment-runs/${id}.edn" ]] || fail 'the plan was removed although the Owner event was not recorded'
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1
+  [[ ! -e "${tmp}/starts" ]] || fail 'a worker started after the refused handoff'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/${id}.md" '^assignee: boxp$'
+  assert_ticket_card_rev_match "${vault}" "${id}"
+  [[ "$(grep -c 'H2 結果が gate 通過済みの continue' "${vault}/Tickets/${id}.md")" == 1 ]] || fail 'the refusal reason was written twice'
+  [[ "$(find "${state}/outbox/pending" -name "${id}-*-blocked.edn" 2>/dev/null | wc -l)" == 1 ]] ||
+    fail 'expected exactly one Owner event for the refused handoff'
+  [[ ! -e "${state}/assignment-runs/${id}.edn" ]] || fail 'start record not cleared'
+}
+
 # codex review of arch#16000 (P1): the regressions of the worker's handoff path.
 test_handoff_review_regressions() {
   local tmp vault state bin id=BOXP-866

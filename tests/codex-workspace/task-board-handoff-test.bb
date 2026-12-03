@@ -848,5 +848,57 @@
           (is (= "assignment-handoff-refused" (:blocker-category (summary))))
           (is (str/includes? (str (:blocker-reason (summary))) "H4")))))))
 
+;; ---------------------------------------------------------------------------
+;; codex review of arch#16000 (eighth round). Expected values come from spec.md
+;; (v) and (x), not from the implementation.
+
+(deftest direct-change-target-gets-the-received-prompt
+  ;; (v): an approved direct change is a handoff for its target even when it
+  ;; does not count toward the chain (chain 0).
+  (let [dir (str (fs/create-temp-dir))
+        put! #(spit (str dir "/handoff-chains/BOXP-1.edn") (pr-str {:entries % :basis-ids ["CD-01"]}))]
+    (fs/create-dirs (str dir "/handoff-chains"))
+    (with-redefs [root (constantly dir)]
+      (put! [{:from "claude-opus" :to "codex" :run "r1" :direct? true}])
+      (let [p (str (handoff-received-prompt "BOXP-1" "codex" "- CD-01【承認】引き継ぎ先: codex\n"))]
+        (is (str/includes? p "continues a handoff from claude-opus (reason: 票の担当の直接変更, chain 0/2"))
+        (is (str/includes? p (str (fs/path (run-dir "BOXP-1" "r1") "last-message.md")))))
+      (testing "the Owner assigned someone else since: no prompt"
+        (is (nil? (handoff-received-prompt "BOXP-1" "codex-sol" "- CD-01【承認】引き継ぎ先: codex\n")))))))
+
+(deftest refused-block-event-failure-keeps-the-plan
+  ;; (x): the Owner event of a planned Blocked transition is part of the
+  ;; transition: a failed write keeps the plan, and the next lock records it.
+  (let [{:keys [vault state]} (resume-fixture)
+        record (str state "/assignment-runs/BOXP-1.edn")
+        ticket (str vault "/Tickets/BOXP-1.md")
+        t {:kind :handoff-refused :from "codex-sol" :to "codex" :rules ["H5"]}
+        events (atom [])
+        outbox-up? (atom false)]
+    (spit record "{:run-id \"r1\" :agent \"codex-sol\" :start-rev nil :helper-guarded? true}\n")
+    (with-redefs [vault (constantly vault) root (constantly state)
+                  record-task-board-event! (fn [& a] (swap! events conj [:best-effort a])) record-ai-ops-event! (fn [& _] nil)
+                  record-task-board-event-strict! (fn [& a] (if @outbox-up? (swap! events conj [:strict a])
+                                                                (throw (ex-info "event outbox module unavailable" {}))))]
+      (binding [*err* (java.io.StringWriter.)]
+        (mark-run! "BOXP-1" "r1" :succeeded {:result "continue"})
+        (let [target (plan-end-block! "BOXP-1" "r1" "in-progress" t)]
+          (binding [*planned-block-rev* (:rev target)]
+            (is (true? (block-ticket! "BOXP-1" "r1" :implement "continue" 0 {:ok? true :assignment-block t} nil ""))))
+          (is (re-find #"(?m)^status: blocked$" (slurp ticket)) "the card and the ticket are Blocked")
+          (is (false? (record-planned-block-event! "BOXP-1" "r1" "in-progress" "continue" target)) "the event is still owed")
+          (is (empty? @events) "no best-effort write stands in for the strict one")
+          (is (fs/exists? record) "the plan stays for the next lock")
+          (reset! outbox-up? true)
+          (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
+          (is (= 1 (count @events)))
+          (is (= :strict (ffirst @events)))
+          (is (= 1 (count (re-seq #"category=assignment-handoff-refused" (slurp ticket)))) "the reason is not written twice")
+          (is (not (fs/exists? record))))))
+    (testing "without a plan the event stays best effort"
+      (with-redefs [record-task-board-event! (fn [& _] nil)
+                    record-task-board-event-strict! (fn [& _] (throw (ex-info "must not be called" {})))]
+        (is (true? (record-planned-block-event! "BOXP-1" "r1" "in-progress" "blocked" nil)))))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

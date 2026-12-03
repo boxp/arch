@@ -3471,15 +3471,20 @@
        "Never hand off to reset the continuation or gate budgets, to avoid review findings or a stagnation review, or to push an Owner decision onto another model: use blocked or a stagnation review. "
        "For one part of a run, delegate to a child agent instead (you stay the assignee). Budgets, approvals, review findings and Conditions stay with the ticket.\n"))
 
-(declare read-handoff-chain effective-handoff-chain handoff-basis basis-ids handoff-reason-text)
+(declare read-handoff-chain effective-handoff-chain handoff-chain-restarted? handoff-basis basis-ids handoff-reason-text)
 (defn handoff-received-prompt
   "Tell the model that received a handoff where it came from (BOXP-918)."
   [ticket-id agent ticket-text]
   (try
     (let [record (read-handoff-chain ticket-id)
           last-entry (peek (:entries record))
-          n (effective-handoff-chain record agent (basis-ids (handoff-basis ticket-text)))]
-      (when (and last-entry (pos? n) (< n Long/MAX_VALUE) (= agent (:to last-entry)))
+          ids (basis-ids (handoff-basis ticket-text))
+          n (effective-handoff-chain record agent ids)]
+      ;; An approved direct change (table row 3) does not count, so its chain
+      ;; may be 0: the entry still reaches its target as long as the Owner did
+      ;; not assign again since (codex review of arch#16000, spec (v)).
+      (when (and last-entry (< n Long/MAX_VALUE) (= agent (:to last-entry))
+                 (or (pos? n) (and (:direct? last-entry) (not (handoff-chain-restarted? record agent ids)))))
         (str "This run continues a handoff from " (:from last-entry)
              " (reason: " (if (:direct? last-entry) "票の担当の直接変更" (handoff-reason-text (:reason last-entry)))
              ", chain " n "/" (handoff-limit) "; the previous run's final message is "
@@ -7832,6 +7837,10 @@
       (let [resume-assignee (when (fs/exists? (ticket-path ticket-id)) (:assignee (ticket-frontmatter ticket-id)))
             rev (or *planned-block-rev* (new-rev))]
         (move-card! ticket-id "blocked" "boxp" rev)
+        ;; Deterministic black-box process stop right after the card write
+        ;; (nothing after it runs: no catch, no finally); unset in deployment.
+        (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_HALT_AFTER_BLOCKED_CARD"))
+          (.halt (Runtime/getRuntime) 137))
         ;; Deterministic black-box failure hook; unset in deployment.
         (when (= "true" (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_BLOCKED_STATE_UPDATE"))
           (throw (ex-info "forced blocked state update failure" {})))
@@ -8578,6 +8587,25 @@
       (log! (str "could not plan the Blocked transition of " ticket-id " after run " run-id
                  "; the start record is kept for the resume check: " (.getMessage e))))))
 
+(defn record-planned-block-event!
+  "The Owner event of a Blocked transition just written by `block-ticket!`.
+  With a planned target (an unapproved or invalid assignee, a refused
+  handoff) the write must not be lost: it is strict, and false tells the
+  caller to keep the start record, so the next lock's resume check finishes
+  the plan (same revision) and records the event again (the dedupe keeps one;
+  codex review of arch#16000). Without a plan the write is best effort as
+  before. Returns true when nothing more is owed."
+  [ticket-id run-id from-status result planned]
+  (if planned
+    (try (record-task-board-event-strict! ticket-id run-id from-status "blocked" result)
+         true
+         (catch Exception e
+           (log! (str "Blocked event of " ticket-id "/" run-id " was not recorded; the planned transition is kept for the next lock: "
+                      (sanitize-blocker-reason (.getMessage e))))
+           false))
+    (do (record-task-board-event! ticket-id run-id from-status "blocked" result)
+        true)))
+
 (defn handoff-note-marker [ticket-id run-id]
   (str "移譲記録: ticket=" ticket-id "; run=" run-id ";"))
 
@@ -9112,7 +9140,8 @@
                 assignment-settled? (atom false)
                 ;; BOXP-826: an unapproved assignee whose Blocked write failed
                 ;; was planned into the start record; that record stays.
-                assignment-planned? (atom false)]
+                assignment-planned? (atom false)
+                end-block-planned (atom nil)]
             (try
               ;; The start transition (lane, frontmatter, start Note) is a
               ;; lifecycle commit as well: a TERM that lands right after the
@@ -9392,6 +9421,7 @@
                                                  {:category "wait-record-failed" :reason "待機記録の保存またはWaitingへの移動に失敗しました"}
                                                  :else (:block run-wait))]
                   (if (let [planned (when assignment-block (plan-end-block! ticket-id run-id status assignment-block))]
+                        (reset! end-block-planned planned)
                         (binding [*planned-block-rev* (:rev planned)
                                   *expect-revs* (cond planned (expected-revs planned)
                                                       (:seen assignment-block) (expected-revs assignment-block))]
@@ -9429,7 +9459,8 @@
                           (record-ai-ops-finish! ticket-id run-id assignee action (ai-ops-run-lane status) final
                                                  (if exhausted? "blocked" "succeeded")
                                                  {:result final-result :exit_code exit}))
-                        (do (record-task-board-event! ticket-id run-id status "blocked" result)
+                        (do (when-not (record-planned-block-event! ticket-id run-id status result @end-block-planned)
+                              (reset! assignment-planned? true))
                             (record-ai-ops-finish! ticket-id run-id assignee action (ai-ops-run-lane status) "blocked" "blocked"
                                                    {:result result :exit_code exit}))))
                     (if assignment-block
@@ -9677,12 +9708,32 @@
                     (when (and @findings-gate (not @findings-recorded?))
                       (try (record-review-findings! ticket-id (:run-id lock) @findings-gate)
                            (catch Throwable re (log! (str "review findings recording failed: " (sanitize-blocker-reason (.getMessage re)))))))
-                    (if (binding [*expect-revs* (when (:seen assignment-block) (expected-revs assignment-block))]
-                          (block-ticket! ticket-id (:run-id lock) action nil nil
-                                         (when assignment-block {:assignment-block assignment-block})
-                                         (when-not assignment-block e) nil))
+                    (if (let [;; Saved before the card is written, as on the normal
+                              ;; end: a stop right after the card write is finished
+                              ;; with the same revision by the next lock (codex
+                              ;; review of arch#16000).
+                              planned (when assignment-block
+                                        (try (or ;; A plan the normal end already saved is kept.
+                                                 (let [rec (read-assignment-run ticket-id)]
+                                                   (when (and (= (:run-id lock) (:run-id rec)) (= "blocked" (get-in rec [:apply :status])))
+                                                     (:apply rec)))
+                                                 (plan-end-block! ticket-id (:run-id lock) status assignment-block))
+                                             (catch Exception pe
+                                               (log! (str "could not plan the Blocked transition of " ticket-id
+                                                          "; not writing the card: " (sanitize-blocker-reason (.getMessage pe))))
+                                               ::plan-failed)))]
+                          (if (= ::plan-failed planned)
+                            false
+                            (do (reset! end-block-planned planned)
+                                (binding [*planned-block-rev* (:rev planned)
+                                          *expect-revs* (cond planned (expected-revs planned)
+                                                              (:seen assignment-block) (expected-revs assignment-block))]
+                                  (block-ticket! ticket-id (:run-id lock) action nil nil
+                                                 (when assignment-block {:assignment-block assignment-block})
+                                                 (when-not assignment-block e) nil)))))
                       (do (reset! assignment-settled? true)
-                          (record-task-board-event! ticket-id (:run-id lock) status "blocked" nil)
+                          (when-not (record-planned-block-event! ticket-id (:run-id lock) status nil @end-block-planned)
+                            (reset! assignment-settled? false))
                           (record-ai-ops-finish! ticket-id (:run-id lock) assignee action (ai-ops-run-lane status) "blocked" "blocked" {}))
                       (cond
                         assignment-block
