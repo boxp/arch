@@ -121,7 +121,7 @@ resource "tailscale_federated_identity" "github_actions_arch_ci_plan_pr" {
     "auth_keys:read",
     "federated_keys:read",
   ]
-  tags = ["tag:subnet-router"]
+  # No tags: read-only scopes need none, and the hand-made trust has none (BOXP-937 CD-08).
 
   custom_claim_rules = {
     repository       = "boxp/arch"

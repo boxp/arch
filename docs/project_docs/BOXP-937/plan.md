@@ -104,3 +104,4 @@ apply にする plan は `resource_drift` が無いか空のときだけ通し�
 - `TAILSCALE_WIF_CI_PLAN_CLIENT_ID` をこの ID へ切替（旧値は Obsidian の BOXP-937 Notes に控えた）。
 - `wif.tf` に `import` ブロックを足し、この PR 自身の pull_request plan で (1) 新 identity で認証できること、(2) import 対象の属性が `wif.tf` と一致し import 以外の差分がないことを確認する。マージ後は通常 apply が state に取り込むだけ。
 - 仕様・Lean・TLA+: 設定の取り込みだけで新しい規則はないため不要。照合は外部（Tailscale API）の応答で決まる。
+- 取り込み PR の plan は `tags` だけが不一致（手動作成分はタグなし、wif.tf は `tag:subnet-router`）で 1 import・1 change になった。apply 用 identity では `tag:subnet-router` を付与できない（400）ため、本人選択②（CD-08）に従い wif.tf 側の `tags` を外して手動作成分に合わせる。provider 0.30.0 の `tags` は省略時に空集合が既定値で、読み取り専用スコープ（`devices:core:read` 等）ではタグは必須でない。期待する plan は 1 import・0 change。
