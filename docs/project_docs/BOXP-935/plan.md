@@ -32,3 +32,13 @@ Task Board runner の PR gate 再レビュー（gpt-6.2-sol）に、現在の di
 - P1: 再試行の同一性 (fingerprint) は `[prior:Hn]`/`[new:…]` タグを除いた行で決め、同じ P1 が既存の再試行上限を使う。
 - P1: diff 取得後に head を読み直し、違えば取り直す (最大 3 回)。確定しなければ記録する head は nil。gate は審査した diff の head を記録する。
 - 仕様: vault `Projects/task-board-review-context/spec.md` 規則 8 に 5 項目を追記。テスト 5 件を先に追加し失敗を確認してから実装。
+
+## 第 3 次差し戻しへの対応 (head ccefa44bb の P0×2・P1×4)
+
+- P0: 各指摘・欠落の欄は 400 文字に切る前に伏字化する (`review-history-field`)。切断で `@` が落ちても秘密が残らない。
+- P0: URL の userinfo は `user:password` でもトークン単独でも丸ごと `[REDACTED]` にする。
+- P1: 伏字化は履歴全体ではなく欄ごと。PEM 開始行を引用した指摘があっても他の指摘・欠落欄は消えない。
+- P1: タグ除去後の blocking 行は重複除去・並べ替えてから fingerprint にする (`[prior:H1]`+`[prior:H2]` の 2 行 = 前回の 1 行)。
+- P1: CI・マージ可否を確かめた head と審査した head が違えば (不明を含む)、通過前に CI・マージ可否を取り直し、その後の head が一致したときだけ通す。違えば `:head-changed` (再試行可)。
+- P1: 同じ PR の照合 (成果物名・summary の URL・Notes 記録) は `canonical-pr-id` で大文字小文字を区別しない。
+- 誤ってコミットされていたテスト副産物 `gh` を削除し、テストの偽 process が `--output-last-message` の無いコマンドで書き込まないようにした。

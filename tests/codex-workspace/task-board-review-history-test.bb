@@ -194,7 +194,7 @@
   (fn [cmd opts]
     (reset! captured {:cmd cmd :opts opts})
     (let [i (.indexOf ^java.util.List cmd "--output-last-message")]
-      (spit (nth cmd (inc i)) output))
+      (when (>= i 0) (spit (nth cmd (inc i)) output)))
     (delay {:exit 0 :out "" :err ""})))
 
 (deftest run-review-passes-history
@@ -248,7 +248,7 @@
   (doseq [u ["https://user:S3cretPassXYZ@example.test/x" "postgresql://app:S3cretPassXYZ@db.test:5432/app"]]
     (let [r (redact-secret-lines (str "see " u " now"))]
       (is (not (str/includes? r "S3cretPassXYZ")) u)
-      (is (str/includes? r ":[REDACTED]@")))))
+      (is (str/includes? r "[REDACTED]@")))))
 
 (deftest one-unreadable-artifact-does-not-drop-the-rest
   (with-env ""
@@ -329,6 +329,102 @@
                   pr-head-oid (fn [_] head-a)
                   run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head nil})]
       (is (nil? (get-in (review-gate! "/tmp/x" (str "done " pr) "BOXP-1") [:checked-pr-heads pr]))))))
+
+;; --- BOXP-935 third re-review fixes (spec rule 8) ---
+
+(deftest url-token-only-userinfo-is-redacted
+  (doseq [u ["https://OPAQUEtoken0123456789abc@example.test/x" "ssh://u:p4ssWORDxyz@h.test/r"]]
+    (let [r (redact-secret-text (str "clone " u " now"))]
+      (is (not (str/includes? r "OPAQUEtoken0123456789abc")) u)
+      (is (not (str/includes? r "p4ssWORDxyz")) u)
+      (is (str/includes? r "[REDACTED]@")))))
+
+(deftest redacted-before-bounded
+  (let [secret "S3cretPassword0123456789"
+        ;; the 400-char cut falls inside the password, dropping the @
+        desc (str (apply str (repeat 370 "y")) " https://user:" secret "@db.test/x")
+        md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
+                                       :items [{:id "H1" :severity "P1" :location "a.bb:1" :description desc}]}]
+                               :gaps []}
+                              {:head head-now})]
+    (is (not (str/includes? md (subs secret 0 8))))))
+
+(deftest pem-start-in-one-finding-keeps-the-rest
+  (let [md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
+                                       :items [{:id "H1" :severity "P1" :location "a.bb:1"
+                                                :description "-----BEGIN RSA PRIVATE KEY----- を検出しない"}
+                                               {:id "H2" :severity "P2" :location "b.bb:2" :description "境界値で落ちる"}]}]
+                               :gaps [{:run-id r-missing :head head-c :reason "成果物を読めない"}]}
+                              {:head head-now})]
+    (is (not (str/includes? md "BEGIN RSA PRIVATE KEY")) "the quoting finding itself is redacted")
+    (is (str/includes? md "H2 [P2] b.bb:2 — 境界値で落ちる"))
+    (is (str/includes? md (str "run " r-missing)))
+    (is (str/includes? md "## 欠落"))))
+
+(deftest pr-spelling-does-not-hide-history
+  (with-env (str "- 2026-11-30: review-findings:abc123 レビュー未解決所見 PR https://github.com/Boxp/arch/pull/100 head ddddddd run " r-noted ": P0/P1 1件\n")
+    (fn [{:keys [runs run]}]
+      (let [d (fs/path runs r1)]
+        (fs/create-dirs d)
+        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | 表記違い\n")
+        (spit (str (fs/path d "summary.edn")) (pr-str {:review-gate {:ok? false :gate :codex-review :url "https://github.com/Boxp/arch/pull/100" :head head-a}})))
+      (let [h (review-history (str run) pr "BOXP-1")]
+        (is (= [r1] (mapv :run-id (:runs h))))
+        (is (= head-a (:head (first (:runs h)))))
+        (is (= "表記違い" (:description (first (:items (first (:runs h)))))))
+        (is (= [r-noted] (mapv :run-id (:gaps h))) "Notes record in another spelling is still a gap")))))
+
+(deftest retry-identity-dedups-prior-lines
+  (with-env ""
+    (fn [{:keys [run]}]
+      (let [base (blocking-fingerprint run "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | 壊れる\n")
+            two (blocking-fingerprint run (str "CODEX_REVIEW_RESULT: issues\n"
+                                               "CODEX_REVIEW_FINDING: P1 | a.bb:1 | [prior:H1] 壊れる\n"
+                                               "CODEX_REVIEW_FINDING: P1 | a.bb:1 | [prior:H2] 壊れる\n"))]
+        (is (= base two))))))
+
+(deftest head-change-rechecks-ci-and-mergeability
+  (testing "B's CI failed: the CI failure is returned, not a pass"
+    (let [states (atom [{:ok? true :gate-results []}
+                        {:ok? false :gate :ci :failure-kind :check-failure :retryable? true :gate-results [["ci" "fail"]] :message "ci failed"}])]
+      (with-redefs [wait-for-pr-state! (fn [url] (let [s (first @states)] (swap! states #(if (next %) (rest %) %)) (assoc s :url url)))
+                    pr-head-oid (fn [_] head-a)
+                    run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head head-b})]
+        (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
+          (is (false? (:ok? g)))
+          (is (= :ci (:gate g)))
+          (is (empty? (:checked-pr-urls g)))))))
+  (testing "B's CI passes and head is still B: pass with head B"
+    (let [heads (atom [head-a head-b])
+          calls (atom 0)]
+      (with-redefs [wait-for-pr-state! (fn [url] (swap! calls inc) {:ok? true :url url :gate-results []})
+                    pr-head-oid (fn [_] (let [h (first @heads)] (swap! heads #(if (next %) (rest %) %)) h))
+                    run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head head-b})]
+        (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
+          (is (:ok? g))
+          (is (= 2 @calls))
+          (is (= head-b (get-in g [:checked-pr-heads pr])))))))
+  (testing "head moved again after the re-check: not passed"
+    (let [heads (atom [head-a head-c])]
+      (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results []})
+                    pr-head-oid (fn [_] (let [h (first @heads)] (swap! heads #(if (next %) (rest %) %)) h))
+                    run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head head-b})]
+        (let [g (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")]
+          (is (false? (:ok? g)))
+          (is (= :head-changed (:failure-kind g)))
+          (is (:retryable? g))))))
+  (testing "reviewed head unknown: not passed"
+    (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results []})
+                  pr-head-oid (fn [_] head-a)
+                  run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head nil})]
+      (is (= :head-changed (:failure-kind (review-gate! "/tmp/x" (str "done " pr) "BOXP-1"))))))
+  (testing "same head: state is read once"
+    (let [calls (atom 0)]
+      (with-redefs [wait-for-pr-state! (fn [url] (swap! calls inc) {:ok? true :url url :gate-results []})
+                    pr-head-oid (fn [_] head-a)
+                    run-codex-review! (fn [_ url & _] {:ok? true :gate-results [] :reviewed-head head-a})]
+        (is (:ok? (review-gate! "/tmp/x" (str "done " pr) "BOXP-1")))
+        (is (= 1 @calls))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
