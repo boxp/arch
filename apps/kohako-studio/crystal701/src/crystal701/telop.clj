@@ -55,7 +55,7 @@
 (def ^:private file-ext #"(?i).*\.(md|edn|clj|bb|sh|yaml|yml|json|ts|js|py|tf)$")
 
 (defn- secret-token?
-  "英数の並び 1 つを消すか（URL・パス・リポジトリ名・メール・票番号・#番号・ファイル名・コミット・run 番号や日時）。"
+  "英数の並び 1 つを消すか（URL・パス・リポジトリ名・メール・票番号・#番号・ファイル名・コミット・run 番号や 20261203 のような 4 桁以上の連番）。16:00 のような短い時刻は秘密ではなく、出力側で数字を全部禁止する（spec §7.4）。"
   [tok]
   (or (re-find #"[/@]" tok)
       (re-find #"(?i)BOXP-\d" tok)
