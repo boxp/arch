@@ -31,7 +31,7 @@ TODOS="${ROOT_DIR}/docker/codex-workspace/task-board/task_board_todos.bb"
 id=BOXP-990
 ops=(none reassign forbid approve handedit lane)
 transitions=("$@")
-[[ ${#transitions[@]} -gt 0 ]] || transitions=(handoff refused direct done)
+[[ ${#transitions[@]} -gt 0 ]] || transitions=(handoff refused direct "done")
 failures=0
 combos=0
 
@@ -137,7 +137,7 @@ check() {
   chain="$(record_chain_count "${state}" "${id}" 2>/dev/null)"
   [[ -z "${chain}" || "${chain}" -le 2 ]] || why+=("P3 chain ${chain}")
   # P5: a Done that reached the ticket and a finished record leave no chain.
-  if [[ "${tr}" == done ]] && grep -q '^status: done$' "${vault}/Tickets/${id}.md" && ! record_has_run "${state}" "${id}"; then
+  if [[ "${tr}" == "done" ]] && grep -q '^status: done$' "${vault}/Tickets/${id}.md" && ! record_has_run "${state}" "${id}"; then
     [[ "${chain}" == 0 ]] || why+=("P5 chain ${chain} left after Done")
   fi
   # P6: a recorded handoff is not also refused.
@@ -181,7 +181,10 @@ run_combo() {
   label="$(find "${state}/runs/${id}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | head -1)"
   started_agents "${vault}" | wc -l >"${state}/.starts-before"
   in_run="$(record_has_run "${state}" "${id}" && echo yes || echo no)"
-  committed="$(f="${state}/transitions/${id}.edn"; [[ -e "${f}" ]] && bb -e "(println (if (= :handoff (get-in (clojure.edn/read-string (slurp \"${f}\")) [:apply :kind])) \"yes\" \"no\"))" 2>/dev/null || echo no)"
+  committed="$(
+    f="${state}/transitions/${id}.edn"
+    [[ -e "${f}" ]] && bb -e "(println (if (= :handoff (get-in (clojure.edn/read-string (slurp \"${f}\")) [:apply :kind])) \"yes\" \"no\"))" 2>/dev/null || echo no
+  )"
   snap="$({ grep -q "assignee::codex-sol" "${vault}/Boards/Task Board.md" && grep -q '^assignee: codex-sol$' "${vault}/Tickets/${id}.md" && echo codex-sol; } || echo other)"
   owner_op "${op}" "${vault}"
   for k in 1 2 3; do
