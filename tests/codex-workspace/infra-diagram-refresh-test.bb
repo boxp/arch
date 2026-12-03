@@ -779,6 +779,17 @@
     (write-json (str (:root s) "/live-candidate.json") {:schema 1 :ticket "BOXP-2" :facts ["live:ns:x"]})
     (is (not (zero? (:exit (accept s "BOXP-3")))) "先行票 BOXP-2 が開いている間は受け入れない (CD-02)")
     (is (fs/exists? (str (:root s) "/live-candidate.json")) "開いている別の票の旧候補は消さない")))
+(deftest netpol-artifact-format-boundary
+  (let [s (sandbox)
+        a "lolice:netpol:boxp926-compare/boxp926-compare-job[sel:app=='boxp926-compare']:egress:net:10.96.0.1/32,192.168.10.99/32:443,6443"
+        b "lolice:netpol:boxp926-compare/boxp926-compare-job[sel:app=='boxp926-compare']:egress:ns:kubernetes.io/metadata.name=='kube-system';sel:k8s-app=='kube-dns':53"
+        bad ["arch:app:bad'quote" "lolice:netpol:x[sel:x]:egress:a:53\nunsafe" "lolice:netpol:x[sel:x]:egress:<script>:53" "lolice:netpol:x[sel:x]:egress:`bad`:53" (str "lolice:netpol:" (apply str (repeat 301 "a")))]]
+    (tick s)
+    (iac! s 2 (into [a b] bad)) (tick s)
+    (is (str/includes? (ticket s "BOXP-2") a))
+    (is (str/includes? (ticket s "BOXP-2") b))
+    (is (str/includes? (ticket s "BOXP-2") "形式が合わず省いた差分 5 件"))
+    (doseq [x bad] (is (not (str/includes? (ticket s "BOXP-2") x))))))
 (deftest rejected-only-diff-is-filed
   (testing "形式検査で差分がすべて省かれても、件数と artifact の確認を票にする"
     (let [s (sandbox)]
