@@ -9436,7 +9436,8 @@
   [box run run-path checkouts]
   (or (when (fs/exists? run {:nofollow-links true}) (outside-checkout-hold run []))
       (run-busy-hold box)
-      (run! #(fs/delete-tree (fs/path box (str "c" %))) (range (count checkouts)))
+      ;; What is left of the run goes first: when it cannot all go, the
+      ;; checkouts are still whole and are put back with it.
       (when (fs/exists? run {:nofollow-links true})
         ;; rmdir(2) refuses anything but an empty directory.
         (let [removed (command-result ["find" (str run) "-depth" "-type" "d"
@@ -9444,7 +9445,8 @@
                                       {:timeout-seconds 600})]
           (when (or (not (zero? (:exit removed))) (fs/exists? run {:nofollow-links true}))
             (or (outside-checkout-hold run [])
-                (str "delete-failed " (one-line (:err removed)))))))))
+                (str "delete-failed " (one-line (:err removed)))))))
+      (run! #(fs/delete-tree (fs/path box (str "c" %))) (range (count checkouts)))))
 
 (defn lock-run-worktrees!
   "Locks the registration of every worktree of the run. Returns a hold reason, or nil."
@@ -10104,7 +10106,10 @@
             outside-hold #(when (and (= mode :done) (not held)
                                      (not-any? (fn [c] (= (str run-path) (str (:path c)))) checkouts))
                             (outside-checkout-hold run-path (map :path checkouts)))
-            done-hold (outside-hold)
+            ;; A process or mount in a done run is asked here as well, so a
+            ;; dry run reports what a real pass would keep.
+            done-hold (or (outside-hold)
+                          (when (and (= mode :done) (not held)) (run-busy-hold run-real)))
             final-hold (delay (outside-hold))
             branch (ticket-worktree-branch ticket-id run-id)
             branch-repos (distinct (keep (fn [{:keys [external-common-dir repo]}]

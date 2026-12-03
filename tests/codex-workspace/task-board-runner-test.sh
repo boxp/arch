@@ -4184,10 +4184,33 @@ EOF
   [[ -f "${ws}/BOXP-353/${old}/notes.txt" ]] || fail "expected an untracked file in a root checkout to remain"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-353/${old} reason=uncommitted-changes checkout=$"
 
+  # BOXP-354: a process working in a done run keeps it, and a dry run says so
+  # instead of counting the run as deleted.
+  write_prune_ticket "${vault}" BOXP-354 "done" 2020-01-01
+  co="$(add_prune_run "${state}" "${source}" BOXP-354 "${old}")"
+  mkdir -p "${ws}/BOXP-354/${old}/tmp"
+  (cd "${ws}/BOXP-354/${old}/tmp" && exec sleep 120) &
+  local busy354=$!
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" --dry-run >"${out}" ||
+    fail "dry-run prune-workspaces with a busy done run failed"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-354/${old} reason=process-active$"
+  if grep -q "^prune: delete ${ws}/BOXP-354/${old} (dry-run)$" "${out}"; then
+    fail "a dry run must not count a busy done run as deleted"
+  fi
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune-workspaces with a busy done run failed"
+  [[ -d "${co}" ]] || fail "expected a busy done run to remain"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-354/${old} reason=process-active$"
+  kill "${busy354}" 2>/dev/null || true
+  wait "${busy354}" 2>/dev/null || true
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune-workspaces after the process ended failed"
+  [[ ! -e "${ws}/BOXP-354/${old}" ]] || fail "expected the done run to go once its process ended"
+
   # BOXP-320..350: what changes between the last checks and the rename that
   # takes the run. Nothing but the inspected run is deleted, and a kept run is
   # back exactly as it was. Each change happens right before that rename.
-  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347 BOXP-348 BOXP-349 BOXP-350; do
+  for ticket in BOXP-320 BOXP-321 BOXP-322 BOXP-323 BOXP-324 BOXP-325 BOXP-326 BOXP-327 BOXP-328 BOXP-329 BOXP-330 BOXP-331 BOXP-332 BOXP-333 BOXP-334 BOXP-335 BOXP-336 BOXP-337 BOXP-338 BOXP-339 BOXP-340 BOXP-341 BOXP-342 BOXP-343 BOXP-345 BOXP-346 BOXP-347 BOXP-348 BOXP-349 BOXP-350 BOXP-355; do
     add_prune_run "${state}" "${source}" "${ticket}" "${old}" >/dev/null
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone"
     git clone -q "${source}" "${ws}/${ticket}/${old}/scratch/clone/nested"
@@ -4492,6 +4515,22 @@ EOF
       ;; is left, so the run goes away as usual.
       (assert (not (locked? "BOXP-349")))
       (assert (nil? (attempt "BOXP-349" (fn [_]))))
+      ;; BOXP-355: an empty directory that cannot be removed (its parent is
+      ;; not writable) keeps the run, and its checkouts are back whole.
+      (when (not= "root" (System/getProperty "user.name"))
+        (let [stuck (fs/path (run-of "BOXP-355") "tmp" "stuck")]
+          (try
+            (held "BOXP-355" (fn [run]
+                               (fs/create-dirs (fs/path run "tmp" "stuck" "empty"))
+                               (fs/set-posix-file-permissions (fs/path run "tmp" "stuck") "r-xr-xr-x"))
+                  "delete-failed")
+            (assert (fs/exists? (fs/path (run-of "BOXP-355") "scratch/clone/nested/.git")))
+            (assert (fs/exists? (fs/path stuck "empty")))
+            (usable "BOXP-355")
+            (finally (when (fs/exists? stuck) (fs/set-posix-file-permissions stuck "rwxr-xr-x"))))
+          (fs/delete-tree stuck)
+          (assert (nil? (attempt "BOXP-355" (fn [_]))))
+          (assert (not (fs/exists? (run-of "BOXP-355"))))))
       ;; Undisturbed runs go away, also one that is a checkout itself.
       (assert (nil? (attempt "BOXP-328" (fn [_]))))
       (git-prune!)
