@@ -2471,6 +2471,10 @@ test_review_same_p1_retry_count_survives_p2_changes() {
     for ((i = 1; i <= count; i++)); do
       message+=$'\nCODEX_REVIEW_FINDING: P2 | x | wording'
     done
+    # BOXP-935: a re-review must confirm every earlier finding Hn (up to H5 here).
+    for ((i = 1; i <= 6; i++)); do
+      message+=$'\nCODEX_REVIEW_PRIOR: H'"${i}"' | unverifiable | not checked by the fake'
+    done
     CODEX_FAKE_REVIEW_MESSAGE="${message}" review_severity_tick
   done
   assert_file_contains "${vault}/Tickets/BOXP-405.md" 'Retrying with Codex instruction 2/2'
