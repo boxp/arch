@@ -4181,6 +4181,30 @@ test_prune_workspaces() {
     fail "prune-workspaces after the process ended failed"
   [[ ! -e "${ws}/BOXP-354/${old}" ]] || fail "expected the done run to go once its process ended"
 
+  # BOXP-362: a file written outside the checkouts after the last check (here,
+  # while git removes the worktree) survives: past the checkouts only empty
+  # directories are removed, and a run with anything left stays where it is.
+  write_prune_ticket "${vault}" BOXP-362 "done" 2020-01-01
+  co="$(add_prune_run "${state}" "${source}" BOXP-362 "${old}")"
+  git clone -q "${source}" "${ws}/BOXP-362/${old}/scratch/clone"
+  git -C "${ws}/BOXP-362/${old}/scratch/clone" remote set-url origin git@github.com:boxp/example.git
+  mkdir -p "${ws}/BOXP-362/${old}/tmp/empty" "${tmp}/gitwrap"
+  printf '#!/usr/bin/env bash\nif [[ " $* " == *" worktree remove "* && -n "${LATE_WRITE:-}" ]]; then mkdir -p "$(dirname "${LATE_WRITE}")"; printf late >"${LATE_WRITE}"; fi\nexec %q "$@"\n' "$(command -v git)" >"${tmp}/gitwrap/git"
+  chmod +x "${tmp}/gitwrap/git"
+  PATH="${tmp}/gitwrap:${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" LATE_WRITE="${ws}/BOXP-362/${old}/evidence/late.txt" \
+    run_prune "${vault}" "${state}" >"${out}" || fail "prune-workspaces with a late outside write failed"
+  [[ "$(cat "${ws}/BOXP-362/${old}/evidence/late.txt" 2>/dev/null)" == late ]] ||
+    fail "expected a file written outside the checkouts during deletion to remain"
+  [[ ! -e "${ws}/BOXP-362/${old}/tmp" ]] || fail "expected empty directories of a kept run to go"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-362/${old} reason=outside-left path=evidence/late.txt$"
+  if grep -q "^prune: delete ${ws}/BOXP-362/${old}$" "${out}"; then
+    fail "a run with a file left must not be reported as deleted"
+  fi
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "second prune-workspaces after a late outside write failed"
+  [[ -f "${ws}/BOXP-362/${old}/evidence/late.txt" ]] || fail "expected the late file to stay on the next pass"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-362/${old} reason=outside-checkout path=evidence/late.txt$"
+
   # gh failures (auth, rate limit, network) are not treated as proof either way.
   write_prune_ticket "${vault}" BOXP-313 "done" 2020-01-01
   co="$(add_prune_run "${state}" "${source}" BOXP-313 "${old}")"

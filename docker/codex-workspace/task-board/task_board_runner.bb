@@ -9271,22 +9271,50 @@
   [run-real]
   (some #{"process-active" "mount-present"} [(stale-process-hold run-real)]))
 
+(defn remove-empty-dirs!
+  "Removes `dir` and the directories below it, deepest first, each only when
+  it is empty by then (rmdir). Files, symlinks and anything else are never
+  removed, so whatever appeared since the last check stays."
+  [dir]
+  (when (fs/directory? dir {:nofollow-links true})
+    (fs/walk-file-tree dir {:follow-links false
+                            :visit-file-failed (fn [_ _] :continue)
+                            :post-visit-dir (fn [d _]
+                                              (try (java.nio.file.Files/delete d)
+                                                   (catch java.io.IOException _ nil))
+                                              :continue)})))
+
 (defn delete-run-workspace!
-  "Returns nil on success or a hold reason when the run could not be removed."
+  "Returns nil on success or a hold reason when the run could not be removed.
+  Checkouts were vouched for by the checks and go as before (git worktree
+  remove, or delete-tree for a clone); past them only empty directories are
+  removed (BOXP-923). A run with anything left is kept where it is."
   [{:keys [affected-repos]} run-path checkouts]
   (or (some (fn [{:keys [path external-common-dir]}]
-              (when external-common-dir
-                (swap! affected-repos conj external-common-dir)
-                (let [removed (command-result
-                               ["git" "--git-dir" external-common-dir
-                                "worktree" "remove" "--force" (str path)]
-                               {:timeout-seconds 600})]
-                  (when-not (zero? (:exit removed))
-                    (str "worktree-remove-failed checkout=" path " " (one-line (:err removed)))))))
-            checkouts)
+              (if external-common-dir
+                (do
+                  (swap! affected-repos conj external-common-dir)
+                  (let [removed (command-result
+                                 ["git" "--git-dir" external-common-dir
+                                  "worktree" "remove" "--force" (str path)]
+                                 {:timeout-seconds 600})]
+                    (when-not (zero? (:exit removed))
+                      (str "worktree-remove-failed checkout=" path " " (one-line (:err removed))))))
+                (try
+                  (when (fs/exists? path {:nofollow-links true}) (fs/delete-tree path))
+                  nil
+                  (catch Exception e
+                    (str "delete-failed checkout=" path " " (one-line (.getMessage e)))))))
+            ;; Deepest first, so a clone nested in another goes before it.
+            (sort-by #(- (count (str (:path %)))) checkouts))
       (try
-        (fs/delete-tree run-path)
-        nil
+        (remove-empty-dirs! run-path)
+        (when (fs/exists? run-path {:nofollow-links true})
+          (let [left (volatile! nil)]
+            (fs/walk-file-tree run-path {:follow-links false
+                                         :visit-file (fn [p _] (vreset! left p) :terminate)})
+            (str "outside-left path="
+                 (if @left (str (fs/relativize run-path @left)) "."))))
         (catch Exception e
           (str "delete-failed " (one-line (.getMessage e)))))))
 
