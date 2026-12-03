@@ -967,4 +967,67 @@
       (iac! s 2 ["arch:app:x" "arch:app:y"]) (tick s)
       (is (= #{"+arch:app:x"} (set (open-claims s "BOXP-7"))))
       (is (= #{"+arch:app:y"} (set (open-claims s (first (remove #{"BOXP-7"} (open-ids s))))))))))
+;; ── BOXP-948 review 4: codex review P1 の再現
+(deftest recurred-diff-is-capped-again
+  (testing "一度解消した差分が再発したら、起票回数は解消した時点から数え直し、未解消の 2 票が閉じたら止める"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-2"))))
+      (iac! s 3 []) (tick s)
+      (is (= [] (residual-of s "BOXP-2")))
+      (doseq [[n rid] [[2 4] [3 5]]]
+        (iac! s rid ["arch:app:a"]) (tick s)
+        (is (= n (count (creates s))) (str "再発後の " (dec n) " 枚目"))
+        (tick s)
+        (close! s (first-open s)))
+      (iac! s 6 ["arch:app:a"]) (tick s)
+      (is (= 3 (count (creates s))) "再発後の 3 枚目を作らない")
+      (is (= "suppressed" (:last-result (state s)))))))
+(deftest restored-filed-count-survives-later-failure
+  (testing "停止後に戻した起票回数は、同じ tick で別の差分の起票に失敗しても失わない"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (close! s "BOXP-2")
+      (iac! s 3 ["arch:app:a"])
+      (let [before (slurp (str (:root s) "/state.edn"))]
+        (tick s)
+        (is (= 2 (count (creates s))))
+        (let [o (edn/read-string (slurp (str (:root s) "/open/" (first-open s) ".edn")))]
+          (spit (str (:root s) "/state.edn") before)
+          (spit (str (:root s) "/open/pending.edn") (pr-str {:key (:key o) :claims (:claims o) :filed 2 :before ["BOXP-2"]}))))
+      (iac! s 4 ["arch:app:a" "arch:app:b"])
+      (spit (str (:d s) "/helper-fail") "")
+      (is (not (zero? (:exit (tick s)))))
+      (fs/delete (str (:d s) "/helper-fail"))
+      (close! s "BOXP-3")
+      (iac! s 5 ["arch:app:a"]) (tick s)
+      (is (= 2 (count (creates s))) "A の 3 枚目を作らない")
+      (is (= "suppressed" (:last-result (state s)))))))
+(deftest deploy-is-serialized-across-tickets
+  (let [lineage "/Projects/lolice-infrastructure-lineage/"
+        lock (fn [s] (str (:d s) "/cache/publish.lock"))]
+    (testing "stage の後に正本が変わっていたら、配備の前に止めて本番を巻き戻さない"
+      (let [s (publish-sandbox)]
+        (run (:penv s) "bb" publish "build" "BOXP-9")
+        (spit (str (:vault s) lineage "data/a.edn") "published by another ticket")
+        (let [r (run (:penv s) "bb" publish "deploy" "BOXP-9")]
+          (is (not (zero? (:exit r))))
+          (is (str/includes? (:err r) "changed since stage")))))
+    (testing "別の票が配備から promote までの間なら、配備を始めない"
+      (let [s (publish-sandbox)]
+        (spit (str (:vault s) "/Tickets/BOXP-8.md") "---\nstatus: in-progress\n---\n")
+        (spit (lock s) "BOXP-8")
+        (run (:penv s) "bb" publish "build" "BOXP-9")
+        (let [r (run (:penv s) "bb" publish "deploy" "BOXP-9")]
+          (is (not (zero? (:exit r))))
+          (is (str/includes? (:err r) "another ticket is publishing: BOXP-8")))
+        (mark-deployed! s)
+        (is (not (zero? (:exit (run (:penv s) "bb" publish "promote" "BOXP-9")))))
+        (testing "保持している票が done なら引き継ぎ、promote の完了で手放す"
+          (close! s "BOXP-8")
+          (spit (str (:vault s) "/Tickets/BOXP-8.md") "---\nstatus: done\n---\n")
+          (let [r (run (:penv s) "bb" publish "promote" "BOXP-9")] (is (zero? (:exit r)) (:err r)))
+          (is (not (fs/exists? (lock s)))))))))
 (let [{:keys [pass fail error]} (run-tests)] (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))

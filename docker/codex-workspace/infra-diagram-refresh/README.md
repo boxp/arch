@@ -29,6 +29,7 @@ lineage 図、全体図、portfolio のサムネイルを実構成に追従さ�
 3. `publish.bb prepare-tools` のあと `publish.bb stage BOXP-N` を実行します。`~/.cache/infra-diagram-refresh/staging/BOXP-N/` に複製と最新の snapshot ができます。`Projects/*/data/*.edn` は、ここで直します。根拠の無い要素は足しません。
 4. `publish.bb build BOXP-N` を実行します。根拠の検査、表記の検査、実ブラウザの検査、サムネイルの生成を通します。
 5. `publish.bb deploy BOXP-N` のあと `publish.bb promote BOXP-N` を実行します。配備は両図の Worker と portfolio の stage と本番で、公開境界を実 URL で確かめます。portfolio 本番は `deploy-portfolio.yml` が stage に続けて配備し、実 URL が build と一致しなければ前の版へ戻します (BOXP-539)。promote で vault の正本が新版になります。
+   配備から promote の完了までは 1 票だけが進めます (`~/.cache/infra-diagram-refresh/publish.lock`)。別の票が保持していれば deploy と promote は止まります。stage の後に別の票が正本を更新していれば、deploy は配備の前に止まり、公開済みの版を古い staging で巻き戻しません。その場合は stage からやり直します。
 6. 基準の更新を通常の PR にします (コミット対象が無い場合は下の注記のとおり PR を作りません)。下のコマンドで作ったファイルと、反映があれば `apps/portfolio/public/diagrams/lolice-lineage.webp` を入れます。CI と review gate を通して merge します。
    基準はこの票の担当分だけ進めます。他の票が担当する差分と、監査の途中に入った変更を基準へ入れないためです。
 
@@ -78,6 +79,8 @@ public repo (arch、lolice) の IaC にある要素と既に公開済みの要�
 | 検査か render の失敗 | staging で止まり、配信中の図と vault は変わりません | staging を直して build からやり直します |
 | build の後に staging を変えた | deploy と promote が止まります。検査していない内容を配備や正本にしません | `publish.bb build` からやり直します |
 | 配備の失敗 | 前回の Worker が配信を続けます。配備用の secret は消します | `publish.bb deploy` をやり直します。配備済みの図は飛ばします |
+| 別の票が配備から promote の途中 | `another ticket is publishing` で deploy と promote が止まり、配信と正本は変わりません。保持している票が done になるか票の Markdown が消えれば引き継ぎます | その票の promote の完了か done を待ちます |
+| stage の後に別の票が正本を更新した | deploy が配備の前に止まり、公開済みの版を巻き戻しません | `publish.bb stage` からやり直します |
 | PR か CI の失敗 | 基準は進まず、次の run も同じ差分を出します | PR を直します |
 | 再起動 | tick は state、票ごとの担当 (`open/`) とチケットの marker から再開します。同じ回の再試行は未割当の差分と key が同じなので、既存の票を採用して二重に起票しません。staging は home に残ります | 不要です |
 | 前の票が配備の検証などで止まっている | 止まった票の担当と記録はそのまま残り、新しい回の差分は別の票になります。新しい票は担当分だけで完了でき、止まった票の差分は基準に入りません | 止まった票の原因を個別に解きます |
@@ -87,7 +90,7 @@ public repo (arch、lolice) の IaC にある要素と既に公開済みの要�
 | 起票の失敗 | state を保存しないので、次の tick が同じ回をやり直します。起票回数も進みません | 不要です |
 | vault の `Tickets` が見えない | tick は何も保存せずに失敗します。担当、旧 `:active`、CI run の読取は変わりません | vault の同期を確認します |
 | 受入前に作られた CI run を受入後に読んだ | 受入後の確認にならないので、受入した票の担当で新しい票を作りません | 不要です |
-| 同じ差分のチケットが 2 回続けて閉じても基準が進まない (受入後の比較で解消した回は数えません) | 自動起票を止め、Backlog に通知カードを置きます | 基準を直してから `refresh.bb accept --ticket <その差分を担当する票>`、または state の `:suppressed` を消します |
+| 同じ差分のチケットが 2 回続けて閉じても基準が進まない (受入後の比較で解消を確かめた時点で数え直します。解消済みの差分が再発したら、そこから 2 回で止めます) | 自動起票を止め、Backlog に通知カードを置きます | 基準を直してから `refresh.bb accept --ticket <その差分を担当する票>`、または state の `:suppressed` を消します |
 | tick の前に複数の run が完了した、または ID の順と完了の順が違う | 読んだ run の ID を記録し、未読の run を古い順にすべて読みます。後から完了した古い run も読み、その失敗は報告します。古い run の成功は新しい run の差分を巻き戻しません。同じ tick で失敗の後に成功を読んでも、失敗を報告します。後から完了した canary が通常 run の差分や失敗を隠しません | 不要です |
 | tick が長く止まり、その間に 30 件より多くの run が完了した | 未完了だった最小の run、または前回見た最大の run まで遡れるよう、一覧の取得件数を 1000 件まで倍に増やします。1000 件でも届かなければ、読めなかった範囲を `ci:run-backlog` の異常としてチケットにします | workflow の run 一覧で範囲内の失敗を確認します |
 | CI の成功が 36 時間無い | 欠測として異常のチケットを作ります | workflow の状態を確認します |

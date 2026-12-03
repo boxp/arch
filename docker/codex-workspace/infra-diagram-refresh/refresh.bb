@@ -505,7 +505,7 @@
                 (not= key (get-in s [:suppressed :key]))
                 (assoc :suppressed {:key key :ticket previous :notice (create-suppressed-notice! key previous)}))
               (file! (update-in s [:filed key] (fnil inc 1))))
-            (file! (update-in s [:filed key] (fnil identity 1)))))))))
+            (file! (update-in s [:filed key] (fnil #(max 1 %) 1)))))))))
 
 (defn with-lock [f]
   (fs/create-dirs (root))
@@ -533,9 +533,11 @@
 (defn observe-residuals
   "受入後の成功した比較が来るたびに、票の担当のうち差分に残る項目を比較元ごとに記録する。
   別の票の accept が共有の比較結果を消しても、記録した結果は消えない。
-  担当がすべて解消したと確かめた票の key は、起票回数を戻す (起票上限は未解消のまま続いた回数で数える)。"
+  担当がすべて解消したと確かめた票の key は、解消を確かめた tick で 1 度だけ起票回数を 0 に戻す
+  (起票上限は最後の解消から未解消のまま続いた回数で数える。解消済みの票が残っても、再発後の回数は消さない)。"
   [s]
   (let [items (set (signal-items (signals s)))
+        was-resolved (set (keep #(when (:resolved %) (:ticket %)) (:accepted s)))
         s (update s :accepted
                   (fn [xs]
                     (mapv (fn [a]
@@ -546,9 +548,9 @@
                                       (and (seq live-claims) (live-verified? s a)) (assoc :live-residual (vec (filter items live-claims))))]
                               (cond-> a (= [] (residual s a)) (assoc :resolved true))))
                           xs)))
-        resolved (keep #(when (and (:resolved %) (:key %)) (:key %)) (:accepted s))]
+        resolved (keep #(when (and (:resolved %) (:key %) (not (was-resolved (:ticket %)))) (:key %)) (:accepted s))]
     (cond-> s
-      (seq resolved) (update :filed #(apply dissoc % resolved))
+      (seq resolved) (update :filed #(merge % (zipmap resolved (repeat 0))))
       (some #(= (get-in s [:suppressed :key]) %) resolved) (assoc :suppressed nil))))
 
 (defn residual
@@ -613,8 +615,11 @@
             s0 (cond-> s0 (nil? (:started-at s0)) (assoc :started-at (str (now))))
             ;; 旧 state の処理中票は、今回の入力を読む前の差分を担当として移す
             s0 (migrate-legacy s0)
-            ;; 前の tick が起票後 state を保存する前に止まっていれば、担当と起票回数を戻す
-            s0 (restore-pending! s0)
+            ;; 前の tick が起票後 state を保存する前に止まっていれば、担当と起票回数を戻す。
+            ;; 戻した回数は、この tick の起票が pending を上書きする前に state へ保存し、pending を消す。
+            s0 (if (fs/exists? (pending-path))
+                 (let [r (restore-pending! s0)] (write-state! r) (fs/delete-if-exists (pending-path)) r)
+                 s0)
             before-live (get-in s0 [:live :attempted-at])
             s1 (observe-residuals (observe-live (observe-ci s0)))
             ;; canary は状態の確認だけ。前の未解決の差分を再起票や集約へ回さない。
