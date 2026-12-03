@@ -841,5 +841,45 @@
         (is (= 3 (:gaps (review-history-breakdown h {:prior {} :findings []}))))
         (is (not (re-find #"R1[^\n]*clean" md)))))))
 
+(deftest sas-url-signature-is-redacted
+  ;; spec rule 8 (twelfth re-review): signature/key query values of a URL are redacted.
+  (let [url "https://a.blob.core.windows.net/c/b?sv=2024-01-01&sp=r&sig=SYNTH%2Fabc%3D"
+        aws "https://s3.test/o?X-Amz-Credential=AKSYNTH%2F1&X-Amz-Signature=deadbeef01&x=1"
+        md (review-history-md {:runs [{:label "R1" :run-id r1 :head head-a :verdict "issues"
+                                       :items [{:id "H1" :severity "P1" :location "a.bb:1" :description (str "漏れる " url)}]}]
+                               :gaps []}
+                              {:head head-now})]
+    (is (str/includes? md "?sv=2024-01-01&sp=r&sig=[REDACTED]"))
+    (is (not (str/includes? md "SYNTH%2Fabc")))
+    (is (not (re-find #"AKSYNTH|deadbeef01" (redact-secret-text aws))))))
+
+(deftest every-case-variant-artifact-of-a-run-is-read
+  ;; spec rule 8 (twelfth re-review): artifacts whose names differ only in case are all read.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (let [d (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | 境界値\n"
+                                   :summary {:review-gate {:ok? false :gate :codex-review :url pr :head head-a}}})]
+        (spit (str (fs/path d "codex-review-Boxp__arch-100.md")) "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.bb:2 | 命名\n")
+        (let [h (review-history (str run) pr "BOXP-1")]
+          (is (= [r1 r1] (mapv :run-id (:runs h))))
+          (is (= #{"境界値" "命名"} (set (map :description (mapcat :items (:runs h))))))
+          (is (= ["H1" "H2"] (mapv :id (mapcat :items (:runs h))))))))))
+
+(deftest unknown-reviewed-head-is-a-gap
+  ;; spec rule 8 (twelfth re-review): a run whose reviewed head is unknown is a gap even with issues.
+  (with-env ""
+    (fn [{:keys [runs run]}]
+      (write-run! runs r1 {:review "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.bb:1 | 壊れる\n"
+                            :summary {:review-gate {:ok? false :gate :codex-review :url pr :head nil}}})
+      (write-run! runs r2 {:review "CODEX_REVIEW_RESULT: clean\n"})
+      (let [h (review-history (str run) pr "BOXP-1")
+            gaps (into {} (map (juxt :run-id :reason) (:gaps h)))]
+        (is (= "issues" (:verdict (first (:runs h)))))
+        (is (= 1 (count (:items (first (:runs h))))))
+        (is (= "審査した版を確定できない" (gaps r1)))
+        ;; one gap per run: the gate-unknown reason wins for r2
+        (is (= "summary にこの PR のゲート記録が無い（ゲート判定不明）" (gaps r2)))
+        (is (= 2 (:gaps (review-history-breakdown h {:prior {} :findings []}))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

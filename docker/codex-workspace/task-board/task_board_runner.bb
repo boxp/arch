@@ -3989,6 +3989,9 @@
                   ;; BOXP-935: a URL userinfo as a whole (scheme://user:password@host, and a
                   ;; token alone as in scheme://<token>@host).
                   (str/replace #"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@" "$1[REDACTED]@")
+                  ;; BOXP-935 (twelfth re-review): signed-URL query values (Azure SAS sig,
+                  ;; X-Amz-Signature/Credential, X-Goog-Signature, any *key*/*token*/... name); the name stays.
+                  (str/replace #"(?i)([?&;][a-z0-9_.-]*(?:sig|signature|token|key|secret|credential|password|auth)[a-z0-9_.-]*=)[^&\s#\"'<>]+" "$1[REDACTED]")
                   ;; Authorization header in any shape: the name may be prefixed (HTTP_, Proxy-) and
                   ;; closed by a quote (JSON, escaped JSON), separated by ':' or '='; a quoted value is
                   ;; redacted through its closing quote; an unquoted one with any auth scheme word (not a fixed
@@ -4641,12 +4644,15 @@
   (or (some (fn [[u h]] (when (review-history-same-pr? pr-url u) h)) (:checked-pr-heads gate))
       (when (review-history-same-pr? pr-url (:url gate)) (:head gate))))
 
-(defn- review-history-artifact
-  "The review artifact of a run directory, its name compared without case."
+(defn- review-history-artifacts
+  "Every review artifact of a run directory whose name matches without case, in name
+  order (twelfth re-review: one gate may review the same PR under two URL spellings)."
   [run-path artifact]
   (let [want (str/lower-case artifact)]
-    (some #(when (and (= want (str/lower-case (str (fs/file-name %)))) (fs/regular-file? %)) %)
-          (fs/list-dir run-path))))
+    (->> (fs/list-dir run-path)
+         (filter #(and (= want (str/lower-case (str (fs/file-name %)))) (fs/regular-file? %)))
+         (sort-by #(str (fs/file-name %)))
+         vec)))
 
 (defn review-history-noted-runs
   "Run IDs that the ticket Notes record as a review of `pr-url`, each with its head."
@@ -4721,10 +4727,13 @@
                               unjudged (when (and (= :codex-review (:gate gate)) (review-history-same-pr? pr-url (:url gate)))
                                          (some-> (:review-judgment-failure gate) str not-empty))
                               ;; Eighth re-review: an unlistable run directory is a gap, never nil.
-                              art (try (review-history-artifact rp artifact)
-                                       (catch Exception e
-                                         (log! (str "review history: run " run-id " directory unreadable: " (.getMessage e)))
-                                         ::unlistable))]
+                              arts (try (not-empty (review-history-artifacts rp artifact))
+                                        (catch Exception e
+                                          (log! (str "review history: run " run-id " directory unreadable: " (.getMessage e)))
+                                          [::unlistable]))
+                              ;; Twelfth re-review: every case variant is read, each as its own version.
+                              art (or arts [nil])]
+                        art art
                         :when (or art summary-unreadable (review-history-reviewed-pr? gate pr-url))]
                     ;; One unreadable run is a gap of its own; it never empties the rest.
                     (merge {:run-id run-id :head (review-history-head gate pr-url) :unjudged unjudged
@@ -4775,6 +4784,10 @@
           runs (mapv #(cond-> % (nil? (:head %)) (assoc :head (noted-head (:run-id %)))) runs)
           scanned (map #(cond-> % (nil? (:head %)) (assoc :head (noted-head (:run-id %)))) scanned)
           gaps (concat
+                ;; Twelfth re-review: a run whose reviewed head is unknown is a gap even with
+                ;; issues; listed first, so another reason of the same run replaces it.
+                (for [r runs :when (nil? (:head r))]
+                  {:run-id (:run-id r) :head nil :reason "審査した版を確定できない"})
                 (for [{:keys [run-id head text summary-unreadable]} scanned :when (nil? text)]
                   {:run-id run-id :head head
                    :reason (if summary-unreadable "summary を読めない" "summary に審査の記録があるが成果物が無い")})
