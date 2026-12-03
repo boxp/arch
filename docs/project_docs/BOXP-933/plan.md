@@ -9,7 +9,7 @@
 ## 方針
 
 - unit（`gate-failure-budget-max`）を 10 → 20 にする。式・N の数え方（持ち主・除外・Notes だけの PR は数えない）・
-  `max(1, N)`（PR 未作成でも 1 件分）・旧 grant の下限・追加 grant・停滞レビュー補充（量は基本枠 = unit × max(1, N)）は変えない。
+  `max(1, N)`（PR 未作成でも 1 件分）・旧 grant の下限・追加 grant・停滞レビュー補充（残枠を基本枠 = unit × max(1, N) まで戻す差額だけを加算。例: N = 1 で 15/20 なら補充 15）は変えない。
 - 環境変数 `CODEX_TASK_BOARD_GATE_FAILURE_BUDGET` は従来どおり下げる方向だけ（上限 20 に clamp）。
 - PR ごとの旧上限（監査のみ、停止に使わない、BOXP-450）は「旧上限」の意味を保つため min(10, unit) + PR grant のまま。
 - 停止報告（Notes・通知）と `gate-budget-status` は同じ計算を使うので、`PR数N=1×20` のように新しい値を自動で表示する。
