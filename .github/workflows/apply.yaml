@@ -140,7 +140,9 @@ jobs:
           secrets: '{}'
 
       - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
-        if: steps.setup.outputs.aws_assume_role_arn != ''
+        # R9 (spec section 7): tfaction v2.3.5 terraform-init does not read skip_terraform,
+        # so no credential or Terraform step runs for a skip-labeled target.
+        if: matrix.target.skip_terraform != true && steps.setup.outputs.aws_assume_role_arn != ''
         with:
           role-to-assume: ${{ steps.setup.outputs.aws_assume_role_arn }}
           role-session-name: ${{ steps.setup.outputs.aws_role_session_name }}
@@ -149,7 +151,7 @@ jobs:
       # Google Cloud targets (terraform/google/**, BOXP-892) authenticate with
       # Workload Identity Federation only; no service account key is stored.
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        if: steps.setup.outputs.gcp_service_account != ''
+        if: matrix.target.skip_terraform != true && steps.setup.outputs.gcp_service_account != ''
         with:
           workload_identity_provider: ${{ steps.setup.outputs.gcp_workload_identity_provider }}
           service_account: ${{ steps.setup.outputs.gcp_service_account }}
@@ -175,6 +177,7 @@ jobs:
             ["${{github.event.repository.name}}"]
 
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
+        if: matrix.target.skip_terraform != true
         with:
           action: terraform-init
           github_token: ${{ steps.apply_token.outputs.token }}
@@ -183,6 +186,7 @@ jobs:
           secrets: '{}'
 
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
+        if: matrix.target.skip_terraform != true
         with:
           action: apply
           github_token: ${{ steps.apply_token.outputs.token }}
@@ -232,9 +236,10 @@ jobs:
   # BOXP-937 stage 3 PR-A (design BOXP-934 5.3.2). TEMPORARY: remove this job in PR-E.
   # Creates the read only Tailscale identity for pull_request plans once, after PR-B is
   # merged with the skip:terraform/tailscale/lolice label (so the normal apply job does
-  # not run terraform for this target). Before any privileged step it requires the pushed
-  # change to be only the append of that identity and its .id output (R0,
-  # .github/scripts/tailscale-oneshot-source-check.sh). It then plans with main's code, applies the saved plan
+  # not run terraform for this target: its credential, init and apply steps are gated by
+  # R9). Before any privileged step it requires the pushed change to be only the append
+  # of that identity and its .id output (R0, .github/scripts/tailscale-oneshot-source-check.sh).
+  # It then plans with main's code, applies the saved plan
   # only when the plan creates exactly that identity and its output and nothing else
   # (.github/scripts/tailscale-oneshot-plan-check.sh, spec section 7), and prints the
   # non-secret client ID from the state to the job summary (also on a noop rerun, R8).
