@@ -39,13 +39,6 @@
   (if (fs/exists? (manifest-path ticket))
     (edn/read-string (slurp (manifest-path ticket)))
     (die "not staged:" ticket)))
-(defn spit-new!
-  "既にあれば FileAlreadyExistsException。中身は一時ファイルから書かず、作成と同時に書く。"
-  [path text]
-  (with-open [w (java.nio.file.Files/newBufferedWriter
-                 (fs/path path) java.nio.charset.StandardCharsets/UTF_8
-                 (into-array java.nio.file.OpenOption [java.nio.file.StandardOpenOption/CREATE_NEW java.nio.file.StandardOpenOption/WRITE]))]
-    (.write w (str text))))
 (defn save-manifest! [ticket m]
   (spit (str (manifest-path ticket) ".tmp") (pr-str m))
   (fs/move (str (manifest-path ticket) ".tmp") (manifest-path ticket) {:replace-existing true :atomic-move true}))
@@ -197,36 +190,9 @@
       (save-manifest! ticket (assoc m :built hashes :built-digests (staged-digests ticket) :deployed {} :verified false))
       (println "built" hashes))))
 
-;; ── 票をまたぐ配備の直列化 (BOXP-948)
-;; 票は回ごとに別なので、複数の票が同時に配備へ進みうる。A の staging が古いまま B の配備と promote の後に
-;; A が配備すると、B の公開済みの版を巻き戻す。配備から promote の完了までを 1 票に限り、配備の前に正本を確かめる。
-(defn publish-lock-path [] (str (fs/path (cache-root) "publish.lock")))
-
-(defn holder-released?
-  "保持している票が done か、票の Markdown が消えていれば引き継げる。vault の Tickets が見えなければ引き継がない。"
-  [holder]
-  (let [dir (fs/path (vault) "Tickets") f (fs/path dir (str holder ".md"))]
-    (and (fs/exists? dir)
-         (or (not (fs/exists? f))
-             (= "done" (some-> (re-find #"(?m)^status:\s*(\S+)" (slurp (str f))) second))))))
-
-(defn acquire-publish-lock! [ticket]
-  (fs/create-dirs (cache-root))
-  (let [p (publish-lock-path)]
-    (loop [n 0]
-      (if (try (spit-new! p ticket) true (catch java.nio.file.FileAlreadyExistsException _ false))
-        :acquired
-        (let [holder (str/trim (slurp p))]
-          (cond
-            (= holder ticket) :held
-            (and (zero? n) (seq holder) (holder-released? holder)) (do (fs/delete-if-exists p) (recur 1))
-            :else (die "another ticket is publishing:" holder "(その票の promote の完了か done を待つ)")))))))
-
-(defn release-publish-lock! [ticket]
-  (let [p (publish-lock-path)]
-    (when (and (fs/exists? p) (= ticket (str/trim (slurp p))))
-      (fs/delete p))))
-
+;; ── 正本の確認 (BOXP-948)
+;; 票は回ごとに別なので、A の stage 後に B が配備と promote を済ませることがある。A の古い staging で配備すると
+;; B の公開済みの版を巻き戻すので、deploy の前にも正本を確かめる。票をまたぐ配備の直列化は別 PR (TLA+ で検査してから)。
 (defn assert-vault-unchanged!
   "stage の後に別の作業が正本を変えていたら止める。完了後のやり直しと、途中で止まった promote の再開は許す。
   片方の図だけ更新して止まらないよう、全ての図を検査してから進む。"
@@ -317,7 +283,6 @@
   (let [m (manifest ticket) hashes (:built m)]
     (when-not hashes (die "not built:" ticket))
     (assert-staged-unchanged! ticket m)
-    (acquire-publish-lock! ticket)
     ;; 別の票が配備と promote を済ませた後なら、古い staging で本番を上書きしない
     (assert-vault-unchanged! m)
     (doseq [{:keys [id] :as d} diagrams]
@@ -355,8 +320,6 @@
       (when-not (and (:verified m) (get-in m [:built id]) (= (get-in m [:built id]) (get-in m [:deployed id])))
         (die "not deployed and verified:" id)))
     (assert-staged-unchanged! ticket m)
-    ;; 別の票の配備中は正本を変えない
-    (acquire-publish-lock! ticket)
     ;; HTML が同じでも data、src、tools の変更は正本へ入れるので、全体の hash で比べる。
     (assert-vault-unchanged! m)
     (doseq [{:keys [id project html]} diagrams
@@ -388,8 +351,6 @@
           snap (str (fs/path (stage-dir ticket) "Projects/lolice-infrastructure-lineage/data/live-snapshot.json"))]
       (sh {} "bb" refresh "live-candidate" "--ticket" ticket snap)
       (sh {} "bb" refresh "mark-published" ticket))
-    ;; 正本と配信が同じ版になったので、次の票の配備を許す
-    (release-publish-lock! ticket)
     (println "promoted" ticket)))
 
 (when (= *file* (System/getProperty "babashka.file"))

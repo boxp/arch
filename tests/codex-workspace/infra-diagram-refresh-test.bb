@@ -8,6 +8,11 @@
 (defn write-json [p x] (spit (str p) (json/generate-string x)))
 (defn read-json [p] (json/parse-string (slurp (str p)) true))
 (defn run [env & args] @(p/process (vec args) {:out :string :err :string :extra-env env}))
+(defn sandbox-at
+  "作業ディレクトリ d の sandbox。停止点の試験で途中の状態を別の d へ複製して続ける。"
+  [d]
+  (let [vault (str d "/vault") root (str d "/root") bin (str d "/bin")]
+    {:d d :vault vault :root root :env {"FAKE" d "CODEX_TASK_BOARD_VAULT" vault "INFRA_DIAGRAM_REFRESH_ROOT" root "INFRA_DIAGRAM_REFRESH_NOW" "2026-11-05T01:00:00Z" "INFRA_DIAGRAM_REFRESH_COLLECT_LIVE" (str d "/live") "TASK_BOARD_HELPER" (str d "/helper.bb") "PATH" (str bin ":" (System/getenv "PATH"))}}))
 (defn sandbox []
   (let [d (str (fs/create-temp-dir)) vault (str d "/vault") root (str d "/root") bin (str d "/bin")]
     (doseq [x [vault root bin (str vault "/Tickets")]] (fs/create-dirs x))
@@ -20,7 +25,7 @@
     (write-json (str root "/live-baseline.json") {:schema 1 :facts (mapv #(str "live:ns:ns" %) (range 60))})
     (write-json (str d "/run.json") [{:databaseId 1 :conclusion "success" :status "completed" :event "schedule" :headBranch "main" :createdAt "2026-11-05T00:00:00Z" :headSha "abc" :url "https://example.test/run/1"}])
     (write-json (str d "/result.json") {:status "no-change" :added [] :removed [] :new_categories []})
-    {:d d :vault vault :root root :env {"FAKE" d "CODEX_TASK_BOARD_VAULT" vault "INFRA_DIAGRAM_REFRESH_ROOT" root "INFRA_DIAGRAM_REFRESH_NOW" "2026-11-05T01:00:00Z" "INFRA_DIAGRAM_REFRESH_COLLECT_LIVE" (str d "/live") "TASK_BOARD_HELPER" (str d "/helper.bb") "PATH" (str bin ":" (System/getenv "PATH"))}}))
+    (sandbox-at d)))
 (def clock (atom 0))
 (defn tick [s] (run (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (swap! clock inc)))) "bb" refresh "tick"))
 (defn calls [s] (if (fs/exists? (str (:d s) "/calls")) (str/split-lines (slurp (str (:d s) "/calls"))) []))
@@ -30,8 +35,12 @@
 (def changed {:status "changed" :added ["arch:app:example"] :removed [] :new_categories ["arch:app:example"] :fingerprint (apply str (repeat 64 "a"))})
 (defn ticket [s id] (let [f (str (:vault s) "/Tickets/" id ".md")] (if (fs/exists? f) (slurp f) "")))
 (defn close! [s id] (let [f (str (:vault s) "/Tickets/" id ".md")] (spit f (str/replace (slurp f) "status: ready" "status: done"))))
-(defn open-ids [s] (vec (sort (map #(str/replace (str (fs/file-name %)) #"\.edn$" "") (fs/glob (str (:root s) "/open") "BOXP-*.edn")))))
+(defn status-json [s] (json/parse-string (:out (run (:env s) "bb" refresh "status")) true))
+(defn open-ids
+  "担当を持つ票 (done でない票と、受入後の確認待ちの票)。"
+  [s] (vec (sort (map :ticket (:open (status-json s))))))
 (defn first-open [s] (first (open-ids s)))
+(defn accepted? [s id] (fs/exists? (str (:root s) "/accepted/" id ".edn")))
 (deftest refresh-lifecycle
   (let [s (sandbox)]
     (is (zero? (:exit (tick s)))) (is (empty? (calls s))) (is (str/includes? (slurp (str (:root s) "/status.md")) "no-change"))
@@ -56,7 +65,9 @@
     (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-2"))))
     (testing "live を担当しない票の候補は、live の基準を変えない"
       (is (= (mapv #(str "live:ns:ns" %) (range 60)) (:facts (read-json (str (:root s) "/live-baseline.json"))))))
-    (is (= ["BOXP-3"] (open-ids s)))))
+    (testing "受け入れた票も done になるまで担当を持つ"
+      (is (accepted? s "BOXP-2"))
+      (is (= ["BOXP-2" "BOXP-3"] (open-ids s))))))
 (deftest stale-live-candidate-does-not-move-baseline
   (testing "別の票の候補と、票の無い候補は基準へ入らない"
     (doseq [cand [{:schema 1 :ticket "BOXP-1" :facts ["live:ns:stale"]} {:schema 1 :facts ["live:ns:stale"]}]]
@@ -609,57 +620,80 @@
       (is (= "ci:run-backlog" (get-in (state s) [:ci :failure :key])))
       (is (str/includes? (ticket s "BOXP-2") "遡れず")))))
 ;; ── BOXP-948: 1 回 1 票 (仕様: vault Projects/infra-diagram-refresh/spec.md)
+;; 期待値は仕様の決まりと例の表から書く。担当は票の Markdown の key と claims/<key>.edn から読む。
 (defn sha [x] (apply str (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes (pr-str x) "UTF-8")))))
 (defn iac! [s id added & [removed]]
   (write-json (str (:d s) "/run.json") [{:databaseId id :conclusion "success" :status "completed" :event "schedule" :headBranch "main"
                                          :createdAt (format "2026-11-%02dT00:00:00Z" (+ 5 id)) :headSha "abc" :url (str "https://example.test/run/" id)}])
   (result! s {:status (if (or (seq added) (seq removed)) "changed" "no-change") :added (vec added) :removed (vec (or removed []))
               :new_categories [] :fingerprint (sha [added removed])}))
-(defn open-claims [s id] (:claims (edn/read-string (slurp (str (:root s) "/open/" id ".edn")))))
+(defn ticket-keys [s id] (distinct (map second (re-seq #"infra-diagram-refresh-key: ([0-9a-f]{64})" (ticket s id)))))
+(defn read-edn-file [p] (when (fs/exists? p) (edn/read-string (slurp (str p)))))
+(defn open-claims [s id]
+  (set (concat (mapcat #(:claims (read-edn-file (str (:root s) "/claims/" % ".edn"))) (ticket-keys s id))
+               (:claims (read-edn-file (str (:root s) "/claims/legacy-" id ".edn"))))))
 (defn creates [s] (filter #(str/starts-with? % "create Ready") (calls s)))
-(defn accepted-claims [s id] (:claims (first (filter #(= id (:ticket %)) (:accepted (state s))))))
+(defn notices [s] (filter #(str/starts-with? % "create Backlog") (calls s)))
 (defn loose-rules
   "件数の少ない fixture で iac-baseline を試すため、収集異常の閾値だけを緩めた rules を使う。"
   [s]
   (let [f (str (:d s) "/rules-loose.edn")]
     (spit f (pr-str (assoc (edn/read-string (slurp rules)) :min-iac-facts 1 :max-removed-ratio 1.0)))
     (assoc (:env s) "INFRA_DIAGRAM_REFRESH_RULES" f)))
-(defn status-json [s] (json/parse-string (:out (run (:env s) "bb" refresh "status")) true))
 (defn residual-of [s id] (:residual (last (filter #(= id (:ticket %)) (:accepted (status-json s))))))
+(defn accept [s id] (run (:env s) "bb" refresh "accept" "--ticket" id))
 (deftest one-round-one-ticket
   (testing "仕様の表: 回ごとに未割当の差分だけを新しい票にする"
     (let [s (sandbox)]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
       (is (= ["BOXP-2"] (open-ids s)))
-      (is (= #{"+arch:app:a"} (set (open-claims s "BOXP-2"))))
+      (is (= #{"+arch:app:a"} (open-claims s "BOXP-2")))
       (iac! s 3 ["arch:app:a" "arch:app:b"]) (tick s)
       (is (= ["BOXP-2" "BOXP-3"] (open-ids s)))
-      (is (= #{"+arch:app:b"} (set (open-claims s "BOXP-3"))))
+      (is (= #{"+arch:app:b"} (open-claims s "BOXP-3")))
       (is (= "filed" (:last-result (state s))))
       (is (not-any? #(str/starts-with? % "append-note") (calls s)) "古い票へ追記しない")
       (testing "同じ差分の次の回は already-queued"
         (iac! s 4 ["arch:app:a" "arch:app:b"]) (tick s)
         (is (= 2 (count (creates s)))) (is (= "already-queued" (:last-result (state s)))))
-      (testing "起票の直後に止まった再試行は、key で票を見つけて採用する"
-        (fs/delete (str (:root s) "/open/BOXP-3.edn")) (fs/delete (str (:root s) "/state.edn"))
+      (testing "起票の後に state を失った再試行は、票の key から担当を引いて二重に起票しない"
+        (fs/delete (str (:root s) "/state.edn"))
         (tick s)
         (is (= 2 (count (creates s))))
-        (is (= ["BOXP-2" "BOXP-3"] (open-ids s)))
-        (is (= #{"+arch:app:b"} (set (open-claims s "BOXP-3")))))
+        (is (= ["BOXP-2" "BOXP-3"] (open-ids s))))
       (testing "閉じた票の担当は手放し、残った差分は次の回の票になる"
         (close! s "BOXP-2")
         (iac! s 5 ["arch:app:a" "arch:app:b"]) (tick s)
         (is (= 3 (count (creates s))))
         (is (= ["BOXP-3" "BOXP-4"] (open-ids s)))
-        (is (= #{"+arch:app:a"} (set (open-claims s "BOXP-4"))))))))
+        (is (= #{"+arch:app:a"} (open-claims s "BOXP-4")))))))
+(deftest claims-are-written-before-the-ticket
+  (testing "起票の後、state 保存の前に止まり、再開までに差分が増えても、起票済みの差分を二重に起票しない (決まり 3)"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"])
+      (is (not (zero? (:exit (run (assoc (:env s) "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER" "create") "bb" refresh "tick")))))
+      (is (= 1 (count (creates s))))
+      (iac! s 3 ["arch:app:a" "arch:app:b"]) (tick s)
+      (is (= 2 (count (creates s))))
+      (is (= #{"+arch:app:b"} (open-claims s "BOXP-3")))))
+  (testing "担当ファイルを書いた後、起票の前に止まれば、その担当は誰のものでもなく、再試行で起票する"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"])
+      (is (not (zero? (:exit (run (assoc (:env s) "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER" "claims") "bb" refresh "tick")))))
+      (is (empty? (creates s)))
+      (tick s)
+      (is (= 1 (count (creates s))))
+      (is (= #{"+arch:app:a"} (open-claims s "BOXP-2"))))))
 (deftest accept-moves-only-own-claims
   (testing "IaC の基準は票の担当分だけ進める"
     (let [s (sandbox) facts (str (:d s) "/facts.json") base (str (:d s) "/base.json") out (str (:d s) "/out.json")]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
       (iac! s 3 ["arch:app:a" "arch:app:b"] ["arch:app:gone"]) (tick s)
-      (is (= #{"+arch:app:b" "-arch:app:gone"} (set (open-claims s "BOXP-3"))))
+      (is (= #{"+arch:app:b" "-arch:app:gone"} (open-claims s "BOXP-3")))
       (write-json facts {:schema 1 :facts ["arch:app:a" "arch:app:b" "arch:app:keep" "arch:app:late"]})
       (write-json base {:schema 1 :facts ["arch:app:gone" "arch:app:keep"]})
       (let [r (run (loose-rules s) "bb" refresh "iac-baseline" "--ticket" "BOXP-3" "--facts" facts "--baseline" base "--out" out)]
@@ -673,97 +707,67 @@
       (live! ["a"]) (run (at 0) "bb" refresh "tick")
       (live! ["a" "b"]) (run (at 21) "bb" refresh "tick")
       (is (= ["BOXP-2" "BOXP-3"] (open-ids s)))
-      (is (= #{"+live:ns:b"} (set (open-claims s "BOXP-3"))))
+      (is (= #{"+live:ns:b"} (open-claims s "BOXP-3")))
       (testing "担当があるのに候補が無ければ accept しない"
         (is (not (zero? (:exit (run (at 21) "bb" refresh "accept" "--ticket" "BOXP-3"))))))
       (run (at 21) "bb" refresh "live-candidate" "--ticket" "BOXP-3" (str (:d s) "/live.json"))
       (let [r (run (at 21) "bb" refresh "accept" "--ticket" "BOXP-3")] (is (zero? (:exit r)) (:err r)))
       (let [b (set (:facts (read-json (str (:root s) "/live-baseline.json"))))]
         (is (b "live:ns:b")) (is (not (b "live:ns:a")) "他の票の未反映の差分で基準を進めない"))
-      (is (= ["BOXP-2"] (open-ids s)))
-      (testing "次の tick で live を比べ直し、残りは開いている票の担当なので起票しない"
+      (testing "受入後の次の tick で間隔を待たずに live を比べ直し、確認を記録する。残りは開いている票の担当なので起票しない"
         (run (at 22) "bb" refresh "tick")
         (is (= #{"live:ns:a"} (set (get-in (state s) [:live :result :added]))))
+        (is (= [] (residual-of s "BOXP-3")))
         (is (= 2 (count (creates s))))))))
 (deftest accepted-residual-is-visible
   (let [s (sandbox)]
     (tick s)
     (iac! s 2 ["arch:app:a"]) (tick s)
-    (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-2")
-    (let [st (json/parse-string (:out (run (:env s) "bb" refresh "status")) true)]
-      (is (= "unchecked" (:residual (first (:accepted st))))))
-    (testing "受入後の比較に担当が残れば residual に出て、受入済みの票へ戻さず新しい票にする"
-      (let [before (slurp (str (:root s) "/state.edn"))]
-        (iac! s 3 ["arch:app:a"]) (tick s)
-        (testing "その回の再試行 (新しい票の担当と state を失った) は新しい票を採用し、受入済みの票へ戻さない"
-          (fs/delete (str (:root s) "/open/BOXP-3.edn"))
-          (spit (str (:root s) "/state.edn") before)
-          (tick s)
-          (is (= ["BOXP-3"] (open-ids s)))))
-      (let [st (json/parse-string (:out (run (:env s) "bb" refresh "status")) true)]
-        (is (= ["+arch:app:a"] (:residual (first (:accepted st))))))
-      (is (= 2 (count (creates s))))
-      (is (= ["BOXP-3"] (open-ids s))))
-    (testing "残らなければ residual は空"
+    (is (zero? (:exit (accept s "BOXP-2"))))
+    (is (= "unchecked" (residual-of s "BOXP-2")))
+    (testing "受入後の比較に担当が残れば residual に出る。票が done になるまでは担当を持つので起票しない"
+      (iac! s 3 ["arch:app:a"]) (tick s)
+      (is (= ["+arch:app:a"] (residual-of s "BOXP-2")))
+      (is (= 1 (count (creates s)))))
+    (testing "確認の記録は 1 回だけ書き、後の比較で上書きしない"
       (iac! s 4 []) (tick s)
-      (let [st (json/parse-string (:out (run (:env s) "bb" refresh "status")) true)]
-        (is (= [] (:residual (first (:accepted st)))))))))
+      (is (= ["+arch:app:a"] (residual-of s "BOXP-2"))))
+    (testing "done にした後、残った差分は新しい票になる"
+      (close! s "BOXP-2")
+      (iac! s 5 ["arch:app:a"]) (tick s)
+      (is (= 2 (count (creates s))))
+      (is (= ["BOXP-3"] (open-ids s)))))
+  (testing "残らなければ residual は空"
+    (let [s (sandbox)]
+      (tick s)
+      (iac! s 2 ["arch:app:a"]) (tick s)
+      (accept s "BOXP-2")
+      (iac! s 3 []) (tick s)
+      (is (= [] (residual-of s "BOXP-2"))))))
 (deftest legacy-active-ticket-is-preserved
   (testing "旧 state の処理中票 (BOXP-745 の形) は今の差分すべてを担当に持ち、新しい回は別票になる"
     (let [s (sandbox)]
       (spit (str (:vault s) "/Tickets/BOXP-7.md") "---\nstatus: waiting\n---\nold notes\n")
       (spit (str (:root s) "/state.edn")
-            (pr-str {:schema 1 :started-at "2026-11-05T00:00:00Z" :active {:ticket "BOXP-7" :key "legacy"}
+            (pr-str {:schema 1 :started-at "2026-11-05T00:00:00Z" :active {:ticket "BOXP-7" :key "legacy"} :filed {"legacy" 1}
                      :live {:attempted-at "2026-11-05T00:30:00Z" :last-success-at "2026-11-05T00:30:00Z" :failures 0}
                      :ci {:seen-run-ids [1] :scan-floor 2 :run-id 1 :input-run-id 1 :last-success-at "2026-11-05T00:00:00Z"
                           :result {:status "changed" :added ["arch:app:x"] :removed [] :new_categories [] :fingerprint (sha 1)}}}))
       (iac! s 2 ["arch:app:x" "arch:app:y"]) (tick s)
       (is (= ["BOXP-3" "BOXP-7"] (open-ids s)))
-      (is (= #{"+arch:app:x"} (set (open-claims s "BOXP-7"))))
-      (is (= #{"+arch:app:y"} (set (open-claims s "BOXP-3"))))
+      (is (= #{"+arch:app:x"} (open-claims s "BOXP-7")))
+      (is (= #{"+arch:app:y"} (open-claims s "BOXP-3")))
       (is (= "---\nstatus: waiting\n---\nold notes\n" (ticket s "BOXP-7")) "旧票の記録を変えない")
-      (is (nil? (:active (state s)))))))
-(deftest enumerated-round-sequences
-  (testing "回・閉じる・受入を長さ 3 まで並べても、追記せず、担当は重ならず、差分は必ずどこかの票が持ち、再試行で二重起票しない"
-    (doseq [tail (for [a [:new :close :accept] b [:new :close :accept]] [a b])
-            :let [steps (into [:new] tail)]]
-      (let [s (sandbox) introduced (atom []) accepted (atom #{}) run-id (atom 1)]
-        (tick s)
-        (doseq [step steps]
-          (case step
-            :new (let [f (str "arch:app:f" (count @introduced))
-                       _ (swap! introduced conj f)
-                       diff (vec (remove @accepted @introduced))
-                       before-state (slurp (str (:root s) "/state.edn"))
-                       before-open (set (open-ids s))]
-                   (iac! s (swap! run-id inc) diff) (tick s)
-                   (let [n (count (calls s)) after-open (set (open-ids s))]
-                     ;; 起票の直後に止まった再試行: 新しい担当の記録と state を失った状態からやり直す
-                     (doseq [id (remove before-open after-open)] (fs/delete (str (:root s) "/open/" id ".edn")))
-                     (spit (str (:root s) "/state.edn") before-state)
-                     (tick s)
-                     (is (= n (count (calls s))) (str steps " 再試行で起票しない"))
-                     (is (= after-open (set (open-ids s))) (str steps " 再試行で担当を戻す")))
-                   (let [st (state s)
-                         live-open (remove #(= "done" (second (re-find #"(?m)^status:\s*(\S+)" (ticket s %)))) (open-ids s))
-                         claims (map #(set (open-claims s %)) live-open)]
-                     (is (= (count (apply concat claims)) (count (apply clojure.set/union #{} claims))) (str steps " 担当が重ならない"))
-                     (when-not (:suppressed st)
-                       (is (every? (apply clojure.set/union #{} claims) (map #(str "+" %) diff)) (str steps " 差分は開いている票が持つ")))))
-            :close (when-let [id (first (open-ids s))] (close! s id))
-            :accept (when-let [id (last (open-ids s))]
-                      (when (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" id)))
-                        (swap! accepted into (map #(subs % 1) (filter #(str/starts-with? % "+") (accepted-claims s id))))))))
-        (is (not-any? #(str/starts-with? % "append-note") (calls s)) (str steps " 追記しない"))))))
+      (is (nil? (:active (state s))))
+      (is (nil? (:filed (state s)))))))
 (deftest legacy-candidate-of-another-open-ticket-is-kept
   (let [s (sandbox)]
     (tick s)
     (iac! s 2 ["arch:app:a"]) (tick s)
     (iac! s 3 ["arch:app:a" "arch:app:b"]) (tick s)
     (write-json (str (:root s) "/live-candidate.json") {:schema 1 :ticket "BOXP-2" :facts ["live:ns:x"]})
-    (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-3"))))
+    (is (zero? (:exit (accept s "BOXP-3"))))
     (is (fs/exists? (str (:root s) "/live-candidate.json")) "開いている別の票の旧候補は消さない")))
-;; ── BOXP-948 review: codex review P1 の再現
 (deftest rejected-only-diff-is-filed
   (testing "形式検査で差分がすべて省かれても、件数と artifact の確認を票にする"
     (let [s (sandbox)]
@@ -774,21 +778,6 @@
       (testing "同じ中身の次の回は同じ項目なので起票しない"
         (iac! s 3 ["bad fact with spaces"]) (tick s)
         (is (= 1 (count (creates s))))))))
-(deftest pending-claims-are-restored-before-unclaimed
-  (testing "起票後に担当を書く前に止まり、再開までに差分が増えても、起票済みの差分を二重に起票しない"
-    (let [s (sandbox)]
-      (tick s)
-      (iac! s 2 ["arch:app:a"]) (tick s)
-      (is (= ["BOXP-2"] (open-ids s)))
-      ;; 起票直後 (担当ファイルを書く前) に止まった状態を作る
-      (let [o (edn/read-string (slurp (str (:root s) "/open/BOXP-2.edn")))]
-        (fs/delete (str (:root s) "/open/BOXP-2.edn"))
-        (spit (str (:root s) "/open/pending.edn") (pr-str {:key (:key o) :claims (:claims o)})))
-      (iac! s 3 ["arch:app:a" "arch:app:b"]) (tick s)
-      (is (= 2 (count (creates s))))
-      (is (= #{"+arch:app:a"} (set (open-claims s "BOXP-2"))))
-      (is (= #{"+arch:app:b"} (set (open-claims s "BOXP-3"))))
-      (is (not (fs/exists? (str (:root s) "/open/pending.edn")))))))
 (deftest live-anomaly-is-verified-by-live
   (testing "live 収集異常だけを担当した票は、受入後の live の成功した比較で確認済みになる"
     (let [s (sandbox)
@@ -797,7 +786,7 @@
       (spit (str (:d s) "/fail") "")
       (doseq [h [21 22 23]] (run (at h) "bb" refresh "tick"))
       (is (= ["BOXP-2"] (open-ids s)))
-      (is (= ["!live"] (open-claims s "BOXP-2")))
+      (is (= #{"!live"} (open-claims s "BOXP-2")))
       (let [r (run (at 23) "bb" refresh "accept" "--ticket" "BOXP-2")] (is (zero? (:exit r)) (:err r)))
       (fs/delete (str (:d s) "/fail"))
       (run (at 24) "bb" refresh "tick")
@@ -807,7 +796,7 @@
     (let [s (sandbox)]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
-      (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-2"))))
+      (is (zero? (:exit (accept s "BOXP-2"))))
       (write-json (str (:d s) "/run.json") [{:databaseId 3 :conclusion "failure" :status "completed" :event "schedule" :headBranch "main"
                                              :createdAt "2026-11-08T00:00:00Z" :headSha "abc" :url "https://example.test/run/3"}])
       (tick s)
@@ -816,24 +805,24 @@
         (iac! s 4 []) (tick s)
         (is (= [] (residual-of s "BOXP-2")))))))
 (deftest done-ticket-cannot-accept
-  (testing "Done にした票は、担当ファイルが残っていても受け入れず、基準を動かさない"
+  (testing "Done にした票は受け入れず、基準も受入の記録も動かさない"
     (let [s (sandbox)]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
       (close! s "BOXP-2")
-      (is (not (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-2")))))
+      (is (not (zero? (:exit (accept s "BOXP-2")))))
       (is (not (fs/exists? (str (:root s) "/tick.lock"))))
-      (is (empty? (:accepted (state s)))))))
+      (is (not (accepted? s "BOXP-2"))))))
 (deftest residual-survives-another-accept
   (testing "票 A の受入後の比較で残った差分は、票 B の accept で消えない"
     (let [s (sandbox)]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
       (iac! s 3 ["arch:app:a" "arch:app:b"]) (tick s)
-      (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-2"))))
+      (is (zero? (:exit (accept s "BOXP-2"))))
       (iac! s 4 ["arch:app:a" "arch:app:b"]) (tick s)
       (is (= ["+arch:app:a"] (residual-of s "BOXP-2")))
-      (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-3"))))
+      (is (zero? (:exit (accept s "BOXP-3"))))
       (is (= ["+arch:app:a"] (residual-of s "BOXP-2"))))))
 (deftest iac-baseline-refuses-collect-anomaly
   (let [s (sandbox) facts (str (:d s) "/facts.json") base (str (:d s) "/base.json") out (str (:d s) "/out.json")]
@@ -852,9 +841,8 @@
       (let [r (run (loose-rules s) "bb" refresh "iac-baseline" "--ticket" "BOXP-2" "--facts" facts "--baseline" base "--out" out)]
         (is (zero? (:exit r)) (:err r)))
       (is (= ["arch:app:keep"] (:facts (read-json out)))))))
-;; ── BOXP-948 review 2: codex review P1 の再現
 (deftest failed-refile-does-not-consume-the-round
-  (testing "同じ差分の再起票が一度失敗しても、起票回数と CI run の読取を進めず、再試行で 2 枚目を作る"
+  (testing "同じ差分の再起票が一度失敗しても、CI run の読取を進めず、再試行で 2 枚目を作る"
     (let [s (sandbox)]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
@@ -866,17 +854,7 @@
       (tick s)
       (is (= 2 (count (creates s))))
       (is (= "filed" (:last-result (state s))))
-      (is (nil? (:suppressed (state s))))
-      (is (= [2] (vals (:filed (state s))))))))
-(deftest pending-is-written-atomically
-  (testing "担当の一時ファイルの書きかけが残っていても、次の tick は止まらない"
-    (let [s (sandbox)]
-      (tick s)
-      (fs/create-dirs (str (:root s) "/open"))
-      (spit (str (:root s) "/open/pending.edn.tmp") "{:key \"abc\" :claims [\"+arch")
-      (iac! s 2 ["arch:app:a"])
-      (let [r (tick s)] (is (zero? (:exit r)) (:err r)))
-      (is (= ["BOXP-2"] (open-ids s))))))
+      (is (nil? (:suppressed (state s)))))))
 (deftest deleted-ticket-releases-claims
   (testing "票の Markdown が消えたら担当を手放し、同じ差分は次の回で新しい票になる"
     (let [s (sandbox)]
@@ -887,70 +865,55 @@
       (is (= 2 (count (creates s))))
       (is (= "filed" (:last-result (state s))))
       (is (fs/exists? (str (:vault s) "/Tickets/" (first-open s) ".md"))))))
-;; ── BOXP-948 review 3: codex review P1 の再現
-(deftest filing-cap-counts-only-unresolved-rounds
-  (testing "同じ差分が受入後の比較で解消するたびに、起票回数を戻す。3 回目の同じ差分も新しい票になる"
+(deftest filing-cap-counts-only-unresolved-tickets
+  (testing "同じ差分が受入後の比較で解消して done になるたびに数え直す。3 回目の同じ差分も新しい票になる (決まり 6)"
     (let [s (sandbox)]
       (tick s)
       (doseq [[n rid] [[1 2] [2 4] [3 6]]]
         (iac! s rid ["arch:app:a"]) (tick s)
         (is (= n (count (creates s))) (str n " 回目の差分は新しい票"))
         (is (nil? (:suppressed (state s))))
-        (let [r (run (:env s) "bb" refresh "accept" "--ticket" (first-open s))] (is (zero? (:exit r)) (:err r)))
-        (iac! s (inc rid) []) (tick s)
-        (is (= [] (:residual (last (:accepted (status-json s))))))))))
-(deftest pending-filed-count-survives-stop-before-state
-  (testing "2 枚目の担当を書いた直後、state を保存する前に止まっても、起票回数は 2 に戻り、3 枚目を作らず停止通知にする"
+        (let [id (first-open s)]
+          (is (zero? (:exit (accept s id))))
+          (iac! s (inc rid) []) (tick s)
+          (is (= [] (residual-of s id)))
+          (close! s id)))))
+  (testing "一度解消した差分が再発したら、そこから未解消の 2 票が閉じたら止め、通知は 1 枚だけ"
     (let [s (sandbox)]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
+      (is (zero? (:exit (accept s "BOXP-2"))))
+      (iac! s 3 []) (tick s)
+      (is (= [] (residual-of s "BOXP-2")))
       (close! s "BOXP-2")
-      (iac! s 3 ["arch:app:a"])
-      (let [before (slurp (str (:root s) "/state.edn"))]
+      (doseq [[n rid] [[2 4] [3 5]]]
+        (iac! s rid ["arch:app:a"]) (tick s)
+        (is (= n (count (creates s))) (str "再発後の " (dec n) " 枚目"))
+        (close! s (first-open s)))
+      (iac! s 6 ["arch:app:a"]) (tick s)
+      (is (= 3 (count (creates s))) "再発後の 3 枚目を作らない")
+      (is (= "suppressed" (:last-result (state s))))
+      (is (= 1 (count (notices s))))
+      (testing "停止通知の後、state を保存する前に止まっても、再試行で通知を重ねない"
+        (fs/delete (str (:root s) "/state.edn"))
         (tick s)
-        (is (= 2 (count (creates s))))
-        (let [o (edn/read-string (slurp (str (:root s) "/open/" (first-open s) ".edn")))]
-          ;; state を保存する前に止まった状態: 起票前の state と、起票時の pending が残る
-          (spit (str (:root s) "/state.edn") before)
-          (spit (str (:root s) "/open/pending.edn") (pr-str {:key (:key o) :claims (:claims o) :filed 2 :before ["BOXP-2"]}))
-          (close! s (:ticket o))))
-      (iac! s 4 ["arch:app:a"]) (tick s)
-      (is (= 2 (count (creates s))) "3 枚目を作らない")
-      (is (= "suppressed" (:last-result (state s)))))))
-(deftest accept-can-be-retried-after-stop
-  (testing "accept がどの段階で止まっても、再試行で受入を完了し、受入の記録は 1 件だけ"
-    (doseq [step ["state" "baseline" "drop-open"]]
-      (let [s (sandbox)
-            at (fn [h] (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (* h 3600)))))]
-        (run (at 0) "bb" refresh "tick")
-        (write-json (str (:d s) "/live.json") {:namespaces (into (mapv #(str "ns" %) (range 60)) ["b"])})
-        (run (at 21) "bb" refresh "tick")
-        (is (= ["BOXP-2"] (open-ids s)))
-        (run (at 21) "bb" refresh "live-candidate" "--ticket" "BOXP-2" (str (:d s) "/live.json"))
-        (is (not (zero? (:exit (run (assoc (at 21) "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER" step) "bb" refresh "accept" "--ticket" "BOXP-2")))) step)
-        (is (not (fs/exists? (str (:root s) "/tick.lock"))))
-        (is (= ["BOXP-2"] (map :ticket (:accepted (state s)))) (str step " 基準より先に受入を記録する"))
-        (let [r (run (at 21) "bb" refresh "accept" "--ticket" "BOXP-2")] (is (zero? (:exit r)) (str step (:err r))))
-        (is (= ["BOXP-2"] (map :ticket (:accepted (state s)))))
-        (is (empty? (open-ids s)))
-        (is ((set (:facts (read-json (str (:root s) "/live-baseline.json")))) "live:ns:b"))
-        (run (at 22) "bb" refresh "tick")
-        (is (= [] (residual-of s "BOXP-2")) step)))))
+        (is (= 1 (count (notices s))))))))
 (deftest pre-accept-run-does-not-refile
-  (testing "受入前に作られた CI run を受入後に読んでも、確認前の担当で別票を作らない"
+  (testing "受入前に作られた CI run を受入後に読んでも確認にならず、done にしても確認までは担当を持つ"
     (let [s (sandbox)]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
-      (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-2"))))
+      (is (zero? (:exit (accept s "BOXP-2"))))
+      (close! s "BOXP-2")
       (write-json (str (:d s) "/run.json") [{:databaseId 3 :conclusion "success" :status "completed" :event "schedule" :headBranch "main"
                                              :createdAt "2026-11-05T00:30:00Z" :headSha "abc" :url "https://example.test/run/3"}])
       (tick s)
       (is (= 1 (count (creates s))))
       (is (= "unchecked" (residual-of s "BOXP-2")))
-      (testing "受入後に作られた run に残れば新しい票にする"
+      (testing "受入後に作られた run に残れば確認を記録し、done の票は担当を手放して新しい票にする"
         (iac! s 4 ["arch:app:a"]) (tick s)
         (is (= 2 (count (creates s))))
-        (is (= ["+arch:app:a"] (residual-of s "BOXP-2")))))))
+        (is (= ["BOXP-3"] (open-ids s)))))))
 (deftest legacy-migration-waits-for-tickets-dir
   (testing "Tickets が見えない tick は旧 :active を消さず、復旧後に旧票の担当として移す"
     (let [s (sandbox) tickets (str (:vault s) "/Tickets") hidden (str (:d s) "/Tickets-hidden")]
@@ -961,73 +924,129 @@
                      :ci {:seen-run-ids [1] :scan-floor 2 :run-id 1 :input-run-id 1 :last-success-at "2026-11-05T00:00:00Z"
                           :result {:status "changed" :added ["arch:app:x"] :removed [] :new_categories [] :fingerprint (sha 1)}}}))
       (fs/move tickets hidden)
-      (tick s)
+      (is (not (zero? (:exit (tick s)))))
       (is (= {:ticket "BOXP-7" :key "legacy"} (:active (state s))))
       (fs/move hidden tickets)
       (iac! s 2 ["arch:app:x" "arch:app:y"]) (tick s)
-      (is (= #{"+arch:app:x"} (set (open-claims s "BOXP-7"))))
-      (is (= #{"+arch:app:y"} (set (open-claims s (first (remove #{"BOXP-7"} (open-ids s))))))))))
-;; ── BOXP-948 review 4: codex review P1 の再現
-(deftest recurred-diff-is-capped-again
-  (testing "一度解消した差分が再発したら、起票回数は解消した時点から数え直し、未解消の 2 票が閉じたら止める"
+      (is (= #{"+arch:app:x"} (open-claims s "BOXP-7")))
+      (is (= #{"+arch:app:y"} (open-claims s (first (remove #{"BOXP-7"} (open-ids s)))))))))
+;; ── main にあった挙動 (停滞レビュー BOXP-953 の PR-A 相当)
+(deftest accept-fails-while-locked
+  (testing "tick が lock を持つ間の accept は、受け入れずに終了コード 1 で失敗する。tick は次の定期実行に任せて 0"
     (let [s (sandbox)]
       (tick s)
       (iac! s 2 ["arch:app:a"]) (tick s)
-      (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-2"))))
-      (iac! s 3 []) (tick s)
-      (is (= [] (residual-of s "BOXP-2")))
-      (doseq [[n rid] [[2 4] [3 5]]]
-        (iac! s rid ["arch:app:a"]) (tick s)
-        (is (= n (count (creates s))) (str "再発後の " (dec n) " 枚目"))
-        (tick s)
-        (close! s (first-open s)))
-      (iac! s 6 ["arch:app:a"]) (tick s)
-      (is (= 3 (count (creates s))) "再発後の 3 枚目を作らない")
-      (is (= "suppressed" (:last-result (state s)))))))
-(deftest restored-filed-count-survives-later-failure
-  (testing "停止後に戻した起票回数は、同じ tick で別の差分の起票に失敗しても失わない"
-    (let [s (sandbox)]
-      (tick s)
-      (iac! s 2 ["arch:app:a"]) (tick s)
-      (close! s "BOXP-2")
-      (iac! s 3 ["arch:app:a"])
-      (let [before (slurp (str (:root s) "/state.edn"))]
-        (tick s)
-        (is (= 2 (count (creates s))))
-        (let [o (edn/read-string (slurp (str (:root s) "/open/" (first-open s) ".edn")))]
-          (spit (str (:root s) "/state.edn") before)
-          (spit (str (:root s) "/open/pending.edn") (pr-str {:key (:key o) :claims (:claims o) :filed 2 :before ["BOXP-2"]}))))
-      (iac! s 4 ["arch:app:a" "arch:app:b"])
-      (spit (str (:d s) "/helper-fail") "")
-      (is (not (zero? (:exit (tick s)))))
-      (fs/delete (str (:d s) "/helper-fail"))
-      (close! s "BOXP-3")
-      (iac! s 5 ["arch:app:a"]) (tick s)
-      (is (= 2 (count (creates s))) "A の 3 枚目を作らない")
-      (is (= "suppressed" (:last-result (state s)))))))
-(deftest deploy-is-serialized-across-tickets
-  (let [lineage "/Projects/lolice-infrastructure-lineage/"
-        lock (fn [s] (str (:d s) "/cache/publish.lock"))]
-    (testing "stage の後に正本が変わっていたら、配備の前に止めて本番を巻き戻さない"
-      (let [s (publish-sandbox)]
-        (run (:penv s) "bb" publish "build" "BOXP-9")
-        (spit (str (:vault s) lineage "data/a.edn") "published by another ticket")
-        (let [r (run (:penv s) "bb" publish "deploy" "BOXP-9")]
-          (is (not (zero? (:exit r))))
-          (is (str/includes? (:err r) "changed since stage")))))
-    (testing "別の票が配備から promote までの間なら、配備を始めない"
-      (let [s (publish-sandbox)]
-        (spit (str (:vault s) "/Tickets/BOXP-8.md") "---\nstatus: in-progress\n---\n")
-        (spit (lock s) "BOXP-8")
-        (run (:penv s) "bb" publish "build" "BOXP-9")
-        (let [r (run (:penv s) "bb" publish "deploy" "BOXP-9")]
-          (is (not (zero? (:exit r))))
-          (is (str/includes? (:err r) "another ticket is publishing: BOXP-8")))
-        (mark-deployed! s)
-        (is (not (zero? (:exit (run (:penv s) "bb" publish "promote" "BOXP-9")))))
-        (testing "保持している票が done なら引き継ぎ、promote の完了で手放す"
-          (close! s "BOXP-8")
-          (spit (str (:vault s) "/Tickets/BOXP-8.md") "---\nstatus: done\n---\n")
-          (let [r (run (:penv s) "bb" publish "promote" "BOXP-9")] (is (zero? (:exit r)) (:err r)))
-          (is (not (fs/exists? (lock s)))))))))
+      (spit (str (:root s) "/tick.lock") "")
+      (let [r (accept s "BOXP-2")]
+        (is (= 1 (:exit r)))
+        (is (str/includes? (:err r) "retry later")))
+      (is (not (accepted? s "BOXP-2")))
+      (is (zero? (:exit (tick s))))
+      (fs/delete (str (:root s) "/tick.lock"))
+      (is (zero? (:exit (accept s "BOXP-2")))))))
+(deftest accept-keeps-live-failure-count
+  (testing "IaC だけの票の受入は live の連続失敗数を戻さず、3 回目の失敗で異常を起票する"
+    (let [s (sandbox)
+          at (fn [h] (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (* h 3600)))))]
+      (run (at 0) "bb" refresh "tick")
+      (spit (str (:d s) "/fail") "")
+      (iac! s 2 ["arch:app:a"]) (run (at 21) "bb" refresh "tick")
+      (run (at 22) "bb" refresh "tick")
+      (is (= 2 (get-in (state s) [:live :failures])))
+      (is (zero? (:exit (run (at 22) "bb" refresh "accept" "--ticket" "BOXP-2"))))
+      (is (= 2 (get-in (state s) [:live :failures])))
+      (run (at 23) "bb" refresh "tick")
+      (is (= 2 (count (creates s))))
+      (is (str/includes? (ticket s "BOXP-3") "収集の異常")))))
+;; ── 停止点の全列挙 (停滞レビュー BOXP-953 の次の最小試験、不変条件 I1-I4)
+(def stop-points {:tick ["claims" "create" "notice" "state"] :accept ["baseline" "record"]})
+(def scenario
+  "仕様の例の表を、live と IaC の両方で 1 本にした列。h は時刻 (時間)、期待値は仕様から書く。"
+  [[:tick 0 nil]
+   [:tick 21 {:run 2 :iac ["arch:app:a"] :live ["x"]}]   ; 票 T1 (+a +live:ns:x)
+   [:tick 22 {:run 3 :iac ["arch:app:a" "arch:app:b"]}]  ; 票 T2 (+b)。T1 へ追記しない
+   [:candidate 22 :t1]
+   [:accept 22 :t1]                                      ; 基準に x だけ入る
+   [:tick 23 {:run 4 :iac ["arch:app:a" "arch:app:b"]}]  ; T1 の確認: ci 残り +a、live 残り無し
+   [:close nil :t1] [:close nil :t2]
+   [:tick 24 {:run 5 :iac ["arch:app:a" "arch:app:b"]}]  ; 票 T3 (+a +b)
+   [:close nil :t3]
+   [:tick 25 {:run 6 :iac ["arch:app:a" "arch:app:b"]}]  ; 票 T4 (同じ key の 2 枚目)
+   [:close nil :t4]
+   [:tick 26 {:run 7 :iac ["arch:app:a" "arch:app:b"]}]  ; 停止通知
+   [:tick 27 {:run 8 :iac ["arch:app:a" "arch:app:b"]}]]) ; 通知を重ねない
+(def scenario-expect
+  {:ready 4 :backlog 1
+   :claims [#{"+arch:app:a" "+live:ns:x"} #{"+arch:app:b"} #{"+arch:app:a" "+arch:app:b"} #{"+arch:app:a" "+arch:app:b"}]
+   :baseline (conj (set (map #(str "live:ns:ns" %) (range 60))) "live:ns:x")
+   :t1-residual ["+arch:app:a"]})
+(defn created-ids [s] (vec (sort-by #(parse-long (subs % 5)) (keep #(when (str/includes? (ticket s %) "infra-diagram-refresh-key:") %)
+                                                                       (map #(str/replace (str (fs/file-name %)) #"\.md$" "") (fs/glob (str (:vault s) "/Tickets") "BOXP-*.md"))))))
+(defn step-env [s h] (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (* (or h 0) 3600)))))
+(defn run-step!
+  "1 手を実行する。stop を渡すとその停止点で止め、止まったら止めずにやり直す。止まったかどうかを返す。"
+  [s [op h arg] stop]
+  (let [env (cond-> (step-env s h) stop (assoc "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER" stop))
+        tid (fn [k] (get (created-ids s) ({:t1 0 :t2 1 :t3 2 :t4 3} k)))]
+    (case op
+      :tick (do (when arg
+                  (iac! s (:run arg) (:iac arg))
+                  (when (:live arg) (write-json (str (:d s) "/live.json") {:namespaces (into (mapv #(str "ns" %) (range 60)) (:live arg))})))
+                (let [r (run env "bb" refresh "tick")]
+                  (if (zero? (:exit r)) false (do (is (str/includes? (:err r) (str "stopped after " stop)) (:err r))
+                                                  (is (zero? (:exit (run (step-env s h) "bb" refresh "tick")))) true))))
+      :candidate (do (run env "bb" refresh "live-candidate" "--ticket" (tid arg) (str (:d s) "/live.json")) false)
+      :accept (let [r (run env "bb" refresh "accept" "--ticket" (tid arg))]
+                (if (zero? (:exit r)) false (do (is (str/includes? (:err r) (str "stopped after " stop)) (:err r))
+                                                (is (zero? (:exit (run (step-env s h) "bb" refresh "accept" "--ticket" (tid arg))))) true)))
+      :close (do (close! s (tid arg)) false))))
+(defn check-invariants [s label]
+  (let [st (status-json s)
+        holding (map :ticket (:open st))
+        claims (map #(open-claims s %) holding)]
+    (is (= (count (apply concat claims)) (count (apply clojure.set/union #{} claims))) (str label " I1 担当が重ならない"))
+    (when-not (= "suppressed" (:last_result st))
+      (is (zero? (:unclaimed st)) (str label " I4 未割当が残らない")))))
+(defn copy-sandbox [s]
+  (let [d (str (fs/create-temp-dir))]
+    (fs/copy-tree (:d s) d)
+    (sandbox-at d)))
+(defn finish! [s steps label]
+  (doseq [step steps] (run-step! s step nil))
+  (check-invariants s label)
+  (let [ids (created-ids s)]
+    (is (= (:ready scenario-expect) (count (creates s))) (str label " I2 回ごとに 1 枚"))
+    (is (= (:backlog scenario-expect) (count (notices s))) (str label " I2 停止通知は 1 枚"))
+    (is (= (:claims scenario-expect) (mapv #(open-claims s %) ids)) (str label " 票ごとの担当"))
+    (is (= (:baseline scenario-expect) (set (:facts (read-json (str (:root s) "/live-baseline.json"))))) (str label " I3 基準は受入した担当分だけ"))
+    (is (= (:t1-residual scenario-expect) (:residual (edn/read-string (slurp (str (:root s) "/verified/" (first ids) "-ci.edn"))))) (str label " T1 の確認"))))
+(deftest every-stop-point-converges
+  (testing "各手 × 各停止点で止めてから止めずにやり直しても、止めずに進めた結果 (仕様の期待値) と同じになる"
+    (let [base (sandbox)
+          hits (atom 0)]
+      ;; 止めない列。途中の状態を手ごとに複製しておき、そこから停止点を試す。
+      (doseq [[i step] (map-indexed vector scenario)]
+        (let [snap (copy-sandbox base)]
+          (doseq [stop (get stop-points (first step))]
+            (let [s (copy-sandbox snap)]
+              (when (run-step! s step stop)
+                (swap! hits inc)
+                (check-invariants s (str "step " i " " stop " の直後"))
+                (finish! s (drop (inc i) scenario) (str "step " i " " stop)))
+              (fs/delete-tree (:d s))))
+          (fs/delete-tree (:d snap)))
+        (run-step! base step nil)
+        ;; I4 は tick で落ち着いた後に確かめる (close の直後は次の回まで未割当が残ってよい)
+        (when (= :tick (first step)) (check-invariants base (str "step " i))))
+      (finish! base [] "止めない列")
+      (testing "停止点は少なくとも tick の 4 種と accept の 2 種で実際に止まった"
+        (is (<= 15 @hits) (str "hits=" @hits))))))
+(deftest deploy-checks-vault-before-deploying
+  (testing "stage の後に正本が変わっていたら、配備の前に止めて本番を巻き戻さない"
+    (let [s (publish-sandbox) lineage "/Projects/lolice-infrastructure-lineage/"]
+      (run (:penv s) "bb" publish "build" "BOXP-9")
+      (spit (str (:vault s) lineage "data/a.edn") "published by another ticket")
+      (let [r (run (:penv s) "bb" publish "deploy" "BOXP-9")]
+        (is (not (zero? (:exit r))))
+        (is (str/includes? (:err r) "changed since stage"))))))
 (let [{:keys [pass fail error]} (run-tests)] (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))

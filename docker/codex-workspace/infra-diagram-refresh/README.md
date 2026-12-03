@@ -6,10 +6,10 @@ lineage 図、全体図、portfolio のサムネイルを実構成に追従さ�
 
 1. GitHub Actions `Infra diagram refresh check` が 1 日 1 回、公開 IaC の構造を `docs/infra-diagram-refresh/iac-baseline.json` と比べ、結果を artifact に置きます。
 2. codex-workspace の cron job `infra-diagram-refresh` (agent なし) が `refresh.bb tick` を実行します。artifact を読み、live metadata を 1 日 1 回比べます。
-3. 差分か収集の異常の新しい回ごとに、その回の差分のうち開いている票がまだ担当していない分 (未割当) だけで、Task Board にチケットを 1 枚作ります (BOXP-948)。古い票へ追記しません。未割当が無ければ起票しません。票ごとの担当は vault の `Infrastructure/Infra Diagram Refresh/open/BOXP-N.edn` にあります。決まりは vault の `Projects/infra-diagram-refresh/spec.md` です。
+3. 差分か収集の異常の新しい回ごとに、その回の差分のうち開いている票がまだ担当していない分 (未割当) だけで、Task Board にチケットを 1 枚作ります (BOXP-948)。古い票へ追記しません。未割当が無ければ起票しません。票の担当は、票の本文の `infra-diagram-refresh-key: <key>` と vault の `Infrastructure/Infra Diagram Refresh/claims/<key>.edn` から決まります (起票の前に書きます)。決まりは vault の `Projects/infra-diagram-refresh/spec.md` です。
 4. 既存の task-board-runner がチケットを claim します。担当 agent が下の手順で意味を監査し、反映します。
 
-状態は vault の `Infrastructure/Infra Diagram Refresh/status.md` にあります。`refresh.bb status` は同じ内容に、開いている票と担当の件数 (`open`)、未割当の件数 (`unclaimed`)、受入後の残り (`accepted[].residual`) を足して JSON で返します。
+状態は vault の `Infrastructure/Infra Diagram Refresh/status.md` にあります。`refresh.bb status` は同じ内容に、担当を持つ票と担当の件数 (`open`。done でない票と、受入後の確認待ちの票)、未割当の件数 (`unclaimed`)、受入後の残り (`accepted[].residual`) を足して JSON で返します。
 
 ## 差分になる事実
 
@@ -29,7 +29,7 @@ lineage 図、全体図、portfolio のサムネイルを実構成に追従さ�
 3. `publish.bb prepare-tools` のあと `publish.bb stage BOXP-N` を実行します。`~/.cache/infra-diagram-refresh/staging/BOXP-N/` に複製と最新の snapshot ができます。`Projects/*/data/*.edn` は、ここで直します。根拠の無い要素は足しません。
 4. `publish.bb build BOXP-N` を実行します。根拠の検査、表記の検査、実ブラウザの検査、サムネイルの生成を通します。
 5. `publish.bb deploy BOXP-N` のあと `publish.bb promote BOXP-N` を実行します。配備は両図の Worker と portfolio の stage と本番で、公開境界を実 URL で確かめます。portfolio 本番は `deploy-portfolio.yml` が stage に続けて配備し、実 URL が build と一致しなければ前の版へ戻します (BOXP-539)。promote で vault の正本が新版になります。
-   配備から promote の完了までは 1 票だけが進めます (`~/.cache/infra-diagram-refresh/publish.lock`)。別の票が保持していれば deploy と promote は止まります。stage の後に別の票が正本を更新していれば、deploy は配備の前に止まり、公開済みの版を古い staging で巻き戻しません。その場合は stage からやり直します。
+   stage の後に別の票が正本を更新していれば、deploy は配備の前に止まり、公開済みの版を古い staging で巻き戻しません。その場合は stage からやり直します。票をまたぐ配備の直列化はまだ入っていないので、他の票が deploy から promote の途中なら、その完了を待ってから stage します。
 6. 基準の更新を通常の PR にします (コミット対象が無い場合は下の注記のとおり PR を作りません)。下のコマンドで作ったファイルと、反映があれば `apps/portfolio/public/diagrams/lolice-lineage.webp` を入れます。CI と review gate を通して merge します。
    基準はこの票の担当分だけ進めます。他の票が担当する差分と、監査の途中に入った変更を基準へ入れないためです。
 
@@ -45,8 +45,8 @@ lineage 図、全体図、portfolio のサムネイルを実構成に追従さ�
    **コミット対象が無い場合:** 票の担当が live の項目 (`+live:` `-live:` `!live`) だけで図へ反映しない票は、`iac-baseline` も PR も要りません。IaC の担当があっても、作ったファイルが今の `iac-baseline.json` と同じでサムネイルも変わらなければ PR を作りません。どちらも `git status` でコミット対象が無いことと、その理由を Notes に残して 7 へ進みます。
 
    collect 結果に解析できない manifest や収集異常 (件数不足など) があれば、`iac-baseline` は基準を書かずに止まります。collect を直してからやり直します。
-7. live の差分を担当していて反映しない場合は `refresh.bb live-candidate --ticket BOXP-N <新しい snapshot>` で候補を作ります (反映した場合は promote が作ります)。候補は票ごとの `live-candidate-BOXP-N.json` で、accept はこの票の担当分だけを基準へ足し引きします。そのあと `refresh.bb accept --ticket BOXP-N` を実行します。 done にした票は accept できません。 accept が途中で失敗・停止したら、同じ `refresh.bb accept --ticket BOXP-N` を再実行します (受入の記録を先に書くので、再試行で残りを完了します)。
-8. `gh workflow run schedule-infra-diagram-refresh.yml -R boxp/arch` を実行し、完了後に `refresh.bb tick` と `refresh.bb status` で、この票の `accepted[].residual` が空 (`[]`) になったことを確かめてから done にします。`unchecked` は受入後の成功した比較がまだ来ていない状態 (失敗した run は数えません) で、成功ではありません。他の票の担当分は残っていて構いません。
+7. live の差分を担当していて反映しない場合は `refresh.bb live-candidate --ticket BOXP-N <新しい snapshot>` で候補を作ります (反映した場合は promote が作ります)。候補は票ごとの `live-candidate-BOXP-N.json` で、accept はこの票の担当分だけを基準へ足し引きします。そのあと `refresh.bb accept --ticket BOXP-N` を実行します。 done にした票は accept できません。 accept が途中で失敗・停止したら、同じ `refresh.bb accept --ticket BOXP-N` を再実行します (基準の置き換えは同じ値になり、受入の記録が既にあれば片付けだけ行います)。tick が動いている間の accept は `retry later` で終了コード 1 になるので、少し待って再実行します。
+8. `gh workflow run schedule-infra-diagram-refresh.yml -R boxp/arch` を実行し、完了後に `refresh.bb tick` と `refresh.bb status` で、この票の `accepted[].residual` が空 (`[]`) になったことを確かめてから done にします。`unchecked` は受入後の成功した比較がまだ来ていない状態 (失敗した run は数えません) で、成功ではありません。受入後の最初の成功した比較の結果を 1 回だけ記録し、後の比較で上書きしません。live を担当した票の受入後は、次の tick が間隔を待たずに live を比べます。他の票の担当分は残っていて構いません。
 
 ## 図の規則
 
@@ -79,18 +79,17 @@ public repo (arch、lolice) の IaC にある要素と既に公開済みの要�
 | 検査か render の失敗 | staging で止まり、配信中の図と vault は変わりません | staging を直して build からやり直します |
 | build の後に staging を変えた | deploy と promote が止まります。検査していない内容を配備や正本にしません | `publish.bb build` からやり直します |
 | 配備の失敗 | 前回の Worker が配信を続けます。配備用の secret は消します | `publish.bb deploy` をやり直します。配備済みの図は飛ばします |
-| 別の票が配備から promote の途中 | `another ticket is publishing` で deploy と promote が止まり、配信と正本は変わりません。保持している票が done になるか票の Markdown が消えれば引き継ぎます | その票の promote の完了か done を待ちます |
 | stage の後に別の票が正本を更新した | deploy が配備の前に止まり、公開済みの版を巻き戻しません | `publish.bb stage` からやり直します |
 | PR か CI の失敗 | 基準は進まず、次の run も同じ差分を出します | PR を直します |
-| 再起動 | tick は state、票ごとの担当 (`open/`) とチケットの marker から再開します。同じ回の再試行は未割当の差分と key が同じなので、既存の票を採用して二重に起票しません。staging は home に残ります | 不要です |
+| 再起動 | tick は state と、チケットの key と担当ファイル (`claims/`) から再開します。担当ファイルを書いてから起票するので、起票の後に止まっても次の tick はその票の担当を引き、二重に起票しません。staging は home に残ります | 不要です |
 | 前の票が配備の検証などで止まっている | 止まった票の担当と記録はそのまま残り、新しい回の差分は別の票になります。新しい票は担当分だけで完了でき、止まった票の差分は基準に入りません | 止まった票の原因を個別に解きます |
 | 票を accept せずに done にした | 担当を手放します。差分が残っていれば次の回で新しい票になります | 不要です |
 | 票の Markdown を消した | 担当を手放し、差分が残っていれば次の回で新しい票になります。vault の Tickets が見えないときは手放しません | 不要です |
-| 受入後も担当が差分に残った | 受入済みの票へ戻さず、次の回で新しい票にします。同じ差分が上限回数残れば自動起票を止めて通知します | 残った理由を新しい票で調べます |
-| 起票の失敗 | state を保存しないので、次の tick が同じ回をやり直します。起票回数も進みません | 不要です |
+| 受入後も担当が差分に残った | 受入した票が done になるまでは担当を持ちます。done の後、次の回で新しい票にします。同じ差分が上限回数残れば自動起票を止めて通知します | 残った理由を新しい票で調べます |
+| 起票の失敗 | state を保存しないので、次の tick が同じ回をやり直します | 不要です |
 | vault の `Tickets` が見えない | tick は何も保存せずに失敗します。担当、旧 `:active`、CI run の読取は変わりません | vault の同期を確認します |
-| 受入前に作られた CI run を受入後に読んだ | 受入後の確認にならないので、受入した票の担当で新しい票を作りません | 不要です |
-| 同じ差分のチケットが 2 回続けて閉じても基準が進まない (受入後の比較で解消を確かめた時点で数え直します。解消済みの差分が再発したら、そこから 2 回で止めます) | 自動起票を止め、Backlog に通知カードを置きます | 基準を直してから `refresh.bb accept --ticket <その差分を担当する票>`、または state の `:suppressed` を消します |
+| 受入前に作られた CI run を受入後に読んだ | 受入後の確認にならないので、受入した票は done でも確認まで担当を持ち、新しい票を作りません | 不要です |
+| 同じ差分のチケットが 2 回続けて閉じても基準が進まない (回数は vault の同じ key の票から数えます。受入後の比較で解消した票の後から数え直します) | 自動起票を止め、Backlog に通知カードを置きます。通知は vault で探してから作るので重なりません | 基準を直します。差分が消えれば次の回で停止が解けます |
 | tick の前に複数の run が完了した、または ID の順と完了の順が違う | 読んだ run の ID を記録し、未読の run を古い順にすべて読みます。後から完了した古い run も読み、その失敗は報告します。古い run の成功は新しい run の差分を巻き戻しません。同じ tick で失敗の後に成功を読んでも、失敗を報告します。後から完了した canary が通常 run の差分や失敗を隠しません | 不要です |
 | tick が長く止まり、その間に 30 件より多くの run が完了した | 未完了だった最小の run、または前回見た最大の run まで遡れるよう、一覧の取得件数を 1000 件まで倍に増やします。1000 件でも届かなければ、読めなかった範囲を `ci:run-backlog` の異常としてチケットにします | workflow の run 一覧で範囲内の失敗を確認します |
 | CI の成功が 36 時間無い | 欠測として異常のチケットを作ります | workflow の状態を確認します |

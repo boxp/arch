@@ -227,10 +227,11 @@
   (sh (env "INFRA_DIAGRAM_REFRESH_COLLECT_LIVE" (str here "/collect-live.sh")) out))
 
 (defn observe-live
-  "1 日 1 回だけ集める。比較に使った候補は candidate へ残し、基準は accept まで動かさない。"
-  [s]
+  "1 日 1 回だけ集める。比較に使った候補は candidate へ残し、基準は accept まで動かさない。
+  受入後の live の確認を待つ票があれば (force?)、間隔を待たずに比べる。"
+  [s force?]
   (if (let [h (hours-since (get-in s [:live :attempted-at]))]
-        (and h (< h live-interval-hours) (zero? (get-in s [:live :failures] 0))))
+        (and (not force?) h (< h live-interval-hours) (zero? (get-in s [:live :failures] 0))))
     s
     (let [tmp (tmp-in-root)]
       (try
@@ -305,36 +306,6 @@
     {:iac (part (:iac sig)) :live (part (:live sig)) :failures (filterv #(u (str "!" (:key %))) (:failures sig))}))
 
 (defn items-key [items] (sha256 (pr-str (vec (sort items)))))
-
-;; 開いている票と担当は票ごとのファイルに置く。state.edn を消しても担当は残る。
-(defn open-dir [] (str (fs/path (root) "open")))
-(defn open-path [id] (str (fs/path (open-dir) (str id ".edn"))))
-(defn ticket-no [id] (or (some-> (re-find #"(\d+)$" (str id)) second parse-long) 0))
-
-(defn read-open []
-  (if (fs/exists? (open-dir))
-    (->> (fs/glob (open-dir) "BOXP-*.edn")
-         (map #(edn/read-string (slurp (str %))))
-         (sort-by (comp ticket-no :ticket))
-         vec)
-    []))
-
-(defn spit-atomic!
-  "途中で止まっても書きかけの中身を読ませないよう、一時ファイルから置き換える。"
-  [p content]
-  (fs/create-dirs (fs/parent p))
-  (let [tmp (str p ".tmp")]
-    (spit tmp content)
-    (fs/move tmp p {:replace-existing true :atomic-move true})))
-
-(defn write-open! [{:keys [ticket] :as o}]
-  (spit-atomic! (open-path ticket) (pr-str (select-keys o [:ticket :key :claims]))))
-
-(defn drop-open! [id] (fs/delete-if-exists (open-path id)))
-
-;; 起票の前に担当を書き、起票後に票ごとのファイルへ移す。間で止まっても、次の回は未割当を計算する前にこれを復元する。
-(defn pending-path [] (str (fs/path (open-dir) "pending.edn")))
-
 (defn fact-lines [{:keys [added removed new_categories rejected]} limit]
   (let [lines (concat (map #(str "- 追加 `" % "`") added) (map #(str "- 削除 `" % "`") removed))]
     (str/join "\n"
@@ -343,7 +314,7 @@
                       (when (pos? (or rejected 0))
                         [(str "- **形式が合わず省いた差分**: " rejected " 件(workflow run の artifact で確認)")])
                       (take limit lines)
-                      (when (> (count lines) limit) [(str "- ほか " (- (count lines) limit) " 件(全件は open/<票>.edn の担当)")])))))
+                      (when (> (count lines) limit) [(str "- ほか " (- (count lines) limit) " 件(全件は claims/<key>.edn の担当)")])))))
 
 (defn signal-body [s key {:keys [iac live failures]}]
   (str/join
@@ -398,116 +369,175 @@
                 "--context-file" body-file)))
         true)))
 
+;; ── 票と担当 (BOXP-948)
+;; 担当は票の Markdown の key から導く。state には票の写しを持たない (停滞レビュー BOXP-953)。
+;; - claims/<key>.edn            key の票が担当する項目。中身は key から決まり、起票の前に書く
+;; - claims/legacy-BOXP-N.edn    旧 state の :active 票の担当 (移行で 1 回だけ書く)
+;; - accepted/BOXP-N.edn         受入の記録。1 回だけ書く
+;; - verified/BOXP-N-{ci,live}.edn 受入後の最初の成功した比較で残っていた担当。1 回だけ書く
+(defn ticket-no [id] (or (some-> (re-find #"(\d+)$" (str id)) second parse-long) 0))
+
+(defn spit-atomic!
+  "途中で止まっても書きかけの中身を読ませないよう、一時ファイルから置き換える。"
+  [p content]
+  (fs/create-dirs (fs/parent p))
+  (let [tmp (str p ".tmp")]
+    (spit tmp content)
+    (fs/move tmp p {:replace-existing true :atomic-move true})))
+
+(defn spit-once!
+  "既にあれば書かない (tick と accept は lock で直列)。"
+  [p content]
+  (when-not (fs/exists? p) (spit-atomic! p content)))
+
+(defn read-edn [p] (when (fs/exists? p) (edn/read-string (slurp (str p)))))
+
+(defn claims-path [key] (str (fs/path (root) "claims" (str key ".edn"))))
+(defn legacy-claims-path [id] (str (fs/path (root) "claims" (str "legacy-" id ".edn"))))
+(defn accepted-dir [] (str (fs/path (root) "accepted")))
+(defn accepted-path [id] (str (fs/path (accepted-dir) (str id ".edn"))))
+(defn verified-path [id src] (str (fs/path (root) "verified" (str id "-" (name src) ".edn"))))
+
+(defn accepted-record [id] (read-edn (accepted-path id)))
+(defn verified [id src] (read-edn (verified-path id src)))
+
 ;; 集合 #{"done" nil} は nil を引くと nil を返すので、票が無い場合を明示して判定する
 (defn closed-status? [st] (or (nil? st) (= "done" st)))
 
+(defn tickets-dir [] (fs/path (vault) "Tickets"))
+
+(defn require-tickets-dir!
+  "vault の Tickets が見えないときは票の有無を判断できないので、何も保存せずに失敗する。
+  旧 :active を消したり、担当を手放したり、CI run を読み済みにしたりしない。"
+  []
+  (when-not (fs/exists? (tickets-dir))
+    (throw (ex-info (str "Tickets directory is not visible: " (tickets-dir)) {}))))
+
 (defn ticket-status [id]
-  (let [f (fs/path (vault) "Tickets" (str id ".md"))]
+  (let [f (fs/path (tickets-dir) (str id ".md"))]
     (when (fs/exists? f)
       (some-> (re-find #"(?m)^status:\s*(\S+)" (slurp (str f))) second))))
 
-(defn tickets-by-key [key]
-  (let [dir (fs/path (vault) "Tickets")]
-    (when (fs/exists? dir)
-      (vec (sort-by ticket-no
-                    (keep (fn [f] (when (str/includes? (slurp (str f)) (str "infra-diagram-refresh-key: " key))
-                                    (second (re-find #"(BOXP-\d+)\.md$" (str f)))))
-                          (fs/glob dir "BOXP-*.md")))))))
+(def key-re #"infra-diagram-refresh-key: ([0-9a-f]{64})")
 
-(defn accepted-ids [s] (set (map :ticket (:accepted s))))
+(defn sources
+  "担当を確かめる比較元。live の事実と live 収集の異常は live、それ以外は CI。"
+  [claims]
+  (cond-> #{}
+    (some (complement live-source?) claims) (conj :ci)
+    (some live-source? claims) (conj :live)))
 
-(defn adoptable-ticket
-  "同じ key の票のうち、採用してよい票。done と受入済みの票は除く (受入後に残った差分は新しい票にする)。"
-  [s key]
-  ;; 同じ key の票が複数あれば一番新しい票を選ぶ (古い票は受入済みで、state を失っていても戻さない)
-  (last (remove #(or (= "done" (ticket-status %)) ((accepted-ids s) %)) (tickets-by-key key))))
+(defn tickets
+  "key か旧担当を持つ票。Markdown の消えた票も、受入の記録があれば含める。番号順。"
+  []
+  (let [idx (keep (fn [f]
+                    (let [text (slurp (str f))
+                          id (second (re-find #"(BOXP-\d+)\.md$" (str f)))
+                          ks (vec (distinct (map second (re-seq key-re text))))]
+                      (when (or (seq ks) (fs/exists? (legacy-claims-path id)))
+                        {:id id :status (some-> (re-find #"(?m)^status:\s*(\S+)" text) second) :keys ks})))
+                  (when (fs/exists? (tickets-dir)) (fs/glob (tickets-dir) "BOXP-*.md")))
+        ids (set (map :id idx))
+        gone (for [f (when (fs/exists? (accepted-dir)) (fs/glob (accepted-dir) "BOXP-*.edn"))
+                   :let [a (read-edn f)]
+                   :when (not (ids (:ticket a)))]
+               {:id (:ticket a) :status nil :keys (:keys a)})]
+    (->> (concat idx gone)
+         (map (fn [t]
+                (let [a (accepted-record (:id t))]
+                  (assoc t
+                         :accepted a
+                         ;; 受入した票は、受入時の担当を持ち続ける
+                         :claims (or (:claims a)
+                                     (vec (distinct (concat (mapcat #(:claims (read-edn (claims-path %))) (:keys t))
+                                                            (:claims (read-edn (legacy-claims-path (:id t))))))))))))
+         (sort-by (comp ticket-no :id))
+         vec)))
 
-(defn tickets-dir-present? [] (fs/exists? (fs/path (vault) "Tickets")))
+(defn awaiting
+  "受入した票のうち、確認の記録がまだ無い比較元。"
+  [{:keys [id accepted]}]
+  (when accepted (vec (remove #(verified id %) (sources (:claims accepted))))))
 
-(defn released?
-  "票が done か、票の Markdown が消えたなら担当を手放す。vault の Tickets が見えないときは手放さない。"
-  [id]
-  (and (tickets-dir-present?) (closed-status? (ticket-status id))))
+(defn holds-claims?
+  "done でない票、または受入後の確認がまだの票は担当を持つ。"
+  [t]
+  (boolean (or (not (closed-status? (:status t))) (seq (awaiting t)))))
+
+(defn residual
+  "受入後の比較で残った担当。確認の記録が揃っていなければ unchecked。受入していなければ nil。"
+  [{:keys [id accepted]}]
+  (when accepted
+    (let [vs (map #(verified id %) (sources (:claims accepted)))]
+      (if (every? some? vs) (vec (mapcat :residual vs)) "unchecked"))))
+
+(defn resolved? [t] (= [] (residual t)))
 
 (defn migrate-legacy
   "BOXP-948 より前の state は処理中の票を :active に 1 枚だけ持ち、その票へ差分を集約していた。
-  その票は今の差分をすべて Notes に持つので、今の差分の項目すべてを担当として票ごとのファイルへ移す。"
+  その票は今の差分をすべて Notes に持つので、今の差分の項目すべてをその票の担当にする。担当を書いてから :active を消す。"
   [s]
-  (let [{:keys [ticket key]} (:active s)]
-    (when (and ticket (not (fs/exists? (open-path ticket))) (not (closed-status? (ticket-status ticket))))
-      (write-open! {:ticket ticket :key key :claims (signal-items (signals s))}))
-    (dissoc s :active)))
+  (let [{:keys [ticket]} (:active s)]
+    (when (and ticket (not (closed-status? (ticket-status ticket))))
+      (spit-once! (legacy-claims-path ticket) (pr-str {:ticket ticket :claims (signal-items (signals s))})))
+    (dissoc s :active :filed)))
 
-(defn require-tickets-dir!
-  "vault の Tickets が見えない tick は、票の有無を判断できないので何も保存せずに失敗する。
-  旧 :active を担当へ移さずに消したり、開いている票の担当を手放したり、CI run を読み済みにしたりしない。"
-  []
-  (when-not (tickets-dir-present?)
-    (throw (ex-info (str "Tickets directory is not visible: " (fs/path (vault) "Tickets")) {}))))
+(defn stop-point!
+  "試験で途中停止を再現する。INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER の名前の書き込みの直後で止める。"
+  [step]
+  (when (= step (System/getenv "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER"))
+    (throw (ex-info (str "stopped after " step) {}))))
 
-(defn restore-pending!
-  "前の tick が起票してから state を保存する前に止まっていたら、key で見つけた票へ担当を戻し、起票回数を戻す。
-  起票回数は票が閉じていても戻す (2 枚目を閉じた後に 3 枚目を作らない)。票が無ければ起票前に止まったので何もしない。
-  pending は tick が state を保存した後に消す。"
-  [s]
-  (if-not (fs/exists? (pending-path))
-    s
-    (let [{:keys [key claims filed before]} (edn/read-string (slurp (pending-path)))
-          ;; 起票に失敗した pending の起票回数は戻さない。pending を書いた時点に無かった同じ key の票があれば起票済み。
-          filed? (and key (seq (remove (set before) (tickets-by-key key))))
-          id (and key (adoptable-ticket s key))]
-      (when (and id (not (fs/exists? (open-path id))))
-        (write-open! {:ticket id :key key :claims claims}))
-      (cond-> s (and filed? filed) (update-in [:filed key] (fnil max 1) filed)))))
-
-(defn awaiting-verification
-  "受入後の成功した比較をまだ待っている担当。受入前の比較 (受入前に作られた CI run など) で別票にしない。"
-  [s]
-  (set (mapcat (fn [{:keys [claims ci-residual live-residual]}]
-                 (concat (when-not ci-residual (remove live-source? claims))
-                         (when-not live-residual (filter live-source? claims))))
-               (:accepted s))))
+(defn find-notice [key]
+  (some (fn [f] (when (str/includes? (slurp (str f)) (str "infra-diagram-refresh-notice: " key))
+                  (second (re-find #"(BOXP-\d+)\.md$" (str f)))))
+        (fs/glob (tickets-dir) "BOXP-*.md")))
 
 (defn dispatch-signal
-  "回の差分から、開いている票の担当を引いた残り (U) だけで票を 1 枚作る。古い票へ追記しない。
-  止まって再開しても U と key が同じになるので、key で既存の票を見つけて二重に起票しない。"
-  [s]
+  "回の差分から、担当を持つ票の担当を引いた残り (U) だけで票を 1 枚作る。古い票へ追記しない。
+  担当ファイルを書いてから起票するので、どこで止まっても再試行は票の key から担当を引き、二重に起票しない。"
+  [s ts]
   (let [sig (signals s)
-        opened (read-open)
-        closed (filter #(released? (:ticket %)) opened)
-        _ (doseq [o closed] (drop-open! (:ticket o)))
-        claimed (into (awaiting-verification s) (mapcat :claims (remove (set closed) opened)))
+        claimed (set (mapcat :claims (filter holds-claims? ts)))
         u (vec (remove claimed (signal-items sig)))
         key (items-key u)]
     (cond
       (empty-signal? sig)
-      (assoc s :last-result "no-change")
+      (assoc s :last-result "no-change" :suppressed nil)
 
       (empty? u)
       (assoc s :last-result "already-queued")
 
       :else
-      (let [sub (restrict sig u)
-            ;; 起票に失敗したら例外で抜け、state (起票回数と CI run の読取) を保存しない。次の tick が同じ回をやり直す。
-            file! (fn [s]
-                    (spit-atomic! (pending-path) (pr-str {:key key :claims u :filed (get-in s [:filed key]) :before (vec (tickets-by-key key))}))
-                    ;; pending は tick が state (起票回数) を保存した後に消す
-                    (let [id (create-ticket! s key sub)]
-                      (write-open! {:ticket id :key key :claims u})
-                      (assoc s :last-result "filed")))]
-        (if-let [existing (adoptable-ticket s key)]
-          (do (write-open! {:ticket existing :key key :claims u})
+      (let [same (filter #(some #{key} (:keys %)) ts)
+            ;; 最後に解消した票より後の、閉じた票の数が起票の回数
+            unresolved (reverse (take-while (complement resolved?) (reverse same)))
+            closed (filter #(closed-status? (:status %)) unresolved)]
+        (cond
+          ;; 担当ファイルを失った開いている票: 担当を書き戻して採用する
+          (some #(not (closed-status? (:status %))) same)
+          (do (spit-atomic! (claims-path key) (pr-str {:key key :claims u}))
               (assoc s :last-result "adopted"))
-          (if-let [previous (last (tickets-by-key key))]
-            ;; 同じ差分の票が閉じた、または受入後も残ったのに基準が進んでいない。上限まで再起票し、そこで止めて status で知らせる。
-            (if (>= (get-in s [:filed key] 1) max-tickets-per-key)
-              (cond-> (assoc s :last-result "suppressed")
-                (not= key (get-in s [:suppressed :key]))
-                (assoc :suppressed {:key key :ticket previous :notice (create-suppressed-notice! key previous)}))
-              (file! (update-in s [:filed key] (fnil inc 1))))
-            (file! (update-in s [:filed key] (fnil #(max 1 %) 1)))))))))
 
-(defn with-lock [f]
+          ;; 同じ差分の票が上限回数閉じたのに基準が進んでいない。止めて Backlog で知らせる (通知は vault で探してから作る)
+          (>= (count closed) max-tickets-per-key)
+          (let [previous (:id (last same))
+                notice (or (find-notice key) (create-suppressed-notice! key previous))]
+            (stop-point! "notice")
+            (assoc s :last-result "suppressed" :suppressed {:key key :ticket previous :notice notice}))
+
+          :else
+          (do (spit-atomic! (claims-path key) (pr-str {:key key :claims u}))
+              (stop-point! "claims")
+              ;; 起票に失敗したら例外で抜け、state (CI run の読取) を保存しない。次の tick が同じ回をやり直す。
+              (create-ticket! s key (restrict sig u))
+              (stop-point! "create")
+              (assoc s :last-result "filed" :suppressed nil)))))))
+
+(defn with-lock
+  "tick、accept、mark-published を直列にする。lock を取れなければ、tick は次の定期実行に任せて正常終了し、
+  それ以外は例外で失敗する (受入していないのに成功を返さない)。"
+  [f & [{:keys [busy-ok]}]]
   (fs/create-dirs (root))
   (let [lock (fs/path (root) "tick.lock")]
     (when (and (fs/exists? lock)
@@ -515,12 +545,14 @@
       (fs/delete-if-exists lock))
     (if (try (fs/create-file lock) true (catch java.nio.file.FileAlreadyExistsException _ false))
       (try (f) (finally (fs/delete-if-exists lock)))
-      (println "another tick is running"))))
+      (if busy-ok
+        (println "another tick is running")
+        (throw (ex-info "another tick or accept is running; retry later" {}))))))
 
-(defn after? [a b] (and a b (.isAfter (java.time.Instant/parse a) (java.time.Instant/parse b))))
+(defn after? [a b] (boolean (and a b (.isAfter (java.time.Instant/parse a) (java.time.Instant/parse b)))))
 
 (defn ci-verified?
-  "受入後に作られた CI run の成功した比較があるか。失敗した run は確認にならない。"
+  "受入時の run より新しく、受入後に作られた CI run の成功した比較があるか。失敗した run は確認にならない。"
   [s {:keys [at ci-run-id]}]
   (let [ci (:ci s)]
     (boolean (and (:result ci) (:result-run-id ci) (> (:result-run-id ci) (or ci-run-id 0)) (after? (:result-run-at ci) at)))))
@@ -528,49 +560,35 @@
 (defn live-verified? [s {:keys [at]}]
   (boolean (and (get-in s [:live :result]) (after? (get-in s [:live :last-success-at]) at))))
 
-(declare residual)
+(defn live-due?
+  "live の事実を担当して受け入れた票があり、state の live の比較がその受入より前。
+  確認の記録の有無ではなく state で決める (確認を記録した tick が state を保存する前に止まっても、古い比較結果を残さない)。"
+  [s ts]
+  (boolean (some #(and (some live-source? (get-in % [:accepted :claims]))
+                       (not (after? (get-in s [:live :attempted-at]) (get-in % [:accepted :at]))))
+                 ts)))
 
-(defn observe-residuals
-  "受入後の成功した比較が来るたびに、票の担当のうち差分に残る項目を比較元ごとに記録する。
-  別の票の accept が共有の比較結果を消しても、記録した結果は消えない。
-  担当がすべて解消したと確かめた票の key は、解消を確かめた tick で 1 度だけ起票回数を 0 に戻す
-  (起票上限は最後の解消から未解消のまま続いた回数で数える。解消済みの票が残っても、再発後の回数は消さない)。"
-  [s]
-  (let [items (set (signal-items (signals s)))
-        was-resolved (set (keep #(when (:resolved %) (:ticket %)) (:accepted s)))
-        s (update s :accepted
-                  (fn [xs]
-                    (mapv (fn [a]
-                            (let [ci-claims (remove live-source? (:claims a))
-                                  live-claims (filter live-source? (:claims a))
-                                  a (cond-> a
-                                      (and (seq ci-claims) (ci-verified? s a)) (assoc :ci-residual (vec (filter items ci-claims)))
-                                      (and (seq live-claims) (live-verified? s a)) (assoc :live-residual (vec (filter items live-claims))))]
-                              (cond-> a (= [] (residual s a)) (assoc :resolved true))))
-                          xs)))
-        resolved (keep #(when (and (:resolved %) (:key %) (not (was-resolved (:ticket %)))) (:key %)) (:accepted s))]
-    (cond-> s
-      (seq resolved) (update :filed #(merge % (zipmap resolved (repeat 0))))
-      (some #(= (get-in s [:suppressed :key]) %) resolved) (assoc :suppressed nil))))
-
-(defn residual
-  "受入後に来た成功した比較で、受け入れた票の担当がまだ差分に残っているか。比較元のどれかがまだなら unchecked。"
-  [_s {:keys [claims ci-residual live-residual]}]
-  (let [ci? (some (complement live-source?) claims)
-        live? (some live-source? claims)]
-    (if (and (or (not ci?) ci-residual) (or (not live?) live-residual))
-      (vec (concat ci-residual live-residual))
-      "unchecked")))
+(defn record-verifications!
+  "受入後の成功した比較が来た比較元ごとに、受入した担当のうち差分に残る項目を 1 回だけ記録する。"
+  [s ts]
+  (let [items (set (signal-items (signals s)))]
+    (doseq [{:keys [id accepted] :as t} ts
+            src (awaiting t)
+            :when (if (= src :live) (live-verified? s accepted) (ci-verified? s accepted))]
+      (spit-once! (verified-path id src)
+                  (pr-str {:at (str (now))
+                           :residual (vec (filter items (filter (if (= src :live) live-source? (complement live-source?))
+                                                                (:claims accepted))))})))))
 
 (defn status-map [s]
-  (let [opened (read-open)]
+  (let [ts (tickets)
+        holding (filter holds-claims? ts)]
     {:last_tick_at (:last-tick-at s)
      :last_result (:last-result s)
-     :open (mapv (fn [o] {:ticket (:ticket o) :claims (count (:claims o))}) opened)
-     :unclaimed (count (remove (set (mapcat :claims opened)) (signal-items (signals s))))
-     :accepted (mapv (fn [a] {:ticket (:ticket a) :at (:at a) :residual (residual s a)}) (:accepted s))
+     :open (mapv (fn [t] {:ticket (:id t) :claims (count (:claims t)) :accepted (some? (:accepted t))}) holding)
+     :unclaimed (count (remove (set (mapcat :claims holding)) (signal-items (signals s))))
+     :accepted (vec (keep (fn [t] (when (:accepted t) {:ticket (:id t) :at (get-in t [:accepted :at]) :residual (residual t)})) holding))
      :suppressed (:suppressed s)
-     :last_accepted (:last-accepted s)
      :last_published (:last-published s)
      :ci (select-keys (:ci s) [:run-id :run-url :run-at :conclusion :last-success-at :api-error :failure :canary])
      :live (select-keys (:live s) [:attempted-at :last-success-at :failures :failure])}))
@@ -579,11 +597,10 @@
   "運用入口から今の状態が読めるよう、tick ごとに置き換える。"
   []
   (let [s (read-state)
+        m (status-map s)
         v #(or % "未記録")
-        opened (read-open)
         path (str (fs/path (root) "status.md"))
-        tmp (str path ".tmp")
-        last-acc (last (:accepted s))]
+        tmp (str path ".tmp")]
     (spit tmp
           (str/join
            "\n"
@@ -592,13 +609,15 @@
             (str "- 最後の確認: " (v (:last-tick-at s)) "(結果: " (v (:last-result s)) ")")
             (str "- 最後に成功した CI の比較: " (v (get-in s [:ci :last-success-at])) "(run: " (v (get-in s [:ci :run-url])) ")")
             (str "- 最後に成功した live の比較: " (v (get-in s [:live :last-success-at])))
-            (str "- 処理中のチケット(担当の件数): "
-                 (if (seq opened) (str/join ", " (map #(str (:ticket %) "(" (count (:claims %)) ")") opened)) "なし"))
-            (str "- 最後の受入: " (v (get-in s [:last-accepted :at])) " " (or (get-in s [:last-accepted :ticket]) ""))
-            (str "- 受入後の残り: " (if last-acc
-                                    (let [r (residual s last-acc)]
-                                      (str (:ticket last-acc) " " (if (string? r) "未確認(受入後の比較待ち)" (str (count r) " 件"))))
-                                    "未記録"))
+            (str "- 担当を持つチケット(担当の件数): "
+                 (if (seq (:open m)) (str/join ", " (map #(str (:ticket %) "(" (:claims %) ")") (:open m))) "なし"))
+            (str "- 未割当の項目: " (:unclaimed m) " 件")
+            (str "- 受入後の残り: "
+                 (if (seq (:accepted m))
+                   (str/join ", " (map (fn [{:keys [ticket residual]}]
+                                         (str ticket " " (if (string? residual) "未確認(受入後の比較待ち)" (str (count residual) " 件"))))
+                                       (:accepted m)))
+                   "なし"))
             (str "- 最後の配備: " (v (get-in s [:last-published :at])) " " (or (get-in s [:last-published :ticket]) ""))
             (str "- CI の異常: " (v (get-in s [:ci :failure :detail])) (when-let [e (get-in s [:ci :api-error])] (str "(API: " e ")")))
             (str "- live の異常: " (v (get-in s [:live :failure :detail])) "(連続失敗 " (get-in s [:live :failures] 0) " 回)")
@@ -613,28 +632,25 @@
       (require-tickets-dir!)
       (let [s0 (read-state)
             s0 (cond-> s0 (nil? (:started-at s0)) (assoc :started-at (str (now))))
-            ;; 旧 state の処理中票は、今回の入力を読む前の差分を担当として移す
+            ;; 旧 state の処理中票は、今回の入力を読む前の差分を担当にする
             s0 (migrate-legacy s0)
-            ;; 前の tick が起票後 state を保存する前に止まっていれば、担当と起票回数を戻す。
-            ;; 戻した回数は、この tick の起票が pending を上書きする前に state へ保存し、pending を消す。
-            s0 (if (fs/exists? (pending-path))
-                 (let [r (restore-pending! s0)] (write-state! r) (fs/delete-if-exists (pending-path)) r)
-                 s0)
+            ts (tickets)
             before-live (get-in s0 [:live :attempted-at])
-            s1 (observe-residuals (observe-live (observe-ci s0)))
-            ;; canary は状態の確認だけ。前の未解決の差分を再起票や集約へ回さない。
+            s1 (observe-live (observe-ci s0) (live-due? s0 ts))
+            _ (record-verifications! s1 ts)
+            ;; canary は状態の確認だけ。前の未解決の差分を再起票へ回さない。
             fresh? (or (get-in s1 [:ci :new-input?])
                        (and (not= before-live (get-in s1 [:live :attempted-at])) (get-in s1 [:live :new?]))
                        (ci-stale-failure s1))
             s2 (if fresh?
-                 (dispatch-signal s1)
+                 (dispatch-signal s1 ts)
                  (assoc s1 :last-result "no-new-input"))
             s3 (assoc s2 :last-tick-at (str (now)))]
+        (stop-point! "state")
         (write-state! s3)
-        ;; 起票回数を state に保存してから消す
-        (fs/delete-if-exists (pending-path))
         (write-status!)
-        (println "tick:" (:last-result s3) (str/join "," (map :ticket (read-open))))))))
+        (println "tick:" (:last-result s3) (str/join "," (map :id (filter holds-claims? (tickets)))))))
+    {:busy-ok true}))
 
 (defn candidate-path [ticket] (str (fs/path (root) (str "live-candidate-" ticket ".json"))))
 
@@ -646,91 +662,68 @@
     (and (fs/exists? (live-candidate-path)) (= ticket (:ticket (read-json (live-candidate-path))))) (read-json (live-candidate-path))))
 
 (defn apply-claims
-  "基準に票の担当分だけを足し引きする。足すのは監査した候補にある事実、引くのは候補に無い事実だけ。"
+  "基準に票の担当分だけを足し引きする。足すのは監査した候補にある事実、引くのは候補に無い事実だけ。同じ入力なら何度適用しても同じ。"
   [base claims candidate]
   (let [cand (set candidate)
         add (keep #(when (str/starts-with? % "+") (subs % 1)) claims)
         del (keep #(when (str/starts-with? % "-") (subs % 1)) claims)]
     (vec (sort (set/difference (into (set base) (filter cand add)) (set (remove cand del)))))))
 
-(defn find-open [ticket] (some #(when (= ticket (:ticket %)) %) (read-open)))
-
-(defn stop-point!
-  "試験で accept の途中停止を再現する。"
-  [step]
-  (when (= step (System/getenv "INFRA_DIAGRAM_REFRESH_TEST_STOP_AFTER"))
-    (throw (ex-info (str "stopped after " step) {}))))
-
 (defn drop-candidates! [ticket]
   ;; 旧形式の候補は、この票のもの、または開いている票のものでなければ消す (他の開いている票の候補は残す)
   (fs/delete-if-exists (candidate-path ticket))
   (when (fs/exists? (live-candidate-path))
     (let [owner (:ticket (read-json (live-candidate-path)))]
-      (when (or (= owner ticket) (not (find-open owner)))
+      (when (or (= owner ticket) (nil? owner) (closed-status? (ticket-status owner)))
         (fs/delete-if-exists (live-candidate-path))))))
 
+(defn find-ticket [ticket] (some #(when (= ticket (:id %)) %) (tickets)))
+
 (defn accept!
-  "配備を確認した agent だけが呼ぶ。票の担当分だけ live の基準を進める。IaC の基準は iac-baseline で作った PR の merge で進む。"
+  "配備を確認した agent だけが呼ぶ。票の担当分だけ live の基準を進め、受入を記録する。IaC の基準は iac-baseline で作った PR の merge で進む。
+  state の比較結果、異常、live の連続失敗数は変えない (受入後の比較で確かめる)。"
   [ticket]
   (with-lock
     (fn []
-      (let [s (read-state)
-            o (find-open ticket)
-            recorded? (some #(= ticket (:ticket %)) (:accepted s))]
-        ;; 受入を記録し担当を外した後に止まった再試行は、残りの片付けだけ行う
-        (when (and (not o) recorded?)
-          (drop-candidates! ticket)
-          (write-status!)
-          (println "already accepted" ticket))
-        ;; System/exit だと lock を残すので例外で抜ける
-        (when-not (or o recorded?)
-          (throw (ex-info (str "not an open ticket: " ticket " open=" (str/join "," (map :ticket (read-open)))) {})))
-        (when o
-        ;; Done にした票は、次の tick が担当を外す前でも受け入れない
-        (when (closed-status? (ticket-status ticket))
-          (throw (ex-info (str "ticket is done or missing: " ticket) {})))
-        (let [live-claims (filter live-item? (:claims o))
-              cand (own-candidate ticket)]
-          ;; 監査していない live の値で基準を進めない。候補は監査した snapshot から agent が作る。
-          (when (and (seq live-claims) (nil? cand))
-            (throw (ex-info (str "live has a diff but no candidate for " ticket ": run live-candidate with the audited snapshot") {})))
-          ;; 基準より先に受入を記録する。どこで止まっても、担当ファイルが残るので再試行で残りを行える。
-          ;; 結果を捨てるだけで、差分が解消したとは決めない。次の比較で担当が残れば residual に出る。
-          (write-state! (-> s
-                            (assoc-in [:ci :result] nil)
-                            (assoc-in [:live :result] nil)
-                            (assoc-in [:ci :failure] nil)
-                            (assoc-in [:live :failure] nil)
-                            (assoc-in [:live :failures] 0)
-                            ;; 次の tick で live を比べ直す
-                            (assoc-in [:live :attempted-at] nil)
-                            ;; 再試行は同じ票の記録を置き換え、受入時刻を新しくする
-                            (update :accepted #(vec (take-last 20 (conj (vec (remove (fn [a] (= ticket (:ticket a))) %))
-                                                                        {:ticket ticket :key (:key o) :at (str (now)) :claims (:claims o)
-                                                                         :ci-run-id (get-in s [:ci :input-run-id])}))))
-                            (assoc :suppressed nil :last-accepted {:ticket ticket :at (str (now))})))
-          (stop-point! "state")
-          (when (and cand (seq live-claims))
-            (let [base (if (fs/exists? (live-baseline-path)) (:facts (read-json (live-baseline-path))) [])
-                  tmp (str (live-baseline-path) ".tmp")]
-              (write-json! tmp {:schema 1 :ticket ticket :facts (apply-claims base live-claims (:facts cand))})
-              (fs/move tmp (live-baseline-path) {:replace-existing true :atomic-move true})))
-          (stop-point! "baseline")
-          (drop-open! ticket)
-          (stop-point! "drop-open")
-          (drop-candidates! ticket))
-        (write-status!)
-        (println "accepted" ticket))))))
-
-(defn claims-of [ticket]
-  (or (:claims (find-open ticket))
-      (:claims (last (filter #(= ticket (:ticket %)) (:accepted (read-state)))))))
+      (require-tickets-dir!)
+      ;; System/exit だと lock を残すので例外で抜ける
+      (when (closed-status? (ticket-status ticket))
+        (throw (ex-info (str "ticket is done or missing: " ticket) {})))
+      (let [t (find-ticket ticket)
+            claims (:claims t)]
+        (when (empty? claims)
+          (throw (ex-info (str "no claims for " ticket ": not an infra-diagram-refresh ticket") {})))
+        (if (accepted-record ticket)
+          ;; 受入を記録した後に止まった再試行は、片付けだけ行う。基準は触らない。
+          (do (drop-candidates! ticket)
+              (write-status!)
+              (println "already accepted" ticket))
+          (let [live-claims (filter live-item? claims)
+                cand (own-candidate ticket)]
+            ;; 監査していない live の値で基準を進めない。候補は監査した snapshot から agent が作る。
+            (when (and (seq live-claims) (nil? cand))
+              (throw (ex-info (str "live has a diff but no candidate for " ticket ": run live-candidate with the audited snapshot") {})))
+            ;; 基準 → 受入の記録の順。記録の前に止まれば、再試行が同じ値で基準を置き換えてから記録する。
+            (when (seq live-claims)
+              (let [base (if (fs/exists? (live-baseline-path)) (:facts (read-json (live-baseline-path))) [])
+                    tmp (str (live-baseline-path) ".tmp")]
+                (write-json! tmp {:schema 1 :ticket ticket :facts (apply-claims base live-claims (:facts cand))})
+                (fs/move tmp (live-baseline-path) {:replace-existing true :atomic-move true})))
+            (stop-point! "baseline")
+            (spit-once! (accepted-path ticket)
+                        (pr-str {:ticket ticket :keys (:keys t) :claims claims :at (str (now))
+                                 :ci-run-id (get-in (read-state) [:ci :input-run-id])}))
+            (stop-point! "record")
+            (drop-candidates! ticket)
+            (write-status!)
+            (println "accepted" ticket)))))))
 
 (defn iac-baseline!
   "票の担当分だけを IaC の基準へ反映したファイルを作る。facts は監査した staging の collect 結果。"
   [{:keys [ticket facts baseline out]}]
-  (let [claims (claims-of ticket)]
-    (when-not claims (throw (ex-info (str "no claims for " ticket) {})))
+  (require-tickets-dir!)
+  (let [claims (:claims (find-ticket ticket))]
+    (when (empty? claims) (throw (ex-info (str "no claims for " ticket) {})))
     (let [b (read-json baseline)
           f (read-json facts)
           r (rules)
@@ -780,5 +773,5 @@
                          (set-live-candidate! b c)
                          (do (println "usage: live-candidate --ticket BOXP-N SNAPSHOT.json") (System/exit 2)))
       "seed-live" (seed-live! a)
-      "mark-published" (mark-published! a)
+      "mark-published" (try (mark-published! a) (catch clojure.lang.ExceptionInfo e (fail e)))
       (do (println "usage: refresh.bb tick|status|accept --ticket BOXP-N|iac-baseline --ticket BOXP-N --facts F --baseline B --out O|live-candidate --ticket BOXP-N SNAPSHOT.json") (System/exit 2)))))
