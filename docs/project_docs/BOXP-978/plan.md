@@ -28,7 +28,7 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
    3. PR-B をマージ → 続けて PR-A（本 PR）をマージ → `apply.yaml` の apply 成功を確認。無効化中なので、PR-B 後に他 target の plan が fail-closed で失敗し続ける期間も生じない。
    4. 両 workflow を `gh workflow enable`。無効化中に event があった PR は一覧にし、新しい push で plan し直す。
    - 中止条件: 手順 2 で 0 件にできない／手順 3 の apply が失敗 → 無効のまま止めて本人に報告（公開に戻して迂回しない）。
-   - 無効化は本人確認（CD-04）のうえ切替の数分〜十数分だけで、撤回済みの一律停止ではない。
+   - 無効化は本人了承（CD-06）のうえ切替の数分〜十数分だけで、撤回済みの一律停止ではない。
 3. PR-A（本 PR）: `terraform/aws/tfaction` に
    - バケット（Block Public Access 4 項目、ACL 無効、SSE-S3、バージョニング有効、`tfaction_plan/` の現行版・非現行版とも 30 日失効）
    - バケットポリシー: 非 TLS 拒否／object 読み取りは apply ロール以外を明示 Deny（plan ロールは ReadOnlyAccess を持つため）／object 書き込みは plan ロール以外を明示 Deny
@@ -46,7 +46,7 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
   - 機密性・完全性は守られる: apply は head SHA 照合で選んだ run のメタの key だけを読み SHA-256 を照合するので、上書きされた plan は apply されない。plan ロールは GetObject を拒否される。
   - 新しい能力ではない: 同じ主体は既に state バケットの `*.tflock` への PutObject/DeleteObject（terraform-aws-tfaction v0.2.5 `lock_terraform_state`）で lock を置き任意 target の apply を止められ、ReadOnlyAccess と terraform plan で SSM 値も読める。
   - 回復: 影響を受けた PR の plan を新しい attempt で実行し直し（key に attempt 番号が入るので別 key）、apply を再実行する。上書き前の版はバージョンとして 30 日残り調査に使える。
-- この残余は PR-B マージの本人確認（CD-04）で併せて了承を得る。tfaction が If-None-Match を送るようになれば、バケットポリシーで上書きを禁止して閉じる。
+- 本人了承済み（2026-12-03、チケット BOXP-978 Conditions CD-06「案A」）: この可用性の残余（照合不一致時に apply が安全側に停止し、新しい attempt で再 plan が必要になりうる）を受容し、R24 の切替手順の範囲で進める。代替案（tfaction に If-None-Match 送信を追加して上書き禁止）は方式変更のため本チケットでは採らない。tfaction が If-None-Match を送るようになれば、バケットポリシーで上書きを禁止して閉じる。
 
 ## 対象外
 

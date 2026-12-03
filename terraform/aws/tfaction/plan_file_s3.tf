@@ -98,6 +98,11 @@ resource "aws_s3_bucket_policy" "plan_file" {
 }
 
 # The only new permission of the plan role: put plan files under the prefix.
+# Accepted residual (owner-approved, BOXP-978 CD-06, spec R25): the plan role is
+# shared by every branch run, so a pusher can overwrite another run's key. tfaction
+# v2.3.5 sends no If-None-Match, so overwrite cannot be denied here. apply verifies
+# the SHA-256 from the run's meta and stops on mismatch (fail-closed); recovery is
+# a re-plan in a new attempt. Close it once tfaction sends If-None-Match.
 resource "aws_iam_role_policy" "terraform_plan_put_plan_file" {
   name = "put-plan-file"
   role = module.aws.aws_iam_role_terraform_plan_name
