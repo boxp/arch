@@ -3268,6 +3268,7 @@ test_observation_routes_prompt_section() {
   assert_file_contains "${prompt_log}" 'not required for every task'
   assert_file_contains "${prompt_log}" 'Pod logs .*Grafana.*Loki'
   assert_file_contains "${prompt_log}" 'metrics.*Prometheus'
+  assert_file_contains "${prompt_log}" '--expand-header'
   assert_file_contains "${prompt_log}" 'Langfuse.*session id is the ticket ID'
   assert_file_contains "${prompt_log}" 'Do not create or bind ServiceAccounts'
   assert_file_contains "${prompt_log}" 'When a route is unavailable or empty'
