@@ -1738,3 +1738,62 @@ it('BOXP-766: 票の詳細は本人と検証用だけ。眼鏡・通知は 403�
     server.close()
   }
 })
+it('BOXP-982: 盤は本人に実際の盤、検証用に合成の盤。眼鏡・通知・テロップは 403。段 1 は閲覧のみで GET 以外は 405', async () => {
+  const calls: string[] = []
+  const kanban = {
+    board: async () => {
+      calls.push('board')
+      return {
+        state: 'ok' as const,
+        fetchedAt: 'f',
+        board: { schema: 'kohako-kanban/v1', version: 'v', blocked: 0, columns: [] },
+      }
+    },
+    ticket: async (id: string) => {
+      calls.push(id)
+      return id === 'BOXP-1'
+        ? { state: 'ok' as const, fetchedAt: 'f', ticket: { id } }
+        : id === 'BOXP-2'
+          ? { state: 'unavailable' as const }
+          : { state: 'not_found' as const }
+    },
+  }
+  const mk = (k?: unknown) =>
+    createServer(
+      createApp({
+        authenticate: async (h) => (h.authorization as 'owner' | 'verifier' | 'g2' | 'notifier' | 'telop') ?? null,
+        g2Mode: 'write',
+        kanban: k as never,
+      }),
+    )
+  const server = mk(kanban),
+    off = mk()
+  for (const s of [server, off]) await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve))
+  const at = (s: typeof server) => (s.address() as { port: number }).port
+  const req = (s: typeof server, who: string, path: string, method = 'GET') =>
+    fetch(`http://127.0.0.1:${at(s)}/kohako/api/v1/${path}`, { method, headers: { authorization: who } })
+  try {
+    const r = await req(server, 'owner', 'board')
+    expect(r.status).toBe(200)
+    expect(r.headers.get('cache-control')).toBe('no-store')
+    expect(await r.json()).toMatchObject({ state: 'ok', writable: false, board: { version: 'v' } })
+    expect(await (await req(server, 'owner', 'board/tickets/BOXP-1')).json()).toMatchObject({
+      ticket: { id: 'BOXP-1' },
+    })
+    expect((await req(server, 'owner', 'board/tickets/BOXP-2')).status).toBe(503)
+    expect((await req(server, 'owner', 'board/tickets/BOXP-3')).status).toBe(404)
+    expect((await req(server, 'owner', 'board/tickets/boxp-1')).status).toBe(404)
+    expect((await req(server, 'owner', 'board/x')).status).toBe(404)
+    expect((await req(server, 'owner', 'board', 'POST')).status).toBe(405)
+    for (const who of ['g2', 'notifier', 'telop']) expect((await req(server, who, 'board')).status).toBe(403)
+    const v = await (await req(server, 'verifier', 'board')).json()
+    expect(JSON.stringify(v)).toContain('BOXP-90002')
+    expect((await req(server, 'verifier', 'board/tickets/BOXP-90002')).status).toBe(200)
+    expect((await req(server, 'verifier', 'board/tickets/BOXP-1')).status).toBe(404)
+    expect(calls).toEqual(['board', 'BOXP-1', 'BOXP-2', 'BOXP-3'])
+    expect((await req(off, 'owner', 'board')).status).toBe(503)
+  } finally {
+    server.close()
+    off.close()
+  }
+})
