@@ -3244,6 +3244,37 @@ test_groom_prompt_includes_append_note() {
   assert_file_contains "${prompt_log}" 'milestone'
 }
 
+# BOXP-987: every worker prompt names the existing observation routes (Grafana
+# for Pod logs and metrics, Langfuse for agent run traces), says they are not
+# mandatory, forbids new SA/RBAC for log reading and asks to record gaps.
+test_observation_routes_prompt_section() {
+  local tmp vault state bin prompt_log
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  prompt_log="${tmp}/codex-prompt.log"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  write_board "${vault}" "- [ ] [[Tickets/BOXP-987|BOXP-987: observation routes]] #ticket status::in-progress"
+  write_ticket "${vault}" BOXP-987 in-progress codex
+
+  PATH="${bin}:$PATH" \
+    CODEX_FAKE_PROMPT_LOG="${prompt_log}" \
+    CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' \
+    run_tick "${vault}" "${state}" env >"${tmp}/observation-routes.out"
+
+  assert_file_contains "${prompt_log}" '^Observation routes \(観測経路\):'
+  assert_file_contains "${prompt_log}" 'not required for every task'
+  assert_file_contains "${prompt_log}" 'Pod logs .*Grafana.*Loki'
+  assert_file_contains "${prompt_log}" 'metrics.*Prometheus'
+  assert_file_contains "${prompt_log}" '--expand-header'
+  assert_file_contains "${prompt_log}" 'Langfuse.*session id is the ticket ID'
+  assert_file_contains "${prompt_log}" 'Do not create or bind ServiceAccounts'
+  assert_file_contains "${prompt_log}" 'When a route is unavailable or empty'
+  assert_file_not_contains "${prompt_log}" 'glsa_'
+}
+
 test_assignee_model_routing() {
   CODEX_TASK_BOARD_AUTONOMY_V2=false bb "${RUNNER}" test
   # I1 deliberately has no activation switch, even with a requested opt-in.
