@@ -8197,11 +8197,14 @@
 
 (defn handoff-chain-restarted?
   "The Owner assigned `start` (it is not the last handoff target). Never true
-  for an unreadable record."
+  for an unreadable record, nor for the assignee a committed handoff left on
+  both sides when the Owner's newer update copied it (:continue-for, spec T4:
+  the runner cannot tell that copy from an assignment, so the chain goes on)."
   [record start _basis-ids]
   (boolean (and record (not (:unreadable? record))
                 (seq (:entries record))
-                (not= start (:to (peek (:entries record)))))))
+                (not= start (:to (peek (:entries record))))
+                (not= start (:continue-for record)))))
 
 (defn handoff-approval-renewed?
   "The Owner approved a 引き継ぎ先 after the last handoff was committed: the
@@ -8241,6 +8244,25 @@
   [chain start basis-ids]
   (when (seq (counted-handoff-entries chain start basis-ids))
     chain))
+
+(defn committed-chain-length
+  "Spec T5: the chain length a run's end (and the resume check of that run)
+  counts: the chain as the run's start left it, never counted again with the
+  approvals read now. An approval the Owner added during the run starts the
+  chain again only at the next start (codex review of arch#16048). An
+  unreadable record counts as unlimited."
+  [record]
+  (cond
+    (nil? record) 0
+    (:unreadable? record) Long/MAX_VALUE
+    :else (count (remove :direct? (:entries record)))))
+
+(defn chain-basis-ids
+  "The approval ids kept with a chain entry: the ones the run's start read
+  (spec T5), so an approval added during the run is new at the next start.
+  Without them (the start could not read the approvals) the ids read now."
+  [run-record t]
+  (vec (sort (or (:basis-ids run-record) (:basis-ids t)))))
 
 (defn chain-with-entry
   "The chain with a committed handoff's entry, idempotent per run (a repeated
@@ -8399,7 +8421,7 @@
               :continue-ready? (boolean continue-ready?)
               :basis basis
               :owner (when request? (handoff-owner-rules text))
-              :chain (when request? (effective-handoff-chain (read-handoff-chain ticket-id) start-assignee (basis-ids basis)))
+              :chain (when request? (committed-chain-length (read-handoff-chain ticket-id)))
               :limit (handoff-limit)
               :review-pending? (when request?
                                  (boolean (some #(or (stagnation-review-open? %)
@@ -8478,8 +8500,9 @@
      ticket-id
      (fn [rec]
        (assoc rec
-              :run {:run-id run-id :agent agent :start-rev start-rev
-                    :helper-guarded? (worker-helpers-guarded?)}
+              :run (cond-> {:run-id run-id :agent agent :start-rev start-rev
+                             :helper-guarded? (worker-helpers-guarded?)}
+                     basis-ids (assoc :basis-ids (vec (sort basis-ids))))
               :apply nil
               :chain (chain-after-start (:chain rec) agent basis-ids))))
     true
@@ -8712,20 +8735,42 @@
        (when basis (str "、本人指定 " basis)) "）。Ready・新しい rev で次 run は " to
        " が着手する。継続予算・PR gate の再試行数・Conditions・TODO はそのまま引き継ぐ。"))
 
+(declare commit-handoff!)
 (defn plan-handoff!
   "BOXP-918: before the card and the ticket are written, the handoff target
   is saved into this run's start record (as the resume check's planned
   transition) and the chain entry is added (idempotent per run). A write
   that stops halfway is finished with the same target and revision by the
-  exception path or the next lock, never judged again nor written back to A."
-  [ticket-id run-id rev t]
+  exception path or the next lock, never judged again nor written back to A.
+  BOXP-950 (spec T2, codex review of arch#16048): the commit is made under the
+  ticket lock the Owner's Conditions and TODO commands write with, and H2 and
+  H4 are read again inside it, so an Owner refusal or a required TODO that
+  landed between the end's judgement and the commit is never missed. Returns
+  the target, or {:refused rules} with nothing written."
+  [ticket-id run-id rev t & [start-todo]]
+  @todo-module-loaded?
+  (locking (ticket-mutex ticket-id)
+    (with-vault-writer-lock
+     (fn []
+       ((or (resolve 'task-board-todos/with-lock) (fn [_ f] (f))) (ticket-path ticket-id)
+        (fn []
+          (let [text (slurp (str (ticket-path ticket-id)))
+                view (when @todo-module-loaded? ((resolve 'task-board-todos/ticket-view) text))
+                rules (cond-> []
+                        (not (handoff-todo-clear? start-todo view)) (conj "H2")
+                        (owner-refuses-target? (handoff-owner-rules text) (handoff-basis text) (:to t)) (conj "H4"))]
+            (if (seq rules)
+              {:refused rules}
+              (commit-handoff! ticket-id run-id rev t)))))))))
+
+(defn commit-handoff! [ticket-id run-id rev t]
   (let [record (read-assignment-run ticket-id)]
     (when (not= run-id (:run-id record))
       (throw (ex-info "no start record of this run; the handoff is not written" {})))
     (let [{:keys [seen own-revs]} (plan-revisions ticket-id t)
           target {:kind :handoff :rev rev :status "ready" :assignee (:to t)
                   :seen seen :own-revs own-revs
-                  :chain {:start (:from t) :basis-ids (vec (sort (:basis-ids t)))
+                  :chain {:start (:from t) :basis-ids (chain-basis-ids record t)
                           :entry {:from (:from t) :to (:to t) :run run-id :rev rev
                                   :reason (handoff-reason-text (:reason t))}}
                   :handoff-summary {:from (:from t) :to (:to t) :reason (handoff-reason-text (:reason t))
@@ -8746,7 +8791,7 @@
   so a stop after the card write is finished with the same revision, chain
   entry and Note instead of reading the card's new revision as an external
   update (codex review of arch#16000)."
-  [ticket-id run-id action agent lane result exit review-gate {:keys [to basis card-status basis-ids] :as t}]
+  [ticket-id run-id action agent lane result exit review-gate {:keys [to basis card-status] :as t}]
   (let [{:keys [seen own-revs]} (plan-revisions ticket-id t)
         rev (new-rev)
         status (or card-status "ready")
@@ -8754,7 +8799,7 @@
         marker (handoff-note-marker ticket-id run-id)
         target {:kind :handoff :rev rev :status status :assignee to
                 :seen seen :own-revs own-revs
-                :chain {:start agent :basis-ids (vec (sort basis-ids))
+                :chain {:start agent :basis-ids (chain-basis-ids (read-assignment-run ticket-id) t)
                         :entry {:from agent :to to :run run-id :rev rev :direct? true}}
                 :handoff-summary handoff
                 :note-marker marker
@@ -8848,9 +8893,72 @@
                              (str marker " 成立済みの遷移（→ " (handoff-name-label (:assignee target)) "、rev " (:rev target)
                                   "）の後に本人の更新（rev " (:board_rev fm) "）があったため、票とカードは本人の指示のまま。"
                                   "遷移は記録に残す（移譲は連鎖に数えたまま、Done は連鎖を消す）。"))
-          (finish-run-record! ticket-id run-id)
+          ;; A committed handoff whose run's own assignee is now on both
+          ;; sides: the Owner's update (a lane change through the helper)
+          ;; copied the ticket's old assignee. That copy is not the Owner's
+          ;; assignment the runner can tell apart, so the chain goes on for it
+          ;; (spec T4, codex review of arch#16048); the same write ends the run.
+          (let [from (get-in target [:chain :start])
+                continue? (and (= :handoff (:kind target)) from (= from (:assignee fm))
+                               (not= from (:assignee target)))]
+            (update-transition-record!
+             ticket-id
+             (fn [rec]
+               (if (= run-id (get-in rec [:run :run-id]))
+                 (let [done (finished-record rec)]
+                   (cond-> done
+                     (and continue? (seq (get-in done [:chain :entries]))) (assoc-in [:chain :continue-for] from)))
+                 rec))))
           (log! (str "not starting " ticket-id ": the Owner's update came after the transition of run " run-id "; finished it without writing over"))))
     true))
+
+(defn resume-done-hold-target!
+  "Spec T6 (codex review of arch#16048): a committed Done that the resume check
+  is about to write passes the same TODO re-check as the normal end. When a
+  required item arrived after the end's first check, the Done did not happen:
+  in one write its target is replaced by the held result (Ready with the run's
+  assignee and its start revision, or Blocked / boxp once the continuation
+  budget is spent; the chain stays), made under the ticket lock the Owner's
+  TODO commands write with. Returns that target, nil when nothing is held."
+  [ticket-id {:keys [run-id agent start-rev] :as record}]
+  (let [done (:apply record)
+        start-todo (read-edn-file (fs/path (run-dir ticket-id run-id) "todo-start.edn") nil)]
+    (when (and (= :done (:kind done)) start-todo @todo-module-loaded?)
+      (locking (ticket-mutex ticket-id)
+        (with-vault-writer-lock
+         (fn []
+           ((resolve 'task-board-todos/with-lock) (ticket-path ticket-id)
+            (fn []
+              (let [latest ((resolve 'task-board-todos/ticket-view) (slurp (str (ticket-path ticket-id))))
+                    recheck ((resolve 'task-board-todos/gate-decision)
+                             {:view latest :start-rev (:rev start-todo) :result "done"})]
+                (when (:hold? recheck)
+                  (let [gate (consume-continuation! ticket-id run-id {:ok? true})
+                        exhausted? (:continuation-exhausted? gate)
+                        states (frequencies (map :state (:items latest)))
+                        todo {:rev (:rev latest) :mode (:mode latest) :unreceived (get states :unreceived 0)
+                              :open (get states :received 0) :gate "held"}
+                        ids (str/join ", " (:blocking-ids recheck))
+                        target (merge (select-keys done [:seen])
+                                      {:kind :held
+                                       :own-revs (vec (distinct (conj (vec (:own-revs done)) (:rev done))))
+                                       :closed ""
+                                       :todo todo
+                                       :note-marker (str "復帰時の追加: ticket=" ticket-id "; run=" run-id ";")
+                                       :note (str "復帰時の追加: ticket=" ticket-id "; run=" run-id "; 中断前に成立した Done を書く前の再判定で必須 TODO を検出。Done は成立しなかったものとし、"
+                                                  (if exhausted? "継続予算切れのため Blocked。未受領: " "担当の次 run へ継続: ") ids)}
+                                      (if exhausted?
+                                        {:rev (new-rev) :status "blocked" :assignee "boxp" :event-from "in-progress"
+                                         :blocked-summary {:blocker-category "todo-gate-exhausted"
+                                                           :blocker-reason (str "復帰時の TODO 再判定で未受領: " ids)}}
+                                        {:rev (if (str/blank? start-rev) (new-rev) start-rev) :status "ready" :assignee agent}))]
+                    (update-transition-record!
+                     ticket-id
+                     (fn [rec]
+                       (when (not= run-id (get-in rec [:run :run-id]))
+                         (throw (ex-info "the start record changed; the held result is not committed" {})))
+                       (assoc rec :apply target)))
+                    target)))))))))))
 
 (defn resume-assignment-check!
   "Called right after a new lock was taken. When an earlier run of this ticket
@@ -8870,7 +8978,10 @@
       ;; A transition decided by an earlier check but not fully written:
       ;; finish it as planned without judging again.
       (and (:apply record) (resume-plan-current? ticket-id (:apply record)))
-      (do (apply-resume-transition! ticket-id record (:apply record))
+      (let [target (or (resume-done-hold-target! ticket-id record) (:apply record))]
+          (when (= :held (:kind target))
+            (record-todo-gate-hold! ticket-id run-id (:todo target)))
+          (apply-resume-transition! ticket-id record target)
           (log! (str "not starting " ticket-id ": finished the resume transition planned after run " run-id))
           true)
 
@@ -8936,7 +9047,7 @@
                 marker (str "中断した run " run-id " の再開時確認: 引き継ぎ: ")]
             ;; The chain entry is committed with the target (spec T2).
             (plan! {:rev rev :status from-status :assignee (:to t)
-                    :chain {:start agent :basis-ids (vec (sort (:basis-ids t)))
+                    :chain {:start agent :basis-ids (chain-basis-ids record t)
                             :entry {:from agent :to (:to t) :run run-id :rev rev :direct? true}}
                     :handoff-summary {:from agent :to (:to t) :basis (:basis t) :direct? true :resumed? true}
                     :note-marker marker
@@ -9496,6 +9607,21 @@
                                                                   (handoff-todo-clear? (read-edn-file (fs/path dir "todo-start.edn") nil)
                                                                                        (todo-view ticket-id)))})
                                    @docs-applied? (docs-applied-transition assignee))
+                      ;; BOXP-950 (spec T2, codex review of arch#16048): a worker's
+                      ;; handoff is committed here, under the ticket lock the Owner's
+                      ;; Conditions / TODO commands write with, H2 and H4 read again
+                      ;; inside it. A refusal that landed before the commit turns the
+                      ;; handoff into a refused one (Blocked / boxp).
+                      handoff-commit (when (and (= :handoff (:kind transition)) (not (:direct? transition)))
+                                       (plan-handoff! ticket-id run-id (new-rev)
+                                                      (assoc transition :continuation (str (:continuation-count review-gate) "/" (continuation-limit)))
+                                                      (read-edn-file (fs/path dir "todo-start.edn") nil)))
+                      transition (if-let [rules (:refused handoff-commit)]
+                                   (-> transition
+                                       (dissoc :chain :reason :basis)
+                                       (assoc :kind :handoff-refused :rules rules))
+                                   transition)
+                      handoff-commit (when-not (:refused handoff-commit) handoff-commit)
                       ;; A handoff keeps the PR gate retry history with the
                       ;; ticket (spec H7); every other passed gate clears it
                       ;; (codex review of arch#16000).
@@ -9638,7 +9764,8 @@
                         ;; the earlier lane back. A continuation keeps the
                         ;; assignment and its revision.
                         ;; BOXP-826: a handoff is a new assignment: new revision.
-                        rev (when (or handoff-to (#{"done" "blocked"} next-status)) (new-rev))
+                        rev (cond handoff-to (:rev handoff-commit)
+                                  (#{"done" "blocked"} next-status) (new-rev))
                         planned-target (atom nil)]
                     ;; localllm docs-edit: journal the transition before it
                     ;; starts so a crash in the middle is completed (not rolled
@@ -9646,9 +9773,7 @@
                     (when @docs-applied?
                       (record-localllm-commit! ticket-id run-id :committing next-status))
                     (when handoff-to
-                      (reset! planned-target
-                              (plan-handoff! ticket-id run-id rev
-                                             (assoc transition :continuation (str (:continuation-count review-gate) "/" (continuation-limit)))))
+                      (reset! planned-target handoff-commit)
                       (mark-run! ticket-id run-id :succeeded
                                  (assoc (dissoc (read-edn-file (fs/path dir "summary.edn") {}) :status)
                                         :handoff {:from assignee :to handoff-to :reason (handoff-reason-text (:reason transition))

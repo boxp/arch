@@ -1000,5 +1000,120 @@
     (is (true? (resume-revision-pending? {:line "- [ ] x rev::r3"} {:board_rev "r2"} "r1")))
     (is (false? (resume-revision-pending? {:line "- [ ] x rev::r2"} {:board_rev "r2"} "r1")))))
 
+;; ---------------------------------------------------------------------------
+;; codex review of arch#16048. Expected values come from spec.md 「遷移記録の一本化」
+;; T2, T4, T5 and T6, not from the implementation.
+
+;; T5: an approval the Owner adds during a run starts the chain again at the
+;; next start, not at that run's end. The end counts the chain as the start
+;; left it, and the entry keeps the approvals the start read.
+(deftest approval-added-during-the-run-counts-at-the-next-start
+  (let [{:keys [vault state]} (resume-fixture)
+        ticket (str vault "/Tickets/BOXP-1.md") board (str vault "/Boards/Task Board.md")
+        path (str state "/transitions/BOXP-1.edn")
+        one (add-condition (str/replace base-ticket "assignee: claude-fable" "assignee: claude-fable")
+                           "承認" "引き継ぎ先: claude-opus（初回）" "hermes-agent" :reply-id "r1")]
+    (spit ticket one)
+    (spit board (str/replace (slurp board) "assignee::codex-sol" "assignee::claude-fable"))
+    (spit path (pr-str {:chain {:entries [{:from "codex" :to "codex-sol" :run "r1"} {:from "codex-sol" :to "claude-fable" :run "r2"}]
+                                :basis-ids ["CD-01"]}}))
+    (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
+                  stagnation-reviews-for (constantly []) provider-quota-status (constantly {:decision :allow})]
+      (binding [*err* (java.io.StringWriter.)]
+        (is (true? (write-assignment-run! "BOXP-1" "r3" "claude-fable" nil (basis-ids (handoff-basis one)))))
+        (is (= 2 (committed-chain-length (read-handoff-chain "BOXP-1"))) "the start kept the chain (2/2)")
+        ;; The Owner approves another target while r3 runs.
+        (spit ticket (add-condition one "承認" "引き継ぎ先: claude-opus（追加）" "hermes-agent" :reply-id "r2"))
+        (let [t (end-assignment-transition "BOXP-1" "claude-fable" nil
+                                           {:handoffs ["claude-opus"] :handoff-reason "枠" :continue-ready? true})]
+          (is (= :handoff-refused (:kind t)))
+          (is (some #{"H5"} (:rules t)) "the end does not count the chain again: the third handoff is refused"))
+        (testing "a handoff committed in a run keeps the approvals its start read"
+          (is (= ["CD-01"] (chain-basis-ids (read-assignment-run "BOXP-1") {:basis-ids #{"CD-01" "CD-02"}}))))
+        (testing "the next start reads the new approval and starts the chain again"
+          (is (true? (write-assignment-run! "BOXP-1" "r4" "claude-fable" nil (basis-ids (handoff-basis (slurp ticket))))))
+          (is (= 0 (committed-chain-length (read-handoff-chain "BOXP-1")))))))))
+
+;; T4: a stop after the card write of a committed handoff (2/2), then an Owner
+;; lane change through the helper that copies the ticket's old assignee onto
+;; both sides. That copy is not an assignment the runner can tell apart: the
+;; chain goes on for it, so its next run cannot make a third handoff.
+(deftest lane-change-copying-the-old-assignee-keeps-the-chain
+  (let [{:keys [vault state]} (resume-fixture)
+        record (str state "/transitions/BOXP-1.edn")
+        board (str vault "/Boards/Task Board.md") ticket (str vault "/Tickets/BOXP-1.md")]
+    (put-record! record :chain {:entries [{:from "codex" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []})
+    (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
+    (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
+                  record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+      (binding [*err* (java.io.StringWriter.)]
+        (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2 :basis-ids #{}})
+        ;; Only the card got the new assignee; then the helper's lane change
+        ;; writes the ticket's assignee (codex-sol) onto both sides.
+        (spit board (str/replace (slurp board) "assignee::codex-sol" "assignee::claude-fable rev::rev-c"))
+        (owner-helper-reassign! vault "codex-sol")
+        (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
+        (is (re-find #"(?m)^board_rev: owner-1$" (slurp ticket)) "the Owner's revision stays")
+        (is (not (run-left? record)))
+        (is (= 2 (count (:entries (read-handoff-chain "BOXP-1")))))
+        (is (true? (write-assignment-run! "BOXP-1" "r3" "codex-sol" nil #{})))
+        (is (= 2 (committed-chain-length (read-handoff-chain "BOXP-1"))) "codex-sol's run does not start the chain again")
+        (is (some #{"H5"} (:rules (handoff-decision {:start "codex-sol" :handoffs ["claude-opus"] :handoff-reason "r"
+                                                     :continue-ready? true :basis {} :owner {}
+                                                     :chain (committed-chain-length (read-handoff-chain "BOXP-1"))
+                                                     :targets #{"claude-opus"}}))))
+        (testing "the Owner assigning a third assignee still starts it again"
+          (is (true? (write-assignment-run! "BOXP-1" "r4" "claude-opus" nil #{})))
+          (is (= 0 (committed-chain-length (read-handoff-chain "BOXP-1")))))))))
+
+;; T2: the commit reads H2 and H4 again under the ticket lock the Owner's
+;; commands write with. A refusal or a body change that landed after the end's
+;; judgement but before the commit refuses the handoff; nothing is committed.
+(deftest refusal-before-the-commit-is-not-missed
+  (doseq [[label change! start-todo rule]
+          [["引き継ぎ不可" forbid-handoff! nil "H4"]
+           ["required TODO" (fn [t] (spit t (str/replace (slurp t) "## Notes" "本人の追加\n\n## Notes")))
+            :start "H2"]]]
+    (testing label
+      (let [{:keys [vault state]} (resume-fixture)
+            record (str state "/transitions/BOXP-1.edn")
+            ticket (str vault "/Tickets/BOXP-1.md")]
+        (put-record! record :chain {:entries [{:from "codex" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []})
+        (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
+        (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)]
+          (binding [*err* (java.io.StringWriter.)]
+            (let [start (when start-todo ((todos 'ticket-view) (slurp ticket)))]
+              (change! ticket)
+              (is (= {:refused [rule]}
+                     (plan-handoff! "BOXP-1" "r1" "rev-c" {:from "codex-sol" :to "claude-fable" :reason "r" :chain 2 :basis-ids #{}} start)))
+              (is (nil? (:apply (read-assignment-run "BOXP-1"))) "nothing is committed")
+              (is (= ["r0"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the chain is unchanged"))))))))
+
+;; T6: a committed Done that the resume check writes passes the TODO re-check
+;; of the normal end. A required item that came in while the run was stopped
+;; means the Done did not happen: Ready with the run's assignee, chain kept.
+(deftest resumed-done-rechecks-the-todo-gate
+  (let [{:keys [vault state]} (resume-fixture)
+        record (str state "/transitions/BOXP-1.edn")
+        ticket (str vault "/Tickets/BOXP-1.md") board (str vault "/Boards/Task Board.md")]
+    (put-record! record :chain {:entries [{:from "codex" :to "codex-sol" :run "r0" :rev "x"}] :basis-ids []})
+    (put-record! record :run {:run-id "r1" :agent "codex-sol" :start-rev nil :helper-guarded? true})
+    (with-redefs [vault (constantly vault) root (constantly state) worker-helpers-guarded? (constantly true)
+                  record-task-board-event! (fn [& _] nil) record-task-board-event-strict! (fn [& _] nil) record-ai-ops-event! (fn [& _] nil)]
+      (binding [*err* (java.io.StringWriter.)]
+        (fs/create-dirs (run-dir "BOXP-1" "r1"))
+        (spit (str (fs/path (run-dir "BOXP-1" "r1") "todo-start.edn")) (pr-str ((todos 'ticket-view) (slurp ticket))))
+        (commit-transition! "BOXP-1" "r1" (merge {:kind :done :rev "rev-d" :status "done" :assignee "boxp" :closed "2026-01-01" :clear-chain? true}
+                                                 (plan-revisions "BOXP-1" {})))
+        ;; Stopped before the card moved; the Owner adds a required item.
+        (spit ticket (str/replace (slurp ticket) "## Notes" "本人の追加\n\n## Notes"))
+        (is (true? (resume-assignment-check! "BOXP-1" {:run-id "r2"})))
+        (is (re-find #"(?m)^status: ready$" (slurp ticket)) "not Done")
+        (is (re-find #"(?m)^assignee: codex-sol$" (slurp ticket)) "the run's assignee continues")
+        (is (re-find #"status::ready" (slurp board)))
+        (is (not (run-left? record)))
+        (is (= ["r0"] (mapv :run (:entries (read-handoff-chain "BOXP-1")))) "the Done did not happen: the chain stays")
+        (is (str/includes? (slurp ticket) "復帰時の追加: ticket=BOXP-1; run=r1;"))))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
