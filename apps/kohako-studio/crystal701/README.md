@@ -12,6 +12,7 @@ Crystal701（480×480 の丸い動画再生機、golyat-4 の `usb3-port5`）に
 | ファイル | 役割 |
 |---|---|
 | `src/crystal701/view.clj` | 値 → 表示（家の BFF `status.ts` と同じ判定）と重ね絵の SVG。副作用なし |
+| `src/crystal701/telop.clj` | コハコの便り（BOXP-944、spec §7）: 事実の紙・Hydrogen 出力の検査・書くか／交互するかの判断・面の時刻表・便りの面の重ね絵。副作用なし |
 | `src/crystal701/update.clj` | 1 回の差し替え手順。端末の操作は渡された関数だけで行う |
 | `src/crystal701/main.clj` | golyat-4 での入口（取得・resvg・ffmpeg・sysfs/sudo の本物の端末操作） |
 | `test/` | 仕様の例の表から取った期待値のテストと、偽の端末で各段の失敗を列挙するテスト |
@@ -42,6 +43,18 @@ ssh boxp@golyat-4 'CRYSTAL701_HOME=~/crystal701 ~/crystal701/bin/bb -cp ~/crysta
 - `run --no-device` は生成までで 701 に触れません。`run --seconds` は秒まで出す校正用です（開始遅れ δ の確認）。
 - 設定は `~/crystal701/config.edn`（`:quota-url` `:board-url` `:delta` など。既定は `main.clj` の `defaults`）。
 - 記録: `journalctl -u crystal701-clock`、`~/crystal701/state/last.edn`・`history.edn`（各段の時刻、`ready-sec` = 接続〜入替完了の秒）。
+
+## コハコの便り（BOXP-944、spec §7）
+
+- codex-workspace の定期ジョブ `kohako-telop`（毎時 50 分、JST 6〜22 時）が `docker/codex-workspace/kohako-telop/relay.bb tick` で
+  ここの `telop-plan` を ssh で呼び、`:write` の時だけ既存の cron 経路 `run-codex-cron.sh kohako-telop-write`（agy・Hydrogen）で
+  書かせて `telop-accept`（標準入力に出力）に渡す。失敗は `telop-fail 理由`。
+- 置き場所: `~/crystal701/telop/current.edn`（いまの便り。rename で差し替え）・`pending.edn`・`log.edn`（plan・accept・fail の記録、
+  Hydrogen の生の出力と Gemini 窓の使用率つき）。
+- 10 分ごとの `run` は T0 で `current.edn` を読み、交互する時だけ「残り枠の面 10 秒 ⇄ 便りの面（文の長さで 6〜16 秒）」を焼き込む。
+  交互しない時・便りの書き出しに失敗した時は現行と同じ動画。記録 `history.edn` の `:telop` に札と文の数。
+- 便りを止める: `printf '{:status :failed :reason :manual}' > ~/crystal701/telop/current.edn`（次の 50 分の plan で上書きされるので、
+  ずっと止めるなら codex-workspace の `kohako-telop` job を disable）。
 
 ## 使う実行形式（golyat-4 の `~/crystal701/bin/`）
 

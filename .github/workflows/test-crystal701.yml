@@ -1,0 +1,42 @@
+name: Test Crystal701
+
+on:
+  pull_request:
+    paths:
+      - apps/kohako-studio/crystal701/**
+      - .github/workflows/test-crystal701.yml
+  push:
+    branches: [main]
+    paths:
+      - apps/kohako-studio/crystal701/**
+      - .github/workflows/test-crystal701.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # golyat-4 で動かしている版（ansible/roles/crystal701_clock/defaults/main.yml）と揃える
+      BABASHKA_VERSION: 1.13.230
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Babashka
+        run: |
+          set -eux
+          tmp="$(mktemp -d)"
+          curl --retry 5 --retry-all-errors --connect-timeout 30 --max-time 300 -fsSL \
+            "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz" \
+            -o "${tmp}/bb.tar.gz"
+          tar -xzf "${tmp}/bb.tar.gz" -C "${tmp}"
+          sudo install -m 0755 "$(find "${tmp}" -type f -name bb | head -n 1)" /usr/local/bin/bb
+      - name: Unit tests (spec crystal701-clock)
+        working-directory: apps/kohako-studio/crystal701
+        run: bb test

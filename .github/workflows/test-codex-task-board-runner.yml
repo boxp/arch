@@ -15,6 +15,7 @@ on:
       - docker/codex-workspace/recurring-events/**
       - docker/codex-workspace/infra-diagram-refresh/**
       - docker/codex-workspace/site-refresh/**
+      - docker/codex-workspace/kohako-telop/**
       - docker/codex-workspace/auth-gateway/**
       - .github/workflows/schedule-infra-diagram-refresh.yml
       - docker/hermes-agent/skills/obsidian-task-board/**
@@ -38,6 +39,7 @@ on:
       - docker/codex-workspace/recurring-events/**
       - docker/codex-workspace/infra-diagram-refresh/**
       - docker/codex-workspace/site-refresh/**
+      - docker/codex-workspace/kohako-telop/**
       - docker/codex-workspace/auth-gateway/**
       - .github/workflows/schedule-infra-diagram-refresh.yml
       - docker/hermes-agent/skills/obsidian-task-board/**
@@ -119,6 +121,7 @@ jobs:
           time tests/codex-workspace/codex-cron-agy-runner-test.sh
           time bb tests/codex-workspace/infra-diagram-refresh-test.bb
           time bb tests/codex-workspace/site-refresh-test.bb
+          time bb tests/codex-workspace/kohako-telop-relay-test.bb
           time bb tests/codex-workspace/autonomy-policy-test.bb
           time bb tests/codex-workspace/autonomy-control-test.bb
           time bb tests/codex-workspace/vault-writer-test.bb
