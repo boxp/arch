@@ -18,7 +18,7 @@ SWEEP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source <(sed '/^# Every invocation is recorded in the checked-in baseline/,$d' "${SWEEP_ROOT}/tests/codex-workspace/task-board-runner-test.sh")
 set +e
 ROOT_DIR="${SWEEP_ROOT}"
-RUNNER="${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb"
+export RUNNER="${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb"
 HELPER="${ROOT_DIR}/docker/hermes-agent/skills/obsidian-task-board/bin/task-board.bb"
 export TASK_BOARD_DELEGATION_HELPER="${ROOT_DIR}/docker/codex-workspace/task-board/delegate.py"
 export CODEX_TASK_BOARD_WORKER_HELPERS="${HELPER}"
@@ -126,7 +126,10 @@ check() {
   [[ "$(grep -c "Blocked transition recorded: ticket=${id}; run=${label}" "${vault}/Tickets/${id}.md")" -le 1 ]] || why+=("P4 Blocked record twice")
   if ((${#why[@]})); then
     failures=$((failures + 1))
-    printf 'FAIL %s N=%s op=%s: %s\n' "${tr}" "${n}" "${op}" "$(IFS='; '; echo "${why[*]}")"
+    printf 'FAIL %s N=%s op=%s: %s\n' "${tr}" "${n}" "${op}" "$(
+      IFS='; '
+      echo "${why[*]}"
+    )"
     return 1
   fi
 }
@@ -144,11 +147,11 @@ run_combo() {
   fakes_only "${tmp}/bin"
   setup "${tr}" "${vault}" "${state}"
   PATH="${tmp}/bin:$PATH" CODEX_TASK_BOARD_TEST_HALT_AT_WRITE="${n}" CODEX_FAKE_HOOK="$(worker_hook "${tr}" "${vault}")" \
-    CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${vault}" "${state}" env >"${tmp}/halt" 2>&1
-  label="$(ls "${state}/runs/${id}" 2>/dev/null | head -1)"
+  CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${vault}" "${state}" env >"${tmp}/halt" 2>&1
+  label="$(find "${state}/runs/${id}" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | head -1)"
   started_agents "${vault}" | wc -l >"${state}/.starts-before"
   in_run="$([[ -e "${state}/assignment-runs/${id}.edn" ]] && echo yes || echo no)"
-  snap="$( { grep -q "assignee::codex-sol" "${vault}/Boards/Task Board.md" && grep -q '^assignee: codex-sol$' "${vault}/Tickets/${id}.md" && echo codex-sol; } || echo other)"
+  snap="$({ grep -q "assignee::codex-sol" "${vault}/Boards/Task Board.md" && grep -q '^assignee: codex-sol$' "${vault}/Tickets/${id}.md" && echo codex-sol; } || echo other)"
   owner_op "${op}" "${vault}"
   for k in 1 2 3; do
     sleep 1
@@ -184,7 +187,7 @@ for tr in "${transitions[@]}"; do
   fakes_only "${tmp}/bin"
   setup "${tr}" "${tmp}/vault" "${tmp}/state"
   PATH="${tmp}/bin:$PATH" CODEX_TASK_BOARD_TEST_HALT_TRACE="${tmp}/trace" CODEX_FAKE_HOOK="$(worker_hook "${tr}" "${tmp}/vault")" \
-    CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${tmp}/vault" "${tmp}/state" env >"${tmp}/log" 2>&1
+  CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${tmp}/vault" "${tmp}/state" env >"${tmp}/log" 2>&1
   [[ -s "${tmp}/trace" ]] || {
     tail -20 "${tmp}/log"
     exit 2
