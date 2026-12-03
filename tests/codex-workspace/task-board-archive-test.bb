@@ -207,5 +207,58 @@
         (is (str/includes? ready "[[Tickets/BOXP-1|") "card recreated in Ready")
         (is (str/includes? (month-text (:vault tv) "2026-11") "BOXP-1|") "the archive keeps its history")))))
 
+
+;; ---------------------------------------------------------------------------
+;; Review follow-ups (PR #16065 codex review P2), expected values from the spec
+
+(deftest only-boxp-ticket-links-are-a1
+  (let [lines (board :archive [(card "FOO-1" "done" "2026-11-01")])
+        p (board-archive/plan lines {:today "2026-12-03"} (fms {"FOO-1" {:status "done"}}))]
+    (is (empty? (:move p)) "A1: only [[Tickets/BOXP-N| cards")))
+
+(deftest done-date-comes-from-the-attributes-not-the-title
+  (let [lines (board :archive ["- [x] [[Tickets/BOXP-1|BOXP-1: done::2026-01-01 の件]] #ticket status::done done::2026-11-30"])
+        p (board-archive/plan lines {:today "2026-12-03"} (fms {"BOXP-1" {:status "done"}}))]
+    (is (empty? (:move p)) "11-30 is within 14 days")
+    (is (= {"BOXP-1" :retained} (reasons p)))))
+
+(deftest archive-non-done-is-reported-even-with-a-copy-in-another-lane
+  (let [lines (board :ready [(card "BOXP-5" "blocked" nil)] :archive [(card "BOXP-5" "blocked" nil)])
+        p (board-archive/plan lines {:today "2026-12-03"} (fms {"BOXP-5" {:status "blocked"}}))]
+    (is (= {"BOXP-5" :not-done} (reasons p)))))
+
+(deftest retain-days-out-of-date-range-falls-back
+  (is (= 14 (board-archive/retain-days "9223372036854775807")))
+  (is (= "2026-11-19" (:cutoff (board-archive/plan (board) {:today "2026-12-03" :retain (board-archive/retain-days "9223372036854775807")} (fms {}))))))
+
+(deftest pointer-is-checked-inside-the-task-board-section
+  (let [lines (board :ready ["- [ ] [[Boards/Task Board Archive/README|Task Board Archive]]"])
+        out (board-archive/ensure-pointer lines)
+        tb (take-while #(not= "## Ready" %) (drop-while #(not= "## Task Board" %) out))]
+    (is (some #{board-archive/pointer-line} tb))))
+
+(deftest nothing-to-move-writes-nothing
+  (let [tv (temp-vault (board :archive [(card "BOXP-3" "done" "2026-11-30")]) {"BOXP-3" {:status "done"}})
+        before (board-text (:vault tv))
+        r (in-vault tv (archive-board! "2026-12-03"))]
+    (is (= 0 (:moved r)))
+    (is (false? (:written r)))
+    (is (= before (board-text (:vault tv))) "0 件なら何も書かない (no pointer line either)")
+    (is (not (fs/exists? (fs/path (:vault tv) "Boards" "Task Board Archive"))))))
+
+(deftest restart-on-the-same-day-does-not-run-again
+  (let [tv (temp-vault sample-lines sample-fm) before (board-text (:vault tv))]
+    (fs/create-dirs (fs/path (:root tv) "board-archive"))
+    (spit (str (fs/path (:root tv) "board-archive" "last.edn")) (pr-str {:day "2026-12-03" :moved 7}))
+    (with-redefs [today (constantly "2026-12-03")]
+      (in-vault tv (reset! board-archive-last-day nil) (maybe-archive-board!)))
+    (is (= before (board-text (:vault tv))))
+    (is (= 7 (:moved (read-string (slurp (str (fs/path (:root tv) "board-archive" "last.edn")))))) "first report kept")))
+
+(deftest archived-line-with-rev-needs-the-ticket-rev
+  (let [tv (temp-vault sample-lines (assoc sample-fm "BOXP-6" {:status "done"}))]
+    (fs/create-dirs (fs/path (:vault tv) "Boards" "Task Board Archive"))
+    (spit (str (fs/path (:vault tv) "Boards" "Task Board Archive" "2026-11.md")) (str (card "BOXP-6" "done" "2026-11-01" :rev R1) "\n"))
+    (in-vault tv (is (= :waiting (wait-dependency-state "BOXP-6")) "spec 5: rev matches the ticket, or the line has no rev"))))
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

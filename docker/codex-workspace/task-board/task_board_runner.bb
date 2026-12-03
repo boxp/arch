@@ -7741,7 +7741,7 @@
         (and (empty? cards) (= "done" (str/trim (str (:status fm))))
              (when-let [archived (board-archive-fn 'archived-done-lines)]
                (some #(let [rev (attr-value % "rev")]
-                        (or (str/blank? (:board_rev fm)) (nil? rev) (= (str/trim (:board_rev fm)) rev)))
+                        (or (nil? rev) (= (str/trim (str (:board_rev fm))) rev)))
                      (archived (vault) id))))
         :done
         :else :waiting))))
@@ -13826,7 +13826,7 @@
                 moves (:move p)
                 new-lines (apply-board lines moves)
                 result (summary lines new-lines p)]
-            (if (= new-lines lines)
+            (if (or (empty? moves) (= new-lines lines))
               (assoc result :written false)
               (do
                 (doseq [[month ms] (group-by :month moves)]
@@ -13846,14 +13846,22 @@
 
 (def board-archive-last-day (atom nil))
 
+(defn board-archive-recorded-day
+  "UTC day of the last completed pass recorded in last.edn (survives restarts)."
+  []
+  (try (let [m (edn/read-string (slurp (str (board-archive-state-path))))]
+         (when-not (:aborted m) (:day m)))
+       (catch Exception _ nil)))
+
 (defn maybe-archive-board! []
   (let [day (today)]
+    (when (nil? @board-archive-last-day) (reset! board-archive-last-day (or (board-archive-recorded-day) "")))
     (when (and (board-archive-enabled?) (not= day @board-archive-last-day))
       (try
         (let [r (archive-board! day)]
-          (when-not (:aborted r) (reset! board-archive-last-day day))
           (fs/create-dirs (fs/parent (board-archive-state-path)))
           (spit (str (board-archive-state-path)) (pr-str (assoc r :day day :at (now-str))))
+          (when-not (:aborted r) (reset! board-archive-last-day day))
           (log! (str "board archive: " (if (:aborted r) (str "aborted " (:aborted r) ", retry next loop")
                                           (str "moved=" (:moved r) " skipped=" (pr-str (:skipped r))
                                                " lines " (get-in r [:before :lines]) "->" (get-in r [:after :lines])

@@ -19,8 +19,11 @@
 
 (defn heading [line] (second (re-matches #"##\s+(.+?)\s*" line)))
 (defn card-line? [line] (boolean (re-matches #"\s*-\s+\[[ xX]\]\s+.*" line)))
-(defn ticket-id [line] (second (re-find #"\[\[Tickets/([A-Z][A-Z0-9]*-\d+)\|" line)))
-(defn attr [line k] (second (re-find (re-pattern (str "(?:^|\\s)" k "::([^\\s]+)")) line)))
+;; A1: only `[[Tickets/BOXP-N|` links count as ticket cards.
+(defn ticket-id [line] (second (re-find #"\[\[Tickets/(BOXP-\d+)\|" line)))
+;; Attributes are read outside `[[...]]` so a title such as `done::…` is ignored.
+(defn attr [line k]
+  (second (re-find (re-pattern (str "(?:^|\\s)" k "::([^\\s]+)")) (str/replace line #"\[\[[^\]]*\]\]" " "))))
 (defn checked? [line] (boolean (re-find #"^\s*-\s+\[[xX]\]" line)))
 
 (defn parse-date [s]
@@ -29,7 +32,8 @@
 
 (defn retain-days [s]
   (let [n (try (Long/parseLong (str/trim (str s))) (catch Exception _ nil))]
-    (if (and n (pos? n)) n default-retain-days)))
+    ;; up to 100 years: larger values would overflow the date arithmetic
+    (if (and n (<= 1 n 36500)) n default-retain-days)))
 
 (defn board-cards
   "Every card-like line of the board as {:idx :section :line :id}. :id is nil for
@@ -72,7 +76,8 @@
         decided (for [c cards :when (contains? source-sections (:section c))]
                   (let [same (get by-id (:id c))
                         reason (cond
-                                 (nil? (:id c)) (if (and (checked? (:line c)) (= "done" (attr (:line c) "status"))) :not-ticket-link :not-done)
+                                 (not (and (checked? (:line c)) (= "done" (attr (:line c) "status")))) :not-done
+                                 (nil? (:id c)) :not-ticket-link
                                  (some #(not (contains? source-sections (:section %))) same) :reopened
                                  :else (reason-of c cutoff (fm-cache (:id c)) same))]
                     (assoc c :reason reason :month (some-> (attr (:line c) "done") (subs 0 (min 7 (count (attr (:line c) "done"))))))))]
@@ -83,15 +88,13 @@
 (defn ensure-pointer
   "Add the pointer line to the `## Task Board` section once (after its last card)."
   [lines]
-  (if (some #(str/includes? % (str "[[" pointer-target "|")) lines)
-    lines
-    (let [start (first (keep-indexed (fn [i l] (when (= "Task Board" (heading l)) i)) lines))]
-      (if-not start
-        lines
-        (let [end (or (first (keep-indexed (fn [i l] (when (and (> i start) (heading l)) i)) lines)) (count lines))
-              last-card (last (filter #(card-line? (nth lines %)) (range (inc start) end)))
+  (let [start (first (keep-indexed (fn [i l] (when (= "Task Board" (heading l)) i)) lines))
+        end (when start (or (first (keep-indexed (fn [i l] (when (and (> i start) (heading l)) i)) lines)) (count lines)))]
+    (if (or (nil? start) (some #(str/includes? % (str "[[" pointer-target "|")) (subvec lines start end)))
+      lines
+      (let [last-card (last (filter #(card-line? (nth lines %)) (range (inc start) end)))
               at (if last-card (inc last-card) (inc start))]
-          (vec (concat (subvec lines 0 at) [pointer-line] (subvec lines at))))))))
+        (vec (concat (subvec lines 0 at) [pointer-line] (subvec lines at)))))))
 
 (defn apply-board
   "Board lines without the moved cards, plus the pointer line."
