@@ -1,6 +1,6 @@
 # BOXP-978: plan ファイルを公開 Artifacts に置かず非公開 S3 で受け渡す
 
-正本の仕様: Obsidian `Projects/arch-required-ci-migration/spec.md` §10（R16〜R23、例 Q1〜Q15）。
+正本の仕様: Obsidian `Projects/arch-required-ci-migration/spec.md` §10（R16〜R25、例 Q1〜Q19）。
 旧方針（全 target の plan 一律停止、PR #16064）は本人が撤回しクローズ済み。再開・再作成はしない。
 
 ## 目的
@@ -22,8 +22,13 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
 1. PR-B（CI 定義変更 = 特権 plan が走らず、本人確認後にマージ）: `tfaction-root.yaml` の各 target group に `plan_file_s3`（bucket・`tfaction_plan/`）を設定（root には置かない。tfaction は wd → group → root の順に解決するため、root に置くと tfaction target にも効く）。
    `terraform/aws/tfaction` だけは `terraform/aws/**` より前の専用 target group に置き `plan_file_s3` を付けない（tfaction は最初に一致した group を使う。この target の state は IAM・S3 設定だけで秘密を含まない）。
    設定のテスト `tests/plan-file-s3/test-root-config.bb`（Q12/Q12b、tfaction.yaml を持つ全 target の実効値を確認）を同梱。
-2. PR-B マージ後〜PR-A apply 完了まで: tfaction 以外の target の plan は S3 への PutObject に失敗して止まる（tfaction v2.3.5 `src/actions/plan/run.ts` は S3 保存に失敗すると json/binary を Artifacts に上げずに終わる = fail-closed）。
-   期間を短くするため、PR-A（本 PR）は gate 通過済みの状態で待たせ、PR-B マージ直後にマージする。全 target の恒久停止ではない。
+2. 切替（仕様 R24、レビュー S1 対応）: PR の plan は event 時点のマージコミットの設定で最後まで走るので、PR-B の直前に始まった run はマージ後も旧設定で json/binary を公開しうる。そこで旧設定の run が走っていない・始まらない状態を作ってからマージする。
+   1. `gh workflow disable test.yaml` と `gh workflow disable schedule-detect-drifts.yaml`（新しい plan run を起こさない。apply は `apply.yaml` で止まらない）。
+   2. `gh run list --workflow test.yaml --status <queued|in_progress|waiting|pending>`（drift も同様）で残る run をすべて `gh run cancel` し 0 件を確認（待って完了させると旧設定で公開されるので待たない）。cancel した run は Re-run しない（旧設定で走る）。
+   3. PR-B をマージ → 続けて PR-A（本 PR）をマージ → `apply.yaml` の apply 成功を確認。無効化中なので、PR-B 後に他 target の plan が fail-closed で失敗し続ける期間も生じない。
+   4. 両 workflow を `gh workflow enable`。無効化中に event があった PR は一覧にし、新しい push で plan し直す。
+   - 中止条件: 手順 2 で 0 件にできない／手順 3 の apply が失敗 → 無効のまま止めて本人に報告（公開に戻して迂回しない）。
+   - 無効化は本人確認（CD-04）のうえ切替の数分〜十数分だけで、撤回済みの一律停止ではない。
 3. PR-A（本 PR）: `terraform/aws/tfaction` に
    - バケット（Block Public Access 4 項目、ACL 無効、SSE-S3、バージョニング有効、`tfaction_plan/` の現行版・非現行版とも 30 日失効）
    - バケットポリシー: 非 TLS 拒否／object 読み取りは apply ロール以外を明示 Deny（plan ロールは ReadOnlyAccess を持つため）／object 書き込みは plan ロール以外を明示 Deny
@@ -34,12 +39,14 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
 5. 合成データ確認: 実秘密でない canary 値を state に持つ確認用 target の PR で、Artifacts が `terraform_plan_meta_*` だけ・メタに canary なし・マージ後 apply が S3 取得と hash 照合に通ることを確かめる。
 6. 結果と残る公開経路を BOXP-937 へ報告。
 
-## 書き込み権限の範囲（レビュー S2 対応、R23）
+## 書き込み権限の範囲（レビュー S2 対応、仕様 R23・R25）
 
-plan ロールは全 PR branch で共有され、IAM で run ごとの key に絞れない（session tag や run 固有の主体がない）。そのため別 run の key の作成・上書きは IAM では防げない。
-受け渡しの完全性は tfaction 既存の照合で守られる: apply は head SHA 照合で選んだ run の公開メタが示す key だけを読み、SHA-256 が一致しなければ止まる。
-したがって上書きは apply の停止（fail-closed、plan の再実行で新しい attempt の key に保存して回復）にとどまり、別 run 用に作った key は読まれない。
-上書き前の版はバージョニングで残り、調査に使える（30 日で失効）。書き込みできるのは本リポジトリに push できる者が動かす PR branch の run だけ（fork は特権 plan が走らない）。
+- 上書き禁止をバケットポリシーで強制できない: tfaction v2.3.5 の `uploadPlanToS3` は `PutObjectCommand` に `IfNoneMatch` を付けない（最新 main も同じ）ので、`s3:if-none-match` を必須にすると全 plan の保存が失敗する。plan ロールは全 PR branch で共有で、IAM で run 単位の key に絞る主体（session tag 等）もない。
+- よって残るのは「push 権限を持つ者が自分の branch の run から別 run の key を上書きし、その PR の apply を hash 不一致で止める」可用性への影響だけ。
+  - 機密性・完全性は守られる: apply は head SHA 照合で選んだ run のメタの key だけを読み SHA-256 を照合するので、上書きされた plan は apply されない。plan ロールは GetObject を拒否される。
+  - 新しい能力ではない: 同じ主体は既に state バケットの `*.tflock` への PutObject/DeleteObject（terraform-aws-tfaction v0.2.5 `lock_terraform_state`）で lock を置き任意 target の apply を止められ、ReadOnlyAccess と terraform plan で SSM 値も読める。
+  - 回復: 影響を受けた PR の plan を新しい attempt で実行し直し（key に attempt 番号が入るので別 key）、apply を再実行する。上書き前の版はバージョンとして 30 日残り調査に使える。
+- この残余は PR-B マージの本人確認（CD-04）で併せて了承を得る。tfaction が If-None-Match を送るようになれば、バケットポリシーで上書きを禁止して閉じる。
 
 ## 対象外
 
@@ -55,3 +62,4 @@ plan ロールは全 PR branch で共有され、IAM で run ごとの key に�
 - `tests/plan-file-s3/test-policy.sh`: 仕様の Q1〜Q14 を簡略化した評価器で確認（実装前は失敗、実装後は全件成功。読み取り Deny を消すと Q1/Q2、バージョニングを消すと Q13 が失敗することも確認）。
 - `terraform fmt -check` / `terraform validate` 成功。
 - Lean/TLA+: 不要（固定のポリシー文書と設定値の評価で、状態機械・並行の規則ではない。受け渡しの順序は tfaction 既存の head SHA 照合と hash 照合に依存し、本変更はそこを変えない）。
+- 切替手順（R24）は run と merge の並行を扱うが、無効化＋cancel で 0 件を確認してからマージする順序で並行自体をなくす一回限りの手作業なので TLA+ は使わず、各段で `gh run list` の結果を記録して確認する。

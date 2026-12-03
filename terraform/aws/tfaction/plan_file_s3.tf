@@ -47,6 +47,9 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "plan_file" {
 # by the metadata artifact of the run it selected (head SHA check) and verifies its
 # SHA-256, so an overwritten file stops the apply (fail-closed) and a key created
 # for another run is never read. Versioning keeps the overwritten version (R23).
+# tfaction v2.3.5 sends no If-None-Match, so the bucket policy cannot forbid the
+# overwrite without failing every plan upload; the remaining availability risk and
+# its recovery (re-plan with a new attempt key) are in spec R25.
 resource "aws_s3_bucket_versioning" "plan_file" {
   bucket = aws_s3_bucket.plan_file.id
 
