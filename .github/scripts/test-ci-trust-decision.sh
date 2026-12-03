@@ -57,24 +57,27 @@ expect_reject() {
 }
 
 #      name                       same  cidef tf    renov priv  guard hold  message
-expect E1-same-plain              true  false false false true  pass  false
-expect E2-same-terraform          true  false true  false true  pass  false
-expect E3-same-ci-definition      true  true  false false false pass  false
-expect E4-same-ci-and-terraform   true  true  true  false false fail  false "split"
-expect E5-fork-plain              false false false false false pass  false
-expect E6-fork-terraform          false false true  false false fail  false "same repository"
-expect E7-fork-ci-and-terraform   false true  true  false false fail  false "same repository"
-expect E8-renovate-terraform      true  false true  true  true  pass  false
-expect E9-renovate-ci-definition  true  true  false true  false pass  true
+expect E1-same-plain true false false false true pass false
+expect E2-same-terraform true false true false true pass false
+expect E3-same-ci-definition true true false false false pass false
+expect E4-same-ci-and-terraform true true true false false fail false "split"
+expect E5-fork-plain false false false false false pass false
+expect E6-fork-terraform false false true false false fail false "same repository"
+expect E7-fork-ci-and-terraform false true true false false fail false "same repository"
+expect E8-renovate-terraform true false true true true pass false
+expect E9-renovate-ci-definition true true false true false pass true
 
 # The remaining combinations of the 4 inputs follow the same rules (spec section 2).
 for same in true false; do
   for cidef in true false; do
     for tf in true false; do
       for renov in true false; do
-        priv=false; [[ "$same" == true && "$cidef" == false ]] && priv=true
-        guard=pass; [[ "$priv" == false && "$tf" == true ]] && guard=fail
-        hold=false; [[ "$renov" == true && "$priv" == false ]] && hold=true
+        priv=false
+        [[ "$same" == true && "$cidef" == false ]] && priv=true
+        guard=pass
+        [[ "$priv" == false && "$tf" == true ]] && guard=fail
+        hold=false
+        [[ "$renov" == true && "$priv" == false ]] && hold=true
         expect "all-${same}-${cidef}-${tf}-${renov}" "$same" "$cidef" "$tf" "$renov" "$priv" "$guard" "$hold"
       done
     done
@@ -82,10 +85,10 @@ for same in true false; do
 done
 
 # Anything other than true/false is rejected (fail closed).
-expect_reject reject-empty-same      ""     false false false
-expect_reject reject-word-cidef      true   yes   false false
-expect_reject reject-upper-terraform true   false TRUE  false
-expect_reject reject-unset-renovate  true   false false ""
+expect_reject reject-empty-same "" false false false
+expect_reject reject-word-cidef true yes false false
+expect_reject reject-upper-terraform true false TRUE false
+expect_reject reject-unset-renovate true false false ""
 
 echo "${n} cases, ${failures} failures"
 [[ "$failures" -eq 0 ]]
