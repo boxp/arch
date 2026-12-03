@@ -1,6 +1,6 @@
 (ns crystal701.telop
   "BOXP-944: コハコの便り（近況テロップ）。仕様は vault crystal701-clock-spec §7。副作用なし。
-  事実の紙・Hydrogen の出力の検査・書くかの判断（plan）・交互をするかの判断（mode）・面の時刻表・便りの面の重ね絵。"
+  話題の紙・Hydrogen の出力の検査・書くかの判断（plan）・交互をするかの判断（mode）・面の時刻表・便りの面の重ね絵。"
   (:require [clojure.string :as str]
             [crystal701.view :as v])
   (:import [java.time Instant]))
@@ -43,39 +43,73 @@
         (<= (face-sec s) whole-max) [s]
         :else nil))))
 
-;; ---------- 事実の紙（§7.2） ----------
+;; ---------- 話題の紙（§7.2、TD-01） ----------
 
 (defn- zdt [sec] (.atZone (Instant/ofEpochSecond sec) v/zone))
-(defn- wday [sec] (v/wdays (dec (.getValue (.getDayOfWeek (zdt sec))))))
 (defn jst-hour [sec] (.getHour (zdt sec)))
 
-(defn- quota-label [quota windows]
-  (if (nil? quota)
-    "不明"
-    (let [{:keys [q remain]} (v/runner-quota quota windows)]
-      (case q
-        :out (if-let [r (some #(when (= :exhausted (:state %)) (:reset %)) (keep quota windows))]
-               (str "枠切れ（" (wday (long r)) "曜" (jst-hour (long r)) "時ごろ回復）")
-               "枠切れ")
-        :near "上限間近"
-        :ok (str "残りおよそ" (-> (/ remain 10.0) Math/round long (max 1) (min 10)) "割")
-        "不明"))))
+(def topic-window "話題にするメモの新しさ（秒）" 7200)
+(def ^:private max-topics 5)
+(def ^:private lane-label {"Done" "完了" "In Progress" "進行中" "Waiting" "待ち" "Ready" "次の予定"})
 
-(defn facts
-  "quota = view/parse-quota の結果か nil、board = view/parse-board の結果か nil、slot = 便りの時刻（秒）。"
-  [{:keys [quota board slot]}]
-  (let [rows (for [{:keys [label agents windows]} v/runners
-                   :let [n (when board (reduce + 0 (map #(get board % 0) agents)))]]
-               {:name label
-                :work (cond (nil? n) "不明" (pos? n) (str "作業中 " n "件") :else "待機")
-                :quota (quota-label quota windows)
-                :n n
-                :q (when quota (:q (v/runner-quota quota windows)))})]
-    {:time (str (jst-hour slot) "時・" (wday slot) "曜")
-     :runners (mapv #(select-keys % [:name :work :quota]) rows)
-     :sig {:out (when quota (into #{} (comp (filter #(= :out (:q %))) (map :name)) rows))
-           :near (when quota (into #{} (comp (filter #(= :near (:q %))) (map :name)) rows))
-           :idle (when board (every? #(zero? (:n %)) rows))}}))
+(def ^:private file-ext #"(?i).*\.(md|edn|clj|bb|sh|yaml|yml|json|ts|js|py|tf)$")
+
+(defn- secret-token?
+  "英数の並び 1 つを消すか（URL・パス・リポジトリ名・メール・票番号・#番号・ファイル名・コミット・run 番号や 20261203 のような 4 桁以上の連番）。16:00 のような短い時刻は秘密ではなく、出力側で数字を全部禁止する（spec §7.4）。"
+  [tok]
+  (or (re-find #"[/@]" tok)
+      (re-find #"(?i)BOXP-\d" tok)
+      (re-matches #"#\d+.*" tok)
+      (re-matches file-ext tok)
+      (re-matches #"[0-9a-f]{7,}" tok)
+      (re-find #"\d{4,}" tok)))
+
+(defn topic-text
+  "投影の progress（最新メモの抜粋）→ 紙に載せる文か nil。"
+  [progress]
+  (let [s (str/trim (str progress))
+        body (cond
+               (str/starts-with? s "[kohako-event]") (second (re-find #"summary=(.*)" s))
+               (str/includes? s "進展=") (second (re-find #"進展=([^;；]*)" s))
+               ;; 作業途中の自由なメモ・移行記録は確認済みの進展ではないので渡さない。
+               :else nil)]
+    (when body
+      (let [t (-> body
+                  (str/replace #"[A-Za-z0-9._:/@#~+\-]+" #(if (secret-token? %) "" %))
+                  (str/replace "…" "")
+                  (str/replace #"\s+" " ")
+                  str/trim)
+            t (subs t 0 (min 80 (count t)))]
+        (when (>= (count t) 6) t)))))
+
+(defn- epoch [s] (try (.getEpochSecond (Instant/parse s)) (catch Exception _ nil)))
+
+(defn- writer-ok? [src]
+  (and (string? src) (or (= src "kohako-event") (re-find #"^(claude-|codex|fable)" src))))
+
+(defn board-ok? [data]
+  (and (map? data) (= "kohako-board/v1" (get data "schema")) (sequential? (get data "items"))))
+
+(defn candidates
+  "投影 → 話題の候補 [{:key [id 時刻] :line}]（新しい順、同じ文は 1 つ）。"
+  [data now]
+  (->> (get data "items")
+       (keep (fn [it]
+               (let [id (get it "id") at (some-> (get it "latestNoteAt") str epoch) lane (lane-label (get it "lane"))]
+                 (when (and (map? it) lane (string? id) (re-matches #"BOXP-\d+" id)
+                            (writer-ok? (get it "latestNoteSource"))
+                            at (< (- now topic-window) at) (<= at (+ now 300)))
+                   (when-let [t (topic-text (get it "progress"))]
+                     {:key [id at] :at at :text t :line (str "- " lane ": " t)})))))
+       (sort-by :at >)
+       (reduce (fn [acc c] (if (some #(= (:text %) (:text c)) acc) acc (conj acc c))) [])
+       (mapv #(select-keys % [:key :line]))))
+
+(defn new-topics [cands seen]
+  (vec (take max-topics (remove #(contains? (set seen) (:key %)) cands))))
+
+(defn prune-seen [seen now]
+  (into #{} (filter (fn [[_ at]] (< (- now topic-window) at))) seen))
 
 (defn gemini-state
   "Hydrogen の枠。:out・:near・:ok・:unknown。"
@@ -87,20 +121,21 @@
       (some #(#{:ok} (:state %)) ws) :ok
       :else :unknown)))
 
-(defn fact-text [f]
-  (str/join "\n" (cons (str "時刻: " (:time f))
-                       (for [{:keys [name work quota]} (:runners f)] (str name ": " work "、" quota)))))
-
-(defn prompt [f]
+(defn prompt [lines]
   (str "あなたはコハコです。部屋の丸い時計の下に流す短い「コハコ通信」を書きます。\n"
-       "ツールは使わず、ファイルを読んだり書いたりせず、次の「事実」だけを使って、決まった 3 行だけを出力してください。\n\n"
-       "事実（Opus・Fable・Codex は作業を手伝う 3 人の名前。残り枠は利用枠の残り）:\n" (fact-text f) "\n\n"
-       "出力の形（この 3 行だけ）:\n見出し: （全角14字以内、体言止め）\n1: （1文、全角30字以内）\n2: （1文、全角30字以内）\n\n"
+       "ツールは使わず、ファイルを読んだり書いたりせず、次の「最近の進展」だけを使って、決まった 3 行だけを出力してください。\n\n"
+       "最近の進展（ご主人さまの作業を手伝う Opus・Fable・Codex たちが確かめて記録したもの。完了・進行中・待ち・次の予定は票の状態）:\n"
+       (str/join "\n" lines) "\n\n"
+       "書くこと: この中から、いちばん伝えたい話題を 1 つ（関係が深ければ 2 つ）選び、短いニュースにします。\n"
+       "出力の形（この 3 行だけ）:\n見出し: （全角14字以内、体言止め）\n1: （何が変わったか。1文、全角30字以内）\n"
+       "2: （コハコがなぜ気になるか、コハコの目線のひとこと。1文、全角30字以内）\n\n"
        "決まり:\n"
+       "- 進展に書かれていないことを足さない。うまくいったと書かれていなければ、うまくいったと言わない。\n"
+       "- 数字を一切書かない。英字は Opus・Fable・Codex の名前だけ。専門用語や英語はやさしい日本語に言い換える。\n"
+       "- 票の番号・題名・リポジトリ名・人名・URL を書かない。\n"
+       "- 残り枠・作業の件数・返事待ちには触れない。\n"
        "- どの文にも主語を入れ、「それ」「また」など前の文に頼る言葉を使わない。\n"
-       "- 事実に無い数字や推測を書かない。残り枠は「およそ2割」のように言い、細かい数字を作らない。「不明」のものは「確認できていません」と言い、0 と言わない。\n"
-       "- 票の番号・題名・作業の中身・リポジトリ名・人名・URL を書かない。返事待ちには触れない。\n"
-       "- 「◯時のコハコ通信です」の時報は書かない。絵文字・英語を使わない（名前の Opus・Fable・Codex はそのまま）。\n"
+       "- 「◯時のコハコ通信です」の時報、絵文字、記号は書かない。\n"
        "- 落ち着いた、やさしい口調で。\n"))
 
 ;; ---------- 出力の検査（§7.4） ----------
@@ -121,23 +156,20 @@
       {:head head :lines (vec (remove str/blank? [l1 l2]))})))
 
 (def ^:private names #{"Opus" "Fable" "Codex"})
-(def ^:private ok-char #"[々぀-ゟ゠-ヿ一-鿿A-Za-z0-9０-９。、！？「」（）ー・…〜％%: 　]")
-
-(defn- half-digits [s]
-  (apply str (map #(if (<= 0xFF10 (int %) 0xFF19) (char (- (int %) 0xFEE0)) %) s)))
+(def ^:private ok-char #"[々぀-ゟ゠-ヿ一-鿿A-Za-z。、！？「」（）ー・…〜 　]")
 
 (defn check
-  "Hydrogen の出力 → {:ok true :head :items} か {:ok false :reason}。f は事実の紙。"
-  [text f]
+  "Hydrogen の出力 → {:ok true :head :items} か {:ok false :reason}。"
+  [text]
   (let [p (parse-output text)
         texts (when p (cons (:head p) (:lines p)))
-        allowed (set (re-seq #"\d+" (fact-text f)))
         fail (fn [r] {:ok false :reason r})]
     (cond
       (nil? p) (fail :format)
       (some #(some (complement names) (re-seq #"[A-Za-z]+" %)) texts) (fail :letters)
+      (some #(re-find #"[0-9０-９]" %) texts) (fail :numbers)
       (some #(str/includes? % "返事待ち") texts) (fail :reply-word)
-      (some #(some (complement allowed) (re-seq #"\d+" (half-digits %))) texts) (fail :numbers)
+      (some #(str/includes? % "残り枠") texts) (fail :quota-word)
       (some #(some (fn [c] (not (re-matches ok-char (str c)))) %) texts) (fail :chars)
       (not (<= 1 (width (:head p)) 14)) (fail :head)
       :else (let [parts (map split-sentence (:lines p))]
@@ -157,45 +189,45 @@
 (def keep-sec 10800)
 (def pending-sec 1200)
 
-(defn- no-facts? [sig] (every? nil? (vals sig)))
-
 (defn plan
-  "{:now :facts :gemini :current} → {:action :night|:no-facts|:gemini-guard|:unchanged|:write, :store?, :pending?, :prompt?}"
-  [{:keys [now facts gemini current]}]
+  "{:now :board-raw :gemini :current} → {:action :night|:no-board|:gemini-guard|:no-news|:write, :store?, :pending?, :prompt?}"
+  [{:keys [now board-raw gemini current]}]
   (let [slot (slot-of now)
-        body (dissoc facts :time)]
+        seen (prune-seen (or (:seen current) #{}) now)]
     (cond
       (not (<= 7 (jst-hour slot) 23)) {:action :night}
-      (no-facts? (:sig facts)) {:action :no-facts :store {:status :failed :reason :no-facts :at now}}
-      (#{:out :near} gemini) {:action :gemini-guard :store {:status :failed :reason :gemini-guard :at now}}
-      (and (= :ok (:status current)) (= (:facts current) body) (<= (- now (:created current)) keep-sec))
-      {:action :unchanged :store (assoc current :checked now)}
-      :else {:action :write :pending {:slot slot :created now :facts facts} :prompt (prompt facts)})))
+      (not (board-ok? board-raw)) {:action :no-board}
+      (#{:out :near} gemini) {:action :gemini-guard :store {:status :failed :reason :gemini-guard :at now :seen seen}}
+      :else
+      (let [ts (new-topics (candidates board-raw now) seen)]
+        (if (empty? ts)
+          (cond-> {:action :no-news}
+            (= :ok (:status current)) (assoc :store (assoc current :checked now)))
+          (let [lines (mapv :line ts)]
+            {:action :write
+             :pending {:slot slot :created now :topics lines :seen-before seen :seen (into seen (map :key) ts)}
+             :prompt (prompt lines)}))))))
 
 (defn accept
-  "{:pending :text :now} → 保存する current。"
-  [{:keys [pending text now]}]
+  "{:pending :text :now :current} → 保存する current。"
+  [{:keys [pending text now current]}]
   (if (or (nil? pending) (> (- now (:created pending)) pending-sec))
-    {:status :failed :reason :no-pending :at now}
-    (let [r (check text (:facts pending))]
+    {:status :failed :reason :no-pending :at now :seen (or (:seen current) #{})}
+    (let [r (check text)]
       (if (:ok r)
         {:status :ok :slot (:slot pending) :created (:created pending) :at now
-         :facts (dissoc (:facts pending) :time) :head (:head r) :items (:items r)}
-        {:status :failed :reason (:reason r) :at now}))))
+         :head (:head r) :items (:items r) :seen (:seen pending)}
+        {:status :failed :reason (:reason r) :at now :seen (:seen-before pending)}))))
 
 ;; ---------- 交互をするか（§7.5） ----------
 
-(defn- sig-changed? [old now]
-  (some (fn [k] (let [a (get old k) b (get now k)] (and (some? a) (some? b) (not= a b)))) [:out :near :idle]))
-
 (defn mode
-  "{:current :sig（いまの変化の印）:t0} → nil（交互しない）か {:label :grey :head :items}。"
-  [{:keys [current sig t0]}]
+  "{:current :t0 :blind（いま計測も投影も取れない）} → nil（交互しない）か {:label :grey :head :items}。"
+  [{:keys [current t0 blind]}]
   (when (and (<= 7 (jst-hour t0) 23)
              (= :ok (:status current))
              (>= t0 (:slot current))
-             (not (no-facts? sig))
-             (not (sig-changed? (get-in current [:facts :sig]) sig)))
+             (not blind))
     (let [age (- t0 (:created current))
           hh (v/hhmm (:slot current))
           base {:head (:head current) :items (:items current)}]

@@ -227,7 +227,7 @@
 
 (deftest multi-pr-gate-keeps-passed-heads
   (testing "a later PR failing keeps the head of the PR that passed before it"
-    (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
+    (with-redefs [wait-for-pr-state! (fn [u] {:ok? true :gate-results [] :head (pr-head-oid u)})
                   pr-head-oid (fn [u] (if (= u url) head head2))
                   run-codex-review! (fn [_ u & _] (if (= u url)
                                                 {:ok? true :gate-results [["codex-review" "pass"]]}
@@ -243,7 +243,7 @@
 
 (deftest multi-pr-low-only-per-pr
   (testing "each PR gets its own count and evidence; a PR without findings is not listed"
-    (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
+    (with-redefs [wait-for-pr-state! (fn [u] {:ok? true :gate-results [] :head (pr-head-oid u)})
                   pr-head-oid (fn [u] (if (= u url) head head2))
                   run-codex-review! (fn [_ u & _] (if (= u url)
                                                 {:ok? true :gate-results [] :low-priority-findings {:count 2 :paths ["/p/7.md"]}}
@@ -387,7 +387,7 @@
 
 (deftest low-only-of-passed-prs-kept-when-later-pr-fails
   (testing "a later PR failing does not drop the earlier passed PR's P2/P3/nit record"
-    (with-redefs [wait-for-pr-state! (fn [_] {:ok? true :gate-results []})
+    (with-redefs [wait-for-pr-state! (fn [u] {:ok? true :gate-results [] :head (pr-head-oid u)})
                   pr-head-oid (fn [u] (if (= u url) head head2))
                   run-codex-review! (fn [_ u & _] (if (= u url)
                                                 {:ok? true :gate-results [] :low-priority-findings {:count 2 :paths ["/p/7.md"]}}
@@ -405,7 +405,7 @@
         (is (str/includes? (:note (first low)) "0e01838"))
         (is (not (str/includes? (:note (first low)) "codex-review-boxp__example-7.md")) "the failing PR's own low evidence is not attributed to the passed PR"))))
   (testing "a later non-review gate failure (CI) also keeps the passed PR's record"
-    (with-redefs [wait-for-pr-state! (fn [u] (if (= u url) {:ok? true :gate-results []}
+    (with-redefs [wait-for-pr-state! (fn [u] (if (= u url) {:ok? true :gate-results [] :head head}
                                                {:ok? false :gate :ci :url u :retryable? true :gate-results [["ci" "fail"]]}))
                   pr-head-oid (fn [_] head)
                   run-codex-review! (fn [_ _ & _] {:ok? true :gate-results [] :low-priority-findings {:count 1 :paths ["/p/7.md"]}})]

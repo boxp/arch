@@ -149,6 +149,17 @@ fi
 mkdir -p "$(dirname "${last_message}")"
 if grep -q '^CODEX_REVIEW_GATE$' "${prompt}"; then
   printf '%s\n' "${CODEX_FAKE_REVIEW_MESSAGE:-CODEX_REVIEW_RESULT: clean}" >"${last_message}"
+  # BOXP-943: name every earlier finding Hn of the prompt exactly once, like a real reviewer.
+  if [[ "${CODEX_FAKE_REVIEW_PRIOR_FROM_PROMPT:-0}" == 1 ]]; then
+    prior_n="$(sed -n 's/.*earlier finding Hn (H1 to H\([0-9][0-9]*\)).*/\1/p' "${prompt}" | head -n 1)"
+    # Seventh/eighteenth re-review: with earlier reviews (even with 0 findings) every finding carries a tag.
+    if [[ "${prior_n:-0}" -gt 0 ]] || grep -q "There is no earlier finding" "${prompt}"; then
+      sed -i "s/^\(CODEX_REVIEW_FINDING: [^|]*| [^|]*| \)/\1[new:unknown] /" "${last_message}"
+    fi
+    for ((prior_i = 1; prior_i <= ${prior_n:-0}; prior_i++)); do
+      printf 'CODEX_REVIEW_PRIOR: H%s | unverifiable | not checked by the fake\n' "${prior_i}" >>"${last_message}"
+    done
+  fi
   if [[ "${json}" == true && "${CODEX_FAKE_REVIEW_NO_JSON:-0}" != 1 ]]; then
     printf '%s\n' '{"type":"thread.started","thread_id":"fake-review-thread"}' '{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":20,"output_tokens":30,"reasoning_output_tokens":5}}'
   fi
@@ -327,7 +338,9 @@ if [[ "$1 $2" == "pr view" && "$3" =~ ^https://github.com/boxp/example/pull/[0-9
   "mergedAt": ${merged_at},
   "isDraft": ${draft},
   "mergeStateStatus": "${merge_state}",
-  "statusCheckRollup": ${checks}
+  "statusCheckRollup": ${checks},
+  "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "baseRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 }
 JSON
   exit 0
@@ -346,6 +359,12 @@ fi
 
 if [[ "$1" == "api" && "$2" =~ ^repos/boxp/(example|arch)$ && "$*" == *".default_branch"* ]]; then
   printf '%s\n' "${GH_FAKE_DEFAULT_BRANCH:-main}"
+  exit 0
+fi
+
+# BOXP-935: the review diff pinned to the base...head SHAs of the PR view above.
+if [[ "$1" == "api" && "$2" =~ ^repos/boxp/(example|arch)/compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}$ && "$*" == *"application/vnd.github.v3.diff"* ]]; then
+  printf "%s\n" "${GH_FAKE_DIFF:-diff --git a/file b/file}"
   exit 0
 fi
 
@@ -2435,9 +2454,16 @@ test_review_mixed_findings_retry_targets_only_blocking() {
   assert_file_contains "${artifact}" 'real defect'
   assert_file_not_contains "${artifact}" 'optional wording'
   CODEX_FAKE_PROMPT_LOG="${tmp}/prompt" CODEX_FAKE_REVIEW_MESSAGE=$'CODEX_REVIEW_RESULT: clean' review_severity_tick
-  assert_file_contains "${tmp}/prompt" 'Severity policy \(BOXP-377\)'
-  assert_file_contains "${tmp}/prompt" 'codex-review-boxp__example-123-blocking.md'
-  assert_file_not_contains "${tmp}/prompt" 'optional wording'
+  # The log holds the worker prompt and then the PR gate review prompt.
+  sed '/^CODEX_REVIEW_GATE$/,$d' "${tmp}/prompt" >"${tmp}/worker-prompt"
+  sed -n '/^CODEX_REVIEW_GATE$/,$p' "${tmp}/prompt" >"${tmp}/review-prompt"
+  assert_file_contains "${tmp}/worker-prompt" 'Severity policy \(BOXP-377\)'
+  assert_file_contains "${tmp}/worker-prompt" 'codex-review-boxp__example-123-blocking.md'
+  assert_file_not_contains "${tmp}/worker-prompt" 'optional wording'
+  # BOXP-935: the re-review itself receives every earlier finding, P2 included. An ASCII
+  # word the same prompt does not otherwise contain (the location `x`) becomes ▇, words
+  # the prompt already holds stay (BOXP-952 plan Y).
+  assert_file_contains "${tmp}/review-prompt" '^- H2 \[P2\] ▇ — optional wording$'
 }
 
 # BOXP-621: every invalid review output takes the same path (blocked, reason name only,
@@ -2463,7 +2489,8 @@ test_review_same_p1_retry_count_survives_p2_changes() {
     for ((i = 1; i <= count; i++)); do
       message+=$'\nCODEX_REVIEW_FINDING: P2 | x | wording'
     done
-    CODEX_FAKE_REVIEW_MESSAGE="${message}" review_severity_tick
+    # BOXP-935/BOXP-943: a re-review names every earlier finding Hn exactly once.
+    CODEX_FAKE_REVIEW_PRIOR_FROM_PROMPT=1 CODEX_FAKE_REVIEW_MESSAGE="${message}" review_severity_tick
   done
   assert_file_contains "${vault}/Tickets/BOXP-405.md" 'Retrying with Codex instruction 2/2'
   assert_file_contains "${vault}/Tickets/BOXP-405.md" '^status: blocked$'
