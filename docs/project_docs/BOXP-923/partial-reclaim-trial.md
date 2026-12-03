@@ -22,17 +22,20 @@
   上限（既定 3600 秒）＋猶予（既定 60 秒、`CODEX_TASK_BOARD_PARTIAL_RECLAIM_GRACE_SECONDS`）を過ぎたら、または runner の drain が始まったら、
   プロセスグループごと `kill -KILL` して `:budget` / `:stopped` と書く。子の中には時間の約束は無い（`timeout` コマンドには頼らない。
   この環境の uutils `timeout` は孫を残すことを BOXP-954 で確認）。
+- runner が止まって子だけが残った場合（子は別のプロセスグループなので runner より長く生きうる）: 次に始めるとき、記録が `:running` で、その pgid の先頭が
+  まだ `partial-reclaim-trial` の子なら、上限＋猶予を過ぎていればグループごと止めて `:stopped`（`left-running`）、過ぎていなければ新しい回を始めない。
 - runner の loop から 1 日 1 回、定期回収とは別の future で起動する。手動は `task_board_runner.bb partial-reclaim-trial`（同じく外から止める）。
 - 残した保護: 是正 2 点のうち vault と人の一覧（`$ROOT/partial-reclaim-keep.txt`）の run-id の前方一致、run 単位の保護（動作中・最新 2 run・12 時間以内・完了後 3 日・
   開いたファイル・作業場所）、hardlink・symlink の先・`.git` の中。到達不能 object の是正は K2 とともに不要になった（K1 は object を使わない）。
 
 ## 確かめ方
 
-- `tests/codex-workspace/task-board-partial-reclaim-test.bb`（8 test / 73 assertion）: 期待値は仕様 2 節の例から。
+- `tests/codex-workspace/task-board-partial-reclaim-test.bb`（9 test / 78 assertion）: 期待値は仕様 2 節の例から。
   - 手元の変更・chmod・0600・assume-unchanged・手元の `.gitattributes`・replace ref・fsmonitor/sshCommand/filter の設定・worktree・GitHub に無い HEAD・truncated な tree。
     クローンに仕込んだプログラムは1つも起動しないこと、書き込みが報告以外に無いこと（前後の全ファイル比較）。
   - 外から止める: TERM を無視する偽 `find` が孫を作り走り続けても、上限 1 秒＋猶予 1 秒で `:budget`、drain で `:stopped`、どちらもプロセスが1つも残らない。
   - 隔離復元: 候補を実際に消し、GitHub 側（bare）から H を新しく clone した物だけで戻して bytes と権限が一致。
+- 実データの標本（checkout 40 個、読み取りのみ）で旧版と新版の K1 を比べ、件数・容量とも同じ（30,849 件・1.46GB）。違いは `.git` が壊れた 8 個の保護理由の名前だけ（どちらも 0 件）。
 - 旧版 32d73a998 では同じテストが失敗（20 failures, 2 errors。偽 GitHub の応答の形を変えたので、K1 の数の差には形の違いも混ざる）。
 
 Lean・TLA+ は使わない。K1 は入力 → 判定の述語で順序の規則が無く、並行は「子をプロセスグループごと止める」1点だけで直接テストで見る。
