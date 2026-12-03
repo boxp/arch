@@ -30,3 +30,11 @@
     (m/pmap-all (fn [_] (let [c (swap! now inc)] (swap! peak max c) (Thread/sleep 20) (swap! now dec)))
                 (range (* 3 width)))
     (is (<= @peak width) "同時に動くのは CPU 数 + 2 まで（--seconds の 760 枚でも resvg を一度に起こさない）")))
+
+(deftest read-obs-takes-only-a-map
+  ;; spec §7.2a: 中継が読めない・形が違う → 観測の行なし
+  (is (= {:grafana {:reach-7d 99}} (m/read-obs "{:grafana {:reach-7d 99}}")))
+  (is (nil? (m/read-obs "")))
+  (is (nil? (m/read-obs "[1 2]")))
+  (is (nil? (m/read-obs "{:a")))
+  (is (= {:a nil} (m/read-obs "{:a #x 1}")) "タグ付きの値は読まない"))

@@ -100,7 +100,7 @@
                             (writer-ok? (get it "latestNoteSource"))
                             at (< (- now topic-window) at) (<= at (+ now 300)))
                    (when-let [t (topic-text (get it "progress"))]
-                     {:key [id at] :at at :text t :line (str "- " lane ": " t)})))))
+                     {:key [id at] :at at :text t :line (str "- " lane "（" (.getHour (zdt at)) "時" (.getMinute (zdt at)) "分）: " t)})))))
        (sort-by :at >)
        (reduce (fn [acc c] (if (some #(= (:text %) (:text c)) acc) acc (conj acc c))) [])
        (mapv #(select-keys % [:key :line]))))
@@ -110,6 +110,48 @@
 
 (defn prune-seen [seen now]
   (into #{} (filter (fn [[_ at]] (< (- now topic-window) at))) seen))
+
+;; ---------- 観測の紙（§7.2a、CD-01） ----------
+
+(defn- count-ok? [n] (and (integer? n) (<= 0 n 9999)))
+
+(def ^:private run-keys #{:succeeded :blocked :waiting :other})
+
+(defn- runs-ok? [m] (and (map? m) (every? run-keys (keys m)) (every? count-ok? (vals m))))
+
+(defn- total [m] (reduce + 0 (vals m)))
+
+(defn- langfuse-line [{:keys [ended-1h ended-prev-1h longest-min] :as lf}]
+  (when (and (map? lf) (every? #{:ended-1h :ended-prev-1h :longest-min} (keys lf))
+             (runs-ok? ended-1h) (runs-ok? ended-prev-1h) (or (nil? longest-min) (count-ok? longest-min)))
+    (let [a (total ended-1h) b (total ended-prev-1h)
+          parts (keep (fn [[k label]] (let [n (get ended-1h k 0)] (when (pos? n) (str label n "回"))))
+                      [[:succeeded "仕上がり"] [:blocked "ご主人さまへの確認に回った"] [:waiting "時間待ち"]])]
+      (when (or (pos? a) (pos? b))
+        (str "- 観測（Langfuse・直近1時間）: "
+             (if (pos? a) (str "作業の回が" a "回終わった") "作業の回は終わっていない")
+             "（その前の1時間は" b "回）。"
+             (when (seq parts) (str (str/join "、" parts) "。"))
+             (when (and (pos? a) longest-min (pos? longest-min)) (str "いちばん長い回は" longest-min "分。")))))))
+
+(defn- grafana-line [g]
+  (when (and (map? g) (seq g) (every? #{:reach-7d :reach-28d} (keys g))
+             (every? #(and (integer? %) (<= 0 % 100)) (vals g)))
+    (str "- 観測（Grafana）: 作業が結果までたどり着いた割合は"
+         (str/join "、" (keep (fn [[k label]] (when-let [v (get g k)] (str label v "%"))) [[:reach-7d "直近7日で"] [:reach-28d "直近28日で"]]))
+         "。")))
+
+(defn obs-lines
+  "中継が渡した観測（{:langfuse … :grafana …}）→ 紙の観測の行。形が違う部分は捨てる。"
+  [obs]
+  (if (map? obs)
+    (vec (keep identity [(langfuse-line (:langfuse obs)) (grafana-line (:grafana obs))]))
+    []))
+
+(defn numbers-in
+  "紙の行に出てくる半角数字の並びの組。"
+  [lines]
+  (into #{} (mapcat #(re-seq #"\d+" %)) lines))
 
 (defn gemini-state
   "Hydrogen の枠。:out・:near・:ok・:unknown。"
@@ -121,21 +163,24 @@
       (some #(#{:ok} (:state %)) ws) :ok
       :else :unknown)))
 
-(defn prompt [lines]
+(defn prompt [lines & [facts]]
   (str "あなたはコハコです。部屋の丸い時計の下に流す短い「コハコ通信」を書きます。\n"
-       "ツールは使わず、ファイルを読んだり書いたりせず、次の「最近の進展」だけを使って、決まった 3 行だけを出力してください。\n\n"
+       "ツールは使わず、ファイルを読んだり書いたりせず、次の「最近の進展」と「観測」だけを使って、決まった 3 行だけを出力してください。\n\n"
        "最近の進展（ご主人さまの作業を手伝う Opus・Fable・Codex たちが確かめて記録したもの。完了・進行中・待ち・次の予定は票の状態）:\n"
        (str/join "\n" lines) "\n\n"
+       (when (seq facts)
+         (str "観測（Langfuse・Grafana から集計した数。進展の話題を補う比較として、必要な時だけ使う）:\n" (str/join "\n" facts) "\n\n"))
        "書くこと: この中から、いちばん伝えたい話題を 1 つ（関係が深ければ 2 つ）選び、短いニュースにします。\n"
-       "出力の形（この 3 行だけ）:\n見出し: （全角14字以内、体言止め）\n1: （何が変わったか。1文、全角30字以内）\n"
-       "2: （コハコがなぜ気になるか、コハコの目線のひとこと。1文、全角30字以内）\n\n"
+       "出力の形（この 3 行だけ）:\n見出し: （全角14字以内、体言止め）\n1: （何が・いつ・どう変わったか。1文、全角30字以内）\n"
+       "2: （観測の比較で裏付けるか、コハコがなぜ気になるか。1文、全角30字以内）\n\n"
        "決まり:\n"
        "- 進展に書かれていないことを足さない。うまくいったと書かれていなければ、うまくいったと言わない。\n"
-       "- 数字を一切書かない。英字は Opus・Fable・Codex の名前だけ。専門用語や英語はやさしい日本語に言い換える。\n"
+       "- 数字は上の進展と観測に出てくる数だけを、半角で書く。観測の数は進展を補う比較として一つか二つまで。数を並べるだけの文にしない。\n"
+       "- 英字は Opus・Fable・Codex の名前だけ。専門用語や英語はやさしい日本語に言い換える。\n"
        "- 票の番号・題名・リポジトリ名・人名・URL を書かない。\n"
-       "- 残り枠・作業の件数・返事待ちには触れない。\n"
+       "- 残り枠・返事待ちには触れない。\n"
        "- どの文にも主語を入れ、「それ」「また」など前の文に頼る言葉を使わない。\n"
-       "- 「◯時のコハコ通信です」の時報、絵文字、記号は書かない。\n"
+       "- 「◯時のコハコ通信です」の時報、絵文字、% 以外の記号は書かない。\n"
        "- 落ち着いた、やさしい口調で。\n"))
 
 ;; ---------- 出力の検査（§7.4） ----------
@@ -156,18 +201,19 @@
       {:head head :lines (vec (remove str/blank? [l1 l2]))})))
 
 (def ^:private names #{"Opus" "Fable" "Codex"})
-(def ^:private ok-char #"[々぀-ゟ゠-ヿ一-鿿A-Za-z。、！？「」（）ー・…〜 　]")
+(def ^:private ok-char #"[々぀-ゟ゠-ヿ一-鿿A-Za-z0-9。、！？「」（）ー・…〜%％ 　]")
 
 (defn check
   "Hydrogen の出力 → {:ok true :head :items} か {:ok false :reason}。"
-  [text]
+  ([text] (check text #{}))
+  ([text allowed]
   (let [p (parse-output text)
         texts (when p (cons (:head p) (:lines p)))
         fail (fn [r] {:ok false :reason r})]
     (cond
       (nil? p) (fail :format)
       (some #(some (complement names) (re-seq #"[A-Za-z]+" %)) texts) (fail :letters)
-      (some #(re-find #"[0-9０-９]" %) texts) (fail :numbers)
+      (some #(or (re-find #"[０-９]" %) (some (complement (set allowed)) (re-seq #"\d+" %))) texts) (fail :numbers)
       (some #(str/includes? % "返事待ち") texts) (fail :reply-word)
       (some #(str/includes? % "残り枠") texts) (fail :quota-word)
       (some #(some (fn [c] (not (re-matches ok-char (str c)))) %) texts) (fail :chars)
@@ -176,7 +222,7 @@
               (cond
                 (some nil? parts) (fail :too-long)
                 (> (count (apply concat parts)) 4) (fail :too-many)
-                :else {:ok true :head (:head p) :items (vec (apply concat parts))})))))
+                :else {:ok true :head (:head p) :items (vec (apply concat parts))}))))))
 
 ;; ---------- 書くかの判断（§7.3） ----------
 
@@ -191,7 +237,7 @@
 
 (defn plan
   "{:now :board-raw :gemini :current} → {:action :night|:no-board|:gemini-guard|:no-news|:write, :store?, :pending?, :prompt?}"
-  [{:keys [now board-raw gemini current]}]
+  [{:keys [now board-raw gemini current obs]}]
   (let [slot (slot-of now)
         seen (prune-seen (or (:seen current) #{}) now)]
     (cond
@@ -203,17 +249,17 @@
         (if (empty? ts)
           (cond-> {:action :no-news}
             (= :ok (:status current)) (assoc :store (assoc current :checked now)))
-          (let [lines (mapv :line ts)]
+          (let [lines (mapv :line ts) facts (obs-lines obs)]
             {:action :write
-             :pending {:slot slot :created now :topics lines :seen-before seen :seen (into seen (map :key) ts)}
-             :prompt (prompt lines)}))))))
+             :pending {:slot slot :created now :topics lines :facts facts :seen-before seen :seen (into seen (map :key) ts)}
+             :prompt (prompt lines facts)}))))))
 
 (defn accept
   "{:pending :text :now :current} → 保存する current。"
   [{:keys [pending text now current]}]
   (if (or (nil? pending) (> (- now (:created pending)) pending-sec))
     {:status :failed :reason :no-pending :at now :seen (or (:seen current) #{})}
-    (let [r (check text)]
+    (let [r (check text (numbers-in (concat (:topics pending) (:facts pending))))]
       (if (:ok r)
         {:status :ok :slot (:slot pending) :created (:created pending) :at now
          :head (:head r) :items (:items r) :seen (:seen pending)}
