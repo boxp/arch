@@ -1,6 +1,6 @@
 #!/usr/bin/env bb
 ;; 監査した agent が両図とサムネイルを作り直して配備する手順。vault の正本と配信中の Worker は、検査と配備の確認が通るまで置き換えない。
-;; usage: publish.bb prepare-tools | stage BOXP-N | build BOXP-N | check-html FILE lineage|architecture | deploy BOXP-N | promote BOXP-N
+;; usage: publish.bb prepare-tools | stage BOXP-N | build BOXP-N | check-html FILE lineage|architecture | deploy BOXP-N (配備から promote まで) | promote BOXP-N (promote の再開)
 (require '[babashka.fs :as fs]
          '[babashka.process :refer [shell]]
          '[cheshire.core :as json]
@@ -110,7 +110,15 @@
       (spit dest (json/generate-string (assoc snap :runtime_routes (:runtime_routes prev)) {:pretty true}))
       (fs/delete tmp))))
 
+;; ── 公開の順番 (BOXP-948 CD-02、本人選択①)
+;; 公開と基準更新は一度に 1 票。順番は refresh.bb が vault の票から決める (担当を持つ票のうち番号が最も小さい票)。
+;; 後の票は先行票が done になり受入後の確認が済むまで stage も deploy も promote もできないので、先行票の公開の途中に
+;; 割り込まず、先行票より前の正本から作った staging で公開済みの版を上書きしない (stage は先行票の完了後に今の正本から作る)。
+(defn require-turn! [ticket]
+  (sh {} "bb" (str here "/refresh.bb") "require-turn" "--ticket" ticket))
+
 (defn cmd-stage [ticket]
+  (require-turn! ticket)
   (let [dir (stage-dir ticket) projects (str (fs/path dir "Projects"))]
     (when (fs/exists? dir) (fs/delete-tree dir))
     (fs/create-dirs projects)
@@ -190,6 +198,45 @@
       (save-manifest! ticket (assoc m :built hashes :built-digests (staged-digests ticket) :deployed {} :verified false))
       (println "built" hashes))))
 
+;; ── 正本の確認 (BOXP-948)
+;; 票は回ごとに別なので、A の stage 後に B が配備と promote を済ませることがある。A の古い staging で配備すると
+;; B の公開済みの版を巻き戻すので、deploy の前にも正本を確かめる。照合は publish.lock の中で行う (with-publish-lock)。
+(defn assert-vault-unchanged!
+  "stage の後に別の作業が正本を変えていたら止める。完了後のやり直しは許す。
+  途中で止まった promote の印 (:promoting) で照合を省くのは promote の再開 (resume? が真) だけ。deploy は印があっても照合する
+  (印を残した後に別の票が正本を更新していたら、古い staging で配信を上書きしない。promote の再開は配信の確認で止まる)。
+  片方の図だけ更新して止まらないよう、全ての図を検査してから進む。base と build が同じ図もあるので、集合リテラルを使わない。"
+  [m & [{:keys [resume?]}]]
+  (doseq [{:keys [id project html]} diagrams
+          :let [now-digest (project-digest (fs/path (vault) "Projects" project) html)]]
+    (when-not (or (and resume? (get-in m [:promoting id]))
+                  (contains? (hash-set (get-in m [:bases id]) (get-in m [:built-digests id])) now-digest))
+      (die "vault project changed since stage, stage again:" id))))
+
+;; ── 票をまたぐ配備の直列化 (BOXP-948)
+;; 票は回ごとに別なので、2 票が同時に配備しうる。deploy は OS のファイルロック (flock) を取ったまま、正本の照合、配備、
+;; 実 URL の確認、promote までを 1 プロセスで行う。promote 単独 (途中で止まった promote の再開) も同じロックを取る。
+;; ロックはプロセスの終了で OS が外すので、古いロックの引継ぎや削除の手順が無い (引継ぎの競合が起きない)。
+;; 取れなければ待たずに止まる。照合はロックの中で行うので、照合から promote までの間に別の票の配備は入らない。
+;; ロックは作業領域 (INFRA_DIAGRAM_REFRESH_CACHE) によらず、vault ごとに同じホストの一時領域で取る (配備は codex-workspace の 1 ホストで行う)。
+;; 票の順番 (require-turn!) が票をまたぐ公開を止め、ロックは同じ票の deploy と promote の重なりを止める。
+(defn publish-lock-path []
+  (env "INFRA_DIAGRAM_REFRESH_PUBLISH_LOCK"
+       (str (fs/path (System/getProperty "java.io.tmpdir")
+                     (str "infra-diagram-refresh-publish-" (subs (sha256-bytes (.getBytes (str (fs/absolutize (vault))) "UTF-8")) 0 16) ".lock")))))
+
+(defn with-publish-lock [f]
+  (fs/create-dirs (fs/parent (publish-lock-path)))
+  (let [ch (java.nio.channels.FileChannel/open
+            (fs/path (publish-lock-path))
+            (into-array java.nio.file.OpenOption [java.nio.file.StandardOpenOption/CREATE java.nio.file.StandardOpenOption/WRITE]))
+        lk (try (.tryLock ch) (catch Exception _ nil))]  ; 同じプロセスで重ねて取ると OverlappingFileLockException
+    (if-not lk
+      (do (.close ch)
+          (die "another ticket is deploying or promoting (publish.lock is held); wait for it to finish and run deploy again (stage again if it changed the vault)"))
+      ;; channel を閉じるとロックも外れる
+      (try (f) (finally (.close ch))))))
+
 ;; ── 配備
 (defn run-active? [workflow]
   (seq (json/parse-string
@@ -251,13 +298,45 @@
 (defn http-code [url]
   (sh {} "curl" "-sS" "-m" "20" "-o" "/dev/null" "-w" "%{http_code}" url))
 
+;; ── 配信中の版の確認 (BOXP-948)
+;; A と B が同じ正本から stage すると、A deploy → B deploy → A promote の順では A の promote が B の配信を正本と食い違わせる。
+;; promote は正本を書く前と後に、配信中の両図とサムネイルがこの票の build であることを確かめ、違えば止まる。
+;; 止まった票は今の正本から stage し直す。配信している側の票の promote は正本が stage のときのままなので通り、
+;; 配信と正本は最後に promote した票の版で揃う。publish.lock の外で止まった後の再開 (promote 単独) に備えた確認として残す。
+(defn served-page-sha [id]
+  (sh {} "curl" "-fsS" "-m" "20" (str "https://lolice-" id ".b0xp.io/sha256")))
+
+(defn served-thumbnail-sha
+  "本番 portfolio が配信している全体図のサムネイル。deploy-portfolio.yml が stage と本番へ同じ secret から配備する。"
+  []
+  (let [tmp (str (fs/create-temp-file {:prefix "thumb-"}))]
+    (try (sh {} "curl" "-fsS" "-m" "20" "-o" tmp "https://b0xp.io/diagrams/lolice-architecture.webp")
+         (sha256-file tmp)
+         (finally (fs/delete-if-exists tmp)))))
+
+(defn served-mismatches
+  "配信中の版がこの票の build と違うもの。"
+  [m]
+  (concat
+   (for [{:keys [id]} diagrams
+         :when (not (str/includes? (served-page-sha id) (get-in m [:built id])))]
+     id)
+   (when (and (:thumbnail-sha m) (not= (:thumbnail-sha m) (served-thumbnail-sha)))
+     ["thumbnail"])))
+
+(defn assert-served! [m when-text]
+  (let [xs (served-mismatches m)]
+    (when (seq xs)
+      (die (str "live URL no longer serves this build " when-text ": " (str/join "," xs)
+                " (another ticket deployed after this one; stage, build and deploy again from the current vault)")))))
+
 (defn verify-boundaries!
   "配備後に公開境界を実 URL で確かめる。本文は表示しない。"
   [hashes]
   ;; 両図は一般公開 (lineage: BOXP-430, architecture: BOXP-435)。未認証で開け、配信中の hash が build と一致すること。
   (doseq [id ["lineage" "architecture"]]
     (let [host (str "https://lolice-" id ".b0xp.io")
-          body (sh {} "curl" "-fsS" "-m" "20" (str host "/sha256"))]
+          body (served-page-sha id)]
       (when-not (str/includes? body (get hashes id)) (die id "hash mismatch on the live URL"))
       (when-not (= "200" (http-code (str host "/"))) (die "anonymous access is not served:" host))))
   ;; portfolio stage は本人限定のまま。
@@ -266,12 +345,16 @@
   ;; ここでは本番が配信を続けていることを確かめる。
   (when-not (= "200" (http-code "https://b0xp.io/")) (die "production portfolio is not served")))
 
-(defn cmd-deploy [ticket]
+(defn deploy! [ticket]
   (let [m (manifest ticket) hashes (:built m)]
     (when-not hashes (die "not built:" ticket))
     (assert-staged-unchanged! ticket m)
+    ;; 別の票が配備と promote を済ませた後なら、古い staging で本番を上書きしない
+    (assert-vault-unchanged! m)
     (doseq [{:keys [id] :as d} diagrams]
-      (when-not (= (get hashes id) (get-in (manifest ticket) [:deployed id]))
+      ;; 配備済みでも、その後に別の票が配備していたらこの票の版を配備し直す
+      (when-not (and (= (get hashes id) (get-in (manifest ticket) [:deployed id]))
+                     (str/includes? (served-page-sha id) (get hashes id)))
         (let [run (deploy-page! ticket d (get hashes id))]
           (save-manifest! ticket (assoc-in (manifest ticket) [:deployed id] (get hashes id)))
           (println "deployed" id "run" run))))
@@ -299,20 +382,16 @@
             :when (and (fs/regular-file? f) (not (fs/exists? (fs/path src (fs/relativize dst f)))))]
       (fs/delete f))))
 
-(defn cmd-promote [ticket]
+(defn promote! [ticket]
   (let [m (manifest ticket) stamp (str/replace (subs (str (java.time.Instant/now)) 0 19) #"[-:]" "")]
     (doseq [{:keys [id]} diagrams]
       (when-not (and (:verified m) (get-in m [:built id]) (= (get-in m [:built id]) (get-in m [:deployed id])))
         (die "not deployed and verified:" id)))
     (assert-staged-unchanged! ticket m)
     ;; HTML が同じでも data、src、tools の変更は正本へ入れるので、全体の hash で比べる。
-    ;; 別の作業が正本を変えていたら上書きしない。完了後のやり直しと、途中で止まった promote の再開は許す。
-    ;; 片方の図だけ更新して止まらないよう、全ての図を検査してから更新する。
-    (doseq [{:keys [id project html]} diagrams
-            :let [now-digest (project-digest (fs/path (vault) "Projects" project) html)]]
-      (when-not (or (get-in m [:promoting id])
-                    (#{(get-in m [:bases id]) (get-in m [:built-digests id])} now-digest))
-        (die "vault project changed since stage, stage again:" id)))
+    (assert-vault-unchanged! m {:resume? true})
+    ;; 配備の後に別の票が配備していたら、この票の版を正本にしない
+    (assert-served! m "before promote")
     (doseq [{:keys [id project html]} diagrams
             :let [src (fs/path (stage-dir ticket) "Projects" project)
                   dst (fs/path (vault) "Projects" project)
@@ -334,6 +413,9 @@
       ;; 印は途中で止まった間だけ残す。残すと次の再実行が再開と見なし、正本の別作業を上書きする。
       (when (get-in (manifest ticket) [:promoting id])
         (save-manifest! ticket (update (manifest ticket) :promoting dissoc id))))
+    ;; 正本を書いている間に別の票が配備したら、配信済みの記録とサムネイルの更新へ進まない。
+    ;; 正本はこの票の版なので、配信している側の票の promote が stage し直しを求められ、今の正本から作り直す。
+    (assert-served! m "after writing the vault")
     (let [previews (fs/path (vault) "Projects/lolice-infrastructure-architecture/previews/portfolio-thumbnails")]
       (fs/create-dirs previews)
       (doseq [n ["lolice-lineage.webp" "lolice-architecture.webp"]]
@@ -343,6 +425,16 @@
       (sh {} "bb" refresh "live-candidate" "--ticket" ticket snap)
       (sh {} "bb" refresh "mark-published" ticket))
     (println "promoted" ticket)))
+
+(defn cmd-deploy
+  "配備から promote までを 1 つのロックの中で行う。"
+  [ticket]
+  (with-publish-lock #(do (require-turn! ticket) (deploy! ticket) (promote! ticket))))
+
+(defn cmd-promote
+  "途中で止まった promote の再開。deploy と同じロックを取る。"
+  [ticket]
+  (with-publish-lock #(do (require-turn! ticket) (promote! ticket))))
 
 (when (= *file* (System/getProperty "babashka.file"))
   (let [[cmd a b] *command-line-args*]
