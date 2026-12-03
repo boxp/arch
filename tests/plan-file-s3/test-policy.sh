@@ -150,7 +150,6 @@ else
   fail "R16 bucket name is not ${bucket}"
 fi
 
-
 # Q13 / R23: versioning keeps a plan file overwritten by another run's plan role.
 if grep -Pzo '(?s)resource "aws_s3_bucket_versioning" "plan_file" \{.*?status[ \t]*=[ \t]*"Enabled"' "$tf" >/dev/null; then
   echo "ok: Q13 versioning Enabled"
