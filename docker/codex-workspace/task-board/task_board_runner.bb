@@ -10667,35 +10667,6 @@
 
 (defn partial-nul [out] (remove str/blank? (str/split (str out) #"\u0000")))
 
-;; Seconds the pass may still run; a git call never outlives the pass.
-(def ^:dynamic *partial-left* (constantly 600))
-
-(defn partial-seconds
-  "Seconds a new command of the pass may run, at most cap. Once the pass is
-  out of time no command starts: the caller sees an exception and the pass
-  ends as :budget."
-  [cap]
-  (let [left (*partial-left*)]
-    (when-not (pos? left) (throw (ex-info "partial-reclaim budget spent" {:budget true})))
-    (min cap left)))
-
-(defn partial-git
-  "Read-only git: no lock files, no fsmonitor, no hooks, no lazy fetch."
-  ([co args] (partial-git co args nil))
-  ([co args in]
-   (try
-     (let [proc (p/process (into ["git" "-c" "core.fsmonitor=false" "-c" "core.hooksPath=/dev/null" "-C" (str co)] args)
-                           (cond-> {:out :string :err :string
-                                    :extra-env {"GIT_OPTIONAL_LOCKS" "0" "GIT_NO_LAZY_FETCH" "1" "GIT_TERMINAL_PROMPT" "0"
-                                                ;; A local replace ref would show git another object than GitHub has.
-                                                "GIT_NO_REPLACE_OBJECTS" "1"}}
-                             in (assoc :in in)))
-           result (deref proc (* 1000 (partial-seconds 600)) ::timeout)]
-       (if (= ::timeout result)
-         (do (p/destroy-tree proc) {:exit -1 :out ""})
-         {:exit (:exit result) :out (or (:out result) "")}))
-     (catch Exception _ {:exit -1 :out ""}))))
-
 (defn partial-record-tokens
   "Run references of the form BOXP-N/<run-id> in text, run-id possibly cut
   short. The runner's own records (runs/... and transition-id=...) name every
@@ -10716,7 +10687,7 @@
   []
   (try
     (let [scan (command-result ["grep" "-rhoE" "--include=*.md" "(runs/|transition-id=)?BOXP-[0-9]+/[0-9]{8}T[0-9]{6}Z(-[0-9a-f-]*)?" (str (vault))]
-                               {:timeout-seconds (partial-seconds 600)})]
+                               {:timeout-seconds 600})]
       (when (contains? #{0 1} (:exit scan))
         (into (partial-record-tokens (:out scan))
               (partial-record-tokens (slurp (str (fs/path (root) "partial-reclaim-keep.txt")))))))
@@ -10728,7 +10699,7 @@
   the scan failed."
   []
   (let [roots (distinct (keep #(try (str (fs/real-path %)) (catch Exception _ nil)) [(root) (workspaces-dir)]))
-        scan (command-result (vec (concat ["nice" "-n" "19" "find" "-P"] roots ["(" "-type" "l" "-o" "-type" "f" "-path" "*/objects/info/alternates" ")" "-print0"])) {:timeout-seconds (partial-seconds 900)})
+        scan (command-result (vec (concat ["nice" "-n" "19" "find" "-P"] roots ["(" "-type" "l" "-o" "-type" "f" "-path" "*/objects/info/alternates" ")" "-print0"])) {:timeout-seconds 900})
         real #(try (str (fs/real-path %)) (catch Exception _ nil))]
     ;; Live runs create and remove directories during the scan; one that is gone
     ;; holds no link any more. Any other error fails the scan.
@@ -10749,7 +10720,7 @@
 (defn partial-open-paths
   "Paths under the workspaces that live processes hold open, or nil."
   []
-  (let [r (command-result ["sh" "-c" "for p in /proc/[0-9]*; do readlink $p/cwd $p/fd/* $p/exe 2>/dev/null; done; true"] {:timeout-seconds (partial-seconds 300)})
+  (let [r (command-result ["sh" "-c" "for p in /proc/[0-9]*; do readlink $p/cwd $p/fd/* $p/exe 2>/dev/null; done; true"] {:timeout-seconds 300})
         prefix (str (fs/real-path (workspaces-dir)) "/")]
     (when (zero? (:exit r))
       (filterv #(str/starts-with? % prefix) (str/split-lines (:out r))))))
@@ -10780,59 +10751,6 @@
           (= q run-real) false
           :else (recur (fs/parent q)))))
 
-(def partial-clone-git-file
-  "Every file a plain clone, fetch, commit or reset writes under .git. The
-  list is closed: any other file (objects/info/*, grafts, shallow, a stash,
-  replace or notes ref, keep files, caches, LFS, ...) keeps the clone, because
-  nothing shows that a new clone brings it back. Files named here are checked
-  further (template bytes, refs on GitHub, fsck)."
-  #"(HEAD|config|description|index|packed-refs|FETCH_HEAD|ORIG_HEAD|COMMIT_EDITMSG|info/exclude|hooks/[^/]+\.sample|objects/[0-9a-f]{2}/[0-9a-f]{38}|objects/[0-9a-f]{2}/[0-9a-f]{62}|objects/pack/pack-[0-9a-f]{40}(?:[0-9a-f]{24})?\.(?:pack|idx|rev)|(?:logs/)?refs/(?:heads|tags|remotes)/.+|logs/HEAD)")
-
-(defn partial-git-dir-unknown?
-  "True when .git holds a file outside partial-clone-git-file, a symlink or
-  anything that is neither file nor directory."
-  [git-dir]
-  (some (fn [^java.io.File x]
-          (let [p (.toPath x)]
-            (and (not= p (.toPath (fs/file git-dir)))
-                 (or (fs/sym-link? p)
-                     (and (not (fs/directory? p {:nofollow-links true}))
-                          (or (not (fs/regular-file? p {:nofollow-links true}))
-                              (not (re-matches partial-clone-git-file (str (fs/relativize git-dir p))))))))))
-        (file-seq (fs/file git-dir))))
-
-(defn partial-github-refs
-  "GitHub's advertised refs of repo. git runs outside every checkout (cwd /)
-  against the canonical https URL, so no clone's configuration (sshCommand,
-  insteadOf, uploadpack, ...) takes part. Cached for one pass."
-  [gh-cache repo]
-  (let [k [:ls-remote repo]]
-    (or (get @gh-cache k)
-        (let [r (if (re-matches #"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" (str repo))
-                  (try
-                    (let [proc (p/process ["git" "ls-remote" (str "https://github.com/" repo ".git")]
-                                          {:dir "/" :out :string :err :string
-                                           :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}})
-                          result (deref proc (* 1000 (partial-seconds 600)) ::timeout)]
-                      (if (= ::timeout result)
-                        (do (p/destroy-tree proc) {:exit -1 :out ""})
-                        {:exit (:exit result) :out (or (:out result) "")}))
-                    (catch Exception _ {:exit -1 :out ""}))
-                  {:exit -1 :out ""})]
-          (when (zero? (:exit r)) (swap! gh-cache assoc k r))
-          r))))
-
-(def partial-clone-config-keys
-  "Local settings a plain `git clone` + branch tracking writes. Anything else
-  (sshCommand, filters, includes, fsmonitor, worktree config, ...) can make git
-  run a program or read other files, so such a clone is not inspected."
-  #"(core\.(repositoryformatversion|filemode|bare|logallrefupdates)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge)|user\.(name|email))")
-
-(defn partial-clone-config-hold [co]
-  (let [r (command-result ["git" "config" "--file" (str (fs/path co ".git" "config")) "--no-includes" "--list" "--name-only" "-z"])]
-    (cond (not (zero? (:exit r))) "git-config-unknown"
-          (some #(not (re-matches partial-clone-config-keys (str/lower-case %))) (partial-nul (:out r))) "git-config-unknown")))
-
 (defn partial-restorable-mode?
   "True when a fresh checkout writes the file back with the same permissions:
   exactly rw-r--r-- for 100644 and rwxr-xr-x for 100755."
@@ -10841,173 +10759,191 @@
           (set (fs/posix-file-permissions path {:nofollow-links true})))
        (catch Exception _ false)))
 
-(def partial-git-template-dir
-  "git's default template. Files a clone copies from it carry nothing of the
-  user; anything else there (a line added to info/exclude, an edited hook or
-  description) exists only in this clone."
-  "/usr/share/git-core/templates")
+;; K1 proof (BOXP-954 option 2). The claim is about one file only: its bytes
+;; equal the blob of path P in commit H of repository R as GitHub has it, its
+;; mode is one a checkout writes, and H's .gitattributes convert nothing at P.
+;; git never runs inside a checkout: R and H are read from files under .git,
+;; and H's tree and attributes come from GitHub. Local objects, index, refs,
+;; replace refs, settings and attribute files are not inputs.
 
-(defn partial-same-bytes? [a b]
-  (try (and (fs/regular-file? a {:nofollow-links true}) (fs/regular-file? b {:nofollow-links true})
-            (java.util.Arrays/equals (fs/read-all-bytes a) (fs/read-all-bytes b)))
-       (catch Exception _ false)))
+(defn partial-text-file [path]
+  (try (when (fs/regular-file? path {:nofollow-links true}) (slurp (str path))) (catch Exception _ nil)))
 
-(defn partial-git-dir-hold
-  "Why the clone's .git holds content a new clone would not bring back, or nil."
-  [co git-dir]
-  (let [template-only (fn [sub]
-                        (let [dir (fs/path git-dir sub)]
-                          (when (fs/exists? dir {:nofollow-links true})
-                            (or (not (fs/directory? dir {:nofollow-links true}))
-                                (some #(not (partial-same-bytes? % (fs/path partial-git-template-dir sub (fs/file-name %)))) (fs/list-dir dir))))))
-        editmsg (fs/path git-dir "COMMIT_EDITMSG")
-        strip #(partial-git co ["stripspace" "--strip-comments"] %)]
+(defn partial-git-dirs
+  "[git-dir common-dir] of checkout co, read from its .git file or directory, or nil."
+  [co]
+  (let [dot (fs/path co ".git")
+        under (fn [base p] (let [p (str/trim p)] (if (fs/absolute? p) (fs/path p) (fs/path base p))))]
     (cond
-      (template-only "info") "git-dir-not-template"
-      (template-only "hooks") "git-dir-not-template"
-      (and (fs/exists? (fs/path git-dir "description") {:nofollow-links true})
-           (not (partial-same-bytes? (fs/path git-dir "description") (fs/path partial-git-template-dir "description")))) "git-dir-not-template"
-      (let [b (fs/path git-dir "branches")]
-        (and (fs/exists? b {:nofollow-links true}) (or (not (fs/directory? b {:nofollow-links true})) (seq (fs/list-dir b))))) "git-dir-not-template"
-      (fs/exists? editmsg {:nofollow-links true})
-      (let [msg (partial-git co ["log" "-1" "--format=%B" "HEAD"])
-            text (try (when (fs/regular-file? editmsg {:nofollow-links true}) (slurp (str editmsg))) (catch Exception _ nil))
-            a (when (and text (zero? (:exit msg))) (strip text))
-            b (when a (strip (:out msg)))]
-        (when-not (and a b (zero? (:exit a)) (zero? (:exit b)) (= (:out a) (:out b))) "git-dir-not-template")))))
+      (fs/directory? dot {:nofollow-links true}) [dot dot]
+      (fs/regular-file? dot {:nofollow-links true})
+      (when-let [[_ g] (re-matches #"(?s)gitdir: (.+?)\s*" (or (partial-text-file dot) ""))]
+        (let [git-dir (under co g)
+              common (partial-text-file (fs/path git-dir "commondir"))]
+          (when (fs/directory? git-dir)
+            [git-dir (if common (under git-dir common) git-dir)]))))))
 
-(defn partial-clone-refs-hold
-  "Every ref tip must be advertised by GitHub or be a commit GitHub knows.
-  Remote-tracking refs are checked too: a clone made from a local path can
-  carry unpublished branches there. ORIG_HEAD and FETCH_HEAD count as refs."
-  [gh-cache repo co]
-  (let [names (partial-git co ["for-each-ref" "--format=%(refname)"])
-        refs (partial-git co ["for-each-ref" "--format=%(objecttype) %(objectname)"])
-        remote (partial-github-refs gh-cache repo)
-        pseudo (for [n ["ORIG_HEAD" "FETCH_HEAD"]
-                     :let [f (fs/path co ".git" n)]
-                     :when (fs/exists? f {:nofollow-links true})
-                     sha (or (try (re-seq #"(?m)^[0-9a-f]{40,64}" (slurp (str f))) (catch Exception _ nil)) ["unreadable"])]
-                 (str "commit " sha))]
+(defn partial-head
+  "Commit id HEAD names, read from HEAD, the loose ref or packed-refs, or nil."
+  [git-dir common]
+  (let [head (str/trim (str (partial-text-file (fs/path git-dir "HEAD"))))
+        sha #"[0-9a-f]{40}"]
     (cond
-      (some #(not (zero? (:exit %))) [names refs remote]) "refs-check-failed"
-      ;; replace, notes, stash and other local namespaces: not a clone's refs.
-      (some #(not (re-matches #"refs/(heads|tags|remotes)/.+" %)) (remove str/blank? (str/split-lines (:out names)))) "local-ref"
+      (re-matches sha head) head
       :else
-      (let [advertised (set (map #(first (str/split % #"\s")) (str/split-lines (:out remote))))
-            missing (remove #(advertised (second %)) (distinct (map #(str/split % #" ") (concat (remove str/blank? (str/split-lines (:out refs))) pseudo))))]
-        (cond
-          (> (count missing) max-unpushed-commits-per-checkout) "too-many-unadvertised-refs"
-          (some (fn [[kind sha]] (not (and (= kind "commit") (= :exists (github-commit-status gh-cache repo sha))))) missing)
-          "ref-not-on-github")))))
+      (when-let [[_ ref] (re-matches #"ref: (refs/heads/[^\s]+)" head)]
+        (when-not (str/includes? ref "..")
+          (let [loose (str/trim (str (partial-text-file (fs/path common ref))))]
+            (if (re-matches sha loose)
+              loose
+              (some #(when-let [[_ s r] (re-matches #"([0-9a-f]{40}) (.+)" %)] (when (= r ref) s))
+                    (str/split-lines (str (partial-text-file (fs/path common "packed-refs"))))))))))))
 
-(defn partial-clone-hold
-  "Why a clone inside the run cannot be fetched again from GitHub as it is, or nil."
-  [gh-cache run-real co checkouts link-pairs targets]
-  (let [real (fs/real-path co)
-        git-dir (fs/path real ".git")
-        inside #(str/starts-with? % (str real "/"))]
-    (cond
-      (not (fs/directory? git-dir {:nofollow-links true})) "not-own-clone"
-      (some #(and (not= (str %) (str real)) (fs/starts-with? % real)) checkouts) "nested-checkout"
-      (partial-git-dir-unknown? git-dir) "git-dir-unknown-entry"
-      (some #(not (str/ends-with? (fs/file-name %) ".sample"))
-            (let [hooks (fs/path git-dir "hooks")] (when (fs/directory? hooks) (fs/list-dir hooks)))) "custom-hook"
-      (or (fs/exists? (fs/path git-dir "objects" "info" "alternates"))
-          (seq (let [pack (fs/path git-dir "objects" "pack")] (when (fs/directory? pack) (fs/glob pack "*.promisor"))))) "objects-elsewhere"
-      ;; Links inside the clone go with it; only links from outside depend on it.
-      (some (fn [[link target]] (and (not (inside link)) (or (= target (str real)) (inside target)))) link-pairs) "symlink-dependency"
-      (partial-linked-in? targets run-real (fs/parent real)) "symlink-dependency"
-      ;; inspect-checkout runs git with the clone's own configuration.
-      (partial-clone-config-hold real) "git-config-unknown"
-      (partial-git-dir-hold real git-dir) "git-dir-not-template"
-      :else
-      (let [inspected (inspect-checkout run-real co gh-cache)]
-        (or (some-> (:hold inspected) (str/split #" ") first)
-            (let [status (partial-git co ["status" "--porcelain" "-z" "--ignored=matching"])]
-              (cond (not (zero? (:exit status))) "git-error"
-                    ;; Nothing ignored is proven to come back (node_modules can hold
-                    ;; files made by hand), so any ignored path keeps the clone.
-                    (some #(str/starts-with? % "!! ") (partial-nul (:out status))) "ignored-unproven"))
-            (let [index (partial-git co ["ls-files" "-s" "-z"])]
-              (cond (not (zero? (:exit index))) "git-error"
-                    (some #(when-let [[_ mode rel] (re-matches #"(?s)(100644|100755) [0-9a-f]+ \d+\t(.*)" %)]
-                             (and (fs/regular-file? (fs/path co rel) {:nofollow-links true})
-                                  (not (partial-restorable-mode? (fs/path co rel) mode))))
-                          (partial-nul (:out index))) "mode-not-restorable"))
-            (let [tags (partial-git co ["ls-files" "-v" "-z"])]
-              (cond (not (zero? (:exit tags))) "git-error"
-                    (some #(or (str/starts-with? % "S ") (re-find #"^[a-z] " %)) (partial-nul (:out tags))) "hidden-index-flags"))
-            (partial-clone-refs-hold gh-cache (:repo inspected) co)
-            ;; Content that was staged and dropped, or a commit no ref or
-            ;; reflog reaches, exists only in this object store.
-            (let [fsck (partial-git co ["fsck" "--connectivity-only" "--unreachable" "--no-dangling" "--no-reflogs" "--no-progress"])]
-              (cond (not (zero? (:exit fsck))) "fsck-failed"
-                    (re-find #"(?m)^unreachable " (:out fsck)) "unreachable-objects")))))))
+(defn partial-quiet-git
+  "git with no system or global configuration and no attributes from HOME;
+  never run inside a checkout."
+  [args {:keys [in home]}]
+  (try
+    (let [proc (p/process (into ["git"] args)
+                          (cond-> {:dir "/" :out :string :err :string
+                                   :extra-env {"GIT_CONFIG_NOSYSTEM" "1" "GIT_CONFIG_GLOBAL" "/dev/null" "GIT_ATTR_NOSYSTEM" "1"
+                                               "GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"
+                                               "HOME" (str (or home "/nonexistent")) "XDG_CONFIG_HOME" (str (or home "/nonexistent"))}}
+                            in (assoc :in in)))
+          result (deref proc 600000 ::timeout)]
+      (if (= ::timeout result)
+        (do (p/destroy-tree proc) {:exit -1 :out ""})
+        {:exit (:exit result) :out (or (:out result) "")}))
+    (catch Exception _ {:exit -1 :out ""})))
+
+(defn partial-origin-repo
+  "owner/repo of remote.origin.url in the checkout's config file (read as a
+  file: no include, nothing else), or nil."
+  [common]
+  (let [config (fs/path common "config")]
+    (when (fs/regular-file? config {:nofollow-links true})
+      (let [r (partial-quiet-git ["config" "--file" (str config) "--no-includes" "--get" "remote.origin.url"] {})]
+        (when (zero? (:exit r)) (github-repo-from-remote-url (:out r)))))))
+
+(defn partial-blob-id
+  "git's SHA-1 id of the file's bytes as a blob, or nil when it does not have
+  size bytes or cannot be read."
+  [path size]
+  (try
+    (let [md (java.security.MessageDigest/getInstance "SHA-1")
+          buf (byte-array 65536)]
+      (.update md (.getBytes (str "blob " size "\u0000") "UTF-8"))
+      (with-open [in (java.nio.file.Files/newInputStream (fs/path path) (into-array java.nio.file.OpenOption [java.nio.file.LinkOption/NOFOLLOW_LINKS]))]
+        (loop [n 0]
+          (let [r (.read in buf)]
+            (if (neg? r)
+              (when (= n size) (format "%040x" (BigInteger. 1 (.digest md))))
+              (do (.update md buf 0 r) (recur (+ n r))))))))
+    (catch Exception _ nil)))
+
+(defn partial-gh [path jq] (command-result ["gh" "api" path "--jq" jq] {:timeout-seconds 120}))
+
+(defn partial-github-blob
+  "Bytes of blob sha in repo as GitHub has it, checked against sha, or nil."
+  [repo sha]
+  (let [r (partial-gh (str "repos/" repo "/git/blobs/" sha) ".content")
+        bytes (when (zero? (:exit r)) (try (.decode (java.util.Base64/getMimeDecoder) (str/trim (:out r))) (catch Exception _ nil)))]
+    (when (and bytes
+               (= sha (let [md (java.security.MessageDigest/getInstance "SHA-1")]
+                        (.update md (.getBytes (str "blob " (alength ^bytes bytes) "\u0000") "UTF-8"))
+                        (.update md ^bytes bytes)
+                        (format "%040x" (BigInteger. 1 (.digest md))))))
+      bytes)))
+
+(defn partial-github-tree
+  "{:blobs {path [mode sha size]} :attrs {path bytes}} of commit head in repo
+  as GitHub has it, or {:hold reason}. Cached for one pass."
+  [cache repo head]
+  (let [k [:partial-tree repo head]]
+    (or (get @cache k)
+        (let [c (partial-gh (str "repos/" repo "/commits/" head) ".sha + \" \" + .commit.tree.sha")
+              [sha tree] (str/split (str/trim (:out c)) #" ")
+              v (cond
+                  (and (not (zero? (:exit c))) (re-find #"HTTP (404|422)" (str (:err c) (:out c)))) {:hold "head-not-on-github"}
+                  (or (not (zero? (:exit c))) (not= sha head) (not (re-matches #"[0-9a-f]{40}" (str tree)))) {:hold "github-unknown"}
+                  :else
+                  (let [t (partial-gh (str "repos/" repo "/git/trees/" tree "?recursive=1")
+                                      "(.truncated|tostring), (.tree[] | select(.type == \"blob\") | [.mode, .sha, (.size|tostring), .path] | @tsv)")
+                        [truncated & lines] (str/split-lines (:out t))
+                        ;; @tsv escapes tab, newline and backslash with a backslash:
+                        ;; such paths are left out (never proven).
+                        entries (keep #(re-matches #"(\d{6})\t([0-9a-f]{40})\t(\d+)\t([^\\]*)" %) lines)]
+                    (cond
+                      (not (zero? (:exit t))) {:hold "github-unknown"}
+                      (not= "false" truncated) {:hold "github-tree-truncated"}
+                      :else
+                      (let [blobs (into {} (for [[_ mode sha size path] entries] [path [mode sha (Long/parseLong size)]]))
+                            attrs (for [[path [mode sha]] blobs :when (= ".gitattributes" (fs/file-name path))]
+                                    [path (when (contains? #{"100644" "100755"} mode) (partial-github-blob repo sha))])]
+                        (if (some (comp nil? second) attrs)
+                          {:hold "github-unknown"}
+                          {:blobs blobs :attrs (into {} attrs)})))))]
+          (when-not (= "github-unknown" (:hold v)) (swap! cache assoc k v))
+          v))))
+
+(defn partial-converted
+  "Paths that H's .gitattributes (attrs, from GitHub) give a conversion, or
+  nil when git could not tell. git reads them from a scratch tree that holds
+  only those files, with an empty repository and no other configuration."
+  [attrs paths]
+  (if (or (empty? attrs) (empty? paths))
+    #{}
+    (let [tmp (fs/create-temp-dir {:prefix "partial-attr-"})]
+      (try
+        (let [git-dir (fs/path tmp "git") work (fs/path tmp "work") home (fs/path tmp "home")]
+          (fs/create-dirs work) (fs/create-dirs home)
+          (doseq [[p bytes] attrs]
+            (fs/create-dirs (fs/parent (fs/path work p)))
+            (fs/write-bytes (fs/path work p) bytes))
+          (when (zero? (:exit (partial-quiet-git ["init" "-q" "--bare" "--template=" (str git-dir)] {:home home})))
+            (let [r (partial-quiet-git ["--git-dir" (str git-dir) "--work-tree" (str work) "check-attr" "-z" "--stdin"
+                                        "filter" "text" "eol" "ident" "working-tree-encoding"]
+                                       {:home home :in (str (str/join "\u0000" paths) "\u0000")})]
+              (when (zero? (:exit r))
+                (into #{} (keep (fn [[rel _ v]] (when-not (contains? #{"unspecified" "unset"} v) rel)))
+                      (partition 3 (str/split (:out r) #"\u0000")))))))
+        (finally (fs/delete-tree tmp))))))
 
 (defn partial-tracked-proof
-  "{:files #{relative paths}} of tracked files git can write back exactly as
-  they are from a HEAD that GitHub has, or {:hold reason}."
+  "{:files #{relative paths} :repo R :head H} of the checkout's files proven
+  equal to GitHub's commit H, or {:hold reason}."
   [gh-cache co]
-  (let [pin #(partial-git co (into ["--work-tree" (str co)] %1) %2) ; the clone's own files, whatever core.worktree says
-        git #(pin % nil)
-        head (str/trim (:out (git ["rev-parse" "--verify" "-q" "HEAD"])))
-        origin (git ["remote" "get-url" "origin"])
-        repo (when (zero? (:exit origin)) (github-repo-from-remote-url (:out origin)))
-        git-dir (git-path co "--git-dir")
-        autocrlf (git ["config" "--get" "core.autocrlf"])]
+  (let [[git-dir common] (partial-git-dirs co)
+        head (when git-dir (partial-head git-dir common))
+        repo (when common (partial-origin-repo common))]
     (cond
-      (str/blank? head) {:hold "no-head"}
+      (nil? git-dir) {:hold "git-dir-unreadable"}
+      (nil? head) {:hold "no-head"}
       (nil? repo) {:hold "origin-not-github"}
-      (nil? git-dir) {:hold "git-error"}
-      (some #(fs/exists? (fs/path git-dir %)) ["MERGE_HEAD" "rebase-merge" "rebase-apply" "CHERRY_PICK_HEAD" "REVERT_HEAD" "BISECT_LOG" "index.lock"]) {:hold "git-operation-in-progress"}
-      (not (contains? #{0 1} (:exit autocrlf))) {:hold "git-error"}
-      (not (contains? #{"" "false" "input"} (str/lower-case (str/trim (:out autocrlf))))) {:hold "autocrlf"}
-      (not= :exists (github-commit-status gh-cache repo head)) {:hold "head-not-on-github"}
       :else
-      (let [tree (git ["ls-tree" "-r" "-z" head])
-            index (git ["ls-files" "-s" "-z"])
-            tags (git ["ls-files" "-v" "-z"])]
-        (if (some #(not (zero? (:exit %))) [tree index tags])
-          {:hold "git-error"}
-          (let [hidden (set (map #(subs % 2) (filter #(or (str/starts-with? % "S ") (re-find #"^[a-z] " %)) (partial-nul (:out tags)))))
-                staged (into {} (keep #(when-let [[_ mode sha rel] (re-matches #"(?s)(\d+) ([0-9a-f]+) 0\t(.*)" %)] [rel [mode sha]])) (partial-nul (:out index)))
-                want (into {} (keep #(when-let [[_ mode sha rel] (re-matches #"(?s)(100644|100755) blob ([0-9a-f]+)\t(.*)" %)]
-                                       (when (and (= [mode sha] (staged rel)) (not (hidden rel)) (not (re-find #"[\n\r\"\\]" rel))
-                                                  (fs/regular-file? (fs/path co rel) {:nofollow-links true})
-                                                  (partial-restorable-mode? (fs/path co rel) mode))
-                                         [rel sha])))
-                           (partial-nul (:out tree)))
-                paths (vec (keys want))
-                same (into #{}
-                           (mapcat (fn [chunk]
-                                     (let [r (pin ["hash-object" "--no-filters" "--stdin-paths"] (str (str/join "\n" chunk) "\n"))
-                                           shas (when (zero? (:exit r)) (str/split-lines (:out r)))]
-                                       (when (= (count shas) (count chunk))
-                                         (keep (fn [[rel sha]] (when (= sha (want rel)) rel)) (map vector chunk shas))))))
-                           (partition-all 2000 paths))
-                attr-of (fn [source]
-                          (if (seq paths)
-                            (pin (into ["check-attr" "-z" "--stdin"] (concat source ["filter" "text" "eol" "ident" "working-tree-encoding"]))
-                                         (str (str/join "\u0000" paths) "\u0000"))
-                            {:exit 0 :out ""}))
-                ;; The working tree's attributes and HEAD's: a checkout from
-                ;; GitHub's HEAD converts with the committed .gitattributes.
-                attrs [(attr-of []) (attr-of [(str "--source=" head)])]
-                converted (into #{} (mapcat (fn [attr] (keep (fn [[rel _ v]] (when-not (contains? #{"unspecified" "unset"} v) rel))
-                                                             (partition 3 (str/split (:out attr) #"\u0000")))))
-                                attrs)]
-            (if (every? #(zero? (:exit %)) attrs)
-              {:files (into #{} (remove converted) same)
-               :tree-count (count (partial-nul (:out tree)))}
-              {:hold "git-error"})))))))
+      (let [{:keys [hold blobs attrs]} (partial-github-tree gh-cache repo head)]
+        (if hold
+          {:hold hold}
+          (let [want (into {} (for [[rel [mode sha size]] blobs
+                                    :when (contains? #{"100644" "100755"} mode)
+                                    :let [path (fs/path co rel)]
+                                    :when (and (not (re-find #"[\n\r\"]" rel))
+                                               (fs/regular-file? path {:nofollow-links true})
+                                               (partial-restorable-mode? path mode))]
+                                [rel [sha size]]))
+                converted (partial-converted attrs (keys want))]
+            (if (nil? converted)
+              {:hold "attr-check-failed"}
+              {:repo repo :head head
+               :files (into #{} (for [[rel [sha size]] want
+                                      :when (and (not (converted rel)) (= sha (partial-blob-id (fs/path co rel) size)))]
+                                  rel))})))))))
 
 (defn partial-files
-  "Every regular file of the run, or nil when the scan failed or ran out of
-  the pass's time."
+  "Every regular file of the run, or nil when the scan failed."
   [run-real]
   (let [r (command-result ["nice" "-n" "19" "ionice" "-c3" "find" "-P" (str run-real) "-type" "f" "-printf" "%b\\t%n\\t%p\\0"]
-                          {:timeout-seconds (partial-seconds 1800)})]
+                          {:timeout-seconds 1800})]
     (when (zero? (:exit r))
       (mapv (fn [entry] (let [[blocks links path] (str/split entry #"\t" 3)]
                           {:bytes (* 512 (Long/parseLong blocks)) :links (Long/parseLong links) :path path}))
@@ -11018,7 +10954,7 @@
 
 (defn partial-run-estimate
   "{:candidates [...] :protected {reason {:files n :bytes b}}} of one run."
-  [{:keys [gh-cache link-pairs targets] :as env} ticket run-id]
+  [{:keys [gh-cache targets] :as env} ticket run-id]
   (let [run-real (fs/real-path (run-workspace-dir ticket run-id))
         files (or (partial-files run-real) (throw (ex-info "scan failed" {})))
         hold (some-> (partial-run-hold env ticket run-id) (str/split #" ") first)
@@ -11028,87 +10964,124 @@
       (let [checkouts (mapv fs/real-path (find-checkouts run-real))
             known (set (map str checkouts))
             owner (fn [path] (some #(known (str %)) (rest (take-while some? (iterate fs/parent (fs/path path))))))
-            ;; A hardlinked file anywhere in a clone keeps the clone whole.
-            hardlinked (into #{} (comp (filter #(> (:links %) 1)) (keep #(owner (:path %)))) files)
-            clones (into {} (for [co checkouts]
-                              [(str co) (if (hardlinked (str co))
-                                          "hardlink"
-                                          (try (partial-clone-hold gh-cache run-real co checkouts link-pairs targets) (catch Exception _ "inspect-error")))]))
-            proofs (into {} (for [co checkouts :when (not= "git-config-unknown" (clones (str co)))]
+            proofs (into {} (for [co checkouts]
                               [(str co) (try (partial-tracked-proof gh-cache co) (catch Exception _ {:hold "proof-error"}))]))
-            ;; git status is clean after git's normalisation; a clone goes as a
-            ;; whole only when each tracked file is proven byte for byte.
-            clones (into {} (for [[co why] clones]
-                              [co (or why (let [{:keys [hold files tree-count]} (proofs co)]
-                                            (when (or hold (not= (count files) tree-count)) "tracked-not-proven")))]))
             classify (fn [{:keys [path links]}]
                        (let [co (owner path)
                              rel (when co (subs path (inc (count co))))]
                          (cond
                            (nil? co) [:protect "outside-checkout"]
                            (> links 1) [:protect "hardlink"]
-                           (nil? (clones co)) [:k2-clone co]
-                           (str/starts-with? rel ".git/") [:protect (str "git:" (clones co))]
-                           (= rel ".git") [:protect "git:worktree-link"]
+                           (or (= rel ".git") (str/starts-with? rel ".git/")) [:protect "git-dir"]
                            (partial-linked-in? targets run-real path) [:protect "symlink-target"]
                            (:hold (proofs co)) [:protect (str "checkout:" (:hold (proofs co)))]
                            (contains? (:files (proofs co)) rel) [:k1-tracked co]
                            :else [:protect "not-proven-in-checkout"])))
             grouped (reduce #(add %1 (classify %2) %2) {} files)]
         {:candidates (vec (for [[[kind co] v] (sort-by (comp pr-str key) grouped) :when (not= :protect kind)]
-                            (merge {:kind kind :ticket ticket :run run-id :path (str (fs/relativize run-real co))} v)))
+                            (merge {:kind kind :ticket ticket :run run-id :path (str (fs/relativize run-real co))}
+                                   (select-keys (proofs co) [:repo :head]) v)))
          :protected (into {} (for [[[kind why] v] grouped :when (= :protect kind)] [why v]))}))))
 
 (defn partial-reclaim-dir [] (fs/path (root) "metrics" "partial-reclaim"))
 
+(defn partial-write-report! [path report]
+  (let [temp (fs/create-temp-file {:dir (fs/parent path) :prefix ".partial-"})]
+    (spit (str temp) (str (pr-str report) "\n"))
+    (fs/move temp path {:replace-existing true :atomic-move true})
+    report))
+
 (defn partial-reclaim-trial!
-  "One read-only pass. Writes its report and returns it."
-  [{:keys [stop?] :or {stop? (constantly false)}}]
-  (let [budget (prune-setting "CODEX_TASK_BOARD_PARTIAL_RECLAIM_BUDGET_SECONDS" #(parse-bounded-long % 3600 1))
-        started (now)
-        started-nanos (System/nanoTime)
+  "The pass itself, run as the child of partial-reclaim-supervise!. It has no
+  clock of its own: the parent stops its whole process group. Writes the final
+  report to report-path and returns it."
+  [report-path]
+  (let [started-nanos (System/nanoTime)
         seconds #(quot (- (System/nanoTime) started-nanos) 1000000000)
-        stamp (.format (.withZone (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'") java.time.ZoneOffset/UTC) started)
-        report-path (fs/path (partial-reclaim-dir) (str stamp ".edn"))
-        write! (fn [report]
-                 (let [temp (fs/create-temp-file {:dir (fs/parent report-path) :prefix ".partial-"})]
-                   (spit (str temp) (str (pr-str report) "\n"))
-                   (fs/move temp report-path {:replace-existing true :atomic-move true})
-                   report))
-        base {:started-at (str started) :status :running}]
-    (fs/create-dirs (partial-reclaim-dir))
-    (write! base)
-    (doseq [old (drop 30 (reverse (sort-by str (fs/glob (partial-reclaim-dir) "*.edn"))))] (fs/delete-if-exists old))
-    ;; One clock for the whole pass: the scans before the first run count too.
-    (binding [*partial-left* #(- budget (seconds))]
+        base (merge {:started-at (now-str)} (select-keys (try (read-edn-file report-path nil) (catch Exception _ nil)) [:started-at]))
+        write! #(partial-write-report! report-path (merge base % {:seconds (seconds)}))]
     (try
       (let [link-pairs (partial-link-pairs)
             env {:gh-cache (atom {}) :records (partial-record-set) :open-paths (partial-open-paths)
-                 :link-pairs link-pairs :targets (set (map second link-pairs))}
+                 :targets (set (map second link-pairs))}
             runs (for [ticket-dir (child-directories (workspaces-dir)) run (child-directories ticket-dir)]
                    [(fs/file-name ticket-dir) (fs/file-name run)])]
         (if (nil? link-pairs)
-          (write! (assoc base :status (if (>= (seconds) budget) :budget :error) :reason "link-scan-failed" :seconds (seconds)))
-          (loop [[[ticket run-id] & more] runs acc {:runs 0 :errors 0 :candidates [] :protected {}}]
-            (let [status (cond (::cut acc) :budget (>= (seconds) budget) :budget (nil? ticket) :done (stop?) :stopped)]
-              (if status
-                (let [report (write! (merge base (dissoc acc ::cut) {:status status :seconds (seconds)
-                                                      :candidate-bytes (reduce + 0 (map :bytes (:candidates acc)))}))]
-                  (log! (str "partial-reclaim: trial status=" (name status) " runs=" (:runs acc) " errors=" (:errors acc)
-                             " candidates=" (count (:candidates acc)) " candidate-bytes=" (:candidate-bytes report)
-                             " seconds=" (:seconds report) " (nothing deleted)"))
-                  report)
-                (recur more
-                       (try
-                         (let [{:keys [candidates protected]} (partial-run-estimate env ticket run-id)]
-                           (if (>= (seconds) budget)
-                             (assoc acc ::cut true) ; cut short: what it found is not a judgement
-                             (-> acc (update :runs inc) (update :candidates into candidates) (update :protected partial-merge protected))))
-                         (catch Exception _ (if (>= (seconds) budget)
-                                              (assoc acc ::cut true)
-                                              (-> acc (update :runs inc) (update :errors inc)))))))))))
+          (write! {:status :error :reason "link-scan-failed"})
+          (let [acc (reduce (fn [acc [ticket run-id]]
+                              (try
+                                (let [{:keys [candidates protected]} (partial-run-estimate env ticket run-id)]
+                                  (-> acc (update :runs inc) (update :candidates into candidates) (update :protected partial-merge protected)))
+                                (catch Exception _ (-> acc (update :runs inc) (update :errors inc)))))
+                            {:runs 0 :errors 0 :candidates [] :protected {}}
+                            runs)]
+            (write! (assoc acc :status :done :candidate-bytes (reduce + 0 (map :bytes (:candidates acc))))))))
       (catch Exception e
-        (write! (assoc base :status (if (>= (seconds) budget) :budget :error) :reason (one-line (.getMessage e)) :seconds (seconds))))))))
+        (write! {:status :error :reason (one-line (.getMessage e))})))))
+
+(def partial-runner-file (str (fs/canonicalize *file*)))
+
+(defn partial-group-alive?
+  "True while any process is in process group pgid."
+  [pgid]
+  ;; /proc/<pid>/stat: "pid (comm) state ppid pgrp ..."; comm may hold spaces
+  ;; and parentheses, so the fields are read after the last ")". (slurp cannot
+  ;; read this file.)
+  (boolean (some (fn [d] (try (let [stat (String. (java.nio.file.Files/readAllBytes (fs/path d "stat")))]
+                                (= (str pgid) (nth (str/split (str/trim (subs stat (inc (str/last-index-of stat ")")))) #"\s+") 2)))
+                              (catch Exception _ false)))
+                 (fs/glob "/proc" "[0-9]*"))))
+
+(defn partial-kill-group!
+  "Kills process group pgid until none of it is left (at most about 5 s). Only
+  while the group has a member, so a pid freed and reused is never signalled."
+  [pgid]
+  (loop [tries 0]
+    (when (and (partial-group-alive? pgid) (< tries 50))
+      (command-result ["kill" "-KILL" "--" (str "-" pgid)] {:timeout-seconds 10})
+      (Thread/sleep 100)
+      (recur (inc tries)))))
+
+(defn partial-reclaim-supervise!
+  "Runs one pass as a child in its own process group (setsid) and kills the
+  whole group at budget + grace seconds or as soon as stop? is true; then the
+  report says :budget or :stopped. Returns the report."
+  [{:keys [stop? budget grace extra-env] :or {stop? (constantly false)}}]
+  (let [budget (or budget (prune-setting "CODEX_TASK_BOARD_PARTIAL_RECLAIM_BUDGET_SECONDS" #(parse-bounded-long % 3600 1)))
+        grace (or grace (prune-setting "CODEX_TASK_BOARD_PARTIAL_RECLAIM_GRACE_SECONDS" #(parse-bounded-long % 60 1)))
+        started (now)
+        nanos (System/nanoTime)
+        seconds #(quot (- (System/nanoTime) nanos) 1000000000)
+        stamp (.format (.withZone (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'") java.time.ZoneOffset/UTC) started)
+        report-path (fs/path (partial-reclaim-dir) (str stamp ".edn"))
+        bb (or (some-> (fs/which "bb") str) "bb")]
+    (fs/create-dirs (partial-reclaim-dir))
+    (partial-write-report! report-path {:started-at (str started) :status :running})
+    (doseq [old (drop 30 (reverse (sort-by str (fs/glob (partial-reclaim-dir) "*.edn"))))] (fs/delete-if-exists old))
+    (let [proc (p/process ["setsid" bb partial-runner-file "partial-reclaim-trial" "--child" (str report-path)]
+                          (cond-> {:out :inherit :err :inherit} extra-env (assoc :extra-env extra-env)))
+          pgid (.pid ^Process (:proc proc))
+          ended (loop []
+                  (let [r (deref proc 500 ::running)]
+                    (cond
+                      (not= ::running r) {:exit (:exit r)}
+                      (>= (seconds) (+ budget grace)) {:killed :budget}
+                      (stop?) {:killed :stopped}
+                      :else (recur))))]
+      ;; The group is killed even after a normal exit: nothing the pass started outlives it.
+      (partial-kill-group! pgid)
+      (deref proc 10000 nil)
+      (let [report (try (read-edn-file report-path nil) (catch Exception _ nil))
+            report (if (and report (not= :running (:status report)) (not (:killed ended)))
+                     report
+                     (partial-write-report! report-path
+                                            (merge {:started-at (str started)} (dissoc report :status)
+                                                   {:status (or (:killed ended) :error) :seconds (seconds)}
+                                                   (when-not (:killed ended) {:reason (str "child-exit " (:exit ended))}))))]
+        (log! (str "partial-reclaim: trial status=" (name (:status report)) " runs=" (:runs report 0) " errors=" (:errors report 0)
+                   " candidates=" (count (:candidates report)) " candidate-bytes=" (:candidate-bytes report 0)
+                   " seconds=" (seconds) " (nothing deleted)"))
+        report))))
 
 (defn partial-reclaim-due?
   "Once a day; two hours after a pass that was stopped or never finished."
@@ -11132,7 +11105,7 @@
                (not (draining?))
                (partial-reclaim-due? (partial-reclaim-last-report) (now)))
       (reset! partial-reclaim-run
-              (future (try (partial-reclaim-trial! {:stop? draining?})
+              (future (try (partial-reclaim-supervise! {:stop? draining?})
                            (catch Throwable t (log! (str "partial-reclaim: failed: " (.getMessage t))))))))))
 
 (defn capacity-events []
@@ -14986,8 +14959,10 @@
   "reclaim-generated" (let [args (vec (rest *command-line-args*))]
                         (when-not (contains? #{[] ["--dry-run"]} args) (usage))
                         (reclaim-generated-outputs! {:dry-run? (= ["--dry-run"] args)}))
-  "partial-reclaim-trial" (do (when (seq (rest *command-line-args*)) (usage))
-                              (println (pr-str (dissoc (partial-reclaim-trial! {}) :candidates :protected))))
+  "partial-reclaim-trial" (let [args (rest *command-line-args*)]
+                            (cond (empty? args) (println (pr-str (dissoc (partial-reclaim-supervise! {}) :candidates :protected)))
+                                  (and (= "--child" (first args)) (= 2 (count args))) (do (partial-reclaim-trial! (fs/path (second args))) nil)
+                                  :else (usage)))
   "criteria-trial-report" (do (when (seq (rest *command-line-args*)) (usage)) (print-criteria-trial-report!))
   "workspace-metrics" (let [args (vec (rest *command-line-args*))
                             hours (if (empty? args) 48
