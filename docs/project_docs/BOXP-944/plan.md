@@ -1,0 +1,25 @@
+# BOXP-944: Crystal701 のコハコ近況テロップ（便り）を実装する
+
+- 本人承認: BOXP-942 改訂 3 の完了通知への返信。設計: vault `Projects/kohako-home/crystal701-telop-design-942.md`
+- 現行仕様: vault `Projects/kohako-home/crystal701-clock-spec.md` §7（この PR と同時に追加）
+
+## 方針
+
+1. 便りの判断・検査・保存・描画はすべて `apps/kohako-studio/crystal701`（golyat-4）に置く。golyat-4 は既に投影 `:8090` と計測 `:9464` を読んでいるので、新しい口・資格情報は要らない。
+   - `crystal701.telop`（純粋関数）: 事実の紙、Hydrogen 出力の検査（字ぶん・分け方・文字・数字・語）、`plan`（書くか）、`mode`（交互するか）、返事待ちの決まった文、面の時刻表、便りの面の SVG。
+   - `crystal701.main`: `telop-plan` / `telop-accept` / `telop-fail`、`run` で `current.edn` を読んで交互を焼き込む。失敗時は現行と同じ動画に戻す。
+2. codex-workspace 側は中継だけ（`docker/codex-workspace/kohako-telop/relay.bb`）。毎時 50 分（JST 6〜22 時）の command job `kohako-telop` が ssh（既存の鍵）で `telop-plan` を呼び、`:write` の時だけ既存の cron 経路 `run-codex-cron.sh kohako-telop-write`（runner agy・gemini-4-hydrogen-medium・useG1Credits=false。schedule を持たない job）で Hydrogen に書かせ、出力を `telop-accept` に渡す。agent からは agy を呼ばない（BOXP-630 CD-03）。
+3. 書き出し: 窓の中身（帯を流す＋端の溶け）を 1 周ぶんの小さな透過動画（qtrle）にしてから本体に 1 回だけ重ねる。golyat-4 実測 29.5 秒（現行 17〜19 秒、設計見込み 25〜35 秒）。
+4. Lean・TLA+: 使わない（spec §7.6。表と時刻表で順序の入れ替わりが無い。受け渡しは rename の 1 ファイル、cron の lock で直列）。
+
+## 配備の順
+
+1. merge → Apply Ansible（nodes=golyat-4）で `app/src` を更新（`current.edn` が無い間は現行と同じ動画）。
+2. codex-workspace image の更新（`/opt/codex-workspace/kohako-telop/relay.bb`）を待つ。
+3. vault `Infrastructure/Codex Cron/jobs.edn` に `kohako-telop`（command・`50 6-22 * * *` Asia/Tokyo）と `kohako-telop-write`（agy・schedule なし・prompt `/home/boxp/.codex-cron/kohako-telop/prompt.md`・workdir `/home/boxp/.codex-cron/kohako-telop/work`）を足す。
+4. 観察: Hydrogen の実出力と検査結果（golyat-4 `~/crystal701/telop/log.edn`）、Gemini 窓の使用率の差、golyat-4 の書き出し時間（journal の `built in`）、701 実機の見え方。
+
+## 守ること
+
+- BOXP-888 の 12/9 判定・電池観察・待機予約は変えない（timer の時刻・701 に触れる回数・δ は不変）。配備時刻と影響は Notes に記録。
+- 別モデル・新課金・別端末への展開はしない。障害時は現行の枠表示のまま／へ戻す。
