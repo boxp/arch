@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 def check_cases(cases, definitions):
-    if len(cases) != 185 or len(set(cases)) != len(cases):
+    if len(cases) != 206 or len(set(cases)) != len(cases):
         raise ValueError('missing or duplicate baseline case')
     if set(cases) != {name for name in definitions if name.startswith('test_')} | {'root_guard_test'}:
         raise ValueError('missing or unknown case')
@@ -40,7 +40,7 @@ class PartitionTest(unittest.TestCase):
         script = (ROOT / 'tests/codex-workspace/localllm-docs-test.sh').read_text()
         definitions = set(re.findall(r'^(test_\w+)\(\) \{', script, re.M))
         def validate(items):
-            if len(items) != 85 or len(set(items)) != len(items) or set(items) != definitions:
+            if len(items) != 86 or len(set(items)) != len(items) or set(items) != definitions:
                 raise ValueError('missing, duplicate or unknown localllm case')
             if collections.Counter(items[::2] + items[1::2]) != collections.Counter(items):
                 raise ValueError('partition coverage error')

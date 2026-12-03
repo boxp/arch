@@ -41,6 +41,29 @@
     (println message))
   (System/exit 1))
 
+(defn own-run? [id]
+  (boolean (and (seq (System/getenv "CODEX_TASK_BOARD_RUN_ID"))
+                (= id (System/getenv "CODEX_TASK_BOARD_TICKET")))))
+
+(defn refuse-own-handoff!
+  "BOXP-826 / BOXP-918: inside a Task Board run (CODEX_TASK_BOARD_RUN_ID and
+  CODEX_TASK_BOARD_TICKET are set by the runner) the helper never writes a new
+  revision of the run's own ticket. A new revision is how the runner tells the
+  Owner's assignment, so any operation that would write one (an assignee
+  change, a lane or status change, request-codex) is refused, whatever the
+  ticket or card says: a hand edit of the ticket's assignee followed by a lane
+  update can no longer be copied onto the card as the Owner's (fail-closed;
+  codex review of arch#16000). The handoff goes through TASK_BOARD_HANDOFF and
+  its reason, which the runner checks; the runner moves the card itself."
+  [id requested new-rev?]
+  (when (and new-rev? (own-run? id))
+    (binding [*out* *err*]
+      (println (str "refused: " id " is the ticket of this Task Board run; the run does not change its assignee or lane. "
+                    "To hand the remaining work to another worker, end with TASK_BOARD_HANDOFF: " (or requested "<name>")
+                    ", TASK_BOARD_HANDOFF_REASON: <reason> and TASK_BOARD_RESULT: continue; the runner checks it "
+                    "(gates, the ticket's Conditions, the handoff chain limit) and moves the card itself.")))
+    (System/exit 4)))
+
 (defn new-rev []
   (str (Long/toString (System/currentTimeMillis) 36) "-" (format "%04x" (rand-int 65536))))
 
@@ -741,8 +764,14 @@
                   reassigned? (or (not= lane (:lane old-card))
                                   (not= status (:status ticket))
                                   (and (:assignee opts) (not= (:assignee opts) (:assignee ticket))))
+                  _ (refuse-own-handoff! id (:assignee opts) reassigned?)
                   rev (if reassigned? (new-rev) (or (:rev ticket) (:rev old-card)))
-                  updates {:rev rev :append-note (:note opts) :note-source (or (:source opts) "hermes-agent")
+                  ;; BOXP-918: in the run's own ticket an update without a new
+                  ;; revision never copies the assignee or a revision between the
+                  ;; ticket and the card (a hand-edited assignee would look like
+                  ;; the Owner's; codex review of arch#16000).
+                  own? (own-run? id)
+                  updates {:rev (when-not own? rev) :append-note (:note opts) :note-source (or (:source opts) "hermes-agent")
                            :title (:title opts)
                            :summary (:summary opts)
                            :acceptance (:acceptance opts)
@@ -759,9 +788,9 @@
                         :title title
                         :lane lane
                         :priority (or (:priority opts) (:priority ticket) (:priority old-card))
-                        :assignee (or (:assignee opts) (:assignee ticket) (:assignee old-card))
+                        :assignee (if own? (:assignee old-card) (or (:assignee opts) (:assignee ticket) (:assignee old-card)))
                         :repo (or (:repo opts) (:repo old-card) (:repo ticket))
-                        :done-date done-date :rev rev
+                        :done-date done-date :rev (if own? (:rev old-card) rev)
                         :wait (:wait old-card)}
                   new-board (insert-card board id card)
                   result {:action "update" :rev rev :id id :lane lane :status status :dry-run (boolean (:dry-run opts))}]
@@ -802,6 +831,7 @@
             (let [ticket (ticket-data vault id)
                   board (read-text bpath)
                   old-card (card-for board id)
+                  _ (refuse-own-handoff! id "codex" true)
                   status (lanes lane)
                   rev (new-rev)
                   new-ticket (apply-ticket-update ticket {:rev rev :status status
