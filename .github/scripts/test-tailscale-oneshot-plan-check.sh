@@ -49,7 +49,7 @@ out_existing_noop='{"arch_ci_plan_wif_client_id":{"actions":["no-op"],"before":"
 
 # plan RESOURCE_CHANGES_JSON_ARRAY OUTPUT_CHANGES_JSON_OBJECT
 plan() {
-  jq -n --argjson rc "$1" --argjson oc "$2" '{format_version: "1.2", resource_changes: $rc, output_changes: $oc}'
+  jq -n --argjson rc "$1" --argjson oc "$2" '{resource_changes: $rc, output_changes: $oc}'
 }
 
 # expect NAME EXPECTED(apply|noop|reject) PLAN_JSON_TEXT
