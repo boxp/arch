@@ -5,6 +5,12 @@
 # path-filter decides `privileged` (a PR from this repository that does not change a CI
 # definition; .github/scripts/ci-trust-decision.sh). Fork PRs and CI definition changes
 # run only the checks without secrets. Spec: Obsidian Projects/arch-required-ci-migration/spec.md
+# Secrets boundary: a PR from this repository can only be opened by someone who can push a
+# branch here (boxp and Apps with contents:write), and pushing any branch with an `on: push`
+# workflow already reads the repository secrets (the rulesets only cover main). This
+# workflow therefore gives secrets to no new actor; fork PRs get none. Moving the secrets
+# behind a boundary that a PR cannot change (environment secrets with protection rules)
+# is an owner decision (D-5, spec section 6).
 # The file name test.yaml (tfaction-root.yaml plan_workflow_name) and the job name
 # status-check (ruleset status-check) must not change.
 name: test
@@ -21,7 +27,6 @@ jobs:
     uses: ./.github/workflows/wc-path-filter.yaml
     permissions:
       contents: read
-      pull-requests: read
 
   ci-definition-guard:
     # BOXP-937: a PR that needs a terraform plan but cannot run the privileged plan (a
