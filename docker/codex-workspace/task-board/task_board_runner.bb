@@ -3655,6 +3655,18 @@
                                :ai-ops-alerts (vec (distinct (map :alertname (:alerts ai-ops))))}
     :else {:ai-ops-alerts-status "unavailable"}))
 
+;; BOXP-987: Pod logs were sometimes read by reaching for a ServiceAccount
+;; directly. Every worker is told which existing, read-only observation route to
+;; use first and how to report a gap; observation stays optional and no new
+;; SA/RBAC is created for it. Static text: no secret value is ever embedded.
+(defn observation-routes-prompt []
+  (str "Observation routes (観測経路):\n"
+       "- Use these when the task needs logs, metrics or the history of earlier runs; observation is not required for every task.\n"
+       "- Pod logs and cluster or service metrics: read them first through Grafana with the existing read-only $GRAFANA_URL and $GRAFANA_SERVICE_ACCOUNT_TOKEN: Loki (labels namespace, pod, container, app) at $GRAFANA_URL/api/datasources/proxy/uid/<loki uid>/loki/api/v1/query_range, Prometheus metrics at .../proxy/uid/<prometheus uid>/api/v1/query; list the uids with $GRAFANA_URL/api/datasources. Send the token from a curl config file or header variable; never print it or write it into Notes, PRs or logs.\n"
+       "- Agent run history (what an earlier Task Board or agent run did, its tool calls, errors and timing): read Langfuse through the read-only langfuse MCP tools (listObservations, getObservation). A Task Board run's session id is the ticket ID, its trace has the tag ticket:<ID> and metadata run_id; a run is exported after it ends, so the current run is not there yet, and some bodies are masked or withheld.\n"
+       "- kubectl get, describe or logs within the permissions you already have is a fallback when Grafana lacks the data (for example a Pod that only just started). Do not create or bind ServiceAccounts, tokens, Roles or RoleBindings, or widen any permission, to read logs.\n"
+       "- When a route is unavailable or empty (environment variable or MCP tool missing, request refused, outside retention, not yet exported, withheld), record in Notes which route and window you tried, what was missing and what you used instead. Treat missing data as unknown, never as zero or success; if only a new permission would close the gap, return blocked for the Owner instead of adding it.\n\n"))
+
 (defn ai-ops-decision-prompt [ai-ops]
   (when ai-ops
     (str "AI Ops decision support (AI Ops 判断支援):\n"
@@ -3949,6 +3961,7 @@
                     (when (antigravity-assignee? agent) (antigravity-policy-prompt agent))
                     (when (contains? #{"codex-sol" "codex-full"} base-agent) (codex-sol-policy-prompt agent))
                     (when (= "codex-astra" base-agent) (codex-astra-policy-prompt agent))
+                    (observation-routes-prompt)
                     (ai-ops-decision-prompt ai-ops)
                     (provider-quota-prompt agent)
                     (when (and (#{:implement :review-fix :blocked-retry} action) (todo-contract-agent? agent))
