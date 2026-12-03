@@ -41,6 +41,20 @@ jobs:
       matrix:
         target: ${{fromJSON(inputs.targets)}}
     steps:
+      # BOXP-937 TD-04 / CD-10 (spec section 8, R11/R12): the plan artifacts
+      # (tfplan.json/binary) are public and carry the target's secrets from
+      # prior_state. Stop the plan of a paused target before any credential,
+      # checkout or tfaction step, so that no new artifact is created. A PR that
+      # touches the target fails status-check (fail-closed) until it is resumed.
+      - name: Stop the plan of a paused target
+        run: |
+          case "${TFACTION_TARGET}" in
+            terraform/tailscale/lolice)
+              echo "::error::PR plan of ${TFACTION_TARGET} is paused (BOXP-937 TD-04): its public plan artifacts exposed secrets. Resume only by the owner's decision."
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{inputs.ref}}
