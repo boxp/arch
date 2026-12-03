@@ -741,4 +741,12 @@
                       (when (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" id)))
                         (swap! accepted into (map #(subs % 1) (filter #(str/starts-with? % "+") (accepted-claims s id))))))))
         (is (not-any? #(str/starts-with? % "append-note") (calls s)) (str steps " 追記しない"))))))
+(deftest legacy-candidate-of-another-open-ticket-is-kept
+  (let [s (sandbox)]
+    (tick s)
+    (iac! s 2 ["arch:app:a"]) (tick s)
+    (iac! s 3 ["arch:app:a" "arch:app:b"]) (tick s)
+    (write-json (str (:root s) "/live-candidate.json") {:schema 1 :ticket "BOXP-2" :facts ["live:ns:x"]})
+    (is (zero? (:exit (run (:env s) "bb" refresh "accept" "--ticket" "BOXP-3"))))
+    (is (fs/exists? (str (:root s) "/live-candidate.json")) "開いている別の票の旧候補は消さない")))
 (let [{:keys [pass fail error]} (run-tests)] (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))

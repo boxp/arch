@@ -565,9 +565,12 @@
                   tmp (str (live-baseline-path) ".tmp")]
               (write-json! tmp {:schema 1 :ticket ticket :facts (apply-claims base live-claims (:facts cand))})
               (fs/move tmp (live-baseline-path) {:replace-existing true :atomic-move true})))
-          ;; 前の作業で残った旧形式の候補は、この票の監査を経ていないので消す
+          ;; 旧形式の候補は、この票のもの、または開いている票のものでなければ消す (他の開いている票の候補は残す)
           (fs/delete-if-exists (candidate-path ticket))
-          (fs/delete-if-exists (live-candidate-path)))
+          (when (fs/exists? (live-candidate-path))
+            (let [owner (:ticket (read-json (live-candidate-path)))]
+              (when (or (= owner ticket) (not (find-open owner)))
+                (fs/delete-if-exists (live-candidate-path))))))
         (drop-open! ticket)
         ;; 結果を捨てるだけで、差分が解消したとは決めない。次の比較で担当が残れば residual に出る。
         (write-state! (-> s
