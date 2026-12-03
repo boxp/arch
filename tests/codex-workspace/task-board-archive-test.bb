@@ -1,0 +1,211 @@
+#!/usr/bin/env bb
+;; BOXP-976: old done cards move out of the board into `Boards/Task Board Archive/`.
+;; Expected values come from the spec Projects/task-board-archive/spec.md
+;; (Obsidian vault): the example table of section 3, the order and invariants
+;; I1-I3 of section 4 and the dependency rule of section 5. All data is synthetic.
+(require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str] '[babashka.fs :as fs]
+         '[babashka.process :as p])
+(System/setProperty "babashka.file" "/tmp/load-runner.bb")
+(load-file "docker/codex-workspace/task-board/task_board_runner.bb")
+(load-file "docker/codex-workspace/task-board/board_archive.bb")
+
+(def R1 "mwaaaaaa-0001")
+(def R2 "mwbbbbbb-0002")
+
+(defn card [id status done & {:keys [rev checked]}]
+  (str "- [" (if (if (some? checked) checked (= "done" status)) "x" " ") "] [[Tickets/" id "|" id ": t]] #ticket status::" status
+       " priority::medium assignee::boxp" (when rev (str " rev::" rev)) (when done (str " done::" done))))
+
+(defn board [& {:keys [ready done archive]}]
+  (vec (concat ["---" "" "kanban-plugin: board" "" "---" "" "## Task Board" "" "- [ ] ルール" "" ""
+                "## Ready" ""] ready ["" "" "## Done" ""] done ["" "" "***" "" "## Archive" ""] archive
+               ["%% kanban:settings" "```" "{\"kanban-plugin\":\"board\"}" "```" "%%"])))
+
+(defn fms [m] (fn [id] (get m id)))
+
+(defn moved-ids [p] (set (map :id (:move p))))
+(defn reasons [p] (into {} (map (juxt #(or (:id %) (:line %)) :reason) (:skipped p))))
+
+;; ---------------------------------------------------------------------------
+;; Section 3 example table (today 2026-12-03, retain 14 -> cutoff 2026-11-19)
+
+(deftest example-table
+  (let [lines (board :done [(card "BOXP-4" "done" "2026-10-01" :rev R1)]
+                     :ready [(card "BOXP-7" "ready" nil)]
+                     :archive [(card "BOXP-1" "done" "2026-11-03")
+                               (card "BOXP-2" "done" "2026-11-19")
+                               (card "BOXP-3" "done" "2026-11-20")
+                               (card "BOXP-5" "blocked" nil)
+                               "- [ ] [BOXP-58: old](Tickets/BOXP-58) #ticket status::backlog"
+                               (card "BOXP-7" "done" "2026-11-01")
+                               (card "BOXP-8" "done" nil)])
+        fm {"BOXP-1" {:status "done"} "BOXP-2" {:status "done"} "BOXP-3" {:status "done"}
+            "BOXP-4" {:status "done" :board_rev R1} "BOXP-5" {:status "blocked"} "BOXP-7" {:status "ready"}
+            "BOXP-8" {:status "done"}}
+        p (board-archive/plan lines {:today "2026-12-03" :retain 14} (fms fm))]
+    (is (= "2026-11-19" (:cutoff p)))
+    (is (= #{"BOXP-1" "BOXP-2" "BOXP-4"} (moved-ids p)) "11-03 and the boundary day 11-19 move; Done 10-01 moves")
+    (is (= {"2026-11" 2 "2026-10" 1} (frequencies (map :month (:move p)))))
+    (let [r (reasons p)]
+      (is (= :retained (r "BOXP-3")))
+      (is (= :not-done (r "BOXP-5")) "a blocked card in Archive stays and is reported")
+      (is (= :not-done (r "- [ ] [BOXP-58: old](Tickets/BOXP-58) #ticket status::backlog")) "old link format stays")
+      (is (= :reopened (r "BOXP-7")) "a ticket also on Ready is held entirely")
+      (is (= :done-date-unknown (r "BOXP-8"))))
+    (testing "the Ready card is never looked at"
+      (is (not-any? #(= "Ready" (:section %)) (concat (:move p) (:skipped p)))))))
+
+(deftest ticket-and-revision-guards
+  (let [lines (board :archive [(card "BOXP-1" "done" "2026-11-01" :rev R1)
+                               (card "BOXP-2" "done" "2026-11-01")
+                               (card "BOXP-3" "done" "2026-11-01" :rev R1)
+                               (card "BOXP-4" "done" "2026-11-01" :rev R1)])
+        p (board-archive/plan lines {:today "2026-12-03"}
+                              (fms {"BOXP-1" {:status "done" :board_rev R2} ;; A6 every card has rev, none matches
+                                    "BOXP-3" {:status "in-progress"}       ;; A4 ticket not done
+                                    "BOXP-4" {:status "done" :board_rev R1}}))]
+    (is (= #{"BOXP-4"} (moved-ids p)))
+    (is (= {"BOXP-1" :rev-mismatch "BOXP-2" :ticket-missing "BOXP-3" :ticket-not-done} (reasons p)))))
+
+(deftest done-and-archive-copies-of-one-ticket-move-together
+  (let [lines (board :done [(card "BOXP-1" "done" "2026-11-02" :rev R2)]
+                     :archive [(card "BOXP-1" "done" "2026-10-02" :rev R1)])
+        p (board-archive/plan lines {:today "2026-12-03"} (fms {"BOXP-1" {:status "done" :board_rev R2}}))]
+    (is (= 2 (count (:move p))) "A5 holds (no other lane) and one card carries the ticket's rev")))
+
+(deftest retain-days-setting
+  (is (= 14 (board-archive/retain-days nil)))
+  (is (= 14 (board-archive/retain-days "x")))
+  (is (= 14 (board-archive/retain-days "0")))
+  (is (= 7 (board-archive/retain-days " 7 "))))
+
+(deftest archive-merge-never-duplicates
+  (let [{l1 :lines a1 :added} (board-archive/merge-archive nil "2026-11" ["a" "b"])
+        {l2 :lines a2 :added} (board-archive/merge-archive l1 "2026-11" ["b" "c"])]
+    (is (= ["a" "b"] a1))
+    (is (= ["c"] a2))
+    (is (= 1 (count (filter #{"b"} l2))) "I2")
+    (is (= l2 (:lines (board-archive/merge-archive l2 "2026-11" ["a" "b" "c"]))) "re-run adds nothing")))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: the runner pass on a temp vault
+
+(defn temp-vault [lines fm]
+  (let [v (fs/create-temp-dir {:prefix "board-archive-vault"})
+        r (fs/create-temp-dir {:prefix "board-archive-root"})]
+    (fs/create-dirs (fs/path v "Boards"))
+    (fs/create-dirs (fs/path v "Tickets"))
+    (spit (str (fs/path v "Boards" "Task Board.md")) (str (str/join "\n" lines) "\n"))
+    (doseq [[id m] fm]
+      (spit (str (fs/path v "Tickets" (str id ".md")))
+            (str "---\nid: " id "\nstatus: " (:status m) "\nboard_rev: " (or (:board_rev m) "") "\nassignee: boxp\n---\n\n# " id ": t\n\n## Notes\n\nbody\n")))
+    {:vault (str v) :root (str r)}))
+
+(defmacro in-vault [tv & body]
+  `(with-redefs [~'vault (constantly (:vault ~tv)) ~'root (constantly (:root ~tv))] ~@body))
+
+(defn board-text [v] (slurp (str (fs/path v "Boards" "Task Board.md"))))
+(defn month-text [v m] (let [f (fs/path v "Boards" "Task Board Archive" (str m ".md"))] (when (fs/exists? f) (slurp (str f)))))
+
+(def sample-lines
+  (board :ready [(card "BOXP-9" "ready" nil)]
+         :archive [(card "BOXP-1" "done" "2026-11-03" :rev R1) (card "BOXP-3" "done" "2026-11-30")
+                   (card "BOXP-5" "blocked" nil)]))
+(def sample-fm {"BOXP-1" {:status "done" :board_rev R1} "BOXP-3" {:status "done"} "BOXP-5" {:status "blocked"}
+                "BOXP-9" {:status "ready"}})
+
+(deftest runner-pass-moves-and-keeps-tickets
+  (let [tv (temp-vault sample-lines sample-fm)
+        ticket-before (slurp (str (fs/path (:vault tv) "Tickets" "BOXP-1.md")))
+        r (in-vault tv (archive-board! "2026-12-03"))
+        b (board-text (:vault tv))]
+    (is (= 1 (:moved r)))
+    (is (:written r))
+    (is (not (str/includes? b "BOXP-1|")) "moved off the board")
+    (is (str/includes? b "BOXP-3|") "retained")
+    (is (str/includes? b "BOXP-5|") "non-done stays")
+    (is (str/includes? b "BOXP-9|"))
+    (is (str/includes? b "[[Boards/Task Board Archive/README|") "pointer added")
+    (is (str/includes? (month-text (:vault tv) "2026-11") (card "BOXP-1" "done" "2026-11-03" :rev R1)) "the line is copied verbatim")
+    (is (fs/exists? (fs/path (:vault tv) "Boards" "Task Board Archive" "README.md")))
+    (is (= ticket-before (slurp (str (fs/path (:vault tv) "Tickets" "BOXP-1.md")))) "I3: ticket untouched")
+    (testing "a second pass changes nothing"
+      (let [b1 (board-text (:vault tv)) m1 (month-text (:vault tv) "2026-11")
+            r2 (in-vault tv (archive-board! "2026-12-03"))]
+        (is (= 0 (:moved r2)))
+        (is (= b1 (board-text (:vault tv))))
+        (is (= m1 (month-text (:vault tv) "2026-11")))
+        (is (= 1 (count (re-seq #"Task Board Archive/README\|" (board-text (:vault tv))))) "pointer is not added twice")))))
+
+(deftest crash-after-archive-write-is-safe-to-rerun
+  (let [tv (temp-vault sample-lines sample-fm)
+        real write-lines!]
+    (testing "the board write fails after the archive write"
+      (is (thrown? Exception
+                   (in-vault tv (with-redefs [write-lines! (fn [path lines]
+                                                             (if (str/ends-with? (str path) "Task Board.md")
+                                                               (throw (ex-info "halt" {}))
+                                                               (real path lines)))]
+                                  (archive-board! "2026-12-03")))))
+      (is (str/includes? (board-text (:vault tv)) "BOXP-1|") "I1: still on the board")
+      (is (str/includes? (month-text (:vault tv) "2026-11") "BOXP-1|") "and in the archive"))
+    (testing "re-run finishes without duplicating"
+      (in-vault tv (archive-board! "2026-12-03"))
+      (is (not (str/includes? (board-text (:vault tv)) "BOXP-1|")))
+      (is (= 1 (count (re-seq #"BOXP-1\|" (month-text (:vault tv) "2026-11"))))))))
+
+(deftest board-changed-during-pass-aborts-without-board-write
+  (let [tv (temp-vault sample-lines sample-fm)
+        real write-lines!
+        other (str (board-text (:vault tv)) "- [ ] [[Tickets/BOXP-10|BOXP-10: x]] #ticket status::backlog\n")
+        r (in-vault tv (with-redefs [write-lines! (fn [path lines]
+                                                    (real path lines)
+                                                    (when (str/includes? (str path) "Task Board Archive")
+                                                      (spit (str (fs/path (:vault tv) "Boards" "Task Board.md")) other)))]
+                         (archive-board! "2026-12-03")))]
+    (is (= "board-changed" (:aborted r)))
+    (is (= other (board-text (:vault tv))) "the other writer's board is kept as is")
+    (let [r2 (in-vault tv (archive-board! "2026-12-03"))]
+      (is (= 1 (:moved r2)) "next loop completes")
+      (is (str/includes? (board-text (:vault tv)) "BOXP-10|")))))
+
+(deftest switch-off
+  (let [tv (temp-vault sample-lines sample-fm) before (board-text (:vault tv))]
+    (with-redefs [env (fn [k d] (if (= k "CODEX_TASK_BOARD_ARCHIVE") "off" d))]
+      (in-vault tv (reset! board-archive-last-day nil) (maybe-archive-board!)))
+    (is (= before (board-text (:vault tv))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: dependency wait sees an archived done ticket as Done
+
+(deftest archived-dependency-counts-as-done
+  (let [tv (temp-vault sample-lines (assoc sample-fm "BOXP-6" {:status "done" :board_rev R2}))]
+    (in-vault tv
+      (is (= :waiting (wait-dependency-state "BOXP-1")) "before: still on Archive (not a runner lane)")
+      (archive-board! "2026-12-03")
+      (is (= :done (wait-dependency-state "BOXP-1")) "after: no card, ticket done, archived with the same rev")
+      (is (= :waiting (wait-dependency-state "BOXP-3")) "a card still on the board is judged as before")
+      (testing "no card and no archived line (sync in flight) still waits"
+        (is (= :waiting (wait-dependency-state "BOXP-6"))))
+      (testing "an archived line with another revision does not count"
+        (spit (str (fs/path (:vault tv) "Boards" "Task Board Archive" "2026-11.md"))
+              (str (card "BOXP-6" "done" "2026-11-01" :rev R1) "\n") :append true)
+        (is (= :waiting (wait-dependency-state "BOXP-6")))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: reopening an archived ticket with the helper recreates its card
+
+(deftest helper-reopens-an-archived-ticket
+  (let [tv (temp-vault sample-lines sample-fm)]
+    (in-vault tv (archive-board! "2026-12-03"))
+    (let [res (p/sh {:extra-env {"TASK_BOARD_VAULT_WRITER_LOCK_DIR" ""}}
+                    "bb" "docker/hermes-agent/skills/obsidian-task-board/bin/task-board.bb" "update" "BOXP-1"
+                    "--vault" (:vault tv) "--lane" "Ready" "--assignee" "codex")]
+      (is (zero? (:exit res)) (:err res))
+      (let [b (board-text (:vault tv))
+            ready (second (re-find #"(?s)## Ready\n(.*?)## Done" b))]
+        (is (str/includes? ready "[[Tickets/BOXP-1|") "card recreated in Ready")
+        (is (str/includes? (month-text (:vault tv) "2026-11") "BOXP-1|") "the archive keeps its history")))))
+
+(let [{:keys [fail error]} (run-tests)]
+  (System/exit (if (zero? (+ fail error)) 0 1)))
