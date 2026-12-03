@@ -13,7 +13,7 @@
         checksum_algorithm: sha256
       loop:
         - { path: "{{ home }}/bin/bb", sha: 248c8c4d250a3789cd92434c357d14a7f5f6658e19d769d545ce663108d80915 }
-        - { path: "{{ home }}/bin/resvg", sha: a53a45eafcaf3c04ceefc0c150c3d10fdf582d143d1ca5e4a7a64e661c55f02e }
+        - { path: "{{ home }}/bin/resvg", sha: f267785c8950e8e5d37537672227973c92a0e3c0391416b8311e9d970873fb23 }
         - { path: "{{ home }}/bin/ffmpeg", sha: e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99 }
         - { path: "{{ home }}/fonts/BIZUDPGothic-Bold.ttf", sha: 30eba52fc837e8b62c97d4b82e6706583149fb7294e3712dd71a655eaea80a90 }
         - { path: "{{ home }}/fonts/Rajdhani-SemiBold.ttf", sha: 94bbd25a18ca665999feb05a537de9fd2b860dcfb78bbe9ca00270825bf235da }

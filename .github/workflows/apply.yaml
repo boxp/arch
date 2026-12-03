@@ -140,7 +140,9 @@ jobs:
           secrets: '{}'
 
       - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
-        if: steps.setup.outputs.aws_assume_role_arn != ''
+        # R9 (spec section 7): tfaction v2.3.5 terraform-init does not read skip_terraform,
+        # so no credential or Terraform step runs for a skip-labeled target.
+        if: matrix.target.skip_terraform != true && steps.setup.outputs.aws_assume_role_arn != ''
         with:
           role-to-assume: ${{ steps.setup.outputs.aws_assume_role_arn }}
           role-session-name: ${{ steps.setup.outputs.aws_role_session_name }}
@@ -149,7 +151,7 @@ jobs:
       # Google Cloud targets (terraform/google/**, BOXP-892) authenticate with
       # Workload Identity Federation only; no service account key is stored.
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        if: steps.setup.outputs.gcp_service_account != ''
+        if: matrix.target.skip_terraform != true && steps.setup.outputs.gcp_service_account != ''
         with:
           workload_identity_provider: ${{ steps.setup.outputs.gcp_workload_identity_provider }}
           service_account: ${{ steps.setup.outputs.gcp_service_account }}
@@ -175,6 +177,7 @@ jobs:
             ["${{github.event.repository.name}}"]
 
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
+        if: matrix.target.skip_terraform != true
         with:
           action: terraform-init
           github_token: ${{ steps.apply_token.outputs.token }}
@@ -183,6 +186,7 @@ jobs:
           secrets: '{}'
 
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
+        if: matrix.target.skip_terraform != true
         with:
           action: apply
           github_token: ${{ steps.apply_token.outputs.token }}
@@ -228,3 +232,121 @@ jobs:
           action: update-drift-issue
           status: ${{job.status}}
           github_token: ${{steps.drift_issue_token.outputs.token}}
+
+  # BOXP-937 stage 3 PR-A (design BOXP-934 5.3.2). TEMPORARY: remove this job in PR-E.
+  # Creates the read only Tailscale identity for pull_request plans once, after PR-B is
+  # merged with the skip:terraform/tailscale/lolice label (so the normal apply job does
+  # not run terraform for this target: its credential, init and apply steps are gated by
+  # R9). Before any privileged step it requires the pushed change to be only the append
+  # of that identity and its .id output (R0, .github/scripts/tailscale-oneshot-source-check.sh).
+  # It then plans with main's code, applies the saved plan
+  # only when the plan creates exactly that identity and its output and nothing else
+  # (.github/scripts/tailscale-oneshot-plan-check.sh, spec section 7), and prints the
+  # non-secret client ID from the state to the job summary (also on a noop rerun, R8).
+  tailscale-oneshot-add:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: setup
+    # Cheap prefilter; the first step checks skip_terraform exactly.
+    if: contains(needs.setup.outputs.targets, 'terraform/tailscale/lolice')
+    env:
+      WORKING_DIR: terraform/tailscale/lolice
+      EXPECTED_ADDRESS: tailscale_federated_identity.github_actions_arch_ci_plan_pr
+      EXPECTED_OUTPUT: arch_ci_plan_pr_wif_client_id
+      # The existing apply trust credential (push to main, apply.yaml only).
+      TAILSCALE_OAUTH_CLIENT_ID: ${{ vars.TAILSCALE_WIF_APPLY_CLIENT_ID }}
+      TAILSCALE_AUDIENCE: ${{ vars.TAILSCALE_WIF_APPLY_CLIENT_ID != '' && format('api.tailscale.com/{0}', vars.TAILSCALE_WIF_APPLY_CLIENT_ID) || '' }}
+    permissions:
+      id-token: write # For OIDC (AWS state backend and Tailscale WIF)
+      contents: read # To checkout this repository
+    steps:
+      - name: Run only for a skip-labeled Tailscale lolice target
+        id: gate
+        run: |
+          set -euo pipefail
+          run="$(jq -r '[.[] | select(.target == "terraform/tailscale/lolice" and .skip_terraform == true)] | if length > 0 then "true" else "false" end' <<<"$TARGETS")"
+          echo "run=${run}" >>"$GITHUB_OUTPUT"
+          echo "run=${run}"
+        env:
+          TARGETS: ${{ needs.setup.outputs.targets }}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.run == 'true'
+        with:
+          persist-credentials: false
+          # R0 compares github.event.before with github.sha.
+          fetch-depth: 0
+
+      - name: Test the source and plan checks
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          .github/scripts/test-tailscale-oneshot-source-check.sh
+          .github/scripts/test-tailscale-oneshot-plan-check.sh
+
+      # R0: before any privileged step, the pushed change must be only the append of the
+      # expected identity and its .id output (the plan JSON cannot show everything apply runs).
+      - name: Check the HCL change
+        if: steps.gate.outputs.run == 'true'
+        run: .github/scripts/tailscale-oneshot-source-check.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+
+      - uses: aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047 # v4.1.2
+        if: steps.gate.outputs.run == 'true'
+        with:
+          aqua_version: v2.66.1
+          working_directory: ${{ env.WORKING_DIR }}
+        env:
+          AQUA_GITHUB_TOKEN: ${{ github.token }}
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        if: steps.gate.outputs.run == 'true'
+        with:
+          # Same role as terraform_apply_config of terraform/tailscale/** in tfaction-root.yaml.
+          role-to-assume: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_apply
+          role-session-name: tailscale-oneshot-add-${{ github.run_id }}
+          aws-region: ap-northeast-1
+
+      - name: Plan with main's code
+        if: steps.gate.outputs.run == 'true'
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          test -n "$TAILSCALE_OAUTH_CLIENT_ID"
+          terraform init -input=false
+          # The plan text is not printed; only the JSON check below decides.
+          terraform plan -input=false -lock-timeout=5m -out="${RUNNER_TEMP}/oneshot.tfplan" >/dev/null
+          terraform show -json "${RUNNER_TEMP}/oneshot.tfplan" >"${RUNNER_TEMP}/oneshot.json"
+
+      - name: Check the plan
+        id: check
+        if: steps.gate.outputs.run == 'true'
+        # bash -eo pipefail: a reject (exit 1) must fail this step through tee.
+        shell: bash
+        run: .github/scripts/tailscale-oneshot-plan-check.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          PLAN_JSON: ${{ runner.temp }}/oneshot.json
+
+      - name: Apply the checked plan
+        if: steps.gate.outputs.run == 'true' && steps.check.outputs.decision == 'apply'
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform apply -input=false -lock-timeout=5m "${RUNNER_TEMP}/oneshot.tfplan" >/dev/null
+
+      # R7/R8: runs after an apply and also on a noop, so a rerun after an apply that was
+      # interrupted before printing still checks the saved state and prints the ID.
+      # The id comes from the resource in the state, not from the output expression (the
+      # plan cannot tell .id from a truncated value); a mismatch fails the job.
+      - name: Print the client ID from the state
+        if: steps.gate.outputs.run == 'true' && (steps.check.outputs.decision == 'apply' || steps.check.outputs.decision == 'noop')
+        working-directory: ${{ env.WORKING_DIR }}
+        run: |
+          set -euo pipefail
+          terraform show -json >"${RUNNER_TEMP}/oneshot-state.json"
+          client_id="$(STATE_JSON="${RUNNER_TEMP}/oneshot-state.json" "${GITHUB_WORKSPACE}/.github/scripts/tailscale-oneshot-client-id.sh")"
+          echo "TAILSCALE_WIF_CI_PLAN_CLIENT_ID (not secret, decision=${DECISION}): \`${client_id}\`" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          DECISION: ${{ steps.check.outputs.decision }}

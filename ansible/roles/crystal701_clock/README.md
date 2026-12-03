@@ -14,7 +14,7 @@ BOXP-906: golyat-4 の Crystal701 時計・状態の更新（BOXP-888, `apps/koh
   `enabled` の時だけ有効にする（渡されなければ停止・`pending`、`stopped` なら停止印を戻す）。role は `crystal701-clock.service` を起動も停止もしない（701 に触れない）。
 - 更新の回が `sudo -n` で使う `eject`・`mount`/`umount`/`blkid`（util-linux）・`sudo` を apt で入れ、コマンドの有無を確かめる。
   NOPASSWD の sudoers は先に流れる `worker-image.yml`（`user_management`）が置く。
-- 触らないもの: `~/crystal701-backup/`（退避原本）、`state/` の履歴、`work/`・`mnt/`。
+- 触らないもの: `~/crystal701-backup/`（退避原本）、`state/` の履歴、`work/`・`mnt/`・`telop/`（コハコの便り、BOXP-944。codex-workspace の中継から呼ばれた crystal701 が書く）。
 
 テスト: `cd ansible && uv run python -m unittest tests/test_crystal701_clock_decide.py`（判定の表）、
 `cd ansible/roles/crystal701_clock && uv run molecule test`（クリーン Ubuntu 24.04 → 2 回目 changed=0、外での停止の保持、再イメージ模擬で退避状態なし→停止・`pending`／`stopped`→停止印の復元）。
