@@ -121,7 +121,6 @@ client_id_script="${script_dir}/tailscale-oneshot-client-id.sh"
 # state RESOURCE_ID OUTPUT_VALUE_JSON OUTPUT_SENSITIVE: a `terraform show -json` state after apply
 state() {
   jq -n --arg addr "$addr" --arg id "$1" --argjson ov "$2" --argjson os "$3" --arg out "$out_name" '{
-    format_version: "1.0",
     values: {
       outputs: {($out): {value: $ov, sensitive: $os, type: "string"}},
       root_module: {resources: [
