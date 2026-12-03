@@ -80,10 +80,14 @@ export function createTelop(opts: {
 }) {
   const done = new Map<number, Promise<TelopReply>>()
   const run = async (p: Paper, hold: NonNullable<ReturnType<typeof opts.conversation.hold>>): Promise<TelopReply> => {
+    const limit = opts.runLimitMs ?? RUN_LIMIT_MS
     let runId: string | undefined
+    let timedOut = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      const result = await Promise.race([
+    const stop = (id: string) => void opts.hermes.stop(id).catch(() => undefined)
+    // 進行中は Hermes の run が本当に終わるまで外さない（時間切れで返事をした後に作成が戻っても、本人の発言と並べない）。
+    const upstream = Promise.resolve()
+      .then(() =>
         opts.hermes.run(
           `telop-${p.slot}`,
           telopText(p),
@@ -96,16 +100,29 @@ export function createTelop(opts: {
           undefined,
           (id) => {
             runId = id
+            // 時間切れの後に作成が戻った run はすぐ止める。
+            if (timedOut) stop(id)
           },
           `kohako-telop-${p.slot}`,
           { ...TELOP_ROUTE },
+          // 作成の待ち・照会の不通の待ちも同じ期限で打ち切る。
+          opts.now() + limit,
         ),
+      )
+      .catch(() => ({ status: 'unknown' as const, error: 'hermes_unreachable' }))
+    void upstream.finally(() => hold.release())
+    try {
+      const result = await Promise.race([
+        upstream,
         new Promise<'timeout'>((resolve) => {
-          timer = setTimeout(() => resolve('timeout'), opts.runLimitMs ?? RUN_LIMIT_MS)
+          timer = setTimeout(() => resolve('timeout'), limit)
         }),
       ])
       if (result === 'timeout' || result.status !== 'done') {
-        if (result === 'timeout' && runId) await opts.hermes.stop(runId).catch(() => undefined)
+        if (result === 'timeout') {
+          timedOut = true
+          if (runId) stop(runId)
+        }
         console.log(`kohako_telop ${new Date(p.slot * 1000).toISOString()} failed session=${hold.sessionId}`)
         return { status: 502, body: { error: 'failed' } }
       }
@@ -114,11 +131,8 @@ export function createTelop(opts: {
         `kohako_telop ${new Date(p.slot * 1000).toISOString()} ok model=${result.model ?? 'unknown'} session=${hold.sessionId}`,
       )
       return { status: 200, body: { status: 'ok', text, ...(result.model ? { model: result.model } : {}) } }
-    } catch {
-      return { status: 502, body: { error: 'failed' } }
     } finally {
       clearTimeout(timer)
-      hold.release()
     }
   }
   return {
