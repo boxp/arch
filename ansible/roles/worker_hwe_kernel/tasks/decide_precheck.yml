@@ -1,0 +1,52 @@
+---
+# Pure decision (spec §2). Inputs:
+#   worker_hwe_kernel_in_host, worker_hwe_kernel_mode, worker_hwe_kernel_in_distro_version,
+#   worker_hwe_kernel_in_running_kernel, worker_hwe_kernel_in_boot_free_mib, worker_hwe_kernel_in_grub_cfg,
+#   worker_hwe_kernel_in_node_ready,
+#   worker_hwe_kernel_in_volumes: [{name, robustness, running_nodes: [..]}] (volumes with a running replica on the host),
+#   worker_hwe_kernel_in_pdb_blocked_pods: ["ns/name", ...] (pods on the host whose PDB allows 0 disruptions,
+#     Longhorn instance-manager excluded).
+# Output worker_hwe_kernel_precheck: {verdict: proceed|already|check-ok|fail, reasons: [..], delete_pods: [..]}
+- name: Validate worker_hwe_kernel mode
+  ansible.builtin.assert:
+    that:
+      - worker_hwe_kernel_mode in ['check', 'apply', 'rollback']
+    fail_msg: "worker_hwe_kernel_mode must be check, apply or rollback (got {{ worker_hwe_kernel_mode }})"
+    quiet: true
+
+- name: Decide whether the kernel switch may proceed
+  vars:
+    _host: "{{ worker_hwe_kernel_in_host }}"
+    _running: "{{ worker_hwe_kernel_in_running_kernel | string }}"
+    _target_series: >-
+      {{ worker_hwe_kernel_ga_series if worker_hwe_kernel_mode == 'rollback' else worker_hwe_kernel_hwe_series }}
+    _already: "{{ worker_hwe_kernel_mode != 'check' and _running.startswith(_target_series | trim) }}"
+    _reasons: >-
+      {%- set r = [] -%}
+      {%- if _host not in worker_hwe_kernel_allowed_hosts -%}{%- set _ = r.append('host not allowed: ' ~ _host) -%}{%- endif -%}
+      {%- if (worker_hwe_kernel_in_distro_version | string) != '22.04' -%}
+        {%- set _ = r.append('not ubuntu 22.04: ' ~ worker_hwe_kernel_in_distro_version) -%}{%- endif -%}
+      {%- if (worker_hwe_kernel_in_boot_free_mib | int) < (worker_hwe_kernel_min_boot_free_mib | int) -%}
+        {%- set _ = r.append('/boot free ' ~ worker_hwe_kernel_in_boot_free_mib ~ 'MiB < '
+                              ~ worker_hwe_kernel_min_boot_free_mib ~ 'MiB') -%}{%- endif -%}
+      {%- if not (worker_hwe_kernel_in_grub_cfg | bool) -%}{%- set _ = r.append('/boot/grub/grub.cfg missing') -%}{%- endif -%}
+      {%- if not (worker_hwe_kernel_in_node_ready | bool) -%}{%- set _ = r.append('node not ready') -%}{%- endif -%}
+      {%- for v in worker_hwe_kernel_in_volumes -%}
+        {%- if v.robustness != 'healthy' -%}{%- set _ = r.append('volume not healthy: ' ~ v.name ~ ' (' ~ v.robustness ~ ')') -%}{%- endif -%}
+        {%- if (v.running_nodes | reject('equalto', _host) | list | length) == 0 -%}
+          {%- set _ = r.append('last replica: ' ~ v.name) -%}{%- endif -%}
+      {%- endfor -%}
+      {%- for p in worker_hwe_kernel_in_pdb_blocked_pods -%}
+        {%- if p not in worker_hwe_kernel_delete_allowlist -%}{%- set _ = r.append('pdb blocked: ' ~ p) -%}{%- endif -%}
+      {%- endfor -%}
+      {{ r }}
+  ansible.builtin.set_fact:
+    worker_hwe_kernel_precheck:
+      reasons: "{{ _reasons }}"
+      verdict: >-
+        {{ 'fail' if (_reasons | length) > 0
+           else ('check-ok' if worker_hwe_kernel_mode == 'check'
+           else ('already' if _already else 'proceed')) }}
+      delete_pods: >-
+        {{ worker_hwe_kernel_in_pdb_blocked_pods | select('in', worker_hwe_kernel_delete_allowlist) | list
+           if ((_reasons | length) == 0 and worker_hwe_kernel_mode != 'check' and not _already) else [] }}

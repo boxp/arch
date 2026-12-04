@@ -1,0 +1,88 @@
+---
+- name: Read /boot free space (MiB)
+  ansible.builtin.shell: set -o pipefail && df -Pm /boot | awk 'NR==2 {print $4}'
+  args:
+    executable: /bin/bash
+  register: _hwe_boot_free
+  changed_when: false
+
+- name: Check GRUB config
+  ansible.builtin.stat:
+    path: /boot/grub/grub.cfg
+  register: _hwe_grub_cfg
+
+# Spec §3 "ログに出してよいもの": the raw output of these reads holds whole cluster objects
+# (Node has machineID/systemUUID), so it is never logged; a failure reports rc only.
+- name: Read node Ready condition
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ worker_hwe_kernel_kubeconfig }}"
+      - get
+      - node
+      - "{{ inventory_hostname }}"
+      - -o
+      - 'jsonpath={.status.conditions[?(@.type=="Ready")].status}'
+  delegate_to: "{{ worker_hwe_kernel_delegate }}"
+  become: true
+  register: _hwe_ready
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Read Longhorn volumes and replicas
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ worker_hwe_kernel_kubeconfig }}"
+      - -n
+      - longhorn-system
+      - get
+      - volumes.longhorn.io,replicas.longhorn.io
+      - -o
+      - json
+  delegate_to: "{{ worker_hwe_kernel_delegate }}"
+  become: true
+  register: _hwe_longhorn
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Read pods on the node and PodDisruptionBudgets
+  ansible.builtin.command:
+    argv: "{{ ['kubectl', '--kubeconfig=' ~ worker_hwe_kernel_kubeconfig, 'get'] + item + ['-o', 'json'] }}"
+  loop:
+    - ["pods", "-A", "--field-selector", "spec.nodeName={{ inventory_hostname }}"]
+    - ["pdb", "-A"]
+  delegate_to: "{{ worker_hwe_kernel_delegate }}"
+  become: true
+  register: _hwe_k8s
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Fail on a cluster read error (rc only)
+  ansible.builtin.assert:
+    that:
+      - _hwe_ready.rc == 0
+      - _hwe_longhorn.rc == 0
+      - _hwe_k8s.results[0].rc == 0
+      - _hwe_k8s.results[1].rc == 0
+    fail_msg: >-
+      cluster read failed: Read node Ready condition failed rc={{ _hwe_ready.rc }},
+      longhorn rc={{ _hwe_longhorn.rc }}, pods rc={{ _hwe_k8s.results[0].rc }},
+      pdb rc={{ _hwe_k8s.results[1].rc }}
+    quiet: true
+
+- name: Derive pre-check inputs
+  ansible.builtin.include_tasks: derive.yml
+  vars:
+    worker_hwe_kernel_in_longhorn_json: "{{ _hwe_longhorn.stdout }}"
+    worker_hwe_kernel_in_pods_json: "{{ _hwe_k8s.results[0].stdout }}"
+    worker_hwe_kernel_in_pdbs_json: "{{ _hwe_k8s.results[1].stdout }}"
+
+- name: Record host facts for the pre-check
+  ansible.builtin.set_fact:
+    worker_hwe_kernel_in_boot_free_mib: "{{ _hwe_boot_free.stdout | int }}"
+    worker_hwe_kernel_in_grub_cfg: "{{ _hwe_grub_cfg.stat.exists }}"
+    worker_hwe_kernel_in_node_ready: "{{ _hwe_ready.stdout == 'True' }}"

@@ -1,0 +1,220 @@
+---
+# Spec §3. Runs only when the pre-check verdict is "proceed" (mode apply or rollback).
+- name: Install the HWE kernel meta package
+  ansible.builtin.apt:
+    name: "{{ worker_hwe_kernel_hwe_package }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 600
+  become: true
+  when: worker_hwe_kernel_mode == 'apply'
+
+- name: Pick the target kernel from /boot
+  ansible.builtin.shell: >-
+    set -o pipefail &&
+    ls /boot/vmlinuz-{{ (worker_hwe_kernel_ga_series if worker_hwe_kernel_mode == 'rollback'
+                         else worker_hwe_kernel_hwe_series) | trim }}*-generic
+    | sed 's|^/boot/vmlinuz-||' | sort -V | tail -n 1
+  args:
+    executable: /bin/bash
+  register: _hwe_target
+  changed_when: false
+
+- name: Record current and target kernels
+  ansible.builtin.set_fact:
+    worker_hwe_kernel_current: "{{ ansible_facts['kernel'] }}"
+    worker_hwe_kernel_target: "{{ _hwe_target.stdout | trim }}"
+
+- name: Refuse when no target kernel is installed
+  ansible.builtin.assert:
+    that:
+      - worker_hwe_kernel_target | length > 0
+      - worker_hwe_kernel_target != worker_hwe_kernel_current
+    fail_msg: "no usable target kernel in /boot (target='{{ worker_hwe_kernel_target }}')"
+    quiet: true
+
+- name: Let GRUB boot the saved entry
+  ansible.builtin.lineinfile:
+    path: /etc/default/grub
+    regexp: '^GRUB_DEFAULT='
+    line: GRUB_DEFAULT=saved
+    backup: true
+  become: true
+
+- name: Regenerate grub.cfg
+  ansible.builtin.command: update-grub
+  become: true
+  changed_when: true
+
+- name: Build GRUB entry for the current kernel
+  ansible.builtin.include_tasks: grub_entry.yml
+  vars:
+    worker_hwe_kernel_in_entry_kernel: "{{ worker_hwe_kernel_current }}"
+
+- name: Remember current entry
+  ansible.builtin.set_fact:
+    worker_hwe_kernel_current_entry: "{{ worker_hwe_kernel_grub_entry }}"
+
+- name: Build GRUB entry for the target kernel
+  ansible.builtin.include_tasks: grub_entry.yml
+  vars:
+    worker_hwe_kernel_in_entry_kernel: "{{ worker_hwe_kernel_target }}"
+
+- name: Remember target entry
+  ansible.builtin.set_fact:
+    worker_hwe_kernel_target_entry: "{{ worker_hwe_kernel_grub_entry }}"
+
+- name: Confirm both entries exist in grub.cfg
+  ansible.builtin.command: >-
+    grep -qF "menuentry 'Ubuntu, with Linux {{ item }}'" /boot/grub/grub.cfg
+  loop:
+    - "{{ worker_hwe_kernel_current }}"
+    - "{{ worker_hwe_kernel_target }}"
+  changed_when: false
+
+- name: Keep the current kernel as the default and boot the target once
+  ansible.builtin.command:
+    argv: "{{ item }}"
+  loop:
+    - ["grub-set-default", "{{ worker_hwe_kernel_current_entry }}"]
+    - ["grub-reboot", "{{ worker_hwe_kernel_target_entry }}"]
+  become: true
+  changed_when: true
+
+- name: Cordon, delete allowlisted pods and drain
+  block:
+    - name: Cordon node
+      ansible.builtin.command: "kubectl --kubeconfig={{ worker_hwe_kernel_kubeconfig }} cordon {{ inventory_hostname }}"
+      delegate_to: "{{ worker_hwe_kernel_delegate }}"
+      become: true
+      changed_when: true
+
+    - name: Delete allowlisted pods whose PDB allows no eviction
+      ansible.builtin.command: >-
+        kubectl --kubeconfig={{ worker_hwe_kernel_kubeconfig }} -n {{ item.split('/')[0] }}
+        delete pod {{ item.split('/')[1] }} --ignore-not-found --timeout=300s
+      loop: "{{ worker_hwe_kernel_precheck.delete_pods }}"
+      delegate_to: "{{ worker_hwe_kernel_delegate }}"
+      become: true
+      changed_when: true
+
+    - name: Drain node
+      ansible.builtin.command: >-
+        kubectl --kubeconfig={{ worker_hwe_kernel_kubeconfig }} drain {{ inventory_hostname }}
+        --ignore-daemonsets --delete-emptydir-data --timeout={{ worker_hwe_kernel_drain_timeout }}s
+      delegate_to: "{{ worker_hwe_kernel_delegate }}"
+      become: true
+      changed_when: true
+  rescue:
+    - name: Drop the one-time boot entry
+      ansible.builtin.command: grub-editenv - unset next_entry
+      become: true
+      changed_when: true
+
+    - name: Uncordon after a failed drain
+      ansible.builtin.command: "kubectl --kubeconfig={{ worker_hwe_kernel_kubeconfig }} uncordon {{ inventory_hostname }}"
+      delegate_to: "{{ worker_hwe_kernel_delegate }}"
+      become: true
+      changed_when: true
+
+    - name: Fail after a failed drain
+      ansible.builtin.fail:
+        msg: "drain failed; kernel unchanged and node uncordoned"
+
+- name: Reboot into the target kernel once
+  ansible.builtin.reboot:
+    reboot_timeout: "{{ worker_hwe_kernel_reboot_timeout }}"
+  become: true
+
+- name: Read running kernel after the reboot
+  ansible.builtin.command: uname -r
+  register: _hwe_post_kernel
+  changed_when: false
+
+- name: Wait for the node to be Ready
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ worker_hwe_kernel_kubeconfig }}"
+      - get
+      - node
+      - "{{ inventory_hostname }}"
+      - -o
+      - 'jsonpath={.status.conditions[?(@.type=="Ready")].status}'
+  delegate_to: "{{ worker_hwe_kernel_delegate }}"
+  become: true
+  register: _hwe_post_ready
+  until: _hwe_post_ready.stdout == 'True'
+  retries: "{{ (worker_hwe_kernel_ready_timeout | int) // 10 }}"
+  delay: 10
+  changed_when: false
+  failed_when: false
+  no_log: true  # spec §3: raw output may hold the whole Node object
+
+- name: Decide after the reboot
+  ansible.builtin.include_tasks: decide_post.yml
+  vars:
+    worker_hwe_kernel_in_post_running_kernel: "{{ _hwe_post_kernel.stdout | trim }}"
+    worker_hwe_kernel_in_post_node_ready: "{{ _hwe_post_ready.stdout | default('') == 'True' }}"
+
+- name: Report GPU visibility (informational, never fails)
+  ansible.builtin.shell: >-
+    set -o pipefail;
+    echo "i915_loaded=$(lsmod | awk '$1=="i915"{print "yes"}' | grep -c yes)";
+    echo "dri=$(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
+  args:
+    executable: /bin/bash
+  register: _hwe_gpu
+  changed_when: false
+  failed_when: false
+
+- name: Show post-boot result
+  ansible.builtin.debug:
+    msg:
+      target: "{{ worker_hwe_kernel_target }}"
+      running: "{{ _hwe_post_kernel.stdout | trim }}"
+      ready: "{{ _hwe_post_ready.stdout | default('') }}"
+      action: "{{ worker_hwe_kernel_post.action }}"
+      gpu: "{{ _hwe_gpu.stdout_lines | default([]) }}"
+
+- name: Make the target kernel the default
+  ansible.builtin.command:
+    argv: ["grub-set-default", "{{ worker_hwe_kernel_target_entry }}"]
+  become: true
+  changed_when: true
+  when: worker_hwe_kernel_post.action == 'commit'
+
+- name: Reboot back into the previous default kernel
+  ansible.builtin.reboot:
+    reboot_timeout: "{{ worker_hwe_kernel_reboot_timeout }}"
+  become: true
+  when: worker_hwe_kernel_post.action == 'revert'
+
+- name: Uncordon node
+  ansible.builtin.command: "kubectl --kubeconfig={{ worker_hwe_kernel_kubeconfig }} uncordon {{ inventory_hostname }}"
+  delegate_to: "{{ worker_hwe_kernel_delegate }}"
+  become: true
+  changed_when: true
+
+- name: Fail when the target kernel was not kept
+  ansible.builtin.fail:
+    msg: "kernel switch not kept ({{ worker_hwe_kernel_post.action }}); default stays {{ worker_hwe_kernel_current }}"
+  when: worker_hwe_kernel_post.action != 'commit'
+
+- name: Wait for pods on the node to settle (report only)
+  ansible.builtin.command: >-
+    kubectl --kubeconfig={{ worker_hwe_kernel_kubeconfig }} get pods -A
+    --field-selector spec.nodeName={{ inventory_hostname }},status.phase!=Running,status.phase!=Succeeded
+    -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase --no-headers
+  delegate_to: "{{ worker_hwe_kernel_delegate }}"
+  become: true
+  register: _hwe_unsettled
+  until: _hwe_unsettled.stdout | trim | length == 0
+  retries: 60
+  delay: 10
+  changed_when: false
+  failed_when: false
+
+- name: Show pods not yet Running on the node
+  ansible.builtin.debug:
+    msg: "{{ _hwe_unsettled.stdout_lines | default([]) }}"

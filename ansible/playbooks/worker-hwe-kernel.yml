@@ -1,0 +1,10 @@
+---
+# BOXP-920 / CD-09: switch golyat-3 between the Ubuntu 22.04 GA (5.15) and HWE (6.8) kernels.
+# Standalone playbook: apply-ansible never runs it; use .github/workflows/worker-hwe-kernel.yml.
+# Usage: ansible-playbook playbooks/worker-hwe-kernel.yml -l golyat-3 -e worker_hwe_kernel_mode=check|apply|rollback
+- name: Switch worker kernel series
+  hosts: golyat-3
+  serial: 1
+  gather_facts: true
+  roles:
+    - role: worker_hwe_kernel
