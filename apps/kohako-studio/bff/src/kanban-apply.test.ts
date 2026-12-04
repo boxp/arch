@@ -314,3 +314,75 @@ describe('createKanbanApply create の応答', () => {
     }
   })
 })
+
+// 段 2b-3a: move（担当が本人の票の列の移動）。期待値は vault の仕様ノート「段 2b-3a」の BFF の項から。
+describe('validateApply move', () => {
+  const base = { op: 'move', op_id: 'op-m000001', ticket: 'BOXP-7001', lane: 'Ready', line: '- [ ] A', to: 'Backlog' }
+  it('決まった項目だけを送る', () => {
+    expect(validateApply({ ...base, x: 1 })).toEqual({
+      ok: true,
+      body: { op: 'move', op_id: 'op-m000001', ticket: 'BOXP-7001', lane: 'Ready', line: '- [ ] A', to: 'Backlog' },
+    })
+    expect(validateApply({ ...base, to: 'Done', close: 'completed' })).toMatchObject({
+      ok: true,
+      body: { to: 'Done', close: 'completed' },
+    })
+    expect(validateApply({ ...base, to: 'Done', close: 'cancelled', reason: 'moved' })).toMatchObject({
+      ok: true,
+      body: { to: 'Done', close: 'cancelled', reason: 'moved' },
+    })
+    for (const [lane, to] of [
+      ['Backlog', 'Ready'],
+      ['Blocked', 'Backlog'],
+      ['Done', 'Ready'],
+    ])
+      expect(validateApply({ ...base, lane, to }).ok, `${lane}->${to}`).toBe(true)
+  })
+  it('作業中と Waiting は lane_locked', () => {
+    for (const [lane, to] of [
+      ['Ready', 'In Progress'],
+      ['Ready', 'Waiting'],
+      ['Waiting', 'Ready'],
+      ['In Progress', 'Done'],
+    ])
+      expect(validateApply({ ...base, lane, to, close: to === 'Done' ? 'completed' : undefined })).toEqual({
+        ok: false,
+        reason: 'lane_locked',
+      })
+  })
+  it('形の違いは送らない（bad_request）', () => {
+    const bad = { ok: false, reason: 'bad_request' }
+    for (const [lane, to] of [
+      ['Ready', 'Draft'],
+      ['Ready', 'Archive'],
+      ['Draft', 'Ready'],
+      ['Ready', 'Ready'],
+    ])
+      expect(validateApply({ ...base, lane, to }), `${lane}->${to}`).toEqual(bad)
+    for (const extra of [
+      { to: 'Done' },
+      { to: 'Backlog', close: 'completed' },
+      { to: 'Done', close: 'cancelled' },
+      { to: 'Done', close: 'completed', reason: 'moved' },
+      { to: 'Done', close: 'maybe' },
+      { to: 'Done', close: 'cancelled', reason: 'why' },
+      { to: 'Backlog', reason: 'moved' },
+    ])
+      expect(validateApply({ ...base, ...extra }), JSON.stringify(extra)).toEqual(bad)
+    expect(validateApply({ ...base, ticket: 'X-1' })).toEqual(bad)
+    expect(validateApply({ ...base, line: 'a\nb' })).toEqual(bad)
+  })
+})
+
+describe('createKanbanApply busy の応答', () => {
+  const TOKEN = 'synthetic-token-0123456789'
+  it('runner の busy（200）はそのまま家へ返す', async () => {
+    const busy = { op_id: 'op-m000001', result: 'busy', replayed: false, reason: 'running' }
+    const fetch = async () => new Response(JSON.stringify(busy), { status: 200 })
+    const req = { op: 'move', op_id: 'op-m000001', ticket: 'BOXP-7001', lane: 'Ready', line: '- [ ] A', to: 'Backlog' }
+    expect(await createKanbanApply({ url: 'u', token: TOKEN, fetch: fetch as never })?.apply(req)).toEqual({
+      status: 200,
+      body: busy,
+    })
+  })
+})
