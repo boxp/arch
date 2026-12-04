@@ -73,3 +73,22 @@ export function editMessage(
   if (r.status === 400) return fail(`${LABEL[field]}を変更できませんでした`)
   return fail('通信が切れているため、今は変更できません')
 }
+
+/** 題名の下書きを変える出来事。どれも 1 つの票についてのもの（開く・閉じる・送るは下書きを変えない）。 */
+export type TitleDraftEvent =
+  | { kind: 'input'; id: string; text: string }
+  | { kind: 'cancel'; id: string }
+  | { kind: 'same'; id: string }
+  | { kind: 'result'; id: string; to: string; applied: boolean }
+
+/**
+ * 題名の書きかけは票ごとに覚える（W-85）。その票の出来事のほかでは変えず、
+ * 消すのは「やめる」「今と同じ」「送った文のままでの applied」だけ。元の一覧は変えずに新しい一覧を返す。
+ */
+export function titleDraftStep(drafts: ReadonlyMap<string, string>, e: TitleDraftEvent): Map<string, string> {
+  const next = new Map(drafts)
+  if (e.kind === 'input') next.set(e.id, e.text)
+  else if (e.kind === 'cancel' || e.kind === 'same') next.delete(e.id)
+  else if (e.applied && drafts.get(e.id)?.trim() === e.to) next.delete(e.id)
+  return next
+}

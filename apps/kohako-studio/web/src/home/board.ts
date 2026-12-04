@@ -9,6 +9,7 @@ import {
   editTarget,
   PRIORITY_CHOICES,
   titleCheck,
+  titleDraftStep,
 } from './ticketEdit'
 
 /**
@@ -279,8 +280,9 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     noteSending = false,
     noteField: { ticket: string; area: HTMLTextAreaElement; send: HTMLButtonElement } | null = null,
     // 段 2b-1: 題名・優先度を送っている間か、題名の入力欄に残す文（conflict 等の後も開いたまま残す）。
-    editSaving = false,
-    titleDraft: { ticket: string; text: string } | null = null
+    editSaving: string | null = null,
+    // 題名の書きかけ（票ごと。ほかの票の操作・閉じるでは消さない。規則は titleDraftStep）。
+    titleDrafts = new Map<string, string>()
   const cardTags = new Map<string, { text: string; until: number }>()
   // 票ごとのメモの下書き（失敗した文・書きかけの文）。欄を作り直しても戻せるように画面で覚えておく。
   const noteDrafts = new Map<string, string>()
@@ -750,17 +752,17 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   // 段 2b-1: 題名・優先度を送る。結果の帯を出し、盤と票を読み直す。
   async function sendEdit(id: string, target: EditTarget, field: EditField, to: string): Promise<boolean> {
     const body = editBody(id, target, field, to, newOpId())
-    if (!body || editSaving) return false
+    if (!body || editSaving !== null) return false
     if (isStale()) {
       showBand('盤を取得できていません。古い情報のあいだは動かせません。', true)
       return false
     }
-    editSaving = true
+    editSaving = id
     showBand('保存中…', false)
     const m = editMessage(id, field, await apply(body))
-    editSaving = false
+    editSaving = null
     // 題名は送った文のままなら入力欄を閉じる。書き足していれば残す（W-85）。
-    if (m.applied && field === 'title' && titleDraft?.ticket === id && titleDraft.text.trim() === to) titleDraft = null
+    if (field === 'title') titleDrafts = titleDraftStep(titleDrafts, { kind: 'result', id, to, applied: m.applied })
     showBand(m.text, m.alert)
     await load()
     if (openId === id) await openTicket(id)
@@ -784,7 +786,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       sel.append(o)
     }
     sel.value = current
-    sel.disabled = editSaving
+    sel.disabled = editSaving === id
     sel.addEventListener('change', () => {
       const to = sel.value
       if (to === current) return
@@ -793,7 +795,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       void sendEdit(id, target, 'priority', to).then(() => {
         if (sel.isConnected) {
           sel.value = current
-          sel.disabled = editSaving
+          sel.disabled = editSaving === id
         }
       })
     })
@@ -829,10 +831,10 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       startBtn.hidden = editing
       form.hidden = !editing
     }
-    const draft = titleDraft?.ticket === id ? titleDraft.text : null
+    const draft = titleDrafts.get(id)
     input.value = draft ?? target.title
-    show(draft !== null)
-    save.disabled = editSaving
+    show(draft !== undefined)
+    save.disabled = editSaving === id
     startBtn.addEventListener('click', () => {
       input.value = target.title
       err.hidden = true
@@ -840,12 +842,12 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       input.focus()
     })
     cancel.addEventListener('click', () => {
-      titleDraft = null
+      titleDrafts = titleDraftStep(titleDrafts, { kind: 'cancel', id })
       err.hidden = true
       show(false)
     })
     input.addEventListener('input', () => {
-      titleDraft = { ticket: id, text: input.value }
+      titleDrafts = titleDraftStep(titleDrafts, { kind: 'input', id, text: input.value })
     })
     form.addEventListener('submit', (e) => {
       e.preventDefault()
@@ -857,12 +859,17 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       }
       err.hidden = true
       if (c.kind === 'same') {
-        titleDraft = null
+        titleDrafts = titleDraftStep(titleDrafts, { kind: 'same', id })
         show(false)
         return
       }
+      // 別の票を送っている間は送らず、保存は押せるまま・文も残す。
+      if (editSaving !== null) {
+        showBand('保存中…', false)
+        return
+      }
       // 結果が返るまでと applied 以外では、自分の文を残す（W-85）。
-      titleDraft = { ticket: id, text: input.value }
+      titleDrafts = titleDraftStep(titleDrafts, { kind: 'input', id, text: input.value })
       save.disabled = true
       void sendEdit(id, target, 'title', c.to)
     })
@@ -985,7 +992,6 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   }
   function closeTicket() {
     openId = undefined
-    titleDraft = null
     ticketSeq++
     pane.hidden = true
     panel.classList.remove('with-ticket')
