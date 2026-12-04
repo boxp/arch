@@ -218,6 +218,13 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{secrets.gh_cloudflare_api_token}} # For cloudflare provider
           TRIVY_IGNOREFILE: ${{ github.workspace }}/.trivyignore
 
+      # BOXP-1014: an update or destroy of a Cloudflare tunnel prints its computed
+      # `connections` (connector source IP and connection time). tfaction logs and comments
+      # what terraform prints, so filter terraform's own output (plan and tfmigrate plan)
+      # for every target; the job fails if the filter would not be used.
+      - name: Filter tunnel connection details out of terraform output
+        run: .github/scripts/use-terraform-redact.sh
+
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
         id: plan
         with:
