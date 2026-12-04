@@ -1,0 +1,5 @@
+---
+# GRUB menu path of an installed Ubuntu kernel (input: worker_hwe_kernel_in_entry_kernel).
+- name: Build GRUB menu entry path
+  ansible.builtin.set_fact:
+    worker_hwe_kernel_grub_entry: "Advanced options for Ubuntu>Ubuntu, with Linux {{ worker_hwe_kernel_in_entry_kernel }}"

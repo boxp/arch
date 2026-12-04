@@ -1,0 +1,47 @@
+---
+# Derive pre-check inputs from raw kubectl JSON (spec §2 items 6 and 7). Inputs:
+#   worker_hwe_kernel_in_longhorn_json (volumes+replicas list), worker_hwe_kernel_in_pods_json
+#   (pods on the node), worker_hwe_kernel_in_pdbs_json (all PDBs); host = inventory_hostname.
+- name: Derive volumes on the node and PDB-blocked pods
+  vars:
+    _lh: "{{ (worker_hwe_kernel_in_longhorn_json | from_json)['items'] }}"
+    _replicas: "{{ _lh | selectattr('kind', 'equalto', 'Replica') | list }}"
+    _volumes: "{{ _lh | selectattr('kind', 'equalto', 'Volume') | list }}"
+    _pods: "{{ (worker_hwe_kernel_in_pods_json | from_json)['items'] }}"
+    _pdbs: "{{ (worker_hwe_kernel_in_pdbs_json | from_json)['items'] }}"
+    _host: "{{ worker_hwe_kernel_in_host | default(inventory_hostname) }}"
+  ansible.builtin.set_fact:
+    worker_hwe_kernel_in_volumes: >-
+      {%- set out = [] -%}
+      {%- for v in _volumes -%}
+        {%- set running = _replicas
+              | selectattr('spec.volumeName', 'equalto', v.metadata.name)
+              | selectattr('status.currentState', 'defined')
+              | selectattr('status.currentState', 'equalto', 'running')
+              | map(attribute='spec.nodeID') | list -%}
+        {%- if _host in running -%}
+          {%- set _ = out.append({'name': v.metadata.name,
+                                  'robustness': (v.status.robustness | default('unknown')),
+                                  'running_nodes': running}) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    # Pods on the node covered by a PDB that currently allows 0 disruptions (Longhorn instance-manager
+    # excluded: Longhorn removes its PDB itself once no last replica / engine stays on the node).
+    # A PDB with matchExpressions is treated as covering every pod of its namespace (fail closed).
+    worker_hwe_kernel_in_pdb_blocked_pods: >-
+      {%- set out = [] -%}
+      {%- for b in _pdbs if (b.status.disruptionsAllowed | default(0) | int) == 0 -%}
+        {%- set ml = b.spec.selector.matchLabels | default({}) -%}
+        {%- set has_expr = (b.spec.selector.matchExpressions | default([]) | length) > 0 -%}
+        {%- for p in _pods if p.metadata.namespace == b.metadata.namespace
+                              and p.status.phase not in ['Succeeded', 'Failed'] -%}
+          {%- set pl = p.metadata.labels | default({}) -%}
+          {%- if pl.get('longhorn.io/component') != 'instance-manager'
+                 and (has_expr or (ml | dict2items | reject('in', pl | dict2items) | list | length) == 0) -%}
+            {%- set key = p.metadata.namespace ~ '/' ~ p.metadata.name -%}
+            {%- if key not in out -%}{%- set _ = out.append(key) -%}{%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ out }}

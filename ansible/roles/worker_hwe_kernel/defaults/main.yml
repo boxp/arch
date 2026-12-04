@@ -1,0 +1,19 @@
+---
+# BOXP-920 / CD-09: switch one worker between the Ubuntu 22.04 GA (5.15) and HWE (6.8) kernels.
+# Spec: Obsidian Projects/vrchat-avatar-on-lolice/worker-hwe-kernel-spec.md
+worker_hwe_kernel_mode: check            # check | apply | rollback
+worker_hwe_kernel_allowed_hosts:
+  - golyat-3
+worker_hwe_kernel_hwe_package: linux-generic-hwe-22.04
+worker_hwe_kernel_hwe_series: "6.8."
+worker_hwe_kernel_ga_series: "5.15."
+worker_hwe_kernel_min_boot_free_mib: 300
+# Pods that cannot be evicted because their PDB allows 0 disruptions and that may be deleted directly
+# after cordon (single replica; a reboot stops them for the same time anyway).
+worker_hwe_kernel_delete_allowlist:
+  - monitoring/prometheus-k8s-0
+worker_hwe_kernel_drain_timeout: 1800
+worker_hwe_kernel_reboot_timeout: 900
+worker_hwe_kernel_ready_timeout: 600
+worker_hwe_kernel_kubeconfig: /etc/kubernetes/admin.conf
+worker_hwe_kernel_delegate: "{{ groups['control_plane'][1] | default(groups['control_plane'][0]) }}"
