@@ -36,8 +36,6 @@ tf_version=$(sed -n 's/.*hashicorp\/terraform@v\([0-9.]*\).*/\1/p' "$ROOT/terraf
   exit 1
 }
 tf_image=hashicorp/terraform:$tf_version
-# The update-phase allowance must accept only the known emulator gap.
-"$HARNESS_DIR/update-known-gap.test.sh"
 # All temporary data stays in the requested workspace when TMPDIR is configured.
 tmp_root=${TMPDIR:-/tmp}
 mkdir -p "$tmp_root"
@@ -180,22 +178,7 @@ if [[ -n $base_ref ]] && git -C "$ROOT" cat-file -e "$base_ref:terraform/aws/$ta
   tf validate
   tf apply -input=false -auto-approve
   "$HARNESS_DIR/targets/$target/verify.sh"
-  # The emulator clears an SSM description on overwrite (real AWS keeps it); allow only that known gap here.
-  # The green phase re-applies and requires a clean plan, so convergence is still enforced.
-  rc=0
-  tf plan -input=false -detailed-exitcode -out=/work/update.plan >/dev/null || rc=$?
-  if [[ $rc == 2 ]]; then
-    gap=$(tf show -json /work/update.plan | jq -f "$HARNESS_DIR/update-known-gap.jq")
-    if [[ $gap == true ]]; then
-      echo "UPDATE: only the known emulator gap (SSM description cleared on overwrite) remains"
-    else
-      tf show -no-color /work/update.plan >&2
-      echo "UPDATE: unexpected plan after update" >&2
-      exit 1
-    fi
-  elif [[ $rc != 0 ]]; then
-    exit "$rc"
-  fi
+  tf plan -input=false -detailed-exitcode
 elif [[ -n $base_ref ]]; then
   echo "UPDATE: not applicable (target absent at $base_ref)"
   copy_config "$tmp/head"
