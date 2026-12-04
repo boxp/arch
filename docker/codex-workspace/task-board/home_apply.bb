@@ -410,6 +410,70 @@
          :ticket (conj (-> ticket (fm-set "status" (move-lanes to)) (fm-set "board_rev" rev) (fm-set "closed" closed))
                        (str "- " date ": " (move-note op_id lane to close reason)))}))))
 
+
+;; ---------------------------------------------------------------------------
+;; 段 2b-3b: `assign` (give a ticket back to the owner `boxp`). Only to the owner: changing
+;; the assignee to an AI starts its work and its confirmation is undecided. Same locks, run
+;; lock check and new rev as move; the card stays in place.
+
+(def assign-lanes #{"Backlog" "Ready" "Blocked" "Done"})
+(def owner "boxp")
+(def assignee-re #"[a-z0-9][a-z0-9._-]{0,63}")
+
+(defn assign-mark [op-id] (str (edit-mark op-id) "担当:"))
+
+(defn assign-card-line [line rev]
+  (-> line
+      (str/replace #"(?<=\s)assignee::\S+" (str "assignee::" owner))
+      (str/replace #"(?<=\s)rev::\S+" (str "rev::" rev))))
+
+(defn assign
+  "Set `ticket`'s assignee to the owner on its card `line` (lane `lane`) and in the ticket,
+  when both still show `from`. files: {:board :ticket :date :rev :running?}.
+  Returns {:result :reason :board :ticket} (:board / :ticket nil = do not write that file)."
+  [{:keys [board ticket date rev running?]} {:keys [op_id lane line from] tid :ticket}]
+  (let [board (vec board) ticket (vec ticket)
+        secs (sections board)
+        lane-secs (filterv #(= lane (:name %)) secs)
+        sec (when (= 1 (count lane-secs)) (first lane-secs))
+        idx (when sec (indexes-in board sec line))
+        cards (vec (for [s secs :when (not= "Archive" (:name s))
+                         i (range (:start s) (:end s))
+                         :let [l (nth board i)]
+                         :when (and (card-line? l) (= tid (ticket-id l)))]
+                     {:lane (:name s) :idx i :line l}))
+        mark-re (re-pattern (str "^- [^:]+: " (java.util.regex.Pattern/quote (assign-mark op_id))))
+        marked? (some #(re-find mark-re %) ticket)
+        conflict (fn [r] {:result :conflict :reason r})
+        held (fn [r] {:result :held :reason r})]
+    (cond
+      ;; The run lock comes before every branch that writes, the retry included (fail-closed).
+      running? {:result :busy :reason "running"}
+      marked?
+      (let [trev (ticket-board-rev ticket)
+            [c] cards]
+        (cond
+          (not= owner (fm-value ticket "assignee")) (conflict "changed")
+          (and (= 1 (count cards)) (= [owner] (card-tokens (:line c) "assignee")) (some? trev)
+               (= trev (card-line-rev (:line c))))
+          {:result :applied}
+          (and (= 1 (count cards)) (= lane (:lane c)) (= line (:line c)) (= 1 (count idx)) trev)
+          {:result :applied :board (assoc board (first idx) (assign-card-line line trev))}
+          :else (conflict "changed")))
+      (or (not= 1 (count idx)) (not (card-line? line)) (not= tid (ticket-id line))) (conflict "line_not_found")
+      (< 1 (count cards)) (held "duplicate_cards")
+      (let [cr (card-line-rev line)] (or (nil? cr) (not= cr (ticket-board-rev ticket)))) (held "revision")
+      (or (not= [(move-lanes lane)] (card-tokens line "status"))
+          (not= (move-lanes lane) (fm-value ticket "status")))
+      (held "status")
+      (not (and (= [from] (card-tokens line "assignee")) (= from (fm-value ticket "assignee")))) (conflict "changed")
+      (= "pending" (fm-value ticket "wait_state")) (held "wait")
+      :else
+      {:result :applied
+       :board (assoc board (first idx) (assign-card-line line rev))
+       :ticket (conj (-> ticket (fm-set "assignee" owner) (fm-set "board_rev" rev))
+                     (str "- " date ": " (assign-mark op_id) " " from " → " owner))})))
+
 ;; ---------------------------------------------------------------------------
 ;; Obsidian Sync conflict copies (`ob` names them `{stem} (Conflicted copy {device} {time}).md`
 ;; or `{stem} (Conflicted copy).md` next to the file). While one exists the board is not
@@ -504,6 +568,15 @@
                     (if (= "cancelled" close) (contains? move-reasons reason) (nil? reason)))
                (and (nil? close) (nil? reason))))
         (rejected "bad_value")))
+    (= "assign" op)
+    (cond
+      (not (and (string? ticket) (re-matches #"BOXP-\d{1,6}" ticket))) (rejected "bad_ticket")
+      (contains? locked-move-lanes lane) (rejected "lane_locked")
+      (not (contains? assign-lanes lane)) (rejected "bad_lane")
+      (not (and (string? line) (not (str/blank? line)) (not (str/includes? line "\n")))) (rejected "bad_line")
+      (not (and (string? from) (re-matches assignee-re from))) (rejected "bad_from")
+      (not= owner to) (rejected "bad_value")
+      (= owner from) (rejected "no_change"))
     (= "note" op)
     (cond
       (not (and (string? ticket) (re-matches #"BOXP-\d{1,6}" ticket))) (rejected "bad_ticket")
@@ -573,7 +646,9 @@
     ;; 段 2b-2b: the runner numbers, creates the ticket only when absent, then writes the board.
     "create" ((:create! env) op_id (fn [files] (create files req)))
     ;; 段 2b-3a: same locks as edit, plus a new rev and whether the ticket run lock exists.
-    "move" ((:move! env) ticket (fn [files] (move files req)))))
+    "move" ((:move! env) ticket (fn [files] (move files req)))
+    ;; 段 2b-3b: the same effects as move (guard, locks, new rev, run lock).
+    "assign" ((:move! env) ticket (fn [files] (assign files req)))))
 
 (defn- reply [op-id {:keys [result reason ticket]} replayed?]
   (respond (if (= "rejected" (name result)) 400 200)
@@ -619,7 +694,8 @@
                                             (= "edit" (:op req)) (assoc :ticket (:ticket req) :field (:field req))
                                             (= "section" (:op req)) (assoc :ticket (:ticket req) :section (:section req))
                                             (= "create" (:op req)) (assoc :lane (:lane req) :ticket (:ticket out))
-                                            (= "move" (:op req)) (assoc :ticket (:ticket req) :lane (:lane req) :to (:to req)))))
+                                            (= "move" (:op req)) (assoc :ticket (:ticket req) :lane (:lane req) :to (:to req))
+                                            (= "assign" (:op req)) (assoc :ticket (:ticket req) :lane (:lane req) :from (:from req)))))
                           (reply op-id out false))
                         (catch Exception e
                           (binding [*out* *err*] (println "home-apply: write failed for" op-id (.getMessage e)))

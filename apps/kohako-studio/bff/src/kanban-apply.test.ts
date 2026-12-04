@@ -386,3 +386,44 @@ describe('createKanbanApply busy の応答', () => {
     })
   })
 })
+
+// 段 2b-3b: assign（担当を本人へ戻す）。期待値は vault の仕様ノート「段 2b-3b」の BFF の項から。
+describe('validateApply assign', () => {
+  const base = {
+    op: 'assign',
+    op_id: 'op-a000001',
+    ticket: 'BOXP-7001',
+    lane: 'Ready',
+    line: '- [ ] A',
+    from: 'claude-opus',
+    to: 'boxp',
+  }
+  it('決まった項目だけを送る', () => {
+    expect(validateApply({ ...base, x: 1 })).toEqual({ ok: true, body: base })
+    for (const lane of ['Backlog', 'Ready', 'Blocked', 'Done'])
+      expect(validateApply({ ...base, lane }).ok, lane).toBe(true)
+    for (const from of ['codex', 'hermes-agent', 'a.b_c-1'])
+      expect(validateApply({ ...base, from }).ok, from).toBe(true)
+  })
+  it('作業中と Waiting は lane_locked', () => {
+    for (const lane of ['In Progress', 'Waiting'])
+      expect(validateApply({ ...base, lane })).toEqual({ ok: false, reason: 'lane_locked' })
+  })
+  it('形の違いは送らない（bad_request）', () => {
+    const bad = { ok: false, reason: 'bad_request' }
+    for (const extra of [
+      { to: 'claude-opus' },
+      { to: undefined },
+      { from: 'boxp' },
+      { from: 'Bad Name' },
+      { from: '' },
+      { from: '-x' },
+      { from: 'a'.repeat(65) },
+      { lane: 'Draft' },
+      { lane: 'Archive' },
+      { ticket: 'X-1' },
+      { line: 'a\nb' },
+    ])
+      expect(validateApply({ ...base, ...extra }), JSON.stringify(extra)).toEqual(bad)
+  })
+})
