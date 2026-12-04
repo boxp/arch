@@ -137,6 +137,15 @@
 (defn- set-ticket-value [ticket field to]
   (case field "priority" (str "priority: " to) "title" (str "# " ticket ": " to)))
 
+(defn- ticket-board-rev
+  "The ticket frontmatter board_rev when exactly one line carries it, else nil."
+  [lines]
+  (let [end (frontmatter-end lines)
+        vs (when end (keep #(second (re-matches #"board_rev:\s*(\S+)\s*" (nth lines %))) (range 1 end)))]
+    (when (= 1 (count vs)) (first vs))))
+
+(defn- card-line-rev [line] (let [vs (re-seq #"(?<=\s)rev::(\S+)" line)] (when (= 1 (count vs)) (second (first vs)))))
+
 (defn edit-mark [op-id] (str "kohako-home op:" op-id " "))
 
 (defn edit-note [op-id field from to]
@@ -169,6 +178,10 @@
       {:result :applied}                                 ; both files were written before
       (or (not= 1 (count idx)) (not (card-line? line)) (not= tid (ticket-id line))) (conflict "line_not_found")
       dup? {:result :held :reason "duplicate_cards"}
+      ;; 手順 5 (fail-closed): a rev-less card is told apart from a restored old Board only by its
+      ;; exact line, so it is never rewritten here; a rev pending sync is not written either.
+      (let [cr (card-line-rev line)] (or (nil? cr) (not= cr (ticket-board-rev ticket))))
+      {:result :held :reason "revision"}
       (not= from (card-value line field)) (conflict "changed")
       marked? {:result :applied :board (assoc board (first idx) new-line)}
       :else

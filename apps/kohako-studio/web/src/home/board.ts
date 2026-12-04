@@ -8,8 +8,9 @@ import {
   editMessage,
   editTarget,
   PRIORITY_CHOICES,
+  titleAdoptAllowed,
   titleCheck,
-  titleDraftStep,
+  titleDraftApply,
 } from './ticketEdit'
 
 /**
@@ -287,7 +288,16 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   // 票ごとのメモの下書き（失敗した文・書きかけの文）。欄を作り直しても戻せるように画面で覚えておく。
   const noteDrafts = new Map<string, string>()
   // 端末への保存（案 D）: 1 件 1 鍵 kohako-home-note:{票}:{ページID}。このページの鍵だけを書く・消す。
-  const store = noteStore(browserKV(), crypto.randomUUID())
+  const pageId = crypto.randomUUID()
+  const store = noteStore(browserKV(), pageId)
+  // 段 2b-1: 題名の下書きも同じ規則で端末へ保存する（鍵は kohako-home-title:{票}:{ページID}）。
+  const titleStore = noteStore(browserKV(), pageId, Date.now, 'title')
+  let titleWarn: HTMLElement | null = null
+  const saveTitle = (id: string, text: string) => {
+    const ok = titleStore.save(id, text)
+    if (titleWarn) titleWarn.hidden = titleStore.ok()
+    return ok
+  }
   let storeWarn: HTMLElement | null = null
   const opFor = (id: string, text: string) =>
     noteOp && noteOp.ticket === id && noteOp.text === text ? noteOp.opId : undefined
@@ -762,7 +772,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     const m = editMessage(id, field, await apply(body))
     editSaving = null
     // 題名は送った文のままなら入力欄を閉じる。書き足していれば残す（W-85）。
-    if (field === 'title') titleDrafts = titleDraftStep(titleDrafts, { kind: 'result', id, to, applied: m.applied })
+    if (field === 'title')
+      titleDrafts = titleDraftApply(titleDrafts, { kind: 'result', id, to, applied: m.applied }, saveTitle)
     showBand(m.text, m.alert)
     await load()
     if (openId === id) await openTicket(id)
@@ -842,12 +853,12 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       input.focus()
     })
     cancel.addEventListener('click', () => {
-      titleDrafts = titleDraftStep(titleDrafts, { kind: 'cancel', id })
+      titleDrafts = titleDraftApply(titleDrafts, { kind: 'cancel', id }, saveTitle)
       err.hidden = true
       show(false)
     })
     input.addEventListener('input', () => {
-      titleDrafts = titleDraftStep(titleDrafts, { kind: 'input', id, text: input.value })
+      titleDrafts = titleDraftApply(titleDrafts, { kind: 'input', id, text: input.value }, saveTitle)
     })
     form.addEventListener('submit', (e) => {
       e.preventDefault()
@@ -859,7 +870,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       }
       err.hidden = true
       if (c.kind === 'same') {
-        titleDrafts = titleDraftStep(titleDrafts, { kind: 'same', id })
+        titleDrafts = titleDraftApply(titleDrafts, { kind: 'same', id }, saveTitle)
         show(false)
         return
       }
@@ -869,11 +880,68 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
         return
       }
       // 結果が返るまでと applied 以外では、自分の文を残す（W-85）。
-      titleDrafts = titleDraftStep(titleDrafts, { kind: 'input', id, text: input.value })
+      titleDrafts = titleDraftApply(titleDrafts, { kind: 'input', id, text: input.value }, saveTitle)
       save.disabled = true
       void sendEdit(id, target, 'title', c.to)
     })
-    wrap.append(startBtn, form)
+    const warn = document.createElement('p')
+    warn.className = 'bt-note-warn'
+    warn.setAttribute('role', 'alert')
+    warn.textContent = 'この端末には下書きを保存できません。保存が済むまで、この画面を閉じないでください'
+    warn.hidden = titleStore.ok()
+    titleWarn = warn
+    // 他のページ（再読み込み前・閉じたタブ）が残した題名。本人が「欄に入れる」か「捨てる」まで触らない。
+    const left = document.createElement('div')
+    left.className = 'bt-note-left'
+    const renderLeft = () => {
+      left.replaceChildren()
+      const recs = titleStore.others(id)
+      if (!recs.length) return
+      const h = document.createElement('p')
+      h.className = 'bt-note-left-title'
+      h.textContent = 'この端末に残っている未保存の題名'
+      const ul = document.createElement('ul')
+      for (const rec of recs) ul.append(leftItem(rec))
+      left.append(h, ul)
+    }
+    const leftItem = (rec: NoteRecord) => {
+      const li = document.createElement('li')
+      const t = document.createElement('span')
+      t.textContent = rec.text.length > 60 ? `${rec.text.slice(0, 60)}…` : rec.text
+      const put = document.createElement('button')
+      put.type = 'button'
+      put.textContent = '欄に入れる'
+      put.addEventListener('click', () => {
+        if (!titleAdoptAllowed(titleDrafts.get(id), rec.text, editSaving === id)) {
+          showBand('入力中の題名があります。やめるか保存してから入れてください', true)
+          return
+        }
+        // 題名は 1 行なので、つながずに置き換える（先に自分の鍵へ書いてから相手に済みの印）。
+        const res = titleStore.adopt(id, rec, '')
+        if (!res.ok) {
+          showBand(res.stale ? STALE_LEFT : '欄に入れられませんでした', true)
+          warn.hidden = titleStore.ok()
+          renderLeft()
+          return
+        }
+        input.value = res.text
+        titleDrafts = new Map(titleDrafts).set(id, res.text)
+        err.hidden = true
+        show(true)
+        renderLeft()
+      })
+      const drop = document.createElement('button')
+      drop.type = 'button'
+      drop.textContent = '捨てる'
+      drop.addEventListener('click', () => {
+        if (!titleStore.discard(rec)) showBand(STALE_LEFT, true)
+        renderLeft()
+      })
+      li.append(t, put, drop)
+      return li
+    }
+    renderLeft()
+    wrap.append(startBtn, form, warn, left)
     return wrap
   }
 
@@ -1005,7 +1073,11 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   }
   // 下書きが残っている・送信中ならページを離れる前に確かめる（再読み込み・タブを閉じる時に文を失わないように）。
   window.addEventListener('beforeunload', (e) => {
-    if (!leaveNeedsConfirm(noteDrafts, noteSending, store.ok())) return
+    if (
+      !leaveNeedsConfirm(noteDrafts, noteSending, store.ok()) &&
+      !leaveNeedsConfirm(titleDrafts, false, titleStore.ok())
+    )
+      return
     e.preventDefault()
     e.returnValue = ''
   })

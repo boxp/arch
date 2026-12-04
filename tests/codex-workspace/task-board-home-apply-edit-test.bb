@@ -228,6 +228,26 @@
             (is (str/includes? (slurp board-file) "|BOXP-7001: 新しい題]]"))
             (is (= 1 (count (re-seq #"op:op-e000006" (slurp t-file)))))))))))
 
+(deftest revision-must-match
+  ;; 段 2b-1 の手順 5: rev の無いカード・rev が票の board_rev と違うカードは held `revision`。
+  (let [legacy (str/replace A " rev::r1" "")
+        b (board :ready [legacy B]) t (ticket)
+        held {:result :held :reason "revision"}
+        pick #(select-keys % [:result :reason :board :ticket])]
+    (testing "rev-less card"
+      (doseq [req [{:line legacy :field "priority" :from "medium" :to "high"}
+                   {:line legacy :field "title" :from "合成の票" :to "新しい題"}]]
+        (is (= held (pick (edit b t req))) (pr-str req))))
+    (testing "ticket board_rev differs from the card rev"
+      (is (= held (pick (edit (board :ready [A B]) (assoc (ticket) 4 "board_rev: r2") {:field "priority" :from "medium" :to "high"})))))
+    (testing "ticket without board_rev"
+      (is (= held (pick (edit (board :ready [A B]) (vec (remove #{"board_rev: r1"} (ticket))) {:field "priority" :from "medium" :to "high"})))))
+    (testing "retry with the op mark on a rev-less card writes nothing"
+      (let [t-done (conj (assoc (ticket) 3 "priority: high") "- 2026-12-04: kohako-home op:op-e000001 優先度: medium → high")]
+        (is (= held (pick (edit b t-done {:line legacy :field "priority" :from "medium" :to "high"}))))))
+    (testing "matching rev still applies"
+      (is (= :applied (:result (edit (board :ready [A B]) t {:field "priority" :from "medium" :to "high"})))))))
+
 (deftest title-allowed-keeps-single-brackets
   (let [ok (merge base {:field "title" :from "a"})]
     (doseq [good ["合成の票 [改]" "a ] b" "a : b" "PR #1" "a\\b"]]

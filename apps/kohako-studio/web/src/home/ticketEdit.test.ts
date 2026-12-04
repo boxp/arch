@@ -57,6 +57,10 @@ describe('段 2b-1: 編集の項目を出す条件と見た値', () => {
     expect(editTarget(board(col('Ready', [card({ id: 'BOXP-7002' })])), 'BOXP-7001')).toBeNull()
     expect(editTarget(null, 'BOXP-7001')).toBeNull()
   })
+  it('カードの行に rev:: が無い → 出さない（runner が held revision で書かない）', () => {
+    const legacy = LINE.replace(' rev::r1', '')
+    expect(editTarget(board(col('Ready', [card({ line: legacy })])), 'BOXP-7001')).toBeNull()
+  })
   it('priority:: が無い → 優先度は null（表示だけ）', () => {
     expect(editTarget(board(col('Ready', [card({ priority: null })])), 'BOXP-7001')?.priority).toBeNull()
   })

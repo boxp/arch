@@ -31,7 +31,8 @@ export function editTarget(board: Board | null, id: string): EditTarget | null {
   }
   if (found.length !== 1) return null
   const [{ lane, card }] = found as [{ lane: string; card: BoardTicket }]
-  if (card.duplicate || !EDIT_LANES.includes(lane)) return null
+  // rev の無いカードは runner が held revision で書かない（巻き戻しの見分けを崩さないため）。
+  if (card.duplicate || !EDIT_LANES.includes(lane) || !/\srev::\S/.test(card.line)) return null
   return { lane, line: card.line, title: card.title, priority: card.priority }
 }
 
@@ -93,4 +94,24 @@ export function titleDraftStep(drafts: ReadonlyMap<string, string>, e: TitleDraf
   else if (e.kind === 'cancel' || e.kind === 'same') next.delete(e.id)
   else if (e.applied && drafts.get(e.id)?.trim() === e.to) next.delete(e.id)
   return next
+}
+
+/**
+ * 下書きを変え、変わった票の下書きの全体を端末へ保存する（消えたら空＝自分の鍵を消す）。
+ * 保存するのはその出来事の票だけ（ほかの票・ほかのページの鍵は触らない）。
+ */
+export function titleDraftApply(
+  drafts: ReadonlyMap<string, string>,
+  e: TitleDraftEvent,
+  save: (ticket: string, text: string) => boolean,
+): Map<string, string> {
+  const next = titleDraftStep(drafts, e)
+  if (next.get(e.id) !== drafts.get(e.id) || next.has(e.id) !== drafts.has(e.id)) save(e.id, next.get(e.id) ?? '')
+  return next
+}
+
+/** 残っている題名を欄に入れてよいか。自分の違う書きかけがある時・その票を送っている時は入れない（上書きしない）。 */
+export function titleAdoptAllowed(current: string | undefined, text: string, sending: boolean): boolean {
+  if (sending) return false
+  return !current?.trim() || current === text
 }
