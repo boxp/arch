@@ -102,6 +102,10 @@ it('一覧: 盤のレーン順・決まりの列を除く・group と active・�
   expect(b.unreadable).toEqual(['- [ ] 読めない行'])
 })
 
+it('一覧: 読めない行は末尾の空白も含めて元の行のまま返す', () => {
+  expect(parseIncidentBoard('## Resolved\n\n- [ ] 読めない行  \n').unreadable).toEqual(['- [ ] 読めない行  '])
+})
+
 it('一覧: 知らない名前のレーンは active（隠さない）', () => {
   const b = parseIncidentBoard(
     '## Investigating\n- [ ] [[Incidents/Tickets/INC-7|INC-7: x]] #incident status::investigating severity::sev1 service::s\n',

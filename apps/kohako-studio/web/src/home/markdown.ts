@@ -255,7 +255,7 @@ function wikiNote(inner: string): Inline | undefined {
 export function parseInline(src: string): Inline[] {
   const result: Inline[] = [],
     re =
-      /(!?)\[([^\]]*)\]\(([^\s)]+)\)|obsidian:\/\/open\/?\?[A-Za-z0-9\-._~%&=/+!$'()*,;:@]*[A-Za-z0-9\-_~%=+]|https:\/\/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#=&%+]|\/home\/boxp\/Documents\/obsidian-headless\/BOXP\/[^\n`'"<>「」『』、。，［］[\]{}|\\;]+?\.[mM][dD](?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])Incidents\/(?:Tickets\/INC-\d{1,6}(?:\.md)?|Incident Board\.md)(?![A-Za-z0-9_.-])|(?<![A-Za-z0-9_/.-])(?:Tickets|Projects|Boards|Incidents|Infrastructure)\/[^\s`'"<>()（）「」『』、。，．［］[\]{}|\\;]+\.md(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])(?:BOXP|INC)-\d{1,6}(?![A-Za-z0-9_-])|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\s][^*]*)\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|\[\[([^[\]\n]*)\]\]/g
+      /(!?)\[([^\]]*)\]\(([^\s)]+)\)|obsidian:\/\/open\/?\?[A-Za-z0-9\-._~%&=/+!$'()*,;:@]*[A-Za-z0-9\-_~%=+]|https:\/\/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#=&%+]|\/home\/boxp\/Documents\/obsidian-headless\/BOXP\/[^\n`'"<>「」『』、。，［］[\]{}|\\;]+?\.[mM][dD](?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])Incidents\/(?:Tickets\/INC-\d{1,6}(?:\.md)?|Incident Board(?:\.md)?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])|(?<![A-Za-z0-9_/.-])(?:Tickets|Projects|Boards|Incidents|Infrastructure)\/[^\s`'"<>()（）「」『』、。，．［］[\]{}|\\;]+\.md(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])(?:BOXP|INC)-\d{1,6}(?![A-Za-z0-9_-])|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\s][^*]*)\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|\[\[([^[\]\n]*)\]\]/g
   let pos = 0
   for (let m = re.exec(src); m; m = re.exec(src)) {
     if (m.index > pos) result.push({ type: 'text', text: src.slice(pos, m.index) })
@@ -312,7 +312,7 @@ export function parseInline(src: string): Inline[] {
           ? `Tickets/${m[0]}.md`
           : m[0].startsWith('INC-')
             ? `Incidents/Tickets/${m[0]}.md`
-            : /^Incidents\/Tickets\/INC-\d{1,6}$/.test(m[0])
+            : /^Incidents\/(?:Tickets\/INC-\d{1,6}|Incident Board)$/.test(m[0])
               ? `${m[0]}.md`
               : m[0],
         note = obsidianNotePath(obsidianNoteUrl(path))

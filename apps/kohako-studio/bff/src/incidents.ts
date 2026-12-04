@@ -62,7 +62,7 @@ export function parseIncidentBoard(text: string): { cards: IncidentCard[]; unrea
     if (!lane || lane === RULES_COLUMN || !/^- \[[ xX]\]/.test(line)) continue
     const m = CARD.exec(line)
     if (!m) {
-      unreadable.push(line)
+      unreadable.push(raw)
       continue
     }
     const tag = (k: string) => new RegExp(`(?:^|\\s)${k}::(\\S+)`).exec(m[3])?.[1] ?? null

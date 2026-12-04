@@ -198,6 +198,20 @@ describe('リンクの行き先', () => {
     })
     expect(parseInline('Incidents/Tickets/INC-12.md')[0]).toMatchObject({ path: 'Incidents/Tickets/INC-12.md' })
     expect(parseInline('xIncidents/Tickets/INC-1')[0]).toMatchObject({ type: 'text' })
+    // 入れ子のパスは票の短縮形にせず、パス全体を通常のノートとして開く
+    expect(parseInline('Incidents/Tickets/INC-12/child.md を見る')[0]).toMatchObject({
+      type: 'note',
+      path: 'Incidents/Tickets/INC-12/child.md',
+    })
+    // 拡張子なしの盤・文末の半角ピリオド
+    expect(parseInline('Incidents/Incident Board を見る')[0]).toMatchObject({
+      type: 'note',
+      path: 'Incidents/Incident Board.md',
+    })
+    expect(parseInline('Incidents/Tickets/INC-12. 次へ')[0]).toMatchObject({
+      type: 'note',
+      path: 'Incidents/Tickets/INC-12.md',
+    })
   })
   it('Incident Board が使える時は #incident/INC-N、使えずノートが使える時はノートのプレビュー', () => {
     type E = { className: string; href: string; children: E[]; [k: string]: unknown }
