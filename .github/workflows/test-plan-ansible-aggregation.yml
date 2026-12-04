@@ -35,3 +35,5 @@ jobs:
         run: .github/scripts/ansible-plan-cp-supervisor.test.sh
       - name: Run Apply/Upgrade control plane lock tests (BOXP-855)
         run: .github/scripts/cp-mutation-lock.test.sh
+      - name: Run control plane conflict search tests (BOXP-920)
+        run: .github/scripts/ansible-plan-cp-conflicts.test.sh

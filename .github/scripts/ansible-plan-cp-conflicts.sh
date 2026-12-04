@@ -7,7 +7,11 @@ set -euo pipefail
 repo="${GITHUB_REPOSITORY:?}"
 self="${GITHUB_RUN_ID:-0}"
 
+# 既定ブランチに未登録の workflow (merge 前など) は run を持てず、run 一覧 API が 404 になるので飛ばす
+# (worker-hwe-kernel-spec §3 の例外)。登録の有無は workflow 一覧で判定し、一覧が読めなければ非0。
+registered=$(gh api "repos/$repo/actions/workflows?per_page=100" --jq '.workflows[].path')
 for wf in apply-ansible.yml upgrade-k8s.yml worker-hwe-kernel.yml; do
+  grep -qxF ".github/workflows/$wf" <<<"$registered" || continue
   ids=$(gh api "repos/$repo/actions/workflows/$wf/runs?per_page=100" \
     --jq '.workflow_runs[] | select(.status != "completed") | .id')
   for id in $ids; do echo "${wf%.yml}-running:$id"; done
