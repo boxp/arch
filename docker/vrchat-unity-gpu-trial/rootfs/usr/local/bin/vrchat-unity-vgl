@@ -1,0 +1,34 @@
+#!/bin/bash
+# BOXP-920 CD-10: 引数のコマンドを VirtualGL（vglrun）経由で起動する。GLX を実 GPU（EGL）で描き Xvfb へ写す。
+# -d の指定は gpu-trial-spec.md §5.2/§6.2: 最初の render ノードと同じ GPU の primary ノード /dev/dri/cardN が
+# コンテナにあればそれ、無ければ egl（VirtualGL 3.1.5 は -d を EGL_DRM_DEVICE_FILE_EXT と完全一致で照合し、
+# Mesa はそこに primary ノードを返すため、renderD128 を渡すと失敗する）。
+
+vgl_device() { # $1=/dev/dri の場所 $2=/sys/class/drm の場所
+  local dri="${1:-/dev/dri}" sys="${2:-/sys/class/drm}" r n c
+  for r in "$dri"/renderD*; do
+    [ -e "$r" ] || continue
+    n="${r##*/}"
+    for c in "$sys/$n/device/drm"/card*; do
+      [ -e "$c" ] || continue
+      if [ -e "$dri/${c##*/}" ]; then
+        echo "$dri/${c##*/}"
+        return 0
+      fi
+    done
+    break
+  done
+  echo egl
+}
+
+# 判定だけを読み込む（テスト用）。
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+set -euo pipefail
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: vrchat-unity-vgl COMMAND [ARGS...]" >&2
+  exit 2
+fi
+dev="$(vgl_device)"
+echo "vrchat-unity-vgl: vglrun -d $dev $1" >&2
+exec /opt/VirtualGL/bin/vglrun -d "$dev" "$@"

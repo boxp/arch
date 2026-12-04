@@ -1,0 +1,6 @@
+#!/bin/bash
+# BOXP-920 CD-10: Hub を VirtualGL 経由で起動すると、Sign in で開く Firefox も LD_PRELOAD を引き継ぐ。
+# ブラウザは GPU 描画を要らないので、VirtualGL を外して起動する。
+unset LD_PRELOAD
+for v in $(compgen -e | grep '^VGL_' || true); do unset "$v"; done
+exec /opt/firefox/firefox "$@"
