@@ -1,13 +1,15 @@
 #!/usr/bin/env bb
-;; BOXP-1034: a P0/P1 review finding the Owner accepted (an Owner-path 【承認】
-;; `所見受容: owner/repo#N@head run-id key sig:...`, signed with a key only the Owner
-;; path holds) passes the codex-review gate only for the same PR and head, when it
-;; is a [prior:Hn] finding seen at that head at exactly the same location and one
-;; of its Hn is the very finding `key` of the review `run-id`. Expected values come
-;; from Projects/task-board-review-owner-acceptance/spec.md (Obsidian vault), not
-;; from the implementation. All data and keys are synthetic (made in a temp dir).
-(require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str] '[babashka.fs :as fs]
-         '[babashka.process :as proc])
+;; BOXP-1034: a P0/P1 review finding the Owner accepted passes the codex-review gate
+;; only for the same PR and head, when it is a [prior:Hn] finding seen at that head at
+;; exactly the same location and one of its Hn is the very finding `key` of the review
+;; `run-id`. The acceptance is the Owner's latest instruction in force: an Owner-path
+;; 【承認】 `所見受容: owner/repo#N@head run-id key` with the Owner's reply, the same
+;; whether the Owner wrote it or Kohako (hermes-agent) relayed it; a later withdrawal
+;; (【取消】 or `所見受容取消:`) wins over it and a later acceptance over the withdrawal.
+;; Kohako's own proposal (no reply) and a worker's item are not the Owner's.
+;; Expected values come from Projects/task-board-review-owner-acceptance/spec.md
+;; (Obsidian vault), not from the implementation. All data is synthetic.
+(require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str] '[babashka.fs :as fs])
 (System/setProperty "babashka.file" "/tmp/load-runner.bb")
 (load-file "docker/codex-workspace/task-board/task_board_runner.bb")
 (load-file "docker/codex-workspace/task-board/task_board_todos.bb")
@@ -16,40 +18,15 @@
 (def todos-ns (the-ns 'task-board-todos))
 (defn todos [sym] @(ns-resolve todos-ns sym))
 
-;; ---------------------------------------------------------------------------
-;; Synthetic Owner-path signing key and a read-only allowed-signers file.
-
-(def key-dir (fs/create-temp-dir {:prefix "owner-acceptance-test"}))
-(defn keygen [name]
-  (proc/shell {:out :string :err :string} "ssh-keygen" "-q" "-t" "ed25519" "-N" "" "-C" name "-f" (str (fs/path key-dir name)))
-  (str (fs/path key-dir name)))
-(def owner-key (keygen "owner"))
-(def worker-key (keygen "worker"))
-(def signers-dir (fs/create-dirs (fs/path key-dir "signers")))
-(def signers-file (str (fs/path signers-dir "allowed_signers")))
-(spit signers-file (str "owner-acceptance namespaces=\"codex-task-board-owner-acceptance\" " (slurp (str owner-key ".pub"))))
-(def writable-signers (str (fs/path key-dir "writable_signers")))
-(spit writable-signers (slurp signers-file))
-(proc/shell "chmod" "0444" signers-file)
-(proc/shell "chmod" "0555" (str signers-dir))
-(defn cleanup-keys []
-  (proc/shell "chmod" "0755" (str signers-dir))
-  (fs/delete-tree key-dir))
-
-(defn sign
-  ([message] (sign owner-key message))
-  ([k message]
-   (let [out (:out (proc/shell {:in message :out :string :err :string}
-                               "ssh-keygen" "-Y" "sign" "-f" k "-n" "codex-task-board-owner-acceptance"))]
-     (->> (str/split-lines out) (remove #(str/starts-with? % "-----")) (apply str)))))
-
-(alter-var-root #'owner-acceptance-signers (fn [real] (fn ([] (real signers-file)) ([p] (real p)))))
-
 (def base-ticket "---\nid: BOXP-1\nstatus: in-progress\nassignee: claude-opus\n---\n\n# BOXP-1: t\n\n## Summary\n\ns\n\n## Plan\n\n## Notes\n")
 
 (defn add-condition [text kind body source & {:as extra}]
   (binding [*err* (java.io.StringWriter.)]
     ((todos 'conditions-add) text (merge {:kind kind :text body :source source} extra))))
+
+(defn cancel [text cd & {:as extra}]
+  (binding [*err* (java.io.StringWriter.)]
+    ((todos 'conditions-cancel) text (merge {:source "hermes-agent" :reason "撤回"} extra) cd)))
 
 (def pr-url "https://github.com/boxp/example/pull/16136")
 (def head "5512537aa6bab46f699e5274797228258f113833")
@@ -71,14 +48,14 @@
    :gaps []})
 
 (defn token
-  "A signed token for `item` of `run` (defaults: H2 of run2, BOXP-1, boxp/example#16136@5512537)."
-  [& {:keys [item run ticket pr hd k sig] :or {item h2 run run2 ticket "BOXP-1" pr "boxp/example#16136" hd "5512537" k owner-key}}]
-  (let [key (owner-acceptance-key item)
-        [repo n] (str/split pr #"#")]
-    (str "所見受容: " repo "#" n "@" hd " " run " " key " sig:"
-         (or sig (sign k (owner-acceptance-message ticket {:pr pr :head hd :run run :key key}))))))
+  "The token for `item` of `run` (defaults: H2 of run2, boxp/example#16136@5512537)."
+  [& {:keys [item run pr hd] :or {item h2 run run2 pr "boxp/example#16136" hd "5512537"}}]
+  (let [[repo n] (str/split pr #"#")]
+    (str "所見受容: " repo "#" n "@" hd " " run " " (owner-acceptance-key item))))
 
 (def tok (token))
+(def tok-basis {:pr "boxp/example#16136" :head "5512537" :run run2 :key (owner-acceptance-key h2)})
+;; Kohako relays the Owner's reply (the usual path).
 (def approved (add-condition base-ticket "承認" (str tok " CD-09 で受容した一時停止の危険") "hermes-agent" :reply-id "r1"))
 
 (defn finding [sev loc desc]
@@ -87,9 +64,11 @@
 
 (def accepted-p0 (finding "P0" (str file ":17") "[prior:H2] 新tokenが届く前に全接続が切れると入口が止まる"))
 
-(defn judge [text blocking & {:keys [h hist url ticket] :or {h head hist history url pr-url ticket "BOXP-1"}}]
+(defn judge [text blocking & {:keys [h hist url] :or {h head hist history url pr-url}}]
   (owner-accepted-findings {:pr-url url :head h :blocking blocking :history hist
-                            :basis (owner-accepted-findings-basis ticket text)}))
+                            :basis (owner-accepted-findings-basis text)}))
+
+(defn basis-keys [text] (mapv #(select-keys % [:pr :head :run :key]) (owner-accepted-findings-basis text)))
 
 (deftest key-names-one-finding
   (testing "the key ignores the leading tags, not the location or the text"
@@ -98,56 +77,84 @@
     (is (not= (owner-acceptance-key h2) (owner-acceptance-key (assoc h2 :location (str file ":17:5")))))
     (is (re-matches #"[0-9a-f]{16}" (owner-acceptance-key h2)))))
 
-(deftest basis-from-conditions
-  (testing "an Owner approval carrying a signed token"
-    (is (= [{:cd "CD-01" :pr "boxp/example#16136" :head "5512537" :run run2 :key (owner-acceptance-key h2)}]
-           (owner-accepted-findings-basis "BOXP-1" approved))))
+;; Spec rule 1: whose instruction it is depends on its origin, not on who typed the line.
+(deftest owner-instruction-by-origin
+  (testing "relayed by Kohako (hermes-agent, reply_id) -> the Owner's"
+    (is (= [tok-basis] (basis-keys approved)))
+    (is (= "CD-01" (:cd (first (owner-accepted-findings-basis approved))))))
+  (testing "relayed by Kohako from an event -> the Owner's"
+    (is (= [tok-basis] (basis-keys (add-condition base-ticket "承認" tok "hermes-agent" :event "e1")))))
+  (testing "the Owner directly (owner / boxp) -> the same weight"
+    (is (= [tok-basis] (basis-keys (add-condition base-ticket "承認" tok "owner" :reply-id "r1"))))
+    (is (= [tok-basis] (basis-keys (add-condition base-ticket "承認" tok "boxp" :event "e1")))))
+  (testing "Kohako's own proposal (no Owner reply) -> not an instruction"
+    (let [t (str/replace approved #" reply_id=r1" "")]
+      (is (not (str/includes? t "reply_id")))
+      (is (empty? (basis-keys t)))))
+  (testing "Kohako's or a worker's 【制約】/【要確認】 -> not an acceptance"
+    (is (empty? (basis-keys (add-condition base-ticket "制約" tok "hermes-agent"))))
+    (is (empty? (basis-keys (add-condition base-ticket "制約" tok "claude-opus"))))
+    (is (empty? (basis-keys (add-condition base-ticket "要確認" tok "claude-opus")))))
+  (testing "a worker-sourced line written by hand as 【承認】 -> not the Owner's"
+    (let [t (str/replace approved "由来: hermes-agent" "由来: claude-opus")]
+      (is (empty? (basis-keys t)))))
   (testing "several tokens in one item"
-    (is (= 2 (count (owner-accepted-findings-basis "BOXP-1"
-                     (add-condition base-ticket "承認" (str tok " " (token :item h6)) "hermes-agent" :reply-id "r1"))))))
-  (testing "a constraint or an unconfirmed item is not an acceptance"
-    (is (empty? (owner-accepted-findings-basis "BOXP-1" (add-condition base-ticket "制約" tok "claude-opus"))))
-    (is (empty? (owner-accepted-findings-basis "BOXP-1" (add-condition base-ticket "要確認" tok "claude-opus")))))
-  (testing "a cancelled approval"
-    (is (empty? (owner-accepted-findings-basis "BOXP-1" ((todos 'conditions-cancel) approved {:source "hermes-agent" :reason "撤回"} "CD-01")))))
-  (testing "an approval rewritten by hand"
-    (is (empty? (owner-accepted-findings-basis "BOXP-1" (str/replace approved "@5512537" "@64b933e")))))
-  (testing "an unsealed ticket"
-    (is (empty? (owner-accepted-findings-basis "BOXP-1" (str/replace approved #"(?m)^conditions_seal: .*\n" "")))))
-  (testing "a token only in Notes"
-    (is (empty? (owner-accepted-findings-basis "BOXP-1" (str base-ticket "- 2026-12-04: " tok "\n")))))
-  (testing "a head shorter than 7 hex digits is not a token"
-    (is (empty? (owner-accepted-findings-basis "BOXP-1"
-                 (add-condition base-ticket "承認" (token :hd "551253") "hermes-agent" :reply-id "r1"))))))
+    (is (= 2 (count (basis-keys (add-condition base-ticket "承認" (str tok " " (token :item h6)) "hermes-agent" :reply-id "r1")))))))
 
-;; codex review of arch#16160 (2nd): the commands refuse a worker's 【承認】 only by an
-;; environment variable the worker can unset, so the sealed Owner-path item alone is
-;; never trusted; only the Owner path's signature is.
-(deftest signature-is-the-owner-proof
-  (testing "an Owner-path item a worker registered itself (env unset), unsigned -> nothing"
-    (is (empty? (owner-accepted-findings-basis "BOXP-1"
-                 (add-condition base-ticket "承認" (str/replace tok #" sig:\S+" "") "hermes-agent" :reply-id "r1")))))
-  (testing "signed with the worker's own key -> nothing"
-    (is (empty? (owner-accepted-findings-basis "BOXP-1"
-                 (add-condition base-ticket "承認" (token :k worker-key) "hermes-agent" :reply-id "r1")))))
-  (testing "a signature made for another ticket -> nothing"
-    (is (empty? (owner-accepted-findings-basis "BOXP-1"
-                 (add-condition base-ticket "承認" (token :ticket "BOXP-2") "hermes-agent" :reply-id "r1")))))
-  (testing "a signature moved to another finding key -> nothing"
-    (let [sig (second (re-find #"sig:(\S+)" tok))]
-      (is (empty? (owner-accepted-findings-basis "BOXP-1"
-                   (add-condition base-ticket "承認" (token :item h6 :sig sig) "hermes-agent" :reply-id "r1"))))))
-  (testing "no allowed-signers configured -> nothing"
-    (with-redefs [owner-acceptance-signers (fn [] nil)]
-      (is (empty? (owner-accepted-findings-basis "BOXP-1" approved)))))
-  (testing "an allowed-signers file this process can write is not trusted"
-    (is (nil? ((var-get #'owner-acceptance-signers) writable-signers)))
-    (is (some? ((var-get #'owner-acceptance-signers) signers-file)))
-    (is (nil? ((var-get #'owner-acceptance-signers) nil)))
-    (is (nil? ((var-get #'owner-acceptance-signers) (str (fs/path key-dir "missing")))))))
+(deftest basis-from-conditions
+  (testing "a cancelled approval"
+    (is (empty? (basis-keys (cancel approved "CD-01")))))
+  (testing "an approval rewritten by hand"
+    (is (empty? (basis-keys (str/replace approved "@5512537" "@64b933e")))))
+  (testing "an unsealed ticket"
+    (is (empty? (basis-keys (str/replace approved #"(?m)^conditions_seal: .*\n" "")))))
+  (testing "a token only in Notes"
+    (is (empty? (basis-keys (str base-ticket "- 2026-12-04: " tok "\n")))))
+  (testing "a head shorter than 7 hex digits is not a token"
+    (is (empty? (basis-keys (add-condition base-ticket "承認" (token :hd "551253") "hermes-agent" :reply-id "r1")))))
+  (testing "a leftover signature field does not change the token"
+    (is (= [tok-basis] (basis-keys (add-condition base-ticket "承認" (str tok " sig:AAAA") "hermes-agent" :reply-id "r1"))))))
+
+;; Spec rule 1b: the latest Owner instruction in force about a token decides.
+(deftest latest-instruction-wins
+  (testing "withdrawn by 【取消】 -> not in force"
+    (is (empty? (basis-keys (cancel approved "CD-01")))))
+  (testing "withdrawn later by a 所見受容取消 item (any source; narrowing) -> not in force"
+    (is (empty? (basis-keys (add-condition approved "制約" (str/replace tok "所見受容:" "所見受容取消:") "hermes-agent"))))
+    (is (empty? (basis-keys (add-condition approved "制約" (str/replace tok "所見受容:" "所見受容取消:") "claude-opus")))))
+  (testing "accepted again after the withdrawal -> in force (the later one)"
+    (let [t (-> (cancel approved "CD-01") (add-condition "承認" (str tok " 再受容") "hermes-agent" :reply-id "r2"))]
+      (is (= [tok-basis] (basis-keys t)))
+      (is (= "CD-02" (:cd (first (owner-accepted-findings-basis t)))))))
+  (testing "accepted again after a 所見受容取消 -> in force"
+    (let [t (-> approved
+                (add-condition "制約" (str/replace tok "所見受容:" "所見受容取消:") "hermes-agent")
+                (add-condition "承認" (str tok " 再受容") "owner" :reply-id "r3"))]
+      (is (= [tok-basis] (basis-keys t)))))
+  (testing "a withdrawal after the re-acceptance -> not in force"
+    (let [t (-> (cancel approved "CD-01")
+                (add-condition "承認" (str tok " 再受容") "hermes-agent" :reply-id "r2")
+                (add-condition "制約" (str/replace tok "所見受容:" "所見受容取消:") "hermes-agent"))]
+      (is (empty? (basis-keys t)))))
+  (testing "a correction (置換) replaces the old token with the new one"
+    (let [tok6 (token :item h6)
+          t (-> approved (add-condition "承認" tok6 "hermes-agent" :reply-id "r2")
+                (cancel "CD-01" :reason-kind "置換" :replaced-by "CD-02" :reason "所見を取り違えた"))]
+      (is (= [(assoc tok-basis :key (owner-acceptance-key h6))] (basis-keys t)))))
+  (testing "Kohako's own (unreplied) re-acceptance does not override the withdrawal"
+    (let [t (-> (cancel approved "CD-01") (add-condition "承認" (str tok " 再受容") "hermes-agent" :reply-id "r2"))
+          t (str/replace t #" reply_id=r2" "")]
+      (is (empty? (basis-keys t)))))
+  (testing "a withdrawal of another token does not touch this one"
+    (is (= [tok-basis] (basis-keys (add-condition approved "制約" (str/replace (token :item h6) "所見受容:" "所見受容取消:") "hermes-agent")))))
+  (testing "pure rule on an ordered list"
+    (is (true? (owner-acceptance-latest-in-force? [[1 :accept] [3 :revoke] [5 :accept]])))
+    (is (false? (owner-acceptance-latest-in-force? [[1 :accept] [3 :revoke]])))
+    (is (false? (owner-acceptance-latest-in-force? [[5 :revoke] [3 :accept]])))
+    (is (false? (owner-acceptance-latest-in-force? [])))))
 
 (deftest spec-example-table
-  (testing "row 1: same PR and head, [prior:Hn] is the signed finding -> passes, CD-01"
+  (testing "row 1: same PR and head, [prior:Hn] is the accepted finding -> passes, CD-01"
     (let [r (judge approved [accepted-p0])]
       (is (= ["CD-01"] (:ids r)))
       (is (= 1 (count (:items r))))))
@@ -164,11 +171,9 @@
   (testing "row 5: unknown reviewed head -> stops"
     (is (nil? (judge approved [accepted-p0] :h nil))))
   (testing "row 6: cancelled approval -> stops"
-    (is (nil? (judge ((todos 'conditions-cancel) approved {:source "hermes-agent" :reason "撤回"} "CD-01") [accepted-p0]))))
+    (is (nil? (judge (cancel approved "CD-01") [accepted-p0]))))
   (testing "row 7: token only as a constraint -> stops"
     (is (nil? (judge (add-condition base-ticket "制約" tok "claude-opus") [accepted-p0]))))
-  (testing "another ticket's runner -> stops (the signature names BOXP-1)"
-    (is (nil? (judge approved [accepted-p0] :ticket "BOXP-2"))))
   (testing "another PR -> stops"
     (is (nil? (judge approved [accepted-p0] :url "https://github.com/boxp/example/pull/16137")))))
 
@@ -181,7 +186,7 @@
     (is (nil? (judge approved [(finding "P0" (str file ":17") "[prior:H2] [prior:H3] same")]))))
   (testing "an Hn outside the history does not count"
     (is (nil? (judge approved [(finding "P0" (str file ":17") "[prior:H9] same")]))))
-  (testing "the finding's own location must match the signed one"
+  (testing "the finding's own location must match the accepted one"
     (is (nil? (judge approved [(finding "P0" "terraform/cloudflare/example/other.tf:17" "[prior:H2] same")])))
     (is (nil? (judge approved [(finding "P0" (str file ":18") "[prior:H2] same")]))))
   (testing "no blocking finding -> nothing to accept"
@@ -193,7 +198,7 @@
     (is (nil? (judge approved [accepted-p0 (finding "P0" (str file ":30") "[prior:H6] 別の経路で入口が止まる")]))))
   (testing "that other P0 alone -> stops"
     (is (nil? (judge approved [(finding "P0" (str file ":30") "[prior:H6] 別の経路で入口が止まる")]))))
-  (testing "both signed -> passes"
+  (testing "both accepted -> passes"
     (let [t (add-condition base-ticket "承認" (str tok " " (token :item h6)) "hermes-agent" :reply-id "r1")]
       (is (some? (judge t [accepted-p0 (finding "P0" (str file ":30") "[prior:H6] 別の経路で入口が止まる")]))))))
 
@@ -333,11 +338,11 @@
           (is (not (:ok? r)))
           (is (= :findings (:failure-kind r))))))))
 
-(deftest e2e-without-signers-stops
-  (with-e2e e2e-approved
+(deftest e2e-kohako-own-proposal-stops
+  ;; Kohako's own 【承認】 (no Owner reply) is not the Owner's instruction.
+  (with-e2e (str/replace e2e-approved #" reply_id=r1" "")
     (fn [{:keys [run]}]
-      (with-redefs [p/process (fake-review (e2e-output "[prior:H1]"))
-                    owner-acceptance-signers (fn [] nil)]
+      (with-redefs [p/process (fake-review (e2e-output "[prior:H1]"))]
         (let [r (run-codex-review! (str run) e2e-pr {:ticket-id "BOXP-1" :pr-urls [e2e-pr] :head e2e-head :base e2e-base})]
           (is (not (:ok? r)))
           (is (= :findings (:failure-kind r))))))))
@@ -392,7 +397,7 @@
       (is (:ok? g))
       (is (not (contains? g :owner-acceptance-fallbacks)))))
   (testing "withdrawn (cancelled) -> the blocking failure"
-    (let [g (recheck-with ((todos 'conditions-cancel) approved {:source "hermes-agent" :reason "撤回"} "CD-01"))]
+    (let [g (recheck-with (cancel approved "CD-01"))]
       (is (not (:ok? g)))
       (is (= :findings (:failure-kind g)))
       (is (:retryable? g))
@@ -402,9 +407,10 @@
       (is (not (contains? g :owner-acceptance-fallbacks)))))
   (testing "rewritten by hand -> the blocking failure"
     (is (not (:ok? (recheck-with (str/replace approved "@5512537" "@64b933e"))))))
-  (testing "signers removed before the commit -> the blocking failure"
-    (with-redefs [owner-acceptance-signers (fn [] nil)]
-      (is (not (:ok? (recheck-with approved))))))
+  (testing "a later 所見受容取消 before the commit -> the blocking failure"
+    (is (not (:ok? (recheck-with (add-condition approved "制約" (str/replace tok "所見受容:" "所見受容取消:") "hermes-agent"))))))
+  (testing "withdrawn and accepted again before the commit -> still a pass"
+    (is (:ok? (recheck-with (-> (cancel approved "CD-01") (add-condition "承認" tok "hermes-agent" :reply-id "r2"))))))
   (testing "ticket gone -> the blocking failure (fail-closed)"
     (let [dir (fs/create-temp-dir)]
       (try (with-redefs [vault (fn [] (str dir)) log! (fn [& _] nil)]
@@ -413,5 +419,15 @@
   (testing "a failed gate stays as it is"
     (is (= {:ok? false :gate :ci} (recheck-owner-acceptance "BOXP-1" {:ok? false :gate :ci :owner-acceptance-fallbacks {}})))))
 
-(let [{:keys [fail error]} (try (run-tests 'user) (finally (cleanup-keys)))]
+;; Spec rule 6: the reviewer is told the same rule the runner applies.
+(deftest reviewer-reads-owner-instructions
+  (let [p (review-context-prompt {:ticket-id "BOXP-1" :core "c" :pr-url pr-url :pr-urls [pr-url]} "v3")]
+    (doseq [part ["Who wrote a ticket line does not decide whose instruction it is"
+                  "the same weight whether the Owner wrote it or Kohako relayed it"
+                  "the latest one in force decides"
+                  "Kohako's own proposal"
+                  "are not the Owner's instructions"]]
+      (is (str/includes? p part) part))))
+
+(let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

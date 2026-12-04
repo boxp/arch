@@ -2,25 +2,28 @@
 
 ## 背景
 
-BOXP-476（#14730）・BOXP-982（#16101）・BOXP-1014（#16136）で、本人が Conditions【承認】で受け入れた危険と同じ P0/P1 を Codex レビューが同じ head で毎回出し、PR gate が止め続けた。審査文面 v3 は「票の受容記録で S1〜S4 を下げない」と決めており、特定所見を本人受容として通す正規経路（waiver・受入記録）は runner に無かった。既存の正規手段は本人の手動マージだけ。
+BOXP-476（#14730）・BOXP-982（#16101）・BOXP-1014（#16136）で、本人が Conditions【承認】で受け入れた危険と同じ P0/P1 を Codex レビューが同じ head で毎回出し、PR gate が止め続けた。審査文面 v3 は「票の受容記録で S1〜S4 を下げない」と決めており、特定所見を本人受容として通す正規経路は runner に無かった。既存の正規手段は本人の手動マージだけ。
+
+## 設計の見直し（2026-12-04、本人の設計指摘 TD-01）
+
+旧案は「本人しか票に書けない」前提で、worker の偽造を塞ぐために札へ run-id・所見キー・本人経路の鍵の署名を足し続け、レビューのたびに次の偽造経路が指摘された（3 回連続で同じ根本原因）。本人の指摘: 票は普段コハコが本人とのやりとりを受けて書くので、その前提が誤り。**票の執筆者と指示の発信元を区別し**、本人の直接指示とコハコが取り次いだ本人指示を同等に、レビュワーと runner が判定時の有効な最新指示として扱う。鍵の新規配置・権限追加はしない。
 
 ## 方針
 
-- 受容の記録は、封印済み Conditions【承認】（本人経路由来）の札 `所見受容: <owner>/<repo>#<N>@<head> <run-id> <所見キー> sig:<署名>` に限る。`<run-id>` は本人が読んだレビューの run、`<所見キー>` はその回の 1 件の所見（blocking 成果物に runner が書く）。
-- 本人の証明は署名: hermes-agent Pod だけが持つ SSH 鍵で票ID・PR・head・run・キーを署名し、runner は自分の環境変数が指す読み取り専用の allowed-signers で検証する。`conditions add` の worker 拒否は外せる環境変数だけなので、封印・由来だけでは本人と見なさない（arch#16160 の 2 回目レビュー）。設定が無ければ受容の経路は無効。
-- 受容の範囲: 同じ PR・審査した head が札の head で始まる・`[prior:Hn]` だけの札で、全 Hn が同じ head・**文字どおり同じ位置**（何も切り落とさない）の過去所見、かつ 1 つの Hn が札の run の札のキーの所見そのもの。同じ回・同じファイルの別所見、同じ head の後の回で初めて出た所見は受容しない。
-- コミット時に Conditions コマンドと同じ票ロックの中で札を読み直し、取消・書き換えがあればその PR を P0/P1 不合格に戻す。
-- P0/P1 が全部受容済みのときだけ codex-review を通す。1 件でも外れたら従来どおり止める。
-- 変えないもの: 審査文面と重大度、判定不能、CI・mergeability・draft・head 一致・ブランチ保護・マージ操作。
-- 監査: `-owner-accepted.md` 成果物、ゲート結果 `:owner-accepted`、pass-note、Notes の review-findings 記録「レビュー本人受容で通過」。
+- 本人指示 = Conditions【承認】で、由来が本人経路（hermes-agent / owner / boxp）かつ本人の返信（reply_id / event）を指し、封印どおりのもの。既存の引き継ぎ先承認（`handoff-basis`）と同じ信頼の根で、広げも狭めもしない。本人直接とコハコ取次は同じ重み。返信を指さないコハコの【承認】（独自提案）・worker の追記・【制約】【要確認】・Notes は本人指示ではない。
+- 札: `所見受容: <owner>/<repo>#<N>@<head> <run-id> <所見キー>`（署名は廃止）。
+- 最新の有効な指示が勝つ: 同じ札について CD 番号順で最後が受容のときだけ有効。【取消】（置換による訂正を含む）や、どの由来でも `所見受容取消: <同じ札>` は取消（fail-closed）。取消後に本人返信つきの新しい【承認】で再受容できる。
+- 受容の範囲・全件受容のときだけ通す・コミット時の票ロック内読み直し・監査記録は旧案のまま。
+- レビュワーにも同じ決まり（執筆者と発信元の区別・同じ重み・最新優先・独自提案/worker 追記の除外）を TASK CONTEXT の 1 段落で渡す。審査文面 v3 は変えない。
+- 変えないもの: 審査文面と重大度、判定不能、CI・mergeability・draft・head 一致・マージ操作、GitHub の ruleset（PR 必須・`status-check` 必須）。
 
 ## 手順
 
-1. 仕様: vault `Projects/task-board-review-owner-acceptance/spec.md`（proposal）。Lean / TLA+ は使わない（判定は純関数 1 つ。コミット時の読み直しは TLA+ 検査済みの引き継ぎコミットと同じ「票ロック内で読む」形を再利用）。
-2. テスト: `tests/codex-workspace/task-board-review-owner-acceptance-test.bb`（仕様の例の表から期待値を取り、実装前に失敗を確認）。
-3. 実装: `task_board_runner.bb` の `owner-accepted-findings-basis` / `owner-accepted-findings` / `run-codex-review!` / `review-gate!` / `review-findings-entries`。
-4. 隔離検証: 偽の codex / gh で `run-codex-review!` と `review-gate!` を通し、既存のレビュー系テストに回帰が無いことを確認。
+1. 仕様: vault `Projects/task-board-review-owner-acceptance/spec.md`（proposal）を新方針で書き直す。Lean / TLA+ は使わない（最新優先も 1 回読んだ票の CD 番号だけで決まる純関数。コミット時の読み直しは TLA+ 検査済みの引き継ぎコミットと同じ形）。
+2. テスト: `tests/codex-workspace/task-board-review-owner-acceptance-test.bb` を仕様の例から書き直し、旧 runner で失敗することを確認。
+3. 実装: 署名検証を外し、`owner-accepted-findings-basis`（由来・返信・最新優先）、`owner-acceptance-latest-in-force?`、`review-context-owner-instruction-sentence` を足す。
+4. 隔離検証: 偽の codex / gh の e2e と、既存のレビュー系・引き継ぎ・todos テストの回帰確認。
 
 ## 承認範囲
 
-PR 作成と隔離検証まで（runner 側の検証のみ）。hermes-agent への署名鍵の配置と署名手順、runner への allowed-signers の読み取り専用マウントは秘密情報・権限の追加なので、この票の承認外として本人の判断を待つ（それまで受容の経路は無効）。共有 runner への本番反映（この PR のマージと codex-workspace の配備）と権限追加は BOXP-1034 の承認に含まれないため、本人の判断を待つ。
+実装と隔離検証まで。PR のマージと共有 runner への配備は本人の判断待ち（CD-01）。権限追加・新規鍵配置はしない（TD-01）。

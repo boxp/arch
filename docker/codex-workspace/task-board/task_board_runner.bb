@@ -4921,6 +4921,13 @@
         nil))
     (catch Exception _ nil)))
 
+(def review-context-owner-instruction-sentence
+  "BOXP-1034 (spec rule 6): whose instruction a ticket line is."
+  (str "Who wrote a ticket line does not decide whose instruction it is: Kohako (hermes-agent) usually writes the ticket from its exchanges with the Owner. "
+       "A Conditions or TODO item whose origin (由来) is an Owner path source (hermes-agent, owner, boxp) is the Owner's instruction, with the same weight whether the Owner wrote it or Kohako relayed it; "
+       "an 【承認】 counts only with the Owner's reply it came from (reply_id= or event=). When several items address the same thing, the latest one in force decides; 【取消】 is not in force. "
+       "Kohako's own proposal (an 【承認】 without that reply) and items from any other source (a worker's additions) are not the Owner's instructions.\n"))
+
 (defn review-context-prompt
   ([ctx] (review-context-prompt ctx (codex-review-criteria)))
   ([ctx criteria]
@@ -4943,6 +4950,8 @@
          "Open files read-only and only inside the current working directory when you need more detail; do not open other notes, the vault or home directories, and do not copy their contents into the output.\n"
          ;; BOXP-951: the sentence follows the criteria version.
          (get review-context-severity-sentence criteria (get review-context-severity-sentence "v1"))
+         ;; BOXP-1034: the same rule the runner applies to an Owner acceptance.
+         review-context-owner-instruction-sentence
          "If judging a point needs a document or premise that is missing, unreadable or not provided, do not pass it on assumption: add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n")))))
 
 ;; ---------------------------------------------------------------------------
@@ -5375,18 +5384,19 @@
 ;;
 ;; The review keeps reporting a P0 the Owner already accepted (the v3 wording
 ;; never lowers S1-S4 for ticket context), so the gate stopped on the same head
-;; again and again. An Owner-path 【承認】 the commands wrote and sealed may carry
-;;   `所見受容: owner/repo#N@<head> <run-id> <key> sig:<base64>`
+;; again and again. The acceptance is the Owner's latest instruction in force:
+;;   `所見受容: owner/repo#N@<head> <run-id> <key>`
+;; in a Conditions 【承認】 whose origin is the Owner path with the Owner's reply
+;; (`owner-derived?` + `owner-reply?`), the same rule and trust root as an Owner
+;; handoff (`handoff-basis`). Who typed the line does not matter: Kohako
+;; (hermes-agent) usually writes the ticket, and an instruction it relays from the
+;; Owner's reply weighs the same as one the Owner wrote. Kohako's own proposal
+;; (no reply) and any other source (a worker) are not the Owner's.
+;; Per token the latest item decides (`owner-acceptance-latest-in-force?`): a
+;; later 【取消】 of an item carrying it, or any later item carrying
+;; `所見受容取消: <same token>`, withdraws it; a later acceptance restores it.
 ;; <key> names one finding of the review <run-id> the Owner read (its
-;; `owner-acceptance-key`, shown in that review's blocking artifact), and <sig> is
-;; an SSH signature (namespace `owner-acceptance-namespace`) of
-;; `owner-acceptance-message` made with a key only the Owner path holds (the
-;; hermes-agent Pod), checked against the allowed-signers file named by the
-;; runner's own CODEX_TASK_BOARD_OWNER_ACCEPTANCE_SIGNERS, which has to be
-;; read-only for the runner (a mounted ConfigMap). Without that file nothing is
-;; accepted: the Conditions commands only refuse a worker's 【承認】 by an
-;; environment variable it can unset, so the seal alone never proves the Owner
-;; (codex review of arch#16160).
+;; `owner-acceptance-key`, shown in that review's blocking artifact).
 ;; A blocking finding is accepted only for that PR, a reviewed head starting with
 ;; <head>, when it is tagged [prior:Hn] only, every Hn was seen at the same head at
 ;; exactly the same location (the raw `path:line` text; nothing is cut off, so
@@ -5396,11 +5406,12 @@
 ;; The runner reads the acceptance again under the ticket guard at the commit
 ;; (`recheck-owner-acceptance`), so a withdrawal before the commit wins.
 
-(def owner-acceptance-namespace "codex-task-board-owner-acceptance")
-(def owner-acceptance-principal "owner-acceptance")
+(def owner-acceptance-token-body
+  "owner/repo#N@<head> <run-id> <key>"
+  "([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\\d+)@([0-9a-fA-F]{7,40})(?![0-9a-zA-Z])[ \\t]+(\\d{8}T\\d{6}Z-[0-9a-f][0-9a-f-]{7,63})[ \\t]+([0-9a-f]{16})(?![0-9a-zA-Z])")
 
-(def owner-acceptance-token-re
-  #"所見受容[:：][ \t]*([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)@([0-9a-fA-F]{7,40})(?![0-9a-zA-Z])[ \t]+(\d{8}T\d{6}Z-[0-9a-f][0-9a-f-]{7,63})[ \t]+([0-9a-f]{16})[ \t]+sig:([A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])")
+(def owner-acceptance-token-re (re-pattern (str "所見受容[:：][ \\t]*" owner-acceptance-token-body)))
+(def owner-acceptance-revoke-re (re-pattern (str "所見受容取消[:：][ \\t]*" owner-acceptance-token-body)))
 
 (defn owner-acceptance-location
   "The raw location of a finding, whitespace runs folded; nothing is cut off."
@@ -5419,80 +5430,59 @@
          (map #(format "%02x" (bit-and 0xff %)))
          (apply str))))
 
-(defn owner-acceptance-message
-  "What the Owner path signs: the ticket, PR, head, review run and finding key."
-  [ticket-id {:keys [pr head run key]}]
-  (str "codex-task-board owner acceptance v1\nticket: " ticket-id "\npr: " pr "\nhead: " head
-       "\nrun: " run "\nkey: " key "\n"))
+(defn owner-acceptance-latest-in-force?
+  "Pure (spec rule 1b). `events` are [n kind] for one token, n the CD number and
+  kind :accept or :revoke. In force only when the latest event is an acceptance;
+  a withdrawal at the same number wins."
+  [events]
+  (let [latest (fn [k] (reduce max -1 (keep (fn [[n kind]] (when (= k kind) n)) events)))
+        a (latest :accept)]
+    (and (>= a 0) (> a (latest :revoke)))))
 
-(defn owner-acceptance-signers
-  "The allowed-signers file from the runner's own environment, only when neither
-  the file nor its directory can be written by this process (fail-closed)."
-  ([] (owner-acceptance-signers (System/getenv "CODEX_TASK_BOARD_OWNER_ACCEPTANCE_SIGNERS")))
-  ([p]
-  (try
-    (when-let [p (not-empty (str p))]
-      (let [path (fs/path p)
-            real (when (fs/exists? path) (fs/real-path path))]
-        (when (and real (fs/regular-file? real)
-                   (not-any? #(fs/writable? %) (distinct (keep identity [path real (fs/parent (fs/absolutize path)) (fs/parent real)]))))
-          (str real))))
-    (catch Exception _ nil))))
-
-(defn owner-acceptance-signature-ok?
-  "Whether `sig` (the base64 body of an SSH signature) verifies `message` for the
-  Owner-acceptance principal and namespace against `signers`."
-  [signers message sig]
-  (when (and signers (seq sig))
-    (let [dir (fs/create-temp-dir {:prefix "owner-acceptance"})
-          sig-file (fs/path dir "sig")]
-      (try
-        (spit (str sig-file) (str "-----BEGIN SSH SIGNATURE-----\n"
-                                  (str/join "\n" (map #(apply str %) (partition-all 70 sig)))
-                                  "\n-----END SSH SIGNATURE-----\n"))
-        (let [proc (-> (ProcessBuilder. ^java.util.List ["ssh-keygen" "-Y" "verify" "-f" signers "-I" owner-acceptance-principal
-                                                          "-n" owner-acceptance-namespace "-s" (str sig-file)])
-                       (.redirectErrorStream true)
-                       (.start))]
-          (with-open [in (.getOutputStream proc)] (.write in (.getBytes ^String message "UTF-8")))
-          (slurp (.getInputStream proc))
-          (if (.waitFor proc 20 java.util.concurrent.TimeUnit/SECONDS)
-            (zero? (.exitValue proc))
-            (do (.destroyForcibly proc) false)))
-        (catch Exception e
-          (log! (str "owner acceptance: signature check failed: " (.getMessage e)))
-          false)
-        (finally (fs/delete-tree dir))))))
+(defn- owner-acceptance-tokens [re text]
+  (for [[_ repo number h run key] (re-seq re (str text))
+        :let [pr (canonical-pr-id (str "https://github.com/" repo "/pull/" number))]
+        :when pr]
+    {:pr pr :head (str/lower-case h) :run run :key key}))
 
 (defn owner-accepted-findings-basis
-  "Every `所見受容:` token of a usable Owner approval in the ticket's Conditions whose
-  signature verifies for `ticket-id`: [{:cd :pr :head :run :key}]. Usable as for
-  `handoff-basis`: the ticket is sealed, the item has no condition or seal problem,
-  it is an 【承認】 from the Owner path with the Owner's reply. Anything else
-  (constraints, cancelled, hand-edited, Notes, unsigned or no signers) is never a basis."
-  [ticket-id text]
-  (let [signers (owner-acceptance-signers)]
-    (if-not (and signers @todo-module-loaded? (string? text) (seq (str ticket-id)))
-      []
-      (let [parse (resolve 'task-board-todos/parse-conditions)
-            problems (resolve 'task-board-todos/condition-problems)
-            seal-problems (resolve 'task-board-todos/seal-problems)
-            sealed (resolve 'task-board-todos/sealed)
-            owner-path? (resolve 'task-board-todos/owner-derived?)
-            owner-reply? (resolve 'task-board-todos/owner-reply?)
-            conditions (parse text)]
-        (if-not (sealed text)
-          []
-          (let [bad (set (map #(first (str/split % #":" 2))
-                              (concat (problems conditions) (seal-problems text conditions))))]
-            (vec (for [c conditions
-                       :when (and (= :approval (:kind c)) (owner-path? c) (owner-reply? c)
-                                  (not (contains? bad (:id c))))
-                       [_ repo number h run key sig] (re-seq owner-acceptance-token-re (str (:text c)))
-                       :let [pr (canonical-pr-id (str "https://github.com/" repo "/pull/" number))
-                             b {:pr pr :head (str/lower-case h) :run run :key key}]
-                       :when (and pr (owner-acceptance-signature-ok? signers (owner-acceptance-message ticket-id b) sig))]
-                   (assoc b :cd (:id c))))))))))
+  "Every acceptance token whose latest Owner instruction in the ticket's Conditions
+  is an acceptance in force: [{:cd :pr :head :run :key}], :cd the item that made it.
+  An acceptance counts as for `handoff-basis`: the ticket is sealed, the item has no
+  condition or seal problem, it is an 【承認】 from the Owner path with the Owner's
+  reply. A withdrawal counts from any item, as written (fail-closed)."
+  [text]
+  (if-not (and @todo-module-loaded? (string? text))
+    []
+    (let [parse (resolve 'task-board-todos/parse-conditions)
+          problems (resolve 'task-board-todos/condition-problems)
+          seal-problems (resolve 'task-board-todos/seal-problems)
+          sealed (resolve 'task-board-todos/sealed)
+          owner-path? (resolve 'task-board-todos/owner-derived?)
+          owner-reply? (resolve 'task-board-todos/owner-reply?)
+          conditions (parse text)]
+      (if-not (sealed text)
+        []
+        (let [bad (set (map #(first (str/split % #":" 2))
+                            (concat (problems conditions) (seal-problems text conditions))))
+              ;; an unreadable line has no place in the order: its withdrawal is the latest
+              number (fn [c] (or (some-> (re-matches #"CD-(\d+)" (str (:id c))) second parse-long) Long/MAX_VALUE))
+              events (concat
+                      (for [c conditions
+                            :when (and (= :approval (:kind c)) (owner-path? c) (owner-reply? c)
+                                       (not (contains? bad (:id c))))
+                            b (owner-acceptance-tokens owner-acceptance-token-re (:text c))]
+                        [b (number c) :accept (:id c)])
+                      (for [c conditions
+                            :when (= :cancelled (:kind c))
+                            b (owner-acceptance-tokens owner-acceptance-token-re (:text c))]
+                        [b (number c) :revoke (:id c)])
+                      (for [c conditions
+                            b (owner-acceptance-tokens owner-acceptance-revoke-re (:text c))]
+                        [b (number c) :revoke (:id c)]))]
+          (vec (for [[b es] (sort-by (comp pr-str key) (group-by first events))
+                     :when (owner-acceptance-latest-in-force? (map (fn [[_ n kind]] [n kind]) es))]
+                 (assoc b :cd (last (last (sort-by second (filter #(= :accept (nth % 2)) es))))))))))))
 
 (defn- head-compatible? [a b]
   (let [a (some-> a str str/lower-case) b (some-> b str str/lower-case)]
@@ -5542,7 +5532,7 @@
   (try
     (when (and (seq (str ticket-id)) (fs/regular-file? (ticket-path ticket-id)))
       (owner-accepted-findings {:pr-url pr-url :head head :blocking blocking :history history
-                                :basis (owner-accepted-findings-basis ticket-id (slurp (str (ticket-path ticket-id))))}))
+                                :basis (owner-accepted-findings-basis (slurp (str (ticket-path ticket-id))))}))
     (catch Exception e
       (log! (str "owner acceptance: unreadable, not used: " (.getMessage e)))
       nil)))
@@ -5661,8 +5651,8 @@
                       ;; failure is what the gate becomes when the acceptance is withdrawn
                       ;; before the commit (`recheck-owner-acceptance`).
                       (spit (str path) (str "Blocking codex review findings (P0/P1):\n" (str/join "\n" lines) "\n"
-                                            ;; BOXP-1034: what the Owner path signs to accept one of them.
-                                            "\nOwner acceptance keys (run " (fs/file-name run-dir) "; 所見受容: owner/repo#N@<head> <run-id> <key> sig:<signature>):\n"
+                                            ;; BOXP-1034: what an Owner acceptance names.
+                                            "\nOwner acceptance keys (run " (fs/file-name run-dir) "; the Owner path accepts one in a Conditions 【承認】 with 所見受容: owner/repo#N@<head> <run-id> <key>):\n"
                                             (str/join "" (map #(str "- " (owner-acceptance-key %) " " (:severity %) " | " (:location %) "\n") blocking))))
                       (let [failure {:ok? false :gate :codex-review :failure-kind :findings :url pr-url :retryable? true
                                      :fingerprint-key (str/join "\n" (sort (distinct (map review-finding-identity lines))))
@@ -5939,7 +5929,7 @@
       (let [basis (try (when (and @todo-module-loaded? (fs/regular-file? (ticket-path ticket-id)))
                          (let [text (with-ticket-command-lock ticket-id #(slurp (str (ticket-path ticket-id))))]
                            (set (map #(select-keys % [:pr :head :run :key])
-                                     (owner-accepted-findings-basis ticket-id text)))))
+                                     (owner-accepted-findings-basis text)))))
                        (catch Exception e
                          (log! (str "owner acceptance recheck: unreadable: " (.getMessage e)))
                          nil))
