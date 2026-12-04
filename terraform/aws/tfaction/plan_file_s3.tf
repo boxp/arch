@@ -1,5 +1,6 @@
 # BOXP-978 TD-02: private store of the Terraform plan files (tfaction plan_file_s3).
 # Spec: Obsidian Projects/arch-required-ci-migration/spec.md section 10 (R16-R21).
+# Since TD-03 (root plan_file_s3) this target's own plan is also stored in this bucket; manual recovery is spec R30.
 # tfaction stores plan.out here instead of the public GitHub Artifacts and uploads
 # only a non-secret metadata file (bucket, key, SHA-256, summary) to the Artifacts.
 # The plan role can be assumed from any PR branch and has ReadOnlyAccess, so the
