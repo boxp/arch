@@ -17577,6 +17577,33 @@
                                 (when (:ticket out) (write-lines! tpath (:ticket out)))
                                 (when (:board out) (write-lines! bpath (:board out))))
                               (dissoc out :board :ticket))))))))))))
+   ;; 段 2b-3a: move. The same locks and checks as edit; the function gets a new rev and
+   ;; whether the ticket run lock exists (read under the locks). Ticket first, then board;
+   ;; a retry of the same op id finds the op mark in Notes and writes only the board.
+   :move! (fn [ticket-id f]
+            (binding [*fail-throws?* true]
+              (locking (ticket-mutex ticket-id)
+                (locking board-mutex
+                  (with-vault-writer-lock
+                   (fn []
+                     (with-ticket-file-lock
+                      ticket-id
+                      (fn []
+                        (let [bpath (board-path)
+                              tpath (ticket-path ticket-id)
+                              copy? (resolve 'home-apply/conflict-copy?)]
+                          (cond
+                            (or (copy? bpath) (copy? tpath)) @(resolve 'home-apply/conflict-copy-held)
+                            (not (fs/exists? tpath)) {:result :rejected :reason "no_ticket"}
+                            :else
+                            (let [out (f {:board (vec (read-lines bpath))
+                                          :ticket (vec (read-lines tpath))
+                                          :date (today) :rev (new-rev)
+                                          :running? (fs/exists? (lock-path ticket-id))})]
+                              (when (= :applied (:result out))
+                                (when (:ticket out) (write-lines! tpath (:ticket out)))
+                                (when (:board out) (write-lines! bpath (:board out))))
+                              (dissoc out :board :ticket))))))))))))
    ;; 段 2b-2b: create. Board mutex, vault writer lock, then the board file lock the helper's
    ;; with-board-lock takes (task_board_todos with-lock), so a helper `create` in this pod
    ;; numbers after us. The ticket file is created only when absent (never overwritten).

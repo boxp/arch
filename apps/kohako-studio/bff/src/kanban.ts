@@ -332,6 +332,10 @@ const sectionTextOk = (s: unknown): s is string =>
 export const CREATE_LANES = ['Backlog', 'Ready', 'Blocked'] as const
 const CREATE_LOCKED_LANES = ['In Progress', 'Waiting', 'Done']
 const APPLIED_TICKET = /^BOXP-\d{1,6}$/
+/** 段 2b-3a: 列の移動は Backlog・Ready・Blocked・Done の間だけ（担当が本人の票かは runner が確かめる）。 */
+export const MOVE_LANES = ['Backlog', 'Ready', 'Blocked', 'Done'] as const
+const MOVE_LOCKED_LANES = ['In Progress', 'Waiting']
+export const MOVE_REASONS = ['unneeded', 'moved', 'other'] as const
 
 export type ApplyBody =
   | { op: 'reorder'; op_id: string; lane: string; line: string; before: string | null }
@@ -344,6 +348,16 @@ export type ApplyBody =
       summary: string
     }
   | { op: 'note'; op_id: string; ticket: string; text: string }
+  | {
+      op: 'move'
+      op_id: string
+      ticket: string
+      lane: (typeof MOVE_LANES)[number]
+      line: string
+      to: (typeof MOVE_LANES)[number]
+      close?: 'completed' | 'cancelled'
+      reason?: (typeof MOVE_REASONS)[number]
+    }
   | {
       op: 'edit'
       op_id: string
@@ -439,6 +453,32 @@ export function validateApply(
       },
     }
   }
+  if (r.op === 'move') {
+    if (typeof r.ticket !== 'string' || !TICKET_ID.test(r.ticket)) return bad
+    if (typeof r.lane !== 'string' || typeof r.to !== 'string') return bad
+    if (MOVE_LOCKED_LANES.includes(r.lane) || MOVE_LOCKED_LANES.includes(r.to))
+      return { ok: false, reason: 'lane_locked' }
+    const lanes = MOVE_LANES as readonly string[]
+    if (!lanes.includes(r.lane) || !lanes.includes(r.to) || r.lane === r.to) return bad
+    if (typeof r.line !== 'string' || !r.line.trim() || r.line.includes('\n')) return bad
+    const closeOk =
+      r.to === 'Done'
+        ? (r.close === 'completed' && r.reason === undefined) ||
+          (r.close === 'cancelled' && (MOVE_REASONS as readonly unknown[]).includes(r.reason))
+        : r.close === undefined && r.reason === undefined
+    if (!closeOk) return bad
+    const body: Extract<ApplyBody, { op: 'move' }> = {
+      op: 'move',
+      op_id: r.op_id,
+      ticket: r.ticket,
+      lane: r.lane as (typeof MOVE_LANES)[number],
+      line: r.line,
+      to: r.to as (typeof MOVE_LANES)[number],
+    }
+    if (r.close !== undefined) body.close = r.close as 'completed' | 'cancelled'
+    if (r.reason !== undefined) body.reason = r.reason as (typeof MOVE_REASONS)[number]
+    return { ok: true, body }
+  }
   if (r.op === 'note') {
     if (typeof r.ticket !== 'string' || !TICKET_ID.test(r.ticket)) return bad
     if (typeof r.text !== 'string' || !r.text.trim() || r.text.length > 4000) return bad
@@ -447,7 +487,8 @@ export function validateApply(
   return bad
 }
 
-const RESULTS = ['applied', 'conflict', 'held', 'rejected']
+// 段 2b-3a: busy（その票の run が動いている）も 200 で返る。
+const RESULTS = ['applied', 'conflict', 'held', 'busy', 'rejected']
 /** URL と token（16 文字以上）の両方がある時だけ開く。無ければ undefined（閲覧のみ）。 */
 export function createKanbanApply(opts: { url: string; token: string; fetch: typeof fetch }) {
   if (!opts.url || opts.token.length < 16) return undefined
