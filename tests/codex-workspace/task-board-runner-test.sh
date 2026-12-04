@@ -1420,9 +1420,9 @@ test_lifecycle_commit_only_by_lock_owner() {
   PATH="${bin}:$PATH" FAKE_STATE="${state}" FAKE_TAKEOVER="BOXP-9101=replace,BOXP-9102=remove" \
     CODEX_TASK_BOARD_OWNER_ID=runner-a CODEX_TASK_BOARD_RUNNER_INSTANCE_ID=runner-a-1 \
     run_tick "${vault}" "${state}" env >"${tmp}/tick.out" 2>&1 || {
-    cat "${tmp}/tick.out" >&2
-    fail "tick failed"
-  }
+      cat "${tmp}/tick.out" >&2
+      fail "tick failed"
+    }
 
   # R2-R4: the run that lost its lock neither completes nor touches the new owner's lock.
   assert_lock_lost_run_left_ticket_alone "${vault}" "${state}" BOXP-9101
@@ -1456,9 +1456,9 @@ test_lock_lost_failure_does_not_block() {
     CODEX_TASK_BOARD_TEST_FORCE_RUNNER_EXCEPTION=true \
     CODEX_TASK_BOARD_OWNER_ID=runner-a CODEX_TASK_BOARD_RUNNER_INSTANCE_ID=runner-a-1 \
     run_tick "${vault}" "${state}" env >"${tmp}/tick.out" 2>&1 || {
-    cat "${tmp}/tick.out" >&2
-    fail "tick failed"
-  }
+      cat "${tmp}/tick.out" >&2
+      fail "tick failed"
+    }
 
   assert_lock_lost_run_left_ticket_alone "${vault}" "${state}" BOXP-9104
   assert_file_contains "${state}/locks/BOXP-9104.edn" ':owner-id "runner-b"'
@@ -4003,8 +4003,8 @@ test_stale_prune() {
   touch "${state}/lock-guards/BOXP-912.lock"
   : >"${tmp}/guard-probe-912"
   PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" GH_FAKE_LOCK_ON_SHA="$(cat "${tmp}/sha-912-1")" GH_FAKE_LOCK_ON_LOOKUP="${state}/locks/BOXP-912.edn" GH_FAKE_LOCK_CONTENT='{:ticket "BOXP-912" :run-id "20200105T000000Z"}' \
-  GH_FAKE_GUARD_PROBE_FILE="${state}/lock-guards/BOXP-912.lock" GH_FAKE_GUARD_PROBE_LOG="${tmp}/guard-probe-912" \
-  CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE=true run_prune "${vault}" "${state}" >"${out}"
+    GH_FAKE_GUARD_PROBE_FILE="${state}/lock-guards/BOXP-912.lock" GH_FAKE_GUARD_PROBE_LOG="${tmp}/guard-probe-912" \
+    CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE=true run_prune "${vault}" "${state}" >"${out}"
   [[ -f "${state}/locks/BOXP-912.edn" && -d "${ws}/BOXP-912/20200102T000000Z" ]] || fail "run inspected under guard after concurrent claim"
   if grep -q '^held$' "${tmp}/guard-probe-912"; then fail "ticket guard held after concurrent claim"; fi
   rm -f "${state}/locks/BOXP-912.edn"
@@ -6382,7 +6382,7 @@ DU
     echo keep >"$old/untracked"
     if [[ "$mode" == ro ]]; then echo blocker >"$tmp/state/metrics"; fi
     PATH="$tmp/bin:$PATH" GH_FAKE_KNOWN_SHAS="$tmp/known" CODEX_TASK_BOARD_WORKSPACE_METRICS="$([[ "$mode" == off ]] && echo off || echo on)" \
-    CODEX_TASK_BOARD_WORKSPACE_METRICS_MAX_MEASURE="$([[ "$mode" == zero ]] && echo 0 || echo 20)" \
+      CODEX_TASK_BOARD_WORKSPACE_METRICS_MAX_MEASURE="$([[ "$mode" == zero ]] && echo 0 || echo 20)" \
       run_prune "$tmp/vault" "$tmp/state" >"$tmp/prune" || fail "prune failed with metrics $mode"
     grep -o '^prune: summary deleted=[0-9]* stale-deleted=[0-9]* held=[0-9]* skipped=[0-9]* recent-runs=[0-9]* branches=[0-9]* empty-dirs=[0-9]*' "$tmp/prune" >"$tmp/summary-$mode"
     [[ -s "$tmp/summary-$mode" ]] || fail "no prune summary with metrics $mode"
@@ -7615,11 +7615,11 @@ test_outside_copy_reclaim() {
     esac
     local started=$SECONDS
     PATH="$([[ "$mode" == slow* ]] && echo "$tmp/bin:")$PATH" CODEX_TASK_BOARD_OUTSIDE_COPY_BUDGET_SECONDS="$([[ "$mode" == slow* ]] && echo 3 || echo 600)" \
-    CODEX_TASK_BOARD_GENERATED_RECLAIM="$([[ "$mode" == dryrun ]] && echo dry-run || echo on)" \
-    CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE=true CODEX_TASK_BOARD_OUTSIDE_COPY_RECLAIM="$([[ "$mode" == envoff ]] && echo off || echo on)" run_prune "$vault" "$state" >"$out" 2>&1 || {
-      cat "$out" >&2
-      fail "prune failed: $mode"
-    }
+      CODEX_TASK_BOARD_GENERATED_RECLAIM="$([[ "$mode" == dryrun ]] && echo dry-run || echo on)" \
+      CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE=true CODEX_TASK_BOARD_OUTSIDE_COPY_RECLAIM="$([[ "$mode" == envoff ]] && echo off || echo on)" run_prune "$vault" "$state" >"$out" 2>&1 || {
+        cat "$out" >&2
+        fail "prune failed: $mode"
+      }
     ledger="$state/metrics/outside-copy-reclaim-ledger.tsv"
     [[ "$mode" != slow* ]] || ((SECONDS - started < 11)) || {
       cat "$out" >&2

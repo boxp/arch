@@ -26,7 +26,7 @@ PATCH=$(realpath -e "$RIG/../kohako-full-v10k/anchor.patch")
 INPUT_LAYOUT=$(realpath -e "$INPUT_LAYOUT")
 LAYOUT_OUT=$(realpath -m "$OUT/layout")
 OUT_OUT=$(realpath -m "$OUT/out")
-inside() { case "$1/" in "$2"/*) return 0 ;; *) return 1 ;; esac }
+inside() { case "$1/" in "$2"/*) return 0 ;; *) return 1 ;; esac; }
 for target in "$LAYOUT_OUT" "$OUT_OUT"; do
   for input in "$INPUT_LAYOUT" "$SOURCE" "$P2L" "$GRADLE_CACHE" "$RIG" "$PATCH"; do
     if inside "$input" "$target"; then

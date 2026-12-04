@@ -162,9 +162,9 @@ for _ in $(seq 1 12); do
 done
 [ "$(jq -r .commit <<<"$after")" = "$rev" ] && [ "$(jq -r .status <<<"$after")" = success ] &&
   [ "$(jq -r .environment <<<"$after")" = production ] || {
-  echo "the live deployment is not bundle $rev: $(jq -c '{environment, status, commit}' <<<"$after")" >&2
-  exit 1
-}
+    echo "the live deployment is not bundle $rev: $(jq -c '{environment, status, commit}' <<<"$after")" >&2
+    exit 1
+  }
 
 echo "== after deploy: every entrance, and this deployment's own URL, must be behind Access"
 "$app_dir/scripts/access-check.sh" "${entrances[@]}" "$(jq -r .url <<<"$after")/" "$(jq -r .url <<<"$after")/rom/hitohako_gbc.gbc" \
