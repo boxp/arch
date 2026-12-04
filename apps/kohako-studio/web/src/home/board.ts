@@ -798,6 +798,15 @@ export function initBoard(opts: {
       menu.hidden = true
       more.setAttribute('aria-expanded', 'false')
     }
+    // S4・S10 は列の枠で切れないよう画面に固定して出す（幅 720px 以下は CSS で下からのシート）。
+    const place = () => {
+      if (window.innerWidth <= 720) return
+      const r = more.getBoundingClientRect()
+      const w = menu.offsetWidth
+      const h = menu.offsetHeight
+      menu.style.left = `${Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8))}px`
+      menu.style.top = `${Math.max(8, Math.min(r.bottom + 4, window.innerHeight - h - 8))}px`
+    }
     const doneView = () => {
       menu.replaceChildren()
       menu.setAttribute('role', 'dialog')
@@ -843,6 +852,7 @@ export function initBoard(opts: {
       acts.className = 'bmove-acts'
       acts.append(go, cancel)
       menu.append(h, group, n, acts)
+      place()
       group.querySelector<HTMLInputElement>('input:checked')?.focus()
     }
     const lanesView = () => {
@@ -880,6 +890,7 @@ export function initBoard(opts: {
         })
         menu.append(b)
       }
+      place()
       menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
     }
     if (mv.move) {
@@ -907,6 +918,8 @@ export function initBoard(opts: {
         menu.classList.remove('bmove')
         menu.setAttribute('role', 'menu')
         menu.removeAttribute('aria-label')
+        menu.style.left = ''
+        menu.style.top = ''
       }
       menu.hidden = !menu.hidden
       more.setAttribute('aria-expanded', String(!menu.hidden))
