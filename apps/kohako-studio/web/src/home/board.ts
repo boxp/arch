@@ -1,6 +1,15 @@
 import { must } from '../must'
 import { noteLinkElement, renderMarkdown } from './markdown'
 import { browserKV, type NoteRecord, noteStore } from './noteStore'
+import {
+  type EditField,
+  type EditTarget,
+  editBody,
+  editMessage,
+  editTarget,
+  PRIORITY_CHOICES,
+  titleCheck,
+} from './ticketEdit'
 
 /**
  * BOXP-982 段 1: 家の盤（閲覧のみ）。
@@ -268,7 +277,10 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     noteOp: NoteOp | null = null,
     // 送信中か（noteOp の票）と、いま画面にあるメモの欄（開き直すと作り直される）。
     noteSending = false,
-    noteField: { ticket: string; area: HTMLTextAreaElement; send: HTMLButtonElement } | null = null
+    noteField: { ticket: string; area: HTMLTextAreaElement; send: HTMLButtonElement } | null = null,
+    // 段 2b-1: 題名・優先度を送っている間か、題名の入力欄に残す文（conflict 等の後も開いたまま残す）。
+    editSaving = false,
+    titleDraft: { ticket: string; text: string } | null = null
   const cardTags = new Map<string, { text: string; until: number }>()
   // 票ごとのメモの下書き（失敗した文・書きかけの文）。欄を作り直しても戻せるように画面で覚えておく。
   const noteDrafts = new Map<string, string>()
@@ -694,6 +706,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     h.className = 'bt-title'
     h.textContent = t.title
     paneBody.append(head, h)
+    const target = writable && !isStale() ? editTarget(board, t.id) : null
+    if (target) paneBody.append(titleEdit(t.id, target))
     if (col?.name === 'Blocked' && t.fields.assignee === OWNER) {
       const ask = document.createElement('div')
       ask.className = 'bt-ask'
@@ -717,7 +731,13 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       dl.append(dt, dd)
     }
     field('列', col?.name ?? '―')
-    field('優先度', t.fields.priority ?? '―')
+    if (target?.priority) {
+      const dt = document.createElement('dt')
+      dt.textContent = '優先度'
+      const dd = document.createElement('dd')
+      dd.append(prioritySelect(t.id, target, target.priority))
+      dl.append(dt, dd)
+    } else field('優先度', t.fields.priority ?? '―')
     field('担当', t.fields.assignee ?? '担当なし')
     field('repo', t.fields.repo ?? '―')
     paneBody.append(dl)
@@ -725,6 +745,129 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     if (link) paneBody.append(link)
     for (const s of t.sections) paneBody.append(section(s.name, s.body, s.locked))
     if (writable) paneBody.append(noteForm(t.id))
+  }
+
+  // 段 2b-1: 題名・優先度を送る。結果の帯を出し、盤と票を読み直す。
+  async function sendEdit(id: string, target: EditTarget, field: EditField, to: string): Promise<boolean> {
+    const body = editBody(id, target, field, to, newOpId())
+    if (!body || editSaving) return false
+    if (isStale()) {
+      showBand('盤を取得できていません。古い情報のあいだは動かせません。', true)
+      return false
+    }
+    editSaving = true
+    showBand('保存中…', false)
+    const m = editMessage(id, field, await apply(body))
+    editSaving = false
+    // 題名は送った文のままなら入力欄を閉じる。書き足していれば残す（W-85）。
+    if (m.applied && field === 'title' && titleDraft?.ticket === id && titleDraft.text.trim() === to) titleDraft = null
+    showBand(m.text, m.alert)
+    await load()
+    if (openId === id) await openTicket(id)
+    return m.applied
+  }
+  function prioritySelect(id: string, target: EditTarget, current: string): HTMLSelectElement {
+    const sel = document.createElement('select')
+    sel.className = 'bt-priority'
+    const label = PRIORITY_CHOICES.find((c) => c.value === current)?.label ?? current
+    sel.setAttribute('aria-label', `優先度を変更（現在: ${label}）`)
+    if (!PRIORITY_CHOICES.some((c) => c.value === current)) {
+      const o = document.createElement('option')
+      o.value = current
+      o.textContent = current
+      sel.append(o)
+    }
+    for (const c of PRIORITY_CHOICES) {
+      const o = document.createElement('option')
+      o.value = c.value
+      o.textContent = c.label
+      sel.append(o)
+    }
+    sel.value = current
+    sel.disabled = editSaving
+    sel.addEventListener('change', () => {
+      const to = sel.value
+      if (to === current) return
+      sel.disabled = true
+      // 結果の後は票を開き直して欄を作り直す（applied 以外は今の値に戻る）。送らなかった時だけここで戻す。
+      void sendEdit(id, target, 'priority', to).then(() => {
+        if (sel.isConnected) {
+          sel.value = current
+          sel.disabled = editSaving
+        }
+      })
+    })
+    return sel
+  }
+  function titleEdit(id: string, target: EditTarget): HTMLElement {
+    const wrap = document.createElement('div')
+    wrap.className = 'bt-title-edit'
+    const startBtn = document.createElement('button')
+    startBtn.type = 'button'
+    startBtn.className = 'bt-edit'
+    startBtn.textContent = '編集'
+    startBtn.setAttribute('aria-label', '題名を編集')
+    const form = document.createElement('form')
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.setAttribute('aria-label', '題名')
+    const err = document.createElement('p')
+    err.className = 'bt-edit-error'
+    err.setAttribute('role', 'alert')
+    err.hidden = true
+    const save = document.createElement('button')
+    save.type = 'submit'
+    save.textContent = '保存'
+    const cancel = document.createElement('button')
+    cancel.type = 'button'
+    cancel.textContent = 'やめる'
+    const row = document.createElement('div')
+    row.className = 'bt-edit-row'
+    row.append(save, cancel)
+    form.append(input, err, row)
+    const show = (editing: boolean) => {
+      startBtn.hidden = editing
+      form.hidden = !editing
+    }
+    const draft = titleDraft?.ticket === id ? titleDraft.text : null
+    input.value = draft ?? target.title
+    show(draft !== null)
+    save.disabled = editSaving
+    startBtn.addEventListener('click', () => {
+      input.value = target.title
+      err.hidden = true
+      show(true)
+      input.focus()
+    })
+    cancel.addEventListener('click', () => {
+      titleDraft = null
+      err.hidden = true
+      show(false)
+    })
+    input.addEventListener('input', () => {
+      titleDraft = { ticket: id, text: input.value }
+    })
+    form.addEventListener('submit', (e) => {
+      e.preventDefault()
+      const c = titleCheck(input.value, target.title)
+      if (c.kind === 'error') {
+        err.textContent = c.text
+        err.hidden = false
+        return
+      }
+      err.hidden = true
+      if (c.kind === 'same') {
+        titleDraft = null
+        show(false)
+        return
+      }
+      // 結果が返るまでと applied 以外では、自分の文を残す（W-85）。
+      titleDraft = { ticket: id, text: input.value }
+      save.disabled = true
+      void sendEdit(id, target, 'title', c.to)
+    })
+    wrap.append(startBtn, form)
+    return wrap
   }
 
   function noteForm(id: string): HTMLElement {
@@ -842,6 +985,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   }
   function closeTicket() {
     openId = undefined
+    titleDraft = null
     ticketSeq++
     pane.hidden = true
     panel.classList.remove('with-ticket')

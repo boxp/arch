@@ -112,3 +112,10 @@ body.reduce-motion .board{animation:none}
 .bt-note-left ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
 .bt-note-left li{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border:1px dashed #e3d8ef;border-radius:10px}
 .bt-note-left li span{flex:1 1 100%;white-space:pre-wrap;word-break:break-word}
+/* 段 2b-1: 題名・優先度の編集 */
+.bt-title-edit{margin:-6px 0 10px}
+.bt-title-edit form{display:grid;gap:6px}
+.bt-title-edit input{font:inherit;font-size:1rem;padding:6px 8px;border:1px solid var(--line,#d8cfe6);border-radius:8px}
+.bt-edit-row{display:flex;gap:8px}
+.bt-edit-error{margin:0;color:#b0305a;font-size:.8rem}
+.bt-priority{font:inherit;font-size:.85rem}
