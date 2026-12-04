@@ -18,6 +18,15 @@ const GROUP: Record<string, IncidentGroup> = {
   Resolved: 'resolved',
 }
 const RULES_COLUMN = 'Incident Board'
+const groupOf = (lane: string): IncidentGroup => (Object.hasOwn(GROUP, lane) ? GROUP[lane] : 'active')
+
+/** コードブロックの開閉（``` と ~~~。閉じは開きと同じ文字で同じ長さ以上）。fence を返す。 */
+export function fenceStep(fence: string | null, line: string): string | null {
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+  if (!m) return fence
+  if (fence === null) return m[1][0] === '`' && m[2].includes('`') ? null : m[1]
+  return m[1][0] === fence[0] && m[1].length >= fence.length && m[2].trim() === '' ? null : fence
+}
 
 export type IncidentCard = {
   id: string
@@ -36,14 +45,15 @@ export function parseIncidentBoard(text: string): { cards: IncidentCard[]; unrea
   const cards: IncidentCard[] = [],
     unreadable: string[] = []
   let lane: string | null = null,
-    fence = false,
+    fence: string | null = null,
     settings = false
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trimEnd()
     if (line.startsWith('%% kanban:settings')) settings = true
     if (settings) continue
-    if (line.startsWith('```')) fence = !fence
-    if (fence) continue
+    const wasFence = fence
+    fence = fenceStep(fence, line)
+    if (wasFence !== null || fence !== null) continue
     const h = /^## (.+)$/.exec(line)
     if (h) {
       lane = h[1].trim()
@@ -60,7 +70,7 @@ export function parseIncidentBoard(text: string): { cards: IncidentCard[]; unrea
       id: m[1],
       title: m[2].trim() || m[1],
       lane,
-      group: GROUP[lane] ?? 'active',
+      group: groupOf(lane),
       status: tag('status'),
       severity: tag('severity'),
       service: tag('service'),
@@ -71,17 +81,18 @@ export function parseIncidentBoard(text: string): { cards: IncidentCard[]; unrea
 
 /** frontmatter の `key: value` だけ（入れ子・複数行は読まない）。空の値は null。 */
 export function frontmatter(text: string): { front: Record<string, string | null>; rest: string } {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)
-  if (!m) return { front: {}, rest: text }
+  const t = text.startsWith('\uFEFF') ? text.slice(1) : text
+  const m = /^---\r?\n(?:([\s\S]*?)\r?\n)?---(?:\r?\n|$)/.exec(t)
+  if (!m) return { front: {}, rest: t }
   const front: Record<string, string | null> = {}
-  for (const line of m[1].split(/\r?\n/)) {
+  for (const line of (m[1] ?? '').split(/\r?\n/)) {
     const kv = /^([A-Za-z_][A-Za-z0-9_-]*):(.*)$/.exec(line)
     if (!kv) continue
     let v = kv[2].trim()
     if (/^".*"$/.test(v) || /^'.*'$/.test(v)) v = v.slice(1, -1)
     front[kv[1]] = v === '' ? null : v
   }
-  return { front, rest: text.slice(m[0].length) }
+  return { front, rest: t.slice(m[0].length) }
 }
 
 export type IncidentItem = IncidentCard & {
@@ -124,13 +135,15 @@ export function parseIncident(id: string, text: string): IncidentDetail {
   const kept: string[] = []
   let current: string[] | null = null,
     inCurrent = false,
-    fence = false
+    fence: string | null = null
+  const own = new RegExp(`^${id}:\\s*`)
   for (const line of lines) {
-    if (line.startsWith('```')) fence = !fence
-    if (!fence) {
+    const wasFence = fence
+    fence = fenceStep(fence, line)
+    if (wasFence === null && fence === null) {
       const h1 = /^# (.+)$/.exec(line)
       if (h1) {
-        if (title === id) title = h1[1].replace(new RegExp(`^${id}:\\s*`), '').trim() || id
+        if (title === id && own.test(h1[1])) title = h1[1].replace(own, '').trim() || id
         continue
       }
       const h2 = /^## (.+)$/.exec(line)
@@ -147,10 +160,11 @@ export function parseIncident(id: string, text: string): IncidentDetail {
   }
   const body = kept.join('\n').trim()
   const sections: string[] = []
-  fence = false
+  fence = null
   for (const line of body.split('\n')) {
-    if (line.startsWith('```')) fence = !fence
-    const h2 = !fence && /^## (.+)$/.exec(line)
+    const wasFence = fence
+    fence = fenceStep(fence, line)
+    const h2 = wasFence === null && fence === null && /^## (.+)$/.exec(line)
     if (h2) sections.push(h2[1].trim())
   }
   const cs = current?.join('\n').trim()

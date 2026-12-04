@@ -7,6 +7,8 @@ import {
   incidentTime,
   matchesIncident,
   rowLines,
+  incidentEnabled,
+  fenceStep,
   rowOpenPushes,
   switchCount,
 } from './incident'
@@ -79,6 +81,45 @@ describe('一覧の行', () => {
       '影響の解消を確認 11/30 10:00',
     ])
   })
+  it('Follow-up: 対応中と同じ開始（検知）と経過に加えて、影響の解消と再発防止', () => {
+    const f = row({
+      group: 'followup',
+      lane: 'Follow-up',
+      started: '2026-12-03T23:12:00Z',
+      impactResolved: '2026-11-30T01:00:00Z',
+      actionsOpen: 1,
+    })
+    expect(rowLines(f, now)).toEqual([
+      '開始 12/04 08:12（1 時間 34 分前）',
+      '影響の解消を確認 11/30 10:00',
+      '再発防止 残り 1 件',
+    ])
+    expect(rowLines({ ...f, started: null, detected: '2026-12-03T23:46:00Z' }, now)[0]).toBe(
+      '検知 12/04 08:46（1 時間 0 分前）',
+    )
+  })
+  it('切替を出すのは、一覧が正常に返った時か、設定済みで一時的に読めない時（incidents_unavailable）だけ', () => {
+    expect(incidentEnabled(200, { state: 'ok', items: [] })).toBe(true)
+    expect(incidentEnabled(503, { error: 'incidents_unavailable' })).toBe(true)
+    expect(incidentEnabled(503, { error: 'incidents_disabled' })).toBe(false)
+    expect(incidentEnabled(403, { error: 'forbidden' })).toBe(false)
+    expect(incidentEnabled(404, { error: 'not_found' })).toBe(false)
+    expect(incidentEnabled(401, null)).toBe(false)
+    expect(incidentEnabled(200, { error: 'x' })).toBe(false)
+    expect(incidentEnabled(0, null)).toBe(false)
+  })
+  it('コードブロック: ``` と ~~~、閉じは同じ文字で同じ長さ以上', () => {
+    const inside = (lines: string[]) => {
+      let f: string | null = null
+      return lines.map((l) => {
+        const was = f
+        f = fenceStep(f, l)
+        return was !== null || f !== null
+      })
+    }
+    expect(inside(['a', '~~~', '## x', '```', '~~~', 'b'])).toEqual([false, true, true, true, true, false])
+    expect(inside(['````', '```', 'x', '````', 'y'])).toEqual([true, true, true, true, false])
+  })
   it('Resolved: 解決', () => {
     expect(rowLines(row({ group: 'resolved', resolved: '2026-11-28T03:00:00Z' }), now)).toEqual(['解決 11/28 12:00'])
     expect(rowLines(row({ group: 'resolved' }), now)).toEqual([])
@@ -145,6 +186,18 @@ describe('リンクの行き先', () => {
     expect(a[0]).toMatchObject({ type: 'note', path: 'Incidents/Tickets/INC-12.md' })
     expect(parseInline('SINC-1 と INC-1x')).toEqual([{ type: 'text', text: 'SINC-1 と INC-1x' }])
     expect(parseInline('[[INC-3]]')[0]).toMatchObject({ type: 'note', path: 'Incidents/Tickets/INC-3.md' })
+  })
+  it('本文に直接書いた拡張子なしの票パスと、空白を含む障害の盤のパスもリンク', () => {
+    expect(parseInline('Incidents/Tickets/INC-12 を見る')[0]).toMatchObject({
+      type: 'note',
+      path: 'Incidents/Tickets/INC-12.md',
+    })
+    expect(parseInline('Incidents/Incident Board.md を見る')[0]).toMatchObject({
+      type: 'note',
+      path: 'Incidents/Incident Board.md',
+    })
+    expect(parseInline('Incidents/Tickets/INC-12.md')[0]).toMatchObject({ path: 'Incidents/Tickets/INC-12.md' })
+    expect(parseInline('xIncidents/Tickets/INC-1')[0]).toMatchObject({ type: 'text' })
   })
   it('Incident Board が使える時は #incident/INC-N、使えずノートが使える時はノートのプレビュー', () => {
     type E = { className: string; href: string; children: E[]; [k: string]: unknown }

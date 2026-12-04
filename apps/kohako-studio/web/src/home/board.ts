@@ -1800,6 +1800,8 @@ export function initBoard(opts: {
     if (!panel.hidden) place()
   })
   function open(ticket?: string, scrollTo?: number) {
+    // BOXP-1043: 盤を開く時は障害の面を隠す（popstate から直接呼ばれても両方が出ないように）。
+    opts.incidents?.hide()
     if (panel.hidden) {
       place()
       panel.hidden = false
@@ -1847,7 +1849,7 @@ export function initBoard(opts: {
     if (noteHash(location.hash)) return headUpdate(openId)
     // BOXP-1043: #incident・#incident/INC-N は Incident Board。盤の面を隠して、障害の面を開く。
     if (incidentHash(location.hash).open) return showIncidents()
-    opts.incidents?.hide()
+    // 障害の面はここでは隠さない。盤を開くなら open が、閉じるなら close が隠す（先に隠すと close が閉じ済みと見て board-open が残る）。
     const h = boardHash(location.hash)
     if (h.open) {
       // 同じ票を開いたままなら読み直さない（popstate と hashchange の両方から呼ばれる）。

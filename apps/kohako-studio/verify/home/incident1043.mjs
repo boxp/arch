@@ -111,6 +111,8 @@ const state = (page) =>
       detailScroll: q('#incident-detail-body')?.scrollTop ?? 0,
       ticketId: q('#board-ticket-body .bt-id')?.textContent ?? null,
       hist: history.length,
+      boardOpen: document.body.classList.contains('board-open'),
+      entryExpanded: q('#board-open').getAttribute('aria-expanded'),
     }
   })
 const waitDetail = (page, id) => page.waitForFunction((x) => document.querySelector('#incident-detail-body .ihead')?.textContent.startsWith(x) && document.querySelector('#incident-detail-body .bt-section'), id, { timeout: 10000 })
@@ -251,7 +253,24 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
     await page.waitForFunction(() => document.querySelector('#incident').hidden && !document.querySelector('#inbox').hidden, null, { timeout: 5000 })
     s = await state(page)
     check('x-back-to-inbox-with-draft', s.hash === '' && (await page.inputValue('#inbox-detail textarea')) === '書きかけ', s)
+    check('x-back-clears-open-state', !s.boardOpen && s.entryExpanded === 'false', s)
+    if (!mobile) {
+      // PC: 通知の盤リンク → 一覧の行 → × は一覧へ（受信箱まで戻らない）
+      await page.locator('#inbox-detail a.home-link[href="#incident"]').click()
+      await page.waitForSelector('#incident-list .irow[data-id="INC-9002"]', { timeout: 10000 })
+      await page.click('#incident-list .irow[data-id="INC-9002"]')
+      await waitDetail(page, 'INC-9002')
+      await page.click('#incident-detail-close')
+      await page.waitForFunction(() => document.querySelector('#incident-detail').hidden, null, { timeout: 5000 })
+      s = await state(page)
+      check('pc-notice-list-row-x-to-list', s.hash === '#incident' && s.incident && s.list && !s.inbox, s)
+      await page.click('#incident-close')
+      await page.waitForFunction(() => document.querySelector('#incident').hidden, null, { timeout: 5000 })
+      s = await state(page)
+      check('pc-notice-list-close-to-inbox', s.hash === '' && !s.boardOpen && s.entryExpanded === 'false', s)
+    }
     // 直接開く（再読み込み）: ‹ なし、× で一覧。見つからない
+    await page.goto('about:blank')
     await page.goto(`${base}#incident/INC-9002`)
     await waitDetail(page, 'INC-9002')
     s = await state(page)

@@ -263,3 +263,64 @@ it('口: 本人に一覧と詳細、検証用に合成だけ、ほかは 403、G
     for (const s of [on, off]) s.close()
   }
 })
+
+it('一覧: レーン名が constructor / __proto__ でも active（継承プロパティを拾わない）', () => {
+  const b = parseIncidentBoard(
+    [
+      '## constructor',
+      '- [ ] [[Incidents/Tickets/INC-8|INC-8: x]] #incident status::x severity::sev1 service::s',
+      '## __proto__',
+      '- [ ] [[Incidents/Tickets/INC-9|INC-9: y]] #incident status::y severity::sev1 service::s',
+    ].join('\n'),
+  )
+  expect(b.cards.map((c) => [c.id, c.group])).toEqual([
+    ['INC-8', 'active'],
+    ['INC-9', 'active'],
+  ])
+})
+
+it('詳細: 題名は `# INC-N: 題名` の H1 だけ。別の H1 しか無ければ番号', () => {
+  expect(parseIncident('INC-3', '# 調査メモ\n\n## Summary\n\nx\n').title).toBe('INC-3')
+  expect(parseIncident('INC-3', '# 調査メモ\n# INC-3: 本当の題名\n').title).toBe('本当の題名')
+})
+
+it('詳細: BOM 付き・空の frontmatter も frontmatter として扱い、本文に残さない', () => {
+  const d = parseIncident('INC-4', '﻿---\nstatus: resolved\ncommander: x\n---\n# INC-4: t\n## Summary\n')
+  expect([d.fields.status, d.body.includes('commander'), d.body.includes('---')]).toEqual(['resolved', false, false])
+  const e = parseIncident('INC-5', '---\n---\n# INC-5: t\n## Summary\n')
+  expect([e.title, e.body]).toEqual(['t', '## Summary'])
+})
+
+it('詳細: ~~~ のコードブロック内の見出しは節にも Current Status にもしない', () => {
+  const d = parseIncident(
+    'INC-6',
+    ['# INC-6: t', '## Summary', '~~~', '## Current Status', '## Fake', '```', '~~~', '## Impact'].join('\n'),
+  )
+  expect([d.currentStatus, d.sections]).toEqual([null, ['Summary', 'Impact']])
+})
+
+it('口: 405・404 の早期応答にも private, no-store（本人・検証用以外は手前の共通の 403・no-store）', async () => {
+  const s = createServer(
+    createApp({
+      authenticate: async (h) => (h.authorization as 'owner') ?? null,
+      g2Mode: 'write',
+    }),
+  )
+  await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve))
+  const go = (who: string, route: string, method = 'GET') =>
+    fetch(`http://127.0.0.1:${(s.address() as { port: number }).port}/kohako/api/v1/${route}`, {
+      method,
+      headers: { authorization: who },
+    })
+  try {
+    for (const [who, route, method, status] of [
+      ['owner', 'incidents', 'POST', 405],
+      ['owner', 'incidents/BOXP-1', 'GET', 404],
+    ] as const) {
+      const r = await go(who, route, method)
+      expect([r.status, r.headers.get('cache-control')]).toEqual([status, 'private, no-store'])
+    }
+  } finally {
+    s.close()
+  }
+})

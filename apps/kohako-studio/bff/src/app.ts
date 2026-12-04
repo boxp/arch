@@ -591,14 +591,14 @@ export function createApp(opts: {
       // BOXP-1043: Incident Board（閲覧のみ）。本人だけ。検証用の身元には合成の障害。ほかは 403。
       // ノートの読み取り口（段 2）で Incidents/Incident Board.md と Incidents/Tickets/INC-N.md だけを読む。
       if (route === 'incidents' || route.startsWith('incidents/')) {
-        if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
-        if (method !== 'GET') return json(405, { error: 'method_not_allowed' })
-        const one = /^incidents\/(INC-\d{1,6})$/.exec(route)
-        if (route !== 'incidents' && !one) return json(404, { error: 'not_found' })
         const priv = (status: number, data: unknown) => {
           res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'private, no-store' })
           res.end(JSON.stringify(data))
         }
+        if (principal !== 'owner' && principal !== 'verifier') return priv(403, { error: 'forbidden' })
+        if (method !== 'GET') return priv(405, { error: 'method_not_allowed' })
+        const one = /^incidents\/(INC-\d{1,6})$/.exec(route)
+        if (route !== 'incidents' && !one) return priv(404, { error: 'not_found' })
         const src =
           principal === 'verifier'
             ? syntheticIncidents(now)

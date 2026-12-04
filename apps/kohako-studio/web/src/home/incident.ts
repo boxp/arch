@@ -77,13 +77,11 @@ export function rowLines(x: IncidentRow, now: number): string[] {
   const startKey = x.started?.trim() ? 'started' : 'detected'
   const startRaw = startKey === 'started' ? x.started : x.detected
   const start = incidentTime(startRaw)
-  if (x.group === 'active') {
-    if (start) {
-      const ms = isoMs(startRaw)
-      out.push(`${startKey === 'started' ? '開始' : '検知'} ${start}${ms === null ? '' : `（${ago(now - ms)}）`}`)
-    }
-    return out
+  if (start) {
+    const ms = isoMs(startRaw)
+    out.push(`${startKey === 'started' ? '開始' : '検知'} ${start}${ms === null ? '' : `（${ago(now - ms)}）`}`)
   }
+  if (x.group === 'active') return out
   const ir = incidentTime(x.impactResolved)
   if (ir) out.push(`影響の解消を確認 ${ir}`)
   if (x.actionsOpen && x.actionsOpen > 0) {
@@ -107,6 +105,18 @@ export function switchCount(n: number | null): { text: string; zero: boolean } {
 export function matchesIncident(x: Pick<IncidentRow, 'id' | 'title' | 'service'>, query: string): boolean {
   const q = query.trim().toLowerCase()
   return !q || [x.id, x.title, x.service ?? ''].some((s) => s.toLowerCase().includes(q))
+}
+/** 切替を出すか。一覧が正常に返った時と、設定済みで一時的に読めない時（503 incidents_unavailable）だけ。 */
+export function incidentEnabled(status: number, data: Record<string, unknown> | null): boolean {
+  if (status === 200) return data?.state === 'ok' && Array.isArray(data.items)
+  return status === 503 && data?.error === 'incidents_unavailable'
+}
+/** コードブロックの開閉（``` と ~~~。閉じは開きと同じ文字で同じ長さ以上）。BFF の fenceStep と同じ。 */
+export function fenceStep(fence: string | null, line: string): string | null {
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+  if (!m) return fence
+  if (fence === null) return m[1][0] === '`' && m[2].includes('`') ? null : m[1]
+  return m[1][0] === fence[0] && m[1].length >= fence.length && m[2].trim() === '' ? null : fence
 }
 /** スマホ（幅 720px 以下）では一覧の行から開いた時も履歴を 1 つ積む。 */
 export const rowOpenPushes = (width: number) => width <= 720
@@ -142,7 +152,10 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
     openId: string | undefined,
     seq = 0,
     poll = 0,
-    tick = 0
+    tick = 0,
+    shownDetail: IncidentDetail | null = null,
+    // PC で一覧の行から開いた詳細（履歴は積まず、一覧の項目を置き換える）。× はこの詳細だけ閉じて一覧へ。
+    rowOpened: string | undefined
 
   const switches = () => Array.from(document.querySelectorAll<HTMLElement>('.board-switch'))
   function switchUpdate() {
@@ -272,7 +285,10 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
       }
       nodes.push(sec)
     }
+    const focused = (document.activeElement as HTMLElement | null)?.closest?.('.irow') as HTMLElement | null
+    const focusId = focused && list.contains(focused) ? focused.dataset.id : undefined
     list.replaceChildren(...nodes)
+    if (focusId) list.querySelector<HTMLElement>(`.irow[data-id="${CSS.escape(focusId)}"]`)?.focus({ preventScroll: true })
   }
 
   async function load() {
@@ -280,8 +296,7 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
       const r = await opts.call('incidents')
       const d = r.data as { state?: string; items?: IncidentRow[]; active?: number; unreadable?: string[] } | null
       const was = enabled
-      enabled =
-        r.status !== 403 && !(r.status === 503 && (d as { error?: string } | null)?.error === 'incidents_disabled')
+      enabled = incidentEnabled(r.status, r.data)
       if (setIncidentHome(enabled) || was !== enabled) refreshNoteLinks(document)
       if (r.status === 200 && d?.state === 'ok' && Array.isArray(d.items)) {
         const changed = items !== null && JSON.stringify(items) !== JSON.stringify(d.items)
@@ -291,6 +306,7 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
         lastOk = now()
         failed = false
         if (changed) live.textContent = '障害の一覧が更新されました'
+        if (shownDetail && shownDetail.id === openId) headText(shownDetail)
       } else failed = true
     } catch {
       failed = true
@@ -326,12 +342,20 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
     }
     return d
   }
+  const headLine = (t: IncidentDetail) => {
+    const lane = items?.find((x) => x.id === t.id)?.lane ?? t.fields.status ?? '―'
+    return [t.id, lane, t.fields.severity?.toUpperCase(), t.fields.service].filter(Boolean).join(' · ')
+  }
+  function headText(t: IncidentDetail) {
+    const head = detailBody.querySelector<HTMLElement>('.ihead')
+    if (head) head.textContent = headLine(t)
+  }
   function renderDetail(t: IncidentDetail) {
     const nodes: HTMLElement[] = []
+    shownDetail = t
     const head = document.createElement('p')
     head.className = 'bt-id ihead'
-    const lane = items?.find((x) => x.id === t.id)?.lane ?? t.fields.status ?? '―'
-    head.textContent = [t.id, lane, t.fields.severity?.toUpperCase(), t.fields.service].filter(Boolean).join(' · ')
+    head.textContent = headLine(t)
     const h = document.createElement('h2')
     h.className = 'bt-title'
     h.textContent = t.title
@@ -360,10 +384,11 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
     )
     // 本文は ## の節ごとに分けて出す（節へ飛ぶため）。
     const parts: { name: string | null; lines: string[] }[] = [{ name: null, lines: [] }]
-    let fence = false
+    let fence: string | null = null
     for (const line of t.body.split('\n')) {
-      if (line.startsWith('```')) fence = !fence
-      const m = !fence && /^## (.+)$/.exec(line)
+      const was = fence
+      fence = fenceStep(fence, line)
+      const m = was === null && fence === null && /^## (.+)$/.exec(line)
       if (m) parts.push({ name: m[1].trim(), lines: [] })
       else parts[parts.length - 1].lines.push(line)
     }
@@ -410,12 +435,21 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
     detail.classList.toggle('toc-open', on)
     tocOpen.setAttribute('aria-expanded', String(on))
   }
-  function message(text: string) {
+  function message(text: string, retry = false) {
     const box = document.createElement('div')
     box.className = 'board-error'
     const p = document.createElement('p')
     p.textContent = text
     box.append(p)
+    if (retry && openId) {
+      const id = openId
+      const b = document.createElement('button')
+      b.type = 'button'
+      b.className = 'secondary'
+      b.textContent = '読み直す'
+      b.addEventListener('click', () => void openDetail(id))
+      box.append(b, ' ')
+    }
     if (openId) {
       const ob = document.createElement('a')
       ob.className = 'note-alt'
@@ -436,6 +470,7 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
     panel.classList.add('with-detail')
     setToc(false)
     const s = ++seq
+    shownDetail = null
     message('読み込み中…')
     const r = await opts.call(`incidents/${encodeURIComponent(id)}`).catch(() => ({ status: 0, data: null }))
     if (s !== seq) return
@@ -444,11 +479,12 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
       renderDetail(t)
       detailBody.scrollTop = scrollTo ?? 0
     } else if (r.status === 404) message('障害の記録が見つかりませんでした')
-    else message('障害の記録を取得できませんでした')
+    else message('障害の記録を取得できませんでした', true)
     headUpdate()
   }
   function closeDetail() {
     openId = undefined
+    rowOpened = undefined
     seq++
     detail.hidden = true
     panel.classList.remove('with-detail')
@@ -486,20 +522,29 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
     if (!h.open) return hide()
     show()
     if (h.id && h.id !== openId) void openDetail(h.id, scrollTo)
+    else if (h.id && scrollTo !== undefined) {
+      detailBody.scrollTop = scrollTo
+      headUpdate()
+    }
     else if (!h.id && openId) closeDetail()
     else headUpdate()
   }
   function openFromRow(id: string) {
     if (id === openId) return
     if (rowOpenPushes(innerWidth)) nav.follow(`#incident/${id}`, { kind: 'incidents' }, { drawer: null, scroll: 0 })
-    else history.replaceState(history.state, '', `#incident/${id}`)
+    else {
+      history.replaceState(history.state, '', `#incident/${id}`)
+      rowOpened = id
+    }
     sync()
     detail.focus({ preventScroll: true })
   }
   // × と Esc: リンクから積んでいたら積んだ分を全部戻る。そうでなければ詳細を閉じて一覧。
   function closePane() {
     const id = openId
-    if (nav.closeAll()) return
+    const fromRow = !!id && rowOpened === id
+    rowOpened = undefined
+    if (!fromRow && nav.closeAll()) return
     history.replaceState(history.state, '', '#incident')
     closeDetail()
     if (id) list.querySelector<HTMLElement>(`.irow[data-id="${CSS.escape(id)}"]`)?.focus()
