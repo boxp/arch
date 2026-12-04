@@ -54,6 +54,56 @@ describe('validateApply（BFF で確かめる形）', () => {
   })
 })
 
+// 段 2b-1: 題名と優先度の編集（kanban-board-spec.md「段 2b-1」の BFF の例）
+describe('validateApply edit（題名・優先度）', () => {
+  const ok = {
+    op: 'edit',
+    op_id: 'op-0000003',
+    ticket: 'BOXP-7001',
+    lane: 'Ready',
+    line: '- [ ] A',
+    field: 'priority',
+    from: 'medium',
+    to: 'high',
+  }
+  it('決まった項目だけを送る', () => {
+    expect(validateApply({ ...ok, x: 1 })).toEqual({ ok: true, body: ok })
+    for (const lane of ['Draft', 'Backlog', 'Ready', 'Blocked', 'Done'])
+      expect(validateApply({ ...ok, lane }).ok).toBe(true)
+    for (const to of ['critical', 'high', 'low']) expect(validateApply({ ...ok, to }).ok).toBe(true)
+    expect(validateApply({ ...ok, field: 'title', from: '合成の票', to: '合成の票 [改]' }).ok).toBe(true)
+    expect(validateApply({ ...ok, field: 'title', from: 'a', to: '題'.repeat(120) }).ok).toBe(true)
+    expect(validateApply({ ...ok, field: 'title', from: 'a', to: '😀'.repeat(120) }).ok).toBe(true)
+  })
+  it('作業中と Waiting は書かない（lane_locked）', () => {
+    for (const lane of ['In Progress', 'Waiting'])
+      expect(validateApply({ ...ok, lane })).toEqual({ ok: false, reason: 'lane_locked' })
+  })
+  it('形が違えば bad_request', () => {
+    const bad = [
+      { ...ok, to: 'urgent' },
+      { ...ok, to: 'High' },
+      { ...ok, to: 'medium' },
+      { ...ok, field: 'assignee' },
+      { ...ok, lane: 'Archive' },
+      { ...ok, ticket: 'BOXP-1/../x' },
+      { ...ok, line: 'a\nb' },
+      { ...ok, line: 3 },
+      { ...ok, from: null },
+      { ...ok, from: 'a\nb' },
+      { ...ok, from: 'a'.repeat(201) },
+      { ...ok, field: 'title', to: '' },
+      { ...ok, field: 'title', to: ' 前に空白' },
+      { ...ok, field: 'title', to: '後に空白 ' },
+      { ...ok, field: 'title', to: '改\n行' },
+      { ...ok, field: 'title', to: 'タブ\tあり' },
+      { ...ok, field: 'title', to: '題'.repeat(121) },
+      { ...ok, field: 'title', from: '同じ', to: '同じ' },
+    ]
+    for (const b of bad) expect(validateApply(b), JSON.stringify(b)).toEqual({ ok: false, reason: 'bad_request' })
+  })
+})
+
 describe('createKanbanApply（runner の適用口へ渡す）', () => {
   const TOKEN = 'synthetic-token-0123456789'
   const runner =

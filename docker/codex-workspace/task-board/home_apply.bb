@@ -81,6 +81,103 @@
          :lines (vec (concat (subvec without 0 at) [line] (subvec without at)))}))))
 
 ;; ---------------------------------------------------------------------------
+;; 段 2b-1: `edit` (title / priority). A pure function of the board and ticket lines.
+
+(def edit-lanes #{"Draft" "Backlog" "Ready" "Blocked" "Done"})
+(def locked-edit-lanes #{"In Progress" "Waiting"})
+(def priorities #{"critical" "high" "medium" "low"})
+(def max-title-chars 120)
+(def max-from-chars 200)
+(defn code-points [^String s] (.codePointCount s 0 (count s)))
+
+(defn encode-card-title [title] (-> (str title) (str/replace "\\" "\\\\") (str/replace "]" "\\]")))
+(defn decode-card-title [title] (str/replace title #"\\(.)" "$1"))
+
+(def ^:private card-link-re #"^(.*?\[\[Tickets/(BOXP-\d+)\|BOXP-\d+:\s*)((?:\\.|[^\]\\])+)(\]\].*)$")
+
+(defn card-title
+  "{:head :id :title :tail}: the decoded link title of a card line, or nil."
+  [line]
+  (when-let [[_ head id title tail] (re-matches card-link-re line)]
+    {:head head :id id :raw title :title (str/trim (decode-card-title title)) :tail tail}))
+
+(defn- card-priority-tokens [tail] (vec (re-seq #"(?<=\s)priority::(\S+)" tail)))
+
+(defn card-value [line field]
+  (when-let [{:keys [title tail]} (card-title line)]
+    (case field
+      "title" title
+      "priority" (let [ts (card-priority-tokens tail)] (when (= 1 (count ts)) (second (first ts)))))))
+
+(defn set-card-value [line field to]
+  (let [{:keys [head raw tail]} (card-title line)]
+    (case field
+      "title" (str head (encode-card-title to) tail)
+      "priority" (str head raw (str/replace tail #"(?<=\s)priority::\S+" (str "priority::" to))))))
+
+(defn- frontmatter-end [lines]
+  (when (= "---" (first lines))
+    (some (fn [i] (when (= "---" (nth lines i)) i)) (range 1 (count lines)))))
+
+(defn- ticket-value-indexes [lines ticket field]
+  (let [end (frontmatter-end lines)]
+    (case field
+      "priority" (if end (filterv #(re-matches #"priority:.*" (nth lines %)) (range 1 end)) [])
+      "title" (let [re (re-pattern (str "#\\s+" (java.util.regex.Pattern/quote ticket) ":.*"))]
+                (filterv #(re-matches re (nth lines %)) (range (if end (inc end) 0) (count lines)))))))
+
+(defn- ticket-value [line ticket field]
+  (case field
+    "priority" (str/trim (subs line (count "priority:")))
+    "title" (str/trim (subs line (inc (str/index-of line ":"))))))
+
+(defn- set-ticket-value [ticket field to]
+  (case field "priority" (str "priority: " to) "title" (str "# " ticket ": " to)))
+
+(defn edit-mark [op-id] (str "kohako-home op:" op-id " "))
+
+(defn edit-note [op-id field from to]
+  (str (edit-mark op-id)
+       (case field "priority" (str "優先度: " from " → " to) "title" (str "題名: 「" from "」→「" to "」"))))
+
+(defn edit
+  "Rewrite `field` of `ticket` on its card line `line` (lane `lane`) and in the
+  ticket, when both still show `from`. Returns {:result :reason :board :ticket};
+  :board / :ticket are the new lines to write (nil = do not write that file)."
+  [{:keys [board ticket date]} {:keys [op_id lane line field from to] tid :ticket}]
+  (let [board (vec board) ticket (vec ticket)
+        secs (sections board)
+        lane-secs (filterv #(= lane (:name %)) secs)
+        sec (when (= 1 (count lane-secs)) (first lane-secs))
+        at (fn [l] (when sec (indexes-in board sec l)))
+        idx (at line)
+        dup? (< 1 (count (for [s secs :when (not= "Archive" (:name s))
+                               i (range (:start s) (:end s))
+                               :let [l (nth board i)]
+                               :when (and (card-line? l) (= tid (ticket-id l)))]
+                           i)))
+        mark-re (re-pattern (str "^- [^:]+: " (java.util.regex.Pattern/quote (edit-mark op_id))))
+        marked? (some #(re-find mark-re %) ticket)
+        new-line (when (and (card-line? line) (= tid (ticket-id line)) (= from (card-value line field)))
+                   (set-card-value line field to))
+        conflict (fn [r] {:result :conflict :reason r})]
+    (cond
+      (and marked? (not= 1 (count idx)) new-line (= 1 (count (at new-line))))
+      {:result :applied}                                 ; both files were written before
+      (or (not= 1 (count idx)) (not (card-line? line)) (not= tid (ticket-id line))) (conflict "line_not_found")
+      dup? {:result :held :reason "duplicate_cards"}
+      (not= from (card-value line field)) (conflict "changed")
+      marked? {:result :applied :board (assoc board (first idx) new-line)}
+      :else
+      (let [tidx (ticket-value-indexes ticket tid field)]
+        (if (or (not= 1 (count tidx)) (not= from (ticket-value (nth ticket (first tidx)) tid field)))
+          (conflict "changed")
+          {:result :applied
+           :board (assoc board (first idx) new-line)
+           :ticket (conj (assoc ticket (first tidx) (set-ticket-value tid field to))
+                         (str "- " date ": " (edit-note op_id field from to)))})))))
+
+;; ---------------------------------------------------------------------------
 ;; Obsidian Sync conflict copies (`ob` names them `{stem} (Conflicted copy {device} {time}).md`
 ;; or `{stem} (Conflicted copy).md` next to the file). While one exists the board is not
 ;; reordered. Notes are still appended (held would leave the text only in the browser).
@@ -108,7 +205,7 @@
 
 (defn validate
   "nil when the request has the right shape, else {:result :rejected :reason r}."
-  [{:keys [op_id op lane line before ticket text]}]
+  [{:keys [op_id op lane line before ticket text field from to]}]
   (cond
     (not (and (string? op_id) (re-matches #"[A-Za-z0-9_-]{8,64}" op_id))) (rejected "bad_op_id")
     (= "reorder" op)
@@ -116,6 +213,20 @@
       (not (contains? known-lanes lane)) (rejected "bad_lane")
       (not (and (string? line) (not (str/blank? line)) (not (str/includes? line "\n")))) (rejected "bad_line")
       (not (or (nil? before) (and (string? before) (not (str/includes? before "\n"))))) (rejected "bad_before"))
+    (= "edit" op)
+    (cond
+      (not (and (string? ticket) (re-matches #"BOXP-\d{1,6}" ticket))) (rejected "bad_ticket")
+      (contains? locked-edit-lanes lane) (rejected "lane_locked")
+      (not (contains? edit-lanes lane)) (rejected "bad_lane")
+      (not (and (string? line) (not (str/blank? line)) (not (str/includes? line "\n")))) (rejected "bad_line")
+      (not (#{"priority" "title"} field)) (rejected "bad_field")
+      (not (and (string? from) (<= (code-points from) max-from-chars) (not (re-find #"[\x00-\x1f\x7f]" from)))) (rejected "bad_from")
+      (not (if (= "priority" field)
+             (contains? priorities to)
+             (and (string? to) (<= 1 (code-points to) max-title-chars) (= to (str/trim to))
+                  (not (re-find #"[\x00-\x1f\x7f]" to)))))
+      (rejected "bad_value")
+      (= from to) (rejected "no_change"))
     (= "note" op)
     (cond
       (not (and (string? ticket) (re-matches #"BOXP-\d{1,6}" ticket))) (rejected "bad_ticket")
@@ -175,10 +286,11 @@
                     (if (neg? r) off (recur (+ off r))))))]
       (if (> n max-body-bytes) ::too-large (String. buf 0 n "UTF-8")))))
 
-(defn- run-op [{:keys [reorder! note!]} {:keys [op lane line before ticket op_id text] :as req}]
+(defn- run-op [{:keys [reorder! note!] :as env} {:keys [op lane line before ticket op_id text] :as req}]
   (case op
     "reorder" (reorder! (ticket-id line) (fn [lines] (reorder lines {:lane lane :line line :before before})))
-    "note" (note! ticket (note-text op_id text))))
+    "note" (note! ticket (note-text op_id text))
+    "edit" ((:edit! env) ticket (fn [files] (edit files req)))))
 
 (defn- reply [op-id {:keys [result reason]} replayed?]
   (respond (if (= "rejected" (name result)) 400 200)
@@ -216,7 +328,8 @@
                                                    :at (str (java.time.Instant/now))}
                                             (:reason out) (assoc :reason (:reason out))
                                             (= "reorder" (:op req)) (assoc :lane (:lane req))
-                                            (= "note" (:op req)) (assoc :ticket (:ticket req))))
+                                            (= "note" (:op req)) (assoc :ticket (:ticket req))
+                                            (= "edit" (:op req)) (assoc :ticket (:ticket req) :field (:field req))))
                           (reply op-id out false))
                         (catch Exception e
                           (binding [*out* *err*] (println "home-apply: write failed for" op-id (.getMessage e)))

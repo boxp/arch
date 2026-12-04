@@ -17058,6 +17058,31 @@
                            (when (= :applied (:result out))
                              (write-lines! path (:lines out)))
                            (dissoc out :lines))))))))))
+   ;; 段 2b-1: title / priority. The ticket is written before the board; a retry of
+   ;; the same op id finds the op mark in Notes and writes only the board.
+   :edit! (fn [ticket-id f]
+            (binding [*fail-throws?* true]
+              (locking (ticket-mutex ticket-id)
+                (locking board-mutex
+                  (with-vault-writer-lock
+                   (fn []
+                     (with-ticket-file-lock
+                      ticket-id
+                      (fn []
+                        (let [bpath (board-path)
+                              tpath (ticket-path ticket-id)
+                              copy? (resolve 'home-apply/conflict-copy?)]
+                          (cond
+                            (or (copy? bpath) (copy? tpath)) @(resolve 'home-apply/conflict-copy-held)
+                            (not (fs/exists? tpath)) {:result :rejected :reason "no_ticket"}
+                            :else
+                            (let [out (f {:board (vec (read-lines bpath))
+                                          :ticket (vec (read-lines tpath))
+                                          :date (today)})]
+                              (when (= :applied (:result out))
+                                (when (:ticket out) (write-lines! tpath (:ticket out)))
+                                (when (:board out) (write-lines! bpath (:board out))))
+                              (dissoc out :board :ticket))))))))))))
    :note! (fn [ticket-id text]
             (binding [*fail-throws?* true]
               ;; A note is never held by an Obsidian Sync conflict copy: held would leave the
