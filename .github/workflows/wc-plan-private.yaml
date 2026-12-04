@@ -218,14 +218,12 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{secrets.gh_cloudflare_api_token}} # For cloudflare provider
           TRIVY_IGNOREFILE: ${{ github.workspace }}/.trivyignore
 
-      # BOXP-1014: an in-place update of a Cloudflare tunnel prints its computed
-      # `connections` (connector source IP and connection time) in the plan. Mask them
-      # in this public log before the plan runs; fail closed if they cannot be fetched.
-      - name: Mask Cloudflare tunnel connection details
-        if: startsWith(matrix.target.target, 'terraform/cloudflare/')
-        run: .github/scripts/mask-tunnel-connections.sh
-        env:
-          CLOUDFLARE_API_TOKEN: ${{secrets.gh_cloudflare_api_token}}
+      # BOXP-1014: an update or destroy of a Cloudflare tunnel prints its computed
+      # `connections` (connector source IP and connection time). tfaction logs and comments
+      # what terraform prints, so filter terraform's own output (plan and tfmigrate plan)
+      # for every target; the job fails if the filter would not be used.
+      - name: Filter tunnel connection details out of terraform output
+        run: .github/scripts/use-terraform-redact.sh
 
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
         id: plan
@@ -238,9 +236,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{steps.generate_token.outputs.token}} # For GitHub Provider and tfcmt and github-comment
           CLOUDFLARE_API_TOKEN: ${{secrets.gh_cloudflare_api_token}} # For cloudflare provider
-          # BOXP-1014: the PR comment and step summary are written by tfcmt, which does not
-          # see the log masks above. Mask the tunnel connection fields there as well.
-          TFCMT_MASKS: 'regexp:(origin_ip|opened_at) += "[^"]*"'
 
       # BOXP-651: Record this target's plan result for the enable-auto-merge job.
       # tfaction disables auto-merge when a Renovate PR has plan changes, and the

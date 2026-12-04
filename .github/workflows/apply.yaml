@@ -176,6 +176,12 @@ jobs:
           repositories: >-
             ["${{github.event.repository.name}}"]
 
+      # BOXP-1014: filter tunnel connection details (connector source IP and connection
+      # time) out of terraform's output in this public log and the PR comment.
+      - name: Filter tunnel connection details out of terraform output
+        if: matrix.target.skip_terraform != true
+        run: .github/scripts/use-terraform-redact.sh
+
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
         if: matrix.target.skip_terraform != true
         with:

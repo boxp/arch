@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# BOXP-1014: terraform output filter for the public plan and apply jobs.
+#
+# An update or destroy of cloudflare_zero_trust_tunnel_cloudflared (for example a tunnel
+# token rotation) makes terraform print the computed `connections` of the tunnel, which
+# carry the connector's source IP (origin_ip) and connection time (opened_at). The Actions
+# log and the PR comment of this public repository are readable by anyone. tfaction (plan,
+# apply, tfmigrate) runs `terraform` from PATH and logs and comments what it prints, so
+# this file, put first in PATH by use-terraform-redact.sh, filters that output itself.
+# It does not depend on knowing the values beforehand.
+#
+# Spec (tests: .github/scripts/test-terraform-redact.sh):
+#   R1 For plan/apply/destroy/refresh/show without -json, on stdout and stderr, the rest of
+#      every line whose attribute key is origin_ip or opened_at (quoted or not, any diff
+#      marker) after the `=` becomes `(redacted by BOXP-1014)`. Other lines are unchanged.
+#   R2 terraform's exit code is returned unchanged.
+#   R3 Other subcommands and -json output are exec'd unchanged (stdin, stdout, exit code).
+#   R4 Global options before the subcommand (-chdir=DIR, -chdir DIR, -help ...) are skipped
+#      when finding the subcommand.
+#   R5 The real terraform is the first `terraform` in PATH that is not this file; without
+#      one, exit 127.
+set -euo pipefail
+
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+real=""
+IFS=: read -r -a path_dirs <<<"${PATH}"
+for dir in "${path_dirs[@]}"; do
+  candidate="${dir:-.}/terraform"
+  if [[ -f "$candidate" && -x "$candidate" && "$(readlink -f "$candidate")" != "$self" ]]; then
+    real="$candidate"
+    break
+  fi
+done
+if [[ -z "$real" ]]; then
+  echo "terraform-redact: no terraform found in PATH besides this filter" >&2
+  exit 127
+fi
+
+if [[ "${1-}" == --terraform-redact-which ]]; then
+  printf '%s\n' "$real"
+  exit 0
+fi
+
+# Find the subcommand after the global options.
+subcommand=""
+args=("$@")
+i=0
+while ((i < ${#args[@]})); do
+  case "${args[i]}" in
+    -chdir) i=$((i + 2)) ;;
+    -*) i=$((i + 1)) ;;
+    *)
+      subcommand="${args[i]}"
+      break
+      ;;
+  esac
+done
+
+filter=false
+case "$subcommand" in
+  plan | apply | destroy | refresh | show) filter=true ;;
+esac
+for arg in "$@"; do
+  if [[ "$arg" == -json ]]; then
+    filter=false
+  fi
+done
+if [[ "$filter" != true ]]; then
+  exec "$real" "$@"
+fi
+
+redact() {
+  sed -u -E 's/^([[:space:]]*([-+~][[:space:]]+)?"?(origin_ip|opened_at)"?[[:space:]]*=).*$/\1 (redacted by BOXP-1014)/'
+}
+
+set +e
+"$real" "$@" 2> >(redact >&2) | redact
+statuses=("${PIPESTATUS[@]}")
+set -e
+# Wait for the stderr filter so that its output is complete before this process exits.
+wait
+exit "${statuses[0]}"

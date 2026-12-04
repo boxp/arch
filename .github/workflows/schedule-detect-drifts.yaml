@@ -120,6 +120,10 @@ jobs:
           GITHUB_TOKEN: ${{steps.generate_token.outputs.token}}
           TRIVY_IGNOREFILE: ${{ github.workspace }}/.trivyignore
 
+      # BOXP-1014: filter tunnel connection details out of terraform's output.
+      - name: Filter tunnel connection details out of terraform output
+        run: .github/scripts/use-terraform-redact.sh
+
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
         with:
           action: plan
