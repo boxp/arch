@@ -161,7 +161,6 @@ else
   fail "A5 attachments differ: $(diff <(echo "$want_attachments") <(echo "$got_attachments") | grep '^[<>]' | tr '\n' ' ')"
 fi
 
-
 # BOXP-991 TD-07 (spec section 13.2, stage P3, rules C1/C2, examples O1-O9): the old plan
 # roles of the module trust only main. The conditions are read from the file iam.tf passes
 # to the module (assume_role_policy_pr_conditions), and the module builds one Allow
