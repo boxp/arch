@@ -84,6 +84,7 @@
   .bcol.collapsed{flex:0 0 46px}
   .bcard{font-size:.92rem;border-radius:16px}.btitle{font-size:.92rem}
   .board-ticket{position:fixed;z-index:33;inset:var(--board-top,64px) 0 0 0;flex:none;border-radius:22px 22px 0 0}
+  .board-band{position:fixed;z-index:34;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));top:auto;margin:0;box-shadow:0 8px 24px -10px rgba(52,30,96,.45)}
 }
 @media (prefers-reduced-motion:reduce){.board{animation:none}}
 body.reduce-motion .board{animation:none}

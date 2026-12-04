@@ -863,6 +863,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     save.textContent = '保存'
     const cancel = document.createElement('button')
     cancel.type = 'button'
+    cancel.className = 'secondary'
     cancel.textContent = 'やめる'
     const row = document.createElement('div')
     row.className = 'bt-edit-row'
@@ -888,6 +889,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
       show(false)
     })
     input.addEventListener('input', () => {
+      // 入力し直したら、前の保存で出した欄の下の注意を消す（見た目の手直し）。
+      err.hidden = true
       titleDrafts = titleDraftApply(titleDrafts, { kind: 'input', id, text: input.value }, saveTitle)
     })
     form.addEventListener('submit', (e) => {
