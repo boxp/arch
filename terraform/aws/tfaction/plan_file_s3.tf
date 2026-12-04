@@ -92,10 +92,9 @@ resource "aws_s3_bucket_policy" "plan_file" {
   policy = templatefile("${path.module}/policies/plan_file_bucket_policy.json.tftpl", {
     bucket         = aws_s3_bucket.plan_file.id
     apply_role_arn = module.aws.aws_iam_role_terraform_apply_arn
-    # BOXP-991 TD-02 (spec section 13, stage P1-P2): the old and the new plan role
-    # write plan files. Stage P3 removes the old role.
+    # BOXP-991 TD-07 (spec section 13.2, C2, stage P3): only the v2 plan role, which
+    # only the current CI can assume, writes plan files.
     plan_role_arns = [
-      module.aws.aws_iam_role_terraform_plan_arn,
       aws_iam_role.terraform_plan_v2.arn,
     ]
   })
@@ -103,23 +102,6 @@ resource "aws_s3_bucket_policy" "plan_file" {
   depends_on = [aws_s3_bucket_public_access_block.plan_file]
 }
 
-# The only new permission of the plan role: put plan files under the prefix.
-# Accepted residual (owner-approved, BOXP-978 CD-06, spec R25): the plan role is
-# shared by every branch run, so a pusher can overwrite another run's key. tfaction
-# v2.3.5 sends no If-None-Match, so overwrite cannot be denied here. apply verifies
-# the SHA-256 from the run's meta and stops on mismatch (fail-closed); recovery is
-# a re-plan in a new attempt. Close it once tfaction sends If-None-Match.
-resource "aws_iam_role_policy" "terraform_plan_put_plan_file" {
-  name = "put-plan-file"
-  role = module.aws.aws_iam_role_terraform_plan_name
-  policy = templatefile("${path.module}/policies/plan_file_put_policy.json.tftpl", {
-    bucket     = aws_s3_bucket.plan_file.id
-    key_prefix = local.plan_file_key_prefix
-  })
-
-  # R26: no plan file is written before the read Deny and versioning are in place.
-  depends_on = [
-    aws_s3_bucket_policy.plan_file,
-    aws_s3_bucket_versioning.plan_file,
-  ]
-}
+# BOXP-991 TD-07 (spec section 13.2, C2, stage P3): the old plan role's put-plan-file
+# policy is removed; the v2 plan role has the same policy (plan_role_v2.tf). The residual
+# overwrite risk of BOXP-978 CD-06 / spec R25 applies to that role as before.
