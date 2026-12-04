@@ -137,6 +137,26 @@ body.reduce-motion .board{animation:none}
 .bt-section h3 .bt-edit{margin-left:auto}
 .bt-section-edit{display:grid;gap:6px}
 .bt-section-edit textarea{width:100%;box-sizing:border-box;font:inherit;font-size:.86rem;line-height:1.6;padding:8px 10px;border-radius:12px;border:1px solid #e3d8ef;resize:vertical}
+/* BOXP-1025: 票の欄の読みやすさ（kanban-board-spec「票の欄の読みやすさ」）。PC は盤の半分（468〜760px）、広げると列を隠して全面。 */
+.board-ticket{flex:0 0 clamp(468px,50%,760px)}
+.board.with-ticket.ticket-wide .board-columns{display:none}
+.board.with-ticket.ticket-wide .board-ticket{flex:1 1 auto}
+.bt-wide{min-height:36px;padding:6px 14px;border-radius:999px;font-size:.88rem;white-space:nowrap}
+.board-ticket-body{padding-inline:max(20px,calc((100% - 700px) / 2))}
+.bt-title{font-size:20.8px;line-height:1.45}
+.bt-section .md{font-size:15px;line-height:1.8}
+.bt-section h3{font-size:1rem}
+.bt-fields{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px;font-size:.85rem}
+.bt-field{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:#f5f0fa}
+.bt-field dt{font-size:.72rem}
+.bt-section[data-section="Notes"] .md>ul{list-style:none;padding:0;display:flex;flex-direction:column;gap:8px}
+.bt-section[data-section="Notes"] .md>ul>li{border:1px solid #e9e0f3;border-radius:12px;padding:8px 12px;background:#fdfbff}
+@media (max-width:720px){
+  .bt-wide{display:none}
+  .bt-title{font-size:18.6px}
+  .board.with-ticket .board-head{display:none}
+  .board.with-ticket .board-ticket{inset:0}
+}
 /* 段 2b-2b: 列の頭の「＋」と、列のいちばん上の起票の入力欄（973 P4・S7） */
 .bcol{position:relative}
 .bcol-add{position:absolute;top:6px;right:8px;width:32px;height:32px;min-height:32px;padding:0;border-radius:10px;font-size:1.1rem;line-height:1}

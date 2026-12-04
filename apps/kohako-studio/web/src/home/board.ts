@@ -22,6 +22,7 @@ import {
   titleCheck,
   titleDraftApply,
 } from './ticketEdit'
+import { readTicketWide, writeTicketWide } from './ticketWide'
 import {
   canStoreDrafts,
   EDIT_SECTIONS,
@@ -290,7 +291,16 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     readonlyTag = el('board-readonly'),
     band = el('board-band'),
     backBtn = el('board-ticket-back') as HTMLButtonElement,
-    obsidianBtn = el('board-ticket-obsidian') as HTMLAnchorElement
+    obsidianBtn = el('board-ticket-obsidian') as HTMLAnchorElement,
+    wideBtn = el('board-ticket-wide') as HTMLButtonElement
+  // BOXP-1025: 広げる（PC）。端末に覚え、票を開いている間だけ効く（CSS は .board.with-ticket.ticket-wide）。
+  // 押した状態は aria-pressed で示さず、名前（広げる／元の幅へ）で次の操作を示す。
+  const setWide = (on: boolean) => {
+    panel.classList.toggle('ticket-wide', on)
+    wideBtn.textContent = on ? '元の幅へ' : '広げる'
+    wideBtn.title = on ? '列を戻して元の幅で読む' : '列を隠して票を広く読む'
+  }
+  setWide(readTicketWide(browserKV()))
   // BOXP-1017: リンクから開いた時だけ履歴に積む。×・Esc は積んだ分を全部戻る。部屋へ は戻った後に引き出しを開き直さない。
   const nav = new LinkNav(history)
   let toRoom = false
@@ -916,6 +926,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
   function section(name: string, body: string, locked: boolean) {
     const s = document.createElement('section')
     s.className = 'bt-section'
+    s.dataset.section = name
     const h = document.createElement('h3')
     h.textContent = name
     if (locked) {
@@ -928,6 +939,9 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     const content = document.createElement('div')
     content.className = 'md'
     content.append(renderMarkdown(body || '（空）'))
+    // BOXP-1025: Notes は点を消して囲むので、一覧として読み上げられるよう role=list を付ける。
+    if (name === 'Notes')
+      for (const ul of Array.from(content.querySelectorAll(':scope > ul'))) ul.setAttribute('role', 'list')
     s.append(h, content)
     return s
   }
@@ -950,6 +964,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
       b.classList.toggle('selected', b.dataset.id === id)
     pane.hidden = false
     panel.classList.add('with-ticket')
+    // BOXP-1025: 広げた状態でキーボードからカードを開くと列が隠れてフォーカスが落ちるので、欄へ移す（Esc を盤で受ける）。
+    if (cols.contains(document.activeElement) && cols.getClientRects().length === 0) pane.focus({ preventScroll: true })
     const seq = ++ticketSeq
     paneBody.replaceChildren()
     const loading = document.createElement('p')
@@ -1009,12 +1025,19 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     }
     const dl = document.createElement('dl')
     dl.className = 'bt-fields'
+    // BOXP-1025: 項目ごとに札（div）で包む。dl の中の div は HTML で許される。
+    const chip = (dt: HTMLElement, dd: HTMLElement) => {
+      const d = document.createElement('div')
+      d.className = 'bt-field'
+      d.append(dt, dd)
+      dl.append(d)
+    }
     const field = (k: string, v: string) => {
       const dt = document.createElement('dt')
       dt.textContent = k
       const dd = document.createElement('dd')
       dd.textContent = v
-      dl.append(dt, dd)
+      chip(dt, dd)
     }
     field('列', where.label)
     if (target?.priority) {
@@ -1022,7 +1045,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
       dt.textContent = '優先度'
       const dd = document.createElement('dd')
       dd.append(prioritySelect(t.id, target, target.priority))
-      dl.append(dt, dd)
+      chip(dt, dd)
     } else field('優先度', t.fields.priority ?? '―')
     field('担当', t.fields.assignee ?? '担当なし')
     field('repo', t.fields.repo ?? '―')
@@ -1589,7 +1612,12 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
   }
   // 票の欄の × と Esc: リンクから開いていたら、リンクを押す前の画面へ。そうでなければ票の欄だけ閉じる（今と同じ）。
   const closePane = () => {
-    if (!nav.closeAll()) closeTicket()
+    const id = openId,
+      inPane = pane.contains(document.activeElement)
+    if (nav.closeAll()) return
+    closeTicket()
+    // BOXP-1025: 欄の中にフォーカスがあれば、開いていたカードへ戻す（列が隠れていた時もここで戻る）。
+    if (inPane && id) cols.querySelector<HTMLElement>(`.bcard.ticket[data-id="${CSS.escape(id)}"]`)?.focus()
   }
   // 本文・通知・人形カードの票と盤のリンク（.home-link）。押した所と開く前の様子を残して 1 つ積む。
   document.addEventListener('click', (e) => {
@@ -1636,6 +1664,11 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
   el('board-close').addEventListener('click', close)
   el('board-ticket-close').addEventListener('click', closePane)
   backBtn.addEventListener('click', () => nav.back())
+  wideBtn.addEventListener('click', () => {
+    const on = !panel.classList.contains('ticket-wide')
+    writeTicketWide(browserKV(), on)
+    setWide(on)
+  })
   el('board-reload').addEventListener('click', () => void load())
   for (const b of Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-filter]')))
     b.addEventListener('click', () => {
@@ -1653,7 +1686,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
       e.preventDefault()
       if (!pane.hidden) closePane()
       else if (!nav.closeAll()) close()
-    } else if (e.key === '/' && document.activeElement !== search) {
+    } else if (e.key === '/' && document.activeElement !== search && search.getClientRects().length > 0) {
+      // スマホで票を開いている間は盤の頭（検索欄）が隠れているので捕まえない（BOXP-1025）。
       e.preventDefault()
       search.focus()
     }
