@@ -16,9 +16,14 @@ BOXP-978 の plan 非公開化（plan_file_s3）とは別に、過去の公開�
 - 既存の tfaction conftest（`tfaction-root.yaml` の `policy/terraform`）と `wc-conftest-verify.yaml` で動く。CI 定義は変えない。
 
 ## 確認
-- テストを先に書き、ポリシーが無い状態で失敗（rule 未定義）→ 追加後 10 件成功。
+- テストを先に書き、ポリシーが無い状態で失敗（rule 未定義）→ 追加後 10 件成功（E10 追加後 11 件）。
 - 変異確認: 「より細かい属性参照」除外を外すと E7、`sensitive` 判定を外すと E5 が失敗。
 - 現行 main で `insecure_value`・`nonsensitive(`・SSM を参照する output は 0 件のため、既存 plan を落とさない。
+
+## 既知の限界（codex review P2 を受けて明記）
+- 順序: tfaction v2.3.5 は plan 出力を Actions ログ・tfcmt コメントへ出した後に conftest を走らせる。このポリシーは公開前の遮断ではなく、該当 PR を失敗させてマージ・apply を止める検出として働く。公開前遮断は plan 出力の非公開保持が要り、tfaction 側の変更になるため本 PR の範囲外。なお SecureString の `value` は provider が sensitive 扱いのため、`nonsensitive()` を使わない限り terraform 自体が非 sensitive output を拒否する。
+- 直接参照のみ: output が `local` 経由で SSM 値を参照する場合、plan JSON には local への参照しか出ず検出できない。`for` 式で ARN だけを取り出す書き方は全体参照として拒否される（安全側）。`for_each` キーに `]` を含む場合の取りこぼしも残る。
+- 名前の先頭が同じ別リソース（例 `a` と `ab`）の属性参照で全体参照が除外される誤りは修正済み（E10）。
 
 ## しないこと
 成果物・run・ブランチの削除、鍵の交換、OIDC 信頼条件の変更、旧 run の再実行（本人判断）。

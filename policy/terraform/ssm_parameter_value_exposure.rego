@@ -16,8 +16,6 @@ ssm_module_prefix(path) := concat("", [sprintf("module.%s.", [path[i + 1]]) |
 	path[i] == "module_calls"
 ])
 
-ssm_ref_pattern := `^(data\.)?aws_ssm_parameter\.[^.\[]+(\[[^\]]*\])?`
-
 # 値を運ぶ参照: .value / .insecure_value、または資源全体の参照（より細かい属性参照が並んでいない場合）
 ssm_value_ref(refs) if {
 	some r in refs
@@ -32,8 +30,8 @@ ssm_value_ref(refs) if {
 
 ssm_has_finer_ref(refs, r) if {
 	some other in refs
-	other != r
-	startswith(other, r)
+	some sep in [".", "["]
+	startswith(other, concat("", [r, sep]))
 }
 
 deny_ssm_parameter_value_exposure contains msg if {

@@ -80,3 +80,9 @@ test_ssm_e9_no_ssm_passes if {
 	})
 	count(deny_ssm_parameter_value_exposure) == 0 with input as inp
 }
+
+# E10: 名前の先頭が同じ別リソースの属性参照は、資源全体の参照を除外しない
+test_ssm_e10_prefix_named_other_resource_does_not_hide_whole_ref if {
+	inp := ssm_plan({"outputs": {"o": {"expression": {"references": ["aws_ssm_parameter.a", "aws_ssm_parameter.ab.arn", "aws_ssm_parameter.ab"]}}}})
+	deny_ssm_parameter_value_exposure == {ssm_msg_s2("output.o")} with input as inp
+}
