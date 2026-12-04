@@ -130,6 +130,20 @@ exceptions:
     alternative: 不要 (openbox 本体は base image 側の apt で入る)。
     review: 不要。
 
+  - path: docker/codex-workspace/kohako-telop/relay.bb
+    match: '^\s*\[+"[a-z0-9]+" "https://[^"]+"\]+$'
+    reason: >-
+      コハコ通信の話題元として固定した公開ニュースフィード (BOXP-1023) の URL。
+      パス中の rss/2.0・rss_2.0 は配信形式の名前で、依存の版ではない。
+    alternative: 不要 (取得物は実行コードではなく、出典ホストと日付を golyat-4 で検査する)。
+    review: フィードを差し替えるとき。
+
+  - path: tests/codex-workspace/kohako-telop-relay-test.bb
+    match: 'xmlns:dc=\\"http://purl\.org/dc/elements/1\.1/'
+    reason: 中継テストの RSS fixture にある Dublin Core 名前空間 URI (elements/1.1)。依存の固定ではない。
+    alternative: 不要。
+    review: 不要。
+
 exclude-paths:
   - path: ansible/roles/*/molecule/**
     reason: molecule の試験シナリオが再現する版 (例 kube-apiserver v1.36.1、upgrade 前後の版)。本番に入る版の固定ではない。

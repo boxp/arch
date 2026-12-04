@@ -31,16 +31,17 @@
                 (range (* 3 width)))
     (is (<= @peak width) "同時に動くのは CPU 数 + 2 まで（--seconds の 760 枚でも resvg を一度に起こさない）")))
 
-(deftest read-obs-takes-only-a-map
-  ;; spec §7.2a: 中継が読めない・形が違う → 観測の行なし
-  (is (= {:grafana {:reach-7d 99}} (m/read-obs "{:grafana {:reach-7d 99}}")))
-  (is (nil? (m/read-obs "")))
-  (is (nil? (m/read-obs "[1 2]")))
-  (is (nil? (m/read-obs "{:a")))
-  (is (= {:a nil} (m/read-obs "{:a #x 1}")) "タグ付きの値は読まない"))
+(deftest read-news-takes-only-a-map
+  ;; spec §7.8.1: 中継が読めない・形が違う → 候補なし
+  (is (= {:news []} (m/read-news "{:news []}")))
+  (is (nil? (m/read-news "")))
+  (is (nil? (m/read-news "[1 2]")))
+  (is (nil? (m/read-news "{:a")))
+  (is (= {:a nil} (m/read-news "{:a #x 1}")) "タグ付きの値は読まない"))
 
 (deftest plan-output-carries-the-paper
-  ;; §7.7.1: 中継は紙（S・話題の行・観測の行）を家の BFF に送るので、:write の時は紙を標準出力に載せる。
-  (let [p {:action :write :prompt "依頼" :pending {:slot 100 :created 1 :topics ["- 完了: a"] :facts ["- 観測: b"] :seen #{} :seen-before #{}}}]
-    (is (= {:action :write :prompt "依頼" :slot 100 :topics ["- 完了: a"] :facts ["- 観測: b"]} (m/plan-output p))))
+  ;; §7.8.1・7.8.4: 中継は紙（S・候補の行・最近の見出し）を家の BFF に送るので、:write の時は紙を標準出力に載せる。
+  (let [p {:action :write :pending {:slot 100 :created 1 :news [{:n 1 :line "1. ギガジン・12月4日: a" :link "https://gigazine.net/a"}]
+                                    :recent ["前"] :seen-before #{} :recent-before []}}]
+    (is (= {:action :write :slot 100 :news ["1. ギガジン・12月4日: a"] :recent ["前"]} (m/plan-output p))))
   (is (= {:action :no-news} (m/plan-output {:action :no-news :store {:status :ok}}))))

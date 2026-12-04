@@ -307,10 +307,13 @@ export function createHermes({
     runId: string,
     onEvent: (event: Record<string, unknown>) => void,
     signal: AbortSignal,
-  ): Promise<void> {
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(runId)) return
+  ): Promise<boolean> {
+    // 戻り値: run の終端イベントまで欠けなく読めたら true（BOXP-1023 §7.8.4 の道具の確認に使う）。
+    // 4xx（再起動後に流れが無いなど）・中断・再接続の上限・終端の無い stream closed・欠落の通知（replay.truncated）は false。
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(runId)) return false
     let lastSeq = -1,
-      failures = 0
+      failures = 0,
+      truncated = false
     while (!signal.aborted && failures < 30) {
       const controller = new AbortController(),
         abort = () => controller.abort()
@@ -331,7 +334,7 @@ export function createHermes({
           signal: controller.signal,
           redirect: 'error',
         })
-        if (response.status >= 400 && response.status < 500) return
+        if (response.status >= 400 && response.status < 500) return false
         if (!response.ok || !response.body) throw Error('stream')
         const reader = response.body.getReader(),
           decoder = new TextDecoder()
@@ -360,6 +363,7 @@ export function createHermes({
                 if (value && typeof value === 'object' && !Array.isArray(value)) {
                   failures = 0
                   const e = value as Record<string, unknown>
+                  if (e.event === 'replay.truncated') truncated = true
                   try {
                     onEvent(e)
                   } catch {
@@ -369,12 +373,12 @@ export function createHermes({
                     typeof e.event === 'string' &&
                     ['run.completed', 'run.failed', 'run.cancelled', 'run.interrupted'].includes(e.event)
                   )
-                    return
+                    return !truncated
                 }
               } catch {
                 /* 不正なフレームは捨てる */
               }
-            if (closed) return
+            if (closed) return false
           }
           if (buffer.length > 256 * 1024) {
             void reader.cancel().catch(() => {})
@@ -388,7 +392,7 @@ export function createHermes({
         controller.abort()
         signal.removeEventListener('abort', abort)
       }
-      if (signal.aborted) return
+      if (signal.aborted) return false
       failures++
       let wake: () => void = () => {}
       try {
@@ -401,11 +405,12 @@ export function createHermes({
           }),
         ])
       } catch {
-        return
+        return false
       } finally {
         signal.removeEventListener('abort', wake)
       }
     }
+    return false
   }
   async function toolCalls(sessionId: string): Promise<{ id: string; name: string; args: Record<string, unknown> }[]> {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(sessionId)) return []

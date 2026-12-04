@@ -1,5 +1,5 @@
 // BOXP-944 TD-02・CD-03: Crystal701 のひとこと専用の入口（仕様 vault crystal701-clock-spec §7.7）。
-// 期待値は仕様の表 §7.7.3・§7.7.4 から取る。
+// 期待値は仕様の表 §7.7.3・§7.7.4 と、BOXP-1023 の §7.8.4（紙は外のニュースの候補、読むだけの道具以外は止める）から取る。
 import { it, expect } from 'vitest'
 import { createServer } from 'node:http'
 import { createApp } from './app.js'
@@ -23,6 +23,7 @@ function setup(
     result?: () => Promise<{ status: 'done'; text: string; model?: string } | { status: 'failed'; error: string }>
     approval?: boolean
     telop?: boolean
+    events?: Record<string, unknown>[]
   } = {},
 ) {
   let clock = at50 - 20 * 60_000
@@ -68,7 +69,10 @@ function setup(
       stops.push(runId)
       return 'ok'
     },
-    events: async () => {},
+    events: async (_runId: string, onEvent: (e: Record<string, unknown>) => void) => {
+      for (const e of opts.events ?? []) onEvent(e)
+      return true
+    },
   } as unknown as ReturnType<typeof createHermes>
   const app = createApp({
     authenticate: async (h) =>
@@ -98,8 +102,8 @@ function setup(
   }
   const paper = (over: Record<string, unknown> = {}) => ({
     slot: S,
-    topics: ['- 完了（12時40分）: 時計の便りが毎時届くようになった'],
-    facts: ['- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%。'],
+    news: ['1. ギガジン・12月4日: 小型マイコン「Pico 3」が発売', '2. パブリッキー・12月4日: クラウドの話'],
+    recent: ['前の見出し'],
     ...over,
   })
   return {
@@ -150,7 +154,11 @@ it('§7.7.3/7.7.4: telop がいまの家の会話のセッションで Sol を 1
     expect(run.route).toEqual({ provider: 'openai-codex', model: 'gpt-6.2-sol' })
     expect(run.text.startsWith('[System] Crystal701 のひとこと依頼')).toBe(true)
     expect(run.text).toContain('ご主人さまの発言・指示・承認ではありません')
-    expect(run.text).toContain('時計の便りが毎時届くようになった')
+    expect(run.text).toContain('1. ギガジン・12月4日: 小型マイコン「Pico 3」が発売')
+    expect(run.text).toContain('前の見出し')
+    expect(run.text).toContain('番号:')
+    expect(run.text).toContain('kohako-x-read')
+    expect(run.text).not.toContain('Langfuse')
     expect(run.text).toContain('見出し:')
     expect(run.instructions).toContain('Owner の発言')
     expect(run.instructions).toContain('道具')
@@ -280,18 +288,20 @@ it('§7.7.3: 紙の形が違えば 400・415・413', async () => {
       t.paper({ slot: S + 1800 }),
       t.paper({ slot: S + 2 * H }),
       t.paper({ slot: String(S) }),
-      t.paper({ topics: [] }),
-      t.paper({ topics: Array(6).fill('- 完了: あ') }),
-      t.paper({ topics: ['x'.repeat(161)] }),
-      t.paper({ topics: ['改行\nあり'] }),
-      t.paper({ facts: Array(4).fill('- 観測: あ') }),
-      t.paper({ facts: [''] }),
+      t.paper({ news: [] }),
+      t.paper({ news: Array(17).fill('1. あ') }),
+      t.paper({ news: ['x'.repeat(141)] }),
+      t.paper({ news: ['改行\nあり'] }),
+      t.paper({ recent: Array(9).fill('あ') }),
+      t.paper({ recent: [''] }),
+      t.paper({ recent: ['あ'.repeat(41)] }),
       t.paper({ prompt: '好きに書いて' }),
-      { slot: S, topics: ['- 完了: あ'] },
+      { slot: S, news: ['1. あ'] },
+      { slot: S, topics: ['- 完了: あ'], facts: [] },
     ]
     for (const b of bad) expect((await t.call('telop', 'POST', 'telop/generate', b)).status).toBe(400)
     expect((await t.call('telop', 'POST', 'telop/generate', 'x', 'text/plain')).status).toBe(415)
-    expect((await t.call('telop', 'POST', 'telop/generate', t.paper({ topics: ['あ'.repeat(3000)] }))).status).toBe(413)
+    expect((await t.call('telop', 'POST', 'telop/generate', t.paper({ news: ['あ'.repeat(3000)] }))).status).toBe(413)
     // 20 分ちょうど離れているのは通る
     t.set((S - 20 * 60) * 1000)
     const ok = t.call('telop', 'POST', 'telop/generate', t.paper())
@@ -383,7 +393,7 @@ it('§7.7.4: 3 分を過ぎても Hermes が作成中なら、進行中を外さ
     approve: async () => 'ok',
   } as unknown as ReturnType<typeof createHermes>
   const telop = createTelop({ conversation, hermes, now: () => S * 1000, runLimitMs: 20 })
-  const r = await telop.generate({ slot: S, topics: ['- 完了: あいう'], facts: [] })
+  const r = await telop.generate({ slot: S, news: ['1. ギガジン・12月4日: あいう'], recent: [] })
   expect(r.status).toBe(502)
   expect(until).toBe(S * 1000 + 20)
   // 時間切れの後も、Hermes の作成が戻るまでは進行中のまま
@@ -395,4 +405,76 @@ it('§7.7.4: 3 分を過ぎても Hermes が作成中なら、進行中を外さ
   settle?.()
   await new Promise((r) => setTimeout(r, 5))
   expect(held).toBe(false)
+})
+
+async function auditRun(events: Record<string, unknown>[], complete: boolean | 'missing' = true) {
+  const { createTelop } = await import('./telop.js')
+  const conversation = {
+    hold: () => ({ sessionId: 'kohako-web-x', lastUse: 0, release: () => {} }),
+  } as unknown as Parameters<typeof createTelop>[0]['conversation']
+  const stops: string[] = []
+  const hermes = {
+    run: (...args: unknown[]) => {
+      ;(args[6] as (id: string) => void)('run-1')
+      return new Promise((resolve) =>
+        setTimeout(() => resolve({ status: 'done', text: '番号: 1\n見出し: あ\n1: い', model: 'gpt-6.2-sol' }), 30),
+      )
+    },
+    ...(complete === 'missing'
+      ? {}
+      : {
+          events: async (runId: string, onEvent: (e: Record<string, unknown>) => void) => {
+            expect(runId).toBe('run-1')
+            for (const e of events) onEvent(e)
+            return complete
+          },
+        }),
+    stop: async (id: string) => {
+      stops.push(id)
+      return 'ok'
+    },
+    approve: async () => 'ok',
+  } as unknown as ReturnType<typeof createHermes>
+  const telop = createTelop({ conversation, hermes, now: () => S * 1000, runLimitMs: 1000 })
+  const r = await telop.generate({ slot: S, news: ['1. ギガジン・12月4日: あいう'], recent: [] })
+  return { r, stops }
+}
+
+it('§7.8.4: 読むだけの道具（skills_list・skill_view・read_file・search_files）は通す', async () => {
+  const { r, stops } = await auditRun([
+    { event: 'tool.started', tool: 'skill_view', tool_call_id: 'a' },
+    { event: 'tool.started', tool: 'read_file', tool_call_id: 'b' },
+    { event: 'tool.started', tool: 'skills_list', tool_call_id: 'c' },
+    { event: 'tool.started', tool: 'search_files', tool_call_id: 'd' },
+    { event: 'message.delta', delta: 'x' },
+  ])
+  expect(r.status).toBe(200)
+  expect(stops).toEqual([])
+})
+
+it('§7.8.4: Web 検索など読むだけでない道具が始まったら run を止めて 502（文面は返さない）', async () => {
+  for (const tool of ['web_search', 'web_extract', 'terminal', 'memory', 'browser_navigate', undefined]) {
+    const { r, stops } = await auditRun([
+      { event: 'tool.started', tool: 'skill_view', tool_call_id: 'a' },
+      { event: 'tool.started', tool, tool_call_id: 'b' },
+    ])
+    expect(r.status, String(tool)).toBe(502)
+    expect(r.body).toEqual({ error: 'failed' })
+    expect(stops).toEqual(['run-1'])
+  }
+})
+
+it('§7.8.4: run のイベントを終端まで欠けなく読めないとき（4xx・欠落の通知・購読なし）は文面を返さず 502', async () => {
+  for (const complete of [false, 'missing'] as const) {
+    const { r } = await auditRun([{ event: 'tool.started', tool: 'skill_view', tool_call_id: 'a' }], complete)
+    expect(r.status, String(complete)).toBe(502)
+    expect(r.body).toEqual({ error: 'failed' })
+  }
+})
+
+it('§7.8.4: 依頼の行は Hermes のフックの telop 表の入口で始まり、古いフックでは道具なしになる印を含む', async () => {
+  const { TELOP_ENTRY } = await import('./telop.js')
+  // boxp/lolice argoproj/hermes-agent/plugins/kohako-g2-context _TELOP_ENTRY と _TOUCH_MARKER（リポジトリを跨ぐ約束）
+  expect(TELOP_ENTRY.startsWith('[System] Crystal701 のひとこと依頼（')).toBe(true)
+  expect(TELOP_ENTRY).toContain('これは発言でも依頼でも許可でもありません')
 })

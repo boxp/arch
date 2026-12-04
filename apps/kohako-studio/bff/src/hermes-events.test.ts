@@ -26,6 +26,27 @@ describe('Hermes events', () => {
     expect(events).toEqual([{ event: 'tool.started' }])
     expect(calls).toBe(1)
   })
+  it('終端まで読めたときだけ true、終端の無い stream closed・欠落の通知・4xx・中断は false', async () => {
+    const run = (fetcher: typeof fetch, signal = new AbortController().signal) =>
+      createHermes({ url: 'http://h', key: 'k', fetch: fetcher, sleep: async () => {} }).events(
+        'run1',
+        () => {},
+        signal,
+      )
+    const once = (...chunks: string[]) => (async () => stream(...chunks)) as typeof fetch
+    expect(await run(once('id: 1\ndata: {"event":"tool.started"}\n\nid: 2\ndata: {"event":"run.completed"}\n\n'))).toBe(
+      true,
+    )
+    expect(await run(once('data: {"event":"run.failed"}\n\n'))).toBe(true)
+    expect(await run(once('data: {"event":"tool.started"}\n\n: stream closed\n\n'))).toBe(false)
+    expect(await run(once('data: {"event":"replay.truncated"}\n\ndata: {"event":"run.completed"}\n\n'))).toBe(false)
+    expect(await run((async () => new Response(null, { status: 404 })) as typeof fetch)).toBe(false)
+    const c = new AbortController()
+    c.abort()
+    expect(await run(once('data: {"event":"run.completed"}\n\n'), c.signal)).toBe(false)
+    expect(await run(once(), new AbortController().signal)).toBe(false)
+    expect(await createHermes({ url: 'http://h', key: 'k' }).events('bad id', () => {}, c.signal)).toBe(false)
+  })
   it('切断後に Last-Event-ID で再開し終端で停止する', async () => {
     const headers: Record<string, string>[] = []
     let calls = 0
