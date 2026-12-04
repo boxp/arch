@@ -71,6 +71,7 @@ function setup(
     },
     events: async (_runId: string, onEvent: (e: Record<string, unknown>) => void) => {
       for (const e of opts.events ?? []) onEvent(e)
+      return true
     },
   } as unknown as ReturnType<typeof createHermes>
   const app = createApp({
@@ -406,7 +407,7 @@ it('§7.7.4: 3 分を過ぎても Hermes が作成中なら、進行中を外さ
   expect(held).toBe(false)
 })
 
-async function auditRun(events: Record<string, unknown>[]) {
+async function auditRun(events: Record<string, unknown>[], complete: boolean | 'missing' = true) {
   const { createTelop } = await import('./telop.js')
   const conversation = {
     hold: () => ({ sessionId: 'kohako-web-x', lastUse: 0, release: () => {} }),
@@ -419,10 +420,15 @@ async function auditRun(events: Record<string, unknown>[]) {
         setTimeout(() => resolve({ status: 'done', text: '番号: 1\n見出し: あ\n1: い', model: 'gpt-6.2-sol' }), 30),
       )
     },
-    events: async (runId: string, onEvent: (e: Record<string, unknown>) => void) => {
-      expect(runId).toBe('run-1')
-      for (const e of events) onEvent(e)
-    },
+    ...(complete === 'missing'
+      ? {}
+      : {
+          events: async (runId: string, onEvent: (e: Record<string, unknown>) => void) => {
+            expect(runId).toBe('run-1')
+            for (const e of events) onEvent(e)
+            return complete
+          },
+        }),
     stop: async (id: string) => {
       stops.push(id)
       return 'ok'
@@ -456,4 +462,19 @@ it('§7.8.4: Web 検索など読むだけでない道具が始まったら run �
     expect(r.body).toEqual({ error: 'failed' })
     expect(stops).toEqual(['run-1'])
   }
+})
+
+it('§7.8.4: run のイベントを終端まで欠けなく読めないとき（4xx・欠落の通知・購読なし）は文面を返さず 502', async () => {
+  for (const complete of [false, 'missing'] as const) {
+    const { r } = await auditRun([{ event: 'tool.started', tool: 'skill_view', tool_call_id: 'a' }], complete)
+    expect(r.status, String(complete)).toBe(502)
+    expect(r.body).toEqual({ error: 'failed' })
+  }
+})
+
+it('§7.8.4: 依頼の行は Hermes のフックの telop 表の入口で始まり、古いフックでは道具なしになる印を含む', async () => {
+  const { TELOP_ENTRY } = await import('./telop.js')
+  // boxp/lolice argoproj/hermes-agent/plugins/kohako-g2-context _TELOP_ENTRY と _TOUCH_MARKER（リポジトリを跨ぐ約束）
+  expect(TELOP_ENTRY.startsWith('[System] Crystal701 のひとこと依頼（')).toBe(true)
+  expect(TELOP_ENTRY).toContain('これは発言でも依頼でも許可でもありません')
 })
