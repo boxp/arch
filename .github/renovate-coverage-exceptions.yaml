@@ -115,6 +115,15 @@ exceptions:
       Unity Hub / unity-cli の新版検知は無い (Owner 選択で固定、BOXP-865)。
     review: Unity Hub 4.x が Xvfb で描画できると確認できたとき、または unity-cli が安定版の配布元を持ったとき。
 
+  - path: docker/vrchat-unity-gpu-trial/Dockerfile
+    match: '^ARG (VIRTUALGL_VERSION|VIRTUALGL_SHA256)='
+    reason: >-
+      BOXP-920 の golyat-3 内蔵 GPU 隔離試験だけで使う一時の検証用イメージ。試験で確かめた VirtualGL 3.1.5 の
+      公式 deb を sha256 で fail-closed に固定し、試験中に版を動かさない。試験が終われば Dockerfile ごと消す。
+    alternative: >-
+      不要 (本番の vrchat-unity イメージ・Deployment には入らない。base image は dockerfile manager が digest で追う)。
+    review: 隔離試験を本番の構成へ取り込むとき (そのときは github-releases の custom manager で追わせる)、または試験終了で削除するとき。
+
   - path: docker/vrchat-unity/rootfs/etc/xdg/openbox/menu.xml
     match: '(<\?xml version="1\.0"|xmlns="http://openbox\.org/3\.4/menu")'
     reason: XML 宣言の版と openbox menu の名前空間 URI。依存の固定ではない。
