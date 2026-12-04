@@ -212,11 +212,18 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
     // 部屋へ: 積んだ分を戻り、引き出しは開き直さない
     await page.locator('#inbox-detail a.home-link[href="#board/BOXP-90001"]').click()
     await waitTicket(page, 'BOXP-90001')
-    await page.click('#board-close')
-    await page.waitForFunction(() => document.querySelector('#board').hidden, null, { timeout: 5000 })
-    await page.waitForTimeout(200)
-    s = await state(page)
-    check('room-button-goes-to-room', !s.board && !s.inbox && s.hash === '', s)
+    if (mobile) {
+      // BOXP-1025: スマホでは票を開いている間は盤の頭（部屋へ）を隠し票の欄を全面にする。×で開く前（受信箱）へ戻る
+      check('phone-head-hidden-while-ticket', !(await page.locator('#board-close').isVisible()))
+      await page.click('#board-ticket-close')
+      await page.waitForFunction(() => document.querySelector('#board').hidden, null, { timeout: 5000 })
+    } else {
+      await page.click('#board-close')
+      await page.waitForFunction(() => document.querySelector('#board').hidden, null, { timeout: 5000 })
+      await page.waitForTimeout(200)
+      s = await state(page)
+      check('room-button-goes-to-room', !s.board && !s.inbox && s.hash === '', s)
+    }
     // 狭い画面で頭の 3 部品が 1 行
     if (mobile) {
       await page.setViewportSize({ width: 320, height: 700 })
