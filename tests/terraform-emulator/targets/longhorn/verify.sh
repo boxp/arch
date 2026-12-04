@@ -23,14 +23,19 @@ for spec in 'arn:aws:s3:::boxp-longhorn-backup|s3:GetBucketLocation s3:ListBucke
   expected=${spec#*|}
   check "policy $resource" "$(aws iam get-user-policy --user-name longhorn-backup-user --policy-name longhorn-backup-policy --query "PolicyDocument.Statement[?Resource=='$resource' && Effect=='Allow'].Action[]" --output text | tr '\t' '\n' | sort | xargs)" "$expected"
 done
-key=$(aws iam list-access-keys --user-name longhorn-backup-user --query 'AccessKeyMetadata[0].AccessKeyId' --output text)
-check access-key-count "$(aws iam list-access-keys --user-name longhorn-backup-user --query 'length(AccessKeyMetadata)' --output text)" 1
+# BOXP-1014 段階1: 旧キーと交換後の新キーの2本を並べる(段階2で旧キーを削除し1本に戻す)。
+keys=$(aws iam list-access-keys --user-name longhorn-backup-user --query "AccessKeyMetadata[].AccessKeyId" --output text | tr "\t" "\n" | LC_ALL=C sort)
+check access-key-count "$(aws iam list-access-keys --user-name longhorn-backup-user --query 'length(AccessKeyMetadata)' --output text)" 2
 for spec in 'aws-access-key-id|SecureString' 'aws-secret-access-key|SecureString' 'aws-endpoints|String'; do
   name=${spec%%|*}
   type=${spec#*|}
   check "parameter $name type" "$(aws ssm get-parameter --name "/longhorn/backup/$name" --query Parameter.Type --output text)" "$type"
 done
-check access-key-value "$(aws ssm get-parameter --name /longhorn/backup/aws-access-key-id --with-decryption --query Parameter.Value --output text)" "$key"
+ssm_key=$(aws ssm get-parameter --name /longhorn/backup/aws-access-key-id --with-decryption --query Parameter.Value --output text)
+if grep -qxF -- "$ssm_key" <<<"$keys"; then echo "PASS: access-key-value"; else
+  echo "FAIL: access-key-value (actual: $ssm_key, expected: one of the user keys)"
+  failed=1
+fi
 secret=$(aws ssm get-parameter --name /longhorn/backup/aws-secret-access-key --with-decryption --query Parameter.Value --output text)
 if [[ -n "$secret" && "$secret" != None ]]; then echo 'PASS: secret value present'; else
   echo 'FAIL: secret value missing'
