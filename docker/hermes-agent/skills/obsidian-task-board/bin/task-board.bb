@@ -142,6 +142,11 @@
           "--writer-generation" (recur (nnext xs) (assoc opts :writer-generation (first more)))
           "--priority" (recur (nnext xs) (assoc opts :priority (first more)))
           "--assignee" (recur (nnext xs) (assoc opts :assignee (first more)))
+          "--until" (recur (nnext xs) (assoc opts :until (first more)))
+          "--for" (recur (nnext xs) (assoc opts :for (first more)))
+          "--deadline" (recur (nnext xs) (assoc opts :deadline (first more)))
+          "--by" (recur (nnext xs) (assoc opts :by (first more)))
+          "--reply-id" (recur (nnext xs) (assoc opts :reply-id (first more)))
           "--repo" (recur (nnext xs) (assoc opts :repo (first more)))
           "--s1-trial" (recur (nnext xs) (assoc opts :s1-trial (or (first more) "")))
           "--force-plan" (recur more (assoc opts :force-plan true))
@@ -167,8 +172,10 @@
 (defn require-lane [lane]
   (when (= "Waiting" lane)
     (die (str "A card cannot be put into Waiting by hand: Waiting needs a wait record. Use "
-              "`bb /opt/codex-workspace/task-board/task_board_runner.bb wait-reserve BOXP-N "
-              "(--until ISO|--for BOXP-M) --assignee AGENT --by NAME` instead.")))
+              "`task-board.bb request-wait BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] "
+              "--assignee AGENT --by NAME [--reply-id R]` (the runner applies it with its wait-reserve), "
+              "or inside codex-workspace `bb /opt/codex-workspace/task-board/task_board_runner.bb wait-reserve BOXP-N "
+              "(--until ISO|--for BOXP-M) --assignee AGENT --by NAME`.")))
   (when-not (contains? lanes lane)
     (die (str "Unsupported lane: " lane ". Expected one of " (str/join ", " (keys lanes)))))
   lane)
@@ -181,6 +188,23 @@
 (defn write-text! [path content]
   (fs/create-dirs (fs/parent path))
   (spit (str path) content))
+
+(defn write-text-atomic!
+  "BOXP-996 (spec 15, codex review of arch#16091): write a hidden temp file in the
+  same directory and rename it over `path`, so an interruption leaves the old or
+  the new ticket and never an empty or half-written one (the runner exits on a
+  ticket without frontmatter)."
+  [path content]
+  (let [target (fs/path (str path))
+        dir (fs/parent target)
+        tmp (fs/path dir (str "." (fs/file-name target) "." (random-uuid) ".tmp"))]
+    (fs/create-dirs dir)
+    (try
+      (spit (str tmp) content)
+      (java.nio.file.Files/move tmp target (into-array java.nio.file.CopyOption
+                                                       [java.nio.file.StandardCopyOption/ATOMIC_MOVE
+                                                        java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
+      (finally (fs/delete-if-exists tmp)))))
 
 (defn ticket-lock-dir []
   (fs/path (System/getProperty "java.io.tmpdir") "task-board-locks"))
@@ -524,6 +548,8 @@
                 lane (filter #(= lane (:lane %))))]
     (print-result opts {:tickets (vec cards)})))
 
+(declare wait-request-view)
+
 (defn cmd-show [opts id]
   (let [vault (vault-path opts)
         board (read-text (board-path vault))
@@ -532,6 +558,7 @@
         card (first cards)]
     (print-result opts {:ticket (select-keys ticket [:id :path :title :status :priority :assignee :repo :rev])
                         :card card
+                        :wait-request (wait-request-view (:frontmatter-lines ticket))
                         :consistency {:ticket-rev (:rev ticket) :card-rev (:rev card)
                                       :rev-match (= (:rev ticket) (:rev card))
                                       :assignee-match (= (:assignee ticket) (:assignee card))
@@ -831,6 +858,105 @@
                   new-ticket (apply-ticket-update ticket {:append-note note :note-source (:source opts)})]
               (write-text! path new-ticket))))
         (print-result opts result)))))
+
+;; BOXP-996 (vault Projects/task-board-waiting-lane/spec.md 15): a Hermes
+;; conversation registers a wait without a relay ticket. The helper only writes
+;; a one-shot request into the ticket's frontmatter (`wait_request`), keeping
+;; the board, the revision, the lane and the assignee. The runner reads it on
+;; its next tick and applies it with its own wait-reserve (ticket guard, recheck
+;; lock, write-ahead), then writes `wait_request_result` for the same id.
+(def wait-request-value #"[A-Za-z0-9@._:+,-]+")
+
+(defn kv-field [s]
+  (into {} (for [kv (str/split (or s "") #";") :when (str/includes? kv "=")]
+             (let [[k v] (str/split kv #"=" 2)] [k v]))))
+
+(defn wait-request-view
+  "The request and its state: pending until the runner writes a result for the
+  same id; nil without a request."
+  [fm-lines]
+  (let [req (kv-field (fm-get fm-lines "wait_request"))
+        res (kv-field (fm-get fm-lines "wait_request_result"))]
+    (when-let [id (present (get req "id"))]
+      (cond-> {:id id :until (get req "until") :for (get req "for") :deadline (get req "deadline")
+               :assignee (get req "assignee") :by (get req "by") :reply (get req "reply")
+               :rev (get req "rev") :at (get req "at")}
+        (not= id (get res "id")) (assoc :state "pending")
+        (= id (get res "id")) (assoc :state (get res "state") :wait (get res "wait")
+                                     :reason (get res "reason") :result-at (get res "at"))))))
+
+(defn parse-instant [s label]
+  (try (str (java.time.Instant/from (.parse java.time.format.DateTimeFormatter/ISO_OFFSET_DATE_TIME s)))
+       (catch Exception _ (die (str label " must be an ISO-8601 instant with an offset, e.g. 2026-12-05T00:00:00Z or 2026-12-05T09:00:00+09:00")))))
+
+(defn cmd-request-wait [opts id]
+  (let [vault (vault-path opts)
+        path (ticket-path vault id)
+        bpath (board-path vault)
+        assignee (or (present (:assignee opts)) (die "request-wait requires --assignee (the agent that resumes)"))
+        by (or (present (:by opts)) (die "request-wait requires --by"))
+        until (some-> (present (:until opts)) (parse-instant "--until"))
+        deadline (some-> (present (:deadline opts)) (parse-instant "--deadline"))
+        deps (when-let [f (present (:for opts))] (vec (map str/trim (str/split f #","))))
+        reply (present (:reply-id opts))
+        result-atom (atom nil)]
+    (when-not (or until deps) (die "request-wait requires --until and/or --for"))
+    (when (and deadline (not deps)) (die "--deadline needs --for (a deadline only applies to dependencies)"))
+    (when (some #(not (re-matches #"BOXP-\d+" %)) deps) (die "--for takes BOXP-N[,BOXP-M]"))
+    (when (> (count deps) 5) (die "--for takes at most 5 tickets"))
+    (when (some #{id} deps) (die "a ticket cannot wait for itself"))
+    (when (not= (count deps) (count (distinct deps))) (die "--for lists a ticket twice"))
+    (doseq [[label v] [["--assignee" assignee] ["--by" by] ["--reply-id" reply]]]
+      (when (and v (not (re-matches wait-request-value v)))
+        (die (str label " may only contain letters, digits and @._:+,- (no spaces)"))))
+    (refuse-own-handoff! id assignee true)
+    (with-board-lock bpath
+      (fn []
+        (with-ticket-lock opts path
+          (fn []
+            (let [ticket (ticket-data vault id)
+                  card (card-for (read-text bpath) id)
+                  pending (wait-request-view (:frontmatter-lines ticket))]
+              (when-not card (die (str id " has no card on the board")))
+              ;; spec 15: the card and the ticket at the same revision. A Ready card
+              ;; usually has no rev:: on either side (update --lane Ready drops it),
+              ;; which is the same revision too; the runner re-checks lane and status.
+              (when-not (and (= (:rev ticket) (:rev card))
+                             (= (:status ticket) (:status card)))
+                (die (str id ": the card and the ticket are not at the same revision yet (pending sync); retry after the next sync")))
+              (when-not (or (= "Ready" (:lane card))
+                            (and (= "Blocked" (:lane card)) (= "boxp" (:assignee card)) (= "boxp" (:assignee ticket))))
+                (die (str id " is in " (:lane card) " (assignee " (:assignee card) "): a wait request needs a Ready card, or a Blocked card of boxp"
+                          (when (= "Waiting" (:lane card)) "; to change the conditions of a Waiting card, cancel the wait first"))))
+              (when (= "pending" (:state pending))
+                (die (str id " already has a pending wait request " (:id pending) "; read its result with show --json before requesting again")))
+              (let [rid (str "wr-" (random-uuid))
+                    at (str (.truncatedTo (java.time.Instant/now) java.time.temporal.ChronoUnit/SECONDS))
+                    value (str/join ";" (for [[k v] [["id" rid] ["until" until] ["for" (some->> deps (str/join ","))]
+                                                     ["deadline" deadline] ["assignee" assignee] ["by" by]
+                                                     ["reply" reply] ["rev" (:rev card)]
+                                                     ;; spec 15: the run epoch the request was made in;
+                                                     ;; a run started since then makes the runner refuse it.
+                                                     ["epoch" (present (fm-get (:frontmatter-lines ticket) "run_epoch"))] ["at" at]]
+                                              :when v]
+                                          (str k "=" v)))
+                    note (str "待機登録依頼: id=" rid
+                              (when until (str "; 時刻=" until))
+                              (when deps (str "; 依存票=" (str/join "," deps)))
+                              (when deadline (str "; 期限=" deadline))
+                              "; 再開担当=" assignee "; 依頼者=" by (when reply (str "; reply_id=" reply))
+                              "; runner が次の tick で正規の wait-reserve として適用する（結果は wait_request_result）")
+                    new-ticket (render-ticket (fm-set (:frontmatter-lines ticket) "wait_request" value)
+                                              (append-note-lines (:body-lines ticket) (or (:source opts) by) note))]
+                (when-not (:dry-run opts)
+                  (write-text-atomic! path new-ticket))
+                ;; spec 15: the request is unconfirmed until the runner writes its result
+                ;; (another replica may start the run before the request reaches it).
+                (reset! result-atom {:action "request-wait" :id id :request-id rid :request value
+                                     :rev (:rev card) :dry-run (boolean (:dry-run opts)) :state "pending"
+                                     :message (str "依頼を書きました（未確定）。runner が適用するまで待機は登録されていません。"
+                                                   "show " id " --json の wait-request.state が applied になってから登録済みと伝え、refused なら reason を伝えてください。")})))))))
+    (print-result opts @result-atom)))
 
 (defn cmd-request-codex [opts id]
   (let [vault (vault-path opts)
@@ -1513,7 +1639,7 @@ fcntl.fcntl(fd, F_SETLEASE, fcntl.F_UNLCK)
                      (print-result opts (cond-> result @repair-result-backup (assoc :backup-path @repair-result-backup)))))))))))))
 
 (defn usage []
-  (die "Usage: task-board.bb <list|show|create|update|append-note|request-codex|verify-dispatch|delete|control-intent|reconcile-done> [args]\nverify-dispatch ID --expected-rev R [--assignee A] [--json]: started/awaiting-pickup (0), duplicate-cards (3), reverted (4), pending-sync (5), unknown (6)"))
+  (die "Usage: task-board.bb <list|show|create|update|append-note|request-codex|request-wait|verify-dispatch|delete|control-intent|reconcile-done> [args]\nverify-dispatch ID --expected-rev R [--assignee A] [--json]: started/awaiting-pickup (0), duplicate-cards (3), reverted (4), pending-sync (5), unknown (6)"))
 
 (defn root-user? []
   (let [uid (try
@@ -1526,7 +1652,7 @@ fcntl.fcntl(fd, F_SETLEASE, fcntl.F_UNLCK)
       (= "root" (System/getProperty "user.name")))))
 
 (defn guard-root-write! [cmd]
-  (when (and (#{"create" "update" "append-note" "request-codex" "delete" "reconcile-done"} cmd)
+  (when (and (#{"create" "update" "append-note" "request-codex" "request-wait" "delete" "reconcile-done"} cmd)
              (root-user?))
     (die (str "Root cannot run Task Board write commands (including --dry-run). Use:\n"
               "kubectl -n hermes-agent exec deploy/hermes-agent -c hermes-agent -- /command/s6-setuidgid hermes bb /opt/data/skills/note-taking/obsidian-task-board/bin/task-board.bb <command> ..."))))
@@ -1546,6 +1672,8 @@ fcntl.fcntl(fd, F_SETLEASE, fcntl.F_UNLCK)
                  (with-vault-writer-lock opts #(cmd-update opts id)))
       "append-note" (let [id (or id (die "append-note requires ticket id"))]
                       (with-vault-writer-lock opts #(cmd-append-note opts id)))
+      "request-wait" (let [id (or id (die "request-wait requires ticket id"))]
+                       (with-vault-writer-lock opts #(cmd-request-wait opts id)))
       "request-codex" (let [id (or id (die "request-codex requires ticket id"))]
                         (with-vault-writer-lock opts #(cmd-request-codex opts id)))
       "delete" (let [id (or id (die "delete requires ticket id"))]

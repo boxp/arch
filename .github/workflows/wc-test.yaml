@@ -37,7 +37,7 @@ jobs:
       contents: read
 
   plan:
-    uses: ./.github/workflows/wc-plan.yaml
+    uses: ./.github/workflows/wc-plan-private.yaml
     needs: setup
     # if services is empty, the build job is skipped
     if: "join(fromJSON(needs.setup.outputs.targets), '') != ''"

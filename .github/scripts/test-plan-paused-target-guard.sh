@@ -2,11 +2,11 @@
 # Tests the guard that stops PR plans for a paused target (BOXP-937 TD-04 / CD-10).
 # Expected values come from the spec (Obsidian Projects/arch-required-ci-migration/spec.md,
 # section 8, rules R11/R12, examples G1-G5), not from the implementation.
-# Usage: .github/scripts/test-plan-paused-target-guard.sh [path/to/wc-plan.yaml]
+# Usage: .github/scripts/test-plan-paused-target-guard.sh [path/to/wc-plan-private.yaml]
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-workflow="${1:-${script_dir}/../workflows/wc-plan.yaml}"
+workflow="${1:-${script_dir}/../workflows/wc-plan-private.yaml}"
 failures=0
 
 # The first step of the job `plan` (the lines from the first `      - ` to the next one).

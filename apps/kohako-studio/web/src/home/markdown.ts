@@ -93,7 +93,38 @@ function aim(a: Anchor, kind: NoteOpen, path: string, url: string) {
   } else a.title = `Obsidianで開く: ${path}`
 }
 const NOTE_BADGE: Record<NoteOpen, string> = { obsidian: 'Obsidianで開く', github: 'GitHubで見る' }
+// BOXP-1017 段 1: 票と盤のパスだけ、家の中の行き先（盤の票の欄・盤）を持つ。番号は 1〜6 桁。
+export function homeTarget(path: string): string | undefined {
+  const ticket = /^Tickets\/(BOXP-\d{1,6})(?:\.md)?$/.exec(path)
+  if (ticket) return `#board/${ticket[1]}`
+  return /^Boards\/Task Board(?:\.md)?$/.test(path) ? '#board' : undefined
+}
+// 家の盤が使える（入口が出ている）時だけ、票と盤のリンクを家の中で開く形にする（押しても何も起きない部品は出さない）。
+let boardHome = false
+/** 盤が使えるかを覚える。変わった時だけ true を返す（呼び手が表示済みのリンクを描き直す）。 */
+export function setBoardHome(on: boolean): boolean {
+  const changed = boardHome !== on
+  boardHome = on
+  return changed
+}
+// 名前 1 つ（家の中で開く）＋独立した Obsidianで開く のボタン 1 つ。見える部品と押せる所を 1 対 1 にする。
+function fillHomeLink(doc: Document, wrap: HTMLElement, path: string, text: string, target: string) {
+  const main = doc.createElement('a'),
+    label = doc.createElement('span'),
+    button = doc.createElement('a')
+  main.className = 'home-link'
+  main.href = target
+  main.title = `家の中で開く: ${path}`
+  label.textContent = text
+  main.append(label)
+  button.className = 'note-alt'
+  aim(button, 'obsidian', path, obsidianNoteUrl(path))
+  button.textContent = NOTE_BADGE.obsidian
+  wrap.replaceChildren(main, button)
+}
 function fillNoteLink(doc: Document, wrap: HTMLElement, path: string, text: string, target: NoteOpen) {
+  const home = boardHome ? homeTarget(path) : undefined
+  if (home) return fillHomeLink(doc, wrap, path, text, home)
   const urls: Record<NoteOpen, string | undefined> = { obsidian: obsidianNoteUrl(path), github: githubNoteUrl(path) },
     other: NoteOpen = target === 'github' ? 'obsidian' : 'github',
     main = doc.createElement('a'),
@@ -126,8 +157,8 @@ export function noteLinkElement(
   fillNoteLink(doc, wrap, note, text, target)
   return wrap
 }
-/** 表示済みのノートリンクを新しい既定で描き直す（Obsidian 側の href から検査済みパスを取り直す）。 */
-export function refreshNoteLinks(root: ParentNode, target: NoteOpen, doc: Document = document): void {
+/** 表示済みのノートリンクを新しい既定（と盤が使えるか）で描き直す（Obsidian 側の href から検査済みパスを取り直す）。 */
+export function refreshNoteLinks(root: ParentNode, target: NoteOpen = noteOpen, doc: Document = document): void {
   for (const wrap of Array.from(root.querySelectorAll<HTMLElement>('.note-link'))) {
     const anchors = Array.from(wrap.children) as HTMLAnchorElement[],
       obsidian = anchors.find((a) => (a.getAttribute('href') ?? '').startsWith('obsidian:')),
