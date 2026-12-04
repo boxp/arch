@@ -72,3 +72,22 @@ export function canStoreDrafts(kv: KV | null): boolean {
     return false
   }
 }
+
+/**
+ * 入力欄には端末に保存できた文しか置かない（fail-closed、仕様「段 2b-2a の家の画面」）。
+ * 入力の全体を自分の鍵へ保存し、保存できない・8000 文字を超える時はその入力を欄に入れず、
+ * 欄を直前に保存できた文（書きかけが無ければ今の本文）へ戻す。元の一覧は変えずに新しい一覧を返す。
+ */
+export function sectionInput(
+  drafts: ReadonlyMap<string, string>,
+  id: string,
+  text: string,
+  body: string,
+  save: (ticket: string, text: string) => boolean,
+): { drafts: Map<string, string>; field: string; error: 'store' | 'max' | null } {
+  const back = drafts.get(id) ?? body
+  if ([...text].length > MAX) return { drafts: new Map(drafts), field: back, error: 'max' }
+  if (drafts.get(id) === text) return { drafts: new Map(drafts), field: text, error: null }
+  if (!save(id, text)) return { drafts: new Map(drafts), field: back, error: 'store' }
+  return { drafts: new Map(drafts).set(id, text), field: text, error: null }
+}

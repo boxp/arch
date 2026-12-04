@@ -21,6 +21,7 @@ import {
   sectionBody,
   sectionCheck,
   sectionEditable,
+  sectionInput,
   sectionMessage,
 } from './sectionEdit'
 
@@ -1093,9 +1094,15 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
       err.hidden = true
       show(false)
     })
+    // 入力欄には端末に保存できた文しか置かない（保存できない・8000 文字を超える入力は直前に保存できた文へ戻す）。
     area.addEventListener('input', () => {
-      err.hidden = true
-      step({ kind: 'input', id, text: area.value })
+      const r = sectionInput(secDrafts[sec], id, area.value, body, saveFn)
+      secDrafts[sec] = r.drafts
+      if (r.field !== area.value) area.value = r.field
+      if (r.error === 'max') {
+        err.textContent = `${sec}は 8000 文字までです`
+        err.hidden = false
+      } else err.hidden = true
     })
     form.addEventListener('submit', (e) => {
       e.preventDefault()
@@ -1116,7 +1123,6 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
         showBand('保存中…', false)
         return
       }
-      step({ kind: 'input', id, text: area.value })
       save.disabled = true
       void sendSection(id, target, sec, body, c.to)
     })
@@ -1124,7 +1130,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     const warn = document.createElement('p')
     warn.className = 'bt-note-warn'
     warn.setAttribute('role', 'alert')
-    warn.textContent = 'この端末には下書きを保存できません。保存が済むまで、この画面を閉じないでください'
+    warn.textContent =
+      'この端末に保存できないため、今の入力は欄に入れませんでした。長い本文は Obsidian で編集してください'
     warn.hidden = store.ok()
     secWarns.set(sec, warn)
     // 他のページ（再読み込み前・閉じたタブ）が残した本文。本人が「欄に入れる」か「捨てる」まで触らない。

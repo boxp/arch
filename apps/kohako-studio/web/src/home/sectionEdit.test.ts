@@ -6,6 +6,7 @@ import {
   sectionBody,
   sectionCheck,
   sectionEditable,
+  sectionInput,
   sectionMessage,
 } from './sectionEdit'
 import { titleDraftApply } from './ticketEdit'
@@ -158,4 +159,93 @@ describe('段 2b-2a 家: 端末への保存', () => {
     expect(d.size).toBe(0)
     expect(kv.m.has('kohako-home-sec-context:BOXP-7001:p1')).toBe(false)
   })
+})
+
+// 容量の限られた端末（実ブラウザーの localStorage と同じく、残りに入らない書き込みだけが失敗する）。
+class Quota extends Mem {
+  constructor(public cap: number) {
+    super()
+  }
+  used(except?: string) {
+    let n = 0
+    for (const [k, v] of this.m) if (k !== except) n += k.length + v.length
+    return n
+  }
+  override setItem(k: string, v: string) {
+    if (this.used(k) + k.length + v.length > this.cap) throw new Error('QuotaExceededError')
+    super.setItem(k, v)
+  }
+}
+
+describe('段 2b-2a 家: 入力欄には端末に保存できた文しか置かない', () => {
+  const big = 'あ'.repeat(4500)
+  const setup = (cap: number) => {
+    const kv = new Quota(cap)
+    const st = noteStore(kv, 'P1', () => 1, SECTION_STORE_KIND.Summary)
+    return { kv, st, save: (id: string, t: string) => st.save(id, t) }
+  }
+  const recordOf = (kv: KV, id: string) =>
+    noteStore(kv, 'P2', () => 2, SECTION_STORE_KIND.Summary)
+      .others(id)
+      .map((r) => r.text)
+  it('書きかけ 合成A の後、残りの容量に入らない 4500 文字を貼ると欄は 合成A に戻り、記録も 合成A', () => {
+    const { kv, st, save } = setup(1000)
+    const a = sectionInput(new Map(), 'BOXP-7001', '合成A', '合成', save)
+    expect(a).toMatchObject({ field: '合成A', error: null })
+    const b = sectionInput(a.drafts, 'BOXP-7001', big, '合成', save)
+    expect(b.field).toBe('合成A')
+    expect(b.error).toBe('store')
+    expect(b.drafts.get('BOXP-7001')).toBe('合成A')
+    expect(recordOf(kv, 'BOXP-7001')).toEqual(['合成A'])
+    expect(st.ok()).toBe(false)
+  })
+  it('書きかけが無い時に保存できない入力は、欄を今の本文に戻し記録は無い', () => {
+    const { kv, save } = setup(100)
+    const r = sectionInput(new Map(), 'BOXP-7001', big, '合成', save)
+    expect(r.field).toBe('合成')
+    expect(r.error).toBe('store')
+    expect(r.drafts.has('BOXP-7001')).toBe(false)
+    expect(recordOf(kv, 'BOXP-7001')).toEqual([])
+  })
+  it('8001 文字になる入力は保存せず直前の文に戻す（8000 文字の注意）', () => {
+    const { kv, save } = setup(1_000_000)
+    const a = sectionInput(new Map(), 'BOXP-7001', '合成A', '合成', save)
+    const b = sectionInput(a.drafts, 'BOXP-7001', 'x'.repeat(8001), '合成', save)
+    expect(b).toMatchObject({ field: '合成A', error: 'max' })
+    expect(recordOf(kv, 'BOXP-7001')).toEqual(['合成A'])
+    expect(sectionInput(a.drafts, 'BOXP-7001', 'x'.repeat(8000), '合成', save).error).toBe(null)
+  })
+  it('保存できない注意の後、短い文で保存できれば注意は消える（ok に戻る）', () => {
+    const { st, save } = setup(1000)
+    const a = sectionInput(new Map(), 'BOXP-7001', big, '合成', save)
+    expect(st.ok()).toBe(false)
+    const b = sectionInput(a.drafts, 'BOXP-7001', '短い', '合成', save)
+    expect(b).toMatchObject({ field: '短い', error: null })
+    expect(st.ok()).toBe(true)
+  })
+  it('全順序（入力 5 種 × 深さ 5）: 欄の書きかけはいつも端末の記録と同じ', () => {
+    const inputs = ['合成A', '合成AB', big, 'x'.repeat(8001), '']
+    const walk = (depth: number, seq: string[]) => {
+      if (depth === 0) {
+        const { kv, save } = setup(6000)
+        let drafts = new Map<string, string>()
+        for (const t of seq) {
+          const r = sectionInput(drafts, 'BOXP-7001', t, '合成', save)
+          drafts = r.drafts
+          const d = drafts.get('BOXP-7001')
+          const rec = recordOf(kv, 'BOXP-7001')
+          if (d) {
+            expect(r.field).toBe(d)
+            expect(rec).toEqual([d])
+          } else {
+            expect(rec).toEqual([])
+            expect(r.field).toBe(d === '' ? '' : '合成')
+          }
+        }
+        return
+      }
+      for (const t of inputs) walk(depth - 1, [...seq, t])
+    }
+    walk(5, [])
+  }, 60_000)
 })
