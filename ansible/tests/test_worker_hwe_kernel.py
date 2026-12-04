@@ -4,6 +4,7 @@ Expected values come from the Obsidian spec Projects/vrchat-avatar-on-lolice/wor
 (§2 pre-check examples, §3 post-boot examples), not from the implementation.
 """
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -227,3 +228,108 @@ class DeriveTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# Spec §3 "ログに出してよいもの": kubectl reads of cluster objects never print raw output,
+# and the Ready jsonpath reaches kubectl with its quotes intact.
+TASKS_DIR = ROOT / 'roles' / 'worker_hwe_kernel' / 'tasks'
+READY_EXPR = '{.status.conditions[?(@.type=="Ready")].status}'
+LEAK = 'LEAKED-MACHINE-ID-0123456789'
+
+
+def _tasks(node):
+    for t in node or []:
+        yield t
+        for key in ('block', 'rescue', 'always'):
+            yield from _tasks(t.get(key))
+
+
+def role_tasks():
+    import yaml
+    for f in sorted(TASKS_DIR.glob('*.yml')):
+        for t in _tasks(yaml.safe_load(f.read_text())):
+            yield f.name, t
+
+
+def command_text(task):
+    for mod in ('ansible.builtin.command', 'ansible.builtin.shell'):
+        if mod in task:
+            v = task[mod]
+            if isinstance(v, dict):
+                return ' '.join(v['argv']) if isinstance(v.get('argv'), list) else str(v.get('argv', v.get('cmd', '')))
+            return str(v)
+    return ''
+
+
+FAKE_KUBECTL = f'''#!/bin/bash
+for a in "$@"; do
+  if [ "$a" = "-o" ]; then next=1; continue; fi
+  if [ -n "$next" ]; then
+    if [ "$a" = 'jsonpath={READY_EXPR}' ] && [ -z "$FAKE_FAIL" ]; then echo True; exit 0; fi
+    echo '{{"status":{{"nodeInfo":{{"machineID":"{LEAK}"}}}}}}'
+    echo "error: jsonpath broken: {LEAK}" >&2
+    exit 1
+  fi
+done
+echo "unexpected args" >&2; exit 2
+'''
+
+
+def run_ready_task(name, fail=False):
+    import yaml
+    task = next(t for _, t in role_tasks() if t.get('name') == name)
+    task = {k: v for k, v in task.items()
+            if k not in ('delegate_to', 'become', 'until', 'retries', 'delay')}
+    task['register'] = 'r'
+    with tempfile.TemporaryDirectory() as tmp:
+        b = Path(tmp) / 'bin'
+        b.mkdir()
+        (b / 'kubectl').write_text(FAKE_KUBECTL)
+        (b / 'kubectl').chmod(0o755)
+        out = Path(tmp) / 'out.txt'
+        pb = Path(tmp) / 'pb.yml'
+        pb.write_text(yaml.safe_dump([{
+            'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
+            'vars': {'worker_hwe_kernel_kubeconfig': '/dev/null', 'inventory_hostname': 'golyat-3',
+                     'worker_hwe_kernel_ready_timeout': 10},
+            'tasks': [task, {'ansible.builtin.copy': {'content': '{{ r.stdout | default("") }}|{{ r.rc }}',
+                                                       'dest': str(out), 'mode': '0600'}}],
+        }]))
+        cfg = Path(tmp) / 'ansible.cfg'
+        cfg.write_text('[defaults]\n')
+        env = dict(os.environ, ANSIBLE_ROLES_PATH=str(ROOT / 'roles'), ANSIBLE_CONFIG=str(cfg),
+                   PATH=f'{b}:{os.environ["PATH"]}')
+        if fail:
+            env['FAKE_FAIL'] = '1'
+        res = subprocess.run(['ansible-playbook', '-i', 'localhost,', str(pb)], env=env, text=True,
+                             capture_output=True, check=False)
+        return res, (out.read_text() if out.exists() else None)
+
+
+class LogSafetyTest(unittest.TestCase):
+    def test_object_reads_are_no_log(self):
+        reads = [(f, t) for f, t in role_tasks()
+                 if 'kubectl' in command_text(t) and re.search(r"\bget\b", command_text(t))]
+        self.assertGreaterEqual(len(reads), 5)
+        for f, t in reads:
+            if 'custom-columns' in command_text(t):
+                continue  # namespace/name/phase only (spec allows it)
+            self.assertIs(t.get('no_log'), True, f'{f}: {t.get("name")}')
+
+    def test_ready_reads_keep_quotes(self):
+        for name in ('Read node Ready condition', 'Wait for the node to be Ready'):
+            res, out = run_ready_task(name)
+            self.assertEqual(out, 'True|0', name + res.stdout + res.stderr)
+            self.assertNotIn(LEAK, res.stdout + res.stderr, name)
+
+    def test_failed_ready_read_does_not_print_node(self):
+        # The read itself does not fail the play (the gather assert reports rc only);
+        # the raw Node output must not reach the log either way.
+        for name in ('Read node Ready condition', 'Wait for the node to be Ready'):
+            res, out = run_ready_task(name, fail=True)
+            self.assertNotIn(LEAK, res.stdout + res.stderr, name)
+            self.assertTrue(out is not None and out.endswith('|1'), name)
+        assert_task = next(t for _, t in role_tasks() if t.get('name') == 'Fail on a cluster read error (rc only)')
+        self.assertIn('rc={{ _hwe_ready.rc }}', assert_task['ansible.builtin.assert']['fail_msg'])
+        self.assertNotIn('stdout', str(assert_task) + str(assert_task))
+        self.assertNotIn('stderr', str(assert_task))

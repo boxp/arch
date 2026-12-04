@@ -132,9 +132,15 @@
   changed_when: false
 
 - name: Wait for the node to be Ready
-  ansible.builtin.command: >-
-    kubectl --kubeconfig={{ worker_hwe_kernel_kubeconfig }} get node {{ inventory_hostname }}
-    -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ worker_hwe_kernel_kubeconfig }}"
+      - get
+      - node
+      - "{{ inventory_hostname }}"
+      - -o
+      - 'jsonpath={.status.conditions[?(@.type=="Ready")].status}'
   delegate_to: "{{ worker_hwe_kernel_delegate }}"
   become: true
   register: _hwe_post_ready
@@ -143,6 +149,7 @@
   delay: 10
   changed_when: false
   failed_when: false
+  no_log: true  # spec §3: raw output may hold the whole Node object
 
 - name: Decide after the reboot
   ansible.builtin.include_tasks: decide_post.yml
