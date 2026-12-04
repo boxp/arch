@@ -97,3 +97,25 @@ PR-A を先に入れると、PR-B までの間に `terraform/aws/longhorn`（SSM
 - マージ後の apply run 47190991726: 公開 Artifact からは meta（378 bytes）だけを取得し、S3 から取得した `plan.out` を hash 照合のうえ `terraform apply`（1 added）。apply のログ・Artifacts（0 件）にも canary は 0 件。
 - 片付け: #16079 で `destroy: true` にし、マージ後の apply run 47192879933 が S3 の plan を hash 照合して destroy（0 added, 0 changed, 1 destroyed）に成功。その後ディレクトリを削除（本 PR、削除のみで plan・apply は走らない）。
 - 残る別経路（本対応の範囲外・BOXP-937 へ後続として返す）: destroy plan では `terraform_data` の state 値が sensitive 扱いされず、tfcmt の PR コメントと run ログに平文で出た（#16079 の run 47192087363）。plan_file_s3 は planファイル（json・binary）の公開を閉じるが、plan 本文の PR コメント・ログ経由で sensitive 扱いされない値が出る経路は残る。
+
+## ルート集約・全展開（TD-03、2026-12-04、本人承認 CD-12、仕様 R29・R30）
+
+- 変更: `tfaction-root.yaml` の root に `plan_file_s3`（bucket `boxp-arch-tfaction-plan-file`・key_prefix `tfaction_plan/`）を 1 か所だけ置き、各 target group の個別設定と `terraform/aws/tfaction` 専用 group（Artifacts 保存の除外）を削除した。`terraform/aws/tfaction` は `terraform/aws/**` に含まれ、自身の plan も S3 に保存する。tfaction v2.3.5 の解決順は `tfaction.yaml` → 最初に一致した group → root（`src/actions/get-target-config/index.ts`）。
+- 前提（成立済み）: バケットと最小 IAM は apply 済み（run 47188827914）、他 target で非公開保存と受け渡しを合成 canary で確認済み（上記）。
+- 自己依存と最悪時: バケット・バケットポリシー・plan ロールの PutObject・apply ロールの GetObject が壊れると、全 target（tfaction 自身を含む）の plan / apply が S3 で失敗して止まる（fail-closed、json/binary は公開しない）。直す PR の plan も同じく失敗するので CI だけでは直せない。この場合は次の手動復旧を行う（公開 Artifacts には戻さない）。
+
+### 最悪時の手動復旧手順（R30）
+
+1. 迂回しない: `plan_file_s3` を外す PR、公開 Artifacts への保存、plan なし apply、旧 run の Re-run はしない。失敗している PR は止めたままでよい（公開は起きない）。
+2. 原因の確認: 失敗した run のログで、plan の PutObject か apply の GetObject のどちらが、AccessDenied / NoSuchBucket などで失敗したかを見分ける。
+3. 本人の手元から復旧: AWS アカウント 839695154978 の管理者権限（本人の手元の認証情報。CI のロールは使わない）で main（修正が要るなら修正 PR の branch）を checkout し、
+   `cd terraform/aws/tfaction && terraform init && terraform plan -out=<手元の一時ファイル>` で差分を確認してから `terraform apply <その一時ファイル>`。state は CI と同じ `tfaction-state` の `terraform/aws/tfaction/v1/terraform.tfstate`。plan ファイルは手元だけに置き、終わったら消す。
+4. 確認: 修正 PR があれば新しい push で CI の plan を取り直し、plan が S3 に保存され `No changes` になること、マージ後の apply が S3 取得と hash 照合で成功することを見る。修正 PR がなければ、`terraform/aws/tfaction` へのコメントだけの変更 PR で同じことを見る。
+5. 記録: 何が壊れ、何を手で適用したかをチケット Notes に残す。
+
+### 検証と未実地
+
+- `tests/plan-file-s3/test-root-config.bb`: 仕様の Q19〜Q22（root にあること・root 以外のどこにもないこと・tfaction target が除外されず `terraform/aws/**` を使うこと・tfaction.yaml を持つ全 target の実効値）。変更前の設定で 9 件失敗、変更後に全件成功。group に `plan_file_s3` を戻す変異で Q20 が失敗することも確認。
+- この PR は CI 定義変更なので特権 plan は走らない。反映後に `terraform/aws/tfaction` のコメントだけの変更 PR で、plan が S3 に保存され（公開 Artifacts は meta と plan-result のみ）、マージ後の apply が S3 取得と hash 照合で成功する（No changes）ことを確かめる。
+- 未実地: 手動復旧手順（R30）は本番のバケットや IAM を壊さないと再現できないため実地確認していない。本人の手元の管理者権限の有無も本 workspace からは確かめられない。
+- Lean/TLA+: 不要（R29 は固定の設定値の解決で全 target を数え上げる直接テストで確かめる。R30 は人が一度だけ行う手順で状態機械・並行の規則がない）。
