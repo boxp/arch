@@ -5,7 +5,8 @@
 #      (every attribute, also conns_active_at and future ones) and no value of origin_ip,
 #      opened_at, conns_active_at or conns_inactive_at elsewhere,
 #      on stdout or stderr, whatever the value's format (fractional seconds,
-#      IPv6, old -> new, quoted key); every other line is unchanged.
+#      IPv6, old -> new, quoted key), and no AWS access key ID (AKIA/ASIA) on any line nor
+#      any value inside an aws_iam_access_key block (R1c); every other line is unchanged.
 #   R2 the exit code of terraform is kept (plan -detailed-exitcode returns 2).
 #   R3 every other subcommand, and any -json output, is passed through byte for byte
 #      with stdin (state pull/push, show -json, version, init ...).
@@ -268,6 +269,49 @@ run_filter 0 apply
 expect "F9 connection keys are redacted outside a block" '  + conns_active_at = (redacted by BOXP-1014)
   ~ conns_inactive_at = (redacted by BOXP-1014)
   + other = "kept"' "$out_got"
+
+# F10 (R1c): an AWS access key ID (AKIA/ASIA + 16 characters) is redacted on any line
+# (refresh, creation, destroy, outputs), and an aws_iam_access_key block is redacted to its
+# closing brace whatever the attribute; other text is unchanged. The IDs are the examples
+# of the AWS documentation.
+key_text='aws_iam_access_key.longhorn_backup: Refreshing state... [id=AKIAIOSFODNN7EXAMPLE]
+aws_iam_access_key.longhorn_backup_rotated: Creation complete after 1s [id=AKIAI44QH8DHBEXAMPLE]
+aws_iam_access_key.old: Destroying... [id=ASIAIOSFODNN7EXAMPLE]
+  + key_id = "xAKIAIOSFODNN7EXAMPLEx"
+  # aws_iam_access_key.longhorn_backup will be destroyed
+  - resource "aws_iam_access_key" "longhorn_backup" {
+      - create_date = "2020-01-01T00:00:00Z" -> null
+      - id          = "AKIAIOSFODNN7EXAMPLE" -> null
+      - status      = "Active" -> null
+      - user        = "longhorn-backup-user" -> null
+    }
+  + resource "aws_ssm_parameter" "p" {
+      + name  = "/longhorn/backup/aws-credentials"
+      + value = (sensitive value)
+    }
+AKIA-not-a-key AKIASHORT'
+key_want='aws_iam_access_key.longhorn_backup: Refreshing state... [id=(redacted by BOXP-1014)]
+aws_iam_access_key.longhorn_backup_rotated: Creation complete after 1s [id=(redacted by BOXP-1014)]
+aws_iam_access_key.old: Destroying... [id=(redacted by BOXP-1014)]
+  + key_id = "x(redacted by BOXP-1014)x"
+  # aws_iam_access_key.longhorn_backup will be destroyed
+  - resource "aws_iam_access_key" "longhorn_backup" {
+      - create_date = (redacted by BOXP-1014)
+      - id          = (redacted by BOXP-1014)
+      - status      = (redacted by BOXP-1014)
+      - user        = (redacted by BOXP-1014)
+    }
+  + resource "aws_ssm_parameter" "p" {
+      + name  = "/longhorn/backup/aws-credentials"
+      + value = (sensitive value)
+    }
+AKIA-not-a-key AKIASHORT'
+printf '%s\n' "$key_text" >"$tmp/out"
+printf '%s\n' "$key_text" >"$tmp/err"
+run_filter 0 apply
+expect "F10 access key IDs and aws_iam_access_key blocks are redacted (stdout)" "$key_want" "$out_got"
+expect "F10 access key IDs and aws_iam_access_key blocks are redacted (stderr)" "$key_want" "$err_got"
+: >"$tmp/err"
 
 if ((failures > 0)); then
   echo "${failures} failure(s)"
