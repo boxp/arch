@@ -2,7 +2,7 @@
 // BFF は page.route で完全にモックし、盤と票は合成（番号は BOXP-9xxxx だけ）を bff の解析器で返す。実在の票・本番は使わない。
 // 使い方: (cd bff && npm run build) && (cd web && npm run build) のあと
 //   DIST=<web/dist> node ticket1025.mjs <出力先（vault の外）>
-// 前の build を測る時は DIST に main の build を渡す（`広げる` の項目は「無し」と記録する）。
+// 前の build を測る時は MODE=before と DIST に main の build を渡す（`広げる` の項目は「無し」と記録する）。後の build では `広げる` が無ければ失敗。
 import { chromium } from 'playwright'
 import http from 'node:http'
 import fs from 'node:fs'
@@ -18,7 +18,13 @@ fs.mkdirSync(out, { recursive: true })
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.wasm': 'application/wasm' }
 const server = http
   .createServer((req, res) => {
-    const p = decodeURIComponent(new URL(req.url, 'http://localhost').pathname).replace(/^\/kohako\/?/, '') || 'home.html'
+    let p
+    try {
+      p = decodeURIComponent(new URL(req.url, 'http://localhost').pathname).replace(/^\/kohako\/?/, '') || 'home.html'
+    } catch {
+      res.writeHead(400)
+      return res.end()
+    }
     fs.readFile(path.join(dist, path.normalize(p).replace(/^(\.\.[/\\])+/, '')), (err, data) => {
       if (err) {
         res.writeHead(404)
@@ -28,7 +34,7 @@ const server = http
       res.end(data)
     })
   })
-  .listen(port)
+  .listen(port, '127.0.0.1')
 
 const card = (id, title, extra = '') => `- [ ] [[Tickets/${id}|${id}: ${title}]] #ticket priority::medium assignee::claude-opus repo::boxp/arch${extra} rev::r1`
 const boardText = [
@@ -57,9 +63,10 @@ async function newPage(viewport, mobile) {
   const ctx = await browser.newContext({ viewport, isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' }),
     page = await ctx.newPage()
   page.on('request', (req) => {
-    if (new URL(req.url()).hostname !== 'localhost') external.push(req.url())
+    const u = new URL(req.url())
+    if (/^https?:$/.test(u.protocol) && u.origin !== `http://localhost:${port}`) external.push(req.url())
   })
-  await page.route(/^https?:\/\/(?!localhost)/, (route) => route.abort())
+  await page.route((u) => /^https?:$/.test(u.protocol) && u.origin !== `http://localhost:${port}`, (route) => route.abort())
   await page.route('**/kohako/api/v1/**', async (route) => {
     const p = new URL(route.request().url()).pathname.split('/v1/')[1],
       json = (status, data) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) })
@@ -153,17 +160,47 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
       await page.waitForTimeout(300)
       res.wide = await measure(page)
       await shot(page, '2-wide')
-      check('wide-hides-columns', !res.wide.columnsVisible && res.wide.paneWidth > res.open.paneWidth && res.wide.wideBtn.text === '元の幅へ' && res.wide.wideBtn.pressed === 'true', res.wide)
+      check('wide-hides-columns', !res.wide.columnsVisible && res.wide.paneWidth > res.open.paneWidth && res.wide.wideBtn.text === '元の幅へ' && res.wide.wideBtn.pressed === null, res.wide)
       check('wide-keeps-edit', await page.evaluate(() => !!document.querySelector('#board-ticket-body .bt-section-edit textarea')))
-      await page.goto(`${base}#board/BOXP-90001`)
+      await page.reload()
       await waitTicket(page, 'BOXP-90001')
       res.wideReload = await measure(page)
-      check('wide-remembered', !res.wideReload.columnsVisible && res.wideReload.wideBtn?.pressed === 'true', res.wideReload)
+      check('wide-remembered', !res.wideReload.columnsVisible && res.wideReload.wideBtn?.text === '元の幅へ', res.wideReload)
       await page.click('#board-ticket-wide')
       await page.waitForTimeout(300)
       res.restore = await measure(page)
       check('restore', res.restore.columnsVisible && res.restore.paneWidth === res.open.paneWidth && res.restore.wideBtn.text === '広げる', res.restore)
+      // キーボード: 広げた状態でカードを Enter で開くと欄へフォーカス、Esc で閉じるとカードへ戻る。
+      await page.click('#board-ticket-wide')
+      await page.click('#board-ticket-close')
+      await page.waitForFunction(() => document.querySelector('#board-ticket').hidden, null, { timeout: 5000 })
+      await page.focus('.bcard.ticket[data-id="BOXP-90001"]')
+      await page.keyboard.press('Enter')
+      await waitTicket(page, 'BOXP-90001')
+      res.keyboard = await page.evaluate(() => ({ focusInPane: !!document.activeElement?.closest('#board-ticket'), columnsHidden: getComputedStyle(document.querySelector('#board-columns')).display === 'none' }))
+      await page.keyboard.press('Escape')
+      await page.waitForFunction(() => document.querySelector('#board-ticket').hidden, null, { timeout: 5000 })
+      res.keyboard.focusBack = await page.evaluate(() => document.activeElement?.dataset?.id ?? document.activeElement?.tagName)
+      check('wide-keyboard-focus', res.keyboard.focusInPane && res.keyboard.columnsHidden && res.keyboard.focusBack === 'BOXP-90001', res.keyboard)
+      await page.click('.bcard.ticket[data-id="BOXP-90001"]')
+      await waitTicket(page, 'BOXP-90001')
+      await page.click('#board-ticket-wide')
+      await page.waitForTimeout(300)
+    } else if (!mobile && process.env.MODE !== 'before') {
+      check('wide-button-present', false, res.open.wideBtn)
     } else res.wide = mobile ? 'スマホでは出さない' : '無し（前の build）'
+    // Notes の囲みは一覧として読み上げられる（role="list"）
+    if (process.env.MODE !== 'before') check('notes-role-list', await page.evaluate(() => document.querySelector('#board-ticket-body [data-section="Notes"] .md > ul')?.getAttribute('role') === 'list'))
+    // スマホで票を開いている間は / を捕まえない（検索欄は隠れている）
+    if (mobile && process.env.MODE !== 'before') {
+      await page.focus('#board-ticket-close')
+      res.slash = await page.evaluate(() => {
+        const ev = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true })
+        document.activeElement.dispatchEvent(ev)
+        return { prevented: ev.defaultPrevented, searchFocused: document.activeElement === document.querySelector('#board-search') }
+      })
+      check('phone-slash-not-captured', !res.slash.prevented && !res.slash.searchFocused, res.slash)
+    }
     // 本文の票リンク → 戻る
     await page.locator('#board-ticket-body a.home-link', { hasText: 'BOXP-90002' }).first().click()
     await waitTicket(page, 'BOXP-90002')
@@ -190,6 +227,7 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
 }
 await browser.close()
 server.close()
+if (external.length) failures.push('external-requests')
 const result = { dist, results, failures, external }
 fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify(result, null, 2))
 console.log(JSON.stringify(result, null, 2))

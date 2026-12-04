@@ -121,8 +121,8 @@ describe('票の欄の読みやすさ（BOXP-1025）', () => {
       ob = head.indexOf('id="board-ticket-obsidian"')
     expect(wide).toBeGreaterThan(0)
     expect(wide).toBeLessThan(ob)
-    expect(head).toMatch(
-      /<button id="board-ticket-wide" type="button" class="[^"]*bt-wide[^"]*" aria-pressed="false"[^>]*>広げる<\/button>/,
-    )
+    expect(head).toMatch(/<button id="board-ticket-wide" type="button" class="[^"]*bt-wide[^"]*"[^>]*>広げる<\/button>/)
+    // 押した状態は aria-pressed で示さず、名前（広げる／元の幅へ）で次の操作を示す。
+    expect(/<button id="board-ticket-wide"[^>]*aria-pressed/.test(head)).toBe(false)
   })
 })
