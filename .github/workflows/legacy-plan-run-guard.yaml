@@ -1,0 +1,39 @@
+---
+# BOXP-991 / INC-10 AI-2: cancel PR test runs that may use a pre-switch workflow
+# definition (no plan_file_s3, plan json/binary uploaded to public Artifacts):
+# re-runs of runs created before the switch (R28) and runs whose PR base is not
+# main (R27, branches cut before the switch). workflow_run always uses the
+# default branch's definition, so old branches and old runs cannot remove it.
+# Nothing is deleted; uploads that slipped through are reported by failing.
+# Spec: Obsidian Projects/arch-required-ci-migration/spec.md section 12.
+name: legacy-plan-run-guard
+on:
+  workflow_run:
+    # "test" is the current name of test.yaml; "pull_request_target" its name
+    # before 2026-12-03 (feefbf6af), still used by old runs and branches.
+    workflows:
+      - test
+      - pull_request_target
+    types:
+      - requested
+      - in_progress
+      - completed
+
+permissions: {}
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # cancel the run and list its artifacts
+      contents: read # checkout and look up the run's pull requests
+      pull-requests: read # look up the run's pull requests by head SHA
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/legacy-plan-run-guard
+      - run: .github/scripts/legacy-plan-run-guard/guard.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
