@@ -17052,12 +17052,16 @@
                        ticket-id
                        (fn []
                          (let [path (board-path)
-                               out (f (vec (read-lines path)))]
+                               out (if ((resolve 'home-apply/conflict-copy?) path)
+                                     @(resolve 'home-apply/conflict-copy-held)
+                                     (f (vec (read-lines path))))]
                            (when (= :applied (:result out))
                              (write-lines! path (:lines out)))
                            (dissoc out :lines))))))))))
    :note! (fn [ticket-id text]
             (binding [*fail-throws?* true]
+              ;; A note is never held by an Obsidian Sync conflict copy: held would leave the
+              ;; text only in the browser. Appending one bullet does not touch the copy.
               (if-not (fs/exists? (ticket-path ticket-id))
                 {:result :rejected :reason "no_ticket"}
                 (do (append-note-once! ticket-id (str/join " " (take 2 (str/split text #" "))) text)

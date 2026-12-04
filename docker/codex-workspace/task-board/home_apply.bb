@@ -81,6 +81,24 @@
          :lines (vec (concat (subvec without 0 at) [line] (subvec without at)))}))))
 
 ;; ---------------------------------------------------------------------------
+;; Obsidian Sync conflict copies (`ob` names them `{stem} (Conflicted copy {device} {time}).md`
+;; or `{stem} (Conflicted copy).md` next to the file). While one exists the board is not
+;; reordered. Notes are still appended (held would leave the text only in the browser).
+
+(defn conflict-copy-name? [file-name other]
+  (let [stem (str/replace file-name #"\.md$" "")]
+    (boolean (and (str/starts-with? other (str stem " (Conflicted copy"))
+                  (re-matches #" \(Conflicted copy( [^)]*)?\)\.md" (subs other (count stem)))))))
+
+(defn conflict-copy? [path]
+  (let [f (fs/file-name path)
+        dir (fs/parent (fs/absolutize path))]
+    (boolean (and dir (fs/directory? dir)
+                  (some #(conflict-copy-name? f (fs/file-name %)) (fs/list-dir dir))))))
+
+(def conflict-copy-held {:result :held :reason "conflict_copy"})
+
+;; ---------------------------------------------------------------------------
 ;; Requests
 
 (defn- rejected [reason] {:result :rejected :reason reason})
