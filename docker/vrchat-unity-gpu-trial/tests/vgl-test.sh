@@ -65,6 +65,10 @@ else
 fi
 check "supervisord hub via vgl" grep -q '^command=/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub' "$t/img/etc/vrchat-unity/supervisord.conf"
 check "only hub line changed" [ "$(grep -c 'vrchat-unity-vgl' "$t/img/etc/vrchat-unity/supervisord.conf")" = 1 ]
+# 閲覧専用 x11vnc はクリップボードをやり取りしない（-nosel、仕様 §6.2）。操作用 x11vnc は変えない。
+check "viewonly x11vnc has -nosel" grep -qE '^command=/usr/bin/x11vnc .*-viewonly.* -nosel( |$)' "$t/img/etc/vrchat-unity/supervisord.conf"
+check "interactive x11vnc keeps clipboard" [ "$(grep -E '^command=/usr/bin/x11vnc .*-rfbport 5900' "$t/img/etc/vrchat-unity/supervisord.conf" | grep -c -- '-nosel')" = 0 ]
+check "only one -nosel" [ "$(grep -c -- '-nosel' "$t/img/etc/vrchat-unity/supervisord.conf")" = 1 ]
 
 # firefox-novgl: LD_PRELOAD と VGL_* を外して exec する（exec 先を偽物にして環境を見る）。
 sed 's#/opt/firefox/firefox#'"$t"'/fakefox#' "$here/rootfs/usr/local/libexec/firefox-novgl" >"$t/novgl"

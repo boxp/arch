@@ -31,12 +31,17 @@ RUN curl -fsSL -o /tmp/virtualgl.deb \
 
 # 段階3（CD-10、仕様 §6.2）: Unity Hub を VirtualGL ラッパ経由で起動し、Hub から開く Editor に GPU 描画を引き継がせる。
 # Sign in 用の Firefox は VirtualGL を外して起動する（/usr/local/bin/firefox を差し替える）。
+# 閲覧専用 VNC（runner の画面確認用）はクリップボードをやり取りしない（-nosel）。本人がサインインで貼る
+# パスワードが共有 X の selection 経由で閲覧側に流れるのを防ぐ（仕様 §6.2、codex review P0）。
 COPY rootfs/ /
 RUN chmod 0755 /usr/local/bin/vrchat-unity-vgl /usr/local/libexec/firefox-novgl \
     && ln -sfn /usr/local/libexec/firefox-novgl /usr/local/bin/firefox \
     && sed -i 's|^command=/usr/bin/unityhub --no-sandbox --disable-gpu$|command=/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub --no-sandbox --disable-gpu|' \
       /etc/vrchat-unity/supervisord.conf \
     && grep -qx 'command=/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub --no-sandbox --disable-gpu' /etc/vrchat-unity/supervisord.conf \
+    && sed -i 's|^command=/usr/bin/x11vnc -display :1 -rfbport 5901 -localhost -forever -shared -nopw -viewonly -quiet$|command=/usr/bin/x11vnc -display :1 -rfbport 5901 -localhost -forever -shared -nopw -viewonly -nosel -quiet|' \
+      /etc/vrchat-unity/supervisord.conf \
+    && grep -qx 'command=/usr/bin/x11vnc -display :1 -rfbport 5901 -localhost -forever -shared -nopw -viewonly -nosel -quiet' /etc/vrchat-unity/supervisord.conf \
     && sed -i 's|<command>/usr/bin/unityhub --no-sandbox --disable-gpu</command>|<command>/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub --no-sandbox --disable-gpu</command>|' \
       /etc/xdg/openbox/menu.xml \
     && grep -q '<command>/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub' /etc/xdg/openbox/menu.xml \
