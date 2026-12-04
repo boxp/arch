@@ -197,5 +197,20 @@
     (is (= "pending" (:state out)))
     (is (str/includes? (str (:message out)) "未確定"))))
 
+;; spec 15 (codex review of arch#16091 head ea0887e): the request carries the
+;; run epoch of the ticket, so the runner tells a request made after a run from
+;; one made before it without reading a lane.
+(deftest the-request-carries-the-run-epoch-of-the-ticket
+  (let [vault (new-vault)
+        path (str (fs/path vault "Tickets" "BOXP-2.md"))]
+    (spit path (str/replace (slurp path) "status: ready\n" "status: ready\nrun_epoch: re-abc\n"))
+    (let [r (run vault "request-wait" "BOXP-2" "--until" until "--assignee" "claude-opus" "--by" "h")]
+      (is (zero? (:exit r)) (:err r))
+      (is (= "re-abc" (get (request-fields (ticket vault "BOXP-2")) "epoch")))))
+  (testing "a ticket no run has claimed yet gives no epoch"
+    (let [vault (new-vault)]
+      (run vault "request-wait" "BOXP-4" "--until" until "--assignee" "claude-opus" "--by" "h")
+      (is (not (contains? (request-fields (ticket vault "BOXP-4")) "epoch"))))))
+
 (let [{:keys [fail error]} (run-tests 'task-board-wait-request-helper-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

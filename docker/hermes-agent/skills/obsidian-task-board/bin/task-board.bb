@@ -931,7 +931,10 @@
                     at (str (.truncatedTo (java.time.Instant/now) java.time.temporal.ChronoUnit/SECONDS))
                     value (str/join ";" (for [[k v] [["id" rid] ["until" until] ["for" (some->> deps (str/join ","))]
                                                      ["deadline" deadline] ["assignee" assignee] ["by" by]
-                                                     ["reply" reply] ["rev" (:rev card)] ["at" at]]
+                                                     ["reply" reply] ["rev" (:rev card)]
+                                                     ;; spec 15: the run epoch the request was made in;
+                                                     ;; a run started since then makes the runner refuse it.
+                                                     ["epoch" (present (fm-get (:frontmatter-lines ticket) "run_epoch"))] ["at" at]]
                                               :when v]
                                           (str k "=" v)))
                     note (str "待機登録依頼: id=" rid

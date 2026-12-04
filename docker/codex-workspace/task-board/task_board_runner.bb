@@ -1490,7 +1490,7 @@
                    (when-not (and (= status (:status fm)) (= rev (:board_rev fm))) (expectation-failed! ticket-id "frontmatter"))))
              _ (when (and *refuse-wait-request* ((resolve 'wait-request-holds?) (frontmatter-map lines) (now)))
                  (throw (ex-info (str ticket-id " has a pending wait request") {:type :wait-request-pending :ticket ticket-id})))
-             new-fm (reduce (fn [acc [k v]] (set-frontmatter-key acc k v))
+             new-fm (reduce (fn [acc [k v]] (set-frontmatter-key acc k (force v)))  ; a delay is computed after the checks above
                             fm-lines
                             updates)
              new-lines (vec (concat ["---"] new-fm ["---"] body))]
@@ -8469,25 +8469,66 @@
                                                  (str k "=" v)))})
     state))
 
+;; BOXP-996 (spec 15, codex review of arch#16091 head ea0887e): the run epoch.
+;; Every start claim makes a new epoch, kept in a runner-local file (a sync
+;; cannot roll it back) and copied into the ticket's `run_epoch`; the helper
+;; copies the ticket's epoch into the request. A request whose epoch is not the
+;; latest one was made before a run started and is refused as run-started,
+;; whatever lane a board snapshot showed; a request made after that run ended
+;; carries the latest epoch and is applied. No decision reads the lane.
+(defn run-epoch-path [] (fs/path (root) "run-epochs.edn"))
+(def run-epoch-mutex (Object.))
+
+(defn read-run-epochs []
+  (let [p (run-epoch-path)]
+    (if (fs/exists? p)
+      (try (let [m (edn/read-string (slurp (str p)))] (if (map? m) m {}))
+           (catch Exception e (fail (str "unreadable " p ": " (.getMessage e)))))
+      {})))
+
+(defn new-run-epoch! [ticket]
+  (locking run-epoch-mutex
+    (let [epoch (str "re-" (random-uuid))
+          path (run-epoch-path)
+          tmp (fs/path (fs/parent path) (str ".run-epochs-" (random-uuid) ".tmp"))]
+      (fs/create-dirs (fs/parent path))
+      (write-edn-file! tmp (assoc (read-run-epochs) ticket epoch))
+      (fs/move tmp path {:replace-existing true :atomic-move true})
+      epoch)))
+
+(defn current-run-epoch
+  "The latest epoch of the ticket: the runner-local one, else the ticket's own
+  (no run claimed by this runner yet), else \"\" (never started)."
+  [ticket fm]
+  (or (get (locking run-epoch-mutex (read-run-epochs)) ticket) (not-empty (str (:run_epoch fm))) ""))
+
 (defn apply-wait-request!
   "Apply the pending request of one ticket; returns \"applied\", \"refused\" or nil.
-  `lane` is the card status: a request on an In Progress card reached the
-  runner after the run started (another replica, spec 15) and is refused."
+  A request of an older run epoch is refused as run-started (spec 15); a
+  request of the current epoch on an In Progress ticket (or card snapshot) is
+  left pending for a later tick, never decided from the lane."
   ([ticket] (apply-wait-request! ticket nil))
   ([ticket lane]
   (when-let [req (pending-wait-request (ticket-frontmatter ticket))]
     (let [id (get req "id")
+          fm (ticket-frontmatter ticket)
+          epoch (current-run-epoch ticket fm)
           existing (get (with-recheck-lock read-rechecks) ticket)
           at-problem (wait-request-at-problem req (now))]
       (cond
         (and (wait-record? existing) (= id (:request existing)))
         (record-wait-request! ticket req "applied" (:id existing) nil)
 
-        (= "in-progress" lane)
-        (record-wait-request! ticket req "refused" nil "run-started")
-
         at-problem
         (record-wait-request! ticket req "refused" nil at-problem)
+
+        (not= epoch (or (get req "epoch") ""))
+        (do (when (and (not= "" epoch) (not= epoch (:run_epoch fm)))
+              (update-frontmatter! ticket {:run_epoch epoch}))
+            (record-wait-request! ticket req "refused" nil "run-started"))
+
+        (or (= "in-progress" lane) (= "in-progress" (:status fm)))
+        nil
 
         :else
         (try
@@ -8512,7 +8553,10 @@
   (swap! starting-tickets conj ticket-id)
   (try
     (binding [*refuse-wait-request* (wait-requests-enabled?)]
-      (update-frontmatter! ticket-id {:status "in-progress"}))
+      ;; The pending check runs inside update-frontmatter!; the new epoch is
+      ;; saved locally only after it passed, then written with the status.
+      (update-frontmatter! ticket-id {:status "in-progress"
+                                      :run_epoch (delay (new-run-epoch! ticket-id))}))
     (catch Throwable e
       (swap! starting-tickets disj ticket-id)
       (throw e))))
@@ -8527,8 +8571,9 @@
     (doseq [{:keys [ticket-id status]} (parse-board-cards (vec (read-lines (board-path))))
             ;; Waiting too: a request applied just before an interruption is
             ;; only recorded there (its card already moved).
-            ;; In Progress too: a request that reached this replica after the run
-            ;; started is closed as run-started instead of staying pending (spec 15).
+            ;; In Progress too: a request of an older run epoch (made before the run
+            ;; started, e.g. on another replica) is closed as run-started; the lane
+            ;; read here only skips, it never decides a request (spec 15).
             :when (and (#{"ready" "blocked" "waiting" "in-progress"} status) (or (nil? @only-ticket) (= @only-ticket ticket-id))
                        (fs/exists? (ticket-path ticket-id)))]
       (try
@@ -14309,6 +14354,7 @@
           setup! (fn [waiting-heading? cards]
                    (fs/delete-tree (str (fs/path (vault) "Tickets"))) (fs/create-dirs (fs/path (vault) "Tickets")) (fs/create-dirs (fs/path (vault) "Boards"))
                    (with-recheck-lock #(write-rechecks! {}))
+                   (fs/delete-if-exists (run-epoch-path))
                    (reset! clk t0) (reset! events []) (reset! waiting-orphans {})
                    (doseq [[id status assignee rev] cards] (spit (str (ticket-path id)) (fm-text id status assignee rev)))
                    (spit (str (board-path))
@@ -14482,17 +14528,52 @@
                  (every? #(= ["refused" "invalid-at"] (map (result-of %) ["state" "reason"])) ["BOXP-2" "BOXP-4" "BOXP-5"]))
           (check "BOXP-996: a request with a bad at leaves the card in Ready"
                  (every? #(and (= "ready" (:status (card-of %))) (nil? (rec-of %))) ["BOXP-2" "BOXP-4" "BOXP-5"]))
-          ;; P1 (replicas): a request that reaches the runner after the run started is
-          ;; refused as run-started once, and is not applied after the run.
-          (setup! true [["BOXP-3" "in-progress" "claude-opus" "c0"]])
+          ;; P1 (replicas): a request made before the run started (an older run
+          ;; epoch, e.g. on another replica) is refused as run-started once, and is
+          ;; not applied after the run.
+          (setup! true [["BOXP-3" "ready" "claude-opus" "c0"]])
+          (claim-run-start! "BOXP-3") (move-card! "BOXP-3" "in-progress") (end-run-start! "BOXP-3")
+          (check "BOXP-996: the start claim gives the ticket a new run epoch"
+                 (let [e (:run_epoch (ticket-frontmatter "BOXP-3"))]
+                   (and (str/starts-with? (str e) "re-") (= e (get (read-run-epochs) "BOXP-3")))))
           (request! "BOXP-3" [["id" "wr-16"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "c0"] ["at" at]])
           (let [before (slurp (str (board-path)))]
             (apply-wait-requests!)
             (apply-wait-requests!)
-            (check "BOXP-996: a request on an In Progress card is refused as run-started"
+            (check "BOXP-996: a request of an older run epoch is refused as run-started"
                    (and (= ["refused" "run-started"] (map (result-of "BOXP-3") ["state" "reason"]))
                         (= before (slurp (str (board-path)))) (nil? (rec-of "BOXP-3"))
                         (= 1 (count (re-seq #"待機登録依頼 wr-16 を拒否" (notes-of "BOXP-3")))))))
+          ;; codex review of arch#16091 head ea0887e: the lane of a board snapshot
+          ;; read before the run returned the card to Ready (same revision) never
+          ;; closes a request made after that run; it carries the current epoch.
+          (let [epoch (:run_epoch (ticket-frontmatter "BOXP-3"))]
+            (move-card! "BOXP-3" "ready") (update-frontmatter! "BOXP-3" {:status "ready"})
+            (request! "BOXP-3" [["id" "wr-17"] ["for" "BOXP-9"] ["assignee" "claude-opus"] ["by" "h"] ["rev" "c0"] ["epoch" epoch] ["at" at]])
+            (spit (str (ticket-path "BOXP-9")) (fm-text "BOXP-9" "ready" "claude-opus" "z0"))
+            (check "BOXP-996: a current-epoch request read with a stale In Progress lane stays pending"
+                   (and (nil? (apply-wait-request! "BOXP-3" "in-progress"))
+                        (= "wr-16" (get (result-of "BOXP-3") "id")) (wait-request-holds? (ticket-frontmatter "BOXP-3") @clk)))
+            (apply-wait-requests!)
+            (check "BOXP-996: the next tick applies the request made after the run"
+                   (and (= ["wr-17" "applied"] (map (result-of "BOXP-3") ["id" "state"]))
+                        (= "waiting" (:status (card-of "BOXP-3"))) (= [{:kind :ticket :id "BOXP-9"}] (:conditions (rec-of "BOXP-3"))))))
+          ;; a sync that rolls the ticket back (no run_epoch) cannot revive an old
+          ;; request: the runner-local epoch is compared and written back.
+          (setup! true [["BOXP-3" "ready" "claude-opus" "c0"]])
+          (claim-run-start! "BOXP-3") (end-run-start! "BOXP-3")
+          (spit (str (ticket-path "BOXP-3")) (fm-text "BOXP-3" "ready" "claude-opus" "c0"))
+          (request! "BOXP-3" [["id" "wr-18"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "c0"] ["at" at]])
+          (apply-wait-requests!)
+          (check "BOXP-996: a ticket rolled back by a sync still refuses a request of the old epoch"
+                 (and (= ["refused" "run-started"] (map (result-of "BOXP-3") ["state" "reason"])) (nil? (rec-of "BOXP-3"))
+                      (= (get (read-run-epochs) "BOXP-3") (:run_epoch (ticket-frontmatter "BOXP-3")))))
+          (setup! true [["BOXP-7" "ready" "claude-opus" "g0"]])
+          (request! "BOXP-7" [["id" "wr-19"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "g0"] ["at" at]])
+          (check "BOXP-996: a refused start claim makes no run epoch"
+                 (and (= :wait-request-pending (try (claim-run-start! "BOXP-7") nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+                      (nil? (get (read-run-epochs) "BOXP-7")) (nil? (:run_epoch (ticket-frontmatter "BOXP-7")))))
+          (end-run-start! "BOXP-7")
           ;; P1 (sync during the start): between the start claim and the card move the
           ;; status sync does not project the Ready card back onto the ticket.
           (setup! true [["BOXP-7" "ready" "claude-opus" "g0"]])
