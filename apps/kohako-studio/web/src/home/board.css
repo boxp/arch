@@ -212,3 +212,14 @@ body.reduce-motion .board{animation:none}
 .bcreate-tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .bcreate-tags select{font-size:.75rem;padding:2px 6px;border-radius:999px}
 .bcreate .bt-edit-row{justify-content:flex-end}
+/* 段 2b-3a: 移動（S4 列を選ぶ・S10 Done へ動かす） */
+.bmenu.bmove{min-width:220px;gap:2px}
+.bmove-title{margin:4px 10px 6px;font-weight:600;font-size:.86rem}
+.bmenu .bmove-lane{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
+.bmove-sub{font-size:.76rem;color:#6b6080}
+.bmove [role=radiogroup]{display:flex;flex-direction:column;gap:6px;padding:0 10px;font-size:.86rem}
+.bmove-note{margin:6px 10px 2px;font-size:.76rem;color:#6b6080}
+.bmove-acts{display:flex;gap:6px;padding:6px 10px 4px}
+.bmenu .bmove-acts button{text-align:center;padding:6px 12px;background:var(--purple);color:#fff}
+.bmenu .bmove-acts button.secondary{background:#fff;color:var(--purple);border:1px solid #cdbbe6}
+.bmenu .bmove-acts button:hover:not(:disabled){filter:brightness(1.08)}
