@@ -1,6 +1,12 @@
 # Secret for the tunnel
 resource "random_password" "tunnel_secret" {
   length = 64
+
+  # BOXP-1014 (INC-10): 露出の可能性がある資格情報の交換。値を変えると
+  # 新しい値が生成され、SSM も更新される（tunnel ID・DNS は不変）。
+  keepers = {
+    rotation = "BOXP-1014"
+  }
 }
 
 # Minecraft BlueMap用のトンネルを作成
@@ -47,6 +53,12 @@ resource "aws_ssm_parameter" "minecraft_tunnel_token" {
 resource "random_password" "rcon_password" {
   length  = 32
   special = false
+
+  # BOXP-1014 (INC-10): 露出の可能性がある資格情報の交換。値を変えると
+  # 新しい値が生成され、SSM も更新される（tunnel ID・DNS は不変）。
+  keepers = {
+    rotation = "BOXP-1014"
+  }
 }
 
 resource "aws_ssm_parameter" "minecraft_rcon_password" {
