@@ -1,6 +1,15 @@
 import { must } from '../must'
 import { obsidianNoteUrl, refreshNoteLinks, renderMarkdown, setBoardHome } from './markdown'
 import { LinkNav, type Origin, type Snapshot, ticketPlace } from './linknav'
+import {
+  type CreateState,
+  createAllowed,
+  createBody,
+  createCheck,
+  createMessage,
+  createOpen,
+  createStep,
+} from './createTicket'
 import { browserKV, type NoteRecord, noteStore } from './noteStore'
 import {
   type EditField,
@@ -326,6 +335,11 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
   // 段 2b-1: 題名の下書きも同じ規則で端末へ保存する（鍵は kohako-home-title:{票}:{ページID}）。
   const titleStore = noteStore(browserKV(), pageId, Date.now, 'title')
   let titleWarn: HTMLElement | null = null
+  // 段 2b-2b: 列の頭の「＋」の入力欄（列ごと）。書きかけは kohako-home-create:{列}:{ページID} に保存する。
+  const createStore = noteStore(browserKV(), pageId, Date.now, 'create')
+  const createForms = new Map<string, { state: CreateState; priority: string }>()
+  // 入力欄にフォーカスがある間は列を描き直さない（IME の変換中に欄を作り直さない）。外れた時に描き直す。
+  let renderPending = false
   // 段 2b-2a: 本文の節の書きかけ（票 × 節ごと。規則は題名と同じ titleDraftStep、鍵は節ごとに分ける）。
   const secStores = Object.fromEntries(
     EDIT_SECTIONS.map((s) => [s, noteStore(browserKV(), pageId, Date.now, SECTION_STORE_KIND[s])]),
@@ -380,6 +394,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
       status: r.status,
       result: typeof r.data?.result === 'string' ? r.data.result : undefined,
       reason: typeof r.data?.reason === 'string' ? r.data.reason : undefined,
+      ticket: typeof r.data?.ticket === 'string' ? r.data.ticket : undefined,
     }
   }
   async function reorder(colIndex: number, item: BoardTicket, where: ReorderWhere) {
@@ -412,6 +427,183 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     fresh.textContent = f ? f.text : ''
     fresh.classList.toggle('stale', !!f?.stale)
     staleBar.hidden = !(board && f?.stale)
+  }
+
+  // 段 2b-2b: 票を起こす。送る直前に記録へ操作ID を入れ（書けたか分からないまま閉じても同じ ID で送り直す）、
+  // 確かな返事の後に外す。applied で閉じる。結果の帯を出して盤を読み直す。
+  async function sendCreate(lane: string, title: string) {
+    const f = createForms.get(lane)
+    if (!f || f.state.sending) return
+    if (isStale()) {
+      showBand('盤を取得できていません。古い情報のあいだは動かせません。', true)
+      return
+    }
+    if (!createStore.save(lane, f.state.text, f.state.opId)) {
+      showBand('この端末に保存できないため、今は追加できません', true)
+      return
+    }
+    const sending = createStep(f.state, { kind: 'send' }, newOpId) as CreateState
+    createForms.set(lane, { ...f, state: sending })
+    render(true)
+    showBand('保存中…', false)
+    const m = createMessage(lane, await apply(createBody(lane, title, f.priority, sending.opId)))
+    const next = createStep(sending, { kind: 'reply', outcome: m.outcome }, newOpId)
+    if (next) {
+      createForms.set(lane, { ...f, state: next })
+      // 分からない時は操作ID を残す（固定）。確かな返事の後は文だけ残す。
+      createStore.save(lane, next.text, next.locked ? next.opId : undefined)
+    } else {
+      createForms.delete(lane)
+      createStore.save(lane, '')
+    }
+    showBand(m.text, m.alert)
+    await load()
+    render(true)
+  }
+  function createForm(lane: string): HTMLElement {
+    const f = must(createForms.get(lane))
+    const st = f.state
+    const form = document.createElement('form')
+    form.className = 'bcreate'
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.placeholder = '題名を入力'
+    input.setAttribute('aria-label', 'カードの題名')
+    input.maxLength = 200
+    input.value = st.text
+    input.readOnly = st.locked || st.sending
+    const err = document.createElement('p')
+    err.className = 'bt-edit-error'
+    err.setAttribute('role', 'alert')
+    err.hidden = true
+    const tags = document.createElement('div')
+    tags.className = 'bcreate-tags'
+    const who = document.createElement('span')
+    who.className = 'btag who-owner'
+    who.textContent = 'boxp'
+    const prio = document.createElement('select')
+    const label = (v: string) => PRIORITY_CHOICES.find((c) => c.value === v)?.label ?? v
+    for (const c of PRIORITY_CHOICES) {
+      const o = document.createElement('option')
+      o.value = c.value
+      o.textContent = `優先度 ${c.label}`
+      prio.append(o)
+    }
+    prio.value = f.priority
+    prio.disabled = st.locked || st.sending
+    prio.setAttribute('aria-label', `優先度を変更（現在: ${label(f.priority)}）`)
+    prio.addEventListener('change', () => {
+      const cur = must(createForms.get(lane))
+      createForms.set(lane, { ...cur, priority: prio.value })
+      prio.setAttribute('aria-label', `優先度を変更（現在: ${label(prio.value)}）`)
+    })
+    tags.append(who, prio)
+    const add = document.createElement('button')
+    add.type = 'submit'
+    add.textContent = '追加'
+    add.disabled = st.sending
+    const cancel = document.createElement('button')
+    cancel.type = 'button'
+    cancel.className = 'secondary'
+    cancel.textContent = 'やめる'
+    cancel.disabled = st.sending
+    const row = document.createElement('div')
+    row.className = 'bt-edit-row'
+    row.append(cancel, add)
+    const warn = document.createElement('p')
+    warn.className = 'bt-note-warn'
+    warn.setAttribute('role', 'alert')
+    warn.textContent = 'この端末に保存できないため、今の入力は欄に入れませんでした'
+    warn.hidden = true
+    form.append(input, err, tags, row, warn)
+    // 入力欄には端末に保存できた文しか置かない（本文の節と同じ判定）。
+    input.addEventListener('input', () => {
+      const cur = must(createForms.get(lane))
+      const drafts = new Map(cur.state.text ? [[lane, cur.state.text]] : [])
+      const r = sectionInput(drafts, lane, input.value, '', (l, t) => createStore.save(l, t))
+      if (r.field !== input.value) input.value = r.field
+      warn.hidden = r.error !== 'store'
+      err.hidden = true
+      createForms.set(lane, {
+        ...cur,
+        state: createStep(cur.state, { kind: 'input', text: r.field }, newOpId) as CreateState,
+      })
+    })
+    cancel.addEventListener('click', () => {
+      createForms.delete(lane)
+      createStore.save(lane, '')
+      render(true)
+    })
+    form.addEventListener('submit', (e) => {
+      e.preventDefault()
+      const cur = must(createForms.get(lane))
+      if (cur.state.sending) return
+      const c = createCheck(cur.state.text)
+      if (c.kind === 'error') {
+        err.textContent = c.text
+        err.hidden = false
+        return
+      }
+      void sendCreate(lane, c.to)
+    })
+    form.addEventListener('focusout', (e) => {
+      if (renderPending && !form.contains(e.relatedTarget as Node | null)) window.setTimeout(() => render(), 0)
+    })
+    if (st.locked) {
+      const note = document.createElement('p')
+      note.className = 'bt-note-warn'
+      note.textContent = '追加できたか確かめられませんでした。「追加」で同じ内容を送り直してください'
+      form.append(note)
+    }
+    // 他のページ（再読み込み前・閉じたタブ）が残したカード。本人が「欄に入れる」か「捨てる」まで触らない。
+    const recs = createStore.others(lane)
+    if (recs.length) {
+      const left = document.createElement('div')
+      left.className = 'bt-note-left'
+      const p = document.createElement('p')
+      p.className = 'bt-note-left-title'
+      p.textContent = 'この端末に残っている未送信のカード'
+      const ul = document.createElement('ul')
+      for (const rec of recs) {
+        const li = document.createElement('li')
+        const t = document.createElement('span')
+        t.textContent = rec.text
+        const put = document.createElement('button')
+        put.type = 'button'
+        put.textContent = '欄に入れる'
+        put.addEventListener('click', () => {
+          const cur = must(createForms.get(lane))
+          if (cur.state.locked || !titleAdoptAllowed(cur.state.text || undefined, rec.text, cur.state.sending)) {
+            showBand('入力中のカードがあります。やめるか追加してから入れてください', true)
+            return
+          }
+          const res = createStore.adopt(lane, rec, '')
+          if (!res.ok) {
+            showBand(res.stale ? STALE_LEFT : '欄に入れられませんでした', true)
+            render(true)
+            return
+          }
+          // 操作ID 付き（送れたか分からなかった）なら、その ID で固定する。
+          createForms.set(lane, {
+            priority: 'medium',
+            state: createOpen(cur.state.opId, res.opId ? { text: res.text, opId: res.opId } : { text: res.text }),
+          })
+          render(true)
+        })
+        const drop = document.createElement('button')
+        drop.type = 'button'
+        drop.textContent = '捨てる'
+        drop.addEventListener('click', () => {
+          if (!createStore.discard(rec)) showBand(STALE_LEFT, true)
+          render(true)
+        })
+        li.append(t, put, drop)
+        ul.append(li)
+      }
+      left.append(p, ul)
+      form.append(left)
+    }
+    return form
   }
 
   function cardEl(col: BoardColumn, item: BoardItem): HTMLElement {
@@ -573,7 +765,12 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     return wrap
   }
 
-  function render() {
+  function render(force = false) {
+    if (!force && document.activeElement?.closest('.bcreate')) {
+      renderPending = true
+      return
+    }
+    renderPending = false
     if (!board) {
       cols.replaceChildren()
       if (failed) {
@@ -633,6 +830,26 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
         note.className = 'bcol-note'
         note.textContent = '上から順が着手の目安'
         sec.append(note)
+      }
+      const canCreate =
+        c.kind === 'lane' &&
+        createAllowed({ writable, stale: isStale(), open, canStore: canStoreDrafts(browserKV()), lane: c.name })
+      if (canCreate) {
+        const add = document.createElement('button')
+        add.type = 'button'
+        add.className = 'ghost bcol-add'
+        add.textContent = '＋'
+        add.setAttribute('aria-label', `${c.name} にカードを追加`)
+        add.addEventListener('click', () => {
+          if (!createForms.has(c.name)) createForms.set(c.name, { state: createOpen(newOpId()), priority: 'medium' })
+          render(true)
+          cols.querySelector<HTMLInputElement>(`[data-column="${c.name}"] .bcreate input`)?.focus()
+        })
+        sec.append(add)
+        // 欄を開いた列か、この端末に残っている未送信のカードがある列は、いちばん上に入力欄を出す。
+        if (!createForms.has(c.name) && createStore.others(c.name).length)
+          createForms.set(c.name, { state: createOpen(newOpId()), priority: 'medium' })
+        if (createForms.has(c.name)) sec.append(createForm(c.name))
       }
       const list = document.createElement('ol')
       list.className = 'bcol-list'

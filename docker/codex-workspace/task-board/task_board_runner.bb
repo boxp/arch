@@ -17577,6 +17577,47 @@
                                 (when (:ticket out) (write-lines! tpath (:ticket out)))
                                 (when (:board out) (write-lines! bpath (:board out))))
                               (dissoc out :board :ticket))))))))))))
+   ;; 段 2b-2b: create. Board mutex, vault writer lock, then the board file lock the helper's
+   ;; with-board-lock takes (task_board_todos with-lock), so a helper `create` in this pod
+   ;; numbers after us. The ticket file is created only when absent (never overwritten).
+   :create! (fn [op-id f]
+              (binding [*fail-throws?* true]
+                (locking board-mutex
+                  (with-vault-writer-lock
+                   (fn []
+                     @todo-module-loaded?
+                     ((or (resolve 'task-board-todos/with-lock) (fn [_ f] (f)))
+                      (board-path)
+                      (fn []
+                        (let [bpath (board-path)
+                              tdir (fs/path (vault) "Tickets")]
+                          (if ((resolve 'home-apply/conflict-copy?) bpath)
+                            @(resolve 'home-apply/conflict-copy-held)
+                            (let [files (when (fs/directory? tdir)
+                                          (filter #(re-matches #"BOXP-\d+\.md" (str (fs/file-name %))) (fs/list-dir tdir)))
+                                  mark (str ": " ((resolve 'home-apply/create-mark) op-id))
+                                  marked (some (fn [p]
+                                                 (let [ls (read-lines p)]
+                                                   (when (some #(and (str/starts-with? % "- ") (str/ends-with? % mark)) ls)
+                                                     {:id (str/replace (str (fs/file-name p)) #"\.md$" "")
+                                                      :rev (some #(second (re-matches #"board_rev:\s*(\S+)\s*" %)) ls)})))
+                                               files)
+                                  out (f {:board (vec (read-lines bpath))
+                                          :ticket-numbers (set (keep #(some-> (re-find #"\d+" (str (fs/file-name %))) parse-long) files))
+                                          :marked marked :date (today) :rev (new-rev)})]
+                              (if-not (= :applied (:result out))
+                                (dissoc out :board :new-ticket)
+                                (let [created? (or (nil? (:new-ticket out))
+                                                   (let [target (fs/path tdir (str (:ticket out) ".md"))
+                                                         tmp (fs/path tdir (str "." (:ticket out) ".md." (random-uuid) ".tmp"))]
+                                                     (spit (str tmp) (str (str/join "\n" (:new-ticket out)) "\n"))
+                                                     (try (java.nio.file.Files/createLink target tmp) true
+                                                          (catch java.nio.file.FileAlreadyExistsException _ false)
+                                                          (finally (fs/delete-if-exists tmp)))))]
+                                  (if-not created?
+                                    {:result :conflict :reason "id_taken"}
+                                    (do (when (:board out) (write-lines! bpath (:board out)))
+                                        (dissoc out :board :new-ticket)))))))))))))))
    :note! (fn [ticket-id text]
             (binding [*fail-throws?* true]
               ;; A note is never held by an Obsidian Sync conflict copy: held would leave the
