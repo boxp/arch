@@ -36,7 +36,15 @@ export const VIAS = ['text', 'voice', 'candidate', 'choice', 'realtime', 'ring']
 export type Via = (typeof VIAS)[number]
 /** origin: どの入口から来たか。認証した principal から BFF が決める（端末の自己申告は使わない）。無ければ家。 */
 export type Input = { requestId: string; expiresAt: number; origin?: 'g2'; via?: Via } & (
-  | { kind: 'text'; text: string; visit?: true; views?: true; attachments?: { meta: Attachment; data: Buffer }[] }
+  | {
+      kind: 'text'
+      text: string
+      visit?: true
+      views?: true
+      attachments?: { meta: Attachment; data: Buffer }[]
+      /** BOXP-706 L1a: Hermes へ渡す本文の末尾にだけ足す 1 行（現在地メモ）。保存・hash・直前のやりとり・画面には入れない。 */
+      note?: string
+    }
   | { kind: 'touch'; touch: { zone: 'head' | 'hand'; action: 'pat' | 'tap'; count: number } }
 )
 type Entry = {
@@ -583,12 +591,14 @@ export function createConversation({
           : visitInstructions({ now: now(), lastExchange: lastExchange?.kind === 'text' ? lastExchange : null })
       const attachments = input.kind === 'text' ? input.attachments : undefined
       // BOXP-657: 眼鏡から来た発言は、Hermes へ渡す本文の先頭にだけ入口句を付ける（履歴・直前のやりとりには入れない）。
-      const sent =
+      const body =
         entry.origin === 'g2'
           ? `${G2_ENTRY}\n${text}`
           : text.trimStart().startsWith(G2_ENTRY)
             ? `${HOME_ENTRY}\n${text}`
             : text
+      // BOXP-706 L1a: 現在地メモは Hermes へ渡す本文の末尾にだけ足す（再送・再確認でも最初に作ったこの本文を使い回す）。
+      const sent = input.kind === 'text' && input.note && !isVisit ? `${body}\n\n${input.note}` : body
       const runInput = attachments?.length
         ? [
             {

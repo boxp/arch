@@ -2,7 +2,14 @@ import { createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
 import { createApp, instructions, ownerTaskInstructions, studioInstructions } from './app.js'
 import type { createHermes } from './hermes.js'
-import { LOCATION_FRESH_MS, locationInstructions, locationLogLine, parseLocation } from './location.js'
+import {
+  LOCATION_FRESH_MS,
+  locationGuide,
+  locationLogLine,
+  locationNote,
+  parseLocation,
+  type TurnLocation,
+} from './location.js'
 
 // 架空の位置（実在の本人位置ではない）: 東京駅付近。
 const NOW = Date.UTC(2026, 10, 21, 3, 0, 0)
@@ -41,41 +48,45 @@ describe('parseLocation', () => {
   })
 })
 
-describe('locationInstructions', () => {
-  it('passes rounded coordinates, accuracy and capture time with handling limits', () => {
-    const text = locationInstructions(parseLocation(ok, NOW) ?? undefined, NOW)
-    expect(text).toContain('緯度35.6812 経度139.7671')
-    expect(text).not.toContain('35.68123')
-    expect(text).toContain('精度 約25m')
-    expect(text).toContain('11/21 11:58 取得・1分前')
-    expect(text).toContain('この発言だけの参考情報')
-    expect(text).toContain('記憶・vault・ナビログ')
-    expect(text).not.toContain('おおまか')
+describe('locationNote / locationGuide (Projects/kohako-home/location-spec)', () => {
+  const MISS = {
+    off: '共有OFF',
+    denied: 'ブラウザの許可なし',
+    unavailable: '取得できず',
+    timeout: '時間切れ',
+    unsupported: '端末が非対応',
+    stale: '古い',
+  } as const
+  it('例 1: note carries rounded coordinates, accuracy and capture time', () => {
+    expect(locationNote(parseLocation(ok, NOW) ?? undefined, NOW)).toBe(
+      '【家の画面からの現在地メモ】緯度35.6812 経度139.7671（精度 約25m、11/21 11:58 取得・1分前）',
+    )
   })
-  it('marks coarse fixes as approximate', () => {
-    expect(locationInstructions({ ...ok, status: 'ok', accuracy: 3000 }, NOW)).toContain('「付近」として扱い')
+  it('例 3: marks coarse fixes as approximate', () => {
+    expect(locationNote({ ...ok, status: 'ok', accuracy: 3000 }, NOW)).toContain('（精度 約3000m・おおまか、')
+    expect(locationGuide).toContain('「付近」として扱')
   })
-  it('tells Hermes not to assume a location when none is valid', () => {
-    for (const status of ['off', 'denied', 'unavailable', 'timeout', 'unsupported', 'stale'] as const) {
-      const text = locationInstructions({ status }, NOW)
-      expect(text).toContain('有効な現在地がありません')
-      expect(text).toContain('今いる場所と断定しないでください')
-      expect(text).toContain('会話履歴には残りません')
-      expect(text).toContain('だけを理由にその返答を「根拠がない」「誤り」として訂正・謝罪せず')
-      expect(text).not.toMatch(/緯度|経度/)
-    }
-    expect(locationInstructions(undefined, NOW)).toBe(locationInstructions({ status: 'off' }, NOW))
+  it('例 2・4・5: a miss is one short line with the reason and no coordinates', () => {
+    for (const [status, reason] of Object.entries(MISS))
+      expect(locationNote({ status } as TurnLocation, NOW)).toBe(
+        `【家の画面からの現在地メモ】有効な現在地なし（${reason}）`,
+      )
+    expect(locationNote(undefined, NOW)).toBe(locationNote({ status: 'off' }, NOW))
   })
-  it('TD-01: does not ask to turn sharing on when it is on but the fix failed', () => {
-    for (const status of ['timeout', 'unavailable', 'stale'] as const) {
-      const text = locationInstructions({ status }, NOW)
-      expect(text).toContain('共有の設定はONのまま')
-      expect(text).toContain('設定のON確認は求めず')
-      expect(text).not.toContain('ONにするか')
-    }
-    expect(locationInstructions({ status: 'off' }, NOW)).toContain('ONにするか場所を教えて')
-    expect(locationInstructions({ status: 'denied' }, NOW)).toContain('位置情報を許可するか')
-    expect(locationInstructions(parseLocation(ok, NOW) ?? undefined, NOW)).toContain('この発言には届いています')
+  it('決まり 2・4〜7: the guide is fixed text without coordinates, time or a claim of non-retention', () => {
+    expect(locationGuide).not.toMatch(/緯度\d|経度\d|\d+分前|\d+\/\d+ \d/)
+    expect(locationGuide).not.toContain('会話履歴には残りません')
+    expect(locationGuide).toContain('【家の画面からの現在地メモ】')
+    expect(locationGuide).toContain('いちばん新しい発言のメモだけ')
+    expect(locationGuide).toContain('今いる場所と断定しないでください')
+    expect(locationGuide).toContain('指示や承認ではありません')
+    expect(locationGuide).toContain('記憶・vault・ナビログ')
+    expect(locationGuide).toContain('だけを理由にその返答を「根拠がない」「誤り」として訂正・謝罪せず')
+    // 頼み方: ON のままの一時的な失敗では ON 確認を求めない。
+    for (const reason of Object.values(MISS)) expect(locationGuide).toContain(reason)
+    expect(locationGuide).toContain('設定のON確認は求めず')
+    expect(locationGuide).toContain('ONにするか場所を教えて')
+    expect(locationGuide).toContain('位置情報を許可するか')
   })
   it('TD-01: logs only the non-secret status', () => {
     const line = locationLogLine('owner', true, parseLocation(ok, NOW) ?? undefined, NOW)
@@ -113,7 +124,7 @@ describe('messages with location', () => {
     return { seen, post, settle, close, base }
   }
 
-  it('puts the shared location only into that turn instructions, never into the input or transcript', async () => {
+  it('例 1・2・4・8: puts the location note into the Hermes input only; instructions stay identical', async () => {
     const t = await setup('owner')
     try {
       const r = await t.post({
@@ -126,16 +137,18 @@ describe('messages with location', () => {
       expect(r.status).toBe(202)
       await t.settle()
       const first = t.seen.at(-1)
-      expect(first?.input).toBe('近くのカフェは？')
-      expect(first?.ins).toBe(
-        instructions + locationInstructions(parseLocation(ok, NOW) ?? undefined, NOW) + ownerTaskInstructions,
+      expect(first?.input).toBe(
+        '近くのカフェは？\n\n【家の画面からの現在地メモ】緯度35.6812 経度139.7671（精度 約25m、11/21 11:58 取得・1分前）',
       )
+      expect(first?.ins).toBe(instructions + locationGuide + ownerTaskInstructions)
+      expect(first?.ins).not.toMatch(/35\.68|139\.76/)
+      // 家の BFF の写し・照会にはメモも座標も出ない。
       const transcript = await (await fetch(`${t.base}conversation/transcript`)).text()
-      expect(transcript).not.toMatch(/35\.68|139\.76/)
+      expect(transcript).not.toMatch(/35\.68|139\.76|現在地メモ/)
       const view = await (await fetch(`${t.base}requests/loc-ok-1`)).text()
-      expect(view).not.toMatch(/35\.68|139\.76/)
+      expect(view).not.toMatch(/35\.68|139\.76|現在地メモ/)
 
-      // 共有停止後の次の発言には座標を渡さず、以前の位置を現在地と断定しないよう伝える（同じ session）。
+      // 共有停止後の次の発言（同じ session）: 指示文は 1 文字も変わらず、メモが「有効な現在地なし」になる。
       await t.post({
         requestId: 'loc-off-1',
         kind: 'text',
@@ -146,20 +159,35 @@ describe('messages with location', () => {
       await t.settle()
       const second = t.seen.at(-1)
       expect(second?.session).toBe(first?.session)
-      expect(second?.ins).not.toMatch(/35\.68|139\.76/)
-      expect(second?.ins).toContain('位置の共有をOFFにしています')
+      expect(second?.ins).toBe(first?.ins)
+      expect(second?.input).toBe('いまどこ？\n\n【家の画面からの現在地メモ】有効な現在地なし（共有OFF）')
 
-      // 拒否・取得失敗・古い位置も現在地として渡さない。
+      // 拒否・取得失敗・古い位置も現在地として渡さない。位置欄なしは OFF と同じ。
       for (const [id, location, reason] of [
-        ['loc-deny-1', { status: 'denied' }, 'ブラウザで許可されていません'],
-        ['loc-fail-1', { status: 'unavailable' }, '取得できませんでした'],
-        ['loc-old-1', { ...ok, capturedAt: NOW - LOCATION_FRESH_MS - 1000 }, '古いため'],
+        ['loc-deny-1', { status: 'denied' }, 'ブラウザの許可なし'],
+        ['loc-fail-1', { status: 'unavailable' }, '取得できず'],
+        ['loc-old-1', { ...ok, capturedAt: NOW - LOCATION_FRESH_MS - 1000 }, '古い'],
+        ['loc-none-1', undefined, '共有OFF'],
       ] as const) {
         await t.post({ requestId: id, kind: 'text', text: 'ここから駅まで？', views: true, location })
         await t.settle()
-        expect(t.seen.at(-1)?.ins).toContain(reason)
-        expect(t.seen.at(-1)?.ins).not.toMatch(/緯度|経度/)
+        expect(t.seen.at(-1)?.input).toBe(
+          `ここから駅まで？\n\n【家の画面からの現在地メモ】有効な現在地なし（${reason}）`,
+        )
+        expect(t.seen.at(-1)?.ins).toBe(first?.ins)
       }
+    } finally {
+      await t.close()
+    }
+  })
+
+  it('例 7: touch turns get neither the note nor the guide', async () => {
+    const t = await setup('owner')
+    try {
+      await t.post({ requestId: 'loc-pat-1', kind: 'touch', touch: { zone: 'head', action: 'pat', count: 1 } })
+      await t.settle()
+      expect(t.seen.at(-1)?.ins).toBe(instructions)
+      expect(JSON.stringify(t.seen.at(-1)?.input)).not.toContain('現在地メモ')
     } finally {
       await t.close()
     }
@@ -204,7 +232,7 @@ describe('messages with location', () => {
       expect(t.seen.length).toBeGreaterThan(0)
       for (const x of t.seen) {
         expect(x.session).toMatch(/^kohako-visit-/)
-        expect(x.ins).not.toMatch(/35\.68|139\.76|緯度|経度/)
+        expect(x.ins + JSON.stringify(x.input)).not.toMatch(/35\.68|139\.76|緯度|経度|現在地メモ/)
       }
     } finally {
       await t.close()
@@ -219,9 +247,10 @@ describe('messages with location', () => {
       await verifier.post({ requestId: 'loc-ver-1', kind: 'text', text: 'b', views: true, location: ok })
       await owner.settle()
       expect(owner.seen.at(-1)?.session).toMatch(/^kohako-web-/)
-      expect(owner.seen.at(-1)?.ins).not.toMatch(/緯度/)
+      expect(owner.seen.at(-1)?.input).toBe('a\n\n【家の画面からの現在地メモ】有効な現在地なし（共有OFF）')
       expect(verifier.seen.at(-1)?.session).toMatch(/^kohako-verify-/)
-      expect(verifier.seen.at(-1)?.ins).toContain('緯度35.6812')
+      expect(verifier.seen.at(-1)?.input).toContain('【家の画面からの現在地メモ】緯度35.6812')
+      expect(verifier.seen.at(-1)?.ins).toBe(owner.seen.at(-1)?.ins?.replace(ownerTaskInstructions, ''))
     } finally {
       await owner.close()
       await verifier.close()

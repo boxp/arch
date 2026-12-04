@@ -15,7 +15,7 @@ import type { createHermes } from './hermes.js'
 import { type createDrama3Tts, type createTts, TtsError } from './tts.js'
 import { pcmToWav, STT_FINAL_FIELDS } from './stt.js'
 import { isRecord } from './untrusted.js'
-import { locationInstructions, locationLogLine, parseLocation, type TurnLocation } from './location.js'
+import { locationGuide, locationLogLine, locationNote, parseLocation, type TurnLocation } from './location.js'
 import { parseWatch, watchInstructions } from './watch.js'
 import { createTelop, TELOP_BODY_MAX } from './telop.js'
 const BASE_INSTRUCTIONS = 'あなたの返答は Web UI の吹き出しに表示され、必要に応じて音声で読み上げられます。'
@@ -723,7 +723,8 @@ export function createApp(opts: {
       )
         return json(400, { error: 'invalid' })
       if (x.kind === 'visit' && principal !== 'owner') return json(403, { error: 'forbidden' })
-      // BOXP-648: 家の画面が送信時に添えた現在地（本人の許可時のみ ok）。Input には入れず、この turn の instructions にだけ載せる。
+      // BOXP-648 / BOXP-706 L1a: 家の画面が送信時に添えた現在地（本人の許可時のみ ok）。Hermes へ渡す本文の末尾のメモにだけ載せる
+      // （指示文は固定。家の BFF の保存・hash・log には入れない）。
       let location: TurnLocation | undefined
       if (x.location !== undefined) {
         if (x.kind !== 'text' || x.views !== true) return json(400, { error: 'invalid' })
@@ -821,8 +822,10 @@ export function createApp(opts: {
           : input.kind === 'touch'
             ? instructions
             : input.views
-              ? instructions + locationInstructions(location, now()) + (watch ? watchInstructions : '')
+              ? instructions + locationGuide + (watch ? watchInstructions : '')
               : studioInstructions
+      if (input.kind === 'text' && input.views && !input.visit && input.origin !== 'g2')
+        input = { ...input, note: locationNote(location, now()) }
       // 参照の取得を待つ間に期限が切れた発言は Hermes へ渡さない（待つ前の確認だけでは足りない）。
       if (x.expiresAt <= now()) return json(410, { error: 'expired' })
       const entry = conv.submit(

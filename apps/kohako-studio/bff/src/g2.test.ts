@@ -308,7 +308,7 @@ it('g2 is refused everywhere while the mode is unset, and home works as before',
   const sent = await t.call('owner', 'messages', t.msg('home-0001', '家から', { views: true }))
   expect(sent.status).toBe(202)
   expect(sent.body.origin).toBe('home')
-  expect(t.calls[0].input).toBe('家から')
+  expect(t.calls[0].input).toBe('家から\n\n【家の画面からの現在地メモ】有効な現在地なし（共有OFF）')
   expect(t.calls[0].instructions).toContain(instructions)
   expect(t.calls[0].instructions).toContain(ownerTaskInstructions)
 })
@@ -358,7 +358,7 @@ it('write mode records origin g2, sends the entry line only to Hermes and uses t
   expect(t.calls[1].session).toMatch(/^kohako-web-/)
   expect(G2_ENTRY).toBe('［眼鏡 Even G2 からの発言］')
   expect(t.calls[1].input).toBe(`${G2_ENTRY}\n眼鏡の発言`)
-  expect(t.calls[0].input).toBe('家の発言')
+  expect(t.calls[0].input).toBe('家の発言\n\n【家の画面からの現在地メモ】有効な現在地なし（共有OFF）')
   // 眼鏡向けの指示文: 長さの上限・家の画面の指示・監督登録を持ち込まない。
   expect(t.calls[1].instructions).toBe(g2Instructions)
   expect(g2Instructions).toContain('結論を先に')
