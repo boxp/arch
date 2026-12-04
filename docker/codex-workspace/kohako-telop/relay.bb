@@ -102,8 +102,21 @@
         :else (parse-feed feed (String. body "UTF-8"))))
     (catch Exception e (log "feed" feed "unavailable:" (ex-message e)) [])))
 
-(defn news []
-  {:news (vec (mapcat deref (mapv #(future (fetch-feed %)) (feed-list))))})
+(def feed-deadline-ms
+  "§7.8.1: 取得全体の期限（応答本文の受信を含む）。http の :timeout は本文の受信には効かないため、ここで打ち切る。"
+  (* 1000 (parse-long (env "KOHAKO_TELOP_FEED_DEADLINE_SEC" "20"))))
+
+(defn news
+  "全フィードを並行に取り、期限までに終わったものだけを使う。期限切れのフィードは飛ばす（取得は打ち切りを試みる）。"
+  []
+  (let [end (+ (System/currentTimeMillis) feed-deadline-ms)
+        fs (mapv (fn [fd] [fd (future (fetch-feed fd))]) (feed-list))]
+    {:news (vec (mapcat (fn [[[feed] f]]
+                          (let [v (deref f (max 0 (- end (System/currentTimeMillis))) ::late)]
+                            (if (= ::late v)
+                              (do (future-cancel f) (log "feed" feed "timed out") [])
+                              v)))
+                        fs))}))
 
 (defn- ask-bff
   "紙を 1 回送る → [:ok 文面] / [:retry 理由] / [:fail 理由]。"
@@ -159,7 +172,8 @@
       (println (pr-str {:action (:action plan)})))))
 
 (case (first *command-line-args*)
-  "tick" (try (tick) (catch Exception e (log (ex-message e)) (System/exit 1)))
+  ;; 期限切れで残ったフィードの取得スレッドに終了を待たされないよう、明示して終わる。
+  "tick" (try (tick) (System/exit 0) (catch Exception e (log (ex-message e)) (System/exit 1)))
   ;; 専用コンテナ kohako-telop-relay の本体: 毎時 50 分（JST 6〜22 時）に tick。1 回の失敗で止まらない。
   "loop" (loop []
            (let [t (next-run (quot (System/currentTimeMillis) 1000))]
@@ -170,5 +184,5 @@
   "next" (prn (next-run (parse-long (second *command-line-args*))))
   ;; テスト用: 標準入力のフィードの XML → 記事（relay.bb feed ID）
   "feed" (prn (parse-feed (second *command-line-args*) (slurp *in*)))
-  "news" (prn (news))
+  "news" (do (prn (news)) (System/exit 0))
   (do (println "usage: relay.bb tick") (System/exit 64)))

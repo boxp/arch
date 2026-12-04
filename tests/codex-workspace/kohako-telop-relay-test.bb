@@ -169,4 +169,29 @@
       (tick s)
       (is (= {:news []} (clojure.edn/read-string (slurp (str (:d s) "/plan-stdin"))))))))
 
+(deftest stalled-feed-does-not-stop-the-hour
+  ;; §7.8.1: 取得全体の期限（応答本文の受信を含む）。200 と本文の一部を返したまま閉じないフィードは飛ばし、残りの記事で telop-plan へ進む。
+  (let [ss (java.net.ServerSocket. 0)
+        stalled (future (with-open [c (.accept ss)]
+                          (let [o (.getOutputStream c)]
+                            (.write o (.getBytes (str "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: 100000\r\n\r\n" (subs rss2 0 120)) "UTF-8"))
+                            (.flush o)
+                            (Thread/sleep 60000))))
+        stop (hk/run-server (fn [_] {:status 200 :headers {"content-type" "application/atom+xml"} :body atom-xml}) {:port 0 :legacy-return-value? false})
+        s (-> (sandbox "{:action :no-news}" 0)
+              (assoc-in [:env "KOHAKO_TELOP_FEEDS"] (str "gigazine=http://127.0.0.1:" (.getLocalPort ss) "/rss,publickey=http://127.0.0.1:" (hk/server-port stop) "/atom"))
+              (assoc-in [:env "KOHAKO_TELOP_FEED_DEADLINE_SEC"] "2"))
+        t0 (System/currentTimeMillis)
+        pr (p/process ["bb" script "tick"] {:extra-env (:env s) :out :string :err :string})
+        r (deref pr 30000 nil)]
+    (when-not r (p/destroy-tree pr))
+    (hk/server-stop! stop) (.close ss) (future-cancel stalled)
+    (is (some? r) "止まったフィードがあっても tick は戻る")
+    (when r
+      (is (zero? (:exit r)) (:err r))
+      (is (< (- (System/currentTimeMillis) t0) 20000))
+      (is (= {:news [{:feed "publickey" :title "クラウドの話" :link "https://www.publickey1.jp/blog/1.html"
+                      :at (.getEpochSecond (java.time.Instant/parse "2026-12-03T15:34:06Z"))}]}
+             (clojure.edn/read-string (slurp (str (:d s) "/plan-stdin"))))))))
+
 (let [{:keys [fail error]} (run-tests)] (System/exit (if (zero? (+ fail error)) 0 1)))
