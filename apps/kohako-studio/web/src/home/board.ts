@@ -1,5 +1,6 @@
 import { must } from '../must'
 import { noteLinkElement, renderMarkdown } from './markdown'
+import { browserKV, type NoteRecord, noteStore } from './noteStore'
 
 /**
  * BOXP-982 段 1: 家の盤（閲覧のみ）。
@@ -169,11 +170,20 @@ export function applyLocalReorder<C extends Pick<BoardColumn, 'items'>>(
   }
   return { ...col, items: [...rest.slice(0, at), item, ...rest.slice(at)] }
 }
-/** 並べ替えの結果の帯（974 の W-70・W-74・W-75・W-82・W-89）。 */
-export function reorderMessage(
-  id: string,
-  r: { status: number; result?: string },
-): { text: string; alert: boolean; tag?: string } {
+type ApplyReply = { status: number; result?: string; reason?: string }
+// 974 の W-87（競合の写し）。盤の形だけ（メモは held にしない）。
+const W87_BOARD = '盤に競合の写しがあります。Obsidian でどちらを残すか決めるまで、書き込みを止めています。'
+/** メモの結果の帯。メモは held にならない（runner は競合の写しがあっても追記する）。 */
+export function noteMessage(r: ApplyReply): { text: string; alert: boolean } {
+  if (r.status === 200 && r.result === 'applied') return { text: 'メモを追加しました', alert: false }
+  return { text: 'メモを追加できませんでした', alert: true }
+}
+/** 書けたか分からない失敗（503・通信の失敗）だけ、次も同じ操作ID で送る。runner の返事が来たら次は新しい操作ID。 */
+export function noteKeepsOp(r: ApplyReply): boolean {
+  return !((r.status === 200 || r.status === 400) && typeof r.result === 'string')
+}
+/** 並べ替えの結果の帯（974 の W-70・W-74・W-75・W-82・W-87・W-89）。 */
+export function reorderMessage(id: string, r: ApplyReply): { text: string; alert: boolean; tag?: string } {
   if (r.status === 200 && r.result === 'applied') return { text: `${id} の並び順を変えました`, alert: false }
   if (r.status === 200 && r.result === 'conflict')
     return {
@@ -181,6 +191,7 @@ export function reorderMessage(
       alert: true,
       tag: '先に更新されていました。動かしていません',
     }
+  if (r.status === 200 && r.result === 'held' && r.reason === 'conflict_copy') return { text: W87_BOARD, alert: true }
   if (r.status === 200 && r.result === 'held') return { text: `${id} は保留中のため動かしていません`, alert: true }
   if (r.status === 400 && r.result === 'rejected') return { text: 'この場所へは動かせません', alert: true }
   return { text: '通信が切れているため、今は動かせません', alert: true }
@@ -190,6 +201,24 @@ export function noteFieldAfter(sent: string, current: string, applied: boolean):
   return applied && current === sent ? '' : current
 }
 type NoteOp = { ticket: string; text: string; opId: string }
+/** 送った後に残す下書き。失敗は欄の文、成功は書き足しがある時だけ。空なら無し（本文は正本にも台帳にも残らないので、開き直した欄はこれで戻す）。 */
+export function noteDraftAfter(
+  ticket: string,
+  sent: string,
+  current: string,
+  applied: boolean,
+): { ticket: string; text: string } | null {
+  const text = noteFieldAfter(sent, current, applied)
+  return text ? { ticket, text } : null
+}
+/** ページを離れる前に確かめるか。端末に保存できている時は確かめない（文は保存領域に残る）。保存できない時だけ、どれかの票に空でない下書きがあるか、メモを送信中なら確かめる。 */
+const STALE_LEFT = '別のタブで書き換えられていました。最新を表示しています'
+export function leaveNeedsConfirm(drafts: ReadonlyMap<string, string>, sending: boolean, stored: boolean): boolean {
+  if (stored) return false
+  if (sending) return true
+  for (const t of drafts.values()) if (t) return true
+  return false
+}
 /** メモの欄を作る時の文と読み取り専用か。送信中の票の欄は送った文で読み取り専用、そうでなければ下書き→失敗した文の順。 */
 export function noteFieldInit(
   id: string,
@@ -237,11 +266,23 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     saving: string | null = null,
     bandTimer = 0,
     noteOp: NoteOp | null = null,
-    noteDraft: { ticket: string; text: string } | null = null,
     // 送信中か（noteOp の票）と、いま画面にあるメモの欄（開き直すと作り直される）。
     noteSending = false,
     noteField: { ticket: string; area: HTMLTextAreaElement; send: HTMLButtonElement } | null = null
   const cardTags = new Map<string, { text: string; until: number }>()
+  // 票ごとのメモの下書き（失敗した文・書きかけの文）。欄を作り直しても戻せるように画面で覚えておく。
+  const noteDrafts = new Map<string, string>()
+  // 端末への保存（案 D）: 1 件 1 鍵 kohako-home-note:{票}:{ページID}。このページの鍵だけを書く・消す。
+  const store = noteStore(browserKV(), crypto.randomUUID())
+  let storeWarn: HTMLElement | null = null
+  const opFor = (id: string, text: string) =>
+    noteOp && noteOp.ticket === id && noteOp.text === text ? noteOp.opId : undefined
+  const setDraft = (id: string, d: { ticket: string; text: string } | null, opId?: string) => {
+    if (d) noteDrafts.set(id, d.text)
+    else noteDrafts.delete(id)
+    store.save(id, d?.text ?? '', opId)
+    if (storeWarn) storeWarn.hidden = store.ok()
+  }
   const expanded = new Map<string, boolean>(),
     shown = new Map<string, number>()
   const colKey = (c: BoardColumn, i: number) => `${i}:${c.name}`
@@ -263,7 +304,11 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
         body: JSON.stringify(body),
       })
       .catch(() => ({ status: 0, data: null }))
-    return { status: r.status, result: typeof r.data?.result === 'string' ? r.data.result : undefined }
+    return {
+      status: r.status,
+      result: typeof r.data?.result === 'string' ? r.data.result : undefined,
+      reason: typeof r.data?.reason === 'string' ? r.data.reason : undefined,
+    }
   }
   async function reorder(colIndex: number, item: BoardTicket, where: ReorderWhere) {
     const col = board?.columns[colIndex]
@@ -690,16 +735,78 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     area.setAttribute('aria-label', 'メモを入力')
     area.maxLength = 4000
     area.rows = 3
-    const init = noteFieldInit(id, noteDraft, noteOp, noteSending)
+    const saved = noteDrafts.get(id)
+    const init = noteFieldInit(id, saved ? { ticket: id, text: saved } : null, noteOp, noteSending)
     area.value = init.text
-    noteDraft = null
+    area.addEventListener('input', () => {
+      if (!area.readOnly) setDraft(id, area.value ? { ticket: id, text: area.value } : null, opFor(id, area.value))
+    })
     const send = document.createElement('button')
     send.type = 'submit'
     send.textContent = 'メモを追加'
     area.readOnly = init.locked
     send.disabled = init.locked
     noteField = { ticket: id, area, send }
-    form.append(area, send)
+    const warn = document.createElement('p')
+    warn.className = 'bt-note-warn'
+    warn.setAttribute('role', 'alert')
+    warn.textContent = 'この端末には下書きを保存できません。送信が済むまで、この画面を閉じないでください'
+    warn.hidden = store.ok()
+    storeWarn = warn
+    const left = document.createElement('div')
+    left.className = 'bt-note-left'
+    // 他のページ（閉じた・破棄されたタブなど）が残した記録。本人が「欄に入れる」か「捨てる」まで触らない。
+    const renderLeft = () => {
+      left.replaceChildren()
+      const recs = store.others(id)
+      if (!recs.length) return
+      const h = document.createElement('p')
+      h.className = 'bt-note-left-title'
+      h.textContent = 'この端末に残っている未送信のメモ'
+      const ul = document.createElement('ul')
+      for (const rec of recs) ul.append(leftItem(rec))
+      left.append(h, ul)
+    }
+    const leftItem = (rec: NoteRecord) => {
+      const li = document.createElement('li')
+      const t = document.createElement('span')
+      t.textContent = rec.text.length > 60 ? `${rec.text.slice(0, 60)}…` : rec.text
+      const put = document.createElement('button')
+      put.type = 'button'
+      put.textContent = '欄に入れる'
+      put.disabled = area.readOnly
+      put.addEventListener('click', () => {
+        if (area.readOnly) return
+        const res = store.adopt(id, rec, area.value)
+        if (!res.ok && res.stale) {
+          showBand(STALE_LEFT, true)
+          renderLeft()
+          return
+        }
+        if (!res.ok) {
+          showBand(store.ok() ? '欄が長くなりすぎるため入れられません' : '欄に入れられませんでした', true)
+          warn.hidden = store.ok()
+          return
+        }
+        area.value = res.text
+        noteDrafts.set(id, res.text)
+        // 届いていたかもしれない文は、文を変えずに送れば同じ操作ID（2 回書かない）。送信中の別の票があれば引き継がない。
+        if (res.opId && !noteSending) noteOp = { ticket: id, text: res.text, opId: res.opId }
+        renderLeft()
+      })
+      const drop = document.createElement('button')
+      drop.type = 'button'
+      drop.textContent = '捨てる'
+      drop.addEventListener('click', () => {
+        // 並べた時から別のタブで書き換えられていれば消さない（新しい文を失わない）。
+        if (!store.discard(rec)) showBand(STALE_LEFT, true)
+        renderLeft()
+      })
+      li.append(t, put, drop)
+      return li
+    }
+    renderLeft()
+    form.append(area, send, warn, left)
     form.addEventListener('submit', (e) => {
       e.preventDefault()
       const text = area.value
@@ -709,6 +816,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       const op = noteOp
       send.disabled = true
       // 応答待ちの間は書けないようにする（成功時に欄を作り直しても、後から書いた文が消えない）。
+      // 送る前に、送る文と操作ID を自分の鍵へ書く（応答前にページが消えても同じ操作ID でやり直せる）。
+      setDraft(id, { ticket: id, text }, op.opId)
       area.readOnly = true
       noteSending = true
       void apply({ op: 'note', op_id: op.opId, ticket: id, text }).then((r) => {
@@ -721,12 +830,12 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
         }
         const applied = r.status === 200 && r.result === 'applied'
         cur.area.value = noteFieldAfter(text, cur.area.value, applied)
-        if (applied) {
-          noteOp = null
-          noteDraft = cur.area.value ? { ticket: id, text: cur.area.value } : null
-          showBand('メモを追加しました', false)
-          if (openId === id) void openTicket(id)
-        } else showBand('メモを追加できませんでした', true)
+        const m = noteMessage(r)
+        if (!noteKeepsOp(r)) noteOp = null
+        // 失敗でも成功でも、欄に残る文を下書きにする（失敗の後に閉じて開き直しても送った文が消えない）。
+        setDraft(id, noteDraftAfter(id, text, cur.area.value, applied), opFor(id, cur.area.value))
+        if (applied && openId === id) void openTicket(id)
+        showBand(m.text, m.alert)
       })
     })
     return form
@@ -744,6 +853,12 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     const top = document.querySelector('.top')?.getBoundingClientRect().bottom ?? 56
     document.documentElement.style.setProperty('--board-top', `${Math.round(top + 8)}px`)
   }
+  // 下書きが残っている・送信中ならページを離れる前に確かめる（再読み込み・タブを閉じる時に文を失わないように）。
+  window.addEventListener('beforeunload', (e) => {
+    if (!leaveNeedsConfirm(noteDrafts, noteSending, store.ok())) return
+    e.preventDefault()
+    e.returnValue = ''
+  })
   window.addEventListener('resize', () => {
     if (!panel.hidden) place()
   })
