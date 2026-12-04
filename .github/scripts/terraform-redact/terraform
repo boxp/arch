@@ -20,6 +20,11 @@
 #         heredoc) becomes the marker.
 #      b) outside such a block, the value of origin_ip, opened_at, conns_active_at and
 #         conns_inactive_at (quoted or not, any diff marker) is replaced the same way.
+#      c) BOXP-1014 R2 (IAM key rotation): on every line, an AWS access key ID (AKIA or ASIA
+#         followed by 16 upper-case letters or digits, also inside a longer word) is replaced
+#         by the marker (refresh, creation and destroy lines print it as the resource id),
+#         and a block whose header is `resource|data "aws_iam_access_key"` is redacted to its
+#         closing brace like a) (fail-closed for every attribute of that type).
 #      Other lines are unchanged.
 #   R2 terraform's exit code is returned unchanged.
 #   R3 Other subcommands and -json output are exec'd unchanged (stdin, stdout, exit code).
@@ -81,15 +86,21 @@ redact() {
   # fflush() after each line keeps the output line-buffered (the order of tfaction's log).
   awk -v mark='(redacted by BOXP-1014)' '
     function indent_of(s) { match(s, /^[ \t]*/); return RLENGTH }
+    BEGIN {
+      # AKIA|ASIA + 16 of [A-Z0-9], written without {n} intervals for every awk.
+      keyre = "(AKIA|ASIA)"
+      for (k = 0; k < 16; k++) keyre = keyre "[A-Z0-9]"
+    }
     {
       line = $0
+      gsub(keyre, mark, line)
       # Header of a tunnel resource/data block (plan, refresh, drift notes and state show).
       if (match(line, /^[ \t]*([-+~<=\/]+[ \t]+)?(resource|data)[ \t]+"[^"]*"/)) {
         head = substr(line, RSTART, RLENGTH)
         type = head
         sub(/^[^"]*"/, "", type)
         sub(/"$/, "", type)
-        if (type ~ /^(cloudflare_zero_trust_tunnel_cloudflared|cloudflare_tunnel)$/ && line ~ /\{[ \t]*$/) {
+        if (type ~ /^(cloudflare_zero_trust_tunnel_cloudflared|cloudflare_tunnel|aws_iam_access_key)$/ && line ~ /\{[ \t]*$/) {
           inblock = 1
           kw = head
           sub(/(resource|data)[ \t]+".*$/, "", kw)
