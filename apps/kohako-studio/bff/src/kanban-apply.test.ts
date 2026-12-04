@@ -98,6 +98,11 @@ describe('validateApply edit（題名・優先度）', () => {
       { ...ok, field: 'title', to: '改\n行' },
       { ...ok, field: 'title', to: 'タブ\tあり' },
       { ...ok, field: 'title', to: '題'.repeat(121) },
+      { ...ok, field: 'title', to: '合成 rev::r9' },
+      { ...ok, field: 'title', to: 'a::b' },
+      { ...ok, field: 'title', to: 'a [[b' },
+      { ...ok, field: 'title', to: 'a ]] b' },
+      { ...ok, field: 'title', to: 'a | b' },
       { ...ok, field: 'title', from: '同じ', to: '同じ' },
     ]
     for (const b of bad) expect(validateApply(b), JSON.stringify(b)).toEqual({ ok: false, reason: 'bad_request' })

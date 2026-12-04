@@ -88,6 +88,9 @@
 (def priorities #{"critical" "high" "medium" "low"})
 (def max-title-chars 120)
 (def max-from-chars 200)
+;; 題名に入れない書式 (fail-closed): the runner and helper read `key::value` anywhere on the
+;; card line, so a title must not carry `::` at all; `[[` `]]` `|` would break the link.
+(def card-syntax-re #"::|\[\[|\]\]|\|")
 (defn code-points [^String s] (.codePointCount s 0 (count s)))
 
 (defn encode-card-title [title] (-> (str title) (str/replace "\\" "\\\\") (str/replace "]" "\\]")))
@@ -224,7 +227,8 @@
       (not (if (= "priority" field)
              (contains? priorities to)
              (and (string? to) (<= 1 (code-points to) max-title-chars) (= to (str/trim to))
-                  (not (re-find #"[\x00-\x1f\x7f]" to)))))
+                  (not (re-find #"[\x00-\x1f\x7f]" to))
+                  (not (re-find card-syntax-re to)))))
       (rejected "bad_value")
       (= from to) (rejected "no_change"))
     (= "note" op)

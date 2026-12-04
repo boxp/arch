@@ -91,6 +91,11 @@ describe('段 2b-1: 題名の確かめ', () => {
     expect(titleCheck('a\nb', '合成の票')).toEqual({ kind: 'error', text: '題名に使えない文字があります' })
     expect(titleCheck('a\u0007b', '合成の票')).toEqual({ kind: 'error', text: '題名に使えない文字があります' })
   })
+  it('札の形 :: とリンクを崩す [[ ]] | → 使えない文字（一つの [ ] や : は使える）', () => {
+    for (const bad of ['合成 rev::r9', 'a::b', 'a [[b', 'a ]] b', 'a | b'])
+      expect(titleCheck(bad, '合成の票'), bad).toEqual({ kind: 'error', text: '題名に使えない文字があります' })
+    for (const good of ['合成の票 [改]', 'a : b', 'PR #1']) expect(titleCheck(good, '合成の票').kind, good).toBe('send')
+  })
   it('今と同じ → 送らない', () => {
     expect(titleCheck(' 合成の票 ', '合成の票')).toEqual({ kind: 'same' })
   })

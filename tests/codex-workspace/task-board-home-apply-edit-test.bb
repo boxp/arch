@@ -105,7 +105,9 @@
     (is (= "bad_from" (reason (assoc ok :from "a\nb"))))
     (is (= "bad_from" (reason (assoc ok :from (apply str (repeat 201 "a"))))))
     (let [t (assoc ok :field "title" :from "a")]
-      (doseq [bad ["" " " " 前に空白" "後に空白 " "改\n行" "タブ\tあり" (apply str (repeat 121 "題"))]]
+      (doseq [bad ["" " " " 前に空白" "後に空白 " "改\n行" "タブ\tあり" (apply str (repeat 121 "題"))
+                   ;; 題名に入れない書式: 札の形 `::` は名前を問わず全部、リンクを崩す [[ ]] |
+                   "合成 rev::r9" "a::b" "x status::ready" "新しい::" "a [[b" "a ]] b" "a | b"]]
         (is (= "bad_value" (reason (assoc t :to bad))) (pr-str bad))))))
 
 ;; ---------------------------------------------------------------------------
@@ -225,6 +227,13 @@
             (is (= "applied" (:result (post body))))
             (is (str/includes? (slurp board-file) "|BOXP-7001: 新しい題]]"))
             (is (= 1 (count (re-seq #"op:op-e000006" (slurp t-file)))))))))))
+
+(deftest title-allowed-keeps-single-brackets
+  (let [ok (merge base {:field "title" :from "a"})]
+    (doseq [good ["合成の票 [改]" "a ] b" "a : b" "PR #1" "a\\b"]]
+      (is (nil? (home-apply/validate (assoc ok :to good))) good))
+    (testing "an existing title (from) with :: may still be rewritten"
+      (is (nil? (home-apply/validate (assoc ok :from "古い rev::r9" :to "新しい")))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

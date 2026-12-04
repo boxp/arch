@@ -11,6 +11,8 @@ export type EditTarget = { lane: string; line: string; title: string; priority: 
 const EDIT_LANES = ['Draft', 'Backlog', 'Ready', 'Blocked', 'Done']
 // biome-ignore lint/suspicious/noControlCharactersInRegex: 題名に改行・制御文字を入れさせない（BFF・runner と同じ判定）
 const CONTROL = /[\u0000-\u001f\u007f]/
+/** 題名に入れない書式（fail-closed）: runner は行のどこからでも `key::value` を札として読むので `::` は全部、リンクを崩す [[ ]] | も入れない。 */
+const CARD_SYNTAX = /::|\[\[|\]\]|\|/
 
 export const PRIORITY_CHOICES = [
   { value: 'critical', label: '最優先' },
@@ -33,14 +35,14 @@ export function editTarget(board: Board | null, id: string): EditTarget | null {
   return { lane, line: card.line, title: card.title, priority: card.priority }
 }
 
-/** 題名の入力を確かめる。前後の空白を除き、1〜120 文字、改行・制御文字なし。今と同じなら送らない。 */
+/** 題名の入力を確かめる。前後の空白を除き、1〜120 文字、改行・制御文字・:: [[ ]] | なし。今と同じなら送らない。 */
 export function titleCheck(
   raw: string,
   from: string,
 ): { kind: 'send'; to: string } | { kind: 'same' } | { kind: 'error'; text: string } {
   const to = raw.trim()
   if (!to) return { kind: 'error', text: '題名を入力してください' }
-  if (CONTROL.test(to)) return { kind: 'error', text: '題名に使えない文字があります' }
+  if (CONTROL.test(to) || CARD_SYNTAX.test(to)) return { kind: 'error', text: '題名に使えない文字があります' }
   if ([...to].length > 120) return { kind: 'error', text: '題名は 120 文字までです' }
   if (to === from) return { kind: 'same' }
   return { kind: 'send', to }

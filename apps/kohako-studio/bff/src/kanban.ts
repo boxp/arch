@@ -317,6 +317,8 @@ const EDIT_LOCKED_LANES = ['In Progress', 'Waiting']
 export const PRIORITIES = ['critical', 'high', 'medium', 'low'] as const
 // biome-ignore lint/suspicious/noControlCharactersInRegex: 制御文字を拒むための判定
 const CONTROL = /[\u0000-\u001f\u007f]/
+/** 題名に入れない書式（fail-closed）: runner は行のどこからでも `key::value` を札として読むので `::` は全部、リンクを崩す [[ ]] | も入れない。 */
+const CARD_SYNTAX = /::|\[\[|\]\]|\|/
 export type ApplyBody =
   | { op: 'reorder'; op_id: string; lane: string; line: string; before: string | null }
   | { op: 'note'; op_id: string; ticket: string; text: string }
@@ -334,7 +336,7 @@ export type ApplyBody =
 function editValueOk(field: 'priority' | 'title', to: unknown): to is string {
   if (typeof to !== 'string') return false
   if (field === 'priority') return (PRIORITIES as readonly string[]).includes(to)
-  return [...to].length >= 1 && [...to].length <= 120 && to === to.trim() && !CONTROL.test(to)
+  return [...to].length >= 1 && [...to].length <= 120 && to === to.trim() && !CONTROL.test(to) && !CARD_SYNTAX.test(to)
 }
 
 export function validateApply(
