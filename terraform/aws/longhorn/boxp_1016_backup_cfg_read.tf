@@ -3,7 +3,8 @@
 # codex-workspace-home の連続 2 世代のブロック一覧（backup_*.cfg）だけを読むための
 # 期限付きロール。.github/workflows/boxp-1016-longhorn-backup-cfg-compare.yml からのみ使う。
 # - 許可は s3:GetObject だけ、対象は下の 2 オブジェクトだけ（一覧・ワイルドカード・書込・削除なし）
-# - 長期のアクセスキーは作らない（GitHub Actions の OIDC で main ブランチからのみ引き受け）
+# - 長期のアクセスキーは作らない（GitHub Actions の OIDC で、main ブランチの上記 workflow ファイルからのみ引き受け。
+#   main の他の workflow は引き受けられない）
 # - 期限を過ぎると、ロールが残っていても引き受けも読み取りもできない
 locals {
   boxp_1016_expires_at = "2026-12-06T00:00:00Z"
@@ -32,6 +33,12 @@ data "aws_iam_policy_document" "boxp_1016_backup_cfg_read_assume_role_policy" {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
       values   = ["repo:boxp/arch:ref:refs/heads/main"]
+    }
+    # main の他の workflow（定期実行など）は同じ aud・sub を持つので、比較用の workflow ファイルに限る
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:job_workflow_ref"
+      values   = ["boxp/arch/.github/workflows/boxp-1016-longhorn-backup-cfg-compare.yml@refs/heads/main"]
     }
     condition {
       test     = "DateLessThan"
