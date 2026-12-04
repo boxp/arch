@@ -8,8 +8,10 @@ export type Inline = {
   children?: Inline[]
 }
 export type Block = {
-  type: 'paragraph' | 'heading' | 'list' | 'quote' | 'code' | 'rule'
+  type: 'paragraph' | 'heading' | 'list' | 'quote' | 'code' | 'rule' | 'table'
   text?: string
+  /** 表（プレビューだけ）: 1 行目が見出し。 */
+  rows?: string[][]
   level?: number
   ordered?: boolean
   items?: string[]
@@ -60,90 +62,115 @@ export function obsidianNotePath(raw: string): string | undefined {
     return undefined
   }
 }
-// BOXP-879: 同じノートを非公開 boxp/obsidian-vault の main で見るリンク。obsidianNotePath の検査を通った
-// vault 相対パスだけを区切りごとにエンコードして組み立てる（他 repo・任意 URL・vault 外は作らない）。
-// TD-02: Obsidian URI は file= の .md を省いてよいが GitHub はファイル名そのものが要るので、最後の部分に . が
-// 一つも無いときだけ .md を付ける（省略できるのは .md だけ。他の拡張子は推測しない。Obsidian 側は書かれたまま）。
-// . があれば拡張子の有無も推測せず書かれたまま（従来どおり）にする。拡張子のパターンで判定すると
-// diagram.excalidraw や archive.7z のような実在ファイルを .md 付きの別ファイルに変えてしまうため。
-export type NoteOpen = 'obsidian' | 'github'
+// BOXP-1017 段 2: 名前を押すと家の中（票は盤の票の欄、ノートはプレビュー）、横の独立したボタンでもう一方へ。
+// 設定「ノートを開く先」は端末ごと（home＝家の中で見る・既定／obsidian）。GitHub の行き先は、その種類の家の機能
+// （票・盤なら盤、それ以外はノート）が使えない間だけ、段 2 以前の今の形として横に残す（閲覧手段を先に消さない）。
+// 現行仕様: vault Projects/kohako-home/note-link-spec.md「ノートのリンクも家の中で開く（BOXP-1017 段 2）」。
+export type NoteOpen = 'home' | 'obsidian'
+// BOXP-879: 非公開 boxp/obsidian-vault の main で見る行き先。. の無い最後の部分にだけ .md を足す（他の拡張子は推測しない）。
 const GITHUB_VAULT = 'https://github.com/boxp/obsidian-vault/blob/main/'
+const GITHUB_HINT =
+  '非公開リポジトリのため、GitHubにログインした端末で、同期済みのノートだけ見られます（同期前・未ログインでは見られません）'
 export function githubNoteUrl(path: string): string | undefined {
   const note = obsidianNotePath(obsidianNoteUrl(path))
   if (note === undefined) return undefined
   const file = note.slice(note.lastIndexOf('/') + 1).includes('.') ? note : `${note}.md`
   return GITHUB_VAULT + file.split('/').map(encodePathParam).join('/')
 }
-const GITHUB_HINT =
-  '非公開リポジトリのため、GitHubにログインした端末で、同期済みのノートだけ見られます（同期前・未ログインでは見られません）'
-let noteOpen: NoteOpen = 'obsidian'
-/** 端末の既定（設定「ノートを開く先」）。以後に描くノートリンクの主リンクに使う。 */
+let noteOpen: NoteOpen = 'home'
+/** 端末の既定（設定「ノートを開く先」）。obsidian 以外は home。以後に描くリンクに使う。 */
 export function setNoteOpen(target: NoteOpen): void {
-  noteOpen = target === 'github' ? 'github' : 'obsidian'
+  noteOpen = target === 'obsidian' ? 'obsidian' : 'home'
 }
-type Anchor = Pick<HTMLAnchorElement, 'href' | 'title' | 'referrerPolicy' | 'target' | 'rel'>
-function aim(a: Anchor, kind: NoteOpen, path: string, url: string) {
-  a.href = url
-  a.referrerPolicy = 'no-referrer'
-  if (kind === 'github') {
-    // 押したときだけ新しいタブで GitHub を開く（先読み・存在確認はしない）。
-    a.title = `GitHubで見る: ${path}（${GITHUB_HINT}）`
-    a.target = '_blank'
-    a.rel = 'noopener noreferrer'
-  } else a.title = `Obsidianで開く: ${path}`
-}
-const NOTE_BADGE: Record<NoteOpen, string> = { obsidian: 'Obsidianで開く', github: 'GitHubで見る' }
-// BOXP-1017 段 1: 票と盤のパスだけ、家の中の行き先（盤の票の欄・盤）を持つ。番号は 1〜6 桁。
+/** 家の中の行き先（使えるかは見ない）。票・盤・.md のノート・. の無いパス（.md を足す）だけ。 */
 export function homeTarget(path: string): string | undefined {
   const ticket = /^Tickets\/(BOXP-\d{1,6})(?:\.md)?$/.exec(path)
   if (ticket) return `#board/${ticket[1]}`
-  return /^Boards\/Task Board(?:\.md)?$/.test(path) ? '#board' : undefined
+  if (/^Boards\/Task Board(?:\.md)?$/.test(path)) return '#board'
+  const last = path.slice(path.lastIndexOf('/') + 1)
+  if (/\.md$/i.test(last)) return `#note/${encodePathParam(path)}`
+  return last.includes('.') ? undefined : `#note/${encodePathParam(`${path}.md`)}`
 }
-// 家の盤が使える（入口が出ている）時だけ、票と盤のリンクを家の中で開く形にする（押しても何も起きない部品は出さない）。
-let boardHome = false
+/** `#note/…` から vault 相対パス。リンクと同じ検査を通った .md だけ。 */
+export function noteHash(hash: string): string | undefined {
+  const m = /^#note\/(.+)$/s.exec(hash)
+  if (!m) return undefined
+  try {
+    const path = obsidianNotePath(obsidianNoteUrl(decodeURIComponent(m[1])))
+    return path && /\.md$/i.test(path) ? path : undefined
+  } catch {
+    return undefined
+  }
+}
+// 盤・ノートが使える（盤の入口が出ている／notes/status が enabled）時だけ家の中の行き先を出す（押しても何も起きない部品は出さない）。
+let boardHome = false,
+  noteHome = false
 /** 盤が使えるかを覚える。変わった時だけ true を返す（呼び手が表示済みのリンクを描き直す）。 */
 export function setBoardHome(on: boolean): boolean {
   const changed = boardHome !== on
   boardHome = on
   return changed
 }
-// 名前 1 つ（家の中で開く）＋独立した Obsidianで開く のボタン 1 つ。見える部品と押せる所を 1 対 1 にする。
-function fillHomeLink(doc: Document, wrap: HTMLElement, path: string, text: string, target: string) {
-  const main = doc.createElement('a'),
-    label = doc.createElement('span'),
-    button = doc.createElement('a')
-  main.className = 'home-link'
-  main.href = target
-  main.title = `家の中で開く: ${path}`
+/** ノートが使えるかを覚える。変わった時だけ true を返す。 */
+export function setNoteHome(on: boolean): boolean {
+  const changed = noteHome !== on
+  noteHome = on
+  return changed
+}
+/** 票・盤のパスは盤、それ以外はノートの機能が使えるか。 */
+function featureOn(path: string): boolean {
+  const t = homeTarget(path)
+  return t && !t.startsWith('#note/') ? boardHome : noteHome
+}
+function usableTarget(path: string): string | undefined {
+  const t = homeTarget(path)
+  return t && featureOn(path) ? t : undefined
+}
+// 部品は「名前（下線）1 つ＋独立した枠のボタン 1 つ」か「名前だけ（Obsidian）」。見える部品と押せる所を 1 対 1 にする。
+function fillNoteLink(doc: Document, wrap: HTMLElement, path: string, text: string, target: NoteOpen) {
+  const home = usableTarget(path),
+    obsidian = obsidianNoteUrl(path),
+    main = doc.createElement('a'),
+    label = doc.createElement('span')
   label.textContent = text
   main.append(label)
-  button.className = 'note-alt'
-  aim(button, 'obsidian', path, obsidianNoteUrl(path))
-  button.textContent = NOTE_BADGE.obsidian
+  main.referrerPolicy = 'no-referrer'
+  if (home && target === 'home') {
+    main.className = `home-link ${home.startsWith('#note/') ? 'home-note' : 'home-ticket'}`
+    main.href = home
+    main.title = `家の中で開く: ${path}`
+  } else {
+    // Obsidian は新規タブにすると端末によって空タブが残るため、同じタブのままアプリへ渡す。
+    main.className = 'obsidian-note'
+    main.href = obsidian
+    main.title = `Obsidianで開く: ${path}`
+  }
+  const github = featureOn(path) ? undefined : githubNoteUrl(path)
+  if (!home && !github) return wrap.replaceChildren(main)
+  const button = doc.createElement('a')
+  button.referrerPolicy = 'no-referrer'
+  if (!home) {
+    // 押したときだけ新しいタブで GitHub を開く（先読み・存在確認はしない）。
+    button.className = 'note-alt'
+    button.href = must(github)
+    button.title = `GitHubで見る: ${path}（${GITHUB_HINT}）`
+    button.target = '_blank'
+    button.rel = 'noopener noreferrer'
+    button.textContent = 'GitHubで見る'
+  } else if (target === 'home') {
+    button.className = 'note-alt'
+    button.href = obsidian
+    button.title = `Obsidianで開く: ${path}`
+    button.textContent = 'Obsidianで開く'
+  } else {
+    button.className = 'note-alt home-alt'
+    button.href = home
+    button.title = `家の中で開く: ${path}`
+    button.textContent = '家で見る'
+  }
   wrap.replaceChildren(main, button)
 }
-function fillNoteLink(doc: Document, wrap: HTMLElement, path: string, text: string, target: NoteOpen) {
-  const home = boardHome ? homeTarget(path) : undefined
-  if (home) return fillHomeLink(doc, wrap, path, text, home)
-  const urls: Record<NoteOpen, string | undefined> = { obsidian: obsidianNoteUrl(path), github: githubNoteUrl(path) },
-    other: NoteOpen = target === 'github' ? 'obsidian' : 'github',
-    main = doc.createElement('a'),
-    label = doc.createElement('span'),
-    badge = doc.createElement('span'),
-    alt = doc.createElement('a')
-  // Obsidian は新規タブにすると端末によって空タブが残るため、同じタブのままアプリへ渡す（ページ遷移はしない）。
-  main.className = 'obsidian-note'
-  aim(main, target, path, must(urls[target]))
-  label.textContent = text
-  badge.className = 'obsidian-note-badge'
-  badge.textContent = NOTE_BADGE[target]
-  main.append(label, badge)
-  alt.className = 'note-alt'
-  aim(alt, other, path, must(urls[other]))
-  alt.textContent = NOTE_BADGE[other]
-  wrap.replaceChildren(main, alt)
-}
-/** 検査済みの vault 相対パスから「主リンク＋もう一方の副リンク」を作る。検査を通らなければ作らない。 */
+/** 検査済みの vault 相対パスからリンクの部品を作る。検査を通らなければ作らない。 */
 export function noteLinkElement(
   doc: Document,
   path: string,
@@ -157,7 +184,7 @@ export function noteLinkElement(
   fillNoteLink(doc, wrap, note, text, target)
   return wrap
 }
-/** 表示済みのノートリンクを新しい既定（と盤が使えるか）で描き直す（Obsidian 側の href から検査済みパスを取り直す）。 */
+/** 表示済みのリンクを新しい既定（と盤・ノートが使えるか）で描き直す（Obsidian 側の href から検査済みパスを取り直す）。 */
 export function refreshNoteLinks(root: ParentNode, target: NoteOpen = noteOpen, doc: Document = document): void {
   for (const wrap of Array.from(root.querySelectorAll<HTMLElement>('.note-link'))) {
     const anchors = Array.from(wrap.children) as HTMLAnchorElement[],
@@ -288,15 +315,35 @@ export function parseInline(src: string): Inline[] {
   if (pos < src.length) result.push({ type: 'text', text: src.slice(pos) })
   return result
 }
-export function parseMarkdown(src: string): Block[] {
+// BOXP-1017 段 2: プレビューだけ、`|` の行が続き 2 行目が区切り行の時に表にする（note-preview-spec「本文」）。
+const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/
+const tableRow = (s: string) =>
+  s
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim())
+const tableStart = (lines: string[], i: number) =>
+  /^\s*\|/.test(lines[i]) && i + 1 < lines.length && lines[i + 1].includes('-') && TABLE_SEP.test(lines[i + 1])
+export type MarkdownOptions = { preview?: boolean }
+export function parseMarkdown(src: string, opts: MarkdownOptions = {}): Block[] {
   const lines = src.replace(/\r\n?/g, '\n').split('\n'),
     blocks: Block[] = []
   let i = 0
-  const special = (s: string) => /^(?:\s*```|#{1,6}\s|\s*(?:[-*+]\s|\d+\.\s)|\s*>|\s*---\s*$)/.test(s)
+  const special = (s: string, at: number) =>
+    /^(?:\s*```|#{1,6}\s|\s*(?:[-*+]\s|\d+\.\s)|\s*>|\s*---\s*$)/.test(s) || (!!opts.preview && tableStart(lines, at))
   while (i < lines.length) {
     const s = lines[i]
     if (!s.trim()) {
       i++
+      continue
+    }
+    if (opts.preview && tableStart(lines, i)) {
+      const rows = [tableRow(s)]
+      i += 2
+      while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(tableRow(lines[i++]))
+      blocks.push({ type: 'table', rows })
       continue
     }
     if (/^\s*```/.test(s)) {
@@ -342,13 +389,13 @@ export function parseMarkdown(src: string): Block[] {
     }
     const p = [s]
     i++
-    while (i < lines.length && lines[i].trim() && !special(lines[i])) p.push(lines[i++])
+    while (i < lines.length && lines[i].trim() && !special(lines[i], i)) p.push(lines[i++])
     const text = p.join('\n')
     blocks.push({ type: 'paragraph', text, inline: parseInline(text) })
   }
   return blocks
 }
-export function renderMarkdown(src: string, doc: Document = document): DocumentFragment {
+export function renderMarkdown(src: string, doc: Document = document, opts: MarkdownOptions = {}): DocumentFragment {
   const fragment = doc.createDocumentFragment()
   const inline = (parent: HTMLElement, nodes: Inline[]) => {
     for (const n of nodes) {
@@ -420,9 +467,30 @@ export function renderMarkdown(src: string, doc: Document = document): DocumentF
       parent.append(node)
     }
   }
-  for (const block of parseMarkdown(src)) {
+  for (const block of parseMarkdown(src, opts)) {
     if (block.type === 'rule') {
       fragment.append(doc.createElement('hr'))
+      continue
+    }
+    if (block.type === 'table') {
+      // 表は表の中だけ横に送る（.md-table が送りの枠）。
+      const wrap = doc.createElement('div'),
+        table = doc.createElement('table'),
+        head = doc.createElement('thead'),
+        body = doc.createElement('tbody')
+      wrap.className = 'md-table'
+      ;(block.rows ?? []).forEach((cells, r) => {
+        const tr = doc.createElement('tr')
+        for (const cell of cells) {
+          const td = doc.createElement(r ? 'td' : 'th')
+          inline(td, parseInline(cell))
+          tr.append(td)
+        }
+        ;(r ? body : head).append(tr)
+      })
+      table.append(head, body)
+      wrap.append(table)
+      fragment.append(wrap)
       continue
     }
     const tag =
@@ -445,8 +513,15 @@ export function renderMarkdown(src: string, doc: Document = document): DocumentF
     } else if (block.type === 'list') {
       let last: HTMLLIElement | undefined, nested: HTMLOListElement | HTMLUListElement | undefined
       ;(block.items ?? []).forEach((item, index) => {
-        const li = doc.createElement('li')
-        inline(li, parseInline(item))
+        const li = doc.createElement('li'),
+          check = opts.preview ? /^\[([ xX])\]\s+(.*)$/s.exec(item) : null
+        // プレビューのチェックボックスは印付きの文字だけ（押せない）。
+        inline(
+          li,
+          check
+            ? [{ type: 'text', text: check[1] === ' ' ? '☐ ' : '☑ ' }, ...parseInline(check[2])]
+            : parseInline(item),
+        )
         if ((block.indents?.[index] ?? 0) > (block.indents?.[0] ?? 0) && last) {
           if (!nested) {
             nested = doc.createElement(block.ordered ? 'ol' : 'ul')

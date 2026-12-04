@@ -11,6 +11,7 @@ import { it, expect, vi } from 'vitest'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { createServer, type IncomingMessage } from 'node:http'
 import { createAuth } from './auth.js'
+import { createNotes } from './notes.js'
 import { createApp, instructions, ownerTaskInstructions, studioInstructions } from './app.js'
 import { locationGuide } from './location.js'
 import type { createHermes } from './hermes.js'
@@ -1793,6 +1794,164 @@ it('BOXP-982: 盤は本人に実際の盤、検証用に合成の盤。眼鏡・
   } finally {
     server.close()
     off.close()
+  }
+})
+// 期待値は現行仕様 Projects/kohako-home/note-preview-spec.md「家の BFF POST /kohako/api/v1/notes」の表と例から。
+// パスは題名を含むので URL に載せない（前段 nginx はどのログでも要求行を書くため）。URL は常に /kohako/api/v1/notes。
+it('BOXP-1017 段 2: notes は POST の本文でパスを受け、本人に読み取り口のノート、検証用に合成だけ。URL にパスを載せる呼び方は受け付けない', async () => {
+  const calls: string[] = []
+  const state = (path: string) =>
+    path === 'Projects/a/design.md'
+      ? { state: 'ok' as const, fetchedAt: 'f', note: { path, title: 'design', text: '# 設計\n', version: 'v' } }
+      : path === 'Projects/a/gone.md'
+        ? { state: 'not_found' as const }
+        : path === 'Projects/a/big.md'
+          ? { state: 'too_large' as const }
+          : path === 'Projects/a/down.md'
+            ? { state: 'unavailable' as const }
+            : path === 'Projects/a/off.md'
+              ? { state: 'disabled' as const }
+              : { state: 'invalid' as const }
+  const notes = {
+    note: async (path: string) => {
+      calls.push(path)
+      return state(path)
+    },
+  }
+  const mk = (n?: unknown) =>
+    createServer(
+      createApp({
+        authenticate: async (h) => (h.authorization as 'owner' | 'verifier' | 'g2' | 'notifier' | 'telop') ?? null,
+        g2Mode: 'write',
+        notes: n as never,
+      }),
+    )
+  const server = mk(notes),
+    off = mk()
+  for (const s of [server, off]) await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve))
+  const at = (s: typeof server) => (s.address() as { port: number }).port
+  const post = (
+    s: typeof server,
+    who: string,
+    body: string,
+    o: { query?: string; type?: string; method?: string } = {},
+  ) =>
+    fetch(`http://127.0.0.1:${at(s)}/kohako/api/v1/notes${o.query ?? ''}`, {
+      method: o.method ?? 'POST',
+      headers: { authorization: who, 'content-type': o.type ?? 'application/json' },
+      body: (o.method ?? 'POST') === 'GET' ? undefined : body,
+    })
+  const pathOf = (path: string) => JSON.stringify({ path })
+  try {
+    const r = await post(server, 'owner', pathOf('Projects/a/design.md'))
+    expect(r.status).toBe(200)
+    expect(r.headers.get('cache-control')).toBe('private, no-store')
+    expect(await r.json()).toEqual({
+      schema: 'kohako-note/v1',
+      state: 'ok',
+      fetchedAt: 'f',
+      note: { path: 'Projects/a/design.md', title: 'design', text: '# 設計\n', version: 'v' },
+    })
+    const gone = await post(server, 'owner', pathOf('Projects/a/gone.md'))
+    expect([gone.status, await gone.json()]).toEqual([404, { error: 'not_found' }])
+    const big = await post(server, 'owner', pathOf('Projects/a/big.md'))
+    expect([big.status, await big.json()]).toEqual([413, { error: 'note_too_large' }])
+    const down = await post(server, 'owner', pathOf('Projects/a/down.md'))
+    expect([down.status, await down.json()]).toEqual([503, { error: 'note_unavailable' }])
+    const disabled = await post(server, 'owner', pathOf('Projects/a/off.md'))
+    expect([disabled.status, await disabled.json()]).toEqual([503, { error: 'note_disabled' }])
+    calls.length = 0
+    for (const body of [
+      pathOf('../secret.md'),
+      pathOf('Projects/a/board.canvas'),
+      pathOf('a\\b.md'),
+      pathOf(''),
+      '{}',
+      '{"path":["a.md"]}',
+      '["a.md"]',
+      'null',
+      'path=Projects/a/design.md',
+    ]) {
+      const bad = await post(server, 'owner', body)
+      expect([body, bad.status, await bad.json()]).toEqual([body, 400, { error: 'invalid' }])
+    }
+    // URL にクエリが付いた要求は、本文が正しくても断る（パスを URL に載せる呼び方を受け付けない）。
+    for (const query of ['?path=Projects/a/design.md', '?x=1', '?']) {
+      const q = await post(server, 'owner', pathOf('Projects/a/design.md'), { query })
+      expect([query, q.status, await q.json()]).toEqual([query, 400, { error: 'invalid' }])
+    }
+    const get = await post(server, 'owner', '', { method: 'GET', query: '?path=Projects/a/design.md' })
+    expect(get.status).toBe(405)
+    const text = await post(server, 'owner', pathOf('Projects/a/design.md'), { type: 'text/plain' })
+    expect([text.status, await text.json()]).toEqual([415, { error: 'content_type' }])
+    const huge = await post(server, 'owner', JSON.stringify({ path: 'a.md', pad: 'x'.repeat(70000) }))
+    expect([huge.status, await huge.json()]).toEqual([413, { error: 'too_large' }])
+    expect(calls).toEqual([])
+    for (const who of ['g2', 'notifier', 'telop'])
+      expect((await post(server, who, pathOf('Projects/a/design.md'))).status).toBe(403)
+    const v = await post(server, 'verifier', pathOf('Projects/kohako-home/verify/note-preview-a.md'))
+    expect(v.status).toBe(200)
+    expect(await v.json()).toMatchObject({ schema: 'kohako-note/v1', note: { title: 'note-preview-a' } })
+    expect((await post(server, 'verifier', pathOf('Projects/a/design.md'))).status).toBe(404)
+    expect(calls).toEqual([])
+    const offR = await post(off, 'owner', pathOf('Projects/a/design.md'))
+    expect([offR.status, await offR.json()]).toEqual([503, { error: 'note_disabled' }])
+  } finally {
+    server.close()
+    off.close()
+  }
+})
+// 期待値は note-preview-spec「ノートが使えるか GET /kohako/api/v1/notes/status」の表から。
+it('BOXP-1017 段 2: notes/status は本人に設定の有無、検証用に true だけを返し、読み取り口へ問い合わせない', async () => {
+  let asked = 0
+  const notes = {
+    note: async () => {
+      asked++
+      return { state: 'unavailable' as const }
+    },
+  }
+  const mk = (n?: unknown) =>
+    createServer(
+      createApp({
+        authenticate: async (h) => (h.authorization as 'owner' | 'verifier' | 'g2' | 'notifier' | 'telop') ?? null,
+        g2Mode: 'write',
+        notes: n as never,
+      }),
+    )
+  // 配備で KOHAKO_NOTE_BASE_URL が無い時と同じ組み立て（server.ts は createNotes に空の base を渡す）。
+  const unset = mk(createNotes({ base: '', fetch, now: Date.now }))
+  await new Promise<void>((resolve) => unset.listen(0, '127.0.0.1', resolve))
+  const on = mk(notes),
+    off = mk()
+  for (const s of [on, off]) await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve))
+  const go = (s: typeof on, who: string, method = 'GET') =>
+    fetch(`http://127.0.0.1:${(s.address() as { port: number }).port}/kohako/api/v1/notes/status`, {
+      method,
+      headers: { authorization: who, 'content-type': 'application/json' },
+      body: method === 'GET' ? undefined : '{}',
+    })
+  try {
+    const r = await go(on, 'owner')
+    expect([r.status, r.headers.get('cache-control'), await r.json()]).toEqual([
+      200,
+      'private, no-store',
+      { enabled: true },
+    ])
+    const o = await go(off, 'owner')
+    expect([o.status, await o.json()]).toEqual([200, { enabled: false }])
+    const u = await go(unset, 'owner')
+    expect([u.status, await u.json()]).toEqual([200, { enabled: false }])
+    for (const s of [on, off]) {
+      const v = await go(s, 'verifier')
+      expect([v.status, await v.json()]).toEqual([200, { enabled: true }])
+      for (const who of ['g2', 'notifier', 'telop']) expect((await go(s, who)).status).toBe(403)
+      expect((await go(s, 'owner', 'POST')).status).toBe(405)
+    }
+    expect(asked).toBe(0)
+  } finally {
+    on.close()
+    off.close()
+    unset.close()
   }
 })
 it('段 2a: board/apply は本人だけで、開いている時だけ runner へ渡す。GET board の writable も本人で開いている時だけ', async () => {

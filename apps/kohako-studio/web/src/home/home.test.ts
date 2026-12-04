@@ -199,7 +199,7 @@ describe('保存', () => {
       chestSway: true,
       idleActs: true,
       location: false,
-      noteOpen: 'obsidian',
+      noteTarget: 'home',
     })
     // BOXP-605: 待機中のしぐさは既定 ON。OFF だけを保存から読む。
     expect(parsePrefs('{"idleActs":false}').idleActs).toBe(false)

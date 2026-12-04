@@ -222,10 +222,8 @@ describe('renderMarkdown の DOM 出力', () => {
       referrerPolicy: 'no-referrer',
     })
     expect(a).not.toHaveProperty('target')
-    expect(a.children.map((c) => [c.tag, c.className ?? '', c.textContent])).toEqual([
-      ['span', '', 'BOXP-1'],
-      ['span', 'obsidian-note-badge', 'Obsidianで開く'],
-    ])
+    // BOXP-1017 段 2: 名前に付く札は作らない（家の中の行き先が使えない時は名前だけ）。
+    expect(a.children.map((c) => [c.tag, c.className ?? '', c.textContent])).toEqual([['span', '', 'BOXP-1']])
   })
 })
 

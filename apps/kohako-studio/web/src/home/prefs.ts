@@ -12,7 +12,7 @@ export const defaults = {
   chestSway: true,
   idleActs: true,
   location: false,
-  noteOpen: 'obsidian',
+  noteTarget: 'home',
 } as const
 export type Prefs = {
   /** 既定はコハク。BOXP-1029: 試用声 drama3 は撤去済みで、保存値 drama3 はコハクへ戻す。 */
@@ -30,8 +30,11 @@ export type Prefs = {
   idleActs: boolean
   /** BOXP-648: 送信時に現在地をコハコへ添える（既定 OFF・本人が ON にした端末だけ）。 */
   location: boolean
-  /** BOXP-879: ノートリンクの主リンクを Obsidian / GitHub のどちらにするか（端末ごと・既定 Obsidian）。 */
-  noteOpen: 'obsidian' | 'github'
+  /**
+   * BOXP-1017 段 2: 票とノートの名前を押した時の開き方（端末ごと・既定は家の中）。前の鍵 noteOpen（BOXP-879、
+   * 既定 obsidian が全端末に保存済みで本人の選択と区別できない）は読まず、新しい鍵で持つ。
+   */
+  noteTarget: 'home' | 'obsidian'
 }
 /** 読み上げ音量（0〜100 の整数 %）。範囲外・数値以外は既定に戻す。 */
 export function parseVolume(raw: unknown): number {
@@ -57,7 +60,7 @@ export function parsePrefs(raw: string | null): Prefs {
       chestSway: typeof v.chestSway === 'boolean' ? v.chestSway : defaults.chestSway,
       idleActs: typeof v.idleActs === 'boolean' ? v.idleActs : defaults.idleActs,
       location: typeof v.location === 'boolean' ? v.location : defaults.location,
-      noteOpen: v.noteOpen === 'github' ? 'github' : defaults.noteOpen,
+      noteTarget: v.noteTarget === 'obsidian' ? 'obsidian' : defaults.noteTarget,
     }
   } catch {
     return { ...defaults }
