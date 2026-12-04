@@ -598,16 +598,33 @@ export function createApp(opts: {
         return json(200, ticketMatch ? r : { ...r, writable: !!opts.kanbanApply })
       }
       // BOXP-1017 段 2: 通常ノートを 1 件（本人だけ）。検証用の身元は合成のノートだけ。本文もパスもログに書かない。
+      // パスは題名を含むので URL に載せない（前段 nginx はどのログでも要求行を書く）。POST の JSON 本文で受け、URL にクエリが付いた要求は断る。
       if (route === 'notes') {
         if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
-        if (method !== 'GET') return json(405, { error: 'method_not_allowed' })
+        if (method !== 'POST') return json(405, { error: 'method_not_allowed' })
         const note = (status: number, data: unknown) => {
           res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'private, no-store' })
           res.end(JSON.stringify(data))
         }
-        const values = new URL(req.url ?? '/', 'http://localhost').searchParams.getAll('path')
-        const path = values.length === 1 ? values[0] : ''
-        if (!notePathOk(path)) return note(400, { error: 'invalid' })
+        if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? ''))
+          return note(415, { error: 'content_type' })
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of req) {
+          const b = Buffer.from(chunk)
+          size += b.length
+          if (size > 65536) return note(413, { error: 'too_large' })
+          chunks.push(b)
+        }
+        if ((req.url ?? '').includes('?')) return note(400, { error: 'invalid' })
+        let x: unknown
+        try {
+          x = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          return note(400, { error: 'invalid' })
+        }
+        const path = x && typeof x === 'object' && !Array.isArray(x) ? (x as { path?: unknown }).path : undefined
+        if (typeof path !== 'string' || !notePathOk(path)) return note(400, { error: 'invalid' })
         if (principal === 'verifier') {
           const n = syntheticNote(path)
           return n
