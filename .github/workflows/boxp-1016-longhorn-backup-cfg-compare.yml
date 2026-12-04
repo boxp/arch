@@ -1,0 +1,90 @@
+# BOXP-1016（一時・比較後にこのファイルごと削除する）
+# codex-workspace-home の連続 2 世代のブロック一覧（backup_*.cfg）を読み、変わった 2 MiB ブロックを
+# 16 MiB の区切りにまとめ直して数える。このリポジトリは公開なので、ログと summary には個数の集計だけを出す。
+# cfg の中身（位置・ハッシュ）は出さず、artifact にも残さない。対象のキーは固定で、入力では変えられない。
+name: "BOXP-1016: Compare Longhorn backup cfg (temporary)"
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: boxp-1016-longhorn-backup-cfg-compare
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    env:
+      BUCKET: boxp-longhorn-backup
+      KEY_PREFIX: backupstore/volumes/1f/27/pvc-f81b80fe-11e7-4539-b36a-dbe28416f524/backups
+      BACKUP_PREV: backup-062e513fb4b347a9
+      BACKUP_NEXT: backup-89b2c694a0aa4075
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::839695154978:role/GitHubActions_LonghornBackupCfgRead_BOXP1016
+          role-duration-seconds: 900
+          aws-region: ap-northeast-1
+
+      - name: Download the two cfg objects
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/boxp-1016"
+          mkdir -p "$work"
+          for name in "$BACKUP_PREV" "$BACKUP_NEXT"; do
+            aws s3api get-object --bucket "$BUCKET" --key "$KEY_PREFIX/backup_${name}.cfg" "$work/${name}.raw" \
+              --query '{ContentLength: ContentLength, LastModified: LastModified}' --output json
+            # 圧縮されていれば展開する（先頭 2 バイトが gzip の印）
+            if [ "$(head -c 2 "$work/${name}.raw" | od -An -tx1 | tr -d ' \n')" = "1f8b" ]; then
+              gzip -dc "$work/${name}.raw" > "$work/${name}.cfg"
+            else
+              mv "$work/${name}.raw" "$work/${name}.cfg"
+            fi
+          done
+
+      - name: Compare (aggregate counts only)
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/boxp-1016"
+          cat > "$work/compare.jq" <<'JQ'
+          def m2: 2097152; def m16: 16777216;
+          ($a[0].Blocks | map({key: (.Offset|tostring), value: .BlockChecksum}) | from_entries) as $pa
+          | ($b[0].Blocks | map({key: (.Offset|tostring), value: .BlockChecksum}) | from_entries) as $pb
+          | ($a[0].Blocks | map({key: .BlockChecksum, value: 1}) | from_entries) as $sa
+          | [$b[0].Blocks[] | select($pa[.Offset|tostring] != .BlockChecksum)] as $ch
+          | ($ch | map(.Offset / m16 | floor) | group_by(.) | map(length)) as $g
+          | {
+              blocks_prev: ($a[0].Blocks | length),
+              blocks_next: ($b[0].Blocks | length),
+              offsets_not_2m_aligned: ([$a[0].Blocks[], $b[0].Blocks[] | select(.Offset % m2 != 0)] | length),
+              changed_2m: ($ch | length),
+              changed_2m_bytes: (($ch | length) * m2),
+              changed_2m_new_checksum: ($ch | map(.BlockChecksum) | unique | map(select($sa[.] == null)) | length),
+              removed_2m: ([$a[0].Blocks[] | select($pb[.Offset|tostring] == null)] | length),
+              changed_16m: ($g | length),
+              changed_16m_bytes: (($g | length) * m16),
+              factor: (if ($ch | length) > 0 then (($g | length) * 8 / ($ch | length)) else null end),
+              hist_changed_2m_per_16m: ([range(1; 9) as $n | {key: ($n|tostring), value: ($g | map(select(. == $n)) | length)}] | from_entries)
+            }
+          JQ
+          for name in "$BACKUP_PREV" "$BACKUP_NEXT"; do
+            # 形式の確認: 最上位の項目名と型だけ（値は出さない）
+            echo "shape ${name}: $(jq -c 'map_values(type)' "$work/${name}.cfg")"
+          done
+          result="$(jq -c -n --slurpfile a "$work/${BACKUP_PREV}.cfg" --slurpfile b "$work/${BACKUP_NEXT}.cfg" -f "$work/compare.jq")"
+          echo "result: ${result}"
+          {
+            echo "### BOXP-1016: ${BACKUP_PREV} -> ${BACKUP_NEXT}"
+            echo '```json'
+            echo "${result}" | jq .
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove downloaded files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/boxp-1016"
