@@ -4431,4 +4431,19 @@ function pruneHistory(gone: string[]) {
 initBoard({
   call,
   openInbox: () => el('inbox-open').click(),
+  // BOXP-1017: リンクを押す前の引き出し（受信箱・履歴）を覚えて、戻った時に同じ送り位置で開き直す（作り直さない）。
+  drawers: {
+    current: () => {
+      for (const id of ['inbox', 'history'] as const)
+        if (!el(id).hidden) return { drawer: id, scroll: el(id).scrollTop }
+      return { drawer: null, scroll: 0 }
+    },
+    hideAll: () => {
+      for (const id of ['inbox', 'history', 'settings']) el(id).hidden = true
+    },
+    show: (id, scroll) => {
+      for (const other of ['inbox', 'history', 'settings']) el(other).hidden = other !== id
+      el(id).scrollTop = scroll
+    },
+  },
 })

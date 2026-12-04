@@ -1,5 +1,6 @@
 import { must } from '../must'
-import { noteLinkElement, renderMarkdown } from './markdown'
+import { obsidianNoteUrl, refreshNoteLinks, renderMarkdown, setBoardHome } from './markdown'
+import { LinkNav, type Origin, type Snapshot, ticketPlace } from './linknav'
 import { browserKV, type NoteRecord, noteStore } from './noteStore'
 
 /**
@@ -236,7 +237,13 @@ export const newOpId = () => `home-${crypto.randomUUID()}`
 
 type Call = (path: string, init?: RequestInit) => Promise<{ status: number; data: Record<string, unknown> | null }>
 
-export function initBoard(opts: { call: Call; openInbox: () => void; now?: () => number }) {
+/** BOXP-1017: リンクを押す前の画面の引き出し（受信箱・履歴）を覚えて、戻った時に開き直すための口。 */
+export type Drawers = {
+  current(): { drawer: Snapshot['drawer']; scroll: number }
+  hideAll(): void
+  show(drawer: 'inbox' | 'history', scroll: number): void
+}
+export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Drawers; now?: () => number }) {
   const now = opts.now ?? Date.now
   const el = (id: string) => must(document.getElementById(id))
   const panel = el('board'),
@@ -250,7 +257,12 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     pane = el('board-ticket'),
     paneBody = el('board-ticket-body'),
     readonlyTag = el('board-readonly'),
-    band = el('board-band')
+    band = el('board-band'),
+    backBtn = el('board-ticket-back') as HTMLButtonElement,
+    obsidianBtn = el('board-ticket-obsidian') as HTMLAnchorElement
+  // BOXP-1017: リンクから開いた時だけ履歴に積む。×・Esc は積んだ分を全部戻る。部屋へ は戻った後に引き出しを開き直さない。
+  const nav = new LinkNav(history)
+  let toRoom = false
   let board: Board | null = null,
     lastOk: number | null = null,
     failed = false,
@@ -611,6 +623,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       const data = r.data as { state?: string; board?: Board; error?: string; writable?: boolean } | null
       // 読み取り口が未設定（段 1 の配備前）なら入口を出さない。
       entry.hidden = r.status === 503 && data?.error === 'board_disabled'
+      // 盤が使える間だけ、票と盤のリンクを家の中で開く形にする（変わったら表示済みのリンクも描き直す）。
+      if (setBoardHome(!entry.hidden)) refreshNoteLinks(document)
       if (r.status === 200 && data?.state === 'ok' && data.board) {
         const changed = !!board && board.version !== data.board.version
         board = data.board
@@ -651,8 +665,19 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     return s
   }
 
-  async function openTicket(id: string, fromHash = false) {
+  function headUpdate(id: string | undefined) {
+    const back = nav.backText()
+    backBtn.hidden = !back
+    backBtn.textContent = back ?? ''
+    if (id) {
+      obsidianBtn.href = obsidianNoteUrl(`Tickets/${id}.md`)
+      obsidianBtn.title = `Obsidianで開く: Tickets/${id}.md`
+    }
+    obsidianBtn.hidden = !id
+  }
+  async function openTicket(id: string, fromHash = false, scrollTo?: number) {
     openId = id
+    headUpdate(id)
     if (!fromHash && location.hash !== `#board/${id}`) history.replaceState(history.state, '', `#board/${id}`)
     for (const b of Array.from(cols.querySelectorAll<HTMLElement>('.bcard.ticket')))
       b.classList.toggle('selected', b.dataset.id === id)
@@ -666,6 +691,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     paneBody.append(loading)
     const r = await opts.call(`board/tickets/${encodeURIComponent(id)}`).catch(() => ({ status: 0, data: null }))
     if (seq !== ticketSeq) return
+    headUpdate(id)
     const t = (
       r.data as {
         ticket?: {
@@ -684,16 +710,21 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       paneBody.append(p)
       return
     }
-    const col = board?.columns.find(
-      (c) => c.kind !== 'archive' && c.items.some((x) => x.type === 'ticket' && x.id === id),
-    )
+    const where = ticketPlace(board?.columns ?? null, id, t.fields.status),
+      col = where.column ? board?.columns.find((c) => c.kind !== 'archive' && c.name === where.column) : undefined
     const head = document.createElement('p')
     head.className = 'bt-id'
-    head.textContent = `${t.id}${col ? ` · ${col.name}` : ''}`
+    head.textContent = `${t.id}${board ? ` · ${where.label}` : ''}`
     const h = document.createElement('h2')
     h.className = 'bt-title'
     h.textContent = t.title
     paneBody.append(head, h)
+    if (where.note) {
+      const note = document.createElement('p')
+      note.className = 'bt-note'
+      note.textContent = where.note
+      paneBody.append(note)
+    }
     if (col?.name === 'Blocked' && t.fields.assignee === OWNER) {
       const ask = document.createElement('div')
       ask.className = 'bt-ask'
@@ -716,15 +747,14 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       dd.textContent = v
       dl.append(dt, dd)
     }
-    field('列', col?.name ?? '―')
+    field('列', where.label)
     field('優先度', t.fields.priority ?? '―')
     field('担当', t.fields.assignee ?? '担当なし')
     field('repo', t.fields.repo ?? '―')
     paneBody.append(dl)
-    const link = noteLinkElement(document, `Tickets/${t.id}`, `Tickets/${t.id}`)
-    if (link) paneBody.append(link)
     for (const s of t.sections) paneBody.append(section(s.name, s.body, s.locked))
     if (writable) paneBody.append(noteForm(t.id))
+    if (scrollTo !== undefined) paneBody.scrollTop = scrollTo
   }
 
   function noteForm(id: string): HTMLElement {
@@ -842,6 +872,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   }
   function closeTicket() {
     openId = undefined
+    headUpdate(undefined)
     ticketSeq++
     pane.hidden = true
     panel.classList.remove('with-ticket')
@@ -862,7 +893,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   window.addEventListener('resize', () => {
     if (!panel.hidden) place()
   })
-  function open(ticket?: string) {
+  function open(ticket?: string, scrollTo?: number) {
     if (panel.hidden) {
       place()
       panel.hidden = false
@@ -875,11 +906,17 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       poll = window.setInterval(() => void load(), 15000)
       tick = window.setInterval(freshUpdate, 1000)
     }
-    if (ticket) void openTicket(ticket, true)
+    if (ticket) void openTicket(ticket, true, scrollTo)
     else if (openId) closeTicket()
   }
   function close() {
     if (panel.hidden) return
+    // リンクから開いていたら積んだ分を全部戻る（戻った画面で盤が閉じる）。部屋へ なので引き出しは開き直さない。
+    if (nav.depth() > 0) {
+      toRoom = true
+      nav.closeAll()
+      return
+    }
     panel.hidden = true
     document.body.classList.remove('board-open')
     entry.setAttribute('aria-expanded', 'false')
@@ -891,9 +928,52 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   }
   const sync = () => {
     const h = boardHash(location.hash)
-    if (h.open) open(h.ticket)
-    else close()
+    if (h.open) {
+      // 同じ票を開いたままなら読み直さない（popstate と hashchange の両方から呼ばれる）。
+      if (h.ticket && h.ticket === openId && !panel.hidden && !pane.hidden) return headUpdate(openId)
+      open(h.ticket)
+    } else close()
   }
+  // 票の欄の × と Esc: リンクから開いていたら、リンクを押す前の画面へ。そうでなければ票の欄だけ閉じる（今と同じ）。
+  const closePane = () => {
+    if (!nav.closeAll()) closeTicket()
+  }
+  // 本文・通知・人形カードの票と盤のリンク（.home-link）。押した所と開く前の様子を残して 1 つ積む。
+  document.addEventListener('click', (e) => {
+    const a = (e.target as Element | null)?.closest?.('a.home-link') as HTMLAnchorElement | null
+    if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+    const url = a.getAttribute('href') ?? ''
+    if (!boardHash(url).open) return
+    e.preventDefault()
+    const from: Origin = a.closest('#board-ticket')
+      ? openId
+        ? { kind: 'ticket', id: openId }
+        : { kind: 'room' }
+      : a.closest('#inbox')
+        ? { kind: 'inbox' }
+        : a.closest('#history')
+          ? { kind: 'history' }
+          : { kind: 'room' }
+    const d = opts.drawers.current(),
+      snap: Snapshot = { ...d, ...(!panel.hidden && !pane.hidden ? { pane: paneBody.scrollTop } : {}) }
+    opts.drawers.hideAll()
+    nav.follow(url, from, snap)
+    sync()
+    headUpdate(openId)
+    // 隠した引き出しの中のリンクにフォーカスが残らないよう、開いた盤へ移す（Esc もここで受ける）。
+    panel.focus({ preventScroll: true })
+  })
+  window.addEventListener('popstate', () => {
+    const room = toRoom
+    toRoom = false
+    const h = boardHash(location.hash),
+      snap = nav.snapshot()
+    // 票の欄から進んだ所へ戻った時は、その票の欄を送り位置ごと開き直す。
+    if (h.open && h.ticket && h.ticket !== openId) open(h.ticket, snap?.pane)
+    else sync()
+    headUpdate(openId)
+    if (!h.open && snap?.drawer && !room) opts.drawers.show(snap.drawer, snap.scroll)
+  })
 
   entry.addEventListener('click', () => {
     if (!panel.hidden) return close()
@@ -901,7 +981,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
     open()
   })
   el('board-close').addEventListener('click', close)
-  el('board-ticket-close').addEventListener('click', closeTicket)
+  el('board-ticket-close').addEventListener('click', closePane)
+  backBtn.addEventListener('click', () => nav.back())
   el('board-reload').addEventListener('click', () => void load())
   for (const b of Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-filter]')))
     b.addEventListener('click', () => {
@@ -917,8 +998,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
   panel.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault()
-      if (!pane.hidden) closeTicket()
-      else close()
+      if (!pane.hidden) closePane()
+      else if (!nav.closeAll()) close()
     } else if (e.key === '/' && document.activeElement !== search) {
       e.preventDefault()
       search.focus()

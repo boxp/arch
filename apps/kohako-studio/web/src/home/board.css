@@ -112,3 +112,16 @@ body.reduce-motion .board{animation:none}
 .bt-note-left ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
 .bt-note-left li{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border:1px dashed #e3d8ef;border-radius:10px}
 .bt-note-left li span{flex:1 1 100%;white-space:pre-wrap;word-break:break-word}
+/* BOXP-1017 段 1: リンクから開いた票の欄の頭（戻る・Obsidianで開く・×） */
+.board-ticket-head{justify-content:flex-start;align-items:center;gap:8px;padding:8px 10px 4px}
+.board-ticket-head .spacer{flex:1}
+.bt-back{min-height:36px;padding:6px 14px;border-radius:999px;font-size:.88rem}
+.bt-back::before{content:"‹ "}
+.board-ticket-head .note-alt{min-height:36px;color:var(--purple)}
+.board-ticket-head .note-alt[hidden],.bt-back[hidden]{display:none}
+.bt-back{white-space:nowrap}
+.bt-x{min-width:36px;justify-content:center;gap:0;padding:6px}
+/* 狭い画面では Obsidianで開く を印だけにして、頭の 3 部品を 1 行に収める（読み上げ名は aria-label のまま） */
+@media (max-width:360px){.bt-ob-text{display:none}#board-ticket-obsidian::before{content:"↗";font-weight:700}#board-ticket-obsidian{min-width:44px;justify-content:center}}
+.bt-note{margin:4px 0 0;font-size:.8rem;color:var(--muted)}
+@media (max-width:720px),(pointer:coarse){.bt-back,.board-ticket-head .note-alt,.bt-x{min-height:44px}.bt-x{min-width:44px}}
