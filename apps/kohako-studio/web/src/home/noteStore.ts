@@ -2,7 +2,9 @@
  * 家の盤のメモ欄の端末への保存（段 2a、案 D）。
  * 現行仕様: vault Projects/kohako-home/kanban-board-spec.md「端末への保存」。
  * 1 件 1 鍵 `kohako-home-note:{票}:{ページID}`。ページは自分の鍵だけを書き・消す。
- * 他のページの記録は本人が「欄に入れる」か「捨てる」まで、読むだけで触らない。
+ * 他のページの記録は消さない。本人が「欄に入れる」か「捨てる」を押した時は、済みの印
+ * `kohako-home-note-done:{票}:{相手のページID}` に読んだ版を書いて並べないだけにする
+ * （読んでから消すまでの間に相手が書き足しても、その文を消さない）。
  */
 
 /** localStorage と同じ形（テストではメモリの代わりを渡す）。 */
@@ -13,14 +15,25 @@ export type KV = {
   setItem(k: string, v: string): void
   removeItem(k: string): void
 }
-export type NoteRecord = { key: string; ticket: string; text: string; opId?: string; at: number }
+export type NoteRecord = {
+  key: string
+  page: string
+  ticket: string
+  text: string
+  opId?: string
+  at: number
+  v: number
+}
 
 const PREFIX = 'kohako-home-note:'
+const DONE = 'kohako-home-note-done:'
 const MAX = 4000
 const TICKET = /^BOXP-\d{1,6}$/
 const OP_ID = /^[A-Za-z0-9_-]{8,64}$/
 
 export const noteKey = (ticket: string, page: string) => `${PREFIX}${ticket}:${page}`
+/** 済みの印の鍵（値はそのページの記録のうち、済んだ版）。 */
+export const doneKey = (ticket: string, page: string) => `${DONE}${ticket}:${page}`
 
 function parse(key: string, raw: string | null): NoteRecord | null {
   if (raw === null) return null
@@ -32,12 +45,14 @@ function parse(key: string, raw: string | null): NoteRecord | null {
   }
   if (!v || typeof v !== 'object') return null
   const o = v as Record<string, unknown>
-  const { ticket, text, opId, at } = o
+  const { ticket, text, opId, at, v: ver } = o
   if (typeof ticket !== 'string' || !TICKET.test(ticket)) return null
   if (!key.startsWith(`${PREFIX}${ticket}:`)) return null
+  const page = key.slice(`${PREFIX}${ticket}:`.length)
+  if (!page || typeof ver !== 'number' || !Number.isSafeInteger(ver) || ver < 1) return null
   if (typeof text !== 'string' || !text || text.length > MAX) return null
   if (opId !== undefined && (typeof opId !== 'string' || !OP_ID.test(opId))) return null
-  const r: NoteRecord = { key, ticket, text, at: typeof at === 'number' ? at : 0 }
+  const r: NoteRecord = { key, page, ticket, text, at: typeof at === 'number' ? at : 0, v: ver }
   if (typeof opId === 'string') r.opId = opId
   return r
 }
@@ -55,13 +70,26 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
   // 自分の鍵への最後の書き込みが失敗した票（票ごとに覚える。別の票の成功では戻さない）。
   const failed = new Set<string>()
   const own = (ticket: string) => noteKey(ticket, page)
+  // 自分の鍵へ書いた版（票ごと）。このページだけが書くので、読んで足す入れ違いは無い。
+  const vers = new Map<string, number>()
+  /** 済みの印の版（無い・壊れていれば 0）。 */
+  const doneOf = (ticket: string, p: string) => {
+    const n = Number(kv?.getItem(doneKey(ticket, p)) ?? 0)
+    return Number.isSafeInteger(n) && n > 0 ? n : 0
+  }
   /** 自分の鍵へ欄の文の全体を書く。空なら自分の鍵を消す。書けなければ false。 */
   function save(ticket: string, text: string, opId?: string): boolean {
     if (!kv) return false
     try {
-      if (!text) kv.removeItem(own(ticket))
-      else {
-        const v: Record<string, unknown> = { ticket, text, at: now() }
+      if (!text) {
+        kv.removeItem(own(ticket))
+        // 自分宛ての印も片付ける（入れ違いで残っても、次に書く版の方が大きいので隠さない）。
+        kv.removeItem(doneKey(ticket, page))
+      } else {
+        // 印より必ず大きい版にする（印が残っていても、新しい文を隠さない）。
+        const ver = Math.max(vers.get(ticket) ?? 0, doneOf(ticket, page)) + 1
+        vers.set(ticket, ver)
+        const v: Record<string, unknown> = { ticket, text, at: now(), v: ver }
         if (opId) v.opId = opId
         kv.setItem(own(ticket), JSON.stringify(v))
       }
@@ -82,7 +110,7 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
         const k = kv.key(i)
         if (!k?.startsWith(pre) || k === own(ticket)) continue
         const r = parse(k, kv.getItem(k))
-        if (r && r.ticket === ticket) out.push(r)
+        if (r && r.ticket === ticket && doneOf(ticket, r.page) < r.v) out.push(r)
       }
     } catch {
       return out
@@ -98,9 +126,19 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
     } catch {
       return false
     }
-    return !!cur && cur.text === r.text && cur.opId === r.opId && cur.at === r.at
+    return !!cur && cur.v === r.v && cur.text === r.text && cur.opId === r.opId && cur.at === r.at
   }
-  /** 欄に入れる。押した時の値を確かめ、先に自分の鍵へ書いてから相手の鍵を消す。 */
+  /** 読んだ版に済みの印を書く（相手の鍵は消さない。後から書き足されれば版が上がってまた並ぶ）。 */
+  function markDone(r: NoteRecord): boolean {
+    if (!kv) return false
+    try {
+      if (doneOf(r.ticket, r.page) < r.v) kv.setItem(doneKey(r.ticket, r.page), String(r.v))
+      return true
+    } catch {
+      return false
+    }
+  }
+  /** 欄に入れる。押した時の値を確かめ、先に自分の鍵へ書いてから相手の記録に済みの印を書く。 */
   function adopt(
     ticket: string,
     r: NoteRecord,
@@ -111,23 +149,14 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
     if (text.length > MAX) return { ok: false, stale: false }
     const opId = field ? undefined : r.opId
     if (!save(ticket, text, opId)) return { ok: false, stale: false }
-    try {
-      kv?.removeItem(r.key)
-    } catch {
-      // 消せなくても文は両方に残る（重複の方へ倒す）。
-    }
+    // 印を書けなくても文は両方に残る（重複の方へ倒す）。
+    markDone(r)
     return opId ? { ok: true, text, opId } : { ok: true, text }
   }
-  /** 本人が捨てた 1 件の鍵だけを消す。並べた時から変わっていれば消さず false。 */
+  /** 本人が捨てた 1 件に済みの印を書く。並べた時から変わっていれば書かず false。 */
   function discard(r: NoteRecord): boolean {
     if (!unchanged(r)) return false
-    try {
-      kv?.removeItem(r.key)
-      return true
-    } catch {
-      // 消せなければ残る。
-      return false
-    }
+    return markDone(r)
   }
   return { save, others, adopt, discard, ok: () => kv !== null && failed.size === 0 }
 }

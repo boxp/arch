@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { type KV, noteKey, noteStore } from './noteStore'
+import { doneKey, type KV, noteKey, noteStore } from './noteStore'
 
 // 仕様: vault Projects/kohako-home/kanban-board-spec.md 段 2a「端末への保存」（案 D）。票番号はすべて合成。
 
@@ -32,7 +32,7 @@ describe('端末への保存: 書く規則（自分の鍵だけ）', () => {
     const kv = new Mem()
     const p = noteStore(kv, 'p1', () => 1)
     expect(p.save(A, '見たよ')).toBe(true)
-    expect(JSON.parse(kv.getItem(noteKey(A, 'p1')) ?? '')).toEqual({ ticket: A, text: '見たよ', at: 1 })
+    expect(JSON.parse(kv.getItem(noteKey(A, 'p1')) ?? '')).toEqual({ ticket: A, text: '見たよ', at: 1, v: 1 })
   })
   it('送信の直前は操作ID も入れる', () => {
     const kv = new Mem()
@@ -77,21 +77,30 @@ describe('端末への保存: 読む規則', () => {
     kv.m.set(noteKey(A, 'x4'), JSON.stringify({ ticket: A, text: 'ok', opId: 'bad id!', at: 1 }))
     kv.m.set(noteKey(A, 'x5'), JSON.stringify({ ticket: B, text: '票が違う', at: 1 }))
     kv.m.set('kohako-home-note:not-a-ticket:x6', JSON.stringify({ ticket: 'x', text: 'a', at: 1 }))
-    kv.m.set(noteKey(A, 'x7'), JSON.stringify({ ticket: A, text: '正しい', opId: 'home-abc-12345678', at: 2 }))
+    kv.m.set(noteKey(A, 'x7'), JSON.stringify({ ticket: A, text: '正しい', opId: 'home-abc-12345678', at: 2, v: 1 }))
+    kv.m.set(noteKey(A, 'x8'), JSON.stringify({ ticket: A, text: '版が無い', at: 1 }))
     const p = noteStore(kv, 'me')
     expect(p.others(A).map((r) => r.text)).toEqual(['正しい'])
-    expect(kv.length).toBe(7)
+    expect(kv.length).toBe(8)
   })
 })
 
 describe('端末への保存: 欄に入れる・捨てる', () => {
-  it('タブ破棄の後: 残っている文を欄に入れる → 欄はその文、古い鍵は消え自分の鍵に書く', () => {
+  it('タブ破棄の後: 残っている文を欄に入れる → 欄はその文、自分の鍵に書き、古い鍵は消さず済みの印で並ばなくなる', () => {
     const kv = new Mem()
     noteStore(kv, 'old').save(A, '見たよ')
     const p = noteStore(kv, 'new')
     const [r] = p.others(A)
     expect(p.adopt(A, must(r), '')).toEqual({ ok: true, text: '見たよ' })
-    expect(kv.getItem(noteKey(A, 'old'))).toBeNull()
+    expect(kv.getItem(noteKey(A, 'old'))).not.toBeNull()
+    expect(kv.getItem(doneKey(A, 'old'))).toBe('1')
+    expect(p.others(A)).toEqual([])
+    // 別のページからは、入れた側（new）の 1 件だけが見える（old は印で隠れる）。
+    expect(
+      noteStore(kv, 'third')
+        .others(A)
+        .map((x) => x.page),
+    ).toEqual(['new'])
     expect(JSON.parse(kv.getItem(noteKey(A, 'new')) ?? '').text).toBe('見たよ')
   })
   it('503 の後に再読み込み → 欄が空なら操作ID も引き継ぐ', () => {
@@ -164,6 +173,69 @@ describe('端末への保存: 押した時に今の値を確かめる', () => {
   })
 })
 
+describe('端末への保存: 済みの印（他のページの鍵は消さない）', () => {
+  // Q が P の鍵を読んだ直後に P が書き足す入れ違いを、getItem の後に P の書き込みを挟んで再現する。
+  function racing(after: (kv: Mem) => void) {
+    const kv = new Mem()
+    const p = noteStore(kv, 'P')
+    p.save(A, '見たよ')
+    const q = noteStore(kv, 'Q')
+    const shown = must(q.others(A)[0])
+    let armed = true
+    const get = kv.getItem.bind(kv)
+    kv.getItem = (k: string) => {
+      const v = get(k)
+      if (armed && k === noteKey(A, 'P')) {
+        armed = false
+        p.save(A, '見たよ 次も')
+      }
+      return v
+    }
+    after(kv)
+    return { kv, q, shown }
+  }
+  it('欄に入れる途中で P が書き足しても、P の新しい文は鍵に残り並ぶ', () => {
+    const { kv, q, shown } = racing(() => {})
+    q.adopt(A, shown, '')
+    expect(JSON.parse(kv.getItem(noteKey(A, 'P')) ?? '').text).toBe('見たよ 次も')
+    expect(q.others(A).map((r) => r.text)).toEqual(['見たよ 次も'])
+  })
+  it('捨てる途中で P が書き足しても、P の新しい文は鍵に残り並ぶ', () => {
+    const { kv, q, shown } = racing(() => {})
+    q.discard(shown)
+    expect(JSON.parse(kv.getItem(noteKey(A, 'P')) ?? '').text).toBe('見たよ 次も')
+    expect(q.others(A).map((r) => r.text)).toEqual(['見たよ 次も'])
+  })
+  it('捨てた後に P が書き足すと版が上がり、また並ぶ', () => {
+    const kv = new Mem()
+    const p = noteStore(kv, 'P')
+    p.save(A, '見たよ')
+    const q = noteStore(kv, 'Q')
+    expect(q.discard(must(q.others(A)[0]))).toBe(true)
+    expect(q.others(A)).toEqual([])
+    p.save(A, '見たよ 次も')
+    expect(q.others(A).map((r) => r.text)).toEqual(['見たよ 次も'])
+  })
+  it('欄が空になったページは自分の鍵と自分宛ての印を消す', () => {
+    const kv = new Mem()
+    const p = noteStore(kv, 'P')
+    p.save(A, '見たよ')
+    const q = noteStore(kv, 'Q')
+    q.discard(must(q.others(A)[0]))
+    p.save(A, '')
+    expect(kv.length).toBe(0)
+  })
+  it('印の書き込みに失敗した「捨てる」は false（記録は並んだまま）', () => {
+    const kv = new Mem()
+    noteStore(kv, 'P').save(A, '見たよ')
+    const q = noteStore(kv, 'Q')
+    const r = must(q.others(A)[0])
+    kv.failSet = true
+    expect(q.discard(r)).toBe(false)
+    expect(q.others(A)).toHaveLength(1)
+  })
+})
+
 describe('端末への保存: 保存できたかは票ごと', () => {
   it('容量切れで票 A が失敗 → 票 B の鍵を消せても ok に戻らない。A が書けた時だけ戻る', () => {
     const kv = new Mem()
@@ -226,7 +298,7 @@ describe('端末への保存: 2 ページ × 操作の全順序（深さ 6）で
   // 1 手進める。ページの振る舞いは board.ts の配線と同じ規則（入力・送信の前後で save）。
   function step(s: State, i: number, op: Op) {
     const p = must(s.pages[i])
-    const store = noteStore(s.kv, p.id)
+    const store = noteStore(guard(s.kv, p.id), p.id)
     if (op === 'input') {
       const t = `t${s.n++}`
       s.typed.push(t)
@@ -260,11 +332,39 @@ describe('端末への保存: 2 ページ × 操作の全順序（深さ 6）で
   function lostToken(s: State): string | undefined {
     const have = new Set<string>()
     for (const q of s.pages) for (const t of tokensOf(q.field)) have.add(t)
-    for (const v of s.kv.m.values()) for (const t of tokensOf(JSON.parse(v).text)) have.add(t)
+    for (const [k, v] of s.kv.m) {
+      if (!k.startsWith('kohako-home-note:')) continue
+      const o = JSON.parse(v)
+      const page = k.slice(k.lastIndexOf(':') + 1)
+      const done = Number(s.kv.m.get(doneKey(A, page)) ?? 0)
+      if (done >= o.v) continue
+      for (const t of tokensOf(o.text)) have.add(t)
+    }
     return s.typed.find((t) => !s.gone.has(t) && !have.has(t))
   }
 
-  it('すべての順序で、送っても捨ててもいない文が残る', () => {
+  // どのページも、他のページの文の鍵を書かない・消さない（読んでから消す入れ違いの根を持たない）。
+  const foreign: string[] = []
+  function guard(kv: Mem, page: string): KV {
+    const mine = (k: string) => !k.startsWith('kohako-home-note:') || k.endsWith(`:${page}`)
+    return {
+      get length() {
+        return kv.length
+      },
+      key: (i) => kv.key(i),
+      getItem: (k) => kv.getItem(k),
+      setItem: (k, v) => {
+        if (!mine(k)) foreign.push(`${page} set ${k}`)
+        kv.setItem(k, v)
+      },
+      removeItem: (k) => {
+        if (!mine(k)) foreign.push(`${page} remove ${k}`)
+        kv.removeItem(k)
+      },
+    }
+  }
+
+  it('すべての順序で、送っても捨ててもいない文が残り、並んで見える', () => {
     const steps: [number, Op][] = []
     for (const i of [0, 1]) for (const o of OPS) steps.push([i, o])
     let leaves = 0
@@ -301,6 +401,7 @@ describe('端末への保存: 2 ページ × 操作の全順序（深さ 6）で
       [],
     )
     expect(lost).toEqual([])
+    expect(foreign.slice(0, 3)).toEqual([])
     expect(leaves).toBe(12 ** 6)
   }, 60000)
 })
