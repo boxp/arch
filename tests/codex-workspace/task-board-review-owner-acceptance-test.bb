@@ -382,14 +382,56 @@
    :owner-acceptance-fallbacks {pr-url {:ok? false :gate :codex-review :failure-kind :findings :url pr-url
                                         :retryable? true :fingerprint-key "k" :message "blocked"}}})
 
-(defn recheck-with [ticket]
-  (let [dir (fs/create-temp-dir)]
+(defn recheck-with [ticket & [{:keys [run-id on-read after] :or {run-id "run-x"}}]]
+  (let [dir (fs/create-temp-dir)
+        basis-fn owner-accepted-findings-basis]
     (try
       (fs/create-dirs (fs/path dir "Tickets"))
       (spit (str (fs/path dir "Tickets" "BOXP-1.md")) ticket)
-      (with-redefs [vault (fn [] (str dir)) log! (fn [& _] nil)]
-        (recheck-owner-acceptance "BOXP-1" accepted-gate))
+      (with-redefs [vault (fn [] (str dir)) log! (fn [& _] nil)
+                    run-dir (fn [t r] (str (fs/path dir "runs" t r)))
+                    owner-accepted-findings-basis (fn [text] (when on-read (on-read dir)) (basis-fn text))]
+        (let [g (recheck-owner-acceptance "BOXP-1" accepted-gate run-id)
+              rec (fs/path dir "runs" "BOXP-1" (str run-id) "owner-acceptance-commit.edn")]
+          (assoc g ::after (when after (after))
+                 ::commit (when (fs/exists? rec) (read-string (slurp (str rec))))
+                 ::ticket-after (slurp (str (fs/path dir "Tickets" "BOXP-1.md"))))))
       (finally (fs/delete-tree dir)))))
+
+;; [prior:H2] (codex review of arch#16160 head 691531a): the decision is persisted
+;; inside the same lock section that reads the ticket, so a withdrawal is either
+;; seen (before) or ordered after the committed decision; never in between.
+(deftest acceptance-commit-point-is-inside-the-lock
+  (testing "in force -> the decision is persisted with its tokens"
+    (let [g (recheck-with approved)]
+      (is (:ok? g))
+      (is (= "BOXP-1" (:ticket (::commit g))))
+      (is (= [{:pr "boxp/example#16136" :head "5512537" :run run2 :key (owner-acceptance-key h2)}]
+             (get-in (::commit g) [:accepted pr-url])))))
+  (testing "withdrawn -> nothing persisted"
+    (is (nil? (::commit (recheck-with (cancel approved "CD-01"))))))
+  (testing "no run id -> fail closed, nothing persisted"
+    (let [g (recheck-with approved {:run-id nil})]
+      (is (not (:ok? g)))
+      (is (nil? (::commit g)))))
+  (testing "a withdrawal racing the commit waits for the lock and lands after the persisted decision"
+    (let [writer (atom nil)
+          g (recheck-with approved
+                          {:after (fn [] (deref @writer 5000 :timeout))
+                           :on-read (fn [dir]
+                                      (reset! writer
+                                              (future
+                                                (with-ticket-command-lock "BOXP-1"
+                                                  (fn []
+                                                    (let [p (str (fs/path dir "Tickets" "BOXP-1.md"))
+                                                          committed? (fs/exists? (fs/path dir "runs" "BOXP-1" "run-x" "owner-acceptance-commit.edn"))]
+                                                      (spit p (cancel (slurp p) "CD-01"))
+                                                      committed?)))))
+                                      (Thread/sleep 200)
+                                      (is (not (realized? @writer)) "the Owner's write waits for the commit section"))})]
+      (is (:ok? g))
+      (is (some? (::commit g)))
+      (is (true? (::after g)) "the withdrawal lands after the decision was persisted"))))
 
 (deftest withdrawal-before-commit-wins
   (testing "still in force -> pass, fallbacks dropped"

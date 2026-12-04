@@ -5914,6 +5914,44 @@
 
 (declare with-ticket-command-lock)
 
+(defn owner-acceptance-commit!
+  "BOXP-1034 (codex review of arch#16160, [prior:H2]): the commit point of an
+  Owner acceptance, as `plan-handoff!` is the commit point of a handoff. Under
+  the lock the Owner's Conditions commands write with, the ticket is read, every
+  token of every accepted PR is checked, and, only when all are still in force,
+  the decision is persisted (`owner-acceptance-commit.edn` in the run dir) before
+  the lock is released. A withdrawal saved before this section is seen here and
+  blocks; one saved after it is ordered after the decision (it applies to the
+  next gate, never to a pass already committed). Unreadable ticket, missing run
+  dir or a failed write: every accepted PR is returned as revoked (fail closed).
+  Returns the revoked PR urls."
+  [ticket-id run-id accepted]
+  (let [all (vec (sort (keys accepted)))]
+    (try
+      (if-not (and @todo-module-loaded? (fs/regular-file? (ticket-path ticket-id)))
+        all
+        (with-ticket-command-lock
+         ticket-id
+         (fn []
+           (let [basis (set (map #(select-keys % [:pr :head :run :key])
+                                 (owner-accepted-findings-basis (slurp (str (ticket-path ticket-id))))))
+                 revoked (vec (for [[u a] (sort-by key accepted)
+                                    :when (not (and (seq (:tokens a)) (every? basis (:tokens a))))]
+                                u))]
+             (if (seq revoked)
+               revoked
+               (if-not run-id
+                 all
+                 (let [dir (run-dir ticket-id run-id)]
+                   (fs/create-dirs dir)
+                   (spit (str (fs/path dir "owner-acceptance-commit.edn"))
+                         (pr-str {:ticket ticket-id :run run-id :committed-at (now-str)
+                                  :accepted (into (sorted-map) (for [[u a] accepted] [u (vec (:tokens a))]))}))
+                   [])))))))
+      (catch Exception e
+        (log! (str "owner acceptance commit: unreadable or unwritable: " (.getMessage e)))
+        all))))
+
 (defn recheck-owner-acceptance
   "BOXP-1034 (codex review of arch#16160): called at the lifecycle commit (inside
   the ticket guard); the ticket is read under `with-ticket-command-lock`, the lock
@@ -5921,21 +5959,12 @@
   passed gate whose acceptance tokens are not all still usable in the ticket as it
   stands now (withdrawn, rewritten, unreadable) becomes the blocking failure the
   review would have been without them. Always drops the in-memory fallbacks."
-  [ticket-id gate]
+  [ticket-id gate & [run-id]]
   (let [fallbacks (:owner-acceptance-fallbacks gate)
         gate (dissoc gate :owner-acceptance-fallbacks)]
     (if-not (and (:ok? gate) (seq (:owner-accepted gate)))
       gate
-      (let [basis (try (when (and @todo-module-loaded? (fs/regular-file? (ticket-path ticket-id)))
-                         (let [text (with-ticket-command-lock ticket-id #(slurp (str (ticket-path ticket-id))))]
-                           (set (map #(select-keys % [:pr :head :run :key])
-                                     (owner-accepted-findings-basis text)))))
-                       (catch Exception e
-                         (log! (str "owner acceptance recheck: unreadable: " (.getMessage e)))
-                         nil))
-            revoked (vec (for [[u a] (sort-by key (:owner-accepted gate))
-                               :when (not (and basis (seq (:tokens a)) (every? basis (:tokens a))))]
-                           u))]
+      (let [revoked (owner-acceptance-commit! ticket-id run-id (:owner-accepted gate))]
         (if (empty? revoked)
           gate
           (let [u (first revoked)
@@ -10907,7 +10936,7 @@
                     ;; BOXP-1034 (codex review of arch#16160): the acceptance is read again
                     ;; under the Conditions commands' lock, so an Owner withdrawal
                     ;; written before this point turns the pass back into the failure.
-                    gate-result (when gate-result (recheck-owner-acceptance ticket-id gate-result))
+                    gate-result (when gate-result (recheck-owner-acceptance ticket-id gate-result run-id))
                     ;; BOXP-737 (spec R6/R12): the gate counters and the failure
                     ;; correction event are written in the commit's single
                     ;; critical section, after its ownership check. A separate,
