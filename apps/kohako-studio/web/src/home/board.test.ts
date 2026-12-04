@@ -14,8 +14,12 @@ import {
   reorderBefore,
   reorderMessage,
   reorderableLane,
+  noteDraftAfter,
   noteFieldAfter,
   noteFieldInit,
+  noteMessage,
+  noteKeepsOp,
+  leaveNeedsConfirm,
 } from './board'
 
 // 期待値は vault Projects/kohako-home/kanban-board-spec.md と 974 の文言（W 番号）から作る。
@@ -201,6 +205,38 @@ describe('段 2a: 結果の帯（974 の W 番号）', () => {
   })
 })
 
+describe('段 2a: 競合の写し（W-87）と、返事が来た失敗の後の操作ID', () => {
+  const W87 = '盤に競合の写しがあります。Obsidian でどちらを残すか決めるまで、書き込みを止めています。'
+  it('並べ替えで held（conflict_copy）は W-87、ほかの held は保留中の帯', () => {
+    expect(reorderMessage('BOXP-7001', { status: 200, result: 'held', reason: 'conflict_copy' })).toEqual({
+      text: W87,
+      alert: true,
+    })
+    expect(reorderMessage('BOXP-7001', { status: 200, result: 'held', reason: 'duplicate_cards' })).toEqual({
+      text: 'BOXP-7001 は保留中のため動かしていません',
+      alert: true,
+    })
+  })
+  it('メモの帯', () => {
+    expect(noteMessage({ status: 200, result: 'applied' })).toEqual({ text: 'メモを追加しました', alert: false })
+    // メモは held にならない（runner が返しても、知らない結果として失敗の帯）。
+    expect(noteMessage({ status: 200, result: 'held', reason: 'conflict_copy' })).toEqual({
+      text: 'メモを追加できませんでした',
+      alert: true,
+    })
+    for (const r of [{ status: 400, result: 'rejected' }, { status: 503 }, { status: 0 }])
+      expect(noteMessage(r)).toEqual({ text: 'メモを追加できませんでした', alert: true })
+  })
+  it('書けたか分からない失敗だけ同じ操作ID を残す', () => {
+    expect(noteKeepsOp({ status: 503 })).toBe(true)
+    expect(noteKeepsOp({ status: 0 })).toBe(true)
+    expect(noteKeepsOp({ status: 200, result: 'held', reason: 'conflict_copy' })).toBe(false)
+    expect(noteKeepsOp({ status: 200, result: 'conflict' })).toBe(false)
+    expect(noteKeepsOp({ status: 400, result: 'rejected' })).toBe(false)
+    expect(noteKeepsOp({ status: 200, result: 'applied' })).toBe(false)
+  })
+})
+
 describe('段 2a: メモの欄（送信後に残す文）', () => {
   it('成功で欄が送った文のままなら空、書き足されていれば残す、失敗はそのまま', () => {
     expect(noteFieldAfter('見たよ', '見たよ', true)).toBe('')
@@ -223,5 +259,36 @@ describe('段 2a: メモの欄を作る時（送信中に開き直す）', () =>
     })
     expect(noteFieldInit('BOXP-7001', null, failed, false)).toEqual({ text: '見たよ', locked: false })
     expect(noteFieldInit('BOXP-7001', null, null, false)).toEqual({ text: '', locked: false })
+  })
+})
+
+describe('段 2a: メモの下書き（失敗の後に開き直しても文を残す）', () => {
+  it('失敗の後は欄の文を下書きに残し、開き直した欄に戻す', () => {
+    const d = noteDraftAfter('BOXP-7001', '見たよ', '見たよ', false)
+    expect(d).toEqual({ ticket: 'BOXP-7001', text: '見たよ' })
+    // held の後は操作ID を残さない（noteKeepsOp=false）ので、下書きだけが復元元。
+    expect(noteFieldInit('BOXP-7001', d, null, false)).toEqual({ text: '見たよ', locked: false })
+  })
+  it('成功で欄が送った文のままなら下書きは無く、書き足しがあれば残す', () => {
+    expect(noteDraftAfter('BOXP-7001', '見たよ', '見たよ', true)).toBeNull()
+    expect(noteDraftAfter('BOXP-7001', '見たよ', '見たよ 次も', true)).toEqual({
+      ticket: 'BOXP-7001',
+      text: '見たよ 次も',
+    })
+  })
+  it('欄が空なら下書きは無い', () => {
+    expect(noteDraftAfter('BOXP-7001', '見たよ', '', false)).toBeNull()
+  })
+})
+
+describe('段 2a: 保存できない時だけ、下書きが残る時はページを離れる前に確かめる', () => {
+  it('保存できない時: 下書きがある・送信中なら確かめ、無ければ確かめない', () => {
+    expect(leaveNeedsConfirm(new Map([['BOXP-7001', '見たよ']]), false, false)).toBe(true)
+    expect(leaveNeedsConfirm(new Map(), true, false)).toBe(true)
+    expect(leaveNeedsConfirm(new Map(), false, false)).toBe(false)
+    expect(leaveNeedsConfirm(new Map([['BOXP-7001', '']]), false, false)).toBe(false)
+  })
+  it('端末に保存できている時は確かめない', () => {
+    expect(leaveNeedsConfirm(new Map([['BOXP-7001', '見たよ']]), true, true)).toBe(false)
   })
 })
