@@ -23,17 +23,41 @@ for spec in 'arn:aws:s3:::boxp-longhorn-backup|s3:GetBucketLocation s3:ListBucke
   expected=${spec#*|}
   check "policy $resource" "$(aws iam get-user-policy --user-name longhorn-backup-user --policy-name longhorn-backup-policy --query "PolicyDocument.Statement[?Resource=='$resource' && Effect=='Allow'].Action[]" --output text | tr '\t' '\n' | sort | xargs)" "$expected"
 done
-key=$(aws iam list-access-keys --user-name longhorn-backup-user --query 'AccessKeyMetadata[0].AccessKeyId' --output text)
-check access-key-count "$(aws iam list-access-keys --user-name longhorn-backup-user --query 'length(AccessKeyMetadata)' --output text)" 1
-for spec in 'aws-access-key-id|SecureString' 'aws-secret-access-key|SecureString' 'aws-endpoints|String'; do
+# BOXP-1014 段階1: 旧キーと交換後の新キーの2本を並べる(段階3で旧キーを削除し1本に戻す)。
+# 旧キーのSSM 2件は旧キーのまま変えず、新キーはIDとsecretを1つのJSONパラメータに入れる
+# (ExternalSecretが1回の読取りで同じ組を得て、新旧の混ざった組を作らない)。
+keys=$(aws iam list-access-keys --user-name longhorn-backup-user --query "AccessKeyMetadata[].AccessKeyId" --output text | tr "\t" "\n" | LC_ALL=C sort)
+check access-key-count "$(aws iam list-access-keys --user-name longhorn-backup-user --query 'length(AccessKeyMetadata)' --output text)" 2
+for spec in 'aws-access-key-id|SecureString' 'aws-secret-access-key|SecureString' 'aws-endpoints|String' 'aws-credentials|SecureString'; do
   name=${spec%%|*}
   type=${spec#*|}
   check "parameter $name type" "$(aws ssm get-parameter --name "/longhorn/backup/$name" --query Parameter.Type --output text)" "$type"
 done
-check access-key-value "$(aws ssm get-parameter --name /longhorn/backup/aws-access-key-id --with-decryption --query Parameter.Value --output text)" "$key"
+in_keys() {
+  local label=$1 value=$2
+  if [[ -n "$value" ]] && grep -qxF -- "$value" <<<"$keys"; then echo "PASS: $label"; else
+    echo "FAIL: $label (expected: one of the user keys)"
+    failed=1
+  fi
+}
+old_key=$(aws ssm get-parameter --name /longhorn/backup/aws-access-key-id --with-decryption --query Parameter.Value --output text)
+in_keys access-key-value "$old_key"
 secret=$(aws ssm get-parameter --name /longhorn/backup/aws-secret-access-key --with-decryption --query Parameter.Value --output text)
 if [[ -n "$secret" && "$secret" != None ]]; then echo 'PASS: secret value present'; else
   echo 'FAIL: secret value missing'
+  failed=1
+fi
+creds=$(aws ssm get-parameter --name /longhorn/backup/aws-credentials --with-decryption --query Parameter.Value --output text)
+check credentials-keys "$(jq -r 'keys | join(",")' <<<"$creds" 2>/dev/null)" AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY
+new_key=$(jq -r '.AWS_ACCESS_KEY_ID // empty' <<<"$creds" 2>/dev/null)
+new_secret=$(jq -r '.AWS_SECRET_ACCESS_KEY // empty' <<<"$creds" 2>/dev/null)
+in_keys credentials-key-value "$new_key"
+if [[ -n "$new_key" && "$new_key" != "$old_key" ]]; then echo 'PASS: credentials use the new key'; else
+  echo 'FAIL: credentials do not use a key other than the old one'
+  failed=1
+fi
+if [[ -n "$new_secret" && "$new_secret" != "$secret" ]]; then echo 'PASS: credentials secret is the new one'; else
+  echo 'FAIL: credentials secret missing or equal to the old one'
   failed=1
 fi
 check endpoint "$(aws ssm get-parameter --name /longhorn/backup/aws-endpoints --query Parameter.Value --output text)" s3.amazonaws.com
