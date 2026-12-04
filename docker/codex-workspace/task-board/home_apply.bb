@@ -194,6 +194,66 @@
                          (str "- " date ": " (edit-note op_id field from to)))})))))
 
 ;; ---------------------------------------------------------------------------
+;; 段 2b-2a: `section` (Summary / Acceptance Criteria / Context). A pure function of the ticket
+;; lines; the board is only read (same card checks as `edit`) and never written.
+
+(def edit-sections #{"Summary" "Acceptance Criteria" "Context"})
+(def max-section-chars 8000)
+;; 見出しを入れない (fail-closed): `## ` splits sections for the runner, the todo tool and the
+;; BFF, `# ` is the title line. Every h1/h2 shape is refused, h3 and below are fine.
+(def heading-line-re #"(?m)^ {0,3}#{1,2}(?:[ \t]|$)")
+(def section-text-bad-re #"[\x00-\x08\x0b-\x1f\x7f]")
+
+(defn section-range
+  "{:start :end}: the body lines of the single `## name` heading after the frontmatter
+  (start = line after the heading, end = next `## ` line or EOF), or nil when not exactly one."
+  [lines name]
+  (let [lines (vec lines)
+        from (if-let [e (frontmatter-end lines)] (inc e) 0)
+        heads (filterv #(re-matches (re-pattern (str "## " (java.util.regex.Pattern/quote name) "[ \\t]*")) (nth lines %))
+                       (range from (count lines)))]
+    (when (= 1 (count heads))
+      (let [start (inc (first heads))]
+        {:start start
+         :end (or (first (filter #(str/starts-with? (nth lines %) "## ") (range start (count lines)))) (count lines))}))))
+
+(defn section-body [lines {:keys [start end]}]
+  (str/trim (str/join "\n" (subvec (vec lines) start end))))
+
+(defn section
+  "Replace the body of `section` in the ticket when it still reads `from`.
+  Returns {:result :reason :ticket}; :ticket is the new lines to write (nil = do not write)."
+  [{:keys [board ticket date]} {:keys [op_id lane line from to] sname :section tid :ticket}]
+  (let [board (vec board) ticket (vec ticket)
+        secs (sections board)
+        lane-secs (filterv #(= lane (:name %)) secs)
+        sec (when (= 1 (count lane-secs)) (first lane-secs))
+        idx (when sec (indexes-in board sec line))
+        dup? (< 1 (count (for [s secs :when (not= "Archive" (:name s))
+                               i (range (:start s) (:end s))
+                               :let [l (nth board i)]
+                               :when (and (card-line? l) (= tid (ticket-id l)))]
+                           i)))
+        mark-re (re-pattern (str "^- [^:]+: " (java.util.regex.Pattern/quote (edit-mark op_id))))
+        rng (section-range ticket sname)
+        to (str/trim to)]
+    (cond
+      (some #(re-find mark-re %) ticket) {:result :applied}   ; written before (one write, with the mark)
+      (or (not= 1 (count idx)) (not (card-line? line)) (not= tid (ticket-id line)))
+      {:result :conflict :reason "line_not_found"}
+      dup? {:result :held :reason "duplicate_cards"}
+      (let [cr (card-line-rev line)] (or (nil? cr) (not= cr (ticket-board-rev ticket))))
+      {:result :held :reason "revision"}
+      (nil? rng) {:result :conflict :reason "section_not_found"}
+      (not= from (section-body ticket rng)) {:result :conflict :reason "changed"}
+      :else
+      {:result :applied
+       :ticket (conj (vec (concat (subvec ticket 0 (:start rng))
+                                  (if (str/blank? to) [""] (concat [""] (str/split to #"\n" -1) [""]))
+                                  (subvec ticket (:end rng))))
+                     (str "- " date ": " (edit-mark op_id) "節を編集: " sname))})))
+
+;; ---------------------------------------------------------------------------
 ;; Obsidian Sync conflict copies (`ob` names them `{stem} (Conflicted copy {device} {time}).md`
 ;; or `{stem} (Conflicted copy).md` next to the file). While one exists the board is not
 ;; reordered. Notes are still appended (held would leave the text only in the browser).
@@ -221,7 +281,7 @@
 
 (defn validate
   "nil when the request has the right shape, else {:result :rejected :reason r}."
-  [{:keys [op_id op lane line before ticket text field from to]}]
+  [{:keys [op_id op lane line before ticket text field from to] :as req}]
   (cond
     (not (and (string? op_id) (re-matches #"[A-Za-z0-9_-]{8,64}" op_id))) (rejected "bad_op_id")
     (= "reorder" op)
@@ -244,6 +304,22 @@
                   (not (re-find card-syntax-re to)))))
       (rejected "bad_value")
       (= from to) (rejected "no_change"))
+    (= "section" op)
+    (let [{sname :section} req]
+      (cond
+        (not (and (string? ticket) (re-matches #"BOXP-\d{1,6}" ticket))) (rejected "bad_ticket")
+        (contains? locked-edit-lanes lane) (rejected "lane_locked")
+        (not (contains? edit-lanes lane)) (rejected "bad_lane")
+        (not (and (string? line) (not (str/blank? line)) (not (str/includes? line "\n")))) (rejected "bad_line")
+        (not (contains? edit-sections sname)) (rejected "bad_section")
+        (not (and (string? from) (<= (code-points from) max-section-chars) (not (re-find section-text-bad-re from))
+                  (not (str/includes? from "\r"))))
+        (rejected "bad_from")
+        (not (and (string? to) (<= (code-points (str/trim to)) max-section-chars)
+                  (not (re-find section-text-bad-re to)) (not (str/includes? to "\r"))
+                  (not (re-find heading-line-re (str/trim to))) (not (str/includes? to "kohako-home op:"))))
+        (rejected "bad_value")
+        (= from (str/trim to)) (rejected "no_change")))
     (= "note" op)
     (cond
       (not (and (string? ticket) (re-matches #"BOXP-\d{1,6}" ticket))) (rejected "bad_ticket")
@@ -307,7 +383,9 @@
   (case op
     "reorder" (reorder! (ticket-id line) (fn [lines] (reorder lines {:lane lane :line line :before before})))
     "note" (note! ticket (note-text op_id text))
-    "edit" ((:edit! env) ticket (fn [files] (edit files req)))))
+    "edit" ((:edit! env) ticket (fn [files] (edit files req)))
+    ;; 段 2b-2a: same locks and conflict-copy checks as edit; only :ticket is ever returned.
+    "section" ((:edit! env) ticket (fn [files] (section files req)))))
 
 (defn- reply [op-id {:keys [result reason]} replayed?]
   (respond (if (= "rejected" (name result)) 400 200)
@@ -346,7 +424,8 @@
                                             (:reason out) (assoc :reason (:reason out))
                                             (= "reorder" (:op req)) (assoc :lane (:lane req))
                                             (= "note" (:op req)) (assoc :ticket (:ticket req))
-                                            (= "edit" (:op req)) (assoc :ticket (:ticket req) :field (:field req))))
+                                            (= "edit" (:op req)) (assoc :ticket (:ticket req) :field (:field req))
+                                            (= "section" (:op req)) (assoc :ticket (:ticket req) :section (:section req))))
                           (reply op-id out false))
                         (catch Exception e
                           (binding [*out* *err*] (println "home-apply: write failed for" op-id (.getMessage e)))

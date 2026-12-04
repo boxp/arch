@@ -319,6 +319,15 @@ export const PRIORITIES = ['critical', 'high', 'medium', 'low'] as const
 const CONTROL = /[\u0000-\u001f\u007f]/
 /** 題名に入れない書式（fail-closed）: runner は行のどこからでも `key::value` を札として読むので `::` は全部、リンクを崩す [[ ]] | も入れない。 */
 const CARD_SYNTAX = /::|\[\[|\]\]|\|/
+/** 段 2b-2a: 家から書き換えられる本文の節（Plan・Conditions・Notes は書かない）。 */
+export const EDIT_SECTIONS = ['Summary', 'Acceptance Criteria', 'Context'] as const
+// biome-ignore lint/suspicious/noControlCharactersInRegex: 改行・タブ以外の制御文字を拒むための判定
+const SECTION_CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f]/
+/** 見出しを入れない（fail-closed）: 行頭の `## ` は節の区切り、`# ` は題名の行として読まれるので、h1・h2 の形は全部拒む。 */
+const HEADING_LINE = /^ {0,3}#{1,2}(?:[ \t]|$)/m
+const sectionTextOk = (s: unknown): s is string =>
+  typeof s === 'string' && [...s].length <= 8000 && !SECTION_CONTROL.test(s)
+
 export type ApplyBody =
   | { op: 'reorder'; op_id: string; lane: string; line: string; before: string | null }
   | { op: 'note'; op_id: string; ticket: string; text: string }
@@ -329,6 +338,16 @@ export type ApplyBody =
       lane: string
       line: string
       field: 'priority' | 'title'
+      from: string
+      to: string
+    }
+  | {
+      op: 'section'
+      op_id: string
+      ticket: string
+      lane: string
+      line: string
+      section: (typeof EDIT_SECTIONS)[number]
       from: string
       to: string
     }
@@ -366,6 +385,23 @@ export function validateApply(
     return {
       ok: true,
       body: { op: 'edit', op_id, ticket, lane, line, field: field as 'priority' | 'title', from, to },
+    }
+  }
+  if (r.op === 'section') {
+    if (typeof r.ticket !== 'string' || !TICKET_ID.test(r.ticket)) return bad
+    if (typeof r.lane !== 'string') return bad
+    if (EDIT_LOCKED_LANES.includes(r.lane)) return { ok: false, reason: 'lane_locked' }
+    if (!(EDIT_LANES as readonly string[]).includes(r.lane)) return bad
+    if (typeof r.line !== 'string' || !r.line.trim() || r.line.includes('\n')) return bad
+    if (!(EDIT_SECTIONS as readonly unknown[]).includes(r.section)) return bad
+    if (!sectionTextOk(r.from)) return bad
+    if (typeof r.to !== 'string') return bad
+    const to = r.to.trim()
+    if (!sectionTextOk(to) || HEADING_LINE.test(to) || to.includes('kohako-home op:') || to === r.from) return bad
+    const { op_id, ticket, lane, line, section, from } = r as Record<string, string>
+    return {
+      ok: true,
+      body: { op: 'section', op_id, ticket, lane, line, section: section as (typeof EDIT_SECTIONS)[number], from, to },
     }
   }
   if (r.op === 'note') {
