@@ -297,3 +297,6 @@ body[data-shape="portrait"] .bar>button{order:2}
 /* 利用者が返答を閉じたときは縦画面の会話ログ内でも隠す。 */
 body[data-message="0"] .bubble[data-dismissed="1"]{display:none}
 body[data-shape="portrait"][data-message="0"]:not([data-kbd="1"]):has(.bubble[data-dismissed="1"]) .status-anchor{display:block}
+/* BOXP-1017 段 1: 票と盤のリンク（名前＝家の中で開く。前に盤の印）。横の Obsidianで開く は独立したボタン（.note-alt） */
+.home-link{color:var(--purple);display:inline-flex;align-items:center;gap:.25em;overflow-wrap:anywhere}.home-link>span{text-decoration:underline}
+.home-link::before{content:"";flex:none;width:.95em;height:.95em;border:1.5px solid currentColor;border-radius:3px;background:linear-gradient(90deg,transparent 30%,currentColor 30% 36%,transparent 36% 64%,currentColor 64% 70%,transparent 70%)}
