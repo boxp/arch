@@ -31,16 +31,30 @@ jobs:
       - run: apps/kohako-studio/verify/home/check-dolls.sh
       # 試作候補の固定版を取り出す（apps/kohako-studio/candidates/candidates.json）
       - run: apps/kohako-studio/candidates/fetch.sh
+      # BOXP-1036: BFF イメージを作るかの判定（仕様の例）
+      - run: apps/kohako-studio/ci/bff-image-needed.test.sh
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      # BOXP-1036: web（nginx と画面）と BFF は別イメージ
+      - name: Build web image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: apps/kohako-studio
           push: false
           build-args: REQUIRE_CANDIDATES=1
           platforms: linux/amd64
+      - name: Build bff image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/kohako-studio/bff
+          push: false
+          platforms: linux/amd64
 
   build-and-push:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # BOXP-1036: main の build は 1 本ずつ（BFF の latest を取り合わない）
+    concurrency:
+      group: build-kohako-studio-image-main
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -63,6 +77,60 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # BOXP-1036: web は毎回作る。BFF は bff/ の中身（git tree hash）が今の latest と違う時だけ作る
+      # （web だけの変更で BFF の Pod を入れ替えない。Projects/kohako-home/image-split-spec.md）。
+      - id: web-meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/boxp/arch/kohako-studio-web
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push web image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/kohako-studio
+          push: true
+          tags: ${{ steps.web-meta.outputs.tags }}
+          labels: ${{ steps.web-meta.outputs.labels }}
+          build-args: REQUIRE_CANDIDATES=1
+          cache-from: type=gha,scope=kohako-studio-web
+          cache-to: type=gha,mode=max,scope=kohako-studio-web
+          platforms: linux/amd64
+
+      - id: bff-tree
+        name: Decide whether the bff image needs a rebuild
+        run: |
+          tree=$(git rev-parse --short=16 HEAD:apps/kohako-studio/bff)
+          needed=$(apps/kohako-studio/ci/bff-image-needed.sh ghcr.io/boxp/arch/kohako-studio-bff "tree-${tree}")
+          echo "tree=${tree}" >> "$GITHUB_OUTPUT"
+          echo "needed=${needed}" >> "$GITHUB_OUTPUT"
+          echo "bff tree=${tree} needed=${needed}" >> "$GITHUB_STEP_SUMMARY"
+
+      - id: bff-meta
+        if: steps.bff-tree.outputs.needed == 'true'
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/boxp/arch/kohako-studio-bff
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=tree-${{ steps.bff-tree.outputs.tree }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push bff image
+        if: steps.bff-tree.outputs.needed == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/kohako-studio/bff
+          push: true
+          tags: ${{ steps.bff-meta.outputs.tags }}
+          labels: ${{ steps.bff-meta.outputs.labels }}
+          cache-from: type=gha,scope=kohako-studio-bff
+          cache-to: type=gha,mode=max,scope=kohako-studio-bff
+          platforms: linux/amd64
+
+      # BOXP-1036 移行用: lolice の切替まで従来の統合イメージも作る（従来と同じタグ）。切替後に削除する。
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
@@ -72,10 +140,12 @@ jobs:
             type=sha,prefix=sha-,format=short
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - name: Build and push combined image (transitional)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: apps/kohako-studio
-          push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          file: apps/kohako-studio/Dockerfile.combined
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: REQUIRE_CANDIDATES=1

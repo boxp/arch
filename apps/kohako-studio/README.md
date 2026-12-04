@@ -4,7 +4,7 @@ Hermes の人格と既存 memory を使う Web 会話画面です。Telegram/G2 
 
 Node 22 で `cd web && npm ci && npm run typecheck && npm run check && npm test && npm run build`、`cd bff && npm ci && npm run typecheck && npm run check && npm test` を実行します。`npm run check` は Biome（`biome.json`）の format / lint 検査で、warning も失敗扱いです。Docker build（PR の verify と main の配備 build）でも同じ検査を実行するため、違反があると image を作れません。整形と自動修正は `npm run fix` で行います（BOXP-549）。
 
-`docker build -t kohako-studio .` で共通イメージを作り、同一 Pod の二つの非 root コンテナとして実行します。既定コマンドは BFF (:8787)、Web (:8080) は `nginx -g 'daemon off;'` を指定します。Web は `/kohako/studio.html` と `/kohako/live2d.html` で公開し、API と `/healthz` は BFF にプロキシします。
+Web と BFF は別イメージです（BOXP-1036）。`docker build -t kohako-studio-web .` で Web（nginx :8080、既定コマンド `nginx -g 'daemon off;'`）を、`docker build -t kohako-studio-bff bff` で BFF（:8787）を作り、それぞれ非 root で別の Pod として実行します。CI は Web を毎回、BFF は `bff/` の中身（git tree hash）が公開中の `latest` と違う時だけ作り直すため、`bff/` 以外の変更の配備では BFF は入れ替わりません（判定は `ci/bff-image-needed.sh`、仕様は vault の `Projects/kohako-home/image-split-spec.md`）。Web は `/kohako/studio.html` と `/kohako/live2d.html` で公開し、API と `/healthz` は BFF にプロキシします。
 
 BFF は Owner 認証用に `KOHAKO_ACCESS_TEAM_DOMAIN`、`KOHAKO_ACCESS_AUD`、`KOHAKO_OWNER_EMAILS`、Hermes 接続用に `KOHAKO_HERMES_URL`、`KOHAKO_HERMES_KEY`、`KOHAKO_HERMES_TOOLSETS` を環境から読みます。音声認識には `KOHAKO_STT_URL` を任意で設定します。Verifier は `KOHAKO_VERIFIER_ENABLED=true` で有効になり、`KOHAKO_VERIFIER_USERNAME` で対象 ServiceAccount を指定できます。TokenReview の権限と専用 audience の投影 token が必要です。 Verifier は自動検証用に会話（承認は deny のみ）に加えて音声認識 `transcriptions` と読み上げ `tts` を使えます（BOXP-524 Owner承認）。通知API・承認の許可は Owner のみです。
 
