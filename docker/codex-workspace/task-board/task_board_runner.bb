@@ -8302,15 +8302,23 @@
         (catch Exception e
           (log! (str "waiting orphan check failed for " ticket ": " (.getMessage e))))))))
 
-(defn wait-error [message] (throw (ex-info message {:type :wait-refused})))
+;; BOXP-996 (spec 15, codex review of arch#16091 head d169164): a refusal is
+;; final only when the request itself is wrong (assignee, by, a stale revision,
+;; a condition wait-plan refuses, a lane the request was never valid for). Any
+;; other refusal (a run in flight, a sync between the card and the ticket, a
+;; missing file) may be a passing observation: a Hermes request stays pending
+;; and its TTL is the only clock that closes it (fail-closed default).
+(defn wait-error
+  ([message] (wait-error message false))
+  ([message final?] (throw (ex-info message {:type :wait-refused :final final?}))))
 
 (defn wait-reserve!
   "Spec R7: the Owner entry. A Blocked (boxp) or Ready ticket without a run
   becomes Waiting for the given conditions; the record, the card and the
   frontmatter are written under the ticket guard and the recheck lock."
   [ticket {:keys [assignee by] :as opts}]
-  (when-not (supported-assignee? assignee) (wait-error "unsupported assignee"))
-  (when (str/blank? by) (wait-error "--by is required"))
+  (when-not (supported-assignee? assignee) (wait-error "unsupported assignee" true))
+  (when (str/blank? by) (wait-error "--by is required" true))
   (with-ticket-lock-guard ticket
     (fn []
       (with-recheck-lock
@@ -8334,11 +8342,14 @@
                                     (= "boxp" (attr-value (:line card) "assignee")))
                                (= "ready" (:status fm)))
                            (= (:board_rev fm) (card-rev card)))
-              (wait-error "ticket must be Blocked (boxp) or Ready with the card and the ticket at the same revision"))
+              (wait-error "ticket must be Blocked (boxp) or Ready with the card and the ticket at the same revision"
+                          ;; final only when card and ticket agree (no sync in between)
+                          (and (= (:status fm) (:status card)) (= (:board_rev fm) (card-rev card))
+                               (= (:assignee fm) (attr-value (:line card) "assignee")))))
             ;; BOXP-996 (spec 15): a wait request names the revision it was made
             ;; at; a card moved since then is the Owner's later change.
-            (when (and (:expect-rev opts) (not= (:expect-rev opts) (:board_rev fm))) (wait-error "stale"))
-            (when (:error plan) (wait-error (:error plan)))
+            (when (and (:expect-rev opts) (not= (:expect-rev opts) (:board_rev fm))) (wait-error "stale" true))
+            (when (:error plan) (wait-error (:error plan) true))
             (let [rev (new-rev)
                   r {:id (str "wt-" (random-uuid)) :ticket ticket :lane :waiting
                      :conditions (:conditions plan) :deadline (:deadline plan)
@@ -8479,28 +8490,49 @@
 (defn run-epoch-path [] (fs/path (root) "run-epochs.edn"))
 (def run-epoch-mutex (Object.))
 
-(defn read-run-epochs []
+(defn read-run-epochs
+  "The runner-local epochs, or :unreadable. Never exits the runner (codex review
+  of arch#16091 head d169164): one broken file must not stop unrelated tickets."
+  []
   (let [p (run-epoch-path)]
     (if (fs/exists? p)
-      (try (let [m (edn/read-string (slurp (str p)))] (if (map? m) m {}))
-           (catch Exception e (fail (str "unreadable " p ": " (.getMessage e)))))
+      (try (let [m (edn/read-string (slurp (str p)))] (if (map? m) m :unreadable))
+           (catch Exception _ :unreadable))
       {})))
 
 (defn new-run-epoch! [ticket]
   (locking run-epoch-mutex
     (let [epoch (str "re-" (random-uuid))
           path (run-epoch-path)
-          tmp (fs/path (fs/parent path) (str ".run-epochs-" (random-uuid) ".tmp"))]
+          tmp (fs/path (fs/parent path) (str ".run-epochs-" (random-uuid) ".tmp"))
+          epochs (read-run-epochs)
+          ;; An unreadable file is kept aside and a new one starts with
+          ;; :reset-at: a ticket missing from it has an unknown epoch, and its
+          ;; requests stay pending (current-run-epoch returns nil).
+          epochs (if (= :unreadable epochs)
+                   (let [aside (fs/path (fs/parent path) (str "run-epochs.unreadable-" (System/currentTimeMillis) ".edn"))]
+                     (log! (str "unreadable " path "; kept as " aside " and started anew"))
+                     (fs/move path aside {:replace-existing true})
+                     {:reset-at (now-str)})
+                   epochs)]
       (fs/create-dirs (fs/parent path))
-      (write-edn-file! tmp (assoc (read-run-epochs) ticket epoch))
+      (write-edn-file! tmp (assoc epochs ticket epoch))
       (fs/move tmp path {:replace-existing true :atomic-move true})
       epoch)))
 
 (defn current-run-epoch
   "The latest epoch of the ticket: the runner-local one, else the ticket's own
-  (no run claimed by this runner yet), else \"\" (never started)."
+  (no run claimed by this runner yet), else \"\" (never started). nil when it
+  cannot be known: the local file is unreadable, or it was started anew after
+  being unreadable and the ticket, which has run before, is not in it."
   [ticket fm]
-  (or (get (locking run-epoch-mutex (read-run-epochs)) ticket) (not-empty (str (:run_epoch fm))) ""))
+  (let [epochs (locking run-epoch-mutex (read-run-epochs))
+        own (not-empty (str (:run_epoch fm)))]
+    (cond
+      (= :unreadable epochs) nil
+      (contains? epochs ticket) (get epochs ticket)
+      (and (:reset-at epochs) own) nil
+      :else (or own ""))))
 
 (defn apply-wait-request!
   "Apply the pending request of one ticket; returns \"applied\", \"refused\" or nil.
@@ -8522,6 +8554,10 @@
         at-problem
         (record-wait-request! ticket req "refused" nil at-problem)
 
+        ;; the run epoch is unknown: never guessed; pending until the TTL
+        (nil? epoch)
+        (do (log! (str "wait request " id " of " ticket " kept pending: run epoch unknown")) nil)
+
         (not= epoch (or (get req "epoch") ""))
         (do (when (and (not= "" epoch) (not= epoch (:run_epoch fm)))
               (update-frontmatter! ticket {:run_epoch epoch}))
@@ -8537,9 +8573,11 @@
                                  :by (str (get req "by") " 依頼 " id)})
           (record-wait-request! ticket req "applied" (:id (get (with-recheck-lock read-rechecks) ticket)) nil)
           (catch clojure.lang.ExceptionInfo e
-            (if (= :wait-refused (:type (ex-data e)))
-              (record-wait-request! ticket req "refused" nil (.getMessage e))
-              (throw e)))))))))
+            (cond
+              (not= :wait-refused (:type (ex-data e))) (throw e)
+              (:final (ex-data e)) (record-wait-request! ticket req "refused" nil (.getMessage e))
+              ;; a passing refusal: pending, retried next tick until the TTL
+              :else (do (log! (str "wait request " id " of " ticket " kept pending: " (.getMessage e))) nil)))))))))
 
 (defn claim-run-start!
   "BOXP-996 (spec 15, codex review of arch#16091): the first write of a run that
@@ -14592,7 +14630,56 @@
             (apply-wait-requests!)
             (check "BOXP-996: with the flag off the request is not read"
                    (and (nil? (rec-of "BOXP-1")) (nil? (:wait_request_result (ticket-frontmatter "BOXP-1")))
-                        (not (wait-request-holds? (ticket-frontmatter "BOXP-1") @clk))))))
+                        (not (wait-request-holds? (ticket-frontmatter "BOXP-1") @clk)))))
+          ;; codex review of arch#16091 head d169164 (P1): a refusal that may be a
+          ;; passing observation (a finished run whose future is not yet reaped, a
+          ;; sync between card and ticket) keeps the request pending; only the TTL
+          ;; closes it (fail-closed default for the whole class).
+          (setup! true [["BOXP-1" "ready" "claude-opus" "r0"] ["BOXP-2" "ready" "claude-opus" "s0"] ["BOXP-3" "in-progress" "boxp" "c0"]])
+          (request! "BOXP-1" [["id" "wr-20"] ["for" "BOXP-3"] ["assignee" "claude-opus"] ["by" "h"] ["rev" "r0"] ["at" at]])
+          (swap! in-flight-futures assoc "BOXP-1" (future :done))
+          (apply-wait-requests!)
+          (check "BOXP-996: a request read while a finished run is not yet reaped stays pending"
+                 (and (nil? (:wait_request_result (ticket-frontmatter "BOXP-1"))) (nil? (rec-of "BOXP-1"))
+                      (wait-request-holds? (ticket-frontmatter "BOXP-1") @clk)))
+          (swap! in-flight-futures dissoc "BOXP-1")
+          (apply-wait-requests!)
+          (check "BOXP-996: the next tick after the reap applies it"
+                 (and (= ["wr-20" "applied"] (map (result-of "BOXP-1") ["id" "state"])) (= "waiting" (:status (card-of "BOXP-1")))))
+          (request! "BOXP-2" [["id" "wr-21"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "s0"] ["at" at]])
+          (update-frontmatter! "BOXP-2" {:status "blocked"})
+          (apply-wait-requests!)
+          (check "BOXP-996: a request read while card and ticket disagree (a sync) stays pending"
+                 (and (nil? (:wait_request_result (ticket-frontmatter "BOXP-2"))) (nil? (rec-of "BOXP-2"))))
+          (reset! clk (.plusSeconds @clk 7200))
+          (apply-wait-requests!)
+          (check "BOXP-996: a request kept pending is closed by its TTL"
+                 (and (= ["refused" "expired"] (map (result-of "BOXP-2") ["state" "reason"])) (nil? (rec-of "BOXP-2"))))
+          (reset! clk (.minusSeconds @clk 7200))
+          ;; codex review of arch#16091 head d169164 (P0): an unreadable run-epochs
+          ;; file never exits the runner; the epoch is not guessed.
+          (setup! true [["BOXP-3" "ready" "claude-opus" "c0"] ["BOXP-4" "ready" "claude-opus" "d0"]])
+          (claim-run-start! "BOXP-3") (end-run-start! "BOXP-3")
+          (spit (str (run-epoch-path)) "{\"BOXP-3\" ")
+          (let [epoch (:run_epoch (ticket-frontmatter "BOXP-3"))]
+            (request! "BOXP-3" [["id" "wr-22"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "c0"] ["epoch" epoch] ["at" at]])
+            (check "BOXP-996: an unreadable run-epochs file reads as :unreadable" (= :unreadable (read-run-epochs)))
+            (apply-wait-requests!)
+            (check "BOXP-996: with an unreadable run-epochs file a request stays pending"
+                   (and (nil? (:wait_request_result (ticket-frontmatter "BOXP-3"))) (nil? (rec-of "BOXP-3"))))
+            (check "BOXP-996: a start claim with an unreadable run-epochs file succeeds and starts the file anew"
+                   (and (nil? (try (claim-run-start! "BOXP-4") nil (catch Throwable e e)))
+                        (map? (read-run-epochs)) (:reset-at (read-run-epochs))
+                        (= (get (read-run-epochs) "BOXP-4") (:run_epoch (ticket-frontmatter "BOXP-4")))
+                        (seq (filter #(str/includes? (str (fs/file-name %)) "run-epochs.unreadable-") (fs/list-dir (fs/parent (run-epoch-path)))))))
+            (end-run-start! "BOXP-4")
+            (apply-wait-requests!)
+            (check "BOXP-996: a ticket that ran before the file was started anew keeps its request pending"
+                   (and (nil? (current-run-epoch "BOXP-3" (ticket-frontmatter "BOXP-3")))
+                        (nil? (:wait_request_result (ticket-frontmatter "BOXP-3"))) (nil? (rec-of "BOXP-3")))))
+          (check "BOXP-996: a ticket never started keeps the empty epoch after the file was started anew"
+                 (= "" (current-run-epoch "BOXP-9" {})))
+          (fs/delete-if-exists (run-epoch-path)))
         ;; BOXP-883 S3: classification of a run's own result (spec 2 C2-C7, R10).
         (setup! true [["BOXP-1" "in-progress" "claude-opus" "r0"] ["BOXP-2" "in-progress" "boxp" "d0"]])
         (let [plan (fn [db result msg] (wait-result-plan db "BOXP-1" "run-2" result msg @clk))

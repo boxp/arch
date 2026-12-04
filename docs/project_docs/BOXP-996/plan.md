@@ -35,3 +35,9 @@ Hermes（コハコ）の会話から、Codex への中継票を作らずに既�
 - P1 開始中の同期: 開始の最初の書き込み（票 in-progress）からカード移動（または開始中止）までは、同じ runner の status 同期が票をカードのレーンへ戻さない（ticket mutex 下で判定）。
 - P1 別 replica: helper の成功は「未確定（pending）」と出力・SKILL に明記し、`applied` になって初めて登録済みと伝える。runner は In Progress のカードの依頼を `refused`・`run-started` で閉じ、run 後にも適用しない。
 - TLA+: 使わない（spec 15 章に理由）。
+
+## codex review（head d169164）P0/P1 への対応（2026-12-04）
+
+- P1: 一時的な観測（未回収の run・同期中の不一致など）による wait-reserve! の拒否で依頼を確定拒否しない。確定拒否は依頼そのものの誤り（担当・依頼者・stale・条件不正・一致した状態での対象外レーン）に限り、それ以外は保留して TTL だけが閉じる（fail-closed の既定）。
+- P0: `run-epochs.edn` が読めなくても runner を終了させない。依頼判定では世代不明として保留し、次の開始で退避・始め直す。
+- 仕様: vault `Projects/task-board-waiting-lane/spec.md` 15章に追記。TLA+/Lean は不使用（新しいプロセス間順序規則を足していないため）。
