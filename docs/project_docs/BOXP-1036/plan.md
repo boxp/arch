@@ -16,7 +16,7 @@ BFF（1 レプリカ・Recreate・RWO PVC）が配備のたびに入れ替わり
    - CI: main で `ghcr.io/boxp/arch/kohako-studio-web` を毎回 push。`ghcr.io/boxp/arch/kohako-studio-bff` は
      `bff/` の git tree hash タグ `tree-<hash>` と `latest` が同じ digest の時は作らない（それ以外・照会失敗は作る）。
      判定は `apps/kohako-studio/ci/bff-image-needed.sh`、テストは同ディレクトリの `.test.sh`（仕様の例から期待値）。
-   - main の build は concurrency で直列化。統合イメージ `kohako-studio` は作らない。
+   - main の build は concurrency で直列化。移行用に統合イメージ `kohako-studio` も `Dockerfile.combined` で従来どおり作り、lolice 切替後の PR で削除する。
 2. lolice（arch マージ後の別 PR）
    - 新パッケージ 2 つが匿名で pull できることを確認（できなければ Owner に公開設定を依頼して止まる）。
    - `deployment-web.yaml` / `deployment-bff.yaml` のイメージ名を分け、`.argocd-source-kohako-studio.yaml` を

@@ -129,3 +129,26 @@ jobs:
           cache-from: type=gha,scope=kohako-studio-bff
           cache-to: type=gha,mode=max,scope=kohako-studio-bff
           platforms: linux/amd64
+
+      # BOXP-1036 移行用: lolice の切替まで従来の統合イメージも作る（従来と同じタグ）。切替後に削除する。
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/boxp/arch/kohako-studio
+          tags: |
+            type=raw,value={{date 'YYYYMMDDHHmm'}},enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push combined image (transitional)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: apps/kohako-studio
+          file: apps/kohako-studio/Dockerfile.combined
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: REQUIRE_CANDIDATES=1
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64
