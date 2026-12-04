@@ -212,5 +212,41 @@
       (run vault "request-wait" "BOXP-4" "--until" until "--assignee" "claude-opus" "--by" "h")
       (is (not (contains? (request-fields (ticket vault "BOXP-4")) "epoch"))))))
 
+(defn add-ready-without-rev!
+  "本番の Ready カードは rev:: を持たない（Owner や helper の update --lane Ready は rev を落とす）。
+  BOXP-6: カード・票とも rev なし。BOXP-7: 票だけ board_rev あり（同期の途中）。"
+  [vault]
+  (let [bpath (str (fs/path vault "Boards" "Task Board.md"))]
+    (spit bpath (str/replace (slurp bpath) "## In Progress\n"
+                             (str "- [ ] [[Tickets/BOXP-6|BOXP-6: ready no rev]] #ticket status::ready priority::medium assignee::boxp\n"
+                                  "- [ ] [[Tickets/BOXP-7|BOXP-7: ready half synced]] #ticket status::ready priority::medium assignee::boxp\n\n"
+                                  "## In Progress\n"))))
+  (spit (str (fs/path vault "Tickets" "BOXP-6.md"))
+        (str/replace (ticket-content "BOXP-6" "ready" "boxp" "x") "board_rev: x\n" ""))
+  (spit (str (fs/path vault "Tickets" "BOXP-7.md")) (ticket-content "BOXP-7" "ready" "boxp" "r7"))
+  vault)
+
+(deftest a-ready-ticket-without-a-revision-gets-a-request
+  ;; spec 15「受け付ける票」: rev はカードと票で同じであればよく、両方に無いのも同じ。
+  (let [vault (add-ready-without-rev! (new-vault))
+        before-board (board vault)
+        r (run vault "request-wait" "BOXP-6" "--until" until "--assignee" "claude-sonnet" "--by" "hermes-agent")
+        t (ticket vault "BOXP-6")
+        req (request-fields t)]
+    (is (zero? (:exit r)) (:err r))
+    (is (re-matches #"wr-[0-9a-f-]{36}" (str (get req "id"))))
+    (testing "no rev field when the card has none (the runner then checks the lane and status itself)"
+      (is (nil? (get req "rev"))))
+    (is (= before-board (board vault)))
+    (is (= ["ready" "boxp" nil] [(fm-value t "status") (fm-value t "assignee") (fm-value t "board_rev")]))))
+
+(deftest a-ready-ticket-whose-revision-differs-from-the-card-is-still-pending-sync
+  (let [vault (add-ready-without-rev! (new-vault))
+        before (ticket vault "BOXP-7")
+        r (run vault "request-wait" "BOXP-7" "--until" until "--assignee" "claude-sonnet" "--by" "hermes-agent")]
+    (is (not (zero? (:exit r))))
+    (is (str/includes? (:err r) "pending sync"))
+    (is (= before (ticket vault "BOXP-7")))))
+
 (let [{:keys [fail error]} (run-tests 'task-board-wait-request-helper-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
