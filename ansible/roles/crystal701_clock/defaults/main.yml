@@ -44,9 +44,9 @@ crystal701_clock_tools:
     sha256: 248c8c4d250a3789cd92434c357d14a7f5f6658e19d769d545ce663108d80915
   - name: resvg
     url: https://github.com/linebender/resvg/releases/download/v0.49.0/resvg-linux-x86_64.tar.gz
-    archive_sha256: 5c84dcbcd032fe7e8d96e616fd6807a2f9df6561d2e6582b37e91e63c6cb4fe7
+    archive_sha256: 216637e75e909e53e3098b0875cd5f7da2fdc8b4359771b4a29b539afff9d3f5
     member: resvg
-    sha256: a53a45eafcaf3c04ceefc0c150c3d10fdf582d143d1ca5e4a7a64e661c55f02e
+    sha256: 1fc436320a57d0a47709fc43de7b377687e0836c556708e83b79eb1a018d2304
   # Unversioned URL: pinned by checksum, fails closed when upstream moves on.
   - name: ffmpeg
     url: https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz
