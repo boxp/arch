@@ -40,3 +40,10 @@ resource "aws_iam_user_policy" "longhorn_backup" {
 resource "aws_iam_access_key" "longhorn_backup" {
   user = aws_iam_user.longhorn_backup.name
 }
+
+# BOXP-1014 (INC-10 R2): 露出の可能性がある旧キーの交換。
+# 段階1: 新キーを並べて作り SSM を新キーへ向ける(旧キーは残し、ExternalSecret 更新前のバックアップも失敗させない)。
+# 段階2: Longhorn の Secret が新キーに切り替わったのを確かめてから、旧キー(aws_iam_access_key.longhorn_backup)を別PRで削除する。
+resource "aws_iam_access_key" "longhorn_backup_rotated" {
+  user = aws_iam_user.longhorn_backup.name
+}
