@@ -8,6 +8,7 @@ worker_hwe_kernel_hwe_package: linux-generic-hwe-22.04
 worker_hwe_kernel_hwe_series: "6.8."
 worker_hwe_kernel_ga_series: "5.15."
 worker_hwe_kernel_min_boot_free_mib: 300
+worker_hwe_kernel_boot_dir: /boot
 # Pods that cannot be evicted because their PDB allows 0 disruptions and that may be deleted directly
 # after cordon (single replica; a reboot stops them for the same time anyway).
 worker_hwe_kernel_delete_allowlist:

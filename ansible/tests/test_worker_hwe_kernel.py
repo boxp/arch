@@ -333,3 +333,34 @@ class LogSafetyTest(unittest.TestCase):
         self.assertIn('rc={{ _hwe_ready.rc }}', assert_task['ansible.builtin.assert']['fail_msg'])
         self.assertNotIn('stdout', str(assert_task) + str(assert_task))
         self.assertNotIn('stderr', str(assert_task))
+
+
+class PickTargetTest(unittest.TestCase):
+    """Spec §3: apply boots the newest installed 6.8 kernel, rollback the newest 5.15."""
+
+    def pick(self, mode, files):
+        with tempfile.TemporaryDirectory() as boot:
+            for f in files:
+                (Path(boot) / f).write_text('')
+            got = run_role('pick_target', {'worker_hwe_kernel_mode': mode, 'worker_hwe_kernel_boot_dir': boot},
+                           '_hwe_target.stdout')
+            return got
+
+    FILES = ['vmlinuz-5.15.0-203-generic', 'vmlinuz-5.15.0-99-generic',
+             'vmlinuz-6.8.0-149-generic', 'vmlinuz-6.8.0-40-generic']
+
+    def test_apply_picks_newest_hwe(self):
+        self.assertEqual(self.pick('apply', self.FILES), '6.8.0-149-generic')
+
+    def test_rollback_picks_newest_ga(self):
+        self.assertEqual(self.pick('rollback', self.FILES), '5.15.0-203-generic')
+
+
+class CommandShapeTest(unittest.TestCase):
+    def test_shell_commands_are_single_line(self):
+        # A newline inside a folded shell command splits a pipeline (first apply run, 2026-12-04).
+        for f, t in role_tasks():
+            if 'ansible.builtin.shell' in t and isinstance(t['ansible.builtin.shell'], str):
+                cmd = t['ansible.builtin.shell'].strip()
+                for line in cmd.split('\n')[1:]:
+                    self.assertFalse(line.lstrip().startswith('|'), f'{f}: {t.get("name")}: {cmd!r}')

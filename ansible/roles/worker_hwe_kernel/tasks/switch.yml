@@ -9,16 +9,8 @@
   become: true
   when: worker_hwe_kernel_mode == 'apply'
 
-- name: Pick the target kernel from /boot
-  ansible.builtin.shell: >-
-    set -o pipefail &&
-    ls /boot/vmlinuz-{{ (worker_hwe_kernel_ga_series if worker_hwe_kernel_mode == 'rollback'
-                         else worker_hwe_kernel_hwe_series) | trim }}*-generic
-    | sed 's|^/boot/vmlinuz-||' | sort -V | tail -n 1
-  args:
-    executable: /bin/bash
-  register: _hwe_target
-  changed_when: false
+- name: Pick the target kernel
+  ansible.builtin.include_tasks: pick_target.yml
 
 - name: Record current and target kernels
   ansible.builtin.set_fact:
