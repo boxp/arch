@@ -63,9 +63,20 @@ export function obsidianNotePath(raw: string): string | undefined {
   }
 }
 // BOXP-1017 段 2: 名前を押すと家の中（票は盤の票の欄、ノートはプレビュー）、横の独立したボタンでもう一方へ。
-// 設定「ノートを開く先」は端末ごと（home＝家の中で見る・既定／obsidian）。GitHub の行き先は作らない。
+// 設定「ノートを開く先」は端末ごと（home＝家の中で見る・既定／obsidian）。GitHub の行き先は、その種類の家の機能
+// （票・盤なら盤、それ以外はノート）が使えない間だけ、段 2 以前の今の形として横に残す（閲覧手段を先に消さない）。
 // 現行仕様: vault Projects/kohako-home/note-link-spec.md「ノートのリンクも家の中で開く（BOXP-1017 段 2）」。
 export type NoteOpen = 'home' | 'obsidian'
+// BOXP-879: 非公開 boxp/obsidian-vault の main で見る行き先。. の無い最後の部分にだけ .md を足す（他の拡張子は推測しない）。
+const GITHUB_VAULT = 'https://github.com/boxp/obsidian-vault/blob/main/'
+const GITHUB_HINT =
+  '非公開リポジトリのため、GitHubにログインした端末で、同期済みのノートだけ見られます（同期前・未ログインでは見られません）'
+export function githubNoteUrl(path: string): string | undefined {
+  const note = obsidianNotePath(obsidianNoteUrl(path))
+  if (note === undefined) return undefined
+  const file = note.slice(note.lastIndexOf('/') + 1).includes('.') ? note : `${note}.md`
+  return GITHUB_VAULT + file.split('/').map(encodePathParam).join('/')
+}
 let noteOpen: NoteOpen = 'home'
 /** 端末の既定（設定「ノートを開く先」）。obsidian 以外は home。以後に描くリンクに使う。 */
 export function setNoteOpen(target: NoteOpen): void {
@@ -106,10 +117,14 @@ export function setNoteHome(on: boolean): boolean {
   noteHome = on
   return changed
 }
+/** 票・盤のパスは盤、それ以外はノートの機能が使えるか。 */
+function featureOn(path: string): boolean {
+  const t = homeTarget(path)
+  return t && !t.startsWith('#note/') ? boardHome : noteHome
+}
 function usableTarget(path: string): string | undefined {
   const t = homeTarget(path)
-  if (!t) return undefined
-  return (t.startsWith('#note/') ? noteHome : boardHome) ? t : undefined
+  return t && featureOn(path) ? t : undefined
 }
 // 部品は「名前（下線）1 つ＋独立した枠のボタン 1 つ」か「名前だけ（Obsidian）」。見える部品と押せる所を 1 対 1 にする。
 function fillNoteLink(doc: Document, wrap: HTMLElement, path: string, text: string, target: NoteOpen) {
@@ -130,10 +145,19 @@ function fillNoteLink(doc: Document, wrap: HTMLElement, path: string, text: stri
     main.href = obsidian
     main.title = `Obsidianで開く: ${path}`
   }
-  if (!home) return wrap.replaceChildren(main)
+  const github = featureOn(path) ? undefined : githubNoteUrl(path)
+  if (!home && !github) return wrap.replaceChildren(main)
   const button = doc.createElement('a')
   button.referrerPolicy = 'no-referrer'
-  if (target === 'home') {
+  if (!home) {
+    // 押したときだけ新しいタブで GitHub を開く（先読み・存在確認はしない）。
+    button.className = 'note-alt'
+    button.href = must(github)
+    button.title = `GitHubで見る: ${path}（${GITHUB_HINT}）`
+    button.target = '_blank'
+    button.rel = 'noopener noreferrer'
+    button.textContent = 'GitHubで見る'
+  } else if (target === 'home') {
     button.className = 'note-alt'
     button.href = obsidian
     button.title = `Obsidianで開く: ${path}`

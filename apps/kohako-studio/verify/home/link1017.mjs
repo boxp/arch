@@ -262,8 +262,8 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
     await page.waitForFunction(() => document.querySelectorAll('#inbox-detail .note-link').length >= 4, null, { timeout: 10000 })
     const n = await page.locator('#inbox-detail a.home-link.home-ticket').count(),
       first = await page.locator('#inbox-detail .note-link').first().evaluate((w) => [...w.children].map((a) => a.getAttribute('href')))
-    // 盤が使えない間、票の名前は Obsidian だけ（横のボタンなし・GitHub なし）
-    check('board-disabled-ticket-obsidian-only', n === 0 && first.length === 1 && first[0].startsWith('obsidian://'), { n, first })
+    // 盤が使えない間、票の名前は Obsidian、横は段 2 以前の今の GitHubで見る（閲覧手段を先に消さない）
+    check('board-disabled-ticket-obsidian-github', n === 0 && first.length === 2 && first[0].startsWith('obsidian://') && first[1].startsWith('https://github.com/boxp/obsidian-vault/blob/main/Tickets/'), { n, first })
     await shot(page, '7-board-disabled')
     await ctx.close()
   }

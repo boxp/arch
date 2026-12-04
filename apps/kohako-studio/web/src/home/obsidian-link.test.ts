@@ -222,8 +222,9 @@ it('renders ticket links without opening a new tab', () => {
   const fragment = renderMarkdown('BOXP-590', doc) as unknown as Element
   const wrap = fragment.children[0].children[0],
     link = wrap.children[0]
-  // BOXP-1017 段 2: 家の中の行き先が使えない時は、名前だけが Obsidian へのリンク（札も横のボタンも無い）。
-  expect(wrap.children).toHaveLength(1)
+  // BOXP-1017 段 2: 盤が使えない時は、名前が Obsidian へのリンク（札なし）、横に今の GitHubで見る。
+  expect(wrap.children).toHaveLength(2)
+  expect(wrap.children[1]).toMatchObject({ textContent: 'GitHubで見る', target: '_blank' })
   expect(link).toMatchObject({
     tag: 'a',
     className: 'obsidian-note',

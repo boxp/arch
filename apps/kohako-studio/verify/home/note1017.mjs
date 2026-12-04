@@ -326,7 +326,13 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
     await page.waitForFunction(() => document.querySelectorAll('#inbox-detail .note-link').length >= 4, null, { timeout: 10000 })
     const ls = await page.locator('#inbox-detail .note-link').evaluateAll((ws) => ws.map((w) => [...w.children].map((a) => ({ cls: a.className, href: a.getAttribute('href') }))))
     const na = ls.find((l) => l[0].href.includes('note-preview-a'))
-    check('notes-disabled-obsidian-only', na?.length === 1 && na[0].cls === 'obsidian-note' && ls.some((l) => l[0].href === '#board/BOXP-90001'), ls)
+    // ノートが使えない間（読み取り口が未設定など）は、段 2 以前の今の形（Obsidian ＋ GitHubで見る）を残す。票は盤が使えるので家の中（GitHub なし）
+    const lt2 = ls.find((l) => l[0].href === '#board/BOXP-90001')
+    check(
+      'notes-disabled-keeps-github',
+      na?.length === 2 && na[0].cls === 'obsidian-note' && na[1].href?.startsWith('https://github.com/boxp/obsidian-vault/blob/main/') && lt2?.length === 2 && lt2[1].href.startsWith('obsidian://'),
+      ls,
+    )
     await shot(page, '12-notes-disabled')
     await ctx.close()
   }

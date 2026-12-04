@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { noteFresh, previewView, splitFrontmatter, tocEntries } from './notepreview'
-import { renderMarkdown } from './markdown'
+import { renderMarkdown, setBoardHome, setNoteHome } from './markdown'
 // BOXP-1017 段 2: プレビューの本文と失敗時の表示（note-preview-spec「家の画面（プレビュー）」の例から）。
 type El = {
   tag: string
@@ -59,12 +59,17 @@ describe('目次', () => {
 describe('表とチェックボックス（プレビューだけ）', () => {
   const src = '| 名前 | 値 |\n|---|:--:|\n| a | **b** |\n| c | BOXP-90001 |\n\n- [ ] まだ\n- [x] 済み'
   it('2 行目が区切り行の時だけ表にする', () => {
+    // プレビューが出ている＝ノートが使える。盤も使える時の形（GitHub の横ボタンなし）。
+    setBoardHome(true)
+    setNoteHome(true)
     const root = renderMarkdown(src, doc, { preview: true }) as unknown as El
+    setBoardHome(false)
+    setNoteHome(false)
     const table = find(root, 'table')
     expect(table).toHaveLength(1)
     expect(find(table[0], 'th').map(text)).toEqual(['名前', '値'])
     expect(find(table[0], 'tr')).toHaveLength(3)
-    expect(find(table[0], 'td').map(text)).toEqual(['a', 'b', 'c', 'BOXP-90001'])
+    expect(find(table[0], 'td').map(text)).toEqual(['a', 'b', 'c', 'BOXP-90001Obsidianで開く'])
     expect(find(root, 'strong').map(text)).toEqual(['b'])
     expect(find(root, 'li').map(text)).toEqual(['☐ まだ', '☑ 済み'])
   })

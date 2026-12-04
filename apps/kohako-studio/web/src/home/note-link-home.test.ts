@@ -12,10 +12,9 @@ import {
   setNoteHome,
   setNoteOpen,
 } from './markdown'
-import * as markdown from './markdown'
 import { parsePrefs } from './prefs'
 import { must } from '../must'
-// BOXP-1017 段 2: 票もノートも名前を押すと家の中で開く。設定は 家の中で見る／Obsidianで開く、GitHub は無くす
+// BOXP-1017 段 2: 票もノートも名前を押すと家の中で開く。設定は 家の中で見る／Obsidianで開く、GitHub は家の機能が使える間は出さない
 // （note-link-spec「ノートのリンクも家の中で開く・設定を…・GitHub を無くす（BOXP-1017 段 2）」の表から）。
 type El = {
   tag: string
@@ -142,6 +141,25 @@ const obsidianOnly = (wrap: El, name: string, obsidian: string) => {
   expect(main).not.toHaveProperty('target')
 }
 
+const GH = 'https://github.com/boxp/obsidian-vault/blob/main/'
+// その種類の家の機能が使えない間は、段 2 以前の今の形（Obsidian ＋ GitHubで見る）を残す。
+const githubForm = (wrap: El, name: string, obsidian: string, github: string) => {
+  expect(wrap.children).toHaveLength(2)
+  const [main, button] = wrap.children
+  expect(main).toMatchObject({ tag: 'a', className: 'obsidian-note', href: obsidian })
+  expect(main.children.map((c) => c.textContent)).toEqual([name])
+  expect(main).not.toHaveProperty('target')
+  expect(button).toMatchObject({
+    tag: 'a',
+    className: 'note-alt',
+    href: github,
+    textContent: 'GitHubで見る',
+    target: '_blank',
+    rel: 'noopener noreferrer',
+  })
+  expect(button.title).toMatch(/^GitHubで見る: .*同期済みのノートだけ/)
+}
+
 describe('リンクの形（盤もノートも使える・設定 home）', () => {
   it('BOXP-768', () => {
     both()
@@ -190,9 +208,8 @@ describe('リンクの形（盤もノートも使える・設定 home）', () =>
     both()
     expect(links('[[/etc/passwd|x]]')).toHaveLength(0)
   })
-  it('GitHub はどこにも無い', () => {
+  it('盤もノートも使える間は GitHub はどこにも無い', () => {
     both()
-    expect(markdown).not.toHaveProperty('githubNoteUrl')
     const root = render('BOXP-768 [[Projects/a/b]] [[Projects/a/board.canvas]]')
     for (const w of root.querySelectorAll('.note-link'))
       for (const a of w.children) {
@@ -241,14 +258,20 @@ describe('設定 obsidian', () => {
 })
 
 describe('使えない時', () => {
-  it('ノートが使えない: ノートは Obsidian だけ、票は家の中', () => {
+  it('ノートが使えない: ノートは今の形（Obsidian＋GitHubで見る）、票は家の中（GitHub なし）', () => {
     setBoardHome(true)
-    obsidianOnly(links('[[Projects/a/b|案]]')[0], '案', obsidianNoteUrl('Projects/a/b.md'))
+    githubForm(links('[[Projects/a/b|案]]')[0], '案', obsidianNoteUrl('Projects/a/b.md'), `${GH}Projects/a/b.md`)
+    githubForm(
+      links('[[Projects/a/board.canvas]]')[0],
+      'board.canvas',
+      obsidianNoteUrl('Projects/a/board.canvas'),
+      `${GH}Projects/a/board.canvas`,
+    )
     homeForm(links('BOXP-768')[0], 'BOXP-768', '#board/BOXP-768', obsidianNoteUrl('Tickets/BOXP-768.md'), 'ticket')
   })
-  it('盤が使えない: 票は Obsidian だけ、ノートは家の中', () => {
+  it('盤が使えない: 票は今の形（Obsidian＋GitHubで見る）、ノートは家の中', () => {
     setNoteHome(true)
-    obsidianOnly(links('BOXP-768')[0], 'BOXP-768', obsidianNoteUrl('Tickets/BOXP-768.md'))
+    githubForm(links('BOXP-768')[0], 'BOXP-768', obsidianNoteUrl('Tickets/BOXP-768.md'), `${GH}Tickets/BOXP-768.md`)
     homeForm(
       links('[[Projects/a/b|案]]')[0],
       '案',
@@ -260,7 +283,11 @@ describe('使えない時', () => {
   it('使える・使えない・設定が変わったら表示済みのリンクをその場で描き直す', () => {
     const root = render('BOXP-768 と [[Projects/a/b|案]]')
     const hrefs = () => root.querySelectorAll('.note-link').map((w) => w.children.map((c) => c.href))
-    expect(hrefs()).toEqual([[obsidianNoteUrl('Tickets/BOXP-768.md')], [obsidianNoteUrl('Projects/a/b.md')]])
+    const unusable = [
+      [obsidianNoteUrl('Tickets/BOXP-768.md'), `${GH}Tickets/BOXP-768.md`],
+      [obsidianNoteUrl('Projects/a/b.md'), `${GH}Projects/a/b.md`],
+    ]
+    expect(hrefs()).toEqual(unusable)
     both()
     refreshNoteLinks(root as unknown as ParentNode, undefined, doc)
     expect(hrefs()).toEqual([
@@ -280,7 +307,7 @@ describe('使えない時', () => {
     setNoteHome(false)
     setBoardHome(false)
     refreshNoteLinks(root as unknown as ParentNode, 'home', doc)
-    expect(hrefs()).toEqual([[obsidianNoteUrl('Tickets/BOXP-768.md')], [obsidianNoteUrl('Projects/a/b.md')]])
+    expect(hrefs()).toEqual(unusable)
   })
   it('setNoteHome・setBoardHome は変わった時だけ true', () => {
     expect(setNoteHome(false)).toBe(false)
