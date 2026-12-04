@@ -179,7 +179,7 @@ run_combo() {
   fakes_only "${tmp}/bin"
   setup "${tr}" "${vault}" "${state}"
   PATH="${tmp}/bin:$PATH" CODEX_TASK_BOARD_TEST_HALT_AT_WRITE="${n}" CODEX_FAKE_HOOK="$(worker_hook "${tr}" "${vault}")" \
-  CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${vault}" "${state}" env >"${tmp}/halt" 2>&1
+    CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${vault}" "${state}" env >"${tmp}/halt" 2>&1
   halt_rc=$?
   # The stop must really happen (the runner halts with 137); otherwise the
   # combination is unverified and must not count as passing.
@@ -234,7 +234,7 @@ for tr in "${transitions[@]}"; do
   fakes_only "${tmp}/bin"
   setup "${tr}" "${tmp}/vault" "${tmp}/state"
   PATH="${tmp}/bin:$PATH" CODEX_TASK_BOARD_TEST_HALT_TRACE="${tmp}/trace" CODEX_FAKE_HOOK="$(worker_hook "${tr}" "${tmp}/vault")" \
-  CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${tmp}/vault" "${tmp}/state" env >"${tmp}/log" 2>&1
+    CODEX_FAKE_MESSAGE="$(worker_message "${tr}")" run_tick "${tmp}/vault" "${tmp}/state" env >"${tmp}/log" 2>&1
   [[ -s "${tmp}/trace" ]] || {
     tail -20 "${tmp}/log"
     exit 2
