@@ -13,6 +13,7 @@ import {
   titleCheck,
   titleDraftApply,
 } from './ticketEdit'
+import { readTicketWide, writeTicketWide } from './ticketWide'
 import {
   canStoreDrafts,
   EDIT_SECTIONS,
@@ -281,7 +282,16 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     readonlyTag = el('board-readonly'),
     band = el('board-band'),
     backBtn = el('board-ticket-back') as HTMLButtonElement,
-    obsidianBtn = el('board-ticket-obsidian') as HTMLAnchorElement
+    obsidianBtn = el('board-ticket-obsidian') as HTMLAnchorElement,
+    wideBtn = el('board-ticket-wide') as HTMLButtonElement
+  // BOXP-1025: 広げる（PC）。端末に覚え、票を開いている間だけ効く（CSS は .board.with-ticket.ticket-wide）。
+  const setWide = (on: boolean) => {
+    panel.classList.toggle('ticket-wide', on)
+    wideBtn.setAttribute('aria-pressed', String(on))
+    wideBtn.textContent = on ? '元の幅へ' : '広げる'
+    wideBtn.title = on ? '列を戻して元の幅で読む' : '列を隠して票を広く読む'
+  }
+  setWide(readTicketWide(browserKV()))
   // BOXP-1017: リンクから開いた時だけ履歴に積む。×・Esc は積んだ分を全部戻る。部屋へ は戻った後に引き出しを開き直さない。
   const nav = new LinkNav(history)
   let toRoom = false
@@ -699,6 +709,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
   function section(name: string, body: string, locked: boolean) {
     const s = document.createElement('section')
     s.className = 'bt-section'
+    s.dataset.section = name
     const h = document.createElement('h3')
     h.textContent = name
     if (locked) {
@@ -792,12 +803,19 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     }
     const dl = document.createElement('dl')
     dl.className = 'bt-fields'
+    // BOXP-1025: 項目ごとに札（div）で包む。dl の中の div は HTML で許される。
+    const chip = (dt: HTMLElement, dd: HTMLElement) => {
+      const d = document.createElement('div')
+      d.className = 'bt-field'
+      d.append(dt, dd)
+      dl.append(d)
+    }
     const field = (k: string, v: string) => {
       const dt = document.createElement('dt')
       dt.textContent = k
       const dd = document.createElement('dd')
       dd.textContent = v
-      dl.append(dt, dd)
+      chip(dt, dd)
     }
     field('列', where.label)
     if (target?.priority) {
@@ -805,7 +823,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
       dt.textContent = '優先度'
       const dd = document.createElement('dd')
       dd.append(prioritySelect(t.id, target, target.priority))
-      dl.append(dt, dd)
+      chip(dt, dd)
     } else field('優先度', t.fields.priority ?? '―')
     field('担当', t.fields.assignee ?? '担当なし')
     field('repo', t.fields.repo ?? '―')
@@ -1419,6 +1437,11 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
   el('board-close').addEventListener('click', close)
   el('board-ticket-close').addEventListener('click', closePane)
   backBtn.addEventListener('click', () => nav.back())
+  wideBtn.addEventListener('click', () => {
+    const on = !panel.classList.contains('ticket-wide')
+    writeTicketWide(browserKV(), on)
+    setWide(on)
+  })
   el('board-reload').addEventListener('click', () => void load())
   for (const b of Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-filter]')))
     b.addEventListener('click', () => {

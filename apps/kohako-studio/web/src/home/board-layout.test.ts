@@ -45,3 +45,84 @@ describe('盤の帯（スマホ）', () => {
     expect(d.top).toBe('auto')
   })
 })
+
+// BOXP-1025: 票の欄の読みやすさ。期待値は kanban-board-spec.md「票の欄の読みやすさ（BOXP-1025）」の表から書く。
+/** media の外（最上位）の規則から、セレクターの宣言を集める（後に書いた規則が勝つ）。 */
+function topDecls(selector: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  let depth = 0,
+    flat = ''
+  for (let i = 0; i < css.length; i++) {
+    const c = css[i]
+    if (c === '@' && depth === 0 && css.startsWith('@media', i)) {
+      let j = css.indexOf('{', i)
+      let d = 0
+      for (; j < css.length; j++) {
+        if (css[j] === '{') d++
+        else if (css[j] === '}' && --d === 0) break
+      }
+      i = j
+      continue
+    }
+    if (c === '{') depth++
+    if (c === '}') depth--
+    flat += c
+  }
+  for (const m of flat.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (!m[1].split(',').some((s) => s.trim() === selector)) continue
+    for (const d of m[2].split(';')) {
+      const k = d.indexOf(':')
+      if (k > 0) out[d.slice(0, k).trim()] = d.slice(k + 1).trim()
+    }
+  }
+  return out
+}
+const html = readFileSync('home.html', 'utf8')
+
+describe('票の欄の読みやすさ（BOXP-1025）', () => {
+  it('PC の欄は盤の中身の半分、468px 以上 760px まで', () => {
+    expect(topDecls('.board-ticket').flex).toBe('0 0 clamp(468px,50%,760px)')
+  })
+  it('広げると列を隠し、欄が盤の中身いっぱい', () => {
+    expect(topDecls('.board.with-ticket.ticket-wide .board-columns').display).toBe('none')
+    expect(topDecls('.board.with-ticket.ticket-wide .board-ticket').flex).toBe('1 1 auto')
+  })
+  it('本文の行は 700px まで、余りは左右に等しく', () => {
+    expect(topDecls('.board-ticket-body')['padding-inline']).toBe('max(20px,calc((100% - 700px) / 2))')
+  })
+  it('本文の字 15px・行間 1.8、題名 20.8px（スマホ 18.6px）', () => {
+    const md = topDecls('.bt-section .md')
+    expect(md['font-size']).toBe('15px')
+    expect(md['line-height']).toBe('1.8')
+    expect(topDecls('.bt-title')['font-size']).toBe('20.8px')
+    expect(mediaDecls('(max-width:720px)', '.bt-title')['font-size']).toBe('18.6px')
+  })
+  it('列・優先度・担当・repo は 1 行に並ぶ札（折り返す）', () => {
+    const f = topDecls('.bt-fields')
+    expect(f.display).toBe('flex')
+    expect(f['flex-wrap']).toBe('wrap')
+    expect(topDecls('.bt-field').display).toBe('inline-flex')
+  })
+  it('Notes は 1 件ずつ囲む', () => {
+    const li = topDecls('.bt-section[data-section="Notes"] .md>ul>li')
+    expect(li.border).toBeTruthy()
+    expect(li['border-radius']).toBeTruthy()
+  })
+  it('スマホで票を開いている間は盤の頭を隠し、シートを上の帯のすぐ下（盤の上端）から出す', () => {
+    expect(mediaDecls('(max-width:720px)', '.board.with-ticket .board-head').display).toBe('none')
+    expect(mediaDecls('(max-width:720px)', '.board.with-ticket .board-ticket').inset).toBe('0')
+  })
+  it('広げる はスマホでは出さない', () => {
+    expect(mediaDecls('(max-width:720px)', '.bt-wide').display).toBe('none')
+  })
+  it('頭の 広げる は Obsidianで開く の左、押していない状態で始まる', () => {
+    const head = /<div class="board-ticket-head">(.*?)<\/div>/.exec(html)?.[1] ?? ''
+    const wide = head.indexOf('id="board-ticket-wide"'),
+      ob = head.indexOf('id="board-ticket-obsidian"')
+    expect(wide).toBeGreaterThan(0)
+    expect(wide).toBeLessThan(ob)
+    expect(head).toMatch(
+      /<button id="board-ticket-wide" type="button" class="[^"]*bt-wide[^"]*" aria-pressed="false"[^>]*>広げる<\/button>/,
+    )
+  })
+})
