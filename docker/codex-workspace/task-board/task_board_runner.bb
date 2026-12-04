@@ -2386,7 +2386,9 @@
                             :budget-exhausted? :gate-budget :low-priority-findings :blocking-findings
                             :review-judgment-failure :review-judgment-ids :review-criteria
                             ;; BOXP-935: reviewed head (SHA) and the history breakdown (counts only).
-                            :head :review-history]))
+                            :head :review-history
+                            ;; BOXP-1034: per PR {:count :ids :path} of an Owner-accepted pass.
+                            :owner-accepted]))
 
 (defn review-judgment-ids
   "BOXP-984: the Hn named by an invalid-output gate, kept only when Hn-shaped."
@@ -5367,6 +5369,96 @@
   [line]
   (str/replace-first (str line) review-finding-tag-re "$1"))
 
+;; ---------------------------------------------------------------------------
+;; BOXP-1034: P0/P1 findings the Owner accepted
+;; (spec: Projects/task-board-review-owner-acceptance/spec.md in the vault)
+;;
+;; The review keeps reporting a P0 the Owner already accepted (the v3 wording
+;; never lowers S1-S4 for ticket context), so the gate stopped on the same head
+;; again and again. Only an Owner-path 【承認】 the commands wrote and sealed may
+;; carry `所見受容: owner/repo#N@<head> <file>`; a blocking finding is accepted
+;; only for that PR, a reviewed head starting with <head>, that file, and when it
+;; is tagged [prior:Hn] only, every Hn seen at the same head in the same file.
+;; The gate passes only when every P0/P1 is accepted; nothing else changes.
+
+(def owner-acceptance-token-re
+  #"所見受容[:：][ \t]*([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)@([0-9a-fA-F]{7,40})(?![0-9a-zA-Z])[ \t]+(\S+)")
+
+(defn owner-accepted-findings-basis
+  "Every `所見受容:` token of a usable Owner approval in the ticket's Conditions:
+  [{:cd :pr :head :file}]. Usable as for `handoff-basis`: the ticket is sealed, the
+  item has no condition or seal problem, it is an 【承認】 from the Owner path with
+  the Owner's reply. Anything else (constraints, cancelled, hand-edited, Notes) is
+  never a basis."
+  [text]
+  (if-not (and @todo-module-loaded? (string? text))
+    []
+    (let [parse (resolve 'task-board-todos/parse-conditions)
+          problems (resolve 'task-board-todos/condition-problems)
+          seal-problems (resolve 'task-board-todos/seal-problems)
+          sealed (resolve 'task-board-todos/sealed)
+          owner-path? (resolve 'task-board-todos/owner-derived?)
+          owner-reply? (resolve 'task-board-todos/owner-reply?)
+          conditions (parse text)]
+      (if-not (sealed text)
+        []
+        (let [bad (set (map #(first (str/split % #":" 2))
+                            (concat (problems conditions) (seal-problems text conditions))))]
+          (vec (for [c conditions
+                     :when (and (= :approval (:kind c)) (owner-path? c) (owner-reply? c)
+                                (not (contains? bad (:id c))))
+                     [_ repo number h file] (re-seq owner-acceptance-token-re (str (:text c)))
+                     :let [pr (canonical-pr-id (str "https://github.com/" repo "/pull/" number))]
+                     :when pr]
+                 {:cd (:id c) :pr pr :head (str/lower-case h) :file (review-finding-file file)})))))))
+
+(defn- head-compatible? [a b]
+  (let [a (some-> a str str/lower-case) b (some-> b str str/lower-case)]
+    (boolean (and (review-history-sha a) (review-history-sha b)
+                  (or (str/starts-with? a b) (str/starts-with? b a))))))
+
+(defn owner-accepted-findings
+  "Pure. nil unless there is at least one blocking finding and every one of them is
+  accepted by `basis` (spec rules 2-3); otherwise {:ids [CD..] :items [{:finding :cd :token}]}."
+  [{:keys [pr-url head blocking history basis]}]
+  (let [pr (canonical-pr-id pr-url)
+        head (some-> (review-history-sha head) str/lower-case)
+        hist (into {} (for [r (:runs history) i (:items r)] [(:id i) (assoc i :head (:head r))]))
+        accept-one (fn [f]
+                     (let [ffile (review-finding-file (:location f))
+                           desc (str (:description f))
+                           tags (review-finding-prior-tags desc)]
+                       (when (and (seq tags)
+                                  (not (re-find #"^\s*(?:\[prior:H[1-9][0-9]*\]\s*)*\[new:" desc)))
+                         (some (fn [b]
+                                 (when (and (= pr (:pr b))
+                                            (str/starts-with? head (:head b))
+                                            (= ffile (:file b))
+                                            (every? (fn [t]
+                                                      (when-let [h (hist t)]
+                                                        (and (head-compatible? head (:head h))
+                                                             (= (:file b) (review-finding-file (:location h))))))
+                                                    tags))
+                                   {:finding f :cd (:cd b)
+                                    :token (str (:pr b) "@" (:head b) " " (:file b))}))
+                               basis))))]
+    (when (and pr head (seq blocking) (seq basis))
+      (let [accepted (map accept-one blocking)]
+        (when (every? some? accepted)
+          {:ids (vec (distinct (map :cd accepted))) :items (vec accepted)})))))
+
+(defn owner-accepted-findings-for-ticket
+  "The acceptance for a blocking review of `pr-url`, read from the ticket as it
+  stands now; nil when there is none or the ticket cannot be read (fail-closed)."
+  [ticket-id pr-url head blocking history]
+  (try
+    (when (and (seq (str ticket-id)) (fs/regular-file? (ticket-path ticket-id)))
+      (owner-accepted-findings {:pr-url pr-url :head head :blocking blocking :history history
+                                :basis (owner-accepted-findings-basis (slurp (str (ticket-path ticket-id))))}))
+    (catch Exception e
+      (log! (str "owner acceptance: unreadable, not used: " (.getMessage e)))
+      nil)))
+
 (defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head base]}]]
   (let [{diff :diff head :head} (review-diff-at-head pr-url head base)
         artifact-base (codex-review-artifact-base pr-url)
@@ -5474,7 +5566,22 @@
                      :low-priority-findings low-info
                      :message (str "codex review reported only non-blocking low-priority findings (P2/P3/nit): " (count low) "; kept for reference in " review-path)}
           :blocking (let [path (fs/path run-dir (str artifact-base "-blocking.md"))
-                          lines (mapv :line blocking)]
+                          lines (mapv :line blocking)
+                          ;; BOXP-1034: every P0/P1 accepted by the Owner for this PR, head and file.
+                          accepted (owner-accepted-findings-for-ticket ticket-id pr-url head blocking history)]
+                      (if accepted
+                        (let [apath (fs/path run-dir (str artifact-base "-owner-accepted.md"))]
+                          (spit (str apath)
+                                (str "Blocking codex review findings (P0/P1) accepted by the Owner (BOXP-1034; the findings remain, they are not resolved):\n"
+                                     "PR: " pr-url "\nhead: " head "\n"
+                                     (str/join "" (map #(str (:line (:finding %)) "\n  accepted by " (:cd %) " (" (:token %) ")\n")
+                                                       (:items accepted)))))
+                          {:ok? true :url pr-url :gate-results [["codex-review" "pass"]]
+                           :owner-accepted {:count (count blocking) :ids (:ids accepted) :path (str apath)}
+                           :low-priority-findings low-info
+                           :message (str "codex review reported " (count blocking) " blocking finding(s) (P0/P1), every one accepted by the Owner ("
+                                         (str/join ", " (:ids accepted)) ") for this PR, head and file; kept in " apath)})
+                      (do
                       (spit (str path) (str "Blocking codex review findings (P0/P1):\n" (str/join "\n" lines) "\n"))
                       {:ok? false :gate :codex-review :failure-kind :findings :url pr-url :retryable? true
                        :fingerprint-key (str/join "\n" (sort (distinct (map review-finding-identity lines))))
@@ -5485,7 +5592,7 @@
                        :blocking-items (mapv #(select-keys % [:severity :location :description]) blocking)
                        :low-priority-findings low-info
                        :message (str "codex review reported " (count blocking) " blocking finding(s) (P0/P1): " (str/join " " lines)
-                                     (when (pos? (count low)) (str "; " (count low) " low-priority finding(s) (P2/P3/nit) are non-blocking and excluded from the retry instruction")))})
+                                     (when (pos? (count low)) (str "; " (count low) " low-priority finding(s) (P2/P3/nit) are non-blocking and excluded from the retry instruction")))})))
           :invalid {:ok? false :gate :codex-review :failure-kind :invalid-output :url pr-url :retryable? false
                     :review-judgment-failure (name reason)
                     ;; BOXP-984: which Hn (validated shape only).
@@ -5531,7 +5638,11 @@
                             (pos? (:gaps history-breakdown))
                             (conj (str "過去レビュー証跡の欠落 " (:gaps history-breakdown) " 件 (" history-path ")"))
                             history-write-failed?
-                            (conj (str "過去レビュー履歴ファイルを書けなかった (" history-path " または資料束の review-history.md)")))]
+                            (conj (str "過去レビュー履歴ファイルを書けなかった (" history-path " または資料束の review-history.md)"))
+                            ;; BOXP-1034: an Owner-accepted pass is always visible.
+                            (:owner-accepted r)
+                            (conj (str "本人受容の P0/P1 " (get-in r [:owner-accepted :count]) " 件 ("
+                                       (str/join ", " (get-in r [:owner-accepted :ids])) "; " (get-in r [:owner-accepted :path]) ")")))]
                 (cond-> (update r :message str (when-not (:error ctx) context-note) history-note
                                 (str/join "" (map #(str " " % ".") notes)))
                   (and (:ok? r) (seq notes)) (assoc :pass-notes notes)))))))
@@ -5567,7 +5678,9 @@
   [run-dir last-message & [ticket-id]]
   ;; BOXP-943 (spec rule 8): the breakdown of every review that ran, attached once at
   ;; the single exit below whichever branch (or exception) ends the gate.
-  (let [histories (atom nil)]
+  (let [histories (atom nil)
+        ;; BOXP-1034: PRs whose review passed only through the Owner's acceptance.
+        owner-accepted (atom {})]
    (cond-> (try
     ;; BOXP-952 (spec rule 8): one spelling per PR from the entry on.
     (let [pr-urls (vec (distinct (map normalize-pr-url (github-pr-urls last-message))))]
@@ -5619,6 +5732,7 @@
                                                                   :base (:base pr-state)})
                                {:ok? true :reviewed-head nil :gate-results []})
                       _ (when (:review-history review) (swap! histories assoc pr-url (:review-history review)))
+                      _ (when (and (:ok? review) (:owner-accepted review)) (swap! owner-accepted assoc pr-url (:owner-accepted review)))
                       ;; BOXP-935: the head the reviewed diff was confirmed for (nil when a
                       ;; push came in and it did not settle), never the earlier read.
                       head (if (contains? review :reviewed-head) (:reviewed-head review) head0)
@@ -5704,7 +5818,8 @@
        :gate :pr-gate
        :retryable? false
        :message (.getMessage e)}))
-     (some? @histories) (assoc :review-history @histories))))
+     (some? @histories) (assoc :review-history @histories)
+     (seq @owner-accepted) (assoc :owner-accepted @owner-accepted))))
 
 (defn fable-model-args []
   ;; Fable runs via the `claude` CLI. Model defaults to claude CLI's built-in default
@@ -7201,7 +7316,23 @@
   unresolved record {:id :kind} of this ticket."
   [ticket-id run-id g prior]
   (let [heads (or (:checked-pr-heads g) {})
+        ;; BOXP-1034: a PR that passed only through the Owner's acceptance is
+        ;; recorded as accepted (its findings remain), never as resolved.
+        accepted (for [u (:checked-pr-urls g)
+                       :let [a (get-in g [:owner-accepted u])]
+                       :when a
+                       :let [p (get prior u)
+                             h (get heads u)
+                             prior-id (when (#{:blocking :unavailable} (:kind p)) (:id p))
+                             id (review-findings-id ["owner-accepted" u h (str/join "," (:ids a)) (or prior-id "")])]]
+                   {:id id :kind :resolved :pr-url u :prior-id prior-id
+                    :note (str "review-findings:" id " レビュー本人受容で通過 PR " u " head " (review-findings-short-head h)
+                               " run " run-id ": "
+                               (if prior-id (str "前回の所見 " prior-id " は解消していないが、") "")
+                               "P0/P1 " (:count a) "件は本人受容（" (str/join ", " (map #(review-findings-text % 16) (:ids a)))
+                               "）の PR・head・ファイルの範囲内で gate 通過（所見は残る）; 証跡 " (:path a))})
         resolved (for [u (:checked-pr-urls g)
+                       :when (not (get-in g [:owner-accepted u]))
                        :let [p (get prior u)]
                        :when (#{:blocking :unavailable} (:kind p))
                        :let [h (get heads u)
@@ -7259,7 +7390,7 @@
               {:id id :kind :low-only :pr-url u
                :note (str "review-findings:" id " レビュー非ブロッキング所見 PR " u " head " (review-findings-short-head h)
                           " run " run-id ": P2/P3/nit " n "件（gate 通過・対応は任意）; 証跡 " (str/join ", " paths))})]
-    (vec (concat resolved (keep identity [failed]) low))))
+    (vec (concat accepted resolved (keep identity [failed]) low))))
 
 ;; Records whose Notes write and pending-file write both failed. Kept for the
 ;; life of the process and retried by every flush. They are part of the
@@ -7294,12 +7425,14 @@
 ;; resolution made from them is queued behind them (FIFO), and whenever the
 ;; pending file is written the memory records move into it in the same write.
 (def review-findings-line-re
-  #"^- [^:]+: review-findings:([0-9a-f]{12}) (レビュー未解決所見|レビュー所見を取得できず（実指摘なしではない）|レビュー所見解消|レビュー非ブロッキング所見) PR (\S+) ")
+  #"^- [^:]+: review-findings:([0-9a-f]{12}) (レビュー未解決所見|レビュー所見を取得できず（実指摘なしではない）|レビュー所見解消|レビュー本人受容で通過|レビュー非ブロッキング所見) PR (\S+) ")
 
 (def review-findings-label-kind
   {"レビュー未解決所見" :blocking
    "レビュー所見を取得できず（実指摘なしではない）" :unavailable
    "レビュー所見解消" :resolved
+   ;; BOXP-1034: closes the unresolved record like a resolution.
+   "レビュー本人受容で通過" :resolved
    "レビュー非ブロッキング所見" :low-only})
 
 (defn review-findings-note-steps
