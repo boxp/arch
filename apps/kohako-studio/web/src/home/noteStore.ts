@@ -52,7 +52,8 @@ export function browserKV(): KV | null {
 }
 
 export function noteStore(kv: KV | null, page: string, now: () => number = Date.now) {
-  let ok = kv !== null
+  // 自分の鍵への最後の書き込みが失敗した票（票ごとに覚える。別の票の成功では戻さない）。
+  const failed = new Set<string>()
   const own = (ticket: string) => noteKey(ticket, page)
   /** 自分の鍵へ欄の文の全体を書く。空なら自分の鍵を消す。書けなければ false。 */
   function save(ticket: string, text: string, opId?: string): boolean {
@@ -64,10 +65,10 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
         if (opId) v.opId = opId
         kv.setItem(own(ticket), JSON.stringify(v))
       }
-      ok = true
+      failed.delete(ticket)
       return true
     } catch {
-      ok = false
+      failed.add(ticket)
       return false
     }
   }
@@ -88,16 +89,28 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
     }
     return out.sort((a, b) => a.at - b.at || a.key.localeCompare(b.key))
   }
-  /** 欄に入れる。先に自分の鍵へ書いてから相手の鍵を消す。 */
+  /** 並べた時から、その鍵の値（文・操作ID・時刻）が変わっていないか（別タブが書き足した・消した時は false）。 */
+  function unchanged(r: NoteRecord): boolean {
+    if (!kv) return false
+    let cur: NoteRecord | null
+    try {
+      cur = parse(r.key, kv.getItem(r.key))
+    } catch {
+      return false
+    }
+    return !!cur && cur.text === r.text && cur.opId === r.opId && cur.at === r.at
+  }
+  /** 欄に入れる。押した時の値を確かめ、先に自分の鍵へ書いてから相手の鍵を消す。 */
   function adopt(
     ticket: string,
     r: NoteRecord,
     field: string,
-  ): { ok: true; text: string; opId?: string } | { ok: false } {
+  ): { ok: true; text: string; opId?: string } | { ok: false; stale: boolean } {
+    if (!unchanged(r)) return { ok: false, stale: true }
     const text = field ? `${field}\n${r.text}` : r.text
-    if (text.length > MAX) return { ok: false }
+    if (text.length > MAX) return { ok: false, stale: false }
     const opId = field ? undefined : r.opId
-    if (!save(ticket, text, opId)) return { ok: false }
+    if (!save(ticket, text, opId)) return { ok: false, stale: false }
     try {
       kv?.removeItem(r.key)
     } catch {
@@ -105,13 +118,16 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
     }
     return opId ? { ok: true, text, opId } : { ok: true, text }
   }
-  /** 本人が捨てた 1 件の鍵だけを消す。 */
-  function discard(r: NoteRecord) {
+  /** 本人が捨てた 1 件の鍵だけを消す。並べた時から変わっていれば消さず false。 */
+  function discard(r: NoteRecord): boolean {
+    if (!unchanged(r)) return false
     try {
       kv?.removeItem(r.key)
+      return true
     } catch {
       // 消せなければ残る。
+      return false
     }
   }
-  return { save, others, adopt, discard, ok: () => ok }
+  return { save, others, adopt, discard, ok: () => kv !== null && failed.size === 0 }
 }

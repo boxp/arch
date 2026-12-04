@@ -212,6 +212,7 @@ export function noteDraftAfter(
   return text ? { ticket, text } : null
 }
 /** ページを離れる前に確かめるか。端末に保存できている時は確かめない（文は保存領域に残る）。保存できない時だけ、どれかの票に空でない下書きがあるか、メモを送信中なら確かめる。 */
+const STALE_LEFT = '別のタブで書き換えられていました。最新を表示しています'
 export function leaveNeedsConfirm(drafts: ReadonlyMap<string, string>, sending: boolean, stored: boolean): boolean {
   if (stored) return false
   if (sending) return true
@@ -777,6 +778,11 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       put.addEventListener('click', () => {
         if (area.readOnly) return
         const res = store.adopt(id, rec, area.value)
+        if (!res.ok && res.stale) {
+          showBand(STALE_LEFT, true)
+          renderLeft()
+          return
+        }
         if (!res.ok) {
           showBand(store.ok() ? '欄が長くなりすぎるため入れられません' : '欄に入れられませんでした', true)
           warn.hidden = store.ok()
@@ -792,7 +798,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; now?: () =>
       drop.type = 'button'
       drop.textContent = '捨てる'
       drop.addEventListener('click', () => {
-        store.discard(rec)
+        // 並べた時から別のタブで書き換えられていれば消さない（新しい文を失わない）。
+        if (!store.discard(rec)) showBand(STALE_LEFT, true)
         renderLeft()
       })
       li.append(t, put, drop)

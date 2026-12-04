@@ -131,6 +131,54 @@ describe('端末への保存: 欄に入れる・捨てる', () => {
   })
 })
 
+describe('端末への保存: 押した時に今の値を確かめる', () => {
+  it('Q が P の文を並べた後に P が書き足す → Q の「欄に入れる」は入れず、P の鍵は新しい文のまま', () => {
+    const kv = new Mem()
+    const p = noteStore(kv, 'P')
+    p.save(A, '見たよ')
+    const q = noteStore(kv, 'Q')
+    const shown = must(q.others(A)[0])
+    p.save(A, '見たよ 次も')
+    const res = q.adopt(A, shown, '')
+    expect(res.ok).toBe(false)
+    expect(res.ok === false && res.stale).toBe(true)
+    expect(kv.getItem(noteKey(A, 'Q'))).toBeNull()
+    expect(q.others(A).map((r) => r.text)).toEqual(['見たよ 次も'])
+  })
+  it('同じく「捨てる」も消さない', () => {
+    const kv = new Mem()
+    const p = noteStore(kv, 'P')
+    p.save(A, '見たよ')
+    const q = noteStore(kv, 'Q')
+    const shown = must(q.others(A)[0])
+    p.save(A, '見たよ 次も')
+    expect(q.discard(shown)).toBe(false)
+    expect(q.others(A).map((r) => r.text)).toEqual(['見たよ 次も'])
+  })
+  it('並べた時から変わっていなければ入れる・捨てる', () => {
+    const kv = new Mem()
+    noteStore(kv, 'P').save(A, '見たよ')
+    const q = noteStore(kv, 'Q')
+    expect(q.discard(must(q.others(A)[0]))).toBe(true)
+    expect(q.others(A)).toEqual([])
+  })
+})
+
+describe('端末への保存: 保存できたかは票ごと', () => {
+  it('容量切れで票 A が失敗 → 票 B の鍵を消せても ok に戻らない。A が書けた時だけ戻る', () => {
+    const kv = new Mem()
+    const p = noteStore(kv, 'p')
+    p.save(B, 'び')
+    kv.failSet = true
+    expect(p.save(A, 'あ'.repeat(100))).toBe(false)
+    expect(p.save(B, '')).toBe(true)
+    expect(p.ok()).toBe(false)
+    kv.failSet = false
+    expect(p.save(A, 'あ')).toBe(true)
+    expect(p.ok()).toBe(true)
+  })
+})
+
 describe('端末への保存: 保存できない時', () => {
   it('setItem の例外は false を返し、ok が false になる（注意を出す）', () => {
     const kv = new Mem()
