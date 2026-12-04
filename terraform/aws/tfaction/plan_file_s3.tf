@@ -92,7 +92,12 @@ resource "aws_s3_bucket_policy" "plan_file" {
   policy = templatefile("${path.module}/policies/plan_file_bucket_policy.json.tftpl", {
     bucket         = aws_s3_bucket.plan_file.id
     apply_role_arn = module.aws.aws_iam_role_terraform_apply_arn
-    plan_role_arn  = module.aws.aws_iam_role_terraform_plan_arn
+    # BOXP-991 TD-02 (spec section 13, stage P1-P2): the old and the new plan role
+    # write plan files. Stage P3 removes the old role.
+    plan_role_arns = [
+      module.aws.aws_iam_role_terraform_plan_arn,
+      aws_iam_role.terraform_plan_v2.arn,
+    ]
   })
 
   depends_on = [aws_s3_bucket_public_access_block.plan_file]

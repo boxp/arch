@@ -36,7 +36,7 @@
       "Resource": "arn:aws:s3:::${bucket}/*",
       "Condition": {
         "ArnNotEquals": {
-          "aws:PrincipalArn": "${plan_role_arn}"
+          "aws:PrincipalArn": ${jsonencode(plan_role_arns)}
         }
       }
     }
