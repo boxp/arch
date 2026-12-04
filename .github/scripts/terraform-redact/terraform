@@ -25,6 +25,11 @@
 #         by the marker (refresh, creation and destroy lines print it as the resource id),
 #         and a block whose header is `resource|data "aws_iam_access_key"` is redacted to its
 #         closing brace like a) (fail-closed for every attribute of that type).
+#      d) BOXP-1014 R2 (Access service token rotation): on every line, a Cloudflare Access
+#         service token client ID (32 lower-case hex characters followed by ".access", also
+#         inside a longer word) is replaced by the marker, and a block whose header is
+#         `resource|data "cloudflare_zero_trust_access_service_token"` (or the old
+#         "cloudflare_access_service_token") is redacted to its closing brace like a).
 #      Other lines are unchanged.
 #   R2 terraform's exit code is returned unchanged.
 #   R3 Other subcommands and -json output are exec'd unchanged (stdin, stdout, exit code).
@@ -90,17 +95,22 @@ redact() {
       # AKIA|ASIA + 16 of [A-Z0-9], written without {n} intervals for every awk.
       keyre = "(AKIA|ASIA)"
       for (k = 0; k < 16; k++) keyre = keyre "[A-Z0-9]"
+      # Cloudflare Access service token client ID: 32 hex characters + ".access".
+      cidre = ""
+      for (k = 0; k < 32; k++) cidre = cidre "[0-9a-f]"
+      cidre = cidre "\\.access"
     }
     {
       line = $0
       gsub(keyre, mark, line)
+      gsub(cidre, mark, line)
       # Header of a tunnel resource/data block (plan, refresh, drift notes and state show).
       if (match(line, /^[ \t]*([-+~<=\/]+[ \t]+)?(resource|data)[ \t]+"[^"]*"/)) {
         head = substr(line, RSTART, RLENGTH)
         type = head
         sub(/^[^"]*"/, "", type)
         sub(/"$/, "", type)
-        if (type ~ /^(cloudflare_zero_trust_tunnel_cloudflared|cloudflare_tunnel|aws_iam_access_key)$/ && line ~ /\{[ \t]*$/) {
+        if (type ~ /^(cloudflare_zero_trust_tunnel_cloudflared|cloudflare_tunnel|aws_iam_access_key|cloudflare_zero_trust_access_service_token|cloudflare_access_service_token)$/ && line ~ /\{[ \t]*$/) {
           inblock = 1
           kw = head
           sub(/(resource|data)[ \t]+".*$/, "", kw)

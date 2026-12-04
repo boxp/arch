@@ -6,7 +6,8 @@
 #      opened_at, conns_active_at or conns_inactive_at elsewhere,
 #      on stdout or stderr, whatever the value's format (fractional seconds,
 #      IPv6, old -> new, quoted key), and no AWS access key ID (AKIA/ASIA) on any line nor
-#      any value inside an aws_iam_access_key block (R1c); every other line is unchanged.
+#      any value inside an aws_iam_access_key block (R1c), and no Access service token client
+#      ID nor any value inside an Access service token block (R1d); every other line is unchanged.
 #   R2 the exit code of terraform is kept (plan -detailed-exitcode returns 2).
 #   R3 every other subcommand, and any -json output, is passed through byte for byte
 #      with stdin (state pull/push, show -json, version, init ...).
@@ -311,6 +312,57 @@ printf '%s\n' "$key_text" >"$tmp/err"
 run_filter 0 apply
 expect "F10 access key IDs and aws_iam_access_key blocks are redacted (stdout)" "$key_want" "$out_got"
 expect "F10 access key IDs and aws_iam_access_key blocks are redacted (stderr)" "$key_want" "$err_got"
+: >"$tmp/err"
+
+# F11 (R1d): a Cloudflare Access service token client ID (32 hex characters + ".access") is
+# redacted on any line, and a cloudflare_zero_trust_access_service_token (or the old
+# cloudflare_access_service_token) block is redacted to its closing brace whatever the
+# attribute; other text is unchanged. The IDs are made up for the test.
+st_text='cloudflare_zero_trust_access_service_token.github_actions: Refreshing state... [id=00000000-0000-4000-8000-000000000001]
+  + note = "x0123456789abcdef0123456789abcdef.accessx"
+  # cloudflare_zero_trust_access_service_token.codex_workspace_warp will be destroyed
+  - resource "cloudflare_zero_trust_access_service_token" "codex_workspace_warp" {
+      - account_id    = "0123456789abcdef0123456789abcdef" -> null
+      - client_id     = "fedcba9876543210fedcba9876543210.access" -> null
+      - client_secret = (sensitive value) -> null
+      - duration      = "8760h" -> null
+      - expires_at    = "2027-12-04T00:00:00Z" -> null
+      - name          = "Codex workspace WARP enrollment" -> null
+    }
+  + resource "cloudflare_access_service_token" "old" {
+      + client_id = (known after apply)
+      + name      = "old"
+    }
+  + resource "aws_ssm_parameter" "p" {
+      + name  = "bastion-cf-access-client-id"
+      + value = (sensitive value)
+    }
+0123456789abcdef0123456789abcdef.accessible 0123.access'
+st_want='cloudflare_zero_trust_access_service_token.github_actions: Refreshing state... [id=00000000-0000-4000-8000-000000000001]
+  + note = "x(redacted by BOXP-1014)x"
+  # cloudflare_zero_trust_access_service_token.codex_workspace_warp will be destroyed
+  - resource "cloudflare_zero_trust_access_service_token" "codex_workspace_warp" {
+      - account_id    = (redacted by BOXP-1014)
+      - client_id     = (redacted by BOXP-1014)
+      - client_secret = (redacted by BOXP-1014)
+      - duration      = (redacted by BOXP-1014)
+      - expires_at    = (redacted by BOXP-1014)
+      - name          = (redacted by BOXP-1014)
+    }
+  + resource "cloudflare_access_service_token" "old" {
+      + client_id = (redacted by BOXP-1014)
+      + name      = (redacted by BOXP-1014)
+    }
+  + resource "aws_ssm_parameter" "p" {
+      + name  = "bastion-cf-access-client-id"
+      + value = (sensitive value)
+    }
+(redacted by BOXP-1014)ible 0123.access'
+printf '%s\n' "$st_text" >"$tmp/out"
+printf '%s\n' "$st_text" >"$tmp/err"
+run_filter 0 plan
+expect "F11 Access service token client IDs and blocks are redacted (stdout)" "$st_want" "$out_got"
+expect "F11 Access service token client IDs and blocks are redacted (stderr)" "$st_want" "$err_got"
 : >"$tmp/err"
 
 if ((failures > 0)); then
