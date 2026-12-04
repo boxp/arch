@@ -254,3 +254,63 @@ describe('validateApply section（本文の節）', () => {
     expect(validateApply({ ...base, to: 'あ'.repeat(8000) }).ok).toBe(true)
   })
 })
+
+// 段 2b-2b: 起票。期待値は仕様ノート「段 2b-2b: 起票」の例から作る。
+describe('validateApply create（起票）', () => {
+  const base = { op: 'create', op_id: 'op-c000001', lane: 'Ready', title: '合成の新しい票', priority: 'high' }
+  it('決まった項目だけを、題名と Summary の前後の空白を除いて送る', () => {
+    expect(validateApply({ ...base, summary: '\n 要約 \n', assignee: 'claude-opus', x: 1 })).toEqual({
+      ok: true,
+      body: {
+        op: 'create',
+        op_id: 'op-c000001',
+        lane: 'Ready',
+        title: '合成の新しい票',
+        priority: 'high',
+        summary: '要約',
+      },
+    })
+    expect(validateApply({ ...base, title: '  合成  ' })).toMatchObject({
+      ok: true,
+      body: { title: '合成', summary: '' },
+    })
+    for (const lane of ['Backlog', 'Ready', 'Blocked']) expect(validateApply({ ...base, lane }).ok, lane).toBe(true)
+    for (const p of ['critical', 'high', 'medium', 'low'])
+      expect(validateApply({ ...base, priority: p }).ok, p).toBe(true)
+    expect(validateApply({ ...base, title: 'a]b\\c' }).ok).toBe(true)
+    expect(validateApply({ ...base, title: 'あ'.repeat(120) }).ok).toBe(true)
+    expect(validateApply({ ...base, summary: '### 小見出し\n本文' }).ok).toBe(true)
+  })
+  it('作業中・Waiting・Done は lane_locked', () => {
+    for (const lane of ['In Progress', 'Waiting', 'Done'])
+      expect(validateApply({ ...base, lane })).toEqual({ ok: false, reason: 'lane_locked' })
+  })
+  it('形の違いは送らない（bad_request）', () => {
+    const bad = { ok: false, reason: 'bad_request' }
+    for (const lane of ['Draft', 'Archive', 'Review', undefined])
+      expect(validateApply({ ...base, lane }), String(lane)).toEqual(bad)
+    for (const title of ['a::b', '[[x', 'x]]', 'a|b', '', '   ', 'あ'.repeat(121), 'a\u0007', 1])
+      expect(validateApply({ ...base, title }), String(title).slice(0, 10)).toEqual(bad)
+    expect(validateApply({ ...base, priority: 'urgent' })).toEqual(bad)
+    for (const summary of ['## 節', 'a\n# BOXP-1: 偽', 'kohako-home op:x', 'a\u0007', 'a\r\nb', 'あ'.repeat(8001), 1])
+      expect(validateApply({ ...base, summary }), String(summary).slice(0, 10)).toEqual(bad)
+  })
+})
+
+describe('createKanbanApply create の応答', () => {
+  const TOKEN = 'synthetic-token-0123456789'
+  const runner = (body: unknown) => async () => new Response(JSON.stringify(body), { status: 200 })
+  const req = { op: 'create', op_id: 'op-c000001', lane: 'Ready', title: '合成', priority: 'medium' }
+  it('ticket は BOXP-数字 の形の時だけ返す', async () => {
+    const ok = { op_id: 'op-c000001', result: 'applied', replayed: false, ticket: 'BOXP-7006' }
+    expect((await createKanbanApply({ url: 'u', token: TOKEN, fetch: runner(ok) as never })?.apply(req))?.body).toEqual(
+      ok,
+    )
+    for (const ticket of ['../x', 'BOXP-x', 7006]) {
+      const r = await createKanbanApply({ url: 'u', token: TOKEN, fetch: runner({ ...ok, ticket }) as never })?.apply(
+        req,
+      )
+      expect(r?.body, String(ticket)).toEqual({ op_id: 'op-c000001', result: 'applied', replayed: false })
+    }
+  })
+})
