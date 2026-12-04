@@ -220,14 +220,17 @@ it('renders ticket links without opening a new tab', () => {
   })
   const doc = { createDocumentFragment: () => make('fragment'), createElement: make } as unknown as Document
   const fragment = renderMarkdown('BOXP-590', doc) as unknown as Element
-  const link = fragment.children[0].children[0].children[0]
+  const wrap = fragment.children[0].children[0],
+    link = wrap.children[0]
+  // BOXP-1017 段 2: 家の中の行き先が使えない時は、名前だけが Obsidian へのリンク（札も横のボタンも無い）。
+  expect(wrap.children).toHaveLength(1)
   expect(link).toMatchObject({
     tag: 'a',
     className: 'obsidian-note',
     href: 'obsidian://open?vault=BOXP&file=Tickets%2FBOXP-590.md',
   })
   expect(link).not.toHaveProperty('target')
-  expect(link.children[1].textContent).toBe('Obsidianで開く')
+  expect(link.children.map((c) => c.textContent)).toEqual(['BOXP-590'])
 })
 
 it('links inside bold text as Task Board notifications write them', () => {

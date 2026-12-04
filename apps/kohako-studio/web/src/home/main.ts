@@ -40,6 +40,7 @@ import {
 import { chatEntries } from './chatlog'
 import { TouchBubble } from './touch-bubble'
 import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './markdown'
+import { initNotePreview } from './notepreview'
 import { initBoard } from './board'
 import './board.css'
 import { initInbox, noticeChoiceValues, noticeChoices, type Item as InboxItem } from './inbox'
@@ -226,16 +227,16 @@ const voiceSelect = el<HTMLSelectElement>('pref-voice'),
   volumeInput = el<HTMLInputElement>('pref-volume'),
   volumeValue = el('pref-volume-value')
 const subtleBox = el<HTMLInputElement>('pref-subtle')
-// BOXP-879: ノートリンクの主リンク（Obsidian / GitHub）。この端末だけの既定で、変えたら表示済みのリンクも描き直す。
+// BOXP-1017 段 2: 票とノートの名前を押した時の開き方（家の中／Obsidian）。この端末だけの既定で、変えたら表示済みのリンクも描き直す。
 const noteOpenSelect = el<HTMLSelectElement>('pref-note-open')
-let shownNoteOpen = prefs.noteOpen
-setNoteOpen(prefs.noteOpen)
+let shownNoteOpen = prefs.noteTarget
+setNoteOpen(prefs.noteTarget)
 function applyNoteOpen() {
-  noteOpenSelect.value = prefs.noteOpen
-  if (shownNoteOpen === prefs.noteOpen) return
-  shownNoteOpen = prefs.noteOpen
-  setNoteOpen(prefs.noteOpen)
-  refreshNoteLinks(document, prefs.noteOpen)
+  noteOpenSelect.value = prefs.noteTarget
+  if (shownNoteOpen === prefs.noteTarget) return
+  shownNoteOpen = prefs.noteTarget
+  setNoteOpen(prefs.noteTarget)
+  refreshNoteLinks(document, prefs.noteTarget)
 }
 function applyPrefs() {
   for (const [key, box] of prefBoxes) box.checked = prefs[key] as boolean
@@ -278,7 +279,7 @@ subtleBox.addEventListener('change', () => {
   applyPrefs()
 })
 noteOpenSelect.addEventListener('change', () => {
-  prefs = { ...prefs, noteOpen: noteOpenSelect.value === 'github' ? 'github' : 'obsidian' }
+  prefs = { ...prefs, noteTarget: noteOpenSelect.value === 'obsidian' ? 'obsidian' : 'home' }
   applyPrefs()
 })
 systemReduce.addEventListener?.('change', applyPrefs)
@@ -349,8 +350,8 @@ function syncLocationPref(): boolean {
 addEventListener('storage', (e) => {
   if (e.key !== PREFS_KEY && e.key !== null) return
   syncLocationPref()
-  // 別タブで変えたノートを開く先もこのタブに反映する（保存値が無い・壊れていれば Obsidian）。
-  prefs = { ...prefs, noteOpen: parsePrefs(local.get(PREFS_KEY)).noteOpen }
+  // 別タブで変えたノートを開く先もこのタブに反映する（保存値が無い・壊れていれば家の中）。
+  prefs = { ...prefs, noteTarget: parsePrefs(local.get(PREFS_KEY)).noteTarget }
   applyNoteOpen()
 })
 /** 発言に添える位置。OFF なら取得せず 'off'。直近 2 分以内に取れていればそれを使い、なければ取り直す。 */
@@ -4428,8 +4429,11 @@ function pruneHistory(gone: string[]) {
   } else renderChat()
 }
 // 家の盤。段 1 は閲覧、段 2a で並べ替え・メモ（本人で適用口が開いている時だけ）。
+// BOXP-1017 段 2: ノートのプレビュー（読むだけ）。盤と同じ戻り方で、盤の上にも重なる。
+const notePreview = initNotePreview({ call })
 initBoard({
   call,
+  preview: notePreview,
   openInbox: () => el('inbox-open').click(),
   // BOXP-1017: リンクを押す前の引き出し（受信箱・履歴）を覚えて、戻った時に同じ送り位置で開き直す（作り直さない）。
   drawers: {

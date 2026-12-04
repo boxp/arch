@@ -1900,6 +1900,53 @@ it('BOXP-1017 段 2: notes は POST の本文でパスを受け、本人に読�
     off.close()
   }
 })
+// 期待値は note-preview-spec「ノートが使えるか GET /kohako/api/v1/notes/status」の表から。
+it('BOXP-1017 段 2: notes/status は本人に設定の有無、検証用に true だけを返し、読み取り口へ問い合わせない', async () => {
+  let asked = 0
+  const notes = {
+    note: async () => {
+      asked++
+      return { state: 'unavailable' as const }
+    },
+  }
+  const mk = (n?: unknown) =>
+    createServer(
+      createApp({
+        authenticate: async (h) => (h.authorization as 'owner' | 'verifier' | 'g2' | 'notifier' | 'telop') ?? null,
+        g2Mode: 'write',
+        notes: n as never,
+      }),
+    )
+  const on = mk(notes),
+    off = mk()
+  for (const s of [on, off]) await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve))
+  const go = (s: typeof on, who: string, method = 'GET') =>
+    fetch(`http://127.0.0.1:${(s.address() as { port: number }).port}/kohako/api/v1/notes/status`, {
+      method,
+      headers: { authorization: who, 'content-type': 'application/json' },
+      body: method === 'GET' ? undefined : '{}',
+    })
+  try {
+    const r = await go(on, 'owner')
+    expect([r.status, r.headers.get('cache-control'), await r.json()]).toEqual([
+      200,
+      'private, no-store',
+      { enabled: true },
+    ])
+    const o = await go(off, 'owner')
+    expect([o.status, await o.json()]).toEqual([200, { enabled: false }])
+    for (const s of [on, off]) {
+      const v = await go(s, 'verifier')
+      expect([v.status, await v.json()]).toEqual([200, { enabled: true }])
+      for (const who of ['g2', 'notifier', 'telop']) expect((await go(s, who)).status).toBe(403)
+      expect((await go(s, 'owner', 'POST')).status).toBe(405)
+    }
+    expect(asked).toBe(0)
+  } finally {
+    on.close()
+    off.close()
+  }
+})
 it('段 2a: board/apply は本人だけで、開いている時だけ runner へ渡す。GET board の writable も本人で開いている時だけ', async () => {
   const seen: unknown[] = []
   const kanban = {

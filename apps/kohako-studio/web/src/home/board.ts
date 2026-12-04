@@ -1,5 +1,6 @@
 import { must } from '../must'
-import { obsidianNoteUrl, refreshNoteLinks, renderMarkdown, setBoardHome } from './markdown'
+import { noteHash, obsidianNoteUrl, refreshNoteLinks, renderMarkdown, setBoardHome } from './markdown'
+import type { NotePreview } from './notepreview'
 import { LinkNav, type Origin, type Snapshot, ticketPlace } from './linknav'
 import { browserKV, type NoteRecord, noteStore } from './noteStore'
 import {
@@ -254,7 +255,13 @@ export type Drawers = {
   hideAll(): void
   show(drawer: 'inbox' | 'history', scroll: number): void
 }
-export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Drawers; now?: () => number }) {
+export function initBoard(opts: {
+  call: Call
+  openInbox: () => void
+  drawers: Drawers
+  now?: () => number
+  preview?: NotePreview
+}) {
   const now = opts.now ?? Date.now
   const el = (id: string) => must(document.getElementById(id))
   const panel = el('board'),
@@ -1149,6 +1156,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     entry.focus()
   }
   const sync = () => {
+    // BOXP-1017 段 2: ノートのプレビュー（#note/…）は盤の上に重なる。盤はそのまま（開いていれば開いたまま）にする。
+    if (noteHash(location.hash)) return headUpdate(openId)
     const h = boardHash(location.hash)
     if (h.open) {
       // 同じ票を開いたままなら読み直さない（popstate と hashchange の両方から呼ばれる）。
@@ -1162,34 +1171,49 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
   }
   // 本文・通知・人形カードの票と盤のリンク（.home-link）。押した所と開く前の様子を残して 1 つ積む。
   document.addEventListener('click', (e) => {
-    const a = (e.target as Element | null)?.closest?.('a.home-link') as HTMLAnchorElement | null
+    const a = (e.target as Element | null)?.closest?.('a.home-link, a.home-alt') as HTMLAnchorElement | null
     if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
-    const url = a.getAttribute('href') ?? ''
-    if (!boardHash(url).open) return
+    const url = a.getAttribute('href') ?? '',
+      note = noteHash(url) !== undefined
+    if (!boardHash(url).open && !note) return
     e.preventDefault()
-    const from: Origin = a.closest('#board-ticket')
-      ? openId
-        ? { kind: 'ticket', id: openId }
-        : { kind: 'room' }
-      : a.closest('#inbox')
-        ? { kind: 'inbox' }
-        : a.closest('#history')
-          ? { kind: 'history' }
+    const preview = opts.preview?.isOpen() ? opts.preview : undefined
+    const from: Origin = a.closest('#note-preview')
+      ? { kind: 'note' }
+      : a.closest('#board-ticket')
+        ? openId
+          ? { kind: 'ticket', id: openId }
           : { kind: 'room' }
+        : a.closest('#inbox')
+          ? { kind: 'inbox' }
+          : a.closest('#history')
+            ? { kind: 'history' }
+            : { kind: 'room' }
     const d = opts.drawers.current(),
-      snap: Snapshot = { ...d, ...(!panel.hidden && !pane.hidden ? { pane: paneBody.scrollTop } : {}) }
+      snap: Snapshot = {
+        ...d,
+        ...(preview
+          ? { pane: preview.scrollTop() }
+          : !panel.hidden && !pane.hidden
+            ? { pane: paneBody.scrollTop }
+            : {}),
+      }
     opts.drawers.hideAll()
     nav.follow(url, from, snap)
     sync()
     headUpdate(openId)
-    // 隠した引き出しの中のリンクにフォーカスが残らないよう、開いた盤へ移す（Esc もここで受ける）。
-    panel.focus({ preventScroll: true })
+    opts.preview?.sync()
+    // 隠した引き出しの中のリンクにフォーカスが残らないよう、開いた面へ移す（Esc もここで受ける）。
+    if (note) opts.preview?.focus()
+    else panel.focus({ preventScroll: true })
   })
   window.addEventListener('popstate', () => {
     const room = toRoom
     toRoom = false
     const h = boardHash(location.hash),
       snap = nav.snapshot()
+    // ノートのプレビューへ戻った時は、盤をそのままにする（プレビューは自分で開き直す）。
+    if (noteHash(location.hash)) return headUpdate(openId)
     // 票の欄から進んだ所へ戻った時は、その票の欄を送り位置ごと開き直す。
     if (h.open && h.ticket && h.ticket !== openId) open(h.ticket, snap?.pane)
     else sync()

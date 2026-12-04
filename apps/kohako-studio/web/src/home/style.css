@@ -203,8 +203,10 @@ body[data-shape="portrait"] .trouble{top:29%}
 /* BOXP-581: vault notes open in the device's Obsidian app (same tab, no page navigation). */
 .note-link{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.3em .5em;overflow-wrap:anywhere}
 /* BOXP-879: the default badge and the other target are the same bordered pill (same size, padding, tap height); only the default badge is filled and bold. */
-.obsidian-note-badge,.note-alt{display:inline-flex;align-items:center;box-sizing:border-box;min-height:28px;padding:.15em .7em;border:1px solid currentColor;border-radius:999px;font-size:.8em;line-height:1.5;white-space:nowrap;text-decoration:none}.obsidian-note-badge{background:color-mix(in srgb,currentColor 12%,transparent);font-weight:600}.note-alt{background:transparent}
-.obsidian-note{text-decoration:none;display:inline-flex;flex-wrap:wrap;align-items:center;gap:.3em .5em;overflow-wrap:anywhere}.obsidian-note>span:first-child{text-decoration:underline}
+.note-alt{display:inline-flex;align-items:center;box-sizing:border-box;min-height:28px;padding:.15em .7em;border:1px solid currentColor;border-radius:999px;font-size:.8em;line-height:1.5;white-space:nowrap;text-decoration:none;background:transparent}
+/* BOXP-1017 段 2: 名前が Obsidian へ行く時は前に外向きの矢印 */
+.obsidian-note{color:var(--purple);text-decoration:none;display:inline-flex;align-items:center;gap:.25em;overflow-wrap:anywhere}.obsidian-note>span:first-child{text-decoration:underline}.obsidian-note::before{content:"↗";flex:none;font-weight:700;font-size:.9em}
+.obsidian-note+.note-alt{color:var(--purple)}
 /* BOXP-599 TD-01: 帰還の演出（転送ゲート）。出ている間・戻る途中のコハコは小さなドット絵（通信中の姿）で床のゲートの上に浮かび、
    戻った瞬間にドット絵がゲートへ降り、走査線が下から上へ走って本来の姿が現れる。段階は実際の処理状態（arrival.ts）だけで決まり、入力は待たせない。
    絵は既存のドット絵と動く姿だけ。動かすのは translate / scale / rotate / mask-position / opacity で、明滅はしない。「動きを減らす」では静止して切り替えるだけにする。 */
@@ -301,3 +303,5 @@ body[data-shape="portrait"][data-message="0"]:not([data-kbd="1"]):has(.bubble[da
 .home-link{color:var(--purple);display:inline-flex;align-items:center;gap:.25em;overflow-wrap:anywhere}.home-link>span{text-decoration:underline}
 .home-link::before{content:"";flex:none;width:.95em;height:.95em;border:1.5px solid currentColor;border-radius:3px;background:linear-gradient(90deg,transparent 30%,currentColor 30% 36%,transparent 36% 64%,currentColor 64% 70%,transparent 70%)}
 .home-link+.note-alt{color:var(--purple)}
+/* ノートは紙の印（角を折った紙） */
+.home-link.note::before{border-radius:2px;background:linear-gradient(225deg,currentColor 0 22%,transparent 22%),linear-gradient(transparent 45%,currentColor 45% 52%,transparent 52% 68%,currentColor 68% 75%,transparent 75%)}

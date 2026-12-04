@@ -40,6 +40,8 @@ describe('戻るの文字', () => {
     expect(backLabel({ kind: 'history' })).toBe('履歴へ戻る')
     expect(backLabel({ kind: 'room' })).toBe('部屋へ戻る')
     expect(backLabel({ kind: 'ticket', id: 'BOXP-1031' })).toBe('BOXP-1031 へ戻る')
+    // BOXP-1017 段 2: プレビューの中のリンクから来た時
+    expect(backLabel({ kind: 'note' })).toBe('前のノートへ戻る')
   })
 })
 

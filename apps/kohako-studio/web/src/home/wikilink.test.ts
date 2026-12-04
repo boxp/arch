@@ -98,7 +98,8 @@ it('renders wiki links as Obsidian note anchors without a new tab', () => {
   const [a, , b] = p.children.map((w) => w.children[0])
   expect(a).toMatchObject({ tag: 'a', className: 'obsidian-note', href: obsidianNoteUrl(owner) })
   expect(a).not.toHaveProperty('target')
-  expect(a.children.map((c) => c.textContent)).toEqual(['ご主人さま向けの概要', 'Obsidianで開く'])
+  // BOXP-1017 段 2: 家の中の行き先が使えない時は名前だけ（札なし）。
+  expect(a.children.map((c) => c.textContent)).toEqual(['ご主人さま向けの概要'])
   expect(a.title).toBe(`Obsidianで開く: ${owner}`)
   expect(b).toMatchObject({ tag: 'a', href: obsidianNoteUrl(design) })
 })
