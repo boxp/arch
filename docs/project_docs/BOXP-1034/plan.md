@@ -6,15 +6,16 @@ BOXP-476（#14730）・BOXP-982（#16101）・BOXP-1014（#16136）で、本人�
 
 ## 方針
 
-- 受容の記録は、本人経路だけが登録できる封印済み Conditions【承認】の札 `所見受容: <owner>/<repo>#<N>@<head> <file>` に限る。
-- 受容の範囲: 同じ PR・審査した head が札の head で始まる・同じファイル・`[prior:Hn]` だけの札で、全 Hn が同じ head・同じファイルの過去所見。
+- 受容の記録は、本人経路だけが登録できる封印済み Conditions【承認】の札 `所見受容: <owner>/<repo>#<N>@<head> <file> <run-id>` に限る（`<run-id>` は本人が読んだレビューの run）。
+- 受容の範囲: 同じ PR・審査した head が札の head で始まる・同じファイル（`a/`・`b/` を畳まない厳密一致）・`[prior:Hn]` だけの札で、全 Hn が同じ head・同じファイルの過去所見、かつ少なくとも 1 つの Hn が札の run の所見。同じ head の後の回で初めて出た所見は受容しない。
+- コミット時に Conditions コマンドと同じ票ロックの中で札を読み直し、取消・書き換えがあればその PR を P0/P1 不合格に戻す。
 - P0/P1 が全部受容済みのときだけ codex-review を通す。1 件でも外れたら従来どおり止める。
 - 変えないもの: 審査文面と重大度、判定不能、CI・mergeability・draft・head 一致・ブランチ保護・マージ操作。
 - 監査: `-owner-accepted.md` 成果物、ゲート結果 `:owner-accepted`、pass-note、Notes の review-findings 記録「レビュー本人受容で通過」。
 
 ## 手順
 
-1. 仕様: vault `Projects/task-board-review-owner-acceptance/spec.md`（proposal）。Lean / TLA+ は使わない（純関数 1 つで、順序・並行に依存する状態機械が無い）。
+1. 仕様: vault `Projects/task-board-review-owner-acceptance/spec.md`（proposal）。Lean / TLA+ は使わない（判定は純関数 1 つ。コミット時の読み直しは TLA+ 検査済みの引き継ぎコミットと同じ「票ロック内で読む」形を再利用）。
 2. テスト: `tests/codex-workspace/task-board-review-owner-acceptance-test.bb`（仕様の例の表から期待値を取り、実装前に失敗を確認）。
 3. 実装: `task_board_runner.bb` の `owner-accepted-findings-basis` / `owner-accepted-findings` / `run-codex-review!` / `review-gate!` / `review-findings-entries`。
 4. 隔離検証: 偽の codex / gh で `run-codex-review!` と `review-gate!` を通し、既存のレビュー系テストに回帰が無いことを確認。

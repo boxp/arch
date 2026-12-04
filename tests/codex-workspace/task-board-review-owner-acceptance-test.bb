@@ -1,8 +1,8 @@
 #!/usr/bin/env bb
 ;; BOXP-1034: a P0/P1 review finding the Owner accepted (an Owner-path 【承認】
-;; `所見受容: owner/repo#N@head file`) passes the codex-review gate only for the
-;; same PR, the same head and the same file, when it is a [prior:Hn] finding seen
-;; at that head. Expected values come from
+;; `所見受容: owner/repo#N@head file run-id`) passes the codex-review gate only for
+;; the same PR, the same head and the same exact file, when it is a [prior:Hn]
+;; finding seen at that head and reported by the named review run. Expected values come from
 ;; Projects/task-board-review-owner-acceptance/spec.md (Obsidian vault), not from
 ;; the implementation. All data is synthetic.
 (require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str] '[babashka.fs :as fs])
@@ -23,15 +23,19 @@
 (def pr-url "https://github.com/boxp/example/pull/16136")
 (def head "5512537aa6bab46f699e5274797228258f113833")
 (def file "terraform/cloudflare/example/tunnel.tf")
-(def token (str "所見受容: boxp/example#16136@5512537 " file))
+(def run1 "20261204T010000Z-11111111-1111-1111-1111-111111111111")
+(def run2 "20261204T020000Z-22222222-2222-2222-2222-222222222222")
+(def run3 "20261204T030000Z-33333333-3333-3333-3333-333333333333")
+(def run4 "20261204T040000Z-44444444-4444-4444-4444-444444444444")
+(def token (str "所見受容: boxp/example#16136@5512537 " file " " run2))
 
 (def approved (add-condition base-ticket "承認" (str token " CD-09 で受容した一時停止の危険") "hermes-agent" :reply-id "r1"))
 
 (def history
-  {:runs [{:label "R1" :run-id "r1" :head "5512537" :items [{:id "H1" :severity "P0" :location (str file ":9") :description "old"}]}
-          {:label "R2" :run-id "r2" :head "5512537" :items [{:id "H2" :severity "P0" :location (str file ":17") :description "same"}
+  {:runs [{:label "R1" :run-id run1 :head "5512537" :items [{:id "H1" :severity "P0" :location (str file ":9") :description "old"}]}
+          {:label "R2" :run-id run2 :head "5512537" :items [{:id "H2" :severity "P0" :location (str file ":17") :description "same"}
                                                              {:id "H3" :severity "P2" :location "terraform/cloudflare/example/main.tf:3" :description "x"}]}
-          {:label "R3" :run-id "r3" :head "64b933e" :items [{:id "H4" :severity "P0" :location (str file ":17") :description "other head"}]}]
+          {:label "R3" :run-id run3 :head "64b933e" :items [{:id "H4" :severity "P0" :location (str file ":17") :description "other head"}]}]
    :gaps []})
 
 (defn finding [sev loc desc]
@@ -46,11 +50,11 @@
 
 (deftest basis-from-conditions
   (testing "an Owner approval carrying the token"
-    (is (= [{:cd "CD-01" :pr "boxp/example#16136" :head "5512537" :file file}]
+    (is (= [{:cd "CD-01" :pr "boxp/example#16136" :head "5512537" :file file :run run2}]
            (owner-accepted-findings-basis approved))))
   (testing "several tokens in one item"
     (is (= 2 (count (owner-accepted-findings-basis
-                     (add-condition base-ticket "承認" (str token " 所見受容: boxp/example#16136@5512537 a/b.tf") "hermes-agent" :reply-id "r1"))))))
+                     (add-condition base-ticket "承認" (str token " 所見受容: boxp/example#16136@5512537 a/b.tf " run1) "hermes-agent" :reply-id "r1"))))))
   (testing "a constraint or an unconfirmed item is not an acceptance"
     (is (empty? (owner-accepted-findings-basis (add-condition base-ticket "制約" token "claude-opus"))))
     (is (empty? (owner-accepted-findings-basis (add-condition base-ticket "要確認" token "claude-opus")))))
@@ -60,7 +64,7 @@
     (is (empty? (owner-accepted-findings-basis (str/replace approved "@5512537" "@64b933e")))))
   (testing "an approval added by hand (no seal entry)"
     (let [hand (str/replace approved #"(?m)^(  - 由来: hermes-agent reply_id=r1)$"
-                            (str "$1\n- CD-02【承認】所見受容: boxp/example#16136@5512537 other.tf\n  - 由来: hermes-agent reply_id=r9"))]
+                            (str "$1\n- CD-02【承認】所見受容: boxp/example#16136@5512537 other.tf " run2 "\n  - 由来: hermes-agent reply_id=r9"))]
       (is (= ["CD-01"] (map :cd (owner-accepted-findings-basis hand))))))
   (testing "an unsealed ticket"
     (is (empty? (owner-accepted-findings-basis (str/replace approved #"(?m)^conditions_seal: .*\n" "")))))
@@ -68,7 +72,7 @@
     (is (empty? (owner-accepted-findings-basis (str base-ticket "- 2026-12-04: " token "\n")))))
   (testing "a head shorter than 7 hex digits is not a token"
     (is (empty? (owner-accepted-findings-basis
-                 (add-condition base-ticket "承認" (str "所見受容: boxp/example#16136@551253 " file) "hermes-agent" :reply-id "r1"))))))
+                 (add-condition base-ticket "承認" (str "所見受容: boxp/example#16136@551253 " file " " run2) "hermes-agent" :reply-id "r1"))))))
 
 (deftest spec-example-table
   (testing "row 1: same PR, head and file, [prior:Hn] seen at that head -> passes, CD-01"
@@ -164,7 +168,7 @@
       (finally (fs/delete-tree dir)))))
 
 (def e2e-approved
-  (add-condition base-ticket "承認" (str "所見受容: boxp/arch#100@5512537 " e2e-file) "hermes-agent" :reply-id "r1"))
+  (add-condition base-ticket "承認" (str "所見受容: boxp/arch#100@5512537 " e2e-file " " r-prev) "hermes-agent" :reply-id "r1"))
 
 (defn e2e-output [tag]
   (str "CODEX_REVIEW_RESULT: issues\n"
@@ -178,7 +182,9 @@
         (let [r (run-codex-review! (str run) e2e-pr {:ticket-id "BOXP-1" :pr-urls [e2e-pr] :head e2e-head :base e2e-base})]
           (is (:ok? r))
           (is (= [["codex-review" "pass"]] (:gate-results r)))
-          (is (= {:count 1 :ids ["CD-01"]} (select-keys (:owner-accepted r) [:count :ids])))
+          (is (= {:count 1 :ids ["CD-01"] :tokens [{:pr "boxp/arch#100" :head "5512537" :file e2e-file :run r-prev}]}
+                 (select-keys (:owner-accepted r) [:count :ids :tokens])))
+          (is (= :findings (get-in r [:owner-acceptance-fallback :failure-kind])))
           (is (fs/exists? (get-in r [:owner-accepted :path])))
           (is (str/includes? (slurp (get-in r [:owner-accepted :path])) "accepted by CD-01"))
           (is (some #(str/includes? % "本人受容の P0/P1 1 件") (:pass-notes r))))))))
@@ -225,6 +231,82 @@
       (let [g (review-gate! "/tmp/x" (str "done " e2e-pr) "BOXP-1")]
         (is (not (:ok? g)))
         (is (= :head-changed (:failure-kind g)))))))
+
+
+;; ---------------------------------------------------------------------------
+;; codex review of arch#16160 (P0 x3)
+
+(deftest token-needs-the-review-run
+  (testing "a token without a run id is not a token"
+    (is (empty? (owner-accepted-findings-basis
+                 (add-condition base-ticket "承認" (str "所見受容: boxp/example#16136@5512537 " file) "hermes-agent" :reply-id "r1"))))))
+
+(deftest later-finding-at-same-head-is-not-accepted
+  ;; The Owner read run2. run4 (same head, later) reported a new P0 in the same file as
+  ;; H5; a re-review tags it [prior:H5]. It was never shown to the Owner.
+  (let [hist (update history :runs conj {:label "R4" :run-id run4 :head "5512537"
+                                         :items [{:id "H5" :severity "P0" :location (str file ":40") :description "later"}]})]
+    (testing "tagged only with the later run's Hn -> stops"
+      (is (nil? (judge approved [(finding "P0" (str file ":40") "[prior:H5] later")] :hist hist))))
+    (testing "tagged with an Hn of an earlier run at the same head that the Owner did not name -> stops"
+      (is (nil? (judge approved [(finding "P0" (str file ":9") "[prior:H1] old")] :hist hist))))
+    (testing "the accepted finding reported again in run4 and tagged with both -> passes"
+      (is (some? (judge approved [(finding "P0" (str file ":17") "[prior:H2] [prior:H5] same")] :hist hist))))))
+
+(deftest exact-path-no-a-b-folding
+  (let [hist {:runs [{:label "R1" :run-id run2 :head "5512537"
+                      :items [{:id "H1" :severity "P0" :location "a/example.tf:17" :description "x"}
+                              {:id "H2" :severity "P0" :location "example.tf:17" :description "y"}]}] :gaps []}
+        t (add-condition base-ticket "承認" (str "所見受容: boxp/example#16136@5512537 example.tf " run2) "hermes-agent" :reply-id "r1")]
+    (is (= "a/example.tf" (owner-acceptance-file "a/example.tf:17")))
+    (is (= "example.tf" (owner-acceptance-file "./example.tf:17")))
+    (testing "the root file named by the Owner -> passes"
+      (is (some? (judge t [(finding "P0" "example.tf:17" "[prior:H2] y")] :hist hist))))
+    (testing "a/example.tf is another file -> stops"
+      (is (nil? (judge t [(finding "P0" "a/example.tf:17" "[prior:H1] x")] :hist hist))))
+    (testing "b/example.tf reported against the root file's Hn -> stops"
+      (is (nil? (judge t [(finding "P0" "b/example.tf:17" "[prior:H2] y")] :hist hist))))))
+
+(def accepted-gate
+  {:ok? true :pr-urls [pr-url] :checked-pr-urls [pr-url] :checked-pr-heads {pr-url head}
+   :gate-results [["codex-review" "pass"]]
+   :owner-accepted {pr-url {:count 1 :ids ["CD-01"] :path "/x"
+                            :tokens [{:pr "boxp/example#16136" :head "5512537" :file file :run run2}]}}
+   :owner-acceptance-fallbacks {pr-url {:ok? false :gate :codex-review :failure-kind :findings :url pr-url
+                                        :retryable? true :fingerprint-key "k" :message "blocked"}}})
+
+(defn recheck-with [ticket]
+  (let [dir (fs/create-temp-dir)]
+    (try
+      (fs/create-dirs (fs/path dir "Tickets"))
+      (spit (str (fs/path dir "Tickets" "BOXP-1.md")) ticket)
+      (with-redefs [vault (fn [] (str dir)) log! (fn [& _] nil)]
+        (recheck-owner-acceptance "BOXP-1" accepted-gate))
+      (finally (fs/delete-tree dir)))))
+
+(deftest withdrawal-before-commit-wins
+  (testing "still in force -> pass, fallbacks dropped"
+    (let [g (recheck-with approved)]
+      (is (:ok? g))
+      (is (not (contains? g :owner-acceptance-fallbacks)))))
+  (testing "withdrawn (cancelled) -> the blocking failure"
+    (let [g (recheck-with ((todos 'conditions-cancel) approved {:source "hermes-agent" :reason "撤回"} "CD-01"))]
+      (is (not (:ok? g)))
+      (is (= :findings (:failure-kind g)))
+      (is (:retryable? g))
+      (is (= [] (:checked-pr-urls g)))
+      (is (nil? (:owner-accepted g)))
+      (is (= head (:head g)))
+      (is (not (contains? g :owner-acceptance-fallbacks)))))
+  (testing "rewritten by hand -> the blocking failure"
+    (is (not (:ok? (recheck-with (str/replace approved "@5512537" "@64b933e"))))))
+  (testing "ticket gone -> the blocking failure (fail-closed)"
+    (let [dir (fs/create-temp-dir)]
+      (try (with-redefs [vault (fn [] (str dir)) log! (fn [& _] nil)]
+             (is (not (:ok? (recheck-owner-acceptance "BOXP-1" accepted-gate)))))
+           (finally (fs/delete-tree dir)))))
+  (testing "a failed gate stays as it is"
+    (is (= {:ok? false :gate :ci} (recheck-owner-acceptance "BOXP-1" {:ok? false :gate :ci :owner-acceptance-fallbacks {}})))))
 
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

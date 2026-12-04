@@ -5376,17 +5376,33 @@
 ;; The review keeps reporting a P0 the Owner already accepted (the v3 wording
 ;; never lowers S1-S4 for ticket context), so the gate stopped on the same head
 ;; again and again. Only an Owner-path 【承認】 the commands wrote and sealed may
-;; carry `所見受容: owner/repo#N@<head> <file>`; a blocking finding is accepted
-;; only for that PR, a reviewed head starting with <head>, that file, and when it
-;; is tagged [prior:Hn] only, every Hn seen at the same head in the same file.
+;; carry `所見受容: owner/repo#N@<head> <file> <run-id>`; a blocking finding is
+;; accepted only for that PR, a reviewed head starting with <head>, that exact
+;; file (no a/ b/ folding), when it is tagged [prior:Hn] only, every Hn seen at
+;; the same head in the same file, and at least one Hn reported by <run-id> (the
+;; review the Owner read). A finding first reported by a later review of the
+;; same head is never covered (codex review of arch#16160).
 ;; The gate passes only when every P0/P1 is accepted; nothing else changes.
+;; The runner reads the acceptance again under the ticket guard at the commit
+;; (`recheck-owner-acceptance`), so a withdrawal before the commit wins.
 
 (def owner-acceptance-token-re
-  #"所見受容[:：][ \t]*([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)@([0-9a-fA-F]{7,40})(?![0-9a-zA-Z])[ \t]+(\S+)")
+  #"所見受容[:：][ \t]*([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)@([0-9a-fA-F]{7,40})(?![0-9a-zA-Z])[ \t]+(\S+)[ \t]+(\d{8}T\d{6}Z-[0-9a-f][0-9a-f-]{7,63})(?![0-9A-Za-z_-])")
+
+(defn owner-acceptance-file
+  "The exact path of a location for the Owner's acceptance: the line marker is cut
+  as in `review-finding-file`, only a leading ./ is dropped (a/ and b/ are real
+  directories here, so they are never folded). nil when nothing is left."
+  [location]
+  (let [original (str/replace (str/trim (str location)) #"\s+" " ")
+        path (-> (or (second (re-find #"^(.*?)(?::\d+(?:-\d+|:\d+)?|#L\d+\S*)(?=\s|$)" original)) original)
+                 str/trim
+                 (str/replace #"^(?:\./)+" ""))]
+    (when-not (str/blank? path) path)))
 
 (defn owner-accepted-findings-basis
   "Every `所見受容:` token of a usable Owner approval in the ticket's Conditions:
-  [{:cd :pr :head :file}]. Usable as for `handoff-basis`: the ticket is sealed, the
+  [{:cd :pr :head :file :run}]. Usable as for `handoff-basis`: the ticket is sealed, the
   item has no condition or seal problem, it is an 【承認】 from the Owner path with
   the Owner's reply. Anything else (constraints, cancelled, hand-edited, Notes) is
   never a basis."
@@ -5407,10 +5423,11 @@
           (vec (for [c conditions
                      :when (and (= :approval (:kind c)) (owner-path? c) (owner-reply? c)
                                 (not (contains? bad (:id c))))
-                     [_ repo number h file] (re-seq owner-acceptance-token-re (str (:text c)))
-                     :let [pr (canonical-pr-id (str "https://github.com/" repo "/pull/" number))]
-                     :when pr]
-                 {:cd (:id c) :pr pr :head (str/lower-case h) :file (review-finding-file file)})))))))
+                     [_ repo number h file run] (re-seq owner-acceptance-token-re (str (:text c)))
+                     :let [pr (canonical-pr-id (str "https://github.com/" repo "/pull/" number))
+                           file (owner-acceptance-file file)]
+                     :when (and pr file)]
+                 {:cd (:id c) :pr pr :head (str/lower-case h) :file file :run run})))))))
 
 (defn- head-compatible? [a b]
   (let [a (some-> a str str/lower-case) b (some-> b str str/lower-case)]
@@ -5423,9 +5440,9 @@
   [{:keys [pr-url head blocking history basis]}]
   (let [pr (canonical-pr-id pr-url)
         head (some-> (review-history-sha head) str/lower-case)
-        hist (into {} (for [r (:runs history) i (:items r)] [(:id i) (assoc i :head (:head r))]))
+        hist (into {} (for [r (:runs history) i (:items r)] [(:id i) (assoc i :head (:head r) :run-id (:run-id r))]))
         accept-one (fn [f]
-                     (let [ffile (review-finding-file (:location f))
+                     (let [ffile (owner-acceptance-file (:location f))
                            desc (str (:description f))
                            tags (review-finding-prior-tags desc)]
                        (when (and (seq tags)
@@ -5437,10 +5454,13 @@
                                             (every? (fn [t]
                                                       (when-let [h (hist t)]
                                                         (and (head-compatible? head (:head h))
-                                                             (= (:file b) (review-finding-file (:location h))))))
-                                                    tags))
+                                                             (= (:file b) (owner-acceptance-file (:location h))))))
+                                                    tags)
+                                            ;; the review the Owner read reported it
+                                            (some #(= (:run b) (:run-id (hist %))) tags))
                                    {:finding f :cd (:cd b)
-                                    :token (str (:pr b) "@" (:head b) " " (:file b))}))
+                                    :basis (select-keys b [:pr :head :file :run])
+                                    :token (str (:pr b) "@" (:head b) " " (:file b) " " (:run b))}))
                                basis))))]
     (when (and pr head (seq blocking) (seq basis))
       (let [accepted (map accept-one blocking)]
@@ -5569,30 +5589,35 @@
                           lines (mapv :line blocking)
                           ;; BOXP-1034: every P0/P1 accepted by the Owner for this PR, head and file.
                           accepted (owner-accepted-findings-for-ticket ticket-id pr-url head blocking history)]
-                      (if accepted
-                        (let [apath (fs/path run-dir (str artifact-base "-owner-accepted.md"))]
-                          (spit (str apath)
-                                (str "Blocking codex review findings (P0/P1) accepted by the Owner (BOXP-1034; the findings remain, they are not resolved):\n"
-                                     "PR: " pr-url "\nhead: " head "\n"
-                                     (str/join "" (map #(str (:line (:finding %)) "\n  accepted by " (:cd %) " (" (:token %) ")\n")
-                                                       (:items accepted)))))
-                          {:ok? true :url pr-url :gate-results [["codex-review" "pass"]]
-                           :owner-accepted {:count (count blocking) :ids (:ids accepted) :path (str apath)}
-                           :low-priority-findings low-info
-                           :message (str "codex review reported " (count blocking) " blocking finding(s) (P0/P1), every one accepted by the Owner ("
-                                         (str/join ", " (:ids accepted)) ") for this PR, head and file; kept in " apath)})
-                      (do
+                      ;; The blocking artifact and the failure are made in every case: the
+                      ;; failure is what the gate becomes when the acceptance is withdrawn
+                      ;; before the commit (`recheck-owner-acceptance`).
                       (spit (str path) (str "Blocking codex review findings (P0/P1):\n" (str/join "\n" lines) "\n"))
-                      {:ok? false :gate :codex-review :failure-kind :findings :url pr-url :retryable? true
-                       :fingerprint-key (str/join "\n" (sort (distinct (map review-finding-identity lines))))
-                       :blocking-files (vec (distinct (map #(review-finding-file (:location %)) blocking)))
-                       :blocking-findings {:count (count blocking) :path (str path)}
-                       ;; BOXP-775: structured fields only; the Notes record
-                       ;; sanitizes them and never copies the raw output.
-                       :blocking-items (mapv #(select-keys % [:severity :location :description]) blocking)
-                       :low-priority-findings low-info
-                       :message (str "codex review reported " (count blocking) " blocking finding(s) (P0/P1): " (str/join " " lines)
-                                     (when (pos? (count low)) (str "; " (count low) " low-priority finding(s) (P2/P3/nit) are non-blocking and excluded from the retry instruction")))})))
+                      (let [failure {:ok? false :gate :codex-review :failure-kind :findings :url pr-url :retryable? true
+                                     :fingerprint-key (str/join "\n" (sort (distinct (map review-finding-identity lines))))
+                                     :blocking-files (vec (distinct (map #(review-finding-file (:location %)) blocking)))
+                                     :blocking-findings {:count (count blocking) :path (str path)}
+                                     ;; BOXP-775: structured fields only; the Notes record
+                                     ;; sanitizes them and never copies the raw output.
+                                     :blocking-items (mapv #(select-keys % [:severity :location :description]) blocking)
+                                     :low-priority-findings low-info
+                                     :message (str "codex review reported " (count blocking) " blocking finding(s) (P0/P1): " (str/join " " lines)
+                                                   (when (pos? (count low)) (str "; " (count low) " low-priority finding(s) (P2/P3/nit) are non-blocking and excluded from the retry instruction")))}]
+                        (if accepted
+                          (let [apath (fs/path run-dir (str artifact-base "-owner-accepted.md"))]
+                            (spit (str apath)
+                                  (str "Blocking codex review findings (P0/P1) accepted by the Owner (BOXP-1034; the findings remain, they are not resolved):\n"
+                                       "PR: " pr-url "\nhead: " head "\n"
+                                       (str/join "" (map #(str (:line (:finding %)) "\n  accepted by " (:cd %) " (" (:token %) ")\n")
+                                                         (:items accepted)))))
+                            {:ok? true :url pr-url :gate-results [["codex-review" "pass"]]
+                             :owner-accepted {:count (count blocking) :ids (:ids accepted) :path (str apath)
+                                              :tokens (vec (distinct (map :basis (:items accepted))))}
+                             :owner-acceptance-fallback failure
+                             :low-priority-findings low-info
+                             :message (str "codex review reported " (count blocking) " blocking finding(s) (P0/P1), every one accepted by the Owner ("
+                                           (str/join ", " (:ids accepted)) ") for this PR, head, file and review; kept in " apath)})
+                          failure)))
           :invalid {:ok? false :gate :codex-review :failure-kind :invalid-output :url pr-url :retryable? false
                     :review-judgment-failure (name reason)
                     ;; BOXP-984: which Hn (validated shape only).
@@ -5680,7 +5705,8 @@
   ;; the single exit below whichever branch (or exception) ends the gate.
   (let [histories (atom nil)
         ;; BOXP-1034: PRs whose review passed only through the Owner's acceptance.
-        owner-accepted (atom {})]
+        owner-accepted (atom {})
+        owner-fallbacks (atom {})]
    (cond-> (try
     ;; BOXP-952 (spec rule 8): one spelling per PR from the entry on.
     (let [pr-urls (vec (distinct (map normalize-pr-url (github-pr-urls last-message))))]
@@ -5732,7 +5758,9 @@
                                                                   :base (:base pr-state)})
                                {:ok? true :reviewed-head nil :gate-results []})
                       _ (when (:review-history review) (swap! histories assoc pr-url (:review-history review)))
-                      _ (when (and (:ok? review) (:owner-accepted review)) (swap! owner-accepted assoc pr-url (:owner-accepted review)))
+                      _ (when (and (:ok? review) (:owner-accepted review))
+                          (swap! owner-accepted assoc pr-url (:owner-accepted review))
+                          (swap! owner-fallbacks assoc pr-url (:owner-acceptance-fallback review)))
                       ;; BOXP-935: the head the reviewed diff was confirmed for (nil when a
                       ;; push came in and it did not settle), never the earlier read.
                       head (if (contains? review :reviewed-head) (:reviewed-head review) head0)
@@ -5819,7 +5847,50 @@
        :retryable? false
        :message (.getMessage e)}))
      (some? @histories) (assoc :review-history @histories)
-     (seq @owner-accepted) (assoc :owner-accepted @owner-accepted))))
+     (seq @owner-accepted) (assoc :owner-accepted @owner-accepted
+                                  ;; in memory only (never in summaries): see `recheck-owner-acceptance`.
+                                  :owner-acceptance-fallbacks @owner-fallbacks))))
+
+(declare with-ticket-command-lock)
+
+(defn recheck-owner-acceptance
+  "BOXP-1034 (codex review of arch#16160): called at the lifecycle commit (inside
+  the ticket guard); the ticket is read under `with-ticket-command-lock`, the lock
+  the Owner path's Conditions commands write with, as `plan-handoff!` does. A
+  passed gate whose acceptance tokens are not all still usable in the ticket as it
+  stands now (withdrawn, rewritten, unreadable) becomes the blocking failure the
+  review would have been without them. Always drops the in-memory fallbacks."
+  [ticket-id gate]
+  (let [fallbacks (:owner-acceptance-fallbacks gate)
+        gate (dissoc gate :owner-acceptance-fallbacks)]
+    (if-not (and (:ok? gate) (seq (:owner-accepted gate)))
+      gate
+      (let [basis (try (when (and @todo-module-loaded? (fs/regular-file? (ticket-path ticket-id)))
+                         (let [text (with-ticket-command-lock ticket-id #(slurp (str (ticket-path ticket-id))))]
+                           (set (map #(select-keys % [:pr :head :file :run])
+                                     (owner-accepted-findings-basis text)))))
+                       (catch Exception e
+                         (log! (str "owner acceptance recheck: unreadable: " (.getMessage e)))
+                         nil))
+            revoked (vec (for [[u a] (sort-by key (:owner-accepted gate))
+                               :when (not (and basis (seq (:tokens a)) (every? basis (:tokens a))))]
+                           u))]
+        (if (empty? revoked)
+          gate
+          (let [u (first revoked)
+                fb (or (get fallbacks u)
+                       {:ok? false :gate :codex-review :url u :retryable? false
+                        :message "codex review blocking findings (P0/P1) without their Owner acceptance"})
+                keep-accepted (not-empty (apply dissoc (:owner-accepted gate) revoked))]
+            (log! (str "owner acceptance withdrawn before the commit: " (str/join ", " revoked)))
+            (cond-> (-> (merge fb (select-keys gate [:pr-urls :merged-pr-urls :review-history :review-criteria]))
+                        (assoc :head (get-in gate [:checked-pr-heads u])
+                               :checked-pr-urls (vec (remove (set revoked) (:checked-pr-urls gate)))
+                               :checked-pr-heads (apply dissoc (:checked-pr-heads gate) revoked)
+                               :gate-results (conj (vec (:gate-results gate)) ["codex-review" "fail"])
+                               :message (str u ": the Owner's acceptance of the blocking findings is no longer in force at the commit; "
+                                             (:message fb))))
+              keep-accepted (assoc :owner-accepted keep-accepted))))))))
 
 (defn fable-model-args []
   ;; Fable runs via the `claude` CLI. Model defaults to claude CLI's built-in default
@@ -10731,6 +10802,9 @@
                     ;; commit boundary below.
                     gate-result (when (= "continue" intended)
                                   (review-gate! dir last-message ticket-id))
+                    ;; BOXP-1034: the observation below only records; the gate result
+                    ;; used for the commit is read again under the ticket guard.
+                    observed-gate-result gate-result
                     _ (when gate-result
                         (try (reset! pr-observation (future
                                (try (doseq [url (:pr-urls gate-result)]
@@ -10742,8 +10816,8 @@
                                                         ticket-id lock
                                                         #(conflict-observe! 'task-board-conflict/record-pr! (env "CODEX_TASK_BOARD_ROOT" default-root)
                                                                             (merge pr {:ticket ticket-id :run run-id :pr url
-                                                                                       :gate-ok (:ok? gate-result)
-                                                                                       :gate (when-not (:ok? gate-result) (some-> (:gate gate-result) name))}))))
+                                                                                       :gate-ok (:ok? observed-gate-result)
+                                                                                       :gate (when-not (:ok? observed-gate-result) (some-> (:gate observed-gate-result) name))}))))
                                             (log! (str "conflict observation PR record skipped: run " run-id " does not own the lock: " url)))
                                           (log! (str "conflict observation PR fetch failed or timed out: " url)))))
                                     (catch Throwable e (log! (str "conflict observation PR failed: " (.getMessage e)))))))
@@ -10769,6 +10843,10 @@
                         (throw (ex-info "ticket lock ownership lost before lifecycle commit"
                                         {:type ::lock-lost})))
                     _ (deliver commit-owned true)
+                    ;; BOXP-1034 (codex review of arch#16160): the acceptance is read again
+                    ;; under the Conditions commands' lock, so an Owner withdrawal
+                    ;; written before this point turns the pass back into the failure.
+                    gate-result (when gate-result (recheck-owner-acceptance ticket-id gate-result))
                     ;; BOXP-737 (spec R6/R12): the gate counters and the failure
                     ;; correction event are written in the commit's single
                     ;; critical section, after its ownership check. A separate,
