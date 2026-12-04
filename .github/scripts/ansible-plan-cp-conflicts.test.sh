@@ -9,15 +9,20 @@ TARGET="${CP_CONFLICTS_TEST_TARGET:-$SCRIPT_DIR/ansible-plan-cp-conflicts.sh}"
 PASS=0
 FAIL=0
 check() { # check NAME EXPECTED ACTUAL
-  if [ "$2" = "$3" ]; then PASS=$((PASS + 1)); echo "ok   $1"; else
-    FAIL=$((FAIL + 1)); echo "FAIL $1: expected [$2] got [$3]"; fi
+  if [ "$2" = "$3" ]; then
+    PASS=$((PASS + 1))
+    echo "ok   $1"
+  else
+    FAIL=$((FAIL + 1))
+    echo "FAIL $1: expected [$2] got [$3]"
+  fi
 }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin"
 # 偽の gh: `gh api PATH [--jq EXPR]`。FIX/<PATH を _ に置換> があればそれを返し、
 # FIX/<...>.fail があれば 404/502 相当で非0、どちらも無ければ 404 で非0。
-cat > "$tmp/bin/gh" <<'GH'
+cat >"$tmp/bin/gh" <<'GH'
 #!/usr/bin/env bash
 [ "$1" = api ] || exit 2
 path="$2"; shift 2
@@ -30,13 +35,18 @@ GH
 chmod +x "$tmp/bin/gh"
 R=repos_o_r_actions
 setup() { # setup NAME 登録済みworkflowのファイル名...
-  FIX="$tmp/$1"; mkdir -p "$FIX"; shift
+  FIX="$tmp/$1"
+  mkdir -p "$FIX"
+  shift
   local paths="" wf
   for wf in "$@"; do paths="$paths{\"path\":\".github/workflows/$wf\"},"; done
-  echo "{\"total_count\":$#,\"workflows\":[${paths%,}]}" > "$FIX/${R}_workflows"
-  for wf in "$@"; do echo '{"workflow_runs":[]}' > "$FIX/${R}_workflows_${wf}_runs"; done
+  echo "{\"total_count\":$#,\"workflows\":[${paths%,}]}" >"$FIX/${R}_workflows"
+  for wf in "$@"; do echo '{"workflow_runs":[]}' >"$FIX/${R}_workflows_${wf}_runs"; done
 }
-run() { PATH="$tmp/bin:$PATH" FIX="$FIX" GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=9 "$TARGET" 2>/dev/null; echo "rc=$?"; }
+run() {
+  PATH="$tmp/bin:$PATH" FIX="$FIX" GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=9 "$TARGET" 2>/dev/null
+  echo "rc=$?"
+}
 
 # 1. merge 前: worker-hwe-kernel.yml は未登録 → 問い合わせず競合なし
 setup unregistered apply-ansible.yml upgrade-k8s.yml plan-ansible.yml
@@ -45,7 +55,7 @@ check "unregistered workflow is skipped" "rc=0" "$(run)"
 # 2. 登録済みで未完了 run あり → 1 行出る
 setup running apply-ansible.yml upgrade-k8s.yml worker-hwe-kernel.yml plan-ansible.yml
 echo '{"workflow_runs":[{"id":42,"status":"in_progress"},{"id":41,"status":"completed"}]}' \
-  > "$FIX/${R}_workflows_worker-hwe-kernel.yml_runs"
+  >"$FIX/${R}_workflows_worker-hwe-kernel.yml_runs"
 check "registered running workflow is reported" "worker-hwe-kernel-running:42
 rc=0" "$(run)"
 
