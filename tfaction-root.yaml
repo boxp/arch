@@ -99,9 +99,9 @@ target_groups:
   drift_detection:
     enabled: false
   terraform_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan_v2
   tfmigrate_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan_v2
   terraform_apply_config:
     aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_apply
   tfmigrate_apply_config:
@@ -115,9 +115,9 @@ target_groups:
   drift_detection:
     enabled: false
   terraform_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan_v2
   tfmigrate_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan_v2
   terraform_apply_config:
     aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_apply
   tfmigrate_apply_config:
@@ -131,12 +131,12 @@ target_groups:
   drift_detection:
     enabled: false
   terraform_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan_v2
     secrets:
     - env_name: GITHUB_TOKEN
       secret_name: GH_TOKEN_PLAN
   tfmigrate_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan_v2
     secrets:
     - env_name: GITHUB_TOKEN
       secret_name: GH_TOKEN_PLAN
@@ -159,9 +159,9 @@ target_groups:
   drift_detection:
     enabled: false
   terraform_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan_v2
   tfmigrate_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan_v2
   terraform_apply_config:
     aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_apply
   tfmigrate_apply_config:
@@ -178,11 +178,11 @@ target_groups:
   drift_detection:
     enabled: false
   terraform_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan_v2
     gcp_service_account: tfaction-plan@boxp-terraform-ci.iam.gserviceaccount.com
     gcp_workload_identity_provider: 'projects/894902024592/locations/global/workloadIdentityPools/github-actions/providers/boxp-arch'
   tfmigrate_plan_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan_v2
     gcp_service_account: tfaction-plan@boxp-terraform-ci.iam.gserviceaccount.com
     gcp_workload_identity_provider: 'projects/894902024592/locations/global/workloadIdentityPools/github-actions/providers/boxp-arch'
   terraform_apply_config:
