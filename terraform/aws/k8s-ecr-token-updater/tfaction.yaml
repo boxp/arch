@@ -1,1 +1,3 @@
-{}
+# BOXP-991 TD-07: verification only (do not merge). Old plan role must be rejected from PRs.
+terraform_plan_config:
+  aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan
