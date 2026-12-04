@@ -23,11 +23,14 @@ account=839695154978
 plan_role="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_terraform_plan"
 apply_role="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_terraform_apply"
 tfmigrate_plan_role="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_tfmigrate_plan"
+# BOXP-991 TD-02 (spec section 13, A5, stage P1): the plan roles only the current CI can assume.
+plan_role_v2="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_terraform_plan_v2"
+tfmigrate_plan_role_v2="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_tfmigrate_plan_v2"
 
 render() {
   sed -e "s|\${bucket}|${bucket}|g" \
     -e "s|\${apply_role_arn}|${apply_role}|g" \
-    -e "s|\${plan_role_arn}|${plan_role}|g" \
+    -e "s|\${jsonencode(plan_role_arns)}|[\"${plan_role}\",\"${plan_role_v2}\"]|g" \
     -e "s|\${key_prefix}|tfaction_plan/|g" "$1"
 }
 
@@ -52,10 +55,10 @@ fi
 # also gets the new put policy under test.
 identity_policies() {
   case "$1" in
-    "$plan_role")
+    "$plan_role" | "$plan_role_v2")
       jq -n --argjson put "$put_policy" '[{Effect: "Allow", Action: ["s3:Get*", "s3:List*"], Resource: "*"}] + ($put.Statement | if type == "array" then . else [.] end)'
       ;;
-    "$tfmigrate_plan_role")
+    "$tfmigrate_plan_role" | "$tfmigrate_plan_role_v2")
       jq -n '[{Effect: "Allow", Action: ["s3:Get*", "s3:List*"], Resource: "*"}]'
       ;;
     "$apply_role")
@@ -74,7 +77,7 @@ decide() {
     --arg principal "$principal" --arg action "$action" \
     --arg resource "arn:aws:s3:::${bucket}/${key}" --arg secure "$secure" '
     def arr: if type == "array" then . else [.] end;
-    def glob($s): . as $p | ($p | gsub("[.+^$(){}|\\[\\]\\\\]"; "\\\\\(.)") | gsub("\\*"; ".*") | gsub("\\?"; ".")) as $re | $s | test("^" + $re + "$");
+    def glob($s): . as $p | ($p | gsub("(?<c>[.+^$(){}|\\[\\]\\\\])"; "\\\(.c)") | gsub("\\*"; ".*") | gsub("\\?"; ".")) as $re | $s | test("^" + $re + "$");
     def matches_action: (.Action // [] | arr | any(glob($action))) and ((.NotAction // null) == null);
     def matches_resource: (.Resource // [] | arr | any(glob($resource)));
     def principal_ok: if has("Principal") then (.Principal == "*" or (.Principal.AWS // [] | arr | any(. == "*" or . == $principal))) else true end;
@@ -120,6 +123,13 @@ check Q6 "$plan_role" s3:PutObject other/x true deny
 check Q7 "$tfmigrate_plan_role" s3:PutObject "$key" true deny
 check Q8 "$apply_role" s3:PutObject "$key" true deny
 check Q9 anonymous s3:GetObject "$key" true deny
+# Spec section 13 (BOXP-991, stage P1): the new plan role writes like the old one
+# (P1-P2), and neither new role reads.
+check Q15 "$plan_role_v2" s3:PutObject "$key" true allow
+check Q15b "$plan_role_v2" s3:PutObject "$key" false deny
+check Q16 "$plan_role_v2" s3:GetObject "$key" true deny
+check Q17 "$tfmigrate_plan_role_v2" s3:PutObject "$key" true deny
+check Q17b "$tfmigrate_plan_role_v2" s3:GetObject "$key" true deny
 
 # Q10: the new plan role policy allows only s3:PutObject on the prefix.
 q10="$(jq -c '[.Statement | if type == "array" then .[] else . end | {Effect, Action: (.Action | if type == "array" then . else [.] end), Resource: (.Resource | if type == "array" then . else [.] end)}]' <<<"$put_policy")"
