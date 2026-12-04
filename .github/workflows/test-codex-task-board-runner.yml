@@ -138,6 +138,7 @@ jobs:
           time bb tests/codex-workspace/task-board-codex-plugins-test.bb
           time bb tests/codex-workspace/task-board-assignee-projection-test.bb
           time TASK_BOARD_VAULT_WRITER_LOCK_DIR="${RUNNER_TEMP}/assignee-projection-lock" bb tests/codex-workspace/task-board-assignee-projection-test.bb
+          time bb tests/codex-workspace/task-board-partial-reclaim-test.bb
           time bb tests/codex-workspace/task-board-duplicate-cards-test.bb
           time bb tests/codex-workspace/task-board-waiting-helper-test.bb
           time bb tests/codex-workspace/task-board-wait-request-helper-test.bb
