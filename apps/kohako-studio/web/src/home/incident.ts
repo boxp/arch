@@ -288,7 +288,8 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
     const focused = (document.activeElement as HTMLElement | null)?.closest?.('.irow') as HTMLElement | null
     const focusId = focused && list.contains(focused) ? focused.dataset.id : undefined
     list.replaceChildren(...nodes)
-    if (focusId) list.querySelector<HTMLElement>(`.irow[data-id="${CSS.escape(focusId)}"]`)?.focus({ preventScroll: true })
+    if (focusId)
+      list.querySelector<HTMLElement>(`.irow[data-id="${CSS.escape(focusId)}"]`)?.focus({ preventScroll: true })
   }
 
   async function load() {
@@ -525,8 +526,7 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
     else if (h.id && scrollTo !== undefined) {
       detailBody.scrollTop = scrollTo
       headUpdate()
-    }
-    else if (!h.id && openId) closeDetail()
+    } else if (!h.id && openId) closeDetail()
     else headUpdate()
   }
   function openFromRow(id: string) {
