@@ -87,3 +87,31 @@ P2 で確認すること: `terraform/tailscale/lolice/wif.tf` の `job_workflow_
 - Tailscale `terraform/tailscale/lolice/wif.tf` の `job_workflow_ref`（`wc-plan.yaml@...`）は、現行ガードが CI 定義と
   `terraform/**` の同時変更を拒否するため **P2 と別 PR** にする。順序: (a) P2 前に wif.tf を新旧両方の参照を許可する形へ
   変える PR、(b) P2、(c) 旧参照を外す PR。target は停止中（spec §8）なので、再開時に新参照へ切り替えるだけでもよい（本人選択）。
+
+## P2: PR の plan を新ロールへ切り替える（TD-05、確認用 PR まで）
+
+P1（#16097）は 2026-12-04T04:04Z マージ・apply 済み（新ロール 2 つが存在、旧ロールでの PR plan 継続も確認済み）。
+仕様: spec §13.1（B1〜B5、例 U1〜U11）。承認範囲: 確認用 PR・通常 CI・レビューまで。マージ・本番切替、
+Tailscale WIF、#16088、旧 run 再実行・削除・資格情報交換はしない。
+
+変更:
+- `.github/workflows/wc-plan.yaml` → `wc-plan-private.yaml`（中身は同じ、改名のみ）。`wc-test.yaml` の `uses`、
+  `actions.lock` の鍵、停止ガードのテストの既定パス、コメント・ドキュメント（CLAUDE.md・docs/project-spec.md）を追従。
+- `tfaction-root.yaml` の全 target group（aws/cloudflare/github/tailscale/google）で plan・tfmigrate plan の
+  ロールを `..._terraform_plan_v2`・`..._tfmigrate_plan_v2` へ。apply 側は不変。
+- 変えないもの: `tailscale-wif-plan.yaml`（main の dispatch・旧ロール）、`terraform/tailscale/lolice/wif.tf` と
+  Tailscale one-shot 検査の `wc-plan.yaml` 参照（Tailscale WIF は対象外。tailscale/lolice の PR plan は §8 で
+  停止中で認証前に止まるので影響なし。再開時に wif.tf を新名へ追従）。
+
+テスト: `tests/plan-file-s3/test-plan-role-switch.bb`（U1〜U11）。実装前は 16 件失敗、実装後は全件成功。
+変異: wc-test の参照を戻す → U3/U4、ARN を 1 つ戻す → U5、apply ロールを変える → U7、v2 ロール名を変える → U8 が失敗。
+既存の test-plan-role-trust.sh・test-policy.sh・test-root-config.bb・停止ガード・Tailscale one-shot・
+ci-trust-decision のテストも成功。Lean/TLA+: 不要（設定値の対応で、状態・順序の規則がない）。
+
+この PR 自身は CI 定義変更なので privileged plan が走らず、新ロールの実引き受けは PR の CI では確かめられない。
+
+マージ後の確認（本人確認後、承認範囲外）:
+1. 次の Terraform PR で plan job が `..._terraform_plan_v2` を引き受け、plan 成功と `S3: ok`。
+2. tfmigrate を含む PR（または検証 PR）で `..._tfmigrate_plan_v2` の引き受け。
+3. 失敗時は本 PR の revert PR（旧ロールはまだ PR を信頼している。revert PR も CI 定義変更のみで status-check は通る）。
+4. 両方確認できるまで P3（旧ロールの信頼を main に縮小）に進まない。

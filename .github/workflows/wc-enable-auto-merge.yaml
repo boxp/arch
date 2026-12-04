@@ -27,7 +27,7 @@ jobs:
     # BOXP-651: tfaction disables auto-merge when `terraform plan` has changes in
     # a Renovate PR. This job runs after the plan, so it must not enable
     # auto-merge again in that case (including when only this job is re-run).
-    # It reads the plan results recorded by wc-plan.yaml in this workflow run and
+    # It reads the plan results recorded by wc-plan-private.yaml in this workflow run and
     # enables auto-merge only when every target has no changes. Changes, plan
     # failures and missing or undetermined results keep auto-merge disabled.
     runs-on: ubuntu-latest

@@ -49,7 +49,7 @@ arch プロジェクトと lolice プロジェクトは密接に連携してお�
 arch/
 ├── .github/                  # GitHub Actions ワークフロー定義
 │   └── workflows/            # CI/CD パイプライン設定
-│       ├── wc-plan.yaml      # terraform plan 用ワークフロー
+│       ├── wc-plan-private.yaml # terraform plan 用ワークフロー
 │       └── ...
 ├── docs/                     # プロジェクトドキュメント
 │   ├── project_docs/         # 各プロジェクトの詳細ドキュメント

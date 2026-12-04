@@ -99,7 +99,7 @@
 
 - **管理対象（Terraform必須）**: ACLポリシー、WIF Trust Credential、DNS設定、subnet routes承認
 - **配置**: `terraform/tailscale/lolice/` 配下にターゲットを構成予定
-- **CI/CD**: `tfaction-root.yaml`の`target_groups`にtailscaleエントリを追加、`.github/workflows/wc-plan.yaml`のprovider whitelistに`tailscale/tailscale`を追加が必要
+- **CI/CD**: `tfaction-root.yaml`の`target_groups`にtailscaleエントリを追加、`.github/workflows/wc-plan-private.yaml`のprovider whitelistに`tailscale/tailscale`を追加が必要
 - **責務分離**: `arch`がTailscale設定の宣言・適用を担当、`lolice`はKubernetes上のsubnet router Podデプロイとauth key管理（External Secrets経由）を担当
 - **ロールバック**: 通常はPR revert + tfaction apply、緊急時はtargeted destroy、最終手段として管理コンソール手動操作（24時間以内にTerraform追従必須）
 
