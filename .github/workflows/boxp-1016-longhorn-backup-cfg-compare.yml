@@ -37,52 +37,86 @@ jobs:
           work="$RUNNER_TEMP/boxp-1016"
           mkdir -p "$work"
           for name in "$BACKUP_PREV" "$BACKUP_NEXT"; do
-            aws s3api get-object --bucket "$BUCKET" --key "$KEY_PREFIX/backup_${name}.cfg" "$work/${name}.raw" \
-              --query '{ContentLength: ContentLength, LastModified: LastModified}' --output json
+            # 取得結果（サイズ・更新日時など）はログに出さない
+            aws s3api get-object --bucket "$BUCKET" --key "$KEY_PREFIX/backup_${name}.cfg" "$work/${name}.raw" > /dev/null
             # 圧縮されていれば展開する（先頭 2 バイトが gzip の印）
             if [ "$(head -c 2 "$work/${name}.raw" | od -An -tx1 | tr -d ' \n')" = "1f8b" ]; then
               gzip -dc "$work/${name}.raw" > "$work/${name}.cfg"
             else
               mv "$work/${name}.raw" "$work/${name}.cfg"
             fi
+            echo "downloaded: ${name}"
           done
 
       - name: Compare (aggregate counts only)
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/boxp-1016"
+          # jq の診断には入力の値が混ざることがあるので、cfg を読む jq の標準エラーはログに出さず、失敗は固定文で終える
+          cat > "$work/validate.jq" <<'JQ'
+          type == "object"
+          and ((.Blocks // []) | type == "array")
+          and ((.Blocks // []) | all(.[]; type == "object" and (.Offset | type == "number") and (.BlockChecksum | type == "string")))
+          JQ
           cat > "$work/compare.jq" <<'JQ'
           def m2: 2097152; def m16: 16777216;
-          ($a[0].Blocks | map({key: (.Offset|tostring), value: .BlockChecksum}) | from_entries) as $pa
-          | ($b[0].Blocks | map({key: (.Offset|tostring), value: .BlockChecksum}) | from_entries) as $pb
-          | ($a[0].Blocks | map({key: .BlockChecksum, value: 1}) | from_entries) as $sa
-          | [$b[0].Blocks[] | select($pa[.Offset|tostring] != .BlockChecksum)] as $ch
-          | ($ch | map(.Offset / m16 | floor) | group_by(.) | map(length)) as $g
-          | {
-              blocks_prev: ($a[0].Blocks | length),
-              blocks_next: ($b[0].Blocks | length),
-              offsets_not_2m_aligned: ([$a[0].Blocks[], $b[0].Blocks[] | select(.Offset % m2 != 0)] | length),
-              changed_2m: ($ch | length),
-              changed_2m_bytes: (($ch | length) * m2),
-              changed_2m_new_checksum: ($ch | map(.BlockChecksum) | unique | map(select($sa[.] == null)) | length),
-              removed_2m: ([$a[0].Blocks[] | select($pb[.Offset|tostring] == null)] | length),
-              changed_16m: ($g | length),
-              changed_16m_bytes: (($g | length) * m16),
-              factor: (if ($ch | length) > 0 then (($g | length) * 8 / ($ch | length)) else null end),
-              hist_changed_2m_per_16m: ([range(1; 9) as $n | {key: ($n|tostring), value: ($g | map(select(. == $n)) | length)}] | from_entries)
-            }
+          def g16: (. / m16 | floor);
+          ($a[0].Blocks // []) as $A
+          | ($b[0].Blocks // []) as $B
+          | ([$A[], $B[] | select(.Offset % m2 != 0)] | length) as $misaligned
+          | if $misaligned > 0 then {error: "offsets_not_2m_aligned", count: $misaligned}
+            else
+              ($A | map({key: (.Offset|tostring), value: .BlockChecksum}) | from_entries) as $pa
+              | ($B | map({key: (.Offset|tostring), value: .BlockChecksum}) | from_entries) as $pb
+              | ($A | map({key: .BlockChecksum, value: 1}) | from_entries) as $sa
+              | ($B | map({key: (.Offset|g16|tostring), value: 1}) | from_entries) as $live
+              | [$B[] | select($pa[.Offset|tostring] != .BlockChecksum)] as $ch
+              | [$A[] | select($pb[.Offset|tostring] == null)] as $rm
+              | ($ch | map(.Offset|g16) | group_by(.) | map(length)) as $g
+              | ($ch | map({key: (.Offset|g16|tostring), value: 1}) | from_entries) as $chg
+              | ($rm | map(.Offset|g16) | unique) as $rmg
+              | ($rmg | map(select($chg[tostring] == null and $live[tostring] != null)) | length) as $rmonly
+              | ($rmg | map(select($live[tostring] == null)) | length) as $emptied
+              | (($g | length) + $rmonly) as $n16
+              | {
+                  blocks_prev: ($A | length),
+                  blocks_next: ($B | length),
+                  changed_2m: ($ch | length),
+                  changed_2m_bytes: (($ch | length) * m2),
+                  changed_2m_new_checksum: ($ch | map(.BlockChecksum) | unique | map(select($sa[.] == null)) | length),
+                  removed_2m: ($rm | length),
+                  changed_16m: $n16,
+                  changed_16m_bytes: ($n16 * m16),
+                  changed_16m_by_removal_only: $rmonly,
+                  emptied_16m: $emptied,
+                  factor: (if ($ch | length) > 0 then ($n16 * 8 / ($ch | length)) else null end),
+                  hist_changed_2m_per_16m: ([range(1; 9) as $n | {key: ($n|tostring), value: ($g | map(select(. == $n)) | length)}] | from_entries)
+                }
+            end
           JQ
           for name in "$BACKUP_PREV" "$BACKUP_NEXT"; do
-            # 形式の確認: 最上位の項目名と型だけ（値は出さない）
-            echo "shape ${name}: $(jq -c 'map_values(type)' "$work/${name}.cfg")"
+            if ! jq -e -f "$work/validate.jq" "$work/${name}.cfg" > /dev/null 2>&1; then
+              echo "::error::cfg format is not the expected one (${name}); no estimate is produced"
+              exit 1
+            fi
           done
-          result="$(jq -c -n --slurpfile a "$work/${BACKUP_PREV}.cfg" --slurpfile b "$work/${BACKUP_NEXT}.cfg" -f "$work/compare.jq")"
+          if ! result="$(jq -c -n --slurpfile a "$work/${BACKUP_PREV}.cfg" --slurpfile b "$work/${BACKUP_NEXT}.cfg" -f "$work/compare.jq" 2> /dev/null)"; then
+            echo "::error::comparison failed; no estimate is produced"
+            exit 1
+          fi
+          # ここから先の ${result} は個数の集計だけ（cfg の位置・ハッシュは含まない）
           echo "result: ${result}"
+          if [ "$(echo "${result}" | jq -r 'has("error")')" = "true" ]; then
+            echo "::error::offsets are not aligned to 2 MiB; no estimate is produced"
+            exit 1
+          fi
           {
             echo "### BOXP-1016: ${BACKUP_PREV} -> ${BACKUP_NEXT}"
             echo '```json'
             echo "${result}" | jq .
             echo '```'
+            echo "- バイト数と factor は、変わったブロックの個数×ブロックの大きさ（圧縮・重複排除の前）で、実際の送信量ではない。"
+            echo "- changed_16m は、変わった 2 MiB ブロックを含む 16 MiB の区切りに、ブロックが消えただけでまだ中身が残る区切り（changed_16m_by_removal_only）を足した数。全部が空になった区切り（emptied_16m）は送信が要らないので含めない。"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove downloaded files
