@@ -20,3 +20,14 @@
 ## Lean・TLA+
 
 使わない。リンクの行き先はパスからの入出力の関数、場所の表示は盤と status からの関数、戻り方は「1 つ積んで 1 つ戻る」「× で積んだ分を全部戻る」で、仕様の例の表を直接のテストにした（履歴は代わりの部品で再現）。書き込み・複数 process の並行は無い。
+
+## マージ保留（本番への自動反映を確認済み）
+
+この PR は本人の本番反映の承認があるまでマージしない（BOXP-1017 CD-01）。arch main へマージすると、次の経路で本番に自動で反映されることを確認した。
+
+1. `.github/workflows/build-kohako-studio-image.yml` が `apps/kohako-studio/**` の main への push で `ghcr.io/boxp/arch/kohako-studio:latest` などをビルドし、公開する
+2. lolice の `argoproj/argocd-image-updater/imageupdaters/kohako-studio.yaml`（`newest-build`）が新しいタグを lolice main に書き戻す
+3. lolice の `argoproj/kohako-studio/application.yaml` は `syncPolicy.automated` で自動同期する。BFF は 1 レプリカの Recreate なので、更新中は一時的に止まる
+
+- この票で行うのは、CI・レビュー・手元の実ブラウザ検証（BFF は完全モック）まで。
+- マージ（＝本番反映）するかどうかと、その時期は本人が決める。反映経路を切り離す（Image Updater の停止など）のは本番の変更にあたるので、この票では行わない。
