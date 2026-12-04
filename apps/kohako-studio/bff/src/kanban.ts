@@ -328,8 +328,21 @@ const HEADING_LINE = /^ {0,3}#{1,2}(?:[ \t]|$)/m
 const sectionTextOk = (s: unknown): s is string =>
   typeof s === 'string' && [...s].length <= 8000 && !SECTION_CONTROL.test(s)
 
+/** 段 2b-2b: 起票できる列（担当は本人に決める。AI の作業を始めさせる起票は出さない）。 */
+export const CREATE_LANES = ['Backlog', 'Ready', 'Blocked'] as const
+const CREATE_LOCKED_LANES = ['In Progress', 'Waiting', 'Done']
+const APPLIED_TICKET = /^BOXP-\d{1,6}$/
+
 export type ApplyBody =
   | { op: 'reorder'; op_id: string; lane: string; line: string; before: string | null }
+  | {
+      op: 'create'
+      op_id: string
+      lane: (typeof CREATE_LANES)[number]
+      title: string
+      priority: (typeof PRIORITIES)[number]
+      summary: string
+    }
   | { op: 'note'; op_id: string; ticket: string; text: string }
   | {
       op: 'edit'
@@ -404,6 +417,28 @@ export function validateApply(
       body: { op: 'section', op_id, ticket, lane, line, section: section as (typeof EDIT_SECTIONS)[number], from, to },
     }
   }
+  if (r.op === 'create') {
+    if (typeof r.lane !== 'string') return bad
+    if (CREATE_LOCKED_LANES.includes(r.lane)) return { ok: false, reason: 'lane_locked' }
+    if (!(CREATE_LANES as readonly string[]).includes(r.lane)) return bad
+    if (typeof r.title !== 'string') return bad
+    const title = r.title.trim()
+    if (!editValueOk('title', title) || !editValueOk('priority', r.priority)) return bad
+    if (!(r.summary === undefined || typeof r.summary === 'string') || r.summary?.includes('\r')) return bad
+    const summary = (r.summary ?? '').trim()
+    if (!sectionTextOk(summary) || HEADING_LINE.test(summary) || summary.includes('kohako-home op:')) return bad
+    return {
+      ok: true,
+      body: {
+        op: 'create',
+        op_id: r.op_id,
+        lane: r.lane as (typeof CREATE_LANES)[number],
+        title,
+        priority: r.priority as (typeof PRIORITIES)[number],
+        summary,
+      },
+    }
+  }
   if (r.op === 'note') {
     if (typeof r.ticket !== 'string' || !TICKET_ID.test(r.ticket)) return bad
     if (typeof r.text !== 'string' || !r.text.trim() || r.text.length > 4000) return bad
@@ -435,6 +470,8 @@ export function createKanbanApply(opts: { url: string; token: string; fetch: typ
         const d = data as Record<string, unknown>
         if (d.op_id !== v.body.op_id || typeof d.result !== 'string' || !RESULTS.includes(d.result)) return unavailable
         if ((r.status === 400) !== (d.result === 'rejected')) return unavailable
+        // 段 2b-2b: 起こした票の番号は形が正しい時だけ家へ返す。
+        if ('ticket' in d && !(typeof d.ticket === 'string' && APPLIED_TICKET.test(d.ticket))) delete d.ticket
         return { status: r.status, body: d }
       } catch {
         return unavailable
