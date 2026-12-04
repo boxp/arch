@@ -35,6 +35,8 @@ workflows:
     '.github/workflows/aws-cost-snapshot.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
+    '.github/workflows/boxp-1016-longhorn-backup-cfg-compare.yml':
+        - 'aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5'
     '.github/workflows/build-arc-runner-image.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc'
