@@ -171,5 +171,31 @@
     (is (not (zero? (:exit r))))
     (is (str/includes? (:err r) "request-wait"))))
 
+;; codex review of arch#16091 (spec 15 P0 対応): the request replaces the ticket
+;; through a temp file and a rename, so an interruption never leaves an empty or
+;; half-written ticket. A rename gives the path a new file: a hard link made
+;; before still holds the old content (an in-place truncate+write would change it).
+(deftest the-request-replaces-the-ticket-atomically
+  (let [vault (new-vault)
+        path (fs/path vault "Tickets" "BOXP-4.md")
+        link (fs/path vault "BOXP-4.before")
+        before (ticket vault "BOXP-4")]
+    (fs/create-link link path)
+    (let [r (run vault "request-wait" "BOXP-4" "--until" until "--assignee" "claude-opus" "--by" "hermes-agent" "--json")]
+      (is (zero? (:exit r)) (:err r))
+      (is (= before (slurp (str link))) "the old file is replaced, not rewritten in place")
+      (is (some? (fm-value (ticket vault "BOXP-4") "wait_request")))
+      (is (empty? (filter #(str/ends-with? (str (fs/file-name %)) ".tmp") (fs/list-dir (fs/path vault "Tickets"))))
+          "no temp file is left"))))
+
+;; spec 15 P1 対応: the helper only writes the request; it is unconfirmed until the
+;; runner's result (another replica may start the run before the request arrives).
+(deftest the-result-says-the-request-is-unconfirmed
+  (let [r (run (new-vault) "request-wait" "BOXP-2" "--until" until "--assignee" "claude-opus" "--by" "hermes-agent" "--json")
+        out (json/parse-string (:out r) true)]
+    (is (zero? (:exit r)) (:err r))
+    (is (= "pending" (:state out)))
+    (is (str/includes? (str (:message out)) "未確定"))))
+
 (let [{:keys [fail error]} (run-tests 'task-board-wait-request-helper-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

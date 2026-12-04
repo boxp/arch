@@ -25,3 +25,13 @@ Hermes（コハコ）の会話から、Codex への中継票を作らずに既�
 1. PR の CI・review gate 通過後に merge → codex-workspace / hermes-agent image の更新を確認。
 2. Hermes PVC の helper・SKILL.md は image から「無いときだけ」写るため、Kohako に写し直しを依頼（他 profile から直接編集しない）。
 3. 専用検証票 2 枚（時刻待ち・依存票待ち）で、実際の Hermes 会話経路から request-wait → Waiting → 条件成立で 1 回だけ Ready → 指定担当の再開を確認。
+
+## codex review（head 211e18c）P0/P1 への対応
+
+仕様: vault spec 15 章「codex review（arch#16091 head 211e18c）の P0/P1 への対応」。
+
+- P0 helper の依頼書き込み: 同じディレクトリの隠し一時ファイル → rename の原子的置換（`write-text-atomic!`）。中断で空の票が残らない。
+- P0 依頼時刻 `at`: 読めない・TTL 加算で範囲外・5 分超の未来は例外にせず「保留しない」、runner が `refused`・`invalid-at` で閉じる。
+- P1 開始中の同期: 開始の最初の書き込み（票 in-progress）からカード移動（または開始中止）までは、同じ runner の status 同期が票をカードのレーンへ戻さない（ticket mutex 下で判定）。
+- P1 別 replica: helper の成功は「未確定（pending）」と出力・SKILL に明記し、`applied` になって初めて登録済みと伝える。runner は In Progress のカードの依頼を `refused`・`run-started` で閉じ、run 後にも適用しない。
+- TLA+: 使わない（spec 15 章に理由）。

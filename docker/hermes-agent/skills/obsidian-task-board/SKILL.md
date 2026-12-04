@@ -204,8 +204,9 @@ Lane contract (BOXP-395): there is no Review lane. PR code review and the runner
 
 - 受け付ける票: カードが Ready、または Blocked で担当 boxp（票とカードが同じ rev）。In Progress・Waiting・Backlog・担当がエージェントの Blocked は拒否します。Waiting の条件を変えたいときは、先に本人の判断で Ready/Blocked へ戻してから依頼します。
 - `--until`（ISO-8601、オフセット付き）と `--for`（最大 5 票）の少なくとも一方。`--deadline` は `--for` のときだけ。`--assignee` は再開担当（runner が対応するエージェント名）。`--by`・`--reply-id` は空白なし。
-- helper は盤・rev・レーン・担当を変えず、frontmatter `wait_request` と Notes `待機登録依頼: id=wr-…` だけを書きます。runner が次の tick（通常 1〜2 分、同期を含む）で正規の `wait-reserve` として適用し、Waiting へ移します。依頼中の Ready 票は run を始めません。
-- 依頼の後は `show BOXP-55 --json` の `wait-request` を読み戻して本人に伝えます: `state=pending`（まだ runner が読んでいない）、`applied`（Waiting、`wait` が待機記録 id）、`refused`（`reason` が理由。`stale`=依頼の後に票が動いた、`expired`=1 時間以内に処理されなかった、他は runner の条件検査の理由）。拒否・適用とも本人通知は出ません。
+- helper は盤・rev・レーン・担当を変えず、frontmatter `wait_request` と Notes `待機登録依頼: id=wr-…` だけを書きます。runner が次の tick（通常 1〜2 分、同期を含む）で正規の `wait-reserve` として適用し、Waiting へ移します。runner が依頼を読んだ後の Ready 票は run を始めません。ただし Hermes の vault は runner の vault と同期でつながるだけなので、依頼が runner に届く前に run が始まることがあります（そのときは `refused`・`run-started` で閉じ、run の後にも適用されません）。
+- helper の成功（`state=pending`）は**未確定**です。本人には「依頼しました（未確定）」とだけ伝え、「Waiting に登録しました」とは言いません。
+- 依頼の後は `show BOXP-55 --json` の `wait-request` を読み戻して本人に伝えます: `state=pending`（まだ runner が読んでいない、未確定）、`applied`（ここで初めて登録済み。Waiting、`wait` が待機記録 id）、`refused`（`reason` が理由。`stale`=依頼の後に票が動いた、`expired`=1 時間以内に処理されなかった、`run-started`=依頼が届く前に run が始まった、`invalid-at`=依頼時刻が不正、他は runner の条件検査の理由）。拒否・適用とも本人通知は出ません。
 - 同じ依頼は一度だけ適用されます。`pending` の間は新しい依頼を書けません。拒否されたら理由を直して新しく依頼します。待機の取消は runner の `wait-cancel`、または本人の判断でカードを動かす（runner が次の sweep で記録を取り消す）。
 - 自分の run の票（`CODEX_TASK_BOARD_RUN_ID` の票）からは依頼できません（run は結果マーカー `TASK_BOARD_RESULT: waiting` で待ちます）。
 

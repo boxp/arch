@@ -1203,6 +1203,12 @@
   writes `wait_request` under. The run start claims the ticket with it."
   false)
 
+(defonce ^{:doc "BOXP-996 (spec 15, codex review of arch#16091 head 211e18c): tickets
+  between the start claim (status in-progress) and the card move. The status sync
+  does not project the card (still Ready) back onto them, so the Hermes helper
+  keeps refusing a request (the ticket and the card differ) until the card moves."}
+  starting-tickets (atom #{}))
+
 (declare resume-revisions)
 (defn check-expected-revs! [ticket-id]
   (when *expect-revs*
@@ -1572,8 +1578,12 @@
          (if present? :duplicate :recorded))))))))
 
 (defn project-ticket-status! [ticket-id {:keys [status done]}]
-  (update-frontmatter! ticket-id (cond-> {:status status}
-                                   (= "done" status) (assoc :closed (or done (today))))))
+  ;; BOXP-996: checked under the ticket mutex the start claim writes under, so a
+  ;; claim cannot land between the check and the write.
+  (locking (ticket-mutex ticket-id)
+    (when-not (contains? @starting-tickets ticket-id)
+      (update-frontmatter! ticket-id (cond-> {:status status}
+                                       (= "done" status) (assoc :closed (or done (today))))))))
 
 (defn sync-ticket-statuses! []
   (let [lines (vec (read-lines (board-path)))
@@ -8413,9 +8423,22 @@
     (when (and (not (str/blank? id)) (not= id (get (task-board-kv (:wait_request_result fm)) "id")))
       req)))
 
+(def wait-request-clock-skew-seconds 300)
+
+(defn wait-request-at-problem
+  "nil while the request is within its TTL; \"expired\" past it; \"invalid-at\" when
+  `at` cannot be read, overflows with the TTL or lies more than the clock skew
+  ahead (spec 15: a hand-edited `at` never throws and never holds a card)."
+  [req now]
+  (try
+    (let [at (java.time.Instant/parse (str (get req "at")))]
+      (cond
+        (.isAfter at (.plusSeconds now wait-request-clock-skew-seconds)) "invalid-at"
+        (.isAfter now (.plusSeconds at (wait-request-ttl-seconds))) "expired"))
+    (catch Exception _ "invalid-at")))
+
 (defn wait-request-expired? [req now]
-  (let [at (try (java.time.Instant/parse (str (get req "at"))) (catch Exception _ nil))]
-    (or (nil? at) (.isAfter now (.plusSeconds at (wait-request-ttl-seconds))))))
+  (some? (wait-request-at-problem req now)))
 
 (defn wait-request-holds?
   "A Ready card with a pending, unexpired request is not a run candidate: the
@@ -8434,6 +8457,8 @@
                               (case reason
                                 "stale" "依頼の後に票またはカードが変わった（rev 不一致）ため、票はそのまま"
                                 "expired" (str "依頼から " (quot (wait-request-ttl-seconds) 60) " 分を過ぎたため、票はそのまま")
+                                "invalid-at" "依頼時刻 at が読めない・範囲外・未来のため、票はそのまま"
+                                "run-started" "依頼が runner に届く前に run が始まっていた（カードが In Progress）ため、票はそのまま。run の後にも適用しない"
                                 (str reason "。票はそのまま")))
                             " (依頼者: " (get req "by") (when-let [rp (get req "reply")] (str ", reply_id=" rp)) ")"))
     (update-frontmatter! ticket {:wait_request_result
@@ -8445,17 +8470,24 @@
     state))
 
 (defn apply-wait-request!
-  "Apply the pending request of one ticket; returns \"applied\", \"refused\" or nil."
-  [ticket]
+  "Apply the pending request of one ticket; returns \"applied\", \"refused\" or nil.
+  `lane` is the card status: a request on an In Progress card reached the
+  runner after the run started (another replica, spec 15) and is refused."
+  ([ticket] (apply-wait-request! ticket nil))
+  ([ticket lane]
   (when-let [req (pending-wait-request (ticket-frontmatter ticket))]
     (let [id (get req "id")
-          existing (get (with-recheck-lock read-rechecks) ticket)]
+          existing (get (with-recheck-lock read-rechecks) ticket)
+          at-problem (wait-request-at-problem req (now))]
       (cond
         (and (wait-record? existing) (= id (:request existing)))
         (record-wait-request! ticket req "applied" (:id existing) nil)
 
-        (wait-request-expired? req (now))
-        (record-wait-request! ticket req "refused" nil "expired")
+        (= "in-progress" lane)
+        (record-wait-request! ticket req "refused" nil "run-started")
+
+        at-problem
+        (record-wait-request! ticket req "refused" nil at-problem)
 
         :else
         (try
@@ -8466,7 +8498,7 @@
           (catch clojure.lang.ExceptionInfo e
             (if (= :wait-refused (:type (ex-data e)))
               (record-wait-request! ticket req "refused" nil (.getMessage e))
-              (throw e))))))))
+              (throw e)))))))))
 
 (defn claim-run-start!
   "BOXP-996 (spec 15, codex review of arch#16091): the first write of a run that
@@ -8477,18 +8509,30 @@
   same locked write, so a later request is refused by the helper (the ticket no
   longer matches a Ready card)."
   [ticket-id]
-  (binding [*refuse-wait-request* (wait-requests-enabled?)]
-    (update-frontmatter! ticket-id {:status "in-progress"})))
+  (swap! starting-tickets conj ticket-id)
+  (try
+    (binding [*refuse-wait-request* (wait-requests-enabled?)]
+      (update-frontmatter! ticket-id {:status "in-progress"}))
+    (catch Throwable e
+      (swap! starting-tickets disj ticket-id)
+      (throw e))))
+
+(defn end-run-start!
+  "The card moved (or the start stopped): the status sync projects it again."
+  [ticket-id]
+  (swap! starting-tickets disj ticket-id))
 
 (defn apply-wait-requests! []
   (when (wait-requests-enabled?)
     (doseq [{:keys [ticket-id status]} (parse-board-cards (vec (read-lines (board-path))))
             ;; Waiting too: a request applied just before an interruption is
             ;; only recorded there (its card already moved).
-            :when (and (#{"ready" "blocked" "waiting"} status) (or (nil? @only-ticket) (= @only-ticket ticket-id))
+            ;; In Progress too: a request that reached this replica after the run
+            ;; started is closed as run-started instead of staying pending (spec 15).
+            :when (and (#{"ready" "blocked" "waiting" "in-progress"} status) (or (nil? @only-ticket) (= @only-ticket ticket-id))
                        (fs/exists? (ticket-path ticket-id)))]
       (try
-        (apply-wait-request! ticket-id)
+        (apply-wait-request! ticket-id status)
         ;; One broken ticket must not stop the tick; the request stays pending
         ;; and is retried until its TTL closes it.
         (catch Exception e
@@ -10439,6 +10483,7 @@
                   (record-ai-ops-event! ticket-id (:run-id lock) assignee action "lane-start"
                                         {:event_type "lane.changed" :lane_from status :lane_to "in-progress"}))
                 (finally
+                  (end-run-start! ticket-id)
                   (reset! committing? false)
                   (swap! committing-cards dec)))
               ;; Do not start an agent the hook would only have to stop again
@@ -14414,6 +14459,51 @@
           (request! "BOXP-2" [["id" "wr-11"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "s0"] ["at" (str (.minusSeconds @clk 7200))]])
           (check "BOXP-996: an expired request does not hold the start"
                  (do (claim-run-start! "BOXP-2") (= "in-progress" (:status (ticket-frontmatter "BOXP-2")))))
+          ;; codex review of arch#16091 head 211e18c (spec 15「P0/P1 への対応」).
+          ;; P0: an `at` that cannot be read, overflows with the TTL or lies in the
+          ;; future neither throws nor holds the card, and is refused as invalid-at.
+          (setup! true [["BOXP-2" "ready" "claude-opus" "s0"] ["BOXP-4" "ready" "claude-opus" "d0"]
+                        ["BOXP-5" "ready" "claude-opus" "e0"] ["BOXP-6" "ready" "claude-opus" "f0"]])
+          (request! "BOXP-2" [["id" "wr-12"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "s0"] ["at" "+1000000000-12-31T23:59:59Z"]])
+          (request! "BOXP-4" [["id" "wr-13"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "d0"] ["at" (str (.plusSeconds @clk 3600))]])
+          (request! "BOXP-5" [["id" "wr-14"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "e0"] ["at" "yesterday"]])
+          (request! "BOXP-6" [["id" "wr-15"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "f0"] ["at" (str (.plusSeconds @clk 60))]])
+          (check "BOXP-996: an at past the Instant range neither throws nor holds the card"
+                 (false? (try (wait-request-holds? (ticket-frontmatter "BOXP-2") @clk) (catch Exception _ :thrown))))
+          (check "BOXP-996: an at an hour ahead does not hold the card" (false? (wait-request-holds? (ticket-frontmatter "BOXP-4") @clk)))
+          (check "BOXP-996: an unreadable at does not hold the card" (false? (wait-request-holds? (ticket-frontmatter "BOXP-5") @clk)))
+          (check "BOXP-996: an at within the clock skew still holds the card" (wait-request-holds? (ticket-frontmatter "BOXP-6") @clk))
+          (check "BOXP-996: the start claim does not throw for an at past the Instant range"
+                 (= "in-progress" (try (claim-run-start! "BOXP-2") (:status (ticket-frontmatter "BOXP-2")) (catch Exception _ :thrown))))
+          (end-run-start! "BOXP-2")
+          (update-frontmatter! "BOXP-2" {:status "ready"})
+          (apply-wait-requests!)
+          (check "BOXP-996: requests with a bad at are refused as invalid-at"
+                 (every? #(= ["refused" "invalid-at"] (map (result-of %) ["state" "reason"])) ["BOXP-2" "BOXP-4" "BOXP-5"]))
+          (check "BOXP-996: a request with a bad at leaves the card in Ready"
+                 (every? #(and (= "ready" (:status (card-of %))) (nil? (rec-of %))) ["BOXP-2" "BOXP-4" "BOXP-5"]))
+          ;; P1 (replicas): a request that reaches the runner after the run started is
+          ;; refused as run-started once, and is not applied after the run.
+          (setup! true [["BOXP-3" "in-progress" "claude-opus" "c0"]])
+          (request! "BOXP-3" [["id" "wr-16"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "c0"] ["at" at]])
+          (let [before (slurp (str (board-path)))]
+            (apply-wait-requests!)
+            (apply-wait-requests!)
+            (check "BOXP-996: a request on an In Progress card is refused as run-started"
+                   (and (= ["refused" "run-started"] (map (result-of "BOXP-3") ["state" "reason"]))
+                        (= before (slurp (str (board-path)))) (nil? (rec-of "BOXP-3"))
+                        (= 1 (count (re-seq #"待機登録依頼 wr-16 を拒否" (notes-of "BOXP-3")))))))
+          ;; P1 (sync during the start): between the start claim and the card move the
+          ;; status sync does not project the Ready card back onto the ticket.
+          (setup! true [["BOXP-7" "ready" "claude-opus" "g0"]])
+          (claim-run-start! "BOXP-7")
+          (sync-ticket-statuses!)
+          (check "BOXP-996: the status sync keeps a ticket the start has claimed in-progress"
+                 (= "in-progress" (:status (ticket-frontmatter "BOXP-7"))))
+          (end-run-start! "BOXP-7")
+          (sync-ticket-statuses!)
+          (check "BOXP-996: after the start window the sync projects the card again"
+                 (= "ready" (:status (ticket-frontmatter "BOXP-7"))))
           ;; the flag off leaves requests unread
           (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
           (request! "BOXP-1" [["id" "wr-9"] ["until" (hrs 2)] ["assignee" "claude-opus"] ["by" "h"] ["rev" "r0"] ["at" at]])

@@ -189,6 +189,23 @@
   (fs/create-dirs (fs/parent path))
   (spit (str path) content))
 
+(defn write-text-atomic!
+  "BOXP-996 (spec 15, codex review of arch#16091): write a hidden temp file in the
+  same directory and rename it over `path`, so an interruption leaves the old or
+  the new ticket and never an empty or half-written one (the runner exits on a
+  ticket without frontmatter)."
+  [path content]
+  (let [target (fs/path (str path))
+        dir (fs/parent target)
+        tmp (fs/path dir (str "." (fs/file-name target) "." (random-uuid) ".tmp"))]
+    (fs/create-dirs dir)
+    (try
+      (spit (str tmp) content)
+      (java.nio.file.Files/move tmp target (into-array java.nio.file.CopyOption
+                                                       [java.nio.file.StandardCopyOption/ATOMIC_MOVE
+                                                        java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
+      (finally (fs/delete-if-exists tmp)))))
+
 (defn ticket-lock-dir []
   (fs/path (System/getProperty "java.io.tmpdir") "task-board-locks"))
 
@@ -926,9 +943,13 @@
                     new-ticket (render-ticket (fm-set (:frontmatter-lines ticket) "wait_request" value)
                                               (append-note-lines (:body-lines ticket) (or (:source opts) by) note))]
                 (when-not (:dry-run opts)
-                  (write-text! path new-ticket))
+                  (write-text-atomic! path new-ticket))
+                ;; spec 15: the request is unconfirmed until the runner writes its result
+                ;; (another replica may start the run before the request reaches it).
                 (reset! result-atom {:action "request-wait" :id id :request-id rid :request value
-                                     :rev (:rev card) :dry-run (boolean (:dry-run opts))})))))))
+                                     :rev (:rev card) :dry-run (boolean (:dry-run opts)) :state "pending"
+                                     :message (str "依頼を書きました（未確定）。runner が適用するまで待機は登録されていません。"
+                                                   "show " id " --json の wait-request.state が applied になってから登録済みと伝え、refused なら reason を伝えてください。")})))))))
     (print-result opts @result-atom)))
 
 (defn cmd-request-codex [opts id]
