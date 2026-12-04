@@ -26,11 +26,13 @@ export type NoteRecord = {
   v: number
 }
 
-export type StoreKind = 'note' | 'title'
+export type StoreKind = 'note' | 'title' | 'sec-summary' | 'sec-ac' | 'sec-context'
 /** 保存の鍵。メモは kohako-home-note:、題名（段 2b-1）は kohako-home-title:。済みの印は -done。 */
-export const storeKey = (kind: StoreKind | 'note-done' | 'title-done', ticket: string, page: string) =>
+export const storeKey = (kind: StoreKind | `${StoreKind}-done`, ticket: string, page: string) =>
   `kohako-home-${kind}:${ticket}:${page}`
 const MAX = 4000
+// 本文の節（段 2b-2a）は 8000 文字まで（runner・BFF と同じ上限）。
+const maxOf = (kind: StoreKind) => (kind.startsWith('sec-') ? 8000 : MAX)
 const TICKET = /^BOXP-\d{1,6}$/
 const OP_ID = /^[A-Za-z0-9_-]{8,64}$/
 
@@ -38,7 +40,7 @@ export const noteKey = (ticket: string, page: string) => storeKey('note', ticket
 /** 済みの印の鍵（値はそのページの記録のうち、済んだ版）。 */
 export const doneKey = (ticket: string, page: string) => storeKey('note-done', ticket, page)
 
-function parse(prefix: string, key: string, raw: string | null): NoteRecord | null {
+function parse(prefix: string, key: string, raw: string | null, max = MAX): NoteRecord | null {
   if (raw === null) return null
   let v: unknown
   try {
@@ -53,7 +55,7 @@ function parse(prefix: string, key: string, raw: string | null): NoteRecord | nu
   if (!key.startsWith(`${prefix}${ticket}:`)) return null
   const page = key.slice(`${prefix}${ticket}:`.length)
   if (!page || typeof ver !== 'number' || !Number.isSafeInteger(ver) || ver < 1) return null
-  if (typeof text !== 'string' || !text || text.length > MAX) return null
+  if (typeof text !== 'string' || !text || [...text].length > max) return null
   if (opId !== undefined && (typeof opId !== 'string' || !OP_ID.test(opId))) return null
   const r: NoteRecord = { key, page, ticket, text, at: typeof at === 'number' ? at : 0, v: ver }
   if (typeof opId === 'string') r.opId = opId
@@ -71,6 +73,7 @@ export function browserKV(): KV | null {
 
 export function noteStore(kv: KV | null, page: string, now: () => number = Date.now, kind: StoreKind = 'note') {
   const prefix = `kohako-home-${kind}:`
+  const max = maxOf(kind)
   const mark = (ticket: string, p: string) => storeKey(`${kind}-done`, ticket, p)
   // 自分の鍵への最後の書き込みが失敗した票（票ごとに覚える。別の票の成功では戻さない）。
   const failed = new Set<string>()
@@ -114,7 +117,7 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
       for (let i = 0; i < kv.length; i++) {
         const k = kv.key(i)
         if (!k?.startsWith(pre) || k === own(ticket)) continue
-        const r = parse(prefix, k, kv.getItem(k))
+        const r = parse(prefix, k, kv.getItem(k), max)
         if (r && r.ticket === ticket && doneOf(ticket, r.page) < r.v) out.push(r)
       }
     } catch {
@@ -127,7 +130,7 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
     if (!kv) return false
     let cur: NoteRecord | null
     try {
-      cur = parse(prefix, r.key, kv.getItem(r.key))
+      cur = parse(prefix, r.key, kv.getItem(r.key), max)
     } catch {
       return false
     }
@@ -151,7 +154,7 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
   ): { ok: true; text: string; opId?: string } | { ok: false; stale: boolean } {
     if (!unchanged(r)) return { ok: false, stale: true }
     const text = field ? `${field}\n${r.text}` : r.text
-    if (text.length > MAX) return { ok: false, stale: false }
+    if ([...text].length > max) return { ok: false, stale: false }
     const opId = field ? undefined : r.opId
     if (!save(ticket, text, opId)) return { ok: false, stale: false }
     // 印を書けなくても文は両方に残る（重複の方へ倒す）。

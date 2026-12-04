@@ -133,3 +133,7 @@ body.reduce-motion .board{animation:none}
 @media (max-width:360px){.bt-ob-text{display:none}#board-ticket-obsidian::before{content:"↗";font-weight:700}#board-ticket-obsidian{min-width:44px;justify-content:center}}
 .bt-note{margin:4px 0 0;font-size:.8rem;color:var(--muted)}
 @media (max-width:720px),(pointer:coarse){.bt-back,.board-ticket-head .note-alt,.bt-x{min-height:44px}.bt-x{min-width:44px}}
+/* 段 2b-2a: 本文の節の編集 */
+.bt-section h3 .bt-edit{margin-left:auto}
+.bt-section-edit{display:grid;gap:6px}
+.bt-section-edit textarea{width:100%;box-sizing:border-box;font:inherit;font-size:.86rem;line-height:1.6;padding:8px 10px;border-radius:12px;border:1px solid #e3d8ef;resize:vertical}
