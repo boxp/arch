@@ -224,3 +224,4 @@ body.reduce-motion .board{animation:none}
 .bmenu .bmove-acts button{text-align:center;padding:6px 12px;background:var(--purple);color:#fff}
 .bmenu .bmove-acts button.secondary{background:#fff;color:var(--purple);border:1px solid #cdbbe6}
 .bmenu .bmove-acts button:hover:not(:disabled){filter:brightness(1.08)}
+.bt-assign{margin-left:6px;padding:2px 10px;font-size:.85rem}

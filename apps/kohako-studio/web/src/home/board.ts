@@ -24,6 +24,15 @@ import {
   moveStore,
   moveTargets,
 } from './moveUi'
+import {
+  type AssignIntent,
+  assignAfter,
+  assignBody,
+  assignMessage,
+  assignOp,
+  assignStore,
+  assignTarget,
+} from './assignUi'
 import { browserKV, type NoteRecord, noteStore } from './noteStore'
 import {
   type EditField,
@@ -349,6 +358,8 @@ export function initBoard(opts: {
   const cardTags = new Map<string, { text: string; until: number }>()
   // 段 2b-3a: やりかけの移動（返事が分からない・busy）を票ごとに 1 鍵 kohako-home-move:{票} で覚える。
   const moves = moveStore(browserKV())
+  // 段 2b-3b: やりかけの担当の変更（返事が分からない・busy）を票ごとに 1 鍵 kohako-home-assign:{票} で覚える。
+  const assigns = assignStore(browserKV())
   // 票ごとのメモの下書き（失敗した文・書きかけの文）。欄を作り直しても戻せるように画面で覚えておく。
   const noteDrafts = new Map<string, string>()
   // 端末への保存（案 D）: 1 件 1 鍵 kohako-home-note:{票}:{ページID}。このページの鍵だけを書く・消す。
@@ -1220,7 +1231,14 @@ export function initBoard(opts: {
       dd.append(prioritySelect(t.id, target, target.priority))
       chip(dt, dd)
     } else field('優先度', t.fields.priority ?? '―')
-    field('担当', t.fields.assignee ?? '担当なし')
+    const mine = assignTarget(board, t.id, t.fields.assignee, { writable, stale: isStale() })
+    if (mine) {
+      const dt = document.createElement('dt')
+      dt.textContent = '担当'
+      const dd = document.createElement('dd')
+      dd.append(mine.from, ' ', assignButton(mine))
+      chip(dt, dd)
+    } else field('担当', t.fields.assignee ?? '担当なし')
     field('repo', t.fields.repo ?? '―')
     paneBody.append(dl)
     // 段 2b-2a: 本文の節の編集は、下書きを端末に保存できる時だけ出す（fail-closed）。
@@ -1265,6 +1283,42 @@ export function initBoard(opts: {
     await load()
     if (openId === id) await openTicket(id)
     return m.applied
+  }
+  // 段 2b-3b: 担当を本人へ戻す。結果の帯を出し、盤と票を読み直す。
+  async function sendAssign(a: AssignIntent) {
+    if (editSaving !== null || saving) return
+    if (isStale()) {
+      showBand('盤を取得できていません。古い情報のあいだは動かせません。', true)
+      return
+    }
+    const o = assignOp(assigns.get(a.ticket), a, newOpId)
+    assigns.set(o.pending)
+    editSaving = a.ticket
+    showBand('保存中…', false)
+    const r = await apply(assignBody(o.opId, a))
+    const next = assignAfter(o.pending, r)
+    if (next) assigns.set(next)
+    else assigns.clear(a.ticket)
+    editSaving = null
+    const m = assignMessage(a.ticket, r)
+    showBand(m.text, m.alert)
+    await load()
+    if (openId === a.ticket) await openTicket(a.ticket)
+  }
+  function assignButton(a: AssignIntent): HTMLButtonElement {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'secondary bt-assign'
+    b.textContent = '自分の担当にする'
+    b.setAttribute('aria-label', `担当を boxp に変える（現在: ${a.from}）`)
+    b.disabled = editSaving !== null
+    b.addEventListener('click', () => {
+      b.disabled = true
+      void sendAssign(a).then(() => {
+        if (b.isConnected) b.disabled = editSaving !== null
+      })
+    })
+    return b
   }
   function prioritySelect(id: string, target: EditTarget, current: string): HTMLSelectElement {
     const sel = document.createElement('select')
