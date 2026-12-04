@@ -1,8 +1,9 @@
 #!/usr/bin/env bb
-;; Tests the plan_file_s3 setting of tfaction-root.yaml (BOXP-978 TD-02).
+;; Tests the plan_file_s3 setting of tfaction-root.yaml (BOXP-978 TD-03).
 ;; Expected values come from the spec (Obsidian Projects/arch-required-ci-migration/spec.md,
-;; section 10, rule R21, examples Q12/Q12b), not from the implementation.
-;; tfaction uses the first target group whose working_directory glob matches (minimatch);
+;; section 10, rule R29, examples Q19-Q22), not from the implementation.
+;; tfaction resolves plan_file_s3 as tfaction.yaml -> first matching target group -> root,
+;; using the first target group whose working_directory glob matches (minimatch);
 ;; the glob here supports only `**` and `*`, which is all tfaction-root.yaml uses.
 ;; Usage: bb tests/plan-file-s3/test-root-config.bb [path/to/repo]
 (require '[clj-yaml.core :as yaml]
@@ -27,34 +28,40 @@
         "$")))
 (defn first-group [wd]
   (first (filter #(re-matches (glob->re (:working_directory %)) wd) (:target_groups root))))
+(defn wd-conf [wd]
+  (let [f (fs/path repo wd "tfaction.yaml")]
+    (when (fs/exists? f) (yaml/parse-string (slurp (str f))))))
 (defn effective [wd]
-  (let [wd-file (fs/path repo wd "tfaction.yaml")
-        wd-conf (when (fs/exists? wd-file) (yaml/parse-string (slurp (str wd-file))))
-        g (first-group wd)]
+  (let [g (first-group wd)]
     {:group g
-     :plan-file-s3 (or (:plan_file_s3 wd-conf) (:plan_file_s3 g) (:plan_file_s3 root))}))
+     :plan-file-s3 (or (:plan_file_s3 (wd-conf wd)) (:plan_file_s3 g) (:plan_file_s3 root))}))
 
 (def want {:bucket "boxp-arch-tfaction-plan-file" :key_prefix "tfaction_plan/"})
+(def targets
+  (sort (for [f (fs/glob repo "terraform/**/tfaction.yaml")]
+          (str (fs/relativize repo (fs/parent f))))))
 
-;; Q12: no root setting (tfaction falls back to it, also for the bucket target).
-(check "Q12" (nil? (:plan_file_s3 root)) "no root plan_file_s3")
+;; Q19: the root has the setting.
+(check "Q19" (= want (:plan_file_s3 root)) "root plan_file_s3 is the private bucket")
 
-;; Q12b: the bucket target stores its plan in Artifacts (the bucket does not exist
-;; before its own apply); its group keeps the same roles as terraform/aws/**.
-(let [{:keys [group plan-file-s3]} (effective "terraform/aws/tfaction")
-      aws (first (filter #(= "terraform/aws/**" (:working_directory %)) (:target_groups root)))]
-  (check "Q12b" (= "terraform/aws/tfaction" (:working_directory group))
+;; Q20: the root is the only place (no target group, no tfaction.yaml).
+(doseq [g (:target_groups root)]
+  (check "Q20" (nil? (:plan_file_s3 g))
+         (str "group " (:working_directory g) " has no plan_file_s3")))
+(doseq [wd targets]
+  (check "Q20" (nil? (:plan_file_s3 (wd-conf wd)))
+         (str wd "/tfaction.yaml has no plan_file_s3")))
+
+;; Q21: the bucket target is not excluded; it uses terraform/aws/**.
+(let [{:keys [group plan-file-s3]} (effective "terraform/aws/tfaction")]
+  (check "Q21" (= "terraform/aws/**" (:working_directory group))
          (str "terraform/aws/tfaction uses group " (:working_directory group)))
-  (check "Q12b" (nil? plan-file-s3) "terraform/aws/tfaction has no plan_file_s3")
-  (check "Q12b" (= (dissoc aws :working_directory :template_dir :plan_file_s3) (dissoc group :working_directory :template_dir))
-         "terraform/aws/tfaction keeps the settings of terraform/aws/**"))
+  (check "Q21" (= want plan-file-s3) "terraform/aws/tfaction stores its plan in S3"))
 
-;; Every other target (every directory with a tfaction.yaml) inherits the root setting.
-(doseq [f (sort (map str (fs/glob repo "terraform/**/tfaction.yaml")))
-        :let [wd (str (fs/relativize repo (fs/parent f)))]
-        :when (not= wd "terraform/aws/tfaction")]
-  (check "Q12b" (= want (select-keys (:plan-file-s3 (effective wd)) [:bucket :key_prefix]))
-         (str wd " stores its plan in S3")))
+;; Q22: every target (every directory with a tfaction.yaml) stores its plan in S3.
+(check "Q22" (some #{"terraform/aws/tfaction"} targets) "terraform/aws/tfaction is a target")
+(doseq [wd targets]
+  (check "Q22" (= want (:plan-file-s3 (effective wd))) (str wd " stores its plan in S3")))
 
 (when (pos? @failures)
   (println @failures "failure(s)")
