@@ -196,9 +196,29 @@ lock_jobs_violations() { # lock_jobs_violations FILE -> 違反の一覧 (無け�
     prev+=("$name")
   done < <(lock_jobs "$1")
 }
-for wf in apply-ansible.yml upgrade-k8s.yml; do
+for wf in apply-ansible.yml upgrade-k8s.yml worker-hwe-kernel.yml; do
   check "serial-jobs: $wf has lock-taking jobs" "yes" "$([ -n "$(lock_jobs "$WF_DIR/$wf")" ] && echo yes || echo no)"
   check "serial-jobs: $wf lock-taking jobs never overlap" "" "$(lock_jobs_violations "$WF_DIR/$wf" | paste -sd';' -)"
+done
+
+# 10. 前提 (spec §5.1、BOXP-920 codex P0): lock を取る workflow はすべて
+#     (a) acquire の後、最初の変更 step (ansible-playbook) の直前に check を置く (保持を失っていれば何も変えない)
+#     (b) Plan 側の競合検索 (ansible-plan-cp-conflicts.sh) の対象に入っている (変更中に lock を失っても Plan が譲る)
+CONFLICTS="${CP_MUTATION_LOCK_TEST_CONFLICTS:-$SCRIPT_DIR/ansible-plan-cp-conflicts.sh}"
+check_before_playbook() { # FILE -> 違反の一覧 (acquire の後、check を挟まずに ansible-playbook が来たら出す)
+  awk '
+    /cp-mutation-lock\.sh acquire/ { armed = 1; checked = 0; next }
+    /cp-mutation-lock\.sh check/ { checked = 1; next }
+    /cp-mutation-lock\.sh release/ { armed = 0; next }
+    armed && /ansible-playbook/ && !checked { print FILENAME ":" NR ": ansible-playbook without a preceding check" }
+  ' "$1"
+}
+conflict_wfs=$(sed -n 's/^for wf in \(.*\); do$/\1/p' "$CONFLICTS" | head -1)
+for f in "$WF_DIR"/*.yml; do
+  grep -q 'cp-mutation-lock\.sh acquire' "$f" || continue
+  wf=$(basename "$f")
+  check "check-before-change: $wf" "" "$(check_before_playbook "$f" | paste -sd';' -)"
+  check "plan-conflicts-list: $wf" "yes" "$(case " $conflict_wfs " in *" $wf "*) echo yes ;; *) echo no ;; esac)"
 done
 
 echo

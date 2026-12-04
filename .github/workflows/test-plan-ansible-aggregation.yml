@@ -12,6 +12,7 @@ on:
       - '.github/scripts/cp-mutation-lock*.sh'
       - '.github/workflows/apply-ansible.yml'
       - '.github/workflows/upgrade-k8s.yml'
+      - '.github/workflows/worker-hwe-kernel.yml'
       - '.github/workflows/test-plan-ansible-aggregation.yml'
       - '.github-comment-ansible.yaml'
       - 'tests/test_plan_ansible_aggregation.py'

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # BOXP-855: CP の並列 Plan と競合する run を1行ずつ出す (spec §5.1)。何も出なければ競合なし。
-#   - Apply Ansible / Upgrade Kubernetes (lolice-production-cluster-mutation) の未完了 run
+#   - Apply Ansible / Upgrade Kubernetes / Worker HWE Kernel (lolice-production-cluster-mutation) の未完了 run
 #   - CP を1台ずつ別 job にした旧形式の Plan run の、未完了の `Plan shanghai-N` job (lock を取らない)
 # GitHub API が読めなければ非0で終わる (supervisor は2回続けば欠測として degrade する)。
 set -euo pipefail
 repo="${GITHUB_REPOSITORY:?}"
 self="${GITHUB_RUN_ID:-0}"
 
-for wf in apply-ansible.yml upgrade-k8s.yml; do
+for wf in apply-ansible.yml upgrade-k8s.yml worker-hwe-kernel.yml; do
   ids=$(gh api "repos/$repo/actions/workflows/$wf/runs?per_page=100" \
     --jq '.workflow_runs[] | select(.status != "completed") | .id')
   for id in $ids; do echo "${wf%.yml}-running:$id"; done

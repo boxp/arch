@@ -157,6 +157,13 @@ jobs:
         timeout-minutes: 50
         run: .github/scripts/cp-mutation-lock.sh acquire
 
+      # The lock holder is a background SSH session; if it ended between acquire and here, change nothing
+      # (same as upgrade-k8s). Once the playbook starts, losing the lock does not stop it: Plan runs look
+      # for unfinished runs of this workflow (ansible-plan-cp-conflicts.sh) and yield (spec §5.1).
+      - name: Check control plane Plan locks are still held
+        if: inputs.mode != 'check'
+        run: .github/scripts/cp-mutation-lock.sh check
+
       - name: Run worker HWE kernel playbook
         shell: bash
         run: |
