@@ -56,3 +56,34 @@ P2 で確認すること: `terraform/tailscale/lolice/wif.tf` の `job_workflow_
 
 - 評価器は実 AWS ではない。実際の引き受けは P2 後の PR の plan 成功（T1）で確認する。
   T2〜T4 の拒否を実 run で確かめるには旧 run の再実行が要るので行わない（CD-01）。
+
+## 信頼条件が保証する範囲（レビュー P2 を受けて明記）
+
+- AWS（IAM 信頼条件）が保証するのは「`sub` = `repo:boxp/arch:pull_request` かつ plan job の reusable workflow が
+  `wc-plan-private.yaml` で、ref が PR の merge ref」であることだけ。これで旧定義（R27/R28）とは区別できる。
+- 「承認済みの CI 定義か」「base が `main` か」「同一リポジトリのブランチか」は AWS では見ない。引き続き GitHub 側
+  （`ci-trust-decision.sh` の CI 定義変更ガード・fork PR 拒否、`main` の ruleset、fork PR には OIDC の書き込み権限がない
+  GitHub の既定）に依存する。新ロールはこの GitHub 側の制約を緩めず、旧ロールより信頼範囲を狭めるだけ。
+- fork PR からの引き受けは、実リポジトリでの証跡を取っていない（未確認）。`ci-trust-decision.sh` が fork の
+  `terraform/**` 変更を失敗にする前提で、旧ロールと同じ扱い。
+
+## P1 マージ前の確認事項（TD-03、CD-03）
+
+1. PR #16097 の最新 head で CI 全成功、codex レビュー P0/P1 なし。
+2. plan（`terraform/aws/tfaction`）が「追加 9・変更 1（バケットポリシーの書き込み例外に新 plan ロールを追加）・削除 0」のまま。
+   旧ロール・apply ロール・CI 定義は不変。新ロールは P2 まで誰も引き受けない。
+3. レビュー P2 のうち P1 に効くものを修正済み: モジュール作成ポリシーへのアタッチメントに `depends_on = [module.aws]`
+   （空環境からの復旧時の順序）、A5 をアタッチメントの実値の完全一致で検査、Q15〜Q17 の書き込み許可ロールを
+   Terraform コード（`plan_role_arns`・put ポリシーの付与先）から読む。
+4. apply 後の確認（本番変更はこの apply のみ）: main の apply が成功し、`GitHubActions_Terraform_AWS_terraform_plan_v2`・
+   `..._tfmigrate_plan_v2` が存在、旧 plan ロールの PR plan が引き続き成功すること（以後の任意の Terraform PR）。
+5. 切り戻し: revert PR を main にマージ → apply で新ロールとバケット例外の追加を削除（旧ロールは無関係）。
+
+## P2 以降の手順（P1 承認範囲外、別途本人確認）
+
+- P2 の切替確認は **Terraform plan と tfmigrate plan の両方**で行う: 同じ PR（または tfmigrate を含む検証 PR）で
+  plan job が `..._terraform_plan_v2`、tfmigrate plan job が `..._tfmigrate_plan_v2` を引き受けたことを
+  ジョブログの assumed role（CloudTrail の AssumeRoleWithWebIdentity でも可）で確認するまで P3 に進まない。
+- Tailscale `terraform/tailscale/lolice/wif.tf` の `job_workflow_ref`（`wc-plan.yaml@...`）は、現行ガードが CI 定義と
+  `terraform/**` の同時変更を拒否するため **P2 と別 PR** にする。順序: (a) P2 前に wif.tf を新旧両方の参照を許可する形へ
+  変える PR、(b) P2、(c) 旧参照を外す PR。target は停止中（spec §8）なので、再開時に新参照へ切り替えるだけでもよい（本人選択）。

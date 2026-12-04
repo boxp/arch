@@ -27,10 +27,42 @@ tfmigrate_plan_role="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_tf
 plan_role_v2="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_terraform_plan_v2"
 tfmigrate_plan_role_v2="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_tfmigrate_plan_v2"
 
+# The writers of plan files come from the Terraform code (plan_file_s3.tf, plan_role_arns),
+# not from a fixed list, so dropping a role there fails Q5/Q15 (BOXP-991 review).
+tf_role_arn() {
+  case "$1" in
+    module.aws.aws_iam_role_terraform_plan_arn) echo "$plan_role" ;;
+    aws_iam_role.terraform_plan_v2.arn) echo "$plan_role_v2" ;;
+    module.aws.aws_iam_role_tfmigrate_plan_arn) echo "$tfmigrate_plan_role" ;;
+    aws_iam_role.tfmigrate_plan_v2.arn) echo "$tfmigrate_plan_role_v2" ;;
+    module.aws.aws_iam_role_terraform_apply_arn) echo "$apply_role" ;;
+    *) echo "unknown:$1" ;;
+  esac
+}
+plan_writer_arns="$(
+  awk '
+    /^[[:space:]]*plan_role_arns[[:space:]]*=[[:space:]]*\[/ { inside = 1; next }
+    inside && /^[[:space:]]*\]/ { exit }
+    inside { sub(/#.*/, ""); gsub(/[[:space:],]/, ""); if ($0 != "") print }
+  ' "${dir}/plan_file_s3.tf" | while read -r expr; do tf_role_arn "$expr"; done | jq -R . | jq -cs .
+)"
+# The roles that have the put policy attached (aws_iam_role_policy with the put template).
+put_policy_roles="$(
+  awk '
+    /^resource "aws_iam_role_policy" / { inside = 1; r = ""; t = 0; next }
+    inside && /^}/ { if (t) print r; inside = 0; next }
+    inside && /^[[:space:]]*role[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/, ""); r = $0 }
+    inside && /plan_file_put_policy\.json\.tftpl/ { t = 1 }
+  ' "${dir}"/*.tf | sed -e 's/^aws_iam_role\.\([a-z0-9_]*\)\.name$/aws_iam_role.\1.arn/' \
+    -e 's/^module\.aws\.aws_iam_role_\([a-z_]*\)_name$/module.aws.aws_iam_role_\1_arn/' |
+    while read -r expr; do tf_role_arn "$expr"; done
+)"
+has_put_policy() { grep -qxF "$1" <<<"$put_policy_roles"; }
+
 render() {
   sed -e "s|\${bucket}|${bucket}|g" \
     -e "s|\${apply_role_arn}|${apply_role}|g" \
-    -e "s|\${jsonencode(plan_role_arns)}|[\"${plan_role}\",\"${plan_role_v2}\"]|g" \
+    -e "s|\${jsonencode(plan_role_arns)}|${plan_writer_arns}|g" \
     -e "s|\${key_prefix}|tfaction_plan/|g" "$1"
 }
 
@@ -52,14 +84,15 @@ fi
 
 # Identity policies (Allow only) per principal. ReadOnlyAccess grants s3:Get* and
 # s3:List* on every resource; AdministratorAccess grants everything. The plan role
-# also gets the new put policy under test.
+# also gets the new put policy under test, when the Terraform code attaches it.
 identity_policies() {
   case "$1" in
-    "$plan_role" | "$plan_role_v2")
-      jq -n --argjson put "$put_policy" '[{Effect: "Allow", Action: ["s3:Get*", "s3:List*"], Resource: "*"}] + ($put.Statement | if type == "array" then . else [.] end)'
-      ;;
-    "$tfmigrate_plan_role" | "$tfmigrate_plan_role_v2")
-      jq -n '[{Effect: "Allow", Action: ["s3:Get*", "s3:List*"], Resource: "*"}]'
+    "$plan_role" | "$plan_role_v2" | "$tfmigrate_plan_role" | "$tfmigrate_plan_role_v2")
+      if has_put_policy "$1"; then
+        jq -n --argjson put "$put_policy" '[{Effect: "Allow", Action: ["s3:Get*", "s3:List*"], Resource: "*"}] + ($put.Statement | if type == "array" then . else [.] end)'
+      else
+        jq -n '[{Effect: "Allow", Action: ["s3:Get*", "s3:List*"], Resource: "*"}]'
+      fi
       ;;
     "$apply_role")
       jq -n '[{Effect: "Allow", Action: "*", Resource: "*"}]'

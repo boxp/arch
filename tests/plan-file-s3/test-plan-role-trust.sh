@@ -130,26 +130,35 @@ if grep -Eq '^[[:space:]]*plan_role_v2_trust[[:space:]]*=[[:space:]]*templatefil
 else
   fail "A4 local.plan_role_v2_trust is not rendered from policies/plan_role_v2_trust.json.tftpl"
 fi
-# A5: role -> policies (ReadOnlyAccess and the module policies by name).
-want_attach() {
-  local role="$1" policy="$2"
-  if awk -v role="aws_iam_role.${role}.name" -v pol="$policy" '
-      /^resource "aws_iam_role_policy_attachment"/ { inside = 1; r = 0; p = 0; next }
-      inside && /^}/ { if (r && p) found = 1; inside = 0; next }
-      inside && index($0, role) { r = 1 }
-      inside && index($0, pol) { p = 1 }
-      END { exit found ? 0 : 1 }' "$roles_file"; then
-    echo "ok: A5 ${role} has ${policy}"
-  else
-    fail "A5 ${role} does not have ${policy}"
-  fi
+# A5: role -> policies (ReadOnlyAccess and the module policies by name), as the exact set of
+# attachments, read from the role and policy_arn values (not from comments). Module policies
+# have no ARN output, so each of those attachments must depend on module.aws.
+# shellcheck disable=SC2016 # matches the literal ${...} in the Terraform code
+attachments() {
+  awk '
+    /^resource "aws_iam_role_policy_attachment"/ { inside = 1; r = ""; p = ""; d = 0; next }
+    inside && /^}/ { print r "|" p "|" d; inside = 0; next }
+    inside && /^[[:space:]]*role[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/, ""); r = $0 }
+    inside && /^[[:space:]]*policy_arn[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/, ""); gsub(/"/, ""); p = $0 }
+    inside && /^[[:space:]]*depends_on[[:space:]]*=[[:space:]]*\[module\.aws\][[:space:]]*$/ { d = 1 }
+  ' "$roles_file" | sed -e 's/^aws_iam_role\.\([a-z0-9_]*\)\.name|/\1|/' \
+    -e 's/arn:aws:iam::\${local\.plan_role_v2_account}:policy\//module:/' | sort
 }
-want_attach terraform_plan_v2 'arn:aws:iam::aws:policy/ReadOnlyAccess'
-want_attach terraform_plan_v2 'GitHubActions_Terraform_AWS_read_terraform_state'
-want_attach terraform_plan_v2 'GitHubActions_Terraform_AWS_lock_terraform_state'
-want_attach tfmigrate_plan_v2 'arn:aws:iam::aws:policy/ReadOnlyAccess'
-want_attach tfmigrate_plan_v2 'GitHubActions_Terraform_AWS_read_terraform_state'
-want_attach tfmigrate_plan_v2 'GitHubActions_Terraform_AWS_read_tfmigrate_history'
+want_attachments="$(sort <<'WANT'
+terraform_plan_v2|arn:aws:iam::aws:policy/ReadOnlyAccess|0
+terraform_plan_v2|module:GitHubActions_Terraform_AWS_read_terraform_state|1
+terraform_plan_v2|module:GitHubActions_Terraform_AWS_lock_terraform_state|1
+tfmigrate_plan_v2|arn:aws:iam::aws:policy/ReadOnlyAccess|0
+tfmigrate_plan_v2|module:GitHubActions_Terraform_AWS_read_terraform_state|1
+tfmigrate_plan_v2|module:GitHubActions_Terraform_AWS_read_tfmigrate_history|1
+WANT
+)"
+got_attachments="$(attachments)"
+if [[ "$got_attachments" == "$want_attachments" ]]; then
+  echo "ok: A5 the new roles have exactly the old roles' policies (module policies after module.aws)"
+else
+  fail "A5 attachments differ: $(diff <(echo "$want_attachments") <(echo "$got_attachments") | grep '^[<>]' | tr '\n' ' ')"
+fi
 
 if [[ "$failures" -ne 0 ]]; then
   echo "${failures} failure(s)"

@@ -49,11 +49,17 @@ resource "aws_iam_role_policy_attachment" "terraform_plan_v2_readonly" {
 resource "aws_iam_role_policy_attachment" "terraform_plan_v2_read_terraform_state" {
   role       = aws_iam_role.terraform_plan_v2.name
   policy_arn = "arn:aws:iam::${local.plan_role_v2_account}:policy/GitHubActions_Terraform_AWS_read_terraform_state"
+
+  # The module (v0.2.5) has no output for its policy ARNs: wait for it to create them.
+  depends_on = [module.aws]
 }
 
 resource "aws_iam_role_policy_attachment" "terraform_plan_v2_lock_terraform_state" {
   role       = aws_iam_role.terraform_plan_v2.name
   policy_arn = "arn:aws:iam::${local.plan_role_v2_account}:policy/GitHubActions_Terraform_AWS_lock_terraform_state"
+
+  # The module (v0.2.5) has no output for its policy ARNs: wait for it to create them.
+  depends_on = [module.aws]
 }
 
 resource "aws_iam_role_policy_attachment" "tfmigrate_plan_v2_readonly" {
@@ -64,11 +70,17 @@ resource "aws_iam_role_policy_attachment" "tfmigrate_plan_v2_readonly" {
 resource "aws_iam_role_policy_attachment" "tfmigrate_plan_v2_read_terraform_state" {
   role       = aws_iam_role.tfmigrate_plan_v2.name
   policy_arn = "arn:aws:iam::${local.plan_role_v2_account}:policy/GitHubActions_Terraform_AWS_read_terraform_state"
+
+  # The module (v0.2.5) has no output for its policy ARNs: wait for it to create them.
+  depends_on = [module.aws]
 }
 
 resource "aws_iam_role_policy_attachment" "tfmigrate_plan_v2_read_tfmigrate_history" {
   role       = aws_iam_role.tfmigrate_plan_v2.name
   policy_arn = "arn:aws:iam::${local.plan_role_v2_account}:policy/GitHubActions_Terraform_AWS_read_tfmigrate_history"
+
+  # The module (v0.2.5) has no output for its policy ARNs: wait for it to create them.
+  depends_on = [module.aws]
 }
 
 # Write plan files to the private bucket, like the old plan role (spec section 10).
