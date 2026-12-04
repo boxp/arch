@@ -144,7 +144,8 @@ attachments() {
   ' "$roles_file" | sed -e 's/^aws_iam_role\.\([a-z0-9_]*\)\.name|/\1|/' \
     -e 's/arn:aws:iam::\${local\.plan_role_v2_account}:policy\//module:/' | sort
 }
-want_attachments="$(sort <<'WANT'
+want_attachments="$(
+  sort <<'WANT'
 terraform_plan_v2|arn:aws:iam::aws:policy/ReadOnlyAccess|0
 terraform_plan_v2|module:GitHubActions_Terraform_AWS_read_terraform_state|1
 terraform_plan_v2|module:GitHubActions_Terraform_AWS_lock_terraform_state|1
