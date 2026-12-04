@@ -55,7 +55,6 @@ it('cuts a long body at 300 characters as the bubble does', () => {
 
 it('speaks only when 読み上げ is ON and the chosen voice can play', () => {
   expect(canSpeak({ on: true, voice: 'kohaku', deviceVoice: false })).toBe(true)
-  expect(canSpeak({ on: true, voice: 'drama3', deviceVoice: false })).toBe(true)
   expect(canSpeak({ on: false, voice: 'kohaku', deviceVoice: true })).toBe(false)
   expect(canSpeak({ on: true, voice: 'browser', deviceVoice: false })).toBe(false)
   expect(canSpeak({ on: true, voice: 'browser', deviceVoice: true })).toBe(true)

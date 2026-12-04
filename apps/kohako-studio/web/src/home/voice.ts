@@ -7,18 +7,13 @@ export const VOICE_PARALLEL = 2,
   VOICE_AHEAD = 3
 // BOXP-715 TD-02: 1 回の合成要求の待ち上限（nginx の 95 秒より短く）。超えたら再試行せず失敗にする。
 export const VOICE_REQUEST_TIMEOUT_MS = 90000
-/** BOXP-715 TD-02: 返答の本文を読み上げの開始を待たずに出すまでの時間。null は待ちのタイマーを使わない（端末の声）。 */
-/**
- * BOXP-715 TD-02: 読み上げの続きを守るために次の発言の自動送信を止めるか。
- * 本人の停止は従来どおり止める。読み上げ失敗も止めるが、試用声 Drama-3 の失敗では止めない（遅い試用声のせいで次の返答が届かなくならないように）。
- */
-export function speechHoldsQueue(s: { voice: string; trouble: boolean; paused: boolean; remaining: boolean }): boolean {
+/** BOXP-715 TD-02: 読み上げの続きを守るために次の発言の自動送信を止めるか（本人の停止・読み上げ失敗で止める）。 */
+export function speechHoldsQueue(s: { trouble: boolean; paused: boolean; remaining: boolean }): boolean {
   if (!s.remaining) return false
-  if (s.paused) return true
-  return s.trouble && s.voice !== 'drama3'
+  return s.paused || s.trouble
 }
+/** BOXP-715 TD-02: 返答の本文を読み上げの開始を待たずに出すまでの時間。null は待ちのタイマーを使わない（端末の声）。 */
 export function replyTextWaitMs(voice: string): number | null {
-  if (voice === 'drama3') return 0
   if (voice === 'browser') return null
   return 8000
 }
@@ -49,8 +44,6 @@ export function createVoicePlayer(deps: {
   createUrl(blob: Blob): string
   revokeUrl(url: string): void
   retryDelay?(): Promise<void>
-  /** BOXP-715: 合成に使う声。drama3 のときだけ body に voice を付ける（未指定・kohaku は従来どおり）。 */
-  voice?(): 'kohaku' | 'drama3'
   mixer?: { enabled(): boolean; context(): Promise<AudioContext | null>; gain(): number }
 }) {
   let generation = 0,
@@ -97,15 +90,12 @@ export function createVoicePlayer(deps: {
     cancel()
     const current = generation,
       signal = controller.signal
-    // BOXP-715 TD-02: 試用声 Drama-3 は CPU 合成が音声長の数倍かかるため、区切りをまとめず同時 1 件で送る。
-    const slow = deps.voice?.() === 'drama3',
-      parallel = slow ? 1 : VOICE_PARALLEL
     const groups: { first: number; last: number; text: string }[] = []
     let previousChars = 0
     for (let i = start; i < input.length; ) {
       const first = i
       let text = input[i++]
-      if (first !== start && !slow) {
+      if (first !== start) {
         // 合成は音声長の約 0.7〜0.8 倍。先行再生で余裕を作るため 1.6 倍ずつ増やす。
         const limit = Math.min(120, Math.max(60, Math.round(previousChars * 1.6)))
         while (i < input.length) {
@@ -136,7 +126,7 @@ export function createVoicePlayer(deps: {
           redirect: 'manual',
           cache: 'no-store',
           headers: { 'content-type': 'application/json', 'X-Kohako-Request': '1' },
-          body: JSON.stringify(deps.voice?.() === 'drama3' ? { text: sentence, voice: 'drama3' } : { text: sentence }),
+          body: JSON.stringify({ text: sentence }),
           signal: request.signal,
         })
         if (!r.ok) throw Error('fetch_failed')
@@ -176,7 +166,7 @@ export function createVoicePlayer(deps: {
         current === generation &&
         next < groups.length &&
         next - started < VOICE_AHEAD &&
-        fetching < parallel
+        fetching < VOICE_PARALLEL
       )
         fetchNext()
     }
