@@ -5,7 +5,8 @@
 # KOHAKO_DIGEST_CMD: 「<image>:<tag> を受けて digest を 1 行出す」コマンド（テスト用の差し替え）。
 set -euo pipefail
 [ $# -eq 2 ] || {
-  echo "usage: $0 <image> <tree-tag>" >&2; exit 2
+  echo "usage: $0 <image> <tree-tag>" >&2
+  exit 2
 }
 image=$1 tree_tag=$2
 digest() {
