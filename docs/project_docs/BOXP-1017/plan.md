@@ -39,7 +39,7 @@
 
 1. lolice: codex-workspace の読み取り口 8091 に `GET /notes?path=`（boxp/lolice#1688）。仕様 `kanban-board-spec.md`「通常ノートを 1 件読む」。
 2. arch BFF（この PR の最初の段）: `POST /kohako/api/v1/notes`（JSON 本文 `{path}`。パスは題名を含むので URL に載せず、nginx のどのログにも出さない。URL にクエリが付いた要求は 400）。本人は読み取り口のノート、検証用は合成の 3 つだけ、眼鏡・通知・テロップは 403。パス検査を BFF でも行う。`KOHAKO_NOTE_BASE_URL` が無い間は 503 `note_disabled`（盤の設定とは別）。`cache-control: private, no-store`、本文・パスをログに書かない。仕様 `Projects/kohako-home/note-preview-spec.md`。
-3. arch web（続けて同じ PR か次の PR）: ノートリンクを「名前＝家の中（`#note/…`）＋`Obsidianで開く`」に、プレビューの面（表・プロパティ・目次・失敗時の表示・戻る/×）、設定 `home`／`obsidian`（保存値 `github` は `home`）、GitHub の撤去。読み取り口が未設定の間は今の形を保つ。仕様は note-link-spec と note-preview-spec に先に足す。
-4. 検証: 合成のノートと BFF モックで PC・スマホ・幅 320 の実ブラウザ検証。実在のノートは使わない。
+3. arch web（この PR、実装済み）: ノートリンクを「名前＝家の中（`#note/…`）＋`Obsidianで開く`」に、プレビューの面（表・プロパティ・チェックの印・目次・失敗時の表示・戻る/×）、設定 `家の中で見る`（`home`、既定）／`Obsidianで開く`。保存は新しい鍵 `noteTarget`（前の鍵 `noteOpen` は既定 `obsidian` が全端末に保存されていて本人の選択と区別できないため読まない）。GitHub の撤去。BFF に `GET /kohako/api/v1/notes/status`（設定の有無だけ）を足し、ノートが使えない間はノートの名前を Obsidian だけにする（押しても何も起きない部品は出さない）。仕様は note-link-spec「ノートのリンクも家の中で開く（BOXP-1017 段 2）」と note-preview-spec「家の画面（プレビュー）」に先に足した。
+4. 検証: 合成のノートと BFF モックで PC・スマホ・幅 320 の実ブラウザ検証（`verify/home/note1017.mjs` 62 項目、段 1 の `link1017.mjs` を段 2 の形に更新して 49 項目、すべて PASS、外部通信なし）。実在のノートは使わない。証跡はリポジトリ外 `/home/boxp/verification-artifacts/BOXP-1017/stage2-note-preview/`・`stage2-link/`。
 
-Lean・TLA+ は使わない（BFF・読み取り口はパスと身元から 1 回の応答を決める入出力の関数で、状態・並行がない）。
+Lean・TLA+ は使わない（BFF・読み取り口はパスと身元から 1 回の応答を決める入出力の関数で、状態・並行がない。画面の戻り方は段 1 と同じ 2 規則（LinkNav）で、仕様の例の表を直接テストと実ブラウザーの手順にした。リンクの形・表・frontmatter・目次・失敗表示も入出力の関数として表を直接テストにした）。

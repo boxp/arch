@@ -125,7 +125,7 @@ describe('#note/ の読み方', () => {
 const homeForm = (wrap: El, name: string, href: string, obsidian: string, kind: 'ticket' | 'note') => {
   expect(wrap.children).toHaveLength(2)
   const [main, button] = wrap.children
-  expect(main).toMatchObject({ tag: 'a', className: `home-link ${kind}`, href })
+  expect(main).toMatchObject({ tag: 'a', className: `home-link home-${kind}`, href })
   expect(main).not.toHaveProperty('target')
   expect(main.children.map((c) => c.textContent)).toEqual([name])
   const path = must(obsidianNotePath(obsidian))

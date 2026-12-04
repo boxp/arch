@@ -171,3 +171,10 @@ body.reduce-motion .board{animation:none}
 @media (max-width:360px){#note-preview-obsidian .bt-ob-text{display:none}#note-preview-obsidian::before{content:"↗";font-weight:700}#note-preview-obsidian{min-width:44px;justify-content:center}}
 @media (max-width:720px),(pointer:coarse){.np-head .bt-back,.np-head .note-alt,.np-head .bt-x,.np-tools button{min-height:44px}.np-head .bt-x{min-width:44px}}
 @media (prefers-reduced-motion:reduce){.note-preview{animation:none}}
+/* プレビューの見出しは本文より大きく（目次で送る先が分かるように） */
+.md.np-md h3{font-size:1.25em;margin:1.1em 0 .4em;padding-bottom:.2em;border-bottom:1px solid rgba(107,79,160,.15)}
+.md.np-md h4{font-size:1.1em;margin:1em 0 .35em}
+.md.np-md h5,.md.np-md h6{font-size:1em;margin:.9em 0 .3em}
+.md.np-md>h3:first-child{margin-top:.2em}
+/* PC は下の話しかける欄が見えるよう、面の下端を欄の上にする */
+@media (min-width:721px){.note-preview{bottom:76px}}

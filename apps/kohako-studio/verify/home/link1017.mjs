@@ -1,4 +1,4 @@
-// BOXP-1017 段 1: 票と盤のリンクを家の中で開き、戻る・×で開く前の画面へ戻ることを実ブラウザで確かめる。
+// BOXP-1017 段 1（段 2 の形に更新）: 票と盤のリンクを家の中で開き、戻る・×で開く前の画面へ戻ることを実ブラウザで確かめる。
 // BFF は page.route で完全にモックし、盤と票は合成（番号は BOXP-9xxxx だけ）を bff の解析器で返す。実在の票・本番は使わない。
 // 使い方: (cd bff && npm run build) && (cd web && npm run build) のあと
 //   SITE=<web/dist の親で kohako/ を含む所> node link1017.mjs <出力先（vault の外）>
@@ -76,6 +76,7 @@ async function newPage(viewport, mobile, { boardDisabled = false } = {}) {
     if (p === 'conversation') return json(200, { enabled: true, stt: false })
     if (p === 'status') return json(200, { schema: 'kohako-home-status/v1', quota: { state: 'ok', pools: [] }, tasks: { state: 'ok', inProgress: { total: 0, complete: true, byAgent: [], conflicts: [] } } })
     if (p === 'notifications') return json(200, { items: [notice], unread: 1 })
+    if (p === 'notes/status') return json(200, { enabled: true })
     if (p === 'board') {
       if (boardDisabled) return json(503, { error: 'board_disabled' })
       return json(200, { state: 'ok', fetchedAt: new Date().toISOString(), board: parseKanbanBoard(boardText), writable: false })
@@ -128,10 +129,11 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
     // リンクの形
     const links = await page.locator('#inbox-detail .note-link').evaluateAll((ws) => ws.map((w) => [...w.children].map((a) => ({ cls: a.className, href: a.getAttribute('href'), text: a.textContent, target: a.target }))))
     const t1 = links.find((l) => l[0].href === '#board/BOXP-90001')
-    check('ticket-link-2-parts', t1?.length === 2 && t1[0].cls === 'home-link' && t1[0].text === 'BOXP-90001' && t1[1].cls === 'note-alt' && t1[1].text === 'Obsidianで開く' && t1[1].href === 'obsidian://open?vault=BOXP&file=Tickets%2FBOXP-90001.md' && !t1[1].target, t1)
-    check('no-github-on-tickets', links.filter((l) => l[0].cls === 'home-link').every((l) => !l.some((a) => a.href.includes('github.com'))), links)
-    const note = links.find((l) => l[0].cls === 'obsidian-note')
-    check('note-link-unchanged-until-stage2', note?.length === 2 && note[1].href.startsWith('https://github.com/boxp/obsidian-vault/'), note)
+    check('ticket-link-2-parts', t1?.length === 2 && t1[0].cls === 'home-link home-ticket' && t1[0].text === 'BOXP-90001' && t1[1].cls === 'note-alt' && t1[1].text === 'Obsidianで開く' && t1[1].href === 'obsidian://open?vault=BOXP&file=Tickets%2FBOXP-90001.md' && !t1[1].target, t1)
+    check('no-github-on-tickets', links.filter((l) => l[0].cls.startsWith('home-link')).every((l) => !l.some((a) => a.href.includes('github.com'))), links)
+    // 段 2: ノートのリンクも家の中（プレビュー）＋ Obsidianで開く。GitHub は無い。
+    const note = links.find((l) => l[0].cls === 'home-link home-note')
+    check('note-link-stage2-form', note?.length === 2 && note[0].href.startsWith('#note/') && note[1].href.startsWith('obsidian://') && !links.flat().some((a) => a.href.includes('github.com')), note)
     check('board-link', links.some((l) => l[0].href === '#board' && l[0].text === 'Task Board'), links.map((l) => l[0]))
     // 返信を書きかけ、受信箱を送る
     await page.fill('#inbox-detail textarea', 'A の見えるフォルダで')
@@ -258,9 +260,10 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
     await page.click('#inbox-open')
     await page.locator('#inbox-list .inbox-row').first().click()
     await page.waitForFunction(() => document.querySelectorAll('#inbox-detail .note-link').length >= 4, null, { timeout: 10000 })
-    const n = await page.locator('#inbox-detail a.home-link').count(),
+    const n = await page.locator('#inbox-detail a.home-link.home-ticket').count(),
       first = await page.locator('#inbox-detail .note-link').first().evaluate((w) => [...w.children].map((a) => a.getAttribute('href')))
-    check('board-disabled-keeps-old-form', n === 0 && first[0].startsWith('obsidian://') && first[1].startsWith('https://github.com/'), { n, first })
+    // 盤が使えない間、票の名前は Obsidian だけ（横のボタンなし・GitHub なし）
+    check('board-disabled-ticket-obsidian-only', n === 0 && first.length === 1 && first[0].startsWith('obsidian://'), { n, first })
     await shot(page, '7-board-disabled')
     await ctx.close()
   }

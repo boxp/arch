@@ -304,4 +304,4 @@ body[data-shape="portrait"][data-message="0"]:not([data-kbd="1"]):has(.bubble[da
 .home-link::before{content:"";flex:none;width:.95em;height:.95em;border:1.5px solid currentColor;border-radius:3px;background:linear-gradient(90deg,transparent 30%,currentColor 30% 36%,transparent 36% 64%,currentColor 64% 70%,transparent 70%)}
 .home-link+.note-alt{color:var(--purple)}
 /* ノートは紙の印（角を折った紙） */
-.home-link.note::before{border-radius:2px;background:linear-gradient(225deg,currentColor 0 22%,transparent 22%),linear-gradient(transparent 45%,currentColor 45% 52%,transparent 52% 68%,currentColor 68% 75%,transparent 75%)}
+.home-link.home-note::before{border-radius:2px;background:linear-gradient(225deg,currentColor 0 22%,transparent 22%),linear-gradient(transparent 45%,currentColor 45% 52%,transparent 52% 68%,currentColor 68% 75%,transparent 75%)}

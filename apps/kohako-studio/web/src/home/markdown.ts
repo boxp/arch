@@ -121,7 +121,7 @@ function fillNoteLink(doc: Document, wrap: HTMLElement, path: string, text: stri
   main.append(label)
   main.referrerPolicy = 'no-referrer'
   if (home && target === 'home') {
-    main.className = `home-link ${home.startsWith('#note/') ? 'note' : 'ticket'}`
+    main.className = `home-link ${home.startsWith('#note/') ? 'home-note' : 'home-ticket'}`
     main.href = home
     main.title = `家の中で開く: ${path}`
   } else {

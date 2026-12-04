@@ -145,16 +145,14 @@ export function initNotePreview(opts: { call: Call }) {
     md.append(renderMarkdown(text, document, { preview: true }))
     frag.append(md)
     body.replaceChildren(frag)
-    // 横に送れる表だけに「表は横に送れます →」を出す。
-    requestAnimationFrame(() => {
-      for (const t of Array.from(body.querySelectorAll<HTMLElement>('.md-table')))
-        if (t.scrollWidth > t.clientWidth + 1 && !t.nextElementSibling?.classList.contains('np-scroll-hint')) {
-          const hint = document.createElement('p')
-          hint.className = 'np-scroll-hint'
-          hint.textContent = '表は横に送れます →'
-          t.after(hint)
-        }
-    })
+    // 横に送れる表だけに「表は横に送れます →」を出す（送り位置を戻す前に、同じ流れで足す）。
+    for (const t of Array.from(body.querySelectorAll<HTMLElement>('.md-table')))
+      if (t.scrollWidth > t.clientWidth + 1) {
+        const hint = document.createElement('p')
+        hint.className = 'np-scroll-hint'
+        hint.textContent = '表は横に送れます →'
+        t.after(hint)
+      }
     const toc = tocEntries(text)
     tocBtn.hidden = toc.length === 0
     tocList.replaceChildren()
@@ -213,7 +211,7 @@ export function initNotePreview(opts: { call: Call }) {
     reloadBtn.hidden = false
     if (!(again && shown && shown.version === v.note.version)) {
       draw(v.note)
-      if (scrollTo !== undefined) requestAnimationFrame(() => (body.scrollTop = scrollTo))
+      if (scrollTo !== undefined) body.scrollTop = scrollTo
     }
     shown = { version: v.note.version, fetchedAt: v.fetchedAt }
     freshUpdate()
