@@ -254,6 +254,64 @@
                      (str "- " date ": " (edit-mark op_id) "節を編集: " sname))})))
 
 ;; ---------------------------------------------------------------------------
+;; 段 2b-2b: `create` (起票). A pure function of the board lines and the ticket numbers in
+;; the ticket folder; the runner creates the ticket file only when absent and writes the board.
+
+(def create-lanes {"Backlog" "backlog" "Ready" "ready" "Blocked" "blocked"})
+(def locked-create-lanes #{"In Progress" "Waiting" "Done"})
+
+(defn create-mark [op-id] (str (edit-mark op-id) "起票"))
+
+(defn ticket-number [id] (some-> id (subs 5) parse-long))
+
+(defn- insert-at-lane-top
+  "Board lines with `line` put first in `## lane` (after the heading, or after its blank line)."
+  [board {:keys [start]} line]
+  (let [i (if (and (< start (count board)) (str/blank? (nth board start))) (inc start) start)]
+    (vec (concat (subvec board 0 i) [line] (subvec board i)))))
+
+(defn create-card-line [id title lane priority rev]
+  (str "- [ ] [[Tickets/" id "|" id ": " (encode-card-title title) "]] #ticket status::" (create-lanes lane)
+       " priority::" priority " assignee::boxp rev::" rev))
+
+(defn create-ticket-lines [{:keys [id title lane priority summary date rev op-id]}]
+  (let [summary (str/trim (or summary ""))]
+    (vec (concat ["---" (str "id: " id) "type: task" (str "status: " (create-lanes lane)) (str "board_rev: " rev)
+                  (str "priority: " priority) "assignee: boxp" "reporter: boxp" "project: BOXP" "epic:" "sprint:"
+                  "repo:" "estimate:" (str "created: " date) "due:" "closed:" "tags:" "  - ticket" "---" ""
+                  (str "# " id ": " title) "" "## Summary" ""]
+                 (when-not (str/blank? summary) (concat (str/split summary #"\n" -1) [""]))
+                 ["## Acceptance Criteria" "" "- [ ] " "" "## Context" "" "- 背景:" "- 関連リンク:" "- 関連ノート:" ""
+                  "## Plan" "" "- [ ] 調査" "- [ ] 実装または作業" "- [ ] 確認" "" "## Notes" ""
+                  "作業ログや判断メモを書く。" (str "- " date ": " (create-mark op-id))]))))
+
+(defn create
+  "files: {:board lines :ticket-numbers #{n} :marked {:id :rev} or nil :date :rev}.
+  Returns {:result :reason :ticket :board :new-ticket}; :board / :new-ticket are what to write
+  (nil = do not write). :new-ticket must be created only when its file is absent."
+  [{:keys [board ticket-numbers marked date rev]} {:keys [op_id lane title priority summary]}]
+  (let [board (vec board)
+        secs (sections board)
+        lane-secs (filterv #(= lane (:name %)) secs)
+        sec (when (= 1 (count lane-secs)) (first lane-secs))]
+    (cond
+      marked
+      (let [id (:id marked)]
+        (cond
+          (some #(and (card-line? %) (= id (ticket-id %))) board) {:result :applied :ticket id}
+          (not sec) {:result :conflict :reason "lane_not_found"}
+          :else {:result :applied :ticket id
+                 :board (insert-at-lane-top board sec (create-card-line id title lane priority (:rev marked)))}))
+      (not sec) {:result :conflict :reason "lane_not_found"}
+      :else
+      (let [n (inc (apply max 0 (concat ticket-numbers (keep #(ticket-number (ticket-id %)) board))))
+            id (str "BOXP-" n)]
+        {:result :applied :ticket id
+         :board (insert-at-lane-top board sec (create-card-line id title lane priority rev))
+         :new-ticket (create-ticket-lines {:id id :title title :lane lane :priority priority :summary summary
+                                           :date date :rev rev :op-id op_id})}))))
+
+;; ---------------------------------------------------------------------------
 ;; Obsidian Sync conflict copies (`ob` names them `{stem} (Conflicted copy {device} {time}).md`
 ;; or `{stem} (Conflicted copy).md` next to the file). While one exists the board is not
 ;; reordered. Notes are still appended (held would leave the text only in the browser).
@@ -320,6 +378,20 @@
                   (not (re-find heading-line-re (str/trim to))) (not (str/includes? to "kohako-home op:"))))
         (rejected "bad_value")
         (= from (str/trim to)) (rejected "no_change")))
+    (= "create" op)
+    (let [{:keys [title priority summary]} req]
+      (cond
+        (contains? locked-create-lanes lane) (rejected "lane_locked")
+        (not (contains? create-lanes lane)) (rejected "bad_lane")
+        (not (and (string? title) (<= 1 (code-points title) max-title-chars) (= title (str/trim title))
+                  (not (re-find #"[\x00-\x1f\x7f]" title)) (not (re-find card-syntax-re title))))
+        (rejected "bad_value")
+        (not (contains? priorities priority)) (rejected "bad_value")
+        (not (or (nil? summary)
+                 (and (string? summary) (<= (code-points (str/trim summary)) max-section-chars)
+                      (not (re-find section-text-bad-re summary)) (not (str/includes? summary "\r"))
+                      (not (re-find heading-line-re (str/trim summary))) (not (str/includes? summary "kohako-home op:")))))
+        (rejected "bad_value")))
     (= "note" op)
     (cond
       (not (and (string? ticket) (re-matches #"BOXP-\d{1,6}" ticket))) (rejected "bad_ticket")
@@ -385,12 +457,15 @@
     "note" (note! ticket (note-text op_id text))
     "edit" ((:edit! env) ticket (fn [files] (edit files req)))
     ;; 段 2b-2a: same locks and conflict-copy checks as edit; only :ticket is ever returned.
-    "section" ((:edit! env) ticket (fn [files] (section files req)))))
+    "section" ((:edit! env) ticket (fn [files] (section files req)))
+    ;; 段 2b-2b: the runner numbers, creates the ticket only when absent, then writes the board.
+    "create" ((:create! env) op_id (fn [files] (create files req)))))
 
-(defn- reply [op-id {:keys [result reason]} replayed?]
+(defn- reply [op-id {:keys [result reason ticket]} replayed?]
   (respond (if (= "rejected" (name result)) 400 200)
            (cond-> {:op_id op-id :result (name result) :replayed replayed?}
-             (and reason (not= "applied" (name result))) (assoc :reason reason))))
+             (and reason (not= "applied" (name result))) (assoc :reason reason)
+             (and ticket (= "applied" (name result))) (assoc :ticket ticket))))
 
 (defn handler
   "Ring handler. env: {:token :ledger-path :reorder! (fn [ticket-id f]) :note! (fn [ticket text])}.
@@ -415,7 +490,7 @@
                   (reply nil invalid false)
                   (locking ledger-mutex
                     (if-let [prior (ledger-lookup ledger-path op-id)]
-                      (reply op-id {:result (:result prior) :reason (:reason prior)} true)
+                      (reply op-id {:result (:result prior) :reason (:reason prior) :ticket (:ticket prior)} true)
                       (try
                         (let [out (or invalid (run-op env req))]
                           (ledger-append! ledger-path
@@ -425,7 +500,8 @@
                                             (= "reorder" (:op req)) (assoc :lane (:lane req))
                                             (= "note" (:op req)) (assoc :ticket (:ticket req))
                                             (= "edit" (:op req)) (assoc :ticket (:ticket req) :field (:field req))
-                                            (= "section" (:op req)) (assoc :ticket (:ticket req) :section (:section req))))
+                                            (= "section" (:op req)) (assoc :ticket (:ticket req) :section (:section req))
+                                            (= "create" (:op req)) (assoc :lane (:lane req) :ticket (:ticket out))))
                           (reply op-id out false))
                         (catch Exception e
                           (binding [*out* *err*] (println "home-apply: write failed for" op-id (.getMessage e)))

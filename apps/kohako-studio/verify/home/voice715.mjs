@@ -1,11 +1,11 @@
-// BOXP-715 TD-02: 家の実画面で、読み上げ声 Drama-3/コハク のとき「本文(吹き出し・履歴)」と「音声」のどちらが止まるかを切り分ける。
+// BOXP-715 TD-02 / BOXP-1029: 家の実画面で、保存された読み上げ声(drama3=撤去前の保存値 / kohaku)のとき、本文と音声のどちらが止まるかと、実際にどの声で読むかを記録する。
 // 画面は配備版(クラスタ内 Service)または SITE のローカル build、TTS は配備中 BFF へ検証用 token で中継(実合成)。
 // 返答本文は会話 API をモックして固定（Hermes の待ちを切り離す）。token は出力しない。
 // usage: VOICE=drama3|kohaku [SITE=/path/to/site] TOKEN_FILE=... node voice715.mjs <outdir>
 import { chromium } from 'playwright'
 import fs from 'node:fs'; import path from 'node:path'; import http from 'node:http'
 const OUT = process.argv[2]; fs.mkdirSync(OUT, { recursive: true })
-const VOICE = process.env.VOICE || 'drama3', SITE = process.env.SITE, LIMIT = +(process.env.LIMIT_S || 300)
+const VOICE = process.env.VOICE || 'kohaku', SITE = process.env.SITE, LIMIT = +(process.env.LIMIT_S || 300)
 const H = 'http://kohako-studio.kohako-studio.svc.cluster.local'
 const token = fs.readFileSync(process.env.TOKEN_FILE || '/var/run/secrets/kohako-bff-verifier/token', 'utf8').trim()
 const REPLY = process.env.REPLY || '今日の作業をまとめるね。午前中は家の声の候補を増やして、新しい声をCPUだけで動かせるようにしたよ。お昼すぎにモデルの取得が終わって、声の設計もできたから、いまは本人だけが設定から選べる状態になってる。ただ、メモリをたくさん使うので、ほかの重い処理と重なったときは、試用の声のほうが先に止まるようにしてあるよ。'

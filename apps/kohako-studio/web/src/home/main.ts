@@ -258,7 +258,7 @@ for (const [key, box] of prefBoxes)
 voiceSelect.addEventListener('change', () => {
   prefs = {
     ...prefs,
-    voice: voiceSelect.value === 'browser' ? 'browser' : voiceSelect.value === 'drama3' ? 'drama3' : 'kohaku',
+    voice: voiceSelect.value === 'browser' ? 'browser' : 'kohaku',
   }
   applyPrefs()
 })
@@ -507,7 +507,6 @@ const voicePlayer = createVoicePlayer({
   createUrl: (blob) => URL.createObjectURL(blob),
   revokeUrl: (url) => URL.revokeObjectURL(url),
   mixer: { enabled: () => prefs.mix, context: runningMixContext, gain: () => prefs.volume / 100 },
-  voice: () => (prefs.voice === 'drama3' ? 'drama3' : 'kohaku'),
 })
 const syncVolume = () => {
   voiceAudio.volume = prefs.volume / 100
@@ -1801,9 +1800,8 @@ function playReply() {
     retainReply()
     return
   }
-  // BOXP-715: コハクと試用声 Drama-3 はどちらも BFF の合成音声で、停止・追従・口パクは同じ経路。
-  const kohaku = prefs.voice !== 'browser',
-    voiceName = prefs.voice === 'drama3' ? 'Drama-3（試用）' : 'コハク'
+  // コハクは BFF の合成音声、端末の声はブラウザの音声合成。停止・追従・口パクは同じ経路。
+  const kohaku = prefs.voice !== 'browser'
   resumeSpeech.hidden = true
   voiceTrouble = false
   speechPaused = false
@@ -1815,7 +1813,7 @@ function playReply() {
   readFollow.reset()
   readSpans = mapChunks(speechChunks, reply.textContent ?? '')
   readTimer = window.setInterval(updateReading, 120)
-  // BOXP-715 TD-02: 本文は読み上げを待たせない。試用声はすぐ、コハクも最初の音声が遅ければ一定時間で吹き出しを出す。
+  // BOXP-715 TD-02: 本文は読み上げを待たせない。コハクの最初の音声が遅ければ一定時間で吹き出しを出す。
   let audioStarted = false
   const textWait = replyTextWaitMs(prefs.voice)
   if (textWait === 0) retainReply()
@@ -1860,7 +1858,7 @@ function playReply() {
       retainReply()
       voiceTrouble = true
       error.textContent = kohaku
-        ? `${voiceName}の声で読み上げられませんでした。「続きから読む」で再試行できるほか、設定の「読み上げの声」から${prefs.voice === 'drama3' ? 'コハクの声・' : ''}端末の声へ切り替えられます。`
+        ? 'コハクの声で読み上げられませんでした。「続きから読む」で再試行できるほか、設定の「読み上げの声」から端末の声へ切り替えられます。'
         : '読み上げが途中で止まりました。「続きから読む」で続きを読めます。'
       offerSpeechResume()
       show('done')
@@ -2004,7 +2002,6 @@ function holdFor(): HoldReason | null {
   // 読み上げ失敗・本人の停止で「続きから読む」を出している間は、次の送信で再開位置が消えないよう自動送信を止める。
   if (
     speechHoldsQueue({
-      voice: prefs.voice,
       trouble: voiceTrouble,
       paused: speechPaused,
       remaining: speechChunks.length > 0 && speechNext < speechChunks.length,

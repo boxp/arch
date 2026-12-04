@@ -1,0 +1,68 @@
+name: Build vrchat-unity-gpu-trial Image
+
+# BOXP-920 TD-09: golyat-3 の内蔵 GPU の隔離試験だけで使う検証用イメージ（vrchat-unity + VirtualGL）。
+# 本番の vrchat-unity イメージ・Deployment は変えない。プロジェクト・素材・ライセンス・ログイン情報は入れない。
+
+on:
+  push:
+    branches: [main]
+    paths: ['docker/vrchat-unity-gpu-trial/**', '.github/workflows/build-vrchat-unity-gpu-trial-image.yml']
+  pull_request:
+    paths: ['docker/vrchat-unity-gpu-trial/**', '.github/workflows/build-vrchat-unity-gpu-trial-image.yml']
+  workflow_dispatch:
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # base image（unityci/editor）は展開後 10GB を超えるので、runner の空きを先に作る。
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          df -h /
+
+      - name: Check that no project content is copied into the image
+        run: |
+          # COPY / ADD は rootfs/ だけを許す（プロジェクトや素材を入れる行が無いことを確かめる）。
+          bad="$(grep -nE '^\s*(COPY|ADD)\s' docker/vrchat-unity-gpu-trial/Dockerfile | grep -vE '^\S+\s*COPY\s+rootfs/\s+/\s*$' || true)"
+          if [ -n "$bad" ]; then
+            echo "unexpected COPY/ADD in Dockerfile:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/boxp/arch/vrchat-unity-gpu-trial
+          tags: |
+            type=raw,value={{date 'YYYYMMDDHHmm'}},enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker/vrchat-unity-gpu-trial
+          push: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=vrchat-unity-gpu-trial
+          cache-to: type=gha,mode=min,scope=vrchat-unity-gpu-trial
+          platforms: linux/amd64

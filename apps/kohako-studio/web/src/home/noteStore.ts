@@ -26,7 +26,7 @@ export type NoteRecord = {
   v: number
 }
 
-export type StoreKind = 'note' | 'title' | 'sec-summary' | 'sec-ac' | 'sec-context'
+export type StoreKind = 'note' | 'title' | 'sec-summary' | 'sec-ac' | 'sec-context' | 'create'
 /** 保存の鍵。メモは kohako-home-note:、題名（段 2b-1）は kohako-home-title:。済みの印は -done。 */
 export const storeKey = (kind: StoreKind | `${StoreKind}-done`, ticket: string, page: string) =>
   `kohako-home-${kind}:${ticket}:${page}`
@@ -34,13 +34,22 @@ const MAX = 4000
 // 本文の節（段 2b-2a）は 8000 文字まで（runner・BFF と同じ上限）。
 const maxOf = (kind: StoreKind) => (kind.startsWith('sec-') ? 8000 : MAX)
 const TICKET = /^BOXP-\d{1,6}$/
+// 起票の書きかけ（段 2b-2b）は票番号の代わりに列で鍵を分ける。
+const LANE = /^(?:Backlog|Ready|Blocked)$/
+const idOk = (kind: StoreKind, id: string) => (kind === 'create' ? LANE : TICKET).test(id)
 const OP_ID = /^[A-Za-z0-9_-]{8,64}$/
 
 export const noteKey = (ticket: string, page: string) => storeKey('note', ticket, page)
 /** 済みの印の鍵（値はそのページの記録のうち、済んだ版）。 */
 export const doneKey = (ticket: string, page: string) => storeKey('note-done', ticket, page)
 
-function parse(prefix: string, key: string, raw: string | null, max = MAX): NoteRecord | null {
+function parse(
+  prefix: string,
+  key: string,
+  raw: string | null,
+  max = MAX,
+  kind: StoreKind = 'note',
+): NoteRecord | null {
   if (raw === null) return null
   let v: unknown
   try {
@@ -51,7 +60,7 @@ function parse(prefix: string, key: string, raw: string | null, max = MAX): Note
   if (!v || typeof v !== 'object') return null
   const o = v as Record<string, unknown>
   const { ticket, text, opId, at, v: ver } = o
-  if (typeof ticket !== 'string' || !TICKET.test(ticket)) return null
+  if (typeof ticket !== 'string' || !idOk(kind, ticket)) return null
   if (!key.startsWith(`${prefix}${ticket}:`)) return null
   const page = key.slice(`${prefix}${ticket}:`.length)
   if (!page || typeof ver !== 'number' || !Number.isSafeInteger(ver) || ver < 1) return null
@@ -117,7 +126,7 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
       for (let i = 0; i < kv.length; i++) {
         const k = kv.key(i)
         if (!k?.startsWith(pre) || k === own(ticket)) continue
-        const r = parse(prefix, k, kv.getItem(k), max)
+        const r = parse(prefix, k, kv.getItem(k), max, kind)
         if (r && r.ticket === ticket && doneOf(ticket, r.page) < r.v) out.push(r)
       }
     } catch {
@@ -130,7 +139,7 @@ export function noteStore(kv: KV | null, page: string, now: () => number = Date.
     if (!kv) return false
     let cur: NoteRecord | null
     try {
-      cur = parse(prefix, r.key, kv.getItem(r.key), max)
+      cur = parse(prefix, r.key, kv.getItem(r.key), max, kind)
     } catch {
       return false
     }
