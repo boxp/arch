@@ -185,6 +185,11 @@
       (let [r (move (:board first-try) t2 {:to "Done" :close "completed"})]
         (is (= :applied (:result r)))
         (is (nil? (:board r))) (is (nil? (:ticket r)))))
+    (testing "a run lock makes the retry busy too: neither board nor ticket is written"
+      (doseq [bb [b (:board first-try)]]
+        (let [r (move bb t2 {:to "Done" :close "completed"} :running? true)]
+          (is (= {:result :busy :reason "running"} (select-keys r [:result :reason])))
+          (is (nil? (:board r))) (is (nil? (:ticket r))))))
     (testing "card moved elsewhere since: conflict changed"
       (let [elsewhere (board {"Backlog" [(card 7001 "Backlog" :rev "r5")] "Ready" [B]})
             r (move elsewhere t2 {:to "Done" :close "completed"})]
@@ -244,6 +249,13 @@
               (is (= 500 (:status (post body)))))
             (is (str/includes? (slurp t-file) "\nstatus: done\n"))
             (is (str/includes? (slurp board-file) moved) "the board was not written")
+            (testing "while the run lock exists the retry is busy and the board stays"
+              (spit (str (lock-path "BOXP-7001")) "{}")
+              (let [bf (slurp board-file)]
+                (is (= "busy" (:result (post body))))
+                (is (= "busy" (:result (post body))) "busy is not replayed from the ledger")
+                (is (= bf (slurp board-file))))
+              (fs/delete (lock-path "BOXP-7001")))
             (with-redefs [new-rev (constantly "r4")]
               (is (= "applied" (:result (post body)))))
             (is (str/includes? (slurp board-file) "status::done priority::medium assignee::boxp rev::r3 done::2026-12-04"))

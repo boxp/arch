@@ -384,6 +384,8 @@
         conflict (fn [r] {:result :conflict :reason r})
         held (fn [r] {:result :held :reason r})]
     (cond
+      ;; The run lock comes before every branch that writes, the retry included (fail-closed).
+      running? {:result :busy :reason "running"}
       marked?
       (let [trev (ticket-board-rev ticket)
             [c] cards]
@@ -401,7 +403,6 @@
       (not (and (= ["boxp"] (card-tokens line "assignee")) (= "boxp" (fm-value ticket "assignee")))) (held "assignee")
       (= "pending" (fm-value ticket "wait_state")) (held "wait")
       (not to-sec) (conflict "lane_not_found")
-      running? {:result :busy :reason "running"}
       :else
       (let [closed (if (= "Done" to) date "")]
         {:result :applied
@@ -606,6 +607,9 @@
                       (reply op-id {:result (:result prior) :reason (:reason prior) :ticket (:ticket prior)} true)
                       (try
                         (let [out (or invalid (run-op env req))]
+                          ;; busy is not final (nothing was written and the run lock will go): it is not
+                          ;; recorded, so the same op id can be sent again, e.g. to finish a half-written move.
+                          (when-not (= :busy (:result out))
                           (ledger-append! ledger-path
                                           (cond-> {:op_id op-id :op (:op req) :result (name (:result out))
                                                    :at (str (java.time.Instant/now))}
@@ -615,7 +619,7 @@
                                             (= "edit" (:op req)) (assoc :ticket (:ticket req) :field (:field req))
                                             (= "section" (:op req)) (assoc :ticket (:ticket req) :section (:section req))
                                             (= "create" (:op req)) (assoc :lane (:lane req) :ticket (:ticket out))
-                                            (= "move" (:op req)) (assoc :ticket (:ticket req) :lane (:lane req) :to (:to req))))
+                                            (= "move" (:op req)) (assoc :ticket (:ticket req) :lane (:lane req) :to (:to req)))))
                           (reply op-id out false))
                         (catch Exception e
                           (binding [*out* *err*] (println "home-apply: write failed for" op-id (.getMessage e)))
