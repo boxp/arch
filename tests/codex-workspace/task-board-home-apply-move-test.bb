@@ -250,5 +250,29 @@
             (is (not (str/includes? (slurp board-file) moved)))
             (is (= 1 (count (re-seq #"op:op-m000003" (slurp t-file)))))))))))
 
+;; The run lock is read and the ticket and board are written under the ticket guard, the same
+;; guard acquire-lock! takes to create the run lock: while a move is writing, another thread
+;; cannot take the guard (so it cannot create the run lock between the read and the write).
+(deftest move-holds-the-ticket-guard-while-writing
+  (let [dir (fs/create-temp-dir) vault-dir (str dir) root-dir (str (fs/path dir "root"))
+        board-file (str (fs/path dir "Boards" "Task Board.md"))
+        t-file (str (fs/path dir "Tickets" "BOXP-7001.md"))
+        writing (promise) go-on (promise)]
+    (fs/create-dirs (fs/path dir "Boards")) (fs/create-dirs (fs/path dir "Tickets"))
+    (spit board-file (str (str/join "\n" (board {"Ready" [A B]})) "\n"))
+    (spit t-file (str (str/join "\n" (ticket)) "\n"))
+    (with-redefs [vault (constantly vault-dir) root (constantly root-dir) today (constantly "2026-12-04")
+                  new-rev (constantly "r2")
+                  write-lines! (let [orig write-lines!]
+                                 (fn [p ls] (deliver writing true) @go-on (orig p ls)))]
+      (let [h (home-apply/handler (home-apply-env token (str (fs/path dir "ledger" "ops.jsonl"))))
+            mv (future (h (req (merge base {:op_id "op-m000020" :to "Blocked"}))))]
+        (is (true? (deref writing 5000 false)) "the move reached its write")
+        (let [guard (future (with-ticket-lock-guard "BOXP-7001" (constantly :entered)))]
+          (is (= :waiting (deref guard 500 :waiting)) "the guard is held while the move writes")
+          (deliver go-on true)
+          (is (= 200 (:status (deref mv 5000 nil))))
+          (is (= :entered (deref guard 5000 :timeout)) "the guard is free after the move"))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

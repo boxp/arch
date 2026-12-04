@@ -17578,10 +17578,16 @@
                                 (when (:board out) (write-lines! bpath (:board out))))
                               (dissoc out :board :ticket))))))))))))
    ;; 段 2b-3a: move. The same locks and checks as edit; the function gets a new rev and
-   ;; whether the ticket run lock exists (read under the locks). Ticket first, then board;
-   ;; a retry of the same op id finds the op mark in Notes and writes only the board.
+   ;; whether the ticket run lock exists. Ticket first, then board; a retry of the same op
+   ;; id finds the op mark in Notes and writes only the board. The ticket guard (the one
+   ;; acquire-lock! creates the run lock under, e.g. for the resume check) is held from the
+   ;; run-lock read to the last write, outermost per the lock layers (guard -> mutexes ->
+   ;; vault writer), so no run lock can appear between the read and the write.
    :move! (fn [ticket-id f]
             (binding [*fail-throws?* true]
+             (with-ticket-lock-guard
+              ticket-id
+              (fn []
               (locking (ticket-mutex ticket-id)
                 (locking board-mutex
                   (with-vault-writer-lock
@@ -17603,7 +17609,7 @@
                               (when (= :applied (:result out))
                                 (when (:ticket out) (write-lines! tpath (:ticket out)))
                                 (when (:board out) (write-lines! bpath (:board out))))
-                              (dissoc out :board :ticket))))))))))))
+                              (dissoc out :board :ticket))))))))))))))
    ;; 段 2b-2b: create. Board mutex, vault writer lock, then the board file lock the helper's
    ;; with-board-lock takes (task_board_todos with-lock), so a helper `create` in this pod
    ;; numbers after us. The ticket file is created only when absent (never overwritten).
