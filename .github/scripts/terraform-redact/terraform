@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# BOXP-1014: terraform output filter for the public plan and apply jobs.
+#
+# An update or destroy of cloudflare_zero_trust_tunnel_cloudflared (for example a tunnel
+# token rotation) makes terraform print the computed `connections` of the tunnel, which
+# carry the connector's source IP (origin_ip) and connection time (opened_at). The Actions
+# log and the PR comment of this public repository are readable by anyone. tfaction (plan,
+# apply, tfmigrate) runs `terraform` from PATH and logs and comments what it prints, so
+# this file, put first in PATH by use-terraform-redact.sh, filters that output itself.
+# It does not depend on knowing the values beforehand.
+#
+# Spec (tests: .github/scripts/test-terraform-redact.sh):
+#   R1 For plan/apply/destroy/refresh/show without -json, on stdout and stderr:
+#      a) inside a block whose header is `resource|data "cloudflare_zero_trust_tunnel_cloudflared"`
+#         (or the old "cloudflare_tunnel"), with any diff marker, up to its closing brace, every
+#         value is replaced by `(redacted by BOXP-1014)`, whatever the attribute name
+#         (fail-closed: connection IPs and every timestamp such as conns_active_at, also
+#         attributes a future provider adds). Lines of only braces, brackets, commas,
+#         `-> (known after apply)` or a `#` comment are kept; any other line (list element,
+#         heredoc) becomes the marker.
+#      b) outside such a block, the value of origin_ip, opened_at, conns_active_at and
+#         conns_inactive_at (quoted or not, any diff marker) is replaced the same way.
+#      Other lines are unchanged.
+#   R2 terraform's exit code is returned unchanged.
+#   R3 Other subcommands and -json output are exec'd unchanged (stdin, stdout, exit code).
+#   R4 Global options before the subcommand (-chdir=DIR, -chdir DIR, -help ...) are skipped
+#      when finding the subcommand.
+#   R5 The real terraform is the first `terraform` in PATH that is not this file; without
+#      one, exit 127.
+set -euo pipefail
+
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+real=""
+IFS=: read -r -a path_dirs <<<"${PATH}"
+for dir in "${path_dirs[@]}"; do
+  candidate="${dir:-.}/terraform"
+  if [[ -f "$candidate" && -x "$candidate" && "$(readlink -f "$candidate")" != "$self" ]]; then
+    real="$candidate"
+    break
+  fi
+done
+if [[ -z "$real" ]]; then
+  echo "terraform-redact: no terraform found in PATH besides this filter" >&2
+  exit 127
+fi
+
+if [[ "${1-}" == --terraform-redact-which ]]; then
+  printf '%s\n' "$real"
+  exit 0
+fi
+
+# Find the subcommand after the global options.
+subcommand=""
+args=("$@")
+i=0
+while ((i < ${#args[@]})); do
+  case "${args[i]}" in
+    -chdir) i=$((i + 2)) ;;
+    -*) i=$((i + 1)) ;;
+    *)
+      subcommand="${args[i]}"
+      break
+      ;;
+  esac
+done
+
+filter=false
+case "$subcommand" in
+  plan | apply | destroy | refresh | show) filter=true ;;
+esac
+for arg in "$@"; do
+  if [[ "$arg" == -json ]]; then
+    filter=false
+  fi
+done
+if [[ "$filter" != true ]]; then
+  exec "$real" "$@"
+fi
+
+redact() {
+  # fflush() after each line keeps the output line-buffered (the order of tfaction's log).
+  awk -v mark='(redacted by BOXP-1014)' '
+    function indent_of(s) { match(s, /^[ \t]*/); return RLENGTH }
+    {
+      line = $0
+      # Header of a tunnel resource/data block (plan, refresh, drift notes and state show).
+      if (match(line, /^[ \t]*([-+~<=\/]+[ \t]+)?(resource|data)[ \t]+"[^"]*"/)) {
+        head = substr(line, RSTART, RLENGTH)
+        type = head
+        sub(/^[^"]*"/, "", type)
+        sub(/"$/, "", type)
+        if (type ~ /^(cloudflare_zero_trust_tunnel_cloudflared|cloudflare_tunnel)$/ && line ~ /\{[ \t]*$/) {
+          inblock = 1
+          kw = head
+          sub(/(resource|data)[ \t]+".*$/, "", kw)
+          kwcol = length(kw)
+          print line; fflush(); next
+        }
+        inblock = 0
+      }
+      if (inblock) {
+        if (line ~ /^[ \t]*\}[ \t]*$/ && indent_of(line) <= kwcol) {
+          inblock = 0
+          print line; fflush(); next
+        }
+        if (match(line, /^[ \t]*([-+~][ \t]+)?"?[A-Za-z0-9_.-]+"?[ \t]*=/)) {
+          print substr(line, 1, RLENGTH) " " mark; fflush(); next
+        }
+        # Structure only: braces, brackets, commas, "-> (known after apply)", comments.
+        if (line ~ /^[ \t]*([-+~][ \t]+)?[][{}(),]*[ \t]*(->[ \t]*\(known after apply\))?[ \t]*,?[ \t]*$/ || line ~ /^[ \t]*#/) {
+          print line; fflush(); next
+        }
+        match(line, /^[ \t]*([-+~][ \t]+)?/)
+        print substr(line, 1, RLENGTH) mark; fflush(); next
+      }
+      if (match(line, /^[ \t]*([-+~][ \t]+)?"?(origin_ip|opened_at|conns_active_at|conns_inactive_at)"?[ \t]*=/)) {
+        print substr(line, 1, RLENGTH) " " mark; fflush(); next
+      }
+      print line; fflush()
+    }'
+}
+
+set +e
+"$real" "$@" 2> >(redact >&2) | redact
+statuses=("${PIPESTATUS[@]}")
+set -e
+# Wait for the stderr filter so that its output is complete before this process exits.
+wait
+exit "${statuses[0]}"

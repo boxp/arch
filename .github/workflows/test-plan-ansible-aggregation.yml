@@ -12,6 +12,7 @@ on:
       - '.github/scripts/cp-mutation-lock*.sh'
       - '.github/workflows/apply-ansible.yml'
       - '.github/workflows/upgrade-k8s.yml'
+      - '.github/workflows/worker-hwe-kernel.yml'
       - '.github/workflows/test-plan-ansible-aggregation.yml'
       - '.github-comment-ansible.yaml'
       - 'tests/test_plan_ansible_aggregation.py'
@@ -34,3 +35,5 @@ jobs:
         run: .github/scripts/ansible-plan-cp-supervisor.test.sh
       - name: Run Apply/Upgrade control plane lock tests (BOXP-855)
         run: .github/scripts/cp-mutation-lock.test.sh
+      - name: Run control plane conflict search tests (BOXP-920)
+        run: .github/scripts/ansible-plan-cp-conflicts.test.sh

@@ -1,0 +1,10 @@
+---
+# Pure decision (spec §3, after the reboot). Inputs:
+#   worker_hwe_kernel_target, worker_hwe_kernel_in_post_running_kernel, worker_hwe_kernel_in_post_node_ready
+# Output worker_hwe_kernel_post: {action: commit|not-booted-target|revert}
+- name: Decide what to do after the reboot
+  ansible.builtin.set_fact:
+    worker_hwe_kernel_post:
+      action: >-
+        {{ 'not-booted-target' if (worker_hwe_kernel_in_post_running_kernel | string) != (worker_hwe_kernel_target | string)
+           else ('commit' if (worker_hwe_kernel_in_post_node_ready | bool) else 'revert') }}

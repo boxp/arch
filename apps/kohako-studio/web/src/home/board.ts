@@ -14,6 +14,17 @@ import {
   titleCheck,
   titleDraftApply,
 } from './ticketEdit'
+import {
+  canStoreDrafts,
+  EDIT_SECTIONS,
+  type EditSection,
+  SECTION_STORE_KIND,
+  sectionBody,
+  sectionCheck,
+  sectionEditable,
+  sectionInput,
+  sectionMessage,
+} from './sectionEdit'
 
 /**
  * BOXP-982 段 1: 家の盤（閲覧のみ）。
@@ -312,6 +323,21 @@ export function initBoard(opts: {
   // 段 2b-1: 題名の下書きも同じ規則で端末へ保存する（鍵は kohako-home-title:{票}:{ページID}）。
   const titleStore = noteStore(browserKV(), pageId, Date.now, 'title')
   let titleWarn: HTMLElement | null = null
+  // 段 2b-2a: 本文の節の書きかけ（票 × 節ごと。規則は題名と同じ titleDraftStep、鍵は節ごとに分ける）。
+  const secStores = Object.fromEntries(
+    EDIT_SECTIONS.map((s) => [s, noteStore(browserKV(), pageId, Date.now, SECTION_STORE_KIND[s])]),
+  ) as Record<EditSection, ReturnType<typeof noteStore>>
+  const secDrafts = Object.fromEntries(EDIT_SECTIONS.map((s) => [s, new Map<string, string>()])) as Record<
+    EditSection,
+    Map<string, string>
+  >
+  const secWarns = new Map<EditSection, HTMLElement>()
+  const saveSection = (sec: EditSection) => (id: string, text: string) => {
+    const ok = secStores[sec].save(id, text)
+    const w = secWarns.get(sec)
+    if (w?.isConnected) w.hidden = secStores[sec].ok()
+    return ok
+  }
   const saveTitle = (id: string, text: string) => {
     const ok = titleStore.save(id, text)
     if (titleWarn) titleWarn.hidden = titleStore.ok()
@@ -791,7 +817,25 @@ export function initBoard(opts: {
     field('担当', t.fields.assignee ?? '担当なし')
     field('repo', t.fields.repo ?? '―')
     paneBody.append(dl)
-    for (const s of t.sections) paneBody.append(section(s.name, s.body, s.locked))
+    // 段 2b-2a: 本文の節の編集は、下書きを端末に保存できる時だけ出す（fail-closed）。
+    const canStore = target ? canStoreDrafts(browserKV()) : false
+    let noStoreShown = false
+    for (const s of t.sections) {
+      if (target && sectionEditable(s.name) && !s.locked) {
+        if (canStore) {
+          paneBody.append(sectionEditor(t.id, target, s.name, s.body))
+          continue
+        }
+        if (!noStoreShown) {
+          noStoreShown = true
+          const p = document.createElement('p')
+          p.className = 'bt-note-warn'
+          p.textContent = 'この端末には下書きを保存できないため、本文は Obsidian で編集してください'
+          paneBody.append(p)
+        }
+      }
+      paneBody.append(section(s.name, s.body, s.locked))
+    }
     if (writable) paneBody.append(noteForm(t.id))
     if (scrollTo !== undefined) paneBody.scrollTop = scrollTo
   }
@@ -870,6 +914,7 @@ export function initBoard(opts: {
     save.textContent = '保存'
     const cancel = document.createElement('button')
     cancel.type = 'button'
+    cancel.className = 'secondary'
     cancel.textContent = 'やめる'
     const row = document.createElement('div')
     row.className = 'bt-edit-row'
@@ -895,6 +940,8 @@ export function initBoard(opts: {
       show(false)
     })
     input.addEventListener('input', () => {
+      // 入力し直したら、前の保存で出した欄の下の注意を消す（見た目の手直し）。
+      err.hidden = true
       titleDrafts = titleDraftApply(titleDrafts, { kind: 'input', id, text: input.value }, saveTitle)
     })
     form.addEventListener('submit', (e) => {
@@ -982,6 +1029,172 @@ export function initBoard(opts: {
     return wrap
   }
 
+  // 段 2b-2a: 本文の節を送る。結果の帯を出し、盤と票を読み直す（applied 以外は書きかけを残す）。
+  async function sendSection(id: string, target: EditTarget, sec: EditSection, from: string, to: string) {
+    if (editSaving !== null) return
+    if (isStale()) {
+      showBand('盤を取得できていません。古い情報のあいだは動かせません。', true)
+      return
+    }
+    editSaving = id
+    showBand('保存中…', false)
+    const m = sectionMessage(id, sec, await apply(sectionBody(id, target, sec, from, to, newOpId())))
+    editSaving = null
+    secDrafts[sec] = titleDraftApply(
+      secDrafts[sec],
+      { kind: 'result', id, to, applied: m.applied },
+      saveSection(sec),
+    ) as Map<string, string>
+    showBand(m.text, m.alert)
+    await load()
+    if (openId === id) await openTicket(id)
+  }
+  function sectionEditor(id: string, target: EditTarget, sec: EditSection, body: string): HTMLElement {
+    const s = section(sec, body, false)
+    const h = must(s.querySelector('h3'))
+    const startBtn = document.createElement('button')
+    startBtn.type = 'button'
+    startBtn.className = 'bt-edit'
+    startBtn.textContent = '編集'
+    startBtn.setAttribute('aria-label', `${sec}を編集`)
+    h.append(startBtn)
+    const form = document.createElement('form')
+    form.className = 'bt-section-edit'
+    const area = document.createElement('textarea')
+    area.rows = 6
+    area.setAttribute('aria-label', sec)
+    const err = document.createElement('p')
+    err.className = 'bt-edit-error'
+    err.setAttribute('role', 'alert')
+    err.hidden = true
+    const save = document.createElement('button')
+    save.type = 'submit'
+    save.textContent = '保存'
+    const cancel = document.createElement('button')
+    cancel.type = 'button'
+    cancel.className = 'secondary'
+    cancel.textContent = 'やめる'
+    const row = document.createElement('div')
+    row.className = 'bt-edit-row'
+    row.append(save, cancel)
+    form.append(area, err, row)
+    const saveFn = saveSection(sec)
+    const step = (e: Parameters<typeof titleDraftApply>[1]) => {
+      secDrafts[sec] = titleDraftApply(secDrafts[sec], e, saveFn) as Map<string, string>
+    }
+    const show = (editing: boolean) => {
+      startBtn.hidden = editing
+      form.hidden = !editing
+    }
+    const draft = secDrafts[sec].get(id)
+    area.value = draft ?? body
+    show(draft !== undefined)
+    save.disabled = editSaving === id
+    startBtn.addEventListener('click', () => {
+      area.value = body
+      err.hidden = true
+      show(true)
+      area.focus()
+    })
+    cancel.addEventListener('click', () => {
+      step({ kind: 'cancel', id })
+      err.hidden = true
+      show(false)
+    })
+    // 入力欄には端末に保存できた文しか置かない（保存できない・8000 文字を超える入力は直前に保存できた文へ戻す）。
+    area.addEventListener('input', () => {
+      const r = sectionInput(secDrafts[sec], id, area.value, body, saveFn)
+      secDrafts[sec] = r.drafts
+      if (r.field !== area.value) area.value = r.field
+      if (r.error === 'max') {
+        err.textContent = `${sec}は 8000 文字までです`
+        err.hidden = false
+      } else err.hidden = true
+    })
+    form.addEventListener('submit', (e) => {
+      e.preventDefault()
+      const c = sectionCheck(area.value, body, sec)
+      if (c.kind === 'error') {
+        err.textContent = c.text
+        err.hidden = false
+        return
+      }
+      err.hidden = true
+      if (c.kind === 'same') {
+        step({ kind: 'same', id })
+        show(false)
+        return
+      }
+      // ほかを送っている間は送らず、保存は押せるまま・文も残す。
+      if (editSaving !== null) {
+        showBand('保存中…', false)
+        return
+      }
+      save.disabled = true
+      void sendSection(id, target, sec, body, c.to)
+    })
+    const store = secStores[sec]
+    const warn = document.createElement('p')
+    warn.className = 'bt-note-warn'
+    warn.setAttribute('role', 'alert')
+    warn.textContent =
+      'この端末に保存できないため、今の入力は欄に入れませんでした。長い本文は Obsidian で編集してください'
+    warn.hidden = store.ok()
+    secWarns.set(sec, warn)
+    // 他のページ（再読み込み前・閉じたタブ）が残した本文。本人が「欄に入れる」か「捨てる」まで触らない。
+    const left = document.createElement('div')
+    left.className = 'bt-note-left'
+    const renderLeft = () => {
+      left.replaceChildren()
+      const recs = store.others(id)
+      if (!recs.length) return
+      const p = document.createElement('p')
+      p.className = 'bt-note-left-title'
+      p.textContent = 'この端末に残っている未保存の本文'
+      const ul = document.createElement('ul')
+      for (const rec of recs) ul.append(leftItem(rec))
+      left.append(p, ul)
+    }
+    const leftItem = (rec: NoteRecord) => {
+      const li = document.createElement('li')
+      const t = document.createElement('span')
+      t.textContent = rec.text.length > 120 ? `${rec.text.slice(0, 120)}…` : rec.text
+      const put = document.createElement('button')
+      put.type = 'button'
+      put.textContent = '欄に入れる'
+      put.addEventListener('click', () => {
+        if (!titleAdoptAllowed(secDrafts[sec].get(id), rec.text, editSaving === id)) {
+          showBand('入力中の本文があります。やめるか保存してから入れてください', true)
+          return
+        }
+        // 置き換える（先に自分の鍵へ書いてから相手に済みの印）。
+        const res = store.adopt(id, rec, '')
+        if (!res.ok) {
+          showBand(res.stale ? STALE_LEFT : '欄に入れられませんでした', true)
+          warn.hidden = store.ok()
+          renderLeft()
+          return
+        }
+        area.value = res.text
+        secDrafts[sec] = new Map(secDrafts[sec]).set(id, res.text)
+        err.hidden = true
+        show(true)
+        renderLeft()
+      })
+      const drop = document.createElement('button')
+      drop.type = 'button'
+      drop.textContent = '捨てる'
+      drop.addEventListener('click', () => {
+        if (!store.discard(rec)) showBand(STALE_LEFT, true)
+        renderLeft()
+      })
+      li.append(t, put, drop)
+      return li
+    }
+    renderLeft()
+    s.append(form, warn, left)
+    return s
+  }
   function noteForm(id: string): HTMLElement {
     const form = document.createElement('form')
     form.className = 'bt-note'
@@ -1113,7 +1326,8 @@ export function initBoard(opts: {
   window.addEventListener('beforeunload', (e) => {
     if (
       !leaveNeedsConfirm(noteDrafts, noteSending, store.ok()) &&
-      !leaveNeedsConfirm(titleDrafts, false, titleStore.ok())
+      !leaveNeedsConfirm(titleDrafts, false, titleStore.ok()) &&
+      EDIT_SECTIONS.every((sec) => !leaveNeedsConfirm(secDrafts[sec], false, secStores[sec].ok()))
     )
       return
     e.preventDefault()

@@ -1,0 +1,13 @@
+---
+# Newest installed kernel of the target series (spec §3: apply → 6.8 HWE, rollback → newest 5.15).
+# Kept on one line: a folded scalar keeps the newline before a more-indented line, which split the
+# pipeline in the first apply run (2026-12-04, "syntax error near unexpected token |").
+- name: Pick the target kernel from /boot
+  ansible.builtin.shell: "set -o pipefail && ls {{ _hwe_glob }} | sed 's|^.*/vmlinuz-||' | sort -V | tail -n 1"
+  args:
+    executable: /bin/bash
+  vars:
+    _hwe_series: "{{ worker_hwe_kernel_ga_series if worker_hwe_kernel_mode == 'rollback' else worker_hwe_kernel_hwe_series }}"
+    _hwe_glob: "{{ worker_hwe_kernel_boot_dir }}/vmlinuz-{{ _hwe_series | trim }}*-generic"
+  register: _hwe_target
+  changed_when: false

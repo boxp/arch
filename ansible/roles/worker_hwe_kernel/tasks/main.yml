@@ -1,0 +1,39 @@
+---
+# BOXP-920 / CD-09: switch one worker (golyat-3 only) between the GA 5.15 and HWE 6.8 kernels.
+# Spec: Obsidian Projects/vrchat-avatar-on-lolice/worker-hwe-kernel-spec.md (§3 for the order).
+- name: Refuse hosts outside the allowlist before touching anything
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname in worker_hwe_kernel_allowed_hosts
+    fail_msg: "worker_hwe_kernel only runs on {{ worker_hwe_kernel_allowed_hosts }} (got {{ inventory_hostname }})"
+    quiet: true
+
+- name: Gather pre-check facts
+  ansible.builtin.include_tasks: gather.yml
+
+- name: Decide pre-check
+  ansible.builtin.include_tasks: decide_precheck.yml
+  vars:
+    worker_hwe_kernel_in_host: "{{ inventory_hostname }}"
+    worker_hwe_kernel_in_distro_version: "{{ ansible_facts['distribution_version'] }}"
+    worker_hwe_kernel_in_running_kernel: "{{ ansible_facts['kernel'] }}"
+
+- name: Show pre-check result
+  ansible.builtin.debug:
+    msg:
+      mode: "{{ worker_hwe_kernel_mode }}"
+      running_kernel: "{{ ansible_facts['kernel'] }}"
+      verdict: "{{ worker_hwe_kernel_precheck.verdict }}"
+      reasons: "{{ worker_hwe_kernel_precheck.reasons }}"
+      delete_pods: "{{ worker_hwe_kernel_precheck.delete_pods }}"
+      volumes_on_host: "{{ worker_hwe_kernel_in_volumes | length }}"
+      pdb_blocked_pods: "{{ worker_hwe_kernel_in_pdb_blocked_pods }}"
+
+- name: Stop when the pre-check failed
+  ansible.builtin.fail:
+    msg: "pre-check failed: {{ worker_hwe_kernel_precheck.reasons }}"
+  when: worker_hwe_kernel_precheck.verdict == 'fail'
+
+- name: Switch the kernel
+  ansible.builtin.include_tasks: switch.yml
+  when: worker_hwe_kernel_precheck.verdict == 'proceed'

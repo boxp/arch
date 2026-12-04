@@ -191,3 +191,66 @@ describe('createKanbanApply（runner の適用口へ渡す）', () => {
     expect(await createKanbanApply({ url: 'u', token: TOKEN, fetch: down as never })?.apply(req)).toEqual(unavailable)
   })
 })
+
+// 段 2b-2a: 本文の節の編集（vault の仕様「段 2b-2a」の例から。票は合成）。
+describe('validateApply section（本文の節）', () => {
+  const base = {
+    op: 'section',
+    op_id: 'op-s000001',
+    ticket: 'BOXP-7001',
+    lane: 'Ready',
+    line: '- [ ] [[Tickets/BOXP-7001|BOXP-7001: 合成の票]] #ticket rev::r1',
+    section: 'Summary',
+    from: '合成',
+  }
+  it('決まった項目だけを、to の前後の空白を除いて送る', () => {
+    expect(validateApply({ ...base, to: '\n 合成の要約\n\n- 箇条 \n\n', x: 1 })).toEqual({
+      ok: true,
+      body: {
+        op: 'section',
+        op_id: 'op-s000001',
+        ticket: 'BOXP-7001',
+        lane: 'Ready',
+        line: base.line,
+        section: 'Summary',
+        from: '合成',
+        to: '合成の要約\n\n- 箇条',
+      },
+    })
+    for (const section of ['Summary', 'Acceptance Criteria', 'Context'])
+      expect(validateApply({ ...base, section, to: '新しい' }).ok).toBe(true)
+    expect(validateApply({ ...base, section: 'Context', from: '', to: '背景の文' }).ok).toBe(true)
+    expect(validateApply({ ...base, to: '' }).ok).toBe(true)
+    for (const good of ['### 小見出し', '#タグ', 'a\n    ## コードの字下げ', 'a\tb'])
+      expect(validateApply({ ...base, to: good }).ok, good).toBe(true)
+  })
+  it('作業中と Waiting は lane_locked', () => {
+    for (const lane of ['In Progress', 'Waiting'])
+      expect(validateApply({ ...base, lane, to: 'x' })).toEqual({ ok: false, reason: 'lane_locked' })
+  })
+  it('形の違いは送らない（bad_request）', () => {
+    const bad = { ok: false, reason: 'bad_request' }
+    for (const section of ['Plan', 'Notes', 'Conditions', 'summary', undefined])
+      expect(validateApply({ ...base, section, to: 'x' }), String(section)).toEqual(bad)
+    for (const to of [
+      '## 新しい節',
+      '    ## 前後の空白を除くと見出し',
+      '前\n# BOXP-7001: 偽',
+      '   ## 字下げ',
+      'a\n#\nb',
+      'a\n##\tタブ',
+      'kohako-home op:x',
+      'a\r\nb',
+      'a\u0007b',
+      'あ'.repeat(8001),
+      1,
+    ])
+      expect(validateApply({ ...base, to }), String(to).slice(0, 20)).toEqual(bad)
+    expect(validateApply({ ...base, to: '  合成  \n\n' })).toEqual(bad)
+    expect(validateApply({ ...base, from: 'a\rb', to: 'x' })).toEqual(bad)
+    expect(validateApply({ ...base, from: 'a'.repeat(8001), to: 'x' })).toEqual(bad)
+    expect(validateApply({ ...base, ticket: 'X-1', to: 'x' })).toEqual(bad)
+    expect(validateApply({ ...base, line: 'a\nb', to: 'x' })).toEqual(bad)
+    expect(validateApply({ ...base, to: 'あ'.repeat(8000) }).ok).toBe(true)
+  })
+})

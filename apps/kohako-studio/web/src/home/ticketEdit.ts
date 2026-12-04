@@ -56,7 +56,7 @@ export function editBody(id: string, target: EditTarget, field: EditField, to: s
   return { op: 'edit', op_id: opId, ticket: id, lane: target.lane, line: target.line, field, from, to }
 }
 
-type ApplyReply = { status: number; result?: string; reason?: string }
+export type ApplyReply = { status: number; result?: string; reason?: string }
 const LABEL: Record<EditField, string> = { priority: '優先度', title: '題名' }
 
 /** 結果の帯（W-84・W-74・W-87・W-89）。 */
@@ -65,15 +65,23 @@ export function editMessage(
   field: EditField,
   r: ApplyReply,
 ): { text: string; alert: boolean; applied: boolean } {
+  return labeledMessage(id, LABEL[field], r)
+}
+
+/** 結果の帯を項目名で出す（本文の節は節の名前、段 2b-2a）。 */
+export function labeledMessage(
+  id: string,
+  label: string,
+  r: ApplyReply,
+): { text: string; alert: boolean; applied: boolean } {
   const fail = (text: string) => ({ text, alert: true, applied: false })
-  if (r.status === 200 && r.result === 'applied')
-    return { text: `${LABEL[field]}を変更しました`, alert: false, applied: true }
+  if (r.status === 200 && r.result === 'applied') return { text: `${label}を変更しました`, alert: false, applied: true }
   if (r.status === 200 && r.result === 'conflict')
     return fail(`${id} は先に更新されていました。最新の盤を表示しています`)
   if (r.status === 200 && r.result === 'held' && r.reason === 'conflict_copy')
     return fail('この票か盤に競合の写しがあります。Obsidian でどちらを残すか決めるまで、書き込みを止めています。')
   if (r.status === 200 && r.result === 'held') return fail(`${id} は保留中のため変更していません`)
-  if (r.status === 400) return fail(`${LABEL[field]}を変更できませんでした`)
+  if (r.status === 400) return fail(`${label}を変更できませんでした`)
   return fail('通信が切れているため、今は変更できません')
 }
 

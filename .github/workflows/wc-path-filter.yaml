@@ -101,6 +101,7 @@ jobs:
           .github/scripts/test-tailscale-oneshot-plan-check.sh
           .github/scripts/test-apply-skip-terraform-gate.sh
           .github/scripts/test-plan-paused-target-guard.sh
+          .github/scripts/test-terraform-redact.sh
 
       # The expected values of these tests come from the spec (examples E1-E14).
       - name: Test the decision script
