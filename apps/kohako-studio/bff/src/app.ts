@@ -1,5 +1,5 @@
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
-import { type createNotes, notePathOk, syntheticNote } from './notes.js'
+import { type Notes, notePathOk, syntheticNote } from './notes.js'
 import { must } from './must.js'
 import { isVisitText } from './visit.js'
 import { createAttachments, AttachmentError, ATTACHMENT_IMAGE_TOTAL, ATTACHMENT_TEXT_TOTAL } from './attachments.js'
@@ -85,7 +85,7 @@ export function createApp(opts: {
   kanban?: ReturnType<typeof createKanban>
   kanbanApply?: ReturnType<typeof createKanbanApply>
   /** BOXP-1017 段 2: 通常ノートを 1 件読む。未設定なら 503 note_disabled。 */
-  notes?: ReturnType<typeof createNotes>
+  notes?: Notes
   now?: () => number
   fetch?: typeof fetch
   attachments?: ReturnType<typeof createAttachments>

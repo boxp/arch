@@ -11,6 +11,7 @@ import { it, expect, vi } from 'vitest'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { createServer, type IncomingMessage } from 'node:http'
 import { createAuth } from './auth.js'
+import { createNotes } from './notes.js'
 import { createApp, instructions, ownerTaskInstructions, studioInstructions } from './app.js'
 import { locationGuide } from './location.js'
 import type { createHermes } from './hermes.js'
@@ -1917,6 +1918,9 @@ it('BOXP-1017 段 2: notes/status は本人に設定の有無、検証用に tru
         notes: n as never,
       }),
     )
+  // 配備で KOHAKO_NOTE_BASE_URL が無い時と同じ組み立て（server.ts は createNotes に空の base を渡す）。
+  const unset = mk(createNotes({ base: '', fetch, now: Date.now }))
+  await new Promise<void>((resolve) => unset.listen(0, '127.0.0.1', resolve))
   const on = mk(notes),
     off = mk()
   for (const s of [on, off]) await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve))
@@ -1935,6 +1939,8 @@ it('BOXP-1017 段 2: notes/status は本人に設定の有無、検証用に tru
     ])
     const o = await go(off, 'owner')
     expect([o.status, await o.json()]).toEqual([200, { enabled: false }])
+    const u = await go(unset, 'owner')
+    expect([u.status, await u.json()]).toEqual([200, { enabled: false }])
     for (const s of [on, off]) {
       const v = await go(s, 'verifier')
       expect([v.status, await v.json()]).toEqual([200, { enabled: true }])
@@ -1945,6 +1951,7 @@ it('BOXP-1017 段 2: notes/status は本人に設定の有無、検証用に tru
   } finally {
     on.close()
     off.close()
+    unset.close()
   }
 })
 it('段 2a: board/apply は本人だけで、開いている時だけ runner へ渡す。GET board の writable も本人で開いている時だけ', async () => {

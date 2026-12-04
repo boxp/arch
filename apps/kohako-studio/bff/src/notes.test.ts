@@ -48,7 +48,7 @@ describe('createNotes（家の BFF から読み取り口へ）', () => {
       fetch: upstream(200, { path: 'Projects/a/design.md', text: '# 設計\n' }) as typeof fetch,
       now,
     })
-    expect(await notes.note('Projects/a/design.md')).toEqual({
+    expect(await notes?.note('Projects/a/design.md')).toEqual({
       state: 'ok',
       fetchedAt: '2026-12-04T09:00:00.000Z',
       note: { path: 'Projects/a/design.md', title: 'design', text: '# 設計\n', version: sha('# 設計\n') },
@@ -59,21 +59,21 @@ describe('createNotes（家の BFF から読み取り口へ）', () => {
       fetch: upstream(200, { path: 'Projects/a/DESIGN.MD', text: 'x' }) as typeof fetch,
       now,
     })
-    expect(await upper.note('Projects/a/DESIGN.MD')).toMatchObject({ note: { title: 'DESIGN' } })
+    expect(await upper?.note('Projects/a/DESIGN.MD')).toMatchObject({ note: { title: 'DESIGN' } })
   })
   it('検査を通らないパスは読み取り口へ行かずに invalid', async () => {
     seen = []
     const notes = createNotes({ base: 'http://k', fetch: upstream(200, { text: 'x' }) as typeof fetch, now })
     for (const p of ['../secret.md', 'Projects/a/board.canvas', 'a\\b.md', ''])
-      expect(await notes.note(p)).toEqual({ state: 'invalid' })
+      expect(await notes?.note(p)).toEqual({ state: 'invalid' })
     expect(seen).toEqual([])
   })
   it('未設定は disabled、404 は not_found、413 は too_large、500・形違い・失敗は unavailable', async () => {
     const at = (status: number, body: unknown) =>
-      createNotes({ base: 'http://k', fetch: upstream(status, body) as typeof fetch, now }).note('a.md')
-    expect(await createNotes({ base: '', fetch: upstream(200, {}) as typeof fetch, now }).note('a.md')).toEqual({
-      state: 'disabled',
-    })
+      createNotes({ base: 'http://k', fetch: upstream(status, body) as typeof fetch, now })?.note('a.md')
+    // 未設定（空・空白だけ）は口そのものを作らない。状態 API が「使える」と誤って返さないため（note-preview-spec の notes/status）。
+    for (const base of ['', '   '])
+      expect(createNotes({ base, fetch: upstream(200, {}) as typeof fetch, now })).toBeUndefined()
     expect(await at(404, { error: 'not found' })).toEqual({ state: 'not_found' })
     expect(await at(413, { error: 'too large' })).toEqual({ state: 'too_large' })
     expect(await at(500, { error: 'read failed' })).toEqual({ state: 'unavailable' })
@@ -86,11 +86,11 @@ describe('createNotes（家の BFF から読み取り口へ）', () => {
       }) as typeof fetch,
       now,
     })
-    expect(await failing.note('a.md')).toEqual({ state: 'unavailable' })
+    expect(await failing?.note('a.md')).toEqual({ state: 'unavailable' })
   })
   it('本文が 2 MiB を超えたら too_large（ちょうどなら読める）', async () => {
     const at = (text: string) =>
-      createNotes({ base: 'http://k', fetch: upstream(200, { path: 'a.md', text }) as typeof fetch, now }).note('a.md')
+      createNotes({ base: 'http://k', fetch: upstream(200, { path: 'a.md', text }) as typeof fetch, now })?.note('a.md')
     expect((await at('a'.repeat(2 * 1024 * 1024))).state).toBe('ok')
     expect(await at('a'.repeat(2 * 1024 * 1024 + 1))).toEqual({ state: 'too_large' })
   })

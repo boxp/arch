@@ -27,11 +27,13 @@ const titleOf = (path: string) => (path.split('/').pop() ?? path).replace(/\.md$
 const versionOf = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
 const noteOf = (path: string, text: string): Note => ({ path, title: titleOf(path), text, version: versionOf(text) })
 
-export function createNotes(opts: { base: string; fetch: typeof fetch; now: () => number }) {
-  const base = opts.base.replace(/\/+$/, '')
+export type Notes = { note(path: string): Promise<NoteResult> }
+// 未設定（空・空白だけ）なら口を作らず undefined。家の状態 API（notes/status）が「使える」と誤って返さないため。
+export function createNotes(opts: { base: string; fetch: typeof fetch; now: () => number }): Notes | undefined {
+  const base = opts.base.trim().replace(/\/+$/, '')
+  if (!base) return undefined
   return {
     async note(path: string): Promise<NoteResult> {
-      if (!base) return { state: 'disabled' }
       if (!notePathOk(path)) return { state: 'invalid' }
       try {
         const response = await opts.fetch(`${base}/notes?path=${encodeURIComponent(path)}`, {
