@@ -1,4 +1,5 @@
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
+import { type createNotes, notePathOk, syntheticNote } from './notes.js'
 import { must } from './must.js'
 import { isVisitText } from './visit.js'
 import { createAttachments, AttachmentError, ATTACHMENT_IMAGE_TOTAL, ATTACHMENT_TEXT_TOTAL } from './attachments.js'
@@ -83,6 +84,8 @@ export function createApp(opts: {
   /** BOXP-982 段 1: 家の盤（閲覧のみ）。本人は実際の盤、検証用は合成の盤。未設定なら 503。 */
   kanban?: ReturnType<typeof createKanban>
   kanbanApply?: ReturnType<typeof createKanbanApply>
+  /** BOXP-1017 段 2: 通常ノートを 1 件読む。未設定なら 503 note_disabled。 */
+  notes?: ReturnType<typeof createNotes>
   now?: () => number
   fetch?: typeof fetch
   attachments?: ReturnType<typeof createAttachments>
@@ -593,6 +596,31 @@ export function createApp(opts: {
         if (r.state === 'not_found') return json(404, { error: 'not_found' })
         // 書けるのは本人で、適用口が開いている時だけ（段 2a）。
         return json(200, ticketMatch ? r : { ...r, writable: !!opts.kanbanApply })
+      }
+      // BOXP-1017 段 2: 通常ノートを 1 件（本人だけ）。検証用の身元は合成のノートだけ。本文もパスもログに書かない。
+      if (route === 'notes') {
+        if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
+        if (method !== 'GET') return json(405, { error: 'method_not_allowed' })
+        const note = (status: number, data: unknown) => {
+          res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'private, no-store' })
+          res.end(JSON.stringify(data))
+        }
+        const values = new URL(req.url ?? '/', 'http://localhost').searchParams.getAll('path')
+        const path = values.length === 1 ? values[0] : ''
+        if (!notePathOk(path)) return note(400, { error: 'invalid' })
+        if (principal === 'verifier') {
+          const n = syntheticNote(path)
+          return n
+            ? note(200, { schema: 'kohako-note/v1', state: 'ok', fetchedAt: new Date(now()).toISOString(), note: n })
+            : note(404, { error: 'not_found' })
+        }
+        if (!opts.notes) return note(503, { error: 'note_disabled' })
+        const r = await opts.notes.note(path)
+        if (r.state === 'ok') return note(200, { schema: 'kohako-note/v1', ...r })
+        if (r.state === 'invalid') return note(400, { error: 'invalid' })
+        if (r.state === 'not_found') return note(404, { error: 'not_found' })
+        if (r.state === 'too_large') return note(413, { error: 'note_too_large' })
+        return note(503, { error: r.state === 'disabled' ? 'note_disabled' : 'note_unavailable' })
       }
       if (method === 'GET' && route === 'me') return json(200, { authenticated: true })
       if (method === 'GET' && route === 'conversation/transcript') {

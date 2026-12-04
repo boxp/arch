@@ -106,6 +106,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     // 段 2a: runner の適用口（POST /apply）と Bearer token。両方ある時だけ並べ替え・メモを開く。
     kanbanApplyUrl: env.KOHAKO_KANBAN_APPLY_URL ?? '',
     kanbanApplyToken: env.KOHAKO_KANBAN_APPLY_TOKEN ?? '',
+    // BOXP-1017 段 2: 通常ノートの読み取り口（{base}/notes?path=）。盤とは別の設定で、未設定ならノートは 503 note_disabled。
+    noteBase: env.KOHAKO_NOTE_BASE_URL ?? '',
     team,
     audience,
     ownerEmails,

@@ -5,6 +5,7 @@ import { createAuth } from './auth.js'
 import { createHermes } from './hermes.js'
 import { createModelTrial } from './model-trial.js'
 import { createKanban, createKanbanApply } from './kanban.js'
+import { createNotes } from './notes.js'
 import { createStatus } from './status.js'
 import { createPush } from './push.js'
 import { createDeviceTrial } from './device-trial.js'
@@ -105,6 +106,7 @@ const server = createServer(
     telop: config.telopEnabled,
     kanban: createKanban({ base: config.kanbanBase, fetch, now: Date.now }),
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
+    notes: createNotes({ base: config.noteBase, fetch, now: Date.now }),
     status: createStatus({ fetch, now: Date.now, quotaUrl: config.quotaUrl, boardUrl: config.boardUrl }),
     sttUrl: config.sttUrl,
     tts: config.ttsUrl

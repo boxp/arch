@@ -1795,6 +1795,86 @@ it('BOXP-982: 盤は本人に実際の盤、検証用に合成の盤。眼鏡・
     off.close()
   }
 })
+it('BOXP-1017 段 2: notes は本人に読み取り口のノート、検証用に合成だけ。眼鏡・通知・テロップは 403、GET 以外 405、private no-store', async () => {
+  const calls: string[] = []
+  const state = (path: string) =>
+    path === 'Projects/a/design.md'
+      ? { state: 'ok' as const, fetchedAt: 'f', note: { path, title: 'design', text: '# 設計\n', version: 'v' } }
+      : path === 'Projects/a/gone.md'
+        ? { state: 'not_found' as const }
+        : path === 'Projects/a/big.md'
+          ? { state: 'too_large' as const }
+          : path === 'Projects/a/down.md'
+            ? { state: 'unavailable' as const }
+            : path === 'Projects/a/off.md'
+              ? { state: 'disabled' as const }
+              : { state: 'invalid' as const }
+  const notes = {
+    note: async (path: string) => {
+      calls.push(path)
+      return state(path)
+    },
+  }
+  const mk = (n?: unknown) =>
+    createServer(
+      createApp({
+        authenticate: async (h) => (h.authorization as 'owner' | 'verifier' | 'g2' | 'notifier' | 'telop') ?? null,
+        g2Mode: 'write',
+        notes: n as never,
+      }),
+    )
+  const server = mk(notes),
+    off = mk()
+  for (const s of [server, off]) await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve))
+  const at = (s: typeof server) => (s.address() as { port: number }).port
+  const req = (s: typeof server, who: string, query: string, method = 'GET') =>
+    fetch(`http://127.0.0.1:${at(s)}/kohako/api/v1/notes${query}`, { method, headers: { authorization: who } })
+  try {
+    const r = await req(server, 'owner', '?path=Projects%2Fa%2Fdesign.md')
+    expect(r.status).toBe(200)
+    expect(r.headers.get('cache-control')).toBe('private, no-store')
+    expect(await r.json()).toEqual({
+      schema: 'kohako-note/v1',
+      state: 'ok',
+      fetchedAt: 'f',
+      note: { path: 'Projects/a/design.md', title: 'design', text: '# 設計\n', version: 'v' },
+    })
+    expect(await (await req(server, 'owner', '?path=Projects/a/gone.md')).json()).toEqual({ error: 'not_found' })
+    expect((await req(server, 'owner', '?path=Projects/a/gone.md')).status).toBe(404)
+    const big = await req(server, 'owner', '?path=Projects/a/big.md')
+    expect([big.status, await big.json()]).toEqual([413, { error: 'note_too_large' }])
+    const down = await req(server, 'owner', '?path=Projects/a/down.md')
+    expect([down.status, await down.json()]).toEqual([503, { error: 'note_unavailable' }])
+    const disabled = await req(server, 'owner', '?path=Projects/a/off.md')
+    expect([disabled.status, await disabled.json()]).toEqual([503, { error: 'note_disabled' }])
+    calls.length = 0
+    for (const q of [
+      '?path=..%2Fsecret.md',
+      '?path=Projects/a/board.canvas',
+      '?path=a%5Cb.md',
+      '?path=',
+      '',
+      '?path=a.md&path=b.md',
+    ]) {
+      const bad = await req(server, 'owner', q)
+      expect([q, bad.status, await bad.json()]).toEqual([q, 400, { error: 'invalid' }])
+    }
+    expect(calls).toEqual([])
+    expect((await req(server, 'owner', '?path=Projects/a/design.md', 'POST')).status).toBe(405)
+    for (const who of ['g2', 'notifier', 'telop'])
+      expect((await req(server, who, '?path=Projects/a/design.md')).status).toBe(403)
+    const v = await req(server, 'verifier', '?path=Projects/kohako-home/verify/note-preview-a.md')
+    expect(v.status).toBe(200)
+    expect(await v.json()).toMatchObject({ schema: 'kohako-note/v1', note: { title: 'note-preview-a' } })
+    expect((await req(server, 'verifier', '?path=Projects/a/design.md')).status).toBe(404)
+    expect(calls).toEqual([])
+    const offR = await req(off, 'owner', '?path=Projects/a/design.md')
+    expect([offR.status, await offR.json()]).toEqual([503, { error: 'note_disabled' }])
+  } finally {
+    server.close()
+    off.close()
+  }
+})
 it('段 2a: board/apply は本人だけで、開いている時だけ runner へ渡す。GET board の writable も本人で開いている時だけ', async () => {
   const seen: unknown[] = []
   const kanban = {
