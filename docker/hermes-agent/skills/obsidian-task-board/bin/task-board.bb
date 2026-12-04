@@ -918,7 +918,10 @@
                   card (card-for (read-text bpath) id)
                   pending (wait-request-view (:frontmatter-lines ticket))]
               (when-not card (die (str id " has no card on the board")))
-              (when-not (and (= (:rev ticket) (:rev card)) (:rev card)
+              ;; spec 15: the card and the ticket at the same revision. A Ready card
+              ;; usually has no rev:: on either side (update --lane Ready drops it),
+              ;; which is the same revision too; the runner re-checks lane and status.
+              (when-not (and (= (:rev ticket) (:rev card))
                              (= (:status ticket) (:status card)))
                 (die (str id ": the card and the ticket are not at the same revision yet (pending sync); retry after the next sync")))
               (when-not (or (= "Ready" (:lane card))
