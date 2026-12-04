@@ -893,7 +893,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
   window.addEventListener('resize', () => {
     if (!panel.hidden) place()
   })
-  function open(ticket?: string) {
+  function open(ticket?: string, scrollTo?: number) {
     if (panel.hidden) {
       place()
       panel.hidden = false
@@ -906,7 +906,7 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
       poll = window.setInterval(() => void load(), 15000)
       tick = window.setInterval(freshUpdate, 1000)
     }
-    if (ticket) void openTicket(ticket, true)
+    if (ticket) void openTicket(ticket, true, scrollTo)
     else if (openId) closeTicket()
   }
   function close() {
@@ -960,16 +960,17 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     nav.follow(url, from, snap)
     sync()
     headUpdate(openId)
+    // 隠した引き出しの中のリンクにフォーカスが残らないよう、開いた盤へ移す（Esc もここで受ける）。
+    panel.focus({ preventScroll: true })
   })
   window.addEventListener('popstate', () => {
     const room = toRoom
     toRoom = false
     const h = boardHash(location.hash),
       snap = nav.snapshot()
-    if (h.open && h.ticket && snap?.pane !== undefined && h.ticket !== openId) {
-      open()
-      void openTicket(h.ticket, true, snap.pane)
-    } else sync()
+    // 票の欄から進んだ所へ戻った時は、その票の欄を送り位置ごと開き直す。
+    if (h.open && h.ticket && h.ticket !== openId) open(h.ticket, snap?.pane)
+    else sync()
     headUpdate(openId)
     if (!h.open && snap?.drawer && !room) opts.drawers.show(snap.drawer, snap.scroll)
   })
