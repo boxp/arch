@@ -137,3 +137,12 @@ body.reduce-motion .board{animation:none}
 .bt-section h3 .bt-edit{margin-left:auto}
 .bt-section-edit{display:grid;gap:6px}
 .bt-section-edit textarea{width:100%;box-sizing:border-box;font:inherit;font-size:.86rem;line-height:1.6;padding:8px 10px;border-radius:12px;border:1px solid #e3d8ef;resize:vertical}
+/* 段 2b-2b: 列の頭の「＋」と、列のいちばん上の起票の入力欄（973 P4・S7） */
+.bcol{position:relative}
+.bcol-add{position:absolute;top:6px;right:8px;width:32px;height:32px;min-height:32px;padding:0;border-radius:10px;font-size:1.1rem;line-height:1}
+.bcol:has(.bcol-add) .bcol-head{padding-right:48px}
+.bcreate{margin:0 8px 8px;padding:10px;border-radius:14px;background:#fff;box-shadow:0 0 0 2px var(--purple,#6b4fa0);display:flex;flex-direction:column;gap:8px}
+.bcreate input{width:100%;box-sizing:border-box}
+.bcreate-tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.bcreate-tags select{font-size:.75rem;padding:2px 6px;border-radius:999px}
+.bcreate .bt-edit-row{justify-content:flex-end}
