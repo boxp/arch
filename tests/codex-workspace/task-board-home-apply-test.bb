@@ -206,6 +206,46 @@
         (is (= "rejected" (get-in (post {:op_id "op-n000002" :op "note" :ticket "BOXP-7999" :text "a"}) [:json :result])))
         (is (not (fs/exists? (fs/path dir "Tickets" "BOXP-7999.md"))))))))
 
+;; 結果 held（reason conflict_copy）: 盤に Obsidian Sync の競合の写しがある時は並べ替えを書かない。メモは held にしない。
+
+(deftest conflict-copy-names
+  (is (home-apply/conflict-copy-name? "Task Board.md" "Task Board (Conflicted copy pc 202612040900).md"))
+  (is (home-apply/conflict-copy-name? "BOXP-7001.md" "BOXP-7001 (Conflicted copy).md"))
+  (is (not (home-apply/conflict-copy-name? "BOXP-7001.md" "BOXP-70011 (Conflicted copy).md")))
+  (is (not (home-apply/conflict-copy-name? "BOXP-7001.md" "BOXP-7002 (Conflicted copy).md")))
+  (is (not (home-apply/conflict-copy-name? "Task Board.md" "Task Board.md")))
+  (is (not (home-apply/conflict-copy-name? "Task Board.md" "Task Board (copy).md"))))
+
+(deftest conflict-copy-holds-the-write
+  (let [dir (fs/create-temp-dir) vault-dir (str dir)
+        board-file (str (fs/path dir "Boards" "Task Board.md"))
+        t1 (str (fs/path dir "Tickets" "BOXP-7001.md"))
+        t2 (str (fs/path dir "Tickets" "BOXP-7002.md"))]
+    (fs/create-dirs (fs/path dir "Boards")) (fs/create-dirs (fs/path dir "Tickets"))
+    (spit board-file (str (str/join "\n" (board :ready [A B C])) "\n"))
+    (doseq [[f n] [[t1 7001] [t2 7002]]]
+      (spit f (str "---\nid: BOXP-" n "\n---\n# BOXP-" n ": 合成\n\n## Notes\n\n- 2026-01-01: 前のメモ\n")))
+    (with-redefs [vault (constantly vault-dir) today (constantly "2026-12-04")]
+      (let [h (home-apply/handler (home-apply-env token (str (fs/path dir "ledger" "ops.jsonl"))))
+            post (fn [b] (json/parse-string (:body (h (req b))) true))
+            t1-before (slurp t1)]
+        (spit (str (fs/path dir "Tickets" "BOXP-7001 (Conflicted copy).md")) "写し")
+        (testing "a note is not held by a copy: it is appended (the text must not live only in the browser)"
+          (is (= "applied" (:result (post {:op_id "op-c000001" :op "note" :ticket "BOXP-7001" :text "a"}))))
+          (is (str/includes? (slurp t1) "kohako-home op:op-c000001 メモ: a"))
+          (is (str/starts-with? (slurp t1) t1-before)))
+        (testing "a ticket without a copy is written"
+          (is (= "applied" (:result (post {:op_id "op-c000002" :op "note" :ticket "BOXP-7002" :text "a"})))))
+        (testing "a ticket copy does not hold a reorder (the board has no copy)"
+          (is (= "applied" (:result (post {:op_id "op-c000003" :op "reorder" :lane "Ready" :line C :before A}))))
+          (is (= [C A B] (ready-cards (vec (str/split-lines (slurp board-file)))))))
+        (spit (str (fs/path dir "Boards" "Task Board (Conflicted copy pc 202612040900).md")) "写し")
+        (testing "board copy holds a reorder and the board stays"
+          (let [b (slurp board-file)]
+            (is (= {:result "held" :reason "conflict_copy"}
+                   (select-keys (post {:op_id "op-c000004" :op "reorder" :lane "Ready" :line A :before C}) [:result :reason])))
+            (is (= b (slurp board-file)))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; One request or a busy port must not stop the runner process (its poll loop).
 
