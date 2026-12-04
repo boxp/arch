@@ -40,149 +40,133 @@
     (is (= [(str (zen 10) "、" (zen 9) "、") (zen 20)]
            (t/split-sentence (str (zen 10) "、" (zen 9) "、" (zen 20)))))))
 
-;; ---------- §7.2 話題の紙 ----------
+;; ---------- §7.8.2 外のニュースの候補（BOXP-1023） ----------
 
-(def now (jst 13 50))
-(defn- iso [sec] (str (Instant/ofEpochSecond sec)))
+(def now (jst 19 0 4))
+(def h 3600)
 
-(defn- item [id lane src at progress]
-  {"id" id "lane" lane "assignee" "claude-opus" "latestNoteSource" src "latestNoteAt" (when at (iso at)) "progress" progress})
+(defn- art [feed link at title] {:feed feed :link link :at at :title title})
 
-(defn- board-of [& items] {"schema" "kohako-board/v1" "generatedAt" "x" "total" (count items) "items" (vec items)})
+(def pico (art "gigazine" "https://gigazine.net/news/20261204-pico/" (jst 18 47 4) "小型マイコン「Pico 3」が発売"))
 
-(def ev-done (item "BOXP-1" "Done" "kohako-event" (- now 600) "[kohako-event] handled … … result=notified summary=v3本番稼働・実審査2件確認、本人対応不要"))
-(def opus-progress (item "BOXP-2" "In Progress" "claude-opus" (- now 1800)
-                         "段階=本人受入; 進展=便りが毎時の自動起動から701へ届き、障害も復旧した; 根拠=16:00 の result :ok; 次=…"))
-(def waiting (item "BOXP-3" "Waiting" "claude-opus" (- now 3000)
-                   "段階=配備; 進展=merge 後の Build 成功(run 47077303990)。boxp/lolice の https://github.com/boxp/lolice/pull/1 も確認; 根拠=…"))
+(deftest news-candidates
+  (testing "§7.8.2 の例: 出典と日付の確認"
+    (is (= ["1. ギガジン・12月4日: 小型マイコン「Pico 3」が発売"] (map :line (t/news-candidates [pico] now #{}))))
+    (is (= [] (t/news-candidates [(assoc pico :link "https://evil.example/x")] now #{})) "ホストが違う")
+    (is (= [] (t/news-candidates [(art "publickey" "http://www.publickey1.jp/blog/x.html" (- now h) "題")] now #{})) "https でない")
+    (is (= [] (t/news-candidates [(art "itmedia" "https://www.itmedia.co.jp/news/a/" (jst 6 0 3) "古い記事")] now #{})) "37 時間前")
+    (is (= 1 (count (t/news-candidates [(art "itmedia" "https://www.itmedia.co.jp/news/a/" (+ (jst 6 0 3) 3601) "36 時間以内")] now #{}))))
+    (is (= [] (t/news-candidates [(art "itmedia" "https://www.itmedia.co.jp/news/a/" (jst 19 20 4) "未来の記事")] now #{})) "20 分先")
+    (is (= [] (t/news-candidates [(art "unknown" "https://gigazine.net/x" (- now h) "題")] now #{})) "表に無い")
+    (is (= [] (t/news-candidates [(assoc pico :at "x") (assoc pico :link 3) (assoc pico :title "  ") nil "x"] now #{})) "形が違う"))
+  (testing "覚えている組・同じ題・並べ方"
+    (is (= [] (t/news-candidates [pico] now #{[(:link pico) (- now h)]})))
+    (is (= ["https://gigazine.net/news/b/"]
+           (map :link (t/news-candidates [pico (assoc pico :link "https://gigazine.net/news/b/" :at (- now 60) :title "小型マイコン「Pico 3」 が発売")] now #{})))
+        "空白を除いて同じ題は新しい方")
+    (let [gi (for [i (range 10)] (art "gihyo" (str "https://gihyo.jp/article/" i) (- now (* 60 i)) (str "技術の話その" i)))
+          pk (art "publickey" "https://www.publickey1.jp/blog/1.html" (- now 7200) "クラウドの話")
+          cs (t/news-candidates (concat gi [pk]) now #{})]
+      (is (= ["https://www.publickey1.jp/blog/1.html" "https://gihyo.jp/article/0" "https://gihyo.jp/article/1" "https://gihyo.jp/article/2"]
+             (map :link (take 4 cs))) "フィードの表の順に 1 件ずつ巡る")
+      (is (= [1 2 3] (map :n (take 3 cs))))
+      (is (= "1. パブリッキー・12月4日: クラウドの話" (:line (first cs))))
+      (is (= 11 (count cs))))
+    (is (= 16 (count (t/news-candidates (for [f ["publickey" "itmedia" "gigazine" "4gamer" "gihyo"] i (range 5)]
+                                          (art f (str "https://" (get-in t/feeds [f :host]) "/" i) (- now (* 60 i)) (str f "の話" i)))
+                                        now #{}))))
+    (is (= 100 (count (:title (first (t/news-candidates [(assoc pico :title (apply str (repeat 120 "あ")))] now #{}))))))
+    (is (= "改行 の題" (:title (first (t/news-candidates [(assoc pico :title "改行\nの題")] now #{})))) "制御文字は空白"))
+  (testing "72 時間より古い組は消す"
+    (is (= #{["a" (- now 100)]} (t/prune-seen #{["a" (- now 100)] ["b" (- now 259201)]} now)))))
 
-(deftest topic-text-extraction
-  (is (= "v3本番稼働・実審査2件確認、本人対応不要" (t/topic-text (get ev-done "progress"))))
-  (is (= "便りが毎時の自動起動から701へ届き、障害も復旧した" (t/topic-text (get opus-progress "progress"))))
-  (is (= "merge 後の Build 成功(run )。 の も確認" (t/topic-text (get waiting "progress"))))
-  (testing "kohako-event で summary が無い・[ で始まる移行記録・短すぎる → 捨てる"
-    (is (nil? (t/topic-text "[kohako-event] handled … … result=silent")))
-    (is (nil? (t/topic-text "[BOXP-883 移行] 再確認予約 … を Waiting の待機記録へ移しました")))
-    (is (nil? (t/topic-text "BOXP-12 #34 済")))
-    (is (nil? (t/topic-text nil)))
-    (is (nil? (t/topic-text "再開: PR #16048 の CI 実行中で、失敗はまだ無い")) "途中の自由なメモ"))
-  (testing "消すもの"
-    (is (= "を直した。 とも確認" (t/topic-text "進展=BOXP-944 を直した。#16045 a53a45ea0 とも確認")))
-    (is (= "の設定を見た" (t/topic-text "進展=src/crystal701/telop.clj の設定を見た")))
-    (is (= "配備した 方へ連絡" (t/topic-text "進展=配備した  me@example.com 方へ連絡")))
-    (is (= "を直して確認した" (t/topic-text "進展=plan.md を直して確認した")) "ファイル名も消す")
-    (is (= 80 (count (t/topic-text (apply str "進展=" (repeat 100 "あ"))))))))
-
-(deftest topic-sheet
-  (let [b (board-of ev-done opus-progress waiting
-                    (item "BOXP-4" "Blocked" "claude-opus" (- now 300) "返事待ちの中身です")
-                    (item "BOXP-5" "Done" "hermes-agent" (- now 300) "本人の返信の中身です")
-                    (item "BOXP-6" "In Progress" "claude-opus" (- now 10800) "三時間前の進展です")
-                    (item "BOXP-7" "Ready" nil (- now 300) "書き手不明の進展です")
-                    (item "BOXP-8" "Ready" "codex" (- now 120) "段階=作成; 進展=次の予定の下ごしらえを済ませた; 根拠=x")
-                    (item "BOXP-11" "In Progress" "claude-opus" (- now 60) "再開: CI 実行中で、失敗はまだ無い")
-                    (item "BOXP-9" "In Progress" "claude-fable" (+ now 600) "未来の時刻のメモです"))
-        cs (t/candidates b now)]
-    (is (= ["- 次の予定（13時48分）: 次の予定の下ごしらえを済ませた"
-            "- 完了（13時40分）: v3本番稼働・実審査2件確認、本人対応不要"
-            "- 進行中（13時20分）: 便りが毎時の自動起動から701へ届き、障害も復旧した"
-            "- 待ち（13時0分）: merge 後の Build 成功(run )。 の も確認"]
-           (map :line cs))
-        "Blocked・hermes-agent・書き手不明・120 分より前・5 分より先・途中のメモは渡さない。新しい順")
-    (is (= [["BOXP-8" (- now 120)] ["BOXP-1" (- now 600)] ["BOXP-2" (- now 1800)] ["BOXP-3" (- now 3000)]] (map :key cs)))
-    (testing "覚えている組は渡さない・5 つまで"
-      (is (= ["BOXP-2" "BOXP-3"] (map (comp first :key) (t/new-topics cs #{["BOXP-8" (- now 120)] ["BOXP-1" (- now 600)]}))))
-      (is (= ["BOXP-8" "BOXP-1" "BOXP-2" "BOXP-3"] (map (comp first :key) (t/new-topics cs #{["BOXP-8" (- now 999)]}))) "時刻が違えば新しい話題")
-      (is (= 5 (count (t/new-topics (for [i (range 8)] {:key [(str "BOXP-" i) now] :line (str "- 完了: 話題その" i)}) #{})))))
-    (testing "同じ文は 1 つ"
-      (is (= 1 (count (t/candidates (board-of ev-done (assoc ev-done "id" "BOXP-10")) now)))))
-    (testing "120 分より古い組は消す"
-      (is (= #{["BOXP-1" (- now 600)]} (t/prune-seen #{["BOXP-1" (- now 600)] ["BOXP-2" (- now 7201)]} now))))))
-
-;; ---------- §7.4 検査 ----------
+;; ---------- §7.8.3 返事の検査 ----------
 
 (defn- out [& lines] (str/join "\n" lines))
+(def item3 {:n 3 :feed "gigazine" :title "小型マイコン「Pico 3」が発売" :at (jst 18 47 4)})
 
 (deftest checking
-  (let [good (out "見出し: 時計の便りが届いた" "1: 部屋の時計に、毎時の便りがひとりで届くようになりました。"
-                  "2: 止まっていた絵の更新も直ったので、コハコはほっとしています。")]
-    (is (= {:ok true :head "時計の便りが届いた"
-            :items ["部屋の時計に、毎時の便りがひとりで届くようになりました。" "止まっていた絵の更新も直ったので、コハコはほっとしています。"]}
-           (t/check good)))
-    (testing "前後の余計な文・最後の見出しを使う"
-      (is (= "みんな元気です" (:head (t/check (str "書きます。\n見出し: 古い\n" "見出し: みんな元気です\n1: OpusもFableもCodexも元気です。\n以上です。")))))))
-  (testing "長い文は分けて合格"
-    (is (= 3 (count (:items (t/check (out "見出し: 時計の便りが届いた" "1: 部屋の時計に便りが届きました。"
-                                          "2: 止まっていた絵の更新もちゃんと直ったので、コハコはこれからの便りがとても楽しみです。")))))))
+  (let [good (out "番号: 3" "見出し: 小さな基板の新作" "1: 小型マイコンのPico 3が発売されました。" "2: 電子工作が好きなご主人さまに届けたい話です。")]
+    (is (= {:ok true :head "小さな基板の新作" :items ["小型マイコンのPico 3が発売されました。" "電子工作が好きなご主人さまに届けたい話です。"]}
+           (t/check good item3)))
+    (is (= :numbers (:reason (t/check (out "見出し: 新作" "1: Pico 5が発売されました。") item3))))
+    (is (:ok (t/check (out "見出し: 新作" "1: 12月4日にPico 3が発売されました。") item3)) "日付の数は使える")
+    (is (= :letters (:reason (t/check (out "見出し: 新作" "1: Raspberryの新作です。") item3))))
+    (is (= :letters (:reason (t/check (out "見出し: 新作" "1: BOXPの話です。") (assoc item3 :title "BOXPの話")))) "BOXP は題にあっても失敗")
+    (is (= :letters (:reason (t/check (out "見出し: 新作" "1: picoの新作です。") item3))) "大小文字も一致")
+    (is (:ok (t/check (out "見出し: 新作" "1: OpusとPico 3の話です。") item3)))
+    (is (:ok (t/check (out "見出し: 新作" "1: Pico 3.5-mini+が出ました。") (assoc item3 :title "Pico 3.5-mini+"))) ". - + は使える"))
+  (testing "文は 3 つまで"
+    (is (= :too-many (:reason (t/check (out "見出し: 新作"
+                                            (str "1: " (zen 20) "、" (zen 20) "。")
+                                            (str "2: " (zen 20) "、" (zen 20) "。")) item3)))))
   (doseq [[label o reason] [["47 字ぶん" (out "見出し: 近況" (str "1: " (zen 47))) :too-long]
-                            ["英字" (out "見出し: 近況" "1: BOXP-939 が終わりました") :letters]
-                            ["紙に無い数字" (out "見出し: 近況" "1: 確認が2件そろいました") :numbers]
-                            ["全角数字" (out "見出し: 近況" "1: 確認が２件そろいました") :numbers]
+                            ["全角数字" (out "見出し: 近況" "1: ３が出ました") :numbers]
                             ["残り枠" (out "見出し: 近況" "1: Opusの残り枠が少なめです") :quota-word]
                             ["返事待ち" (out "見出し: 近況" "1: ご主人さまの返事待ちがあります") :reply-word]
-                            ["見出し 15 字" (out (str "見出し: " (zen 15)) "1: Opusは作業中です。") :head]
-                            ["見出しなし" (out "1: Opusは作業中です。") :format]
-                            ["文なし" (out "見出し: 近況") :format]
-                            ["記号" (out "見出し: 近況" "1: 終わりました＃") :chars]
-                            ["絵文字" (out "見出し: 近況" "1: Opusは作業中です😀") :chars]]]
+                            ["見出し 15 字" (out (str "見出し: " (zen 15)) "1: 新作です。") :head]
+                            ["見出しなし" (out "1: 新作です。") :format]
+                            ["記号" (out "見出し: 近況" "1: 出ました＃") :chars]
+                            ["URL" (out "見出し: 近況" "1: Pico/3が出ました") :chars]
+                            ["絵文字" (out "見出し: 近況" "1: 新作です😀") :chars]]]
     (testing label
-      (is (= {:ok false :reason reason} (select-keys (t/check o) [:ok :reason]))))))
+      (is (= {:ok false :reason reason} (select-keys (t/check o item3) [:ok :reason]))))))
 
-;; ---------- §7.3 plan ----------
+(deftest picking
+  (is (= 3 (t/parse-pick (out "番号: 3" "見出し: x"))))
+  (is (= 3 (t/parse-pick "番号：３")) "全角も読む")
+  (is (= :none (t/parse-pick "番号: なし")))
+  (is (nil? (t/parse-pick "見出し: x\n1: y"))))
 
-(def b1 (board-of ev-done opus-progress))
-(def k1 ["BOXP-1" (- now 600)])
-(def k2 ["BOXP-2" (- now 1800)])
+;; ---------- §7.8.2 plan ----------
+
+(def k-old ["https://gigazine.net/news/old/" (- now 7200)])
 
 (deftest planning
-  (let [base {:now now :board-raw b1 :gemini :ok}
-        p (t/plan base)]
+  (let [news {:news [pico]}
+        p (t/plan {:now now :news news :current {:status :ok :seen #{k-old} :recent [{:head "前の見出し" :at (- now 7200)} {:head "古い見出し" :at (- now 300000)}]}})]
     (is (= :write (:action p)))
-    (is (= {:slot (jst 14 0) :created now
-            :topics ["- 完了（13時40分）: v3本番稼働・実審査2件確認、本人対応不要" "- 進行中（13時20分）: 便りが毎時の自動起動から701へ届き、障害も復旧した"]
-            :facts [] :seen-before #{} :seen #{k1 k2}}
+    (is (= {:slot (jst 19 0 4) :created now
+            :news [(assoc item3 :link (:link pico) :line "1. ギガジン・12月4日: 小型マイコン「Pico 3」が発売" :n 1)]
+            :recent ["前の見出し"]
+            :seen-before #{k-old} :recent-before [{:head "前の見出し" :at (- now 7200)}]}
            (:pending p)))
-    (is (str/includes? (:prompt p) "- 完了（13時40分）: v3本番稼働・実審査2件確認、本人対応不要"))
-    (is (= :night (:action (t/plan (assoc base :now (jst 23 50))))))
-    (is (= :night (:action (t/plan (assoc base :now (jst 5 50))))))
-    (is (= :write (:action (t/plan (assoc base :now (jst 6 50) :board-raw (board-of (assoc ev-done "latestNoteAt" (iso (jst 6 40))))))))) "S 7:00 は書く"
-    (testing "投影が取れない → current を変えない"
-      (is (= {:action :no-board} (t/plan (assoc base :board-raw nil))))
-      (is (= {:action :no-board} (t/plan (assoc base :board-raw {"schema" "x"})))))
-    (testing "Gemini の窓 → 失敗、覚えている組は引き継ぐ"
-      (is (= {:action :gemini-guard :store {:status :failed :reason :gemini-guard :at now :seen #{k1}}}
-             (t/plan (assoc base :gemini :near :current {:status :ok :seen #{k1}}))))
-      (is (= :gemini-guard (:action (t/plan (assoc base :gemini :out)))))
-      (is (= :write (:action (t/plan (assoc base :gemini :unknown))))))
-    (testing "新しい話題が無い → 呼ばない"
-      (let [cur {:status :ok :slot (jst 13 0) :created (jst 12 50) :head "h" :items ["a"] :seen #{k1 k2}}
-            q (t/plan (assoc base :current cur))]
-        (is (= :no-news (:action q)))
-        (is (= (assoc cur :checked now) (:store q)))
-        (is (= {:action :no-news} (t/plan (assoc base :current {:status :failed :reason :x :at 1 :seen #{k1 k2}}))))))
-    (testing "一部が新しい → 新しい分だけ書かせる。古い組は消す"
-      (let [old ["BOXP-9" (- now 9000)]
-            q (t/plan (assoc base :current {:status :ok :created (jst 12 50) :seen #{k1 old}}))]
-        (is (= ["- 進行中（13時20分）: 便りが毎時の自動起動から701へ届き、障害も復旧した"] (:topics (:pending q))))
-        (is (= #{k1} (:seen-before (:pending q))))
-        (is (= #{k1 k2} (:seen (:pending q))))))))
+    (is (= {:slot (jst 19 0 4) :news ["1. ギガジン・12月4日: 小型マイコン「Pico 3」が発売"] :recent ["前の見出し"]} (t/paper p)))
+    (is (= :night (:action (t/plan {:now (jst 23 50 4) :news news}))))
+    (is (= :write (:action (t/plan {:now (jst 6 50 4) :news {:news [(assoc pico :at (jst 6 40 4))]}}))) "S 7:00 は書く")
+    (testing "候補が無い → 呼ばない（Task Board に戻らない）"
+      (let [cur {:status :ok :slot (jst 18 0 4) :created (jst 17 50 4) :head "h" :items ["a"] :seen #{[(:link pico) (- now 60)]}}]
+        (is (= {:action :no-news :store (assoc cur :checked now)} (t/plan {:now now :news news :current cur}))))
+      (is (= {:action :no-news} (t/plan {:now now :news {:news []}})))
+      (is (= {:action :no-news} (t/plan {:now now :news nil})))
+      (is (= {:action :no-news} (t/plan {:now now :news {:langfuse {}}})) "古い中継の観測だけ")
+      (is (= {:action :no-news} (t/plan {:now now :news {:news [pico]} :current {:status :failed :seen #{[(:link pico) now]}}}))))))
 
-(deftest prompt-has-only-topics
-  (let [p (t/prompt ["- 完了: 便りが届いた"])]
-    (is (str/includes? p "- 完了: 便りが届いた"))
-    (is (not (str/includes? p "BOXP")))
-    (is (not (str/includes? p "残りおよそ")))))
+;; ---------- §7.8.3 accept ----------
 
 (deftest accepting
-  (let [pending {:slot (jst 14 0) :created now :topics ["- 完了: x"] :seen-before #{k1} :seen #{k1 k2}}
-        good "見出し: 時計の便りが届いた\n1: 部屋の時計に便りが届きました。"]
-    (is (= {:status :ok :slot (jst 14 0) :created now :at (+ now 30) :head "時計の便りが届いた"
-            :items ["部屋の時計に便りが届きました。"] :seen #{k1 k2}}
-           (t/accept {:pending pending :text good :now (+ now 30)})))
-    (is (= {:status :failed :reason :numbers :at (+ now 30) :seen #{k1}}
-           (t/accept {:pending pending :text "見出し: 近況\n1: 確認が2件そろいました" :now (+ now 30)})))
-    (is (= {:status :failed :reason :no-pending :at (+ now 1201) :seen #{k2}}
-           (t/accept {:pending pending :text good :now (+ now 1201) :current {:status :ok :seen #{k2}}})))
+  (let [cand (first (:news (:pending (t/plan {:now now :news {:news [pico]}}))))
+        other {:n 2 :feed "itmedia" :title "別の記事" :link "https://www.itmedia.co.jp/news/b/" :at (- now 600) :line "2. …"}
+        pending {:slot (jst 19 0 4) :created now :news [cand other] :recent [] :seen-before #{k-old} :recent-before [{:head "前" :at (- now 60)}]}
+        good (out "番号: 1" "見出し: 小さな基板の新作" "1: 小型マイコンのPico 3が発売されました。" "2: 電子工作が好きなご主人さまに届けたい話です。")
+        t1 (+ now 30)]
+    (is (= {:status :ok :slot (jst 19 0 4) :created now :at t1 :head "小さな基板の新作"
+            :items ["小型マイコンのPico 3が発売されました。" "電子工作が好きなご主人さまに届けたい話です。" "出典はギガジン、12月4日の記事です。"]
+            :seen #{k-old [(:link pico) t1]} :recent [{:head "小さな基板の新作" :at t1} {:head "前" :at (- now 60)}]}
+           (t/accept {:pending pending :text good :now t1})))
+    (testing "なし → 書かない。表示はそのまま、候補を全部覚える"
+      (let [cur {:status :ok :slot (jst 18 0 4) :created (jst 17 50 4) :head "h" :items ["a"] :seen #{k-old}}]
+        (is (= (assoc cur :checked t1 :seen #{k-old [(:link pico) t1] [(:link other) t1]} :recent [{:head "前" :at (- now 60)}])
+               (t/accept {:pending pending :text "番号: なし" :now t1 :current cur}))))
+      (is (= {:status :failed :reason :no-fit :at t1 :seen #{k-old [(:link pico) t1] [(:link other) t1]} :recent [{:head "前" :at (- now 60)}]}
+             (t/accept {:pending pending :text "番号: なし" :now t1 :current nil}))))
+    (is (= {:status :failed :reason :pick :at t1 :seen #{k-old} :recent [{:head "前" :at (- now 60)}]}
+           (t/accept {:pending pending :text (str/replace good "番号: 1" "番号: 9") :now t1})))
+    (is (= :pick (:reason (t/accept {:pending pending :text (str/replace good "番号: 1\n" "") :now t1}))))
+    (is (= {:status :failed :reason :numbers :at t1 :seen #{k-old} :recent [{:head "前" :at (- now 60)}]}
+           (t/accept {:pending pending :text (str/replace good "Pico 3" "Pico 5") :now t1})))
+    (is (= {:status :failed :reason :no-pending :at (+ now 1201) :seen #{k-old}}
+           (t/accept {:pending pending :text good :now (+ now 1201) :current {:status :ok :seen #{k-old}}})))
     (is (= {:status :failed :reason :no-pending :at now :seen #{}}
            (t/accept {:pending nil :text good :now now})))))
 
@@ -248,69 +232,3 @@
       (is (= 5 (count dots)))
       (doseq [b (concat bs dots)] (is (#'vt/inside? b) (pr-str b))))))
 
-;; ---------- §7.2a 観測の紙（CD-01） ----------
-
-(def obs-full {:langfuse {:ended-1h {:succeeded 5 :blocked 2 :waiting 1 :other 0}
-                          :ended-prev-1h {:succeeded 3 :blocked 0 :waiting 1 :other 0} :longest-min 44}
-               :grafana {:reach-7d 99 :reach-28d 97}})
-
-(deftest observation-lines
-  (is (= ["- 観測（Langfuse・直近1時間）: 作業の回が8回終わった（その前の1時間は4回）。仕上がり5回、ご主人さまへの確認に回った2回、時間待ち1回。いちばん長い回は44分。"
-          "- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%、直近28日で97%。"]
-         (t/obs-lines obs-full)))
-  (testing "両方 0 回 → 行なし"
-    (is (= [] (t/obs-lines {:langfuse {:ended-1h {:succeeded 0 :blocked 0 :waiting 0 :other 0}
-                                        :ended-prev-1h {:succeeded 0 :blocked 0 :waiting 0 :other 0} :longest-min 0}}))))
-  (testing "直近 0 回・その前 3 回"
-    (is (= ["- 観測（Langfuse・直近1時間）: 作業の回は終わっていない（その前の1時間は3回）。"]
-           (t/obs-lines {:langfuse {:ended-1h {:succeeded 0} :ended-prev-1h {:succeeded 3} :longest-min 0}}))))
-  (testing "片方だけ"
-    (is (= ["- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%。"] (t/obs-lines {:grafana {:reach-7d 99}}))))
-  (testing "外れた部分は捨てる"
-    (is (= [] (t/obs-lines {:grafana {:reach-7d 140}})))
-    (is (= [] (t/obs-lines {:langfuse {:ended-1h {:succeeded -1}}})))
-    (is (= [] (t/obs-lines {:langfuse {:title "秘密の題名"}})))
-    (is (= [] (t/obs-lines {:grafana {:reach-7d 99.5}})) "整数でない")
-    (is (= ["- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%、直近28日で97%。"]
-           (t/obs-lines (assoc obs-full :langfuse {:ended-1h {:succeeded 3} :ended-prev-1h {:succeeded "x"}}))) "Langfuse だけ捨てる"))
-  (testing "入力が無い"
-    (is (= [] (t/obs-lines nil)))
-    (is (= [] (t/obs-lines "x")))))
-
-(deftest checking-with-numbers
-  (let [sheet ["- 完了（13時40分）: 便りが届いた"
-               "- 観測（Langfuse・直近1時間）: 作業の回が8回終わった（その前の1時間は4回）。仕上がり5回。いちばん長い回は44分。"
-               "- 観測（Grafana）: 作業が結果までたどり着いた割合は直近7日で99%、直近28日で97%。"]
-        allowed (t/numbers-in sheet)]
-    (is (= #{"13" "40" "1" "8" "4" "5" "44" "7" "99" "28" "97"} allowed))
-    (is (:ok (t/check (out "見出し: 作業が進んだ一時間" "1: この1時間で8回の作業が終わりました。") allowed)))
-    (is (:ok (t/check (out "見出し: 便りの到着" "1: 割合は99%です。") allowed)))
-    (is (:ok (t/check (out "見出し: 便りの到着" "1: 割合は99％です。") allowed)) "全角の％")
-    (is (= :numbers (:reason (t/check (out "見出し: 近況" "1: 確認が2件そろいました") allowed))) "紙に無い数")
-    (is (= :numbers (:reason (t/check (out "見出し: 近況" "1: 確認が144回です") allowed))) "数の一部だけ一致しても駄目")
-    (is (= :numbers (:reason (t/check (out "見出し: 近況" "1: １時間で終わりました") allowed))) "全角数字")
-    (is (= :numbers (:reason (t/check (out "見出し: 8回の作業" "1: 作業が終わりました。") #{}))) "紙が無ければ数字なし")))
-
-(deftest planning-with-obs
-  (let [p (t/plan {:now now :board-raw b1 :gemini :ok :obs obs-full})]
-    (is (= :write (:action p)))
-    (is (= (t/obs-lines obs-full) (:facts (:pending p))))
-    (is (str/includes? (:prompt p) "作業の回が8回終わった"))
-    (is (str/includes? (:prompt p) "- 完了（13時40分）")))
-  (testing "観測だけでは書かない"
-    (is (= :no-news (:action (t/plan {:now now :board-raw b1 :gemini :ok :obs obs-full :current {:status :ok :seen #{k1 k2}}}))))))
-
-(deftest accepting-with-facts
-  (let [pending {:slot (jst 14 0) :created now :topics ["- 完了（13時40分）: 便りが届いた"]
-                 :facts (t/obs-lines obs-full) :seen-before #{k1} :seen #{k1 k2}}
-        r (t/accept {:pending pending :text "見出し: 作業が進んだ一時間\n1: この1時間で8回の作業が終わりました。" :now (+ now 30)})]
-    (is (= :ok (:status r)))
-    (is (= {:status :failed :reason :numbers :at (+ now 30) :seen #{k1}}
-           (t/accept {:pending pending :text "見出し: 近況\n1: 確認が3件そろいました" :now (+ now 30)})))))
-
-(deftest planning-for-sol
-  (testing "§7.3・§7.7.1: --writer sol では Gemini の窓を見ない（書き手は家の会話の Sol）"
-    (let [base {:now now :board-raw b1 :gemini :near :writer :sol}]
-      (is (= :write (:action (t/plan base))))
-      (is (= :write (:action (t/plan (assoc base :gemini :out)))))
-      (is (= :gemini-guard (:action (t/plan (dissoc base :writer)))) "既定は Hydrogen のまま"))))

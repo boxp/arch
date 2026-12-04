@@ -274,52 +274,50 @@
   (fs/create-dirs (fs/file home "telop"))
   (spit (telop-file "log.edn") (str (pr-str m) "\n") :append true))
 
-(defn- gemini-used [quota]
-  (into {} (for [k ["gemini_5h" "gemini_7d"]] [k (get-in quota [k :used])])))
-
-(defn read-obs
-  "中継が標準入力に渡す観測（§7.2a）。読めなければ nil（観測の行なし）。"
+(defn read-news
+  "中継が標準入力に渡す記事（§7.8.1、{:news [...]}）。読めなければ nil（候補なし）。"
   [text]
   (try (let [x (edn/read-string {:readers {} :default (fn [_ _] nil)} (str text))] (when (map? x) x))
        (catch Exception _ nil)))
 
 (defn plan-output
-  "telop-plan の標準出力（§7.7.1）。:write の時は紙（:slot・:topics・:facts）も載せる。"
+  "telop-plan の標準出力（§7.8.1）。:write の時は紙（:slot・:news・:recent）も載せる。"
   [p]
-  (merge (select-keys p [:action :prompt]) (select-keys (:pending p) [:slot :topics :facts])))
+  (merge (select-keys p [:action]) (tl/paper p)))
 
 (defn telop-plan!
   "codex-workspace の中継から毎時 50 分に呼ばれる。標準出力は EDN 1 つだけ（plan-output）。
-  obs? の時は標準入力の観測（§7.2a）を読む。writer が :sol なら Gemini の窓を見ない（§7.7.1）。"
-  [obs? writer]
-  (let [c (cfg) t (long (now))
-        obs (when obs? (read-obs (slurp *in*)))
-        {:keys [quota board-raw]} (binding [*out* *err*] (sources c t))
-        p (tl/plan {:now t :board-raw board-raw :gemini (tl/gemini-state quota) :current (read-edn* (telop-file "current.edn")) :obs obs :writer writer})]
+  news? の時は標準入力の記事（§7.8.1）を読む。Task Board の投影は紙に使わない（BOXP-1023）。"
+  [news?]
+  (let [t (long (now))
+        news (when news? (read-news (slurp *in*)))
+        p (tl/plan {:now t :news news :current (read-edn* (telop-file "current.edn"))})]
     (when (:store p) (write-atomic! (telop-file "current.edn") (:store p)))
     (when (:pending p) (write-atomic! (telop-file "pending.edn") (:pending p)))
-    (telop-log! {:at t :cmd :plan :action (:action p) :slot (tl/slot-of t) :topics (get-in p [:pending :topics]) :facts (get-in p [:pending :facts]) :obs? (some? obs) :gemini-used (gemini-used quota)})
+    (telop-log! {:at t :cmd :plan :action (:action p) :slot (tl/slot-of t) :in (count (:news news))
+                 :news (mapv #(select-keys % [:n :feed :title :link :at]) (get-in p [:pending :news]))})
     (println (pr-str (plan-output p)))))
 
 (defn telop-accept!
-  "標準入力 = Hydrogen の出力。検査して current を差し替える。"
+  "標準入力 = Sol の返事。検査して current を差し替える（§7.8.3）。"
   []
-  (let [c (cfg) t (long (now)) text (slurp *in*)
-        store (tl/accept {:pending (read-edn* (telop-file "pending.edn")) :text text :now t
-                           :current (read-edn* (telop-file "current.edn"))})
-        {:keys [quota]} (binding [*out* *err*] (sources c t))]
+  (let [t (long (now)) text (slurp *in*)
+        pending (read-edn* (telop-file "pending.edn"))
+        store (tl/accept {:pending pending :text text :now t :current (read-edn* (telop-file "current.edn"))})]
     (write-atomic! (telop-file "current.edn") store)
     (fs/delete-if-exists (telop-file "pending.edn"))
-    (telop-log! {:at t :cmd :accept :raw (subs text 0 (min 4000 (count text))) :gemini-used (gemini-used quota)
+    (telop-log! {:at t :cmd :accept :raw (subs text 0 (min 4000 (count text))) :pick (tl/parse-pick text)
                  :result (select-keys store [:status :reason :head :items])})
     (println (pr-str (select-keys store [:status :reason :head :items])))))
 
 (defn telop-fail! [reason]
   (let [t (long (now))
+        pending (read-edn* (telop-file "pending.edn"))
+        current (read-edn* (telop-file "current.edn"))
         store {:status :failed :reason (keyword (or reason "unknown")) :at t
-               ;; 書かせられなかった話題は覚えない（次の回で残っていれば書き直せる）。前の組は引き継ぐ。
-               :seen (or (:seen-before (read-edn* (telop-file "pending.edn")))
-                         (:seen (read-edn* (telop-file "current.edn"))) #{})}]
+               ;; 書かせられなかった候補は覚えない（次の回で残っていれば選び直せる）。前の組は引き継ぐ。
+               :seen (or (:seen-before pending) (:seen current) #{})
+               :recent (or (:recent-before pending) (:recent current) [])}]
     (write-atomic! (telop-file "current.edn") store)
     (fs/delete-if-exists (telop-file "pending.edn"))
     (telop-log! {:at t :cmd :fail :reason (:reason store)})
@@ -382,7 +380,7 @@
     (case (first args)
       "prepare-wait" (with-lock #(prepare-wait! (cfg)))
       "run" (with-lock #(run! flags))
-      "telop-plan" (telop-plan! (some #{"--obs"} args) (when (some #{"sol"} (drop-while #(not= "--writer" %) args)) :sol))
+      "telop-plan" (telop-plan! (some #{"--news"} args))
       "telop-accept" (telop-accept!)
       "telop-fail" (telop-fail! (second args))
       "preview" (let [t (long (now))]

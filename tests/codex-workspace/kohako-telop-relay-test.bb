@@ -1,7 +1,7 @@
 #!/usr/bin/env bb
 ;; BOXP-944: kohako-telop の中継（docker/codex-workspace/kohako-telop/relay.bb）を偽の ssh・偽の家の BFF で確かめる。
 ;; 期待値は vault crystal701-clock-spec §7.7.1（plan が :write の時だけ紙を家の BFF の telop/generate に送り、
-;; 200 の文面を accept に、429 は 2 分おきに 3 回まで送り直し、それ以外は fail に）と §7.2a。
+;; 200 の文面を accept に、429 は 2 分おきに 3 回まで送り直し、それ以外は fail に）と §7.8.1（決まったフィードの記事だけを telop-plan --news に渡す）。
 (require '[babashka.fs :as fs] '[babashka.process :as p] '[cheshire.core :as json] '[clojure.string :as str]
          '[clojure.test :refer [deftest is testing run-tests]] '[org.httpkit.server :as hk])
 
@@ -35,33 +35,27 @@
                "echo 'noise on stdout'\n"
                "echo '" plan "'\n"
                "exit " (or ssh-exit 0) "\n"))
-    (spit (str d "/curl.sh")
-          (str "#!/usr/bin/env bash\n"
-               "echo \"$*\" >> " d "/curl-calls\n"
-               "echo '{\"status\":\"success\",\"data\":{\"result\":[{\"metric\":{\"window\":\"7d\"},\"value\":[1,\"0.995\"]},{\"metric\":{\"window\":\"28d\"},\"value\":[1,\"0.9726\"]}]}}'\n"))
     (spit (str d "/token") "tok-123\n")
-    (doseq [f ["ssh.sh" "curl.sh"]] (fs/set-posix-file-permissions (str d "/" f) "rwx------"))
+    (doseq [f ["ssh.sh"]] (fs/set-posix-file-permissions (str d "/" f) "rwx------"))
     {:d d :env {"KOHAKO_TELOP_SSH" (str d "/ssh.sh host") "KOHAKO_TELOP_REMOTE" "REMOTE"
                 "KOHAKO_TELOP_ROOT" (str d "/root")
                 "KOHAKO_TELOP_TOKEN_FILE" (str d "/token")
                 "KOHAKO_TELOP_BFF_URL" "http://127.0.0.1:9/kohako/api/v1/telop/generate"
                 "KOHAKO_TELOP_RETRY_SEC" "0"
-                ;; Langfuse は繋がらない先（読めない部分は渡さない）、Grafana は偽の curl
-                "KOHAKO_TELOP_LANGFUSE_MCP" "http://127.0.0.1:9/mcp"
-                "KOHAKO_TELOP_CURL" (str d "/curl.sh") "GRAFANA_URL" "http://grafana.invalid/"
-                "GRAFANA_SERVICE_ACCOUNT_TOKEN" "dummy" "CODEX_TASK_BOARD_AI_OPS_ALERTS_DATASOURCE_UID" "UID1"}}))
+                ;; フィードは繋がらない先（取れないフィードは飛ばす）
+                "KOHAKO_TELOP_FEEDS" "gigazine=http://127.0.0.1:9/rss"}}))
 
 (defn tick [s] @(p/process ["bb" script "tick"] {:extra-env (:env s) :out :string :err :string}))
 (defn lines [s f] (let [x (str (:d s) "/" f)] (if (fs/exists? x) (str/split-lines (slurp x)) [])))
-(def write-plan "{:action :write :prompt \"p\" :slot 1796281200 :topics [\"- 完了（12時40分）: 便りが届いた\"] :facts [\"- 観測（Grafana）: 割合は99%。\"]}")
-(def plan-call "host REMOTE telop-plan --obs --writer sol")
+(def write-plan "{:action :write :slot 1796281200 :news [\"1. ギガジン・12月4日: 新しい基板\"] :recent [\"前の見出し\"]}")
+(def plan-call "host REMOTE telop-plan --news")
 
 (defn with-bff [replies plan f & [ssh-exit]]
   (let [b (fake-bff replies) s (assoc-in (sandbox plan ssh-exit) [:env "KOHAKO_TELOP_BFF_URL"] (:url b))]
     (try (f s (tick s) @(:seen b)) (finally (hk/server-stop! (:stop b))))))
 
 (deftest writes-only-when-planned
-  (doseq [a [":no-news" ":night" ":no-board"]]
+  (doseq [a [":no-news" ":night"]]
     (with-bff [[200 {:status "ok" :text "x"}]] (str "{:action " a "}")
       (fn [s r seen]
         (is (zero? (:exit r)) (:err r))
@@ -72,7 +66,7 @@
       (fn [s r seen]
         (is (zero? (:exit r)) (:err r))
         (is (= [{:uri "/kohako/api/v1/telop/generate" :method :post :auth "Bearer tok-123" :type "application/json"
-                 :body {"slot" 1796281200 "topics" ["- 完了（12時40分）: 便りが届いた"] "facts" ["- 観測（Grafana）: 割合は99%。"]}}]
+                 :body {"slot" 1796281200 "news" ["1. ギガジン・12月4日: 新しい基板"] "recent" ["前の見出し"]}}]
                seen))
         (is (= [plan-call "host REMOTE telop-accept"] (lines s "ssh-calls")))
         (is (= "見出し: 近況\n1: 便りが届きました。" (slurp (str (:d s) "/accepted"))))
@@ -112,7 +106,7 @@
         (is (empty? seen)))
       255))
   (testing "紙の無い :write → 送らず fail"
-    (with-bff [[200 {:status "ok" :text "x"}]] "{:action :write :prompt \"p\"}"
+    (with-bff [[200 {:status "ok" :text "x"}]] "{:action :write :slot 1796281200 :news []}"
       (fn [s _ seen]
         (is (empty? seen))
         (is (= [plan-call "host REMOTE telop-fail sol-no-paper"] (lines s "ssh-calls")))))))
@@ -128,44 +122,51 @@
     (is (= (jst 4 6 50 0) (nxt (jst 4 3 0 0))))
     (is (= (jst 4 6 50 0) (nxt (jst 4 6 49 59))))))
 
-(deftest passes-only-aggregates
-  (testing "Grafana の到達率だけ渡り、読めない Langfuse は渡さない。token はコマンド行に載らない"
-    (let [s (sandbox "{:action :no-news}" 0) r (tick s)]
+(def rss2 (str "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>G</title>"
+               "<item><title>新しい基板「Pico 3」</title><link>https://gigazine.net/news/a/</link><pubDate>Fri, 04 Dec 2026 18:47:00 +0900</pubDate></item>"
+               "<item><title>日付なし</title><link>https://gigazine.net/news/b/</link></item>"
+               "<item><title>二つ目</title><link>https://gigazine.net/news/c/</link><dc:date xmlns:dc=\"http://purl.org/dc/elements/1.1/\">2026-12-04T19:00:00+09:00</dc:date></item>"
+               "</channel></rss>"))
+(def atom-xml (str "<?xml version=\"1.0\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title>P</title>"
+               "<link rel=\"self\" href=\"https://www.publickey1.jp/atom.xml\"/>"
+               "<entry><title>クラウドの話</title><link rel=\"alternate\" type=\"text/html\" href=\"https://www.publickey1.jp/blog/1.html\"/>"
+               "<published>2026-12-03T15:34:06Z</published><updated>2026-12-03T15:40:18Z</updated></entry></feed>"))
+
+(defn jst [h m] (.toEpochSecond (java.time.ZonedDateTime/of 2026 12 4 h m 0 0 (java.time.ZoneId/of "Asia/Tokyo"))))
+(defn feed-of [id xml] (-> @(p/process ["bb" script "feed" id] {:in xml :out :string :err :string}) :out clojure.edn/read-string))
+
+(deftest parsing-feeds
+  ;; §7.8.1: 記事は {:feed :title :link :at}。日付の無い記事は捨てる。新しい順。
+  (is (= [{:feed "gigazine" :title "二つ目" :link "https://gigazine.net/news/c/" :at (jst 19 0)}
+          {:feed "gigazine" :title "新しい基板「Pico 3」" :link "https://gigazine.net/news/a/" :at (jst 18 47)}]
+         (feed-of "gigazine" rss2)))
+  (is (= [{:feed "publickey" :title "クラウドの話" :link "https://www.publickey1.jp/blog/1.html"
+           :at (.getEpochSecond (java.time.Instant/parse "2026-12-03T15:34:06Z"))}]
+         (feed-of "publickey" atom-xml)) "Atom は alternate の href と published")
+  (is (= 8 (count (feed-of "gigazine" (str "<rss><channel>" (apply str (for [i (range 12)] (str "<item><title>t" i "</title><link>https://gigazine.net/" i "</link><pubDate>Fri, 04 Dec 2026 1" (mod i 10) ":00:00 +0900</pubDate></item>"))) "</channel></rss>")))) "1 フィード 8 件まで")
+  (is (= [] (feed-of "gigazine" "<rss><channel")) "壊れた XML")
+  (is (= [] (feed-of "gigazine" "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><rss><channel><item><title>&x;</title><link>https://gigazine.net/a</link><pubDate>Fri, 04 Dec 2026 18:47:00 +0900</pubDate></item></channel></rss>")) "DTD は読まない"))
+
+(deftest passes-only-feed-articles
+  (testing "フィードの記事だけを telop-plan --news に渡す。GET だけで、問い合わせの語を送らない"
+    (let [hits (atom [])
+          stop (hk/run-server (fn [req] (swap! hits conj [(:request-method req) (:uri req) (:query-string req)])
+                                {:status 200 :headers {"content-type" "application/rss+xml"} :body (if (= "/atom" (:uri req)) atom-xml rss2)})
+                              {:port 0 :legacy-return-value? false})
+          base (str "http://127.0.0.1:" (hk/server-port stop))
+          s (assoc-in (sandbox "{:action :no-news}" 0) [:env "KOHAKO_TELOP_FEEDS"] (str "gigazine=" base "/rss,publickey=" base "/atom,itmedia=http://127.0.0.1:9/x"))
+          r (tick s)]
+      (hk/server-stop! stop)
       (is (zero? (:exit r)) (:err r))
-      (is (= {:grafana {:reach-7d 99 :reach-28d 97}} (clojure.edn/read-string (slurp (str (:d s) "/plan-stdin")))))
-      (is (not (str/includes? (slurp (str (:d s) "/curl-calls")) "dummy")))
-      (is (str/includes? (slurp (str (:d s) "/curl-calls")) "/api/datasources/proxy/uid/UID1/api/v1/query"))))
-  (testing "KOHAKO_TELOP_OBS=off → 空の観測"
-    (let [s (sandbox "{:action :no-news}" 0) s (assoc-in s [:env "KOHAKO_TELOP_OBS"] "off")]
+      (is (= #{[:get "/rss" nil] [:get "/atom" nil]} (set @hits)))
+      (is (= {:news [{:feed "gigazine" :title "二つ目" :link "https://gigazine.net/news/c/" :at (jst 19 0)}
+                     {:feed "gigazine" :title "新しい基板「Pico 3」" :link "https://gigazine.net/news/a/" :at (jst 18 47)}
+                     {:feed "publickey" :title "クラウドの話" :link "https://www.publickey1.jp/blog/1.html"
+                      :at (.getEpochSecond (java.time.Instant/parse "2026-12-03T15:34:06Z"))}]}
+             (clojure.edn/read-string (slurp (str (:d s) "/plan-stdin")))) "取れないフィードは飛ばす")))
+  (testing "全部取れない → 空の記事"
+    (let [s (sandbox "{:action :no-news}" 0)]
       (tick s)
-      (is (= {} (clojure.edn/read-string (slurp (str (:d s) "/plan-stdin"))))))))
-
-(defn relay-cmd [cmd in] (-> @(p/process ["bb" script cmd] {:in in :out :string :err :string}) :out clojure.edn/read-string))
-
-(deftest summarizing-runs
-  ;; 期待値は spec §7.2a（終わった時刻で直近 1 時間・その前の 1 時間に分け、status ごとに数える。最長は直近 1 時間の分の切り捨て）
-  (let [now 1796280000
-        iso (fn [s] (str (java.time.Instant/ofEpochSecond s)))
-        run (fn [status start end] {"name" "task-board-run BOXP-1" "startTime" (iso start) "endTime" (when end (iso end)) "metadata" {"status" status}})
-        obs [(run "succeeded" (- now 3000) (- now 100))
-             (run "blocked" (- now 2700) (- now 60))
-             (run "waiting" (- now 600) (- now 30))
-             (run "interrupted" (- now 900) (- now 20))
-             (run "succeeded" (- now 5000) (- now 4000))
-             (run "succeeded" (- now 100) nil)
-             (run "succeeded" (- now 9000) (- now 7300))
-             {"name" "hermes-turn" "startTime" (iso (- now 50)) "endTime" (iso (- now 10)) "metadata" {"status" "succeeded"}}]]
-    (is (= {:ended-1h {:succeeded 1 :blocked 1 :waiting 1 :other 1}
-            :ended-prev-1h {:succeeded 1 :blocked 0 :waiting 0 :other 0}
-            :longest-min 48}
-           (relay-cmd "summarize" (cheshire.core/generate-string {:now now :observations obs}))))
-    (is (= {:ended-1h {:succeeded 0 :blocked 0 :waiting 0 :other 0} :ended-prev-1h {:succeeded 0 :blocked 0 :waiting 0 :other 0} :longest-min 0}
-           (relay-cmd "summarize" (cheshire.core/generate-string {:now now :observations []}))))))
-
-(deftest reach-ratio
-  (is (= {:reach-7d 99 :reach-28d 97}
-         (relay-cmd "reach" "{\"status\":\"success\",\"data\":{\"result\":[{\"metric\":{\"window\":\"7d\"},\"value\":[1,\"0.995\"]},{\"metric\":{\"window\":\"28d\"},\"value\":[1,\"0.9726\"]}]}}")))
-  (is (nil? (relay-cmd "reach" "{\"status\":\"error\"}")))
-  (is (nil? (relay-cmd "reach" "{\"status\":\"success\",\"data\":{\"result\":[{\"metric\":{\"window\":\"1h\"},\"value\":[1,\"0.5\"]}]}}")) "知らない窓は捨てる"))
+      (is (= {:news []} (clojure.edn/read-string (slurp (str (:d s) "/plan-stdin"))))))))
 
 (let [{:keys [fail error]} (run-tests)] (System/exit (if (zero? (+ fail error)) 0 1)))

@@ -46,8 +46,11 @@ ssh boxp@golyat-4 'CRYSTAL701_HOME=~/crystal701 ~/crystal701/bin/bb -cp ~/crysta
 
 ## コハコの便り（BOXP-944、spec §7）
 
+- 2026-12-04 BOXP-1023 改訂（spec §7.8）: 話題は Task Board の進展・Langfuse・Grafana から、決まった公開ニュースフィード（パブリッキー・アイティメディア・ギガジン・フォーゲーマー・技術評論社）の記事に替えた。
+  中継は記事の題・URL・公開時刻だけを `telop-plan --news` の標準入力に渡し、ここで出典（フィードごとのホスト）と日付（36 時間以内）を確かめ、既紹介（72 時間）を除いて番号つきの候補にする。
+  家の会話の Sol が関心に合う 1 件を `番号:` で選ぶか `番号: なし` と答え、`telop-accept` が検査して出典の文「出典は…、M月D日の記事です。」を足す。`log.edn` の plan に候補（題・URL・時刻）が残る。
 - 2026-12-03 TD-02 改訂（spec §7.7）: 書き手は家の会話の Codex Sol。codex-workspace Pod の専用コンテナ `kohako-telop-relay`（`relay.bb loop`）が
-  毎時 50 分に `telop-plan --obs --writer sol` を呼び、`:write` の時だけ紙を家の BFF の `POST /kohako/api/v1/telop/generate` に送って、
+  毎時 50 分に `telop-plan --obs --writer sol`（BOXP-1023 以後は `telop-plan --news`）を呼び、`:write` の時だけ紙を家の BFF の `POST /kohako/api/v1/telop/generate` に送って、
   返った文面を `telop-accept` に渡す。以下の Hydrogen 経路の記述は改訂前の記録。
 - codex-workspace の定期ジョブ `kohako-telop`（毎時 50 分、JST 6〜22 時）が `docker/codex-workspace/kohako-telop/relay.bb tick` で
   ここの `telop-plan` を ssh で呼び、`:write` の時だけ既存の cron 経路 `run-codex-cron.sh kohako-telop-write`（agy・Hydrogen）で
