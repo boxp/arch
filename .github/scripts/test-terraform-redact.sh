@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Tests the terraform output filter of the public PR plan and apply jobs (BOXP-1014).
 # Requirement (spec in the header of .github/scripts/terraform-redact/terraform):
-#   R1 plan/apply/destroy/refresh/show print no value of a tunnel connection's origin_ip or
-#      opened_at, on stdout or stderr, whatever the value's format (fractional seconds,
+#   R1 plan/apply/destroy/refresh/show print no value inside a tunnel resource/data block
+#      (every attribute, also conns_active_at and future ones) and no value of origin_ip,
+#      opened_at, conns_active_at or conns_inactive_at elsewhere,
+#      on stdout or stderr, whatever the value's format (fractional seconds,
 #      IPv6, old -> new, quoted key); every other line is unchanged.
 #   R2 the exit code of terraform is kept (plan -detailed-exitcode returns 2).
 #   R3 every other subcommand, and any -json output, is passed through byte for byte
@@ -62,6 +64,7 @@ run_filter() { # run_filter EXIT ARGS... ; sets rc, out_got, err_got
 
 plan_text='  # cloudflare_zero_trust_tunnel_cloudflared.lean_reading will be updated in-place
   ~ resource "cloudflare_zero_trust_tunnel_cloudflared" "lean_reading" {
+      ~ account_tag       = "acct" -> (known after apply)
       ~ connections      = [
           - {
               - client_id            = "c1"
@@ -75,6 +78,13 @@ plan_text='  # cloudflare_zero_trust_tunnel_cloudflared.lean_reading will be upd
               - "origin_ip" = "2001:db8::1"
             },
         ] -> (known after apply)
+      ~ conns_active_at   = "2026-12-03T01:02:07Z" -> (known after apply)
+      + conns_inactive_at = (known after apply)
+      ~ created_at        = "2026-12-01T00:00:00Z" -> (known after apply)
+      + future_field_at   = (known after apply)
+      ~ ips              = [
+          - "192.0.2.11",
+        ]
       ~ opened_at        = "2026-12-03T01:02:05Z" -> "2026-12-03T01:02:06Z"
       ~ origin_ip        = "198.51.100.7" -> "203.0.113.5"
       + origin_ip        = (known after apply)
@@ -82,14 +92,21 @@ plan_text='  # cloudflare_zero_trust_tunnel_cloudflared.lean_reading will be upd
         # (3 unchanged attributes hidden)
     }
 
+  # random_password.tunnel_secret must be replaced
+-/+ resource "random_password" "tunnel_secret" {
+      ~ id          = "none" -> (known after apply)
+        length      = 64
+    }
+
 Plan: 0 to add, 1 to change, 0 to destroy.'
 plan_want='  # cloudflare_zero_trust_tunnel_cloudflared.lean_reading will be updated in-place
   ~ resource "cloudflare_zero_trust_tunnel_cloudflared" "lean_reading" {
-      ~ connections      = [
+      ~ account_tag       = (redacted by BOXP-1014)
+      ~ connections      = (redacted by BOXP-1014)
           - {
-              - client_id            = "c1"
-              - colo_name            = "nrt01"
-              - is_pending_reconnect = false
+              - client_id            = (redacted by BOXP-1014)
+              - colo_name            = (redacted by BOXP-1014)
+              - is_pending_reconnect = (redacted by BOXP-1014)
               - opened_at            = (redacted by BOXP-1014)
               - origin_ip            = (redacted by BOXP-1014)
             },
@@ -98,11 +115,24 @@ plan_want='  # cloudflare_zero_trust_tunnel_cloudflared.lean_reading will be upd
               - "origin_ip" = (redacted by BOXP-1014)
             },
         ] -> (known after apply)
+      ~ conns_active_at   = (redacted by BOXP-1014)
+      + conns_inactive_at = (redacted by BOXP-1014)
+      ~ created_at        = (redacted by BOXP-1014)
+      + future_field_at   = (redacted by BOXP-1014)
+      ~ ips              = (redacted by BOXP-1014)
+          - (redacted by BOXP-1014)
+        ]
       ~ opened_at        = (redacted by BOXP-1014)
       ~ origin_ip        = (redacted by BOXP-1014)
       + origin_ip        = (redacted by BOXP-1014)
-        name             = "lean-reading"
+        name             = (redacted by BOXP-1014)
         # (3 unchanged attributes hidden)
+    }
+
+  # random_password.tunnel_secret must be replaced
+-/+ resource "random_password" "tunnel_secret" {
+      ~ id          = "none" -> (known after apply)
+        length      = 64
     }
 
 Plan: 0 to add, 1 to change, 0 to destroy.'
@@ -187,6 +217,57 @@ f7b_rc=$?
 set -e
 expect "F7 setup fails without a real terraform" "1" "$f7b_rc"
 expect "F7 setup adds nothing when it fails" "" "$(cat "$gh_path")"
+
+# F8 (R1): other block headers of the tunnel type (state show, replace, destroy, data read)
+# are redacted to their closing brace; the next non-tunnel block is unchanged.
+block_text='# cloudflare_zero_trust_tunnel_cloudflared.a:
+resource "cloudflare_zero_trust_tunnel_cloudflared" "a" {
+    conns_active_at = "2026-12-03T01:02:07Z"
+    status          = "healthy"
+}
+-/+ resource "cloudflare_zero_trust_tunnel_cloudflared" "b" {
+      - conns_active_at = "2026-12-03T01:02:08Z" -> null
+    }
+  - resource "cloudflare_tunnel" "c" {
+      - opened_at = <<-EOT
+            2026-12-03T01:02:09Z
+        EOT
+    }
+ <= data "cloudflare_zero_trust_tunnel_cloudflared" "d" {
+      + conns_active_at = "2026-12-03T01:02:10Z"
+    }
+  ~ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "e" {
+        tunnel_id = "t1"
+    }'
+block_want='# cloudflare_zero_trust_tunnel_cloudflared.a:
+resource "cloudflare_zero_trust_tunnel_cloudflared" "a" {
+    conns_active_at = (redacted by BOXP-1014)
+    status          = (redacted by BOXP-1014)
+}
+-/+ resource "cloudflare_zero_trust_tunnel_cloudflared" "b" {
+      - conns_active_at = (redacted by BOXP-1014)
+    }
+  - resource "cloudflare_tunnel" "c" {
+      - opened_at = (redacted by BOXP-1014)
+            (redacted by BOXP-1014)
+        (redacted by BOXP-1014)
+    }
+ <= data "cloudflare_zero_trust_tunnel_cloudflared" "d" {
+      + conns_active_at = (redacted by BOXP-1014)
+    }
+  ~ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "e" {
+        tunnel_id = "t1"
+    }'
+printf '%s\n' "$block_text" >"$tmp/out"
+run_filter 0 show
+expect "F8 every tunnel block form is redacted, other blocks are kept" "$block_want" "$out_got"
+
+# F9 (R1): connection keys outside a tunnel block (an output, a module) are still redacted.
+printf '%s\n' '  + conns_active_at = "2026-12-03T01:02:11Z"' '  ~ conns_inactive_at = "x" -> "y"' '  + other = "kept"' >"$tmp/out"
+run_filter 0 apply
+expect "F9 connection keys are redacted outside a block" '  + conns_active_at = (redacted by BOXP-1014)
+  ~ conns_inactive_at = (redacted by BOXP-1014)
+  + other = "kept"' "$out_got"
 
 if ((failures > 0)); then
   echo "${failures} failure(s)"
