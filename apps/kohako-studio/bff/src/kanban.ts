@@ -311,9 +311,33 @@ export const REORDER_LANES = ['Draft', 'Backlog', 'Ready', 'Waiting', 'Blocked']
 const LOCKED_LANES = ['In Progress', 'Done']
 const OP_ID = /^[A-Za-z0-9_-]{8,64}$/
 const TICKET_ID = /^BOXP-\d{1,6}$/
+/** 段 2b-1: 題名・優先度を書き換えられる列（作業中と Waiting は書かない）。 */
+export const EDIT_LANES = ['Draft', 'Backlog', 'Ready', 'Blocked', 'Done'] as const
+const EDIT_LOCKED_LANES = ['In Progress', 'Waiting']
+export const PRIORITIES = ['critical', 'high', 'medium', 'low'] as const
+// biome-ignore lint/suspicious/noControlCharactersInRegex: 制御文字を拒むための判定
+const CONTROL = /[\u0000-\u001f\u007f]/
+/** 題名に入れない書式（fail-closed）: runner は行のどこからでも `key::value` を札として読むので `::` は全部、リンクを崩す [[ ]] | も入れない。 */
+const CARD_SYNTAX = /::|\[\[|\]\]|\|/
 export type ApplyBody =
   | { op: 'reorder'; op_id: string; lane: string; line: string; before: string | null }
   | { op: 'note'; op_id: string; ticket: string; text: string }
+  | {
+      op: 'edit'
+      op_id: string
+      ticket: string
+      lane: string
+      line: string
+      field: 'priority' | 'title'
+      from: string
+      to: string
+    }
+
+function editValueOk(field: 'priority' | 'title', to: unknown): to is string {
+  if (typeof to !== 'string') return false
+  if (field === 'priority') return (PRIORITIES as readonly string[]).includes(to)
+  return [...to].length >= 1 && [...to].length <= 120 && to === to.trim() && !CONTROL.test(to) && !CARD_SYNTAX.test(to)
+}
 
 export function validateApply(
   x: unknown,
@@ -328,6 +352,21 @@ export function validateApply(
     if (LOCKED_LANES.includes(r.lane)) return { ok: false, reason: 'lane_locked' }
     if (!(REORDER_LANES as readonly string[]).includes(r.lane)) return bad
     return { ok: true, body: { op: 'reorder', op_id: r.op_id, lane: r.lane, line: r.line, before: r.before } }
+  }
+  if (r.op === 'edit') {
+    if (typeof r.ticket !== 'string' || !TICKET_ID.test(r.ticket)) return bad
+    if (typeof r.lane !== 'string') return bad
+    if (EDIT_LOCKED_LANES.includes(r.lane)) return { ok: false, reason: 'lane_locked' }
+    if (!(EDIT_LANES as readonly string[]).includes(r.lane)) return bad
+    if (typeof r.line !== 'string' || !r.line.trim() || r.line.includes('\n')) return bad
+    if (r.field !== 'priority' && r.field !== 'title') return bad
+    if (typeof r.from !== 'string' || [...r.from].length > 200 || CONTROL.test(r.from)) return bad
+    if (!editValueOk(r.field, r.to) || r.to === r.from) return bad
+    const { op_id, ticket, lane, line, field, from, to } = r as Record<string, string>
+    return {
+      ok: true,
+      body: { op: 'edit', op_id, ticket, lane, line, field: field as 'priority' | 'title', from, to },
+    }
   }
   if (r.op === 'note') {
     if (typeof r.ticket !== 'string' || !TICKET_ID.test(r.ticket)) return bad

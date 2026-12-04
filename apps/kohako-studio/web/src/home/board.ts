@@ -2,6 +2,17 @@ import { must } from '../must'
 import { obsidianNoteUrl, refreshNoteLinks, renderMarkdown, setBoardHome } from './markdown'
 import { LinkNav, type Origin, type Snapshot, ticketPlace } from './linknav'
 import { browserKV, type NoteRecord, noteStore } from './noteStore'
+import {
+  type EditField,
+  type EditTarget,
+  editBody,
+  editMessage,
+  editTarget,
+  PRIORITY_CHOICES,
+  titleAdoptAllowed,
+  titleCheck,
+  titleDraftApply,
+} from './ticketEdit'
 
 /**
  * BOXP-982 段 1: 家の盤（閲覧のみ）。
@@ -280,12 +291,25 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     noteOp: NoteOp | null = null,
     // 送信中か（noteOp の票）と、いま画面にあるメモの欄（開き直すと作り直される）。
     noteSending = false,
-    noteField: { ticket: string; area: HTMLTextAreaElement; send: HTMLButtonElement } | null = null
+    noteField: { ticket: string; area: HTMLTextAreaElement; send: HTMLButtonElement } | null = null,
+    // 段 2b-1: 題名・優先度を送っている間か、題名の入力欄に残す文（conflict 等の後も開いたまま残す）。
+    editSaving: string | null = null,
+    // 題名の書きかけ（票ごと。ほかの票の操作・閉じるでは消さない。規則は titleDraftStep）。
+    titleDrafts = new Map<string, string>()
   const cardTags = new Map<string, { text: string; until: number }>()
   // 票ごとのメモの下書き（失敗した文・書きかけの文）。欄を作り直しても戻せるように画面で覚えておく。
   const noteDrafts = new Map<string, string>()
   // 端末への保存（案 D）: 1 件 1 鍵 kohako-home-note:{票}:{ページID}。このページの鍵だけを書く・消す。
-  const store = noteStore(browserKV(), crypto.randomUUID())
+  const pageId = crypto.randomUUID()
+  const store = noteStore(browserKV(), pageId)
+  // 段 2b-1: 題名の下書きも同じ規則で端末へ保存する（鍵は kohako-home-title:{票}:{ページID}）。
+  const titleStore = noteStore(browserKV(), pageId, Date.now, 'title')
+  let titleWarn: HTMLElement | null = null
+  const saveTitle = (id: string, text: string) => {
+    const ok = titleStore.save(id, text)
+    if (titleWarn) titleWarn.hidden = titleStore.ok()
+    return ok
+  }
   let storeWarn: HTMLElement | null = null
   const opFor = (id: string, text: string) =>
     noteOp && noteOp.ticket === id && noteOp.text === text ? noteOp.opId : undefined
@@ -719,6 +743,8 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
     h.className = 'bt-title'
     h.textContent = t.title
     paneBody.append(head, h)
+    const target = writable && !isStale() ? editTarget(board, t.id) : null
+    if (target) paneBody.append(titleEdit(t.id, target))
     if (where.note) {
       const note = document.createElement('p')
       note.className = 'bt-note'
@@ -748,13 +774,205 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
       dl.append(dt, dd)
     }
     field('列', where.label)
-    field('優先度', t.fields.priority ?? '―')
+    if (target?.priority) {
+      const dt = document.createElement('dt')
+      dt.textContent = '優先度'
+      const dd = document.createElement('dd')
+      dd.append(prioritySelect(t.id, target, target.priority))
+      dl.append(dt, dd)
+    } else field('優先度', t.fields.priority ?? '―')
     field('担当', t.fields.assignee ?? '担当なし')
     field('repo', t.fields.repo ?? '―')
     paneBody.append(dl)
     for (const s of t.sections) paneBody.append(section(s.name, s.body, s.locked))
     if (writable) paneBody.append(noteForm(t.id))
     if (scrollTo !== undefined) paneBody.scrollTop = scrollTo
+  }
+
+  // 段 2b-1: 題名・優先度を送る。結果の帯を出し、盤と票を読み直す。
+  async function sendEdit(id: string, target: EditTarget, field: EditField, to: string): Promise<boolean> {
+    const body = editBody(id, target, field, to, newOpId())
+    if (!body || editSaving !== null) return false
+    if (isStale()) {
+      showBand('盤を取得できていません。古い情報のあいだは動かせません。', true)
+      return false
+    }
+    editSaving = id
+    showBand('保存中…', false)
+    const m = editMessage(id, field, await apply(body))
+    editSaving = null
+    // 題名は送った文のままなら入力欄を閉じる。書き足していれば残す（W-85）。
+    if (field === 'title')
+      titleDrafts = titleDraftApply(titleDrafts, { kind: 'result', id, to, applied: m.applied }, saveTitle)
+    showBand(m.text, m.alert)
+    await load()
+    if (openId === id) await openTicket(id)
+    return m.applied
+  }
+  function prioritySelect(id: string, target: EditTarget, current: string): HTMLSelectElement {
+    const sel = document.createElement('select')
+    sel.className = 'bt-priority'
+    const label = PRIORITY_CHOICES.find((c) => c.value === current)?.label ?? current
+    sel.setAttribute('aria-label', `優先度を変更（現在: ${label}）`)
+    if (!PRIORITY_CHOICES.some((c) => c.value === current)) {
+      const o = document.createElement('option')
+      o.value = current
+      o.textContent = current
+      sel.append(o)
+    }
+    for (const c of PRIORITY_CHOICES) {
+      const o = document.createElement('option')
+      o.value = c.value
+      o.textContent = c.label
+      sel.append(o)
+    }
+    sel.value = current
+    sel.disabled = editSaving === id
+    sel.addEventListener('change', () => {
+      const to = sel.value
+      if (to === current) return
+      sel.disabled = true
+      // 結果の後は票を開き直して欄を作り直す（applied 以外は今の値に戻る）。送らなかった時だけここで戻す。
+      void sendEdit(id, target, 'priority', to).then(() => {
+        if (sel.isConnected) {
+          sel.value = current
+          sel.disabled = editSaving === id
+        }
+      })
+    })
+    return sel
+  }
+  function titleEdit(id: string, target: EditTarget): HTMLElement {
+    const wrap = document.createElement('div')
+    wrap.className = 'bt-title-edit'
+    const startBtn = document.createElement('button')
+    startBtn.type = 'button'
+    startBtn.className = 'bt-edit'
+    startBtn.textContent = '編集'
+    startBtn.setAttribute('aria-label', '題名を編集')
+    const form = document.createElement('form')
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.setAttribute('aria-label', '題名')
+    const err = document.createElement('p')
+    err.className = 'bt-edit-error'
+    err.setAttribute('role', 'alert')
+    err.hidden = true
+    const save = document.createElement('button')
+    save.type = 'submit'
+    save.textContent = '保存'
+    const cancel = document.createElement('button')
+    cancel.type = 'button'
+    cancel.textContent = 'やめる'
+    const row = document.createElement('div')
+    row.className = 'bt-edit-row'
+    row.append(save, cancel)
+    form.append(input, err, row)
+    const show = (editing: boolean) => {
+      startBtn.hidden = editing
+      form.hidden = !editing
+    }
+    const draft = titleDrafts.get(id)
+    input.value = draft ?? target.title
+    show(draft !== undefined)
+    save.disabled = editSaving === id
+    startBtn.addEventListener('click', () => {
+      input.value = target.title
+      err.hidden = true
+      show(true)
+      input.focus()
+    })
+    cancel.addEventListener('click', () => {
+      titleDrafts = titleDraftApply(titleDrafts, { kind: 'cancel', id }, saveTitle)
+      err.hidden = true
+      show(false)
+    })
+    input.addEventListener('input', () => {
+      titleDrafts = titleDraftApply(titleDrafts, { kind: 'input', id, text: input.value }, saveTitle)
+    })
+    form.addEventListener('submit', (e) => {
+      e.preventDefault()
+      const c = titleCheck(input.value, target.title)
+      if (c.kind === 'error') {
+        err.textContent = c.text
+        err.hidden = false
+        return
+      }
+      err.hidden = true
+      if (c.kind === 'same') {
+        titleDrafts = titleDraftApply(titleDrafts, { kind: 'same', id }, saveTitle)
+        show(false)
+        return
+      }
+      // 別の票を送っている間は送らず、保存は押せるまま・文も残す。
+      if (editSaving !== null) {
+        showBand('保存中…', false)
+        return
+      }
+      // 結果が返るまでと applied 以外では、自分の文を残す（W-85）。
+      titleDrafts = titleDraftApply(titleDrafts, { kind: 'input', id, text: input.value }, saveTitle)
+      save.disabled = true
+      void sendEdit(id, target, 'title', c.to)
+    })
+    const warn = document.createElement('p')
+    warn.className = 'bt-note-warn'
+    warn.setAttribute('role', 'alert')
+    warn.textContent = 'この端末には下書きを保存できません。保存が済むまで、この画面を閉じないでください'
+    warn.hidden = titleStore.ok()
+    titleWarn = warn
+    // 他のページ（再読み込み前・閉じたタブ）が残した題名。本人が「欄に入れる」か「捨てる」まで触らない。
+    const left = document.createElement('div')
+    left.className = 'bt-note-left'
+    const renderLeft = () => {
+      left.replaceChildren()
+      const recs = titleStore.others(id)
+      if (!recs.length) return
+      const h = document.createElement('p')
+      h.className = 'bt-note-left-title'
+      h.textContent = 'この端末に残っている未保存の題名'
+      const ul = document.createElement('ul')
+      for (const rec of recs) ul.append(leftItem(rec))
+      left.append(h, ul)
+    }
+    const leftItem = (rec: NoteRecord) => {
+      const li = document.createElement('li')
+      const t = document.createElement('span')
+      t.textContent = rec.text.length > 60 ? `${rec.text.slice(0, 60)}…` : rec.text
+      const put = document.createElement('button')
+      put.type = 'button'
+      put.textContent = '欄に入れる'
+      put.addEventListener('click', () => {
+        if (!titleAdoptAllowed(titleDrafts.get(id), rec.text, editSaving === id)) {
+          showBand('入力中の題名があります。やめるか保存してから入れてください', true)
+          return
+        }
+        // 題名は 1 行なので、つながずに置き換える（先に自分の鍵へ書いてから相手に済みの印）。
+        const res = titleStore.adopt(id, rec, '')
+        if (!res.ok) {
+          showBand(res.stale ? STALE_LEFT : '欄に入れられませんでした', true)
+          warn.hidden = titleStore.ok()
+          renderLeft()
+          return
+        }
+        input.value = res.text
+        titleDrafts = new Map(titleDrafts).set(id, res.text)
+        err.hidden = true
+        show(true)
+        renderLeft()
+      })
+      const drop = document.createElement('button')
+      drop.type = 'button'
+      drop.textContent = '捨てる'
+      drop.addEventListener('click', () => {
+        if (!titleStore.discard(rec)) showBand(STALE_LEFT, true)
+        renderLeft()
+      })
+      li.append(t, put, drop)
+      return li
+    }
+    renderLeft()
+    wrap.append(startBtn, form, warn, left)
+    return wrap
   }
 
   function noteForm(id: string): HTMLElement {
@@ -886,7 +1104,11 @@ export function initBoard(opts: { call: Call; openInbox: () => void; drawers: Dr
   }
   // 下書きが残っている・送信中ならページを離れる前に確かめる（再読み込み・タブを閉じる時に文を失わないように）。
   window.addEventListener('beforeunload', (e) => {
-    if (!leaveNeedsConfirm(noteDrafts, noteSending, store.ok())) return
+    if (
+      !leaveNeedsConfirm(noteDrafts, noteSending, store.ok()) &&
+      !leaveNeedsConfirm(titleDrafts, false, titleStore.ok())
+    )
+      return
     e.preventDefault()
     e.returnValue = ''
   })
