@@ -146,6 +146,18 @@
     (is (not (zero? (:exit r))))
     (is (= before (ticket vault "BOXP-2")))))
 
+(deftest a-ticket-the-runner-has-claimed-for-a-run-is-refused
+  ;; codex review of arch#16091: the runner's start claim writes status
+  ;; in-progress under the shared ticket lock before it moves the card, so a
+  ;; request after the claim meets a Ready card whose ticket is no longer ready.
+  (let [vault (new-vault)
+        path (str (fs/path vault "Tickets" "BOXP-2.md"))
+        _ (spit path (str/replace-first (slurp path) "status: ready" "status: in-progress"))
+        before (ticket vault "BOXP-2")
+        r (run vault "request-wait" "BOXP-2" "--until" until "--assignee" "claude-opus" "--by" "hermes-agent")]
+    (is (not (zero? (:exit r))))
+    (is (= before (ticket vault "BOXP-2")))))
+
 (deftest dry-run-writes-nothing
   (let [vault (new-vault)
         before (ticket vault "BOXP-4")
