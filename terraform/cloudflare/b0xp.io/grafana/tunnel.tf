@@ -1,6 +1,13 @@
 # Secret for the tunnel
 resource "random_password" "tunnel_secret" {
   length = 64
+
+  # BOXP-1014 (INC-10): 露出の可能性がある tunnel token の交換。値を変えると
+  # tunnel_secret がその場で更新され（tunnel ID・DNS は不変）、SSM の token も
+  # 新しくなる。
+  keepers = {
+    rotation = "BOXP-1014"
+  }
 }
 
 # Grafana API用のトンネルを作成
