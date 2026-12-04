@@ -189,7 +189,25 @@ Lane contract (BOXP-395): there is no Review lane. PR code review and the runner
 - Blocked: cannot continue alone (new Owner decision, owner-only acceptance, missing permission, external dependency, unrecoverable failure or retry limit). Notes must give the reason, required input, who resolves it, and the next action. `PR created`, `reported`, or fixable review findings are not blockers.
 - Done: the original goal is demonstrated. A merge alone is not deployment or acceptance. Work closed as obsolete or moved to a successor says so with the reason and successor.
 - Waiting (BOXP-883, on since 2026-12-01): the card waits for a machine-checkable condition (a time `wait::until=` or other tickets reaching Done `wait::for=`) with exactly one wait record. The assignee stays the agent that resumes. The runner moves it back to Ready once when every condition holds; nobody is notified on entering Waiting or on the automatic resume. Only when a dependency is still open at the deadline (or the record is broken) does the runner move it to Blocked (assignee boxp) and send one notification. Waiting is not "the Owner must act": do not count Waiting cards as tickets needing the Owner, and do not relay them.
-- This helper never moves a card into Waiting (`--lane Waiting` is refused; the runner's `wait-reserve` registers a wait). Editing a Waiting ticket without `--lane` keeps the lane, `rev::` and `wait::`; `--lane Ready|Blocked|...` moves it out and the runner cancels the record on its next sweep. Use `list --lane Waiting` to see them. Cards moved by the migration carry a `[BOXP-883 移行]` Note and produce no event.
+- This helper never moves a card into Waiting itself (`--lane Waiting` is refused). To put a ticket into Waiting from a conversation, use `request-wait` below: the runner registers the wait with its own `wait-reserve`. Editing a Waiting ticket without `--lane` keeps the lane, `rev::` and `wait::`; `--lane Ready|Blocked|...` moves it out and the runner cancels the record on its next sweep. Use `list --lane Waiting` to see them. Cards moved by the migration carry a `[BOXP-883 移行]` Note and produce no event.
+
+### 会話からの待機登録（request-wait、BOXP-996）
+
+本人が会話で「BOXP-N は 12/5 9時まで待って claude-opus で再開」「BOXP-N は BOXP-M が終わったら再開」のように頼んだら、Codex への中継票を作らずに `request-wait` で票に待機登録依頼を書きます（仕様: vault `Projects/task-board-waiting-lane/spec.md` 15 章）。
+
+```bash
+"$TASK_BOARD_HELPER" request-wait BOXP-55 --vault "$OBSIDIAN_VAULT_PATH" \
+  --until 2026-12-05T09:00:00+09:00 --assignee claude-opus --by hermes-agent --reply-id <本人返信 id> --json
+"$TASK_BOARD_HELPER" request-wait BOXP-55 --vault "$OBSIDIAN_VAULT_PATH" \
+  --for BOXP-60,BOXP-61 [--deadline 2026-12-10T00:00:00Z] --assignee claude-opus --by hermes-agent --json
+```
+
+- 受け付ける票: カードが Ready、または Blocked で担当 boxp（票とカードが同じ rev）。In Progress・Waiting・Backlog・担当がエージェントの Blocked は拒否します。Waiting の条件を変えたいときは、先に本人の判断で Ready/Blocked へ戻してから依頼します。
+- `--until`（ISO-8601、オフセット付き）と `--for`（最大 5 票）の少なくとも一方。`--deadline` は `--for` のときだけ。`--assignee` は再開担当（runner が対応するエージェント名）。`--by`・`--reply-id` は空白なし。
+- helper は盤・rev・レーン・担当を変えず、frontmatter `wait_request` と Notes `待機登録依頼: id=wr-…` だけを書きます。runner が次の tick（通常 1〜2 分、同期を含む）で正規の `wait-reserve` として適用し、Waiting へ移します。依頼中の Ready 票は run を始めません。
+- 依頼の後は `show BOXP-55 --json` の `wait-request` を読み戻して本人に伝えます: `state=pending`（まだ runner が読んでいない）、`applied`（Waiting、`wait` が待機記録 id）、`refused`（`reason` が理由。`stale`=依頼の後に票が動いた、`expired`=1 時間以内に処理されなかった、他は runner の条件検査の理由）。拒否・適用とも本人通知は出ません。
+- 同じ依頼は一度だけ適用されます。`pending` の間は新しい依頼を書けません。拒否されたら理由を直して新しく依頼します。待機の取消は runner の `wait-cancel`、または本人の判断でカードを動かす（runner が次の sweep で記録を取り消す）。
+- 自分の run の票（`CODEX_TASK_BOARD_RUN_ID` の票）からは依頼できません（run は結果マーカー `TASK_BOARD_RESULT: waiting` で待ちます）。
 
 The Task Board runner specification is the operational source for lane behavior:
 
