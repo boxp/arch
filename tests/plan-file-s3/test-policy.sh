@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests the private S3 store of Terraform plan files (BOXP-978 TD-02).
 # Expected values come from the spec (Obsidian Projects/arch-required-ci-migration/spec.md,
-# section 10, rules R16-R20 and R23, examples Q1-Q14), not from the implementation.
+# section 10, rules R16-R20 and R23, examples Q1-Q14; section 13/13.2, Q15-Q17 and O3),
+# not from the implementation.
 #
 # The policies are evaluated by a simplified evaluator: same account, an explicit
 # Deny wins, an Allow comes from the identity policies of the role (modelled below)
@@ -150,14 +151,26 @@ check Q1b "$plan_role" s3:GetObjectVersion "$key" true deny
 check Q2 "$tfmigrate_plan_role" s3:GetObject "$key" true deny
 check Q3 "$apply_role" s3:GetObject "$key" true allow
 check Q4 "$apply_role" s3:GetObject "$key" false deny
-check Q5 "$plan_role" s3:PutObject "$key" true allow
+# Spec section 13.2 (BOXP-991 TD-07, stage P3, O3): the old plan role no longer writes.
+check O3 "$plan_role" s3:PutObject "$key" true deny
+if has_put_policy "$plan_role"; then
+  fail "O3b the old plan role still has the put policy"
+else
+  echo "ok: O3b the old plan role has no put policy"
+fi
+# O3c: the bucket policy write exception is only the v2 plan role (C2).
+if [[ "$plan_writer_arns" == "[\"${plan_role_v2}\"]" ]]; then
+  echo "ok: O3c only the v2 plan role is excepted from the write Deny"
+else
+  fail "O3c the write Deny exceptions are ${plan_writer_arns}, want only ${plan_role_v2}"
+fi
 check Q5b "$plan_role" s3:PutObject "$key" false deny
 check Q6 "$plan_role" s3:PutObject other/x true deny
 check Q7 "$tfmigrate_plan_role" s3:PutObject "$key" true deny
 check Q8 "$apply_role" s3:PutObject "$key" true deny
 check Q9 anonymous s3:GetObject "$key" true deny
-# Spec section 13 (BOXP-991, stage P1): the new plan role writes like the old one
-# (P1-P2), and neither new role reads.
+# Spec section 13 (BOXP-991): the new plan role writes plan files (the only writer since
+# stage P3), and neither new role reads.
 check Q15 "$plan_role_v2" s3:PutObject "$key" true allow
 check Q15b "$plan_role_v2" s3:PutObject "$key" false deny
 check Q16 "$plan_role_v2" s3:GetObject "$key" true deny
@@ -231,8 +244,9 @@ else
   fail "Q14 noncurrent versions do not expire after 30 days"
 fi
 # R26: the plan role gets PutObject only after the bucket policy (read Deny) and
-# versioning exist, so no plan file is written before they apply.
-put_grant="$(resource_block aws_iam_role_policy terraform_plan_put_plan_file)"
+# versioning exist, so no plan file is written before they apply. Since stage P3
+# (spec section 13.2, C2) the only plan role with the grant is the v2 one.
+put_grant="$(tf="${dir}/plan_role_v2.tf" resource_block aws_iam_role_policy terraform_plan_v2_put_plan_file)"
 if grep -Pzo '(?s)depends_on\s*=\s*\[[^]]*aws_s3_bucket_policy\.plan_file[^]]*\]' <<<"$put_grant" >/dev/null &&
   grep -Pzo '(?s)depends_on\s*=\s*\[[^]]*aws_s3_bucket_versioning\.plan_file[^]]*\]' <<<"$put_grant" >/dev/null; then
   echo "ok: R26 PutObject grant depends on bucket policy and versioning"

@@ -10,7 +10,8 @@
 #
 # Stage P1 (this file) only adds the roles; CI still uses the old roles. Stage P2 renames
 # wc-plan.yaml to wc-plan-private.yaml and points tfaction-root.yaml at these roles.
-# Stage P3 narrows the old roles' trust to main. Roll back each stage by reverting it.
+# Stage P3 (section 13.2) narrows the old roles' trust to main (iam.tf) and removes their
+# plan file writes. Roll back each stage by reverting it.
 
 locals {
   plan_role_v2_repo     = "boxp/arch"

@@ -161,6 +161,41 @@ else
   fail "A5 attachments differ: $(diff <(echo "$want_attachments") <(echo "$got_attachments") | grep '^[<>]' | tr '\n' ' ')"
 fi
 
+
+# BOXP-991 TD-07 (spec section 13.2, stage P3, rules C1/C2, examples O1-O9): the old plan
+# roles of the module trust only main. The conditions are read from the file iam.tf passes
+# to the module (assume_role_policy_pr_conditions), and the module builds one Allow
+# statement for the OIDC provider from them.
+old_conditions_file="${dir}/policies/plan_role_old_trust_conditions.json"
+iam_file="${dir}/iam.tf"
+if [[ -f "$old_conditions_file" ]] && jq -e 'type == "array" and length > 0' "$old_conditions_file" >/dev/null 2>&1; then
+  trust="$(jq -c --arg provider "$provider" '{Version: "2012-10-17", Statement: [{
+      Effect: "Allow", Action: "sts:AssumeRoleWithWebIdentity",
+      Principal: {Federated: $provider},
+      Condition: (group_by(.test) | map({key: .[0].test, value: (map({key: .variable, value: .values}) | from_entries)}) | from_entries)}]}' "$old_conditions_file")"
+  main=repo:boxp/arch:ref:refs/heads/main
+  check O1 "$(claims "$pr" boxp/arch/.github/workflows/wc-plan.yaml@refs/heads/main)" deny
+  check O1b "$(claims "$pr" boxp/arch/.github/workflows/wc-plan.yaml@refs/pull/16080/merge)" deny
+  check O1c "$(claims "$pr" boxp/arch/.github/workflows/wc-plan.yaml@refs/heads/boxp-978-old)" deny
+  check O1d "$(claims "$pr" "$new_ref")" deny
+  check O2 "$(claims "$main" boxp/arch/.github/workflows/tailscale-wif-plan.yaml@refs/heads/main)" allow
+  check O4 "$(claims repo:boxp/arch:ref:refs/heads/x boxp/arch/.github/workflows/x.yaml@refs/heads/x)" deny
+  check O5 "$(claims repo:boxp/arch:ref:refs/heads/main-x boxp/arch/.github/workflows/x.yaml@refs/heads/main-x)" deny
+  check O6 "$(claims repo:other/arch:ref:refs/heads/main other/arch/.github/workflows/x.yaml@refs/heads/main)" deny
+  check O7 "$(claims "$main" boxp/arch/.github/workflows/tailscale-wif-plan.yaml@refs/heads/main https://github.com/boxp)" deny
+  check O8 "$(claims repo:boxp/arch:environment:prod boxp/arch/.github/workflows/x.yaml@refs/heads/main)" deny
+  check O9 "$(jq -cn '{aud: "sts.amazonaws.com", job_workflow_ref: "boxp/arch/.github/workflows/x.yaml@refs/heads/main"}')" deny
+else
+  fail "C1 missing or empty ${old_conditions_file}"
+fi
+# C1: iam.tf passes exactly that file to the module (not the module default repo:boxp/arch:*).
+# shellcheck disable=SC2016 # matches the literal ${path.module} in the Terraform code
+if grep -Eq '^[[:space:]]*assume_role_policy_pr_conditions[[:space:]]*=[[:space:]]*jsondecode\(file\("\$\{path\.module\}/policies/plan_role_old_trust_conditions\.json"\)\)[[:space:]]*$' "$iam_file"; then
+  echo "ok: C1 the module uses the tested conditions for the old plan roles"
+else
+  fail "C1 iam.tf does not set assume_role_policy_pr_conditions from policies/plan_role_old_trust_conditions.json"
+fi
+
 if [[ "$failures" -ne 0 ]]; then
   echo "${failures} failure(s)"
   exit 1

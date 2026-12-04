@@ -115,3 +115,27 @@ ci-trust-decision のテストも成功。Lean/TLA+: 不要（設定値の対応
 2. tfmigrate を含む PR（または検証 PR）で `..._tfmigrate_plan_v2` の引き受け。
 3. 失敗時は本 PR の revert PR（旧ロールはまだ PR を信頼している。revert PR も CI 定義変更のみで status-check は通る）。
 4. 両方確認できるまで P3（旧ロールの信頼を main に縮小）に進まない。
+
+## P3: 旧 plan ロールの信頼を main に限り、S3 書き込みを外す（TD-07、CD-06）
+
+承認範囲（CD-06）: 確認用 PR、通常 CI・レビュー後のマージ・本番 apply、反映後の検証。Tailscale WIF・#16088・検証用ブランチ/ラベルや既存成果物の削除・旧 run 再実行・資格情報交換は対象外。仕様: spec §13.2（C1-C5、O1-O9、O3/O3b/O3c）。
+
+変更:
+- `iam.tf`: モジュール変数 `assume_role_policy_pr_conditions` に `policies/plan_role_old_trust_conditions.json`（`aud`=`sts.amazonaws.com` かつ `sub`=`repo:boxp/arch:ref:refs/heads/main`）を渡す。旧 `terraform_plan`・`tfmigrate_plan` の 2 ロールだけが対象（モジュールの PR 用信頼ポリシー）。
+- `plan_file_s3.tf`: 旧 plan ロールの inline policy `put-plan-file` を削除し、バケットポリシーの書き込み例外を新 plan ロールだけにする。
+- CI 定義は変えない（この PR の plan を特権 job で走らせるため）。main の `tailscale-wif-plan.yaml`（workflow_dispatch、旧 terraform plan ロール）は main の信頼で動き続ける。
+
+期待する plan（terraform/aws/tfaction）: 変更 = 旧ロール 2 つの `assume_role_policy`・バケットポリシー、削除 = 旧ロールの inline policy 1 つ、追加なし。これ以外が出たら止める。
+
+テスト（期待値は spec §13.2 から、実装前に失敗を確認）: `tests/plan-file-s3/test-plan-role-trust.sh`（O1-O9、C1）、`tests/plan-file-s3/test-policy.sh`（O3/O3b/O3c、R26 は新ロールの付与で検査）。
+
+反映後の確認:
+1. main apply 成功、変更が上記だけ。
+2. 新ロールによる Terraform・tfmigrate の PR plan と plan_meta の S3 保存が続く（マージしない検証 PR）。
+3. 旧ロールの PR からの引き受け拒否: 同じ検証 PR で 1 target の `tfaction.yaml` の plan ロールを旧ロールにして、AssumeRoleWithWebIdentity が拒否されることを見る（旧 run の再実行はしない）。
+4. 旧ロールの S3 書き込み不可: 引き受け自体ができないこと（3）と、apply ログで inline policy 削除・バケットポリシー更新を確認。
+5. 秘密値・plan 本体は取得・掲載しない。検証 PR はマージせずクローズ（ブランチ・ラベルは削除しない）。
+
+切り戻し: この PR の revert PR（Terraform のみ。revert PR の plan は新ロールで動く）。
+
+Lean/TLA+: 不要。claim から許可/拒否を返す静的な述語とポリシー値の変更で、状態・順序・並行の規則がない。

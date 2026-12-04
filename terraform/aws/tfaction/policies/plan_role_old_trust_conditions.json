@@ -1,0 +1,12 @@
+[
+  {
+    "test": "StringEquals",
+    "variable": "token.actions.githubusercontent.com:aud",
+    "values": ["sts.amazonaws.com"]
+  },
+  {
+    "test": "StringEquals",
+    "variable": "token.actions.githubusercontent.com:sub",
+    "values": ["repo:boxp/arch:ref:refs/heads/main"]
+  }
+]
