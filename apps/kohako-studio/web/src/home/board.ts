@@ -11,6 +11,19 @@ import {
   createOpen,
   createStep,
 } from './createTicket'
+import {
+  applyLocalMove,
+  CLOSE_CHOICES,
+  type MoveIntent,
+  type MoveLane,
+  moveAfter,
+  moveBody,
+  moveItems,
+  moveMessage,
+  moveOp,
+  moveStore,
+  moveTargets,
+} from './moveUi'
 import { browserKV, type NoteRecord, noteStore } from './noteStore'
 import {
   type EditField,
@@ -334,6 +347,8 @@ export function initBoard(opts: {
     // 題名の書きかけ（票ごと。ほかの票の操作・閉じるでは消さない。規則は titleDraftStep）。
     titleDrafts = new Map<string, string>()
   const cardTags = new Map<string, { text: string; until: number }>()
+  // 段 2b-3a: やりかけの移動（返事が分からない・busy）を票ごとに 1 鍵 kohako-home-move:{票} で覚える。
+  const moves = moveStore(browserKV())
   // 票ごとのメモの下書き（失敗した文・書きかけの文）。欄を作り直しても戻せるように画面で覚えておく。
   const noteDrafts = new Map<string, string>()
   // 端末への保存（案 D）: 1 件 1 鍵 kohako-home-note:{票}:{ページID}。このページの鍵だけを書く・消す。
@@ -421,6 +436,25 @@ export function initBoard(opts: {
     if (m.tag) cardTags.set(item.line, { text: m.tag, until: now() + 30000 })
     saving = null
     showBand(m.text, m.alert)
+    await load()
+  }
+
+  async function move(colIndex: number, item: BoardTicket, m: MoveIntent) {
+    if (!board?.columns[colIndex] || saving || isStale()) return
+    const o = moveOp(moves.get(m.ticket), m, newOpId)
+    moves.set(o.pending)
+    cardTags.delete(item.line)
+    board = { ...board, columns: applyLocalMove(board.columns, colIndex, item.line, m.to) }
+    saving = item.line
+    render()
+    const r = await apply(moveBody(o.opId, m))
+    const next = moveAfter(o.pending, r)
+    if (next) moves.set(next)
+    else moves.clear(m.ticket)
+    const msg = moveMessage(m, r)
+    if (msg.tag) cardTags.set(item.line, { text: msg.tag, until: now() + 30000 })
+    saving = null
+    showBand(msg.text, msg.alert)
     await load()
   }
 
@@ -717,7 +751,7 @@ export function initBoard(opts: {
     const colIndex = board?.columns.indexOf(col) ?? -1
     const filtering = filter !== 'all' || !!query.trim()
     const stale = isStale()
-    const item_ = (label: string, onClick: () => void, disabled: string | false) => {
+    const item_ = (label: string, onClick: () => void, disabled: string | false, closes = true) => {
       const b = document.createElement('button')
       b.type = 'button'
       b.setAttribute('role', 'menuitem')
@@ -726,12 +760,15 @@ export function initBoard(opts: {
         b.disabled = true
         if (disabled) b.title = disabled
       }
-      b.addEventListener('click', () => {
-        menu.hidden = true
-        more.setAttribute('aria-expanded', 'false')
+      b.addEventListener('click', (e) => {
+        if (closes) {
+          menu.hidden = true
+          more.setAttribute('aria-expanded', 'false')
+        } else e.stopPropagation()
         onClick()
       })
       menu.append(b)
+      return b
     }
     if (reorderableLane(col.name) && !item.duplicate) {
       const why = (where: ReorderWhere): string | false =>
@@ -748,14 +785,142 @@ export function initBoard(opts: {
       item_('上へ', () => void reorder(colIndex, item, 'up'), why('up'))
       item_('下へ', () => void reorder(colIndex, item, 'down'), why('down'))
     }
+    const mv = moveItems(col, item, writable)
+    const moveWhy = stale ? '盤を取得できていません。古い情報のあいだは動かせません。' : saving ? '保存中…' : false
+    const intent = (to: MoveLane, close?: (typeof CLOSE_CHOICES)[number]): MoveIntent => ({
+      ticket: item.id,
+      lane: col.name,
+      line: item.line,
+      to,
+      ...(close ? { close: close.close, ...(close.reason ? { reason: close.reason } : {}) } : {}),
+    })
+    const closeMenu = () => {
+      menu.hidden = true
+      more.setAttribute('aria-expanded', 'false')
+    }
+    // S4・S10 は列の枠で切れないよう画面に固定して出す（幅 720px 以下は CSS で下からのシート）。
+    const place = () => {
+      if (window.innerWidth <= 720) return
+      const r = more.getBoundingClientRect()
+      const w = menu.offsetWidth
+      const h = menu.offsetHeight
+      menu.style.left = `${Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8))}px`
+      menu.style.top = `${Math.max(8, Math.min(r.bottom + 4, window.innerHeight - h - 8))}px`
+    }
+    const doneView = () => {
+      menu.replaceChildren()
+      menu.setAttribute('role', 'dialog')
+      menu.setAttribute('aria-label', 'Done へ動かす')
+      menu.classList.add('bmove')
+      const h = document.createElement('p')
+      h.className = 'bmove-title'
+      h.textContent = 'Done へ動かす'
+      const group = document.createElement('div')
+      group.setAttribute('role', 'radiogroup')
+      group.setAttribute('aria-label', 'Done へ動かす')
+      const name = `bmove-${item.id}`
+      CLOSE_CHOICES.forEach((c, i) => {
+        const l = document.createElement('label')
+        const r = document.createElement('input')
+        r.type = 'radio'
+        r.name = name
+        r.value = String(i)
+        r.checked = i === 0
+        l.append(r, ` ${c.label}`)
+        group.append(l)
+      })
+      const n = document.createElement('p')
+      n.className = 'bmove-note'
+      n.textContent = '取りやめの理由は Notes に記録されます'
+      const go = document.createElement('button')
+      go.type = 'button'
+      go.textContent = 'Done へ動かす'
+      go.addEventListener('click', () => {
+        const i = Number(group.querySelector<HTMLInputElement>('input:checked')?.value ?? '0')
+        closeMenu()
+        void move(colIndex, item, intent('Done', CLOSE_CHOICES[i]))
+      })
+      const cancel = document.createElement('button')
+      cancel.type = 'button'
+      cancel.className = 'secondary'
+      cancel.textContent = 'やめる'
+      cancel.addEventListener('click', () => {
+        closeMenu()
+        more.focus()
+      })
+      const acts = document.createElement('div')
+      acts.className = 'bmove-acts'
+      acts.append(go, cancel)
+      menu.append(h, group, n, acts)
+      place()
+      group.querySelector<HTMLInputElement>('input:checked')?.focus()
+    }
+    const lanesView = () => {
+      menu.replaceChildren()
+      menu.classList.add('bmove')
+      const h = document.createElement('p')
+      h.className = 'bmove-title'
+      h.textContent = 'どの列へ動かしますか'
+      menu.append(h)
+      for (const t of moveTargets(col.name)) {
+        const b = document.createElement('button')
+        b.type = 'button'
+        b.setAttribute('role', 'menuitem')
+        b.className = 'bmove-lane'
+        const nm = document.createElement('span')
+        nm.textContent = t.lane
+        b.append(nm)
+        if (t.current) {
+          const c = document.createElement('span')
+          c.className = 'bmove-sub'
+          c.textContent = '今ここ'
+          c.setAttribute('aria-label', '現在の列')
+          b.append(c)
+          b.disabled = true
+        } else if (t.note) {
+          const c = document.createElement('span')
+          c.className = 'bmove-sub'
+          c.textContent = t.note
+          b.append(c)
+        }
+        b.addEventListener('click', () => {
+          if (t.lane === 'Done') return doneView()
+          closeMenu()
+          void move(colIndex, item, intent(t.lane))
+        })
+        menu.append(b)
+      }
+      place()
+      menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
+    }
+    if (mv.move) {
+      // 押してもメニューを閉じず、中身を S4 に入れ替える
+      item_('移動', lanesView, moveWhy, false).setAttribute('aria-label', '別の列へ移動')
+    }
+    if (mv.done) {
+      item_('Done へ（完了・取りやめ）', doneView, moveWhy, false)
+    }
     item_(
       'メモを追加',
       () =>
         void openTicket(item.id).then(() => paneBody.querySelector<HTMLTextAreaElement>('.bt-note textarea')?.focus()),
       false,
     )
+    const initial = [...menu.children]
+    menu.addEventListener('focusout', (e) => {
+      if (renderPending && !menu.contains(e.relatedTarget as Node | null)) window.setTimeout(() => render(), 0)
+    })
     more.addEventListener('click', (e) => {
       e.stopPropagation()
+      if (menu.hidden && menu.classList.contains('bmove')) {
+        // 開き直す時は S4・S10 から元の項目に戻す
+        menu.replaceChildren(...initial)
+        menu.classList.remove('bmove')
+        menu.setAttribute('role', 'menu')
+        menu.removeAttribute('aria-label')
+        menu.style.left = ''
+        menu.style.top = ''
+      }
       menu.hidden = !menu.hidden
       more.setAttribute('aria-expanded', String(!menu.hidden))
       if (!menu.hidden) menu.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
@@ -773,7 +938,8 @@ export function initBoard(opts: {
   }
 
   function render(force = false) {
-    if (!force && document.activeElement?.closest('.bcreate')) {
+    // 段 2b-3a: 移動の選ぶ欄（S4・S10）を開いている間も同じく待つ。
+    if (!force && document.activeElement?.closest('.bcreate, .bmove')) {
       renderPending = true
       return
     }
