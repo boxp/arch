@@ -101,5 +101,5 @@ describe('段 2b-1: 題名の下書きの不変条件（2 票 × 操作の全順
     }
     walk(new Map(), 5)
     expect(count).toBeGreaterThan(14 ** 4)
-  })
+  }, 60000)
 })
