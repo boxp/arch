@@ -336,6 +336,9 @@ const APPLIED_TICKET = /^BOXP-\d{1,6}$/
 export const MOVE_LANES = ['Backlog', 'Ready', 'Blocked', 'Done'] as const
 const MOVE_LOCKED_LANES = ['In Progress', 'Waiting']
 export const MOVE_REASONS = ['unneeded', 'moved', 'other'] as const
+/** 段 2b-3b: 担当は本人 boxp へ戻すだけ（AI へ変えると作業が始まるので出さない）。列は移動と同じ。 */
+export const OWNER = 'boxp'
+const ASSIGNEE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 
 export type ApplyBody =
   | { op: 'reorder'; op_id: string; lane: string; line: string; before: string | null }
@@ -357,6 +360,15 @@ export type ApplyBody =
       to: (typeof MOVE_LANES)[number]
       close?: 'completed' | 'cancelled'
       reason?: (typeof MOVE_REASONS)[number]
+    }
+  | {
+      op: 'assign'
+      op_id: string
+      ticket: string
+      lane: (typeof MOVE_LANES)[number]
+      line: string
+      from: string
+      to: typeof OWNER
     }
   | {
       op: 'edit'
@@ -478,6 +490,27 @@ export function validateApply(
     if (r.close !== undefined) body.close = r.close as 'completed' | 'cancelled'
     if (r.reason !== undefined) body.reason = r.reason as (typeof MOVE_REASONS)[number]
     return { ok: true, body }
+  }
+  if (r.op === 'assign') {
+    if (typeof r.ticket !== 'string' || !TICKET_ID.test(r.ticket)) return bad
+    if (typeof r.lane !== 'string') return bad
+    if (MOVE_LOCKED_LANES.includes(r.lane)) return { ok: false, reason: 'lane_locked' }
+    if (!(MOVE_LANES as readonly string[]).includes(r.lane)) return bad
+    if (typeof r.line !== 'string' || !r.line.trim() || r.line.includes('\n')) return bad
+    if (typeof r.from !== 'string' || !ASSIGNEE.test(r.from) || r.from === OWNER) return bad
+    if (r.to !== OWNER) return bad
+    return {
+      ok: true,
+      body: {
+        op: 'assign',
+        op_id: r.op_id,
+        ticket: r.ticket,
+        lane: r.lane as (typeof MOVE_LANES)[number],
+        line: r.line,
+        from: r.from,
+        to: OWNER,
+      },
+    }
   }
   if (r.op === 'note') {
     if (typeof r.ticket !== 'string' || !TICKET_ID.test(r.ticket)) return bad
