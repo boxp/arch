@@ -13,7 +13,8 @@ type Item = {
   error?: string
   reply?: { text: string; at: number; views?: View[] }
 }
-type Active = { requestId: string; kind: 'text' | 'reply' } | null
+/** evenai: BOXP-1040 の Even AI（Custom Agent）から来た依頼。BFF が入口で決めた値。 */
+type Active = { requestId: string; kind: 'text' | 'reply'; evenai?: true } | null
 export type Transcript =
   | { rev: string; sessionStartedAt: number; items: Item[]; active: Active }
   | { rev: string; unchanged: true }
@@ -73,7 +74,11 @@ export function validateTranscript(data: unknown): Transcript | null {
       (data.active.kind !== 'text' && data.active.kind !== 'reply')
     )
       return null
-    active = { requestId: data.active.requestId, kind: data.active.kind }
+    active = {
+      requestId: data.active.requestId,
+      kind: data.active.kind,
+      ...(data.active.origin === 'evenai' ? { evenai: true as const } : {}),
+    }
   }
   return { rev: data.rev, sessionStartedAt: data.sessionStartedAt, items, active }
 }
@@ -117,7 +122,7 @@ type Op =
   | { op: 'ended'; id: string; stopped: boolean; at: number }
   | { op: 'divider'; id: string; at: number }
   | { op: 'stale'; id: string }
-  | { op: 'follow'; id: string; kind: 'text' | 'reply' }
+  | { op: 'follow'; id: string; kind: 'text' | 'reply'; evenai?: true }
 export function planSync(
   items: Item[],
   active: Active,
@@ -153,7 +158,12 @@ export function planSync(
   if (last && !last.current && last.status !== 'pending' && ctx.seen.markDivider(`stale:${last.requestId}`))
     ops.push({ op: 'stale', id: last.requestId })
   if (active && active.requestId !== ctx.trackingId && ctx.canFollow)
-    ops.push({ op: 'follow', id: active.requestId, kind: active.kind })
+    ops.push({
+      op: 'follow',
+      id: active.requestId,
+      kind: active.kind,
+      ...(active.evenai ? { evenai: true as const } : {}),
+    })
   return ops
 }
 /**

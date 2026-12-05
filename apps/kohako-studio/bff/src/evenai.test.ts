@@ -1,0 +1,289 @@
+// BOXP-1040 TD-02（A'、CD-10）: Even AI の adapter 用 principal evenai。
+// 期待値は vault Projects/kohako-even-g2/custom-agent-spec.md「道具を使う版 A'」の表と例から書く。
+import { afterEach, expect, it, vi } from 'vitest'
+import { createServer } from 'node:http'
+import { createAuth, EVENAI_TOKEN_AUDIENCE } from './auth.js'
+import { createApp, evenaiInstructions, evenaiRoute, ownerTaskInstructions, studioInstructions } from './app.js'
+import { readConfig } from './config.js'
+import { createConversation, G2_ENTRY } from './conversation.js'
+import type { createHermes } from './hermes.js'
+
+const EVENAI_USER = 'system:serviceaccount:even-g2-lab:kohako-evenai'
+type Reviewer = NonNullable<Parameters<typeof createAuth>[0]['review']>
+const pod =
+  (username = EVENAI_USER, audiences = [EVENAI_TOKEN_AUDIENCE]): Reviewer =>
+  async (_token, audience) => ({
+    status: { authenticated: audiences.includes(audience), user: { username }, audiences },
+  })
+const auth = (over: Partial<Parameters<typeof createAuth>[0]> = {}) =>
+  createAuth({
+    jwks: { getKey: async () => ({}) },
+    issuer: 'https://access.example.test',
+    audience: 'abc',
+    ownerEmails: ['owner@example.test'],
+    verifierEnabled: true,
+    verifierUsername: 'system:serviceaccount:codex-workspace:codex-workspace',
+    evenaiUsername: EVENAI_USER,
+    now: Date.now,
+    review: pod(),
+    ...over,
+  })
+
+it('evenai is the adapter pod token for audience kohako-bff-evenai only', async () => {
+  expect(EVENAI_TOKEN_AUDIENCE).toBe('kohako-bff-evenai')
+  expect(await auth()({ authorization: 'Bearer pod-token' })).toBe('evenai')
+  // 無効（username 未設定）・別の Pod・別の audience・TokenReview 失敗は通さない。
+  expect(await auth({ evenaiUsername: undefined })({ authorization: 'Bearer pod-token' })).toBeNull()
+  expect(await auth({ evenaiUsername: '' })({ authorization: 'Bearer pod-token' })).toBeNull()
+  for (const review of [
+    pod('system:serviceaccount:even-g2-lab:kohako-g2-bff'),
+    pod('system:serviceaccount:even-g2-lab:default'),
+    pod(EVENAI_USER, ['kohako-bff-g2']),
+    pod(EVENAI_USER, []),
+    (async () => {
+      throw Error('down')
+    }) as Reviewer,
+  ])
+    expect(await auth({ review })({ authorization: 'Bearer pod-token' })).toBeNull()
+  // G2 の audience の token は evenai にならない（g2 は無効なので null）。
+  expect(await auth({ review: pod(EVENAI_USER, ['kohako-bff-g2']) })({ authorization: 'Bearer x' })).toBeNull()
+})
+
+it('validates the Even AI configuration', () => {
+  const base = {
+    KOHAKO_ACCESS_TEAM_DOMAIN: 'https://access.example.test',
+    KOHAKO_ACCESS_AUD: 'abc123',
+    KOHAKO_OWNER_EMAILS: 'owner@example.test',
+  }
+  expect(readConfig(base).evenaiUsername).toBe('')
+  expect(readConfig({ ...base, KOHAKO_EVENAI_USERNAME: EVENAI_USER }).evenaiUsername).toBe(EVENAI_USER)
+  for (const bad of ['kohako-evenai', 'system:serviceaccount:even-g2-lab:default', 'system:serviceaccount:x'])
+    expect(() => readConfig({ ...base, KOHAKO_EVENAI_USERNAME: bad })).toThrow()
+  // 家の Access 設定なしでは有効にしない（本人の承認・停止の場所が無い）。
+  expect(() => readConfig({ KOHAKO_EVENAI_USERNAME: EVENAI_USER })).toThrow()
+})
+
+it('opens only POST messages and GET requests/{id} to evenai', () => {
+  expect(evenaiRoute('POST', 'messages')).toBe(true)
+  expect(evenaiRoute('GET', 'requests/evenai-0001')).toBe(true)
+  for (const [m, r] of [
+    ['GET', 'messages'],
+    ['POST', 'approvals'],
+    ['POST', 'requests/evenai-0001/cancel'],
+    ['POST', 'requests/evenai-0001/retry'],
+    ['GET', 'requests/evenai-0001/activity/t1'],
+    ['GET', 'conversation/transcript'],
+    ['GET', 'status'],
+    ['GET', 'notifications'],
+    ['POST', 'transcriptions'],
+    ['POST', 'attachments'],
+    ['GET', 'kanban/board'],
+    ['GET', 'requests/x'],
+  ])
+    expect(evenaiRoute(m, r)).toBe(false)
+})
+
+type Call = { id: string; input: unknown; session: string; instructions: string; key?: string }
+type Approval = { description: string; command: string; choices: string[] }
+function fakeHermes() {
+  const calls: Call[] = [],
+    settle = new Map<string, (r: { status: 'done'; text: string } | { status: 'failed'; error: string }) => void>(),
+    approvals = new Map<string, (runId: string, a: Approval | null) => void>()
+  const approve = vi.fn(async () => 'ok' as const),
+    stop = vi.fn(async (runId: string) => {
+      settle.get(runId.slice(4))?.({ status: 'failed', error: 'cancelled' })
+      return 'ok' as const
+    })
+  const hermes = {
+    run: (
+      id: string,
+      input: unknown,
+      session: string,
+      instructions: string,
+      onApproval: (runId: string, a: Approval | null) => void,
+      _retry: unknown,
+      onRun: (runId: string) => void,
+      key?: string,
+    ) => {
+      calls.push({ id, input, session, instructions, key })
+      approvals.set(id, onApproval)
+      onRun(`run-${id}`)
+      return new Promise((r) => settle.set(id, r))
+    },
+    approve,
+    stop,
+  } as unknown as ReturnType<typeof createHermes>
+  return {
+    hermes,
+    calls,
+    approve,
+    stop,
+    done: (id: string, text: string) => settle.get(id)?.({ status: 'done', text }),
+    ask: (id: string) =>
+      approvals.get(id)?.(`run-${id}`, { description: '実行', command: 'ls /tmp', choices: ['once', 'deny'] }),
+  }
+}
+const servers: ReturnType<typeof createServer>[] = []
+afterEach(async () => {
+  for (const s of servers.splice(0)) {
+    s.closeAllConnections()
+    await new Promise<void>((r) => s.close(() => r()))
+  }
+  vi.restoreAllMocks()
+})
+async function start() {
+  const h = fakeHermes()
+  vi.spyOn(console, 'log').mockImplementation(() => {})
+  const conv = (prefix: string) =>
+    createConversation({
+      now: Date.now,
+      hermes: h.hermes,
+      prefix,
+      sweepMs: 0,
+      activityDrainMs: 0,
+      cancelSettleMs: 50,
+    })
+  const conversations = { owner: conv('kohako-web'), verifier: conv('kohako-verify') }
+  const server = createServer(
+    createApp({
+      authenticate: async (x) =>
+        ['owner', 'g2', 'verifier', 'evenai'].includes(String(x.authorization))
+          ? (x.authorization as 'owner' | 'g2' | 'verifier' | 'evenai')
+          : null,
+      g2Mode: 'write',
+      hermes: h.hermes,
+      conversations,
+    }),
+  )
+  servers.push(server)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/`
+  const call = async (who: string, path: string, body?: object, method = body ? 'POST' : 'GET') => {
+    const res = await fetch(base + path, {
+      method,
+      headers: { authorization: who, 'content-type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    })
+    // biome-ignore lint/suspicious/noExplicitAny: 試験では応答の中身を緩く読む
+    return { status: res.status, body: (await res.json()) as Record<string, any> }
+  }
+  const msg = (requestId: string, text = 'こんにちは', extra: object = {}) => ({
+    requestId,
+    kind: 'text',
+    text,
+    expiresAt: Date.now() + 60_000,
+    ...extra,
+  })
+  return { ...h, call, msg, conversations }
+}
+
+it('runs an Even message in its own kohako-web-evenai session with the home rules (example 1, 5)', async () => {
+  const t = await start()
+  const first = await t.call('evenai', 'messages', t.msg('evenai-0001', '合言葉は blue lantern'))
+  expect(first.status).toBe(202)
+  expect(first.body).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai', status: 'pending' })
+  const start36 = t.conversations.owner.sessionStartedAt.toString(36)
+  expect(t.calls[0]).toMatchObject({
+    session: `kohako-web-evenai-${start36}`,
+    key: 'kohako-evenai-evenai-0001',
+    instructions: studioInstructions + ownerTaskInstructions + evenaiInstructions,
+  })
+  // 入口句（眼鏡の G2 表）は付けない。発言はそのまま。
+  expect(JSON.stringify(t.calls[0].input)).not.toContain(G2_ENTRY)
+  expect(JSON.stringify(t.calls[0].input)).toContain('合言葉は blue lantern')
+  t.done('evenai-0001', '覚えました')
+  await vi.waitFor(async () =>
+    expect((await t.call('evenai', 'requests/evenai-0001')).body).toMatchObject({
+      status: 'done',
+      origin: 'evenai',
+      reply: { text: '覚えました' },
+    }),
+  )
+  // 2 往復目も同じ Even 専用 session。家の発言は家の session（混ざらない）。
+  await t.call('evenai', 'messages', t.msg('evenai-0002', '合言葉は？'))
+  expect(t.calls[1].session).toBe(`kohako-web-evenai-${start36}`)
+  t.done('evenai-0002', 'blue lantern')
+  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0002')).body.status).toBe('done'))
+  await t.call('owner', 'messages', t.msg('home-0001', '家の発言'))
+  expect(t.calls[2].session).toBe(`kohako-web-${start36}`)
+  // 終わった Even の依頼は家の履歴に残さない。
+  const transcript = (await t.call('owner', 'conversation/transcript')).body
+  expect(transcript.items.map((x: { requestId: string }) => x.requestId)).toEqual(['home-0001'])
+})
+
+it('evenai cannot approve, stop, read home requests or other routes (example 4)', async () => {
+  const t = await start()
+  await t.call('owner', 'messages', t.msg('home-0001', '家の依頼'))
+  expect((await t.call('evenai', 'requests/home-0001')).status).toBe(404)
+  t.done('home-0001', 'ok')
+  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  await t.call('evenai', 'messages', t.msg('evenai-0001', 'Ready にして'))
+  t.ask('evenai-0001')
+  const seen = (await t.call('evenai', 'requests/evenai-0001')).body
+  expect(seen).toMatchObject({ status: 'approval', origin: 'evenai' })
+  const approval = { requestId: 'evenai-0001', approvalId: seen.approval.approvalId }
+  for (const choice of ['once', 'deny'])
+    expect((await t.call('evenai', 'approvals', { ...approval, choice })).status).toBe(403)
+  expect((await t.call('evenai', 'requests/evenai-0001/cancel', {})).status).toBe(403)
+  expect((await t.call('evenai', 'conversation/transcript')).status).toBe(403)
+  expect((await t.call('evenai', 'status')).status).toBe(403)
+  expect(t.approve).not.toHaveBeenCalled()
+  expect(t.stop).not.toHaveBeenCalled()
+})
+
+it('only the home screen answers or stops an Even request; the glasses see it as home and cannot (example 2)', async () => {
+  const t = await start()
+  await t.call('evenai', 'messages', t.msg('evenai-0001', 'Ready にして'))
+  t.ask('evenai-0001')
+  // 家の画面は進行中の依頼として Even 発を追う（履歴の items には載せない）。
+  const transcript = (await t.call('owner', 'conversation/transcript')).body
+  expect(transcript.active).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai' })
+  expect(transcript.items).toEqual([])
+  // 眼鏡には home として見せ、許可・拒否・停止はさせない。
+  const g2 = await t.call('g2', 'conversation/transcript')
+  expect(g2.body.active).toMatchObject({ requestId: 'evenai-0001', origin: 'home' })
+  const g2view = (await t.call('g2', 'requests/evenai-0001')).body
+  expect(g2view).toMatchObject({ status: 'approval', origin: 'home' })
+  const approval = { requestId: 'evenai-0001', approvalId: g2view.approval.approvalId }
+  expect((await t.call('g2', 'approvals', { ...approval, choice: 'deny' })).status).toBe(403)
+  expect((await t.call('g2', 'requests/evenai-0001/cancel', {})).status).toBe(403)
+  expect(t.approve).not.toHaveBeenCalled()
+  // 家の本人は承認できる。
+  expect((await t.call('owner', 'approvals', { ...approval, choice: 'once' })).status).toBe(200)
+  expect(t.approve).toHaveBeenCalledWith('run-evenai-0001', 'once', undefined, undefined)
+  // 家の本人は停止できる。
+  expect((await t.call('owner', 'requests/evenai-0001/cancel', {})).status).toBe(202)
+  await vi.waitFor(async () =>
+    expect((await t.call('evenai', 'requests/evenai-0001')).body).toMatchObject({
+      status: 'failed',
+      error: 'cancelled',
+    }),
+  )
+})
+
+it('evenai sends one plain text up to 500 characters only, and waits while home is answering (example 3)', async () => {
+  const t = await start()
+  for (const bad of [
+    t.msg('evenai-0001', 'x'.repeat(501)),
+    t.msg('evenai-0001', '   '),
+    t.msg('evenai-0001', 'x', { views: true }),
+    t.msg('evenai-0001', 'x', { attachments: [] }),
+    t.msg('evenai-0001', 'x', { via: 'voice' }),
+    t.msg('evenai-0001', 'x', { location: {} }),
+    { ...t.msg('evenai-0001'), kind: 'visit' },
+    {
+      requestId: 'evenai-0001',
+      kind: 'touch',
+      touch: { zone: 'head', action: 'pat', count: 1 },
+      expiresAt: Date.now() + 1000,
+    },
+  ])
+    expect((await t.call('evenai', 'messages', bad)).status).toBe(400)
+  expect(t.calls).toEqual([])
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0001', 'x'.repeat(500)))).status).toBe(202)
+  t.done('evenai-0001', 'ok')
+  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('done'))
+  await t.call('owner', 'messages', t.msg('home-0001', '家の依頼'))
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).body).toEqual({ error: 'busy' })
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+})

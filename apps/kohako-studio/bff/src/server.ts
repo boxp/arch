@@ -35,6 +35,7 @@ const authenticate = createAuth({
   g2Enabled: !!config.g2Mode,
   g2Username: config.g2Username,
   g2Audience: config.g2Audience,
+  evenaiUsername: config.evenaiUsername,
   now: Date.now,
 })
 const hermes =

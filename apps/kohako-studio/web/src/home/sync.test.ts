@@ -304,3 +304,25 @@ test('眼鏡から送った発言には印が付き、家の発言・印の無�
     { op: 'user', id: 'odd-1', text: '未知', at: 7 },
   ])
 })
+test('BOXP-1040: follows an active Even AI request and marks it as from Even AI', () => {
+  const data = validateTranscript({
+    rev: 'r',
+    sessionStartedAt: 1,
+    items: [],
+    active: { requestId: 'evenai-0001', kind: 'reply', origin: 'evenai' },
+  })
+  if (!data || 'unchanged' in data) throw Error('invalid')
+  expect(data.active).toEqual({ requestId: 'evenai-0001', kind: 'reply', evenai: true })
+  expect(planSync(data.items, data.active, { seen: new Seen(), trackingId: '', canFollow: true })).toEqual([
+    { op: 'follow', id: 'evenai-0001', kind: 'reply', evenai: true },
+  ])
+  // 家・眼鏡の origin では印を付けない。
+  const home = validateTranscript({
+    rev: 'r',
+    sessionStartedAt: 1,
+    items: [],
+    active: { requestId: 'a1234567', kind: 'reply', origin: 'home' },
+  })
+  if (!home || 'unchanged' in home) throw Error('invalid')
+  expect(home.active).toEqual({ requestId: 'a1234567', kind: 'reply' })
+})
