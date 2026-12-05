@@ -264,16 +264,28 @@
 
 ;; ---------- 面の時刻表 ----------
 
+(defn news-deadline
+  "§7.5: 便りの 1 周が終わっていなければならない時刻（秒）= 差し替え swap-sec − 端末が「接続中」に変わり始める最大 lead-max 秒前。clock-sec は超えない。"
+  [clock-sec swap-sec lead-max]
+  (min clock-sec (- swap-sec lead-max)))
+
 (defn schedule
   "流すものの面の秒数の並び → 時計区間（clock-sec 秒）の面の割り付け [{:at 秒 :dur 秒 :face :quota|:telop :idx}]。
-  残り枠の面から始め、残り枠 → 文 i → 残り枠 → 文 i+1 … を繰り返す。"
-  [secs clock-sec]
+  BOXP-1049 §7.5: 0 秒から便りの 1 周（文 0..n-1 を間を空けずに続けて）→ 残り枠 10 秒 を繰り返す。
+  1 周は終わりが deadline（news-deadline）以前に収まる時だけ始め、それ以降は clock-sec まで残り枠。便りの面は切らない。"
+  [secs clock-sec deadline]
   (let [q (:quota-sec layout)
-        faces (cycle (mapcat (fn [i s] [[:quota nil q] [:telop i s]]) (range) secs))]
-    (loop [at 0 [[face idx d] & more] faces acc []]
-      (if (>= at clock-sec)
-        acc
-        (recur (+ at d) more (conj acc {:at at :dur (min d (- clock-sec at)) :face face :idx idx}))))))
+        run (reduce + secs)
+        quota (fn [at] {:at at :dur (min q (- clock-sec at)) :face :quota :idx nil})]
+    (loop [at 0 acc []]
+      (cond
+        (>= at clock-sec) acc
+        (<= (+ at run) (min clock-sec deadline))
+        (recur (+ at run q)
+               (-> acc
+                   (into (map (fn [i a d] {:at a :dur d :face :telop :idx i}) (range) (reductions + at secs) secs))
+                   (cond-> (< (+ at run) clock-sec) (conj (quota (+ at run))))))
+        :else (recur (+ at q) (conj acc (quota at)))))))
 
 ;; ---------- 便りの面の重ね絵 ----------
 
