@@ -1,5 +1,6 @@
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { type Notes, notePathOk, syntheticNote } from './notes.js'
+import { createIncidents, syntheticIncidents } from './incidents.js'
 import { must } from './must.js'
 import { isVisitText } from './visit.js'
 import { createAttachments, AttachmentError, ATTACHMENT_IMAGE_TOTAL, ATTACHMENT_TEXT_TOTAL } from './attachments.js'
@@ -586,6 +587,36 @@ export function createApp(opts: {
         if (r.state === 'not_found') return json(404, { error: 'not_found' })
         // 書けるのは本人で、適用口が開いている時だけ（段 2a）。
         return json(200, ticketMatch ? r : { ...r, writable: !!opts.kanbanApply })
+      }
+      // BOXP-1043: Incident Board（閲覧のみ）。本人だけ。検証用の身元には合成の障害。ほかは 403。
+      // ノートの読み取り口（段 2）で Incidents/Incident Board.md と Incidents/Tickets/INC-N.md だけを読む。
+      if (route === 'incidents' || route.startsWith('incidents/')) {
+        const priv = (status: number, data: unknown) => {
+          res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'private, no-store' })
+          res.end(JSON.stringify(data))
+        }
+        if (principal !== 'owner' && principal !== 'verifier') return priv(403, { error: 'forbidden' })
+        if (method !== 'GET') return priv(405, { error: 'method_not_allowed' })
+        const one = /^incidents\/(INC-\d{1,6})$/.exec(route)
+        if (route !== 'incidents' && !one) return priv(404, { error: 'not_found' })
+        const src =
+          principal === 'verifier'
+            ? syntheticIncidents(now)
+            : opts.notes
+              ? createIncidents({ notes: opts.notes, now })
+              : undefined
+        if (!src) return priv(503, { error: 'incidents_disabled' })
+        if (!one) {
+          const r = await src.list()
+          return r.state === 'ok'
+            ? priv(200, { schema: 'kohako-incidents/v1', ...r })
+            : priv(503, { error: 'incidents_unavailable' })
+        }
+        const r = await src.incident(one[1])
+        if (r.state === 'ok') return priv(200, { schema: 'kohako-incident/v1', ...r })
+        return r.state === 'not_found'
+          ? priv(404, { error: 'not_found' })
+          : priv(503, { error: 'incidents_unavailable' })
       }
       // BOXP-1017 段 2: 通常ノートを 1 件（本人だけ）。検証用の身元は合成のノートだけ。本文もパスもログに書かない。
       // パスは題名を含むので URL に載せない（前段 nginx はどのログでも要求行を書く）。POST の JSON 本文で受け、URL にクエリが付いた要求は断る。
