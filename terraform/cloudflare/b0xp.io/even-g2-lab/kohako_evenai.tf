@@ -7,7 +7,19 @@
 # (BOXP-318): WARP split tunnel Include /32 (../k8s/split_tunnel.tf) -> this
 # tunnel's CIDR route -> the pinned ClusterIP of boxp/lolice
 # argoproj/even-g2-lab/service-kohako-evenai.yaml. Nothing is published to the
-# Internet and no DNS record or hostname is added (URL: http://10.104.181.160/).
+# Internet and no DNS record or hostname is added
+# (URL: http://10.104.181.160:8790/).
+#
+# Keeping the token and the conversation out of Gateway HTTP inspection:
+# the Even App only sends plain HTTP to an IP URL, so the adapter listens on
+# TCP 8790, not 80. In Gateway's static inspection mode HTTP is inspected only
+# on TCP 80 (HTTPS only on 443 with TLS decryption), so this port is handled by
+# the L4 (network) policies below alone, which see IPs and ports, not payload.
+# The "dynamic" mode (inspect on all ports) would bring this port back into HTTP
+# inspection, so the allow policy refuses to plan/apply while it is set.
+# Residual: WARP and the tunnel are encrypted hops that Cloudflare terminates,
+# so this is not end-to-end TLS; that needs a publicly trusted certificate on
+# the adapter and is out of scope here (BOXP-1040 Notes).
 #
 # Authorization in two layers:
 # 1. Gateway network policies below: only the Owner's WARP identity may reach
@@ -19,6 +31,9 @@
 locals {
   # Pinned in boxp/lolice argoproj/even-g2-lab/service-kohako-evenai.yaml (spec.clusterIP).
   kohako_evenai_cluster_ip = "10.104.181.160"
+  # Service port in boxp/lolice service-kohako-evenai.yaml. Must not be 80 or
+  # 443 (Gateway static HTTP/HTTPS inspection ports).
+  kohako_evenai_port = 8790
 
   kohako_evenai_owner_identity = join(" or ", [
     for email in local.kohako_g2_owner_emails : format("identity.email == %s", jsonencode(email))
@@ -32,6 +47,10 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_route" "kohako_evenai" {
   comment    = "BOXP-1040: lolice kohako-evenai ClusterIP (Even AI Custom Agent) for the Owner's WARP"
 }
 
+data "cloudflare_zero_trust_gateway_settings" "current" {
+  account_id = var.account_id
+}
+
 resource "cloudflare_zero_trust_gateway_policy" "kohako_evenai_allow_owner" {
   account_id  = var.account_id
   name        = "kohako-evenai: allow Owner"
@@ -41,7 +60,18 @@ resource "cloudflare_zero_trust_gateway_policy" "kohako_evenai_allow_owner" {
   filters     = ["l4"]
   precedence  = 1537
   identity    = local.kohako_evenai_owner_identity
-  traffic     = format("net.dst.ip == %s and net.dst.port == 80 and net.protocol == \"tcp\"", local.kohako_evenai_cluster_ip)
+  traffic     = format("net.dst.ip == %s and net.dst.port == %d and net.protocol == \"tcp\"", local.kohako_evenai_cluster_ip, local.kohako_evenai_port)
+
+  lifecycle {
+    precondition {
+      condition     = !contains([80, 443], local.kohako_evenai_port)
+      error_message = "kohako-evenai must not use TCP 80/443: Gateway inspects HTTP/HTTPS there and would read the connection token and the conversation."
+    }
+    precondition {
+      condition     = coalesce(try(data.cloudflare_zero_trust_gateway_settings.current.settings.inspection.mode, null), "static") != "dynamic"
+      error_message = "Gateway inspection mode is \"dynamic\" (inspect on all ports): it would inspect the plain HTTP to kohako-evenai and read the connection token and the conversation. Keep \"static\" or stop exposing kohako-evenai."
+    }
+  }
 }
 
 resource "cloudflare_zero_trust_gateway_policy" "kohako_evenai_block_others" {
