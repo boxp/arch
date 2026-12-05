@@ -104,11 +104,12 @@ exceptions:
     review: フォントや字形を差し替えるとき。
 
   - path: docker/vrchat-unity/Dockerfile
-    match: '^ARG (UNITYHUB_VERSION|UNITYHUB_SHA256|UNITY_CLI_VERSION|UNITY_CLI_SHA256|FIREFOX_SHA256)='
+    match: '^ARG (UNITYHUB_VERSION|UNITYHUB_SHA256|UNITY_CLI_VERSION|UNITY_CLI_SHA256|FIREFOX_SHA256|VIRTUALGL_VERSION|VIRTUALGL_SHA256)='
     reason: >-
       Unity Hub は Xvfb で描画できた Electron 版の最終 3.22.6 に意図して固定 (4.x は黒画面、BOXP-865)。
       unity-cli は公式 apt (suite unstable) の deb で、Renovate の datasource で追えない。
       Firefox ESR の sha256 は Renovate では更新できない。
+      VirtualGL は golyat-3 の内蔵 GPU で描けると確かめた 3.1.5 の公式 deb を sha256 で fail-closed に固定する (BOXP-920 CD-11)。
     alternative: >-
       Firefox ESR の版は custom.firefox-esr (Mozilla product-details) を Renovate が追い、その PR
       (自動 merge しない) で FIREFOX_SHA256 も更新する。base image は dockerfile manager が digest で追う。
