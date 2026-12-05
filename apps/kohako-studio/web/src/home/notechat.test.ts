@@ -6,6 +6,7 @@ import {
   consultScopeLine,
   consultStep,
   initialConsult,
+  mayResendAfterReload,
 } from './notechat'
 
 // 期待値は現行仕様 vault Projects/kohako-home/note-consult-spec.md「状態遷移」「条件と例外」「画面」から作る。実装から写さない。
@@ -123,5 +124,20 @@ describe('画面の文言', () => {
       text: 'この相談では道具を使えないため、止めました。頼み事はいつもの会話でお願いします。',
       action: 'none',
     })
+  })
+})
+
+describe('読み直して送る: 読み直しの間に別のノートへ移ったら送らない（仕様「条件と例外」）', () => {
+  it('押した時と同じノートが読めている時だけ送ってよい', () => {
+    expect(mayResendAfterReload('A.md', 'A.md', { path: 'A.md' })).toBe(true)
+  })
+  it('読み直しの間に B を開いた（B の下書き・版・本文は送らない）', () => {
+    expect(mayResendAfterReload('A.md', 'B.md', { path: 'B.md' })).toBe(false)
+    expect(mayResendAfterReload('A.md', 'B.md', null)).toBe(false)
+  })
+  it('プレビューを閉じた・まだ読めていない・押した時にノートが無い', () => {
+    expect(mayResendAfterReload('A.md', undefined, null)).toBe(false)
+    expect(mayResendAfterReload('A.md', 'A.md', null)).toBe(false)
+    expect(mayResendAfterReload(undefined, undefined, null)).toBe(false)
   })
 })

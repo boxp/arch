@@ -46,6 +46,18 @@ export function consultStep(s: ConsultState, e: ConsultEvent): { state: ConsultS
   }
 }
 
+/**
+ * 読み直して送る: 読み直し（非同期）の間に別のノートへ移った・閉じた時は送らない。
+ * 本人が送ると決めたのは押した時のノートだけ（ほかのノートの本文・下書き・版を渡さない）。
+ */
+export function mayResendAfterReload(
+  target: string | undefined,
+  now: string | undefined,
+  current: { path: string } | null,
+): boolean {
+  return !!target && now === target && current?.path === target
+}
+
 const kb = (bytes: number) => Math.max(1, Math.round(bytes / 1024))
 /** 渡すものの 1 行（仕様「画面」）。 */
 export function consultScopeLine(o: {
@@ -409,7 +421,14 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     hideAlert()
     render()
     const epoch = st.epoch
+    const target = path
     await preview.reload()
+    if (!mayResendAfterReload(target, path, preview.current())) {
+      // 読み直しの間に別のノートを開いた・閉じた: 何も送らない（移った先の下書きはそのまま）。
+      step({ type: 'failed', epoch })
+      render()
+      return
+    }
     const d = draft()
     if (d.quote && !(preview.body.textContent ?? '').includes(d.quote.text)) {
       if (path) drafts.set(path, { text: input.value })
