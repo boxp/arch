@@ -1,11 +1,21 @@
-data "aws_ssm_parameter" "prometheus_operator_tunnel_secret" {
-  name = "prometheus-operator-tunnel-secret"
+# ランダムな秘密トークンの生成
+# BOXP-1014 (INC-10): 露出の可能性がある tunnel token の交換。以前は手で入れた
+# SSM `prometheus-operator-tunnel-secret` を読んでいたが、交換のため Terraform
+# 生成の乱数へ切り替える（tunnel ID・DNS は不変、tunnel_secret はその場で更新）。
+# 旧 SSM パラメータは Terraform 管理外のため残るが、どこからも参照されない。
+resource "random_password" "tunnel_secret" {
+  length  = 64
+  special = false
+
+  keepers = {
+    rotation = "BOXP-1014"
+  }
 }
 
 resource "cloudflare_zero_trust_tunnel_cloudflared" "prometheus_operator_tunnel" {
   account_id    = var.account_id
   name          = "cloudflare prometheus-operator tunnel"
-  tunnel_secret = sensitive(base64encode(data.aws_ssm_parameter.prometheus_operator_tunnel_secret.value))
+  tunnel_secret = base64sha256(random_password.tunnel_secret.result)
 }
 
 # Creates the configuration for the tunnel.
