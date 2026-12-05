@@ -41,6 +41,7 @@ import { chatEntries } from './chatlog'
 import { TouchBubble } from './touch-bubble'
 import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './markdown'
 import { initNotePreview } from './notepreview'
+import { initNoteConsult, type NoteConsult } from './notechat'
 import { initBoard } from './board'
 import { initIncidents } from './incident'
 import './incident.css'
@@ -4429,7 +4430,21 @@ function pruneHistory(gone: string[]) {
 }
 // 家の盤。段 1 は閲覧、段 2a で並べ替え・メモ（本人で適用口が開いている時だけ）。
 // BOXP-1017 段 2: ノートのプレビュー（読むだけ）。盤と同じ戻り方で、盤の上にも重なる。
-const notePreview = initNotePreview({ call })
+// BOXP-1046: ノートのプレビューからコハコに相談する（いつもの会話とは別の会話）。プレビューの初期化中に届く知らせは、相談の初期化で読み直す。
+let noteConsult: NoteConsult | undefined,
+  noteChatOn = false
+const notePreview = initNotePreview({
+  call,
+  onNote: (p) => noteConsult?.note(p),
+  beforeEscape: () => noteConsult?.escape() ?? false,
+  onChat: (on) => {
+    noteChatOn = on
+    noteConsult?.setEnabled(on)
+  },
+})
+noteConsult = initNoteConsult({ call, preview: notePreview })
+noteConsult.setEnabled(noteChatOn)
+noteConsult.note(notePreview.current()?.path)
 // BOXP-1043: Incident Board（閲覧のみ）。盤の中で切り替える。部屋へ は盤と同じ閉じ方。
 let boardApi: ReturnType<typeof initBoard> | undefined
 const incidents = initIncidents({ call, close: () => boardApi?.close() })

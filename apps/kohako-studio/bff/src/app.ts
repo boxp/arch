@@ -1,5 +1,6 @@
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { type Notes, notePathOk, syntheticNote } from './notes.js'
+import type { NoteChat } from './note-chat.js'
 import { createIncidents, syntheticIncidents } from './incidents.js'
 import { must } from './must.js'
 import { isVisitText } from './visit.js'
@@ -85,6 +86,8 @@ export function createApp(opts: {
   kanbanApply?: ReturnType<typeof createKanbanApply>
   /** BOXP-1017 段 2: 通常ノートを 1 件読む。未設定なら 503 note_disabled。 */
   notes?: Notes
+  /** BOXP-1046: ノートの相談（KOHAKO_NOTE_CHAT=1 の時だけ）。身元ごとに別の相談。本人のものはノートの読み取り口がある時だけ作る。 */
+  noteChat?: { owner?: NoteChat; verifier?: NoteChat }
   now?: () => number
   fetch?: typeof fetch
   attachments?: ReturnType<typeof createAttachments>
@@ -625,7 +628,12 @@ export function createApp(opts: {
         if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
         if (method !== 'GET') return json(405, { error: 'method_not_allowed' })
         res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'private, no-store' })
-        return res.end(JSON.stringify({ enabled: principal === 'verifier' || !!opts.notes }))
+        return res.end(
+          JSON.stringify({
+            enabled: principal === 'verifier' || !!opts.notes,
+            chat: !!opts.noteChat?.[principal] && (principal === 'verifier' || !!opts.notes),
+          }),
+        )
       }
       if (route === 'notes') {
         if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
@@ -666,6 +674,54 @@ export function createApp(opts: {
         if (r.state === 'not_found') return note(404, { error: 'not_found' })
         if (r.state === 'too_large') return note(413, { error: 'note_too_large' })
         return note(503, { error: r.state === 'disabled' ? 'note_disabled' : 'note_unavailable' })
+      }
+      // BOXP-1046: ノートの相談（vault Projects/kohako-home/note-consult-spec.md）。本人と検証用だけ。パス・質問は POST の本文で受ける。
+      if (route.startsWith('note-chat/')) {
+        if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
+        const reply = (status: number, data: unknown) => {
+          res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'private, no-store' })
+          res.end(JSON.stringify(data))
+        }
+        const chat = principal === 'owner' && !opts.notes ? undefined : opts.noteChat?.[principal]
+        if (!chat) return reply(503, { error: 'note_chat_disabled' })
+        const asked = /^note-chat\/requests\/([A-Za-z0-9-]{8,64})(\/cancel)?$/.exec(route)
+        if (asked && !asked[2]) {
+          if (method !== 'GET') return reply(405, { error: 'method_not_allowed' })
+          const v = chat.get(asked[1])
+          return v ? reply(200, v) : reply(404, { error: 'unknown_request' })
+        }
+        if (method !== 'POST') return reply(405, { error: 'method_not_allowed' })
+        if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? ''))
+          return reply(415, { error: 'content_type' })
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of req) {
+          const b = Buffer.from(chunk)
+          size += b.length
+          if (size > 65536) return reply(413, { error: 'too_large' })
+          chunks.push(b)
+        }
+        if ((req.url ?? '').includes('?')) return reply(400, { error: 'invalid' })
+        let x: Record<string, unknown>
+        try {
+          const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return reply(400, { error: 'invalid' })
+          x = parsed as Record<string, unknown>
+        } catch {
+          return reply(400, { error: 'invalid' })
+        }
+        if (asked) return reply(200, { result: await chat.cancel(asked[1]) })
+        if (route === 'note-chat/messages') {
+          const r = await chat.submit(x)
+          return reply(r.status, r.body)
+        }
+        const path = typeof x.path === 'string' && notePathOk(x.path) ? x.path : undefined
+        if (route === 'note-chat/thread') return path ? reply(200, chat.thread(path)) : reply(400, { error: 'invalid' })
+        if (route === 'note-chat/reset') {
+          if (!path) return reply(400, { error: 'invalid' })
+          return chat.reset(path) === 'ok' ? reply(200, { result: 'ok' }) : reply(409, { error: 'busy' })
+        }
+        return reply(404, { error: 'not_found' })
       }
       if (method === 'GET' && route === 'me') return json(200, { authenticated: true })
       if (method === 'GET' && route === 'conversation/transcript') {

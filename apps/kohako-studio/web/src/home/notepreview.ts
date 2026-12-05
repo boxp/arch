@@ -75,7 +75,15 @@ export function previewView(status: number, data: Record<string, unknown> | null
 type Call = (path: string, init?: RequestInit) => Promise<{ status: number; data: Record<string, unknown> | null }>
 
 /** 面を動かす。戻り方は盤の票と同じ LinkNav（リンクから開いた時だけ積み、× は積んだ分を全部戻る）。 */
-export function initNotePreview(opts: { call: Call }) {
+export function initNotePreview(opts: {
+  call: Call
+  /** BOXP-1046: ノートが替わった・読めた・閉じた時に知らせる（相談の欄が付いていく）。 */
+  onNote?: (path: string | undefined) => void
+  /** BOXP-1046: Esc で先に閉じるもの（相談の欄）があれば閉じて true。 */
+  beforeEscape?: () => boolean
+  /** BOXP-1046: 相談が使えるか（notes/status の chat）。 */
+  onChat?: (on: boolean) => void
+}) {
   const el = (id: string) => document.getElementById(id) as HTMLElement
   const panel = el('note-preview'),
     backBtn = el('note-preview-back') as HTMLButtonElement,
@@ -90,7 +98,7 @@ export function initNotePreview(opts: { call: Call }) {
   const nav = new LinkNav(history)
   let openPath: string | undefined,
     seq = 0,
-    shown: { version: string; fetchedAt: number } | null = null,
+    shown: { version: string; fetchedAt: number; bytes: number; text: string } | null = null,
     tick = 0,
     returnFocus: HTMLElement | null = null
 
@@ -213,8 +221,14 @@ export function initNotePreview(opts: { call: Call }) {
       draw(v.note)
       if (scrollTo !== undefined) body.scrollTop = scrollTo
     }
-    shown = { version: v.note.version, fetchedAt: v.fetchedAt }
+    shown = {
+      version: v.note.version,
+      fetchedAt: v.fetchedAt,
+      bytes: new TextEncoder().encode(v.note.text).length,
+      text: v.note.text,
+    }
     freshUpdate()
+    opts.onNote?.(path)
   }
   function show(path: string, scrollTo?: number) {
     head()
@@ -236,6 +250,7 @@ export function initNotePreview(opts: { call: Call }) {
       window.clearInterval(tick)
       tick = window.setInterval(freshUpdate, 30000)
     }
+    opts.onNote?.(path)
     void load(path, scrollTo)
     panel.focus({ preventScroll: true })
   }
@@ -252,6 +267,7 @@ export function initNotePreview(opts: { call: Call }) {
     tocList.replaceChildren()
     returnFocus?.focus?.({ preventScroll: true })
     returnFocus = null
+    opts.onNote?.(undefined)
   }
   /** `×`・Esc: リンクから開いていたら積んだ分を全部戻る。直接開いた時は面を閉じて部屋へ（`#…` を外す）。 */
   function closeAll() {
@@ -279,6 +295,7 @@ export function initNotePreview(opts: { call: Call }) {
     if (e.key !== 'Escape') return
     e.preventDefault()
     e.stopPropagation()
+    if (opts.beforeEscape?.()) return
     if (!tocList.hidden) {
       tocList.hidden = true
       tocBtn.setAttribute('aria-expanded', 'false')
@@ -288,6 +305,7 @@ export function initNotePreview(opts: { call: Call }) {
   const status = async () => {
     const r = await opts.call('notes/status').catch(() => ({ status: 0, data: null }))
     if (setNoteHome(r.status === 200 && r.data?.enabled === true)) refreshNoteLinks(document)
+    opts.onChat?.(r.status === 200 && r.data?.chat === true)
   }
   void status()
   sync()
@@ -297,6 +315,15 @@ export function initNotePreview(opts: { call: Call }) {
     scrollTop: () => body.scrollTop,
     focus: () => panel.focus({ preventScroll: true }),
     refreshStatus: status,
+    /** BOXP-1046: 読めているノート（パス・版・大きさ・表示中の元の文）。読めていなければ null。 */
+    current: () =>
+      openPath && shown ? { path: openPath, version: shown.version, bytes: shown.bytes, text: shown.text } : null,
+    /** BOXP-1046: 読み直す（失敗しても読めている本文は消さない）。 */
+    reload: async () => {
+      if (openPath) await load(openPath, undefined, true)
+    },
+    body,
+    panel,
   }
 }
 export type NotePreview = ReturnType<typeof initNotePreview>
