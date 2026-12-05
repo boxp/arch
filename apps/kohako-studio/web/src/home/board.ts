@@ -1107,7 +1107,7 @@ export function initBoard(opts: {
     freshUpdate()
   }
 
-  function section(name: string, body: string, locked: boolean) {
+  function section(id: string, name: string, body: string, locked: boolean) {
     const s = document.createElement('section')
     s.className = 'bt-section'
     s.dataset.section = name
@@ -1122,7 +1122,8 @@ export function initBoard(opts: {
     }
     const content = document.createElement('div')
     content.className = 'md'
-    content.append(renderMarkdown(body || '（空）'))
+    // BOXP-1045: 埋め込み画像は票のパスを基準に vault の中だけ探す。
+    content.append(renderMarkdown(body || '（空）', document, { base: `Tickets/${id}.md` }))
     // BOXP-1025: Notes は点を消して囲むので、一覧として読み上げられるよう role=list を付ける。
     if (name === 'Notes')
       for (const ul of Array.from(content.querySelectorAll(':scope > ul'))) ul.setAttribute('role', 'list')
@@ -1258,7 +1259,7 @@ export function initBoard(opts: {
           paneBody.append(p)
         }
       }
-      paneBody.append(section(s.name, s.body, s.locked))
+      paneBody.append(section(t.id, s.name, s.body, s.locked))
     }
     if (writable) paneBody.append(noteForm(t.id))
     if (scrollTo !== undefined) paneBody.scrollTop = scrollTo
@@ -1510,7 +1511,7 @@ export function initBoard(opts: {
     if (openId === id) await openTicket(id)
   }
   function sectionEditor(id: string, target: EditTarget, sec: EditSection, body: string): HTMLElement {
-    const s = section(sec, body, false)
+    const s = section(id, sec, body, false)
     const h = must(s.querySelector('h3'))
     const startBtn = document.createElement('button')
     startBtn.type = 'button'
