@@ -70,7 +70,7 @@ resource "cloudflare_zero_trust_access_service_token" "github_action_token" {
   # ARGOCD_API_TOKEN_SECRET に複写した値で読むため、旧 secret を下の期限まで受け付けて
   # その間に本人が repo secret を SSM の新値へ更新する。更新を確かめたら期限を過去へ縮めて旧 secret を即失効させる。
   client_secret_version             = 2
-  previous_client_secret_expires_at = "2026-12-07T00:00:00Z"
+  previous_client_secret_expires_at = "2026-12-12T00:00:00Z"
 
   # トークンローテーション設定
   lifecycle {
