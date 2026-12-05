@@ -7,9 +7,12 @@ import {
   consultStep,
   initialConsult,
   afterSendResponse,
-  headingNth,
+  headingsSig,
+  mayResend,
   resendAfterReload,
 } from './notechat'
+import { type Inline, parseMarkdown } from './markdown'
+import { splitFrontmatter } from './notepreview'
 
 // 期待値は現行仕様 vault Projects/kohako-home/note-consult-spec.md「状態遷移」「条件と例外」「画面」から作る。実装から写さない。
 const phases: ConsultState['phase'][] = ['idle', 'sending', 'changed']
@@ -91,17 +94,27 @@ describe('状態遷移: 個別の決まり', () => {
 
 describe('画面の文言', () => {
   it('送る前の渡すもの（全文・一部）と、渡し済み', () => {
-    expect(consultScopeLine({ bytes: 4096, delivered: null, quote: true })).toBe(
+    expect(consultScopeLine({ bytes: 4096, delivered: null, quote: true, version: 'v1' })).toBe(
       '送信すると コハコへ渡るもの: このノートの本文（全文・4 KB）／選んだ所／質問。送信するまで、何も渡しません。',
     )
-    expect(consultScopeLine({ bytes: 98_304, delivered: null, quote: false })).toBe(
+    expect(consultScopeLine({ bytes: 98_304, delivered: null, quote: false, version: 'v1' })).toBe(
       '長いノートです（96 KB）。渡すのは、見出しの一覧と、いま見ている節だけです。ほかの節について聞く時は、その節を開いてから送ってください。',
     )
-    expect(consultScopeLine({ bytes: 4096, delivered: { full: true, sections: [] }, quote: false })).toBe(
-      'ノートの本文は渡し済みです。次からは質問と選んだ所だけを渡します。',
-    )
     expect(
-      consultScopeLine({ bytes: 98_304, delivered: { full: false, sections: ['決めること'] }, quote: false }),
+      consultScopeLine({
+        bytes: 4096,
+        delivered: { version: 'v1', full: true, sections: [] },
+        quote: false,
+        version: 'v1',
+      }),
+    ).toBe('ノートの本文は渡し済みです。次からは質問と選んだ所だけを渡します。')
+    expect(
+      consultScopeLine({
+        bytes: 98_304,
+        delivered: { version: 'v1', full: false, sections: ['決めること'] },
+        quote: false,
+        version: 'v1',
+      }),
     ).toBe('見出しの一覧と『決めること』の節は渡し済みです。ほかの節を見て送ると、その節を新しく渡します。')
   })
   it('失敗の表示', () => {
@@ -130,7 +143,14 @@ describe('画面の文言', () => {
 })
 
 describe('読み直して送る: 押した時のノート・質問・引用だけ送る（仕様「条件と例外」）', () => {
-  const snap = { path: 'A.md', nav: 3, text: '質問1', quote: { text: '選んだ所' }, section: '見出し 2' }
+  const snap = {
+    path: 'A.md',
+    nav: 3,
+    text: '質問1',
+    quote: { text: '選んだ所' },
+    sectionIndex: 2,
+    headingsSig: '0123456789abcdef',
+  }
   const now = (
     o: Partial<{
       path: string | undefined
@@ -152,7 +172,8 @@ describe('読み直して送る: 押した時のノート・質問・引用だ�
       version: 'v2',
       text: '質問1',
       selection: { text: '選んだ所' },
-      section: '見出し 2',
+      sectionIndex: 2,
+      headingsSig: '0123456789abcdef',
     })
   })
   it('押した後に入力欄へ書いた文は送らない（入力欄は判定に使わない）', () => {
@@ -202,13 +223,86 @@ describe('送った後に別のノートへ移った時の応答（仕様「条�
   })
 })
 
-describe('同じ名前の見出しの何番目か（一部だけ渡すノートで別の節を渡さない）', () => {
-  it('前にある同じ名前の見出しの数を数える（空白の違いは同じとみなす）', () => {
-    const hs = ['T', 'メモ', '間', ' メモ ', 'メモ']
-    expect(headingNth(hs, 0)).toBe(0)
-    expect(headingNth(hs, 1)).toBe(0)
-    expect(headingNth(hs, 2)).toBe(0)
-    expect(headingNth(hs, 3)).toBe(1)
-    expect(headingNth(hs, 4)).toBe(2)
+describe('渡し済みの表示は版が同じ時だけ（仕様「画面」）', () => {
+  it('例: 全文を渡した後にノートが書き換わったら、渡し済みと言わず新しい本文を渡すと出す', () => {
+    expect(
+      consultScopeLine({
+        bytes: 4096,
+        delivered: { version: 'v1', full: true, sections: [] },
+        quote: false,
+        version: 'v2',
+      }),
+    ).toBe('送信すると コハコへ渡るもの: このノートの本文（全文・4 KB）／質問。送信するまで、何も渡しません。')
+    expect(
+      consultScopeLine({
+        bytes: 98_304,
+        delivered: { version: 'v1', full: false, sections: ['A'] },
+        quote: false,
+        version: 'v2',
+      }),
+    ).toBe(
+      '長いノートです（96 KB）。渡すのは、見出しの一覧と、いま見ている節だけです。ほかの節について聞く時は、その節を開いてから送ってください。',
+    )
+    // 版が分からない渡し済みも、渡し済みとは言わない。
+    expect(
+      consultScopeLine({ bytes: 4096, delivered: { full: true, sections: [] }, quote: false, version: 'v1' }),
+    ).toContain('このノートの本文（全文')
+  })
+  it('見出しの一覧だけを渡した後', () => {
+    expect(
+      consultScopeLine({
+        bytes: 98_304,
+        delivered: { version: 'v1', full: false, sections: [] },
+        quote: false,
+        version: 'v1',
+      }),
+    ).toBe('見出しの一覧は渡し済みです。送る時に見ている節を確かめられれば、その節を新しく渡します。')
+  })
+  it('入力全体が大きすぎる時は送っていないと出す', () => {
+    expect(consultFailure(413, 'input_too_large')).toEqual({
+      text: '質問と選んだ所が長いため、送っていません。選ぶ所を短くしてください。',
+      action: 'none',
+    })
+  })
+})
+
+describe('もう一度送る: 失敗を出したノートで、移っていない時だけ（仕様「条件と例外」）', () => {
+  const pa = { requestId: 'r1', path: 'A.md', version: 'v', text: 'q' }
+  it('A で失敗を出し、A のままなら A の依頼を送り直す', () => {
+    expect(mayResend({ path: 'A.md', nav: 3 }, pa, { path: 'A.md', nav: 3 })).toBe(pa)
+  })
+  it('例: A の返事待ちの間に B へ移った・閉じた・戻ってきた後は、A の依頼を送らない', () => {
+    expect(mayResend({ path: 'A.md', nav: 3 }, pa, { path: 'B.md', nav: 4 })).toBeNull()
+    expect(mayResend({ path: 'A.md', nav: 3 }, pa, { path: undefined, nav: 4 })).toBeNull()
+    expect(mayResend({ path: 'A.md', nav: 3 }, pa, { path: 'A.md', nav: 5 })).toBeNull()
+  })
+  it('失敗を出していない・失敗したノートと依頼のノートが違う時は送らない', () => {
+    expect(mayResend(null, pa, { path: 'A.md', nav: 3 })).toBeNull()
+    expect(mayResend({ path: 'B.md', nav: 3 }, pa, { path: 'B.md', nav: 3 })).toBeNull()
+    expect(mayResend({ path: 'A.md', nav: 3 }, null, { path: 'A.md', nav: 3 })).toBeNull()
+  })
+})
+
+describe('見出し一覧の指紋（BFF と同じ計算。節は何番目かと指紋で選ぶ）', () => {
+  it('文字と数字だけで比べ、数・並び・名前が違えば違う', () => {
+    expect(headingsSig(['Team_A'])).toBe(headingsSig(['TeamA']))
+    expect(headingsSig(['A', 'B'])).not.toBe(headingsSig(['B', 'A']))
+    expect(headingsSig(['A'])).not.toBe(headingsSig(['A', '']))
+    // BFF の note-chat.test.ts と同じ固定値（同じ入力で同じ指紋になること）。
+    expect(headingsSig(['長い', '見出し 1'])).toBe('72403edf4eba02b4')
+  })
+})
+
+describe('画面と BFF で見出しの数え方が同じ（合成ノート）', () => {
+  // BFF の note-chat.test.ts と同じ合成ノート。frontmatter・``` の囲み・引用の中の # は見出しにしない。
+  const FX =
+    '---\ntags: [a]\n# yaml\n---\n# 合成ノート\n\n本文\n\n## Team_A の **決めること**\n\n```\n# 囲みの中\n```\n\n## TeamA と [[Projects/x/設計.md|設計]] と [[Projects/y/メモ]]\n\n- 項目\n\n### `code` と [リンク](https://example.com) ##\n\n> # 引用の中\n\n## Team_A の **決めること**\n'
+  const textOf = (nodes: Inline[]): string => nodes.map((n) => (n.children ? textOf(n.children) : n.text)).join('')
+  it('プレビューが描く見出しの文字から作った指紋が、BFF が同じ版から作る指紋と一致する', () => {
+    const heads = parseMarkdown(splitFrontmatter(FX).body, { preview: true })
+      .filter((b) => b.type === 'heading')
+      .map((b) => textOf(b.inline ?? []))
+    expect(heads).toHaveLength(5)
+    expect(headingsSig(heads)).toBe('dc3b4841f9d7a2d3')
   })
 })

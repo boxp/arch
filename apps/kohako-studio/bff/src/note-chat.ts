@@ -29,8 +29,8 @@ export const NOTE_CHAT_INSTRUCTIONS =
   'あなたの返答は家の画面の相談の欄に Markdown で表示されます（読み上げはしません）。日本語で、短く分かりやすく答えてください。'
 
 export type Delivered = { version: string; full: boolean; sections: string[] }
-/** heading と同じ名前の見出しのうち何番目か（0 から）を headingNth に持つ。 */
-export type Selection = { text: string; heading?: string; headingNth?: number }
+/** headingIndex は画面の見出しのうち何番目か（0 から）、headingsSig はその時の画面の見出し一覧の指紋。 */
+export type Selection = { text: string; heading?: string; headingIndex?: number; headingsSig?: string }
 type Section = { level: number; title: string; start: number; end: number }
 
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8')
@@ -55,7 +55,7 @@ function escapeMarkers(text: string): string {
   }
   return text
 }
-/** 見出しの文字から Markdown の記号を外して比べられる形にする。 */
+/** 見出しの文字から Markdown の記号を外して読める形にする（表示・ラベル用。節を選ぶのには使わない）。 */
 export function plainHeading(text: string): string {
   return text
     .replace(/\[\[([^\]|]*)\|([^\]]*)\]\]/g, '$2')
@@ -66,27 +66,56 @@ export function plainHeading(text: string): string {
     .replace(/\s+/g, ' ')
     .trim()
 }
-/** 見出し（ATX）の一覧と、各節の範囲（次の同じ深さ以上の見出しの前まで）。コードの囲みの中は見ない。 */
+/**
+ * 見出し一覧の指紋（web の notechat.ts headingsSig と同じ計算）。文字と数字だけを残して比べ、
+ * 画面とここで見出しの数・並び・名前が同じ時だけ一致する。一致しなければ、どの節の本文も渡さない。
+ */
+export function headingKey(text: string): string {
+  return text.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '')
+}
+export function headingsSig(titles: string[]): string {
+  const str = `${titles.length}\u0001${titles.map(headingKey).join('\u0001')}`
+  let h1 = 0xdeadbeef,
+    h2 = 0x41c6ce57
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 2654435761)
+    h2 = Math.imul(h2 ^ ch, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
+}
+/**
+ * 見出し（ATX）の一覧と、各節の範囲（次の同じ深さ以上の見出しの前まで）。
+ * 画面（web markdown.ts parseMarkdown）と同じ決まりで数える: 先頭の frontmatter は見ない、``` の囲みの中は見ない、
+ * 行頭の `#{1,6}` ＋空白＋文字だけを見出しとする。
+ */
 export function noteSections(text: string): Section[] {
-  const heads: { level: number; title: string; start: number }[] = []
-  let fence: string | undefined,
-    pos = 0
-  for (const line of text.split('\n')) {
-    const f = /^\s{0,3}(`{3,}|~{3,})/.exec(line)
-    if (f) {
-      if (!fence) fence = f[1][0]
-      else if (f[1][0] === fence) fence = undefined
-    } else if (!fence) {
-      const h = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line)
-      if (h) heads.push({ level: h[1].length, title: plainHeading(h[2]), start: pos })
+  const heads: { level: number; title: string; raw: string; start: number }[] = []
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)
+  let inCode = false,
+    pos = fm ? fm[0].length : 0
+  for (const full of text.slice(pos).split('\n')) {
+    const line = full.replace(/\r$/, '')
+    if (/^\s*```/.test(line)) inCode = !inCode
+    else if (!inCode) {
+      const h = /^(#{1,6})\s+(.+)$/.exec(line)
+      if (h) heads.push({ level: h[1].length, title: plainHeading(h[2]), raw: h[2], start: pos })
     }
-    pos += line.length + 1
+    pos += full.length + 1
   }
   return heads.map((h, i) => {
     const next = heads.slice(i + 1).find((x) => x.level <= h.level)
-    return { ...h, end: next ? next.start : text.length }
+    return { level: h.level, title: h.title, start: h.start, end: next ? next.start : text.length }
   })
 }
+/** 画面の見出し文字に合わせた比較用の一覧（記号を外した文字）。 */
+const sectionsSig = (sections: Section[]) => headingsSig(sections.map((s) => s.title))
+
+export type BuildResult =
+  | { input: string; scope: 'full' | 'partial' | 'none'; section?: string }
+  | { error: 'input_too_large' }
 
 export function buildNoteInput(o: {
   question: string
@@ -94,10 +123,11 @@ export function buildNoteInput(o: {
   text: string
   delivered: Delivered | undefined
   selection?: Selection
-  section?: string
-  /** section と同じ名前の見出しのうち何番目か（0 から）。 */
-  sectionNth?: number
-}): { input: string; scope: 'full' | 'partial' | 'none'; section?: string } {
+  /** 画面のいちばん上に見えている見出しが何番目か（0 から）。 */
+  sectionIndex?: number
+  /** sectionIndex を数えた時の画面の見出し一覧の指紋。 */
+  headingsSig?: string
+}): BuildResult {
   const version = createHash('sha256').update(o.text, 'utf8').digest('hex')
   const sel = o.selection
     ? `【選んだ所】${o.selection.heading ? `節: ${o.selection.heading}` : ''}\n<<<SELECTION_BEGIN>>>\n${escapeMarkers(o.selection.text)}\n<<<SELECTION_END>>>`
@@ -109,29 +139,39 @@ export function buildNoteInput(o: {
   const body = escapeMarkers(o.text)
   const fullMemo = `${head}${o.path}（全文${updated ? '。前に渡した内容から新しくなりました' : ''}）。${tail}\n<<<NOTE_BEGIN>>>\n${body}\n<<<NOTE_END>>>`
   const sections = noteSections(o.text)
-  // 同じ名前の見出しが複数ある時は、何番目かで決める。分からなければどの節の本文も渡さない（別の節を渡さない）。
-  const byQuote = o.selection?.heading !== undefined
-  const want = plainHeading((byQuote ? o.selection?.heading : o.section) ?? '')
-  const nth = byQuote ? o.selection?.headingNth : o.sectionNth
-  const same = want ? sections.filter((s) => s.title === want) : []
-  const nthOk = typeof nth === 'number' && Number.isInteger(nth) && nth >= 0 && nth < same.length
-  const ambiguous = same.length > 1 && !nthOk
-  const chosen = ambiguous ? undefined : same.length > 1 ? same[nth as number] : (same[0] ?? sections[0])
-  const title = ambiguous
-    ? `${want}（どれか分からないため節は渡していません）`
-    : same.length > 1
-      ? `${want}（${(nth as number) + 1}つ目）`
-      : (chosen?.title ?? '冒頭')
-  if (o.delivered && !updated && (o.delivered.full || (!ambiguous && o.delivered.sections.includes(title))))
+  // 節は「画面の何番目の見出しか」で決める。画面の見出し一覧（指紋）がこの版と同じ時だけ使い、
+  // 違う・無い時はどの節の本文も渡さない（見出しの一覧だけ）。名前では選ばない（別の節を渡さない）。
+  const sig = sectionsSig(sections)
+  const byQuote = o.selection?.headingIndex !== undefined
+  const index = byQuote ? o.selection?.headingIndex : o.sectionIndex
+  const wantSig = byQuote ? o.selection?.headingsSig : o.headingsSig
+  const indexOk = typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < sections.length
+  const chosen = indexOk && wantSig === sig ? sections[index as number] : undefined
+  const unknown = sections.length > 0 && !chosen
+  let title: string | undefined
+  if (chosen) {
+    const same = sections.filter((s) => s.title === chosen.title)
+    title =
+      same.length > 1 ? `${chosen.title}（${same.indexOf(chosen) + 1}つ目）` : chosen.title || '（名前の無い見出し）'
+  } else if (!unknown) title = '冒頭'
+  if (o.delivered && !updated && (o.delivered.full || (title !== undefined && o.delivered.sections.includes(title))))
     return { input: sel ? join('') : o.question, scope: 'none' }
-  const fullInput = join(fullMemo)
-  if (bytes(o.text) <= FULL_MAX && bytes(fullInput) <= INPUT_MAX) return { input: fullInput, scope: 'full' }
+  if (bytes(o.text) <= FULL_MAX) {
+    const fullInput = join(fullMemo)
+    // 本文は全文を渡す大きさだが入力全体が大きすぎる時は、渡す範囲を黙って変えずに送らない（画面の表示と食い違わせない）。
+    if (bytes(fullInput) > INPUT_MAX) return { error: 'input_too_large' }
+    return { input: fullInput, scope: 'full' }
+  }
   const outline = cutBytes(sections.map((s) => `${'  '.repeat(s.level - 1)}- ${s.title}`).join('\n'), OUTLINE_MAX)
-  const part = ambiguous
-    ? ''
-    : cutBytes(escapeMarkers(chosen ? o.text.slice(chosen.start, chosen.end) : o.text), SECTION_MAX)
   const kb = Math.ceil(bytes(o.text) / 1024)
-  const memo = `${head}${o.path}（一部。全${kb}KBのうち、見出しの一覧と『${title}』の節だけ${updated ? '。前に渡した内容から新しくなりました' : ''}。残りは読んでいません。読んでいない所を読んだようには答えないでください）。${tail}\n<<<NOTE_BEGIN>>>\n【見出しの一覧】\n${outline}\n\n【節『${title}』】\n${part}\n<<<NOTE_END>>>`
+  const fresh = updated ? '。前に渡した内容から新しくなりました' : ''
+  const notRead = '残りは読んでいません。読んでいない所を読んだようには答えないでください'
+  if (unknown) {
+    const memo = `${head}${o.path}（一部。全${kb}KBのうち、見出しの一覧だけ。どの節を見ているか確かめられなかったため、節の本文は渡していません${fresh}。${notRead}）。${tail}\n<<<NOTE_BEGIN>>>\n【見出しの一覧】\n${outline}\n<<<NOTE_END>>>`
+    return { input: join(memo), scope: 'partial' }
+  }
+  const part = cutBytes(escapeMarkers(chosen ? o.text.slice(chosen.start, chosen.end) : o.text), SECTION_MAX)
+  const memo = `${head}${o.path}（一部。全${kb}KBのうち、見出しの一覧と『${title}』の節だけ${fresh}。${notRead}）。${tail}\n<<<NOTE_BEGIN>>>\n【見出しの一覧】\n${outline}\n\n【節『${title}』】\n${part}\n<<<NOTE_END>>>`
   return { input: join(memo), scope: 'partial', section: title }
 }
 
@@ -158,8 +198,8 @@ type Req = {
     version: string
     delivered: Delivered | undefined
     selection?: Selection
-    section?: string
-    sectionNth?: number
+    sectionIndex?: number
+    headingsSig?: string
   }
   sessionId: string
   runId?: string
@@ -175,13 +215,14 @@ export type SubmitBody = {
   version?: unknown
   text?: unknown
   selection?: unknown
-  section?: unknown
-  sectionNth?: unknown
+  sectionIndex?: unknown
+  headingsSig?: unknown
 }
 export type SubmitResult = { status: number; body: Record<string, unknown> }
 
 const RETRYABLE = new Set(['hermes_unavailable'])
-const nthValid = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < 1000
+const nthValid = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < 10000
+const sigValid = (s: unknown) => typeof s === 'string' && /^[0-9a-f]{16}$/.test(s)
 
 export function createNoteChat(deps: {
   hermes: NoteChatHermes
@@ -307,7 +348,9 @@ export function createNoteChat(deps: {
       return {
         messages: t ? t.messages.map((m) => ({ ...m })) : [],
         busy: !!busy,
-        delivered: t?.delivered ? { full: t.delivered.full, sections: [...t.delivered.sections] } : null,
+        delivered: t?.delivered
+          ? { version: t.delivered.version, full: t.delivered.full, sections: [...t.delivered.sections] }
+          : null,
       }
     },
     get(requestId: string) {
@@ -323,24 +366,26 @@ export function createNoteChat(deps: {
       if (typeof x.text !== 'string' || !x.text.trim() || [...x.text].length > QUESTION_MAX) return bad
       let selection: Selection | undefined
       if (x.selection !== undefined) {
-        const s = x.selection as { text?: unknown; heading?: unknown; headingNth?: unknown }
+        const s = x.selection as { text?: unknown; heading?: unknown; headingIndex?: unknown; headingsSig?: unknown }
         if (!s || typeof s !== 'object' || typeof s.text !== 'string' || !s.text.trim()) return bad
         if (s.heading !== undefined && (typeof s.heading !== 'string' || [...s.heading].length > HEADING_MAX))
           return bad
-        if (s.headingNth !== undefined && !nthValid(s.headingNth)) return bad
+        if (s.headingIndex !== undefined && !nthValid(s.headingIndex)) return bad
+        if (s.headingsSig !== undefined && !sigValid(s.headingsSig)) return bad
         selection = {
           text: [...s.text].slice(0, SELECTION_MAX).join(''),
           ...(typeof s.heading === 'string' && s.heading.trim() ? { heading: s.heading.trim() } : {}),
-          ...(typeof s.headingNth === 'number' ? { headingNth: s.headingNth } : {}),
+          ...(typeof s.headingIndex === 'number' ? { headingIndex: s.headingIndex } : {}),
+          ...(typeof s.headingsSig === 'string' ? { headingsSig: s.headingsSig } : {}),
         }
       }
-      if (x.section !== undefined && (typeof x.section !== 'string' || [...x.section].length > HEADING_MAX)) return bad
-      const section = typeof x.section === 'string' ? x.section : undefined
-      if (x.sectionNth !== undefined && !nthValid(x.sectionNth)) return bad
-      const sectionNth = typeof x.sectionNth === 'number' ? x.sectionNth : undefined
+      if (x.sectionIndex !== undefined && !nthValid(x.sectionIndex)) return bad
+      if (x.headingsSig !== undefined && !sigValid(x.headingsSig)) return bad
+      const sectionIndex = typeof x.sectionIndex === 'number' ? x.sectionIndex : undefined
+      const sig = typeof x.headingsSig === 'string' ? x.headingsSig : undefined
       const text = x.text.trim()
       const hash = createHash('sha256')
-        .update(JSON.stringify([x.path, x.version, text, selection ?? null, section ?? null, sectionNth ?? null]))
+        .update(JSON.stringify([x.path, x.version, text, selection ?? null, sectionIndex ?? null, sig ?? null]))
         .digest('hex')
       const existing = requests.get(x.requestId)
       if (existing) {
@@ -359,9 +404,11 @@ export function createNoteChat(deps: {
             text: again.note.text,
             delivered: b.delivered,
             selection: b.selection,
-            section: b.section,
-            sectionNth: b.sectionNth,
+            sectionIndex: b.sectionIndex,
+            headingsSig: b.headingsSig,
           })
+          // 同じ版・同じ材料なので最初と同じ結果になる（念のため、作れなければ送らない）。
+          if ('error' in rebuilt) return { status: 413, body: { error: rebuilt.error } }
           start(existing, rebuilt.input)
           logLine('retried', existing.message.scope, bytes(rebuilt.input), !!existing.message.quote)
           return { status: 202, body: view(existing) }
@@ -409,9 +456,13 @@ export function createNoteChat(deps: {
         text: read.note.text,
         delivered: t.delivered,
         selection,
-        section,
-        sectionNth,
+        sectionIndex,
+        headingsSig: sig,
       })
+      if ('error' in built) {
+        logLine(built.error, 'none', 0, !!selection)
+        return { status: 413, body: { error: built.error } }
+      }
       const delivers: Delivered | undefined =
         built.scope === 'full'
           ? { version: read.note.version, full: true, sections: [] }
@@ -421,7 +472,7 @@ export function createNoteChat(deps: {
                 full: false,
                 sections: [
                   ...(t.delivered && t.delivered.version === read.note.version ? t.delivered.sections : []),
-                  built.section ?? '',
+                  ...(built.section ? [built.section] : []),
                 ],
               }
             : undefined
@@ -447,7 +498,14 @@ export function createNoteChat(deps: {
         message,
         path: x.path,
         hash,
-        build: { question: text, version: read.note.version, delivered: t.delivered, selection, section, sectionNth },
+        build: {
+          question: text,
+          version: read.note.version,
+          delivered: t.delivered,
+          selection,
+          sectionIndex,
+          headingsSig: sig,
+        },
         sessionId: t.sessionId,
         delivers,
       }

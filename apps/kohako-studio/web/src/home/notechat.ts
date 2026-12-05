@@ -58,11 +58,38 @@ export function afterSendResponse(
   return sent.path === now.path && sent.nav === now.nav ? 'show' : 'drop'
 }
 
-/** 同じ名前の見出しのうち何番目か（0 から）。BFF が同名の見出しから節を選ぶのに使う。 */
-export function headingNth(texts: (string | undefined)[], i: number): number {
-  const norm = (t: string | undefined) => (t ?? '').replace(/\s+/g, ' ').trim()
-  const want = norm(texts[i])
-  return texts.slice(0, i).filter((t) => norm(t) === want).length
+/**
+ * 見出し一覧の指紋（BFF の note-chat.ts headingsSig と同じ計算）。文字と数字だけを残して比べる。
+ * BFF は、送った指紋がその版の見出し一覧と同じ時だけ「何番目の見出しか」で節を選ぶ（違えばどの節の本文も渡さない）。
+ */
+export function headingKey(text: string): string {
+  return text.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '')
+}
+export function headingsSig(titles: string[]): string {
+  const str = `${titles.length}\u0001${titles.map(headingKey).join('\u0001')}`
+  let h1 = 0xdeadbeef,
+    h2 = 0x41c6ce57
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 2654435761)
+    h2 = Math.imul(h2 ^ ch, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
+}
+
+/**
+ * もう一度送る: 失敗を出したノート・移動の回数と今が同じで、送った依頼が今のノートのものの時だけ、その依頼を送り直す。
+ * 返事待ちの間に別のノートへ移った後に届いた失敗で、移った先から前のノートの依頼を送らない。
+ */
+export function mayResend<P extends { path: string }>(
+  failedAt: { path: string; nav: number } | null,
+  payload: P | null,
+  now: { path: string | undefined; nav: number },
+): P | null {
+  if (!failedAt || !payload || payload.path !== failedAt.path) return null
+  return afterSendResponse(failedAt, now) === 'show' ? payload : null
 }
 
 /** 読み直して送る: 押した時に決めたもの（ノート・移動の回数・質問・引用・節）。 */
@@ -71,8 +98,8 @@ export type ResendSnap = {
   nav: number
   text: string
   quote?: Quote
-  section?: string
-  sectionNth?: number
+  sectionIndex?: number
+  headingsSig?: string
 }
 /**
  * 読み直して送る: 読み直し（非同期）の後に送ってよいか、送るなら何を送るか。
@@ -83,7 +110,15 @@ export function resendAfterReload(
   snap: ResendSnap | null,
   now: { path: string | undefined; nav: number; current: { path: string; version: string } | null; bodyText: string },
 ):
-  | { ok: true; path: string; version: string; text: string; selection?: Quote; section?: string; sectionNth?: number }
+  | {
+      ok: true
+      path: string
+      version: string
+      text: string
+      selection?: Quote
+      sectionIndex?: number
+      headingsSig?: string
+    }
   | { ok: false; reason: 'moved' | 'quote' | 'empty' } {
   if (!snap || now.nav !== snap.nav || now.path !== snap.path || now.current?.path !== snap.path)
     return { ok: false, reason: 'moved' }
@@ -95,8 +130,8 @@ export function resendAfterReload(
     version: now.current.version,
     text: snap.text,
     ...(snap.quote ? { selection: snap.quote } : {}),
-    ...(snap.section
-      ? { section: snap.section, ...(snap.sectionNth !== undefined ? { sectionNth: snap.sectionNth } : {}) }
+    ...(snap.sectionIndex !== undefined && snap.headingsSig
+      ? { sectionIndex: snap.sectionIndex, headingsSig: snap.headingsSig }
       : {}),
   }
 }
@@ -105,12 +140,17 @@ const kb = (bytes: number) => Math.max(1, Math.round(bytes / 1024))
 /** 渡すものの 1 行（仕様「画面」）。 */
 export function consultScopeLine(o: {
   bytes: number
-  delivered: { full: boolean; sections: string[] } | null
+  delivered: { version?: string; full: boolean; sections: string[] } | null
   quote: boolean
+  /** 画面のノートの版。渡し済みの版と違えば、渡し済みとは扱わない（BFF が新しい本文を渡すため）。 */
+  version: string | undefined
 }): string {
-  if (o.delivered?.full) return 'ノートの本文は渡し済みです。次からは質問と選んだ所だけを渡します。'
-  if (o.delivered)
-    return `見出しの一覧と『${o.delivered.sections[o.delivered.sections.length - 1] ?? ''}』の節は渡し済みです。ほかの節を見て送ると、その節を新しく渡します。`
+  const d = o.delivered?.version && o.delivered.version === o.version ? o.delivered : null
+  if (d?.full) return 'ノートの本文は渡し済みです。次からは質問と選んだ所だけを渡します。'
+  if (d && d.sections.length === 0)
+    return '見出しの一覧は渡し済みです。送る時に見ている節を確かめられれば、その節を新しく渡します。'
+  if (d)
+    return `見出しの一覧と『${d.sections[d.sections.length - 1]}』の節は渡し済みです。ほかの節を見て送ると、その節を新しく渡します。`
   if (o.bytes > 48_000)
     return `長いノートです（${kb(o.bytes)} KB）。渡すのは、見出しの一覧と、いま見ている節だけです。ほかの節について聞く時は、その節を開いてから送ってください。`
   return `送信すると コハコへ渡るもの: このノートの本文（全文・${kb(o.bytes)} KB）${o.quote ? '／選んだ所' : ''}／質問。送信するまで、何も渡しません。`
@@ -128,6 +168,8 @@ export function consultFailure(status: number, error: string): { text: string; a
   if (status === 429 || error === 'busy') return { text: '前の相談の返事を待っています', action: 'none' }
   if (status === 404 || error === 'not_found') return { text: 'ノートが見つかりません', action: 'none' }
   if (error === 'note_too_large') return { text: '大きいノートのため、送っていません', action: 'none' }
+  if (error === 'input_too_large')
+    return { text: '質問と選んだ所が長いため、送っていません。選ぶ所を短くしてください。', action: 'none' }
   if (error === 'cancelled') return { text: '止めました', action: 'none' }
   if (error === 'tool_blocked')
     return {
@@ -141,7 +183,7 @@ export function consultFailure(status: number, error: string): { text: string; a
 }
 
 type Call = (path: string, init?: RequestInit) => Promise<{ status: number; data: Record<string, unknown> | null }>
-export type Quote = { text: string; heading?: string; headingNth?: number }
+export type Quote = { text: string; heading?: string; headingIndex?: number; headingsSig?: string }
 type Message = {
   requestId: string
   text: string
@@ -152,15 +194,19 @@ type Message = {
   scope?: 'full' | 'partial' | 'none'
   section?: string
 }
-type Thread = { messages: Message[]; busy: boolean; delivered: { full: boolean; sections: string[] } | null }
+type Thread = {
+  messages: Message[]
+  busy: boolean
+  delivered: { version?: string; full: boolean; sections: string[] } | null
+}
 type Payload = {
   requestId: string
   path: string
   version: string
   text: string
   selection?: Quote
-  section?: string
-  sectionNth?: number
+  sectionIndex?: number
+  headingsSig?: string
 }
 const SUGGESTIONS = ['要点を 3 つで', '決める事を並べて', '分かりにくい所は？']
 const post = (body: unknown): RequestInit => ({
@@ -258,13 +304,14 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     st = initialConsult(),
     path: string | undefined,
     thread: Thread = { messages: [], busy: false, delivered: null },
-    pending: { requestId: string; path: string; epoch: number } | null = null,
+    pending: { requestId: string; path: string; nav: number; epoch: number } | null = null,
     lastPayload: Payload | null = null,
     alertAction: 'reload' | 'resend' | 'none' = 'none',
     localNote = '',
     selection: Quote | null = null,
     nav = 0, // ノートを替えた・閉じた回数（読み直して送るの間の移動を見る）
-    reloadFor: { path: string; nav: number } | null = null // 書き換わりの警告を出したノートと移動の回数
+    reloadFor: { path: string; nav: number } | null = null, // 書き換わりの警告を出したノートと移動の回数
+    resendFor: { path: string; nav: number } | null = null // 「もう一度送る」を出したノートと移動の回数
   const drafts = new Map<string, { text: string; quote?: Quote }>()
   const draft = () => (path ? (drafts.get(path) ?? { text: '' }) : { text: '' })
   function remember() {
@@ -288,6 +335,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     alert.hidden = true
     alertAction = 'none'
     reloadFor = null
+    resendFor = null
   }
   function render() {
     const cur = preview.current()
@@ -296,7 +344,12 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     preview.panel.classList.toggle('consult-open', !panel.hidden)
     if (panel.hidden) return
     const d = draft()
-    scope.textContent = consultScopeLine({ bytes: cur?.bytes ?? 0, delivered: thread.delivered, quote: !!d.quote })
+    scope.textContent = consultScopeLine({
+      bytes: cur?.bytes ?? 0,
+      delivered: thread.delivered,
+      quote: !!d.quote,
+      version: cur?.version,
+    })
     quoteBox.hidden = !d.quote
     quoteHead.textContent = d.quote?.heading ? `選んだ所（${d.quote.heading}）` : '選んだ所'
     quoteText.textContent = d.quote ? d.quote.text.slice(0, 200) + (d.quote.text.length > 200 ? '…' : '') : ''
@@ -321,13 +374,16 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
         md.append(renderMarkdown(m.reply.text))
         a.append(md)
         const part = m.scope === 'partial' || (thread.delivered && !thread.delivered.full)
+        const sec = m.section ?? (m.scope === 'partial' ? undefined : thread.delivered?.sections.at(-1))
         a.append(
           h(
             'p',
             'nc-basis',
-            part
-              ? `見出しの一覧と『${m.section ?? thread.delivered?.sections.at(-1) ?? ''}』の節だけを見て答えました`
-              : 'ノートの本文と選んだ所だけを見て答えました',
+            !part
+              ? 'ノートの本文と選んだ所だけを見て答えました'
+              : sec
+                ? `見出しの一覧と『${sec}』の節だけを見て答えました`
+                : '見出しの一覧だけを見て答えました',
           ),
         )
       }
@@ -355,19 +411,15 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     Array.from(
       preview.body.querySelectorAll<HTMLElement>('.np-md h1,.np-md h2,.np-md h3,.np-md h4,.np-md h5,.np-md h6'),
     )
-  /** 見出しの文字と、同じ名前の見出しのうち何番目か。 */
-  const headingAt = (els: HTMLElement[], i: number): { section: string; sectionNth: number } | undefined => {
-    const text = els[i]?.textContent?.trim()
-    if (!text) return undefined
-    return {
-      section: text.slice(0, 200),
-      sectionNth: headingNth(
-        els.map((e) => e.textContent ?? undefined),
-        i,
-      ),
-    }
-  }
-  function topHeading(): { section: string; sectionNth: number } | undefined {
+  /**
+   * 画面の見出しのうち何番目か（0 から）と、その時の見出し一覧の指紋。名前では選ばせない
+   * （BFF は番号と指紋で節を選び、指紋がその版と合わなければどの節の本文も渡さない）。
+   */
+  const headingAt = (els: HTMLElement[], i: number): { sectionIndex: number; headingsSig: string } | undefined =>
+    i >= 0 && i < els.length
+      ? { sectionIndex: i, headingsSig: headingsSig(els.map((e) => e.textContent ?? '')) }
+      : undefined
+  function topHeading(): { sectionIndex: number; headingsSig: string } | undefined {
     const top = preview.body.getBoundingClientRect().top
     const els = headingEls()
     let found = -1
@@ -389,11 +441,16 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       if (r.status === 200 && r.data?.status === 'pending') continue
       if (r.status === 0 || r.status >= 500) continue
       const ok = r.status === 200 && r.data?.status === 'done'
+      const sentAt = { path: pending.path, nav: pending.nav }
       pending = null
       step({ type: ok ? 'reply' : 'failed', epoch })
-      if (!ok) {
+      // 返事待ちの間に別のノートへ移った（閉じた・戻ってきた）後なら、移った先に「もう一度送る」を出さない。
+      if (!ok && afterSendResponse(sentAt, { path, nav }) === 'show') {
         const f = consultFailure(200, r.status === 200 ? String(r.data?.error ?? '') : 'delivery_unconfirmed')
-        if (f.action === 'resend') showAlert(f.text, 'resend')
+        if (f.action === 'resend') {
+          showAlert(f.text, 'resend')
+          resendFor = sentAt
+        }
       }
       await loadThread()
       return
@@ -419,7 +476,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       } else
         drafts.set(payload.path, { text: payload.path === path ? input.value : (drafts.get(payload.path)?.text ?? '') })
       if (r.data?.status === 'pending') {
-        pending = { requestId: payload.requestId, path: payload.path, epoch }
+        pending = { requestId: payload.requestId, path: payload.path, nav: sentAt.nav, epoch }
         void poll(payload.requestId, epoch)
       } else step({ type: r.data?.status === 'done' ? 'reply' : 'failed', epoch })
       await loadThread()
@@ -436,6 +493,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       step({ type: 'failed', epoch })
       const f = consultFailure(r.status, error)
       showAlert(f.text, f.action === 'resend' ? 'resend' : 'none')
+      if (f.action === 'resend') resendFor = sentAt
     }
     render()
   }
@@ -483,10 +541,15 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     render()
   })
   alertGo.addEventListener('click', async () => {
-    if (alertAction === 'resend' && lastPayload) {
-      // もう一度送る: 同じ質問を同じ番号で（BFF が同じ依頼として扱う）。
+    if (alertAction === 'resend') {
+      // もう一度送る: 同じ質問を同じ番号で（BFF が同じ依頼として扱う）。失敗を出したノートで、移っていない時だけ。
+      const again = mayResend(resendFor, lastPayload, { path, nav })
+      if (!again) {
+        hideAlert()
+        return render()
+      }
       if (!step({ type: 'send', hasText: true, busy: thread.busy || !!pending })) return render()
-      void submit(lastPayload)
+      void submit(again)
       return
     }
     if (alertAction !== 'reload') return
@@ -568,14 +631,21 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
   openBtn.addEventListener('click', openPanel)
   closeBtn.addEventListener('click', closePanel)
   // 選んだ所を聞く: 本文の中の選択だけ。押しても送らない（欄を開いて引用を入れるだけ）。
-  const headingOf = (node: Node): { heading: string; headingNth: number } | undefined => {
+  const headingOf = (node: Node): { heading?: string; headingIndex: number; headingsSig: string } | undefined => {
     const els = headingEls()
     let found = -1
     els.forEach((el, i) => {
       if (el.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING || el.contains(node)) found = i
     })
     const at = found < 0 ? undefined : headingAt(els, found)
-    return at ? { heading: at.section, headingNth: at.sectionNth } : undefined
+    if (!at) return undefined
+    // 見出しの名前は表示（引用の欄・メモの「節:」）にだけ使う。
+    const label = els[found]?.textContent?.trim()
+    return {
+      ...(label ? { heading: [...label].slice(0, 200).join('') } : {}),
+      headingIndex: at.sectionIndex,
+      headingsSig: at.headingsSig,
+    }
   }
   const phone = () => window.matchMedia('(max-width:720px)').matches
   function onSelection() {
