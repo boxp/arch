@@ -35,7 +35,9 @@ export const HOME_ENTRY = '［家からの発言］'
 export const VIAS = ['text', 'voice', 'candidate', 'choice', 'realtime', 'ring'] as const
 export type Via = (typeof VIAS)[number]
 /** origin: どの入口から来たか。認証した principal から BFF が決める（端末の自己申告は使わない）。無ければ家。 */
-export type Input = { requestId: string; expiresAt: number; origin?: 'g2'; via?: Via } & (
+/** evenai: BOXP-1040 TD-02 の Even AI の adapter（principal evenai）から来た依頼。Even 専用の session で動き、家の履歴には残さない。 */
+export type Origin = 'g2' | 'evenai'
+export type Input = { requestId: string; expiresAt: number; origin?: Origin; via?: Via } & (
   | {
       kind: 'text'
       text: string
@@ -60,7 +62,7 @@ type Entry = {
   payloadHash: string
   text?: string
   /** BOXP-657: 眼鏡から来た依頼だけに付く。欄の無い項目（既存の保存データを含む）は家。 */
-  origin?: 'g2'
+  origin?: Origin
   via?: Via
   status: 'pending' | 'done' | 'failed' | 'unknown'
   reply?: { text: string; at: number; views?: View[]; choices?: Choice[] }
@@ -230,8 +232,10 @@ export function createConversation({
       sessionStartedAt,
       lastUse,
       lastExchange: persistedExchange,
+      // BOXP-1040: Even 発（resume 付き）は本文・返信の文脈を保存しない点は通知返信と同じだが、家の画面からの承認・停止を
+      // 再起動後も続けるため、追跡に要る項目（runId・session 等）と resume の印は保存する（復元で同じ run を見続ける）。
       entries: [...entries.values()]
-        .filter((e) => !e.resume)
+        .filter((e) => !e.resume || e.origin === 'evenai')
         .map(
           ({
             requestId,
@@ -250,6 +254,7 @@ export function createConversation({
             visit,
             origin,
             via,
+            resume,
           }) => ({
             requestId,
             payloadHash,
@@ -267,6 +272,7 @@ export function createConversation({
             ...(origin ? { origin } : {}),
             ...(via ? { via } : {}),
             ...(cancelRequested ? { cancelRequested: true as const } : {}),
+            ...(resume ? { resume: true as const } : {}),
           }),
         ),
     }
@@ -287,7 +293,7 @@ export function createConversation({
           ...(input.kind === 'text' && input.views ? ['views'] : []),
           ...(input.kind === 'text' && input.attachments?.length ? [input.attachments.map((x) => x.meta.id)] : []),
           // 家の依頼の hash は変えない（配備をまたいでも同じ依頼と判定できる）。別の入口から同じ requestId が来たら 409。
-          ...(input.origin === 'g2' ? ['origin:g2'] : []),
+          ...(input.origin ? [`origin:${input.origin}`] : []),
         ]),
       )
       .digest('hex')
@@ -537,7 +543,13 @@ export function createConversation({
       input: Input,
       instructions: string,
       onSettled?: (status: 'done' | 'failed' | 'unknown') => void,
-      resume?: { sessionId: string; idempotencyKey: string; runId?: string; onRun?: (runId: string) => void },
+      resume?: {
+        /** 関数なら、6 時間無操作による session の更新を済ませた後の開始時刻から決める（BOXP-1040 の Even 専用 session）。 */
+        sessionId: string | ((sessionStartedAt: number) => string)
+        idempotencyKey: string
+        runId?: string
+        onRun?: (runId: string) => void
+      },
       restored?: Entry,
     ): Entry | { error: 'request_conflict' | 'busy' } {
       const existing = restored ? undefined : this.check(input)
@@ -574,7 +586,9 @@ export function createConversation({
           ? resume
             ? `kohako-visit-r-${createHash('sha256').update(resume.idempotencyKey).digest('hex').slice(0, 24)}`
             : `kohako-visit-${now().toString(36)}${randomBytes(6).toString('hex')}`
-          : (resume?.sessionId ?? `${prefix}-${sessionStartedAt.toString(36)}`),
+          : typeof resume?.sessionId === 'function'
+            ? resume.sessionId(sessionStartedAt)
+            : (resume?.sessionId ?? `${prefix}-${sessionStartedAt.toString(36)}`),
         resume: !!resume && !isVisit,
       }
       entries.set(input.requestId, entry)

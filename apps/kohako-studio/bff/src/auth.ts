@@ -7,6 +7,8 @@ import type { JwksProvider } from './jwks.js'
 const audience = 'kohako-bff-verifier'
 export const G2_TOKEN_AUDIENCE = 'kohako-bff-g2'
 export const G2_OWNER_HEADER = 'x-kohako-owner-assertion'
+/** BOXP-1040 TD-02（CD-10）: Even AI の adapter（kohako-evenai）の Pod token の audience。 */
+export const EVENAI_TOKEN_AUDIENCE = 'kohako-bff-evenai'
 const saPath = '/var/run/secrets/kubernetes.io/serviceaccount'
 type Review = { status?: { authenticated?: boolean; user?: { username?: string }; audiences?: string[] } }
 async function tokenReview(token: string, audience: string): Promise<Review> {
@@ -71,12 +73,18 @@ export function createAuth(options: {
   g2Enabled?: boolean
   g2Username?: string
   g2Audience?: string
+  /**
+   * BOXP-1040 TD-02（CD-10）: Even AI の adapter 用 principal。username が空なら無効。
+   * Pod の token だけで通す（依頼開始の本人確認は WARP の Owner identity と接続 token で adapter までに済む）。
+   * 開ける route は app.ts の evenaiRoute（送信と自分の依頼の読み取りだけ。承認・停止は家の画面だけ）。
+   */
+  evenaiUsername?: string
   review?: (token: string, audience: string) => Promise<Review>
 }) {
   const cache = new Map<string, number>()
   return async (
     headers: import('node:http').IncomingHttpHeaders,
-  ): Promise<'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | null> => {
+  ): Promise<'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai' | null> => {
     const jwt = headers['cf-access-jwt-assertion']
     if (typeof jwt === 'string') {
       const result = await verifyAccessJwt(jwt, { ...options, now: options.now })
@@ -98,6 +106,7 @@ export function createAuth(options: {
           options.g2Username,
           options.g2Enabled && !!options.g2Username && !!options.g2Audience,
         ],
+        ['evenai', EVENAI_TOKEN_AUDIENCE, options.evenaiUsername, !!options.evenaiUsername],
       ] as const
     ).filter((p) => p[3])
     // Pod の確認は 60 秒使い回すが、本人の証明は依頼ごとに確かめる（期限切れ・別 AUD・本人以外はその場で拒否）。

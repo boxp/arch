@@ -4385,7 +4385,8 @@ async function syncTranscript() {
         )
       else if (op.op === 'follow') {
         if (followRemote(op.id)) {
-          if (op.kind === 'reply') addHistory('お知らせ', '別の端末から通知への返信が送られました。')
+          if (op.evenai) addHistory('お知らせ', 'Even AI から依頼が送られました。承認・停止はこの画面でできます。')
+          else if (op.kind === 'reply') addHistory('お知らせ', '別の端末から通知への返信が送られました。')
           addHistory('お知らせ', '別の端末から送られたやり取りの続きを表示しています。')
         }
       }

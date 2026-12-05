@@ -57,7 +57,22 @@ export const ownerTaskInstructions =
  */
 export const g2Instructions =
   'この発言は、Access 認証された Owner が眼鏡（Even G2）から送ったものです。Telegram と同等の公式指示窓口で、家（kohako-home）の画面と同じ会話に続きます（家での発言と返答はこの会話の履歴にあり、この返答は家の画面にも全文で出ます）。開発作業は Obsidian Task Board skill に依頼し、Kohako 自身はコードを書きません。Task Board の操作は「bb /opt/data/skills/note-taking/obsidian-task-board/bin/task-board.bb」を使います（list・show・create・update・append-note・request-codex は、この発言での Owner の依頼どおりなら会話での確認も許可画面もなしで実行してよい。書式は create --title "…" / update BOXP-N --lane "In Progress" / append-note BOXP-N --note "…" / request-codex BOXP-N --lane Ready --note "…" で、--help で調べない。値は引用符で囲み、$・`・\\ は使わず、--*-file・workdir・background も使わない。delete とその他の操作は 1 操作ずつ短いコマンドで、眼鏡の許可画面に全文が出せない長いものは実行できません）。この発言の turn で使える道具は眼鏡の範囲（読み取りと Task Board 操作、短いコマンドは許可画面）だけで、家の画面の機能（図表・画像・位置・現場）は使えません。メール、merge 等その他の外部に影響する操作の前に具体的な操作を示し、Owner の明示的な返答を得てください。ツール承認は許可画面でのみ行います。Owner の「はい」「いいえ」や選択肢への返答は会話の返答であり、ツール承認ではありません。Owner に複数の案から選んでもらう時は、行頭に「A：案」「B：案」の形で 2〜6 個を短く並べると選択肢として表示されます。眼鏡では小さな画面を頁送りで読むので、結論を先に書いてください。日本語で答えてください。'
-type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop'
+/**
+ * BOXP-1040 TD-02（A'、CD-10）: Even AI（Even G2 標準アプリの Custom Agent）から adapter 経由で来た発言に足す指示。
+ * 道具の範囲は家と同じ（Hermes plugin の kohako-web-* の規則）。ここは説明だけで、権限の判定には使わない。
+ */
+export const evenaiInstructions =
+  ' この発言は、本人が Even G2 の Even AI（Custom Agent）から送ったものです。家の画面とは別の会話で、返答は眼鏡の小さな画面に文字だけで出ます。図表・画像・リンクは使わず、結論を先に短く平文で答えてください。操作の承認は家（kohako-home）の画面でだけ行われ、Even AI からは承認も停止もできません。承認が要る操作の前には、何をするかを具体的に示してください。'
+type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai'
+/**
+ * BOXP-1040 TD-02（CD-10）: principal evenai が使える route。送信と、自分（Even）の依頼の読み取りだけ。
+ * 承認・停止・履歴・その他は 403（承認と停止は本人認証済みの家の画面でだけ）。
+ */
+export function evenaiRoute(method: string | undefined, route: string): boolean {
+  if (method === 'GET') return /^requests\/[A-Za-z0-9-]{8,64}$/.test(route)
+  return method === 'POST' && route === 'messages'
+}
+const EVENAI_MESSAGE_KEYS = ['requestId', 'kind', 'text', 'expiresAt']
 /** BOXP-657: principal g2 が使える route（設計 shared-backend-redesign §4-1）。ここに無いものは 403。受信箱は段3 で足す。 */
 export function g2Route(method: string | undefined, route: string, mode: 'read' | 'write' | undefined): boolean {
   if (!mode) return false
@@ -132,13 +147,15 @@ export function createApp(opts: {
   const view = (
     e: NonNullable<ReturnType<NonNullable<typeof conversations>['owner']['get']>>,
     conv?: NonNullable<typeof conversations>['owner'],
+    principal?: Principal,
   ) => {
     const activity = e.visit ? undefined : e.activity?.snapshot()
     return {
       ...(activity ? { activity } : {}),
       ...(e.visit ? { visit: { place: e.visit.place, steps: e.visit.steps } } : {}),
       requestId: e.requestId,
-      origin: e.origin ?? 'home',
+      // BOXP-1040: 眼鏡の契約（g2-v1）は home/g2 だけ。Even 発は眼鏡からは「眼鏡発でない＝家」として見せる。
+      origin: principal === 'g2' && e.origin === 'evenai' ? 'home' : (e.origin ?? 'home'),
       ...(e.via ? { via: e.via } : {}),
       status: awaitingApproval(e) ? 'approval' : e.status,
       ...(e.reply ? { reply: e.reply } : {}),
@@ -174,7 +191,7 @@ export function createApp(opts: {
       const conv =
           principal === 'notifier' || principal === 'telop'
             ? undefined
-            : conversations?.[principal === 'g2' ? 'owner' : principal],
+            : conversations?.[principal === 'g2' || principal === 'evenai' ? 'owner' : principal],
         base = '/kohako/api/v1/'
       if (!path.startsWith(base)) return json(404, { error: 'not_found' })
       const route = path.slice(base.length)
@@ -208,6 +225,15 @@ export function createApp(opts: {
         const shape = route.replace(/^(requests|notifications)\/[^/]+/, '$1/:id')
         console.log(
           `kohako_g2 ${/^[A-Z]{3,7}$/.test(method ?? '') ? method : 'other'} ${/^[a-z/:-]{1,60}$/.test(shape) ? shape : 'other'} ${allowed ? 'ok' : 'forbidden'}`,
+        )
+        if (!allowed) return json(403, { error: 'forbidden' })
+      }
+      // BOXP-1040 TD-02（CD-10）: Even AI の adapter は送信と自分の依頼の読み取りだけ。形と可否だけを記録する。
+      if (principal === 'evenai') {
+        const allowed = evenaiRoute(method, route)
+        const shape = route.replace(/^requests\/[^/]+/, 'requests/:id')
+        console.log(
+          `kohako_evenai ${/^[A-Z]{3,7}$/.test(method ?? '') ? method : 'other'} ${/^[a-z/:-]{1,60}$/.test(shape) ? shape : 'other'} ${allowed ? 'ok' : 'forbidden'}`,
         )
         if (!allowed) return json(403, { error: 'forbidden' })
       }
@@ -726,7 +752,12 @@ export function createApp(opts: {
       if (method === 'GET' && route === 'me') return json(200, { authenticated: true })
       if (method === 'GET' && route === 'conversation/transcript') {
         if (!conv) return json(503, { error: 'conversation_disabled' })
-        const transcript = conv.transcript()
+        const full = conv.transcript()
+        // BOXP-1040: 眼鏡の契約（g2-v1）は home/g2 だけ。進行中の Even 発の依頼は眼鏡には「家」として見せる。
+        const transcript =
+          principal === 'g2' && full.active?.origin === 'evenai'
+            ? { ...full, active: { ...full.active, origin: 'home' as const } }
+            : full
         return json(
           200,
           new URL(req.url ?? '/', 'http://localhost').searchParams.get('rev') === transcript.rev
@@ -763,8 +794,12 @@ export function createApp(opts: {
       const match = /^requests\/([A-Za-z0-9-]{8,64})(\/cancel)?$/.exec(route)
       if (match && conv && ((method === 'GET' && !match[2]) || (method === 'POST' && match[2]))) {
         const entry = conv.get(match[1])
-        if (!entry) return json(404, { error: 'unknown_request' })
-        if (!match[2]) return json(200, view(entry, conv))
+        // BOXP-1040: Even AI の adapter は自分（Even）の依頼だけを読める（家・眼鏡の会話は読ませない）。
+        if (!entry || (principal === 'evenai' && entry.origin !== 'evenai'))
+          return json(404, { error: 'unknown_request' })
+        if (!match[2]) return json(200, view(entry, conv, principal))
+        // BOXP-1040 CD-10: Even 発の依頼の停止は家の画面（本人）だけ。
+        if (entry.origin === 'evenai' && principal !== 'owner') return json(403, { error: 'forbidden' })
         const result = await conv.cancel(match[1])
         return result === 'not_pending'
           ? json(409, { error: 'not_pending' })
@@ -828,6 +863,9 @@ export function createApp(opts: {
         // BOXP-657: 眼鏡から許可できるのは眼鏡から出した依頼だけ。家発の依頼は、全文を出せない眼鏡では拒否しかできない。
         if (principal === 'g2' && conv.get(x.requestId)?.origin !== 'g2' && x.choice !== 'deny')
           return json(403, { error: 'forbidden' })
+        // BOXP-1040 CD-10: Even 発の依頼の承認・拒否は家の画面（本人）だけ。
+        if (conv.get(x.requestId)?.origin === 'evenai' && principal !== 'owner')
+          return json(403, { error: 'forbidden' })
         if (
           (x.choice !== 'once' && x.choice !== 'deny') ||
           typeof x.approvalId !== 'string' ||
@@ -849,6 +887,12 @@ export function createApp(opts: {
         (x.kind !== 'text' ||
           !Object.keys(x).every((k) => G2_MESSAGE_KEYS.includes(k)) ||
           (x.via !== undefined && !VIAS.includes(x.via as Via)))
+      )
+        return json(400, { error: 'invalid' })
+      // BOXP-1040: Even AI の adapter も確定した文字 1 件だけ（入口の種類 via も持たない）。
+      if (
+        principal === 'evenai' &&
+        (x.kind !== 'text' || !Object.keys(x).every((k) => EVENAI_MESSAGE_KEYS.includes(k)))
       )
         return json(400, { error: 'invalid' })
       if (x.kind === 'visit' && principal !== 'owner') return json(403, { error: 'forbidden' })
@@ -917,7 +961,9 @@ export function createApp(opts: {
           ...(x.views === true ? { views: true } : {}),
           ...(principal === 'g2'
             ? { origin: 'g2' as const, ...(x.via === undefined ? {} : { via: x.via as Via }) }
-            : {}),
+            : principal === 'evenai'
+              ? { origin: 'evenai' as const }
+              : {}),
         }
       else if (
         x.kind === 'touch' &&
@@ -957,11 +1003,23 @@ export function createApp(opts: {
         input = { ...input, note: locationNote(location, now()) }
       // 参照の取得を待つ間に期限が切れた発言は Hermes へ渡さない（待つ前の確認だけでは足りない）。
       if (x.expiresAt <= now()) return json(410, { error: 'expired' })
-      const entry = conv.submit(
-        input,
-        principal === 'owner' && input.kind === 'text' ? turnInstructions + ownerTaskInstructions : turnInstructions,
-      )
-      return 'payloadHash' in entry ? json(202, view(entry, conv)) : json(entry.error === 'busy' ? 429 : 409, entry)
+      // BOXP-1040 TD-02（A'、CD-10）: Even 発は家と同じ道具の規則（kohako-web-*）で、家の履歴と混ざらない Even 専用の session に送る。
+      // Idempotency-Key を固定するので、同じ requestId の再送は Hermes で同じ run になる。承認・停止は家の画面で（通知返信と同じ追跡）。
+      const entry =
+        input.origin === 'evenai'
+          ? conv.submit(input, studioInstructions + ownerTaskInstructions + evenaiInstructions, undefined, {
+              sessionId: (startedAt) => `kohako-web-evenai-${startedAt.toString(36)}`,
+              idempotencyKey: `kohako-evenai-${input.requestId}`,
+            })
+          : conv.submit(
+              input,
+              principal === 'owner' && input.kind === 'text'
+                ? turnInstructions + ownerTaskInstructions
+                : turnInstructions,
+            )
+      return 'payloadHash' in entry
+        ? json(202, view(entry, conv, principal))
+        : json(entry.error === 'busy' ? 429 : 409, entry)
     } catch {
       if (!res.headersSent) json(500, { error: 'internal_error' })
       else res.end()

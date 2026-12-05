@@ -57,6 +57,16 @@ export function readConfig(env: NodeJS.ProcessEnv) {
       g2Username.endsWith(':default'))
   )
     throw Error('invalid G2 configuration')
+  // BOXP-1040 TD-02（CD-10）: Even AI の adapter 用 principal evenai。未設定なら無効。
+  // 承認・停止は家の画面でだけ行うので、家の Access 設定がある時だけ有効にできる。default の SA では通さない。
+  const evenaiUsername = env.KOHAKO_EVENAI_USERNAME ?? ''
+  if (
+    evenaiUsername &&
+    (!team ||
+      !/^system:serviceaccount:[a-z0-9-]+:[a-z0-9-]+$/.test(evenaiUsername) ||
+      evenaiUsername.endsWith(':default'))
+  )
+    throw Error('invalid Even AI configuration')
   // BOXP-657 段2: 眼鏡発の turn の指示文にだけ添える参照（どちらも任意・未設定なら付けない＝今までと同じ指示文）。
   // KOHAKO_G2_BOARD_CONTEXT=summary で Board 要約、KOHAKO_G2_SHARED_CONTEXT=telegram-dm で本人の Telegram DM の直近（読むだけ）。
   const g2BoardContext = env.KOHAKO_G2_BOARD_CONTEXT || undefined,
@@ -80,6 +90,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     g2Mode: g2Mode as 'read' | 'write' | undefined,
     g2Audience,
     g2Username,
+    evenaiUsername,
     g2BoardContext: g2BoardContext === 'summary',
     g2SharedContext: g2SharedContext === 'telegram-dm',
     g2TelegramUserId,
