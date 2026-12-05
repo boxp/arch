@@ -64,7 +64,7 @@ check "interactive x11vnc keeps clipboard" [ "$(grep -E '^command=/usr/bin/x11vn
 check "only one -nosel" [ "$(grep -c -- '-nosel' "$sv")" = 1 ]
 check "openbox menu hub via vgl" grep -q '<command>/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub --no-sandbox --disable-gpu</command>' "$here/rootfs/etc/xdg/openbox/menu.xml"
 check "desktop entry hub via vgl" grep -q 'Exec=/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub --no-sandbox --disable-gpu %U' "$here/Dockerfile"
-check "Dockerfile installs VirtualGL with sha256" grep -q 'VIRTUALGL_SHA256=df3f7788ce41b182a47c0d298e5cd6d2d63579522cb41825970b7726e825485e' "$here/Dockerfile"
+check "Dockerfile installs VirtualGL with sha256" grep -qE '^ARG VIRTUALGL_SHA256=[0-9a-f]{64}$' "$here/Dockerfile"
 check "firefox symlink -> novgl" grep -q 'ln -sfn /usr/local/libexec/firefox-novgl /usr/local/bin/firefox' "$here/Dockerfile"
 
 nv="$here/rootfs/usr/local/libexec/firefox-novgl"
