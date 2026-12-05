@@ -1,16 +1,25 @@
+# BOXP-1014 (INC-10 C3): Even Terminal の接続トークンを Terraform の乱数に切り替えて交換する。
+# codex-workspace は環境変数 EVEN_TERMINAL_TOKEN として起動時に読むため、
+# ExternalSecret(1h) の同期後の次の Pod 起動から新しい値になる。
+# 値を変えるときは keepers の rotation を書き換える。
+resource "random_password" "even_terminal_token" {
+  length  = 48
+  special = false
+
+  keepers = {
+    rotation = "BOXP-1014-inc10"
+  }
+}
+
 resource "aws_ssm_parameter" "even_terminal_token" {
   name        = "/lolice/codex-workspace/even-terminal-token"
   description = "Even Terminal authentication token for the lolice Codex workspace"
   type        = "SecureString"
-  value       = "dummy-value-to-be-updated-manually"
+  value       = random_password.even_terminal_token.result
 
   tags = {
     Project = "lolice"
     Purpose = "codex-workspace"
-  }
-
-  lifecycle {
-    ignore_changes = [value]
   }
 }
 
