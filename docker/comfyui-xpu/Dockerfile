@@ -2,7 +2,7 @@ FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da0
 
 ARG COMFYUI_REPO=https://github.com/comfyanonymous/ComfyUI.git
 # renovate: datasource=github-releases depName=comfyanonymous/ComfyUI
-ARG COMFYUI_REF=v0.46.0
+ARG COMFYUI_REF=v0.47.0
 
 LABEL org.opencontainers.image.title="ComfyUI XPU" \
       org.opencontainers.image.description="ComfyUI native PyTorch XPU image for Intel GPUs" \
