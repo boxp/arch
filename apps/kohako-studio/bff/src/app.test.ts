@@ -1935,15 +1935,15 @@ it('BOXP-1017 段 2: notes/status は本人に設定の有無、検証用に tru
     expect([r.status, r.headers.get('cache-control'), await r.json()]).toEqual([
       200,
       'private, no-store',
-      { enabled: true },
+      { enabled: true, chat: false },
     ])
     const o = await go(off, 'owner')
-    expect([o.status, await o.json()]).toEqual([200, { enabled: false }])
+    expect([o.status, await o.json()]).toEqual([200, { enabled: false, chat: false }])
     const u = await go(unset, 'owner')
-    expect([u.status, await u.json()]).toEqual([200, { enabled: false }])
+    expect([u.status, await u.json()]).toEqual([200, { enabled: false, chat: false }])
     for (const s of [on, off]) {
       const v = await go(s, 'verifier')
-      expect([v.status, await v.json()]).toEqual([200, { enabled: true }])
+      expect([v.status, await v.json()]).toEqual([200, { enabled: true, chat: false }])
       for (const who of ['g2', 'notifier', 'telop']) expect((await go(s, who)).status).toBe(403)
       expect((await go(s, 'owner', 'POST')).status).toBe(405)
     }

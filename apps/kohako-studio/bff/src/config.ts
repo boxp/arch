@@ -106,6 +106,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     kanbanApplyToken: env.KOHAKO_KANBAN_APPLY_TOKEN ?? '',
     // BOXP-1017 段 2: 通常ノートの読み取り口（BFF から {base}/notes?path= へ直接。家の画面から BFF へは POST の本文でパスを渡す）。盤とは別の設定で、未設定ならノートは 503 note_disabled。
     noteBase: env.KOHAKO_NOTE_BASE_URL ?? '',
+    // BOXP-1046: ノートの相談。'1' の時だけ有効（既定は無効）。本人はノートの読み取り口もある時だけ使える。
+    noteChat: env.KOHAKO_NOTE_CHAT === '1',
     team,
     audience,
     ownerEmails,

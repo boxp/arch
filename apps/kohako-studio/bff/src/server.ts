@@ -5,7 +5,8 @@ import { createAuth } from './auth.js'
 import { createHermes } from './hermes.js'
 import { createModelTrial } from './model-trial.js'
 import { createKanban, createKanbanApply } from './kanban.js'
-import { createNotes } from './notes.js'
+import { createNotes, syntheticNote } from './notes.js'
+import { createNoteChat } from './note-chat.js'
 import { createStatus } from './status.js'
 import { createPush } from './push.js'
 import { createDeviceTrial } from './device-trial.js'
@@ -92,6 +93,27 @@ const conversations = hermes
     }
   : undefined
 await Promise.all([conversations?.owner.restore(), conversations?.verifier.restore()])
+const notes = createNotes({ base: config.noteBase, fetch, now: Date.now })
+// BOXP-1046: ノートの相談。いつもの会話とは別の session（kohako-note-…）・別の数え方。やりとりはメモリにだけ置く。
+const noteChat =
+  hermes && config.noteChat
+    ? {
+        owner: notes
+          ? createNoteChat({ hermes, readNote: notes.note, now: Date.now, prefix: 'kohako-note' })
+          : undefined,
+        verifier: createNoteChat({
+          hermes,
+          now: Date.now,
+          prefix: 'kohako-verify-note',
+          readNote: async (path) => {
+            const note = syntheticNote(path)
+            return note
+              ? { state: 'ok' as const, fetchedAt: new Date().toISOString(), note }
+              : { state: 'not_found' as const }
+          },
+        }),
+      }
+    : undefined
 const server = createServer(
   createApp({
     attachments: createAttachments(config.dataDir),
@@ -106,7 +128,8 @@ const server = createServer(
     telop: config.telopEnabled,
     kanban: createKanban({ base: config.kanbanBase, fetch, now: Date.now }),
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
-    notes: createNotes({ base: config.noteBase, fetch, now: Date.now }),
+    notes,
+    noteChat,
     status: createStatus({ fetch, now: Date.now, quotaUrl: config.quotaUrl, boardUrl: config.boardUrl }),
     sttUrl: config.sttUrl,
     tts: config.ttsUrl
