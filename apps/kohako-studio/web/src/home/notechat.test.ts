@@ -1,13 +1,20 @@
+import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import {
   type ConsultEvent,
   type ConsultState,
   consultFailure,
-  consultScopeLine,
+  type Chunk,
+  chunkAt,
+  chunkName,
+  consultScope,
   consultStep,
   initialConsult,
   afterSendResponse,
-  headingsSig,
+  lastHeadingAbove,
+  noteChunks,
+  type ResendSnap,
+  sha256Hex,
   knownFor,
   mayResend,
   resendAfterReload,
@@ -95,29 +102,57 @@ describe('状態遷移: 個別の決まり', () => {
 })
 
 describe('画面の文言', () => {
+  // 長いノートの節: 名前と大きさを出す（仕様「節の選び方」）。
+  const memo: Chunk = { kind: 'section', title: '決めること', label: '決めること', hash: 'h1', bytes: 3072 }
   it('送る前の渡すもの（全文・一部）と、渡し済み', () => {
-    expect(consultScopeLine({ bytes: 4096, delivered: null, quote: true, version: 'v1' })).toBe(
-      '送信すると コハコへ渡るもの: このノートの本文（全文・4 KB）／選んだ所／質問。送信するまで、何も渡しません。',
-    )
-    expect(consultScopeLine({ bytes: 98_304, delivered: null, quote: false, version: 'v1' })).toBe(
-      '長いノートです（96 KB）。渡すのは、見出しの一覧と、いま見ている節だけです。ほかの節について聞く時は、その節を開いてから送ってください。',
-    )
+    expect(consultScope({ bytes: 4096, delivered: null, quote: true, version: 'v1', chunk: undefined })).toEqual({
+      line: '送信すると コハコへ渡るもの: このノートの本文（全文・4 KB）／選んだ所／質問。送信するまで、何も渡しません。',
+      expect: 'full',
+    })
+    expect(consultScope({ bytes: 98_304, delivered: null, quote: false, version: 'v1', chunk: memo })).toEqual({
+      line: '長いノートです（96 KB）。渡すのは、見出しの一覧と、見ている節の『決めること』の節（3 KB）だけです。ほかの節について聞く時は、その節を開いてから送ってください。',
+      expect: 'section',
+      sectionHash: 'h1',
+    })
     expect(
-      consultScopeLine({
+      consultScope({
         bytes: 4096,
         delivered: { version: 'v1', full: true, sections: [] },
         quote: false,
         version: 'v1',
+        chunk: undefined,
       }),
-    ).toBe('ノートの本文は渡し済みです。次からは質問と選んだ所だけを渡します。')
+    ).toEqual({ line: 'ノートの本文は渡し済みです。次からは質問と選んだ所だけを渡します。', expect: 'full' })
     expect(
-      consultScopeLine({
+      consultScope({
         bytes: 98_304,
-        delivered: { version: 'v1', full: false, sections: ['決めること'] },
+        delivered: { version: 'v1', full: false, sections: ['h1'], titles: ['決めること'] },
         quote: false,
         version: 'v1',
+        chunk: memo,
       }),
-    ).toBe('見出しの一覧と『決めること』の節は渡し済みです。ほかの節を見て送ると、その節を新しく渡します。')
+    ).toEqual({
+      line: '見出しの一覧と『決めること』の節（3 KB）は渡し済みです。次からは質問と選んだ所だけを渡します。',
+      expect: 'section',
+      sectionHash: 'h1',
+    })
+  })
+  it('例 6b: 冒頭・見出しの無い長いノート・24 KB を超える節は、渡る分を名前で出す', () => {
+    expect(chunkName({ kind: 'intro', title: '冒頭', label: '冒頭', hash: 'x', bytes: 2048 })).toBe('冒頭（2 KB）')
+    expect(chunkName({ kind: 'intro', title: '冒頭', label: '冒頭', hash: 'x', bytes: 60_000 })).toBe(
+      '冒頭の先頭 24 KB',
+    )
+    expect(chunkName({ ...memo, label: 'Notes', bytes: 30_000 })).toBe('『Notes』の節の先頭 24 KB')
+    expect(chunkName({ ...memo, label: 'メモ（2つ目）' })).toBe('『メモ（2つ目）』の節（3 KB）')
+  })
+  it('節を決められない時は、見出しの一覧だけと出して outline で送る（先頭の節に置き換えない）', () => {
+    expect(consultScope({ bytes: 98_304, delivered: null, quote: false, version: 'v1', chunk: undefined })).toEqual({
+      line: '長いノートです（96 KB）。見ている節を確かめられないため、節の本文は渡さず、見出しの一覧だけを渡します。',
+      expect: 'outline',
+    })
+    expect(consultScope({ bytes: 98_304, delivered: null, quote: true, version: 'v1', chunk: undefined }).line).toBe(
+      '長いノートです（96 KB）。選んだ所の節を確かめられないため、節の本文は渡さず、見出しの一覧と選んだ所だけを渡します。',
+    )
   })
   it('失敗の表示', () => {
     expect(consultFailure(409, 'note_changed')).toEqual({
@@ -144,14 +179,14 @@ describe('画面の文言', () => {
   })
 })
 
-describe('読み直して送る: 押した時のノート・質問・引用だけ送る（仕様「条件と例外」）', () => {
-  const snap = {
+describe('読み直して送る: 押した時のノート・質問・引用・出していた範囲だけ送る（仕様「条件と例外」）', () => {
+  const snap: ResendSnap = {
     path: 'A.md',
     nav: 3,
     text: '質問1',
-    quote: { text: '選んだ所' },
-    sectionIndex: 2,
-    headingsSig: '0123456789abcdef',
+    quote: { text: '選んだ所', sectionHash: 'h-quote' },
+    expect: 'section',
+    sectionHash: 'h-quote',
   }
   const now = (
     o: Partial<{
@@ -167,22 +202,22 @@ describe('読み直して送る: 押した時のノート・質問・引用だ�
     bodyText: '本文 選んだ所 本文',
     ...o,
   })
-  it('押した時と同じノートが読めている時は、押した時の質問・引用と新しい版で送る（引用がある時は見ている節を送らない）', () => {
+  it('押した時と同じノートが読めている時は、押した時の質問・引用・出していた節（中身のハッシュ）と新しい版で送る', () => {
     expect(resendAfterReload(snap, now())).toEqual({
       ok: true,
       path: 'A.md',
       version: 'v2',
       text: '質問1',
       selection: { text: '選んだ所' },
+      expect: 'section',
+      sectionHash: 'h-quote',
     })
-    const { quote: _q, ...noQuote } = snap
-    expect(resendAfterReload(noQuote, now())).toEqual({
+    expect(resendAfterReload({ path: 'A.md', nav: 3, text: '質問1', expect: 'outline' }, now())).toEqual({
       ok: true,
       path: 'A.md',
       version: 'v2',
       text: '質問1',
-      sectionIndex: 2,
-      headingsSig: '0123456789abcdef',
+      expect: 'outline',
     })
   })
   it('押した後に入力欄へ書いた文は送らない（入力欄は判定に使わない）', () => {
@@ -233,39 +268,56 @@ describe('送った後に別のノートへ移った時の応答（仕様「条�
 })
 
 describe('渡し済みの表示は版が同じ時だけ（仕様「画面」）', () => {
+  const a: Chunk = { kind: 'section', title: 'A', label: 'A', hash: 'hA', bytes: 1024 }
   it('例: 全文を渡した後にノートが書き換わったら、渡し済みと言わず新しい本文を渡すと出す', () => {
     expect(
-      consultScopeLine({
+      consultScope({
         bytes: 4096,
         delivered: { version: 'v1', full: true, sections: [] },
         quote: false,
         version: 'v2',
+        chunk: undefined,
       }),
-    ).toBe('送信すると コハコへ渡るもの: このノートの本文（全文・4 KB）／質問。送信するまで、何も渡しません。')
+    ).toEqual({
+      line: '送信すると コハコへ渡るもの: このノートの本文（全文・4 KB）／質問。送信するまで、何も渡しません。',
+      expect: 'full',
+    })
     expect(
-      consultScopeLine({
+      consultScope({
         bytes: 98_304,
-        delivered: { version: 'v1', full: false, sections: ['A'] },
+        delivered: { version: 'v1', full: false, sections: ['hA'], titles: ['A'] },
         quote: false,
         version: 'v2',
-      }),
+        chunk: a,
+      }).line,
     ).toBe(
-      '長いノートです（96 KB）。渡すのは、見出しの一覧と、いま見ている節だけです。ほかの節について聞く時は、その節を開いてから送ってください。',
+      '長いノートです（96 KB）。渡すのは、見出しの一覧と、見ている節の『A』の節（1 KB）だけです。ほかの節について聞く時は、その節を開いてから送ってください。',
     )
     // 版が分からない渡し済みも、渡し済みとは言わない。
     expect(
-      consultScopeLine({ bytes: 4096, delivered: { full: true, sections: [] }, quote: false, version: 'v1' }),
-    ).toContain('このノートの本文（全文')
-  })
-  it('見出しの一覧だけを渡した後', () => {
-    expect(
-      consultScopeLine({
-        bytes: 98_304,
-        delivered: { version: 'v1', full: false, sections: [] },
+      consultScope({
+        bytes: 4096,
+        delivered: { full: true, sections: [] },
         quote: false,
         version: 'v1',
+        chunk: undefined,
+      }).line,
+    ).toContain('このノートの本文（全文')
+  })
+  it('見出しの一覧だけ・別の節を渡した後', () => {
+    expect(
+      consultScope({
+        bytes: 98_304,
+        delivered: { version: 'v1', full: false, sections: ['hB'], titles: ['B'] },
+        quote: false,
+        version: 'v1',
+        chunk: a,
       }),
-    ).toBe('見出しの一覧は渡し済みです。送る時に見ている節を確かめられれば、その節を新しく渡します。')
+    ).toEqual({
+      line: '見出しの一覧は渡し済みです。送ると、見ている節の『A』の節（1 KB）を新しく渡します。ほかの節について聞く時は、その節を開いてから送ってください。',
+      expect: 'section',
+      sectionHash: 'hA',
+    })
   })
   it('入力全体が大きすぎる時は送っていないと出す', () => {
     expect(consultFailure(413, 'input_too_large')).toEqual({
@@ -292,27 +344,46 @@ describe('もう一度送る: 失敗を出したノートで、移っていな�
   })
 })
 
-describe('見出し一覧の指紋（BFF と同じ計算。節は何番目かと指紋で選ぶ）', () => {
-  it('文字と数字だけで比べ、数・並び・名前が違えば違う', () => {
-    expect(headingsSig(['Team_A'])).toBe(headingsSig(['TeamA']))
-    expect(headingsSig(['A', 'B'])).not.toBe(headingsSig(['B', 'A']))
-    expect(headingsSig(['A'])).not.toBe(headingsSig(['A', '']))
-    // BFF の note-chat.test.ts と同じ固定値（同じ入力で同じ指紋になること）。
-    expect(headingsSig(['長い', '見出し 1'])).toBe('72403edf4eba02b4')
+describe('節の中身のハッシュ（BFF と同じ計算。節は中身で選ぶ）', () => {
+  it('SHA-256 は node:crypto と同じ値（日本語・空・64 バイト境界）', () => {
+    for (const s of ['', 'abc', 'あいう\n', 'x'.repeat(55), 'x'.repeat(56), 'x'.repeat(64), 'い'.repeat(5000)])
+      expect(sha256Hex(s)).toBe(createHash('sha256').update(s, 'utf8').digest('hex'))
+  })
+  it('見ている節: 上端（＋24px）より上の最後の見出し。1 つも無ければ -1（冒頭）で、最初の見出しに置き換えない', () => {
+    expect(lastHeadingAbove([0, 500, 900], 0)).toBe(0)
+    expect(lastHeadingAbove([-800, -100, 300], 0)).toBe(1)
+    expect(lastHeadingAbove([24, 400], 0)).toBe(0)
+    expect(lastHeadingAbove([25, 400], 0)).toBe(-1)
+    expect(lastHeadingAbove([], 0)).toBe(-1)
+  })
+  it('描いた見出しと本文の節が数・名前とも合う時だけ節を決める', () => {
+    const t = '前置き\n\n# 題\n\nx\n\n## Team_A\n\ny\n'
+    const c = noteChunks(t)
+    expect(chunkAt(c, ['題', 'Team_A'], -1)?.kind).toBe('intro')
+    expect(chunkAt(c, ['題', 'Team_A'], 1)?.hash).toBe(sha256Hex('## Team_A\n\ny'))
+    expect(chunkAt(c, ['題'], 0)).toBeUndefined()
+    expect(chunkAt(c, ['題', '別'], 1)).toBeUndefined()
+    // 冒頭が無いノートで最初の見出しより前を見ている → 決めない（先頭の節にしない）。
+    expect(chunkAt(noteChunks('# 題\n\nx\n'), ['題'], -1)).toBeUndefined()
   })
 })
 
-describe('画面と BFF で見出しの数え方が同じ（合成ノート）', () => {
+describe('画面と BFF で冒頭・節の切り方が同じ（合成ノート）', () => {
   // BFF の note-chat.test.ts と同じ合成ノート。frontmatter・``` の囲み・引用の中の # は見出しにしない。
   const FX =
     '---\ntags: [a]\n# yaml\n---\n# 合成ノート\n\n本文\n\n## Team_A の **決めること**\n\n```\n# 囲みの中\n```\n\n## TeamA と [[Projects/x/設計.md|設計]] と [[Projects/y/メモ]]\n\n- 項目\n\n### `code` と [リンク](https://example.com) ##\n\n> # 引用の中\n\n## Team_A の **決めること**\n'
   const textOf = (nodes: Inline[]): string => nodes.map((n) => (n.children ? textOf(n.children) : n.text)).join('')
-  it('プレビューが描く見出しの文字から作った指紋が、BFF が同じ版から作る指紋と一致する', () => {
+  it('冒頭と節のハッシュが BFF と同じ固定値になり、プレビューが描く見出しと突き合わせられる', () => {
+    const chunks = noteChunks(FX)
+    const digest = sha256Hex(chunks.map((c) => `${c.kind}:${c.label}:${c.hash}:${c.bytes}`).join('\n'))
+    // BFF の note-chat.test.ts CHUNKS_SAMPLE と同じ値。
+    expect(digest).toBe('96e4ad8fa7674d917445a84feda0b18f6225616ff8928a5809e225fde5b1c657')
     const heads = parseMarkdown(splitFrontmatter(FX).body, { preview: true })
       .filter((b) => b.type === 'heading')
       .map((b) => textOf(b.inline ?? []))
     expect(heads).toHaveLength(5)
-    expect(headingsSig(heads)).toBe('dc3b4841f9d7a2d3')
+    expect(chunkAt(chunks, heads, 4)?.label).toBe('TeamA の 決めること（2つ目）')
+    expect(chunkAt(chunks, heads, -1)?.label).toBe('冒頭')
   })
 })
 
@@ -344,5 +415,13 @@ describe('送らなかった時の表示（scope_changed・quote_mismatch）', (
     const b = consultFailure(409, 'quote_mismatch')
     expect(b.action).toBe('none')
     expect(b.text).toContain('送っていません')
+  })
+})
+describe('見ていた節が書き換わった時の表示（section_changed）', () => {
+  it('例 6d: 送っていないと伝え、自動では送り直さない', () => {
+    expect(consultFailure(409, 'section_changed')).toEqual({
+      text: '見ていた節が書き換わりました。この質問は送っていません。上の「渡るもの」を確かめて、もう一度送ってください。',
+      action: 'none',
+    })
   })
 })

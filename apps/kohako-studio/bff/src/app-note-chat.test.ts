@@ -71,6 +71,7 @@ const send = (o: Record<string, unknown> = {}) => ({
   path: A,
   version,
   text: '要点を 3 つで',
+  expect: 'full',
   ...o,
 })
 

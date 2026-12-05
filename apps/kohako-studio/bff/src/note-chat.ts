@@ -28,10 +28,23 @@ export const NOTE_CHAT_INSTRUCTIONS =
   'どこに書いてあるかは見出しの名前で示してください。ノートの中身を記憶・vault・票・通知へ保存・転記しないでください。' +
   'あなたの返答は家の画面の相談の欄に Markdown で表示されます（読み上げはしません）。日本語で、短く分かりやすく答えてください。'
 
-export type Delivered = { version: string; full: boolean; sections: string[] }
-/** headingIndex は画面の見出しのうち何番目か（0 から）、headingsSig はその時の画面の見出し一覧の指紋。 */
-export type Selection = { text: string; heading?: string; headingIndex?: number; headingsSig?: string }
+/** sections は渡し済みの節（冒頭を含む）の元の文の SHA-256、titles は表示用の名前（sections と同じ並び）。 */
+export type Delivered = { version: string; full: boolean; sections: string[]; titles: string[] }
+/** heading は表示用（引用の欄・メモの「節:」）。節を選ぶのには使わない。 */
+export type Selection = { text: string; heading?: string }
+/** 画面が「渡るもの」の 1 行に出していた範囲の種類（全文＞節＞見出しの一覧）。 */
+export type Expect = 'full' | 'section' | 'outline'
 type Section = { level: number; title: string; start: number; end: number }
+/** 冒頭（最初の見出しより前）または節 1 つ。hash は元の文の SHA-256、label は表示の名前。 */
+export type Chunk = {
+  kind: 'intro' | 'section'
+  title: string
+  label: string
+  start: number
+  end: number
+  hash: string
+  bytes: number
+}
 
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8')
 /** UTF-8 で maxBytes 以下になるよう、文字の途中で切らずに先頭から切る。 */
@@ -65,26 +78,6 @@ export function plainHeading(text: string): string {
     .replace(/\s+#+\s*$/, '')
     .replace(/\s+/g, ' ')
     .trim()
-}
-/**
- * 見出し一覧の指紋（web の notechat.ts headingsSig と同じ計算）。文字と数字だけを残して比べ、
- * 画面とここで見出しの数・並び・名前が同じ時だけ一致する。一致しなければ、どの節の本文も渡さない。
- */
-export function headingKey(text: string): string {
-  return text.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '')
-}
-export function headingsSig(titles: string[]): string {
-  const str = `${titles.length}\u0001${titles.map(headingKey).join('\u0001')}`
-  let h1 = 0xdeadbeef,
-    h2 = 0x41c6ce57
-  for (let i = 0; i < str.length; i++) {
-    const ch = str.charCodeAt(i)
-    h1 = Math.imul(h1 ^ ch, 2654435761)
-    h2 = Math.imul(h2 ^ ch, 1597334677)
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
-  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
 }
 /**
  * 見出し（ATX）の一覧と、各節の範囲（次の同じ深さ以上の見出しの前まで）。
@@ -126,12 +119,32 @@ export function textKey(text: string): string {
     .normalize('NFKC')
     .replace(/[^\p{L}\p{N}]/gu, '')
 }
-/** 画面の見出し文字に合わせた比較用の一覧（記号を外した文字）。 */
-const sectionsSig = (sections: Section[]) => headingsSig(sections.map((s) => s.title))
+const sha256 = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
+/**
+ * 本文を「冒頭（最初の見出しより前。空白だけなら無し。見出しが無ければ全体）」と各節に切り、中身のハッシュを付ける。
+ * 画面（web notechat.ts noteChunks）と同じ決まり。節は番号・名前ではなく、この中身（hash）で選ぶ。
+ */
+export function noteChunks(text: string): Chunk[] {
+  const secs = noteSections(text)
+  const first = secs.length > 0 ? secs[0].start : text.length
+  const raw: Omit<Chunk, 'label' | 'hash' | 'bytes'>[] = [
+    ...(text.slice(0, first).trim() ? [{ kind: 'intro' as const, title: '冒頭', start: 0, end: first }] : []),
+    ...secs.map((s) => ({ kind: 'section' as const, title: s.title, start: s.start, end: s.end })),
+  ]
+  return raw.map((c) => {
+    const same = raw.filter((x) => x.kind === 'section' && x.title === c.title)
+    const name = c.title || '（名前の無い見出し）'
+    const label = c.kind === 'section' && same.length > 1 ? `${name}（${same.indexOf(c) + 1}つ目）` : name
+    // 末尾の空白・改行は比べない（節の並びが変わると、節の後ろの空行だけが変わるため）。
+    const body = text.slice(c.start, c.end).trimEnd()
+    return { ...c, label, hash: sha256(body), bytes: bytes(body) }
+  })
+}
 
 export type BuildResult =
-  | { input: string; scope: 'full' | 'partial' | 'none'; section?: string }
-  | { error: 'input_too_large' | 'quote_mismatch' }
+  | { input: string; scope: 'full' | 'partial' | 'none'; section?: string; sectionHash?: string }
+  | { error: BuildError }
+type BuildError = 'input_too_large' | 'quote_mismatch' | 'scope_changed' | 'section_changed'
 
 export function buildNoteInput(o: {
   question: string
@@ -139,10 +152,10 @@ export function buildNoteInput(o: {
   text: string
   delivered: Delivered | undefined
   selection?: Selection
-  /** 画面のいちばん上に見えている見出しが何番目か（0 から）。 */
-  sectionIndex?: number
-  /** sectionIndex を数えた時の画面の見出し一覧の指紋。 */
-  headingsSig?: string
+  /** 画面が出していた範囲の種類。これより広く（全文＞節＞見出しの一覧）は渡さない。 */
+  expect: Expect
+  /** 画面が名前を出していた節（冒頭を含む）の元の文の SHA-256。この版に同じ中身の節がある時だけ、その節を渡す。 */
+  sectionHash?: string
 }): BuildResult {
   const version = createHash('sha256').update(o.text, 'utf8').digest('hex')
   const sel = o.selection
@@ -157,43 +170,36 @@ export function buildNoteInput(o: {
   // 選んだ所は、この版のノートの中にある時だけ渡す（別のノートの抜粋・前の版にしか無い文を渡さない）。
   const quoteKey = o.selection ? textKey(o.selection.text) : ''
   if (o.selection && !textKey(o.text).includes(quoteKey)) return { error: 'quote_mismatch' }
-  const sections = noteSections(o.text)
-  // 節は「画面の何番目の見出しか」で決める。画面の見出し一覧（指紋）がこの版と同じ時だけ使い、
-  // 違う・無い時はどの節の本文も渡さない（見出しの一覧だけ）。名前では選ばない（別の節を渡さない）。
-  // 選んだ所がある時は、その引用の節番号だけを使い（見ている節には置き換えない）、その節が引用を含む時だけ渡す。
-  const sig = sectionsSig(sections)
-  const index = o.selection ? o.selection.headingIndex : o.sectionIndex
-  const wantSig = o.selection ? o.selection.headingsSig : o.headingsSig
-  const indexOk = typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < sections.length
-  const picked = indexOk && wantSig === sig ? sections[index as number] : undefined
-  const chosen =
-    picked && (!o.selection || textKey(o.text.slice(picked.start, picked.end)).includes(quoteKey)) ? picked : undefined
-  const unknown = sections.length > 0 && !chosen
-  let title: string | undefined
-  if (chosen) {
-    const same = sections.filter((s) => s.title === chosen.title)
-    title =
-      same.length > 1 ? `${chosen.title}（${same.indexOf(chosen) + 1}つ目）` : chosen.title || '（名前の無い見出し）'
-  } else if (!unknown) title = '冒頭'
-  if (o.delivered && !updated && (o.delivered.full || (title !== undefined && o.delivered.sections.includes(title))))
+  const chunks = noteChunks(o.text)
+  // 節は中身で選ぶ（番号・名前・指紋では選ばない）。画面が出していた節の文がこの版に無ければ送らない。
+  const chosen = o.sectionHash ? chunks.find((c) => c.hash === o.sectionHash) : undefined
+  if (o.sectionHash && !chosen) return { error: 'section_changed' }
+  // 選んだ所がある時は、その節が引用を含む時だけ（別の節を引用の節として渡さない）。
+  if (chosen && o.selection && !textKey(o.text.slice(chosen.start, chosen.end)).includes(quoteKey))
+    return { error: 'quote_mismatch' }
+  if (o.delivered && !updated && (o.delivered.full || (chosen && o.delivered.sections.includes(chosen.hash))))
     return { input: sel ? join('') : o.question, scope: 'none' }
   if (bytes(o.text) <= FULL_MAX) {
+    // 画面が全文と出していなければ（節・見出しの一覧だけと出していた）、全文は渡さない。
+    if (o.expect !== 'full') return { error: 'scope_changed' }
     const fullInput = join(fullMemo)
     // 本文は全文を渡す大きさだが入力全体が大きすぎる時は、渡す範囲を黙って変えずに送らない（画面の表示と食い違わせない）。
     if (bytes(fullInput) > INPUT_MAX) return { error: 'input_too_large' }
     return { input: fullInput, scope: 'full' }
   }
-  const outline = cutBytes(sections.map((s) => `${'  '.repeat(s.level - 1)}- ${s.title}`).join('\n'), OUTLINE_MAX)
+  const levels = noteSections(o.text)
+  const outline = cutBytes(levels.map((s) => `${'  '.repeat(s.level - 1)}- ${s.title}`).join('\n'), OUTLINE_MAX)
   const kb = Math.ceil(bytes(o.text) / 1024)
   const fresh = updated ? '。前に渡した内容から新しくなりました' : ''
   const notRead = '残りは読んでいません。読んでいない所を読んだようには答えないでください'
-  if (unknown) {
-    const memo = `${head}${o.path}（一部。全${kb}KBのうち、見出しの一覧だけ。どの節を見ているか確かめられなかったため、節の本文は渡していません${fresh}。${notRead}）。${tail}\n<<<NOTE_BEGIN>>>\n【見出しの一覧】\n${outline}\n<<<NOTE_END>>>`
+  if (!chosen) {
+    const memo = `${head}${o.path}（一部。全${kb}KBのうち、見出しの一覧だけ。節の本文は渡していません${fresh}。${notRead}）。${tail}\n<<<NOTE_BEGIN>>>\n【見出しの一覧】\n${outline}\n<<<NOTE_END>>>`
     return { input: join(memo), scope: 'partial' }
   }
-  const part = cutBytes(escapeMarkers(chosen ? o.text.slice(chosen.start, chosen.end) : o.text), SECTION_MAX)
-  const memo = `${head}${o.path}（一部。全${kb}KBのうち、見出しの一覧と『${title}』の節だけ${fresh}。${notRead}）。${tail}\n<<<NOTE_BEGIN>>>\n【見出しの一覧】\n${outline}\n\n【節『${title}』】\n${part}\n<<<NOTE_END>>>`
-  return { input: join(memo), scope: 'partial', section: title }
+  const title = chosen.label
+  const part = cutBytes(escapeMarkers(o.text.slice(chosen.start, chosen.end).trimEnd()), SECTION_MAX)
+  const memo = `${head}${o.path}（一部。全${kb}KBのうち、見出しの一覧と『${title}』${chosen.kind === 'intro' ? 'の文' : 'の節'}だけ${fresh}。${notRead}）。${tail}\n<<<NOTE_BEGIN>>>\n【見出しの一覧】\n${outline}\n\n【節『${title}』】\n${part}\n<<<NOTE_END>>>`
+  return { input: join(memo), scope: 'partial', section: title, sectionHash: chosen.hash }
 }
 
 export type ChatMessage = {
@@ -219,8 +225,8 @@ type Req = {
     version: string
     delivered: Delivered | undefined
     selection?: Selection
-    sectionIndex?: number
-    headingsSig?: string
+    expect: Expect
+    sectionHash?: string
   }
   sessionId: string
   runId?: string
@@ -236,26 +242,26 @@ export type SubmitBody = {
   version?: unknown
   text?: unknown
   selection?: unknown
-  sectionIndex?: unknown
-  headingsSig?: unknown
+  expect?: unknown
+  sectionHash?: unknown
   /** 画面が「渡し済み」と表示した範囲（この版のもの）。BFF の記録がそれより少なければ送らない。 */
   known?: unknown
 }
 export type SubmitResult = { status: number; body: Record<string, unknown> }
 
 const RETRYABLE = new Set(['hermes_unavailable'])
-const nthValid = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < 10000
-const sigValid = (s: unknown) => typeof s === 'string' && /^[0-9a-f]{16}$/.test(s)
-const errorStatus = (e: 'input_too_large' | 'quote_mismatch') => (e === 'quote_mismatch' ? 409 : 413)
+const hashValid = (s: unknown) => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s)
+const errorStatus = (e: BuildError) => (e === 'input_too_large' ? 413 : 409)
 /** 画面が表示した渡し済みの範囲を読む（形が違えば undefined＝不正）。null は「渡し済みは無い」と表示した。 */
 function readKnown(k: unknown): Delivered | null | undefined {
   if (k === undefined || k === null) return null
-  const o = k as { version?: unknown; full?: unknown; sections?: unknown }
+  const o = k as { version?: unknown; full?: unknown; sections?: unknown; titles?: unknown }
   if (!o || typeof o !== 'object' || typeof o.version !== 'string' || !/^[0-9a-f]{64}$/.test(o.version))
     return undefined
   if (typeof o.full !== 'boolean' || !Array.isArray(o.sections) || o.sections.length > 200) return undefined
-  if (!o.sections.every((x) => typeof x === 'string' && x.length <= 1000)) return undefined
-  return { version: o.version, full: o.full, sections: [...(o.sections as string[])] }
+  if (!o.sections.every(hashValid)) return undefined
+  // titles は表示用（照合には使わない）。
+  return { version: o.version, full: o.full, sections: [...(o.sections as string[])], titles: [] }
 }
 /**
  * 画面が「渡し済み」と表示した範囲を、BFF の記録が今も含んでいるか。含んでいなければ（24 時間を過ぎた・新しい相談に
@@ -394,7 +400,12 @@ export function createNoteChat(deps: {
         messages: t ? t.messages.map((m) => ({ ...m })) : [],
         busy: !!busy,
         delivered: t?.delivered
-          ? { version: t.delivered.version, full: t.delivered.full, sections: [...t.delivered.sections] }
+          ? {
+              version: t.delivered.version,
+              full: t.delivered.full,
+              sections: [...t.delivered.sections],
+              titles: [...t.delivered.titles],
+            }
           : null,
       }
     },
@@ -411,28 +422,25 @@ export function createNoteChat(deps: {
       if (typeof x.text !== 'string' || !x.text.trim() || [...x.text].length > QUESTION_MAX) return bad
       let selection: Selection | undefined
       if (x.selection !== undefined) {
-        const s = x.selection as { text?: unknown; heading?: unknown; headingIndex?: unknown; headingsSig?: unknown }
+        const s = x.selection as { text?: unknown; heading?: unknown }
         if (!s || typeof s !== 'object' || typeof s.text !== 'string' || !s.text.trim()) return bad
         if (s.heading !== undefined && (typeof s.heading !== 'string' || [...s.heading].length > HEADING_MAX))
           return bad
-        if (s.headingIndex !== undefined && !nthValid(s.headingIndex)) return bad
-        if (s.headingsSig !== undefined && !sigValid(s.headingsSig)) return bad
         selection = {
           text: [...s.text].slice(0, SELECTION_MAX).join(''),
           ...(typeof s.heading === 'string' && s.heading.trim() ? { heading: s.heading.trim() } : {}),
-          ...(typeof s.headingIndex === 'number' ? { headingIndex: s.headingIndex } : {}),
-          ...(typeof s.headingsSig === 'string' ? { headingsSig: s.headingsSig } : {}),
         }
       }
-      if (x.sectionIndex !== undefined && !nthValid(x.sectionIndex)) return bad
-      if (x.headingsSig !== undefined && !sigValid(x.headingsSig)) return bad
+      // 画面が出していた範囲: 節と出していた時だけ節のハッシュが要り、それ以外では受けない。
+      if (x.expect !== 'full' && x.expect !== 'section' && x.expect !== 'outline') return bad
+      if (x.expect === 'section' ? !hashValid(x.sectionHash) : x.sectionHash !== undefined) return bad
+      const expect: Expect = x.expect
       const known = readKnown(x.known)
       if (known === undefined) return bad
-      const sectionIndex = typeof x.sectionIndex === 'number' ? x.sectionIndex : undefined
-      const sig = typeof x.headingsSig === 'string' ? x.headingsSig : undefined
+      const sectionHash = typeof x.sectionHash === 'string' ? x.sectionHash : undefined
       const text = x.text.trim()
       const hash = createHash('sha256')
-        .update(JSON.stringify([x.path, x.version, text, selection ?? null, sectionIndex ?? null, sig ?? null, known]))
+        .update(JSON.stringify([x.path, x.version, text, selection ?? null, expect, sectionHash ?? null, known]))
         .digest('hex')
       const existing = requests.get(x.requestId)
       if (existing) {
@@ -451,8 +459,8 @@ export function createNoteChat(deps: {
             text: again.note.text,
             delivered: b.delivered,
             selection: b.selection,
-            sectionIndex: b.sectionIndex,
-            headingsSig: b.headingsSig,
+            expect: b.expect,
+            sectionHash: b.sectionHash,
           })
           // 同じ版・同じ材料なので最初と同じ結果になる（念のため、作れなければ送らない）。
           if ('error' in rebuilt) return { status: errorStatus(rebuilt.error), body: { error: rebuilt.error } }
@@ -498,8 +506,8 @@ export function createNoteChat(deps: {
         text: read.note.text,
         delivered: existingThread?.delivered,
         selection,
-        sectionIndex,
-        headingsSig: sig,
+        expect,
+        sectionHash,
       })
       if ('error' in built) {
         logLine(built.error, 'none', 0, !!selection)
@@ -517,17 +525,16 @@ export function createNoteChat(deps: {
           dropThread(oldest[0])
         }
       }
+      const same = t.delivered && t.delivered.version === read.note.version ? t.delivered : undefined
       const delivers: Delivered | undefined =
         built.scope === 'full'
-          ? { version: read.note.version, full: true, sections: [] }
+          ? { version: read.note.version, full: true, sections: [], titles: [] }
           : built.scope === 'partial'
             ? {
                 version: read.note.version,
                 full: false,
-                sections: [
-                  ...(t.delivered && t.delivered.version === read.note.version ? t.delivered.sections : []),
-                  ...(built.section ? [built.section] : []),
-                ],
+                sections: [...(same ? same.sections : []), ...(built.sectionHash ? [built.sectionHash] : [])],
+                titles: [...(same ? same.titles : []), ...(built.section ? [built.section] : [])],
               }
             : undefined
       const message: ChatMessage = {
@@ -557,8 +564,8 @@ export function createNoteChat(deps: {
           version: read.note.version,
           delivered: t.delivered,
           selection,
-          sectionIndex,
-          headingsSig: sig,
+          expect,
+          sectionHash,
         },
         sessionId: t.sessionId,
         delivers,

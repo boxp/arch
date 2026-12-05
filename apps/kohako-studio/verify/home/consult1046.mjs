@@ -27,14 +27,16 @@ const A = `${V}note-preview-a.md`,
   LONG = `${V}note-preview-long.md`
 // 合成のノートの読み取り口。edits[path] があれば、その文を末尾に足した版を返す（Obsidian で書き換えた想定）。
 const edits = {}
+// prefixes[path] があれば、その文を先頭に足した版を返す（最初の見出しより前の導入）。
+const prefixes = {}
 let noteReads = 0
 const notes = {
   note: async (p) => {
     noteReads++
     const n = syntheticNote(p)
     if (!n) return { state: 'not_found' }
-    if (!edits[p]) return { state: 'ok', fetchedAt: new Date().toISOString(), note: n }
-    const text = n.text + edits[p]
+    if (!edits[p] && !prefixes[p]) return { state: 'ok', fetchedAt: new Date().toISOString(), note: n }
+    const text = (prefixes[p] ?? '') + n.text + (edits[p] ?? '')
     const { createHash } = await import('node:crypto')
     return {
       state: 'ok',
@@ -282,7 +284,74 @@ async function changedFlow(label, viewport, mobile) {
   }
 }
 
+// 長いノート（48,000 バイト超）: 渡るものの 1 行に見ている節の名前と大きさを出し、Hermes へはその節の文だけが渡る（BOXP-1048 の案 A+）。
+async function longFlow(label, viewport, mobile) {
+  const { ctx, page } = await newPage(viewport, mobile)
+  try {
+    runs.length = 0
+    prefixes[A] = '合成の導入の文です。最初の見出しより前にあります。\n\n'
+    edits[A] = `\n## 合成の長い節\n\n${Array.from({ length: 2000 }, (_, i) => `合成の長い段落 ${i + 1}。`).join('\n\n')}\n`
+    await page.request.post(`http://localhost:${port}/kohako/api/v1/note-chat/reset`, { data: { path: A } })
+    await page.goto(`${base}${hashOf(A)}`)
+    await page.waitForSelector('#note-preview-body .np-md')
+    await page.waitForSelector('#nc-open:not([hidden])')
+    await page.click('#nc-open')
+    await page.waitForSelector('#nc-panel:not([hidden])')
+    const scopeLine = () => page.textContent('.nc-scope')
+    const toHeading = async (name) => {
+      await page.evaluate((name) => {
+        const body = document.getElementById('note-preview-body')
+        const h = [...body.querySelectorAll('.np-md h1,.np-md h2,.np-md h3,.np-md h4,.np-md h5,.np-md h6')].find((e) => e.textContent.includes(name))
+        body.scrollTop += h.getBoundingClientRect().top - body.getBoundingClientRect().top - 4
+      }, name)
+      await page.waitForTimeout(250)
+    }
+    const ask = async (q) => {
+      const before = runs.length
+      await page.fill('.nc-input', q)
+      await page.click('.nc-send')
+      for (let i = 0; i < 60 && runs.length === before; i++) await page.waitForTimeout(100)
+      await page.waitForFunction((n) => document.querySelectorAll('.nc-kohako .nc-md').length >= n, before + 1)
+      return runs[before]?.input ?? ''
+    }
+    const sectionOf = (input) => /【節『([^』]*)』】\n([\s\S]*?)\n<<<NOTE_END>>>/.exec(input)
+    // 冒頭（導入）を読んでいる: 先頭の見出しの節には置き換えない。
+    await page.evaluate(() => {
+      document.getElementById('note-preview-body').scrollTop = 0
+    })
+    await page.waitForTimeout(250)
+    const l0 = await scopeLine()
+    await shot(page, `${label}-8-long-intro`)
+    check(`${label}: 長いノートの導入を見ている時は 1 行に冒頭と大きさ`, l0.includes('冒頭（') && l0.includes('長いノートです'), l0)
+    const i0 = await ask('導入について')
+    const s0 = sectionOf(i0)
+    check(`${label}: 導入を見て送ると冒頭の文だけが渡る`, !!s0 && s0[1] === '冒頭' && s0[2].includes('合成の導入の文') && !i0.includes('写しが増えない') && !i0.includes('（全文'), i0.slice(0, 300))
+    // 「比べた表」の節を見ている。
+    await toHeading('比べた表')
+    const l1 = await scopeLine()
+    await shot(page, `${label}-9-long-table`)
+    check(`${label}: 見ている節の名前と大きさを出す`, l1.includes('『比べた表』の節（'), l1)
+    const i1 = await ask('表の要点は？')
+    const s1 = sectionOf(i1)
+    check(`${label}: 出していた節の文だけが渡る`, !!s1 && s1[1] === '比べた表' && s1[2].includes('写しが増えない') && !s1[2].includes('合成の長い段落') && !s1[2].includes('合成の導入の文'), i1.slice(0, 300))
+    // 24 KB を超える節: 先頭 24 KB と出し、その節の先頭が渡る。
+    await toHeading('合成の長い節')
+    const l2 = await scopeLine()
+    check(`${label}: 24 KB を超える節は先頭 24 KB と出す`, l2.includes('『合成の長い節』の節の先頭 24 KB'), l2)
+    const i2 = await ask('長い節の要点は？')
+    const s2 = sectionOf(i2)
+    check(`${label}: 長い節は先頭 24,000 バイトまで渡る`, !!s2 && s2[1] === '合成の長い節' && s2[2].startsWith('## 合成の長い節') && Buffer.byteLength(s2[2]) <= 24000 && !s2[2].includes('写しが増えない'), s2 ? String(Buffer.byteLength(s2[2])) : i2.slice(0, 200))
+    await shot(page, `${label}-10-long-reply`)
+  } finally {
+    delete prefixes[A]
+    delete edits[A]
+    await ctx.close()
+  }
+}
+
 try {
+  await longFlow('pc', { width: 1440, height: 900 }, false)
+  await longFlow('phone', { width: 390, height: 844 }, true)
   await flow('pc', { width: 1440, height: 900 }, false)
   await flow('phone', { width: 390, height: 844 }, true)
   await changedFlow('pc', { width: 1440, height: 900 }, false)

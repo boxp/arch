@@ -98,7 +98,7 @@ export function initNotePreview(opts: {
   const nav = new LinkNav(history)
   let openPath: string | undefined,
     seq = 0,
-    shown: { version: string; fetchedAt: number; bytes: number } | null = null,
+    shown: { version: string; fetchedAt: number; bytes: number; text: string } | null = null,
     tick = 0,
     returnFocus: HTMLElement | null = null
 
@@ -221,7 +221,12 @@ export function initNotePreview(opts: {
       draw(v.note)
       if (scrollTo !== undefined) body.scrollTop = scrollTo
     }
-    shown = { version: v.note.version, fetchedAt: v.fetchedAt, bytes: new TextEncoder().encode(v.note.text).length }
+    shown = {
+      version: v.note.version,
+      fetchedAt: v.fetchedAt,
+      bytes: new TextEncoder().encode(v.note.text).length,
+      text: v.note.text,
+    }
     freshUpdate()
     opts.onNote?.(path)
   }
@@ -310,8 +315,9 @@ export function initNotePreview(opts: {
     scrollTop: () => body.scrollTop,
     focus: () => panel.focus({ preventScroll: true }),
     refreshStatus: status,
-    /** BOXP-1046: 読めているノート（パス・版・大きさ）。読めていなければ null。 */
-    current: () => (openPath && shown ? { path: openPath, version: shown.version, bytes: shown.bytes } : null),
+    /** BOXP-1046: 読めているノート（パス・版・大きさ・表示中の元の文）。読めていなければ null。 */
+    current: () =>
+      openPath && shown ? { path: openPath, version: shown.version, bytes: shown.bytes, text: shown.text } : null,
     /** BOXP-1046: 読み直す（失敗しても読めている本文は消さない）。 */
     reload: async () => {
       if (openPath) await load(openPath, undefined, true)
