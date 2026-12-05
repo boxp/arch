@@ -7,7 +7,9 @@
 #      on stdout or stderr, whatever the value's format (fractional seconds,
 #      IPv6, old -> new, quoted key), and no AWS access key ID (AKIA/ASIA) on any line nor
 #      any value inside an aws_iam_access_key block (R1c), and no Access service token client
-#      ID nor any value inside an Access service token block (R1d); every other line is unchanged.
+#      ID nor any value inside an Access service token block (R1d), and no value inside
+#      the saas_app of an Access application nor a client ID in an SSO URL (R1e); every other line
+#      is unchanged.
 #   R2 the exit code of terraform is kept (plan -detailed-exitcode returns 2).
 #   R3 every other subcommand, and any -json output, is passed through byte for byte
 #      with stdin (state pull/push, show -json, version, init ...).
@@ -363,6 +365,96 @@ printf '%s\n' "$st_text" >"$tmp/err"
 run_filter 0 plan
 expect "F11 Access service token client IDs and blocks are redacted (stdout)" "$st_want" "$out_got"
 expect "F11 Access service token client IDs and blocks are redacted (stderr)" "$st_want" "$err_got"
+: >"$tmp/err"
+
+# F12 (R1e): the saas_app attribute of an Access application (client ID, issuer, endpoints and
+# any future SaaS attribute) is redacted to its closing brace, a one-line saas_app gets the
+# marker, and the client ID inside an OIDC issuer or SAML endpoint URL is redacted on any
+# line; the other attributes of the application and other blocks are unchanged. The IDs are
+# made up for the test.
+app_text='cloudflare_zero_trust_access_application.langfuse_oidc: Refreshing state... [id=00000000-0000-4000-8000-000000000002]
+  # cloudflare_zero_trust_access_application.langfuse_oidc will be destroyed
+  - resource "cloudflare_zero_trust_access_application" "langfuse_oidc" {
+      - name     = "Access for SaaS application for Langfuse login" -> null
+      - saas_app = {
+          - auth_type     = "oidc" -> null
+          - client_id     = "made-up-client-id-0001" -> null
+          - client_secret = (sensitive value) -> null
+          - custom_claims = [
+              - {
+                  - name = "x" -> null
+                },
+            ] -> null
+          - public_key    = "made-up-public-key" -> null
+          - redirect_uris = [
+              - "https://langfuse.example/api/auth/callback/custom",
+            ] -> null
+          - new_attr      = "made-up-future" -> null
+        } -> null
+      - type     = "saas" -> null
+    }
+  + resource "cloudflare_zero_trust_access_application" "langfuse_oidc_rotated" {
+      + name     = "Access for SaaS application for Langfuse login"
+      + saas_app = (known after apply)
+    }
+  + resource "cloudflare_access_application" "old" {
+      + saas_app {
+          + client_id = "made-up-client-id-0002"
+        }
+      + type = "saas"
+    }
+  + resource "aws_ssm_parameter" "p" {
+      + name  = "langfuse-oidc-credentials"
+      + value = (sensitive value)
+    }
+  + resource "cloudflare_record" "saas_app" {
+      + name = "saas_app"
+    }
+issuer https://team.example/cdn-cgi/access/sso/oidc/made-up-client-id-0003 and https://team.example/cdn-cgi/access/sso/saml/made-up-0004/x'
+app_want='cloudflare_zero_trust_access_application.langfuse_oidc: Refreshing state... [id=00000000-0000-4000-8000-000000000002]
+  # cloudflare_zero_trust_access_application.langfuse_oidc will be destroyed
+  - resource "cloudflare_zero_trust_access_application" "langfuse_oidc" {
+      - name     = "Access for SaaS application for Langfuse login" -> null
+      - saas_app = {
+          - auth_type     = (redacted by BOXP-1014)
+          - client_id     = (redacted by BOXP-1014)
+          - client_secret = (redacted by BOXP-1014)
+          - custom_claims = (redacted by BOXP-1014)
+              - {
+                  - name = (redacted by BOXP-1014)
+                },
+            (redacted by BOXP-1014)
+          - public_key    = (redacted by BOXP-1014)
+          - redirect_uris = (redacted by BOXP-1014)
+              - (redacted by BOXP-1014)
+            (redacted by BOXP-1014)
+          - new_attr      = (redacted by BOXP-1014)
+        }
+      - type     = "saas" -> null
+    }
+  + resource "cloudflare_zero_trust_access_application" "langfuse_oidc_rotated" {
+      + name     = "Access for SaaS application for Langfuse login"
+      + saas_app = (redacted by BOXP-1014)
+    }
+  + resource "cloudflare_access_application" "old" {
+      + saas_app {
+          + client_id = (redacted by BOXP-1014)
+        }
+      + type = "saas"
+    }
+  + resource "aws_ssm_parameter" "p" {
+      + name  = "langfuse-oidc-credentials"
+      + value = (sensitive value)
+    }
+  + resource "cloudflare_record" "saas_app" {
+      + name = "saas_app"
+    }
+issuer https://team.example/cdn-cgi/access/sso/oidc/(redacted by BOXP-1014) and https://team.example/cdn-cgi/access/sso/saml/(redacted by BOXP-1014)/x'
+printf '%s\n' "$app_text" >"$tmp/out"
+printf '%s\n' "$app_text" >"$tmp/err"
+run_filter 0 plan
+expect "F12 Access application saas_app and SSO URLs are redacted (stdout)" "$app_want" "$out_got"
+expect "F12 Access application saas_app and SSO URLs are redacted (stderr)" "$app_want" "$err_got"
 : >"$tmp/err"
 
 if ((failures > 0)); then
