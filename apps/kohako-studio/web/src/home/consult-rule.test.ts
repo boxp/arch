@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { chunkAt, consultScope, lastHeadingAbove, noteChunks, resendAfterReload } from '../../web/src/home/notechat.ts'
-import { createNoteChat, type NoteChatHermes } from './note-chat.js'
-import type { NoteResult } from './notes.js'
+import { chunkAt, consultScope, lastHeadingAbove, noteChunks, resendAfterReload } from './notechat'
+import { createNoteChat, type NoteChatHermes } from '../../../bff/src/note-chat'
+import type { NoteResult } from '../../../bff/src/notes'
 
 /*
  * 停滞レビュー BOXP-1048 の決まり（vault Projects/kohako-home/note-consult-spec.md「節の選び方」「検証の手段と範囲」）:

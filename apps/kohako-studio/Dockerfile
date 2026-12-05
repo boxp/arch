@@ -6,6 +6,9 @@ RUN npm ci
 COPY web/ ./
 # web のテスト (dolls.test.ts) は ../nginx.conf の旧い人形名の表を突き合わせる。/src の一つ上に置く (BOXP-793)
 COPY nginx.conf /nginx.conf
+# BOXP-1046: 相談の決まりの試験 (src/home/consult-rule.test.ts) は画面の純関数と本物の BFF の note-chat を同じ並びで通す。
+# BFF イメージの文脈は bff/ だけなので、この試験は web 側で /bff/src を読んで走らせる（読むだけ）
+COPY bff/src/ /bff/src/
 RUN npm run typecheck && npm run check && npm test && npm run build
 
 # 試作候補: candidates/fetch.sh が取り出した各版を /kohako/candidates/<id>/ 用に個別ビルドする。
