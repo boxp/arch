@@ -46,16 +46,31 @@ export function consultStep(s: ConsultState, e: ConsultEvent): { state: ConsultS
   }
 }
 
+/** 読み直して送る: 押した時に決めたもの（ノート・移動の回数・質問・引用・節）。 */
+export type ResendSnap = { path: string; nav: number; text: string; quote?: Quote; section?: string }
 /**
- * 読み直して送る: 読み直し（非同期）の間に別のノートへ移った・閉じた時は送らない。
- * 本人が送ると決めたのは押した時のノートだけ（ほかのノートの本文・下書き・版を渡さない）。
+ * 読み直して送る: 読み直し（非同期）の後に送ってよいか、送るなら何を送るか。
+ * 本人が送ると決めたのは押した時のノートと質問・引用だけ。読み直しの間に一度でも別のノートを開いた・閉じた
+ * （移動の回数が変わった）時、押した後に書いた入力欄の文、ほかのノートの本文・下書き・版は渡さない。
  */
-export function mayResendAfterReload(
-  target: string | undefined,
-  now: string | undefined,
-  current: { path: string } | null,
-): boolean {
-  return !!target && now === target && current?.path === target
+export function resendAfterReload(
+  snap: ResendSnap | null,
+  now: { path: string | undefined; nav: number; current: { path: string; version: string } | null; bodyText: string },
+):
+  | { ok: true; path: string; version: string; text: string; selection?: Quote; section?: string }
+  | { ok: false; reason: 'moved' | 'quote' | 'empty' } {
+  if (!snap || now.nav !== snap.nav || now.path !== snap.path || now.current?.path !== snap.path)
+    return { ok: false, reason: 'moved' }
+  if (snap.quote && !now.bodyText.includes(snap.quote.text)) return { ok: false, reason: 'quote' }
+  if (!snap.text) return { ok: false, reason: 'empty' }
+  return {
+    ok: true,
+    path: snap.path,
+    version: now.current.version,
+    text: snap.text,
+    ...(snap.quote ? { selection: snap.quote } : {}),
+    ...(snap.section ? { section: snap.section } : {}),
+  }
 }
 
 const kb = (bytes: number) => Math.max(1, Math.round(bytes / 1024))
@@ -98,7 +113,7 @@ export function consultFailure(status: number, error: string): { text: string; a
 }
 
 type Call = (path: string, init?: RequestInit) => Promise<{ status: number; data: Record<string, unknown> | null }>
-type Quote = { text: string; heading?: string }
+export type Quote = { text: string; heading?: string }
 type Message = {
   requestId: string
   text: string
@@ -218,7 +233,8 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     lastPayload: Payload | null = null,
     alertAction: 'reload' | 'resend' | 'none' = 'none',
     localNote = '',
-    selection: Quote | null = null
+    selection: Quote | null = null,
+    nav = 0 // ノートを替えた・閉じた回数（読み直して送るの間の移動を見る）
   const drafts = new Map<string, { text: string; quote?: Quote }>()
   const draft = () => (path ? (drafts.get(path) ?? { text: '' }) : { text: '' })
   function remember() {
@@ -347,8 +363,13 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     const error = typeof r.data?.error === 'string' ? r.data.error : ''
     if (r.status === 202 || r.status === 200) {
       // 受け付けた質問と引用は、やりとりへ移る（入力欄からは消す）。
-      drafts.delete(payload.path)
-      if (payload.path === path) input.value = ''
+      // 押した後に書いた文（送っていない次の下書き）は消さない。
+      const left = payload.path === path ? input.value.trim() : (drafts.get(payload.path)?.text ?? '').trim()
+      if (left === payload.text) {
+        drafts.delete(payload.path)
+        if (payload.path === path) input.value = ''
+      } else
+        drafts.set(payload.path, { text: payload.path === path ? input.value : (drafts.get(payload.path)?.text ?? '') })
       if (r.data?.status === 'pending') {
         pending = { requestId: payload.requestId, path: payload.path, epoch }
         void poll(payload.requestId, epoch)
@@ -421,29 +442,38 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     hideAlert()
     render()
     const epoch = st.epoch
-    const target = path
-    await preview.reload()
-    if (!mayResendAfterReload(target, path, preview.current())) {
-      // 読み直しの間に別のノートを開いた・閉じた: 何も送らない（移った先の下書きはそのまま）。
-      step({ type: 'failed', epoch })
-      render()
-      return
-    }
+    // 押した時に決める: ノート・移動の回数・質問・引用・節。押した後の入力欄や移動先のものは使わない。
     const d = draft()
-    if (d.quote && !(preview.body.textContent ?? '').includes(d.quote.text)) {
-      if (path) drafts.set(path, { text: input.value })
+    const snap: ResendSnap | null = path
+      ? {
+          path,
+          nav,
+          text: input.value.trim(),
+          ...(d.quote ? { quote: d.quote } : {}),
+          ...(topHeading() ? { section: topHeading() } : {}),
+        }
+      : null
+    await preview.reload()
+    const r = resendAfterReload(snap, {
+      path,
+      nav,
+      current: preview.current(),
+      bodyText: preview.body.textContent ?? '',
+    })
+    if (!r.ok) {
+      // moved: 読み直しの間に別のノートを開いた・閉じた（戻ってきた時も）: 何も送らない（移った先の下書きはそのまま）。
+      if (r.reason === 'quote' && path) {
+        const cur = drafts.get(path)
+        drafts.set(path, { text: cur?.text ?? input.value })
+      }
       step({ type: 'failed', epoch })
-      showAlert('選んだ所が新しい本文に見当たらないため、引用を外しました。この質問は送っていません。', 'none')
+      if (r.reason === 'quote')
+        showAlert('選んだ所が新しい本文に見当たらないため、引用を外しました。この質問は送っていません。', 'none')
       render()
       return
     }
-    const payload = payloadNow()
-    if (!payload?.text) {
-      step({ type: 'failed', epoch })
-      render()
-      return
-    }
-    void submit(payload)
+    const { ok: _ok, ...rest } = r
+    void submit({ requestId: newId(), ...rest })
   })
   quoteX.addEventListener('click', () => {
     if (path) drafts.set(path, { text: input.value })
@@ -555,6 +585,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       if (next === undefined) {
         remember()
         if (st.open) step({ type: 'close' })
+        if (path !== undefined) nav++
         path = undefined
         selBtn.hidden = true
         hideAlert()
@@ -563,6 +594,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       }
       if (next !== path) {
         remember()
+        nav++
         path = next
         hideAlert()
         localNote = ''
