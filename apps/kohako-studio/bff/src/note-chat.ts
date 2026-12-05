@@ -135,7 +135,16 @@ type Req = {
   message: ChatMessage
   path: string
   hash: string
-  input: string
+  /** Hermes へ渡す入力（本文を含む）。run の間だけ持ち、終わったら消す（本文を BFF に残さない）。 */
+  input?: string
+  /** 送り直しで同じ入力を作り直すための材料（本文は含まない）。 */
+  build: {
+    question: string
+    version: string
+    delivered: Delivered | undefined
+    selection?: Selection
+    section?: string
+  }
   sessionId: string
   runId?: string
   cancelRequested?: boolean
@@ -181,6 +190,8 @@ export function createNoteChat(deps: {
     for (const [path, t] of threads)
       if (deps.now() - t.lastAt > KEEP_MS && !(busy && busy.path === path)) dropThread(path)
   }
+  // 呼ばれなくても 24 時間を過ぎたやりとりを消す（質問・返事・引用の先頭を長く残さない）。
+  setInterval(sweep, 600_000).unref?.()
   const view = (r: Req) => ({
     requestId: r.message.requestId,
     status: r.message.status,
@@ -193,8 +204,9 @@ export function createNoteChat(deps: {
   const logLine = (result: string, scope: string, size: number, quote: boolean) =>
     log(JSON.stringify({ event: 'note_chat', result, scope, bytes: size, quote }))
 
-  function start(r: Req) {
+  function start(r: Req, input: string) {
     busy = r
+    r.input = input
     r.message.status = 'pending'
     r.message.error = undefined
     r.cancelRequested = undefined
@@ -229,7 +241,7 @@ export function createNoteChat(deps: {
       try {
         result = await deps.hermes.run(
           r.message.requestId,
-          r.input,
+          input,
           r.sessionId,
           NOTE_CHAT_INSTRUCTIONS,
           onApproval,
@@ -240,6 +252,7 @@ export function createNoteChat(deps: {
         result = { status: 'unknown', error: 'internal_error' }
       }
       controller.abort()
+      r.input = undefined
       const t = threads.get(r.path)
       if (r.blocked) {
         r.message.status = 'failed'
@@ -312,9 +325,22 @@ export function createNoteChat(deps: {
         if (existing.hash !== hash) return { status: 409, body: { error: 'conflict' } }
         if (existing.message.status === 'failed' && RETRYABLE.has(existing.message.error ?? '')) {
           if (busy) return { status: 429, body: { error: 'busy' } }
-          // 届かなかった依頼の送り直し: 同じ入力・同じ session（同じ Idempotency-Key）。
-          start(existing)
-          logLine('retried', existing.message.scope, bytes(existing.input), !!existing.message.quote)
+          // 届かなかった依頼の送り直し: 読み直して同じ入力を作り直し、同じ session（同じ Idempotency-Key）で送る。
+          const again = await deps.readNote(existing.path)
+          if (again.state !== 'ok') return { status: 503, body: { error: 'note_unavailable' } }
+          if (again.note.version !== existing.build.version) return { status: 409, body: { error: 'note_changed' } }
+          if (busy) return { status: 429, body: { error: 'busy' } }
+          const b = existing.build
+          const rebuilt = buildNoteInput({
+            question: b.question,
+            path: existing.path,
+            text: again.note.text,
+            delivered: b.delivered,
+            selection: b.selection,
+            section: b.section,
+          })
+          start(existing, rebuilt.input)
+          logLine('retried', existing.message.scope, bytes(rebuilt.input), !!existing.message.quote)
           return { status: 202, body: view(existing) }
         }
         return { status: 200, body: view(existing) }
@@ -393,9 +419,16 @@ export function createNoteChat(deps: {
       }
       t.messages.push(message)
       t.lastAt = deps.now()
-      const r: Req = { message, path: x.path, hash, input: built.input, sessionId: t.sessionId, delivers }
+      const r: Req = {
+        message,
+        path: x.path,
+        hash,
+        build: { question: text, version: read.note.version, delivered: t.delivered, selection, section },
+        sessionId: t.sessionId,
+        delivers,
+      }
       requests.set(x.requestId, r)
-      start(r)
+      start(r, built.input)
       logLine('accepted', built.scope, bytes(built.input), !!selection)
       return { status: 202, body: view(r) }
     },
@@ -407,6 +440,8 @@ export function createNoteChat(deps: {
       const s = await deps.hermes.stop(r.runId)
       return s === 'unknown' ? 'unknown' : 'ok'
     },
+    /** テスト用: 入力（本文を含む）を持っている依頼の数。run の間だけ 1 になりうる。 */
+    inputsHeld: () => [...requests.values()].filter((r) => r.input !== undefined).length,
     reset(path: string): 'ok' | 'busy' {
       if (busy && busy.path === path) return 'busy'
       dropThread(path)

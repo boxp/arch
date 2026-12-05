@@ -413,6 +413,30 @@ describe('相談の会話（例 2〜11）', () => {
     expect((await c.submit(msg())).status).toBe(200)
     expect(f.calls).toHaveLength(2)
   })
+  it('本文を残さない: run が終わったら依頼の記録に入力（本文）を持たない。送り直しは読み直して同じ入力を作り、版が違えば 409', async () => {
+    let first = true
+    let text = SMALL
+    const f = fake({
+      result: async () => {
+        if (first) {
+          first = false
+          return { status: 'failed', error: 'hermes_unavailable' }
+        }
+        return { status: 'done', text: 'ok' }
+      },
+    })
+    const { c } = chat(f.hermes, async () => ok(P, text))
+    await c.submit(msg())
+    await settle()
+    expect(c.inputsHeld()).toBe(0)
+    text = `${SMALL}追記\n`
+    expect(await c.submit(msg())).toMatchObject({ status: 409, body: { error: 'note_changed' } })
+    text = SMALL
+    expect((await c.submit(msg())).status).toBe(202)
+    await settle()
+    expect(f.calls[1].input).toBe(f.calls[0].input)
+    expect(c.inputsHeld()).toBe(0)
+  })
   it('結果不明は run を止めて次から新しい session にする', async () => {
     let unknown = true
     const f = fake({
