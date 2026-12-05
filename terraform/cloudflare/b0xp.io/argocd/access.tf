@@ -65,6 +65,13 @@ resource "cloudflare_zero_trust_access_service_token" "github_action_token" {
   account_id = var.account_id
   name       = "GitHub Action - ArgoCD API"
 
+  # BOXP-1014 (INC-10): 過去の公開 plan 成果物に値が出ていた client_secret をその場で交換する。
+  # client_id は変えない。lolice の必須CI(argocd-prune-guard・argocd-diff)は GitHub repo secret
+  # ARGOCD_API_TOKEN_SECRET に複写した値で読むため、旧 secret を下の期限まで受け付けて
+  # その間に本人が repo secret を SSM の新値へ更新する。更新を確かめたら期限を過去へ縮めて旧 secret を即失効させる。
+  client_secret_version             = 2
+  previous_client_secret_expires_at = "2026-12-12T00:00:00Z"
+
   # トークンローテーション設定
   lifecycle {
     create_before_destroy = true
