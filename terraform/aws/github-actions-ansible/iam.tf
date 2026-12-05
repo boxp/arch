@@ -42,8 +42,6 @@ resource "aws_iam_policy" "ssm_read" {
         ]
         Resource = [
           "arn:aws:ssm:ap-northeast-1:${var.aws_account_id}:parameter/bastion-tunnel-token",
-          "arn:aws:ssm:ap-northeast-1:${var.aws_account_id}:parameter/bastion-cf-access-client-id",
-          "arn:aws:ssm:ap-northeast-1:${var.aws_account_id}:parameter/bastion-cf-access-client-secret",
           # BOXP-1014: 交換後の token(JSON: client_id, client_secret)
           "arn:aws:ssm:ap-northeast-1:${var.aws_account_id}:parameter/bastion-cf-access-credentials"
         ]
