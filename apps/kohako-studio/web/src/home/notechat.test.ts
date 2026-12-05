@@ -8,8 +8,10 @@ import {
   initialConsult,
   afterSendResponse,
   headingsSig,
+  knownFor,
   mayResend,
   resendAfterReload,
+  selectionFor,
 } from './notechat'
 import { type Inline, parseMarkdown } from './markdown'
 import { splitFrontmatter } from './notepreview'
@@ -165,13 +167,20 @@ describe('読み直して送る: 押した時のノート・質問・引用だ�
     bodyText: '本文 選んだ所 本文',
     ...o,
   })
-  it('押した時と同じノートが読めている時は、押した時の質問・引用・節と新しい版で送る', () => {
+  it('押した時と同じノートが読めている時は、押した時の質問・引用と新しい版で送る（引用がある時は見ている節を送らない）', () => {
     expect(resendAfterReload(snap, now())).toEqual({
       ok: true,
       path: 'A.md',
       version: 'v2',
       text: '質問1',
       selection: { text: '選んだ所' },
+    })
+    const { quote: _q, ...noQuote } = snap
+    expect(resendAfterReload(noQuote, now())).toEqual({
+      ok: true,
+      path: 'A.md',
+      version: 'v2',
+      text: '質問1',
       sectionIndex: 2,
       headingsSig: '0123456789abcdef',
     })
@@ -304,5 +313,36 @@ describe('画面と BFF で見出しの数え方が同じ（合成ノート）',
       .map((b) => textOf(b.inline ?? []))
     expect(heads).toHaveLength(5)
     expect(headingsSig(heads)).toBe('dc3b4841f9d7a2d3')
+  })
+})
+
+describe('選んだ所は、選んだノートで移っていない時だけ使う（仕様「条件と例外」）', () => {
+  const cap = { quote: { text: 'A の文' }, path: 'A.md', nav: 2 }
+  it('同じノート・同じ移動の回数なら使う', () => {
+    expect(selectionFor(cap, { path: 'A.md', nav: 2 })).toEqual({ text: 'A の文' })
+  })
+  it('A で選んだ後に B を開いた（読み込み中も含む）・A→B→A と戻った時は使わない', () => {
+    expect(selectionFor(cap, { path: 'B.md', nav: 3 })).toBeNull()
+    expect(selectionFor(cap, { path: 'A.md', nav: 4 })).toBeNull()
+    expect(selectionFor(cap, { path: undefined, nav: 3 })).toBeNull()
+    expect(selectionFor(null, { path: 'A.md', nav: 2 })).toBeNull()
+  })
+})
+describe('画面が表示した渡し済みの範囲を BFF へ伝える（仕様「BFF の口」known）', () => {
+  const d = { version: 'v1', full: true, sections: [] }
+  it('今の版の渡し済みだけを伝える。版が違えば伝えない（「新しく渡す」と表示している）', () => {
+    expect(knownFor(d, 'v1')).toEqual(d)
+    expect(knownFor(d, 'v2')).toBeUndefined()
+    expect(knownFor(null, 'v1')).toBeUndefined()
+  })
+})
+describe('送らなかった時の表示（scope_changed・quote_mismatch）', () => {
+  it('渡し済みの範囲が変わった・選んだ所がノートに無い時は、送っていないと伝え、自動では送り直さない', () => {
+    const a = consultFailure(409, 'scope_changed')
+    expect(a.action).toBe('none')
+    expect(a.text).toContain('送っていません')
+    const b = consultFailure(409, 'quote_mismatch')
+    expect(b.action).toBe('none')
+    expect(b.text).toContain('送っていません')
   })
 })

@@ -130,10 +130,30 @@ export function resendAfterReload(
     version: now.current.version,
     text: snap.text,
     ...(snap.quote ? { selection: snap.quote } : {}),
-    ...(snap.sectionIndex !== undefined && snap.headingsSig
+    // 選んだ所がある時は、その引用の節（引用の中の番号）だけを BFF が確かめる。見ている節は送らない。
+    ...(!snap.quote && snap.sectionIndex !== undefined && snap.headingsSig
       ? { sectionIndex: snap.sectionIndex, headingsSig: snap.headingsSig }
       : {}),
   }
+}
+
+/**
+ * 選んだ所は、選んだノートで、その後に移っていない（替えた・閉じた・戻ってきた）時だけ使う。
+ * A で選んだまま B を開いた（読み込み中も含む）後に「選んだ所を聞く」を押しても、A の文を B の下書きに入れない。
+ */
+export function selectionFor(
+  captured: { quote: Quote; path: string; nav: number } | null,
+  now: { path: string | undefined; nav: number },
+): Quote | null {
+  return captured && captured.path === now.path && captured.nav === now.nav ? captured.quote : null
+}
+type Delivered = { version?: string; full: boolean; sections: string[] }
+/**
+ * BFF へ伝える「画面が表示した渡し済みの範囲」。今の版の渡し済みだけ（版が違えば「新しく渡す」と表示しているので伝えない）。
+ * BFF は記録がこれより少なければ（24 時間を過ぎた等）、表示より多く渡さないよう送らない（409 scope_changed）。
+ */
+export function knownFor(delivered: Delivered | null, version: string): Delivered | undefined {
+  return delivered?.version && delivered.version === version ? delivered : undefined
 }
 
 const kb = (bytes: number) => Math.max(1, Math.round(bytes / 1024))
@@ -170,6 +190,16 @@ export function consultFailure(status: number, error: string): { text: string; a
   if (error === 'note_too_large') return { text: '大きいノートのため、送っていません', action: 'none' }
   if (error === 'input_too_large')
     return { text: '質問と選んだ所が長いため、送っていません。選ぶ所を短くしてください。', action: 'none' }
+  if (error === 'scope_changed')
+    return {
+      text: '渡し済みの範囲が変わりました（24時間たった・新しい相談になった など）。この質問は送っていません。上の「渡るもの」を確かめて、もう一度送ってください。',
+      action: 'none',
+    }
+  if (error === 'quote_mismatch')
+    return {
+      text: '選んだ所がこのノートの今の本文に見つかりません。この質問は送っていません。引用を外すか、選び直してください。',
+      action: 'none',
+    }
   if (error === 'cancelled') return { text: '止めました', action: 'none' }
   if (error === 'tool_blocked')
     return {
@@ -207,6 +237,7 @@ type Payload = {
   selection?: Quote
   sectionIndex?: number
   headingsSig?: string
+  known?: Delivered
 }
 const SUGGESTIONS = ['要点を 3 つで', '決める事を並べて', '分かりにくい所は？']
 const post = (body: unknown): RequestInit => ({
@@ -308,7 +339,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     lastPayload: Payload | null = null,
     alertAction: 'reload' | 'resend' | 'none' = 'none',
     localNote = '',
-    selection: Quote | null = null,
+    selection: { quote: Quote; path: string; nav: number } | null = null,
     nav = 0, // ノートを替えた・閉じた回数（読み直して送るの間の移動を見る）
     reloadFor: { path: string; nav: number } | null = null, // 書き換わりの警告を出したノートと移動の回数
     resendFor: { path: string; nav: number } | null = null // 「もう一度送る」を出したノートと移動の回数
@@ -494,6 +525,12 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       const f = consultFailure(r.status, error)
       showAlert(f.text, f.action === 'resend' ? 'resend' : 'none')
       if (f.action === 'resend') resendFor = sentAt
+      // 渡し済みの範囲が変わった: 今の記録を読み直して「渡るもの」の表示を合わせる（送り直しはしない）。
+      if (error === 'scope_changed') {
+        render()
+        await loadThread()
+        return
+      }
     }
     render()
   }
@@ -501,7 +538,9 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     const cur = preview.current()
     if (!cur || cur.path !== path) return null
     const d = draft()
-    const section = topHeading()
+    // 選んだ所がある時は、引用の節だけ（見ている節は送らない）。
+    const section = d.quote ? undefined : topHeading()
+    const known = knownFor(thread.delivered, cur.version)
     return {
       requestId: newId(),
       path: cur.path,
@@ -509,6 +548,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       text: input.value.trim(),
       ...(d.quote ? { selection: d.quote } : {}),
       ...(section ?? {}),
+      ...(known ? { known } : {}),
     }
   }
   form.addEventListener('submit', (e) => {
@@ -571,7 +611,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
           nav,
           text: input.value.trim(),
           ...(d.quote ? { quote: d.quote } : {}),
-          ...(topHeading() ?? {}),
+          ...(d.quote ? {} : (topHeading() ?? {})),
         }
       : null
     await preview.reload()
@@ -594,7 +634,8 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       return
     }
     const { ok: _ok, ...rest } = r
-    void submit({ requestId: newId(), ...rest })
+    const known = knownFor(thread.delivered, rest.version)
+    void submit({ requestId: newId(), ...rest, ...(known ? { known } : {}) })
   })
   quoteX.addEventListener('click', () => {
     if (path) drafts.set(path, { text: input.value })
@@ -667,9 +708,16 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       return
     }
     const range = sel.getRangeAt(0)
+    const cur = preview.current()
+    if (!path || cur?.path !== path) {
+      selection = null
+      selBtn.hidden = true
+      return
+    }
     selection = {
-      text: text.slice(0, 4000),
-      ...(headingOf(range.startContainer) ?? {}),
+      quote: { text: text.slice(0, 4000), ...(headingOf(range.startContainer) ?? {}) },
+      path,
+      nav,
     }
     selBtn.hidden = false
     if (phone()) {
@@ -689,8 +737,12 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
   // 押した時に選択が外れないよう、押し下げでは何もしない。
   selBtn.addEventListener('pointerdown', (e) => e.preventDefault())
   selBtn.addEventListener('click', () => {
-    if (!selection || !path) return
-    drafts.set(path, { text: st.open ? input.value : draft().text, quote: selection })
+    // 選んだノートで、その後に移っていない時だけ（A の文を B の下書きに入れない）。
+    const quote = selectionFor(selection, { path, nav })
+    selection = null
+    selBtn.hidden = true
+    if (!quote || !path) return
+    drafts.set(path, { text: st.open ? input.value : draft().text, quote })
     step({ type: 'quote' })
     selBtn.hidden = true
     document.getSelection()?.removeAllRanges()
@@ -716,6 +768,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
         if (path !== undefined) nav++
         path = undefined
         step({ type: 'navigate' })
+        selection = null
         selBtn.hidden = true
         hideAlert()
         render()
@@ -725,6 +778,9 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
         remember()
         nav++
         path = next
+        // 前のノートで選んだ所は捨てる（新しいノートの下書きに入れない）。
+        selection = null
+        selBtn.hidden = true
         hideAlert()
         localNote = ''
         thread = { messages: [], busy: !!pending, delivered: null }

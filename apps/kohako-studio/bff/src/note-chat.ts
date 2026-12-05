@@ -110,12 +110,28 @@ export function noteSections(text: string): Section[] {
     return { level: h.level, title: h.title, start: h.start, end: next ? next.start : text.length }
   })
 }
+/**
+ * 引用の照合用の文字列: 画面に出る文に近づけ（リンクは表示の文字、画像は無し）、文字と数字だけを残す。
+ * 引用がこのノート（節）の中にあるかを、記号・空白・改行の違いを無視して確かめる。合わなければ渡さない側に倒す。
+ */
+export function textKey(text: string): string {
+  return text
+    .replace(/!\[\[[^\]]*\]\]/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[\[([^\]|]*)\|([^\]]*)\]\]/g, '$2')
+    .replace(/\[\[([^\]]*)\]\]/g, (_, p: string) =>
+      (p.replace(/#.*$/s, '').split('/').pop() ?? p).replace(/\.md$/i, ''),
+    )
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .normalize('NFKC')
+    .replace(/[^\p{L}\p{N}]/gu, '')
+}
 /** 画面の見出し文字に合わせた比較用の一覧（記号を外した文字）。 */
 const sectionsSig = (sections: Section[]) => headingsSig(sections.map((s) => s.title))
 
 export type BuildResult =
   | { input: string; scope: 'full' | 'partial' | 'none'; section?: string }
-  | { error: 'input_too_large' }
+  | { error: 'input_too_large' | 'quote_mismatch' }
 
 export function buildNoteInput(o: {
   question: string
@@ -138,15 +154,20 @@ export function buildNoteInput(o: {
   const head = '【家の画面からのノート相談メモ】ご主人さまが家の画面で読んでいるノート: '
   const body = escapeMarkers(o.text)
   const fullMemo = `${head}${o.path}（全文${updated ? '。前に渡した内容から新しくなりました' : ''}）。${tail}\n<<<NOTE_BEGIN>>>\n${body}\n<<<NOTE_END>>>`
+  // 選んだ所は、この版のノートの中にある時だけ渡す（別のノートの抜粋・前の版にしか無い文を渡さない）。
+  const quoteKey = o.selection ? textKey(o.selection.text) : ''
+  if (o.selection && !textKey(o.text).includes(quoteKey)) return { error: 'quote_mismatch' }
   const sections = noteSections(o.text)
   // 節は「画面の何番目の見出しか」で決める。画面の見出し一覧（指紋）がこの版と同じ時だけ使い、
   // 違う・無い時はどの節の本文も渡さない（見出しの一覧だけ）。名前では選ばない（別の節を渡さない）。
+  // 選んだ所がある時は、その引用の節番号だけを使い（見ている節には置き換えない）、その節が引用を含む時だけ渡す。
   const sig = sectionsSig(sections)
-  const byQuote = o.selection?.headingIndex !== undefined
-  const index = byQuote ? o.selection?.headingIndex : o.sectionIndex
-  const wantSig = byQuote ? o.selection?.headingsSig : o.headingsSig
+  const index = o.selection ? o.selection.headingIndex : o.sectionIndex
+  const wantSig = o.selection ? o.selection.headingsSig : o.headingsSig
   const indexOk = typeof index === 'number' && Number.isInteger(index) && index >= 0 && index < sections.length
-  const chosen = indexOk && wantSig === sig ? sections[index as number] : undefined
+  const picked = indexOk && wantSig === sig ? sections[index as number] : undefined
+  const chosen =
+    picked && (!o.selection || textKey(o.text.slice(picked.start, picked.end)).includes(quoteKey)) ? picked : undefined
   const unknown = sections.length > 0 && !chosen
   let title: string | undefined
   if (chosen) {
@@ -217,12 +238,36 @@ export type SubmitBody = {
   selection?: unknown
   sectionIndex?: unknown
   headingsSig?: unknown
+  /** 画面が「渡し済み」と表示した範囲（この版のもの）。BFF の記録がそれより少なければ送らない。 */
+  known?: unknown
 }
 export type SubmitResult = { status: number; body: Record<string, unknown> }
 
 const RETRYABLE = new Set(['hermes_unavailable'])
 const nthValid = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < 10000
 const sigValid = (s: unknown) => typeof s === 'string' && /^[0-9a-f]{16}$/.test(s)
+const errorStatus = (e: 'input_too_large' | 'quote_mismatch') => (e === 'quote_mismatch' ? 409 : 413)
+/** 画面が表示した渡し済みの範囲を読む（形が違えば undefined＝不正）。null は「渡し済みは無い」と表示した。 */
+function readKnown(k: unknown): Delivered | null | undefined {
+  if (k === undefined || k === null) return null
+  const o = k as { version?: unknown; full?: unknown; sections?: unknown }
+  if (!o || typeof o !== 'object' || typeof o.version !== 'string' || !/^[0-9a-f]{64}$/.test(o.version))
+    return undefined
+  if (typeof o.full !== 'boolean' || !Array.isArray(o.sections) || o.sections.length > 200) return undefined
+  if (!o.sections.every((x) => typeof x === 'string' && x.length <= 1000)) return undefined
+  return { version: o.version, full: o.full, sections: [...(o.sections as string[])] }
+}
+/**
+ * 画面が「渡し済み」と表示した範囲を、BFF の記録が今も含んでいるか。含んでいなければ（24 時間を過ぎた・新しい相談に
+ * なった・結果不明で session を替えた）、表示より多く渡すことになるので送らない。版が今と違う表示は「新しく渡す」と
+ * 伝えているので照合しない。
+ */
+export function knownCovered(known: Delivered | null, delivered: Delivered | undefined, version: string): boolean {
+  if (!known || known.version !== version) return true
+  if (!delivered || delivered.version !== version) return false
+  if (delivered.full) return true
+  return !known.full && known.sections.every((s) => delivered.sections.includes(s))
+}
 
 export function createNoteChat(deps: {
   hermes: NoteChatHermes
@@ -381,11 +426,13 @@ export function createNoteChat(deps: {
       }
       if (x.sectionIndex !== undefined && !nthValid(x.sectionIndex)) return bad
       if (x.headingsSig !== undefined && !sigValid(x.headingsSig)) return bad
+      const known = readKnown(x.known)
+      if (known === undefined) return bad
       const sectionIndex = typeof x.sectionIndex === 'number' ? x.sectionIndex : undefined
       const sig = typeof x.headingsSig === 'string' ? x.headingsSig : undefined
       const text = x.text.trim()
       const hash = createHash('sha256')
-        .update(JSON.stringify([x.path, x.version, text, selection ?? null, sectionIndex ?? null, sig ?? null]))
+        .update(JSON.stringify([x.path, x.version, text, selection ?? null, sectionIndex ?? null, sig ?? null, known]))
         .digest('hex')
       const existing = requests.get(x.requestId)
       if (existing) {
@@ -408,7 +455,7 @@ export function createNoteChat(deps: {
             headingsSig: b.headingsSig,
           })
           // 同じ版・同じ材料なので最初と同じ結果になる（念のため、作れなければ送らない）。
-          if ('error' in rebuilt) return { status: 413, body: { error: rebuilt.error } }
+          if ('error' in rebuilt) return { status: errorStatus(rebuilt.error), body: { error: rebuilt.error } }
           start(existing, rebuilt.input)
           logLine('retried', existing.message.scope, bytes(rebuilt.input), !!existing.message.quote)
           return { status: 202, body: view(existing) }
@@ -450,6 +497,11 @@ export function createNoteChat(deps: {
           dropThread(oldest[0])
         }
       }
+      // 画面が「渡し済み」と表示した範囲が消えていたら、表示より多く（全文など）渡さないよう送らない。
+      if (!knownCovered(known, t.delivered, read.note.version)) {
+        logLine('scope_changed', 'none', 0, !!selection)
+        return { status: 409, body: { error: 'scope_changed' } }
+      }
       const built = buildNoteInput({
         question: text,
         path: x.path,
@@ -461,7 +513,7 @@ export function createNoteChat(deps: {
       })
       if ('error' in built) {
         logLine(built.error, 'none', 0, !!selection)
-        return { status: 413, body: { error: built.error } }
+        return { status: errorStatus(built.error), body: { error: built.error } }
       }
       const delivers: Delivered | undefined =
         built.scope === 'full'
