@@ -715,6 +715,27 @@ describe('相談の会話（例 2〜11）', () => {
     expect(c.thread('Projects/n1.md').messages).toHaveLength(1)
     expect(c.get('req-00000000')).toBeUndefined()
   })
+  it('断る送信（入力が大きすぎる）では新しい枠を作らず、古い相談を消さない', async () => {
+    const f = fake()
+    const big = `## A\n\n${'あ'.repeat(15950)}\n`
+    const { c } = chat(f.hermes, async (p) => ok(p, p === 'Projects/big.md' ? big : SMALL))
+    for (let i = 0; i < 20; i++) {
+      await c.submit(msg({ requestId: `req-${String(i).padStart(8, '0')}`, path: `Projects/n${i}.md` }))
+      await settle()
+    }
+    const r = await c.submit(
+      msg({
+        requestId: 'req-00000099',
+        path: 'Projects/big.md',
+        version: sha(big),
+        selection: { text: 'あ'.repeat(4000) },
+      }),
+    )
+    expect(r).toMatchObject({ status: 413, body: { error: 'input_too_large' } })
+    expect(c.thread('Projects/n0.md').messages).toHaveLength(1)
+    expect(c.get('req-00000000')).toBeDefined()
+    expect(c.thread('Projects/big.md').messages).toEqual([])
+  })
   it('ログは 1 送信 1 行で、結果・範囲・大きさ・引用の有無だけ', async () => {
     const f = fake()
     const { c, logs } = chat(f.hermes, async () => ok(P, SMALL))

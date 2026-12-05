@@ -485,7 +485,27 @@ export function createNoteChat(deps: {
       }
       // 読み取りを待つ間に別の送信が始まっていたら断る（返事待ちは 1 つだけ）。
       if (busy || requests.has(x.requestId)) return { status: 429, body: { error: 'busy' } }
-      let t = threads.get(x.path)
+      // 新しいノートの相談の枠は、入力の検査がすべて通ってから作る（断る送信で古い相談を消さない）。
+      const existingThread = threads.get(x.path)
+      // 画面が「渡し済み」と表示した範囲が消えていたら、表示より多く（全文など）渡さないよう送らない。
+      if (!knownCovered(known, existingThread?.delivered, read.note.version)) {
+        logLine('scope_changed', 'none', 0, !!selection)
+        return { status: 409, body: { error: 'scope_changed' } }
+      }
+      const built = buildNoteInput({
+        question: text,
+        path: x.path,
+        text: read.note.text,
+        delivered: existingThread?.delivered,
+        selection,
+        sectionIndex,
+        headingsSig: sig,
+      })
+      if ('error' in built) {
+        logLine(built.error, 'none', 0, !!selection)
+        return { status: errorStatus(built.error), body: { error: built.error } }
+      }
+      let t = existingThread
       if (!t) {
         t = { sessionId: newSession(), lastAt: deps.now(), messages: [] }
         threads.set(x.path, t)
@@ -496,24 +516,6 @@ export function createNoteChat(deps: {
           if (!oldest) break
           dropThread(oldest[0])
         }
-      }
-      // 画面が「渡し済み」と表示した範囲が消えていたら、表示より多く（全文など）渡さないよう送らない。
-      if (!knownCovered(known, t.delivered, read.note.version)) {
-        logLine('scope_changed', 'none', 0, !!selection)
-        return { status: 409, body: { error: 'scope_changed' } }
-      }
-      const built = buildNoteInput({
-        question: text,
-        path: x.path,
-        text: read.note.text,
-        delivered: t.delivered,
-        selection,
-        sectionIndex,
-        headingsSig: sig,
-      })
-      if ('error' in built) {
-        logLine(built.error, 'none', 0, !!selection)
-        return { status: errorStatus(built.error), body: { error: built.error } }
       }
       const delivers: Delivered | undefined =
         built.scope === 'full'
