@@ -15,7 +15,7 @@
 (def defaults
   {:quota-url "http://10.103.105.71:9464/metrics"
    :board-url "http://10.111.75.214:8090/api/kohako/board"
-   :clock-sec 760 :wait-hours 6 :delta 0 :lead-default 45 :gen-margin 90
+   :clock-sec 760 :swap-sec 600 :wait-hours 6 :delta 0 :lead-default 45 :gen-margin 90
    :idle-sha "f8247d389c492d093bfae643bd59d5efb99b9bf02ea25bd05bebfd8c9f6608a9"
    :port "/sys/bus/usb/devices/3-0:1.0/usb3-port5" :usb "/sys/bus/usb/devices/3-5"})
 (defn cfg [] (merge defaults (let [f (fs/file home "config.edn")] (when (fs/exists? f) (edn/read-string (slurp f))))))
@@ -95,13 +95,14 @@
     (log "wait video" (str out) (fs/size out) "bytes" (duration-of out) "sec")))
 
 (defn- telop-body!
-  "BOXP-944 §7.5: 残り枠の面と便りの面を交互に焼き込んだ時計区間。tel = {:label :grey :head :items}。"
+  "BOXP-944 §7.5（BOXP-1049 改訂）: 便りの 1 周（文を全部続けて）→ 残り枠の面 を焼き込んだ時計区間。tel = {:label :grey :head :items}。"
   [c t0 status tel dir body]
   (let [{:keys [win-x win-y win-w win-h px-per-frame lead]} tl/layout
         items (:items tel) n (count items)
         secs (mapv tl/face-sec items)
         clock-sec (:clock-sec c)
-        faces (tl/schedule secs clock-sec)
+        faces (tl/schedule secs clock-sec (:swap-sec c))
+        news-end (reduce max 0 (map #(+ (:at %) (:dur %)) (filter #(= :telop (:face %)) faces)))
         cuts (sort (distinct (concat (range 0 clock-sec 60) (map :at faces))))
         segs (map (fn [a b] {:a a :dur (- b a)}) cuts (concat (rest cuts) [clock-sec]))
         face-at (fn [a] (last (filter #(<= (:at %) a) faces)))
@@ -121,12 +122,14 @@
                              keys*))
         lst (fs/file dir "list.txt")
         strip (fs/file dir "strip.png") edge (fs/file dir "edge.png") win (fs/file dir "win.mov")
-        cyc (reduce + (map #(+ (:quota-sec tl/layout) %) secs))
-        starts (vec (reductions + (:quota-sec tl/layout) (map #(+ % (:quota-sec tl/layout)) (butlast secs))))
+        ;; 1 周 = 文を全部続けて → 残り枠。文 i は周の頭から starts(i) 秒目に始まる。
+        cyc (+ (reduce + secs) (:quota-sec tl/layout))
+        starts (vec (reductions + 0 (butlast secs)))
         u (str "mod(t," cyc ")")
         in (fn [i] (str "gte(" u "," (starts i) ")*lt(" u "," (+ (starts i) (secs i)) ")"))
         sum (fn [f] (str/join "+" (map f (range n))))
-        en (sum in)
+        ;; 窓は便りの面の間だけ。差し替え前の最後の 1 周より後（news-end 以降）は出さない。
+        en (str "(" (sum in) ")*lt(t," news-end ")")
         fps 30]
     (log "telop faces" (count files) "pngs," (count segs) "segments")
     (spit lst (str "ffconcat version 1.0\n"

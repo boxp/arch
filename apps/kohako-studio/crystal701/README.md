@@ -57,7 +57,7 @@ ssh boxp@golyat-4 'CRYSTAL701_HOME=~/crystal701 ~/crystal701/bin/bb -cp ~/crysta
   書かせて `telop-accept`（標準入力に出力）に渡す。失敗は `telop-fail 理由`。
 - 置き場所: `~/crystal701/telop/current.edn`（いまの便り。rename で差し替え）・`pending.edn`・`log.edn`（plan・accept・fail の記録、
   Hydrogen の生の出力と Gemini 窓の使用率つき）。
-- 10 分ごとの `run` は T0 で `current.edn` を読み、交互する時だけ「残り枠の面 10 秒 ⇄ 便りの面（文の長さで 6〜16 秒）」を焼き込む。
+- 10 分ごとの `run` は T0 で `current.edn` を読み、交互する時だけ「便りの 1 周（文 → 出典 → 返事待ちを続けて、各 6〜16 秒）→ 残り枠の面 10 秒」を 0 秒から焼き込む。1 周は 600 秒（次の差し替え）までに終わる時だけ始め、その後は 760 秒まで残り枠（BOXP-1049）。
   交互しない時・便りの書き出しに失敗した時は現行と同じ動画。記録 `history.edn` の `:telop` に札と文の数。
 - 便りを止める: `printf '{:status :failed :reason :manual}' > ~/crystal701/telop/current.edn`（次の 50 分の plan で上書きされるので、
   ずっと止めるなら codex-workspace の `kohako-telop` job を disable）。

@@ -209,15 +209,51 @@
     (is (= "ご主人さまの返事待ちは1件です。"
            (t/pending-sentence (board 100 ["BOXP-1" "boxp" "Blocked"] ["BOXP-2" "x" "Ready"]))))))
 
+(defn- sched [secs] (map (juxt :at :dur :face :idx) (t/schedule secs 760 600)))
+
+(defn- telop-runs
+  "便りの面の連なり（間に残り枠の無いひと続き）を [始め 終わり [idx…]] で。"
+  [s]
+  (->> s (partition-by #(= :telop (:face %))) (filter #(= :telop (:face (first %))))
+       (map (fn [r] [(:at (first r)) (+ (:at (last r)) (:dur (last r))) (mapv :idx r)]))))
+
 (deftest schedule-example
-  (let [s (t/schedule [10 12 8] 760)]
-    (is (= [[0 10 :quota nil] [10 10 :telop 0] [20 10 :quota nil] [30 12 :telop 1] [42 10 :quota nil] [52 8 :telop 2]
-            [60 10 :quota nil]]
-           (map (juxt :at :dur :face :idx) (take 7 s))))
+  ;; §7.5 BOXP-1049: 文 10・12・返事待ち 8（1 周 40 秒）
+  (let [s (t/schedule [10 12 8] 760 600)]
+    (is (= [[0 10 :telop 0] [10 12 :telop 1] [22 8 :telop 2] [30 10 :quota nil] [40 10 :telop 0]]
+           (take 5 (sched [10 12 8]))))
     (is (= 760 (reduce + (map :dur s))))
-    (is (every? #(<= (:dur %) 16) (filter #(= :telop (:face %)) s)))
-    (is (= [36 4] ((juxt :at :dur) (last (t/schedule [16 16 16 16 16] 40)))))
-    (is (= 4 (:dur (last (t/schedule [10] 44)))))))
+    (is (= [560 590 [0 1 2]] (last (telop-runs s))))
+    (is (= [590 :quota] ((juxt :at :face) (first (filter #(>= (:at %) 590) s)))))
+    (is (every? #(= :quota (:face %)) (filter #(>= (:at %) 590) s))))
+  ;; 長文: 16・16・14（1 周 56 秒）
+  (let [s (t/schedule [16 16 14] 760 600)]
+    (is (= [[0 16 :telop 0] [16 16 :telop 1] [32 14 :telop 2] [46 10 :quota nil]] (take 4 (sched [16 16 14]))))
+    (is (= [504 550 [0 1 2]] (last (telop-runs s))))
+    (is (= 760 (reduce + (map :dur s)))))
+  ;; 600 ちょうどに終わる 1 周は流す
+  (is (= [570 590 [0 1]] (last (telop-runs (t/schedule [10 10] 760 600)))))
+  (is (= [570 590 [0 1]] (last (telop-runs (t/schedule [10 10] 760 590)))))
+  (is (= [540 560 [0 1]] (last (telop-runs (t/schedule [10 10] 760 589)))))
+  ;; 短文: 6 秒だけ（1 周 16 秒）
+  (let [s (t/schedule [6] 760 600)]
+    (is (= [592 598 [0]] (last (telop-runs s))))
+    (is (= 760 (reduce + (map :dur s))))))
+
+(deftest schedule-never-cuts-news
+  ;; どの秒数の並びでも: 便りは 0 秒から、ひと続きは必ず文 0..n-1 の全部、600 以内、間に残り枠なし、面は切らない、760 まで埋まる
+  (doseq [n (range 1 6) secs (take 40 (iterate (fn [v] (mapv #(+ 6 (mod (+ (* 7 %) 4) 11)) v)) (vec (range 6 (+ 6 n)))))
+          :let [secs (mapv #(* 2 (quot % 2)) secs) s (t/schedule secs 760 600) runs (telop-runs s)]]
+    (is (= :telop (:face (first s))) (pr-str secs))
+    (is (= 760 (reduce + (map :dur s))) (pr-str secs))
+    (is (seq runs) (pr-str secs))
+    (doseq [[a b idxs] runs]
+      (is (= (vec (range n)) idxs) (pr-str secs a))
+      (is (<= b 600) (pr-str secs a))
+      (is (= (reduce + secs) (- b a)) (pr-str secs a)))
+    (doseq [f (filter #(= :telop (:face %)) s)] (is (= (:dur f) (secs (:idx f)))))
+    ;; 次の 1 周が入る余地があれば必ず流す（不要に残り枠を伸ばさない）
+    (is (> (+ (second (last runs)) 10 (reduce + secs)) 600) (pr-str secs))))
 
 ;; ---------- 配置 ----------
 
