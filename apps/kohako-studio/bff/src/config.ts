@@ -57,9 +57,12 @@ export function readConfig(env: NodeJS.ProcessEnv) {
       g2Username.endsWith(':default'))
   )
     throw Error('invalid G2 configuration')
-  // BOXP-1040 TD-02（CD-10）: Even AI の adapter 用 principal evenai。未設定なら無効。
+  // BOXP-1040 TD-02（CD-10）: Even AI の adapter 用 principal evenai。
   // 承認・停止は家の画面でだけ行うので、家の Access 設定がある時だけ有効にできる。default の SA では通さない。
-  const evenaiUsername = env.KOHAKO_EVENAI_USERNAME ?? ''
+  // 家の Access 設定がある時、未設定なら lolice の専用 SA を既定にする（lolice で家 BFF の Deployment に env を
+  // 足すと単一 replica の Recreate で家 BFF が止まる時間が増えるため。image 更新の入れ替えと同時に有効になる）。
+  // 空文字なら無効。既定でも通すのは audience kohako-bff-evenai の token の username がこの SA と一致した時だけ。
+  const evenaiUsername = env.KOHAKO_EVENAI_USERNAME ?? (team ? 'system:serviceaccount:even-g2-lab:kohako-evenai' : '')
   if (
     evenaiUsername &&
     (!team ||

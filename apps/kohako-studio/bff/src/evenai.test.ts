@@ -58,11 +58,18 @@ it('validates the Even AI configuration', () => {
     KOHAKO_ACCESS_AUD: 'abc123',
     KOHAKO_OWNER_EMAILS: 'owner@example.test',
   }
-  expect(readConfig(base).evenaiUsername).toBe('')
+  // 未設定なら既定の SA（lolice の Deployment に env を足して家 BFF を入れ替えずに済むように）。空文字は無効。
+  expect(readConfig(base).evenaiUsername).toBe(EVENAI_USER)
+  expect(readConfig({ ...base, KOHAKO_EVENAI_USERNAME: '' }).evenaiUsername).toBe('')
   expect(readConfig({ ...base, KOHAKO_EVENAI_USERNAME: EVENAI_USER }).evenaiUsername).toBe(EVENAI_USER)
+  expect(readConfig({ ...base, KOHAKO_EVENAI_USERNAME: 'system:serviceaccount:x:y' }).evenaiUsername).toBe(
+    'system:serviceaccount:x:y',
+  )
   for (const bad of ['kohako-evenai', 'system:serviceaccount:even-g2-lab:default', 'system:serviceaccount:x'])
     expect(() => readConfig({ ...base, KOHAKO_EVENAI_USERNAME: bad })).toThrow()
-  // 家の Access 設定なしでは有効にしない（本人の承認・停止の場所が無い）。
+  // 家の Access 設定なしでは有効にしない（本人の承認・停止の場所が無い）。未設定・空文字は無効、値があれば起動しない。
+  expect(readConfig({}).evenaiUsername).toBe('')
+  expect(readConfig({ KOHAKO_EVENAI_USERNAME: '' }).evenaiUsername).toBe('')
   expect(() => readConfig({ KOHAKO_EVENAI_USERNAME: EVENAI_USER })).toThrow()
 })
 
