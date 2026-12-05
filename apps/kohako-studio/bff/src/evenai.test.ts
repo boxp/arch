@@ -2,6 +2,9 @@
 // 期待値は vault Projects/kohako-even-g2/custom-agent-spec.md「道具を使う版 A'」の表と例から書く。
 import { afterEach, expect, it, vi } from 'vitest'
 import { createServer } from 'node:http'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createAuth, EVENAI_TOKEN_AUDIENCE } from './auth.js'
 import { createApp, evenaiInstructions, evenaiRoute, ownerTaskInstructions, studioInstructions } from './app.js'
 import { readConfig } from './config.js'
@@ -87,6 +90,7 @@ type Call = { id: string; input: unknown; session: string; instructions: string;
 type Approval = { description: string; command: string; choices: string[] }
 function fakeHermes() {
   const calls: Call[] = [],
+    watched: string[] = [],
     settle = new Map<string, (r: { status: 'done'; text: string } | { status: 'failed'; error: string }) => void>(),
     approvals = new Map<string, (runId: string, a: Approval | null) => void>()
   const approve = vi.fn(async () => 'ok' as const),
@@ -110,12 +114,20 @@ function fakeHermes() {
       onRun(`run-${id}`)
       return new Promise((r) => settle.set(id, r))
     },
+    // 再起動後の追跡: 保存済みの run ID の続きを見る（同じ結果待ち・承認の通知先を使う）。
+    watch: (runId: string, onApproval: (runId: string, a: Approval | null) => void) => {
+      const id = runId.slice(4)
+      watched.push(runId)
+      approvals.set(id, onApproval)
+      return new Promise((r) => settle.set(id, r))
+    },
     approve,
     stop,
   } as unknown as ReturnType<typeof createHermes>
   return {
     hermes,
     calls,
+    watched,
     approve,
     stop,
     done: (id: string, text: string) => settle.get(id)?.({ status: 'done', text }),
@@ -124,14 +136,16 @@ function fakeHermes() {
   }
 }
 const servers: ReturnType<typeof createServer>[] = []
+const dirs: string[] = []
 afterEach(async () => {
   for (const s of servers.splice(0)) {
     s.closeAllConnections()
     await new Promise<void>((r) => s.close(() => r()))
   }
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
   vi.restoreAllMocks()
 })
-async function start() {
+async function start(store?: string) {
   const h = fakeHermes()
   vi.spyOn(console, 'log').mockImplementation(() => {})
   const conv = (prefix: string) =>
@@ -139,11 +153,13 @@ async function start() {
       now: Date.now,
       hermes: h.hermes,
       prefix,
+      store,
       sweepMs: 0,
       activityDrainMs: 0,
       cancelSettleMs: 50,
     })
   const conversations = { owner: conv('kohako-web'), verifier: conv('kohako-verify') }
+  await conversations.owner.restore()
   const server = createServer(
     createApp({
       authenticate: async (x) =>
@@ -286,4 +302,44 @@ it('evenai sends one plain text up to 500 characters only, and waits while home 
   await t.call('owner', 'messages', t.msg('home-0001', '家の依頼'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).body).toEqual({ error: 'busy' })
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+})
+
+it('keeps tracking an Even request across a home BFF restart so home can still answer or stop it (example 6)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-'))
+  dirs.push(dir)
+  const t = await start(dir)
+  await t.call('evenai', 'messages', t.msg('evenai-0001', 'Ready にして'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  t.ask('evenai-0001')
+  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('approval'))
+  await t.conversations.owner.flush()
+  // 保存するのは追跡に要る項目だけ（Even の発言本文は保存しない）。
+  const saved = await readFile(join(dir, 'conversations-kohako-web.json'), 'utf8')
+  expect(saved).toContain('run-evenai-0001')
+  expect(saved).not.toContain('Ready にして')
+  // 家 BFF だけ再起動（Hermes の run は動き続ける）。
+  const again = await start(dir)
+  expect(again.watched).toEqual(['run-evenai-0001'])
+  again.ask('evenai-0001')
+  const seen = (await again.call('evenai', 'requests/evenai-0001')).body
+  expect(seen).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai', status: 'approval' })
+  // 家の画面の進行中には出るが、履歴の items には載せない（再起動前と同じ）。
+  const transcript = (await again.call('owner', 'conversation/transcript')).body
+  expect(transcript.active).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai' })
+  expect(transcript.items).toEqual([])
+  // Even からは引き続き承認・停止できず、家の本人はできる。
+  const approval = { requestId: 'evenai-0001', approvalId: seen.approval.approvalId }
+  expect((await again.call('evenai', 'approvals', { ...approval, choice: 'once' })).status).toBe(403)
+  expect((await again.call('evenai', 'requests/evenai-0001/cancel', {})).status).toBe(403)
+  expect((await again.call('owner', 'approvals', { ...approval, choice: 'once' })).status).toBe(200)
+  expect(again.approve).toHaveBeenCalledWith('run-evenai-0001', 'once', undefined, undefined)
+  expect((await again.call('owner', 'requests/evenai-0001/cancel', {})).status).toBe(202)
+  expect(again.stop).toHaveBeenCalledWith('run-evenai-0001')
+  // 再起動後も新しい run は作らず、保存済みの run の結果で終わる。
+  await vi.waitFor(async () =>
+    expect((await again.call('evenai', 'requests/evenai-0001')).body).toMatchObject({ status: 'failed' }),
+  )
+  expect(again.calls).toEqual([])
+  await again.conversations.owner.flush()
+  await t.conversations.owner.flush()
 })

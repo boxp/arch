@@ -232,8 +232,10 @@ export function createConversation({
       sessionStartedAt,
       lastUse,
       lastExchange: persistedExchange,
+      // BOXP-1040: Even 発（resume 付き）は本文・返信の文脈を保存しない点は通知返信と同じだが、家の画面からの承認・停止を
+      // 再起動後も続けるため、追跡に要る項目（runId・session 等）と resume の印は保存する（復元で同じ run を見続ける）。
       entries: [...entries.values()]
-        .filter((e) => !e.resume)
+        .filter((e) => !e.resume || e.origin === 'evenai')
         .map(
           ({
             requestId,
@@ -252,6 +254,7 @@ export function createConversation({
             visit,
             origin,
             via,
+            resume,
           }) => ({
             requestId,
             payloadHash,
@@ -269,6 +272,7 @@ export function createConversation({
             ...(origin ? { origin } : {}),
             ...(via ? { via } : {}),
             ...(cancelRequested ? { cancelRequested: true as const } : {}),
+            ...(resume ? { resume: true as const } : {}),
           }),
         ),
     }
