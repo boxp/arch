@@ -367,7 +367,6 @@ expect "F11 Access service token client IDs and blocks are redacted (stdout)" "$
 expect "F11 Access service token client IDs and blocks are redacted (stderr)" "$st_want" "$err_got"
 : >"$tmp/err"
 
-
 # F12 (R1e): the saas_app attribute of an Access application (client ID, issuer, endpoints and
 # any future SaaS attribute) is redacted to its closing brace, a one-line saas_app gets the
 # marker, and the client ID inside an OIDC issuer or SAML endpoint URL is redacted on any
