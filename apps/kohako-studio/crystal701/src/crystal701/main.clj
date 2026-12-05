@@ -15,7 +15,7 @@
 (def defaults
   {:quota-url "http://10.103.105.71:9464/metrics"
    :board-url "http://10.111.75.214:8090/api/kohako/board"
-   :clock-sec 760 :swap-sec 600 :wait-hours 6 :delta 0 :lead-default 45 :gen-margin 90
+   :clock-sec 760 :swap-sec 600 :wait-hours 6 :delta 0 :lead-default 45 :lead-max 90 :gen-margin 90
    :idle-sha "f8247d389c492d093bfae643bd59d5efb99b9bf02ea25bd05bebfd8c9f6608a9"
    :port "/sys/bus/usb/devices/3-0:1.0/usb3-port5" :usb "/sys/bus/usb/devices/3-5"})
 (defn cfg [] (merge defaults (let [f (fs/file home "config.edn")] (when (fs/exists? f) (edn/read-string (slurp f))))))
@@ -101,7 +101,7 @@
         items (:items tel) n (count items)
         secs (mapv tl/face-sec items)
         clock-sec (:clock-sec c)
-        faces (tl/schedule secs clock-sec (:swap-sec c))
+        faces (tl/schedule secs clock-sec (tl/news-deadline clock-sec (:swap-sec c) (:lead-max c)))
         news-end (reduce max 0 (map #(+ (:at %) (:dur %)) (filter #(= :telop (:face %)) faces)))
         cuts (sort (distinct (concat (range 0 clock-sec 60) (map :at faces))))
         segs (map (fn [a b] {:a a :dur (- b a)}) cuts (concat (rest cuts) [clock-sec]))
@@ -358,7 +358,7 @@
                                (build-clock! c t0 status seconds))
           built (now)
           prev (read-state)
-          lead (-> (if-let [r (:ready-sec prev)] (+ r 8) (:lead-default c)) (max 15) (min 90))
+          lead (-> (if-let [r (:ready-sec prev)] (+ r 8) (:lead-default c)) (max 15) (min (:lead-max c)))
           _ (log "built in" (format "%.1f" (- built start)) "s; lead" (format "%.1f" (double lead)))
           name (str "kohako-clock-" (.format (java.time.format.DateTimeFormatter/ofPattern "yyyyMMdd-HHmm")
                                              (.atZone (java.time.Instant/ofEpochSecond t0) (java.time.ZoneId/of "Asia/Tokyo"))) ".mp4")
