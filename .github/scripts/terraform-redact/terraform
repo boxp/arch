@@ -30,6 +30,13 @@
 #         inside a longer word) is replaced by the marker, and a block whose header is
 #         `resource|data "cloudflare_zero_trust_access_service_token"` (or the old
 #         "cloudflare_access_service_token") is redacted to its closing brace like a).
+#      e) BOXP-1014 R2 (Langfuse OIDC rotation): inside a block whose header is
+#         `resource|data "cloudflare_zero_trust_access_application"` (or the old
+#         "cloudflare_access_application"), the `saas_app` attribute is redacted to its closing
+#         brace like a) (client_id, issuer, sso_endpoint, public_key and any future SaaS
+#         attribute); a one-line `saas_app = ...` gets the marker as its value. On every line,
+#         the path segment after `/sso/oidc/` or `/sso/saml/` (the OIDC issuer and SAML
+#         endpoints carry the client ID there) is replaced by the marker.
 #      Other lines are unchanged.
 #   R2 terraform's exit code is returned unchanged.
 #   R3 Other subcommands and -json output are exec'd unchanged (stdin, stdout, exit code).
@@ -104,6 +111,8 @@ redact() {
       line = $0
       gsub(keyre, mark, line)
       gsub(cidre, mark, line)
+      gsub(/\/sso\/oidc\/[^"\/ \t]+/, "/sso/oidc/" mark, line)
+      gsub(/\/sso\/saml\/[^"\/ \t]+/, "/sso/saml/" mark, line)
       # Header of a tunnel resource/data block (plan, refresh, drift notes and state show).
       if (match(line, /^[ \t]*([-+~<=\/]+[ \t]+)?(resource|data)[ \t]+"[^"]*"/)) {
         head = substr(line, RSTART, RLENGTH)
@@ -118,9 +127,45 @@ redact() {
           print line; fflush(); next
         }
         inblock = 0
+        insaas = 0
+        inapp = 0
+        if (type ~ /^(cloudflare_zero_trust_access_application|cloudflare_access_application)$/ && line ~ /\{[ \t]*$/) {
+          inapp = 1
+          kw = head
+          sub(/(resource|data)[ \t]+".*$/, "", kw)
+          appcol = length(kw)
+          print line; fflush(); next
+        }
       }
-      if (inblock) {
-        if (line ~ /^[ \t]*\}[ \t]*$/ && indent_of(line) <= kwcol) {
+      # R1e: the saas_app attribute of an Access application.
+      if (inapp && !insaas && match(line, /^[ \t]*([-+~][ \t]+)?saas_app[ \t]*=?[ \t]*/)) {
+        pre = substr(line, 1, RLENGTH)
+        if (line ~ /\{[ \t]*$/) {
+          insaas = 1
+          match(line, /^[ \t]*([-+~][ \t]+)?/)
+          saascol = RLENGTH
+          print line; fflush(); next
+        }
+        sub(/[ \t]+$/, "", pre)
+        if (pre !~ /=$/) pre = pre " ="
+        print pre " " mark; fflush(); next
+      }
+      if (insaas) {
+        if (line ~ /^[ \t]*\}/ && indent_of(line) <= saascol) {
+          insaas = 0
+          close_part = line
+          sub(/\}.*$/, "}", close_part)
+          print close_part; fflush(); next
+        }
+        inblock_line = 1
+      } else {
+        inblock_line = inblock
+      }
+      if (inapp && !insaas && line ~ /^[ \t]*\}[ \t]*$/ && indent_of(line) <= appcol) {
+        inapp = 0
+      }
+      if (inblock_line) {
+        if (inblock && line ~ /^[ \t]*\}[ \t]*$/ && indent_of(line) <= kwcol) {
           inblock = 0
           print line; fflush(); next
         }
