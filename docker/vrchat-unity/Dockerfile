@@ -155,7 +155,6 @@ USER 1000:1000
 WORKDIR /home/unity
 
 # 6080: noVNC（操作できる。cloudflared → Access を通った本人だけ）
-# 6081: noVNC の閲覧専用（runner の画面確認用。キー・マウス入力・クリップボードを受け付けない）
-EXPOSE 6080 6081
+EXPOSE 6080
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/vrchat-unity-entrypoint"]

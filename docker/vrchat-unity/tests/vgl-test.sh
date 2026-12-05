@@ -2,7 +2,7 @@
 # BOXP-920 CD-11: 本番イメージの GPU 描画（VirtualGL）部品の試験。期待値は仕様 gpu-trial-spec.md §7.1 の例から決める。
 # - vrchat-unity-vgl の -d 指定の決め方と、render ノードが無いときは vglrun を使わず素のまま起動すること
 # - supervisord.conf・openbox メニュー・Dockerfile の unityhub.desktop が Hub をラッパ経由で起動すること
-# - 閲覧専用 x11vnc だけが -nosel（操作用はクリップボードを残す）
+# - 閲覧専用 VNC（5901・6081）を置かず、操作用（5900→6080）は変えないこと
 # - firefox-novgl が LD_PRELOAD と VGL_* を外すこと
 set -uo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -59,9 +59,12 @@ check "render without card -> vglrun -d egl" [ "$out" = "VGLRUN -d egl $t/bin/cm
 sv="$here/rootfs/etc/vrchat-unity/supervisord.conf"
 check "supervisord hub via vgl" grep -qx 'command=/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub --no-sandbox --disable-gpu' "$sv"
 check "only hub line uses vgl" [ "$(grep -c 'vrchat-unity-vgl' "$sv")" = 1 ]
-check "viewonly x11vnc has -nosel" grep -qE '^command=/usr/bin/x11vnc .*-viewonly.* -nosel( |$)' "$sv"
-check "interactive x11vnc keeps clipboard" [ "$(grep -E '^command=/usr/bin/x11vnc .*-rfbport 5900' "$sv" | grep -c -- '-nosel')" = 0 ]
-check "only one -nosel" [ "$(grep -c -- '-nosel' "$sv")" = 1 ]
+# 閲覧専用 VNC は本番イメージに置かない（同じ X 画面を共有 runner へ配ってしまうため。codex review P0、arch #16238）
+check "no viewonly x11vnc" [ "$(grep -vE '^;' "$sv" | grep -cE -- '-viewonly|-rfbport 5901|^\[program:x11vnc-viewonly\]')" = 0 ]
+check "no viewonly websockify (6081)" [ "$(grep -vE '^;' "$sv" | grep -cE '6081|5901|^\[program:novnc-viewonly\]')" = 0 ]
+check "Dockerfile does not expose 6081" [ "$(grep -cE '^EXPOSE .*6081' "$here/Dockerfile")" = 0 ]
+check "interactive x11vnc unchanged (5900 localhost, clipboard kept)" grep -qx 'command=/usr/bin/x11vnc -display :1 -rfbport 5900 -localhost -forever -shared -nopw -quiet' "$sv"
+check "interactive novnc unchanged (6080)" grep -qx 'command=/usr/bin/websockify --web /usr/share/novnc 6080 127.0.0.1:5900' "$sv"
 check "openbox menu hub via vgl" grep -q '<command>/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub --no-sandbox --disable-gpu</command>' "$here/rootfs/etc/xdg/openbox/menu.xml"
 check "desktop entry hub via vgl" grep -q 'Exec=/usr/local/bin/vrchat-unity-vgl /usr/bin/unityhub --no-sandbox --disable-gpu %U' "$here/Dockerfile"
 check "Dockerfile installs VirtualGL with sha256" grep -qE '^ARG VIRTUALGL_SHA256=[0-9a-f]{64}$' "$here/Dockerfile"
