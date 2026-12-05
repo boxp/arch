@@ -79,6 +79,13 @@ resource "cloudflare_zero_trust_device_default_profile" "warp_include" {
       description = "even-g2-main"
     },
     {
+      # BOXP-1040: Even AI Custom Agent adapter (lolice kohako-evenai ClusterIP).
+      # Routed by the even-g2-lab tunnel; only the Owner identity passes Gateway
+      # (../even-g2-lab/kohako_evenai.tf).
+      address     = "10.104.181.160/32"
+      description = "kohako-evenai (Even AI Custom Agent)"
+    },
+    {
       # BOXP-328: send Kohako G2 (published route on Cloudflare shared IPs)
       # through WARP/Gateway so the Access "Require Gateway" posture matches.
       # Side effect: other sites on the same Cloudflare IPs also go through
