@@ -352,6 +352,17 @@ if [[ -n "${EVEN_TERMINAL_TOKEN:-}" ]]; then
   token_args=(--token "${EVEN_TERMINAL_TOKEN}")
 fi
 
+# BOXP-1014: even-terminal prints the full token, the connection URL with the
+# token and a QR code of it at every start; the container log is shipped to the
+# shared Loki. Route its stdout and stderr through the redaction filter. If the
+# filter is missing, do not start even-terminal at all (fail closed).
+log_redact=/usr/local/bin/even-terminal-log-redact
+if [[ ! -x "${log_redact}" ]]; then
+  echo "codex-workspace-entrypoint: ${log_redact} is missing; refusing to start even-terminal" >&2
+  exit 1
+fi
+exec > >("${log_redact}") 2> >("${log_redact}" >&2)
+
 exec /usr/sbin/runuser -u boxp \
   --whitelist-environment=DOCKER_HOST,DOCKER_BUILDKIT,EDITOR,VISUAL,ANTHROPIC_API_KEY,ANTHROPIC_AUTH_TOKEN,ANTHROPIC_BASE_URL,CLAUDE_CODE_OAUTH_TOKEN,CLAUDE_CODE_USE_BEDROCK,CLAUDE_CODE_USE_VERTEX,CLAUDE_CODE_USE_FOUNDRY,GRAFANA_URL,GRAFANA_SERVICE_ACCOUNT_TOKEN,CODEX_TASK_BOARD_VAULT,CODEX_TASK_BOARD_NOTES_OMISSION_TICKETS,CODEX_CRON_ROOT,KUBECONFIG \
   -- env HOME=/home/boxp even-terminal \

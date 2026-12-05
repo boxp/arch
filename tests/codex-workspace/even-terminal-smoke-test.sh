@@ -78,4 +78,18 @@ config_stat="$(docker exec "${container}" stat -c '%U:%G %a' /home/boxp/.even-te
 sleep 5
 container_running || fail "container exited after even-terminal started"
 
+# BOXP-1014: the container log goes to the shared Loki, so it must not carry
+# the token (full, its first 8 / last 4 characters, or in the URL) nor the QR
+# code of the connection URL. The banner itself must still be there.
+logs="$(docker logs "${container}" 2>&1)"
+grep -q "Full token: <redacted>" <<<"${logs}" || fail "start banner with the redacted token not found in the container log"
+if grep -qF -e "${token}" -e "${token:0:8}" -e "${token: -4}" <<<"${logs}"; then
+  echo "error: the container log contains the even-terminal token" >&2
+  exit 1
+fi
+if LC_ALL=C grep -qE '^[[:space:]]*(▀|▄|█)((▀|▄|█)|[[:space:]])*$' <<<"${logs}"; then
+  echo "error: the container log contains a QR code line" >&2
+  exit 1
+fi
+
 echo "ok: even-terminal answers on ${base_url} ($(docker exec "${container}" even-terminal --version))"
