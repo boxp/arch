@@ -58,33 +58,7 @@ jobs:
           aws-region: ap-northeast-1
 
       - name: Setup Cloudflare credentials
-        run: |
-          CF_ID=""
-          for i in 1 2 3; do
-            CF_ID=$(aws ssm get-parameter --name "bastion-cf-access-client-id" --with-decryption --query "Parameter.Value" --output text) && break
-            echo "Retry $i: Failed to get CF_ACCESS_CLIENT_ID"
-            sleep 5
-          done
-          if [ -z "$CF_ID" ]; then
-            echo "::error::Failed to retrieve CF_ACCESS_CLIENT_ID after 3 attempts"
-            exit 1
-          fi
-
-          CF_SECRET=""
-          for i in 1 2 3; do
-            CF_SECRET=$(aws ssm get-parameter --name "bastion-cf-access-client-secret" --with-decryption --query "Parameter.Value" --output text) && break
-            echo "Retry $i: Failed to get CF_ACCESS_CLIENT_SECRET"
-            sleep 5
-          done
-          if [ -z "$CF_SECRET" ]; then
-            echo "::error::Failed to retrieve CF_ACCESS_CLIENT_SECRET after 3 attempts"
-            exit 1
-          fi
-
-          echo "::add-mask::$CF_ID"
-          echo "::add-mask::$CF_SECRET"
-          echo "CF_ACCESS_CLIENT_ID=$CF_ID" >> "$GITHUB_ENV"
-          echo "CF_ACCESS_CLIENT_SECRET=$CF_SECRET" >> "$GITHUB_ENV"
+        run: .github/scripts/bastion-cf-access-env.sh
 
       - name: Setup SSH key
         run: |

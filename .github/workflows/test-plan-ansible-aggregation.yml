@@ -13,6 +13,8 @@ on:
       - '.github/workflows/apply-ansible.yml'
       - '.github/workflows/upgrade-k8s.yml'
       - '.github/workflows/worker-hwe-kernel.yml'
+      - '.github/workflows/write-sdcard-image.yml'
+      - '.github/scripts/bastion-cf-access-env*.sh'
       - '.github/workflows/test-plan-ansible-aggregation.yml'
       - '.github-comment-ansible.yaml'
       - 'tests/test_plan_ansible_aggregation.py'
@@ -37,3 +39,5 @@ jobs:
         run: .github/scripts/cp-mutation-lock.test.sh
       - name: Run control plane conflict search tests (BOXP-920)
         run: .github/scripts/ansible-plan-cp-conflicts.test.sh
+      - name: Run bastion Access credential reader tests (BOXP-1014)
+        run: .github/scripts/bastion-cf-access-env.test.sh
