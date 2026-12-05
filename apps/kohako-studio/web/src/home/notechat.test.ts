@@ -6,6 +6,8 @@ import {
   consultScopeLine,
   consultStep,
   initialConsult,
+  afterSendResponse,
+  headingNth,
   resendAfterReload,
 } from './notechat'
 
@@ -179,5 +181,34 @@ describe('読み直して送る: 押した時のノート・質問・引用だ�
   })
   it('押した時の質問が空なら送らない', () => {
     expect(resendAfterReload({ ...snap, text: '' }, now())).toEqual({ ok: false, reason: 'empty' })
+  })
+})
+
+describe('送った後に別のノートへ移った時の応答（仕様「条件と例外」）', () => {
+  it('送ったノート・移動の回数が今と同じ時だけ、書き換わりの警告（読み直して送る）を出す', () => {
+    expect(afterSendResponse({ path: 'A.md', nav: 3 }, { path: 'A.md', nav: 3 })).toBe('show')
+  })
+  it('A の返事待ちの間に B へ移った・閉じた・A→B→A と戻った時は、遅れて届いた A の応答で警告を出さない', () => {
+    expect(afterSendResponse({ path: 'A.md', nav: 3 }, { path: 'B.md', nav: 4 })).toBe('drop')
+    expect(afterSendResponse({ path: 'A.md', nav: 3 }, { path: undefined, nav: 4 })).toBe('drop')
+    expect(afterSendResponse({ path: 'A.md', nav: 3 }, { path: 'A.md', nav: 5 })).toBe('drop')
+  })
+  it('書き換わりの警告が出ている時にノートを移ると、警告をやめて送れる状態に戻る', () => {
+    expect(consultStep({ open: true, phase: 'changed', epoch: 0 }, { type: 'navigate' })).toEqual({
+      state: { open: true, phase: 'idle', epoch: 0 },
+      send: false,
+    })
+    expect(consultStep({ open: true, phase: 'sending', epoch: 0 }, { type: 'navigate' }).state.phase).toBe('sending')
+  })
+})
+
+describe('同じ名前の見出しの何番目か（一部だけ渡すノートで別の節を渡さない）', () => {
+  it('前にある同じ名前の見出しの数を数える（空白の違いは同じとみなす）', () => {
+    const hs = ['T', 'メモ', '間', ' メモ ', 'メモ']
+    expect(headingNth(hs, 0)).toBe(0)
+    expect(headingNth(hs, 1)).toBe(0)
+    expect(headingNth(hs, 2)).toBe(0)
+    expect(headingNth(hs, 3)).toBe(1)
+    expect(headingNth(hs, 4)).toBe(2)
   })
 })

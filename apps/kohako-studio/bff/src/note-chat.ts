@@ -29,7 +29,8 @@ export const NOTE_CHAT_INSTRUCTIONS =
   'あなたの返答は家の画面の相談の欄に Markdown で表示されます（読み上げはしません）。日本語で、短く分かりやすく答えてください。'
 
 export type Delivered = { version: string; full: boolean; sections: string[] }
-export type Selection = { text: string; heading?: string }
+/** heading と同じ名前の見出しのうち何番目か（0 から）を headingNth に持つ。 */
+export type Selection = { text: string; heading?: string; headingNth?: number }
 type Section = { level: number; title: string; start: number; end: number }
 
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8')
@@ -94,6 +95,8 @@ export function buildNoteInput(o: {
   delivered: Delivered | undefined
   selection?: Selection
   section?: string
+  /** section と同じ名前の見出しのうち何番目か（0 から）。 */
+  sectionNth?: number
 }): { input: string; scope: 'full' | 'partial' | 'none'; section?: string } {
   const version = createHash('sha256').update(o.text, 'utf8').digest('hex')
   const sel = o.selection
@@ -106,15 +109,27 @@ export function buildNoteInput(o: {
   const body = escapeMarkers(o.text)
   const fullMemo = `${head}${o.path}（全文${updated ? '。前に渡した内容から新しくなりました' : ''}）。${tail}\n<<<NOTE_BEGIN>>>\n${body}\n<<<NOTE_END>>>`
   const sections = noteSections(o.text)
-  const want = plainHeading(o.selection?.heading ?? o.section ?? '')
-  const chosen = sections.find((s) => want && s.title === want) ?? sections[0]
-  const title = chosen?.title ?? '冒頭'
-  if (o.delivered && !updated && (o.delivered.full || o.delivered.sections.includes(title)))
+  // 同じ名前の見出しが複数ある時は、何番目かで決める。分からなければどの節の本文も渡さない（別の節を渡さない）。
+  const byQuote = o.selection?.heading !== undefined
+  const want = plainHeading((byQuote ? o.selection?.heading : o.section) ?? '')
+  const nth = byQuote ? o.selection?.headingNth : o.sectionNth
+  const same = want ? sections.filter((s) => s.title === want) : []
+  const nthOk = typeof nth === 'number' && Number.isInteger(nth) && nth >= 0 && nth < same.length
+  const ambiguous = same.length > 1 && !nthOk
+  const chosen = ambiguous ? undefined : same.length > 1 ? same[nth as number] : (same[0] ?? sections[0])
+  const title = ambiguous
+    ? `${want}（どれか分からないため節は渡していません）`
+    : same.length > 1
+      ? `${want}（${(nth as number) + 1}つ目）`
+      : (chosen?.title ?? '冒頭')
+  if (o.delivered && !updated && (o.delivered.full || (!ambiguous && o.delivered.sections.includes(title))))
     return { input: sel ? join('') : o.question, scope: 'none' }
   const fullInput = join(fullMemo)
   if (bytes(o.text) <= FULL_MAX && bytes(fullInput) <= INPUT_MAX) return { input: fullInput, scope: 'full' }
   const outline = cutBytes(sections.map((s) => `${'  '.repeat(s.level - 1)}- ${s.title}`).join('\n'), OUTLINE_MAX)
-  const part = cutBytes(escapeMarkers(chosen ? o.text.slice(chosen.start, chosen.end) : o.text), SECTION_MAX)
+  const part = ambiguous
+    ? ''
+    : cutBytes(escapeMarkers(chosen ? o.text.slice(chosen.start, chosen.end) : o.text), SECTION_MAX)
   const kb = Math.ceil(bytes(o.text) / 1024)
   const memo = `${head}${o.path}（一部。全${kb}KBのうち、見出しの一覧と『${title}』の節だけ${updated ? '。前に渡した内容から新しくなりました' : ''}。残りは読んでいません。読んでいない所を読んだようには答えないでください）。${tail}\n<<<NOTE_BEGIN>>>\n【見出しの一覧】\n${outline}\n\n【節『${title}』】\n${part}\n<<<NOTE_END>>>`
   return { input: join(memo), scope: 'partial', section: title }
@@ -144,6 +159,7 @@ type Req = {
     delivered: Delivered | undefined
     selection?: Selection
     section?: string
+    sectionNth?: number
   }
   sessionId: string
   runId?: string
@@ -160,10 +176,12 @@ export type SubmitBody = {
   text?: unknown
   selection?: unknown
   section?: unknown
+  sectionNth?: unknown
 }
 export type SubmitResult = { status: number; body: Record<string, unknown> }
 
 const RETRYABLE = new Set(['hermes_unavailable'])
+const nthValid = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < 1000
 
 export function createNoteChat(deps: {
   hermes: NoteChatHermes
@@ -305,20 +323,24 @@ export function createNoteChat(deps: {
       if (typeof x.text !== 'string' || !x.text.trim() || [...x.text].length > QUESTION_MAX) return bad
       let selection: Selection | undefined
       if (x.selection !== undefined) {
-        const s = x.selection as { text?: unknown; heading?: unknown }
+        const s = x.selection as { text?: unknown; heading?: unknown; headingNth?: unknown }
         if (!s || typeof s !== 'object' || typeof s.text !== 'string' || !s.text.trim()) return bad
         if (s.heading !== undefined && (typeof s.heading !== 'string' || [...s.heading].length > HEADING_MAX))
           return bad
+        if (s.headingNth !== undefined && !nthValid(s.headingNth)) return bad
         selection = {
           text: [...s.text].slice(0, SELECTION_MAX).join(''),
           ...(typeof s.heading === 'string' && s.heading.trim() ? { heading: s.heading.trim() } : {}),
+          ...(typeof s.headingNth === 'number' ? { headingNth: s.headingNth } : {}),
         }
       }
       if (x.section !== undefined && (typeof x.section !== 'string' || [...x.section].length > HEADING_MAX)) return bad
       const section = typeof x.section === 'string' ? x.section : undefined
+      if (x.sectionNth !== undefined && !nthValid(x.sectionNth)) return bad
+      const sectionNth = typeof x.sectionNth === 'number' ? x.sectionNth : undefined
       const text = x.text.trim()
       const hash = createHash('sha256')
-        .update(JSON.stringify([x.path, x.version, text, selection ?? null, section ?? null]))
+        .update(JSON.stringify([x.path, x.version, text, selection ?? null, section ?? null, sectionNth ?? null]))
         .digest('hex')
       const existing = requests.get(x.requestId)
       if (existing) {
@@ -338,6 +360,7 @@ export function createNoteChat(deps: {
             delivered: b.delivered,
             selection: b.selection,
             section: b.section,
+            sectionNth: b.sectionNth,
           })
           start(existing, rebuilt.input)
           logLine('retried', existing.message.scope, bytes(rebuilt.input), !!existing.message.quote)
@@ -387,6 +410,7 @@ export function createNoteChat(deps: {
         delivered: t.delivered,
         selection,
         section,
+        sectionNth,
       })
       const delivers: Delivered | undefined =
         built.scope === 'full'
@@ -423,7 +447,7 @@ export function createNoteChat(deps: {
         message,
         path: x.path,
         hash,
-        build: { question: text, version: read.note.version, delivered: t.delivered, selection, section },
+        build: { question: text, version: read.note.version, delivered: t.delivered, selection, section, sectionNth },
         sessionId: t.sessionId,
         delivers,
       }

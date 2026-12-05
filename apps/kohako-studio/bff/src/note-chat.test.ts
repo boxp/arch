@@ -183,6 +183,52 @@ describe('渡す形（第「渡す文脈」の形）', () => {
     ).toBe('B')
     expect(buildNoteInput({ question: 'Q', path: P, text, delivered: undefined, section: '無い' }).section).toBe('T')
   })
+  it('同じ名前の見出しが複数ある時は、何番目かで節を決める（先の同名の節を渡さない）', () => {
+    const text = `# T\n\n## メモ\n\n${'先'.repeat(10000)}\n\n## 間\n\nm\n\n## メモ\n\n${'後'.repeat(10000)}\n`
+    const r = buildNoteInput({ question: 'Q', path: P, text, delivered: undefined, section: 'メモ', sectionNth: 1 })
+    expect(r.scope).toBe('partial')
+    expect(r.input).toContain('後後後')
+    expect(r.input).not.toContain('先先先')
+    expect(r.section).toBe('メモ（2つ目）')
+    const s = buildNoteInput({
+      question: 'Q',
+      path: P,
+      text,
+      delivered: undefined,
+      section: '間',
+      selection: { text: 's', heading: 'メモ', headingNth: 1 },
+    })
+    expect(s.input).toContain('後後後')
+    expect(s.input).not.toContain('先先先')
+    const f = buildNoteInput({ question: 'Q', path: P, text, delivered: undefined, section: 'メモ', sectionNth: 0 })
+    expect(f.input).toContain('先先先')
+    expect(f.input).not.toContain('後後後')
+    expect(f.section).toBe('メモ（1つ目）')
+  })
+  it('同じ名前の見出しが複数あって何番目か分からない時は、どの節の本文も渡さない（見出しの一覧だけ）', () => {
+    const text = `# T\n\n## メモ\n\n${'先'.repeat(10000)}\n\n## メモ\n\n${'後'.repeat(10000)}\n`
+    for (const sectionNth of [undefined, 2, -1, 0.5]) {
+      const r = buildNoteInput({ question: 'Q', path: P, text, delivered: undefined, section: 'メモ', sectionNth })
+      expect(r.scope).toBe('partial')
+      expect(r.input).not.toContain('先先')
+      expect(r.input).not.toContain('後後')
+      expect(r.input).toContain('- メモ')
+    }
+  })
+  it('1つ目の同名の節を渡した後でも、2つ目の節は渡し済みにならない', () => {
+    const text = `# T\n\n## メモ\n\n${'先'.repeat(10000)}\n\n## メモ\n\n${'後'.repeat(10000)}\n`
+    const v = sha(text)
+    const r = buildNoteInput({
+      question: 'Q',
+      path: P,
+      text,
+      delivered: { version: v, full: false, sections: ['メモ（1つ目）'] },
+      section: 'メモ',
+      sectionNth: 1,
+    })
+    expect(r.scope).toBe('partial')
+    expect(r.input).toContain('後後後')
+  })
   it('節は 24,000 バイトまで（先頭から）', () => {
     const text = `## 大きい\n\n${'い'.repeat(20000)}\n`
     const r = buildNoteInput({ question: 'Q', path: P, text, delivered: undefined })

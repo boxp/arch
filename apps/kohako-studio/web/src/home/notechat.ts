@@ -37,6 +37,7 @@ export function consultStep(s: ConsultState, e: ConsultEvent): { state: ConsultS
       return s.phase === 'sending' && e.epoch === s.epoch ? { state: { ...s, phase: 'idle' }, send: false } : keep
     case 'changed':
       return s.phase === 'sending' && e.epoch === s.epoch ? { state: { ...s, phase: 'changed' }, send: false } : keep
+    case 'navigate':
     case 'abandon':
       return s.phase === 'changed' ? { state: { ...s, phase: 'idle' }, send: false } : keep
     case 'reset':
@@ -46,8 +47,33 @@ export function consultStep(s: ConsultState, e: ConsultEvent): { state: ConsultS
   }
 }
 
+/**
+ * 送った後の応答を画面に出してよいか。送ったノートと移動の回数が今と同じ時だけ出す。
+ * 返事待ちの間に別のノートへ移った（閉じた・戻ってきた）後に届いた応答で、移った先に警告や「読み直して送る」を出さない。
+ */
+export function afterSendResponse(
+  sent: { path: string; nav: number },
+  now: { path: string | undefined; nav: number },
+): 'show' | 'drop' {
+  return sent.path === now.path && sent.nav === now.nav ? 'show' : 'drop'
+}
+
+/** 同じ名前の見出しのうち何番目か（0 から）。BFF が同名の見出しから節を選ぶのに使う。 */
+export function headingNth(texts: (string | undefined)[], i: number): number {
+  const norm = (t: string | undefined) => (t ?? '').replace(/\s+/g, ' ').trim()
+  const want = norm(texts[i])
+  return texts.slice(0, i).filter((t) => norm(t) === want).length
+}
+
 /** 読み直して送る: 押した時に決めたもの（ノート・移動の回数・質問・引用・節）。 */
-export type ResendSnap = { path: string; nav: number; text: string; quote?: Quote; section?: string }
+export type ResendSnap = {
+  path: string
+  nav: number
+  text: string
+  quote?: Quote
+  section?: string
+  sectionNth?: number
+}
 /**
  * 読み直して送る: 読み直し（非同期）の後に送ってよいか、送るなら何を送るか。
  * 本人が送ると決めたのは押した時のノートと質問・引用だけ。読み直しの間に一度でも別のノートを開いた・閉じた
@@ -57,7 +83,7 @@ export function resendAfterReload(
   snap: ResendSnap | null,
   now: { path: string | undefined; nav: number; current: { path: string; version: string } | null; bodyText: string },
 ):
-  | { ok: true; path: string; version: string; text: string; selection?: Quote; section?: string }
+  | { ok: true; path: string; version: string; text: string; selection?: Quote; section?: string; sectionNth?: number }
   | { ok: false; reason: 'moved' | 'quote' | 'empty' } {
   if (!snap || now.nav !== snap.nav || now.path !== snap.path || now.current?.path !== snap.path)
     return { ok: false, reason: 'moved' }
@@ -69,7 +95,9 @@ export function resendAfterReload(
     version: now.current.version,
     text: snap.text,
     ...(snap.quote ? { selection: snap.quote } : {}),
-    ...(snap.section ? { section: snap.section } : {}),
+    ...(snap.section
+      ? { section: snap.section, ...(snap.sectionNth !== undefined ? { sectionNth: snap.sectionNth } : {}) }
+      : {}),
   }
 }
 
@@ -113,7 +141,7 @@ export function consultFailure(status: number, error: string): { text: string; a
 }
 
 type Call = (path: string, init?: RequestInit) => Promise<{ status: number; data: Record<string, unknown> | null }>
-export type Quote = { text: string; heading?: string }
+export type Quote = { text: string; heading?: string; headingNth?: number }
 type Message = {
   requestId: string
   text: string
@@ -132,6 +160,7 @@ type Payload = {
   text: string
   selection?: Quote
   section?: string
+  sectionNth?: number
 }
 const SUGGESTIONS = ['要点を 3 つで', '決める事を並べて', '分かりにくい所は？']
 const post = (body: unknown): RequestInit => ({
@@ -234,7 +263,8 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     alertAction: 'reload' | 'resend' | 'none' = 'none',
     localNote = '',
     selection: Quote | null = null,
-    nav = 0 // ノートを替えた・閉じた回数（読み直して送るの間の移動を見る）
+    nav = 0, // ノートを替えた・閉じた回数（読み直して送るの間の移動を見る）
+    reloadFor: { path: string; nav: number } | null = null // 書き換わりの警告を出したノートと移動の回数
   const drafts = new Map<string, { text: string; quote?: Quote }>()
   const draft = () => (path ? (drafts.get(path) ?? { text: '' }) : { text: '' })
   function remember() {
@@ -257,6 +287,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
   const hideAlert = () => {
     alert.hidden = true
     alertAction = 'none'
+    reloadFor = null
   }
   function render() {
     const cur = preview.current()
@@ -320,19 +351,34 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     render()
   }
   /** 画面のいちばん上に見えている見出し（一部だけ渡すノートで、どの節を渡すか）。 */
-  function topHeading(): string | undefined {
-    const top = preview.body.getBoundingClientRect().top
-    let found: string | undefined
-    for (const el of Array.from(
+  const headingEls = () =>
+    Array.from(
       preview.body.querySelectorAll<HTMLElement>('.np-md h1,.np-md h2,.np-md h3,.np-md h4,.np-md h5,.np-md h6'),
-    )) {
-      if (el.getBoundingClientRect().top - top <= 24) found = el.textContent?.trim()
+    )
+  /** 見出しの文字と、同じ名前の見出しのうち何番目か。 */
+  const headingAt = (els: HTMLElement[], i: number): { section: string; sectionNth: number } | undefined => {
+    const text = els[i]?.textContent?.trim()
+    if (!text) return undefined
+    return {
+      section: text.slice(0, 200),
+      sectionNth: headingNth(
+        els.map((e) => e.textContent ?? undefined),
+        i,
+      ),
+    }
+  }
+  function topHeading(): { section: string; sectionNth: number } | undefined {
+    const top = preview.body.getBoundingClientRect().top
+    const els = headingEls()
+    let found = -1
+    for (let i = 0; i < els.length; i++) {
+      if (els[i].getBoundingClientRect().top - top <= 24) found = i
       else {
-        found ??= el.textContent?.trim()
+        if (found < 0) found = i
         break
       }
     }
-    return found?.slice(0, 200)
+    return found < 0 ? undefined : headingAt(els, found)
   }
   async function poll(requestId: string, epoch: number) {
     for (;;) {
@@ -358,9 +404,11 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     localNote = ''
     lastPayload = payload
     const epoch = st.epoch
+    const sentAt = { path: payload.path, nav }
     render()
     const r = await call('note-chat/messages', post(payload)).catch(() => ({ status: 0, data: null }))
     const error = typeof r.data?.error === 'string' ? r.data.error : ''
+    const moved = afterSendResponse(sentAt, { path, nav }) === 'drop'
     if (r.status === 202 || r.status === 200) {
       // 受け付けた質問と引用は、やりとりへ移る（入力欄からは消す）。
       // 押した後に書いた文（送っていない次の下書き）は消さない。
@@ -377,8 +425,12 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       await loadThread()
       return
     }
-    if (error === 'note_changed') {
+    if (moved) {
+      // 返事待ちの間に別のノートへ移った: 移った先に警告や「読み直して送る」を出さない（送れる状態に戻すだけ）。
+      step({ type: 'failed', epoch })
+    } else if (error === 'note_changed') {
       step({ type: 'changed', epoch })
+      reloadFor = sentAt
       showAlert(consultFailure(r.status, error).text, 'reload')
     } else {
       step({ type: 'failed', epoch })
@@ -398,7 +450,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       version: cur.version,
       text: input.value.trim(),
       ...(d.quote ? { selection: d.quote } : {}),
-      ...(section ? { section } : {}),
+      ...(section ?? {}),
     }
   }
   form.addEventListener('submit', (e) => {
@@ -438,6 +490,12 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       return
     }
     if (alertAction !== 'reload') return
+    // 警告を出したノート・移動の回数と今が違えば送らない（移った先のノートの本文・下書きを渡さない）。
+    if (!reloadFor || afterSendResponse(reloadFor, { path, nav }) === 'drop') {
+      step({ type: 'abandon' })
+      hideAlert()
+      return render()
+    }
     if (!step({ type: 'resend', busy: thread.busy || !!pending })) return render()
     hideAlert()
     render()
@@ -450,7 +508,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
           nav,
           text: input.value.trim(),
           ...(d.quote ? { quote: d.quote } : {}),
-          ...(topHeading() ? { section: topHeading() } : {}),
+          ...(topHeading() ?? {}),
         }
       : null
     await preview.reload()
@@ -510,14 +568,14 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
   openBtn.addEventListener('click', openPanel)
   closeBtn.addEventListener('click', closePanel)
   // 選んだ所を聞く: 本文の中の選択だけ。押しても送らない（欄を開いて引用を入れるだけ）。
-  const headingOf = (node: Node): string | undefined => {
-    let found: string | undefined
-    for (const el of Array.from(
-      preview.body.querySelectorAll('.np-md h1,.np-md h2,.np-md h3,.np-md h4,.np-md h5,.np-md h6'),
-    ))
-      if (el.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING || el.contains(node))
-        found = el.textContent?.trim()
-    return found?.slice(0, 200)
+  const headingOf = (node: Node): { heading: string; headingNth: number } | undefined => {
+    const els = headingEls()
+    let found = -1
+    els.forEach((el, i) => {
+      if (el.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING || el.contains(node)) found = i
+    })
+    const at = found < 0 ? undefined : headingAt(els, found)
+    return at ? { heading: at.section, headingNth: at.sectionNth } : undefined
   }
   const phone = () => window.matchMedia('(max-width:720px)').matches
   function onSelection() {
@@ -541,7 +599,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     const range = sel.getRangeAt(0)
     selection = {
       text: text.slice(0, 4000),
-      ...(headingOf(range.startContainer) ? { heading: headingOf(range.startContainer) } : {}),
+      ...(headingOf(range.startContainer) ?? {}),
     }
     selBtn.hidden = false
     if (phone()) {
@@ -587,6 +645,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
         if (st.open) step({ type: 'close' })
         if (path !== undefined) nav++
         path = undefined
+        step({ type: 'navigate' })
         selBtn.hidden = true
         hideAlert()
         render()
