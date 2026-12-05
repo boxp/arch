@@ -4,6 +4,10 @@ export type Inline = {
   text: string
   url?: string
   path?: string
+  /** 埋め込み画像（BOXP-1045）: 試す順の取得先。url は最初の 1 つ。 */
+  urls?: string[]
+  /** 埋め込み画像の幅（px、`![[a.png|300]]`）。 */
+  width?: number
   // 太字・取り消し線・斜体の中にリンクや票 ID があるときだけ持つ（中身は 1 段だけ解釈する）。
   children?: Inline[]
 }
@@ -252,15 +256,109 @@ function wikiNote(inner: string): Inline | undefined {
   const note = obsidianNotePath(obsidianNoteUrl(rel))
   return note ? { type: 'note', text: alias || noteTitle(note), url: obsidianNoteUrl(note), path: note } : undefined
 }
-export function parseInline(src: string): Inline[] {
+// BOXP-1045: 票の欄とノートのプレビューの埋め込み画像（vault Projects/kohako-home/note-preview-spec.md
+// 「埋め込み画像（BOXP-1045）」）。基準のノート（vault 相対パス）から vault の中の候補だけを作り、今の
+// vault-image の口で順に試す。vault の外・隠しフォルダー・外部の URL は候補にしない（取りに行かない）。
+export type InlineContext = { base?: string }
+const EMBED_IMAGE = /\.(?:png|jpe?g|gif|webp)$/i
+/** F（基準のフォルダー）から見た T を vault 相対に解く。根より上・空・. で始まる部分は undefined。 */
+function resolveVault(folder: string, target: string): string | undefined {
+  const out: string[] = []
+  for (const part of (folder ? `${folder}/${target}` : target).split('/')) {
+    if (part === '.') continue
+    if (part === '..') {
+      if (!out.length) return undefined
+      out.pop()
+    } else if (!part || part.startsWith('.')) return undefined
+    else out.push(part)
+  }
+  const path = out.join('/')
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: vault 相対パスにバックスラッシュと C0 制御文字を含むものを拒否する
+  return path && path.length <= 1500 && !/[\\\x00-\x1f\x7f]/.test(path) && EMBED_IMAGE.test(path) ? path : undefined
+}
+/** 埋め込み画像の候補（vault 相対パス、試す順・重複なし）。仕様「候補のパス」の表。 */
+export function embedCandidates(target: string, base: string, kind: 'wiki' | 'md'): string[] {
+  const folder = base.includes('/') ? base.slice(0, base.lastIndexOf('/')) : ''
+  const raw: [string, string][] = /^\.\.?\//.test(target)
+    ? [[folder, target]]
+    : kind === 'wiki' && !target.includes('/')
+      ? [
+          [folder, target],
+          [folder, `attachments/${target}`],
+          ['', `attachments/${target}`],
+          ['', target],
+        ]
+      : kind === 'wiki'
+        ? [
+            ['', target],
+            [folder, target],
+          ]
+        : [
+            [folder, target],
+            ['', target],
+          ]
+  const out: string[] = []
+  for (const [f, t] of raw) {
+    const path = resolveVault(f, t)
+    if (path && !out.includes(path)) out.push(path)
+  }
+  return out
+}
+const vaultImagePath = (path: string) => `/kohako/api/v1/vault-image?path=${encodeURIComponent(path)}`
+const lastPart = (path: string) => path.slice(path.lastIndexOf('/') + 1)
+const unsupported = (target: string): Inline => ({
+  type: 'text',
+  text: `添付: ${lastPart(target)}（家では表示できない形式）`,
+})
+function embedImage(target: string, base: string, kind: 'wiki' | 'md', alt: string, width?: number) {
+  const urls = embedCandidates(target, base, kind).map(vaultImagePath)
+  if (!urls.length) return undefined
+  const image: Inline = { type: 'image', text: alt || lastPart(target), url: urls[0], urls }
+  if (width) image.width = width
+  return image
+}
+function wikiEmbed(inner: string, base: string): Inline {
+  const bar = inner.indexOf('|'),
+    target = (bar < 0 ? inner : inner.slice(0, bar)).replace(/#.*$/s, '').trim(),
+    extra = bar < 0 ? '' : inner.slice(bar + 1).trim(),
+    size = /^(\d{1,5})(?:x\d{1,5})?$/.exec(extra),
+    written: Inline = { type: 'text', text: `![[${inner}]]` }
+  if (!target || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) return written
+  if (EMBED_IMAGE.test(target))
+    return embedImage(target, base, 'wiki', size ? '' : extra, size ? Number(size[1]) : undefined) ?? written
+  if (!WIKI_EXT.test(target) || /\.md$/i.test(target)) return wikiNote(inner) ?? written
+  return unsupported(target)
+}
+function markdownEmbed(alt: string, raw: string, base: string): Inline | undefined {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw)) return undefined
+  let target: string
+  try {
+    target = decodeURIComponent(raw)
+  } catch {
+    return undefined
+  }
+  if (EMBED_IMAGE.test(target)) return embedImage(target, base, 'md', alt)
+  return WIKI_EXT.test(target) && !/\.md$/i.test(target) ? unsupported(target) : undefined
+}
+export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
   const result: Inline[] = [],
     re =
-      /(!?)\[([^\]]*)\]\(([^\s)]+)\)|obsidian:\/\/open\/?\?[A-Za-z0-9\-._~%&=/+!$'()*,;:@]*[A-Za-z0-9\-_~%=+]|https:\/\/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#=&%+]|\/home\/boxp\/Documents\/obsidian-headless\/BOXP\/[^\n`'"<>「」『』、。，［］[\]{}|\\;]+?\.[mM][dD](?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])Incidents\/(?:Tickets\/INC-\d{1,6}(?:\.md)?|Incident Board(?:\.md)?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])|(?<![A-Za-z0-9_/.-])(?:Tickets|Projects|Boards|Incidents|Infrastructure)\/[^\s`'"<>()（）「」『』、。，．［］[\]{}|\\;]+\.md(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])(?:BOXP|INC)-\d{1,6}(?![A-Za-z0-9_-])|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\s][^*]*)\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|\[\[([^[\]\n]*)\]\]/g
+      /(!?)\[([^\]]*)\]\(([^\s)]+)\)|obsidian:\/\/open\/?\?[A-Za-z0-9\-._~%&=/+!$'()*,;:@]*[A-Za-z0-9\-_~%=+]|https:\/\/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#=&%+]|\/home\/boxp\/Documents\/obsidian-headless\/BOXP\/[^\n`'"<>「」『』、。，［］[\]{}|\\;]+?\.[mM][dD](?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])Incidents\/(?:Tickets\/INC-\d{1,6}(?:\.md)?|Incident Board(?:\.md)?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])|(?<![A-Za-z0-9_/.-])(?:Tickets|Projects|Boards|Incidents|Infrastructure)\/[^\s`'"<>()（）「」『』、。，．［］[\]{}|\\;]+\.md(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])(?:BOXP|INC)-\d{1,6}(?![A-Za-z0-9_-])|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\s][^*]*)\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|(?:(?<=(!))|)\[\[([^[\]\n]*)\]\]/g
   let pos = 0
   for (let m = re.exec(src); m; m = re.exec(src)) {
-    if (m.index > pos) result.push({ type: 'text', text: src.slice(pos, m.index) })
-    if (m[9] !== undefined) result.push(wikiNote(m[9]) ?? { type: 'text', text: m[0] })
+    // BOXP-1045: 基準のノートがある所（票の欄・プレビュー）だけ、直前の ! と合わせて埋め込みとして読む。
+    const embed = m[10] !== undefined && m[9] && ctx.base && m.index > pos ? wikiEmbed(m[10], ctx.base) : undefined
+    const before = embed ? m.index - 1 : m.index
+    if (before > pos) result.push({ type: 'text', text: src.slice(pos, before) })
+    if (embed) result.push(embed)
+    else if (m[10] !== undefined) result.push(wikiNote(m[10]) ?? { type: 'text', text: m[0] })
     else if (m[2] !== undefined) {
+      const local = m[1] && ctx.base ? markdownEmbed(m[2], m[3], ctx.base) : undefined
+      if (local) {
+        result.push(local)
+        pos = re.lastIndex
+        continue
+      }
       const image = m[1] && vaultImageUrl(m[3]),
         label = m[1] ? `画像: ${m[2]}` : m[2],
         note = !m[1] ? obsidianNotePath(m[3]) : undefined,
@@ -349,7 +447,7 @@ const tableRow = (s: string) =>
     .map((c) => c.trim())
 const tableStart = (lines: string[], i: number) =>
   /^\s*\|/.test(lines[i]) && i + 1 < lines.length && lines[i + 1].includes('-') && TABLE_SEP.test(lines[i + 1])
-export type MarkdownOptions = { preview?: boolean }
+export type MarkdownOptions = { preview?: boolean } & InlineContext
 export function parseMarkdown(src: string, opts: MarkdownOptions = {}): Block[] {
   const lines = src.replace(/\r\n?/g, '\n').split('\n'),
     blocks: Block[] = []
@@ -384,7 +482,12 @@ export function parseMarkdown(src: string, opts: MarkdownOptions = {}): Block[] 
     }
     const heading = /^(#{1,6})\s+(.+)$/.exec(s)
     if (heading) {
-      blocks.push({ type: 'heading', level: heading[1].length, text: heading[2], inline: parseInline(heading[2]) })
+      blocks.push({
+        type: 'heading',
+        level: heading[1].length,
+        text: heading[2],
+        inline: parseInline(heading[2], opts),
+      })
       i++
       continue
     }
@@ -407,14 +510,14 @@ export function parseMarkdown(src: string, opts: MarkdownOptions = {}): Block[] 
       const q: string[] = []
       while (i < lines.length && /^\s*>/.test(lines[i])) q.push(lines[i++].replace(/^\s*>\s?/, ''))
       const text = q.join('\n')
-      blocks.push({ type: 'quote', text, inline: parseInline(text) })
+      blocks.push({ type: 'quote', text, inline: parseInline(text, opts) })
       continue
     }
     const p = [s]
     i++
     while (i < lines.length && lines[i].trim() && !special(lines[i], i)) p.push(lines[i++])
     const text = p.join('\n')
-    blocks.push({ type: 'paragraph', text, inline: parseInline(text) })
+    blocks.push({ type: 'paragraph', text, inline: parseInline(text, opts) })
   }
   return blocks
 }
@@ -427,24 +530,31 @@ export function renderMarkdown(src: string, doc: Document = document, opts: Mark
           image = doc.createElement('img'),
           link = doc.createElement('a')
         wrap.className = 'vault-image'
-        image.src = n.url
         image.alt = n.text
         image.loading = 'lazy'
         image.referrerPolicy = 'no-referrer'
-        link.href = n.url
+        if (n.width) image.width = n.width
         link.target = '_blank'
         link.rel = 'noopener noreferrer'
         link.append(image)
-        image.addEventListener(
-          'error',
-          () => {
-            image.hidden = true
-            const error = doc.createElement('span')
-            error.textContent = `画像を表示できません（${n.text || '添付画像'}）。ファイルの移動・削除、対応形式、認証を確認してください。`
-            wrap.append(error)
-          },
-          { once: true },
-        )
+        // BOXP-1045: 候補を前から順に試し、全部出せなかった時だけ理由を出す（案内は 1 回だけ）。
+        const urls = n.urls?.length ? n.urls : [n.url]
+        const attempt = (index: number) => {
+          image.src = urls[index]
+          link.href = urls[index]
+          image.addEventListener(
+            'error',
+            () => {
+              if (index + 1 < urls.length) return attempt(index + 1)
+              image.hidden = true
+              const error = doc.createElement('span')
+              error.textContent = `画像を表示できません（${n.text || '添付画像'}）。ファイルの移動・削除、対応形式、認証を確認してください。`
+              wrap.append(error)
+            },
+            { once: true },
+          )
+        }
+        attempt(0)
         wrap.append(link)
         parent.append(wrap)
         continue
@@ -506,7 +616,7 @@ export function renderMarkdown(src: string, doc: Document = document, opts: Mark
         const tr = doc.createElement('tr')
         for (const cell of cells) {
           const td = doc.createElement(r ? 'td' : 'th')
-          inline(td, parseInline(cell))
+          inline(td, parseInline(cell, opts))
           tr.append(td)
         }
         ;(r ? body : head).append(tr)
@@ -542,8 +652,8 @@ export function renderMarkdown(src: string, doc: Document = document, opts: Mark
         inline(
           li,
           check
-            ? [{ type: 'text', text: check[1] === ' ' ? '☐ ' : '☑ ' }, ...parseInline(check[2])]
-            : parseInline(item),
+            ? [{ type: 'text', text: check[1] === ' ' ? '☐ ' : '☑ ' }, ...parseInline(check[2], opts)]
+            : parseInline(item, opts),
         )
         if ((block.indents?.[index] ?? 0) > (block.indents?.[0] ?? 0) && last) {
           if (!nested) {

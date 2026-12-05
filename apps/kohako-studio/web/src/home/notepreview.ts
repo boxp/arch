@@ -142,7 +142,7 @@ export function initNotePreview(opts: { call: Call }) {
     }
     const md = document.createElement('div')
     md.className = 'md np-md'
-    md.append(renderMarkdown(text, document, { preview: true }))
+    md.append(renderMarkdown(text, document, { preview: true, base: note.path }))
     frag.append(md)
     body.replaceChildren(frag)
     // 横に送れる表だけに「表は横に送れます →」を出す（送り位置を戻す前に、同じ流れで足す）。
