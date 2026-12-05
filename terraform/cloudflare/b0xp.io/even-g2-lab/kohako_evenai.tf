@@ -1,14 +1,15 @@
 # BOXP-1040: Even AI (Even G2 standard app) Custom Agent -> Kohako adapter.
 #
-# The Even App sends requests from the Owner's phone with only
-# "Authorization: Bearer <token>" (no custom headers) and allows plain HTTP only
-# for an IP URL. The Owner's phone is enrolled in this Cloudflare One
+# The Even App sends requests from the Owner's phone with
+# "Authorization: Bearer <token>" plus its own fixed headers
+# (x-openclaw-agent-id: main); the user cannot add custom headers, and it
+# allows plain HTTP only for an IP URL. The Owner's phone is enrolled in this Cloudflare One
 # organization, so it reaches the adapter the same way as even-g2-main
 # (BOXP-318): WARP split tunnel Include /32 (../k8s/split_tunnel.tf) -> this
 # tunnel's CIDR route -> the pinned ClusterIP of boxp/lolice
 # argoproj/even-g2-lab/service-kohako-evenai.yaml. Nothing is published to the
 # Internet and no DNS record or hostname is added
-# (URL: http://10.104.181.160:8790/).
+# (Even App URL: http://10.104.181.160:8790/v1/chat/completions).
 #
 # Keeping the token and the conversation out of Gateway HTTP inspection:
 # the Even App only sends plain HTTP to an IP URL, so the adapter listens on
@@ -17,9 +18,13 @@
 # the L4 (network) policies below alone, which see IPs and ports, not payload.
 # The "dynamic" mode (inspect on all ports) would bring this port back into HTTP
 # inspection, so the allow policy refuses to plan/apply while it is set.
-# Residual: WARP and the tunnel are encrypted hops that Cloudflare terminates,
-# so this is not end-to-end TLS; that needs a publicly trusted certificate on
-# the adapter and is out of scope here (BOXP-1040 Notes).
+# Accepted residual risk: WARP and the tunnel are encrypted hops that
+# Cloudflare terminates, so this is not end-to-end TLS and the connection token
+# and conversation may be handled as plain text inside Cloudflare. The Owner
+# explicitly accepted this for this Owner-only WARP private route (BOXP-1040
+# Conditions CD-04, 2026-12-05), the same trust level as the existing
+# kohako-home / kohako-g2 Cloudflare Tunnel hostnames. End-to-end TLS (new
+# hostname, public certificate, DNS permission) is out of scope.
 #
 # Authorization in two layers:
 # 1. Gateway network policies below: only the Owner's WARP identity may reach
@@ -45,6 +50,10 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_route" "kohako_evenai" {
   tunnel_id  = cloudflare_zero_trust_tunnel_cloudflared.even_g2_lab.id
   network    = "${local.kohako_evenai_cluster_ip}/32"
   comment    = "BOXP-1040: lolice kohako-evenai ClusterIP (Even AI Custom Agent) for the Owner's WARP"
+
+  # Create the route only after the Owner-only allow/deny policies exist, so
+  # no other enrolled device can reach the adapter IP in between.
+  depends_on = [cloudflare_zero_trust_gateway_policy.kohako_evenai_block_others]
 }
 
 data "cloudflare_zero_trust_gateway_settings" "current" {
