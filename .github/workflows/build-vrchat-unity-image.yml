@@ -41,6 +41,10 @@ jobs:
             exit 1
           fi
 
+      # BOXP-920 CD-11: GPU 描画（VirtualGL）部品の試験（仕様 gpu-trial-spec.md §7.1 の例）。
+      - name: Test VirtualGL wrapper and screen config
+        run: bash docker/vrchat-unity/tests/vgl-test.sh
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
