@@ -2,40 +2,38 @@
 #
 # The Even App sends requests from the Owner's phone with
 # "Authorization: Bearer <token>" plus its own fixed headers
-# (x-openclaw-agent-id: main); the user cannot add custom headers, and it
-# allows plain HTTP only for an IP URL. The Owner's phone is enrolled in this Cloudflare One
-# organization, so it reaches the adapter the same way as even-g2-main
-# (BOXP-318): WARP split tunnel Include /32 (../k8s/split_tunnel.tf) -> this
-# tunnel's CIDR route -> the pinned ClusterIP of boxp/lolice
-# argoproj/even-g2-lab/service-kohako-evenai.yaml. Nothing is published to the
-# Internet and no DNS record or hostname is added
-# (Even App URL: http://10.104.181.160:8790/v1/chat/completions).
+# (x-openclaw-agent-id: main); the user cannot add custom headers. The Owner's
+# phone is enrolled in this Cloudflare One organization, so it reaches the
+# adapter the same way as even-g2-main (BOXP-318): Gateway DNS answers
+# kohako-evenai.b0xp.io with the pinned ClusterIP (no public DNS record),
+# WARP split tunnel Include /32 (../k8s/split_tunnel.tf) -> this tunnel's CIDR
+# route -> boxp/lolice argoproj/even-g2-lab/service-kohako-evenai.yaml.
+# Nothing is published to the Internet.
+# Even App URL: https://kohako-evenai.b0xp.io:8790/v1/chat/completions
 #
-# Keeping the token and the conversation out of Gateway HTTP inspection:
-# the Even App only sends plain HTTP to an IP URL, so the adapter listens on
-# TCP 8790, not 80. In Gateway's static inspection mode HTTP is inspected only
-# on TCP 80 (HTTPS only on 443 with TLS decryption), so this port is handled by
-# the L4 (network) policies below alone, which see IPs and ports, not payload.
-# The "dynamic" mode (inspect on all ports) would bring this port back into HTTP
-# inspection, so the allow policy refuses to plan/apply while it is set.
-# Accepted residual risk: WARP and the tunnel are encrypted hops that
-# Cloudflare terminates, so this is not end-to-end TLS and the connection token
-# and conversation may be handled as plain text inside Cloudflare. The Owner
-# explicitly accepted this for this Owner-only WARP private route (BOXP-1040
-# Conditions CD-04, 2026-12-05), the same trust level as the existing
-# kohako-home / kohako-g2 Cloudflare Tunnel hostnames. End-to-end TLS (new
-# hostname, public certificate, DNS permission) is out of scope.
+# End-to-end TLS (BOXP-1040 Conditions CD-05, Owner-approved 2026-12-05): the
+# adapter itself terminates HTTPS with a Let's Encrypt certificate for
+# kohako-evenai.b0xp.io (issued in the Pod by lego via DNS-01 with an
+# Owner-created DNS-edit token for b0xp.io). WARP and the tunnel only carry the
+# TLS ciphertext, so Cloudflare cannot read the connection token or the
+# conversation. The earlier plain-HTTP route (CD-04) is not used.
+# Defence in depth: the port stays off 80/443 and the allow policy refuses to
+# plan/apply while Gateway inspects all ports ("dynamic"), so Gateway never
+# tries to intercept this TLS (an interception attempt would fail the phone's
+# certificate check, not expose plain text).
 #
 # Authorization in two layers:
 # 1. Gateway network policies below: only the Owner's WARP identity may reach
 #    the adapter IP; every other enrolled device (members, service-token
 #    devices) is blocked. (Members are already blocked from 10.0.0.0/8 by
 #    ../k8s/member_network_isolation.tf; this narrows it to the Owner only.)
-# 2. The adapter itself checks the connection token (Bearer) before forwarding
-#    anything to Hermes.
+# 2. The adapter itself checks the connection token (Bearer, inside TLS)
+#    before forwarding anything to Hermes.
 locals {
   # Pinned in boxp/lolice argoproj/even-g2-lab/service-kohako-evenai.yaml (spec.clusterIP).
   kohako_evenai_cluster_ip = "10.104.181.160"
+  # Name on the adapter's public certificate; resolvable only through Gateway DNS.
+  kohako_evenai_hostname = "kohako-evenai.b0xp.io"
   # Service port in boxp/lolice service-kohako-evenai.yaml. Must not be 80 or
   # 443 (Gateway static HTTP/HTTPS inspection ports).
   kohako_evenai_port = 8790
@@ -74,11 +72,11 @@ resource "cloudflare_zero_trust_gateway_policy" "kohako_evenai_allow_owner" {
   lifecycle {
     precondition {
       condition     = !contains([80, 443], local.kohako_evenai_port)
-      error_message = "kohako-evenai must not use TCP 80/443: Gateway inspects HTTP/HTTPS there and would read the connection token and the conversation."
+      error_message = "kohako-evenai must not use TCP 80/443: Gateway inspects HTTP/HTTPS there and would try to intercept the end-to-end TLS."
     }
     precondition {
       condition     = coalesce(try(data.cloudflare_zero_trust_gateway_settings.current.settings.inspection.mode, null), "static") != "dynamic"
-      error_message = "Gateway inspection mode is \"dynamic\" (inspect on all ports): it would inspect the plain HTTP to kohako-evenai and read the connection token and the conversation. Keep \"static\" or stop exposing kohako-evenai."
+      error_message = "Gateway inspection mode is \"dynamic\" (inspect on all ports): it would try to intercept the end-to-end TLS to kohako-evenai. Keep \"static\" or stop exposing kohako-evenai."
     }
   }
 }
@@ -94,4 +92,21 @@ resource "cloudflare_zero_trust_gateway_policy" "kohako_evenai_block_others" {
   traffic     = format("net.dst.ip == %s", local.kohako_evenai_cluster_ip)
 
   depends_on = [cloudflare_zero_trust_gateway_policy.kohako_evenai_allow_owner]
+}
+
+# Private name for the adapter (same approach as even_g2_main_override in
+# dns_policy.tf): WARP clients send DNS to Gateway, which answers only this
+# hostname with the pinned ClusterIP. No public DNS record is created; lego only
+# adds a temporary _acme-challenge TXT record through the Cloudflare API.
+resource "cloudflare_zero_trust_gateway_policy" "kohako_evenai_override" {
+  account_id  = var.account_id
+  name        = "kohako-evenai private override"
+  description = "BOXP-1040: answer kohako-evenai.b0xp.io with the lolice kohako-evenai ClusterIP for WARP clients"
+  action      = "override"
+  enabled     = true
+  filters     = ["dns"]
+  traffic     = "dns.fqdn == \"${local.kohako_evenai_hostname}\""
+  rule_settings = {
+    override_ips = [local.kohako_evenai_cluster_ip]
+  }
 }
