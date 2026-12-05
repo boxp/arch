@@ -1,4 +1,7 @@
-resource "cloudflare_zero_trust_access_service_token" "codex_workspace_warp" {
+# BOXP-1014 (INC-10): 過去の公開 plan 成果物に値が出ていた service token を交換するため、
+# 資源名を変えて新しい token を作り、policy・SSM を新 token へ向けてから旧 token を削除する。
+# (旧名 codex_workspace_warp に moved は付けない。付けると作り直しにならない。)
+resource "cloudflare_zero_trust_access_service_token" "codex_workspace_warp_rotated" {
   account_id = var.account_id
   name       = "Codex workspace WARP enrollment"
   duration   = "8760h"
@@ -16,7 +19,7 @@ resource "cloudflare_zero_trust_access_policy" "codex_workspace_warp_enrollment"
   include = [
     {
       service_token = {
-        token_id = cloudflare_zero_trust_access_service_token.codex_workspace_warp.id
+        token_id = cloudflare_zero_trust_access_service_token.codex_workspace_warp_rotated.id
       }
     }
   ]
@@ -72,7 +75,7 @@ resource "aws_ssm_parameter" "cloudflare_warp_auth_client_id" {
   name        = "/lolice/codex-workspace/cloudflare-warp-auth-client-id"
   description = "Cloudflare WARP service token client ID for non-interactive Codex workspace enrollment"
   type        = "SecureString"
-  value       = sensitive(cloudflare_zero_trust_access_service_token.codex_workspace_warp.client_id)
+  value       = sensitive(cloudflare_zero_trust_access_service_token.codex_workspace_warp_rotated.client_id)
 
   tags = {
     Project = "lolice"
@@ -84,7 +87,7 @@ resource "aws_ssm_parameter" "cloudflare_warp_auth_client_secret" {
   name        = "/lolice/codex-workspace/cloudflare-warp-auth-client-secret"
   description = "Cloudflare WARP service token client secret for non-interactive Codex workspace enrollment"
   type        = "SecureString"
-  value       = sensitive(cloudflare_zero_trust_access_service_token.codex_workspace_warp.client_secret)
+  value       = sensitive(cloudflare_zero_trust_access_service_token.codex_workspace_warp_rotated.client_secret)
 
   tags = {
     Project = "lolice"

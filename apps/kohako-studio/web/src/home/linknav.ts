@@ -8,7 +8,10 @@ import type { BoardColumn } from './board'
  */
 
 /** リンクを押した所。 */
-export type Origin = { kind: 'inbox' | 'history' | 'room' | 'note' } | { kind: 'ticket'; id: string }
+// BOXP-1043: incident は障害の詳細、incidents は障害の一覧（スマホで一覧の行から開いた時）。
+export type Origin =
+  | { kind: 'inbox' | 'history' | 'room' | 'note' | 'incidents' }
+  | { kind: 'ticket' | 'incident'; id: string }
 /** リンクを押す前の画面の様子（戻った時に開き直す引き出しと送り位置、票の欄の送り位置）。 */
 export type Snapshot = { drawer: 'inbox' | 'history' | null; scroll: number; pane?: number }
 export type HistoryLike = {
@@ -19,7 +22,8 @@ export type HistoryLike = {
 }
 
 export function backLabel(o: Origin): string {
-  if (o.kind === 'ticket') return `${o.id} へ戻る`
+  if (o.kind === 'ticket' || o.kind === 'incident') return `${o.id} へ戻る`
+  if (o.kind === 'incidents') return '一覧へ戻る'
   // BOXP-1017 段 2: プレビューの中のリンクから来た時。
   if (o.kind === 'note') return '前のノートへ戻る'
   return `${{ inbox: '受信箱', history: '履歴', room: '部屋' }[o.kind]}へ戻る`

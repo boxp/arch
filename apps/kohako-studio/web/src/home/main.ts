@@ -43,6 +43,8 @@ import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './mark
 import { initNotePreview } from './notepreview'
 import { initNoteConsult, type NoteConsult } from './notechat'
 import { initBoard } from './board'
+import { initIncidents } from './incident'
+import './incident.css'
 import './board.css'
 import { initInbox, noticeChoiceValues, noticeChoices, type Item as InboxItem } from './inbox'
 import { type Choice, choiceButtonText, choiceMessage, extractChoices } from './choices'
@@ -4443,9 +4445,13 @@ const notePreview = initNotePreview({
 noteConsult = initNoteConsult({ call, preview: notePreview })
 noteConsult.setEnabled(noteChatOn)
 noteConsult.note(notePreview.current()?.path)
-initBoard({
+// BOXP-1043: Incident Board（閲覧のみ）。盤の中で切り替える。部屋へ は盤と同じ閉じ方。
+let boardApi: ReturnType<typeof initBoard> | undefined
+const incidents = initIncidents({ call, close: () => boardApi?.close() })
+boardApi = initBoard({
   call,
   preview: notePreview,
+  incidents,
   openInbox: () => el('inbox-open').click(),
   // BOXP-1017: リンクを押す前の引き出し（受信箱・履歴）を覚えて、戻った時に同じ送り位置で開き直す（作り直さない）。
   drawers: {
@@ -4463,3 +4469,5 @@ initBoard({
     },
   },
 })
+// 使えるか（リンクの行き先）と切替の件数を最初に確かめる。
+void incidents.load()
