@@ -1,0 +1,41 @@
+#!/bin/bash
+# BOXP-920 CD-11: 引数のコマンドを VirtualGL（vglrun）経由で起動する。GLX を実 GPU（EGL）で描き Xvfb へ写す。
+# 分岐は gpu-trial-spec.md §7.1:
+# - 最初の render ノードと同じ GPU の primary ノード /dev/dri/cardN がコンテナにあれば -d cardN
+#   （VirtualGL 3.1.5 は -d を EGL_DRM_DEVICE_FILE_EXT と完全一致で照合し、Mesa はそこに primary ノードを返す）
+# - render ノードはあるが cardN が無ければ -d egl
+# - render ノードが無い（GPU を割り当てていない Pod）なら vglrun を使わずそのまま起動する（従来の llvmpipe）
+
+vgl_device() { # $1=/dev/dri の場所 $2=/sys/class/drm の場所。出力: cardN のパス | egl | none
+  local dri="${1:-/dev/dri}" sys="${2:-/sys/class/drm}" r n c
+  for r in "$dri"/renderD*; do
+    [ -e "$r" ] || continue
+    n="${r##*/}"
+    for c in "$sys/$n/device/drm"/card*; do
+      [ -e "$c" ] || continue
+      if [ -e "$dri/${c##*/}" ]; then
+        echo "$dri/${c##*/}"
+        return 0
+      fi
+    done
+    echo egl
+    return 0
+  done
+  echo none
+}
+
+# 判定だけを読み込む（テスト用）。
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+set -euo pipefail
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: vrchat-unity-vgl COMMAND [ARGS...]" >&2
+  exit 2
+fi
+dev="$(vgl_device "${VRCHAT_UNITY_DRI:-/dev/dri}" "${VRCHAT_UNITY_DRM_SYS:-/sys/class/drm}")"
+if [ "$dev" = none ]; then
+  echo "vrchat-unity-vgl: no GPU render node, starting without VirtualGL: $1" >&2
+  exec "$@"
+fi
+echo "vrchat-unity-vgl: vglrun -d $dev $1" >&2
+exec "${VRCHAT_UNITY_VGLRUN:-/opt/VirtualGL/bin/vglrun}" -d "$dev" "$@"
