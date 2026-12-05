@@ -62,7 +62,7 @@ function slowPlayer(respond: (init?: RequestInit) => Promise<Response>) {
 it('sends only the text (no voice field) and merges short chunks for コハク', async () => {
   const events = { onSentence: vi.fn(), onEnd: vi.fn(), onError: vi.fn() }
   const k = slowPlayer(async () => new Response('wav'))
-  const SHORT = ['あ。', 'い'.repeat(10) + '。', 'う'.repeat(10) + '。', 'え'.repeat(10) + '。']
+  const SHORT = ['あ。', `${'い'.repeat(10)}。`, `${'う'.repeat(10)}。`, `${'え'.repeat(10)}。`]
   k.p.speak(SHORT, events, 0)
   await vi.waitFor(() => expect(events.onEnd).toHaveBeenCalled())
   expect(k.bodies).toEqual([{ text: SHORT[0] }, { text: SHORT.slice(1).join('') }])

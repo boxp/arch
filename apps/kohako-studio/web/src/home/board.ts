@@ -2,6 +2,7 @@ import { must } from '../must'
 import { noteHash, obsidianNoteUrl, refreshNoteLinks, renderMarkdown, setBoardHome } from './markdown'
 import type { NotePreview } from './notepreview'
 import { LinkNav, type Origin, type Snapshot, ticketPlace } from './linknav'
+import { incidentHash, type Incidents } from './incident'
 import {
   type CreateState,
   createAllowed,
@@ -304,6 +305,8 @@ export function initBoard(opts: {
   drawers: Drawers
   now?: () => number
   preview?: NotePreview
+  // BOXP-1043: Incident Board（盤の中で切り替える。閲覧のみ）。
+  incidents?: Incidents
 }) {
   const now = opts.now ?? Date.now
   const el = (id: string) => must(document.getElementById(id))
@@ -1798,6 +1801,8 @@ export function initBoard(opts: {
     if (!panel.hidden) place()
   })
   function open(ticket?: string, scrollTo?: number) {
+    // BOXP-1043: 盤を開く時は障害の面を隠す（popstate から直接呼ばれても両方が出ないように）。
+    opts.incidents?.hide()
     if (panel.hidden) {
       place()
       panel.hidden = false
@@ -1809,36 +1814,56 @@ export function initBoard(opts: {
       window.clearInterval(tick)
       poll = window.setInterval(() => void load(), 15000)
       tick = window.setInterval(freshUpdate, 1000)
+      // 切替の対応中の件数を確かめる。
+      void opts.incidents?.load()
     }
     if (ticket) void openTicket(ticket, true, scrollTo)
     else if (openId) closeTicket()
   }
-  function close() {
+  // BOXP-1043: Incident Board へ切り替えた時は、盤の面だけを隠す（履歴・URL には触れない）。
+  function hidePanel() {
     if (panel.hidden) return
+    panel.hidden = true
+    window.clearInterval(poll)
+    window.clearInterval(tick)
+    closeTicket()
+  }
+  const anyOpen = () => !panel.hidden || !!opts.incidents?.isOpen()
+  function close() {
+    if (!anyOpen()) return
     // リンクから開いていたら積んだ分を全部戻る（戻った画面で盤が閉じる）。部屋へ なので引き出しは開き直さない。
     if (nav.depth() > 0) {
       toRoom = true
       nav.closeAll()
       return
     }
-    panel.hidden = true
+    hidePanel()
+    opts.incidents?.hide()
     document.body.classList.remove('board-open')
     entry.setAttribute('aria-expanded', 'false')
-    window.clearInterval(poll)
-    window.clearInterval(tick)
-    closeTicket()
-    if (location.hash.startsWith('#board')) history.replaceState(history.state, '', location.pathname + location.search)
+    if (location.hash.startsWith('#board') || incidentHash(location.hash).open)
+      history.replaceState(history.state, '', location.pathname + location.search)
     entry.focus()
   }
   const sync = () => {
     // BOXP-1017 段 2: ノートのプレビュー（#note/…）は盤の上に重なる。盤はそのまま（開いていれば開いたまま）にする。
     if (noteHash(location.hash)) return headUpdate(openId)
+    // BOXP-1043: #incident・#incident/INC-N は Incident Board。盤の面を隠して、障害の面を開く。
+    if (incidentHash(location.hash).open) return showIncidents()
+    // 障害の面はここでは隠さない。盤を開くなら open が、閉じるなら close が隠す（先に隠すと close が閉じ済みと見て board-open が残る）。
     const h = boardHash(location.hash)
     if (h.open) {
       // 同じ票を開いたままなら読み直さない（popstate と hashchange の両方から呼ばれる）。
       if (h.ticket && h.ticket === openId && !panel.hidden && !pane.hidden) return headUpdate(openId)
       open(h.ticket)
     } else close()
+  }
+  function showIncidents(scrollTo?: number) {
+    hidePanel()
+    place()
+    document.body.classList.add('board-open')
+    entry.setAttribute('aria-expanded', 'true')
+    opts.incidents?.sync(scrollTo)
   }
   // 票の欄の × と Esc: リンクから開いていたら、リンクを押す前の画面へ。そうでなければ票の欄だけ閉じる（今と同じ）。
   const closePane = () => {
@@ -1854,29 +1879,37 @@ export function initBoard(opts: {
     const a = (e.target as Element | null)?.closest?.('a.home-link, a.home-alt') as HTMLAnchorElement | null
     if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
     const url = a.getAttribute('href') ?? '',
-      note = noteHash(url) !== undefined
-    if (!boardHash(url).open && !note) return
+      note = noteHash(url) !== undefined,
+      incident = incidentHash(url).open
+    if (!boardHash(url).open && !note && !incident) return
     e.preventDefault()
     const preview = opts.preview?.isOpen() ? opts.preview : undefined
+    const incId = opts.incidents?.openId()
     const from: Origin = a.closest('#note-preview')
       ? { kind: 'note' }
-      : a.closest('#board-ticket')
-        ? openId
-          ? { kind: 'ticket', id: openId }
+      : a.closest('#incident')
+        ? incId
+          ? { kind: 'incident', id: incId }
           : { kind: 'room' }
-        : a.closest('#inbox')
-          ? { kind: 'inbox' }
-          : a.closest('#history')
-            ? { kind: 'history' }
+        : a.closest('#board-ticket')
+          ? openId
+            ? { kind: 'ticket', id: openId }
             : { kind: 'room' }
+          : a.closest('#inbox')
+            ? { kind: 'inbox' }
+            : a.closest('#history')
+              ? { kind: 'history' }
+              : { kind: 'room' }
     const d = opts.drawers.current(),
       snap: Snapshot = {
         ...d,
         ...(preview
           ? { pane: preview.scrollTop() }
-          : !panel.hidden && !pane.hidden
-            ? { pane: paneBody.scrollTop }
-            : {}),
+          : opts.incidents?.isOpen() && incId
+            ? { pane: opts.incidents.detailScroll() }
+            : !panel.hidden && !pane.hidden
+              ? { pane: paneBody.scrollTop }
+              : {}),
       }
     opts.drawers.hideAll()
     nav.follow(url, from, snap)
@@ -1885,6 +1918,7 @@ export function initBoard(opts: {
     opts.preview?.sync()
     // 隠した引き出しの中のリンクにフォーカスが残らないよう、開いた面へ移す（Esc もここで受ける）。
     if (note) opts.preview?.focus()
+    else if (incident) opts.incidents?.focus()
     else panel.focus({ preventScroll: true })
   })
   window.addEventListener('popstate', () => {
@@ -1894,6 +1928,8 @@ export function initBoard(opts: {
       snap = nav.snapshot()
     // ノートのプレビューへ戻った時は、盤をそのままにする（プレビューは自分で開き直す）。
     if (noteHash(location.hash)) return headUpdate(openId)
+    // BOXP-1043: 障害の面へ戻った時は、詳細を送り位置ごと開き直す。
+    if (incidentHash(location.hash).open) return showIncidents(snap?.pane)
     // 票の欄から進んだ所へ戻った時は、その票の欄を送り位置ごと開き直す。
     if (h.open && h.ticket && h.ticket !== openId) open(h.ticket, snap?.pane)
     else sync()
@@ -1902,7 +1938,7 @@ export function initBoard(opts: {
   })
 
   entry.addEventListener('click', () => {
-    if (!panel.hidden) return close()
+    if (anyOpen()) return close()
     history.replaceState(history.state, '', '#board')
     open()
   })

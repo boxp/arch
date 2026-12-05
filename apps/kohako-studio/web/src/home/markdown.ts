@@ -95,6 +95,12 @@ export function homeTarget(path: string): string | undefined {
   if (/\.md$/i.test(last)) return `#note/${encodePathParam(path)}`
   return last.includes('.') ? undefined : `#note/${encodePathParam(`${path}.md`)}`
 }
+/** BOXP-1043: 障害の票・障害の盤のパスなら家の Incident Board の行き先。ほかの Incidents/ は対象外。 */
+export function incidentTarget(path: string): string | undefined {
+  const m = /^Incidents\/Tickets\/(INC-\d{1,6})(?:\.md)?$/.exec(path)
+  if (m) return `#incident/${m[1]}`
+  return /^Incidents\/Incident Board(?:\.md)?$/.test(path) ? '#incident' : undefined
+}
 /** `#note/…` から vault 相対パス。リンクと同じ検査を通った .md だけ。 */
 export function noteHash(hash: string): string | undefined {
   const m = /^#note\/(.+)$/s.exec(hash)
@@ -108,7 +114,8 @@ export function noteHash(hash: string): string | undefined {
 }
 // 盤・ノートが使える（盤の入口が出ている／notes/status が enabled）時だけ家の中の行き先を出す（押しても何も起きない部品は出さない）。
 let boardHome = false,
-  noteHome = false
+  noteHome = false,
+  incidentHome = false
 /** 盤が使えるかを覚える。変わった時だけ true を返す（呼び手が表示済みのリンクを描き直す）。 */
 export function setBoardHome(on: boolean): boolean {
   const changed = boardHome !== on
@@ -121,13 +128,21 @@ export function setNoteHome(on: boolean): boolean {
   noteHome = on
   return changed
 }
-/** 票・盤のパスは盤、それ以外はノートの機能が使えるか。 */
+/** BOXP-1043: Incident Board が使えるかを覚える。変わった時だけ true を返す。 */
+export function setIncidentHome(on: boolean): boolean {
+  const changed = incidentHome !== on
+  incidentHome = on
+  return changed
+}
+/** 障害のパスは Incident Board が使えればそこ、そうでなければ今までどおり（ノート）。 */
+const targetOf = (path: string) => (incidentHome && incidentTarget(path)) || homeTarget(path)
+/** 票・盤のパスは盤、障害は Incident Board、それ以外はノートの機能が使えるか。 */
 function featureOn(path: string): boolean {
-  const t = homeTarget(path)
-  return t && !t.startsWith('#note/') ? boardHome : noteHome
+  const t = targetOf(path)
+  return t?.startsWith('#incident') ? incidentHome : t && !t.startsWith('#note/') ? boardHome : noteHome
 }
 function usableTarget(path: string): string | undefined {
-  const t = homeTarget(path)
+  const t = targetOf(path)
   return t && featureOn(path) ? t : undefined
 }
 // 部品は「名前（下線）1 つ＋独立した枠のボタン 1 つ」か「名前だけ（Obsidian）」。見える部品と押せる所を 1 対 1 にする。
@@ -234,7 +249,9 @@ function wikiNote(inner: string): Inline | undefined {
     ? target.slice(VAULT_ROOT.length)
     : /^BOXP-\d{1,6}$/.test(target)
       ? `Tickets/${target}`
-      : target
+      : /^INC-\d{1,6}$/.test(target)
+        ? `Incidents/Tickets/${target}`
+        : target
   if (!WIKI_EXT.test(rel)) rel += '.md'
   const note = obsidianNotePath(obsidianNoteUrl(rel))
   return note ? { type: 'note', text: alias || noteTitle(note), url: obsidianNoteUrl(note), path: note } : undefined
@@ -326,7 +343,7 @@ function markdownEmbed(alt: string, raw: string, base: string): Inline | undefin
 export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
   const result: Inline[] = [],
     re =
-      /(!?)\[([^\]]*)\]\(([^\s)]+)\)|obsidian:\/\/open\/?\?[A-Za-z0-9\-._~%&=/+!$'()*,;:@]*[A-Za-z0-9\-_~%=+]|https:\/\/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#=&%+]|\/home\/boxp\/Documents\/obsidian-headless\/BOXP\/[^\n`'"<>「」『』、。，［］[\]{}|\\;]+?\.[mM][dD](?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])(?:Tickets|Projects|Boards|Incidents|Infrastructure)\/[^\s`'"<>()（）「」『』、。，．［］[\]{}|\\;]+\.md(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])BOXP-\d{1,6}(?![A-Za-z0-9_-])|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\s][^*]*)\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|(?:(?<=(!))|)\[\[([^[\]\n]*)\]\]/g
+      /(!?)\[([^\]]*)\]\(([^\s)]+)\)|obsidian:\/\/open\/?\?[A-Za-z0-9\-._~%&=/+!$'()*,;:@]*[A-Za-z0-9\-_~%=+]|https:\/\/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#=&%+]|\/home\/boxp\/Documents\/obsidian-headless\/BOXP\/[^\n`'"<>「」『』、。，［］[\]{}|\\;]+?\.[mM][dD](?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])Incidents\/(?:Tickets\/INC-\d{1,6}(?:\.md)?|Incident Board(?:\.md)?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])|(?<![A-Za-z0-9_/.-])(?:Tickets|Projects|Boards|Incidents|Infrastructure)\/[^\s`'"<>()（）「」『』、。，．［］[\]{}|\\;]+\.md(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])(?:BOXP|INC)-\d{1,6}(?![A-Za-z0-9_-])|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\s][^*]*)\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|(?:(?<=(!))|)\[\[([^[\]\n]*)\]\]/g
   let pos = 0
   for (let m = re.exec(src); m; m = re.exec(src)) {
     // BOXP-1045: 基準のノートがある所（票の欄・プレビュー）だけ、直前の ! と合わせて埋め込みとして読む。
@@ -388,8 +405,14 @@ export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
           ? { type: 'note', text: noteTitle(note), url: obsidianNoteUrl(note), path: note }
           : { type: 'text', text: m[0] },
       )
-    } else if (m[0].startsWith('BOXP-') || VAULT_DIRS.test(m[0])) {
-      const path = m[0].startsWith('BOXP-') ? `Tickets/${m[0]}.md` : m[0],
+    } else if (m[0].startsWith('BOXP-') || m[0].startsWith('INC-') || VAULT_DIRS.test(m[0])) {
+      const path = m[0].startsWith('BOXP-')
+          ? `Tickets/${m[0]}.md`
+          : m[0].startsWith('INC-')
+            ? `Incidents/Tickets/${m[0]}.md`
+            : /^Incidents\/(?:Tickets\/INC-\d{1,6}|Incident Board)$/.test(m[0])
+              ? `${m[0]}.md`
+              : m[0],
         note = obsidianNotePath(obsidianNoteUrl(path))
       result.push(
         note
