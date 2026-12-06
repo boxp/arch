@@ -189,6 +189,7 @@ export function createConversation({
   modelTrial,
   delivery: timings = {},
   recover = false,
+  ignoreOrigin,
 }: {
   now: () => number
   hermes: ReturnType<typeof createHermes>
@@ -206,6 +207,11 @@ export function createConversation({
   delivery?: DeliveryTimings
   /** BOXP-811: 家（owner）の会話だけ true。検証用（verifier）の会話は今までどおり不通で即座に終える。 */
   recover?: boolean
+  /**
+   * BOXP-1074: この入口から来た依頼は追跡（承認・停止・再起動後の追い直し）だけを続け、busy・進行中・履歴には数えない。
+   * 家の会話（owner）に 'evenai' を渡す: Even 発は別の会話に入るが、分ける前に家の会話へ入った依頼が残っていることがある。
+   */
+  ignoreOrigin?: Origin
 }) {
   const baseMs = timings.baseMs ?? DELIVERY_BASE_MS,
     maxMs = timings.maxMs ?? DELIVERY_MAX_MS,
@@ -318,6 +324,7 @@ export function createConversation({
   }
   // BOXP-565: 保存した会話本文・返答は、誰も API を呼ばなくても 24 時間で消す（保存ファイルからも消える）。
   if (sweepMs > 0) setInterval(clean, sweepMs).unref?.()
+  const ignored = (e: Entry) => !!ignoreOrigin && e.origin === ignoreOrigin
   const conversation = {
     get rev() {
       return `${boot}-${counter}`
@@ -329,7 +336,7 @@ export function createConversation({
     transcript() {
       clean()
       const all = [...entries.values()]
-      const active = all.find((e) => e.status === 'pending' && e.kind !== 'touch')
+      const active = all.find((e) => e.status === 'pending' && e.kind !== 'touch' && !ignored(e))
       // 6 時間無操作なら次の発言は新しい session になる（submit と同じ条件）。その場合、いまの履歴は続きの文脈に含まれない。
       const live = now() - lastUse <= 6 * 3600_000 || all.some((e) => e.status === 'pending')
       return {
@@ -438,7 +445,12 @@ export function createConversation({
     },
     /** BOXP-658: 進行中の run があるか（新しい submit が busy になるか）。通知返信は claim を保存する前にこれで判定する。 */
     busy() {
-      return held || [...entries.values()].some((e) => e.status === 'pending')
+      return held || [...entries.values()].some((e) => e.status === 'pending' && !ignored(e))
+    },
+    /** BOXP-1074: 条件に合う依頼（Even の確認待ち欄・会話をまたぐ承認の排他の判定に使う）。 */
+    where(pred: (e: Entry) => boolean) {
+      clean()
+      return [...entries.values()].filter(pred)
     },
     /**
      * BOXP-944 TD-02（仕様 crystal701-clock-spec §7.7.4）: Crystal701 のひとことを同じ session で走らせる間、進行中を立てる。

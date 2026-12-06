@@ -94,7 +94,12 @@ export function createApp(opts: {
   deviceTrial?: Awaited<ReturnType<typeof createDeviceTrial>>
   sttUrl?: string
   tts?: ReturnType<typeof createTts>
-  conversations?: { owner: ReturnType<typeof createConversation>; verifier: ReturnType<typeof createConversation> }
+  conversations?: {
+    owner: ReturnType<typeof createConversation>
+    verifier: ReturnType<typeof createConversation>
+    /** BOXP-1074: Even AI 専用の会話（家の通常会話・送信待ちと分ける）。無ければ Even の発言は 503。 */
+    evenai?: ReturnType<typeof createConversation>
+  }
   status?: { get: () => Promise<StatusPayload>; ticket: (id: string) => Promise<TicketResult> }
   /** BOXP-982 段 1: 家の盤（閲覧のみ）。本人は実際の盤、検証用は合成の盤。未設定なら 503。 */
   kanban?: ReturnType<typeof createKanban>
@@ -128,6 +133,7 @@ export function createApp(opts: {
             geocode,
             delivery: opts.delivery,
             recover: true,
+            ignoreOrigin: 'evenai',
           }),
           verifier: createConversation({
             now,
@@ -136,6 +142,7 @@ export function createApp(opts: {
             geocode,
             delivery: opts.delivery,
           }),
+          evenai: createConversation({ now, hermes: opts.hermes, prefix: 'kohako-web-evenai' }),
         }
       : undefined)
   const telop =
@@ -187,12 +194,31 @@ export function createApp(opts: {
       if (path === '/healthz' && method === 'GET') return json(200, { ok: true })
       const principal = await opts.authenticate(req.headers)
       if (!principal) return json(401, { error: 'unauthenticated' })
-      // 眼鏡の入口は本人の操作なので、家と同じ会話（owner）を使う。
+      // 眼鏡の入口は本人の操作なので、家と同じ会話（owner）を使う。BOXP-1074: Even AI は Even 専用の会話。
       const conv =
           principal === 'notifier' || principal === 'telop'
             ? undefined
-            : conversations?.[principal === 'g2' || principal === 'evenai' ? 'owner' : principal],
+            : principal === 'evenai'
+              ? conversations?.evenai
+              : conversations?.[principal === 'g2' ? 'owner' : principal],
         base = '/kohako/api/v1/'
+      /**
+       * BOXP-1074: 依頼を受付番号で探す。家の本人は家の会話と Even の会話の両方（Even の承認・停止は家の画面だけ）。
+       * Even は Even の依頼だけ（分ける前に家の会話へ入った Even 発を含む）。眼鏡・検証用は自分の会話の、Even 発でない依頼だけ。
+       */
+      const locate = (id: string) => {
+        const own = conv?.get(id)
+        if (principal === 'evenai') {
+          if (own) return { entry: own, conv: must(conv) }
+          const legacy = conversations?.owner.get(id)
+          return legacy?.origin === 'evenai' ? { entry: legacy, conv: must(conversations).owner } : undefined
+        }
+        if (own && own.origin !== 'evenai') return { entry: own, conv: must(conv) }
+        if (principal !== 'owner') return undefined
+        if (own) return { entry: own, conv: must(conv) }
+        const even = conversations?.evenai?.get(id)
+        return even ? { entry: even, conv: must(conversations?.evenai) } : undefined
+      }
       if (!path.startsWith(base)) return json(404, { error: 'not_found' })
       const route = path.slice(base.length)
       // BOXP-944 CD-03（仕様 crystal701-clock-spec §7.7.3）: principal telop はこの入口だけ、この入口は principal telop だけ。
@@ -775,7 +801,7 @@ export function createApp(opts: {
       // BOXP-560: 手順を開いた時だけ、その手順の実引数（伏字済み）を返す。依頼の照会と同じ認証・同じ会話（owner/verifier 別）の範囲。
       const step = /^requests\/([A-Za-z0-9-]{8,64})\/activity\/(t\d{1,16})$/.exec(route)
       if (step && conv && method === 'GET') {
-        const target = conv.get(step[1])
+        const target = locate(step[1])?.entry
         const detail = target?.visit ? undefined : target?.activity?.detail(step[2])
         return detail ? json(200, detail) : json(404, { error: 'unknown_step' })
       }
@@ -793,17 +819,28 @@ export function createApp(opts: {
       }
       const match = /^requests\/([A-Za-z0-9-]{8,64})(\/cancel)?$/.exec(route)
       if (match && conv && ((method === 'GET' && !match[2]) || (method === 'POST' && match[2]))) {
-        const entry = conv.get(match[1])
+        const found = locate(match[1])
         // BOXP-1040: Even AI の adapter は自分（Even）の依頼だけを読める（家・眼鏡の会話は読ませない）。
-        if (!entry || (principal === 'evenai' && entry.origin !== 'evenai'))
+        // BOXP-1074: 眼鏡からは Even の依頼は見えない（家の会話と分けた）。
+        if (!found || (principal === 'evenai' && found.entry.origin !== 'evenai'))
           return json(404, { error: 'unknown_request' })
-        if (!match[2]) return json(200, view(entry, conv, principal))
+        const entry = found.entry
+        if (!match[2]) return json(200, view(entry, found.conv, principal))
         // BOXP-1040 CD-10: Even 発の依頼の停止は家の画面（本人）だけ。
         if (entry.origin === 'evenai' && principal !== 'owner') return json(403, { error: 'forbidden' })
-        const result = await conv.cancel(match[1])
+        const result = await found.conv.cancel(match[1])
         return result === 'not_pending'
           ? json(409, { error: 'not_pending' })
           : json(202, { status: result === 'unknown' ? 'cancel-unknown' : 'cancelling' })
+      }
+      // BOXP-1074: Even AI の依頼のうち承認待ちのものだけ（家の通常の会話欄とは別の確認待ち欄）。本人の家だけ。
+      // 発言の本文・返答は含めない（承認の要約＝実行する操作の全文・期限・受付番号だけ）。
+      if (method === 'GET' && route === 'evenai/approvals') {
+        if (principal !== 'owner') return json(403, { error: 'forbidden' })
+        const items = [conversations?.evenai, conversations?.owner].flatMap((c) =>
+          c ? c.where((e) => e.origin === 'evenai' && awaitingApproval(e)).map((e) => view(e, c, principal)) : [],
+        )
+        return json(200, { items })
       }
       if (method !== 'POST' || !['messages', 'approvals', 'transcriptions', 'stt'].includes(route))
         return json(404, { error: 'not_found' })
@@ -858,21 +895,40 @@ export function createApp(opts: {
       if (!isRecord(x) || typeof x.requestId !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(x.requestId))
         return json(400, { error: 'invalid' })
       if (route === 'approvals') {
-        if (!conv.get(x.requestId)) return json(404, { error: 'unknown_request' })
+        const found = locate(x.requestId)
+        if (!found) return json(404, { error: 'unknown_request' })
+        const target = found.entry
         if (principal === 'verifier' && x.choice !== 'deny') return json(403, { error: 'forbidden' })
         // BOXP-657: 眼鏡から許可できるのは眼鏡から出した依頼だけ。家発の依頼は、全文を出せない眼鏡では拒否しかできない。
-        if (principal === 'g2' && conv.get(x.requestId)?.origin !== 'g2' && x.choice !== 'deny')
+        if (principal === 'g2' && target.origin !== 'g2' && x.choice !== 'deny')
           return json(403, { error: 'forbidden' })
         // BOXP-1040 CD-10: Even 発の依頼の承認・拒否は家の画面（本人）だけ。
-        if (conv.get(x.requestId)?.origin === 'evenai' && principal !== 'owner')
-          return json(403, { error: 'forbidden' })
+        if (target.origin === 'evenai' && principal !== 'owner') return json(403, { error: 'forbidden' })
         if (
           (x.choice !== 'once' && x.choice !== 'deny') ||
           typeof x.approvalId !== 'string' ||
           !/^[a-f0-9]{16}$/.test(x.approvalId)
         )
           return json(400, { error: 'invalid' })
-        const result = await conv.approve(x.requestId, x.approvalId, x.choice)
+        // BOXP-1074 決まり 5: 会話が並んでも、承認が要る操作は会話をまたいで 1 つずつ。もう片方（家⇔Even）で一度だけ許可した
+        // 操作の run が終わっていない間は、この承認待ちへの許可を断る（Hermes へは送らない）。拒否・停止はいつでも通す。
+        if (
+          x.choice === 'once' &&
+          awaitingApproval(target) &&
+          target.approval?.approvalId === x.approvalId &&
+          [conversations?.owner, conversations?.evenai].some(
+            (c) =>
+              !!c?.where(
+                (e) =>
+                  (e.origin === 'evenai') !== (target.origin === 'evenai') &&
+                  e.status === 'pending' &&
+                  !!e.approval?.consumed &&
+                  e.approval.choice === 'once',
+              ).length,
+          )
+        )
+          return json(409, { error: 'operation_running' })
+        const result = await found.conv.approve(x.requestId, x.approvalId, x.choice)
         return result === 'ok'
           ? json(200, { status: 'pending' })
           : result === 'unknown'
@@ -1005,6 +1061,7 @@ export function createApp(opts: {
       if (x.expiresAt <= now()) return json(410, { error: 'expired' })
       // BOXP-1040 TD-02（A'、CD-10）: Even 発は家と同じ道具の規則（kohako-web-*）で、家の履歴と混ざらない Even 専用の session に送る。
       // Idempotency-Key を固定するので、同じ requestId の再送は Hermes で同じ run になる。承認・停止は家の画面で（通知返信と同じ追跡）。
+      // BOXP-1074: conv は Even 専用の会話なので、家の送信待ちとは別に 1 依頼ずつ。
       const entry =
         input.origin === 'evenai'
           ? conv.submit(input, studioInstructions + ownerTaskInstructions + evenaiInstructions, undefined, {

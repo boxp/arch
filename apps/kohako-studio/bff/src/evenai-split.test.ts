@@ -1,0 +1,363 @@
+// BOXP-1074: Even AI の会話を家の通常会話と分ける。
+// 期待値は vault Projects/kohako-even-g2/custom-agent-spec.md「家の通常会話と分ける（BOXP-1074）」の決まり・例と、
+// Lean のモデル contract/evenai-split-model/（cases.txt）から取る。実装を読んで写さない。
+import { readFileSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import { createApp } from './app.js'
+import { createConversation } from './conversation.js'
+import type { createHermes } from './hermes.js'
+
+type Approval = { description: string; command: string; choices: string[] }
+function fakeHermes() {
+  const calls: { id: string; session: string; key?: string }[] = [],
+    watched: string[] = [],
+    settle = new Map<string, (r: { status: 'done'; text: string } | { status: 'failed'; error: string }) => void>(),
+    approvals = new Map<string, (runId: string, a: Approval | null) => void>()
+  const approve = vi.fn(async () => 'ok' as const),
+    stop = vi.fn(async (runId: string) => {
+      settle.get(runId.slice(4))?.({ status: 'failed', error: 'cancelled' })
+      return 'ok' as const
+    })
+  const hermes = {
+    run: (
+      id: string,
+      _input: unknown,
+      session: string,
+      _instructions: string,
+      onApproval: (runId: string, a: Approval | null) => void,
+      _retry: unknown,
+      onRun: (runId: string) => void,
+      key?: string,
+    ) => {
+      calls.push({ id, session, key })
+      approvals.set(id, onApproval)
+      onRun(`run-${id}`)
+      return new Promise((r) => settle.set(id, r))
+    },
+    watch: (runId: string, onApproval: (runId: string, a: Approval | null) => void) => {
+      const id = runId.slice(4)
+      watched.push(runId)
+      approvals.set(id, onApproval)
+      return new Promise((r) => settle.set(id, r))
+    },
+    approve,
+    stop,
+  } as unknown as ReturnType<typeof createHermes>
+  let n = 0
+  return {
+    hermes,
+    calls,
+    watched,
+    approve,
+    stop,
+    done: (id: string, text = 'ok') => settle.get(id)?.({ status: 'done', text }),
+    ask: (id: string) =>
+      approvals.get(id)?.(`run-${id}`, {
+        description: '実行',
+        command: `touch /tmp/x${++n}`,
+        choices: ['once', 'deny'],
+      }),
+  }
+}
+const servers: ReturnType<typeof createServer>[] = []
+const dirs: string[] = []
+afterEach(async () => {
+  for (const s of servers.splice(0)) {
+    s.closeAllConnections()
+    await new Promise<void>((r) => s.close(() => r()))
+  }
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+  vi.restoreAllMocks()
+})
+async function start(store?: string, h = fakeHermes()) {
+  vi.spyOn(console, 'log').mockImplementation(() => {})
+  const conv = (prefix: string, ignoreOrigin?: 'evenai') =>
+    createConversation({
+      now: Date.now,
+      hermes: h.hermes,
+      prefix,
+      store,
+      sweepMs: 0,
+      activityDrainMs: 0,
+      cancelSettleMs: 50,
+      ignoreOrigin,
+    })
+  // server.ts と同じ組み立て（家の会話は分ける前の Even 発を数えない）。
+  const conversations = {
+    owner: conv('kohako-web', 'evenai'),
+    verifier: conv('kohako-verify'),
+    evenai: conv('kohako-web-evenai'),
+  }
+  await Promise.all([conversations.owner.restore(), conversations.evenai.restore()])
+  const server = createServer(
+    createApp({
+      authenticate: async (x) =>
+        ['owner', 'g2', 'verifier', 'evenai'].includes(String(x.authorization))
+          ? (x.authorization as 'owner' | 'g2' | 'verifier' | 'evenai')
+          : null,
+      g2Mode: 'write',
+      hermes: h.hermes,
+      conversations,
+    }),
+  )
+  servers.push(server)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/`
+  const call = async (who: string, path: string, body?: object, method = body ? 'POST' : 'GET') => {
+    const res = await fetch(base + path, {
+      method,
+      headers: { authorization: who, 'content-type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    })
+    // biome-ignore lint/suspicious/noExplicitAny: 試験では応答の中身を緩く読む
+    return { status: res.status, body: (await res.json()) as Record<string, any> }
+  }
+  const msg = (requestId: string, text = 'こんにちは') => ({
+    requestId,
+    kind: 'text',
+    text,
+    expiresAt: Date.now() + 60_000,
+  })
+  const decide = (requestId: string, approvalId: string, choice: 'once' | 'deny') =>
+    call('owner', 'approvals', { requestId, approvalId, choice })
+  return { ...h, call, msg, decide, conversations }
+}
+
+it('home can talk while an Even request waits for approval, and Even never shows in the home transcript (example 1, 2)', async () => {
+  const t = await start()
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0001', 'BOXP-1 を Ready にして'))).status).toBe(202)
+  const start36 = t.conversations.evenai.sessionStartedAt.toString(36)
+  expect(t.calls[0]).toMatchObject({ session: `kohako-web-evenai-${start36}`, key: 'kohako-evenai-evenai-0001' })
+  t.ask('evenai-0001')
+  // 家の送信は通り、家の session に入り、返事が出る。
+  const home = await t.call('owner', 'messages', t.msg('home-0001', '今日の天気は？'))
+  expect(home.status).toBe(202)
+  expect(t.calls[1].session).toBe(`kohako-web-${t.conversations.owner.sessionStartedAt.toString(36)}`)
+  t.done('home-0001', '晴れです')
+  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  // 家の履歴・進行中に Even は出ない。
+  const transcript = (await t.call('owner', 'conversation/transcript')).body
+  expect(transcript.items.map((x: { requestId: string }) => x.requestId)).toEqual(['home-0001'])
+  expect(transcript.active).toBeNull()
+  expect(JSON.stringify(transcript)).not.toContain('Ready にして')
+  // 確認待ち欄（owner だけ）には Even の承認待ちが要約だけで出る。
+  const list = (await t.call('owner', 'evenai/approvals')).body
+  expect(list.items).toHaveLength(1)
+  expect(list.items[0]).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai', status: 'approval' })
+  expect(list.items[0].approval.summary).toContain('touch /tmp/x1')
+  expect(JSON.stringify(list)).not.toContain('Ready にして')
+  for (const who of ['evenai', 'g2', 'verifier']) expect((await t.call(who, 'evenai/approvals')).status).toBe(403)
+  // 家で一度だけ許可 → Hermes へ届き、Even 側で結果が読める。家の履歴には残らない。
+  expect((await t.decide('evenai-0001', list.items[0].approval.approvalId, 'once')).status).toBe(200)
+  expect(t.approve).toHaveBeenCalledWith('run-evenai-0001', 'once', undefined, undefined)
+  expect((await t.call('owner', 'evenai/approvals')).body.items).toEqual([])
+  t.done('evenai-0001', 'Ready にしました')
+  await vi.waitFor(async () =>
+    expect((await t.call('evenai', 'requests/evenai-0001')).body).toMatchObject({
+      status: 'done',
+      reply: { text: 'Ready にしました' },
+    }),
+  )
+  const after = (await t.call('owner', 'conversation/transcript')).body
+  expect(after.items.map((x: { requestId: string }) => x.requestId)).toEqual(['home-0001'])
+})
+
+it('Even is not blocked by home either, and busy is per conversation (example 5)', async () => {
+  const t = await start()
+  await t.call('owner', 'messages', t.msg('home-0001'))
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
+  // Even の前の依頼が残っていれば Even の次は 429。家の次も家の前の依頼で 429。
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+  expect((await t.call('owner', 'messages', t.msg('home-0002'))).status).toBe(429)
+  t.done('home-0001')
+  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+  expect((await t.call('owner', 'messages', t.msg('home-0002'))).status).toBe(202)
+  // 同じ requestId の再送は同じ依頼（二重実行しない）、別の本文なら 409。
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(409)
+  expect(t.calls.filter((c) => c.id === 'evenai-0001')).toHaveLength(1)
+})
+
+it('refuses once-approval while the other conversation runs an approved operation; deny and stop still work (example 3)', async () => {
+  const t = await start()
+  await t.call('owner', 'messages', t.msg('home-0001'))
+  t.ask('home-0001')
+  const homeApproval = (await t.call('owner', 'requests/home-0001')).body.approval.approvalId
+  expect((await t.decide('home-0001', homeApproval, 'once')).status).toBe(200)
+  await t.call('evenai', 'messages', t.msg('evenai-0001'))
+  t.ask('evenai-0001')
+  const evenApproval = (await t.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  const refused = await t.decide('evenai-0001', evenApproval, 'once')
+  expect(refused).toEqual({ status: 409, body: { error: 'operation_running' } })
+  expect(t.approve).toHaveBeenCalledTimes(1)
+  // 家の許可済みの run が終われば許可できる。
+  t.done('home-0001')
+  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  expect((await t.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
+  // 逆向き: Even の許可済みが実行中の間、家の許可は断るが拒否は通る。
+  await t.call('owner', 'messages', t.msg('home-0002'))
+  t.ask('home-0002')
+  const second = (await t.call('owner', 'requests/home-0002')).body.approval.approvalId
+  expect((await t.decide('home-0002', second, 'once')).body).toEqual({ error: 'operation_running' })
+  expect((await t.decide('home-0002', second, 'deny')).status).toBe(200)
+  // Even の依頼を家から停止できる。
+  expect((await t.call('owner', 'requests/evenai-0001/cancel', {})).status).toBe(202)
+  expect(t.stop).toHaveBeenCalledWith('run-evenai-0001')
+})
+
+it('the glasses and Even cannot reach the other side (example 8)', async () => {
+  const t = await start()
+  await t.call('owner', 'messages', t.msg('home-0001'))
+  await t.call('evenai', 'messages', t.msg('evenai-0001'))
+  t.ask('evenai-0001')
+  const approvalId = (await t.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  expect((await t.call('g2', 'requests/evenai-0001')).status).toBe(404)
+  expect((await t.call('g2', 'approvals', { requestId: 'evenai-0001', approvalId, choice: 'deny' })).status).toBe(404)
+  expect((await t.call('g2', 'requests/evenai-0001/cancel', {})).status).toBe(404)
+  expect((await t.call('g2', 'conversation/transcript')).body.active).toMatchObject({ requestId: 'home-0001' })
+  expect((await t.call('evenai', 'requests/home-0001')).status).toBe(404)
+  expect((await t.call('evenai', 'approvals', { requestId: 'evenai-0001', approvalId, choice: 'once' })).status).toBe(
+    403,
+  )
+  expect((await t.call('evenai', 'requests/evenai-0001/cancel', {})).status).toBe(403)
+  expect(t.approve).not.toHaveBeenCalled()
+})
+
+it('keeps an Even approval across a home BFF restart without blocking home (example 6)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-split-'))
+  dirs.push(dir)
+  const t = await start(dir)
+  await t.call('evenai', 'messages', t.msg('evenai-0001', 'Ready にして'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  t.ask('evenai-0001')
+  await vi.waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toHaveLength(1))
+  await t.conversations.evenai.flush()
+  const again = await start(dir)
+  expect(again.watched).toEqual(['run-evenai-0001'])
+  again.ask('evenai-0001')
+  const items = (await again.call('owner', 'evenai/approvals')).body.items
+  expect(items).toHaveLength(1)
+  expect((await again.call('owner', 'messages', again.msg('home-0001'))).status).toBe(202)
+  expect((await again.decide('evenai-0001', items[0].approval.approvalId, 'once')).status).toBe(200)
+  await vi.waitFor(() => expect(again.calls.map((c) => c.id)).toEqual(['home-0001']))
+  await again.conversations.evenai.flush()
+  await again.conversations.owner.flush()
+  await t.conversations.evenai.flush()
+})
+
+it('a pre-split Even request left in the home conversation is still tracked but does not block home (example 7)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-legacy-'))
+  dirs.push(dir)
+  // 旧方式: Even 発を家の会話へ入れていた時の保存ファイル。
+  const { writeFile } = await import('node:fs/promises')
+  const now = Date.now()
+  await writeFile(
+    join(dir, 'conversations-kohako-web.json'),
+    JSON.stringify({
+      sessionStartedAt: now,
+      lastUse: now,
+      lastExchange: null,
+      entries: [
+        {
+          requestId: 'evenai-0009',
+          payloadHash: 'x',
+          status: 'pending',
+          createdAt: now,
+          runId: 'run-evenai-0009',
+          sessionId: `kohako-web-evenai-${now.toString(36)}`,
+          kind: 'text',
+          origin: 'evenai',
+          resume: true,
+        },
+      ],
+    }),
+  )
+  const t = await start(dir)
+  expect(t.watched).toEqual(['run-evenai-0009'])
+  t.ask('evenai-0009')
+  expect((await t.call('owner', 'conversation/transcript')).body.active).toBeNull()
+  expect((await t.call('owner', 'messages', t.msg('home-0001'))).status).toBe(202)
+  const items = (await t.call('owner', 'evenai/approvals')).body.items
+  expect(items.map((x: { requestId: string }) => x.requestId)).toEqual(['evenai-0009'])
+  expect((await t.call('evenai', 'requests/evenai-0009')).body.status).toBe('approval')
+  expect((await t.decide('evenai-0009', items[0].approval.approvalId, 'deny')).status).toBe(200)
+  expect((await t.call('owner', 'requests/evenai-0009/cancel', {})).status).toBe(202)
+  await t.conversations.owner.flush()
+})
+
+/**
+ * モデルとの照合: Lean のモデルが出した出来事の並び（cases.txt）を家 BFF の入口に流し、各出来事の結果と並びの後の状態を比べる。
+ * 状態は家 BFF の外から見える形にする（running・approved・denied はどれも pending、asking は approval、idle は依頼なし・終了）。
+ */
+it('agrees with the Lean model on the enumerated event sequences', async () => {
+  const lines = readFileSync(new URL('../contract/evenai-split-model/cases.txt', import.meta.url), 'utf8')
+    .trim()
+    .split('\n')
+  expect(lines.length).toBeGreaterThan(700)
+  const shown = (s: string) => (s === 'idle' ? 'idle' : s === 'asking' ? 'approval' : 'pending')
+  for (const line of lines) {
+    const [seq, results, homeState, evenState] = line.split(' ')
+    const t = await start()
+    const current: Record<string, string> = {},
+      approvalId: Record<string, string> = {}
+    let n = 0
+    const got: string[] = []
+    for (const ev of seq.split(',')) {
+      const c = ev[1],
+        who = c === 'h' ? 'owner' : 'evenai',
+        id = current[c]
+      const refresh = async () => {
+        const v = (await t.call('owner', `requests/${current[c]}`)).body
+        if (v.approval) approvalId[c] = v.approval.approvalId
+        return v
+      }
+      if (ev[0] === 'S') {
+        const rid = `${c === 'h' ? 'home' : 'evenai'}-${String(++n).padStart(4, '0')}`
+        const r = await t.call(who, 'messages', t.msg(rid))
+        if (r.status === 202) {
+          current[c] = rid
+          approvalId[c] = '0000000000000000'
+          await vi.waitFor(() => expect(t.calls.map((x) => x.id)).toContain(rid))
+        }
+        got.push(r.status === 202 ? 'ok' : r.status === 429 ? 'busy' : `http${r.status}`)
+      } else if (ev[0] === 'Q') {
+        t.ask(id)
+        await refresh()
+        got.push('ok')
+      } else if (ev[0] === 'F') {
+        t.done(id)
+        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('done'))
+        got.push('ok')
+      } else if (ev[0] === 'A' || ev[0] === 'D') {
+        const r = await t.decide(id, approvalId[c], ev[0] === 'A' ? 'once' : 'deny')
+        got.push(
+          r.status === 200
+            ? 'ok'
+            : r.body.error === 'operation_running'
+              ? 'running'
+              : r.status === 409
+                ? 'stale'
+                : `http${r.status}`,
+        )
+      } else if (ev[0] === 'C') {
+        const r = await t.call('owner', `requests/${id}/cancel`, {})
+        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('failed'))
+        got.push(r.status === 202 ? 'ok' : `http${r.status}`)
+      }
+    }
+    const state = async (c: string) =>
+      current[c] ? (await t.call('owner', `requests/${current[c]}`)).body.status : 'idle'
+    const final = [await state('h'), await state('e')].map((s) => (s === 'done' || s === 'failed' ? 'idle' : s))
+    expect(`${seq} ${got.join(',')} ${final.join(' ')}`).toBe(
+      `${seq} ${results} ${shown(homeState)} ${shown(evenState)}`,
+    )
+    for (const s of servers.splice(0)) {
+      s.closeAllConnections()
+      await new Promise<void>((r) => s.close(() => r()))
+    }
+  }
+}, 600_000)

@@ -13,8 +13,7 @@ type Item = {
   error?: string
   reply?: { text: string; at: number; views?: View[] }
 }
-/** evenai: BOXP-1040 の Even AI（Custom Agent）から来た依頼。BFF が入口で決めた値。 */
-type Active = { requestId: string; kind: 'text' | 'reply'; evenai?: true } | null
+type Active = { requestId: string; kind: 'text' | 'reply' } | null
 export type Transcript =
   | { rev: string; sessionStartedAt: number; items: Item[]; active: Active }
   | { rev: string; unchanged: true }
@@ -74,11 +73,9 @@ export function validateTranscript(data: unknown): Transcript | null {
       (data.active.kind !== 'text' && data.active.kind !== 'reply')
     )
       return null
-    active = {
-      requestId: data.active.requestId,
-      kind: data.active.kind,
-      ...(data.active.origin === 'evenai' ? { evenai: true as const } : {}),
-    }
+    // BOXP-1074: Even AI の依頼は家の通常の会話欄で追わない（送信欄を止めない）。承認・停止は Even AI の確認待ち欄で扱う。
+    // 分けた後の BFF は返さないが、配備の入れ替え中の古い BFF が返しても追わない。
+    active = data.active.origin === 'evenai' ? null : { requestId: data.active.requestId, kind: data.active.kind }
   }
   return { rev: data.rev, sessionStartedAt: data.sessionStartedAt, items, active }
 }
@@ -122,7 +119,7 @@ type Op =
   | { op: 'ended'; id: string; stopped: boolean; at: number }
   | { op: 'divider'; id: string; at: number }
   | { op: 'stale'; id: string }
-  | { op: 'follow'; id: string; kind: 'text' | 'reply'; evenai?: true }
+  | { op: 'follow'; id: string; kind: 'text' | 'reply' }
 export function planSync(
   items: Item[],
   active: Active,
@@ -158,12 +155,7 @@ export function planSync(
   if (last && !last.current && last.status !== 'pending' && ctx.seen.markDivider(`stale:${last.requestId}`))
     ops.push({ op: 'stale', id: last.requestId })
   if (active && active.requestId !== ctx.trackingId && ctx.canFollow)
-    ops.push({
-      op: 'follow',
-      id: active.requestId,
-      kind: active.kind,
-      ...(active.evenai ? { evenai: true as const } : {}),
-    })
+    ops.push({ op: 'follow', id: active.requestId, kind: active.kind })
   return ops
 }
 /**

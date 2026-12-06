@@ -89,11 +89,15 @@ const conversations = hermes
         geocode,
         modelTrial,
         recover: true,
+        // BOXP-1074: 分ける前に家の会話へ入った Even 発の依頼は追跡だけ続け、家の送信待ち・進行中には数えない。
+        ignoreOrigin: 'evenai',
       }),
       verifier: createConversation({ now: Date.now, hermes, prefix: 'kohako-verify', store: config.dataDir, geocode }),
+      // BOXP-1074: Even AI 専用の会話（session kohako-web-evenai-<開始時刻>）。家の通常会話・送信待ち・履歴と分ける。
+      evenai: createConversation({ now: Date.now, hermes, prefix: 'kohako-web-evenai', store: config.dataDir }),
     }
   : undefined
-await Promise.all([conversations?.owner.restore(), conversations?.verifier.restore()])
+await Promise.all([conversations?.owner.restore(), conversations?.verifier.restore(), conversations?.evenai.restore()])
 const notes = createNotes({ base: config.noteBase, fetch, now: Date.now })
 // BOXP-1046: ノートの相談。いつもの会話とは別の session（kohako-note-…）・別の数え方。やりとりはメモリにだけ置く。
 const noteChat =

@@ -42,6 +42,7 @@ import { TouchBubble } from './touch-bubble'
 import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './markdown'
 import { initNotePreview } from './notepreview'
 import { initNoteConsult, type NoteConsult } from './notechat'
+import { initEvenaiApprovals } from './evenai-approvals'
 import { initBoard } from './board'
 import { initIncidents } from './incident'
 import './incident.css'
@@ -4385,8 +4386,7 @@ async function syncTranscript() {
         )
       else if (op.op === 'follow') {
         if (followRemote(op.id)) {
-          if (op.evenai) addHistory('お知らせ', 'Even AI から依頼が送られました。承認・停止はこの画面でできます。')
-          else if (op.kind === 'reply') addHistory('お知らせ', '別の端末から通知への返信が送られました。')
+          if (op.kind === 'reply') addHistory('お知らせ', '別の端末から通知への返信が送られました。')
           addHistory('お知らせ', '別の端末から送られたやり取りの続きを表示しています。')
         }
       }
@@ -4405,6 +4405,8 @@ function followRemote(id: string) {
   return followed
 }
 window.setInterval(() => void syncTranscript(), 5000)
+// BOXP-1074: Even AI の依頼の承認・停止は、家の通常の会話欄とは別の確認待ち欄で（本人だけ）。
+initEvenaiApprovals({ call, root: el('evenai-approvals') })
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') void syncTranscript()
 })
