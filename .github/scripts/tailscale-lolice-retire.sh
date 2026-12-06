@@ -41,7 +41,10 @@ state_addresses() {
   raw="$(terraform state list 2>/dev/null)" || return 1
   grep -E '^[A-Za-z0-9_.-]+(\[[A-Za-z0-9_."-]+\])?$' <<<"$raw" || true
 }
-show() { sed 's/^/  - /' <<<"$1"; }
+show() {
+  local line
+  while IFS= read -r line; do echo "  - ${line}"; done <<<"$1"
+}
 destroy() {
   local args=()
   for a in "$@"; do args+=("-target=${a}"); done

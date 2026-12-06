@@ -392,9 +392,9 @@ jobs:
         run: |
           set -euo pipefail
           run=false
-          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && ! "$BEFORE" =~ ^0+$ ]] \
-            && git diff --name-only --diff-filter=AM "$BEFORE" "$AFTER" -- "$MARKER" | grep -qxF "$MARKER"; then
-            run=true
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && ! "$BEFORE" =~ ^0+$ ]]; then
+            changed="$(git diff --name-only --diff-filter=AM "$BEFORE" "$AFTER" -- "$MARKER")"
+            if [[ "$changed" == "$MARKER" ]]; then run=true; fi
           fi
           echo "run=${run}" >>"$GITHUB_OUTPUT"
           echo "run=${run}"

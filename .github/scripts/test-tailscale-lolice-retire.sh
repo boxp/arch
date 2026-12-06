@@ -4,6 +4,8 @@
 # section 14, rules T2-T6, examples X1-X7), not from the implementation.
 # A stand-in `terraform` keeps the state as a list of addresses, logs every call and
 # prints a secret-like string on stdout and stderr for every command.
+# The conditions given to expect are evaluated later by eval, so they stay in single quotes.
+# shellcheck disable=SC2016
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -70,10 +72,10 @@ run() {
 }
 
 expect() {
-  local label="$1" cond="$2"
+  local label="$1" cond="$2" line
   if eval "$cond"; then echo "ok: ${label}"; else
     echo "FAIL: ${label} (rc=${rc})"
-    sed 's/^/  out: /' <<<"$out"
+    while IFS= read -r line; do echo "  out: ${line}"; done <<<"$out"
     sed 's/^/  call: /' "$CALLS"
     failures=$((failures + 1))
   fi
