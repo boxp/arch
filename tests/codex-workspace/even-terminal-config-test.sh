@@ -42,6 +42,9 @@ run() {
     fail "case ${case_no}: legacy config.json changed"
   [[ ! -e "${dir}/config.json.v1.bak" && ! -e "${dir}/token" ]] ||
     fail "case ${case_no}: config.json.v1.bak or token was created"
+  if compgen -G "${dir}/.even-terminal-config.*" >/dev/null; then
+    fail "case ${case_no}: a temporary file was left behind"
+  fi
 }
 
 assert_fresh_v2() {

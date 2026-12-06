@@ -42,11 +42,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Sets tmp to a new temporary file that is removed on exit. Not called in a
+# command substitution: the subshell would lose the cleanup entry.
 new_temporary() {
-  local tmp
   tmp="$(mktemp "${config_dir}/.even-terminal-config.XXXXXX")"
   temporaries+=("${tmp}")
-  printf '%s' "${tmp}"
 }
 
 # Publishes <tmp> as <target> with link(2): atomic, and it fails if <target>
@@ -67,14 +67,16 @@ legacy_filter='type == "object" and .version == 1
 if [[ "${EVEN_TERMINAL_TOKEN_GIVEN:-0}" != 1 && ! -e "${token_file}" && ! -L "${token_file}" ]] &&
   [[ -f "${legacy}" && ! -L "${legacy}" ]] &&
   jq -e "${legacy_filter}" "${legacy}" >/dev/null 2>&1; then
-  tmp_token="$(new_temporary)"
+  new_temporary
+  tmp_token="${tmp}"
   # Trimmed like even-terminal does; the value goes file to file, never
   # through arguments or output.
   jq -r '.token | gsub("^\\s+|\\s+$"; "")' "${legacy}" >"${tmp_token}"
   publish "${tmp_token}" "${token_file}"
 fi
 
-tmp_config="$(new_temporary)"
+new_temporary
+tmp_config="${tmp}"
 jq -n \
   --arg provider "${provider}" \
   --arg cwd "${cwd}" \

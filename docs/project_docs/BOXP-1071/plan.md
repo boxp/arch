@@ -18,6 +18,8 @@
 - `docker/codex-workspace/even-terminal-config.sh`（新規）: `config.v2.json` の作成（環境変数トークンなしの時だけ旧トークンを `config.v2.json.token` へ写す。仕様: vault `Projects/codex-workspace-even-terminal-config/spec.md`）
 - `entrypoint.sh`: 埋め込みの設定作成を上記スクリプト呼び出し（boxp として実行、トークン値は渡さず有無だけ）へ置換、`--config config.v2.json` を追加
 - `Dockerfile`: `EVEN_TERMINAL_VERSION=0.20.1`、スクリプトを導入
+- `even-terminal-wrapper.sh`（新規、codex review P0 対応）: イメージの `even-terminal` を差し替え、`even-terminal config` など利用者のコマンドも `config.v2.json` を使う（呼び出し側の `--config` と `_claude-hook` はそのまま）。無いと `even-terminal config` が既定パスの旧 `config.json` を v2 へ移行し、revert 後の 0.10.5 が起動不能になる（配布版 0.20.1 で再現、ラッパー経由では旧ファイル不変を確認）。テスト `even-terminal-wrapper-test.sh` とスモークテストの `even-terminal config` 実行後の旧ファイル不変確認を追加
+- `even-terminal-config.sh`: 一時ファイル（旧トークンを写したものを含む）がコマンド置換のサブシェルで登録され消えていなかった不具合を修正、テストに残骸なしの確認を追加
 - テスト: `even-terminal-config-test.sh`（仕様の例、実装前に失敗を確認）、伏せ字テストに 0.20.1 fixture、スモークテストを `/api/providers` と、旧 v1 設定を置いた再起動（旧ファイル不変・旧トークン401・環境トークン200・`.v1.bak`/トークンファイルなし）へ
 - Lean/TLA+: 使わない（起動時1回の入力→出力の変換で、並行・再試行なし）
 

@@ -218,6 +218,9 @@ ENV LANG=en_US.UTF-8 \
 COPY entrypoint.sh /usr/local/bin/codex-workspace-entrypoint
 COPY even-terminal-log-redact.sh /usr/local/bin/even-terminal-log-redact
 COPY even-terminal-config.sh /usr/local/bin/even-terminal-config
+# BOXP-1071: every even-terminal command uses config.v2.json, so 0.20 never
+# migrates the 0.10-era config.json that a revert to 0.10.5 needs.
+COPY even-terminal-wrapper.sh /usr/local/libexec/even-terminal-wrapper
 COPY dotfiles-sync.sh /opt/codex-workspace/dotfiles-sync.sh
 COPY cron/ /opt/codex-workspace/cron/
 # task_board_todos.bb refuses to update a ticket without `mv --exchange` (BOXP-408).
@@ -253,7 +256,9 @@ RUN set -eux; \
     install -m 0644 "$tmp/package/lib/addon-fit.js" "$vendor/addon-fit.js"; \
     chmod 0755 /opt/codex-workspace/auth-gateway/auth_gateway.bb; \
     rm -rf "$tmp"
-RUN chmod 0755 /usr/local/bin/codex-workspace-entrypoint /usr/local/bin/even-terminal-log-redact /usr/local/bin/even-terminal-config \
+RUN chmod 0755 /usr/local/bin/codex-workspace-entrypoint /usr/local/bin/even-terminal-log-redact /usr/local/bin/even-terminal-config /usr/local/libexec/even-terminal-wrapper \
+    && test "$(readlink -f /usr/local/bin/even-terminal)" = /usr/local/lib/node_modules/@evenrealities/even-terminal/dist/main.js \
+    && ln -sfn /usr/local/libexec/even-terminal-wrapper /usr/local/bin/even-terminal \
     && chmod 0755 /opt/codex-workspace/dotfiles-sync.sh \
     && find /opt/codex-workspace/cron -type f -name "*.sh" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/cron -type f -name "*.bb" -exec chmod 0755 {} + \

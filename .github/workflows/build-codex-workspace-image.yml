@@ -12,6 +12,7 @@ on:
       - 'tests/codex-workspace/fixtures/even-terminal-0.10.5-banner.txt'
       - 'tests/codex-workspace/fixtures/even-terminal-0.20.1-banner.txt'
       - 'tests/codex-workspace/even-terminal-config-test.sh'
+      - 'tests/codex-workspace/even-terminal-wrapper-test.sh'
       - 'tests/codex-workspace/auth-gateway-smoke-test.sh'
       - '.github/workflows/build-codex-workspace-image.yml'
   workflow_dispatch: {}
@@ -56,6 +57,9 @@ jobs:
       # BOXP-1071: config.json is migrated to the 0.20 format without keeping the token (spec examples).
       - name: Test even-terminal config migration
         run: tests/codex-workspace/even-terminal-config-test.sh
+      # BOXP-1071: every even-terminal command uses config.v2.json, never the 0.10-era config.json.
+      - name: Test even-terminal config wrapper
+        run: tests/codex-workspace/even-terminal-wrapper-test.sh
       - name: Smoke test even-terminal startup
         run: tests/codex-workspace/even-terminal-smoke-test.sh codex-workspace:smoke-test
       # BOXP-634: auth gateway starts, serves vendored xterm.js and fails closed.

@@ -143,4 +143,16 @@ if docker logs "${container}" 2>&1 | grep -qF -e "${old_token}" -e "${token}"; t
   exit 1
 fi
 
+# BOXP-1071: an operator's `even-terminal config` (show or set) works on
+# config.v2.json too. Run without the wrapper, 0.20 would migrate config.json
+# in place to version 2, which 0.10.5 refuses after a revert.
+docker exec -u boxp -e HOME=/home/boxp "${container}" even-terminal config port "${PORT}" >/dev/null ||
+  fail "even-terminal config port failed"
+docker exec -u boxp -e HOME=/home/boxp "${container}" timeout 10 even-terminal config </dev/null >/dev/null 2>&1 || true
+[[ "$(docker exec "${container}" sha256sum "${dir}/config.json")" == "${legacy_sum}" ]] ||
+  fail "the legacy config.json changed after even-terminal config"
+check_config_files "after even-terminal config"
+[[ "$(docker exec "${container}" jq .port "${dir}/config.v2.json")" == "${PORT}" ]] ||
+  fail "even-terminal config port did not update config.v2.json"
+
 echo "ok: even-terminal answers on ${base_url} ($(docker exec "${container}" even-terminal --version))"
