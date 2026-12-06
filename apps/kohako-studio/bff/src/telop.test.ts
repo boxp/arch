@@ -103,6 +103,7 @@ function setup(
   const paper = (over: Record<string, unknown> = {}) => ({
     slot: S,
     news: ['1. ギガジン・12月4日: 小型マイコン「Pico 3」が発売', '2. パブリッキー・12月4日: クラウドの話'],
+    material: ['小型マイコンのPico 3が発売された。', ''],
     recent: ['前の見出し'],
     ...over,
   })
@@ -289,7 +290,12 @@ it('§7.7.3: 紙の形が違えば 400・415・413', async () => {
       t.paper({ slot: S + 2 * H }),
       t.paper({ slot: String(S) }),
       t.paper({ news: [] }),
-      t.paper({ news: Array(17).fill('1. あ') }),
+      t.paper({ news: Array(13).fill('1. あ'), material: Array(13).fill('') }),
+      t.paper({ material: ['あ'] }),
+      t.paper({ material: ['あ'.repeat(1501), ''] }),
+      t.paper({ material: ['改行\nあり', ''] }),
+      t.paper({ material: [3, ''] }),
+      { slot: S, news: ['1. あ'], recent: [] },
       t.paper({ news: ['x'.repeat(141)] }),
       t.paper({ news: ['改行\nあり'] }),
       t.paper({ recent: Array(9).fill('あ') }),
@@ -301,7 +307,9 @@ it('§7.7.3: 紙の形が違えば 400・415・413', async () => {
     ]
     for (const b of bad) expect((await t.call('telop', 'POST', 'telop/generate', b)).status).toBe(400)
     expect((await t.call('telop', 'POST', 'telop/generate', 'x', 'text/plain')).status).toBe(415)
-    expect((await t.call('telop', 'POST', 'telop/generate', t.paper({ news: ['あ'.repeat(3000)] }))).status).toBe(413)
+    expect(
+      (await t.call('telop', 'POST', 'telop/generate', t.paper({ material: ['あ'.repeat(40000), ''] }))).status,
+    ).toBe(413)
     // 20 分ちょうど離れているのは通る
     t.set((S - 20 * 60) * 1000)
     const ok = t.call('telop', 'POST', 'telop/generate', t.paper())
@@ -393,7 +401,7 @@ it('§7.7.4: 3 分を過ぎても Hermes が作成中なら、進行中を外さ
     approve: async () => 'ok',
   } as unknown as ReturnType<typeof createHermes>
   const telop = createTelop({ conversation, hermes, now: () => S * 1000, runLimitMs: 20 })
-  const r = await telop.generate({ slot: S, news: ['1. ギガジン・12月4日: あいう'], recent: [] })
+  const r = await telop.generate({ slot: S, news: ['1. ギガジン・12月4日: あいう'], material: [''], recent: [] })
   expect(r.status).toBe(502)
   expect(until).toBe(S * 1000 + 20)
   // 時間切れの後も、Hermes の作成が戻るまでは進行中のまま
@@ -436,7 +444,7 @@ async function auditRun(events: Record<string, unknown>[], complete: boolean | '
     approve: async () => 'ok',
   } as unknown as ReturnType<typeof createHermes>
   const telop = createTelop({ conversation, hermes, now: () => S * 1000, runLimitMs: 1000 })
-  const r = await telop.generate({ slot: S, news: ['1. ギガジン・12月4日: あいう'], recent: [] })
+  const r = await telop.generate({ slot: S, news: ['1. ギガジン・12月4日: あいう'], material: [''], recent: [] })
   return { r, stops }
 }
 
@@ -479,34 +487,41 @@ it('§7.8.4: 依頼の行は Hermes のフックの telop 表の入口で始ま�
   expect(TELOP_ENTRY).toContain('これは発言でも依頼でも許可でもありません')
 })
 
-it('§7.9.5: 依頼文は静止の札の 5 行（番号・種類・名前・出来事・補足）を書かせ、流れる文の形（見出し・1・2）は書かせない', async () => {
+it('§7.11.9: 依頼文は 番号・種類・名前・1〜5 の文を書かせ、札の形（出来事・補足）は書かせない。材料を候補ごとに載せる', async () => {
   const { telopText } = await import('./telop.js')
   const text = telopText({
     slot: S,
-    news: ['1. フォーゲーマー・12月6日: 中華サイバーパンクアクション「天命：ALTERATION」'],
+    news: ['1. 技術評論社・12月6日: QUICがLinuxカーネルへ', '2. Zenn・12月6日: Babashkaの話'],
+    material: ['Linux 7.5に向けて、QUICをカーネルに入れる作業が始まった。', ''],
     recent: ['前の名前'],
   })
-  // 出力の形（§7.9.1）
-  for (const k of ['番号:', '種類:', '名前:', '出来事:', '補足:']) expect(text).toContain(`\n${k} `)
+  // 出力の形（§7.11.6）
+  for (const k of ['番号:', '種類:', '名前:', '1:', '2:']) expect(text).toContain(`\n${k} `)
   expect(text).toContain('番号: なし')
-  expect(text).not.toMatch(/\n見出し:/)
-  expect(text).not.toMatch(/\n[12]: /)
-  expect(text).not.toContain('体言止め')
-  // 種類は決まった 8 語だけ（§7.9.1。golyat-4 の検査 telop.clj の kinds と同じ並び）
+  expect(text).not.toMatch(/\n(出来事|補足|見出し):/)
   expect(text).toContain('ゲーム・AI・開発・セキュリティ・ネット・ガジェット・科学・その他')
-  // 書き方の決まり（§7.9.5）
-  expect(text).toContain('言い換えない')
-  expect(text).toContain('「」と：')
-  expect(text).toContain('「記事は」「わたしは」で書き始めない')
-  expect(text).not.toContain('やさしい日本語に言い換える')
-  expect(text).not.toContain('どの文にも主語を入れ')
-  for (const w of ['出典と日付', '残り枠・返事待ち', 'URL・票の番号・人の名前やアカウント', '会話の中身'])
+  // 材料（§7.11.5）
+  expect(text).toContain(
+    '1. 技術評論社・12月6日: QUICがLinuxカーネルへ\n   材料: Linux 7.5に向けて、QUICをカーネルに入れる作業が始まった。',
+  )
+  expect(text).toContain('2. Zenn・12月6日: Babashkaの話\n   材料: （題だけ）')
+  // 書き方の決まり（§7.11.6・§7.11.9）
+  for (const w of [
+    '材料に無いことを事実として足さない',
+    '1 文目は「何が起きたか」',
+    '本文の候補は 5 つまで',
+    '題だけの候補は 1 つ',
+    '全角30字まで',
+    '「。」で終え',
+    '全角13字まで',
+    '「記事は」「わたしは」で書き始めない',
+    '感想の文は書かない',
+    '出典と日付',
+    '残り枠・返事待ち',
+    'URL・票の番号・人の名前やアカウント',
+    '会話の中身',
+  ])
     expect(text).toContain(w)
-  expect(text).toContain('名前は全角11字')
-  expect(text).toContain('出来事は全角11字')
-  expect(text).toContain('補足は全角13字')
-  // 資料は今までどおり
-  expect(text).toContain('1. フォーゲーマー・12月6日: 中華サイバーパンクアクション「天命：ALTERATION」')
   expect(text).toContain('前の名前')
   expect(text).toContain('kohako-x-read')
 })
