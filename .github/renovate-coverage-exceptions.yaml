@@ -145,6 +145,12 @@ exceptions:
     alternative: 不要。
     review: 不要。
 
+  - path: tests/codex-workspace/kohako-telop-relay-test.bb
+    match: 'xmlns=\\"http://purl\.org/rss/1\.0/'
+    reason: 中継テストの RSS 1.0 (RDF) fixture にある既定名前空間 URI (rss/1.0)。依存の固定ではない。
+    alternative: 不要。
+    review: 不要。
+
 exclude-paths:
   - path: ansible/roles/*/molecule/**
     reason: molecule の試験シナリオが再現する版 (例 kube-apiserver v1.36.1、upgrade 前後の版)。本番に入る版の固定ではない。
