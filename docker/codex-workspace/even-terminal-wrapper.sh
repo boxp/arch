@@ -40,6 +40,7 @@ legacy="${home}/.even-terminal/config.json"
 # anything else is relative to the working directory.
 is_legacy() {
   local path="$1"
+  # shellcheck disable=SC2088 # matching the literal ~ the caller typed
   if [[ "${path}" == "~" || "${path}" == "~/"* ]]; then
     path="${home}${path:1}"
   fi
