@@ -180,8 +180,12 @@ it('home can talk while an Even request waits for approval, and Even never shows
   // 家で一度だけ許可 → Hermes へ届き、Even 側で結果が読める。家の履歴には残らない。
   expect((await t.decide('evenai-0001', list.items[0].approval.approvalId, 'once')).status).toBe(200)
   expect(t.approve).toHaveBeenCalledWith('run-evenai-0001', 'once', undefined, undefined)
-  expect((await t.call('owner', 'evenai/approvals')).body.items).toEqual([])
+  // 許可した操作の実行中は、停止だけができる項目として残る（例 27）。終われば消える。
+  expect((await t.call('owner', 'evenai/approvals')).body.items.map((i: { status: string }) => i.status)).toEqual([
+    'running',
+  ])
   t.done('evenai-0001', 'Ready にしました')
+  await vi.waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toEqual([]))
   await vi.waitFor(async () =>
     expect((await t.call('evenai', 'requests/evenai-0001')).body).toMatchObject({
       status: 'done',
@@ -1048,8 +1052,85 @@ it('never removes an Even hold that was in the ledger before the resend began, w
   ledger.unclaim('even', row, () => false)
   expect(ledger.held('even', other)).toBe(true)
   await ledger.flush()
-  // 消すのは終了の確認か期限だけ。
+  // 消すのは終了の確認か期限だけ（run を作る前の失敗＝run id 無しの終了では消さない。例 26）。
   ledger.ended(row.conv, row.requestId)
+  expect(ledger.held('even', other)).toBe(true)
+  ledger.ended(row.conv, row.requestId, 'run-evenai-0001')
   expect(ledger.held('even', other)).toBe(false)
   await ledger.flush()
+})
+
+it('keeps an Even hold restored from the ledger when a resend fails inside the BFF before any run is created (example 26)', async () => {
+  const { createGateLedger } = await import('./gate-ledger.js')
+  const t0 = Date.now()
+  // 前の起動で台帳には書けた（run id も）が、会話の記録は残らなかった Even 依頼（Hermes は受理済みで run は続いている）。
+  for (const runId of ['run-evenai-0001', undefined]) {
+    const dir = await tempDir('resend-prestart')
+    const first = createGateLedger({ store: dir, now: Date.now, probeMs: 0 })
+    await first.open()
+    expect(
+      await first.add({
+        kind: 'even',
+        conv: 'kohako-web-evenai',
+        requestId: 'evenai-0001',
+        ...(runId ? { runId } : {}),
+        at: t0,
+        until: t0 + 600_000,
+      }),
+    ).toBe(true)
+    await first.flush()
+    const h = fakeHermes()
+    const run = h.hermes.run
+    // Hermes の事前確認が一時不通で、run を作る前に家 BFF の中で失敗する。
+    h.hermes.run = ((id: string, ...rest: unknown[]) =>
+      id === 'evenai-0001' || id === 'evenai-0003'
+        ? Promise.resolve({ status: 'failed', error: 'hermes_unavailable' })
+        : (run as (...a: unknown[]) => unknown)(id, ...rest)) as typeof h.hermes.run
+    const t = await start(dir, h, { probeMs: 0 })
+    expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
+    await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('failed'))
+    // 先の run の終了は確かめていないので、Even の別の発言は断り続ける。
+    expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+    await flushAll(t)
+  }
+  // 新しい受付番号の発言が同じ理由で失敗した時は、その受付で置いた行なので外れ、次の発言を受け付ける。
+  const h = fakeHermes()
+  const run = h.hermes.run
+  h.hermes.run = ((id: string, ...rest: unknown[]) =>
+    id === 'evenai-0003'
+      ? Promise.resolve({ status: 'failed', error: 'hermes_unavailable' })
+      : (run as (...a: unknown[]) => unknown)(id, ...rest)) as typeof h.hermes.run
+  const t = await start(await tempDir('fresh-prestart'), h, { probeMs: 0 })
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0003'))).status).toBe(202)
+  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0003')).body.status).toBe('failed'))
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0004'))).status).toBe(202)
+  await flushAll(t)
+})
+
+it('keeps a once-approved Even operation in the confirmation list with only a stop, until its run ends (example 27)', async () => {
+  const t = await start()
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
+  const approvalId = await evenAsk(t, 'evenai-0001')
+  expect((await t.decide('evenai-0001', approvalId, 'once')).status).toBe(200)
+  const items = (await t.call('owner', 'evenai/approvals')).body.items
+  expect(items).toHaveLength(1)
+  expect(items[0]).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai', status: 'running' })
+  expect(typeof items[0].approved.summary).toBe('string')
+  expect(items[0].approval).toBeUndefined()
+  // 発言本文・返答は出さない。
+  expect(JSON.stringify(items[0])).not.toContain('こんにちは')
+  // 家の画面（本人）から止められる。
+  expect((await t.call('owner', 'requests/evenai-0001/cancel', {})).status).toBe(202)
+  expect(t.stop).toHaveBeenCalledWith('run-evenai-0001')
+  await vi.waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toHaveLength(0))
+  // run が次の承認を求めた時は、承認待ちとして出る（実行中の表示は消える）。
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(202)
+  const second = await evenAsk(t, 'evenai-0002')
+  expect((await t.decide('evenai-0002', second, 'once')).status).toBe(200)
+  t.ask('evenai-0002')
+  const next = (await t.call('owner', 'evenai/approvals')).body.items
+  expect(next).toHaveLength(1)
+  expect(next[0].status).toBe('approval')
+  t.done('evenai-0002')
+  await vi.waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toHaveLength(0))
 })

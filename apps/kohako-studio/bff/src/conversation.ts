@@ -979,7 +979,7 @@ export function createConversation({
         entry.upstreamEnded =
           settled.status === 'done' || (settled.status === 'failed' && settled.error !== 'internal_error')
         // BOXP-1074 決まり 7: 台帳の行は Hermes の実結果で終了を確かめた時だけ消す（結果不明なら残し、台帳の裏の照会に任せる）。
-        if (entry.upstreamEnded) ledger?.ended(prefix, entry.requestId)
+        if (entry.upstreamEnded) ledger?.ended(prefix, entry.requestId, entry.runId)
         // 終了した run の承認待ちは無効化する（ポーリング失敗/タイムアウトで approval が残り承認待ちを返し続けないように）。
         if (entry.approval) entry.approval.active = false
         if (result.status === 'done') {

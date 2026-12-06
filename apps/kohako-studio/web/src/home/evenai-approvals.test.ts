@@ -1,7 +1,7 @@
 // BOXP-1074: 家の画面の「Even AI の確認待ち」欄（通常の会話欄とは別）。
 // 期待値は vault Projects/kohako-even-g2/custom-agent-spec.md「家の通常会話と分ける（BOXP-1074）」決まり 4・5 と例から書く。
 import { expect, test } from 'vitest'
-import { decisionText, validateEvenaiApprovals } from './evenai-approvals'
+import { actionsFor, decisionText, validateEvenaiApprovals } from './evenai-approvals'
 
 const item = {
   requestId: 'evenai-0001',
@@ -50,4 +50,24 @@ test('tells the result of allow, deny and stop (example 2, 3)', () => {
     '許可を送りましたが、届いたか確認できませんでした。',
   )
   expect(decisionText('once', 500, null)).toBe('送信できませんでした（HTTP 500）。')
+})
+
+test('keeps a once-approved Even operation with only a stop while it runs (example 27)', () => {
+  const running = {
+    requestId: 'evenai-0002',
+    origin: 'evenai',
+    status: 'running',
+    approved: { summary: '実行\ntouch /tmp/y' },
+  }
+  const list = validateEvenaiApprovals({ items: [item, running] })
+  expect(list).toEqual([
+    { requestId: 'evenai-0001', approvalId: '0123456789abcdef', summary: '実行\ntouch /tmp/x', expiresAt: 1000 },
+    { requestId: 'evenai-0002', summary: '実行\ntouch /tmp/y', running: true },
+  ])
+  expect(list && actionsFor(list[0])).toEqual(['once', 'deny', 'stop'])
+  expect(list && actionsFor(list[1])).toEqual(['stop'])
+  // 形の違う実行中・Even 発でない実行中は出さない。
+  expect(validateEvenaiApprovals({ items: [{ ...running, origin: 'home' }] })).toEqual([])
+  expect(validateEvenaiApprovals({ items: [{ ...running, approved: { summary: 1 } }] })).toEqual([])
+  expect(validateEvenaiApprovals({ items: [{ ...running, requestId: 'x' }] })).toEqual([])
 })

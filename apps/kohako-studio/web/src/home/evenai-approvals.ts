@@ -1,15 +1,31 @@
 // BOXP-1074: 家の画面の「Even AI の確認待ち」欄。Even AI（Custom Agent）の依頼は家の通常の会話欄・履歴に出さず、
 // 承認が要る操作だけをこの欄で本人に見せる（許可・拒否・停止）。仕様: vault Projects/kohako-even-g2/custom-agent-spec.md
 // 「家の通常会話と分ける（BOXP-1074）」。この欄は家の会話の送信・返事・承認カードとは独立に動く。
-export type EvenaiApproval = { requestId: string; approvalId: string; summary: string; expiresAt: number }
+export type EvenaiApproval =
+  | { requestId: string; approvalId: string; summary: string; expiresAt: number }
+  /** 一度だけ許可した操作の実行中（停止だけができる。決まり 4・例 27）。 */
+  | { requestId: string; summary: string; running: true }
 type Call = (path: string, init?: RequestInit) => Promise<{ status: number; data: Record<string, unknown> | null }>
 const object = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x)
 
-/** GET evenai/approvals の応答を検証する。Even 発で承認待ち・全文を出せるものだけを返す。形が違えば null。 */
+/** GET evenai/approvals の応答を検証する。Even 発で承認待ち・全文を出せるものと、許可した操作の実行中だけを返す。形が違えば null。 */
 export function validateEvenaiApprovals(data: unknown): EvenaiApproval[] | null {
   if (!object(data) || !Array.isArray(data.items) || data.items.length > 20) return null
   const out: EvenaiApproval[] = []
   for (const v of data.items) {
+    if (
+      object(v) &&
+      v.origin === 'evenai' &&
+      v.status === 'running' &&
+      object(v.approved) &&
+      typeof v.requestId === 'string' &&
+      /^[A-Za-z0-9-]{8,64}$/.test(v.requestId) &&
+      typeof v.approved.summary === 'string' &&
+      v.approved.summary.length <= 8000
+    ) {
+      out.push({ requestId: v.requestId, summary: v.approved.summary, running: true })
+      continue
+    }
     if (!object(v) || v.origin !== 'evenai' || v.status !== 'approval' || !object(v.approval)) continue
     const a = v.approval
     if (
@@ -28,6 +44,10 @@ export function validateEvenaiApprovals(data: unknown): EvenaiApproval[] | null 
   }
   return out
 }
+
+/** 欄に置く操作。承認待ちは許可・拒否・停止、許可した操作の実行中は停止だけ。 */
+export const actionsFor = (item: EvenaiApproval): ('once' | 'deny' | 'stop')[] =>
+  'running' in item ? ['stop'] : ['once', 'deny', 'stop']
 
 /** 許可・拒否・停止の結果の文。 */
 export function decisionText(
@@ -85,14 +105,19 @@ export function initEvenaiApprovals({
       summary.textContent = item.summary
       const expiry = document.createElement('p')
       expiry.className = 'muted'
-      expiry.textContent = `期限 ${new Date(item.expiresAt).toLocaleTimeString('ja-JP')}（過ぎると自動で拒否）`
+      expiry.textContent =
+        'running' in item
+          ? '一度だけ許可した操作を実行中です（停止できます）。'
+          : `期限 ${new Date(item.expiresAt).toLocaleTimeString('ja-JP')}（過ぎると自動で拒否）`
       const actions = document.createElement('div')
       actions.className = 'actions'
-      for (const [action, label, cls] of [
-        ['once', '一度だけ許可', ''],
-        ['deny', '拒否', 'secondary'],
-        ['stop', '停止', 'secondary'],
-      ] as const) {
+      for (const [action, label, cls] of (
+        [
+          ['once', '一度だけ許可', ''],
+          ['deny', '拒否', 'secondary'],
+          ['stop', '停止', 'secondary'],
+        ] as const
+      ).filter(([a]) => actionsFor(item).includes(a))) {
         const button = document.createElement('button')
         button.type = 'button'
         button.textContent = label
@@ -119,7 +144,11 @@ export function initEvenaiApprovals({
           : await call('approvals', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ requestId: item.requestId, approvalId: item.approvalId, choice: action }),
+              body: JSON.stringify({
+                requestId: item.requestId,
+                approvalId: 'approvalId' in item ? item.approvalId : '',
+                choice: action,
+              }),
             })
       message.textContent = decisionText(action, result.status, result.data)
     } catch {

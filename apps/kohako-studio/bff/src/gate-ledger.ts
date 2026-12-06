@@ -83,6 +83,11 @@ export function createGateLedger({
   const claims = new Map<string, { n: number; pre: boolean }>()
   const claimKey = (kind: GateKind, ref: GateRef) => `${kind} ${ref.conv} ${ref.requestId}`
   const probing = new Set<string>()
+  /**
+   * この起動の受付で新しく置いた（受付の前の台帳に無かった）Even の行（メモリだけ）。Hermes に run を作る前に家 BFF の中で
+   * 失敗した依頼（run id を受け取っていない）は終了を確かめたことにならないので、ended で外せるのはこの行だけ。
+   */
+  const fresh = new Set<string>()
   /** いまの台帳をファイルに置き換える。置き換えが終わったら true（呼ぶ側が送る前に待つ）。 */
   const write = (): Promise<boolean> => {
     if (!path) return Promise.resolve(true)
@@ -101,6 +106,7 @@ export function createGateLedger({
   const drop = (pred: (r: GateRow) => boolean) => {
     const before = rows.length
     rows = rows.filter((r) => !pred(r))
+    for (const k of fresh) if (!rows.some((r) => claimKey(r.kind, r) === k)) fresh.delete(k)
     if (rows.length !== before) void write()
   }
   const expire = () => {
@@ -207,6 +213,7 @@ export function createGateLedger({
       else claims.set(key, { n: 1, pre: rows.some((r) => r.kind === row.kind && same(r, row)) })
       const ok = await ledger.add(row)
       if (!ok) ledger.unclaim(row.kind, row, keep)
+      else if (!claims.get(key)?.pre && !row.runId) fresh.add(key)
       return ok
     },
     /**
@@ -240,9 +247,18 @@ export function createGateLedger({
     release(kind: GateKind, conv: string, requestId: string) {
       drop((r) => r.kind === kind && same(r, { conv, requestId }))
     },
-    /** Hermes の実結果で run の終了を確かめた（その依頼の行を全部消す）。 */
-    ended(conv: string, requestId: string) {
-      drop((r) => same(r, { conv, requestId }))
+    /**
+     * Hermes の実結果で run の終了を確かめた（その依頼の、その run の行を消す）。runId はその依頼が受け取った run id。
+     * 行に run id が無ければ同じ受付番号（同じ Idempotency-Key）の run とみなす。run id の違う行は残す（裏の照会・期限に任せる）。
+     * runId が無い（run を作る前に家 BFF の中で失敗した）時は、この起動の受付で新しく置いた run id の無い Even の行だけ外す
+     * （受付の前から台帳にあった行＝前の起動で受理された run の保留は、先の run の終了を確かめていないので残す）。
+     */
+    ended(conv: string, requestId: string, runId?: string) {
+      drop(
+        (r) =>
+          same(r, { conv, requestId }) &&
+          (runId ? !r.runId || r.runId === runId : r.kind === 'even' && !r.runId && fresh.has(claimKey(r.kind, r))),
+      )
     },
     probe,
     rows: () => rows.map((r) => ({ ...r })),

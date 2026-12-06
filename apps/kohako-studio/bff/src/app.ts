@@ -157,6 +157,12 @@ export function createApp(opts: {
       : undefined
   const awaitingApproval = (e: NonNullable<ReturnType<NonNullable<typeof conversations>['owner']['get']>>) =>
     e.status === 'pending' && !!e.approval?.active && !e.approval.consumed
+  /** BOXP-1074 決まり 4: 一度だけ許可した操作の run がまだ続いている（確認待ち欄に停止だけを残す）。 */
+  const approvedRunning = (e: NonNullable<ReturnType<NonNullable<typeof conversations>['owner']['get']>>) =>
+    e.status === 'pending' &&
+    !!e.approval?.consumed &&
+    e.approval.choice === 'once' &&
+    e.approval.result !== 'not_pending'
   const view = (
     e: NonNullable<ReturnType<NonNullable<typeof conversations>['owner']['get']>>,
     conv?: NonNullable<typeof conversations>['owner'],
@@ -839,12 +845,26 @@ export function createApp(opts: {
           ? json(409, { error: 'not_pending' })
           : json(202, { status: result === 'unknown' ? 'cancel-unknown' : 'cancelling' })
       }
-      // BOXP-1074: Even AI の依頼のうち承認待ちのものだけ（家の通常の会話欄とは別の確認待ち欄）。本人の家だけ。
-      // 発言の本文・返答は含めない（承認の要約＝実行する操作の全文・期限・受付番号だけ）。
+      // BOXP-1074 決まり 4: Even AI の依頼のうち承認待ちのものと、一度だけ許可した操作の実行中のもの（家の通常の会話欄とは
+      // 別の確認待ち欄）。本人の家だけ。発言の本文・返答は含めない（承認の要約＝実行する操作の全文・期限・受付番号だけ。
+      // 実行中は許可した操作の要約と受付番号だけで、家の画面は停止だけを置く）。
       if (method === 'GET' && route === 'evenai/approvals') {
         if (principal !== 'owner') return json(403, { error: 'forbidden' })
         const items = [conversations?.evenai, conversations?.owner].flatMap((c) =>
-          c ? c.where((e) => e.origin === 'evenai' && awaitingApproval(e)).map((e) => view(e, c, principal)) : [],
+          c
+            ? c
+                .where((e) => e.origin === 'evenai' && (awaitingApproval(e) || approvedRunning(e)))
+                .map((e) =>
+                  awaitingApproval(e)
+                    ? view(e, c, principal)
+                    : {
+                        requestId: e.requestId,
+                        origin: 'evenai',
+                        status: 'running',
+                        approved: { summary: must(e.approval).summary },
+                      },
+                )
+            : [],
         )
         return json(200, { items })
       }
