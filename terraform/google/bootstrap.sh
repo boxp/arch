@@ -191,8 +191,8 @@ run_iam "plan SA の借用許可" gcloud iam service-accounts add-iam-policy-bin
   --role roles/iam.workloadIdentityUser --member "$plan_member" --condition None >/dev/null
 run_iam "apply SA の借用許可" gcloud iam service-accounts add-iam-policy-binding "$apply_sa" --project "$HOST_PROJECT" \
   --role roles/iam.workloadIdentityUser --member "$apply_member" --condition None >/dev/null
-if gcloud iam service-accounts get-iam-policy "$apply_sa" --project "$HOST_PROJECT" \
-  --flatten='bindings[].members' --format='value(bindings.members)' | grep -qxF "$old_apply_member"; then
+if grep -qxF "$old_apply_member" < <(gcloud iam service-accounts get-iam-policy "$apply_sa" --project "$HOST_PROJECT" \
+  --flatten='bindings[].members' --format='value(bindings.members)'); then
   log "apply SA の旧借用条件（main push の全ワークフロー）を外します"
   run_iam "apply SA の旧借用条件の削除" gcloud iam service-accounts remove-iam-policy-binding "$apply_sa" --project "$HOST_PROJECT" \
     --role roles/iam.workloadIdentityUser --member "$old_apply_member" --condition None >/dev/null

@@ -2694,7 +2694,7 @@ test_canon_select_grooms_by_content_then_amends_and_revises_in_place() {
   assert_file_contains "${yui}" '^- 鈴鳴り（新規）: 鈴の音で合図を送る。AMEND-BODY \[\[Refs/verse/世界観設定/規則\|規則\]\] と 幽霊 を参照。$'
   assert_file_not_contains "${yui}" 'Unknown/ghost'
   # the addition sits inside 能力, everything else is byte-identical
-  awk '/^## 能力/{f=1} /^## 関係/{f=0} f' "${yui}" | grep -q 'AMEND-BODY' || fail "addition must be inside the planned section"
+  grep -q 'AMEND-BODY' < <(awk '/^## 能力/{f=1} /^## 関係/{f=0} f' "${yui}") || fail "addition must be inside the planned section"
   assert_file_contains "${yui}" '^- 既存の技: 風読み。$'
   assert_file_contains "${yui}" '^aliases:$'
   assert_file_contains "${yui}" '^- \[\[Refs/verse/キャラ設定/ユウ\|ユウ\]\] は幼なじみ。$'
@@ -2723,7 +2723,7 @@ test_canon_select_grooms_by_content_then_amends_and_revises_in_place() {
   write_nl_ticket "${VAULT}" BOXP-831 backlog localllm "ユイの技を見直す" "ユイの技の記述を確認して追記してほしい。"
   verse_tick "${VAULT}" "${STATE}" >"${CASE_DIR}/out-other"
   assert_file_contains "${REQ_LOG}" ':schema-name "docs_target_selection"'
-  grep ':schema-name "docs_target_selection"' "${REQ_LOG}" | grep -q ':sees-amend-body? true' || fail "a later ticket must read the current text of the note"
+  grep -q ':sees-amend-body? true' < <(grep ':schema-name "docs_target_selection"' "${REQ_LOG}") || fail "a later ticket must read the current text of the note"
   local groom831
   groom831="$(latest_run BOXP-831)"
   assert_file_not_contains "${STATE}/runs/BOXP-831/${groom831}/localllm-groom.edn" ':unreviewed-spans|:malformed-span-notes'
@@ -2744,7 +2744,7 @@ test_canon_select_grooms_by_content_then_amends_and_revises_in_place() {
   verse_tick "${VAULT}" "${STATE}" >"${CASE_DIR}/out4"
   assert_file_contains "${REQ_LOG}" ':revise\? true'
   grep -q ':prev-proposal? true' "${REQ_LOG}" || fail "revision must show the previous write as 前回書いた内容"
-  grep ':schema-name "docs_setting_amend"' "${REQ_LOG}" | grep -q ':sees-amend-body? true' || fail "the revision prompt must show the note with the previous write"
+  grep -q ':sees-amend-body? true' < <(grep ':schema-name "docs_setting_amend"' "${REQ_LOG}") || fail "the revision prompt must show the note with the previous write"
   assert_file_contains "${ticket}" '^status: blocked$'
   local revise_run
   revise_run="$(latest_run BOXP-830)"
@@ -2812,7 +2812,7 @@ test_canon_select_multi_target_replace_is_plain_text_read_by_other_tickets() {
   write_board "${VAULT}" Backlog "- [ ] [[Tickets/BOXP-841|BOXP-841: 別の依頼]] #ticket status::backlog"
   write_nl_ticket "${VAULT}" BOXP-841 backlog localllm "ユイの技" "ユイの技を追記してほしい。"
   verse_tick "${VAULT}" "${STATE}" >"${CASE_DIR}/out-other"
-  grep ':schema-name "docs_target_selection"' "${REQ_LOG}" | grep -q ':sees-amend-body? true' || fail "the addition must be read by a later ticket"
+  grep -q ':sees-amend-body? true' < <(grep ':schema-name "docs_target_selection"' "${REQ_LOG}") || fail "the addition must be read by a later ticket"
   [[ "$(corpus_has "${VERSE}/アイテム設定/鈴.md" "遠くまで届く")" == true ]] || fail "the replaced sentence must be read by a later ticket"
   [[ "$(corpus_has "${VERSE}/アイテム設定/鈴.md" "音は澄んでいる。")" == false ]] || fail "the old sentence must not be read back by a later ticket"
   assert_file_contains "${REQ_LOG}" ':sees-corpus-body\? false'
@@ -3407,7 +3407,7 @@ test_canon_amend_line_listing_shares_one_budget_across_targets() {
   assert_file_not_contains "${ticket}" 'localllm-context-exceeded'
   assert_file_contains "${ticket}" '^status: blocked$'
   grep -q ':schema-name "docs_setting_amend"' "${REQ_LOG}" || fail "the amend request must be sent"
-  grep ':schema-name "docs_setting_amend"' "${REQ_LOG}" | grep -q ':line-list-truncated? true' || fail "the long listing must be truncated to the shared budget"
+  grep -q ':line-list-truncated? true' < <(grep ':schema-name "docs_setting_amend"' "${REQ_LOG}") || fail "the long listing must be truncated to the shared budget"
   local chars
   chars="$(grep ':schema-name "docs_setting_amend"' "${REQ_LOG}" | sed -E 's/.*:prompt-chars ([0-9]+).*/\1/')"
   [[ "${chars}" -le 20000 && "${chars}" -gt 12000 ]] || fail "the amend request must fit the 20,000-char cap (got ${chars})"
@@ -3640,7 +3640,7 @@ test_canon_amend_correction_round_refits_the_line_listing_to_the_cap() {
   verse_tick "${VAULT}" "${STATE}" >"${CASE_DIR}/out2"
   assert_file_contains "${ticket}" '^status: blocked$'
   [[ "$(grep -c ':schema-name "docs_setting_amend"' "${REQ_LOG}")" == 2 ]] || fail "one correction round expected"
-  if grep ':schema-name "docs_setting_amend"' "${REQ_LOG}" | grep -q ':line-list-truncated? true'; then fail "the uncapped listing must be complete"; fi
+  if grep -q ':line-list-truncated? true' < <(grep ':schema-name "docs_setting_amend"' "${REQ_LOG}"); then fail "the uncapped listing must be complete"; fi
   first_chars="$(grep ':schema-name "docs_setting_amend"' "${REQ_LOG}" | head -n 1 | sed -E 's/.*:all-chars ([0-9]+).*/\1/')"
   [[ "${first_chars}" -gt 15000 ]] || fail "the listing must be the bulk of the request (got ${first_chars})"
 

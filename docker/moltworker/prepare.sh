@@ -54,7 +54,7 @@ echo "==> Installing upstream dependencies..."
 # Apply overlay files
 if [ -d "${OVERLAY_DIR}" ]; then
   echo "==> Applying overlay files..."
-  cp -rv "${OVERLAY_DIR}"/. "${UPSTREAM_DIR}"/
+  cp -Rv "${OVERLAY_DIR}"/. "${UPSTREAM_DIR}"/
 fi
 
 echo "==> Done. Deploy from: ${UPSTREAM_DIR}"

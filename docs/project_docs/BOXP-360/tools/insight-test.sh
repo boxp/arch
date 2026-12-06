@@ -395,7 +395,7 @@ if grep -q 'BOXP-' "$tmp/v1.prom"; then
   echo "not ok - prom 出力に ticket ID が含まれる"
   exit 1
 fi
-if grep -v '^#' "$tmp/v1.prom" | grep -qE 'rate\(|increase\('; then
+if grep -qE 'rate\(|increase\(' < <(grep -v '^#' "$tmp/v1.prom"); then
   echo "not ok - prom 出力に rate/increase"
   exit 1
 fi
