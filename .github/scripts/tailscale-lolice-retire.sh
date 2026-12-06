@@ -4,8 +4,10 @@
 #
 # Run in terraform/tailscale/lolice with the apply credentials. The PR plan of this
 # target stays paused (section 8): its plan would put prior_state secrets into the
-# public log and artifacts. So nothing terraform prints is shown here (T2); only
-# resource addresses (names in the public HCL), counts and phase names are.
+# public log and artifacts. So nothing terraform prints is shown here (T2); only the
+# expected addresses (names in the public HCL), counts and phase names are. A line of
+# the state list that is not an expected address is counted, never shown, and always
+# stops the run (T3): it is neither filtered away nor taken for an empty state.
 #
 # - The tailnet policy file (tailscale_acl.this) is only dropped from the state, not
 #   destroyed: destroying it resets the policy of the whole tailnet (T4).
@@ -34,16 +36,28 @@ fail() {
   exit 1
 }
 
-# Addresses in the state, one per line. Only lines that look like an address are kept,
-# so that nothing else terraform prints can pass through.
+# Every non-empty line of the state list, unfiltered. Not for display: use show.
 state_addresses() {
   local raw
   raw="$(terraform state list 2>/dev/null)" || return 1
-  grep -E '^[A-Za-z0-9_.-]+(\[[A-Za-z0-9_."-]+\])?$' <<<"$raw" || true
+  grep -v '^[[:space:]]*$' <<<"$raw" || true
 }
+expected_of() { grep -xFf <(printf '%s\n' "${EXPECTED[@]}") <<<"$1" || true; }
+unexpected_count() {
+  if [[ -z "$1" ]]; then
+    echo 0
+    return
+  fi
+  grep -cvxFf <(printf '%s\n' "${EXPECTED[@]}") <<<"$1" || true
+}
+# Shows the expected addresses of a list and only the count of the other lines.
 show() {
-  local line
-  while IFS= read -r line; do echo "  - ${line}"; done <<<"$1"
+  local line known
+  known="$(expected_of "$1")"
+  if [[ -n "$known" ]]; then
+    while IFS= read -r line; do echo "  - ${line}"; done <<<"$known"
+  fi
+  echo "  unexpected: $(unexpected_count "$1")"
 }
 destroy() {
   local args=()
@@ -62,10 +76,7 @@ echo "state before:"
 show "$addresses"
 
 # T3: stop before any change when the state holds something this script does not know.
-unexpected="$(grep -vxFf <(printf '%s\n' "${EXPECTED[@]}") <<<"$addresses" || true)"
-if [[ -n "$unexpected" ]]; then
-  echo "unexpected addresses:"
-  show "$unexpected"
+if [[ "$(unexpected_count "$addresses")" -ne 0 ]]; then
   fail "the state holds unexpected resources; nothing was changed"
 fi
 
@@ -80,7 +91,7 @@ mapfile -t others < <(grep -vxF -e "$ACL" -e "$SELF" <<<"$addresses" || true)
 if [[ "${#others[@]}" -gt 0 ]]; then
   if ! destroy "${others[@]}"; then
     echo "state after the failed phase 1:"
-    show "$(state_addresses || echo '(cannot list)')"
+    if after="$(state_addresses)"; then show "$after"; else echo "  (cannot list)"; fi
     fail "phase 1 (resources other than the apply identity) failed; the apply identity was not touched"
   fi
   echo "phase 1 destroyed ${#others[@]} resource(s)"
