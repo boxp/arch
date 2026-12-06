@@ -117,6 +117,7 @@ jobs:
           time bb tests/harness-eval/test_harness_eval.bb
           time docs/project_docs/BOXP-360/tools/test.sh
           time tests/codex-workspace/localllm-source-check-test.sh
+          time bash tests/codex-workspace/localllm-coder-sandbox-test.sh
           time tests/codex-workspace/recurring-events-test.sh
           time tests/codex-workspace/codex-cron-agy-runner-test.sh
           time bb tests/codex-workspace/infra-diagram-refresh-test.bb
