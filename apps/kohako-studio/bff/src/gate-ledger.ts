@@ -191,13 +191,15 @@ export function createGateLedger({
       return ok
     },
     /**
-     * Even の発言の受付の始まり: 行を置くか共有し（add と同じ）、重なった要求の数を数える。必ず unclaim で終える。
+     * Even の発言の受付の始まり: 行を置くか共有し（add と同じ）、重なった要求の数を数える。true なら必ず unclaim で終える。
+     * 書けなければ自分の分をここで終える。その時も keep()（その依頼を会話が受け付けたか）が true なら行は外さない
+     * （先に書けて受け付けられた同じ受付番号の依頼の行を、後から重なって書き込みに失敗した要求が消さない）。
      */
-    async claim(row: GateRow) {
+    async claim(row: GateRow, keep: () => boolean) {
       const key = claimKey(row.kind, row)
       claims.set(key, (claims.get(key) ?? 0) + 1)
       const ok = await ledger.add(row)
-      if (!ok) ledger.unclaim(row.kind, row, () => false)
+      if (!ok) ledger.unclaim(row.kind, row, keep)
       return ok
     },
     /**

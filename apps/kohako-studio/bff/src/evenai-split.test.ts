@@ -1001,3 +1001,25 @@ it('keeps the Even hold when a concurrent message with the same request id and o
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
   await flushAll(t)
 })
+
+it('keeps the Even hold of an accepted request when a later overlapping write of the same request id fails (example 24)', async () => {
+  const { createGateLedger } = await import('./gate-ledger.js')
+  const dir = await tempDir('claim-late-fail')
+  const ledger = createGateLedger({ store: dir, now: Date.now, probeMs: 0 })
+  await ledger.open()
+  const t = Date.now()
+  const row = { kind: 'even' as const, conv: 'kohako-web-evenai', requestId: 'evenai-0001', at: t, until: t + 60_000 }
+  // 先の発言 A は書けて会話に受け付けられる。
+  let accepted = false
+  expect(await ledger.claim(row, () => accepted)).toBe(true)
+  accepted = true
+  // 同じ受付番号の発言 B の書き込みが重なり、B の書き込みだけが失敗する。A は B より先に受付を終える。
+  const fix = await breakLedger(dir)
+  const late = ledger.claim(row, () => accepted)
+  ledger.unclaim('even', row, () => accepted)
+  expect(await late).toBe(false)
+  // 受け付けた A の行は残り、Even の別の発言は断る。
+  expect(ledger.held('even', { conv: 'kohako-web-evenai', requestId: 'evenai-0002' })).toBe(true)
+  await ledger.flush()
+  await fix()
+})

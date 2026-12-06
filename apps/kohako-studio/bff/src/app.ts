@@ -1072,7 +1072,13 @@ export function createApp(opts: {
         const ref = { conv: EVENAI_CONV, requestId: input.requestId }
         if (ledger?.held('even', ref) || conv.busy()) return json(429, { error: 'busy' })
         const t = now()
-        if (ledger && !(await ledger.claim({ kind: 'even', ...ref, at: t, until: t + ORPHAN_HOLD_MS })))
+        if (
+          ledger &&
+          !(await ledger.claim(
+            { kind: 'even', ...ref, at: t, until: t + ORPHAN_HOLD_MS },
+            () => !!conv.get(ref.requestId),
+          ))
+        )
           return json(503, { error: 'persist_failed' })
         if (ledger) evenRef = ref
         // 書き込みを待つ間に家が同じ受付番号で受け付けていたら断る（受付番号は会話をまたいで重ねない）。
