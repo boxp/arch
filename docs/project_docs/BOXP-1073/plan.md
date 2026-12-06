@@ -24,7 +24,7 @@ ffmpeg core は unpkg から読むので、配る資産は 120 KB 程度（25 Mi
 
 ## 順序
 
-1. PR-1（開発環境）: 上記設定・スクリプト・テスト、`deploy-video-rotator-dev.yml` を Worker へ。git_ref のコードは secret の無い step で build し、配備は main の設定と wrangler で行う。本番 workflow は変えない（merge で Pages 本番へ同じ内容が再配備されるだけ）。
+1. PR-1（開発環境）: 上記設定・スクリプト・テスト、`deploy-video-rotator-dev.yml` を Worker へ。git_ref のコードは secret の無い build job（別ランナー）で build して静的ファイルだけを artifact で渡し、配備 job は main の設定と wrangler だけを実行する（同じランナーで未信頼コードと Cloudflare token を共有しない）。本番 workflow は変えない（merge で Pages 本番へ同じ内容が再配備されるだけ）。
 2. merge 後、`deploy-video-rotator-dev.yml` を git_ref=main で実行し確認: private（workers.dev / preview 無効、route）、Worker 応答（ACAO 無し）、index sha256 一致、COOP/COEP、未知パス 200、本番不変。
 3. PR-2（本番）: `deploy-video-rotator.yml` を Worker 本番へ（record → deploy → private/served/COOP → verify、失敗時は前版または route 削除で Pages へ）、`promote-video-rotator-production.yml`（inspect / rollback / pages-fallback）。
 4. merge 後、実 URL で 200・sha256 一致・Worker 応答・COOP/COEP・未知パス・動画処理に必要なヘッダーを確認。
