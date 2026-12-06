@@ -151,6 +151,11 @@ docker exec -u boxp -e HOME=/home/boxp "${container}" even-terminal config port 
 docker exec -u boxp -e HOME=/home/boxp "${container}" timeout 10 even-terminal config </dev/null >/dev/null 2>&1 || true
 # Without HOME the wrapper uses the passwd home, as Node does.
 docker exec -u boxp "${container}" env -u HOME timeout 10 even-terminal config </dev/null >/dev/null 2>&1 || true
+# A caller --config naming the legacy config.json is refused (0.20 would
+# migrate it); the 0.10-era habit `--config ~/.even-terminal/config.json`.
+if docker exec -u boxp -e HOME=/home/boxp "${container}" timeout 10 even-terminal config --config "${dir}/config.json" </dev/null >/dev/null 2>&1; then
+  fail "even-terminal config --config <legacy config.json> was not refused"
+fi
 [[ "$(docker exec "${container}" sha256sum "${dir}/config.json")" == "${legacy_sum}" ]] ||
   fail "the legacy config.json changed after even-terminal config"
 check_config_files "after even-terminal config"

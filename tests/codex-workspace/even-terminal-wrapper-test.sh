@@ -44,6 +44,32 @@ check "caller --config is kept as is" $'config\n--config\n/tmp/x.json\nport\n1' 
 check "caller --config= is kept as is" $'--config=/tmp/x.json\nconfig' -- --config=/tmp/x.json config
 check "claude hook is passed as is" $'_claude-hook' -- _claude-hook
 
+# A caller --config naming the legacy config.json (any spelling) is refused:
+# 0.20 would migrate it to version 2 and break a revert to 0.10.5.
+legacy="${home}/.even-terminal/config.json"
+mkdir -p "${home}/.even-terminal"
+printf '{"version":1}\n' >"${legacy}"
+ln -s "${legacy}" "${work}/legacy-link.json"
+check_refused() {
+  local name="$1" dir="$2"
+  shift 3
+  local got rc=0
+  got="$(cd "${dir}" && HOME="${home}" EVEN_TERMINAL_REAL="${fake}" "${wrapper}" "$@" 2>/dev/null)" || rc=$?
+  if [[ "${rc}" == 1 && -z "${got}" ]]; then
+    echo "ok: ${name}"
+  else
+    echo "FAIL: ${name}: rc=${rc} got [${got//$'\n'/ }] want rc=1 and no call"
+    failures=$((failures + 1))
+  fi
+}
+# shellcheck disable=SC2088 # the literal ~ is what the caller types
+check_refused "caller --config ~/ legacy is refused" "${work}" -- config --config '~/.even-terminal/config.json'
+check_refused "caller --config= legacy is refused" "${work}" -- --config="${legacy}" config
+check_refused "caller relative legacy is refused" "${home}/.even-terminal" -- config --config ./config.json
+check_refused "caller symlink to legacy is refused" "${work}" -- config --config "${work}/legacy-link.json"
+check_refused "caller //-spelled legacy is refused" "${work}" -- config --config "${home}//.even-terminal/../.even-terminal/config.json"
+check "caller config.v2.json is kept as is" $'config\n--config\n'"${v2}" -- config --config "${v2}"
+
 # HOME unset: same home as Node os.homedir() (passwd entry), via a fake getent.
 bin="${work}/bin"
 mkdir -p "${bin}"

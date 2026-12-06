@@ -12,7 +12,8 @@
 #
 # --config is a global option in 0.20 (start and config read it with
 # optsWithGlobals). A caller's own --config does not override a global one
-# put in front of it, so nothing is added when the caller gives one.
+# put in front of it, so nothing is added when the caller gives one; but a
+# caller --config naming the legacy config.json is refused.
 # `_claude-hook` is dispatched before option parsing and is passed as is.
 set -euo pipefail
 
@@ -21,11 +22,7 @@ real="${EVEN_TERMINAL_REAL:-/usr/lib/node_modules/@evenrealities/even-terminal/d
 if [[ "${1:-}" == "_claude-hook" ]]; then
   exec "${real}" "$@"
 fi
-for arg in "$@"; do
-  if [[ "${arg}" == "--config" || "${arg}" == --config=* ]]; then
-    exec "${real}" "$@"
-  fi
-done
+
 # Without HOME, Node (os.homedir) falls back to the passwd home, so use the
 # same one; if that is unknown too, do not start (the real binary would pick a
 # home on its own and could migrate the old config.json there).
@@ -36,5 +33,42 @@ fi
 if [[ -z "${home}" ]]; then
   echo "even-terminal: cannot determine the home directory (HOME unset and no passwd entry)" >&2
   exit 1
+fi
+legacy="${home}/.even-terminal/config.json"
+
+# Same resolution as even-terminal's resolveUserPath: ~ or ~/... is the home,
+# anything else is relative to the working directory.
+is_legacy() {
+  local path="$1"
+  if [[ "${path}" == "~" || "${path}" == "~/"* ]]; then
+    path="${home}${path:1}"
+  fi
+  [[ "${path}" -ef "${legacy}" ]] && return 0
+  [[ "$(realpath -m -- "${path}")" == "$(realpath -m -- "${legacy}")" ]]
+}
+
+caller_config=0
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  arg="${args[i]}"
+  value=""
+  if [[ "${arg}" == "--config" ]]; then
+    caller_config=1
+    if ((i + 1 < ${#args[@]})); then
+      value="${args[i + 1]}"
+    fi
+  elif [[ "${arg}" == --config=* ]]; then
+    caller_config=1
+    value="${arg#--config=}"
+  else
+    continue
+  fi
+  if [[ -n "${value}" ]] && is_legacy "${value}"; then
+    echo "even-terminal: refusing --config ${legacy}: it is the 0.10 config kept for a revert; use ${home}/.even-terminal/config.v2.json" >&2
+    exit 1
+  fi
+done
+if ((caller_config)); then
+  exec "${real}" "$@"
 fi
 exec "${real}" --config "${home}/.even-terminal/config.v2.json" "$@"
