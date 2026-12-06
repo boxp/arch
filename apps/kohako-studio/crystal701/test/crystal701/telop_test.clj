@@ -9,37 +9,6 @@
 (defn jst [h m & [d]]
   (.toEpochSecond (java.time.ZonedDateTime/of 2026 12 (or d 3) h m 0 0 (java.time.ZoneId/of "Asia/Tokyo"))))
 
-;; ---------- §7.4 字ぶんと面の長さ ----------
-
-(defn- zen [n] (apply str (repeat n "あ")))
-
-(deftest face-seconds
-  (doseq [[n sec] [[8 6] [9 8] [16 8] [17 10] [23 10] [24 12] [31 12] [32 14] [38 14] [39 16] [46 16] [47 18]]]
-    (is (= sec (t/face-sec (zen n))) (str n " 字")))
-  (testing "半角は 0.58 字ぶん"
-    (is (< (Math/abs (- 2.9 (t/width "Fable"))) 1e-9))
-    (is (= 10 (t/face-sec "Opusは3件を作業中、Codexはお休みです。")))
-    (is (= 12 (t/face-sec "Fableの残り枠はおよそ2割です。今日のお願いは控えめにどうぞ。")))
-    (is (= 8 (t/face-sec "ご主人さまの返事待ちは23件です。")))))
-
-(deftest splitting
-  (testing "12 秒以内はそのまま"
-    (is (= ["Fableの残り枠はおよそ2割です。今日のお願いは控えめにどうぞ。"]
-           (t/split-sentence "Fableの残り枠はおよそ2割です。今日のお願いは控えめにどうぞ。"))))
-  (testing "読点で 2 つに分ける・字を落とさない"
-    (let [s "Fableの残り枠はおよそ2割まで減りましたので、今日のFableへのお願いは控えめにどうぞ。"
-          parts (t/split-sentence s)]
-      (is (= ["Fableの残り枠はおよそ2割まで減りましたので、" "今日のFableへのお願いは控えめにどうぞ。"] parts))
-      (is (= s (apply str parts)))
-      (is (every? #(<= (t/face-sec %) 12) parts))))
-  (testing "分ける場所が無い 40 字ぶんはそのまま（16 秒以内）"
-    (is (= [(zen 40)] (t/split-sentence (zen 40)))))
-  (testing "分ける場所が無い 47 字ぶんは失敗"
-    (is (nil? (t/split-sentence (zen 47)))))
-  (testing "長い方がいちばん短くなる場所で分ける"
-    (is (= [(str (zen 10) "、" (zen 9) "、") (zen 20)]
-           (t/split-sentence (str (zen 10) "、" (zen 9) "、" (zen 20)))))))
-
 ;; ---------- §7.8.2 外のニュースの候補（BOXP-1023） ----------
 
 (def now (jst 19 0 4))
@@ -80,37 +49,85 @@
   (testing "72 時間より古い組は消す"
     (is (= #{["a" (- now 100)]} (t/prune-seen #{["a" (- now 100)] ["b" (- now 259201)]} now)))))
 
-;; ---------- §7.8.3 返事の検査 ----------
+;; ---------- §7.9.2 字ぶん（BOXP-1069） ----------
+
+(defn- zen [n] (apply str (repeat n "あ")))
+
+(deftest card-widths
+  ;; §7.9.2 の例（1/100 字ぶん）
+  (is (= [78 44 100 100 100 66 32 76 63 34] (map #(t/card-width (str %)) "AIMW%ai01 ")))
+  (is (= 1069 (t/card-width "「天命：ALTERATION」")))
+  (is (= 1000 (t/card-width "YouTubeの収益分配")))
+  (is (= 1300 (t/card-width "レイディアントシルバーガン")))
+  (is (= 922 (t/card-width "AI生成曲を対象外に")))
+  (is (= 1122 (t/card-width "完全AI生成曲を対象外に"))))
+
+;; ---------- §7.9.2 返事の検査 ----------
 
 (defn- out [& lines] (str/join "\n" lines))
 (def item3 {:n 3 :feed "gigazine" :title "小型マイコン「Pico 3」が発売" :at (jst 18 47 4)})
+(def tenmei {:n 3 :feed "4gamer" :at (jst 11 30 6)
+             :title "剣客と道士を一瞬で入れ替えながら駆け抜ける中華サイバーパンクアクション「天命：ALTERATION」"})
+(def tenmei-good ["番号: 3" "種類: ゲーム" "名前: 「天命：ALTERATION」" "出来事: 剣客と道士を一瞬で交代" "補足: 操作のリズムが気になります"])
+
+(defn- with-line
+  "tenmei-good の 1 行を差し替える（k は行頭の項目名）。"
+  [k v]
+  (apply out (map #(if (str/starts-with? % (str k ":")) (str k ": " v) %) tenmei-good)))
 
 (deftest checking
-  (let [good (out "番号: 3" "見出し: 小さな基板の新作" "1: 小型マイコンのPico 3が発売されました。" "2: 電子工作が好きなご主人さまに届けたい話です。")]
-    (is (= {:ok true :head "小さな基板の新作" :items ["小型マイコンのPico 3が発売されました。" "電子工作が好きなご主人さまに届けたい話です。"]}
-           (t/check good item3)))
-    (is (= :numbers (:reason (t/check (out "見出し: 新作" "1: Pico 5が発売されました。") item3))))
-    (is (:ok (t/check (out "見出し: 新作" "1: 12月4日にPico 3が発売されました。") item3)) "日付の数は使える")
-    (is (= :letters (:reason (t/check (out "見出し: 新作" "1: Raspberryの新作です。") item3))))
-    (is (= :letters (:reason (t/check (out "見出し: 新作" "1: BOXPの話です。") (assoc item3 :title "BOXPの話")))) "BOXP は題にあっても失敗")
-    (is (= :letters (:reason (t/check (out "見出し: 新作" "1: picoの新作です。") item3))) "大小文字も一致")
-    (is (:ok (t/check (out "見出し: 新作" "1: OpusとPico 3の話です。") item3)))
-    (is (:ok (t/check (out "見出し: 新作" "1: Pico 3.5-mini+が出ました。") (assoc item3 :title "Pico 3.5-mini+"))) ". - + は使える"))
-  (testing "文は 3 つまで"
-    (is (= :too-many (:reason (t/check (out "見出し: 新作"
-                                            (str "1: " (zen 20) "、" (zen 20) "。")
-                                            (str "2: " (zen 20) "、" (zen 20) "。")) item3)))))
-  (doseq [[label o reason] [["47 字ぶん" (out "見出し: 近況" (str "1: " (zen 47))) :too-long]
-                            ["全角数字" (out "見出し: 近況" "1: ３が出ました") :numbers]
-                            ["残り枠" (out "見出し: 近況" "1: Opusの残り枠が少なめです") :quota-word]
-                            ["返事待ち" (out "見出し: 近況" "1: ご主人さまの返事待ちがあります") :reply-word]
-                            ["見出し 15 字" (out (str "見出し: " (zen 15)) "1: 新作です。") :head]
-                            ["見出しなし" (out "1: 新作です。") :format]
-                            ["記号" (out "見出し: 近況" "1: 出ました＃") :chars]
-                            ["URL" (out "見出し: 近況" "1: Pico/3が出ました") :chars]
-                            ["絵文字" (out "見出し: 近況" "1: 新作です😀") :chars]]]
-    (testing label
-      (is (= {:ok false :reason reason} (select-keys (t/check o item3) [:ok :reason]))))))
+  (testing "§7.9.2 の例の表"
+    (is (= {:ok true :card {:kind "ゲーム" :name "「天命：ALTERATION」" :what "剣客と道士を一瞬で交代" :note "操作のリズムが気になります"}}
+           (t/check (apply out tenmei-good) tenmei)))
+    (is (= {:ok true :card {:kind "ゲーム" :name "「天命：ALTERATION」" :what "剣客と道士を一瞬で交代"}}
+           (t/check (apply out (butlast tenmei-good)) tenmei)) "補足なしは札 3 行")
+    (doseq [[k v reason] [["種類" "アクション" :kind]
+                          ["名前" "剣客と道士の切り替えアクション新作" :name-long]
+                          ["名前" "「天命オルタレーション」" :name-source]
+                          ["名前" "二刀流の新顔" :name-source]
+                          ["出来事" "剣客と道士を一瞬で入れ替えながら駆ける" :what-long]
+                          ["出来事" "ALTERが登場" :letters]]]
+      (is (= {:ok false :reason reason} (t/check (with-line k v) tenmei)) (str k " " v)))
+    (is (:ok (t/check (with-line "名前" "中華サイバーパンクの新作") tenmei)))
+    (is (= {:ok true :note-dropped :note-long :card {:kind "ゲーム" :name "「天命：ALTERATION」" :what "剣客と道士を一瞬で交代"}}
+           (t/check (with-line "補足" "ご主人さまの好きな操作のリズムが気になります") tenmei)))
+    (is (= {:ok true :note-dropped :letters :card {:kind "ゲーム" :name "「天命：ALTERATION」" :what "剣客と道士を一瞬で交代"}}
+           (t/check (with-line "補足" "Steamで配信中です") tenmei)))
+    (is (= {:ok false :reason :format}
+           (t/check (out "番号: 3" "見出し: 剣客と道士の切り替え" "1: 記事は剣客と道士を瞬時に切り替えるアクションを紹介しました" "2: わたしは気になります") tenmei))
+        "旧形式の返事")
+    (let [yt {:n 1 :feed "itmedia" :at (jst 9 0 5) :title "YouTube、完全AI生成楽曲をサブスク収益の分配対象から除外へ"}]
+      (is (= {:ok true :card {:kind "ネット" :name "YouTubeの収益分配" :what "AI生成曲を対象外に"}}
+             (t/check (out "番号: 1" "種類: ネット" "名前: YouTubeの収益分配" "出来事: AI生成曲を対象外に") yt)))
+      (is (= :what-long (:reason (t/check (out "番号: 1" "種類: ネット" "名前: YouTubeの収益分配" "出来事: 完全AI生成曲を対象外に") yt))))))
+  (testing "種類は 8 語だけ"
+    (doseq [k ["ゲーム" "AI" "開発" "セキュリティ" "ネット" "ガジェット" "科学" "その他"]]
+      (is (:ok (t/check (with-line "種類" k) tenmei)) k)))
+  (testing "名前は 13 字ぶんちょうどまで"
+    (let [it (assoc tenmei :title (str "新作「" (zen 14) "」"))]
+      (is (:ok (t/check (out "種類: ゲーム" (str "名前: " (zen 13)) "出来事: 登場") it)))
+      (is (= :name-long (:reason (t/check (out "種類: ゲーム" (str "名前: " (zen 14)) "出来事: 登場") it))))
+      (is (:ok (t/check (out "種類: ゲーム" (str "名前: " (zen 3)) (str "出来事: " (zen 11))) it)))
+      (is (= :what-long (:reason (t/check (out "種類: ゲーム" (str "名前: " (zen 3)) (str "出来事: " (zen 12))) it))))
+      (is (= {:note (zen 13)} (select-keys (:card (t/check (out "種類: ゲーム" (str "名前: " (zen 3)) "出来事: 登場" (str "補足: " (zen 13))) it)) [:note])))))
+  (testing "§7.4・§7.8.3 のまま: 英字・数字・語・文字（名前と出来事）"
+    (let [c (fn [nm what & [item]] (select-keys (t/check (out "種類: ガジェット" (str "名前: " nm) (str "出来事: " what)) (or item item3)) [:ok :reason]))]
+      (is (= {:ok true} (c "「Pico 3」" "小型マイコンが発売")))
+      (is (= {:ok true} (c "Pico 3" "12月4日に発売")) "日付の数は使える")
+      (is (= {:ok false :reason :numbers} (c "Pico 5" "発売")))
+      (is (= {:ok false :reason :letters} (c "Pico 3" "Raspberryの新作")))
+      (is (= {:ok false :reason :letters} (c "pico 3" "発売")) "大小文字も一致")
+      (is (= {:ok false :reason :letters} (c "BOXPの話" "公開" (assoc item3 :title "BOXPの話"))) "BOXP は題にあっても失敗")
+      (is (= {:ok true} (c "Pico 3" "OpusとCodexが対応")))
+      (is (= {:ok true} (c "Pico 3.5-mini+" "登場" (assoc item3 :title "Pico 3.5-mini+"))) ". - + は使える")
+      (is (= {:ok true} (c "Re:Pico 3" "発売" (assoc item3 :title "Re:Pico 3 が発売"))) ": は使える")
+      (is (= {:ok false :reason :numbers} (c "Pico 3" "３が出ました")) "全角数字")
+      (is (= {:ok false :reason :quota-word} (c "Pico 3" "残り枠が少なめ")))
+      (is (= {:ok false :reason :reply-word} (c "Pico 3" "返事待ちがある")))
+      (is (= {:ok false :reason :chars} (c "Pico 3" "出ました＃")))
+      (is (= {:ok false :reason :chars} (c "Pico/3" "発売")))
+      (is (= {:ok false :reason :chars} (c "Pico 3" "新作です😀")))
+      (is (= {:ok false :reason :format} (select-keys (t/check (out "種類: ガジェット" "出来事: 発売") item3) [:ok :reason])) "名前なし"))))
 
 (deftest picking
   (is (= 3 (t/parse-pick (out "番号: 3" "見出し: x"))))
@@ -142,20 +159,26 @@
       (is (= {:action :no-news} (t/plan {:now now :news {:langfuse {}}})) "古い中継の観測だけ")
       (is (= {:action :no-news} (t/plan {:now now :news {:news [pico]} :current {:status :failed :seen #{[(:link pico) now]}}}))))))
 
-;; ---------- §7.8.3 accept ----------
+;; ---------- §7.8.3・§7.9.2 accept ----------
 
 (deftest accepting
   (let [cand (first (:news (:pending (t/plan {:now now :news {:news [pico]}}))))
         other {:n 2 :feed "itmedia" :title "別の記事" :link "https://www.itmedia.co.jp/news/b/" :at (- now 600) :line "2. …"}
         pending {:slot (jst 19 0 4) :created now :news [cand other] :recent [] :seen-before #{k-old} :recent-before [{:head "前" :at (- now 60)}]}
-        good (out "番号: 1" "見出し: 小さな基板の新作" "1: 小型マイコンのPico 3が発売されました。" "2: 電子工作が好きなご主人さまに届けたい話です。")
+        good (out "番号: 1" "種類: ガジェット" "名前: 小型マイコン「Pico 3」" "出来事: 新しく発売" "補足: 電子工作に使えそうです")
         t1 (+ now 30)]
-    (is (= {:status :ok :slot (jst 19 0 4) :created now :at t1 :head "小さな基板の新作"
-            :items ["小型マイコンのPico 3が発売されました。" "電子工作が好きなご主人さまに届けたい話です。" "出典はギガジン、12月4日の記事です。"]
-            :seen #{k-old [(:link pico) t1]} :recent [{:head "小さな基板の新作" :at t1} {:head "前" :at (- now 60)}]}
+    (is (= {:status :ok :slot (jst 19 0 4) :created now :at t1
+            :card {:kind "ガジェット" :name "小型マイコン「Pico 3」" :what "新しく発売" :note "電子工作に使えそうです"}
+            :feed "gigazine" :item-at (jst 18 47 4)
+            :seen #{k-old [(:link pico) t1]} :recent [{:head "小型マイコン「Pico 3」" :at t1} {:head "前" :at (- now 60)}]}
            (t/accept {:pending pending :text good :now t1})))
+    (testing "補足が合わない → 補足だけ外して成功"
+      (let [r (t/accept {:pending pending :text (str/replace good "電子工作に使えそうです" "Raspberryにも似ています") :now t1})]
+        (is (= :ok (:status r)))
+        (is (= {:kind "ガジェット" :name "小型マイコン「Pico 3」" :what "新しく発売"} (:card r)))
+        (is (= :letters (:note-dropped r)))))
     (testing "なし → 書かない。表示はそのまま、候補を全部覚える"
-      (let [cur {:status :ok :slot (jst 18 0 4) :created (jst 17 50 4) :head "h" :items ["a"] :seen #{k-old}}]
+      (let [cur {:status :ok :slot (jst 18 0 4) :created (jst 17 50 4) :card {:kind "開発" :name "n" :what "w"} :feed "gihyo" :item-at 1 :seen #{k-old}}]
         (is (= (assoc cur :checked t1 :seen #{k-old [(:link pico) t1] [(:link other) t1]} :recent [{:head "前" :at (- now 60)}])
                (t/accept {:pending pending :text "番号: なし" :now t1 :current cur}))))
       (is (= {:status :failed :reason :no-fit :at t1 :seen #{k-old [(:link pico) t1] [(:link other) t1]} :recent [{:head "前" :at (- now 60)}]}
@@ -165,28 +188,43 @@
     (is (= :pick (:reason (t/accept {:pending pending :text (str/replace good "番号: 1\n" "") :now t1}))))
     (is (= {:status :failed :reason :numbers :at t1 :seen #{k-old} :recent [{:head "前" :at (- now 60)}]}
            (t/accept {:pending pending :text (str/replace good "Pico 3" "Pico 5") :now t1})))
+    (is (= {:status :failed :reason :format :at t1 :seen #{k-old} :recent [{:head "前" :at (- now 60)}]}
+           (t/accept {:pending pending :text (out "番号: 1" "見出し: 小さな基板の新作" "1: 小型マイコンのPico 3が発売されました。") :now t1}))
+        "§7.9.6: 旧い BFF の返事（見出し・1・2）は失敗")
     (is (= {:status :failed :reason :no-pending :at (+ now 1201) :seen #{k-old}}
            (t/accept {:pending pending :text good :now (+ now 1201) :current {:status :ok :seen #{k-old}}})))
     (is (= {:status :failed :reason :no-pending :at now :seen #{}}
            (t/accept {:pending nil :text good :now now})))))
 
-;; ---------- §7.5 交互をするか ----------
+;; ---------- §7.5・§7.9.3 交互をするか ----------
 
-(def cur {:status :ok :slot (jst 13 0) :created (jst 12 50) :head "時計の便りが届いた" :items ["部屋の時計に便りが届きました。"]})
+(def cur {:status :ok :slot (jst 13 0 6) :created (jst 12 50 6) :feed "4gamer" :item-at (jst 11 30 6)
+          :card {:kind "ゲーム" :name "「天命：ALTERATION」" :what "剣客と道士を一瞬で交代" :note "操作のリズムが気になります"}})
 
 (deftest display-mode
-  (let [m #(t/mode (merge {:current cur :t0 (jst 13 0) :blind false} %))]
-    (is (= {:label "♪ コハコ通信 13:00" :grey false} (select-keys (m {}) [:label :grey])))
-    (is (nil? (m {:t0 (jst 12 50)})))
-    (is (= {:label "♪ 13:00 の便り・変わりなし" :grey true}
-           (select-keys (m {:t0 (jst 14 30) :current (assoc cur :checked (jst 13 50))}) [:label :grey])))
-    (is (:grey (m {:t0 (jst 15 0) :current (assoc cur :checked (jst 13 50))})))
-    (is (nil? (m {:t0 (jst 16 0) :current (assoc cur :checked (jst 15 50))})))
-    (is (nil? (m {:t0 (jst 14 30)})))
-    (is (= "♪ コハコ通信 23:00" (:label (m {:t0 (jst 23 50) :current (assoc cur :slot (jst 23 0) :created (jst 22 50))}))))
-    (is (nil? (m {:t0 (jst 0 0 4) :current (assoc cur :slot (jst 23 0) :created (jst 23 50))})))
+  (let [m #(t/mode (merge {:current cur :t0 (jst 13 0 6) :blind false} %))]
+    (is (= {:line1 "ゲーム ・ 4Gamer 12月6日" :grey false :card (:card cur)} (m {})))
+    (is (= {:line1 "ゲーム ・ 4Gamer 12月6日" :grey false} (select-keys (m {:t0 (jst 13 50 6)}) [:line1 :grey])) "作成から 60 分")
+    (is (nil? (m {:t0 (jst 12 50 6)})))
+    (is (= {:line1 "ゲーム ・ 4Gamer 12月6日" :grey true}
+           (select-keys (m {:t0 (jst 14 30 6) :current (assoc cur :checked (jst 13 50 6))}) [:line1 :grey])) "100 分・確認から 40 分")
+    (is (:grey (m {:t0 (jst 15 0 6) :current (assoc cur :checked (jst 13 50 6))})))
+    (is (nil? (m {:t0 (jst 16 0 6) :current (assoc cur :checked (jst 15 50 6))})))
+    (is (nil? (m {:t0 (jst 14 30 6)})))
+    (is (some? (m {:t0 (jst 23 50 6) :current (assoc cur :slot (jst 23 0 6) :created (jst 22 50 6))})))
+    (is (nil? (m {:t0 (jst 0 0 7) :current (assoc cur :slot (jst 23 0 6) :created (jst 23 50 6))})))
     (is (nil? (m {:current nil})))
     (is (nil? (m {:current {:status :failed :reason :x}})))
+    (testing "出典の表示名（§7.9.3）"
+      (doseq [[feed label] {"publickey" "Publickey" "itmedia" "ITmedia" "gigazine" "GIGAZINE" "4gamer" "4Gamer" "gihyo" "gihyo.jp"}]
+        (is (= (str "ゲーム ・ " label " 12月6日") (:line1 (m {:current (assoc cur :feed feed)}))))))
+    (testing "§7.9.6: 札の形でない current は交互しない"
+      (is (nil? (m {:current {:status :ok :slot (jst 13 0 6) :created (jst 12 50 6) :head "剣客と道士の切り替え"
+                              :items ["記事は剣客と道士を瞬時に切り替えるアクションを紹介しました" "出典はフォーゲーマー、12月6日の記事です。"]}})) "旧形式")
+      (is (nil? (m {:current (assoc cur :feed "unknown")})))
+      (is (nil? (m {:current (dissoc cur :item-at)})))
+      (is (nil? (m {:current (assoc-in cur [:card :what] nil)})))
+      (is (nil? (m {:current (assoc-in cur [:card :note] 3)}))))
     (testing "いま計測も投影も取れない"
       (is (nil? (m {:blind true}))))))
 
@@ -195,19 +233,21 @@
    "items" (vec (for [[id a lane] rows] {"id" id "assignee" a "lane" lane}))})
 
 (deftest pending
-  (is (= "ご主人さまの返事待ちは23件です。"
-         (t/pending-sentence (apply board 23 (for [i (range 23)] [(str "BOXP-" i) "boxp" "Blocked"])))))
-  (is (= "ご主人さまの返事待ちは1件です。"
-         (t/pending-sentence (board 3 ["BOXP-1" "boxp" "Blocked"] ["BOXP-1" "boxp" "Blocked"] ["BOXP-2" "codex" "Blocked"]))))
-  (is (= "ご主人さまの返事待ちは123件です。"
-         (t/pending-sentence (apply board 123 (for [i (range 123)] [(str "BOXP-" i) "boxp" "Blocked"])))))
-  (is (= "ご主人さまの返事待ちはありません。" (t/pending-sentence (board 1 ["BOXP-1" "codex" "In Progress"]))))
+  (is (= 23 (t/pending-count (apply board 23 (for [i (range 23)] [(str "BOXP-" i) "boxp" "Blocked"])))))
+  (is (= 1 (t/pending-count (board 3 ["BOXP-1" "boxp" "Blocked"] ["BOXP-1" "boxp" "Blocked"] ["BOXP-2" "codex" "Blocked"]))))
+  (is (= 123 (t/pending-count (apply board 123 (for [i (range 123)] [(str "BOXP-" i) "boxp" "Blocked"])))))
+  (is (= 0 (t/pending-count (board 1 ["BOXP-1" "codex" "In Progress"]))))
   (testing "数えられない"
-    (is (nil? (t/pending-sentence nil)))
-    (is (nil? (t/pending-sentence {"schema" "x"})))
-    (is (nil? (t/pending-sentence (board 100 ["BOXP-1" "boxp" "Blocked"]))) "切られて Blocked の後ろが無い")
-    (is (= "ご主人さまの返事待ちは1件です。"
-           (t/pending-sentence (board 100 ["BOXP-1" "boxp" "Blocked"] ["BOXP-2" "x" "Ready"]))))))
+    (is (nil? (t/pending-count nil)))
+    (is (nil? (t/pending-count {"schema" "x"})))
+    (is (nil? (t/pending-count (board 100 ["BOXP-1" "boxp" "Blocked"]))) "切られて Blocked の後ろが無い")
+    (is (= 1 (t/pending-count (board 100 ["BOXP-1" "boxp" "Blocked"] ["BOXP-2" "x" "Ready"]))))))
+
+(deftest card-faces
+  ;; §7.9.4: 札 20 秒、数えられた時だけ返事待ちの面 6 秒（0 件でも出す）
+  (is (= [{:kind :card :sec 20} {:kind :reply :count 23 :sec 6}] (t/faces 23)))
+  (is (= [{:kind :card :sec 20} {:kind :reply :count 0 :sec 6}] (t/faces 0)))
+  (is (= [{:kind :card :sec 20}] (t/faces nil))))
 
 (def ^:private dl
   "§7.5: 締切 = 差し替え 600 秒 − 接続中に変わり始める最大 90 秒 = 510 秒。"
@@ -269,16 +309,54 @@
     ;; 次の 1 周が入る余地があれば必ず流す（不要に残り枠を伸ばさない）
     (is (> (+ (second (last runs)) 10 (reduce + secs)) dl) (pr-str secs))))
 
-;; ---------- 配置 ----------
+(deftest card-schedule
+  ;; §7.9.4 の例: 返事待ちあり（1 周 36 秒）
+  (let [s (t/schedule (mapv :sec (t/faces 1)) 760 dl)]
+    (is (= [[0 20 :telop 0] [20 6 :telop 1] [26 10 :quota nil] [36 20 :telop 0]] (take 4 (map (juxt :at :dur :face :idx) s))))
+    (is (= [468 494 [0 1]] (last (telop-runs s))))
+    (is (every? #(= :quota (:face %)) (filter #(>= (:at %) 494) s)))
+    (is (= 760 (reduce + (map :dur s)))))
+  ;; 返事待ちなし（1 周 30 秒）
+  (let [s (t/schedule (mapv :sec (t/faces nil)) 760 dl)]
+    (is (= [[0 20 :telop 0] [20 10 :quota nil] [30 20 :telop 0]] (take 3 (map (juxt :at :dur :face :idx) s))))
+    (is (= [480 500 [0]] (last (telop-runs s))))
+    (is (= 760 (reduce + (map :dur s))))))
 
-(deftest telop-face-fits
-  (doseq [d [{:date "12月31日 水" :clock "23:59" :head (zen 14) :label "♪ 23:00 の便り・変わりなし" :grey true :idx 4 :n 5}
-             {:date "12月31日 水" :clock "23:59" :head "Fableの残り枠 およそ2割" :label "♪ コハコ通信 23:00" :idx 0 :n 5}]]
-    (let [bs (#'vt/boxes (t/face-svg d))
-          dots (for [[_ cx cy r] (re-seq #"<circle cx=\"([\d.]+)\" cy=\"([\d.]+)\" r=\"([\d.]+)\"" (t/face-svg d))
-                     :let [[cx cy r] (map parse-double [cx cy r])] :when (> cy 240)]
-                 [(- cx r) (- cy r) (+ cx r) (+ cy r)])]
-      (is (>= (count bs) 3))
-      (is (= 5 (count dots)))
-      (doseq [b (concat bs dots)] (is (#'vt/inside? b) (pr-str b))))))
+;; ---------- 配置（§7.9.3: 字幅は §7.9.2 の表、高さは基線の上 0.88 字・下 0.25 字、4 隅が r≤165） ----------
 
+(defn- card-boxes
+  "y が 240 より下の中央ぞろえの <text> の外接矩形と大きさ [[x0 y0 x1 y1] fs 文字]。"
+  [svg]
+  (for [[_ attrs body] (re-seq #"<text([^>]*)>(.*?)</text>" svg)
+        :let [num #(some-> (re-find (re-pattern (str " " % "=\"([-\\d.]+)\"")) attrs) second parse-double)
+              x (num "x") y (num "y") fs (num "font-size")
+              txt (-> body (str/replace "&amp;" "&") (str/replace "&lt;" "<") (str/replace "&gt;" ">"))
+              w (* fs (/ (t/card-width txt) 100.0))]
+        :when (> y 240)]
+    [[(- x (/ w 2)) (- y (* 0.88 fs)) (+ x (/ w 2)) (+ y (* 0.25 fs))] fs txt]))
+
+(deftest card-face-fits
+  (let [base {:date "12月31日 水" :clock "23:59" :line1 "セキュリティ ・ Publickey 12月31日"}
+        w (fn [n] (apply str (repeat n "W")))]
+    (doseq [[label card sizes] [["かな・名前 11" {:kind "x" :name (zen 11) :what (zen 11) :note (zen 13)} [15.0 24.0 20.0 14.0]]
+                                ["かな・名前 13" {:kind "x" :name (zen 13) :what (zen 11) :note (zen 13)} [15.0 20.0 20.0 14.0]]
+                                ["W・名前 11" {:kind "x" :name (w 11) :what (w 11) :note (w 13)} [15.0 24.0 20.0 14.0]]
+                                ["W・名前 13" {:kind "x" :name (w 13) :what (w 11) :note (w 13)} [15.0 20.0 20.0 14.0]]
+                                ["補足なし" {:kind "x" :name "「天命：ALTERATION」" :what "剣客と道士を一瞬で交代"} [15.0 24.0 20.0]]
+                                ["13 字の名前" {:kind "x" :name "レイディアントシルバーガン" :what "新作の公式グッズが登場"} [15.0 20.0 20.0]]]]
+      (testing label
+        (let [svg (t/card-svg (assoc base :card card :grey (= label "補足なし"))) bs (card-boxes svg)]
+          (is (= sizes (map second bs)))
+          (is (not (re-find #"<circle cx=\"[\d.]+\" cy=\"3" svg)) "点は無い")
+          (doseq [[b _ txt] bs] (is (#'vt/inside? b) (pr-str txt b))))))
+    (testing "金と灰"
+      (is (str/includes? (t/card-svg (assoc base :card {:name "a" :what "b"})) "fill=\"#f6d98f\">セキュリティ"))
+      (is (str/includes? (t/card-svg (assoc base :grey true :card {:name "a" :what "b"})) "fill=\"#c9c2dc\">セキュリティ")))
+    (testing "返事待ちの面"
+      (doseq [[n texts] [[23 ["ご主人さまの返事待ち" "23件"]] [123 ["ご主人さまの返事待ち" "123件"]] [0 ["ご主人さまの返事待ち" "ありません"]]]]
+        (let [bs (card-boxes (t/reply-svg (assoc base :count n)))]
+          (is (= texts (map #(nth % 2) bs)))
+          (doseq [[b _ txt] bs] (is (#'vt/inside? b) (pr-str txt b))))))
+    (testing "札と返事待ちの面の日付・時計は残り枠の面と同じ枠"
+      (is (str/starts-with? (t/card-svg (assoc base :card {:name "a" :what "b"})) (crystal701.view/frame base)))
+      (is (str/starts-with? (t/reply-svg (assoc base :count 1)) (crystal701.view/frame base))))))
