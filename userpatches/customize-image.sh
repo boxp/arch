@@ -18,7 +18,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y ansible python3-pip
 # The /tmp/overlay is where Armbian mounts external files
 echo "📋 Copying Ansible playbooks..."
 if [ -d "/tmp/overlay/ansible" ]; then
-  cp -r /tmp/overlay/ansible /root/ansible
+  cp -R /tmp/overlay/ansible /root/ansible
 else
   echo "❌ Error: Ansible directory not found in /tmp/overlay/"
   echo "📂 Available in overlay:"
