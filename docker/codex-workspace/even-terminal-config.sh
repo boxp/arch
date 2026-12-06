@@ -64,9 +64,9 @@ fi
 
 legacy_filter='type == "object" and .version == 1
   and (.token | type) == "string" and (.token | test("\\S"))'
-if [[ "${EVEN_TERMINAL_TOKEN_GIVEN:-0}" != 1 && ! -e "${token_file}" && ! -L "${token_file}" ]] \
-  && [[ -f "${legacy}" && ! -L "${legacy}" ]] \
-  && jq -e "${legacy_filter}" "${legacy}" >/dev/null 2>&1; then
+if [[ "${EVEN_TERMINAL_TOKEN_GIVEN:-0}" != 1 && ! -e "${token_file}" && ! -L "${token_file}" ]] &&
+  [[ -f "${legacy}" && ! -L "${legacy}" ]] &&
+  jq -e "${legacy_filter}" "${legacy}" >/dev/null 2>&1; then
   tmp_token="$(new_temporary)"
   # Trimmed like even-terminal does; the value goes file to file, never
   # through arguments or output.

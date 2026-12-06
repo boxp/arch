@@ -33,15 +33,15 @@ setup() {
 
 # run <1 when a token comes from the environment, else 0> -> sets out
 run() {
-  out="$(EVEN_TERMINAL_TOKEN_GIVEN="$1" "${script}" "${dir}" codex /home/boxp eth0 3456 2>&1)" \
-    || fail "case ${case_no}: script exited $?: ${out}"
+  out="$(EVEN_TERMINAL_TOKEN_GIVEN="$1" "${script}" "${dir}" codex /home/boxp eth0 3456 2>&1)" ||
+    fail "case ${case_no}: script exited $?: ${out}"
   if grep -qF -e "${old_token}" <<<"${out}"; then
     fail "case ${case_no}: a token value was printed"
   fi
-  [[ "$(cat "${dir}/config.json" 2>/dev/null || echo "<none>")" == "${legacy_before}" ]] \
-    || fail "case ${case_no}: legacy config.json changed"
-  [[ ! -e "${dir}/config.json.v1.bak" && ! -e "${dir}/token" ]] \
-    || fail "case ${case_no}: config.json.v1.bak or token was created"
+  [[ "$(cat "${dir}/config.json" 2>/dev/null || echo "<none>")" == "${legacy_before}" ]] ||
+    fail "case ${case_no}: legacy config.json changed"
+  [[ ! -e "${dir}/config.json.v1.bak" && ! -e "${dir}/token" ]] ||
+    fail "case ${case_no}: config.json.v1.bak or token was created"
 }
 
 assert_fresh_v2() {

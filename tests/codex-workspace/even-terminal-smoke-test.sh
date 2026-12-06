@@ -89,8 +89,8 @@ check_config_files() {
   config_stat="$(docker exec "${container}" stat -c '%U:%G %a' "${dir}/config.v2.json")"
   [[ "${config_stat}" == "boxp:boxp 600" ]] || fail "${stage}: unexpected config.v2.json owner/mode: ${config_stat}"
   config="$(docker exec "${container}" cat "${dir}/config.v2.json")"
-  jq -e '.version == 2 and (has("token") | not)' <<<"${config}" >/dev/null \
-    || fail "${stage}: config.v2.json is not version 2 without a token"
+  jq -e '.version == 2 and (has("token") | not)' <<<"${config}" >/dev/null ||
+    fail "${stage}: config.v2.json is not version 2 without a token"
   local leftover
   for leftover in token config.v2.json.token config.json.v1.bak; do
     if docker exec "${container}" test -e "${dir}/${leftover}"; then
@@ -136,8 +136,8 @@ wait_for_auth
 expect_status 200 "${token}" "the token after restart with a legacy config"
 expect_status 401 "${old_token}" "the legacy inline token"
 check_config_files "restart with a legacy config"
-[[ "$(docker exec "${container}" sha256sum "${dir}/config.json")" == "${legacy_sum}" ]] \
-  || fail "the legacy config.json changed"
+[[ "$(docker exec "${container}" sha256sum "${dir}/config.json")" == "${legacy_sum}" ]] ||
+  fail "the legacy config.json changed"
 if docker logs "${container}" 2>&1 | grep -qF -e "${old_token}" -e "${token}"; then
   echo "error: the container log contains an even-terminal token after restart" >&2
   exit 1
