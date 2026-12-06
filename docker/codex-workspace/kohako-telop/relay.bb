@@ -7,6 +7,9 @@
 ;; BOXP-1023（§7.8）: 話題は Task Board の進展・Langfuse・Grafana から、決まった公開ニュースフィードの記事に替えた。
 ;; フィードは GET だけ（検索語・本人の情報・X の控えは送らない）。記事の題・URL・公開時刻だけを telop-plan --news に渡し、
 ;; 出典と日付の確認・既紹介の除外は golyat-4 が行う。
+;; BOXP-1082（§7.11）: はてなブックマーク IT・Zenn を足し、フィードの冒頭とブックマーク数も渡す。golyat-4 が関心の語で絞った候補
+;; （12 本まで）の記事のページだけを GET して本文を抜き出し、telop-paper に渡して紙（候補の行と材料）を受け取る。
+;; 記事のページは https だけ、転送は同じホストの中で 3 回まで（別のホストへの転送は捨てる）。検索語は送らない。
 (require '[babashka.fs :as fs]
          '[babashka.http-client :as http]
          '[babashka.process :as p]
@@ -43,7 +46,9 @@
    ["itmedia" "https://rss.itmedia.co.jp/rss/2.0/news_bursts.xml"]
    ["gigazine" "https://gigazine.net/news/rss_2.0/"]
    ["4gamer" "https://www.4gamer.net/rss/index.xml"]
-   ["gihyo" "https://gihyo.jp/feed/rss2"]])
+   ["gihyo" "https://gihyo.jp/feed/rss2"]
+   ["hatena" "https://b.hatena.ne.jp/hotentry/it.rss"]
+   ["zenn" "https://zenn.dev/feed"]])
 
 (defn feed-list
   "KOHAKO_TELOP_FEEDS（id=URL をカンマ区切り、テスト用）か既定の表。"
@@ -53,13 +58,30 @@
     default-feeds))
 
 (def max-bytes (* 2 1024 1024))
-(def per-feed 8)
+(def per-feed {"hatena" 30 :default 12})
 
 (defn- local [tag] (when tag (name tag)))
 (defn- text-of [node]
   (cond (string? node) node
         (map? node) (apply str (map text-of (:content node)))
         :else ""))
+
+(def ^:private entities {"amp" "&" "lt" "<" "gt" ">" "quot" "\"" "apos" "'" "nbsp" " "})
+
+(defn html-text
+  "HTML の断片 → 文字だけ（タグを除き、文字参照を戻し、空白をまとめる）。"
+  [s]
+  (-> (str s)
+      (str/replace #"(?is)</?(?:p|div|br|li|ul|ol|h[1-6]|tr|td|th|table|blockquote|pre|section)\b[^>]*>" " ")
+      (str/replace #"(?s)<[^>]*>" "")
+      (str/replace #"&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);"
+                   (fn [[m e]]
+                     (try (cond (str/starts-with? e "#x") (String. (Character/toChars (Integer/parseInt (subs e 2) 16)))
+                                (str/starts-with? e "#") (String. (Character/toChars (Integer/parseInt (subs e 1))))
+                                :else (get entities e m))
+                          (catch Exception _ " "))))
+      (str/replace #"[\s\u00a0\u3000]+" " ")
+      str/trim))
 
 (defn- parse-time [s]
   (let [s (str/trim (str s))]
@@ -75,11 +97,16 @@
                        kids)
                  (some-> (by "link") text-of str/trim not-empty))
         at (some-> (by "published" "pubDate" "date" "updated") text-of parse-time)
-        title (some-> (by "title") text-of str/trim not-empty)]
-    (when (and link at title) {:feed feed :title title :link link :at at})))
+        title (some-> (by "title") text-of str/trim not-empty)
+        excerpt (some-> (by "description" "summary" "content" "encoded") text-of html-text (#(subs % 0 (min 600 (count %)))))
+        bookmarks (some-> (by "bookmarkcount") text-of str/trim parse-long)]
+    (when (and link at title)
+      (cond-> {:feed feed :title title :link link :at at}
+        (seq excerpt) (assoc :excerpt excerpt)
+        bookmarks (assoc :bookmarks bookmarks)))))
 
 (defn parse-feed
-  "フィードの XML（RSS 1.0・2.0、Atom）→ 記事 [{:feed :title :link :at}]（新しい順に per-feed 件まで）。DTD は読まない。"
+  "フィードの XML（RSS 1.0・2.0、Atom）→ 記事 [{:feed :title :link :at :excerpt? :bookmarks?}]（新しい順に per-feed 件まで）。DTD は読まない。"
   [feed text]
   (try
     (let [root (xml/parse-str text :support-dtd false)]
@@ -87,7 +114,7 @@
            (filter #(and (map? %) (#{"item" "entry"} (local (:tag %)))))
            (keep #(entry->article feed %))
            (sort-by :at >)
-           (take per-feed)
+           (take (get per-feed feed (:default per-feed)))
            vec))
     (catch Exception e (log "feed unreadable:" feed (ex-message e)) [])))
 
@@ -118,6 +145,66 @@
                               v)))
                         fs))}))
 
+;; ---------- 記事の本文（§7.11.1） ----------
+
+(def page-client (http/client {:follow-redirects :never}))
+
+(defn- host-of [u] (try (let [x (java.net.URI. u)] (when (= "https" (.getScheme x)) (some-> (.getHost x) str/lower-case))) (catch Exception _ nil)))
+
+(defn- charset-of [content-type ^bytes body]
+  (let [head (String. body 0 (min 4096 (alength body)) "ISO-8859-1")
+        cs (or (some->> content-type (re-find #"(?i)charset=\"?([A-Za-z0-9_-]+)") second)
+               (some->> head (re-find #"(?i)<meta[^>]+charset=\"?'?([A-Za-z0-9_-]+)") second))
+        cs (if (and cs (re-matches #"(?i)shift[_-]?jis|sjis|x-sjis" cs)) "Windows-31J" cs)]
+    (try (if cs (java.nio.charset.Charset/forName cs) java.nio.charset.StandardCharsets/UTF_8)
+         (catch Exception _ java.nio.charset.StandardCharsets/UTF_8))))
+
+(defn extract-body
+  "記事のページの HTML → 本文（<article>、無ければ <main>、無ければ全体の中の <p> の文を順につなぐ。4,000 字まで）。"
+  [html]
+  (let [h (-> (str html)
+              (str/replace #"(?s)<!--.*?-->" " ")
+              (str/replace #"(?is)<(script|style|noscript|header|footer|nav|aside|form|figure)\b.*?</\1\s*>" " "))
+        region (or (some-> (re-find #"(?is)<article\b.*</article\s*>" h))
+                   (some-> (re-find #"(?is)<main\b.*</main\s*>" h))
+                   h)
+        ps (->> (re-seq #"(?is)<p\b[^>]*>(.*?)</p\s*>" region)
+                (map (comp html-text second))
+                (filter #(>= (count %) 15))
+                distinct)
+        t (str/join " " ps)]
+    (subs t 0 (min 4000 (count t)))))
+
+(defn fetch-body
+  "候補の記事のページ → 本文か nil。https だけ、転送は同じホストの中で 3 回まで。"
+  [link]
+  (let [host (host-of link)]
+    (loop [u link n 0]
+      (when (and host (= host (host-of u)) (<= n 3))
+        (let [r (http/get u {:client page-client :headers {"User-Agent" "kohako-telop/1.0" "Accept" "text/html"}
+                             :timeout 10000 :throw false :as :bytes})
+              loc (get-in r [:headers "location"])]
+          (cond
+            (and (#{301 302 303 307 308} (:status r)) (string? loc))
+            (recur (str (.resolve (java.net.URI. u) loc)) (inc n))
+            (not= 200 (:status r)) (do (log "page http" (:status r)) nil)
+            (not (re-find #"(?i)html" (str (get-in r [:headers "content-type"])))) nil
+            (> (alength ^bytes (:body r)) max-bytes) (do (log "page too large") nil)
+            :else (not-empty (extract-body (String. ^bytes (:body r) (charset-of (get-in r [:headers "content-type"]) (:body r)))))))))))
+
+(def body-deadline-ms (* 1000 (parse-long (env "KOHAKO_TELOP_BODY_DEADLINE_SEC" "30"))))
+
+(defn bodies
+  "取りに行く URL [{:n :link}] → [{:n :text}]（期限までに取れたものだけ）。"
+  [fetch]
+  (let [end (+ (System/currentTimeMillis) body-deadline-ms)
+        fs (mapv (fn [{:keys [n link]}] [n (future (try (fetch-body link) (catch Exception e (log "page unavailable:" (ex-message e)) nil)))]) fetch)]
+    (vec (keep (fn [[n f]]
+                 (let [v (deref f (max 0 (- end (System/currentTimeMillis))) ::late)]
+                   (cond (= ::late v) (do (future-cancel f) nil)
+                         (string? v) {:n n :text v})))
+               fs))))
+
 (defn- ask-bff
   "紙を 1 回送る → [:ok 文面] / [:retry 理由] / [:fail 理由]。"
   [token paper]
@@ -136,9 +223,10 @@
   "§7.7.1: 紙を家の BFF に送り、200 の文面を accept、429 は retry-sec おきに max-retries 回まで送り直し、それ以外は fail。"
   [plan]
   (let [token (some-> (fs/file token-file) (#(when (fs/exists? %) (str/trim (slurp %)))) not-empty)
-        paper {:slot (:slot plan) :news (vec (:news plan)) :recent (vec (or (:recent plan) []))}]
+        paper {:slot (:slot plan) :news (vec (:news plan)) :material (vec (:material plan)) :recent (vec (or (:recent plan) []))}]
     (cond
-      (not (and (integer? (:slot plan)) (seq (:news plan)))) (on-golyat ["telop-fail" "sol-no-paper"])
+      (not (and (integer? (:slot plan)) (seq (:news plan)) (= (count (:news plan)) (count (:material plan)))))
+      (on-golyat ["telop-fail" "sol-no-paper"])
       (not token) (on-golyat ["telop-fail" "sol-no-token"])
       :else
       (loop [n 0]
@@ -166,9 +254,14 @@
   (let [n (news)
         _ (log "news" (count (:news n)))
         plan (on-golyat ["telop-plan" "--news"] (pr-str n))]
-    (log "plan" (:action plan))
+    (log "plan" (:action plan) "candidates" (count (:fetch plan)))
     (if (= :write (:action plan))
-      (println (pr-str {:action :write :result (write! plan)}))
+      (let [bs (bodies (:fetch plan))
+            _ (log "bodies" (count bs) "of" (count (:fetch plan)))
+            paper (on-golyat ["telop-paper"] (pr-str {:slot (:slot plan) :bodies bs}))]
+        (if (= :write (:action paper))
+          (println (pr-str {:action :write :result (write! paper)}))
+          (println (pr-str {:action (:action paper) :reason (:reason paper)}))))
       (println (pr-str {:action (:action plan)})))))
 
 (case (first *command-line-args*)
@@ -185,4 +278,7 @@
   ;; テスト用: 標準入力のフィードの XML → 記事（relay.bb feed ID）
   "feed" (prn (parse-feed (second *command-line-args*) (slurp *in*)))
   "news" (do (prn (news)) (System/exit 0))
+  ;; テスト用: 標準入力の HTML → 本文（relay.bb body）、記事の URL → 本文（relay.bb page URL）
+  "body" (prn (extract-body (slurp *in*)))
+  "page" (do (prn (fetch-body (second *command-line-args*))) (System/exit 0))
   (do (println "usage: relay.bb tick") (System/exit 64)))
