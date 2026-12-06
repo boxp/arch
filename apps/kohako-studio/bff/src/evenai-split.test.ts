@@ -700,3 +700,29 @@ it('holds the Even busy lock for a request sent to Hermes before its run id was 
   await later.conversations.evenai.flush()
   await later.conversations.owner.flush()
 })
+
+it('holds the Even busy lock when the create response for an accepted request is lost without a restart (rule 7, example 16)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-lost-create-'))
+  dirs.push(dir)
+  const h = fakeHermes()
+  const run = h.hermes.run
+  // 最初の Even 依頼だけ、Hermes は受け付けたが作成の応答が届かない（run id 不明・結果は受付不明）。
+  h.hermes.run = ((id: string, ...rest: unknown[]) =>
+    id === 'evenai-0001'
+      ? Promise.resolve({ status: 'unknown', error: 'hermes_unreachable' })
+      : (run as (...a: unknown[]) => unknown)(id, ...rest)) as typeof h.hermes.run
+  const t = await start(dir, h)
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
+  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
+  // 先の run は動いているかもしれず、止める手段（run id）もない。見切りの時間まで Even の次の発言は受け付けない。
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+  // 家は止まらない。
+  expect((await t.call('owner', 'messages', t.msg('home-0001'))).status).toBe(202)
+  // 再起動しても保持（保存に残る）。
+  await t.conversations.evenai.flush()
+  await t.conversations.owner.flush()
+  const again = await start(dir)
+  expect((await again.call('evenai', 'messages', again.msg('evenai-0002'))).status).toBe(429)
+  await again.conversations.evenai.flush()
+  await again.conversations.owner.flush()
+})

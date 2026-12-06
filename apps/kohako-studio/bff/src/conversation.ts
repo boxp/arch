@@ -1116,6 +1116,10 @@ export function createConversation({
         }
         entry.status = result.status
         if (result.status !== 'done' && result.error) entry.error = result.error
+        // BOXP-1074 決まり 7（例 16）: Even の依頼で run id が分からないまま終了を確かめられなかった（作成の応答が失われた等）。
+        // Hermes は受け付けて動かしているかもしれず止める手段もないので、見切りの時間まで受付ロックに数える（再起動を待たない）。
+        if (entry.origin === 'evenai' && !entry.runId && !entry.upstreamEnded)
+          entry.holdUntil = Math.max(entry.holdUntil ?? 0, entry.createdAt + ORPHAN_HOLD_MS)
         // 共有 claim の保存失敗（容量不足等）で process を落とさない。claim file は claimed のまま残り、再実行はされない。
         save()
         markSettled()
