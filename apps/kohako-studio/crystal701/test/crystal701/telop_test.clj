@@ -202,7 +202,7 @@
           :card {:kind "ゲーム" :name "「天命：ALTERATION」" :what "剣客と道士を一瞬で交代" :note "操作のリズムが気になります"}})
 
 (deftest display-mode
-  (let [m #(t/mode (merge {:current cur :t0 (jst 13 0 6) :blind false} %))]
+  (let [m #(t/mode (merge {:current cur :t0 (jst 13 0 6)} %))]
     (is (= {:line1 "ゲーム ・ 4Gamer 12月6日" :grey false :card (:card cur)} (m {})))
     (is (= {:line1 "ゲーム ・ 4Gamer 12月6日" :grey false} (select-keys (m {:t0 (jst 13 50 6)}) [:line1 :grey])) "作成から 60 分")
     (is (nil? (m {:t0 (jst 12 50 6)})))
@@ -225,102 +225,8 @@
       (is (nil? (m {:current (dissoc cur :item-at)})))
       (is (nil? (m {:current (assoc-in cur [:card :what] nil)})))
       (is (nil? (m {:current (assoc-in cur [:card :note] 3)}))))
-    (testing "いま計測も投影も取れない"
-      (is (nil? (m {:blind true}))))))
-
-(defn- board [total & rows]
-  {"schema" "kohako-board/v1" "generatedAt" "x" "total" total
-   "items" (vec (for [[id a lane] rows] {"id" id "assignee" a "lane" lane}))})
-
-(deftest pending
-  (is (= 23 (t/pending-count (apply board 23 (for [i (range 23)] [(str "BOXP-" i) "boxp" "Blocked"])))))
-  (is (= 1 (t/pending-count (board 3 ["BOXP-1" "boxp" "Blocked"] ["BOXP-1" "boxp" "Blocked"] ["BOXP-2" "codex" "Blocked"]))))
-  (is (= 123 (t/pending-count (apply board 123 (for [i (range 123)] [(str "BOXP-" i) "boxp" "Blocked"])))))
-  (is (= 0 (t/pending-count (board 1 ["BOXP-1" "codex" "In Progress"]))))
-  (testing "数えられない"
-    (is (nil? (t/pending-count nil)))
-    (is (nil? (t/pending-count {"schema" "x"})))
-    (is (nil? (t/pending-count (board 100 ["BOXP-1" "boxp" "Blocked"]))) "切られて Blocked の後ろが無い")
-    (is (= 1 (t/pending-count (board 100 ["BOXP-1" "boxp" "Blocked"] ["BOXP-2" "x" "Ready"]))))))
-
-(deftest card-faces
-  ;; §7.9.4: 札 20 秒、数えられた時だけ返事待ちの面 6 秒（0 件でも出す）
-  (is (= [{:kind :card :sec 20} {:kind :reply :count 23 :sec 6}] (t/faces 23)))
-  (is (= [{:kind :card :sec 20} {:kind :reply :count 0 :sec 6}] (t/faces 0)))
-  (is (= [{:kind :card :sec 20}] (t/faces nil))))
-
-(def ^:private dl
-  "§7.5: 締切 = 差し替え 600 秒 − 接続中に変わり始める最大 90 秒 = 510 秒。"
-  510)
-
-(defn- sched [secs] (map (juxt :at :dur :face :idx) (t/schedule secs 760 dl)))
-
-(defn- telop-runs
-  "便りの面の連なり（間に残り枠の無いひと続き）を [始め 終わり [idx…]] で。"
-  [s]
-  (->> s (partition-by #(= :telop (:face %))) (filter #(= :telop (:face (first %))))
-       (map (fn [r] [(:at (first r)) (+ (:at (last r)) (:dur (last r))) (mapv :idx r)]))))
-
-(deftest news-deadline
-  ;; §7.5: 締切は 600 − 90 = 510。時計区間より先にはしない
-  (is (= 510 (t/news-deadline 760 600 90)))
-  (is (= 25 (t/news-deadline 25 600 90)) "時計区間が短ければその長さ")
-  ;; 時計区間 25 秒・締切 25: 便りは 25 秒を超えない
-  (let [s (t/schedule [10 12 8] 25 (t/news-deadline 25 600 90))]
-    (is (every? #(<= (+ (:at %) (:dur %)) 25) s))
-    (is (every? #(= :quota (:face %)) s) "1 周 30 秒は入らない")))
-
-(deftest schedule-example
-  ;; §7.5 BOXP-1049: 文 10・12・返事待ち 8（1 周 40 秒）
-  (let [s (t/schedule [10 12 8] 760 dl)]
-    (is (= [[0 10 :telop 0] [10 12 :telop 1] [22 8 :telop 2] [30 10 :quota nil] [40 10 :telop 0]]
-           (take 5 (sched [10 12 8]))))
-    (is (= 760 (reduce + (map :dur s))))
-    (is (= [480 510 [0 1 2]] (last (telop-runs s))))
-    (is (= [510 :quota] ((juxt :at :face) (first (filter #(>= (:at %) 510) s)))))
-    (is (every? #(= :quota (:face %)) (filter #(>= (:at %) 510) s))))
-  ;; 長文: 16・16・14（1 周 56 秒）
-  (let [s (t/schedule [16 16 14] 760 dl)]
-    (is (= [[0 16 :telop 0] [16 16 :telop 1] [32 14 :telop 2] [46 10 :quota nil]] (take 4 (sched [16 16 14]))))
-    (is (= [448 494 [0 1 2]] (last (telop-runs s))))
-    (is (= 760 (reduce + (map :dur s)))))
-  ;; 締切ちょうどに終わる 1 周は流す
-  (is (= [480 500 [0 1]] (last (telop-runs (t/schedule [10 10] 760 dl)))))
-  (is (= [480 500 [0 1]] (last (telop-runs (t/schedule [10 10] 760 500)))))
-  (is (= [450 470 [0 1]] (last (telop-runs (t/schedule [10 10] 760 499)))))
-  ;; 短文: 6 秒だけ（1 周 16 秒）
-  (let [s (t/schedule [6] 760 dl)]
-    (is (= [496 502 [0]] (last (telop-runs s))))
-    (is (= 760 (reduce + (map :dur s))))))
-
-(deftest schedule-never-cuts-news
-  ;; 並べた秒数の見本（各 6〜16 秒の偶数、長さ 1〜5、40 通りずつ。全組み合わせではない）で:
-  ;; 便りは 0 秒から、ひと続きは必ず文 0..n-1 の全部、締切以内、間に残り枠なし、面は切らない、760 まで埋まる
-  (doseq [n (range 1 6) secs (take 40 (iterate (fn [v] (mapv #(+ 6 (mod (+ (* 7 %) 4) 11)) v)) (vec (range 6 (+ 6 n)))))
-          :let [secs (mapv #(* 2 (quot % 2)) secs) s (t/schedule secs 760 dl) runs (telop-runs s)]]
-    (is (= :telop (:face (first s))) (pr-str secs))
-    (is (= 760 (reduce + (map :dur s))) (pr-str secs))
-    (is (seq runs) (pr-str secs))
-    (doseq [[a b idxs] runs]
-      (is (= (vec (range n)) idxs) (pr-str secs a))
-      (is (<= b dl) (pr-str secs a))
-      (is (= (reduce + secs) (- b a)) (pr-str secs a)))
-    (doseq [f (filter #(= :telop (:face %)) s)] (is (= (:dur f) (secs (:idx f)))))
-    ;; 次の 1 周が入る余地があれば必ず流す（不要に残り枠を伸ばさない）
-    (is (> (+ (second (last runs)) 10 (reduce + secs)) dl) (pr-str secs))))
-
-(deftest card-schedule
-  ;; §7.9.4 の例: 返事待ちあり（1 周 36 秒）
-  (let [s (t/schedule (mapv :sec (t/faces 1)) 760 dl)]
-    (is (= [[0 20 :telop 0] [20 6 :telop 1] [26 10 :quota nil] [36 20 :telop 0]] (take 4 (map (juxt :at :dur :face :idx) s))))
-    (is (= [468 494 [0 1]] (last (telop-runs s))))
-    (is (every? #(= :quota (:face %)) (filter #(>= (:at %) 494) s)))
-    (is (= 760 (reduce + (map :dur s)))))
-  ;; 返事待ちなし（1 周 30 秒）
-  (let [s (t/schedule (mapv :sec (t/faces nil)) 760 dl)]
-    (is (= [[0 20 :telop 0] [20 10 :quota nil] [30 20 :telop 0]] (take 3 (map (juxt :at :dur :face :idx) s))))
-    (is (= [480 500 [0]] (last (telop-runs s))))
-    (is (= 760 (reduce + (map :dur s))))))
+    (testing "§7.10.2: 欠測の条件は無い（golyat-4 は計測も投影も読まない）。:blind を渡されても札は変わらない"
+      (is (= (m {}) (m {:blind true}))))))
 
 ;; ---------- 配置（§7.9.3: 字幅は §7.9.2 の表、高さは基線の上 0.88 字・下 0.25 字、4 隅が r≤165） ----------
 
@@ -352,11 +258,7 @@
     (testing "金と灰"
       (is (str/includes? (t/card-svg (assoc base :card {:name "a" :what "b"})) "fill=\"#f6d98f\">セキュリティ"))
       (is (str/includes? (t/card-svg (assoc base :grey true :card {:name "a" :what "b"})) "fill=\"#c9c2dc\">セキュリティ")))
-    (testing "返事待ちの面"
-      (doseq [[n texts] [[23 ["ご主人さまの返事待ち" "23件"]] [123 ["ご主人さまの返事待ち" "123件"]] [0 ["ご主人さまの返事待ち" "ありません"]]]]
-        (let [bs (card-boxes (t/reply-svg (assoc base :count n)))]
-          (is (= texts (map #(nth % 2) bs)))
-          (doseq [[b _ txt] bs] (is (#'vt/inside? b) (pr-str txt b))))))
-    (testing "札と返事待ちの面の日付・時計は残り枠の面と同じ枠"
-      (is (str/starts-with? (t/card-svg (assoc base :card {:name "a" :what "b"})) (crystal701.view/frame base)))
-      (is (str/starts-with? (t/reply-svg (assoc base :count 1)) (crystal701.view/frame base))))))
+    (testing "§7.10: 札の面に返事待ち・残り枠の文字は無く、枠は時計の面＋顔の下の帯"
+      (let [svg (t/card-svg (assoc base :card {:name "a" :what "b"}))]
+        (is (not (re-find #"返事待ち|残|作業|時点|Opus|Fable|Codex" svg)))
+        (is (str/starts-with? svg (crystal701.view/frame (assoc base :band true))))))))

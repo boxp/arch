@@ -2638,7 +2638,7 @@ test_review_gate_uses_sol_model_by_default() {
 
   assert_file_contains "${log}" 'codex-review-boxp__example-123\.md.*--model gpt-6\.2-sol'
   assert_file_not_contains "${log}" 'codex-review-boxp__example-123\.md.*--model gpt-6\.1-terra'
-  grep -v 'codex-review-' "${log}" | grep -q -- '--model gpt-6\.1-terra' ||
+  grep -q -- '--model gpt-6\.1-terra' < <(grep -v 'codex-review-' "${log}") ||
     fail "direct codex run must keep gpt-6.1-terra"
   assert_file_contains "${vault}/Boards/Task Board.md" '\[\[Tickets/BOXP-919\|BOXP-919: review sol model\]\].*status::ready'
 }
@@ -3545,8 +3545,8 @@ BOARD
     board_content="$(cat "${vault}/Boards/Task Board.md")"
     found_1=0
     found_2=0
-    echo "${board_content}" | grep -q "BOXP-701.*status::in-progress" && found_1=1 || true
-    echo "${board_content}" | grep -q "BOXP-702.*status::in-progress" && found_2=1 || true
+    grep -q "BOXP-701.*status::in-progress" < <(echo "${board_content}") && found_1=1 || true
+    grep -q "BOXP-702.*status::in-progress" < <(echo "${board_content}") && found_2=1 || true
 
     if [ "${found_1}" -eq 0 ] || [ "${found_2}" -eq 0 ]; then
       failures=$((failures + 1))
@@ -4159,11 +4159,11 @@ test_prune_workspaces() {
   [[ -d "${ws}/BOXP-315/${old}" ]] || fail "expected clone with a local-only tag to remain"
   [[ -d "${ws}/BOXP-314/${old}" ]] || fail "expected run whose HEAD is only on a stale tracking ref to remain"
   for ticket in BOXP-301 BOXP-307; do
-    if git -C "${source}" worktree list --porcelain | grep -q "/workspaces/${ticket}/"; then
+    if grep -q "/workspaces/${ticket}/" < <(git -C "${source}" worktree list --porcelain); then
       fail "expected ${ticket} worktree to be unregistered from the source repository"
     fi
   done
-  git -C "${source}" worktree list --porcelain | grep -q "/workspaces/BOXP-305/" ||
+  grep -q "/workspaces/BOXP-305/" < <(git -C "${source}" worktree list --porcelain) ||
     fail "expected held worktree to stay registered"
   [[ -f "${state}/runs/BOXP-301/${old}/summary.edn" ]] || fail "prune must not touch runs/"
   [[ -f "${state}/locks/BOXP-304.edn" ]] || fail "prune must not touch locks/"
@@ -4326,7 +4326,7 @@ test_prune_inspects_nested_checkouts() {
   git -C "${ws}/BOXP-343/${old}/ghq/github.com/boxp/example/vendor/clone" rev-parse -q --verify refs/stash >/dev/null ||
     fail "expected run with a stash in a nested clone to remain"
   [[ ! -e "${ws}/BOXP-344" ]] || fail "expected run with clean nested checkouts to be deleted"
-  if git -C "${source}" worktree list --porcelain | grep -q "/workspaces/BOXP-344/"; then
+  if grep -q "/workspaces/BOXP-344/" < <(git -C "${source}" worktree list --porcelain); then
     fail "expected nested and parent worktrees to be unregistered from the source repository"
   fi
   for ticket in BOXP-341 BOXP-342 BOXP-343; do
@@ -4392,7 +4392,7 @@ test_prune_checks_reflog_commits() {
   dropped="$(prune_git -C "${source}" commit-tree -m dropped -p HEAD 'HEAD^{tree}')"
   git -C "${source}" update-ref -m test "${branch}" "${dropped}"
   git -C "${source}" update-ref -m test "${branch}" HEAD
-  git -C "${source}" log -g --format=%H "${branch}" | grep -qx "${dropped}" ||
+  grep -qx "${dropped}" < <(git -C "${source}" log -g --format=%H "${branch}") ||
     fail "expected the dropped commit in the run branch reflog"
 
   PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" --dry-run >"${out}" ||
@@ -4413,7 +4413,7 @@ test_prune_checks_reflog_commits() {
     fail "expected run branch whose reflog commits are all on GitHub to be deleted"
   fi
   [[ ! -e "${ws}/BOXP-354" ]] || fail "expected run whose worktree only saw pushed commits to be deleted"
-  git -C "${source}" log -g --format=%H "${branch}" | grep -qx "${dropped}" ||
+  grep -qx "${dropped}" < <(git -C "${source}" log -g --format=%H "${branch}") ||
     fail "expected run branch with a local-only commit in its reflog to remain"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-351/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=clone$"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-352/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=ghq/github.com/boxp/example$"
@@ -4567,22 +4567,22 @@ test_ai_ops_ledger_records_run_lifecycle() {
 
   ledger="$(ls "${state}"/ai-ops/ledger/events-*.jsonl)"
   # JSON key order is not fixed: select each event by its id suffix, then check fields.
-  grep ':ledger:started"' "${ledger}" | grep -q '"lane_from":"ready"' || fail "expected run.started from ready"
-  grep ':ledger:correction"' "${ledger}" | grep '"correction_class":"gate_defect"' | grep -q '"correction_origin":"agent-system"' ||
+  grep -q '"lane_from":"ready"' < <(grep ':ledger:started"' "${ledger}") || fail "expected run.started from ready"
+  grep -q '"correction_origin":"agent-system"' < <(grep ':ledger:correction"' "${ledger}" | grep '"correction_class":"gate_defect"') ||
     fail "expected an agent-system gate_defect correction"
-  grep ':ledger:finished"' "${ledger}" | grep -q '"status":"retrying"' || fail "expected a retrying run.finished"
-  grep ':ledger:finished"' "${ledger}" | grep -q '"status":"succeeded"' || fail "expected a succeeded run.finished"
-  grep ':ledger:lane"' "${ledger}" | grep -q '"lane_to":"ready"' || fail "expected lane.changed to ready"
+  grep -q '"status":"retrying"' < <(grep ':ledger:finished"' "${ledger}") || fail "expected a retrying run.finished"
+  grep -q '"status":"succeeded"' < <(grep ':ledger:finished"' "${ledger}") || fail "expected a succeeded run.finished"
+  grep -q '"lane_to":"ready"' < <(grep ':ledger:lane"' "${ledger}") || fail "expected lane.changed to ready"
   assert_file_not_contains "${ledger}" 'secret title'
   assert_file_not_contains "${ledger}" 'http'
   assert_file_not_contains "${ledger}" 'privacy_rejected'
   [[ "$(grep -c '"event_type":"run.started"' "${ledger}")" -eq 2 ]] || fail "expected two run.started ledger events"
-  grep ':ledger:lane-start"' "${ledger}" | grep '"lane_from":"ready"' | grep -q '"lane_to":"in-progress"' ||
+  grep -q '"lane_to":"in-progress"' < <(grep ':ledger:lane-start"' "${ledger}" | grep '"lane_from":"ready"') ||
     fail "expected a start lane.changed ready -> in-progress"
   # Start Ready -> In Progress, finish In Progress -> Ready. A retry stays In
   # Progress: no lane.changed for in-progress -> in-progress.
   [[ "$(grep -c '"event_type":"lane.changed"' "${ledger}")" -eq 2 ]] || fail "expected two lane.changed ledger events"
-  grep ':ledger:correction"' "${ledger}" | grep -q '"confidence":"high"' ||
+  grep -q '"confidence":"high"' < <(grep ':ledger:correction"' "${ledger}") ||
     fail "expected a failed CI check to be a high-confidence correction"
   assert_file_contains "${state}/ai-ops/ledger-stats.edn" '\["ci" "fail"\] 1'
   # gate="all" is the overall denominator and must count the failure too.
@@ -4634,8 +4634,8 @@ EOF
   # transition, and the finish transition starts from backlog.
   assert_file_not_contains "${ledger}" ':ledger:lane-start"'
   assert_file_not_contains "${ledger}" '"lane_from":"in-progress"'
-  grep ':ledger:started"' "${ledger}" | grep -q '"lane_to":"backlog"' || fail "expected run.started to stay in backlog"
-  grep ':ledger:lane"' "${ledger}" | grep -q '"lane_from":"backlog"' || fail "expected lane.changed from backlog"
+  grep -q '"lane_to":"backlog"' < <(grep ':ledger:started"' "${ledger}") || fail "expected run.started to stay in backlog"
+  grep -q '"lane_from":"backlog"' < <(grep ':ledger:lane"' "${ledger}") || fail "expected lane.changed from backlog"
 }
 
 test_ai_ops_ledger_disabled_by_env() {
@@ -5096,7 +5096,7 @@ test_gate_failure_budget_stop_is_serialized_with_grant() {
     if ! grep -q 'State:[[:space:]]*[RSD]' "/proc/${grant_pid}/status" 2>/dev/null; then break; fi
     # Matches /proc fd symlink targets, which a glob cannot inspect.
     # shellcheck disable=SC2010
-    if ls -l "/proc/${grant_pid}/fd" 2>/dev/null | grep -q 'gate-failure-budget.lock'; then break; fi
+    if grep -q 'gate-failure-budget.lock' < <(ls -l "/proc/${grant_pid}/fd" 2>/dev/null); then break; fi
     sleep 0.1
   done
   sleep 0.5
@@ -5249,7 +5249,7 @@ test_optional_delegation_mode_releases_claude_parents() {
   assert_file_contains "${vault}/Tickets/${ticket}.md" '^status: done$'
   summary="$(find "${state}/runs/${ticket}" -name summary.edn -print | head -n 1)"
   assert_file_contains "${summary}" ':delegation-mode "optional"'
-  if find "${state}/runs/${ticket}" -name delegation.json | grep -q .; then
+  if grep -q . < <(find "${state}/runs/${ticket}" -name delegation.json); then
     echo 'optional mode must not create delegation evidence' >&2
     return 1
   fi
@@ -5296,10 +5296,10 @@ test_helper_update_keeps_notes_copy() {
   printf '\n## Notes\n%s\nnote about BOXP-993\n' "${copy}" >>"${board}"
   bb "${HELPER}" update BOXP-993 --vault "${vault}" --lane Ready --json >/dev/null
   [[ "$(grep -Fc '[[Tickets/BOXP-993|' "${board}")" == 2 ]] || fail 'expected two BOXP-993 copies'
-  sed -n '/^## Notes/,/^## /p' "${board}" | grep -Fxq -- "${copy}" || fail 'Notes copy missing'
+  grep -Fxq -- "${copy}" < <(sed -n '/^## Notes/,/^## /p' "${board}") || fail 'Notes copy missing'
   assert_file_contains "${board}" '^note about BOXP-993$'
-  sed -n '/^## Ready/,/^## In Progress/p' "${board}" | grep -Fq '[[Tickets/BOXP-993|' || fail 'Ready card missing'
-  if sed -n '/^## In Progress/,/^## Blocked/p' "${board}" | grep -Fq '[[Tickets/BOXP-993|'; then
+  grep -Fq '[[Tickets/BOXP-993|' < <(sed -n '/^## Ready/,/^## In Progress/p' "${board}") || fail 'Ready card missing'
+  if grep -Fq '[[Tickets/BOXP-993|' < <(sed -n '/^## In Progress/,/^## Blocked/p' "${board}"); then
     fail 'In Progress card remains'
   fi
   rm -rf "${tmp}"
@@ -5544,7 +5544,7 @@ test_todo_post_move_recheck() {
   else
     assert_file_contains "${ledger}" '"lane_to":"ready"'
     assert_file_not_contains "${ledger}" '"lane_to":"done"'
-    [[ ! -d "${state}/outbox/pending" ]] || ! find "${state}/outbox/pending" -type f | grep -q . || fail 'held run emitted a Task Board wake event'
+    [[ ! -d "${state}/outbox/pending" ]] || ! grep -q . < <(find "${state}/outbox/pending" -type f) || fail 'held run emitted a Task Board wake event'
   fi
   assert_file_contains "${state}/continuation-budget.edn" 'BOXP-982'
 }
@@ -6501,7 +6501,7 @@ test_workspace_reuse_interplay() {
     run_prune "$tmp/vault" "$tmp/state" >"$tmp/p2"
   [[ ! -e "$ws/BOXP-907/20200101T000000Z" ]] || fail 'emptied old run was not reclaimed'
   [[ "$(git -C "$new" rev-parse HEAD)" == "$(git -C "$tmp/source" rev-parse HEAD)" ]] || fail 'prune damaged the reused worktree'
-  git -C "$tmp/source" worktree list --porcelain | grep -Fq "$new" || fail 'worktree entry lost'
+  grep -Fq "$new" < <(git -C "$tmp/source" worktree list --porcelain) || fail 'worktree entry lost'
 
   # Verified dist is dropped on a public change unless disabled or unknown.
   local dist_case
@@ -7321,8 +7321,8 @@ test_generated_reclaim_retained_done_latest() {
   [[ -d "${state}/workspaces/BOXP-638/${run}" ]] || fail 'held run deleted'
   assert_file_contains "${state}/metrics/workspace-capacity.edn" ':basis :retained-done-latest'
   assert_file_contains "${state}/metrics/outside-copy-reclaim-ledger.tsv" 'artifact.bin'
-  grep ':kind :outside-copy' "${state}/metrics/workspace-capacity.edn" | grep -q ':basis :retained-done-latest' || fail 'outside-copy reclaim of a retained Done latest run lacks its basis'
-  grep ':generated-reclaim-summary' "${state}/metrics/workspace-capacity.edn" | tail -1 | grep -q ':retained-done-latest-allocated-bytes' || fail 'summary lacks the retained-done bytes'
+  grep -q ':basis :retained-done-latest' < <(grep ':kind :outside-copy' "${state}/metrics/workspace-capacity.edn") || fail 'outside-copy reclaim of a retained Done latest run lacks its basis'
+  grep -q ':retained-done-latest-allocated-bytes' < <(grep ':generated-reclaim-summary' "${state}/metrics/workspace-capacity.edn" | tail -1) || fail 'summary lacks the retained-done bytes'
   unset CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE CODEX_TASK_BOARD_GENERATED_RECLAIM
 }
 

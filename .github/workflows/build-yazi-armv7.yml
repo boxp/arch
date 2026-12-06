@@ -104,7 +104,7 @@ jobs:
           D=target/armv7-unknown-linux-gnueabihf/release
           for b in yazi ya; do
             test -f "$D/$b" || { echo "::error::$b がビルドされていない"; exit 1; }
-            file "$D/$b" | tee /dev/stderr | grep -q "ELF 32-bit LSB.*ARM" ||
+            grep -q "ELF 32-bit LSB.*ARM" < <(file "$D/$b" | tee /dev/stderr) ||
               { echo "::error::$b が armv7 バイナリになっていない"; exit 1; }
             # 🚨 実機の glibc は 2.36。それより新しい要求が残っていたら弾く。
             hi=$(strings "$D/$b" | grep -oE "GLIBC_2\.[0-9]+" | sort -uV | tail -1)

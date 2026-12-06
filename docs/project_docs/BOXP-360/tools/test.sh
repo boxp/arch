@@ -1301,7 +1301,7 @@ bb -e '
 tmp_in=$(mktemp -d)
 trap 'rm -rf "$tmp" "$tmp_in"' EXIT
 for case in no-root empty-tickets no-outbox; do
-  rm -rf "$tmp_in/root" "$tmp_in/vault"
+  rm -rf "${tmp_in:?}/root" "${tmp_in:?}/vault"
   case $case in
     no-root)
       mkdir -p "$tmp_in/vault/Tickets"

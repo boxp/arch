@@ -95,7 +95,7 @@ wait_nodes() { # $1 = Ready status to wait for (True|Unknown), $2 = timeout seco
   while :; do
     local st
     st=$(k get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{" "}{end}' 2>/dev/null || true)
-    if [ -n "${st}" ] && ! echo "${st}" | tr ' ' '\n' | grep -v '^$' | grep -qv "^${want}$"; then
+    if [ -n "${st}" ] && ! grep -qv "^${want}$" < <(echo "${st}" | tr ' ' '\n' | grep -v '^$'); then
       echo "[$(ts)] all nodes Ready=${want}: ${st}"
       return 0
     fi
