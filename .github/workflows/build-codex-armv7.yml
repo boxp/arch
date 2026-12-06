@@ -403,7 +403,7 @@ jobs:
           D=target/armv7-unknown-linux-gnueabihf/release
           for b in codex codex-code-mode-host; do
             test -f "$D/$b" || { echo "::error::$b がビルドされていない"; exit 1; }
-            grep -q "ELF 32-bit LSB.*ARM" < <(file "$D/$b" | tee /dev/stderr) ||
+            file "$D/$b" | tee /dev/stderr | grep -q "ELF 32-bit LSB.*ARM" ||
               { echo "::error::$b が armv7 バイナリになっていない"; exit 1; }
             # 🚨 実機の glibc は 2.36。それより新しい要求が残っていたら弾く。
             #    既定イメージ (2.39) でビルドすると実機で起動できず、27 分の
