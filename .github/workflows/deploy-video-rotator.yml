@@ -1,15 +1,35 @@
 name: Deploy Video Rotator
 
+# apps/video-rotator 本番（https://video-rotator.b0xp.io/、公開・Access なし）のビルドと配備。
+# BOXP-1073: 配備先を Cloudflare Pages project boxp-video-rotator から Workers Static Assets の
+#   Worker boxp-video-rotator（route video-rotator.b0xp.io/*、workers.dev と preview URL は無効）へ移した。
+# - PR: build と検査のみ（secret なし）。
+# - main push / workflow_dispatch(main): build → 配信中の version を記録 → 配備 → 読み返し。
+#   実 URL が Worker から新しい build を返さなければ前の version へ戻す（初回は route を消して Pages へ戻す）。
+# - 旧 Pages project boxp-video-rotator は custom domain と DNS ごと切り戻し先として残し、ここからは配備しない。
+#   手動の確認・戻し・Pages への切り戻しは promote-video-rotator-production.yml。
 on:
   push:
     branches: [main]
     paths:
       - 'apps/video-rotator/**'
+      - '.github/workflows/deploy-video-rotator.yml'
+      - 'scripts/workers-site.sh'
+      - 'scripts/workers-headers.sh'
   pull_request:
     paths:
       - 'apps/video-rotator/**'
       - '.github/workflows/deploy-video-rotator.yml'
+      - 'scripts/workers-site.sh'
+      - 'scripts/workers-headers.sh'
   workflow_dispatch: {}
+
+permissions: {}
+
+# main の配備は push 順に 1 本ずつ流す（古い commit が最後に本番へ出ないように）。
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('deploy-video-rotator-pr-{0}', github.ref) || 'deploy-video-rotator-main' }}
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -17,7 +37,11 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      deployments: write
+    env:
+      PRODUCTION_WORKER: boxp-video-rotator
+      PRODUCTION_URL: https://video-rotator.b0xp.io
+      PRODUCTION_ROUTE: video-rotator.b0xp.io/*
+      DEPLOY: ${{ github.event_name != 'pull_request' && github.repository == 'boxp/arch' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,14 +55,89 @@ jobs:
         working-directory: apps/video-rotator
         run: npm ci
 
-      - name: Build
+      # BOXP-1073: the Pages deploy of 792acf1 once produced a CSS bundle missing one rule while every other
+      # build of the same commit (local, PR, dev, the re-run) did not. Build twice and refuse to ship
+      # when the two builds differ, so the previous version keeps serving instead of a broken bundle.
+      - name: Build twice and require identical output
         working-directory: apps/video-rotator
-        run: npm run build
+        run: |
+          set -euo pipefail
+          npm run build
+          first="${RUNNER_TEMP}/video-rotator-first-build"
+          rm -rf "$first"
+          cp -R dist "$first"
+          npm run build
+          if ! diff -r "$first" dist; then
+            echo "FAIL two builds of the same commit differ; not deploying" >&2
+            exit 1
+          fi
+          test -s dist/index.html
+          grep -q 'Cross-Origin-Embedder-Policy: require-corp' dist/_headers
+          grep -q 'Cross-Origin-Opener-Policy: same-origin' dist/_headers
+          if [ -n "$(find dist -type l -print -quit)" ]; then
+            echo "FAIL the build contains symlinks" >&2
+            exit 1
+          fi
 
-      - name: Deploy to Cloudflare Pages
-        if: github.event_name != 'pull_request'
-        working-directory: apps/video-rotator
-        run: npx wrangler pages deploy dist --project-name boxp-video-rotator
+      # Pages added two headers by itself; Workers Static Assets does not, so keep them explicitly.
+      - name: Keep the headers Pages used to add
+        run: scripts/workers-headers.sh apps/video-rotator/dist/_headers
+
+      - name: Record the production version to restore on failure
+        id: production
+        if: env.DEPLOY == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: scripts/workers-site.sh record "$PRODUCTION_WORKER"
+
+      # video-rotator.b0xp.io is served by the Worker through a zone route. The Pages project
+      # boxp-video-rotator keeps its custom domain and last deployment; removing the route falls back to it.
+      - name: Deploy to Workers Static Assets (production)
+        if: env.DEPLOY == 'true'
+        working-directory: apps/video-rotator
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: >-
+          npx wrangler deploy
+          --config wrangler.workers.jsonc
+          --env production
+          --message "production main@${GITHUB_SHA}"
+
+      # The Worker must have no other URL, own the route and actually answer (not Pages), with COOP/COEP
+      # (ffmpeg.wasm needs SharedArrayBuffer) and the new build. A failure goes back to the previous version,
+      # or on the first deploy removes the route (back to Pages).
+      - name: Read back and verify the live production site
+        if: env.DEPLOY == 'true'
+        env:
+          PREVIOUS_VERSION: ${{ steps.production.outputs.previous_version }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          isolated() {
+            local headers
+            headers=$(curl -sS -m 20 -o /dev/null -D - -H 'Cache-Control: no-cache' "${PRODUCTION_URL}/") || return 1
+            if ! grep -qi '^cross-origin-opener-policy: same-origin' <<<"$headers" ||
+              ! grep -qi '^cross-origin-embedder-policy: require-corp' <<<"$headers"; then
+              echo "FAIL ${PRODUCTION_URL}/ lacks COOP/COEP" >&2
+              return 1
+            fi
+          }
+          ok=0
+          if scripts/workers-site.sh private "$PRODUCTION_WORKER" "$PRODUCTION_ROUTE"; then
+            for _ in 1 2 3 4 5 6; do
+              if scripts/workers-site.sh served "$PRODUCTION_WORKER" "${PRODUCTION_URL}/" && isolated; then ok=1; break; fi
+              sleep 10
+            done
+          fi
+          if [ "$ok" != 1 ]; then
+            if [ -n "$PREVIOUS_VERSION" ]; then
+              scripts/workers-site.sh rollback "$PRODUCTION_WORKER" "$PREVIOUS_VERSION" || echo "rollback to $PREVIOUS_VERSION FAILED; run promote rollback by hand" >&2
+            else
+              scripts/workers-site.sh fallback "$PRODUCTION_WORKER" "$PRODUCTION_ROUTE" || echo "route removal FAILED; run promote pages-fallback by hand" >&2
+            fi
+            exit 1
+          fi
+          scripts/workers-site.sh verify "$PRODUCTION_WORKER" "${PRODUCTION_URL}/" apps/video-rotator/dist "$PREVIOUS_VERSION" "$PRODUCTION_ROUTE"

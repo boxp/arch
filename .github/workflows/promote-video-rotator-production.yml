@@ -1,0 +1,72 @@
+name: Inspect or roll back video-rotator production
+
+# BOXP-1073: production video-rotator.b0xp.io is the Worker boxp-video-rotator (route video-rotator.b0xp.io/*).
+#   inspect        – print the serving version and read back that the Worker has no other URL.
+#   rollback       – serve an earlier version of the Worker at 100%.
+#   pages-fallback – remove the route so video-rotator.b0xp.io is served by the kept Pages
+#                    project boxp-video-rotator again (its last deployment). Then revert the deploy workflow
+#                    so later merges deploy to Pages.
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Inspect current production, roll back the Worker, or fall back to Pages
+        required: true
+        default: inspect
+        type: choice
+        options: [inspect, rollback, pages-fallback]
+      rollback_version_id:
+        description: Earlier Worker version id (required for rollback)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: video-rotator-production
+  cancel-in-progress: false
+
+jobs:
+  operate:
+    if: github.repository == 'boxp/arch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      OPERATION: ${{ inputs.operation }}
+      ROLLBACK_VERSION: ${{ inputs.rollback_version_id }}
+      PRODUCTION_WORKER: boxp-video-rotator
+      PRODUCTION_ROUTES: video-rotator.b0xp.io/*
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Inspect production
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          read -ra routes <<<"$PRODUCTION_ROUTES"
+          scripts/workers-site.sh record "$PRODUCTION_WORKER"
+          [ "$OPERATION" = pages-fallback ] || scripts/workers-site.sh private "$PRODUCTION_WORKER" "${routes[@]}"
+
+      - name: Roll back the Worker
+        if: inputs.operation == 'rollback'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: scripts/workers-site.sh rollback "$PRODUCTION_WORKER" "$ROLLBACK_VERSION"
+
+      - name: Fall back to Pages
+        if: inputs.operation == 'pages-fallback'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          read -ra routes <<<"$PRODUCTION_ROUTES"
+          scripts/workers-site.sh fallback "$PRODUCTION_WORKER" "${routes[@]}"
