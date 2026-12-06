@@ -229,9 +229,14 @@ def run(args):
         cleanup(args.sock, seccomp_path)
         return 125
     port_n = int(port)
-    threading.Thread(target=serve,
-                     args=(outer, lambda: socket.create_connection((host, port_n), timeout=30)),
-                     daemon=True).start()
+
+    def connect_upstream():
+        # The timeout only bounds the connect: a cold prefill can send nothing
+        # for minutes, so reads must block without a timeout.
+        s = socket.create_connection((host, port_n), timeout=30)
+        s.settimeout(None)
+        return s
+    threading.Thread(target=serve, args=(outer, connect_upstream), daemon=True).start()
     _, status = os.waitpid(child, 0)
     cleanup(args.sock, seccomp_path)
     return exit_code(status)
