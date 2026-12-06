@@ -6409,8 +6409,12 @@
   (into {} (for [{:keys [path]} (:repo-worktrees workspace) :when path]
              [path (str/trim (:out @(p/process ["git" "-C" path "rev-parse" "HEAD"] {:out :string :err :string})))])))
 
-(defn localllm-coder-diff! [workspace base-shas patch-path]
-  (let [parts (for [{:keys [repo path]} (:repo-worktrees workspace) :when path]
+(defn localllm-coder-capture-diff
+  "Each repo's diff against the base, in memory only (nothing is written), so
+  the runner can check the volume's reserve before the patch lands (BOXP-1093
+  spec 閉じ込め 6 後処理)."
+  [workspace base-shas]
+  (vec (for [{:keys [repo path]} (:repo-worktrees workspace) :when path]
                 (let [git (fn [args] @(p/process (into ["git" "-C" path] args) {:out :string :err :string}))
                       base (get base-shas path "HEAD")
                       head (str/trim (:out (git ["rev-parse" "HEAD"])))
@@ -6427,9 +6431,17 @@
                     (throw (ex-info "Failed to capture workspace diff" {:repo repo})))
                   {:repo repo :stat (:out stat) :status (:out status) :base base :head head
                    :committed? (and (not= "HEAD" base) (not= base head))
-                   :patch (str "# Repository: " repo "\n" (:out diff) (apply str (map :out extra)))}))]
-    (spit (str patch-path) (apply str (map :patch parts)))
-    (mapv #(select-keys % [:repo :stat :status :base :head :committed?]) parts)))
+                   :patch (str "# Repository: " repo "\n" (:out diff) (apply str (map :out extra)))}))))
+
+(defn localllm-coder-patch-bytes [parts]
+  (reduce + 0 (map #(count (.getBytes ^String (:patch %) "UTF-8")) parts)))
+
+(defn localllm-coder-write-patch! [parts patch-path]
+  (spit (str patch-path) (apply str (map :patch parts)))
+  (mapv #(select-keys % [:repo :stat :status :base :head :committed?]) parts))
+
+(defn localllm-coder-diff! [workspace base-shas patch-path]
+  (localllm-coder-write-patch! (localllm-coder-capture-diff workspace base-shas) patch-path))
 
 ;; After the patch is saved the worktree goes back to its base SHA (codex
 ;; review P2): the patch in the run dir is the artifact, and a dirty checkout or
@@ -6441,7 +6453,7 @@
   (vec (for [{:keys [repo path]} (:repo-worktrees workspace) :when path
              :let [git (fn [& args] @(p/process (into ["git" "-C" path] args) {:out :string :err :string}))
                    base (get base-shas path "HEAD")
-                   steps [(git "reset" "-q" "--hard" base) (git "clean" "-q" "-fd")]
+                   steps [(git "reset" "-q" "--hard" base) (git "clean" "-q" "-ffdx")]
                    branch (str/trim (:out (git "symbolic-ref" "-q" "HEAD")))
                    logs (cons "logs/HEAD" (when-not (str/blank? branch) [(str "logs/" branch)]))
                    truncated? (every? (fn [log]
@@ -6451,6 +6463,27 @@
                                                (try (when (fs/exists? f) (spit f "")) true (catch Exception _ false)))))
                                       logs)]]
          {:repo repo :ok? (and truncated? (every? #(zero? (:exit %)) steps))})))
+
+;; BOXP-1093 spec 閉じ込め 6 (後処理): ignored files never go into the patch, so
+;; the model's build output is removed before the runner measures the volume
+;; and writes the patch / git objects (codex review P0: `clean -fd` left it).
+(defn localllm-coder-drop-ignored! [workspace]
+  (vec (for [{:keys [repo path]} (:repo-worktrees workspace) :when path
+             :let [r @(p/process ["git" "-C" path "-c" "core.fsmonitor=false" "clean" "-q" "-ffdX"] {:out :string :err :string})]]
+         {:repo repo :ok? (zero? (:exit r))})))
+
+(defn localllm-coder-post-reserve
+  "nil when the runner's own post-processing fits: the patch file plus the git
+  objects of its commit (at most twice the patch) must still leave the disk
+  guard's soft reserve. An unmeasurable volume fails closed."
+  [{:keys [free-bytes free-inode-percent]} patch-bytes {:keys [reserve-bytes reserve-inode-percent]}]
+  (cond
+    (or (nil? free-bytes) (nil? free-inode-percent))
+    {:category "post-fs-reserve-unknown" :detail "free space or inodes of the volume could not be measured"}
+    (or (< (- free-bytes (* 2 patch-bytes)) reserve-bytes) (< free-inode-percent reserve-inode-percent))
+    {:category "post-fs-reserve-short"
+     :detail (str "free-bytes=" free-bytes " patch-bytes=" patch-bytes " reserve-bytes=" reserve-bytes
+                  " free-inode-percent=" free-inode-percent " reserve-inode-percent=" reserve-inode-percent)}))
 
 ;; Continuation (BOXP-367 codex review): every run starts from a fresh
 ;; worktree and the change only lives in the run dir patch, so a later run of
@@ -6589,7 +6622,7 @@
    "--no-session" "--no-extensions" "--no-skills" "--no-mcp"
    "--no-prompt-templates" "--thinking" "off"])
 
-(declare prune-setting parse-bounded-long)
+(declare prune-setting parse-bounded-long disk-guard-measure)
 
 (defn localllm-coder-fs-limits
   "BOXP-1093 spec 閉じ込め 6: the model writes to the runner's volume, so the
@@ -7011,22 +7044,32 @@
           parsed (localllm-coder-events (if (fs/exists? events-path) (str/split-lines (slurp (str events-path))) []))
           fallback? (or (empty? (:models-seen parsed))
                         (boolean (some #(not= model %) (:models-seen parsed))))
-          _ (when fs-stop (doseq [f [events-path stderr-path]] (localllm-coder-truncate-file! f 1048576)))
-          result (if (or (seq tampered) fs-stop) "blocked" (localllm-coder-result exit (result-marker (:last-message parsed)) fallback?))
+          ;; BOXP-1093 spec 閉じ込め 6 (後処理): once the sandbox is empty, what the
+          ;; model left on the shared volume is removed or bounded before the
+          ;; runner writes anything: pr.md is read, home / tmp deleted, its logs
+          ;; cut to 1 MiB and ignored build output cleaned from the worktrees.
+          pr-md (when (and (:ok? sandbox-empty) (not fs-stop)) (localllm-coder-read-pr-md (fs/path home "pr.md")))
+          _ (when (:ok? sandbox-empty)
+              (doseq [d [home tmp]] (try (fs/delete-tree d) (catch Exception _ nil)))
+              (doseq [f [events-path stderr-path]] (localllm-coder-truncate-file! f 1048576))
+              (localllm-coder-drop-ignored! workspace))
           ;; No patch when the restore failed, so the next run still picks the
           ;; earlier complete patch instead of this run's partial state.
-          diff-stat (when (and (:ok? restore) (:ok? sandbox-empty) (not fs-stop)) (localllm-coder-diff! workspace base-shas patch-path))
+          parts (when (and (:ok? restore) (:ok? sandbox-empty) (not fs-stop)) (localllm-coder-capture-diff workspace base-shas))
+          ;; The patch and the runner's commit must still leave the reserve.
+          post-stop (when parts (localllm-coder-post-reserve (disk-guard-measure) (localllm-coder-patch-bytes parts) (localllm-coder-fs-limits)))
+          result (if (or (seq tampered) fs-stop post-stop) "blocked" (localllm-coder-result exit (result-marker (:last-message parsed)) fallback?))
+          diff-stat (when (and parts (not post-stop)) (localllm-coder-write-patch! parts patch-path))
           ;; BOXP-1093: the runner, not pi, commits / pushes / opens the PR.
           publish (when (and (= "owner-acceptance" result) diff-stat (not (:shutdown? execution))
                              (localllm-coder-publish-enabled?))
-                    (let [pr-md (localllm-coder-read-pr-md (fs/path home "pr.md"))]
-                      (try (localllm-coder-publish-as-owner!
-                            ticket-id lock
-                            #(localllm-coder-publish! localllm-coder-sh
-                                                      {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
-                                                       :diff-stat diff-stat :run-dir dir :pr-md pr-md}))
-                           (catch Exception e [{:repo "*" :ok? false :category "publish-failed"
-                                                :detail (sanitize-blocker-reason (.getMessage e))}]))))
+                    (try (localllm-coder-publish-as-owner!
+                          ticket-id lock
+                          #(localllm-coder-publish! localllm-coder-sh
+                                                    {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
+                                                     :diff-stat diff-stat :run-dir dir :pr-md pr-md}))
+                         (catch Exception e [{:repo "*" :ok? false :category "publish-failed"
+                                              :detail (sanitize-blocker-reason (.getMessage e))}])))
           ;; Model-supplied PR URLs never stand in for the runner's own.
           last-message (cond
                          (not (:ok? sandbox-empty))
@@ -7035,23 +7078,24 @@
                          fs-stop
                          (str (:last-message parsed) "\n" (:category fs-stop) ": " (:detail fs-stop)
                               "\n共有ボリュームの容量予算を超えた（または余裕が無い）ため閉じ込めを止め、patch 作成・公開をしません。\n")
+                         post-stop
+                         (str (:last-message parsed) "\n" (:category post-stop) ": " (:detail post-stop)
+                              "\npatch と commit を書くと共有ボリュームの予備を割るため、patch 作成・公開をせず worktree を戻します。\n")
                          (seq tampered)
                          (str (:last-message parsed) "\nworktree-git-tampered: " (str/join ", " tampered)
                               " の .git が書き換えられたため元に戻し、公開しません。\n")
                          (= "owner-acceptance" result)
                          (localllm-coder-publish-message (:last-message parsed) publish (str patch-path))
                          :else (:last-message parsed))
-          cleanup (when (or diff-stat (= "sandbox-fs-budget-exceeded" (:category fs-stop)))
-                    (localllm-coder-reset! workspace base-shas))
-          ;; pr.md is read; nothing of the model's home / tmp stays on the volume.
-          _ (when (:ok? sandbox-empty)
-              (doseq [d [home tmp]] (try (fs/delete-tree d) (catch Exception _ nil))))
+          ;; Every result goes back to the base (tracked, untracked and ignored
+          ;; files, nested repos); the patch in the run dir is the only artifact.
+          cleanup (when (:ok? sandbox-empty) (localllm-coder-reset! workspace base-shas))
           finished-at (now-str)
           evidence {:model model :provider provider :base-url base-url :router-readback readback :base-sync base-sync :restore restore
                     :models-seen (:models-seen parsed) :fallback? fallback? :started-at started-at
                     :finished-at finished-at :elapsed-ms (- (System/currentTimeMillis) start-ms)
                     :exit exit :idle-timeout? (boolean (:idle-timeout? execution)) :diff-stat diff-stat :cleanup cleanup
-                    :sandbox (select-keys sandbox [:ok? :category :upstream]) :sandbox-empty sandbox-empty :fs-stop fs-stop
+                    :sandbox (select-keys sandbox [:ok? :category :upstream]) :sandbox-empty sandbox-empty :fs-stop fs-stop :post-stop post-stop
                     :tampered tampered :publish publish
                     :patch-path (str patch-path) :result result}]
       (spit (str last-path) last-message)
@@ -7062,7 +7106,7 @@
         (mark-run! ticket-id run (if (= "blocked" result) :failed :succeeded)
                    {:action action :agent agent :lane lane :exit-code exit :idle-timeout? (:idle-timeout? execution)
                     :result result :finished-at finished-at
-                    :category (or (:category readback) (when-not (:ok? sandbox-empty) (:category sandbox-empty)) (:category fs-stop)
+                    :category (or (:category readback) (when-not (:ok? sandbox-empty) (:category sandbox-empty)) (:category fs-stop) (:category post-stop)
                                   (when (seq tampered) "worktree-git-tampered"))}))
       {:exit exit :result result :run-id run :dir (str dir) :last-message last-message
        :idle-timeout? (boolean (:idle-timeout? execution)) :shutdown? (boolean (:shutdown? execution))})))
@@ -18133,6 +18177,72 @@
                   (str/includes? (:out (git "log" "-g" "--format=%H" "HEAD")) model-sha)
                   (boolean (re-find #"\+b" (slurp patch)))])
                [[{:repo "t/r" :ok? true}] "" true false true]]
+              ;; BOXP-1093 spec 閉じ込め 6 (後処理): ignored build output, nested
+              ;; repos and untracked files of the model never stay on the volume.
+              ["coder reset removes ignored output and nested repos"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo ".gitignore")) "build/\n")
+                     _ (git "add" ".gitignore")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ (fs/create-dirs (fs/path repo "build"))
+                     _ (spit (str (fs/path repo "build" "big.bin")) "x")
+                     _ (fs/create-dirs (fs/path repo "nested"))
+                     _ @(p/process ["git" "-C" (str (fs/path repo "nested")) "init" "-q"])
+                     _ (spit (str (fs/path repo "nested" "n.txt")) "n")
+                     _ (spit (str (fs/path repo "u.txt")) "u")
+                     r (localllm-coder-reset! ws bases)]
+                 [r (mapv #(fs/exists? (fs/path repo %)) ["build" "nested" "u.txt" ".gitignore"])])
+               [[{:repo "t/r" :ok? true}] [false false false true]]]
+              ["coder drop-ignored keeps commit candidates and removes ignored output"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo ".gitignore")) "build/\n")
+                     _ (git "add" ".gitignore")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     _ (fs/create-dirs (fs/path repo "build"))
+                     _ (spit (str (fs/path repo "build" "big.bin")) "x")
+                     _ (spit (str (fs/path repo "u.txt")) "u")
+                     r (localllm-coder-drop-ignored! ws)]
+                 [r (mapv #(fs/exists? (fs/path repo %)) ["build" "u.txt"])])
+               [[{:repo "t/r" :ok? true}] [false true]]]
+              ;; Post-processing (patch file + git objects of the runner's commit,
+              ;; at most twice the patch) must leave the disk guard's reserve.
+              ["coder post reserve: enough room"
+               (localllm-coder-post-reserve {:free-bytes 1000 :free-inode-percent 10} 100 {:reserve-bytes 800 :reserve-inode-percent 4})
+               nil]
+              ["coder post reserve: patch would eat the reserve"
+               (:category (localllm-coder-post-reserve {:free-bytes 1000 :free-inode-percent 10} 101 {:reserve-bytes 800 :reserve-inode-percent 4}))
+               "post-fs-reserve-short"]
+              ["coder post reserve: inode reserve"
+               (:category (localllm-coder-post-reserve {:free-bytes 1000 :free-inode-percent 3} 0 {:reserve-bytes 0 :reserve-inode-percent 4}))
+               "post-fs-reserve-short"]
+              ["coder post reserve: unmeasurable volume fails closed"
+               (mapv #(:category (localllm-coder-post-reserve % 0 {:reserve-bytes 0 :reserve-inode-percent 0}))
+                     [{:free-bytes nil :free-inode-percent 50} {:free-bytes 10 :free-inode-percent nil}])
+               ["post-fs-reserve-unknown" "post-fs-reserve-unknown"]]
+              ["coder capture-diff writes nothing; write-patch! does"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo "a.txt")) "a\n")
+                     _ (git "add" "a.txt")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ (spit (str (fs/path repo "a.txt")) "b\n")
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     parts (localllm-coder-capture-diff ws bases)
+                     before (fs/exists? patch)
+                     bytes (localllm-coder-patch-bytes parts)
+                     stat (localllm-coder-write-patch! parts patch)]
+                 [before (pos? bytes) (= bytes (count (.getBytes (slurp patch) "UTF-8"))) (mapv :repo stat)])
+               [false true true ["t/r"]]]
               ["coder restore without previous patch" (localllm-coder-restore! {:repo-worktrees []} nil) {:ok? true}]
               ["coder env allowlist" (localllm-coder-base-env {"PATH" "/usr/bin" "GH_TOKEN" "x" "AWS_PROFILE" "p" "KUBECONFIG" "k" "HOME" "/home/boxp" "ANTHROPIC_API_KEY" "a"} "/run/h")
                {"PATH" "/usr/bin" "HOME" "/run/h" "PI_OFFLINE" "1" "CODEX_HOME" "/run/h/.codex" "CLAUDE_CONFIG_DIR" "/run/h/.claude"}]
