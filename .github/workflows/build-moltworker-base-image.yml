@@ -24,7 +24,7 @@ jobs:
         id: upstream
         run: |
           ref="$(tr -d '[:space:]' < docker/moltworker/UPSTREAM_REF)"
-          if ! echo "$ref" | grep -qE '^[0-9a-f]{40}$'; then
+          if ! grep -qE '^[0-9a-f]{40}$' < <(echo "$ref"); then
             echo "ERROR: UPSTREAM_REF must be a 40-char hex SHA, got: $ref" >&2
             exit 1
           fi
