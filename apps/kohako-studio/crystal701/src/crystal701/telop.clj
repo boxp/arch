@@ -1,6 +1,6 @@
 (ns crystal701.telop
   "BOXP-944: コハコの便り。仕様は vault crystal701-clock-spec §7（BOXP-1069 §7.9 で流れる文から静止の札に替えた）。副作用なし。
-  外のニュースの候補（§7.8）・Sol の返事の検査（§7.9.2）・書くかの判断（plan）・交互をするかの判断（mode）・面の時刻表・札の面の重ね絵。"
+  外のニュースの候補（§7.8）・Sol の返事の検査（§7.9.2）・書くかの判断（plan）・札を出すかの判断（mode、§7.10.2）・札の面の重ね絵。"
   (:require [clojure.string :as str]
             [crystal701.view :as v])
   (:import [java.time Instant]))
@@ -25,11 +25,9 @@
   (reduce + 0 (map #(cond (< (int %) 128) (get adv % 100) (half %) 50 :else 100) (str s))))
 
 (def layout
-  "札の面・返事待ちの面の配置と秒数（spec §7.9.3・§7.9.4、全部 r≤165）。幅の上限は 1/100 字ぶん。"
+  "札の面の配置（spec §7.9.3、全部 r≤165）。幅の上限は 1/100 字ぶん。"
   {:line1-y 296 :line1-fs 15 :name-y 325 :name-fs 24 :name-fs-small 20 :what-y 351 :what-fs 20 :note-y 373 :note-fs 14
-   :reply-y 322 :reply-fs 20 :count-y 362 :count-fs 34 :none-fs 24
-   :name-wide 1100 :name-max 1300 :what-max 1100 :note-max 1300
-   :card-sec 20 :reply-sec 6 :quota-sec 10})
+   :name-wide 1100 :name-max 1300 :what-max 1100 :note-max 1300})
 
 ;; ---------- 外のニュースの候補（§7.8.2、BOXP-1023） ----------
 
@@ -239,7 +237,7 @@
               (:note-dropped r) (assoc :note-dropped (:note-dropped r)))
             (merge {:status :failed :reason (:reason r) :at now} before)))))))
 
-;; ---------- 交互をするか（§7.5・§7.9.3） ----------
+;; ---------- 札を出すか（§7.10.2） ----------
 
 (defn- card? [{:keys [card feed item-at]}]
   (and (map? card) (every? #(string? (% card)) [:kind :name :what])
@@ -247,15 +245,14 @@
        (contains? feeds feed) (integer? item-at)))
 
 (defn mode
-  "{:current :t0 :blind（いま計測も投影も取れない）} → nil（交互しない）か {:line1 :grey :card}。
-  札の形でない current（旧形式＝見出しと文だけ、を含む）は交互しない（§7.9.6）。"
-  [{:keys [current t0 blind]}]
+  "{:current :t0} → nil（時計だけ）か {:line1 :grey :card}（時計と札）。spec §7.10.2。
+  札の形でない current（旧形式＝見出しと文だけ、を含む）は出さない（§7.9.6）。欠測の条件は無い（計測も投影も読まない）。"
+  [{:keys [current t0]}]
   (when (and (<= 7 (jst-hour t0) 23)
              (= :ok (:status current))
              (integer? (:slot current)) (integer? (:created current))
              (>= t0 (:slot current))
-             (card? current)
-             (not blind))
+             (card? current))
     (let [age (- t0 (:created current))
           base {:card (:card current)
                 :line1 (str (get-in current [:card :kind]) " ・ " (get-in feeds [(:feed current) :label]) " " (date-label (:item-at current)))}]
@@ -264,52 +261,7 @@
         (and (integer? (:checked current)) (<= (- t0 (:checked current)) fresh-sec) (<= age keep-sec)) (assoc base :grey true)
         :else nil))))
 
-(defn pending-count
-  "投影（kohako-board/v1 の生データ）の Blocked・担当 boxp の票数。数えられなければ nil。"
-  [data]
-  (when (and (map? data) (= "kohako-board/v1" (get data "schema"))
-             (integer? (get data "total")) (sequential? (get data "items"))
-             (every? map? (get data "items")))
-    (let [items (get data "items")
-          truncated? (< (count items) (get data "total"))
-          after-blocked? (some #(#{"Ready" "Waiting" "Done"} (get % "lane")) items)]
-      (when (or (not truncated?) after-blocked?)
-        (count (into #{} (comp (filter #(and (= "Blocked" (get % "lane")) (= "boxp" (get % "assignee"))))
-                               (map #(get % "id")))
-                     items))))))
-
-(defn faces
-  "1 周の便りの面（§7.9.4）: 札 20 秒、返事待ちを数えられた時は続けて返事待ちの面 6 秒。"
-  [reply-count]
-  (cond-> [{:kind :card :sec (:card-sec layout)}]
-    reply-count (conj {:kind :reply :count reply-count :sec (:reply-sec layout)})))
-
-;; ---------- 面の時刻表 ----------
-
-(defn news-deadline
-  "§7.5: 便りの 1 周が終わっていなければならない時刻（秒）= 差し替え swap-sec − 端末が「接続中」に変わり始める最大 lead-max 秒前。clock-sec は超えない。"
-  [clock-sec swap-sec lead-max]
-  (min clock-sec (- swap-sec lead-max)))
-
-(defn schedule
-  "便りの面の秒数の並び → 時計区間（clock-sec 秒）の面の割り付け [{:at 秒 :dur 秒 :face :quota|:telop :idx}]。
-  §7.5・§7.9.4: 0 秒から便りの 1 周（面 0..n-1 を間を空けずに続けて）→ 残り枠 10 秒 を繰り返す。
-  1 周は終わりが deadline（news-deadline）以前に収まる時だけ始め、それ以降は clock-sec まで残り枠。便りの面は切らない。"
-  [secs clock-sec deadline]
-  (let [q (:quota-sec layout)
-        run (reduce + secs)
-        quota (fn [at] {:at at :dur (min q (- clock-sec at)) :face :quota :idx nil})]
-    (loop [at 0 acc []]
-      (cond
-        (>= at clock-sec) acc
-        (<= (+ at run) (min clock-sec deadline))
-        (recur (+ at run q)
-               (-> acc
-                   (into (map (fn [i a d] {:at a :dur d :face :telop :idx i}) (range) (reductions + at secs) secs))
-                   (cond-> (< (+ at run) clock-sec) (conj (quota (+ at run))))))
-        :else (recur (+ at q) (conj acc (quota at)))))))
-
-;; ---------- 札の面・返事待ちの面の重ね絵（§7.9.3） ----------
+;; ---------- 札の面の重ね絵（§7.9.3・§7.10.1） ----------
 
 (defn- line [y fs fill s]
   (str "<text x=\"240\" y=\"" y "\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"" fs "\" fill=\"" fill "\">" (v/esc s) "</text>"))
@@ -324,21 +276,10 @@
   [d]
   (let [{:keys [line1-y line1-fs name-y what-y what-fs note-y note-fs]} layout
         {:keys [name what note]} (:card d)]
-    (str (v/frame d)
+    (str (v/frame (assoc d :band true))
          "<g text-anchor=\"middle\" filter=\"url(#sh)\">"
          (line line1-y line1-fs (if (:grey d) "#c9c2dc" "#f6d98f") (:line1 d))
          (line name-y (name-fs name) "#fff" name)
          (line what-y what-fs "#fff" what)
          (when note (line note-y note-fs "#c9c2dc" note))
-         "</g></svg>")))
-
-(defn reply-svg
-  "d = {:date :clock :count}。返事待ちは件数だけの別の面。"
-  [d]
-  (let [{:keys [reply-y reply-fs count-y count-fs none-fs]} layout
-        n (:count d)]
-    (str (v/frame d)
-         "<g text-anchor=\"middle\" filter=\"url(#sh)\">"
-         (line reply-y reply-fs "#fff" "ご主人さまの返事待ち")
-         (if (pos? n) (line count-y count-fs "#f6d98f" (str n "件")) (line count-y none-fs "#fff" "ありません"))
          "</g></svg>")))

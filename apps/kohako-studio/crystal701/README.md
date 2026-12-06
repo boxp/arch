@@ -1,20 +1,23 @@
-# crystal701 — Crystal701 に時計・runner の状態・残り枠を焼き込む（BOXP-888）
+# crystal701 — Crystal701 に時計とニュースの札を焼き込む（BOXP-888）
 
 Crystal701（480×480 の丸い動画再生機、golyat-4 の `usb3-port5`）に、待機動画 `kohako-idle-home.mp4` を下地として
-時計（JST・分まで）・日付・Opus／Fable／Codex の作業中件数と残り枠を重ねた動画を、10 分ごとに差し替えます。
+時計（JST・分まで）・日付と、ニュースの札（ある時だけ）を重ねた動画を、10 分ごとに差し替えます。
+
+2026-12-06 BOXP-1069 TD-01（本人の方針、spec §7.10）: Crystal701 に出すのは時計とニュースの札だけです。残り枠・作業件数・返事待ちは出しません（家の画面 kohako-home で見ます）。
+golyat-4 は利用枠の計測値も Task Board の投影も読みません。ニュースが無い・夜・古い時は時計だけです。
 
 - 仕様（現行）: Obsidian vault `Projects/kohako-home/crystal701-clock-spec.md`（spec index `crystal701-clock`）
 - 設計の経緯: vault `Projects/kohako-home/crystal701-status-clock-design-888.md`
-- 通常の家（`apps/kohako-studio` の web・bff）は変えません。データは家の BFF と同じ正本 2 つ（利用枠の計測値・Task Board 投影）を読み取りだけで使います。
+- 通常の家（`apps/kohako-studio` の web・bff）の枠表示・通知・承認は変えません。
 
 ## 構成
 
 | ファイル | 役割 |
 |---|---|
-| `src/crystal701/view.clj` | 値 → 表示（家の BFF `status.ts` と同じ判定）と重ね絵の SVG。副作用なし |
-| `src/crystal701/telop.clj` | コハコの便り（BOXP-944、spec §7）: 外のニュースの候補・Sol の返事の検査・書くか／交互するかの判断・面の時刻表・札の面と返事待ちの面の重ね絵（BOXP-1069、spec §7.9）。副作用なし |
+| `src/crystal701/view.clj` | 日付・時計・時刻割りと、時計だけの面・更新待ちの面の重ね絵の SVG。副作用なし |
+| `src/crystal701/telop.clj` | コハコの便り（BOXP-944、spec §7）: 外のニュースの候補・Sol の返事の検査・書くか／札を出すかの判断・札の面の重ね絵（BOXP-1069、spec §7.9・§7.10）。副作用なし |
 | `src/crystal701/update.clj` | 1 回の差し替え手順。端末の操作は渡された関数だけで行う |
-| `src/crystal701/main.clj` | golyat-4 での入口（取得・resvg・ffmpeg・sysfs/sudo の本物の端末操作） |
+| `src/crystal701/main.clj` | golyat-4 での入口（resvg・ffmpeg・sysfs/sudo の本物の端末操作） |
 | `test/` | 仕様の例の表から取った期待値のテストと、偽の端末で各段の失敗を列挙するテスト |
 | `systemd/` | 10 分ごとの timer（T0 の 2 分前に起動） |
 | 配備 | Ansible role `ansible/roles/crystal701_clock`（`ansible/playbooks/node-golyat-4.yml`、BOXP-906） |
@@ -41,10 +44,15 @@ ssh boxp@golyat-4 'CRYSTAL701_HOME=~/crystal701 ~/crystal701/bin/bb -cp ~/crysta
 ```
 
 - `run --no-device` は生成までで 701 に触れません。`run --seconds` は秒まで出す校正用です（開始遅れ δ の確認）。
-- 設定は `~/crystal701/config.edn`（`:quota-url` `:board-url` `:delta` など。既定は `main.clj` の `defaults`）。
+- 設定は `~/crystal701/config.edn`（`:delta` など。既定は `main.clj` の `defaults`。`:quota-url`・`:board-url` はもう使いません）。
+- 更新待ちの動画（`wait/wait.mp4`）は、絵の印 `wait/overlay.sha256` が今の絵と違う時に `run` が 1 度だけ作り直します（spec §7.10.3）。
 - 記録: `journalctl -u crystal701-clock`、`~/crystal701/state/last.edn`・`history.edn`（各段の時刻、`ready-sec` = 接続〜入替完了の秒）。
 
 ## コハコの便り（BOXP-944、spec §7）
+
+- 2026-12-06 BOXP-1069 TD-01 改訂（spec §7.10）: 画面は「時計だけ」か「時計と札」の 2 種類。札は時計区間（0〜760 秒）のあいだ出したままの静止で、返事待ちの面・残り枠の面・面の切り替え・締切 510 秒は無くした。
+  札を出す条件は 夜でない・`current.edn` が札の形の成功・作成から 90 分以内（確認があれば 3 時間まで灰）。記録 `history.edn` の `:telop` は `{:label :grey}` か `nil`。
+  以下の「札 20 秒 → 返事待ち → 残り枠」「交互」の記述は改訂前の記録。
 
 - 2026-12-06 BOXP-1069 改訂（spec §7.9、本人承認の案 B）: 便りは流さず、静止の札 1 枚にした。Sol の返事は `番号`・`種類`・`名前`・`出来事`・`補足`（任意）。
   札は 1 行目「種類 ・ 出典 M月D日」（出典と日付はここで決まった表から出す）、2 行目 名前（題にある名前をそのまま。11 字ぶんまで 24px、13 字ぶんまで 20px）、3 行目 出来事（11 字ぶん）、4 行目 補足（13 字ぶん。合わなければ補足だけ外す）。
