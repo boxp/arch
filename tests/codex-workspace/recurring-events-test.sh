@@ -230,7 +230,7 @@ description: Invalid cron token.
 enabled: true
 schedule:
   type: cron
-  value: "0 9 * JAN *"
+  value: "0 9 * JAN FOO *"
 time-zone: Asia/Tokyo
 lead-days: 1
 priority: medium
@@ -468,6 +468,91 @@ ticket-template:
 EVENT
 out="$(bb "${RUNNER}" --vault "${vault}" --today 2026-06-10 dry-run)"
 assert_contains "${out}" $'invalid	invalid-cron-range'
+assert_contains "${out}" 'schedule.value must be a valid 5-field cron'
+
+
+# BOXP-1092: cron の月・曜日フィールドは 3 文字英語名を使える
+# 既存シナリオのイベントと混ざらないよう、独立した一時 vault で検証する
+name_vault="${tmp}/cron-name-vault"
+mkdir -p "${name_vault}/Infrastructure/Recurring Events/Events" "${name_vault}/Tickets" "${name_vault}/Boards"
+printf '# Task Board\n\n## Backlog\n' >"${name_vault}/Boards/Task Board.md"
+write_cron_event() {
+  local id="$1"
+  local value="$2"
+  local lead_days="${3:-0}"
+  cat >"${name_vault}/Infrastructure/Recurring Events/Events/${id}.md" <<EVENT
+---
+id: ${id}
+title: ${id}
+description: ${id}.
+enabled: true
+schedule:
+  type: cron
+  value: "${value}"
+time-zone: Asia/Tokyo
+lead-days: ${lead_days}
+priority: medium
+project: BOXP
+repo: boxp/arch
+initial-lane: Backlog
+ticket-template:
+  title: "${id}: {{scheduled-date}}"
+---
+EVENT
+}
+write_cron_event cron-name-dow "0 9 * * MON-FRI"
+write_cron_event cron-name-month "0 9 1 jan,jul *"
+write_cron_event cron-name-step "0 9 1 JAN-DEC/3 *"
+write_cron_event cron-name-mixed "0 9 1 1,JUL *"
+write_cron_event cron-name-lower "0 9 * * fri"
+write_cron_event cron-name-bad-dow "0 9 * * MONDAY"
+write_cron_event cron-name-bad-month "0 9 * JANUARY *"
+write_cron_event cron-name-bad-field "0 MON * * *"
+write_cron_event cron-name-bad-range "0 9 * SAT-SUN *"
+write_cron_event cron-name-bad-step "0 9 * JAN-DEC/JAN *"
+write_cron_event cron-name-numeric "0 9 1 */3 *"
+
+# 曜日の名前: 2026-12-07(月) は候補、2026-12-06(日) は候補でない
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2026-12-07 dry-run)"
+assert_contains "${out}" $'candidate\tcron-name-dow\tcron-name-dow:2026-12-07'
+assert_not_contains "${out}" 'cron-name-dow:2026-12-06'
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2026-12-06 dry-run)"
+assert_not_contains "${out}" 'cron-name-dow:2026-12-06'
+assert_contains "${out}" $'not-yet\tcron-name-dow'
+# 小文字の曜也是非
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2026-12-04 dry-run)"
+assert_contains "${out}" $'candidate\tcron-name-lower\tcron-name-lower:2026-12-04'
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2026-12-06 dry-run)"
+assert_not_contains "${out}" 'cron-name-lower:2026-12-06'
+# 月の名前: 2027-01-01 と 2027-07-01 は候補、2027-02-01 は候補でない
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2027-01-01 dry-run)"
+assert_contains "${out}" $'candidate\tcron-name-month\tcron-name-month:2027-01-01'
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2027-07-01 dry-run)"
+assert_contains "${out}" $'candidate\tcron-name-month\tcron-name-month:2027-07-01'
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2027-02-01 dry-run)"
+assert_not_contains "${out}" 'cron-name-month:2027-02-01'
+assert_contains "${out}" $'not-yet\tcron-name-month'
+# 大文字のステップ: 1,4,7,10 月の 1 日
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2027-04-01 dry-run)"
+assert_contains "${out}" $'candidate\tcron-name-step\tcron-name-step:2027-04-01'
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2027-10-01 dry-run)"
+assert_contains "${out}" $'candidate\tcron-name-step\tcron-name-step:2027-10-01'
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2027-02-01 dry-run)"
+assert_not_contains "${out}" 'cron-name-step:2027-02-01'
+# 数値との混在と既存の数値-only の意味
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2027-07-01 dry-run)"
+assert_contains "${out}" $'candidate\tcron-name-mixed\tcron-name-mixed:2027-07-01'
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2027-01-01 dry-run)"
+assert_contains "${out}" $'candidate\tcron-name-mixed\tcron-name-mixed:2027-01-01'
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2026-07-01 dry-run)"
+assert_contains "${out}" $'candidate\tcron-name-numeric\tcron-name-numeric:2026-07-01'
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2026-02-01 dry-run)"
+assert_not_contains "${out}" 'cron-name-numeric:2026-02-01'
+# 不正な cron: 理由メッセージは従来どおり
+out="$(bb "${RUNNER}" --vault "${name_vault}" --today 2026-12-07 dry-run)"
+for id in cron-name-bad-dow cron-name-bad-month cron-name-bad-field cron-name-bad-range cron-name-bad-step; do
+  assert_contains "${out}" $'invalid\t'"${id}"
+done
 assert_contains "${out}" 'schedule.value must be a valid 5-field cron'
 
 out="$(bb "${RUNNER}" --vault "${vault}" --today 2026-12-20 dry-run)"
