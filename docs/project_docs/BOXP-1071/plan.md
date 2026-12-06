@@ -27,7 +27,9 @@
 
 - 通常ゲート（CI の image build＋スモークテスト、codex review）通過後にマージ → main の image build → argocd-image-updater で codex-workspace Pod 入替。
 - 確認: 新 Pod で even-terminal 起動、`/api/providers` が トークンなし 401・トークンあり 200、Loki の起動行が伏せ字、`config.v2.json` が v2 でトークンなし、`.v1.bak`/トークンファイルなし、旧 `config.json` 不変。
-- 復帰: この PR を revert するだけ（旧 entrypoint と 0.10.5 は変わっていない旧 `config.json` で起動する。`config.v2.json` は 0.10.5 から見えず無害）。
+- **マージ順: #16316 → この PR**。#16316（0.10.5 のまま）で entrypoint が、`version: 1` でない `config.json` を `config.json.unsupported-<UTC>` へ退避して v1 を作り直す。
+- 復帰: この PR を revert するだけ。復帰先は #16316 入りの entrypoint と 0.10.5 なので、0.20 がどんな呼び出しで旧 `config.json` を v2 化していても起動する（#16316 のスモークで現行 main イメージは exit 1、修正後は 401/200 を確認）。`config.v2.json` は 0.10.5 から見えず無害。
+- wrapper とラッパーの拒否は補助（旧トークン入り `.v1.bak` を増やさないため）で、復帰の安全はこれに依存しない。codex review で wrapper に 3 回続いた P0（HOME 未設定・`--config` 旧パス・`~\`/`~//`・`--` 区切り）は、引数の数え上げで到達を判定していたという共通の原因によるため、1 件ずつ塞ぐのをやめ、復帰先で直す設計にした（BOXP-588 判断）。
 - 未確認として残すもの: Even App / G2 実機からの接続（実機が無い。HTTP API とトークン認証までを担当が確認）。
 - 記録: 旧 `config.json` には 2026-12-05 に交換済み（無効）の旧トークンが 0600 で残る。今回は新たに出さず、revert 経路のため消さない。
 

@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # BOXP-1071: /usr/bin/even-terminal in the image. Every invocation uses
 # ~/.even-terminal/config.v2.json unless the caller names a --config itself.
+# Best effort only: a revert to 0.10.5 does not depend on this wrapper, since
+# the 0.10.5 entrypoint (#16316) moves a non-version-1 config.json aside and
+# seeds a new one. The wrapper keeps 0.20 from migrating the old file into a
+# config.json.v1.bak (old token inline) in the usual operator commands.
 # Spec: vault Projects/codex-workspace-even-terminal-config/spec.md
 #
 # even-terminal 0.20 defaults to ~/.even-terminal/config.json and migrates a
 # version 1 file there in place (and writes config.json.v1.bak and a token
-# file next to it). That file has to stay version 1 so that a revert to
-# 0.10.5, which refuses version 2, still starts. The server start passes
+# file next to it). Keeping that file version 1 spares an extra backup of
+# the old token; the server start passes
 # --config itself; this wrapper covers the commands an operator types, such as
 # `even-terminal config` or `even-terminal config port 3456`.
 #
