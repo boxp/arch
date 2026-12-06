@@ -1,0 +1,37 @@
+// BOXP-1073: Workers Static Assets settings for video-rotator (assets only, no Worker code).
+// Same layout as BOXP-876 (apps/portfolio, apps/hitohako): the name keeps it out of the
+// wrangler.json/jsonc/toml lookup so `wrangler pages deploy` of an environment still on Pages does not read it.
+// Always deploy with `--config wrangler.workers.jsonc --env <dev|production>`; the top level has no route,
+// so a deploy without --env cannot take a public hostname.
+{
+  "name": "boxp-video-rotator",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    // Same as Pages: /index.html redirects to /.
+    "html_handling": "auto-trailing-slash",
+    // Same as Pages without 404.html: unknown paths answer 200 with index.html.
+    // public/_headers (COOP/COEP for ffmpeg.wasm) keeps applying: Workers Static Assets reads _headers too.
+    "not_found_handling": "single-page-application"
+  },
+  "env": {
+    // video-rotator-dev.b0xp.io (public, no Access, same as the Pages project boxp-video-rotator-dev).
+    // The Pages project keeps its custom domain and DNS: removing this route falls back to it.
+    "dev": {
+      "name": "boxp-video-rotator-dev",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [{ "pattern": "video-rotator-dev.b0xp.io/*", "zone_name": "b0xp.io" }]
+    },
+    // video-rotator.b0xp.io. The Pages project boxp-video-rotator keeps its custom domain and DNS:
+    // removing this route falls back to it.
+    "production": {
+      "name": "boxp-video-rotator",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [{ "pattern": "video-rotator.b0xp.io/*", "zone_name": "b0xp.io" }]
+    }
+  }
+}

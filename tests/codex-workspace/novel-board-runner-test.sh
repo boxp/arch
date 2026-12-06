@@ -1593,9 +1593,9 @@ assert_contains "${PROMPT2}" "HUMAN-EDIT-MARKER"
 assert_contains "${PROMPT2}" "BACKLOG-INSTRUCTION-MARKER"
 assert_contains "${PROMPT2}" "本文は書かないでください"
 assert_not_contains "${PROMPT2}" "## Applied"
-run_history "${RID}" | grep -F "run ${SECOND_RUN} started: action=groom" | grep -Fq -- "既存作品の再整理: 同じ ID・管理ノートのまま" || fail "re-groom must be labelled in Run History"
-change_history "${RID}" | grep -Fq -- "Backlog からの再整理で Requirements / Outline を更新（同じ ${RID}" || fail "re-groom must be recorded in Change History"
-reference_context "${RID}" | grep -Fq -- "${SECOND_RUN}" || fail "Reference Context must be replaced by the re-groom run"
+grep -Fq -- "既存作品の再整理: 同じ ID・管理ノートのまま" < <(run_history "${RID}" | grep -F "run ${SECOND_RUN} started: action=groom") || fail "re-groom must be labelled in Run History"
+grep -Fq -- "Backlog からの再整理で Requirements / Outline を更新（同じ ${RID}" < <(change_history "${RID}") || fail "re-groom must be recorded in Change History"
+grep -Fq -- "${SECOND_RUN}" < <(reference_context "${RID}") || fail "Reference Context must be replaced by the re-groom run"
 # grep must read the whole section; grep -q under pipefail can turn SIGPIPE into a false pass.
 # shellcheck disable=SC2143
 [[ -z "$(reference_context "${RID}" | grep -F "${FIRST_RUN}")" ]] || fail "Reference Context must not keep the first run"
@@ -1668,7 +1668,7 @@ tick
 replace_line_containing "${BOARD}" "の続きを再整理" "- [ ] [[Novels/${RID}]] assignee::localllm"
 tick
 [[ "$(grep -c "同じ ${RID} のカードが 2 枚あります（Backlog, Draft）" "${BOARD}")" == "2" ]] || fail "duplicate cards must both be held: $(grep -F "${RID}" "${BOARD}")"
-run_history "${RID}" | grep -Fq -- "同じ ${RID} のカードが 2 枚あります（Backlog, Draft）。1 枚だけ残してください" || fail "duplicate cards must be recorded in Run History"
+grep -Fq -- "同じ ${RID} のカードが 2 枚あります（Backlog, Draft）。1 枚だけ残してください" < <(run_history "${RID}") || fail "duplicate cards must be recorded in Run History"
 tick
 [[ "$(run_history "${RID}" | grep -Fc -- "同じ ${RID} のカードが 2 枚あります")" == "1" ]] || fail "duplicate cards are recorded once"
 RUNS_BEFORE_DUP="$(find "${STATE}/runs/${RID}" -mindepth 1 -maxdepth 1 -type d | wc -l)"
@@ -1730,7 +1730,7 @@ echo "PASS: same-title cards wait for the human, distinct titles scaffold normal
 mkdir -p "${VAULT}/Novels/old"
 cp "${VAULT}/Novels/${RID}.md" "${VAULT}/Novels/old/${RID}.md"
 tick
-run_history "${RID}" | grep -Fq -- "同じ ID のファイルが他に 1 件あります: \`Novels/old/${RID}.md\`" || fail "duplicate note must be reported in Run History"
+grep -Fq -- "同じ ID のファイルが他に 1 件あります: \`Novels/old/${RID}.md\`" < <(run_history "${RID}") || fail "duplicate note must be reported in Run History"
 tick
 [[ "$(run_history "${RID}" | grep -Fc -- "同じ ID のファイルが他に 1 件あります")" == "1" ]] || fail "duplicate note is reported once"
 [[ -f "${VAULT}/Novels/old/${RID}.md" ]] || fail "duplicate note must not be deleted"
@@ -1783,12 +1783,12 @@ image_calls_before="$(wc -l <"${FAKE_IMAGE_LOG}")"
 add_card Review '- [ ] [[Novels/NOVEL-8801|NOVEL-8801: 試験作品]] #novel status::review assignee::localllm'
 tick
 [[ "$(lane_of "${BOARD}" NOVEL-8801)" == Review ]] || fail 'image-only must remain Review'
-card_line "${BOARD}" NOVEL-8801 | grep -Fq 'assignee::boxp' || fail 'image-only must return to boxp'
+grep -Fq 'assignee::boxp' < <(card_line "${BOARD}" NOVEL-8801) || fail 'image-only must return to boxp'
 [[ "$(sha256sum "${STATE}/work/NOVEL-8801/manuscript.md" | cut -d' ' -f1)" == "${before_image_body}" ]] || fail 'image-only changed manuscript'
 [[ "$(wc -l <"${FAKE_IMAGE_LOG}")" -eq $((image_calls_before + 1)) ]] || fail 'image-only must call generator once'
-tail -n 1 "${FAKE_IMAGE_LOG}" | grep -Fq 'name.png' || fail 'name-matched image missing'
-tail -n 1 "${FAKE_IMAGE_LOG}" | grep -Fq 'link.png' || fail 'linked image missing'
-tail -n 1 "${FAKE_IMAGE_LOG}" | grep -Fq "Owner's request for this illustration (highest priority; it overrides the composition, scene and number of characters described afterwards): 挿絵も用意してください" || fail 'image-only prompt must carry the review request'
+grep -Fq 'name.png' < <(tail -n 1 "${FAKE_IMAGE_LOG}") || fail 'name-matched image missing'
+grep -Fq 'link.png' < <(tail -n 1 "${FAKE_IMAGE_LOG}") || fail 'linked image missing'
+grep -Fq "Owner's request for this illustration (highest priority; it overrides the composition, scene and number of characters described afterwards): 挿絵も用意してください" < <(tail -n 1 "${FAKE_IMAGE_LOG}") || fail 'image-only prompt must carry the review request'
 [[ -s "${VAULT}/Novels/Drafts/NOVEL-8801/attachments/illustration.png" ]] || fail 'image-only draft missing image'
 assert_contains "${VAULT}/Novels/NOVEL-8801.md" '![[Novels/Drafts/NOVEL-8801/attachments/illustration.png]]'
 [[ "$(stat -c %a "${STATE}/work/NOVEL-8801/image-metadata.json")" == 600 ]] || fail 'メタデータの権限が不正'
@@ -1832,7 +1832,7 @@ bb "${TMP}/bin/edit.bb" replace-section "${VAULT}/Novels/NOVEL-8801.md" 'Review 
 set_assignee NOVEL-8801 localllm
 tick
 [[ "$(lane_of "${BOARD}" NOVEL-8801)" == Review ]] || fail 'missing image must remain Review'
-card_line "${BOARD}" NOVEL-8801 | grep -Fq 'assignee::boxp' || fail 'missing image must return to boxp'
+grep -Fq 'assignee::boxp' < <(card_line "${BOARD}" NOVEL-8801) || fail 'missing image must return to boxp'
 assert_contains "${VAULT}/Novels/NOVEL-8801.md" '探索ノート数'
 cmp "${TMP}/image-before-shortage.png" "${STATE}/work/NOVEL-8801/illustration.png" || fail 'missing image changed previous image'
 [[ "$(sha256sum "${STATE}/work/NOVEL-8801/manuscript.md" | cut -d' ' -f1)" == "${before_image_body}" ]] || fail 'missing image changed manuscript'

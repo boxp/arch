@@ -124,7 +124,7 @@ done
 }
 docker exec "$emu" aws-emulator -v
 # The emulator prints its telemetry state before sending anything; require it to be disabled.
-docker logs "$emu" 2>&1 | grep -q 'telemetry: disabled' || {
+grep -q 'telemetry: disabled' < <(docker logs "$emu" 2>&1) || {
   echo 'Emulator telemetry is not disabled' >&2
   exit 1
 }

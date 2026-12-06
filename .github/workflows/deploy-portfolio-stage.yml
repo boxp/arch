@@ -61,7 +61,7 @@ jobs:
             echo "source_branch must not be empty" >&2
             exit 1
           fi
-          if ! printf '%s' "$branch" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$'; then
+          if ! grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]*$' < <(printf '%s' "$branch"); then
             echo "source_branch contains disallowed characters: $branch" >&2
             exit 1
           fi
@@ -75,13 +75,13 @@ jobs:
 
           ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${branch}")"
           sha="$(printf '%s' "$ref_json" | jq -er --arg ref "refs/heads/${branch}" 'if type == "object" and .ref == $ref and .object.type == "commit" then .object.sha else empty end')"
-          if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+          if ! grep -Eq '^[0-9a-f]{40}$' < <(printf '%s' "$sha"); then
             echo "Resolved SHA is not a valid 40-char commit hash: $sha" >&2
             exit 1
           fi
 
           if [ -n "$EXPECTED_SHA" ]; then
-            if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            if ! grep -Eq '^[0-9a-f]{40}$' < <(printf '%s' "$EXPECTED_SHA"); then
               echo "expected_sha must be a 40-char lowercase hex commit SHA" >&2
               exit 1
             fi
@@ -245,7 +245,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          if ! printf '%s' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+          if ! grep -Eq '^[0-9a-f]{40}$' < <(printf '%s' "$SOURCE_SHA"); then
             echo "Invalid source_sha: $SOURCE_SHA" >&2
             exit 1
           fi

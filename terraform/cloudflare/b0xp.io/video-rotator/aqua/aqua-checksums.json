@@ -1,28 +1,28 @@
 {
   "checksums": [
     {
-      "id": "github_release/github.com/aquasecurity/trivy/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz",
-      "checksum": "BC0FC726E017B8927A62B2D3531D7A84EE01769DAF5C99ED866DCED54089FDBF",
+      "id": "github_release/github.com/aquasecurity/trivy/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz",
+      "checksum": "C9504E6FF8184B91E8E7266C84AD8538F76347F1E5488E07CB083855883CD9A6",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/aquasecurity/trivy/v0.76.2/trivy_0.76.2_Linux-ARM64.tar.gz",
-      "checksum": "AB9D51F86E6A5FB936F605FAFF6B593AC51BC378FFF4D3E8B9D58358B9C367C3",
+      "id": "github_release/github.com/aquasecurity/trivy/v0.77.0/trivy_0.77.0_Linux-ARM64.tar.gz",
+      "checksum": "FD74C0251B136A68532F1CDBE38C3A52C2DA1B4F11B0B81F643BABFBC36CA595",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/aquasecurity/trivy/v0.76.2/trivy_0.76.2_macOS-64bit.tar.gz",
-      "checksum": "E08BB9EA449ECF66C6BFB03CBB8697C503FF33D35FC585C9747E3EAEB7ED4C7B",
+      "id": "github_release/github.com/aquasecurity/trivy/v0.77.0/trivy_0.77.0_macOS-64bit.tar.gz",
+      "checksum": "80418B41B3371B2013A28D438F6051E0D430BA6619A71EFB4BCB423B367FDFD7",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/aquasecurity/trivy/v0.76.2/trivy_0.76.2_macOS-ARM64.tar.gz",
-      "checksum": "AE7EA358326960406B703C77B2AC490190797D80B306B5B50C2A27221DA0A5B8",
+      "id": "github_release/github.com/aquasecurity/trivy/v0.77.0/trivy_0.77.0_macOS-ARM64.tar.gz",
+      "checksum": "83A0ED9B360E31C07B9BDFED3DADEA01136F83FBE3B7F6F57112B2AA033783C5",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/aquasecurity/trivy/v0.76.2/trivy_0.76.2_windows-64bit.zip",
-      "checksum": "691F737A7E5566A673C3A74DAB9160552EC32101E953B659E5C77443D16DDDB6",
+      "id": "github_release/github.com/aquasecurity/trivy/v0.77.0/trivy_0.77.0_windows-64bit.zip",
+      "checksum": "A9EDB7F1FA8CC1617368DC9012A949448F37E0649F3995028BF15D0915115CEB",
       "algorithm": "sha256"
     },
     {
@@ -51,33 +51,33 @@
       "algorithm": "sha256"
     },
     {
-      "id": "http/releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_darwin_amd64.zip",
-      "checksum": "66B472DCC36CF770D83757ED4D002C476174842C05C68637B40A7E99519CF3E1",
+      "id": "http/releases.hashicorp.com/terraform/1.17.3/terraform_1.17.3_darwin_amd64.zip",
+      "checksum": "F5DC415FF9368B0856F3C97C90191BF4715F9F9CFCBD6E9C9926515CD1F9F2C4",
       "algorithm": "sha256"
     },
     {
-      "id": "http/releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_darwin_arm64.zip",
-      "checksum": "DA0C7EF278A911347862758E7573A5907365E66485C2637CF5C217C5E227992E",
+      "id": "http/releases.hashicorp.com/terraform/1.17.3/terraform_1.17.3_darwin_arm64.zip",
+      "checksum": "1EC818694F4905A016F34DAF131EA6E8A058D1C8FB031ECA3B63A19D1F22D184",
       "algorithm": "sha256"
     },
     {
-      "id": "http/releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_linux_amd64.zip",
-      "checksum": "E6F16B2F0B137EE5729CAA8C4E79A3BAE4EE261ACD198A1FCFA8584A6296605B",
+      "id": "http/releases.hashicorp.com/terraform/1.17.3/terraform_1.17.3_linux_amd64.zip",
+      "checksum": "C020DA3E2B9E6AB1484119034BFE4233AA2B1669FC10E2455EDDED020CCD0510",
       "algorithm": "sha256"
     },
     {
-      "id": "http/releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_linux_arm64.zip",
-      "checksum": "858E08C181A76B6B223E8C767A8E983922EEBE2D062DB949A2DE66CE040C368C",
+      "id": "http/releases.hashicorp.com/terraform/1.17.3/terraform_1.17.3_linux_arm64.zip",
+      "checksum": "F776C79BFD8AB9C2DDEF36A2A2C27B8B44F9CD0AB56F7E6CE1E39E5884A985DB",
       "algorithm": "sha256"
     },
     {
-      "id": "http/releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_windows_amd64.zip",
-      "checksum": "2244B7A379EA8C4B224A2EAB411B7288F41EF36316FCA27AE4B51B1CF2A53024",
+      "id": "http/releases.hashicorp.com/terraform/1.17.3/terraform_1.17.3_windows_amd64.zip",
+      "checksum": "21755094FCA331F6E29C07F8CB43FBF2827416ED35798EEA32FCF6DADE10B1B9",
       "algorithm": "sha256"
     },
     {
-      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.591.0/registry.yaml",
-      "checksum": "6224AE00F7A355FBD542BCCEFAC3133B25B9A5868E601DE47065E02B1937F81B",
+      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.596.0/registry.yaml",
+      "checksum": "6BA12426C6B8A03CDF60963E23BD6782DC660B68DDF4CCCC072B3F973D0DC4B3",
       "algorithm": "sha256"
     }
   ]

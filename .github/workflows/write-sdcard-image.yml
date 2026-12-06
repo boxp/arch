@@ -113,7 +113,7 @@ jobs:
       - name: Verify target device on worker node
         run: |
           # Validate device_path format: must be /dev/sd[a-z] or /dev/mmcblk[0-9]
-          if ! echo "$DEVICE_PATH" | grep -qE '^/dev/(sd[a-z]|mmcblk[0-9]+)$'; then
+          if ! grep -qE '^/dev/(sd[a-z]|mmcblk[0-9]+)$' < <(echo "$DEVICE_PATH"); then
             echo "::error::Invalid device_path format: '$DEVICE_PATH'. Must match /dev/sd[a-z] or /dev/mmcblk[0-9]."
             exit 1
           fi
@@ -127,7 +127,7 @@ jobs:
           ")
           echo "$DEVICE_INFO"
 
-          if echo "$DEVICE_INFO" | grep -q "DEVICE_NOT_FOUND\|cannot open"; then
+          if grep -q "DEVICE_NOT_FOUND\|cannot open" < <(echo "$DEVICE_INFO"); then
             echo "::error::Device $DEVICE not found on ${{ github.event.inputs.worker_node }}"
             exit 1
           fi
