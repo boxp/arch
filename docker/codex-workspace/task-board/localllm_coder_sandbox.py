@@ -17,6 +17,12 @@ Layers (all must hold or the command is not started, fail closed):
    other processes' /proc/<pid>/environ) is denied.
 3. Unix sockets: seccomp denies socket(AF_UNIX) and io_uring_setup, because
    Landlock (ABI <= 5) does not stop connect() to a socket path.
+4. Processes: a new PID namespace whose PID 1 is this helper (not the model).
+   Processes outside are not addressable by kill(2) / pidfd from inside, so the
+   model cannot stop the runner. When the command ends, PID 1 exits and the
+   kernel kills every process left in the namespace before PID 1 becomes a
+   zombie, so nothing of the model outlives the run. --pid-file receives the
+   outer "pid starttime" of PID 1 so the runner can wait for that.
 
 Usage:
   python3 -I localllm_coder_sandbox.py --sock PATH --upstream HOST:PORT \
@@ -29,6 +35,7 @@ import errno
 import fcntl
 import os
 import platform
+import signal
 import socket
 import struct
 import sys
@@ -165,6 +172,66 @@ def exit_code(status):
     return os.waitstatus_to_exitcode(status) if status else 0
 
 
+def proc_starttime(pid):
+    with open("/proc/%d/stat" % pid) as f:
+        return f.read().rsplit(")", 1)[1].split()[19]
+
+
+def pid_init(gate_r, argv):
+    """PID 1 of the sandbox namespace: start the command once the outer side
+    recorded this process, reap every orphan, and exit with the command's code.
+    Its exit makes the kernel kill whatever the command left behind."""
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGPIPE):
+        signal.signal(s, signal.SIG_DFL)
+    if os.read(gate_r, 1) != b"g":
+        os._exit(125)
+    os.close(gate_r)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as e:
+            sys.stderr.write("sandbox-exec-failed: %s\n" % e)
+        os._exit(126)
+    while True:
+        try:
+            wpid, status = os.waitpid(-1, 0)
+        except ChildProcessError:
+            os._exit(1)
+        if wpid == pid:
+            os._exit(exit_code(status))
+
+
+def run_pid_namespace(args, seccomp_path, ready_w):
+    try:
+        os.unshare(os.CLONE_NEWPID)
+    except OSError as e:
+        os.write(ready_w, ("sandbox-namespace-failed: %s\n" % e).encode())
+        os._exit(125)
+    gate_r, gate_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        # First child after unshare(CLONE_NEWPID): PID 1 of the namespace.
+        os.close(ready_w)
+        os.close(gate_w)
+        pid_init(gate_r, setpriv_argv(args.rw, args.ro, args.rx, seccomp_path, args.cmd))
+    os.close(gate_r)
+    try:
+        if args.pid_file:
+            with open(args.pid_file, "w") as f:
+                f.write("%d %s\n" % (pid, proc_starttime(pid)))
+    except OSError as e:
+        os.write(ready_w, ("sandbox-pid-file-failed: %s\n" % e).encode())
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        os._exit(125)
+    os.close(ready_w)
+    os.write(gate_w, b"g")
+    os.close(gate_w)
+    _, status = os.waitpid(pid, 0)
+    os._exit(exit_code(status))
+
+
 def run(args):
     host, _, port = args.upstream.rpartition(":")
     if not host or not port.isdigit():
@@ -197,16 +264,14 @@ def run(args):
         except OSError as e:
             os.write(ready_w, ("sandbox-namespace-failed: %s\n" % e).encode())
             os._exit(125)
-        os.close(ready_w)
         pid = os.fork()
         if pid == 0:
+            # A process that has done unshare(CLONE_NEWPID) cannot start threads,
+            # so the PID namespace is made by this single-threaded child while
+            # the forwarding threads stay in the namespace side.
             inner.close()
-            argv = setpriv_argv(args.rw, args.ro, args.rx, seccomp_path, args.cmd)
-            try:
-                os.execvp(argv[0], argv)
-            except OSError as e:
-                sys.stderr.write("sandbox-exec-failed: %s\n" % e)
-                os._exit(126)
+            run_pid_namespace(args, seccomp_path, ready_w)
+        os.close(ready_w)
 
         def connect_outer():
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -263,6 +328,7 @@ def main(argv):
     p.add_argument("--rw", action="append", default=[])
     p.add_argument("--ro", action="append", default=[])
     p.add_argument("--rx", action="append", default=[])
+    p.add_argument("--pid-file")
     p.add_argument("--print-seccomp", action="store_true")
     args = p.parse_args(opts)
     if args.print_seccomp:

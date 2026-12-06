@@ -6592,9 +6592,10 @@
 (defn localllm-coder-sandbox-args
   "setsid keeps the whole sandbox (helper, namespace side, pi) in one process
   group, so the idle timeout still stops all of it."
-  [{:keys [sock upstream rw ro rx]} cmd]
+  [{:keys [sock pid-file upstream rw ro rx]} cmd]
   (vec (concat ["setsid" "python3" "-I" localllm-coder-sandbox-path
                 "--sock" sock "--upstream" upstream "--listen-port" (str localllm-coder-listen-port)]
+               (when pid-file ["--pid-file" pid-file])
                (mapcat #(vector "--rw" %) rw)
                (mapcat #(vector "--ro" %) ro)
                (mapcat #(vector "--rx" %) rx)
@@ -6638,6 +6639,50 @@
              (when before (spit (str f) before))
              repo))))
 
+(defn localllm-coder-proc-stat-fields
+  "Fields after the comm of /proc/<pid>/stat (state first), or nil when the
+  process does not exist. slurp cannot read procfs files (Invalid argument)."
+  [pid]
+  (try
+    (let [stat (with-open [in (java.io.FileInputStream. (str "/proc/" pid "/stat"))] (String. (.readAllBytes in)))]
+      (str/split (str/trim (subs stat (inc (str/last-index-of stat ")")))) #"\s+"))
+    (catch java.io.FileNotFoundException _ nil)))
+
+(defn localllm-coder-pid1-alive?
+  "PID 1 of the sandbox namespace (outer pid + starttime from --pid-file) is
+  still running. A zombie or a reused pid counts as gone: the kernel kills and
+  waits for every other process of the namespace before PID 1 turns zombie."
+  [pid starttime]
+  ;; Only a missing /proc entry means gone; any other read error propagates
+  ;; (the caller then reports it instead of assuming the namespace is empty).
+  (let [fields (localllm-coder-proc-stat-fields pid)]
+    (boolean (and fields (= starttime (nth fields 19 nil)) (not= "Z" (first fields))))))
+
+(defn localllm-coder-await-sandbox-empty!
+  "BOXP-1093: no process of the model may outlive pi before the runner reads
+  pr.md or runs git outside the sandbox. Waits for the namespace's PID 1 to end,
+  kills it when it does not (the kernel then kills the rest) and reports
+  {:ok? false} when that cannot be confirmed. No pid file means PID 1 was never
+  started (it waits for the file before running the command)."
+  ([pid-file] (localllm-coder-await-sandbox-empty! pid-file 30000))
+  ([pid-file wait-ms]
+   (let [[pid starttime] (some-> (try (slurp (str pid-file)) (catch Exception _ nil)) str/trim (str/split #"\s+"))
+         gone? (fn [ms] (loop [left ms]
+                          (cond (not (localllm-coder-pid1-alive? pid starttime)) true
+                                (neg? left) false
+                                :else (do (Thread/sleep 100) (recur (- left 100))))))]
+     (try
+     (cond
+       (nil? pid) {:ok? true :pid1 nil}
+       (not (re-matches #"\d+" pid)) {:ok? false :category "sandbox-pid-file-invalid"}
+       (gone? wait-ms) {:ok? true :pid1 pid}
+       :else (do (when (localllm-coder-pid1-alive? pid starttime)
+                   @(p/process ["kill" "-KILL" pid] {:out :string :err :string}))
+                 (if (gone? 10000)
+                   {:ok? true :pid1 pid :killed? true}
+                   {:ok? false :category "sandbox-processes-remain" :pid1 pid})))
+     (catch Exception _ {:ok? false :category "sandbox-processes-unknown" :pid1 pid})))))
+
 (defn localllm-coder-nested-git? [path]
   (let [r @(p/process ["find" path "-mindepth" "2" "-name" ".git" "-print" "-quit"] {:out :string :err :string})]
     (or (not (zero? (:exit r))) (not (str/blank? (:out r))))))
@@ -6653,12 +6698,25 @@
   symlink or hard link the model could point at another file)."
   [path]
   (try
-    (let [f (fs/path path)]
-      (when (and (fs/regular-file? f {:nofollow-links true})
-                 (not (fs/sym-link? f))
-                 (= 1 (fs/get-attribute f "unix:nlink" {:nofollow-links true}))
-                 (<= (fs/size f) localllm-coder-pr-md-max-bytes))
-        (slurp (str f))))
+    (let [f (fs/path path)
+          ok? (fn [] (and (fs/regular-file? f {:nofollow-links true})
+                          (not (fs/sym-link? f))
+                          (= 1 (fs/get-attribute f "unix:nlink" {:nofollow-links true}))
+                          (<= (fs/size f) localllm-coder-pr-md-max-bytes)))
+          file-key (fn [] (fs/get-attribute f "basic:fileKey" {:nofollow-links true}))]
+      ;; Read once through a no-follow channel; the attributes must hold before
+      ;; and after with the same inode, so the bytes used are the bytes checked.
+      (when (ok?)
+        (let [k0 (file-key)
+              bytes (with-open [ch (java.nio.file.Files/newByteChannel
+                                    f (into-array java.nio.file.OpenOption
+                                                  [java.nio.file.StandardOpenOption/READ
+                                                   java.nio.file.LinkOption/NOFOLLOW_LINKS]))]
+                      (let [buf (java.nio.ByteBuffer/allocate (inc localllm-coder-pr-md-max-bytes))]
+                        (while (and (.hasRemaining buf) (pos? (.read ch buf))))
+                        (java.util.Arrays/copyOf (.array buf) (.position buf))))]
+          (when (and (<= (alength bytes) localllm-coder-pr-md-max-bytes) (ok?) (= k0 (file-key)))
+            (String. bytes java.nio.charset.StandardCharsets/UTF_8)))))
     (catch Exception _ nil)))
 
 (defn localllm-coder-mute-mentions [s]
@@ -6680,7 +6738,10 @@
     {:title title
      :body (str "> この PR は Task Board の `localllm-coder`（ローカルモデル `" model "`）が " ticket-id
                 " の作業として作成しました。runner が固定手順で commit・push・PR 作成を行い、マージ権限はありません。"
-                "マージと本番反映は本人の確認が必要です。\n\n"
+                "マージと本番反映は本人の確認が必要です。\n"
+                "> モデルの commit は `skip-checks: true` 付きで、CI（secrets・OIDC・書込権限を使う workflow を含む）を起動していません。"
+                "差分を確認した後、CI を走らせるには trailer の無い commit（例: `git commit --allow-empty -m \"ci: run checks after review\"`）を push してください。"
+                "squash マージで最後の commit がモデルのものだと main の push workflow も skip されるため、その commit を push してからマージしてください。\n\n"
                 (if (str/blank? body) "(本文はモデルから提供されませんでした。差分を確認してください。)" body)
                 "\n")}))
 
@@ -6689,12 +6750,24 @@
                 (re-find #"(?m)^# [A-Z]+-\d+:\s*(.+)$") second str/trim)
        (catch Exception _ nil)))
 
+(defn localllm-coder-skip-checks-message
+  "BOXP-1093: the model's commit must not start GitHub Actions. pull_request /
+  push workflows of a same-repository branch get the repository secrets, OIDC
+  roles and write tokens (terraform/ansible plan, image pushes), and would run
+  the model's code with them before the Owner looked at it. GitHub skips push
+  and pull_request workflows when the head commit ends with two empty lines and
+  `skip-checks: true` (committed with --cleanup=verbatim so the lines stay).
+  The Owner starts CI by pushing a commit without the trailer after review."
+  [message]
+  (str (str/trimr (str message)) "\n\n\nskip-checks: true\n"))
+
 (defn localllm-coder-publish-repo!
   "Commit, push and create/update the PR for one repo. `sh` runs a command
   vector with options and returns {:exit :out :err}; it is injected in tests.
   Every push targets refs/heads/<branch>; no merge / auto-merge / close."
   [sh {:keys [repo path base default-branch branch run-dir title body commit-message]}]
-  (let [git (fn [& args] (sh (into ["git" "-C" path "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"] args) {}))
+  (let [git (fn [& args] (sh (into ["git" "-C" path "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"
+                                    "-c" "core.fsmonitor=false"] args) {}))
         gh (fn [& args] (sh (into ["gh"] args) {:dir run-dir}))
         fail (fn [step r] {:repo repo :ok? false :category (str "publish-" step "-failed")
                            :detail (sanitize-blocker-reason (str/trim (str (:err r))))})
@@ -6709,7 +6782,7 @@
       (let [add (git "add" "-A")]
         (if-not (zero? (:exit add))
           (fail "add" add)
-          (let [commit (git "commit" "--no-verify" "-q" "-m" commit-message)]
+          (let [commit (git "commit" "--no-verify" "-q" "--cleanup=verbatim" "-m" (localllm-coder-skip-checks-message commit-message))]
             (if-not (zero? (:exit commit))
               (fail "commit" commit)
               (let [sha (str/trim (:out (git "rev-parse" "HEAD")))
@@ -6841,13 +6914,17 @@
                       (catch Exception e {:ok? false :category (or (:category (ex-data e)) "sandbox-setup-failed")})))
           readback (if (and (:ok? readback) (not (:ok? sandbox))) sandbox readback)
           git-files (localllm-coder-git-file-snapshot workspace)
+          ;; Outside the model's write rules (only coder-home of the run dir is writable).
+          pid-file (fs/path dir "sandbox-pid1")
+          _ (fs/delete-if-exists pid-file)
           execution (if (:ok? readback)
                       (let [sock-dir (fs/create-temp-dir {:prefix "llc-"})]
                         (try
                           (let [paths (keep :path (:repo-worktrees workspace))
                                 cwd (if (= 1 (count paths)) (first paths) (:workspace-dir workspace))
                                 child-env (assoc (localllm-coder-base-env (into {} (System/getenv)) (str home)) "TMPDIR" (str tmp))
-                                proc (p/process (localllm-coder-sandbox-args (assoc sandbox :sock (str (fs/path sock-dir "llm.sock")))
+                                proc (p/process (localllm-coder-sandbox-args (assoc sandbox :sock (str (fs/path sock-dir "llm.sock"))
+                                                                                    :pid-file (str pid-file))
                                                                              (localllm-coder-args provider model))
                                                 {:dir cwd :env child-env :in (io/file (str prompt-path))
                                                  :out (io/file (str events-path)) :err (io/file (str stderr-path))})]
@@ -6857,8 +6934,13 @@
                           (catch Exception e (spit (str stderr-path) (.getMessage e)) {:proc {:exit 1}})
                           (finally (try (fs/delete-tree sock-dir) (catch Exception _ nil)))))
                       {:proc {:exit 1}})
+          ;; Every process of the model has ended before the runner touches the
+          ;; worktree, pr.md or git again; otherwise nothing is read or published.
+          sandbox-empty (localllm-coder-await-sandbox-empty! pid-file)
           ;; Put back a `.git` file pi changed before any git runs outside the sandbox.
-          tampered (localllm-coder-git-file-restore! workspace git-files)
+          tampered (if (:ok? sandbox-empty)
+                     (localllm-coder-git-file-restore! workspace git-files)
+                     [(:category sandbox-empty)])
           exit (get-in execution [:proc :exit])
           parsed (localllm-coder-events (if (fs/exists? events-path) (str/split-lines (slurp (str events-path))) []))
           fallback? (or (empty? (:models-seen parsed))
@@ -6866,7 +6948,7 @@
           result (if (seq tampered) "blocked" (localllm-coder-result exit (result-marker (:last-message parsed)) fallback?))
           ;; No patch when the restore failed, so the next run still picks the
           ;; earlier complete patch instead of this run's partial state.
-          diff-stat (when (:ok? restore) (localllm-coder-diff! workspace base-shas patch-path))
+          diff-stat (when (and (:ok? restore) (:ok? sandbox-empty)) (localllm-coder-diff! workspace base-shas patch-path))
           ;; BOXP-1093: the runner, not pi, commits / pushes / opens the PR.
           publish (when (and (= "owner-acceptance" result) diff-stat (not (:shutdown? execution))
                              (localllm-coder-publish-enabled?))
@@ -6878,6 +6960,9 @@
                                               :detail (sanitize-blocker-reason (.getMessage e))}])))
           ;; Model-supplied PR URLs never stand in for the runner's own.
           last-message (cond
+                         (not (:ok? sandbox-empty))
+                         (str (:last-message parsed) "\n" (:category sandbox-empty)
+                              ": 閉じ込めのプロセスが終わったことを確認できないため、worktree の読取・patch 作成・公開をしません。\n")
                          (seq tampered)
                          (str (:last-message parsed) "\nworktree-git-tampered: " (str/join ", " tampered)
                               " の .git が書き換えられたため元に戻し、公開しません。\n")
@@ -6890,7 +6975,8 @@
                     :models-seen (:models-seen parsed) :fallback? fallback? :started-at started-at
                     :finished-at finished-at :elapsed-ms (- (System/currentTimeMillis) start-ms)
                     :exit exit :idle-timeout? (boolean (:idle-timeout? execution)) :diff-stat diff-stat :cleanup cleanup
-                    :sandbox (select-keys sandbox [:ok? :category :upstream]) :tampered tampered :publish publish
+                    :sandbox (select-keys sandbox [:ok? :category :upstream]) :sandbox-empty sandbox-empty
+                    :tampered tampered :publish publish
                     :patch-path (str patch-path) :result result}]
       (spit (str last-path) last-message)
       (spit (str (fs/path dir "localllm-coder.edn")) (pr-str evidence))
@@ -6900,7 +6986,8 @@
         (mark-run! ticket-id run (if (= "blocked" result) :failed :succeeded)
                    {:action action :agent agent :lane lane :exit-code exit :idle-timeout? (:idle-timeout? execution)
                     :result result :finished-at finished-at
-                    :category (or (:category readback) (when (seq tampered) "worktree-git-tampered"))}))
+                    :category (or (:category readback) (when-not (:ok? sandbox-empty) (:category sandbox-empty))
+                                  (when (seq tampered) "worktree-git-tampered"))}))
       {:exit exit :result result :run-id run :dir (str dir) :last-message last-message
        :idle-timeout? (boolean (:idle-timeout? execution)) :shutdown? (boolean (:shutdown? execution))})))
 
@@ -17357,12 +17444,13 @@
               ;; BOXP-1093 (spec Projects/localllm-coder-pr-route/spec.md): expected
               ;; values come from the spec's rules, not from the implementation.
               ["coder sandbox args wrap pi in setsid + helper"
-               (let [a (localllm-coder-sandbox-args {:sock "/s/llm.sock" :upstream "h:8080" :rw ["/w"] :ro ["/g"] :rx ["/usr"]}
+               (let [a (localllm-coder-sandbox-args {:sock "/s/llm.sock" :pid-file "/r/sandbox-pid1" :upstream "h:8080" :rw ["/w"] :ro ["/g"] :rx ["/usr"]}
                                                     (localllm-coder-args "llama.cpp" "m"))]
                  [(take 3 a) (str/ends-with? (nth a 3) "localllm_coder_sandbox.py")
                   (subvec a (inc (.indexOf a "--")) (+ 3 (.indexOf a "--")))
-                  (some #{"--rw"} a) (some #{"--ro"} a) (some #{"--rx"} a)])
-               [["setsid" "python3" "-I"] true ["pi" "-p"] "--rw" "--ro" "--rx"]]
+                  (some #{"--rw"} a) (some #{"--ro"} a) (some #{"--rx"} a)
+                  (second (drop-while #(not= "--pid-file" %) a))])
+               [["setsid" "python3" "-I"] true ["pi" "-p"] "--rw" "--ro" "--rx" "/r/sandbox-pid1"]]
               ["coder upstream host:port"
                (mapv localllm-coder-upstream ["http://llama-server.local-llm.svc.cluster.local:8080/v1" "http://h/v1" "https://h/v1" "file:///x" "nonsense"])
                ["llama-server.local-llm.svc.cluster.local:8080" "h:80" "h:443" nil nil]]
@@ -17380,10 +17468,28 @@
                (mapv localllm-coder-branch ["BOXP-12" "BOXP-1x" "../main" "main" nil])
                ["localllm-coder/BOXP-12" nil nil nil nil]]
               ["coder pr text from pr.md"
-               (localllm-coder-pr-text "BOXP-7" "題" "m" "# 修正 @boxp さん\n\n本文 @someone です\n")
-               {:title "修正 ＠boxp さん"
-                :body (str "> この PR は Task Board の `localllm-coder`（ローカルモデル `m`）が BOXP-7 の作業として作成しました。runner が固定手順で commit・push・PR 作成を行い、マージ権限はありません。マージと本番反映は本人の確認が必要です。\n\n"
-                           "本文 ＠someone です\n")}]
+               (let [t (localllm-coder-pr-text "BOXP-7" "題" "m" "# 修正 @boxp さん\n\n本文 @someone です\n")]
+                 [(:title t) (str/starts-with? (:body t) "> この PR は Task Board の `localllm-coder`（ローカルモデル `m`）が BOXP-7 の作業として作成しました。")
+                  (str/includes? (:body t) "マージと本番反映は本人の確認が必要です。")
+                  ;; spec: the Owner is told CI did not run and how to start it
+                  (str/includes? (:body t) "skip-checks: true") (str/includes? (:body t) "git commit --allow-empty")
+                  (str/ends-with? (:body t) "\n\n本文 ＠someone です\n")])
+               ["修正 ＠boxp さん" true true true true true]]
+              ["coder commit message ends with the skip-checks trailer after two empty lines"
+               (mapv localllm-coder-skip-checks-message ["t\n\nTicket: BOXP-1\n" "t"])
+               ["t\n\nTicket: BOXP-1\n\n\nskip-checks: true\n" "t\n\n\nskip-checks: true\n"]]
+              ["coder sandbox wait: gone, never started, invalid, killed when it lingers"
+               (let [d (fs/create-temp-dir)
+                     f (fn [n c] (let [x (fs/path d n)] (when c (spit (str x) c)) x))
+                     start (fn [pid] (nth (localllm-coder-proc-stat-fields pid) 19))
+                     sleeper (p/process ["sleep" "60"])
+                     spid (.pid (:proc sleeper))
+                     r-linger (localllm-coder-await-sandbox-empty! (f "linger" (str spid " " (start spid) "\n")) 300)]
+                 [(localllm-coder-await-sandbox-empty! (f "missing" nil) 100)
+                  (:ok? (localllm-coder-await-sandbox-empty! (f "reused" "1 0\n") 100))
+                  (:category (localllm-coder-await-sandbox-empty! (f "bad" "x y\n") 100))
+                  (select-keys r-linger [:ok? :killed?]) (.isAlive (:proc sleeper))])
+               [{:ok? true :pid1 nil} true "sandbox-pid-file-invalid" {:ok? true :killed? true} false]]
               ["coder pr text fallback and caps"
                (let [t (localllm-coder-pr-text "BOXP-7" "票の題" "m" nil)
                      long (localllm-coder-pr-text "BOXP-7" nil "m" (str (apply str (repeat 200 "a")) "\nb"))]
@@ -17514,8 +17620,10 @@
                      b2 (g origin "rev-parse" "localllm-coder/BOXP-5")]
                  [(:ok? r1) (:ok? r2) (:updated? r2) (= b1 (:commit r1)) (= b2 (:commit r2)) (not= b1 b2)
                   (= main0 (g origin "rev-parse" "main")) (g origin "show" "localllm-coder/BOXP-5:a.txt")
-                  (g origin "for-each-ref" "--format=%(refname)")])
-               [true true true true true true true "3" "refs/heads/localllm-coder/BOXP-5\nrefs/heads/main"]]
+                  (g origin "for-each-ref" "--format=%(refname)")
+                  (str/ends-with? (:out @(p/process ["git" "-C" (str origin) "log" "-1" "--format=%B" "localllm-coder/BOXP-5"] {:out :string}))
+                                  "change\n\n\nskip-checks: true\n\n")])
+               [true true true true true true true "3" "refs/heads/localllm-coder/BOXP-5\nrefs/heads/main" true]]
               ["coder args" (localllm-coder-args "llama.cpp" "m")
                ["pi" "-p" "--mode" "json" "--provider" "llama.cpp" "--model" "m" "--no-session" "--no-extensions" "--no-skills" "--no-mcp" "--no-prompt-templates" "--thinking" "off"]]
               ["coder preflight match" (localllm-coder-match-model {:data [{:id "m" :status {:args ["--model" "/m"]} :meta {:size 42}}]} "m")
