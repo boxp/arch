@@ -6817,8 +6817,38 @@
                               {:repo repo :ok? true :pr-url url :updated? false :commit sha :branch branch}
                               (fail "pr-create" create))))))))))))))))
 
-(defn localllm-coder-sh [cmd {:keys [dir]}]
-  @(p/process cmd (cond-> {:out :string :err :string} dir (assoc :dir dir))))
+(defn localllm-coder-command-timeout-ms []
+  (* 1000 (env-long "CODEX_TASK_BOARD_LOCALLLM_CODER_COMMAND_TIMEOUT_SECONDS" "120")))
+
+(defn localllm-coder-sh
+  "One git / gh command of the publish. Bounded, because the publish runs while
+  this run holds the ticket guard (`localllm-coder-publish-as-owner!`)."
+  [cmd {:keys [dir]}]
+  (let [proc (p/process cmd (cond-> {:out :string :err :string
+                                     :extra-env {"GIT_TERMINAL_PROMPT" "0" "GH_PROMPT_DISABLED" "1"}}
+                              dir (assoc :dir dir)))
+        r (deref proc (localllm-coder-command-timeout-ms) ::timeout)]
+    (if (= ::timeout r)
+      (do (p/destroy-tree proc)
+          {:exit 124 :out "" :err (str "timeout: " (first cmd))})
+      r)))
+
+(defn localllm-coder-publish-as-owner!
+  "BOXP-1093: push / PR only while this run still owns the ticket lock. The check
+  and the whole publish are one ticket-guard critical section, so a runner that
+  took the lock over (after this run paused past the heartbeat timeout) cannot
+  interleave, and a run that lost its lock publishes nothing (a later rejection
+  could not take back a push). The heartbeat is refreshed before the guard is
+  released, so the publish time itself never makes the lock look stale."
+  [ticket-id lock publish-fn]
+  (let [result (atom nil)
+        owned? (call-as-lock-owner! ticket-id lock
+                                    (fn []
+                                      (reset! result (try (publish-fn)
+                                                          (finally (heartbeat-once! ticket-id lock))))))]
+    (if owned?
+      @result
+      [{:repo "*" :ok? false :category "publish-lock-lost"}])))
 
 (defn localllm-coder-publish-enabled? []
   (not= "0" (env "CODEX_TASK_BOARD_LOCALLLM_CODER_PUBLISH" "1")))
@@ -6952,12 +6982,14 @@
           ;; BOXP-1093: the runner, not pi, commits / pushes / opens the PR.
           publish (when (and (= "owner-acceptance" result) diff-stat (not (:shutdown? execution))
                              (localllm-coder-publish-enabled?))
-                    (try (localllm-coder-publish! localllm-coder-sh
-                                                  {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
-                                                   :diff-stat diff-stat :run-dir dir
-                                                   :pr-md (localllm-coder-read-pr-md (fs/path home "pr.md"))})
-                         (catch Exception e [{:repo "*" :ok? false :category "publish-failed"
-                                              :detail (sanitize-blocker-reason (.getMessage e))}])))
+                    (let [pr-md (localllm-coder-read-pr-md (fs/path home "pr.md"))]
+                      (try (localllm-coder-publish-as-owner!
+                            ticket-id lock
+                            #(localllm-coder-publish! localllm-coder-sh
+                                                      {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
+                                                       :diff-stat diff-stat :run-dir dir :pr-md pr-md}))
+                           (catch Exception e [{:repo "*" :ok? false :category "publish-failed"
+                                                :detail (sanitize-blocker-reason (.getMessage e))}]))))
           ;; Model-supplied PR URLs never stand in for the runner's own.
           last-message (cond
                          (not (:ok? sandbox-empty))
@@ -16988,6 +17020,42 @@
                    (not (fs/exists? (lock-path "TEST-OWNER-WRITE"))))
             (println (str "PASS: " label))
             (do (println (str "FAIL: " label " results=" (pr-str [owned taken released]) " writes=" (pr-str @writes)))
+                (swap! failures conj label)))))
+      (fs/delete-tree dir))
+
+    ;; BOXP-1093: the runner publishes (push / PR) only while this run owns the
+    ;; ticket lock, inside the ticket guard; a run that lost its lock publishes nothing,
+    ;; and a takeover attempted during the publish waits until it ends.
+    (let [dir (str (fs/create-temp-dir {:prefix "boxp1093-publish-owner"}))
+          t "TEST-PUBLISH-OWNER"
+          mine {:ticket t :run-id "old-run" :owner-id "o1" :owner-instance-id "i1" :heartbeat-at "2000-01-01T00:00:00Z"}
+          theirs (assoc mine :run-id "new-run" :owner-instance-id "i2")
+          pushes (atom [])
+          label "coder publish runs only as the lock owner, fenced against takeover"]
+      (with-redefs [root (constantly dir)]
+        (fs/create-dirs (fs/parent (lock-path t)))
+        (write-edn-file! (lock-path t) mine)
+        (let [takeover-ran (promise)
+              owned (localllm-coder-publish-as-owner!
+                     t mine
+                     (fn []
+                       ;; another runner tries to take the lock over while we publish
+                       (let [f (future (with-ticket-lock-guard t #(do (write-edn-file! (lock-path t) theirs)
+                                                                       (deliver takeover-ran (count @pushes)))))]
+                         (Thread/sleep 200)
+                         (swap! pushes conj :owned)
+                         [{:repo "o/r" :ok? true}])))
+              takeover-after (deref takeover-ran 5000 :timeout)
+              refreshed? (not= "2000-01-01T00:00:00Z" (:heartbeat-at (read-edn-file (lock-path t) nil)))
+              lost (localllm-coder-publish-as-owner! t mine (fn [] (swap! pushes conj :lost) [{:repo "o/r" :ok? true}]))]
+          (if (and (= [{:repo "o/r" :ok? true}] owned)
+                   (= 1 takeover-after)
+                   (= [:owned] @pushes)
+                   (= ["publish-lock-lost"] (mapv :category lost))
+                   (not-any? :ok? lost))
+            (println (str "PASS: " label))
+            (do (println (str "FAIL: " label " owned=" (pr-str owned) " takeover-after=" (pr-str takeover-after)
+                              " pushes=" (pr-str @pushes) " lost=" (pr-str lost) " refreshed=" refreshed?))
                 (swap! failures conj label)))))
       (fs/delete-tree dir))
 

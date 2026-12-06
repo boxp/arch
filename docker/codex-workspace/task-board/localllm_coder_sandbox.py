@@ -16,7 +16,10 @@ Layers (all must hold or the command is not started, fail closed):
    --ro, read+execute below --rx. Everything else (gh/ssh config, /run/secrets,
    other processes' /proc/<pid>/environ) is denied.
 3. Unix sockets: seccomp denies socket(AF_UNIX) and io_uring_setup, because
-   Landlock (ABI <= 5) does not stop connect() to a socket path.
+   Landlock (ABI <= 5) does not stop connect() to a socket path. seccomp also
+   denies chmod / chown / xattr changes (METADATA_SYSCALLS): Landlock does not
+   cover them and the model has the runner's uid, so it could otherwise make
+   the runner's shared state directory unreadable.
 4. Processes: a new PID namespace whose PID 1 is this helper (not the model).
    Processes outside are not addressable by kill(2) / pidfd from inside, so the
    model cannot stop the runner. When the command ends, PID 1 exits and the
@@ -63,6 +66,23 @@ ARCHES = {
     "aarch64": (0xC00000B7, 198, 425, None),
 }
 
+# Syscalls that change a file's mode, owner or ACL / xattrs. Landlock does not
+# cover them, and the model runs with the runner's uid, so without this it could
+# chmod the runner's shared state directory (or a shared .git it may only read)
+# to 000 and stop the queue for every ticket. Denied with EPERM.
+METADATA_SYSCALLS = {
+    # chmod fchmod chown fchown lchown fchownat fchmodat fchmodat2
+    # setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr
+    # setxattrat removexattrat
+    "x86_64": (90, 91, 92, 93, 94, 260, 268, 452,
+               188, 189, 190, 197, 198, 199, 463, 466),
+    # (asm-generic: no chmod/chown/lchown) fchmod fchmodat fchownat fchown fchmodat2
+    # setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr
+    # setxattrat removexattrat
+    "aarch64": (52, 53, 54, 55, 452,
+                5, 6, 7, 14, 15, 16, 463, 466),
+}
+
 
 def seccomp_program(machine):
     """Raw struct sock_filter[] (8 bytes each) as setpriv --seccomp-filter expects."""
@@ -84,8 +104,9 @@ def seccomp_program(machine):
         # x32 syscalls (nr >= 0x40000000) would bypass the numbers below.
         op(BPF_JGE_K, 0, 1, x32)
         op(BPF_RET_K, 0, 0, deny)
-    op(BPF_JEQ_K, 0, 1, nr_uring)
-    op(BPF_RET_K, 0, 0, deny)
+    for nr in (nr_uring,) + METADATA_SYSCALLS[machine]:
+        op(BPF_JEQ_K, 0, 1, nr)
+        op(BPF_RET_K, 0, 0, deny)
     op(BPF_JEQ_K, 0, 3, nr_socket)
     op(BPF_LD_W_ABS, 0, 0, 16)
     op(BPF_JEQ_K, 0, 1, AF_UNIX)

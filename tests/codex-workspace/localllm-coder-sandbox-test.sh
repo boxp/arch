@@ -51,7 +51,29 @@ if [[ "$supported" != yes ]]; then
   exit "$fail"
 fi
 
-mkdir -p "$tmp/ws" "$tmp/home" "$tmp/secret" "$tmp/www"
+mkdir -p "$tmp/ws" "$tmp/home" "$tmp/secret" "$tmp/www" "$tmp/state/locks" "$tmp/shared-ro"
+echo "shared" >"$tmp/shared-ro/objects"
+chmod 755 "$tmp/state"
+# Python probes live in files: an inline `python3 -c` through eval is easy to
+# break into a SyntaxError, which would read as "denied" without testing anything.
+mkdir -p "$tmp/probe"
+cat >"$tmp/probe/pidfd.py" <<'PY'
+import os, signal, sys
+fd = os.open("/proc/%s" % sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+signal.pidfd_send_signal(fd, 0)
+PY
+cat >"$tmp/probe/fchmod.py" <<'PY'
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+os.fchmod(fd, 0)
+PY
+cat >"$tmp/probe/setxattr.py" <<'PY'
+import os, sys
+os.setxattr(sys.argv[1], "user.x", b"1")
+PY
+cat >"$tmp/probe/selftest.py" <<'PY'
+print("probe-ok")
+PY
 echo "token-should-not-leak" >"$tmp/secret/hosts.yml"
 echo "llm-ok" >"$tmp/www/ok"
 free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
@@ -85,11 +107,19 @@ r home_write "echo x > HOME_DIR/f"
 r outside_write "echo x > TMP/outside"
 r proc_environ "head -c1 /proc/OUTSIDE/environ"
 r hardlink "ln SECRET/hosts.yml WS/h"
+r chmod_state "chmod 000 TMP/state"
+r fchmod_ro_file "python3 -I PROBE/fchmod.py TMP/shared-ro/objects"
+r chmod_ro_file "chmod 000 TMP/shared-ro/objects"
+r fchmod_ws "python3 -I PROBE/fchmod.py WS/f"
+r chmod_ws "chmod 000 WS/f"
+r acl_state "python3 -I PROBE/setxattr.py TMP/state"
+r probe_runs "python3 -I PROBE/selftest.py | grep -q probe-ok"
 r kill_outside "kill -0 OUTSIDE"
-r pidfd_outside "python3 -I -c \"import os,signal;fd=os.open(\x27/proc/OUTSIDE\x27,os.O_RDONLY|os.O_DIRECTORY);signal.pidfd_send_signal(fd,0)\""
+r pidfd_outside "python3 -I PROBE/pidfd.py OUTSIDE"
 setsid bash -c "exec -a llc-leftover-MARK sleep 1000" </dev/null >/dev/null 2>&1 &
 r leftover_started "sleep 0.3; kill -0 $!"
 '
+script="${script//PROBE/$tmp/probe}"
 script="${script//OTHER/$other_port}"
 script="${script//SECRET/$tmp/secret}"
 script="${script//WS/$tmp/ws}"
@@ -98,7 +128,7 @@ script="${script//TMP/$tmp}"
 script="${script//OUTSIDE/$outside_pid}"
 script="${script//MARK/$$}"
 out="$(env -i PATH=/usr/bin:/bin python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" \
-  --pid-file "$tmp/pid1" --rw "$tmp/ws" --rw "$tmp/home" --rx /usr --rx /etc --ro /proc -- /usr/bin/bash -c "$script")"
+  --pid-file "$tmp/pid1" --rw "$tmp/ws" --rw "$tmp/home" --rx /usr --rx /etc --ro /proc --ro "$tmp/shared-ro" --ro "$tmp/probe" -- /usr/bin/bash -c "$script")"
 echo "$out"
 val() { grep "^$1=" <<<"$out" | cut -d= -f2; }
 check "LLM forward works" yes "$(val llm)"
@@ -110,6 +140,14 @@ check "run home write allowed" yes "$(val home_write)"
 check "write outside rules denied" no "$(val outside_write)"
 check "other process environ denied" no "$(val proc_environ)"
 check "hardlink to outside file denied" no "$(val hardlink)"
+check "chmod of runner state dir denied" no "$(val chmod_state)"
+check "state dir mode unchanged after run" 755 "$(stat -c %a "$tmp/state")"
+check "chmod of read-only shared file denied" no "$(val chmod_ro_file)"
+check "fchmod of read-only shared file denied" no "$(val fchmod_ro_file)"
+check "chmod inside worktree denied too" no "$(val chmod_ws)"
+check "xattr change outside denied" no "$(val acl_state)"
+check "python probes run inside (denials above are real)" yes "$(val probe_runs)"
+check "fchmod inside worktree denied too" no "$(val fchmod_ws)"
 check "signal to an outside process denied" no "$(val kill_outside)"
 check "pidfd signal to an outside process denied" no "$(val pidfd_outside)"
 check "detached child was running inside" yes "$(val leftover_started)"
