@@ -190,7 +190,20 @@
    (when (str/blank? (str (get-in fm [:ticket-template :title])))
      ["ticket-template.title must not be blank"])))
 
-(defn cron-values [field min max]
+(def cron-month-names
+  {"JAN" 1 "FEB" 2 "MAR" 3 "APR" 4 "MAY" 5 "JUN" 6
+   "JUL" 7 "AUG" 8 "SEP" 9 "OCT" 10 "NOV" 11 "DEC" 12})
+
+(def cron-dow-names
+  {"SUN" 0 "MON" 1 "TUE" 2 "WED" 3 "THU" 4 "FRI" 5 "SAT" 6})
+
+(defn parse-cron-number [s names]
+  (let [t (str/upper-case (str/trim s))]
+    (if-let [n (get names t)]
+      n
+      (Long/parseLong t))))
+
+(defn cron-values [field min max names]
   (if (= "*" field)
     :any
     (letfn [(expand [part]
@@ -198,8 +211,8 @@
                     step (Long/parseLong (or step-s "1"))
                     [a b] (cond
                             (= "*" base) [min max]
-                            (str/includes? base "-") (mapv #(Long/parseLong %) (str/split base #"-" 2))
-                            :else (let [n (Long/parseLong base)] [n n]))]
+                            (str/includes? base "-") (mapv #(parse-cron-number % names) (str/split base #"-" 2))
+                            :else (let [n (parse-cron-number base names)] [n n]))]
                 (when-not (pos? step)
                   (throw (ex-info "cron step must be positive" {:field field})))
                 (when (or (< a min) (> a max) (< b min) (> b max) (> a b))
@@ -217,11 +230,11 @@
   (try
     (let [[minute hour dom month dow :as fields] (str/split (or cron "") #"\s+")]
       (and (= 5 (count fields))
-           (cron-values-valid? (cron-values minute 0 59))
-           (cron-values-valid? (cron-values hour 0 23))
-           (cron-values-valid? (cron-values dom 1 31))
-           (cron-values-valid? (cron-values month 1 12))
-           (cron-values-valid? (cron-values dow 0 7))))
+           (cron-values-valid? (cron-values minute 0 59 nil))
+           (cron-values-valid? (cron-values hour 0 23 nil))
+           (cron-values-valid? (cron-values dom 1 31 nil))
+           (cron-values-valid? (cron-values month 1 12 cron-month-names))
+           (cron-values-valid? (cron-values dow 0 7 cron-dow-names))))
     (catch Exception _
       false)))
 
@@ -265,11 +278,11 @@
 (defn cron-date? [cron date]
   (let [[minute hour dom month dow] (str/split cron #"\s+")
         m (.getMonthValue date)
-        minute-values (cron-values minute 0 59)
-        hour-values (cron-values hour 0 23)
-        dom-values (cron-values dom 1 31)
-        month-values (cron-values month 1 12)
-        dow-values (cron-values dow 0 7)]
+        minute-values (cron-values minute 0 59 nil)
+        hour-values (cron-values hour 0 23 nil)
+        dom-values (cron-values dom 1 31 nil)
+        month-values (cron-values month 1 12 cron-month-names)
+        dow-values (cron-values dow 0 7 cron-dow-names)]
     (and (cron-values-valid? minute-values)
          (cron-values-valid? hour-values)
          (cron-match? month-values m)
