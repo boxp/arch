@@ -1,5 +1,7 @@
 # BOXP-200: WIF準備と残存credentialのrotation runbook
 
+> **廃止（2026-12-06、BOXP-1081）**: Tailscale は撤去済みで、この runbook の手順はもう実行できない。`terraform/tailscale/lolice`、`.github/workflows/tailscale-wif-plan.yaml`、`templates/tailscale`、`tfaction-root.yaml` の `terraform/tailscale/**` 対象グループ、Terraform 管理の WIF identity・auth key・SSM パラメータ、Actions 変数 `TAILSCALE_WIF_*` は削除した。以下は経緯の記録として残す。
+
 ## 現在の到達点
 
 2026-10-01時点の段階は次の通り。旧API keyは、段階4のmerge後のapplyがWIFで成功するまでrevokeしない。
