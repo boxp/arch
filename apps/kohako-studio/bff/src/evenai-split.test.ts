@@ -69,8 +69,10 @@ function fakeHermes() {
   }
 }
 const servers: ReturnType<typeof createServer>[] = []
+const ledgers: { flush: () => Promise<void> }[] = []
 const dirs: string[] = []
 afterEach(async () => {
+  await Promise.all(ledgers.splice(0).map((l) => l.flush()))
   for (const s of servers.splice(0)) {
     s.closeAllConnections()
     await new Promise<void>((r) => s.close(() => r()))
@@ -78,11 +80,16 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
   vi.restoreAllMocks()
 })
-type Adopt = { requestId: string; runId: string; sessionId: string; createdAt: number }
-// adopt: 通知の記録にある返信の run（server.ts が旧版からの初回起動でだけ引き取る）。
-async function start(store?: string, h = fakeHermes(), adopt: Adopt[] = []) {
+type Reply = { requestId: string; runId: string; claimedAt: string }
+// server.ts と同じ組み立て: 台帳を（会話を戻す前に）開き、家・Even の会話で共有する。
+// 台帳の裏の照会は試験では短い間隔にする。replies: 通知の記録にある返信の run（台帳が無い時の変換に使う）。
+async function start(store?: string, h = fakeHermes(), o: { replies?: Reply[]; probeMs?: number } = {}) {
   vi.spyOn(console, 'log').mockImplementation(() => {})
-  const conv = (prefix: string, ignoreOrigin?: 'evenai') =>
+  const gates = await import('./gate-ledger.js')
+  const ledger = gates.createGateLedger({ store, now: Date.now, hermes: h.hermes, probeMs: o.probeMs ?? 20 })
+  ledgers.push(ledger)
+  await gates.openLedger(ledger, { store, now: Date.now, replies: () => o.replies ?? [] })
+  const conv = (prefix: string, ignoreOrigin?: 'evenai', shared?: typeof ledger) =>
     createConversation({
       now: Date.now,
       hermes: h.hermes,
@@ -92,19 +99,17 @@ async function start(store?: string, h = fakeHermes(), adopt: Adopt[] = []) {
       activityDrainMs: 0,
       cancelSettleMs: 50,
       ignoreOrigin,
+      ledger: shared,
     })
-  // server.ts と同じ組み立て（家の会話は分ける前の Even 発を数えない）。
+  // 家の会話は分ける前の Even 発を数えない。
   const conversations = {
-    owner: conv('kohako-web', 'evenai'),
+    owner: conv('kohako-web', 'evenai', ledger),
     verifier: conv('kohako-verify'),
-    evenai: conv('kohako-web-evenai'),
+    evenai: conv('kohako-web-evenai', undefined, ledger),
   }
-  const [restored] = await Promise.all([
-    conversations.owner.restore({ holdMarks: true }),
-    conversations.evenai.restore(),
-  ])
-  if (restored?.legacy) for (const r of adopt) conversations.owner.adopt(r)
-  conversations.owner.marksSettled()
+  await Promise.all([conversations.owner.restore(), conversations.evenai.restore()])
+  ledger.track((id) => [conversations.owner, conversations.evenai].some((c) => c.get(id)?.status === 'pending'))
+  ledger.probe()
   const server = createServer(
     createApp({
       authenticate: async (x) =>
@@ -114,6 +119,7 @@ async function start(store?: string, h = fakeHermes(), adopt: Adopt[] = []) {
       g2Mode: 'write',
       hermes: h.hermes,
       conversations,
+      ledger,
     }),
   )
   servers.push(server)
@@ -136,7 +142,7 @@ async function start(store?: string, h = fakeHermes(), adopt: Adopt[] = []) {
   })
   const decide = (requestId: string, approvalId: string, choice: 'once' | 'deny') =>
     call('owner', 'approvals', { requestId, approvalId, choice })
-  return { ...h, call, msg, decide, conversations }
+  return { ...h, call, msg, decide, conversations, ledger, store }
 }
 
 it('home can talk while an Even request waits for approval, and Even never shows in the home transcript (example 1, 2)', async () => {
@@ -374,23 +380,72 @@ it('agrees with the Lean model on the enumerated event sequences', async () => {
   }
 }, 600_000)
 
-it('keeps the once-approval exclusion across a BFF restart while the approved run continues (rule 5, example 6)', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-once-restart-'))
+// ---- 決まり 7（台帳）: 期待値は仕様の例 9〜20 と Lean の台帳の模型（ledger-cases.txt）から取る。 ----
+const { mkdir, rename, rmdir, writeFile } = await import('node:fs/promises')
+const ledgerFile = (dir: string) => join(dir, 'gate-ledger.json')
+/** 台帳ファイルを置き換えられなくする（保存先がディレクトリ）。戻すと、最後に書けた中身のまま書ける。 */
+async function breakLedger(dir: string) {
+  const aside = `${ledgerFile(dir)}.aside`
+  const had = await rename(ledgerFile(dir), aside).then(
+    () => true,
+    () => false,
+  )
+  await mkdir(ledgerFile(dir))
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  return async () => {
+    await rmdir(ledgerFile(dir))
+    if (had) await rename(aside, ledgerFile(dir))
+  }
+}
+/** 台帳を持たない旧版が書いた会話の保存ファイル。 */
+const writeLegacy = (dir: string, file: string, entries: object[], at = Date.now()) =>
+  writeFile(join(dir, file), JSON.stringify({ sessionStartedAt: at, lastUse: at, lastExchange: null, entries }))
+const legacyRun = (requestId: string, at: number, extra: object = {}) => ({
+  requestId,
+  payloadHash: 'x',
+  status: 'pending',
+  createdAt: at,
+  runId: `run-${requestId}`,
+  sessionId: `kohako-web-${at.toString(36)}`,
+  kind: 'text',
+  ...extra,
+})
+async function tempDir(name: string) {
+  const dir = await mkdtemp(join(tmpdir(), `kohako-evenai-${name}-`))
   dirs.push(dir)
+  return dir
+}
+type T = Awaited<ReturnType<typeof start>>
+const askAndRead = async (t: T, id: string) => {
+  t.ask(id)
+  return (await t.call('owner', `requests/${id}`)).body.approval.approvalId as string
+}
+const evenAsk = async (t: T, id: string) => {
+  t.ask(id)
+  return (await t.call('owner', 'evenai/approvals')).body.items.find((i: { requestId: string }) => i.requestId === id)
+    .approval.approvalId as string
+}
+const flushAll = async (...ts: T[]) => {
+  for (const t of ts) {
+    await t.conversations.owner.flush()
+    await t.conversations.evenai.flush()
+    await t.ledger.flush()
+  }
+}
+
+it('keeps the once exclusion across a BFF restart while the approved run continues (example 9)', async () => {
+  const dir = await tempDir('once-restart')
   const t = await start(dir)
   await t.call('owner', 'messages', t.msg('home-0001'))
   await vi.waitFor(() => expect(t.calls).toHaveLength(1))
-  t.ask('home-0001')
-  const homeApproval = (await t.call('owner', 'requests/home-0001')).body.approval.approvalId
-  expect((await t.decide('home-0001', homeApproval, 'once')).status).toBe(200)
-  await t.conversations.owner.flush()
+  expect((await t.decide('home-0001', await askAndRead(t, 'home-0001'), 'once')).status).toBe(200)
+  await flushAll(t)
   // BFF だけ再起動（Hermes の run は続く）。
   const again = await start(dir)
   expect(again.watched).toEqual(['run-home-0001'])
   await again.call('evenai', 'messages', again.msg('evenai-0001'))
   await vi.waitFor(() => expect(again.calls).toHaveLength(1))
-  again.ask('evenai-0001')
-  const evenApproval = (await again.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  const evenApproval = await evenAsk(again, 'evenai-0001')
   expect(await again.decide('evenai-0001', evenApproval, 'once')).toEqual({
     status: 409,
     body: { error: 'operation_running' },
@@ -400,38 +455,19 @@ it('keeps the once-approval exclusion across a BFF restart while the approved ru
   again.ask('home-0001')
   await vi.waitFor(async () => expect((await again.call('owner', 'requests/home-0001')).body.status).toBe('approval'))
   expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
-  await again.conversations.owner.flush()
-  await again.conversations.evenai.flush()
-  await t.conversations.owner.flush()
-  await t.conversations.evenai.flush()
+  await flushAll(t, again)
 })
 
 it('counts a pre-split Even request in the Even busy lock and the once exclusion (rule 6, example 7)', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-legacy-busy-'))
-  dirs.push(dir)
-  const { writeFile } = await import('node:fs/promises')
+  const dir = await tempDir('legacy-busy')
   const now = Date.now()
-  await writeFile(
-    join(dir, 'conversations-kohako-web.json'),
-    JSON.stringify({
-      sessionStartedAt: now,
-      lastUse: now,
-      lastExchange: null,
-      entries: [
-        {
-          requestId: 'evenai-0009',
-          payloadHash: 'x',
-          status: 'pending',
-          createdAt: now,
-          runId: 'run-evenai-0009',
-          sessionId: `kohako-web-evenai-${now.toString(36)}`,
-          kind: 'text',
-          origin: 'evenai',
-          resume: true,
-        },
-      ],
+  await writeLegacy(dir, 'conversations-kohako-web.json', [
+    legacyRun('evenai-0009', now, {
+      origin: 'evenai',
+      resume: true,
+      sessionId: `kohako-web-evenai-${now.toString(36)}`,
     }),
-  )
+  ])
   const t = await start(dir)
   t.ask('evenai-0009')
   // 旧依頼が進行中の間、Even の別の発言は受けない（Hermes へは送らない）。
@@ -443,53 +479,42 @@ it('counts a pre-split Even request in the Even busy lock and the once exclusion
   expect((await t.decide('evenai-0009', legacyApproval, 'once')).status).toBe(200)
   // 旧依頼の許可済み操作が実行中なら、家の once も断る。
   await vi.waitFor(() => expect(t.calls.map((c) => c.id)).toEqual(['home-0001']))
-  t.ask('home-0001')
-  const homeApproval = (await t.call('owner', 'requests/home-0001')).body.approval.approvalId
+  const homeApproval = await askAndRead(t, 'home-0001')
   expect((await t.decide('home-0001', homeApproval, 'once')).body).toEqual({ error: 'operation_running' })
   // 旧依頼が終われば Even の発言を受ける。
   t.done('evenai-0009')
   await vi.waitFor(async () => expect((await t.call('owner', 'requests/evenai-0009')).body.status).toBe('done'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0010'))).status).toBe(202)
-  await t.conversations.owner.flush()
-  await t.conversations.evenai.flush()
+  await flushAll(t)
 })
 
-it('writes the once mark to the file before the approval reaches Hermes, and sends nothing when it cannot be saved (rule 5)', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-once-durable-'))
-  dirs.push(dir)
-  const { mkdir, rmdir } = await import('node:fs/promises')
-  const file = join(dir, 'conversations-kohako-web.json')
+it('writes the once hold to the ledger before the approval reaches Hermes, and sends nothing when it cannot (example 10)', async () => {
+  const dir = await tempDir('once-durable')
   const t = await start(dir)
-  // Hermes に許可が届いた時点の保存ファイルを記録する（この後 BFF だけが落ちても印が残っていること）。
-  const seen: boolean[] = []
+  // Hermes に許可が届いた時点の台帳ファイルを記録する（この後 BFF だけが落ちても行が残っていること）。
+  const seen: string[][] = []
   t.approve.mockImplementation(async () => {
-    const saved = JSON.parse(readFileSync(file, 'utf8')) as { entries: { requestId: string; onceRunning?: true }[] }
-    seen.push(!!saved.entries.find((e) => e.requestId === 'home-0001')?.onceRunning)
+    const saved = JSON.parse(readFileSync(ledgerFile(dir), 'utf8')) as { rows: { kind: string; requestId: string }[] }
+    seen.push(saved.rows.map((r) => `${r.kind}:${r.requestId}`))
     return 'ok'
   })
   await t.call('owner', 'messages', t.msg('home-0001'))
   await vi.waitFor(() => expect(t.calls).toHaveLength(1))
-  t.ask('home-0001')
-  await t.conversations.owner.flush()
-  // 保存できない（保存先が置き換えられない）間は、許可を Hermes へ送らず承認待ちのまま残す。
-  await rm(file)
-  await mkdir(file)
-  const approvalId = (await t.call('owner', 'requests/home-0001')).body.approval.approvalId
-  vi.spyOn(console, 'error').mockImplementation(() => {})
+  const approvalId = await askAndRead(t, 'home-0001')
+  await flushAll(t)
+  const fix = await breakLedger(dir)
   expect(await t.decide('home-0001', approvalId, 'once')).toEqual({ status: 503, body: { error: 'persist_failed' } })
   expect(t.approve).not.toHaveBeenCalled()
   expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('approval')
-  await t.conversations.owner.flush()
-  await rmdir(file)
+  await t.ledger.flush()
+  await fix()
   expect((await t.decide('home-0001', approvalId, 'once')).status).toBe(200)
-  expect(seen).toEqual([true])
-  await t.conversations.owner.flush()
-  await t.conversations.evenai.flush()
+  expect(seen).toEqual([['once:home-0001']])
+  await flushAll(t)
 })
 
-it('keeps a once-approved notification-reply run in the exclusion across a BFF restart (rule 5, example 11)', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-reply-restart-'))
-  dirs.push(dir)
+it('keeps a once-approved notification-reply run in the exclusion across a BFF restart (example 11)', async () => {
+  const dir = await tempDir('reply-restart')
   const t = await start(dir)
   // 通知返信と同じ形（resume 付き）で家の会話に入れる。
   const sent = t.conversations.owner.submit(
@@ -500,210 +525,143 @@ it('keeps a once-approved notification-reply run in the exclusion across a BFF r
   )
   expect('payloadHash' in sent).toBe(true)
   await vi.waitFor(() => expect(t.calls).toHaveLength(1))
-  t.ask('reply-0001')
-  const replyApproval = (await t.call('owner', 'requests/reply-0001')).body.approval.approvalId
-  expect((await t.decide('reply-0001', replyApproval, 'once')).status).toBe(200)
-  await t.conversations.owner.flush()
-  // 本文・返信は保存しない（追跡に要る項目と印だけ）。
-  const saved = JSON.parse(readFileSync(join(dir, 'conversations-kohako-web.json'), 'utf8')) as {
-    entries: { requestId: string; text?: string; reply?: unknown; onceRunning?: true }[]
-  }
-  const kept = saved.entries.find((e) => e.requestId === 'reply-0001')
-  expect(kept?.onceRunning).toBe(true)
-  expect(kept?.text).toBeUndefined()
+  expect((await t.decide('reply-0001', await askAndRead(t, 'reply-0001'), 'once')).status).toBe(200)
+  await flushAll(t)
+  // 台帳に本文は無い。
+  expect(readFileSync(ledgerFile(dir), 'utf8')).not.toContain('はい')
   const again = await start(dir)
-  expect(again.watched).toEqual(['run-reply-0001'])
   await again.call('evenai', 'messages', again.msg('evenai-0001'))
   await vi.waitFor(() => expect(again.calls).toHaveLength(1))
-  again.ask('evenai-0001')
-  const evenApproval = (await again.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  const evenApproval = await evenAsk(again, 'evenai-0001')
   expect((await again.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
-  // 通知返信の run が終われば許可できる。終わった通知返信は保存ファイルから消える。
-  again.done('reply-0001')
-  await vi.waitFor(async () => expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200))
-  await again.conversations.owner.flush()
-  const after = JSON.parse(readFileSync(join(dir, 'conversations-kohako-web.json'), 'utf8')) as {
-    entries: { requestId: string }[]
-  }
-  expect(after.entries.find((e) => e.requestId === 'reply-0001')).toBeUndefined()
-  await again.conversations.evenai.flush()
-  await t.conversations.owner.flush()
-  await t.conversations.evenai.flush()
+  // 通知返信の run が Hermes で終わり、家 BFF が裏の照会で確かめると許可できる。
+  await vi.waitFor(async () => {
+    again.done('reply-0001')
+    expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
+  })
+  await flushAll(t, again)
 })
 
-it('treats runs restored from a store written before the once mark as possibly once-approved (rule 5, example 12)', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-premark-'))
-  dirs.push(dir)
-  const { writeFile } = await import('node:fs/promises')
+it('converts a store written before the ledger once, counting unconfirmed runs and reply runs (example 12)', async () => {
+  const dir = await tempDir('migrate')
   const now = Date.now()
-  // 印を保存しない旧版が書いたファイル（onceMarks が無い）。家の run が実行中のまま入れ替わった。
-  await writeFile(
-    join(dir, 'conversations-kohako-web.json'),
-    JSON.stringify({
-      sessionStartedAt: now,
-      lastUse: now,
-      lastExchange: null,
-      entries: [
-        {
-          requestId: 'home-0001',
-          payloadHash: 'x',
-          text: 'やって',
-          status: 'pending',
-          createdAt: now,
-          runId: 'run-home-0001',
-          sessionId: `kohako-web-${now.toString(36)}`,
-          kind: 'text',
-        },
-      ],
-    }),
-  )
-  // 旧版の通知返信は会話ファイルに無いので、通知の記録から追跡を引き取る（初回だけ）。
-  const t = await start(dir, fakeHermes(), [
-    { requestId: 'reply-0002', runId: 'run-reply-0002', sessionId: 'kohako-web-reply-reply-0002', createdAt: now },
-  ])
-  expect(t.watched).toEqual(['run-home-0001', 'run-reply-0002'])
+  await writeLegacy(dir, 'conversations-kohako-web.json', [legacyRun('home-0001', now, { text: 'やって' })])
+  // 旧版の通知返信は会話ファイルに無いので、通知の記録から変換する。
+  const replies = [{ requestId: 'reply-0002', runId: 'run-reply-0002', claimedAt: new Date(now).toISOString() }]
+  const t = await start(dir, fakeHermes(), { replies })
   expect(
     (await t.call('owner', 'conversation/transcript')).body.items.map((i: { requestId: string }) => i.requestId),
   ).toEqual(['home-0001'])
   await t.call('evenai', 'messages', t.msg('evenai-0001'))
   await vi.waitFor(() => expect(t.calls).toHaveLength(1))
-  t.ask('evenai-0001')
-  const evenApproval = (await t.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  const evenApproval = await evenAsk(t, 'evenai-0001')
   expect((await t.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
   t.done('home-0001')
   await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
   expect((await t.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
-  t.done('reply-0002')
-  await vi.waitFor(async () => expect((await t.decide('evenai-0001', evenApproval, 'once')).status).toBe(200))
-  // 新しい版で保存し直したファイルは印の形式になり、次の再起動では推定しない。
-  await t.conversations.owner.flush()
-  const saved = JSON.parse(readFileSync(join(dir, 'conversations-kohako-web.json'), 'utf8')) as { onceMarks?: true }
-  expect(saved.onceMarks).toBe(true)
-  expect((await t.conversations.owner.restore())?.legacy).toBe(false)
-  await t.conversations.owner.flush()
-  await t.conversations.evenai.flush()
+  await vi.waitFor(async () => {
+    t.done('reply-0002')
+    expect((await t.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
+  })
+  await flushAll(t)
+  // 変換は 1 回だけ: 次の起動は台帳から戻す（通知の記録を渡しても行は増えない）。
+  const again = await start(dir, fakeHermes(), { replies })
+  await again.call('owner', 'messages', again.msg('home-0002'))
+  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  expect((await again.decide('home-0002', await askAndRead(again, 'home-0002'), 'once')).body).toEqual({
+    error: 'operation_running',
+  })
+  await flushAll(again)
 })
 
-it('keeps the once exclusion when the approved run ends unconfirmed, until the run is confirmed ended (rule 7, example 13)', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-unconfirmed-'))
-  dirs.push(dir)
+it('keeps the once exclusion when the approved run ends unconfirmed, until the run is confirmed ended (example 13)', async () => {
+  const dir = await tempDir('unconfirmed')
   const t = await start(dir)
   await t.call('owner', 'messages', t.msg('home-0001', 'やって'))
   await vi.waitFor(() => expect(t.calls).toHaveLength(1))
-  t.ask('home-0001')
-  const homeApproval = (await t.call('owner', 'requests/home-0001')).body.approval.approvalId
-  expect((await t.decide('home-0001', homeApproval, 'once')).status).toBe(200)
+  expect((await t.decide('home-0001', await askAndRead(t, 'home-0001'), 'once')).status).toBe(200)
   // 照会が打ち切られ、上流の終了を確かめられないまま家の依頼は結果不明で終わる。
   t.lost('home-0001')
   await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('unknown'))
   await t.call('evenai', 'messages', t.msg('evenai-0001'))
   await vi.waitFor(() => expect(t.calls).toHaveLength(2))
-  t.ask('evenai-0001')
-  const evenApproval = (await t.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  const evenApproval = await evenAsk(t, 'evenai-0001')
   expect((await t.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
-  // 再起動しても同じ（印は保存に残り、同じ run を見直す）。
-  await t.conversations.owner.flush()
-  await t.conversations.evenai.flush()
+  // 再起動しても同じ（台帳に残り、同じ run を裏で照会する）。
+  await flushAll(t)
   const again = await start(dir)
-  expect(again.watched).toContain('run-home-0001')
-  again.ask('evenai-0001')
-  const evenAgain = (await again.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  await vi.waitFor(() => expect(again.watched).toContain('run-home-0001'))
+  const evenAgain = await evenAsk(again, 'evenai-0001')
   expect((await again.decide('evenai-0001', evenAgain, 'once')).body).toEqual({ error: 'operation_running' })
-  // 拒否は通る（ここでは許可を試すため送らない）。見直しで終了を確かめると許可できる。
-  again.done('home-0001')
-  await vi.waitFor(async () => expect((await again.decide('evenai-0001', evenAgain, 'once')).status).toBe(200))
-  // 結果不明の表示は変えない（見直しは排他の印だけを解く）。
-  expect((await again.call('owner', 'requests/home-0001')).body.status).toBe('unknown')
-  await again.conversations.owner.flush()
-  await again.conversations.evenai.flush()
-})
-
-it('does not mark the store as the new format until the notification-reply runs are adopted (rule 7, example 14)', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-migrate-'))
-  dirs.push(dir)
-  const { writeFile } = await import('node:fs/promises')
-  const now = Date.now()
-  await writeFile(
-    join(dir, 'conversations-kohako-web.json'),
-    JSON.stringify({ sessionStartedAt: now, lastUse: now, lastExchange: null, entries: [] }),
-  )
-  const h = fakeHermes()
-  const conv = () =>
-    createConversation({ now: Date.now, hermes: h.hermes, prefix: 'kohako-web', store: dir, sweepMs: 0 })
-  // 1 回目の起動: 戻した直後（引き取りの前）に落ちる。
-  const first = conv()
-  expect((await first.restore({ holdMarks: true }))?.legacy).toBe(true)
-  await first.flush()
-  const read = () =>
-    JSON.parse(readFileSync(join(dir, 'conversations-kohako-web.json'), 'utf8')) as {
-      onceMarks?: true
-      entries: { requestId: string; onceRunning?: true }[]
-    }
-  expect(read().onceMarks).toBeUndefined()
-  // 2 回目の起動も旧版として扱い、引き取ってから新版の形式にする。
-  const second = conv()
-  expect((await second.restore({ holdMarks: true }))?.legacy).toBe(true)
-  second.adopt({
-    requestId: 'reply-0003',
-    runId: 'run-reply-0003',
-    sessionId: 'kohako-web-reply-reply-0003',
-    createdAt: now,
+  // 裏の照会で終了を確かめると許可できる。結果不明の表示は変えない。
+  await vi.waitFor(async () => {
+    again.done('home-0001')
+    expect((await again.decide('evenai-0001', evenAgain, 'once')).status).toBe(200)
   })
-  second.marksSettled()
-  await second.flush()
-  expect(read().onceMarks).toBe(true)
-  expect(read().entries.find((e) => e.requestId === 'reply-0003')?.onceRunning).toBe(true)
+  expect((await again.call('owner', 'requests/home-0001')).body.status).toBe('unknown')
+  await flushAll(t, again)
 })
 
-it('holds the Even busy lock for a request sent to Hermes before its run id was saved (rule 7, example 15)', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-orphan-'))
-  dirs.push(dir)
-  const { writeFile } = await import('node:fs/promises')
-  const write = (createdAt: number) =>
-    writeFile(
-      join(dir, 'conversations-kohako-web-evenai.json'),
-      JSON.stringify({
-        onceMarks: true,
-        sessionStartedAt: createdAt,
-        lastUse: createdAt,
-        lastExchange: null,
-        entries: [
-          {
-            requestId: 'evenai-0001',
-            payloadHash: 'x',
-            status: 'pending',
-            createdAt,
-            sessionId: `kohako-web-evenai-${createdAt.toString(36)}`,
-            kind: 'text',
-            origin: 'evenai',
-            resume: true,
-          },
-        ],
-      }),
-    )
-  await write(Date.now() - 60_000)
+it('does not drop a running pre-split Even request when the home conversation reaches 200 entries (example 14)', async () => {
+  const dir = await tempDir('prune')
+  const now = Date.now()
+  await writeLegacy(dir, 'conversations-kohako-web.json', [
+    legacyRun('evenai-0009', now - 1000, {
+      origin: 'evenai',
+      resume: true,
+      sessionId: `kohako-web-evenai-${now.toString(36)}`,
+    }),
+  ])
+  const t = await start(dir)
+  for (let i = 1; i <= 205; i++) {
+    const id = `home-${String(i).padStart(4, '0')}`
+    expect((await t.call('owner', 'messages', t.msg(id))).status).toBe(202)
+    await vi.waitFor(() => expect(t.calls.map((c) => c.id)).toContain(id))
+    t.done(id)
+    await vi.waitFor(() => expect(t.conversations.owner.get(id)?.status).toBe('done'))
+  }
+  // 旧依頼は消えず、確認待ち欄・停止の導線も残る。Even の別の発言は 429 のまま。
+  t.ask('evenai-0009')
+  expect((await t.call('owner', 'evenai/approvals')).body.items.map((i: { requestId: string }) => i.requestId)).toEqual(
+    ['evenai-0009'],
+  )
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0010'))).status).toBe(429)
+  await flushAll(t)
+}, 60_000)
+
+it('holds the Even busy lock for a request sent to Hermes before its run id was saved (example 15)', async () => {
+  const pending = (createdAt: number) => ({
+    requestId: 'evenai-0001',
+    payloadHash: 'x',
+    status: 'pending',
+    createdAt,
+    sessionId: `kohako-web-evenai-${createdAt.toString(36)}`,
+    kind: 'text',
+    origin: 'evenai',
+    resume: true,
+  })
+  const dir = await tempDir('orphan')
+  await writeLegacy(dir, 'conversations-kohako-web-evenai.json', [pending(Date.now() - 60_000)])
   const t = await start(dir)
   expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown')
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
   // 家は止まらない。
   expect((await t.call('owner', 'messages', t.msg('home-0001'))).status).toBe(202)
-  // もう一度再起動しても保持（保存に残る）。
-  await t.conversations.evenai.flush()
-  await t.conversations.owner.flush()
+  // もう一度再起動しても保持（台帳に残る）。
+  await flushAll(t)
   const again = await start(dir)
   expect((await again.call('evenai', 'messages', again.msg('evenai-0002'))).status).toBe(429)
-  await again.conversations.evenai.flush()
+  await flushAll(again)
   // 送ってから 14 分（作成の待ち 240 秒＋照会 600 秒）を過ぎていれば受け付ける。
-  await write(Date.now() - 841_000)
-  const later = await start(dir)
+  const old = await tempDir('orphan-old')
+  await writeLegacy(old, 'conversations-kohako-web-evenai.json', [pending(Date.now() - 841_000)])
+  const later = await start(old)
   expect((await later.call('evenai', 'messages', later.msg('evenai-0002'))).status).toBe(202)
-  await later.conversations.evenai.flush()
-  await later.conversations.owner.flush()
+  await flushAll(later)
 })
 
-it('holds the Even busy lock when the create response for an accepted request is lost without a restart (rule 7, example 16)', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-lost-create-'))
-  dirs.push(dir)
+it('holds the Even busy lock when the create response for an accepted request is lost without a restart (example 16)', async () => {
+  const dir = await tempDir('lost-create')
   const h = fakeHermes()
   const run = h.hermes.run
   // 最初の Even 依頼だけ、Hermes は受け付けたが作成の応答が届かない（run id 不明・結果は受付不明）。
@@ -714,15 +672,241 @@ it('holds the Even busy lock when the create response for an accepted request is
   const t = await start(dir, h)
   expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
   await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
-  // 先の run は動いているかもしれず、止める手段（run id）もない。見切りの時間まで Even の次の発言は受け付けない。
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
-  // 家は止まらない。
   expect((await t.call('owner', 'messages', t.msg('home-0001'))).status).toBe(202)
-  // 再起動しても保持（保存に残る）。
-  await t.conversations.evenai.flush()
-  await t.conversations.owner.flush()
+  await flushAll(t)
   const again = await start(dir)
   expect((await again.call('evenai', 'messages', again.msg('evenai-0002'))).status).toBe(429)
-  await again.conversations.evenai.flush()
-  await again.conversations.owner.flush()
+  await flushAll(again)
 })
+
+it('keeps the Even busy lock when an Even run with a run id ends unconfirmed, until it is confirmed ended (example 17)', async () => {
+  const t = await start(await tempDir('even-unknown'))
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  t.lost('evenai-0001')
+  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+  expect(t.calls).toHaveLength(1)
+  await vi.waitFor(async () => {
+    t.done('evenai-0001')
+    expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(202)
+  })
+  await flushAll(t)
+})
+
+it('keeps all 250 holds across a restart, without a count limit (example 18)', async () => {
+  const dir = await tempDir('many')
+  const now = Date.now()
+  const replies = Array.from({ length: 250 }, (_, i) => ({
+    requestId: `reply-${String(i).padStart(4, '0')}`,
+    runId: `run-reply-${String(i).padStart(4, '0')}`,
+    claimedAt: new Date(now - 1000 + i).toISOString(),
+  }))
+  const t = await start(dir, fakeHermes(), { replies })
+  await flushAll(t)
+  const again = await start(dir)
+  await again.call('evenai', 'messages', again.msg('evenai-0001'))
+  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  const evenApproval = await evenAsk(again, 'evenai-0001')
+  // 最も古い返信だけが残っていても断る。
+  await vi.waitFor(() => expect(again.watched).toContain('run-reply-0249'))
+  for (const r of replies.slice(1)) again.done(r.requestId)
+  await vi.waitFor(() => expect(again.ledger.rows().filter((r) => r.kind === 'once')).toHaveLength(1))
+  expect((await again.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
+  await vi.waitFor(async () => {
+    again.done('reply-0000')
+    expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
+  })
+  await flushAll(t, again)
+})
+
+it('sends nothing to Hermes when the Even hold cannot be written (example 19)', async () => {
+  const dir = await tempDir('even-durable')
+  const t = await start(dir)
+  await flushAll(t)
+  const fix = await breakLedger(dir)
+  expect(await t.call('evenai', 'messages', t.msg('evenai-0001'))).toEqual({
+    status: 503,
+    body: { error: 'persist_failed' },
+  })
+  expect(t.calls).toHaveLength(0)
+  await t.ledger.flush()
+  await fix()
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await flushAll(t)
+})
+
+it('starts with everything held when the ledger file is broken (example 20)', async () => {
+  const dir = await tempDir('broken')
+  await writeFile(ledgerFile(dir), '{"rows": [')
+  const t = await start(dir)
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(429)
+  expect((await t.call('owner', 'messages', t.msg('home-0001'))).status).toBe(202)
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  const approvalId = await askAndRead(t, 'home-0001')
+  expect((await t.decide('home-0001', approvalId, 'once')).body).toEqual({ error: 'operation_running' })
+  expect((await t.decide('home-0001', approvalId, 'deny')).status).toBe(200)
+  expect((await t.call('owner', 'requests/home-0001/cancel', {})).status).toBe(202)
+  // 再起動しても全部保留のまま（壊れていたことを台帳に残す）。
+  await flushAll(t)
+  const again = await start(dir)
+  expect((await again.call('evenai', 'messages', again.msg('evenai-0001'))).status).toBe(429)
+  await flushAll(again)
+})
+
+it('refuses the second of two concurrent once-approvals and of two concurrent Even messages (rule 7, write wait)', async () => {
+  const t = await start(await tempDir('concurrent'))
+  await t.call('owner', 'messages', t.msg('home-0001'))
+  await t.call('evenai', 'messages', t.msg('evenai-0001'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(2))
+  const home = await askAndRead(t, 'home-0001')
+  const even = await evenAsk(t, 'evenai-0001')
+  const results = await Promise.all([t.decide('home-0001', home, 'once'), t.decide('evenai-0001', even, 'once')])
+  expect(results.map((r) => r.status).sort()).toEqual([200, 409])
+  expect(t.approve).toHaveBeenCalledTimes(1)
+  t.done('evenai-0001')
+  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('done'))
+  const msgs = await Promise.all([
+    t.call('evenai', 'messages', t.msg('evenai-0002')),
+    t.call('evenai', 'messages', t.msg('evenai-0003')),
+  ])
+  expect(msgs.map((r) => r.status).sort()).toEqual([202, 429])
+  await flushAll(t)
+})
+
+/**
+ * 台帳の模型との照合: Lean の台帳の模型が出した並び（ledger-cases.txt）を家 BFF の入口に流し、各出来事の結果と、並びの後の
+ * 台帳の行（家の once 保留・Even の once 保留・Even 保留・全部保留）を比べる。U は照会の打ち切り（結果不明）、P は追っていない
+ * run が Hermes で終わり台帳の裏の照会で確かめる、R は家 BFF の再起動、Y は台帳に書けない時の許可、Ze は台帳に書けない時の Even の発言。
+ */
+it('agrees with the Lean ledger model on the enumerated event sequences', async () => {
+  const lines = readFileSync(new URL('../contract/evenai-split-model/ledger-cases.txt', import.meta.url), 'utf8')
+    .trim()
+    .split('\n')
+  expect(lines.length).toBeGreaterThan(600)
+  for (const line of lines) {
+    const [seq, results, , , bits] = line.split(' ')
+    const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-ledger-case-'))
+    dirs.push(dir)
+    const h = fakeHermes()
+    let t = await start(dir, h)
+    const current: Record<string, string> = {},
+      approvalId: Record<string, string> = {},
+      asking: Record<string, boolean> = {},
+      tracked: Record<string, boolean> = {},
+      watchedFrom: Record<string, number> = {}
+    let n = 0
+    const got: string[] = []
+    const res = (r: { status: number; body: Record<string, unknown> }) =>
+      r.status === 200 || r.status === 202
+        ? 'ok'
+        : r.status === 429
+          ? 'busy'
+          : r.body.error === 'operation_running'
+            ? 'running'
+            : r.status === 503
+              ? 'fail'
+              : r.status === 409
+                ? 'stale'
+                : `http${r.status}`
+    const refresh = async (c: string) => {
+      const v = (await t.call('owner', `requests/${current[c]}`)).body
+      if (v.approval) approvalId[c] = v.approval.approvalId
+    }
+    // 追っていない run を台帳の裏の照会が見始めるのを待つ。
+    const probed = (c: string) =>
+      vi.waitFor(() => expect(h.watched.slice(watchedFrom[c])).toContain(`run-${current[c]}`))
+    for (const ev of seq.split(',')) {
+      const c = ev[1],
+        id = current[c]
+      if (ev === 'R') {
+        await flushAll(t)
+        for (const s of servers.splice(0)) {
+          s.closeAllConnections()
+          await new Promise<void>((r) => s.close(() => r()))
+        }
+        for (const k of Object.keys(current)) if (!tracked[k]) watchedFrom[k] = h.watched.length
+        t = await start(dir, h)
+        for (const k of Object.keys(current))
+          if (tracked[k] && asking[k]) {
+            t.ask(current[k])
+            await refresh(k)
+          }
+        got.push('ok')
+      } else if (ev[0] === 'S' || ev === 'Ze') {
+        const rid = `${c === 'h' ? 'home' : 'evenai'}-${String(++n).padStart(4, '0')}`
+        // 模型は消す書き込みが成功する前提: 先に済んだ書き込みを終えてから台帳を壊す。
+        if (ev === 'Ze') await t.ledger.flush()
+        const fix = ev === 'Ze' ? await breakLedger(dir) : undefined
+        const r = await t.call(c === 'h' ? 'owner' : 'evenai', 'messages', t.msg(rid))
+        await fix?.()
+        if (r.status === 202) {
+          current[c] = rid
+          tracked[c] = true
+          asking[c] = false
+          approvalId[c] = '0000000000000000'
+          await vi.waitFor(() => expect(h.calls.map((x) => x.id)).toContain(rid))
+        }
+        got.push(res(r))
+      } else if (ev[0] === 'Q') {
+        if (tracked[c]) {
+          t.ask(id)
+          await refresh(c)
+          asking[c] = true
+        } else if (t.ledger.rows().some((r) => r.requestId === id)) {
+          // 台帳に行の無い run は家 BFF が照会しない（Hermes の承認要求は誰にも届かず、台帳も変わらない）。
+          await probed(c)
+          t.ask(id)
+          await vi.waitFor(() =>
+            expect(t.ledger.rows().filter((r) => r.kind === 'once' && r.requestId === id)).toEqual([]),
+          )
+        }
+        got.push('ok')
+      } else if (ev[0] === 'A' || ev[0] === 'Y' || ev[0] === 'D') {
+        if (ev[0] === 'Y') await t.ledger.flush()
+        const fix = ev[0] === 'Y' ? await breakLedger(dir) : undefined
+        const r = await t.decide(id, approvalId[c], ev[0] === 'D' ? 'deny' : 'once')
+        await fix?.()
+        if (r.status === 200) asking[c] = false
+        got.push(res(r))
+      } else if (ev[0] === 'F') {
+        t.done(id)
+        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('done'))
+        tracked[c] = false
+        got.push('ok')
+      } else if (ev[0] === 'U') {
+        watchedFrom[c] = h.watched.length
+        t.lost(id)
+        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('unknown'))
+        tracked[c] = false
+        got.push('ok')
+      } else if (ev[0] === 'P') {
+        if (t.ledger.rows().some((r) => r.requestId === id)) {
+          await probed(c)
+          t.done(id)
+        }
+        await vi.waitFor(() => expect(t.ledger.rows().filter((r) => r.requestId === id)).toEqual([]))
+        got.push('ok')
+      } else if (ev[0] === 'C') {
+        const r = await t.call('owner', `requests/${id}/cancel`, {})
+        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('failed'))
+        tracked[c] = false
+        got.push(res(r))
+      }
+    }
+    const rows = t.ledger.rows()
+    const has = (kind: string, c: string) =>
+      rows.some((r) => r.kind === kind && current[c] !== undefined && r.requestId === current[c]) ? '1' : '0'
+    const seen = `${has('once', 'h')}${has('once', 'e')}${has('even', 'e')}0`
+    expect(`${seq} ${got.join(',')} ${seen} ${rows.length}`).toBe(
+      `${seq} ${results} ${bits} ${[...bits].filter((b) => b === '1').length}`,
+    )
+    await flushAll(t)
+    for (const s of servers.splice(0)) {
+      s.closeAllConnections()
+      await new Promise<void>((r) => s.close(() => r()))
+    }
+  }
+}, 900_000)

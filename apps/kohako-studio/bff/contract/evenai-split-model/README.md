@@ -44,3 +44,21 @@ CI: `.github/workflows/test-kohako-evenai-split-model.yml`（証明・sorry/公�
 - 承認の期限切れ（自動拒否）、Hermes への承認送信の失敗（unknown）、全文を出せない承認（自動拒否）、家 BFF の再起動（unit test の例 6・7 で確かめる）。
 - 眼鏡（g2）・検証用・通知返信・なでる・現場、Crystal701 のひとこと（家の会話の busy）。
 - 「許可済みの操作が実行中」は、許可した run が終わるか次の承認を求めるまでと近似している（Hermes の道具 1 回ごとの終わりは家 BFF から見えない）。
+
+## 台帳の模型（`Ledger` 名前空間、決まり 7、BOXP-1085 の停滞レビューで追加）
+
+会話の模型は「許可済み」を会話の状態として持つため、家 BFF が追うのをやめる（結果不明）・再起動する・保存に失敗する場合を表せず、codex review の P0 が同じ領域で続いた。台帳の模型は Hermes の実際の状態（rh/re）と家 BFF の台帳（once 保留 oh/oe・Even 保留 ev・全部保留 all）を分けて持ち、門（409 `operation_running`・Even の 429 `busy`）が台帳だけを見る。
+
+| 仕様の規則 | 定理 |
+| --- | --- |
+| どの順でも（結果不明 U・裏の照会 P・再起動 R・書けない Y/Ze・台帳の破損 K を含め）許可済みの操作は 2 つ同時に走らない | `inv_step`・`inv_run`・`never_two_approved` |
+| Even の発言が通るのは Hermes に Even の run が無い時だけ | `even_submit_ok_idle` |
+| 一度だけ許可が通るのは、もう片方が許可済みでない時だけ | `approve_ok_other` |
+| 先に書く（書けなければ何も変えない） | `sent_has_row` |
+| 結果不明・再起動・拒否は台帳の行を減らさない | `keep_rows` |
+| 門は台帳と自分の会話だけを見る | `approve_gate_local`・`even_gate_local` |
+
+- 照合: `lean --run EvenaiSplitModel.lean ledger > ledger-cases.txt`（長さ 5 までで U/P/R を含み最後が門の並び、長さ 6〜7 で両方の許可を試す並び。計 679 本）。bff の unit test「agrees with the Lean ledger model」が家 BFF の HTTP 入口に流し、結果と並びの後の台帳の行（`ledger-cases.txt` の末尾 4 桁＝家の once・Even の once・Even 保留・全部保留）を比べる。
+- 出来事の名前: S 発言・Q 承認を求める・A 許可・Y 書けない時の許可・Ze 書けない時の Even の発言・D 拒否・F 終わる・U 結果不明・P 裏の照会で終了を確かめる・C 停止・R 再起動。
+- 省いたもの: 台帳の破損（K）と全部保留の期限（E）は並びに入れず unit test の例 20 で確かめる。全部保留の期限は「24 時間までに前の run は Hermes で終わっている」前提。台帳を消す書き込みは成功する前提（失敗しても行が残るだけで安全側）。期限切れによる行の削除、実際の並行（同時に来た 2 つの許可は例「rule 7, write wait」で確かめる）。
+- TLA+: 使わない。家 BFF は 1 process で、門の判定とメモリ上の台帳への記入は同期区間。書き込み待ちの間に来た要求はメモリ上の行で断る。

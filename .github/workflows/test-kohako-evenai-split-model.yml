@@ -2,7 +2,7 @@ name: Test Kohako Evenai Split Model
 
 # BOXP-1074: Lean model of splitting the Even AI conversation from the kohako-home conversation
 # (apps/kohako-studio/bff/contract/evenai-split-model/). It checks the proofs (no sorry, no
-# added axiom) and that cases.txt is what the model generates.
+# added axiom) and that cases.txt and ledger-cases.txt are what the model generates.
 # The implementation replay of cases.txt runs in the bff unit tests (Docker build).
 # Not a required check yet: the required Lean path is being generalised in BOXP-673.
 
@@ -88,4 +88,6 @@ jobs:
           fi
           lean --run EvenaiSplitModel.lean >"${RUNNER_TEMP}/cases.txt" || status=1
           cmp "${RUNNER_TEMP}/cases.txt" cases.txt || { echo "::error::cases.txt differs from what EvenaiSplitModel.lean generates"; status=1; }
+          lean --run EvenaiSplitModel.lean ledger >"${RUNNER_TEMP}/ledger-cases.txt" || status=1
+          cmp "${RUNNER_TEMP}/ledger-cases.txt" ledger-cases.txt || { echo "::error::ledger-cases.txt differs from what EvenaiSplitModel.lean generates"; status=1; }
           exit "${status}"

@@ -13,7 +13,8 @@ import type { createDeviceTrial } from './device-trial.js'
 import { VIEW_INSTRUCTIONS } from './views.js'
 import type { StatusPayload, TicketResult } from './status.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createConversation, type DeliveryTimings, holding, type Input, VIAS, type Via } from './conversation.js'
+import { createConversation, type DeliveryTimings, type Input, VIAS, type Via } from './conversation.js'
+import { createGateLedger, type GateLedger, ORPHAN_HOLD_MS } from './gate-ledger.js'
 import type { createHermes } from './hermes.js'
 import { type createTts, TtsError } from './tts.js'
 import { pcmToWav, STT_FINAL_FIELDS } from './stt.js'
@@ -100,6 +101,8 @@ export function createApp(opts: {
     /** BOXP-1074: Even AI 専用の会話（家の通常会話・送信待ちと分ける）。無ければ Even の発言は 503。 */
     evenai?: ReturnType<typeof createConversation>
   }
+  /** BOXP-1074 決まり 7: 会話をまたぐ排他と Even の受付が見る台帳（conversations と同じものを渡す）。 */
+  ledger?: GateLedger
   status?: { get: () => Promise<StatusPayload>; ticket: (id: string) => Promise<TicketResult> }
   /** BOXP-982 段 1: 家の盤（閲覧のみ）。本人は実際の盤、検証用は合成の盤。未設定なら 503。 */
   kanban?: ReturnType<typeof createKanban>
@@ -122,6 +125,8 @@ export function createApp(opts: {
   // BOXP-677: 5 MiB を超える添付（PDF は最大 30 MiB）の受信・抽出は同時に 1 件だけにして、BFF のメモリ上限 256Mi を超えない。
   let largeUpload = false
   const geocode = createGeocoder({ fetcher })
+  // BOXP-1074 決まり 7: conversations を渡さない時は、ここで作る会話どうしでメモリだけの台帳を共有する。
+  const ledger = opts.ledger ?? (opts.conversations ? undefined : createGateLedger({ now, probeMs: 0 }))
   const conversations =
     opts.conversations ??
     (opts.hermes
@@ -134,6 +139,7 @@ export function createApp(opts: {
             delivery: opts.delivery,
             recover: true,
             ignoreOrigin: 'evenai',
+            ledger,
           }),
           verifier: createConversation({
             now,
@@ -142,7 +148,7 @@ export function createApp(opts: {
             geocode,
             delivery: opts.delivery,
           }),
-          evenai: createConversation({ now, hermes: opts.hermes, prefix: 'kohako-web-evenai' }),
+          evenai: createConversation({ now, hermes: opts.hermes, prefix: 'kohako-web-evenai', ledger }),
         }
       : undefined)
   const telop =
@@ -895,11 +901,6 @@ export function createApp(opts: {
       if (!isRecord(x) || typeof x.requestId !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(x.requestId))
         return json(400, { error: 'invalid' })
       if (route === 'approvals') {
-        // BOXP-1074 決まり 5: 一度だけ許可した操作が終わっていない依頼。保存した印（再起動後も残る）か、いまの承認の once 消費。
-        // 会話ごとに進行中は 1 件なので「自分以外」は他方の会話の依頼になる。ただし分ける前に家の会話へ入った Even 発が残る間は
-        // Even 発どうしも数える（origin で他方を決めると旧・新の Even 依頼が互いを見逃すため）。
-        const onceRunning = (e: { onceRunning?: true; approval?: { consumed: boolean; choice?: 'once' | 'deny' } }) =>
-          !!e.onceRunning || (!!e.approval?.consumed && e.approval.choice === 'once')
         const found = locate(x.requestId)
         if (!found) return json(404, { error: 'unknown_request' })
         const target = found.entry
@@ -915,19 +916,8 @@ export function createApp(opts: {
           !/^[a-f0-9]{16}$/.test(x.approvalId)
         )
           return json(400, { error: 'invalid' })
-        // BOXP-1074 決まり 5: 会話が並んでも、承認が要る操作は会話をまたいで 1 つずつ。もう片方（家⇔Even）で一度だけ許可した
-        // 操作の run が終わっていない間は、この承認待ちへの許可を断る（Hermes へは送らない）。拒否・停止はいつでも通す。
-        if (
-          x.choice === 'once' &&
-          awaitingApproval(target) &&
-          target.approval?.approvalId === x.approvalId &&
-          [conversations?.owner, conversations?.evenai].some(
-            // 決まり 7: 終わったと確かめられない（unknown・internal_error で終わった）run も、印がある限り数える。
-            (c) =>
-              !!c?.where((e) => e !== target && onceRunning(e) && (e.status === 'pending' || !e.upstreamEnded)).length,
-          )
-        )
-          return json(409, { error: 'operation_running' })
+        // BOXP-1074 決まり 5・7: 会話をまたぐ一度だけ許可の排他（409 operation_running）と台帳への先書き（503 persist_failed）は
+        // approve の中で台帳だけを見て決める。拒否・停止はいつでも通す。
         const result = await found.conv.approve(x.requestId, x.approvalId, x.choice)
         return result === 'ok'
           ? json(200, { status: 'pending' })
@@ -1066,13 +1056,26 @@ export function createApp(opts: {
       // BOXP-1074: conv は Even 専用の会話なので、家の送信待ちとは別に 1 依頼ずつ。
       // BOXP-1074 決まり 6: 分ける前に家の会話へ入った Even 発がまだ進行中なら、Even の新しい発言は受けない（Even の受付は
       // 旧・新を合わせて 1 件ずつ）。同じ受付番号の再送は従来どおり（旧依頼として locate で見える）。
+      // BOXP-1074 決まり 7: Even の受付は台帳の Even 保留だけで数える（旧方式の Even 発・結果不明・run id の分からない依頼も
+      // 台帳に残る）。新しい発言は Even 保留を台帳に書き終えてから Hermes へ送る（書けなければ送らず 503）。
+      let evenRow = false
       if (input.origin === 'evenai' && !conv.get(input.requestId)) {
         const legacy = conversations?.owner.check(input)
         if (legacy && 'error' in legacy) return json(409, legacy)
         if (legacy?.origin === 'evenai') return json(202, view(legacy, must(conversations).owner, principal))
+        if (ledger?.held('even', input.requestId) || conv.busy()) return json(429, { error: 'busy' })
         const t = now()
-        if (conversations?.owner.where((e) => e.origin === 'evenai' && holding(e, t)).length)
-          return json(429, { error: 'busy' })
+        if (
+          ledger &&
+          !(await ledger.add({ kind: 'even', requestId: input.requestId, at: t, until: t + ORPHAN_HOLD_MS }))
+        )
+          return json(503, { error: 'persist_failed' })
+        evenRow = true
+        // 書き込みを待つ間に期限が切れた発言は Hermes へ渡さない。
+        if (x.expiresAt <= now()) {
+          ledger?.release('even', input.requestId)
+          return json(410, { error: 'expired' })
+        }
       }
       const entry =
         input.origin === 'evenai'
@@ -1086,6 +1089,8 @@ export function createApp(opts: {
                 ? turnInstructions + ownerTaskInstructions
                 : turnInstructions,
             )
+      // 受け付けなかった（busy・内容違い）なら置いた Even 保留を外す（Hermes へは送っていない）。
+      if (evenRow && !('payloadHash' in entry)) ledger?.release('even', input.requestId)
       return 'payloadHash' in entry
         ? json(202, view(entry, conv, principal))
         : json(entry.error === 'busy' ? 429 : 409, entry)
