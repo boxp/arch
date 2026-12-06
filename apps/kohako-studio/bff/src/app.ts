@@ -14,7 +14,14 @@ import { VIEW_INSTRUCTIONS } from './views.js'
 import type { StatusPayload, TicketResult } from './status.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createConversation, type DeliveryTimings, type Input, VIAS, type Via } from './conversation.js'
-import { createGateLedger, EVENAI_CONV, type GateLedger, type GateRef, ORPHAN_HOLD_MS } from './gate-ledger.js'
+import {
+  createGateLedger,
+  EVENAI_CONV,
+  type GateLedger,
+  type GateRef,
+  HOME_CONV,
+  ORPHAN_HOLD_MS,
+} from './gate-ledger.js'
 import type { createHermes } from './hermes.js'
 import { type createTts, TtsError } from './tts.js'
 import { pcmToWav, STT_FINAL_FIELDS } from './stt.js'
@@ -850,10 +857,28 @@ export function createApp(opts: {
       // 実行中は許可した操作の要約と受付番号だけで、家の画面は停止だけを置く）。
       if (method === 'GET' && route === 'evenai/approvals') {
         if (principal !== 'owner') return json(403, { error: 'forbidden' })
+        // 例 28: 許可した操作の内容（e.approval）は保存しないので、再起動後は台帳の once 保留（その依頼・その run）と
+        // run id を持つ進行中の依頼から「実行中」を出す（停止を押せるように）。要約は固定文。
+        const onceRows = ledger?.rows().filter((r) => r.kind === 'once') ?? []
+        const restoredRunning = (
+          c: NonNullable<typeof conversations>['owner'],
+          e: NonNullable<ReturnType<NonNullable<typeof conversations>['owner']['get']>>,
+        ) =>
+          e.status === 'pending' &&
+          !!e.runId &&
+          !e.approval &&
+          onceRows.some(
+            (r) =>
+              r.conv === (c === conversations?.evenai ? EVENAI_CONV : HOME_CONV) &&
+              r.requestId === e.requestId &&
+              (!r.runId || r.runId === e.runId),
+          )
         const items = [conversations?.evenai, conversations?.owner].flatMap((c) =>
           c
             ? c
-                .where((e) => e.origin === 'evenai' && (awaitingApproval(e) || approvedRunning(e)))
+                .where(
+                  (e) => e.origin === 'evenai' && (awaitingApproval(e) || approvedRunning(e) || restoredRunning(c, e)),
+                )
                 .map((e) =>
                   awaitingApproval(e)
                     ? view(e, c, principal)
@@ -861,7 +886,11 @@ export function createApp(opts: {
                         requestId: e.requestId,
                         origin: 'evenai',
                         status: 'running',
-                        approved: { summary: must(e.approval).summary },
+                        approved: {
+                          summary: e.approval
+                            ? e.approval.summary
+                            : '一度だけ許可した操作を実行中（内容は再起動のため表示できません）',
+                        },
                       },
                 )
             : [],

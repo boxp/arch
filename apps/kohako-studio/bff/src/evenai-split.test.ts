@@ -470,6 +470,38 @@ it('keeps the once exclusion across a BFF restart while the approved run continu
   await flushAll(t, again)
 })
 
+it('keeps a once-approved running Even operation in the approvals panel with stop after a BFF restart (example 28)', async () => {
+  const dir = await tempDir('even-running-restart')
+  const t = await start(dir)
+  await t.call('evenai', 'messages', t.msg('evenai-0001'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  expect((await t.decide('evenai-0001', await evenAsk(t, 'evenai-0001'), 'once')).status).toBe(200)
+  await flushAll(t)
+  // BFF だけ再起動（Hermes の run は続く）。
+  const again = await start(dir)
+  expect(again.watched).toEqual(['run-evenai-0001'])
+  expect((await again.call('owner', 'evenai/approvals')).body).toEqual({
+    items: [
+      {
+        requestId: 'evenai-0001',
+        origin: 'evenai',
+        status: 'running',
+        approved: { summary: '一度だけ許可した操作を実行中（内容は再起動のため表示できません）' },
+      },
+    ],
+  })
+  // 家の承認待ちへの once はその間断る（例 9）。
+  await again.call('owner', 'messages', again.msg('home-0001'))
+  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  const homeApproval = await askAndRead(again, 'home-0001')
+  expect((await again.decide('home-0001', homeApproval, 'once')).body).toEqual({ error: 'operation_running' })
+  // 停止 → 202、run が止まり、表示は消える。
+  expect((await again.call('owner', 'requests/evenai-0001/cancel', {})).status).toBe(202)
+  await vi.waitFor(() => expect(again.stop).toHaveBeenCalledWith('run-evenai-0001'))
+  await vi.waitFor(async () => expect((await again.call('owner', 'evenai/approvals')).body).toEqual({ items: [] }))
+  await flushAll(t, again)
+})
+
 it('counts a pre-split Even request in the Even busy lock and the once exclusion (rule 6, example 7)', async () => {
   const dir = await tempDir('legacy-busy')
   const now = Date.now()
