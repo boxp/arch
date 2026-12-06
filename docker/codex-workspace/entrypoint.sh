@@ -289,6 +289,23 @@ configure_even_terminal() {
   local token="${EVEN_TERMINAL_TOKEN:-}"
 
   /usr/sbin/runuser -u boxp -- install -d -m 0700 "${config_dir}"
+  # BOXP-1071: even-terminal 0.20 rewrites config.json into version 2, which
+  # 0.10.5 refuses (exit 1, the whole container down). Whatever a newer
+  # even-terminal left behind, a revert to this entrypoint has to start, so a
+  # config.json that is not version 1 (or not JSON) is moved aside, as boxp,
+  # and a version 1 one is seeded again below. Only the version is checked:
+  # that is what a newer release changes.
+  if [[ -e "${config}" || -L "${config}" ]] &&
+    ! /usr/sbin/runuser -u boxp -- jq -e '.version == 1' "${config}" >/dev/null 2>&1; then
+    local aside
+    aside="${config}.unsupported-$(date -u +%Y%m%dT%H%M%SZ)"
+    echo "codex-workspace-entrypoint: ${config} is not an even-terminal 0.10 (version 1) config; moving it to ${aside}" >&2
+    /usr/sbin/runuser -u boxp -- mv -T -n -- "${config}" "${aside}"
+    if [[ -e "${config}" || -L "${config}" ]]; then
+      echo "codex-workspace-entrypoint: failed to move ${config} aside" >&2
+      exit 1
+    fi
+  fi
   if [[ -e "${config}" ]]; then
     return
   fi
