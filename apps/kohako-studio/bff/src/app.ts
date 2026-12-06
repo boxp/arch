@@ -895,6 +895,11 @@ export function createApp(opts: {
       if (!isRecord(x) || typeof x.requestId !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(x.requestId))
         return json(400, { error: 'invalid' })
       if (route === 'approvals') {
+        // BOXP-1074 決まり 5: 一度だけ許可した操作が終わっていない依頼。保存した印（再起動後も残る）か、いまの承認の once 消費。
+        // 会話ごとに進行中は 1 件なので「自分以外」は他方の会話の依頼になる。ただし分ける前に家の会話へ入った Even 発が残る間は
+        // Even 発どうしも数える（origin で他方を決めると旧・新の Even 依頼が互いを見逃すため）。
+        const onceRunning = (e: { onceRunning?: true; approval?: { consumed: boolean; choice?: 'once' | 'deny' } }) =>
+          !!e.onceRunning || (!!e.approval?.consumed && e.approval.choice === 'once')
         const found = locate(x.requestId)
         if (!found) return json(404, { error: 'unknown_request' })
         const target = found.entry
@@ -917,14 +922,7 @@ export function createApp(opts: {
           awaitingApproval(target) &&
           target.approval?.approvalId === x.approvalId &&
           [conversations?.owner, conversations?.evenai].some(
-            (c) =>
-              !!c?.where(
-                (e) =>
-                  (e.origin === 'evenai') !== (target.origin === 'evenai') &&
-                  e.status === 'pending' &&
-                  !!e.approval?.consumed &&
-                  e.approval.choice === 'once',
-              ).length,
+            (c) => !!c?.where((e) => e !== target && e.status === 'pending' && onceRunning(e)).length,
           )
         )
           return json(409, { error: 'operation_running' })
@@ -1062,6 +1060,15 @@ export function createApp(opts: {
       // BOXP-1040 TD-02（A'、CD-10）: Even 発は家と同じ道具の規則（kohako-web-*）で、家の履歴と混ざらない Even 専用の session に送る。
       // Idempotency-Key を固定するので、同じ requestId の再送は Hermes で同じ run になる。承認・停止は家の画面で（通知返信と同じ追跡）。
       // BOXP-1074: conv は Even 専用の会話なので、家の送信待ちとは別に 1 依頼ずつ。
+      // BOXP-1074 決まり 6: 分ける前に家の会話へ入った Even 発がまだ進行中なら、Even の新しい発言は受けない（Even の受付は
+      // 旧・新を合わせて 1 件ずつ）。同じ受付番号の再送は従来どおり（旧依頼として locate で見える）。
+      if (input.origin === 'evenai' && !conv.get(input.requestId)) {
+        const legacy = conversations?.owner.check(input)
+        if (legacy && 'error' in legacy) return json(409, legacy)
+        if (legacy?.origin === 'evenai') return json(202, view(legacy, must(conversations).owner, principal))
+        if (conversations?.owner.where((e) => e.origin === 'evenai' && e.status === 'pending').length)
+          return json(429, { error: 'busy' })
+      }
       const entry =
         input.origin === 'evenai'
           ? conv.submit(input, studioInstructions + ownerTaskInstructions + evenaiInstructions, undefined, {

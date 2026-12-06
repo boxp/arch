@@ -75,6 +75,11 @@ type Entry = {
   attachments?: { id: string; name: string }[]
   resume?: boolean
   cancelRequested?: boolean
+  /**
+   * BOXP-1074 決まり 5: この run で本人が一度だけ許可した操作がまだ終わっていない印（保存する）。BFF だけ再起動しても Hermes の
+   * run は続くので、復元後も会話をまたぐ once 許可の排他に数える。次の承認が届く（＝許可した操作の後で止まった）と外す。
+   */
+  onceRunning?: true
   /** 停止依頼後に届いた承認・なでるの自動 deny。cancel は全件の完了を待ち、unknown があれば停止を成功とはしない。 */
   lateDenies?: Promise<'ok' | 'not_pending' | 'unknown'>[]
   cancelUnconfirmed?: boolean
@@ -257,6 +262,7 @@ export function createConversation({
             views,
             attachments,
             cancelRequested,
+            onceRunning,
             visit,
             origin,
             via,
@@ -278,6 +284,7 @@ export function createConversation({
             ...(origin ? { origin } : {}),
             ...(via ? { via } : {}),
             ...(cancelRequested ? { cancelRequested: true as const } : {}),
+            ...(onceRunning ? { onceRunning: true as const } : {}),
             ...(resume ? { resume: true as const } : {}),
           }),
         ),
@@ -509,8 +516,18 @@ export function createConversation({
       if (approval.denyOnly && choice === 'once') return 'approval_stale' as const
       approval.consumed = true
       approval.choice = choice
+      // BOXP-1074: Hermes へ送る前に印を付けて保存する（送った後・結果を待つ間に再起動しても排他を失わない）。
+      if (choice === 'once') {
+        entry.onceRunning = true
+        save()
+      }
       approval.pendingResult = hermes.approve(approval.runId, choice, approval.hermesRequestId, approval.generation)
       approval.result = await approval.pendingResult
+      // 許可が Hermes に届かなかった（承認待ちが既に無い）なら操作は始まっていない。unknown は始まった可能性があるので残す。
+      if (choice === 'once' && approval.result === 'not_pending' && entry.approval === approval && entry.onceRunning) {
+        delete entry.onceRunning
+        save()
+      }
       return approval.result
     },
     /** 実行中の run を止める。run id がまだ無ければ判明した時点で止める。止めた結果は failed/cancelled になる。 */
@@ -739,6 +756,11 @@ export function createConversation({
         )
           return
         const shown = approvalSummary(approval)
+        // BOXP-1074: 次の承認待ちで止まった＝先に許可した操作は終わっている。
+        if (entry.onceRunning) {
+          delete entry.onceRunning
+          save()
+        }
         entry.approval = {
           approvalId: randomBytes(8).toString('hex'),
           runId,

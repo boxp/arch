@@ -361,3 +361,83 @@ it('agrees with the Lean model on the enumerated event sequences', async () => {
     }
   }
 }, 600_000)
+
+it('keeps the once-approval exclusion across a BFF restart while the approved run continues (rule 5, example 6)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-once-restart-'))
+  dirs.push(dir)
+  const t = await start(dir)
+  await t.call('owner', 'messages', t.msg('home-0001'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  t.ask('home-0001')
+  const homeApproval = (await t.call('owner', 'requests/home-0001')).body.approval.approvalId
+  expect((await t.decide('home-0001', homeApproval, 'once')).status).toBe(200)
+  await t.conversations.owner.flush()
+  // BFF だけ再起動（Hermes の run は続く）。
+  const again = await start(dir)
+  expect(again.watched).toEqual(['run-home-0001'])
+  await again.call('evenai', 'messages', again.msg('evenai-0001'))
+  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  again.ask('evenai-0001')
+  const evenApproval = (await again.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  expect(await again.decide('evenai-0001', evenApproval, 'once')).toEqual({
+    status: 409,
+    body: { error: 'operation_running' },
+  })
+  expect(again.approve).not.toHaveBeenCalled()
+  // 許可した操作の後で次の承認待ちに止まれば、先の操作は終わっている。
+  again.ask('home-0001')
+  await vi.waitFor(async () => expect((await again.call('owner', 'requests/home-0001')).body.status).toBe('approval'))
+  expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
+  await again.conversations.owner.flush()
+  await again.conversations.evenai.flush()
+  await t.conversations.owner.flush()
+  await t.conversations.evenai.flush()
+})
+
+it('counts a pre-split Even request in the Even busy lock and the once exclusion (rule 6, example 7)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-legacy-busy-'))
+  dirs.push(dir)
+  const { writeFile } = await import('node:fs/promises')
+  const now = Date.now()
+  await writeFile(
+    join(dir, 'conversations-kohako-web.json'),
+    JSON.stringify({
+      sessionStartedAt: now,
+      lastUse: now,
+      lastExchange: null,
+      entries: [
+        {
+          requestId: 'evenai-0009',
+          payloadHash: 'x',
+          status: 'pending',
+          createdAt: now,
+          runId: 'run-evenai-0009',
+          sessionId: `kohako-web-evenai-${now.toString(36)}`,
+          kind: 'text',
+          origin: 'evenai',
+          resume: true,
+        },
+      ],
+    }),
+  )
+  const t = await start(dir)
+  t.ask('evenai-0009')
+  // 旧依頼が進行中の間、Even の別の発言は受けない（Hermes へは送らない）。
+  expect(await t.call('evenai', 'messages', t.msg('evenai-0010'))).toEqual({ status: 429, body: { error: 'busy' } })
+  expect(t.calls).toHaveLength(0)
+  // 家は通る。
+  expect((await t.call('owner', 'messages', t.msg('home-0001'))).status).toBe(202)
+  const legacyApproval = (await t.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  expect((await t.decide('evenai-0009', legacyApproval, 'once')).status).toBe(200)
+  // 旧依頼の許可済み操作が実行中なら、家の once も断る。
+  await vi.waitFor(() => expect(t.calls.map((c) => c.id)).toEqual(['home-0001']))
+  t.ask('home-0001')
+  const homeApproval = (await t.call('owner', 'requests/home-0001')).body.approval.approvalId
+  expect((await t.decide('home-0001', homeApproval, 'once')).body).toEqual({ error: 'operation_running' })
+  // 旧依頼が終われば Even の発言を受ける。
+  t.done('evenai-0009')
+  await vi.waitFor(async () => expect((await t.call('owner', 'requests/evenai-0009')).body.status).toBe('done'))
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0010'))).status).toBe(202)
+  await t.conversations.owner.flush()
+  await t.conversations.evenai.flush()
+})
