@@ -159,7 +159,7 @@ it('§7.7.3/7.7.4: telop がいまの家の会話のセッションで Sol を 1
     expect(run.text).toContain('番号:')
     expect(run.text).toContain('kohako-x-read')
     expect(run.text).not.toContain('Langfuse')
-    expect(run.text).toContain('見出し:')
+    expect(run.text).toContain('名前:')
     expect(run.instructions).toContain('Owner の発言')
     expect(run.instructions).toContain('道具')
     // 家の画面の履歴には載らない（本人の発言にしない）
@@ -477,4 +477,36 @@ it('§7.8.4: 依頼の行は Hermes のフックの telop 表の入口で始ま�
   // boxp/lolice argoproj/hermes-agent/plugins/kohako-g2-context _TELOP_ENTRY と _TOUCH_MARKER（リポジトリを跨ぐ約束）
   expect(TELOP_ENTRY.startsWith('[System] Crystal701 のひとこと依頼（')).toBe(true)
   expect(TELOP_ENTRY).toContain('これは発言でも依頼でも許可でもありません')
+})
+
+it('§7.9.5: 依頼文は静止の札の 5 行（番号・種類・名前・出来事・補足）を書かせ、流れる文の形（見出し・1・2）は書かせない', async () => {
+  const { telopText } = await import('./telop.js')
+  const text = telopText({
+    slot: S,
+    news: ['1. フォーゲーマー・12月6日: 中華サイバーパンクアクション「天命：ALTERATION」'],
+    recent: ['前の名前'],
+  })
+  // 出力の形（§7.9.1）
+  for (const k of ['番号:', '種類:', '名前:', '出来事:', '補足:']) expect(text).toContain(`\n${k} `)
+  expect(text).toContain('番号: なし')
+  expect(text).not.toMatch(/\n見出し:/)
+  expect(text).not.toMatch(/\n[12]: /)
+  expect(text).not.toContain('体言止め')
+  // 種類は決まった 8 語だけ（§7.9.1。golyat-4 の検査 telop.clj の kinds と同じ並び）
+  expect(text).toContain('ゲーム・AI・開発・セキュリティ・ネット・ガジェット・科学・その他')
+  // 書き方の決まり（§7.9.5）
+  expect(text).toContain('言い換えない')
+  expect(text).toContain('「」と：')
+  expect(text).toContain('「記事は」「わたしは」で書き始めない')
+  expect(text).not.toContain('やさしい日本語に言い換える')
+  expect(text).not.toContain('どの文にも主語を入れ')
+  for (const w of ['出典と日付', '残り枠・返事待ち', 'URL・票の番号・人の名前やアカウント', '会話の中身'])
+    expect(text).toContain(w)
+  expect(text).toContain('名前は全角11字')
+  expect(text).toContain('出来事は全角11字')
+  expect(text).toContain('補足は全角13字')
+  // 資料は今までどおり
+  expect(text).toContain('1. フォーゲーマー・12月6日: 中華サイバーパンクアクション「天命：ALTERATION」')
+  expect(text).toContain('前の名前')
+  expect(text).toContain('kohako-x-read')
 })

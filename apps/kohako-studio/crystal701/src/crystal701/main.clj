@@ -94,73 +94,58 @@
     (spit (fs/file dir "wait.sha256") (sha256 out))
     (log "wait video" (str out) (fs/size out) "bytes" (duration-of out) "sec")))
 
-(defn- telop-body!
-  "BOXP-944 §7.5（BOXP-1049 改訂）: 便りの 1 周（文を全部続けて）→ 残り枠の面 を焼き込んだ時計区間。tel = {:label :grey :head :items}。"
-  [c t0 status tel dir body]
-  (let [{:keys [win-x win-y win-w win-h px-per-frame lead]} tl/layout
-        items (:items tel) n (count items)
-        secs (mapv tl/face-sec items)
-        clock-sec (:clock-sec c)
-        faces (tl/schedule secs clock-sec (tl/news-deadline clock-sec (:swap-sec c) (:lead-max c)))
-        news-end (reduce max 0 (map #(+ (:at %) (:dur %)) (filter #(= :telop (:face %)) faces)))
+(defn- render-svg! [svg-str out]
+  (let [svg (str out ".svg")]
+    (spit svg svg-str)
+    (sh (bin "resvg") "--skip-system-fonts" "--use-fonts-dir" (str (fs/file home "fonts")) svg (str out))
+    (fs/delete svg)))
+
+(defn- encode-body!
+  "下地（繰り返し）に、ffconcat の並び lst の重ね絵を重ねて clock-sec 秒の時計区間 body を書き出す。"
+  [c lst body]
+  (ffmpeg "-stream_loop" "-1" "-i" (str (fs/file home "base" u/idle-name)) "-f" "concat" "-safe" "0" "-i" (str lst)
+          "-filter_complex" "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat,format=yuv420p"
+          "-t" (str (:clock-sec c))
+          (concat x264 ["-preset" "veryfast" "-crf" "23" "-maxrate" "1200k" "-bufsize" "2400k" "-g" "60" (str body)])))
+
+(defn telop-segments
+  "§7.9.4: 時計区間の区切り [{:a 秒 :dur 秒 :key [分の頭 :quota|:card|:reply]}]。面の切り替わりと分の変わり目で切る。副作用なし。"
+  [c fs]
+  (let [clock-sec (:clock-sec c)
+        faces (tl/schedule (mapv :sec fs) clock-sec (tl/news-deadline clock-sec (:swap-sec c) (:lead-max c)))
         cuts (sort (distinct (concat (range 0 clock-sec 60) (map :at faces))))
-        segs (map (fn [a b] {:a a :dur (- b a)}) cuts (concat (rest cuts) [clock-sec]))
-        face-at (fn [a] (last (filter #(<= (:at %) a) faces)))
-        key-of (fn [{:keys [a]}] (let [m (* 60 (quot a 60)) f (face-at a)] [m (:face f) (:idx f)]))
-        keys* (distinct (map key-of segs))
-        files (into {} (pmap-all (fn [[m face idx :as k]]
-                               (let [at (+ t0 m)
-                                     f (fs/file dir (format "f%04d-%s-%s.png" m (name face) (or idx "q")))
-                                     d {:date (v/date-label at) :clock (v/hhmm at)}]
-                                 (if (= face :quota)
-                                   (render-png (merge status d) f)
-                                   (let [svg (str f ".svg")]
-                                     (spit svg (tl/face-svg (merge d (select-keys tel [:head :label :grey]) {:idx idx :n n})))
-                                     (sh (bin "resvg") "--skip-system-fonts" "--use-fonts-dir" (str (fs/file home "fonts")) svg (str f))
-                                     (fs/delete svg)))
-                                 [k f]))
-                             keys*))
-        lst (fs/file dir "list.txt")
-        strip (fs/file dir "strip.png") edge (fs/file dir "edge.png") win (fs/file dir "win.mov")
-        ;; 1 周 = 文を全部続けて → 残り枠。文 i は周の頭から starts(i) 秒目に始まる。
-        cyc (+ (reduce + secs) (:quota-sec tl/layout))
-        starts (vec (reductions + 0 (butlast secs)))
-        u (str "mod(t," cyc ")")
-        in (fn [i] (str "gte(" u "," (starts i) ")*lt(" u "," (+ (starts i) (secs i)) ")"))
-        sum (fn [f] (str/join "+" (map f (range n))))
-        ;; 窓は便りの面の間だけ。差し替え前の最後の 1 周より後（news-end 以降）は出さない。
-        en (str "(" (sum in) ")*lt(t," news-end ")")
-        fps 30]
+        face-at (fn [a] (last (filter #(<= (:at %) a) faces)))]
+    (mapv (fn [a b] (let [f (face-at a)]
+                      {:a a :dur (- b a)
+                       :key [(* 60 (quot a 60)) (if (= :quota (:face f)) :quota (:kind (fs (:idx f))))]}))
+          cuts (concat (rest cuts) [clock-sec]))))
+
+(defn- telop-body!
+  "BOXP-1069 §7.9: 札 →（返事待ちの面）→ 残り枠の面 を並べた時計区間。どの面も静止（流れる文字は無い）。
+  tel = {:line1 :grey :card :reply（件数か nil）}。"
+  [c t0 status tel dir body]
+  (let [fs* (tl/faces (:reply tel))
+        segs (telop-segments c fs*)
+        files (into {} (pmap-all (fn [[m kind :as k]]
+                                   (let [at (+ t0 m)
+                                         f (fs/file dir (format "f%04d-%s.png" m (name kind)))
+                                         d {:date (v/date-label at) :clock (v/hhmm at)}]
+                                     (case kind
+                                       :quota (render-png (merge status d) f)
+                                       :card (render-svg! (tl/card-svg (merge d (select-keys tel [:line1 :grey :card]))) f)
+                                       :reply (render-svg! (tl/reply-svg (assoc d :count (:reply tel))) f))
+                                     [k f]))
+                                 (distinct (map :key segs))))
+        lst (fs/file dir "list.txt")]
     (log "telop faces" (count files) "pngs," (count segs) "segments")
     (spit lst (str "ffconcat version 1.0\n"
-                   (apply str (map (fn [s] (str "file '" (files (key-of s)) "'\nduration " (:dur s) "\n")) segs))
-                   "file '" (files (key-of (last segs))) "'\n"))
-    (doseq [[svg-str f] [[(:svg (tl/strip-svg items)) strip] [(tl/edge-svg) edge]]]
-      (let [svg (str f ".svg")]
-        (spit svg svg-str)
-        (sh (bin "resvg") "--skip-system-fonts" "--use-fonts-dir" (str (fs/file home "fonts")) svg (str f))
-        (fs/delete svg)))
-    ;; 1) 窓の中身（帯を流す＋端の溶け）を 1 周ぶん（cyc 秒）の小さな透過動画にする。
-    ;;    本体に重ねる入力を 1 つに減らすと書き出しが約半分になる（golyat-4 実測 48 秒 → 22 秒程度）。
-    (ffmpeg "-i" (str strip) "-i" (str edge)
-            "-filter_complex"
-            (str "[0:v]format=rgba,loop=loop=-1:size=1:start=0,setpts=N/" fps "/TB,"
-                 "crop=" win-w ":" win-h ":x='clip(" px-per-frame "*floor(" fps "*(" u "-(" (sum #(str (starts %) "*" (in %))) ")-" lead ")),0,iw-" win-w ")'"
-                 ":y='" win-h "*(" (sum #(str % "*" (in %))) ")'[s];"
-                 "[1:v]format=rgba,loop=loop=-1:size=1:start=0,setpts=N/" fps "/TB[e];[s][e]overlay=0:0:format=rgb")
-            "-frames:v" (str (* cyc fps)) "-r" (str fps) "-c:v" "qtrle" (str win))
-    ;; 2) 本体: 下地 → 面の重ね絵 → 窓（便りの面の間だけ）
-    (ffmpeg "-stream_loop" "-1" "-i" (str (fs/file home "base" u/idle-name)) "-f" "concat" "-safe" "0" "-i" (str lst)
-            "-stream_loop" "-1" "-i" (str win)
-            "-filter_complex"
-            (str "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat[a];"
-                 "[a][2:v]overlay=" win-x ":" win-y ":enable='" en "',format=yuv420p")
-            "-t" (str clock-sec)
-            (concat x264 ["-preset" "veryfast" "-crf" "23" "-maxrate" "1200k" "-bufsize" "2400k" "-g" "60" (str body)]))))
+                   (apply str (map (fn [s] (str "file '" (files (:key s)) "'\nduration " (:dur s) "\n")) segs))
+                   "file '" (files (:key (last segs))) "'\n"))
+    (encode-body! c lst body)))
 
 (defn build-clock!
   "T0 から clock-sec 秒の時計区間を書き出し、更新待ち区間をつなぐ。戻り値 {:file :sha}。
-  tel（BOXP-944 の便り）が nil なら現行と同じ書き出し。"
+  tel（便りの札、§7.9）が nil なら残り枠だけの書き出し（便りを足す前と同じ）。"
   [c t0 status seconds? & [tel]]
   (let [dir (fs/file home "work") _ (fs/delete-tree dir) _ (fs/create-dirs dir)
         sched (if seconds?
@@ -181,10 +166,7 @@
         (spit lst (str "ffconcat version 1.0\n"
                        (apply str (map (fn [f {:keys [dur]}] (str "file '" f "'\nduration " dur "\n")) pngs sched))
                        "file '" (last pngs) "'\n"))
-        (ffmpeg "-stream_loop" "-1" "-i" (str (fs/file home "base" u/idle-name)) "-f" "concat" "-safe" "0" "-i" (str lst)
-                "-filter_complex" "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat,format=yuv420p"
-                "-t" (str (:clock-sec c))
-                (concat x264 ["-preset" "veryfast" "-crf" "23" "-maxrate" "1200k" "-bufsize" "2400k" "-g" "60" (str body)]))))
+        (encode-body! c lst body)))
     (spit cat (str "ffconcat version 1.0\nfile '" body "'\nfile '" (fs/file home "wait" "wait.mp4") "'\n"))
     (ffmpeg "-f" "concat" "-safe" "0" "-i" (str cat) "-c" "copy" "-movflags" "+faststart" (str out))
     ;; 検査（R4）: 長さと、時計区間の全コマが読めること
@@ -310,8 +292,8 @@
     (write-atomic! (telop-file "current.edn") store)
     (fs/delete-if-exists (telop-file "pending.edn"))
     (telop-log! {:at t :cmd :accept :raw (subs text 0 (min 4000 (count text))) :pick (tl/parse-pick text)
-                 :result (select-keys store [:status :reason :head :items])})
-    (println (pr-str (select-keys store [:status :reason :head :items])))))
+                 :result (select-keys store [:status :reason :card :feed :item-at :note-dropped])})
+    (println (pr-str (select-keys store [:status :reason :card :feed :note-dropped])))))
 
 (defn telop-fail! [reason]
   (let [t (long (now))
@@ -327,13 +309,14 @@
     (println (pr-str store))))
 
 (defn telop-for
-  "T0 の動画に焼く便り（{:label :grey :head :items}）か nil。失敗しても nil（現行の画面）。"
+  "T0 の動画に焼く便り（{:line1 :grey :card :reply}）か nil。失敗しても nil（残り枠だけの画面）。
+  :reply は返事待ちの件数（§7.5 の数え方。数えられなければ nil で、返事待ちの面を出さない）。"
   [t0 {:keys [quota board board-raw]}]
   (try
     (when-let [m (tl/mode {:current (read-edn* (telop-file "current.edn"))
                            :blind (and (nil? quota) (nil? board))
                            :t0 t0})]
-      (update m :items #(vec (concat % (keep identity [(tl/pending-sentence board-raw)])))))
+      (assoc m :reply (tl/pending-count board-raw)))
     (catch Exception e (log "telop skipped:" (or (ex-message e) (str e))) nil)))
 
 (defn run! [{:keys [seconds no-device]}]
@@ -348,7 +331,7 @@
           _ (log "status" (pr-str (dissoc status :stale)))
           tel (when-not seconds (telop-for t0 srcs))
           used (volatile! tel)
-          _ (log "telop" (pr-str (select-keys tel [:label :items])))
+          _ (log "telop" (pr-str (select-keys tel [:line1 :grey :card :reply])))
           {:keys [file sha]} (if tel
                                (try (build-clock! c t0 status seconds tel)
                                     (catch Exception e
@@ -369,7 +352,7 @@
                                 :clock-file file :clock-sha sha :clock-name name
                                 :wait-file (str wait) :wait-sha (str/trim (slurp (fs/file home "wait" "wait.sha256")))
                                 :idle-sha (:idle-sha c) :dev (real-device c)})))
-          rec (merge result {:telop (when-let [x @used] {:label (:label x) :n (count (:items x))})
+          rec (merge result {:telop (when-let [x @used] {:label (:line1 x) :grey (:grey x) :n (count (tl/faces (:reply x)))})
                              :t0 t0 :start start :built built :end (now) :lead lead :file name :sha sha
                              :ready-sec (or (:ready-sec result) (:ready-sec prev))})]
       (fs/create-dirs (fs/parent (state-file)))

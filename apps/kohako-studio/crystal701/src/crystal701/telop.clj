@@ -1,47 +1,35 @@
 (ns crystal701.telop
-  "BOXP-944: コハコの便り（近況テロップ）。仕様は vault crystal701-clock-spec §7。副作用なし。
-  外のニュースの候補（§7.8）・Sol の返事の検査・書くかの判断（plan）・交互をするかの判断（mode）・面の時刻表・便りの面の重ね絵。"
+  "BOXP-944: コハコの便り。仕様は vault crystal701-clock-spec §7（BOXP-1069 §7.9 で流れる文から静止の札に替えた）。副作用なし。
+  外のニュースの候補（§7.8）・Sol の返事の検査（§7.9.2）・書くかの判断（plan）・交互をするかの判断（mode）・面の時刻表・札の面の重ね絵。"
   (:require [clojure.string :as str]
             [crystal701.view :as v])
   (:import [java.time Instant]))
 
-;; ---------- 字ぶん・面の長さ・分け方（§7.4） ----------
+;; ---------- 字ぶん（§7.9.2、BOXP-1069） ----------
 
-(defn width
-  "字ぶん。半角（ASCII）は 0.58、それ以外は 1。"
+(def adv
+  "端末のフォント（BIZ UDPGothic Bold）の ASCII の送り幅（1/100 字ぶん。golyat-4 と同じ resvg・フォントで測った値）。"
+  (merge
+   (zipmap "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+           [78 77 81 85 70 67 86 84 44 56 76 61 100 84 88 76 90 76 73 70 86 76 100 82 74 75])
+   (zipmap "abcdefghijklmnopqrstuvwxyz"
+           [66 73 64 73 69 51 67 72 32 40 66 36 96 72 70 73 73 49 59 49 72 60 90 62 64 58])
+   (zipmap "0123456789" [76 63 76 76 76 76 76 76 76 76])
+   {\. 33 \- 48 \+ 84 \% 100 \: 34 \space 34}))
+
+(def ^:private half #{\「 \」 \： \・ \（ \）})
+
+(defn card-width
+  "札の字ぶん（1/100 字ぶんの整数）。ASCII は adv（表に無い字は 100）、「」：・（）は 50、ほかは 100。"
   [s]
-  (reduce + 0.0 (map #(if (< (int %) 128) 0.58 1.0) (str s))))
+  (reduce + 0 (map #(cond (< (int %) 128) (get adv % 100) (half %) 50 :else 100) (str s))))
 
 (def layout
-  "便りの面の配置（spec §7.5、全部 r≤165）。"
-  {:win-x 95 :win-y 282 :win-w 290 :win-h 30 :fs 24 :px-per-sec 90 :px-per-frame 3 :lead 0.4
-   :head-y 338 :head-fs 17 :dot-y 354 :dot-r 3 :dot-gap 12 :label-y 374 :label-fs 12 :quota-sec 10})
-
-(defn face-sec
-  "その文の面の秒数 = max(6, 0.4 + (290 + 24×字ぶん)/90 を 2 秒きざみに切り上げ)。"
-  [s]
-  (let [{:keys [win-w fs px-per-sec lead]} layout
-        raw (+ lead (/ (+ win-w (* fs (width s))) (double px-per-sec)))]
-    (max 6 (* 2 (long (Math/ceil (/ raw 2.0)))))))
-
-(def ^:private split-max 12)
-(def ^:private whole-max 16)
-
-(defn split-sentence
-  "12 秒以内はそのまま。超えれば「。」「、」の後ろで 2 つに分ける（両方 12 秒以内、長い方が最短の場所）。
-  分けられなければ 16 秒以内ならそのまま、超えれば nil。"
-  [s]
-  (if (<= (face-sec s) split-max)
-    [s]
-    (let [cands (for [i (range (dec (count s)))
-                      :when (#{\。 \、} (nth s i))
-                      :let [a (subs s 0 (inc i)) b (subs s (inc i))]
-                      :when (and (not (str/blank? b)) (<= (face-sec a) split-max) (<= (face-sec b) split-max))]
-                  [a b])]
-      (cond
-        (seq cands) (vec (apply min-key (fn [[a b]] (max (width a) (width b))) (reverse cands)))
-        (<= (face-sec s) whole-max) [s]
-        :else nil))))
+  "札の面・返事待ちの面の配置と秒数（spec §7.9.3・§7.9.4、全部 r≤165）。幅の上限は 1/100 字ぶん。"
+  {:line1-y 296 :line1-fs 15 :name-y 325 :name-fs 24 :name-fs-small 20 :what-y 351 :what-fs 20 :note-y 373 :note-fs 14
+   :reply-y 322 :reply-fs 20 :count-y 362 :count-fs 34 :none-fs 24
+   :name-wide 1100 :name-max 1300 :what-max 1100 :note-max 1300
+   :card-sec 20 :reply-sec 6 :quota-sec 10})
 
 ;; ---------- 外のニュースの候補（§7.8.2、BOXP-1023） ----------
 
@@ -49,12 +37,13 @@
 (defn jst-hour [sec] (.getHour (zdt sec)))
 
 (def feeds
-  "中継が取るフィード（§7.8.1 の表）。記事 URL のホストが一致したものだけを出典として認める。"
-  {"publickey" {:name "パブリッキー" :host "www.publickey1.jp"}
-   "itmedia" {:name "アイティメディア" :host "www.itmedia.co.jp"}
-   "gigazine" {:name "ギガジン" :host "gigazine.net"}
-   "4gamer" {:name "フォーゲーマー" :host "www.4gamer.net"}
-   "gihyo" {:name "技術評論社" :host "gihyo.jp"}})
+  "中継が取るフィード（§7.8.1 の表）。記事 URL のホストが一致したものだけを出典として認める。
+  :name は Sol に渡す紙の表示名、:label は札の 1 行目の表示名（§7.9.3）。"
+  {"publickey" {:name "パブリッキー" :label "Publickey" :host "www.publickey1.jp"}
+   "itmedia" {:name "アイティメディア" :label "ITmedia" :host "www.itmedia.co.jp"}
+   "gigazine" {:name "ギガジン" :label "GIGAZINE" :host "gigazine.net"}
+   "4gamer" {:name "フォーゲーマー" :label "4Gamer" :host "www.4gamer.net"}
+   "gihyo" {:name "技術評論社" :label "gihyo.jp" :host "gihyo.jp"}})
 
 (def feed-order ["publickey" "itmedia" "gigazine" "4gamer" "gihyo"])
 
@@ -110,10 +99,7 @@
 (defn prune-recent [recent now]
   (vec (take max-recent (sort-by :at > (filter #(and (map? %) (string? (:head %)) (integer? (:at %)) (< (- now seen-window) (:at %))) recent)))))
 
-(defn source-sentence [item]
-  (str "出典は" (get-in feeds [(:feed item) :name]) "、" (date-label (:at item)) "の記事です。"))
-
-;; ---------- 返事の検査（§7.4、§7.8.3 で改訂） ----------
+;; ---------- 返事の検査（§7.9.2。英字・数字・語・文字は §7.4・§7.8.3 のまま） ----------
 
 (defn- clean [s]
   (-> s str/trim (str/replace #"^\*\*|\*\*$" "") (str/replace #"^「(.*)」$" "$1") str/trim))
@@ -128,44 +114,67 @@
                     (re-matches #"\d{1,2}" x) (parse-long x)))))
         (reverse (str/split-lines (or text "")))))
 
+(def kinds "種類に書いてよい語（§7.9.1）。" #{"ゲーム" "AI" "開発" "セキュリティ" "ネット" "ガジェット" "科学" "その他"})
+
+(defn- field
+  "項目の中身。前後の空白と ** を除き、続く空白を 1 つにする（名前の「」は外さない）。"
+  [s]
+  (-> s str/trim (str/replace #"^\*\*|\*\*$" "") (str/replace #"[\s　]+" " ") str/trim))
+
 (defn parse-output
-  "{:head :lines} か nil。見出し・1・2 の行の最後のものを使う。"
+  "{:kind :name :what :note?} か nil（§7.9.1）。同じ項目は最後のもの。補足は無くてよい。"
   [text]
   (let [kv (reduce (fn [m line]
-                     (if-let [[_ k body] (re-matches #"\s*(?:[-*]\s*)?(?:\*\*)?(見出し|1|2)(?:\*\*)?\s*[:：]\s*(.*)" line)]
-                       (assoc m k (clean body))
+                     (if-let [[_ k body] (re-matches #"\s*(?:[-*]\s*)?(?:\*\*)?(種類|名前|出来事|補足)(?:\*\*)?\s*[:：]\s*(.*)" line)]
+                       (assoc m k (field body))
                        m))
                    {} (str/split-lines (or text "")))
-        head (kv "見出し") l1 (kv "1") l2 (kv "2")]
-    (when (and (seq head) (seq l1))
-      {:head head :lines (vec (remove str/blank? [l1 l2]))})))
+        [kind name what note] (map kv ["種類" "名前" "出来事" "補足"])]
+    (when (and (seq kind) (seq name) (seq what))
+      (cond-> {:kind kind :name name :what what} (seq note) (assoc :note note)))))
 
 (def ^:private names #{"Opus" "Fable" "Codex"})
-(def ^:private ok-char #"[々぀-ゟ゠-ヿ一-鿿A-Za-z0-9。、！？「」（）ー・…〜%％ 　.+\-]")
+(def ^:private ok-char #"[々぀-ゟ゠-ヿ一-鿿A-Za-z0-9。、！？「」（）ー・…〜%％ 　.+\-：:]")
+
+(defn- squeeze [s] (str/replace (str s) #"[\s　]" ""))
+
+(defn- from-title?
+  "名前の出どころ（§7.9.2）: 「」の中身は題にそのまま出てきて、かつ「」と空白を除いた名前が題と 2 文字以上続けて同じ並びを持つ。"
+  [name title]
+  (let [t (squeeze title)
+        bare (str/replace (squeeze name) #"[「」]" "")]
+    (and (every? #(str/includes? t (squeeze (second %))) (re-seq #"「([^」]*)」" name))
+         (boolean (some #(str/includes? t (subs bare % (+ % 2))) (range (dec (count bare))))))))
 
 (defn check
-  "Sol の返事と選んだ記事 → {:ok true :head :items} か {:ok false :reason}。
-  英字は Opus・Fable・Codex と題にある並びだけ、数字は題と日付の月・日にある数だけ。"
+  "Sol の返事と選んだ記事 → {:ok true :card {:kind :name :what :note?} :note-dropped?} か {:ok false :reason}（§7.9.2）。
+  英字は Opus・Fable・Codex と題にある並びだけ、数字は題と日付の月・日にある数だけ。補足は合わなければ補足だけ外す。"
   [text item]
   (let [p (parse-output text)
-        texts (when p (cons (:head p) (:lines p)))
         letters (disj (into names (re-seq #"[A-Za-z]+" (str (:title item)))) "BOXP")
         z (zdt (:at item))
         nums (into #{(str (.getMonthValue z)) (str (.getDayOfMonth z))} (re-seq #"\d+" (str (:title item))))
+        words (fn [s]
+                (cond
+                  (some (complement letters) (re-seq #"[A-Za-z]+" s)) :letters
+                  (or (re-find #"[０-９]" s) (some (complement nums) (re-seq #"\d+" s))) :numbers
+                  (str/includes? s "返事待ち") :reply-word
+                  (str/includes? s "残り枠") :quota-word
+                  (some (fn [c] (not (re-matches ok-char (str c)))) s) :chars))
+        {:keys [name-max what-max note-max]} layout
         fail (fn [r] {:ok false :reason r})]
     (cond
       (nil? p) (fail :format)
-      (some #(some (complement letters) (re-seq #"[A-Za-z]+" %)) texts) (fail :letters)
-      (some #(or (re-find #"[０-９]" %) (some (complement nums) (re-seq #"\d+" %))) texts) (fail :numbers)
-      (some #(str/includes? % "返事待ち") texts) (fail :reply-word)
-      (some #(str/includes? % "残り枠") texts) (fail :quota-word)
-      (some #(some (fn [c] (not (re-matches ok-char (str c)))) %) texts) (fail :chars)
-      (not (<= 1 (width (:head p)) 14)) (fail :head)
-      :else (let [parts (map split-sentence (:lines p))]
-              (cond
-                (some nil? parts) (fail :too-long)
-                (> (count (apply concat parts)) 3) (fail :too-many)
-                :else {:ok true :head (:head p) :items (vec (apply concat parts))})))))
+      (not (kinds (:kind p))) (fail :kind)
+      (some words [(:name p) (:what p)]) (fail (some words [(:name p) (:what p)]))
+      (> (card-width (:name p)) name-max) (fail :name-long)
+      (not (from-title? (:name p) (:title item))) (fail :name-source)
+      (> (card-width (:what p)) what-max) (fail :what-long)
+      :else (let [note (:note p)
+                  bad (when note (or (words note) (when (> (card-width note) note-max) :note-long)))]
+              (cond-> {:ok true :card (dissoc p :note)}
+                (and note (not bad)) (assoc-in [:card :note] note)
+                bad (assoc :note-dropped bad))))))
 
 ;; ---------- 書くかの判断（§7.8.2） ----------
 
@@ -202,7 +211,7 @@
     {:slot (:slot pd) :news (mapv :line (:news pd)) :recent (:recent pd)}))
 
 (defn accept
-  "{:pending :text :now :current} → 保存する current（§7.8.3）。"
+  "{:pending :text :now :current} → 保存する current（§7.8.3・§7.9.2）。"
   [{:keys [pending text now current]}]
   (if (or (nil? pending) (> (- now (:created pending)) pending-sec))
     (cond-> {:status :failed :reason :no-pending :at now :seen (or (:seen current) #{})}
@@ -223,32 +232,40 @@
         :else
         (let [r (check text item)]
           (if (:ok r)
-            {:status :ok :slot (:slot pending) :created (:created pending) :at now
-             :head (:head r) :items (conj (:items r) (source-sentence item))
-             :seen (conj (:seen-before pending) [(:link item) now])
-             :recent (vec (take max-recent (cons {:head (:head r) :at now} (:recent-before pending))))}
+            (cond-> {:status :ok :slot (:slot pending) :created (:created pending) :at now
+                     :card (:card r) :feed (:feed item) :item-at (:at item)
+                     :seen (conj (:seen-before pending) [(:link item) now])
+                     :recent (vec (take max-recent (cons {:head (get-in r [:card :name]) :at now} (:recent-before pending))))}
+              (:note-dropped r) (assoc :note-dropped (:note-dropped r)))
             (merge {:status :failed :reason (:reason r) :at now} before)))))))
 
-;; ---------- 交互をするか（§7.5） ----------
+;; ---------- 交互をするか（§7.5・§7.9.3） ----------
+
+(defn- card? [{:keys [card feed item-at]}]
+  (and (map? card) (every? #(string? (% card)) [:kind :name :what])
+       (or (nil? (:note card)) (string? (:note card)))
+       (contains? feeds feed) (integer? item-at)))
 
 (defn mode
-  "{:current :t0 :blind（いま計測も投影も取れない）} → nil（交互しない）か {:label :grey :head :items}。"
+  "{:current :t0 :blind（いま計測も投影も取れない）} → nil（交互しない）か {:line1 :grey :card}。
+  札の形でない current（旧形式＝見出しと文だけ、を含む）は交互しない（§7.9.6）。"
   [{:keys [current t0 blind]}]
   (when (and (<= 7 (jst-hour t0) 23)
              (= :ok (:status current))
+             (integer? (:slot current)) (integer? (:created current))
              (>= t0 (:slot current))
+             (card? current)
              (not blind))
     (let [age (- t0 (:created current))
-          hh (v/hhmm (:slot current))
-          base {:head (:head current) :items (:items current)}]
+          base {:card (:card current)
+                :line1 (str (get-in current [:card :kind]) " ・ " (get-in feeds [(:feed current) :label]) " " (date-label (:item-at current)))}]
       (cond
-        (<= age fresh-sec) (assoc base :label (str "♪ コハコ通信 " hh) :grey false)
-        (and (:checked current) (<= (- t0 (:checked current)) fresh-sec) (<= age keep-sec))
-        (assoc base :label (str "♪ " hh " の便り・変わりなし") :grey true)
+        (<= age fresh-sec) (assoc base :grey false)
+        (and (integer? (:checked current)) (<= (- t0 (:checked current)) fresh-sec) (<= age keep-sec)) (assoc base :grey true)
         :else nil))))
 
-(defn pending-sentence
-  "投影（kohako-board/v1 の生データ）の Blocked・担当 boxp の票数 → 決まった文。数えられなければ nil。"
+(defn pending-count
+  "投影（kohako-board/v1 の生データ）の Blocked・担当 boxp の票数。数えられなければ nil。"
   [data]
   (when (and (map? data) (= "kohako-board/v1" (get data "schema"))
              (integer? (get data "total")) (sequential? (get data "items"))
@@ -257,10 +274,15 @@
           truncated? (< (count items) (get data "total"))
           after-blocked? (some #(#{"Ready" "Waiting" "Done"} (get % "lane")) items)]
       (when (or (not truncated?) after-blocked?)
-        (let [n (count (into #{} (comp (filter #(and (= "Blocked" (get % "lane")) (= "boxp" (get % "assignee"))))
-                                       (map #(get % "id")))
-                             items))]
-          (if (pos? n) (str "ご主人さまの返事待ちは" n "件です。") "ご主人さまの返事待ちはありません。"))))))
+        (count (into #{} (comp (filter #(and (= "Blocked" (get % "lane")) (= "boxp" (get % "assignee"))))
+                               (map #(get % "id")))
+                     items))))))
+
+(defn faces
+  "1 周の便りの面（§7.9.4）: 札 20 秒、返事待ちを数えられた時は続けて返事待ちの面 6 秒。"
+  [reply-count]
+  (cond-> [{:kind :card :sec (:card-sec layout)}]
+    reply-count (conj {:kind :reply :count reply-count :sec (:reply-sec layout)})))
 
 ;; ---------- 面の時刻表 ----------
 
@@ -270,8 +292,8 @@
   (min clock-sec (- swap-sec lead-max)))
 
 (defn schedule
-  "流すものの面の秒数の並び → 時計区間（clock-sec 秒）の面の割り付け [{:at 秒 :dur 秒 :face :quota|:telop :idx}]。
-  BOXP-1049 §7.5: 0 秒から便りの 1 周（文 0..n-1 を間を空けずに続けて）→ 残り枠 10 秒 を繰り返す。
+  "便りの面の秒数の並び → 時計区間（clock-sec 秒）の面の割り付け [{:at 秒 :dur 秒 :face :quota|:telop :idx}]。
+  §7.5・§7.9.4: 0 秒から便りの 1 周（面 0..n-1 を間を空けずに続けて）→ 残り枠 10 秒 を繰り返す。
   1 周は終わりが deadline（news-deadline）以前に収まる時だけ始め、それ以降は clock-sec まで残り枠。便りの面は切らない。"
   [secs clock-sec deadline]
   (let [q (:quota-sec layout)
@@ -287,46 +309,36 @@
                    (cond-> (< (+ at run) clock-sec) (conj (quota (+ at run))))))
         :else (recur (+ at q) (conj acc (quota at)))))))
 
-;; ---------- 便りの面の重ね絵 ----------
+;; ---------- 札の面・返事待ちの面の重ね絵（§7.9.3） ----------
 
-(def pill "#140c2e")
+(defn- line [y fs fill s]
+  (str "<text x=\"240\" y=\"" y "\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"" fs "\" fill=\"" fill "\">" (v/esc s) "</text>"))
 
-(defn face-svg
-  "d = {:date :clock :head :label :grey :idx :n}。流れる文字は書き出しの時に窓へ重ねる。"
+(defn name-fs
+  "名前の大きさ: 11 字ぶん以内は 24px、超えれば 20px。"
+  [name]
+  (if (<= (card-width name) (:name-wide layout)) (:name-fs layout) (:name-fs-small layout)))
+
+(defn card-svg
+  "d = {:date :clock :line1 :grey :card {:kind :name :what :note?}}。静止の札（流れる文字は無い）。"
   [d]
-  (let [{:keys [win-x win-y win-w win-h head-y head-fs dot-y dot-r dot-gap label-y label-fs]} layout
-        n (:n d)
-        x0 (- 240 (* dot-gap (/ (dec n) 2.0)))]
+  (let [{:keys [line1-y line1-fs name-y what-y what-fs note-y note-fs]} layout
+        {:keys [name what note]} (:card d)]
     (str (v/frame d)
-         "<rect x=\"" win-x "\" y=\"" win-y "\" width=\"" win-w "\" height=\"" win-h "\" rx=\"15\" fill=\"" pill "\" stroke=\"#f3d58a\" stroke-opacity=\".45\" stroke-width=\"1\"/>"
          "<g text-anchor=\"middle\" filter=\"url(#sh)\">"
-         "<text x=\"240\" y=\"" head-y "\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"" head-fs "\" fill=\"#fff\">" (v/esc (:head d)) "</text>"
-         "<text x=\"240\" y=\"" label-y "\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"" label-fs "\" fill=\"" (if (:grey d) "#c9c2dc" "#f6d98f") "\">" (v/esc (:label d)) "</text></g>"
-         (apply str (for [i (range n)]
-                      (format "<circle cx=\"%.1f\" cy=\"%d\" r=\"%d\" fill=\"%s\" fill-opacity=\"%s\"/>"
-                              (+ x0 (* dot-gap i)) dot-y dot-r (if (:grey d) "#c9c2dc" "#f6d98f") (if (= i (:idx d)) "1" ".3"))))
-         "</svg>")))
+         (line line1-y line1-fs (if (:grey d) "#c9c2dc" "#f6d98f") (:line1 d))
+         (line name-y (name-fs name) "#fff" name)
+         (line what-y what-fs "#fff" what)
+         (when note (line note-y note-fs "#c9c2dc" note))
+         "</g></svg>")))
 
-(defn strip-svg
-  "流す文を 1 行ずつ並べた帯。各行は [窓ぶんの空白][文][窓ぶんの空白]。{:svg :w :h}"
-  [items]
-  (let [{:keys [win-w win-h fs]} layout
-        tw (fn [s] (long (Math/ceil (* fs (width s)))))
-        w (+ win-w (apply max (map tw items)) win-w)
-        h (* win-h (count items))]
-    {:w w :h h
-     :svg (str "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" w "\" height=\"" h "\">"
-               (apply str (map-indexed (fn [i s] (str "<text x=\"" win-w "\" y=\"" (+ (* i win-h) 23) "\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"" fs "\" fill=\"#fff\">" (v/esc s) "</text>")) items))
-               "</svg>")}))
-
-(defn edge-svg
-  "窓の左右の端で文字を溶かす覆いと窓の縁。"
-  []
-  (let [{:keys [win-w win-h]} layout]
-    (str "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" win-w "\" height=\"" win-h "\"><defs>"
-         "<clipPath id=\"c\"><rect x=\".5\" y=\".5\" width=\"" (- win-w 1) "\" height=\"" (- win-h 1) "\" rx=\"14.5\"/></clipPath>"
-         "<linearGradient id=\"l\"><stop offset=\"0\" stop-color=\"" pill "\" stop-opacity=\"1\"/><stop offset=\".5\" stop-color=\"" pill "\" stop-opacity=\"1\"/><stop offset=\"1\" stop-color=\"" pill "\" stop-opacity=\"0\"/></linearGradient>"
-         "<linearGradient id=\"r\"><stop offset=\"0\" stop-color=\"" pill "\" stop-opacity=\"0\"/><stop offset=\".5\" stop-color=\"" pill "\" stop-opacity=\"1\"/><stop offset=\"1\" stop-color=\"" pill "\" stop-opacity=\"1\"/></linearGradient></defs>"
-         "<g clip-path=\"url(#c)\"><rect x=\"0\" y=\"0\" width=\"30\" height=\"" win-h "\" fill=\"url(#l)\"/>"
-         "<rect x=\"" (- win-w 30) "\" y=\"0\" width=\"30\" height=\"" win-h "\" fill=\"url(#r)\"/></g>"
-         "<rect x=\".5\" y=\".5\" width=\"" (- win-w 1) "\" height=\"" (- win-h 1) "\" rx=\"14.5\" fill=\"none\" stroke=\"#f3d58a\" stroke-opacity=\".45\" stroke-width=\"1\"/></svg>")))
+(defn reply-svg
+  "d = {:date :clock :count}。返事待ちは件数だけの別の面。"
+  [d]
+  (let [{:keys [reply-y reply-fs count-y count-fs none-fs]} layout
+        n (:count d)]
+    (str (v/frame d)
+         "<g text-anchor=\"middle\" filter=\"url(#sh)\">"
+         (line reply-y reply-fs "#fff" "ご主人さまの返事待ち")
+         (if (pos? n) (line count-y count-fs "#f6d98f" (str n "件")) (line count-y none-fs "#fff" "ありません"))
+         "</g></svg>")))
