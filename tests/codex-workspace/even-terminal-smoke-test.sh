@@ -138,7 +138,7 @@ expect_status 401 "${old_token}" "the legacy inline token"
 check_config_files "restart with a legacy config"
 [[ "$(docker exec "${container}" sha256sum "${dir}/config.json")" == "${legacy_sum}" ]] ||
   fail "the legacy config.json changed"
-if docker logs "${container}" 2>&1 | grep -qF -e "${old_token}" -e "${token}"; then
+if grep -qF -e "${old_token}" -e "${token}" < <(docker logs "${container}" 2>&1); then
   echo "error: the container log contains an even-terminal token after restart" >&2
   exit 1
 fi

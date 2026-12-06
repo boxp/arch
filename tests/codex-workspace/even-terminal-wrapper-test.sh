@@ -48,6 +48,7 @@ check "claude hook is passed as is" $'_claude-hook' -- _claude-hook
 bin="${work}/bin"
 mkdir -p "${bin}"
 pwhome="${work}/pwhome"
+# shellcheck disable=SC2016 # the fake getent expands these itself
 printf '#!/usr/bin/env bash\n[[ -n "${FAKE_PW_HOME:-}" ]] || exit 2\nprintf "boxp:x:1000:1000::%%s:/bin/bash\\n" "$FAKE_PW_HOME"\n' >"${bin}/getent"
 chmod 0755 "${bin}/getent"
 check_nohome() {
