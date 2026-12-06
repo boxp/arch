@@ -470,7 +470,6 @@ out="$(bb "${RUNNER}" --vault "${vault}" --today 2026-06-10 dry-run)"
 assert_contains "${out}" $'invalid	invalid-cron-range'
 assert_contains "${out}" 'schedule.value must be a valid 5-field cron'
 
-
 # BOXP-1092: cron の月・曜日フィールドは 3 文字英語名を使える
 # 既存シナリオのイベントと混ざらないよう、独立した一時 vault で検証する
 name_vault="${tmp}/cron-name-vault"
