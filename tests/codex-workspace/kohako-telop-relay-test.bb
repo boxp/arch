@@ -2,6 +2,7 @@
 ;; BOXP-944: kohako-telop の中継（docker/codex-workspace/kohako-telop/relay.bb）を偽の ssh・偽の家の BFF で確かめる。
 ;; 期待値は vault crystal701-clock-spec §7.7.1（plan が :write の時だけ紙を家の BFF の telop/generate に送り、
 ;; 200 の文面を accept に、429 は 2 分おきに 3 回まで送り直し、それ以外は fail に）と §7.8.1（決まったフィードの記事だけを telop-plan --news に渡す）。
+;; BOXP-1082 §7.11.1: plan の :write の後に候補の本文を取り、telop-paper に渡して返った紙（候補の行と材料）を送る。
 (require '[babashka.fs :as fs] '[babashka.process :as p] '[cheshire.core :as json] '[clojure.string :as str]
          '[clojure.test :refer [deftest is testing run-tests]] '[org.httpkit.server :as hk])
 
@@ -22,9 +23,11 @@
                             {:port 0 :legacy-return-value? false})]
     {:seen seen :stop stop :url (str "http://127.0.0.1:" (hk/server-port stop) "/kohako/api/v1/telop/generate")}))
 
+(def paper-out "{:action :write :slot 1796281200 :news [\"1. ギガジン・12月4日: 新しい基板\"] :material [\"本文の材料\"] :recent [\"前の見出し\"]}")
+
 (defn sandbox
-  "plan = 偽 golyat-4 が telop-plan に返す EDN"
-  [plan & [ssh-exit]]
+  "plan = 偽 golyat-4 が telop-plan に返す EDN、paper = telop-paper に返す EDN"
+  [plan & [ssh-exit paper]]
   (let [d (str (fs/create-temp-dir))]
     (spit (str d "/ssh.sh")
           (str "#!/usr/bin/env bash\n"
@@ -32,6 +35,7 @@
                "if [[ \"$*\" == *telop-accept* ]]; then cat > " d "/accepted; echo '{:status :ok}'; exit 0; fi\n"
                "if [[ \"$*\" == *telop-fail* ]]; then echo '{:status :failed}'; exit 0; fi\n"
                "if [[ \"$*\" == *telop-plan* ]]; then cat > " d "/plan-stdin; fi\n"
+               "if [[ \"$*\" == *telop-paper* ]]; then cat > " d "/paper-stdin; echo '" (or paper paper-out) "'; exit 0; fi\n"
                "echo 'noise on stdout'\n"
                "echo '" plan "'\n"
                "exit " (or ssh-exit 0) "\n"))
@@ -47,11 +51,12 @@
 
 (defn tick [s] @(p/process ["bb" script "tick"] {:extra-env (:env s) :out :string :err :string}))
 (defn lines [s f] (let [x (str (:d s) "/" f)] (if (fs/exists? x) (str/split-lines (slurp x)) [])))
-(def write-plan "{:action :write :slot 1796281200 :news [\"1. ギガジン・12月4日: 新しい基板\"] :recent [\"前の見出し\"]}")
+(def write-plan "{:action :write :slot 1796281200 :fetch [{:n 1 :link \"http://127.0.0.1:9/a\"}]}")
 (def plan-call "host REMOTE telop-plan --news")
+(def paper-call "host REMOTE telop-paper")
 
-(defn with-bff [replies plan f & [ssh-exit]]
-  (let [b (fake-bff replies) s (assoc-in (sandbox plan ssh-exit) [:env "KOHAKO_TELOP_BFF_URL"] (:url b))]
+(defn with-bff [replies plan f & [ssh-exit paper]]
+  (let [b (fake-bff replies) s (assoc-in (sandbox plan ssh-exit paper) [:env "KOHAKO_TELOP_BFF_URL"] (:url b))]
     (try (f s (tick s) @(:seen b)) (finally (hk/server-stop! (:stop b))))))
 
 (deftest writes-only-when-planned
@@ -66,9 +71,10 @@
       (fn [s r seen]
         (is (zero? (:exit r)) (:err r))
         (is (= [{:uri "/kohako/api/v1/telop/generate" :method :post :auth "Bearer tok-123" :type "application/json"
-                 :body {"slot" 1796281200 "news" ["1. ギガジン・12月4日: 新しい基板"] "recent" ["前の見出し"]}}]
+                 :body {"slot" 1796281200 "news" ["1. ギガジン・12月4日: 新しい基板"] "material" ["本文の材料"] "recent" ["前の見出し"]}}]
                seen))
-        (is (= [plan-call "host REMOTE telop-accept"] (lines s "ssh-calls")))
+        (is (= [plan-call paper-call "host REMOTE telop-accept"] (lines s "ssh-calls")))
+        (is (= {:slot 1796281200 :bodies []} (clojure.edn/read-string (slurp (str (:d s) "/paper-stdin")))) "https でない URL は取りに行かない")
         (is (= "見出し: 近況\n1: 便りが届きました。" (slurp (str (:d s) "/accepted"))))
         (is (not (str/includes? (str (:out r) (:err r)) "tok-123")) "token をログに出さない"))))
   (testing "429 → 送り直し、3 回目の送り直しで 200 なら accept"
@@ -76,29 +82,29 @@
       (fn [s _ seen]
         (is (= 4 (count seen)))
         (is (apply = (map :body seen)) "同じ S・同じ紙")
-        (is (= [plan-call "host REMOTE telop-accept"] (lines s "ssh-calls"))))))
+        (is (= [plan-call paper-call "host REMOTE telop-accept"] (lines s "ssh-calls"))))))
   (testing "429 が 4 回 → 送り直しは 3 回まで、fail"
     (with-bff (repeat 5 [429 {:error "busy"}]) write-plan
       (fn [s r seen]
         (is (zero? (:exit r)) (:err r))
         (is (= 4 (count seen)))
-        (is (= [plan-call "host REMOTE telop-fail sol-busy"] (lines s "ssh-calls"))))))
+        (is (= [plan-call paper-call "host REMOTE telop-fail sol-busy"] (lines s "ssh-calls"))))))
   (testing "502 → 送り直さず fail"
     (with-bff [[502 {:error "failed"}] [200 {:status "ok" :text "x"}]] write-plan
       (fn [s _ seen]
         (is (= 1 (count seen)))
-        (is (= [plan-call "host REMOTE telop-fail sol-failed"] (lines s "ssh-calls"))))))
+        (is (= [plan-call paper-call "host REMOTE telop-fail sol-failed"] (lines s "ssh-calls"))))))
   (testing "token が無い → 送らず fail"
     (let [b (fake-bff []) s (-> (sandbox write-plan) (assoc-in [:env "KOHAKO_TELOP_BFF_URL"] (:url b)))]
       (fs/delete (str (:d s) "/token"))
       (tick s)
       (hk/server-stop! (:stop b))
       (is (empty? @(:seen b)))
-      (is (= [plan-call "host REMOTE telop-fail sol-no-token"] (lines s "ssh-calls")))))
+      (is (= [plan-call paper-call "host REMOTE telop-fail sol-no-token"] (lines s "ssh-calls")))))
   (testing "BFF に届かない → fail"
     (let [s (sandbox write-plan) r (tick s)]
       (is (zero? (:exit r)) (:err r))
-      (is (= [plan-call "host REMOTE telop-fail sol-unreachable"] (lines s "ssh-calls")))))
+      (is (= [plan-call paper-call "host REMOTE telop-fail sol-unreachable"] (lines s "ssh-calls")))))
   (testing "golyat-4 に届かない → 失敗で終わり、BFF に送らない"
     (with-bff [[200 {:status "ok" :text "x"}]] write-plan
       (fn [_ r seen]
@@ -106,10 +112,24 @@
         (is (empty? seen)))
       255))
   (testing "紙の無い :write → 送らず fail"
-    (with-bff [[200 {:status "ok" :text "x"}]] "{:action :write :slot 1796281200 :news []}"
+    (with-bff [[200 {:status "ok" :text "x"}]] write-plan
       (fn [s _ seen]
         (is (empty? seen))
-        (is (= [plan-call "host REMOTE telop-fail sol-no-paper"] (lines s "ssh-calls")))))))
+        (is (= [plan-call paper-call "host REMOTE telop-fail sol-no-paper"] (lines s "ssh-calls"))))
+      0 "{:action :write :slot 1796281200 :news [] :material []}"))
+  (testing "材料の数が行と合わない → 送らず fail"
+    (with-bff [[200 {:status "ok" :text "x"}]] write-plan
+      (fn [s _ seen]
+        (is (empty? seen))
+        (is (= [plan-call paper-call "host REMOTE telop-fail sol-no-paper"] (lines s "ssh-calls"))))
+      0 "{:action :write :slot 1796281200 :news [\"1. a\"]}"))
+  (testing "telop-paper が失敗（S が合わない）→ 送らない"
+    (with-bff [[200 {:status "ok" :text "x"}]] write-plan
+      (fn [s r seen]
+        (is (zero? (:exit r)) (:err r))
+        (is (empty? seen))
+        (is (= [plan-call paper-call] (lines s "ssh-calls"))))
+      0 "{:action :fail :reason :paper-slot}")))
 
 (deftest schedule
   ;; §7.7.1: 毎日 6:50〜22:50 JST の毎時 50 分。いまより後の最初の回。
@@ -143,9 +163,44 @@
   (is (= [{:feed "publickey" :title "クラウドの話" :link "https://www.publickey1.jp/blog/1.html"
            :at (.getEpochSecond (java.time.Instant/parse "2026-12-03T15:34:06Z"))}]
          (feed-of "publickey" atom-xml)) "Atom は alternate の href と published")
-  (is (= 8 (count (feed-of "gigazine" (str "<rss><channel>" (apply str (for [i (range 12)] (str "<item><title>t" i "</title><link>https://gigazine.net/" i "</link><pubDate>Fri, 04 Dec 2026 1" (mod i 10) ":00:00 +0900</pubDate></item>"))) "</channel></rss>")))) "1 フィード 8 件まで")
+  (is (= 12 (count (feed-of "gigazine" (str "<rss><channel>" (apply str (for [i (range 12)] (str "<item><title>t" i "</title><link>https://gigazine.net/" i "</link><pubDate>Fri, 04 Dec 2026 1" (mod i 10) ":00:00 +0900</pubDate></item>"))) "</channel></rss>")))) "1 フィード 12 件まで（§7.11.2）")
   (is (= [] (feed-of "gigazine" "<rss><channel")) "壊れた XML")
   (is (= [] (feed-of "gigazine" "<?xml version=\"1.0\"?><!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><rss><channel><item><title>&x;</title><link>https://gigazine.net/a</link><pubDate>Fri, 04 Dec 2026 18:47:00 +0900</pubDate></item></channel></rss>")) "DTD は読まない"))
+
+(deftest excerpts-and-bookmarks
+  ;; §7.11.2: フィードの冒頭（タグを除き 600 字まで）とはてなのブックマーク数も渡す。
+  (let [rss1 (str "<?xml version=\"1.0\"?><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns=\"http://purl.org/rss/1.0/\" "
+                  "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:hatena=\"http://www.hatena.ne.jp/info/xmlns#\">"
+                  "<item rdf:about=\"https://voluntas.ghost.io/x/\"><title>zstd の話</title><link>https://voluntas.ghost.io/x/</link>"
+                  "<description>Rust で &lt;b&gt;Zstd&lt;/b&gt; を&amp;実装</description><dc:date>2026-12-04T19:00:00+09:00</dc:date>"
+                  "<hatena:bookmarkcount>123</hatena:bookmarkcount></item></rdf:RDF>")]
+    (is (= [{:feed "hatena" :title "zstd の話" :link "https://voluntas.ghost.io/x/" :at (jst 19 0) :excerpt "Rust で Zstd を&実装" :bookmarks 123}]
+           (feed-of "hatena" rss1)))
+    (is (= 30 (count (feed-of "hatena" (str "<rss><channel>" (apply str (for [i (range 40)] (str "<item><title>t" i "</title><link>https://a.example/" i "</link><pubDate>Fri, 04 Dec 2026 1" (mod i 10) ":00:00 +0900</pubDate></item>"))) "</channel></rss>")))) "はてなは 30 件まで")
+    (is (= 600 (count (:excerpt (first (feed-of "zenn" (str "<rss><channel><item><title>t</title><link>https://zenn.dev/a</link><pubDate>Fri, 04 Dec 2026 10:00:00 +0900</pubDate><description>" (apply str (repeat 700 "あ")) "</description></item></channel></rss>")))))))))
+
+(defn body-of [html] (-> @(p/process ["bb" script "body"] {:in html :out :string :err :string}) :out clojure.edn/read-string))
+
+(deftest extracting-bodies
+  ;; §7.11.1: <article>（無ければ <main>、無ければ全体）の中の <p> の文。script・nav などは除く。
+  (is (= "本文の一段落目です。十五字以上あります。 二段落目もここにあります。長い文です。"
+         (body-of (str "<html><body><nav><p>メニューの項目がここに並んでいます。</p></nav>"
+                       "<article><h1>題</h1><p>本文の一段落目です。<b>十五字以上</b>あります。</p><script>var x='<p>偽の段落がここにあります。</p>'</script>"
+                       "<p>短い</p><p>二段落目もここにあります。長い文です。</p></article>"
+                       "<footer><p>著作権の表示がここにあります。長い。</p></footer></body></html>"))))
+  (is (= "メインの中の段落がここにあります。" (body-of "<body><p>外の段落がここにあります。十分長い。</p><main><p>メインの中の段落がここにあります。</p></main></body>")))
+  (is (= "同じ段落がここに何度も出てきます。" (body-of "<article><p>同じ段落がここに何度も出てきます。</p><p>同じ段落がここに何度も出てきます。</p></article>")) "同じ段落は 1 つ")
+  (is (= 4000 (count (body-of (str "<article><p>" (apply str (repeat 5000 "あ")) "</p></article>"))))))
+
+(deftest pages-only-over-https
+  ;; §7.11.1: 記事のページは https だけ（http の URL は取りに行かない）。
+  (let [hits (atom [])
+        stop (hk/run-server (fn [req] (swap! hits conj (:uri req)) {:status 200 :headers {"content-type" "text/html"} :body "<p>本文の段落がここにあります。</p>"})
+                            {:port 0 :legacy-return-value? false})
+        r @(p/process ["bb" script "page" (str "http://127.0.0.1:" (hk/server-port stop) "/a")] {:out :string :err :string})]
+    (hk/server-stop! stop)
+    (is (nil? (clojure.edn/read-string (:out r))))
+    (is (empty? @hits))))
 
 (deftest passes-only-feed-articles
   (testing "フィードの記事だけを telop-plan --news に渡す。GET だけで、問い合わせの語を送らない"

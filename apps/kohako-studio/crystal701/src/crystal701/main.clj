@@ -106,25 +106,25 @@
           (concat x264 ["-preset" "veryfast" "-crf" "23" "-maxrate" "1200k" "-bufsize" "2400k" "-g" "60" (str body)])))
 
 (defn overlays
-  "spec §7.10.1: 時計区間の重ね絵の割り付け [{:at 秒（時刻）:dur 秒 :kind :card|:clock}]。
-  tel（札）があれば最初から最後まで札、無ければ時計だけ。替わるのは分の変わり目（--seconds は 1 秒ごと）の時計だけ。副作用なし。"
-  [t0 clock-sec tel seconds?]
-  (mapv #(assoc % :kind (if tel :card :clock))
-        (if seconds?
-          (for [s (range clock-sec)] {:at (+ t0 s) :dur 1})
-          (v/clock-schedule t0 clock-sec))))
+  "spec §7.11.8: 時計区間の重ね絵の割り付け [{:at 秒（時刻）:dur 秒 :kind :page|:clock :page 何枚目}]。
+  めくる面 pages があれば 8 秒ずつめくり（分の変わり目でも切る）、無ければ時計だけ（--seconds は 1 秒ごと）。副作用なし。"
+  [t0 clock-sec pages seconds?]
+  (cond
+    (seq pages) (mapv #(assoc % :kind :page) (tl/flip-schedule t0 clock-sec (count pages)))
+    seconds? (vec (for [s (range clock-sec)] {:at (+ t0 s) :dur 1 :kind :clock}))
+    :else (mapv #(assoc % :kind :clock) (v/clock-schedule t0 clock-sec))))
 
 (defn build-clock!
   "T0 から clock-sec 秒の時計区間を書き出し、更新待ち区間をつなぐ。戻り値 {:file :sha}。
-  tel（{:line1 :grey :card}、§7.9.3）があれば時計と札、nil なら時計だけ（§7.10.1）。どちらも静止で、分の変わり目に時計だけ替わる。"
-  [c t0 seconds? & [tel]]
+  pages（めくる面 [{:head :name :lines}]、§7.11.8）があれば時計とめくり、空なら時計だけ（§7.10.1）。"
+  [c t0 seconds? & [pages]]
   (let [dir (fs/file home "work") _ (fs/delete-tree dir) _ (fs/create-dirs dir)
-        sched (overlays t0 (:clock-sec c) tel seconds?)
-        pngs (vec (pmap-all (fn [[i {:keys [at kind]}]]
+        sched (overlays t0 (:clock-sec c) pages seconds?)
+        pngs (vec (pmap-all (fn [[i {:keys [at kind page]}]]
                               (let [f (fs/file dir (format "m%04d.png" i))
                                     d {:date (v/date-label at) :clock (v/hhmm at) :seconds (when seconds? (v/hhmmss at))}]
-                                (render-svg! (if (= :card kind)
-                                               (tl/card-svg (merge d (select-keys tel [:line1 :grey :card])))
+                                (render-svg! (if (= :page kind)
+                                               (tl/page-svg (assoc d :page (nth pages page)))
                                                (v/clock-svg d))
                                              f)
                                 f))
@@ -234,9 +234,10 @@
        (catch Exception _ nil)))
 
 (defn plan-output
-  "telop-plan の標準出力（§7.8.1）。:write の時は紙（:slot・:news・:recent）も載せる。"
+  "telop-plan の標準出力（§7.11.1）。:write の時は S と本文を取りに行く URL（:fetch）を載せる。紙は telop-paper が出す。"
   [p]
-  (merge (select-keys p [:action]) (tl/paper p)))
+  (cond-> (select-keys p [:action])
+    (:pending p) (assoc :slot (get-in p [:pending :slot]) :fetch (tl/fetch-list p))))
 
 (defn telop-plan!
   "codex-workspace の中継から毎時 50 分に呼ばれる。標準出力は EDN 1 つだけ（plan-output）。
@@ -245,11 +246,31 @@
   (let [t (long (now))
         news (when news? (read-news (slurp *in*)))
         p (tl/plan {:now t :news news :current (read-edn* (telop-file "current.edn"))})]
-    (when (:store p) (write-atomic! (telop-file "current.edn") (:store p)))
     (when (:pending p) (write-atomic! (telop-file "pending.edn") (:pending p)))
     (telop-log! {:at t :cmd :plan :action (:action p) :slot (tl/slot-of t) :in (count (:news news))
-                 :news (mapv #(select-keys % [:n :feed :title :link :at]) (get-in p [:pending :news]))})
+                 :news (mapv #(select-keys % [:n :feed :title :link :at :score]) (get-in p [:pending :news]))})
     (println (pr-str (plan-output p)))))
+
+(defn telop-fail-store! [t reason]
+  (let [store (tl/fail-store {:pending (read-edn* (telop-file "pending.edn")) :current (read-edn* (telop-file "current.edn"))
+                              :now t :reason reason})]
+    (write-atomic! (telop-file "current.edn") store)
+    (fs/delete-if-exists (telop-file "pending.edn"))
+    store))
+
+(defn telop-paper!
+  "標準入力 = 中継が取った本文 {:slot :bodies [{:n :text}]}（§7.11.5）。材料を pending に足し、紙を標準出力に出す。
+  S が合わなければ失敗にして {:action :fail} を出す。"
+  []
+  (let [t (long (now))
+        r (tl/attach (read-edn* (telop-file "pending.edn")) (read-news (slurp *in*)))]
+    (if-let [pd (:pending r)]
+      (do (write-atomic! (telop-file "pending.edn") pd)
+          (telop-log! {:at t :cmd :paper :slot (:slot pd) :basis (mapv (juxt :n :basis) (:news pd))})
+          (println (pr-str (assoc (tl/paper pd) :action :write))))
+      (let [store (telop-fail-store! t (:fail r))]
+        (telop-log! {:at t :cmd :fail :reason (:reason store)})
+        (println (pr-str {:action :fail :reason (:reason store)}))))))
 
 (defn telop-accept!
   "標準入力 = Sol の返事。検査して current を差し替える（§7.8.3）。"
@@ -260,28 +281,24 @@
     (write-atomic! (telop-file "current.edn") store)
     (fs/delete-if-exists (telop-file "pending.edn"))
     (telop-log! {:at t :cmd :accept :raw (subs text 0 (min 4000 (count text))) :pick (tl/parse-pick text)
-                 :result (select-keys store [:status :reason :card :feed :item-at :note-dropped])})
-    (println (pr-str (select-keys store [:status :reason :card :feed :note-dropped])))))
+                 :result (merge (select-keys store [:status :reason :dropped]) (when (= :ok (:status store)) {:entry (first (:shelf store))}))
+                 :material (some #(when (= (tl/parse-pick text) (:n %)) (select-keys % [:link :basis :material])) (:news pending))})
+    (println (pr-str (merge (select-keys store [:status :reason :dropped]) {:shelf (count (:shelf store))})))))
 
-(defn telop-fail! [reason]
+(defn telop-fail!
+  "書かせられなかった（§7.11.7: 棚は変えない。書かせられなかった候補は覚えない）。"
+  [reason]
   (let [t (long (now))
-        pending (read-edn* (telop-file "pending.edn"))
-        current (read-edn* (telop-file "current.edn"))
-        store {:status :failed :reason (keyword (or reason "unknown")) :at t
-               ;; 書かせられなかった候補は覚えない（次の回で残っていれば選び直せる）。前の組は引き継ぐ。
-               :seen (or (:seen-before pending) (:seen current) #{})
-               :recent (or (:recent-before pending) (:recent current) [])}]
-    (write-atomic! (telop-file "current.edn") store)
-    (fs/delete-if-exists (telop-file "pending.edn"))
+        store (telop-fail-store! t (keyword (or reason "unknown")))]
     (telop-log! {:at t :cmd :fail :reason (:reason store)})
-    (println (pr-str store))))
+    (println (pr-str (select-keys store [:status :reason])))))
 
 (defn telop-for
-  "T0 の動画に出す札（{:line1 :grey :card}）か nil（時計だけ）。読めない・失敗しても nil。spec §7.10.2。"
+  "T0 の動画にめくる面（[{:head :name :lines}]、§7.11.8）。出す便りが無い・読めない・失敗したら空（時計だけ）。"
   [t0]
   (try
-    (tl/mode {:current (read-edn* (telop-file "current.edn")) :t0 t0})
-    (catch Exception e (log "telop skipped:" (or (ex-message e) (str e))) nil)))
+    (tl/pages (tl/mode {:current (read-edn* (telop-file "current.edn")) :t0 t0}))
+    (catch Exception e (log "telop skipped:" (or (ex-message e) (str e))) [])))
 
 (defn run! [{:keys [seconds no-device]}]
   (let [c (cfg) start (now)
@@ -291,9 +308,9 @@
     (when-not (= (:idle-sha c) (sha256 base)) (throw (ex-info "base video sha256 mismatch" {})))
     (log "T0" t0 (v/hhmm t0))
     (ensure-wait! c)
-    (let [tel (when-not seconds (telop-for t0))
+    (let [tel (when-not seconds (not-empty (telop-for t0)))
           used (volatile! tel)
-          _ (log "telop" (pr-str (select-keys tel [:line1 :grey :card])))
+          _ (log "telop" (pr-str (mapv :head tel)))
           {:keys [file sha]} (if tel
                                (try (build-clock! c t0 seconds tel)
                                     (catch Exception e
@@ -314,7 +331,7 @@
                                 :clock-file file :clock-sha sha :clock-name name
                                 :wait-file (str wait) :wait-sha (str/trim (slurp (fs/file home "wait" "wait.sha256")))
                                 :idle-sha (:idle-sha c) :dev (real-device c)})))
-          rec (merge result {:telop (when-let [x @used] {:label (:line1 x) :grey (:grey x)})
+          rec (merge result {:telop (when-let [x @used] {:label (:head (first x)) :items (count (distinct (map :name x))) :pages (count x)})
                              :t0 t0 :start start :built built :end (now) :lead lead :file name :sha sha
                              :ready-sec (or (:ready-sec result) (:ready-sec prev))})]
       (fs/create-dirs (fs/parent (state-file)))
@@ -330,8 +347,9 @@
       "run" (with-lock #(run! flags))
       "telop-plan" (telop-plan! (some #{"--news"} args))
       "telop-accept" (telop-accept!)
+      "telop-paper" (telop-paper!)
       "telop-fail" (telop-fail! (second args))
       "preview" (let [t (long (now)) d {:date (v/date-label t) :clock (v/hhmm t)}
                       tel (telop-for t)]
-                  (render-svg! (if tel (tl/card-svg (merge d tel)) (v/clock-svg d)) (fs/file (second args))))
-      (do (println "usage: <prepare-wait|run|preview OUT.png|telop-plan|telop-accept|telop-fail REASON> [--seconds] [--no-device]") (System/exit 64)))))
+                  (render-svg! (if (seq tel) (tl/page-svg (assoc d :page (first tel))) (v/clock-svg d)) (fs/file (second args))))
+      (do (println "usage: <prepare-wait|run|preview OUT.png|telop-plan|telop-paper|telop-accept|telop-fail REASON> [--seconds] [--no-device]") (System/exit 64)))))

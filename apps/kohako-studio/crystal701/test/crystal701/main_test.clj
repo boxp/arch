@@ -39,24 +39,24 @@
   (is (nil? (m/read-news "{:a")))
   (is (= {:a nil} (m/read-news "{:a #x 1}")) "タグ付きの値は読まない"))
 
-(deftest plan-output-carries-the-paper
-  ;; §7.8.1・7.8.4: 中継は紙（S・候補の行・最近の見出し）を家の BFF に送るので、:write の時は紙を標準出力に載せる。
+(deftest plan-output-carries-the-fetch-list
+  ;; §7.11.1: :write の時は S と本文を取りに行く URL を出す。紙は telop-paper が出す。
   (let [p {:action :write :pending {:slot 100 :created 1 :news [{:n 1 :line "1. ギガジン・12月4日: a" :link "https://gigazine.net/a"}]
                                     :recent ["前"] :seen-before #{} :recent-before []}}]
-    (is (= {:action :write :slot 100 :news ["1. ギガジン・12月4日: a"] :recent ["前"]} (m/plan-output p))))
-  (is (= {:action :no-news} (m/plan-output {:action :no-news :store {:status :ok}}))))
+    (is (= {:action :write :slot 100 :fetch [{:n 1 :link "https://gigazine.net/a"}]} (m/plan-output p))))
+  (is (= {:action :no-news} (m/plan-output {:action :no-news}))))
 
-(deftest overlays-are-one-static-face
-  ;; spec §7.10.1: 時計区間は最初から最後まで同じ画面。替わるのは分の変わり目の時計だけ。面の切り替えも締切も無い。
+(deftest overlays-flip-the-pages
+  ;; spec §7.11.8: めくる面があれば 8 秒ずつめくり、分の変わり目でも切る。無ければ時計だけ（§7.10.1）。
   (let [t0 1796529600
-        card (m/overlays t0 760 {:line1 "ゲーム ・ 4Gamer 12月6日" :card {:name "a" :what "b"}} false)
-        clock (m/overlays t0 760 nil false)]
-    (is (= 13 (count card) (count clock)))
-    (is (= 760 (reduce + (map :dur card)) (reduce + (map :dur clock))))
-    (is (every? #(= :card (:kind %)) card) "札は 0〜760 秒ずっと出したまま")
-    (is (every? #(= :clock (:kind %)) clock) "札が無ければずっと時計だけ")
-    (is (= [t0 (+ t0 60) (+ t0 120)] (map :at (take 3 card))) "分の変わり目で切る")
-    (is (= #{:card} (set (map :kind (filter #(>= (- (:at %) t0) 510) card)))) "510 秒より後も札（締切は無い）"))
+        pages (m/overlays t0 760 [{:head "a"} {:head "b"}] false)
+        clock (m/overlays t0 760 [] false)]
+    (is (= 13 (count clock)))
+    (is (= 760 (reduce + (map :dur pages)) (reduce + (map :dur clock))))
+    (is (every? #(= :page (:kind %)) pages))
+    (is (every? #(= :clock (:kind %)) clock) "出す便りが無ければずっと時計だけ")
+    (is (= [0 1 0 1] (map :page (take 4 pages))))
+    (is (= [t0 (+ t0 8) (+ t0 16)] (map :at (take 3 pages)))))
   (let [s (m/overlays 1796529600 760 nil true)]
     (is (= 760 (count s)) "--seconds は 1 秒ごと")
     (is (every? #(= :clock (:kind %)) s))))
