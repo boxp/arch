@@ -13,7 +13,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 helper="$here/../../docker/codex-workspace/task-board/localllm_coder_sandbox.py"
 tmp="$(mktemp -d)"
 pids=()
-# shellcheck disable=SC2317 # called from the EXIT trap
+# shellcheck disable=SC2317,SC2329 # called from the EXIT trap
 cleanup() {
   for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
   rm -rf "$tmp"
@@ -29,7 +29,7 @@ check() { # label expected actual
 }
 
 # The seccomp program is static: check its shape on every platform.
-check "seccomp program is non-empty hex" yes "$(python3 -I "$helper" --print-seccomp | grep -Eq '^[0-9a-f]{16,}$' && echo yes || echo no)"
+check "seccomp program is non-empty hex" yes "$(grep -Eq '^[0-9a-f]{16,}$' <<<"$(python3 -I "$helper" --print-seccomp)" && echo yes || echo no)"
 
 supported=yes
 unshare -Urn true 2>/dev/null || supported=no
@@ -70,7 +70,7 @@ for _ in $(seq 50); do
   curl -fs "http://127.0.0.1:$up_port/ok" >/dev/null 2>&1 && curl -fs "http://127.0.0.1:$other_port/ok" >/dev/null 2>&1 && [[ -S $tmp/secret/agent.sock ]] && break
   sleep 0.1
 done
-check "unix socket reachable outside the sandbox" yes "$(curl -s --unix-socket "$tmp/secret/agent.sock" http://x/ | grep -q unix-reached && echo yes || echo no)"
+check "unix socket reachable outside the sandbox" yes "$(grep -q unix-reached <<<"$(curl -s --unix-socket "$tmp/secret/agent.sock" http://x/)" && echo yes || echo no)"
 
 outside_pid=$$
 # shellcheck disable=SC2016 # expanded inside the sandbox shell
