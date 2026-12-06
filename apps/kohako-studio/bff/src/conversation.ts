@@ -240,13 +240,16 @@ export function createConversation({
     if (!store) return Promise.resolve(true)
     // cancelRequested も保存する: 停止処理中に再起動しても、保留中の承認を通常の承認として再表示せず拒否するため。
     const snapshot = {
+      // BOXP-1074 決まり 5: once の印を保存する版が書いたファイル（無ければ復元時に印の有無を推定できない旧版のファイル）。
+      onceMarks: true as const,
       sessionStartedAt,
       lastUse,
       lastExchange: persistedExchange,
       // BOXP-1040: Even 発（resume 付き）は本文・返信の文脈を保存しない点は通知返信と同じだが、家の画面からの承認・停止を
       // 再起動後も続けるため、追跡に要る項目（runId・session 等）と resume の印は保存する（復元で同じ run を見続ける）。
       entries: [...entries.values()]
-        .filter((e) => !e.resume || e.origin === 'evenai')
+        // BOXP-1074: 通知返信も、一度だけ許可した操作の実行中は追跡項目と印だけ保存する（再起動後も会話をまたぐ排他に数える）。
+        .filter((e) => !e.resume || e.origin === 'evenai' || (e.onceRunning && e.status === 'pending'))
         .map(
           ({
             requestId,
@@ -272,7 +275,8 @@ export function createConversation({
             payloadHash,
             ...(text === undefined ? {} : { text }),
             status,
-            reply,
+            // 通知返信の返信本文は保存しない（印のために残す項目は追跡用だけ）。
+            reply: resume && origin !== 'evenai' ? undefined : reply,
             error,
             createdAt,
             runId,
@@ -385,21 +389,28 @@ export function createConversation({
       }
     },
     flush: () => queue,
-    async restore() {
-      if (!store) return
+    /**
+     * 保存ファイルから会話を戻す。legacy: once の印を保存しない旧版が書いたファイル（またはファイルが無い）。
+     * 旧版の run は印が無いので、一度だけ許可済みの可能性ありとして排他に数える（BOXP-1074 決まり 5・例 12）。
+     */
+    async restore(): Promise<{ legacy: boolean } | undefined> {
+      if (!store) return undefined
       const state = await load<{
+        onceMarks?: true
         sessionStartedAt: number
         lastUse: number
         lastExchange: typeof lastExchange
         entries: Entry[]
       } | null>(join(store, `conversations-${prefix}.json`), null)
-      if (!state || !Array.isArray(state.entries)) return
+      if (!state || !Array.isArray(state.entries)) return { legacy: true }
+      const legacy = state.onceMarks !== true
       sessionStartedAt = state.sessionStartedAt
       lastUse = state.lastUse
       lastExchange = persistedExchange = state.lastExchange ?? null
       for (const entry of state.entries.slice(-200)) {
         if (!entry?.requestId || !entry.payloadHash) continue
         entries.set(entry.requestId, entry)
+        if (legacy && entry.status === 'pending' && entry.runId) entry.onceRunning = true
         if (entry.status === 'pending' && !entry.runId) {
           entry.status = 'unknown'
           entry.error = 'bff_restarted'
@@ -435,6 +446,34 @@ export function createConversation({
                 }
           conversation.submit(input, '', undefined, undefined, entry)
         }
+      return { legacy }
+    },
+    /**
+     * BOXP-1074 例 12: 旧版は通知返信の run を会話ファイルに残さない。印の無い旧版からの初回起動で、通知の記録にある
+     * 実行中かもしれない返信の run を追跡し直し、終わるまで一度だけ許可済みの可能性ありとして排他に数える（本文は持たない）。
+     */
+    adopt(x: { requestId: string; runId: string; sessionId: string; createdAt: number }) {
+      if (entries.has(x.requestId)) return
+      const entry: Entry = {
+        requestId: x.requestId,
+        payloadHash: 'adopted',
+        status: 'pending',
+        createdAt: x.createdAt,
+        runId: x.runId,
+        sessionId: x.sessionId,
+        kind: 'text',
+        resume: true,
+        onceRunning: true,
+      }
+      entries.set(x.requestId, entry)
+      save()
+      conversation.submit(
+        { requestId: x.requestId, expiresAt: 0, kind: 'text', text: '' },
+        '',
+        undefined,
+        undefined,
+        entry,
+      )
     },
     get sessionStartedAt() {
       return sessionStartedAt
@@ -996,7 +1035,8 @@ export function createConversation({
           // BOXP-657: 返答の選択肢（A／B…）は BFF が取り出して返す（端末ごとに抽出規則の写しを持たない）。
           const choices = input.kind === 'text' && !entry.visit ? extractChoices(reply) : null
           entry.reply = { text: reply, at: now(), ...(views.length ? { views } : {}), ...(choices ? { choices } : {}) }
-          if (!entry.visit && entry.createdAt >= exchangeFrom) {
+          // 再起動後に追跡し直した通知返信は本文を持たないので、直前の会話にしない。
+          if (!entry.visit && !(restored && entry.resume) && entry.createdAt >= exchangeFrom) {
             exchangeFrom = entry.createdAt
             lastExchange = { kind: input.kind, text: text.slice(0, 500), reply: reply.slice(0, 1000) }
             if (!entry.resume) persistedExchange = lastExchange

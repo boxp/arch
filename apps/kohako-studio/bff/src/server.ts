@@ -97,7 +97,21 @@ const conversations = hermes
       evenai: createConversation({ now: Date.now, hermes, prefix: 'kohako-web-evenai', store: config.dataDir }),
     }
   : undefined
-await Promise.all([conversations?.owner.restore(), conversations?.verifier.restore(), conversations?.evenai.restore()])
+const [ownerRestored] = await Promise.all([
+  conversations?.owner.restore(),
+  conversations?.verifier.restore(),
+  conversations?.evenai.restore(),
+])
+// BOXP-1074 例 12: once の印を保存しない旧版からの初回起動。旧版は通知返信の run を会話ファイルに残さないので、通知の記録から
+// 実行中かもしれない返信の run を追跡し直し、一度だけ許可済みの可能性ありとして会話をまたぐ排他に数える。
+if (ownerRestored?.legacy && notifications)
+  for (const r of notifications.replyRuns())
+    conversations?.owner.adopt({
+      requestId: r.requestId,
+      runId: r.runId,
+      sessionId: r.sessionId ?? `kohako-web-reply-${r.requestId}`,
+      createdAt: Date.parse(r.claimedAt),
+    })
 const notes = createNotes({ base: config.noteBase, fetch, now: Date.now })
 // BOXP-1046: ノートの相談。いつもの会話とは別の session（kohako-note-…）・別の数え方。やりとりはメモリにだけ置く。
 const noteChat =
@@ -159,6 +173,8 @@ const shutdown = () => {
         notifications?.flush(),
         conversations?.owner.flush(),
         conversations?.verifier.flush(),
+        // BOXP-1074: Even 専用の会話も保存を待ってから終える（runId を保存する前に落ちると、再起動後に受付ロックを失う）。
+        conversations?.evenai.flush(),
       ])
       await push?.flush()
       clearTimeout(timeout)

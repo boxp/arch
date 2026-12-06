@@ -474,3 +474,104 @@ it('writes the once mark to the file before the approval reaches Hermes, and sen
   await t.conversations.owner.flush()
   await t.conversations.evenai.flush()
 })
+
+it('keeps a once-approved notification-reply run in the exclusion across a BFF restart (rule 5, example 11)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-reply-restart-'))
+  dirs.push(dir)
+  const t = await start(dir)
+  // 通知返信と同じ形（resume 付き）で家の会話に入れる。
+  const sent = t.conversations.owner.submit(
+    { kind: 'text', requestId: 'reply-0001', text: 'はい', expiresAt: Date.now() + 60_000 },
+    'x',
+    undefined,
+    { sessionId: 'kohako-web-reply-reply-0001', idempotencyKey: 'kohako-reply-reply-0001' },
+  )
+  expect('payloadHash' in sent).toBe(true)
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  t.ask('reply-0001')
+  const replyApproval = (await t.call('owner', 'requests/reply-0001')).body.approval.approvalId
+  expect((await t.decide('reply-0001', replyApproval, 'once')).status).toBe(200)
+  await t.conversations.owner.flush()
+  // 本文・返信は保存しない（追跡に要る項目と印だけ）。
+  const saved = JSON.parse(readFileSync(join(dir, 'conversations-kohako-web.json'), 'utf8')) as {
+    entries: { requestId: string; text?: string; reply?: unknown; onceRunning?: true }[]
+  }
+  const kept = saved.entries.find((e) => e.requestId === 'reply-0001')
+  expect(kept?.onceRunning).toBe(true)
+  expect(kept?.text).toBeUndefined()
+  const again = await start(dir)
+  expect(again.watched).toEqual(['run-reply-0001'])
+  await again.call('evenai', 'messages', again.msg('evenai-0001'))
+  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  again.ask('evenai-0001')
+  const evenApproval = (await again.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  expect((await again.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
+  // 通知返信の run が終われば許可できる。終わった通知返信は保存ファイルから消える。
+  again.done('reply-0001')
+  await vi.waitFor(async () => expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200))
+  await again.conversations.owner.flush()
+  const after = JSON.parse(readFileSync(join(dir, 'conversations-kohako-web.json'), 'utf8')) as {
+    entries: { requestId: string }[]
+  }
+  expect(after.entries.find((e) => e.requestId === 'reply-0001')).toBeUndefined()
+  await again.conversations.evenai.flush()
+  await t.conversations.owner.flush()
+  await t.conversations.evenai.flush()
+})
+
+it('treats runs restored from a store written before the once mark as possibly once-approved (rule 5, example 12)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-premark-'))
+  dirs.push(dir)
+  const { writeFile } = await import('node:fs/promises')
+  const now = Date.now()
+  // 印を保存しない旧版が書いたファイル（onceMarks が無い）。家の run が実行中のまま入れ替わった。
+  await writeFile(
+    join(dir, 'conversations-kohako-web.json'),
+    JSON.stringify({
+      sessionStartedAt: now,
+      lastUse: now,
+      lastExchange: null,
+      entries: [
+        {
+          requestId: 'home-0001',
+          payloadHash: 'x',
+          text: 'やって',
+          status: 'pending',
+          createdAt: now,
+          runId: 'run-home-0001',
+          sessionId: `kohako-web-${now.toString(36)}`,
+          kind: 'text',
+        },
+      ],
+    }),
+  )
+  const t = await start(dir)
+  // 旧版の通知返信は会話ファイルに無いので、通知の記録から追跡を引き取る（初回だけ）。
+  t.conversations.owner.adopt({
+    requestId: 'reply-0002',
+    runId: 'run-reply-0002',
+    sessionId: 'kohako-web-reply-reply-0002',
+    createdAt: now,
+  })
+  expect(t.watched).toEqual(['run-home-0001', 'run-reply-0002'])
+  expect(
+    (await t.call('owner', 'conversation/transcript')).body.items.map((i: { requestId: string }) => i.requestId),
+  ).toEqual(['home-0001'])
+  await t.call('evenai', 'messages', t.msg('evenai-0001'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  t.ask('evenai-0001')
+  const evenApproval = (await t.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  expect((await t.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
+  t.done('home-0001')
+  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  expect((await t.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
+  t.done('reply-0002')
+  await vi.waitFor(async () => expect((await t.decide('evenai-0001', evenApproval, 'once')).status).toBe(200))
+  // 新しい版で保存し直したファイルは印の形式になり、次の再起動では推定しない。
+  await t.conversations.owner.flush()
+  const saved = JSON.parse(readFileSync(join(dir, 'conversations-kohako-web.json'), 'utf8')) as { onceMarks?: true }
+  expect(saved.onceMarks).toBe(true)
+  expect((await t.conversations.owner.restore())?.legacy).toBe(false)
+  await t.conversations.owner.flush()
+  await t.conversations.evenai.flush()
+})

@@ -219,6 +219,29 @@ describe('notifications', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+  it('lists recent replies whose run id is recorded, for taking over their tracking after a pre-mark deploy (BOXP-1074 example 12)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'inbox-')),
+      push = vi.fn(async () => ({}))
+    try {
+      const store = await createNotifications(dir, push)
+      await store.ingest(payload)
+      await store.ingest({ ...payload, eventId: 'event-654321' })
+      const ran = await store.reply(
+        payload.eventId,
+        { replyId: 'reply-123456', kind: 'choice', value: 'はい' },
+        () => true,
+      )
+      await store.setRun(payload.eventId, ran.requestId as string, 'run-1')
+      // run id が未記録の返信は追跡を引き取れない（再送で replay する既存の経路に任せる）。
+      await store.reply('event-654321', { replyId: 'reply-654321', kind: 'choice', value: 'はい' }, () => true)
+      const restart = await createNotifications(dir, push)
+      expect(restart.replyRuns()).toEqual([
+        { requestId: ran.requestId, runId: 'run-1', sessionId: undefined, claimedAt: expect.any(String) },
+      ])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
   it('resumes a submitted reply with the same requestId when the conversation tracker lost it after a restart', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'inbox-')),
       push = vi.fn(async () => ({}))
