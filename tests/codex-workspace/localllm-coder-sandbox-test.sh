@@ -163,4 +163,56 @@ set -e
 check "exit code of the command is returned" 7 "$rc"
 check "relative path rule refused" yes "$(python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --rw ws --rx /usr -- /usr/bin/true >/dev/null 2>&1 && echo no || echo yes)"
 
+# Capacity (spec 閉じ込め 6): the model shares the runner's volume, so the
+# helper stops the whole namespace once the volume lost more than the budget.
+mib=1048576
+mkdir -p "$tmp/fsws" "$tmp/fsrun"
+fs_run() { # status-file extra-args... -- command
+  local status="$1"; shift
+  python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --rw "$tmp/fsws" --rx /usr \
+    --status-file "$status" --fs-watch "$tmp/fsrun" "$@"
+}
+set +e
+fs_run "$tmp/st1" --fs-budget-bytes $((8 * mib)) -- /usr/bin/bash -c \
+  "for i in \$(seq 64); do head -c $mib /dev/zero > $tmp/fsws/f\$i; sync; done; touch $tmp/fsws/after-loop" 2>"$tmp/st1.err"
+rc=$?
+set -e
+check "bytes over budget: command stopped" yes "$([[ $rc -ne 0 ]] && echo yes || echo no)"
+check "bytes over budget: rest of command not run" no "$([[ -e $tmp/fsws/after-loop ]] && echo yes || echo no)"
+check "bytes over budget: status file" fs-budget-exceeded "$(cut -d' ' -f1 "$tmp/st1" 2>/dev/null)"
+written=$(du -sb "$tmp/fsws" | cut -f1)
+check "bytes over budget: stopped well before 64 MiB" yes "$([[ $written -lt $((40 * mib)) ]] && echo yes || echo no)"
+rm -rf "${tmp:?}/fsws"/*
+
+set +e
+fs_run "$tmp/st2" --fs-budget-bytes $((8 * mib)) -- /usr/bin/bash -c "head -c $((32 * mib)) /dev/zero > $tmp/fsws/big" 2>/dev/null
+set -e
+big=$(stat -c %s "$tmp/fsws/big" 2>/dev/null || echo 0)
+check "single file capped at the budget" yes "$([[ $big -le $((8 * mib)) ]] && echo yes || echo no)"
+rm -rf "${tmp:?}/fsws"/*
+
+set +e
+fs_run "$tmp/st3" --fs-budget-inodes 200 -- /usr/bin/bash -c \
+  "for i in \$(seq 5000); do : > $tmp/fsws/n\$i; done; touch $tmp/fsws/after-loop" 2>/dev/null
+rc=$?
+set -e
+check "inodes over budget: command stopped" yes "$([[ $rc -ne 0 && ! -e $tmp/fsws/after-loop ]] && echo yes || echo no)"
+check "inodes over budget: status file" fs-budget-exceeded "$(cut -d' ' -f1 "$tmp/st3" 2>/dev/null)"
+rm -rf "${tmp:?}/fsws"/*
+
+set +e
+fs_run "$tmp/st4" --fs-reserve-bytes $((1 << 60)) -- /usr/bin/touch "$tmp/fsws/ran" 2>"$tmp/st4.err"
+rc=$?
+set -e
+check "no headroom: helper refuses" 125 "$rc"
+check "no headroom: command not run" no "$([[ -e $tmp/fsws/ran ]] && echo yes || echo no)"
+check "no headroom: reason" yes "$(grep -q sandbox-fs-headroom-low "$tmp/st4.err" && echo yes || echo no)"
+
+set +e
+fs_run "$tmp/st5" -- /usr/bin/bash -c "head -c $mib /dev/zero > $tmp/fsws/small"
+rc=$?
+set -e
+check "within budget: command runs normally" 0 "$rc"
+check "within budget: status file says ok" ok "$(cut -d' ' -f1 "$tmp/st5" 2>/dev/null)"
+
 exit "$fail"

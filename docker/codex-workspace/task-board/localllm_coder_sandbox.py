@@ -26,6 +26,15 @@ Layers (all must hold or the command is not started, fail closed):
    kernel kills every process left in the namespace before PID 1 becomes a
    zombie, so nothing of the model outlives the run. --pid-file receives the
    outer "pid starttime" of PID 1 so the runner can wait for that.
+5. Capacity: the writable directories share a volume with the runner's state,
+   so a per-path limit is not enough. Before the start every watched file
+   system must keep the reserve after spending the whole budget (bytes and
+   inodes), else the command is not started (sandbox-fs-headroom-low). While
+   it runs, this outer process (outside the namespaces, not signalable from
+   inside) polls statvfs and kills PID 1 when the volume lost more than the
+   budget since the start or fell below the reserve, whoever wrote it (fail
+   closed). RLIMIT_FSIZE caps a single file at the budget. --status-file gets
+   "ok" or "fs-budget-exceeded <detail>".
 
 Usage:
   python3 -I localllm_coder_sandbox.py --sock PATH --upstream HOST:PORT \
@@ -38,12 +47,16 @@ import errno
 import fcntl
 import os
 import platform
+import resource
 import signal
 import socket
 import struct
 import sys
 import tempfile
 import threading
+import time
+
+FS_POLL_SECONDS = 0.1
 
 RW_ACCESS = ("execute,write-file,read-file,read-dir,remove-dir,remove-file,make-char,"
              "make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate")
@@ -198,7 +211,7 @@ def proc_starttime(pid):
         return f.read().rsplit(")", 1)[1].split()[19]
 
 
-def pid_init(gate_r, argv):
+def pid_init(gate_r, argv, fsize_limit=None):
     """PID 1 of the sandbox namespace: start the command once the outer side
     recorded this process, reap every orphan, and exit with the command's code.
     Its exit makes the kernel kill whatever the command left behind."""
@@ -210,6 +223,8 @@ def pid_init(gate_r, argv):
     pid = os.fork()
     if pid == 0:
         try:
+            if fsize_limit:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (fsize_limit, fsize_limit))
             os.execvp(argv[0], argv)
         except OSError as e:
             sys.stderr.write("sandbox-exec-failed: %s\n" % e)
@@ -223,7 +238,7 @@ def pid_init(gate_r, argv):
             os._exit(exit_code(status))
 
 
-def run_pid_namespace(args, seccomp_path, ready_w):
+def run_pid_namespace(args, seccomp_path, ready_w, pid_w):
     try:
         os.unshare(os.CLONE_NEWPID)
     except OSError as e:
@@ -234,8 +249,9 @@ def run_pid_namespace(args, seccomp_path, ready_w):
     if pid == 0:
         # First child after unshare(CLONE_NEWPID): PID 1 of the namespace.
         os.close(ready_w)
+        os.close(pid_w)
         os.close(gate_w)
-        pid_init(gate_r, setpriv_argv(args.rw, args.ro, args.rx, seccomp_path, args.cmd))
+        pid_init(gate_r, setpriv_argv(args.rw, args.ro, args.rx, seccomp_path, args.cmd), args.fs_budget_bytes)
     os.close(gate_r)
     try:
         if args.pid_file:
@@ -246,6 +262,8 @@ def run_pid_namespace(args, seccomp_path, ready_w):
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
         os._exit(125)
+    os.write(pid_w, b"%d\n" % pid)
+    os.close(pid_w)
     os.close(ready_w)
     os.write(gate_w, b"g")
     os.close(gate_w)
@@ -253,13 +271,72 @@ def run_pid_namespace(args, seccomp_path, ready_w):
     os._exit(exit_code(status))
 
 
+def fs_baseline(args):
+    """statvfs at the start, one entry per file system of the watched dirs."""
+    seen = {}
+    for d in args.rw + args.fs_watch:
+        dev = os.stat(d).st_dev
+        if dev not in seen:
+            seen[dev] = (d, os.statvfs(d))
+    return list(seen.values())
+
+
+def fs_free(st):
+    return st.f_bavail * st.f_frsize, st.f_favail
+
+
+def inode_reserve(args, st):
+    return st.f_files * args.fs_reserve_inode_percent // 100
+
+
+def fs_headroom_problem(args, baseline):
+    for d, st in baseline:
+        free_bytes, free_inodes = fs_free(st)
+        if free_bytes - args.fs_budget_bytes < args.fs_reserve_bytes:
+            return "%s free-bytes=%d budget=%d reserve=%d" % (d, free_bytes, args.fs_budget_bytes, args.fs_reserve_bytes)
+        # f_files == 0: the file system has no inode limit (e.g. btrfs).
+        if st.f_files and free_inodes - args.fs_budget_inodes < inode_reserve(args, st):
+            return "%s free-inodes=%d budget=%d reserve=%d" % (d, free_inodes, args.fs_budget_inodes, inode_reserve(args, st))
+    return None
+
+
+def fs_over_budget(args, baseline):
+    for d, st0 in baseline:
+        try:
+            st = os.statvfs(d)
+        except OSError as e:
+            # Not measurable any more: fail closed.
+            return "%s statvfs-failed %s" % (d, e.strerror)
+        b0, i0 = fs_free(st0)
+        b, i = fs_free(st)
+        if b0 - b > args.fs_budget_bytes or b < args.fs_reserve_bytes:
+            return "%s used-bytes=%d budget=%d free-bytes=%d" % (d, b0 - b, args.fs_budget_bytes, b)
+        if st.f_files and (i0 - i > args.fs_budget_inodes or i < inode_reserve(args, st)):
+            return "%s used-inodes=%d budget=%d free-inodes=%d" % (d, i0 - i, args.fs_budget_inodes, i)
+    return None
+
+
+def write_status(args, text):
+    if args.status_file:
+        with open(args.status_file, "w") as f:
+            f.write(text + "\n")
+
+
 def run(args):
     host, _, port = args.upstream.rpartition(":")
     if not host or not port.isdigit():
         raise SystemExit("sandbox-bad-upstream")
-    for d in args.rw + args.ro + args.rx:
+    if min(args.fs_budget_bytes, args.fs_budget_inodes) <= 0 or min(args.fs_reserve_bytes, args.fs_reserve_inode_percent) < 0:
+        raise SystemExit("sandbox-bad-fs-budget")
+    for d in args.rw + args.ro + args.rx + args.fs_watch:
         if not os.path.isabs(d) or not os.path.isdir(d):
             raise SystemExit("sandbox-bad-path: " + d)
+    baseline = fs_baseline(args)
+    headroom = fs_headroom_problem(args, baseline)
+    if headroom:
+        sys.stderr.write("sandbox-fs-headroom-low: %s\n" % headroom)
+        write_status(args, "fs-headroom-low " + headroom)
+        return 125
     program = seccomp_program(platform.machine())
     fd, seccomp_path = tempfile.mkstemp(prefix="seccomp-", dir=os.path.dirname(os.path.abspath(args.sock)))
     with os.fdopen(fd, "wb") as f:
@@ -271,10 +348,12 @@ def run(args):
     os.chmod(args.sock, 0o600)
     outer.listen(16)
     ready_r, ready_w = os.pipe()
+    pid_r, pid_w = os.pipe()
     child = os.fork()
     if child == 0:
         # Namespace side: single threaded until unshare(CLONE_NEWUSER) is done.
         os.close(ready_r)
+        os.close(pid_r)
         outer.close()
         try:
             enter_namespaces()
@@ -291,8 +370,9 @@ def run(args):
             # so the PID namespace is made by this single-threaded child while
             # the forwarding threads stay in the namespace side.
             inner.close()
-            run_pid_namespace(args, seccomp_path, ready_w)
+            run_pid_namespace(args, seccomp_path, ready_w, pid_w)
         os.close(ready_w)
+        os.close(pid_w)
 
         def connect_outer():
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -302,6 +382,7 @@ def run(args):
         _, status = os.waitpid(pid, 0)
         os._exit(exit_code(status))
     os.close(ready_w)
+    os.close(pid_w)
     failure = b""
     while True:
         chunk = os.read(ready_r, 4096)
@@ -309,7 +390,14 @@ def run(args):
             break
         failure += chunk
     os.close(ready_r)
-    if failure:
+    pid1_text = b""
+    while True:
+        chunk = os.read(pid_r, 64)
+        if not chunk:
+            break
+        pid1_text += chunk
+    os.close(pid_r)
+    if failure or not pid1_text.strip().isdigit():
         os.waitpid(child, 0)
         sys.stderr.write(failure.decode(errors="replace"))
         cleanup(args.sock, seccomp_path)
@@ -323,8 +411,29 @@ def run(args):
         s.settimeout(None)
         return s
     threading.Thread(target=serve, args=(outer, connect_upstream), daemon=True).start()
+    pid1 = int(pid1_text)
+    done = threading.Event()
+    exceeded = []
+
+    def watch():
+        while not done.wait(FS_POLL_SECONDS):
+            reason = fs_over_budget(args, baseline)
+            if reason:
+                exceeded.append(reason)
+                try:
+                    os.kill(pid1, signal.SIGKILL)
+                except OSError:
+                    pass
+                return
+    threading.Thread(target=watch, daemon=True).start()
     _, status = os.waitpid(child, 0)
+    done.set()
     cleanup(args.sock, seccomp_path)
+    if exceeded:
+        sys.stderr.write("sandbox-fs-budget-exceeded: %s\n" % exceeded[0])
+        write_status(args, "fs-budget-exceeded " + exceeded[0])
+        return 125
+    write_status(args, "ok")
     return exit_code(status)
 
 
@@ -350,6 +459,12 @@ def main(argv):
     p.add_argument("--ro", action="append", default=[])
     p.add_argument("--rx", action="append", default=[])
     p.add_argument("--pid-file")
+    p.add_argument("--status-file")
+    p.add_argument("--fs-watch", action="append", default=[])
+    p.add_argument("--fs-budget-bytes", type=int, default=2 << 30)
+    p.add_argument("--fs-budget-inodes", type=int, default=50000)
+    p.add_argument("--fs-reserve-bytes", type=int, default=0)
+    p.add_argument("--fs-reserve-inode-percent", type=int, default=0)
     p.add_argument("--print-seccomp", action="store_true")
     args = p.parse_args(opts)
     if args.print_seccomp:

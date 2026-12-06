@@ -6589,13 +6589,30 @@
    "--no-session" "--no-extensions" "--no-skills" "--no-mcp"
    "--no-prompt-templates" "--thinking" "off"])
 
+(declare prune-setting parse-bounded-long)
+
+(defn localllm-coder-fs-limits
+  "BOXP-1093 spec 閉じ込め 6: the model writes to the runner's volume, so the
+  helper keeps the volume above the disk guard's soft stage after spending the
+  whole budget. Reserves come from the disk guard settings."
+  []
+  {:budget-bytes (prune-setting "CODEX_TASK_BOARD_LOCALLLM_FS_BUDGET_BYTES" #(parse-bounded-long % 2147483648 1))
+   :budget-inodes (prune-setting "CODEX_TASK_BOARD_LOCALLLM_FS_BUDGET_INODES" #(parse-bounded-long % 50000 1))
+   :reserve-bytes (prune-setting "CODEX_TASK_BOARD_SOFT_MIN_FREE_BYTES" #(parse-bounded-long % 17179869184 0))
+   :reserve-inode-percent (inc (prune-setting "CODEX_TASK_BOARD_MIN_FREE_INODE_PERCENT" #(parse-bounded-long % 3 0)))})
+
 (defn localllm-coder-sandbox-args
   "setsid keeps the whole sandbox (helper, namespace side, pi) in one process
   group, so the idle timeout still stops all of it."
-  [{:keys [sock pid-file upstream rw ro rx]} cmd]
+  [{:keys [sock pid-file status-file fs-watch fs-limits upstream rw ro rx]} cmd]
   (vec (concat ["setsid" "python3" "-I" localllm-coder-sandbox-path
                 "--sock" sock "--upstream" upstream "--listen-port" (str localllm-coder-listen-port)]
                (when pid-file ["--pid-file" pid-file])
+               (when status-file ["--status-file" status-file])
+               (mapcat #(vector "--fs-watch" %) fs-watch)
+               (when-let [{:keys [budget-bytes budget-inodes reserve-bytes reserve-inode-percent]} fs-limits]
+                 ["--fs-budget-bytes" (str budget-bytes) "--fs-budget-inodes" (str budget-inodes)
+                  "--fs-reserve-bytes" (str reserve-bytes) "--fs-reserve-inode-percent" (str reserve-inode-percent)])
                (mapcat #(vector "--rw" %) rw)
                (mapcat #(vector "--ro" %) ro)
                (mapcat #(vector "--rx" %) rx)
@@ -6657,6 +6674,21 @@
   ;; (the caller then reports it instead of assuming the namespace is empty).
   (let [fields (localllm-coder-proc-stat-fields pid)]
     (boolean (and fields (= starttime (nth fields 19 nil)) (not= "Z" (first fields))))))
+
+(defn localllm-coder-sandbox-status
+  "The helper's --status-file: nil when it is ok or missing (the helper did not
+  get that far), else {:category ...} for a capacity stop or refusal."
+  [path]
+  (let [text (try (str/trim (slurp (str path))) (catch Exception _ ""))]
+    (cond (str/starts-with? text "fs-budget-exceeded") {:category "sandbox-fs-budget-exceeded" :detail text}
+          (str/starts-with? text "fs-headroom-low") {:category "sandbox-fs-headroom-low" :detail text})))
+
+(defn localllm-coder-truncate-file!
+  "Keeps the first max-bytes of a log the model filled (spec 閉じ込め 6)."
+  [path max-bytes]
+  (try (when (and (fs/regular-file? path {:nofollow-links true}) (> (fs/size path) max-bytes))
+         (with-open [f (java.io.RandomAccessFile. (str path) "rw")] (.setLength f max-bytes)))
+       (catch Exception _ nil)))
 
 (defn localllm-coder-await-sandbox-empty!
   "BOXP-1093: no process of the model may outlive pi before the runner reads
@@ -6946,7 +6978,9 @@
           git-files (localllm-coder-git-file-snapshot workspace)
           ;; Outside the model's write rules (only coder-home of the run dir is writable).
           pid-file (fs/path dir "sandbox-pid1")
+          status-file (fs/path dir "sandbox-status")
           _ (fs/delete-if-exists pid-file)
+          _ (fs/delete-if-exists status-file)
           execution (if (:ok? readback)
                       (let [sock-dir (fs/create-temp-dir {:prefix "llc-"})]
                         (try
@@ -6954,7 +6988,8 @@
                                 cwd (if (= 1 (count paths)) (first paths) (:workspace-dir workspace))
                                 child-env (assoc (localllm-coder-base-env (into {} (System/getenv)) (str home)) "TMPDIR" (str tmp))
                                 proc (p/process (localllm-coder-sandbox-args (assoc sandbox :sock (str (fs/path sock-dir "llm.sock"))
-                                                                                    :pid-file (str pid-file))
+                                                                                    :pid-file (str pid-file) :status-file (str status-file)
+                                                                                    :fs-watch [(str dir)] :fs-limits (localllm-coder-fs-limits))
                                                                              (localllm-coder-args provider model))
                                                 {:dir cwd :env child-env :in (io/file (str prompt-path))
                                                  :out (io/file (str events-path)) :err (io/file (str stderr-path))})]
@@ -6967,6 +7002,7 @@
           ;; Every process of the model has ended before the runner touches the
           ;; worktree, pr.md or git again; otherwise nothing is read or published.
           sandbox-empty (localllm-coder-await-sandbox-empty! pid-file)
+          fs-stop (when (:ok? sandbox-empty) (localllm-coder-sandbox-status status-file))
           ;; Put back a `.git` file pi changed before any git runs outside the sandbox.
           tampered (if (:ok? sandbox-empty)
                      (localllm-coder-git-file-restore! workspace git-files)
@@ -6975,10 +7011,11 @@
           parsed (localllm-coder-events (if (fs/exists? events-path) (str/split-lines (slurp (str events-path))) []))
           fallback? (or (empty? (:models-seen parsed))
                         (boolean (some #(not= model %) (:models-seen parsed))))
-          result (if (seq tampered) "blocked" (localllm-coder-result exit (result-marker (:last-message parsed)) fallback?))
+          _ (when fs-stop (doseq [f [events-path stderr-path]] (localllm-coder-truncate-file! f 1048576)))
+          result (if (or (seq tampered) fs-stop) "blocked" (localllm-coder-result exit (result-marker (:last-message parsed)) fallback?))
           ;; No patch when the restore failed, so the next run still picks the
           ;; earlier complete patch instead of this run's partial state.
-          diff-stat (when (and (:ok? restore) (:ok? sandbox-empty)) (localllm-coder-diff! workspace base-shas patch-path))
+          diff-stat (when (and (:ok? restore) (:ok? sandbox-empty) (not fs-stop)) (localllm-coder-diff! workspace base-shas patch-path))
           ;; BOXP-1093: the runner, not pi, commits / pushes / opens the PR.
           publish (when (and (= "owner-acceptance" result) diff-stat (not (:shutdown? execution))
                              (localllm-coder-publish-enabled?))
@@ -6995,19 +7032,26 @@
                          (not (:ok? sandbox-empty))
                          (str (:last-message parsed) "\n" (:category sandbox-empty)
                               ": 閉じ込めのプロセスが終わったことを確認できないため、worktree の読取・patch 作成・公開をしません。\n")
+                         fs-stop
+                         (str (:last-message parsed) "\n" (:category fs-stop) ": " (:detail fs-stop)
+                              "\n共有ボリュームの容量予算を超えた（または余裕が無い）ため閉じ込めを止め、patch 作成・公開をしません。\n")
                          (seq tampered)
                          (str (:last-message parsed) "\nworktree-git-tampered: " (str/join ", " tampered)
                               " の .git が書き換えられたため元に戻し、公開しません。\n")
                          (= "owner-acceptance" result)
                          (localllm-coder-publish-message (:last-message parsed) publish (str patch-path))
                          :else (:last-message parsed))
-          cleanup (when diff-stat (localllm-coder-reset! workspace base-shas))
+          cleanup (when (or diff-stat (= "sandbox-fs-budget-exceeded" (:category fs-stop)))
+                    (localllm-coder-reset! workspace base-shas))
+          ;; pr.md is read; nothing of the model's home / tmp stays on the volume.
+          _ (when (:ok? sandbox-empty)
+              (doseq [d [home tmp]] (try (fs/delete-tree d) (catch Exception _ nil))))
           finished-at (now-str)
           evidence {:model model :provider provider :base-url base-url :router-readback readback :base-sync base-sync :restore restore
                     :models-seen (:models-seen parsed) :fallback? fallback? :started-at started-at
                     :finished-at finished-at :elapsed-ms (- (System/currentTimeMillis) start-ms)
                     :exit exit :idle-timeout? (boolean (:idle-timeout? execution)) :diff-stat diff-stat :cleanup cleanup
-                    :sandbox (select-keys sandbox [:ok? :category :upstream]) :sandbox-empty sandbox-empty
+                    :sandbox (select-keys sandbox [:ok? :category :upstream]) :sandbox-empty sandbox-empty :fs-stop fs-stop
                     :tampered tampered :publish publish
                     :patch-path (str patch-path) :result result}]
       (spit (str last-path) last-message)
@@ -7018,7 +7062,7 @@
         (mark-run! ticket-id run (if (= "blocked" result) :failed :succeeded)
                    {:action action :agent agent :lane lane :exit-code exit :idle-timeout? (:idle-timeout? execution)
                     :result result :finished-at finished-at
-                    :category (or (:category readback) (when-not (:ok? sandbox-empty) (:category sandbox-empty))
+                    :category (or (:category readback) (when-not (:ok? sandbox-empty) (:category sandbox-empty)) (:category fs-stop)
                                   (when (seq tampered) "worktree-git-tampered"))}))
       {:exit exit :result result :run-id run :dir (str dir) :last-message last-message
        :idle-timeout? (boolean (:idle-timeout? execution)) :shutdown? (boolean (:shutdown? execution))})))
@@ -17519,6 +17563,32 @@
                   (some #{"--rw"} a) (some #{"--ro"} a) (some #{"--rx"} a)
                   (second (drop-while #(not= "--pid-file" %) a))])
                [["setsid" "python3" "-I"] true ["pi" "-p"] "--rw" "--ro" "--rx" "/r/sandbox-pid1"]]
+              ;; spec 閉じ込め 6 (capacity): budget 2 GiB / 50k inodes, reserve = the
+              ;; disk guard soft stage (16 GiB) and min inode percent + 1.
+              ["coder fs limits defaults follow the spec"
+               (with-redefs [prune-setting (fn [_ parse] (:value (parse nil)))]
+                 (localllm-coder-fs-limits))
+               {:budget-bytes 2147483648 :budget-inodes 50000 :reserve-bytes 17179869184 :reserve-inode-percent 4}]
+              ["coder sandbox args carry the capacity budget, status file and watched run dir"
+               (let [a (localllm-coder-sandbox-args {:sock "/s" :upstream "h:1" :rw ["/w"] :status-file "/r/sandbox-status" :fs-watch ["/r"]
+                                                     :fs-limits {:budget-bytes 5 :budget-inodes 6 :reserve-bytes 7 :reserve-inode-percent 8}}
+                                                    ["pi"])
+                     opt (fn [k] (second (drop-while #(not= k %) a)))]
+                 (mapv opt ["--status-file" "--fs-watch" "--fs-budget-bytes" "--fs-budget-inodes" "--fs-reserve-bytes" "--fs-reserve-inode-percent"]))
+               ["/r/sandbox-status" "/r" "5" "6" "7" "8"]]
+              ["coder sandbox status: capacity stop / refusal block, ok or missing does not"
+               (let [d (str (fs/create-temp-dir)) f (str d "/st")
+                     at (fn [text] (if text (spit f text) (fs/delete-if-exists f)) (:category (localllm-coder-sandbox-status f)))]
+                 (try (mapv at ["fs-budget-exceeded /r used-bytes=9\n" "fs-headroom-low /r free-bytes=1\n" "ok\n" nil])
+                      (finally (fs/delete-tree d))))
+               ["sandbox-fs-budget-exceeded" "sandbox-fs-headroom-low" nil nil]]
+              ["coder log truncated to the cap after a capacity stop"
+               (let [d (str (fs/create-temp-dir)) f (str d "/events.jsonl")]
+                 (try (spit f (apply str (repeat 3000 "x")))
+                      (localllm-coder-truncate-file! f 1024)
+                      (fs/size f)
+                      (finally (fs/delete-tree d))))
+               1024]
               ["coder upstream host:port"
                (mapv localllm-coder-upstream ["http://llama-server.local-llm.svc.cluster.local:8080/v1" "http://h/v1" "https://h/v1" "file:///x" "nonsense"])
                ["llama-server.local-llm.svc.cluster.local:8080" "h:80" "h:443" nil nil]]
