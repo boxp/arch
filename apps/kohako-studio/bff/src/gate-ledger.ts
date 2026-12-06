@@ -10,7 +10,25 @@ import { CREATE_RUN_TIMEOUT_MS, type createHermes } from './hermes.js'
 
 /** once: 一度だけ許可した操作が終わっていないかもしれない run。even: Even の受付を塞ぐ依頼。 */
 export type GateKind = 'once' | 'even'
-export type GateRow = { kind: GateKind; requestId: string; runId?: string; at: number; until: number }
+/**
+ * conv: 依頼の会話（家 kohako-web／Even kohako-web-evenai）。行は会話と requestId の組で区別する（家と Even で同じ受付番号でも別の行）。
+ * approval: once の行が許可した承認（Hermes の承認 id と generation）。分からない行（旧版から変換）は次の承認では消さない。
+ */
+export type GateRow = {
+  kind: GateKind
+  conv: string
+  requestId: string
+  runId?: string
+  approval?: string
+  at: number
+  until: number
+}
+/** 依頼の参照（会話と受付番号）。 */
+export type GateRef = { conv: string; requestId: string }
+/** 承認の同一性（Hermes の承認 id と generation）。id の無い承認は同一性が分からない（undefined）。 */
+export const approvalKey = (a: { requestId?: string; generation?: number }) =>
+  a.requestId ? `${a.requestId}#${a.generation ?? ''}` : undefined
+const same = (r: GateRow, ref: GateRef) => r.conv === ref.conv && r.requestId === ref.requestId
 /** run id のある行の期限（行を作ってから）。 */
 export const RUN_HOLD_MS = 24 * 3600_000
 /**
@@ -27,7 +45,9 @@ const isRow = (x: unknown): x is GateRow => {
   const r = x as Record<string, unknown>
   return (
     (r.kind === 'once' || r.kind === 'even') &&
+    typeof r.conv === 'string' &&
     typeof r.requestId === 'string' &&
+    (r.approval === undefined || typeof r.approval === 'string') &&
     (r.runId === undefined || typeof r.runId === 'string') &&
     typeof r.at === 'number' &&
     typeof r.until === 'number'
@@ -54,7 +74,10 @@ export function createGateLedger({
   let blanketUntil = 0
   let queue: Promise<unknown> = Promise.resolve()
   /** 会話が今追っている依頼か（追っている run は会話が終了を確かめる。裏の照会はしない）。 */
-  let tracked: (requestId: string) => boolean = () => false
+  let tracked: (ref: GateRef) => boolean = () => false
+  /** 書き込み待ち・受付の途中にある Even の発言の数（会話と受付番号ごと、メモリだけ）。0 になるまで行を外さない。 */
+  const claims = new Map<string, number>()
+  const claimKey = (kind: GateKind, ref: GateRef) => `${kind} ${ref.conv} ${ref.requestId}`
   const probing = new Set<string>()
   /** いまの台帳をファイルに置き換える。置き換えが終わったら true（呼ぶ側が送る前に待つ）。 */
   const write = (): Promise<boolean> => {
@@ -95,13 +118,17 @@ export function createGateLedger({
     expire()
     for (const row of rows) {
       const runId = row.runId
-      if (!runId || probing.has(runId) || tracked(row.requestId)) continue
+      if (!runId || probing.has(runId) || tracked(row)) continue
       if (!hermes) continue
       probing.add(runId)
       void hermes
         .watch(runId, (_id, a) => {
-          // 次の承認を求めた＝先に許可した操作は終わっている（Even の受付保留は run が続くので残す）。
-          if (a) drop((r) => r.kind === 'once' && r.runId === runId)
+          // 許可した承認と別の次の承認を求めた＝先に許可した操作は終わっている（Even の受付保留は run が続くので残す）。
+          // 同じ承認の再観測・同一性の分からない承認・許可した承認の分からない行では消さない。照会の途中で会話が追い始めた
+          // 依頼は会話に任せる（会話が新しい承認かを見分ける）。
+          const seen = a ? approvalKey(a) : undefined
+          if (seen)
+            drop((r) => r.kind === 'once' && r.runId === runId && !!r.approval && r.approval !== seen && !tracked(r))
         })
         .catch(() => ({ status: 'unknown' as const, error: 'hermes_unreachable' }))
         .then((r) => {
@@ -129,8 +156,7 @@ export function createGateLedger({
         state = (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'broken'
         if (state === 'broken') await rename(path, `${path}.corrupt-${now()}`).catch(() => undefined)
         rows = []
-        for (const r of await migrate())
-          if (!rows.some((x) => x.kind === r.kind && x.requestId === r.requestId)) rows.push(r)
+        for (const r of await migrate()) if (!rows.some((x) => x.kind === r.kind && same(x, r))) rows.push(r)
         if (state === 'broken') blanketUntil = now() + BLANKET_MS
       }
       expire()
@@ -138,45 +164,72 @@ export function createGateLedger({
       return { state }
     },
     /** 会話が追っている依頼かを教える（裏の照会の対象から外す）。 */
-    track(fn: (requestId: string) => boolean) {
+    track(fn: (ref: GateRef) => boolean) {
       tracked = fn
     },
-    /** 門: この依頼以外に kind の行があるか、全部保留中なら true。 */
-    held(kind: GateKind, except?: string) {
+    /** 門: この依頼（会話と受付番号の組）以外に kind の行があるか、全部保留中なら true。 */
+    held(kind: GateKind, except?: GateRef) {
       expire()
-      return blanketUntil > now() || rows.some((r) => r.kind === kind && r.requestId !== except)
+      return blanketUntil > now() || rows.some((r) => r.kind === kind && !(except && same(r, except)))
     },
     /**
      * 行を置き、台帳ファイルの置き換えを待つ（先に書く）。メモリには同期で置くので、待つ間に来た別の要求は held で断られる。
      * 書けなければ置いた行を外して false（呼ぶ側は Hermes へ送らない）。同じ行が既にあれば run id・期限だけ足す。
      */
     async add(row: GateRow) {
-      const existing = rows.find((r) => r.kind === row.kind && r.requestId === row.requestId)
+      const existing = rows.find((r) => r.kind === row.kind && same(r, row))
       if (existing) {
         if (row.runId) existing.runId = row.runId
+        if (row.approval) existing.approval = row.approval
         existing.until = Math.max(existing.until, row.until)
         return write()
       }
       rows.push(row)
       const ok = await write()
-      if (!ok) rows = rows.filter((r) => r !== row)
+      // 書けなかった行は外す。ただし同じ行に重なった Even の発言が残っていれば、その要求に任せる。
+      if (!ok && !claims.get(claimKey(row.kind, row))) rows = rows.filter((r) => r !== row)
       return ok
     },
+    /**
+     * Even の発言の受付の始まり: 行を置くか共有し（add と同じ）、重なった要求の数を数える。必ず unclaim で終える。
+     */
+    async claim(row: GateRow) {
+      const key = claimKey(row.kind, row)
+      claims.set(key, (claims.get(key) ?? 0) + 1)
+      const ok = await ledger.add(row)
+      if (!ok) ledger.unclaim(row.kind, row, () => false)
+      return ok
+    },
+    /**
+     * 受付の終わり。重なった要求が全部終わり、keep()（その依頼を会話が受け付けたか）が false の時だけ行を外す。
+     * 後から断られた要求が、先に受け付けた依頼の行を消さない。
+     */
+    unclaim(kind: GateKind, ref: GateRef, keep: () => boolean) {
+      const key = claimKey(kind, ref)
+      const left = (claims.get(key) ?? 1) - 1
+      if (left > 0) return void claims.set(key, left)
+      claims.delete(key)
+      if (!keep()) drop((r) => r.kind === kind && same(r, ref))
+    },
+    /** 書き込み待ち・受付の途中の Even の発言があるか（会話をまたいで受付番号を重ねない判定に使う）。 */
+    claimed(kind: GateKind, ref: GateRef) {
+      return (claims.get(claimKey(kind, ref)) ?? 0) > 0
+    },
     /** run id が分かった（期限を run id のある行の長さに延ばす）。 */
-    setRun(kind: GateKind, requestId: string, runId: string) {
-      const row = rows.find((r) => r.kind === kind && r.requestId === requestId)
+    setRun(kind: GateKind, ref: GateRef, runId: string) {
+      const row = rows.find((r) => r.kind === kind && same(r, ref))
       if (!row || row.runId === runId) return
       row.runId = runId
       row.until = Math.max(row.until, row.at + RUN_HOLD_MS)
       void write()
     },
     /** once の行だけ消す（同じ run が次の承認を求めた・Hermes が not_pending と答えた）。 */
-    release(kind: GateKind, requestId: string) {
-      drop((r) => r.kind === kind && r.requestId === requestId)
+    release(kind: GateKind, conv: string, requestId: string) {
+      drop((r) => r.kind === kind && same(r, { conv, requestId }))
     },
     /** Hermes の実結果で run の終了を確かめた（その依頼の行を全部消す）。 */
-    ended(requestId: string) {
-      drop((r) => r.requestId === requestId)
+    ended(conv: string, requestId: string) {
+      drop((r) => same(r, { conv, requestId }))
     },
     probe,
     rows: () => rows.map((r) => ({ ...r })),
@@ -192,6 +245,7 @@ export function createGateLedger({
 export function migrateRows(
   t: number,
   entries: {
+    conv: string
     requestId?: unknown
     runId?: unknown
     status?: unknown
@@ -207,22 +261,33 @@ export function migrateRows(
     const runId = typeof e.runId === 'string' ? e.runId : undefined
     const open = e.status === 'pending' || e.status === 'unknown' || e.error === 'internal_error'
     if (runId && open) {
-      const row = { requestId: e.requestId, runId, at: e.createdAt, until: e.createdAt + RUN_HOLD_MS }
+      const row = { conv: e.conv, requestId: e.requestId, runId, at: e.createdAt, until: e.createdAt + RUN_HOLD_MS }
       out.push({ kind: 'once', ...row })
       if (e.origin === 'evenai') out.push({ kind: 'even', ...row })
     } else if (!runId && e.origin === 'evenai' && (e.status === 'pending' || e.status === 'unknown'))
-      out.push({ kind: 'even', requestId: e.requestId, at: e.createdAt, until: e.createdAt + ORPHAN_HOLD_MS })
+      out.push({
+        kind: 'even',
+        conv: e.conv,
+        requestId: e.requestId,
+        at: e.createdAt,
+        until: e.createdAt + ORPHAN_HOLD_MS,
+      })
   }
   for (const r of replies) {
     const at = Date.parse(r.claimedAt)
     if (Number.isFinite(at))
-      out.push({ kind: 'once', requestId: r.requestId, runId: r.runId, at, until: at + RUN_HOLD_MS })
+      out.push({ kind: 'once', conv: REPLY_CONV, requestId: r.requestId, runId: r.runId, at, until: at + RUN_HOLD_MS })
   }
   return out.filter((r) => r.until > t)
 }
 
-/** 台帳の変換元になる会話の保存ファイル（家・Even）。検証用の会話は一度だけ許可できないので入れない。 */
-export const MIGRATE_FILES = ['conversations-kohako-web.json', 'conversations-kohako-web-evenai.json']
+/** 家の会話・Even の会話（行の conv。会話の prefix と同じ）。 */
+export const HOME_CONV = 'kohako-web'
+export const EVENAI_CONV = 'kohako-web-evenai'
+/** 通知返信の run が入る会話（家）。 */
+export const REPLY_CONV = HOME_CONV
+/** 台帳の変換元になる会話（家・Even）。検証用の会話は一度だけ許可できないので入れない。 */
+export const MIGRATE_CONVS = [HOME_CONV, EVENAI_CONV]
 
 /**
  * 起動時に台帳を戻す。会話を戻す（件数で切る・掃除する）前に呼ぶ: 台帳が無い・壊れている時は会話の保存ファイルの全件と
@@ -238,10 +303,13 @@ export async function openLedger(
 ) {
   return ledger.open(async () => {
     const entries: Parameters<typeof migrateRows>[1] = []
-    for (const file of opts.store ? MIGRATE_FILES : []) {
+    for (const conv of opts.store ? MIGRATE_CONVS : []) {
       try {
+        const file = `conversations-${conv}.json`
         const data = JSON.parse(await readFile(join(must(opts.store), file), 'utf8')) as { entries?: unknown }
-        if (Array.isArray(data?.entries)) entries.push(...(data.entries as Parameters<typeof migrateRows>[1]))
+        if (Array.isArray(data?.entries))
+          for (const e of data.entries as Omit<Parameters<typeof migrateRows>[1][number], 'conv'>[])
+            entries.push({ ...e, conv })
       } catch {
         /* 無い・読めない会話ファイルからは変換しない（壊れた台帳なら全部保留が残る） */
       }

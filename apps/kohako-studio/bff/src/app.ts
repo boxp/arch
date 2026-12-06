@@ -14,7 +14,7 @@ import { VIEW_INSTRUCTIONS } from './views.js'
 import type { StatusPayload, TicketResult } from './status.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createConversation, type DeliveryTimings, type Input, VIAS, type Via } from './conversation.js'
-import { createGateLedger, type GateLedger, ORPHAN_HOLD_MS } from './gate-ledger.js'
+import { createGateLedger, EVENAI_CONV, type GateLedger, type GateRef, ORPHAN_HOLD_MS } from './gate-ledger.js'
 import type { createHermes } from './hermes.js'
 import { type createTts, TtsError } from './tts.js'
 import { pcmToWav, STT_FINAL_FIELDS } from './stt.js'
@@ -1058,25 +1058,45 @@ export function createApp(opts: {
       // 旧・新を合わせて 1 件ずつ）。同じ受付番号の再送は従来どおり（旧依頼として locate で見える）。
       // BOXP-1074 決まり 7: Even の受付は台帳の Even 保留だけで数える（旧方式の Even 発・結果不明・run id の分からない依頼も
       // 台帳に残る）。新しい発言は Even 保留を台帳に書き終えてから Hermes へ送る（書けなければ送らず 503）。
-      let evenRow = false
+      // 行は会話と受付番号の組。同じ受付番号の発言が書き込み待ちで重なっても行は 1 つで共有し、重なった要求が全部
+      // 片付いた時にその依頼を Even の会話が受け付けていなければ外す（後から断られた要求が先に受け付けた依頼の行を消さない）。
+      let evenRef: GateRef | undefined
+      const settleEven = () => {
+        if (evenRef) ledger?.unclaim('even', evenRef, () => !!conv.get(must(evenRef).requestId))
+        evenRef = undefined
+      }
       if (input.origin === 'evenai' && !conv.get(input.requestId)) {
         const legacy = conversations?.owner.check(input)
         if (legacy && 'error' in legacy) return json(409, legacy)
         if (legacy?.origin === 'evenai') return json(202, view(legacy, must(conversations).owner, principal))
-        if (ledger?.held('even', input.requestId) || conv.busy()) return json(429, { error: 'busy' })
+        const ref = { conv: EVENAI_CONV, requestId: input.requestId }
+        if (ledger?.held('even', ref) || conv.busy()) return json(429, { error: 'busy' })
         const t = now()
-        if (
-          ledger &&
-          !(await ledger.add({ kind: 'even', requestId: input.requestId, at: t, until: t + ORPHAN_HOLD_MS }))
-        )
+        if (ledger && !(await ledger.claim({ kind: 'even', ...ref, at: t, until: t + ORPHAN_HOLD_MS })))
           return json(503, { error: 'persist_failed' })
-        evenRow = true
+        if (ledger) evenRef = ref
+        // 書き込みを待つ間に家が同じ受付番号で受け付けていたら断る（受付番号は会話をまたいで重ねない）。
+        if (conversations?.owner.get(input.requestId)) {
+          settleEven()
+          return json(409, { error: 'request_conflict' })
+        }
         // 書き込みを待つ間に期限が切れた発言は Hermes へ渡さない。
         if (x.expiresAt <= now()) {
-          ledger?.release('even', input.requestId)
+          settleEven()
           return json(410, { error: 'expired' })
         }
       }
+      // BOXP-1074 決まり 7: 家の会話へは、Even の会話にある（書き込み待ちを含む）受付番号では送らない（本人の照会・停止・承認が
+      // 別の会話の依頼に当たらないように）。
+      if (
+        input.origin !== 'evenai' &&
+        conversations &&
+        conv === conversations.owner &&
+        !conv.get(input.requestId) &&
+        (conversations.evenai?.get(input.requestId) ||
+          ledger?.claimed('even', { conv: EVENAI_CONV, requestId: input.requestId }))
+      )
+        return json(409, { error: 'request_conflict' })
       const entry =
         input.origin === 'evenai'
           ? conv.submit(input, studioInstructions + ownerTaskInstructions + evenaiInstructions, undefined, {
@@ -1089,8 +1109,8 @@ export function createApp(opts: {
                 ? turnInstructions + ownerTaskInstructions
                 : turnInstructions,
             )
-      // 受け付けなかった（busy・内容違い）なら置いた Even 保留を外す（Hermes へは送っていない）。
-      if (evenRow && !('payloadHash' in entry)) ledger?.release('even', input.requestId)
+      // 受け付けなかった（busy・内容違い）なら置いた Even 保留を外す（Hermes へは送っていない。重なった要求が残れば任せる）。
+      settleEven()
       return 'payloadHash' in entry
         ? json(202, view(entry, conv, principal))
         : json(entry.error === 'busy' ? 429 : 409, entry)

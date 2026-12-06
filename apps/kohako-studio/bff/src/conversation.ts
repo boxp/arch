@@ -18,7 +18,7 @@ export function partialNote(meta: Attachment): string {
   return ` 【注意: 本文は${where}を読みました。残りは読んでいません。全文を読んだようには答えず、読んだ範囲を伝えてください】`
 }
 import type { createHermes, RunOptions } from './hermes.js'
-import { type GateLedger, RUN_HOLD_MS } from './gate-ledger.js'
+import { approvalKey, type GateLedger, RUN_HOLD_MS } from './gate-ledger.js'
 import type { ModelTrial } from './model-trial.js'
 import { type Choice, extractChoices } from './choices.js'
 /**
@@ -513,7 +513,7 @@ export function createConversation({
       if (approval.denyOnly && choice === 'once') return 'approval_stale' as const
       // BOXP-1074 決まり 5・7: 一度だけ許可は会話をまたいで 1 つずつ。台帳にこの依頼以外の once 保留があれば断る（Hermes へ送らない）。
       // 判定と台帳への追加（メモリ）は同じ同期区間なので、書き込みを待つ間に来た別の許可も断られる。
-      if (choice === 'once' && ledger?.held('once', requestId)) return 'operation_running' as const
+      if (choice === 'once' && ledger?.held('once', { conv: prefix, requestId })) return 'operation_running' as const
       approval.consumed = true
       approval.choice = choice
       // 決まり 7（先に書く）: 台帳に once 保留が書き終わってから Hermes へ許可を送る。書けなければ送らず、承認待ちに戻す。
@@ -524,7 +524,15 @@ export function createConversation({
         if (
           choice === 'once' &&
           ledger &&
-          !(await ledger.add({ kind: 'once', requestId, runId: approval.runId, at, until: at + RUN_HOLD_MS }))
+          !(await ledger.add({
+            kind: 'once',
+            conv: prefix,
+            requestId,
+            runId: approval.runId,
+            approval: approvalKey({ requestId: approval.hermesRequestId, generation: approval.generation }),
+            at,
+            until: at + RUN_HOLD_MS,
+          }))
         ) {
           persistFailed = true
           return 'not_pending' as const
@@ -544,7 +552,7 @@ export function createConversation({
       approval.result = result
       // 許可が Hermes に届かなかった（承認待ちが既に無い）なら操作は始まっていない。unknown は始まった可能性があるので残す。
       if (choice === 'once' && result === 'not_pending' && entry.approval === approval)
-        ledger?.release('once', requestId)
+        ledger?.release('once', prefix, requestId)
       return approval.result
     },
     /** 実行中の run を止める。run id がまだ無ければ判明した時点で止める。止めた結果は failed/cancelled になる。 */
@@ -786,7 +794,7 @@ export function createConversation({
           return
         const shown = approvalSummary(approval)
         // BOXP-1074: 次の承認待ちで止まった＝先に一度だけ許可した操作は終わっている。
-        ledger?.release('once', entry.requestId)
+        ledger?.release('once', prefix, entry.requestId)
         entry.approval = {
           approvalId: randomBytes(8).toString('hex'),
           runId,
@@ -927,7 +935,7 @@ export function createConversation({
         watchActivity(runId)
         entry.runId = runId
         // BOXP-1074 決まり 7: Even の受付保留に run id を足す（期限を run id のある行の長さに延ばし、裏の照会で終了を確かめられる）。
-        if (entry.origin === 'evenai') ledger?.setRun('even', entry.requestId, runId)
+        if (entry.origin === 'evenai') ledger?.setRun('even', { conv: prefix, requestId: entry.requestId }, runId)
         entry.delivery = undefined
         save()
         try {
@@ -971,7 +979,7 @@ export function createConversation({
         entry.upstreamEnded =
           settled.status === 'done' || (settled.status === 'failed' && settled.error !== 'internal_error')
         // BOXP-1074 決まり 7: 台帳の行は Hermes の実結果で終了を確かめた時だけ消す（結果不明なら残し、台帳の裏の照会に任せる）。
-        if (entry.upstreamEnded) ledger?.ended(entry.requestId)
+        if (entry.upstreamEnded) ledger?.ended(prefix, entry.requestId)
         // 終了した run の承認待ちは無効化する（ポーリング失敗/タイムアウトで approval が残り承認待ちを返し続けないように）。
         if (entry.approval) entry.approval.active = false
         if (result.status === 'done') {

@@ -105,7 +105,15 @@ const conversations = hermes
   : undefined
 await Promise.all([conversations?.owner.restore(), conversations?.verifier.restore(), conversations?.evenai.restore()])
 // 会話が追っている依頼は会話が終了を確かめる。それ以外の台帳の行（結果不明・旧版から変換・通知返信）は台帳が裏で照会する。
-ledger?.track((id) => [conversations?.owner, conversations?.evenai].some((c) => c?.get(id)?.status === 'pending'))
+ledger?.track(
+  ({ conv, requestId }) =>
+    (conv === 'kohako-web'
+      ? conversations?.owner
+      : conv === 'kohako-web-evenai'
+        ? conversations?.evenai
+        : undefined
+    )?.get(requestId)?.status === 'pending',
+)
 ledger?.probe()
 const notes = createNotes({ base: config.noteBase, fetch, now: Date.now })
 // BOXP-1046: ノートの相談。いつもの会話とは別の session（kohako-note-…）・別の数え方。やりとりはメモリにだけ置く。

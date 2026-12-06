@@ -108,7 +108,15 @@ async function start(store?: string, h = fakeHermes(), o: { replies?: Reply[]; p
     evenai: conv('kohako-web-evenai', undefined, ledger),
   }
   await Promise.all([conversations.owner.restore(), conversations.evenai.restore()])
-  ledger.track((id) => [conversations.owner, conversations.evenai].some((c) => c.get(id)?.status === 'pending'))
+  ledger.track(
+    ({ conv, requestId }) =>
+      (conv === 'kohako-web'
+        ? conversations.owner
+        : conv === 'kohako-web-evenai'
+          ? conversations.evenai
+          : undefined
+      )?.get(requestId)?.status === 'pending',
+  )
   ledger.probe()
   const server = createServer(
     createApp({
@@ -910,3 +918,86 @@ it('agrees with the Lean ledger model on the enumerated event sequences', async 
     }
   }
 }, 900_000)
+
+it('keeps request ids apart between home and Even, so a stop or an ended home run cannot touch the Even request (example 21)', async () => {
+  const t = await start(await tempDir('shared-id'))
+  await t.call('evenai', 'messages', t.msg('shared-0001', 'Even の依頼'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await evenAsk(t, 'shared-0001')
+  // 家が Even と同じ受付番号で送る → 409、Hermes へは送らない。
+  expect(await t.call('owner', 'messages', t.msg('shared-0001', '家の依頼'))).toEqual({
+    status: 409,
+    body: { error: 'request_conflict' },
+  })
+  expect(t.calls).toHaveLength(1)
+  // 家の別の依頼は通り、終わっても Even の保留は残る。
+  await t.call('owner', 'messages', t.msg('home-0001'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(2))
+  t.done('home-0001')
+  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+  // 確認待ち欄から止めると Even の依頼が止まる。
+  expect((await t.call('owner', 'requests/shared-0001/cancel', {})).status).toBe(202)
+  expect(t.stop).toHaveBeenCalledWith('run-shared-0001')
+  await flushAll(t)
+})
+
+it('keeps rows of the same request id apart per conversation in the ledger (rule 7, example 21)', async () => {
+  const { createGateLedger } = await import('./gate-ledger.js')
+  const ledger = createGateLedger({ now: Date.now, probeMs: 0 })
+  const t = Date.now()
+  const row = { requestId: 'same-0001', runId: 'run-e', at: t, until: t + 60_000 }
+  expect(await ledger.add({ kind: 'once', conv: 'kohako-web-evenai', ...row })).toBe(true)
+  expect(await ledger.add({ kind: 'even', conv: 'kohako-web-evenai', ...row })).toBe(true)
+  // 家の同じ番号の依頼が終わっても、Even の行は消えない。家の同じ番号の許可は断る。
+  ledger.ended('kohako-web', 'same-0001')
+  ledger.release('once', 'kohako-web', 'same-0001')
+  expect(ledger.rows()).toHaveLength(2)
+  expect(ledger.held('once', { conv: 'kohako-web', requestId: 'same-0001' })).toBe(true)
+  expect(ledger.held('once', { conv: 'kohako-web-evenai', requestId: 'same-0001' })).toBe(false)
+})
+
+it('does not drop a once hold when the background probe sees the approved approval again (example 22)', async () => {
+  const { createGateLedger } = await import('./gate-ledger.js')
+  let seen: ((runId: string, a: { requestId?: string; generation?: number } | null) => void) | undefined
+  const hermes = {
+    watch: (_runId: string, cb: typeof seen) => {
+      seen = cb
+      return new Promise(() => {})
+    },
+  } as unknown as Parameters<typeof createGateLedger>[0]['hermes']
+  const ledger = createGateLedger({ now: Date.now, probeMs: 0, hermes })
+  const t = Date.now()
+  const base = { conv: 'kohako-web', requestId: 'reply-0001', runId: 'run-reply', at: t, until: t + 60_000 }
+  // 先に裏の照会が始まっている（通知返信の run を追い直す前）。
+  expect(await ledger.add({ kind: 'once', ...base, approval: 'p0#1' })).toBe(true)
+  ledger.probe()
+  expect(seen).toBeDefined()
+  // 本人が次の承認 p1 に一度だけ許可 → 書いている間に、裏の照会が同じ p1 を見る → 消さない。
+  const writing = ledger.add({ kind: 'once', ...base, approval: 'p1#1' })
+  seen?.('run-reply', { requestId: 'p1', generation: 1 })
+  expect(await writing).toBe(true)
+  expect(ledger.held('once', { conv: 'kohako-web-evenai', requestId: 'evenai-0001' })).toBe(true)
+  // 同じ p1 の再観測でも消さない。別の次の承認 p2 で消える。
+  seen?.('run-reply', { requestId: 'p1', generation: 1 })
+  expect(ledger.rows()).toHaveLength(1)
+  seen?.('run-reply', { requestId: 'p2', generation: 1 })
+  expect(ledger.rows()).toHaveLength(0)
+})
+
+it('keeps the Even hold when a concurrent message with the same request id and other content is refused (example 23)', async () => {
+  const t = await start(await tempDir('same-id-race'))
+  const results = await Promise.all([
+    t.call('evenai', 'messages', t.msg('evenai-0001', '一つ目')),
+    t.call('evenai', 'messages', t.msg('evenai-0001', '二つ目')),
+  ])
+  expect(results.map((r) => r.status).sort()).toEqual([202, 409])
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await t.ledger.flush()
+  expect(t.ledger.rows().filter((r) => r.kind === 'even')).toHaveLength(1)
+  // 作成の応答が失われて結果不明になっても、Even の別の発言は断る。
+  t.lost('evenai-0001')
+  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+  await flushAll(t)
+})
