@@ -29,11 +29,6 @@ jobs:
       TFACTION_TARGET: ${{matrix.target.target}}
       TFACTION_JOB_TYPE: ${{matrix.target.job_type}}
       TFACTION_SKIP_TERRAFORM: ${{matrix.target.skip_terraform}}
-      # Tailscale WIF (BOXP-200): Tailscale targets authenticate only with the
-      # read-only trust credential named by the non-secret client ID variable.
-      # Tailscale generates the audience from the client ID.
-      TAILSCALE_OAUTH_CLIENT_ID: ${{ startsWith(matrix.target.target, 'terraform/tailscale/') && vars.TAILSCALE_WIF_CI_PLAN_CLIENT_ID || '' }}
-      TAILSCALE_AUDIENCE: ${{ startsWith(matrix.target.target, 'terraform/tailscale/') && vars.TAILSCALE_WIF_CI_PLAN_CLIENT_ID != '' && format('api.tailscale.com/{0}', vars.TAILSCALE_WIF_CI_PLAN_CLIENT_ID) || '' }}
       GH_COMMENT_SHA1: ${{inputs.ref}}
       TFCMT_SHA: ${{inputs.ref}}
     strategy:
@@ -203,7 +198,6 @@ jobs:
               - name: registry.terraform.io/hashicorp/time
               - name: registry.terraform.io/integrations/github
               - name: registry.terraform.io/oracle/oci
-              - name: registry.terraform.io/tailscale/tailscale
           GITHUB_TOKEN: ${{steps.pull_request_token.outputs.token}} # For github-comment
 
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
