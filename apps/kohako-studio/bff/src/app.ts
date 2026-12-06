@@ -931,7 +931,9 @@ export function createApp(opts: {
           ? json(200, { status: 'pending' })
           : result === 'unknown'
             ? json(202, { status: 'approval-unknown' })
-            : json(result === 'approval_expired' ? 410 : 409, { error: result })
+            : result === 'persist_failed'
+              ? json(503, { error: result })
+              : json(result === 'approval_expired' ? 410 : 409, { error: result })
       }
       if (typeof x.expiresAt !== 'number' || !Number.isFinite(x.expiresAt) || x.expiresAt > now() + 600000)
         return json(400, { error: 'invalid' })

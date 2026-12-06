@@ -235,9 +235,9 @@ export function createConversation({
   let queue = Promise.resolve()
   // BOXP-944 TD-02: Crystal701 のひとことが同じ session で走っている間は進行中とみなす（本人の発言・通知返信と並べない）。
   let held = false
-  const save = () => {
+  const save = (): Promise<boolean> => {
     counter++
-    if (!store) return
+    if (!store) return Promise.resolve(true)
     // cancelRequested も保存する: 停止処理中に再起動しても、保留中の承認を通常の承認として再表示せず拒否するため。
     const snapshot = {
       sessionStartedAt,
@@ -289,11 +289,18 @@ export function createConversation({
           }),
         ),
     }
-    queue = queue
+    // この書き込みが保存ファイルを置き換えたかを返す（呼ぶ側が待つ場合だけ使う。BOXP-1074 決まり 5 の印）。
+    const written = queue
       .then(() => atomic(join(store, `conversations-${prefix}.json`), snapshot))
-      .catch((e) => {
-        console.error('conversation save failed', e instanceof Error ? e.message : 'unknown')
-      })
+      .then(
+        () => true,
+        (e) => {
+          console.error('conversation save failed', e instanceof Error ? e.message : 'unknown')
+          return false
+        },
+      )
+    queue = written.then(() => undefined)
+    return written
   }
   const hash = (input: Input) =>
     createHash('sha256')
@@ -516,13 +523,33 @@ export function createConversation({
       if (approval.denyOnly && choice === 'once') return 'approval_stale' as const
       approval.consumed = true
       approval.choice = choice
-      // BOXP-1074: Hermes へ送る前に印を付けて保存する（送った後・結果を待つ間に再起動しても排他を失わない）。
-      if (choice === 'once') {
-        entry.onceRunning = true
-        save()
+      // BOXP-1074: Hermes へ送る前に印を付けて保存し、保存ファイルの置き換えを待つ（許可が届いてから保存までの間に
+      // BFF だけが落ちても、再起動後に排他を失わない）。保存できなければ許可は送らず、承認待ちを元に戻す。
+      // 保存待ちの間も pendingResult で送信中として見せる（並行する cancel はこの完了を待ってから拒否・停止する）。
+      let persistFailed = false
+      const send = (async () => {
+        if (choice === 'once') {
+          entry.onceRunning = true
+          if (!(await save())) {
+            persistFailed = true
+            return 'not_pending' as const
+          }
+        }
+        return hermes.approve(approval.runId, choice, approval.hermesRequestId, approval.generation)
+      })()
+      approval.pendingResult = send
+      const result = await send
+      if (persistFailed) {
+        delete entry.onceRunning
+        if (approval.pendingResult === send) {
+          approval.consumed = false
+          approval.choice = undefined
+          approval.pendingResult = undefined
+        }
+        void save()
+        return 'persist_failed' as const
       }
-      approval.pendingResult = hermes.approve(approval.runId, choice, approval.hermesRequestId, approval.generation)
-      approval.result = await approval.pendingResult
+      approval.result = result
       // 許可が Hermes に届かなかった（承認待ちが既に無い）なら操作は始まっていない。unknown は始まった可能性があるので残す。
       if (choice === 'once' && approval.result === 'not_pending' && entry.approval === approval && entry.onceRunning) {
         delete entry.onceRunning
@@ -549,6 +576,13 @@ export function createConversation({
       let denyResult: 'ok' | 'not_pending' | 'unknown' = 'ok'
       if (pending?.pendingResult) {
         denyResult = await pending.pendingResult.catch(() => 'unknown' as const)
+        // BOXP-1074: 一度だけ許可の印を保存できず承認待ちに戻った場合は、ここで拒否してから止める。
+        if (pending.active && !pending.consumed && entry.approval === pending) {
+          pending.consumed = true
+          pending.choice = 'deny'
+          pending.pendingResult = hermes.approve(pending.runId, 'deny', pending.hermesRequestId, pending.generation)
+          denyResult = await pending.pendingResult.catch(() => 'unknown' as const)
+        }
         pending.result ??= denyResult
       }
       const stopped = entry.runId ? await hermes.stop(entry.runId) : 'ok'

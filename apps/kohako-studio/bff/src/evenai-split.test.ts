@@ -441,3 +441,36 @@ it('counts a pre-split Even request in the Even busy lock and the once exclusion
   await t.conversations.owner.flush()
   await t.conversations.evenai.flush()
 })
+
+it('writes the once mark to the file before the approval reaches Hermes, and sends nothing when it cannot be saved (rule 5)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-once-durable-'))
+  dirs.push(dir)
+  const { mkdir, rmdir } = await import('node:fs/promises')
+  const file = join(dir, 'conversations-kohako-web.json')
+  const t = await start(dir)
+  // Hermes に許可が届いた時点の保存ファイルを記録する（この後 BFF だけが落ちても印が残っていること）。
+  const seen: boolean[] = []
+  t.approve.mockImplementation(async () => {
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as { entries: { requestId: string; onceRunning?: true }[] }
+    seen.push(!!saved.entries.find((e) => e.requestId === 'home-0001')?.onceRunning)
+    return 'ok'
+  })
+  await t.call('owner', 'messages', t.msg('home-0001'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  t.ask('home-0001')
+  await t.conversations.owner.flush()
+  // 保存できない（保存先が置き換えられない）間は、許可を Hermes へ送らず承認待ちのまま残す。
+  await rm(file)
+  await mkdir(file)
+  const approvalId = (await t.call('owner', 'requests/home-0001')).body.approval.approvalId
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  expect(await t.decide('home-0001', approvalId, 'once')).toEqual({ status: 503, body: { error: 'persist_failed' } })
+  expect(t.approve).not.toHaveBeenCalled()
+  expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('approval')
+  await t.conversations.owner.flush()
+  await rmdir(file)
+  expect((await t.decide('home-0001', approvalId, 'once')).status).toBe(200)
+  expect(seen).toEqual([true])
+  await t.conversations.owner.flush()
+  await t.conversations.evenai.flush()
+})
