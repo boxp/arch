@@ -97,6 +97,23 @@ export async function createNotifications(
     leases = new Map<string, number>()
   return {
     flush: () => queue,
+    /**
+     * BOXP-1074 例 12: run id を記録済みで、まだ実行中かもしれない（24 時間以内に受け付けた）通知返信。印を保存しない旧版からの
+     * 初回起動で、家の会話がその run を追跡し直して一度だけ許可の排他に数えるために使う。
+     */
+    replyRuns: () =>
+      items.flatMap((i) =>
+        i.reply?.status === 'submitted' && i.reply.runId && now() - Date.parse(i.reply.claimedAt) <= 24 * 3600_000
+          ? [
+              {
+                requestId: i.reply.requestId,
+                runId: i.reply.runId,
+                sessionId: i.reply.sessionId,
+                claimedAt: i.reply.claimedAt,
+              },
+            ]
+          : [],
+      ),
     list: () => {
       const visible = items
         .filter((i) => i.source !== 'task-board')

@@ -18,6 +18,7 @@ export function partialNote(meta: Attachment): string {
   return ` 【注意: 本文は${where}を読みました。残りは読んでいません。全文を読んだようには答えず、読んだ範囲を伝えてください】`
 }
 import type { createHermes, RunOptions } from './hermes.js'
+import { approvalKey, type GateLedger, RUN_HOLD_MS } from './gate-ledger.js'
 import type { ModelTrial } from './model-trial.js'
 import { type Choice, extractChoices } from './choices.js'
 /**
@@ -189,6 +190,8 @@ export function createConversation({
   modelTrial,
   delivery: timings = {},
   recover = false,
+  ignoreOrigin,
+  ledger,
 }: {
   now: () => number
   hermes: ReturnType<typeof createHermes>
@@ -206,7 +209,15 @@ export function createConversation({
   delivery?: DeliveryTimings
   /** BOXP-811: 家（owner）の会話だけ true。検証用（verifier）の会話は今までどおり不通で即座に終える。 */
   recover?: boolean
+  /**
+   * BOXP-1074: この入口から来た依頼は追跡（承認・停止・再起動後の追い直し）だけを続け、busy・進行中・履歴には数えない。
+   * 家の会話（owner）に 'evenai' を渡す: Even 発は別の会話に入るが、分ける前に家の会話へ入った依頼が残っていることがある。
+   */
+  ignoreOrigin?: Origin
+  /** BOXP-1074 決まり 7: 会話をまたぐ排他と Even の受付が見る台帳（家・Even の会話で共有）。無ければ排他なし（検証用）。 */
+  ledger?: GateLedger
 }) {
+  const ignored = (e: Entry) => !!ignoreOrigin && e.origin === ignoreOrigin
   const baseMs = timings.baseMs ?? DELIVERY_BASE_MS,
     maxMs = timings.maxMs ?? DELIVERY_MAX_MS,
     windowMs = timings.windowMs ?? 480_000,
@@ -329,7 +340,7 @@ export function createConversation({
     transcript() {
       clean()
       const all = [...entries.values()]
-      const active = all.find((e) => e.status === 'pending' && e.kind !== 'touch')
+      const active = all.find((e) => e.status === 'pending' && e.kind !== 'touch' && !ignored(e))
       // 6 時間無操作なら次の発言は新しい session になる（submit と同じ条件）。その場合、いまの履歴は続きの文脈に含まれない。
       const live = now() - lastUse <= 6 * 3600_000 || all.some((e) => e.status === 'pending')
       return {
@@ -438,7 +449,12 @@ export function createConversation({
     },
     /** BOXP-658: 進行中の run があるか（新しい submit が busy になるか）。通知返信は claim を保存する前にこれで判定する。 */
     busy() {
-      return held || [...entries.values()].some((e) => e.status === 'pending')
+      return held || [...entries.values()].some((e) => e.status === 'pending' && !ignored(e))
+    },
+    /** BOXP-1074: 条件に合う依頼（Even の確認待ち欄に使う）。 */
+    where(pred: (e: Entry) => boolean) {
+      clean()
+      return [...entries.values()].filter(pred)
     },
     /**
      * BOXP-944 TD-02（仕様 crystal701-clock-spec §7.7.4）: Crystal701 のひとことを同じ session で走らせる間、進行中を立てる。
@@ -495,10 +511,48 @@ export function createConversation({
       if (!approval.active) return 'approval_stale' as const
       if (now() >= approval.expiresAt) return 'approval_expired' as const
       if (approval.denyOnly && choice === 'once') return 'approval_stale' as const
+      // BOXP-1074 決まり 5・7: 一度だけ許可は会話をまたいで 1 つずつ。台帳にこの依頼以外の once 保留があれば断る（Hermes へ送らない）。
+      // 判定と台帳への追加（メモリ）は同じ同期区間なので、書き込みを待つ間に来た別の許可も断られる。
+      if (choice === 'once' && ledger?.held('once', { conv: prefix, requestId })) return 'operation_running' as const
       approval.consumed = true
       approval.choice = choice
-      approval.pendingResult = hermes.approve(approval.runId, choice, approval.hermesRequestId, approval.generation)
-      approval.result = await approval.pendingResult
+      // 決まり 7（先に書く）: 台帳に once 保留が書き終わってから Hermes へ許可を送る。書けなければ送らず、承認待ちに戻す。
+      // 書き込みを待つ間も pendingResult で送信中として見せる（並行する cancel はこの完了を待ってから拒否・停止する）。
+      let persistFailed = false
+      const at = now()
+      const send = (async () => {
+        if (
+          choice === 'once' &&
+          ledger &&
+          !(await ledger.add({
+            kind: 'once',
+            conv: prefix,
+            requestId,
+            runId: approval.runId,
+            approval: approvalKey({ requestId: approval.hermesRequestId, generation: approval.generation }),
+            at,
+            until: at + RUN_HOLD_MS,
+          }))
+        ) {
+          persistFailed = true
+          return 'not_pending' as const
+        }
+        return hermes.approve(approval.runId, choice, approval.hermesRequestId, approval.generation)
+      })()
+      approval.pendingResult = send
+      const result = await send
+      if (persistFailed) {
+        if (approval.pendingResult === send) {
+          approval.consumed = false
+          approval.choice = undefined
+          approval.pendingResult = undefined
+        }
+        return 'persist_failed' as const
+      }
+      approval.result = result
+      // 許可が Hermes に届かなかった（承認待ちが既に無い）なら操作は始まっていない。unknown は始まった可能性があるので残す。
+      if (choice === 'once' && result === 'not_pending' && entry.approval === approval)
+        ledger?.release('once', prefix, requestId)
       return approval.result
     },
     /** 実行中の run を止める。run id がまだ無ければ判明した時点で止める。止めた結果は failed/cancelled になる。 */
@@ -520,6 +574,13 @@ export function createConversation({
       let denyResult: 'ok' | 'not_pending' | 'unknown' = 'ok'
       if (pending?.pendingResult) {
         denyResult = await pending.pendingResult.catch(() => 'unknown' as const)
+        // BOXP-1074: 一度だけ許可を台帳に書けず承認待ちに戻った場合は、ここで拒否してから止める。
+        if (pending.active && !pending.consumed && entry.approval === pending) {
+          pending.consumed = true
+          pending.choice = 'deny'
+          pending.pendingResult = hermes.approve(pending.runId, 'deny', pending.hermesRequestId, pending.generation)
+          denyResult = await pending.pendingResult.catch(() => 'unknown' as const)
+        }
         pending.result ??= denyResult
       }
       const stopped = entry.runId ? await hermes.stop(entry.runId) : 'ok'
@@ -555,7 +616,12 @@ export function createConversation({
       const existing = restored ? undefined : this.check(input)
       if (existing) return existing
       if (!restored && conversation.busy()) return { error: 'busy' }
-      while (!restored && entries.size >= 200) entries.delete(must(entries.keys().next().value))
+      // BOXP-1074 決まり 7: 件数整理は終わった依頼だけ消す（進行中の依頼の承認・停止の導線を守る）。
+      while (!restored && entries.size >= 200) {
+        const old = [...entries.values()].find((e) => e.status !== 'pending')
+        if (!old) break
+        entries.delete(old.requestId)
+      }
       if (!restored && now() - lastUse > 6 * 3600_000) {
         sessionStartedAt = now()
         lastExchange = null
@@ -727,6 +793,8 @@ export function createConversation({
         )
           return
         const shown = approvalSummary(approval)
+        // BOXP-1074: 次の承認待ちで止まった＝先に一度だけ許可した操作は終わっている。
+        ledger?.release('once', prefix, entry.requestId)
         entry.approval = {
           approvalId: randomBytes(8).toString('hex'),
           runId,
@@ -866,6 +934,8 @@ export function createConversation({
       const onRun = (runId: string) => {
         watchActivity(runId)
         entry.runId = runId
+        // BOXP-1074 決まり 7: Even の受付保留に run id を足す（期限を run id のある行の長さに延ばし、裏の照会で終了を確かめられる）。
+        if (entry.origin === 'evenai') ledger?.setRun('even', { conv: prefix, requestId: entry.requestId }, runId)
         entry.delivery = undefined
         save()
         try {
@@ -908,6 +978,8 @@ export function createConversation({
         // run 終了の確認は Hermes の実結果で行う（unknown/internal_error は終了未確認）。
         entry.upstreamEnded =
           settled.status === 'done' || (settled.status === 'failed' && settled.error !== 'internal_error')
+        // BOXP-1074 決まり 7: 台帳の行は Hermes の実結果で終了を確かめた時だけ消す（結果不明なら残し、台帳の裏の照会に任せる）。
+        if (entry.upstreamEnded) ledger?.ended(prefix, entry.requestId, entry.runId)
         // 終了した run の承認待ちは無効化する（ポーリング失敗/タイムアウトで approval が残り承認待ちを返し続けないように）。
         if (entry.approval) entry.approval.active = false
         if (result.status === 'done') {

@@ -88,6 +88,7 @@ it('opens only POST messages and GET requests/{id} to evenai', () => {
     ['POST', 'transcriptions'],
     ['POST', 'attachments'],
     ['GET', 'kanban/board'],
+    ['GET', 'evenai/approvals'],
     ['GET', 'requests/x'],
   ])
     expect(evenaiRoute(m, r)).toBe(false)
@@ -155,7 +156,7 @@ afterEach(async () => {
 async function start(store?: string) {
   const h = fakeHermes()
   vi.spyOn(console, 'log').mockImplementation(() => {})
-  const conv = (prefix: string) =>
+  const conv = (prefix: string, ignoreOrigin?: 'evenai') =>
     createConversation({
       now: Date.now,
       hermes: h.hermes,
@@ -164,9 +165,15 @@ async function start(store?: string) {
       sweepMs: 0,
       activityDrainMs: 0,
       cancelSettleMs: 50,
+      ignoreOrigin,
     })
-  const conversations = { owner: conv('kohako-web'), verifier: conv('kohako-verify') }
-  await conversations.owner.restore()
+  // BOXP-1074: server.ts と同じく Even 専用の会話を分ける。
+  const conversations = {
+    owner: conv('kohako-web', 'evenai'),
+    verifier: conv('kohako-verify'),
+    evenai: conv('kohako-web-evenai'),
+  }
+  await Promise.all([conversations.owner.restore(), conversations.evenai.restore()])
   const server = createServer(
     createApp({
       authenticate: async (x) =>
@@ -205,7 +212,7 @@ it('runs an Even message in its own kohako-web-evenai session with the home rule
   const first = await t.call('evenai', 'messages', t.msg('evenai-0001', '合言葉は blue lantern'))
   expect(first.status).toBe(202)
   expect(first.body).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai', status: 'pending' })
-  const start36 = t.conversations.owner.sessionStartedAt.toString(36)
+  const start36 = t.conversations.evenai.sessionStartedAt.toString(36)
   expect(t.calls[0]).toMatchObject({
     session: `kohako-web-evenai-${start36}`,
     key: 'kohako-evenai-evenai-0001',
@@ -228,7 +235,8 @@ it('runs an Even message in its own kohako-web-evenai session with the home rule
   t.done('evenai-0002', 'blue lantern')
   await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0002')).body.status).toBe('done'))
   await t.call('owner', 'messages', t.msg('home-0001', '家の発言'))
-  expect(t.calls[2].session).toBe(`kohako-web-${start36}`)
+  await vi.waitFor(() => expect(t.calls).toHaveLength(3))
+  expect(t.calls[2].session).toBe(`kohako-web-${t.conversations.owner.sessionStartedAt.toString(36)}`)
   // 終わった Even の依頼は家の履歴に残さない。
   const transcript = (await t.call('owner', 'conversation/transcript')).body
   expect(transcript.items.map((x: { requestId: string }) => x.requestId)).toEqual(['home-0001'])
@@ -258,18 +266,19 @@ it('only the home screen answers or stops an Even request; the glasses see it as
   const t = await start()
   await t.call('evenai', 'messages', t.msg('evenai-0001', 'Ready にして'))
   t.ask('evenai-0001')
-  // 家の画面は進行中の依頼として Even 発を追う（履歴の items には載せない）。
+  // BOXP-1074: 家の通常の会話（進行中・履歴）には出さず、確認待ち欄（evenai/approvals）にだけ出す。
   const transcript = (await t.call('owner', 'conversation/transcript')).body
-  expect(transcript.active).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai' })
+  expect(transcript.active).toBeNull()
   expect(transcript.items).toEqual([])
-  // 眼鏡には home として見せ、許可・拒否・停止はさせない。
-  const g2 = await t.call('g2', 'conversation/transcript')
-  expect(g2.body.active).toMatchObject({ requestId: 'evenai-0001', origin: 'home' })
-  const g2view = (await t.call('g2', 'requests/evenai-0001')).body
-  expect(g2view).toMatchObject({ status: 'approval', origin: 'home' })
-  const approval = { requestId: 'evenai-0001', approvalId: g2view.approval.approvalId }
-  expect((await t.call('g2', 'approvals', { ...approval, choice: 'deny' })).status).toBe(403)
-  expect((await t.call('g2', 'requests/evenai-0001/cancel', {})).status).toBe(403)
+  const pending = (await t.call('owner', 'evenai/approvals')).body.items
+  expect(pending).toHaveLength(1)
+  expect(pending[0]).toMatchObject({ requestId: 'evenai-0001', status: 'approval', origin: 'evenai' })
+  // 眼鏡からは Even の依頼は見えず、許可・拒否・停止もできない。
+  expect((await t.call('g2', 'conversation/transcript')).body.active).toBeNull()
+  expect((await t.call('g2', 'requests/evenai-0001')).status).toBe(404)
+  const approval = { requestId: 'evenai-0001', approvalId: pending[0].approval.approvalId }
+  expect((await t.call('g2', 'approvals', { ...approval, choice: 'deny' })).status).toBe(404)
+  expect((await t.call('g2', 'requests/evenai-0001/cancel', {})).status).toBe(404)
   expect(t.approve).not.toHaveBeenCalled()
   // 家の本人は承認できる。
   expect((await t.call('owner', 'approvals', { ...approval, choice: 'once' })).status).toBe(200)
@@ -284,7 +293,7 @@ it('only the home screen answers or stops an Even request; the glasses see it as
   )
 })
 
-it('evenai sends one plain text up to 500 characters only, and waits while home is answering (example 3)', async () => {
+it('evenai sends one plain text up to 500 characters only, and is not blocked by home (example 3, BOXP-1074)', async () => {
   const t = await start()
   for (const bad of [
     t.msg('evenai-0001', 'x'.repeat(501)),
@@ -306,9 +315,11 @@ it('evenai sends one plain text up to 500 characters only, and waits while home 
   expect((await t.call('evenai', 'messages', t.msg('evenai-0001', 'x'.repeat(500)))).status).toBe(202)
   t.done('evenai-0001', 'ok')
   await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('done'))
+  // BOXP-1074: 家が応答中でも Even は受け付ける（送信待ちは会話ごと）。Even の前の依頼が残っていれば 429。
   await t.call('owner', 'messages', t.msg('home-0001', '家の依頼'))
-  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).body).toEqual({ error: 'busy' })
-  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(202)
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0003'))).body).toEqual({ error: 'busy' })
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0003'))).status).toBe(429)
 })
 
 it('keeps tracking an Even request across a home BFF restart so home can still answer or stop it (example 6)', async () => {
@@ -319,9 +330,9 @@ it('keeps tracking an Even request across a home BFF restart so home can still a
   await vi.waitFor(() => expect(t.calls).toHaveLength(1))
   t.ask('evenai-0001')
   await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('approval'))
-  await t.conversations.owner.flush()
-  // 保存するのは追跡に要る項目だけ（Even の発言本文は保存しない）。
-  const saved = await readFile(join(dir, 'conversations-kohako-web.json'), 'utf8')
+  await t.conversations.evenai.flush()
+  // 保存するのは追跡に要る項目だけ（Even の発言本文は保存しない）。BOXP-1074: Even 専用の会話のファイル。
+  const saved = await readFile(join(dir, 'conversations-kohako-web-evenai.json'), 'utf8')
   expect(saved).toContain('run-evenai-0001')
   expect(saved).not.toContain('Ready にして')
   // 家 BFF だけ再起動（Hermes の run は動き続ける）。
@@ -330,10 +341,11 @@ it('keeps tracking an Even request across a home BFF restart so home can still a
   again.ask('evenai-0001')
   const seen = (await again.call('evenai', 'requests/evenai-0001')).body
   expect(seen).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai', status: 'approval' })
-  // 家の画面の進行中には出るが、履歴の items には載せない（再起動前と同じ）。
+  // BOXP-1074: 家の通常の会話には出さず、確認待ち欄に出る（再起動前と同じ）。
   const transcript = (await again.call('owner', 'conversation/transcript')).body
-  expect(transcript.active).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai' })
+  expect(transcript.active).toBeNull()
   expect(transcript.items).toEqual([])
+  expect((await again.call('owner', 'evenai/approvals')).body.items).toHaveLength(1)
   // Even からは引き続き承認・停止できず、家の本人はできる。
   const approval = { requestId: 'evenai-0001', approvalId: seen.approval.approvalId }
   expect((await again.call('evenai', 'approvals', { ...approval, choice: 'once' })).status).toBe(403)
@@ -347,6 +359,6 @@ it('keeps tracking an Even request across a home BFF restart so home can still a
     expect((await again.call('evenai', 'requests/evenai-0001')).body).toMatchObject({ status: 'failed' }),
   )
   expect(again.calls).toEqual([])
-  await again.conversations.owner.flush()
-  await t.conversations.owner.flush()
+  await again.conversations.evenai.flush()
+  await t.conversations.evenai.flush()
 })

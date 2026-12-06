@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { createNotifications } from './notifications.js'
 import { createGeocoder } from './geocode.js'
 import { createConversation } from './conversation.js'
+import { createGateLedger, openLedger } from './gate-ledger.js'
 import { createAttachments } from './attachments.js'
 import { createTts } from './tts.js'
 import { createApp } from './app.js'
@@ -79,6 +80,10 @@ const modelTrial =
     ? createModelTrial({ config: config.modelTrial, now: Date.now, store: config.dataDir })
     : undefined
 await modelTrial?.restore()
+// BOXP-1074 決まり 7: 会話をまたぐ一度だけ許可の排他と Even の受付が見る台帳（会話の記録とは別の保存ファイル 1 つ）。
+const ledger = hermes ? createGateLedger({ store: config.dataDir, now: Date.now, hermes }) : undefined
+// 台帳が無い・壊れている時の変換は、会話を戻す（件数で切る・掃除する）前に、保存ファイルの全件と通知の記録から行う。
+if (ledger) await openLedger(ledger, { store: config.dataDir, now: Date.now, replies: notifications?.replyRuns })
 const conversations = hermes
   ? {
       owner: createConversation({
@@ -89,11 +94,27 @@ const conversations = hermes
         geocode,
         modelTrial,
         recover: true,
+        // BOXP-1074: 分ける前に家の会話へ入った Even 発の依頼は追跡だけ続け、家の送信待ち・進行中には数えない。
+        ignoreOrigin: 'evenai',
+        ledger,
       }),
       verifier: createConversation({ now: Date.now, hermes, prefix: 'kohako-verify', store: config.dataDir, geocode }),
+      // BOXP-1074: Even AI 専用の会話（session kohako-web-evenai-<開始時刻>）。家の通常会話・送信待ち・履歴と分ける。
+      evenai: createConversation({ now: Date.now, hermes, prefix: 'kohako-web-evenai', store: config.dataDir, ledger }),
     }
   : undefined
-await Promise.all([conversations?.owner.restore(), conversations?.verifier.restore()])
+await Promise.all([conversations?.owner.restore(), conversations?.verifier.restore(), conversations?.evenai.restore()])
+// 会話が追っている依頼は会話が終了を確かめる。それ以外の台帳の行（結果不明・旧版から変換・通知返信）は台帳が裏で照会する。
+ledger?.track(
+  ({ conv, requestId }) =>
+    (conv === 'kohako-web'
+      ? conversations?.owner
+      : conv === 'kohako-web-evenai'
+        ? conversations?.evenai
+        : undefined
+    )?.get(requestId)?.status === 'pending',
+)
+ledger?.probe()
 const notes = createNotes({ base: config.noteBase, fetch, now: Date.now })
 // BOXP-1046: ノートの相談。いつもの会話とは別の session（kohako-note-…）・別の数え方。やりとりはメモリにだけ置く。
 const noteChat =
@@ -123,6 +144,7 @@ const server = createServer(
     g2Reference,
     hermes,
     conversations,
+    ledger,
     push,
     notifications,
     deviceTrial,
@@ -155,6 +177,9 @@ const shutdown = () => {
         notifications?.flush(),
         conversations?.owner.flush(),
         conversations?.verifier.flush(),
+        // BOXP-1074: Even 専用の会話と台帳も保存を待ってから終える。
+        conversations?.evenai.flush(),
+        ledger?.flush(),
       ])
       await push?.flush()
       clearTimeout(timeout)
