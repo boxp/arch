@@ -38,3 +38,14 @@ ffmpeg core は unpkg から読むので、配る資産は 120 KB 程度（25 Mi
 ## 仕様先行 / Lean / TLA+
 
 配備設定と外部応答で決まる手順で、状態機械として述べる規則が無いため Lean・TLA+ は使わない。`workers-headers.sh` は入出力の関数なので、観測結果から期待値を決めたテスト（`tests/workers-site/headers-tests.sh`、先に失敗を確認）で確かめる。
+
+## 経過
+
+- PR-1 #16304 merge（792acf1）。`deploy-video-rotator-dev.yml`（git_ref=main、run 47611362286）成功。匿名 curl: dev は Worker 応答（ACAO 無し）、index sha256 `59ad4c10…`、COOP/COEP・nosniff・Referrer-Policy あり、未知パス 200、/index.html → 307 /。旧 Pages `boxp-video-rotator-dev.pages.dev` は 200 のまま（切り戻し先）。
+- 同じ merge で走った本番 Pages 配備（run 47611347605 初回）だけ CSS から 1 規則（`@media (max-width:640px)` の `.trim-fields button{width:100%}`）が欠けた。同じ commit の手元 4 回・PR 3 回・dev はすべて同一の build（`index-BRFkNeuf.css`）で、同 run の再実行でも同一に戻り、本番 HTML も `59ad4c10…` に戻った。CI の build が稀に揺れると見て、PR-2 の本番配備は同じ commit を 2 回 build して `diff -r` で一致しなければ配備しない（前の版が配信を続ける）。
+
+## PR-2（本番）
+
+- `deploy-video-rotator.yml`: PR は build と検査のみ（secret なし）。main push / dispatch は build（2 回一致・COOP/COEP の `_headers`・symlink 無し）→ `workers-headers.sh` → `record` → `wrangler deploy --env production` → `private`・`served`（ACAO 無し）・COOP/COEP → `verify`（HTML 一致）。失敗時は前の version、初回は route 削除で Pages へ戻す。Pages へは配備しない。
+- `promote-video-rotator-production.yml`: inspect / rollback / pages-fallback（BOXP-876 の portfolio と同じ）。
+- 切替時点の Pages `boxp-video-rotator` の最後の配備は 792acf1 の再実行（正しい build）で、pages-fallback の戻り先になる。
