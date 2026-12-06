@@ -1,3 +1,0 @@
-# BOXP-1081: a change of this file on main starts the job tailscale-lolice-retire in
-# .github/workflows/apply.yaml once (spec section 14). Removed with that job.
-retire: 1
