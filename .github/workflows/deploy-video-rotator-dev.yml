@@ -1,20 +1,36 @@
 name: Deploy Video Rotator Dev
 
+# apps/video-rotator の開発環境（https://video-rotator-dev.b0xp.io/、公開・Access なし）へ任意の ref を手動で出す。
+# BOXP-1073: 配備先を Cloudflare Pages project boxp-video-rotator-dev から Workers Static Assets の
+#   Worker boxp-video-rotator-dev（route video-rotator-dev.b0xp.io/*、workers.dev と preview URL は無効）へ移した。
+# - git_ref のコードは secret を持たない別 job（別ランナー）で build し、静的ファイルだけを artifact で渡す。配備は main の
+#   wrangler.workers.jsonc と wrangler で行う。git_ref 側の設定で route や Worker 名を変えられない。
+# - 旧 Pages project boxp-video-rotator-dev は custom domain と DNS ごと切り戻し先として残し、ここからは配備しない。
+#   切り戻し: scripts/workers-site.sh fallback boxp-video-rotator-dev 'video-rotator-dev.b0xp.io/*'（route 削除）
+#   を CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID 付きで実行すると、残した Pages の最後の配備が応答する。
 on:
   workflow_dispatch:
     inputs:
       git_ref:
-        description: Git ref to deploy to the dev Pages project
+        description: Git ref to build and deploy to video-rotator-dev.b0xp.io (Worker boxp-video-rotator-dev)
         required: true
         default: main
 
+permissions: {}
+
+concurrency:
+  group: deploy-video-rotator-dev
+  cancel-in-progress: false
+
 jobs:
-  deploy:
+  # git_ref のコードはこの job だけで動く。secret も Cloudflare 資格情報も持たず、配備 job とランナーを共有しない。
+  # 渡すのは build 済みの静的ファイル（dist）だけ。
+  build:
+    if: github.repository == 'boxp/arch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      deployments: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,17 +41,124 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install dependencies
+      - name: Build the ref (no secrets)
+        working-directory: apps/video-rotator
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          test -s dist/index.html
+          git rev-parse HEAD
+
+      - name: Upload the static build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: video-rotator-dev-dist
+          path: apps/video-rotator/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  # main（この workflow の commit）の wrangler.workers.jsonc・wrangler・scripts だけを実行し、
+  # build job の静的ファイルを配備する。git_ref 側のコードはここでは一切実行しない。
+  deploy:
+    needs: build
+    if: github.repository == 'boxp/arch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      DEV_WORKER: boxp-video-rotator-dev
+      DEV_URL: https://video-rotator-dev.b0xp.io
+      DEV_ROUTE: video-rotator-dev.b0xp.io/*
+    steps:
+      # Trusted: workflow, wrangler.workers.jsonc, wrangler and scripts/workers-*.sh from main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Install the trusted wrangler
         working-directory: apps/video-rotator
         run: npm ci
 
-      - name: Build
-        working-directory: apps/video-rotator
-        run: npm run build
+      - name: Download the static build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: video-rotator-dev-dist
+          path: ${{ runner.temp }}/video-rotator-dev-dist
 
-      - name: Deploy to Cloudflare Pages dev
-        working-directory: apps/video-rotator
-        run: npx wrangler pages deploy dist --project-name boxp-video-rotator-dev --branch main
+      # Static files only: no symlinks (nothing outside dist gets uploaded). The config has no Worker code (`main`),
+      # so a _worker.js in the build is served as a plain file, never run.
+      # Pages added two headers by itself; Workers Static Assets does not, so keep them explicitly.
+      - name: Stage the build with the headers Pages used to add
+        env:
+          BUILD_DIST: ${{ runner.temp }}/video-rotator-dev-dist
+        run: |
+          set -euo pipefail
+          if [ -n "$(find "$BUILD_DIST" -type l -print -quit)" ]; then
+            echo "FAIL the build contains symlinks" >&2
+            exit 1
+          fi
+          rm -rf apps/video-rotator/dist
+          cp -R "$BUILD_DIST" apps/video-rotator/dist
+          test -s apps/video-rotator/dist/index.html
+          scripts/workers-headers.sh apps/video-rotator/dist/_headers
+
+      - name: Record the dev version to restore on failure
+        id: dev
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: scripts/workers-site.sh record "$DEV_WORKER"
+
+      - name: Deploy to Workers Static Assets (dev)
+        working-directory: apps/video-rotator
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GIT_REF: ${{ inputs.git_ref }}
+        run: >-
+          npx wrangler deploy
+          --config wrangler.workers.jsonc
+          --env dev
+          --message "dev ${GIT_REF}"
+
+      # The Worker must have no other URL, own the route and actually answer (not Pages), with the new build.
+      # A failure goes back to the previous version, or on the first deploy removes the route (back to Pages).
+      - name: Read back and verify the live dev site
+        env:
+          PREVIOUS_VERSION: ${{ steps.dev.outputs.previous_version }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          # ffmpeg.wasm needs SharedArrayBuffer, i.e. cross-origin isolation headers on the page.
+          isolated() {
+            local headers
+            headers=$(curl -sS -m 20 -o /dev/null -D - -H 'Cache-Control: no-cache' "${DEV_URL}/") || return 1
+            if ! grep -qi '^cross-origin-opener-policy: same-origin' <<<"$headers" ||
+              ! grep -qi '^cross-origin-embedder-policy: require-corp' <<<"$headers"; then
+              echo "FAIL ${DEV_URL}/ lacks COOP/COEP" >&2
+              return 1
+            fi
+          }
+          ok=0
+          if scripts/workers-site.sh private "$DEV_WORKER" "$DEV_ROUTE"; then
+            for _ in 1 2 3 4 5 6; do
+              if scripts/workers-site.sh served "$DEV_WORKER" "${DEV_URL}/" && isolated; then ok=1; break; fi
+              sleep 10
+            done
+          fi
+          if [ "$ok" != 1 ]; then
+            if [ -n "$PREVIOUS_VERSION" ]; then
+              scripts/workers-site.sh rollback "$DEV_WORKER" "$PREVIOUS_VERSION" || echo "rollback to $PREVIOUS_VERSION FAILED" >&2
+            else
+              scripts/workers-site.sh fallback "$DEV_WORKER" "$DEV_ROUTE" || echo "route removal FAILED; run workers-site.sh fallback by hand" >&2
+            fi
+            exit 1
+          fi
+          scripts/workers-site.sh verify "$DEV_WORKER" "${DEV_URL}/" apps/video-rotator/dist "$PREVIOUS_VERSION" "$DEV_ROUTE"
