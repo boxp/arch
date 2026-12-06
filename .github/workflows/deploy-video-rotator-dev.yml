@@ -104,11 +104,11 @@ jobs:
           isolated() {
             local headers
             headers=$(curl -sS -m 20 -o /dev/null -D - -H 'Cache-Control: no-cache' "${DEV_URL}/") || return 1
-            grep -qi '^cross-origin-opener-policy: same-origin' <<<"$headers" &&
-              grep -qi '^cross-origin-embedder-policy: require-corp' <<<"$headers" || {
+            if ! grep -qi '^cross-origin-opener-policy: same-origin' <<<"$headers" ||
+              ! grep -qi '^cross-origin-embedder-policy: require-corp' <<<"$headers"; then
               echo "FAIL ${DEV_URL}/ lacks COOP/COEP" >&2
               return 1
-            }
+            fi
           }
           ok=0
           if scripts/workers-site.sh private "$DEV_WORKER" "$DEV_ROUTE"; then
