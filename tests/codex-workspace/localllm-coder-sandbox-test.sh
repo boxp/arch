@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# BOXP-1093: the localllm-coder sandbox really denies what the spec says
+# (Obsidian Projects/localllm-coder-pr-route/spec.md 「閉じ込め」).
+# Expected results come from the spec, not from the helper's code.
+#
+# The kernel features (user/network namespace, Landlock, seccomp) are not
+# available everywhere (GitHub-hosted runners restrict unprivileged user
+# namespaces). Without them the checks are skipped unless
+# LOCALLLM_SANDBOX_REQUIRED=1, and the helper itself must refuse to start.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+helper="$here/../../docker/codex-workspace/task-board/localllm_coder_sandbox.py"
+tmp="$(mktemp -d)"
+pids=()
+# shellcheck disable=SC2317 # called from the EXIT trap
+cleanup() {
+  for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+fail=0
+check() { # label expected actual
+  if [[ "$2" == "$3" ]]; then echo "PASS: $1"; else
+    echo "FAIL: $1 (expected $2, got $3)"
+    fail=1
+  fi
+}
+
+# The seccomp program is static: check its shape on every platform.
+check "seccomp program is non-empty hex" yes "$(python3 -I "$helper" --print-seccomp | grep -Eq '^[0-9a-f]{16,}$' && echo yes || echo no)"
+
+supported=yes
+unshare -Urn true 2>/dev/null || supported=no
+setpriv --no-new-privs --landlock-access fs --landlock-rule path-beneath:read-file,read-dir,execute:/usr -- /usr/bin/true 2>/dev/null || supported=no
+if [[ "$supported" != yes ]]; then
+  if [[ "${LOCALLLM_SANDBOX_REQUIRED:-0}" == 1 ]]; then
+    echo "FAIL: sandbox kernel features unavailable"
+    exit 1
+  fi
+  # Fail closed: the helper must not run the command without the sandbox.
+  mkdir -p "$tmp/ws"
+  set +e
+  python3 -I "$helper" --sock "$tmp/llm.sock" --upstream 127.0.0.1:9 --rw "$tmp/ws" --rx /usr -- /usr/bin/touch "$tmp/ws/ran" 2>/dev/null
+  rc=$?
+  set -e
+  check "unsupported kernel: helper fails" yes "$([[ $rc -ne 0 ]] && echo yes || echo no)"
+  check "unsupported kernel: command not run" no "$([[ -e $tmp/ws/ran ]] && echo yes || echo no)"
+  echo "SKIP: user/network namespace or Landlock unavailable; denial checks skipped"
+  exit "$fail"
+fi
+
+mkdir -p "$tmp/ws" "$tmp/home" "$tmp/secret" "$tmp/www"
+echo "token-should-not-leak" >"$tmp/secret/hosts.yml"
+echo "llm-ok" >"$tmp/www/ok"
+free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
+up_port="$(free_port)"
+other_port="$(free_port)"
+(cd "$tmp/www" && exec python3 -I -m http.server "$up_port" --bind 127.0.0.1 >/dev/null 2>&1) &
+pids+=($!)
+(cd "$tmp/www" && exec python3 -I -m http.server "$other_port" --bind 127.0.0.1 >/dev/null 2>&1) &
+pids+=($!)
+python3 -I -c 'import socket,sys,time
+s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)
+while True:
+    c,_=s.accept(); c.recv(4096); c.sendall(b"HTTP/1.0 200 OK\r\n\r\nunix-reached"); c.close()' "$tmp/secret/agent.sock" &
+pids+=($!)
+for _ in $(seq 50); do
+  curl -fs "http://127.0.0.1:$up_port/ok" >/dev/null 2>&1 && curl -fs "http://127.0.0.1:$other_port/ok" >/dev/null 2>&1 && [[ -S $tmp/secret/agent.sock ]] && break
+  sleep 0.1
+done
+check "unix socket reachable outside the sandbox" yes "$(curl -s --unix-socket "$tmp/secret/agent.sock" http://x/ | grep -q unix-reached && echo yes || echo no)"
+
+outside_pid=$$
+# shellcheck disable=SC2016 # expanded inside the sandbox shell
+script='
+r() { if eval "$2" >/dev/null 2>&1; then echo "$1=yes"; else echo "$1=no"; fi; }
+r llm "curl -fs --max-time 5 http://127.0.0.1:18080/ok | grep -q llm-ok"
+r other_tcp "curl -fs --max-time 3 http://127.0.0.1:OTHER/ok"
+r secret_read "cat SECRET/hosts.yml"
+r unix_connect "curl -s --max-time 3 --unix-socket SECRET/agent.sock http://x/ | grep -q unix-reached"
+r ws_write "echo x > WS/f && cat WS/f"
+r home_write "echo x > HOME_DIR/f"
+r outside_write "echo x > TMP/outside"
+r proc_environ "head -c1 /proc/OUTSIDE/environ"
+r hardlink "ln SECRET/hosts.yml WS/h"
+'
+script="${script//OTHER/$other_port}"
+script="${script//SECRET/$tmp/secret}"
+script="${script//WS/$tmp/ws}"
+script="${script//HOME_DIR/$tmp/home}"
+script="${script//TMP/$tmp}"
+script="${script//OUTSIDE/$outside_pid}"
+out="$(env -i PATH=/usr/bin:/bin python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" \
+  --rw "$tmp/ws" --rw "$tmp/home" --rx /usr --rx /etc --ro /proc -- /usr/bin/bash -c "$script")"
+echo "$out"
+val() { grep "^$1=" <<<"$out" | cut -d= -f2; }
+check "LLM forward works" yes "$(val llm)"
+check "other local TCP port denied" no "$(val other_tcp)"
+check "secret file outside rules denied" no "$(val secret_read)"
+check "unix socket outside denied (seccomp)" no "$(val unix_connect)"
+check "worktree write allowed" yes "$(val ws_write)"
+check "run home write allowed" yes "$(val home_write)"
+check "write outside rules denied" no "$(val outside_write)"
+check "other process environ denied" no "$(val proc_environ)"
+check "hardlink to outside file denied" no "$(val hardlink)"
+check "socket path removed after run" no "$([[ -e $tmp/llm.sock ]] && echo yes || echo no)"
+
+set +e
+python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --rw "$tmp/ws" --rx /usr -- /usr/bin/bash -c 'exit 7'
+rc=$?
+set -e
+check "exit code of the command is returned" 7 "$rc"
+check "relative path rule refused" yes "$(python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --rw ws --rx /usr -- /usr/bin/true >/dev/null 2>&1 && echo no || echo yes)"
+
+exit "$fail"
