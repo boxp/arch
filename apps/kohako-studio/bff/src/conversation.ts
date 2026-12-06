@@ -17,7 +17,7 @@ export function partialNote(meta: Attachment): string {
         : '本文上限（約48KB）までの途中'
   return ` 【注意: 本文は${where}を読みました。残りは読んでいません。全文を読んだようには答えず、読んだ範囲を伝えてください】`
 }
-import type { createHermes, RunOptions } from './hermes.js'
+import { CREATE_RUN_TIMEOUT_MS, type createHermes, type RunOptions } from './hermes.js'
 import type { ModelTrial } from './model-trial.js'
 import { type Choice, extractChoices } from './choices.js'
 /**
@@ -80,6 +80,10 @@ type Entry = {
    * run は続くので、復元後も会話をまたぐ once 許可の排他に数える。次の承認が届く（＝許可した操作の後で止まった）と外す。
    */
   onceRunning?: true
+  /** BOXP-1074 決まり 7: 終了未確認の once の run を見直している間（保存しない）。 */
+  probing?: boolean
+  /** BOXP-1074 決まり 7: run id を保存する前に BFF が落ちた Even の依頼。この時刻まで受付ロックに数える（保存する）。 */
+  holdUntil?: number
   /** 停止依頼後に届いた承認・なでるの自動 deny。cancel は全件の完了を待ち、unknown があれば停止を成功とはしない。 */
   lateDenies?: Promise<'ok' | 'not_pending' | 'unknown'>[]
   cancelUnconfirmed?: boolean
@@ -179,6 +183,14 @@ export type DeliveryTimings = {
   /** 手動再試行を受ける期間（Hermes の予約が消える 24 時間より前） */
   horizonMs?: number
 }
+/**
+ * BOXP-1074 決まり 7: run id を保存する前に BFF が落ちた Even の依頼を受付ロックに数える時間（送ってから）。
+ * 作成の待ち（CREATE_RUN_TIMEOUT_MS）＋照会の上限（300 回×2 秒）＝ BFF が自分で見切りを付けるまでの時間と同じ。
+ */
+export const ORPHAN_HOLD_MS = CREATE_RUN_TIMEOUT_MS + 300 * 2000
+/** BOXP-1074: 受付ロック（busy）に数える依頼。進行中か、run id の分からない送信済みの依頼の保持期間内。 */
+export const holding = (e: { status: string; holdUntil?: number }, t: number) =>
+  e.status === 'pending' || (e.holdUntil ?? 0) > t
 /** BOXP-811: 手動再試行（同じ key での照合）を受ける終わり方。cancelled は未送信のまま取り消した時だけ（redeliver がある時）。 */
 const RETRYABLE_ERRORS = new Set(['hermes_unavailable', 'cancelled', 'delivery_unconfirmed'])
 export function createConversation({
@@ -191,6 +203,7 @@ export function createConversation({
   activityDrainMs = 2000,
   argsIntervalMs = 1500,
   sweepMs = 60_000,
+  probeMs = 60_000,
   modelTrial,
   delivery: timings = {},
   recover = false,
@@ -206,6 +219,8 @@ export function createConversation({
   argsIntervalMs?: number
   /** 保持期限（24 時間）を過ぎた会話を消す見回りの間隔。0 で無効。 */
   sweepMs?: number
+  /** BOXP-1074 決まり 7: 終了未確認の once の run を見直す間隔。 */
+  probeMs?: number
   /** BOXP-706: 家の会話の run にだけ別のモデルを回数・期限つきで指定する試行。無ければ今までと同じ。 */
   modelTrial?: ModelTrial
   /** BOXP-811: 家の発言の照合の待ち方（テストで短くする）。 */
@@ -235,13 +250,15 @@ export function createConversation({
   let queue = Promise.resolve()
   // BOXP-944 TD-02: Crystal701 のひとことが同じ session で走っている間は進行中とみなす（本人の発言・通知返信と並べない）。
   let held = false
+  // BOXP-1074 決まり 7: 旧版のファイルから戻し、通知返信の引き取りを終えるまでは保存ファイルを新版の形式（印あり）にしない。
+  let holdingMarks = false
   const save = (): Promise<boolean> => {
     counter++
     if (!store) return Promise.resolve(true)
     // cancelRequested も保存する: 停止処理中に再起動しても、保留中の承認を通常の承認として再表示せず拒否するため。
     const snapshot = {
       // BOXP-1074 決まり 5: once の印を保存する版が書いたファイル（無ければ復元時に印の有無を推定できない旧版のファイル）。
-      onceMarks: true as const,
+      ...(holdingMarks ? {} : { onceMarks: true as const }),
       sessionStartedAt,
       lastUse,
       lastExchange: persistedExchange,
@@ -249,7 +266,7 @@ export function createConversation({
       // 再起動後も続けるため、追跡に要る項目（runId・session 等）と resume の印は保存する（復元で同じ run を見続ける）。
       entries: [...entries.values()]
         // BOXP-1074: 通知返信も、一度だけ許可した操作の実行中は追跡項目と印だけ保存する（再起動後も会話をまたぐ排他に数える）。
-        .filter((e) => !e.resume || e.origin === 'evenai' || (e.onceRunning && e.status === 'pending'))
+        .filter((e) => !e.resume || e.origin === 'evenai' || e.onceRunning)
         .map(
           ({
             requestId,
@@ -266,6 +283,7 @@ export function createConversation({
             attachments,
             cancelRequested,
             onceRunning,
+            holdUntil,
             visit,
             origin,
             via,
@@ -289,6 +307,7 @@ export function createConversation({
             ...(via ? { via } : {}),
             ...(cancelRequested ? { cancelRequested: true as const } : {}),
             ...(onceRunning ? { onceRunning: true as const } : {}),
+            ...(holdUntil ? { holdUntil } : {}),
             ...(resume ? { resume: true as const } : {}),
           }),
         ),
@@ -343,6 +362,36 @@ export function createConversation({
   // BOXP-565: 保存した会話本文・返答は、誰も API を呼ばなくても 24 時間で消す（保存ファイルからも消える）。
   if (sweepMs > 0) setInterval(clean, sweepMs).unref?.()
   const ignored = (e: Entry) => !!ignoreOrigin && e.origin === ignoreOrigin
+  /**
+   * BOXP-1074 決まり 7: once を許可した run の終了を確かめられないまま依頼が終わった（unknown・internal_error）時、印は残して
+   * その run を見直し続ける。Hermes の実結果で終了を確かめたら印を外す。見直し中に届く承認は拒否する（結果不明の run を進めない）。
+   * 依頼が消える（24 時間）・再び進行中になる（手動再確認）と止める。
+   */
+  const confirmEnded = (entry: Entry) => {
+    const runId = entry.runId
+    if (entry.probing || !runId) return
+    entry.probing = true
+    const live = () => entries.get(entry.requestId) === entry && !!entry.onceRunning && entry.status !== 'pending'
+    void (async () => {
+      while (live()) {
+        const r = await hermes
+          .watch(runId, (id, a) => {
+            if (a) void hermes.approve(id, 'deny', a.requestId, a.generation).catch(() => 'unknown' as const)
+          })
+          .catch(() => ({ status: 'unknown' as const }))
+        if (!live()) break
+        if (r.status === 'done' || (r.status === 'failed' && r.error !== 'internal_error')) {
+          entry.upstreamEnded = true
+          delete entry.onceRunning
+          save()
+          break
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, probeMs).unref?.())
+      }
+    })().finally(() => {
+      entry.probing = false
+    })
+  }
   const conversation = {
     get rev() {
       return `${boot}-${counter}`
@@ -393,8 +442,9 @@ export function createConversation({
      * 保存ファイルから会話を戻す。legacy: once の印を保存しない旧版が書いたファイル（またはファイルが無い）。
      * 旧版の run は印が無いので、一度だけ許可済みの可能性ありとして排他に数える（BOXP-1074 決まり 5・例 12）。
      */
-    async restore(): Promise<{ legacy: boolean } | undefined> {
+    async restore(opts: { holdMarks?: boolean } = {}): Promise<{ legacy: boolean } | undefined> {
       if (!store) return undefined
+      holdingMarks = false
       const state = await load<{
         onceMarks?: true
         sessionStartedAt: number
@@ -402,18 +452,30 @@ export function createConversation({
         lastExchange: typeof lastExchange
         entries: Entry[]
       } | null>(join(store, `conversations-${prefix}.json`), null)
-      if (!state || !Array.isArray(state.entries)) return { legacy: true }
+      if (!state || !Array.isArray(state.entries)) {
+        holdingMarks = !!opts.holdMarks
+        return { legacy: true }
+      }
       const legacy = state.onceMarks !== true
+      holdingMarks = legacy && !!opts.holdMarks
       sessionStartedAt = state.sessionStartedAt
       lastUse = state.lastUse
       lastExchange = persistedExchange = state.lastExchange ?? null
       for (const entry of state.entries.slice(-200)) {
         if (!entry?.requestId || !entry.payloadHash) continue
         entries.set(entry.requestId, entry)
-        if (legacy && entry.status === 'pending' && entry.runId) entry.onceRunning = true
+        // 旧版は終了未確認（unknown・internal_error）で終わった run も印なしで残すので、同じく許可済みの可能性ありとする（決まり 7）。
+        if (
+          legacy &&
+          entry.runId &&
+          (entry.status === 'pending' || entry.status === 'unknown' || entry.error === 'internal_error')
+        )
+          entry.onceRunning = true
         if (entry.status === 'pending' && !entry.runId) {
           entry.status = 'unknown'
           entry.error = 'bff_restarted'
+          // BOXP-1074 決まり 7: Even の依頼は Hermes が受け付けた可能性がある（run id を保存する前に落ちた）。見切りの時間まで受付ロックに数える。
+          if (entry.origin === 'evenai') entry.holdUntil = entry.createdAt + ORPHAN_HOLD_MS
           sessionStartedAt = Math.max(now(), sessionStartedAt + 1)
         }
         // 停止要求中に再起動した場合は stop を再送する（再起動前の stop が届いたか確認できないため）。追跡中に届く承認は onApproval が拒否する。
@@ -426,6 +488,7 @@ export function createConversation({
       }
       clean()
       save()
+      for (const entry of entries.values()) if (entry.status !== 'pending' && entry.onceRunning) confirmEnded(entry)
       for (const entry of entries.values())
         if (entry.status === 'pending' && entry.runId) {
           const input: Input =
@@ -475,6 +538,12 @@ export function createConversation({
         entry,
       )
     },
+    /** BOXP-1074 決まり 7: 旧版からの引き取りを終えた。以後の保存は新版の形式（印あり）。 */
+    marksSettled() {
+      if (!holdingMarks) return
+      holdingMarks = false
+      save()
+    },
     get sessionStartedAt() {
       return sessionStartedAt
     },
@@ -498,7 +567,8 @@ export function createConversation({
     },
     /** BOXP-658: 進行中の run があるか（新しい submit が busy になるか）。通知返信は claim を保存する前にこれで判定する。 */
     busy() {
-      return held || [...entries.values()].some((e) => e.status === 'pending' && !ignored(e))
+      const t = now()
+      return held || [...entries.values()].some((e) => holding(e, t) && !ignored(e))
     },
     /** BOXP-1074: 条件に合う依頼（Even の確認待ち欄・会話をまたぐ承認の排他の判定に使う）。 */
     where(pred: (e: Entry) => boolean) {
@@ -1017,6 +1087,8 @@ export function createConversation({
           settled.status === 'done' || (settled.status === 'failed' && settled.error !== 'internal_error')
         // 終了した run の承認待ちは無効化する（ポーリング失敗/タイムアウトで approval が残り承認待ちを返し続けないように）。
         if (entry.approval) entry.approval.active = false
+        // BOXP-1074 決まり 7: once の印は終了を確かめた時だけ外す。確かめられなければ残して見直す（下の confirmEnded）。
+        if (entry.upstreamEnded) delete entry.onceRunning
         if (result.status === 'done') {
           const extracted =
               input.kind === 'touch' || input.views ? extractViews(result.text) : { text: result.text, views: [] },
@@ -1047,6 +1119,7 @@ export function createConversation({
         // 共有 claim の保存失敗（容量不足等）で process を落とさない。claim file は claimed のまま残り、再実行はされない。
         save()
         markSettled()
+        if (entry.onceRunning) confirmEnded(entry)
         try {
           onSettled?.(result.status)
         } catch (e) {

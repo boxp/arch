@@ -15,7 +15,10 @@ type Approval = { description: string; command: string; choices: string[] }
 function fakeHermes() {
   const calls: { id: string; session: string; key?: string }[] = [],
     watched: string[] = [],
-    settle = new Map<string, (r: { status: 'done'; text: string } | { status: 'failed'; error: string }) => void>(),
+    settle = new Map<
+      string,
+      (r: { status: 'done'; text: string } | { status: 'failed' | 'unknown'; error: string }) => void
+    >(),
     approvals = new Map<string, (runId: string, a: Approval | null) => void>()
   const approve = vi.fn(async () => 'ok' as const),
     stop = vi.fn(async (runId: string) => {
@@ -55,6 +58,8 @@ function fakeHermes() {
     approve,
     stop,
     done: (id: string, text = 'ok') => settle.get(id)?.({ status: 'done', text }),
+    // 照会の打ち切り（上流の終了は確かめられない）。
+    lost: (id: string) => settle.get(id)?.({ status: 'unknown', error: 'hermes_timeout' }),
     ask: (id: string) =>
       approvals.get(id)?.(`run-${id}`, {
         description: '実行',
@@ -73,7 +78,9 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
   vi.restoreAllMocks()
 })
-async function start(store?: string, h = fakeHermes()) {
+type Adopt = { requestId: string; runId: string; sessionId: string; createdAt: number }
+// adopt: 通知の記録にある返信の run（server.ts が旧版からの初回起動でだけ引き取る）。
+async function start(store?: string, h = fakeHermes(), adopt: Adopt[] = []) {
   vi.spyOn(console, 'log').mockImplementation(() => {})
   const conv = (prefix: string, ignoreOrigin?: 'evenai') =>
     createConversation({
@@ -92,7 +99,12 @@ async function start(store?: string, h = fakeHermes()) {
     verifier: conv('kohako-verify'),
     evenai: conv('kohako-web-evenai'),
   }
-  await Promise.all([conversations.owner.restore(), conversations.evenai.restore()])
+  const [restored] = await Promise.all([
+    conversations.owner.restore({ holdMarks: true }),
+    conversations.evenai.restore(),
+  ])
+  if (restored?.legacy) for (const r of adopt) conversations.owner.adopt(r)
+  conversations.owner.marksSettled()
   const server = createServer(
     createApp({
       authenticate: async (x) =>
@@ -545,14 +557,10 @@ it('treats runs restored from a store written before the once mark as possibly o
       ],
     }),
   )
-  const t = await start(dir)
   // 旧版の通知返信は会話ファイルに無いので、通知の記録から追跡を引き取る（初回だけ）。
-  t.conversations.owner.adopt({
-    requestId: 'reply-0002',
-    runId: 'run-reply-0002',
-    sessionId: 'kohako-web-reply-reply-0002',
-    createdAt: now,
-  })
+  const t = await start(dir, fakeHermes(), [
+    { requestId: 'reply-0002', runId: 'run-reply-0002', sessionId: 'kohako-web-reply-reply-0002', createdAt: now },
+  ])
   expect(t.watched).toEqual(['run-home-0001', 'run-reply-0002'])
   expect(
     (await t.call('owner', 'conversation/transcript')).body.items.map((i: { requestId: string }) => i.requestId),
@@ -574,4 +582,121 @@ it('treats runs restored from a store written before the once mark as possibly o
   expect((await t.conversations.owner.restore())?.legacy).toBe(false)
   await t.conversations.owner.flush()
   await t.conversations.evenai.flush()
+})
+
+it('keeps the once exclusion when the approved run ends unconfirmed, until the run is confirmed ended (rule 7, example 13)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-unconfirmed-'))
+  dirs.push(dir)
+  const t = await start(dir)
+  await t.call('owner', 'messages', t.msg('home-0001', 'やって'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  t.ask('home-0001')
+  const homeApproval = (await t.call('owner', 'requests/home-0001')).body.approval.approvalId
+  expect((await t.decide('home-0001', homeApproval, 'once')).status).toBe(200)
+  // 照会が打ち切られ、上流の終了を確かめられないまま家の依頼は結果不明で終わる。
+  t.lost('home-0001')
+  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('unknown'))
+  await t.call('evenai', 'messages', t.msg('evenai-0001'))
+  await vi.waitFor(() => expect(t.calls).toHaveLength(2))
+  t.ask('evenai-0001')
+  const evenApproval = (await t.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  expect((await t.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
+  // 再起動しても同じ（印は保存に残り、同じ run を見直す）。
+  await t.conversations.owner.flush()
+  await t.conversations.evenai.flush()
+  const again = await start(dir)
+  expect(again.watched).toContain('run-home-0001')
+  again.ask('evenai-0001')
+  const evenAgain = (await again.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
+  expect((await again.decide('evenai-0001', evenAgain, 'once')).body).toEqual({ error: 'operation_running' })
+  // 拒否は通る（ここでは許可を試すため送らない）。見直しで終了を確かめると許可できる。
+  again.done('home-0001')
+  await vi.waitFor(async () => expect((await again.decide('evenai-0001', evenAgain, 'once')).status).toBe(200))
+  // 結果不明の表示は変えない（見直しは排他の印だけを解く）。
+  expect((await again.call('owner', 'requests/home-0001')).body.status).toBe('unknown')
+  await again.conversations.owner.flush()
+  await again.conversations.evenai.flush()
+})
+
+it('does not mark the store as the new format until the notification-reply runs are adopted (rule 7, example 14)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-migrate-'))
+  dirs.push(dir)
+  const { writeFile } = await import('node:fs/promises')
+  const now = Date.now()
+  await writeFile(
+    join(dir, 'conversations-kohako-web.json'),
+    JSON.stringify({ sessionStartedAt: now, lastUse: now, lastExchange: null, entries: [] }),
+  )
+  const h = fakeHermes()
+  const conv = () =>
+    createConversation({ now: Date.now, hermes: h.hermes, prefix: 'kohako-web', store: dir, sweepMs: 0 })
+  // 1 回目の起動: 戻した直後（引き取りの前）に落ちる。
+  const first = conv()
+  expect((await first.restore({ holdMarks: true }))?.legacy).toBe(true)
+  await first.flush()
+  const read = () =>
+    JSON.parse(readFileSync(join(dir, 'conversations-kohako-web.json'), 'utf8')) as {
+      onceMarks?: true
+      entries: { requestId: string; onceRunning?: true }[]
+    }
+  expect(read().onceMarks).toBeUndefined()
+  // 2 回目の起動も旧版として扱い、引き取ってから新版の形式にする。
+  const second = conv()
+  expect((await second.restore({ holdMarks: true }))?.legacy).toBe(true)
+  second.adopt({
+    requestId: 'reply-0003',
+    runId: 'run-reply-0003',
+    sessionId: 'kohako-web-reply-reply-0003',
+    createdAt: now,
+  })
+  second.marksSettled()
+  await second.flush()
+  expect(read().onceMarks).toBe(true)
+  expect(read().entries.find((e) => e.requestId === 'reply-0003')?.onceRunning).toBe(true)
+})
+
+it('holds the Even busy lock for a request sent to Hermes before its run id was saved (rule 7, example 15)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-evenai-orphan-'))
+  dirs.push(dir)
+  const { writeFile } = await import('node:fs/promises')
+  const write = (createdAt: number) =>
+    writeFile(
+      join(dir, 'conversations-kohako-web-evenai.json'),
+      JSON.stringify({
+        onceMarks: true,
+        sessionStartedAt: createdAt,
+        lastUse: createdAt,
+        lastExchange: null,
+        entries: [
+          {
+            requestId: 'evenai-0001',
+            payloadHash: 'x',
+            status: 'pending',
+            createdAt,
+            sessionId: `kohako-web-evenai-${createdAt.toString(36)}`,
+            kind: 'text',
+            origin: 'evenai',
+            resume: true,
+          },
+        ],
+      }),
+    )
+  await write(Date.now() - 60_000)
+  const t = await start(dir)
+  expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown')
+  expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
+  // 家は止まらない。
+  expect((await t.call('owner', 'messages', t.msg('home-0001'))).status).toBe(202)
+  // もう一度再起動しても保持（保存に残る）。
+  await t.conversations.evenai.flush()
+  await t.conversations.owner.flush()
+  const again = await start(dir)
+  expect((await again.call('evenai', 'messages', again.msg('evenai-0002'))).status).toBe(429)
+  await again.conversations.evenai.flush()
+  // 送ってから 14 分（作成の待ち 240 秒＋照会 600 秒）を過ぎていれば受け付ける。
+  await write(Date.now() - 841_000)
+  const later = await start(dir)
+  expect((await later.call('evenai', 'messages', later.msg('evenai-0002'))).status).toBe(202)
+  await later.conversations.evenai.flush()
+  await later.conversations.owner.flush()
 })

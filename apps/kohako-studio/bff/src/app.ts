@@ -13,7 +13,7 @@ import type { createDeviceTrial } from './device-trial.js'
 import { VIEW_INSTRUCTIONS } from './views.js'
 import type { StatusPayload, TicketResult } from './status.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createConversation, type DeliveryTimings, type Input, VIAS, type Via } from './conversation.js'
+import { createConversation, type DeliveryTimings, holding, type Input, VIAS, type Via } from './conversation.js'
 import type { createHermes } from './hermes.js'
 import { type createTts, TtsError } from './tts.js'
 import { pcmToWav, STT_FINAL_FIELDS } from './stt.js'
@@ -922,7 +922,9 @@ export function createApp(opts: {
           awaitingApproval(target) &&
           target.approval?.approvalId === x.approvalId &&
           [conversations?.owner, conversations?.evenai].some(
-            (c) => !!c?.where((e) => e !== target && e.status === 'pending' && onceRunning(e)).length,
+            // 決まり 7: 終わったと確かめられない（unknown・internal_error で終わった）run も、印がある限り数える。
+            (c) =>
+              !!c?.where((e) => e !== target && onceRunning(e) && (e.status === 'pending' || !e.upstreamEnded)).length,
           )
         )
           return json(409, { error: 'operation_running' })
@@ -1068,7 +1070,8 @@ export function createApp(opts: {
         const legacy = conversations?.owner.check(input)
         if (legacy && 'error' in legacy) return json(409, legacy)
         if (legacy?.origin === 'evenai') return json(202, view(legacy, must(conversations).owner, principal))
-        if (conversations?.owner.where((e) => e.origin === 'evenai' && e.status === 'pending').length)
+        const t = now()
+        if (conversations?.owner.where((e) => e.origin === 'evenai' && holding(e, t)).length)
           return json(429, { error: 'busy' })
       }
       const entry =

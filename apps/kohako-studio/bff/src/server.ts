@@ -98,7 +98,8 @@ const conversations = hermes
     }
   : undefined
 const [ownerRestored] = await Promise.all([
-  conversations?.owner.restore(),
+  // BOXP-1074 決まり 7: 旧版のファイルなら、下の引き取りを終えるまで新版の形式（印あり）で保存しない。
+  conversations?.owner.restore({ holdMarks: true }),
   conversations?.verifier.restore(),
   conversations?.evenai.restore(),
 ])
@@ -112,6 +113,7 @@ if (ownerRestored?.legacy && notifications)
       sessionId: r.sessionId ?? `kohako-web-reply-${r.requestId}`,
       createdAt: Date.parse(r.claimedAt),
     })
+conversations?.owner.marksSettled()
 const notes = createNotes({ base: config.noteBase, fetch, now: Date.now })
 // BOXP-1046: ノートの相談。いつもの会話とは別の session（kohako-note-…）・別の数え方。やりとりはメモリにだけ置く。
 const noteChat =
