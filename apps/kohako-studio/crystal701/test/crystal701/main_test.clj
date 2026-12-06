@@ -46,19 +46,25 @@
     (is (= {:action :write :slot 100 :news ["1. ギガジン・12月4日: a"] :recent ["前"]} (m/plan-output p))))
   (is (= {:action :no-news} (m/plan-output {:action :no-news :store {:status :ok}}))))
 
-(deftest telop-segments-follow-the-card-cycle
-  ;; spec §7.9.4: 札 20 秒 → 返事待ち 6 秒 → 残り枠 10 秒。分の変わり目でも同じ面のまま切る（時計だけ替わる）。
-  (let [c {:clock-sec 760 :swap-sec 600 :lead-max 90}
-        segs (m/telop-segments c [{:kind :card :sec 20} {:kind :reply :count 1 :sec 6}])
-        at (fn [t] (:key (last (filter #(<= (:a %) t) segs))))]
-    (is (= 760 (reduce + (map :dur segs))))
-    (is (= [[0 :card] [0 :reply] [0 :quota] [0 :card] [0 :reply]] (map :key (take 5 segs))))
-    (is (= [0 20 26 36 56] (map :a (take 5 segs))))
-    (is (= [60 :reply] (at 60)) "56〜62 の返事待ちは 60 秒で切れて、時計の分だけ替わる")
-    (is (= [420 :card] (at 468)) "最後の札は 468 秒から")
-    (is (= [480 :reply] (at 493)))
-    (is (every? #(= :quota (second (:key %))) (filter #(>= (:a %) 494) segs)) "494 秒より後は残り枠だけ"))
-  (let [segs (m/telop-segments {:clock-sec 760 :swap-sec 600 :lead-max 90} [{:kind :card :sec 20}])]
-    (is (= [[0 :card] [0 :quota] [0 :card]] (map :key (take 3 segs))))
-    (is (not-any? #(= :reply (second (:key %))) segs))
-    (is (every? #(= :quota (second (:key %))) (filter #(>= (:a %) 500) segs)))))
+(deftest overlays-are-one-static-face
+  ;; spec §7.10.1: 時計区間は最初から最後まで同じ画面。替わるのは分の変わり目の時計だけ。面の切り替えも締切も無い。
+  (let [t0 1796529600
+        card (m/overlays t0 760 {:line1 "ゲーム ・ 4Gamer 12月6日" :card {:name "a" :what "b"}} false)
+        clock (m/overlays t0 760 nil false)]
+    (is (= 13 (count card) (count clock)))
+    (is (= 760 (reduce + (map :dur card)) (reduce + (map :dur clock))))
+    (is (every? #(= :card (:kind %)) card) "札は 0〜760 秒ずっと出したまま")
+    (is (every? #(= :clock (:kind %)) clock) "札が無ければずっと時計だけ")
+    (is (= [t0 (+ t0 60) (+ t0 120)] (map :at (take 3 card))) "分の変わり目で切る")
+    (is (= #{:card} (set (map :kind (filter #(>= (- (:at %) t0) 510) card)))) "510 秒より後も札（締切は無い）"))
+  (let [s (m/overlays 1796529600 760 nil true)]
+    (is (= 760 (count s)) "--seconds は 1 秒ごと")
+    (is (every? #(= :clock (:kind %)) s))))
+
+(deftest wait-video-is-rebuilt-when-its-picture-changed
+  ;; spec §7.10.3: 作った時の絵の印が今の絵と違う・無い時だけ作り直す。
+  (is (true? (m/wait-stale? nil)) "印が無い（改訂より前に作った動画）")
+  (is (true? (m/wait-stale? "0000")))
+  (is (false? (m/wait-stale? (m/wait-mark))))
+  (is (false? (m/wait-stale? (str (m/wait-mark) "\n"))) "末尾の改行は無視")
+  (is (re-matches #"[0-9a-f]{64}" (m/wait-mark))))
