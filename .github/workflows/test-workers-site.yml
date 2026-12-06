@@ -1,10 +1,10 @@
-name: Test workers-site.sh
+name: Test workers-site.sh and workers-headers.sh
 on:
   pull_request:
-    paths: [scripts/workers-site.sh, tests/workers-site/**, .github/workflows/test-workers-site.yml]
+    paths: [scripts/workers-site.sh, scripts/workers-headers.sh, tests/workers-site/**, .github/workflows/test-workers-site.yml]
   push:
     branches: [main]
-    paths: [scripts/workers-site.sh, tests/workers-site/**, .github/workflows/test-workers-site.yml]
+    paths: [scripts/workers-site.sh, scripts/workers-headers.sh, tests/workers-site/**, .github/workflows/test-workers-site.yml]
 permissions: {}
 jobs:
   test:
@@ -17,3 +17,4 @@ jobs:
         with:
           persist-credentials: false
       - run: tests/workers-site/run-tests.sh
+      - run: tests/workers-site/headers-tests.sh
