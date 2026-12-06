@@ -42,7 +42,7 @@ if [[ "$supported" != yes ]]; then
   # Fail closed: the helper must not run the command without the sandbox.
   mkdir -p "$tmp/ws"
   set +e
-  python3 -I "$helper" --sock "$tmp/llm.sock" --upstream 127.0.0.1:9 --rw "$tmp/ws" --rx /usr -- /usr/bin/touch "$tmp/ws/ran" 2>/dev/null
+  python3 -I "$helper" --sock "$tmp/llm.sock" --upstream 127.0.0.1:9 --llm-path-prefix /v1 --llm-model m --rw "$tmp/ws" --rx /usr -- /usr/bin/touch "$tmp/ws/ran" 2>/dev/null
   rc=$?
   set -e
   check "unsupported kernel: helper fails" yes "$([[ $rc -ne 0 ]] && echo yes || echo no)"
@@ -79,7 +79,30 @@ echo "llm-ok" >"$tmp/www/ok"
 free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 up_port="$(free_port)"
 other_port="$(free_port)"
-(cd "$tmp/www" && exec python3 -I -m http.server "$up_port" --bind 127.0.0.1 >/dev/null 2>&1) &
+# Fake LLM upstream (HTTP/1.1 keep-alive like llama-server / Envoy): logs every
+# request it receives, so a request the gate must stop is seen if it leaks.
+cat >"$tmp/fakellm.py" <<'PY'
+import http.server, sys
+log = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def handle_one(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        with open(log, "a") as f:
+            f.write("%s %s %s\n" % (self.command, self.path, body.decode(errors="replace").replace("\n", " ")))
+        out = b"upstream-ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+    do_GET = do_POST = do_DELETE = handle_one
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+: >"$tmp/llm.log"
+python3 -I "$tmp/fakellm.py" "$up_port" "$tmp/llm.log" &
 pids+=($!)
 (cd "$tmp/www" && exec python3 -I -m http.server "$other_port" --bind 127.0.0.1 >/dev/null 2>&1) &
 pids+=($!)
@@ -89,7 +112,7 @@ while True:
     c,_=s.accept(); c.recv(4096); c.sendall(b"HTTP/1.0 200 OK\r\n\r\nunix-reached"); c.close()' "$tmp/secret/agent.sock" &
 pids+=($!)
 for _ in $(seq 50); do
-  curl -fs "http://127.0.0.1:$up_port/ok" >/dev/null 2>&1 && curl -fs "http://127.0.0.1:$other_port/ok" >/dev/null 2>&1 && [[ -S $tmp/secret/agent.sock ]] && break
+  curl -fs "http://127.0.0.1:$up_port/v1/models" >/dev/null 2>&1 && curl -fs "http://127.0.0.1:$other_port/ok" >/dev/null 2>&1 && [[ -S $tmp/secret/agent.sock ]] && break
   sleep 0.1
 done
 check "unix socket reachable outside the sandbox" yes "$(grep -q unix-reached <<<"$(curl -s --unix-socket "$tmp/secret/agent.sock" http://x/)" && echo yes || echo no)"
@@ -98,7 +121,7 @@ outside_pid=$$
 # shellcheck disable=SC2016 # expanded inside the sandbox shell
 script='
 r() { if eval "$2" >/dev/null 2>&1; then echo "$1=yes"; else echo "$1=no"; fi; }
-r llm "curl -fs --max-time 5 http://127.0.0.1:18080/ok | grep -q llm-ok"
+r llm "curl -fs --max-time 5 http://127.0.0.1:18080/v1/models | grep -q upstream-ok"
 r other_tcp "curl -fs --max-time 3 http://127.0.0.1:OTHER/ok"
 r secret_read "cat SECRET/hosts.yml"
 r unix_connect "curl -s --max-time 3 --unix-socket SECRET/agent.sock http://x/ | grep -q unix-reached"
@@ -127,7 +150,7 @@ script="${script//HOME_DIR/$tmp/home}"
 script="${script//TMP/$tmp}"
 script="${script//OUTSIDE/$outside_pid}"
 script="${script//MARK/$$}"
-out="$(env -i PATH=/usr/bin:/bin python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" \
+out="$(env -i PATH=/usr/bin:/bin python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m \
   --pid-file "$tmp/pid1" --rw "$tmp/ws" --rw "$tmp/home" --rx /usr --rx /etc --ro /proc --ro "$tmp/shared-ro" --ro "$tmp/probe" -- /usr/bin/bash -c "$script")"
 echo "$out"
 val() { grep "^$1=" <<<"$out" | cut -d= -f2; }
@@ -156,12 +179,92 @@ read -r pid1 _ <"$tmp/pid1" || pid1=""
 check "pid file names PID 1, gone after the run" yes "$([[ -n $pid1 && ! -e /proc/$pid1 ]] && echo yes || echo no)"
 check "socket path removed after run" no "$([[ -e $tmp/llm.sock ]] && echo yes || echo no)"
 
+# LLM gate (spec 閉じ込め 1): the LLM upstream is shared with other tickets and
+# also serves the router's management API (/models/load, /models/unload). Only
+# GET <prefix>/models and POST <prefix>/chat/completions for the run's model
+# pass, one request per connection; anything else never reaches the upstream.
+cat >"$tmp/probe/pipeline.py" <<'PY'
+import socket
+s = socket.create_connection(("127.0.0.1", 18080), timeout=10)
+s.sendall(b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n"
+          b"POST /models/unload HTTP/1.1\r\nHost: x\r\nContent-Length: 13\r\n\r\n{\"model\":\"m\"}")
+data = b""
+try:
+    while True:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+except socket.timeout:
+    pass  # a connection kept open for a second request counts as a leak too
+print(data.count(b"upstream-ok"))
+PY
+cat >"$tmp/probe/barelf.py" <<'PY'
+import socket
+s = socket.create_connection(("127.0.0.1", 18080), timeout=10)
+s.sendall(b"GET /v1/models HTTP/1.1\r\nHost: x\nX: 1\r\n\r\n")
+print(s.recv(65536).split(b"\r\n")[0].decode())
+PY
+: >"$tmp/llm.log"
+# Bodies live in files: JSON with commas inside an eval would be brace-expanded.
+echo '{"model":"m","messages":[]}' >"$tmp/probe/chat-m.json"
+echo '{"model":"other","messages":[]}' >"$tmp/probe/chat-other.json"
+echo '{"messages":[]}' >"$tmp/probe/chat-none.json"
+echo '{"model":"m"}' >"$tmp/probe/model-m.json"
+echo '{"model":"other"}' >"$tmp/probe/model-other.json"
+# shellcheck disable=SC2016 # expanded inside the sandbox shell
+gate_script='
+r() { if eval "$2" >/dev/null 2>&1; then echo "$1=yes"; else echo "$1=no"; fi; }
+U=http://127.0.0.1:18080
+post() { curl -fs --max-time 5 --path-as-is -X POST -H "Content-Type: application/json" "$@"; }
+r models "curl -fs --max-time 5 $U/v1/models | grep -q upstream-ok"
+r chat "post -d @PROBE/chat-m.json $U/v1/chat/completions | grep -q upstream-ok"
+r unload "post -d @PROBE/model-m.json $U/models/unload"
+r load "post -d @PROBE/model-other.json $U/models/load"
+r v1_unload "post -d @PROBE/model-m.json $U/v1/models/unload"
+r traversal "post -d @PROBE/model-m.json $U/v1/../models/unload"
+r other_model "post -d @PROBE/chat-other.json $U/v1/chat/completions"
+r no_model "post -d @PROBE/chat-none.json $U/v1/chat/completions"
+r query "post -d @PROBE/chat-m.json $U/v1/chat/completions?x=1"
+r get_chat "curl -fs --max-time 5 $U/v1/chat/completions"
+r outside_prefix "curl -fs --max-time 5 $U/health"
+r delete_models "curl -fs --max-time 5 -X DELETE $U/v1/models"
+r chunked "post -H Transfer-Encoding:chunked -d @PROBE/chat-m.json $U/v1/chat/completions"
+r pipelined_one "python3 -I PROBE/pipeline.py | grep -qx 1"
+r bare_lf "python3 -I PROBE/barelf.py | grep -q 403"
+'
+gate_script="${gate_script//PROBE/$tmp/probe}"
+gate_out="$(env -i PATH=/usr/bin:/bin python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m \
+  --rw "$tmp/ws" --rx /usr --rx /etc --ro /proc --ro "$tmp/probe" -- /usr/bin/bash -c "$gate_script" 2>"$tmp/gate.err")"
+echo "$gate_out"
+gval() { grep "^$1=" <<<"$gate_out" | cut -d= -f2; }
+check "gate: GET models passes" yes "$(gval models)"
+check "gate: chat for the run's model passes" yes "$(gval chat)"
+check "gate: /models/unload refused" no "$(gval unload)"
+check "gate: /models/load refused" no "$(gval load)"
+check "gate: <prefix>/models/unload refused" no "$(gval v1_unload)"
+check "gate: dot-dot path refused" no "$(gval traversal)"
+check "gate: chat for another model refused" no "$(gval other_model)"
+check "gate: chat without a model refused" no "$(gval no_model)"
+check "gate: query string refused" no "$(gval query)"
+check "gate: GET on chat refused" no "$(gval get_chat)"
+check "gate: path outside the prefix refused" no "$(gval outside_prefix)"
+check "gate: other method refused" no "$(gval delete_models)"
+check "gate: chunked body refused" no "$(gval chunked)"
+check "gate: only the first request of a connection is forwarded" yes "$(gval pipelined_one)"
+check "gate: bare LF in the head refused" yes "$(gval bare_lf)"
+check "gate: upstream never saw a management or other-model request" no "$(grep -Eq 'unload|/models/load|other|/health|DELETE|\?x=1' "$tmp/llm.log" && echo yes || echo no)"
+check "gate: upstream saw exactly one chat request" 1 "$(grep -c '^POST /v1/chat/completions ' "$tmp/llm.log")"
+check "gate: refusals are logged outside the sandbox" yes "$(grep -q sandbox-llm-denied "$tmp/gate.err" && echo yes || echo no)"
+check "missing gate options: helper refuses" yes "$(python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --rw "$tmp/ws" --rx /usr -- /usr/bin/touch "$tmp/ws/nogate" >/dev/null 2>&1 && echo no || echo yes)"
+check "missing gate options: command not run" no "$([[ -e $tmp/ws/nogate ]] && echo yes || echo no)"
+
 set +e
-python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --rw "$tmp/ws" --rx /usr -- /usr/bin/bash -c 'exit 7'
+python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m --rw "$tmp/ws" --rx /usr -- /usr/bin/bash -c 'exit 7'
 rc=$?
 set -e
 check "exit code of the command is returned" 7 "$rc"
-check "relative path rule refused" yes "$(python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --rw ws --rx /usr -- /usr/bin/true >/dev/null 2>&1 && echo no || echo yes)"
+check "relative path rule refused" yes "$(python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m --rw ws --rx /usr -- /usr/bin/true >/dev/null 2>&1 && echo no || echo yes)"
 
 # Capacity (spec 閉じ込め 6): the model shares the runner's volume, so the
 # helper stops the whole namespace once the volume lost more than the budget.
@@ -169,7 +272,7 @@ mib=1048576
 mkdir -p "$tmp/fsws" "$tmp/fsrun"
 fs_run() { # status-file extra-args... -- command
   local status="$1"; shift
-  python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --rw "$tmp/fsws" --rx /usr \
+  python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m --rw "$tmp/fsws" --rx /usr \
     --status-file "$status" --fs-watch "$tmp/fsrun" "$@"
 }
 set +e

@@ -6602,18 +6602,32 @@
         (str host ":" port)))
     (catch Exception _ nil)))
 
+(defn localllm-coder-llm-path-prefix
+  "BOXP-1093 spec 閉じ込め 1 (LLM の関門): the path of the LLM base URL without
+  trailing slashes, under which the helper lets only GET /models and POST
+  /chat/completions through. nil when the URL carries a query or fragment."
+  [base-url]
+  (try
+    (let [uri (java.net.URI. base-url)]
+      (when-not (or (.getRawQuery uri) (.getRawFragment uri))
+        (str/replace (or (.getRawPath uri) "") #"/+$" "")))
+    (catch Exception _ nil)))
+
 (defn localllm-coder-sandbox-models
   "models.json for pi inside the sandbox: the provider's baseUrl points at the
   in-namespace forward, keeping the path. Only plain http is forwarded."
   [models-text provider]
   (let [config (json/parse-string models-text)
         base (get-in config ["providers" provider "baseUrl"])
-        uri (java.net.URI. base)]
+        uri (java.net.URI. base)
+        prefix (localllm-coder-llm-path-prefix base)]
     (when-not (= "http" (.getScheme uri))
       (throw (ex-info "sandbox forwards only http LLM endpoints" {:category "sandbox-llm-not-http"})))
+    (when-not prefix
+      (throw (ex-info "LLM base URL with query or fragment" {:category "sandbox-llm-bad-path"})))
     (json/generate-string
      (assoc-in config ["providers" provider "baseUrl"]
-               (str "http://127.0.0.1:" localllm-coder-listen-port (or (.getRawPath uri) ""))))))
+               (str "http://127.0.0.1:" localllm-coder-listen-port prefix)))))
 
 (defn localllm-coder-args
   "pi itself, without the sandbox wrapper."
@@ -6637,9 +6651,12 @@
 (defn localllm-coder-sandbox-args
   "setsid keeps the whole sandbox (helper, namespace side, pi) in one process
   group, so the idle timeout still stops all of it."
-  [{:keys [sock pid-file status-file fs-watch fs-limits upstream rw ro rx]} cmd]
+  [{:keys [sock pid-file status-file fs-watch fs-limits upstream llm-path-prefix llm-model rw ro rx]} cmd]
   (vec (concat ["setsid" "python3" "-I" localllm-coder-sandbox-path
                 "--sock" sock "--upstream" upstream "--listen-port" (str localllm-coder-listen-port)]
+               ;; Without both the helper refuses to start (fail closed).
+               (when llm-path-prefix ["--llm-path-prefix" llm-path-prefix])
+               (when llm-model ["--llm-model" llm-model])
                (when pid-file ["--pid-file" pid-file])
                (when status-file ["--status-file" status-file])
                (mapcat #(vector "--fs-watch" %) fs-watch)
@@ -6715,6 +6732,25 @@
   (let [text (try (str/trim (slurp (str path))) (catch Exception _ ""))]
     (cond (str/starts-with? text "fs-budget-exceeded") {:category "sandbox-fs-budget-exceeded" :detail text}
           (str/starts-with? text "fs-headroom-low") {:category "sandbox-fs-headroom-low" :detail text})))
+
+(defn localllm-coder-tail-lines
+  "BOXP-1093 spec 閉じ込め 6 (後処理): the model fills events.jsonl (up to the
+  capacity budget), so the runner, which shares one memory limit with every
+  ticket, reads at most the last max-bytes of it. The first, possibly cut,
+  line of that window is dropped."
+  [path max-bytes]
+  (try
+    (if (fs/regular-file? path {:nofollow-links true})
+      (with-open [f (java.io.RandomAccessFile. (str path) "r")]
+        (let [size (.length f)
+              start (max 0 (- size max-bytes))
+              buf (byte-array (- size start))]
+          (.seek f start)
+          (.readFully f buf)
+          (let [lines (str/split-lines (String. buf "UTF-8"))]
+            (vec (if (pos? start) (rest lines) lines)))))
+      [])
+    (catch Exception _ [])))
 
 (defn localllm-coder-truncate-file!
   "Keeps the first max-bytes of a log the model filled (spec 閉じ込め 6)."
@@ -7005,7 +7041,8 @@
                         (cond (not upstream) {:ok? false :category "sandbox-llm-upstream-unknown"}
                               (not (fs/exists? localllm-coder-sandbox-path)) {:ok? false :category "sandbox-helper-missing"}
                               (not (:ok? paths)) paths
-                              :else (assoc paths :upstream upstream)))
+                              :else (assoc paths :upstream upstream :llm-model model
+                                           :llm-path-prefix (localllm-coder-llm-path-prefix base-url))))
                       (catch Exception e {:ok? false :category (or (:category (ex-data e)) "sandbox-setup-failed")})))
           readback (if (and (:ok? readback) (not (:ok? sandbox))) sandbox readback)
           git-files (localllm-coder-git-file-snapshot workspace)
@@ -7041,7 +7078,10 @@
                      (localllm-coder-git-file-restore! workspace git-files)
                      [(:category sandbox-empty)])
           exit (get-in execution [:proc :exit])
-          parsed (localllm-coder-events (if (fs/exists? events-path) (str/split-lines (slurp (str events-path))) []))
+          parsed (localllm-coder-events (localllm-coder-tail-lines events-path 4194304))
+          ;; Logs stay bounded even when the sandbox could not be confirmed empty:
+          ;; later readers (provider limit detection) stream them line by line.
+          _ (doseq [f [events-path stderr-path]] (localllm-coder-truncate-file! f 1048576))
           fallback? (or (empty? (:models-seen parsed))
                         (boolean (some #(not= model %) (:models-seen parsed))))
           ;; BOXP-1093 spec 閉じ込め 6 (後処理): once the sandbox is empty, what the
@@ -7051,7 +7091,6 @@
           pr-md (when (and (:ok? sandbox-empty) (not fs-stop)) (localllm-coder-read-pr-md (fs/path home "pr.md")))
           _ (when (:ok? sandbox-empty)
               (doseq [d [home tmp]] (try (fs/delete-tree d) (catch Exception _ nil)))
-              (doseq [f [events-path stderr-path]] (localllm-coder-truncate-file! f 1048576))
               (localllm-coder-drop-ignored! workspace))
           ;; No patch when the restore failed, so the next run still picks the
           ;; earlier complete patch instead of this run's partial state.
@@ -17633,6 +17672,33 @@
                       (fs/size f)
                       (finally (fs/delete-tree d))))
                1024]
+              ["coder LLM gate path prefix: base URL path without trailing slash, no query"
+               (mapv localllm-coder-llm-path-prefix ["http://h:8080/v1" "http://h:8080/v1/" "http://h:8080" "http://h/v1?x=1" "http://h/v1#f"])
+               ["/v1" "/v1" "" nil nil]]
+              ["coder sandbox args carry the LLM gate rules"
+               (let [a (localllm-coder-sandbox-args {:sock "/s" :upstream "h:1" :llm-path-prefix "/v1" :llm-model "m" :rw ["/w"]} ["pi"])
+                     opt (fn [k] (second (drop-while #(not= k %) a)))]
+                 [(opt "--llm-path-prefix") (opt "--llm-model")])
+               ["/v1" "m"]]
+              ["coder sandbox args without gate rules leave them out (the helper then refuses)"
+               (some #{"--llm-path-prefix" "--llm-model"} (localllm-coder-sandbox-args {:sock "/s" :upstream "h:1"} ["pi"]))
+               nil]
+              ["coder events read only the tail window of a log larger than memory"
+               (let [d (str (fs/create-temp-dir)) f (str d "/events.jsonl")]
+                 (try (with-open [r (java.io.RandomAccessFile. f "rw")]
+                        ;; sparse 3 GiB of NUL bytes (one cut line), then two lines
+                        (.setLength r 3221225472)
+                        (.seek r 3221225472)
+                        (.write r (.getBytes "{\"a\":1}\n{\"b\":2}\n" "UTF-8")))
+                      (localllm-coder-tail-lines f 12)
+                      (finally (fs/delete-tree d))))
+               ["{\"b\":2}"]]
+              ["coder events tail: small file read whole, missing file empty"
+               (let [d (str (fs/create-temp-dir)) f (str d "/e")]
+                 (try (spit f "x\ny\n")
+                      [(localllm-coder-tail-lines f 4194304) (localllm-coder-tail-lines (str d "/none") 10)]
+                      (finally (fs/delete-tree d))))
+               [["x" "y"] []]]
               ["coder upstream host:port"
                (mapv localllm-coder-upstream ["http://llama-server.local-llm.svc.cluster.local:8080/v1" "http://h/v1" "https://h/v1" "file:///x" "nonsense"])
                ["llama-server.local-llm.svc.cluster.local:8080" "h:80" "h:443" nil nil]]

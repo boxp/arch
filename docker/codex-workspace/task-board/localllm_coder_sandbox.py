@@ -11,7 +11,11 @@ Layers (all must hold or the command is not started, fail closed):
 1. Network: a new user + network namespace. Inside, 127.0.0.1:<listen-port>
    is forwarded through a Unix socket (created before the sandbox) to the
    LLM upstream host:port. Nothing else is reachable (local Docker, Task Board
-   Watch, Kubernetes API, Internet).
+   Watch, Kubernetes API, Internet). The upstream is shared and its router
+   also serves a management API, so the outer side forwards only
+   GET <prefix>/models and POST <prefix>/chat/completions whose JSON body
+   names --llm-model, one request per connection (LLM gate, fail closed:
+   both --llm-path-prefix and --llm-model are required).
 2. Files: Landlock via setpriv. Read-write only below --rw, read-only below
    --ro, read+execute below --rx. Everything else (gh/ssh config, /run/secrets,
    other processes' /proc/<pid>/environ) is denied.
@@ -38,13 +42,14 @@ Layers (all must hold or the command is not started, fail closed):
 
 Usage:
   python3 -I localllm_coder_sandbox.py --sock PATH --upstream HOST:PORT \
-     --listen-port N [--rw DIR]... [--ro DIR]... [--rx DIR]... -- CMD ARGS...
+     --listen-port N --llm-path-prefix /v1 --llm-model ID [--rw DIR]... [--ro DIR]... [--rx DIR]... -- CMD ARGS...
   python3 -I localllm_coder_sandbox.py --print-seccomp   (self-check helper)
 """
 
 import argparse
 import errno
 import fcntl
+import json
 import os
 import platform
 import resource
@@ -173,6 +178,173 @@ def serve(listener, connect):
             conn.close()
             continue
         pipe_pair(conn, upstream)
+
+
+# LLM gate (spec 閉じ込め 1). The upstream is shared with other tickets and the
+# same router also serves its management API (/models/load, /models/unload), so
+# forwarding raw bytes would let the model change what every other user gets.
+# The outer side (outside the namespaces) parses each request and forwards only
+# GET <prefix>/models and POST <prefix>/chat/completions whose JSON body names
+# the run's model; anything else is answered 403 here. One request per
+# connection: the request is rewritten with "Connection: close" and nothing the
+# client sends after it is forwarded (no pipelining / keep-alive smuggling).
+LLM_HEAD_MAX = 64 * 1024
+LLM_BODY_MAX = 32 * 1024 * 1024
+LLM_READ_TIMEOUT = 120
+HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "upgrade", "te", "trailer",
+               "transfer-encoding", "expect", "proxy-authorization", "content-length"}
+TOKEN_CHARS = set("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+class LlmDenied(Exception):
+    pass
+
+
+def llm_allowed(prefix):
+    return {("GET", prefix + "/models"): False, ("POST", prefix + "/chat/completions"): True}
+
+
+def llm_read_request(conn):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        if len(buf) > LLM_HEAD_MAX:
+            raise LlmDenied("head-too-large")
+        chunk = conn.recv(65536)
+        if not chunk:
+            raise LlmDenied("incomplete-head")
+        buf += chunk
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    if len(head) > LLM_HEAD_MAX:
+        raise LlmDenied("head-too-large")
+    return head, rest
+
+
+def llm_gate_request(head, rest, recv, prefix, model):
+    """The bytes to send upstream for one client request, or LlmDenied."""
+    if b"\n" in head.replace(b"\r\n", b"") or b"\r" in head.replace(b"\r\n", b"") or b"\0" in head:
+        raise LlmDenied("bad-line-ending")
+    lines = head.decode("latin-1").split("\r\n")
+    parts = lines[0].split(" ")
+    if len(parts) != 3 or parts[2] not in ("HTTP/1.1", "HTTP/1.0"):
+        raise LlmDenied("bad-request-line")
+    method, target, _ = parts
+    needs_body = llm_allowed(prefix).get((method, target))
+    if needs_body is None:
+        raise LlmDenied("not-allowed %s %s" % (method, target[:200]))
+    headers = []
+    lengths = []
+    for line in lines[1:]:
+        name, sep, value = line.partition(":")
+        if not sep or not name or not set(name) <= TOKEN_CHARS:
+            raise LlmDenied("bad-header")
+        lname = name.lower()
+        if lname == "transfer-encoding":
+            raise LlmDenied("transfer-encoding")
+        if lname == "expect":
+            raise LlmDenied("expect")
+        if lname == "content-length":
+            lengths.append(value.strip())
+        if lname not in HOP_HEADERS:
+            headers.append((name, value.strip()))
+    if len(set(lengths)) > 1 or (lengths and not lengths[0].isdigit()):
+        raise LlmDenied("bad-content-length")
+    length = int(lengths[0]) if lengths else 0
+    if not needs_body:
+        if length:
+            raise LlmDenied("unexpected-body")
+        body = b""
+    else:
+        if not lengths or length > LLM_BODY_MAX:
+            raise LlmDenied("bad-content-length")
+        body = rest[:length]
+        while len(body) < length:
+            chunk = recv(min(65536, length - len(body)))
+            if not chunk:
+                raise LlmDenied("short-body")
+            body += chunk
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            raise LlmDenied("body-not-json")
+        if not isinstance(obj, dict) or obj.get("model") != model:
+            raise LlmDenied("model-not-allowed")
+    out = "%s %s HTTP/1.1\r\n" % (method, target)
+    out += "".join("%s: %s\r\n" % h for h in headers)
+    if needs_body:
+        out += "Content-Length: %d\r\n" % length
+    out += "Connection: close\r\n\r\n"
+    return out.encode("latin-1") + body
+
+
+def llm_deny(conn, reason):
+    sys.stderr.write("sandbox-llm-denied: %s\n" % reason)
+    sys.stderr.flush()
+    msg = b"sandbox-llm-denied\n"
+    try:
+        conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n"
+                     b"Connection: close\r\n\r\n%s" % (len(msg), msg))
+    except OSError:
+        pass
+
+
+def close_all(*socks):
+    for s in socks:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def llm_handle(conn, connect, prefix, model):
+    upstream = None
+    try:
+        conn.settimeout(LLM_READ_TIMEOUT)
+        try:
+            head, rest = llm_read_request(conn)
+            request = llm_gate_request(head, rest, conn.recv, prefix, model)
+        except LlmDenied as e:
+            llm_deny(conn, str(e))
+            return
+        except OSError:
+            return
+        try:
+            upstream = connect()
+        except OSError:
+            return
+        conn.settimeout(None)
+        upstream.sendall(request)
+
+        def watch_client():
+            # Whatever the client sends after its one request (EOF or a second
+            # request) ends the exchange; it is never forwarded.
+            try:
+                conn.recv(1)
+            except OSError:
+                pass
+            close_all(upstream)
+        threading.Thread(target=watch_client, daemon=True).start()
+        while True:
+            data = upstream.recv(65536)
+            if not data:
+                break
+            conn.sendall(data)
+    except OSError:
+        pass
+    finally:
+        close_all(conn, *([upstream] if upstream else []))
+
+
+def serve_llm(listener, connect, prefix, model):
+    while True:
+        try:
+            conn, _ = listener.accept()
+        except OSError:
+            return
+        threading.Thread(target=llm_handle, args=(conn, connect, prefix, model), daemon=True).start()
 
 
 SIOCGIFFLAGS = 0x8913
@@ -410,7 +582,8 @@ def run(args):
         s = socket.create_connection((host, port_n), timeout=30)
         s.settimeout(None)
         return s
-    threading.Thread(target=serve, args=(outer, connect_upstream), daemon=True).start()
+    threading.Thread(target=serve_llm, args=(outer, connect_upstream, args.llm_path_prefix, args.llm_model),
+                     daemon=True).start()
     pid1 = int(pid1_text)
     done = threading.Event()
     exceeded = []
@@ -465,6 +638,8 @@ def main(argv):
     p.add_argument("--fs-budget-inodes", type=int, default=50000)
     p.add_argument("--fs-reserve-bytes", type=int, default=0)
     p.add_argument("--fs-reserve-inode-percent", type=int, default=0)
+    p.add_argument("--llm-path-prefix")
+    p.add_argument("--llm-model")
     p.add_argument("--print-seccomp", action="store_true")
     args = p.parse_args(opts)
     if args.print_seccomp:
@@ -472,6 +647,12 @@ def main(argv):
         return 0
     if not cmd or not args.sock or not args.upstream:
         p.error("--sock, --upstream and a command after -- are required")
+    # Without the gate's rules nothing would limit what reaches the shared
+    # upstream, so both are required (fail closed).
+    prefix = args.llm_path_prefix
+    if prefix is None or not args.llm_model or (prefix and not prefix.startswith("/")) \
+            or prefix.endswith("/") or any(c in prefix for c in "?#% \r\n"):
+        p.error("--llm-path-prefix ('' or /path) and --llm-model are required")
     args.cmd = cmd
     return run(args)
 
