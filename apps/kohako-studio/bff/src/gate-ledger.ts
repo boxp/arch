@@ -75,8 +75,12 @@ export function createGateLedger({
   let queue: Promise<unknown> = Promise.resolve()
   /** 会話が今追っている依頼か（追っている run は会話が終了を確かめる。裏の照会はしない）。 */
   let tracked: (ref: GateRef) => boolean = () => false
-  /** 書き込み待ち・受付の途中にある Even の発言の数（会話と受付番号ごと、メモリだけ）。0 になるまで行を外さない。 */
-  const claims = new Map<string, number>()
+  /**
+   * 書き込み待ち・受付の途中にある Even の発言の数（会話と受付番号ごと、メモリだけ）。0 になるまで行を外さない。
+   * pre: 重なった要求の最初の 1 件が始まった時に、その行が台帳に既にあったか。既にあった行（前の起動から戻した行・
+   * 先に受け付けた依頼の行）は、この重なりの誰が失敗・拒否されても消さない（消すのは終了の確認・次の承認・期限だけ）。
+   */
+  const claims = new Map<string, { n: number; pre: boolean }>()
   const claimKey = (kind: GateKind, ref: GateRef) => `${kind} ${ref.conv} ${ref.requestId}`
   const probing = new Set<string>()
   /** いまの台帳をファイルに置き換える。置き換えが終わったら true（呼ぶ側が送る前に待つ）。 */
@@ -187,35 +191,42 @@ export function createGateLedger({
       rows.push(row)
       const ok = await write()
       // 書けなかった行は外す。ただし同じ行に重なった Even の発言が残っていれば、その要求に任せる。
-      if (!ok && !claims.get(claimKey(row.kind, row))) rows = rows.filter((r) => r !== row)
+      if (!ok && !claims.get(claimKey(row.kind, row))?.n) rows = rows.filter((r) => r !== row)
       return ok
     },
     /**
      * Even の発言の受付の始まり: 行を置くか共有し（add と同じ）、重なった要求の数を数える。true なら必ず unclaim で終える。
      * 書けなければ自分の分をここで終える。その時も keep()（その依頼を会話が受け付けたか）が true なら行は外さない
      * （先に書けて受け付けられた同じ受付番号の依頼の行を、後から重なって書き込みに失敗した要求が消さない）。
+     * 始まった時に台帳に既にあった行は、keep() に関わらず外さない（会話の記録が残らなかった依頼の行を再送が消さない）。
      */
     async claim(row: GateRow, keep: () => boolean) {
       const key = claimKey(row.kind, row)
-      claims.set(key, (claims.get(key) ?? 0) + 1)
+      const cur = claims.get(key)
+      if (cur) cur.n += 1
+      else claims.set(key, { n: 1, pre: rows.some((r) => r.kind === row.kind && same(r, row)) })
       const ok = await ledger.add(row)
       if (!ok) ledger.unclaim(row.kind, row, keep)
       return ok
     },
     /**
-     * 受付の終わり。重なった要求が全部終わり、keep()（その依頼を会話が受け付けたか）が false の時だけ行を外す。
-     * 後から断られた要求が、先に受け付けた依頼の行を消さない。
+     * 受付の終わり。行を外すのは、重なった要求が全部終わり、行がこの重なりで新しく置いたもので（始まる前の台帳に
+     * 無かった）、keep()（その依頼を会話が受け付けたか）が false の時だけ。それ以外は残す（閉じたまま）。
+     * 後から断られた要求や書き込みに失敗した再送が、先に受け付けた依頼・前の起動から戻した依頼の行を消さない。
      */
     unclaim(kind: GateKind, ref: GateRef, keep: () => boolean) {
       const key = claimKey(kind, ref)
-      const left = (claims.get(key) ?? 1) - 1
-      if (left > 0) return void claims.set(key, left)
+      const cur = claims.get(key)
+      if (cur && cur.n > 1) {
+        cur.n -= 1
+        return
+      }
       claims.delete(key)
-      if (!keep()) drop((r) => r.kind === kind && same(r, ref))
+      if (!cur?.pre && !keep()) drop((r) => r.kind === kind && same(r, ref))
     },
     /** 書き込み待ち・受付の途中の Even の発言があるか（会話をまたいで受付番号を重ねない判定に使う）。 */
     claimed(kind: GateKind, ref: GateRef) {
-      return (claims.get(claimKey(kind, ref)) ?? 0) > 0
+      return (claims.get(claimKey(kind, ref))?.n ?? 0) > 0
     },
     /** run id が分かった（期限を run id のある行の長さに延ばす）。 */
     setRun(kind: GateKind, ref: GateRef, runId: string) {

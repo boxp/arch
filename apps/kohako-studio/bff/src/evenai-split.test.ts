@@ -1023,3 +1023,33 @@ it('keeps the Even hold of an accepted request when a later overlapping write of
   await ledger.flush()
   await fix()
 })
+
+it('never removes an Even hold that was in the ledger before the resend began, whatever happens to the resend (example 25)', async () => {
+  const { createGateLedger } = await import('./gate-ledger.js')
+  const dir = await tempDir('claim-restored')
+  const t = Date.now()
+  const row = { kind: 'even' as const, conv: 'kohako-web-evenai', requestId: 'evenai-0001', at: t, until: t + 60_000 }
+  const other = { conv: 'kohako-web-evenai', requestId: 'evenai-0002' }
+  // 前の起動で台帳に書けたが、会話の記録は残らなかった Even 依頼（Hermes は受理済みで run は続いている）。
+  const first = createGateLedger({ store: dir, now: Date.now, probeMs: 0 })
+  await first.open()
+  expect(await first.add(row)).toBe(true)
+  await first.flush()
+  const ledger = createGateLedger({ store: dir, now: Date.now, probeMs: 0 })
+  await ledger.open()
+  // (a) 同じ受付番号の再送の書き込みが失敗しても、会話が受け付けていなくても、元からある行は消さない。
+  const fix = await breakLedger(dir)
+  expect(await ledger.claim(row, () => false)).toBe(false)
+  expect(ledger.held('even', other)).toBe(true)
+  await ledger.flush()
+  await fix()
+  // (b) 書けた再送が会話に断られて（busy・内容違い）受付を終えても、元からある行は消さない。
+  expect(await ledger.claim(row, () => false)).toBe(true)
+  ledger.unclaim('even', row, () => false)
+  expect(ledger.held('even', other)).toBe(true)
+  await ledger.flush()
+  // 消すのは終了の確認か期限だけ。
+  ledger.ended(row.conv, row.requestId)
+  expect(ledger.held('even', other)).toBe(false)
+  await ledger.flush()
+})
