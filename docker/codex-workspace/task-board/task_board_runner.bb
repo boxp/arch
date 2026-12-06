@@ -6540,6 +6540,8 @@
        (assoc result :bytes (if (fs/exists? patch-path) (fs/size patch-path) 0))
        (do (fs/delete-if-exists patch-path) result)))))
 
+(def localllm-coder-runner-source-path (str (fs/canonicalize *file*)))
+
 (defn localllm-coder-reset-after?
   "spec 閉じ込め 7: the worktree goes back to the base only once the patch was
   written; every other outcome keeps the model's work where it is."
@@ -6556,7 +6558,7 @@
              :let [git (fn [& args] @(p/process (into ["git" "-C" path] args) {:out :string :err :string}))
                    base (get base-shas path "HEAD")
                    steps [(localllm-coder-run-child! (localllm-coder-limited ["git" "-c" "core.fsmonitor=false" "reset" "-q" "--hard" base]) {:dir path})
-                          (localllm-coder-run-child! (localllm-coder-limited ["git" "-c" "core.fsmonitor=false" "clean" "-q" "-ffdx"]) {:dir path})]
+                          (localllm-coder-run-child! (localllm-coder-limited ["git" "-c" "core.fsmonitor=false" "clean" "-q" "-ffd"]) {:dir path})]
                    branch (str/trim (:out (git "symbolic-ref" "-q" "HEAD")))
                    logs (cons "logs/HEAD" (when-not (str/blank? branch) [(str "logs/" branch)]))
                    truncated? (every? (fn [log]
@@ -6567,13 +6569,11 @@
                                       logs)]]
          {:repo repo :ok? (and truncated? (every? #(zero? (:exit %)) steps))})))
 
-;; BOXP-1093 spec 閉じ込め 6 (後処理): ignored files never go into the patch or
-;; the commit, so the model's build output is removed before the runner writes
-;; the patch / git objects (codex review P0: `clean -fd` left it).
-(defn localllm-coder-drop-ignored! [workspace]
-  (vec (for [{:keys [repo path]} (:repo-worktrees workspace) :when path
-             :let [r (localllm-coder-run-child! (localllm-coder-limited ["git" "-c" "core.fsmonitor=false" "clean" "-q" "-ffdX"]) {:dir path})]]
-         {:repo repo :ok? (zero? (:exit r))})))
+;; BOXP-1093 spec 閉じ込め 7 (codex review P0): the runner never deletes ignored
+;; files. They are not in the patch or the commit, and a log the model's tests
+;; wrote only there may be the sole copy of a diagnosis; their room is inside
+;; the start budget, and the workspace pruner keeps a run workspace holding
+;; unknown ignored files, as for the other routes.
 
 ;; Continuation (BOXP-367 codex review): every run starts from a fresh
 ;; worktree and the change only lives in the run dir patch, so a later run of
@@ -7219,14 +7219,13 @@
           _ (doseq [f [events-path stderr-path]] (localllm-coder-truncate-file! f 1048576))
           fallback? (or (empty? (:models-seen parsed))
                         (boolean (some #(not= model %) (:models-seen parsed))))
-          ;; BOXP-1093 spec 閉じ込め 6 (後処理): once the sandbox is empty, what the
-          ;; model left on the shared volume is removed or bounded before the
-          ;; runner writes anything: pr.md is read, home / tmp deleted, its logs
-          ;; cut to 1 MiB and ignored build output cleaned from the worktrees.
+          ;; BOXP-1093 spec 閉じ込め 6 (後処理): once the sandbox is empty, pr.md is
+          ;; read, home / tmp deleted and its logs cut to 1 MiB. Files in the
+          ;; worktrees, ignored ones included, stay as the model left them
+          ;; (spec 閉じ込め 7: the runner never deletes ignored files).
           pr-md (when (and (:ok? sandbox-empty) (not fs-stop)) (localllm-coder-read-pr-md (fs/path home "pr.md")))
           _ (when (:ok? sandbox-empty)
-              (doseq [d [home tmp]] (try (fs/delete-tree d) (catch Exception _ nil)))
-              (localllm-coder-drop-ignored! workspace))
+              (doseq [d [home tmp]] (try (fs/delete-tree d) (catch Exception _ nil))))
           ;; No patch when the restore failed, so the next run still picks the
           ;; earlier complete patch instead of this run's partial state.
           ;; spec 閉じ込め 7: bounded children write the patch; the room for it and
@@ -7267,7 +7266,7 @@
                          (= "owner-acceptance" result)
                          (localllm-coder-publish-message (:last-message parsed) publish (str patch-path))
                          :else (:last-message parsed))
-          ;; Back to the base (tracked, untracked and ignored files, nested repos)
+          ;; Back to the base (tracked and untracked files, nested repos; ignored files stay)
           ;; only once the patch in the run dir holds the work (spec 閉じ込め 7).
           cleanup (when (localllm-coder-reset-after? {:sandbox-empty sandbox-empty :patch patch})
                     (localllm-coder-reset! workspace base-shas))
@@ -18416,40 +18415,34 @@
                   (str/includes? (:out (git "log" "-g" "--format=%H" "HEAD")) model-sha)
                   (boolean (re-find #"\+b" (slurp patch)))])
                [[{:repo "t/r" :ok? true}] "" true false true]]
-              ;; BOXP-1093 spec 閉じ込め 6 (後処理): ignored build output, nested
-              ;; repos and untracked files of the model never stay on the volume.
-              ["coder reset removes ignored output and nested repos"
+              ;; BOXP-1093 spec 閉じ込め 7 (codex review P0): the reset after the
+              ;; patch removes the model's untracked files and nested repos (they
+              ;; are in the patch) but never ignored files: a log the tests wrote
+              ;; only there (e.g. *.log) can be the sole copy of a diagnosis.
+              ["coder reset keeps ignored files and removes nested repos and untracked files"
                (let [repo (str (fs/create-temp-dir))
                      git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
                      _ (git "init" "-q")
-                     _ (spit (str (fs/path repo ".gitignore")) "build/\n")
+                     _ (spit (str (fs/path repo ".gitignore")) "build/\n*.log\n")
                      _ (git "add" ".gitignore")
                      _ (git "commit" "-q" "-m" "init")
                      ws {:repo-worktrees [{:repo "t/r" :path repo}]}
                      bases (localllm-coder-base-shas ws)
                      _ (fs/create-dirs (fs/path repo "build"))
                      _ (spit (str (fs/path repo "build" "big.bin")) "x")
+                     _ (spit (str (fs/path repo "flaky.log")) "once")
                      _ (fs/create-dirs (fs/path repo "nested"))
                      _ @(p/process ["git" "-C" (str (fs/path repo "nested")) "init" "-q"])
                      _ (spit (str (fs/path repo "nested" "n.txt")) "n")
                      _ (spit (str (fs/path repo "u.txt")) "u")
                      r (localllm-coder-reset! ws bases)]
-                 [r (mapv #(fs/exists? (fs/path repo %)) ["build" "nested" "u.txt" ".gitignore"])])
-               [[{:repo "t/r" :ok? true}] [false false false true]]]
-              ["coder drop-ignored keeps commit candidates and removes ignored output"
-               (let [repo (str (fs/create-temp-dir))
-                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
-                     _ (git "init" "-q")
-                     _ (spit (str (fs/path repo ".gitignore")) "build/\n")
-                     _ (git "add" ".gitignore")
-                     _ (git "commit" "-q" "-m" "init")
-                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
-                     _ (fs/create-dirs (fs/path repo "build"))
-                     _ (spit (str (fs/path repo "build" "big.bin")) "x")
-                     _ (spit (str (fs/path repo "u.txt")) "u")
-                     r (localllm-coder-drop-ignored! ws)]
-                 [r (mapv #(fs/exists? (fs/path repo %)) ["build" "u.txt"])])
-               [[{:repo "t/r" :ok? true}] [false true]]]
+                 [r (mapv #(fs/exists? (fs/path repo %)) ["build/big.bin" "flaky.log" "nested" "u.txt" ".gitignore"])
+                  (let [f (str (fs/path repo "flaky.log"))] (when (fs/exists? f) (slurp f)))])
+               [[{:repo "t/r" :ok? true}] [true true false false true] "once"]]
+              ["coder runner never cleans ignored files (no git clean -x / -X)"
+               (let [src (slurp localllm-coder-runner-source-path)]
+                 (boolean (re-find #"\"clean\" \"-q\" \"-ff?d[xX]\"" src)))
+               false]
               ;; spec 閉じ込め 7 (BOXP-1096 案 B'): the runner never reads model
               ;; bytes of unknown size. The patch is written by a bounded child
               ;; straight into the file; past the limit nothing is kept and the
