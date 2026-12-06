@@ -1,7 +1,7 @@
 #!/usr/bin/env bb
 ;; Tests the switch of the PR plan to the plan roles that only the current CI can assume
 ;; (BOXP-991 TD-05, plan A, stage P2). Expected values come from the spec (Obsidian
-;; Projects/arch-required-ci-migration/spec.md section 13.1, rules B1-B5, examples U1-U10; U11 went away with tailscale-wif-plan.yaml in BOXP-1081),
+;; Projects/arch-required-ci-migration/spec.md section 13.1, rules B1-B5, examples U1-U10; U11 and the terraform/tailscale/** group went away in BOXP-1081),
 ;; not from the implementation.
 ;; Usage: bb tests/plan-file-s3/test-plan-role-switch.bb [path/to/repo]
 (require '[clj-yaml.core :as yaml]
@@ -49,7 +49,7 @@
 (def root (yaml/parse-string (slurp (path "tfaction-root.yaml"))))
 (def groups (into {} (map (juxt :working_directory identity) (:target_groups root))))
 (def want-groups ["terraform/aws/**" "terraform/cloudflare/**" "terraform/github/**"
-                  "terraform/tailscale/**" "terraform/google/**"])
+                  "terraform/google/**"])
 (check "U6" (= (set want-groups) (set (keys groups)))
        (str "the target groups are " want-groups))
 (doseq [wd want-groups
