@@ -49,7 +49,7 @@
 (def root (yaml/parse-string (slurp (path "tfaction-root.yaml"))))
 (def groups (into {} (map (juxt :working_directory identity) (:target_groups root))))
 (def want-groups ["terraform/aws/**" "terraform/cloudflare/**" "terraform/github/**"
-                  "terraform/google/**"])
+                  "terraform/tailscale/**" "terraform/google/**"])
 (check "U6" (= (set want-groups) (set (keys groups)))
        (str "the target groups are " want-groups))
 (doseq [wd want-groups
