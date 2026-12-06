@@ -356,3 +356,78 @@ jobs:
           echo "TAILSCALE_WIF_CI_PLAN_CLIENT_ID (not secret, decision=${DECISION}): \`${client_id}\`" | tee -a "$GITHUB_STEP_SUMMARY"
         env:
           DECISION: ${{ steps.check.outputs.decision }}
+
+  # BOXP-1081 CD-03 (spec section 14). TEMPORARY: remove this job with terraform/tailscale/lolice.
+  # Retires the resources of terraform/tailscale/lolice once, without a PR plan (the plan
+  # of that target stays paused, section 8) and without showing anything terraform prints.
+  # It acts only when the push changes the marker file; the tailnet policy file is kept
+  # and the apply identity (the credential of this job) is destroyed last.
+  tailscale-lolice-retire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.repository == 'boxp/arch' && github.ref == 'refs/heads/main'
+    env:
+      WORKING_DIR: terraform/tailscale/lolice
+      MARKER: .github/tailscale-lolice-retire.marker
+      TF_IN_AUTOMATION: 'true'
+      TF_INPUT: 'false'
+      TF_LOG: 'OFF'
+      # The existing apply trust credential (push to main, apply.yaml only).
+      TAILSCALE_OAUTH_CLIENT_ID: ${{ vars.TAILSCALE_WIF_APPLY_CLIENT_ID }}
+      TAILSCALE_AUDIENCE: ${{ vars.TAILSCALE_WIF_APPLY_CLIENT_ID != '' && format('api.tailscale.com/{0}', vars.TAILSCALE_WIF_APPLY_CLIENT_ID) || '' }}
+    permissions:
+      id-token: write # For OIDC (AWS state backend and Tailscale WIF)
+      contents: read # To checkout this repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # T1 compares github.event.before with github.sha.
+          fetch-depth: 0
+
+      # T1: no credential or Terraform step runs unless this push changes the marker.
+      - name: Run only when the push changes the marker
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=false
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && ! "$BEFORE" =~ ^0+$ ]]; then
+            changed="$(git diff --name-only --diff-filter=AM "$BEFORE" "$AFTER" -- "$MARKER")"
+            if [[ "$changed" == "$MARKER" ]]; then run=true; fi
+          fi
+          echo "run=${run}" >>"$GITHUB_OUTPUT"
+          echo "run=${run}"
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+
+      - name: Test the retire script
+        if: steps.gate.outputs.run == 'true'
+        run: .github/scripts/test-tailscale-lolice-retire.sh
+
+      - uses: aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047 # v4.1.2
+        if: steps.gate.outputs.run == 'true'
+        with:
+          aqua_version: v2.66.1
+          working_directory: ${{ env.WORKING_DIR }}
+        env:
+          AQUA_GITHUB_TOKEN: ${{ github.token }}
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        if: steps.gate.outputs.run == 'true'
+        with:
+          # Same role as terraform_apply_config of terraform/tailscale/** in tfaction-root.yaml.
+          role-to-assume: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_apply
+          role-session-name: tailscale-lolice-retire-${{ github.run_id }}
+          aws-region: ap-northeast-1
+
+      - name: Retire the resources
+        if: steps.gate.outputs.run == 'true'
+        working-directory: ${{ env.WORKING_DIR }}
+        # bash -eo pipefail: a failure must fail this step through tee.
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TAILSCALE_OAUTH_CLIENT_ID"
+          "${GITHUB_WORKSPACE}/.github/scripts/tailscale-lolice-retire.sh" | tee -a "$GITHUB_STEP_SUMMARY"
