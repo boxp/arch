@@ -76,6 +76,20 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "k8s_tunnel" {
         }
       },
       {
+        # BOXP-1078 (codex_drive_backup.tf, temporary): production Drive backup
+        # consent page (drive.file + restic key confirmation).
+        # cloudflared requires this application's Access JWT.
+        hostname = local.codex_drive_backup_hostname
+        service  = "http://consent.codex-drive-backup.svc.cluster.local:8081"
+        origin_request = {
+          access = {
+            required  = true
+            team_name = local.zero_trust_team_name
+            aud_tag   = [cloudflare_zero_trust_access_application.codex_drive_backup.aud]
+          }
+        }
+      },
+      {
         service = "http_status:404"
       },
     ]
