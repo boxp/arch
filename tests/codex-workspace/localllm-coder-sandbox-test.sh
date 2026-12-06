@@ -256,6 +256,48 @@ check "gate: bare LF in the head refused" yes "$(gval bare_lf)"
 check "gate: upstream never saw a management or other-model request" no "$(grep -Eq 'unload|/models/load|other|/health|DELETE|\?x=1' "$tmp/llm.log" && echo yes || echo no)"
 check "gate: upstream saw exactly one chat request" 1 "$(grep -c '^POST /v1/chat/completions ' "$tmp/llm.log")"
 check "gate: refusals are logged outside the sandbox" yes "$(grep -q sandbox-llm-denied "$tmp/gate.err" && echo yes || echo no)"
+# spec 閉じ込め 7 (BOXP-1096 案 B'): the gate holds at most 4 connections (more
+# are closed unread) and bodies of at most 8 MiB, so its memory is bounded.
+cat >"$tmp/probe/connlimit.py" <<'PY'
+import socket, time
+held = [socket.create_connection(("127.0.0.1", 18080), timeout=5) for _ in range(64)]
+time.sleep(1)
+closed = 0
+for s in held:
+    s.settimeout(0.2)
+    try:
+        if s.recv(1) == b"":
+            closed += 1
+    except socket.timeout:
+        pass
+    except OSError:
+        closed += 1
+for s in held:
+    s.close()
+time.sleep(1)
+s = socket.create_connection(("127.0.0.1", 18080), timeout=10)
+s.sendall(b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n")
+data = b""
+while True:
+    c = s.recv(65536)
+    if not c:
+        break
+    data += c
+print("closed=%d after=%s" % (closed, b"upstream-ok" in data))
+PY
+cat >"$tmp/probe/bodylimit.py" <<'PY'
+import socket, sys
+n = int(sys.argv[1])
+s = socket.create_connection(("127.0.0.1", 18080), timeout=10)
+s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % n)
+print(s.recv(65536).split(b"\r\n")[0].decode())
+PY
+limit_out="$(env -i PATH=/usr/bin:/bin python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m \
+  --rw "$tmp/ws" --rx /usr --rx /etc --ro /proc --ro "$tmp/probe" -- /usr/bin/bash -c "python3 -I $tmp/probe/connlimit.py; python3 -I $tmp/probe/bodylimit.py 8388609" 2>"$tmp/limit.err")"
+echo "$limit_out"
+check "gate: connections over 4 are closed unread" "closed=60 after=True" "$(head -1 <<<"$limit_out")"
+check "gate: body over 8 MiB refused" "HTTP/1.1 403 Forbidden" "$(sed -n 2p <<<"$limit_out")"
+check "gate: over-limit connections are logged" yes "$(grep -q 'sandbox-llm-denied: too-many-connections' "$tmp/limit.err" && echo yes || echo no)"
 check "missing gate options: helper refuses" yes "$(python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --rw "$tmp/ws" --rx /usr -- /usr/bin/touch "$tmp/ws/nogate" >/dev/null 2>&1 && echo no || echo yes)"
 check "missing gate options: command not run" no "$([[ -e $tmp/ws/nogate ]] && echo yes || echo no)"
 
@@ -310,6 +352,14 @@ set -e
 check "no headroom: helper refuses" 125 "$rc"
 check "no headroom: command not run" no "$([[ -e $tmp/fsws/ran ]] && echo yes || echo no)"
 check "no headroom: reason" yes "$(grep -q sandbox-fs-headroom-low "$tmp/st4.err" && echo yes || echo no)"
+
+# The runner's post-processing inodes (absolute) are part of the reserve (spec 閉じ込め 6 後処理).
+set +e
+fs_run "$tmp/st4i" --fs-reserve-inodes $((1 << 60)) -- /usr/bin/touch "$tmp/fsws/ran" 2>"$tmp/st4i.err"
+rc=$?
+set -e
+check "no inode headroom for post-processing: helper refuses" 125 "$rc"
+check "no inode headroom for post-processing: command not run" no "$([[ -e $tmp/fsws/ran ]] && echo yes || echo no)"
 
 set +e
 fs_run "$tmp/st5" -- /usr/bin/bash -c "head -c $mib /dev/zero > $tmp/fsws/small"

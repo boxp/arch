@@ -189,7 +189,11 @@ def serve(listener, connect):
 # connection: the request is rewritten with "Connection: close" and nothing the
 # client sends after it is forwarded (no pipelining / keep-alive smuggling).
 LLM_HEAD_MAX = 64 * 1024
-LLM_BODY_MAX = 32 * 1024 * 1024
+# BOXP-1096 案 B': the helper runs in the runner's memory limit, so it holds at
+# most LLM_CONN_MAX connections (more are closed unread) with bodies of at most
+# LLM_BODY_MAX each: its peak memory is a constant times their product.
+LLM_BODY_MAX = 8 * 1024 * 1024
+LLM_CONN_MAX = 4
 LLM_READ_TIMEOUT = 120
 HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "upgrade", "te", "trailer",
                "transfer-encoding", "expect", "proxy-authorization", "content-length"}
@@ -256,12 +260,18 @@ def llm_gate_request(head, rest, recv, prefix, model):
     else:
         if not lengths or length > LLM_BODY_MAX:
             raise LlmDenied("bad-content-length")
-        body = rest[:length]
-        while len(body) < length:
-            chunk = recv(min(65536, length - len(body)))
+        if len(rest) > length:
+            rest = rest[:length]
+        body = bytearray(length)
+        body[:len(rest)] = rest
+        got = len(rest)
+        while got < length:
+            chunk = recv(min(65536, length - got))
             if not chunk:
                 raise LlmDenied("short-body")
-            body += chunk
+            body[got:got + len(chunk)] = chunk
+            got += len(chunk)
+        body = bytes(body)
         try:
             obj = json.loads(body)
         except ValueError:
@@ -339,12 +349,25 @@ def llm_handle(conn, connect, prefix, model):
 
 
 def serve_llm(listener, connect, prefix, model):
+    slots = threading.BoundedSemaphore(LLM_CONN_MAX)
+
+    def handle(conn):
+        try:
+            llm_handle(conn, connect, prefix, model)
+        finally:
+            slots.release()
     while True:
         try:
             conn, _ = listener.accept()
         except OSError:
             return
-        threading.Thread(target=llm_handle, args=(conn, connect, prefix, model), daemon=True).start()
+        if not slots.acquire(blocking=False):
+            # Over the limit: closed without reading (spec 閉じ込め 7).
+            sys.stderr.write("sandbox-llm-denied: too-many-connections\n")
+            sys.stderr.flush()
+            close_all(conn)
+            continue
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
 
 SIOCGIFFLAGS = 0x8913
@@ -458,7 +481,9 @@ def fs_free(st):
 
 
 def inode_reserve(args, st):
-    return st.f_files * args.fs_reserve_inode_percent // 100
+    # Percent of the volume plus an absolute part (the runner's post-processing:
+    # git objects of its commit, reserved before the start).
+    return st.f_files * args.fs_reserve_inode_percent // 100 + args.fs_reserve_inodes
 
 
 def fs_headroom_problem(args, baseline):
@@ -498,7 +523,7 @@ def run(args):
     host, _, port = args.upstream.rpartition(":")
     if not host or not port.isdigit():
         raise SystemExit("sandbox-bad-upstream")
-    if min(args.fs_budget_bytes, args.fs_budget_inodes) <= 0 or min(args.fs_reserve_bytes, args.fs_reserve_inode_percent) < 0:
+    if min(args.fs_budget_bytes, args.fs_budget_inodes) <= 0 or min(args.fs_reserve_bytes, args.fs_reserve_inode_percent, args.fs_reserve_inodes) < 0:
         raise SystemExit("sandbox-bad-fs-budget")
     for d in args.rw + args.ro + args.rx + args.fs_watch:
         if not os.path.isabs(d) or not os.path.isdir(d):
@@ -638,6 +663,7 @@ def main(argv):
     p.add_argument("--fs-budget-inodes", type=int, default=50000)
     p.add_argument("--fs-reserve-bytes", type=int, default=0)
     p.add_argument("--fs-reserve-inode-percent", type=int, default=0)
+    p.add_argument("--fs-reserve-inodes", type=int, default=0)
     p.add_argument("--llm-path-prefix")
     p.add_argument("--llm-model")
     p.add_argument("--print-seccomp", action="store_true")
