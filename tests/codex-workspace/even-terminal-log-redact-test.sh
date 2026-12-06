@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # BOXP-1014: checks docker/codex-workspace/even-terminal-log-redact.sh against
 # the examples in the spec (vault Projects/codex-workspace-even-terminal-log-redaction/spec.md)
-# and against the real start banner of even-terminal 0.10.5 (fixture, fake token).
+# and against the real start banners of even-terminal 0.10.5 and 0.20.1 (fixtures, fake token).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 filter="${EVEN_TERMINAL_LOG_REDACT:-${root}/docker/codex-workspace/even-terminal-log-redact.sh}"
-fixture="${root}/tests/codex-workspace/fixtures/even-terminal-0.10.5-banner.txt"
 fixture_token="deadbeefcafebabe0123456789abcdef0011223344556677"
 failures=0
 
@@ -34,31 +33,35 @@ check "ordinary line is kept" "[server] listening on 3456" "[server] listening o
 check "empty line is kept" "" ""
 check "already redacted http log is kept" "GET /?token=REDACTED 200" "GET /?token=<redacted> 200"
 
-# Real banner of even-terminal 0.10.5 (printServerBanner with a fake token).
-if [[ ! -s "${fixture}" ]] || ! grep -q "${fixture_token}" "${fixture}"; then
-  echo "FAIL: fixture missing or without the fake token"
-  failures=$((failures + 1))
-else
+# Real start banners (fake token): 0.10.5 printServerBanner and, since
+# BOXP-1071, 0.20.1 formatBanner + formatPairing.
+for version in 0.10.5 0.20.1; do
+  fixture="${root}/tests/codex-workspace/fixtures/even-terminal-${version}-banner.txt"
+  if [[ ! -s "${fixture}" ]] || ! grep -q "${fixture_token}" "${fixture}"; then
+    echo "FAIL: ${version} fixture missing or without the fake token"
+    failures=$((failures + 1))
+    continue
+  fi
   out="$("${filter}" <"${fixture}")" || out=""
   if grep -q "${fixture_token}" <<<"${out}" || grep -q "${fixture_token:0:8}" <<<"${out}" || grep -q "${fixture_token: -4}" <<<"${out}"; then
-    echo "FAIL: real banner: token (or its first 8 / last 4 characters) still present"
+    echo "FAIL: ${version} banner: token (or its first 8 / last 4 characters) still present"
     failures=$((failures + 1))
   else
-    echo "ok: real banner hides the full, shortened and URL token"
+    echo "ok: ${version} banner hides the full, shortened and URL token"
   fi
   if LC_ALL=C grep -qE '^[[:space:]]*(▀|▄|█)((▀|▄|█)|[[:space:]])*$' <<<"${out}"; then
-    echo "FAIL: real banner: a QR-only line is still present"
+    echo "FAIL: ${version} banner: a QR-only line is still present"
     failures=$((failures + 1))
   else
-    echo "ok: real banner has no QR-only line"
+    echo "ok: ${version} banner has no QR-only line"
   fi
-  if ! grep -q "Even Terminal v0.10.5" <<<"${out}"; then
-    echo "FAIL: real banner: version line lost"
+  if ! grep -q "Even Terminal v${version}" <<<"${out}"; then
+    echo "FAIL: ${version} banner: version line lost"
     failures=$((failures + 1))
   else
-    echo "ok: real banner keeps the version line"
+    echo "ok: ${version} banner keeps the version line"
   fi
-fi
+done
 
 if ((failures > 0)); then
   echo "${failures} check(s) failed"

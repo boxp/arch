@@ -6,7 +6,7 @@ ARG CLAUDE_CODE_VERSION=2.1.335
 # BOXP-735: official Grok Build CLI (xai-security). Used only for the Owner's device-code
 # login on codex-auth and the isolated X read check; never with XAI_API_KEY.
 ARG GROK_CLI_VERSION=1.0.102
-ARG EVEN_TERMINAL_VERSION=0.10.5
+ARG EVEN_TERMINAL_VERSION=0.20.1
 ARG PI_AGENT_VERSION=1.7.0
 ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
 ARG GH_VERSION=2.106.0
@@ -217,6 +217,7 @@ ENV LANG=en_US.UTF-8 \
 
 COPY entrypoint.sh /usr/local/bin/codex-workspace-entrypoint
 COPY even-terminal-log-redact.sh /usr/local/bin/even-terminal-log-redact
+COPY even-terminal-config.sh /usr/local/bin/even-terminal-config
 COPY dotfiles-sync.sh /opt/codex-workspace/dotfiles-sync.sh
 COPY cron/ /opt/codex-workspace/cron/
 # task_board_todos.bb refuses to update a ticket without `mv --exchange` (BOXP-408).
@@ -252,7 +253,7 @@ RUN set -eux; \
     install -m 0644 "$tmp/package/lib/addon-fit.js" "$vendor/addon-fit.js"; \
     chmod 0755 /opt/codex-workspace/auth-gateway/auth_gateway.bb; \
     rm -rf "$tmp"
-RUN chmod 0755 /usr/local/bin/codex-workspace-entrypoint /usr/local/bin/even-terminal-log-redact \
+RUN chmod 0755 /usr/local/bin/codex-workspace-entrypoint /usr/local/bin/even-terminal-log-redact /usr/local/bin/even-terminal-config \
     && chmod 0755 /opt/codex-workspace/dotfiles-sync.sh \
     && find /opt/codex-workspace/cron -type f -name "*.sh" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/cron -type f -name "*.bb" -exec chmod 0755 {} + \
