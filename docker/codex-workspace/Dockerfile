@@ -257,8 +257,10 @@ RUN set -eux; \
     chmod 0755 /opt/codex-workspace/auth-gateway/auth_gateway.bb; \
     rm -rf "$tmp"
 RUN chmod 0755 /usr/local/bin/codex-workspace-entrypoint /usr/local/bin/even-terminal-log-redact /usr/local/bin/even-terminal-config /usr/local/libexec/even-terminal-wrapper \
-    && test "$(readlink -f /usr/local/bin/even-terminal)" = /usr/local/lib/node_modules/@evenrealities/even-terminal/dist/main.js \
-    && ln -sfn /usr/local/libexec/even-terminal-wrapper /usr/local/bin/even-terminal \
+    && test "$(npm root -g)" = /usr/lib/node_modules \
+    && test "$(readlink -f /usr/bin/even-terminal)" = /usr/lib/node_modules/@evenrealities/even-terminal/dist/main.js \
+    && ln -sfn /usr/local/libexec/even-terminal-wrapper /usr/bin/even-terminal \
+    && test "$(command -v even-terminal)" = /usr/bin/even-terminal \
     && chmod 0755 /opt/codex-workspace/dotfiles-sync.sh \
     && find /opt/codex-workspace/cron -type f -name "*.sh" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/cron -type f -name "*.bb" -exec chmod 0755 {} + \

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BOXP-1071: /usr/local/bin/even-terminal in the image. Every invocation uses
+# BOXP-1071: /usr/bin/even-terminal in the image. Every invocation uses
 # ~/.even-terminal/config.v2.json unless the caller names a --config itself.
 # Spec: vault Projects/codex-workspace-even-terminal-config/spec.md
 #
@@ -16,7 +16,7 @@
 # `_claude-hook` is dispatched before option parsing and is passed as is.
 set -euo pipefail
 
-real="${EVEN_TERMINAL_REAL:-/usr/local/lib/node_modules/@evenrealities/even-terminal/dist/main.js}"
+real="${EVEN_TERMINAL_REAL:-/usr/lib/node_modules/@evenrealities/even-terminal/dist/main.js}"
 
 if [[ "${1:-}" == "_claude-hook" || -z "${HOME:-}" ]]; then
   exec "${real}" "$@"
