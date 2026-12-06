@@ -18,7 +18,7 @@ set -euo pipefail
 
 real="${EVEN_TERMINAL_REAL:-/usr/lib/node_modules/@evenrealities/even-terminal/dist/main.js}"
 
-if [[ "${1:-}" == "_claude-hook" || -z "${HOME:-}" ]]; then
+if [[ "${1:-}" == "_claude-hook" ]]; then
   exec "${real}" "$@"
 fi
 for arg in "$@"; do
@@ -26,4 +26,15 @@ for arg in "$@"; do
     exec "${real}" "$@"
   fi
 done
-exec "${real}" --config "${HOME}/.even-terminal/config.v2.json" "$@"
+# Without HOME, Node (os.homedir) falls back to the passwd home, so use the
+# same one; if that is unknown too, do not start (the real binary would pick a
+# home on its own and could migrate the old config.json there).
+home="${HOME:-}"
+if [[ -z "${home}" ]]; then
+  home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+fi
+if [[ -z "${home}" ]]; then
+  echo "even-terminal: cannot determine the home directory (HOME unset and no passwd entry)" >&2
+  exit 1
+fi
+exec "${real}" --config "${home}/.even-terminal/config.v2.json" "$@"

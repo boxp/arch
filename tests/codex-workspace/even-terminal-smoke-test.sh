@@ -149,6 +149,8 @@ fi
 docker exec -u boxp -e HOME=/home/boxp "${container}" even-terminal config port "${PORT}" >/dev/null ||
   fail "even-terminal config port failed"
 docker exec -u boxp -e HOME=/home/boxp "${container}" timeout 10 even-terminal config </dev/null >/dev/null 2>&1 || true
+# Without HOME the wrapper uses the passwd home, as Node does.
+docker exec -u boxp "${container}" env -u HOME timeout 10 even-terminal config </dev/null >/dev/null 2>&1 || true
 [[ "$(docker exec "${container}" sha256sum "${dir}/config.json")" == "${legacy_sum}" ]] ||
   fail "the legacy config.json changed after even-terminal config"
 check_config_files "after even-terminal config"

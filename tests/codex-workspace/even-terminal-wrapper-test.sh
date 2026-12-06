@@ -44,6 +44,27 @@ check "caller --config is kept as is" $'config\n--config\n/tmp/x.json\nport\n1' 
 check "caller --config= is kept as is" $'--config=/tmp/x.json\nconfig' -- --config=/tmp/x.json config
 check "claude hook is passed as is" $'_claude-hook' -- _claude-hook
 
+# HOME unset: same home as Node os.homedir() (passwd entry), via a fake getent.
+bin="${work}/bin"
+mkdir -p "${bin}"
+pwhome="${work}/pwhome"
+printf '#!/usr/bin/env bash\n[[ -n "${FAKE_PW_HOME:-}" ]] || exit 2\nprintf "boxp:x:1000:1000::%%s:/bin/bash\\n" "$FAKE_PW_HOME"\n' >"${bin}/getent"
+chmod 0755 "${bin}/getent"
+check_nohome() {
+  local name="$1" pw="$2" want_rc="$3" expected="$4"
+  shift 5
+  local got rc=0
+  got="$(env -u HOME FAKE_PW_HOME="${pw}" PATH="${bin}:${PATH}" EVEN_TERMINAL_REAL="${fake}" "${wrapper}" "$@" 2>/dev/null)" || rc=$?
+  if [[ "${rc}" == "${want_rc}" && "${got}" == "${expected}" ]]; then
+    echo "ok: ${name}"
+  else
+    echo "FAIL: ${name}: rc=${rc} got [${got//$'\n'/ }] want rc=${want_rc} [${expected//$'\n'/ }]"
+    failures=$((failures + 1))
+  fi
+}
+check_nohome "HOME unset uses passwd home" "${pwhome}" 0 $'--config\n'"${pwhome}/.even-terminal/config.v2.json"$'\nconfig' -- config
+check_nohome "HOME unset without passwd home refuses" "" 1 "" -- config
+
 if ((failures)); then
   echo "${failures} check(s) failed"
   exit 1
