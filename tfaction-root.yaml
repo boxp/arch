@@ -129,26 +129,32 @@ target_groups:
   terraform_command: terraform
   drift_detection:
     enabled: false
+  # BOXP-1114: the GitHub provider token is not a tfaction `secrets` entry (it
+  # would be exported as GITHUB_TOKEN and take the place of the CI App token that
+  # tfcmt and github-comment use). The workflows pass it with
+  # `github_token_for_github_provider`, which sets GITHUB_TOKEN only for the
+  # terraform / tfmigrate commands, and only for targets under terraform/github/:
+  #   plan  : repository secret GH_TOKEN_PLAN (Administration: read)
+  #   apply : environment secret GH_TOKEN_APPLY (Administration: write) of the
+  #           environment below, which only the main branch may deploy to.
+  # The provider reads the token from the environment, so it is not written to
+  # the plan file (which goes to the private S3 bucket, plan_file_s3) or state.
+  # A job with an environment gets the OIDC sub
+  # repo:boxp/arch:environment:github-terraform-apply, which the AWS apply roles
+  # (main ref only) do not trust. Apply uses the dedicated role of
+  # terraform/aws/tfaction/github_apply_role.tf instead: it trusts only that
+  # environment and reaches only the terraform/github/ state and plan files
+  # (BOXP-1114 CD-04). tfmigrate is not supported for these targets.
   terraform_plan_config:
     aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_plan_v2
-    secrets:
-    - env_name: GITHUB_TOKEN
-      secret_name: GH_TOKEN_PLAN
   tfmigrate_plan_config:
     aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_plan_v2
-    secrets:
-    - env_name: GITHUB_TOKEN
-      secret_name: GH_TOKEN_PLAN
   terraform_apply_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_terraform_apply
-    secrets:
-    - env_name: GITHUB_TOKEN
-      secret_name: GH_TOKEN_APPLY
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_GitHub_terraform_apply
+    environment: github-terraform-apply
   tfmigrate_apply_config:
-    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_AWS_tfmigrate_apply
-    secrets:
-    - env_name: GITHUB_TOKEN
-      secret_name: GH_TOKEN_APPLY
+    aws_assume_role_arn: arn:aws:iam::839695154978:role/GitHubActions_Terraform_GitHub_terraform_apply
+    environment: github-terraform-apply
 
 # BOXP-892: Google Cloud の共通基盤（terraform/google/README.md）。
 # 鍵なし（Workload Identity Federation）。apply 用 SA は push:refs/heads/main のときだけ借用可。

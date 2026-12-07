@@ -275,6 +275,8 @@ jobs:
       gh_app_id: ${{secrets.APP_ID}}
       gh_app_private_key: ${{secrets.APP_PRIVATE_KEY}}
       gh_cloudflare_api_token: ${{secrets.CLOUDFLARE_API_TOKEN}}
+      # BOXP-1114: GitHub provider token (read) for the plan of terraform/github/**.
+      gh_token_plan: ${{secrets.GH_TOKEN_PLAN}}
 
   test-ansible:
     uses: ./.github/workflows/test-ansible.yml
