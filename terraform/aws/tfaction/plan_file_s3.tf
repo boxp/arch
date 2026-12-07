@@ -90,7 +90,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "plan_file" {
 resource "aws_s3_bucket_policy" "plan_file" {
   bucket = aws_s3_bucket.plan_file.id
   policy = templatefile("${path.module}/policies/plan_file_bucket_policy.json.tftpl", {
-    bucket         = aws_s3_bucket.plan_file.id
+    bucket = aws_s3_bucket.plan_file.id
     # BOXP-1114: the GitHub settings apply role reads only terraform/github/** plan
     # files (its own identity policy, github_apply_role.tf).
     apply_role_arns = [
