@@ -6,6 +6,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 const [A, B, OUT] = process.argv.slice(2)
+// 前回の連番が残ると ffmpeg が古いコマまで動画に入れるので、空でない出力先は断る。
+if (fs.existsSync(OUT) && fs.readdirSync(OUT).length) throw Error(`出力先が空でない: ${OUT}`)
 const segments = (dir) => {
   const rows = JSON.parse(fs.readFileSync(path.join(dir, 'frames.json'), 'utf8')).rows, out = []
   let key = null
