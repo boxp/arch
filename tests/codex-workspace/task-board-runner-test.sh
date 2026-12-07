@@ -4255,6 +4255,47 @@ test_prune_holds_checkout_over_commit_limit() {
   fi
 }
 
+# BOXP-1093 spec 閉じ込め 7 (2026-12-07 codex review P0): a localllm-coder run
+# publishes only what `git add -A` takes, so a done run of that route holding
+# unknown ignored files (the model's diagnostics) is kept; other routes and
+# regenerable outputs are deleted as before.
+test_prune_holds_localllm_coder_ignored() {
+  local tmp vault state bin source known out old ws co ticket
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  source="${tmp}/source"
+  known="${tmp}/known-shas"
+  out="${tmp}/prune.out"
+  old="20200101T000000Z-00000000-0000-0000-0000-000000000000"
+  ws="${state}/workspaces"
+  mkdir -p "${bin}" "${state}/locks"
+  make_fake_gh "${bin}"
+  make_prune_source_repo "${source}"
+  git -C "${source}" rev-parse HEAD >"${known}"
+  write_board "${vault}" ""
+  for ticket in BOXP-1201 BOXP-1202 BOXP-1203 BOXP-1204; do
+    write_prune_ticket "${vault}" "${ticket}" "done" 2020-01-01
+    co="$(add_prune_run "${state}" "${source}" "${ticket}" "${old}")"
+    printf 'results/\nnode_modules/\n' >>"$(git -C "${co}" rev-parse --git-path info/exclude)"
+    case "${ticket}" in
+      BOXP-1201 | BOXP-1202) mkdir -p "${co}/results" && echo diag >"${co}/results/diag.log" ;;
+      *) mkdir -p "${co}/node_modules" && touch "${co}/node_modules/x" ;;
+    esac
+  done
+  # 1201: localllm-coder route marker, 1203: evidence only; 1202/1204: other routes.
+  mkdir -p "${state}/runs/BOXP-1201/${old}" "${state}/runs/BOXP-1203/${old}"
+  : >"${state}/runs/BOXP-1201/${old}/localllm-coder-route"
+  : >"${state}/runs/BOXP-1203/${old}/localllm-coder.edn"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" || fail "prune failed"
+  [[ -f "${ws}/BOXP-1201/${old}/ghq/github.com/boxp/example/results/diag.log" ]] || fail "localllm-coder diagnostics removed"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1201/${old} reason=localllm-coder-ignored-unknown path=results/$"
+  for ticket in BOXP-1202 BOXP-1203 BOXP-1204; do
+    [[ ! -e "${ws}/${ticket}/${old}" ]] || fail "expected done run deleted: ${ticket}"
+  done
+}
+
 test_prune_inspects_nested_checkouts() {
   local tmp vault state bin source known out old ws co nested ticket
   tmp="$(mktemp -d)"

@@ -6462,11 +6462,21 @@
             (String. bytes java.nio.charset.StandardCharsets/UTF_8)))))
     (catch Exception _ nil)))
 
+(defn localllm-coder-block-size
+  "Allocation unit of the volume holding path (at least 4 KiB)."
+  [path]
+  (max 4096 (try (.getBlockSize (java.nio.file.Files/getFileStore (fs/path path))) (catch Exception _ 4096))))
+
 (defn localllm-coder-change-list!
   "One repo's changed paths (git status, written by a bounded child to tmp-file
   and read only within list-max-bytes). {:ok? true :dirty? :entries :bytes},
-  where :bytes sums the lstat sizes of the changed regular files (the upper
-  bound of the blobs the runner's commit writes), or {:ok? false :category}."
+  where :bytes is the space the runner's `git add` may allocate for their loose
+  objects, or {:ok? false :category}. spec 閉じ込め 7 (2026-12-07 codex review
+  P0): the objects go to the shared volume before the patch size is known, so
+  the bound counts allocated blocks, not logical sizes (48,000 files of 5 KB fit
+  240 MB but take 8 KiB each): per existing entry ceil((size + size/1000 + 64)
+  / block) blocks (zlib worst case and the object header), plus 256 fan-out
+  directories. Nothing is added when this is over the reserved commit room."
   [path tmp-file {:keys [list-max-bytes commit-max-bytes max-entries]}]
   (try
     (let [r (localllm-coder-run-child! (localllm-coder-limited ["git" "-c" "core.fsmonitor=false" "status" "--porcelain=v1" "-z" "-uall" "--no-renames"]
@@ -6480,9 +6490,15 @@
         (let [text (or (localllm-coder-read-small tmp-file list-max-bytes) "")
               names (keep #(when (> (count %) 3) (subs % 3)) (str/split text #"\u0000"))
               entries (count names)
-              bytes (reduce + 0 (map (fn [n] (let [f (fs/path path n)]
-                                               (if (fs/regular-file? f {:nofollow-links true}) (fs/size f) 0)))
-                                     names))]
+              block (localllm-coder-block-size path)
+              blocks (fn [n] (* block (max 1 (quot (+ n (dec block)) block))))
+              bytes (reduce + (if (pos? entries) (* 256 block) 0)
+                            (map (fn [n] (let [f (fs/path path n)]
+                                           (cond (fs/regular-file? f {:nofollow-links true})
+                                                 (let [size (fs/size f)] (blocks (+ size (quot size 1000) 64)))
+                                                 (or (fs/exists? f {:nofollow-links true}) (fs/sym-link? f)) block
+                                                 :else 0)))
+                                 names))]
           (cond
             (> entries max-entries) {:ok? false :category "commit-too-large" :detail (str "entries=" entries " max=" max-entries)}
             (> bytes commit-max-bytes) {:ok? false :category "commit-too-large" :detail (str "bytes=" bytes " max=" commit-max-bytes)}
@@ -6557,6 +6573,22 @@
 ;; workspace is held by the workspace pruner as for the other routes (its size is
 ;; inside the start budget) and the next run starts from a fresh worktree and
 ;; re-applies the patch.
+
+(def localllm-coder-route-marker "localllm-coder-route")
+
+(declare localllm-coder-keep-pr-draft!)
+
+(defn localllm-coder-clean-home!
+  "After the sandbox is empty: moves pr.md out (keep-pr-draft!) and deletes tmp;
+  HOME is deleted only when the draft was moved or there was none (no entry at
+  all). spec 閉じ込め 7 (2026-12-07 codex review P0): a draft that could not
+  be moved (a second hard link, a failed move) keeps HOME as it is."
+  [home tmp run-dir]
+  (let [kept? (localllm-coder-keep-pr-draft! home run-dir)
+        p (fs/path home "pr.md")
+        home-kept? (and (not kept?) (or (fs/exists? p {:nofollow-links true}) (fs/sym-link? p)))]
+    (doseq [d (if home-kept? [tmp] [home tmp])] (try (fs/delete-tree d) (catch Exception _ nil)))
+    {:kept? kept? :home-kept? home-kept?}))
 
 (defn localllm-coder-keep-pr-draft!
   "Moves the run-local home's pr.md to run-dir/pr-draft.md without reading it,
@@ -6824,19 +6856,27 @@
              [path (localllm-coder-read-small f 4096)])))
 
 (defn localllm-coder-git-file-restore!
-  "Returns the repos whose `.git` changed; each is put back first."
-  [workspace snapshot]
-  (vec (for [{:keys [repo path]} (:repo-worktrees workspace) :when path
+  "Returns the repos whose `.git` changed; each is put back first. spec 閉じ込め
+  7「成果を消さない」(2026-12-07 codex review P0): whatever stands at `.git`
+  (a directory with the model's own commits, a large file, a link) is never
+  deleted but renamed into keep-dir/tampered-git/<n>-<repo> (same volume, no
+  copy). When that rename fails nothing is put back and the entry is
+  \"preserve-failed:<repo>\": the caller then runs no git in that worktree."
+  [workspace snapshot keep-dir]
+  (vec (for [[i {:keys [repo path]}] (map-indexed vector (:repo-worktrees workspace)) :when path
              :let [f (fs/path path ".git")
                    before (get snapshot path)
                    now (localllm-coder-read-small f 4096)]
              :when (not= before now)]
-         (do (when (or (fs/exists? f {:nofollow-links true}) (fs/sym-link? f))
-               (if (and (fs/directory? f {:nofollow-links true}) (not (fs/sym-link? f)))
-                 (fs/delete-tree f)
-                 (fs/delete f)))
-             (when before (spit (str f) before))
-             repo))))
+         (if (try (when (or (fs/exists? f {:nofollow-links true}) (fs/sym-link? f))
+                    (let [dest (fs/path keep-dir "tampered-git" (str i "-" (str/replace (str repo) #"[^A-Za-z0-9_.-]" "_")))]
+                      (fs/create-dirs (fs/parent dest))
+                      (java.nio.file.Files/move f dest (into-array java.nio.file.CopyOption
+                                                                   [java.nio.file.StandardCopyOption/ATOMIC_MOVE]))))
+                  true
+                  (catch Exception _ false))
+           (do (when before (spit (str f) before)) repo)
+           (str "preserve-failed:" repo)))))
 
 (defn localllm-coder-proc-stat-fields
   "Fields after the comm of /proc/<pid>/stat (state first), or nil when the
@@ -7147,11 +7187,14 @@
         base-shas (localllm-coder-base-shas workspace)
         restore (localllm-coder-restore! workspace (localllm-coder-previous-patch ticket-id run))]
     (fs/create-dirs dir)
+    ;; The workspace pruner keeps this run's worktrees while they hold ignored
+    ;; files (spec 閉じ込め 7): the patch and the commit do not carry them.
+    (spit (str (fs/path dir localllm-coder-route-marker)) "")
     (spit (str prompt-path) (str (prompt-for action ticket-id lane workspace agent)
                                  (when (:restored-from restore)
                                    (str "\nThe uncommitted changes of the previous run " (:restored-from restore)
                                         " are already applied in the workspace. Continue from them.\n"))
-                                 "\nYou are a local model. Work only inside the workspace repositories. Run relevant tests. You run in a sandbox without network (only the model endpoint) and without credentials: do not git commit, push or create PRs yourself. After you finish, the runner commits your working-tree changes, pushes them to the branch " (or (localllm-coder-branch ticket-id) "localllm-coder/<ticket>") " and creates or updates its PR (it cannot merge). Write the PR title on the first line and the PR description (Japanese: what changed and how it was tested) below it in $HOME/pr.md. Do not run codex, claude, delegate.py or any other agent / cloud CLI. End with a TASK_BOARD_RESULT marker.\n"))
+                                 "\nYou are a local model. Work only inside the workspace repositories. Run relevant tests. You run in a sandbox without network (only the model endpoint) and without credentials: do not git commit, push or create PRs yourself. After you finish, the runner commits your working-tree changes, pushes them to the branch " (or (localllm-coder-branch ticket-id) "localllm-coder/<ticket>") " and creates or updates its PR (it cannot merge). Write the PR title on the first line and the PR description (Japanese: what changed and how it was tested) below it in $HOME/pr.md. $HOME and $TMPDIR (except $HOME/pr.md) are deleted after the run: keep anything worth keeping, including logs, in the workspace repositories. Do not run codex, claude, delegate.py or any other agent / cloud CLI. End with a TASK_BOARD_RESULT marker.\n"))
     (mark-run! ticket-id run :running {:action action :agent agent :lane lane :started-at started-at})
     (let [ws-check (localllm-coder-workspace-check workspace)
           readback (cond
@@ -7213,8 +7256,9 @@
           fs-stop (when (:ok? sandbox-empty) (localllm-coder-sandbox-status status-file))
           ;; Put back a `.git` file pi changed before any git runs outside the sandbox.
           tampered (if (:ok? sandbox-empty)
-                     (localllm-coder-git-file-restore! workspace git-files)
+                     (localllm-coder-git-file-restore! workspace git-files dir)
                      [(:category sandbox-empty)])
+          tamper-kept? (not-any? #(str/starts-with? (str %) "preserve-failed:") tampered)
           exit (get-in execution [:proc :exit])
           parsed (localllm-coder-events (localllm-coder-tail-lines events-path 4194304))
           ;; Logs stay bounded even when the sandbox could not be confirmed empty:
@@ -7227,15 +7271,13 @@
           ;; not lost when the publish stops or fails), home / tmp deleted and its
           ;; logs cut to 1 MiB. The worktrees stay as the model left them.
           pr-md (when (and (:ok? sandbox-empty) (not fs-stop)) (localllm-coder-read-pr-md (fs/path home "pr.md")))
-          pr-draft-kept? (when (:ok? sandbox-empty) (localllm-coder-keep-pr-draft! home dir))
-          _ (when (:ok? sandbox-empty)
-              (doseq [d [home tmp]] (try (fs/delete-tree d) (catch Exception _ nil))))
+          {pr-draft-kept? :kept? home-kept? :home-kept?} (when (:ok? sandbox-empty) (localllm-coder-clean-home! home tmp dir))
           ;; No patch when the restore failed, so the next run still picks the
           ;; earlier complete patch instead of this run's partial state.
           ;; spec 閉じ込め 7: bounded children write the patch; the room for it and
           ;; for the commit was reserved before the start, so nothing is measured
           ;; or thrown away here. A failure keeps the worktree as it is.
-          patch (when (and (:ok? restore) (:ok? sandbox-empty) (not fs-stop))
+          patch (when (and (:ok? restore) (:ok? sandbox-empty) (not fs-stop) tamper-kept?)
                   (try (localllm-coder-diff! workspace base-shas patch-path)
                        (catch Exception e {:ok? false :category "patch-failed" :detail (sanitize-blocker-reason (.getMessage e))})))
           post-stop (when (and patch (not (:ok? patch))) (select-keys patch [:category :detail :repo]))
@@ -7266,7 +7308,8 @@
                               (str/join ", " (keep :path (:repo-worktrees workspace))) "\n")
                          (seq tampered)
                          (str (:last-message parsed) "\nworktree-git-tampered: " (str/join ", " tampered)
-                              " の .git が書き換えられたため元に戻し、公開しません。\n")
+                              " の .git が書き換えられたため、置かれていたものを " (str (fs/path dir "tampered-git"))
+                              " へ移して保全し（移せなかったものは worktree に残し patch も作りません）、公開しません。\n")
                          (= "owner-acceptance" result)
                          (localllm-coder-publish-message (:last-message parsed) publish (str patch-path))
                          :else (:last-message parsed))
@@ -7274,7 +7317,7 @@
           evidence {:model model :provider provider :base-url base-url :router-readback readback :base-sync base-sync :restore restore
                     :models-seen (:models-seen parsed) :fallback? fallback? :started-at started-at
                     :finished-at finished-at :elapsed-ms (- (System/currentTimeMillis) start-ms)
-                    :exit exit :idle-timeout? (boolean (:idle-timeout? execution)) :diff-stat diff-stat :pr-draft-kept? (boolean pr-draft-kept?)
+                    :exit exit :idle-timeout? (boolean (:idle-timeout? execution)) :diff-stat diff-stat :pr-draft-kept? (boolean pr-draft-kept?) :home-kept? (boolean home-kept?)
                     :sandbox (select-keys sandbox [:ok? :category :upstream]) :sandbox-empty sandbox-empty :fs-stop fs-stop :post-stop post-stop :patch-bytes (:bytes patch)
                     :tampered tampered :publish publish
                     :patch-path (str patch-path) :result result}]
@@ -12639,6 +12682,12 @@
                                                (not (fs/starts-with? common-dir run-real)))
                                       (str common-dir))}))))))
 
+(defn localllm-coder-run?
+  "True when the run dir carries the localllm-coder route marker or evidence."
+  [ticket-id run-id]
+  (let [d (run-dir ticket-id run-id)]
+    (boolean (some #(fs/exists? (fs/path d %) {:nofollow-links true}) [localllm-coder-route-marker "localllm-coder.edn"]))))
+
 (defn safe-run-workspace-path?
   "True only when `run-path` really is <root>/workspaces/<ticket>/<run-id>."
   [ticket-id run-id run-path]
@@ -13282,6 +13331,12 @@
                          (or (stale-process-hold run-real)
                              (outside-checkout-hold run-path (map :path checkouts))
                              (some #(inspect-ignored (:path %) (:repo %)) checkouts)))
+            ;; BOXP-1093 spec 閉じ込め 7 (2026-12-07 codex review P0): a
+            ;; localllm-coder run publishes only what `git add -A` takes, so
+            ;; its ignored files (diagnostics of the model's work) may exist only
+            ;; here; a done run is checked for them like a stale one.
+            coder-hold (when (and (= mode :done) (not held) (localllm-coder-run? ticket-id run-id))
+                         (some #(inspect-ignored (:path %) (:repo %)) checkouts))
             branch (ticket-worktree-branch ticket-id run-id)
             branch-repos (distinct (keep (fn [{:keys [external-common-dir repo]}]
                                            (when external-common-dir
@@ -13299,6 +13354,8 @@
           (hold (str (:hold held) " checkout=" (fs/relativize run-path (:path held))))
 
           stale-hold (hold stale-hold)
+
+          coder-hold (do (unsalvage!) (hold (str "localllm-coder-" coder-hold)))
 
           dry-run?
           (do
@@ -17904,9 +17961,29 @@
                      snap (localllm-coder-git-file-snapshot ws)
                      _ (fs/delete (fs/path b ".git"))
                      _ (fs/create-dirs (fs/path b ".git" "hooks"))
-                     tampered (localllm-coder-git-file-restore! ws snap)]
-                 [tampered (slurp (str (fs/path b ".git"))) (localllm-coder-git-file-restore! ws snap)])
-               [["o/b"] "gitdir: /x/b\n" []]]
+                     ;; the model's own repository: its only copy must survive
+                     _ (spit (str (fs/path b ".git" "hooks" "only-copy")) "commit\n")
+                     keep (fs/path d "run")
+                     tampered (localllm-coder-git-file-restore! ws snap keep)]
+                 [tampered (slurp (str (fs/path b ".git"))) (localllm-coder-git-file-restore! ws snap keep)
+                  (slurp (str (fs/path keep "tampered-git" "1-o_b" "hooks" "only-copy")))])
+               [["o/b"] "gitdir: /x/b\n" [] "commit\n"]]
+              ;; spec 閉じ込め 7: when the tampered `.git` cannot be moved aside it is
+              ;; left as it is (not deleted, not replaced) and marked preserve-failed.
+              ["coder .git tamper that cannot be preserved is left in place"
+               (let [d (fs/create-temp-dir) b (fs/path d "b")
+                     _ (fs/create-dirs b)
+                     _ (spit (str (fs/path b ".git")) "gitdir: /x/b\n")
+                     ws {:repo-worktrees [{:repo "o/b" :path (str b)}]}
+                     snap (localllm-coder-git-file-snapshot ws)
+                     _ (fs/delete (fs/path b ".git"))
+                     _ (fs/create-dirs (fs/path b ".git"))
+                     _ (spit (str (fs/path b ".git" "only-copy")) "x")
+                     ;; keep dir parent is a regular file: create-dirs fails
+                     _ (spit (str (fs/path d "blocker")) "")
+                     tampered (localllm-coder-git-file-restore! ws snap (fs/path d "blocker" "run"))]
+                 (try [tampered (slurp (str (fs/path b ".git" "only-copy")))] (finally (fs/delete-tree d))))
+               [["preserve-failed:o/b"] "x"]]
               ;; spec 閉じ込め 7: `.git` is read only as a regular file of at most
               ;; 4 KiB; a 3 GiB (sparse) one is not read, counts as tampering and
               ;; is put back.
@@ -17918,7 +17995,7 @@
                      snap (localllm-coder-git-file-snapshot ws)
                      _ (with-open [f (java.io.RandomAccessFile. (str (fs/path b ".git")) "rw")] (.setLength f 3221225472))
                      t0 (System/currentTimeMillis)
-                     tampered (try (localllm-coder-git-file-restore! ws snap) (catch Throwable e [:threw (.getName (class e))]))
+                     tampered (try (localllm-coder-git-file-restore! ws snap (fs/path d "run")) (catch Throwable e [:threw (.getName (class e))]))
                      ms (- (System/currentTimeMillis) t0)]
                  (try [tampered (slurp (str (fs/path b ".git"))) (< ms 5000)]
                       (finally (fs/delete-tree d))))
@@ -18503,6 +18580,24 @@
                [true true " M a.txt\n?? -\n" 0 "hi\n" "b\n"]]
               ;; spec 例: 公開が失敗しても pr-draft.md に文案が残る。pr.md は読まずに
               ;; run dir へ移す（通常ファイル・リンク数 1 のときだけ）。
+              ;; spec 閉じ込め 7 (2026-12-07 codex review P0): HOME is deleted only
+              ;; when the draft was moved out or there was none.
+              ["coder keeps HOME when the PR draft could not be moved"
+               (let [d (fs/create-temp-dir)
+                     case! (fn [setup]
+                             (let [home (fs/path d (str "h" (rand-int 1000000))) tmp (fs/path d (str "t" (rand-int 1000000)))
+                                   run (fs/path d (str "r" (rand-int 1000000)))]
+                               (fs/create-dirs home) (fs/create-dirs tmp) (fs/create-dirs run)
+                               (setup home)
+                               (let [r (localllm-coder-clean-home! home tmp run)]
+                                 [r (fs/exists? home) (fs/exists? tmp)])))]
+                 (try [(case! #(spit (str (fs/path % "pr.md")) "# t\n"))
+                       (case! (fn [_]))
+                       (case! #(do (spit (str (fs/path % "x")) "y") (fs/create-link (fs/path % "pr.md") (fs/path % "x"))))]
+                      (finally (fs/delete-tree d))))
+               [[{:kept? true :home-kept? false} false false]
+                [{:kept? false :home-kept? false} false false]
+                [{:kept? false :home-kept? true} true false]]]
               ["coder keeps the PR draft in the run dir before HOME is deleted"
                (let [d (fs/create-temp-dir)
                      case! (fn [setup]
@@ -18568,10 +18663,33 @@
                      _ (spit (str (fs/path repo "u.bin")) (apply str (repeat 2000 "z")))
                      _ (doseq [i (range 5)] (spit (str (fs/path repo (str "f" i))) "f"))
                      run (fn [limits] (let [patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
-                                            r (localllm-coder-diff! ws bases patch (merge {:patch-max-bytes 1000000 :commit-max-bytes 1000000 :list-max-bytes 4194304 :max-entries 100} limits))]
+                                            r (localllm-coder-diff! ws bases patch (merge {:patch-max-bytes 1000000 :commit-max-bytes 4000000 :list-max-bytes 4194304 :max-entries 100} limits))]
                                         [(:category r) (fs/exists? patch)]))]
                  [(run {:commit-max-bytes 1000}) (run {:max-entries 3}) (run {:list-max-bytes 20}) (run {})])
                [["commit-too-large" false] ["commit-too-large" false] ["change-list-too-large" false] [nil true]]]
+              ;; spec 閉じ込め 7 (2026-12-07 codex review P0): the commit room counts
+              ;; allocated blocks, not logical sizes, and nothing is added (no
+              ;; object written) when it is over. 24 files of 5,000 bytes are
+              ;; 120,000 bytes but take 2 blocks each plus the 256 fan-out dirs.
+              ["coder change list counts allocated blocks and writes no objects when over"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo "a.txt")) "a\n")
+                     _ (git "add" "a.txt")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     rnd (java.util.Random. 1)
+                     _ (doseq [i (range 24)] (let [b (byte-array 5000)] (.nextBytes rnd b) (fs/write-bytes (fs/path repo (str "f" i)) b)))
+                     objects (fn [] (:out (git "count-objects")))
+                     before (objects)
+                     block (localllm-coder-block-size repo)
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     r (localllm-coder-diff! ws bases patch {:patch-max-bytes 100000000 :commit-max-bytes 150000 :list-max-bytes 4194304 :max-entries 100})
+                     ok (localllm-coder-change-list! repo (str patch ".l") {:list-max-bytes 4194304 :commit-max-bytes 100000000 :max-entries 100})]
+                 [(:category r) (fs/exists? patch) (= before (objects)) (= (:bytes ok) (* block (+ 256 (* 24 (quot (+ 5000 5 64 block -1) block)))))])
+               ["commit-too-large" false true true]]
               ["coder previous patch over the limit is not read"
                (let [d (fs/create-temp-dir) patch (str (fs/path d "localllm-coder.patch"))
                      _ (with-open [f (java.io.RandomAccessFile. patch "rw")] (.setLength f 3221225472))
