@@ -216,8 +216,6 @@
   [a]
   (if-let [[_ n v] (re-matches #"(?s)(--[A-Za-z0-9-]+)=(.*)" (str a))] [n v] [a nil]))
 
-(defn help-call? [args] (boolean (some #{"--help" "-h" "--version"} (take-while #(not= "--" %) args))))
-
 (defn command-of
   "The first two command words, skipping a leading global --repo/-R and its value."
   [args]
@@ -227,6 +225,17 @@
       (#{"--repo" "-R"} a) (recur (rest more) words)
       (str/starts-with? (str a) "-") (recur more words)
       :else (recur more (conj words a)))))
+
+(def help-flags #{"--help" "-h" "--version"})
+
+(defn help-call?
+  "Only a bare help call (`gh pr edit --help`): the command words and one help
+  flag, nothing else. A help string anywhere else may be the value of a text
+  flag (`--title --help`), so the call is read as gh reads it instead."
+  [args]
+  (let [words (set (command-of args))
+        others (remove words args)]
+    (and (= 1 (count others)) (contains? help-flags (first others)))))
 
 (defn parse-gated
   "Reads `args` of the gated command `cmd` as gh (pflag) reads them, with the
@@ -257,7 +266,9 @@
               {:text (cond-> (:text st) (or (some? body) (some? body-file)) (assoc :body? true)
                        (some? (get-in st [:text :title])) (assoc :title? true))
                :switches (:switches st)
-               :argv (vec (concat cmd (:positional st) (:flags st) (when (some? body-file) ["--body-file" "-"])))})
+               :argv (vec (concat cmd (:flags st) (when (some? body-file) ["--body-file" "-"])
+                                  ;; Positional words always after --, so none of them is read as a flag.
+                                  (when (seq (:positional st)) (cons "--" (:positional st)))))})
 
             ;; The command words themselves (in order, wherever they stand).
             (and (seq words) (= a (first words))) (recur more (rest words) st)
@@ -356,7 +367,7 @@
           (:refuse parsed) {:action :refuse :reason (:refuse parsed)}
           (or (and (:title need) (not (:title? text))) (and (:body need) (not (:body? text))))
           {:action :refuse :reason "the title or body is not given; pass --title and --body/--body-file"}
-          (not (or (:title? text) (:body? text))) {:action :pass}
+          (not (or (:title? text) (:body? text))) {:action :pass :argv (:argv parsed)}
           :else {:action :review :cmd cmd :text text :argv (:argv parsed)}))
       (or (= :any allowed) (contains? allowed (second cmd))) {:action :pass}
       :else {:action :refuse
@@ -389,7 +400,8 @@
       (eprintln "pre-push review: the real gh was not found")
       (System/exit 127))
     (case (:action d)
-      :pass (p/exec (into [gh] args) {:extra-env gh-env})
+      ;; A gated command runs as it was read (:argv), never as given.
+      :pass (p/exec (into [gh] (or (:argv d) args)) {:extra-env gh-env})
       :refuse (do (report-refusal! (str "gh " (str/join " " (command-of args))) {:reason (:reason d)})
                   (System/exit 1))
       :review

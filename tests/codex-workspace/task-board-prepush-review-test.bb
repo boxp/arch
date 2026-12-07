@@ -356,7 +356,7 @@
       (is (= :refuse (action ["api" "/graphql" "-f" "query=mutation { x }"])))
       (is (= :refuse (action ["api" "repos/o/r/issues" "--input" "b.json"]))))
     (testing "the call is rebuilt from what was read; a body file is sent through stdin"
-      (is (= ["pr" "edit" "9" "--body-file" "-"] (:argv (pr/gh-decision ["pr" "edit" "9" "-Fx.md"]))))
+      (is (= ["pr" "edit" "--body-file" "-" "--" "9"] (:argv (pr/gh-decision ["pr" "edit" "9" "-Fx.md"]))))
       (is (= ["pr" "create" "-t" "-F" "--body-file" "-"] (:argv (pr/gh-decision ["pr" "create" "-t" "-F" "-F" "b.md"])))
           "a title that looks like a flag stays the title"))
     (testing "allow-list: aliases, unknown commands and unread flags are refused"
@@ -372,6 +372,19 @@
       (is (= :refuse (action ["pr" "review" "12"])) "interactive review")
       (is (= :refuse (action ["pr" "review" "12" "--comment"])))
       (is (= :pass (action ["pr" "review" "12" "--approve"]))))
+    (testing "a text command runs only as it was read (help strings as values, `--`)"
+      (is (= :pass (action ["pr" "edit" "--help"])) "a bare help call")
+      (is (= :pass (action ["pr" "create" "-h"])))
+      (let [d (pr/gh-decision ["pr" "edit" "9" "--title" "--help" "--body" "secret"])]
+        (is (= :review (:action d)) "--help as the value of --title is not a help call")
+        (is (= "secret" (get-in d [:text :body]))))
+      (is (= :refuse (action ["pr" "edit" "9" "--help" "--body" "x"])) "help mixed with other flags")
+      (let [d (pr/gh-decision ["pr" "edit" "--title" "T" "--" "9" "--body" "unreviewed"])]
+        (is (= :review (:action d)))
+        (is (= ["pr" "edit" "--title" "T" "--" "9" "--body" "unreviewed"] (:argv d))
+            "words after -- stay positional in the rebuilt call"))
+      (is (= ["pr" "edit" "--add-label" "x" "--" "9"] (:argv (pr/gh-decision ["pr" "edit" "9" "--add-label" "x"])))
+          "a call without text is also rebuilt, not forwarded as given"))
     (is (= :pass (action ["run" "rerun" "123" "--failed"])))
     (is (= :pass (action ["pr" "checks" "12"])))))
 
