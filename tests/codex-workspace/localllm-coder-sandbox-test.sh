@@ -409,4 +409,22 @@ set -e
 check "TERM after the command ended on its own: status file says natural end" "ok" "$(cat "$tmp/st7" 2>/dev/null)"
 check "TERM after the command ended on its own: command's exit code kept" 3 "$rc"
 
+# BOXP-1121 review (P0, follow-up): the command died of SIGKILL on its own
+# (e.g. sent by its own child inside the sandbox) before PID 1 reaped it, then
+# the runner's TERM arrives. PID 1 reaps an already-ended command before it
+# sends its KILL, so this stays a natural end ("ok"), not "ok stopped".
+# shellcheck disable=SC2016 # expanded inside the sandbox shell
+LOCALLLM_CODER_SANDBOX_TEST_REAP_DELAY=3 setsid python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m --rw "$tmp/fsws" --rx /usr \
+  --status-file "$tmp/st8" --fs-watch "$tmp/fsrun" -- /usr/bin/bash -c 'kill -KILL $$' &
+term_pid=$!
+sleep 1
+kill -TERM "$term_pid" 2>/dev/null || true
+set +e
+wait "$term_pid"
+rc=$?
+set -e
+check "TERM after the command was SIGKILLed on its own: status file says natural end" "ok" "$(cat "$tmp/st8" 2>/dev/null)"
+# A SIGKILL death leaves the helper with exit_code -9, i.e. 247 (as without TERM).
+check "TERM after the command was SIGKILLed on its own: command's exit code kept" 247 "$rc"
+
 exit "$fail"

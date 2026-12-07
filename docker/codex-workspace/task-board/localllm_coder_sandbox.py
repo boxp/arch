@@ -419,9 +419,9 @@ def pid_init(gate_r, stop_r, fate_w, argv, fsize_limit=None):
 
     BOXP-1121: a byte (or EOF) on stop_r is the helper's limit stop: KILL the
     command. Before exiting, PID 1 writes to fate_w how the command itself
-    ended, from the command's own wait status: "stopped" only when the stop
-    came and the command died of that KILL; "exited" when it ended on its own
-    (a KILL that reaches its zombie does not change its status)."""
+    ended: "stopped" only when the command had not yet ended when PID 1
+    handled the stop (an already-ended, unreaped command is reaped first) and
+    then died of SIGKILL; "exited" otherwise, with the command's own status."""
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGPIPE):
         signal.signal(s, signal.SIG_DFL)
     if os.read(gate_r, 1) != b"g":
@@ -444,6 +444,20 @@ def pid_init(gate_r, stop_r, fate_w, argv, fsize_limit=None):
         if not stop:
             ready, _, _ = select.select([stop_r], [], [], PID1_POLL_SECONDS)
             if ready:
+                # The command may already have ended on its own (even of a
+                # SIGKILL sent from inside the sandbox) and wait unreaped.
+                # Reap it first: a KILL reaching its zombie would leave a
+                # status that looks like this stop.
+                try:
+                    wpid, status = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    os._exit(1)
+                if wpid == pid:
+                    try:
+                        os.write(fate_w, b"exited")
+                    except OSError:
+                        pass
+                    os._exit(exit_code(status))
                 stop = True
                 try:
                     os.kill(pid, signal.SIGKILL)
