@@ -9,7 +9,7 @@ boxp 配下で Renovate が実動する repo のうち、HashiCorp が発行す�
 
 | repo | HashiCorp 依存 | 対応 |
 | --- | --- | --- |
-| arch | aqua `hashicorp/terraform`、provider `hashicorp/aws`・`google`・`random`・`time`・`null`・`tls`、`hashicorp/setup-terraform`（actions.lock） | この PR で抑止 |
+| arch | aqua `hashicorp/terraform`、provider `hashicorp/aws`・`google`・`random`・`time`・`null`・`tls`、`hashicorp/setup-terraform`（actions.lock の記録のみ。現行の workflow からは抽出されず、将来 workflow に直接書かれた時に rule が効く） | この PR で抑止 |
 | lolice | なし（docs の言及だけ） | 変更なし |
 | even-g2-lab / ark-discord-bot / kohako-hikae / hitohako-gbc / is01-linux / dotfiles / b0xp.io | なし | 変更なし |
 
@@ -34,4 +34,8 @@ boxp 配下で Renovate が実動する repo のうち、HashiCorp が発行す�
 
 ## 解除
 
-HashiCorp が公式に鍵・資格情報の失効/再発行と影響範囲を公表し、Owner が再開を判断した時に rule 2 つを削除する PR を出す。
+次の順で行い、自動では解除しない。
+
+1. HashiCorp の公式チャネルで、鍵・資格情報の失効/再発行と影響した release の有無が公表されたことを確認する。
+2. 確認結果を Owner に報告する（BOXP-1125）。
+3. Owner が再開を判断した時に、rule 2 つを削除する PR を出す。

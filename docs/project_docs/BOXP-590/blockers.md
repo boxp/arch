@@ -72,4 +72,4 @@ watch の resolved は「上流で条件がそろった」という意味だけ�
   provider の `source` を書いていない `provider "cloudflare"` は Renovate が `hashicorp/cloudflare` と推定するが、そのような版は無いので PR は出ない（影響なし）。
 - 抑止時点の現行版（Terraform 1.17.3 = 2026-12-02 公開、hashicorp/aws 6.75.0 = 2026-12-03 公開、google 8.12.0、random 3.9.1、time 0.14.x、null 3.3.x、tls 4.4.x）は、報告上の侵害日 2026-12-05 より前の公開。戻しも上げもしていない。
 - 承認制なので、新版は Dependency Dashboard の Pending Approval に出る。チェックは PR 作成の許可だけで、作られた PR も `automerge: false` のため手動 merge（test.yaml の enable-auto-merge は PR 本文が Automerge: Enabled の時しか動かない）。bot・agent は Owner の代わりにチェックしない。
-- 解除は rule 2 つ（renovate.json5 の `[HASHICORP-HOLD]`）を削除する PR で行う。解除の判断材料は BOXP-1125 に記録し、Owner が判断する。
+- 解除は、公式発表の確認 → 結果を Owner に報告 → Owner の再開判断 → rule 2 つ（renovate.json5 の `[HASHICORP-HOLD]`）を削除する PR、の順で行う。確認結果は BOXP-1125 に記録する。
