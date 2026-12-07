@@ -1,79 +1,84 @@
 #!/usr/bin/env bb
-;; BOXP-1109: publication gate. Expected values come from
-;; Projects/task-board-publication-gate/spec.md (Obsidian vault), not from the
-;; implementation. All data is synthetic: a local bare remote, a fake reviewer
-;; and a fake gh. Run from the repository root.
+;; BOXP-1109: the normal code review runs before push. Expected values come from
+;; Projects/task-board-prepush-review/spec.md (Obsidian vault), not from the
+;; implementation. All data is synthetic: a local bare remote, a fake codex, a
+;; fake gh and a throwaway vault. Run from the repository root.
 (require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str]
-         '[babashka.fs :as fs] '[babashka.process :as p] '[cheshire.core :as json])
+         '[babashka.fs :as fs] '[babashka.process :as p] '[cheshire.core :as json] '[clojure.edn :as edn])
 
 (def root (str (fs/absolutize ".")))
-(def gate (str (fs/path root "docker/codex-workspace/task-board/publication_gate.bb")))
-(def hooks-dir (str (fs/path root "docker/codex-workspace/task-board/publication-hooks")))
-(def shim (str (fs/path root "docker/codex-workspace/task-board/publication-bin/gh")))
+(def hook-script (str (fs/path root "docker/codex-workspace/task-board/prepush_review.bb")))
+(def hooks-dir (str (fs/path root "docker/codex-workspace/task-board/prepush-hooks")))
+(def shim (str (fs/path root "docker/codex-workspace/task-board/prepush-bin/gh")))
 
-(load-file gate)
-(alias 'pg 'publication-gate)
+(load-file hook-script)
+(alias 'pr 'prepush-review)
 
-(def marker "SYNTHETIC-NONPUBLIC-MARKER")
-(def fake-token (str "ghp_" (apply str (repeat 36 "a"))))
+(def p0-marker "SYNTHETIC-P0-DEFECT")
+(def p2-marker "SYNTHETIC-P2-NOTE")
 
 ;; ---------------------------------------------------------------------------
 ;; Fixtures
 
-(defn tmp [] (str (fs/create-temp-dir {:prefix "pubgate-test-"})))
+(defn tmp [] (str (fs/create-temp-dir {:prefix "prepush-test-"})))
 
-(defn fake-reviewer
-  "A reviewer that saves its input, counts calls, and blocks when it sees the marker."
+(defn script! [path text]
+  (spit path text)
+  (fs/set-posix-file-permissions path "rwxr-xr-x")
+  path)
+
+(defn fake-bin
+  "A bin dir with a fake codex (the normal review: P0 on the P0 marker, P2 on the
+  P2 marker, clean otherwise; CODEX_FAKE=fail|garbage for broken reviews) and a
+  fake gh (no open PR, repo view, compare, other calls logged)."
   [dir]
-  (let [path (str (fs/path dir "reviewer.sh"))]
-    (spit path (str "#!/bin/sh\n"
-                    "cat > \"" dir "/review-input-$$.txt\"\n"
-                    "echo x >> \"" dir "/review-count\"\n"
-                    "if grep -q '" marker "' \"" dir "/review-input-$$.txt\"; then\n"
-                    "  echo 'PUBLICATION_RESULT: blocked'\n"
-                    "  echo 'PUBLICATION_FINDING: commit | synthetic non-public marker'\n"
-                    "else\n"
-                    "  echo 'PUBLICATION_RESULT: publishable'\n"
-                    "fi\n"))
-    (fs/set-posix-file-permissions path "rwxr-xr-x")
-    (str "sh " path)))
+  (let [bin (str (fs/path dir "bin"))]
+    (fs/create-dirs bin)
+    (script! (str (fs/path bin "codex"))
+             (str "#!/bin/sh\n"
+                  "out=''; prev=''\n"
+                  "for a in \"$@\"; do [ \"$prev\" = --output-last-message ] && out=$a; prev=$a; done\n"
+                  "in=\"" dir "/review-input-$$.txt\"\n"
+                  "cat > \"$in\"\n"
+                  "echo x >> \"" dir "/review-count\"\n"
+                  "case \"$CODEX_FAKE\" in fail) exit 1;; garbage) echo 'looks fine' > \"$out\"; exit 0;; esac\n"
+                  "if grep -q '" p0-marker "' \"$in\"; then\n"
+                  "  printf 'CODEX_REVIEW_RESULT: issues\\nCODEX_REVIEW_FINDING: P0 | a.md:1 | synthetic blocking defect\\n' > \"$out\"\n"
+                  "elif grep -q '" p2-marker "' \"$in\"; then\n"
+                  "  printf 'CODEX_REVIEW_RESULT: issues\\nCODEX_REVIEW_FINDING: P2 | a.md:1 | synthetic note detect: x fix: y\\n' > \"$out\"\n"
+                  "else echo 'CODEX_REVIEW_RESULT: clean' > \"$out\"; fi\n"))
+    (script! (str (fs/path bin "gh"))
+             (str "#!/bin/sh\n"
+                  "case \"$1 $2\" in\n"
+                  "  'pr list') echo '[]'; exit 0;;\n"
+                  "  'repo view') case \"$*\" in *nameWithOwner*) echo '{\"nameWithOwner\":\"example/project\"}';; *defaultBranchRef*) echo '{\"defaultBranchRef\":{\"name\":\"main\"}}';; *) echo PUBLIC;; esac; exit 0;;\n"
+                  "esac\n"
+                  "echo \"ARGS $*\" >> \"" dir "/calls.log\"\n"
+                  "prev=''\n"
+                  "for a in \"$@\"; do\n"
+                  "  if [ \"$prev\" = --body-file ]; then echo \"BODY $(cat \"$a\")\" >> \"" dir "/calls.log\"; fi\n"
+                  "  prev=$a\n"
+                  "done\n"))
+    bin))
 
-(defn review-count [dir]
-  (let [f (fs/path dir "review-count")]
-    (if (fs/exists? f) (count (str/split-lines (slurp (str f)))) 0)))
-
-(defn review-inputs [dir]
-  (str/join "\n" (map #(slurp (str %)) (fs/glob dir "review-input-*.txt"))))
-
-(defn fake-gh
-  "A real-gh stand-in: answers repo view with `visibility`, records other calls
-  (args and the content of a --body-file) to calls.log."
-  [dir visibility]
-  (let [path (str (fs/path dir "real-gh"))]
-    (spit path (str "#!/bin/sh\n"
-                    "if [ \"$1\" = repo ] && [ \"$2\" = view ]; then\n"
-                    "  case \"$*\" in *nameWithOwner*) echo '{\"nameWithOwner\":\"example/project\",\"visibility\":\"" visibility "\"}';;\n"
-                    "  *) echo " visibility ";; esac; exit 0\n"
-                    "fi\n"
-                    "echo \"ARGS $*\" >> \"" dir "/calls.log\"\n"
-                    "prev=''\n"
-                    "for a in \"$@\"; do\n"
-                    "  if [ \"$prev\" = --body-file ]; then echo \"BODY $(cat \"$a\")\" >> \"" dir "/calls.log\"; fi\n"
-                    "  prev=$a\n"
-                    "done\n"))
-    (fs/set-posix-file-permissions path "rwxr-xr-x")
-    path))
-
-(defn base-env [dir & {:keys [reviewer visibility context?] :or {visibility "PUBLIC" context? true}}]
-  (let [state (str (fs/path dir "state"))]
-    (fs/create-dirs state)
-    (when context? (spit (str (fs/path state "context.md")) "# Synthetic ticket\n\n## Summary\n\nSynthetic context.\n"))
-    {"GIT_CONFIG_COUNT" "1" "GIT_CONFIG_KEY_0" "core.hooksPath" "GIT_CONFIG_VALUE_0" hooks-dir
+(defn base-env [dir]
+  (let [bin (fake-bin dir)
+        vault (str (fs/path dir "vault"))
+        run-dir (str (fs/path dir "root" "runs" "BOXP-1" "run-1"))]
+    (fs/create-dirs (fs/path vault "Tickets"))
+    (fs/create-dirs run-dir)
+    (spit (str (fs/path vault "Tickets" "BOXP-1.md"))
+          "---\nid: BOXP-1\n---\n\n# BOXP-1: Synthetic ticket\n\n## Summary\n\nSynthetic summary.\n\n## Acceptance Criteria\n\n- [ ] synthetic criterion\n\n## Notes\n\n- synthetic note\n")
+    {"PATH" (str bin ":" (System/getenv "PATH"))
+     "GIT_CONFIG_COUNT" "1" "GIT_CONFIG_KEY_0" "core.hooksPath" "GIT_CONFIG_VALUE_0" hooks-dir
      "GIT_AUTHOR_NAME" "Test" "GIT_AUTHOR_EMAIL" "test@example.invalid"
      "GIT_COMMITTER_NAME" "Test" "GIT_COMMITTER_EMAIL" "test@example.invalid"
-     "CODEX_TASK_BOARD_PUBLICATION_DIR" state
-     "CODEX_TASK_BOARD_PUBLICATION_REVIEWER" (or reviewer (fake-reviewer dir))
-     "CODEX_TASK_BOARD_PUBLICATION_REAL_GH" (fake-gh dir visibility)}))
+     "CODEX_TASK_BOARD_VAULT" vault
+     "CODEX_TASK_BOARD_ROOT" (str (fs/path dir "root"))
+     "CODEX_TASK_BOARD_PREPUSH_RUN_DIR" run-dir
+     "CODEX_TASK_BOARD_PREPUSH_TICKET" "BOXP-1"
+     "CODEX_TASK_BOARD_PREPUSH_REAL_GH" (str (fs/path bin "gh"))
+     "CODEX_TASK_BOARD_REVIEW_CRITERIA" ""}))
 
 (defn sh [env dir & args]
   @(p/process (vec args) {:dir dir :extra-env env :out :string :err :string :in ""}))
@@ -88,7 +93,7 @@
     (spit (str (fs/path work "README.md")) "base\n")
     (sh env work "git" "add" "-A")
     (sh env work "git" "commit" "-q" "-m" "base")
-    ;; The base is already public: push it without the gate.
+    ;; The base is already public: push it without the hook.
     (sh (dissoc env "GIT_CONFIG_COUNT") work "git" "push" "-q" "origin" "main")
     (sh env work "git" "fetch" "-q" "origin")
     {:remote remote :work work}))
@@ -101,107 +106,70 @@
 (defn remote-ref [env dir remote ref]
   (str/trim (:out (sh env dir "git" "ls-remote" remote ref))))
 
-;; ---------------------------------------------------------------------------
-;; Rule 4: the reviewer's answer
+(defn review-count [dir]
+  (let [f (fs/path dir "review-count")]
+    (if (fs/exists? f) (count (str/split-lines (slurp (str f)))) 0)))
 
-(deftest classify-review-follows-rule-4
-  (is (= :publishable (:verdict (pg/classify-review "PUBLICATION_RESULT: publishable"))))
-  (is (= :blocked (:verdict (pg/classify-review "PUBLICATION_RESULT: blocked\nPUBLICATION_FINDING: a.md:1 | schedule"))))
-  (testing "anything else is undecidable (not sent)"
-    (is (= :invalid (:verdict (pg/classify-review ""))))
-    (is (= :invalid (:verdict (pg/classify-review "looks fine"))))
-    (is (= :invalid (:verdict (pg/classify-review "PUBLICATION_RESULT: publishable\nPUBLICATION_RESULT: blocked"))))
-    (is (= :invalid (:verdict (pg/classify-review "PUBLICATION_RESULT: blocked"))))
-    (is (= :invalid (:verdict (pg/classify-review "PUBLICATION_RESULT: blocked\nPUBLICATION_FINDING: no separator"))))
-    (is (= :invalid (:verdict (pg/classify-review "PUBLICATION_RESULT: publishable\nPUBLICATION_FINDING: a | b"))))))
+(defn review-inputs [dir]
+  (str/join "\n" (map #(slurp (str %)) (fs/glob dir "review-input-*.txt"))))
+
+(defn records [env]
+  (let [f (fs/path (get env "CODEX_TASK_BOARD_PREPUSH_RUN_DIR") "prepush-review" "reviewed.edn")]
+    (if (fs/exists? f) (edn/read-string (slurp (str f))) [])))
 
 ;; ---------------------------------------------------------------------------
-;; Rule 3: which gh calls are reviewed, passed or refused
+;; Rules 2-4: push is reviewed by the normal review first
 
-(deftest gh-decision-follows-rule-3
-  (let [action #(:action (pg/gh-decision %))]
-    (testing "reviewed"
-      (is (= :review (action ["pr" "create" "--title" "t" "--body-file" "pr.md"])))
-      (is (= :review (action ["pr" "create" "-t" "t" "-b" "body" "--draft"])))
-      (is (= :review (action ["pr" "edit" "12" "--body-file=pr.md"])))
-      (is (= :review (action ["pr" "comment" "12" "--body" "x"])))
-      (is (= :review (action ["pr" "review" "12" "--comment" "-b" "x"])))
-      (is (= :review (action ["issue" "create" "--title" "t" "--body" "b"])))
-      (is (= :review (action ["issue" "comment" "3" "-F" "-"]))))
-    (testing "undecidable text is refused"
-      (is (= :refuse (action ["pr" "create" "--fill"])))
-      (is (= :refuse (action ["pr" "create" "--title" "t" "--body" "b" "--web"])))
-      (is (= :refuse (action ["pr" "create" "--title" "t"])))
-      (is (= :refuse (action ["pr" "comment" "12" "--editor"])))
-      (is (= :refuse (action ["api" "-X" "PATCH" "repos/o/r/pulls/1" "-f" "body=x"])))
-      (is (= :refuse (action ["api" "repos/o/r/issues/1/comments" "-f" "body=x"])))
-      (is (= :refuse (action ["api" "repos/o/r/pulls/1" "--input" "b.json"])))
-      (is (= :refuse (action ["api" "graphql" "-f" "query=mutation { x }"])))
-      (is (= :refuse (action ["gist" "create" "a.txt"])))
-      (is (= :refuse (action ["release" "create" "v1"]))))
-    (testing "passed without review"
-      (is (= :pass (action ["pr" "view" "12" "--json" "title"])))
-      (is (= :pass (action ["pr" "edit" "12" "--add-label" "x"])))
-      (is (= :pass (action ["pr" "review" "12" "--approve"])))
-      (is (= :pass (action ["pr" "merge" "12" "--squash"])))
-      (is (= :pass (action ["api" "repos/o/r/pulls/1"])))
-      (is (= :pass (action ["api" "-X" "GET" "search/issues" "-f" "q=x"])))
-      (is (= :pass (action ["api" "graphql" "-f" "query=query { viewer { login } }"]))))))
-
-;; ---------------------------------------------------------------------------
-;; Rule 8: Bash guard
-
-(deftest bash-guard-follows-rule-8
-  (is (pg/bypass-reason "git push --no-verify origin x"))
-  (is (pg/bypass-reason "git -c core.hooksPath=/dev/null push"))
-  (is (pg/bypass-reason "GIT_CONFIG_COUNT=0 git push"))
-  (is (pg/bypass-reason "env -u GIT_CONFIG_COUNT git push"))
-  (is (pg/bypass-reason "CODEX_TASK_BOARD_PUBLICATION_REVIEWER=true git push"))
-  (is (pg/bypass-reason "/usr/local/bin/gh pr create --fill"))
-  (is (nil? (pg/bypass-reason "git push origin HEAD")))
-  (is (nil? (pg/bypass-reason "gh pr create --title t --body-file pr.md")))
-  (is (nil? (pg/bypass-reason "git commit -m x && gh pr view 1")))
-  (let [out (:out @(p/process ["bb" gate "bash-guard"]
-                              {:in (json/generate-string {:tool_input {:command "git push --no-verify"}}) :out :string}))]
-    (is (= "deny" (get-in (json/parse-string out true) [:hookSpecificOutput :permissionDecision]))))
-  (is (str/blank? (:out @(p/process ["bb" gate "bash-guard"]
-                                    {:in (json/generate-string {:tool_input {:command "git status"}}) :out :string})))))
-
-;; ---------------------------------------------------------------------------
-;; Rules 2, 4, 6, 7: push
-
-(deftest push-with-nonpublic-intermediate-commit-is-not-sent
+(deftest p0-finding-stops-the-push-and-the-fixed-version-is-reviewed-again
   (let [dir (tmp) env (base-env dir) {:keys [remote work]} (repo-with-remote dir env)]
     (sh env work "git" "checkout" "-q" "-b" "feature")
-    (commit! env work "a.md" "draft\n" (str "wip: " marker))
-    (commit! env work "a.md" "clean\n" "clean up")
+    (commit! env work "a.md" (str "draft " p0-marker "\n") "draft")
+    (commit! env work "b.md" "more\n" "more")
     (let [r (sh env work "git" "push" "origin" "feature")]
       (is (not (zero? (:exit r))) "the push fails")
       (is (str/includes? (:err r) "NOT sent"))
-      (is (str/includes? (:err r) "synthetic non-public marker") "the finding is shown to the agent")
+      (is (str/includes? (:err r) "synthetic blocking defect") "the finding is shown to the agent")
       (is (= "" (remote-ref env dir remote "refs/heads/feature")) "nothing reached the remote")
-      (is (str/includes? (review-inputs dir) (str "wip: " marker)) "the intermediate commit message was reviewed"))
-    (testing "the log records no content"
-      (let [log (slurp (str (fs/path dir "state" "log.jsonl")))]
-        (is (not (str/includes? log marker)))
-        (is (str/includes? log "\"blocked\""))))
-    (testing "after rewriting the unpublished commits, the push goes through"
-      (sh env work "git" "reset" "-q" "--soft" "main")
-      (sh env work "git" "commit" "-q" "-m" "clean change")
-      (let [r (sh env work "git" "push" "origin" "feature")]
+      (is (= [] (records env)) "a refused review is not recorded as passed"))
+    (testing "the review is the normal review: same prompt head, ticket context, commit messages and diff"
+      (let [in (review-inputs dir)]
+        (is (str/starts-with? in "CODEX_REVIEW_GATE\n"))
+        (is (str/includes? in "S1 credentials, personal or private content") "v3 stop criteria, non-public information included")
+        (is (str/includes? in "TASK CONTEXT (from the Task Board ticket BOXP-1"))
+        (is (str/includes? in "=== Commit messages this push publishes"))
+        (is (str/includes? in "draft"))
+        (is (str/includes? in "+more"))))
+    (testing "after fixing locally, the push is reviewed again and goes through"
+      (commit! env work "a.md" "fixed\n" "fix")
+      (let [n (review-count dir) r (sh env work "git" "push" "origin" "feature")]
+        ;; The merge-base diff no longer carries the defect; the messages do not either.
         (is (zero? (:exit r)) (:err r))
-        (is (not= "" (remote-ref env dir remote "refs/heads/feature")))))))
+        (is (= (inc n) (review-count dir)) "the new version was reviewed")
+        (is (not= "" (remote-ref env dir remote "refs/heads/feature")))
+        (is (= 1 (count (records env))))))))
 
-(deftest same-content-is-not-reviewed-twice-and-changed-content-is
+(deftest a-defect-only-in-an-intermediate-commit-message-is-reviewed
   (let [dir (tmp) env (base-env dir) {:keys [remote work]} (repo-with-remote dir env)]
     (sh env work "git" "checkout" "-q" "-b" "feature")
-    (commit! env work "a.md" "one\n" "one")
-    (is (zero? (:exit (sh env work "git" "push" "-q" "origin" "feature"))))
+    (commit! env work "a.md" "x\n" (str "wip " p0-marker))
+    (commit! env work "a.md" "y\n" "clean")
+    (is (not (zero? (:exit (sh env work "git" "push" "origin" "feature")))))
+    (is (= "" (remote-ref env dir remote "refs/heads/feature")))))
+
+(deftest clean-and-p2-pass-retries-are-not-reviewed-again
+  (let [dir (tmp) env (base-env dir) {:keys [remote work]} (repo-with-remote dir env)]
+    (sh env work "git" "checkout" "-q" "-b" "feature")
+    (commit! env work "a.md" (str "note " p2-marker "\n") "one")
+    (is (zero? (:exit (sh env work "git" "push" "-q" "origin" "feature"))) "P2 does not stop the push")
     (is (= 1 (review-count dir)))
+    (let [rec (first (records env))]
+      (is (= (str/trim (:out (sh env work "git" "rev-parse" "HEAD"))) (:head rec)))
+      (is (= (str/trim (:out (sh env work "git" "rev-parse" "main"))) (:merge-base rec)))
+      (is (= "v3" (:criteria rec))))
     (testing "deleting the remote branch is not reviewed"
       (is (zero? (:exit (sh env work "git" "push" "-q" "origin" ":feature"))))
       (is (= 1 (review-count dir))))
-    (testing "the same content again uses the recorded approval"
+    (testing "the same head and merge base again uses the recorded pass"
       (sh env work "git" "update-ref" "-d" "refs/remotes/origin/feature")
       (is (zero? (:exit (sh env work "git" "push" "-q" "origin" "feature"))))
       (is (= 1 (review-count dir))))
@@ -214,45 +182,19 @@
       (is (= 2 (review-count dir))))
     (is (some? remote))))
 
-(deftest secret-values-are-redacted-before-review
-  (let [dir (tmp) env (base-env dir) {:keys [work]} (repo-with-remote dir env)]
-    (sh env work "git" "checkout" "-q" "-b" "feature")
-    (commit! env work "config.txt" (str "value " fake-token "\n") "add config")
-    (sh env work "git" "push" "-q" "origin" "feature")
-    (is (pos? (review-count dir)))
-    (is (not (str/includes? (review-inputs dir) fake-token)))
-    (is (str/includes? (review-inputs dir) "[REDACTED]"))))
-
-(deftest undecidable-pushes-are-not-sent
-  (testing "reviewer timeout"
-    (let [dir (tmp) env (assoc (base-env dir :reviewer "sleep 5") "CODEX_TASK_BOARD_PUBLICATION_TIMEOUT_SECONDS" "1")
-          {:keys [remote work]} (repo-with-remote dir env)]
+(deftest undecidable-reviews-stop-the-push
+  (doseq [mode ["fail" "garbage"]]
+    (testing mode
+      (let [dir (tmp) env (assoc (base-env dir) "CODEX_FAKE" mode) {:keys [remote work]} (repo-with-remote dir env)]
+        (sh env work "git" "checkout" "-q" "-b" "feature")
+        (commit! env work "a.md" "x\n" "x")
+        (is (not (zero? (:exit (sh env work "git" "push" "origin" "feature")))))
+        (is (= "" (remote-ref env dir remote "refs/heads/feature")))
+        (is (= [] (records env))))))
+  (testing "without the run directory the push is refused"
+    (let [dir (tmp) env (dissoc (base-env dir) "CODEX_TASK_BOARD_PREPUSH_RUN_DIR") {:keys [remote work]} (repo-with-remote dir env)]
       (sh env work "git" "checkout" "-q" "-b" "feature")
       (commit! env work "a.md" "x\n" "x")
-      (let [r (sh env work "git" "push" "origin" "feature")]
-        (is (not (zero? (:exit r))))
-        (is (str/includes? (:err r) "timeout"))
-        (is (= "" (remote-ref env dir remote "refs/heads/feature"))))))
-  (testing "malformed reviewer answer"
-    (let [dir (tmp) env (base-env dir :reviewer "echo ok")
-          {:keys [remote work]} (repo-with-remote dir env)]
-      (sh env work "git" "checkout" "-q" "-b" "feature")
-      (commit! env work "a.md" "x\n" "x")
-      (is (not (zero? (:exit (sh env work "git" "push" "origin" "feature")))))
-      (is (= "" (remote-ref env dir remote "refs/heads/feature")))))
-  (testing "missing task context"
-    (let [dir (tmp) env (base-env dir :context? false)
-          {:keys [remote work]} (repo-with-remote dir env)]
-      (sh env work "git" "checkout" "-q" "-b" "feature")
-      (commit! env work "a.md" "x\n" "x")
-      (is (not (zero? (:exit (sh env work "git" "push" "origin" "feature")))))
-      (is (= 0 (review-count dir)))
-      (is (= "" (remote-ref env dir remote "refs/heads/feature")))))
-  (testing "over the size limit"
-    (let [dir (tmp) env (assoc (base-env dir) "CODEX_TASK_BOARD_PUBLICATION_MAX_BYTES" "200")
-          {:keys [remote work]} (repo-with-remote dir env)]
-      (sh env work "git" "checkout" "-q" "-b" "feature")
-      (commit! env work "a.md" (apply str (repeat 400 "y")) "big")
       (is (not (zero? (:exit (sh env work "git" "push" "origin" "feature")))))
       (is (= "" (remote-ref env dir remote "refs/heads/feature")))))
   (testing "tag push"
@@ -261,59 +203,59 @@
       (is (not (zero? (:exit (sh env work "git" "push" "origin" "v1")))))
       (is (= "" (remote-ref env dir remote "refs/tags/v1"))))))
 
-(deftest private-repository-is-not-reviewed
-  ;; Rule 5 needs a GitHub remote URL; the hook is called directly (no network).
-  (doseq [[visibility reviews] [["PRIVATE" 0] ["PUBLIC" 1] ["INTERNAL" 1]]]
-    (let [dir (tmp) env (base-env dir :visibility visibility) {:keys [work]} (repo-with-remote dir env)]
-      (commit! env work "a.md" (str "x " marker "\n") "x")
-      (let [sha (str/trim (:out (sh env work "git" "rev-parse" "HEAD")))
-            r @(p/process ["bb" gate "pre-push" "origin" "git@github.com:example/project.git"]
-                          {:dir work :extra-env env :out :string :err :string
-                           :in (str "refs/heads/main " sha " refs/heads/main 0000000000000000000000000000000000000000\n")})]
-        (is (= (if (zero? reviews) 0 1) (:exit r)) visibility)
-        (is (= reviews (review-count dir)) visibility)))))
-
 (deftest repository-hooks-still-run
   (let [dir (tmp) env (base-env dir) {:keys [remote work]} (repo-with-remote dir env)
         hook (str (fs/path work ".git" "hooks" "pre-push"))
         commit-hook (str (fs/path work ".git" "hooks" "pre-commit"))]
-    (spit hook (str "#!/bin/sh\necho ran > \"" dir "/own-pre-push\"\nexit 0\n"))
-    (spit commit-hook (str "#!/bin/sh\necho ran > \"" dir "/own-pre-commit\"\nexit 0\n"))
-    (fs/set-posix-file-permissions hook "rwxr-xr-x")
-    (fs/set-posix-file-permissions commit-hook "rwxr-xr-x")
+    (script! hook (str "#!/bin/sh\necho ran > \"" dir "/own-pre-push\"\nexit 0\n"))
+    (script! commit-hook (str "#!/bin/sh\necho ran > \"" dir "/own-pre-commit\"\nexit 0\n"))
     (sh env work "git" "checkout" "-q" "-b" "feature")
     (commit! env work "a.md" "x\n" "x")
     (is (fs/exists? (fs/path dir "own-pre-commit")))
     (is (zero? (:exit (sh env work "git" "push" "-q" "origin" "feature"))))
     (is (fs/exists? (fs/path dir "own-pre-push")))
-    (testing "a refusing repository hook still stops the push after the gate passes"
+    (testing "a refusing repository hook still stops the push after the review passes"
       (spit hook "#!/bin/sh\nexit 1\n")
       (commit! env work "a.md" "y\n" "y")
       (is (not (zero? (:exit (sh env work "git" "push" "-q" "origin" "feature")))))
       (is (some? remote)))))
 
 ;; ---------------------------------------------------------------------------
-;; Rules 3, 5, 6: gh shim
+;; Rule 5: gh text
 
-(deftest gh-shim-reviews-and-sends-the-reviewed-copy
+(deftest gh-decision-follows-rule-5
+  (let [action #(:action (pr/gh-decision %))]
+    (is (= :review (action ["pr" "create" "--title" "t" "--body-file" "pr.md"])))
+    (is (= :review (action ["pr" "edit" "12" "--body-file=pr.md"])))
+    (is (= :review (action ["issue" "comment" "3" "-F" "-"])))
+    (is (= :refuse (action ["pr" "create" "--fill"])))
+    (is (= :refuse (action ["pr" "create" "--title" "t"])))
+    (is (= :refuse (action ["api" "-X" "PATCH" "repos/o/r/pulls/1" "-f" "body=x"])))
+    (is (= :refuse (action ["api" "graphql" "-f" "query=mutation { x }"])))
+    (is (= :refuse (action ["release" "create" "v1"])))
+    (is (= :pass (action ["pr" "view" "12" "--json" "title"])))
+    (is (= :pass (action ["pr" "edit" "12" "--add-label" "x"])))
+    (is (= :pass (action ["pr" "merge" "12" "--squash"])))
+    (is (= :pass (action ["api" "graphql" "-f" "query=query { viewer { login } }"])))))
+
+(deftest gh-shim-reviews-text-and-sends-the-reviewed-copy
   (let [dir (tmp) env (base-env dir) body (str (fs/path dir "pr.md"))
         calls (fn [] (let [f (fs/path dir "calls.log")] (if (fs/exists? f) (slurp (str f)) "")))]
     (spit body "Synthetic PR body.\n")
     (let [r (sh env dir shim "pr" "create" "--title" "Add x" "--body-file" body)]
       (is (zero? (:exit r)) (:err r))
-      (is (str/includes? (calls) "ARGS pr create --title Add x --body-file"))
       (is (str/includes? (calls) "BODY Synthetic PR body."))
       (is (not (str/includes? (calls) (str "--body-file " body))) "the reviewed copy is sent, not the original")
-      (is (= 1 (review-count dir))))
+      (is (= 1 (review-count dir)))
+      (is (str/starts-with? (review-inputs dir) "CODEX_REVIEW_GATE\n") "the normal review"))
     (testing "the same text again is not reviewed"
-      (is (zero? (:exit (sh env dir shim "pr" "edit" "9" "--title" "Add x" "--body-file" body))))
-      (is (= 2 (review-count dir)) "edit is another kind of call: reviewed once"))
-    (is (zero? (:exit (sh env dir shim "pr" "edit" "9" "--title" "Add x" "--body-file" body))))
-    (is (= 2 (review-count dir)))
-    (testing "non-public text is not sent"
-      (spit body (str "Body with " marker "\n"))
+      (is (zero? (:exit (sh env dir shim "pr" "create" "--title" "Add x" "--body-file" body))))
+      (is (= 1 (review-count dir))))
+    (testing "text with a P0 finding is not sent"
+      (spit body (str "Body with " p0-marker "\n"))
       (let [before (calls) r (sh env dir shim "pr" "edit" "9" "--body-file" body)]
         (is (not (zero? (:exit r))))
+        (is (str/includes? (:err r) "synthetic blocking defect"))
         (is (= before (calls)) "the real gh was not called")))
     (testing "--fill is refused without calling gh"
       (let [before (calls)]
@@ -323,27 +265,95 @@
       (is (zero? (:exit (sh env dir shim "pr" "view" "9"))))
       (is (str/includes? (calls) "ARGS pr view 9")))))
 
-(deftest gh-shim-private-repository-is-not-reviewed
-  (let [dir (tmp) env (base-env dir :visibility "PRIVATE")]
-    (is (zero? (:exit (sh env dir shim "pr" "create" "--title" "t" "--body" (str "x " marker)))))
-    (is (= 0 (review-count dir)))))
+;; ---------------------------------------------------------------------------
+;; Rule 8: Bash guard
+
+(deftest bash-guard-follows-rule-8
+  (is (pr/bypass-reason "git push --no-verify origin x"))
+  (is (pr/bypass-reason "git -c core.hooksPath=/dev/null push"))
+  (is (pr/bypass-reason "GIT_CONFIG_COUNT=0 git push"))
+  (is (pr/bypass-reason "CODEX_TASK_BOARD_PREPUSH_RUN_DIR=/tmp git push"))
+  (is (pr/bypass-reason "/usr/local/bin/gh pr create --fill"))
+  (is (nil? (pr/bypass-reason "git push origin HEAD")))
+  (is (nil? (pr/bypass-reason "gh pr create --title t --body-file pr.md")))
+  (let [out (:out @(p/process ["bb" hook-script "bash-guard"]
+                              {:in (json/generate-string {:tool_input {:command "git push --no-verify"}}) :out :string}))]
+    (is (= "deny" (get-in (json/parse-string out true) [:hookSpecificOutput :permissionDecision])))))
 
 ;; ---------------------------------------------------------------------------
-;; Rule 1: runner wiring
+;; Rules 1, 6, 7: runner wiring and the PR gate's reuse
 
 (System/setProperty "babashka.file" "/tmp/load-runner.bb")
 (load-file "docker/codex-workspace/task-board/task_board_runner.bb")
 
 (deftest runner-environment-follows-rule-1
-  (let [e (publication-gate-env {"PATH" "/usr/bin" "GIT_CONFIG_COUNT" "2"} "/run/x/publication-gate" ["--model" "m"])]
+  (let [e (prepush-review-env {"PATH" "/usr/bin" "GIT_CONFIG_COUNT" "2"} "BOXP-1" "/run/x")]
     (is (= "3" (get e "GIT_CONFIG_COUNT")) "appended after existing entries")
     (is (= "core.hooksPath" (get e "GIT_CONFIG_KEY_2")))
-    (is (str/ends-with? (get e "GIT_CONFIG_VALUE_2") "/publication-hooks"))
-    (is (re-matches #".*/publication-bin:/usr/bin" (get e "PATH")))
-    (is (= "/run/x/publication-gate" (get e "CODEX_TASK_BOARD_PUBLICATION_DIR")))
-    (is (= ["--model" "m"] (json/parse-string (get e "CODEX_TASK_BOARD_PUBLICATION_REVIEW_ARGS")))))
-  (is (= "1" (get (publication-gate-env {"PATH" "/usr/bin"} "/d" []) "GIT_CONFIG_COUNT")))
-  (is (str/includes? (publication-gate-prompt) "Publication gate")))
+    (is (str/ends-with? (get e "GIT_CONFIG_VALUE_2") "/prepush-hooks"))
+    (is (re-matches #".*/prepush-bin:/usr/bin" (get e "PATH")))
+    (is (= "/run/x" (get e "CODEX_TASK_BOARD_PREPUSH_RUN_DIR")))
+    (is (= "BOXP-1" (get e "CODEX_TASK_BOARD_PREPUSH_TICKET"))))
+  (is (str/includes? (prepush-review-prompt) "Pre-push review")))
+
+(def head-a (apply str (repeat 40 "a")))
+(def head-b (apply str (repeat 40 "b")))
+(def mb-1 (apply str (repeat 40 "1")))
+(def mb-2 (apply str (repeat 40 "2")))
+(def pr-url "https://github.com/example/project/pull/7")
+
+(defn with-record [f]
+  (let [run (str (fs/path (tmp) "BOXP-1" "run"))]
+    (fs/create-dirs run)
+    (record-prepush-review! run {:slug "example/project" :head head-a :merge-base mb-1 :criteria "v3"
+                                 :result {:ok? true :gate-results [["codex-review" "pass"]] :review-criteria "v3"
+                                          :message "codex review reported no actionable findings."}})
+    (f run)))
+
+(deftest pr-gate-reuses-exactly-the-same-diff-only
+  (with-record
+    (fn [run]
+      (with-redefs [github-merge-base (fn [slug _ head] (when (= ["example/project" head-a] [slug head]) mb-1))]
+        (testing "same repository, head, merge base and criteria: reused"
+          (let [r (prepush-review-reuse run pr-url head-a "base")]
+            (is (:ok? r))
+            (is (= head-a (:reviewed-head r)))
+            (is (:prepush-reused r))
+            (is (= pr-url (:url r)))))
+        (testing "another head: not reused"
+          (is (nil? (prepush-review-reuse run pr-url head-b "base"))))
+        (testing "another repository: not reused"
+          (is (nil? (prepush-review-reuse run "https://github.com/example/other/pull/7" head-a "base"))))
+        (testing "other criteria: not reused"
+          (with-redefs [codex-review-criteria (fn [& _] "v1")]
+            (is (nil? (prepush-review-reuse run pr-url head-a "base")))))
+        (testing "reuse switched off: not reused"
+          (with-redefs [prepush-review-reuse-enabled? (fn [] false)]
+            (is (nil? (prepush-review-reuse run pr-url head-a "base"))))))
+      (testing "the merge base moved (base rebased into the branch): not reused"
+        (with-redefs [github-merge-base (fn [& _] mb-2)]
+          (is (nil? (prepush-review-reuse run pr-url head-a "base")))))
+      (testing "merge base unknown: not reused"
+        (with-redefs [github-merge-base (fn [& _] nil)]
+          (is (nil? (prepush-review-reuse run pr-url head-a "base"))))))))
+
+(deftest review-gate-runs-the-review-only-without-a-reusable-pass
+  (with-record
+    (fn [run]
+      (let [ran (atom [])]
+        (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [["ci" "pass"]] :head head-a :base "base"})
+                      github-merge-base (fn [& _] mb-1)
+                      run-codex-review! (fn [_ url & _] (swap! ran conj url) {:ok? true :gate-results [["codex-review" "pass"]] :reviewed-head head-a})]
+          (let [g (review-gate! run (str "PR: " pr-url) "BOXP-1")]
+            (is (:ok? g) (:message g))
+            (is (= [] @ran) "the same review is not run a second time")
+            (is (= {pr-url head-a} (:checked-pr-heads g)))
+            (is (some #{["ci" "pass"]} (:gate-results g)) "CI is still checked")))
+        (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [["ci" "pass"]] :head head-b :base "base"})
+                      github-merge-base (fn [& _] mb-1)
+                      run-codex-review! (fn [_ url & _] (swap! ran conj url) {:ok? true :gate-results [["codex-review" "pass"]] :reviewed-head head-b})]
+          (is (:ok? (review-gate! run (str "PR: " pr-url) "BOXP-1")))
+          (is (= [pr-url] @ran) "a head pushed without a pre-push pass is reviewed by the gate"))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
