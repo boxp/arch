@@ -1,0 +1,20 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "GitHubTerraformApplyEnvironmentOnly",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Principal": {
+        "Federated": "${oidc_provider_arn}"
+      },
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": "repo:${repo}:environment:${environment}",
+          "token.actions.githubusercontent.com:job_workflow_ref": "${repo}/${workflow}@refs/heads/main"
+        }
+      }
+    }
+  ]
+}
