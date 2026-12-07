@@ -54,6 +54,7 @@ limit_case() {
   printf '{"providers":{"llama.cpp":{"baseUrl":"http://127.0.0.1:%s/v1","models":[{"id":"qwen4-35b-a3b"}]}}}' "$port" >"$tmp/models.json"
   printf '{:ticket "%s" :run-id "R1"}\n' "$ticket" >"$tmp/state/locks/$ticket.edn"
   sleep 0.5
+  # shellcheck disable=SC2016 # the bb program is literal; $HOME and $i belong to the fake pi script
   env CODEX_TASK_BOARD_VAULT="$tmp/vault" CODEX_TASK_BOARD_ROOT="$tmp/state" \
     CODEX_TASK_BOARD_LOCALLLM_CODER_PI_MODELS="$tmp/models.json" CODEX_TASK_BOARD_LOCALLLM_CODER_MODEL=qwen4-35b-a3b \
     CODEX_TASK_BOARD_LOCALLLM_CODER_PUBLISH=1 CODEX_TASK_BOARD_LOCALLLM_CODER_MAX_TOOL_CALLS=250 \
