@@ -235,6 +235,11 @@
     (is (= :refuse (action ["release" "create" "v1"])))
     (is (= :pass (action ["pr" "view" "12" "--json" "title"])))
     (is (= :pass (action ["pr" "edit" "12" "--add-label" "x"])))
+    (is (= :review (action ["pr" "close" "12" "--comment" "done"])))
+    (is (= :review (action ["issue" "reopen" "3" "-c" "again"])))
+    (is (= :pass (action ["pr" "close" "12"])))
+    (is (= :review (action ["pr" "review" "12" "--comment" "-b" "x"])))
+    (is (= :review (action ["pr" "merge" "12" "--squash" "--subject" "s" "--body" "b"])))
     (is (= :pass (action ["pr" "merge" "12" "--squash"])))
     (is (= :pass (action ["api" "graphql" "-f" "query=query { viewer { login } }"])))))
 

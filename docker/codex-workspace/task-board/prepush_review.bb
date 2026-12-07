@@ -218,14 +218,23 @@
    ["pr" "review"] {}
    ["issue" "create"] {:need-title? true :need-body? true}
    ["issue" "edit"] {}
-   ["issue" "comment"] {:need-body? true}})
+   ["issue" "comment"] {:need-body? true}
+   ;; A comment given to close / reopen is published as well.
+   ["pr" "close"] {}
+   ["pr" "reopen"] {}
+   ["issue" "close"] {}
+   ["issue" "reopen"] {}
+   ;; The subject / body of a merge commit becomes public history.
+   ["pr" "merge"] {}})
 
 (def refused-commands #{["gist" "create"] ["gist" "edit"] ["release" "create"] ["release" "edit"] ["release" "upload"]})
 
 (def undecidable-flags #{"--fill" "--fill-first" "--fill-verbose" "--web" "-w" "--editor" "-e" "--template" "-T" "--recover"})
 
-(def title-flags #{"--title" "-t"})
+(def title-flags #{"--title" "-t" "--subject"})
 (def body-flags #{"--body" "-b"})
+;; Only for close / reopen: there --comment/-c carries the text (for pr review it is a switch).
+(def comment-flags #{"--comment" "-c"})
 (def body-file-flags #{"--body-file" "-F"})
 
 (defn split-flag [a]
@@ -234,7 +243,7 @@
 (defn command-of [args]
   (vec (take 2 (take-while #(not (str/starts-with? (str %) "-")) args))))
 
-(defn parse-text-args [args]
+(defn parse-text-args [args & [comment-text?]]
   (loop [[a & more] args, acc {}]
     (if (nil? a)
       acc
@@ -243,7 +252,7 @@
         (cond
           (undecidable-flags n) (recur more (assoc acc :undecidable n))
           (title-flags n) (let [[v r] (take-value)] (recur r (assoc acc :title v :title? true)))
-          (body-flags n) (let [[v r] (take-value)] (recur r (assoc acc :body v :body? true)))
+          (or (body-flags n) (and comment-text? (comment-flags n))) (let [[v r] (take-value)] (recur r (assoc acc :body v :body? true)))
           (body-file-flags n) (let [[v r] (take-value)] (recur r (assoc acc :body-file v :body? true)))
           (#{"--repo" "-R"} n) (let [[v r] (take-value)] (recur r (assoc acc :repo v)))
           :else (recur more acc))))))
@@ -281,7 +290,7 @@
       {:action :refuse :reason "gh api writes are not reviewed; use gh pr/issue create, edit or comment with explicit text"}
       (gated-commands cmd)
       (let [{:keys [need-title? need-body?]} (gated-commands cmd)
-            t (parse-text-args (drop 2 args))]
+            t (parse-text-args (drop 2 args) (#{"close" "reopen"} (second cmd)))]
         (cond
           (:undecidable t) {:action :refuse :reason (str (:undecidable t) " leaves the text undecided; pass --title and --body/--body-file")}
           (or (and need-title? (not (:title? t))) (and need-body? (not (:body? t))))
