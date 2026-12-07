@@ -6954,7 +6954,10 @@
   (try
     (let [stat (with-open [in (java.io.FileInputStream. (str "/proc/" pid "/stat"))] (String. (.readAllBytes in)))]
       (str/split (str/trim (subs stat (inc (str/last-index-of stat ")")))) #"\s+"))
-    (catch java.io.FileNotFoundException _ nil)))
+    (catch java.io.FileNotFoundException _ nil)
+    ;; Reaped between open and read: the kernel answers ESRCH, i.e. gone too.
+    (catch java.io.IOException e
+      (if (re-find #"No such process" (str (.getMessage e))) nil (throw e)))))
 
 (defn localllm-coder-pid1-alive?
   "PID 1 of the sandbox namespace (outer pid + starttime from --pid-file) is
