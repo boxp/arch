@@ -775,5 +775,35 @@
       matchPackageNames: ["cursor/plugins"],
       schedule: ["before 9am on monday"],
     },
+    // ⏸ BOXP-1125 [HASHICORP-HOLD] 一時抑止 (理由・解除条件・監視先の正本は docs/project_docs/BOXP-590/blockers.md)。
+    // 2026-12-07 の Aikido の報告 (HashiCorp の CI から release 署名鍵や Terraform Registry 同期 token が
+    // 流出した疑い。HashiCorp の公式確認はまだない) を受け、HashiCorp が発行・署名する依存の新版を
+    // 自動で取り込まない。対象は packageName が hashicorp/ で始まるものだけ:
+    // Terraform 本体 (aqua の hashicorp/terraform)、hashicorp/* provider (aws・google・random・time・null・tls)、
+    // hashicorp/setup-terraform。第三者の provider (cloudflare/cloudflare 等) や OpenTofu は名前だけで巻き込まない。
+    // - 新版の検知は Dependency Dashboard の Pending Approval に残し、PR は作らない。
+    //   Dashboard のチェックは「PR 作成の許可」だけで merge の承認ではなく、bot・agent は Owner の代わりにチェックしない。
+    // - automerge: false により PR 本文が "Automerge: Disabled" になり、test.yaml の enable-auto-merge も動かない
+    //   (Owner が承認して作った PR も手動 merge)。
+    // - 現行版は変えない (この rule は新版の PR を止めるだけで、版を戻したり上げたりしない)。
+    // 解除: (1) HashiCorp の公式な鍵・資格情報の失効/再発行と影響範囲の公表を確認し (2) その結果を Owner に報告し
+    //       (3) Owner が再開を判断した時に、
+    //       この 2 つの rule を削除する PR を出す。自動では解除しない。
+    {
+      matchPackageNames: ["/^hashicorp\\//"],
+      dependencyDashboardApproval: true,
+      automerge: false,
+      addLabels: ["hashicorp-hold", "manual-review-required"],
+    },
+    // [HASHICORP-HOLD] terraform の lock file maintenance は .terraform.lock.hcl の provider (hashicorp/* を含む) を
+    // 制約の範囲で最新へ上げ得る (前回の #15925 で上がったのは cloudflare/cloudflare だけ)。上の rule は package 単位なので
+    // この経路を止められないため、
+    // terraform manager の lock file maintenance だけを止める (npm・uv などの lock file maintenance は従来どおり)。
+    // 副作用: cloudflare/cloudflare の lock 再生成も同じ期間止まる (版の更新 PR は従来どおり出る)。
+    {
+      matchManagers: ["terraform"],
+      matchUpdateTypes: ["lockFileMaintenance"],
+      enabled: false,
+    },
   ],
 }
