@@ -1,9 +1,10 @@
 // BOXP-1122: 座る・立つ途中のひざ（二重のひざ・太ももの段差・すねの二重輪郭・ぶらぶら時のひざ当て）を、変更前後の build で同じ条件のコマにして比べる。BFF は完全にモック（token 不要）。
 // 実行: Playwright 1.56.1 で `PW_WS=ws://host:port/ node knee1122.mjs <build の dist> <出力先> <mode> [label]`
 //   frames : 時計を止めて 1/30 秒ずつ進め、立ち → 座る → 座っている（足のぶらぶら。途中の 7 秒は写さない）→ 自分から立つ を、全身と膝の拡大の PNG に書く（30fps で並べると通常速度）。
-//            SLOW=4 で 1/(30×4) 秒ずつ（4 倍スロー）。
+//            SLOW=4 で 1/(30×4) 秒ずつ（4 倍スロー）。HOLD（座り切ってから写す秒、既定 1.5）・SWING（ぶらぶらを写す秒、既定 4.5。0 で省いてすぐ立つ）。
+//            STAND=urgent で、自分から立つ代わりに「動きを減らす」へ切り替えて急いで立たせる（S5 の 0.4 秒の戻り）。
 //   mark   : 太ももの絵のひざの裏打ち（モデル y ≥ 1078）を真緑、ひざから下の絵を真っ赤に塗った絵へ差し替え、座る・ぶらぶら・立つの全コマで
-//            ひざ当て（赤）の外に出た緑の画素を数える（緑が見える = 宙に浮いたひざの裏打ち）。
+//            ひざ当て（赤）の外に出た緑の画素を数える（緑が見える = 宙に浮いたひざの裏打ち）。SEATED（座っている間のコマ数、1/20 秒ずつ、既定 400）・STAND=urgent は frames と同じ。
 //   measure: 座りの絵をすべて透明にし、座り具合 0.9 前後で立ち姿の脚の左右の中心を、モデルの行ごとに測る（すねの絵との横のずれを見る）。
 // 画面は家の画面そのまま（API は模擬、未ログイン）。描く前にキャンバス以外（吹き出し・会話・通知・入力欄・時計）を見えなくし、アバターの範囲だけを切り抜く。
 import { chromium } from 'playwright'
@@ -123,14 +124,18 @@ if (MODE === 'frames') {
   // 椅子が出るのを待つ間（座り具合 0）は通常の速さ、座り具合が動いている間だけ slow。
   for (let i = 0, lv = 0; i < 3000; i++) { await page.clock.runFor(lv > 0.001 ? slow : 1000 / 30); await shot('sit'); const s = await state(page); lv = s.level; if (s.phase === 'seated') break }
   // 座り切った後: 1.5 秒写し、足のぶらぶらが始まるまで SKIP ミリ秒（既定 7 秒）を写さずに進め、ぶらぶらを 4.5 秒写す（乱数を定数にしているので変更前後で同じ時刻に振れる）。
-  await step(slow, 'seated', Math.round(45 * SLOW))
-  for (let t = 0; t < Number(process.env.SKIP ?? 7000); t += 50) await page.clock.runFor(50)
-  rows.push({ n, phase: 'skip', ms: Number(process.env.SKIP ?? 7000) })
-  await step(slow, 'seated', Math.round(135 * SLOW))
-  await page.evaluate(() => window.__kohakoHome.playSeat('stand'))
+  const HOLD = Number(process.env.HOLD ?? 1.5), SWING = Number(process.env.SWING ?? 4.5)
+  await step(slow, 'seated', Math.round(30 * HOLD * SLOW))
+  if (SWING > 0) {
+    for (let t = 0; t < Number(process.env.SKIP ?? 7000); t += 50) await page.clock.runFor(50)
+    rows.push({ n, phase: 'skip', ms: Number(process.env.SKIP ?? 7000) })
+    await step(slow, 'seated', Math.round(30 * SWING * SLOW))
+  }
+  if (process.env.STAND === 'urgent') await page.emulateMedia({ reducedMotion: 'reduce' })
+  else await page.evaluate(() => window.__kohakoHome.playSeat('stand'))
   for (let i = 0, lv = 1; i < 3000; i++) { await page.clock.runFor(lv < 0.999 ? slow : 1000 / 30); await shot('stand'); const s = await state(page); lv = s.level; if (s.phase === 'standing') break }
   await step(slow, 'standing', SLOW > 1 ? 10 : 15)
-  fs.writeFileSync(path.join(OUT, 'frames.json'), JSON.stringify({ label: LABEL, slow: SLOW, clips, rows, errors }, null, 1))
+  fs.writeFileSync(path.join(OUT, 'frames.json'), JSON.stringify({ label: LABEL, slow: SLOW, stand: process.env.STAND ?? 'self', clips, rows, errors }, null, 1))
   console.log(LABEL, 'frames', n, 'errors', errors.length)
 }
 
@@ -159,7 +164,8 @@ if (MODE === 'mark') {
   await page.evaluate(() => window.__kohakoHome.playSeat('sit'))
   for (let i = 0; i < 400; i++) { await page.clock.runFor(25); await rec('sit'); if ((await state(page)).phase === 'seated') break }
   for (let i = 0; i < Number(process.env.SEATED ?? 400); i++) { await page.clock.runFor(50); await rec('seated') }
-  await page.evaluate(() => window.__kohakoHome.playSeat('stand'))
+  if (process.env.STAND === 'urgent') await page.emulateMedia({ reducedMotion: 'reduce' })
+  else await page.evaluate(() => window.__kohakoHome.playSeat('stand'))
   for (let i = 0; i < 400; i++) { await page.clock.runFor(25); await rec('stand'); if ((await state(page)).phase === 'standing') break }
   const max = (ph) => Math.max(0, ...rows.filter((r) => r.phase === ph).map((r) => r.green))
   const summary = { label: LABEL, clipScale: clip, maxGreen: { sit: max('sit'), seated: max('seated'), stand: max('stand') }, framesWithGreen: rows.filter((r) => r.green > 0).length, frames: rows.length, errors }
