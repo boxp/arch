@@ -6467,6 +6467,14 @@
   [path]
   (max 4096 (try (.getBlockSize (java.nio.file.Files/getFileStore (fs/path path))) (catch Exception _ 4096))))
 
+(defn localllm-coder-index-size
+  "Size of the worktree's index by stat (never read); 0 when there is none."
+  [path]
+  (try (let [r @(p/process ["git" "-C" (str path) "rev-parse" "--path-format=absolute" "--git-path" "index"] {:out :string :err :string})
+             idx (str/trim (:out r))]
+         (if (and (zero? (:exit r)) (fs/regular-file? idx {:nofollow-links true})) (fs/size idx) 0))
+       (catch Exception _ 0)))
+
 (defn localllm-coder-change-list!
   "One repo's changed paths (git status, written by a bounded child to tmp-file
   and read only within list-max-bytes). {:ok? true :dirty? :entries :bytes},
@@ -6499,10 +6507,16 @@
                                                  (or (fs/exists? f {:nofollow-links true}) (fs/sym-link? f)) block
                                                  :else 0)))
                                  names))]
+          ;; 2026-12-07 codex review P0: the tree objects (one block per
+          ;; changed entry and directory level) and the index (the run-dir copy
+          ;; and the publish rewrite: 2 x blocks(index + 160 per entry)) count too.
+          (let [trees (* block (reduce + 0 (map #(inc (count (re-seq #"/" %))) names)))
+                index (if (pos? entries) (* 2 (blocks (+ (localllm-coder-index-size path) (* 160 entries)))) 0)
+                bytes (+ bytes trees index)]
           (cond
             (> entries max-entries) {:ok? false :category "commit-too-large" :detail (str "entries=" entries " max=" max-entries)}
             (> bytes commit-max-bytes) {:ok? false :category "commit-too-large" :detail (str "bytes=" bytes " max=" commit-max-bytes)}
-            :else {:ok? true :dirty? (pos? entries) :entries entries :bytes bytes}))))
+            :else {:ok? true :dirty? (pos? entries) :entries entries :bytes bytes})))))
     (catch Exception e {:ok? false :category "patch-failed" :detail (sanitize-blocker-reason (.getMessage e))})
     (finally (fs/delete-if-exists tmp-file))))
 
@@ -6519,7 +6533,10 @@
        "p=$1 base=$2 repo=$3 idx=$4\n"
        "src=$(git rev-parse --git-path index)\n"
        "rm -f \"$idx\"\n"
-       "if [ -f \"$src\" ]; then cp \"$src\" \"$idx\"; fi\n"
+       ;; -p keeps the index mtime: git's racy-clean check compares it with
+       ;; the files' mtimes, and a fresh copy made a same-size change written
+       ;; in the same tick look clean (it was missing from the patch).
+       "if [ -f \"$src\" ]; then cp -p \"$src\" \"$idx\"; fi\n"
        "GIT_INDEX_FILE=$idx git -c core.fsmonitor=false add -A\n"
        "exec >>\"$p\"\n"
        "printf '# Repository: %s\\n' \"$repo\"\n"
@@ -6536,16 +6553,19 @@
   {:ok? true :bytes :diff-stat [...]} or {:ok? false :category :detail}; on
   failure no patch is left and the worktrees are untouched."
   ([workspace base-shas patch-path] (localllm-coder-diff! workspace base-shas patch-path (localllm-coder-patch-limits)))
-  ([workspace base-shas patch-path {:keys [patch-max-bytes] :as limits}]
+  ([workspace base-shas patch-path {:keys [patch-max-bytes commit-max-bytes] :as limits}]
    (fs/delete-if-exists patch-path)
    (fs/create-dirs (fs/parent (fs/absolutize patch-path)))
    (let [result
-         (loop [[{:keys [repo path]} & more] (filter :path (:repo-worktrees workspace)) acc []]
+         ;; 2026-12-07 codex review P0: the commit room reserved before the
+         ;; start is one budget for the run; every repo takes from what is left.
+         (loop [[{:keys [repo path]} & more] (filter :path (:repo-worktrees workspace)) acc [] used 0]
            (if-not path
              {:ok? true :diff-stat acc}
              (let [base (get base-shas path "HEAD")
                    head (str/trim (:out @(p/process ["git" "-C" path "rev-parse" "HEAD"] {:out :string :err :string})))
-                   changes (localllm-coder-change-list! path (str patch-path ".list") limits)]
+                   changes (localllm-coder-change-list! path (str patch-path ".list")
+                                                        (assoc limits :commit-max-bytes (- commit-max-bytes used)))]
                (if-not (:ok? changes)
                  (assoc changes :repo repo)
                  (let [r (localllm-coder-run-child! (localllm-coder-limited ["sh" "-c" localllm-coder-patch-script "sh" (str patch-path) base repo (str patch-path ".index")]
@@ -6559,7 +6579,8 @@
                      :else (recur more (conj acc {:repo repo :base base :head head
                                                   :committed? (and (not= "HEAD" base) (not= base head))
                                                   :dirty? (:dirty? changes) :entries (:entries changes)
-                                                  :changed-bytes (:bytes changes)}))))))))]
+                                                  :changed-bytes (:bytes changes)})
+                                (+ used (:bytes changes)))))))))]
      (if (:ok? result)
        (assoc result :bytes (if (fs/exists? patch-path) (fs/size patch-path) 0))
        (do (fs/delete-if-exists patch-path) result)))))
@@ -6582,12 +6603,17 @@
   "After the sandbox is empty: moves pr.md out (keep-pr-draft!) and deletes tmp;
   HOME is deleted only when the draft was moved or there was none (no entry at
   all). spec 閉じ込め 7 (2026-12-07 codex review P0): a draft that could not
-  be moved (a second hard link, a failed move) keeps HOME as it is."
+  be moved (a second hard link, a symlink, a failed move) keeps HOME and TMP
+  as they are."
   [home tmp run-dir]
   (let [kept? (localllm-coder-keep-pr-draft! home run-dir)
         p (fs/path home "pr.md")
         home-kept? (and (not kept?) (or (fs/exists? p {:nofollow-links true}) (fs/sym-link? p)))]
-    (doseq [d (if home-kept? [tmp] [home tmp])] (try (fs/delete-tree d) (catch Exception _ nil)))
+    ;; 2026-12-07 codex review P0: a pr.md that was not moved may point into
+    ;; TMP (or anywhere the model wrote), so nothing is deleted then; HOME and
+    ;; TMP stay for the next run within the start budget.
+    (when-not home-kept?
+      (doseq [d [home tmp]] (try (fs/delete-tree d) (catch Exception _ nil))))
     {:kept? kept? :home-kept? home-kept?}))
 
 (defn localllm-coder-keep-pr-draft!
@@ -7026,8 +7052,14 @@
   arch CI treats as its CI definition (.github/scripts/ci-changed-files.sh
   ci-definition). The PR CI runs the decision scripts of the merge candidate, so
   a model change there could pass the required status-check without the checks
-  or open the privileged jobs; the runner does not publish such a change."
-  [".github" "tfaction-root.yaml" "aqua/aqua-policy.yaml" "aqua/registry.yaml"])
+  or open the privileged jobs; the runner does not publish such a change.
+  2026-12-07 codex review P0: one rule instead of a list of CI files — the
+  route never publishes a change to what judges or confines it: the CI
+  definition, the checkers the required checks run from the PR (the top-level
+  tests/ tree: replay, Lean models, runner suites) and the route's own jail and
+  runner (docker/codex-workspace/). Such a change is left as the patch."
+  [".github" "tfaction-root.yaml" "aqua/aqua-policy.yaml" "aqua/registry.yaml"
+   "tests" "docker/codex-workspace"])
 
 (defn localllm-coder-publish-repo!
   "Commit, push and create/update the PR for one repo. `sh` runs a command
@@ -18158,8 +18190,16 @@
                   ;; a model commit (not only the working tree) is checked too
                   (try! #(do (spit (str (fs/path work ".github" "scripts" "ci-trust-decision.sh")) "exit 0\n")
                              (g work "commit" "-qam" "model")))
+                  ;; 2026-12-07 codex review P0: the checkers the required
+                  ;; checks run from the PR (top-level tests/) and the route's own
+                  ;; jail and runner (docker/codex-workspace/) are refused as well.
+                  (try! #(do (fs/create-dirs (fs/path work "tests" "codex-workspace"))
+                             (spit (str (fs/path work "tests" "codex-workspace" "replay.bb")) "(System/exit 0)\n")))
+                  (try! #(do (fs/create-dirs (fs/path work "docker" "codex-workspace" "task-board"))
+                             (spit (str (fs/path work "docker" "codex-workspace" "task-board" "r.bb")) "x\n")))
                   (try! #(spit (str (fs/path work "docs" "a.md")) "2\n"))])
                [[false "publish-ci-definition" ""] [false "publish-ci-definition" ""] [false "publish-ci-definition" ""]
+                [false "publish-ci-definition" ""] [false "publish-ci-definition" ""]
                 [false "publish-ci-definition" ""] [false "publish-ci-definition" ""]
                 [true nil "refs/heads/localllm-coder/BOXP-5"]]]
               ["coder publish stops when the CI definition check cannot run"
@@ -18588,16 +18628,20 @@
                              (let [home (fs/path d (str "h" (rand-int 1000000))) tmp (fs/path d (str "t" (rand-int 1000000)))
                                    run (fs/path d (str "r" (rand-int 1000000)))]
                                (fs/create-dirs home) (fs/create-dirs tmp) (fs/create-dirs run)
-                               (setup home)
+                               (setup home tmp)
                                (let [r (localllm-coder-clean-home! home tmp run)]
                                  [r (fs/exists? home) (fs/exists? tmp)])))]
-                 (try [(case! #(spit (str (fs/path % "pr.md")) "# t\n"))
-                       (case! (fn [_]))
-                       (case! #(do (spit (str (fs/path % "x")) "y") (fs/create-link (fs/path % "pr.md") (fs/path % "x"))))]
+                 (try [(case! (fn [h _] (spit (str (fs/path h "pr.md")) "# t\n")))
+                       (case! (fn [_ _]))
+                       (case! (fn [h _] (spit (str (fs/path h "x")) "y") (fs/create-link (fs/path h "pr.md") (fs/path h "x"))))
+                       ;; 2026-12-07 codex review P0: the draft's body in TMP behind
+                       ;; a symlink pr.md; neither HOME nor TMP is deleted.
+                       (case! (fn [h t] (spit (str (fs/path t "draft")) "# t\n") (fs/create-sym-link (fs/path h "pr.md") (fs/path t "draft"))))]
                       (finally (fs/delete-tree d))))
                [[{:kept? true :home-kept? false} false false]
                 [{:kept? false :home-kept? false} false false]
-                [{:kept? false :home-kept? true} true false]]]
+                [{:kept? false :home-kept? true} true true]
+                [{:kept? false :home-kept? true} true true]]]
               ["coder keeps the PR draft in the run dir before HOME is deleted"
                (let [d (fs/create-temp-dir)
                      case! (fn [setup]
@@ -18688,8 +18732,36 @@
                      patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
                      r (localllm-coder-diff! ws bases patch {:patch-max-bytes 100000000 :commit-max-bytes 150000 :list-max-bytes 4194304 :max-entries 100})
                      ok (localllm-coder-change-list! repo (str patch ".l") {:list-max-bytes 4194304 :commit-max-bytes 100000000 :max-entries 100})]
-                 [(:category r) (fs/exists? patch) (= before (objects)) (= (:bytes ok) (* block (+ 256 (* 24 (quot (+ 5000 5 64 block -1) block)))))])
+                 ;; + one tree block per entry and depth, + the index copy
+                 ;; and rewrite: 2 x blocks(index size + 160 x entries).
+                 [(:category r) (fs/exists? patch) (= before (objects))
+                  (= (:bytes ok) (+ (* block (+ 256 (* 24 (quot (+ 5000 5 64 block -1) block)) 24))
+                                    (* 2 block (quot (+ (fs/size (fs/path repo ".git" "index")) (* 160 24) block -1) block))))])
                ["commit-too-large" false true true]]
+              ;; 2026-12-07 codex review P0: the commit room is one budget for the
+              ;; whole run. Two repos that each fit but together do not: the second
+              ;; is refused before its `git add` writes any object.
+              ["coder commit room is shared by every repo of the run"
+               (let [mk (fn [seed]
+                          (let [repo (str (fs/create-temp-dir))
+                                git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                                rnd (java.util.Random. seed)]
+                            (git "init" "-q") (spit (str (fs/path repo "a.txt")) "a\n") (git "add" "a.txt") (git "commit" "-q" "-m" "init")
+                            [repo git rnd]))
+                     [r1 _ rnd1] (mk 1) [r2 git2 rnd2] (mk 2)
+                     ws {:repo-worktrees [{:repo "t/r1" :path r1} {:repo "t/r2" :path r2}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ (doseq [[r rnd] [[r1 rnd1] [r2 rnd2]] i (range 10)]
+                         (let [b (byte-array 5000)] (.nextBytes rnd b) (fs/write-bytes (fs/path r (str "f" i)) b)))
+                     one (:bytes (localllm-coder-change-list! r1 (str (fs/path (fs/create-temp-dir) "l")) {:list-max-bytes 4194304 :commit-max-bytes 100000000 :max-entries 100}))
+                     before (:out (git2 "count-objects"))
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     limits {:patch-max-bytes 100000000 :list-max-bytes 4194304 :max-entries 100}
+                     over (localllm-coder-diff! ws bases patch (assoc limits :commit-max-bytes (quot (* 3 one) 2)))
+                     after (:out (git2 "count-objects"))
+                     fits (localllm-coder-diff! ws bases (str patch "2") (assoc limits :commit-max-bytes (* 3 one)))]
+                 [(:category over) (:repo over) (fs/exists? patch) (= before after) (:ok? fits)])
+               ["commit-too-large" "t/r2" false true true]]
               ["coder previous patch over the limit is not read"
                (let [d (fs/create-temp-dir) patch (str (fs/path d "localllm-coder.patch"))
                      _ (with-open [f (java.io.RandomAccessFile. patch "rw")] (.setLength f 3221225472))
