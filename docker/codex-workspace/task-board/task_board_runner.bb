@@ -129,7 +129,7 @@
 (def todo-module-loaded?
   (delay (try (load-file todo-module-path) true
               (catch Throwable e (log! (str "todo module unavailable: " (.getMessage e))) false))))
-(declare ticket-path publication-gate-prompt)
+(declare ticket-path prepush-review-prompt run-codex-review! prepush-review-reuse)
 (defn todo-view [ticket-id]
   (when @todo-module-loaded?
     (try ((resolve 'task-board-todos/ticket-view) (slurp (str (ticket-path ticket-id))))
@@ -4005,7 +4005,7 @@
                     "Ticket contents:\n\n" (:text contents) "\n\n")
         review-contract (str "The codex review gate blocks only on P0/P1 findings; P2/P3/nit feedback is non-blocking and is not a reason to loop.\n"
                              "When repository changes are part of the work, create or update a GitHub PR before returning TASK_BOARD_RESULT: continue.\n"
-                             (publication-gate-prompt)
+                             (prepush-review-prompt)
                              "If you return TASK_BOARD_RESULT: continue, include either a GitHub PR URL or exactly one line TASK_BOARD_REVIEW_PR: none when no repository changes were made.\n"
                              (continuation-gate-prompt ticket-id)
                              (lane-contract))]
@@ -5436,8 +5436,12 @@
   [line]
   (str/replace-first (str line) review-finding-tag-re "$1"))
 
-(defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head base]}]]
-  (let [{diff :diff head :head} (review-diff-at-head pr-url head base)
+(defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head base local-diff]}]]
+  ;; BOXP-1109: `local-diff` is an unpublished diff of `head` handed over by the
+  ;; pre-push review; it is reviewed as is instead of being fetched from GitHub.
+  (let [{diff :diff head :head} (if (some? local-diff)
+                                  {:diff local-diff :head head}
+                                  (review-diff-at-head pr-url head base))
         artifact-base (codex-review-artifact-base pr-url)
         review-path (fs/path run-dir (str artifact-base ".md"))
         ctx (build-review-context! run-dir ticket-id pr-url (or pr-urls [pr-url]))
@@ -5683,9 +5687,12 @@
                       ;; (it is never newer than the reviewed one either, BOXP-395).
                       head0 (:head pr-state)
                       ;; Without a known head nothing could be tied to CI: not reviewed.
+                      ;; BOXP-1109: a passing pre-push review of exactly this diff
+                      ;; (same head and merge base) is not run a second time.
                       review (if head0
-                               (run-codex-review! run-dir pr-url {:ticket-id ticket-id :pr-urls pr-urls :head head0
-                                                                  :base (:base pr-state)})
+                               (or (prepush-review-reuse run-dir pr-url head0 (:base pr-state))
+                                   (run-codex-review! run-dir pr-url {:ticket-id ticket-id :pr-urls pr-urls :head head0
+                                                                      :base (:base pr-state)}))
                                {:ok? true :reviewed-head nil :gate-results []})
                       _ (when (:review-history review) (swap! histories assoc pr-url (:review-history review)))
                       ;; BOXP-935: the head the reviewed diff was confirmed for (nil when a
@@ -6109,60 +6116,123 @@
     (str response (when note (str (when-not (str/blank? response) "\n\n") "[task-board runner] " note "\n")))))
 
 ;; ---------------------------------------------------------------------------
-;; BOXP-1109: publication gate (spec: Projects/task-board-publication-gate/spec.md
-;; in the vault). An agent's push and its PR / issue text are reviewed by
-;; publication_gate.bb before anything reaches GitHub. The runner only wires it
-;; into the agent's environment and prepares the redacted task context.
+;; BOXP-1109: the normal codex review runs BEFORE anything is pushed
+;; (spec: Projects/task-board-prepush-review/spec.md in the vault). The agent's
+;; git push runs prepush_review.bb as its pre-push hook; it hands the
+;; unpublished diff (merge base on the remote base branch .. pushed head, plus
+;; the messages of the commits it sends) to the same run-codex-review! the PR
+;; gate uses, and refuses the push on P0/P1 or a review that cannot be judged.
+;; A passing review is recorded per head and merge base; the PR gate reuses it
+;; for exactly that diff instead of running the same review a second time.
+;; CI, mergeability, the head check and branch protection stay as they are.
 
-(def publication-gate-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "publication_gate.bb")))
-(def publication-hooks-dir (str (fs/path (fs/parent (fs/canonicalize *file*)) "publication-hooks")))
-(def publication-bin-dir (str (fs/path (fs/parent (fs/canonicalize *file*)) "publication-bin")))
+(def prepush-review-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "prepush_review.bb")))
+(def prepush-hooks-dir (str (fs/path (fs/parent (fs/canonicalize *file*)) "prepush-hooks")))
+(def prepush-bin-dir (str (fs/path (fs/parent (fs/canonicalize *file*)) "prepush-bin")))
 
-(defn publication-gate-enabled? []
-  (not= "false" (str/lower-case (str/trim (env "CODEX_TASK_BOARD_PUBLICATION_GATE" "true")))))
+(defn- env-flag [k] (not= "false" (str/lower-case (str/trim (str (env k "true"))))))
+(defn prepush-review-enabled? [] (env-flag "CODEX_TASK_BOARD_PREPUSH_REVIEW"))
+(defn prepush-review-reuse-enabled? [] (env-flag "CODEX_TASK_BOARD_PREPUSH_REVIEW_REUSE"))
 
-(defn publication-gate-prompt []
-  (when (publication-gate-enabled?)
-    (str "Publication gate: every git push (all commits it sends, messages included) and the title/body/comment text of gh pr/issue create, edit, comment and review are reviewed for publication before anything reaches GitHub. "
-         "If the gate refuses, nothing was sent: remove the non-public information locally (rewrite the unpublished commits or the text) and retry. "
-         "Pass PR text with --title and --body/--body-file (not --fill or an editor). Do not bypass the gate (--no-verify, core.hooksPath, GIT_CONFIG_*, calling the real gh by path).\n")))
+(defn prepush-review-prompt []
+  (when (prepush-review-enabled?)
+    (str "Pre-push review: every git push first runs the normal codex review (the same review and stop criteria as the PR gate, non-public information included) on the unpublished diff and the messages of the commits it sends; PR/issue title, body and comment text sent with gh is reviewed the same way before it is sent. "
+         "If it refuses, nothing reached GitHub: fix the P0/P1 findings locally (rewrite unpublished commits or the text) and push again, which reviews the new version. "
+         "The PR gate reuses a passing pre-push review of the same head instead of reviewing it again. "
+         "Pass PR text with --title and --body/--body-file (not --fill or an editor). Do not bypass the review (--no-verify, core.hooksPath, GIT_CONFIG_*, calling the real gh by path).\n")))
 
 (defn real-gh-path
   "The gh the shim hands over to (first on PATH outside the shim directory)."
   [path-env]
   (some (fn [d] (let [f (fs/path d "gh")]
-                  (when (and (not= (str (fs/absolutize d)) publication-bin-dir) (fs/executable? f))
+                  (when (and (not= (str (fs/absolutize d)) prepush-bin-dir) (fs/executable? f))
                     (str f))))
         (remove str/blank? (str/split (str path-env) #":"))))
 
-(defn publication-gate-env
+(defn prepush-review-env
   "Extra environment for an agent run: core.hooksPath through GIT_CONFIG_*
-  (appended after any existing entries), the gh shim first on PATH, the state
-  directory and the reviewer arguments. {} when the gate is disabled."
-  [source-env state-dir review-args]
-  (if-not (publication-gate-enabled?)
+  (appended after any existing entries), the gh shim first on PATH, and the
+  ticket and run directory the review records to. {} when disabled."
+  [source-env ticket-id run-dir]
+  (if-not (prepush-review-enabled?)
     {}
     (let [n (or (some-> (get source-env "GIT_CONFIG_COUNT") str/trim parse-long) 0)
           path (get source-env "PATH" "")]
       (cond-> {"GIT_CONFIG_COUNT" (str (inc n))
                (str "GIT_CONFIG_KEY_" n) "core.hooksPath"
-               (str "GIT_CONFIG_VALUE_" n) publication-hooks-dir
-               "PATH" (str publication-bin-dir (when (seq path) (str ":" path)))
-               "CODEX_TASK_BOARD_PUBLICATION_DIR" (str state-dir)
-               "CODEX_TASK_BOARD_PUBLICATION_REVIEW_ARGS" (json/generate-string review-args)}
-        (real-gh-path path) (assoc "CODEX_TASK_BOARD_PUBLICATION_REAL_GH" (real-gh-path path))))))
+               (str "GIT_CONFIG_VALUE_" n) prepush-hooks-dir
+               "PATH" (str prepush-bin-dir (when (seq path) (str ":" path)))
+               "CODEX_TASK_BOARD_PREPUSH_TICKET" (str ticket-id)
+               "CODEX_TASK_BOARD_PREPUSH_RUN_DIR" (str run-dir)}
+        (real-gh-path path) (assoc "CODEX_TASK_BOARD_PREPUSH_REAL_GH" (real-gh-path path))))))
 
-(defn write-publication-context!
-  "The redacted task context the publication reviewer uses to recognise
-  non-public information. A failure leaves no file, so the gate refuses
-  (fail-closed) instead of reviewing without it."
-  [ticket-id state-dir]
+(defn prepush-review-records-path [run-dir] (fs/path run-dir "prepush-review" "reviewed.edn"))
+
+(defn prepush-review-records
+  "Passing pre-push reviews of this run; an unreadable file counts as none
+  (the gate then reviews again: the stricter side)."
+  [run-dir]
   (try
-    (fs/create-dirs state-dir)
-    (let [text (slurp (str (ticket-path ticket-id)))]
-      (spit (str (fs/path state-dir "context.md"))
-            (review-context-ticket-md (review-context-ticket-parts text true))))
-    (catch Exception e (log! (str "publication context write failed: " (.getMessage e))))))
+    (let [f (prepush-review-records-path run-dir)]
+      (if (fs/exists? f) (vec (edn/read-string (slurp (str f)))) []))
+    (catch Exception e (log! (str "pre-push review records unreadable: " (.getMessage e))) [])))
+
+(defn record-prepush-review! [run-dir rec]
+  (let [f (prepush-review-records-path run-dir)
+        tmp (str f ".tmp-" (java.util.UUID/randomUUID))]
+    (fs/create-dirs (fs/parent f))
+    (spit tmp (pr-str (conj (prepush-review-records run-dir) rec)))
+    (fs/move tmp (str f) {:replace-existing true :atomic-move true})))
+
+(def prepush-review-kept-keys
+  [:ok? :gate-results :low-priority-findings :unverified :pass-notes :review-criteria :review-history :review-context :message])
+
+(defn prepush-review-url
+  "The PR the review belongs to, or a stand-in under the same repository for a
+  branch without a PR yet (no earlier findings exist for it)."
+  [slug pr-url head]
+  (or pr-url (str "https://github.com/" slug "/pull/prepush-" (subs (str head) 0 (min 12 (count (str head)))))))
+
+(defn prepush-review!
+  "Runs the normal codex review on an unpublished `diff` (text the push would
+  send). A pass is recorded with the head and merge base it was judged for.
+  Returns the run-codex-review! result."
+  [run-dir {:keys [ticket-id slug pr-url head merge-base diff]}]
+  (let [url (prepush-review-url slug pr-url head)
+        r (run-codex-review! run-dir url {:ticket-id ticket-id :pr-urls [url] :head head :local-diff diff})]
+    (when (and (:ok? r) (= head (:reviewed-head r)) merge-base)
+      (record-prepush-review! run-dir {:slug slug :head head :merge-base merge-base :criteria (:review-criteria r)
+                                       :url url :at (str (java.time.Instant/now))
+                                       :result (select-keys r prepush-review-kept-keys)}))
+    r))
+
+(defn github-merge-base
+  "The merge base GitHub uses for the PR diff base...head, or nil."
+  [slug base head]
+  (try
+    (let [sha (str/trim (str (run-string! ["gh" "api" (str "repos/" slug "/compare/" base "..." head)
+                                           "--jq" ".merge_base_commit.sha"] {})))]
+      (when (re-matches #"[0-9a-f]{40}" sha) sha))
+    (catch Exception e (log! (str "pre-push review reuse: merge base unavailable: " (.getMessage e))) nil)))
+
+(defn prepush-review-reuse
+  "The passing pre-push review of exactly the diff the PR gate would review:
+  same repository, head `head0`, merge base on GitHub and stop criteria. nil
+  when there is none (the gate then runs the review itself)."
+  [run-dir pr-url head0 base]
+  (when (and (prepush-review-enabled?) (prepush-review-reuse-enabled?) head0 base)
+    (let [slug (repo-from-pr-url pr-url)
+          criteria (codex-review-criteria)
+          candidates (filter #(and (= slug (:slug %)) (= head0 (:head %)) (= criteria (:criteria %))
+                                   (true? (get-in % [:result :ok?])))
+                             (prepush-review-records run-dir))]
+      (when (seq candidates)
+        (when-let [mb (github-merge-base slug base head0)]
+          (when-let [rec (last (filter #(= mb (:merge-base %)) candidates))]
+            (-> (:result rec)
+                (assoc :url pr-url :reviewed-head head0 :prepush-reused true)
+                (update :message #(str "push 前の通常レビュー (head " (subs head0 0 12) ") を再利用: " %)))))))))
+
 
 (defn run-agent! [ticket-id action lane agent lock]
   (let [run (:run-id lock)
@@ -6190,10 +6260,10 @@
           shell-quote (fn [x] (str "'" (str/replace (str x) "'" "'\"'\"'") "'"))
           hook-command (fn [event] (str "bb " (shell-quote todo-module-path) " hook --vault " (shell-quote (vault)) " --ticket " (shell-quote ticket-id) " --run-dir " (shell-quote dir) " --event " event))
           hook-spec (fn [event matcher] {:matcher matcher :hooks [{:type "command" :command (hook-command event)}]})
-          ;; BOXP-1109: the publication gate's Bash guard runs next to the TODO pre hook.
-          guard-command (str "bb " (shell-quote publication-gate-path) " bash-guard")
-          publication? (publication-gate-enabled?)
-          pre-spec (cond-> (hook-spec "pre" "Bash") publication? (update :hooks conj {:type "command" :command guard-command}))
+          ;; BOXP-1109: the pre-push review's Bash guard runs next to the TODO pre hook.
+          guard-command (str "bb " (shell-quote prepush-review-path) " bash-guard")
+          prepush? (prepush-review-enabled?)
+          pre-spec (cond-> (hook-spec "pre" "Bash") prepush? (update :hooks conj {:type "command" :command guard-command}))
           hooks {"PostToolUse" [(hook-spec "post" "*")] "PreToolUse" [pre-spec] "Stop" [(hook-spec "stop" "*")]}
           hooks-path (str (fs/path dir "todo-hooks.json"))
           ;; Keep ticket identifiers out of Claude's command line. The private
@@ -6210,7 +6280,7 @@
           ;; leave hook trust decisions to the operator.
           codex-hooks? (and todo-hooks? (not (claude-assignee? agent)) (= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true")))
           toml-hook (fn [event matcher] (str "[{matcher=" (pr-str matcher) ",hooks=[{type=\"command\",command=" (pr-str (hook-command event)) "}"
-                                             (when (and publication? (= event "pre")) (str ",{type=\"command\",command=" (pr-str guard-command) "}"))
+                                             (when (and prepush? (= event "pre")) (str ",{type=\"command\",command=" (pr-str guard-command) "}"))
                                              "]}]"))
           plugin-plan (agent-plugin-plan agent (try (ticket-frontmatter ticket-id) (catch Exception _ {})))
           model-info (cond (and (claude-assignee? agent) (not= agent "fable")) (resolve-claude-model agent)
@@ -6264,8 +6334,6 @@
                    true
                    (conj "-")))
           idle-timeout-seconds (agent-idle-timeout-seconds)
-          publication-dir (str (fs/path dir "publication-gate"))
-          _ (when publication? (write-publication-context! ticket-id publication-dir))
           ;; Fix the account before the process can start using it: events carry
           ;; no account id, and the login may change while the run is active.
           claude-account-scope (when (and (claude-assignee? agent) @subscription-module-loaded?)
@@ -6280,9 +6348,9 @@
                                                           "TASK_BOARD_DELEGATION_EVIDENCE" evidence-path
                                                           "TASK_BOARD_DELEGATION_ADD_DIRS" (json/generate-string
                                                                                            (vec (cons (vault) (workspace-add-dirs workspace))))}}
-                                       ;; BOXP-1109: pushes and PR text go through the publication gate.
-                                       publication?
-                                       (update :extra-env merge (publication-gate-env (System/getenv) publication-dir (codex-review-model-profile-args)))
+                                       ;; BOXP-1109: pushes and PR text get the normal review before they are sent.
+                                       prepush?
+                                       (update :extra-env merge (prepush-review-env (System/getenv) ticket-id dir))
                                        ;; BOXP-908: delegated Codex children get the plugin.
                                        true
                                        (update :extra-env merge (codex-plugin-env codex-plan))
