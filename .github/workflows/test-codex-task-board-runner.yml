@@ -118,6 +118,7 @@ jobs:
           time docs/project_docs/BOXP-360/tools/test.sh
           time tests/codex-workspace/localllm-source-check-test.sh
           time bash tests/codex-workspace/localllm-coder-sandbox-test.sh
+          time bash tests/codex-workspace/localllm-coder-limit-test.sh
           time tests/codex-workspace/recurring-events-test.sh
           time tests/codex-workspace/recurring-events-lock-test.sh
           time tests/codex-workspace/codex-cron-agy-runner-test.sh
