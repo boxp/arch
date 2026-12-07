@@ -4,6 +4,9 @@
          '[clojure.edn :as edn]
          '[clojure.string :as str])
 
+(import '[java.io RandomAccessFile]
+        '[java.security MessageDigest])
+
 (def default-vault "/home/boxp/Documents/obsidian-headless/BOXP")
 (def allowed-lanes #{"Backlog" "Ready"})
 (def required-fields
@@ -67,6 +70,55 @@
 (defn write-edn-file! [path value]
   (fs/create-dirs (fs/parent path))
   (spit (str path) (str (pr-str value) "\n")))
+
+;; BOXP-1107: 競合回避は lock で行う (Projects/recurring-events/spec.md)。
+;; board lock は runner の create! / task_board_todos with-writer と同じ順序で取る:
+;; vault writer lock (env があれば) -> <vault>/.task-board-locks/<file>.lock -> tmpdir のローカル lock。
+(defn sha256-hex [s]
+  (let [digest (.digest (MessageDigest/getInstance "SHA-256") (.getBytes (str s) "UTF-8"))]
+    (apply str (map #(format "%02x" (bit-and % 0xff)) digest))))
+
+(defn safe-file-name [path]
+  (str/replace (str (fs/file-name path)) #"[^a-zA-Z0-9._-]" "_"))
+
+(defn with-file-lock [lock-file f]
+  (fs/create-dirs (fs/parent lock-file))
+  (with-open [raf (RandomAccessFile. (str lock-file) "rw")
+              channel (.getChannel raf)]
+    (let [_lock (.lock channel)]
+      (f))))
+
+(defn shared-lock-file [path]
+  (fs/path (vault) ".task-board-locks" (str (safe-file-name path) ".lock")))
+
+(defn local-lock-file [path]
+  (fs/path (System/getProperty "java.io.tmpdir") "task-board-locks"
+           (str (subs (sha256-hex (.getCanonicalPath (java.io.File. (str path)))) 0 16)
+                "-" (safe-file-name path) ".lock")))
+
+(defn with-board-lock [f]
+  (let [path (board-path)
+        inner (fn []
+                (with-file-lock (shared-lock-file path)
+                  #(with-file-lock (local-lock-file path) f)))
+        writer-dir (System/getenv "TASK_BOARD_VAULT_WRITER_LOCK_DIR")]
+    (if (str/blank? writer-dir)
+      (inner)
+      (with-file-lock (fs/path writer-dir "vault-writer.lock") inner))))
+
+(defn apply-lock-file []
+  (fs/path (vault) ".task-board-locks" "recurring-events-apply.lock"))
+
+(defn try-with-apply-lock
+  "apply 同士は 1 本だけ。取れなければ f を呼ばずに ::busy を返す。"
+  [f]
+  (let [lock-file (apply-lock-file)]
+    (fs/create-dirs (fs/parent lock-file))
+    (with-open [raf (RandomAccessFile. (str lock-file) "rw")
+                channel (.getChannel raf)]
+      (if-let [_lock (.tryLock channel)]
+        (f)
+        ::busy))))
 
 (defn scalar [value]
   (let [v (str/trim (or value ""))]
@@ -312,11 +364,16 @@
   (read-edn-file (state-path) {:version 1 :created-occurrences {}}))
 
 (defn next-ticket-id []
-  (let [nums (if (fs/exists? (tickets-dir))
-               (->> (fs/list-dir (tickets-dir) "BOXP-*.md")
-                    (keep #(some-> (re-find #"BOXP-(\d+)\.md$" (str %)) second Long/parseLong)))
-               [])]
-    (str "BOXP-" (inc (apply max 0 nums)))))
+  ;; BOXP-1107: runner / helper と同じく、Tickets のファイルと Board のカードの最大番号 + 1。
+  (let [file-nums (if (fs/exists? (tickets-dir))
+                    (->> (fs/list-dir (tickets-dir) "BOXP-*.md")
+                         (keep #(some-> (re-find #"BOXP-(\d+)\.md$" (str %)) second Long/parseLong)))
+                    [])
+        board-nums (if (fs/exists? (board-path))
+                     (->> (re-seq #"\[\[Tickets/BOXP-(\d+)\|" (slurp (str (board-path))))
+                          (map (comp Long/parseLong second)))
+                     [])]
+    (str "BOXP-" (inc (apply max 0 (concat file-nums board-nums))))))
 
 (defn ticket-exists-for-occurrence? [occurrence-key]
   (boolean
@@ -396,7 +453,11 @@
                  ["" line]
                  (subvec lines (inc start))))))
 
-(defn apply-occurrence! [fm body occ]
+(defn apply-occurrence!
+  "board lock の中で呼ぶ。state / 票 / カードを読み直してから書く。"
+  [fm body occ]
+  (when (contains? (get (state) :created-occurrences {}) (:occurrence-key occ))
+    (throw (ex-info "already-created" {:type ::already-created})))
   (when (or (ticket-exists-for-occurrence? (:occurrence-key occ))
             (board-contains-occurrence? (:occurrence-key occ)))
     (fail (str "needs-human-check: ticket or card already exists for " (:occurrence-key occ))))
@@ -409,8 +470,9 @@
         new-board (str (str/join "\n" (insert-card board (:initial-lane fm) (card-line ticket-id title fm occ))) "\n")]
     (fs/create-dirs (tickets-dir))
     (spit (str tmp) ticket)
-    (spit (str (board-path)) new-board)
+    ;; 票は同名が無いときだけ作る (fs/move は既存を上書きせず失敗する)。Board はその後。
     (fs/move tmp final)
+    (spit (str (board-path)) new-board)
     (write-edn-file! (state-path)
                      (assoc-in (state) [:created-occurrences (:occurrence-key occ)]
                                {:event-id (:id fm)
@@ -495,12 +557,24 @@
     (doseq [r results] (print-result r))
     (when (empty? results) (println "no events"))))
 
+(defn apply-candidate! [r]
+  (try
+    (let [created (with-board-lock #(apply-occurrence! (:event r) (:body r) (:occurrence r)))]
+      (println (str "created\t" (:ticket-id created) "\t" (:lane created) "\t" (:title created))))
+    (catch clojure.lang.ExceptionInfo e
+      (if (= ::already-created (:type (ex-data e)))
+        (print-result (assoc r :status :already-created))
+        (throw e)))))
+
 (defn apply! [today]
-  (doseq [r (mapcat #(evaluate-event % today) (event-files))]
-    (if (= :candidate (:status r))
-      (let [created (apply-occurrence! (:event r) (:body r) (:occurrence r))]
-        (println (str "created\t" (:ticket-id created) "\t" (:lane created) "\t" (:title created))))
-      (print-result r))))
+  (let [outcome (try-with-apply-lock
+                 (fn []
+                   (doseq [r (mapcat #(evaluate-event % today) (event-files))]
+                     (if (= :candidate (:status r))
+                       (apply-candidate! r)
+                       (print-result r)))))]
+    (when (= ::busy outcome)
+      (println "skipped\tapply-already-running"))))
 
 (let [{:keys [opts pos]} (parse-args *command-line-args*)
       command (or (first pos) "dry-run")]
