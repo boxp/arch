@@ -385,7 +385,10 @@
         (is (= ["pr" "edit" "--title" "T" "--" "9" "--body" "unreviewed"] (:argv d))
             "words after -- stay positional in the rebuilt call"))
       (is (= ["pr" "edit" "--add-label" "x" "--" "9"] (:argv (pr/gh-decision ["pr" "edit" "9" "--add-label" "x"])))
-          "a call without text is also rebuilt, not forwarded as given"))
+          "a call without text is also rebuilt, not forwarded as given")
+      (is (= ["issue" "create" "--repo" "o/other" "--title" "t" "--body" "b"]
+             (:argv (pr/gh-decision ["--repo" "o/other" "issue" "create" "--title" "t" "--body" "b"])))
+          "the target repository is kept in the rebuilt call"))
     (is (= :pass (action ["run" "rerun" "123" "--failed"])))
     (is (= :pass (action ["pr" "checks" "12"])))))
 
