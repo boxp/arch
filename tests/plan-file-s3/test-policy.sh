@@ -27,8 +27,6 @@ tfmigrate_plan_role="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_tf
 # BOXP-991 TD-02 (spec section 13, A5, stage P1): the plan roles only the current CI can assume.
 plan_role_v2="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_terraform_plan_v2"
 tfmigrate_plan_role_v2="arn:aws:iam::${account}:role/GitHubActions_Terraform_AWS_tfmigrate_plan_v2"
-# BOXP-1114 (CD-04, plan A): the apply role of the GitHub settings targets.
-github_apply_role="arn:aws:iam::${account}:role/GitHubActions_Terraform_GitHub_terraform_apply"
 
 # The writers of plan files come from the Terraform code (plan_file_s3.tf, plan_role_arns),
 # not from a fixed list, so dropping a role there fails Q5/Q15 (BOXP-991 review).
@@ -39,21 +37,12 @@ tf_role_arn() {
     module.aws.aws_iam_role_tfmigrate_plan_arn) echo "$tfmigrate_plan_role" ;;
     aws_iam_role.tfmigrate_plan_v2.arn) echo "$tfmigrate_plan_role_v2" ;;
     module.aws.aws_iam_role_terraform_apply_arn) echo "$apply_role" ;;
-    aws_iam_role.github_terraform_apply.arn) echo "$github_apply_role" ;;
     *) echo "unknown:$1" ;;
   esac
 }
 plan_writer_arns="$(
   awk '
     /^[[:space:]]*plan_role_arns[[:space:]]*=[[:space:]]*\[/ { inside = 1; next }
-    inside && /^[[:space:]]*\]/ { exit }
-    inside { sub(/#.*/, ""); gsub(/[[:space:],]/, ""); if ($0 != "") print }
-  ' "${dir}/plan_file_s3.tf" | while read -r expr; do tf_role_arn "$expr"; done | jq -R . | jq -cs .
-)"
-# The readers of plan files (plan_file_s3.tf, apply_role_arns), from the code as above.
-plan_reader_arns="$(
-  awk '
-    /^[[:space:]]*apply_role_arns[[:space:]]*=[[:space:]]*\[/ { inside = 1; next }
     inside && /^[[:space:]]*\]/ { exit }
     inside { sub(/#.*/, ""); gsub(/[[:space:],]/, ""); if ($0 != "") print }
   ' "${dir}/plan_file_s3.tf" | while read -r expr; do tf_role_arn "$expr"; done | jq -R . | jq -cs .
@@ -73,7 +62,7 @@ has_put_policy() { grep -qxF "$1" <<<"$put_policy_roles"; }
 
 render() {
   sed -e "s|\${bucket}|${bucket}|g" \
-    -e "s|\${jsonencode(apply_role_arns)}|${plan_reader_arns}|g" \
+    -e "s|\${apply_role_arn}|${apply_role}|g" \
     -e "s|\${jsonencode(plan_role_arns)}|${plan_writer_arns}|g" \
     -e "s|\${key_prefix}|tfaction_plan/|g" "$1"
 }
@@ -88,14 +77,6 @@ for f in "$bucket_policy_file" "$put_policy_file" "${dir}/plan_file_s3.tf"; do
 done
 bucket_policy="$(render "$bucket_policy_file")"
 put_policy="$(render "$put_policy_file")"
-# BOXP-1114 (CD-04): identity policy and trust of the GitHub settings apply role.
-github_apply_policy_file="${dir}/policies/github_apply_role_policy.json.tftpl"
-github_apply_trust_file="${dir}/policies/github_apply_role_trust.json.tftpl"
-for f in "$github_apply_policy_file" "$github_apply_trust_file"; do
-  [[ -f "$f" ]] || fail "missing ${f}"
-done
-github_apply_policy="$(sed -e "s|\${plan_file_bucket}|${bucket}|g" -e "s|\${plan_file_key_pattern}|tfaction_plan/*/terraform/github/*|g" -e "s|\${state_bucket}|tfaction-state|g" -e "s|\${state_key_prefix}|terraform/github/|g" "$github_apply_policy_file" 2>/dev/null || echo '{"Statement":[]}')"
-github_apply_trust="$(sed -e "s|\${oidc_provider_arn}|arn:aws:iam::${account}:oidc-provider/token.actions.githubusercontent.com|g" -e "s|\${repo}|boxp/arch|g" -e "s|\${environment}|github-terraform-apply|g" -e "s|\${workflow}|.github/workflows/apply.yaml|g" "$github_apply_trust_file" 2>/dev/null || echo '{"Statement":[]}')"
 jq -e . >/dev/null <<<"$bucket_policy" || fail "the bucket policy is not JSON after rendering"
 jq -e . >/dev/null <<<"$put_policy" || fail "the put policy is not JSON after rendering"
 if grep -qF "\${" <<<"${bucket_policy}${put_policy}"; then
@@ -116,9 +97,6 @@ identity_policies() {
       ;;
     "$apply_role")
       jq -n '[{Effect: "Allow", Action: "*", Resource: "*"}]'
-      ;;
-    "$github_apply_role")
-      jq -c '.Statement | if type == "array" then . else [.] end' <<<"$github_apply_policy"
       ;;
     *) jq -n '[]' ;;
   esac
@@ -198,38 +176,6 @@ check Q15b "$plan_role_v2" s3:PutObject "$key" false deny
 check Q16 "$plan_role_v2" s3:GetObject "$key" true deny
 check Q17 "$tfmigrate_plan_role_v2" s3:PutObject "$key" true deny
 check Q17b "$tfmigrate_plan_role_v2" s3:GetObject "$key" true deny
-
-# BOXP-1114 (CD-04, plan A): the GitHub settings apply role reads only the plan files
-# of terraform/github/** targets, writes none, and the old apply role still reads.
-gkey="tfaction_plan/1/1/terraform/github/arch/tfplan.binary"
-check G1 "$github_apply_role" s3:GetObject "$gkey" true allow
-check G1b "$github_apply_role" s3:GetObject "$gkey" false deny
-check G2 "$github_apply_role" s3:GetObject "$key" true deny
-check G3 "$github_apply_role" s3:PutObject "$gkey" true deny
-check G4 "$apply_role" s3:GetObject "$gkey" true allow
-check G5 "$plan_role_v2" s3:GetObject "$gkey" true deny
-if grep -Eq 'plan_file_key_pattern[[:space:]]*=[[:space:]]*"\$\{local\.plan_file_key_prefix\}\*/terraform/github/\*"' "${dir}/github_apply_role.tf" 2>/dev/null; then
-  echo "ok: G6 the plan file pattern of the GitHub apply role is tfaction_plan/*/terraform/github/*"
-else
-  fail "G6 the plan file pattern of the GitHub apply role is not tfaction_plan/*/terraform/github/*"
-fi
-# G7: no wildcard action, and every S3 resource is under terraform/github/ (state)
-# or the plan file bucket.
-if jq -e '[.Statement[] | (.Action | if type == "array" then . else [.] end)[]] | all(. != "*" and (startswith("s3:")))' <<<"$github_apply_policy" >/dev/null &&
-  jq -e '[.Statement[] | (.Resource | if type == "array" then . else [.] end)[]] | all(. == "arn:aws:s3:::tfaction-state" or startswith("arn:aws:s3:::tfaction-state/terraform/github/") or startswith("arn:aws:s3:::'"${bucket}"'/tfaction_plan/"))' <<<"$github_apply_policy" >/dev/null &&
-  jq -e '[.Statement[] | select(.Resource == "arn:aws:s3:::tfaction-state")] | all(.Condition.StringLike["s3:prefix"] == "terraform/github/*")' <<<"$github_apply_policy" >/dev/null; then
-  echo "ok: G7 the GitHub apply role is limited to terraform/github/ state and plan files"
-else
-  fail "G7 the GitHub apply role policy reaches beyond terraform/github/ state and plan files"
-fi
-# G8: the trust is only the environment sub (main-only environment), from apply.yaml on main.
-want_trust='[{"Effect":"Allow","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"token.actions.githubusercontent.com:aud":"sts.amazonaws.com","token.actions.githubusercontent.com:sub":"repo:boxp/arch:environment:github-terraform-apply","token.actions.githubusercontent.com:job_workflow_ref":"boxp/arch/.github/workflows/apply.yaml@refs/heads/main"}}}]'
-got_trust="$(jq -cS '[.Statement | if type == "array" then .[] else . end | {Effect, Action, Condition}]' <<<"$github_apply_trust" 2>/dev/null || true)"
-if [[ "$got_trust" == "$(jq -cS . <<<"$want_trust")" ]]; then
-  echo "ok: G8 the GitHub apply role trusts only the github-terraform-apply environment"
-else
-  fail "G8 the GitHub apply role trust is ${got_trust}"
-fi
 
 # Q10: the new plan role policy allows only s3:PutObject on the prefix.
 q10="$(jq -c '[.Statement | if type == "array" then .[] else . end | {Effect, Action: (.Action | if type == "array" then . else [.] end), Resource: (.Resource | if type == "array" then . else [.] end)}]' <<<"$put_policy")"

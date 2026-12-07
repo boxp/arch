@@ -91,12 +91,7 @@ resource "aws_s3_bucket_policy" "plan_file" {
   bucket = aws_s3_bucket.plan_file.id
   policy = templatefile("${path.module}/policies/plan_file_bucket_policy.json.tftpl", {
     bucket         = aws_s3_bucket.plan_file.id
-    # BOXP-1114: the GitHub settings apply role reads only terraform/github/** plan
-    # files (its own identity policy, github_apply_role.tf).
-    apply_role_arns = [
-      module.aws.aws_iam_role_terraform_apply_arn,
-      aws_iam_role.github_terraform_apply.arn,
-    ]
+    apply_role_arn = module.aws.aws_iam_role_terraform_apply_arn
     # BOXP-991 TD-07 (spec section 13.2, C2, stage P3): only the v2 plan role, which
     # only the current CI can assume, writes plan files.
     plan_role_arns = [

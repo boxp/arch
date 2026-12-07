@@ -24,7 +24,7 @@
       "Resource": "arn:aws:s3:::${bucket}/*",
       "Condition": {
         "ArnNotEquals": {
-          "aws:PrincipalArn": ${jsonencode(apply_role_arns)}
+          "aws:PrincipalArn": "${apply_role_arn}"
         }
       }
     },
