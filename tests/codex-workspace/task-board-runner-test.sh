@@ -4258,7 +4258,9 @@ test_prune_holds_checkout_over_commit_limit() {
 # BOXP-1093 spec 閉じ込め 7 (2026-12-07 codex review P0): a localllm-coder run
 # publishes only what `git add -A` takes, so a done run of that route holding
 # unknown ignored files (the model's diagnostics) is kept; other routes and
-# regenerable outputs are deleted as before.
+# regenerable outputs are deleted as before. 2026-12-07 codex review P0: in a
+# localllm-coder run even a "regenerable" name (target/, node_modules/) keeps
+# the run, since the model may keep its only diagnostics there.
 test_prune_holds_localllm_coder_ignored() {
   local tmp vault state bin source known out old ws co ticket
   tmp="$(mktemp -d)"
@@ -4275,7 +4277,7 @@ test_prune_holds_localllm_coder_ignored() {
   make_prune_source_repo "${source}"
   git -C "${source}" rev-parse HEAD >"${known}"
   write_board "${vault}" ""
-  for ticket in BOXP-1201 BOXP-1202 BOXP-1203 BOXP-1204; do
+  for ticket in BOXP-1201 BOXP-1202 BOXP-1203 BOXP-1204 BOXP-1205; do
     write_prune_ticket "${vault}" "${ticket}" "done" 2020-01-01
     co="$(add_prune_run "${state}" "${source}" "${ticket}" "${old}")"
     printf 'results/\nnode_modules/\n' >>"$(git -C "${co}" rev-parse --git-path info/exclude)"
@@ -4284,14 +4286,18 @@ test_prune_holds_localllm_coder_ignored() {
       *) mkdir -p "${co}/node_modules" && touch "${co}/node_modules/x" ;;
     esac
   done
-  # 1201: localllm-coder route marker, 1203: evidence only; 1202/1204: other routes.
-  mkdir -p "${state}/runs/BOXP-1201/${old}" "${state}/runs/BOXP-1203/${old}"
+  # 1201/1205: localllm-coder route marker, 1203: evidence only; 1202/1204: other routes.
+  mkdir -p "${state}/runs/BOXP-1201/${old}" "${state}/runs/BOXP-1203/${old}" "${state}/runs/BOXP-1205/${old}"
   : >"${state}/runs/BOXP-1201/${old}/localllm-coder-route"
+  : >"${state}/runs/BOXP-1205/${old}/localllm-coder-route"
   : >"${state}/runs/BOXP-1203/${old}/localllm-coder.edn"
   PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" || fail "prune failed"
   [[ -f "${ws}/BOXP-1201/${old}/ghq/github.com/boxp/example/results/diag.log" ]] || fail "localllm-coder diagnostics removed"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1201/${old} reason=localllm-coder-ignored-unknown path=results/$"
-  for ticket in BOXP-1202 BOXP-1203 BOXP-1204; do
+  [[ -f "${ws}/BOXP-1205/${old}/ghq/github.com/boxp/example/node_modules/x" ]] || fail "localllm-coder regenerable-named output removed"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1205/${old} reason=localllm-coder-ignored-unknown path=node_modules/$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1203/${old} reason=localllm-coder-ignored-unknown path=node_modules/$"
+  for ticket in BOXP-1202 BOXP-1204; do
     [[ ! -e "${ws}/${ticket}/${old}" ]] || fail "expected done run deleted: ${ticket}"
   done
 }

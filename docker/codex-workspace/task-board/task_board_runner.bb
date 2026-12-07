@@ -7094,18 +7094,50 @@
        (catch Exception _ nil)))
 
 (def localllm-coder-ci-definition-paths
-  "BOXP-1093 公開の条件 7 (2026-12-07 codex review P0): a superset of what the
-  arch CI treats as its CI definition (.github/scripts/ci-changed-files.sh
-  ci-definition). The PR CI runs the decision scripts of the merge candidate, so
-  a model change there could pass the required status-check without the checks
-  or open the privileged jobs; the runner does not publish such a change.
-  2026-12-07 codex review P0: one rule instead of a list of CI files — the
-  route never publishes a change to what judges or confines it: the CI
-  definition, the checkers the required checks run from the PR (the top-level
-  tests/ tree: replay, Lean models, runner suites) and the route's own jail and
-  runner (docker/codex-workspace/). Such a change is left as the patch."
-  [".github" "tfaction-root.yaml" "aqua/aqua-policy.yaml" "aqua/registry.yaml"
+  "BOXP-1093 公開の条件 7. The route never publishes a change to what judges or
+  confines it. 2026-12-07 codex review P0 (.regomark/ was missed by the list):
+  instead of naming CI files one by one the refusal is a default over three
+  classes — (1) every path with a dot-named component anywhere (.github/,
+  .regomark/, .regomark.yaml, linter and scanner configs such as
+  .shellcheckrc / .gitleaks.toml / .pre-commit-config.yaml, .gitignore),
+  (2) the fixed checker and tooling roots below (CI definition, tool pins,
+  policies, shared CI scripts, the top-level tests/ checkers, the route's own
+  jail and runner) and (3) every file the base revision's .github/ names by
+  path (see localllm-coder-ci-referenced-pathspecs), with the whole directory
+  of a referenced script. Such a change is left as the patch."
+  [":(glob)**/.*" ":(glob)**/.*/**"
+   "tfaction-root.yaml" "aqua" "policy" "scripts" "renovate.json5"
    "tests" "docker/codex-workspace"])
+
+(def localllm-coder-ci-script-extensions #{"sh" "bash" "bb" "clj" "py" "rego" "mjs" "cjs"})
+
+(defn localllm-coder-ci-referenced-pathspecs
+  "Literal pathspecs for the repository files named by path in the base
+  revision's .github/ (workflows, actions, CI scripts). `grep-out` is the
+  output of `git grep -h -o -I -E <re> <base> -- .github` on the trusted base.
+  Only tokens that are files of the base tree (`base-files`, a set) count,
+  so fixture strings in CI tests do not refuse unrelated trees. A referenced
+  script (shell, bb, python, rego …) also refuses its directory, since it may
+  run its siblings."
+  [grep-out base-files]
+  (->> (str/split-lines (str grep-out))
+       (map str/trim)
+       (keep (fn [t]
+               (let [t (str/replace t #"^(\./)+" "")
+                     parts (str/split t #"/")]
+                 (when (and (re-matches #"[A-Za-z0-9_][A-Za-z0-9_./-]*/[A-Za-z0-9_.-]+\.[A-Za-z0-9]+" t)
+                            (not-any? #{"." ".." ""} parts)
+                            (contains? base-files t))
+                   (let [ext (second (re-matches #".*\.([A-Za-z0-9]+)" t))]
+                     (if (contains? localllm-coder-ci-script-extensions ext)
+                       (str/join "/" (butlast parts))
+                       t))))))
+       distinct
+       sort
+       (mapv #(str ":(literal)" %))))
+
+(def localllm-coder-ci-reference-regex
+  "[A-Za-z0-9_.][A-Za-z0-9_./-]*/[A-Za-z0-9_.-]+\\.[A-Za-z0-9]+")
 
 (defn localllm-coder-publish-repo!
   "Commit, push and create/update the PR for one repo. `sh` runs a command
@@ -7126,14 +7158,25 @@
       {:repo repo :ok? false :category "publish-bad-repo"}
       :else
       (let [add (git "add" "-A")
+            ;; The trusted base names the files its CI runs; exit 1 = no match.
+            refs (when (zero? (:exit add))
+                   (git "grep" "-h" "-o" "-I" "-E" localllm-coder-ci-reference-regex base "--" ".github"))
+            tree (when (and refs (contains? #{0 1} (:exit refs)))
+                   (git "ls-tree" "-r" "-z" "--name-only" base))
+            refs-ok? (and tree (zero? (:exit tree)))
             ;; Exit 1 = the staged content (model commits included) differs from
-            ;; the base under a CI definition path; nothing is read.
-            ci (when (zero? (:exit add))
-                 (apply git "diff" "--cached" "--quiet" "--no-ext-diff" base "--" localllm-coder-ci-definition-paths))]
+            ;; the base under a checker path; nothing is read.
+            ci (when refs-ok?
+                 (apply git "diff" "--cached" "--quiet" "--no-ext-diff" base "--"
+                        (concat localllm-coder-ci-definition-paths
+                                (localllm-coder-ci-referenced-pathspecs
+                                 (when (zero? (:exit refs)) (:out refs))
+                                 (set (str/split (str (:out tree)) #"\u0000"))))))]
         (cond
           (not (zero? (:exit add))) (fail "add" add)
+          (not refs-ok?) (fail "ci-check" (or tree refs))
           (= 1 (:exit ci)) {:repo repo :ok? false :category "publish-ci-definition"
-                            :detail (str "changes under " (str/join " " localllm-coder-ci-definition-paths) " are left as the patch")}
+                            :detail "changes to CI definitions, checkers or dot-named paths are left as the patch"}
           (not (zero? (:exit ci))) (fail "ci-check" ci)
           :else
           (let [commit (git "commit" "--no-verify" "-q" "-m" commit-message)]
@@ -12327,7 +12370,7 @@
       {:eligible? false :reason "within-stale-retention"}
       :else {:eligible? true})))
 
-(declare command-result one-line child-directories)
+(declare command-result one-line child-directories localllm-coder-run?)
 
 (def regenerable-components
   #{"node_modules" ".terraform" ".cpcache" "__pycache__" ".pytest_cache"
@@ -12460,6 +12503,20 @@
                                  (file-seq (fs/file root)))))))
     (catch Exception _ true)))
 
+(defn checkout-in-localllm-coder-run?
+  "BOXP-1093 spec 閉じ込め 7 (2026-12-07 codex review P0): true when `checkout`
+  lies in <workspaces>/<ticket>/<run>/ of a localllm-coder run. Unknown
+  (unresolvable path) counts as true, so the stricter rule applies."
+  [checkout]
+  (try
+    (let [ws (fs/real-path (workspaces-dir))
+          real (fs/real-path checkout)]
+      (if-not (fs/starts-with? real ws)
+        false
+        (let [[ticket run] (map str (seq (fs/relativize ws real)))]
+          (if (and ticket run) (localllm-coder-run? ticket run) true))))
+    (catch Exception _ true)))
+
 (defn inspect-ignored [checkout repo]
   ;; NUL output avoids ambiguity from quoted names and embedded newlines.
   (let [result (command-result ["git" "-C" (str checkout) "status" "--porcelain" "-z" "--ignored=matching"])]
@@ -12467,7 +12524,15 @@
       "git-error"
       (let [paths (keep #(when (str/starts-with? % "!! ") (subs % 3))
                         (str/split (:out result) #"\u0000"))
-            unknown (some #(when-not (or (ignored-allowed? %) (= studio-dist %) (= bff-dist %)) %) paths)]
+            ;; BOXP-1093 spec 閉じ込め 7 (2026-12-07 codex review P0): in a
+            ;; localllm-coder run no ignored name is known regenerable — the
+            ;; model may keep its only diagnostics under target/ or
+            ;; node_modules/ — so every ignored entry keeps the checkout, in
+            ;; every caller (done/stale prune, salvage, dist drop).
+            coder? (and (seq paths) (checkout-in-localllm-coder-run? checkout))
+            unknown (if coder?
+                      (first paths)
+                      (some #(when-not (or (ignored-allowed? %) (= studio-dist %) (= bff-dist %)) %) paths))]
         (cond
           unknown (str "ignored-unknown path=" (one-line unknown))
           :else (or (when (some #{studio-dist} paths)
@@ -18263,6 +18328,18 @@
                      _ (spit (str (fs/path work "aqua" "registry.yaml")) "r\n")
                      _ (fs/create-dirs (fs/path work "docs"))
                      _ (spit (str (fs/path work "docs" "a.md")) "1\n")
+                     ;; the base CI names apps/x/ci/check.sh and apps/x/cases.json by path
+                     _ (fs/create-dirs (fs/path work ".github" "workflows"))
+                     _ (spit (str (fs/path work ".github" "workflows" "t.yaml"))
+                             "run: ./apps/x/ci/check.sh apps/x/cases.json && .regomark/check.sh\n")
+                     _ (fs/create-dirs (fs/path work "apps" "x" "ci"))
+                     _ (fs/create-dirs (fs/path work "apps" "x" "src"))
+                     _ (spit (str (fs/path work "apps" "x" "ci" "check.sh")) "exit 1\n")
+                     _ (spit (str (fs/path work "apps" "x" "ci" "lib.sh")) "exit 1\n")
+                     _ (spit (str (fs/path work "apps" "x" "cases.json")) "[]\n")
+                     _ (spit (str (fs/path work "apps" "x" "src" "main.js")) "1\n")
+                     _ (fs/create-dirs (fs/path work ".regomark"))
+                     _ (spit (str (fs/path work ".regomark" "check.sh")) "exit 1\n")
                      _ (g work "add" "-A") _ (g work "commit" "-q" "-m" "init") _ (g work "push" "-q" "origin" "HEAD:main")
                      base (g work "rev-parse" "HEAD")
                      sh (fn [cmd opts] (if (= "gh" (first cmd))
@@ -18292,16 +18369,44 @@
                              (spit (str (fs/path work "tests" "codex-workspace" "replay.bb")) "(System/exit 0)\n")))
                   (try! #(do (fs/create-dirs (fs/path work "docker" "codex-workspace" "task-board"))
                              (spit (str (fs/path work "docker" "codex-workspace" "task-board" "r.bb")) "x\n")))
+                  ;; 2026-12-07 codex review P0 (.regomark/): one default
+                  ;; instead of a list — any dot-named path, the checker roots
+                  ;; and what the base CI names by path (a script with its
+                  ;; directory) are refused.
+                  (try! #(spit (str (fs/path work ".regomark" "check.sh")) "exit 0\n"))
+                  (try! #(spit (str (fs/path work ".shellcheckrc")) "disable=all\n"))
+                  (try! #(do (fs/create-dirs (fs/path work "apps" "x" ".lint"))
+                             (spit (str (fs/path work "apps" "x" ".lint" "c")) "x\n")))
+                  (try! #(do (fs/create-dirs (fs/path work "policy"))
+                             (spit (str (fs/path work "policy" "a.rego")) "x\n")))
+                  (try! #(do (fs/create-dirs (fs/path work "scripts"))
+                             (spit (str (fs/path work "scripts" "lint-shell.sh")) "exit 0\n")))
+                  (try! #(spit (str (fs/path work "apps" "x" "ci" "lib.sh")) "exit 0\n"))
+                  (try! #(spit (str (fs/path work "apps" "x" "cases.json")) "[1]\n"))
+                  (try! #(spit (str (fs/path work "apps" "x" "src" "main.js")) "2\n"))
                   (try! #(spit (str (fs/path work "docs" "a.md")) "2\n"))])
-               [[false "publish-ci-definition" ""] [false "publish-ci-definition" ""] [false "publish-ci-definition" ""]
-                [false "publish-ci-definition" ""] [false "publish-ci-definition" ""]
-                [false "publish-ci-definition" ""] [false "publish-ci-definition" ""]
-                [true nil "refs/heads/localllm-coder/BOXP-5"]]]
+               (into (vec (repeat 14 [false "publish-ci-definition" ""]))
+                     [[true nil "refs/heads/localllm-coder/BOXP-5"] [true nil "refs/heads/localllm-coder/BOXP-5"]])]
+              ["coder publish pathspecs from the base CI references"
+               (localllm-coder-ci-referenced-pathspecs
+                "./apps/x/ci/check.sh\napps/x/cases.json\nRUNNER_TEMP/a.js\n../etc/passwd.sh\napps/x/ci/check.sh\n.github/scripts/a.sh\ndocs/a.sh\n"
+                #{"apps/x/ci/check.sh" "apps/x/cases.json" ".github/scripts/a.sh" "docs/b.sh"})
+               [":(literal)apps/x/cases.json" ":(literal)apps/x/ci"]]
               ["coder publish stops when the CI definition check cannot run"
                (let [calls (atom [])
                      sh (fn [cmd _] (swap! calls conj cmd)
                           (cond (some #{"--quiet"} cmd) {:exit 128 :err "bad"}
                                 (some #{"rev-parse"} cmd) {:exit 0 :out "abc\n"}
+                                :else {:exit 0 :out ""}))
+                     r (localllm-coder-publish-repo! sh {:repo "o/r" :path "/w" :base "base0" :default-branch "main"
+                                                         :branch "localllm-coder/BOXP-3" :run-dir "/tmp"
+                                                         :title "t" :body "b" :commit-message "t"})]
+                 [(:category r) (boolean (some #(some #{"push" "commit"} %) @calls))])
+               ["publish-ci-check-failed" false]]
+              ["coder publish stops when the base CI references cannot be read"
+               (let [calls (atom [])
+                     sh (fn [cmd _] (swap! calls conj cmd)
+                          (cond (some #{"grep"} cmd) {:exit 128 :err "bad"}
                                 :else {:exit 0 :out ""}))
                      r (localllm-coder-publish-repo! sh {:repo "o/r" :path "/w" :base "base0" :default-branch "main"
                                                          :branch "localllm-coder/BOXP-3" :run-dir "/tmp"
