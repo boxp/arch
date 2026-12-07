@@ -195,7 +195,7 @@
 (def pass-commands
   "Commands that publish no text (read-only, local, or CI control). :any = every
   subcommand; a one-word command maps to #{nil}."
-  {"pr" #{"view" "list" "status" "checks" "diff" "checkout" "ready" "update-branch"}
+  {"pr" #{"view" "list" "status" "checks" "diff" "checkout" "ready"}
    "issue" #{"view" "list" "status"}
    "repo" #{"view" "list" "clone" "set-default"}
    "run" #{"view" "list" "watch" "download" "rerun" "cancel"}

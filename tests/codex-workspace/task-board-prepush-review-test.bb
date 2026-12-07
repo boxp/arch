@@ -364,6 +364,7 @@
       (is (= :refuse (action ["issue" "new" "--title" "t" "--body" "x"])) "gh issue new")
       (is (= :refuse (action ["my-alias" "x"])) "aliases and extensions")
       (is (= :refuse (action ["label" "create" "x"])))
+      (is (= :refuse (action ["pr" "update-branch" "9"])) "updates the PR head on GitHub without the pre-push review")
       (is (= :refuse (action ["pr" "edit" "9" "--attach" "a.png"])) "attachments")
       (is (= :refuse (action ["issue" "comment" "3" "--attach=a.png" "--body" "x"])))
       (is (= :refuse (action ["pr" "merge" "9" "--admin" "--squash"])) "bypassing protection")
