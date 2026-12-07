@@ -28,9 +28,10 @@ export const SEAT = {
   ease: 46,
   /** 立ち姿のひざの高さ。座り切ると絵のひざ（1155）へ上がる。 */
   kneeY: 1368,
-  /** 絵が出始める・出切る座り具合、立ち姿の脚が消え始める座り具合。 */
-  artFrom: 0.3,
-  artFull: 0.8,
+  /** 絵が出始める・出切る座り具合（立ち姿の脚が消え始める）、立ち姿の脚が消え切る座り具合（S8.11。BOXP-1122 で 0.3/0.8/1.0 から縮めた）。 */
+  artFrom: 0.45,
+  artFull: 0.72,
+  legGone: 0.88,
   /** 足のぶらぶら: ひざから下の伸び縮みの割合と、振れる角度（ラジアン）。 */
   dangle: 0.03,
   swing: 0.03,
@@ -69,9 +70,53 @@ export function seatLift(ry: number, level: number): number {
     : SHRINK * trapezoid(ry, SEAT.top, SEAT.knee, SEAT.ease) * clamp01(level)
 }
 
-/** 立ち姿の脚・足の頂点 1 つを、絵の位置へ寄せる。(x, y) はいまの位置、ry は立ち姿の高さ。 */
-export function seatPoint(x: number, y: number, ry: number, level: number): Vec {
-  return level <= 0 ? [x, y] : [x, y - seatLift(ry, level)]
+/**
+ * ひざのつなぎ（S8.11。BOXP-1122）。素材は変えず、重ね方と動きだけで「二重のひざ」を無くす。
+ * - 太ももの絵は bendFrom より上を動かさず、bendTo から下（ひざの裏打ち）を、ひざから下の絵と同じだけ下げる（あいだは伸ばす）。
+ * - ひざから下の絵は、ひざ（hingeFrom）より上を動かさず、hingeTo から下にだけ回転・伸び縮みを掛ける（あいだはなめらかに）。
+ * - splay は、ひざから下の絵の向きが立ち姿のすねより外へ開いている角度（ラジアン。実測）。入れ替わる間は両方を同じ向きにそろえる。
+ */
+export const KNEE = {
+  bendFrom: 980,
+  bendTo: 1060,
+  hingeFrom: 1155,
+  hingeTo: 1240,
+  splay: { left: 0.02, right: 0.03 },
+} as const
+/** 太ももの絵の点（置いた時の高さ y）を下げる長さ。ひざの裏打ちはいつも、ひざから下の絵のずれ 213 ×（1 − 座り具合）と同じ。 */
+export function thighDrop(y: number, level: number): number {
+  return SEAT_RISE * (1 - clamp01(level)) * ease((y - KNEE.bendFrom) / (KNEE.bendTo - KNEE.bendFrom))
+}
+/** ひざから下の絵の高さ y（座り切った位置）で、回転・伸び縮みが掛かる割合（ひざより上は 0、hingeTo から下は 1）。 */
+export const hingeWeight = (y: number) => ease((y - KNEE.hingeFrom) / (KNEE.hingeTo - KNEE.hingeFrom))
+/** 外へ開く向きの回転の符号（画面の y は下向き。ひざより下の点は、左は + で x が減り、右は − で x が増える）。 */
+const outward = (side: 'left' | 'right') => (side === 'left' ? 1 : -1)
+const pivotOf = (side: 'left' | 'right') => (side === 'left' ? ART.shinLeft.pivot : ART.shinRight.pivot)
+function rotate(x: number, y: number, px: number, py: number, a: number, k = 1): Vec {
+  const c = Math.cos(a),
+    n = Math.sin(a),
+    dx = x - px,
+    dy = (y - py) * k
+  return [px + dx * c - dy * n, py + dx * n + dy * c]
+}
+
+/**
+ * 立ち姿の脚・足の頂点 1 つを、絵の位置へ寄せる。(x, y) はいまの位置、ry は立ち姿の高さ。side を渡すと、
+ * ひざから下を絵のすねの向きへ splay × 座り具合 だけ外へ回す（S8.11。ひざの高さ 1368 − 213 × 座り具合 を支点に）。
+ */
+export function seatPoint(x: number, y: number, ry: number, level: number, side?: 'left' | 'right'): Vec {
+  if (level <= 0) return [x, y]
+  const lifted = y - seatLift(ry, level)
+  if (!side) return [x, lifted]
+  const w = hingeWeight(ry - SEAT_RISE)
+  if (w <= 0) return [x, lifted]
+  return rotate(
+    x,
+    lifted,
+    pivotOf(side)[0],
+    SEAT.kneeY - SEAT_RISE * clamp01(level),
+    outward(side) * KNEE.splay[side] * clamp01(level) * w,
+  )
 }
 
 /**
@@ -107,7 +152,7 @@ export function skirtPoint(side: 'left' | 'right', x: number, y: number, level: 
 /** 絵（太もも・ひざから下・影）の濃さ。 */
 export const artOpacity = (level: number) => ease((level - SEAT.artFrom) / (SEAT.artFull - SEAT.artFrom))
 /** 立ち姿の脚・足の濃さ。絵が出切ってから消える（どの座り具合でも、どちらかは濃さ 1）。 */
-export const legOpacity = (level: number) => 1 - ease((level - SEAT.artFull) / (1 - SEAT.artFull))
+export const legOpacity = (level: number) => 1 - ease((level - SEAT.artFull) / (SEAT.legGone - SEAT.artFull))
 
 export function boxCorners([x, y, w, h]: Box): Vec[] {
   return [
@@ -118,22 +163,19 @@ export function boxCorners([x, y, w, h]: Box): Vec[] {
   ]
 }
 
-/** ひざから下の絵の四隅。入れ替わる間は立ち姿のひざから下と同じ位置へずらし、ぶらぶら swing（-1〜1）でひざを支点に伸び縮み・振れる。 */
-export function shinCorners(side: 'left' | 'right', level: number, swing: number): Vec[] {
-  const art = side === 'left' ? ART.shinLeft : ART.shinRight,
-    slide = SEAT_RISE * (1 - clamp01(level)),
-    corners = boxCorners(art.box)
-  if (swing === 0) return slide === 0 ? corners : corners.map(([x, y]) => [x, y + slide])
-  const [px, py] = art.pivot,
-    a = (side === 'left' ? -1 : 1) * SEAT.swing * swing,
-    c = Math.cos(a),
-    n = Math.sin(a),
-    k = 1 + SEAT.dangle * swing
-  return corners.map(([x, y]) => {
-    const dx = x - px,
-      dy = (y - py) * k
-    return [px + dx * c - dy * n, py + dx * n + dy * c + slide]
-  })
+/**
+ * ひざから下の絵の点 (x, y)（座り切った位置）の、いまの位置。入れ替わる間は 213 ×（1 − 座り具合）下へずらし、立ち姿のすねの向きへ
+ * splay ×（1 − 座り具合）だけ内へ回す。ぶらぶら swing（-1〜1）でひざを支点に伸び縮み・振れる。回転・伸び縮みは hingeWeight の割合だけ（ひざ当ては動かない。S8.11）。
+ */
+export function shinPoint(side: 'left' | 'right', x: number, y: number, level: number, swing: number): Vec {
+  const [px, py] = pivotOf(side),
+    s = clamp01(level),
+    slide = SEAT_RISE * (1 - s),
+    w = hingeWeight(y)
+  if (w <= 0 || (s >= 1 && swing === 0)) return [x, y + slide]
+  const a = w * (-outward(side) * KNEE.splay[side] * (1 - s) + (side === 'left' ? -1 : 1) * SEAT.swing * swing),
+    [qx, qy] = rotate(x, y, px, py, a, 1 + w * SEAT.dangle * swing)
+  return [qx, qy + slide]
 }
 
 /** 腰のつなぎの重み（上のほうは体の層に付いていき、座面に着いたところは動かない）。 */

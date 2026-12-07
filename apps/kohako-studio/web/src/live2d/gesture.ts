@@ -26,13 +26,15 @@ import {
   mendThighs,
   followPoint,
   LEG_MESHES,
+  LEGS,
   legOpacity,
   ART as SEAT_ART,
   SEAT as SEAT_POSE,
   SEAT_MESHES,
   seatPoint,
-  shinCorners,
+  shinPoint,
   skirtPoint,
+  thighDrop,
 } from './seat'
 import {
   addGhost,
@@ -1612,7 +1614,7 @@ export function createActingStage(
       shadow = quadOf(SEAT_ART.shadow.file, art, () => shadowBox)
     // 太ももの絵は格子にして、上のほうだけ体の層の腰の動きへ付いていかせる。
     // 絵に描き込まれた裾は透明にし、切った境目の外へ太ももの色を塗り足して読む（S8.9・S8.10。裾は立ち姿の層が硬い板として動くので、絵の裾や切った断面が残ると板の外や下からのぞく）。
-    const grid = addGrid(pp, 8, 10, later(SEAT_ART.thighs.file, mendThighs)),
+    const grid = addGrid(pp, 8, 20, later(SEAT_ART.thighs.file, mendThighs)),
       [gx, gy, gw, gh] = SEAT_ART.thighs.box,
       points: Vec[] = grid.uv.map(([u, v]) => [gx + u * gw, gy + v * gh])
     synth.set(grid.index, {
@@ -1629,12 +1631,34 @@ export function createActingStage(
         points.forEach((c, i) => {
           const q = followPoint(c, a, b, na, nb)
           out[2 * i] = q[0]
-          out[2 * i + 1] = q[1]
+          out[2 * i + 1] = q[1] + thighDrop(c[1], seat.level)
         })
       },
     })
-    const shinLeft = quadOf(SEAT_ART.shinLeft.file, art, () => shinCorners('left', seat.level, seat.swingLeft)),
-      shinRight = quadOf(SEAT_ART.shinRight.file, art, () => shinCorners('right', seat.level, seat.swingRight))
+    // ひざから下の絵も縦の格子にして、ひざ当てを動かさずにひざより下だけを回す・伸び縮みさせる（S8.11）。
+    const shinGrid = (side: 'left' | 'right') => {
+      const spec = side === 'left' ? SEAT_ART.shinLeft : SEAT_ART.shinRight,
+        g = addGrid(pp, 1, 16, later(spec.file)),
+        [sx, sy, sw, sh] = spec.box,
+        pts: Vec[] = g.uv.map(([u, v]) => [sx + u * sw, sy + v * sh])
+      synth.set(g.index, {
+        base: BODY,
+        pointer: g.pointer,
+        count: pts.length,
+        opacity: art,
+        write(out) {
+          const swing = side === 'left' ? seat.swingLeft : seat.swingRight
+          pts.forEach(([x, y], i) => {
+            const q = shinPoint(side, x, y, seat.level, swing)
+            out[2 * i] = q[0]
+            out[2 * i + 1] = q[1]
+          })
+        },
+      })
+      return g.index
+    }
+    const shinLeft = shinGrid('left'),
+      shinRight = shinGrid('right')
     const cp = p as unknown as { commandsPointer: number; commandCapacity: number },
       alloc = rt as unknown as { p2l_alloc(n: number): number; p2l_dealloc(a: number, n: number): void }
     if (cp.commandCapacity != null) {
@@ -1663,14 +1687,15 @@ export function createActingStage(
       last = seatOut.get(mesh)
     // 実行環境が頂点を作り直さなかったフレームに二重に掛けない。
     if (last && last.length === v.length && last.every((x, i) => x === v[i])) return
-    const coat = mesh === COATS.right || mesh === COATS.left
+    const coat = mesh === COATS.right || mesh === COATS.left,
+      side = mesh === LEGS.left.leg || mesh === LEGS.left.foot ? 'left' : 'right'
     for (let i = 0; i < count; i++) {
       const x = v[2 * i] as number,
         y = v[2 * i + 1] as number,
         ry = rest[2 * i + 1] as number,
         q = coat
           ? skirtPoint(mesh === COATS.left ? 'left' : 'right', x, y, seat.level)
-          : seatPoint(x, y, ry, seat.level)
+          : seatPoint(x, y, ry, seat.level, side)
       v[2 * i] = q[0]
       v[2 * i + 1] = q[1]
     }
