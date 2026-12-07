@@ -129,7 +129,7 @@
 (def todo-module-loaded?
   (delay (try (load-file todo-module-path) true
               (catch Throwable e (log! (str "todo module unavailable: " (.getMessage e))) false))))
-(declare ticket-path)
+(declare ticket-path publication-gate-prompt)
 (defn todo-view [ticket-id]
   (when @todo-module-loaded?
     (try ((resolve 'task-board-todos/ticket-view) (slurp (str (ticket-path ticket-id))))
@@ -4005,6 +4005,7 @@
                     "Ticket contents:\n\n" (:text contents) "\n\n")
         review-contract (str "The codex review gate blocks only on P0/P1 findings; P2/P3/nit feedback is non-blocking and is not a reason to loop.\n"
                              "When repository changes are part of the work, create or update a GitHub PR before returning TASK_BOARD_RESULT: continue.\n"
+                             (publication-gate-prompt)
                              "If you return TASK_BOARD_RESULT: continue, include either a GitHub PR URL or exactly one line TASK_BOARD_REVIEW_PR: none when no repository changes were made.\n"
                              (continuation-gate-prompt ticket-id)
                              (lane-contract))]
@@ -6107,6 +6108,62 @@
                (str "Antigravity CLI run ended with status " (:status result) ": " (:error result)))]
     (str response (when note (str (when-not (str/blank? response) "\n\n") "[task-board runner] " note "\n")))))
 
+;; ---------------------------------------------------------------------------
+;; BOXP-1109: publication gate (spec: Projects/task-board-publication-gate/spec.md
+;; in the vault). An agent's push and its PR / issue text are reviewed by
+;; publication_gate.bb before anything reaches GitHub. The runner only wires it
+;; into the agent's environment and prepares the redacted task context.
+
+(def publication-gate-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "publication_gate.bb")))
+(def publication-hooks-dir (str (fs/path (fs/parent (fs/canonicalize *file*)) "publication-hooks")))
+(def publication-bin-dir (str (fs/path (fs/parent (fs/canonicalize *file*)) "publication-bin")))
+
+(defn publication-gate-enabled? []
+  (not= "false" (str/lower-case (str/trim (env "CODEX_TASK_BOARD_PUBLICATION_GATE" "true")))))
+
+(defn publication-gate-prompt []
+  (when (publication-gate-enabled?)
+    (str "Publication gate: every git push (all commits it sends, messages included) and the title/body/comment text of gh pr/issue create, edit, comment and review are reviewed for publication before anything reaches GitHub. "
+         "If the gate refuses, nothing was sent: remove the non-public information locally (rewrite the unpublished commits or the text) and retry. "
+         "Pass PR text with --title and --body/--body-file (not --fill or an editor). Do not bypass the gate (--no-verify, core.hooksPath, GIT_CONFIG_*, calling the real gh by path).\n")))
+
+(defn real-gh-path
+  "The gh the shim hands over to (first on PATH outside the shim directory)."
+  [path-env]
+  (some (fn [d] (let [f (fs/path d "gh")]
+                  (when (and (not= (str (fs/absolutize d)) publication-bin-dir) (fs/executable? f))
+                    (str f))))
+        (remove str/blank? (str/split (str path-env) #":"))))
+
+(defn publication-gate-env
+  "Extra environment for an agent run: core.hooksPath through GIT_CONFIG_*
+  (appended after any existing entries), the gh shim first on PATH, the state
+  directory and the reviewer arguments. {} when the gate is disabled."
+  [source-env state-dir review-args]
+  (if-not (publication-gate-enabled?)
+    {}
+    (let [n (or (some-> (get source-env "GIT_CONFIG_COUNT") str/trim parse-long) 0)
+          path (get source-env "PATH" "")]
+      (cond-> {"GIT_CONFIG_COUNT" (str (inc n))
+               (str "GIT_CONFIG_KEY_" n) "core.hooksPath"
+               (str "GIT_CONFIG_VALUE_" n) publication-hooks-dir
+               "PATH" (str publication-bin-dir (when (seq path) (str ":" path)))
+               "CODEX_TASK_BOARD_PUBLICATION_DIR" (str state-dir)
+               "CODEX_TASK_BOARD_PUBLICATION_REVIEW_ARGS" (json/generate-string review-args)}
+        (real-gh-path path) (assoc "CODEX_TASK_BOARD_PUBLICATION_REAL_GH" (real-gh-path path))))))
+
+(defn write-publication-context!
+  "The redacted task context the publication reviewer uses to recognise
+  non-public information. A failure leaves no file, so the gate refuses
+  (fail-closed) instead of reviewing without it."
+  [ticket-id state-dir]
+  (try
+    (fs/create-dirs state-dir)
+    (let [text (slurp (str (ticket-path ticket-id)))]
+      (spit (str (fs/path state-dir "context.md"))
+            (review-context-ticket-md (review-context-ticket-parts text true))))
+    (catch Exception e (log! (str "publication context write failed: " (.getMessage e))))))
+
 (defn run-agent! [ticket-id action lane agent lock]
   (let [run (:run-id lock)
         dir (run-dir ticket-id run)
@@ -6133,7 +6190,11 @@
           shell-quote (fn [x] (str "'" (str/replace (str x) "'" "'\"'\"'") "'"))
           hook-command (fn [event] (str "bb " (shell-quote todo-module-path) " hook --vault " (shell-quote (vault)) " --ticket " (shell-quote ticket-id) " --run-dir " (shell-quote dir) " --event " event))
           hook-spec (fn [event matcher] {:matcher matcher :hooks [{:type "command" :command (hook-command event)}]})
-          hooks {"PostToolUse" [(hook-spec "post" "*")] "PreToolUse" [(hook-spec "pre" "Bash")] "Stop" [(hook-spec "stop" "*")]}
+          ;; BOXP-1109: the publication gate's Bash guard runs next to the TODO pre hook.
+          guard-command (str "bb " (shell-quote publication-gate-path) " bash-guard")
+          publication? (publication-gate-enabled?)
+          pre-spec (cond-> (hook-spec "pre" "Bash") publication? (update :hooks conj {:type "command" :command guard-command}))
+          hooks {"PostToolUse" [(hook-spec "post" "*")] "PreToolUse" [pre-spec] "Stop" [(hook-spec "stop" "*")]}
           hooks-path (str (fs/path dir "todo-hooks.json"))
           ;; Keep ticket identifiers out of Claude's command line. The private
           ;; alias points to the run-local settings file for this invocation.
@@ -6148,7 +6209,9 @@
           ;; Only unattended bypass mode may bypass hook trust; approval mode must
           ;; leave hook trust decisions to the operator.
           codex-hooks? (and todo-hooks? (not (claude-assignee? agent)) (= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true")))
-          toml-hook (fn [event matcher] (str "[{matcher=" (pr-str matcher) ",hooks=[{type=\"command\",command=" (pr-str (hook-command event)) "}]}]"))
+          toml-hook (fn [event matcher] (str "[{matcher=" (pr-str matcher) ",hooks=[{type=\"command\",command=" (pr-str (hook-command event)) "}"
+                                             (when (and publication? (= event "pre")) (str ",{type=\"command\",command=" (pr-str guard-command) "}"))
+                                             "]}]"))
           plugin-plan (agent-plugin-plan agent (try (ticket-frontmatter ticket-id) (catch Exception _ {})))
           model-info (cond (and (claude-assignee? agent) (not= agent "fable")) (resolve-claude-model agent)
                            (antigravity-assignee? agent)
@@ -6201,6 +6264,8 @@
                    true
                    (conj "-")))
           idle-timeout-seconds (agent-idle-timeout-seconds)
+          publication-dir (str (fs/path dir "publication-gate"))
+          _ (when publication? (write-publication-context! ticket-id publication-dir))
           ;; Fix the account before the process can start using it: events carry
           ;; no account id, and the login may change while the run is active.
           claude-account-scope (when (and (claude-assignee? agent) @subscription-module-loaded?)
@@ -6215,6 +6280,9 @@
                                                           "TASK_BOARD_DELEGATION_EVIDENCE" evidence-path
                                                           "TASK_BOARD_DELEGATION_ADD_DIRS" (json/generate-string
                                                                                            (vec (cons (vault) (workspace-add-dirs workspace))))}}
+                                       ;; BOXP-1109: pushes and PR text go through the publication gate.
+                                       publication?
+                                       (update :extra-env merge (publication-gate-env (System/getenv) publication-dir (codex-review-model-profile-args)))
                                        ;; BOXP-908: delegated Codex children get the plugin.
                                        true
                                        (update :extra-env merge (codex-plugin-env codex-plan))
