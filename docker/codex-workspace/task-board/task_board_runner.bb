@@ -7022,9 +7022,10 @@
 (defn localllm-coder-sandbox-stop-verdict
   "BOXP-1121: what the helper's --status-file says about how the namespace
   ended, for a run the runner stopped at its limit. :stopped = the helper
-  wrote \"ok stopped\" (capacity ok, and the TERM reached a running PID 1 that
-  the helper then killed); :natural = \"ok\" (capacity ok, PID 1 ended on its
-  own, so a later TERM was not the runner's stop); nil = missing, unreadable,
+  wrote \"ok stopped\" (capacity ok, and after the TERM the command died of
+  PID 1's KILL while still running, read from the command's own wait status);
+  :natural = \"ok\" (capacity ok, the command ended on its own, so a later
+  TERM was not the runner's stop); nil = missing, unreadable,
   a capacity stop or an unknown end."
   [path]
   (case (try (str/trim (slurp (str path))) (catch Exception _ nil))
