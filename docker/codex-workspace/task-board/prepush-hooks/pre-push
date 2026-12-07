@@ -4,6 +4,6 @@
 here=$(cd "$(dirname "$0")" && pwd -P)
 input=$(mktemp) || exit 1
 trap 'rm -f "$input"' EXIT
-cat > "$input"
-bb "$here/../prepush_review.bb" pre-push "$@" < "$input" || exit 1
-"$here/_chain" pre-push "$@" < "$input"
+cat >"$input"
+bb "$here/../prepush_review.bb" pre-push "$@" <"$input" || exit 1
+"$here/_chain" pre-push "$@" <"$input"
