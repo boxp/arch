@@ -433,7 +433,7 @@ def pid_init(gate_r, argv, fsize_limit=None):
             os._exit(exit_code(status))
 
 
-def run_pid_namespace(args, seccomp_path, ready_w, pid_w):
+def run_pid_namespace(args, seccomp_path, ready_w, pid_w, fate_w):
     try:
         os.unshare(os.CLONE_NEWPID)
     except OSError as e:
@@ -446,6 +446,7 @@ def run_pid_namespace(args, seccomp_path, ready_w, pid_w):
         os.close(ready_w)
         os.close(pid_w)
         os.close(gate_w)
+        os.close(fate_w)
         pid_init(gate_r, setpriv_argv(args.rw, args.ro, args.rx, seccomp_path, args.cmd), args.fs_budget_bytes)
     os.close(gate_r)
     try:
@@ -463,6 +464,15 @@ def run_pid_namespace(args, seccomp_path, ready_w, pid_w):
     os.write(gate_w, b"g")
     os.close(gate_w)
     _, status = os.waitpid(pid, 0)
+    # BOXP-1121: tell the outer helper how PID 1 ended. Only this process sees
+    # PID 1's own wait status, so "killed" (SIGKILL while it was still running)
+    # vs "exited" (it ended on its own, even if a kill reached its zombie) is
+    # decided without a race against the runner's TERM.
+    killed = os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    try:
+        os.write(fate_w, b"killed" if killed else b"exited")
+    except OSError:
+        pass
     os._exit(exit_code(status))
 
 
@@ -546,11 +556,13 @@ def run(args):
     outer.listen(16)
     ready_r, ready_w = os.pipe()
     pid_r, pid_w = os.pipe()
+    fate_r, fate_w = os.pipe()
     child = os.fork()
     if child == 0:
         # Namespace side: single threaded until unshare(CLONE_NEWUSER) is done.
         os.close(ready_r)
         os.close(pid_r)
+        os.close(fate_r)
         outer.close()
         try:
             enter_namespaces()
@@ -567,9 +579,10 @@ def run(args):
             # so the PID namespace is made by this single-threaded child while
             # the forwarding threads stay in the namespace side.
             inner.close()
-            run_pid_namespace(args, seccomp_path, ready_w, pid_w)
+            run_pid_namespace(args, seccomp_path, ready_w, pid_w, fate_w)
         os.close(ready_w)
         os.close(pid_w)
+        os.close(fate_w)
 
         def connect_outer():
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -580,6 +593,7 @@ def run(args):
         os._exit(exit_code(status))
     os.close(ready_w)
     os.close(pid_w)
+    os.close(fate_w)
     failure = b""
     while True:
         chunk = os.read(ready_r, 4096)
@@ -596,6 +610,7 @@ def run(args):
     os.close(pid_r)
     if failure or not pid1_text.strip().isdigit():
         os.waitpid(child, 0)
+        os.close(fate_r)
         sys.stderr.write(failure.decode(errors="replace"))
         cleanup(args.sock, seccomp_path)
         return 125
@@ -657,7 +672,22 @@ def run(args):
         sys.stderr.write("sandbox-fs-budget-exceeded: %s\n" % exceeded[0])
         write_status(args, "fs-budget-exceeded " + exceeded[0])
         return 125
-    write_status(args, "ok")
+    # BOXP-1121: how the namespace ended, for a runner that stopped it at its
+    # limit. "ok stopped": the TERM reached a running PID 1 and this helper
+    # killed it. "ok": PID 1 ended on its own (a TERM after that is not the
+    # runner's stop). "ok unknown": PID 1's end was not reported.
+    os.set_blocking(fate_r, False)
+    try:
+        fate = os.read(fate_r, 16)
+    except OSError:
+        fate = b""
+    os.close(fate_r)
+    if fate == b"killed" and terminated:
+        write_status(args, "ok stopped")
+    elif fate == b"exited":
+        write_status(args, "ok")
+    else:
+        write_status(args, "ok unknown")
     return exit_code(status)
 
 

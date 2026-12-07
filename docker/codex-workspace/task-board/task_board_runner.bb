@@ -4150,6 +4150,20 @@
                      (str/trim (:err result))))
           false))))
 
+(defn signal-agent-leader!
+  "BOXP-1121: signal only the process the runner started (the `setsid` group
+  leader, for localllm-coder the sandbox helper), not its group. The helper
+  then kills PID 1 itself and can report whether it stopped a namespace that
+  was still running; a group TERM would also reach the command inside, which
+  could end on its own first and blur that verdict."
+  [process signal]
+  (let [result @(p/process ["/bin/kill" (str "-" signal) "--" (str (.pid process))]
+                           {:out :string :err :string})]
+    (if (zero? (:exit result))
+      true
+      (do (log! (str "failed to send " signal " to agent process: " (str/trim (:err result))))
+          false))))
+
 (defn await-agent!
   "Poll until the agent exits or stays idle for `idle-timeout-seconds`.
   Progress is the newest mtime of `progress-paths`, combined with
@@ -4191,7 +4205,7 @@
               stop
               (do
                 (log! (str "stopping agent at its limit: " (:kind stop) " " (:detail stop)))
-                (let [termed? (signal-agent-process-group! process "TERM")]
+                (let [termed? (signal-agent-leader! process "TERM")]
                   (if (and (not termed?) (not (.isAlive process)))
                     ;; The agent ended on its own between the check and the
                     ;; TERM: its own exit decides, not the runner's limit.
@@ -7005,12 +7019,18 @@
     (cond (str/starts-with? text "fs-budget-exceeded") {:category "sandbox-fs-budget-exceeded" :detail text}
           (str/starts-with? text "fs-headroom-low") {:category "sandbox-fs-headroom-low" :detail text})))
 
-(defn localllm-coder-sandbox-status-ok?
-  "BOXP-1121: true only when the helper itself wrote \"ok\" to --status-file.
-  After a limit stop a missing or unreadable file means the capacity verdict
-  is unknown, so it is not read as ok."
+(defn localllm-coder-sandbox-stop-verdict
+  "BOXP-1121: what the helper's --status-file says about how the namespace
+  ended, for a run the runner stopped at its limit. :stopped = the helper
+  wrote \"ok stopped\" (capacity ok, and the TERM reached a running PID 1 that
+  the helper then killed); :natural = \"ok\" (capacity ok, PID 1 ended on its
+  own, so a later TERM was not the runner's stop); nil = missing, unreadable,
+  a capacity stop or an unknown end."
   [path]
-  (= "ok" (try (str/trim (slurp (str path))) (catch Exception _ nil))))
+  (case (try (str/trim (slurp (str path))) (catch Exception _ nil))
+    "ok stopped" :stopped
+    "ok" :natural
+    nil))
 
 (defn localllm-coder-tail-lines
   "BOXP-1093 spec 閉じ込め 6 (後処理): the model fills events.jsonl (up to the
@@ -7284,6 +7304,33 @@
     (if owned?
       @result
       [{:repo "*" :ok? false :category "publish-lock-lost"}])))
+
+(defn localllm-coder-effective-limit-stop
+  "BOXP-1121 (spec 「止め方と止めた後」6): the runner's limit stop as the rest of
+  the run sees it. A planned shutdown that raced the limit stays a shutdown
+  (also when its flag was raised after the limit stop), and a namespace the
+  helper reports as ended on its own (:natural) is a natural exit decided by
+  the model's own exit; otherwise the stop as recorded."
+  [limit-stop shutdown? stop-verdict]
+  (when-not (or shutdown? (= :natural stop-verdict))
+    limit-stop))
+
+(defn localllm-coder-limit-publish-unless-shutdown!
+  "BOXP-1121 (spec 「止め方と止めた後」6 計画停止): a limit-stopped run publishes
+  only if no planned shutdown began. The flag check and the entry into the
+  commit section are one step under `lifecycle-commit-lock`, the monitor the
+  shutdown hook takes to raise the flag: either the flag is seen first (nothing
+  is pushed, the run is interrupted and resumed) or the publish is counted in
+  `committing-cards` and the hook waits for it (bounded) like any lifecycle
+  commit that already began."
+  [publish-fn]
+  (if (locking lifecycle-commit-lock
+        (when-not @shutdown-requested?
+          (swap! committing-cards inc)
+          true))
+    (try (publish-fn)
+         (finally (swap! committing-cards dec)))
+    [{:repo "*" :ok? false :category "publish-shutdown"}]))
 
 (defn localllm-coder-publish-enabled? []
   (not= "0" (env "CODEX_TASK_BOARD_LOCALLLM_CODER_PUBLISH" "1")))
@@ -7659,13 +7706,18 @@
           diff-stat (when (:ok? patch) (:diff-stat patch))
           ;; A planned shutdown that raced the limit stays a shutdown (resumed
           ;; later), also when its flag was raised after the limit stop.
-          limit-stop (when-not (or (:shutdown? execution) @shutdown-requested?)
-                       (some-> (:limit-stop execution) (assoc :tool-calls (get-in @(:state (meta limit-fn)) [:scan :calls]))))
+          stop-verdict (when (:limit-stop execution) (localllm-coder-sandbox-stop-verdict status-file))
+          ;; The namespace ended on its own before the TERM reached it (the
+          ;; helper was still finishing): the model's own exit decides.
+          limit-stop (some-> (localllm-coder-effective-limit-stop (:limit-stop execution)
+                                                                  (or (:shutdown? execution) @shutdown-requested?)
+                                                                  stop-verdict)
+                             (assoc :tool-calls (get-in @(:state (meta limit-fn)) [:scan :calls])))
           limit-outcome (when limit-stop
                           (localllm-coder-limit-outcome
                            {:stop-category (localllm-coder-limit-stop-category
                                             {:sandbox-empty sandbox-empty :fs-stop fs-stop
-                                             :status-ok? (localllm-coder-sandbox-status-ok? status-file)
+                                             :status-ok? (= :stopped stop-verdict)
                                              :signal-failed? (:signal-failed? limit-stop)
                                              :post-stop post-stop :tampered tampered :patch patch})
                             :fallback? fallback?
@@ -7683,9 +7735,12 @@
                              (localllm-coder-publish-enabled?))
                     (try (localllm-coder-publish-as-owner!
                           ticket-id lock
-                          #(localllm-coder-publish! localllm-coder-sh
-                                                    {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
-                                                     :diff-stat diff-stat :run-dir dir :pr-md pr-md}))
+                          (let [publish #(localllm-coder-publish! localllm-coder-sh
+                                                                  {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
+                                                                   :diff-stat diff-stat :run-dir dir :pr-md pr-md})]
+                            (if limit-stop
+                              #(localllm-coder-limit-publish-unless-shutdown! publish)
+                              publish)))
                          (catch Exception e [{:repo "*" :ok? false :category "publish-failed"
                                               :detail (sanitize-blocker-reason (.getMessage e))}])))
           ;; Model-supplied PR URLs never stand in for the runner's own.
@@ -18439,12 +18494,46 @@
                   (c {:patch {:ok? false}}) (c {:tampered ["/w"]})])
                [nil "sandbox-status-unknown" "sandbox-fs-budget-exceeded" "limit-signal-failed" "sandbox-not-empty"
                 "patch-failed" "worktree-git-tampered"]]
-              ["coder sandbox status ok only when the helper wrote ok"
+              ;; BOXP-1121 review (P0): "ok stopped" = the TERM stopped a running
+              ;; namespace; plain "ok" = it ended on its own first; anything else
+              ;; (missing, capacity stop, unknown end) is no verdict.
+              ["coder sandbox stop verdict from the helper's status file"
                (let [d (fs/create-temp-dir) f (fs/path d "s")
-                     r (fn [text] (if text (spit (str f) text) (fs/delete-if-exists f)) (localllm-coder-sandbox-status-ok? f))]
-                 (try [(r nil) (r "") (r "ok\n") (r "fs-budget-exceeded x\n") (r "okay\n")]
+                     r (fn [text] (if text (spit (str f) text) (fs/delete-if-exists f)) (localllm-coder-sandbox-stop-verdict f))]
+                 (try [(r nil) (r "") (r "ok\n") (r "ok stopped\n") (r "ok unknown\n") (r "fs-budget-exceeded x\n") (r "okay\n")]
                       (finally (fs/delete-tree d))))
-               [false false true false false]]
+               [nil nil :natural :stopped nil nil nil]]
+              ["coder limit stop: a namespace that ended on its own is a natural exit, a shutdown stays a shutdown"
+               (let [s {:kind "wall-clock" :detail "x"}]
+                 [(localllm-coder-effective-limit-stop s false :stopped)
+                  (localllm-coder-effective-limit-stop s false :natural)
+                  (localllm-coder-effective-limit-stop s false nil)
+                  (localllm-coder-effective-limit-stop s true :stopped)
+                  (localllm-coder-effective-limit-stop nil false :stopped)])
+               [{:kind "wall-clock" :detail "x"} nil {:kind "wall-clock" :detail "x"} nil nil]]
+              ["coder limit publish: shutdown seen before the publish blocks it, a begun publish is waited for"
+               (let [before @shutdown-requested? started (atom nil)]
+                 (try
+                   (reset! shutdown-requested? false)
+                   (let [ok (localllm-coder-limit-publish-unless-shutdown!
+                             (fn [] (reset! started @committing-cards) [{:repo "r" :ok? true}]))
+                         during @started
+                         after-ok @committing-cards
+                         _ (reset! shutdown-requested? true)
+                         called (atom false)
+                         refused (localllm-coder-limit-publish-unless-shutdown! (fn [] (reset! called true) [{:ok? true}]))]
+                     [ok during after-ok refused @called @committing-cards])
+                   (finally (reset! shutdown-requested? before))))
+               [[{:repo "r" :ok? true}] 1 0 [{:repo "*" :ok? false :category "publish-shutdown"}] false 0]]
+              ["coder limit stop sends TERM to the helper only, never to the group"
+               (let [calls (atom [])
+                     real-group signal-agent-process-group!
+                     real-leader signal-agent-leader!]
+                 (with-redefs [signal-agent-process-group! (fn [process signal] (swap! calls conj [:group signal]) (real-group process signal))
+                               signal-agent-leader! (fn [process signal] (swap! calls conj [:leader signal]) (real-leader process signal))]
+                   (await-agent! (p/process ["setsid" "sleep" "60"]) [] 0 nil {:limit-fn (constantly {:kind "wall-clock" :detail "x"})}))
+                 (vec (filter #(= "TERM" (second %)) @calls)))
+               [[:leader "TERM"]]]
               ["coder limit: a planned shutdown is never a limit stop"
                (let [before @shutdown-requested?]
                  (try (reset! shutdown-requested? true)
@@ -18455,11 +18544,11 @@
                [nil true]]
               ["coder limit: TERM that finds the agent already gone is a natural exit"
                (let [real signal-agent-process-group!
-                     gone (with-redefs [signal-agent-process-group!
+                     gone (with-redefs [signal-agent-leader!
                                         (fn [process signal] (if (= "TERM" signal) (do (.waitFor ^Process process) false) (real process signal)))]
                             (await-agent! (p/process ["setsid" "bash" "-c" "sleep 1; exit 3"]) [] 0 nil
                                           {:limit-fn (constantly {:kind "wall-clock" :detail "x"})}))
-                     alive (with-redefs [signal-agent-process-group!
+                     alive (with-redefs [signal-agent-leader!
                                          (fn [process signal] (if (= "TERM" signal) false (real process signal)))]
                              (await-agent! (p/process ["setsid" "sleep" "60"]) [] 0 nil
                                            {:limit-fn (constantly {:kind "wall-clock" :detail "x"})}))]
