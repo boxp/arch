@@ -7,7 +7,10 @@
 (def rules (str refresh-dir "/rules.edn"))
 (defn write-json [p x] (spit (str p) (json/generate-string x)))
 (defn read-json [p] (json/parse-string (slurp (str p)) true))
-(defn run [env & args] @(p/process (vec args) {:out :string :err :string :extra-env env}))
+;; 閾値の上書きは親の環境から継承しない (BOXP-1106)。sandbox が持つ値だけで子を動かす
+(def threshold-keys ["INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS" "INFRA_DIAGRAM_REFRESH_CI_STALE_HOURS"])
+(defn child-env [env parent] (merge (apply dissoc (into {} parent) threshold-keys) env))
+(defn run [env & args] @(p/process (vec args) {:out :string :err :string :env (child-env env (System/getenv))}))
 (defn sandbox-at
   "作業ディレクトリ d の sandbox。停止点の試験で途中の状態を別の d へ複製して続ける。"
   [d]
@@ -333,8 +336,9 @@
       (is (= "BOXP-2" (first-open s))))))
 (defn runs! [s & rs]
   (write-json (str (:d s) "/run.json")
+              ;; 定期の回だけが差分を起票する (BOXP-1106) ので、順序の試験の run は定期 run として並べる。canary は simulated で区別する
               (for [[id conclusion] rs]
-                {:databaseId id :conclusion conclusion :status "completed" :event "workflow_dispatch" :headBranch "main"
+                {:databaseId id :conclusion conclusion :status "completed" :event "schedule" :headBranch "main"
                  :createdAt (format "2026-11-05T00:%02d:00Z" id) :headSha "abc" :url (str "https://example.test/run/" id)})))
 (defn run-result! [s id x] (write-json (str (:d s) "/result-" id ".json") x))
 (deftest canary-after-normal-run
@@ -726,10 +730,14 @@
       (let [r (run (at 21) "bb" refresh "accept" "--ticket" "BOXP-3")] (is (zero? (:exit r)) (:err r)))
       (let [b (set (:facts (read-json (str (:root s) "/live-baseline.json"))))]
         (is (b "live:ns:b")) (is (not (b "live:ns:a")) "他の票の未反映の差分で基準を進めない"))
-      (testing "受入後の次の tick で間隔を待たずに live を比べ直し、確認を記録する。受け入れずに閉じた BOXP-2 の残りは新しい票になる"
+      (testing "受入後の次の tick で間隔を待たずに live を比べ直し、確認を記録する。受け入れずに閉じた BOXP-2 の残りは強制比較では起票しない (BOXP-1106)"
         (run (at 22) "bb" refresh "tick")
         (is (= #{"live:ns:a"} (set (get-in (state s) [:live :result :added]))))
         (is (= [] (residual-of s "BOXP-3")))
+        (is (= 2 (count (creates s)))))
+      (testing "次の定期の回で、残りが新しい票になる"
+        (iac! s 9 [])
+        (run (at 23) "bb" refresh "tick")
         (is (= 3 (count (creates s))))
         (is (= #{"+live:ns:a"} (open-claims s "BOXP-4")))))))
 (deftest accepted-residual-is-visible
@@ -978,13 +986,16 @@
     (let [s (sandbox)
           at (fn [h] (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (* h 3600)))))]
       (run (at 0) "bb" refresh "tick")
-      (spit (str (:d s) "/fail") "")
       (iac! s 2 ["arch:app:a"]) (run (at 21) "bb" refresh "tick")
-      (run (at 22) "bb" refresh "tick")
+      (is (= #{"+arch:app:a"} (open-claims s "BOXP-2")))
+      ;; 予備の間隔 (日次の上書き 20 時間) の回で live が失敗し、回は決着まで保留する (BOXP-1106)
+      (spit (str (:d s) "/fail") "")
+      (run (at 42) "bb" refresh "tick")
+      (run (at 43) "bb" refresh "tick")
       (is (= 2 (get-in (state s) [:live :failures])))
-      (is (zero? (:exit (run (at 22) "bb" refresh "accept" "--ticket" "BOXP-2"))))
+      (is (zero? (:exit (run (at 43) "bb" refresh "accept" "--ticket" "BOXP-2"))))
       (is (= 2 (get-in (state s) [:live :failures])))
-      (run (at 23) "bb" refresh "tick")
+      (run (at 44) "bb" refresh "tick")
       (is (= 2 (count (creates s))))
       (is (str/includes? (ticket s "BOXP-3") "収集の異常")))))
 ;; ── 停止点の全列挙 (停滞レビュー BOXP-953 の次の最小試験、不変条件 I1-I4)
@@ -1530,5 +1541,116 @@
         (run (at 2) "bb" refresh "tick")
         (is (= before (get-in (state s) [:live :attempted-at])))
         (is (empty? (creates s)))))))
+;; ── BOXP-1106 TD-03: 定期の回だけが差分を起票する (仕様: vault Projects/infra-diagram-refresh/spec.md の「頻度」5-8 と例の表)
+(defn weekly-at [s h] (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (* h 3600)))))
+(defn weekly-live! [s xs] (write-json (str (:d s) "/live.json") {:namespaces (into (mapv #(str "ns" %) (range 60)) xs)}))
+(defn manual-iac! [s id added]
+  (write-json (str (:d s) "/run.json") [{:databaseId id :conclusion "success" :status "completed" :event "workflow_dispatch" :headBranch "main"
+                                         :createdAt (format "2026-11-%02dT00:00:00Z" (+ 5 id)) :headSha "abc" :url (str "https://example.test/run/" id)}])
+  (result! s {:status (if (seq added) "changed" "no-change") :added (vec added) :removed [] :new_categories [] :fingerprint (sha [added []])}))
+(deftest weekly-forced-live-after-accept-does-not-file
+  (let [s (weekly-sandbox) at (partial weekly-at s)]
+    (run (at 0) "bb" refresh "tick")
+    (weekly-live! s ["x"]) (iac! s 2 [])
+    (run (at 1) "bb" refresh "tick")
+    (is (= #{"+live:ns:x"} (open-claims s "BOXP-2")))
+    (run (at 2) "bb" refresh "live-candidate" "--ticket" "BOXP-2" (str (:d s) "/live.json"))
+    (let [r (run (at 2) "bb" refresh "accept" "--ticket" "BOXP-2")] (is (zero? (:exit r)) (:err r)))
+    (testing "受入後の強制比較で確認を記録し、別の live 差分は起票しない"
+      (weekly-live! s ["x" "z"])
+      (run (at 3) "bb" refresh "tick")
+      (is (= [] (residual-of s "BOXP-2")))
+      (is (= 1 (count (creates s)))))
+    (testing "次の定期 run を読んだ tick で IaC と live の差分を 1 票にする"
+      (iac! s 9 ["arch:app:b"])
+      (run (at 168) "bb" refresh "tick")
+      (is (= 2 (count (creates s))))
+      (is (= #{"+arch:app:b" "+live:ns:z"} (open-claims s (last (open-ids s))))))))
+(deftest weekly-manual-run-diff-waits-for-round
+  (let [s (weekly-sandbox) at (partial weekly-at s)]
+    (run (at 0) "bb" refresh "tick")
+    (testing "週の途中の手動 run の IaC 差分は起票しない"
+      (manual-iac! s 3 ["arch:app:c"])
+      (run (at 30) "bb" refresh "tick")
+      (is (empty? (creates s))))
+    (testing "回の外の CI の失敗は異常の項目だけで起票し、手動 run の差分は入れない"
+      (write-json (str (:d s) "/run.json") [{:databaseId 4 :conclusion "failure" :status "completed" :event "workflow_dispatch" :headBranch "main"
+                                             :createdAt "2026-11-09T00:00:00Z" :headSha "abc" :url "https://example.test/run/4"}])
+      (run (at 40) "bb" refresh "tick")
+      (is (= 1 (count (creates s))))
+      (let [c (open-claims s (last (open-ids s)))]
+        (is (seq c))
+        (is (every? #(str/starts-with? % "!") c))
+        (is (not (contains? c "+arch:app:c")))))
+    (testing "次の定期の回で、その回の live 差分と一緒に 1 票"
+      (weekly-live! s ["v"]) (iac! s 9 ["arch:app:c"])
+      (run (at 168) "bb" refresh "tick")
+      (is (= 2 (count (creates s))))
+      (is (= #{"+arch:app:c" "+live:ns:v"} (open-claims s (last (open-ids s))))))))
+(deftest weekly-round-waits-for-live-retry
+  (testing "定期 run を読んだ tick で live が 1 回失敗し、次の tick で成功すれば 1 票"
+    (let [s (weekly-sandbox) at (partial weekly-at s)]
+      (run (at 0) "bb" refresh "tick")
+      (iac! s 2 ["arch:app:d"]) (weekly-live! s ["w"]) (spit (str (:d s) "/fail") "")
+      (run (at 1) "bb" refresh "tick")
+      (is (empty? (creates s)))
+      (fs/delete (str (:d s) "/fail"))
+      (run (at 2) "bb" refresh "tick")
+      (is (= 1 (count (creates s))))
+      (is (= #{"+arch:app:d" "+live:ns:w"} (open-claims s (first (open-ids s)))))))
+  (testing "3 回続けて失敗すれば、3 回目の tick で IaC と live の異常を 1 票"
+    (let [s (weekly-sandbox) at (partial weekly-at s)]
+      (run (at 0) "bb" refresh "tick")
+      (iac! s 2 ["arch:app:d"]) (spit (str (:d s) "/fail") "")
+      (run (at 1) "bb" refresh "tick")
+      (run (at 2) "bb" refresh "tick")
+      (is (empty? (creates s)))
+      (run (at 3) "bb" refresh "tick")
+      (is (= 1 (count (creates s))))
+      (is (= #{"+arch:app:d" "!live"} (open-claims s (first (open-ids s))))))))
+(deftest weekly-fallback-waits-for-pending-scheduled-run
+  (let [pending (fn [s status]
+                  (write-json (str (:d s) "/run.json")
+                              [{:databaseId 1 :conclusion "success" :status "completed" :event "schedule" :headBranch "main" :createdAt "2026-11-05T00:00:00Z" :headSha "abc" :url "https://example.test/run/1"}
+                               {:databaseId 2 :conclusion (if (= status "completed") "success" "") :status status :event "schedule" :headBranch "main" :createdAt "2026-11-13T00:00:00Z" :headSha "abc" :url "https://example.test/run/2"}]))]
+    (testing "193 時間で定期 run が in_progress なら待ち、完了した tick で live も集めて 1 票"
+      (let [s (weekly-sandbox) at (partial weekly-at s)]
+        (run (at 0) "bb" refresh "tick")
+        (let [before (get-in (state s) [:live :attempted-at])]
+          (weekly-live! s ["x"]) (pending s "in_progress")
+          (run (at 193) "bb" refresh "tick")
+          (is (= before (get-in (state s) [:live :attempted-at])))
+          (is (empty? (creates s))))
+        (pending s "completed") (result! s {:status "changed" :added ["arch:app:e"] :removed [] :new_categories [] :fingerprint (sha [["arch:app:e"] []])})
+        (run (at 194) "bb" refresh "tick")
+        (is (= 1 (count (creates s))))
+        (is (= #{"+arch:app:e" "+live:ns:x"} (open-claims s (first (open-ids s)))))))
+    (testing "217 時間でまだ in_progress なら待たずに live を集める"
+      (let [s (weekly-sandbox) at (partial weekly-at s)]
+        (run (at 0) "bb" refresh "tick")
+        (weekly-live! s ["x"]) (pending s "in_progress")
+        (run (at 217) "bb" refresh "tick")
+        (is (= 1 (count (creates s))))
+        ;; 217 時間は CI 欠測 (204 時間) も超えるので、同じ回の票に入る
+        (is (contains? (open-claims s (first (open-ids s))) "+live:ns:x"))))))
+(deftest weekly-invalid-threshold-stops-tick
+  (let [s (weekly-sandbox) at (partial weekly-at s)]
+    (run (at 0) "bb" refresh "tick")
+    (let [before (slurp (str (:root s) "/state.edn"))]
+      (doseq [k ["INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS" "INFRA_DIAGRAM_REFRESH_CI_STALE_HOURS"]
+              v ["" "abc" "NaN" "Infinity" "0" "-1" "1d"]]
+        (let [r (run (assoc (at 300) k v) "bb" refresh "tick")]
+          (is (= 1 (:exit r)) (str k "=" (pr-str v)))
+          (is (str/includes? (:err r) k) (str k "=" (pr-str v)))
+          (is (= before (slurp (str (:root s) "/state.edn"))) (str k "=" (pr-str v)))))
+      (is (empty? (creates s)))
+      (testing "有限の正の 10 進数は受け付ける"
+        (is (zero? (:exit (run (assoc (at 1) "INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS" "20.5") "bb" refresh "tick"))))))))
+(deftest weekly-test-env-does-not-inherit-parent-thresholds
+  (testing "親の環境に日次の値があっても、weekly-sandbox の子は既定値で動く"
+    (let [s (weekly-sandbox)
+          env (child-env (:env s) {"INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS" "20" "INFRA_DIAGRAM_REFRESH_CI_STALE_HOURS" "36"})]
+      (is (not (contains? env "INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS")))
+      (is (not (contains? env "INFRA_DIAGRAM_REFRESH_CI_STALE_HOURS"))))))
 (let [{:keys [pass fail error]} (run-tests)]
  (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))
