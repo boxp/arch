@@ -129,7 +129,7 @@
 (def todo-module-loaded?
   (delay (try (load-file todo-module-path) true
               (catch Throwable e (log! (str "todo module unavailable: " (.getMessage e))) false))))
-(declare ticket-path prepush-review-prompt run-codex-review! prepush-review-reuse)
+(declare ticket-path prepush-review-prompt run-codex-review! prepush-review-reuse sha256-hex)
 (defn todo-view [ticket-id]
   (when @todo-module-loaded?
     (try ((resolve 'task-board-todos/ticket-view) (slurp (str (ticket-path ticket-id))))
@@ -5436,13 +5436,15 @@
   [line]
   (str/replace-first (str line) review-finding-tag-re "$1"))
 
-(defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head base local-diff]}]]
+(defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head base local-diff artifact-suffix]}]]
   ;; BOXP-1109: `local-diff` is an unpublished diff of `head` handed over by the
   ;; pre-push review; it is reviewed as is instead of being fetched from GitHub.
+  ;; `artifact-suffix` gives that review its own output files (never shared with
+  ;; another review of the same PR, and not taken for a gate artifact).
   (let [{diff :diff head :head} (if (some? local-diff)
                                   {:diff local-diff :head head}
                                   (review-diff-at-head pr-url head base))
-        artifact-base (codex-review-artifact-base pr-url)
+        artifact-base (str (codex-review-artifact-base pr-url) artifact-suffix)
         review-path (fs/path run-dir (str artifact-base ".md"))
         ctx (build-review-context! run-dir ticket-id pr-url (or pr-urls [pr-url]))
         context-note (when-not (:error ctx)
@@ -6118,13 +6120,17 @@
 ;; ---------------------------------------------------------------------------
 ;; BOXP-1109: the normal codex review runs BEFORE anything is pushed
 ;; (spec: Projects/task-board-prepush-review/spec.md in the vault). The agent's
-;; git push runs prepush_review.bb as its pre-push hook; it hands the
-;; unpublished diff (merge base on the remote base branch .. pushed head, plus
-;; the messages of the commits it sends) to the same run-codex-review! the PR
-;; gate uses, and refuses the push on P0/P1 or a review that cannot be judged.
-;; A passing review is recorded per head and merge base; the PR gate reuses it
-;; for exactly that diff instead of running the same review a second time.
-;; CI, mergeability, the head check and branch protection stay as they are.
+;; git push runs prepush_review.bb as its pre-push hook and its gh goes through
+;; the shim; both only hand a request to the review service below, which runs
+;; inside this runner process for the duration of the agent run. The service
+;; works out itself what the push would send (it asks the push destination
+;; which commits it already has), reviews it with the same run-codex-review! the
+;; PR gate uses and answers pass or refusal; P0/P1, unverified points and a
+;; review that cannot be judged all refuse. Passes live only in this process's
+;; memory (the agent can write files in the run directory, not this memory);
+;; the PR gate reuses a pass for exactly the diff it would review instead of
+;; running the same review a second time. CI, mergeability, the head check and
+;; branch protection stay as they are.
 
 (def prepush-review-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "prepush_review.bb")))
 (def prepush-hooks-dir (str (fs/path (fs/parent (fs/canonicalize *file*)) "prepush-hooks")))
@@ -6136,8 +6142,9 @@
 
 (defn prepush-review-prompt []
   (when (prepush-review-enabled?)
-    (str "Pre-push review: every git push first runs the normal codex review (the same review and stop criteria as the PR gate, non-public information included) on the unpublished diff and the messages of the commits it sends; PR/issue title, body and comment text sent with gh is reviewed the same way before it is sent. "
-         "If it refuses, nothing reached GitHub: fix the P0/P1 findings locally (rewrite unpublished commits or the text) and push again, which reviews the new version. "
+    (str "Pre-push review: every git push first runs the normal codex review (the same review and stop criteria as the PR gate, non-public information included) on everything it would publish: the change of every commit it sends (intermediate commits included), their messages and the diff against the base. PR/issue title, body and comment text sent with gh is reviewed the same way before it is sent. "
+         "A P0/P1 finding, a point the review could not verify or a review that could not be judged refuses the send; nothing reached GitHub then. Fix it locally (rewrite the unpublished commits, e.g. squash a fix into the commit that introduced the problem, or change the text) and push again, which reviews the new version. "
+         "A review can take several minutes: run git push / gh pr create with a long Bash timeout (up to 600000 ms) or in the background. "
          "The PR gate reuses a passing pre-push review of the same head instead of reviewing it again. "
          "Pass PR text with --title and --body/--body-file (not --fill or an editor). Do not bypass the review (--no-verify, core.hooksPath, GIT_CONFIG_*, calling the real gh by path).\n")))
 
@@ -6152,7 +6159,7 @@
 (defn prepush-review-env
   "Extra environment for an agent run: core.hooksPath through GIT_CONFIG_*
   (appended after any existing entries), the gh shim first on PATH, and the
-  ticket and run directory the review records to. {} when disabled."
+  ticket and run directory of the review service. {} when disabled."
   [source-env ticket-id run-dir]
   (if-not (prepush-review-enabled?)
     {}
@@ -6166,26 +6173,26 @@
                "CODEX_TASK_BOARD_PREPUSH_RUN_DIR" (str run-dir)}
         (real-gh-path path) (assoc "CODEX_TASK_BOARD_PREPUSH_REAL_GH" (real-gh-path path))))))
 
-(defn prepush-review-records-path [run-dir] (fs/path run-dir "prepush-review" "reviewed.edn"))
+;; Passes of this runner process only: run directory -> records / text fingerprints.
+(def prepush-passes (atom {}))
+(def prepush-text-passes (atom {}))
 
-(defn prepush-review-records
-  "Passing pre-push reviews of this run; an unreadable file counts as none
-  (the gate then reviews again: the stricter side)."
-  [run-dir]
-  (try
-    (let [f (prepush-review-records-path run-dir)]
-      (if (fs/exists? f) (vec (edn/read-string (slurp (str f)))) []))
-    (catch Exception e (log! (str "pre-push review records unreadable: " (.getMessage e))) [])))
+(defn prepush-review-records [run-dir] (get @prepush-passes (str run-dir) []))
 
 (defn record-prepush-review! [run-dir rec]
-  (let [f (prepush-review-records-path run-dir)
-        tmp (str f ".tmp-" (java.util.UUID/randomUUID))]
-    (fs/create-dirs (fs/parent f))
-    (spit tmp (pr-str (conj (prepush-review-records run-dir) rec)))
-    (fs/move tmp (str f) {:replace-existing true :atomic-move true})))
+  (swap! prepush-passes update (str run-dir) (fnil conj []) rec))
+
+(defn prepush-log! [run-dir m]
+  (try
+    (let [d (fs/path run-dir "prepush-review")]
+      (fs/create-dirs d)
+      (spit (str (fs/path d "log.jsonl"))
+            (str (json/generate-string (assoc m :at (str (java.time.Instant/now)))) "\n")
+            :append true))
+    (catch Exception e (log! (str "pre-push review log failed: " (.getMessage e))))))
 
 (def prepush-review-kept-keys
-  [:ok? :gate-results :low-priority-findings :unverified :pass-notes :review-criteria :review-history :review-context :message])
+  [:ok? :gate-results :low-priority-findings :pass-notes :review-criteria :review-history :review-context :message])
 
 (defn prepush-review-url
   "The PR the review belongs to, or a stand-in under the same repository for a
@@ -6193,18 +6200,237 @@
   [slug pr-url head]
   (or pr-url (str "https://github.com/" slug "/pull/prepush-" (subs (str head) 0 (min 12 (count (str head)))))))
 
+(defn prepush-verdict
+  "A pre-push review passes only without P0/P1, without unverified points and
+  with a judged output: what could not be verified is not sent."
+  [r]
+  (if (and (:ok? r) (pos? (get-in r [:unverified :count] 0)))
+    (assoc r :ok? false :failure-kind :unverified
+           :message (str "the review could not verify " (get-in r [:unverified :count]) " point(s) ("
+                         (get-in r [:unverified :path]) "); a pre-push review that leaves points unverified is not a pass"))
+    r))
+
 (defn prepush-review!
-  "Runs the normal codex review on an unpublished `diff` (text the push would
-  send). A pass is recorded with the head and merge base it was judged for.
-  Returns the run-codex-review! result."
+  "Runs the normal codex review on an unpublished `diff` (what the push would
+  send). A pass (prepush-verdict) is recorded in memory with the head and merge
+  base it was judged for. Every call writes its own artifacts, so reviews of the
+  same PR never share an output file."
   [run-dir {:keys [ticket-id slug pr-url head merge-base diff]}]
   (let [url (prepush-review-url slug pr-url head)
-        r (run-codex-review! run-dir url {:ticket-id ticket-id :pr-urls [url] :head head :local-diff diff})]
+        r (prepush-verdict
+           (run-codex-review! run-dir url {:ticket-id ticket-id :pr-urls [url] :head head :local-diff diff
+                                           :artifact-suffix (str "-prepush-" (subs (str (java.util.UUID/randomUUID)) 0 8) "-pp")}))]
     (when (and (:ok? r) (= head (:reviewed-head r)) merge-base)
       (record-prepush-review! run-dir {:slug slug :head head :merge-base merge-base :criteria (:review-criteria r)
                                        :url url :at (str (java.time.Instant/now))
                                        :result (select-keys r prepush-review-kept-keys)}))
     r))
+
+;; --- what a push sends, worked out by the runner itself -----------------------
+
+(def sha-re #"[0-9a-f]{40}")
+
+(defn- prepush-sh
+  "{:exit :out :err} of a bounded command (exit 124 on timeout)."
+  [cmd & [{:keys [in ms] :or {ms 120000}}]]
+  (let [proc (p/process cmd (cond-> {:out :string :err :string :extra-env {"GIT_TERMINAL_PROMPT" "0" "GH_PROMPT_DISABLED" "1"}}
+                              in (assoc :in in)))
+        r (deref proc ms ::timeout)]
+    (if (= ::timeout r) (do (p/destroy-tree proc) {:exit 124 :out "" :err "timeout"}) r)))
+
+(defn- refuse [reason & [message]] (throw (ex-info (str reason) {:prepush-reason reason :message message})))
+
+(defn prepush-slug [url]
+  (second (re-find #"github\.com[:/]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$" (str url))))
+
+(defn prepush-destination-refs
+  "ref -> sha of the push destination itself (not the fetch remote's tracking refs)."
+  [git url]
+  (let [r (prepush-sh (into git ["ls-remote" "--" url]))]
+    (when-not (zero? (:exit r)) (refuse "destination-unreachable" "git ls-remote of the push destination failed"))
+    (into {} (keep #(let [[sha ref] (str/split % #"\t")] (when (and ref (re-matches sha-re (str sha))) [ref sha]))
+                   (str/split-lines (:out r))))))
+
+(defn- local-commits
+  "The subset of `shas` that are commits in the local repository."
+  [git shas]
+  (if (empty? shas)
+    #{}
+    (let [r (prepush-sh (into git ["cat-file" "--batch-check"]) {:in (str (str/join "\n" shas) "\n")})]
+      (when-not (zero? (:exit r)) (refuse "git-failed" "git cat-file failed"))
+      (set (keep #(let [[sha type] (str/split % #" ")] (when (= "commit" type) sha)) (str/split-lines (:out r)))))))
+
+(defn prepush-open-pr [slug branch]
+  (when slug
+    (let [r (prepush-sh ["gh" "pr" "list" "--repo" slug "--head" branch "--state" "open"
+                         "--json" "url,baseRefName" "--limit" "1"] {:ms 30000})]
+      (when (zero? (:exit r))
+        (when-let [pr (first (try (json/parse-string (:out r) true) (catch Exception _ nil)))]
+          {:url (:url pr) :base (:baseRefName pr)})))))
+
+(defn prepush-default-branch [git url]
+  (let [r (prepush-sh (into git ["ls-remote" "--symref" "--" url "HEAD"]))]
+    (when (zero? (:exit r))
+      (second (re-find #"(?m)^ref: refs/heads/(\S+)\tHEAD" (:out r))))))
+
+(defn prepush-review-text
+  "What the review reads for one pushed ref: the messages of every commit the
+  push sends, the change of each of them (intermediate commits become readable
+  on GitHub as well) and the diff GitHub shows for the PR (merge base .. head)."
+  [git shas merge-base head]
+  (let [out (fn [& args] (let [r (prepush-sh (into git args))]
+                           (when-not (zero? (:exit r)) (refuse "git-failed" (str "git " (first args) " failed")))
+                           (:out r)))
+        quiet ["-c" "core.quotepath=false"]]
+    (str "=== Commit messages this push publishes (oldest first)\n"
+         (str/join "\n" (for [sha shas] (apply out "show" "-s" "--format=commit %H%nAuthor: %an <%ae>%n%n%B" [sha])))
+         (when (> (count shas) 1)
+           (str "\n=== Change of each commit this push publishes (intermediate commits included; they become readable on GitHub)\n"
+                (str/join "\n" (for [sha shas]
+                                 (apply out (concat quiet ["show" "--no-color" "--no-ext-diff" "--no-textconv" "--format=commit %H" sha]))))))
+         "\n=== Diff (merge base " merge-base " .. " head ")\n"
+         (apply out (concat quiet ["diff" "--no-color" "--no-ext-diff" "--no-textconv" merge-base head])))))
+
+(defn prepush-push-review!
+  "Pass or refusal ({:ok? ...}) for one ref a push would send. Everything is
+  worked out from the repository objects and the push destination, not taken
+  from the request."
+  [run-dir ticket-id {:keys [git-dir url local-sha remote-ref]}]
+  (when-not (and (string? git-dir) (fs/directory? git-dir)) (refuse "bad-request" "repository unknown"))
+  (when-not (and (string? local-sha) (re-matches sha-re local-sha)) (refuse "bad-request" "pushed commit unknown"))
+  (when-not (and (string? remote-ref) (str/starts-with? remote-ref "refs/heads/"))
+    (refuse "ref-undecidable" "only branch pushes are reviewed; tags and other refs are not sent"))
+  (when (str/blank? (str url)) (refuse "bad-request" "push destination unknown"))
+  (let [git ["git" "--git-dir" (str git-dir)]
+        dest (prepush-destination-refs git url)
+        slug (or (prepush-slug url) (str "unknown/" (subs (sha256-hex (str url)) 0 12)))
+        branch (subs remote-ref (count "refs/heads/"))
+        pr (prepush-open-pr (prepush-slug url) branch)
+        base (or (:base pr) (prepush-default-branch git url) "main")
+        base-sha (or (get dest (str "refs/heads/" base))
+                     (refuse "merge-base-unknown" (str "the base branch " base " is not on the push destination")))
+        _ (when-not (contains? (local-commits git [base-sha]) base-sha)
+            (prepush-sh (into git ["fetch" "--no-write-fetch-head" "-q" "--" url (str "refs/heads/" base)]) {:ms 300000}))
+        _ (when-not (contains? (local-commits git [base-sha]) base-sha)
+            (refuse "merge-base-unknown" (str "the base branch " base " of the push destination could not be fetched")))
+        merge-base (let [r (prepush-sh (into git ["merge-base" base-sha local-sha]))]
+                     (or (when (zero? (:exit r)) (re-matches sha-re (str/trim (:out r))))
+                         (refuse "merge-base-unknown" "no merge base with the base branch")))
+        ;; Every commit the destination already has (on any ref) is excluded; what is left is sent.
+        have (local-commits git (distinct (vals dest)))
+        listed (prepush-sh (into git ["rev-list" "--reverse" "--stdin"])
+                           {:in (str local-sha "\n" (str/join (map #(str "^" % "\n") have)))})
+        _ (when-not (zero? (:exit listed)) (refuse "git-failed" "git rev-list failed"))
+        shas (remove str/blank? (str/split-lines (:out listed)))
+        criteria (codex-review-criteria)]
+    (cond
+      (empty? shas)
+      (do (prepush-log! run-dir {:kind "push" :repo slug :head local-sha :ok true :reason "nothing-new"}) {:ok? true})
+
+      (some #(and (= slug (:slug %)) (= local-sha (:head %)) (= merge-base (:merge-base %)) (= criteria (:criteria %)))
+            (prepush-review-records run-dir))
+      (do (prepush-log! run-dir {:kind "push" :repo slug :head local-sha :ok true :reason "already-reviewed"}) {:ok? true})
+
+      :else
+      (let [started (System/nanoTime)
+            r (prepush-review! run-dir {:ticket-id ticket-id :slug slug :pr-url (:url pr) :head local-sha
+                                        :merge-base merge-base :diff (prepush-review-text git shas merge-base local-sha)})]
+        (prepush-log! run-dir {:kind "push" :repo slug :head local-sha :commits (count shas) :ok (boolean (:ok? r))
+                               :reason (some-> (:failure-kind r) name) :ms (quot (- (System/nanoTime) started) 1000000)})
+        r))))
+
+(defn prepush-text-review!
+  "Pass or refusal for PR / issue text a gh call would publish."
+  [run-dir ticket-id {:keys [slug content]}]
+  (when-not (and (string? slug) (string? content)) (refuse "bad-request" "text unknown"))
+  (let [criteria (codex-review-criteria)
+        fp (sha256-hex (str slug "\n" criteria "\n" content))]
+    (if (contains? (get @prepush-text-passes (str run-dir)) fp)
+      (do (prepush-log! run-dir {:kind "gh" :repo slug :ok true :reason "already-reviewed"}) {:ok? true})
+      (let [url (str "https://github.com/" slug "/pull/text-" (subs fp 0 12))
+            r (prepush-verdict
+               (run-codex-review! run-dir url
+                                  {:ticket-id ticket-id :pr-urls [url] :head nil
+                                   :artifact-suffix (str "-prepush-" (subs (str (java.util.UUID/randomUUID)) 0 8) "-pp")
+                                   :local-diff (str "=== Text this gh call publishes on GitHub (title, body or comment; it is not code)\n" content)}))]
+        (prepush-log! run-dir {:kind "gh" :repo slug :ok (boolean (:ok? r)) :reason (some-> (:failure-kind r) name)})
+        (when (:ok? r) (swap! prepush-text-passes update (str run-dir) (fnil conj #{}) fp))
+        r))))
+
+(defn prepush-response
+  "What the hook / shim tells the agent (no raw review output)."
+  [r]
+  (if (:ok? r)
+    {:ok? true}
+    {:ok? false
+     :reason (name (or (:failure-kind r) :failed))
+     :items (vec (:blocking-items r))
+     :message (or (some-> (:blocking-findings r) :path (#(str "findings: " %)))
+                  (when (= :unverified (:failure-kind r)) (:message r))
+                  (some->> (:review-artifact r) (str "review output: "))
+                  (when-not (:blocking-items r) (:message r)))}))
+
+(defn prepush-handle-request!
+  [run-dir ticket-id req]
+  (try
+    (prepush-response
+     (case (:kind req)
+       :push (prepush-push-review! run-dir ticket-id req)
+       :text (prepush-text-review! run-dir ticket-id req)
+       (refuse "bad-request" "unknown request")))
+    (catch clojure.lang.ExceptionInfo e
+      (let [{:keys [prepush-reason message]} (ex-data e)]
+        (prepush-log! run-dir {:kind (some-> (:kind req) name) :ok false :reason (or prepush-reason "error")})
+        {:ok? false :reason (or prepush-reason "error") :message (or message (.getMessage e))}))
+    (catch Exception e
+      (prepush-log! run-dir {:kind (some-> (:kind req) name) :ok false :reason "error"})
+      {:ok? false :reason "error" :message (.getMessage e)})))
+
+(defn prepush-service-dir [run-dir] (fs/path run-dir "prepush-review"))
+
+(defn prepush-service-step!
+  "Answers every pending request once (oldest first, one at a time)."
+  [run-dir ticket-id]
+  (let [d (prepush-service-dir run-dir)
+        reqs (fs/path d "requests")
+        resps (fs/path d "responses")]
+    (doseq [f (sort-by #(str (fs/last-modified-time %)) (fs/glob reqs "*.edn"))]
+      (let [id (str/replace (str (fs/file-name f)) #"\.edn$" "")
+            req (try (edn/read-string (slurp (str f))) (catch Exception _ nil))
+            _ (fs/delete-if-exists f)
+            resp (if (and (map? req) (re-matches #"[0-9a-f-]{36}" id))
+                   (prepush-handle-request! run-dir ticket-id req)
+                   {:ok? false :reason "bad-request"})
+            tmp (str (fs/path resps (str id ".tmp-" (java.util.UUID/randomUUID))))]
+        (when (re-matches #"[0-9a-f-]{36}" id)
+          (spit tmp (pr-str resp))
+          (fs/move tmp (str (fs/path resps (str id ".edn"))) {:replace-existing true :atomic-move true}))))))
+
+(defn start-prepush-review-service!
+  "Starts answering the hook's and shim's requests for this run; returns a
+  handle for stop-prepush-review-service!."
+  [run-dir ticket-id]
+  (let [d (prepush-service-dir run-dir)
+        marker (fs/path d "service")
+        running (atom true)]
+    (fs/create-dirs (fs/path d "requests"))
+    (fs/create-dirs (fs/path d "responses"))
+    (spit (str marker) (str (java.util.UUID/randomUUID)))
+    {:running running
+     :marker marker
+     :worker (future
+               (while @running
+                 (try (prepush-service-step! run-dir ticket-id)
+                      (catch Throwable e (log! (str "pre-push review service step failed: " (.getMessage e)))))
+                 (Thread/sleep 300)))}))
+
+(defn stop-prepush-review-service!
+  "Stops taking requests (a waiting hook then refuses). A review in progress
+  finishes on its own; its pass only concerns its own head."
+  [svc]
+  (when svc
+    (reset! (:running svc) false)
+    (try (fs/delete-if-exists (:marker svc)) (catch Exception _ nil))))
 
 (defn github-merge-base
   "The merge base GitHub uses for the PR diff base...head, or nil."
@@ -6216,9 +6442,10 @@
     (catch Exception e (log! (str "pre-push review reuse: merge base unavailable: " (.getMessage e))) nil)))
 
 (defn prepush-review-reuse
-  "The passing pre-push review of exactly the diff the PR gate would review:
-  same repository, head `head0`, merge base on GitHub and stop criteria. nil
-  when there is none (the gate then runs the review itself)."
+  "The passing pre-push review (held in this process's memory) of exactly the
+  diff the PR gate would review: same repository, head `head0`, merge base on
+  GitHub and stop criteria. nil when there is none (the gate then runs the
+  review itself)."
   [run-dir pr-url head0 base]
   (when (and (prepush-review-enabled?) (prepush-review-reuse-enabled?) head0 base)
     (let [slug (repo-from-pr-url pr-url)
@@ -6232,6 +6459,10 @@
             (-> (:result rec)
                 (assoc :url pr-url :reviewed-head head0 :prepush-reused true)
                 (update :message #(str "push 前の通常レビュー (head " (subs head0 0 12) ") を再利用: " %)))))))))
+
+(defn sha256-hex [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes (str s) "UTF-8"))]
+    (apply str (map #(format "%02x" %) d))))
 
 
 (defn run-agent! [ticket-id action lane agent lock]
@@ -6364,6 +6595,10 @@
                                        (-> (assoc :dir (:workspace-dir workspace) :in "")
                                            (as-> o (assoc o :env (antigravity-env (System/getenv) (:extra-env o))))
                                            (dissoc :extra-env))))
+          ;; BOXP-1109: the review service answers the pre-push hook and gh shim while
+          ;; the agent runs (started once the process exists, so it is always stopped
+          ;; below; a hook that comes first waits for it).
+          prepush-svc (when prepush? (start-prepush-review-service! dir ticket-id))
           ;; The pump creates events.jsonl on the first line; touch it up front so
           ;; the file exists (as it did with direct file output) even if the
           ;; agent exits without writing anything.
@@ -6380,6 +6615,7 @@
                                                                  (when (claude-assignee? agent)
                                                                    (fn [] (:received-at-ms @pump-summary-atom))))
                                                    (finally
+                                                     (stop-prepush-review-service! prepush-svc)
                                                      (unregister-agent-process! run)
                                                      (when tail (deref tail 10000 nil))))
           _ (when (and todo-hooks? (claude-assignee? agent))
