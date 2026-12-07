@@ -135,6 +135,7 @@ jobs:
           time bb tests/codex-workspace/task-board-review-history-test.bb
           time bb tests/codex-workspace/task-board-review-criteria-test.bb
           time bb tests/codex-workspace/task-board-review-owner-approvals-test.bb
+          time bb tests/codex-workspace/task-board-prepush-review-test.bb
           time bb tests/codex-workspace/task-board-runner-boundary-test.bb
           time bb tests/codex-workspace/task-board-agent-plugins-test.bb
           time bb tests/codex-workspace/task-board-codex-plugins-test.bb
