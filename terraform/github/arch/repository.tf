@@ -4,11 +4,6 @@
 # この target に secret・variable の値・webhook を入れないこと (state と plan は
 # CI から読める場所に置かれる)。
 
-import {
-  to = github_repository.arch
-  id = "arch"
-}
-
 # 公開リポジトリは意図した設定 (取り込みで値を変えない)。
 #trivy:ignore:GIT-0001
 resource "github_repository" "arch" {
@@ -42,11 +37,6 @@ resource "github_repository" "arch" {
   lifecycle {
     prevent_destroy = true
   }
-}
-
-import {
-  to = github_repository_dependabot_security_updates.arch
-  id = "arch"
 }
 
 resource "github_repository_dependabot_security_updates" "arch" {
