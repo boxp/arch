@@ -392,4 +392,21 @@ check "TERM to the helper: helper exits promptly" yes "$([[ $((t1 - t0)) -le 5 ]
 check "TERM to the helper: status file says the running namespace was stopped" "ok stopped" "$(cat "$tmp/st6" 2>/dev/null)"
 check "TERM to the helper: nothing of the namespace left" no "$(pgrep -f '/usr/bin/sleep 600' >/dev/null && echo yes || echo no)"
 
+# BOXP-1121 review (P0): the command already ended non-zero on its own, but PID 1
+# has not reaped it yet when the runner's TERM arrives. The verdict comes from
+# the command's own wait status, so this is a natural end ("ok", exit 3), not
+# a stop by the runner ("ok stopped" would let a failed run be published).
+# LOCALLLM_CODER_SANDBOX_TEST_REAP_DELAY holds PID 1 before it reaps (test only).
+LOCALLLM_CODER_SANDBOX_TEST_REAP_DELAY=3 setsid python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m --rw "$tmp/fsws" --rx /usr \
+  --status-file "$tmp/st7" --fs-watch "$tmp/fsrun" -- /usr/bin/bash -c 'exit 3' &
+term_pid=$!
+sleep 1
+kill -TERM "$term_pid" 2>/dev/null || true
+set +e
+wait "$term_pid"
+rc=$?
+set -e
+check "TERM after the command ended on its own: status file says natural end" "ok" "$(cat "$tmp/st7" 2>/dev/null)"
+check "TERM after the command ended on its own: command's exit code kept" 3 "$rc"
+
 exit "$fail"

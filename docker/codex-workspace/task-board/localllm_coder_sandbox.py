@@ -53,6 +53,7 @@ import json
 import os
 import platform
 import resource
+import select
 import signal
 import socket
 import struct
@@ -62,6 +63,11 @@ import threading
 import time
 
 FS_POLL_SECONDS = 0.1
+# BOXP-1121: PID 1 checks the stop pipe and reaps at this interval, and the
+# helper KILLs PID 1 if it has not ended this long after the runner's TERM
+# (the runner KILLs the group 5 s after its TERM).
+PID1_POLL_SECONDS = 0.1
+STOP_GRACE_SECONDS = 3
 
 RW_ACCESS = ("execute,write-file,read-file,read-dir,remove-dir,remove-file,make-char,"
              "make-dir,make-reg,make-sock,make-fifo,make-block,make-sym,refer,truncate")
@@ -406,10 +412,16 @@ def proc_starttime(pid):
         return f.read().rsplit(")", 1)[1].split()[19]
 
 
-def pid_init(gate_r, argv, fsize_limit=None):
+def pid_init(gate_r, stop_r, fate_w, argv, fsize_limit=None):
     """PID 1 of the sandbox namespace: start the command once the outer side
     recorded this process, reap every orphan, and exit with the command's code.
-    Its exit makes the kernel kill whatever the command left behind."""
+    Its exit makes the kernel kill whatever the command left behind.
+
+    BOXP-1121: a byte (or EOF) on stop_r is the helper's limit stop: KILL the
+    command. Before exiting, PID 1 writes to fate_w how the command itself
+    ended, from the command's own wait status: "stopped" only when the stop
+    came and the command died of that KILL; "exited" when it ended on its own
+    (a KILL that reaches its zombie does not change its status)."""
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGPIPE):
         signal.signal(s, signal.SIG_DFL)
     if os.read(gate_r, 1) != b"g":
@@ -424,16 +436,38 @@ def pid_init(gate_r, argv, fsize_limit=None):
         except OSError as e:
             sys.stderr.write("sandbox-exec-failed: %s\n" % e)
         os._exit(126)
+    # Test only (tests/codex-workspace/localllm-coder-sandbox-test.sh): hold
+    # PID 1 before it reaps, to place a TERM after the command's own end.
+    time.sleep(float(os.environ.get("LOCALLLM_CODER_SANDBOX_TEST_REAP_DELAY") or 0))
+    stop = False
     while True:
-        try:
-            wpid, status = os.waitpid(-1, 0)
-        except ChildProcessError:
-            os._exit(1)
-        if wpid == pid:
-            os._exit(exit_code(status))
+        if not stop:
+            ready, _, _ = select.select([stop_r], [], [], PID1_POLL_SECONDS)
+            if ready:
+                stop = True
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        else:
+            time.sleep(PID1_POLL_SECONDS)
+        while True:
+            try:
+                wpid, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                os._exit(1)
+            if wpid == 0:
+                break
+            if wpid == pid:
+                stopped = stop and os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+                try:
+                    os.write(fate_w, b"stopped" if stopped else b"exited")
+                except OSError:
+                    pass
+                os._exit(exit_code(status))
 
 
-def run_pid_namespace(args, seccomp_path, ready_w, pid_w, fate_w):
+def run_pid_namespace(args, seccomp_path, ready_w, pid_w, fate_w, stop_r):
     try:
         os.unshare(os.CLONE_NEWPID)
     except OSError as e:
@@ -446,9 +480,12 @@ def run_pid_namespace(args, seccomp_path, ready_w, pid_w, fate_w):
         os.close(ready_w)
         os.close(pid_w)
         os.close(gate_w)
-        os.close(fate_w)
-        pid_init(gate_r, setpriv_argv(args.rw, args.ro, args.rx, seccomp_path, args.cmd), args.fs_budget_bytes)
+        pid_init(gate_r, stop_r, fate_w, setpriv_argv(args.rw, args.ro, args.rx, seccomp_path, args.cmd),
+                 args.fs_budget_bytes)
     os.close(gate_r)
+    # PID 1 alone reports the command's end and receives the stop.
+    os.close(fate_w)
+    os.close(stop_r)
     try:
         if args.pid_file:
             with open(args.pid_file, "w") as f:
@@ -464,15 +501,6 @@ def run_pid_namespace(args, seccomp_path, ready_w, pid_w, fate_w):
     os.write(gate_w, b"g")
     os.close(gate_w)
     _, status = os.waitpid(pid, 0)
-    # BOXP-1121: tell the outer helper how PID 1 ended. Only this process sees
-    # PID 1's own wait status, so "killed" (SIGKILL while it was still running)
-    # vs "exited" (it ended on its own, even if a kill reached its zombie) is
-    # decided without a race against the runner's TERM.
-    killed = os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
-    try:
-        os.write(fate_w, b"killed" if killed else b"exited")
-    except OSError:
-        pass
     os._exit(exit_code(status))
 
 
@@ -557,12 +585,14 @@ def run(args):
     ready_r, ready_w = os.pipe()
     pid_r, pid_w = os.pipe()
     fate_r, fate_w = os.pipe()
+    stop_r, stop_w = os.pipe()
     child = os.fork()
     if child == 0:
         # Namespace side: single threaded until unshare(CLONE_NEWUSER) is done.
         os.close(ready_r)
         os.close(pid_r)
         os.close(fate_r)
+        os.close(stop_w)
         outer.close()
         try:
             enter_namespaces()
@@ -579,10 +609,11 @@ def run(args):
             # so the PID namespace is made by this single-threaded child while
             # the forwarding threads stay in the namespace side.
             inner.close()
-            run_pid_namespace(args, seccomp_path, ready_w, pid_w, fate_w)
+            run_pid_namespace(args, seccomp_path, ready_w, pid_w, fate_w, stop_r)
         os.close(ready_w)
         os.close(pid_w)
         os.close(fate_w)
+        os.close(stop_r)
 
         def connect_outer():
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -594,6 +625,7 @@ def run(args):
     os.close(ready_w)
     os.close(pid_w)
     os.close(fate_w)
+    os.close(stop_r)
     failure = b""
     while True:
         chunk = os.read(ready_r, 4096)
@@ -611,6 +643,7 @@ def run(args):
     if failure or not pid1_text.strip().isdigit():
         os.waitpid(child, 0)
         os.close(fate_r)
+        os.close(stop_w)
         sys.stderr.write(failure.decode(errors="replace"))
         cleanup(args.sock, seccomp_path)
         return 125
@@ -640,26 +673,37 @@ def run(args):
                 return
     terminated = []
 
-    def on_term(signum, frame):
-        # BOXP-1121: the runner stops a never-ending run with TERM to the
-        # process group. End the namespace (its PID 1 ignores TERM from here)
-        # and still reach the status file below; a missing status file is not
-        # read as "ok" after a limit stop.
-        terminated.append(signum)
+    def kill_pid1():
         try:
             os.kill(pid1, signal.SIGKILL)
         except OSError:
             pass
+
+    def on_term(signum, frame):
+        # BOXP-1121: the runner stops a never-ending run with TERM to this
+        # helper. Ask PID 1 to KILL the command, so the verdict comes from the
+        # command's own wait status (a command that already ended on its own
+        # stays "exited"), and still reach the status file below; a missing
+        # status file is not read as "ok" after a limit stop. If PID 1 does
+        # not end within the grace, KILL it: its end is then "unknown".
+        if terminated:
+            return
+        terminated.append(signum)
+        try:
+            os.write(stop_w, b"s")
+        except OSError:
+            pass
+        timer = threading.Timer(STOP_GRACE_SECONDS, kill_pid1)
+        timer.daemon = True
+        timer.start()
     signal.signal(signal.SIGTERM, on_term)
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     _, status = os.waitpid(child, 0)
     if terminated:
-        # The namespace side can die of the same TERM before PID 1 does.
-        try:
-            os.kill(pid1, signal.SIGKILL)
-        except OSError:
-            pass
+        # The namespace side can die of a group TERM before PID 1 does.
+        kill_pid1()
+    os.close(stop_w)
     done.set()
     # A check already running finishes before the verdict below.
     watcher.join()
@@ -672,17 +716,18 @@ def run(args):
         sys.stderr.write("sandbox-fs-budget-exceeded: %s\n" % exceeded[0])
         write_status(args, "fs-budget-exceeded " + exceeded[0])
         return 125
-    # BOXP-1121: how the namespace ended, for a runner that stopped it at its
-    # limit. "ok stopped": the TERM reached a running PID 1 and this helper
-    # killed it. "ok": PID 1 ended on its own (a TERM after that is not the
-    # runner's stop). "ok unknown": PID 1's end was not reported.
+    # BOXP-1121: how the command ended, for a runner that stopped it at its
+    # limit. "ok stopped": the TERM came and the command died of PID 1's KILL
+    # while it was still running. "ok": the command ended on its own (a TERM
+    # after that is not the runner's stop). "ok unknown": PID 1 did not report
+    # the command's end (it was killed, e.g. after the grace).
     os.set_blocking(fate_r, False)
     try:
         fate = os.read(fate_r, 16)
     except OSError:
         fate = b""
     os.close(fate_r)
-    if fate == b"killed" and terminated:
+    if fate == b"stopped" and terminated:
         write_status(args, "ok stopped")
     elif fate == b"exited":
         write_status(args, "ok")
