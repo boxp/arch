@@ -13,6 +13,8 @@ on:
         required: false
       gh_cloudflare_api_token:
         required: false
+      gh_token_plan:
+        required: false
     outputs:
       targets:
         description: tfaction targets planned in this run (JSON array)
@@ -48,6 +50,7 @@ jobs:
       gh_app_id: ${{secrets.gh_app_id}}
       gh_app_private_key: ${{secrets.gh_app_private_key}}
       gh_cloudflare_api_token: ${{secrets.gh_cloudflare_api_token}}
+      gh_token_plan: ${{secrets.gh_token_plan}}
     permissions:
       id-token: write
       contents: read

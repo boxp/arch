@@ -41,6 +41,10 @@ jobs:
       TFACTION_TARGET: ${{matrix.target.target}}
       TFACTION_JOB_TYPE: ${{matrix.target.job_type}}
       TFACTION_SKIP_TERRAFORM: ${{matrix.target.skip_terraform}}
+    # BOXP-1114: tfaction sets `environment` only for targets that configure it
+    # (terraform/github/** -> github-terraform-apply, main only). GH_TOKEN_APPLY is a
+    # secret of that environment, so other targets never receive it.
+    environment: ${{matrix.target.environment}}
     permissions:
       id-token: write # For OIDC
       contents: read # To checkout a private repository
@@ -177,6 +181,18 @@ jobs:
         if: matrix.target.skip_terraform != true
         run: .github/scripts/use-terraform-redact.sh
 
+      # BOXP-1114: fail closed. Without the token tfaction would give the GitHub
+      # provider the CI App token instead.
+      - name: Require the GitHub provider token for terraform/github targets
+        if: matrix.target.skip_terraform != true && startsWith(matrix.target.target, 'terraform/github/')
+        run: |
+          if [ "$HAS_TOKEN" != true ]; then
+            echo "::error::GH_TOKEN_APPLY (secret of the environment github-terraform-apply) is not available to ${TFACTION_TARGET}."
+            exit 1
+          fi
+        env:
+          HAS_TOKEN: ${{ secrets.GH_TOKEN_APPLY != '' }}
+
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
         if: matrix.target.skip_terraform != true
         with:
@@ -191,6 +207,10 @@ jobs:
         with:
           action: apply
           github_token: ${{ steps.apply_token.outputs.token }}
+          # BOXP-1114: GitHub provider token for terraform/github/** only. tfaction
+          # sets it as GITHUB_TOKEN for the terraform/tfmigrate commands only, so tfcmt
+          # keeps the App token above.
+          github_token_for_github_provider: ${{ startsWith(matrix.target.target, 'terraform/github/') && secrets.GH_TOKEN_APPLY || '' }}
           # No target needs a GitHub Secret here (BOXP-207). If one does, pass a JSON
           # object with only the required names instead of the whole secrets context.
           secrets: '{}'
