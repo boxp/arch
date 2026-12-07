@@ -367,5 +367,64 @@ rc=$?
 set -e
 check "within budget: command runs normally" 0 "$rc"
 check "within budget: status file says ok" ok "$(cut -d' ' -f1 "$tmp/st5" 2>/dev/null)"
+# BOXP-1121 review: a namespace that ended on its own reports plain "ok", so a
+# runner TERM that arrives after that is not read as the runner's stop.
+check "within budget: ended on its own (no stop marker)" ok "$(cat "$tmp/st5" 2>/dev/null)"
+
+# BOXP-1121: the runner stops a never-ending run with TERM to the process
+# group. The helper still ends the namespace and writes the status file before
+# it exits, so the runner can tell a capacity stop from a clean limit stop
+# (a missing status file is not read as "ok").
+setsid python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m --rw "$tmp/fsws" --rx /usr \
+  --status-file "$tmp/st6" --fs-watch "$tmp/fsrun" -- /usr/bin/sleep 600 &
+term_pid=$!
+sleep 2
+t0=$(date +%s)
+# The runner signals only the helper (the process group leader), so the
+# command inside does not die of the TERM on its own before the helper kills
+# PID 1, and the helper can report that it stopped a running namespace.
+kill -TERM "$term_pid" 2>/dev/null || true
+set +e
+wait "$term_pid"
+set -e
+t1=$(date +%s)
+check "TERM to the helper: helper exits promptly" yes "$([[ $((t1 - t0)) -le 5 ]] && echo yes || echo no)"
+check "TERM to the helper: status file says the running namespace was stopped" "ok stopped" "$(cat "$tmp/st6" 2>/dev/null)"
+check "TERM to the helper: nothing of the namespace left" no "$(pgrep -f '/usr/bin/sleep 600' >/dev/null && echo yes || echo no)"
+
+# BOXP-1121 review (P0): the command already ended non-zero on its own, but PID 1
+# has not reaped it yet when the runner's TERM arrives. The verdict comes from
+# the command's own wait status, so this is a natural end ("ok", exit 3), not
+# a stop by the runner ("ok stopped" would let a failed run be published).
+# LOCALLLM_CODER_SANDBOX_TEST_REAP_DELAY holds PID 1 before it reaps (test only).
+LOCALLLM_CODER_SANDBOX_TEST_REAP_DELAY=3 setsid python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m --rw "$tmp/fsws" --rx /usr \
+  --status-file "$tmp/st7" --fs-watch "$tmp/fsrun" -- /usr/bin/bash -c 'exit 3' &
+term_pid=$!
+sleep 1
+kill -TERM "$term_pid" 2>/dev/null || true
+set +e
+wait "$term_pid"
+rc=$?
+set -e
+check "TERM after the command ended on its own: status file says natural end" "ok" "$(cat "$tmp/st7" 2>/dev/null)"
+check "TERM after the command ended on its own: command's exit code kept" 3 "$rc"
+
+# BOXP-1121 review (P0, follow-up): the command died of SIGKILL on its own
+# (e.g. sent by its own child inside the sandbox) before PID 1 reaped it, then
+# the runner's TERM arrives. PID 1 reaps an already-ended command before it
+# sends its KILL, so this stays a natural end ("ok"), not "ok stopped".
+# shellcheck disable=SC2016 # expanded inside the sandbox shell
+LOCALLLM_CODER_SANDBOX_TEST_REAP_DELAY=3 setsid python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m --rw "$tmp/fsws" --rx /usr \
+  --status-file "$tmp/st8" --fs-watch "$tmp/fsrun" -- /usr/bin/bash -c 'kill -KILL $$' &
+term_pid=$!
+sleep 1
+kill -TERM "$term_pid" 2>/dev/null || true
+set +e
+wait "$term_pid"
+rc=$?
+set -e
+check "TERM after the command was SIGKILLed on its own: status file says natural end" "ok" "$(cat "$tmp/st8" 2>/dev/null)"
+# A SIGKILL death leaves the helper with exit_code -9, i.e. 247 (as without TERM).
+check "TERM after the command was SIGKILLed on its own: command's exit code kept" 247 "$rc"
 
 exit "$fail"

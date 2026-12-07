@@ -4144,9 +4144,25 @@
   (let [result @(p/process ["/bin/kill" (str "-" signal) "--"
                             (str "-" (.pid process))]
                            {:out :string :err :string})]
-    (when-not (zero? (:exit result))
-      (log! (str "failed to send " signal " to idle agent process group: "
-                 (str/trim (:err result)))))))
+    (if (zero? (:exit result))
+      true
+      (do (log! (str "failed to send " signal " to idle agent process group: "
+                     (str/trim (:err result))))
+          false))))
+
+(defn signal-agent-leader!
+  "BOXP-1121: signal only the process the runner started (the `setsid` group
+  leader, for localllm-coder the sandbox helper), not its group. The helper
+  then kills PID 1 itself and can report whether it stopped a namespace that
+  was still running; a group TERM would also reach the command inside, which
+  could end on its own first and blur that verdict."
+  [process signal]
+  (let [result @(p/process ["/bin/kill" (str "-" signal) "--" (str (.pid process))]
+                           {:out :string :err :string})]
+    (if (zero? (:exit result))
+      true
+      (do (log! (str "failed to send " signal " to agent process: " (str/trim (:err result))))
+          false))))
 
 (defn await-agent!
   "Poll until the agent exits or stays idle for `idle-timeout-seconds`.
@@ -4157,6 +4173,8 @@
   ([proc progress-paths idle-timeout-seconds]
    (await-agent! proc progress-paths idle-timeout-seconds nil))
   ([proc progress-paths idle-timeout-seconds progress-millis-fn]
+   (await-agent! proc progress-paths idle-timeout-seconds progress-millis-fn nil))
+  ([proc progress-paths idle-timeout-seconds progress-millis-fn {:keys [limit-fn]}]
   (let [process (:proc proc)
         started-at (System/currentTimeMillis)
         progress-millis (fn [] (max (latest-modification-millis progress-paths)
@@ -4169,13 +4187,37 @@
           (.waitFor process 1000 java.util.concurrent.TimeUnit/MILLISECONDS)
           (let [observed-at (progress-millis)
                 last-progress-at (max last-progress-at observed-at)
-                idle-millis (- (System/currentTimeMillis) last-progress-at)]
+                idle-millis (- (System/currentTimeMillis) last-progress-at)
+                ;; BOXP-1121: a planned shutdown (flag set, the group is being
+                ;; stopped asynchronously) is never turned into a limit stop.
+                stop (when (and limit-fn (not @shutdown-requested?))
+                       (try (limit-fn (- (System/currentTimeMillis) started-at))
+                            (catch Exception e (log! (str "agent limit check failed: " (.getMessage e))) nil)))]
             (cond
               ;; The process can finish during the polling sleep. Check again
               ;; immediately before the timeout action so a valid final response
               ;; is not discarded as an idle retry.
               (not (.isAlive process))
               {:proc @proc :idle-timeout? false :shutdown? @shutdown-requested?}
+
+              ;; BOXP-1121: a run whose output never stops is ended by the
+              ;; caller's limits (localllm-coder), the same way as an idle one.
+              stop
+              (do
+                (log! (str "stopping agent at its limit: " (:kind stop) " " (:detail stop)))
+                (let [termed? (signal-agent-leader! process "TERM")]
+                  (if (and (not termed?) (not (.isAlive process)))
+                    ;; The agent ended on its own between the check and the
+                    ;; TERM: its own exit decides, not the runner's limit.
+                    {:proc @proc :idle-timeout? false :shutdown? @shutdown-requested?}
+                    (do
+                      ;; Give the sandbox helper time to end the namespace and
+                      ;; write its status file before the KILL.
+                      (.waitFor process 5000 java.util.concurrent.TimeUnit/MILLISECONDS)
+                      (signal-agent-process-group! process "KILL")
+                      {:proc @proc :idle-timeout? false :shutdown? @shutdown-requested?
+                       ;; A TERM that could not be sent is not a clean stop.
+                       :limit-stop (cond-> stop (not termed?) (assoc :signal-failed? true))}))))
 
               (and (pos? idle-timeout-seconds)
                    (>= idle-millis (* 1000 idle-timeout-seconds)))
@@ -6977,6 +7019,20 @@
     (cond (str/starts-with? text "fs-budget-exceeded") {:category "sandbox-fs-budget-exceeded" :detail text}
           (str/starts-with? text "fs-headroom-low") {:category "sandbox-fs-headroom-low" :detail text})))
 
+(defn localllm-coder-sandbox-stop-verdict
+  "BOXP-1121: what the helper's --status-file says about how the namespace
+  ended, for a run the runner stopped at its limit. :stopped = the helper
+  wrote \"ok stopped\" (capacity ok, and after the TERM the command died of
+  PID 1's KILL while still running, read from the command's own wait status);
+  :natural = \"ok\" (capacity ok, the command ended on its own, so a later
+  TERM was not the runner's stop); nil = missing, unreadable,
+  a capacity stop or an unknown end."
+  [path]
+  (case (try (str/trim (slurp (str path))) (catch Exception _ nil))
+    "ok stopped" :stopped
+    "ok" :natural
+    nil))
+
 (defn localllm-coder-tail-lines
   "BOXP-1093 spec 閉じ込め 6 (後処理): the model fills events.jsonl (up to the
   capacity budget), so the runner, which shares one memory limit with every
@@ -7250,6 +7306,33 @@
       @result
       [{:repo "*" :ok? false :category "publish-lock-lost"}])))
 
+(defn localllm-coder-effective-limit-stop
+  "BOXP-1121 (spec 「止め方と止めた後」6): the runner's limit stop as the rest of
+  the run sees it. A planned shutdown that raced the limit stays a shutdown
+  (also when its flag was raised after the limit stop), and a namespace the
+  helper reports as ended on its own (:natural) is a natural exit decided by
+  the model's own exit; otherwise the stop as recorded."
+  [limit-stop shutdown? stop-verdict]
+  (when-not (or shutdown? (= :natural stop-verdict))
+    limit-stop))
+
+(defn localllm-coder-limit-publish-unless-shutdown!
+  "BOXP-1121 (spec 「止め方と止めた後」6 計画停止): a limit-stopped run publishes
+  only if no planned shutdown began. The flag check and the entry into the
+  commit section are one step under `lifecycle-commit-lock`, the monitor the
+  shutdown hook takes to raise the flag: either the flag is seen first (nothing
+  is pushed, the run is interrupted and resumed) or the publish is counted in
+  `committing-cards` and the hook waits for it (bounded) like any lifecycle
+  commit that already began."
+  [publish-fn]
+  (if (locking lifecycle-commit-lock
+        (when-not @shutdown-requested?
+          (swap! committing-cards inc)
+          true))
+    (try (publish-fn)
+         (finally (swap! committing-cards dec)))
+    [{:repo "*" :ok? false :category "publish-shutdown"}]))
+
 (defn localllm-coder-publish-enabled? []
   (not= "0" (env "CODEX_TASK_BOARD_LOCALLLM_CODER_PUBLISH" "1")))
 
@@ -7337,13 +7420,181 @@
                                     #(reset! result (append-note-once! ticket-id (str "確認用PR記録 run=" run-id ":") note)))]
     (if owned? @result :lock-lost)))
 
+;; ---------------------------------------------------------------------------
+;; BOXP-1121: a localllm-coder run that never ends (spec
+;; Projects/localllm-coder-pr-route/spec.md 「終わらない run の停止」). Output
+;; that keeps coming defeats the idle timeout, so the runner itself stops the
+;; run on a wall-clock limit, a total tool-call limit or a repeated-operation
+;; window, and then publishes what is there or blocks for the Owner without an
+;; automatic retry.
+
+(def localllm-coder-limit-defaults
+  {:max-seconds 7200 :max-tool-calls 250 :repeat-window 20 :repeat-max-distinct 8})
+
+(defn localllm-coder-limits
+  "Limits from the environment map. 0 disables one; an unreadable or negative
+  value keeps the default (a typo never removes a limit)."
+  [env-map]
+  (let [value (fn [k d] (let [n (some-> (get env-map k) str/trim parse-long)]
+                          (if (and n (not (neg? n))) n d)))
+        {:keys [max-seconds max-tool-calls repeat-window repeat-max-distinct]} localllm-coder-limit-defaults]
+    {:max-seconds (value "CODEX_TASK_BOARD_LOCALLLM_CODER_MAX_SECONDS" max-seconds)
+     :max-tool-calls (value "CODEX_TASK_BOARD_LOCALLLM_CODER_MAX_TOOL_CALLS" max-tool-calls)
+     :repeat-window (value "CODEX_TASK_BOARD_LOCALLLM_CODER_REPEAT_WINDOW" repeat-window)
+     :repeat-max-distinct (value "CODEX_TASK_BOARD_LOCALLLM_CODER_REPEAT_MAX_DISTINCT" repeat-max-distinct)}))
+
+(def localllm-coder-tool-line-cap
+  "Bytes of one events.jsonl line the runner keeps (spec 閉じ込め 7: never an
+  unbounded model line in the runner's memory)."
+  65536)
+
+(def localllm-coder-tool-start-prefix
+  (.getBytes "{\"type\":\"tool_execution_start\"" "UTF-8"))
+
+(defn localllm-coder-tool-scan-init []
+  {:calls 0 :recent [] :line (java.io.ByteArrayOutputStream.) :over? false})
+
+(defn- localllm-coder-tool-signature [^bytes line]
+  (let [e (try (json/parse-string (String. line "UTF-8") true) (catch Exception _ nil))]
+    (when (and (map? e) (= "tool_execution_start" (:type e)))
+      ;; toolCallId differs on every call, so only the tool and its arguments count.
+      (let [digest (java.security.MessageDigest/getInstance "SHA-256")]
+        (format "%064x" (BigInteger. 1 (.digest digest (.getBytes (str (:toolName e) "\u0000" (json/generate-string (:args e))) "UTF-8"))))))))
+
+(defn- localllm-coder-tool-line [state ^bytes line over? window]
+  (let [prefix-ok? (and (>= (alength line) (alength ^bytes localllm-coder-tool-start-prefix))
+                        (java.util.Arrays/equals ^bytes localllm-coder-tool-start-prefix
+                                                 (java.util.Arrays/copyOf line (alength ^bytes localllm-coder-tool-start-prefix))))
+        sig (cond
+              ;; Too long to keep: counted, but never equal to another call.
+              over? (when prefix-ok? (str "large-" (:calls state)))
+              :else (localllm-coder-tool-signature line))]
+    (if sig
+      (-> state
+          (update :calls inc)
+          (update :recent #(if (pos? window) (vec (take-last window (conj % sig))) [])))
+      state)))
+
+(defn localllm-coder-tool-scan
+  "Feeds n bytes of events.jsonl into the scan state. Only the first
+  `localllm-coder-tool-line-cap` bytes of a line are kept; a line is judged at
+  its newline."
+  [state ^bytes buf n window]
+  (let [^java.io.ByteArrayOutputStream acc (:line state)]
+    (loop [state state i 0]
+      (if (>= i n)
+        state
+        (let [nl (loop [j i] (cond (>= j n) -1 (= 10 (aget buf j)) j :else (recur (inc j))))
+              end (if (neg? nl) n nl)
+              room (- localllm-coder-tool-line-cap (.size acc))
+              take-n (max 0 (min room (- end i)))
+              _ (.write acc buf (int i) (int take-n))
+              state (if (> (- end i) take-n) (assoc state :over? true) state)]
+          (if (neg? nl)
+            state
+            (let [line (.toByteArray acc)
+                  state (localllm-coder-tool-line state line (:over? state) window)]
+              (.reset acc)
+              (recur (assoc state :over? false) (inc nl)))))))))
+
+(defn localllm-coder-limit-check
+  "nil, or {:kind :detail} for the first limit reached (spec table order)."
+  [{:keys [max-seconds max-tool-calls repeat-window repeat-max-distinct]} elapsed-ms {:keys [calls recent]}]
+  (let [window (when (and (pos? repeat-window) (>= (count recent) repeat-window)) (take-last repeat-window recent))
+        distinct-n (when window (count (distinct window)))]
+    (cond
+      (and (pos? max-seconds) (>= elapsed-ms (* 1000 max-seconds)))
+      {:kind "wall-clock" :detail (str max-seconds "秒")}
+      (and (pos? max-tool-calls) (> calls max-tool-calls))
+      {:kind "tool-calls" :detail (str calls "回（上限" max-tool-calls "回）")}
+      (and window (<= distinct-n repeat-max-distinct))
+      {:kind "tool-repeat" :detail (str "直近" repeat-window "回で" distinct-n "種類")})))
+
+(def localllm-coder-scan-max-read-bytes
+  "At most this much of events.jsonl is read per scan; the rest waits."
+  16777216)
+
+(defn localllm-coder-limit-fn
+  "(fn [elapsed-ms]) for `await-agent!`: reads the new part of events-path
+  (bounded, at most every scan-interval-ms) and checks the limits. The last
+  scan state is kept in the returned fn's metadata atom."
+  [limits events-path scan-interval-ms]
+  (let [st (atom {:scan (localllm-coder-tool-scan-init) :offset 0 :scanned-at nil})
+        buf (byte-array 1048576)
+        scan! (fn []
+                (when (fs/regular-file? events-path {:nofollow-links true})
+                  (with-open [f (java.io.RandomAccessFile. (str events-path) "r")]
+                    (let [size (.length f)]
+                      (when (< size (:offset @st)) (swap! st assoc :offset size))
+                      (.seek f (long (:offset @st)))
+                      (loop [left (min localllm-coder-scan-max-read-bytes (- size (:offset @st)))]
+                        (when (pos? left)
+                          (let [n (.read f buf 0 (int (min left (alength buf))))]
+                            (when (pos? n)
+                              (swap! st #(-> % (update :scan localllm-coder-tool-scan buf n (:repeat-window limits))
+                                             (update :offset + n)))
+                              (recur (- left n))))))))))
+        check (fn [elapsed-ms]
+                (let [now (System/currentTimeMillis)]
+                  (when (or (nil? (:scanned-at @st)) (>= (- now (:scanned-at @st)) scan-interval-ms))
+                    (swap! st assoc :scanned-at now)
+                    (try (scan!) (catch Exception e (log! (str "localllm-coder limit scan failed: " (.getMessage e))))))
+                  (localllm-coder-limit-check limits elapsed-ms (:scan @st))))]
+    (with-meta check {:state st})))
+
+(defn localllm-coder-limit-stop-category
+  "BOXP-1121: what, after a limit stop, keeps the run from the publish path
+  (nil when nothing did). Fail closed: an unconfirmed sandbox, a capacity stop
+  or an unknown capacity verdict, a TERM that could not be sent, a failed patch
+  or a tampered .git all block."
+  [{:keys [sandbox-empty fs-stop status-ok? post-stop tampered patch signal-failed?]}]
+  (cond (not (:ok? sandbox-empty)) (:category sandbox-empty)
+        fs-stop (:category fs-stop)
+        (not status-ok?) "sandbox-status-unknown"
+        signal-failed? "limit-signal-failed"
+        post-stop (:category post-stop)
+        (seq tampered) "worktree-git-tampered"
+        (not (:ok? patch)) "patch-failed"))
+
+(defn localllm-coder-limit-outcome
+  "After a limit stop: publish (owner-acceptance) only when nothing else
+  stopped the run, only the default model answered, there is a diff and pr.md
+  has text; else blocked with what is missing."
+  [{:keys [stop-category fallback? diff-stat pr-md]}]
+  (let [missing (if stop-category
+                  [stop-category]
+                  (cond-> []
+                    fallback? (conj "既定モデル以外の応答")
+                    (nil? diff-stat) (conj "差分なし")
+                    (str/blank? pr-md) (conj "pr.md なし")))]
+    {:result (if (empty? missing) "owner-acceptance" "blocked") :missing missing}))
+
+(defn localllm-coder-limit-message
+  "The runner's own final message for a limit stop (the model's last words are
+  not used: it was stopped mid-way). A blocked one waits for the Owner."
+  [{:keys [kind detail]} {:keys [result missing]} worktree-paths patch-path]
+  (str "localllm-coder-limit-" kind ": " detail "\n"
+       (if (= "owner-acceptance" result)
+         "runner が上限で localllm-coder を止めました。成果（差分・pr.md）が揃っていたため通常の公開経路へ進めました。\n"
+         (str "runner が上限で localllm-coder を止めました。成果が揃っていないため公開しません（" (str/join "・" missing) "）。"
+              "worktree はそのまま残します: " (str/join ", " worktree-paths) "\n"
+              (when (fs/exists? (str patch-path)) (str "patch: " patch-path "\n"))
+              "同じ反復を避けるため自動再試行はしません。担当や範囲を本人が判断してください。\n"
+              "TASK_BOARD_RESULT: blocked\nTASK_BOARD_WAIT_REASON: owner-decision\n"))))
+
+(defn localllm-coder-limit-note [run-id {:keys [kind detail]} {:keys [result missing]}]
+  (str "上限停止 run=" run-id ": " kind " (" detail ") → "
+       (if (= "owner-acceptance" result)
+         "公開経路へ"
+         (str "Blocked（本人判断待ち、自動再試行なし）: " (str/join "・" missing)))))
+
 (defn run-localllm-coder! [ticket-id action lane agent lock]
   (let [run (:run-id lock) dir (run-dir ticket-id run)
         workspace (binding [*workspace-carryover-allowed?* false] (prepare-run-workspace! ticket-id run))
         prompt-path (fs/path dir "prompt.md") events-path (fs/path dir "events.jsonl")
         stderr-path (fs/path dir "stderr.log") last-path (fs/path dir "last-message.md")
         patch-path (fs/path dir "localllm-coder.patch")
-        model (env "CODEX_TASK_BOARD_LOCALLLM_CODER_MODEL" "qwen3-coder-next")
+        model (env "CODEX_TASK_BOARD_LOCALLLM_CODER_MODEL" "qwen4-35b-a3b")
         provider (env "CODEX_TASK_BOARD_LOCALLLM_CODER_PROVIDER" "llama.cpp")
         models-text (try (slurp (localllm-coder-models-src)) (catch Exception _ nil))
         pi-provider (if-let [config (try (json/parse-string models-text true) (catch Exception _ nil))]
@@ -7401,6 +7652,9 @@
           status-file (fs/path dir "sandbox-status")
           _ (fs/delete-if-exists pid-file)
           _ (fs/delete-if-exists status-file)
+          ;; BOXP-1121: wall-clock / tool-call / repeat limits (spec 「終わらない run の停止」).
+          limits (localllm-coder-limits (into {} (System/getenv)))
+          limit-fn (localllm-coder-limit-fn limits events-path 5000)
           execution (if (:ok? readback)
                       (let [sock-dir (fs/create-temp-dir {:prefix "llc-"})]
                         (try
@@ -7414,7 +7668,7 @@
                                                 {:dir cwd :env child-env :in (io/file (str prompt-path))
                                                  :out (io/file (str events-path)) :err (io/file (str stderr-path))})]
                             (register-agent-process! run (:proc proc))
-                            (try (await-agent! proc [events-path stderr-path (ticket-path ticket-id)] (agent-idle-timeout-seconds))
+                            (try (await-agent! proc [events-path stderr-path (ticket-path ticket-id)] (agent-idle-timeout-seconds) nil {:limit-fn limit-fn})
                                  (finally (unregister-agent-process! run))))
                           (catch Exception e (spit (str stderr-path) (.getMessage e)) {:proc {:exit 1}})
                           (finally (try (fs/delete-tree sock-dir) (catch Exception _ nil)))))
@@ -7450,20 +7704,53 @@
                   (try (localllm-coder-diff! workspace base-shas patch-path)
                        (catch Exception e {:ok? false :category "patch-failed" :detail (sanitize-blocker-reason (.getMessage e))})))
           post-stop (when (and patch (not (:ok? patch))) (select-keys patch [:category :detail :repo]))
-          result (if (or (seq tampered) fs-stop post-stop) "blocked" (localllm-coder-result exit (result-marker (:last-message parsed)) fallback?))
           diff-stat (when (:ok? patch) (:diff-stat patch))
+          ;; A planned shutdown that raced the limit stays a shutdown (resumed
+          ;; later), also when its flag was raised after the limit stop.
+          stop-verdict (when (:limit-stop execution) (localllm-coder-sandbox-stop-verdict status-file))
+          ;; The namespace ended on its own before the TERM reached it (the
+          ;; helper was still finishing): the model's own exit decides.
+          limit-stop (some-> (localllm-coder-effective-limit-stop (:limit-stop execution)
+                                                                  (or (:shutdown? execution) @shutdown-requested?)
+                                                                  stop-verdict)
+                             (assoc :tool-calls (get-in @(:state (meta limit-fn)) [:scan :calls])))
+          limit-outcome (when limit-stop
+                          (localllm-coder-limit-outcome
+                           {:stop-category (localllm-coder-limit-stop-category
+                                            {:sandbox-empty sandbox-empty :fs-stop fs-stop
+                                             :status-ok? (= :stopped stop-verdict)
+                                             :signal-failed? (:signal-failed? limit-stop)
+                                             :post-stop post-stop :tampered tampered :patch patch})
+                            :fallback? fallback?
+                            :diff-stat (when (some (fn [{:keys [base head dirty? committed?]}] (or committed? dirty? (not= base head))) diff-stat) diff-stat)
+                            :pr-md pr-md}))
+          result (cond limit-outcome (:result limit-outcome)
+                       (or (seq tampered) fs-stop post-stop) "blocked"
+                       :else (localllm-coder-result exit (result-marker (:last-message parsed)) fallback?))
+          ;; The runner stopped it on purpose: not a process failure (no 1h retry).
+          process-exit exit
+          exit (if limit-stop 0 exit)
           ;; BOXP-1093: the runner, not pi, commits / pushes / opens the PR.
           publish (when (and (= "owner-acceptance" result) diff-stat (not (:shutdown? execution))
+                             (not (and limit-stop @shutdown-requested?))
                              (localllm-coder-publish-enabled?))
                     (try (localllm-coder-publish-as-owner!
                           ticket-id lock
-                          #(localllm-coder-publish! localllm-coder-sh
-                                                    {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
-                                                     :diff-stat diff-stat :run-dir dir :pr-md pr-md}))
+                          (let [publish #(localllm-coder-publish! localllm-coder-sh
+                                                                  {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
+                                                                   :diff-stat diff-stat :run-dir dir :pr-md pr-md})]
+                            (if limit-stop
+                              #(localllm-coder-limit-publish-unless-shutdown! publish)
+                              publish)))
                          (catch Exception e [{:repo "*" :ok? false :category "publish-failed"
                                               :detail (sanitize-blocker-reason (.getMessage e))}])))
           ;; Model-supplied PR URLs never stand in for the runner's own.
+          limit-text (when limit-stop
+                       (localllm-coder-limit-message limit-stop limit-outcome (keep :path (:repo-worktrees workspace)) (str patch-path)))
           last-message (cond
+                         (and limit-stop (= "owner-acceptance" result))
+                         (localllm-coder-publish-message limit-text publish (str patch-path))
+                         limit-stop limit-text
                          (not (:ok? sandbox-empty))
                          (str (:last-message parsed) "\n" (:category sandbox-empty)
                               ": 閉じ込めのプロセスが終わったことを確認できないため、worktree の読取・patch 作成・公開をしません。\n")
@@ -7486,7 +7773,8 @@
           evidence {:model model :provider provider :base-url base-url :router-readback readback :base-sync base-sync :restore restore
                     :models-seen (:models-seen parsed) :fallback? fallback? :started-at started-at
                     :finished-at finished-at :elapsed-ms (- (System/currentTimeMillis) start-ms)
-                    :exit exit :idle-timeout? (boolean (:idle-timeout? execution)) :diff-stat diff-stat :pr-draft-kept? (boolean pr-draft-kept?) :home-kept? (boolean home-kept?)
+                    :exit exit :process-exit process-exit :limits limits :limit-stop limit-stop :limit-outcome limit-outcome
+                    :idle-timeout? (boolean (:idle-timeout? execution)) :diff-stat diff-stat :pr-draft-kept? (boolean pr-draft-kept?) :home-kept? (boolean home-kept?)
                     :sandbox (select-keys sandbox [:ok? :category :upstream]) :sandbox-empty sandbox-empty :fs-stop fs-stop :post-stop post-stop :patch-bytes (:bytes patch)
                     :tampered tampered :publish publish
                     :patch-path (str patch-path) :result result}]
@@ -7494,6 +7782,13 @@
       (spit (str (fs/path dir "localllm-coder.edn")) (pr-str evidence))
       ;; BOXP-1110: before the finished line, the lane move and the event. A
       ;; planned shutdown publishes nothing and is resumed, so it records nothing.
+      (when limit-stop
+        (try (when-not (call-as-lock-owner! ticket-id lock
+                                            #(append-note-once! ticket-id (str "上限停止 run=" run ":")
+                                                                (localllm-coder-limit-note run limit-stop limit-outcome)))
+               (log! (str "run " run " for " ticket-id ": limit stop note skipped, the ticket lock is no longer this run's")))
+             (catch Exception e
+               (log! (str "run " run " for " ticket-id ": limit stop note failed: " (sanitize-blocker-reason (.getMessage e)))))))
       (when-not (:shutdown? execution)
         (try (let [recorded (record-localllm-coder-review-pr!
                              ticket-id lock run
@@ -7508,7 +7803,9 @@
         (mark-run! ticket-id run (if (= "blocked" result) :failed :succeeded)
                    {:action action :agent agent :lane lane :exit-code exit :idle-timeout? (:idle-timeout? execution)
                     :result result :finished-at finished-at
-                    :category (or (:category readback) (when-not (:ok? sandbox-empty) (:category sandbox-empty)) (:category fs-stop) (:category post-stop)
+                    :limit-stop (:kind limit-stop)
+                    :category (or (:category readback) (when (and limit-stop (= "blocked" result)) (str "localllm-coder-limit-" (:kind limit-stop)))
+                                  (when-not (:ok? sandbox-empty) (:category sandbox-empty)) (:category fs-stop) (:category post-stop)
                                   (when (seq tampered) "worktree-git-tampered"))}))
       {:exit exit :result result :run-id run :dir (str dir) :last-message last-message
        :idle-timeout? (boolean (:idle-timeout? execution)) :shutdown? (boolean (:shutdown? execution))})))
@@ -18097,6 +18394,167 @@
              [["coder supported" (supported-assignee? "localllm-coder") true]
               ["coder runtime" (assignee-runtime "localllm-coder") "localllm-coder"]
               ["coder delegation" (delegation-required? "localllm-coder") false]
+              ;; BOXP-1121 (spec Projects/localllm-coder-pr-route/spec.md 「終わらない run の停止」):
+              ;; expected values come from the spec's table and examples.
+              ["coder limits: defaults, 0 disables, invalid or negative falls back"
+               [(localllm-coder-limits {})
+                (localllm-coder-limits {"CODEX_TASK_BOARD_LOCALLLM_CODER_MAX_SECONDS" "0"
+                                        "CODEX_TASK_BOARD_LOCALLLM_CODER_MAX_TOOL_CALLS" "-3"
+                                        "CODEX_TASK_BOARD_LOCALLLM_CODER_REPEAT_WINDOW" "x"
+                                        "CODEX_TASK_BOARD_LOCALLLM_CODER_REPEAT_MAX_DISTINCT" "5"})]
+               [{:max-seconds 7200 :max-tool-calls 250 :repeat-window 20 :repeat-max-distinct 8}
+                {:max-seconds 0 :max-tool-calls 250 :repeat-window 20 :repeat-max-distinct 5}]]
+              ["coder tool scan: counts tool starts only, ignores toolCallId, survives chunk splits"
+               (let [ev (fn [id tool args] (str (json/generate-string {"type" "tool_execution_start" "toolCallId" id "toolName" tool "args" args}) "\n"))
+                     text (str (ev "a1" "write" {"path" "/h/pr.md" "content" "題\n本文"})
+                               (json/generate-string {"type" "message_update" "text" "\"type\":\"tool_execution_start\""}) "\n"
+                               (ev "b2" "bash" {"command" "git status"})
+                               (ev "c3" "write" {"path" "/h/pr.md" "content" "題\n本文"})
+                               (str/trim-newline (ev "d4" "bash" {"command" "cat /h/pr.md"})))
+                     bs (.getBytes text "UTF-8")
+                     feed (fn [st chunk] (localllm-coder-tool-scan st chunk (alength ^bytes chunk) 20))
+                     st (reduce feed (localllm-coder-tool-scan-init)
+                                (map #(java.util.Arrays/copyOfRange bs (int %) (int (min (alength bs) (+ % 7)))) (range 0 (alength bs) 7)))
+                     st2 (feed st (.getBytes "\n" "UTF-8"))
+                     r (:recent st2)]
+                 [(:calls st) (:calls st2) (count (distinct r)) (= (nth r 0) (nth r 2))])
+               [3 4 3 true]]
+              ["coder tool scan: a tool line over 64 KiB is counted but never equal to another"
+               (let [line (str (json/generate-string {"type" "tool_execution_start" "toolCallId" "x" "toolName" "write"
+                                                      "args" {"path" "/w/f" "content" (apply str (repeat 70000 "a"))}}) "\n")
+                     bs (.getBytes (str line line) "UTF-8")
+                     st (localllm-coder-tool-scan (localllm-coder-tool-scan-init) bs (alength bs) 20)]
+                 [(:calls st) (count (distinct (:recent st)))])
+               [2 2]]
+              ["coder tool scan keeps only the last W operations"
+               (let [ev (fn [i cmd] (str (json/generate-string {"type" "tool_execution_start" "toolCallId" (str i) "toolName" "bash" "args" {"command" cmd}}) "\n"))
+                     bs (.getBytes (str (apply str (map #(ev % (str "ls " %)) (range 25))) (apply str (map #(ev (+ 100 %) "git status") (range 20)))) "UTF-8")
+                     st (localllm-coder-tool-scan (localllm-coder-tool-scan-init) bs (alength bs) 20)]
+                 [(:calls st) (count (:recent st)) (count (distinct (:recent st)))])
+               [45 20 1]]
+              ["coder limit check follows the spec table"
+               (let [L {:max-seconds 7200 :max-tool-calls 250 :repeat-window 20 :repeat-max-distinct 8}
+                     cyc (vec (take 20 (cycle ["w" "s" "c"])))
+                     k (fn [lim ms scan] (:kind (localllm-coder-limit-check lim ms scan)))]
+                 [(k L 7199999 {:calls 0 :recent []})
+                  (k L 7200000 {:calls 0 :recent []})
+                  (k L 0 {:calls 250 :recent []})
+                  (k L 0 {:calls 251 :recent []})
+                  (k L 0 {:calls 20 :recent cyc})
+                  (:detail (localllm-coder-limit-check L 0 {:calls 20 :recent cyc}))
+                  (k L 0 {:calls 19 :recent (vec (repeat 19 "w"))})
+                  (k L 0 {:calls 20 :recent (vec (take 20 (cycle (range 9))))})
+                  (k L 0 {:calls 20 :recent (vec (take 20 (cycle (range 8))))})
+                  (k {:max-seconds 0 :max-tool-calls 0 :repeat-window 0 :repeat-max-distinct 8} 999999999 {:calls 9999 :recent (vec (repeat 20 "w"))})
+                  (:detail (localllm-coder-limit-check L 7200000 {:calls 0 :recent []}))])
+               [nil "wall-clock" nil "tool-calls" "tool-repeat" "直近20回で3種類" nil nil "tool-repeat" nil "7200秒"]]
+              ["coder limit fn reads events.jsonl increments"
+               (let [d (str (fs/create-temp-dir)) f (str d "/events.jsonl")
+                     ev (fn [i cmd] (str (json/generate-string {"type" "tool_execution_start" "toolCallId" (str i) "toolName" "bash" "args" {"command" cmd}}) "\n"))]
+                 (try (spit f (apply str (map #(ev % (str "echo " %)) (range 10))))
+                      (let [check (localllm-coder-limit-fn {:max-seconds 7200 :max-tool-calls 250 :repeat-window 20 :repeat-max-distinct 8} f 0)
+                            first-kind (:kind (check 0))
+                            _ (spit f (apply str (map #(ev (+ 50 %) (["git status" "cat pr.md"] (mod % 2))) (range 20))) :append true)]
+                        [first-kind (:kind (check 1000)) (:kind (check 7200000))])
+                      (finally (fs/delete-tree d))))
+               [nil "tool-repeat" "wall-clock"]]
+              ["coder limit outcome: publish only with diff and pr.md, else the missing parts"
+               (let [o (fn [m] ((juxt :result :missing) (localllm-coder-limit-outcome (merge {:stop-category nil :fallback? false :diff-stat "1 file" :pr-md "題\n本文"} m))))]
+                 [(o {}) (o {:pr-md nil}) (o {:pr-md "  \n"}) (o {:diff-stat nil}) (o {:diff-stat nil :pr-md nil})
+                  (o {:fallback? true}) (o {:stop-category "patch-too-large"})])
+               [["owner-acceptance" []] ["blocked" ["pr.md なし"]] ["blocked" ["pr.md なし"]] ["blocked" ["差分なし"]]
+                ["blocked" ["差分なし" "pr.md なし"]] ["blocked" ["既定モデル以外の応答"]] ["blocked" ["patch-too-large"]]]]
+              ["coder limit blocked message: Owner decision, no automatic retry"
+               (let [m (localllm-coder-limit-message {:kind "wall-clock" :detail "7200秒"} {:result "blocked" :missing ["pr.md なし"]} ["/w/arch"] "/r/p.patch")]
+                 [(boolean (re-find #"localllm-coder-limit-wall-clock" m)) (boolean (str/includes? m "pr.md なし"))
+                  (result-marker m) (wait-reason-marker m)
+                  (intended-outcome :implement "blocked" 0) (blocker-category "blocked" 0 {:ok? true} nil)
+                  (recheck-plan nil "R" (wait-reason-marker m) (recheck-at-marker m) (java.time.Instant/now))])
+               [true true "blocked" "owner-decision" "blocked" "agent-reported-blocked" {:note "再確認予約なし: 本人判断/範囲外待ち"}]]
+              ["coder limit notes line"
+               [(localllm-coder-limit-note "R" {:kind "tool-repeat" :detail "直近20回で3種類"} {:result "owner-acceptance" :missing []})
+                (localllm-coder-limit-note "R" {:kind "wall-clock" :detail "7200秒"} {:result "blocked" :missing ["pr.md なし"]})]
+               ["上限停止 run=R: tool-repeat (直近20回で3種類) → 公開経路へ"
+                "上限停止 run=R: wall-clock (7200秒) → Blocked（本人判断待ち、自動再試行なし）: pr.md なし"]]
+              ["coder limit stops the process group; a natural exit is not a limit stop"
+               (let [proc (p/process ["setsid" "sleep" "60"])
+                     t0 (System/currentTimeMillis)
+                     r (await-agent! proc [] 0 nil {:limit-fn (fn [ms] (when (>= ms 1500) {:kind "wall-clock" :detail "x"}))})
+                     took (- (System/currentTimeMillis) t0)
+                     natural (await-agent! (p/process ["true"]) [] 0 nil {:limit-fn (constantly nil)})]
+                 [(:limit-stop r) (:idle-timeout? r) (<= 1500 took 15000) (.isAlive ^Process (:proc proc)) (:limit-stop natural)])
+               [{:kind "wall-clock" :detail "x"} false true false nil]]
+              ;; BOXP-1121 review: a limit stop publishes only after the helper
+              ;; itself reported "ok" (a missing status file is unknown, not ok),
+              ;; and a TERM that reached nothing is not the runner's stop.
+              ["coder limit stop category: capacity unknown or signal failure blocks"
+               (let [base {:sandbox-empty {:ok? true} :fs-stop nil :status-ok? true :post-stop nil :tampered [] :patch {:ok? true}}
+                     c (fn [m] (localllm-coder-limit-stop-category (merge base m)))]
+                 [(c {}) (c {:status-ok? false}) (c {:fs-stop {:category "sandbox-fs-budget-exceeded"}})
+                  (c {:signal-failed? true}) (c {:sandbox-empty {:ok? false :category "sandbox-not-empty"}})
+                  (c {:patch {:ok? false}}) (c {:tampered ["/w"]})])
+               [nil "sandbox-status-unknown" "sandbox-fs-budget-exceeded" "limit-signal-failed" "sandbox-not-empty"
+                "patch-failed" "worktree-git-tampered"]]
+              ;; BOXP-1121 review (P0): "ok stopped" = the TERM stopped a running
+              ;; namespace; plain "ok" = it ended on its own first; anything else
+              ;; (missing, capacity stop, unknown end) is no verdict.
+              ["coder sandbox stop verdict from the helper's status file"
+               (let [d (fs/create-temp-dir) f (fs/path d "s")
+                     r (fn [text] (if text (spit (str f) text) (fs/delete-if-exists f)) (localllm-coder-sandbox-stop-verdict f))]
+                 (try [(r nil) (r "") (r "ok\n") (r "ok stopped\n") (r "ok unknown\n") (r "fs-budget-exceeded x\n") (r "okay\n")]
+                      (finally (fs/delete-tree d))))
+               [nil nil :natural :stopped nil nil nil]]
+              ["coder limit stop: a namespace that ended on its own is a natural exit, a shutdown stays a shutdown"
+               (let [s {:kind "wall-clock" :detail "x"}]
+                 [(localllm-coder-effective-limit-stop s false :stopped)
+                  (localllm-coder-effective-limit-stop s false :natural)
+                  (localllm-coder-effective-limit-stop s false nil)
+                  (localllm-coder-effective-limit-stop s true :stopped)
+                  (localllm-coder-effective-limit-stop nil false :stopped)])
+               [{:kind "wall-clock" :detail "x"} nil {:kind "wall-clock" :detail "x"} nil nil]]
+              ["coder limit publish: shutdown seen before the publish blocks it, a begun publish is waited for"
+               (let [before @shutdown-requested? started (atom nil)]
+                 (try
+                   (reset! shutdown-requested? false)
+                   (let [ok (localllm-coder-limit-publish-unless-shutdown!
+                             (fn [] (reset! started @committing-cards) [{:repo "r" :ok? true}]))
+                         during @started
+                         after-ok @committing-cards
+                         _ (reset! shutdown-requested? true)
+                         called (atom false)
+                         refused (localllm-coder-limit-publish-unless-shutdown! (fn [] (reset! called true) [{:ok? true}]))]
+                     [ok during after-ok refused @called @committing-cards])
+                   (finally (reset! shutdown-requested? before))))
+               [[{:repo "r" :ok? true}] 1 0 [{:repo "*" :ok? false :category "publish-shutdown"}] false 0]]
+              ["coder limit stop sends TERM to the helper only, never to the group"
+               (let [calls (atom [])
+                     real-group signal-agent-process-group!
+                     real-leader signal-agent-leader!]
+                 (with-redefs [signal-agent-process-group! (fn [process signal] (swap! calls conj [:group signal]) (real-group process signal))
+                               signal-agent-leader! (fn [process signal] (swap! calls conj [:leader signal]) (real-leader process signal))]
+                   (await-agent! (p/process ["setsid" "sleep" "60"]) [] 0 nil {:limit-fn (constantly {:kind "wall-clock" :detail "x"})}))
+                 (vec (filter #(= "TERM" (second %)) @calls)))
+               [[:leader "TERM"]]]
+              ["coder limit: a planned shutdown is never a limit stop"
+               (let [before @shutdown-requested?]
+                 (try (reset! shutdown-requested? true)
+                      (let [proc (p/process ["setsid" "sleep" "2"])
+                            r (await-agent! proc [] 0 nil {:limit-fn (constantly {:kind "wall-clock" :detail "x"})})]
+                        [(:limit-stop r) (:shutdown? r)])
+                      (finally (reset! shutdown-requested? before))))
+               [nil true]]
+              ["coder limit: TERM that finds the agent already gone is a natural exit"
+               (let [real signal-agent-process-group!
+                     gone (with-redefs [signal-agent-leader!
+                                        (fn [process signal] (if (= "TERM" signal) (do (.waitFor ^Process process) false) (real process signal)))]
+                            (await-agent! (p/process ["setsid" "bash" "-c" "sleep 1; exit 3"]) [] 0 nil
+                                          {:limit-fn (constantly {:kind "wall-clock" :detail "x"})}))
+                     alive (with-redefs [signal-agent-leader!
+                                         (fn [process signal] (if (= "TERM" signal) false (real process signal)))]
+                             (await-agent! (p/process ["setsid" "sleep" "60"]) [] 0 nil
+                                           {:limit-fn (constantly {:kind "wall-clock" :detail "x"})}))]
+                 [(:limit-stop gone) (get-in gone [:proc :exit]) (:signal-failed? (:limit-stop alive))])
+               [nil 3 true]]
               ;; BOXP-604: optional mode releases only the Claude parents.
               ["delegation default mode" default-delegation-mode "optional"]
               ["delegation optional claude parents"

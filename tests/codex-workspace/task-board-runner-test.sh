@@ -7831,7 +7831,7 @@ test_localllm_coder_without_worktree_never_starts_pi() {
 echo started >>"${tmp}/pi-started"
 FAKE
   chmod +x "${bin}/pi"
-  printf '%s\n' '{"providers":{"llama.cpp":{"baseUrl":"file:///nonexistent","models":[{"id":"qwen3-coder-next"}]}}}' >"${tmp}/models.json"
+  printf '%s\n' '{"providers":{"llama.cpp":{"baseUrl":"file:///nonexistent","models":[{"id":"qwen4-35b-a3b"}]}}}' >"${tmp}/models.json"
   write_board "${vault}" "- [ ] [[Tickets/BOXP-995|BOXP-995: coder]] #ticket status::in-progress"
   write_ticket "${vault}" BOXP-995 in-progress localllm-coder
   PATH="${bin}:$PATH" CODEX_TASK_BOARD_LOCALLLM_CODER_PI_MODELS="${tmp}/models.json" run_tick "${vault}" "${state}" env >"${tmp}/tick.out"
