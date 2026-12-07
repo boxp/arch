@@ -28,8 +28,20 @@
   ([iso] (hours-since iso (now)))
   ([iso at] (when (and iso at) (/ (.getSeconds (java.time.Duration/between (java.time.Instant/parse iso) at)) 3600.0))))
 
-(def live-interval-hours 20)
-(def ci-stale-hours 36)
+;; 週 1 回 (BOXP-1106)。CI は月曜 03:17 JST の定期 run、live は定期 run を読んだ tick で集める。
+;; live-fallback-hours は定期 run が来ない週の予備の間隔、ci-stale-hours は 7 日 + 36 時間。試験は日次の値で上書きする。
+(defn hours-env
+  "閾値の上書きは有限の正の 10 進数だけ。空、非数値、NaN、Infinity、接尾辞付き、0 以下は変数名を含むエラーで止める。"
+  [k d]
+  (let [v (env k d)
+        x (when (re-matches #"[0-9]+(\.[0-9]+)?" v) (parse-double v))]
+    (if (and x (Double/isFinite x) (pos? x))
+      x
+      (throw (ex-info (str k " must be a finite positive number of hours, got " (pr-str v)) {})))))
+(defn live-fallback-hours [] (hours-env "INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS" "192"))
+(defn ci-stale-hours [] (hours-env "INFRA_DIAGRAM_REFRESH_CI_STALE_HOURS" "204"))
+;; 未完了の定期 run が一覧に見えている間、予備の live 比較を待つ上限 (BOXP-1106 TD-03)
+(def live-fallback-grace-hours 24)
 (def live-failures-before-report 3)
 (def max-tickets-per-key 2)
 
@@ -103,6 +115,8 @@
                 (sort-by :databaseId))
      ;; 一覧に出ていなかった小さい ID の run が未完了で現れたら、そこまで floor を戻す
      :floor (if (or (nil? floor) (seq pending)) next-floor (max floor next-floor))
+     ;; 未完了の定期 run が見えている間は、予備の live 比較を待つ (BOXP-1106)
+     :scheduled-pending? (boolean (some #(= "schedule" (:event %)) pending))
      :gap (when-not reached?
             {:kind "ci" :key "ci:run-backlog"
              :detail (str "gh run list の " limit " 件で run " floor " まで遡れず、run "
@@ -165,7 +179,9 @@
         input (assoc base :input-run-id id :new? true)
         s (-> s
               (update-in [:ci :seen-run-ids] #(vec (take-last max-seen-runs (sort (distinct (conj (vec %) id))))))
-              (cond-> (not simulated) (assoc-in [:ci :new-input?] true)))]
+              (cond-> (not simulated) (assoc-in [:ci :new-input?] true))
+              ;; 定期 run を読んだ tick で live も集め、同じ回にする (BOXP-1106)。canary では集めない
+              (cond-> (and (not simulated) (= "schedule" (:event run))) (assoc-in [:ci :scheduled-read?] true)))]
     (cond
       simulated
       (cond-> (assoc-in s [:ci :canary] (assoc base :status (:status res) :seen-at (str (now))))
@@ -191,8 +207,9 @@
   view はその run の比較だけを表す state (同じ tick の他の run の結果や失敗を混ぜない)。後から完了した古い run (newest? が偽) も呼ぶ。"
   [s & [on-compared]]
   (try
-    (let [{:keys [runs floor gap]} (unseen-runs (:ci s))
-          s (update s :ci assoc :api-error nil :new-input? false :batch-failure nil)
+    (let [{:keys [runs floor gap scheduled-pending?]} (unseen-runs (:ci s))
+          s (update s :ci assoc :api-error nil :new-input? false :batch-failure nil :scheduled-read? false
+                    :scheduled-pending? scheduled-pending?)
           ;; 遡れなかった run は黙って捨てず、収集の異常として依頼へ回す。同じ tick の後の成功でも消さない。
           s (cond-> s gap (update :ci assoc :failure gap :batch-failure gap :new-input? true))]
       (-> (reduce (fn [s run]
@@ -210,7 +227,7 @@
           (assoc-in [:ci :scan-floor] floor)))
     (catch Exception e
       ;; 前の tick の :new-input? を持ち越して、同じ差分を再び依頼へ回さない
-      (update s :ci assoc :new-input? false :api-error (str (ex-message e) " " (:stderr (ex-data e)))))))
+      (update s :ci assoc :new-input? false :scheduled-read? false :api-error (str (ex-message e) " " (:stderr (ex-data e)))))))
 
 (defn ci-stale-failure
   "at の時点で CI の成功が途絶えているか。at が無ければ判断しない。"
@@ -218,7 +235,7 @@
   ([s at]
   (let [from (or (get-in s [:ci :last-success-at]) (get s :started-at))
         h (hours-since from at)]
-    (when (and h (> h ci-stale-hours))
+    (when (and h (> h (ci-stale-hours)))
       {:kind "ci-stale" :detail (str "最後に成功した run から " (long h) " 時間") :key "ci-stale"}))))
 
 ;; ── 差分の材料: live metadata
@@ -251,13 +268,34 @@
 (defn collect-live! [out]
   (sh (env "INFRA_DIAGRAM_REFRESH_COLLECT_LIVE" (str here "/collect-live.sh")) out))
 
-(defn observe-live
-  "1 日 1 回だけ集める。比較に使った候補は candidate へ残し、基準は accept まで動かさない。
-  受入後の live の確認を待つ票があれば (force?)、間隔を待たずに比べる。"
+(declare observe-live*)
+
+(defn live-reason
+  "この tick で live を集める理由。:scheduled (定期 run を読んだ) と :fallback (予備の間隔) は定期の回を始める。
+  :retry (前回の失敗の再試行) と :forced (受入後の確認) は回を始めない。集めないなら nil。
+  予備の間隔を過ぎても、未完了の定期 run が見えている間は grace まで待つ (その run を読んだ tick で 1 票にする)。"
   [s force?]
-  (if (let [h (hours-since (get-in s [:live :attempted-at]))]
-        (and (not force?) h (< h live-interval-hours) (zero? (get-in s [:live :failures] 0))))
-    s
+  (let [h (hours-since (get-in s [:live :attempted-at]))
+        fb (live-fallback-hours)]
+    (cond
+      (get-in s [:ci :scheduled-read?]) :scheduled
+      (nil? h) :fallback
+      (and (>= h fb) (or (not (get-in s [:ci :scheduled-pending?])) (>= h (+ fb live-fallback-grace-hours)))) :fallback
+      (pos? (get-in s [:live :failures] 0)) :retry
+      force? :forced)))
+
+(defn observe-live
+  "週 1 回、定期 run を読んだ tick で集める (BOXP-1106)。定期 run が来なければ予備の間隔で集める。比較に使った候補は candidate へ残し、基準は accept まで動かさない。
+  受入後の live の確認を待つ票があれば (force?)、間隔を待たずに比べる。集めた理由を [:live :tick-reason] に残す (tick が起票の可否に使い、保存前に消す)。"
+  [s force?]
+  (if-let [reason (live-reason (update s :live dissoc :tick-reason) force?)]
+    (assoc-in (observe-live* (update s :live dissoc :tick-reason)) [:live :tick-reason] reason)
+    (update s :live dissoc :tick-reason)))
+
+(defn observe-live*
+  "live を 1 回集めて基準と比べる。"
+  [s]
+  (do
     (let [tmp (tmp-in-root)]
       (try
         (collect-live! tmp)
@@ -559,9 +597,10 @@
 
 (defn dispatch-signal
   "回の差分から、担当を持つ票の担当を引いた残り (U) だけで票を 1 枚作る。古い票へ追記しない。
-  担当ファイルを書いてから起票するので、どこで止まっても再試行は票の key から担当を引き、二重に起票しない。"
-  [s ts]
-  (let [sig (signals s)
+  担当ファイルを書いてから起票するので、どこで止まっても再試行は票の key から担当を引き、二重に起票しない。
+  anomalies-only? なら異常の項目だけで起票する (定期の回の外。差分は次の定期の回へ残す、BOXP-1106)。"
+  [s ts & [{:keys [anomalies-only?]}]]
+  (let [sig (cond-> (signals s) anomalies-only? (assoc :iac nil :live nil))
         ;; この回に起票した票の担当は、票の状態によらずこの回では割当済み (起票後に止まり、再試行の前に票が閉じても同じ回を二重に起票しない)
         claimed (set (mapcat :claims (filter #(or (holds-claims? %) (= (round-id s) (:round %))) ts)))
         u (vec (remove claimed (signal-items sig)))
@@ -710,6 +749,8 @@
     (fs/move tmp path {:replace-existing true :atomic-move true})))
 
 (defn tick! []
+  ;; 閾値の不正値は state を変える前に止める (BOXP-1106)
+  (live-fallback-hours) (ci-stale-hours)
   (with-lock
     (fn []
       (require-tickets-dir!)
@@ -718,7 +759,6 @@
             ;; 旧 state の処理中票は、今回の入力を読む前の差分を担当にする
             s0 (migrate-legacy s0)
             ts (tickets)
-            before-live (get-in s0 [:live :attempted-at])
             ;; 成功した CI の比較ごとに受入後の確認を記録し、最新の比較になった run ごとに差分の解消を記録する
             ;; (同じ tick で解消と再発を読んでも、解消を見落とさない。後から完了した古い run では解消にしない)
             on-ci (fn [full view newest?]
@@ -727,13 +767,22 @@
             s1 (observe-live (observe-ci s0 on-ci) (live-due? s0 ts))
             _ (record-verifications! s1 ts :live)
             s1 (mark-cleared s1 ts)
+            ;; 差分は定期の回 (定期 run を読んだ tick か予備の間隔の live 比較) だけで起票し、live の収集が決着する
+            ;; (成功するか失敗が報告の回数に達する) まで保留する。IaC と live を 1 票にまとめるため (BOXP-1106 TD-03)。
+            ;; 手動 run、受入後の強制比較、回の外の再試行は確認と解消の記録だけで、異常だけを即時に起票する。
             ;; canary は状態の確認だけ。前の未解決の差分を再起票へ回さない。
-            fresh? (or (get-in s1 [:ci :new-input?])
-                       (and (not= before-live (get-in s1 [:live :attempted-at])) (get-in s1 [:live :new?]))
-                       (ci-stale-failure s1))
-            s2 (if fresh?
-                 (dispatch-signal s1 ts)
-                 (assoc s1 :last-result "no-new-input"))
+            reason (get-in s1 [:live :tick-reason])
+            live-settled? (and reason (or (zero? (get-in s1 [:live :failures] 0)) (some? (get-in s1 [:live :failure]))))
+            round? (or (:round-pending s1) (contains? #{:scheduled :fallback} reason))
+            anomaly? (or (and (get-in s1 [:ci :new-input?]) (some? (get-in s1 [:ci :failure])))
+                         (and reason (some? (get-in s1 [:live :failure])))
+                         (ci-stale-failure s1))
+            s1 (update s1 :live dissoc :tick-reason)
+            s2 (cond
+                 (and round? live-settled?) (dissoc (dispatch-signal s1 ts) :round-pending)
+                 round? (assoc s1 :round-pending true :last-result "round-pending")
+                 anomaly? (dispatch-signal s1 ts {:anomalies-only? true})
+                 :else (assoc s1 :last-result "no-new-input"))
             s3 (assoc s2 :last-tick-at (str (now)))]
         (stop-point! "state")
         (write-state! s3)
@@ -881,7 +930,7 @@
   (let [[cmd a b c & more] *command-line-args*
         fail (fn [e] (binding [*out* *err*] (println (ex-message e))) (System/exit 1))]
     (case cmd
-      "tick" (tick!)
+      "tick" (try (tick!) (catch clojure.lang.ExceptionInfo e (fail e)))
       "status" (status!)
       "accept" (try (accept! (if (= a "--ticket") b (throw (ex-info "usage: accept --ticket BOXP-N" {}))))
                    (catch clojure.lang.ExceptionInfo e (fail e)))

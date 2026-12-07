@@ -1,11 +1,11 @@
 # インフラ図の定期更新 (BOXP-436)
 
-lineage 図、全体図、portfolio のサムネイルを実構成に追従させる仕組みです。差分が無い日は agent を起動しません。
+lineage 図、全体図、portfolio のサムネイルを実構成に追従させる仕組みです。差分が無い週は agent を起動しません。定期の比較は週 1 回 (月曜 03:17 JST、BOXP-1106) です。
 
 ## 経路
 
-1. GitHub Actions `Infra diagram refresh check` が 1 日 1 回、公開 IaC の構造を `docs/infra-diagram-refresh/iac-baseline.json` と比べ、結果を artifact に置きます。
-2. codex-workspace の cron job `infra-diagram-refresh` (agent なし) が `refresh.bb tick` を実行します。artifact を読み、live metadata を 1 日 1 回比べます。
+1. GitHub Actions `Infra diagram refresh check` が週 1 回 (毎週月曜 03:17 JST、cron `17 18 * * 0`)、公開 IaC の構造を `docs/infra-diagram-refresh/iac-baseline.json` と比べ、結果を artifact に置きます。
+2. codex-workspace の cron job `infra-diagram-refresh` (agent なし) が `refresh.bb tick` を実行します。artifact を読みます。live metadata は定期 run を読んだ tick で比べるので、その tick で観測できた IaC と live の差分は同じ回 (1 票) になります (IaC の変更が live に反映されるのがその tick より後なら、live の差分は次の回の票です)。定期 run が来ない週は前回の live から 192 時間で比べます (未完了の定期 run が見えている間は最大 24 時間待ちます)。差分を起票するのはこの定期の回だけで、live の収集が失敗したときは成功するか失敗が 3 回続くまで起票を保留し、IaC と live (または live の異常) を 1 票にします。手動の run (`workflow_dispatch`) と受入後の確認の比較は、確認と解消を記録するだけで差分を起票しません (差分は次の定期の回へ)。CI の失敗や欠測などの異常は、回の外でも異常の項目だけで起票します。
 3. 差分か収集の異常の新しい回ごとに、その回の差分のうち開いている票がまだ担当していない分 (未割当) だけで、Task Board にチケットを 1 枚作ります (BOXP-948)。古い票へ追記しません。未割当が無ければ起票しません。票の担当は、票の本文の `infra-diagram-refresh-key: <key>` と vault の `Infrastructure/Infra Diagram Refresh/claims/<key>.edn` から決まります (起票の前に書きます)。決まりは vault の `Projects/infra-diagram-refresh/spec.md` です。
 4. 既存の task-board-runner がチケットを claim します。担当 agent が下の手順で意味を監査し、反映します。
 
@@ -97,7 +97,8 @@ public repo (arch、lolice) の IaC にある要素と既に公開済みの要�
 | 同じ差分のチケットが 2 回続けて閉じても基準が進まない (回数は vault の同じ key の票から数えます。受入後の比較で解消した票の後から数え直します) | 自動起票を止め、Backlog に通知カードを置きます。通知は vault で探してから作るので重なりません | 基準を直します。差分が消えれば次の回で停止が解けます |
 | tick の前に複数の run が完了した、または ID の順と完了の順が違う | 読んだ run の ID を記録し、未読の run を古い順にすべて読みます。後から完了した古い run も読み、その失敗は報告します。古い run の成功は新しい run の差分を巻き戻しません。同じ tick で失敗の後に成功を読んでも、失敗を報告します。後から完了した canary が通常 run の差分や失敗を隠しません | 不要です |
 | tick が長く止まり、その間に 30 件より多くの run が完了した | 未完了だった最小の run、または前回見た最大の run まで遡れるよう、一覧の取得件数を 1000 件まで倍に増やします。1000 件でも届かなければ、読めなかった範囲を `ci:run-backlog` の異常としてチケットにします | workflow の run 一覧で範囲内の失敗を確認します |
-| CI の成功が 36 時間無い | 欠測として異常のチケットを作ります | workflow の状態を確認します |
+| CI の成功が 204 時間 (7 日 + 36 時間) 無い | 欠測として異常のチケットを作ります | workflow の状態を確認します |
+| 閾値の上書き (`INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS` / `INFRA_DIAGRAM_REFRESH_CI_STALE_HOURS`) が空、非数値、`NaN`、`Infinity`、0 以下 | tick は変数名を含むエラーで終了コード 1 になり、state も票も変えません | 値を有限の正の 10 進数に直すか、上書きを外します |
 
 ## 手動の確認
 
