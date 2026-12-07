@@ -1,6 +1,6 @@
 #!/bin/sh
 # BOXP-1109: the runner points core.hooksPath here for agent runs. Every hook
-# other than the publication check runs the repository's own hook as before.
+# other than the pre-push review runs the repository's own hook as before.
 name=$1
 shift
 dir=$(git config --local --type=path --get core.hooksPath 2>/dev/null || true)

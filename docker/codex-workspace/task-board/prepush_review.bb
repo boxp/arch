@@ -1,18 +1,20 @@
 #!/usr/bin/env bb
-;; BOXP-1109: publication gate. A Task Board agent's push and its PR / issue
-;; text are reviewed for publication BEFORE anything reaches GitHub; only
-;; content judged publishable is sent. Spec (Obsidian vault):
-;; Projects/task-board-publication-gate/spec.md.
+;; BOXP-1109: the runner's normal code review, run BEFORE anything reaches
+;; GitHub. Spec (Obsidian vault): Projects/task-board-prepush-review/spec.md.
 ;;
-;; Entry points (all fail-closed: anything not judged publishable is not sent):
+;; Entry points (all fail-closed: what the review did not pass is not sent):
 ;;   pre-push <remote> <url>   git pre-push hook (ref lines on stdin)
-;;   gh <args...>              gh shim: reviews gated text, then execs the real gh
-;;   bash-guard                PreToolUse(Bash) hook: refuses common gate bypasses
+;;   gh <args...>              gh shim: reviews PR / issue text, then execs the real gh
+;;   bash-guard                PreToolUse(Bash) hook: refuses common bypasses
 ;;
-;; Threat model: an agent that publishes non-public information by mistake.
-;; Deliberate bypass by an agent holding the credentials is out of scope (the
-;; Bash guard only refuses the common forms).
-(ns publication-gate
+;; The review itself is the runner's run-codex-review! (same prompt, stop
+;; criteria, ticket context and review history as the PR gate). This file only
+;; works out what a push or a gh call would publish and hands it over.
+;;
+;; Threat model: an agent that publishes a defect or non-public information by
+;; mistake. Deliberate bypass by an agent holding the credentials is out of
+;; scope (the Bash guard only refuses the common forms).
+(ns prepush-review
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [cheshire.core :as json]
@@ -26,218 +28,68 @@
   ([k] (env k nil))
   ([k default] (let [v (System/getenv k)] (if (str/blank? v) default v))))
 
-(defn env-long [k default]
-  (try (Long/parseLong (str/trim (env k (str default)))) (catch Exception _ default)))
-
-(defn max-bytes [] (env-long "CODEX_TASK_BOARD_PUBLICATION_MAX_BYTES" (* 512 1024)))
-(defn timeout-ms [] (* 1000 (env-long "CODEX_TASK_BOARD_PUBLICATION_TIMEOUT_SECONDS" 600)))
+(defn eprintln [& xs]
+  (binding [*out* *err*] (apply println xs)))
 
 ;; ---------------------------------------------------------------------------
-;; Redaction: the runner's own rule (one source), loaded only when a review runs.
+;; The runner (one source for the review), loaded only when a review is needed.
 
-(def runner-redact
+(def runner
   (delay
     (binding [*ns* (create-ns 'user)]
       (load-file runner-path))
-    (resolve 'user/redact-secret-lines)))
+    (fn [sym] (or (resolve (symbol "user" (name sym)))
+                  (throw (ex-info (str "runner function missing: " sym) {:reason "runner-unavailable"}))))))
 
-(defn redact [text]
-  (if-let [f @runner-redact]
-    (f text)
-    (throw (ex-info "redaction unavailable" {:reason "redaction-unavailable"}))))
+(defn runner-fn [sym] (@runner sym))
 
-;; ---------------------------------------------------------------------------
-;; State: approved fingerprints and a log without content.
+(defn run-dir []
+  (or (env "CODEX_TASK_BOARD_PREPUSH_RUN_DIR")
+      (throw (ex-info "run directory unknown" {:reason "run-dir-unknown"}))))
 
-(defn state-dir []
-  (when-let [d (env "CODEX_TASK_BOARD_PUBLICATION_DIR")]
-    (fs/create-dirs d)
-    d))
+(defn ticket-id []
+  (or (env "CODEX_TASK_BOARD_PREPUSH_TICKET")
+      (throw (ex-info "ticket unknown" {:reason "ticket-unknown"}))))
 
 (defn sha256 [^String s]
   (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))]
     (apply str (map #(format "%02x" %) d))))
 
-(defn fingerprint [kind slug content]
-  (sha256 (str kind "\n" slug "\n" content)))
-
-(defn approved-path [] (some-> (state-dir) (fs/path "approved.edn") str))
-
-(defn approved? [fp]
-  (try
-    (when-let [path (approved-path)]
-      (when (fs/exists? path)
-        (contains? (set (edn/read-string (slurp path))) fp)))
-    (catch Exception _ false)))
-
-(defn record-approved! [fp]
-  (when-let [path (approved-path)]
-    (let [current (try (if (fs/exists? path) (set (edn/read-string (slurp path))) #{})
-                       (catch Exception _ #{}))
-          tmp (str path ".tmp-" (java.util.UUID/randomUUID))]
-      (spit tmp (pr-str (conj current fp)))
-      (fs/move tmp path {:replace-existing true :atomic-move true}))))
-
 (defn log! [m]
   (try
-    (when-let [d (state-dir)]
+    (let [d (fs/path (run-dir) "prepush-review")]
+      (fs/create-dirs d)
       (spit (str (fs/path d "log.jsonl"))
             (str (json/generate-string (assoc m :at (str (java.time.Instant/now)))) "\n")
             :append true))
     (catch Exception _ nil)))
 
-(defn eprintln [& xs]
-  (binding [*out* *err*] (apply println xs)))
-
-;; ---------------------------------------------------------------------------
-;; Reviewer
-
-(def review-policy
-  (str
-   "PUBLICATION_GATE\n"
-   "You decide whether the content below may be published on GitHub. It has NOT been sent yet; once sent it\n"
-   "cannot be taken back (old commits and edit history stay readable). Judge every line, including commit\n"
-   "messages, intermediate commits, ref names and PR or issue text.\n"
-   "Not publishable: credentials or secret values (even redacted placeholders that reveal where one lives are\n"
-   "fine, real values are not); and non-public operational information: private schedules or dates of\n"
-   "recurring jobs, names of private occurrences or events, counts, breakdowns or results observed from private\n"
-   "systems or live infrastructure, a mapping between internal tickets and such private findings, personal\n"
-   "information beyond the commit identity, internal host names or addresses, and anything the task context\n"
-   "below describes as private, internal or only for the ticket Notes. Use the task context to recognise such\n"
-   "information; the task context itself is never published, so do not count its presence here as a problem.\n"
-   "Publishable: code, tests and fixtures with synthetic data, general design descriptions, ticket ids, and\n"
-   "anything that does not carry the information above.\n"
-   "If a part cannot be judged (for example a binary file whose content is not shown), say so as a finding\n"
-   "unless its name and the context make clear it carries none of the above.\n"
-   "Output exactly one line PUBLICATION_RESULT: publishable when everything may be published. Otherwise output\n"
-   "PUBLICATION_RESULT: blocked followed by one line per problem: PUBLICATION_FINDING: <file:line, commit or\n"
-   "field> | <what kind of information it is and why it must not be published>. Do not quote the information\n"
-   "itself in a finding. Output nothing else.\n"))
-
-(defn classify-review
-  "{:verdict :publishable|:blocked|:invalid :findings [..] :reason}"
-  [text]
-  (let [lines (map str/trim (str/split-lines (str text)))
-        results (keep #(second (re-matches #"PUBLICATION_RESULT:\s*(publishable|blocked)" %)) lines)
-        findings (keep #(when-let [[_ loc why] (re-matches #"PUBLICATION_FINDING:\s*(\S.*?)\s*\|\s*(\S.*)" %)]
-                          {:location loc :reason why})
-                       lines)
-        malformed (filter #(and (str/starts-with? % "PUBLICATION_FINDING:")
-                                (not (re-matches #"PUBLICATION_FINDING:\s*(\S.*?)\s*\|\s*(\S.*)" %)))
-                          lines)]
-    (cond
-      (not= 1 (count results)) {:verdict :invalid :reason "result-line-count"}
-      (seq malformed) {:verdict :invalid :reason "malformed-finding"}
-      (= "publishable" (first results))
-      (if (seq findings) {:verdict :invalid :reason "publishable-with-findings"} {:verdict :publishable})
-      (empty? findings) {:verdict :invalid :reason "blocked-without-findings"}
-      :else {:verdict :blocked :findings (vec findings)})))
-
-(defn review-args []
-  (try (vec (json/parse-string (env "CODEX_TASK_BOARD_PUBLICATION_REVIEW_ARGS" "[]")))
-       (catch Exception _ [])))
-
-(defn run-reviewer!
-  "Runs the reviewer on `prompt`; returns the text of its final message or
-  throws ex-info with :reason. The test override is a shell command that reads
-  the prompt on stdin and prints its answer."
-  [prompt]
-  (let [work (str (fs/create-temp-dir {:prefix "publication-review-"}))
-        out-file (str (fs/path work "last-message.md"))
-        override (env "CODEX_TASK_BOARD_PUBLICATION_REVIEWER")
-        cmd (if override
-              ["sh" "-c" override]
-              (into ["codex" "exec" "--skip-git-repo-check" "--sandbox" "read-only"
-                     "--cd" work "--output-last-message" out-file]
-                    (conj (review-args) "-")))
-        proc (p/process cmd {:in prompt :out :string :err :string :dir work})
-        r (deref proc (timeout-ms) ::timeout)]
-    (try
-      (cond
-        (= ::timeout r) (do (p/destroy-tree proc)
-                            (throw (ex-info "review timed out" {:reason "timeout"})))
-        (not (zero? (:exit r))) (throw (ex-info "reviewer failed" {:reason "reviewer-failed"}))
-        override (:out r)
-        (fs/exists? out-file) (slurp out-file)
-        :else (throw (ex-info "reviewer wrote no answer" {:reason "no-answer"})))
-      (finally (try (fs/delete-tree work) (catch Exception _ nil))))))
-
-(defn read-context []
-  (let [path (some-> (state-dir) (fs/path "context.md"))]
-    (when-not (and path (fs/exists? path))
-      (throw (ex-info "task context unavailable" {:reason "context-unavailable"})))
-    (slurp (str path))))
-
-(defn decide!
-  "Reviews `content` (kind :push or :gh) unless the same fingerprint was already
-  approved. Returns {:ok? bool :reason .. :findings ..}. Never throws."
-  [kind slug content]
-  (let [started (System/nanoTime)
-        fp (fingerprint (name kind) slug content)
-        done (fn [r]
-               (log! {:kind (name kind) :repo slug :fingerprint fp :ok (:ok? r) :reason (:reason r)
-                      :findings (count (:findings r)) :ms (quot (- (System/nanoTime) started) 1000000)})
-               r)]
-    (try
-      (cond
-        (approved? fp) (done {:ok? true :reason "already-approved"})
-        (> (count (.getBytes ^String content "UTF-8")) (max-bytes))
-        (done {:ok? false :reason "too-large"})
-        :else
-        (let [prompt (str review-policy "\n"
-                          "TASK CONTEXT (private, never published; redacted):\n\n" (redact (read-context)) "\n\n"
-                          "REPOSITORY: " slug " (treated as public)\n\n"
-                          "CONTENT TO BE PUBLISHED (redacted):\n\n" (redact content) "\n")
-              c (classify-review (run-reviewer! prompt))]
-          (case (:verdict c)
-            :publishable (do (record-approved! fp) (done {:ok? true :reason "publishable"}))
-            :blocked (done {:ok? false :reason "blocked" :findings (:findings c)})
-            (done {:ok? false :reason (str "invalid-review:" (:reason c))}))))
-      (catch clojure.lang.ExceptionInfo e
-        (done {:ok? false :reason (or (:reason (ex-data e)) "error")}))
-      (catch Exception _
-        (done {:ok? false :reason "error"})))))
-
 (defn report-refusal! [what r]
-  (eprintln (str "publication gate: " what " was NOT sent (" (:reason r) ")."))
-  (doseq [{:keys [location reason]} (:findings r)]
-    (eprintln (str "  - " location ": " reason)))
-  (eprintln (str "Nothing reached GitHub. Fix the content locally (rewrite the unpublished commits or the text)"
-                 " and retry. Do not bypass the gate.")))
+  (eprintln (str "pre-push review: " what " was NOT sent (" (:reason r) ")."))
+  (doseq [{:keys [severity location description]} (:items r)]
+    (eprintln (str "  - " severity " " location ": " description)))
+  (when-let [m (:message r)] (eprintln (str "  " m)))
+  (eprintln (str "Nothing reached GitHub. Fix the findings locally (rewrite the unpublished commits or the text)"
+                 " and retry; the new version is reviewed again. Do not bypass the review.")))
+
+(defn refusal
+  "What a failing run-codex-review! result tells the agent (no raw output)."
+  [r]
+  {:reason (name (or (:failure-kind r) :failed))
+   :items (:blocking-items r)
+   :message (or (some-> (:blocking-findings r) :path (#(str "findings: " %)))
+                (some->> (:review-artifact r) (str "review output: "))
+                (when-not (:blocking-items r) (:message r)))})
 
 ;; ---------------------------------------------------------------------------
-;; Repository visibility
+;; git / gh helpers
 
-(defn real-gh []
-  (or (env "CODEX_TASK_BOARD_PUBLICATION_REAL_GH")
-      (let [shim (str (fs/path self-dir "publication-bin"))]
-        (some (fn [d] (let [f (fs/path d "gh")]
-                        (when (and (not= (str (fs/canonicalize d {:nofollow-links false})) shim)
-                                   (fs/executable? f))
-                          (str f))))
-              (remove str/blank? (str/split (env "PATH" "") #":"))))))
+(def zero-sha-re #"0+")
 
 (defn run-bounded [cmd opts ms]
   (let [proc (p/process cmd (merge {:out :string :err :string} opts))
         r (deref proc ms ::timeout)]
     (if (= ::timeout r) (do (p/destroy-tree proc) {:exit 124 :out "" :err "timeout"}) r)))
-
-(defn slug-from-url [url]
-  (second (re-find #"github\.com[:/]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$" (str url))))
-
-(defn private-repo?
-  "True only when GitHub confirms PRIVATE; anything else is treated as public."
-  [slug]
-  (boolean
-   (when-let [gh (and slug (real-gh))]
-     (let [r (run-bounded [gh "repo" "view" slug "--json" "visibility" "--jq" ".visibility"]
-                          {:extra-env {"GH_PROMPT_DISABLED" "1"}} 30000)]
-       (and (zero? (:exit r)) (= "PRIVATE" (str/trim (:out r))))))))
-
-;; ---------------------------------------------------------------------------
-;; pre-push
-
-(def zero-sha-re #"0+")
 
 (defn git! [& args]
   (let [r @(p/process (into ["git"] args) {:out :string :err :string})]
@@ -245,55 +97,119 @@
       (throw (ex-info (str "git failed: " (first args)) {:reason "git-failed"})))
     (:out r)))
 
-(defn object-exists? [sha]
-  (zero? (:exit @(p/process ["git" "cat-file" "-e" (str sha "^{commit}")] {:out :string :err :string}))))
+(defn git-ok [& args]
+  (let [r @(p/process (into ["git"] args) {:out :string :err :string})]
+    (when (zero? (:exit r)) (str/trim (:out r)))))
 
-(defn push-content
-  "Text of everything new that the push sends: per ref the ref name and every
-  commit not on the remote (intermediate commits included), each with identity,
-  full message and its diff. Throws ex-info :reason on an undecidable push."
-  [remote lines]
-  (let [parts
-        (for [line lines
-              :let [[local-ref local-sha remote-ref remote-sha] (str/split (str/trim line) #"\s+")]
-              :when (seq local-ref)
-              :when (not (re-matches zero-sha-re (str local-sha)))]
-          (do
-            (when (or (str/starts-with? (str remote-ref) "refs/tags/") (str/starts-with? (str local-ref) "refs/tags/"))
-              (throw (ex-info "tag push" {:reason "tag-push-undecidable"})))
-            (let [exclude (cond-> [(str "--remotes=" remote)]
-                            (and remote-sha (not (re-matches zero-sha-re remote-sha)) (object-exists? remote-sha))
-                            (conj (str "^" remote-sha)))
-                  shas (remove str/blank? (str/split-lines (apply git! "rev-list" "--reverse" local-sha "--not" exclude)))]
-              (when (seq shas)
-                (str "=== ref " remote-ref "\n"
-                     (str/join "\n"
-                               (for [sha shas]
-                                 (git! "-c" "core.quotepath=false" "show" "--no-color" "--no-ext-diff" "--no-textconv"
-                                       "--cc" "--patch"
-                                       "--format=commit %H%nAuthor: %an <%ae>%nCommitter: %cn <%ce>%n%n%B%n--- diff"
-                                       sha))))))))]
-    (str/join "\n" (remove nil? (doall parts)))))
+(defn real-gh []
+  (or (env "CODEX_TASK_BOARD_PREPUSH_REAL_GH")
+      (let [shim (str (fs/path self-dir "prepush-bin"))]
+        (some (fn [d] (let [f (fs/path d "gh")]
+                        (when (and (fs/exists? d) (not= (str (fs/canonicalize d)) shim) (fs/executable? f))
+                          (str f))))
+              (remove str/blank? (str/split (env "PATH" "") #":"))))))
 
-(defn pre-push! [remote url]
-  (let [lines (str/split-lines (slurp *in*))
-        github-slug (slug-from-url url)
-        slug (or github-slug (str "unknown:" (sha256 (str url))))]
-    (try
-      (let [content (push-content remote lines)]
-        (cond
-          (str/blank? content) (do (log! {:kind "push" :repo slug :ok true :reason "nothing-new"}) 0)
-          (private-repo? github-slug) (do (log! {:kind "push" :repo slug :ok true :reason "private-repo"}) 0)
-          :else (let [r (decide! :push slug content)]
-                  (if (:ok? r) 0 (do (report-refusal! "push" r) 1)))))
-      (catch clojure.lang.ExceptionInfo e
-        (let [r {:ok? false :reason (or (:reason (ex-data e)) "error")}]
-          (log! {:kind "push" :repo slug :ok false :reason (:reason r)})
-          (report-refusal! "push" r)
-          1)))))
+(defn gh-json [args]
+  (when-let [gh (real-gh)]
+    (let [r (run-bounded (into [gh] args) {:extra-env {"GH_PROMPT_DISABLED" "1"}} 30000)]
+      (when (zero? (:exit r)) (try (json/parse-string (:out r) true) (catch Exception _ nil))))))
+
+(defn slug-from-url [url]
+  (second (re-find #"github\.com[:/]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$" (str url))))
+
+(defn open-pr
+  "{:url :base} of the open PR of `branch`, or nil."
+  [slug branch]
+  (when slug
+    (when-let [pr (first (gh-json ["pr" "list" "--repo" slug "--head" branch "--state" "open"
+                                   "--json" "url,baseRefName" "--limit" "1"]))]
+      {:url (:url pr) :base (:baseRefName pr)})))
+
+(defn default-branch [remote slug]
+  (or (some-> (git-ok "symbolic-ref" "--short" (str "refs/remotes/" remote "/HEAD"))
+              (str/replace-first (str remote "/") ""))
+      (some-> (gh-json ["repo" "view" slug "--json" "defaultBranchRef"]) :defaultBranchRef :name)
+      "main"))
 
 ;; ---------------------------------------------------------------------------
-;; gh shim
+;; pre-push
+
+(defn new-commits
+  "Commits the push sends that the remote does not have yet (oldest first)."
+  [remote local-sha remote-sha]
+  (let [exclude (cond-> [(str "--remotes=" remote)]
+                  (and remote-sha (not (re-matches zero-sha-re remote-sha))
+                       (git-ok "cat-file" "-e" (str remote-sha "^{commit}")))
+                  (conj (str "^" remote-sha)))]
+    (remove str/blank? (str/split-lines (apply git! "rev-list" "--reverse" local-sha "--not" exclude)))))
+
+(defn review-text
+  "What the review reads for one pushed ref: the messages of every commit the
+  push sends (intermediate commits included; they become public too) and the
+  diff GitHub will show for the PR (merge base .. head)."
+  [shas merge-base local-sha]
+  (str "=== Commit messages this push publishes (oldest first)\n"
+       (str/join "\n" (for [sha shas]
+                        (git! "show" "-s" "--format=commit %H%nAuthor: %an <%ae>%n%n%B" sha)))
+       "\n=== Diff (merge base " merge-base " .. " local-sha ")\n"
+       (git! "-c" "core.quotepath=false" "diff" "--no-color" "--no-ext-diff" "--no-textconv" merge-base local-sha)))
+
+(defn already-passed?
+  "A passing pre-push review of this run for the same repository, head, merge
+  base and stop criteria (a retried push is not reviewed again)."
+  [slug head merge-base]
+  (let [criteria ((runner-fn 'codex-review-criteria))]
+    (some #(and (= slug (:slug %)) (= head (:head %)) (= merge-base (:merge-base %))
+                (= criteria (:criteria %)) (true? (get-in % [:result :ok?])))
+          ((runner-fn 'prepush-review-records) (run-dir)))))
+
+(defn review-ref!
+  "nil when the ref may be pushed, otherwise the refusal."
+  [remote url line]
+  (let [[local-ref local-sha remote-ref remote-sha] (str/split (str/trim line) #"\s+")]
+    (cond
+      (or (str/blank? local-ref) (re-matches zero-sha-re (str local-sha))) nil ; deletion
+      (or (str/starts-with? (str remote-ref) "refs/tags/") (str/starts-with? (str local-ref) "refs/tags/"))
+      {:reason "tag-push-undecidable"}
+      :else
+      (let [shas (new-commits remote local-sha remote-sha)]
+        (when (seq shas)
+          (let [slug (or (slug-from-url url) (str "unknown/" (subs (sha256 (str url)) 0 12)))
+                branch (str/replace-first (str remote-ref) #"^refs/heads/" "")
+                pr (open-pr (slug-from-url url) branch)
+                base (or (:base pr) (default-branch remote (slug-from-url url)))
+                _ (run-bounded ["git" "fetch" "-q" remote base] {} 60000)
+                merge-base (or (git-ok "merge-base" (str "refs/remotes/" remote "/" base) local-sha)
+                               (throw (ex-info "merge base unknown" {:reason "merge-base-unknown"})))]
+            (if (already-passed? slug local-sha merge-base)
+              (do (log! {:kind "push" :repo slug :head local-sha :ok true :reason "already-reviewed"}) nil)
+              (let [started (System/nanoTime)
+                    r ((runner-fn 'prepush-review!) (run-dir)
+                       {:ticket-id (ticket-id) :slug slug :pr-url (:url pr) :head local-sha
+                        :merge-base merge-base :diff (review-text shas merge-base local-sha)})]
+                (log! {:kind "push" :repo slug :head local-sha :ok (boolean (:ok? r))
+                       :reason (some-> (:failure-kind r) name) :ms (quot (- (System/nanoTime) started) 1000000)})
+                (when-not (:ok? r) (refusal r))))))))))
+
+(defn pre-push! [remote url]
+  (try
+    (let [lines (remove str/blank? (str/split-lines (slurp *in*)))
+          refusals (doall (keep #(review-ref! remote url %) lines))]
+      (if (empty? refusals)
+        0
+        (do (doseq [r refusals] (report-refusal! "push" r)) 1)))
+    (catch clojure.lang.ExceptionInfo e
+      (let [r {:reason (or (:reason (ex-data e)) "error")}]
+        (log! {:kind "push" :ok false :reason (:reason r)})
+        (report-refusal! "push" r)
+        1))
+    (catch Exception e
+      (log! {:kind "push" :ok false :reason "error"})
+      (report-refusal! "push" {:reason "error" :message (.getMessage e)})
+      1)))
+
+;; ---------------------------------------------------------------------------
+;; gh shim: PR / issue text goes through the same review before it is sent.
 
 (def gated-commands
   {["pr" "create"] {:need-title? true :need-body? true}
@@ -312,17 +228,13 @@
 (def body-flags #{"--body" "-b"})
 (def body-file-flags #{"--body-file" "-F"})
 
-(defn split-flag
-  "[name inline-value-or-nil] for an argument like --x=v, -x or --x."
-  [a]
+(defn split-flag [a]
   (if-let [[_ n v] (re-matches #"(--[A-Za-z0-9-]+)=(.*)" (str a))] [n v] [a nil]))
 
 (defn command-of [args]
   (vec (take 2 (take-while #(not (str/starts-with? (str %) "-")) args))))
 
-(defn parse-text-args
-  "Walks gh args; returns {:title :body :body-file :undecidable flag :repo}."
-  [args]
+(defn parse-text-args [args]
   (loop [[a & more] args, acc {}]
     (if (nil? a)
       acc
@@ -336,16 +248,14 @@
           (#{"--repo" "-R"} n) (let [[v r] (take-value)] (recur r (assoc acc :repo v)))
           :else (recur more acc))))))
 
-(defn api-write?
-  "True for a gh api call that may write (anything but a read or a graphql query)."
-  [args]
+(defn api-write? [args]
   (let [rest-args (rest (drop-while #(not= "api" %) args))]
     (loop [[a & more] rest-args, st {:method nil :fields [] :input? false :endpoint nil}]
       (if (nil? a)
         (let [method (some-> (:method st) str/upper-case)
               graphql? (= "graphql" (:endpoint st))]
           (cond
-            graphql? (or (:input? st) (some #(re-find #"(?i)\bmutation\b" %) (:fields st)))
+            graphql? (boolean (or (:input? st) (some #(re-find #"(?i)\bmutation\b" %) (:fields st))))
             (and method (not (#{"GET" "HEAD"} method))) true
             (and (nil? method) (or (seq (:fields st)) (:input? st))) true
             :else false))
@@ -361,33 +271,12 @@
             (nil? (:endpoint st)) (recur more (assoc st :endpoint a))
             :else (recur more st)))))))
 
-(defn gh-repo-info
-  "{:slug :private?} of the target repository via the real gh."
-  [gh repo-arg]
-  (let [r (run-bounded (cond-> [gh "repo" "view"] repo-arg (conj repo-arg) true (into ["--json" "nameWithOwner,visibility"]))
-                       {:extra-env {"GH_PROMPT_DISABLED" "1"}} 30000)
-        info (when (zero? (:exit r)) (try (json/parse-string (:out r) true) (catch Exception _ nil)))]
-    {:slug (or (:nameWithOwner info) (when repo-arg (str "unknown:" repo-arg)) "unknown")
-     :private? (= "PRIVATE" (:visibility info))}))
-
-(defn replace-body-file
-  "args with every body-file value replaced by `path` (the reviewed copy)."
-  [args path]
-  (loop [[a & more] args, out []]
-    (if (nil? a)
-      out
-      (let [[n inline] (split-flag a)]
-        (cond
-          (and (body-file-flags n) inline) (recur more (conj out (str n "=" path)))
-          (body-file-flags n) (recur (rest more) (conj out n path))
-          :else (recur more (conj out a)))))))
-
 (defn gh-decision
   "{:action :pass|:refuse|:review ...} for gh `args` (pure; no I/O)."
   [args]
   (let [cmd (command-of args)]
     (cond
-      (refused-commands cmd) {:action :refuse :reason (str "gh " (str/join " " cmd) " publishes content the gate cannot review")}
+      (refused-commands cmd) {:action :refuse :reason (str "gh " (str/join " " cmd) " publishes content the review cannot see")}
       (and (= "api" (first cmd)) (api-write? args))
       {:action :refuse :reason "gh api writes are not reviewed; use gh pr/issue create, edit or comment with explicit text"}
       (gated-commands cmd)
@@ -401,19 +290,56 @@
           :else {:action :review :cmd cmd :text t}))
       :else {:action :pass})))
 
-(defn exec-real-gh! [gh args]
-  (p/exec (into [gh] args)))
+(defn replace-body-file [args path]
+  (loop [[a & more] args, out []]
+    (if (nil? a)
+      out
+      (let [[n inline] (split-flag a)]
+        (cond
+          (and (body-file-flags n) inline) (recur more (conj out (str n "=" path)))
+          (body-file-flags n) (recur (rest more) (conj out n path))
+          :else (recur more (conj out a)))))))
+
+(defn text-approved-path [] (fs/path (run-dir) "prepush-review" "text-approved.edn"))
+
+(defn text-approved? [fp]
+  (try (let [f (text-approved-path)]
+         (and (fs/exists? f) (contains? (set (edn/read-string (slurp (str f)))) fp)))
+       (catch Exception _ false)))
+
+(defn record-text-approved! [fp]
+  (let [f (text-approved-path)
+        current (try (if (fs/exists? f) (set (edn/read-string (slurp (str f)))) #{}) (catch Exception _ #{}))
+        tmp (str f ".tmp-" (java.util.UUID/randomUUID))]
+    (fs/create-dirs (fs/parent f))
+    (spit tmp (pr-str (conj current fp)))
+    (fs/move tmp (str f) {:replace-existing true :atomic-move true})))
+
+(defn review-gh-text!
+  "Reviews the text a gh call publishes with the normal review. Returns
+  {:ok? ..} or a refusal map."
+  [slug content]
+  (let [criteria ((runner-fn 'codex-review-criteria))
+        fp (sha256 (str slug "\n" criteria "\n" content))]
+    (if (text-approved? fp)
+      (do (log! {:kind "gh" :repo slug :ok true :reason "already-reviewed"}) {:ok? true})
+      (let [url (str "https://github.com/" slug "/pull/text-" (subs fp 0 12))
+            r ((runner-fn 'run-codex-review!) (run-dir) url
+               {:ticket-id (ticket-id) :pr-urls [url] :head nil
+                :local-diff (str "=== Text this gh call publishes on GitHub (title, body or comment; it is not code)\n" content)})]
+        (log! {:kind "gh" :repo slug :ok (boolean (:ok? r)) :reason (some-> (:failure-kind r) name)})
+        (if (:ok? r) (do (record-text-approved! fp) {:ok? true}) (refusal r))))))
 
 (defn gh-shim! [args]
   (let [gh (real-gh)
-        d (gh-decision args)]
+        d (gh-decision args)
+        exec! (fn [args] (p/exec (into [gh] args)))]
     (when-not gh
-      (eprintln "publication gate: the real gh was not found")
+      (eprintln "pre-push review: the real gh was not found")
       (System/exit 127))
     (case (:action d)
-      :pass (exec-real-gh! gh args)
-      :refuse (do (log! {:kind "gh" :ok false :reason "undecidable"})
-                  (report-refusal! (str "gh " (str/join " " (command-of args))) {:reason (:reason d)})
+      :pass (exec! args)
+      :refuse (do (report-refusal! (str "gh " (str/join " " (command-of args))) {:reason (:reason d)})
                   (System/exit 1))
       :review
       (let [{:keys [title body body-file repo]} (:text d)
@@ -424,32 +350,32 @@
                                          (report-refusal! "gh" {:reason "body file unreadable"})
                                          (System/exit 1)))
                         :else body)
-            {:keys [slug private?]} (gh-repo-info gh repo)
-            content (str "=== gh " (str/join " " (:cmd d)) "\n"
+            slug (or (:nameWithOwner (gh-json (cond-> ["repo" "view"] repo (conj repo) true (into ["--json" "nameWithOwner"]))))
+                     (when repo (str/replace repo #"^.*github\.com/" ""))
+                     "unknown/repository")
+            content (str "--- gh " (str/join " " (:cmd d)) "\n"
                          (when (some? title) (str "--- title\n" title "\n"))
                          (when (some? body-text) (str "--- body\n" body-text "\n")))
-            r (if private?
-                (do (log! {:kind "gh" :repo slug :ok true :reason "private-repo"}) {:ok? true})
-                (decide! :gh slug content))]
+            r (try (review-gh-text! slug content)
+                   (catch clojure.lang.ExceptionInfo e {:reason (or (:reason (ex-data e)) "error")})
+                   (catch Exception e {:reason "error" :message (.getMessage e)}))]
         (if-not (:ok? r)
           (do (report-refusal! (str "gh " (str/join " " (:cmd d))) r) (System/exit 1))
-          (let [args' (if body-file
-                        (let [copy (str (fs/path (or (state-dir) (str (fs/create-temp-dir)))
-                                                 (str "sent-" (sha256 body-text) ".md")))]
-                          (spit copy body-text)
-                          (replace-body-file args copy))
-                        args)]
-            (exec-real-gh! gh args')))))))
+          (exec! (if body-file
+                   (let [copy (str (fs/path (run-dir) "prepush-review" (str "sent-" (sha256 body-text) ".md")))]
+                     (spit copy body-text)
+                     (replace-body-file args copy))
+                   args)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Bash guard (PreToolUse)
 
 (def bypass-patterns
-  [[#"(?s)\bgit\b.*\bpush\b.*--no-verify|(?s)\bgit\b.*--no-verify.*\bpush\b" "git push --no-verify skips the publication gate"]
-   [#"core\.hooksPath" "changing core.hooksPath removes the publication gate"]
-   [#"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)\s*=|\bunset\b[^\n;&|]*\bGIT_CONFIG_|-u\s*GIT_CONFIG_" "changing GIT_CONFIG_* removes the publication gate"]
-   [#"\bCODEX_TASK_BOARD_PUBLICATION_\w*\s*=|\bunset\b[^\n;&|]*\bCODEX_TASK_BOARD_PUBLICATION_|-u\s*CODEX_TASK_BOARD_PUBLICATION_" "the publication gate settings must not be changed"]
-   [#"(?:^|[\s;&|(`'\"])(?:/usr/local/bin|/usr/bin|/bin|/opt/[^\s;&|]*)/gh(?:\s|$|[;&|)])" "calling the real gh directly skips the publication gate"]])
+  [[#"(?s)\bgit\b.*\bpush\b.*--no-verify|(?s)\bgit\b.*--no-verify.*\bpush\b" "git push --no-verify skips the pre-push review"]
+   [#"core\.hooksPath" "changing core.hooksPath removes the pre-push review"]
+   [#"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)\s*=|\bunset\b[^\n;&|]*\bGIT_CONFIG_|-u\s*GIT_CONFIG_" "changing GIT_CONFIG_* removes the pre-push review"]
+   [#"\bCODEX_TASK_BOARD_PREPUSH_\w*\s*=|\bunset\b[^\n;&|]*\bCODEX_TASK_BOARD_PREPUSH_|-u\s*CODEX_TASK_BOARD_PREPUSH_" "the pre-push review settings must not be changed"]
+   [#"(?:^|[\s;&|(`'\"])(?:/usr/local/bin|/usr/bin|/bin|/opt/[^\s;&|]*)/gh(?:\s|$|[;&|)])" "calling the real gh directly skips the pre-push review"]])
 
 (defn bypass-reason [command]
   (some (fn [[re why]] (when (re-find re (str command)) why)) bypass-patterns))
@@ -459,14 +385,13 @@
     (let [input (json/parse-string (slurp *in*) true)
           command (get-in input [:tool_input :command])]
       (when-let [why (bypass-reason command)]
-        (log! {:kind "bash-guard" :ok false :reason "bypass"})
         (println (json/generate-string
                   {:hookSpecificOutput
                    {:hookEventName "PreToolUse"
                     :permissionDecision "deny"
                     :permissionDecisionReason
-                    (str "publication gate: " why ". Pushes and PR/issue text are reviewed before they reach GitHub;"
-                         " if the gate refuses, fix the content locally and retry.")}}))))
+                    (str "pre-push review: " why ". Pushes and PR/issue text get the normal code review before they reach GitHub;"
+                         " if it refuses, fix the findings locally and retry.")}}))))
     (catch Exception _ nil)))
 
 ;; ---------------------------------------------------------------------------
@@ -476,7 +401,7 @@
     "pre-push" (System/exit (pre-push! (second args) (nth args 2 nil)))
     "gh" (gh-shim! (vec (rest args)))
     "bash-guard" (bash-guard!)
-    (do (eprintln "usage: publication_gate.bb pre-push REMOTE URL | gh ARGS... | bash-guard")
+    (do (eprintln "usage: prepush_review.bb pre-push REMOTE URL | gh ARGS... | bash-guard")
         (System/exit 2))))
 
 (when (= *file* (System/getProperty "babashka.file"))

@@ -1,4 +1,4 @@
 #!/bin/sh
-# BOXP-1109: gh shim of the publication gate (PR / issue text is reviewed before it is sent).
+# BOXP-1109: gh shim of the pre-push review (PR / issue text is reviewed before it is sent).
 here=$(cd "$(dirname "$0")" && pwd -P)
-exec bb "$here/../publication_gate.bb" gh "$@"
+exec bb "$here/../prepush_review.bb" gh "$@"

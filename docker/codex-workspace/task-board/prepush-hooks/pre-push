@@ -1,9 +1,9 @@
 #!/bin/sh
-# BOXP-1109: review everything this push sends before git sends it
-# (spec: Projects/task-board-publication-gate/spec.md). Refusal stops the push.
+# BOXP-1109: the normal code review of what this push sends runs before git sends it
+# (spec: Projects/task-board-prepush-review/spec.md). Refusal stops the push.
 here=$(cd "$(dirname "$0")" && pwd -P)
 input=$(mktemp) || exit 1
 trap 'rm -f "$input"' EXIT
 cat > "$input"
-bb "$here/../publication_gate.bb" pre-push "$@" < "$input" || exit 1
+bb "$here/../prepush_review.bb" pre-push "$@" < "$input" || exit 1
 "$here/_chain" pre-push "$@" < "$input"
