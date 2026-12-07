@@ -8,11 +8,6 @@
 # (取り込みのみ)。変更が要るときは先に provider の対応を確かめること。
 # bypass_actors の公開は本人承認済み (BOXP-1114 CD-09)。
 
-import {
-  to = github_repository_ruleset.block_main
-  id = "lolice:509073"
-}
-
 resource "github_repository_ruleset" "block_main" {
   name        = "block main"
   repository  = github_repository.lolice.name

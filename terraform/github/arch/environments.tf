@@ -11,12 +11,6 @@ locals {
   ])
 }
 
-import {
-  for_each = local.environments
-  to       = github_repository_environment.this[each.key]
-  id       = "arch:${each.key}"
-}
-
 resource "github_repository_environment" "this" {
   for_each = local.environments
 

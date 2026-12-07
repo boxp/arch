@@ -7,11 +7,6 @@
 # 直してこの値が既定に戻るおそれがあるため、ruleset は Terraform から更新しない
 # (取り込みのみ)。変更が要るときは先に provider の対応を確かめること。
 
-import {
-  to = github_repository_ruleset.block_main_branch
-  id = "arch:508838"
-}
-
 resource "github_repository_ruleset" "block_main_branch" {
   name        = "block main branch"
   repository  = github_repository.arch.name
@@ -45,11 +40,6 @@ resource "github_repository_ruleset" "block_main_branch" {
       }
     }
   }
-}
-
-import {
-  to = github_repository_ruleset.status_check
-  id = "arch:4136226"
 }
 
 resource "github_repository_ruleset" "status_check" {
