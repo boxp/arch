@@ -6348,11 +6348,6 @@
        :idle-timeout? idle-timeout?
        :shutdown? (boolean shutdown?)})))
 
-(defn localllm-coder-args [provider model]
-  ["setsid" "pi" "-p" "--mode" "json" "--provider" provider "--model" model
-   "--no-session" "--no-extensions" "--no-skills" "--no-mcp"
-   "--no-prompt-templates" "--thinking" "off"])
-
 (defn localllm-coder-match-model [body model]
   (if-let [entry (some #(when (= model (:id %)) %) (:data body))]
     (let [args (get-in entry [:status :args])
@@ -6414,48 +6409,272 @@
   (into {} (for [{:keys [path]} (:repo-worktrees workspace) :when path]
              [path (str/trim (:out @(p/process ["git" "-C" path "rev-parse" "HEAD"] {:out :string :err :string})))])))
 
-(defn localllm-coder-diff! [workspace base-shas patch-path]
-  (let [parts (for [{:keys [repo path]} (:repo-worktrees workspace) :when path]
-                (let [git (fn [args] @(p/process (into ["git" "-C" path] args) {:out :string :err :string}))
-                      base (get base-shas path "HEAD")
-                      head (str/trim (:out (git ["rev-parse" "HEAD"])))
-                      stat (git ["diff" "--stat" base])
-                      status (git ["status" "--porcelain"])
-                      diff (git ["diff" "--binary" base])
-                      untracked (git ["ls-files" "--others" "--exclude-standard" "-z"])
-                      files (remove str/blank? (str/split (:out untracked) #"\u0000"))
-                      ;; Repo-relative names so the patch applies in another checkout (git -C
-                      ;; makes them relative to the worktree root).
-                      extra (map #(git ["diff" "--no-index" "--binary" "--" "/dev/null" %]) files)]
-                  (when (or (some #(not= 0 (:exit %)) [stat status diff untracked])
-                            (some #(not (contains? #{0 1} (:exit %))) extra))
-                    (throw (ex-info "Failed to capture workspace diff" {:repo repo})))
-                  {:repo repo :stat (:out stat) :status (:out status) :base base :head head
-                   :committed? (and (not= "HEAD" base) (not= base head))
-                   :patch (str "# Repository: " repo "\n" (:out diff) (apply str (map :out extra)))}))]
-    (spit (str patch-path) (apply str (map :patch parts)))
-    (mapv #(select-keys % [:repo :stat :status :base :head :committed?]) parts)))
+(declare localllm-coder-fs-limits sanitize-blocker-reason)
 
-;; After the patch is saved the worktree goes back to its base SHA (codex
-;; review P2): the patch in the run dir is the artifact, and a dirty checkout or
-;; an unpushed model commit in the HEAD reflog would make the workspace pruner
-;; hold the run workspace forever. Only this worktree's HEAD reflog and its
-;; per-run branch reflog are truncated (`git log -g HEAD` falls back to the
-;; branch reflog; `reflog expire --all` would touch the shared repo's refs).
-(defn localllm-coder-reset! [workspace base-shas]
-  (vec (for [{:keys [repo path]} (:repo-worktrees workspace) :when path
-             :let [git (fn [& args] @(p/process (into ["git" "-C" path] args) {:out :string :err :string}))
-                   base (get base-shas path "HEAD")
-                   steps [(git "reset" "-q" "--hard" base) (git "clean" "-q" "-fd")]
-                   branch (str/trim (:out (git "symbolic-ref" "-q" "HEAD")))
-                   logs (cons "logs/HEAD" (when-not (str/blank? branch) [(str "logs/" branch)]))
-                   truncated? (every? (fn [log]
-                                        (let [r (git "rev-parse" "--path-format=absolute" "--git-path" log)
-                                              f (str/trim (:out r))]
-                                          (and (zero? (:exit r))
-                                               (try (when (fs/exists? f) (spit f "")) true (catch Exception _ false)))))
-                                      logs)]]
-         {:repo repo :ok? (and truncated? (every? #(zero? (:exit %)) steps))})))
+;; BOXP-1093 spec 閉じ込め 7 (BOXP-1096 案 B'): the runner shares one memory
+;; limit with every ticket, so it never reads bytes the model controls without
+;; a known bound. git / awk over the worktree run as children under an
+;; address-space limit, their output goes straight into files (with a file-size
+;; limit), and the runner only stats those files or reads them after checking
+;; their size.
+(def localllm-coder-child-as-bytes 1073741824)
+(def localllm-coder-list-max-bytes 4194304)
+
+(defn localllm-coder-limited
+  "cmd under prlimit: address space always, file size when the child writes."
+  ([cmd] (localllm-coder-limited cmd nil))
+  ([cmd fsize]
+   ;; --core=0: a child killed at the file-size limit (SIGXFSZ) must not dump
+   ;; core into the worktree / volume.
+   (vec (concat ["prlimit" (str "--as=" localllm-coder-child-as-bytes) "--core=0"]
+                (when fsize [(str "--fsize=" fsize)])
+                ["--"] cmd))))
+
+(declare localllm-coder-command-timeout-ms)
+
+(defn localllm-coder-run-child!
+  "Runs a bounded child; stdout goes to out-file (nothing is captured in the
+  runner) and stderr is dropped. {:exit n}, exit 124 on timeout."
+  [cmd {:keys [dir out-file]}]
+  (let [proc (p/process cmd (cond-> {:out (if out-file (io/file (str out-file)) :discard) :err :discard
+                                     :extra-env {"GIT_OPTIONAL_LOCKS" "0" "GIT_TERMINAL_PROMPT" "0"}}
+                              dir (assoc :dir (str dir))))
+        r (deref proc (max 120000 (localllm-coder-command-timeout-ms)) ::timeout)]
+    (if (= ::timeout r)
+      (do (p/destroy-tree proc) {:exit 124})
+      {:exit (:exit r)})))
+
+(defn localllm-coder-read-small-bytes
+  "The file's bytes when it is a regular file (no symlink) of at most max-bytes,
+  else nil. Read through a no-follow channel, never past max-bytes + 1."
+  [path max-bytes]
+  (try
+    (let [f (fs/path path)]
+      (when (and (fs/regular-file? f {:nofollow-links true}) (<= (fs/size f) max-bytes))
+        (let [bytes (with-open [ch (java.nio.file.Files/newByteChannel
+                                    f (into-array java.nio.file.OpenOption
+                                                  [java.nio.file.StandardOpenOption/READ
+                                                   java.nio.file.LinkOption/NOFOLLOW_LINKS]))]
+                      (let [buf (java.nio.ByteBuffer/allocate (inc max-bytes))]
+                        (while (and (.hasRemaining buf) (pos? (.read ch buf))))
+                        (java.util.Arrays/copyOf (.array buf) (.position buf))))]
+          (when (<= (alength bytes) max-bytes) bytes))))
+    (catch Exception _ nil)))
+
+(defn localllm-coder-read-small
+  "The file's text (UTF-8, lenient) under the rules of localllm-coder-read-small-bytes."
+  [path max-bytes]
+  (when-let [bytes (localllm-coder-read-small-bytes path max-bytes)]
+    (String. ^bytes bytes java.nio.charset.StandardCharsets/UTF_8)))
+
+(defn localllm-coder-strict-utf8
+  "The bytes as a String when they are valid UTF-8, else nil (no replacement
+  characters: a lossy name would point at another file or none)."
+  [^bytes bytes]
+  (try (str (.decode (.newDecoder java.nio.charset.StandardCharsets/UTF_8) (java.nio.ByteBuffer/wrap bytes)))
+       (catch java.nio.charset.CharacterCodingException _ nil)))
+
+(defn localllm-coder-status-entries
+  "Entries of `git status --porcelain=v1 -z --no-renames` output bytes as
+  {:xy \"XY\" :name s}, or {:error category} at the first entry whose name is
+  not valid UTF-8 or that is malformed. Split on NUL bytes before decoding."
+  [^bytes bytes]
+  (loop [start 0 acc []]
+    (if (>= start (alength bytes))
+      acc
+      (let [end (loop [i start] (if (or (>= i (alength bytes)) (zero? (aget bytes i))) i (recur (inc i))))
+            entry (java.util.Arrays/copyOfRange bytes start end)]
+        (cond
+          (zero? (alength entry)) (recur (inc end) acc)
+          (or (< (alength entry) 4) (not= 32 (aget entry 2))) {:error "change-list-malformed"}
+          :else
+          (let [xy (localllm-coder-strict-utf8 (java.util.Arrays/copyOfRange entry 0 2))
+                name (localllm-coder-strict-utf8 (java.util.Arrays/copyOfRange entry 3 (alength entry)))]
+            (if (and xy name)
+              (recur (inc end) (conj acc {:xy xy :name name}))
+              {:error "change-list-name-undecodable"})))))))
+
+(defn localllm-coder-block-size
+  "Allocation unit of the volume holding path (at least 4 KiB)."
+  [path]
+  (max 4096 (try (.getBlockSize (java.nio.file.Files/getFileStore (fs/path path))) (catch Exception _ 4096))))
+
+(defn localllm-coder-index-size
+  "Size of the worktree's index by stat (never read); 0 when there is none."
+  [path]
+  (try (let [r @(p/process ["git" "-C" (str path) "rev-parse" "--path-format=absolute" "--git-path" "index"] {:out :string :err :string})
+             idx (str/trim (:out r))]
+         (if (and (zero? (:exit r)) (fs/regular-file? idx {:nofollow-links true})) (fs/size idx) 0))
+       (catch Exception _ 0)))
+
+(defn localllm-coder-change-list!
+  "One repo's changed paths (git status, written by a bounded child to tmp-file
+  and read only within list-max-bytes). {:ok? true :dirty? :entries :bytes},
+  where :bytes is the space the runner's `git add` may allocate for their loose
+  objects, or {:ok? false :category}. spec 閉じ込め 7 (2026-12-07 codex review
+  P0): the objects go to the shared volume before the patch size is known, so
+  the bound counts allocated blocks, not logical sizes (48,000 files of 5 KB fit
+  240 MB but take 8 KiB each): per existing entry ceil((size + size/1000 + 64)
+  / block) blocks (zlib worst case and the object header), plus 256 fan-out
+  directories. Nothing is added when this is over the reserved commit room."
+  [path tmp-file {:keys [list-max-bytes commit-max-bytes max-entries]}]
+  (try
+    (let [r (localllm-coder-run-child! (localllm-coder-limited ["git" "-c" "core.fsmonitor=false" "status" "--porcelain=v1" "-z" "-uall" "--no-renames"]
+                                                               (inc list-max-bytes))
+                                       {:dir path :out-file tmp-file})
+          size (if (fs/exists? tmp-file) (fs/size tmp-file) 0)]
+      (cond
+        (> size list-max-bytes) {:ok? false :category "change-list-too-large" :detail (str "list-bytes>" list-max-bytes)}
+        (not (zero? (:exit r))) {:ok? false :category "patch-failed" :detail (str "git status exit " (:exit r))}
+        :else
+        ;; 2026-12-07 codex review P0: names are split as bytes and decoded
+        ;; strictly; a name that cannot be decoded, or a changed (not deleted)
+        ;; entry that cannot be found under its decoded name, makes the bound
+        ;; unknown, and an unknown bound adds nothing (fail closed).
+        (let [raw (localllm-coder-read-small-bytes tmp-file list-max-bytes)
+              parsed (if raw (localllm-coder-status-entries raw) {:error "change-list-unreadable"})
+              listed (when (vector? parsed) parsed)
+              names (map :name listed)
+              deleted? (fn [{:keys [xy]}] (str/includes? xy "D"))
+              present? (fn [n] (let [f (fs/path path n)] (or (fs/exists? f {:nofollow-links true}) (fs/sym-link? f))))
+              missing (first (remove #(or (deleted? %) (present? (:name %))) listed))
+              entries (count names)
+              block (localllm-coder-block-size path)
+              blocks (fn [n] (* block (max 1 (quot (+ n (dec block)) block))))
+              bytes (reduce + (if (pos? entries) (* 256 block) 0)
+                            (map (fn [n] (let [f (fs/path path n)]
+                                           (cond (fs/regular-file? f {:nofollow-links true})
+                                                 (let [size (fs/size f)] (blocks (+ size (quot size 1000) 64)))
+                                                 (present? n) block
+                                                 :else 0)))
+                                 names))]
+          ;; 2026-12-07 codex review P0: the tree objects (one block per
+          ;; changed entry and directory level) and the index (the run-dir copy
+          ;; and the publish rewrite: 2 x blocks(index + 160 per entry)) count too.
+          (let [trees (* block (reduce + 0 (map #(inc (count (re-seq #"/" %))) names)))
+                index (if (pos? entries) (* 2 (blocks (+ (localllm-coder-index-size path) (* 160 entries)))) 0)
+                bytes (+ bytes trees index)]
+          (cond
+            (map? parsed) {:ok? false :category (:error parsed) :detail "commit-size-unknown"}
+            missing {:ok? false :category "change-list-name-mismatch" :detail "commit-size-unknown"}
+            (> entries max-entries) {:ok? false :category "commit-too-large" :detail (str "entries=" entries " max=" max-entries)}
+            (> bytes commit-max-bytes) {:ok? false :category "commit-too-large" :detail (str "bytes=" bytes " max=" commit-max-bytes)}
+            :else {:ok? true :dirty? (pos? entries) :entries entries :bytes bytes})))))
+    (catch Exception e {:ok? false :category "patch-failed" :detail (sanitize-blocker-reason (.getMessage e))})
+    (finally (fs/delete-if-exists tmp-file))))
+
+;; Appends one repo's section to the patch: the header and the diff from the
+;; base (commits included) to what the runner's commit would hold. BOXP-1093
+;; spec 閉じ込め 7 (2026-12-07 codex review P0): `git add -A` runs on a copy of
+;; the index in the run dir and the section is its `diff --cached`, so the patch
+;; follows the commit's rule instead of listing untracked names (a file named
+;; `-` was read from stdin and lost). The real index is not changed. Paths are
+;; repo-relative so the patch applies in another checkout. --fsize on the shell
+;; bounds the whole patch file across repos.
+(def localllm-coder-patch-script
+  (str "set -e\n"
+       "p=$1 base=$2 repo=$3 idx=$4\n"
+       "src=$(git rev-parse --git-path index)\n"
+       "rm -f \"$idx\"\n"
+       ;; -p keeps the index mtime: git's racy-clean check compares it with
+       ;; the files' mtimes, and a fresh copy made a same-size change written
+       ;; in the same tick look clean (it was missing from the patch).
+       "if [ -f \"$src\" ]; then cp -p \"$src\" \"$idx\"; fi\n"
+       "GIT_INDEX_FILE=$idx git -c core.fsmonitor=false add -A\n"
+       "exec >>\"$p\"\n"
+       "printf '# Repository: %s\\n' \"$repo\"\n"
+       "GIT_INDEX_FILE=$idx git -c core.fsmonitor=false diff --cached --binary --no-ext-diff --no-textconv \"$base\" --\n"
+       "rm -f \"$idx\"\n"))
+
+(defn localllm-coder-patch-limits []
+  (let [{:keys [patch-max-bytes commit-max-bytes budget-inodes]} (localllm-coder-fs-limits)]
+    {:patch-max-bytes patch-max-bytes :commit-max-bytes commit-max-bytes
+     :list-max-bytes localllm-coder-list-max-bytes :max-entries budget-inodes}))
+
+(defn localllm-coder-diff!
+  "Writes the patch of every repo to patch-path without reading it. Returns
+  {:ok? true :bytes :diff-stat [...]} or {:ok? false :category :detail}; on
+  failure no patch is left and the worktrees are untouched."
+  ([workspace base-shas patch-path] (localllm-coder-diff! workspace base-shas patch-path (localllm-coder-patch-limits)))
+  ([workspace base-shas patch-path {:keys [patch-max-bytes commit-max-bytes] :as limits}]
+   (fs/delete-if-exists patch-path)
+   (fs/create-dirs (fs/parent (fs/absolutize patch-path)))
+   (let [result
+         ;; 2026-12-07 codex review P0: the commit room reserved before the
+         ;; start is one budget for the run; every repo takes from what is left.
+         (loop [[{:keys [repo path]} & more] (filter :path (:repo-worktrees workspace)) acc [] used 0]
+           (if-not path
+             {:ok? true :diff-stat acc}
+             (let [base (get base-shas path "HEAD")
+                   head (str/trim (:out @(p/process ["git" "-C" path "rev-parse" "HEAD"] {:out :string :err :string})))
+                   changes (localllm-coder-change-list! path (str patch-path ".list")
+                                                        (assoc limits :commit-max-bytes (- commit-max-bytes used)))]
+               (if-not (:ok? changes)
+                 (assoc changes :repo repo)
+                 (let [r (localllm-coder-run-child! (localllm-coder-limited ["sh" "-c" localllm-coder-patch-script "sh" (str patch-path) base repo (str patch-path ".index")]
+                                                                            patch-max-bytes)
+                                                    {:dir path})
+                       _ (fs/delete-if-exists (str patch-path ".index"))
+                       size (if (fs/exists? patch-path) (fs/size patch-path) 0)]
+                   (cond
+                     (>= size patch-max-bytes) {:ok? false :repo repo :category "patch-too-large" :detail (str "patch-bytes>=" patch-max-bytes)}
+                     (not (zero? (:exit r))) {:ok? false :repo repo :category "patch-failed" :detail (str "git diff exit " (:exit r))}
+                     :else (recur more (conj acc {:repo repo :base base :head head
+                                                  :committed? (and (not= "HEAD" base) (not= base head))
+                                                  :dirty? (:dirty? changes) :entries (:entries changes)
+                                                  :changed-bytes (:bytes changes)})
+                                (+ used (:bytes changes)))))))))]
+     (if (:ok? result)
+       (assoc result :bytes (if (fs/exists? patch-path) (fs/size patch-path) 0))
+       (do (fs/delete-if-exists patch-path) result)))))
+
+(def localllm-coder-runner-source-path (str (fs/canonicalize *file*)))
+
+;; BOXP-1093 spec 閉じ込め 7「成果を消さない」(2026-12-07 codex review P0): the
+;; patch is a copy and not necessarily a complete one (files the model's own
+;; `.gitignore` change made ignored, ignored logs), so the runner never puts the
+;; worktree back after a run: no reset and no clean on any path. The dirty run
+;; workspace is held by the workspace pruner as for the other routes (its size is
+;; inside the start budget) and the next run starts from a fresh worktree and
+;; re-applies the patch.
+
+(def localllm-coder-route-marker "localllm-coder-route")
+
+(declare localllm-coder-keep-pr-draft!)
+
+(defn localllm-coder-clean-home!
+  "After the sandbox is empty: moves pr.md out (keep-pr-draft!) and deletes tmp;
+  HOME is deleted only when the draft was moved or there was none (no entry at
+  all). spec 閉じ込め 7 (2026-12-07 codex review P0): a draft that could not
+  be moved (a second hard link, a symlink, a failed move) keeps HOME and TMP
+  as they are."
+  [home tmp run-dir]
+  (let [kept? (localllm-coder-keep-pr-draft! home run-dir)
+        p (fs/path home "pr.md")
+        home-kept? (and (not kept?) (or (fs/exists? p {:nofollow-links true}) (fs/sym-link? p)))]
+    ;; 2026-12-07 codex review P0: a pr.md that was not moved may point into
+    ;; TMP (or anywhere the model wrote), so nothing is deleted then; HOME and
+    ;; TMP stay for the next run within the start budget.
+    (when-not home-kept?
+      (doseq [d [home tmp]] (try (fs/delete-tree d) (catch Exception _ nil))))
+    {:kept? kept? :home-kept? home-kept?}))
+
+(defn localllm-coder-keep-pr-draft!
+  "Moves the run-local home's pr.md to run-dir/pr-draft.md without reading it,
+  so the draft survives the home deletion (spec 閉じ込め 7). Only a regular,
+  single-link file is moved; true when it was."
+  [home run-dir]
+  (try
+    (let [src (fs/path home "pr.md")
+          dest (fs/path run-dir "pr-draft.md")]
+      (if (and (fs/regular-file? src {:nofollow-links true})
+               (= 1 (fs/get-attribute src "unix:nlink" {:nofollow-links true})))
+        (do (java.nio.file.Files/move src dest (into-array java.nio.file.CopyOption
+                                                         [java.nio.file.StandardCopyOption/REPLACE_EXISTING
+                                                          java.nio.file.LinkOption/NOFOLLOW_LINKS]))
+            true)
+        false))
+    (catch Exception _ false)))
 
 ;; Continuation (BOXP-367 codex review): every run starts from a fresh
 ;; worktree and the change only lives in the run dir patch, so a later run of
@@ -6469,36 +6688,67 @@
            (map (comp str fs/file-name))
            (remove #(= % run-id))
            (keep (fn [r] (let [p (fs/path runs-dir r "localllm-coder.patch")]
-                           (when (and (fs/exists? p) (not (str/blank? (slurp (str p)))))
+                           ;; Only stat (spec 閉じ込め 7): the content is never read here.
+                           (when (and (fs/regular-file? p {:nofollow-links true}) (pos? (fs/size p)))
                              {:run-id r :path (str p) :mtime (.toMillis (fs/last-modified-time p))}))))
            (sort-by (juxt :mtime :run-id) #(compare %2 %1))
            first
            (#(when % (dissoc % :mtime)))))))
 
-(defn localllm-coder-patch-sections [text]
-  (into {} (for [[_ repo body] (re-seq #"(?ms)^# Repository: ([^\n]+)\n(.*?)(?=^# Repository: |\z)" text)
-                 :when (not (str/blank? body))]
-             [repo body])))
+;; Splits the patch into one file per `# Repository:` section without the
+;; runner reading it: awk (bounded child) writes <n>.repo (the name) and
+;; <n>.patch (the body) into dir.
+(def localllm-coder-split-awk
+  (str "/^# Repository: /{ if (f) close(f); n++; f = d \"/\" n \".patch\"; r = d \"/\" n \".repo\";"
+       " printf \"%s\", substr($0, 15) > r; close(r); next }"
+       " n > 0 { print > f }"))
 
-(defn localllm-coder-restore! [workspace previous]
-  (if-not previous
-    {:ok? true}
-    (let [sections (localllm-coder-patch-sections (slurp (:path previous)))
-          paths (into {} (keep (fn [{:keys [repo path]}] (when path [repo path])) (:repo-worktrees workspace)))
-          missing (remove paths (keys sections))
-          git-apply (fn [repo body & flags]
-                  (zero? (:exit @(p/process (concat ["git" "-C" (get paths repo) "apply" "--binary" "--whitespace=nowarn"] flags ["-"])
-                                            {:in body :out :string :err :string}))))
-          ;; Check every repo first so a failure leaves no partial restore.
-          failed (when (empty? missing)
-                   (let [bad (vec (remove (fn [[repo body]] (git-apply repo body "--check")) sections))]
-                     (if (seq bad)
-                       (mapv first bad)
-                       (mapv first (remove (fn [[repo body]] (git-apply repo body)) sections)))))]
-      (if (or (seq missing) (seq failed))
-        {:ok? false :category "previous-patch-restore-failed" :restored-from (:run-id previous)
-         :repos (vec (concat missing failed))}
-        {:ok? true :restored-from (:run-id previous) :repos (vec (sort (keys sections)))}))))
+(defn localllm-coder-patch-sections!
+  "{repo body-file} of a patch file, split by a bounded child into dir. Sections
+  without a body are skipped; nil when the split failed."
+  [patch dir patch-max-bytes]
+  (let [r (localllm-coder-run-child! (localllm-coder-limited ["awk" "-v" (str "d=" dir) localllm-coder-split-awk (str patch)]
+                                                             patch-max-bytes)
+                                     {})]
+    (when (zero? (:exit r))
+      (into {} (for [f (sort-by #(parse-long (str/replace (str (fs/file-name %)) #"\.repo$" ""))
+                                (fs/glob dir "*.repo"))
+                     :let [repo (localllm-coder-read-small f 256)
+                           body (str/replace (str f) #"\.repo$" ".patch")]
+                     :when (and repo (fs/regular-file? body {:nofollow-links true}) (pos? (fs/size body)))]
+                 [repo body])))))
+
+(defn localllm-coder-restore!
+  ([workspace previous] (localllm-coder-restore! workspace previous (:patch-max-bytes (localllm-coder-patch-limits))))
+  ([workspace previous patch-max-bytes]
+   (if-not previous
+     {:ok? true}
+     (let [size (try (fs/size (:path previous)) (catch Exception _ nil))]
+       (if (or (nil? size) (> size patch-max-bytes))
+         {:ok? false :category "previous-patch-too-large" :restored-from (:run-id previous)
+          :detail (str "patch-bytes=" size " max=" patch-max-bytes)}
+         (let [dir (fs/create-temp-dir {:prefix "llc-restore-"})]
+           (try
+             (let [sections (localllm-coder-patch-sections! (:path previous) dir patch-max-bytes)
+                   paths (into {} (keep (fn [{:keys [repo path]}] (when path [repo path])) (:repo-worktrees workspace)))
+                   missing (remove paths (keys sections))
+                   git-apply (fn [repo body & flags]
+                               (zero? (:exit (localllm-coder-run-child!
+                                              (localllm-coder-limited (concat ["git" "-C" (get paths repo) "apply" "--binary" "--whitespace=nowarn"] flags [body]))
+                                              {}))))
+                   ;; Check every repo first so a failure leaves no partial restore.
+                   failed (when (and sections (empty? missing))
+                            (let [bad (vec (remove (fn [[repo body]] (git-apply repo body "--check")) sections))]
+                              (if (seq bad)
+                                (mapv first bad)
+                                (mapv first (remove (fn [[repo body]] (git-apply repo body)) sections)))))]
+               (cond
+                 (nil? sections) {:ok? false :category "previous-patch-restore-failed" :restored-from (:run-id previous) :repos []}
+                 (or (seq missing) (seq failed))
+                 {:ok? false :category "previous-patch-restore-failed" :restored-from (:run-id previous)
+                  :repos (vec (concat missing failed))}
+                 :else {:ok? true :restored-from (:run-id previous) :repos (vec (sort (keys sections)))}))
+             (finally (try (fs/delete-tree dir) (catch Exception _ nil))))))))))
 
 ;; Without a prepared repository worktree pi would run in the bare workspace
 ;; dir and the forced review result would move an untouched ticket to Review.
@@ -6549,6 +6799,496 @@
           (not (some #(= model (:id %)) (:models entry))) {:ok? false :category "pi-model-not-configured"}
           :else {:ok? true :base-url base-url})))
 
+;; ---------------------------------------------------------------------------
+;; BOXP-1093: localllm-coder sandbox and PR route.
+;; Spec: Obsidian Projects/localllm-coder-pr-route/spec.md.
+;; pi runs inside localllm_coder_sandbox.py (user+network namespace with only
+;; the LLM forwarded, Landlock file rules, seccomp without AF_UNIX sockets), so
+;; it cannot reach the runner's gh / ssh credentials. The runner itself then
+;; commits, pushes to refs/heads/localllm-coder/<ticket> and creates or updates
+;; that branch's PR. There is deliberately no merge, auto-merge or close step.
+
+(def localllm-coder-sandbox-path
+  (str (fs/path (fs/parent (fs/canonicalize *file*)) "localllm_coder_sandbox.py")))
+
+(def localllm-coder-listen-port 18080)
+
+(defn localllm-coder-upstream
+  "host:port of an http(s) base URL, or nil."
+  [base-url]
+  (try
+    (let [uri (java.net.URI. base-url)
+          host (.getHost uri)
+          port (let [p (.getPort uri)] (if (neg? p) (if (= "https" (.getScheme uri)) 443 80) p))]
+      (when (and (not (str/blank? host)) (#{"http" "https"} (.getScheme uri)))
+        (str host ":" port)))
+    (catch Exception _ nil)))
+
+(defn localllm-coder-llm-path-prefix
+  "BOXP-1093 spec 閉じ込め 1 (LLM の関門): the path of the LLM base URL without
+  trailing slashes, under which the helper lets only GET /models and POST
+  /chat/completions through. nil when the URL carries a query or fragment."
+  [base-url]
+  (try
+    (let [uri (java.net.URI. base-url)]
+      (when-not (or (.getRawQuery uri) (.getRawFragment uri))
+        (str/replace (or (.getRawPath uri) "") #"/+$" "")))
+    (catch Exception _ nil)))
+
+(defn localllm-coder-sandbox-models
+  "models.json for pi inside the sandbox: the provider's baseUrl points at the
+  in-namespace forward, keeping the path. Only plain http is forwarded."
+  [models-text provider]
+  (let [config (json/parse-string models-text)
+        base (get-in config ["providers" provider "baseUrl"])
+        uri (java.net.URI. base)
+        prefix (localllm-coder-llm-path-prefix base)]
+    (when-not (= "http" (.getScheme uri))
+      (throw (ex-info "sandbox forwards only http LLM endpoints" {:category "sandbox-llm-not-http"})))
+    (when-not prefix
+      (throw (ex-info "LLM base URL with query or fragment" {:category "sandbox-llm-bad-path"})))
+    (json/generate-string
+     (assoc-in config ["providers" provider "baseUrl"]
+               (str "http://127.0.0.1:" localllm-coder-listen-port prefix)))))
+
+(defn localllm-coder-args
+  "pi itself, without the sandbox wrapper."
+  [provider model]
+  ["pi" "-p" "--mode" "json" "--provider" provider "--model" model
+   "--no-session" "--no-extensions" "--no-skills" "--no-mcp"
+   "--no-prompt-templates" "--thinking" "off"])
+
+(declare prune-setting parse-bounded-long disk-guard-measure)
+
+(defn localllm-coder-fs-limits
+  "BOXP-1093 spec 閉じ込め 6: the model writes to the runner's volume, so the
+  helper keeps the volume above the disk guard's soft stage after spending the
+  whole budget. Reserves come from the disk guard settings. The runner's own
+  post-processing (patch file up to patch-max, commit objects up to commit-max,
+  one inode per changed path plus trees) is reserved before the start too
+  (BOXP-1096 案 B'), so nothing is measured or thrown away afterwards."
+  []
+  (let [budget-inodes (prune-setting "CODEX_TASK_BOARD_LOCALLLM_FS_BUDGET_INODES" #(parse-bounded-long % 50000 1))
+        patch-max (prune-setting "CODEX_TASK_BOARD_LOCALLLM_PATCH_MAX_BYTES" #(parse-bounded-long % 67108864 1))
+        commit-max (prune-setting "CODEX_TASK_BOARD_LOCALLLM_COMMIT_MAX_BYTES" #(parse-bounded-long % 268435456 1))]
+    {:budget-bytes (prune-setting "CODEX_TASK_BOARD_LOCALLLM_FS_BUDGET_BYTES" #(parse-bounded-long % 2147483648 1))
+     :budget-inodes budget-inodes
+     :reserve-bytes (+ (prune-setting "CODEX_TASK_BOARD_SOFT_MIN_FREE_BYTES" #(parse-bounded-long % 17179869184 0)) patch-max commit-max)
+     :reserve-inode-percent (inc (prune-setting "CODEX_TASK_BOARD_MIN_FREE_INODE_PERCENT" #(parse-bounded-long % 3 0)))
+     :reserve-inodes (+ 300 (* 2 budget-inodes))
+     :patch-max-bytes patch-max
+     :commit-max-bytes commit-max}))
+
+(defn localllm-coder-sandbox-args
+  "setsid keeps the whole sandbox (helper, namespace side, pi) in one process
+  group, so the idle timeout still stops all of it."
+  [{:keys [sock pid-file status-file fs-watch fs-limits upstream llm-path-prefix llm-model rw ro rx]} cmd]
+  (vec (concat ["setsid" "python3" "-I" localllm-coder-sandbox-path
+                "--sock" sock "--upstream" upstream "--listen-port" (str localllm-coder-listen-port)]
+               ;; Without both the helper refuses to start (fail closed).
+               (when llm-path-prefix ["--llm-path-prefix" llm-path-prefix])
+               (when llm-model ["--llm-model" llm-model])
+               (when pid-file ["--pid-file" pid-file])
+               (when status-file ["--status-file" status-file])
+               (mapcat #(vector "--fs-watch" %) fs-watch)
+               (when-let [{:keys [budget-bytes budget-inodes reserve-bytes reserve-inode-percent reserve-inodes]} fs-limits]
+                 ["--fs-budget-bytes" (str budget-bytes) "--fs-budget-inodes" (str budget-inodes)
+                  "--fs-reserve-bytes" (str reserve-bytes) "--fs-reserve-inode-percent" (str reserve-inode-percent)
+                  "--fs-reserve-inodes" (str (or reserve-inodes 0))])
+               (mapcat #(vector "--rw" %) rw)
+               (mapcat #(vector "--ro" %) ro)
+               (mapcat #(vector "--rx" %) rx)
+               ["--"] cmd)))
+
+(defn localllm-coder-git-common-dir [path]
+  (let [r @(p/process ["git" "-C" path "rev-parse" "--path-format=absolute" "--git-common-dir"] {:out :string :err :string})]
+    (when (zero? (:exit r)) (not-empty (str/trim (:out r))))))
+
+(defn localllm-coder-sandbox-paths
+  "Landlock rules for one run: write only the worktrees and the run-local home
+  and tmp, read the shared git dirs (so pi cannot commit or touch hooks/config)."
+  [workspace home tmp]
+  (let [paths (vec (keep :path (:repo-worktrees workspace)))
+        commons (mapv localllm-coder-git-common-dir paths)]
+    (if (some nil? commons)
+      {:ok? false :category "sandbox-git-dir-unknown"}
+      {:ok? true :rw (into paths [(str home) (str tmp)]) :ro (into ["/proc" "/sys"] (distinct (cond-> commons (:workspace-dir workspace) (conj (str (:workspace-dir workspace)))))) :rx ["/usr" "/etc"]})))
+
+;; The worktree `.git` file decides which git dir (and so which config, hooks,
+;; fsmonitor) the runner's own git commands use. pi can write the worktree, so
+;; the runner compares the file with its pre-run content and puts it back before
+;; running git outside the sandbox (spec 公開の条件 4).
+(defn localllm-coder-git-file-snapshot [workspace]
+  (into {} (for [{:keys [path]} (:repo-worktrees workspace) :when path
+                 :let [f (fs/path path ".git")]]
+             ;; spec 閉じ込め 7: only a regular file of at most 4 KiB is read.
+             [path (localllm-coder-read-small f 4096)])))
+
+(defn localllm-coder-git-file-restore!
+  "Returns the repos whose `.git` changed; each is put back first. spec 閉じ込め
+  7「成果を消さない」(2026-12-07 codex review P0): whatever stands at `.git`
+  (a directory with the model's own commits, a large file, a link) is never
+  deleted but renamed into keep-dir/tampered-git/<n>-<repo> (same volume, no
+  copy). When that rename fails nothing is put back and the entry is
+  \"preserve-failed:<repo>\": the caller then runs no git in that worktree."
+  [workspace snapshot keep-dir]
+  (vec (for [[i {:keys [repo path]}] (map-indexed vector (:repo-worktrees workspace)) :when path
+             :let [f (fs/path path ".git")
+                   before (get snapshot path)
+                   now (localllm-coder-read-small f 4096)]
+             :when (not= before now)]
+         (if (try (when (or (fs/exists? f {:nofollow-links true}) (fs/sym-link? f))
+                    (let [dest (fs/path keep-dir "tampered-git" (str i "-" (str/replace (str repo) #"[^A-Za-z0-9_.-]" "_")))]
+                      (fs/create-dirs (fs/parent dest))
+                      (java.nio.file.Files/move f dest (into-array java.nio.file.CopyOption
+                                                                   [java.nio.file.StandardCopyOption/ATOMIC_MOVE]))))
+                  true
+                  (catch Exception _ false))
+           (do (when before (spit (str f) before)) repo)
+           (str "preserve-failed:" repo)))))
+
+(defn localllm-coder-proc-stat-fields
+  "Fields after the comm of /proc/<pid>/stat (state first), or nil when the
+  process does not exist. slurp cannot read procfs files (Invalid argument)."
+  [pid]
+  (try
+    (let [stat (with-open [in (java.io.FileInputStream. (str "/proc/" pid "/stat"))] (String. (.readAllBytes in)))]
+      (str/split (str/trim (subs stat (inc (str/last-index-of stat ")")))) #"\s+"))
+    (catch java.io.FileNotFoundException _ nil)
+    ;; Reaped between open and read: the kernel answers ESRCH, i.e. gone too.
+    (catch java.io.IOException e
+      (if (re-find #"No such process" (str (.getMessage e))) nil (throw e)))))
+
+(defn localllm-coder-pid1-alive?
+  "PID 1 of the sandbox namespace (outer pid + starttime from --pid-file) is
+  still running. A zombie or a reused pid counts as gone: the kernel kills and
+  waits for every other process of the namespace before PID 1 turns zombie."
+  [pid starttime]
+  ;; Only a missing /proc entry means gone; any other read error propagates
+  ;; (the caller then reports it instead of assuming the namespace is empty).
+  (let [fields (localllm-coder-proc-stat-fields pid)]
+    (boolean (and fields (= starttime (nth fields 19 nil)) (not= "Z" (first fields))))))
+
+(defn localllm-coder-sandbox-status
+  "The helper's --status-file: nil when it is ok or missing (the helper did not
+  get that far), else {:category ...} for a capacity stop or refusal."
+  [path]
+  (let [text (try (str/trim (slurp (str path))) (catch Exception _ ""))]
+    (cond (str/starts-with? text "fs-budget-exceeded") {:category "sandbox-fs-budget-exceeded" :detail text}
+          (str/starts-with? text "fs-headroom-low") {:category "sandbox-fs-headroom-low" :detail text})))
+
+(defn localllm-coder-tail-lines
+  "BOXP-1093 spec 閉じ込め 6 (後処理): the model fills events.jsonl (up to the
+  capacity budget), so the runner, which shares one memory limit with every
+  ticket, reads at most the last max-bytes of it. The first, possibly cut,
+  line of that window is dropped."
+  [path max-bytes]
+  (try
+    (if (fs/regular-file? path {:nofollow-links true})
+      (with-open [f (java.io.RandomAccessFile. (str path) "r")]
+        (let [size (.length f)
+              start (max 0 (- size max-bytes))
+              buf (byte-array (- size start))]
+          (.seek f start)
+          (.readFully f buf)
+          (let [lines (str/split-lines (String. buf "UTF-8"))]
+            (vec (if (pos? start) (rest lines) lines)))))
+      [])
+    (catch Exception _ [])))
+
+(defn localllm-coder-truncate-file!
+  "Keeps the first max-bytes of a log the model filled (spec 閉じ込め 6)."
+  [path max-bytes]
+  (try (when (and (fs/regular-file? path {:nofollow-links true}) (> (fs/size path) max-bytes))
+         (with-open [f (java.io.RandomAccessFile. (str path) "rw")] (.setLength f max-bytes)))
+       (catch Exception _ nil)))
+
+(defn localllm-coder-await-sandbox-empty!
+  "BOXP-1093: no process of the model may outlive pi before the runner reads
+  pr.md or runs git outside the sandbox. Waits for the namespace's PID 1 to end,
+  kills it when it does not (the kernel then kills the rest) and reports
+  {:ok? false} when that cannot be confirmed. No pid file means PID 1 was never
+  started (it waits for the file before running the command)."
+  ([pid-file] (localllm-coder-await-sandbox-empty! pid-file 30000))
+  ([pid-file wait-ms]
+   (let [[pid starttime] (some-> (try (slurp (str pid-file)) (catch Exception _ nil)) str/trim (str/split #"\s+"))
+         gone? (fn [ms] (loop [left ms]
+                          (cond (not (localllm-coder-pid1-alive? pid starttime)) true
+                                (neg? left) false
+                                :else (do (Thread/sleep 100) (recur (- left 100))))))]
+     (try
+     (cond
+       (nil? pid) {:ok? true :pid1 nil}
+       (not (re-matches #"\d+" pid)) {:ok? false :category "sandbox-pid-file-invalid"}
+       (gone? wait-ms) {:ok? true :pid1 pid}
+       :else (do (when (localllm-coder-pid1-alive? pid starttime)
+                   @(p/process ["kill" "-KILL" pid] {:out :string :err :string}))
+                 (if (gone? 10000)
+                   {:ok? true :pid1 pid :killed? true}
+                   {:ok? false :category "sandbox-processes-remain" :pid1 pid})))
+     (catch Exception _ {:ok? false :category "sandbox-processes-unknown" :pid1 pid})))))
+
+(defn localllm-coder-nested-git? [path]
+  (let [r @(p/process ["find" path "-mindepth" "2" "-name" ".git" "-print" "-quit"] {:out :string :err :string})]
+    (or (not (zero? (:exit r))) (not (str/blank? (:out r))))))
+
+(defn localllm-coder-branch [ticket-id]
+  (when (and (string? ticket-id) (re-matches #"BOXP-\d+" ticket-id))
+    (str "localllm-coder/" ticket-id)))
+
+(def localllm-coder-pr-md-max-bytes 65536)
+
+(defn localllm-coder-read-pr-md
+  "pr.md from the run-local home, only as a regular, single-link file (not a
+  symlink or hard link the model could point at another file)."
+  [path]
+  (try
+    (let [f (fs/path path)
+          ok? (fn [] (and (fs/regular-file? f {:nofollow-links true})
+                          (not (fs/sym-link? f))
+                          (= 1 (fs/get-attribute f "unix:nlink" {:nofollow-links true}))
+                          (<= (fs/size f) localllm-coder-pr-md-max-bytes)))
+          file-key (fn [] (fs/get-attribute f "basic:fileKey" {:nofollow-links true}))]
+      ;; Read once through a no-follow channel; the attributes must hold before
+      ;; and after with the same inode, so the bytes used are the bytes checked.
+      (when (ok?)
+        (let [k0 (file-key)
+              bytes (with-open [ch (java.nio.file.Files/newByteChannel
+                                    f (into-array java.nio.file.OpenOption
+                                                  [java.nio.file.StandardOpenOption/READ
+                                                   java.nio.file.LinkOption/NOFOLLOW_LINKS]))]
+                      (let [buf (java.nio.ByteBuffer/allocate (inc localllm-coder-pr-md-max-bytes))]
+                        (while (and (.hasRemaining buf) (pos? (.read ch buf))))
+                        (java.util.Arrays/copyOf (.array buf) (.position buf))))]
+          (when (and (<= (alength bytes) localllm-coder-pr-md-max-bytes) (ok?) (= k0 (file-key)))
+            (String. bytes java.nio.charset.StandardCharsets/UTF_8)))))
+    (catch Exception _ nil)))
+
+(defn localllm-coder-mute-mentions [s]
+  (str/replace s #"@(?=[A-Za-z0-9])" "＠"))
+
+(defn localllm-coder-pr-text
+  "PR title/body: the model's pr.md (first line title) or a fixed fallback,
+  capped, mentions neutralised, under a runner header."
+  [ticket-id ticket-title model pr-md]
+  (let [lines (when-not (str/blank? pr-md) (str/split-lines (str/trim pr-md)))
+        model-title (some-> (first lines) (str/replace #"^#+\s*" "") str/trim not-empty)
+        title (-> (or model-title (str ticket-id ": " (or (not-empty ticket-title) "localllm-coder change") " (localllm-coder)"))
+                  (str/replace #"[\r\n\t]+" " ")
+                  localllm-coder-mute-mentions)
+        title (if (> (count title) 120) (subs title 0 120) title)
+        body (if model-title (str/trim (str/join "\n" (rest lines))) "")
+        body (localllm-coder-mute-mentions body)
+        body (if (> (count body) 20000) (str (subs body 0 20000) "\n\n(以下省略)") body)]
+    {:title title
+     :body (str "> この PR は Task Board の `localllm-coder`（ローカルモデル `" model "`）が " ticket-id
+                " の作業として作成しました。runner が固定手順で commit・push・PR 作成を行い、マージ権限はありません。"
+                "マージと本番反映は本人の確認が必要です。\n"
+                "> この経路専用の CI 起動抑止はなく、通常の必須 CI とレビューがそのまま動きます。\n\n"
+                (if (str/blank? body) "(本文はモデルから提供されませんでした。差分を確認してください。)" body)
+                "\n")}))
+
+(defn localllm-coder-ticket-title [ticket-id]
+  (try (some->> (slurp (str (ticket-path ticket-id)))
+                (re-find #"(?m)^# [A-Z]+-\d+:\s*(.+)$") second str/trim)
+       (catch Exception _ nil)))
+
+(def localllm-coder-ci-definition-paths
+  "BOXP-1093 公開の条件 7. The route never publishes a change to what judges or
+  confines it. 2026-12-07 codex review P0 (.regomark/ was missed by the list):
+  instead of naming CI files one by one the refusal is a default over three
+  classes — (1) every path with a dot-named component anywhere (.github/,
+  .regomark/, .regomark.yaml, linter and scanner configs such as
+  .shellcheckrc / .gitleaks.toml / .pre-commit-config.yaml, .gitignore),
+  (2) the fixed checker and tooling roots below (CI definition, tool pins,
+  policies, shared CI scripts, the top-level tests/ checkers, the route's own
+  jail and runner) and (3) every file the base revision's .github/ names by
+  path (see localllm-coder-ci-referenced-pathspecs), with the whole directory
+  of a referenced script. Such a change is left as the patch."
+  [":(glob)**/.*" ":(glob)**/.*/**"
+   "tfaction-root.yaml" "aqua" "policy" "scripts" "renovate.json5"
+   "tests" "docker/codex-workspace"])
+
+(def localllm-coder-ci-script-extensions #{"sh" "bash" "bb" "clj" "py" "rego" "mjs" "cjs"})
+
+(defn localllm-coder-ci-referenced-pathspecs
+  "Literal pathspecs for the repository files named by path in the base
+  revision's .github/ (workflows, actions, CI scripts). `grep-out` is the
+  output of `git grep -h -o -I -E <re> <base> -- .github` on the trusted base.
+  Only tokens that are files of the base tree (`base-files`, a set) count,
+  so fixture strings in CI tests do not refuse unrelated trees. A referenced
+  script (shell, bb, python, rego …) also refuses its directory, since it may
+  run its siblings."
+  [grep-out base-files]
+  (->> (str/split-lines (str grep-out))
+       (map str/trim)
+       (keep (fn [t]
+               (let [t (str/replace t #"^(\./)+" "")
+                     parts (str/split t #"/")]
+                 (when (and (re-matches #"[A-Za-z0-9_][A-Za-z0-9_./-]*/[A-Za-z0-9_.-]+\.[A-Za-z0-9]+" t)
+                            (not-any? #{"." ".." ""} parts)
+                            (contains? base-files t))
+                   (let [ext (second (re-matches #".*\.([A-Za-z0-9]+)" t))]
+                     (if (contains? localllm-coder-ci-script-extensions ext)
+                       (str/join "/" (butlast parts))
+                       t))))))
+       distinct
+       sort
+       (mapv #(str ":(literal)" %))))
+
+(def localllm-coder-ci-reference-regex
+  "[A-Za-z0-9_.][A-Za-z0-9_./-]*/[A-Za-z0-9_.-]+\\.[A-Za-z0-9]+")
+
+(defn localllm-coder-publish-repo!
+  "Commit, push and create/update the PR for one repo. `sh` runs a command
+  vector with options and returns {:exit :out :err}; it is injected in tests.
+  Every push targets refs/heads/<branch>; no merge / auto-merge / close."
+  [sh {:keys [repo path base default-branch branch run-dir title body commit-message]}]
+  (let [git (fn [& args] (sh (into ["git" "-C" path "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"
+                                    "-c" "core.fsmonitor=false"] args) {}))
+        gh (fn [& args] (sh (into ["gh"] args) {:dir run-dir}))
+        fail (fn [step r] {:repo repo :ok? false :category (str "publish-" step "-failed")
+                           :detail (sanitize-blocker-reason (str/trim (str (:err r))))})
+        dest (str "refs/heads/" branch)]
+    (cond
+      (or (not (re-matches #"localllm-coder/BOXP-\d+" (str branch)))
+          (str/blank? default-branch) (= branch default-branch))
+      {:repo repo :ok? false :category "publish-bad-branch"}
+      (not (re-matches #"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" (str repo)))
+      {:repo repo :ok? false :category "publish-bad-repo"}
+      :else
+      (let [add (git "add" "-A")
+            ;; The trusted base names the files its CI runs; exit 1 = no match.
+            refs (when (zero? (:exit add))
+                   (git "grep" "-h" "-o" "-I" "-E" localllm-coder-ci-reference-regex base "--" ".github"))
+            tree (when (and refs (contains? #{0 1} (:exit refs)))
+                   (git "ls-tree" "-r" "-z" "--name-only" base))
+            refs-ok? (and tree (zero? (:exit tree)))
+            ;; Exit 1 = the staged content (model commits included) differs from
+            ;; the base under a checker path; nothing is read.
+            ci (when refs-ok?
+                 (apply git "diff" "--cached" "--quiet" "--no-ext-diff" base "--"
+                        (concat localllm-coder-ci-definition-paths
+                                (localllm-coder-ci-referenced-pathspecs
+                                 (when (zero? (:exit refs)) (:out refs))
+                                 (set (str/split (str (:out tree)) #"\u0000"))))))]
+        (cond
+          (not (zero? (:exit add))) (fail "add" add)
+          (not refs-ok?) (fail "ci-check" (or tree refs))
+          (= 1 (:exit ci)) {:repo repo :ok? false :category "publish-ci-definition"
+                            :detail "changes to CI definitions, checkers or dot-named paths are left as the patch"}
+          (not (zero? (:exit ci))) (fail "ci-check" ci)
+          :else
+          (let [commit (git "commit" "--no-verify" "-q" "-m" commit-message)]
+            (if-not (zero? (:exit commit))
+              (fail "commit" commit)
+              (let [sha (str/trim (:out (git "rev-parse" "HEAD")))
+                    remote (git "ls-remote" "origin" dest)
+                    current (when (zero? (:exit remote)) (or (first (str/split (str/trim (:out remote)) #"\s+")) ""))]
+                (cond
+                  (= sha base) {:repo repo :ok? false :category "publish-nothing-committed"}
+                  (nil? current) (fail "ls-remote" remote)
+                  :else
+                  (let [push (git "push" "--no-verify" "--porcelain"
+                                  (str "--force-with-lease=" dest ":" current)
+                                  "origin" (str sha ":" dest))]
+                    (if-not (zero? (:exit push))
+                      (fail "push" push)
+                      (let [body-file (str (fs/path run-dir (str "pr-body-" (str/replace repo "/" "__") ".md")))
+                            _ (spit body-file body)
+                            listed (gh "pr" "list" "--repo" repo "--head" branch "--state" "open" "--json" "number,url" "--limit" "5")
+                            existing (when (zero? (:exit listed))
+                                       (first (try (json/parse-string (:out listed) true) (catch Exception _ nil))))]
+                        (cond
+                          (not (zero? (:exit listed))) (fail "pr-list" listed)
+                          existing
+                          (let [edit (gh "pr" "edit" (str (:number existing)) "--repo" repo "--title" title "--body-file" body-file)]
+                            (if (zero? (:exit edit))
+                              {:repo repo :ok? true :pr-url (:url existing) :updated? true :commit sha :branch branch}
+                              (fail "pr-edit" edit)))
+                          :else
+                          (let [create (gh "pr" "create" "--repo" repo "--base" default-branch "--head" branch
+                                           "--title" title "--body-file" body-file)
+                                url (re-find #"https://github\.com/[^\s]+/pull/\d+" (str (:out create)))]
+                            (if (and (zero? (:exit create)) url)
+                              {:repo repo :ok? true :pr-url url :updated? false :commit sha :branch branch}
+                              (fail "pr-create" create))))))))))))))))
+
+(defn localllm-coder-command-timeout-ms []
+  (* 1000 (env-long "CODEX_TASK_BOARD_LOCALLLM_CODER_COMMAND_TIMEOUT_SECONDS" "120")))
+
+(defn localllm-coder-sh
+  "One git / gh command of the publish. Bounded, because the publish runs while
+  this run holds the ticket guard (`localllm-coder-publish-as-owner!`)."
+  [cmd {:keys [dir]}]
+  ;; spec 閉じ込め 7: git over the model's files runs under an address-space
+  ;; limit (one pack thread so the limit holds for push).
+  (let [cmd (if (= "git" (first cmd)) (localllm-coder-limited (into ["git" "-c" "pack.threads=1"] (rest cmd))) cmd)
+        proc (p/process cmd (cond-> {:out :string :err :string
+                                     :extra-env {"GIT_TERMINAL_PROMPT" "0" "GH_PROMPT_DISABLED" "1"}}
+                              dir (assoc :dir dir)))
+        r (deref proc (localllm-coder-command-timeout-ms) ::timeout)]
+    (if (= ::timeout r)
+      (do (p/destroy-tree proc)
+          {:exit 124 :out "" :err (str "timeout: " (first cmd))})
+      r)))
+
+(defn localllm-coder-publish-as-owner!
+  "BOXP-1093: push / PR only while this run still owns the ticket lock. The check
+  and the whole publish are one ticket-guard critical section, so a runner that
+  took the lock over (after this run paused past the heartbeat timeout) cannot
+  interleave, and a run that lost its lock publishes nothing (a later rejection
+  could not take back a push). The heartbeat is refreshed before the guard is
+  released, so the publish time itself never makes the lock look stale."
+  [ticket-id lock publish-fn]
+  (let [result (atom nil)
+        owned? (call-as-lock-owner! ticket-id lock
+                                    (fn []
+                                      (reset! result (try (publish-fn)
+                                                          (finally (heartbeat-once! ticket-id lock))))))]
+    (if owned?
+      @result
+      [{:repo "*" :ok? false :category "publish-lock-lost"}])))
+
+(defn localllm-coder-publish-enabled? []
+  (not= "0" (env "CODEX_TASK_BOARD_LOCALLLM_CODER_PUBLISH" "1")))
+
+(defn localllm-coder-publish!
+  "Publish every changed repo. Returns per-repo results (skipped repos carry a
+  category). Pure decision on the inputs; side effects go through `sh`."
+  [sh {:keys [ticket-id model workspace base-sync diff-stat run-dir pr-md]}]
+  (let [branch (localllm-coder-branch ticket-id)
+        defaults (into {} (for [{:keys [repo ref]} (:bases base-sync)]
+                            [repo (some->> ref (re-find #"^refs/heads/(.+)$") second)]))
+        text (localllm-coder-pr-text ticket-id (localllm-coder-ticket-title ticket-id) model pr-md)
+        paths (into {} (keep (fn [{:keys [repo path]}] (when path [repo path])) (:repo-worktrees workspace)))]
+    (vec (for [{:keys [repo base head dirty? committed?]} diff-stat
+               :let [path (get paths repo)
+                     changed? (or committed? dirty? (not= base head))]]
+           (cond
+             (not changed?) {:repo repo :ok? false :category "publish-no-change"}
+             (localllm-coder-nested-git? path) {:repo repo :ok? false :category "nested-git-dir"}
+             :else
+             (localllm-coder-publish-repo!
+              sh {:repo repo :path path :base base :default-branch (get defaults repo)
+                  :branch branch :run-dir (str run-dir) :title (:title text) :body (:body text)
+                  :commit-message (str (:title text) "\n\nTicket: " ticket-id "\nGenerated-by: localllm-coder (" model ")\n")}))))))
+
+(defn localllm-coder-publish-message
+  "Final message: the model's PR URLs are removed; runner-made PR URLs are
+  listed. Without any PR the skip marker keeps the gate from looking for one."
+  [last-message publish patch-path]
+  (let [cleaned (str/replace (str last-message) #"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+" "[PR URL omitted]")
+        made (filter :ok? publish)
+        failed (remove :ok? publish)]
+    (str cleaned "\n"
+         (apply str (for [{:keys [repo pr-url updated?]} made]
+                      (str "localllm-coder PR (" repo ", " (if updated? "更新" "作成") "): " pr-url "\n")))
+         (apply str (for [{:keys [repo category detail]} failed]
+                      (str "localllm-coder PR 未作成 (" repo "): " category (when-not (str/blank? detail) (str " " detail)) "\n")))
+         (when (empty? made)
+           (str "差分は patch として残っています: " patch-path "\nTASK_BOARD_REVIEW_PR: none\n")))))
+
 (defn run-localllm-coder! [ticket-id action lane agent lock]
   (let [run (:run-id lock) dir (run-dir ticket-id run)
         workspace (binding [*workspace-carryover-allowed?* false] (prepare-run-workspace! ticket-id run))
@@ -6568,11 +7308,14 @@
         base-shas (localllm-coder-base-shas workspace)
         restore (localllm-coder-restore! workspace (localllm-coder-previous-patch ticket-id run))]
     (fs/create-dirs dir)
+    ;; The workspace pruner keeps this run's worktrees while they hold ignored
+    ;; files (spec 閉じ込め 7): the patch and the commit do not carry them.
+    (spit (str (fs/path dir localllm-coder-route-marker)) "")
     (spit (str prompt-path) (str (prompt-for action ticket-id lane workspace agent)
                                  (when (:restored-from restore)
                                    (str "\nThe uncommitted changes of the previous run " (:restored-from restore)
                                         " are already applied in the workspace. Continue from them.\n"))
-                                 "\nYou are a local model. Work only inside the workspace repositories. Run relevant tests. Do not git push or commit or create PRs. Do not run codex, claude, delegate.py or any other agent / cloud CLI. End with a TASK_BOARD_RESULT marker.\n"))
+                                 "\nYou are a local model. Work only inside the workspace repositories. Run relevant tests. You run in a sandbox without network (only the model endpoint) and without credentials: do not git commit, push or create PRs yourself. After you finish, the runner commits your working-tree changes, pushes them to the branch " (or (localllm-coder-branch ticket-id) "localllm-coder/<ticket>") " and creates or updates its PR (it cannot merge). Write the PR title on the first line and the PR description (Japanese: what changed and how it was tested) below it in $HOME/pr.md. $HOME and $TMPDIR (except $HOME/pr.md) are deleted after the run: keep anything worth keeping, including logs, in the workspace repositories. Do not run codex, claude, delegate.py or any other agent / cloud CLI. End with a TASK_BOARD_RESULT marker.\n"))
     (mark-run! ticket-id run :running {:action action :agent agent :lane lane :started-at started-at})
     (let [ws-check (localllm-coder-workspace-check workspace)
           readback (cond
@@ -6587,37 +7330,117 @@
                          (localllm-coder-match-model (json/parse-string (:out response) true) model)
                          {:ok? false :category "preflight-request-failed"}))
                      (catch Exception _ {:ok? false :category "preflight-request-failed"})))
+          ;; BOXP-1093: pi only runs inside the sandbox; any failure to set it
+          ;; up is a blocked run, never an unsandboxed one.
+          home (fs/path dir "coder-home") tmp (fs/path dir "coder-tmp")
+          sandbox (when (:ok? readback)
+                    (try
+                      (let [upstream (localllm-coder-upstream base-url)
+                            sandbox-models (localllm-coder-sandbox-models models-text provider)
+                            paths (do (fs/create-dirs tmp)
+                                      (localllm-coder-env! dir model sandbox-models)
+                                      (localllm-coder-sandbox-paths workspace home tmp))]
+                        (cond (not upstream) {:ok? false :category "sandbox-llm-upstream-unknown"}
+                              (not (fs/exists? localllm-coder-sandbox-path)) {:ok? false :category "sandbox-helper-missing"}
+                              (not (:ok? paths)) paths
+                              :else (assoc paths :upstream upstream :llm-model model
+                                           :llm-path-prefix (localllm-coder-llm-path-prefix base-url))))
+                      (catch Exception e {:ok? false :category (or (:category (ex-data e)) "sandbox-setup-failed")})))
+          readback (if (and (:ok? readback) (not (:ok? sandbox))) sandbox readback)
+          git-files (localllm-coder-git-file-snapshot workspace)
+          ;; Outside the model's write rules (only coder-home of the run dir is writable).
+          pid-file (fs/path dir "sandbox-pid1")
+          status-file (fs/path dir "sandbox-status")
+          _ (fs/delete-if-exists pid-file)
+          _ (fs/delete-if-exists status-file)
           execution (if (:ok? readback)
-                      (try
-                        (let [paths (keep :path (:repo-worktrees workspace))
-                              cwd (if (= 1 (count paths)) (first paths) (:workspace-dir workspace))
-                              child-env (localllm-coder-env! dir model models-text)
-                              proc (p/process (localllm-coder-args provider model)
-                                              {:dir cwd :env child-env :in (io/file (str prompt-path))
-                                               :out (io/file (str events-path)) :err (io/file (str stderr-path))})]
-                          (register-agent-process! run (:proc proc))
-                          (try (await-agent! proc [events-path stderr-path (ticket-path ticket-id)] (agent-idle-timeout-seconds))
-                               (finally (unregister-agent-process! run))))
-                        (catch Exception e (spit (str stderr-path) (.getMessage e)) {:proc {:exit 1}}))
+                      (let [sock-dir (fs/create-temp-dir {:prefix "llc-"})]
+                        (try
+                          (let [paths (keep :path (:repo-worktrees workspace))
+                                cwd (if (= 1 (count paths)) (first paths) (:workspace-dir workspace))
+                                child-env (assoc (localllm-coder-base-env (into {} (System/getenv)) (str home)) "TMPDIR" (str tmp))
+                                proc (p/process (localllm-coder-sandbox-args (assoc sandbox :sock (str (fs/path sock-dir "llm.sock"))
+                                                                                    :pid-file (str pid-file) :status-file (str status-file)
+                                                                                    :fs-watch [(str dir)] :fs-limits (localllm-coder-fs-limits))
+                                                                             (localllm-coder-args provider model))
+                                                {:dir cwd :env child-env :in (io/file (str prompt-path))
+                                                 :out (io/file (str events-path)) :err (io/file (str stderr-path))})]
+                            (register-agent-process! run (:proc proc))
+                            (try (await-agent! proc [events-path stderr-path (ticket-path ticket-id)] (agent-idle-timeout-seconds))
+                                 (finally (unregister-agent-process! run))))
+                          (catch Exception e (spit (str stderr-path) (.getMessage e)) {:proc {:exit 1}})
+                          (finally (try (fs/delete-tree sock-dir) (catch Exception _ nil)))))
                       {:proc {:exit 1}})
+          ;; Every process of the model has ended before the runner touches the
+          ;; worktree, pr.md or git again; otherwise nothing is read or published.
+          sandbox-empty (localllm-coder-await-sandbox-empty! pid-file)
+          fs-stop (when (:ok? sandbox-empty) (localllm-coder-sandbox-status status-file))
+          ;; Put back a `.git` file pi changed before any git runs outside the sandbox.
+          tampered (if (:ok? sandbox-empty)
+                     (localllm-coder-git-file-restore! workspace git-files dir)
+                     [(:category sandbox-empty)])
+          tamper-kept? (not-any? #(str/starts-with? (str %) "preserve-failed:") tampered)
           exit (get-in execution [:proc :exit])
-          parsed (localllm-coder-events (if (fs/exists? events-path) (str/split-lines (slurp (str events-path))) []))
+          parsed (localllm-coder-events (localllm-coder-tail-lines events-path 4194304))
+          ;; Logs stay bounded even when the sandbox could not be confirmed empty:
+          ;; later readers (provider limit detection) stream them line by line.
+          _ (doseq [f [events-path stderr-path]] (localllm-coder-truncate-file! f 1048576))
           fallback? (or (empty? (:models-seen parsed))
                         (boolean (some #(not= model %) (:models-seen parsed))))
-          result (localllm-coder-result exit (result-marker (:last-message parsed)) fallback?)
-          ;; Avoid a model-supplied PR URL taking precedence over the skip marker.
-          last-message (if (= "owner-acceptance" result)
-                         (str (str/replace (:last-message parsed) #"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+" "[PR URL omitted]") "\nTASK_BOARD_REVIEW_PR: none\n")
-                         (:last-message parsed))
+          ;; BOXP-1093 spec 閉じ込め 6 (後処理): once the sandbox is empty, pr.md is
+          ;; read, moved to the run dir (pr-draft.md, spec 閉じ込め 7: the draft is
+          ;; not lost when the publish stops or fails), home / tmp deleted and its
+          ;; logs cut to 1 MiB. The worktrees stay as the model left them.
+          pr-md (when (and (:ok? sandbox-empty) (not fs-stop)) (localllm-coder-read-pr-md (fs/path home "pr.md")))
+          {pr-draft-kept? :kept? home-kept? :home-kept?} (when (:ok? sandbox-empty) (localllm-coder-clean-home! home tmp dir))
           ;; No patch when the restore failed, so the next run still picks the
           ;; earlier complete patch instead of this run's partial state.
-          diff-stat (when (:ok? restore) (localllm-coder-diff! workspace base-shas patch-path))
-          cleanup (when diff-stat (localllm-coder-reset! workspace base-shas))
+          ;; spec 閉じ込め 7: bounded children write the patch; the room for it and
+          ;; for the commit was reserved before the start, so nothing is measured
+          ;; or thrown away here. A failure keeps the worktree as it is.
+          patch (when (and (:ok? restore) (:ok? sandbox-empty) (not fs-stop) tamper-kept?)
+                  (try (localllm-coder-diff! workspace base-shas patch-path)
+                       (catch Exception e {:ok? false :category "patch-failed" :detail (sanitize-blocker-reason (.getMessage e))})))
+          post-stop (when (and patch (not (:ok? patch))) (select-keys patch [:category :detail :repo]))
+          result (if (or (seq tampered) fs-stop post-stop) "blocked" (localllm-coder-result exit (result-marker (:last-message parsed)) fallback?))
+          diff-stat (when (:ok? patch) (:diff-stat patch))
+          ;; BOXP-1093: the runner, not pi, commits / pushes / opens the PR.
+          publish (when (and (= "owner-acceptance" result) diff-stat (not (:shutdown? execution))
+                             (localllm-coder-publish-enabled?))
+                    (try (localllm-coder-publish-as-owner!
+                          ticket-id lock
+                          #(localllm-coder-publish! localllm-coder-sh
+                                                    {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
+                                                     :diff-stat diff-stat :run-dir dir :pr-md pr-md}))
+                         (catch Exception e [{:repo "*" :ok? false :category "publish-failed"
+                                              :detail (sanitize-blocker-reason (.getMessage e))}])))
+          ;; Model-supplied PR URLs never stand in for the runner's own.
+          last-message (cond
+                         (not (:ok? sandbox-empty))
+                         (str (:last-message parsed) "\n" (:category sandbox-empty)
+                              ": 閉じ込めのプロセスが終わったことを確認できないため、worktree の読取・patch 作成・公開をしません。\n")
+                         fs-stop
+                         (str (:last-message parsed) "\n" (:category fs-stop) ": " (:detail fs-stop)
+                              "\n共有ボリュームの容量予算を超えた（または余裕が無い）ため閉じ込めを止め、patch 作成・公開をしません。worktree はそのまま残します: "
+                              (str/join ", " (keep :path (:repo-worktrees workspace))) "\n")
+                         post-stop
+                         (str (:last-message parsed) "\n" (:category post-stop) ": " (:repo post-stop) " " (:detail post-stop)
+                              "\npatch を上限内で作れなかったため、公開せず worktree をそのまま残します: "
+                              (str/join ", " (keep :path (:repo-worktrees workspace))) "\n")
+                         (seq tampered)
+                         (str (:last-message parsed) "\nworktree-git-tampered: " (str/join ", " tampered)
+                              " の .git が書き換えられたため、置かれていたものを " (str (fs/path dir "tampered-git"))
+                              " へ移して保全し（移せなかったものは worktree に残し patch も作りません）、公開しません。\n")
+                         (= "owner-acceptance" result)
+                         (localllm-coder-publish-message (:last-message parsed) publish (str patch-path))
+                         :else (:last-message parsed))
           finished-at (now-str)
           evidence {:model model :provider provider :base-url base-url :router-readback readback :base-sync base-sync :restore restore
                     :models-seen (:models-seen parsed) :fallback? fallback? :started-at started-at
                     :finished-at finished-at :elapsed-ms (- (System/currentTimeMillis) start-ms)
-                    :exit exit :idle-timeout? (boolean (:idle-timeout? execution)) :diff-stat diff-stat :cleanup cleanup
+                    :exit exit :idle-timeout? (boolean (:idle-timeout? execution)) :diff-stat diff-stat :pr-draft-kept? (boolean pr-draft-kept?) :home-kept? (boolean home-kept?)
+                    :sandbox (select-keys sandbox [:ok? :category :upstream]) :sandbox-empty sandbox-empty :fs-stop fs-stop :post-stop post-stop :patch-bytes (:bytes patch)
+                    :tampered tampered :publish publish
                     :patch-path (str patch-path) :result result}]
       (spit (str last-path) last-message)
       (spit (str (fs/path dir "localllm-coder.edn")) (pr-str evidence))
@@ -6626,7 +7449,9 @@
                                                 :shutdown {:owner-id (owner-id) :instance-id runner-instance-id :agent-exit-code exit :agent-stopped-at finished-at}})
         (mark-run! ticket-id run (if (= "blocked" result) :failed :succeeded)
                    {:action action :agent agent :lane lane :exit-code exit :idle-timeout? (:idle-timeout? execution)
-                    :result result :finished-at finished-at :category (:category readback)}))
+                    :result result :finished-at finished-at
+                    :category (or (:category readback) (when-not (:ok? sandbox-empty) (:category sandbox-empty)) (:category fs-stop) (:category post-stop)
+                                  (when (seq tampered) "worktree-git-tampered"))}))
       {:exit exit :result result :run-id run :dir (str dir) :last-message last-message
        :idle-timeout? (boolean (:idle-timeout? execution)) :shutdown? (boolean (:shutdown? execution))})))
 
@@ -11545,7 +12370,7 @@
       {:eligible? false :reason "within-stale-retention"}
       :else {:eligible? true})))
 
-(declare command-result one-line child-directories)
+(declare command-result one-line child-directories localllm-coder-run?)
 
 (def regenerable-components
   #{"node_modules" ".terraform" ".cpcache" "__pycache__" ".pytest_cache"
@@ -11678,6 +12503,20 @@
                                  (file-seq (fs/file root)))))))
     (catch Exception _ true)))
 
+(defn checkout-in-localllm-coder-run?
+  "BOXP-1093 spec 閉じ込め 7 (2026-12-07 codex review P0): true when `checkout`
+  lies in <workspaces>/<ticket>/<run>/ of a localllm-coder run. Unknown
+  (unresolvable path) counts as true, so the stricter rule applies."
+  [checkout]
+  (try
+    (let [ws (fs/real-path (workspaces-dir))
+          real (fs/real-path checkout)]
+      (if-not (fs/starts-with? real ws)
+        false
+        (let [[ticket run] (map str (seq (fs/relativize ws real)))]
+          (if (and ticket run) (localllm-coder-run? ticket run) true))))
+    (catch Exception _ true)))
+
 (defn inspect-ignored [checkout repo]
   ;; NUL output avoids ambiguity from quoted names and embedded newlines.
   (let [result (command-result ["git" "-C" (str checkout) "status" "--porcelain" "-z" "--ignored=matching"])]
@@ -11685,7 +12524,15 @@
       "git-error"
       (let [paths (keep #(when (str/starts-with? % "!! ") (subs % 3))
                         (str/split (:out result) #"\u0000"))
-            unknown (some #(when-not (or (ignored-allowed? %) (= studio-dist %) (= bff-dist %)) %) paths)]
+            ;; BOXP-1093 spec 閉じ込め 7 (2026-12-07 codex review P0): in a
+            ;; localllm-coder run no ignored name is known regenerable — the
+            ;; model may keep its only diagnostics under target/ or
+            ;; node_modules/ — so every ignored entry keeps the checkout, in
+            ;; every caller (done/stale prune, salvage, dist drop).
+            coder? (and (seq paths) (checkout-in-localllm-coder-run? checkout))
+            unknown (if coder?
+                      (first paths)
+                      (some #(when-not (or (ignored-allowed? %) (= studio-dist %) (= bff-dist %)) %) paths))]
         (cond
           unknown (str "ignored-unknown path=" (one-line unknown))
           :else (or (when (some #{studio-dist} paths)
@@ -11885,6 +12732,44 @@
           (swap! cache assoc k status)
           status))))
 
+(declare localllm-coder-run?)
+
+(defn localllm-coder-workspace-run
+  "[ticket run] when `dir` lies in the workspace of a localllm-coder run."
+  [dir]
+  (try
+    (let [ws (fs/real-path (workspaces-dir))
+          real (fs/real-path dir)]
+      (when (and (fs/starts-with? real ws) (not= real ws))
+        (let [[ticket run] (map str (seq (fs/relativize ws real)))]
+          (when (and ticket run (localllm-coder-run? ticket run)) [ticket run]))))
+    (catch Exception _ nil)))
+
+(defn localllm-coder-checkout-untrusted
+  "BOXP-1093 spec 閉じ込め 7「runner はモデルの git 設定で git を動かさない」
+  (2026-12-07 codex review P0): in a localllm-coder workspace a checkout is
+  trusted only when its `.git` is a small regular file (no symlink, decided
+  without running git) naming a git dir outside the runner root, i.e. one the
+  runner made in the shared clone and the sandbox cannot write (every writable
+  path of the sandbox is under the root). Anything else (a repository the model
+  created, a `.git` it replaced) carries configuration the model controls
+  (core.fsmonitor, filters, ...), so git must not run there. Returns the
+  reason, or nil when trusted."
+  [checkout]
+  (let [entry (fs/path checkout ".git")]
+    (cond
+      (fs/sym-link? entry) "git-entry-symlink"
+      (fs/directory? entry {:nofollow-links true}) "git-dir-in-workspace"
+      :else
+      (let [text (localllm-coder-read-small entry 4096)
+            [_ target] (when text (re-matches #"gitdir: (/[^\n]*)\n?" text))
+            real (when target (try (fs/real-path target) (catch Exception _ nil)))]
+        (cond
+          (nil? target) "gitfile-unreadable"
+          (or (nil? real) (not (fs/directory? real))) "gitdir-missing"
+          (fs/starts-with? real (fs/real-path (root))) "gitdir-inside-runner-root"
+          :else nil)))))
+
 (defn find-checkouts
   "Directories under `dir` that contain `.git` (file or directory), deepest
   first. Symlinks are not followed and `.git` itself is not descended into,
@@ -11904,6 +12789,15 @@
                                    (fs/directory? entry {:nofollow-links true}))]
                   (visit entry))))]
       (visit dir))
+    ;; Every pass that runs git on a run's checkouts finds them here first, so
+    ;; a localllm-coder workspace holding an untrusted checkout stops each of
+    ;; them before any git runs (callers hold or skip the run on the throw).
+    (when (localllm-coder-workspace-run dir)
+      (doseq [co @found]
+        (when-let [reason (localllm-coder-checkout-untrusted co)]
+          (throw (ex-info (str "localllm-coder-untrusted-checkout reason=" reason
+                               " path=" (one-line (str (fs/relativize dir co))))
+                          {:category "localllm-coder-untrusted-checkout"})))))
     ;; Deepest first so a nested worktree is detached before its parent goes.
     (vec (sort-by (fn [path] [(- (count (seq (fs/path path)))) (str path)]) @found))))
 
@@ -11977,6 +12871,12 @@
                :external-common-dir (when (and linked?
                                                (not (fs/starts-with? common-dir run-real)))
                                       (str common-dir))}))))))
+
+(defn localllm-coder-run?
+  "True when the run dir carries the localllm-coder route marker or evidence."
+  [ticket-id run-id]
+  (let [d (run-dir ticket-id run-id)]
+    (boolean (some #(fs/exists? (fs/path d %) {:nofollow-links true}) [localllm-coder-route-marker "localllm-coder.edn"]))))
 
 (defn safe-run-workspace-path?
   "True only when `run-path` really is <root>/workspaces/<ticket>/<run-id>."
@@ -12621,6 +13521,12 @@
                          (or (stale-process-hold run-real)
                              (outside-checkout-hold run-path (map :path checkouts))
                              (some #(inspect-ignored (:path %) (:repo %)) checkouts)))
+            ;; BOXP-1093 spec 閉じ込め 7 (2026-12-07 codex review P0): a
+            ;; localllm-coder run publishes only what `git add -A` takes, so
+            ;; its ignored files (diagnostics of the model's work) may exist only
+            ;; here; a done run is checked for them like a stale one.
+            coder-hold (when (and (= mode :done) (not held) (localllm-coder-run? ticket-id run-id))
+                         (some #(inspect-ignored (:path %) (:repo %)) checkouts))
             branch (ticket-worktree-branch ticket-id run-id)
             branch-repos (distinct (keep (fn [{:keys [external-common-dir repo]}]
                                            (when external-common-dir
@@ -12638,6 +13544,8 @@
           (hold (str (:hold held) " checkout=" (fs/relativize run-path (:path held))))
 
           stale-hold (hold stale-hold)
+
+          coder-hold (do (unsalvage!) (hold (str "localllm-coder-" coder-hold)))
 
           dry-run?
           (do
@@ -13980,6 +14888,8 @@
           (not (and (fs/directory? old {:nofollow-links true})
                     (= (fs/real-path old) (fs/path (fs/real-path old-run) "ghq/github.com" repo)))) (reject "unsafe-path")
           (fs/exists? target {:nofollow-links true}) (reject "target-exists")
+          ;; Before rehydrate runs git there (spec 閉じ込め 7).
+          (some? (reset! fallback (try (find-checkouts old) nil (catch Exception e (one-line (.getMessage e)))))) (reject @fallback)
           (some? (reset! fallback (rehydrate-checkout! old))) (reject @fallback)
           (not= [(str old)] (mapv str (find-checkouts old))) (reject "nested-checkout")
           (and *workspace-carryover-allowed?* (= :on (workspace-carryover-mode ticket-id))) (carryover-worktree! source target ticket-id run-id repo previous old-run old reject failed moved?)
@@ -16630,6 +17540,42 @@
                 (swap! failures conj label)))))
       (fs/delete-tree dir))
 
+    ;; BOXP-1093: the runner publishes (push / PR) only while this run owns the
+    ;; ticket lock, inside the ticket guard; a run that lost its lock publishes nothing,
+    ;; and a takeover attempted during the publish waits until it ends.
+    (let [dir (str (fs/create-temp-dir {:prefix "boxp1093-publish-owner"}))
+          t "TEST-PUBLISH-OWNER"
+          mine {:ticket t :run-id "old-run" :owner-id "o1" :owner-instance-id "i1" :heartbeat-at "2000-01-01T00:00:00Z"}
+          theirs (assoc mine :run-id "new-run" :owner-instance-id "i2")
+          pushes (atom [])
+          label "coder publish runs only as the lock owner, fenced against takeover"]
+      (with-redefs [root (constantly dir)]
+        (fs/create-dirs (fs/parent (lock-path t)))
+        (write-edn-file! (lock-path t) mine)
+        (let [takeover-ran (promise)
+              owned (localllm-coder-publish-as-owner!
+                     t mine
+                     (fn []
+                       ;; another runner tries to take the lock over while we publish
+                       (let [f (future (with-ticket-lock-guard t #(do (write-edn-file! (lock-path t) theirs)
+                                                                       (deliver takeover-ran (count @pushes)))))]
+                         (Thread/sleep 200)
+                         (swap! pushes conj :owned)
+                         [{:repo "o/r" :ok? true}])))
+              takeover-after (deref takeover-ran 5000 :timeout)
+              refreshed? (not= "2000-01-01T00:00:00Z" (:heartbeat-at (read-edn-file (lock-path t) nil)))
+              lost (localllm-coder-publish-as-owner! t mine (fn [] (swap! pushes conj :lost) [{:repo "o/r" :ok? true}]))]
+          (if (and (= [{:repo "o/r" :ok? true}] owned)
+                   (= 1 takeover-after)
+                   (= [:owned] @pushes)
+                   (= ["publish-lock-lost"] (mapv :category lost))
+                   (not-any? :ok? lost))
+            (println (str "PASS: " label))
+            (do (println (str "FAIL: " label " owned=" (pr-str owned) " takeover-after=" (pr-str takeover-after)
+                              " pushes=" (pr-str @pushes) " lost=" (pr-str lost) " refreshed=" refreshed?))
+                (swap! failures conj label)))))
+      (fs/delete-tree dir))
+
     ;; BOXP-737 (spec R10): the ownership check and the writes of the lifecycle
     ;; commit form one ticket-guard critical section. A takeover attempted after
     ;; the check (here: while the card moves) waits until every commit write of
@@ -17080,8 +18026,395 @@
                  (let [t (str (claude-policy-prompt "claude-opus") (fable-policy-prompt) (optional-delegation-prompt))]
                    [(str/includes? t "report blocked") (str/includes? t "whenever practical") (str/includes? t "optional for this run")]))
                [false false true]]
+              ;; BOXP-1093 (spec Projects/localllm-coder-pr-route/spec.md): expected
+              ;; values come from the spec's rules, not from the implementation.
+              ["coder sandbox args wrap pi in setsid + helper"
+               (let [a (localllm-coder-sandbox-args {:sock "/s/llm.sock" :pid-file "/r/sandbox-pid1" :upstream "h:8080" :rw ["/w"] :ro ["/g"] :rx ["/usr"]}
+                                                    (localllm-coder-args "llama.cpp" "m"))]
+                 [(take 3 a) (str/ends-with? (nth a 3) "localllm_coder_sandbox.py")
+                  (subvec a (inc (.indexOf a "--")) (+ 3 (.indexOf a "--")))
+                  (some #{"--rw"} a) (some #{"--ro"} a) (some #{"--rx"} a)
+                  (second (drop-while #(not= "--pid-file" %) a))])
+               [["setsid" "python3" "-I"] true ["pi" "-p"] "--rw" "--ro" "--rx" "/r/sandbox-pid1"]]
+              ;; spec 閉じ込め 6 (capacity): budget 2 GiB / 50k inodes, reserve = the
+              ;; disk guard soft stage (16 GiB) and min inode percent + 1.
+              ;; spec 閉じ込め 6 後処理 (BOXP-1096 案 B'): the post-processing room
+              ;; (patch max 64 MiB + commit max 256 MiB; 2x inode budget + 300) is
+              ;; part of the reserve before start, never measured afterwards.
+              ["coder fs limits defaults follow the spec"
+               (with-redefs [prune-setting (fn [_ parse] (:value (parse nil)))]
+                 (localllm-coder-fs-limits))
+               {:budget-bytes 2147483648 :budget-inodes 50000
+                :reserve-bytes (+ 17179869184 67108864 268435456) :reserve-inode-percent 4 :reserve-inodes 100300
+                :patch-max-bytes 67108864 :commit-max-bytes 268435456}]
+              ["coder sandbox args carry the capacity budget, status file and watched run dir"
+               (let [a (localllm-coder-sandbox-args {:sock "/s" :upstream "h:1" :rw ["/w"] :status-file "/r/sandbox-status" :fs-watch ["/r"]
+                                                     :fs-limits {:budget-bytes 5 :budget-inodes 6 :reserve-bytes 7 :reserve-inode-percent 8 :reserve-inodes 9}}
+                                                    ["pi"])
+                     opt (fn [k] (second (drop-while #(not= k %) a)))]
+                 (mapv opt ["--status-file" "--fs-watch" "--fs-budget-bytes" "--fs-budget-inodes" "--fs-reserve-bytes" "--fs-reserve-inode-percent" "--fs-reserve-inodes"]))
+               ["/r/sandbox-status" "/r" "5" "6" "7" "8" "9"]]
+              ["coder sandbox status: capacity stop / refusal block, ok or missing does not"
+               (let [d (str (fs/create-temp-dir)) f (str d "/st")
+                     at (fn [text] (if text (spit f text) (fs/delete-if-exists f)) (:category (localllm-coder-sandbox-status f)))]
+                 (try (mapv at ["fs-budget-exceeded /r used-bytes=9\n" "fs-headroom-low /r free-bytes=1\n" "ok\n" nil])
+                      (finally (fs/delete-tree d))))
+               ["sandbox-fs-budget-exceeded" "sandbox-fs-headroom-low" nil nil]]
+              ["coder log truncated to the cap after a capacity stop"
+               (let [d (str (fs/create-temp-dir)) f (str d "/events.jsonl")]
+                 (try (spit f (apply str (repeat 3000 "x")))
+                      (localllm-coder-truncate-file! f 1024)
+                      (fs/size f)
+                      (finally (fs/delete-tree d))))
+               1024]
+              ["coder LLM gate path prefix: base URL path without trailing slash, no query"
+               (mapv localllm-coder-llm-path-prefix ["http://h:8080/v1" "http://h:8080/v1/" "http://h:8080" "http://h/v1?x=1" "http://h/v1#f"])
+               ["/v1" "/v1" "" nil nil]]
+              ["coder sandbox args carry the LLM gate rules"
+               (let [a (localllm-coder-sandbox-args {:sock "/s" :upstream "h:1" :llm-path-prefix "/v1" :llm-model "m" :rw ["/w"]} ["pi"])
+                     opt (fn [k] (second (drop-while #(not= k %) a)))]
+                 [(opt "--llm-path-prefix") (opt "--llm-model")])
+               ["/v1" "m"]]
+              ["coder sandbox args without gate rules leave them out (the helper then refuses)"
+               (some #{"--llm-path-prefix" "--llm-model"} (localllm-coder-sandbox-args {:sock "/s" :upstream "h:1"} ["pi"]))
+               nil]
+              ["coder events read only the tail window of a log larger than memory"
+               (let [d (str (fs/create-temp-dir)) f (str d "/events.jsonl")]
+                 (try (with-open [r (java.io.RandomAccessFile. f "rw")]
+                        ;; sparse 3 GiB of NUL bytes (one cut line), then two lines
+                        (.setLength r 3221225472)
+                        (.seek r 3221225472)
+                        (.write r (.getBytes "{\"a\":1}\n{\"b\":2}\n" "UTF-8")))
+                      (localllm-coder-tail-lines f 12)
+                      (finally (fs/delete-tree d))))
+               ["{\"b\":2}"]]
+              ["coder events tail: small file read whole, missing file empty"
+               (let [d (str (fs/create-temp-dir)) f (str d "/e")]
+                 (try (spit f "x\ny\n")
+                      [(localllm-coder-tail-lines f 4194304) (localllm-coder-tail-lines (str d "/none") 10)]
+                      (finally (fs/delete-tree d))))
+               [["x" "y"] []]]
+              ["coder upstream host:port"
+               (mapv localllm-coder-upstream ["http://llama-server.local-llm.svc.cluster.local:8080/v1" "http://h/v1" "https://h/v1" "file:///x" "nonsense"])
+               ["llama-server.local-llm.svc.cluster.local:8080" "h:80" "h:443" nil nil]]
+              ["coder sandbox models point at the in-namespace forward"
+               (get-in (json/parse-string (localllm-coder-sandbox-models
+                                           (json/generate-string {"providers" {"llama.cpp" {"baseUrl" "http://h:8080/v1" "models" [{"id" "m"}]}}})
+                                           "llama.cpp"))
+                       ["providers" "llama.cpp" "baseUrl"])
+               "http://127.0.0.1:18080/v1"]
+              ["coder sandbox refuses https LLM"
+               (try (localllm-coder-sandbox-models (json/generate-string {"providers" {"p" {"baseUrl" "https://h/v1"}}}) "p") :no-error
+                    (catch Exception e (:category (ex-data e))))
+               "sandbox-llm-not-http"]
+              ["coder branch only for ticket ids"
+               (mapv localllm-coder-branch ["BOXP-12" "BOXP-1x" "../main" "main" nil])
+               ["localllm-coder/BOXP-12" nil nil nil nil]]
+              ["coder pr text from pr.md"
+               (let [t (localllm-coder-pr-text "BOXP-7" "題" "m" "# 修正 @boxp さん\n\n本文 @someone です\n")]
+                 [(:title t) (str/starts-with? (:body t) "> この PR は Task Board の `localllm-coder`（ローカルモデル `m`）が BOXP-7 の作業として作成しました。")
+                  (str/includes? (:body t) "マージと本番反映は本人の確認が必要です。")
+                  ;; spec (CD-04): no route-specific CI suppression; the normal required CI and review run
+                  (str/includes? (:body t) "skip-checks") (str/includes? (:body t) "通常の必須 CI とレビュー")
+                  (str/ends-with? (:body t) "\n\n本文 ＠someone です\n")])
+               ["修正 ＠boxp さん" true true false true true]]
+              ["coder sandbox wait: gone, never started, invalid, killed when it lingers"
+               (let [d (fs/create-temp-dir)
+                     f (fn [n c] (let [x (fs/path d n)] (when c (spit (str x) c)) x))
+                     start (fn [pid] (nth (localllm-coder-proc-stat-fields pid) 19))
+                     sleeper (p/process ["sleep" "60"])
+                     spid (.pid (:proc sleeper))
+                     r-linger (localllm-coder-await-sandbox-empty! (f "linger" (str spid " " (start spid) "\n")) 300)]
+                 [(localllm-coder-await-sandbox-empty! (f "missing" nil) 100)
+                  (:ok? (localllm-coder-await-sandbox-empty! (f "reused" "1 0\n") 100))
+                  (:category (localllm-coder-await-sandbox-empty! (f "bad" "x y\n") 100))
+                  (select-keys r-linger [:ok? :killed?]) (.isAlive (:proc sleeper))])
+               [{:ok? true :pid1 nil} true "sandbox-pid-file-invalid" {:ok? true :killed? true} false]]
+              ["coder pr text fallback and caps"
+               (let [t (localllm-coder-pr-text "BOXP-7" "票の題" "m" nil)
+                     long (localllm-coder-pr-text "BOXP-7" nil "m" (str (apply str (repeat 200 "a")) "\nb"))]
+                 [(:title t) (boolean (str/includes? (:body t) "本文はモデルから提供されませんでした")) (count (:title long))])
+               ["BOXP-7: 票の題 (localllm-coder)" true 120]]
+              ["coder pr.md read only as a single-link regular file"
+               (let [d (fs/create-temp-dir)
+                     ok (fs/path d "pr.md") _ (spit (str ok) "t\nb")
+                     secret (fs/path d "secret") _ (spit (str secret) "token")
+                     link (fs/path d "link.md") _ (fs/create-sym-link link secret)
+                     hard (fs/path d "hard.md") _ (fs/create-link hard secret)
+                     big (fs/path d "big.md") _ (spit (str big) (apply str (repeat 70000 "x")))]
+                 (mapv localllm-coder-read-pr-md [ok link hard big (fs/path d "missing.md")]))
+               ["t\nb" nil nil nil nil]]
+              ["coder .git file tamper is detected and put back"
+               (let [d (fs/create-temp-dir) a (fs/path d "a") b (fs/path d "b")
+                     _ (fs/create-dirs a) _ (fs/create-dirs b)
+                     _ (spit (str (fs/path a ".git")) "gitdir: /x/a\n")
+                     _ (spit (str (fs/path b ".git")) "gitdir: /x/b\n")
+                     ws {:repo-worktrees [{:repo "o/a" :path (str a)} {:repo "o/b" :path (str b)}]}
+                     snap (localllm-coder-git-file-snapshot ws)
+                     _ (fs/delete (fs/path b ".git"))
+                     _ (fs/create-dirs (fs/path b ".git" "hooks"))
+                     ;; the model's own repository: its only copy must survive
+                     _ (spit (str (fs/path b ".git" "hooks" "only-copy")) "commit\n")
+                     keep (fs/path d "run")
+                     tampered (localllm-coder-git-file-restore! ws snap keep)]
+                 [tampered (slurp (str (fs/path b ".git"))) (localllm-coder-git-file-restore! ws snap keep)
+                  (slurp (str (fs/path keep "tampered-git" "1-o_b" "hooks" "only-copy")))])
+               [["o/b"] "gitdir: /x/b\n" [] "commit\n"]]
+              ;; spec 閉じ込め 7: when the tampered `.git` cannot be moved aside it is
+              ;; left as it is (not deleted, not replaced) and marked preserve-failed.
+              ["coder .git tamper that cannot be preserved is left in place"
+               (let [d (fs/create-temp-dir) b (fs/path d "b")
+                     _ (fs/create-dirs b)
+                     _ (spit (str (fs/path b ".git")) "gitdir: /x/b\n")
+                     ws {:repo-worktrees [{:repo "o/b" :path (str b)}]}
+                     snap (localllm-coder-git-file-snapshot ws)
+                     _ (fs/delete (fs/path b ".git"))
+                     _ (fs/create-dirs (fs/path b ".git"))
+                     _ (spit (str (fs/path b ".git" "only-copy")) "x")
+                     ;; keep dir parent is a regular file: create-dirs fails
+                     _ (spit (str (fs/path d "blocker")) "")
+                     tampered (localllm-coder-git-file-restore! ws snap (fs/path d "blocker" "run"))]
+                 (try [tampered (slurp (str (fs/path b ".git" "only-copy")))] (finally (fs/delete-tree d))))
+               [["preserve-failed:o/b"] "x"]]
+              ;; spec 閉じ込め 7: `.git` is read only as a regular file of at most
+              ;; 4 KiB; a 3 GiB (sparse) one is not read, counts as tampering and
+              ;; is put back.
+              ["coder .git larger than 4 KiB is not read and is put back"
+               (let [d (fs/create-temp-dir) b (fs/path d "b")
+                     _ (fs/create-dirs b)
+                     _ (spit (str (fs/path b ".git")) "gitdir: /x/b\n")
+                     ws {:repo-worktrees [{:repo "o/b" :path (str b)}]}
+                     snap (localllm-coder-git-file-snapshot ws)
+                     _ (with-open [f (java.io.RandomAccessFile. (str (fs/path b ".git")) "rw")] (.setLength f 3221225472))
+                     t0 (System/currentTimeMillis)
+                     tampered (try (localllm-coder-git-file-restore! ws snap (fs/path d "run")) (catch Throwable e [:threw (.getName (class e))]))
+                     ms (- (System/currentTimeMillis) t0)]
+                 (try [tampered (slurp (str (fs/path b ".git"))) (< ms 5000)]
+                      (finally (fs/delete-tree d))))
+               [["o/b"] "gitdir: /x/b\n" true]]
+              ["coder .git snapshot reads only small regular files"
+               (let [d (fs/create-temp-dir) a (fs/path d "a") b (fs/path d "b") c (fs/path d "c")
+                     _ (doseq [x [a b c]] (fs/create-dirs x))
+                     _ (spit (str (fs/path a ".git")) "gitdir: /x/a\n")
+                     _ (spit (str (fs/path b ".git")) (apply str (repeat 5000 "x")))
+                     _ (fs/create-sym-link (fs/path c ".git") (fs/path a ".git"))]
+                 (try (vals (into (sorted-map) (localllm-coder-git-file-snapshot
+                                                {:repo-worktrees [{:repo "o/a" :path (str a)} {:repo "o/b" :path (str b)} {:repo "o/c" :path (str c)}]})))
+                      (finally (fs/delete-tree d))))
+               ["gitdir: /x/a\n" nil nil]]
+              ["coder publish never merges and pushes only the ticket branch"
+               (let [calls (atom [])
+                     sh (fn [cmd _] (swap! calls conj cmd)
+                          (cond (some #{"rev-parse"} cmd) {:exit 0 :out "abc\n"}
+                                (some #{"ls-remote"} cmd) {:exit 0 :out ""}
+                                (= ["gh" "pr" "list"] (take 3 cmd)) {:exit 0 :out "[]"}
+                                (= ["gh" "pr" "create"] (take 3 cmd)) {:exit 0 :out "https://github.com/o/r/pull/9\n"}
+                                :else {:exit 0 :out ""}))
+                     r (localllm-coder-publish-repo! sh {:repo "o/r" :path "/w" :base "base0" :default-branch "main"
+                                                         :branch "localllm-coder/BOXP-3" :run-dir (str (fs/create-temp-dir))
+                                                         :title "t" :body "b" :commit-message "t"})
+                     flat (set (mapcat identity @calls))
+                     push (first (filter #(some #{"push"} %) @calls))]
+                 [(select-keys r [:ok? :pr-url :updated?])
+                  (boolean (some #(contains? flat %) ["merge" "--auto" "close" "--admin" "-d" "--delete"]))
+                  (last push) (some #(when (str/starts-with? % "--force-with-lease=") %) push)
+                  (boolean (some #{"--no-verify"} push))
+                  (every? #(some #{"--repo"} %) (filter #(= "gh" (first %)) @calls))])
+               [{:ok? true :pr-url "https://github.com/o/r/pull/9" :updated? false} false
+                "abc:refs/heads/localllm-coder/BOXP-3" "--force-with-lease=refs/heads/localllm-coder/BOXP-3:" true true]]
+              ["coder publish updates an open PR instead of creating one"
+               (let [calls (atom [])
+                     sh (fn [cmd _] (swap! calls conj cmd)
+                          (cond (some #{"rev-parse"} cmd) {:exit 0 :out "abc\n"}
+                                (some #{"ls-remote"} cmd) {:exit 0 :out "old1\trefs/heads/localllm-coder/BOXP-3\n"}
+                                (= ["gh" "pr" "list"] (take 3 cmd)) {:exit 0 :out "[{\"number\":4,\"url\":\"https://github.com/o/r/pull/4\"}]"}
+                                :else {:exit 0 :out ""}))
+                     r (localllm-coder-publish-repo! sh {:repo "o/r" :path "/w" :base "base0" :default-branch "main"
+                                                         :branch "localllm-coder/BOXP-3" :run-dir (str (fs/create-temp-dir))
+                                                         :title "t" :body "b" :commit-message "t"})]
+                 [(select-keys r [:pr-url :updated?])
+                  (some #(when (str/starts-with? % "--force-with-lease=") %) (first (filter #(some #{"push"} %) @calls)))
+                  (mapv #(vec (take 3 %)) (filter #(= "gh" (first %)) @calls))])
+               [{:pr-url "https://github.com/o/r/pull/4" :updated? true}
+                "--force-with-lease=refs/heads/localllm-coder/BOXP-3:old1"
+                [["gh" "pr" "list"] ["gh" "pr" "edit"]]]]
+              ["coder publish stops before gh when push fails, and refuses bad branches"
+               (let [calls (atom [])
+                     sh (fn [cmd _] (swap! calls conj cmd)
+                          (cond (some #{"rev-parse"} cmd) {:exit 0 :out "abc\n"}
+                                (some #{"push"} cmd) {:exit 1 :err "rejected"}
+                                :else {:exit 0 :out ""}))
+                     base {:repo "o/r" :path "/w" :base "base0" :default-branch "main" :run-dir "/tmp"
+                           :title "t" :body "b" :commit-message "t"}
+                     r (localllm-coder-publish-repo! sh (assoc base :branch "localllm-coder/BOXP-3"))
+                     n (count @calls)]
+                 [(:category r) (some #(= "gh" (first %)) @calls)
+                  (:category (localllm-coder-publish-repo! sh (assoc base :branch "main")))
+                  (:category (localllm-coder-publish-repo! sh (assoc base :branch "localllm-coder/BOXP-3" :default-branch nil)))
+                  (:category (localllm-coder-publish-repo! sh (assoc base :branch "localllm-coder/BOXP-3" :repo "o/r;x y")))
+                  (= n (count @calls))])
+               ["publish-push-failed" nil "publish-bad-branch" "publish-bad-branch" "publish-bad-repo" true]]
+              ["coder publish skips unchanged repos and nested git dirs"
+               (let [d (fs/create-temp-dir) a (fs/path d "a") b (fs/path d "b")
+                     _ (fs/create-dirs (fs/path b "sub" ".git"))
+                     _ (fs/create-dirs a)]
+                 (mapv :category (localllm-coder-publish! (fn [& _] (throw (ex-info "must not run" {})))
+                                                          {:ticket-id "BOXP-3" :model "m"
+                                                           :workspace {:repo-worktrees [{:repo "o/a" :path (str a)} {:repo "o/b" :path (str b)}]}
+                                                           :base-sync {:bases [{:repo "o/a" :ref "refs/heads/main"} {:repo "o/b" :ref "refs/heads/main"}]}
+                                                           :diff-stat [{:repo "o/a" :base "s" :head "s" :dirty? false :committed? false}
+                                                                       {:repo "o/b" :base "s" :head "s" :dirty? true :committed? false}]
+                                                           :run-dir (str d)})))
+               ["publish-no-change" "nested-git-dir"]]
+              ["coder final message lists runner PRs or the skip marker"
+               (let [ok (localllm-coder-publish-message "done https://github.com/x/y/pull/1\nTASK_BOARD_RESULT: done"
+                                                        [{:repo "o/r" :ok? true :pr-url "https://github.com/o/r/pull/9"}] "/p")
+                     none (localllm-coder-publish-message "done\nTASK_BOARD_RESULT: done" [{:repo "o/r" :ok? false :category "publish-push-failed"}] "/p")
+                     off (localllm-coder-publish-message "done\nTASK_BOARD_RESULT: done" nil "/p")]
+                 [(str/includes? ok "pull/1") (str/includes? ok "https://github.com/o/r/pull/9") (str/includes? ok "REVIEW_PR: none")
+                  (str/includes? none "publish-push-failed") (str/includes? none "TASK_BOARD_REVIEW_PR: none")
+                  (str/includes? off "TASK_BOARD_REVIEW_PR: none") (result-marker ok)])
+               [false true false true true true "done"]]
+              ["coder publish with real git pushes only localllm-coder/<ticket>"
+               (let [d (fs/create-temp-dir)
+                     g (fn [dir & args] (let [r @(p/process (into ["git" "-C" (str dir)] args) {:out :string :err :string})]
+                                          (when-not (zero? (:exit r)) (throw (ex-info (:err r) {}))) (str/trim (:out r))))
+                     origin (fs/path d "origin.git") work (fs/path d "work")
+                     _ (g d "init" "-q" "--bare" "-b" "main" (str origin))
+                     _ (g d "clone" "-q" (str origin) (str work))
+                     _ (g work "config" "user.email" "t@example.invalid") _ (g work "config" "user.name" "t")
+                     _ (spit (str (fs/path work "a.txt")) "1\n")
+                     _ (g work "add" "-A") _ (g work "commit" "-q" "-m" "init") _ (g work "push" "-q" "origin" "HEAD:main")
+                     main0 (g origin "rev-parse" "main")
+                     base (g work "rev-parse" "HEAD")
+                     gh-calls (atom [])
+                     sh (fn [cmd opts] (if (= "gh" (first cmd))
+                                         (do (swap! gh-calls conj cmd)
+                                             (cond (= "list" (nth cmd 2)) {:exit 0 :out (if (> (count @gh-calls) 2) "[{\"number\":1,\"url\":\"https://github.com/o/r/pull/1\"}]" "[]")}
+                                                   (= "create" (nth cmd 2)) {:exit 0 :out "https://github.com/o/r/pull/1\n"}
+                                                   :else {:exit 0 :out ""}))
+                                         (localllm-coder-sh cmd opts)))
+                     args {:repo "o/r" :path (str work) :base base :default-branch "main" :branch "localllm-coder/BOXP-5"
+                           :run-dir (str d) :title "t" :body "b" :commit-message "change"}
+                     _ (spit (str (fs/path work "a.txt")) "2\n")
+                     r1 (localllm-coder-publish-repo! sh args)
+                     b1 (g origin "rev-parse" "localllm-coder/BOXP-5")
+                     ;; next run: the worktree is reset to base, the patch is re-applied and extended
+                     _ (g work "reset" "-q" "--hard" base)
+                     _ (spit (str (fs/path work "a.txt")) "3\n")
+                     r2 (localllm-coder-publish-repo! sh args)
+                     b2 (g origin "rev-parse" "localllm-coder/BOXP-5")]
+                 [(:ok? r1) (:ok? r2) (:updated? r2) (= b1 (:commit r1)) (= b2 (:commit r2)) (not= b1 b2)
+                  (= main0 (g origin "rev-parse" "main")) (g origin "show" "localllm-coder/BOXP-5:a.txt")
+                  (g origin "for-each-ref" "--format=%(refname)")
+                  ;; spec (CD-04): the commit message is the runner's message, with no skip-checks trailer
+                  (:out @(p/process ["git" "-C" (str origin) "log" "-1" "--format=%B" "localllm-coder/BOXP-5"] {:out :string}))])
+               [true true true true true true true "3" "refs/heads/localllm-coder/BOXP-5\nrefs/heads/main" "change\n\n"]]
+              ;; BOXP-1093 公開の条件 7 (2026-12-07 codex review P0): the runner does not
+              ;; publish a change to the CI definition (the PR's CI runs the decision
+              ;; scripts of the merge candidate). spec 例: .github/scripts/ci-trust-decision.sh
+              ;; を変えた → push しない。docs/ だけ → 公開する。
+              ["coder publish refuses changes to the CI definition"
+               (let [d (fs/create-temp-dir)
+                     g (fn [dir & args] (let [r @(p/process (into ["git" "-C" (str dir)] args) {:out :string :err :string})]
+                                          (when-not (zero? (:exit r)) (throw (ex-info (:err r) {}))) (str/trim (:out r))))
+                     origin (fs/path d "origin.git") work (fs/path d "work")
+                     _ (g d "init" "-q" "--bare" "-b" "main" (str origin))
+                     _ (g d "clone" "-q" (str origin) (str work))
+                     _ (g work "config" "user.email" "t@example.invalid") _ (g work "config" "user.name" "t")
+                     _ (fs/create-dirs (fs/path work ".github" "scripts"))
+                     _ (spit (str (fs/path work ".github" "scripts" "ci-trust-decision.sh")) "echo privileged=false\n")
+                     _ (fs/create-dirs (fs/path work "aqua"))
+                     _ (spit (str (fs/path work "aqua" "registry.yaml")) "r\n")
+                     _ (fs/create-dirs (fs/path work "docs"))
+                     _ (spit (str (fs/path work "docs" "a.md")) "1\n")
+                     ;; the base CI names apps/x/ci/check.sh and apps/x/cases.json by path
+                     _ (fs/create-dirs (fs/path work ".github" "workflows"))
+                     _ (spit (str (fs/path work ".github" "workflows" "t.yaml"))
+                             "run: ./apps/x/ci/check.sh apps/x/cases.json && .regomark/check.sh\n")
+                     _ (fs/create-dirs (fs/path work "apps" "x" "ci"))
+                     _ (fs/create-dirs (fs/path work "apps" "x" "src"))
+                     _ (spit (str (fs/path work "apps" "x" "ci" "check.sh")) "exit 1\n")
+                     _ (spit (str (fs/path work "apps" "x" "ci" "lib.sh")) "exit 1\n")
+                     _ (spit (str (fs/path work "apps" "x" "cases.json")) "[]\n")
+                     _ (spit (str (fs/path work "apps" "x" "src" "main.js")) "1\n")
+                     _ (fs/create-dirs (fs/path work ".regomark"))
+                     _ (spit (str (fs/path work ".regomark" "check.sh")) "exit 1\n")
+                     _ (g work "add" "-A") _ (g work "commit" "-q" "-m" "init") _ (g work "push" "-q" "origin" "HEAD:main")
+                     base (g work "rev-parse" "HEAD")
+                     sh (fn [cmd opts] (if (= "gh" (first cmd))
+                                         (cond (= "list" (nth cmd 2)) {:exit 0 :out "[]"}
+                                               (= "create" (nth cmd 2)) {:exit 0 :out "https://github.com/o/r/pull/1\n"}
+                                               :else {:exit 0 :out ""})
+                                         (localllm-coder-sh cmd opts)))
+                     args {:repo "o/r" :path (str work) :base base :default-branch "main" :branch "localllm-coder/BOXP-5"
+                           :run-dir (str d) :title "t" :body "b" :commit-message "change"}
+                     try! (fn [change!]
+                            (g work "reset" "-q" "--hard" base)
+                            (change!)
+                            (let [r (localllm-coder-publish-repo! sh args)]
+                              [(:ok? r) (:category r)
+                               (g origin "for-each-ref" "--format=%(refname)" "refs/heads/localllm-coder")]))]
+                 [(try! #(spit (str (fs/path work ".github" "scripts" "ci-trust-decision.sh")) "echo privileged=true\n"))
+                  (try! #(spit (str (fs/path work ".github" "workflows.yaml")) "x\n"))
+                  (try! #(fs/delete (fs/path work "aqua" "registry.yaml")))
+                  (try! #(spit (str (fs/path work "tfaction-root.yaml")) "x\n"))
+                  ;; a model commit (not only the working tree) is checked too
+                  (try! #(do (spit (str (fs/path work ".github" "scripts" "ci-trust-decision.sh")) "exit 0\n")
+                             (g work "commit" "-qam" "model")))
+                  ;; 2026-12-07 codex review P0: the checkers the required
+                  ;; checks run from the PR (top-level tests/) and the route's own
+                  ;; jail and runner (docker/codex-workspace/) are refused as well.
+                  (try! #(do (fs/create-dirs (fs/path work "tests" "codex-workspace"))
+                             (spit (str (fs/path work "tests" "codex-workspace" "replay.bb")) "(System/exit 0)\n")))
+                  (try! #(do (fs/create-dirs (fs/path work "docker" "codex-workspace" "task-board"))
+                             (spit (str (fs/path work "docker" "codex-workspace" "task-board" "r.bb")) "x\n")))
+                  ;; 2026-12-07 codex review P0 (.regomark/): one default
+                  ;; instead of a list — any dot-named path, the checker roots
+                  ;; and what the base CI names by path (a script with its
+                  ;; directory) are refused.
+                  (try! #(spit (str (fs/path work ".regomark" "check.sh")) "exit 0\n"))
+                  (try! #(spit (str (fs/path work ".shellcheckrc")) "disable=all\n"))
+                  (try! #(do (fs/create-dirs (fs/path work "apps" "x" ".lint"))
+                             (spit (str (fs/path work "apps" "x" ".lint" "c")) "x\n")))
+                  (try! #(do (fs/create-dirs (fs/path work "policy"))
+                             (spit (str (fs/path work "policy" "a.rego")) "x\n")))
+                  (try! #(do (fs/create-dirs (fs/path work "scripts"))
+                             (spit (str (fs/path work "scripts" "lint-shell.sh")) "exit 0\n")))
+                  (try! #(spit (str (fs/path work "apps" "x" "ci" "lib.sh")) "exit 0\n"))
+                  (try! #(spit (str (fs/path work "apps" "x" "cases.json")) "[1]\n"))
+                  (try! #(spit (str (fs/path work "apps" "x" "src" "main.js")) "2\n"))
+                  (try! #(spit (str (fs/path work "docs" "a.md")) "2\n"))])
+               (into (vec (repeat 14 [false "publish-ci-definition" ""]))
+                     [[true nil "refs/heads/localllm-coder/BOXP-5"] [true nil "refs/heads/localllm-coder/BOXP-5"]])]
+              ["coder publish pathspecs from the base CI references"
+               (localllm-coder-ci-referenced-pathspecs
+                "./apps/x/ci/check.sh\napps/x/cases.json\nRUNNER_TEMP/a.js\n../etc/passwd.sh\napps/x/ci/check.sh\n.github/scripts/a.sh\ndocs/a.sh\n"
+                #{"apps/x/ci/check.sh" "apps/x/cases.json" ".github/scripts/a.sh" "docs/b.sh"})
+               [":(literal)apps/x/cases.json" ":(literal)apps/x/ci"]]
+              ["coder publish stops when the CI definition check cannot run"
+               (let [calls (atom [])
+                     sh (fn [cmd _] (swap! calls conj cmd)
+                          (cond (some #{"--quiet"} cmd) {:exit 128 :err "bad"}
+                                (some #{"rev-parse"} cmd) {:exit 0 :out "abc\n"}
+                                :else {:exit 0 :out ""}))
+                     r (localllm-coder-publish-repo! sh {:repo "o/r" :path "/w" :base "base0" :default-branch "main"
+                                                         :branch "localllm-coder/BOXP-3" :run-dir "/tmp"
+                                                         :title "t" :body "b" :commit-message "t"})]
+                 [(:category r) (boolean (some #(some #{"push" "commit"} %) @calls))])
+               ["publish-ci-check-failed" false]]
+              ["coder publish stops when the base CI references cannot be read"
+               (let [calls (atom [])
+                     sh (fn [cmd _] (swap! calls conj cmd)
+                          (cond (some #{"grep"} cmd) {:exit 128 :err "bad"}
+                                :else {:exit 0 :out ""}))
+                     r (localllm-coder-publish-repo! sh {:repo "o/r" :path "/w" :base "base0" :default-branch "main"
+                                                         :branch "localllm-coder/BOXP-3" :run-dir "/tmp"
+                                                         :title "t" :body "b" :commit-message "t"})]
+                 [(:category r) (boolean (some #(some #{"push" "commit"} %) @calls))])
+               ["publish-ci-check-failed" false]]
               ["coder args" (localllm-coder-args "llama.cpp" "m")
-               ["setsid" "pi" "-p" "--mode" "json" "--provider" "llama.cpp" "--model" "m" "--no-session" "--no-extensions" "--no-skills" "--no-mcp" "--no-prompt-templates" "--thinking" "off"]]
+               ["pi" "-p" "--mode" "json" "--provider" "llama.cpp" "--model" "m" "--no-session" "--no-extensions" "--no-skills" "--no-mcp" "--no-prompt-templates" "--thinking" "off"]]
               ["coder preflight match" (localllm-coder-match-model {:data [{:id "m" :status {:args ["--model" "/m"]} :meta {:size 42}}]} "m")
                {:ok? true :status {:args ["--model" "/m"]} :model-path "/m" :size 42}]
               ["coder preflight empty" (:ok? (localllm-coder-match-model {:data []} "m")) false]
@@ -17346,7 +18679,7 @@
                      _ (git "commit" "-qam" "model commit")
                      _ (spit (str (fs/path repo "new.txt")) "n\n")
                      patch (str (fs/path repo ".." (str (fs/file-name repo) ".patch")))
-                     [stat] (localllm-coder-diff! ws bases patch)
+                     [stat] (:diff-stat (localllm-coder-diff! ws bases patch))
                      text (slurp patch)]
                  [(:committed? stat) (boolean (re-find #"\+b" text)) (boolean (re-find #"new\.txt" text))])
                [true true true]]
@@ -17431,7 +18764,104 @@
                    (fs/create-dirs (run-dir "T-1" "20261030T000000Z-1111"))
                    (:run-id (localllm-coder-previous-patch "T-1" "20261030T000000Z-1111"))))
                "20261030T000000Z-0000"]
-              ["coder reset after patch leaves a clean checkout"
+              ;; BOXP-1093 spec 閉じ込め 7「成果を消さない」(2026-12-07 codex review P0):
+              ;; the patch is a copy, not necessarily complete, so the runner never
+              ;; puts the worktree back after a run (no reset / clean on any path).
+              ["coder runner never resets or cleans the worktree after a run"
+               (let [src (slurp localllm-coder-runner-source-path)]
+                 [(boolean (re-find #"\"clean\" \"-q\"" src))
+                  (boolean (re-find #"\"reset\" \"-q\" \"--hard\" base\]\)" src))
+                  (some? (resolve 'localllm-coder-reset!))])
+               [false false false]]
+              ;; spec 例: モデルが .gitignore に diag/ を足してテストが diag/out.txt を書く
+              ;; → patch・commit には入らないが worktree に残る。
+              ["coder patch keeps files newly ignored by the model in the worktree"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo "a.txt")) "a\n")
+                     _ (git "add" "a.txt")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ (spit (str (fs/path repo ".gitignore")) "diag/\n")
+                     _ (fs/create-dirs (fs/path repo "diag"))
+                     _ (spit (str (fs/path repo "diag" "out.txt")) "once")
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     r (localllm-coder-diff! ws bases patch)]
+                 [(:ok? r) (str/includes? (slurp patch) "out.txt") (slurp (str (fs/path repo "diag" "out.txt")))
+                  (slurp (str (fs/path repo ".gitignore")))])
+               [true false "once" "diag/\n"]]
+              ;; spec 例: 追跡外の `-`（中身 hi）→ patch に +hi を含む新規ファイル `-`。
+              ;; The patch follows the commit's rule (git add -A on a copy of the index);
+              ;; the real index is not changed.
+              ["coder patch holds an untracked file named - with its content"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo "a.txt")) "a\n")
+                     _ (git "add" "a.txt")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ (spit (str (fs/path repo "-")) "hi\n")
+                     _ (spit (str (fs/path repo "a.txt")) "b\n")
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     r (localllm-coder-diff! ws bases patch)
+                     text (slurp patch)
+                     other (str (fs/create-temp-dir))
+                     _ @(p/process ["git" "-C" other "init" "-q"])
+                     _ (spit (str (fs/path other "a.txt")) "a\n")
+                     body (str (fs/path (fs/create-temp-dir) "body.patch"))
+                     _ (spit body (str/replace-first text #"^# Repository: [^\n]*\n" ""))
+                     applied @(p/process ["git" "-C" other "apply" "--binary" body] {:out :string :err :string})]
+                 [(:ok? r) (boolean (re-find #"\n\+hi\n" text)) (:out (git "status" "--porcelain" "-uall"))
+                  (:exit applied) (when (fs/exists? (fs/path other "-")) (slurp (str (fs/path other "-")))) (slurp (str (fs/path other "a.txt")))])
+               [true true " M a.txt\n?? -\n" 0 "hi\n" "b\n"]]
+              ;; spec 例: 公開が失敗しても pr-draft.md に文案が残る。pr.md は読まずに
+              ;; run dir へ移す（通常ファイル・リンク数 1 のときだけ）。
+              ;; spec 閉じ込め 7 (2026-12-07 codex review P0): HOME is deleted only
+              ;; when the draft was moved out or there was none.
+              ["coder keeps HOME when the PR draft could not be moved"
+               (let [d (fs/create-temp-dir)
+                     case! (fn [setup]
+                             (let [home (fs/path d (str "h" (rand-int 1000000))) tmp (fs/path d (str "t" (rand-int 1000000)))
+                                   run (fs/path d (str "r" (rand-int 1000000)))]
+                               (fs/create-dirs home) (fs/create-dirs tmp) (fs/create-dirs run)
+                               (setup home tmp)
+                               (let [r (localllm-coder-clean-home! home tmp run)]
+                                 [r (fs/exists? home) (fs/exists? tmp)])))]
+                 (try [(case! (fn [h _] (spit (str (fs/path h "pr.md")) "# t\n")))
+                       (case! (fn [_ _]))
+                       (case! (fn [h _] (spit (str (fs/path h "x")) "y") (fs/create-link (fs/path h "pr.md") (fs/path h "x"))))
+                       ;; 2026-12-07 codex review P0: the draft's body in TMP behind
+                       ;; a symlink pr.md; neither HOME nor TMP is deleted.
+                       (case! (fn [h t] (spit (str (fs/path t "draft")) "# t\n") (fs/create-sym-link (fs/path h "pr.md") (fs/path t "draft"))))]
+                      (finally (fs/delete-tree d))))
+               [[{:kept? true :home-kept? false} false false]
+                [{:kept? false :home-kept? false} false false]
+                [{:kept? false :home-kept? true} true true]
+                [{:kept? false :home-kept? true} true true]]]
+              ["coder keeps the PR draft in the run dir before HOME is deleted"
+               (let [d (fs/create-temp-dir)
+                     case! (fn [setup]
+                             (let [home (fs/path d (str "h" (rand-int 1000000))) run (fs/path d (str "r" (rand-int 1000000)))]
+                               (fs/create-dirs home) (fs/create-dirs run)
+                               (setup home)
+                               (let [r (localllm-coder-keep-pr-draft! home run)
+                                     kept (fs/path run "pr-draft.md")]
+                                 [r (when (fs/exists? kept {:nofollow-links true})
+                                      (if (fs/sym-link? kept) :link (slurp (str kept))))])))]
+                 [(case! #(spit (str (fs/path % "pr.md")) "# t\nbody\n"))
+                  (case! (fn [_]))
+                  (case! #(fs/create-sym-link (fs/path % "pr.md") (fs/path d "elsewhere")))
+                  (case! #(do (spit (str (fs/path % "x")) "y") (fs/create-link (fs/path % "pr.md") (fs/path % "x"))))])
+               [[true "# t\nbody\n"] [false nil] [false nil] [false nil]]]
+              ;; spec 閉じ込め 7 (BOXP-1096 案 B'): the runner never reads model
+              ;; bytes of unknown size. The patch is written by a bounded child
+              ;; straight into the file; past the limit nothing is kept and the
+              ;; worktree stays as the model left it.
+              ["coder patch over the limit is refused and the worktree stays"
                (let [repo (str (fs/create-temp-dir))
                      git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
                      _ (git "init" "-q")
@@ -17441,16 +18871,133 @@
                      ws {:repo-worktrees [{:repo "t/r" :path repo}]}
                      bases (localllm-coder-base-shas ws)
                      _ (spit (str (fs/path repo "a.txt")) "b\n")
-                     _ (git "commit" "-qam" "model commit")
-                     model-sha (str/trim (:out (git "rev-parse" "HEAD")))
-                     _ (spit (str (fs/path repo "new.txt")) "n\n")
+                     _ (spit (str (fs/path repo "big.txt")) (apply str (repeat 200000 "y\n")))
                      patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
-                     _ (localllm-coder-diff! ws bases patch)
-                     r (localllm-coder-reset! ws bases)]
-                 [r (:out (git "status" "--porcelain")) (= (get bases repo) (str/trim (:out (git "rev-parse" "HEAD"))))
-                  (str/includes? (:out (git "log" "-g" "--format=%H" "HEAD")) model-sha)
-                  (boolean (re-find #"\+b" (slurp patch)))])
-               [[{:repo "t/r" :ok? true}] "" true false true]]
+                     r (localllm-coder-diff! ws bases patch {:patch-max-bytes 65536 :commit-max-bytes 100000000 :list-max-bytes 4194304 :max-entries 100})]
+                 ;; the child killed at the limit leaves no core dump in the worktree
+                 [(:ok? r) (:category r) (fs/exists? patch) (:out (git "status" "--porcelain" "-uall")) (slurp (str (fs/path repo "a.txt")))])
+               [false "patch-too-large" false " M a.txt\n?? big.txt\n" "b\n"]]
+              ["coder patch within the limit: size known by stat, dirty from the change list"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo "a.txt")) "a\n")
+                     _ (git "add" "a.txt")
+                     _ (git "commit" "-q" "-m" "init")
+                     clean-repo (str (fs/create-temp-dir))
+                     _ @(p/process ["git" "-C" clean-repo "init" "-q"])
+                     _ @(p/process ["git" "-C" clean-repo "-c" "user.email=t@example.invalid" "-c" "user.name=t" "commit" "-q" "--allow-empty" "-m" "init"])
+                     ws {:repo-worktrees [{:repo "t/r" :path repo} {:repo "t/clean" :path clean-repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ (spit (str (fs/path repo "a.txt")) "b\n")
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     r (localllm-coder-diff! ws bases patch)]
+                 [(:ok? r) (= (:bytes r) (fs/size patch)) (mapv (juxt :repo :dirty?) (:diff-stat r))
+                  (str/starts-with? (slurp patch) "# Repository: t/r\n")])
+               [true true [["t/r" true] ["t/clean" false]] true]]
+              ["coder change list: commit size and entry count are bounded"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo "a.txt")) "a\n")
+                     _ (git "add" "a.txt")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ (spit (str (fs/path repo "u.bin")) (apply str (repeat 2000 "z")))
+                     _ (doseq [i (range 5)] (spit (str (fs/path repo (str "f" i))) "f"))
+                     run (fn [limits] (let [patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                                            r (localllm-coder-diff! ws bases patch (merge {:patch-max-bytes 1000000 :commit-max-bytes 4000000 :list-max-bytes 4194304 :max-entries 100} limits))]
+                                        [(:category r) (fs/exists? patch)]))]
+                 [(run {:commit-max-bytes 1000}) (run {:max-entries 3}) (run {:list-max-bytes 20}) (run {})])
+               [["commit-too-large" false] ["commit-too-large" false] ["change-list-too-large" false] [nil true]]]
+              ;; spec 閉じ込め 7 (2026-12-07 codex review P0, name decoding): a
+              ;; name that is not valid UTF-8 cannot be measured (it decoded to a
+              ;; replacement character and counted 0), so the bound is unknown and
+              ;; nothing is added: no object, no patch, the file stays.
+              ["coder change list refuses names it cannot decode and writes no objects"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo "a.txt")) "a\n")
+                     _ (git "add" "a.txt")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ @(p/process ["sh" "-c" "head -c 300000 /dev/zero > \"$(printf 'bad\\377.bin')\""] {:dir repo})
+                     objects (fn [] (count (filter #(fs/regular-file? %) (file-seq (io/file repo ".git" "objects")))))
+                     before (objects)
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     r (localllm-coder-diff! ws bases patch {:patch-max-bytes 10000000 :commit-max-bytes 100000000 :list-max-bytes 4194304 :max-entries 100})]
+                 [(:ok? r) (:category r) (fs/exists? patch) (= before (objects))
+                  (str/trim (:out @(p/process ["sh" "-c" "find . -maxdepth 1 -type f -name 'bad*.bin' -size +200k | wc -l"] {:dir repo :out :string})))])
+               [false "change-list-name-undecodable" false true "1"]]
+              ["coder status entries: split as bytes, strict UTF-8, deletions marked"
+               (let [b (fn [& parts] (byte-array (mapcat #(if (string? %) (seq (.getBytes ^String % "UTF-8")) [(unchecked-byte %)]) parts)))]
+                 [(localllm-coder-status-entries (b "?? 日本.txt" 0 " D gone" 0))
+                  (localllm-coder-status-entries (b "?? x" 0xff "y" 0))
+                  (localllm-coder-status-entries (b "??x" 0))])
+               [[{:xy "??" :name "日本.txt"} {:xy " D" :name "gone"}]
+                {:error "change-list-name-undecodable"}
+                {:error "change-list-malformed"}]]
+              ;; spec 閉じ込め 7 (2026-12-07 codex review P0): the commit room counts
+              ;; allocated blocks, not logical sizes, and nothing is added (no
+              ;; object written) when it is over. 24 files of 5,000 bytes are
+              ;; 120,000 bytes but take 2 blocks each plus the 256 fan-out dirs.
+              ["coder change list counts allocated blocks and writes no objects when over"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo "a.txt")) "a\n")
+                     _ (git "add" "a.txt")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     rnd (java.util.Random. 1)
+                     _ (doseq [i (range 24)] (let [b (byte-array 5000)] (.nextBytes rnd b) (fs/write-bytes (fs/path repo (str "f" i)) b)))
+                     objects (fn [] (:out (git "count-objects")))
+                     before (objects)
+                     block (localllm-coder-block-size repo)
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     r (localllm-coder-diff! ws bases patch {:patch-max-bytes 100000000 :commit-max-bytes 150000 :list-max-bytes 4194304 :max-entries 100})
+                     ok (localllm-coder-change-list! repo (str patch ".l") {:list-max-bytes 4194304 :commit-max-bytes 100000000 :max-entries 100})]
+                 ;; + one tree block per entry and depth, + the index copy
+                 ;; and rewrite: 2 x blocks(index size + 160 x entries).
+                 [(:category r) (fs/exists? patch) (= before (objects))
+                  (= (:bytes ok) (+ (* block (+ 256 (* 24 (quot (+ 5000 5 64 block -1) block)) 24))
+                                    (* 2 block (quot (+ (fs/size (fs/path repo ".git" "index")) (* 160 24) block -1) block))))])
+               ["commit-too-large" false true true]]
+              ;; 2026-12-07 codex review P0: the commit room is one budget for the
+              ;; whole run. Two repos that each fit but together do not: the second
+              ;; is refused before its `git add` writes any object.
+              ["coder commit room is shared by every repo of the run"
+               (let [mk (fn [seed]
+                          (let [repo (str (fs/create-temp-dir))
+                                git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                                rnd (java.util.Random. seed)]
+                            (git "init" "-q") (spit (str (fs/path repo "a.txt")) "a\n") (git "add" "a.txt") (git "commit" "-q" "-m" "init")
+                            [repo git rnd]))
+                     [r1 _ rnd1] (mk 1) [r2 git2 rnd2] (mk 2)
+                     ws {:repo-worktrees [{:repo "t/r1" :path r1} {:repo "t/r2" :path r2}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ (doseq [[r rnd] [[r1 rnd1] [r2 rnd2]] i (range 10)]
+                         (let [b (byte-array 5000)] (.nextBytes rnd b) (fs/write-bytes (fs/path r (str "f" i)) b)))
+                     one (:bytes (localllm-coder-change-list! r1 (str (fs/path (fs/create-temp-dir) "l")) {:list-max-bytes 4194304 :commit-max-bytes 100000000 :max-entries 100}))
+                     before (:out (git2 "count-objects"))
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     limits {:patch-max-bytes 100000000 :list-max-bytes 4194304 :max-entries 100}
+                     over (localllm-coder-diff! ws bases patch (assoc limits :commit-max-bytes (quot (* 3 one) 2)))
+                     after (:out (git2 "count-objects"))
+                     fits (localllm-coder-diff! ws bases (str patch "2") (assoc limits :commit-max-bytes (* 3 one)))]
+                 [(:category over) (:repo over) (fs/exists? patch) (= before after) (:ok? fits)])
+               ["commit-too-large" "t/r2" false true true]]
+              ["coder previous patch over the limit is not read"
+               (let [d (fs/create-temp-dir) patch (str (fs/path d "localllm-coder.patch"))
+                     _ (with-open [f (java.io.RandomAccessFile. patch "rw")] (.setLength f 3221225472))
+                     r (try (localllm-coder-restore! {:repo-worktrees [{:repo "t/r" :path (str d)}]} {:run-id "r1" :path patch})
+                            (catch Throwable e {:threw (.getName (class e))}))]
+                 (try (select-keys r [:ok? :category]) (finally (fs/delete-tree d))))
+               {:ok? false :category "previous-patch-too-large"}]
               ["coder restore without previous patch" (localllm-coder-restore! {:repo-worktrees []} nil) {:ok? true}]
               ["coder env allowlist" (localllm-coder-base-env {"PATH" "/usr/bin" "GH_TOKEN" "x" "AWS_PROFILE" "p" "KUBECONFIG" "k" "HOME" "/home/boxp" "ANTHROPIC_API_KEY" "a"} "/run/h")
                {"PATH" "/usr/bin" "HOME" "/run/h" "PI_OFFLINE" "1" "CODEX_HOME" "/run/h/.codex" "CLAUDE_CONFIG_DIR" "/run/h/.claude"}]
