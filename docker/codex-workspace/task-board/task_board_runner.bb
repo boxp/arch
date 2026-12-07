@@ -5436,6 +5436,16 @@
   [line]
   (str/replace-first (str line) review-finding-tag-re "$1"))
 
+(defn codex-json-last-message
+  "The text of the last agent_message of `codex exec --json` output, or nil."
+  [out]
+  (last (keep (fn [line]
+                (let [e (try (json/parse-string line true) (catch Exception _ nil))]
+                  (when (and (map? e) (= "item.completed" (:type e)) (= "agent_message" (get-in e [:item :type]))
+                             (string? (get-in e [:item :text])))
+                    (get-in e [:item :text]))))
+              (str/split-lines (str out)))))
+
 (defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head base local-diff artifact-suffix]}]]
   ;; BOXP-1109: `local-diff` is an unpublished diff of `head` handed over by the
   ;; pre-push review; it is reviewed as is instead of being fetched from GitHub.
@@ -5488,8 +5498,10 @@
         started-ns (System/nanoTime)
         proc (when-not undeliverable? @(p/process (cond-> ["codex" "exec"
                                   "--json"
-                                  "--skip-git-repo-check"
-                                  "--output-last-message" (str review-path)]
+                                  "--skip-git-repo-check"]
+                           (nil? local-diff)
+                           (into ["--output-last-message" (str review-path)])
+
                            ;; BOXP-837: run inside the context bundle; permissions unchanged.
                            (:dir ctx)
                            (into ["--cd" (:dir ctx)])
@@ -5502,8 +5514,18 @@
                          {:in prompt :out :string :err :string}))
         duration-ms (quot (- (System/nanoTime) started-ns) 1000000)
         _ (when proc (record-codex-review-usage! run-dir artifact-base pr-url proc duration-ms criteria))
-        last-message (when (and proc (fs/exists? review-path))
-                       (slurp (str review-path)))
+        ;; BOXP-1109: a pre-push review (local-diff) takes its verdict from the
+        ;; codex process output held in memory, not from a file in the run
+        ;; directory the agent can write; the file is only a copy for people.
+        last-message (if (some? local-diff)
+                       (when (and proc (zero? (:exit proc)))
+                         (let [m (codex-json-last-message (:out proc))]
+                           (when (some? m)
+                             (try (spit (str review-path) m)
+                                  (catch Exception e (log! (str "pre-push review copy failed: " (.getMessage e))))))
+                           m))
+                       (when (and proc (fs/exists? review-path))
+                         (slurp (str review-path))))
         history-breakdown (review-history-breakdown history (when (and proc (zero? (:exit proc)))
                                                              (classify-codex-review last-message)))
         history-note (str " review history: 版 " (:runs history-breakdown) " / 指摘 " (:items history-breakdown)
@@ -6204,11 +6226,20 @@
   "A pre-push review passes only without P0/P1, without unverified points and
   with a judged output: what could not be verified is not sent."
   [r]
-  (if (and (:ok? r) (pos? (get-in r [:unverified :count] 0)))
+  (cond
+    (not (:ok? r)) r
+    (pos? (get-in r [:unverified :count] 0))
     (assoc r :ok? false :failure-kind :unverified
            :message (str "the review could not verify " (get-in r [:unverified :count]) " point(s) ("
                          (get-in r [:unverified :path]) "); a pre-push review that leaves points unverified is not a pass"))
-    r))
+    ;; Anything that lowers the assurance of a pass (an earlier finding judged
+    ;; unverifiable or unconfirmed, missing review history, no review context)
+    ;; is not a pass before push either.
+    (seq (:pass-notes r))
+    (assoc r :ok? false :failure-kind :unverified
+           :message (str "the review passed with reduced assurance: " (str/join "; " (:pass-notes r))
+                         "; a pre-push review is a pass only without such notes"))
+    :else r))
 
 (defn prepush-review!
   "Runs the normal codex review on an unpublished `diff` (what the push would
@@ -6321,7 +6352,15 @@
         listed (prepush-sh (into git ["rev-list" "--reverse" "--stdin"])
                            {:in (str local-sha "\n" (str/join (map #(str "^" % "\n") have)))})
         _ (when-not (zero? (:exit listed)) (refuse "git-failed" "git rev-list failed"))
-        shas (remove str/blank? (str/split-lines (:out listed)))
+        new-shas (remove str/blank? (str/split-lines (:out listed)))
+        ;; Nothing new for the destination (e.g. a new branch on commits another
+        ;; branch already published) still opens a new comparison against the
+        ;; base: its commits merge base .. head are what the review reads then.
+        shas (if (seq new-shas)
+               new-shas
+               (let [r (prepush-sh (into git ["rev-list" "--reverse" (str merge-base ".." local-sha)]))]
+                 (when-not (zero? (:exit r)) (refuse "git-failed" "git rev-list failed"))
+                 (remove str/blank? (str/split-lines (:out r)))))
         criteria (codex-review-criteria)]
     (cond
       (empty? shas)
@@ -6403,7 +6442,7 @@
                    {:ok? false :reason "bad-request"})
             tmp (str (fs/path resps (str id ".tmp-" (java.util.UUID/randomUUID))))]
         (when (re-matches #"[0-9a-f-]{36}" id)
-          (spit tmp (pr-str resp))
+          (spit tmp (pr-str (assoc resp :id id)))
           (fs/move tmp (str (fs/path resps (str id ".edn"))) {:replace-existing true :atomic-move true}))))))
 
 (defn start-prepush-review-service!
@@ -7515,8 +7554,13 @@
   "Commit, push and create/update the PR for one repo. `sh` runs a command
   vector with options and returns {:exit :out :err}; it is injected in tests.
   Every push targets refs/heads/<branch>; no merge / auto-merge / close."
-  [sh {:keys [repo path base default-branch branch run-dir title body commit-message]}]
-  (let [git (fn [& args] (sh (into ["git" "-C" path "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"
+  [sh {:keys [repo path base default-branch branch run-dir title body commit-message] :as args}]
+  ;; BOXP-1109: with :review (the pre-push review of this exact publish,
+  ;; localllm-coder-prepublish-review!), nothing is committed unless it passed and
+  ;; nothing is pushed unless the commit is the reviewed tree on the reviewed head.
+  (let [review-required? (contains? args :review)
+        review (:review args)
+        git (fn [& args] (sh (into ["git" "-C" path "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"
                                     "-c" "core.fsmonitor=false"] args) {}))
         gh (fn [& args] (sh (into ["gh"] args) {:dir run-dir}))
         fail (fn [step r] {:repo repo :ok? false :category (str "publish-" step "-failed")
@@ -7528,6 +7572,10 @@
       {:repo repo :ok? false :category "publish-bad-branch"}
       (not (re-matches #"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+" (str repo)))
       {:repo repo :ok? false :category "publish-bad-repo"}
+      (and review-required? (not (:ok? review)))
+      {:repo repo :ok? false :category "publish-review-refused"
+       :detail (sanitize-blocker-reason (str (or (some-> (:failure-kind review) name) "not reviewed")
+                                             (when-let [b (:blocking-findings review)] (str " " (:count b) " P0/P1: " (:path b)))))}
       :else
       (let [add (git "add" "-A")
             ;; The trusted base names the files its CI runs; exit 1 = no match.
@@ -7559,6 +7607,11 @@
                     current (when (zero? (:exit remote)) (or (first (str/split (str/trim (:out remote)) #"\s+")) ""))]
                 (cond
                   (= sha base) {:repo repo :ok? false :category "publish-nothing-committed"}
+                  (and review-required?
+                       (not (and (= (:tree review) (str/trim (str (:out (git "rev-parse" (str sha "^{tree}"))))))
+                                 (= (:head review) (str/trim (str (:out (git "rev-parse" (str sha "^")))))))))
+                  {:repo repo :ok? false :category "publish-review-mismatch"
+                   :detail "the commit is not the reviewed tree on the reviewed head"}
                   (nil? current) (fail "ls-remote" remote)
                   :else
                   (let [push (git "push" "--no-verify" "--porcelain"
@@ -7625,10 +7678,9 @@
 (defn localllm-coder-publish-enabled? []
   (not= "0" (env "CODEX_TASK_BOARD_LOCALLLM_CODER_PUBLISH" "1")))
 
-(defn localllm-coder-publish!
-  "Publish every changed repo. Returns per-repo results (skipped repos carry a
-  category). Pure decision on the inputs; side effects go through `sh`."
-  [sh {:keys [ticket-id model workspace base-sync diff-stat run-dir pr-md]}]
+(defn localllm-coder-publish-plan
+  "Per changed repo, the publish arguments (or a skip with its category)."
+  [{:keys [ticket-id model workspace base-sync diff-stat run-dir pr-md]}]
   (let [branch (localllm-coder-branch ticket-id)
         defaults (into {} (for [{:keys [repo ref]} (:bases base-sync)]
                             [repo (some->> ref (re-find #"^refs/heads/(.+)$") second)]))
@@ -7638,13 +7690,96 @@
                :let [path (get paths repo)
                      changed? (or committed? dirty? (not= base head))]]
            (cond
-             (not changed?) {:repo repo :ok? false :category "publish-no-change"}
-             (localllm-coder-nested-git? path) {:repo repo :ok? false :category "nested-git-dir"}
+             (not changed?) {:skip {:repo repo :ok? false :category "publish-no-change"}}
+             (localllm-coder-nested-git? path) {:skip {:repo repo :ok? false :category "nested-git-dir"}}
              :else
+             {:args {:repo repo :path path :base base :default-branch (get defaults repo)
+                     :branch branch :run-dir (str run-dir) :title (:title text) :body (:body text)
+                     :commit-message (str (:title text) "\n\nTicket: " ticket-id "\nGenerated-by: localllm-coder (" model ")\n")}})))))
+
+(defn localllm-coder-publish!
+  "Publish every changed repo. Returns per-repo results (skipped repos carry a
+  category). Pure decision on the inputs; side effects go through `sh`.
+  BOXP-1109: with :reviews (repo -> pre-push review), each repo publishes only
+  what its review passed; a repo without a review is not published."
+  [sh {:keys [reviews] :as opts}]
+  (vec (for [{:keys [skip args]} (localllm-coder-publish-plan opts)]
+         (or skip
              (localllm-coder-publish-repo!
-              sh {:repo repo :path path :base base :default-branch (get defaults repo)
-                  :branch branch :run-dir (str run-dir) :title (:title text) :body (:body text)
-                  :commit-message (str (:title text) "\n\nTicket: " ticket-id "\nGenerated-by: localllm-coder (" model ")\n")}))))))
+              sh (cond-> args
+                   (contains? opts :reviews)
+                   (assoc :review (get reviews (:repo args) {:ok? false :failure-kind :not-reviewed}))))))))
+
+(defn localllm-coder-prepublish-review!
+  "BOXP-1109: the normal pre-push review of what localllm-coder-publish-repo!
+  would commit and push for `args`: the tree `git add -A` makes of the worktree
+  (worked out in a separate index, nothing committed), on the current head, with
+  the model's commits since the base, the commit message and the PR text. Runs
+  outside the ticket guard. Returns the review result with :tree and :head;
+  publish-repo! refuses a commit that is not that tree on that head."
+  [run-dir ticket-id {:keys [repo path base branch title body commit-message]}]
+  (let [index (str (fs/path run-dir (str "prepublish-index-" (java.util.UUID/randomUUID))))
+        run (fn [args & [env]]
+              (let [proc (p/process (into ["git" "-C" (str path) "-c" "core.hooksPath=/dev/null" "-c" "core.fsmonitor=false"] args)
+                                    {:out :string :err :string
+                                     :extra-env (merge {"GIT_TERMINAL_PROMPT" "0"} env)})
+                    r (deref proc 300000 ::timeout)]
+                (if (= ::timeout r) (do (p/destroy-tree proc) (refuse "git-failed" "git timed out")) r)))
+        out (fn [args & [env]]
+              (let [r (run args env)]
+                (when-not (zero? (:exit r)) (refuse "git-failed" (str "git " (first args) " failed")))
+                (:out r)))]
+    (try
+      (let [head (str/trim (out ["rev-parse" "HEAD"]))
+            ienv {"GIT_INDEX_FILE" index}
+            _ (out ["read-tree" "HEAD"] ienv)
+            _ (out ["add" "-A"] ienv)
+            tree (str/trim (out ["write-tree"] ienv))
+            shas (remove str/blank? (str/split-lines (out ["rev-list" "--reverse" (str base ".." head)])))
+            quiet ["-c" "core.quotepath=false"]
+            text (str "=== Commit message this publish creates\n" commit-message
+                      "\n=== PR title\n" title
+                      "\n=== PR body\n" body
+                      (when (seq shas)
+                        (str "\n=== Commits already on the head (published with it; oldest first)\n"
+                             (str/join "\n" (for [sha shas]
+                                                (out (concat quiet ["show" "--no-color" "--no-ext-diff" "--no-textconv"
+                                                                    "--format=commit %H%nAuthor: %an <%ae>%n%n%B" sha]))))))
+                      "\n=== Diff (base " base " .. published tree)\n"
+                      (out (concat quiet ["diff" "--no-color" "--no-ext-diff" "--no-textconv" base tree])))
+            pr (prepush-open-pr repo branch)
+            url (prepush-review-url repo (:url pr) tree)
+            started (System/nanoTime)
+            r (prepush-verdict
+               (run-codex-review! run-dir url {:ticket-id ticket-id :pr-urls [url] :head head :local-diff text
+                                               :artifact-suffix (str "-prepush-" (subs (str (java.util.UUID/randomUUID)) 0 8) "-pp")}))]
+        (prepush-log! run-dir {:kind "localllm-publish" :repo repo :head head :ok (boolean (:ok? r))
+                               :reason (some-> (:failure-kind r) name) :ms (quot (- (System/nanoTime) started) 1000000)})
+        (assoc r :tree tree :head head :merge-base base))
+      (catch clojure.lang.ExceptionInfo e
+        (let [{:keys [prepush-reason message]} (ex-data e)]
+          (prepush-log! run-dir {:kind "localllm-publish" :repo repo :ok false :reason (or prepush-reason "error")})
+          {:ok? false :failure-kind (keyword (or prepush-reason "error")) :message (or message (.getMessage e))}))
+      (catch Exception e
+        (prepush-log! run-dir {:kind "localllm-publish" :repo repo :ok false :reason "error"})
+        {:ok? false :failure-kind :error :message (.getMessage e)})
+      (finally (fs/delete-if-exists index)))))
+
+(defn localllm-coder-prepublish-reviews!
+  "repo -> pre-push review for every repo the publish would push."
+  [run-dir ticket-id opts]
+  (into {} (for [{:keys [args]} (localllm-coder-publish-plan opts) :when args]
+             [(:repo args) (localllm-coder-prepublish-review! run-dir ticket-id args)])))
+
+(defn record-localllm-prepublish-passes!
+  "A pushed commit that is exactly a passed review is kept for the PR gate's reuse."
+  [run-dir reviews publish]
+  (doseq [{:keys [repo ok? commit]} publish
+          :let [r (get reviews repo)]
+          :when (and ok? commit (:ok? r) (:merge-base r))]
+    (record-prepush-review! run-dir {:slug repo :head commit :merge-base (:merge-base r) :criteria (:review-criteria r)
+                                     :at (str (java.time.Instant/now))
+                                     :result (select-keys r prepush-review-kept-keys)})))
 
 (defn localllm-coder-publish-message
   "Final message: the model's PR URLs are removed; runner-made PR URLs are
@@ -7779,11 +7914,18 @@
           ;; BOXP-1093: the runner, not pi, commits / pushes / opens the PR.
           publish (when (and (= "owner-acceptance" result) diff-stat (not (:shutdown? execution))
                              (localllm-coder-publish-enabled?))
-                    (try (localllm-coder-publish-as-owner!
-                          ticket-id lock
-                          #(localllm-coder-publish! localllm-coder-sh
-                                                    {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
-                                                     :diff-stat diff-stat :run-dir dir :pr-md pr-md}))
+                    (try (let [opts {:ticket-id ticket-id :model model :workspace workspace :base-sync base-sync
+                                     :diff-stat diff-stat :run-dir dir :pr-md pr-md}
+                               ;; BOXP-1109: the normal review runs before the push,
+                               ;; outside the ticket guard (it can take minutes).
+                               reviews (when (prepush-review-enabled?)
+                                         (localllm-coder-prepublish-reviews! dir ticket-id opts))
+                               published (localllm-coder-publish-as-owner!
+                                          ticket-id lock
+                                          #(localllm-coder-publish! localllm-coder-sh
+                                                                    (cond-> opts (prepush-review-enabled?) (assoc :reviews reviews))))]
+                           (when reviews (record-localllm-prepublish-passes! dir reviews published))
+                           published)
                          (catch Exception e [{:repo "*" :ok? false :category "publish-failed"
                                               :detail (sanitize-blocker-reason (.getMessage e))}])))
           ;; Model-supplied PR URLs never stand in for the runner's own.

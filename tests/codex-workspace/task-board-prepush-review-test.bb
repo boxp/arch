@@ -39,6 +39,10 @@
              (str "#!/bin/sh\n"
                   "out=''; prev=''\n"
                   "for a in \"$@\"; do [ \"$prev\" = --output-last-message ] && out=$a; prev=$a; done\n"
+                  ;; Without --output-last-message (pre-push reviews) the verdict is
+                  ;; only in the --json events on stdout, as codex exec prints it.
+                  "if [ -z \"$out\" ]; then out=\"" dir "/last-$$.txt\"; trap 'emit' EXIT; fi\n"
+                  "emit() { [ -f \"$out\" ] && jq -Rsc '{type:\"item.completed\",item:{type:\"agent_message\",text:.}}' < \"$out\"; rm -f \"$out\"; }\n"
                   "in=\"" dir "/review-input-$$.txt\"\n"
                   "cat > \"$in\"\n"
                   "echo x >> \"" dir "/review-count\"\n"
@@ -220,6 +224,20 @@
         (is (= "" (remote-ref env dir other "refs/heads/feature")) "nothing reached the push destination")))
     (is (some? remote))))
 
+(deftest a-new-branch-on-already-published-commits-is-still-reviewed
+  ;; The destination already has the commit (another branch published it without
+  ;; this review); a new branch on it opens a new comparison against the base.
+  (let [dir (tmp) env (base-env dir) {:keys [remote work]} (repo-with-remote dir env)]
+    (sh env work "git" "checkout" "-q" "-b" "first")
+    (commit! env work "a.md" (str "draft " p0-marker "\n") "draft")
+    (sh (dissoc env "GIT_CONFIG_COUNT") work "git" "push" "-q" "origin" "first")
+    (sh env work "git" "checkout" "-q" "-b" "second")
+    (with-service env
+      (let [r (sh env work "git" "push" "origin" "second")]
+        (is (not (zero? (:exit r))) (:err r))
+        (is (= "" (remote-ref env dir remote "refs/heads/second")))
+        (is (= 1 (review-count dir)) "the base .. head diff was reviewed")))))
+
 (deftest clean-and-p2-pass-retries-are-not-reviewed-again
   (let [dir (tmp) env (base-env dir) {:keys [remote work]} (repo-with-remote dir env)]
     (with-service env
@@ -337,7 +355,25 @@
       (is (= :refuse (action ["api" "graphql" "-Fquery=@q.graphql"])))
       (is (= :refuse (action ["api" "/graphql" "-f" "query=mutation { x }"])))
       (is (= :refuse (action ["api" "repos/o/r/issues" "--input" "b.json"]))))
-    (is (= ["pr" "edit" "9" "-F" "/c.md"] (pr/replace-body-file ["pr" "edit" "9" "-Fx.md"] "/c.md" ["pr" "edit"])))))
+    (testing "the call is rebuilt from what was read; a body file is sent through stdin"
+      (is (= ["pr" "edit" "9" "--body-file" "-"] (:argv (pr/gh-decision ["pr" "edit" "9" "-Fx.md"]))))
+      (is (= ["pr" "create" "-t" "-F" "--body-file" "-"] (:argv (pr/gh-decision ["pr" "create" "-t" "-F" "-F" "b.md"])))
+          "a title that looks like a flag stays the title"))
+    (testing "allow-list: aliases, unknown commands and unread flags are refused"
+      (is (= :refuse (action ["pr" "new" "--title" "t" "--body" "x"])) "gh pr new")
+      (is (= :refuse (action ["issue" "new" "--title" "t" "--body" "x"])) "gh issue new")
+      (is (= :refuse (action ["my-alias" "x"])) "aliases and extensions")
+      (is (= :refuse (action ["label" "create" "x"])))
+      (is (= :refuse (action ["pr" "edit" "9" "--attach" "a.png"])) "attachments")
+      (is (= :refuse (action ["issue" "comment" "3" "--attach=a.png" "--body" "x"])))
+      (is (= :refuse (action ["pr" "merge" "9" "--admin" "--squash"])) "bypassing protection")
+      (is (= :refuse (action ["pr" "create" "-t" "T" "-b" "x" "--editor"]))))
+    (testing "a pr review without --approve must give its text"
+      (is (= :refuse (action ["pr" "review" "12"])) "interactive review")
+      (is (= :refuse (action ["pr" "review" "12" "--comment"])))
+      (is (= :pass (action ["pr" "review" "12" "--approve"]))))
+    (is (= :pass (action ["run" "rerun" "123" "--failed"])))
+    (is (= :pass (action ["pr" "checks" "12"])))))
 
 (deftest gh-shim-reviews-text-and-sends-the-reviewed-copy
   (let [dir (tmp) env (base-env dir) body (str (fs/path dir "pr.md"))
@@ -471,18 +507,37 @@
           (is (nil? (review-history-artifact-pr-id (str (codex-review-artifact-base pr-url) s ".md")))
               "not taken for a gate artifact of the PR"))))))
 
-(deftest run-codex-review-writes-to-the-suffixed-output-file
-  (let [outs (atom [])
-        run (str (tmp))]
+(deftest pre-push-verdict-comes-from-the-codex-output-not-a-file
+  ;; The agent can write files in the run directory: a pre-push review reads its
+  ;; verdict from the codex process output held in memory, never from a file.
+  (let [run (str (tmp))
+        cmds (atom [])
+        p0 (json/generate-string {:type "item.completed"
+                                  :item {:type "agent_message"
+                                         :text "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P0 | a.md:1 | [new:missed] synthetic blocking defect"}})]
     (with-redefs [babashka.process/process
-                  (fn [cmd & _]
-                    (when-let [o (second (drop-while #(not= "--output-last-message" %) cmd))] (swap! outs conj o))
-                    (delay {:exit 1 :out "" :err "synthetic"}))
-                  build-review-context! (fn [& _] {:error "synthetic"})]
-      (run-codex-review! run pr-url {:ticket-id "BOXP-1" :head head-a :local-diff "d" :artifact-suffix "-prepush-x1-pp"})
-      (run-codex-review! run pr-url {:ticket-id "BOXP-1" :head head-b :local-diff "d" :artifact-suffix "-prepush-x2-pp"}))
-    (is (= 2 (count @outs) (count (distinct @outs))) "two reviews of one PR never share an output file")
-    (is (every? #(str/ends-with? (str %) "-pp.md") @outs))))
+                  (fn [cmd & _] (swap! cmds conj cmd) (delay {:exit 0 :out (str "{\"type\":\"turn.started\"}\n" p0 "\n") :err ""}))
+                  build-review-context! (fn [& _] {:error "synthetic"})
+                  codex-review-criteria (fn [& _] "v1")]
+      (doseq [s ["-prepush-x1-pp" "-prepush-x2-pp"]]
+        (spit (str (fs/path run (str (codex-review-artifact-base pr-url) s ".md"))) "CODEX_REVIEW_RESULT: clean\n"))
+      (let [r1 (run-codex-review! run pr-url {:ticket-id "BOXP-1" :head head-a :local-diff "d" :artifact-suffix "-prepush-x1-pp"})
+            r2 (run-codex-review! run pr-url {:ticket-id "BOXP-1" :head head-b :local-diff "d" :artifact-suffix "-prepush-x2-pp"})]
+        (is (false? (:ok? r1)) "a clean file written beforehand does not pass")
+        (is (= :findings (:failure-kind r1)) (pr-str (select-keys r1 [:review-judgment-failure :message])))
+        (is (= :findings (:failure-kind r2)))
+        (is (not-any? #(some #{"--output-last-message"} %) @cmds) "codex is not asked to write the verdict to a file")
+        (is (str/includes? (slurp (str (fs/path run (str (codex-review-artifact-base pr-url) "-prepush-x1-pp.md")))) "P0")
+            "each review keeps its own copy for people")))))
+
+(deftest reduced-assurance-is-not-a-pass
+  (with-redefs [run-codex-review! (fn [& _] {:ok? true :reviewed-head head-a :review-criteria "v3"
+                                              :pass-notes ["過去指摘の未確認 1 件 (CODEX_REVIEW_PRIOR unverifiable/unconfirmed; x)"]})]
+    (let [run (str (tmp))
+          r (prepush-review! run {:ticket-id "BOXP-1" :slug "example/project" :pr-url pr-url
+                                  :head head-a :merge-base mb-1 :diff "d"})]
+      (is (false? (:ok? r)) "an earlier finding judged unverifiable refuses the push")
+      (is (= [] (prepush-review-records run))))))
 
 (deftest unverified-points-are-not-a-pass
   (with-redefs [run-codex-review! (fn [& _] {:ok? true :reviewed-head head-a :review-criteria "v3"
@@ -511,6 +566,77 @@
                       run-codex-review! (fn [_ url & _] (swap! ran conj url) {:ok? true :gate-results [["codex-review" "pass"]] :reviewed-head head-b})]
           (is (:ok? (review-gate! run (str "PR: " pr-url) "BOXP-1")))
           (is (= [pr-url] @ran) "a head pushed without a pre-push pass is reviewed by the gate"))))))
+
+;; ---------------------------------------------------------------------------
+;; localllm-coder: the runner's own publish goes through the same review
+
+(defn localllm-fixture []
+  (let [dir (tmp) env (base-env dir) {:keys [remote work]} (repo-with-remote dir env)
+        run (str (fs/path dir "run"))]
+    (fs/create-dirs run)
+    (doseq [[k v] [["user.name" "Test"] ["user.email" "test@example.invalid"]]]
+      (sh {} work "git" "config" k v))
+    {:dir dir :remote remote :work work :run run
+     :args {:repo "example/project" :path work :base (head-of {} work) :default-branch "main"
+            :branch "localllm-coder/BOXP-1" :run-dir run :title "Synthetic title" :body "Synthetic body"
+            :commit-message "Synthetic commit\n\nTicket: BOXP-1\n"}}))
+
+(defn localllm-sh [cmd _]
+  (if (= "gh" (first cmd))
+    (case (second (rest cmd))
+      "list" {:exit 0 :out "[]" :err ""}
+      "create" {:exit 0 :out "https://github.com/example/project/pull/1\n" :err ""}
+      {:exit 0 :out "" :err ""})
+    @(p/process cmd {:out :string :err :string})))
+
+(defmacro with-fake-review [reviewed & body]
+  `(with-redefs [prepush-open-pr (fn [& _#] nil)
+                 run-codex-review! (fn [_# _# opts#]
+                                     (swap! ~reviewed conj (:local-diff opts#))
+                                     (if (str/includes? (:local-diff opts#) p0-marker)
+                                       {:ok? false :failure-kind :findings :reviewed-head (:head opts#)}
+                                       {:ok? true :reviewed-head (:head opts#) :review-criteria "v3"
+                                        :gate-results [["codex-review" "pass"]]}))]
+     ~@body))
+
+(deftest localllm-publish-is-reviewed-before-the-push
+  (testing "a P0 in the worktree: nothing is committed or pushed"
+    (let [{:keys [dir remote work run args]} (localllm-fixture) reviewed (atom [])]
+      (spit (str (fs/path work "a.md")) (str p0-marker "\n"))
+      (with-fake-review reviewed
+        (let [review (localllm-coder-prepublish-review! run "BOXP-1" args)
+              r (localllm-coder-publish-repo! localllm-sh (assoc args :review review))]
+          (is (false? (:ok? review)))
+          (is (str/includes? (first @reviewed) "Synthetic commit") "the commit message is reviewed")
+          (is (str/includes? (first @reviewed) "Synthetic body") "the PR text is reviewed")
+          (is (= "publish-review-refused" (:category r)))
+          (is (= "" (remote-ref {} dir remote "refs/heads/localllm-coder/BOXP-1")))))))
+  (testing "a clean review: exactly the reviewed tree is pushed, and kept for the gate"
+    (let [{:keys [dir remote work run args]} (localllm-fixture) reviewed (atom [])]
+      (spit (str (fs/path work "a.md")) "clean\n")
+      (with-fake-review reviewed
+        (let [review (localllm-coder-prepublish-review! run "BOXP-1" args)
+              r (localllm-coder-publish-repo! localllm-sh (assoc args :review review))]
+          (is (:ok? review))
+          (is (:ok? r) (pr-str r))
+          (is (= (:commit r) (first (str/split (remote-ref {} dir remote "refs/heads/localllm-coder/BOXP-1") #"\s"))))
+          (is (= (:tree review) (str/trim (:out (sh {} work "git" "rev-parse" (str (:commit r) "^{tree}"))))))
+          (record-localllm-prepublish-passes! run {"example/project" review} [r])
+          (is (= [(:commit r)] (map :head (prepush-review-records run))))))))
+  (testing "the worktree changed after the review: not pushed"
+    (let [{:keys [dir remote work run args]} (localllm-fixture) reviewed (atom [])]
+      (spit (str (fs/path work "a.md")) "clean\n")
+      (with-fake-review reviewed
+        (let [review (localllm-coder-prepublish-review! run "BOXP-1" args)
+              _ (spit (str (fs/path work "a.md")) (str p0-marker "\n"))
+              r (localllm-coder-publish-repo! localllm-sh (assoc args :review review))]
+          (is (:ok? review))
+          (is (= "publish-review-mismatch" (:category r)))
+          (is (= "" (remote-ref {} dir remote "refs/heads/localllm-coder/BOXP-1")))))))
+  (testing "publish! without a review for a repo does not publish it"
+    (with-redefs [localllm-coder-publish-plan (fn [_] [{:args {:repo "example/project"}}])
+                  localllm-coder-publish-repo! (fn [_ a] (if (:ok? (:review a)) {:ok? true} {:ok? false :category "publish-review-refused"}))]
+      (is (= [{:ok? false :category "publish-review-refused"}] (localllm-coder-publish! nil {:reviews {}}))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

@@ -79,7 +79,7 @@
           (cond
             (fs/exists? resp) (let [r (try (edn/read-string (slurp (str resp))) (catch Exception _ nil))]
                                 (fs/delete-if-exists resp)
-                                (if (map? r) r {:ok? false :reason "review-answer-unreadable"}))
+                                (if (and (map? r) (= id (:id r))) r {:ok? false :reason "review-answer-unreadable"}))
             (not (service-up?)) {:ok? false :reason "review-service-stopped"}
             (> (elapsed) timeout-ms) {:ok? false :reason "review-timeout"}
             :else (do (Thread/sleep 500) (recur))))))))
@@ -129,43 +129,166 @@
 
 ;; ---------------------------------------------------------------------------
 ;; gh shim: PR / issue text goes through the same review before it is sent.
+;;
+;; Allow-list (fail-closed): only the commands and flags listed here are known.
+;; A gh command, alias (`pr new`, `gh alias set`), extension or flag that is not
+;; listed is refused, so a gh option the shim does not read (attachments,
+;; editors, templates, --fill) cannot carry unreviewed text. The real gh runs
+;; with GH_PROMPT_DISABLED, so it never asks for text in a prompt or editor.
 
-(def gated-commands
-  {["pr" "create"] {:need-title? true :need-body? true}
-   ["pr" "edit"] {}
-   ["pr" "comment"] {:need-body? true}
-   ["pr" "review"] {}
-   ["issue" "create"] {:need-title? true :need-body? true}
-   ["issue" "edit"] {}
-   ["issue" "comment"] {:need-body? true}
-   ;; A comment given to close / reopen is published as well.
-   ["pr" "close"] {}
-   ["pr" "reopen"] {}
-   ["issue" "close"] {}
-   ["issue" "reopen"] {}
-   ;; The subject / body of a merge commit becomes public history.
-   ["pr" "merge"] {}})
+(def common-flags {"--repo" :repo "-R" :repo})
 
-(def refused-commands #{["gist" "create"] ["gist" "edit"] ["release" "create"] ["release" "edit"] ["release" "upload"]})
+(defn- flags [& kvs] (merge common-flags (apply hash-map kvs)))
 
-(def undecidable-flags #{"--fill" "--fill-first" "--fill-verbose" "-f" "--web" "-w" "--editor" "-e" "--template" "-T" "--recover"})
+(def text-flags {"--title" :title "-t" :title "--body" :body "-b" :body "--body-file" :body-file "-F" :body-file})
 
-(def title-flags #{"--title" "-t" "--subject"})
-(def body-flags #{"--body" "-b"})
-;; Only for close / reopen: there --comment/-c carries the text (for pr review it is a switch).
-(def comment-flags #{"--comment" "-c"})
-(def body-file-flags #{"--body-file" "-F"})
+(def text-commands
+  "Commands that can publish text: flag -> :title | :body | :body-file | :value
+  (takes a value that is not published text) | :switch. :need lists the text a
+  call must give explicitly."
+  (let [comment-cmd {:need #{:body}
+                     :flags (flags "--body" :body "-b" :body "--body-file" :body-file "-F" :body-file
+                                   "--edit-last" :switch "--create-if-none" :switch "--yes" :switch)}]
+    {["pr" "create"] {:need #{:title :body}
+                      :flags (merge (flags "--base" :value "-B" :value "--head" :value "-H" :value
+                                           "--draft" :switch "-d" :switch "--dry-run" :switch
+                                           "--label" :value "-l" :value "--assignee" :value "-a" :value
+                                           "--reviewer" :value "-r" :value "--milestone" :value "-m" :value
+                                           "--project" :value "-p" :value "--no-maintainer-edit" :switch)
+                                    text-flags)}
+     ["pr" "edit"] {:flags (merge (flags "--base" :value "-B" :value "--milestone" :value "-m" :value
+                                         "--add-assignee" :value "--add-label" :value "--add-project" :value "--add-reviewer" :value
+                                         "--remove-assignee" :value "--remove-label" :value "--remove-project" :value
+                                         "--remove-reviewer" :value "--remove-milestone" :switch)
+                                  text-flags)}
+     ["pr" "comment"] comment-cmd
+     ;; Without --approve a review publishes text, so it must be given.
+     ["pr" "review"] {:need-unless-switch {:need #{:body} :unless #{"--approve" "-a"}}
+                      :flags (flags "--approve" :switch "-a" :switch "--comment" :switch "-c" :switch
+                                    "--request-changes" :switch "-r" :switch
+                                    "--body" :body "-b" :body "--body-file" :body-file "-F" :body-file)}
+     ["pr" "close"] {:flags (flags "--comment" :body "-c" :body "--delete-branch" :switch "-d" :switch)}
+     ["pr" "reopen"] {:flags (flags "--comment" :body "-c" :body)}
+     ;; The subject / body of a merge commit becomes public history. --admin
+     ;; (bypassing branch protection) is not listed.
+     ["pr" "merge"] {:flags (flags "--merge" :switch "-m" :switch "--rebase" :switch "-r" :switch
+                                   "--squash" :switch "-s" :switch "--delete-branch" :switch "-d" :switch
+                                   "--auto" :switch "--disable-auto" :switch "--match-head-commit" :value
+                                   "--author-email" :value "-A" :value "--subject" :title "-t" :title
+                                   "--body" :body "-b" :body "--body-file" :body-file "-F" :body-file)}
+     ["issue" "create"] {:need #{:title :body}
+                         :flags (merge (flags "--assignee" :value "-a" :value "--label" :value "-l" :value
+                                              "--milestone" :value "-m" :value "--project" :value "-p" :value
+                                              "--type" :value "--parent" :value "--blocked-by" :value "--blocking" :value)
+                                       text-flags)}
+     ["issue" "edit"] {:flags (merge (flags "--milestone" :value "-m" :value "--type" :value "--parent" :value
+                                            "--add-assignee" :value "--add-label" :value "--add-project" :value
+                                            "--add-blocked-by" :value "--add-blocking" :value "--add-sub-issue" :value
+                                            "--remove-assignee" :value "--remove-label" :value "--remove-project" :value
+                                            "--remove-blocked-by" :value "--remove-blocking" :value "--remove-sub-issue" :value
+                                            "--remove-milestone" :switch "--remove-parent" :switch "--remove-type" :switch)
+                                     text-flags)}
+     ["issue" "comment"] comment-cmd
+     ["issue" "close"] {:flags (flags "--comment" :body "-c" :body "--reason" :value "-r" :value "--duplicate-of" :value)}
+     ["issue" "reopen"] {:flags (flags "--comment" :body "-c" :body)}}))
+
+(def pass-commands
+  "Commands that publish no text (read-only, local, or CI control). :any = every
+  subcommand; a one-word command maps to #{nil}."
+  {"pr" #{"view" "list" "status" "checks" "diff" "checkout" "ready" "update-branch"}
+   "issue" #{"view" "list" "status"}
+   "repo" #{"view" "list" "clone" "set-default"}
+   "run" #{"view" "list" "watch" "download" "rerun" "cancel"}
+   "workflow" #{"view" "list"}
+   "release" #{"view" "list" "download"}
+   "label" #{"list"}
+   "cache" #{"list"}
+   "gist" #{"view" "list"}
+   "auth" #{"status"}
+   "search" :any
+   "browse" :any
+   "status" :any
+   "help" :any
+   "version" :any})
 
 (defn split-flag
   "[name inline-value] of `--name=value` (the value may span lines); [a nil] otherwise."
   [a]
   (if-let [[_ n v] (re-matches #"(?s)(--[A-Za-z0-9-]+)=(.*)" (str a))] [n v] [a nil]))
 
+(defn help-call? [args] (boolean (some #{"--help" "-h" "--version"} (take-while #(not= "--" %) args))))
+
+(defn command-of
+  "The first two command words, skipping a leading global --repo/-R and its value."
+  [args]
+  (loop [[a & more] args, words []]
+    (cond
+      (or (nil? a) (= 2 (count words))) words
+      (#{"--repo" "-R"} a) (recur (rest more) words)
+      (str/starts-with? (str a) "-") (recur more words)
+      :else (recur more (conj words a)))))
+
+(defn parse-gated
+  "Reads `args` of the gated command `cmd` as gh (pflag) reads them, with the
+  flag table of `cmd`. {:text {...} :argv [...]} where :argv is the call
+  rebuilt from what was read (the body file replaced by stdin), or {:refuse
+  reason} for anything outside the table."
+  [cmd args]
+  (let [table (:flags (text-commands cmd))
+        bad (fn [why] (throw (ex-info why {::refuse why})))
+        kind-of (fn [n] (or (table n) (bad (str "gh " (str/join " " cmd) " " n " is not a flag the pre-push review reads"))))]
+    (try
+      (loop [[a & more] args, words cmd, st {:text {} :flags [] :positional [] :switches #{}}]
+        (letfn [(take-flag [n kind inline more]
+                  (if (= :switch kind)
+                    [(-> st (update :flags conj (if inline (str n "=" inline) n)) (update :switches conj n)) more]
+                    (let [[v r] (if (some? inline) [inline more] (if (seq more) [(first more) (rest more)] (bad (str n " needs a value"))))
+                          st (case kind
+                               :title (assoc-in st [:text :title] v)
+                               :body (assoc-in st [:text :body] v)
+                               :body-file (assoc-in st [:text :body-file] v)
+                               :repo (assoc-in st [:text :repo] v)
+                               st)]
+                      [(if (= :body-file kind) st (update st :flags conj n v)) r])))]
+          (cond
+            (nil? a)
+            (let [{:keys [body body-file]} (:text st)]
+              (when (and (some? body) (some? body-file)) (bad "--body and --body-file are both given"))
+              {:text (cond-> (:text st) (or (some? body) (some? body-file)) (assoc :body? true)
+                       (some? (get-in st [:text :title])) (assoc :title? true))
+               :switches (:switches st)
+               :argv (vec (concat cmd (:positional st) (:flags st) (when (some? body-file) ["--body-file" "-"])))})
+
+            ;; The command words themselves (in order, wherever they stand).
+            (and (seq words) (= a (first words))) (recur more (rest words) st)
+            (= "--" a) (recur nil words (update st :positional into more))
+
+            (str/starts-with? (str a) "--")
+            (let [[n inline] (split-flag a)
+                  [st r] (take-flag n (kind-of n) inline more)]
+              (recur r words st))
+
+            (re-matches #"(?s)-[A-Za-z].*" (str a))
+            ;; A short cluster: -dt T, -bText, -b=Text.
+            (let [[st r] (loop [cs (seq (subs a 1)), st st]
+                           (let [n (str "-" (first cs)), k (kind-of n), tail (apply str (rest cs))]
+                             (cond
+                               (= :switch k) (cond
+                                               (str/blank? tail) [(first (take-flag n k nil nil)) more]
+                                               (str/starts-with? tail "=") [(first (take-flag n k (subs tail 1) nil)) more]
+                                               :else (recur (rest cs) (first (take-flag n k nil nil))))
+                               (str/blank? tail) (take-flag n k nil more)
+                               :else (take-flag n k (if (str/starts-with? tail "=") (subs tail 1) tail) more))))]
+              (recur r words st))
+
+            :else (recur more words (update st :positional conj a)))))
+      (catch clojure.lang.ExceptionInfo e
+        (if-let [why (::refuse (ex-data e))] {:refuse why} (throw e))))))
+
+(def api-value-shorts #{"X" "f" "F" "H" "q" "t" "p"})
+
 (defn expand-short
-  "A cluster of short flags as gh (pflag) reads it: `-dwb text` is -d -w -b text,
-  `-bText` / `-b=Text` is -b Text. `value-shorts` are the letters that take a
-  value (the rest of the cluster, or the next argument). nil when `a` is not a
-  cluster."
+  "A cluster of short flags as pflag reads it (`-Fk=@f` is -F k=@f); nil when `a` is not one."
   [a value-shorts]
   (let [a (str a)]
     (when (and (re-matches #"(?s)-[A-Za-z].+" a) (not (str/starts-with? a "--")))
@@ -178,61 +301,6 @@
                 (if (str/blank? (apply str (rest cs))) (conj out flag) (conj out flag v)))
               (recur (rest cs) (conj out flag))))
           out)))))
-
-(def text-value-shorts
-  "Short flags that take a value, per gated command (gh 2.x; -R is global). A
-  letter that is a switch in one command and takes a value in another (pr
-  review -a / -r, pr merge -m / -r / -s) is listed only where it takes one."
-  {["pr" "create"] #{"t" "b" "F" "T" "a" "B" "H" "l" "m" "p" "r"}
-   ["pr" "edit"] #{"t" "b" "F" "B"}
-   ["pr" "comment"] #{"b" "F"}
-   ["pr" "review"] #{"b" "F"}
-   ["pr" "merge"] #{"t" "b" "F" "A"}
-   ["pr" "close"] #{"c"}
-   ["pr" "reopen"] #{"c"}
-   ["issue" "create"] #{"t" "b" "F" "T" "a" "l" "m" "p"}
-   ["issue" "edit"] #{"t" "b" "F"}
-   ["issue" "comment"] #{"b" "F"}
-   ["issue" "close"] #{"c" "r"}
-   ["issue" "reopen"] #{"c"}})
-
-(defn value-shorts-of [cmd] (conj (get text-value-shorts cmd #{}) "R"))
-
-(def value-flags
-  "Flags whose value is a separate argument, so it is not taken for a command word."
-  #{"-R" "--repo" "--hostname" "-t" "--title" "-b" "--body" "-F" "--body-file" "-c" "--comment" "--subject"})
-
-(defn command-of
-  "The first two command words, skipping flags (also global flags such as
-  `gh --repo o/r pr create`) and their values."
-  [args]
-  (loop [[a & more] args, words []]
-    (cond
-      (or (nil? a) (= 2 (count words))) words
-      (str/starts-with? (str a) "-") (recur (if (and (value-flags a) (not (str/includes? (str a) "="))) (rest more) more) words)
-      :else (recur more (conj words a)))))
-
-(defn parse-text-args [args cmd]
-  (let [shorts (value-shorts-of cmd)
-        comment-text? (#{"close" "reopen"} (second cmd))]
-    (loop [[a & more] args, acc {}]
-      (if (nil? a)
-        acc
-        (if-let [expanded (expand-short a shorts)]
-          (recur (concat expanded more) acc)
-          (let [[n inline] (split-flag a)
-                take-value (fn [] (if inline [inline more] [(first more) (rest more)]))]
-            (cond
-              (= "--" a) acc
-              (undecidable-flags n) (recur more (assoc acc :undecidable n))
-              (title-flags n) (let [[v r] (take-value)] (recur r (assoc acc :title v :title? true)))
-              (or (body-flags n) (and comment-text? (comment-flags n))) (let [[v r] (take-value)] (recur r (assoc acc :body v :body? true)))
-              (body-file-flags n) (let [[v r] (take-value)] (recur r (assoc acc :body-file v :body? true)))
-              (#{"--repo" "-R"} n) (let [[v r] (take-value)] (recur r (assoc acc :repo v)))
-              ;; Some other flag spelled with its value inline: nothing to take.
-              :else (recur more acc))))))))
-
-(def api-value-shorts #{"X" "f" "F" "H" "q" "t" "p"})
 
 (defn api-write?
   "Could this gh api call write to GitHub? Fail-closed: GraphQL with a mutation,
@@ -270,33 +338,31 @@
 (defn gh-decision
   "{:action :pass|:refuse|:review ...} for gh `args` (pure; no I/O)."
   [args]
-  (let [cmd (command-of args)]
+  (let [cmd (command-of args)
+        allowed (get pass-commands (first cmd))]
     (cond
-      (refused-commands cmd) {:action :refuse :reason (str "gh " (str/join " " cmd) " publishes content the review cannot see")}
-      (and (= "api" (first cmd)) (api-write? args))
-      {:action :refuse :reason "gh api writes are not reviewed; use gh pr/issue create, edit or comment with explicit text"}
-      (gated-commands cmd)
-      (let [{:keys [need-title? need-body?]} (gated-commands cmd)
-            t (parse-text-args args cmd)]
+      (or (empty? cmd) (help-call? args)) {:action :pass}
+      (= "api" (first cmd))
+      (if (api-write? args)
+        {:action :refuse :reason "gh api writes are not reviewed; use gh pr/issue create, edit or comment with explicit text"}
+        {:action :pass})
+      (text-commands cmd)
+      (let [{:keys [need need-unless-switch]} (text-commands cmd)
+            parsed (parse-gated cmd args)
+            {:keys [text switches]} parsed
+            need (or need (when (and need-unless-switch (not-any? (:unless need-unless-switch) switches))
+                            (:need need-unless-switch)))]
         (cond
-          (:undecidable t) {:action :refuse :reason (str (:undecidable t) " leaves the text undecided; pass --title and --body/--body-file")}
-          (or (and need-title? (not (:title? t))) (and need-body? (not (:body? t))))
+          (:refuse parsed) {:action :refuse :reason (:refuse parsed)}
+          (or (and (:title need) (not (:title? text))) (and (:body need) (not (:body? text))))
           {:action :refuse :reason "the title or body is not given; pass --title and --body/--body-file"}
-          (not (or (:title? t) (:body? t))) {:action :pass}
-          :else {:action :review :cmd cmd :text t}))
-      :else {:action :pass})))
-
-(defn replace-body-file [args path cmd]
-  (loop [[a & more] args, out []]
-    (if (nil? a)
-      out
-      (let [[n inline] (split-flag a)
-            expanded (expand-short a (value-shorts-of cmd))]
-        (cond
-          (some #{"-F"} expanded) (recur (concat expanded more) out)
-          (and (body-file-flags n) inline) (recur more (conj out (str n "=" path)))
-          (body-file-flags n) (recur (rest more) (conj out n path))
-          :else (recur more (conj out a)))))))
+          (not (or (:title? text) (:body? text))) {:action :pass}
+          :else {:action :review :cmd cmd :text text :argv (:argv parsed)}))
+      (or (= :any allowed) (contains? allowed (second cmd))) {:action :pass}
+      :else {:action :refuse
+             :reason (str "gh " (str/join " " cmd) " is not a command the pre-push review knows"
+                          " (aliases, extensions and other publishing commands are refused);"
+                          " use gh pr/issue create, edit or comment with explicit --title / --body / --body-file")})))
 
 (defn real-gh []
   (or (env "CODEX_TASK_BOARD_PREPUSH_REAL_GH")
@@ -306,9 +372,11 @@
                           (str f))))
               (remove str/blank? (str/split (env "PATH" "") #":"))))))
 
+(def gh-env {"GH_PROMPT_DISABLED" "1"})
+
 (defn gh-json [args]
   (when-let [gh (real-gh)]
-    (let [proc (p/process (into [gh] args) {:out :string :err :string :extra-env {"GH_PROMPT_DISABLED" "1"}})
+    (let [proc (p/process (into [gh] args) {:out :string :err :string :extra-env gh-env})
           r (deref proc 30000 ::timeout)]
       (if (= ::timeout r)
         (do (p/destroy-tree proc) nil)
@@ -316,13 +384,12 @@
 
 (defn gh-shim! [args]
   (let [gh (real-gh)
-        d (gh-decision args)
-        exec! (fn [args] (p/exec (into [gh] args)))]
+        d (gh-decision args)]
     (when-not gh
       (eprintln "pre-push review: the real gh was not found")
       (System/exit 127))
     (case (:action d)
-      :pass (exec! args)
+      :pass (p/exec (into [gh] args) {:extra-env gh-env})
       :refuse (do (report-refusal! (str "gh " (str/join " " (command-of args))) {:reason (:reason d)})
                   (System/exit 1))
       :review
@@ -345,11 +412,11 @@
                    (catch Exception e {:reason "error" :message (.getMessage e)}))]
         (if-not (:ok? r)
           (do (report-refusal! (str "gh " (str/join " " (:cmd d))) r) (System/exit 1))
-          (exec! (if body-file
-                   (let [copy (str (fs/path (run-dir) "prepush-review" (str "sent-" (sha256 body-text) ".md")))]
-                     (spit copy body-text)
-                     (replace-body-file args copy (:cmd d)))
-                   args)))))))
+          ;; The call rebuilt from what was reviewed; a body file is sent through
+          ;; stdin, so exactly the reviewed text is published.
+          (let [proc (p/process (into [gh] (:argv d))
+                                {:in (if (some? body-file) body-text "") :out :inherit :err :inherit :extra-env gh-env})]
+            (System/exit (:exit @proc))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Bash guard (PreToolUse)
@@ -359,7 +426,9 @@
    [#"core\.hooksPath" "changing core.hooksPath removes the pre-push review"]
    [#"\bGIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)\s*=|\bunset\b[^\n;&|]*\bGIT_CONFIG_|-u\s*GIT_CONFIG_" "changing GIT_CONFIG_* removes the pre-push review"]
    [#"\bCODEX_TASK_BOARD_PREPUSH_\w*\s*=|\bunset\b[^\n;&|]*\bCODEX_TASK_BOARD_PREPUSH_|-u\s*CODEX_TASK_BOARD_PREPUSH_" "the pre-push review settings must not be changed"]
-   [#"(?:^|[\s;&|(`'\"])(?:/usr/local/bin|/usr/bin|/bin|/opt/[^\s;&|]*)/gh(?:\s|$|[;&|)])" "calling the real gh directly skips the pre-push review"]])
+   [#"(?:^|[\s;&|(`'\"])(?:/usr/local/bin|/usr/bin|/bin|/opt/[^\s;&|]*)/gh(?:\s|$|[;&|)])" "calling the real gh directly skips the pre-push review"]
+   [#"\bGH_PROMPT_DISABLED\s*=|\bunset\b[^\n;&|]*\bGH_PROMPT_DISABLED|-u\s*GH_PROMPT_DISABLED" "gh must not prompt for unreviewed text"]
+   [#"prepush-review/(?:requests|responses|service)\b" "the review service's request and answer files belong to the runner"]])
 
 (defn bypass-reason [command]
   (some (fn [[re why]] (when (re-find re (str command)) why)) bypass-patterns))
