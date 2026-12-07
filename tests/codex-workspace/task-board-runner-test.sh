@@ -4296,6 +4296,113 @@ test_prune_holds_localllm_coder_ignored() {
   done
 }
 
+# BOXP-1093 spec 閉じ込め 7 (2026-12-07 codex review P0): in a localllm-coder
+# workspace the runner never runs git in a repository whose configuration the
+# model controls (core.fsmonitor runs a command on `git status`). The pruner
+# and the worktree reuse hold such a run without running git there; a run of
+# another route and a localllm-coder run with only the runner's worktree are
+# pruned as before.
+make_fsmonitor_trap() {
+  local repo="$1" canary="$2" hook="$3"
+  printf '#!/bin/sh\ntouch %q\nexit 1\n' "${canary}" >"${hook}"
+  chmod +x "${hook}"
+  git -C "${repo}" config core.fsmonitor "${hook}"
+}
+
+test_prune_never_runs_git_in_localllm_coder_untrusted_checkout() {
+  local tmp vault state bin source known out old ws co ticket canary
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  source="${tmp}/source"
+  known="${tmp}/known-shas"
+  out="${tmp}/prune.out"
+  canary="${tmp}/canary"
+  old="20200101T000000Z-00000000-0000-0000-0000-000000000000"
+  ws="${state}/workspaces"
+  mkdir -p "${bin}" "${state}/locks"
+  make_fake_gh "${bin}"
+  make_prune_source_repo "${source}"
+  git -C "${source}" rev-parse HEAD >"${known}"
+  write_board "${vault}" ""
+  for ticket in BOXP-1211 BOXP-1212 BOXP-1213; do
+    write_prune_ticket "${vault}" "${ticket}" "done" 2020-01-01
+    co="$(add_prune_run "${state}" "${source}" "${ticket}" "${old}")"
+    mkdir -p "${state}/runs/${ticket}/${old}"
+    : >"${state}/runs/${ticket}/${old}/localllm-coder-route"
+    case "${ticket}" in
+      # A repository the model created inside its worktree.
+      BOXP-1211)
+        git init -q "${co}/sub"
+        make_fsmonitor_trap "${co}/sub" "${canary}" "${tmp}/hook-1211"
+        printf 'sub/\n' >>"$(git -C "${co}" rev-parse --git-path info/exclude)"
+        ;;
+      # The worktree's .git replaced by a repository of the model (the run
+      # ended before the runner put it back).
+      BOXP-1212)
+        rm "${co}/.git"
+        git init -q "${co}"
+        make_fsmonitor_trap "${co}" "${canary}" "${tmp}/hook-1212"
+        ;;
+      # Only the runner's worktree: pruned as before.
+      BOXP-1213) ;;
+    esac
+  done
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" 2>&1 || fail "prune failed"
+  [[ ! -e "${canary}" ]] || fail "git ran with the model's configuration"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1211/${old} reason=error localllm-coder-untrusted-checkout reason=git-dir-in-workspace path=ghq/github.com/boxp/example/sub$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1212/${old} reason=error localllm-coder-untrusted-checkout reason=git-dir-in-workspace path=ghq/github.com/boxp/example$"
+  [[ -d "${ws}/BOXP-1211/${old}/ghq/github.com/boxp/example/sub/.git" ]] || fail "nested repository removed"
+  [[ -d "${ws}/BOXP-1212/${old}/ghq/github.com/boxp/example/.git" ]] || fail "replaced .git removed"
+  [[ ! -e "${ws}/BOXP-1213/${old}" ]] || fail "expected the trusted localllm-coder run deleted"
+  # The trap is real: git status there runs the hook.
+  git -C "${ws}/BOXP-1211/${old}/ghq/github.com/boxp/example/sub" status --porcelain >/dev/null 2>&1 || true
+  [[ -e "${canary}" ]] || fail "fsmonitor trap did not fire (test is not meaningful)"
+}
+
+test_workspace_reuse_skips_localllm_coder_untrusted_checkout() {
+  local tmp source state bin old known canary kind ticket
+  for kind in nested replaced; do
+    tmp="$(mktemp -d)"
+    source="$tmp/source"
+    state="$tmp/state"
+    bin="$tmp/bin"
+    known="$tmp/known"
+    canary="$tmp/canary"
+    ticket=BOXP-998
+    mkdir -p "$bin" "$state/locks" "$tmp/proc/100"
+    ln -s / "$tmp/proc/100/cwd"
+    echo '22 1 0:21 / / rw - ext4 /dev/root rw' >"$tmp/mountinfo"
+    make_fake_gh "$bin"
+    make_prune_source_repo "$source"
+    git -C "$source" rev-parse HEAD >"$known"
+    old="$(add_prune_run "$state" "$source" "$ticket" 20200101T000000Z)"
+    mkdir -p "$state/runs/$ticket/20200101T000000Z"
+    : >"$state/runs/$ticket/20200101T000000Z/localllm-coder-route"
+    if [[ "$kind" == nested ]]; then
+      git init -q "$old/sub"
+      make_fsmonitor_trap "$old/sub" "$canary" "$tmp/hook"
+      printf 'sub/\n' >>"$(git -C "$old" rev-parse --git-path info/exclude)"
+    else
+      rm "$old/.git"
+      git init -q "$old"
+      make_fsmonitor_trap "$old" "$canary" "$tmp/hook"
+    fi
+    printf '{:run-id "20200102T000000Z"}\n' >"$state/locks/$ticket.edn"
+    PATH="$bin:$PATH" GH_FAKE_KNOWN_SHAS="$known" CODEX_TASK_BOARD_ROOT="$state" CODEX_TASK_BOARD_PRUNE_PROC_ROOT="$tmp/proc" CODEX_TASK_BOARD_PRUNE_MOUNTINFO="$tmp/mountinfo" TEST_RUNNER="$RUNNER" TEST_SOURCE="$source" bb -e '
+      (System/setProperty "babashka.file" "/tmp/load-runner.bb")
+      (load-file (System/getenv "TEST_RUNNER"))
+      (alter-var-root (var local-repo-path) (constantly (fn [_] (System/getenv "TEST_SOURCE"))))
+      (alter-var-root (var ticket-repos) (constantly (fn [_] ["boxp/example"])))
+      (let [r (first (:repo-worktrees (prepare-run-workspace! "BOXP-998" "20200102T000000Z")))]
+        (assert (nil? (:reused-from r)) (pr-str r))
+        (assert (re-find #"^localllm-coder-untrusted-checkout reason=git-dir-in-workspace" (str (:reuse-fallback r))) (pr-str r)))' || fail "reuse check failed: $kind"
+    [[ ! -e "$canary" ]] || fail "git ran with the model's configuration: $kind"
+    [[ -d "$old/.git" || -d "$old/sub/.git" ]] || fail "old run's repository removed: $kind"
+  done
+}
+
 test_prune_inspects_nested_checkouts() {
   local tmp vault state bin source known out old ws co nested ticket
   tmp="$(mktemp -d)"

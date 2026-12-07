@@ -6444,8 +6444,8 @@
       (do (p/destroy-tree proc) {:exit 124})
       {:exit (:exit r)})))
 
-(defn localllm-coder-read-small
-  "The file's text when it is a regular file (no symlink) of at most max-bytes,
+(defn localllm-coder-read-small-bytes
+  "The file's bytes when it is a regular file (no symlink) of at most max-bytes,
   else nil. Read through a no-follow channel, never past max-bytes + 1."
   [path max-bytes]
   (try
@@ -6458,9 +6458,41 @@
                       (let [buf (java.nio.ByteBuffer/allocate (inc max-bytes))]
                         (while (and (.hasRemaining buf) (pos? (.read ch buf))))
                         (java.util.Arrays/copyOf (.array buf) (.position buf))))]
-          (when (<= (alength bytes) max-bytes)
-            (String. bytes java.nio.charset.StandardCharsets/UTF_8)))))
+          (when (<= (alength bytes) max-bytes) bytes))))
     (catch Exception _ nil)))
+
+(defn localllm-coder-read-small
+  "The file's text (UTF-8, lenient) under the rules of localllm-coder-read-small-bytes."
+  [path max-bytes]
+  (when-let [bytes (localllm-coder-read-small-bytes path max-bytes)]
+    (String. ^bytes bytes java.nio.charset.StandardCharsets/UTF_8)))
+
+(defn localllm-coder-strict-utf8
+  "The bytes as a String when they are valid UTF-8, else nil (no replacement
+  characters: a lossy name would point at another file or none)."
+  [^bytes bytes]
+  (try (str (.decode (.newDecoder java.nio.charset.StandardCharsets/UTF_8) (java.nio.ByteBuffer/wrap bytes)))
+       (catch java.nio.charset.CharacterCodingException _ nil)))
+
+(defn localllm-coder-status-entries
+  "Entries of `git status --porcelain=v1 -z --no-renames` output bytes as
+  {:xy \"XY\" :name s}, or {:error category} at the first entry whose name is
+  not valid UTF-8 or that is malformed. Split on NUL bytes before decoding."
+  [^bytes bytes]
+  (loop [start 0 acc []]
+    (if (>= start (alength bytes))
+      acc
+      (let [end (loop [i start] (if (or (>= i (alength bytes)) (zero? (aget bytes i))) i (recur (inc i))))
+            entry (java.util.Arrays/copyOfRange bytes start end)]
+        (cond
+          (zero? (alength entry)) (recur (inc end) acc)
+          (or (< (alength entry) 4) (not= 32 (aget entry 2))) {:error "change-list-malformed"}
+          :else
+          (let [xy (localllm-coder-strict-utf8 (java.util.Arrays/copyOfRange entry 0 2))
+                name (localllm-coder-strict-utf8 (java.util.Arrays/copyOfRange entry 3 (alength entry)))]
+            (if (and xy name)
+              (recur (inc end) (conj acc {:xy xy :name name}))
+              {:error "change-list-name-undecodable"})))))))
 
 (defn localllm-coder-block-size
   "Allocation unit of the volume holding path (at least 4 KiB)."
@@ -6495,8 +6527,17 @@
         (> size list-max-bytes) {:ok? false :category "change-list-too-large" :detail (str "list-bytes>" list-max-bytes)}
         (not (zero? (:exit r))) {:ok? false :category "patch-failed" :detail (str "git status exit " (:exit r))}
         :else
-        (let [text (or (localllm-coder-read-small tmp-file list-max-bytes) "")
-              names (keep #(when (> (count %) 3) (subs % 3)) (str/split text #"\u0000"))
+        ;; 2026-12-07 codex review P0: names are split as bytes and decoded
+        ;; strictly; a name that cannot be decoded, or a changed (not deleted)
+        ;; entry that cannot be found under its decoded name, makes the bound
+        ;; unknown, and an unknown bound adds nothing (fail closed).
+        (let [raw (localllm-coder-read-small-bytes tmp-file list-max-bytes)
+              parsed (if raw (localllm-coder-status-entries raw) {:error "change-list-unreadable"})
+              listed (when (vector? parsed) parsed)
+              names (map :name listed)
+              deleted? (fn [{:keys [xy]}] (str/includes? xy "D"))
+              present? (fn [n] (let [f (fs/path path n)] (or (fs/exists? f {:nofollow-links true}) (fs/sym-link? f))))
+              missing (first (remove #(or (deleted? %) (present? (:name %))) listed))
               entries (count names)
               block (localllm-coder-block-size path)
               blocks (fn [n] (* block (max 1 (quot (+ n (dec block)) block))))
@@ -6504,7 +6545,7 @@
                             (map (fn [n] (let [f (fs/path path n)]
                                            (cond (fs/regular-file? f {:nofollow-links true})
                                                  (let [size (fs/size f)] (blocks (+ size (quot size 1000) 64)))
-                                                 (or (fs/exists? f {:nofollow-links true}) (fs/sym-link? f)) block
+                                                 (present? n) block
                                                  :else 0)))
                                  names))]
           ;; 2026-12-07 codex review P0: the tree objects (one block per
@@ -6514,6 +6555,8 @@
                 index (if (pos? entries) (* 2 (blocks (+ (localllm-coder-index-size path) (* 160 entries)))) 0)
                 bytes (+ bytes trees index)]
           (cond
+            (map? parsed) {:ok? false :category (:error parsed) :detail "commit-size-unknown"}
+            missing {:ok? false :category "change-list-name-mismatch" :detail "commit-size-unknown"}
             (> entries max-entries) {:ok? false :category "commit-too-large" :detail (str "entries=" entries " max=" max-entries)}
             (> bytes commit-max-bytes) {:ok? false :category "commit-too-large" :detail (str "bytes=" bytes " max=" commit-max-bytes)}
             :else {:ok? true :dirty? (pos? entries) :entries entries :bytes bytes})))))
@@ -12621,6 +12664,44 @@
           (swap! cache assoc k status)
           status))))
 
+(declare localllm-coder-run?)
+
+(defn localllm-coder-workspace-run
+  "[ticket run] when `dir` lies in the workspace of a localllm-coder run."
+  [dir]
+  (try
+    (let [ws (fs/real-path (workspaces-dir))
+          real (fs/real-path dir)]
+      (when (and (fs/starts-with? real ws) (not= real ws))
+        (let [[ticket run] (map str (seq (fs/relativize ws real)))]
+          (when (and ticket run (localllm-coder-run? ticket run)) [ticket run]))))
+    (catch Exception _ nil)))
+
+(defn localllm-coder-checkout-untrusted
+  "BOXP-1093 spec 閉じ込め 7「runner はモデルの git 設定で git を動かさない」
+  (2026-12-07 codex review P0): in a localllm-coder workspace a checkout is
+  trusted only when its `.git` is a small regular file (no symlink, decided
+  without running git) naming a git dir outside the runner root, i.e. one the
+  runner made in the shared clone and the sandbox cannot write (every writable
+  path of the sandbox is under the root). Anything else (a repository the model
+  created, a `.git` it replaced) carries configuration the model controls
+  (core.fsmonitor, filters, ...), so git must not run there. Returns the
+  reason, or nil when trusted."
+  [checkout]
+  (let [entry (fs/path checkout ".git")]
+    (cond
+      (fs/sym-link? entry) "git-entry-symlink"
+      (fs/directory? entry {:nofollow-links true}) "git-dir-in-workspace"
+      :else
+      (let [text (localllm-coder-read-small entry 4096)
+            [_ target] (when text (re-matches #"gitdir: (/[^\n]*)\n?" text))
+            real (when target (try (fs/real-path target) (catch Exception _ nil)))]
+        (cond
+          (nil? target) "gitfile-unreadable"
+          (or (nil? real) (not (fs/directory? real))) "gitdir-missing"
+          (fs/starts-with? real (fs/real-path (root))) "gitdir-inside-runner-root"
+          :else nil)))))
+
 (defn find-checkouts
   "Directories under `dir` that contain `.git` (file or directory), deepest
   first. Symlinks are not followed and `.git` itself is not descended into,
@@ -12640,6 +12721,15 @@
                                    (fs/directory? entry {:nofollow-links true}))]
                   (visit entry))))]
       (visit dir))
+    ;; Every pass that runs git on a run's checkouts finds them here first, so
+    ;; a localllm-coder workspace holding an untrusted checkout stops each of
+    ;; them before any git runs (callers hold or skip the run on the throw).
+    (when (localllm-coder-workspace-run dir)
+      (doseq [co @found]
+        (when-let [reason (localllm-coder-checkout-untrusted co)]
+          (throw (ex-info (str "localllm-coder-untrusted-checkout reason=" reason
+                               " path=" (one-line (str (fs/relativize dir co))))
+                          {:category "localllm-coder-untrusted-checkout"})))))
     ;; Deepest first so a nested worktree is detached before its parent goes.
     (vec (sort-by (fn [path] [(- (count (seq (fs/path path)))) (str path)]) @found))))
 
@@ -14730,6 +14820,8 @@
           (not (and (fs/directory? old {:nofollow-links true})
                     (= (fs/real-path old) (fs/path (fs/real-path old-run) "ghq/github.com" repo)))) (reject "unsafe-path")
           (fs/exists? target {:nofollow-links true}) (reject "target-exists")
+          ;; Before rehydrate runs git there (spec 閉じ込め 7).
+          (some? (reset! fallback (try (find-checkouts old) nil (catch Exception e (one-line (.getMessage e)))))) (reject @fallback)
           (some? (reset! fallback (rehydrate-checkout! old))) (reject @fallback)
           (not= [(str old)] (mapv str (find-checkouts old))) (reject "nested-checkout")
           (and *workspace-carryover-allowed?* (= :on (workspace-carryover-mode ticket-id))) (carryover-worktree! source target ticket-id run-id repo previous old-run old reject failed moved?)
@@ -18711,6 +18803,35 @@
                                         [(:category r) (fs/exists? patch)]))]
                  [(run {:commit-max-bytes 1000}) (run {:max-entries 3}) (run {:list-max-bytes 20}) (run {})])
                [["commit-too-large" false] ["commit-too-large" false] ["change-list-too-large" false] [nil true]]]
+              ;; spec 閉じ込め 7 (2026-12-07 codex review P0, name decoding): a
+              ;; name that is not valid UTF-8 cannot be measured (it decoded to a
+              ;; replacement character and counted 0), so the bound is unknown and
+              ;; nothing is added: no object, no patch, the file stays.
+              ["coder change list refuses names it cannot decode and writes no objects"
+               (let [repo (str (fs/create-temp-dir))
+                     git (fn [& args] @(p/process (into ["git" "-C" repo "-c" "user.email=t@example.invalid" "-c" "user.name=t"] args) {:out :string :err :string}))
+                     _ (git "init" "-q")
+                     _ (spit (str (fs/path repo "a.txt")) "a\n")
+                     _ (git "add" "a.txt")
+                     _ (git "commit" "-q" "-m" "init")
+                     ws {:repo-worktrees [{:repo "t/r" :path repo}]}
+                     bases (localllm-coder-base-shas ws)
+                     _ @(p/process ["sh" "-c" "head -c 300000 /dev/zero > \"$(printf 'bad\\377.bin')\""] {:dir repo})
+                     objects (fn [] (count (filter #(fs/regular-file? %) (file-seq (io/file repo ".git" "objects")))))
+                     before (objects)
+                     patch (str (fs/path (fs/create-temp-dir) "localllm-coder.patch"))
+                     r (localllm-coder-diff! ws bases patch {:patch-max-bytes 10000000 :commit-max-bytes 100000000 :list-max-bytes 4194304 :max-entries 100})]
+                 [(:ok? r) (:category r) (fs/exists? patch) (= before (objects))
+                  (str/trim (:out @(p/process ["sh" "-c" "find . -maxdepth 1 -type f -name 'bad*.bin' -size +200k | wc -l"] {:dir repo :out :string})))])
+               [false "change-list-name-undecodable" false true "1"]]
+              ["coder status entries: split as bytes, strict UTF-8, deletions marked"
+               (let [b (fn [& parts] (byte-array (mapcat #(if (string? %) (seq (.getBytes ^String % "UTF-8")) [(unchecked-byte %)]) parts)))]
+                 [(localllm-coder-status-entries (b "?? 日本.txt" 0 " D gone" 0))
+                  (localllm-coder-status-entries (b "?? x" 0xff "y" 0))
+                  (localllm-coder-status-entries (b "??x" 0))])
+               [[{:xy "??" :name "日本.txt"} {:xy " D" :name "gone"}]
+                {:error "change-list-name-undecodable"}
+                {:error "change-list-malformed"}]]
               ;; spec 閉じ込め 7 (2026-12-07 codex review P0): the commit room counts
               ;; allocated blocks, not logical sizes, and nothing is added (no
               ;; object written) when it is over. 24 files of 5,000 bytes are
