@@ -42,8 +42,9 @@ jobs:
       TFACTION_JOB_TYPE: ${{matrix.target.job_type}}
       TFACTION_SKIP_TERRAFORM: ${{matrix.target.skip_terraform}}
     # BOXP-1114: tfaction sets `environment` only for targets that configure it
-    # (terraform/github/** -> github-terraform-apply, main only). GH_TOKEN_APPLY is a
-    # secret of that environment, so other targets never receive it.
+    # (terraform/github/** -> github-terraform-apply, main only). The apply GitHub App
+    # key (GH_TF_APPLY_APP_*) is a secret of that environment, so other targets never
+    # receive it (BOXP-1119).
     environment: ${{matrix.target.environment}}
     permissions:
       id-token: write # For OIDC
@@ -181,17 +182,35 @@ jobs:
         if: matrix.target.skip_terraform != true
         run: .github/scripts/use-terraform-redact.sh
 
-      # BOXP-1114: fail closed. Without the token tfaction would give the GitHub
-      # provider the CI App token instead.
-      - name: Require the GitHub provider token for terraform/github targets
+      # BOXP-1114/BOXP-1119: fail closed. Without the apply App tfaction would give
+      # the GitHub provider the CI App token instead.
+      - name: Require the apply GitHub App for terraform/github targets
         if: matrix.target.skip_terraform != true && startsWith(matrix.target.target, 'terraform/github/')
         run: |
-          if [ "$HAS_TOKEN" != true ]; then
-            echo "::error::GH_TOKEN_APPLY (secret of the environment github-terraform-apply) is not available to ${TFACTION_TARGET}."
+          if [ "$HAS_APP" != true ]; then
+            echo "::error::GH_TF_APPLY_APP_ID / GH_TF_APPLY_APP_PRIVATE_KEY (secrets of the environment github-terraform-apply) are not available to ${TFACTION_TARGET}."
             exit 1
           fi
         env:
-          HAS_TOKEN: ${{ secrets.GH_TOKEN_APPLY != '' }}
+          HAS_APP: ${{ secrets.GH_TF_APPLY_APP_ID != '' && secrets.GH_TF_APPLY_APP_PRIVATE_KEY != '' }}
+
+      # BOXP-1119: 1-hour installation token of the apply-only App. Its key is a
+      # secret of the environment github-terraform-apply (main only), so jobs of
+      # pull requests cannot create this token.
+      - name: Generate token (GitHub provider, apply)
+        id: github_provider_token
+        if: matrix.target.skip_terraform != true && startsWith(matrix.target.target, 'terraform/github/')
+        uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2.1.0
+        with:
+          app_id: ${{ secrets.GH_TF_APPLY_APP_ID }}
+          private_key: ${{ secrets.GH_TF_APPLY_APP_PRIVATE_KEY }}
+          permissions: >-
+            {
+              "administration": "write",
+              "contents": "write"
+            }
+          repositories: >-
+            ["arch", "lolice"]
 
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
         if: matrix.target.skip_terraform != true
@@ -207,10 +226,10 @@ jobs:
         with:
           action: apply
           github_token: ${{ steps.apply_token.outputs.token }}
-          # BOXP-1114: GitHub provider token for terraform/github/** only. tfaction
-          # sets it as GITHUB_TOKEN for the terraform/tfmigrate commands only, so tfcmt
-          # keeps the App token above.
-          github_token_for_github_provider: ${{ startsWith(matrix.target.target, 'terraform/github/') && secrets.GH_TOKEN_APPLY || '' }}
+          # BOXP-1114/BOXP-1119: GitHub provider token for terraform/github/** only (empty
+          # for other targets). tfaction sets it as GITHUB_TOKEN for the terraform/tfmigrate
+          # commands only, so tfcmt keeps the CI App token above.
+          github_token_for_github_provider: ${{ steps.github_provider_token.outputs.token }}
           # No target needs a GitHub Secret here (BOXP-207). If one does, pass a JSON
           # object with only the required names instead of the whole secrets context.
           secrets: '{}'

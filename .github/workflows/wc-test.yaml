@@ -13,7 +13,10 @@ on:
         required: false
       gh_cloudflare_api_token:
         required: false
-      gh_token_plan:
+      # BOXP-1119: plan-only GitHub App for the GitHub provider of terraform/github/**.
+      gh_tf_plan_app_id:
+        required: false
+      gh_tf_plan_app_private_key:
         required: false
     outputs:
       targets:
@@ -50,7 +53,8 @@ jobs:
       gh_app_id: ${{secrets.gh_app_id}}
       gh_app_private_key: ${{secrets.gh_app_private_key}}
       gh_cloudflare_api_token: ${{secrets.gh_cloudflare_api_token}}
-      gh_token_plan: ${{secrets.gh_token_plan}}
+      gh_tf_plan_app_id: ${{secrets.gh_tf_plan_app_id}}
+      gh_tf_plan_app_private_key: ${{secrets.gh_tf_plan_app_private_key}}
     permissions:
       id-token: write
       contents: read
