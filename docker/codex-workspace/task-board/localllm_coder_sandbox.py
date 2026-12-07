@@ -623,9 +623,35 @@ def run(args):
                 except OSError:
                     pass
                 return
-    threading.Thread(target=watch, daemon=True).start()
+    terminated = []
+
+    def on_term(signum, frame):
+        # BOXP-1121: the runner stops a never-ending run with TERM to the
+        # process group. End the namespace (its PID 1 ignores TERM from here)
+        # and still reach the status file below; a missing status file is not
+        # read as "ok" after a limit stop.
+        terminated.append(signum)
+        try:
+            os.kill(pid1, signal.SIGKILL)
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, on_term)
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
     _, status = os.waitpid(child, 0)
+    if terminated:
+        # The namespace side can die of the same TERM before PID 1 does.
+        try:
+            os.kill(pid1, signal.SIGKILL)
+        except OSError:
+            pass
     done.set()
+    # A check already running finishes before the verdict below.
+    watcher.join()
+    if terminated and not exceeded:
+        reason = fs_over_budget(args, baseline)
+        if reason:
+            exceeded.append(reason)
     cleanup(args.sock, seccomp_path)
     if exceeded:
         sys.stderr.write("sandbox-fs-budget-exceeded: %s\n" % exceeded[0])

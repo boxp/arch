@@ -4144,9 +4144,11 @@
   (let [result @(p/process ["/bin/kill" (str "-" signal) "--"
                             (str "-" (.pid process))]
                            {:out :string :err :string})]
-    (when-not (zero? (:exit result))
-      (log! (str "failed to send " signal " to idle agent process group: "
-                 (str/trim (:err result)))))))
+    (if (zero? (:exit result))
+      true
+      (do (log! (str "failed to send " signal " to idle agent process group: "
+                     (str/trim (:err result))))
+          false))))
 
 (defn await-agent!
   "Poll until the agent exits or stays idle for `idle-timeout-seconds`.
@@ -4172,7 +4174,9 @@
           (let [observed-at (progress-millis)
                 last-progress-at (max last-progress-at observed-at)
                 idle-millis (- (System/currentTimeMillis) last-progress-at)
-                stop (when limit-fn
+                ;; BOXP-1121: a planned shutdown (flag set, the group is being
+                ;; stopped asynchronously) is never turned into a limit stop.
+                stop (when (and limit-fn (not @shutdown-requested?))
                        (try (limit-fn (- (System/currentTimeMillis) started-at))
                             (catch Exception e (log! (str "agent limit check failed: " (.getMessage e))) nil)))]
             (cond
@@ -4187,10 +4191,19 @@
               stop
               (do
                 (log! (str "stopping agent at its limit: " (:kind stop) " " (:detail stop)))
-                (signal-agent-process-group! process "TERM")
-                (Thread/sleep 5000)
-                (signal-agent-process-group! process "KILL")
-                {:proc @proc :idle-timeout? false :limit-stop stop})
+                (let [termed? (signal-agent-process-group! process "TERM")]
+                  (if (and (not termed?) (not (.isAlive process)))
+                    ;; The agent ended on its own between the check and the
+                    ;; TERM: its own exit decides, not the runner's limit.
+                    {:proc @proc :idle-timeout? false :shutdown? @shutdown-requested?}
+                    (do
+                      ;; Give the sandbox helper time to end the namespace and
+                      ;; write its status file before the KILL.
+                      (.waitFor process 5000 java.util.concurrent.TimeUnit/MILLISECONDS)
+                      (signal-agent-process-group! process "KILL")
+                      {:proc @proc :idle-timeout? false :shutdown? @shutdown-requested?
+                       ;; A TERM that could not be sent is not a clean stop.
+                       :limit-stop (cond-> stop (not termed?) (assoc :signal-failed? true))}))))
 
               (and (pos? idle-timeout-seconds)
                    (>= idle-millis (* 1000 idle-timeout-seconds)))
@@ -6992,6 +7005,13 @@
     (cond (str/starts-with? text "fs-budget-exceeded") {:category "sandbox-fs-budget-exceeded" :detail text}
           (str/starts-with? text "fs-headroom-low") {:category "sandbox-fs-headroom-low" :detail text})))
 
+(defn localllm-coder-sandbox-status-ok?
+  "BOXP-1121: true only when the helper itself wrote \"ok\" to --status-file.
+  After a limit stop a missing or unreadable file means the capacity verdict
+  is unknown, so it is not read as ok."
+  [path]
+  (= "ok" (try (str/trim (slurp (str path))) (catch Exception _ nil))))
+
 (defn localllm-coder-tail-lines
   "BOXP-1093 spec 閉じ込め 6 (後処理): the model fills events.jsonl (up to the
   capacity budget), so the runner, which shares one memory limit with every
@@ -7474,6 +7494,20 @@
                   (localllm-coder-limit-check limits elapsed-ms (:scan @st))))]
     (with-meta check {:state st})))
 
+(defn localllm-coder-limit-stop-category
+  "BOXP-1121: what, after a limit stop, keeps the run from the publish path
+  (nil when nothing did). Fail closed: an unconfirmed sandbox, a capacity stop
+  or an unknown capacity verdict, a TERM that could not be sent, a failed patch
+  or a tampered .git all block."
+  [{:keys [sandbox-empty fs-stop status-ok? post-stop tampered patch signal-failed?]}]
+  (cond (not (:ok? sandbox-empty)) (:category sandbox-empty)
+        fs-stop (:category fs-stop)
+        (not status-ok?) "sandbox-status-unknown"
+        signal-failed? "limit-signal-failed"
+        post-stop (:category post-stop)
+        (seq tampered) "worktree-git-tampered"
+        (not (:ok? patch)) "patch-failed"))
+
 (defn localllm-coder-limit-outcome
   "After a limit stop: publish (owner-acceptance) only when nothing else
   stopped the run, only the default model answered, there is a diff and pr.md
@@ -7623,16 +7657,17 @@
                        (catch Exception e {:ok? false :category "patch-failed" :detail (sanitize-blocker-reason (.getMessage e))})))
           post-stop (when (and patch (not (:ok? patch))) (select-keys patch [:category :detail :repo]))
           diff-stat (when (:ok? patch) (:diff-stat patch))
-          ;; A planned shutdown that raced the limit stays a shutdown (resumed later).
-          limit-stop (when-not (:shutdown? execution)
+          ;; A planned shutdown that raced the limit stays a shutdown (resumed
+          ;; later), also when its flag was raised after the limit stop.
+          limit-stop (when-not (or (:shutdown? execution) @shutdown-requested?)
                        (some-> (:limit-stop execution) (assoc :tool-calls (get-in @(:state (meta limit-fn)) [:scan :calls]))))
           limit-outcome (when limit-stop
                           (localllm-coder-limit-outcome
-                           {:stop-category (cond (not (:ok? sandbox-empty)) (:category sandbox-empty)
-                                                 fs-stop (:category fs-stop)
-                                                 post-stop (:category post-stop)
-                                                 (seq tampered) "worktree-git-tampered"
-                                                 (not (:ok? patch)) "patch-failed")
+                           {:stop-category (localllm-coder-limit-stop-category
+                                            {:sandbox-empty sandbox-empty :fs-stop fs-stop
+                                             :status-ok? (localllm-coder-sandbox-status-ok? status-file)
+                                             :signal-failed? (:signal-failed? limit-stop)
+                                             :post-stop post-stop :tampered tampered :patch patch})
                             :fallback? fallback?
                             :diff-stat (when (some (fn [{:keys [base head dirty? committed?]}] (or committed? dirty? (not= base head))) diff-stat) diff-stat)
                             :pr-md pr-md}))
@@ -7644,6 +7679,7 @@
           exit (if limit-stop 0 exit)
           ;; BOXP-1093: the runner, not pi, commits / pushes / opens the PR.
           publish (when (and (= "owner-acceptance" result) diff-stat (not (:shutdown? execution))
+                             (not (and limit-stop @shutdown-requested?))
                              (localllm-coder-publish-enabled?))
                     (try (localllm-coder-publish-as-owner!
                           ticket-id lock
@@ -18392,6 +18428,43 @@
                      natural (await-agent! (p/process ["true"]) [] 0 nil {:limit-fn (constantly nil)})]
                  [(:limit-stop r) (:idle-timeout? r) (<= 1500 took 15000) (.isAlive ^Process (:proc proc)) (:limit-stop natural)])
                [{:kind "wall-clock" :detail "x"} false true false nil]]
+              ;; BOXP-1121 review: a limit stop publishes only after the helper
+              ;; itself reported "ok" (a missing status file is unknown, not ok),
+              ;; and a TERM that reached nothing is not the runner's stop.
+              ["coder limit stop category: capacity unknown or signal failure blocks"
+               (let [base {:sandbox-empty {:ok? true} :fs-stop nil :status-ok? true :post-stop nil :tampered [] :patch {:ok? true}}
+                     c (fn [m] (localllm-coder-limit-stop-category (merge base m)))]
+                 [(c {}) (c {:status-ok? false}) (c {:fs-stop {:category "sandbox-fs-budget-exceeded"}})
+                  (c {:signal-failed? true}) (c {:sandbox-empty {:ok? false :category "sandbox-not-empty"}})
+                  (c {:patch {:ok? false}}) (c {:tampered ["/w"]})])
+               [nil "sandbox-status-unknown" "sandbox-fs-budget-exceeded" "limit-signal-failed" "sandbox-not-empty"
+                "patch-failed" "worktree-git-tampered"]]
+              ["coder sandbox status ok only when the helper wrote ok"
+               (let [d (fs/create-temp-dir) f (fs/path d "s")
+                     r (fn [text] (if text (spit (str f) text) (fs/delete-if-exists f)) (localllm-coder-sandbox-status-ok? f))]
+                 (try [(r nil) (r "") (r "ok\n") (r "fs-budget-exceeded x\n") (r "okay\n")]
+                      (finally (fs/delete-tree d))))
+               [false false true false false]]
+              ["coder limit: a planned shutdown is never a limit stop"
+               (let [before @shutdown-requested?]
+                 (try (reset! shutdown-requested? true)
+                      (let [proc (p/process ["setsid" "sleep" "2"])
+                            r (await-agent! proc [] 0 nil {:limit-fn (constantly {:kind "wall-clock" :detail "x"})})]
+                        [(:limit-stop r) (:shutdown? r)])
+                      (finally (reset! shutdown-requested? before))))
+               [nil true]]
+              ["coder limit: TERM that finds the agent already gone is a natural exit"
+               (let [real signal-agent-process-group!
+                     gone (with-redefs [signal-agent-process-group!
+                                        (fn [process signal] (if (= "TERM" signal) (do (.waitFor ^Process process) false) (real process signal)))]
+                            (await-agent! (p/process ["setsid" "bash" "-c" "sleep 1; exit 3"]) [] 0 nil
+                                          {:limit-fn (constantly {:kind "wall-clock" :detail "x"})}))
+                     alive (with-redefs [signal-agent-process-group!
+                                         (fn [process signal] (if (= "TERM" signal) false (real process signal)))]
+                             (await-agent! (p/process ["setsid" "sleep" "60"]) [] 0 nil
+                                           {:limit-fn (constantly {:kind "wall-clock" :detail "x"})}))]
+                 [(:limit-stop gone) (get-in gone [:proc :exit]) (:signal-failed? (:limit-stop alive))])
+               [nil 3 true]]
               ;; BOXP-604: optional mode releases only the Claude parents.
               ["delegation default mode" default-delegation-mode "optional"]
               ["delegation optional claude parents"

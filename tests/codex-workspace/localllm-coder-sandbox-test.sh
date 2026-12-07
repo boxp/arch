@@ -368,4 +368,22 @@ set -e
 check "within budget: command runs normally" 0 "$rc"
 check "within budget: status file says ok" ok "$(cut -d' ' -f1 "$tmp/st5" 2>/dev/null)"
 
+# BOXP-1121: the runner stops a never-ending run with TERM to the process
+# group. The helper still ends the namespace and writes the status file before
+# it exits, so the runner can tell a capacity stop from a clean limit stop
+# (a missing status file is not read as "ok").
+setsid python3 -I "$helper" --sock "$tmp/llm.sock" --upstream "127.0.0.1:$up_port" --llm-path-prefix /v1 --llm-model m --rw "$tmp/fsws" --rx /usr \
+  --status-file "$tmp/st6" --fs-watch "$tmp/fsrun" -- /usr/bin/sleep 600 &
+term_pid=$!
+sleep 2
+t0=$(date +%s)
+kill -TERM -- "-$term_pid" 2>/dev/null || true
+set +e
+wait "$term_pid"
+set -e
+t1=$(date +%s)
+check "TERM to the group: helper exits promptly" yes "$([[ $((t1 - t0)) -le 5 ]] && echo yes || echo no)"
+check "TERM to the group: status file written" ok "$(cut -d' ' -f1 "$tmp/st6" 2>/dev/null)"
+check "TERM to the group: nothing of the namespace left" no "$(pgrep -f '/usr/bin/sleep 600' >/dev/null && echo yes || echo no)"
+
 exit "$fail"
