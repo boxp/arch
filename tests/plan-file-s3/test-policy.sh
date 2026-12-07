@@ -213,11 +213,12 @@ if grep -Eq 'plan_file_key_pattern[[:space:]]*=[[:space:]]*"\$\{local\.plan_file
 else
   fail "G6 the plan file pattern of the GitHub apply role is not tfaction_plan/*/terraform/github/*"
 fi
-# G7: no wildcard action, and every S3 resource is under terraform/github/ (state)
-# or the plan file bucket.
+# G7: no wildcard action, every S3 resource is under terraform/github/ (state)
+# or the plan file bucket, and the only action on the state bucket itself is
+# s3:ListBucket (key names, not contents).
 if jq -e '[.Statement[] | (.Action | if type == "array" then . else [.] end)[]] | all(. != "*" and (startswith("s3:")))' <<<"$github_apply_policy" >/dev/null &&
   jq -e '[.Statement[] | (.Resource | if type == "array" then . else [.] end)[]] | all(. == "arn:aws:s3:::tfaction-state" or startswith("arn:aws:s3:::tfaction-state/terraform/github/") or startswith("arn:aws:s3:::'"${bucket}"'/tfaction_plan/"))' <<<"$github_apply_policy" >/dev/null &&
-  jq -e '[.Statement[] | select(.Resource == "arn:aws:s3:::tfaction-state")] | all(.Condition.StringLike["s3:prefix"] == "terraform/github/*")' <<<"$github_apply_policy" >/dev/null; then
+  jq -e '[.Statement[] | select(.Resource == "arn:aws:s3:::tfaction-state")] | all(.Action == "s3:ListBucket")' <<<"$github_apply_policy" >/dev/null; then
   echo "ok: G7 the GitHub apply role is limited to terraform/github/ state and plan files"
 else
   fail "G7 the GitHub apply role policy reaches beyond terraform/github/ state and plan files"
@@ -229,6 +230,16 @@ if [[ "$got_trust" == "$(jq -cS . <<<"$want_trust")" ]]; then
   echo "ok: G8 the GitHub apply role trusts only the github-terraform-apply environment"
 else
   fail "G8 the GitHub apply role trust is ${got_trust}"
+fi
+# G9: the first apply of a new terraform/github/** target has no state yet. The S3
+# backend reads it with GetObject/HeadObject, which carry no s3:prefix; S3 returns
+# 404 (empty state) only when s3:ListBucket is allowed for that request, otherwise
+# 403 and terraform init fails. So the ListBucket grant on the state bucket must not
+# depend on s3:prefix (it reveals key names only, not state contents).
+if jq -e '[.Statement[] | select(.Effect == "Allow" and ((.Action | if type == "array" then . else [.] end) | index("s3:ListBucket")) and .Resource == "arn:aws:s3:::tfaction-state")] | length == 1 and (.[0].Condition == null)' <<<"$github_apply_policy" >/dev/null; then
+  echo "ok: G9 the GitHub apply role can tell a missing state (404) from a denied one"
+else
+  fail "G9 the GitHub apply role's ListBucket on tfaction-state depends on a condition (missing state would be 403)"
 fi
 
 # Q10: the new plan role policy allows only s3:PutObject on the prefix.

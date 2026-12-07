@@ -8,7 +8,9 @@
 # module's apply roles (sub repo:boxp/arch:ref:refs/heads/main only) do not trust.
 # Instead of widening the trust of those AdministratorAccess roles, this role trusts
 # only that environment sub, from apply.yaml on main, and may only:
-#   - read/write the state (and its lock file) of terraform/github/**
+#   - read/write the state (and its lock file) of terraform/github/**, and list the
+#     state bucket without a prefix condition (a missing first state must be a 404,
+#     not a 403, for terraform init; listing shows key names only)
 #   - read the plan files of terraform/github/** in the private plan bucket
 # tfmigrate is not supported for these targets (no tfmigrate history access).
 
