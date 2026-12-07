@@ -15,6 +15,24 @@
   (let [z (zdt epoch-sec)]
     (format "%d月%d日 %s" (.getMonthValue z) (.getDayOfMonth z) (wdays (dec (.getValue (.getDayOfWeek z)))))))
 
+;; ---------- 秒数の日本語表記（BOXP-1108: BOXP-1092 TD-02 試験） ----------
+
+(defn duration-label
+  "秒数を日本語で表す純関数（BOXP-1092 TD-02 仕様・提案の例から）。副作用なし。
+   - 1 時間未満: 分と秒で書く。0 の単位は書かない。全部 0 なら \"0秒\"。
+   - 1 時間以上: 時間と分だけで書く（秒は切り捨て）。分が 0 なら書かない。
+   - 日には繰り上げない（24 時間以上も時間で書く）。
+   - 負の数・整数でない値（小数・文字列・nil）は nil。"
+  [n]
+  (when (and (integer? n) (>= n 0))
+    (let [h (quot n 3600)
+          m (rem (quot n 60) 60)
+          s (rem n 60)]
+      (cond
+        (pos? h) (str h "時間" (when (pos? m) (str m "分")))
+        (pos? m) (str m "分" (when (pos? s) (str s "秒")))
+        :else (str s "秒")))))
+
 ;; ---------- 重ね絵の時刻割り ----------
 
 (defn clock-schedule

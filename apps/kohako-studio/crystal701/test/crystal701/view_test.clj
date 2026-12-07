@@ -58,6 +58,27 @@
   (is (pos? (lower-shapes (str (v/frame {:date "12月6日 日" :clock "13:30" :band true}) "</svg>")))
       "札の面だけ、顔の下の暗がりと金の線がある"))
 
+;; ---------- BOXP-1108: 秒数の日本語表記 duration-label ----------
+;; 期待値は BOXP-1092 TD-02 仕様（提案）の例の表から取る（実装から写さない）。
+
+(deftest duration-label-examples
+  (testing "1 時間未満: 分と秒。0 の単位は書かない。全部 0 なら \"0秒\""
+    (is (= "0秒" (v/duration-label 0)))
+    (is (= "45秒" (v/duration-label 45)))
+    (is (= "1分" (v/duration-label 60)))
+    (is (= "12分30秒" (v/duration-label 750)))
+    (is (= "59分59秒" (v/duration-label 3599))))
+  (testing "1 時間以上: 時間と分だけ（秒は切り捨て）。分が 0 なら書かない"
+    (is (= "1時間" (v/duration-label 3600)))
+    (is (= "1時間5分" (v/duration-label 3900)))
+    (is (= "1時間5分" (v/duration-label 3959)))
+    (is (= "25時間1分" (v/duration-label 90061))))
+  (testing "負の数・整数でない値は nil"
+    (is (nil? (v/duration-label -1)))
+    (is (nil? (v/duration-label 1.5)))
+    (is (nil? (v/duration-label "60")))
+    (is (nil? (v/duration-label nil)))))
+
 ;; ---------- 配置（文字の外接矩形の 4 隅が r≤165。札の面のテスト crystal701.telop-test が使う） ----------
 
 (def safe-r 165)
