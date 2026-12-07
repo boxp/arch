@@ -6972,9 +6972,7 @@
      :body (str "> この PR は Task Board の `localllm-coder`（ローカルモデル `" model "`）が " ticket-id
                 " の作業として作成しました。runner が固定手順で commit・push・PR 作成を行い、マージ権限はありません。"
                 "マージと本番反映は本人の確認が必要です。\n"
-                "> モデルの commit は `skip-checks: true` 付きで、CI（secrets・OIDC・書込権限を使う workflow を含む）を起動していません。"
-                "差分を確認した後、CI を走らせるには trailer の無い commit（例: `git commit --allow-empty -m \"ci: run checks after review\"`）を push してください。"
-                "squash マージで最後の commit がモデルのものだと main の push workflow も skip されるため、その commit を push してからマージしてください。\n\n"
+                "> この経路専用の CI 起動抑止はなく、通常の必須 CI とレビューがそのまま動きます。\n\n"
                 (if (str/blank? body) "(本文はモデルから提供されませんでした。差分を確認してください。)" body)
                 "\n")}))
 
@@ -6982,17 +6980,6 @@
   (try (some->> (slurp (str (ticket-path ticket-id)))
                 (re-find #"(?m)^# [A-Z]+-\d+:\s*(.+)$") second str/trim)
        (catch Exception _ nil)))
-
-(defn localllm-coder-skip-checks-message
-  "BOXP-1093: the model's commit must not start GitHub Actions. pull_request /
-  push workflows of a same-repository branch get the repository secrets, OIDC
-  roles and write tokens (terraform/ansible plan, image pushes), and would run
-  the model's code with them before the Owner looked at it. GitHub skips push
-  and pull_request workflows when the head commit ends with two empty lines and
-  `skip-checks: true` (committed with --cleanup=verbatim so the lines stay).
-  The Owner starts CI by pushing a commit without the trailer after review."
-  [message]
-  (str (str/trimr (str message)) "\n\n\nskip-checks: true\n"))
 
 (defn localllm-coder-publish-repo!
   "Commit, push and create/update the PR for one repo. `sh` runs a command
@@ -7015,7 +7002,7 @@
       (let [add (git "add" "-A")]
         (if-not (zero? (:exit add))
           (fail "add" add)
-          (let [commit (git "commit" "--no-verify" "-q" "--cleanup=verbatim" "-m" (localllm-coder-skip-checks-message commit-message))]
+          (let [commit (git "commit" "--no-verify" "-q" "-m" commit-message)]
             (if-not (zero? (:exit commit))
               (fail "commit" commit)
               (let [sha (str/trim (:out (git "rev-parse" "HEAD")))
@@ -17865,13 +17852,10 @@
                (let [t (localllm-coder-pr-text "BOXP-7" "題" "m" "# 修正 @boxp さん\n\n本文 @someone です\n")]
                  [(:title t) (str/starts-with? (:body t) "> この PR は Task Board の `localllm-coder`（ローカルモデル `m`）が BOXP-7 の作業として作成しました。")
                   (str/includes? (:body t) "マージと本番反映は本人の確認が必要です。")
-                  ;; spec: the Owner is told CI did not run and how to start it
-                  (str/includes? (:body t) "skip-checks: true") (str/includes? (:body t) "git commit --allow-empty")
+                  ;; spec (CD-04): no route-specific CI suppression; the normal required CI and review run
+                  (str/includes? (:body t) "skip-checks") (str/includes? (:body t) "通常の必須 CI とレビュー")
                   (str/ends-with? (:body t) "\n\n本文 ＠someone です\n")])
-               ["修正 ＠boxp さん" true true true true true]]
-              ["coder commit message ends with the skip-checks trailer after two empty lines"
-               (mapv localllm-coder-skip-checks-message ["t\n\nTicket: BOXP-1\n" "t"])
-               ["t\n\nTicket: BOXP-1\n\n\nskip-checks: true\n" "t\n\n\nskip-checks: true\n"]]
+               ["修正 ＠boxp さん" true true false true true]]
               ["coder sandbox wait: gone, never started, invalid, killed when it lingers"
                (let [d (fs/create-temp-dir)
                      f (fn [n c] (let [x (fs/path d n)] (when c (spit (str x) c)) x))
@@ -18041,9 +18025,9 @@
                  [(:ok? r1) (:ok? r2) (:updated? r2) (= b1 (:commit r1)) (= b2 (:commit r2)) (not= b1 b2)
                   (= main0 (g origin "rev-parse" "main")) (g origin "show" "localllm-coder/BOXP-5:a.txt")
                   (g origin "for-each-ref" "--format=%(refname)")
-                  (str/ends-with? (:out @(p/process ["git" "-C" (str origin) "log" "-1" "--format=%B" "localllm-coder/BOXP-5"] {:out :string}))
-                                  "change\n\n\nskip-checks: true\n\n")])
-               [true true true true true true true "3" "refs/heads/localllm-coder/BOXP-5\nrefs/heads/main" true]]
+                  ;; spec (CD-04): the commit message is the runner's message, with no skip-checks trailer
+                  (:out @(p/process ["git" "-C" (str origin) "log" "-1" "--format=%B" "localllm-coder/BOXP-5"] {:out :string}))])
+               [true true true true true true true "3" "refs/heads/localllm-coder/BOXP-5\nrefs/heads/main" "change\n\n"]]
               ["coder args" (localllm-coder-args "llama.cpp" "m")
                ["pi" "-p" "--mode" "json" "--provider" "llama.cpp" "--model" "m" "--no-session" "--no-extensions" "--no-skills" "--no-mcp" "--no-prompt-templates" "--thinking" "off"]]
               ["coder preflight match" (localllm-coder-match-model {:data [{:id "m" :status {:args ["--model" "/m"]} :meta {:size 42}}]} "m")
