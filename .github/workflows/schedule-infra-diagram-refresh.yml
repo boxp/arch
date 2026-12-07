@@ -1,10 +1,10 @@
 name: Infra diagram refresh check
 
-# 公開 IaC の構造が受入済みの基準から変わったかを 1 日 1 回比べる。差分が無ければここで終わり、agent は起動しない。
+# 公開 IaC の構造が受入済みの基準から変わったかを週 1 回 (BOXP-1106) 比べる。差分が無ければここで終わり、agent は起動しない。
 # 結果は artifact に置き、codex-workspace の cron が既存の gh 資格で読みに来る。ここから cluster や vault へは接続しない。
 on:
   schedule:
-    - cron: '17 18 * * *' # 03:17 JST
+    - cron: '17 18 * * 0' # 毎週月曜 03:17 JST。受け口はこの run を読んだ tick で live も比べ、1 回 1 票にする
   workflow_dispatch:
     inputs:
       simulate:

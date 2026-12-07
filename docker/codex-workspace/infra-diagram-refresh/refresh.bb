@@ -28,8 +28,10 @@
   ([iso] (hours-since iso (now)))
   ([iso at] (when (and iso at) (/ (.getSeconds (java.time.Duration/between (java.time.Instant/parse iso) at)) 3600.0))))
 
-(def live-interval-hours 20)
-(def ci-stale-hours 36)
+;; 週 1 回 (BOXP-1106)。CI は月曜 03:17 JST の定期 run、live は定期 run を読んだ tick で集める。
+;; live-fallback-hours は定期 run が来ない週の予備の間隔、ci-stale-hours は 7 日 + 36 時間。試験は日次の値で上書きする。
+(defn live-fallback-hours [] (parse-double (env "INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS" "192")))
+(defn ci-stale-hours [] (parse-double (env "INFRA_DIAGRAM_REFRESH_CI_STALE_HOURS" "204")))
 (def live-failures-before-report 3)
 (def max-tickets-per-key 2)
 
@@ -165,7 +167,9 @@
         input (assoc base :input-run-id id :new? true)
         s (-> s
               (update-in [:ci :seen-run-ids] #(vec (take-last max-seen-runs (sort (distinct (conj (vec %) id))))))
-              (cond-> (not simulated) (assoc-in [:ci :new-input?] true)))]
+              (cond-> (not simulated) (assoc-in [:ci :new-input?] true))
+              ;; 定期 run を読んだ tick で live も集め、同じ回にする (BOXP-1106)。canary では集めない
+              (cond-> (and (not simulated) (= "schedule" (:event run))) (assoc-in [:ci :scheduled-read?] true)))]
     (cond
       simulated
       (cond-> (assoc-in s [:ci :canary] (assoc base :status (:status res) :seen-at (str (now))))
@@ -192,7 +196,7 @@
   [s & [on-compared]]
   (try
     (let [{:keys [runs floor gap]} (unseen-runs (:ci s))
-          s (update s :ci assoc :api-error nil :new-input? false :batch-failure nil)
+          s (update s :ci assoc :api-error nil :new-input? false :batch-failure nil :scheduled-read? false)
           ;; 遡れなかった run は黙って捨てず、収集の異常として依頼へ回す。同じ tick の後の成功でも消さない。
           s (cond-> s gap (update :ci assoc :failure gap :batch-failure gap :new-input? true))]
       (-> (reduce (fn [s run]
@@ -210,7 +214,7 @@
           (assoc-in [:ci :scan-floor] floor)))
     (catch Exception e
       ;; 前の tick の :new-input? を持ち越して、同じ差分を再び依頼へ回さない
-      (update s :ci assoc :new-input? false :api-error (str (ex-message e) " " (:stderr (ex-data e)))))))
+      (update s :ci assoc :new-input? false :scheduled-read? false :api-error (str (ex-message e) " " (:stderr (ex-data e)))))))
 
 (defn ci-stale-failure
   "at の時点で CI の成功が途絶えているか。at が無ければ判断しない。"
@@ -218,7 +222,7 @@
   ([s at]
   (let [from (or (get-in s [:ci :last-success-at]) (get s :started-at))
         h (hours-since from at)]
-    (when (and h (> h ci-stale-hours))
+    (when (and h (> h (ci-stale-hours)))
       {:kind "ci-stale" :detail (str "最後に成功した run から " (long h) " 時間") :key "ci-stale"}))))
 
 ;; ── 差分の材料: live metadata
@@ -252,11 +256,11 @@
   (sh (env "INFRA_DIAGRAM_REFRESH_COLLECT_LIVE" (str here "/collect-live.sh")) out))
 
 (defn observe-live
-  "1 日 1 回だけ集める。比較に使った候補は candidate へ残し、基準は accept まで動かさない。
+  "週 1 回、定期 run を読んだ tick で集める (BOXP-1106)。定期 run が来なければ予備の間隔で集める。比較に使った候補は candidate へ残し、基準は accept まで動かさない。
   受入後の live の確認を待つ票があれば (force?)、間隔を待たずに比べる。"
   [s force?]
   (if (let [h (hours-since (get-in s [:live :attempted-at]))]
-        (and (not force?) h (< h live-interval-hours) (zero? (get-in s [:live :failures] 0))))
+        (and (not force?) (not (get-in s [:ci :scheduled-read?])) h (< h (live-fallback-hours)) (zero? (get-in s [:live :failures] 0))))
     s
     (let [tmp (tmp-in-root)]
       (try

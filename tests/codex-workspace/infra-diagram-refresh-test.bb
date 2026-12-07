@@ -12,7 +12,9 @@
   "作業ディレクトリ d の sandbox。停止点の試験で途中の状態を別の d へ複製して続ける。"
   [d]
   (let [vault (str d "/vault") root (str d "/root") bin (str d "/bin")]
-    {:d d :vault vault :root root :env {"FAKE" d "CODEX_TASK_BOARD_VAULT" vault "INFRA_DIAGRAM_REFRESH_ROOT" root "INFRA_DIAGRAM_REFRESH_NOW" "2026-11-05T01:00:00Z" "INFRA_DIAGRAM_REFRESH_COLLECT_LIVE" (str d "/live") "TASK_BOARD_HELPER" (str d "/helper.bb") "PATH" (str bin ":" (System/getenv "PATH"))}}))
+    {:d d :vault vault :root root :env {"FAKE" d "CODEX_TASK_BOARD_VAULT" vault "INFRA_DIAGRAM_REFRESH_ROOT" root "INFRA_DIAGRAM_REFRESH_NOW" "2026-11-05T01:00:00Z" "INFRA_DIAGRAM_REFRESH_COLLECT_LIVE" (str d "/live") "TASK_BOARD_HELPER" (str d "/helper.bb") "PATH" (str bin ":" (System/getenv "PATH"))
+                                    ;; 以前の試験は日次の間隔 (live 20 時間、CI 欠測 36 時間) で書いてあるので、その値で動かす。週次の既定値は weekly-* 試験で確かめる (BOXP-1106)
+                                    "INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS" "20" "INFRA_DIAGRAM_REFRESH_CI_STALE_HOURS" "36"}}))
 (defn sandbox []
   (let [d (str (fs/create-temp-dir)) vault (str d "/vault") root (str d "/root") bin (str d "/bin")]
     (doseq [x [vault root bin (str vault "/Tickets")]] (fs/create-dirs x))
@@ -1464,5 +1466,69 @@
         (let [new-id (last (open-ids s))]
           (is (= (inc n) (count (creates s))))
           (is (not (contains? (open-claims s new-id) "+arch:app:a")) "解消済みの IaC 差分を再起票しない"))))))
+;; ── BOXP-1106: 週 1 回 (仕様: vault Projects/infra-diagram-refresh/spec.md の「頻度」)
+;; 期待値は仕様の例の表から書く。既定値を試すため、日次の上書きを外した sandbox を使う。
+(defn weekly-sandbox []
+  (let [s (sandbox)] (update s :env dissoc "INFRA_DIAGRAM_REFRESH_LIVE_FALLBACK_HOURS" "INFRA_DIAGRAM_REFRESH_CI_STALE_HOURS")))
+(defn dispatch-run! [s id]
+  (write-json (str (:d s) "/run.json") [{:databaseId id :conclusion "success" :status "completed" :event "workflow_dispatch" :headBranch "main"
+                                         :createdAt (format "2026-11-%02dT00:00:00Z" (+ 5 id)) :headSha "abc" :url (str "https://example.test/run/" id)}])
+  (result! s {:status "no-change" :added [] :removed [] :new_categories [] :fingerprint (sha [[] []])}))
+(deftest weekly-schedule-in-workflow
+  (let [y (slurp (str repo "/.github/workflows/schedule-infra-diagram-refresh.yml"))]
+    (is (re-find #"(?m)^\s*- cron: '17 18 \* \* 0'" y) "月曜 03:17 JST (UTC 日曜 18:17) の週 1 回")
+    (is (not (re-find #"(?m)^\s*- cron: '17 18 \* \* \*'" y)) "日次の起点が残っていない")))
+(deftest weekly-live-follows-scheduled-run
+  (let [s (weekly-sandbox)
+        at (fn [h] (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (* h 3600)))))
+        live! (fn [xs] (write-json (str (:d s) "/live.json") {:namespaces (into (mapv #(str "ns" %) (range 60)) xs)}))
+        attempted #(get-in (state s) [:live :attempted-at])]
+    (run (at 0) "bb" refresh "tick")
+    (is (empty? (creates s)))
+    (testing "定期 run を読んだ tick で live も集め、IaC と live の差分を 1 票にする"
+      (live! ["x"]) (iac! s 2 ["arch:app:a"])
+      (run (at 1) "bb" refresh "tick")
+      (is (= 1 (count (creates s))))
+      (is (= #{"+arch:app:a" "+live:ns:x"} (open-claims s (first (open-ids s))))))
+    (testing "21 時間後の tick は live を集めず、票を増やさない"
+      (live! ["x" "y"])
+      (let [before (attempted)]
+        (run (at 22) "bb" refresh "tick")
+        (is (= before (attempted)))
+        (is (= 1 (count (creates s))))))
+    (testing "手動 run (dispatch) を読んだだけでは live を集めない"
+      (dispatch-run! s 3)
+      (let [before (attempted)]
+        (run (at 30) "bb" refresh "tick")
+        (is (= before (attempted)))
+        (is (= 1 (count (creates s))))))
+    (testing "定期 run が来ず前回の live から 192 時間たてば live を集める。CI 欠測にはまだしない"
+      (run (at 193) "bb" refresh "tick")
+      (is (= 2 (count (creates s))))
+      (is (= #{"+live:ns:y"} (open-claims s (last (open-ids s))))))
+    (testing "最後の CI 成功 (run 3、2026-11-08T00:00Z) から 199 時間では欠測にせず、209 時間で欠測の票を作る"
+      (run (at 270) "bb" refresh "tick")
+      (is (= 2 (count (creates s))))
+      (run (at 280) "bb" refresh "tick")
+      (is (= 3 (count (creates s))))
+      (is (= #{"!ci-stale"} (open-claims s (last (open-ids s))))))))
+(deftest weekly-ci-stale-not-at-42-hours
+  (let [s (weekly-sandbox)
+        at (fn [h] (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (* h 3600)))))]
+    (run (at 0) "bb" refresh "tick")
+    (run (at 42) "bb" refresh "tick")
+    (is (empty? (creates s)) "最後の CI 成功から 43 時間は週次では欠測ではない")))
+(deftest weekly-api-error-does-not-carry-scheduled-read
+  (let [s (weekly-sandbox)
+        at (fn [h] (assoc (:env s) "INFRA_DIAGRAM_REFRESH_NOW" (str (.plusSeconds (java.time.Instant/parse "2026-11-05T01:00:00Z") (* h 3600)))))
+        live! (fn [xs] (write-json (str (:d s) "/live.json") {:namespaces (into (mapv #(str "ns" %) (range 60)) xs)}))]
+    (run (at 0) "bb" refresh "tick")
+    (iac! s 2 []) (run (at 1) "bb" refresh "tick")
+    (let [before (get-in (state s) [:live :attempted-at])]
+      (testing "前の tick で定期 run を読んでいても、run 一覧の取得に失敗した tick では live を集めない"
+        (spit (str (:d s) "/run.json") "not json") (live! ["x"])
+        (run (at 2) "bb" refresh "tick")
+        (is (= before (get-in (state s) [:live :attempted-at])))
+        (is (empty? (creates s)))))))
 (let [{:keys [pass fail error]} (run-tests)]
  (println "Pass assertions:" pass) (when (pos? (+ fail error)) (System/exit 1)))
