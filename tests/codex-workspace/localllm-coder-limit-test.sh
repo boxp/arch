@@ -25,7 +25,10 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
-fail() { echo "FAIL: $*" >&2; exit 1; }
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
 
 supported=yes
 unshare -Urn true 2>/dev/null || supported=no
@@ -54,6 +57,7 @@ limit_case() {
   printf '{"providers":{"llama.cpp":{"baseUrl":"http://127.0.0.1:%s/v1","models":[{"id":"qwen4-35b-a3b"}]}}}' "$port" >"$tmp/models.json"
   printf '{:ticket "%s" :run-id "R1"}\n' "$ticket" >"$tmp/state/locks/$ticket.edn"
   sleep 0.5
+  local status=0
   # shellcheck disable=SC2016 # the bb program is literal; $HOME and $i belong to the fake pi script
   env CODEX_TASK_BOARD_VAULT="$tmp/vault" CODEX_TASK_BOARD_ROOT="$tmp/state" \
     CODEX_TASK_BOARD_LOCALLLM_CODER_PI_MODELS="$tmp/models.json" CODEX_TASK_BOARD_LOCALLLM_CODER_MODEL=qwen4-35b-a3b \
@@ -89,10 +93,15 @@ limit_case() {
               ev (clojure.edn/read-string (slurp (str (babashka.fs/path (:dir r) "localllm-coder.edn"))))]
           (spit (str tmp "/out.edn") (pr-str {:r (dissoc r :dir) :published @published
                                               :limit-stop (:limit-stop ev) :process-exit (:process-exit ev) :exit (:exit ev)
-                                              :result (:result ev)})))))' >"$tmp/bb.log" 2>&1 || { cat "$tmp/bb.log"; fail "bb failed: $mode"; }
+                                              :result (:result ev)})))))' >"$tmp/bb.log" 2>&1 || status=$?
+  if ((status != 0)); then
+    cat "$tmp/bb.log"
+    fail "bb failed: $mode"
+  fi
 }
 limit_case "$tmp/a" repeat BOXP-1
-cat "$tmp/a/out.edn"; echo
+cat "$tmp/a/out.edn"
+echo
 grep -q ':result "owner-acceptance"' "$tmp/a/out.edn" || fail "repeat: not owner-acceptance"
 grep -q ':published \[:called\]' "$tmp/a/out.edn" || fail "repeat: publish not called"
 grep -q ':kind "tool-repeat"' "$tmp/a/out.edn" || fail "repeat: kind"
@@ -100,7 +109,8 @@ grep -q ':exit 0' "$tmp/a/out.edn" || fail "repeat: exit not 0"
 grep -q '上限停止 run=R1: tool-repeat (直近6回で1種類) → 公開経路へ' "$tmp/a/vault/Tickets/BOXP-1.md" || fail "repeat: Notes"
 grep -q '確認用PR記録 run=R1: 作成 https://github.com/boxp/example/pull/7' "$tmp/a/vault/Tickets/BOXP-1.md" || fail "repeat: PR record"
 limit_case "$tmp/b" wall BOXP-2
-cat "$tmp/b/out.edn"; echo
+cat "$tmp/b/out.edn"
+echo
 grep -q ':result "blocked"' "$tmp/b/out.edn" || fail "wall: not blocked"
 grep -q ':published \[\]' "$tmp/b/out.edn" || fail "wall: published"
 grep -q ':kind "wall-clock"' "$tmp/b/out.edn" || fail "wall: kind"
