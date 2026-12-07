@@ -7289,6 +7289,54 @@
          (when (empty? made)
            (str "差分は patch として残っています: " patch-path "\nTASK_BOARD_REVIEW_PR: none\n")))))
 
+;; ---------------------------------------------------------------------------
+;; BOXP-1110: the review PR record (spec Projects/localllm-coder-pr-route/spec.md
+;; 「確認用PRの記録」). The runner writes, from its own publish result (never the
+;; model's output), one Notes line per run before the finished line, the lane
+;; move and the Kohako event, so the Owner can open the PR from Notes alone.
+
+(def localllm-coder-review-pr-unverifiable
+  "Failures after the push succeeded (or anywhere, for an exception): the runner
+  cannot tell whether a PR exists or carries this run's head."
+  #{"publish-pr-list-failed" "publish-pr-create-failed" "publish-pr-edit-failed" "publish-failed"})
+
+(defn localllm-coder-verified-pr-url
+  "The PR URL when it is exactly https://github.com/<repo>/pull/<n> of the repo
+  that was published (case-insensitive), else nil."
+  [repo url]
+  (when-let [[_ owner name] (re-matches #"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/\d+" (str url))]
+    (when (= (str/lower-case (str repo)) (str/lower-case (str owner "/" name)))
+      url)))
+
+(defn localllm-coder-review-pr-note
+  "One Notes line for the run: per repo 作成 / 既存PRを更新 with the URL,
+  未作成 (this run touched no PR) or 確認不能 (no URL). Only category names, no
+  stderr detail."
+  [run-id result publish publish-enabled?]
+  (str "確認用PR記録 run=" run-id ": "
+       (cond
+         (and (nil? publish) (not= "owner-acceptance" result)) (str "未作成 (公開対象外: 結果 " result ")")
+         (and (nil? publish) (not publish-enabled?)) "未作成 (公開無効)"
+         (empty? publish) "未作成 (差分なし)"
+         :else
+         (str/join "; "
+                   (for [{:keys [repo ok? pr-url updated? category]} publish
+                         :let [url (when ok? (localllm-coder-verified-pr-url repo pr-url))]]
+                     (cond
+                       url (str (if updated? "既存PRを更新" "作成") " " url " (" repo ")")
+                       ok? (str "確認不能 (" repo ": publish-pr-url-unverified)")
+                       (contains? localllm-coder-review-pr-unverifiable category) (str "確認不能 (" repo ": " category ")")
+                       :else (str "未作成 (" repo ": " category ")")))))))
+
+(defn record-localllm-coder-review-pr!
+  "Append the record once per run (marker `確認用PR記録 run=<run-id>`), only while
+  this run owns the ticket lock. Returns :recorded, :duplicate or :lock-lost."
+  [ticket-id lock run-id note]
+  (let [result (atom nil)
+        owned? (call-as-lock-owner! ticket-id lock
+                                    #(reset! result (append-note-once! ticket-id (str "確認用PR記録 run=" run-id ":") note)))]
+    (if owned? @result :lock-lost)))
+
 (defn run-localllm-coder! [ticket-id action lane agent lock]
   (let [run (:run-id lock) dir (run-dir ticket-id run)
         workspace (binding [*workspace-carryover-allowed?* false] (prepare-run-workspace! ticket-id run))
@@ -7444,6 +7492,16 @@
                     :patch-path (str patch-path) :result result}]
       (spit (str last-path) last-message)
       (spit (str (fs/path dir "localllm-coder.edn")) (pr-str evidence))
+      ;; BOXP-1110: before the finished line, the lane move and the event. A
+      ;; planned shutdown publishes nothing and is resumed, so it records nothing.
+      (when-not (:shutdown? execution)
+        (try (let [recorded (record-localllm-coder-review-pr!
+                             ticket-id lock run
+                             (localllm-coder-review-pr-note run result publish (localllm-coder-publish-enabled?)))]
+               (when (= :lock-lost recorded)
+                 (log! (str "run " run " for " ticket-id ": review PR record skipped, the ticket lock is no longer this run's"))))
+             (catch Exception e
+               (log! (str "run " run " for " ticket-id ": review PR record failed: " (sanitize-blocker-reason (.getMessage e)))))))
       (if (:shutdown? execution)
         (mark-run! ticket-id run :interrupted {:action action :agent agent :lane lane :reason "planned workspace shutdown"
                                                 :shutdown {:owner-id (owner-id) :instance-id runner-instance-id :agent-exit-code exit :agent-stopped-at finished-at}})
@@ -17576,6 +17634,34 @@
                 (swap! failures conj label)))))
       (fs/delete-tree dir))
 
+    ;; BOXP-1110: the review PR record is written once per run, only while this
+    ;; run owns the ticket lock (spec 確認用PRの記録 3, 4).
+    (let [dir (str (fs/create-temp-dir {:prefix "boxp1110-review-pr"}))
+          tv (str (fs/path dir "vault"))
+          t "TEST-REVIEW-PR"
+          mine {:ticket t :run-id "R1" :owner-id "o1" :owner-instance-id "i1" :heartbeat-at (now-str)}
+          theirs (assoc mine :run-id "R2" :owner-instance-id "i2")
+          note "確認用PR記録 run=R1: 作成 https://github.com/o/r/pull/9 (o/r)"
+          label "coder review PR record is written once per run and only by the lock owner"]
+      (fs/create-dirs (fs/path tv "Tickets"))
+      (spit (str (fs/path tv "Tickets" (str t ".md"))) (str "---\nid: " t "\nstatus: in-progress\n---\n\n# " t "\n\n## Notes\n\n"))
+      (with-redefs [root (constantly dir) vault (constantly tv)]
+        (fs/create-dirs (fs/parent (lock-path t)))
+        (write-edn-file! (lock-path t) mine)
+        (let [first-write (record-localllm-coder-review-pr! t mine "R1" note)
+              again (record-localllm-coder-review-pr! t mine "R1" note)
+              _ (write-edn-file! (lock-path t) theirs)
+              lost (record-localllm-coder-review-pr! t mine "R1" (str/replace note "R1" "R1x"))
+              text (slurp (str (ticket-path t)))
+              lines (filter #(str/includes? % "確認用PR記録 run=R1") (str/split-lines text))]
+          (if (and (= :recorded first-write) (= :duplicate again) (= :lock-lost lost)
+                   (= 1 (count lines)) (str/includes? (first lines) "https://github.com/o/r/pull/9")
+                   (not (str/includes? text "R1x")))
+            (println (str "PASS: " label))
+            (do (println (str "FAIL: " label " results=" (pr-str [first-write again lost]) " lines=" (pr-str lines)))
+                (swap! failures conj label)))))
+      (fs/delete-tree dir))
+
     ;; BOXP-737 (spec R10): the ownership check and the writes of the lifecycle
     ;; commit form one ticket-guard critical section. A takeover attempted after
     ;; the check (here: while the card moves) waits until every commit write of
@@ -18275,6 +18361,38 @@
                   (str/includes? none "publish-push-failed") (str/includes? none "TASK_BOARD_REVIEW_PR: none")
                   (str/includes? off "TASK_BOARD_REVIEW_PR: none") (result-marker ok)])
                [false true false true true true "done"]]
+              ["BOXP-1110 coder review PR note distinguishes created, reused, not created and unverifiable"
+               (let [n (fn [result publish & [enabled?]] (localllm-coder-review-pr-note "R" result publish (if (nil? enabled?) true enabled?)))]
+                 [(n "owner-acceptance" [{:repo "boxp/arch" :ok? true :pr-url "https://github.com/boxp/arch/pull/16379" :updated? false}])
+                  (n "owner-acceptance" [{:repo "boxp/arch" :ok? true :pr-url "https://github.com/boxp/arch/pull/16379" :updated? true}])
+                  (n "owner-acceptance" [{:repo "boxp/arch" :ok? false :category "publish-ci-definition" :detail "changes to CI definitions"}])
+                  (n "owner-acceptance" [{:repo "boxp/arch" :ok? false :category "publish-pr-list-failed" :detail "secret-ish stderr"}])
+                  (n "owner-acceptance" [{:repo "boxp/arch" :ok? true :pr-url "https://github.com/evil/x/pull/1" :updated? false}])
+                  (n "owner-acceptance" [{:repo "Boxp/Arch" :ok? true :pr-url "https://github.com/boxp/arch/pull/2" :updated? false}])
+                  (n "owner-acceptance" [{:repo "boxp/arch" :ok? true :pr-url "https://github.com/boxp/arch/pull/3/files" :updated? false}])
+                  (n "blocked" nil)
+                  (n "owner-acceptance" nil false)
+                  (n "owner-acceptance" [])
+                  (n "owner-acceptance" [{:repo "o/a" :ok? true :pr-url "https://github.com/o/a/pull/1" :updated? false}
+                                         {:repo "o/b" :ok? false :category "publish-no-change"}
+                                         {:repo "*" :ok? false :category "publish-failed" :detail "boom"}])
+                  (n "owner-acceptance" [{:repo "*" :ok? false :category "publish-lock-lost"}])
+                  (n "owner-acceptance" [{:repo "o/a" :ok? false :category "publish-pr-create-failed"}
+                                         {:repo "o/b" :ok? false :category "publish-pr-edit-failed"}
+                                         {:repo "o/c" :ok? false :category "publish-push-failed"}])])
+               ["確認用PR記録 run=R: 作成 https://github.com/boxp/arch/pull/16379 (boxp/arch)"
+                "確認用PR記録 run=R: 既存PRを更新 https://github.com/boxp/arch/pull/16379 (boxp/arch)"
+                "確認用PR記録 run=R: 未作成 (boxp/arch: publish-ci-definition)"
+                "確認用PR記録 run=R: 確認不能 (boxp/arch: publish-pr-list-failed)"
+                "確認用PR記録 run=R: 確認不能 (boxp/arch: publish-pr-url-unverified)"
+                "確認用PR記録 run=R: 作成 https://github.com/boxp/arch/pull/2 (Boxp/Arch)"
+                "確認用PR記録 run=R: 確認不能 (boxp/arch: publish-pr-url-unverified)"
+                "確認用PR記録 run=R: 未作成 (公開対象外: 結果 blocked)"
+                "確認用PR記録 run=R: 未作成 (公開無効)"
+                "確認用PR記録 run=R: 未作成 (差分なし)"
+                "確認用PR記録 run=R: 作成 https://github.com/o/a/pull/1 (o/a); 未作成 (o/b: publish-no-change); 確認不能 (*: publish-failed)"
+                "確認用PR記録 run=R: 未作成 (*: publish-lock-lost)"
+                "確認用PR記録 run=R: 確認不能 (o/a: publish-pr-create-failed); 確認不能 (o/b: publish-pr-edit-failed); 未作成 (o/c: publish-push-failed)"]]
               ["coder publish with real git pushes only localllm-coder/<ticket>"
                (let [d (fs/create-temp-dir)
                      g (fn [dir & args] (let [r @(p/process (into ["git" "-C" (str dir)] args) {:out :string :err :string})]
