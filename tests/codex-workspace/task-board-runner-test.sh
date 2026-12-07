@@ -5827,8 +5827,12 @@ test_todo_hook_arguments() {
     (let [lines (filter #(str/starts-with? % "hooks.") (str/split-lines (slurp (first *command-line-args*))))
           ;; TOML basic strings allow only these escapes and exclude control characters.
           basic "\\\"(?:[^\\\"\\\\\\x00-\\x1f]|\\\\(?:[\\\"\\\\bfnrt]|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}))*\\\""
-          pattern (re-pattern (str "hooks\\.(PostToolUse|PreToolUse|Stop)=\\[\\{matcher=" basic ",hooks=\\[\\{type=\\\"command\\\",command=" basic "\\}\\]\\}\\]"))]
-      (when-not (and (= 3 (count lines)) (every? #(re-matches pattern %) lines))
+          cmd (str "\\{type=\\\"command\\\",command=" basic "\\}")
+          ;; BOXP-1109: PreToolUse may carry the pre-push review Bash guard as a second command.
+          pattern (re-pattern (str "hooks\\.(PostToolUse|PreToolUse|Stop)=\\[\\{matcher=" basic ",hooks=\\[" cmd "(?:," cmd ")*\\]\\}\\]"))
+          pre (first (filter #(str/starts-with? % "hooks.PreToolUse=") lines))]
+      (when-not (and (= 3 (count lines)) (every? #(re-matches pattern %) lines)
+                     (some? pre) (str/includes? pre "prepush_review.bb") (str/includes? pre "bash-guard"))
         (binding [*out* *err*] (println "invalid hook TOML"))
         (System/exit 1)))' "${tmp}/args"
 }
