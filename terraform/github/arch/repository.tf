@@ -9,6 +9,8 @@ import {
   id = "arch"
 }
 
+# 公開リポジトリは意図した設定 (取り込みで値を変えない)。
+#trivy:ignore:GIT-0001
 resource "github_repository" "arch" {
   name        = "arch"
   description = "My infra structure"
@@ -32,7 +34,10 @@ resource "github_repository" "arch" {
   merge_commit_message        = "PR_TITLE"
 
   # security_and_analysis は書かない (secret scanning などは無効のまま触らない)。
-  # vulnerability_alerts は provider で非推奨のため書かない。
+  # 実設定 (GET /vulnerability-alerts = 204) と同じ値。provider では非推奨だが、
+  # 別資源 github_repository_vulnerability_alerts だと trivy GIT-0003 が
+  # 有効と判定できないため、取り込み段階ではこの属性で持つ。
+  vulnerability_alerts = true
 
   lifecycle {
     prevent_destroy = true
