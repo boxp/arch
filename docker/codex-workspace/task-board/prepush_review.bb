@@ -240,8 +240,19 @@
 (defn split-flag [a]
   (if-let [[_ n v] (re-matches #"(--[A-Za-z0-9-]+)=(.*)" (str a))] [n v] [a nil]))
 
-(defn command-of [args]
-  (vec (take 2 (take-while #(not (str/starts-with? (str %) "-")) args))))
+(def value-flags
+  "Flags whose value is a separate argument, so it is not taken for a command word."
+  #{"-R" "--repo" "--hostname" "-t" "--title" "-b" "--body" "-F" "--body-file" "-c" "--comment" "--subject"})
+
+(defn command-of
+  "The first two command words, skipping flags (also global flags such as
+  `gh --repo o/r pr create`) and their values."
+  [args]
+  (loop [[a & more] args, words []]
+    (cond
+      (or (nil? a) (= 2 (count words))) words
+      (str/starts-with? (str a) "-") (recur (if (and (value-flags a) (not (str/includes? (str a) "="))) (rest more) more) words)
+      :else (recur more (conj words a)))))
 
 (defn parse-text-args [args & [comment-text?]]
   (loop [[a & more] args, acc {}]
@@ -290,7 +301,7 @@
       {:action :refuse :reason "gh api writes are not reviewed; use gh pr/issue create, edit or comment with explicit text"}
       (gated-commands cmd)
       (let [{:keys [need-title? need-body?]} (gated-commands cmd)
-            t (parse-text-args (drop 2 args) (#{"close" "reopen"} (second cmd)))]
+            t (parse-text-args args (#{"close" "reopen"} (second cmd)))]
         (cond
           (:undecidable t) {:action :refuse :reason (str (:undecidable t) " leaves the text undecided; pass --title and --body/--body-file")}
           (or (and need-title? (not (:title? t))) (and need-body? (not (:body? t))))

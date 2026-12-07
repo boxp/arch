@@ -240,6 +240,8 @@
     (is (= :pass (action ["pr" "close" "12"])))
     (is (= :review (action ["pr" "review" "12" "--comment" "-b" "x"])))
     (is (= :review (action ["pr" "merge" "12" "--squash" "--subject" "s" "--body" "b"])))
+    (is (= :review (action ["--repo" "o/r" "pr" "create" "--title" "t" "--body" "x"])) "global flags before the command")
+    (is (= :review (action ["-R" "o/r" "issue" "comment" "3" "--body" "x"])))
     (is (= :pass (action ["pr" "merge" "12" "--squash"])))
     (is (= :pass (action ["api" "graphql" "-f" "query=query { viewer { login } }"])))))
 
