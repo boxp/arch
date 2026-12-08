@@ -49,6 +49,9 @@
   (testing "example 7: a Claude assignee does not review its own work"
     (doseq [a ["claude" "claude-opus" "claude-fable" "fable" "fable-x"]]
       (is (= {:reviewer :codex :not-applied "implementer-is-claude" :designation "CD-01"} (decide designated pr head0 a)) a)))
+  (testing "rule 3.3: an unknown assignee cannot be shown independent"
+    (doseq [a [nil ""]]
+      (is (= {:reviewer :codex :not-applied "implementer-unknown" :designation "CD-01"} (decide designated pr head0 a)))))
   (testing "example 8: the same words outside a verified Owner approval do not count"
     (is (= {:reviewer :codex} (decide (add-condition base-ticket "制約" (designation-text pr head0) "hermes-agent") pr head0 "codex")))
     (is (= {:reviewer :codex} (decide (add-condition base-ticket "要確認" (designation-text pr head0) "claude-opus") pr head0 "codex")))

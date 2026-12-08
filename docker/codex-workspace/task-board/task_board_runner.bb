@@ -5616,6 +5616,7 @@
     (cond
       (empty? for-pr) {:reviewer :codex}
       (empty? exact) {:reviewer :codex :not-applied "head-mismatch" :designation (:id (last for-pr))}
+      (str/blank? (str assignee)) {:reviewer :codex :not-applied "implementer-unknown" :designation (:id (last exact))}
       (claude-route? assignee) {:reviewer :codex :not-applied "implementer-is-claude" :designation (:id (last exact))}
       :else {:reviewer :claude :designation (:id (last exact)) :head head})))
 
