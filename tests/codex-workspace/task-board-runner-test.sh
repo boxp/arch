@@ -9901,11 +9901,11 @@ test_prune_hold_class() {
   for ticket in BOXP-1201 BOXP-1202 BOXP-1203 BOXP-1204 BOXP-1205 BOXP-1206; do
     [[ -d "${ws}/${ticket}/${old}" ]] || fail "class is a record only: ${ticket} must stay"
   done
-  grep -F ':event :prune-run' "${metrics}" | grep -F '"BOXP-1203"' | grep -qF ':hold-class "U1"' ||
+  grep -qF ':hold-class "U1"' <<<"$(grep -F ':event :prune-run' "${metrics}" | grep -F '"BOXP-1203"')" ||
     fail "expected the BOXP-1203 prune-run metric to carry :hold-class U1"
-  grep -F ':event :prune-summary' "${metrics}" | grep -qF ':held-by-class {"U1" 1, "U2" 1, "U3" 2, "fixture" 2}' ||
+  grep -qF ':held-by-class {"U1" 1, "U2" 1, "U3" 2, "fixture" 2}' <<<"$(grep -F ':event :prune-summary' "${metrics}")" ||
     fail "expected the prune summary to count holds by class"
-  grep -F ':event :prune-summary' "${metrics}" | grep -qE ':held-bytes-by-class \{"U1" [0-9]+, "U2" [0-9]+, "U3" [0-9]+, "fixture" [0-9]+\}' ||
+  grep -qE ':held-bytes-by-class \{"U1" [0-9]+, "U2" [0-9]+, "U3" [0-9]+, "fixture" [0-9]+\}' <<<"$(grep -F ':event :prune-summary' "${metrics}")" ||
     fail "expected the prune summary to sum held bytes by class"
 
   # With no GitHub lookups left the U classes become unknown; a tmp/ fixture
