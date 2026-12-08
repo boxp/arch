@@ -13219,13 +13219,140 @@
           (or (some (fn [sha]
                       (case (github-commit-status gh-cache repo sha)
                         :exists nil
-                        :missing {:hold (str "commit-not-on-github sha=" sha)}
+                        ;; BOXP-1135: what the hold class needs; the hold itself
+                        ;; is decided here alone.
+                        :missing {:hold (str "commit-not-on-github sha=" sha)
+                                  :unpushed {:repo repo :shas (vec shas)}}
                         {:hold (str "github-check-failed sha=" sha)}))
                     shas)
               {:repo repo
                :external-common-dir (when (and linked?
                                                (not (fs/starts-with? common-dir run-real)))
                                       (str common-dir))}))))))
+
+;; BOXP-1135 (spec codex-workspace-cleanup §3, design C3): the class of a
+;; checkout held by commit-not-on-github. A record only: nothing below changes
+;; whether a run is held, and any failure gives "unknown".
+(def hold-class-max-candidates 50)
+;; Git work for one checkout's class stops here (record only: never stall prune).
+(def hold-class-git-seconds 60)
+(def hold-class-rank {"U1" 1 "U2" 2 "unknown" 3 "U3" 4})
+
+(defn hold-class-max-lookups []
+  (prune-setting "CODEX_TASK_BOARD_HOLD_CLASS_MAX_LOOKUPS" #(parse-bounded-long % 300 0)))
+
+(defn github-repo-status
+  "Returns :exists, :missing (HTTP 404) or :unknown for `repo` itself. Cached
+  for one prune pass; a readable default branch also seeds its cache."
+  [cache repo]
+  (let [k [:repo-status repo]]
+    (or (get @cache k)
+        (let [{:keys [exit out err]} (command-result ["gh" "api" (str "repos/" repo) "--jq" ".default_branch"]
+                                                     {:timeout-seconds 60})
+              branch (str/trim (str out))
+              status (cond (zero? exit) :exists
+                           (re-find #"HTTP 404" (str err out)) :missing
+                           :else :unknown)]
+          (when (and (= :exists status) (re-matches #"[A-Za-z0-9._/-]+" branch) (not (str/includes? branch "..")))
+            (swap! cache assoc [:default-branch repo] branch))
+          (swap! cache assoc k status)
+          status))))
+
+(defn hold-class-fixture-path?
+  "A checkout under the run's tmp/ or below a nested workspaces/ directory."
+  [run-real checkout]
+  (let [parts (map str (seq (fs/relativize run-real (fs/real-path checkout))))]
+    (or (= "tmp" (first parts)) (boolean (some #{"workspaces"} parts)))))
+
+(defn parse-ls-tree-z
+  "path -> object id from `git ls-tree -r -z`."
+  [out]
+  (into {} (keep (fn [entry]
+                   (let [[meta path] (str/split entry #"\t" 2)
+                         [_ _ object] (str/split (str meta) #" ")]
+                     (when (and path object) [path object]))))
+        (remove str/blank? (str/split out #"\u0000"))))
+
+(defn parse-diff-tree-z
+  "[status dst-object path] from `git diff-tree -r -z --no-renames`."
+  [out]
+  (->> (str/split out #"\u0000")
+       (remove str/blank?)
+       (partition 2)
+       (map (fn [[meta path]]
+              (let [[_ _ _ dst status] (str/split (str meta) #" ")]
+                [(subs (str status) 0 (min 1 (count (str status)))) dst path])))))
+
+(defn unpushed-hold-class
+  "fixture, U1, U2, U3 or unknown for a checkout held by commit-not-on-github.
+  `unpushed` is what inspect-checkout found: {:repo :shas}."
+  [{:keys [gh-cache class-budget]} run-real checkout {:keys [repo shas]}]
+  (try
+    (let [deadline (+ (System/nanoTime) (* hold-class-git-seconds 1000000000))
+          git (fn [& args]
+                (let [left (quot (- deadline (System/nanoTime)) 1000000000)]
+                  (when (< left 1) (throw (ex-info "hold class time limit" {})))
+                  (command-result (into ["git" "-C" (str checkout)] args) {:timeout-seconds left})))
+          out! (fn [r] (if (zero? (:exit r)) (:out r) (throw (ex-info "git failed" {}))))
+          budget (or class-budget (atom 0))
+          ;; Only lookups not answered earlier in this pass use the budget.
+          lookup (fn [k f] (cond (contains? @gh-cache k) (f)
+                                 (pos? @budget) (do (swap! budget dec) (f))
+                                 :else ::budget))
+          status (fn [sha] (lookup [repo sha] #(github-commit-status gh-cache repo sha)))]
+      (cond
+        (hold-class-fixture-path? run-real checkout) "fixture"
+        (or (nil? repo) (empty? shas)) "unknown"
+        :else
+        (let [repo-status (lookup [:repo-status repo] #(github-repo-status gh-cache repo))
+              statuses (when (= :exists repo-status) (into {} (map (fn [s] [s (status s)]) shas)))
+              candidates (set (remove #(= :exists (get statuses %)) shas))]
+          (cond
+            (= :missing repo-status) "fixture"
+            (not= :exists repo-status) "unknown"
+            (some #{::budget} (vals statuses)) "unknown"
+            (or (empty? candidates) (> (count candidates) hold-class-max-candidates)) "unknown"
+            :else
+            (let [head (str/trim (out! (git "rev-parse" "--verify" "HEAD^{commit}")))
+                  default (let [b (lookup [:default-branch repo] #(github-default-branch gh-cache repo))]
+                            (when (string? b) b))
+                  default-ref (when default (git "rev-parse" "--verify" "--quiet" (str "refs/remotes/origin/" default "^{commit}")))
+                  default-sha (when (and default-ref (zero? (:exit default-ref))) (not-empty (str/trim (:out default-ref))))
+                  ref-statuses (into {} (map (fn [s] [s (if (contains? statuses s) (get statuses s) (status s))]))
+                                     (distinct (remove nil? [head default-sha])))]
+              (if (some #{::budget} (vals ref-statuses))
+                "unknown"
+                (let [refs (sort (keep (fn [[s st]] (when (= :exists st) s)) ref-statuses))
+                      ref-trees (set (map #(str/trim (out! (git "rev-parse" (str % "^{tree}")))) refs))
+                      ref-objects (mapv #(parse-ls-tree-z (out! (git "ls-tree" "-r" "-z" "--full-tree" %))) refs)
+                      classify (fn [c]
+                                 (let [[_ parent] (str/split (str/trim (out! (git "rev-list" "--parents" "-n" "1" c))) #" ")
+                                       tree (str/trim (out! (git "rev-parse" (str c "^{tree}"))))]
+                                   (cond
+                                     (and parent (not (contains? candidates parent)) (not= :exists (status parent))) "unknown"
+                                     (contains? ref-trees tree) "U1"
+                                     :else
+                                     (let [changed (filter #(contains? #{"A" "M" "T"} (first %))
+                                                           (parse-diff-tree-z
+                                                            (out! (apply git "diff-tree" "-r" "-z" "--no-renames" "--no-commit-id"
+                                                                         (if parent [parent c] ["--root" c])))))]
+                                       (cond
+                                         (empty? changed) "U2"
+                                         (empty? refs) "unknown"
+                                         (every? (fn [[_ object path]] (some #(= object (get % path)) ref-objects)) changed) "U2"
+                                         :else "U3")))))]
+                  (apply max-key hold-class-rank (map classify (sort candidates))))))))))
+    (catch Exception _ "unknown")))
+
+(defn hold-reason-with-class
+  "The checkout's hold reason, with ` class=<class>` after a commit-not-on-github reason."
+  [ctx run-real held]
+  (let [reason (str (:hold held))]
+    (if (str/starts-with? reason "commit-not-on-github ")
+      (str reason " class=" (if-let [u (:unpushed held)]
+                              (unpushed-hold-class ctx run-real (:path held) u)
+                              "unknown"))
+      reason)))
 
 (defn localllm-coder-run?
   "True when the run dir carries the localllm-coder route marker or evidence."
@@ -13394,19 +13521,26 @@
     (try
       (let [m (or measurement unmeasured-workspace)
             prefix (first (str/split (or reason "unknown") #" " 2))
+            ;; BOXP-1135: the class of a commit-not-on-github hold (record only).
+            hold-class (second (re-find #" class=(\S+)" (str reason)))
             ;; A dry-run removes nothing: never count its plan as reclaimed space.
             would-delete? (and (:dry-run? ctx) (= result :deleted))]
         (workspace-metrics-write! (merge {:event :prune-run :ticket ticket-id :run run-id
                                           :result (if would-delete? :would-delete result)
-                                          :reason reason :mode mode} m))
+                                          :reason reason :mode mode}
+                                         (when (and hold-class (= result :held)) {:hold-class hold-class})
+                                         m))
         (cond
           would-delete? nil
           (= result :deleted)
           (if (:measured? m) (swap! (:capacity ctx) update :reclaimed-allocated-bytes-est + (:allocated-bytes m))
               (swap! (:capacity ctx) update :deleted-unmeasured inc))
           :else
-          (if (:measured? m) (swap! (:capacity ctx) update-in [:held-bytes-by-reason prefix] (fnil + 0) (:allocated-bytes m))
-              (swap! (:capacity ctx) update :held-unmeasured inc))))
+          (if (:measured? m)
+            (do (swap! (:capacity ctx) update-in [:held-bytes-by-reason prefix] (fnil + 0) (:allocated-bytes m))
+                (when hold-class
+                  (swap! (:capacity ctx) update :held-bytes-by-class #(update (or % (sorted-map)) hold-class (fnil + 0) (:allocated-bytes m)))))
+            (swap! (:capacity ctx) update :held-unmeasured inc))))
       (catch Exception e (log! (str "workspace-metrics: warning " (.getMessage e)))))))
 
 (declare owner-executable?)
@@ -13896,7 +14030,7 @@
                              (prune-ticket-status ctx ticket-id)))]
         (cond
           held
-          (hold (str (:hold held) " checkout=" (fs/relativize run-path (:path held))))
+          (hold (str (hold-reason-with-class ctx run-real held) " checkout=" (fs/relativize run-path (:path held))))
 
           stale-hold (hold stale-hold)
 
@@ -13980,6 +14114,8 @@
               :recent (swap! stats update :recent inc)
               :held (do
                       (swap! stats update :held inc)
+                      (when-let [c (second (re-find #" class=(\S+)" (str reason)))]
+                        (swap! stats update :held-by-class #(update (or % (sorted-map)) c (fnil inc 0))))
                       (log! (str "prune: hold " run-path " reason=" reason)))
               :ticket-skipped (skip-ticket! reason)
               nil)
@@ -15023,6 +15159,7 @@
               :today-date (java.time.LocalDate/now java.time.ZoneOffset/UTC)
               :now-instant (now)
               :gh-cache (atom {})
+              :class-budget (atom (hold-class-max-lookups))
               :affected-repos (atom #{})
               :planned (atom #{})
               :measure-count (atom 0)
@@ -15111,6 +15248,7 @@
     (println "reclaimed-allocated-bytes-est=" reclaimed)
     (println "net-bytes-est=" (- generated reclaimed))
     (println "held-bytes-by-reason=" (pr-str (or (:held-bytes-by-reason latest) {})))
+    (println "held-bytes-by-class=" (pr-str (or (:held-bytes-by-class latest) {})))
     (println "fs-free-bytes=" (pr-str (:fs-free-bytes latest)))
     (println "deleted-unmeasured=" (count (filter #(and (= :deleted (:result %)) (not (:measured? %))) runs)))
     (println "held-unmeasured=" (count (filter #(and (= :held (:result %)) (not (:measured? %))) runs)))))
