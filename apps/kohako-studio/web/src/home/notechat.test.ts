@@ -3,7 +3,9 @@ import { describe, expect, it } from 'vitest'
 import {
   type ConsultEvent,
   type ConsultState,
+  approvalHeading,
   consultFailure,
+  toolsLabel,
   type Chunk,
   chunkAt,
   chunkName,
@@ -423,5 +425,22 @@ describe('見ていた節が書き換わった時の表示（section_changed）'
       text: '見ていた節が書き換わりました。この質問は送っていません。上の「渡るもの」を確かめて、もう一度送ってください。',
       action: 'none',
     })
+  })
+})
+
+// 段 3（BOXP-1144）: vault note-consult-spec.md「段 3: 調べる・書く」の仕組み・例 S1〜S6 から。
+describe('段 3: 使った道具の表示と書き込みの確認', () => {
+  it('使った道具は種類の名前を日本語で並べる（知らない道具は名前のまま）', () => {
+    expect(toolsLabel(['search_files', 'read_file', 'web_search'])).toBe(
+      '使った道具: ノートの検索・ノートの読み取り・Web 検索',
+    )
+    expect(toolsLabel(['write_file', 'patch'])).toBe('使った道具: ノートの作成・ノートの書き換え')
+    expect(toolsLabel(['mcp_x'])).toBe('使った道具: mcp_x')
+    expect(toolsLabel([])).toBe('')
+    expect(toolsLabel(undefined)).toBe('')
+  })
+  it('確認のカードの見出しは、作成と書き換えで分ける', () => {
+    expect(approvalHeading('write_file')).toBe('新しいノートを作ります。パスと中身を確かめてください')
+    expect(approvalHeading('patch')).toBe('ノートを書き換えます。前と後を確かめてください')
   })
 })

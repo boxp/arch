@@ -243,6 +243,9 @@ body.reduce-motion .board{animation:none}
 .nc-kohako{align-self:flex-start;background:#fff;box-shadow:0 0 0 1px rgba(107,79,160,.14)}
 .nc-basis{margin-top:6px!important;font-size:.72rem;color:var(--muted)}
 .nc-failed{color:#a1324a}
+.nc-approval{margin-top:8px;padding:8px 10px;border:1px solid var(--line,#d8d2c4);border-radius:8px;background:var(--card,#fffdf8)}
+.nc-approval-h{margin:0 0 6px;font-weight:600}
+.nc-approval-d{max-height:240px;overflow:auto;margin:0 0 6px;padding:6px 8px;white-space:pre-wrap;word-break:break-word;font-size:.78rem;background:rgba(0,0,0,.04);border-radius:6px}
 .nc-suggest{display:flex;flex-wrap:wrap;gap:6px}
 .nc-chip{min-height:36px;padding:4px 12px;font-size:.82rem;border-radius:999px;color:var(--purple);background:#fff;box-shadow:0 0 0 1px rgba(107,79,160,.25)}
 .nc-alert{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 10px;border-radius:12px;background:#fff4f0;box-shadow:0 0 0 1px rgba(161,50,74,.25);font-size:.82rem}
