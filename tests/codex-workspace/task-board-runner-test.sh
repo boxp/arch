@@ -4618,6 +4618,136 @@ test_prune_respects_board_lane() {
   assert_file_contains "${out}" '^prune: summary deleted=0 stale-deleted=0 held=0 skipped=2 .* skipped-detail=board-unreadable:2( reclaimed-est-bytes=[0-9]+ held-bytes=[0-9]+)?$'
 }
 
+
+# BOXP-1136: a card in the board's Archive lane that is checked and
+# status::done settles the ticket like a Done card (spec codex-workspace-cleanup §6).
+test_prune_archive_done_cards() {
+  local tmp vault state bin source known out ws r1 r2 r3 t board co parent wt ref
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  source="${tmp}/source"
+  known="${tmp}/known-shas"
+  out="${tmp}/prune.out"
+  ws="${state}/workspaces"
+  r1="20200101T000000Z-00000000-0000-0000-0000-000000000001"
+  r2="20200102T000000Z-00000000-0000-0000-0000-000000000002"
+  r3="20200103T000000Z-00000000-0000-0000-0000-000000000003"
+  mkdir -p "${bin}" "${state}/locks"
+  make_fake_gh "${bin}"
+  make_prune_source_repo "${source}"
+  git -C "${source}" rev-parse HEAD >"${known}"
+  board="${vault}/Boards/Task Board.md"
+  write_board "${vault}" '- [ ] [[Tickets/BOXP-1206|BOXP-1206: reopened]] #ticket status::ready'
+  printf '%s\n\n***\n\n## Archive\n\n' \
+    '- [x] [[Tickets/BOXP-1203|BOXP-1203: both]] #ticket status::done' >>"${board}"
+  # BOXP-1201: Archive done card; 3 old runs, one with a file outside the checkout -> all deleted.
+  # BOXP-1202: Archive card still blocked (BOXP-654 type) -> kept.
+  # BOXP-1203: Archive done card and a Done card -> deleted.
+  # BOXP-1204: Archive card checked but status::backlog -> kept.
+  # BOXP-1205: Archive done card but closed today -> kept.
+  # BOXP-1206: Archive done card, reopened in another lane -> kept.
+  # BOXP-1207: Archive done card, locked -> kept.
+  cat >>"${board}" <<'CARDS'
+- [x] [[Tickets/BOXP-1201|BOXP-1201: archived]] #ticket status::done
+- [ ] [[Tickets/BOXP-1202|BOXP-1202: archived blocked]] #ticket status::blocked
+- [x] [[Tickets/BOXP-1203|BOXP-1203: both]] #ticket status::done
+- [x] [[Tickets/BOXP-1204|BOXP-1204: archived backlog]] #ticket status::backlog
+- [x] [[Tickets/BOXP-1205|BOXP-1205: archived recent]] #ticket status::done
+- [x] [[Tickets/BOXP-1206|BOXP-1206: archived reopened]] #ticket status::done
+- [x] [[Tickets/BOXP-1207|BOXP-1207: archived locked]] #ticket status::done
+CARDS
+  for t in BOXP-1201 BOXP-1202 BOXP-1203 BOXP-1204 BOXP-1205 BOXP-1206 BOXP-1207; do
+    if [[ "${t}" == BOXP-1205 ]]; then
+      write_prune_ticket "${vault}" "${t}" done "$(date -u +%Y-%m-%d)"
+    else
+      write_prune_ticket "${vault}" "${t}" done 2020-01-01
+    fi
+    add_prune_run "${state}" "${source}" "${t}" "${r1}" >/dev/null
+    add_prune_run "${state}" "${source}" "${t}" "${r2}" >/dev/null
+    add_prune_run "${state}" "${source}" "${t}" "${r3}" >/dev/null
+  done
+  echo note >"${ws}/BOXP-1201/${r3}/notes.md"
+  echo lock >"${state}/locks/BOXP-1207.edn"
+
+  # The switch off keeps the old reading: every Archive card is not done.
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" CODEX_TASK_BOARD_PRUNE_ARCHIVE_DONE=off run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune with archive switch off failed"
+  [[ -d "${ws}/BOXP-1201/${r1}" ]] || fail "archive switch off still deleted an Archive run"
+  [[ -d "${ws}/BOXP-1203/${r1}" ]] || fail "archive switch off deleted a ticket with an Archive card"
+
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune with Archive cards failed"
+  [[ ! -e "${ws}/BOXP-1201" ]] || fail "Archive done ticket runs (latest and outside files included) were not deleted"
+  [[ ! -e "${ws}/BOXP-1203" ]] || fail "Archive+Done ticket runs were not deleted"
+  for t in BOXP-1202 BOXP-1204 BOXP-1205 BOXP-1206 BOXP-1207; do
+    [[ -d "${ws}/${t}/${r1}" && -d "${ws}/${t}/${r3}" ]] || fail "unsettled Archive ticket run removed: ${t}"
+  done
+
+  # Generated-output reclaim reads the same settled cards.
+  CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" TEST_RUNNER="${RUNNER}" bb -e '
+    (System/setProperty "babashka.file" "/tmp/load-runner.bb")
+    (load-file (System/getenv "TEST_RUNNER"))
+    (prn [(generated-ticket-hold "BOXP-1201") (generated-ticket-hold "BOXP-1202")
+          (generated-ticket-hold "BOXP-1203") (generated-ticket-hold "BOXP-1206")])' >"${out}"
+  assert_file_contains "${out}" '^\[nil "not-single-done-card" "not-single-done-card" "not-single-done-card"\]$'
+
+  # Shared parent: an owned clone in an Archive run with another run's worktree
+  # registered is kept; the Done lane keeps its old behaviour.
+  printf '%s\n' '- [x] [[Tickets/BOXP-1208|BOXP-1208: archived parent]] #ticket status::done' >>"${board}"
+  write_prune_ticket "${vault}" BOXP-1208 done 2020-01-01
+  write_prune_ticket "${vault}" BOXP-1209 in-progress 2020-01-01
+  parent="${ws}/BOXP-1208/${r1}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${parent}")"
+  git clone -q "${source}" "${parent}"
+  git -C "${parent}" remote set-url origin https://github.com/boxp/example.git
+  git -C "${parent}" update-ref refs/remotes/origin/main HEAD
+  wt="${ws}/BOXP-1209/${r1}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${wt}")"
+  git -C "${parent}" worktree add -q -b child "${wt}" HEAD
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune with a shared parent failed"
+  [[ -d "${parent}" && -f "${wt}/.git" ]] || fail "Archive run that is a shared parent was removed"
+  assert_file_contains "${out}" "BOXP-1208/${r1} reason=shared-parent"
+  # Once the child worktree is gone the parent goes like any done run.
+  git -C "${parent}" worktree remove --force "${wt}"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune after the child worktree left failed"
+  [[ ! -e "${ws}/BOXP-1208" ]] || fail "Archive run kept after its child worktree was removed"
+
+  # Reference target: another run's clone borrowing objects through alternates.
+  printf '%s\n' '- [x] [[Tickets/BOXP-1210|BOXP-1210: archived referenced]] #ticket status::done' >>"${board}"
+  write_prune_ticket "${vault}" BOXP-1210 done 2020-01-01
+  parent="${ws}/BOXP-1210/${r1}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${parent}")"
+  git clone -q "${source}" "${parent}"
+  git -C "${parent}" remote set-url origin https://github.com/boxp/example.git
+  git -C "${parent}" update-ref refs/remotes/origin/main HEAD
+  ref="${ws}/BOXP-1209/${r2}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${ref}")"
+  git clone -q --shared "${parent}" "${ref}"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune with an alternates reference failed"
+  [[ -d "${parent}" ]] || fail "Archive run referenced through alternates was removed"
+  assert_file_contains "${out}" "BOXP-1210/${r1} reason=alternates-referenced"
+
+  # A Done-lane ticket keeps today's behaviour: no shared-parent check.
+  printf '%s\n' '- [x] [[Tickets/BOXP-1211|BOXP-1211: done parent]] #ticket status::done' >"${tmp}/done-card"
+  sed -i "/^## Done\$/r ${tmp}/done-card" "${board}"
+  write_prune_ticket "${vault}" BOXP-1211 done 2020-01-01
+  parent="${ws}/BOXP-1211/${r1}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${parent}")"
+  git clone -q "${source}" "${parent}"
+  git -C "${parent}" remote set-url origin https://github.com/boxp/example.git
+  git -C "${parent}" update-ref refs/remotes/origin/main HEAD
+  wt="${ws}/BOXP-1209/${r3}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${wt}")"
+  git -C "${parent}" worktree add -q -b child2 "${wt}" HEAD
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune with a Done shared parent failed"
+  [[ ! -e "${ws}/BOXP-1211" ]] || fail "Done-lane behaviour changed: shared parent kept"
+}
 test_prune_invalid_settings_fall_back_to_defaults() {
   local tmp vault state out
   tmp="$(mktemp -d)"

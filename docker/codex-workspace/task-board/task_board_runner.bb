@@ -13302,10 +13302,10 @@
         (frontmatter-map (vec (str/split-lines (slurp (str path)))))
         (catch Exception _ nil)))))
 
-(defn board-card-lanes
-  "Headings of the lanes holding the ticket's cards (empty when it has no
+(defn board-card-entries
+  "The ticket's cards as {:lane heading :line card} (empty when it has no
   card), or nil when the board cannot be read. Unlike parse-board-cards this
-  also sees lanes the runner does not manage, such as Draft."
+  also sees lanes the runner does not manage, such as Draft and Archive."
   [ticket-id]
   (try
     (let [path (board-path)]
@@ -13313,15 +13313,37 @@
         ;; board-mutex keeps a half-written board from this JVM out of the read.
         (let [lines (locking board-mutex
                       (str/split-lines (slurp (str path))))]
-          (:lanes (reduce (fn [{:keys [lane] :as acc} line]
+          (:cards (reduce (fn [{:keys [lane] :as acc} line]
                             (if-let [[_ heading] (re-matches #"##\s+(.*?)\s*" line)]
                               (assoc acc :lane heading)
                               (cond-> acc
                                 (and (card-line? line) (= ticket-id (ticket-id-from-card line)))
-                                (update :lanes conj lane))))
-                          {:lane nil :lanes []}
+                                (update :cards conj {:lane lane :line line}))))
+                          {:lane nil :cards []}
                           lines)))))
     (catch Exception _ nil)))
+
+(defn board-card-lanes
+  "Headings of the lanes holding the ticket's cards (empty when it has no
+  card), or nil when the board cannot be read."
+  [ticket-id]
+  (some->> (board-card-entries ticket-id) (mapv :lane)))
+
+(defn archive-done-enabled? []
+  (not= "off" (some-> (System/getenv "CODEX_TASK_BOARD_PRUNE_ARCHIVE_DONE") str/trim str/lower-case)))
+
+(defn settled-card-lane
+  "BOXP-1136 (spec codex-workspace-cleanup §6): \"Done\" for a card in the Done
+  lane, \"Archive\" for a checked status::done card in the board's Archive
+  lane (unless switched off), nil for any other card. A ticket whose cards are
+  all settled is reclaimed like a Done ticket."
+  [{:keys [lane line]}]
+  (cond (= "Done" lane) "Done"
+        (and (= "Archive" lane)
+             (archive-done-enabled?)
+             (re-matches #"\s*-\s+\[[xX]\]\s+.*" line)
+             (= "done" (attr-value line "status"))) "Archive"
+        :else nil))
 
 (def stale-ticket-reasons #{"not-done" "within-retention" "locked-active"})
 
@@ -13339,17 +13361,21 @@
                       (try (lock-prune-info (read-edn-file (lock-path ticket-id) nil) ticket-id)
                            (catch Exception _ {:reason "locked"}))
                       {:reason "locked"}))
-        card-lanes (board-card-lanes ticket-id)]
+        cards (board-card-entries ticket-id)
+        settled (map settled-card-lane cards)]
     (cond
       (= "locked" (:reason lock-info)) (assoc lock-info :eligible? false)
-      (nil? card-lanes) {:eligible? false :reason "board-unreadable"}
+      (nil? cards) {:eligible? false :reason "board-unreadable"}
       ;; The board lane is the source of truth and frontmatter only follows at
       ;; the next sync, so a card moved out of Done wins over `status: done`.
-      ;; Tickets without a card are judged by frontmatter alone.
+      ;; Tickets without a card are judged by frontmatter alone. A checked
+      ;; status::done card in Archive counts as Done (BOXP-1136).
       (nil? (ticket-frontmatter-or-nil ticket-id)) {:eligible? false :reason "ticket-missing"}
       lock-info (assoc lock-info :eligible? false)
-      (some #(not= "Done" %) card-lanes) {:eligible? false :reason "not-done"}
-      :else (prune-ticket-decision (ticket-frontmatter-or-nil ticket-id) today-date retention-days))))
+      (some nil? settled) {:eligible? false :reason "not-done"}
+      :else (let [decision (prune-ticket-decision (ticket-frontmatter-or-nil ticket-id) today-date retention-days)]
+              (cond-> decision
+                (and (:eligible? decision) (some #{"Archive"} settled)) (assoc :archive? true))))))
 
 (def unmeasured-workspace {:apparent-bytes nil :allocated-bytes nil :measured? false :basis "unmeasured"})
 
@@ -13814,6 +13840,55 @@
              (when bytes (str " bytes=" bytes)) (when reason (str " reason=" reason))))
   (workspace-metrics-write! {:event :salvage :ticket ticket-id :run run-id :result result :reason reason :salvage-bytes bytes}))
 
+(defn- subdirs [dir]
+  (if (fs/directory? dir {:nofollow-links true})
+    (filter #(fs/directory? % {:nofollow-links true}) (fs/list-dir dir))
+    []))
+
+(defn alternates-reference-hold
+  "BOXP-1136 §6.3: a reason when a clone at the standard place of another run
+  (workspaces/<ticket>/<run>/ghq/github.com/<owner>/<repo>) borrows objects
+  from inside `run-real` through objects/info/alternates."
+  [run-real]
+  (first
+   (for [ticket (subdirs (workspaces-dir)) run (subdirs ticket)
+         owner (subdirs (fs/path run "ghq" "github.com")) repo (subdirs owner)
+         :let [alt (fs/path repo ".git" "objects" "info" "alternates")]
+         :when (and (fs/regular-file? alt {:nofollow-links true})
+                    (not (fs/starts-with? (fs/real-path run) run-real)))
+         line (str/split-lines (slurp (str alt)))
+         :let [p (str/trim line)]
+         :when (and (not (str/blank? p)) (not (str/starts-with? p "#")))
+         :let [target (if (fs/absolute? p) (fs/path p) (fs/path (fs/parent (fs/parent alt)) p))]
+         :when (and (fs/exists? target) (fs/starts-with? (fs/real-path target) run-real))]
+     (str "alternates-referenced by=" (fs/relativize (workspaces-dir) repo)))))
+
+(defn archive-reference-hold
+  "BOXP-1136 §6.3: only for runs of a ticket settled through an Archive card.
+  Keeps a run whose own clone is the parent of a worktree outside the run, or
+  whose objects another run's clone borrows; a failed check keeps it too."
+  [run-real checkouts]
+  (try
+    (or (some (fn [{:keys [path]}]
+                (let [git-dir (some-> (git-path path "--git-dir") fs/real-path)
+                      common (some-> (git-path path "--git-common-dir") fs/real-path)]
+                  (when (or (nil? git-dir) (nil? common))
+                    (throw (ex-info (str "git-dir unreadable checkout=" path) {})))
+                  (when (and (= git-dir common) (fs/starts-with? common run-real))
+                    (let [r (command-result ["git" "-C" (str path) "worktree" "list" "--porcelain"])]
+                      (when-not (zero? (:exit r))
+                        (throw (ex-info (str "worktree list failed checkout=" path) {})))
+                      (some (fn [wt]
+                              (let [wt (fs/path wt)]
+                                (when (and (fs/exists? wt {:nofollow-links true})
+                                           (not (fs/starts-with? (fs/real-path wt) run-real)))
+                                  (str "shared-parent checkout=" (fs/relativize run-real (fs/real-path path)) " worktree=" wt))))
+                            (keep #(second (re-matches #"worktree (.*)" %)) (str/split-lines (:out r))))))))
+              checkouts)
+        (alternates-reference-hold run-real))
+    (catch Exception e
+      (str "shared-parent-check-failed " (one-line (.getMessage e))))))
+
 (defn prune-run-under-guard!
   "Must run inside with-ticket-lock-guard so no run of the ticket can start
   between the lock check and the deletion. Returns {:result ...}.
@@ -13882,6 +13957,10 @@
             ;; here; a done run is checked for them like a stale one.
             coder-hold (when (and (= mode :done) (not held) (localllm-coder-run? ticket-id run-id))
                          (some #(inspect-ignored (:path %) (:repo %)) checkouts))
+            ;; BOXP-1136 §6.3: a ticket settled through an Archive card keeps
+            ;; runs that are a shared parent or a reference target.
+            archive-hold (when (and (= mode :done) (:archive? ticket) (not held))
+                           (archive-reference-hold run-real checkouts))
             branch (ticket-worktree-branch ticket-id run-id)
             branch-repos (distinct (keep (fn [{:keys [external-common-dir repo]}]
                                            (when external-common-dir
@@ -13901,6 +13980,8 @@
           stale-hold (hold stale-hold)
 
           coder-hold (do (unsalvage!) (hold (str "localllm-coder-" coder-hold)))
+
+          archive-hold (do (unsalvage!) (hold archive-hold))
 
           dry-run?
           (do
@@ -14050,12 +14131,13 @@
       reason)))
 
 (defn generated-ticket-hold [ticket-id]
-  (let [lanes (board-card-lanes ticket-id)
+  (let [cards (board-card-entries ticket-id)
         ticket (ticket-frontmatter-or-nil ticket-id)]
     (cond (fs/exists? (lock-path ticket-id) {:nofollow-links true}) "locked"
-          (nil? lanes) "board-unreadable"
+          (nil? cards) "board-unreadable"
           (nil? ticket) "ticket-missing"
-          (not= ["Done"] lanes) "not-single-done-card"
+          ;; One Done card or one checked status::done Archive card (BOXP-1136).
+          (not (and (= 1 (count cards)) (settled-card-lane (first cards)))) "not-single-done-card"
           (not= "done" (str/trim (str (:status ticket)))) "not-done")))
 
 (defn retained-done-latest-enabled? []
