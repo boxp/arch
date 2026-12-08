@@ -252,6 +252,8 @@ type Req = {
   delivers?: Delivered
   approval?: PendingApproval
   approvalResult?: 'once' | 'deny'
+  /** この run で前に答えた求めの id（Hermes の照会が答えの後もしばらく同じ求めを返すため、出し直さない）。run ごとに作り直す。 */
+  answered?: Set<string>
   logAs?: 'accepted' | 'retried'
   logBytes?: number
 }
@@ -353,20 +355,18 @@ export function createNoteChat(deps: {
         ...(r ? { tools: r.message.tools?.length ?? 0, approval: r.approvalResult ?? 'none' } : {}),
       }),
     )
-  /** 前に答えた求めの id（Hermes の照会が答えの後もしばらく同じ求めを返すため、出し直さない）。 */
-  const answered = new Set<string>()
   /** 承認の求めに 1 回だけ答える（今の求めを外してから送る。同じ求めへ 2 度は答えない）。 */
   const answer = async (r: Req, choice: 'once' | 'deny') => {
     const a = r.approval
     if (!a) return 'stale' as const
     r.approval = undefined
-    answered.add(a.key)
+    r.answered?.add(a.key)
     const before = r.approvalResult
     r.approvalResult = choice === 'deny' || r.approvalResult === 'deny' ? 'deny' : 'once'
     const s = await deps.hermes.approve(a.runId, choice, a.promptId, a.generation)
     // 届いたか分からない時は、同じ確認を残してもう一度答えられるようにする（止めている途中・次の求めが来た後は残さない）。
     if (s === 'unknown' && r.message.status === 'pending' && !r.cancelRequested && !r.approval) {
-      answered.delete(a.key)
+      r.answered?.delete(a.key)
       r.approval = a
       r.approvalResult = before
     }
@@ -381,7 +381,9 @@ export function createNoteChat(deps: {
     r.cancelRequested = undefined
     r.approval = undefined
     r.approvalResult = undefined
+    r.answered = new Set()
     r.message.tools = undefined
+    const answered = r.answered
     const controller = new AbortController()
     const onRun = (runId: string) => {
       r.runId = runId
@@ -456,6 +458,7 @@ export function createNoteChat(deps: {
       controller.abort()
       r.input = undefined
       r.approval = undefined
+      r.answered = undefined
       const t = threads.get(r.path)
       if (result.status === 'done' && !r.cancelRequested) {
         r.message.status = 'done'
