@@ -1047,6 +1047,8 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
   return {
     /** ノートが替わった・読めた・閉じた（プレビューから）。何も送らない。 */
     note(next: string | undefined) {
+      // 段 3: 確認のカードが見えなくなる（閉じる・別のノートへ移る）なら、その書き込みは断る。
+      if (approval && next !== path) void answerApproval(approval, 'deny')
       if (next === undefined) {
         remember()
         if (st.open) step({ type: 'close' })
@@ -1077,6 +1079,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     },
     setEnabled(on: boolean) {
       enabled = on
+      if (!on && approval) void answerApproval(approval, 'deny')
       if (!on && st.open) step({ type: 'close' })
       render()
     },
