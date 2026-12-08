@@ -12918,10 +12918,13 @@
   ;; live process cwd cannot be resolved, hold the run instead of deleting.
   ;; CODEX_TASK_BOARD_PRUNE_PROC_ROOT / _MOUNTINFO only redirect the scan for
   ;; fixture tests; the decision logic and fail-closed rules are unchanged.
-  ([run-real] (stale-process-hold run-real
+  ([run-real] (stale-process-hold run-real {}))
+  ([run-real opts] (stale-process-hold run-real
                                   (or (not-empty (System/getenv "CODEX_TASK_BOARD_PRUNE_MOUNTINFO")) "/proc/self/mountinfo")
-                                  (or (not-empty (System/getenv "CODEX_TASK_BOARD_PRUNE_PROC_ROOT")) "/proc")))
-  ([run-real mountinfo-path proc-root]
+                                  (or (not-empty (System/getenv "CODEX_TASK_BOARD_PRUNE_PROC_ROOT")) "/proc")
+                                  opts))
+  ([run-real mountinfo-path proc-root] (stale-process-hold run-real mountinfo-path proc-root {}))
+  ([run-real mountinfo-path proc-root {:keys [deep?]}]
    (let [inside? (fn [path] (try (fs/starts-with? (fs/path path) run-real) (catch Exception _ false)))
          unescape (fn [s] (str/replace s #"\\([0-7]{3})" (fn [[_ oct]] (str (char (Integer/parseInt oct 8))))))
          ;; procfs reports size 0; bb slurp fails on it with "Invalid argument",
@@ -12932,8 +12935,22 @@
                   (map #(nth (str/split % #" ") 4 nil) (str/split-lines mountinfo)))
          procs (try (doall (filter #(re-matches #"[0-9]+" (fs/file-name %)) (fs/list-dir proc-root)))
                     (catch Exception _ nil))
+         ;; BOXP-1136 §6.3 (H13): for Archive runs also the process root, its
+         ;; open files and its arguments. A part the fixture or a gone process
+         ;; lacks counts as empty; any other read failure is unknown.
+         run-str (str run-real)
+         deep-inside? (fn [entry]
+                        (let [opt (fn [f] (try (f) (catch java.nio.file.NoSuchFileException _ nil)))
+                              root (opt #(str (fs/real-path (fs/path entry "root"))))
+                              fds (opt #(doall (keep (fn [fd] (opt (fn [] (str (java.nio.file.Files/readSymbolicLink fd)))))
+                                                     (fs/list-dir (fs/path entry "fd")))))
+                              args (opt #(str/split (String. (java.nio.file.Files/readAllBytes (fs/path entry "cmdline")) "UTF-8") #"\x00"))]
+                          (or (and root (inside? root))
+                              (some #(and (str/starts-with? % "/") (inside? %)) fds)
+                              (some #(str/includes? % run-str) args))))
          proc-state (fn [entry]
-                      (try (if (inside? (str (fs/real-path (fs/path entry "cwd")))) :inside :outside)
+                      (try (if (or (inside? (str (fs/real-path (fs/path entry "cwd"))))
+                                   (and deep? (deep-inside? entry))) :inside :outside)
                            (catch java.nio.file.NoSuchFileException _
                              ;; Process exited, or its cwd was deleted.
                              (if (fs/exists? entry) :outside :gone))
@@ -13403,7 +13420,8 @@
 
 (defn delete-run-workspace!
   "Returns nil on success or a hold reason when the run could not be removed."
-  [{:keys [affected-repos]} run-path checkouts]
+  ([ctx run-path checkouts] (delete-run-workspace! ctx run-path checkouts (constantly nil)))
+  ([{:keys [affected-repos]} run-path checkouts before-delete]
   (or (some (fn [{:keys [path external-common-dir]}]
               (when external-common-dir
                 (swap! affected-repos conj external-common-dir)
@@ -13414,11 +13432,14 @@
                   (when-not (zero? (:exit removed))
                     (str "worktree-remove-failed checkout=" path " " (one-line (:err removed)))))))
             checkouts)
+      ;; BOXP-1136 §6.3 (H14): worktree removal can take up to 600s, so the
+      ;; caller may look at the ticket once more before the rest goes.
+      (before-delete)
       (try
         (fs/delete-tree run-path)
         nil
         (catch Exception e
-          (str "delete-failed " (one-line (.getMessage e)))))))
+          (str "delete-failed " (one-line (.getMessage e))))))))
 
 (defn ticket-frontmatter-or-nil [ticket-id]
   ;; `ticket-frontmatter` exits the process on a missing file; pruning also
@@ -13976,128 +13997,68 @@
              (when bytes (str " bytes=" bytes)) (when reason (str " reason=" reason))))
   (workspace-metrics-write! {:event :salvage :ticket ticket-id :run run-id :result result :reason reason :salvage-bytes bytes}))
 
-(defn- subdirs [dir]
-  (if (fs/directory? dir {:nofollow-links true})
-    (filter #(fs/directory? % {:nofollow-links true}) (fs/list-dir dir))
-    []))
-
-(defn- read-text [path]
-  (String. (java.nio.file.Files/readAllBytes (fs/path path)) "UTF-8"))
-
-(defn- strip-one-newline [s]
-  (str/replace s #"\r?\n\z" ""))
-
-(defn git-unquote-path
-  "A path line as Git reads it from objects/info/alternates: a line starting
-  with a double quote is C-style quoted (\\\\ \\\" \\n \\t ... and \\ooo
-  octal bytes), any other line is taken as is."
-  [line]
-  (if-not (str/starts-with? line "\"")
-    line
-    (let [out (java.io.ByteArrayOutputStream.)
-          s line n (count s)]
-      (loop [i 1]
-        (cond
-          (>= i n) (throw (ex-info "unterminated quoted path" {}))
-          (= \" (.charAt s i)) (String. (.toByteArray out) "UTF-8")
-          (= \\ (.charAt s i))
-          (let [c (when (< (inc i) n) (.charAt s (inc i)))
-                simple {\a 7 \b 8 \f 12 \n 10 \r 13 \t 9 \v 11 \\ 92 \" 34}]
-            (cond
-              (contains? simple c) (do (.write out (int (simple c))) (recur (+ i 2)))
-              (and c (<= (int \0) (int c) (int \3)) (<= (+ i 4) n)
-                   (re-matches #"[0-7]{3}" (subs s (inc i) (+ i 4))))
-              (do (.write out (Integer/parseInt (subs s (inc i) (+ i 4)) 8)) (recur (+ i 4)))
-              :else (throw (ex-info "bad escape in quoted path" {}))))
-          :else (let [b (.getBytes (str (.charAt s i)) "UTF-8")]
-                  (.write out b 0 (alength b)) (recur (inc i))))))))
-
-(defn- clone-common-dir
-  "The common Git directory of the clone or worktree at `repo`: `.git` itself,
-  or where a `.git` file (`gitdir: X`, also from --separate-git-dir) points,
-  followed by its `commondir` for a linked worktree. Throws when unreadable."
-  [repo]
-  (let [dot-git (fs/path repo ".git")]
-    (cond
-      (fs/directory? dot-git {:nofollow-links true}) dot-git
-      (fs/regular-file? dot-git {:nofollow-links true})
-      (let [[_ target] (re-matches #"(?s)gitdir: (.+)" (strip-one-newline (read-text dot-git)))
-            _ (when-not target (throw (ex-info (str "gitfile unreadable repo=" repo) {})))
-            git-dir (let [p (fs/path target)] (if (fs/absolute? p) p (fs/path repo p)))
-            commondir (fs/path git-dir "commondir")]
-        (if (fs/regular-file? commondir {:nofollow-links true})
-          (let [p (fs/path (strip-one-newline (read-text commondir)))]
-            (if (fs/absolute? p) p (fs/path git-dir p)))
-          git-dir))
-      :else nil)))
-
-(defn alternates-reference-hold
-  "BOXP-1136 §6.3: a reason when a clone at the standard place of another run
-  (workspaces/<ticket>/<run>/ghq/github.com/<owner>/<repo>) borrows objects
-  from inside `run-real` through objects/info/alternates. The clone's Git
-  directory may sit elsewhere (`.git` file) and alternates lines may be
-  quoted the way Git writes them."
+(defn archive-own-git-dir-hold
+  "BOXP-1136 §6.3 (stagnation review BOXP-1137): a run of a ticket settled
+  through an Archive card is kept when it holds a Git directory of its own,
+  since only then can something outside the run borrow from it (a linked
+  worktree's parent, an alternates target, a --separate-git-dir home). The
+  decision is by name and shape over the whole tree, symlinks not followed:
+  a `.git` directory or symlink, a `.git` file pointing inside the run (or
+  unreadable), a directory holding HEAD next to objects or refs, anything
+  named `objects` that is a directory or symlink, or a `*.pack` file. Nothing
+  outside the run is scanned. A failed walk throws (the caller keeps the run)."
   [run-real]
-  (first
-   (for [ticket (subdirs (workspaces-dir)) run (subdirs ticket)
-         :when (not (fs/starts-with? (fs/real-path run) run-real))
-         owner (subdirs (fs/path run "ghq" "github.com")) repo (subdirs owner)
-         :let [common (clone-common-dir repo)
-               objects (some-> common (fs/path "objects"))
-               alt (some-> objects (fs/path "info" "alternates"))]
-         :when (and alt (fs/regular-file? alt {:nofollow-links true}))
-         line (str/split-lines (read-text alt))
-         :let [p (git-unquote-path (str/trim line))]
-         :when (and (not (str/blank? p)) (not (str/starts-with? p "#")))
-         :let [target (if (fs/absolute? p) (fs/path p) (fs/path objects p))]
-         :when (and (fs/exists? target) (fs/starts-with? (fs/real-path target) run-real))]
-     (str "alternates-referenced by=" (fs/relativize (workspaces-dir) repo)))))
-
-(defn run-git-dirs
-  "Every Git directory inside the run, bare clones and `.git` directories alike
-  (a directory holding a HEAD file and an objects directory). Symlinks are not
-  followed."
-  [run-real]
-  (let [found (volatile! [])]
-    (letfn [(visit [dir]
-              (when (and (fs/regular-file? (fs/path dir "HEAD") {:nofollow-links true})
-                         (fs/directory? (fs/path dir "objects") {:nofollow-links true}))
-                (vswap! found conj dir))
-              (doseq [entry (fs/list-dir dir)
-                      :when (fs/directory? entry {:nofollow-links true})]
-                (visit entry)))]
-      (visit run-real))
+  (let [run-real (fs/path run-real)
+        found (volatile! nil)
+        rel (fn [p] (one-line (str (fs/relativize run-real p))))
+        inside? (fn [p] (let [p (.normalize (fs/path p))]
+                          (or (fs/starts-with? p run-real)
+                              (and (fs/exists? p) (fs/starts-with? (fs/real-path p) run-real)))))
+        hit! (fn [what p] (vreset! found (str "archive-own-git-dir " what "=" (rel p))) :terminate)
+        gitfile-inside? (fn [p]
+                          (let [text (String. (java.nio.file.Files/readAllBytes p) "UTF-8")
+                                [_ target] (re-matches #"(?s)gitdir: (.+?)\r?\n?" text)]
+                            (or (nil? target)
+                                (inside? (let [t (fs/path target)]
+                                           (if (fs/absolute? t) t (fs/path (fs/parent p) t)))))))]
+    (fs/walk-file-tree
+     run-real
+     {:follow-links false
+      :pre-visit-dir
+      (fn [dir _]
+        (let [n (str (fs/file-name dir))
+              sib (fn [s] (fs/exists? (fs/path dir s) {:nofollow-links true}))]
+          (cond
+            (and (not= dir run-real) (= ".git" n)) (hit! "git-dir" dir)
+            (and (not= dir run-real) (= "objects" n)) (hit! "objects" dir)
+            (and (fs/regular-file? (fs/path dir "HEAD") {:nofollow-links true})
+                 (or (sib "objects") (sib "refs"))) (hit! "git-dir" dir)
+            :else :continue)))
+      :visit-file
+      (fn [p attrs]
+        (let [n (str (fs/file-name p))
+              link? (.isSymbolicLink ^java.nio.file.attribute.BasicFileAttributes attrs)]
+          (cond
+            (and (= ".git" n) link?) (hit! "git-link" p)
+            (and (= ".git" n) (gitfile-inside? p)) (hit! "git-file" p)
+            (and (= "objects" n) link?) (hit! "objects" p)
+            (str/ends-with? n ".pack") (hit! "pack" p)
+            :else :continue)))
+      :visit-file-failed
+      (fn [p e] (throw (ex-info (str "walk failed path=" (rel p) " " (one-line (str e))) {})))})
     @found))
-
-(defn shared-parent-hold
-  "BOXP-1136 §6.3: a reason when a Git directory inside the run (bare or not)
-  has a linked worktree outside the run. Read from <git-dir>/worktrees/*/gitdir
-  (the worktree's `.git` file path, kept whole so newlines in it survive)."
-  [run-real]
-  (first
-   (for [git-dir (run-git-dirs run-real)
-         entry (subdirs (fs/path git-dir "worktrees"))
-         :let [gitdir-file (fs/path entry "gitdir")]
-         :when (fs/exists? gitdir-file {:nofollow-links true})
-         :let [p (fs/path (strip-one-newline (read-text gitdir-file)))
-               wt (if (fs/absolute? p) (fs/parent p) (fs/parent (fs/path entry p)))]
-         :when (and (fs/exists? wt {:nofollow-links true})
-                    (not (fs/starts-with? (fs/real-path wt) run-real)))]
-     (str "shared-parent git-dir=" (one-line (str (fs/relativize run-real git-dir)))
-          " worktree=" (one-line (str wt))))))
 
 (defn archive-reference-hold
   "BOXP-1136 §6.3: only for runs of a ticket with an Archive card. Keeps a run
-  that is live (process or mount), whose Git directory is the parent of a
-  worktree outside the run, or whose objects another run's clone borrows; a
-  failed check keeps it too."
+  that is live (mount, or a process whose cwd, root, open files or arguments
+  are inside it) or that holds a Git directory of its own; a failed check
+  keeps it too."
   [run-real]
   (try
-    (or (stale-process-hold run-real)
-        (shared-parent-hold run-real)
-        (alternates-reference-hold run-real))
+    (or (stale-process-hold run-real {:deep? true})
+        (archive-own-git-dir-hold run-real))
     (catch Exception e
-      (str "shared-parent-check-failed " (one-line (.getMessage e))))))
+      (str "archive-check-failed " (one-line (.getMessage e))))))
 
 
 (defn prune-run-under-guard!
@@ -14169,7 +14130,7 @@
             coder-hold (when (and (= mode :done) (not held) (localllm-coder-run? ticket-id run-id))
                          (some #(inspect-ignored (:path %) (:repo %)) checkouts))
             ;; BOXP-1136 §6.3: a ticket settled through an Archive card keeps
-            ;; runs that are a shared parent or a reference target.
+            ;; runs that are live or hold a Git directory of their own.
             archive-hold (when (and (:archive? ticket) (not held) (not stale-hold))
                            (archive-reference-hold run-real))
             branch (ticket-worktree-branch ticket-id run-id)
@@ -14224,7 +14185,17 @@
 
           :else
           (let [measurement @measurement]
-          (if-let [reason (delete-run-workspace! ctx run-path checkouts)]
+          (if-let [reason (delete-run-workspace! ctx run-path checkouts
+                            (fn []
+                              (when (:archive? ticket)
+                                (let [r (if locked-unguarded?
+                                          (with-ticket-lock-guard ticket-id #(prune-ticket-status ctx ticket-id))
+                                          (prune-ticket-status ctx ticket-id))]
+                                  (when-not (and (if (= mode :done)
+                                                   (:eligible? r)
+                                                   (contains? stale-ticket-reasons (:reason r)))
+                                                 (not= run-id (:active-run-id r)))
+                                    (str "archive-ticket-changed-before-delete reason=" (:reason r)))))))]
             (hold reason)
             (do
               (log! (str "prune: delete " run-path))
