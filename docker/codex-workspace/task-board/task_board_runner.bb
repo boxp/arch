@@ -4936,10 +4936,98 @@
                (catch Exception _ 1))]
     (max 0 (min 2 n))))
 
-(defn record-codex-review-usage! [run-dir artifact-base pr-url proc duration-ms & [criteria]]
+;; BOXP-1155 (spec section "usage 記録の非機密メタデータ"): only enumerated
+;; values, counts and shape-checked strings; never text, paths or response ids.
+(defn- usage-meta-string [re v]
+  (when (and (string? v) (re-matches re v)) v))
+
+(def ^:private usage-model-re #"[A-Za-z0-9][A-Za-z0-9._:+-]{0,63}")
+
+(defn- usage-arg-after [args flag]
+  (second (drop-while #(not= flag %) args)))
+
+(defn- usage-requested-effort [args]
+  (some #(second (re-matches #"model_reasoning_effort=(.*)" (str %))) args))
+
+(defn- review-session-file [sessions-dir thread-id]
+  (when (and (string? thread-id)
+             (re-matches #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" thread-id)
+             sessions-dir (fs/directory? sessions-dir))
+    (first (fs/glob sessions-dir (str "*/*/*/rollout-*-" thread-id ".jsonl")))))
+
+(defn- usage-integers [m]
+  (when (map? m)
+    (not-empty (into {} (filter (comp integer? val)
+                                (select-keys m [:input_tokens :cached_input_tokens :output_tokens
+                                                :reasoning_output_tokens :cache_write_input_tokens :total_tokens]))))))
+
+(defn- review-session-meta [sessions-dir thread-id]
+  (try
+    (when-let [f (review-session-file sessions-dir thread-id)]
+      (let [events (review-failure-json-events (slurp (str f)))
+            meta (some #(when (= "session_meta" (:type %)) (:payload %)) events)
+            ctx (last (keep #(when (= "turn_context" (:type %)) (:payload %)) events))
+            counts (filter #(and (= "token_count" (get-in % [:payload :type]))
+                                 (map? (get-in % [:payload :info])))
+                           events)
+            info (get-in (last counts) [:payload :info])]
+        {:cli_version (usage-meta-string usage-model-re (:cli_version meta))
+         :model (usage-meta-string usage-model-re (:model ctx))
+         :reasoning_effort (usage-meta-string #"[a-z]{1,16}" (:effort ctx))
+         :model_requests (count counts)
+         :session_usage (usage-integers (:total_token_usage info))
+         :last_request_input_tokens (let [v (get-in info [:last_token_usage :input_tokens])]
+                                      (when (integer? v) v))}))
+    (catch Exception _ nil)))
+
+(defn- review-tool-counts [events]
+  (let [items (keep #(when (= "item.completed" (:type %)) (:item %)) events)
+        of-type (fn [t] (filter #(= t (:type %)) items))
+        commands (of-type "command_execution")]
+    {:tool_calls {:command (count commands)
+                  :mcp (count (of-type "mcp_tool_call"))
+                  :web_search (count (of-type "web_search"))}
+     :failed_commands (count (filter #(or (= "failed" (:status %))
+                                          (and (integer? (:exit_code %)) (not (zero? (:exit_code %)))))
+                                     commands))}))
+
+(defn- review-attempt-on-head
+  "Records of the same PR and head in this ticket's run directories, plus one."
+  [run-dir artifact-base pr-url head]
+  (inc (count (for [f (try (fs/glob (fs/parent (fs/path run-dir)) (str "*/" artifact-base "-usage.jsonl"))
+                           (catch Exception _ []))
+                    line (try (str/split-lines (slurp (str f))) (catch Exception _ []))
+                    :let [r (try (json/parse-string line true) (catch Exception _ nil))]
+                    :when (and (map? r) (= pr-url (:pr_url r)) (= head (:head_sha r)))]
+                r))))
+
+(defn review-usage-metadata
+  "Spec section \"usage 記録の非機密メタデータ\" (BOXP-1155). Unknown fields are omitted."
+  [run-dir artifact-base pr-url proc events thread-id {:keys [reviewer head args started-at sessions-dir]}]
+  (let [codex? (= :codex reviewer)
+        head (usage-meta-string #"[0-9a-f]{40}" head)
+        session (when codex? (review-session-meta (or sessions-dir (codex-sessions-dir)) thread-id))
+        failure (when (and codex? (not (zero? (:exit proc))))
+                  (:code (codex-review-failure proc {:sessions-dir (or sessions-dir (codex-sessions-dir))})))]
+    (into {}
+          (remove (comp nil? val))
+          (merge
+           {:reviewer (some-> reviewer name)
+            :head_sha head
+            :attempt_on_head (when head (review-attempt-on-head run-dir artifact-base pr-url head))
+            :started_at started-at
+            :session_status (cond (not codex?) "not_applicable" session "read" :else "missing")
+            :review_failure_code failure}
+           (when codex? (review-tool-counts events))
+           (dissoc session :model :reasoning_effort)
+           {:model (or (:model session) (usage-meta-string usage-model-re (usage-arg-after args "--model")))
+            :reasoning_effort (or (:reasoning_effort session)
+                                  (usage-meta-string #"[a-z]{1,16}" (usage-requested-effort args)))}))))
+
+(defn record-codex-review-usage! [run-dir artifact-base pr-url proc duration-ms & [criteria meta-opts]]
   (try
     (let [events (keep (fn [line]
-                         (try (json/parse-string line true)
+                         (try (let [e (json/parse-string line true)] (when (map? e) e))
                               (catch Exception _ nil)))
                        (str/split-lines (or (:out proc) "")))
           thread-id (:thread_id (first (filter #(= "thread.started" (:type %)) events)))
@@ -4947,12 +5035,18 @@
           keys [:input_tokens :cached_input_tokens :output_tokens :reasoning_output_tokens :cache_write_input_tokens]
           allowed (into {} (filter (comp integer? val) (select-keys (if (map? raw-usage) raw-usage {}) keys)))
           recorded? (and (contains? allowed :input_tokens) (contains? allowed :output_tokens))
-          record {:schema "codex-review-usage/v0" :recorded_at (str (java.time.Instant/now))
-                  :pr_url pr-url :exit_code (:exit proc) :duration_ms duration-ms
-                  :thread_id (when (string? thread-id) thread-id)
-                  :usage (when recorded? allowed) :usage_status (if recorded? "recorded" "unrecorded")
-                  ;; BOXP-951: version of the stop criteria this review used.
-                  :criteria criteria}]
+          meta (try (review-usage-metadata run-dir artifact-base pr-url proc events thread-id
+                                           (merge {:reviewer :codex} meta-opts))
+                    (catch Exception e
+                      (binding [*out* *err*] (println "Failed to read codex review metadata:" (.getMessage e)))
+                      {}))
+          record (merge {:schema "codex-review-usage/v1" :recorded_at (str (java.time.Instant/now))
+                         :pr_url pr-url :exit_code (:exit proc) :duration_ms duration-ms
+                         :thread_id (when (string? thread-id) thread-id)
+                         :usage (when recorded? allowed) :usage_status (if recorded? "recorded" "unrecorded")
+                         ;; BOXP-951: version of the stop criteria this review used.
+                         :criteria criteria}
+                        meta)]
       (spit (str (fs/path run-dir (str artifact-base "-usage.jsonl")))
             (str (json/generate-string record) "\n") :append true))
     (catch Exception e
@@ -6330,6 +6424,8 @@
                     (review-history-prompt history history-md)
                     diff)
         _ (when claude? (fs/delete-if-exists review-path))
+        model-args (when-not claude? (codex-review-model-profile-args))
+        started-at (str (java.time.Instant/now))
         started-ns (System/nanoTime)
         proc (cond
                designation-unresolved nil
@@ -6349,13 +6445,16 @@
                            (into ["--cd" (:dir ctx)])
 
                            true
-                           (into (codex-review-model-profile-args))
+                           (into model-args)
 
                            true
                            (conj "-"))
                          {:in prompt :out :string :err :string}))
         duration-ms (quot (- (System/nanoTime) started-ns) 1000000)
-        _ (when proc (record-codex-review-usage! run-dir artifact-base pr-url proc duration-ms criteria))
+        ;; BOXP-1155: non-confidential metadata for success and failure alike.
+        _ (when proc (record-codex-review-usage! run-dir artifact-base pr-url proc duration-ms criteria
+                                                 {:reviewer (if claude? :claude :codex) :head head
+                                                  :args model-args :started-at started-at}))
         claude-text (when claude? (claude-review-result-text proc))
         _ (when claude-text (spit (str review-path) claude-text))
         ;; Spec rule 7: claude without a usable result never reaches the judgment.
