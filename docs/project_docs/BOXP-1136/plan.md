@@ -30,5 +30,6 @@
 ## 導入
 
 1. 本人経路の【承認】（残る限界の許容）が Conditions に登録されてから、PR のゲート（CI・codex review）を通してマージ。
-2. runner への反映後、次の定期回収で Archive 票の run が消えること、非対象が残ること、runner が動き続けていることを確認する。
-3. 問題があれば `CODEX_TASK_BOARD_PRUNE_ARCHIVE_DONE=off`。
+2. 反映（image 配備）の直前に BOXP-1131 が Done であることを確かめ、結果を票の Notes に記録する（CD-01）。
+3. runner への反映後、次の定期回収で Archive 票の run が消えること、非対象が残ること、runner が動き続けていることを確認する。
+4. 問題があれば `CODEX_TASK_BOARD_PRUNE_ARCHIVE_DONE=off`。
