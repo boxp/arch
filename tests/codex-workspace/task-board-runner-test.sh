@@ -4731,6 +4731,37 @@ CARDS
   [[ -d "${parent}" ]] || fail "Archive run referenced through alternates was removed"
   assert_file_contains "${out}" "BOXP-1210/${r1} reason=alternates-referenced"
 
+  # A card moved from Done to Archive while the run is inspected gets the
+  # reference check at the final recheck (2026-12-08 codex review P1).
+  printf '%s\n' '- [x] [[Tickets/BOXP-1212|BOXP-1212: moving parent]] #ticket status::done' >"${tmp}/done-card"
+  sed -i "/^## Done\$/r ${tmp}/done-card" "${board}"
+  write_prune_ticket "${vault}" BOXP-1212 "done" 2020-01-01
+  parent="${ws}/BOXP-1212/${r1}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${parent}")"
+  git clone -q "${source}" "${parent}"
+  git -C "${parent}" remote set-url origin https://github.com/boxp/example.git
+  git -C "${parent}" update-ref refs/remotes/origin/main HEAD
+  wt="${ws}/BOXP-1209/20200104T000000Z-00000000-0000-0000-0000-000000000004/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${wt}")"
+  git -C "${parent}" worktree add -q -b child3 "${wt}" HEAD
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE=false \
+    CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" TEST_RUNNER="${RUNNER}" TEST_BOARD="${board}" bb -e '
+    (System/setProperty "babashka.file" "/tmp/load-runner.bb")
+    (load-file (System/getenv "TEST_RUNNER"))
+    (let [original inspect-checkout p (System/getenv "TEST_BOARD")]
+      (alter-var-root (var inspect-checkout)
+        (constantly (fn [& args]
+                      (let [card "- [x] [[Tickets/BOXP-1212|BOXP-1212: moving parent]] #ticket status::done"
+                            s (slurp p)]
+                        (when (and (clojure.string/includes? (str (second args)) "BOXP-1212")
+                                   (clojure.string/includes? (subs s 0 (clojure.string/index-of s "## Archive")) card))
+                          (spit p (str (clojure.string/replace s (str card "\n") "") card "\n"))))
+                      (apply original args)))))
+    (prune-workspaces! {})' >"${out}" 2>&1 || fail "prune with a card moving to Archive failed"
+  [[ -d "${parent}" && -f "${wt}/.git" ]] || fail "shared parent removed after its card moved to Archive during inspection"
+  assert_file_contains "${out}" "BOXP-1212/${r1} reason=shared-parent"
+  git -C "${parent}" worktree remove --force "${wt}"
+
   # A Done-lane ticket keeps today's behaviour: no shared-parent check.
   printf '%s\n' '- [x] [[Tickets/BOXP-1211|BOXP-1211: done parent]] #ticket status::done' >"${tmp}/done-card"
   sed -i "/^## Done\$/r ${tmp}/done-card" "${board}"

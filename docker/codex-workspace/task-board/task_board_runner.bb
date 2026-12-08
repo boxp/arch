@@ -13972,7 +13972,8 @@
                                  (measure-workspace! ctx run-path false 30)))
             recheck (delay (if locked-unguarded?
                              (with-ticket-lock-guard ticket-id #(prune-ticket-status ctx ticket-id))
-                             (prune-ticket-status ctx ticket-id)))]
+                             (prune-ticket-status ctx ticket-id)))
+            late-archive-hold (delay (archive-reference-hold run-real checkouts))]
         (cond
           held
           (hold (str (:hold held) " checkout=" (fs/relativize run-path (:path held))))
@@ -14004,6 +14005,12 @@
                               (map fs/file-name (child-directories (fs/path (workspaces-dir) ticket-id)))
                               (now) (stale-retention-hours) (keep-latest-runs))))))))
           (do (unsalvage!) {:result :ticket-skipped :reason (:reason @recheck)})
+
+          ;; BOXP-1136 §6.3: the card may have moved from Done to Archive
+          ;; during inspection, so the reference check also follows the
+          ;; final recheck (it is repeated right before deletion anyway).
+          (and (= mode :done) (:archive? @recheck) (force late-archive-hold))
+          (do (unsalvage!) (hold @late-archive-hold))
 
           :else
           (let [measurement @measurement]
