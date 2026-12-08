@@ -727,7 +727,10 @@
   (testing "example 34: an unreadable prerequisite stops before claude runs"
     (with-tickets {"BOXP-1131" "done"}
       (fn []
-        (doseq [body ["配備前提: BOXP-1131 が完了してから" "配備前提: 1131 が Done" "本番反映の配備前提として BOXP-1131 が Done"]]
+        (doseq [body ["配備前提: BOXP-1131 が完了してから" "配備前提: 1131 が Done" "本番反映の配備前提として BOXP-1131 が Done"
+                     ;; review P0: a tail that may add another prerequisite
+                     "配備前提: BOXP-1131 が Done、かつ BOXP-1132 が Done" "配備前提: BOXP-1131 が Done。boxp-1132 の後で"
+                     "配備前提: BOXP-1131 が Done。もう一つの前提あり" "配備前提: BOXP-1131 が Done and Done"]]
           (let [{r :result calls :calls} (fake-review! (with-prereq designated body) "claude-opus" [0 (claude-json clean)])]
             (is (= "deploy_prerequisite_unverified" (:review-failure-code r)) body)
             (is (= ["CD-02"] (:prerequisites-unreadable r)) body)
@@ -758,6 +761,12 @@
     (is (= {:items [{:id "CD-02" :tickets ["BOXP-1131"]}] :unreadable []}
            (review-deploy-prerequisites (add-condition designated "要確認" "配備前提: BOXP-1131 Done" "claude-opus"))))
     (is (= {:items [] :unreadable []} (review-deploy-prerequisites designated)))
+    (is (= {:items [{:id "CD-02" :tickets ["BOXP-1131"]}] :unreadable []}
+           (review-deploy-prerequisites (with-prereq designated "配備前提: BOXP-1131 が Done。反映後に問題が出たら CODEX_TASK_BOARD_PRUNE_ARCHIVE_DONE=off で止める。")))
+        "the spec example tail (no ticket id, Done or 前提) stays readable")
+    (is (= {:items [] :unreadable ["CD-02"]}
+           (review-deploy-prerequisites (with-prereq designated "配備前提: EXAMPLE-1 が Done、かつ EXAMPLE-2 が Done")))
+        "review P0: a compound prerequisite is unreadable, not EXAMPLE-1 only")
     (is (= :unknown (review-deploy-prerequisites (str/replace-first (with-prereq designated prereq-body) "が Done" "が Done 手で")))
         "a hand edit makes the whole Conditions unusable"))
   (testing "the real bundle builder keeps the prerequisites it read"

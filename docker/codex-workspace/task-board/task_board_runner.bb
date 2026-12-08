@@ -5784,14 +5784,19 @@
 (def deploy-prerequisite-marker-re #"配備前提")
 
 (def deploy-prerequisite-re
-  #"^配備前提:\s*([A-Z][A-Z0-9]*-[0-9]+(?:\s*[、,\s]\s*[A-Z][A-Z0-9]*-[0-9]+)*)\s*(?:が\s*)?Done(?=$|[\s。．.、,])")
+  #"^配備前提:\s*([A-Z][A-Z0-9]*-[0-9]+(?:\s*[、,\s]\s*[A-Z][A-Z0-9]*-[0-9]+)*)\s*(?:が\s*)?Done(?:$|(?=[\s。．.、,])(.*))")
+
+;; Review P0 (2026-12-08): a tail that names a ticket, `Done` or 前提 may add
+;; another prerequisite the runner would not check (`A が Done、かつ B が Done`),
+;; so such an item is unreadable.
+(def deploy-prerequisite-tail-forbidden-re #"(?i:[A-Z][A-Z0-9]*\s*-\s*[0-9]+)|Done|前提")
 
 (defn review-deploy-prerequisites
   "{:items [{:id :tickets}] :unreadable [id]} of the 【承認】【制約】【要確認】
   items of Conditions (not 【取消】) whose text mentions 配備前提: read when it
-  starts exactly with `配備前提: <ticket>[、<ticket>…] が Done`, unreadable
-  otherwise. :unknown when Conditions as a whole fail the same check as
-  `review-owner-approvals` (no todo module, no seal, an unreadable or
+  starts exactly with `配備前提: <ticket>[、<ticket>…] が Done` and the free
+  tail after it names no ticket id, `Done` or 前提; unreadable otherwise. :unknown
+  when Conditions as a whole fail the same check as `review-owner-approvals` (no todo module, no seal, an unreadable or
   hand-changed line). Never throws."
   [text]
   (if-not (and (string? text) @todo-module-loaded?)
@@ -5810,7 +5815,9 @@
                             :when (#{:approval :constraint :unconfirmed} (:kind c))
                             :let [t (str/trim (str (:text c)))]
                             :when (re-find deploy-prerequisite-marker-re t)]
-                        (if-let [[_ ids] (re-find deploy-prerequisite-re t)]
+                        (if-let [[_ ids] (let [m (re-find deploy-prerequisite-re t)]
+                                               (when-not (and m (re-find deploy-prerequisite-tail-forbidden-re (str (nth m 2))))
+                                                 m))]
                           {:id (:id c) :tickets (vec (distinct (re-seq #"[A-Z][A-Z0-9]*-[0-9]+" ids)))}
                           {:id (:id c) :unreadable? true}))]
             {:items (vec (remove :unreadable? found))

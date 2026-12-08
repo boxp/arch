@@ -46,3 +46,7 @@ BOXP-1150 の調査で、本人指定の独立 Claude レビュー（規則 6.1�
 - `tests/codex-workspace/task-board-review-reviewer-designation-test.bb`（例 29〜34 を追加。実装前に失敗を確認）
 - 既存のレビュー系テスト、runner テスト、CI、必須レビュー
 - マージ後に /opt runner がマージコミットと一致することを確認（配備確認）
+
+## レビュー対応（2026-12-08, codex review P0）
+
+- `配備前提: A が Done、かつ B が Done` で A だけを確かめて合格しえた。`Done` の後ろの説明に票 ID の形（大文字小文字を問わない）・`Done`・`前提` が出る項目は「読めない前提」として止める（fail-closed）。仕様の例 34 とテストに追加。
