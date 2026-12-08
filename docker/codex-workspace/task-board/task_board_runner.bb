@@ -5663,6 +5663,24 @@
   ;; A head-like token: 7-40 hex characters standing alone.
   #"(?i)(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])")
 
+(def claude-review-scope-reply-ref-re
+  ;; Rule 5.1 item 5: a reply reference in any spelling, with or without a value.
+  #"(?i)(?<![0-9a-z])(?:reply[_-]?id|event)\s*[=:＝：]")
+
+(def claude-review-scope-uuid-re
+  ;; Rule 5.1 item 5: reply ids are UUID-shaped.
+  #"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+(defn claude-review-scope-unreadable-ref?
+  "Rule 5.1 item 2: once this PR's own URL is removed, any URL, github.com or
+  pull(s)/N left in `text` is a reference the PR reading may misread."
+  [text o r num]
+  (let [q #(java.util.regex.Pattern/quote %)
+        own (re-pattern (str "(?i)(?<![0-9a-z.-])https://github\\.com/" (q o) "/" (q r)
+                             "/pull/0*" num "(?![0-9a-z/_-])"))
+        left (str/replace (str text) own " ")]
+    (boolean (re-find #"(?i)https?://|github\.com|pulls?/\d" left))))
+
 (defn claude-review-approved-scope
   "[{:id :text}] of `approvals` (verified by `review-owner-approvals`) that are
   not a reviewer designation, name this PR (at least one owner/repo reference and
@@ -5688,7 +5706,10 @@
                             (every? #(str/starts-with? h %) hexes)
                             (<= (count t) claude-review-scope-limit)
                             (= t (redact-secret-lines t))
-                            (not (re-find owner-reply-ref-re t)))]
+                            (not (re-find owner-reply-ref-re t))
+                            (not (re-find claude-review-scope-reply-ref-re t))
+                            (not (re-find claude-review-scope-uuid-re t))
+                            (not (claude-review-scope-unreadable-ref? t o r num)))]
              {:id id :text (str/replace t #"\s*\n\s*" " ")})))))
 
 (defn claude-review-approved-scope-prompt
@@ -5706,6 +5727,8 @@
          "Keep the usual severity, and say which part of the item does not cover it, when the defect is new or different, when its reach or impact is worse than the item states, "
          "when it is outside the item, or when you cannot tell whether the item covers it. "
          "A point whose approved scope you cannot read from the item is unverified: add a CODEX_REVIEW_UNVERIFIED line for it. "
+         "For a defect clearly inside an item, this P2 rule takes precedence over the instructions above and in the review history to keep an S1-S4 defect at P0 "
+         "or to judge an earlier finding by the usual policy; for every other defect those instructions apply unchanged. "
          "The runner does not drop or lower any finding: a P0 or P1 you report stays blocking.\n")))
 
 (defn claude-review-context-prompt
@@ -5909,12 +5932,14 @@
         ;; BOXP-951: the stop criteria are a version; v1 keeps the previous prompt unchanged.
         criteria (codex-review-criteria)
         visibility (when (= "v3" criteria) (review-repo-visibility pr-url))
-        prompt-head (str "CODEX_REVIEW_GATE\n"
+        head-with (fn [context-part] (str "CODEX_REVIEW_GATE\n"
                     (codex-review-policy criteria)
                     "Exactly one CODEX_REVIEW_RESULT line must appear. For a clean result, output the single line CODEX_REVIEW_RESULT: clean and nothing else except optional CODEX_REVIEW_UNVERIFIED lines and the CODEX_REVIEW_PRIOR lines required by the review history below. Otherwise return CODEX_REVIEW_RESULT: issues followed by exactly one line per finding: CODEX_REVIEW_FINDING: <P0|P1|P2|P3|nit> | <file:line or area> | <one-line description>. Every CODEX_REVIEW_FINDING line must carry one of the allowed severities and contain all three fields separated by \" | \", with a non-empty location and description. Every finding must have such a line. A point that could not be verified gets one line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>, with both fields non-empty; it is not a finding. Output nothing else: no prose, headings, or bullet lines outside those CODEX_REVIEW_FINDING, CODEX_REVIEW_UNVERIFIED and CODEX_REVIEW_PRIOR lines.\n\n"
                     "PR: " pr-url "\n"
                     (when visibility (str "Repository visibility: " visibility "\n"))
                     "\n"
+                    context-part))
+        prompt-head (head-with
                     (if claude?
                       ;; BOXP-1148 (rule 5.1): only the approvals that fit this PR and head.
                       (claude-review-context-prompt head criteria
@@ -5922,7 +5947,10 @@
                       (review-context-prompt (cond-> ctx (and (map? ctx) (not (:error ctx))) (assoc :head head)) criteria)))
         ;; BOXP-952 (spec rule 8, plan Y): the history keeps only ASCII words the
         ;; reviewer already receives in this prompt (fixed text, bundle part, diff).
-        vocab (review-history-vocabulary (str prompt-head (review-history-prompt history "") diff))
+        ;; BOXP-1148 (rule 5.1): built before the approved-scope paragraph is added,
+        ;; so a word only in an approval never stays in the persisted history.
+        vocab-head (if claude? (head-with (claude-review-context-prompt head criteria [])) prompt-head)
+        vocab (review-history-vocabulary (str vocab-head (review-history-prompt history "") diff))
         history-md (review-history-md history {:head head :vocab vocab})
         history-path (fs/path run-dir (str artifact-base "-history.md"))
         run-written? (try (spit (str history-path) history-md) true

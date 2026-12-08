@@ -554,5 +554,41 @@
         (is (str/includes? in "OWNER APPROVALS VERIFIED BY THE RUNNER"))
         (is (str/includes? in scope-body))))))
 
+;; BOXP-1148 revision (spec example 28a, 2026-12-08 review P2): look-alike PR
+;; references, reply references in any spelling, the history vocabulary and the
+;; severity precedence.
+(deftest approved-scope-revision
+  (testing "example 28a: look-alike or unreadable PR references drop the item"
+    (doseq [body ["https://notgithub.com/example/project/pull/9 の回収リスクを承認。"
+                  "https://github.com/example/project/pull/9abc の回収リスクを承認。"
+                  (str pr " と https://github.com/example/project/pulls/10 の回収リスクを承認。")
+                  (str pr " と https://example.com/x の回収リスクを承認。")]]
+      (is (empty? (claude-review-approved-scope (review-owner-approvals (with-scope body)) pr head0)) body))
+    (is (= 1 (count (claude-review-approved-scope (review-owner-approvals (with-scope (str pr "（回収リスクを承認）"))) pr head0)))
+        "this PR's URL itself is still accepted"))
+  (testing "example 28a: reply references in any spelling and UUID-shaped tokens drop the item"
+    (doseq [body [(str scope-body " event=") (str scope-body " reply_id: x") (str scope-body " event：x")
+                  (str scope-body " replyid=x") (str scope-body " 0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d")]]
+      (is (empty? (claude-review-approved-scope (review-owner-approvals (with-scope body)) pr head0)) body)))
+  (testing "spec rule 5.1: a 【承認】 written by the worker itself is not passed"
+    ;; the command refuses a worker-registered 【承認】, so the source is hand-set
+    (let [t (str/replace-first (with-scope scope-body) "由来: hermes-agent reply_id=r2" "由来: claude-opus")]
+      (is (str/includes? t "由来: claude-opus"))
+      (is (not (some #(= scope-body (:text %)) (claude-review-approved-scope (review-owner-approvals t) pr head0))))
+      (is (not (str/includes? (:in (claude-request t)) scope-body)))))
+  (testing "example 28a: words only in the approval stay masked in the review history"
+    (let [body (str scope-body " zorblaxquux")
+          hist {:runs [{:label "H" :run-id "r" :head old-head :verdict "issues"
+                        :items [{:id "H1" :severity "P0" :location "a.clj:1" :description "zorblaxquux deletes files"}]}]
+                :gaps []}]
+      (with-redefs [review-history (fn [& _] hist)]
+        (let [{:keys [in calls]} (claude-request (with-scope body))
+              d (:dir (:opts (first (claude-calls calls))))
+              md (slurp (str (fs/path d "review-history.md")))]
+          (is (str/includes? in body) "the approval itself reaches claude")
+          (is (not (str/includes? md "zorblaxquux")) "but not through the history")))))
+  (testing "example 28a: the prompt states that P2 owner-accepted takes precedence only inside an item"
+    (is (str/includes? (:in (claude-request (with-scope scope-body))) "takes precedence over"))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
