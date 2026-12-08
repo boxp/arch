@@ -2,7 +2,9 @@
 ;; BOXP-1141: a required review that ends without a result is classified from
 ;; enumerated values only; transient failures are re-run once inside the gate and
 ;; then returned to the assignee within the existing retry budget; only failures
-;; that need the Owner stay non-retryable. A review that did not run never passes.
+;; that need the Owner stay non-retryable. A provider safety refusal (cyber_policy)
+;; is kept apart from transient errors: the same request is never re-sent
+;; automatically (BOXP-1141 TD-01). A review that did not run never passes.
 ;; Expected values come from Projects/task-board-review-command-failure/spec.md
 ;; (Obsidian vault), not from the implementation. All data is synthetic.
 (require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str]
@@ -43,8 +45,8 @@
     (is (= {:code "response_stream_disconnected" :class :transient}
            (failure {:exit 1 :out (str (json/generate-string {:type "error" :codex_error_info {:response_stream_disconnected {:http_status_code nil}}}) "\n") :err ""}
                     (sessions-with nil)))))
-  (testing "rule 2.2: the provider's cybersecurity refusal text"
-    (is (= {:code "cyber_policy" :class :transient}
+  (testing "rule 2.2 / example 7a: the provider's cybersecurity refusal text"
+    (is (= {:code "cyber_policy" :class :provider-refusal}
            (failure {:exit 1 :out (str (json/generate-string {:type "turn.failed" :error {:message "This content was flagged for possible cybersecurity risk. If this seems wrong ..."}}) "\n") :err ""}
                     (sessions-with nil)))))
   (testing "rule 2.3 / example 4: input_error_code on stderr"
@@ -52,8 +54,8 @@
            (failure {:exit 1 :out started-out
                      :err "Error: turn/start: turn/start failed: Input exceeds the maximum length of 1048576 characters. (code -32602), data: {\"input_error_code\":\"input_too_large\",\"max_chars\":1048576,\"actual_chars\":1100000}"}
                     (sessions-with nil)))))
-  (testing "rule 2.4 / example 1: the session rollout of the same thread"
-    (is (= {:code "cyber_policy" :class :transient}
+  (testing "rule 2.4 / example 2b: the session rollout of the same thread"
+    (is (= {:code "cyber_policy" :class :provider-refusal}
            (failure {:exit 1 :out started-out :err ""} (sessions-with "cyber_policy")))))
   (testing "rule 2.4: a thread id that is not a UUID is not looked up"
     (is (= {:code "unknown" :class :owner}
@@ -63,7 +65,7 @@
     (is (= {:code "unknown" :class :owner} (failure {:exit 1 :out "" :err "boom"} (sessions-with nil))))
     (is (= {:code "usage_limit_exceeded" :class :owner} (failure {:exit 1 :out started-out :err ""} (sessions-with "usage_limit_exceeded"))))
     (is (= {:code "unauthorized" :class :owner} (failure {:exit 1 :out started-out :err ""} (sessions-with "unauthorized"))))
-    (is (= {:code "bio_policy" :class :owner} (failure {:exit 1 :out started-out :err ""} (sessions-with "bio_policy"))))
+    (is (= {:code "bio_policy" :class :provider-refusal} (failure {:exit 1 :out started-out :err ""} (sessions-with "bio_policy"))))
     (is (= {:code "unknown" :class :owner} (failure {:exit 1 :out started-out :err ""} (sessions-with "Cyber Policy!"))))))
 
 (def real-env env)
@@ -98,23 +100,35 @@
 (def p1 "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.clj:1 | wrong result\n")
 
 (deftest gate-rerun-and-retry
-  (testing "example 1: a transient refusal re-run once; the re-run's result decides"
-    (let [{r :result n :calls} (fake-review! [[1 nil "cyber_policy"] [0 clean nil]])]
+  (testing "example 1: a transient error re-run once; the re-run's result decides"
+    (let [{r :result n :calls} (fake-review! [[1 nil "server_overloaded"] [0 clean nil]])]
       (is (= 2 n))
       (is (true? (:ok? r)))
       (is (= 1 (:review-reruns r)))))
-  (testing "example 2: refused twice -> failed, retryable, never a pass"
-    (let [{r :result n :calls} (fake-review! [[1 nil "cyber_policy"] [1 nil "cyber_policy"] [0 clean nil]])]
+  (testing "example 2: failed twice -> failed, retryable, never a pass"
+    (let [{r :result n :calls} (fake-review! [[1 nil "server_overloaded"] [1 nil "server_overloaded"] [0 clean nil]])]
       (is (= 2 n))
       (is (false? (:ok? r)))
       (is (= :command-error (:failure-kind r)))
-      (is (= "cyber_policy" (:review-failure-code r)))
+      (is (= "server_overloaded" (:review-failure-code r)))
       (is (true? (:retryable? r)))
       (is (= 1 (:review-reruns r)))
-      (is (= "codex-review-transient-error" (:category (pr-gate-diagnostic r))))
+      (is (= "codex-review-transient-error" (:category (pr-gate-diagnostic r))))))
+  (testing "example 2b: a cyber_policy refusal is not re-sent and stops for a decision"
+    (let [{r :result n :calls} (fake-review! [[1 nil "cyber_policy"] [0 clean nil]])
+          d (pr-gate-diagnostic r)]
+      (is (= 1 n) "the same request is never re-sent automatically")
+      (is (false? (:ok? r)))
+      (is (= "cyber_policy" (:review-failure-code r)))
+      (is (false? (:retryable? r)))
+      (is (nil? (:review-reruns r)))
+      (is (= "codex-review-provider-refusal" (:category d)))
+      (is (str/includes? (:detail d) "not re-sent"))
+      (is (str/includes? (:detail d) "Recovery conditions"))
+      (is (= "blocked" (final-status :implement "continue" 0 r)))
       (is (not (str/includes? (pr-str r) secret-text)) "no provider message text is kept")))
   (testing "example 3: findings on the re-run are ordinary findings"
-    (let [{r :result} (fake-review! [[1 nil "cyber_policy"] [0 p1 nil]])]
+    (let [{r :result} (fake-review! [[1 nil "server_overloaded"] [0 p1 nil]])]
       (is (false? (:ok? r)))
       (is (= :findings (:failure-kind r)))))
   (testing "example 4: input too large -> no re-run, retryable"
@@ -131,17 +145,17 @@
         (is (false? (:retryable? r)))
         (is (= "codex-review-command-error" (:category (pr-gate-diagnostic r)))))))
   (testing "example 9: re-run limit 0"
-    (let [{r :result n :calls} (fake-review! [[1 nil "cyber_policy"] [0 clean nil]] {:limit "0"})]
+    (let [{r :result n :calls} (fake-review! [[1 nil "server_overloaded"] [0 clean nil]] {:limit "0"})]
       (is (= 1 n))
       (is (false? (:ok? r)))
       (is (true? (:retryable? r)))))
   (testing "rule 3: the re-run limit is clamped to 0..2"
-    (let [{n :calls} (fake-review! (vec (repeat 5 [1 nil "cyber_policy"])) {:limit "9"})]
+    (let [{n :calls} (fake-review! (vec (repeat 5 [1 nil "server_overloaded"])) {:limit "9"})]
       (is (= 3 n)))))
 
 (deftest retry-accounting
   (let [g {:ok? false :gate :codex-review :failure-kind :command-error :url pr :head head-sha
-           :review-failure-code "cyber_policy" :review-failure-class :transient :retryable? true}]
+           :review-failure-code "server_overloaded" :review-failure-class :transient :retryable? true}]
     (testing "rule 4: same PR, value and head share one retry count (stable fingerprint)"
       (is (= (retry-fingerprint (assoc g :fingerprint-key (review-failure-fingerprint-key g)))
              (retry-fingerprint (assoc g :message "other text" :fingerprint-key (review-failure-fingerprint-key g))))))
@@ -152,7 +166,7 @@
     (testing "rule 6: the Notes record names the value and never says it passed"
       (let [[e] (review-findings-entries "BOXP-1" "r1" g {})]
         (is (= :unavailable (:kind e)))
-        (is (str/includes? (:note e) "command-error:cyber_policy"))
+        (is (str/includes? (:note e) "command-error:server_overloaded"))
         (is (str/includes? (:note e) "実指摘なしではない"))))
     (testing "rule 5: the retry instruction forbids working around the refusal"
       (let [d (:detail (pr-gate-diagnostic g))]

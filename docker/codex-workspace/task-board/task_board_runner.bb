@@ -2414,6 +2414,7 @@
                                  ;; BOXP-1141 (spec rule 6)
                                  (case (:review-failure-class review-gate)
                                    :transient "codex-review-transient-error"
+                                   :provider-refusal "codex-review-provider-refusal"
                                    :input-too-large "codex-review-input-too-large"
                                    "codex-review-command-error"))
                  :pr-url "missing-pr-url"
@@ -2431,6 +2432,10 @@
                                  :transient (str "Codex review ended without a result (" (:review-failure-code review-gate)
                                                  ") after " (inc (long (or (:review-reruns review-gate) 0))) " attempt(s) on the same head. This is not a finding and not a pass. "
                                                  "Do not rephrase, hide or remove content of the PR to get around it. If nothing else needs fixing, return TASK_BOARD_RESULT: continue with the same PR URL; the gate runs the review again within the retry limit.")
+                                 :provider-refusal (str "Codex review was stopped by the provider's safety check (" (:review-failure-code review-gate)
+                                                        "). This is not a finding and not a pass, and the same request was not re-sent. Do not rephrase, hide or remove content of the PR to get around it. "
+                                                        "Recovery conditions (the required review is never skipped): (1) the Owner, or whoever the Owner delegated, allows one re-submission of the same head through the normal gate; "
+                                                        "(2) an alternative regular review route the Owner approved; or (3) an upstream fix of the false positive.")
                                  :input-too-large (str "Codex review could not start: the PR diff exceeds the review input limit (" (:review-failure-code review-gate) "). This is not a finding and not a pass. "
                                                        "Make the diff smaller in a legitimate way (split the PR, keep generated or vendored files out of the diff) so every change is still reviewed, then return TASK_BOARD_RESULT: continue with the PR URL(s).")
                                  (str "Codex review command failed (" (or (:review-failure-code review-gate) "unknown") "); the gate could not evaluate and needs the Owner.")))
@@ -4623,8 +4628,12 @@
 ;; message, stderr or review text is kept; only the value and its class.
 
 (def review-failure-transient-codes
-  #{"cyber_policy" "server_overloaded" "internal_server_error" "http_connection_failed"
+  #{"server_overloaded" "internal_server_error" "http_connection_failed"
     "response_stream_connection_failed" "response_stream_disconnected"})
+
+;; BOXP-1141 TD-01: a provider safety refusal is not a transient error. The same
+;; request is never re-sent automatically; the gate stops with recovery conditions.
+(def review-failure-refusal-codes #{"cyber_policy" "bio_policy" "misalignment_policy_violation"})
 
 (def review-failure-input-codes #{"input_too_large"})
 
@@ -4669,7 +4678,7 @@
       (catch Exception _ nil))))
 
 (defn codex-review-failure
-  "Spec rules 2 and 3: {:code value :class :transient|:input-too-large|:owner}."
+  "Spec rules 2 and 3: {:code value :class :transient|:provider-refusal|:input-too-large|:owner}."
   [proc & [{:keys [sessions-dir]}]]
   (let [events (review-failure-json-events (:out proc))
         thread-id (:thread_id (first (filter #(= "thread.started" (:type %)) events)))
@@ -4679,6 +4688,7 @@
                  "unknown")]
     {:code code
      :class (cond (review-failure-transient-codes code) :transient
+                  (review-failure-refusal-codes code) :provider-refusal
                   (review-failure-input-codes code) :input-too-large
                   :else :owner)}))
 
@@ -5662,7 +5672,7 @@
          :review-failure-code code
          :review-failure-class class
          :url pr-url
-         :retryable? (not= :owner class)
+         :retryable? (contains? #{:transient :input-too-large} class)
          :fingerprint-key (review-failure-fingerprint-key {:review-failure-code code :head head})
          :review-artifact (str review-path)
          :message (str "codex review command failed without a result (exit " (:exit proc)
