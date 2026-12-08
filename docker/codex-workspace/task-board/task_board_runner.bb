@@ -5651,18 +5651,105 @@
 (defn withhold-owner-reply-refs [text]
   (str/replace (str text) owner-reply-ref-re "$1=<withheld>"))
 
+;; BOXP-1148 (spec rule 5.1): the Owner's verified approvals that apply to this
+;; PR and head reach the designated claude reviewer as review material, CD
+;; number and text only. Each condition below drops an item rather than trims
+;; it, so an approval the runner cannot show to fit is never passed (the
+;; reviewer then reports at the usual severity: the stopping side).
+
+(def claude-review-scope-limit 600)
+
+(def claude-review-scope-hex-re
+  ;; A head-like token: 7-40 hex characters standing alone.
+  #"(?i)(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])")
+
+(def claude-review-scope-reply-ref-re
+  ;; Rule 5.1 item 5: a reply reference in any spelling, with or without a value.
+  #"(?i)(?<![0-9a-z])(?:reply[_-]?id|event)\s*[=:＝：]")
+
+(def claude-review-scope-uuid-re
+  ;; Rule 5.1 item 5: reply ids are UUID-shaped.
+  #"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+(defn claude-review-scope-unreadable-ref?
+  "Rule 5.1 item 2: once this PR's own URL is removed, any URL, github.com or
+  pull(s)/N left in `text` is a reference the PR reading may misread."
+  [text o r num]
+  (let [q #(java.util.regex.Pattern/quote %)
+        own (re-pattern (str "(?i)(?<![0-9a-z.-])https://github\\.com/" (q o) "/" (q r)
+                             "/pull/0*" num "(?![0-9a-z/_-])"))
+        left (str/replace (str text) own " ")]
+    (boolean (re-find #"(?i)https?://|github\.com|pulls?/\d" left))))
+
+(defn claude-review-approved-scope
+  "[{:id :text}] of `approvals` (verified by `review-owner-approvals`) that are
+  not a reviewer designation, name this PR (at least one owner/repo reference and
+  no other PR), name no head other than a prefix of `head`, fit
+  `claude-review-scope-limit` and carry no secret-shaped text or reply reference."
+  [approvals pr-url head]
+  (let [[_ o r num] (re-find #"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)" (str (normalize-pr-url pr-url)))
+        h (some-> head str str/lower-case)
+        this-pr? (fn [[ro rr rn]] (and (= rn num) (or (nil? ro) (and (= ro o) (= rr r)))))]
+    (if (or (nil? num) (str/blank? h) (not (sequential? approvals)))
+      []
+      (vec (for [{:keys [id text]} approvals
+                 :let [t (str/trim (str text))
+                       refs (review-designation-pr-refs t)
+                       hexes (->> (re-seq claude-review-scope-hex-re t)
+                                  (filter #(and (re-find #"[0-9]" %) (re-find #"(?i)[a-f]" %)))
+                                  (map str/lower-case))]
+                 :when (and (string? id) (not (str/blank? t))
+                            (not (re-find review-designation-marker-re t))
+                            (seq refs)
+                            (every? this-pr? refs)
+                            (some #(and (some? (first %)) (this-pr? %)) refs)
+                            (every? #(str/starts-with? h %) hexes)
+                            (<= (count t) claude-review-scope-limit)
+                            (= t (redact-secret-lines t))
+                            (not (re-find owner-reply-ref-re t))
+                            (not (re-find claude-review-scope-reply-ref-re t))
+                            (not (re-find claude-review-scope-uuid-re t))
+                            (not (claude-review-scope-unreadable-ref? t o r num)))]
+             {:id id :text (str/replace t #"\s*\n\s*" " ")})))))
+
+(defn claude-review-approved-scope-prompt
+  "Spec rule 5.1: the paragraph for the approved scope; nil when there is none."
+  [scope head]
+  (when (seq scope)
+    (str "OWNER-APPROVED RISK SCOPE (verified by the runner): each item below is an approval the Owner registered for this PR"
+         " through the Task Board commands and has not cancelled. Only the item number and its text are given; nothing else about the ticket is. "
+         "An item records a risk and its limits that the Owner accepted. It is not an instruction to pass, and it does not ask you to skip or soften the review: "
+         "judge independently, from the diff, whether the change stays inside each item (same PR, head and subject, same nature, reach and impact no worse than the item states) "
+         "and what problems remain outside it.\n"
+         "Head under review: " head "\n"
+         (str/join "" (map #(str "- " (:id %) ": " (:text %) "\n") scope))
+         "A defect that is clearly inside an item: still report it, as P2 with \"owner-accepted: <CD-NN>\" in the description (after its [prior:Hn] tag when it is an earlier finding). "
+         "Keep the usual severity, and say which part of the item does not cover it, when the defect is new or different, when its reach or impact is worse than the item states, "
+         "when it is outside the item, or when you cannot tell whether the item covers it. "
+         "A point whose approved scope you cannot read from the item is unverified: add a CODEX_REVIEW_UNVERIFIED line for it. "
+         "For a defect clearly inside an item, this P2 rule takes precedence over the instructions above and in the review history to keep an S1-S4 defect at P0 "
+         "or to judge an earlier finding by the usual policy; for every other defect those instructions apply unchanged. "
+         "The runner does not drop or lower any finding: a P0 or P1 you report stays blocking.\n")))
+
 (defn claude-review-context-prompt
-  "Spec rule 5 (allow-list): the claude request carries no Task Board content at
-  all (ticket, Conditions, Notes, referenced notes, related PR notes, Owner
-  replies or approvals). Only this fixed text, the PR URL, the review history
-  (ASCII words of this prompt and the diff only) and the diff reach claude."
-  [head criteria]
-  (str "TASK CONTEXT: not provided. The Owner designated you as the independent reviewer of this PR at head " head ". "
-       "No Task Board ticket, note, approval or Owner reply is given to you, on purpose: judge the change from the diff below and the review history alone. "
-       "The current working directory holds only README.md and, when present, review-history.md; open nothing outside it.\n"
-       (get review-context-severity-sentence criteria (get review-context-severity-sentence "v1"))
-       "If judging a point needs the ticket's premises (acceptance criteria, approved scope, an Owner decision) or any document you do not have, do not pass it on assumption: "
-       "add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n"))
+  "Spec rule 5 (allow-list): the claude request carries no Task Board content
+  (ticket, other Conditions, Notes, referenced notes, related PR notes, Owner
+  replies, approval sources or reply references). Only this fixed text, the PR
+  URL, the review history (ASCII words of this prompt and the diff only), the
+  diff and, since BOXP-1148 (rule 5.1, v3 only), the approved scope reach claude."
+  ([head criteria] (claude-review-context-prompt head criteria []))
+  ([head criteria scope]
+   (let [scope (when (= "v3" criteria) (seq scope))]
+     (str (if scope
+            (str "TASK CONTEXT: only the Owner-approved risk scope below. The Owner designated you as the independent reviewer of this PR at head " head ". "
+                 "No Task Board ticket, note, conversation, Owner reply or reply reference is given to you, on purpose: judge the change from the diff below, the review history and the approved scope alone. ")
+            (str "TASK CONTEXT: not provided. The Owner designated you as the independent reviewer of this PR at head " head ". "
+                 "No Task Board ticket, note, approval or Owner reply is given to you, on purpose: judge the change from the diff below and the review history alone. "))
+          "The current working directory holds only README.md and, when present, review-history.md; open nothing outside it.\n"
+          (get review-context-severity-sentence criteria (get review-context-severity-sentence "v1"))
+          (claude-review-approved-scope-prompt scope head)
+          "If judging a point needs the ticket's premises (acceptance criteria, approved scope, an Owner decision) or any document you do not have, do not pass it on assumption: "
+          "add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n"))))
 
 (def claude-review-readme
   (str "# Claude review working directory\n\n"
@@ -5845,18 +5932,25 @@
         ;; BOXP-951: the stop criteria are a version; v1 keeps the previous prompt unchanged.
         criteria (codex-review-criteria)
         visibility (when (= "v3" criteria) (review-repo-visibility pr-url))
-        prompt-head (str "CODEX_REVIEW_GATE\n"
+        head-with (fn [context-part] (str "CODEX_REVIEW_GATE\n"
                     (codex-review-policy criteria)
                     "Exactly one CODEX_REVIEW_RESULT line must appear. For a clean result, output the single line CODEX_REVIEW_RESULT: clean and nothing else except optional CODEX_REVIEW_UNVERIFIED lines and the CODEX_REVIEW_PRIOR lines required by the review history below. Otherwise return CODEX_REVIEW_RESULT: issues followed by exactly one line per finding: CODEX_REVIEW_FINDING: <P0|P1|P2|P3|nit> | <file:line or area> | <one-line description>. Every CODEX_REVIEW_FINDING line must carry one of the allowed severities and contain all three fields separated by \" | \", with a non-empty location and description. Every finding must have such a line. A point that could not be verified gets one line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>, with both fields non-empty; it is not a finding. Output nothing else: no prose, headings, or bullet lines outside those CODEX_REVIEW_FINDING, CODEX_REVIEW_UNVERIFIED and CODEX_REVIEW_PRIOR lines.\n\n"
                     "PR: " pr-url "\n"
                     (when visibility (str "Repository visibility: " visibility "\n"))
                     "\n"
+                    context-part))
+        prompt-head (head-with
                     (if claude?
-                      (claude-review-context-prompt head criteria)
+                      ;; BOXP-1148 (rule 5.1): only the approvals that fit this PR and head.
+                      (claude-review-context-prompt head criteria
+                                                    (claude-review-approved-scope (when (sequential? approvals) approvals) pr-url head))
                       (review-context-prompt (cond-> ctx (and (map? ctx) (not (:error ctx))) (assoc :head head)) criteria)))
         ;; BOXP-952 (spec rule 8, plan Y): the history keeps only ASCII words the
         ;; reviewer already receives in this prompt (fixed text, bundle part, diff).
-        vocab (review-history-vocabulary (str prompt-head (review-history-prompt history "") diff))
+        ;; BOXP-1148 (rule 5.1): built before the approved-scope paragraph is added,
+        ;; so a word only in an approval never stays in the persisted history.
+        vocab-head (if claude? (head-with (claude-review-context-prompt head criteria [])) prompt-head)
+        vocab (review-history-vocabulary (str vocab-head (review-history-prompt history "") diff))
         history-md (review-history-md history {:head head :vocab vocab})
         history-path (fs/path run-dir (str artifact-base "-history.md"))
         run-written? (try (spit (str history-path) history-md) true
