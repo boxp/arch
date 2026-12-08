@@ -6195,7 +6195,7 @@ ghq_case_runner() {
 }
 
 test_ghq_ticket_worktree() {
-  local tmp vault state bin ghq source known out wt foreign other ws run1 run2 prompt
+  local tmp vault state bin ghq source known out wt foreign other ws run1 run2
   tmp="$(mktemp -d)"
   vault="${tmp}/vault"
   state="${tmp}/state"
@@ -6277,8 +6277,8 @@ test_ghq_ticket_worktree() {
   #    with its branch once done, clean and on GitHub. Others stay.
   run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune (open) failed'
   [[ -d "${wt}" ]] || fail 'ghq: an open ticket lost its worktree'
-  write_prune_ticket "${vault}" BOXP-1201 done 2020-01-01
-  write_prune_ticket "${vault}" BOXP-1202 done 2020-01-01
+  write_prune_ticket "${vault}" BOXP-1201 "done" 2020-01-01
+  write_prune_ticket "${vault}" BOXP-1202 "done" 2020-01-01
   run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune (dirty) failed'
   assert_file_contains "${out}" "^prune: ghq-hold ${wt} reason=uncommitted-changes"
   [[ -d "${wt}" ]] || fail 'ghq: a dirty worktree was removed'
@@ -6300,7 +6300,7 @@ test_ghq_ticket_worktree() {
 
   # 5. A registry entry that does not match what git says is held.
   git -C "${source}" worktree add -q -b codex-task-board/BOXP-1203 "${ghq}/github.com/boxp/example=codex-task-board-BOXP-1203" HEAD
-  write_prune_ticket "${vault}" BOXP-1203 done 2020-01-01
+  write_prune_ticket "${vault}" BOXP-1203 "done" 2020-01-01
   printf '{:ticket "BOXP-1203" :worktrees [{:repo "boxp/example" :path "%s" :branch "codex-task-board/BOXP-1203"}]}\n' "${foreign}" \
     >"${state}/ghq-worktrees/BOXP-1203.edn"
   run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune (mismatch) failed'
