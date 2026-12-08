@@ -4643,6 +4643,238 @@ test_prune_respects_board_lane() {
   assert_file_contains "${out}" '^prune: summary deleted=0 stale-deleted=0 held=0 skipped=2 .* skipped-detail=board-unreadable:2( reclaimed-est-bytes=[0-9]+ held-bytes=[0-9]+)?$'
 }
 
+# BOXP-1136: a card in the board's Archive lane that is checked and
+# status::done settles the ticket like a Done card (spec codex-workspace-cleanup §6).
+test_prune_archive_done_cards() {
+  local tmp vault state bin source known out ws r1 r2 r3 t board co parent wt
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  source="${tmp}/source"
+  known="${tmp}/known-shas"
+  out="${tmp}/prune.out"
+  ws="${state}/workspaces"
+  r1="20200101T000000Z-00000000-0000-0000-0000-000000000001"
+  r2="20200102T000000Z-00000000-0000-0000-0000-000000000002"
+  r3="20200103T000000Z-00000000-0000-0000-0000-000000000003"
+  mkdir -p "${bin}" "${state}/locks"
+  # Fixture process table and mounts: nothing lives inside any run yet.
+  mkdir -p "${tmp}/proc/100"
+  ln -s / "${tmp}/proc/100/cwd"
+  echo '22 1 0:21 / / rw - ext4 /dev/root rw' >"${tmp}/mountinfo"
+  export CODEX_TASK_BOARD_PRUNE_PROC_ROOT="${tmp}/proc" CODEX_TASK_BOARD_PRUNE_MOUNTINFO="${tmp}/mountinfo"
+  make_fake_gh "${bin}"
+  make_prune_source_repo "${source}"
+  git -C "${source}" rev-parse HEAD >"${known}"
+  board="${vault}/Boards/Task Board.md"
+  write_board "${vault}" '- [ ] [[Tickets/BOXP-1206|BOXP-1206: reopened]] #ticket status::ready'
+  printf '%s\n\n***\n\n## Archive\n\n' \
+    '- [x] [[Tickets/BOXP-1203|BOXP-1203: both]] #ticket status::done' >>"${board}"
+  # BOXP-1201: Archive done card; 3 old runs, one with a file outside the checkout -> all deleted.
+  # BOXP-1202: Archive card still blocked (BOXP-654 type) -> kept.
+  # BOXP-1203: Archive done card and a Done card -> deleted.
+  # BOXP-1204: Archive card checked but status::backlog -> kept.
+  # BOXP-1205: Archive done card but closed today -> kept.
+  # BOXP-1206: Archive done card, reopened in another lane -> kept.
+  # BOXP-1207: Archive done card, locked -> kept.
+  cat >>"${board}" <<'CARDS'
+- [x] [[Tickets/BOXP-1201|BOXP-1201: archived]] #ticket status::done
+- [ ] [[Tickets/BOXP-1202|BOXP-1202: archived blocked]] #ticket status::blocked
+- [x] [[Tickets/BOXP-1203|BOXP-1203: both]] #ticket status::done
+- [x] [[Tickets/BOXP-1204|BOXP-1204: archived backlog]] #ticket status::backlog
+- [x] [[Tickets/BOXP-1205|BOXP-1205: archived recent]] #ticket status::done
+- [x] [[Tickets/BOXP-1206|BOXP-1206: archived reopened]] #ticket status::done
+- [x] [[Tickets/BOXP-1207|BOXP-1207: archived locked]] #ticket status::done
+CARDS
+  for t in BOXP-1201 BOXP-1202 BOXP-1203 BOXP-1204 BOXP-1205 BOXP-1206 BOXP-1207; do
+    if [[ "${t}" == BOXP-1205 ]]; then
+      write_prune_ticket "${vault}" "${t}" "done" "$(date -u +%Y-%m-%d)"
+    else
+      write_prune_ticket "${vault}" "${t}" "done" 2020-01-01
+    fi
+    add_prune_run "${state}" "${source}" "${t}" "${r1}" >/dev/null
+    add_prune_run "${state}" "${source}" "${t}" "${r2}" >/dev/null
+    add_prune_run "${state}" "${source}" "${t}" "${r3}" >/dev/null
+  done
+  echo note >"${ws}/BOXP-1201/${r3}/notes.md"
+  echo lock >"${state}/locks/BOXP-1207.edn"
+
+  # The switch off keeps the old reading: every Archive card is not done.
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" CODEX_TASK_BOARD_PRUNE_ARCHIVE_DONE=off run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune with archive switch off failed"
+  [[ -d "${ws}/BOXP-1201/${r1}" ]] || fail "archive switch off still deleted an Archive run"
+  [[ -d "${ws}/BOXP-1203/${r1}" ]] || fail "archive switch off deleted a ticket with an Archive card"
+
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune with Archive cards failed"
+  [[ ! -e "${ws}/BOXP-1201" ]] || fail "Archive done ticket runs (latest and outside files included) were not deleted"
+  [[ ! -e "${ws}/BOXP-1203" ]] || fail "Archive+Done ticket runs were not deleted"
+  for t in BOXP-1202 BOXP-1204 BOXP-1205 BOXP-1206 BOXP-1207; do
+    [[ -d "${ws}/${t}/${r1}" && -d "${ws}/${t}/${r3}" ]] || fail "unsettled Archive ticket run removed: ${t}"
+  done
+
+  # Generated-output reclaim reads the same settled cards.
+  CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" TEST_RUNNER="${RUNNER}" bb -e '
+    (System/setProperty "babashka.file" "/tmp/load-runner.bb")
+    (load-file (System/getenv "TEST_RUNNER"))
+    (prn [(generated-ticket-hold "BOXP-1201") (generated-ticket-hold "BOXP-1202")
+          (generated-ticket-hold "BOXP-1203") (generated-ticket-hold "BOXP-1206")])' >"${out}"
+  assert_file_contains "${out}" '^\[nil "not-single-done-card" "not-single-done-card" "not-single-done-card"\]$'
+
+  # Spec §6.3 (stagnation review BOXP-1137): an Archive run is kept when it
+  # holds a Git directory of its own, whatever borrows from it; runs whose
+  # checkouts are linked worktrees of a parent outside the run go.
+  new_archive_ticket() { # ticket [closed]
+    printf '%s\n' "- [x] [[Tickets/$1|$1: archived]] #ticket status::done" >>"${board}"
+    write_prune_ticket "${vault}" "$1" "done" "${2:-2020-01-01}"
+  }
+  new_archive_parent() { # ticket [closed] -> clone path in run r1
+    local p="${ws}/$1/${r1}/ghq/github.com/boxp/example"
+    new_archive_ticket "$1" "${2:-}"
+    mkdir -p "$(dirname "${p}")"
+    git clone -q "${source}" "${p}"
+    git -C "${p}" remote set-url origin https://github.com/boxp/example.git
+    git -C "${p}" update-ref refs/remotes/origin/main HEAD
+    printf '%s\n' "${p}"
+  }
+  write_prune_ticket "${vault}" BOXP-1209 "in-progress" 2020-01-01
+  # A clone with a .git directory that is a shared parent.
+  local p1208 p1210 p1214 p1215 p1216 p1217 recent
+  p1208="$(new_archive_parent BOXP-1208)"
+  wt="${ws}/BOXP-1209/${r1}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${wt}")"
+  git -C "${p1208}" worktree add -q -b child "${wt}" HEAD
+  # A clone with a .git directory that another clone borrows from.
+  p1210="$(new_archive_parent BOXP-1210)"
+  git clone -q --shared "${p1210}" "${ws}/BOXP-1209/${r2}/ghq/github.com/boxp/example"
+  # Nothing borrows yet: a .git directory alone keeps the run.
+  new_archive_parent BOXP-1213 >/dev/null
+  # A checkout whose .git file points at a Git directory inside the run.
+  new_archive_ticket BOXP-1214
+  p1214="${ws}/BOXP-1214/${r1}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${p1214}")"
+  git clone -q --separate-git-dir "${ws}/BOXP-1214/${r1}/sep" "${source}" "${p1214}"
+  git -C "${p1214}" remote set-url origin https://github.com/boxp/example.git
+  git -C "${p1214}" update-ref refs/remotes/origin/main HEAD
+  # An objects symlink alone (H19).
+  new_archive_ticket BOXP-1215
+  p1215="${ws}/BOXP-1215/${r1}/store"
+  mkdir -p "${p1215}"
+  ln -s "${source}/.git/objects" "${p1215}/objects"
+  # A .git symlink.
+  new_archive_ticket BOXP-1216
+  p1216="${ws}/BOXP-1216/${r1}/repo"
+  mkdir -p "${p1216}"
+  ln -s "${source}/.git" "${p1216}/.git"
+  # A bare clone.
+  new_archive_ticket BOXP-1217
+  p1217="${ws}/BOXP-1217/${r1}/bare.git"
+  mkdir -p "$(dirname "${p1217}")"
+  git clone -q --bare "${source}" "${p1217}"
+  # Closed today: old runs go through the stale path and are kept the same way.
+  new_archive_parent BOXP-1218 "$(date -u +%Y-%m-%d)" >/dev/null
+  add_prune_run "${state}" "${source}" BOXP-1218 "${r2}" >/dev/null
+  add_prune_run "${state}" "${source}" BOXP-1218 "${r3}" >/dev/null
+  # A run without any Git: deleted.
+  new_archive_ticket BOXP-1220
+  mkdir -p "${ws}/BOXP-1220/${r1}/out"
+  echo draft >"${ws}/BOXP-1220/${r1}/out/draft.md"
+  # A pack file somewhere in the run.
+  new_archive_ticket BOXP-1223
+  mkdir -p "${ws}/BOXP-1223/${r1}/cache"
+  echo x >"${ws}/BOXP-1223/${r1}/cache/pack-1.pack"
+  # H13: processes whose cwd is outside but whose open file / argument is inside.
+  new_archive_ticket BOXP-1221
+  mkdir -p "${ws}/BOXP-1221/${r1}/site" "${tmp}/proc/103/fd"
+  echo page >"${ws}/BOXP-1221/${r1}/site/index.html"
+  ln -s / "${tmp}/proc/103/cwd"
+  ln -s "${ws}/BOXP-1221/${r1}/site/index.html" "${tmp}/proc/103/fd/3"
+  new_archive_ticket BOXP-1222
+  mkdir -p "${ws}/BOXP-1222/${r1}/site" "${tmp}/proc/104"
+  ln -s / "${tmp}/proc/104/cwd"
+  printf 'python3\0-m\0http.server\0--directory\0%s\0' "$(realpath "${ws}/BOXP-1222/${r1}/site")" >"${tmp}/proc/104/cmdline"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE=true \
+    run_prune "${vault}" "${state}" >"${out}" || fail "prune with own Git directory fixtures failed"
+  for t in 1208 1210 1213 1214 1215 1216 1217 1218 1223; do
+    [[ -d "${ws}/BOXP-${t}/${r1}" ]] || fail "Archive run with its own Git directory was removed: BOXP-${t}"
+    assert_file_contains "${out}" "BOXP-${t}/${r1} reason=archive-own-git-dir"
+  done
+  [[ -f "${wt}/.git" ]] || fail "worktree of a kept parent broke"
+  git -C "${ws}/BOXP-1209/${r2}/ghq/github.com/boxp/example" cat-file -e HEAD || fail "borrowing clone lost objects"
+  [[ ! -e "${ws}/BOXP-1220" ]] || fail "Archive run without Git was not deleted"
+  for t in 1221 1222; do
+    [[ -d "${ws}/BOXP-${t}/${r1}" ]] || fail "Archive run used by a process was removed: BOXP-${t}"
+    assert_file_contains "${out}" "BOXP-${t}/${r1} reason=process-active"
+  done
+
+  # A card moved from Done to Archive while the run is inspected keeps the
+  # run for that pass; the next pass runs the Archive checks from the start.
+  printf '%s\n' '- [x] [[Tickets/BOXP-1212|BOXP-1212: moving parent]] #ticket status::done' >"${tmp}/done-card"
+  sed -i "/^## Done\$/r ${tmp}/done-card" "${board}"
+  write_prune_ticket "${vault}" BOXP-1212 "done" 2020-01-01
+  parent="${ws}/BOXP-1212/${r1}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${parent}")"
+  git clone -q "${source}" "${parent}"
+  git -C "${parent}" remote set-url origin https://github.com/boxp/example.git
+  git -C "${parent}" update-ref refs/remotes/origin/main HEAD
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE=false \
+    CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" TEST_RUNNER="${RUNNER}" TEST_BOARD="${board}" bb -e '
+    (System/setProperty "babashka.file" "/tmp/load-runner.bb")
+    (load-file (System/getenv "TEST_RUNNER"))
+    (let [original inspect-checkout p (System/getenv "TEST_BOARD")]
+      (alter-var-root (var inspect-checkout)
+        (constantly (fn [& args]
+                      (let [card "- [x] [[Tickets/BOXP-1212|BOXP-1212: moving parent]] #ticket status::done"
+                            s (slurp p)]
+                        (when (and (clojure.string/includes? (str (second args)) "BOXP-1212")
+                                   (clojure.string/includes? (subs s 0 (clojure.string/index-of s "## Archive")) card))
+                          (spit p (str (clojure.string/replace s (str card "\n") "") card "\n"))))
+                      (apply original args)))))
+    (prune-workspaces! {})' >"${out}" 2>&1 || fail "prune with a card moving to Archive failed"
+  [[ -d "${parent}" ]] || fail "clone removed after its card moved to Archive during inspection"
+  assert_file_contains "${out}" "BOXP-1212/${r1} reason=archive-card-appeared-during-inspection"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune after the card settled in Archive failed"
+  assert_file_contains "${out}" "BOXP-1212/${r1} reason=archive-own-git-dir"
+
+  # H14: the card goes back to Ready while the worktree is being removed; the
+  # rest of the run stays.
+  new_archive_ticket BOXP-1224
+  add_prune_run "${state}" "${source}" BOXP-1224 "${r1}" >/dev/null
+  mkdir -p "${ws}/BOXP-1224/${r1}/notes"
+  echo draft >"${ws}/BOXP-1224/${r1}/notes/draft.md"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE=false \
+    CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" TEST_RUNNER="${RUNNER}" TEST_BOARD="${board}" bb -e '
+    (System/setProperty "babashka.file" "/tmp/load-runner.bb")
+    (load-file (System/getenv "TEST_RUNNER"))
+    (let [original command-result p (System/getenv "TEST_BOARD")]
+      (alter-var-root (var command-result)
+        (constantly (fn [argv & more]
+                      (let [r (apply original argv more)]
+                        (when (and (some #{"remove"} argv) (some #(clojure.string/includes? (str %) "BOXP-1224") argv))
+                          (let [card "- [x] [[Tickets/BOXP-1224|BOXP-1224: archived]] #ticket status::done\n"
+                                s (clojure.string/replace (slurp p) card "")]
+                            (spit p (clojure.string/replace s "## Ready\n" (str "## Ready\n- [ ] [[Tickets/BOXP-1224|BOXP-1224: reopened]] #ticket status::ready\n")))))
+                        r)))))
+    (prune-workspaces! {})' >"${out}" 2>&1 || fail "prune with a card reopened during worktree removal failed"
+  [[ -f "${ws}/BOXP-1224/${r1}/notes/draft.md" ]] || fail "run deleted although its card was reopened during worktree removal"
+  assert_file_contains "${out}" "BOXP-1224/${r1} reason=archive-ticket-changed-before-delete"
+
+  # A Done-lane ticket keeps today's behaviour: no Git directory check.
+  printf '%s\n' '- [x] [[Tickets/BOXP-1211|BOXP-1211: done parent]] #ticket status::done' >"${tmp}/done-card"
+  sed -i "/^## Done\$/r ${tmp}/done-card" "${board}"
+  write_prune_ticket "${vault}" BOXP-1211 "done" 2020-01-01
+  parent="${ws}/BOXP-1211/${r1}/ghq/github.com/boxp/example"
+  mkdir -p "$(dirname "${parent}")"
+  git clone -q "${source}" "${parent}"
+  git -C "${parent}" remote set-url origin https://github.com/boxp/example.git
+  git -C "${parent}" update-ref refs/remotes/origin/main HEAD
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune with a Done clone failed"
+  [[ ! -e "${ws}/BOXP-1211" ]] || fail "Done-lane behaviour changed: clone kept"
+  unset CODEX_TASK_BOARD_PRUNE_PROC_ROOT CODEX_TASK_BOARD_PRUNE_MOUNTINFO
+}
 test_prune_invalid_settings_fall_back_to_defaults() {
   local tmp vault state out
   tmp="$(mktemp -d)"

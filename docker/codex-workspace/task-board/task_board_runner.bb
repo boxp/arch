@@ -13860,10 +13860,13 @@
   ;; live process cwd cannot be resolved, hold the run instead of deleting.
   ;; CODEX_TASK_BOARD_PRUNE_PROC_ROOT / _MOUNTINFO only redirect the scan for
   ;; fixture tests; the decision logic and fail-closed rules are unchanged.
-  ([run-real] (stale-process-hold run-real
+  ([run-real] (stale-process-hold run-real {}))
+  ([run-real opts] (stale-process-hold run-real
                                   (or (not-empty (System/getenv "CODEX_TASK_BOARD_PRUNE_MOUNTINFO")) "/proc/self/mountinfo")
-                                  (or (not-empty (System/getenv "CODEX_TASK_BOARD_PRUNE_PROC_ROOT")) "/proc")))
-  ([run-real mountinfo-path proc-root]
+                                  (or (not-empty (System/getenv "CODEX_TASK_BOARD_PRUNE_PROC_ROOT")) "/proc")
+                                  opts))
+  ([run-real mountinfo-path proc-root] (stale-process-hold run-real mountinfo-path proc-root {}))
+  ([run-real mountinfo-path proc-root {:keys [deep?]}]
    (let [inside? (fn [path] (try (fs/starts-with? (fs/path path) run-real) (catch Exception _ false)))
          unescape (fn [s] (str/replace s #"\\([0-7]{3})" (fn [[_ oct]] (str (char (Integer/parseInt oct 8))))))
          ;; procfs reports size 0; bb slurp fails on it with "Invalid argument",
@@ -13874,8 +13877,22 @@
                   (map #(nth (str/split % #" ") 4 nil) (str/split-lines mountinfo)))
          procs (try (doall (filter #(re-matches #"[0-9]+" (fs/file-name %)) (fs/list-dir proc-root)))
                     (catch Exception _ nil))
+         ;; BOXP-1136 §6.3 (H13): for Archive runs also the process root, its
+         ;; open files and its arguments. A part the fixture or a gone process
+         ;; lacks counts as empty; any other read failure is unknown.
+         run-str (str run-real)
+         deep-inside? (fn [entry]
+                        (let [opt (fn [f] (try (f) (catch java.nio.file.NoSuchFileException _ nil)))
+                              root (opt #(str (fs/real-path (fs/path entry "root"))))
+                              fds (opt #(doall (keep (fn [fd] (opt (fn [] (str (java.nio.file.Files/readSymbolicLink fd)))))
+                                                     (fs/list-dir (fs/path entry "fd")))))
+                              args (opt #(str/split (String. (java.nio.file.Files/readAllBytes (fs/path entry "cmdline")) "UTF-8") #"\x00"))]
+                          (or (and root (inside? root))
+                              (some #(and (str/starts-with? % "/") (inside? %)) fds)
+                              (some #(str/includes? % run-str) args))))
          proc-state (fn [entry]
-                      (try (if (inside? (str (fs/real-path (fs/path entry "cwd")))) :inside :outside)
+                      (try (if (or (inside? (str (fs/real-path (fs/path entry "cwd"))))
+                                   (and deep? (deep-inside? entry))) :inside :outside)
                            (catch java.nio.file.NoSuchFileException _
                              ;; Process exited, or its cwd was deleted.
                              (if (fs/exists? entry) :outside :gone))
@@ -14345,7 +14362,8 @@
 
 (defn delete-run-workspace!
   "Returns nil on success or a hold reason when the run could not be removed."
-  [{:keys [affected-repos]} run-path checkouts]
+  ([ctx run-path checkouts] (delete-run-workspace! ctx run-path checkouts (constantly nil)))
+  ([{:keys [affected-repos]} run-path checkouts before-delete]
   (or (some (fn [{:keys [path external-common-dir]}]
               (when external-common-dir
                 (swap! affected-repos conj external-common-dir)
@@ -14356,11 +14374,14 @@
                   (when-not (zero? (:exit removed))
                     (str "worktree-remove-failed checkout=" path " " (one-line (:err removed)))))))
             checkouts)
+      ;; BOXP-1136 §6.3 (H14): worktree removal can take up to 600s, so the
+      ;; caller may look at the ticket once more before the rest goes.
+      (before-delete)
       (try
         (fs/delete-tree run-path)
         nil
         (catch Exception e
-          (str "delete-failed " (one-line (.getMessage e)))))))
+          (str "delete-failed " (one-line (.getMessage e))))))))
 
 (defn ticket-frontmatter-or-nil [ticket-id]
   ;; `ticket-frontmatter` exits the process on a missing file; pruning also
@@ -14371,10 +14392,10 @@
         (frontmatter-map (vec (str/split-lines (slurp (str path)))))
         (catch Exception _ nil)))))
 
-(defn board-card-lanes
-  "Headings of the lanes holding the ticket's cards (empty when it has no
+(defn board-card-entries
+  "The ticket's cards as {:lane heading :line card} (empty when it has no
   card), or nil when the board cannot be read. Unlike parse-board-cards this
-  also sees lanes the runner does not manage, such as Draft."
+  also sees lanes the runner does not manage, such as Draft and Archive."
   [ticket-id]
   (try
     (let [path (board-path)]
@@ -14382,15 +14403,37 @@
         ;; board-mutex keeps a half-written board from this JVM out of the read.
         (let [lines (locking board-mutex
                       (str/split-lines (slurp (str path))))]
-          (:lanes (reduce (fn [{:keys [lane] :as acc} line]
+          (:cards (reduce (fn [{:keys [lane] :as acc} line]
                             (if-let [[_ heading] (re-matches #"##\s+(.*?)\s*" line)]
                               (assoc acc :lane heading)
                               (cond-> acc
                                 (and (card-line? line) (= ticket-id (ticket-id-from-card line)))
-                                (update :lanes conj lane))))
-                          {:lane nil :lanes []}
+                                (update :cards conj {:lane lane :line line}))))
+                          {:lane nil :cards []}
                           lines)))))
     (catch Exception _ nil)))
+
+(defn board-card-lanes
+  "Headings of the lanes holding the ticket's cards (empty when it has no
+  card), or nil when the board cannot be read."
+  [ticket-id]
+  (some->> (board-card-entries ticket-id) (mapv :lane)))
+
+(defn archive-done-enabled? []
+  (not= "off" (some-> (System/getenv "CODEX_TASK_BOARD_PRUNE_ARCHIVE_DONE") str/trim str/lower-case)))
+
+(defn settled-card-lane
+  "BOXP-1136 (spec codex-workspace-cleanup §6): \"Done\" for a card in the Done
+  lane, \"Archive\" for a checked status::done card in the board's Archive
+  lane (unless switched off), nil for any other card. A ticket whose cards are
+  all settled is reclaimed like a Done ticket."
+  [{:keys [lane line]}]
+  (cond (= "Done" lane) "Done"
+        (and (= "Archive" lane)
+             (archive-done-enabled?)
+             (re-matches #"\s*-\s+\[[xX]\]\s+.*" line)
+             (= "done" (attr-value line "status"))) "Archive"
+        :else nil))
 
 (def stale-ticket-reasons #{"not-done" "within-retention" "locked-active"})
 
@@ -14408,17 +14451,23 @@
                       (try (lock-prune-info (read-edn-file (lock-path ticket-id) nil) ticket-id)
                            (catch Exception _ {:reason "locked"}))
                       {:reason "locked"}))
-        card-lanes (board-card-lanes ticket-id)]
-    (cond
-      (= "locked" (:reason lock-info)) (assoc lock-info :eligible? false)
-      (nil? card-lanes) {:eligible? false :reason "board-unreadable"}
-      ;; The board lane is the source of truth and frontmatter only follows at
-      ;; the next sync, so a card moved out of Done wins over `status: done`.
-      ;; Tickets without a card are judged by frontmatter alone.
-      (nil? (ticket-frontmatter-or-nil ticket-id)) {:eligible? false :reason "ticket-missing"}
-      lock-info (assoc lock-info :eligible? false)
-      (some #(not= "Done" %) card-lanes) {:eligible? false :reason "not-done"}
-      :else (prune-ticket-decision (ticket-frontmatter-or-nil ticket-id) today-date retention-days))))
+        cards (board-card-entries ticket-id)
+        settled (map settled-card-lane cards)
+        ;; BOXP-1136 §6.3: any Archive card (settled or not, done or stale
+        ;; mode) brings the reference checks; off restores the old reading.
+        archive? (and (archive-done-enabled?) (some #(= "Archive" (:lane %)) cards))]
+    (cond-> (cond
+        (= "locked" (:reason lock-info)) (assoc lock-info :eligible? false)
+        (nil? cards) {:eligible? false :reason "board-unreadable"}
+        ;; The board lane is the source of truth and frontmatter only follows at
+        ;; the next sync, so a card moved out of Done wins over `status: done`.
+        ;; Tickets without a card are judged by frontmatter alone. A checked
+        ;; status::done card in Archive counts as Done (BOXP-1136).
+        (nil? (ticket-frontmatter-or-nil ticket-id)) {:eligible? false :reason "ticket-missing"}
+        lock-info (assoc lock-info :eligible? false)
+        (some nil? settled) {:eligible? false :reason "not-done"}
+        :else (prune-ticket-decision (ticket-frontmatter-or-nil ticket-id) today-date retention-days))
+      archive? (assoc :archive? true))))
 
 (def unmeasured-workspace {:apparent-bytes nil :allocated-bytes nil :measured? false :basis "unmeasured"})
 
@@ -14890,6 +14939,70 @@
              (when bytes (str " bytes=" bytes)) (when reason (str " reason=" reason))))
   (workspace-metrics-write! {:event :salvage :ticket ticket-id :run run-id :result result :reason reason :salvage-bytes bytes}))
 
+(defn archive-own-git-dir-hold
+  "BOXP-1136 §6.3 (stagnation review BOXP-1137): a run of a ticket settled
+  through an Archive card is kept when it holds a Git directory of its own,
+  since only then can something outside the run borrow from it (a linked
+  worktree's parent, an alternates target, a --separate-git-dir home). The
+  decision is by name and shape over the whole tree, symlinks not followed:
+  a `.git` directory or symlink, a `.git` file pointing inside the run (or
+  unreadable), a directory holding HEAD next to objects or refs, anything
+  named `objects` that is a directory or symlink, or a `*.pack` file. Nothing
+  outside the run is scanned. A failed walk throws (the caller keeps the run)."
+  [run-real]
+  (let [run-real (fs/path run-real)
+        found (volatile! nil)
+        rel (fn [p] (one-line (str (fs/relativize run-real p))))
+        inside? (fn [p] (let [p (.normalize (fs/path p))]
+                          (or (fs/starts-with? p run-real)
+                              (and (fs/exists? p) (fs/starts-with? (fs/real-path p) run-real)))))
+        hit! (fn [what p] (vreset! found (str "archive-own-git-dir " what "=" (rel p))) :terminate)
+        gitfile-inside? (fn [p]
+                          (let [text (String. (java.nio.file.Files/readAllBytes p) "UTF-8")
+                                [_ target] (re-matches #"(?s)gitdir: (.+?)\r?\n?" text)]
+                            (or (nil? target)
+                                (inside? (let [t (fs/path target)]
+                                           (if (fs/absolute? t) t (fs/path (fs/parent p) t)))))))]
+    (fs/walk-file-tree
+     run-real
+     {:follow-links false
+      :pre-visit-dir
+      (fn [dir _]
+        (let [n (str (fs/file-name dir))
+              sib (fn [s] (fs/exists? (fs/path dir s) {:nofollow-links true}))]
+          (cond
+            (and (not= dir run-real) (= ".git" n)) (hit! "git-dir" dir)
+            (and (not= dir run-real) (= "objects" n)) (hit! "objects" dir)
+            (and (fs/regular-file? (fs/path dir "HEAD") {:nofollow-links true})
+                 (or (sib "objects") (sib "refs"))) (hit! "git-dir" dir)
+            :else :continue)))
+      :visit-file
+      (fn [p attrs]
+        (let [n (str (fs/file-name p))
+              link? (.isSymbolicLink ^java.nio.file.attribute.BasicFileAttributes attrs)]
+          (cond
+            (and (= ".git" n) link?) (hit! "git-link" p)
+            (and (= ".git" n) (gitfile-inside? p)) (hit! "git-file" p)
+            (and (= "objects" n) link?) (hit! "objects" p)
+            (str/ends-with? n ".pack") (hit! "pack" p)
+            :else :continue)))
+      :visit-file-failed
+      (fn [p e] (throw (ex-info (str "walk failed path=" (rel p) " " (one-line (str e))) {})))})
+    @found))
+
+(defn archive-reference-hold
+  "BOXP-1136 §6.3: only for runs of a ticket with an Archive card. Keeps a run
+  that is live (mount, or a process whose cwd, root, open files or arguments
+  are inside it) or that holds a Git directory of its own; a failed check
+  keeps it too."
+  [run-real]
+  (try
+    (or (stale-process-hold run-real {:deep? true})
+        (archive-own-git-dir-hold run-real))
+    (catch Exception e
+      (str "archive-check-failed " (one-line (.getMessage e))))))
+
+
 (defn prune-run-under-guard!
   "Must run inside with-ticket-lock-guard so no run of the ticket can start
   between the lock check and the deletion. Returns {:result ...}.
@@ -14958,6 +15071,10 @@
             ;; here; a done run is checked for them like a stale one.
             coder-hold (when (and (= mode :done) (not held) (localllm-coder-run? ticket-id run-id))
                          (some #(inspect-ignored (:path %) (:repo %)) checkouts))
+            ;; BOXP-1136 §6.3: a ticket settled through an Archive card keeps
+            ;; runs that are live or hold a Git directory of their own.
+            archive-hold (when (and (:archive? ticket) (not held) (not stale-hold))
+                           (archive-reference-hold run-real))
             branch (ticket-worktree-branch ticket-id run-id)
             branch-repos (distinct (keep (fn [{:keys [external-common-dir repo]}]
                                            (when external-common-dir
@@ -14977,6 +15094,8 @@
           stale-hold (hold stale-hold)
 
           coder-hold (do (unsalvage!) (hold (str "localllm-coder-" coder-hold)))
+
+          archive-hold (do (unsalvage!) (hold archive-hold))
 
           dry-run?
           (do
@@ -15000,9 +15119,25 @@
                               (now) (stale-retention-hours) (keep-latest-runs))))))))
           (do (unsalvage!) {:result :ticket-skipped :reason (:reason @recheck)})
 
+          ;; BOXP-1136 §6.3: an Archive card that appeared during inspection
+          ;; did not get the reference checks, which run before this final
+          ;; recheck; keep the run and let the next pass check from the start.
+          (and (:archive? @recheck) (not (:archive? ticket)))
+          (do (unsalvage!) (hold "archive-card-appeared-during-inspection"))
+
           :else
           (let [measurement @measurement]
-          (if-let [reason (delete-run-workspace! ctx run-path checkouts)]
+          (if-let [reason (delete-run-workspace! ctx run-path checkouts
+                            (fn []
+                              (when (:archive? ticket)
+                                (let [r (if locked-unguarded?
+                                          (with-ticket-lock-guard ticket-id #(prune-ticket-status ctx ticket-id))
+                                          (prune-ticket-status ctx ticket-id))]
+                                  (when-not (and (if (= mode :done)
+                                                   (:eligible? r)
+                                                   (contains? stale-ticket-reasons (:reason r)))
+                                                 (not= run-id (:active-run-id r)))
+                                    (str "archive-ticket-changed-before-delete reason=" (:reason r)))))))]
             (hold reason)
             (do
               (log! (str "prune: delete " run-path))
@@ -15214,12 +15349,13 @@
       reason)))
 
 (defn generated-ticket-hold [ticket-id]
-  (let [lanes (board-card-lanes ticket-id)
+  (let [cards (board-card-entries ticket-id)
         ticket (ticket-frontmatter-or-nil ticket-id)]
     (cond (fs/exists? (lock-path ticket-id) {:nofollow-links true}) "locked"
-          (nil? lanes) "board-unreadable"
+          (nil? cards) "board-unreadable"
           (nil? ticket) "ticket-missing"
-          (not= ["Done"] lanes) "not-single-done-card"
+          ;; One Done card or one checked status::done Archive card (BOXP-1136).
+          (not (and (= 1 (count cards)) (settled-card-lane (first cards)))) "not-single-done-card"
           (not= "done" (str/trim (str (:status ticket)))) "not-done")))
 
 (defn retained-done-latest-enabled? []
