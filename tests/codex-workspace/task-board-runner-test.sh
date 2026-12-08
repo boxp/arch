@@ -6236,6 +6236,19 @@ test_ghq_ticket_worktree() {
   assert_file_contains "${tmp}/prompt1" "gwq add -b codex-task-board/BOXP-1201 '${wt}'"
   assert_file_contains "${tmp}/prompt1" "Do not edit the shared checkouts"
   assert_file_contains "${tmp}/prompt1" "git reset --hard origin/main$"
+  # One chained command: a failed gwq add never reaches the reset.
+  assert_file_contains "${tmp}/prompt1" "git fetch origin && test ! -e '${wt}' && gwq add -b codex-task-board/BOXP-1201 '${wt}' && cd '${wt}' && git reset --hard"
+  # A place already taken by something else (here another branch) is not
+  # offered for creation, so no reset can reach it.
+  write_ticket "${vault}" BOXP-1204 in-progress claude-opus boxp/example
+  git -C "${source}" worktree add -q -b feat/y "${ghq}/github.com/boxp/example=codex-task-board-BOXP-1204" HEAD
+  echo keep >"${ghq}/github.com/boxp/example=codex-task-board-BOXP-1204/keep.txt"
+  ghq_case_runner "
+    (let [w (binding [*ghq-worktree-route?* true] (prepare-run-workspace! \"BOXP-1204\" \"${run1}\"))]
+      (spit \"${tmp}/prompt-occupied\" (workspace-prompt w)))" || fail 'ghq: occupied prepare failed'
+  assert_file_contains "${tmp}/prompt-occupied" "already exists but is not a worktree on branch codex-task-board/BOXP-1204: leave it untouched"
+  ! grep -q "gwq add -b codex-task-board/BOXP-1204 '" "${tmp}/prompt-occupied" || fail 'ghq: an occupied place was offered for creation'
+  ! grep -q 'reset --hard' "${tmp}/prompt-occupied" || fail 'ghq: an occupied place got a reset'
   # Other routes and the off switch keep the per-run worktree.
   ghq_case_runner "(prepare-run-workspace! \"BOXP-1202\" \"${run1}\")" || fail 'ghq: legacy prepare failed'
   [[ -e "${ws}/BOXP-1202/${run1}/ghq/github.com/boxp/example/.git" ]] || fail 'ghq: non-skill route lost its per-run worktree'
@@ -6283,6 +6296,14 @@ test_ghq_ticket_worktree() {
   assert_file_contains "${out}" "^prune: ghq-hold ${wt} reason=uncommitted-changes"
   [[ -d "${wt}" ]] || fail 'ghq: a dirty worktree was removed'
   rm "${wt}/wip.txt"
+  # Ignored files are invisible to git status; an unknown one holds the reclaim.
+  echo 'private/' >>"$(git -C "${wt}" rev-parse --git-path info/exclude)"
+  mkdir "${wt}/private"
+  echo secret >"${wt}/private/data"
+  run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune (ignored) failed'
+  assert_file_contains "${out}" "^prune: ghq-hold ${wt} reason=ignored-unknown"
+  [[ -f "${wt}/private/data" ]] || fail 'ghq: an ignored file was removed'
+  rm -r "${wt}/private"
   echo lock >"${state}/locks/BOXP-1201.edn"
   run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune (locked) failed'
   [[ -d "${wt}" ]] || fail 'ghq: a locked ticket lost its worktree'

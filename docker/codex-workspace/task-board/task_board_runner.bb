@@ -3274,7 +3274,10 @@
                                             ref (str/trim (:out r))]
                                         (when (and (zero? (:exit r)) (re-matches #"origin/[A-Za-z0-9._/-]+" ref) (not (str/includes? ref "..")))
                                           ref)))
-                       :source-missing? (not (and source (fs/exists? source)))}))})
+                       :source-missing? (not (and source (fs/exists? source)))
+                       ;; Something already sits at the place (another branch, a
+                       ;; leftover directory): never offer to create over it.
+                       :occupied? (fs/exists? (ghq-ticket-worktree-path ticket-id repo) {:nofollow-links true})}))})
     (catch Exception e
       (log! (str "ghq-worktree: plan-failed ticket=" ticket-id " " (one-line (.getMessage e))))
       {:ticket ticket-id :branch (ghq-ticket-branch ticket-id) :error (one-line (.getMessage e))
@@ -3345,16 +3348,18 @@
                               (str "- " repo " -> " path " (branch " branch "), registered to this ticket by an earlier run: continue there. "
                                    "This is the continuation of the same ticket's work: inspect `git status` and `git log` first and do NOT run git reset --hard, git clean, git checkout -- . or git stash drop to discard it.\n"))
                             reuse))
-         (str/join "" (map (fn [{:keys [repo path source source-missing? default-ref]}]
-                              (if source-missing?
+         (str/join "" (map (fn [{:keys [repo path source source-missing? default-ref occupied?]}]
+                              (cond
+                                source-missing?
                                 (str "- " repo ": no shared checkout at " source ". Clone or prepare this repository inside the run workspace if needed.\n")
-                                (str "- " repo ": not created yet. When needed:\n"
-                                     "    cd " (q source) " && git fetch origin\n"
-                                     "    gwq add -b " branch " " (q path) "\n"
-                                     "    cd " (q path) " && git reset --hard " (or default-ref "origin/<default-branch>") "\n"
+                                occupied?
+                                (str "- " repo ": " path " already exists but is not a worktree on branch " branch ": leave it untouched (do not reset, clean or remove it). If you need this repository, prepare a clone or worktree inside the run workspace instead.\n")
+                                :else
+                                (str "- " repo ": not created yet. When needed, run this as one command (each step runs only when the previous one succeeded):\n"
+                                     "    cd " (q source) " && git fetch origin && test ! -e " (q path) " && gwq add -b " branch " " (q path) " && cd " (q path) " && git reset --hard " (or default-ref "origin/<default-branch>") "\n"
                                      "  (the shared checkout's HEAD can be old, so reset the new worktree to the repository's default branch"
                                      (when-not default-ref ", which the shared checkout does not record: check it with gh repo view --json defaultBranchRef")
-                                     "; if the branch already exists, run gwq add without -b).\n")))
+                                     ". If any step fails, stop: never run git reset --hard in an existing directory. If the branch already exists, run gwq add without -b and do not reset it).\n")))
                             create))
          (str/join "" (map (fn [{:keys [repo path]}]
                               (str "- " repo ": " path " (branch " branch ") already existed when this run started and is not registered to this ticket: leave it untouched. If you need this repository, prepare a clone or worktree inside the run workspace instead.\n"))
@@ -14357,9 +14362,13 @@
       :else
       (let [real (fs/real-path path)
             inspected (inspect-checkout real path gh-cache)
-            process (when-not (:hold inspected) (stale-process-hold real))]
+            process (when-not (:hold inspected) (stale-process-hold real))
+            ;; git status hides ignored files; removing the worktree would
+            ;; lose them, so only regenerable ignored outputs may remain.
+            ignored (when-not (:hold inspected) (inspect-ignored real repo))]
         (cond
           (:hold inspected) [:held (:hold inspected)]
+          ignored [:held ignored]
           process [:held process]
           (not (:eligible? (prune-ticket-status ctx ticket-id))) [:ticket-skipped "ticket-changed"]
           dry-run? (do (log! (str "prune: ghq-delete " path " (dry-run)"))
