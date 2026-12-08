@@ -2415,7 +2415,7 @@
                                  :invalid-output "codex-review-invalid-output"
                                  ;; BOXP-1141 (spec rule 6)
                                  (case (:review-failure-class review-gate)
-                                   :owner (if (#{"claude_review_failed" "reviewer_designation_unresolved"} (:review-failure-code review-gate))
+                                   :owner (if (#{"claude_review_failed" "claude_review_unverified" "reviewer_designation_unresolved"} (:review-failure-code review-gate))
                                             "claude-review-command-error" "codex-review-command-error")
                                    :transient "codex-review-transient-error"
                                    :provider-refusal "codex-review-provider-refusal"
@@ -2447,6 +2447,10 @@
                                    "reviewer_designation_unresolved"
                                    (str "The PR gate could not settle whether the Owner designated claude as the reviewer of this head (the ticket or its review context could not be read). "
                                         "No review was run and codex was not run in its place; this is not a finding and not a pass. The Owner checks the ticket and re-runs the gate.")
+                                   "claude_review_unverified"
+                                   ;; BOXP-1143 (spec rule 6.1)
+                                   (str "The Owner-designated claude review (" (get-in review-gate [:reviewer :designation]) ") could not confirm every point (it is given no ticket; see the unverified artifact). This is not a pass; it was not re-run and the gate did not switch to codex. "
+                                        "The Owner decides the next step (accept the unverified points and designate again for the current head, or withdraw the designation so the default codex review runs).")
                                    "claude_review_failed"
                                    ;; BOXP-1143 (spec rule 7)
                                    (str "The Owner-designated claude review (" (get-in review-gate [:reviewer :designation]) ") ended without a usable result. This is not a finding and not a pass; it was not re-run and the gate did not switch to codex. "
@@ -5972,11 +5976,12 @@
       ;; passing review is a pass-note; the gate carries every pass-note
       ;; without knowing its kind, so a new kind cannot be dropped there.
       true
-      (as-> r (let [notes (cond-> []
+      (as-> r (let [ctx-error-note (when (:error ctx) (str "review context unavailable (" (:error ctx) ")"))
+                    notes (cond-> []
                             (seq unverified)
                             (conj (str "未確認 " (count unverified) " 件 (unverified, not verified by the review; " unverified-path ")"))
-                            (:error ctx)
-                            (conj (str "review context unavailable (" (:error ctx) ")"))
+                            ctx-error-note
+                            (conj ctx-error-note)
                             ;; Eighth re-review: earlier findings left unverified count too.
                             (pos? (+ (get-in history-breakdown [:prior :unverifiable] 0) (get-in history-breakdown [:prior :unconfirmed] 0)))
                             (conj (str "過去指摘の未確認 " (+ (get-in history-breakdown [:prior :unverifiable] 0) (get-in history-breakdown [:prior :unconfirmed] 0))
@@ -5987,7 +5992,22 @@
                             (conj (str "過去レビュー履歴ファイルを書けなかった (" history-path " または資料束の review-history.md)")))]
                 (cond-> (update r :message str (when-not (:error ctx) context-note) history-note
                                 (str/join "" (map #(str " " % ".") notes)))
-                  (and (:ok? r) (seq notes)) (assoc :pass-notes notes)))))))
+                  (and (:ok? r) (seq notes)) (assoc :pass-notes notes)
+                  ;; BOXP-1143 (spec rule 6.1, fail-closed): claude is given no
+                  ;; ticket, so a designated review passes only with full
+                  ;; assurance. Every assurance-lowering note (whatever its kind)
+                  ;; except the vault bundle, which claude never receives, turns
+                  ;; the pass into an Owner stop; never a pass, re-run or codex.
+                  (and claude? (:ok? r) (seq (remove #{ctx-error-note} notes)))
+                  (-> (dissoc :gate-results :pass-notes :low-priority-findings)
+                      (assoc :ok? false
+                             :gate :codex-review
+                             :failure-kind :command-error
+                             :review-failure-code "claude_review_unverified"
+                             :review-failure-class :owner
+                             :retryable? false
+                             :review-artifact (str review-path))
+                      (update :message str " The Owner-designated claude review could not confirm every point, so it is not a pass; it was not re-run and codex was not run in its place."))))))))
 
 (defn run-codex-review-with-rerun!
   "BOXP-1141 (spec rule 3): a transient failure is re-run with the same head and

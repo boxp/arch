@@ -87,7 +87,7 @@
 (defn fake-review!
   "Runs the gate's review step. `ticket` is the ticket text the approvals come
   from; `claude-out` is [exit stdout] of the fake claude; codex always returns clean."
-  [ticket assignee claude-out & [{:keys [head ctx] :or {head head0}}]]
+  [ticket assignee claude-out & [{:keys [head ctx codex-out] :or {head head0 codex-out clean}}]]
   (let [run (doto (fs/path (fs/create-temp-dir) "BOXP-1" "run") fs/create-dirs)
         ctx-dir (str (doto (fs/path (fs/create-temp-dir) "bundle") fs/create-dirs))
         calls (atom [])]
@@ -108,7 +108,7 @@
                                 (let [[exit out] claude-out]
                                   (delay {:exit exit :out out :err secret-text}))
                                 (let [out-path (second (drop-while #(not= "--output-last-message" %) cmd))]
-                                  (spit out-path clean)
+                                  (spit out-path codex-out)
                                   (delay {:exit 0 :out "" :err ""}))))]
       {:result (run-codex-review-with-rerun! (str run) pr {:ticket-id "BOXP-1" :head head0 :assignee assignee})
        :calls @calls :ctx-dir ctx-dir})))
@@ -303,6 +303,58 @@
         (is (true? (:ok? r)))
         (is (= bundle (second (drop-while #(not= "--cd" %) (:cmd c)))))
         (is (str/includes? (str (:in (:opts c))) "PRIVATEQUOTE"))))))
+
+(def unverified-line "CODEX_REVIEW_UNVERIFIED: acceptance criteria | the ticket was not provided\n")
+
+(deftest claude-pass-needs-full-assurance
+  ;; Spec rule 6.1 / example 19: Claude never sees the ticket, so a designated
+  ;; review that could not confirm a point is not a pass (fail-closed for every
+  ;; assurance-lowering note), while codex keeps its pass-notes as before.
+  (doseq [[label out] [["clean + unverified" (str clean unverified-line)]
+                       ["P2 + unverified" (str "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.clj:1 | style\n" unverified-line)]]]
+    (testing (str "example 19: " label " -> stop for the Owner, never a pass")
+      (let [{r :result calls :calls} (fake-review! designated "codex" [0 (claude-json out)])
+            d (pr-gate-diagnostic r)]
+        (is (false? (:ok? r)) label)
+        (is (nil? (:gate-results r)) "no codex-review pass is recorded")
+        (is (= :command-error (:failure-kind r)))
+        (is (= "claude_review_unverified" (:review-failure-code r)))
+        (is (= :owner (:review-failure-class r)))
+        (is (false? (:retryable? r)))
+        (is (= 1 (count (claude-calls calls))))
+        (is (empty? (codex-calls calls)) "no switch to codex")
+        (is (= 1 (get-in r [:unverified :count])))
+        (is (= {:agent "claude" :designation "CD-01" :head head0} (:reviewer r)))
+        (is (= "claude-review-command-error" (:category d)))
+        (is (str/includes? (:detail d) "could not confirm"))
+        (is (= "blocked" (final-status :implement "continue" 0 r))))))
+  (testing "example 19: prior findings left unverifiable/unconfirmed by claude also stop"
+    (with-redefs [review-history-breakdown (fn [_ _] {:runs 1 :items 1 :gaps 0
+                                                      :prior {:resolved 0 :unresolved 0 :unverifiable 1 :unconfirmed 0}
+                                                      :new {}})]
+      (let [{r :result} (fake-review! designated "codex" [0 (claude-json clean)])]
+        (is (false? (:ok? r)))
+        (is (= "claude_review_unverified" (:review-failure-code r))))))
+  (testing "example 19: evidence gaps in the review history also stop a claude pass"
+    (with-redefs [review-history-breakdown (fn [_ _] {:runs 1 :items 1 :gaps 1
+                                                      :prior {:resolved 1 :unresolved 0 :unverifiable 0 :unconfirmed 0}
+                                                      :new {}})]
+      (let [{r :result} (fake-review! designated "codex" [0 (claude-json clean)])]
+        (is (false? (:ok? r)))
+        (is (= "claude_review_unverified" (:review-failure-code r))))))
+  (testing "example 19: blocking findings with unverified lines stay ordinary findings"
+    (let [{r :result} (fake-review! designated "codex" [0 (claude-json (str p1 unverified-line))])]
+      (is (= :findings (:failure-kind r)))
+      (is (true? (:retryable? r)))))
+  (testing "example 19: a fully confirmed claude clean still passes"
+    (let [{r :result} (fake-review! designated "codex" [0 (claude-json clean)])]
+      (is (true? (:ok? r)))
+      (is (nil? (:pass-notes r)))))
+  (testing "example 19: codex with an unverified line is unchanged (pass with a pass-note)"
+    (let [{r :result calls :calls} (fake-review! base-ticket "codex" [0 (claude-json clean)] {:codex-out (str clean unverified-line)})]
+      (is (empty? (claude-calls calls)))
+      (is (true? (:ok? r)))
+      (is (= 1 (count (:pass-notes r)))))))
 
 (deftest gate-level
   (testing "rule 8: the gate keeps which PR claude reviewed; example 11: no designation, no switch"

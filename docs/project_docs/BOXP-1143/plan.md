@@ -28,3 +28,7 @@ codex review の P0 は 2 つの根本原因に分かれていた。どちらも
 
 - A「本人の指定を読み落として既定 Codex で合格する」（資料束作成失敗・URL 表記ゆれ・`.diff`/`.patch`）: 「独立レビュアー」を含む検証済み【承認】が正確に読めず、この PR を指しうる（PR 参照なしも含む）ときは、Claude も Codex も走らせず `reviewer_designation_unresolved` で止める。
 - B「本人の非公開の文が Claude に届く」（パス制限なし Read・返信参照・参照票の本人返信の引用）: 伏せ字の列挙をやめ、Claude には vault 由来の内容を一切渡さない（許可リスト: 固定の契約文・PR URL・head・語彙で絞った過去所見・差分）。作業場所も資料束ではなく run ディレクトリ内の専用ディレクトリ。
+
+## 追補 (2026-12-08, codex review P0 run 20261208T061533Z)
+
+- Claude には票を渡さないため、未確認 (CODEX_REVIEW_UNVERIFIED 等) 付きの clean が合格になる経路があった。仕様 規則 6.1: 指定 Claude レビューは合格の確かさを下げる注記が 1 つでもあれば合格にせず `claude_review_unverified` (owner, 再試行なし, Codex へ切替なし) で止める。Codex の扱いは変えない。例 19 のテストを追加。
