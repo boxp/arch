@@ -755,7 +755,7 @@ export function createApp(opts: {
         }
         const chat = principal === 'owner' && !opts.notes ? undefined : opts.noteChat?.[principal]
         if (!chat) return reply(503, { error: 'note_chat_disabled' })
-        const asked = /^note-chat\/requests\/([A-Za-z0-9-]{8,64})(\/cancel)?$/.exec(route)
+        const asked = /^note-chat\/requests\/([A-Za-z0-9-]{8,64})(\/cancel|\/approval)?$/.exec(route)
         if (asked && !asked[2]) {
           if (method !== 'GET') return reply(405, { error: 'method_not_allowed' })
           const v = chat.get(asked[1])
@@ -780,6 +780,11 @@ export function createApp(opts: {
           x = parsed as Record<string, unknown>
         } catch {
           return reply(400, { error: 'invalid' })
+        }
+        if (asked?.[2] === '/approval') {
+          // 段 3（BOXP-1144）: 相談の欄の書き込みの確認への本人の答え。今の求めと違えば何もしない（stale）。
+          const result = await chat.approve(asked[1], x)
+          return result === 'invalid' ? reply(400, { error: 'invalid' }) : reply(200, { result })
         }
         if (asked) return reply(200, { result: await chat.cancel(asked[1]) })
         if (route === 'note-chat/messages') {

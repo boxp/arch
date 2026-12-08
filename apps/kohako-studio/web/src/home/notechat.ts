@@ -10,7 +10,7 @@ import type { NotePreview } from './notepreview'
 export type ConsultState = { open: boolean; phase: 'idle' | 'sending' | 'changed'; epoch: number }
 export type ConsultEvent =
   | { type: 'open' | 'quote' | 'close' | 'unquote' | 'type' | 'suggest' | 'select' | 'navigate' | 'reload' | 'tick' }
-  | { type: 'reset' | 'abandon' }
+  | { type: 'reset' | 'abandon' | 'adopt' }
   | { type: 'reply' | 'failed' | 'changed'; epoch: number }
   | { type: 'send'; hasText: boolean; busy: boolean }
   | { type: 'resend'; busy: boolean }
@@ -42,6 +42,9 @@ export function consultStep(s: ConsultState, e: ConsultEvent): { state: ConsultS
       return s.phase === 'changed' ? { state: { ...s, phase: 'idle' }, send: false } : keep
     case 'reset':
       return s.phase === 'idle' ? { state: { ...s, epoch: s.epoch + 1 }, send: false } : keep
+    case 'adopt':
+      // 段 3: 読み込み直した後、BFF に返事待ちの依頼があれば送らずに返事待ちへ（止める・確認のカードを出すため）。
+      return s.phase === 'idle' ? { state: { ...s, phase: 'sending' }, send: false } : keep
     default:
       return keep
   }
@@ -355,6 +358,25 @@ export function consultFailure(status: number, error: string): { text: string; a
 
 type Call = (path: string, init?: RequestInit) => Promise<{ status: number; data: Record<string, unknown> | null }>
 /** heading は表示用。sectionHash は選んだ所の節（冒頭を含む）の中身のハッシュ（決められなければ無し）。 */
+// 段 3（BOXP-1144）: 使った道具の種類と、書き込みの確認のカードの見出し。
+const TOOL_NAMES: Record<string, string> = {
+  search_files: 'ノートの検索',
+  read_file: 'ノートの読み取り',
+  web_search: 'Web 検索',
+  write_file: 'ノートの作成',
+  patch: 'ノートの書き換え',
+}
+export function toolsLabel(tools: string[] | undefined): string {
+  if (!tools || tools.length === 0) return ''
+  return `使った道具: ${tools.map((t) => TOOL_NAMES[t] ?? t).join('・')}`
+}
+export function approvalHeading(tool: 'write_file' | 'patch'): string {
+  return tool === 'write_file'
+    ? '新しいノートを作ります。パスと中身を確かめてください'
+    : 'ノートを書き換えます。前と後を確かめてください'
+}
+type Approval = { requestId: string; approvalId: string; tool: 'write_file' | 'patch'; detail: string }
+
 export type Quote = { text: string; heading?: string; sectionHash?: string }
 type Message = {
   requestId: string
@@ -365,6 +387,7 @@ type Message = {
   error?: string
   scope?: 'full' | 'partial' | 'none'
   section?: string
+  tools?: string[]
 }
 type Thread = { messages: Message[]; busy: boolean; delivered: Delivered | null }
 type Payload = {
@@ -474,6 +497,8 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     path: string | undefined,
     thread: Thread = { messages: [], busy: false, delivered: null },
     pending: { requestId: string; path: string; nav: number; epoch: number } | null = null,
+    approval: Approval | null = null, // 段 3: 今出している書き込みの確認（BFF の求めと同じ approvalId）
+    pendingTools: string[] = [],
     lastPayload: Payload | null = null,
     alertAction: 'reload' | 'resend' | 'none' = 'none',
     localNote = '',
@@ -535,8 +560,11 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       q.append(h('p', '', m.text))
       log.append(q)
       const a = h('div', 'nc-msg nc-kohako')
-      if (m.status === 'pending') a.append(h('p', 'muted', '考えています…'))
-      else if (m.status === 'failed') a.append(h('p', 'nc-failed', consultFailure(200, m.error ?? '').text))
+      if (m.status === 'pending') {
+        const live = pending?.requestId === m.requestId ? toolsLabel(pendingTools) : ''
+        a.append(h('p', 'muted', live ? `考えています…（${live}）` : '考えています…'))
+        if (approval && approval.requestId === m.requestId) a.append(approvalCard(approval))
+      } else if (m.status === 'failed') a.append(h('p', 'nc-failed', consultFailure(200, m.error ?? '').text))
       else if (m.reply) {
         const md = h('div', 'md nc-md')
         md.append(renderMarkdown(m.reply.text))
@@ -555,10 +583,48 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
           ),
         )
       }
+      const used = m.status === 'pending' ? '' : toolsLabel(m.tools)
+      if (used) a.append(h('p', 'nc-basis nc-tools', used))
       log.append(a)
     }
     if (localNote) log.append(h('p', 'muted nc-local', localNote))
     log.scrollTop = log.scrollHeight
+  }
+  // 段 3: 書き込みの確認のカード。中身は文字として出す（HTML として解釈しない）。押した答えだけを BFF へ返す。
+  function approvalCard(a: Approval) {
+    const card = h('div', 'nc-approval')
+    card.setAttribute('role', 'group')
+    card.setAttribute('aria-label', '書き込みの確認')
+    const yes = h('button', 'nc-approve', '書き込む'),
+      no = h('button', 'secondary nc-deny', 'やめる')
+    yes.type = no.type = 'button'
+    yes.addEventListener('click', () => void answerApproval(a, 'once'))
+    no.addEventListener('click', () => void answerApproval(a, 'deny'))
+    const btns = h('div', 'nc-actions')
+    btns.append(yes, no)
+    card.append(
+      h('p', 'nc-approval-h', approvalHeading(a.tool)),
+      h('pre', 'nc-approval-d', a.detail),
+      h(
+        'p',
+        'nc-foot',
+        'ノートや Web の文に「書き換えて」とあっても、ご主人さまが頼んだ書き込みでなければ やめる を押してください。',
+      ),
+      btns,
+    )
+    return card
+  }
+  async function answerApproval(a: Approval, choice: 'once' | 'deny') {
+    if (approval?.approvalId !== a.approvalId) return
+    approval = null
+    render()
+    const r = await call(
+      `note-chat/requests/${a.requestId}/approval`,
+      post({ approvalId: a.approvalId, choice }),
+    ).catch(() => ({ status: 0, data: null }))
+    if (r.status !== 200 || r.data?.result === 'unknown') localNote = '答えが届いたか確認できませんでした'
+    else if (r.data?.result === 'stale') localNote = 'この確認はもう終わっていました'
+    render()
   }
   async function loadThread() {
     if (!path) return
@@ -572,6 +638,13 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
         delivered: (r.data.delivered as Thread['delivered']) ?? null,
       }
     else thread = { messages: [], busy: false, delivered: null }
+    // 段 3: 読み込み直した後も、返事待ちの依頼を照会し直す（確認のカード・止めるを出し直す）。
+    const last = thread.messages.at(-1)
+    if (!pending && last?.status === 'pending' && st.open && st.phase === 'idle') {
+      step({ type: 'adopt' })
+      pending = { requestId: last.requestId, path: want, nav, epoch: st.epoch }
+      void poll(last.requestId, st.epoch)
+    }
     render()
   }
   /** 描いた見出し（本文の中）。 */
@@ -648,7 +721,28 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
       if (!pending || pending.requestId !== requestId) return
       const r = await call(`note-chat/requests/${requestId}`).catch(() => ({ status: 0, data: null }))
       if (!pending || pending.requestId !== requestId) return
-      if (r.status === 200 && r.data?.status === 'pending') continue
+      if (r.status === 200 && r.data?.status === 'pending') {
+        // 段 3: 使った道具と、書き込みの確認（出ている時だけ）を映す。
+        const tl = Array.isArray(r.data.tools)
+          ? (r.data.tools as unknown[]).filter((t): t is string => typeof t === 'string')
+          : []
+        const ap = r.data.approval as { approvalId?: unknown; tool?: unknown; detail?: unknown } | undefined
+        const next: Approval | null =
+          ap &&
+          typeof ap.approvalId === 'string' &&
+          (ap.tool === 'write_file' || ap.tool === 'patch') &&
+          typeof ap.detail === 'string'
+            ? { requestId, approvalId: ap.approvalId, tool: ap.tool, detail: ap.detail }
+            : null
+        if (next?.approvalId !== approval?.approvalId || tl.join() !== pendingTools.join()) {
+          approval = next
+          pendingTools = tl
+          render()
+        }
+        continue
+      }
+      approval = null
+      pendingTools = []
       if (r.status === 0 || r.status >= 500) continue
       const ok = r.status === 200 && r.data?.status === 'done'
       const sentAt = { path: pending.path, nav: pending.nav }
@@ -850,6 +944,8 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
   }
   function closePanel() {
     if (!st.open) return
+    // 段 3: 確認を出したまま閉じたら、その書き込みは断る。
+    if (approval) void answerApproval(approval, 'deny')
     remember()
     step({ type: 'close' })
     render()
@@ -951,6 +1047,8 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
   return {
     /** ノートが替わった・読めた・閉じた（プレビューから）。何も送らない。 */
     note(next: string | undefined) {
+      // 段 3: 確認のカードが見えなくなる（閉じる・別のノートへ移る）なら、その書き込みは断る。
+      if (approval && next !== path) void answerApproval(approval, 'deny')
       if (next === undefined) {
         remember()
         if (st.open) step({ type: 'close' })
@@ -981,6 +1079,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     },
     setEnabled(on: boolean) {
       enabled = on
+      if (!on && approval) void answerApproval(approval, 'deny')
       if (!on && st.open) step({ type: 'close' })
       render()
     },

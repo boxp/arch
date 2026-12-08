@@ -2386,7 +2386,11 @@
                             :budget-exhausted? :gate-budget :low-priority-findings :blocking-findings
                             :review-judgment-failure :review-judgment-ids :review-criteria
                             ;; BOXP-935: reviewed head (SHA) and the history breakdown (counts only).
-                            :head :review-history]))
+                            :head :review-history
+                            ;; BOXP-1141: enumerated value, class and in-gate re-runs only.
+                            :review-failure-code :review-failure-class :review-reruns
+                            ;; BOXP-1143: designated reviewer records (enumerated/structured only).
+                            :reviewer :reviewers :reviewer-designation]))
 
 (defn review-judgment-ids
   "BOXP-984: the Hn named by an invalid-output gate, kept only when Hn-shaped."
@@ -2409,7 +2413,14 @@
                  :codex-review (case (:failure-kind review-gate)
                                  :findings "codex-review-findings"
                                  :invalid-output "codex-review-invalid-output"
-                                 "codex-review-command-error")
+                                 ;; BOXP-1141 (spec rule 6)
+                                 (case (:review-failure-class review-gate)
+                                   :owner (if (#{"claude_review_failed" "claude_review_unverified" "reviewer_designation_unresolved" "deploy_prerequisite_unverified"} (:review-failure-code review-gate))
+                                            "claude-review-command-error" "codex-review-command-error")
+                                   :transient "codex-review-transient-error"
+                                   :provider-refusal "codex-review-provider-refusal"
+                                   :input-too-large "codex-review-input-too-large"
+                                   "codex-review-command-error"))
                  :pr-url "missing-pr-url"
                  :pr-gate "pr-gate-api-error"
                  "pr-gate-failure")
@@ -2420,12 +2431,52 @@
                :codex-review (case (:failure-kind review-gate)
                                :findings (str "Codex review reported P0/P1 blocking finding(s). Fix only the findings listed in the blocking artifact; P2/P3/nit findings are non-blocking reference and are not retry conditions. Blocking artifact: " (get-in review-gate [:blocking-findings :path]))
                                :invalid-output (str "Codex review output violated the result or finding format (" (:review-judgment-failure review-gate) (when-let [ids (seq (review-judgment-ids review-gate))] (str ": " (str/join ", " ids))) "); the gate could not be judged and this is not treated as a finding. Inspect the review artifact and re-run review manually.")
-                               "Codex review command failed; the gate could not evaluate.")
+                               ;; BOXP-1141 (spec rule 5): fixed text per class only.
+                               (case (:review-failure-class review-gate)
+                                 :transient (str "Codex review ended without a result (" (:review-failure-code review-gate)
+                                                 ") after " (inc (long (or (:review-reruns review-gate) 0))) " attempt(s) on the same head. This is not a finding and not a pass. "
+                                                 "Do not rephrase, hide or remove content of the PR to get around it. If nothing else needs fixing, return TASK_BOARD_RESULT: continue with the same PR URL; the gate runs the review again within the retry limit.")
+                                 :provider-refusal (str "Codex review was stopped by the provider's safety check (" (:review-failure-code review-gate)
+                                                        "). This is not a finding and not a pass, and the same request was not re-sent. Do not rephrase, hide or remove content of the PR to get around it. "
+                                                        "Recovery conditions (the required review is never skipped): (1) the Owner, or whoever the Owner delegated, allows one re-submission of the same head through the normal gate; "
+                                                        "(2) an alternative regular review route the Owner approved (for this head only: an Owner 【承認】 in Conditions starting with \"独立レビュアー: claude <PR URL> <head SHA>\"); or (3) an upstream fix of the false positive.")
+                                 :input-too-large (str "Codex review could not start: the PR diff exceeds the review input limit (" (:review-failure-code review-gate) "). This is not a finding and not a pass. "
+                                                       "Make the diff smaller in a legitimate way (split the PR, keep generated or vendored files out of the diff) so every change is still reviewed, then return TASK_BOARD_RESULT: continue with the PR URL(s).")
+                                 (case (:review-failure-code review-gate)
+                                   ;; BOXP-1143 (spec rule 10)
+                                   "reviewer_designation_unresolved"
+                                   (str "The PR gate could not settle whether the Owner designated claude as the reviewer of this head (the ticket or its review context could not be read). "
+                                        "No review was run and codex was not run in its place; this is not a finding and not a pass. The Owner checks the ticket and re-runs the gate.")
+                                   "claude_review_unverified"
+                                   ;; BOXP-1143 (spec rule 6.1)
+                                   (str "The Owner-designated claude review (" (get-in review-gate [:reviewer :designation]) ") could not confirm every point (it is given no ticket; see the unverified artifact). This is not a pass; it was not re-run and the gate did not switch to codex. "
+                                        ;; BOXP-1152 (spec rule 6.1): gaps in past records alone no longer stop it; there is no path that accepts unverified points.
+                                        "What stops it is a point of this version that was not confirmed (an unverified line, an earlier finding left unverifiable, or review history the runner could not read or write); missing records of earlier reviews alone do not stop it. "
+                                        "Next step: when the point is a deploy prerequisite, register it as a Conditions item starting with \"配備前提: <ticket> が Done\" so the runner checks it, then re-run the gate; otherwise the Owner confirms the point and designates again for a new head, or withdraws the designation so the default codex review runs.")
+                                   "deploy_prerequisite_unverified"
+                                   ;; BOXP-1152 (spec rule 5.2)
+                                   (str "A deploy prerequisite of this PR (a Conditions item starting with \"配備前提:\") could not be confirmed by the runner: "
+                                        (str/join ", " (concat (map #(str (:id %) " " (:ticket %) " " (:state %))
+                                                                     (remove #(= "done" (:state %)) (:prerequisites review-gate)))
+                                                                (map #(str % " unreadable") (:prerequisites-unreadable review-gate))))
+                                        ". The designated claude review was not run and codex was not run in its place; this is not a finding and not a pass. "
+                                        "Re-run the gate after the listed tickets are Done, or fix the item so it reads exactly \"配備前提: <ticket>[、<ticket>] が Done\".")
+                                   "claude_review_failed"
+                                   ;; BOXP-1143 (spec rule 7)
+                                   (str "The Owner-designated claude review (" (get-in review-gate [:reviewer :designation]) ") ended without a usable result. This is not a finding and not a pass; it was not re-run and the gate did not switch to codex. "
+                                        "The Owner decides the next step (designate again for the current head, or withdraw the designation so the default codex review runs).")
+                                   (str "Codex review command failed (" (or (:review-failure-code review-gate) "unknown") "); the gate could not evaluate and needs the Owner."))))
                :pr-url "Review was requested without a GitHub PR URL."
                :pr-gate "PR gate evaluation failed. Re-run the gate after checking GitHub availability."
                "PR gate failed; inspect the PR and referenced run artifacts.")}
      (when-let [ids (seq (review-judgment-ids review-gate))]
        {:review-judgment-ids (vec ids)})
+     (when (and (= :codex-review gate) (= :command-error (:failure-kind review-gate)))
+       (cond-> {:review-failure-code (or (:review-failure-code review-gate) "unknown")}
+         (:review-reruns review-gate) (assoc :review-reruns (:review-reruns review-gate))))
+     ;; BOXP-1143 (spec rule 8): structured reviewer records only.
+     (when (:reviewer review-gate) {:reviewer (:reviewer review-gate)})
+     (when (:reviewer-designation review-gate) {:reviewer-designation (:reviewer-designation review-gate)})
      (when (and (= :codex-review gate) (= :findings (:failure-kind review-gate)))
        {:blocking-findings-path (get-in review-gate [:blocking-findings :path])
         :blocking-findings-count (get-in review-gate [:blocking-findings :count])
@@ -3092,10 +3143,15 @@
        (remove str/blank?)
        vec))
 
+;; BOXP-1139: the ghq root holds the shared checkouts and the ticket-dedicated
+;; worktrees (spec codex-workspace-cleanup §7). Tests point it at a fixture.
+(defn ghq-root []
+  (or (not-empty (System/getenv "CODEX_TASK_BOARD_GHQ_ROOT")) "/home/boxp/ghq"))
+
 (defn local-repo-path [repo]
   (let [[owner name] (str/split repo #"/" 2)]
     (when (and owner name)
-      (fs/path "/home/boxp/ghq/github.com" owner name))))
+      (fs/path (ghq-root) "github.com" owner name))))
 
 (defn ticket-worktree-branch [ticket-id run-id]
   (str "codex-task-board/" ticket-id "-" run-id))
@@ -3150,12 +3206,174 @@
              :message (str "Could not create a per-run worktree: " (:err proc)
                            " Clone or prepare this repository inside the run workspace if needed.")}))))))))
 
+;; BOXP-1139 (spec codex-workspace-cleanup §7): routes that can use the worktree
+;; skill (Claude and Codex CLIs without a sandbox) get no worktree up front.
+;; They create a ticket-dedicated worktree under the ghq root only when needed;
+;; the runner registers it at the end of the run that made it, offers it to the
+;; ticket's next run and reclaims it after the ticket is done.
+(def ^:dynamic *ghq-worktree-route?* false)
+
+(declare child-directories command-result workspaces-dir run-id-instant one-line)
+
+(defn ghq-worktree-mode []
+  (if (= "off" (some-> (System/getenv "CODEX_TASK_BOARD_GHQ_WORKTREE") str/trim str/lower-case)) :off :on))
+
+(defn ghq-ticket-branch [ticket-id]
+  (str "codex-task-board/" ticket-id))
+
+(defn ghq-ticket-worktree-path [ticket-id repo]
+  (let [[owner name] (str/split repo #"/" 2)]
+    (str (fs/path (ghq-root) "github.com" owner (str name "=codex-task-board-" ticket-id)))))
+
+(defn ghq-normal-path [path]
+  (str (fs/normalize (fs/absolutize path))))
+
+(defn ghq-source-repos
+  "[owner/repo source] for each shared checkout <ghq>/github.com/<owner>/<repo>."
+  []
+  (vec (for [owner (child-directories (fs/path (ghq-root) "github.com"))
+             source (child-directories owner)
+             :let [n (str (fs/file-name source))]
+             :when (and (not (str/includes? n "="))
+                        (fs/exists? (fs/path source ".git") {:nofollow-links true}))]
+         [(str (fs/file-name owner) "/" n) (str source)])))
+
+(defn parse-worktree-porcelain [out]
+  (vec (keep (fn [block]
+               (let [fields (into {} (keep #(let [[k v] (str/split % #" " 2)] (when (seq k) [k (or v "")]))
+                                           (str/split-lines block)))]
+                 (when-let [path (get fields "worktree")]
+                   {:path path :branch (get fields "branch")})))
+             (str/split (str out) #"\n\n"))))
+
+(defn ghq-ticket-worktrees-found
+  "Worktrees of the shared checkouts on the ticket's branch, with :named? when
+  they sit at the §7 place. Throws when a checkout cannot be listed."
+  [ticket-id]
+  (let [ref (str "refs/heads/" (ghq-ticket-branch ticket-id))]
+    (vec (for [[repo source] (ghq-source-repos)
+               :let [r (command-result ["git" "-C" source "worktree" "list" "--porcelain"] {:timeout-seconds 60})
+                     _ (when-not (zero? (:exit r))
+                         (throw (ex-info (str "worktree-list-failed " source) {})))]
+               w (parse-worktree-porcelain (:out r))
+               :when (= ref (:branch w))]
+           {:repo repo :source source :branch (ghq-ticket-branch ticket-id)
+            :path (ghq-normal-path (:path w))
+            :named? (= (ghq-normal-path (:path w)) (ghq-ticket-worktree-path ticket-id repo))}))))
+
+(defn ghq-registry-path [ticket-id]
+  (fs/path (root) "ghq-worktrees" (str ticket-id ".edn")))
+
+(defn ghq-registry
+  "Registered entries of the ticket; throws when the file cannot be read."
+  [ticket-id]
+  (let [v (read-edn-file (ghq-registry-path ticket-id) {})]
+    (when-not (and (map? v) (sequential? (:worktrees v []))) (throw (ex-info "ghq-registry-invalid" {})))
+    (vec (filter #(and (map? %) (string? (:path %)) (string? (:repo %))) (:worktrees v)))))
+
+(defn write-ghq-registry! [ticket-id entries]
+  (let [path (ghq-registry-path ticket-id)]
+    (if (empty? entries)
+      (fs/delete-if-exists path)
+      (let [tmp (fs/path (fs/parent path) (str "." ticket-id ".edn.tmp"))]
+        (fs/create-dirs (fs/parent path))
+        (spit (str tmp) (str (pr-str {:ticket ticket-id :worktrees (vec entries)}) "\n"))
+        (fs/move tmp path {:replace-existing true :atomic-move true})))))
+
+(defn ghq-start-snapshot-path [ticket-id run-id]
+  (fs/path (run-dir ticket-id run-id) "ghq-worktrees-start.edn"))
+
+(defn previous-run-checkout?
+  "True when the ticket's previous run workspace still holds a checkout of
+  `repo`: that run keeps the per-run carryover (protects runs in progress)."
+  [ticket-id run-id repo]
+  (let [current (run-id-instant run-id)
+        previous (when current
+                   (first (sort-by (juxt run-id-instant str) #(compare %2 %1)
+                                   (filter #(and (not= run-id %) (run-id-instant %)
+                                                 (.isBefore (run-id-instant %) current))
+                                           (map (comp str fs/file-name) (child-directories (fs/path (workspaces-dir) ticket-id)))))))]
+    (boolean (and previous
+                  (fs/exists? (fs/path (run-workspace-dir ticket-id previous) "ghq/github.com" repo ".git")
+                              {:nofollow-links true})))))
+
+(defn ghq-workspace-plan!
+  "What the prompt offers for the ticket's worktrees under the ghq root, and the
+  start snapshot the run end compares against. Nothing is created here."
+  [ticket-id run-id repos legacy-repos]
+  (try
+    (let [found (ghq-ticket-worktrees-found ticket-id)
+          registered (ghq-registry ticket-id)
+          known (set (map :path registered))
+          _ (do (fs/create-dirs (run-dir ticket-id run-id))
+                (spit (str (ghq-start-snapshot-path ticket-id run-id)) (pr-str {:paths (mapv :path found)})))
+          live (set (map :path (filter :named? found)))
+          reuse (vec (filter #(live (:path %)) registered))
+          foreign (vec (remove #(known (:path %)) found))
+          taken (set (concat legacy-repos (map :repo reuse) (map :repo foreign)))]
+      {:ticket ticket-id
+       :branch (ghq-ticket-branch ticket-id)
+       :reuse reuse
+       :foreign foreign
+       :create (vec (for [repo (distinct repos) :when (not (taken repo))
+                          :let [source (local-repo-path repo)]]
+                      {:repo repo :path (ghq-ticket-worktree-path ticket-id repo)
+                       :source (some-> source str)
+                       ;; The remote default branch as the shared checkout knows it.
+                       :default-ref (when (and source (fs/exists? source))
+                                      (let [r (command-result ["git" "-C" (str source) "symbolic-ref" "--short" "refs/remotes/origin/HEAD"] {:timeout-seconds 30})
+                                            ref (str/trim (:out r))]
+                                        (when (and (zero? (:exit r)) (re-matches #"origin/[A-Za-z0-9._/-]+" ref) (not (str/includes? ref "..")))
+                                          ref)))
+                       :source-missing? (not (and source (fs/exists? source)))
+                       ;; Something already sits at the place (another branch, a
+                       ;; leftover directory): never offer to create over it.
+                       :occupied? (fs/exists? (ghq-ticket-worktree-path ticket-id repo) {:nofollow-links true})}))})
+    (catch Exception e
+      (log! (str "ghq-worktree: plan-failed ticket=" ticket-id " " (one-line (.getMessage e))))
+      {:ticket ticket-id :branch (ghq-ticket-branch ticket-id) :error (one-line (.getMessage e))
+       :reuse [] :foreign []
+       :create []})))
+
+(defn register-ghq-worktrees!
+  "At the end of a run: registers the ticket-named worktrees under the ghq root
+  that did not exist when the run started. Runs only for a run with a start
+  snapshot; anything unreadable registers nothing."
+  [ticket-id run-id]
+  (let [start-path (ghq-start-snapshot-path ticket-id run-id)]
+    (when (fs/exists? start-path)
+      (try
+        (let [start (set (:paths (read-edn-file start-path {})))
+              registered (ghq-registry ticket-id)
+              known (set (map :path registered))
+              found (ghq-ticket-worktrees-found ticket-id)
+              fresh (vec (filter #(and (:named? %) (not (known (:path %))) (not (start (:path %)))) found))]
+          (doseq [w found :when (and (not (known (:path w))) (not (some #{w} fresh)))]
+            (log! (str "ghq-worktree: not-registered ticket=" ticket-id " path=" (:path w)
+                       " reason=" (if (:named? w) "existed-at-start" "path-not-named"))))
+          (when (seq fresh)
+            (write-ghq-registry! ticket-id (into registered (map #(assoc (select-keys % [:repo :path :branch])
+                                                                        :registered-run run-id :registered-at (now-str))
+                                                                 fresh)))
+            (doseq [w fresh] (log! (str "ghq-worktree: register ticket=" ticket-id " path=" (:path w)))))
+          fresh)
+        (catch Exception e
+          (log! (str "ghq-worktree: register-failed ticket=" ticket-id " " (one-line (.getMessage e))))
+          nil)))))
+
 (defn prepare-run-workspace! [ticket-id run-id]
   (let [workspace-dir (run-workspace-dir ticket-id run-id)
         relief? *capacity-relief-no-checkout?*
-        repos (if relief? [] (ticket-repos ticket-id))]
-    (fs/create-dirs workspace-dir)
-    (let [worktrees (mapv #(prepare-repo-worktree! workspace-dir ticket-id run-id %) repos)
+        repos (if relief? [] (ticket-repos ticket-id))
+        ghq? (and (not relief?) *ghq-worktree-route?* (= :on (ghq-worktree-mode)))
+        carried (if ghq? (filterv #(previous-run-checkout? ticket-id run-id %) repos) repos)
+        _ (fs/create-dirs workspace-dir)
+        plan (when ghq? (ghq-workspace-plan! ticket-id run-id repos carried))
+        ;; A plan that could not read git or the registry falls back to the
+        ;; per-run worktrees, so the run never starts without a usable place.
+        ghq-plan (when-not (:error plan) plan)
+        legacy-repos (if ghq-plan carried repos)]
+    (let [worktrees (mapv #(prepare-repo-worktree! workspace-dir ticket-id run-id %) legacy-repos)
           metrics (mapv #(record-workspace-prepare! ticket-id run-id %) worktrees)]
       (try
         (fs/create-dirs (run-dir ticket-id run-id))
@@ -3163,7 +3381,41 @@
               (pr-str (mapv #(select-keys % [:repo :reused-from :reuse-base :reuse-base-reason :reuse-fallback :worktree-failed :carryover :carryover-head :carryover-dirty :branch :detached? :mode :new-bytes-est :new-bytes-basis :moved]) (map merge worktrees metrics))))
         (catch Exception e (log! (str "workspace-reuse: audit-write-failed " (.getMessage e)))))
       (cond-> {:workspace-dir (str workspace-dir) :repo-worktrees worktrees}
-        relief? (assoc :capacity-relief true)))))
+        relief? (assoc :capacity-relief true)
+        ghq-plan (assoc :ghq-worktrees ghq-plan)))))
+
+(defn ghq-workspace-prompt
+  "The BOXP-1139 part of the prompt (spec codex-workspace-cleanup §7)."
+  [{:keys [ticket branch reuse create foreign]}]
+  (let [q (fn [x] (str "'" (str/replace (str x) "'" "'\"'\"'") "'"))
+        root (ghq-root)]
+    (str "Ticket-dedicated worktrees under " root " (BOXP-1139): the runner does not create them up front. "
+         "When this run has to change a repository, create its worktree with the existing worktree skill (gwq) only then, "
+         "with exactly this branch and place: branch " branch " at " root "/github.com/<owner>/<repo>=codex-task-board-" ticket ". "
+         "The runner registers worktrees made this way during this run to this ticket when the run ends, offers them to the ticket's next run, "
+         "and removes them (and the branch once it is on GitHub) after the ticket is done. Do not run gwq remove on them, do not create other worktrees under " root
+         ", and do not touch worktrees that are not this ticket's. Do not edit the shared checkouts (" root "/github.com/<owner>/<repo>) themselves.\n"
+         (str/join "" (map (fn [{:keys [repo path]}]
+                              (str "- " repo " -> " path " (branch " branch "), registered to this ticket by an earlier run: continue there. "
+                                   "This is the continuation of the same ticket's work: inspect `git status` and `git log` first and do NOT run git reset --hard, git clean, git checkout -- . or git stash drop to discard it.\n"))
+                            reuse))
+         (str/join "" (map (fn [{:keys [repo path source source-missing? default-ref occupied?]}]
+                              (cond
+                                source-missing?
+                                (str "- " repo ": no shared checkout at " source ". Clone or prepare this repository inside the run workspace if needed.\n")
+                                occupied?
+                                (str "- " repo ": " path " already exists but is not a worktree on branch " branch ": leave it untouched (do not reset, clean or remove it). If you need this repository, prepare a clone or worktree inside the run workspace instead.\n")
+                                :else
+                                (str "- " repo ": not created yet. When needed, run this as one command (each step runs only when the previous one succeeded):\n"
+                                     "    cd " (q source) " && git fetch origin && test ! -e " (q path) " && gwq add -b " branch " " (q path) " && cd " (q path) " && git reset --hard " (or default-ref "origin/<default-branch>") "\n"
+                                     "  (the shared checkout's HEAD can be old, so reset the new worktree to the repository's default branch"
+                                     (when-not default-ref ", which the shared checkout does not record: check it with gh repo view --json defaultBranchRef")
+                                     ". If any step fails, stop: never run git reset --hard in an existing directory. If the branch already exists, run gwq add without -b and do not reset it).\n")))
+                            create))
+         (str/join "" (map (fn [{:keys [repo path]}]
+                              (str "- " repo ": " path " (branch " branch ") already existed when this run started and is not registered to this ticket: leave it untouched. If you need this repository, prepare a clone or worktree inside the run workspace instead.\n"))
+                            foreign))
+         "For another repository, use the same pattern (git fetch origin in its shared checkout, then gwq add -b " branch " " root "/github.com/<owner>/<repo>=codex-task-board-" ticket ").\n")))
 
 (defn workspace-prompt [workspace]
   (let [repo-worktrees (:repo-worktrees workspace)
@@ -3185,8 +3437,11 @@
            (if (:capacity-relief workspace)
              (str "No repository worktree was prepared: this capacity-relief run started while free disk space is below the runner's guard (BOXP-638 S3a). "
                   "Work on freeing space without new clones, builds or installs; if a repository change is needed, return blocked so a normal run takes it once space is back.\n")
-             "No repository worktree was prepared for this ticket.\n"))
+             (when-not (:ghq-worktrees workspace) "No repository worktree was prepared for this ticket.\n")))
+         (when-let [plan (:ghq-worktrees workspace)] (ghq-workspace-prompt plan))
          "Storage placement: put temporary clones, extra worktrees, caches, build outputs and verification copies inside this run workspace (it is cleaned up automatically). When verification needs a copy of a built site or large tracked assets, do not duplicate files already tracked in the repository; reference the checkout path or symlink into it, and delete such copies before the run ends; copies identical to origin are automatically removed from older runs. Do not create them under /home/boxp/ghq, ~/.cache or elsewhere in the home directory, where nothing cleans them up. Verification media (screenshots, screen recordings, rendered frames, comparison images, audio) must not be written or copied into the Obsidian vault, which syncs to a size-limited remote: keep the media that has to be kept under /home/boxp/verification-artifacts/<TICKET>/<label>/ (outside the vault, not cleaned up) and record in the vault only a text summary of the result and that path. Images the ticket itself asks for as deliverables are not verification media.\n"
+         (when (:ghq-worktrees workspace)
+           "The ticket-dedicated worktrees under /home/boxp/ghq described above are the only exception to that placement rule.\n")
          (when (seq unavailable)
            (str "Repositories that need preparation inside this run workspace:\n"
                 (str/join "" (map (fn [{:keys [repo message]}]
@@ -4296,11 +4551,11 @@
        (seq env-profile)
        (conj "--profile" env-profile)))))
 
-;; BOXP-919: the PR review gate runs on GPT-6.2 Sol (same Codex subscription route as
-;; BOXP-881; rollback target gpt-6.1-terra). Only the review gate uses this model; the
-;; direct/delegation default route (assignee->model "codex") stays gpt-6.1-terra.
+;; BOXP-1153: the PR review gate is back on GPT-6.1 Terra (BOXP-919 had switched it to
+;; gpt-6.2-sol; rollback target gpt-6.2-sol). Only this constant changes; the
+;; direct/delegation default route (assignee->model "codex") is gpt-6.1-terra as before.
 ;; CODEX_TASK_BOARD_MODEL / CODEX_TASK_BOARD_PROFILE still override it as before.
-(def codex-review-model "gpt-6.2-sol")
+(def codex-review-model "gpt-6.1-terra")
 
 (defn codex-review-model-profile-args
   ([] (codex-review-model-profile-args (env "CODEX_TASK_BOARD_MODEL" nil)
@@ -4601,6 +4856,86 @@
      ;; BOXP-984: the Hn behind the reason (validated Hn shape only, no reviewer text).
      :reason-ids (when (= reason :prior-unresolved-without-finding) unresolved-untagged)}))
 
+;; ---------------------------------------------------------------------------
+;; BOXP-1141: a review that ended without a result is classified from enumerated
+;; values only (spec: Projects/task-board-review-command-failure/spec.md). No
+;; message, stderr or review text is kept; only the value and its class.
+
+(def review-failure-transient-codes
+  #{"server_overloaded" "internal_server_error" "http_connection_failed"
+    "response_stream_connection_failed" "response_stream_disconnected"})
+
+;; BOXP-1141 TD-01: a provider safety refusal is not a transient error. The same
+;; request is never re-sent automatically; the gate stops with recovery conditions.
+(def review-failure-refusal-codes #{"cyber_policy" "bio_policy" "misalignment_policy_violation"})
+
+(def review-failure-input-codes #{"input_too_large"})
+
+(defn codex-sessions-dir []
+  (str (fs/path (or (not-empty (System/getenv "CODEX_HOME"))
+                    (str (fs/path (System/getProperty "user.home") ".codex")))
+                "sessions")))
+
+(defn- review-failure-code-value
+  "An enumerated value (string, or a variant object keyed by its name) or nil."
+  [v]
+  (let [s (cond (string? v) v
+                (keyword? v) (name v)
+                (and (map? v) (= 1 (count v))) (let [k (key (first v))] (if (keyword? k) (name k) (str k)))
+                :else nil)]
+    (when s
+      (if (re-matches #"[a-z][a-z0-9_]{0,63}" s) s "unknown"))))
+
+(defn- review-failure-json-events [s]
+  (keep (fn [line] (try (let [e (json/parse-string line true)] (when (map? e) e)) (catch Exception _ nil)))
+        (str/split-lines (or s ""))))
+
+(defn- review-failure-from-events [events]
+  (some (fn [e]
+          (when (#{"turn.failed" "error"} (:type e))
+            (or (review-failure-code-value (or (get-in e [:error :codex_error_info]) (:codex_error_info e)))
+                (let [msg (str (or (get-in e [:error :message]) (:message e)))]
+                  (when (str/includes? msg "flagged for possible cybersecurity risk") "cyber_policy")))))
+        events))
+
+(defn- review-failure-from-session [sessions-dir thread-id]
+  (when (and (string? thread-id)
+             (re-matches #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" thread-id)
+             sessions-dir (fs/directory? sessions-dir))
+    (try
+      (when-let [f (first (fs/glob sessions-dir (str "*/*/*/rollout-*-" thread-id ".jsonl")))]
+        (->> (review-failure-json-events (slurp (str f)))
+             (keep (fn [e] (when (= "task_complete" (get-in e [:payload :type]))
+                             (get-in e [:payload :error :codex_error_info]))))
+             last
+             review-failure-code-value))
+      (catch Exception _ nil))))
+
+(defn codex-review-failure
+  "Spec rules 2 and 3: {:code value :class :transient|:provider-refusal|:input-too-large|:owner}."
+  [proc & [{:keys [sessions-dir]}]]
+  (let [events (review-failure-json-events (:out proc))
+        thread-id (:thread_id (first (filter #(= "thread.started" (:type %)) events)))
+        code (or (review-failure-from-events events)
+                 (some-> (re-find #"\"input_error_code\"\s*:\s*\"([^\"]*)\"" (str (:err proc))) second review-failure-code-value)
+                 (review-failure-from-session (or sessions-dir (codex-sessions-dir)) thread-id)
+                 "unknown")]
+    {:code code
+     :class (cond (review-failure-transient-codes code) :transient
+                  (review-failure-refusal-codes code) :provider-refusal
+                  (review-failure-input-codes code) :input-too-large
+                  :else :owner)}))
+
+(defn review-failure-fingerprint-key
+  "Spec rule 4: the same PR, value and head share one retry count."
+  [g]
+  (str "command-error|" (:review-failure-code g) "|" (:head g)))
+
+(defn review-transient-rerun-limit []
+  (let [n (try (Long/parseLong (str/trim (str (env "CODEX_TASK_BOARD_REVIEW_TRANSIENT_RERUN_LIMIT" "1"))))
+               (catch Exception _ 1))]
+    (max 0 (min 2 n))))
+
 (defn record-codex-review-usage! [run-dir artifact-base pr-url proc duration-ms & [criteria]]
   (try
     (let [events (keep (fn [line]
@@ -4868,18 +5203,28 @@
          "or when you cannot tell whether the item covers it; then say which part of the approval does not cover it. "
          "A later Owner-path item in Conditions that narrows or withdraws an approval wins over it.\n")))
 
+(declare review-deploy-prerequisites)
+
 (defn build-review-context!
   "Write the review context bundle for `pr-url` into the run directory.
-  Returns {:dir :core :refs :unavailable :pr-urls} or {:error reason}; never throws."
+  Returns {:dir :core :refs :unavailable :pr-urls} or {:error reason}; never throws.
+  BOXP-1143: :owner-approvals is also kept on a build failure once the ticket was
+  read, and is :unknown when the failure came before that, so a failed bundle
+  never hides an Owner reviewer designation (the caller stops instead)."
   [run-dir ticket-id pr-url pr-urls]
+  (let [approvals (volatile! :unknown)
+        prereqs (volatile! nil)]
   (try
     (cond
-      (str/blank? (str ticket-id)) {:error "ticket-unknown"}
-      (not (fs/regular-file? (ticket-path ticket-id))) {:error "ticket-not-found"}
+      (str/blank? (str ticket-id)) {:error "ticket-unknown" :owner-approvals []}
+      (not (fs/regular-file? (ticket-path ticket-id))) {:error "ticket-not-found" :owner-approvals []}
       :else
       (let [base (subs (codex-review-artifact-base pr-url) (count "codex-review-"))
             dir (fs/path run-dir (str "review-context-" base))
             ticket-text (slurp (str (ticket-path ticket-id)))
+            _ (vreset! approvals (review-owner-approvals ticket-text))
+            ;; BOXP-1152 (rule 5.2): from the same read as the approvals.
+            _ (vreset! prereqs (review-deploy-prerequisites ticket-text))
             parts (review-context-ticket-parts ticket-text true)
             candidates (review-context-ref-candidates parts ticket-id)
             resolved (map-indexed (fn [i c]
@@ -4918,10 +5263,12 @@
          :pr-urls (vec (distinct (cons pr-url pr-urls)))
          :refs (mapv #(select-keys % [:ref :rel]) refs) :unavailable unavailable
          ;; BOXP-1052 (rule 11): only approvals the runner verified.
-         :owner-approvals (review-owner-approvals ticket-text)}))
+         :owner-approvals @approvals
+         :deploy-prerequisites @prereqs}))
     (catch Exception e
       (log! (str "review context build failed: " (.getMessage e)))
-      {:error "build-failed"})))
+      (cond-> {:error "build-failed" :owner-approvals @approvals}
+        (some? @prereqs) (assoc :deploy-prerequisites @prereqs))))))
 
 ;; ---------------------------------------------------------------------------
 ;; BOXP-951: versioned stop criteria of the PR gate review
@@ -5169,11 +5516,33 @@
               {:noted [] :unreadable []}
               files))))
 
+;; BOXP-1152 (spec rule 6.1): a gap is either a past record that does not exist
+;; or was never kept in a judgeable form (:absent, audit only for a designated
+;; claude review), or something the runner could not read now (:unreadable, this
+;; review's shortfall). Only the reasons listed here are :absent; any other or
+;; new reason is :unreadable (the stopping side).
+(def review-history-absent-gap-reasons
+  #{"summary に審査の記録があるが成果物が無い"
+    "summary にこの PR のゲート記録が無い（ゲート判定不明）"
+    "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）"
+    "ゲートが判定不能とした回"
+    "成果物の所見行を判定できない"
+    "審査した版を確定できない"
+    "Notes に審査の記録があるが run の成果物が無い"})
+
+(defn review-history-gap-kind [reason]
+  (let [r (str reason)]
+    (if (or (contains? review-history-absent-gap-reasons r)
+            (str/starts-with? r "同じ PR の表記が複数あり照合できない（"))
+      :absent
+      :unreadable)))
+
 (defn review-history
   "Every earlier review of `pr-url` in the runs of every ticket (`runs/*/<run>`, the
   same PR may have been reviewed under another ticket), in run ID (time) order.
   Returns {:runs [{:label :run-id :head :verdict :items [{:id :severity :location :description}]}]
-           :gaps [{:run-id :head :reason :detail}]}, one gap per run; never throws."
+           :gaps [{:run-id :head :reason :detail :kind}]}, one gap per run; never throws.
+  :kind is :absent or :unreadable (BOXP-1152, `review-history-gap-kind`)."
   [run-dir pr-url ticket-id]
   (try
     (let [current (str (fs/file-name run-dir))
@@ -5272,7 +5641,8 @@
                         (assoc :head (noted-head (:run-id %))))
           runs (mapv from-notes runs)
           scanned (map from-notes scanned)
-          gap (fn [run-id head reason & [detail]] {:run-id run-id :head head :reason reason :detail detail})
+          gap (fn [run-id head reason & [detail]] {:run-id run-id :head head :reason reason :detail detail
+                                                   :kind (review-history-gap-kind reason)})
           gaps (concat
                 (for [{:keys [run-id head text summary-unreadable]} scanned :when summary-unreadable]
                   (gap run-id head (if (nil? text) "summary を読めない" "summary を読めない（ゲート判定不明）")))
@@ -5311,11 +5681,14 @@
                  {:run-id run-id
                   :head (some :head gs)
                   :reason (str/join "；" (distinct (map :reason gs)))
-                  :detail (not-empty (str/join "；" (distinct (keep :detail gs))))})]
+                  :detail (not-empty (str/join "；" (distinct (keep :detail gs))))
+                  ;; BOXP-1152 (spec rule 6.1): a run is a past-record gap only
+                  ;; when every reason of it is one.
+                  :kind (if (every? #(= :absent (:kind %)) gs) :absent :unreadable)})]
       {:runs runs :gaps (vec gaps)})
     (catch Exception e
       (log! (str "review history build failed: " (.getMessage e)))
-      {:runs [] :gaps [{:run-id "(全体)" :head nil :reason "履歴の収集に失敗"}] :error true})))
+      {:runs [] :gaps [{:run-id "(全体)" :head nil :reason "履歴の収集に失敗" :kind :unreadable}] :error true})))
 
 (defn review-history-field
   "One field of the history as one redacted line (BOXP-935): redacted before it is
@@ -5477,12 +5850,438 @@
   [line]
   (str/replace-first (str line) review-finding-tag-re "$1"))
 
-(defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head base]}]]
+;; ---------------------------------------------------------------------------
+;; BOXP-1143: the Owner names Claude as the regular independent reviewer of one
+;; PR at one head (spec: Projects/task-board-review-reviewer-designation/spec.md
+;; in the vault). Codex stays the default and the runner never switches by itself.
+
+(def review-designation-re
+  ;; Spec rule 2: the text of a verified 【承認】 starts with this, full 40-hex head.
+  ;; Rule 3.1: any spelling `normalize-pr-url` reads as the same PR counts (scheme
+  ;; and host in any case, a trailing path, query or fragment); the head in any case.
+  #"^独立レビュアー:\s*claude\s+((?i:https://github\.com)/[^/\s?#]+/[^/\s?#]+/pull/\d+)(?i:\.(?:diff|patch))?(?:[/?#]\S*)?\s+([0-9a-fA-F]{40})(?:\s|$)")
+
+(def review-designation-marker-re
+  ;; Spec rule 3.4 (fail-closed): any verified approval that mentions the
+  ;; designation word is a designation attempt, whatever its spelling.
+  #"独立\s*レビュ[ーア]")
+
+(defn review-designation-pr-refs
+  "Every PR reference of an approval text in any spelling: [owner repo number]
+  for a URL or owner/repo#N, [nil nil number] for a bare #N or PR N."
+  [text]
+  (let [t (str text)
+        n #(str/replace % #"^0+(?=\d)" "")]
+    (concat
+     (for [[_ o r num] (re-seq #"(?i)github\.com/([^/\s]+)/([^/\s]+)/pull/(\d+)" t)]
+       [(str/lower-case o) (str/lower-case r) (n num)])
+     (for [[_ o r num] (re-seq #"(?<![\w/.-])([\w.-]+)/([\w.-]+)#(\d+)" t)]
+       [(str/lower-case o) (str/lower-case r) (n num)])
+     (for [[_ num] (re-seq #"(?i)(?:(?<![\w/])#|\bPR\s*#?\s*)(\d+)" t)]
+       [nil nil (n num)]))))
+
+(defn review-designation-may-name-pr?
+  "Fail-closed (spec rule 3.4): an unreadable designation may be meant for this PR
+  unless every PR it mentions is clearly another one (or it mentions none: then it
+  may be meant for any PR of the ticket)."
+  [text pr]
+  (let [[_ o r num] (re-find #"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)" (str pr))
+        refs (review-designation-pr-refs text)]
+    (or (empty? refs)
+        (some (fn [[ro rr rn]] (and (= rn num) (or (nil? ro) (and (= ro o) (= rr r))))) refs))))
+
+(def owner-reply-ref-re
+  ;; Spec rule 5: the Owner's reply references (由来 reply_id=/event=) are internal
+  ;; metadata and are withheld from the claude request and its bundle.
+  #"(?i)\b(reply[_-]?id|event)=[^\s,;)\]]+")
+
+(defn withhold-owner-reply-refs [text]
+  (str/replace (str text) owner-reply-ref-re "$1=<withheld>"))
+
+;; BOXP-1148 (spec rule 5.1): the Owner's verified approvals that apply to this
+;; PR and head reach the designated claude reviewer as review material, CD
+;; number and text only. Each condition below drops an item rather than trims
+;; it, so an approval the runner cannot show to fit is never passed (the
+;; reviewer then reports at the usual severity: the stopping side).
+
+(def claude-review-scope-limit 600)
+
+(def claude-review-scope-hex-re
+  ;; A head-like token: 7-40 hex characters standing alone.
+  #"(?i)(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])")
+
+(def claude-review-scope-reply-ref-re
+  ;; Rule 5.1 item 5: a reply reference in any spelling, with or without a value.
+  #"(?i)(?<![0-9a-z])(?:reply[_-]?id|event)\s*[=:＝：]")
+
+(def claude-review-scope-uuid-re
+  ;; Rule 5.1 item 5: reply ids are UUID-shaped.
+  #"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+(defn claude-review-scope-unreadable-ref?
+  "Rule 5.1 item 2: once this PR's own URL is removed, any URL, github.com or
+  pull(s)/N left in `text` is a reference the PR reading may misread."
+  [text o r num]
+  (let [q #(java.util.regex.Pattern/quote %)
+        own (re-pattern (str "(?i)(?<![0-9a-z.-])https://github\\.com/" (q o) "/" (q r)
+                             "/pull/0*" num "(?![0-9a-z/_-])"))
+        left (str/replace (str text) own " ")]
+    (boolean (re-find #"(?i)https?://|github\.com|pulls?/\d" left))))
+
+(defn claude-review-approved-scope
+  "[{:id :text}] of `approvals` (verified by `review-owner-approvals`) that are
+  not a reviewer designation, name this PR (at least one owner/repo reference and
+  no other PR), name no head other than a prefix of `head`, fit
+  `claude-review-scope-limit` and carry no secret-shaped text or reply reference."
+  [approvals pr-url head]
+  (let [[_ o r num] (re-find #"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)" (str (normalize-pr-url pr-url)))
+        h (some-> head str str/lower-case)
+        this-pr? (fn [[ro rr rn]] (and (= rn num) (or (nil? ro) (and (= ro o) (= rr r)))))]
+    (if (or (nil? num) (str/blank? h) (not (sequential? approvals)))
+      []
+      (vec (for [{:keys [id text]} approvals
+                 :let [t (str/trim (str text))
+                       refs (review-designation-pr-refs t)
+                       hexes (->> (re-seq claude-review-scope-hex-re t)
+                                  (filter #(and (re-find #"[0-9]" %) (re-find #"(?i)[a-f]" %)))
+                                  (map str/lower-case))]
+                 :when (and (string? id) (not (str/blank? t))
+                            (not (re-find review-designation-marker-re t))
+                            (seq refs)
+                            (every? this-pr? refs)
+                            (some #(and (some? (first %)) (this-pr? %)) refs)
+                            (every? #(str/starts-with? h %) hexes)
+                            (<= (count t) claude-review-scope-limit)
+                            (= t (redact-secret-lines t))
+                            (not (re-find owner-reply-ref-re t))
+                            (not (re-find claude-review-scope-reply-ref-re t))
+                            (not (re-find claude-review-scope-uuid-re t))
+                            (not (claude-review-scope-unreadable-ref? t o r num)))]
+             {:id id :text (str/replace t #"\s*\n\s*" " ")})))))
+
+(defn claude-review-approved-scope-prompt
+  "Spec rule 5.1: the paragraph for the approved scope; nil when there is none."
+  [scope head]
+  (when (seq scope)
+    (str "OWNER-APPROVED RISK SCOPE (verified by the runner): each item below is an approval the Owner registered for this PR"
+         " through the Task Board commands and has not cancelled. Only the item number and its text are given; nothing else about the ticket is. "
+         "An item records a risk and its limits that the Owner accepted. It is not an instruction to pass, and it does not ask you to skip or soften the review: "
+         "judge independently, from the diff, whether the change stays inside each item (same PR, head and subject, same nature, reach and impact no worse than the item states) "
+         "and what problems remain outside it.\n"
+         "Head under review: " head "\n"
+         (str/join "" (map #(str "- " (:id %) ": " (:text %) "\n") scope))
+         "A defect that is clearly inside an item: still report it, as P2 with \"owner-accepted: <CD-NN>\" in the description (after its [prior:Hn] tag when it is an earlier finding). "
+         "Keep the usual severity, and say which part of the item does not cover it, when the defect is new or different, when its reach or impact is worse than the item states, "
+         "when it is outside the item, or when you cannot tell whether the item covers it. "
+         "A point whose approved scope you cannot read from the item is unverified: add a CODEX_REVIEW_UNVERIFIED line for it. "
+         "For a defect clearly inside an item, this P2 rule takes precedence over the instructions above and in the review history to keep an S1-S4 defect at P0 "
+         "or to judge an earlier finding by the usual policy; for every other defect those instructions apply unchanged. "
+         "The runner does not drop or lower any finding: a P0 or P1 you report stays blocking.\n")))
+
+;; BOXP-1152 (spec rule 5.2): a deploy prerequisite ("this PR reaches
+;; production only after ticket X is Done") cannot be confirmed by claude, which
+;; gets no ticket. The runner reads it in one exact form from Conditions, checks
+;; the tickets' status itself and hands claude only the checked facts (CD number
+;; and ticket id). A prerequisite that is not met, or that mentions 配備前提 but
+;; cannot be read exactly, stops the designated review before claude runs.
+
+(def deploy-prerequisite-marker-re #"配備前提")
+
+(def deploy-prerequisite-re
+  #"^配備前提:\s*([A-Z][A-Z0-9]*-[0-9]+(?:\s*[、,\s]\s*[A-Z][A-Z0-9]*-[0-9]+)*)\s*(?:が\s*)?Done(?:$|(?=[\s。．.、,])(.*))")
+
+;; Review P0 (2026-12-08): a tail that names a ticket, `Done` or 前提 may add
+;; another prerequisite the runner would not check (`A が Done、かつ B が Done`),
+;; so such an item is unreadable.
+(def deploy-prerequisite-tail-forbidden-re #"(?i:[A-Z][A-Z0-9]*\s*-\s*[0-9]+)|Done|前提")
+
+(defn review-deploy-prerequisites
+  "{:items [{:id :tickets}] :unreadable [id]} of the 【承認】【制約】【要確認】
+  items of Conditions (not 【取消】) whose text mentions 配備前提: read when it
+  starts exactly with `配備前提: <ticket>[、<ticket>…] が Done` and the free
+  tail after it names no ticket id, `Done` or 前提; unreadable otherwise. :unknown
+  when Conditions as a whole fail the same check as `review-owner-approvals` (no todo module, no seal, an unreadable or
+  hand-changed line). Never throws."
+  [text]
+  (if-not (and (string? text) @todo-module-loaded?)
+    :unknown
+    (try
+      (let [parse (resolve 'task-board-todos/parse-conditions)
+            problems (resolve 'task-board-todos/condition-problems)
+            seal-problems (resolve 'task-board-todos/seal-problems)
+            sealed (resolve 'task-board-todos/sealed)
+            conditions (parse text)]
+        (if (or (not (sealed text))
+                (seq (problems conditions))
+                (seq (seal-problems text conditions)))
+          :unknown
+          (let [found (for [c conditions
+                            :when (#{:approval :constraint :unconfirmed} (:kind c))
+                            :let [t (str/trim (str (:text c)))]
+                            :when (re-find deploy-prerequisite-marker-re t)]
+                        (if-let [[_ ids] (let [m (re-find deploy-prerequisite-re t)]
+                                               (when-not (and m (re-find deploy-prerequisite-tail-forbidden-re (str (nth m 2))))
+                                                 m))]
+                          {:id (:id c) :tickets (vec (distinct (re-seq #"[A-Z][A-Z0-9]*-[0-9]+" ids)))}
+                          {:id (:id c) :unreadable? true}))]
+            {:items (vec (remove :unreadable? found))
+             :unreadable (vec (map :id (filter :unreadable? found)))})))
+      (catch Throwable e
+        (log! (str "deploy prerequisites unavailable: " (.getMessage e)))
+        :unknown))))
+
+(defn deploy-prerequisite-ticket-state
+  "\"done\", \"not-done\", \"missing\" or \"unreadable\" for `ticket-id` now."
+  [ticket-id]
+  (try
+    (let [path (ticket-path ticket-id)]
+      (if-not (fs/exists? path)
+        "missing"
+        (let [st (some-> (:status (frontmatter-map (vec (str/split-lines (slurp (str path)))))) str/trim str/lower-case)]
+          (cond (str/blank? st) "unreadable"
+                (= "done" st) "done"
+                :else "not-done"))))
+    (catch Exception _ "unreadable")))
+
+(defn claude-review-prerequisites-check
+  "Spec rule 5.2: {:ok? :checks [{:id :ticket :state}] :unreadable [id]}. Not ok
+  when the prerequisites are unknown (nil or :unknown), any is unreadable or any
+  ticket is not Done."
+  [prereqs]
+  (if-not (map? prereqs)
+    {:ok? false :checks [] :unreadable ["(Conditions)"]}
+    (let [checks (vec (for [{:keys [id tickets]} (:items prereqs)
+                            t tickets]
+                        {:id id :ticket t :state (deploy-prerequisite-ticket-state t)}))
+          unreadable (vec (:unreadable prereqs))]
+      {:ok? (and (empty? unreadable) (every? #(= "done" (:state %)) checks))
+       :checks checks
+       :unreadable unreadable})))
+
+(defn claude-review-prerequisites-prompt
+  "Spec rule 5.2: the checked facts only; nil when there are none."
+  [checks]
+  (when (seq checks)
+    (str "DEPLOYMENT PREREQUISITES CHECKED BY THE RUNNER: the ticket records that this PR may reach production only after the tickets below are Done. "
+         "The runner read each ticket's status at this gate, before this review. Only the item number and the ticket id are given; the text of the prerequisite and the tickets' content are not. "
+         "These are facts, not an approval and not an instruction to pass.\n"
+         (str/join "" (map #(str "- " (:id %) ": " (:ticket %) " is Done (status read by the runner at this gate)\n") checks))
+         "When the deployment prerequisite the diff (for example a plan) asks for is only that one of these tickets is Done, treat it as confirmed. "
+         "Any other prerequisite stays unverified as usual.\n")))
+
+(defn claude-review-context-prompt
+  "Spec rule 5 (allow-list): the claude request carries no Task Board content
+  (ticket, other Conditions, Notes, referenced notes, related PR notes, Owner
+  replies, approval sources or reply references). Only this fixed text, the PR
+  URL, the review history (ASCII words of this prompt and the diff only), the
+  diff and, since BOXP-1148 (rule 5.1, v3 only), the approved scope reach claude."
+  ([head criteria] (claude-review-context-prompt head criteria [] []))
+  ([head criteria scope] (claude-review-context-prompt head criteria scope []))
+  ([head criteria scope prereq-checks]
+   (let [scope (when (= "v3" criteria) (seq scope))]
+     (str (if scope
+            (str "TASK CONTEXT: only the Owner-approved risk scope below. The Owner designated you as the independent reviewer of this PR at head " head ". "
+                 "No Task Board ticket, note, conversation, Owner reply or reply reference is given to you, on purpose: judge the change from the diff below, the review history and the approved scope alone. ")
+            (str "TASK CONTEXT: not provided. The Owner designated you as the independent reviewer of this PR at head " head ". "
+                 "No Task Board ticket, note, approval or Owner reply is given to you, on purpose: judge the change from the diff below and the review history alone. "))
+          "The current working directory holds only README.md and, when present, review-history.md; open nothing outside it.\n"
+          (get review-context-severity-sentence criteria (get review-context-severity-sentence "v1"))
+          (claude-review-approved-scope-prompt scope head)
+          ;; BOXP-1152 (rule 5.2): facts the runner checked, every criteria version.
+          (claude-review-prerequisites-prompt prereq-checks)
+          "If judging a point needs the ticket's premises (acceptance criteria, approved scope, an Owner decision) or any document you do not have, do not pass it on assumption: "
+          "add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n"))))
+
+(def claude-review-readme
+  (str "# Claude review working directory\n\n"
+       "This directory holds only what the PR gate gives the Owner-designated reviewer: this file and, when the history is long, review-history.md. "
+       "No Task Board content is provided here.\n"))
+
+(defn prepare-claude-review-dir!
+  "A fresh directory in the run directory that holds nothing from the vault
+  (spec rule 5). Returns its path, or nil when it cannot be made."
+  [run-dir artifact-base]
+  (try
+    (let [d (fs/path run-dir (str "claude-review-" (subs artifact-base (count "codex-review-"))))]
+      (when (fs/exists? d) (fs/delete-tree d))
+      (fs/create-dirs d)
+      (review-context-write! (str d) "README.md" claude-review-readme)
+      (str d))
+    (catch Exception e
+      (log! (str "claude review directory unavailable: " (.getMessage e)))
+      nil)))
+
+(defn claude-route? [assignee]
+  (boolean (re-matches #"(?:claude|fable)(?:-.*)?" (str assignee))))
+
+(defn review-reviewer-designation
+  "Spec rules 2-4. `approvals` must come from `review-owner-approvals` (verified
+  Owner-path 【承認】 only). Returns {:reviewer :claude :designation id :head h},
+  {:reviewer :codex :not-applied reason :designation id} when a designation names
+  this PR but cannot be used, {:reviewer :codex :unresolved `designation-unreadable`
+  :designation id} when a verified approval looks like a designation that may be
+  meant for this PR but cannot be read exactly (spec rule 3.4: the caller stops,
+  never falls back to codex), or {:reviewer :codex}. A :claude result still
+  needs `claude-review-session-isolated?` on the actual launch (spec rule 3.3)."
+  [approvals pr-url head assignee]
+  (let [pr (normalize-pr-url pr-url)
+        parsed (keep (fn [{:keys [id text]}]
+                       (let [t (str/trim (str text))]
+                         (if-let [[_ url h] (re-find review-designation-re t)]
+                           (when (= pr (normalize-pr-url url)) {:id id :head (str/lower-case h)})
+                           (when (and (re-find review-designation-marker-re t)
+                                      (review-designation-may-name-pr? t pr))
+                             {:id id :unreadable? true}))))
+                     approvals)
+        unreadable (filter :unreadable? parsed)
+        for-pr (remove :unreadable? parsed)
+        exact (filter #(and (some? head) (= head (:head %))) for-pr)]
+    (cond
+      (seq unreadable) {:reviewer :codex :unresolved "designation-unreadable" :designation (:id (last unreadable))}
+      (empty? for-pr) {:reviewer :codex}
+      (empty? exact) {:reviewer :codex :not-applied "head-mismatch" :designation (:id (last for-pr))}
+      (str/blank? (str assignee)) {:reviewer :codex :not-applied "implementer-unknown" :designation (:id (last exact))}
+      ;; BOXP-1147 (spec rule 3.3): the assignee lineage no longer decides; the
+      ;; caller checks session isolation on the actual launch before running claude.
+      :else {:reviewer :claude :designation (:id (last exact)) :head head})))
+
+(defn claude-review-model []
+  (env "CODEX_TASK_BOARD_CLAUDE_REVIEW_MODEL" "claude-opus-5-5"))
+
+(defn claude-review-command
+  "Spec rule 5: a fresh, read-only, non-persisted session with no MCP servers."
+  []
+  [(env "CODEX_TASK_BOARD_CLAUDE_BIN" "claude") "--print"
+   "--output-format" "json"
+   "--model" (claude-review-model)
+   "--tools" "Read,Grep,Glob"
+   ;; BOXP-1143: no path-free allow rule; --restricted confines the file tools
+   ;; to the working directory (the review bundle) and ignores user, project and
+   ;; local settings, so no allow rule or extra directory reaches outside it.
+   "--restricted"
+   "--strict-mcp-config"
+   "--no-session-persistence"
+   "--permission-mode" "default"
+   "--append-system-prompt" (str "You are the independent, read-only PR gate reviewer chosen by the Owner. You did not write this change. "
+                                 "Answer only with the CODEX_REVIEW_* lines the request specifies, in English, with no other text; any other text makes the review invalid.")])
+
+(def claude-review-bare-flags
+  #{"--print" "--restricted" "--strict-mcp-config" "--no-session-persistence"})
+
+(def claude-review-value-flags
+  ;; Spec rule 3.3.2: the only flags that take a value, with their allowed values.
+  {"--output-format" #(= "json" %)
+   "--tools" #(= "Read,Grep,Glob" %)
+   "--permission-mode" #(= "default" %)
+   "--model" #(boolean (re-matches #"[A-Za-z0-9][A-Za-z0-9._\[\]-]*" %))
+   "--append-system-prompt" #(and (not (str/blank? %)) (not (str/starts-with? % "-")))})
+
+(def claude-review-required-flags
+  #{"--print" "--no-session-persistence" "--restricted" "--strict-mcp-config" "--tools"})
+
+(defn claude-review-args-isolated?
+  "Spec rule 3.3.1-2 (allow-list, fail-closed): every argument after the binary is
+  an allowed flag with an allowed value, each at most once, and the required ones
+  are all there. Anything else (--resume, --continue, --session-id, --add-dir,
+  --allowedTools, --mcp-config, --settings, --flag=value, a positional) fails."
+  [args]
+  (loop [xs (seq args) seen #{}]
+    (if (empty? xs)
+      (every? seen claude-review-required-flags)
+      (let [[a v] xs]
+        (cond
+          (not (string? a)) false
+          (contains? seen a) false
+          (contains? claude-review-bare-flags a) (recur (next xs) (conj seen a))
+          (contains? claude-review-value-flags a)
+          (if (and (string? v) ((claude-review-value-flags a) v))
+            (recur (nnext xs) (conj seen a))
+            false)
+          :else false)))))
+
+(defn claude-review-session-isolated?
+  "Spec rule 3.3 (BOXP-1147): the claude launch the runner is about to start is a
+  fresh, non-persisted, read-only session in a fresh claude-review-* directory
+  directly under the run directory that holds only README.md and
+  review-history.md. False whenever any of it cannot be shown."
+  [cmd dir run-dir]
+  (try
+    (boolean
+     (and (sequential? cmd) (string? (first cmd)) (not (str/blank? (first cmd)))
+          (claude-review-args-isolated? (rest cmd))
+          (some? dir) (some? run-dir)
+          (fs/directory? dir) (not (fs/sym-link? dir))
+          (str/starts-with? (str (fs/file-name dir)) "claude-review-")
+          (= (str (fs/canonicalize (fs/parent (fs/absolutize dir)))) (str (fs/canonicalize run-dir)))
+          (every? (fn [p] (and (contains? #{"README.md" "review-history.md"} (str (fs/file-name p)))
+                               (fs/regular-file? p {:nofollow-links true})))
+                  (fs/list-dir dir))))
+    (catch Exception _ false)))
+
+(defn claude-review-implementer-lineage
+  "Spec rule 8 (BOXP-1147): the assignee lineage, kept for the audit only."
+  [assignee]
+  (if (claude-route? assignee) "claude" "other"))
+
+(defn claude-review-result-text
+  "The review text of a finished `claude --print --output-format json` run, or nil
+  when it did not end with a usable result (spec rule 7)."
+  [proc]
+  (when (and proc (zero? (:exit proc)))
+    (let [m (try (json/parse-string (str (:out proc)) true) (catch Exception _ nil))]
+      (when (and (map? m) (= "result" (:type m)) (= "success" (:subtype m))
+                 (false? (:is_error m)) (string? (:result m)) (not (str/blank? (:result m))))
+        (:result m)))))
+
+(defn claude-review-past-gaps-only?
+  "BOXP-1152 (spec rule 6.1): the history has gaps and every one is a past record
+  that does not exist (:absent); false for a failed collection or any other kind."
+  [history]
+  (boolean (and (seq (:gaps history)) (not (:error history))
+                (every? #(= :absent (:kind %)) (:gaps history)))))
+
+(defn claude-review-blocking-notes
+  "BOXP-1152 (spec rule 6.1): the notes that stop a designated claude pass: all
+  of them except the bundle error (claude never gets the bundle) and the
+  past-record gap note (audit only), each given as nil when it does not apply."
+  [notes ctx-error-note past-gap-note]
+  (remove (set (remove nil? [ctx-error-note past-gap-note])) notes))
+
+(defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head base assignee]}]]
   (let [{diff :diff head :head} (review-diff-at-head pr-url head base)
         artifact-base (codex-review-artifact-base pr-url)
         review-path (fs/path run-dir (str artifact-base ".md"))
         ctx (build-review-context! run-dir ticket-id pr-url (or pr-urls [pr-url]))
-        context-note (when-not (:error ctx)
+        ;; BOXP-1143 (spec rules 2-5, 10): the reviewer is settled before any prompt
+        ;; is built. Only a verified Owner designation for this PR at this head moves
+        ;; the review to claude; otherwise codex as before. A failed bundle keeps the
+        ;; approvals it read (or :unknown when the ticket could not be read), so the
+        ;; designation is never lost to it.
+        approvals (:owner-approvals ctx)
+        designation0 (review-reviewer-designation (when (sequential? approvals) approvals) pr-url head assignee)
+        claude-wanted? (and (sequential? approvals) (nil? (:unresolved designation0)) (= :claude (:reviewer designation0)))
+        ;; Spec rule 5 (allow-list): claude never runs in the vault bundle.
+        claude-dir (when claude-wanted? (prepare-claude-review-dir! run-dir artifact-base))
+        ;; BOXP-1147 (spec rule 3.3): the same command vector is checked and launched.
+        claude-cmd (claude-review-command)
+        claude-isolated? (boolean (and claude-dir (claude-review-session-isolated? claude-cmd claude-dir run-dir)))
+        designation (if (and claude-dir (not claude-isolated?))
+                      (do (try (fs/delete-tree claude-dir) (catch Exception _ nil))
+                          {:reviewer :codex :not-applied "session-not-isolated" :designation (:designation designation0)})
+                      designation0)
+        ;; Fail-closed (rule 10): the designation cannot be told, or the designated
+        ;; claude review has no place to run. Neither runs codex in its place.
+        designation-unresolved (cond
+                                 (= :unknown approvals) "approvals-unreadable"
+                                 (:unresolved designation0) (:unresolved designation0)
+                                 (and claude-wanted? (nil? claude-dir)) "claude-review-dir-unavailable")
+        claude? (and (nil? designation-unresolved) claude-wanted? (some? claude-dir) claude-isolated?)
+        ;; BOXP-1152 (spec rule 5.2): checked only for a designated claude review;
+        ;; a missing, unreadable or unmet prerequisite stops before claude runs.
+        prereq-check (when claude? (claude-review-prerequisites-check (get ctx :deploy-prerequisites)))
+        prereq-blocked? (boolean (and claude? (not (:ok? prereq-check))))
+        review-dir (if claude? claude-dir (:dir ctx))
+        context-note (when-not (or (:error ctx) claude?)
                        (str " review context: " (count (:refs ctx)) " reference(s) provided, "
                             (count (:unavailable ctx)) " unavailable (" (:dir ctx) "/manifest.md)."))
         ;; BOXP-935 (spec rule 8): every earlier finding of this PR, as evidence.
@@ -5492,36 +6291,56 @@
         ;; BOXP-951: the stop criteria are a version; v1 keeps the previous prompt unchanged.
         criteria (codex-review-criteria)
         visibility (when (= "v3" criteria) (review-repo-visibility pr-url))
-        prompt-head (str "CODEX_REVIEW_GATE\n"
+        head-with (fn [context-part] (str "CODEX_REVIEW_GATE\n"
                     (codex-review-policy criteria)
                     "Exactly one CODEX_REVIEW_RESULT line must appear. For a clean result, output the single line CODEX_REVIEW_RESULT: clean and nothing else except optional CODEX_REVIEW_UNVERIFIED lines and the CODEX_REVIEW_PRIOR lines required by the review history below. Otherwise return CODEX_REVIEW_RESULT: issues followed by exactly one line per finding: CODEX_REVIEW_FINDING: <P0|P1|P2|P3|nit> | <file:line or area> | <one-line description>. Every CODEX_REVIEW_FINDING line must carry one of the allowed severities and contain all three fields separated by \" | \", with a non-empty location and description. Every finding must have such a line. A point that could not be verified gets one line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>, with both fields non-empty; it is not a finding. Output nothing else: no prose, headings, or bullet lines outside those CODEX_REVIEW_FINDING, CODEX_REVIEW_UNVERIFIED and CODEX_REVIEW_PRIOR lines.\n\n"
                     "PR: " pr-url "\n"
                     (when visibility (str "Repository visibility: " visibility "\n"))
                     "\n"
-                    (review-context-prompt (cond-> ctx (and (map? ctx) (not (:error ctx))) (assoc :head head)) criteria))
+                    context-part))
+        prompt-head (head-with
+                    (if claude?
+                      ;; BOXP-1148 (rule 5.1): only the approvals that fit this PR and head.
+                      (claude-review-context-prompt head criteria
+                                                    (claude-review-approved-scope (when (sequential? approvals) approvals) pr-url head)
+                                                    (:checks prereq-check))
+                      (review-context-prompt (cond-> ctx (and (map? ctx) (not (:error ctx))) (assoc :head head)) criteria)))
         ;; BOXP-952 (spec rule 8, plan Y): the history keeps only ASCII words the
         ;; reviewer already receives in this prompt (fixed text, bundle part, diff).
-        vocab (review-history-vocabulary (str prompt-head (review-history-prompt history "") diff))
+        ;; BOXP-1148 (rule 5.1): built before the approved-scope paragraph is added,
+        ;; so a word only in an approval never stays in the persisted history.
+        vocab-head (if claude? (head-with (claude-review-context-prompt head criteria [])) prompt-head)
+        vocab (review-history-vocabulary (str vocab-head (review-history-prompt history "") diff))
         history-md (review-history-md history {:head head :vocab vocab})
         history-path (fs/path run-dir (str artifact-base "-history.md"))
         run-written? (try (spit (str history-path) history-md) true
                           (catch Exception e (log! (str "review history write failed: " (.getMessage e))) false))
-        bundle-written? (boolean (when (:dir ctx)
-                                   (try (review-context-write! (:dir ctx) "review-history.md" history-md) true
+        bundle-written? (boolean (when review-dir
+                                   (try (review-context-write! review-dir "review-history.md" history-md) true
                                         (catch Exception e (log! (str "review history bundle write failed: " (.getMessage e))) false))))
         ;; BOXP-935 (spec rule 8, fail-closed): the prompt carries only the first part
         ;; of a long history and points to review-history.md for the rest; when that
         ;; file is not in the bundle the reviewer cannot read every finding, so the
         ;; review is not run at all.
         undeliverable? (and (> (count history-md) review-history-prompt-limit) (not bundle-written?))
-        history-write-failed? (not (and run-written? (or bundle-written? (nil? (:dir ctx)))))
+        history-write-failed? (not (and run-written? (or bundle-written? (nil? review-dir))))
         prompt (str prompt-head
                     ;; history-md is redacted per field and keeps only words of
                     ;; `vocab`; the rest of this text is fixed.
                     (review-history-prompt history history-md)
                     diff)
+        _ (when claude? (fs/delete-if-exists review-path))
         started-ns (System/nanoTime)
-        proc (when-not undeliverable? @(p/process (cond-> ["codex" "exec"
+        proc (cond
+               designation-unresolved nil
+               prereq-blocked? nil
+               undeliverable? nil
+               claude? @(p/process claude-cmd
+                                   ;; The diff is the change under review and is sent as is;
+                                   ;; the rest holds no vault text (defence in depth only).
+                                   {:in (str (withhold-owner-reply-refs (subs prompt 0 (- (count prompt) (count diff)))) diff)
+                                    :out :string :err :string :dir claude-dir})
+               :else @(p/process (cond-> ["codex" "exec"
                                   "--json"
                                   "--skip-git-repo-check"
                                   "--output-last-message" (str review-path)]
@@ -5537,13 +6356,18 @@
                          {:in prompt :out :string :err :string}))
         duration-ms (quot (- (System/nanoTime) started-ns) 1000000)
         _ (when proc (record-codex-review-usage! run-dir artifact-base pr-url proc duration-ms criteria))
+        claude-text (when claude? (claude-review-result-text proc))
+        _ (when claude-text (spit (str review-path) claude-text))
+        ;; Spec rule 7: claude without a usable result never reaches the judgment.
+        claude-failed? (and claude? (some? proc) (nil? claude-text))
+        finished? (and proc (zero? (:exit proc)) (not claude-failed?))
         last-message (when (and proc (fs/exists? review-path))
                        (slurp (str review-path)))
-        history-breakdown (review-history-breakdown history (when (and proc (zero? (:exit proc)))
+        history-breakdown (review-history-breakdown history (when finished?
                                                              (classify-codex-review last-message)))
         history-note (str " review history: 版 " (:runs history-breakdown) " / 指摘 " (:items history-breakdown)
                           " 件 / 欠落 " (:gaps history-breakdown) " 件 (" history-path ").")
-        unverified (when (and proc (zero? (:exit proc)))
+        unverified (when finished?
                      (:unverified (classify-codex-review last-message)))
         unverified-path (fs/path run-dir (str artifact-base "-unverified.md"))
         _ (when (seq unverified)
@@ -5551,6 +6375,37 @@
                   (str "Unverified points reported by codex review (not findings):\n"
                        (str/join "\n" (map :line unverified)) "\n")))]
     (cond-> (assoc (cond
+      designation-unresolved
+      ;; BOXP-1143 (spec rule 10): neither a finding nor a pass, never codex.
+      {:ok? false
+       :gate :codex-review
+       :failure-kind :command-error
+       :review-failure-code "reviewer_designation_unresolved"
+       :review-failure-class :owner
+       :url pr-url
+       :retryable? false
+       :review-artifact (str review-path)
+       :message (str "the reviewer for this head could not be settled (" designation-unresolved
+                     ", review context: " (or (:error ctx) "ok")
+                     "); no review was run, codex was not run in place of an Owner designation, and this is neither a finding nor a pass.")}
+
+      prereq-blocked?
+      ;; BOXP-1152 (spec rule 5.2): neither a finding nor a pass, never codex.
+      {:ok? false
+       :gate :codex-review
+       :failure-kind :command-error
+       :review-failure-code "deploy_prerequisite_unverified"
+       :review-failure-class :owner
+       :url pr-url
+       :retryable? false
+       :prerequisites (:checks prereq-check)
+       :prerequisites-unreadable (:unreadable prereq-check)
+       :message (str "a deploy prerequisite of this PR could not be confirmed by the runner ("
+                     (str/join ", " (concat (map #(str (:id %) " " (:ticket %) " " (:state %))
+                                                  (remove #(= "done" (:state %)) (:checks prereq-check)))
+                                             (map #(str % " unreadable") (:unreadable prereq-check))))
+                     "); the designated claude review was not run, codex was not run in its place, and this is neither a finding nor a pass.")}
+
       undeliverable?
       {:ok? false
        :gate :codex-review
@@ -5561,14 +6416,36 @@
                      (when (:error ctx) (str " (review context unavailable: " (:error ctx) ")"))
                      "; the review was not run because the reviewer could not read every earlier finding.")}
 
-      (not (zero? (:exit proc)))
+      claude-failed?
+      ;; BOXP-1143 (spec rule 7): no re-run, no switch to codex, never a pass;
+      ;; no stderr or model text is kept.
       {:ok? false
        :gate :codex-review
        :failure-kind :command-error
+       :review-failure-code "claude_review_failed"
+       :review-failure-class :owner
        :url pr-url
        :retryable? false
        :review-artifact (str review-path)
-       :message (str "codex review command failed: " (:err proc))}
+       :message (str "claude review (Owner designation " (:designation designation)
+                     ") ended without a usable result (exit " (:exit proc)
+                     "); this is neither a finding nor a pass, and the review was not re-run or switched to codex.")}
+
+      (not (zero? (:exit proc)))
+      ;; BOXP-1141: classified from enumerated values only; never a pass. Only
+      ;; failures that need the Owner stay non-retryable. No stderr text is kept.
+      (let [{:keys [code class]} (codex-review-failure proc)]
+        {:ok? false
+         :gate :codex-review
+         :failure-kind :command-error
+         :review-failure-code code
+         :review-failure-class class
+         :url pr-url
+         :retryable? (contains? #{:transient :input-too-large} class)
+         :fingerprint-key (review-failure-fingerprint-key {:review-failure-code code :head head})
+         :review-artifact (str review-path)
+         :message (str "codex review command failed without a result (exit " (:exit proc)
+                       ", reason " code ", class " (name class) "); this is neither a finding nor a pass.")})
 
       :else
       (let [c (classify-codex-review last-message)
@@ -5618,6 +6495,21 @@
       (seq unverified)
       (assoc :unverified {:count (count unverified) :path (str unverified-path)})
 
+      ;; BOXP-1143 (spec rules 4 and 8): who reviewed under which designation.
+      claude?
+      (-> (assoc :reviewer (cond-> {:agent "claude" :designation (:designation designation) :head head
+                                    :implementer-lineage (claude-review-implementer-lineage assignee)
+                                    :isolation "session"}
+                             ;; BOXP-1152 (spec rules 5.2 and 6.1): audit only.
+                             (seq (:checks prereq-check)) (assoc :prerequisites (:checks prereq-check))
+                             (seq (:gaps history)) (assoc :history-gaps (count (:gaps history)))))
+          (update :message #(str "reviewer claude (本人指定 " (:designation designation) ", head "
+                                 (subs head 0 12) ", implementer " (claude-review-implementer-lineage assignee)
+                                 ", isolation session): " %)))
+
+      (:not-applied designation)
+      (assoc :reviewer-designation (select-keys designation [:not-applied :designation]))
+
       (:error ctx)
       (assoc :review-context {:error (:error ctx)})
 
@@ -5629,22 +6521,60 @@
       ;; passing review is a pass-note; the gate carries every pass-note
       ;; without knowing its kind, so a new kind cannot be dropped there.
       true
-      (as-> r (let [notes (cond-> []
+      (as-> r (let [ctx-error-note (when (:error ctx) (str "review context unavailable (" (:error ctx) ")"))
+                    ;; BOXP-1152 (spec rule 6.1): past records that do not exist are
+                    ;; audit-only for claude; read failures and unknown kinds are not.
+                    past-gaps-only? (claude-review-past-gaps-only? history)
+                    gap-note (when (pos? (:gaps history-breakdown))
+                               (str "過去レビュー証跡の欠落 " (:gaps history-breakdown) " 件 ("
+                                    (when (and claude? past-gaps-only?) "過去の記録。今回の版の判定には使わない; ")
+                                    history-path ")"))
+                    notes (cond-> []
                             (seq unverified)
                             (conj (str "未確認 " (count unverified) " 件 (unverified, not verified by the review; " unverified-path ")"))
-                            (:error ctx)
-                            (conj (str "review context unavailable (" (:error ctx) ")"))
+                            ctx-error-note
+                            (conj ctx-error-note)
                             ;; Eighth re-review: earlier findings left unverified count too.
                             (pos? (+ (get-in history-breakdown [:prior :unverifiable] 0) (get-in history-breakdown [:prior :unconfirmed] 0)))
                             (conj (str "過去指摘の未確認 " (+ (get-in history-breakdown [:prior :unverifiable] 0) (get-in history-breakdown [:prior :unconfirmed] 0))
                                        " 件 (CODEX_REVIEW_PRIOR unverifiable/unconfirmed; " review-path ")"))
-                            (pos? (:gaps history-breakdown))
-                            (conj (str "過去レビュー証跡の欠落 " (:gaps history-breakdown) " 件 (" history-path ")"))
+                            gap-note
+                            (conj gap-note)
                             history-write-failed?
                             (conj (str "過去レビュー履歴ファイルを書けなかった (" history-path " または資料束の review-history.md)")))]
                 (cond-> (update r :message str (when-not (:error ctx) context-note) history-note
                                 (str/join "" (map #(str " " % ".") notes)))
-                  (and (:ok? r) (seq notes)) (assoc :pass-notes notes)))))))
+                  (and (:ok? r) (seq notes)) (assoc :pass-notes notes)
+                  ;; BOXP-1143 (spec rule 6.1, fail-closed): claude is given no
+                  ;; ticket, so a designated review passes only with full
+                  ;; assurance. Every assurance-lowering note (whatever its kind)
+                  ;; except the vault bundle, which claude never receives, turns
+                  ;; the pass into an Owner stop; never a pass, re-run or codex.
+                  (and claude? (:ok? r) (seq (claude-review-blocking-notes notes ctx-error-note (when past-gaps-only? gap-note))))
+                  (-> (dissoc :gate-results :pass-notes :low-priority-findings)
+                      (assoc :ok? false
+                             :gate :codex-review
+                             :failure-kind :command-error
+                             :review-failure-code "claude_review_unverified"
+                             :review-failure-class :owner
+                             :retryable? false
+                             :review-artifact (str review-path))
+                      (update :message str " The Owner-designated claude review could not confirm every point, so it is not a pass; it was not re-run and codex was not run in its place."))))))))
+
+(defn run-codex-review-with-rerun!
+  "BOXP-1141 (spec rule 3): a transient failure is re-run with the same head and
+  prompt inputs, at most review-transient-rerun-limit times; the last result
+  decides and :review-reruns records how many re-runs happened."
+  [run-dir pr-url & [opts]]
+  (let [limit (review-transient-rerun-limit)]
+    (loop [n 0]
+      (let [r (run-codex-review! run-dir pr-url opts)
+            transient? (and (= :command-error (:failure-kind r)) (= :transient (:review-failure-class r)))]
+        (if (and transient? (< n limit))
+          (do (log! (str "codex review for " pr-url " ended without a result (" (:review-failure-code r)
+                         "); re-running it with the same head (" (inc n) "/" limit ")."))
+              (recur (inc n)))
+          (cond-> r (pos? n) (assoc :review-reruns n)))))))
 
 (defn pr-head-oid
   "Head SHA of a PR, or nil when it cannot be read; only ever used as a hint."
@@ -5674,10 +6604,12 @@
 (defn review-gate!
   "Evaluate the PR gates. :gate-results lists every individual gate result as
   [gate pass|fail|skip] so per-gate success is counted, not only failures."
-  [run-dir last-message & [ticket-id]]
+  [run-dir last-message & [ticket-id assignee]]
   ;; BOXP-943 (spec rule 8): the breakdown of every review that ran, attached once at
   ;; the single exit below whichever branch (or exception) ends the gate.
-  (let [histories (atom nil)]
+  (let [histories (atom nil)
+        ;; BOXP-1143 (spec rule 8): PRs a designated claude reviewed.
+        reviewers (atom {})]
    (cond-> (try
     ;; BOXP-952 (spec rule 8): one spelling per PR from the entry on.
     (let [pr-urls (vec (distinct (map normalize-pr-url (github-pr-urls last-message))))]
@@ -5725,10 +6657,12 @@
                       head0 (:head pr-state)
                       ;; Without a known head nothing could be tied to CI: not reviewed.
                       review (if head0
-                               (run-codex-review! run-dir pr-url {:ticket-id ticket-id :pr-urls pr-urls :head head0
-                                                                  :base (:base pr-state)})
+                               (run-codex-review-with-rerun! run-dir pr-url (cond-> {:ticket-id ticket-id :pr-urls pr-urls :head head0
+                                                                  :base (:base pr-state)}
+                                                                 assignee (assoc :assignee assignee)))
                                {:ok? true :reviewed-head nil :gate-results []})
                       _ (when (:review-history review) (swap! histories assoc pr-url (:review-history review)))
+                      _ (when (:reviewer review) (swap! reviewers assoc pr-url (:reviewer review)))
                       ;; BOXP-935: the head the reviewed diff was confirmed for (nil when a
                       ;; push came in and it did not settle), never the earlier read.
                       head (if (contains? review :reviewed-head) (:reviewed-head review) head0)
@@ -5814,7 +6748,8 @@
        :gate :pr-gate
        :retryable? false
        :message (.getMessage e)}))
-     (some? @histories) (assoc :review-history @histories))))
+     (some? @histories) (assoc :review-history @histories)
+     (seq @reviewers) (assoc :reviewers @reviewers))))
 
 (defn fable-model-args []
   ;; Fable runs via the `claude` CLI. Model defaults to claude CLI's built-in default
@@ -6152,7 +7087,11 @@
 (defn run-agent! [ticket-id action lane agent lock]
   (let [run (:run-id lock)
         dir (run-dir ticket-id run)
-        workspace (prepare-run-workspace! ticket-id run)
+        ;; BOXP-1139: skill-capable routes without a sandbox use ticket-dedicated
+        ;; worktrees under the ghq root, created only when needed.
+        workspace (binding [*ghq-worktree-route?* (and (or (claude-assignee? agent) (some? (parse-codex-assignee agent)))
+                                                       (= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true")))]
+                    (prepare-run-workspace! ticket-id run))
         prompt-path (fs/path dir "prompt.md")
         stdout-path (fs/path dir "events.jsonl")
         stderr-path (fs/path dir "stderr.log")
@@ -6287,7 +7226,9 @@
                                                                    (fn [] (:received-at-ms @pump-summary-atom))))
                                                    (finally
                                                      (unregister-agent-process! run)
-                                                     (when tail (deref tail 10000 nil))))
+                                                     (when tail (deref tail 10000 nil))
+                                                     (when (:ghq-worktrees workspace)
+                                                       (register-ghq-worktrees! ticket-id run))))
           _ (when (and todo-hooks? (claude-assignee? agent))
               (try (fs/delete-if-exists hooks-alias) (catch Exception _ nil)))
           pump-summary (when tail (await-claude-pump! tail pump-summary-atom 0 120000))
@@ -8479,7 +9420,8 @@
                                    "; 証跡 " (or (get-in g [:blocking-findings :path]) (str (run-dir ticket-id run-id))))})
                      (:command-error :invalid-output)
                      (let [reason (if (= :command-error (:failure-kind g))
-                                    "command-error"
+                                    ;; BOXP-1141 (spec rule 6): the enumerated value only.
+                                    (str "command-error:" (review-findings-text (or (:review-failure-code g) "unknown") 64))
                                     (str "invalid-output:" (review-findings-text (or (:review-judgment-failure g) "unknown") 40)))
                            id (review-findings-id (concat ["unavailable" u h reason stop] after))]
                        {:id id :kind :unavailable :pr-url u
@@ -11845,7 +12787,7 @@
                     ;; frontmatter, Notes, lock) happens after the single
                     ;; commit boundary below.
                     gate-result (when (= "continue" intended)
-                                  (review-gate! dir last-message ticket-id))
+                                  (review-gate! dir last-message ticket-id assignee))
                     _ (when gate-result
                         (try (reset! pr-observation (future
                                (try (doseq [url (:pr-urls gate-result)]
@@ -14257,6 +15199,92 @@
             (when-not (= :ticket-skipped result)
               (recur more))))))))
 
+;; BOXP-1139 (spec codex-workspace-cleanup §7 item 5): registered ticket-dedicated
+;; worktrees under the ghq root are reclaimed with the same ticket decision as
+;; the run workspaces. Anything that does not match the registry and git, or
+;; holds changes that are not on GitHub, is kept.
+(defn prune-ghq-entry!
+  "Must run inside the ticket guard. Returns [:deleted|:gone|:held|:ticket-skipped reason]."
+  [{:keys [dry-run? gh-cache] :as ctx} ticket-id {:keys [repo path]}]
+  (let [expected (ghq-ticket-worktree-path ticket-id repo)
+        branch (ghq-ticket-branch ticket-id)
+        source (local-repo-path repo)
+        listed (when (and source (fs/directory? source {:nofollow-links true}))
+                 (command-result ["git" "-C" (str source) "worktree" "list" "--porcelain"] {:timeout-seconds 60}))
+        entries (when (and listed (zero? (:exit listed))) (parse-worktree-porcelain (:out listed)))
+        own (some #(when (= expected (ghq-normal-path (:path %))) %) entries)
+        common-dir (when entries (some-> (git-path source "--git-common-dir") fs/real-path str))
+        exists? (fs/exists? path {:nofollow-links true})]
+    (cond
+      (not= expected (ghq-normal-path path)) [:held "ghq-worktree-mismatch path-not-named"]
+      (nil? source) [:held "ghq-worktree-mismatch repo-invalid"]
+      (nil? listed) [:held "source-missing"]
+      (or (nil? entries) (nil? common-dir)) [:held "git-error"]
+      (and (nil? own) (not exists?))
+      (do (when-not dry-run? (prune-run-branch! ctx common-dir repo branch))
+          [:gone nil])
+      (nil? own) [:held "ghq-worktree-mismatch not-a-worktree"]
+      (not= (str "refs/heads/" branch) (:branch own)) [:held "ghq-worktree-mismatch other-branch"]
+      (or (fs/sym-link? path) (not (fs/directory? path {:nofollow-links true}))) [:held "ghq-worktree-mismatch not-a-directory"]
+      :else
+      (let [real (fs/real-path path)
+            inspected (inspect-checkout real path gh-cache)
+            process (when-not (:hold inspected) (stale-process-hold real))
+            ;; git status hides ignored files; removing the worktree would
+            ;; lose them, so only regenerable ignored outputs may remain.
+            ignored (when-not (:hold inspected) (inspect-ignored real repo))]
+        (cond
+          (:hold inspected) [:held (:hold inspected)]
+          ignored [:held ignored]
+          process [:held process]
+          (not (:eligible? (prune-ticket-status ctx ticket-id))) [:ticket-skipped "ticket-changed"]
+          dry-run? (do (log! (str "prune: ghq-delete " path " (dry-run)"))
+                       (prune-run-branch! ctx common-dir repo branch)
+                       [:deleted nil])
+          :else
+          (let [removed (command-result ["git" "--git-dir" common-dir "worktree" "remove" "--force" (str path)]
+                                        {:timeout-seconds 600})]
+            (if-not (zero? (:exit removed))
+              [:held (str "worktree-remove-failed " (one-line (:err removed)))]
+              (do (log! (str "prune: ghq-delete " path))
+                  (prune-run-branch! ctx common-dir repo branch)
+                  [:deleted nil]))))))))
+
+(defn prune-ghq-worktrees!
+  [{:keys [dry-run? stats stop?] :as ctx}]
+  (let [dir (fs/path (root) "ghq-worktrees")]
+    (doseq [file (if (fs/directory? dir) (sort-by str (fs/list-dir dir)) [])
+            :let [n (str (fs/file-name file))
+                  ticket-id (second (re-matches #"([A-Za-z0-9][A-Za-z0-9_-]*)\.edn" n))]
+            :when (and ticket-id (not (stop?)) (fs/regular-file? file {:nofollow-links true}))]
+      (try
+        (let [pre (prune-ticket-status ctx ticket-id)]
+          (if-not (:eligible? pre)
+            (swap! stats update-in [:ghq-skipped (:reason pre)] (fnil inc 0))
+            (with-ticket-lock-guard
+             ticket-id
+             (fn []
+               (let [status (prune-ticket-status ctx ticket-id)]
+                 (if-not (:eligible? status)
+                   (swap! stats update-in [:ghq-skipped (:reason status)] (fnil inc 0))
+                   (let [entries (ghq-registry ticket-id)
+                         kept (vec (for [entry entries
+                                         :let [[result reason] (try (prune-ghq-entry! ctx ticket-id entry)
+                                                                    (catch Exception e [:held (str "error " (one-line (.getMessage e)))]))]
+                                         :when (case result
+                                                 :deleted (do (swap! stats update :ghq-deleted (fnil inc 0)) dry-run?)
+                                                 :gone (do (log! (str "prune: ghq-gone " (:path entry)))
+                                                           (swap! stats update :ghq-deleted (fnil inc 0)) dry-run?)
+                                                 :held (do (swap! stats update :ghq-held (fnil inc 0))
+                                                           (log! (str "prune: ghq-hold " (:path entry) " reason=" reason))
+                                                           true)
+                                                 true)]
+                                     entry))]
+                     (when (and (not dry-run?) (not= kept entries))
+                       (write-ghq-registry! ticket-id kept)))))))))
+        (catch Exception e
+          (log! (str "prune: ghq-hold ticket=" ticket-id " reason=error " (one-line (.getMessage e)))))))))
+
 (defn prune-empty-ticket-dir!
   "Removes workspaces/<ticket>/ once no run is left, whatever the ticket status.
   The delete is non-recursive, so a directory that is not empty is never touched."
@@ -15318,6 +16346,8 @@
              :when (not (stop?))]
        (guarded "empty-dir" ticket-dir
                 #(prune-empty-ticket-dir! ctx ticket-dir)))
+     (when-not (stop?)
+       (guarded "ghq-worktrees" (root) #(prune-ghq-worktrees! ctx)))
      (doseq [common-dir (sort @(:affected-repos ctx))]
        (let [pruned (command-result ["git" "--git-dir" common-dir "worktree" "prune"])]
          (when-not (zero? (:exit pruned))
@@ -17486,11 +18516,12 @@
         (do
           (println (str "FAIL: CODEX_TASK_BOARD_MODEL override expected=gpt-test-override actual=" actual-model))
           (swap! failures conj "CODEX_TASK_BOARD_MODEL override"))))
-    ;; BOXP-919: the PR review gate uses gpt-6.2-sol by default; the direct/delegation
-    ;; default route (codex) stays gpt-6.1-terra; CODEX_TASK_BOARD_MODEL/PROFILE still override.
+    ;; BOXP-1153: the PR review gate is back on gpt-6.1-terra by default (BOXP-919 had used
+    ;; gpt-6.2-sol); the direct/delegation default route (codex) is gpt-6.1-terra too;
+    ;; CODEX_TASK_BOARD_MODEL/PROFILE still override.
     (doseq [[label env-model env-profile expected]
-            [["default" nil nil ["--model" "gpt-6.2-sol"]]
-             ["empty env model" "" nil ["--model" "gpt-6.2-sol"]]
+            [["default" nil nil ["--model" "gpt-6.1-terra"]]
+             ["empty env model" "" nil ["--model" "gpt-6.1-terra"]]
              ["env override" "gpt-test" "review-profile" ["--model" "gpt-test" "--profile" "review-profile"]]]]
       (let [args (codex-review-model-profile-args env-model env-profile)]
         (if (= args expected)
