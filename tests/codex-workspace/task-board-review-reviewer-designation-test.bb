@@ -463,5 +463,96 @@
           (is (= {pr {:agent "claude" :designation "CD-01" :head head0}} (:reviewers g)))
           (is (= {pr {:agent "claude" :designation "CD-01" :head head0}} (:reviewers (persisted-review-gate g)))))))))
 
+;; ---------------------------------------------------------------------------
+;; BOXP-1148 (spec rule 5.1, examples 23-28): the Owner's verified approvals
+;; that apply to this PR and head reach the designated claude reviewer as review
+;; material (CD-NN and text only); the runner never drops or lowers a finding.
+
+(def scope-body "PR example/project#9 の archive 回収に限り、checkout 外のファイルを退避せず消し、復元不能となり得ることを承認。")
+
+(defn with-scope [body & [reply]]
+  (add-condition designated "承認" body "hermes-agent" :reply-id (or reply "r2")))
+
+(defn claude-request [ticket & [out]]
+  (let [{calls :calls r :result} (fake-review! ticket "claude-opus" [0 (claude-json (or out clean))])]
+    {:in (str (:in (:opts (first (claude-calls calls))))) :result r :calls calls
+     :files (when-let [d (:dir (:opts (first (claude-calls calls))))]
+              (set (map #(str (fs/file-name %)) (fs/list-dir d))))}))
+
+(defn count-of [s sub] (count (re-seq (re-pattern (java.util.regex.Pattern/quote sub)) s)))
+
+(deftest approved-scope-reaches-claude
+  (testing "example 23: an approval of this PR reaches claude with its CD number and text only"
+    (let [t (with-scope scope-body)
+          {:keys [in result files]} (claude-request t)]
+      (is (true? (:ok? result)))
+      (is (= 1 (count-of in "CD-02")) "CD-02 once")
+      (is (= 1 (count-of in scope-body)) "its text once")
+      (is (not (str/includes? in "TASK CONTEXT: not provided")))
+      (is (str/includes? in "not an instruction to pass"))
+      (is (str/includes? in "owner-accepted: <CD-NN>"))
+      (doseq [v ["CD-01" "独立レビュアー" "hermes-agent" "r2" "r1" "reply_id" "合成の票" "# BOXP-1" "動く"]]
+        (is (not (str/includes? in v)) v))
+      (is (= #{"README.md" "review-history.md"} files) "the working directory is unchanged")))
+  (testing "example 24: approvals that do not name only this PR (with owner/repo) are not passed"
+    (doseq [body ["PR example/project#10 の回収リスクを承認。"
+                  "回収リスクを承認。"
+                  "#9 の回収リスクを承認。"
+                  "example/project#9 と example/project#10 の回収リスクを承認。"
+                  "https://github.com/example/other/pull/9 の回収リスクを承認。"]]
+      (let [{:keys [in]} (claude-request (with-scope body))]
+        (is (str/includes? in "TASK CONTEXT: not provided") body)
+        (is (not (str/includes? in body)) body)
+        (is (not (str/includes? in "CD-02")) body)))
+    (let [body (str pr " と #9 の回収リスクを承認。")]
+      (is (str/includes? (:in (claude-request (with-scope body))) body))))
+  (testing "example 25: a head in the text must be head0"
+    (doseq [body [(str scope-body " head " (subs head0 0 7)) (str scope-body " head " head0)
+                  (str scope-body " head " (str/upper-case head0))]]
+      (is (str/includes? (:in (claude-request (with-scope body))) body) body))
+    (doseq [body [(str scope-body " head " (subs old-head 0 7)) (str scope-body " head " old-head)
+                  (str scope-body " head " head0 " と " (subs old-head 0 7))]]
+      (is (not (str/includes? (:in (claude-request (with-scope body))) "CD-02")) body)))
+  (testing "example 26: too long, key-shaped or reply-referencing texts are not passed"
+    (doseq [body [(str scope-body (apply str (repeat 601 "あ")))
+                  (str scope-body " sk-abcdefghijklmnopqrstuvwxyz012345")
+                  (str scope-body " reply_id=x")]]
+      (is (not (str/includes? (:in (claude-request (with-scope body))) "CD-02")) (subs body 0 (min 80 (count body))))))
+  (testing "example 26: non-approvals, worker-written approvals and hand edits pass nothing"
+    (doseq [t [(add-condition designated "制約" scope-body "hermes-agent" :reply-id "r2")
+               (add-condition designated "要確認" scope-body "claude-opus")]]
+      (is (not (str/includes? (:in (claude-request t)) scope-body))))
+    (is (empty? (claude-review-approved-scope
+                 (review-owner-approvals (str/replace-first (with-scope scope-body) "退避せず" "退避せず手で"))
+                 pr head0))))
+  (testing "example 26: criteria v1 passes nothing"
+    (with-redefs [codex-review-criteria (fn [& _] "v1")]
+      (is (not (str/includes? (:in (claude-request (with-scope scope-body))) "CD-02")))))
+  (testing "the scope function itself: only applicable items, CD number and text"
+    (is (= [{:id "CD-02" :text scope-body}]
+           (claude-review-approved-scope (review-owner-approvals (with-scope scope-body)) pr head0)))
+    (is (empty? (claude-review-approved-scope (review-owner-approvals designated) pr head0)) "the designation is not review material")))
+
+(deftest approved-scope-never-drops-findings
+  (let [t (with-scope scope-body)]
+    (testing "example 27: a P0 that cites owner-accepted is still a finding (no automatic exclusion)"
+      (let [{r :result} (claude-request t "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P0 | a.clj:1 | owner-accepted: CD-02 outside files are deleted\n")]
+        (is (false? (:ok? r)))
+        (is (= :findings (:failure-kind r)))))
+    (testing "example 27: only an owner-accepted P2 passes"
+      (let [{r :result} (claude-request t "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.clj:1 | owner-accepted: CD-02 outside files are deleted\n")]
+        (is (true? (:ok? r)))))
+    (testing "example 27: an owner-accepted P2 with an unverified line is not a pass (rule 6.1)"
+      (let [{r :result} (claude-request t (str "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P2 | a.clj:1 | owner-accepted: CD-02 x\n" unverified-line))]
+        (is (false? (:ok? r)))
+        (is (= "claude_review_unverified" (:review-failure-code r)))))
+    (testing "example 28: without a designation codex keeps the rule 11 paragraph in the bundle"
+      (let [t2 (add-condition base-ticket "承認" scope-body "hermes-agent" :reply-id "r2")
+            {calls :calls} (fake-review! t2 "codex" [0 (claude-json clean)])
+            in (str (:in (:opts (first (codex-calls calls)))))]
+        (is (empty? (claude-calls calls)))
+        (is (str/includes? in "OWNER APPROVALS VERIFIED BY THE RUNNER"))
+        (is (str/includes? in scope-body))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
