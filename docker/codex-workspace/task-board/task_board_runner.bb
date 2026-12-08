@@ -4337,11 +4337,11 @@
        (seq env-profile)
        (conj "--profile" env-profile)))))
 
-;; BOXP-919: the PR review gate runs on GPT-6.2 Sol (same Codex subscription route as
-;; BOXP-881; rollback target gpt-6.1-terra). Only the review gate uses this model; the
-;; direct/delegation default route (assignee->model "codex") stays gpt-6.1-terra.
+;; BOXP-1153: the PR review gate is back on GPT-6.1 Terra (BOXP-919 had switched it to
+;; gpt-6.2-sol; rollback target gpt-6.2-sol). Only this constant changes; the
+;; direct/delegation default route (assignee->model "codex") is gpt-6.1-terra as before.
 ;; CODEX_TASK_BOARD_MODEL / CODEX_TASK_BOARD_PROFILE still override it as before.
-(def codex-review-model "gpt-6.2-sol")
+(def codex-review-model "gpt-6.1-terra")
 
 (defn codex-review-model-profile-args
   ([] (codex-review-model-profile-args (env "CODEX_TASK_BOARD_MODEL" nil)
@@ -17898,11 +17898,12 @@
         (do
           (println (str "FAIL: CODEX_TASK_BOARD_MODEL override expected=gpt-test-override actual=" actual-model))
           (swap! failures conj "CODEX_TASK_BOARD_MODEL override"))))
-    ;; BOXP-919: the PR review gate uses gpt-6.2-sol by default; the direct/delegation
-    ;; default route (codex) stays gpt-6.1-terra; CODEX_TASK_BOARD_MODEL/PROFILE still override.
+    ;; BOXP-1153: the PR review gate is back on gpt-6.1-terra by default (BOXP-919 had used
+    ;; gpt-6.2-sol); the direct/delegation default route (codex) is gpt-6.1-terra too;
+    ;; CODEX_TASK_BOARD_MODEL/PROFILE still override.
     (doseq [[label env-model env-profile expected]
-            [["default" nil nil ["--model" "gpt-6.2-sol"]]
-             ["empty env model" "" nil ["--model" "gpt-6.2-sol"]]
+            [["default" nil nil ["--model" "gpt-6.1-terra"]]
+             ["empty env model" "" nil ["--model" "gpt-6.1-terra"]]
              ["env override" "gpt-test" "review-profile" ["--model" "gpt-test" "--profile" "review-profile"]]]]
       (let [args (codex-review-model-profile-args env-model env-profile)]
         (if (= args expected)

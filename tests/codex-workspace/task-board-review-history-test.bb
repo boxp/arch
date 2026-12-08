@@ -230,7 +230,7 @@
               (is (not (str/includes? prompt fake-secret)))
               (is (not (str/includes? (slurp (str (fs/path cd "review-history.md"))) fake-secret))))
             (testing "the model stays the review model"
-              (is (some #{"gpt-6.2-sol"} cmd)))
+              (is (some #{"gpt-6.1-terra"} cmd)))
             (testing "breakdown, message, artifact and gap pass-note"
               (is (= 3 (get-in r [:review-history :runs])))
               (is (= 4 (get-in r [:review-history :items])))
