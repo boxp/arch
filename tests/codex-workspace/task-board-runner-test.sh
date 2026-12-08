@@ -10,6 +10,25 @@ unset CODEX_TASK_BOARD_FABLE_EXTRA_ARGS
 export CODEX_TASK_BOARD_CAPACITY_ATTRIBUTION=off
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# BOXP-1135 (spec codex-workspace-cleanup §4): every mktemp below goes under one
+# parent directory that is removed when this script ends (pass, fail or
+# interrupt), so the fixture repositories the cases create are not left behind.
+# CODEX_TEST_KEEP_TMP=1 keeps it for investigating a failure.
+TEST_TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/task-board-runner-test.XXXXXX")"
+cleanup_test_tmp_root() {
+  if [[ "${CODEX_TEST_KEEP_TMP:-}" == 1 ]]; then
+    echo "kept test temporary directory: ${TEST_TMP_ROOT}" >&2
+    return 0
+  fi
+  chmod -R u+rwX "${TEST_TMP_ROOT}" 2>/dev/null || true
+  rm -rf "${TEST_TMP_ROOT}" 2>/dev/null || true
+}
+trap cleanup_test_tmp_root EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export TMPDIR="${TEST_TMP_ROOT}"
+
 RUNNER="${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb"
 HELPER="${ROOT_DIR}/docker/hermes-agent/skills/obsidian-task-board/bin/task-board.bb"
 export TASK_BOARD_DELEGATION_HELPER="${ROOT_DIR}/docker/codex-workspace/task-board/delegate.py"
@@ -402,6 +421,12 @@ if [[ "$1" == "api" && "$2" =~ ^repos/boxp/(example|arch)/commits/([0-9a-f]{40})
     printf '%s\n' "${sha}"
     exit 0
   fi
+  echo "gh: Not Found (HTTP 404)" >&2
+  exit 1
+fi
+
+# BOXP-1135: a repository that does not exist on GitHub (fixture origin).
+if [[ "$1" == "api" && "$2" =~ ^repos/boxp/missing-[a-z-]+(/.*)?$ ]]; then
   echo "gh: Not Found (HTTP 404)" >&2
   exit 1
 fi
@@ -4132,7 +4157,7 @@ test_prune_workspaces() {
   assert_file_contains "${out}" "^prune: delete ${ws}/BOXP-301/${old} \\(dry-run\\)$"
   assert_file_contains "${out}" "^prune: delete-empty ${ws}/BOXP-301 \\(dry-run\\)$"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-305/${old} reason=uncommitted-changes checkout=ghq/github.com/boxp/example$"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-306/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=ghq/github.com/boxp/example$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-306/${old} reason=commit-not-on-github sha=[0-9a-f]{40} class=U3 checkout=ghq/github.com/boxp/example$"
   assert_file_contains "${out}" '^prune: summary deleted=2 stale-deleted=0 held=6 skipped=4 recent-runs=1 branches=1 empty-dirs=3 dry-run=true skipped-detail=locked:1,not-done:1,ticket-missing:1,within-retention:1( reclaimed-est-bytes=[0-9]+ held-bytes=[0-9]+)?$'
 
   PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" GH_FAKE_API_LOG="${tmp}/api.log" \
@@ -4172,8 +4197,8 @@ test_prune_workspaces() {
   assert_file_contains "${out}" "^prune: delete-branch ${source}/.git codex-task-board/BOXP-301-${old}$"
   assert_file_contains "${out}" "^prune: keep-branch ${source}/.git codex-task-board/BOXP-307-${old} reason=tip-not-on-github "
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-311/${old} reason=origin-not-github checkout=clone$"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-312/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=clone$"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-314/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=ghq/github.com/boxp/example$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-312/${old} reason=commit-not-on-github sha=[0-9a-f]{40} class=U3 checkout=clone$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-314/${old} reason=commit-not-on-github sha=[0-9a-f]{40} class=U3 checkout=ghq/github.com/boxp/example$"
   assert_file_contains "${out}" '^prune: summary deleted=2 stale-deleted=0 held=6 skipped=4 recent-runs=1 branches=1 empty-dirs=3 dry-run=false '
   # Each SHA is looked up at most once per pass.
   [[ -z "$(sort "${tmp}/api.log" | uniq -d)" ]] || fail "expected GitHub lookups to be cached per prune pass"
@@ -4488,7 +4513,7 @@ test_prune_inspects_nested_checkouts() {
       fail "expected the branch of held run ${ticket} to remain"
   done
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-341/${old} reason=uncommitted-changes checkout=ghq/github.com/boxp/example/vendor/clone$"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-342/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=ghq/github.com/boxp/example/vendor/clone$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-342/${old} reason=commit-not-on-github sha=[0-9a-f]{40} class=U3 checkout=ghq/github.com/boxp/example/vendor/clone$"
   assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-343/${old} reason=stash-present checkout=ghq/github.com/boxp/example/vendor/clone$"
   assert_file_contains "${out}" "^prune: delete ${ws}/BOXP-344/${old}$"
   assert_file_contains "${out}" '^prune: summary deleted=1 stale-deleted=0 held=3 '
@@ -4569,8 +4594,8 @@ test_prune_checks_reflog_commits() {
   [[ ! -e "${ws}/BOXP-354" ]] || fail "expected run whose worktree only saw pushed commits to be deleted"
   grep -qx "${dropped}" < <(git -C "${source}" log -g --format=%H "${branch}") ||
     fail "expected run branch with a local-only commit in its reflog to remain"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-351/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=clone$"
-  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-352/${old} reason=commit-not-on-github sha=[0-9a-f]{40} checkout=ghq/github.com/boxp/example$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-351/${old} reason=commit-not-on-github sha=[0-9a-f]{40} class=U3 checkout=clone$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-352/${old} reason=commit-not-on-github sha=[0-9a-f]{40} class=U3 checkout=ghq/github.com/boxp/example$"
   assert_file_contains "${out}" "^prune: delete-branch ${source}/.git codex-task-board/BOXP-353-${old}$"
   assert_file_contains "${out}" "^prune: keep-branch ${source}/.git codex-task-board/BOXP-354-${old} reason=reflog-commit-not-on-github sha=${dropped}$"
   assert_file_contains "${out}" '^prune: summary deleted=2 stale-deleted=0 held=2 skipped=0 recent-runs=0 branches=1 '
@@ -10016,6 +10041,112 @@ test_transition_done_hold_survives_stop() {
       assert_file_contains "${d}/vault/Tickets/${id}.md" 'with action [a-z-]* using codex\.'
     fi
     ! record_has_run "${d}/state" "${id}" || fail "stop before write ${n}: the start record was left"
+  done
+}
+
+# BOXP-1135 (spec codex-workspace-cleanup §3): a run held because a commit is
+# missing on GitHub is still held, and the hold reason names the class of the
+# checkout. Expected classes come from the spec table, not the implementation.
+test_prune_hold_class() {
+  local tmp vault state bin source known out old ws co clone metrics base shared
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  source="${tmp}/source"
+  known="${tmp}/known-shas"
+  out="${tmp}/prune.out"
+  old="20200101T000000Z-00000000-0000-0000-0000-000000000000"
+  ws="${state}/workspaces"
+  metrics="${state}/metrics/workspace-capacity.edn"
+  mkdir -p "${bin}" "${state}/locks"
+  : >"${known}"
+  make_fake_gh "${bin}"
+  make_prune_source_repo "${source}"
+  base="$(git -C "${source}" rev-parse HEAD)"
+  printf '%s\n' "${base}" >>"${known}"
+  # GitHub's default branch: one commit with the files a and b.
+  printf 'shared-a\n' >"${source}/a"
+  printf 'shared-b\n' >"${source}/b"
+  git -C "${source}" add a b
+  prune_git -C "${source}" commit -q -m default-tip
+  shared="$(git -C "${source}" rev-parse HEAD)"
+  printf '%s\n' "${shared}" >>"${known}"
+  git -C "${source}" update-ref refs/remotes/origin/main "${shared}"
+  git -C "${source}" reset -q --hard "${base}"
+  write_board "${vault}" ""
+
+  # BOXP-1201: clone under the run's tmp/ with a local-only commit -> fixture.
+  write_prune_ticket "${vault}" BOXP-1201 "done" 2020-01-01
+  clone="${ws}/BOXP-1201/${old}/tmp/fixture"
+  mkdir -p "$(dirname "${clone}")"
+  git clone -q "${source}" "${clone}"
+  git -C "${clone}" remote set-url origin https://github.com/boxp/example.git
+  prune_commit "${clone}" fixture >/dev/null
+
+  # BOXP-1202: origin repository does not exist on GitHub (404) -> fixture.
+  write_prune_ticket "${vault}" BOXP-1202 "done" 2020-01-01
+  clone="${ws}/BOXP-1202/${old}/clone"
+  mkdir -p "$(dirname "${clone}")"
+  git clone -q "${source}" "${clone}"
+  git -C "${clone}" remote set-url origin https://github.com/boxp/missing-fixture.git
+  prune_commit "${clone}" fixture >/dev/null
+
+  # BOXP-1203: same files as GitHub's default branch tip, only the message
+  # rewritten -> U1.
+  write_prune_ticket "${vault}" BOXP-1203 "done" 2020-01-01
+  co="$(add_prune_run "${state}" "${source}" BOXP-1203 "${old}")"
+  git -C "${co}" reset -q --hard "${shared}"
+  prune_git -C "${co}" commit -q --amend -m rewritten
+
+  # BOXP-1204: adds a, which is on GitHub's default branch tip with the same
+  # content, but not b -> U2.
+  write_prune_ticket "${vault}" BOXP-1204 "done" 2020-01-01
+  co="$(add_prune_run "${state}" "${source}" BOXP-1204 "${old}")"
+  printf 'shared-a\n' >"${co}/a"
+  git -C "${co}" add a
+  prune_git -C "${co}" commit -q -m only-a
+
+  # BOXP-1205: adds content found nowhere on GitHub -> U3.
+  write_prune_ticket "${vault}" BOXP-1205 "done" 2020-01-01
+  co="$(add_prune_run "${state}" "${source}" BOXP-1205 "${old}")"
+  prune_commit "${co}" unique >/dev/null
+
+  # BOXP-1206: a U2 commit with a U3 commit on top -> the heavier, U3.
+  write_prune_ticket "${vault}" BOXP-1206 "done" 2020-01-01
+  co="$(add_prune_run "${state}" "${source}" BOXP-1206 "${old}")"
+  printf 'shared-a\n' >"${co}/a"
+  git -C "${co}" add a
+  prune_git -C "${co}" commit -q -m only-a
+  prune_commit "${co}" unique-on-top >/dev/null
+
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune-workspaces failed"
+  local sha='sha=[0-9a-f]{40}'
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1201/${old} reason=commit-not-on-github ${sha} class=fixture checkout=tmp/fixture$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1202/${old} reason=commit-not-on-github ${sha} class=fixture checkout=clone$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1203/${old} reason=commit-not-on-github ${sha} class=U1 checkout=ghq/github.com/boxp/example$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1204/${old} reason=commit-not-on-github ${sha} class=U2 checkout=ghq/github.com/boxp/example$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1205/${old} reason=commit-not-on-github ${sha} class=U3 checkout=ghq/github.com/boxp/example$"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1206/${old} reason=commit-not-on-github ${sha} class=U3 checkout=ghq/github.com/boxp/example$"
+  for ticket in BOXP-1201 BOXP-1202 BOXP-1203 BOXP-1204 BOXP-1205 BOXP-1206; do
+    [[ -d "${ws}/${ticket}/${old}" ]] || fail "class is a record only: ${ticket} must stay"
+  done
+  grep -qF ':hold-class "U1"' <<<"$(grep -F ':event :prune-run' "${metrics}" | grep -F '"BOXP-1203"')" ||
+    fail "expected the BOXP-1203 prune-run metric to carry :hold-class U1"
+  grep -qF ':held-by-class {"U1" 1, "U2" 1, "U3" 2, "fixture" 2}' <<<"$(grep -F ':event :prune-summary' "${metrics}")" ||
+    fail "expected the prune summary to count holds by class"
+  grep -qE ':held-bytes-by-class \{"U1" [0-9]+, "U2" [0-9]+, "U3" [0-9]+, "fixture" [0-9]+\}' <<<"$(grep -F ':event :prune-summary' "${metrics}")" ||
+    fail "expected the prune summary to sum held bytes by class"
+
+  # With no GitHub lookups left the U classes become unknown; a tmp/ fixture
+  # needs no lookup. Every run is still held.
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" CODEX_TASK_BOARD_HOLD_CLASS_MAX_LOOKUPS=0 \
+    run_prune "${vault}" "${state}" >"${out}" || fail "prune-workspaces with no lookups failed"
+  assert_file_contains "${out}" "^prune: hold ${ws}/BOXP-1201/${old} reason=commit-not-on-github ${sha} class=fixture checkout=tmp/fixture$"
+  for ticket in BOXP-1203 BOXP-1204 BOXP-1205 BOXP-1206; do
+    assert_file_contains "${out}" "^prune: hold ${ws}/${ticket}/${old} reason=commit-not-on-github ${sha} class=unknown checkout=ghq/github.com/boxp/example$"
+    [[ -d "${ws}/${ticket}/${old}" ]] || fail "unknown class must keep ${ticket}"
   done
 }
 
