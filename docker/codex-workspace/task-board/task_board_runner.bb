@@ -20104,6 +20104,44 @@
                                     {:result :conflict :reason "id_taken"}
                                     (do (when (:board out) (write-lines! bpath (:board out)))
                                         (dissoc out :board :new-ticket)))))))))))))))
+   ;; BOXP-1144: create / edit one vault note (home note consult, after the Owner confirmed it).
+   ;; Under the vault writer lock: the real parent directory must exist inside the real vault
+   ;; and the target must not be a symlink; create never overwrites (hard link of a temp file),
+   ;; edit re-reads the current text inside the lock and replaces it atomically.
+   :note-write! (fn [rel f]
+                  (binding [*fail-throws?* true]
+                    (locking board-mutex
+                      (with-vault-writer-lock
+                       (fn []
+                         (let [root (fs/real-path (vault))
+                               target (fs/path root rel)
+                               parent (fs/parent target)]
+                           (cond
+                             (not (fs/directory? parent)) {:result :rejected :reason "no_dir"}
+                             (not (str/starts-with? (str (fs/real-path parent) "/") (str root "/")))
+                             {:result :rejected :reason "bad_path"}
+                             (fs/sym-link? target) {:result :rejected :reason "bad_path"}
+                             (and (fs/exists? target) (not (fs/regular-file? target))) {:result :rejected :reason "bad_path"}
+                             :else
+                             (let [exists? (fs/exists? target)
+                                   out (f {:exists? exists?
+                                           :text (when exists? (slurp (str target)))
+                                           :copy? ((resolve 'home-apply/conflict-copy?) target)})]
+                               (if-not (= :applied (:result out))
+                                 (dissoc out :text)
+                                 (let [text (:text out)
+                                       tmp (fs/path parent (str "." (fs/file-name target) "." (random-uuid) ".tmp"))
+                                       version ((resolve 'home-apply/sha256-hex) text)]
+                                   (spit (str tmp) text)
+                                   (try
+                                     (if exists?
+                                       (do (fs/move tmp target {:replace-existing true :atomic-move true})
+                                           {:result :applied :version version})
+                                       (try (java.nio.file.Files/createLink target tmp)
+                                            {:result :applied :version version}
+                                            (catch java.nio.file.FileAlreadyExistsException _
+                                              {:result :conflict :reason "exists"})))
+                                     (finally (fs/delete-if-exists tmp)))))))))))))
    :note! (fn [ticket-id text]
             (binding [*fail-throws?* true]
               ;; A note is never held by an Obsidian Sync conflict copy: held would leave the

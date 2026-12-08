@@ -493,6 +493,41 @@
 (def conflict-copy-held {:result :held :reason "conflict_copy"})
 
 ;; ---------------------------------------------------------------------------
+;; BOXP-1144: note_write (create / edit one vault note after the Owner confirmed the path
+;; and the diff in the home note consult). Spec: vault Projects/kohako-home/note-consult-spec.md
+;; 段 3「書き込みの決まり」. Never deletes, renames or moves; never writes tickets or the board.
+
+(def max-note-write-bytes 48000)
+
+(defn note-write-path-ok?
+  "Vault-relative .md, no empty or dot-leading part, no backslash/control, not under Tickets/
+  or Boards/, not an Obsidian Sync conflict copy name."
+  [p]
+  (boolean
+   (and (string? p) (<= 1 (count p) 1500) (not (str/starts-with? p "/"))
+        (not (re-find #"[\\\x00-\x1f\x7f]" p))
+        (let [parts (str/split p #"/" -1)]
+          (and (every? #(and (seq %) (not (str/starts-with? % "."))) parts)
+               (re-find #"(?i)\.md$" (peek parts))
+               (not (#{"Tickets" "Boards"} (first parts)))
+               (not (re-find #" \(Conflicted copy( [^)]*)?\)\.md$" (peek parts))))))))
+
+(defn sha256-hex [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))]
+    (apply str (map #(format "%02x" (bit-and % 0xff)) d))))
+
+(defn note-write
+  "Pure decision. state: {:exists? :text (current, when it exists) :copy? (a conflict copy is
+  beside it)}. Returns {:result :applied :text new-text} or {:result :conflict|:held :reason r}."
+  [{:keys [exists? text copy?]} {:keys [mode base_version] new-text :text}]
+  (cond
+    copy? {:result :held :reason "conflict_copy"}
+    (= "create" mode) (if exists? {:result :conflict :reason "exists"} {:result :applied :text new-text})
+    (not exists?) {:result :conflict :reason "missing"}
+    (not= base_version (sha256-hex text)) {:result :conflict :reason "changed"}
+    :else {:result :applied :text new-text}))
+
+;; ---------------------------------------------------------------------------
 ;; Requests
 
 (defn- rejected [reason] {:result :rejected :reason reason})
@@ -577,6 +612,18 @@
       (not (and (string? from) (re-matches assignee-re from))) (rejected "bad_from")
       (not= owner to) (rejected "bad_value")
       (= owner from) (rejected "no_change"))
+    (= "note_write" op)
+    (let [{:keys [path mode base_version]} req]
+      (cond
+        (not (note-write-path-ok? path)) (rejected "bad_path")
+        (not (#{"create" "edit"} mode)) (rejected "bad_mode")
+        (not (and (string? text) (not (str/blank? text)) (not (str/includes? text "\u0000"))
+                  (<= (count (.getBytes ^String text "UTF-8")) max-note-write-bytes)))
+        (rejected "bad_text")
+        (not (if (= "edit" mode)
+               (and (string? base_version) (re-matches #"[0-9a-f]{64}" base_version))
+               (nil? base_version)))
+        (rejected "bad_base")))
     (= "note" op)
     (cond
       (not (and (string? ticket) (re-matches #"BOXP-\d{1,6}" ticket))) (rejected "bad_ticket")
@@ -648,13 +695,16 @@
     ;; 段 2b-3a: same locks as edit, plus a new rev and whether the ticket run lock exists.
     "move" ((:move! env) ticket (fn [files] (move files req)))
     ;; 段 2b-3b: the same effects as move (guard, locks, new rev, run lock).
-    "assign" ((:move! env) ticket (fn [files] (assign files req)))))
+    "assign" ((:move! env) ticket (fn [files] (assign files req)))
+    ;; BOXP-1144: the runner resolves the path inside the vault and writes under its vault lock.
+    "note_write" ((:note-write! env) (:path req) (fn [state] (note-write state req)))))
 
-(defn- reply [op-id {:keys [result reason ticket]} replayed?]
+(defn- reply [op-id {:keys [result reason ticket version]} replayed?]
   (respond (if (= "rejected" (name result)) 400 200)
            (cond-> {:op_id op-id :result (name result) :replayed replayed?}
              (and reason (not= "applied" (name result))) (assoc :reason reason)
-             (and ticket (= "applied" (name result))) (assoc :ticket ticket))))
+             (and ticket (= "applied" (name result))) (assoc :ticket ticket)
+             (and version (= "applied" (name result))) (assoc :version version))))
 
 (defn handler
   "Ring handler. env: {:token :ledger-path :reorder! (fn [ticket-id f]) :note! (fn [ticket text])}.
@@ -679,7 +729,7 @@
                   (reply nil invalid false)
                   (locking ledger-mutex
                     (if-let [prior (ledger-lookup ledger-path op-id)]
-                      (reply op-id {:result (:result prior) :reason (:reason prior) :ticket (:ticket prior)} true)
+                      (reply op-id {:result (:result prior) :reason (:reason prior) :ticket (:ticket prior) :version (:version prior)} true)
                       (try
                         (let [out (or invalid (run-op env req))]
                           ;; busy is not final (nothing was written and the run lock will go): it is not
@@ -695,7 +745,9 @@
                                             (= "section" (:op req)) (assoc :ticket (:ticket req) :section (:section req))
                                             (= "create" (:op req)) (assoc :lane (:lane req) :ticket (:ticket out))
                                             (= "move" (:op req)) (assoc :ticket (:ticket req) :lane (:lane req) :to (:to req))
-                                            (= "assign" (:op req)) (assoc :ticket (:ticket req) :lane (:lane req) :from (:from req)))))
+                                            (= "assign" (:op req)) (assoc :ticket (:ticket req) :lane (:lane req) :from (:from req))
+                                            ;; note_write: no path and no text in the ledger, only the new version.
+                                            (and (= "note_write" (:op req)) (:version out)) (assoc :version (:version out)))))
                           (reply op-id out false))
                         (catch Exception e
                           (binding [*out* *err*] (println "home-apply: write failed for" op-id (.getMessage e)))
