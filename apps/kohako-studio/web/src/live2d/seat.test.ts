@@ -1,8 +1,11 @@
 // BOXP-698: 期待値は vault の Projects/kohako-home/seat-spec.md（S8・S7・S2.1）の数字から書いている。
+// BOXP-1122（候補 seat-knee-*）: S8.1・S8.3・S8.5 は S8.11 の置き換えのとおり。S8.11 の例と守ること ①〜④ も見る。
 import { describe, expect, it } from 'vitest'
 import {
   ART,
   artOpacity,
+  hingeWeight,
+  KNEE,
   artZone,
   CHAIR_RISE,
   chairCorners,
@@ -15,8 +18,9 @@ import {
   seatLift,
   thighEdge,
   seatPoint,
-  shinCorners,
+  shinPoint,
   skirtPoint,
+  thighDrop,
 } from './seat'
 
 describe('S7 座っていない間は今までどおり', () => {
@@ -44,17 +48,18 @@ describe('S8 表: 絵を置く場所', () => {
   })
 })
 
-describe('S8.1 絵と立ち姿の脚の濃さ', () => {
+describe('S8.1 絵と立ち姿の脚の濃さ（S8.11.4 の置き換え: 絵 0.45→0.72、脚 0.72→0.88）', () => {
   it('例の値', () => {
-    expect(artOpacity(0.3)).toBe(0)
-    expect(legOpacity(0.3)).toBe(1)
-    expect(artOpacity(0.55)).toBeCloseTo(0.5, 9)
-    expect(legOpacity(0.55)).toBe(1)
+    expect(artOpacity(0.45)).toBe(0)
+    expect(legOpacity(0.45)).toBe(1)
+    expect(artOpacity(0.585)).toBeCloseTo(0.5, 9)
+    expect(legOpacity(0.585)).toBe(1)
+    expect(artOpacity(0.72)).toBe(1)
+    expect(legOpacity(0.72)).toBe(1)
     expect(artOpacity(0.8)).toBe(1)
-    expect(legOpacity(0.8)).toBe(1)
-    expect(artOpacity(0.9)).toBe(1)
-    expect(legOpacity(0.9)).toBeCloseTo(0.5, 9)
-    expect(artOpacity(1)).toBe(1)
+    expect(legOpacity(0.8)).toBeCloseTo(0.5, 9)
+    expect(artOpacity(0.88)).toBe(1)
+    expect(legOpacity(0.88)).toBe(0)
     expect(legOpacity(1)).toBe(0)
   })
   it('どの座り具合でも、絵か立ち姿の脚のどちらかは濃さ 1（向こうが透けない）。濃さは行って戻らない', () => {
@@ -92,15 +97,16 @@ describe('S8.2 立ち姿の脚を絵の位置へ寄せる', () => {
 describe('S8.3 ひざから下の絵は、入れ替わる間 立ち姿のひざから下と同じ位置', () => {
   it('213 ×（1 − 座り具合）下にずれ、座り切ると定位置', () => {
     const [x, y, w, h] = ART.shinRight.box
-    expect(shinCorners('right', 1, 0)).toEqual([
+    for (const [px, py] of [
       [x, y],
       [x + w, y],
       [x + w, y + h],
       [x, y + h],
-    ])
+    ] as const)
+      expect(shinPoint('right', px, py, 1, 0)).toEqual([px, py])
     for (const level of [0.3, 0.5, 0.8]) {
-      const c = shinCorners('left', level, 0)
-      expect(c[0][1] - ART.shinLeft.box[1]).toBeCloseTo(213 * (1 - level), 9)
+      const c = shinPoint('left', ART.shinLeft.box[0], ART.shinLeft.box[1], level, 0)
+      expect(c[1] - ART.shinLeft.box[1]).toBeCloseTo(213 * (1 - level), 9)
       // 立ち姿のひざ（1368）を寄せた位置と、絵のひざが同じ高さ。
       expect(ART.shinLeft.pivot[1] + 213 * (1 - level)).toBeCloseTo(seatPoint(512, 1368, 1368, level)[1], 9)
     }
@@ -214,24 +220,130 @@ describe('S8.4 上着の裾は硬い板として動かす（TD-04）', () => {
   })
 })
 
-describe('S8.5 足のぶらぶら', () => {
-  it('振れ 0 では動かさない。振れ 1 でひざから下が 1.03 倍・右は +0.03、左は −0.03 ラジアン。ひざは動かない', () => {
+describe('S8.5 足のぶらぶら（S8.11.2 の置き換え: ひざより上は動かない）', () => {
+  it('振れ 0 では動かさない。振れ 1 でひざから 85 より下が 1.03 倍・右は +0.03、左は −0.03 ラジアン。ひざは動かない', () => {
     const [px, py] = ART.shinRight.pivot,
       b = ART.shinRight.box,
       bottom = (side: 'left' | 'right', swing: number) => {
-        const c = shinCorners(side, 1, swing)
-        return [(c[2][0] + c[3][0]) / 2, (c[2][1] + c[3][1]) / 2]
+        const a = side === 'left' ? ART.shinLeft : ART.shinRight
+        return shinPoint(side, a.pivot[0], a.box[1] + a.box[3], 1, swing)
       },
       rest = bottom('right', 0),
       out = bottom('right', 1),
       len = Math.hypot(rest[0] - px, rest[1] - py)
     expect(rest[1]).toBe(b[1] + b[3])
-    expect(Math.hypot(out[0] - px, out[1] - py) / len).toBeCloseTo(1.03, 2)
-    const angle = (q: number[], p: readonly number[]) => Math.atan2(q[0] - p[0], q[1] - p[1])
-    expect(angle(out, [px, py]) - angle(rest, [px, py])).toBeCloseTo(-0.03, 2)
+    expect(Math.hypot(out[0] - px, out[1] - py) / len).toBeCloseTo(1.03, 9)
+    const angle = (q: readonly number[], p: readonly number[]) => Math.atan2(q[0] - p[0], q[1] - p[1])
+    expect(angle(out, [px, py]) - angle(rest, [px, py])).toBeCloseTo(-0.03, 9)
     const lp = ART.shinLeft.pivot
-    expect(angle(bottom('left', 1), lp) - angle(bottom('left', 0), lp)).toBeCloseTo(0.03, 2)
-    expect(Math.hypot(bottom('right', -1)[0] - px, bottom('right', -1)[1] - py) / len).toBeCloseTo(0.97, 2)
+    expect(angle(bottom('left', 1), lp) - angle(bottom('left', 0), lp)).toBeCloseTo(0.03, 9)
+    expect(Math.hypot(bottom('right', -1)[0] - px, bottom('right', -1)[1] - py) / len).toBeCloseTo(0.97, 9)
+    expect(shinPoint('right', px, py, 1, 1)).toEqual([px, py])
+  })
+})
+
+describe('S8.11 ひざのつなぎ（候補 seat-knee-*、BOXP-1122）', () => {
+  const sm = (t: number) => {
+    const u = Math.max(0, Math.min(1, t))
+    return u * u * (3 - 2 * u)
+  }
+  it('値: 太もも 980〜1060・ひざから下 1155〜1240・開き 左 0.02 右 0.03', () => {
+    expect(KNEE).toEqual({
+      bendFrom: 980,
+      bendTo: 1060,
+      hingeFrom: 1155,
+      hingeTo: 1240,
+      splay: { left: 0.02, right: 0.03 },
+    })
+  })
+  it('1. 太ももの例: 座り具合 0.5 で 980 → 0、1020 → 53.25、1060 → 106.5、1150 → 106.5。座り切りはどこも 0', () => {
+    expect(thighDrop(980, 0.5)).toBe(0)
+    expect(thighDrop(1020, 0.5)).toBeCloseTo(53.25, 9)
+    expect(thighDrop(1060, 0.5)).toBeCloseTo(106.5, 9)
+    expect(thighDrop(1150, 0.5)).toBeCloseTo(106.5, 9)
+    for (const y of [820, 980, 1020, 1060, 1172]) expect(thighDrop(y, 1)).toBe(0)
+  })
+  it('2. 回転・伸び縮みの割合: 1155 以上で 0、1240 以下で 1、あいだはなめらか', () => {
+    expect(hingeWeight(1078)).toBe(0)
+    expect(hingeWeight(1155)).toBe(0)
+    expect(hingeWeight(1197.5)).toBeCloseTo(0.5, 9)
+    expect(hingeWeight(1240)).toBe(1)
+    expect(hingeWeight(1787)).toBe(1)
+  })
+  it('3. 例: 左・座り具合 0 の (508, 1655) → (508 + 500 sin 0.02, 1155 + 500 cos 0.02 + 213)。座り具合 1 ではそのまま', () => {
+    const q = shinPoint('left', 508, 1655, 0, 0)
+    expect(q[0]).toBeCloseTo(508 + 500 * Math.sin(0.02), 9)
+    expect(q[1]).toBeCloseTo(1155 + 500 * Math.cos(0.02) + 213, 9)
+    expect(q[0]).toBeCloseTo(517.9993, 3)
+    expect(q[1]).toBeCloseTo(1867.9, 3)
+    expect(shinPoint('left', 508, 1655, 1, 0)).toEqual([508, 1655])
+  })
+  it('3. 例: 右・座り具合 1・振れ 1 の (636, 1755) → (636 − 618 sin 0.03, 1155 + 618 cos 0.03)。ひざ当て (600, 1100) は動かない', () => {
+    const q = shinPoint('right', 636, 1755, 1, 1)
+    expect(q[0]).toBeCloseTo(636 - 618 * Math.sin(0.03), 9)
+    expect(q[1]).toBeCloseTo(1155 + 618 * Math.cos(0.03), 9)
+    expect(q[0]).toBeCloseTo(617.4628, 3)
+    expect(q[1]).toBeCloseTo(1772.7219, 3)
+    for (const swing of [-1, -0.4, 0.7, 1]) expect(shinPoint('right', 600, 1100, 1, swing)).toEqual([600, 1100])
+  })
+  it('3. 例: 座り具合 0.5・振れ 0 のひざ当て (450, 1100) → (450, 1206.5)', () => {
+    const q = shinPoint('left', 450, 1100, 0.5, 0)
+    expect(q[0]).toBe(450)
+    expect(q[1]).toBeCloseTo(1206.5, 9)
+  })
+  it('① 座り具合 0 では立ち姿の脚・足を動かさない（すねを回す side を渡しても）', () => {
+    for (const side of ['left', 'right'] as const)
+      for (const y of [900, 1302, 1368, 1500, 1990]) expect(seatPoint(530, y, y, 0, side)).toEqual([530, y])
+  })
+  it('② 座り切り・振れ 0 では、ひざから下の絵はどの点も置いた位置のまま', () => {
+    for (const side of ['left', 'right'] as const)
+      for (const y of [1078, 1155, 1200, 1240, 1500, 1787]) expect(shinPoint(side, 500, y, 1, 0)).toEqual([500, y])
+  })
+  it('③ どの座り具合でも、太ももの絵の 1060 から下と、ひざから下の絵のひざ当ては同じだけ下がる（裏打ちが外れない）', () => {
+    for (let i = 0; i <= 100; i++) {
+      const level = i / 100,
+        slide = 213 * (1 - level)
+      for (const y of [1060, 1078, 1100, 1155, 1172]) expect(thighDrop(y, level)).toBeCloseTo(slide, 9)
+      for (const y of [1078, 1100, 1155]) {
+        const q = shinPoint('left', 480, y, level, 0)
+        expect(q[0]).toBe(480)
+        expect(q[1] - y).toBeCloseTo(slide, 9)
+      }
+    }
+  })
+  it('④ ひざから下の絵の 1155 より上の点は、振れでも開きでも動かない（下げるぶんだけ）', () => {
+    for (const side of ['left', 'right'] as const)
+      for (const level of [0, 0.3, 0.6, 1])
+        for (const swing of [-1, 0, 1])
+          for (const y of [1078, 1120, 1155]) {
+            const q = shinPoint(side, 470, y, level, swing)
+            expect(q[0]).toBe(470)
+            expect(q[1]).toBeCloseTo(y + 213 * (1 - level), 9)
+          }
+  })
+  it('入れ替わる間、立ち姿のすねの点と、それに当たる絵の点（213 上げ、ひざを支点に外へ開いた点）は同じ位置', () => {
+    for (const side of ['left', 'right'] as const) {
+      const [px, py] = side === 'left' ? ART.shinLeft.pivot : ART.shinRight.pivot,
+        a = (side === 'left' ? 1 : -1) * KNEE.splay[side]
+      for (let i = 0; i <= 20; i++) {
+        const level = i / 20
+        for (const [x, ry] of [
+          [px - 30, 1480],
+          [px, 1700],
+          [px + 25, 1960],
+        ] as const) {
+          // 絵の点: 立ち姿の点を 213 上げ、ひざを支点に外へ開き a だけ回した点
+          const dx = x - px,
+            dy = ry - 213 - py,
+            art: [number, number] = [px + dx * Math.cos(a) - dy * Math.sin(a), py + dx * Math.sin(a) + dy * Math.cos(a)]
+          expect(sm((art[1] - 1155) / 85)).toBe(1)
+          const stand = seatPoint(x, ry, ry, level, side),
+            seen = shinPoint(side, art[0], art[1], level, 0)
+          expect(stand[0]).toBeCloseTo(seen[0], 9)
+          expect(stand[1]).toBeCloseTo(seen[1], 9)
+        }
+      }
+    }
   })
 })
 
