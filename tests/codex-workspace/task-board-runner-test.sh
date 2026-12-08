@@ -6183,6 +6183,134 @@ test_workspace_reuse() {
   [[ "$(git -C "$third" reflog show HEAD | wc -l)" -le 1 ]] || fail 'reflog grew across reuse'
 }
 
+# BOXP-1139 (spec codex-workspace-cleanup §7): ticket-dedicated worktrees under
+# the ghq root are created only when needed, registered at the end of the run
+# that made them, offered to the ticket's next run and reclaimed after Done.
+ghq_case_runner() {
+  # Loads the runner with the fixture ghq root and evaluates $1.
+  TEST_RUNNER="${RUNNER}" bb -e "
+    (System/setProperty \"babashka.file\" \"/tmp/load-runner.bb\")
+    (load-file (System/getenv \"TEST_RUNNER\"))
+    $1"
+}
+
+test_ghq_ticket_worktree() {
+  local tmp vault state bin ghq source known out wt foreign other ws run1 run2 prompt
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  ghq="${tmp}/ghq"
+  source="${ghq}/github.com/boxp/example"
+  known="${tmp}/known"
+  out="${tmp}/out"
+  ws="${state}/workspaces"
+  run1=20200102T000000Z
+  run2=20200103T000000Z
+  mkdir -p "${bin}" "${state}/locks" "${tmp}/proc/100" "${ghq}/github.com/boxp"
+  ln -s / "${tmp}/proc/100/cwd"
+  echo '22 1 0:21 / / rw - ext4 /dev/root rw' >"${tmp}/mountinfo"
+  make_fake_gh "${bin}"
+  make_prune_source_repo "${source}"
+  git -C "${source}" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+  git -C "${source}" rev-parse HEAD >"${known}"
+  write_board "${vault}" ""
+  write_ticket "${vault}" BOXP-1201 in-progress claude-opus boxp/example
+  write_ticket "${vault}" BOXP-1202 in-progress claude-opus boxp/example
+  wt="${ghq}/github.com/boxp/example=codex-task-board-BOXP-1201"
+  foreign="${ghq}/github.com/boxp/example=codex-task-board-BOXP-1202"
+  other="${ghq}/github.com/boxp/example=feat-x"
+  export CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" CODEX_TASK_BOARD_GHQ_ROOT="${ghq}" \
+    CODEX_TASK_BOARD_PRUNE_PROC_ROOT="${tmp}/proc" CODEX_TASK_BOARD_PRUNE_MOUNTINFO="${tmp}/mountinfo" \
+    GH_FAKE_KNOWN_SHAS="${known}"
+  local OLDPATH="${PATH}"
+  PATH="${bin}:${PATH}"
+
+  # 1. Skill routes get no worktree up front; the prompt says how to make the
+  #    ticket-dedicated one under the ghq root.
+  ghq_case_runner "
+    (let [w (binding [*ghq-worktree-route?* true] (prepare-run-workspace! \"BOXP-1201\" \"${run1}\"))]
+      (assert (empty? (filter :path (:repo-worktrees w))) (pr-str w))
+      (spit \"${tmp}/prompt1\" (workspace-prompt w)))" || fail 'ghq: prepare failed'
+  [[ ! -e "${ws}/BOXP-1201/${run1}/ghq" ]] || fail 'ghq: a skill route must not get a worktree up front'
+  assert_file_contains "${tmp}/prompt1" "gwq add -b codex-task-board/BOXP-1201 '${wt}'"
+  assert_file_contains "${tmp}/prompt1" "Do not edit the shared checkouts"
+  assert_file_contains "${tmp}/prompt1" "git reset --hard origin/main$"
+  # Other routes and the off switch keep the per-run worktree.
+  ghq_case_runner "(prepare-run-workspace! \"BOXP-1202\" \"${run1}\")" || fail 'ghq: legacy prepare failed'
+  [[ -e "${ws}/BOXP-1202/${run1}/ghq/github.com/boxp/example/.git" ]] || fail 'ghq: non-skill route lost its per-run worktree'
+  CODEX_TASK_BOARD_GHQ_WORKTREE=off ghq_case_runner "(binding [*ghq-worktree-route?* true] (prepare-run-workspace! \"BOXP-1202\" \"${run2}\"))" ||
+    fail 'ghq: off prepare failed'
+  [[ -e "${ws}/BOXP-1202/${run2}/ghq/github.com/boxp/example/.git" ]] || fail 'ghq: off must restore the per-run worktree'
+
+  # 2. The agent makes the ticket worktree (what gwq add does), plus one with
+  #    another name. Only the ticket's own one is registered at the run end.
+  git -C "${source}" worktree add -q -b codex-task-board/BOXP-1201 "${wt}" HEAD
+  git -C "${source}" worktree add -q -b feat/x "${other}" HEAD
+  echo wip >"${wt}/wip.txt"
+  ghq_case_runner "(register-ghq-worktrees! \"BOXP-1201\" \"${run1}\")" || fail 'ghq: register failed'
+  assert_file_contains "${state}/ghq-worktrees/BOXP-1201.edn" ":path \"${wt}\""
+  assert_file_contains "${state}/ghq-worktrees/BOXP-1201.edn" ':branch "codex-task-board/BOXP-1201"'
+  ! grep -q 'feat' "${state}/ghq-worktrees/BOXP-1201.edn" || fail 'ghq: another name was registered'
+
+  # A matching worktree that already existed when the run started is foreign.
+  git -C "${source}" worktree add -q -b codex-task-board/BOXP-1202 "${foreign}" HEAD
+  ghq_case_runner "
+    (let [w (binding [*ghq-worktree-route?* true] (prepare-run-workspace! \"BOXP-1202\" \"20200104T000000Z\"))]
+      (spit \"${tmp}/prompt-foreign\" (workspace-prompt w)))
+    (register-ghq-worktrees! \"BOXP-1202\" \"20200104T000000Z\")" || fail 'ghq: foreign register failed'
+  [[ ! -e "${state}/ghq-worktrees/BOXP-1202.edn" ]] || fail 'ghq: a worktree that existed at the run start was registered'
+  assert_file_contains "${tmp}/prompt-foreign" "not registered to this ticket"
+  # The previous run of BOXP-1202 still holds a per-run checkout, so this run
+  # keeps the carryover (runs in progress are protected).
+  [[ -e "${ws}/BOXP-1202/20200104T000000Z/ghq/github.com/boxp/example/.git" ]] || fail 'ghq: the per-run carryover was not kept'
+
+  # 3. The next run of the ticket is offered the same worktree, untouched.
+  ghq_case_runner "
+    (let [w (binding [*ghq-worktree-route?* true] (prepare-run-workspace! \"BOXP-1201\" \"${run2}\"))]
+      (spit \"${tmp}/prompt2\" (workspace-prompt w)))" || fail 'ghq: reuse prepare failed'
+  assert_file_contains "${tmp}/prompt2" "- boxp/example -> ${wt} \\(branch codex-task-board/BOXP-1201\\)"
+  assert_file_contains "${tmp}/prompt2" "registered to this ticket by an earlier run"
+  [[ "$(cat "${wt}/wip.txt")" == wip ]] || fail 'ghq: reuse touched the worktree'
+
+  # 4. Reclaim: nothing while the ticket is open; held while dirty; removed
+  #    with its branch once done, clean and on GitHub. Others stay.
+  run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune (open) failed'
+  [[ -d "${wt}" ]] || fail 'ghq: an open ticket lost its worktree'
+  write_prune_ticket "${vault}" BOXP-1201 done 2020-01-01
+  write_prune_ticket "${vault}" BOXP-1202 done 2020-01-01
+  run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune (dirty) failed'
+  assert_file_contains "${out}" "^prune: ghq-hold ${wt} reason=uncommitted-changes"
+  [[ -d "${wt}" ]] || fail 'ghq: a dirty worktree was removed'
+  rm "${wt}/wip.txt"
+  echo lock >"${state}/locks/BOXP-1201.edn"
+  run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune (locked) failed'
+  [[ -d "${wt}" ]] || fail 'ghq: a locked ticket lost its worktree'
+  rm "${state}/locks/BOXP-1201.edn"
+  run_prune "${vault}" "${state}" --dry-run >"${out}" || fail 'ghq: prune (dry-run) failed'
+  assert_file_contains "${out}" "^prune: ghq-delete ${wt} \\(dry-run\\)$"
+  [[ -d "${wt}" ]] || fail 'ghq: dry-run removed the worktree'
+  run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune failed'
+  assert_file_contains "${out}" "^prune: ghq-delete ${wt}$"
+  [[ ! -e "${wt}" ]] || fail 'ghq: the done ticket worktree stayed'
+  ! git -C "${source}" show-ref --verify --quiet refs/heads/codex-task-board/BOXP-1201 || fail 'ghq: the pushed ticket branch stayed'
+  [[ ! -e "${state}/ghq-worktrees/BOXP-1201.edn" ]] || fail 'ghq: the registry entry stayed'
+  [[ -d "${foreign}" && -d "${other}" && -d "${source}/.git" ]] || fail 'ghq: an unregistered worktree or the source was touched'
+  git -C "${source}" show-ref --verify --quiet refs/heads/feat/x || fail 'ghq: another branch was deleted'
+
+  # 5. A registry entry that does not match what git says is held.
+  git -C "${source}" worktree add -q -b codex-task-board/BOXP-1203 "${ghq}/github.com/boxp/example=codex-task-board-BOXP-1203" HEAD
+  write_prune_ticket "${vault}" BOXP-1203 done 2020-01-01
+  printf '{:ticket "BOXP-1203" :worktrees [{:repo "boxp/example" :path "%s" :branch "codex-task-board/BOXP-1203"}]}\n' "${foreign}" \
+    >"${state}/ghq-worktrees/BOXP-1203.edn"
+  run_prune "${vault}" "${state}" >"${out}" || fail 'ghq: prune (mismatch) failed'
+  assert_file_contains "${out}" "^prune: ghq-hold ${foreign} reason=ghq-worktree-mismatch"
+  [[ -d "${foreign}" ]] || fail 'ghq: a mismatched entry was removed'
+  PATH="${OLDPATH}"
+  unset CODEX_TASK_BOARD_VAULT CODEX_TASK_BOARD_ROOT CODEX_TASK_BOARD_GHQ_ROOT CODEX_TASK_BOARD_PRUNE_PROC_ROOT \
+    CODEX_TASK_BOARD_PRUNE_MOUNTINFO GH_FAKE_KNOWN_SHAS
+}
+
 test_workspace_reuse_fallbacks() {
   local mode tmp source state bin old known reason before
   for mode in dirty untracked unpushed ignored venv nested process mount gh lock missing-lock disabled low switch; do

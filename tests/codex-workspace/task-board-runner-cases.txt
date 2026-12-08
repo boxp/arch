@@ -114,6 +114,7 @@ test_concurrent_board_update_no_lost_writes
 test_prune_workspaces
 test_workspace_reuse
 test_workspace_reuse_fallbacks
+test_ghq_ticket_worktree
 test_workspace_reuse_interplay
 test_generated_reclaim_basic
 test_generated_reclaim_studio
