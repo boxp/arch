@@ -5693,7 +5693,8 @@
   this PR but cannot be used, {:reviewer :codex :unresolved `designation-unreadable`
   :designation id} when a verified approval looks like a designation that may be
   meant for this PR but cannot be read exactly (spec rule 3.4: the caller stops,
-  never falls back to codex), or {:reviewer :codex}."
+  never falls back to codex), or {:reviewer :codex}. A :claude result still
+  needs `claude-review-session-isolated?` on the actual launch (spec rule 3.3)."
   [approvals pr-url head assignee]
   (let [pr (normalize-pr-url pr-url)
         parsed (keep (fn [{:keys [id text]}]
@@ -5712,7 +5713,8 @@
       (empty? for-pr) {:reviewer :codex}
       (empty? exact) {:reviewer :codex :not-applied "head-mismatch" :designation (:id (last for-pr))}
       (str/blank? (str assignee)) {:reviewer :codex :not-applied "implementer-unknown" :designation (:id (last exact))}
-      (claude-route? assignee) {:reviewer :codex :not-applied "implementer-is-claude" :designation (:id (last exact))}
+      ;; BOXP-1147 (spec rule 3.3): the assignee lineage no longer decides; the
+      ;; caller checks session isolation on the actual launch before running claude.
       :else {:reviewer :claude :designation (:id (last exact)) :head head})))
 
 (defn claude-review-model []
@@ -5735,6 +5737,64 @@
    "--append-system-prompt" (str "You are the independent, read-only PR gate reviewer chosen by the Owner. You did not write this change. "
                                  "Answer only with the CODEX_REVIEW_* lines the request specifies, in English, with no other text; any other text makes the review invalid.")])
 
+(def claude-review-bare-flags
+  #{"--print" "--restricted" "--strict-mcp-config" "--no-session-persistence"})
+
+(def claude-review-value-flags
+  ;; Spec rule 3.3.2: the only flags that take a value, with their allowed values.
+  {"--output-format" #(= "json" %)
+   "--tools" #(= "Read,Grep,Glob" %)
+   "--permission-mode" #(= "default" %)
+   "--model" #(boolean (re-matches #"[A-Za-z0-9][A-Za-z0-9._\[\]-]*" %))
+   "--append-system-prompt" #(and (not (str/blank? %)) (not (str/starts-with? % "-")))})
+
+(def claude-review-required-flags
+  #{"--print" "--no-session-persistence" "--restricted" "--strict-mcp-config" "--tools"})
+
+(defn claude-review-args-isolated?
+  "Spec rule 3.3.1-2 (allow-list, fail-closed): every argument after the binary is
+  an allowed flag with an allowed value, each at most once, and the required ones
+  are all there. Anything else (--resume, --continue, --session-id, --add-dir,
+  --allowedTools, --mcp-config, --settings, --flag=value, a positional) fails."
+  [args]
+  (loop [xs (seq args) seen #{}]
+    (if (empty? xs)
+      (every? seen claude-review-required-flags)
+      (let [[a v] xs]
+        (cond
+          (not (string? a)) false
+          (contains? seen a) false
+          (contains? claude-review-bare-flags a) (recur (next xs) (conj seen a))
+          (contains? claude-review-value-flags a)
+          (if (and (string? v) ((claude-review-value-flags a) v))
+            (recur (nnext xs) (conj seen a))
+            false)
+          :else false)))))
+
+(defn claude-review-session-isolated?
+  "Spec rule 3.3 (BOXP-1147): the claude launch the runner is about to start is a
+  fresh, non-persisted, read-only session in a fresh claude-review-* directory
+  directly under the run directory that holds only README.md and
+  review-history.md. False whenever any of it cannot be shown."
+  [cmd dir run-dir]
+  (try
+    (boolean
+     (and (sequential? cmd) (string? (first cmd)) (not (str/blank? (first cmd)))
+          (claude-review-args-isolated? (rest cmd))
+          (some? dir) (some? run-dir)
+          (fs/directory? dir) (not (fs/sym-link? dir))
+          (str/starts-with? (str (fs/file-name dir)) "claude-review-")
+          (= (str (fs/canonicalize (fs/parent (fs/absolutize dir)))) (str (fs/canonicalize run-dir)))
+          (every? (fn [p] (and (contains? #{"README.md" "review-history.md"} (str (fs/file-name p)))
+                               (fs/regular-file? p {:nofollow-links true})))
+                  (fs/list-dir dir))))
+    (catch Exception _ false)))
+
+(defn claude-review-implementer-lineage
+  "Spec rule 8 (BOXP-1147): the assignee lineage, kept for the audit only."
+  [assignee]
+  (if (claude-route? assignee) "claude" "other"))
+
 (defn claude-review-result-text
   "The review text of a finished `claude --print --output-format json` run, or nil
   when it did not end with a usable result (spec rule 7)."
@@ -5756,17 +5816,24 @@
         ;; approvals it read (or :unknown when the ticket could not be read), so the
         ;; designation is never lost to it.
         approvals (:owner-approvals ctx)
-        designation (review-reviewer-designation (when (sequential? approvals) approvals) pr-url head assignee)
-        claude-wanted? (and (sequential? approvals) (nil? (:unresolved designation)) (= :claude (:reviewer designation)))
+        designation0 (review-reviewer-designation (when (sequential? approvals) approvals) pr-url head assignee)
+        claude-wanted? (and (sequential? approvals) (nil? (:unresolved designation0)) (= :claude (:reviewer designation0)))
         ;; Spec rule 5 (allow-list): claude never runs in the vault bundle.
         claude-dir (when claude-wanted? (prepare-claude-review-dir! run-dir artifact-base))
+        ;; BOXP-1147 (spec rule 3.3): the same command vector is checked and launched.
+        claude-cmd (claude-review-command)
+        claude-isolated? (boolean (and claude-dir (claude-review-session-isolated? claude-cmd claude-dir run-dir)))
+        designation (if (and claude-dir (not claude-isolated?))
+                      (do (try (fs/delete-tree claude-dir) (catch Exception _ nil))
+                          {:reviewer :codex :not-applied "session-not-isolated" :designation (:designation designation0)})
+                      designation0)
         ;; Fail-closed (rule 10): the designation cannot be told, or the designated
         ;; claude review has no place to run. Neither runs codex in its place.
         designation-unresolved (cond
                                  (= :unknown approvals) "approvals-unreadable"
-                                 (:unresolved designation) (:unresolved designation)
+                                 (:unresolved designation0) (:unresolved designation0)
                                  (and claude-wanted? (nil? claude-dir)) "claude-review-dir-unavailable")
-        claude? (and (nil? designation-unresolved) claude-wanted? (some? claude-dir))
+        claude? (and (nil? designation-unresolved) claude-wanted? (some? claude-dir) claude-isolated?)
         review-dir (if claude? claude-dir (:dir ctx))
         context-note (when-not (or (:error ctx) claude?)
                        (str " review context: " (count (:refs ctx)) " reference(s) provided, "
@@ -5813,7 +5880,7 @@
         proc (cond
                designation-unresolved nil
                undeliverable? nil
-               claude? @(p/process (claude-review-command)
+               claude? @(p/process claude-cmd
                                    ;; The diff is the change under review and is sent as is;
                                    ;; the rest holds no vault text (defence in depth only).
                                    {:in (str (withhold-owner-reply-refs (subs prompt 0 (- (count prompt) (count diff)))) diff)
@@ -5958,9 +6025,12 @@
 
       ;; BOXP-1143 (spec rules 4 and 8): who reviewed under which designation.
       claude?
-      (-> (assoc :reviewer {:agent "claude" :designation (:designation designation) :head head})
+      (-> (assoc :reviewer {:agent "claude" :designation (:designation designation) :head head
+                            :implementer-lineage (claude-review-implementer-lineage assignee)
+                            :isolation "session"})
           (update :message #(str "reviewer claude (本人指定 " (:designation designation) ", head "
-                                 (subs head 0 12) "): " %)))
+                                 (subs head 0 12) ", implementer " (claude-review-implementer-lineage assignee)
+                                 ", isolation session): " %)))
 
       (:not-applied designation)
       (assoc :reviewer-designation (select-keys designation [:not-applied :designation]))
