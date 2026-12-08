@@ -46,9 +46,9 @@
     (is (= {:reviewer :codex :not-applied "head-mismatch" :designation "CD-01"} (decide designated pr nil "codex"))))
   (testing "example 6: a designation for another PR is unrelated"
     (is (= {:reviewer :codex} (decide designated other-pr head0 "codex"))))
-  (testing "example 7: a Claude assignee does not review its own work"
+  (testing "example 7 (BOXP-1147): the assignee lineage no longer decides; session isolation is checked at launch"
     (doseq [a ["claude" "claude-opus" "claude-fable" "fable" "fable-x"]]
-      (is (= {:reviewer :codex :not-applied "implementer-is-claude" :designation "CD-01"} (decide designated pr head0 a)) a)))
+      (is (= {:reviewer :claude :designation "CD-01" :head head0} (decide designated pr head0 a)) a)))
   (testing "rule 3.3: an unknown assignee cannot be shown independent"
     (doseq [a [nil ""]]
       (is (= {:reviewer :codex :not-applied "implementer-unknown" :designation "CD-01"} (decide designated pr head0 a)))))
@@ -87,7 +87,7 @@
 (defn fake-review!
   "Runs the gate's review step. `ticket` is the ticket text the approvals come
   from; `claude-out` is [exit stdout] of the fake claude; codex always returns clean."
-  [ticket assignee claude-out & [{:keys [head ctx codex-out] :or {head head0 codex-out clean}}]]
+  [ticket assignee claude-out & [{:keys [head ctx codex-out codex-exit] :or {head head0 codex-out clean codex-exit 0}}]]
   (let [run (doto (fs/path (fs/create-temp-dir) "BOXP-1" "run") fs/create-dirs)
         ctx-dir (str (doto (fs/path (fs/create-temp-dir) "bundle") fs/create-dirs))
         calls (atom [])]
@@ -109,7 +109,7 @@
                                   (delay {:exit exit :out out :err secret-text}))
                                 (let [out-path (second (drop-while #(not= "--output-last-message" %) cmd))]
                                   (spit out-path codex-out)
-                                  (delay {:exit 0 :out "" :err ""}))))]
+                                  (delay {:exit codex-exit :out "" :err ""}))))]
       {:result (run-codex-review-with-rerun! (str run) pr {:ticket-id "BOXP-1" :head head0 :assignee assignee})
        :calls @calls :ctx-dir ctx-dir})))
 
@@ -131,7 +131,7 @@
       (is (true? (:ok? r)))
       (is (empty? (codex-calls calls)) "rule 5: codex is not run in the same gate")
       (is (= 1 (count (claude-calls calls))))
-      (is (= {:agent "claude" :designation "CD-01" :head head0} (:reviewer r)))
+      (is (= {:agent "claude" :designation "CD-01" :head head0 :implementer-lineage "other" :isolation "session"} (:reviewer r)))
       (is (str/includes? (:message r) "reviewer claude"))
       (is (str/includes? (:message r) "CD-01"))
       (testing "rule 5: a fresh read-only session in its own directory, never the vault bundle"
@@ -184,13 +184,14 @@
       (is (empty? (claude-calls calls)))
       (is (= 1 (count (codex-calls calls))))
       (is (= {:not-applied "head-mismatch" :designation "CD-01"} (:reviewer-designation r)))))
-  (testing "example 7: a Claude assignee -> codex, reason recorded"
-    (let [{r :result calls :calls} (fake-review! designated "claude-opus" [0 (claude-json clean)])]
+  (testing "example 7 (BOXP-1147): an unknown assignee -> codex, reason recorded"
+    (let [{r :result calls :calls} (fake-review! designated "" [0 (claude-json clean)])]
       (is (empty? (claude-calls calls)))
-      (is (= {:not-applied "implementer-is-claude" :designation "CD-01"} (:reviewer-designation r)))))
+      (is (= 1 (count (codex-calls calls))))
+      (is (= {:not-applied "implementer-unknown" :designation "CD-01"} (:reviewer-designation r)))))
   (testing "persisted fields keep the reviewer record (structured only)"
     (let [{r :result} (fake-review! designated "codex" [0 (claude-json clean)])]
-      (is (= {:agent "claude" :designation "CD-01" :head head0} (:reviewer (persisted-review-gate r)))))))
+      (is (= {:agent "claude" :designation "CD-01" :head head0 :implementer-lineage "other" :isolation "session"} (:reviewer (persisted-review-gate r)))))))
 
 (deftest bundle-failure-keeps-the-designation
   (testing "rule 10: a failed bundle keeps the designation; claude (which never uses the bundle) still reviews, codex does not"
@@ -324,7 +325,7 @@
         (is (= 1 (count (claude-calls calls))))
         (is (empty? (codex-calls calls)) "no switch to codex")
         (is (= 1 (get-in r [:unverified :count])))
-        (is (= {:agent "claude" :designation "CD-01" :head head0} (:reviewer r)))
+        (is (= {:agent "claude" :designation "CD-01" :head head0 :implementer-lineage "other" :isolation "session"} (:reviewer r)))
         (is (= "claude-review-command-error" (:category d)))
         (is (str/includes? (:detail d) "could not confirm"))
         (is (= "blocked" (final-status :implement "continue" 0 r))))))
@@ -355,6 +356,96 @@
       (is (empty? (claude-calls calls)))
       (is (true? (:ok? r)))
       (is (= 1 (count (:pass-notes r)))))))
+
+(def isolated-cmd
+  ["claude" "--print" "--output-format" "json" "--model" "claude-opus-5-5" "--tools" "Read,Grep,Glob"
+   "--restricted" "--strict-mcp-config" "--no-session-persistence" "--permission-mode" "default"
+   "--append-system-prompt" "You are the reviewer."])
+
+(defn review-dir-in [run & files]
+  (let [d (doto (fs/path run "claude-review-project-9") fs/create-dirs)]
+    (doseq [f files] (spit (str (fs/path d f)) "x"))
+    (str d)))
+
+(defn without [cmd & flags] (vec (remove (set flags) cmd)))
+(defn with-value [cmd flag v] (assoc cmd (inc (.indexOf cmd flag)) v))
+
+(deftest session-isolation
+  (let [run (str (doto (fs/path (fs/create-temp-dir) "BOXP-1" "run") fs/create-dirs))
+        dir (review-dir-in run "README.md" "review-history.md")]
+    (testing "rule 3.3: the launch the runner builds is isolated"
+      (is (true? (claude-review-session-isolated? isolated-cmd dir run)))
+      (is (true? (claude-review-session-isolated? (claude-review-command) dir run)) "the real command satisfies conditions 1-2"))
+    (testing "example 21: any flag outside the allow-list, a missing required flag or a wrong value -> not isolated"
+      (doseq [cmd [(conj isolated-cmd "--resume" "x") (conj isolated-cmd "-r" "x") (conj isolated-cmd "--continue") (conj isolated-cmd "-c")
+                   (conj isolated-cmd "--session-id" "x") (conj isolated-cmd "--fork-session") (conj isolated-cmd "--add-dir" "/")
+                   (conj isolated-cmd "--allowedTools" "Bash") (conj isolated-cmd "--allowed-tools" "Bash") (conj isolated-cmd "--mcp-config" "m.json")
+                   (conj isolated-cmd "--settings" "s.json") (conj isolated-cmd "--dangerously-skip-permissions") (conj isolated-cmd "--plugin-dir" "p")
+                   (conj isolated-cmd "--tools=Read") (conj isolated-cmd "--print") (conj isolated-cmd "extra-positional")
+                   (with-value isolated-cmd "--permission-mode" "bypassPermissions")
+                   (with-value isolated-cmd "--tools" "Read,Grep,Glob,Bash") (with-value isolated-cmd "--tools" "default")
+                   (with-value isolated-cmd "--output-format" "stream-json") (with-value isolated-cmd "--model" "--resume")
+                   (without isolated-cmd "--restricted") (without isolated-cmd "--strict-mcp-config")
+                   (without isolated-cmd "--no-session-persistence") (without isolated-cmd "--print")
+                   (vec (butlast isolated-cmd)) [] nil]]
+        (is (false? (claude-review-session-isolated? cmd dir run)) (pr-str cmd))))
+    (testing "example 21: the working directory must be a fresh claude-review-* directly under the run directory"
+      (is (false? (claude-review-session-isolated? isolated-cmd nil run)))
+      (is (false? (claude-review-session-isolated? isolated-cmd (str (doto (fs/path run "review-context-x") fs/create-dirs)) run)))
+      (is (false? (claude-review-session-isolated? isolated-cmd (str (doto (fs/path run "nested" "claude-review-project-9") fs/create-dirs)) run)))
+      (is (false? (claude-review-session-isolated? isolated-cmd (str (fs/path run "claude-review-missing")) run)))
+      (is (false? (claude-review-session-isolated? isolated-cmd (review-dir-in run "README.md" "manifest.md") run)))
+      (is (false? (claude-review-session-isolated? isolated-cmd dir nil))))))
+
+(deftest same-lineage-designation
+  (testing "example 20: a Claude assignee with an isolated launch -> one claude review, no codex, lineage recorded"
+    (doseq [[a lineage] [["claude-opus" "claude"] ["fable" "claude"] ["codex" "other"]]]
+      (let [{r :result calls :calls} (fake-review! designated a [0 (claude-json clean)])]
+        (is (true? (:ok? r)) a)
+        (is (= 1 (count (claude-calls calls))) a)
+        (is (empty? (codex-calls calls)) a)
+        (is (= {:agent "claude" :designation "CD-01" :head head0 :implementer-lineage lineage :isolation "session"} (:reviewer r)) a)
+        (is (str/includes? (:message r) (str "implementer " lineage)) a)
+        (is (str/includes? (:message r) "isolation session") a)
+        (is (= lineage (get-in (pr-gate-diagnostic (assoc r :ok? false :gate :codex-review :failure-kind :findings)) [:reviewer :implementer-lineage])) a))))
+  (testing "example 20 + rule 6: a Claude assignee does not change the judgment (P1 -> findings, no result -> stop)"
+    (is (= :findings (:failure-kind (:result (fake-review! designated "claude-opus" [0 (claude-json p1)])))))
+    (let [{r :result calls :calls} (fake-review! designated "claude-opus" [1 ""])]
+      (is (= "claude_review_failed" (:review-failure-code r)))
+      (is (empty? (codex-calls calls)))))
+  (testing "example 21: a launch that is not isolated -> codex once, claude never, session-not-isolated recorded"
+    (doseq [a ["claude-opus" "codex"]
+            bad [["--resume" "x"] ["--add-dir" "/"] ["--dangerously-skip-permissions"]]]
+      (let [real claude-review-command]
+        (with-redefs [claude-review-command (fn [] (into (real) bad))]
+          (let [{r :result calls :calls} (fake-review! designated a [0 (claude-json clean)])]
+            (is (true? (:ok? r)) [a bad])
+            (is (empty? (claude-calls calls)) [a bad])
+            (is (= 1 (count (codex-calls calls))) [a bad])
+            (is (nil? (:reviewer r)))
+            (is (= {:not-applied "session-not-isolated" :designation "CD-01"} (:reviewer-designation r)) [a bad])
+            (is (= {:not-applied "session-not-isolated" :designation "CD-01"} (:reviewer-designation (persisted-review-gate r)))))))))
+  (testing "example 21: a working directory that is not isolated -> codex, session-not-isolated"
+    (with-redefs [prepare-claude-review-dir! (fn [run-dir _] (str (doto (fs/path run-dir "elsewhere") fs/create-dirs)))]
+      (let [{r :result calls :calls} (fake-review! designated "claude-opus" [0 (claude-json clean)])]
+        (is (empty? (claude-calls calls)))
+        (is (= 1 (count (codex-calls calls))))
+        (is (= "session-not-isolated" (get-in r [:reviewer-designation :not-applied]))))))
+  (testing "example 22: a Claude assignee, codex refused and no designation -> stop, never switched to claude"
+    (with-redefs [codex-review-failure (fn [_] {:code "cyber_policy" :class :provider-refusal})]
+      (let [{r :result calls :calls} (fake-review! base-ticket "claude-opus" [0 (claude-json clean)] {:codex-exit 1})]
+        (is (false? (:ok? r)))
+        (is (= "cyber_policy" (:review-failure-code r)))
+        (is (empty? (claude-calls calls)))
+        (is (pos? (count (codex-calls calls)))))))
+  (testing "example 22: with a designation and a Claude assignee the claude request is still the allow-list only"
+    (let [t (add-condition designated "制約" "secret-constraint-text" "claude-opus")
+          {calls :calls} (fake-review! t "claude-opus" [0 (claude-json clean)])
+          in (str (:in (:opts (first (claude-calls calls)))))]
+      (is (str/includes? in "TASK CONTEXT: not provided"))
+      (is (not (str/includes? in "secret-constraint-text")))
+      (is (not (str/includes? in "cyber")))
+      (is (not (str/includes? in "# BOXP-1"))))))
 
 (deftest gate-level
   (testing "rule 8: the gate keeps which PR claude reviewed; example 11: no designation, no switch"
