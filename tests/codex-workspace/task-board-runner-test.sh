@@ -4618,7 +4618,6 @@ test_prune_respects_board_lane() {
   assert_file_contains "${out}" '^prune: summary deleted=0 stale-deleted=0 held=0 skipped=2 .* skipped-detail=board-unreadable:2( reclaimed-est-bytes=[0-9]+ held-bytes=[0-9]+)?$'
 }
 
-
 # BOXP-1136: a card in the board's Archive lane that is checked and
 # status::done settles the ticket like a Done card (spec codex-workspace-cleanup §6).
 test_prune_archive_done_cards() {
@@ -4660,9 +4659,9 @@ test_prune_archive_done_cards() {
 CARDS
   for t in BOXP-1201 BOXP-1202 BOXP-1203 BOXP-1204 BOXP-1205 BOXP-1206 BOXP-1207; do
     if [[ "${t}" == BOXP-1205 ]]; then
-      write_prune_ticket "${vault}" "${t}" done "$(date -u +%Y-%m-%d)"
+      write_prune_ticket "${vault}" "${t}" "done" "$(date -u +%Y-%m-%d)"
     else
-      write_prune_ticket "${vault}" "${t}" done 2020-01-01
+      write_prune_ticket "${vault}" "${t}" "done" 2020-01-01
     fi
     add_prune_run "${state}" "${source}" "${t}" "${r1}" >/dev/null
     add_prune_run "${state}" "${source}" "${t}" "${r2}" >/dev/null
@@ -4696,8 +4695,8 @@ CARDS
   # Shared parent: an owned clone in an Archive run with another run's worktree
   # registered is kept; the Done lane keeps its old behaviour.
   printf '%s\n' '- [x] [[Tickets/BOXP-1208|BOXP-1208: archived parent]] #ticket status::done' >>"${board}"
-  write_prune_ticket "${vault}" BOXP-1208 done 2020-01-01
-  write_prune_ticket "${vault}" BOXP-1209 in-progress 2020-01-01
+  write_prune_ticket "${vault}" BOXP-1208 "done" 2020-01-01
+  write_prune_ticket "${vault}" BOXP-1209 "in-progress" 2020-01-01
   parent="${ws}/BOXP-1208/${r1}/ghq/github.com/boxp/example"
   mkdir -p "$(dirname "${parent}")"
   git clone -q "${source}" "${parent}"
@@ -4718,7 +4717,7 @@ CARDS
 
   # Reference target: another run's clone borrowing objects through alternates.
   printf '%s\n' '- [x] [[Tickets/BOXP-1210|BOXP-1210: archived referenced]] #ticket status::done' >>"${board}"
-  write_prune_ticket "${vault}" BOXP-1210 done 2020-01-01
+  write_prune_ticket "${vault}" BOXP-1210 "done" 2020-01-01
   parent="${ws}/BOXP-1210/${r1}/ghq/github.com/boxp/example"
   mkdir -p "$(dirname "${parent}")"
   git clone -q "${source}" "${parent}"
@@ -4735,7 +4734,7 @@ CARDS
   # A Done-lane ticket keeps today's behaviour: no shared-parent check.
   printf '%s\n' '- [x] [[Tickets/BOXP-1211|BOXP-1211: done parent]] #ticket status::done' >"${tmp}/done-card"
   sed -i "/^## Done\$/r ${tmp}/done-card" "${board}"
-  write_prune_ticket "${vault}" BOXP-1211 done 2020-01-01
+  write_prune_ticket "${vault}" BOXP-1211 "done" 2020-01-01
   parent="${ws}/BOXP-1211/${r1}/ghq/github.com/boxp/example"
   mkdir -p "$(dirname "${parent}")"
   git clone -q "${source}" "${parent}"
