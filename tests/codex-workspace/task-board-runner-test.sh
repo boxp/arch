@@ -4646,7 +4646,7 @@ test_prune_respects_board_lane() {
 # BOXP-1136: a card in the board's Archive lane that is checked and
 # status::done settles the ticket like a Done card (spec codex-workspace-cleanup §6).
 test_prune_archive_done_cards() {
-  local tmp vault state bin source known out ws r1 r2 r3 t board co parent wt ref
+  local tmp vault state bin source known out ws r1 r2 r3 t board co parent wt
   tmp="$(mktemp -d)"
   vault="${tmp}/vault"
   state="${tmp}/state"
@@ -4740,7 +4740,7 @@ CARDS
   }
   write_prune_ticket "${vault}" BOXP-1209 "in-progress" 2020-01-01
   # A clone with a .git directory that is a shared parent.
-  local p1208 p1210 p1213 p1214 p1215 p1216 p1217 p1218 recent
+  local p1208 p1210 p1214 p1215 p1216 p1217 recent
   p1208="$(new_archive_parent BOXP-1208)"
   wt="${ws}/BOXP-1209/${r1}/ghq/github.com/boxp/example"
   mkdir -p "$(dirname "${wt}")"
@@ -4749,7 +4749,7 @@ CARDS
   p1210="$(new_archive_parent BOXP-1210)"
   git clone -q --shared "${p1210}" "${ws}/BOXP-1209/${r2}/ghq/github.com/boxp/example"
   # Nothing borrows yet: a .git directory alone keeps the run.
-  p1213="$(new_archive_parent BOXP-1213)"
+  new_archive_parent BOXP-1213 >/dev/null
   # A checkout whose .git file points at a Git directory inside the run.
   new_archive_ticket BOXP-1214
   p1214="${ws}/BOXP-1214/${r1}/ghq/github.com/boxp/example"
@@ -4773,7 +4773,7 @@ CARDS
   mkdir -p "$(dirname "${p1217}")"
   git clone -q --bare "${source}" "${p1217}"
   # Closed today: old runs go through the stale path and are kept the same way.
-  p1218="$(new_archive_parent BOXP-1218 "$(date -u +%Y-%m-%d)")"
+  new_archive_parent BOXP-1218 "$(date -u +%Y-%m-%d)" >/dev/null
   add_prune_run "${state}" "${source}" BOXP-1218 "${r2}" >/dev/null
   add_prune_run "${state}" "${source}" BOXP-1218 "${r3}" >/dev/null
   # A run without any Git: deleted.
