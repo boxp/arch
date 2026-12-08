@@ -444,3 +444,14 @@ describe('段 3: 使った道具の表示と書き込みの確認', () => {
     expect(approvalHeading('patch')).toBe('ノートを書き換えます。前と後を確かめてください')
   })
 })
+
+describe('段 3: 読み込み直した後の返事待ち（確認のカードを出し直す）', () => {
+  it('adopt: 返事待ちの依頼を BFF から見つけたら、送らずに返事待ちへ（止める・確認のカードを出せる）', () => {
+    const idle = { open: true, phase: 'idle' as const, epoch: 2 }
+    expect(consultStep(idle, { type: 'adopt' })).toEqual({ state: { ...idle, phase: 'sending' }, send: false })
+    const sending = { ...idle, phase: 'sending' as const }
+    expect(consultStep(sending, { type: 'adopt' })).toEqual({ state: sending, send: false })
+    const changed = { ...idle, phase: 'changed' as const }
+    expect(consultStep(changed, { type: 'adopt' })).toEqual({ state: changed, send: false })
+  })
+})

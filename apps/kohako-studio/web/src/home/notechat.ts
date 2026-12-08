@@ -10,7 +10,7 @@ import type { NotePreview } from './notepreview'
 export type ConsultState = { open: boolean; phase: 'idle' | 'sending' | 'changed'; epoch: number }
 export type ConsultEvent =
   | { type: 'open' | 'quote' | 'close' | 'unquote' | 'type' | 'suggest' | 'select' | 'navigate' | 'reload' | 'tick' }
-  | { type: 'reset' | 'abandon' }
+  | { type: 'reset' | 'abandon' | 'adopt' }
   | { type: 'reply' | 'failed' | 'changed'; epoch: number }
   | { type: 'send'; hasText: boolean; busy: boolean }
   | { type: 'resend'; busy: boolean }
@@ -42,6 +42,9 @@ export function consultStep(s: ConsultState, e: ConsultEvent): { state: ConsultS
       return s.phase === 'changed' ? { state: { ...s, phase: 'idle' }, send: false } : keep
     case 'reset':
       return s.phase === 'idle' ? { state: { ...s, epoch: s.epoch + 1 }, send: false } : keep
+    case 'adopt':
+      // 段 3: 読み込み直した後、BFF に返事待ちの依頼があれば送らずに返事待ちへ（止める・確認のカードを出すため）。
+      return s.phase === 'idle' ? { state: { ...s, phase: 'sending' }, send: false } : keep
     default:
       return keep
   }
@@ -635,6 +638,13 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
         delivered: (r.data.delivered as Thread['delivered']) ?? null,
       }
     else thread = { messages: [], busy: false, delivered: null }
+    // 段 3: 読み込み直した後も、返事待ちの依頼を照会し直す（確認のカード・止めるを出し直す）。
+    const last = thread.messages.at(-1)
+    if (!pending && last?.status === 'pending' && st.open && st.phase === 'idle') {
+      step({ type: 'adopt' })
+      pending = { requestId: last.requestId, path: want, nav, epoch: st.epoch }
+      void poll(last.requestId, st.epoch)
+    }
     render()
   }
   /** 描いた見出し（本文の中）。 */

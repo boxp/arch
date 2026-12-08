@@ -361,8 +361,15 @@ export function createNoteChat(deps: {
     if (!a) return 'stale' as const
     r.approval = undefined
     answered.add(a.key)
+    const before = r.approvalResult
     r.approvalResult = choice === 'deny' || r.approvalResult === 'deny' ? 'deny' : 'once'
     const s = await deps.hermes.approve(a.runId, choice, a.promptId, a.generation)
+    // 届いたか分からない時は、同じ確認を残してもう一度答えられるようにする（止めている途中・次の求めが来た後は残さない）。
+    if (s === 'unknown' && r.message.status === 'pending' && !r.cancelRequested && !r.approval) {
+      answered.delete(a.key)
+      r.approval = a
+      r.approvalResult = before
+    }
     return s === 'ok' ? ('ok' as const) : s === 'not_pending' ? ('stale' as const) : ('unknown' as const)
   }
 

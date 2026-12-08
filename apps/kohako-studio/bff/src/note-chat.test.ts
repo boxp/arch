@@ -914,3 +914,28 @@ describe('段 3: Hermes の道具と承認の中継', () => {
     expect(t.c.get('req-00000001')).toMatchObject({ status: 'failed', error: 'cancelled' })
   })
 })
+
+describe('段 3: 答えが届いたか分からない時', () => {
+  it('approve が unknown なら確認を残し（同じ id）、もう一度答えられる', async () => {
+    const t = pendingChat()
+    await t.c.submit(msg())
+    await settle()
+    t.f.approval(writeApproval())
+    const id = (t.c.get('req-00000001') as { approval?: { approvalId: string } }).approval?.approvalId ?? ''
+    vi.mocked(t.f.hermes.approve).mockImplementationOnce(async (...a: unknown[]) => {
+      t.f.approves.push(a)
+      return 'unknown'
+    })
+    expect(await t.c.approve('req-00000001', { approvalId: id, choice: 'once' })).toBe('unknown')
+    expect(t.c.get('req-00000001')).toMatchObject({ approval: { approvalId: id } })
+    // 照会がまだ同じ求めを返しても、出したまま
+    t.f.approval(writeApproval())
+    expect(t.c.get('req-00000001')).toMatchObject({ approval: { approvalId: id } })
+    expect(await t.c.approve('req-00000001', { approvalId: id, choice: 'deny' })).toBe('ok')
+    expect(t.f.approves).toEqual([
+      ['run-1', 'once', 'p1', 3],
+      ['run-1', 'deny', 'p1', 3],
+    ])
+    expect(t.c.get('req-00000001')).not.toHaveProperty('approval')
+  })
+})
