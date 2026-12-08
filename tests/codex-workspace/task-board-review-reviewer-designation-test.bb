@@ -74,7 +74,7 @@
 (defn fake-review!
   "Runs the gate's review step. `ticket` is the ticket text the approvals come
   from; `claude-out` is [exit stdout] of the fake claude; codex always returns clean."
-  [ticket assignee claude-out & [{:keys [head] :or {head head0}}]]
+  [ticket assignee claude-out & [{:keys [head ctx] :or {head head0}}]]
   (let [run (doto (fs/path (fs/create-temp-dir) "BOXP-1" "run") fs/create-dirs)
         ctx-dir (str (doto (fs/path (fs/create-temp-dir) "bundle") fs/create-dirs))
         calls (atom [])]
@@ -85,9 +85,10 @@
                                   :else (throw (ex-info (str "unexpected command " cmd) {}))))
                   review-diff-at-head (fn [_ _ _] {:diff "diff --git a/x b/x\n+changed\n" :head head})
                   build-review-context! (fn [_ ticket-id url urls]
+                                          (or ctx
                                           {:dir ctx-dir :ticket-id ticket-id :core "# BOXP-1" :pr-url url
                                            :pr-urls (vec urls) :refs [] :unavailable []
-                                           :owner-approvals (review-owner-approvals ticket)})
+                                           :owner-approvals (review-owner-approvals ticket)}))
                   p/process (fn [cmd opts]
                               (swap! calls conj {:cmd cmd :opts opts})
                               (if (str/includes? (str (first cmd)) "claude")
@@ -126,6 +127,8 @@
         (is (some #{"--no-session-persistence"} cmd))
         (is (some #{"--strict-mcp-config"} cmd))
         (is (= "Read,Grep,Glob" (second (drop-while #(not= "--tools" %) cmd))))
+        (is (some #{"--restricted"} cmd) "rule 5: the file tools stay inside the bundle")
+        (is (not-any? #{"--allowedTools" "--allowed-tools" "--add-dir"} cmd) "rule 5: no path-free allow rule or extra directory")
         (is (= "claude-opus-5-5" (second (drop-while #(not= "--model" %) cmd))))
         (is (not-any? #(str/includes? % "dangerously") cmd))
         (is (not-any? #{"--resume" "--continue" "-c" "-r"} cmd))
@@ -169,6 +172,52 @@
   (testing "persisted fields keep the reviewer record (structured only)"
     (let [{r :result} (fake-review! designated "codex" [0 (claude-json clean)])]
       (is (= {:agent "claude" :designation "CD-01" :head head0} (:reviewer (persisted-review-gate r)))))))
+
+(deftest bundle-failure-keeps-the-designation
+  (testing "rule 10: a failed bundle with a designation for this head stops; neither claude nor codex runs"
+    (let [{r :result calls :calls} (fake-review! designated "codex" [0 (claude-json clean)]
+                                                 {:ctx {:error "build-failed" :owner-approvals (review-owner-approvals designated)}})
+          d (pr-gate-diagnostic r)]
+      (is (empty? (claude-calls calls)))
+      (is (empty? (codex-calls calls)))
+      (is (false? (:ok? r)))
+      (is (= :command-error (:failure-kind r)))
+      (is (= "reviewer_designation_unresolved" (:review-failure-code r)))
+      (is (= :owner (:review-failure-class r)))
+      (is (false? (:retryable? r)))
+      (is (= "claude-review-command-error" (:category d)))
+      (is (= "blocked" (final-status :implement "continue" 0 r)))))
+  (testing "rule 10: approvals unreadable (failure before the ticket was read) stops too"
+    (let [{r :result calls :calls} (fake-review! base-ticket "codex" [0 (claude-json clean)]
+                                                 {:ctx {:error "build-failed" :owner-approvals :unknown}})]
+      (is (empty? (claude-calls calls)))
+      (is (empty? (codex-calls calls)))
+      (is (= "reviewer_designation_unresolved" (:review-failure-code r)))))
+  (testing "rule 10: a failed bundle without any designation keeps the previous codex review"
+    (let [{r :result calls :calls} (fake-review! base-ticket "codex" [0 (claude-json clean)]
+                                                 {:ctx {:error "build-failed" :owner-approvals []}})]
+      (is (true? (:ok? r)))
+      (is (= 1 (count (codex-calls calls))))
+      (is (empty? (claude-calls calls)))))
+  (testing "rule 10: a designation for an old head under a failed bundle -> codex as rule 4"
+    (let [{r :result calls :calls} (fake-review! designated "codex" [0 (claude-json clean)]
+                                                 {:head old-head :ctx {:error "build-failed" :owner-approvals (review-owner-approvals designated)}})]
+      (is (= 1 (count (codex-calls calls))))
+      (is (empty? (claude-calls calls)))))
+  (testing "build-review-context! keeps the approvals it read when copying fails"
+    (let [dir (fs/create-temp-dir)
+          t (fs/path dir "BOXP-1.md")
+          run (str (doto (fs/path dir "run") fs/create-dirs))]
+      (spit (str t) designated)
+      (with-redefs [ticket-path (fn [_] t)
+                    review-context-write! (fn [& _] (throw (ex-info "ref moved" {})))]
+        (let [ctx (build-review-context! run "BOXP-1" pr [pr])]
+          (is (= "build-failed" (:error ctx)))
+          (is (= "CD-01" (:id (first (:owner-approvals ctx)))))))
+      (with-redefs [ticket-path (fn [_] t)
+                    slurp (fn [& _] (throw (ex-info "unreadable" {})))]
+        (let [ctx (build-review-context! run "BOXP-1" pr [pr])]
+          (is (= {:error "build-failed" :owner-approvals :unknown} ctx)))))))
 
 (deftest gate-level
   (testing "rule 8: the gate keeps which PR claude reviewed; example 11: no designation, no switch"

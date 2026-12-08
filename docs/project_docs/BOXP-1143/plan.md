@@ -1,15 +1,16 @@
 # BOXP-1143: 本人が PR 単位で Claude を正式な独立レビュアーに指定できるようにする — 計画
 
-現行仕様: Obsidian vault `Projects/task-board-review-reviewer-designation/spec.md`（規則 1〜9・例 1〜11）
+現行仕様: Obsidian vault `Projects/task-board-review-reviewer-designation/spec.md`（規則 1〜10・例 1〜13）
 
 ## 方針
 
 - 既定の必須レビューは Codex のまま。runner は自分で切り替えない（Codex の拒否後の自動切替・再送もしない）。
 - 本人の指定は、票の Conditions の【承認】（既存の Owner 経路・本人返信つき・封印・未取消の検証 `review-owner-approvals`）で、本文先頭 `独立レビュアー: claude <PR URL> <40桁 head>` のものだけ。
 - 適用は「PR 一致・head が CI/mergeability を判定した版と完全一致・run の担当が Claude 系でない」のときだけ。それ以外は既定 Codex（使わなかった理由を記録）。
-- Claude は新しい `claude --print` セッション、`Read,Grep,Glob` のみ・MCP なし・セッション保存なし・資料束ディレクトリ内。依頼文は Codex と同じ runner 生成の文面。
+- Claude は新しい `claude --print` セッション、`Read,Grep,Glob` のみ・MCP なし・セッション保存なし・`--restricted` で資料束ディレクトリ内に読み取りを閉じる（パスの無い許可規則・追加ディレクトリは渡さない）。依頼文は Codex と同じ runner 生成の文面。
 - 判定・止める基準・head 一致・CI・予算は既存のまま。Claude が結果を返さなければ `claude_review_failed`（再実行・切替なし、本人待ち）。
 - gate 結果・run summary・pr-gate-diagnostic に `{:agent "claude" :designation "CD-NN" :head SHA}` を残す。
+- 資料束の作成が失敗しても読めた承認は保持する。この head への指定があるのに資料束が無い、または票を読めず指定の有無が分からないときは、Claude も Codex も走らせず `reviewer_designation_unresolved` で止める（fail-closed）。
 
 ## 手順
 

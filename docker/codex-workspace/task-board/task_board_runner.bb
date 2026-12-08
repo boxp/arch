@@ -2415,7 +2415,7 @@
                                  :invalid-output "codex-review-invalid-output"
                                  ;; BOXP-1141 (spec rule 6)
                                  (case (:review-failure-class review-gate)
-                                   :owner (if (= "claude_review_failed" (:review-failure-code review-gate))
+                                   :owner (if (#{"claude_review_failed" "reviewer_designation_unresolved"} (:review-failure-code review-gate))
                                             "claude-review-command-error" "codex-review-command-error")
                                    :transient "codex-review-transient-error"
                                    :provider-refusal "codex-review-provider-refusal"
@@ -2442,7 +2442,12 @@
                                                         "(2) an alternative regular review route the Owner approved (for this head only: an Owner 【承認】 in Conditions starting with \"独立レビュアー: claude <PR URL> <head SHA>\"); or (3) an upstream fix of the false positive.")
                                  :input-too-large (str "Codex review could not start: the PR diff exceeds the review input limit (" (:review-failure-code review-gate) "). This is not a finding and not a pass. "
                                                        "Make the diff smaller in a legitimate way (split the PR, keep generated or vendored files out of the diff) so every change is still reviewed, then return TASK_BOARD_RESULT: continue with the PR URL(s).")
-                                 (if (= "claude_review_failed" (:review-failure-code review-gate))
+                                 (case (:review-failure-code review-gate)
+                                   ;; BOXP-1143 (spec rule 10)
+                                   "reviewer_designation_unresolved"
+                                   (str "The PR gate could not settle whether the Owner designated claude as the reviewer of this head (the ticket or its review context could not be read). "
+                                        "No review was run and codex was not run in its place; this is not a finding and not a pass. The Owner checks the ticket and re-runs the gate.")
+                                   "claude_review_failed"
                                    ;; BOXP-1143 (spec rule 7)
                                    (str "The Owner-designated claude review (" (get-in review-gate [:reviewer :designation]) ") ended without a usable result. This is not a finding and not a pass; it was not re-run and the gate did not switch to codex. "
                                         "The Owner decides the next step (designate again for the current head, or withdraw the designation so the default codex review runs).")
@@ -4982,16 +4987,21 @@
 
 (defn build-review-context!
   "Write the review context bundle for `pr-url` into the run directory.
-  Returns {:dir :core :refs :unavailable :pr-urls} or {:error reason}; never throws."
+  Returns {:dir :core :refs :unavailable :pr-urls} or {:error reason}; never throws.
+  BOXP-1143: :owner-approvals is also kept on a build failure once the ticket was
+  read, and is :unknown when the failure came before that, so a failed bundle
+  never hides an Owner reviewer designation (the caller stops instead)."
   [run-dir ticket-id pr-url pr-urls]
+  (let [approvals (volatile! :unknown)]
   (try
     (cond
-      (str/blank? (str ticket-id)) {:error "ticket-unknown"}
-      (not (fs/regular-file? (ticket-path ticket-id))) {:error "ticket-not-found"}
+      (str/blank? (str ticket-id)) {:error "ticket-unknown" :owner-approvals []}
+      (not (fs/regular-file? (ticket-path ticket-id))) {:error "ticket-not-found" :owner-approvals []}
       :else
       (let [base (subs (codex-review-artifact-base pr-url) (count "codex-review-"))
             dir (fs/path run-dir (str "review-context-" base))
             ticket-text (slurp (str (ticket-path ticket-id)))
+            _ (vreset! approvals (review-owner-approvals ticket-text))
             parts (review-context-ticket-parts ticket-text true)
             candidates (review-context-ref-candidates parts ticket-id)
             resolved (map-indexed (fn [i c]
@@ -5030,10 +5040,10 @@
          :pr-urls (vec (distinct (cons pr-url pr-urls)))
          :refs (mapv #(select-keys % [:ref :rel]) refs) :unavailable unavailable
          ;; BOXP-1052 (rule 11): only approvals the runner verified.
-         :owner-approvals (review-owner-approvals ticket-text)}))
+         :owner-approvals @approvals}))
     (catch Exception e
       (log! (str "review context build failed: " (.getMessage e)))
-      {:error "build-failed"})))
+      {:error "build-failed" :owner-approvals @approvals}))))
 
 ;; ---------------------------------------------------------------------------
 ;; BOXP-951: versioned stop criteria of the PR gate review
@@ -5630,7 +5640,10 @@
    "--output-format" "json"
    "--model" (claude-review-model)
    "--tools" "Read,Grep,Glob"
-   "--allowedTools" "Read,Grep,Glob"
+   ;; BOXP-1143: no path-free allow rule; --restricted confines the file tools
+   ;; to the working directory (the review bundle) and ignores user, project and
+   ;; local settings, so no allow rule or extra directory reaches outside it.
+   "--restricted"
    "--strict-mcp-config"
    "--no-session-persistence"
    "--permission-mode" "default"
@@ -5692,11 +5705,20 @@
                     diff)
         ;; BOXP-1143 (spec rules 2-5): only a verified Owner designation for this
         ;; PR at this head moves the review to claude; otherwise codex as before.
-        designation (review-reviewer-designation (when-not (:error ctx) (:owner-approvals ctx)) pr-url head assignee)
-        claude? (and (= :claude (:reviewer designation)) (some? (:dir ctx)))
+        ;; A failed bundle keeps the approvals it read (or :unknown when the
+        ;; ticket could not be read), so the designation is never lost to it.
+        approvals (:owner-approvals ctx)
+        designation (review-reviewer-designation (when (sequential? approvals) approvals) pr-url head assignee)
+        ;; Fail-closed: the designation cannot be told, or the designated claude
+        ;; review has no bundle to run in. Neither runs codex in its place.
+        designation-unresolved (cond
+                                 (= :unknown approvals) "approvals-unreadable"
+                                 (and (= :claude (:reviewer designation)) (nil? (:dir ctx))) "review-context-unavailable")
+        claude? (and (nil? designation-unresolved) (= :claude (:reviewer designation)) (some? (:dir ctx)))
         _ (when claude? (fs/delete-if-exists review-path))
         started-ns (System/nanoTime)
         proc (cond
+               designation-unresolved nil
                undeliverable? nil
                claude? @(p/process (claude-review-command)
                                    {:in prompt :out :string :err :string :dir (:dir ctx)})
@@ -5735,6 +5757,20 @@
                   (str "Unverified points reported by codex review (not findings):\n"
                        (str/join "\n" (map :line unverified)) "\n")))]
     (cond-> (assoc (cond
+      designation-unresolved
+      ;; BOXP-1143 (spec rule 10): neither a finding nor a pass, never codex.
+      {:ok? false
+       :gate :codex-review
+       :failure-kind :command-error
+       :review-failure-code "reviewer_designation_unresolved"
+       :review-failure-class :owner
+       :url pr-url
+       :retryable? false
+       :review-artifact (str review-path)
+       :message (str "the reviewer for this head could not be settled (" designation-unresolved
+                     ", review context: " (or (:error ctx) "ok")
+                     "); no review was run, codex was not run in place of an Owner designation, and this is neither a finding nor a pass.")}
+
       undeliverable?
       {:ok? false
        :gate :codex-review
