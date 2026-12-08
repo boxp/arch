@@ -4971,7 +4971,7 @@
                                  (map? (get-in % [:payload :info])))
                            events)
             info (get-in (last counts) [:payload :info])]
-        {:cli_version (usage-meta-string #"[0-9A-Za-z][0-9A-Za-z.+-]{0,31}" (:cli_version meta))
+        {:cli_version (usage-meta-string usage-model-re (:cli_version meta))
          :model (usage-meta-string usage-model-re (:model ctx))
          :reasoning_effort (usage-meta-string #"[a-z]{1,16}" (:effort ctx))
          :model_requests (count counts)

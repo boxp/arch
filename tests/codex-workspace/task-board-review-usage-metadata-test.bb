@@ -32,10 +32,10 @@
   "A synthetic rollout: meta, context, `n` token counts (the last total is
   `total`), a response id and secret text that must never be copied, and an
   optional failure code."
-  [{:keys [n total failure] :or {n 3 total 9000}}]
+  [{:keys [n total failure cli] :or {n 3 total 9000 cli "0.174.0"}}]
   (apply jl
          (concat
-          [{:type "session_meta" :payload {:id thread :cli_version "0.174.0" :originator "codex_exec"
+          [{:type "session_meta" :payload {:id thread :cli_version cli :originator "codex_exec"
                                            :instructions secret-text}}
            {:type "turn_context" :payload {:model "gpt-6.1-terra" :effort "medium" :cwd (str "/tmp/" secret-text)}}
            {:type "event_msg" :payload {:type "token_count" :info nil :rate_limits {:primary {:used_percent 3}}}}
@@ -174,6 +174,17 @@
   (let [{[u] :lines} (with-redefs [codex-review-model-profile-args (fn [] ["--model" "gpt test; rm -rf /"])]
                        (fake-review! [{:exit 0 :msg clean :session nil}]))]
     (is (not (contains? u :model)))))
+
+(deftest rule1-cli-version-shape
+  (testing "規則 1: 版は英数字と . _ : - + で 64 文字以内なら残す"
+    (let [v (str "0.175.0_rc:" (apply str (repeat 53 "a")))]
+      (is (= 64 (count v)))
+      (let [{[u] :lines} (fake-review! [{:exit 0 :msg clean :session {:cli v}}])]
+        (is (= v (:cli_version u))))))
+  (testing "65 文字以上・空白入りは省略"
+    (doseq [v [(apply str (repeat 65 "1")) "0.1 beta"]]
+      (let [{[u] :lines} (fake-review! [{:exit 0 :msg clean :session {:cli v}}])]
+        (is (not (contains? u :cli_version)))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
