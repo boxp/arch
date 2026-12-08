@@ -82,6 +82,10 @@
           (let [r (post (w {:op_id "op-w0000014" :path "Tickets/BOXP-1.md" :mode "edit" :base_version (sha "status: ready\n") :text "status: done\n"}))]
             (is (= ["rejected" "bad_path" 400] [(:result r) (:reason r) (:status r)]))
             (is (= "status: ready\n" (slurp (str (fs/path vault-dir "Tickets" "BOXP-1.md")))))))
+        (testing "vault の直下にも作れる"
+          (let [r (post (w {:op_id "op-w0000019" :path "top.md" :mode "create" :text "直下"}))]
+            (is (= "applied" (:result r)))
+            (is (= "直下" (slurp (str (fs/path vault-dir "top.md")))))))
         (testing "無いフォルダーには作らない"
           (let [r (post (w {:op_id "op-w0000015" :path "Projects/new-dir/a.md" :mode "create" :text "a"}))]
             (is (= ["rejected" "no_dir"] [(:result r) (:reason r)]))
