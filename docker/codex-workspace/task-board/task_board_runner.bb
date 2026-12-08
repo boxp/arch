@@ -3143,10 +3143,15 @@
        (remove str/blank?)
        vec))
 
+;; BOXP-1139: the ghq root holds the shared checkouts and the ticket-dedicated
+;; worktrees (spec codex-workspace-cleanup §7). Tests point it at a fixture.
+(defn ghq-root []
+  (or (not-empty (System/getenv "CODEX_TASK_BOARD_GHQ_ROOT")) "/home/boxp/ghq"))
+
 (defn local-repo-path [repo]
   (let [[owner name] (str/split repo #"/" 2)]
     (when (and owner name)
-      (fs/path "/home/boxp/ghq/github.com" owner name))))
+      (fs/path (ghq-root) "github.com" owner name))))
 
 (defn ticket-worktree-branch [ticket-id run-id]
   (str "codex-task-board/" ticket-id "-" run-id))
@@ -3201,12 +3206,174 @@
              :message (str "Could not create a per-run worktree: " (:err proc)
                            " Clone or prepare this repository inside the run workspace if needed.")}))))))))
 
+;; BOXP-1139 (spec codex-workspace-cleanup §7): routes that can use the worktree
+;; skill (Claude and Codex CLIs without a sandbox) get no worktree up front.
+;; They create a ticket-dedicated worktree under the ghq root only when needed;
+;; the runner registers it at the end of the run that made it, offers it to the
+;; ticket's next run and reclaims it after the ticket is done.
+(def ^:dynamic *ghq-worktree-route?* false)
+
+(declare child-directories command-result workspaces-dir run-id-instant one-line)
+
+(defn ghq-worktree-mode []
+  (if (= "off" (some-> (System/getenv "CODEX_TASK_BOARD_GHQ_WORKTREE") str/trim str/lower-case)) :off :on))
+
+(defn ghq-ticket-branch [ticket-id]
+  (str "codex-task-board/" ticket-id))
+
+(defn ghq-ticket-worktree-path [ticket-id repo]
+  (let [[owner name] (str/split repo #"/" 2)]
+    (str (fs/path (ghq-root) "github.com" owner (str name "=codex-task-board-" ticket-id)))))
+
+(defn ghq-normal-path [path]
+  (str (fs/normalize (fs/absolutize path))))
+
+(defn ghq-source-repos
+  "[owner/repo source] for each shared checkout <ghq>/github.com/<owner>/<repo>."
+  []
+  (vec (for [owner (child-directories (fs/path (ghq-root) "github.com"))
+             source (child-directories owner)
+             :let [n (str (fs/file-name source))]
+             :when (and (not (str/includes? n "="))
+                        (fs/exists? (fs/path source ".git") {:nofollow-links true}))]
+         [(str (fs/file-name owner) "/" n) (str source)])))
+
+(defn parse-worktree-porcelain [out]
+  (vec (keep (fn [block]
+               (let [fields (into {} (keep #(let [[k v] (str/split % #" " 2)] (when (seq k) [k (or v "")]))
+                                           (str/split-lines block)))]
+                 (when-let [path (get fields "worktree")]
+                   {:path path :branch (get fields "branch")})))
+             (str/split (str out) #"\n\n"))))
+
+(defn ghq-ticket-worktrees-found
+  "Worktrees of the shared checkouts on the ticket's branch, with :named? when
+  they sit at the §7 place. Throws when a checkout cannot be listed."
+  [ticket-id]
+  (let [ref (str "refs/heads/" (ghq-ticket-branch ticket-id))]
+    (vec (for [[repo source] (ghq-source-repos)
+               :let [r (command-result ["git" "-C" source "worktree" "list" "--porcelain"] {:timeout-seconds 60})
+                     _ (when-not (zero? (:exit r))
+                         (throw (ex-info (str "worktree-list-failed " source) {})))]
+               w (parse-worktree-porcelain (:out r))
+               :when (= ref (:branch w))]
+           {:repo repo :source source :branch (ghq-ticket-branch ticket-id)
+            :path (ghq-normal-path (:path w))
+            :named? (= (ghq-normal-path (:path w)) (ghq-ticket-worktree-path ticket-id repo))}))))
+
+(defn ghq-registry-path [ticket-id]
+  (fs/path (root) "ghq-worktrees" (str ticket-id ".edn")))
+
+(defn ghq-registry
+  "Registered entries of the ticket; throws when the file cannot be read."
+  [ticket-id]
+  (let [v (read-edn-file (ghq-registry-path ticket-id) {})]
+    (when-not (and (map? v) (sequential? (:worktrees v []))) (throw (ex-info "ghq-registry-invalid" {})))
+    (vec (filter #(and (map? %) (string? (:path %)) (string? (:repo %))) (:worktrees v)))))
+
+(defn write-ghq-registry! [ticket-id entries]
+  (let [path (ghq-registry-path ticket-id)]
+    (if (empty? entries)
+      (fs/delete-if-exists path)
+      (let [tmp (fs/path (fs/parent path) (str "." ticket-id ".edn.tmp"))]
+        (fs/create-dirs (fs/parent path))
+        (spit (str tmp) (str (pr-str {:ticket ticket-id :worktrees (vec entries)}) "\n"))
+        (fs/move tmp path {:replace-existing true :atomic-move true})))))
+
+(defn ghq-start-snapshot-path [ticket-id run-id]
+  (fs/path (run-dir ticket-id run-id) "ghq-worktrees-start.edn"))
+
+(defn previous-run-checkout?
+  "True when the ticket's previous run workspace still holds a checkout of
+  `repo`: that run keeps the per-run carryover (protects runs in progress)."
+  [ticket-id run-id repo]
+  (let [current (run-id-instant run-id)
+        previous (when current
+                   (first (sort-by (juxt run-id-instant str) #(compare %2 %1)
+                                   (filter #(and (not= run-id %) (run-id-instant %)
+                                                 (.isBefore (run-id-instant %) current))
+                                           (map (comp str fs/file-name) (child-directories (fs/path (workspaces-dir) ticket-id)))))))]
+    (boolean (and previous
+                  (fs/exists? (fs/path (run-workspace-dir ticket-id previous) "ghq/github.com" repo ".git")
+                              {:nofollow-links true})))))
+
+(defn ghq-workspace-plan!
+  "What the prompt offers for the ticket's worktrees under the ghq root, and the
+  start snapshot the run end compares against. Nothing is created here."
+  [ticket-id run-id repos legacy-repos]
+  (try
+    (let [found (ghq-ticket-worktrees-found ticket-id)
+          registered (ghq-registry ticket-id)
+          known (set (map :path registered))
+          _ (do (fs/create-dirs (run-dir ticket-id run-id))
+                (spit (str (ghq-start-snapshot-path ticket-id run-id)) (pr-str {:paths (mapv :path found)})))
+          live (set (map :path (filter :named? found)))
+          reuse (vec (filter #(live (:path %)) registered))
+          foreign (vec (remove #(known (:path %)) found))
+          taken (set (concat legacy-repos (map :repo reuse) (map :repo foreign)))]
+      {:ticket ticket-id
+       :branch (ghq-ticket-branch ticket-id)
+       :reuse reuse
+       :foreign foreign
+       :create (vec (for [repo (distinct repos) :when (not (taken repo))
+                          :let [source (local-repo-path repo)]]
+                      {:repo repo :path (ghq-ticket-worktree-path ticket-id repo)
+                       :source (some-> source str)
+                       ;; The remote default branch as the shared checkout knows it.
+                       :default-ref (when (and source (fs/exists? source))
+                                      (let [r (command-result ["git" "-C" (str source) "symbolic-ref" "--short" "refs/remotes/origin/HEAD"] {:timeout-seconds 30})
+                                            ref (str/trim (:out r))]
+                                        (when (and (zero? (:exit r)) (re-matches #"origin/[A-Za-z0-9._/-]+" ref) (not (str/includes? ref "..")))
+                                          ref)))
+                       :source-missing? (not (and source (fs/exists? source)))
+                       ;; Something already sits at the place (another branch, a
+                       ;; leftover directory): never offer to create over it.
+                       :occupied? (fs/exists? (ghq-ticket-worktree-path ticket-id repo) {:nofollow-links true})}))})
+    (catch Exception e
+      (log! (str "ghq-worktree: plan-failed ticket=" ticket-id " " (one-line (.getMessage e))))
+      {:ticket ticket-id :branch (ghq-ticket-branch ticket-id) :error (one-line (.getMessage e))
+       :reuse [] :foreign []
+       :create []})))
+
+(defn register-ghq-worktrees!
+  "At the end of a run: registers the ticket-named worktrees under the ghq root
+  that did not exist when the run started. Runs only for a run with a start
+  snapshot; anything unreadable registers nothing."
+  [ticket-id run-id]
+  (let [start-path (ghq-start-snapshot-path ticket-id run-id)]
+    (when (fs/exists? start-path)
+      (try
+        (let [start (set (:paths (read-edn-file start-path {})))
+              registered (ghq-registry ticket-id)
+              known (set (map :path registered))
+              found (ghq-ticket-worktrees-found ticket-id)
+              fresh (vec (filter #(and (:named? %) (not (known (:path %))) (not (start (:path %)))) found))]
+          (doseq [w found :when (and (not (known (:path w))) (not (some #{w} fresh)))]
+            (log! (str "ghq-worktree: not-registered ticket=" ticket-id " path=" (:path w)
+                       " reason=" (if (:named? w) "existed-at-start" "path-not-named"))))
+          (when (seq fresh)
+            (write-ghq-registry! ticket-id (into registered (map #(assoc (select-keys % [:repo :path :branch])
+                                                                        :registered-run run-id :registered-at (now-str))
+                                                                 fresh)))
+            (doseq [w fresh] (log! (str "ghq-worktree: register ticket=" ticket-id " path=" (:path w)))))
+          fresh)
+        (catch Exception e
+          (log! (str "ghq-worktree: register-failed ticket=" ticket-id " " (one-line (.getMessage e))))
+          nil)))))
+
 (defn prepare-run-workspace! [ticket-id run-id]
   (let [workspace-dir (run-workspace-dir ticket-id run-id)
         relief? *capacity-relief-no-checkout?*
-        repos (if relief? [] (ticket-repos ticket-id))]
-    (fs/create-dirs workspace-dir)
-    (let [worktrees (mapv #(prepare-repo-worktree! workspace-dir ticket-id run-id %) repos)
+        repos (if relief? [] (ticket-repos ticket-id))
+        ghq? (and (not relief?) *ghq-worktree-route?* (= :on (ghq-worktree-mode)))
+        carried (if ghq? (filterv #(previous-run-checkout? ticket-id run-id %) repos) repos)
+        _ (fs/create-dirs workspace-dir)
+        plan (when ghq? (ghq-workspace-plan! ticket-id run-id repos carried))
+        ;; A plan that could not read git or the registry falls back to the
+        ;; per-run worktrees, so the run never starts without a usable place.
+        ghq-plan (when-not (:error plan) plan)
+        legacy-repos (if ghq-plan carried repos)]
+    (let [worktrees (mapv #(prepare-repo-worktree! workspace-dir ticket-id run-id %) legacy-repos)
           metrics (mapv #(record-workspace-prepare! ticket-id run-id %) worktrees)]
       (try
         (fs/create-dirs (run-dir ticket-id run-id))
@@ -3214,7 +3381,41 @@
               (pr-str (mapv #(select-keys % [:repo :reused-from :reuse-base :reuse-base-reason :reuse-fallback :worktree-failed :carryover :carryover-head :carryover-dirty :branch :detached? :mode :new-bytes-est :new-bytes-basis :moved]) (map merge worktrees metrics))))
         (catch Exception e (log! (str "workspace-reuse: audit-write-failed " (.getMessage e)))))
       (cond-> {:workspace-dir (str workspace-dir) :repo-worktrees worktrees}
-        relief? (assoc :capacity-relief true)))))
+        relief? (assoc :capacity-relief true)
+        ghq-plan (assoc :ghq-worktrees ghq-plan)))))
+
+(defn ghq-workspace-prompt
+  "The BOXP-1139 part of the prompt (spec codex-workspace-cleanup §7)."
+  [{:keys [ticket branch reuse create foreign]}]
+  (let [q (fn [x] (str "'" (str/replace (str x) "'" "'\"'\"'") "'"))
+        root (ghq-root)]
+    (str "Ticket-dedicated worktrees under " root " (BOXP-1139): the runner does not create them up front. "
+         "When this run has to change a repository, create its worktree with the existing worktree skill (gwq) only then, "
+         "with exactly this branch and place: branch " branch " at " root "/github.com/<owner>/<repo>=codex-task-board-" ticket ". "
+         "The runner registers worktrees made this way during this run to this ticket when the run ends, offers them to the ticket's next run, "
+         "and removes them (and the branch once it is on GitHub) after the ticket is done. Do not run gwq remove on them, do not create other worktrees under " root
+         ", and do not touch worktrees that are not this ticket's. Do not edit the shared checkouts (" root "/github.com/<owner>/<repo>) themselves.\n"
+         (str/join "" (map (fn [{:keys [repo path]}]
+                              (str "- " repo " -> " path " (branch " branch "), registered to this ticket by an earlier run: continue there. "
+                                   "This is the continuation of the same ticket's work: inspect `git status` and `git log` first and do NOT run git reset --hard, git clean, git checkout -- . or git stash drop to discard it.\n"))
+                            reuse))
+         (str/join "" (map (fn [{:keys [repo path source source-missing? default-ref occupied?]}]
+                              (cond
+                                source-missing?
+                                (str "- " repo ": no shared checkout at " source ". Clone or prepare this repository inside the run workspace if needed.\n")
+                                occupied?
+                                (str "- " repo ": " path " already exists but is not a worktree on branch " branch ": leave it untouched (do not reset, clean or remove it). If you need this repository, prepare a clone or worktree inside the run workspace instead.\n")
+                                :else
+                                (str "- " repo ": not created yet. When needed, run this as one command (each step runs only when the previous one succeeded):\n"
+                                     "    cd " (q source) " && git fetch origin && test ! -e " (q path) " && gwq add -b " branch " " (q path) " && cd " (q path) " && git reset --hard " (or default-ref "origin/<default-branch>") "\n"
+                                     "  (the shared checkout's HEAD can be old, so reset the new worktree to the repository's default branch"
+                                     (when-not default-ref ", which the shared checkout does not record: check it with gh repo view --json defaultBranchRef")
+                                     ". If any step fails, stop: never run git reset --hard in an existing directory. If the branch already exists, run gwq add without -b and do not reset it).\n")))
+                            create))
+         (str/join "" (map (fn [{:keys [repo path]}]
+                              (str "- " repo ": " path " (branch " branch ") already existed when this run started and is not registered to this ticket: leave it untouched. If you need this repository, prepare a clone or worktree inside the run workspace instead.\n"))
+                            foreign))
+         "For another repository, use the same pattern (git fetch origin in its shared checkout, then gwq add -b " branch " " root "/github.com/<owner>/<repo>=codex-task-board-" ticket ").\n")))
 
 (defn workspace-prompt [workspace]
   (let [repo-worktrees (:repo-worktrees workspace)
@@ -3236,8 +3437,11 @@
            (if (:capacity-relief workspace)
              (str "No repository worktree was prepared: this capacity-relief run started while free disk space is below the runner's guard (BOXP-638 S3a). "
                   "Work on freeing space without new clones, builds or installs; if a repository change is needed, return blocked so a normal run takes it once space is back.\n")
-             "No repository worktree was prepared for this ticket.\n"))
+             (when-not (:ghq-worktrees workspace) "No repository worktree was prepared for this ticket.\n")))
+         (when-let [plan (:ghq-worktrees workspace)] (ghq-workspace-prompt plan))
          "Storage placement: put temporary clones, extra worktrees, caches, build outputs and verification copies inside this run workspace (it is cleaned up automatically). When verification needs a copy of a built site or large tracked assets, do not duplicate files already tracked in the repository; reference the checkout path or symlink into it, and delete such copies before the run ends; copies identical to origin are automatically removed from older runs. Do not create them under /home/boxp/ghq, ~/.cache or elsewhere in the home directory, where nothing cleans them up. Verification media (screenshots, screen recordings, rendered frames, comparison images, audio) must not be written or copied into the Obsidian vault, which syncs to a size-limited remote: keep the media that has to be kept under /home/boxp/verification-artifacts/<TICKET>/<label>/ (outside the vault, not cleaned up) and record in the vault only a text summary of the result and that path. Images the ticket itself asks for as deliverables are not verification media.\n"
+         (when (:ghq-worktrees workspace)
+           "The ticket-dedicated worktrees under /home/boxp/ghq described above are the only exception to that placement rule.\n")
          (when (seq unavailable)
            (str "Repositories that need preparation inside this run workspace:\n"
                 (str/join "" (map (fn [{:keys [repo message]}]
@@ -6883,7 +7087,11 @@
 (defn run-agent! [ticket-id action lane agent lock]
   (let [run (:run-id lock)
         dir (run-dir ticket-id run)
-        workspace (prepare-run-workspace! ticket-id run)
+        ;; BOXP-1139: skill-capable routes without a sandbox use ticket-dedicated
+        ;; worktrees under the ghq root, created only when needed.
+        workspace (binding [*ghq-worktree-route?* (and (or (claude-assignee? agent) (some? (parse-codex-assignee agent)))
+                                                       (= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true")))]
+                    (prepare-run-workspace! ticket-id run))
         prompt-path (fs/path dir "prompt.md")
         stdout-path (fs/path dir "events.jsonl")
         stderr-path (fs/path dir "stderr.log")
@@ -7018,7 +7226,9 @@
                                                                    (fn [] (:received-at-ms @pump-summary-atom))))
                                                    (finally
                                                      (unregister-agent-process! run)
-                                                     (when tail (deref tail 10000 nil))))
+                                                     (when tail (deref tail 10000 nil))
+                                                     (when (:ghq-worktrees workspace)
+                                                       (register-ghq-worktrees! ticket-id run))))
           _ (when (and todo-hooks? (claude-assignee? agent))
               (try (fs/delete-if-exists hooks-alias) (catch Exception _ nil)))
           pump-summary (when tail (await-claude-pump! tail pump-summary-atom 0 120000))
@@ -14854,6 +15064,92 @@
             (when-not (= :ticket-skipped result)
               (recur more))))))))
 
+;; BOXP-1139 (spec codex-workspace-cleanup §7 item 5): registered ticket-dedicated
+;; worktrees under the ghq root are reclaimed with the same ticket decision as
+;; the run workspaces. Anything that does not match the registry and git, or
+;; holds changes that are not on GitHub, is kept.
+(defn prune-ghq-entry!
+  "Must run inside the ticket guard. Returns [:deleted|:gone|:held|:ticket-skipped reason]."
+  [{:keys [dry-run? gh-cache] :as ctx} ticket-id {:keys [repo path]}]
+  (let [expected (ghq-ticket-worktree-path ticket-id repo)
+        branch (ghq-ticket-branch ticket-id)
+        source (local-repo-path repo)
+        listed (when (and source (fs/directory? source {:nofollow-links true}))
+                 (command-result ["git" "-C" (str source) "worktree" "list" "--porcelain"] {:timeout-seconds 60}))
+        entries (when (and listed (zero? (:exit listed))) (parse-worktree-porcelain (:out listed)))
+        own (some #(when (= expected (ghq-normal-path (:path %))) %) entries)
+        common-dir (when entries (some-> (git-path source "--git-common-dir") fs/real-path str))
+        exists? (fs/exists? path {:nofollow-links true})]
+    (cond
+      (not= expected (ghq-normal-path path)) [:held "ghq-worktree-mismatch path-not-named"]
+      (nil? source) [:held "ghq-worktree-mismatch repo-invalid"]
+      (nil? listed) [:held "source-missing"]
+      (or (nil? entries) (nil? common-dir)) [:held "git-error"]
+      (and (nil? own) (not exists?))
+      (do (when-not dry-run? (prune-run-branch! ctx common-dir repo branch))
+          [:gone nil])
+      (nil? own) [:held "ghq-worktree-mismatch not-a-worktree"]
+      (not= (str "refs/heads/" branch) (:branch own)) [:held "ghq-worktree-mismatch other-branch"]
+      (or (fs/sym-link? path) (not (fs/directory? path {:nofollow-links true}))) [:held "ghq-worktree-mismatch not-a-directory"]
+      :else
+      (let [real (fs/real-path path)
+            inspected (inspect-checkout real path gh-cache)
+            process (when-not (:hold inspected) (stale-process-hold real))
+            ;; git status hides ignored files; removing the worktree would
+            ;; lose them, so only regenerable ignored outputs may remain.
+            ignored (when-not (:hold inspected) (inspect-ignored real repo))]
+        (cond
+          (:hold inspected) [:held (:hold inspected)]
+          ignored [:held ignored]
+          process [:held process]
+          (not (:eligible? (prune-ticket-status ctx ticket-id))) [:ticket-skipped "ticket-changed"]
+          dry-run? (do (log! (str "prune: ghq-delete " path " (dry-run)"))
+                       (prune-run-branch! ctx common-dir repo branch)
+                       [:deleted nil])
+          :else
+          (let [removed (command-result ["git" "--git-dir" common-dir "worktree" "remove" "--force" (str path)]
+                                        {:timeout-seconds 600})]
+            (if-not (zero? (:exit removed))
+              [:held (str "worktree-remove-failed " (one-line (:err removed)))]
+              (do (log! (str "prune: ghq-delete " path))
+                  (prune-run-branch! ctx common-dir repo branch)
+                  [:deleted nil]))))))))
+
+(defn prune-ghq-worktrees!
+  [{:keys [dry-run? stats stop?] :as ctx}]
+  (let [dir (fs/path (root) "ghq-worktrees")]
+    (doseq [file (if (fs/directory? dir) (sort-by str (fs/list-dir dir)) [])
+            :let [n (str (fs/file-name file))
+                  ticket-id (second (re-matches #"([A-Za-z0-9][A-Za-z0-9_-]*)\.edn" n))]
+            :when (and ticket-id (not (stop?)) (fs/regular-file? file {:nofollow-links true}))]
+      (try
+        (let [pre (prune-ticket-status ctx ticket-id)]
+          (if-not (:eligible? pre)
+            (swap! stats update-in [:ghq-skipped (:reason pre)] (fnil inc 0))
+            (with-ticket-lock-guard
+             ticket-id
+             (fn []
+               (let [status (prune-ticket-status ctx ticket-id)]
+                 (if-not (:eligible? status)
+                   (swap! stats update-in [:ghq-skipped (:reason status)] (fnil inc 0))
+                   (let [entries (ghq-registry ticket-id)
+                         kept (vec (for [entry entries
+                                         :let [[result reason] (try (prune-ghq-entry! ctx ticket-id entry)
+                                                                    (catch Exception e [:held (str "error " (one-line (.getMessage e)))]))]
+                                         :when (case result
+                                                 :deleted (do (swap! stats update :ghq-deleted (fnil inc 0)) dry-run?)
+                                                 :gone (do (log! (str "prune: ghq-gone " (:path entry)))
+                                                           (swap! stats update :ghq-deleted (fnil inc 0)) dry-run?)
+                                                 :held (do (swap! stats update :ghq-held (fnil inc 0))
+                                                           (log! (str "prune: ghq-hold " (:path entry) " reason=" reason))
+                                                           true)
+                                                 true)]
+                                     entry))]
+                     (when (and (not dry-run?) (not= kept entries))
+                       (write-ghq-registry! ticket-id kept)))))))))
+        (catch Exception e
+          (log! (str "prune: ghq-hold ticket=" ticket-id " reason=error " (one-line (.getMessage e)))))))))
+
 (defn prune-empty-ticket-dir!
   "Removes workspaces/<ticket>/ once no run is left, whatever the ticket status.
   The delete is non-recursive, so a directory that is not empty is never touched."
@@ -15914,6 +16210,8 @@
              :when (not (stop?))]
        (guarded "empty-dir" ticket-dir
                 #(prune-empty-ticket-dir! ctx ticket-dir)))
+     (when-not (stop?)
+       (guarded "ghq-worktrees" (root) #(prune-ghq-worktrees! ctx)))
      (doseq [common-dir (sort @(:affected-repos ctx))]
        (let [pruned (command-result ["git" "--git-dir" common-dir "worktree" "prune"])]
          (when-not (zero? (:exit pruned))
