@@ -2637,7 +2637,10 @@ test_review_gate_passes_codex_model_profile_to_review() {
   assert_file_contains "${usage_file}" '"usage_status":"recorded"'
   assert_file_contains "${usage_file}" '"input_tokens":120'
   assert_file_contains "${usage_file}" '"thread_id":"fake-review-thread"'
-  assert_file_not_contains "${usage_file}" 'gpt-|CODEX_REVIEW'
+  # BOXP-1155: the requested model is kept as metadata (no session record here); no review text.
+  assert_file_contains "${usage_file}" '"model":"gpt-test"'
+  assert_file_contains "${usage_file}" '"schema":"codex-review-usage/v1"'
+  assert_file_not_contains "${usage_file}" 'CODEX_REVIEW'
   assert_file_contains "${vault}/Boards/Task Board.md" '\[\[Tickets/BOXP-413\|BOXP-413: review codex config\]\].*status::ready'
 }
 
