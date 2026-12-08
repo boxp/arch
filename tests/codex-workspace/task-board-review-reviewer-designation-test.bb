@@ -1,0 +1,187 @@
+#!/usr/bin/env bb
+;; BOXP-1143: the Owner can name Claude as the regular independent reviewer of
+;; one PR at one head through a verified 【承認】 in Conditions. Codex stays the
+;; default; the runner never switches by itself, never re-sends a refused
+;; request, and a stale designation is never reused. Expected values come from
+;; Projects/task-board-review-reviewer-designation/spec.md (Obsidian vault),
+;; not from the implementation. All data is synthetic.
+(require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str]
+         '[babashka.fs :as fs] '[babashka.process :as p] '[cheshire.core :as json])
+(System/setProperty "babashka.file" "/tmp/load-runner.bb")
+(load-file "docker/codex-workspace/task-board/task_board_runner.bb")
+(load-file "docker/codex-workspace/task-board/task_board_todos.bb")
+
+(def todos-ns (the-ns 'task-board-todos))
+(defn todos [sym] @(ns-resolve todos-ns sym))
+
+(def pr "https://github.com/example/project/pull/9")
+(def other-pr "https://github.com/example/project/pull/10")
+(def head0 "0123456789abcdef0123456789abcdef01234567")
+(def old-head "fedcba9876543210fedcba9876543210fedcba98")
+(def secret-text "sk-should-never-be-copied")
+
+(def base-ticket
+  (str "---\nid: BOXP-1\nstatus: in-progress\nassignee: codex\n---\n\n# BOXP-1: 合成の票\n\n"
+       "## Summary\n\n合成データ。\n\n## Acceptance Criteria\n\n- [ ] 動く\n\n"
+       "## Plan\n\n## Notes\n\n- 2026-12-08: worker: 独立レビュアー: claude " pr " " head0 "\n"))
+
+(defn add-condition [text kind body source & {:as extra}]
+  (binding [*err* (java.io.StringWriter.)]
+    ((todos 'conditions-add) text (merge {:kind kind :text body :source source} extra))))
+
+(defn designation-text [url head] (str "独立レビュアー: claude " url " " head))
+(def designated (add-condition base-ticket "承認" (designation-text pr head0) "hermes-agent" :reply-id "r1"))
+
+(defn decide [ticket-text url head assignee]
+  (review-reviewer-designation (review-owner-approvals ticket-text) url head assignee))
+
+(deftest designation-decision
+  (testing "example 1: no designation -> default codex, nothing recorded"
+    (is (= {:reviewer :codex} (decide base-ticket pr head0 "codex"))))
+  (testing "example 2: verified approval for this PR and head, non-Claude assignee -> claude"
+    (is (= {:reviewer :claude :designation "CD-01" :head head0} (decide designated pr head0 "codex")))
+    (is (= :claude (:reviewer (decide designated (str pr "/") head0 "codex-sol"))) "rule 3.1: the PR URL is compared after normalisation"))
+  (testing "example 5: another head -> codex with head-mismatch"
+    (is (= {:reviewer :codex :not-applied "head-mismatch" :designation "CD-01"} (decide designated pr old-head "codex")))
+    (is (= {:reviewer :codex :not-applied "head-mismatch" :designation "CD-01"} (decide designated pr nil "codex"))))
+  (testing "example 6: a designation for another PR is unrelated"
+    (is (= {:reviewer :codex} (decide designated other-pr head0 "codex"))))
+  (testing "example 7: a Claude assignee does not review its own work"
+    (doseq [a ["claude" "claude-opus" "claude-fable" "fable" "fable-x"]]
+      (is (= {:reviewer :codex :not-applied "implementer-is-claude" :designation "CD-01"} (decide designated pr head0 a)) a)))
+  (testing "example 8: the same words outside a verified Owner approval do not count"
+    (is (= {:reviewer :codex} (decide (add-condition base-ticket "制約" (designation-text pr head0) "hermes-agent") pr head0 "codex")))
+    (is (= {:reviewer :codex} (decide (add-condition base-ticket "要確認" (designation-text pr head0) "claude-opus") pr head0 "codex")))
+    (is (= {:reviewer :codex} (decide (str/replace designated " reply_id=r1" "") pr head0 "codex"))))
+  (testing "example 9: a hand edit in Conditions voids every approval"
+    (is (= {:reviewer :codex} (decide (str/replace-first designated head0 (str head0 " 手で追記")) pr head0 "codex"))))
+  (testing "example 10: a cancelled designation does not count"
+    (let [cancelled (binding [*err* (java.io.StringWriter.)]
+                      ((todos 'conditions-cancel) designated {:source "hermes-agent" :reason "撤回"} "CD-01"))]
+      (is (= {:reviewer :codex} (decide cancelled pr head0 "codex")))))
+  (testing "rule 2: the head must be the full 40-hex SHA and the reviewer must be claude"
+    (is (= {:reviewer :codex} (decide (add-condition base-ticket "承認" (designation-text pr (subs head0 0 12)) "hermes-agent" :reply-id "r2") pr head0 "codex")))
+    (is (= {:reviewer :codex} (decide (add-condition base-ticket "承認" (str "独立レビュアー: gpt " pr " " head0) "hermes-agent" :reply-id "r2") pr head0 "codex"))))
+  (testing "an approval about something else is not a designation"
+    (is (= {:reviewer :codex} (decide (add-condition base-ticket "承認" "x を受容" "hermes-agent" :reply-id "r2") pr head0 "codex")))))
+
+(def clean "CODEX_REVIEW_RESULT: clean\n")
+(def p1 "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.clj:1 | wrong result\n")
+
+(defn fake-review!
+  "Runs the gate's review step. `ticket` is the ticket text the approvals come
+  from; `claude-out` is [exit stdout] of the fake claude; codex always returns clean."
+  [ticket assignee claude-out & [{:keys [head] :or {head head0}}]]
+  (let [run (doto (fs/path (fs/create-temp-dir) "BOXP-1" "run") fs/create-dirs)
+        ctx-dir (str (doto (fs/path (fs/create-temp-dir) "bundle") fs/create-dirs))
+        calls (atom [])]
+    (with-redefs [run-string! (fn [cmd & _]
+                                (cond
+                                  (= ["gh" "pr" "diff"] (take 3 cmd)) "diff --git a/x b/x\n+changed\n"
+                                  (= ["gh" "repo" "view"] (take 3 cmd)) "PRIVATE\n"
+                                  :else (throw (ex-info (str "unexpected command " cmd) {}))))
+                  review-diff-at-head (fn [_ _ _] {:diff "diff --git a/x b/x\n+changed\n" :head head})
+                  build-review-context! (fn [_ ticket-id url urls]
+                                          {:dir ctx-dir :ticket-id ticket-id :core "# BOXP-1" :pr-url url
+                                           :pr-urls (vec urls) :refs [] :unavailable []
+                                           :owner-approvals (review-owner-approvals ticket)})
+                  p/process (fn [cmd opts]
+                              (swap! calls conj {:cmd cmd :opts opts})
+                              (if (str/includes? (str (first cmd)) "claude")
+                                (let [[exit out] claude-out]
+                                  (delay {:exit exit :out out :err secret-text}))
+                                (let [out-path (second (drop-while #(not= "--output-last-message" %) cmd))]
+                                  (spit out-path clean)
+                                  (delay {:exit 0 :out "" :err ""}))))]
+      {:result (run-codex-review-with-rerun! (str run) pr {:ticket-id "BOXP-1" :head head0 :assignee assignee})
+       :calls @calls :ctx-dir ctx-dir})))
+
+(defn claude-json [result] (json/generate-string {:type "result" :subtype "success" :is_error false :result result}))
+(defn claude-calls [calls] (filter #(str/includes? (str (first (:cmd %))) "claude") calls))
+(defn codex-calls [calls] (filter #(= "codex" (first (:cmd %))) calls))
+
+(deftest gate-review-step
+  (testing "example 1: without a designation codex reviews and claude is never called"
+    (let [{r :result calls :calls} (fake-review! base-ticket "codex" [0 (claude-json clean)])]
+      (is (true? (:ok? r)))
+      (is (= 1 (count (codex-calls calls))))
+      (is (empty? (claude-calls calls)))
+      (is (nil? (:reviewer r)))))
+  (testing "example 2: a designation for this head -> one claude review, no codex, recorded"
+    (let [{r :result calls :calls ctx-dir :ctx-dir} (fake-review! designated "codex" [0 (claude-json clean)])
+          [c] (claude-calls calls)
+          cmd (:cmd c)]
+      (is (true? (:ok? r)))
+      (is (empty? (codex-calls calls)) "rule 5: codex is not run in the same gate")
+      (is (= 1 (count (claude-calls calls))))
+      (is (= {:agent "claude" :designation "CD-01" :head head0} (:reviewer r)))
+      (is (str/includes? (:message r) "reviewer claude"))
+      (is (str/includes? (:message r) "CD-01"))
+      (testing "rule 5: a fresh read-only session inside the bundle"
+        (is (= ctx-dir (str (:dir (:opts c)))))
+        (is (some #{"--print"} cmd))
+        (is (some #{"--no-session-persistence"} cmd))
+        (is (some #{"--strict-mcp-config"} cmd))
+        (is (= "Read,Grep,Glob" (second (drop-while #(not= "--tools" %) cmd))))
+        (is (= "claude-opus-5-5" (second (drop-while #(not= "--model" %) cmd))))
+        (is (not-any? #(str/includes? % "dangerously") cmd))
+        (is (not-any? #{"--resume" "--continue" "-c" "-r"} cmd))
+        (is (str/includes? (second (drop-while #(not= "--append-system-prompt" %) cmd)) "no other text")))
+      (testing "rule 5: the same runner-built prompt (contract, diff), nothing else"
+        (let [in (str (:in (:opts c)))]
+          (is (str/starts-with? in "CODEX_REVIEW_GATE"))
+          (is (str/includes? in "+changed"))))))
+  (testing "example 3: claude P1 -> ordinary findings, back to the assignee"
+    (let [{r :result} (fake-review! designated "codex" [0 (claude-json p1)])]
+      (is (false? (:ok? r)))
+      (is (= :findings (:failure-kind r)))
+      (is (true? (:retryable? r)))
+      (is (= "CD-01" (get-in r [:reviewer :designation])))))
+  (testing "example 4: claude without a result stops; no re-run and no switch to codex"
+    (doseq [out [[1 (claude-json clean)] [0 "not json"] [0 (claude-json "")]
+                 [0 (json/generate-string {:type "result" :subtype "error_max_turns" :is_error true :result clean})]]]
+      (let [{r :result calls :calls} (fake-review! designated "codex" out)
+            d (pr-gate-diagnostic r)]
+        (is (= 1 (count (claude-calls calls))) (pr-str out))
+        (is (empty? (codex-calls calls)))
+        (is (false? (:ok? r)))
+        (is (= :command-error (:failure-kind r)))
+        (is (= "claude_review_failed" (:review-failure-code r)))
+        (is (= :owner (:review-failure-class r)))
+        (is (false? (:retryable? r)))
+        (is (nil? (:review-reruns r)))
+        (is (= "claude-review-command-error" (:category d)))
+        (is (= "claude" (get-in d [:reviewer :agent])))
+        (is (= "blocked" (final-status :implement "continue" 0 r)))
+        (is (not (str/includes? (pr-str r) secret-text)) "no stderr text is kept"))))
+  (testing "example 5: a stale head -> codex, reason recorded"
+    (let [{r :result calls :calls} (fake-review! (add-condition base-ticket "承認" (designation-text pr old-head) "hermes-agent" :reply-id "r1") "codex" [0 (claude-json clean)])]
+      (is (empty? (claude-calls calls)))
+      (is (= 1 (count (codex-calls calls))))
+      (is (= {:not-applied "head-mismatch" :designation "CD-01"} (:reviewer-designation r)))))
+  (testing "example 7: a Claude assignee -> codex, reason recorded"
+    (let [{r :result calls :calls} (fake-review! designated "claude-opus" [0 (claude-json clean)])]
+      (is (empty? (claude-calls calls)))
+      (is (= {:not-applied "implementer-is-claude" :designation "CD-01"} (:reviewer-designation r)))))
+  (testing "persisted fields keep the reviewer record (structured only)"
+    (let [{r :result} (fake-review! designated "codex" [0 (claude-json clean)])]
+      (is (= {:agent "claude" :designation "CD-01" :head head0} (:reviewer (persisted-review-gate r)))))))
+
+(deftest gate-level
+  (testing "rule 8: the gate keeps which PR claude reviewed; example 11: no designation, no switch"
+    (let [run (str (doto (fs/path (fs/create-temp-dir) "BOXP-1" "run") fs/create-dirs))
+          seen (atom [])]
+      (with-redefs [wait-for-pr-state! (fn [url] {:ok? true :url url :gate-results [] :head head0})
+                    run-codex-review-with-rerun! (fn [_ url opts]
+                                                   (swap! seen conj (:assignee opts))
+                                                   {:ok? true :reviewed-head head0 :gate-results [["codex-review" "pass"]]
+                                                    :reviewer {:agent "claude" :designation "CD-01" :head head0}
+                                                    :message "ok"})]
+        (let [g (review-gate! run (str "PR: " pr "\n") "BOXP-1" "codex")]
+          (is (true? (:ok? g)))
+          (is (= ["codex"] @seen) "the assignee reaches the review step")
+          (is (= {pr {:agent "claude" :designation "CD-01" :head head0}} (:reviewers g)))
+          (is (= {pr {:agent "claude" :designation "CD-01" :head head0}} (:reviewers (persisted-review-gate g)))))))))
+
+(let [{:keys [fail error]} (run-tests)]
+  (System/exit (if (zero? (+ fail error)) 0 1)))
