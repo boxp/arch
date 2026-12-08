@@ -4,6 +4,9 @@ export type Approval = {
   description: string
   command: string
   commandTruncated?: boolean
+  /** BOXP-1144: description の全文（改行を残す。APPROVAL_COMMAND_MAX まで）。門の書き込みの確認（パスと本文）を全部出すため。 */
+  detail?: string
+  detailTruncated?: boolean
   choices: ('once' | 'deny')[]
 }
 type Result =
@@ -253,6 +256,7 @@ export function createHermes({
           // command は Owner が許可対象を確認する本体なので切り詰めず、収まらない場合は印を付けて拒否のみにする。
           // 改行等の制御文字は空白へ潰さず原文のまま渡す（複数コマンドを 1 行に見せないため。判定と表示は approvalSummary 側）。
           const command = typeof raw.command === 'string' ? raw.command.trim() : ''
+          const detail = typeof raw.description === 'string' ? raw.description.trim() : ''
           const rawId = control ? raw.prompt_id : raw.request_id
           const requestId = typeof rawId === 'string' && /^[\x21-\x7e]{1,256}$/.test(rawId) ? rawId : undefined
           const generation =
@@ -267,6 +271,8 @@ export function createHermes({
             description: clean(raw.description),
             command: command.slice(0, APPROVAL_COMMAND_MAX),
             commandTruncated: command.length > APPROVAL_COMMAND_MAX,
+            detail: detail.slice(0, APPROVAL_COMMAND_MAX),
+            detailTruncated: detail.length > APPROVAL_COMMAND_MAX,
             choices,
           })
           waiting = true

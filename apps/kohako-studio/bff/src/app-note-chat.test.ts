@@ -144,3 +144,17 @@ it('送信 → 照会 → やりとり。本人と検証用は別の相談（別
     result: 'not_pending',
   })
 })
+it('段 3: POST note-chat/requests/<id>/approval は本人・検証用だけ。形が違えば 400、今の求めでなければ stale', async () => {
+  const { call } = setup()
+  for (const who of ['g2', 'notifier', 'telop'])
+    expect(
+      (await call(who, 'note-chat/requests/chat-0000001/approval', { approvalId: 'a1', choice: 'once' })).status,
+    ).toBe(403)
+  expect(
+    (await call('owner', 'note-chat/requests/chat-0000001/approval', { approvalId: 'a1', choice: 'always' })).status,
+  ).toBe(400)
+  expect((await call('owner', 'note-chat/requests/chat-0000001/approval', { choice: 'once' })).status).toBe(400)
+  const r = await call('owner', 'note-chat/requests/chat-0000001/approval', { approvalId: 'a1', choice: 'once' })
+  expect([r.status, await r.json()]).toEqual([200, { result: 'stale' }])
+  expect((await call('owner', 'note-chat/requests/chat-0000001/approval')).status).toBe(405)
+})
