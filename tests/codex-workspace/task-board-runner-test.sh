@@ -4634,6 +4634,11 @@ test_prune_archive_done_cards() {
   r2="20200102T000000Z-00000000-0000-0000-0000-000000000002"
   r3="20200103T000000Z-00000000-0000-0000-0000-000000000003"
   mkdir -p "${bin}" "${state}/locks"
+  # Fixture process table and mounts: nothing lives inside any run yet.
+  mkdir -p "${tmp}/proc/100"
+  ln -s / "${tmp}/proc/100/cwd"
+  echo '22 1 0:21 / / rw - ext4 /dev/root rw' >"${tmp}/mountinfo"
+  export CODEX_TASK_BOARD_PRUNE_PROC_ROOT="${tmp}/proc" CODEX_TASK_BOARD_PRUNE_MOUNTINFO="${tmp}/mountinfo"
   make_fake_gh "${bin}"
   make_prune_source_repo "${source}"
   git -C "${source}" rev-parse HEAD >"${known}"
@@ -4731,8 +4736,9 @@ CARDS
   [[ -d "${parent}" ]] || fail "Archive run referenced through alternates was removed"
   assert_file_contains "${out}" "BOXP-1210/${r1} reason=alternates-referenced"
 
-  # A card moved from Done to Archive while the run is inspected gets the
-  # reference check at the final recheck (2026-12-08 codex review P1).
+  # A card moved from Done to Archive while the run is inspected keeps the
+  # run for that pass; the next pass runs the reference checks from the start
+  # (2026-12-08 codex review P1, then P0: no check after the final recheck).
   printf '%s\n' '- [x] [[Tickets/BOXP-1212|BOXP-1212: moving parent]] #ticket status::done' >"${tmp}/done-card"
   sed -i "/^## Done\$/r ${tmp}/done-card" "${board}"
   write_prune_ticket "${vault}" BOXP-1212 "done" 2020-01-01
@@ -4759,6 +4765,9 @@ CARDS
                       (apply original args)))))
     (prune-workspaces! {})' >"${out}" 2>&1 || fail "prune with a card moving to Archive failed"
   [[ -d "${parent}" && -f "${wt}/.git" ]] || fail "shared parent removed after its card moved to Archive during inspection"
+  assert_file_contains "${out}" "BOXP-1212/${r1} reason=archive-card-appeared-during-inspection"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
+    fail "prune after the card settled in Archive failed"
   assert_file_contains "${out}" "BOXP-1212/${r1} reason=shared-parent"
   git -C "${parent}" worktree remove --force "${wt}"
 
@@ -4777,6 +4786,68 @@ CARDS
   PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" run_prune "${vault}" "${state}" >"${out}" ||
     fail "prune with a Done shared parent failed"
   [[ ! -e "${ws}/BOXP-1211" ]] || fail "Done-lane behaviour changed: shared parent kept"
+
+  # 2026-12-08 codex review P0 follow-ups (spec §6.3). Each Archive done
+  # ticket below has one old run whose deletion would break something else.
+  new_archive_parent() { # ticket -> clone path in run r1
+    local p="${ws}/$1/${r1}/ghq/github.com/boxp/example"
+    printf '%s\n' "- [x] [[Tickets/$1|$1: archived]] #ticket status::done" >>"${board}"
+    write_prune_ticket "${vault}" "$1" "done" "${2:-2020-01-01}"
+    mkdir -p "$(dirname "${p}")"
+    git clone -q "${source}" "${p}"
+    git -C "${p}" remote set-url origin https://github.com/boxp/example.git
+    git -C "${p}" update-ref refs/remotes/origin/main HEAD
+    printf '%s\n' "${p}"
+  }
+  # A live process inside the run (fixture process table).
+  local p1213 p1214 p1215 p1216 p1217 p1218 recent
+  p1213="$(new_archive_parent BOXP-1213)"
+  mkdir -p "${tmp}/proc/102"
+  ln -s "${p1213}" "${tmp}/proc/102/cwd"
+  # The referencing clone keeps its Git directory elsewhere (--separate-git-dir).
+  p1214="$(new_archive_parent BOXP-1214)"
+  ref="${ws}/BOXP-1209/${r2}/ghq/github.com/boxp/example1214"
+  git clone -q --shared --separate-git-dir "${tmp}/sep1214" "${p1214}" "${ref}"
+  # The alternates line is quoted the way Git reads it (octal escape included).
+  p1215="$(new_archive_parent BOXP-1215)"
+  ref="${ws}/BOXP-1209/${r2}/ghq/github.com/boxp/example1215"
+  git clone -q --shared "${p1215}" "${ref}"
+  printf '"\\057%s"\n' "${p1215#/}/.git/objects" >"${ref}/.git/objects/info/alternates"
+  git -C "${ref}" cat-file -e HEAD || fail "quoted alternates fixture is not readable by git"
+  # A worktree outside the run whose path holds a newline.
+  p1216="$(new_archive_parent BOXP-1216)"
+  git -C "${p1216}" worktree add -q -b nl "${tmp}/out"$'\n'"side" HEAD
+  # A bare clone inside the run with a worktree outside it.
+  printf '%s\n' "- [x] [[Tickets/BOXP-1217|BOXP-1217: archived]] #ticket status::done" >>"${board}"
+  write_prune_ticket "${vault}" BOXP-1217 "done" 2020-01-01
+  p1217="${ws}/BOXP-1217/${r1}/bare.git"
+  mkdir -p "$(dirname "${p1217}")"
+  git clone -q --bare "${source}" "${p1217}"
+  git -C "${p1217}" worktree add -q -b bare-wt "${tmp}/bare-wt" HEAD
+  # Closed today, so old runs go through the stale path; still referenced.
+  p1218="$(new_archive_parent BOXP-1218 "$(date -u +%Y-%m-%d)")"
+  add_prune_run "${state}" "${source}" BOXP-1218 "${r2}" >/dev/null
+  add_prune_run "${state}" "${source}" BOXP-1218 "${r3}" >/dev/null
+  recent="$(date -u +%Y%m%dT%H%M%SZ)-00000000-0000-0000-0000-000000000009"
+  ref="${ws}/BOXP-1219/${recent}/ghq/github.com/boxp/example"
+  write_prune_ticket "${vault}" BOXP-1219 "in-progress" 2020-01-01
+  mkdir -p "$(dirname "${ref}")"
+  git clone -q --shared "${p1218}" "${ref}"
+  PATH="${bin}:$PATH" GH_FAKE_KNOWN_SHAS="${known}" CODEX_TASK_BOARD_WORKSPACE_STALE_PRUNE=true \
+    run_prune "${vault}" "${state}" >"${out}" || fail "prune with the review follow-up fixtures failed"
+  [[ -d "${p1213}" ]] || fail "Archive run with a live process was removed"
+  assert_file_contains "${out}" "BOXP-1213/${r1} reason=process-active"
+  [[ -d "${p1214}" ]] || fail "Archive run referenced from a separate git dir was removed"
+  assert_file_contains "${out}" "BOXP-1214/${r1} reason=alternates-referenced"
+  [[ -d "${p1215}" ]] || fail "Archive run referenced through a quoted alternates line was removed"
+  assert_file_contains "${out}" "BOXP-1215/${r1} reason=alternates-referenced"
+  [[ -d "${p1216}" ]] || fail "Archive run with a newline-path worktree was removed"
+  assert_file_contains "${out}" "BOXP-1216/${r1} reason=shared-parent"
+  [[ -d "${p1217}" ]] || fail "Archive run holding a bare parent was removed"
+  assert_file_contains "${out}" "BOXP-1217/${r1} reason=shared-parent"
+  [[ -d "${p1218}" ]] || fail "Archive run referenced while within retention was removed by the stale path"
+  assert_file_contains "${out}" "BOXP-1218/${r1} reason=alternates-referenced"
+  unset CODEX_TASK_BOARD_PRUNE_PROC_ROOT CODEX_TASK_BOARD_PRUNE_MOUNTINFO
 }
 test_prune_invalid_settings_fall_back_to_defaults() {
   local tmp vault state out

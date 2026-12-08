@@ -13362,20 +13362,22 @@
                            (catch Exception _ {:reason "locked"}))
                       {:reason "locked"}))
         cards (board-card-entries ticket-id)
-        settled (map settled-card-lane cards)]
-    (cond
-      (= "locked" (:reason lock-info)) (assoc lock-info :eligible? false)
-      (nil? cards) {:eligible? false :reason "board-unreadable"}
-      ;; The board lane is the source of truth and frontmatter only follows at
-      ;; the next sync, so a card moved out of Done wins over `status: done`.
-      ;; Tickets without a card are judged by frontmatter alone. A checked
-      ;; status::done card in Archive counts as Done (BOXP-1136).
-      (nil? (ticket-frontmatter-or-nil ticket-id)) {:eligible? false :reason "ticket-missing"}
-      lock-info (assoc lock-info :eligible? false)
-      (some nil? settled) {:eligible? false :reason "not-done"}
-      :else (let [decision (prune-ticket-decision (ticket-frontmatter-or-nil ticket-id) today-date retention-days)]
-              (cond-> decision
-                (and (:eligible? decision) (some #{"Archive"} settled)) (assoc :archive? true))))))
+        settled (map settled-card-lane cards)
+        ;; BOXP-1136 §6.3: any Archive card (settled or not, done or stale
+        ;; mode) brings the reference checks; off restores the old reading.
+        archive? (and (archive-done-enabled?) (some #(= "Archive" (:lane %)) cards))]
+    (cond-> (cond
+        (= "locked" (:reason lock-info)) (assoc lock-info :eligible? false)
+        (nil? cards) {:eligible? false :reason "board-unreadable"}
+        ;; The board lane is the source of truth and frontmatter only follows at
+        ;; the next sync, so a card moved out of Done wins over `status: done`.
+        ;; Tickets without a card are judged by frontmatter alone. A checked
+        ;; status::done card in Archive counts as Done (BOXP-1136).
+        (nil? (ticket-frontmatter-or-nil ticket-id)) {:eligible? false :reason "ticket-missing"}
+        lock-info (assoc lock-info :eligible? false)
+        (some nil? settled) {:eligible? false :reason "not-done"}
+        :else (prune-ticket-decision (ticket-frontmatter-or-nil ticket-id) today-date retention-days))
+      archive? (assoc :archive? true))))
 
 (def unmeasured-workspace {:apparent-bytes nil :allocated-bytes nil :measured? false :basis "unmeasured"})
 
@@ -13845,49 +13847,124 @@
     (filter #(fs/directory? % {:nofollow-links true}) (fs/list-dir dir))
     []))
 
+(defn- read-text [path]
+  (String. (java.nio.file.Files/readAllBytes (fs/path path)) "UTF-8"))
+
+(defn- strip-one-newline [s]
+  (str/replace s #"\r?\n\z" ""))
+
+(defn git-unquote-path
+  "A path line as Git reads it from objects/info/alternates: a line starting
+  with a double quote is C-style quoted (\\\\ \\\" \\n \\t ... and \\ooo
+  octal bytes), any other line is taken as is."
+  [line]
+  (if-not (str/starts-with? line "\"")
+    line
+    (let [out (java.io.ByteArrayOutputStream.)
+          s line n (count s)]
+      (loop [i 1]
+        (cond
+          (>= i n) (throw (ex-info "unterminated quoted path" {}))
+          (= \" (.charAt s i)) (String. (.toByteArray out) "UTF-8")
+          (= \\ (.charAt s i))
+          (let [c (when (< (inc i) n) (.charAt s (inc i)))
+                simple {\a 7 \b 8 \f 12 \n 10 \r 13 \t 9 \v 11 \\ 92 \" 34}]
+            (cond
+              (contains? simple c) (do (.write out (int (simple c))) (recur (+ i 2)))
+              (and c (<= (int \0) (int c) (int \3)) (<= (+ i 4) n)
+                   (re-matches #"[0-7]{3}" (subs s (inc i) (+ i 4))))
+              (do (.write out (Integer/parseInt (subs s (inc i) (+ i 4)) 8)) (recur (+ i 4)))
+              :else (throw (ex-info "bad escape in quoted path" {}))))
+          :else (let [b (.getBytes (str (.charAt s i)) "UTF-8")]
+                  (.write out b 0 (alength b)) (recur (inc i))))))))
+
+(defn- clone-common-dir
+  "The common Git directory of the clone or worktree at `repo`: `.git` itself,
+  or where a `.git` file (`gitdir: X`, also from --separate-git-dir) points,
+  followed by its `commondir` for a linked worktree. Throws when unreadable."
+  [repo]
+  (let [dot-git (fs/path repo ".git")]
+    (cond
+      (fs/directory? dot-git {:nofollow-links true}) dot-git
+      (fs/regular-file? dot-git {:nofollow-links true})
+      (let [[_ target] (re-matches #"(?s)gitdir: (.+)" (strip-one-newline (read-text dot-git)))
+            _ (when-not target (throw (ex-info (str "gitfile unreadable repo=" repo) {})))
+            git-dir (let [p (fs/path target)] (if (fs/absolute? p) p (fs/path repo p)))
+            commondir (fs/path git-dir "commondir")]
+        (if (fs/regular-file? commondir {:nofollow-links true})
+          (let [p (fs/path (strip-one-newline (read-text commondir)))]
+            (if (fs/absolute? p) p (fs/path git-dir p)))
+          git-dir))
+      :else nil)))
+
 (defn alternates-reference-hold
   "BOXP-1136 §6.3: a reason when a clone at the standard place of another run
   (workspaces/<ticket>/<run>/ghq/github.com/<owner>/<repo>) borrows objects
-  from inside `run-real` through objects/info/alternates."
+  from inside `run-real` through objects/info/alternates. The clone's Git
+  directory may sit elsewhere (`.git` file) and alternates lines may be
+  quoted the way Git writes them."
   [run-real]
   (first
    (for [ticket (subdirs (workspaces-dir)) run (subdirs ticket)
+         :when (not (fs/starts-with? (fs/real-path run) run-real))
          owner (subdirs (fs/path run "ghq" "github.com")) repo (subdirs owner)
-         :let [alt (fs/path repo ".git" "objects" "info" "alternates")]
-         :when (and (fs/regular-file? alt {:nofollow-links true})
-                    (not (fs/starts-with? (fs/real-path run) run-real)))
-         line (str/split-lines (slurp (str alt)))
-         :let [p (str/trim line)]
+         :let [common (clone-common-dir repo)
+               objects (some-> common (fs/path "objects"))
+               alt (some-> objects (fs/path "info" "alternates"))]
+         :when (and alt (fs/regular-file? alt {:nofollow-links true}))
+         line (str/split-lines (read-text alt))
+         :let [p (git-unquote-path (str/trim line))]
          :when (and (not (str/blank? p)) (not (str/starts-with? p "#")))
-         :let [target (if (fs/absolute? p) (fs/path p) (fs/path (fs/parent (fs/parent alt)) p))]
+         :let [target (if (fs/absolute? p) (fs/path p) (fs/path objects p))]
          :when (and (fs/exists? target) (fs/starts-with? (fs/real-path target) run-real))]
      (str "alternates-referenced by=" (fs/relativize (workspaces-dir) repo)))))
 
+(defn run-git-dirs
+  "Every Git directory inside the run, bare clones and `.git` directories alike
+  (a directory holding a HEAD file and an objects directory). Symlinks are not
+  followed."
+  [run-real]
+  (let [found (volatile! [])]
+    (letfn [(visit [dir]
+              (when (and (fs/regular-file? (fs/path dir "HEAD") {:nofollow-links true})
+                         (fs/directory? (fs/path dir "objects") {:nofollow-links true}))
+                (vswap! found conj dir))
+              (doseq [entry (fs/list-dir dir)
+                      :when (fs/directory? entry {:nofollow-links true})]
+                (visit entry)))]
+      (visit run-real))
+    @found))
+
+(defn shared-parent-hold
+  "BOXP-1136 §6.3: a reason when a Git directory inside the run (bare or not)
+  has a linked worktree outside the run. Read from <git-dir>/worktrees/*/gitdir
+  (the worktree's `.git` file path, kept whole so newlines in it survive)."
+  [run-real]
+  (first
+   (for [git-dir (run-git-dirs run-real)
+         entry (subdirs (fs/path git-dir "worktrees"))
+         :let [gitdir-file (fs/path entry "gitdir")]
+         :when (fs/exists? gitdir-file {:nofollow-links true})
+         :let [p (fs/path (strip-one-newline (read-text gitdir-file)))
+               wt (if (fs/absolute? p) (fs/parent p) (fs/parent (fs/path entry p)))]
+         :when (and (fs/exists? wt {:nofollow-links true})
+                    (not (fs/starts-with? (fs/real-path wt) run-real)))]
+     (str "shared-parent git-dir=" (one-line (str (fs/relativize run-real git-dir)))
+          " worktree=" (one-line (str wt))))))
+
 (defn archive-reference-hold
-  "BOXP-1136 §6.3: only for runs of a ticket settled through an Archive card.
-  Keeps a run whose own clone is the parent of a worktree outside the run, or
-  whose objects another run's clone borrows; a failed check keeps it too."
-  [run-real checkouts]
+  "BOXP-1136 §6.3: only for runs of a ticket with an Archive card. Keeps a run
+  that is live (process or mount), whose Git directory is the parent of a
+  worktree outside the run, or whose objects another run's clone borrows; a
+  failed check keeps it too."
+  [run-real]
   (try
-    (or (some (fn [{:keys [path]}]
-                (let [git-dir (some-> (git-path path "--git-dir") fs/real-path)
-                      common (some-> (git-path path "--git-common-dir") fs/real-path)]
-                  (when (or (nil? git-dir) (nil? common))
-                    (throw (ex-info (str "git-dir unreadable checkout=" path) {})))
-                  (when (and (= git-dir common) (fs/starts-with? common run-real))
-                    (let [r (command-result ["git" "-C" (str path) "worktree" "list" "--porcelain"])]
-                      (when-not (zero? (:exit r))
-                        (throw (ex-info (str "worktree list failed checkout=" path) {})))
-                      (some (fn [wt]
-                              (let [wt (fs/path wt)]
-                                (when (and (fs/exists? wt {:nofollow-links true})
-                                           (not (fs/starts-with? (fs/real-path wt) run-real)))
-                                  (str "shared-parent checkout=" (fs/relativize run-real (fs/real-path path)) " worktree=" wt))))
-                            (keep #(second (re-matches #"worktree (.*)" %)) (str/split-lines (:out r))))))))
-              checkouts)
+    (or (stale-process-hold run-real)
+        (shared-parent-hold run-real)
         (alternates-reference-hold run-real))
     (catch Exception e
       (str "shared-parent-check-failed " (one-line (.getMessage e))))))
+
 
 (defn prune-run-under-guard!
   "Must run inside with-ticket-lock-guard so no run of the ticket can start
@@ -13959,8 +14036,8 @@
                          (some #(inspect-ignored (:path %) (:repo %)) checkouts))
             ;; BOXP-1136 §6.3: a ticket settled through an Archive card keeps
             ;; runs that are a shared parent or a reference target.
-            archive-hold (when (and (= mode :done) (:archive? ticket) (not held))
-                           (archive-reference-hold run-real checkouts))
+            archive-hold (when (and (:archive? ticket) (not held) (not stale-hold))
+                           (archive-reference-hold run-real))
             branch (ticket-worktree-branch ticket-id run-id)
             branch-repos (distinct (keep (fn [{:keys [external-common-dir repo]}]
                                            (when external-common-dir
@@ -13972,8 +14049,7 @@
                                  (measure-workspace! ctx run-path false 30)))
             recheck (delay (if locked-unguarded?
                              (with-ticket-lock-guard ticket-id #(prune-ticket-status ctx ticket-id))
-                             (prune-ticket-status ctx ticket-id)))
-            late-archive-hold (delay (archive-reference-hold run-real checkouts))]
+                             (prune-ticket-status ctx ticket-id)))]
         (cond
           held
           (hold (str (:hold held) " checkout=" (fs/relativize run-path (:path held))))
@@ -14006,11 +14082,11 @@
                               (now) (stale-retention-hours) (keep-latest-runs))))))))
           (do (unsalvage!) {:result :ticket-skipped :reason (:reason @recheck)})
 
-          ;; BOXP-1136 §6.3: the card may have moved from Done to Archive
-          ;; during inspection, so the reference check also follows the
-          ;; final recheck (it is repeated right before deletion anyway).
-          (and (= mode :done) (:archive? @recheck) (force late-archive-hold))
-          (do (unsalvage!) (hold @late-archive-hold))
+          ;; BOXP-1136 §6.3: an Archive card that appeared during inspection
+          ;; did not get the reference checks, which run before this final
+          ;; recheck; keep the run and let the next pass check from the start.
+          (and (:archive? @recheck) (not (:archive? ticket)))
+          (do (unsalvage!) (hold "archive-card-appeared-during-inspection"))
 
           :else
           (let [measurement @measurement]
