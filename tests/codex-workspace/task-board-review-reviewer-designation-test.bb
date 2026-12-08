@@ -219,6 +219,57 @@
         (let [ctx (build-review-context! run "BOXP-1" pr [pr])]
           (is (= {:error "build-failed" :owner-approvals :unknown} ctx)))))))
 
+(deftest pr-url-spellings
+  (testing "rule 3.1: every spelling normalize-pr-url reads as this PR counts (query, fragment, path, host case, head case)"
+    (doseq [url [(str pr "?notification_referrer_id=x") (str pr "#issuecomment-1") (str pr "/files")
+                 "HTTPS://GITHUB.COM/example/project/pull/9" "https://GitHub.com/Example/Project/pull/009"]]
+      (is (= (normalize-pr-url pr) (normalize-pr-url url)) url)
+      (is (= {:reviewer :claude :designation "CD-01" :head head0}
+             (decide (add-condition base-ticket "承認" (designation-text url head0) "hermes-agent" :reply-id "r1") pr head0 "codex"))
+          url))
+    (is (= {:reviewer :claude :designation "CD-01" :head head0}
+           (decide (add-condition base-ticket "承認" (designation-text pr (str/upper-case head0)) "hermes-agent" :reply-id "r1") pr head0 "codex"))))
+  (testing "a different PR number or repository is still another PR"
+    (doseq [url ["https://github.com/example/project/pull/90" "https://github.com/example/other/pull/9"]]
+      (is (= {:reviewer :codex} (decide (add-condition base-ticket "承認" (designation-text url head0) "hermes-agent" :reply-id "r1") pr head0 "codex")) url))))
+
+(deftest owner-reply-refs-withheld
+  (testing "rule 5: the Owner's reply references reach neither the claude request nor its bundle; the diff is unchanged"
+    (let [bundle (str (doto (fs/path (fs/create-temp-dir) "bundle") fs/create-dirs))
+          _ (spit (str (fs/path bundle "ticket.md")) "## Conditions\n- CD-01【承認】x\n  - 由来: hermes-agent reply_id=om-777 at 2026-12-08\n  - 由来: owner event=ev-555\n")
+          _ (fs/create-dirs (fs/path bundle "refs"))
+          _ (spit (str (fs/path bundle "refs" "n.md")) "Notes: reply-id=om-888; ok\n")
+          ctx {:dir bundle :ticket-id "BOXP-1" :core "# BOXP-1\n由来: hermes-agent reply_id=om-777" :pr-url pr :pr-urls [pr]
+               :refs [] :unavailable [] :owner-approvals (review-owner-approvals designated)}
+          {r :result calls :calls} (fake-review! designated "codex" [0 (claude-json clean)] {:ctx ctx})
+          in (str (:in (:opts (first (claude-calls calls)))))
+          files (str/join "\n" (map #(slurp (str %)) (filter fs/regular-file? (fs/glob bundle "**"))))]
+      (is (true? (:ok? r)))
+      (is (= 1 (count (claude-calls calls))))
+      (doseq [v ["om-777" "ev-555" "om-888" "reply_id=r1"]]
+        (is (not (str/includes? in v)) v)
+        (is (not (str/includes? files v)) v))
+      (is (str/includes? files "reply_id=<withheld>"))
+      (is (str/ends-with? in "diff --git a/x b/x\n+changed\n"))))
+  (testing "rule 10: a bundle the references cannot be removed from is not given to claude; codex is not run either"
+    (let [bundle (str (doto (fs/path (fs/create-temp-dir) "bundle") fs/create-dirs))
+          ctx {:dir bundle :ticket-id "BOXP-1" :core "# BOXP-1" :pr-url pr :pr-urls [pr]
+               :refs [] :unavailable [] :owner-approvals (review-owner-approvals designated)}]
+      (with-redefs [withhold-owner-reply-refs-in-dir! (fn [_] (throw (ex-info "read-only" {})))]
+        (let [{r :result calls :calls} (fake-review! designated "codex" [0 (claude-json clean)] {:ctx ctx})]
+          (is (empty? (claude-calls calls)))
+          (is (empty? (codex-calls calls)))
+          (is (= "reviewer_designation_unresolved" (:review-failure-code r)))
+          (is (false? (:retryable? r)))))))
+  (testing "the default codex review is unchanged (bundle not rewritten)"
+    (let [bundle (str (doto (fs/path (fs/create-temp-dir) "bundle") fs/create-dirs))
+          _ (spit (str (fs/path bundle "ticket.md")) "由来: hermes-agent reply_id=om-777\n")
+          ctx {:dir bundle :ticket-id "BOXP-1" :core "# BOXP-1" :pr-url pr :pr-urls [pr]
+               :refs [] :unavailable [] :owner-approvals []}
+          {r :result} (fake-review! base-ticket "codex" [0 (claude-json clean)] {:ctx ctx})]
+      (is (true? (:ok? r)))
+      (is (str/includes? (slurp (str (fs/path bundle "ticket.md"))) "om-777")))))
+
 (deftest gate-level
   (testing "rule 8: the gate keeps which PR claude reviewed; example 11: no designation, no switch"
     (let [run (str (doto (fs/path (fs/create-temp-dir) "BOXP-1" "run") fs/create-dirs))

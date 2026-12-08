@@ -5606,7 +5606,26 @@
 
 (def review-designation-re
   ;; Spec rule 2: the text of a verified 【承認】 starts with this, full 40-hex head.
-  #"^独立レビュアー:\s*claude\s+(https://github\.com/[^/\s]+/[^/\s]+/pull/\d+)/?\s+([0-9a-f]{40})(?:\s|$)")
+  ;; Rule 3.1: any spelling `normalize-pr-url` reads as the same PR counts (scheme
+  ;; and host in any case, a trailing path, query or fragment); the head in any case.
+  #"^独立レビュアー:\s*claude\s+((?i:https://github\.com)/[^/\s?#]+/[^/\s?#]+/pull/\d+)(?:[/?#]\S*)?\s+([0-9a-fA-F]{40})(?:\s|$)")
+
+(def owner-reply-ref-re
+  ;; Spec rule 5: the Owner's reply references (由来 reply_id=/event=) are internal
+  ;; metadata and are withheld from the claude request and its bundle.
+  #"(?i)\b(reply[_-]?id|event)=[^\s,;)\]]+")
+
+(defn withhold-owner-reply-refs [text]
+  (str/replace (str text) owner-reply-ref-re "$1=<withheld>"))
+
+(defn withhold-owner-reply-refs-in-dir!
+  "Rewrites every regular file of the claude review bundle without the Owner's
+  reply references (spec rule 5). Throws when a file cannot be rewritten."
+  [dir]
+  (doseq [f (fs/glob dir "**") :when (fs/regular-file? f)]
+    (let [text (slurp (str f))
+          out (withhold-owner-reply-refs text)]
+      (when (not= text out) (spit (str f) out)))))
 
 (defn claude-route? [assignee]
   (boolean (re-matches #"(?:claude|fable)(?:-.*)?" (str assignee))))
@@ -5620,7 +5639,7 @@
   (let [pr (normalize-pr-url pr-url)
         for-pr (keep (fn [{:keys [id text]}]
                        (when-let [[_ url h] (re-find review-designation-re (str/trim (str text)))]
-                         (when (= pr (normalize-pr-url url)) {:id id :head h})))
+                         (when (= pr (normalize-pr-url url)) {:id id :head (str/lower-case h)})))
                      approvals)
         exact (filter #(and (some? head) (= head (:head %))) for-pr)]
     (cond
@@ -5711,9 +5730,15 @@
         designation (review-reviewer-designation (when (sequential? approvals) approvals) pr-url head assignee)
         ;; Fail-closed: the designation cannot be told, or the designated claude
         ;; review has no bundle to run in. Neither runs codex in its place.
+        ;; Spec rule 5: the Owner's reply references never reach claude; a bundle
+        ;; they cannot be removed from is not given to it (rule 10, fail-closed).
+        refs-withheld? (when (and (sequential? approvals) (= :claude (:reviewer designation)) (some? (:dir ctx)))
+                         (try (withhold-owner-reply-refs-in-dir! (:dir ctx)) true
+                              (catch Exception e (log! (str "claude review bundle withholding failed: " (.getMessage e))) false)))
         designation-unresolved (cond
                                  (= :unknown approvals) "approvals-unreadable"
-                                 (and (= :claude (:reviewer designation)) (nil? (:dir ctx))) "review-context-unavailable")
+                                 (and (= :claude (:reviewer designation)) (nil? (:dir ctx))) "review-context-unavailable"
+                                 (false? refs-withheld?) "owner-refs-not-withheld")
         claude? (and (nil? designation-unresolved) (= :claude (:reviewer designation)) (some? (:dir ctx)))
         _ (when claude? (fs/delete-if-exists review-path))
         started-ns (System/nanoTime)
@@ -5721,7 +5746,9 @@
                designation-unresolved nil
                undeliverable? nil
                claude? @(p/process (claude-review-command)
-                                   {:in prompt :out :string :err :string :dir (:dir ctx)})
+                                   ;; The diff is the change under review and is sent as is.
+                                   {:in (str (withhold-owner-reply-refs (subs prompt 0 (- (count prompt) (count diff)))) diff)
+                                    :out :string :err :string :dir (:dir ctx)})
                :else @(p/process (cond-> ["codex" "exec"
                                   "--json"
                                   "--skip-git-repo-check"
