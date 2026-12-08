@@ -13234,6 +13234,8 @@
 ;; checkout held by commit-not-on-github. A record only: nothing below changes
 ;; whether a run is held, and any failure gives "unknown".
 (def hold-class-max-candidates 50)
+;; Git work for one checkout's class stops here (record only: never stall prune).
+(def hold-class-git-seconds 60)
 (def hold-class-rank {"U1" 1 "U2" 2 "unknown" 3 "U3" 4})
 
 (defn hold-class-max-lookups []
@@ -13286,7 +13288,11 @@
   `unpushed` is what inspect-checkout found: {:repo :shas}."
   [{:keys [gh-cache class-budget]} run-real checkout {:keys [repo shas]}]
   (try
-    (let [git (fn [& args] (command-result (into ["git" "-C" (str checkout)] args)))
+    (let [deadline (+ (System/nanoTime) (* hold-class-git-seconds 1000000000))
+          git (fn [& args]
+                (let [left (quot (- deadline (System/nanoTime)) 1000000000)]
+                  (when (< left 1) (throw (ex-info "hold class time limit" {})))
+                  (command-result (into ["git" "-C" (str checkout)] args) {:timeout-seconds left})))
           out! (fn [r] (if (zero? (:exit r)) (:out r) (throw (ex-info "git failed" {}))))
           budget (or class-budget (atom 0))
           ;; Only lookups not answered earlier in this pass use the budget.

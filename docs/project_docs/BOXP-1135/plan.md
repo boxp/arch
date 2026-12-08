@@ -14,7 +14,7 @@
   - `fixture`: run の `tmp/` の下・場所に `workspaces` の段がある・origin のリポジトリが GitHub に無い（404）。
   - それ以外は GitHub に無い commit ごとに U1（tree が比べる相手と同じ）/ U2（足した・変えたファイルが比べる相手の同じ場所に同じ blob）/ U3（それ以外）/ unknown（比べられない）を当て、重い方（U1 < U2 < unknown < U3）を採る。
   - 比べる相手: GitHub にあると確かめた、作業コピーの HEAD と `refs/remotes/origin/<既定ブランチ>` の先。
-- GitHub への問い合わせは 1 回の回収で `CODEX_TASK_BOARD_HOLD_CLASS_MAX_LOOKUPS`（既定 300）まで。越えたら `unknown`。失敗も `unknown`。
+- GitHub への問い合わせは 1 回の回収で `CODEX_TASK_BOARD_HOLD_CLASS_MAX_LOOKUPS`（既定 300）まで、区分のための git は 1 作業コピーにつき合計 60 秒まで。越えたら `unknown`。失敗も `unknown`。
 - 記録: `prune: hold` の行、`metrics/workspace-capacity.edn` の `:hold-class`・`:held-by-class`・`:held-bytes-by-class`、`workspace-metrics` の `held-bytes-by-class=`。
 
 ## C4: `task-board-runner-test.sh` の一時ディレクトリを後片付けする
