@@ -2386,7 +2386,9 @@
                             :budget-exhausted? :gate-budget :low-priority-findings :blocking-findings
                             :review-judgment-failure :review-judgment-ids :review-criteria
                             ;; BOXP-935: reviewed head (SHA) and the history breakdown (counts only).
-                            :head :review-history]))
+                            :head :review-history
+                            ;; BOXP-1141: enumerated value, class and in-gate re-runs only.
+                            :review-failure-code :review-failure-class :review-reruns]))
 
 (defn review-judgment-ids
   "BOXP-984: the Hn named by an invalid-output gate, kept only when Hn-shaped."
@@ -2409,7 +2411,11 @@
                  :codex-review (case (:failure-kind review-gate)
                                  :findings "codex-review-findings"
                                  :invalid-output "codex-review-invalid-output"
-                                 "codex-review-command-error")
+                                 ;; BOXP-1141 (spec rule 6)
+                                 (case (:review-failure-class review-gate)
+                                   :transient "codex-review-transient-error"
+                                   :input-too-large "codex-review-input-too-large"
+                                   "codex-review-command-error"))
                  :pr-url "missing-pr-url"
                  :pr-gate "pr-gate-api-error"
                  "pr-gate-failure")
@@ -2420,12 +2426,22 @@
                :codex-review (case (:failure-kind review-gate)
                                :findings (str "Codex review reported P0/P1 blocking finding(s). Fix only the findings listed in the blocking artifact; P2/P3/nit findings are non-blocking reference and are not retry conditions. Blocking artifact: " (get-in review-gate [:blocking-findings :path]))
                                :invalid-output (str "Codex review output violated the result or finding format (" (:review-judgment-failure review-gate) (when-let [ids (seq (review-judgment-ids review-gate))] (str ": " (str/join ", " ids))) "); the gate could not be judged and this is not treated as a finding. Inspect the review artifact and re-run review manually.")
-                               "Codex review command failed; the gate could not evaluate.")
+                               ;; BOXP-1141 (spec rule 5): fixed text per class only.
+                               (case (:review-failure-class review-gate)
+                                 :transient (str "Codex review ended without a result (" (:review-failure-code review-gate)
+                                                 ") after " (inc (long (or (:review-reruns review-gate) 0))) " attempt(s) on the same head. This is not a finding and not a pass. "
+                                                 "Do not rephrase, hide or remove content of the PR to get around it. If nothing else needs fixing, return TASK_BOARD_RESULT: continue with the same PR URL; the gate runs the review again within the retry limit.")
+                                 :input-too-large (str "Codex review could not start: the PR diff exceeds the review input limit (" (:review-failure-code review-gate) "). This is not a finding and not a pass. "
+                                                       "Make the diff smaller in a legitimate way (split the PR, keep generated or vendored files out of the diff) so every change is still reviewed, then return TASK_BOARD_RESULT: continue with the PR URL(s).")
+                                 (str "Codex review command failed (" (or (:review-failure-code review-gate) "unknown") "); the gate could not evaluate and needs the Owner.")))
                :pr-url "Review was requested without a GitHub PR URL."
                :pr-gate "PR gate evaluation failed. Re-run the gate after checking GitHub availability."
                "PR gate failed; inspect the PR and referenced run artifacts.")}
      (when-let [ids (seq (review-judgment-ids review-gate))]
        {:review-judgment-ids (vec ids)})
+     (when (and (= :codex-review gate) (= :command-error (:failure-kind review-gate)))
+       (cond-> {:review-failure-code (or (:review-failure-code review-gate) "unknown")}
+         (:review-reruns review-gate) (assoc :review-reruns (:review-reruns review-gate))))
      (when (and (= :codex-review gate) (= :findings (:failure-kind review-gate)))
        {:blocking-findings-path (get-in review-gate [:blocking-findings :path])
         :blocking-findings-count (get-in review-gate [:blocking-findings :count])
@@ -4601,6 +4617,81 @@
      ;; BOXP-984: the Hn behind the reason (validated Hn shape only, no reviewer text).
      :reason-ids (when (= reason :prior-unresolved-without-finding) unresolved-untagged)}))
 
+;; ---------------------------------------------------------------------------
+;; BOXP-1141: a review that ended without a result is classified from enumerated
+;; values only (spec: Projects/task-board-review-command-failure/spec.md). No
+;; message, stderr or review text is kept; only the value and its class.
+
+(def review-failure-transient-codes
+  #{"cyber_policy" "server_overloaded" "internal_server_error" "http_connection_failed"
+    "response_stream_connection_failed" "response_stream_disconnected"})
+
+(def review-failure-input-codes #{"input_too_large"})
+
+(defn codex-sessions-dir []
+  (str (fs/path (or (not-empty (System/getenv "CODEX_HOME"))
+                    (str (fs/path (System/getProperty "user.home") ".codex")))
+                "sessions")))
+
+(defn- review-failure-code-value
+  "An enumerated value (string, or a variant object keyed by its name) or nil."
+  [v]
+  (let [s (cond (string? v) v
+                (keyword? v) (name v)
+                (and (map? v) (= 1 (count v))) (let [k (key (first v))] (if (keyword? k) (name k) (str k)))
+                :else nil)]
+    (when s
+      (if (re-matches #"[a-z][a-z0-9_]{0,63}" s) s "unknown"))))
+
+(defn- review-failure-json-events [s]
+  (keep (fn [line] (try (let [e (json/parse-string line true)] (when (map? e) e)) (catch Exception _ nil)))
+        (str/split-lines (or s ""))))
+
+(defn- review-failure-from-events [events]
+  (some (fn [e]
+          (when (#{"turn.failed" "error"} (:type e))
+            (or (review-failure-code-value (or (get-in e [:error :codex_error_info]) (:codex_error_info e)))
+                (let [msg (str (or (get-in e [:error :message]) (:message e)))]
+                  (when (str/includes? msg "flagged for possible cybersecurity risk") "cyber_policy")))))
+        events))
+
+(defn- review-failure-from-session [sessions-dir thread-id]
+  (when (and (string? thread-id)
+             (re-matches #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" thread-id)
+             sessions-dir (fs/directory? sessions-dir))
+    (try
+      (when-let [f (first (fs/glob sessions-dir (str "*/*/*/rollout-*-" thread-id ".jsonl")))]
+        (->> (review-failure-json-events (slurp (str f)))
+             (keep (fn [e] (when (= "task_complete" (get-in e [:payload :type]))
+                             (get-in e [:payload :error :codex_error_info]))))
+             last
+             review-failure-code-value))
+      (catch Exception _ nil))))
+
+(defn codex-review-failure
+  "Spec rules 2 and 3: {:code value :class :transient|:input-too-large|:owner}."
+  [proc & [{:keys [sessions-dir]}]]
+  (let [events (review-failure-json-events (:out proc))
+        thread-id (:thread_id (first (filter #(= "thread.started" (:type %)) events)))
+        code (or (review-failure-from-events events)
+                 (some-> (re-find #"\"input_error_code\"\s*:\s*\"([^\"]*)\"" (str (:err proc))) second review-failure-code-value)
+                 (review-failure-from-session (or sessions-dir (codex-sessions-dir)) thread-id)
+                 "unknown")]
+    {:code code
+     :class (cond (review-failure-transient-codes code) :transient
+                  (review-failure-input-codes code) :input-too-large
+                  :else :owner)}))
+
+(defn review-failure-fingerprint-key
+  "Spec rule 4: the same PR, value and head share one retry count."
+  [g]
+  (str "command-error|" (:review-failure-code g) "|" (:head g)))
+
+(defn review-transient-rerun-limit []
+  (let [n (try (Long/parseLong (str/trim (str (env "CODEX_TASK_BOARD_REVIEW_TRANSIENT_RERUN_LIMIT" "1"))))
+               (catch Exception _ 1))]
+    (max 0 (min 2 n))))
+
 (defn record-codex-review-usage! [run-dir artifact-base pr-url proc duration-ms & [criteria]]
   (try
     (let [events (keep (fn [line]
@@ -5562,13 +5653,20 @@
                      "; the review was not run because the reviewer could not read every earlier finding.")}
 
       (not (zero? (:exit proc)))
-      {:ok? false
-       :gate :codex-review
-       :failure-kind :command-error
-       :url pr-url
-       :retryable? false
-       :review-artifact (str review-path)
-       :message (str "codex review command failed: " (:err proc))}
+      ;; BOXP-1141: classified from enumerated values only; never a pass. Only
+      ;; failures that need the Owner stay non-retryable. No stderr text is kept.
+      (let [{:keys [code class]} (codex-review-failure proc)]
+        {:ok? false
+         :gate :codex-review
+         :failure-kind :command-error
+         :review-failure-code code
+         :review-failure-class class
+         :url pr-url
+         :retryable? (not= :owner class)
+         :fingerprint-key (review-failure-fingerprint-key {:review-failure-code code :head head})
+         :review-artifact (str review-path)
+         :message (str "codex review command failed without a result (exit " (:exit proc)
+                       ", reason " code ", class " (name class) "); this is neither a finding nor a pass.")})
 
       :else
       (let [c (classify-codex-review last-message)
@@ -5645,6 +5743,21 @@
                 (cond-> (update r :message str (when-not (:error ctx) context-note) history-note
                                 (str/join "" (map #(str " " % ".") notes)))
                   (and (:ok? r) (seq notes)) (assoc :pass-notes notes)))))))
+
+(defn run-codex-review-with-rerun!
+  "BOXP-1141 (spec rule 3): a transient failure is re-run with the same head and
+  prompt inputs, at most review-transient-rerun-limit times; the last result
+  decides and :review-reruns records how many re-runs happened."
+  [run-dir pr-url & [opts]]
+  (let [limit (review-transient-rerun-limit)]
+    (loop [n 0]
+      (let [r (run-codex-review! run-dir pr-url opts)
+            transient? (and (= :command-error (:failure-kind r)) (= :transient (:review-failure-class r)))]
+        (if (and transient? (< n limit))
+          (do (log! (str "codex review for " pr-url " ended without a result (" (:review-failure-code r)
+                         "); re-running it with the same head (" (inc n) "/" limit ")."))
+              (recur (inc n)))
+          (cond-> r (pos? n) (assoc :review-reruns n)))))))
 
 (defn pr-head-oid
   "Head SHA of a PR, or nil when it cannot be read; only ever used as a hint."
@@ -5725,7 +5838,7 @@
                       head0 (:head pr-state)
                       ;; Without a known head nothing could be tied to CI: not reviewed.
                       review (if head0
-                               (run-codex-review! run-dir pr-url {:ticket-id ticket-id :pr-urls pr-urls :head head0
+                               (run-codex-review-with-rerun! run-dir pr-url {:ticket-id ticket-id :pr-urls pr-urls :head head0
                                                                   :base (:base pr-state)})
                                {:ok? true :reviewed-head nil :gate-results []})
                       _ (when (:review-history review) (swap! histories assoc pr-url (:review-history review)))
@@ -8479,7 +8592,8 @@
                                    "; 証跡 " (or (get-in g [:blocking-findings :path]) (str (run-dir ticket-id run-id))))})
                      (:command-error :invalid-output)
                      (let [reason (if (= :command-error (:failure-kind g))
-                                    "command-error"
+                                    ;; BOXP-1141 (spec rule 6): the enumerated value only.
+                                    (str "command-error:" (review-findings-text (or (:review-failure-code g) "unknown") 64))
                                     (str "invalid-output:" (review-findings-text (or (:review-judgment-failure g) "unknown") 40)))
                            id (review-findings-id (concat ["unavailable" u h reason stop] after))]
                        {:id id :kind :unavailable :pr-url u
