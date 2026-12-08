@@ -101,7 +101,8 @@
                                           (or ctx
                                           {:dir ctx-dir :ticket-id ticket-id :core "# BOXP-1" :pr-url url
                                            :pr-urls (vec urls) :refs [] :unavailable []
-                                           :owner-approvals (review-owner-approvals ticket)}))
+                                           :owner-approvals (review-owner-approvals ticket)
+                                           :deploy-prerequisites (review-deploy-prerequisites ticket)}))
                   p/process (fn [cmd opts]
                               (swap! calls conj {:cmd cmd :opts opts})
                               (if (str/includes? (str (first cmd)) "claude")
@@ -196,7 +197,8 @@
 (deftest bundle-failure-keeps-the-designation
   (testing "rule 10: a failed bundle keeps the designation; claude (which never uses the bundle) still reviews, codex does not"
     (let [{r :result calls :calls} (fake-review! designated "codex" [0 (claude-json clean)]
-                                                 {:ctx {:error "build-failed" :owner-approvals (review-owner-approvals designated)}})]
+                                                 {:ctx {:error "build-failed" :owner-approvals (review-owner-approvals designated)
+                                                        :deploy-prerequisites (review-deploy-prerequisites designated)}})]
       (is (= 1 (count (claude-calls calls))))
       (is (empty? (codex-calls calls)))
       (is (true? (:ok? r)))
@@ -279,7 +281,7 @@
                  {:dir bundle :ticket-id "BOXP-1" :pr-url pr :pr-urls [pr "https://github.com/example/private/pull/3"]
                   :core "# BOXP-1: 合成の票\n\n## Summary\n本人の返信『PRIVATEQUOTE』\n由来: hermes-agent reply_id=om-777 event=ev-555"
                   :refs [{:ref "BOXP-2" :rel "Tickets/BOXP-2.md"}] :unavailable [{:ref "Projects/x.md" :reason "not-found"}]
-                  :owner-approvals approvals})]
+                  :owner-approvals approvals :deploy-prerequisites {:items [] :unreadable []}})]
     (testing "rule 5 (allow-list): the claude request and its directory hold no ticket, note, approval or Owner reply text; the diff is unchanged"
       (let [bundle (bundle-with-private)
             {r :result calls :calls} (fake-review! designated "codex" [0 (claude-json clean)]
@@ -336,8 +338,9 @@
       (let [{r :result} (fake-review! designated "codex" [0 (claude-json clean)])]
         (is (false? (:ok? r)))
         (is (= "claude_review_unverified" (:review-failure-code r))))))
-  (testing "example 19: evidence gaps in the review history also stop a claude pass"
-    (with-redefs [review-history-breakdown (fn [_ _] {:runs 1 :items 1 :gaps 1
+  (testing "example 31 (BOXP-1152): a history gap without its kind is a read failure and stops a claude pass"
+    (with-redefs [review-history (fn [& _] {:runs [] :gaps [{:run-id "r" :head head0 :reason "x"}]})
+                  review-history-breakdown (fn [_ _] {:runs 1 :items 1 :gaps 1
                                                       :prior {:resolved 1 :unresolved 0 :unverifiable 0 :unconfirmed 0}
                                                       :new {}})]
       (let [{r :result} (fake-review! designated "codex" [0 (claude-json clean)])]
@@ -589,6 +592,183 @@
           (is (not (str/includes? md "zorblaxquux")) "but not through the history")))))
   (testing "example 28a: the prompt states that P2 owner-accepted takes precedence only inside an item"
     (is (str/includes? (:in (claude-request (with-scope scope-body))) "takes precedence over"))))
+
+;; ---------------------------------------------------------------------------
+;; BOXP-1152 (spec rules 5.2 and 6.1 revised, examples 29-34): a missing past
+;; review record is kept for the audit and no longer stops a designated claude
+;; pass by itself; what this version could not confirm still stops. A deploy
+;; prerequisite in the form `配備前提: <ticket> が Done` is checked by the runner
+;; from the ticket status; only the checked facts reach claude, and a
+;; prerequisite that is not met or cannot be read stops before claude runs.
+;; The cases follow BOXP-1136 / PR #16411 with synthetic data only.
+
+(defn gap [run-id reason kind] (cond-> {:run-id run-id :head head0 :reason reason} kind (assoc :kind kind)))
+
+(def resolved-history
+  {:runs [{:label "R1" :run-id "r1" :head old-head :verdict "issues"
+           :items [{:id "H1" :severity "P1" :location "a.clj:1" :description "wrong result"}]}]})
+
+(def prior-resolved "CODEX_REVIEW_PRIOR: H1 | resolved | fixed in a.clj\n")
+
+(defn review-with-history [ticket hist out]
+  (with-redefs [review-history (fn [& _] hist)]
+    (fake-review! ticket "claude-opus" [0 (claude-json out)])))
+
+(deftest past-record-gaps-are-audit-only
+  (testing "example 29: only past-record gaps (R4/R5 unjudgeable) -> pass, gaps kept for the audit"
+    (let [hist (assoc resolved-history :gaps [(gap "r4" "成果物の所見行を判定できない" :absent)
+                                              (gap "r5" "成果物の所見行を判定できない" :absent)])
+          {r :result calls :calls} (review-with-history designated hist (str clean prior-resolved))]
+      (is (true? (:ok? r)))
+      (is (= [["codex-review" "pass"]] (:gate-results r)))
+      (is (= 1 (count (claude-calls calls))))
+      (is (empty? (codex-calls calls)))
+      (is (= 2 (get-in r [:reviewer :history-gaps])))
+      (is (some #(str/includes? % "過去レビュー証跡の欠落 2 件") (:pass-notes r)))))
+  (testing "example 29: the other absent-record reasons are audit-only too"
+    (doseq [reason ["summary に審査の記録があるが成果物が無い" "ゲートが判定不能とした回" "審査した版を確定できない"
+                    "Notes に審査の記録があるが run の成果物が無い" "summary にこの PR のゲート記録が無い（ゲート判定不明）"
+                    "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）"]]
+      (is (= :absent (review-history-gap-kind reason)) reason)))
+  (testing "example 31: read failures are this review's shortfall"
+    (doseq [reason ["成果物を読めない" "summary を読めない" "summary を読めない（ゲート判定不明）" "run ディレクトリを読めない"
+                    "run 一覧を読めない" "票の Notes を読めない" "履歴の収集に失敗" "未知の理由"]]
+      (is (= :unreadable (review-history-gap-kind reason)) reason)))
+  (testing "example 31: a read-failure gap, a gap without a kind, or a mixed gap stops a claude pass"
+    (doseq [g [(gap "r4" "成果物を読めない" :unreadable)
+               (gap "r4" "x" nil)
+               (gap "r4" "成果物が無い；成果物を読めない" :unreadable)]]
+      (let [{r :result} (review-with-history designated (assoc resolved-history :gaps [g]) (str clean prior-resolved))]
+        (is (false? (:ok? r)) (str g))
+        (is (= "claude_review_unverified" (:review-failure-code r)) (str g)))))
+  (testing "example 31: the history collection failure stops a claude pass"
+    (let [{r :result} (review-with-history designated {:runs [] :gaps [(gap "(全体)" "履歴の収集に失敗" :unreadable)] :error true} clean)]
+      (is (= "claude_review_unverified" (:review-failure-code r)))))
+  (testing "example 31: codex keeps passing with notes on a read failure"
+    (let [{r :result} (with-redefs [review-history (fn [& _] (assoc resolved-history :gaps [(gap "r4" "成果物を読めない" :unreadable)]))]
+                        (fake-review! base-ticket "codex" [0 (claude-json clean)] {:codex-out (str clean prior-resolved)}))]
+      (is (true? (:ok? r)))
+      (is (seq (:pass-notes r)))))
+  (testing "example 30: an unverified line or an unverifiable prior still stops, gaps or not"
+    (doseq [gaps [[] [(gap "r4" "成果物の所見行を判定できない" :absent)]]
+            out [(str clean prior-resolved unverified-line)
+                 (str clean "CODEX_REVIEW_PRIOR: H1 | unverifiable | needs the ticket\n")]]
+      (let [{r :result} (review-with-history designated (assoc resolved-history :gaps gaps) out)]
+        (is (false? (:ok? r)))
+        (is (= "claude_review_unverified" (:review-failure-code r))))))
+  (testing "example 30: a P1 with gaps is an ordinary finding"
+    (let [{r :result} (review-with-history designated (assoc resolved-history :gaps [(gap "r4" "成果物の所見行を判定できない" :absent)])
+                                           (str "CODEX_REVIEW_RESULT: issues\nCODEX_REVIEW_FINDING: P1 | a.clj:1 | [prior:H1] wrong result\n"
+                                                "CODEX_REVIEW_PRIOR: H1 | unresolved | still there\n"))]
+      (is (= :findings (:failure-kind r))))))
+
+(defn with-tickets
+  "Runs f with a tickets directory holding {id status} (status nil = no file,
+  :garbage = an unreadable file)."
+  [statuses f]
+  (let [dir (fs/create-temp-dir)]
+    (doseq [[id st] statuses :when st]
+      (spit (str (fs/path dir (str id ".md")))
+            (if (= :garbage st) "no front matter at all" (str "---\nid: " id "\nstatus: " st "\n---\n\n# " id "\n"))))
+    (with-redefs [tickets-dir (fn [] dir)] (f))))
+
+(def prereq-body "配備前提: BOXP-1131 が Done。反映後に問題が出たら止める。")
+(defn with-prereq [ticket body & [source]] (add-condition ticket "制約" body (or source "claude-opus")))
+
+(deftest deploy-prerequisites
+  (testing "rule 5.2 (fail-closed): a review context that did not read the prerequisites stops a designated claude review"
+    (let [{r :result calls :calls} (fake-review! designated "codex" [0 (claude-json clean)]
+                                                 {:ctx {:error "build-failed" :owner-approvals (review-owner-approvals designated)}})]
+      (is (= "deploy_prerequisite_unverified" (:review-failure-code r)))
+      (is (empty? (claude-calls calls)))
+      (is (empty? (codex-calls calls)))))
+  (testing "example 32: a met prerequisite reaches claude as a fact (CD number and ticket id only)"
+    (with-tickets {"BOXP-1131" "done"}
+      (fn []
+        (let [t (with-prereq designated prereq-body)
+              {:keys [in result calls]} (claude-request t)]
+          (is (true? (:ok? result)))
+          (is (= 1 (count (claude-calls calls))))
+          (is (empty? (codex-calls calls)))
+          (is (= 1 (count-of in "CD-02: BOXP-1131 is Done")))
+          (doseq [v ["反映後に問題が出たら止める" "claude-opus" "配備前提"]]
+            (is (not (str/includes? in v)) v))
+          (is (= [{:id "CD-02" :ticket "BOXP-1131" :state "done"}] (get-in result [:reviewer :prerequisites])))))))
+  (testing "example 32: several tickets in one item are each checked"
+    (with-tickets {"BOXP-1131" "done" "BOXP-1132" "done"}
+      (fn []
+        (let [{:keys [in result]} (claude-request (with-prereq designated "配備前提: BOXP-1131、BOXP-1132 Done"))]
+          (is (true? (:ok? result)))
+          (is (str/includes? in "CD-02: BOXP-1131 is Done"))
+          (is (str/includes? in "CD-02: BOXP-1132 is Done"))))))
+  (testing "example 33: an unmet prerequisite stops before claude (and codex) runs"
+    (doseq [[statuses state] [[{"BOXP-1131" "in-progress"} "not-done"]
+                              [{} "missing"]
+                              [{"BOXP-1131" :garbage} "unreadable"]]]
+      (with-tickets statuses
+        (fn []
+          (let [{r :result calls :calls} (fake-review! (with-prereq designated prereq-body) "claude-opus" [0 (claude-json clean)])
+                d (pr-gate-diagnostic r)]
+            (is (false? (:ok? r)) state)
+            (is (empty? (claude-calls calls)) state)
+            (is (empty? (codex-calls calls)) state)
+            (is (= :command-error (:failure-kind r)))
+            (is (= "deploy_prerequisite_unverified" (:review-failure-code r)))
+            (is (= :owner (:review-failure-class r)))
+            (is (false? (:retryable? r)))
+            (is (= "claude-review-command-error" (:category d)))
+            (is (some #{{:id "CD-02" :ticket "BOXP-1131" :state state}} (:prerequisites r)) state)
+            (is (= "blocked" (final-status :implement "continue" 0 r)))))))
+    (with-tickets {"BOXP-1131" "done" "BOXP-1132" "in-progress"}
+      (fn []
+        (let [{r :result calls :calls} (fake-review! (with-prereq designated "配備前提: BOXP-1131、BOXP-1132 が Done") "claude-opus" [0 (claude-json clean)])]
+          (is (= "deploy_prerequisite_unverified" (:review-failure-code r)))
+          (is (empty? (claude-calls calls)))))))
+  (testing "example 34: an unreadable prerequisite stops before claude runs"
+    (with-tickets {"BOXP-1131" "done"}
+      (fn []
+        (doseq [body ["配備前提: BOXP-1131 が完了してから" "配備前提: 1131 が Done" "本番反映の配備前提として BOXP-1131 が Done"]]
+          (let [{r :result calls :calls} (fake-review! (with-prereq designated body) "claude-opus" [0 (claude-json clean)])]
+            (is (= "deploy_prerequisite_unverified" (:review-failure-code r)) body)
+            (is (= ["CD-02"] (:prerequisites-unreadable r)) body)
+            (is (empty? (claude-calls calls)) body)
+            (is (empty? (codex-calls calls)) body))))))
+  (testing "example 34: free text without the marker is not a prerequisite; a cancelled one does not count"
+    (with-tickets {}
+      (fn []
+        (let [free (with-prereq designated "Archive 回収の本番反映は BOXP-1131 が Done になってから行う。")
+              {:keys [in result]} (claude-request free)]
+          (is (true? (:ok? result)))
+          (is (not (str/includes? in "is Done (status read")))
+          (is (nil? (get-in result [:reviewer :prerequisites]))))
+        (let [cancelled (binding [*err* (java.io.StringWriter.)]
+                          ((todos 'conditions-cancel) (with-prereq designated prereq-body) {:source "claude-opus" :reason "不要"} "CD-02"))
+              {:keys [result calls]} (claude-request cancelled)]
+          (is (true? (:ok? result)))
+          (is (= 1 (count (claude-calls calls))))))))
+  (testing "example 34: a gate without a designation neither reads nor stops on prerequisites"
+    (with-tickets {"BOXP-1131" "in-progress"}
+      (fn []
+        (let [{r :result calls :calls} (fake-review! (with-prereq base-ticket prereq-body) "codex" [0 (claude-json clean)])]
+          (is (true? (:ok? r)))
+          (is (= 1 (count (codex-calls calls))))))))
+  (testing "the reader: the form, kinds and the whole-Conditions check"
+    (is (= {:items [{:id "CD-02" :tickets ["BOXP-1131"]}] :unreadable []}
+           (review-deploy-prerequisites (with-prereq designated prereq-body))))
+    (is (= {:items [{:id "CD-02" :tickets ["BOXP-1131"]}] :unreadable []}
+           (review-deploy-prerequisites (add-condition designated "要確認" "配備前提: BOXP-1131 Done" "claude-opus"))))
+    (is (= {:items [] :unreadable []} (review-deploy-prerequisites designated)))
+    (is (= :unknown (review-deploy-prerequisites (str/replace-first (with-prereq designated prereq-body) "が Done" "が Done 手で")))
+        "a hand edit makes the whole Conditions unusable"))
+  (testing "the real bundle builder keeps the prerequisites it read"
+    (let [vault-dir (fs/create-temp-dir)
+          tickets (doto (fs/path vault-dir "Tickets") fs/create-dirs)
+          run (doto (fs/path (fs/create-temp-dir) "BOXP-1" "run") fs/create-dirs)]
+      (spit (str (fs/path tickets "BOXP-1.md")) (with-prereq designated prereq-body))
+      (with-redefs [tickets-dir (fn [] tickets) vault (fn [] vault-dir)
+                    review-context-pr-info (fn [_] nil)]
+        (is (= {:items [{:id "CD-02" :tickets ["BOXP-1131"]}] :unreadable []}
+               (:deploy-prerequisites (build-review-context! (str run) "BOXP-1" pr [pr]))))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

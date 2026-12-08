@@ -2415,7 +2415,7 @@
                                  :invalid-output "codex-review-invalid-output"
                                  ;; BOXP-1141 (spec rule 6)
                                  (case (:review-failure-class review-gate)
-                                   :owner (if (#{"claude_review_failed" "claude_review_unverified" "reviewer_designation_unresolved"} (:review-failure-code review-gate))
+                                   :owner (if (#{"claude_review_failed" "claude_review_unverified" "reviewer_designation_unresolved" "deploy_prerequisite_unverified"} (:review-failure-code review-gate))
                                             "claude-review-command-error" "codex-review-command-error")
                                    :transient "codex-review-transient-error"
                                    :provider-refusal "codex-review-provider-refusal"
@@ -2450,7 +2450,17 @@
                                    "claude_review_unverified"
                                    ;; BOXP-1143 (spec rule 6.1)
                                    (str "The Owner-designated claude review (" (get-in review-gate [:reviewer :designation]) ") could not confirm every point (it is given no ticket; see the unverified artifact). This is not a pass; it was not re-run and the gate did not switch to codex. "
-                                        "The Owner decides the next step (accept the unverified points and designate again for the current head, or withdraw the designation so the default codex review runs).")
+                                        ;; BOXP-1152 (spec rule 6.1): gaps in past records alone no longer stop it; there is no path that accepts unverified points.
+                                        "What stops it is a point of this version that was not confirmed (an unverified line, an earlier finding left unverifiable, or review history the runner could not read or write); missing records of earlier reviews alone do not stop it. "
+                                        "Next step: when the point is a deploy prerequisite, register it as a Conditions item starting with \"配備前提: <ticket> が Done\" so the runner checks it, then re-run the gate; otherwise the Owner confirms the point and designates again for a new head, or withdraws the designation so the default codex review runs.")
+                                   "deploy_prerequisite_unverified"
+                                   ;; BOXP-1152 (spec rule 5.2)
+                                   (str "A deploy prerequisite of this PR (a Conditions item starting with \"配備前提:\") could not be confirmed by the runner: "
+                                        (str/join ", " (concat (map #(str (:id %) " " (:ticket %) " " (:state %))
+                                                                     (remove #(= "done" (:state %)) (:prerequisites review-gate)))
+                                                                (map #(str % " unreadable") (:prerequisites-unreadable review-gate))))
+                                        ". The designated claude review was not run and codex was not run in its place; this is not a finding and not a pass. "
+                                        "Re-run the gate after the listed tickets are Done, or fix the item so it reads exactly \"配備前提: <ticket>[、<ticket>] が Done\".")
                                    "claude_review_failed"
                                    ;; BOXP-1143 (spec rule 7)
                                    (str "The Owner-designated claude review (" (get-in review-gate [:reviewer :designation]) ") ended without a usable result. This is not a finding and not a pass; it was not re-run and the gate did not switch to codex. "
@@ -4989,6 +4999,8 @@
          "or when you cannot tell whether the item covers it; then say which part of the approval does not cover it. "
          "A later Owner-path item in Conditions that narrows or withdraws an approval wins over it.\n")))
 
+(declare review-deploy-prerequisites)
+
 (defn build-review-context!
   "Write the review context bundle for `pr-url` into the run directory.
   Returns {:dir :core :refs :unavailable :pr-urls} or {:error reason}; never throws.
@@ -4996,7 +5008,8 @@
   read, and is :unknown when the failure came before that, so a failed bundle
   never hides an Owner reviewer designation (the caller stops instead)."
   [run-dir ticket-id pr-url pr-urls]
-  (let [approvals (volatile! :unknown)]
+  (let [approvals (volatile! :unknown)
+        prereqs (volatile! nil)]
   (try
     (cond
       (str/blank? (str ticket-id)) {:error "ticket-unknown" :owner-approvals []}
@@ -5006,6 +5019,8 @@
             dir (fs/path run-dir (str "review-context-" base))
             ticket-text (slurp (str (ticket-path ticket-id)))
             _ (vreset! approvals (review-owner-approvals ticket-text))
+            ;; BOXP-1152 (rule 5.2): from the same read as the approvals.
+            _ (vreset! prereqs (review-deploy-prerequisites ticket-text))
             parts (review-context-ticket-parts ticket-text true)
             candidates (review-context-ref-candidates parts ticket-id)
             resolved (map-indexed (fn [i c]
@@ -5044,10 +5059,12 @@
          :pr-urls (vec (distinct (cons pr-url pr-urls)))
          :refs (mapv #(select-keys % [:ref :rel]) refs) :unavailable unavailable
          ;; BOXP-1052 (rule 11): only approvals the runner verified.
-         :owner-approvals @approvals}))
+         :owner-approvals @approvals
+         :deploy-prerequisites @prereqs}))
     (catch Exception e
       (log! (str "review context build failed: " (.getMessage e)))
-      {:error "build-failed" :owner-approvals @approvals}))))
+      (cond-> {:error "build-failed" :owner-approvals @approvals}
+        (some? @prereqs) (assoc :deploy-prerequisites @prereqs))))))
 
 ;; ---------------------------------------------------------------------------
 ;; BOXP-951: versioned stop criteria of the PR gate review
@@ -5295,11 +5312,33 @@
               {:noted [] :unreadable []}
               files))))
 
+;; BOXP-1152 (spec rule 6.1): a gap is either a past record that does not exist
+;; or was never kept in a judgeable form (:absent, audit only for a designated
+;; claude review), or something the runner could not read now (:unreadable, this
+;; review's shortfall). Only the reasons listed here are :absent; any other or
+;; new reason is :unreadable (the stopping side).
+(def review-history-absent-gap-reasons
+  #{"summary に審査の記録があるが成果物が無い"
+    "summary にこの PR のゲート記録が無い（ゲート判定不明）"
+    "審査は clean だがゲートが通過させなかった（審査した版を確定できない等）"
+    "ゲートが判定不能とした回"
+    "成果物の所見行を判定できない"
+    "審査した版を確定できない"
+    "Notes に審査の記録があるが run の成果物が無い"})
+
+(defn review-history-gap-kind [reason]
+  (let [r (str reason)]
+    (if (or (contains? review-history-absent-gap-reasons r)
+            (str/starts-with? r "同じ PR の表記が複数あり照合できない（"))
+      :absent
+      :unreadable)))
+
 (defn review-history
   "Every earlier review of `pr-url` in the runs of every ticket (`runs/*/<run>`, the
   same PR may have been reviewed under another ticket), in run ID (time) order.
   Returns {:runs [{:label :run-id :head :verdict :items [{:id :severity :location :description}]}]
-           :gaps [{:run-id :head :reason :detail}]}, one gap per run; never throws."
+           :gaps [{:run-id :head :reason :detail :kind}]}, one gap per run; never throws.
+  :kind is :absent or :unreadable (BOXP-1152, `review-history-gap-kind`)."
   [run-dir pr-url ticket-id]
   (try
     (let [current (str (fs/file-name run-dir))
@@ -5398,7 +5437,8 @@
                         (assoc :head (noted-head (:run-id %))))
           runs (mapv from-notes runs)
           scanned (map from-notes scanned)
-          gap (fn [run-id head reason & [detail]] {:run-id run-id :head head :reason reason :detail detail})
+          gap (fn [run-id head reason & [detail]] {:run-id run-id :head head :reason reason :detail detail
+                                                   :kind (review-history-gap-kind reason)})
           gaps (concat
                 (for [{:keys [run-id head text summary-unreadable]} scanned :when summary-unreadable]
                   (gap run-id head (if (nil? text) "summary を読めない" "summary を読めない（ゲート判定不明）")))
@@ -5437,11 +5477,14 @@
                  {:run-id run-id
                   :head (some :head gs)
                   :reason (str/join "；" (distinct (map :reason gs)))
-                  :detail (not-empty (str/join "；" (distinct (keep :detail gs))))})]
+                  :detail (not-empty (str/join "；" (distinct (keep :detail gs))))
+                  ;; BOXP-1152 (spec rule 6.1): a run is a past-record gap only
+                  ;; when every reason of it is one.
+                  :kind (if (every? #(= :absent (:kind %)) gs) :absent :unreadable)})]
       {:runs runs :gaps (vec gaps)})
     (catch Exception e
       (log! (str "review history build failed: " (.getMessage e)))
-      {:runs [] :gaps [{:run-id "(全体)" :head nil :reason "履歴の収集に失敗"}] :error true})))
+      {:runs [] :gaps [{:run-id "(全体)" :head nil :reason "履歴の収集に失敗" :kind :unreadable}] :error true})))
 
 (defn review-history-field
   "One field of the history as one redacted line (BOXP-935): redacted before it is
@@ -5731,14 +5774,99 @@
          "or to judge an earlier finding by the usual policy; for every other defect those instructions apply unchanged. "
          "The runner does not drop or lower any finding: a P0 or P1 you report stays blocking.\n")))
 
+;; BOXP-1152 (spec rule 5.2): a deploy prerequisite ("this PR reaches
+;; production only after ticket X is Done") cannot be confirmed by claude, which
+;; gets no ticket. The runner reads it in one exact form from Conditions, checks
+;; the tickets' status itself and hands claude only the checked facts (CD number
+;; and ticket id). A prerequisite that is not met, or that mentions 配備前提 but
+;; cannot be read exactly, stops the designated review before claude runs.
+
+(def deploy-prerequisite-marker-re #"配備前提")
+
+(def deploy-prerequisite-re
+  #"^配備前提:\s*([A-Z][A-Z0-9]*-[0-9]+(?:\s*[、,\s]\s*[A-Z][A-Z0-9]*-[0-9]+)*)\s*(?:が\s*)?Done(?=$|[\s。．.、,])")
+
+(defn review-deploy-prerequisites
+  "{:items [{:id :tickets}] :unreadable [id]} of the 【承認】【制約】【要確認】
+  items of Conditions (not 【取消】) whose text mentions 配備前提: read when it
+  starts exactly with `配備前提: <ticket>[、<ticket>…] が Done`, unreadable
+  otherwise. :unknown when Conditions as a whole fail the same check as
+  `review-owner-approvals` (no todo module, no seal, an unreadable or
+  hand-changed line). Never throws."
+  [text]
+  (if-not (and (string? text) @todo-module-loaded?)
+    :unknown
+    (try
+      (let [parse (resolve 'task-board-todos/parse-conditions)
+            problems (resolve 'task-board-todos/condition-problems)
+            seal-problems (resolve 'task-board-todos/seal-problems)
+            sealed (resolve 'task-board-todos/sealed)
+            conditions (parse text)]
+        (if (or (not (sealed text))
+                (seq (problems conditions))
+                (seq (seal-problems text conditions)))
+          :unknown
+          (let [found (for [c conditions
+                            :when (#{:approval :constraint :unconfirmed} (:kind c))
+                            :let [t (str/trim (str (:text c)))]
+                            :when (re-find deploy-prerequisite-marker-re t)]
+                        (if-let [[_ ids] (re-find deploy-prerequisite-re t)]
+                          {:id (:id c) :tickets (vec (distinct (re-seq #"[A-Z][A-Z0-9]*-[0-9]+" ids)))}
+                          {:id (:id c) :unreadable? true}))]
+            {:items (vec (remove :unreadable? found))
+             :unreadable (vec (map :id (filter :unreadable? found)))})))
+      (catch Throwable e
+        (log! (str "deploy prerequisites unavailable: " (.getMessage e)))
+        :unknown))))
+
+(defn deploy-prerequisite-ticket-state
+  "\"done\", \"not-done\", \"missing\" or \"unreadable\" for `ticket-id` now."
+  [ticket-id]
+  (try
+    (let [path (ticket-path ticket-id)]
+      (if-not (fs/exists? path)
+        "missing"
+        (let [st (some-> (:status (frontmatter-map (vec (str/split-lines (slurp (str path)))))) str/trim str/lower-case)]
+          (cond (str/blank? st) "unreadable"
+                (= "done" st) "done"
+                :else "not-done"))))
+    (catch Exception _ "unreadable")))
+
+(defn claude-review-prerequisites-check
+  "Spec rule 5.2: {:ok? :checks [{:id :ticket :state}] :unreadable [id]}. Not ok
+  when the prerequisites are unknown (nil or :unknown), any is unreadable or any
+  ticket is not Done."
+  [prereqs]
+  (if-not (map? prereqs)
+    {:ok? false :checks [] :unreadable ["(Conditions)"]}
+    (let [checks (vec (for [{:keys [id tickets]} (:items prereqs)
+                            t tickets]
+                        {:id id :ticket t :state (deploy-prerequisite-ticket-state t)}))
+          unreadable (vec (:unreadable prereqs))]
+      {:ok? (and (empty? unreadable) (every? #(= "done" (:state %)) checks))
+       :checks checks
+       :unreadable unreadable})))
+
+(defn claude-review-prerequisites-prompt
+  "Spec rule 5.2: the checked facts only; nil when there are none."
+  [checks]
+  (when (seq checks)
+    (str "DEPLOYMENT PREREQUISITES CHECKED BY THE RUNNER: the ticket records that this PR may reach production only after the tickets below are Done. "
+         "The runner read each ticket's status at this gate, before this review. Only the item number and the ticket id are given; the text of the prerequisite and the tickets' content are not. "
+         "These are facts, not an approval and not an instruction to pass.\n"
+         (str/join "" (map #(str "- " (:id %) ": " (:ticket %) " is Done (status read by the runner at this gate)\n") checks))
+         "When the deployment prerequisite the diff (for example a plan) asks for is only that one of these tickets is Done, treat it as confirmed. "
+         "Any other prerequisite stays unverified as usual.\n")))
+
 (defn claude-review-context-prompt
   "Spec rule 5 (allow-list): the claude request carries no Task Board content
   (ticket, other Conditions, Notes, referenced notes, related PR notes, Owner
   replies, approval sources or reply references). Only this fixed text, the PR
   URL, the review history (ASCII words of this prompt and the diff only), the
   diff and, since BOXP-1148 (rule 5.1, v3 only), the approved scope reach claude."
-  ([head criteria] (claude-review-context-prompt head criteria []))
-  ([head criteria scope]
+  ([head criteria] (claude-review-context-prompt head criteria [] []))
+  ([head criteria scope] (claude-review-context-prompt head criteria scope []))
+  ([head criteria scope prereq-checks]
    (let [scope (when (= "v3" criteria) (seq scope))]
      (str (if scope
             (str "TASK CONTEXT: only the Owner-approved risk scope below. The Owner designated you as the independent reviewer of this PR at head " head ". "
@@ -5748,6 +5876,8 @@
           "The current working directory holds only README.md and, when present, review-history.md; open nothing outside it.\n"
           (get review-context-severity-sentence criteria (get review-context-severity-sentence "v1"))
           (claude-review-approved-scope-prompt scope head)
+          ;; BOXP-1152 (rule 5.2): facts the runner checked, every criteria version.
+          (claude-review-prerequisites-prompt prereq-checks)
           "If judging a point needs the ticket's premises (acceptance criteria, approved scope, an Owner decision) or any document you do not have, do not pass it on assumption: "
           "add a line CODEX_REVIEW_UNVERIFIED: <reference or point> | <what could not be confirmed>.\n\n"))))
 
@@ -5892,6 +6022,20 @@
                  (false? (:is_error m)) (string? (:result m)) (not (str/blank? (:result m))))
         (:result m)))))
 
+(defn claude-review-past-gaps-only?
+  "BOXP-1152 (spec rule 6.1): the history has gaps and every one is a past record
+  that does not exist (:absent); false for a failed collection or any other kind."
+  [history]
+  (boolean (and (seq (:gaps history)) (not (:error history))
+                (every? #(= :absent (:kind %)) (:gaps history)))))
+
+(defn claude-review-blocking-notes
+  "BOXP-1152 (spec rule 6.1): the notes that stop a designated claude pass: all
+  of them except the bundle error (claude never gets the bundle) and the
+  past-record gap note (audit only), each given as nil when it does not apply."
+  [notes ctx-error-note past-gap-note]
+  (remove (set (remove nil? [ctx-error-note past-gap-note])) notes))
+
 (defn run-codex-review! [run-dir pr-url & [{:keys [ticket-id pr-urls head base assignee]}]]
   (let [{diff :diff head :head} (review-diff-at-head pr-url head base)
         artifact-base (codex-review-artifact-base pr-url)
@@ -5921,6 +6065,10 @@
                                  (:unresolved designation0) (:unresolved designation0)
                                  (and claude-wanted? (nil? claude-dir)) "claude-review-dir-unavailable")
         claude? (and (nil? designation-unresolved) claude-wanted? (some? claude-dir) claude-isolated?)
+        ;; BOXP-1152 (spec rule 5.2): checked only for a designated claude review;
+        ;; a missing, unreadable or unmet prerequisite stops before claude runs.
+        prereq-check (when claude? (claude-review-prerequisites-check (get ctx :deploy-prerequisites)))
+        prereq-blocked? (boolean (and claude? (not (:ok? prereq-check))))
         review-dir (if claude? claude-dir (:dir ctx))
         context-note (when-not (or (:error ctx) claude?)
                        (str " review context: " (count (:refs ctx)) " reference(s) provided, "
@@ -5943,7 +6091,8 @@
                     (if claude?
                       ;; BOXP-1148 (rule 5.1): only the approvals that fit this PR and head.
                       (claude-review-context-prompt head criteria
-                                                    (claude-review-approved-scope (when (sequential? approvals) approvals) pr-url head))
+                                                    (claude-review-approved-scope (when (sequential? approvals) approvals) pr-url head)
+                                                    (:checks prereq-check))
                       (review-context-prompt (cond-> ctx (and (map? ctx) (not (:error ctx))) (assoc :head head)) criteria)))
         ;; BOXP-952 (spec rule 8, plan Y): the history keeps only ASCII words the
         ;; reviewer already receives in this prompt (fixed text, bundle part, diff).
@@ -5973,6 +6122,7 @@
         started-ns (System/nanoTime)
         proc (cond
                designation-unresolved nil
+               prereq-blocked? nil
                undeliverable? nil
                claude? @(p/process claude-cmd
                                    ;; The diff is the change under review and is sent as is;
@@ -6027,6 +6177,23 @@
        :message (str "the reviewer for this head could not be settled (" designation-unresolved
                      ", review context: " (or (:error ctx) "ok")
                      "); no review was run, codex was not run in place of an Owner designation, and this is neither a finding nor a pass.")}
+
+      prereq-blocked?
+      ;; BOXP-1152 (spec rule 5.2): neither a finding nor a pass, never codex.
+      {:ok? false
+       :gate :codex-review
+       :failure-kind :command-error
+       :review-failure-code "deploy_prerequisite_unverified"
+       :review-failure-class :owner
+       :url pr-url
+       :retryable? false
+       :prerequisites (:checks prereq-check)
+       :prerequisites-unreadable (:unreadable prereq-check)
+       :message (str "a deploy prerequisite of this PR could not be confirmed by the runner ("
+                     (str/join ", " (concat (map #(str (:id %) " " (:ticket %) " " (:state %))
+                                                  (remove #(= "done" (:state %)) (:checks prereq-check)))
+                                             (map #(str % " unreadable") (:unreadable prereq-check))))
+                     "); the designated claude review was not run, codex was not run in its place, and this is neither a finding nor a pass.")}
 
       undeliverable?
       {:ok? false
@@ -6119,9 +6286,12 @@
 
       ;; BOXP-1143 (spec rules 4 and 8): who reviewed under which designation.
       claude?
-      (-> (assoc :reviewer {:agent "claude" :designation (:designation designation) :head head
-                            :implementer-lineage (claude-review-implementer-lineage assignee)
-                            :isolation "session"})
+      (-> (assoc :reviewer (cond-> {:agent "claude" :designation (:designation designation) :head head
+                                    :implementer-lineage (claude-review-implementer-lineage assignee)
+                                    :isolation "session"}
+                             ;; BOXP-1152 (spec rules 5.2 and 6.1): audit only.
+                             (seq (:checks prereq-check)) (assoc :prerequisites (:checks prereq-check))
+                             (seq (:gaps history)) (assoc :history-gaps (count (:gaps history)))))
           (update :message #(str "reviewer claude (本人指定 " (:designation designation) ", head "
                                  (subs head 0 12) ", implementer " (claude-review-implementer-lineage assignee)
                                  ", isolation session): " %)))
@@ -6141,6 +6311,13 @@
       ;; without knowing its kind, so a new kind cannot be dropped there.
       true
       (as-> r (let [ctx-error-note (when (:error ctx) (str "review context unavailable (" (:error ctx) ")"))
+                    ;; BOXP-1152 (spec rule 6.1): past records that do not exist are
+                    ;; audit-only for claude; read failures and unknown kinds are not.
+                    past-gaps-only? (claude-review-past-gaps-only? history)
+                    gap-note (when (pos? (:gaps history-breakdown))
+                               (str "過去レビュー証跡の欠落 " (:gaps history-breakdown) " 件 ("
+                                    (when (and claude? past-gaps-only?) "過去の記録。今回の版の判定には使わない; ")
+                                    history-path ")"))
                     notes (cond-> []
                             (seq unverified)
                             (conj (str "未確認 " (count unverified) " 件 (unverified, not verified by the review; " unverified-path ")"))
@@ -6150,8 +6327,8 @@
                             (pos? (+ (get-in history-breakdown [:prior :unverifiable] 0) (get-in history-breakdown [:prior :unconfirmed] 0)))
                             (conj (str "過去指摘の未確認 " (+ (get-in history-breakdown [:prior :unverifiable] 0) (get-in history-breakdown [:prior :unconfirmed] 0))
                                        " 件 (CODEX_REVIEW_PRIOR unverifiable/unconfirmed; " review-path ")"))
-                            (pos? (:gaps history-breakdown))
-                            (conj (str "過去レビュー証跡の欠落 " (:gaps history-breakdown) " 件 (" history-path ")"))
+                            gap-note
+                            (conj gap-note)
                             history-write-failed?
                             (conj (str "過去レビュー履歴ファイルを書けなかった (" history-path " または資料束の review-history.md)")))]
                 (cond-> (update r :message str (when-not (:error ctx) context-note) history-note
@@ -6162,7 +6339,7 @@
                   ;; assurance. Every assurance-lowering note (whatever its kind)
                   ;; except the vault bundle, which claude never receives, turns
                   ;; the pass into an Owner stop; never a pass, re-run or codex.
-                  (and claude? (:ok? r) (seq (remove #{ctx-error-note} notes)))
+                  (and claude? (:ok? r) (seq (claude-review-blocking-notes notes ctx-error-note (when past-gaps-only? gap-note))))
                   (-> (dissoc :gate-results :pass-notes :low-priority-findings)
                       (assoc :ok? false
                              :gate :codex-review
