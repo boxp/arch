@@ -1,0 +1,17 @@
+---
+- name: Read effective sshd values after the change
+  ansible.builtin.command:
+    argv: ["{{ ssh_auth_sshd }}", -T, -f, "{{ ssh_auth_main_config }}", -C, "{{ ssh_auth_conn_spec }}"]
+  register: ssh_auth_after_raw
+  check_mode: false
+  changed_when: false
+
+- name: Require the expected effective sshd values
+  ansible.builtin.assert:
+    that:
+      - ssh_auth_after_mismatch | length == 0
+    fail_msg: "sshd -T gives {{ ssh_auth_after_mismatch }}"
+    quiet: true
+  vars:
+    ssh_auth_lines: "{{ ssh_auth_after_raw.stdout_lines }}"
+    ssh_auth_after_mismatch: "{{ ssh_auth_mismatch }}"

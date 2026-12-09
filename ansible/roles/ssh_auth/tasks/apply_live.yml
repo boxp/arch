@@ -1,0 +1,145 @@
+---
+# Live change on a real node (policy section 12.5): keep a way back at every step.
+#   backup -> arm rollback timer -> write main lines + drop-in -> sshd -t -> reload -> fresh-connection checks
+#   -> remove obsolete drop-ins -> sshd -t -> reload -> checks again
+#   -> require the timer not to have fired -> disarm timer.
+# A failed check while the node is still reachable restores the backup at once.
+# If the node becomes unreachable the play stops and the timer restores the
+# backup after ssh_auth_rollback_delay_seconds.
+
+- name: Name this change
+  ansible.builtin.set_fact:
+    ssh_auth_stamp: "{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}"
+
+- name: Derive backup and rollback unit names
+  ansible.builtin.set_fact:
+    ssh_auth_backup_dir: "{{ ssh_auth_backup_root }}/{{ ssh_auth_stamp }}"
+    ssh_auth_rollback_unit: "{{ ssh_auth_rollback_unit_prefix }}-{{ ssh_auth_stamp }}"
+
+- name: List pending sshd rollback timers
+  ansible.builtin.command:
+    argv: ["{{ ssh_auth_systemctl }}", list-units, --all, --no-legend, --plain, "{{ ssh_auth_rollback_unit_prefix }}-*"]
+  register: ssh_auth_pending_units
+  changed_when: false
+
+- name: Refuse while an earlier rollback timer is still pending
+  ansible.builtin.assert:
+    that:
+      - ssh_auth_pending_units.stdout | trim | length == 0
+    fail_msg: >-
+      An earlier sshd rollback unit is still present ({{ ssh_auth_pending_units.stdout | trim }}).
+      Let it finish or inspect it before applying again. Nothing was changed.
+    quiet: true
+
+- name: Create the backup directory
+  ansible.builtin.file:
+    path: "{{ ssh_auth_backup_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Back up the current sshd configuration
+  ansible.builtin.command:
+    argv: [cp, -a, "{{ ssh_auth_main_config }}", "{{ ssh_auth_dropin_dir }}", "{{ ssh_auth_backup_dir }}/"]
+  changed_when: true
+
+- name: Install the rollback script next to the backup
+  ansible.builtin.template:
+    src: rollback.sh.j2
+    dest: "{{ ssh_auth_backup_dir }}/rollback.sh"
+    mode: "0700"
+
+- name: Arm the rollback timer
+  ansible.builtin.command:
+    argv:
+      - "{{ ssh_auth_systemd_run }}"
+      - --on-active={{ ssh_auth_rollback_delay_seconds }}
+      - --unit={{ ssh_auth_rollback_unit }}
+      - --description=Restore sshd configuration saved by Ansible ssh_auth ({{ ssh_auth_stamp }})
+      - /bin/sh
+      - "{{ ssh_auth_backup_dir }}/rollback.sh"
+  changed_when: true
+
+- name: Change sshd and verify with fresh connections
+  block:
+    - name: Write the main-file lines under the backup and timer
+      ansible.builtin.include_tasks: main_lines.yml
+
+    - name: Write the managed sshd drop-in
+      ansible.builtin.copy:
+        dest: "{{ ssh_auth_dropin_dir }}/{{ ssh_auth_dropin_name }}"
+        content: "{{ ssh_auth_dropin_content }}"
+        owner: "{{ ssh_auth_file_owner }}"
+        group: "{{ ssh_auth_file_owner }}"
+        mode: "0644"
+
+    - name: Validate and reload sshd with the drop-in
+      ansible.builtin.include_tasks: reload.yml
+
+    - name: Verify with a fresh connection (drop-in)
+      ansible.builtin.include_tasks: verify_live.yml
+
+    - name: Remove obsolete sshd drop-ins
+      ansible.builtin.file:
+        path: "{{ ssh_auth_dropin_dir }}/{{ item }}"
+        state: absent
+      loop: "{{ ssh_auth_obsolete_present }}"
+
+    - name: Validate, reload and verify again without the obsolete drop-ins
+      when: ssh_auth_obsolete_present | length > 0
+      block:
+        - name: Validate and reload sshd without obsolete drop-ins
+          ansible.builtin.include_tasks: reload.yml
+
+        - name: Verify with a fresh connection (obsolete drop-ins removed)
+          ansible.builtin.include_tasks: verify_live.yml
+
+    # If the checks took longer than ssh_auth_rollback_delay_seconds the timer
+    # has fired (or its unit is gone) and the backup is being restored:
+    # stopping it now must not be reported as success (spec 7.1 step 7).
+    - name: Read the rollback timer state
+      ansible.builtin.command:
+        argv: ["{{ ssh_auth_systemctl }}", show, -p, SubState, --value, "{{ ssh_auth_rollback_unit }}.timer"]
+      register: ssh_auth_timer_state
+      changed_when: false
+
+    - name: Require the rollback timer not to have fired yet
+      ansible.builtin.assert:
+        that:
+          - ssh_auth_timer_state.stdout | trim == 'waiting'
+        fail_msg: >-
+          {{ ssh_auth_rollback_unit }}.timer is '{{ ssh_auth_timer_state.stdout | trim }}', not 'waiting':
+          the checks outlasted the rollback delay and the backup was (or is being) restored.
+        quiet: true
+
+    - name: Disarm the rollback timer
+      ansible.builtin.command:
+        argv: ["{{ ssh_auth_systemctl }}", stop, "{{ ssh_auth_rollback_unit }}.timer"]
+      changed_when: true
+
+    - name: Record the change
+      ansible.builtin.debug:
+        msg: >-
+          ssh_auth enforce: applied {{ ssh_auth_dropin_name }}
+          (removed: {{ ssh_auth_obsolete_present | join(', ') or 'none' }});
+          backup {{ ssh_auth_backup_dir }}; before: {{ ssh_auth_current_mismatch | default('') or 'match' }}.
+
+  rescue:
+    - name: Restore the backup now (the node is still reachable)
+      ansible.builtin.command:
+        argv: [/bin/sh, "{{ ssh_auth_backup_dir }}/rollback.sh"]
+      changed_when: true
+
+    # rc 5 = unit not loaded (the timer already fired and was collected).
+    - name: Disarm the rollback timer after the immediate restore
+      ansible.builtin.command:
+        argv: ["{{ ssh_auth_systemctl }}", stop, "{{ ssh_auth_rollback_unit }}.timer"]
+      register: ssh_auth_disarm_after_restore
+      changed_when: true
+      failed_when: ssh_auth_disarm_after_restore.rc not in [0, 5]
+
+    - name: Stop after restoring the previous sshd configuration
+      ansible.builtin.fail:
+        msg: >-
+          ssh_auth: restored {{ ssh_auth_backup_dir }} because
+          '{{ ansible_failed_task.name | default('?') }}' failed:
+          {{ ansible_failed_result.msg | default(ansible_failed_result.stderr | default('')) }}

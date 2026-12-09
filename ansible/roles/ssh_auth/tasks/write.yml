@@ -1,0 +1,19 @@
+---
+# Plain write without the live safety net: image builds (chroot), check mode
+# (shows the diff) and non-live test runs.
+- name: Write the managed sshd drop-in
+  ansible.builtin.copy:
+    dest: "{{ ssh_auth_dropin_dir }}/{{ ssh_auth_dropin_name }}"
+    content: "{{ ssh_auth_dropin_content }}"
+    owner: "{{ ssh_auth_file_owner }}"
+    group: "{{ ssh_auth_file_owner }}"
+    mode: "0644"
+
+- name: Remove obsolete sshd drop-ins
+  ansible.builtin.file:
+    path: "{{ ssh_auth_dropin_dir }}/{{ item }}"
+    state: absent
+  loop: "{{ ssh_auth_obsolete_present }}"
+
+- name: Write the main-file lines
+  ansible.builtin.include_tasks: main_lines.yml

@@ -1,0 +1,35 @@
+---
+- name: Drop the persistent connection so the next task logs in again
+  ansible.builtin.meta: reset_connection
+
+- name: Check sudo still works without a password over the new connection
+  ansible.builtin.command:
+    argv: ["{{ ssh_auth_sudo }}", -n, "true"]
+  become: false
+  changed_when: false
+
+- name: Check the effective values
+  ansible.builtin.include_tasks: verify_effective.yml
+
+- name: Offer no key and read the methods sshd accepts
+  ansible.builtin.command:
+    argv:
+      - "{{ ssh_auth_ssh }}"
+      - -o
+      - BatchMode=yes
+      - -o
+      - PreferredAuthentications=none
+      - -o
+      - PubkeyAuthentication=no
+      - -o
+      - StrictHostKeyChecking=no
+      - -o
+      - UserKnownHostsFile=/dev/null
+      - -o
+      - ConnectTimeout=10
+      - "{{ ssh_auth_match_user }}@{{ ssh_auth_match_addr }}"
+      - "true"
+  become: false
+  register: ssh_auth_probe
+  changed_when: false
+  failed_when: ssh_auth_probe.stderr is not search('Permission denied \(publickey\)\.')

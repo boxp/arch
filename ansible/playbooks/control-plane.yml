@@ -63,26 +63,19 @@
           when: is_chroot | bool
           tags: [ssh, bootstrap]
 
-        - name: Configure SSH server
-          ansible.builtin.lineinfile:
-            path: /etc/ssh/sshd_config
-            regexp: "{{ item.regexp }}"
-            line: "{{ item.line }}"
-            validate: 'sshd -t -f %s'
-          loop:
-            - { regexp: '^#?PermitRootLogin', line: 'PermitRootLogin no' }
-            - { regexp: '^#?PasswordAuthentication', line: 'PasswordAuthentication no' }
-            - { regexp: '^#?PubkeyAuthentication', line: 'PubkeyAuthentication yes' }
-            - { regexp: '^#?ChallengeResponseAuthentication', line: 'ChallengeResponseAuthentication no' }
-          notify: Restart SSH service
+        # BOXP-1169: public-key-only sshd judged by effective values (sshd -T).
+        # Effective values were already public-key-only on shanghai-1..3; this
+        # adds the managed drop-in. Spec: Obsidian Projects/arch-ansible-plan/spec.md section 7.
+        - name: Converge sshd authentication
+          ansible.builtin.import_role:
+            name: ssh_auth
+          vars:
+            ssh_auth_mode: enforce
+            ssh_auth_effective_check: "{{ not (is_chroot | bool) }}"
+            ssh_auth_live: "{{ not (is_chroot | bool) }}"
+            ssh_auth_match_host: "{{ node_name | default(inventory_hostname) }}"
+            ssh_auth_match_addr: "{{ node_ip }}"
           tags: [ssh, bootstrap]
-
-  handlers:
-    - name: Restart SSH service
-      ansible.builtin.systemd:
-        name: ssh
-        state: restarted
-      when: not (is_chroot | default(false) | bool)
 
   roles:
     - role: user_management

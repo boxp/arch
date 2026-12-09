@@ -88,7 +88,12 @@ def build_tree(root: Path, *, gpu=False, multipath=True):
         status += ('Package: intel-opencl-icd\nStatus: install ok installed\nVersion: 1\n\n'
                    'Package: clinfo\nStatus: install ok installed\nVersion: 1\n\n')
     write(root, 'var/lib/dpkg/status', status)
-    write(root, 'etc/ssh/sshd_config', 'PermitRootLogin no\nPasswordAuthentication no\nPubkeyAuthentication yes\n')
+    write(root, 'etc/ssh/sshd_config', 'Include /etc/ssh/sshd_config.d/*.conf\n'
+          'PermitRootLogin no\nPasswordAuthentication no\nPubkeyAuthentication yes\n')
+    # BOXP-1169: the managed drop-in is what actually decides (read first).
+    write(root, 'etc/ssh/sshd_config.d/00-lolice-auth.conf',
+          'PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n'
+          'PermitRootLogin no\nPermitEmptyPasswords no\n')
     link(root, 'etc/systemd/system/multi-user.target.wants/ssh.service', '/lib/systemd/system/ssh.service')
     link(root, 'etc/systemd/system/ssh.service.wants/lolice-ssh-hostkeys.service',
          '/etc/systemd/system/lolice-ssh-hostkeys.service')
@@ -204,6 +209,37 @@ class VerifyGpuWorkerImageTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('FAIL: residue: opt/arch-ansible must not exist', result.stdout)
         self.assertIn("FAIL: ssh: etc/ssh/sshd_config does not match '^PasswordAuthentication no$'", result.stdout)
+
+    def test_ssh_auth_dropin_missing_fails(self):
+        (self.root / 'etc/ssh/sshd_config.d/00-lolice-auth.conf').unlink()
+        result = run_verifier(self.root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('FAIL: ssh: etc/ssh/sshd_config.d/00-lolice-auth.conf missing', result.stdout)
+
+    def test_ssh_auth_dropin_password_yes_fails(self):
+        dropin = self.root / 'etc/ssh/sshd_config.d/00-lolice-auth.conf'
+        dropin.write_text(dropin.read_text().replace('PasswordAuthentication no', 'PasswordAuthentication yes'))
+        result = run_verifier(self.root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL: ssh: etc/ssh/sshd_config.d/00-lolice-auth.conf does not match '^PasswordAuthentication no$'",
+                      result.stdout)
+
+    def test_ssh_auth_earlier_dropin_fails_and_later_is_ok(self):
+        write(self.root, 'etc/ssh/sshd_config.d/50-cloud-init.conf', 'PasswordAuthentication yes\n')
+        result = run_verifier(self.root)
+        self.assertNotIn('FAIL: ssh:', result.stdout)
+        write(self.root, 'etc/ssh/sshd_config.d/00-aaa.conf', 'PasswordAuthentication yes\n')
+        result = run_verifier(self.root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('FAIL: ssh: etc/ssh/sshd_config.d/00-aaa.conf is read before 00-lolice-auth.conf', result.stdout)
+
+    def test_ssh_auth_missing_include_fails(self):
+        sshd = self.root / 'etc/ssh/sshd_config'
+        sshd.write_text(sshd.read_text().replace('Include /etc/ssh/sshd_config.d/*.conf\n', ''))
+        result = run_verifier(self.root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('FAIL: ssh: etc/ssh/sshd_config does not match', result.stdout)
+        self.assertIn('Include', result.stdout)
 
     def test_wrong_hostname_and_metadata_fail(self):
         write(self.root, 'etc/hostname', 'golyat-4\n')

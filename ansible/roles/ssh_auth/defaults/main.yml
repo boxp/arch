@@ -1,0 +1,53 @@
+---
+# BOXP-1169: converge sshd to public-key-only authentication and judge it by
+# the effective configuration (sshd -T), not by file contents.
+# Spec: Obsidian Projects/arch-ansible-plan/spec.md section 7.
+#
+# ssh_auth_mode has no default on purpose (fail closed):
+#   enforce = write 00-lolice-auth.conf, remove obsolete drop-ins, fail when the
+#             effective values differ from ssh_auth_expected.
+#   observe = write nothing except the historical main-file lines; report the
+#             current effective values as a warning and fail only when placing
+#             the drop-in would not yield the expected values.
+
+ssh_auth_config_dir: /etc/ssh
+ssh_auth_main_config: "{{ ssh_auth_config_dir }}/sshd_config"
+ssh_auth_dropin_dir: "{{ ssh_auth_config_dir }}/sshd_config.d"
+ssh_auth_dropin_name: 00-lolice-auth.conf
+# Drop-ins removed (after a backup) once ours is in place and verified.
+# 50-cloud-init.conf is the 2024 installer leftover with PasswordAuthentication yes
+# on golyat-1..3.
+ssh_auth_obsolete_dropins:
+  - 50-cloud-init.conf
+
+# Effective values every node must have (sshd -T keys, lower case).
+ssh_auth_expected:
+  pubkeyauthentication: "yes"
+  passwordauthentication: "no"
+  kbdinteractiveauthentication: "no"
+  permitrootlogin: "no"
+  permitemptypasswords: "no"
+
+# Connection spec used for sshd -T -C (Match evaluation).
+ssh_auth_match_user: "{{ ansible_user | default('boxp') }}"
+ssh_auth_match_host: "{{ inventory_hostname }}"
+ssh_auth_match_addr: "{{ ansible_host | default(inventory_hostname) }}"
+
+# false for image builds (chroot): only write files, no sshd -T / reload /
+# connection checks (no host keys, no running daemon).
+ssh_auth_effective_check: true
+# true on real nodes: back up, arm the rollback timer, reload sshd and verify
+# with a new connection. Tests run with false/stubs.
+ssh_auth_live: true
+
+ssh_auth_backup_root: /var/backups/lolice-sshd
+ssh_auth_rollback_delay_seconds: 600
+ssh_auth_rollback_unit_prefix: lolice-sshd-rollback
+
+ssh_auth_sshd: /usr/sbin/sshd
+ssh_auth_systemctl: systemctl
+ssh_auth_systemd_run: systemd-run
+ssh_auth_sudo: sudo
+ssh_auth_ssh: ssh
+ssh_auth_service: ssh.service
+ssh_auth_file_owner: root
