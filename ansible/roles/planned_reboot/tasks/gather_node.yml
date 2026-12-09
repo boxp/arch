@@ -1,0 +1,47 @@
+---
+# Read-only facts of one node (spec §2, §3 G3/G7/N1-N6). No sudo; every read is a stat, /proc or a listing.
+# Output planned_reboot_host: {kind, reachable, reboot_required, reboot_required_epoch, boot_epoch, boot_date,
+#   stop_marker, boot_free_mib, grub_cfg, running_series, newest_series, upgradable: [..]} and, on the
+#   control plane, planned_reboot_stop_all: absent | present | unreadable.
+- name: Read reboot markers, boot time, kernels and pending packages
+  ansible.builtin.shell: |
+    set -o pipefail
+    rr=false; rre=0
+    if [ -e /var/run/reboot-required ]; then rr=true; rre=$(stat -c %Y /var/run/reboot-required); fi
+    stop=false; if [ -e '{{ planned_reboot_marker_dir }}/stop' ]; then stop=true; fi
+    stopall=false; if [ -e '{{ planned_reboot_marker_dir }}/stop-all' ]; then stopall=true; fi
+    b=$(awk '/^btime/ {print $2}' /proc/stat)
+    bd=$(TZ=Asia/Tokyo date -d "@${b}" +%F)
+    run=$(uname -r)
+    newest=$( (ls -1 /boot/vmlinuz-* 2>/dev/null || true) | sed 's|^/boot/vmlinuz-||' | sort -V | tail -n 1)
+    free=$(df -Pm /boot | awk 'NR==2 {print $4}')
+    grub=false; if [ -e /boot/grub/grub.cfg ]; then grub=true; fi
+    upg=$( (apt list --upgradable 2>/dev/null || true) | awk -F/ 'NR>1 && NF>1 {printf "%s\"%s\"", (n++ ? "," : ""), $1}')
+    printf '{"reboot_required":%s,"reboot_required_epoch":%s,"stop_marker":%s,"stop_all":%s,"boot_epoch":%s,' \
+      "$rr" "$rre" "$stop" "$stopall" "$b"
+    printf '"boot_date":"%s","running":"%s","newest":"%s","boot_free_mib":%s,"grub_cfg":%s,"upgradable":[%s]}\n' \
+      "$bd" "$run" "$newest" "${free:-0}" "$grub" "$upg"
+  args:
+    executable: /bin/bash
+  register: _planned_reboot_node
+  changed_when: false
+  failed_when: false
+
+- name: Record node facts
+  vars:
+    _ok: "{{ not (_planned_reboot_node.unreachable | default(false)) and (_planned_reboot_node.rc | default(1)) == 0 }}"
+    _raw: "{{ (_planned_reboot_node.stdout | from_json) if _ok | bool else {} }}"
+    _kind: "{{ 'control-plane' if inventory_hostname in planned_reboot_kind_nodes['control-plane'] else 'worker' }}"
+  ansible.builtin.set_fact:
+    planned_reboot_host: >-
+      {{ {'kind': _kind, 'reachable': false} if not (_ok | bool) else
+         {'kind': _kind, 'reachable': true,
+          'reboot_required': _raw.reboot_required, 'reboot_required_epoch': _raw.reboot_required_epoch | int,
+          'boot_epoch': _raw.boot_epoch | int, 'boot_date': _raw.boot_date, 'stop_marker': _raw.stop_marker,
+          'boot_free_mib': _raw.boot_free_mib | int, 'grub_cfg': _raw.grub_cfg,
+          'running_series': _raw.running.split('.')[:2] | join('.'),
+          'newest_series': (_raw.newest.split('.')[:2] | join('.')) if _raw.newest else '',
+          'running_kernel': _raw.running, 'newest_kernel': _raw.newest,
+          'upgradable': _raw.upgradable} }}
+    planned_reboot_stop_all: >-
+      {{ 'unreadable' if not (_ok | bool) else ('present' if _raw.stop_all else 'absent') }}

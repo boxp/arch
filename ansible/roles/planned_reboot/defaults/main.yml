@@ -1,0 +1,39 @@
+---
+# BOXP-1170: planned reboot, check-only stage (nothing is changed on any node).
+# Spec: Obsidian Projects/BOXP-1165/planned-reboot-spec.md
+# Policy: Obsidian Projects/BOXP-1165/os-kernel-update-policy.md §13-14
+planned_reboot_mode: check               # only check exists in this stage
+planned_reboot_kind: worker              # worker | control-plane
+planned_reboot_phase: window             # notice (day before) | window
+planned_reboot_expected_nodes:
+  - shanghai-1
+  - shanghai-2
+  - shanghai-3
+  - golyat-1
+  - golyat-2
+  - golyat-3
+  - golyat-4
+planned_reboot_kind_nodes:
+  worker: [golyat-1, golyat-2, golyat-3, golyat-4]
+  control-plane: [shanghai-1, shanghai-2, shanghai-3]
+# ISO weekday of the window (JST): Saturday for workers, Sunday for the control plane.
+planned_reboot_window_weekday:
+  worker: 6
+  control-plane: 7
+planned_reboot_window_start_minutes: 780   # 13:00 JST
+planned_reboot_window_late_minutes: 840    # a start at 14:00 JST or later is deferred
+planned_reboot_min_boot_free_mib: 300
+planned_reboot_notify_wait_days: 30
+planned_reboot_delete_allowlist:
+  - monitoring/prometheus-k8s-0
+planned_reboot_armbian_prefixes:
+  - linux-image-
+  - linux-dtb-
+  - linux-u-boot-
+  - armbian-
+planned_reboot_marker_dir: /var/lib/lolice-planned-reboot
+planned_reboot_kubeconfig: /etc/kubernetes/admin.conf
+planned_reboot_report_path: /tmp/planned-reboot-decision.json
+# Overridden by ansible/vars/planned_reboot.yml.
+planned_reboot_holds: []
+planned_reboot_prerequisites_open: {}

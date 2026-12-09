@@ -1,0 +1,35 @@
+---
+# BOXP-1170: check-only planned reboot decision for the whole cluster (run once on the delegate CP).
+# Spec: Obsidian Projects/BOXP-1165/planned-reboot-spec.md. Nothing here changes a node or the cluster.
+- name: Refuse anything but check mode
+  ansible.builtin.assert:
+    that:
+      - planned_reboot_mode == 'check'
+    fail_msg: "planned_reboot only supports check in this stage (got {{ planned_reboot_mode }})"
+    quiet: true
+
+- name: Read cluster state
+  ansible.builtin.include_tasks: gather_cluster.yml
+
+- name: Decide
+  ansible.builtin.include_tasks: decide.yml
+  vars:
+    planned_reboot_in_hosts: >-
+      {{ dict(planned_reboot_expected_nodes
+              | zip(planned_reboot_expected_nodes
+                    | map('extract', hostvars, 'planned_reboot_host') | map('default', {'reachable': False}))) }}
+    planned_reboot_in_stop_all_markers: >-
+      {{ dict(planned_reboot_kind_nodes['control-plane']
+              | zip(planned_reboot_kind_nodes['control-plane']
+                    | map('extract', hostvars, 'planned_reboot_stop_all') | map('default', 'unreadable'))) }}
+
+- name: Show the decision
+  ansible.builtin.debug:
+    msg: "{{ planned_reboot_decision }}"
+
+- name: Write the decision report on the Actions runner
+  ansible.builtin.copy:
+    content: "{{ planned_reboot_decision | to_nice_json }}\n"
+    dest: "{{ planned_reboot_report_path }}"
+    mode: "0600"
+  delegate_to: localhost

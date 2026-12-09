@@ -1,0 +1,47 @@
+---
+# Read-only cluster state through the control plane admin kubeconfig (the existing route; reads only).
+# The raw output holds whole cluster objects (Node has machineID/systemUUID): never logged, rc only.
+- name: Read nodes, Longhorn volumes and replicas, pods and PodDisruptionBudgets
+  ansible.builtin.command:
+    argv: "{{ ['kubectl', '--kubeconfig=' ~ planned_reboot_kubeconfig, 'get'] + item + ['-o', 'json'] }}"
+  loop:
+    - ["nodes"]
+    - ["-n", "longhorn-system", "volumes.longhorn.io,replicas.longhorn.io"]
+    - ["pods", "-A"]
+    - ["pdb", "-A"]
+  become: true
+  register: _planned_reboot_k8s
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: Read apiserver readyz
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ planned_reboot_kubeconfig }}"
+      - get
+      - --raw=/readyz
+  become: true
+  register: _planned_reboot_readyz
+  changed_when: false
+  failed_when: false
+
+- name: Fail on a cluster read error (rc only)
+  ansible.builtin.assert:
+    that:
+      - _planned_reboot_k8s.results | map(attribute='rc') | reject('equalto', 0) | list | length == 0
+    fail_msg: "cluster read failed: rc={{ _planned_reboot_k8s.results | map(attribute='rc') | list }}"
+    quiet: true
+
+- name: Derive decision inputs
+  ansible.builtin.include_tasks: derive.yml
+  vars:
+    planned_reboot_in_nodes_json: "{{ _planned_reboot_k8s.results[0].stdout }}"
+    planned_reboot_in_longhorn_json: "{{ _planned_reboot_k8s.results[1].stdout }}"
+    planned_reboot_in_pods_json: "{{ _planned_reboot_k8s.results[2].stdout }}"
+    planned_reboot_in_pdbs_json: "{{ _planned_reboot_k8s.results[3].stdout }}"
+
+- name: Record apiserver readiness
+  ansible.builtin.set_fact:
+    planned_reboot_in_readyz_ok: "{{ _planned_reboot_readyz.rc == 0 and (_planned_reboot_readyz.stdout | trim) == 'ok' }}"

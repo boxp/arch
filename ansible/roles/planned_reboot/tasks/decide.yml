@@ -1,0 +1,218 @@
+---
+# Pure decision (spec §3). Inputs (see spec §5 for examples):
+#   planned_reboot_kind (worker|control-plane), planned_reboot_phase (notice|window),
+#   planned_reboot_in_now_weekday (ISO 1-7, JST), planned_reboot_in_now_minutes (JST minutes since 00:00),
+#   planned_reboot_in_now_date, planned_reboot_in_window_epoch (W), planned_reboot_in_window_date (JST),
+#   planned_reboot_holds, planned_reboot_prerequisites_open, planned_reboot_in_stop_all_markers ({cp: state}),
+#   planned_reboot_in_nodes, planned_reboot_in_readyz_ok, planned_reboot_in_mutations_known,
+#   planned_reboot_in_mutations, planned_reboot_in_hosts ({node: facts}), planned_reboot_in_volumes,
+#   planned_reboot_in_pods, planned_reboot_in_pdb_blocked ({node: ["ns/name", ..]}).
+# Output planned_reboot_decision: {mode: check, executed: false, kind, phase, verdict: target|defer|none|stopped,
+#   target, target_without_prerequisites, global_reasons, candidates: [{name, waiting_days, reasons}], single_copy_volumes, notify, message}.
+- name: Validate planned reboot kind, phase and mode
+  ansible.builtin.assert:
+    that:
+      - planned_reboot_mode == 'check'
+      - planned_reboot_kind in ['worker', 'control-plane']
+      - planned_reboot_phase in ['notice', 'window']
+    fail_msg: "invalid planned reboot input: mode={{ planned_reboot_mode }} kind={{ planned_reboot_kind }} phase={{ planned_reboot_phase }}"
+    quiet: true
+
+- name: List candidates in order (spec §2)
+  vars:
+    _w: "{{ planned_reboot_in_window_epoch | int }}"
+  ansible.builtin.set_fact:
+    _planned_reboot_candidates: >-
+      {%- set out = [] -%}
+      {%- for n in planned_reboot_kind_nodes[planned_reboot_kind] -%}
+        {%- set h = planned_reboot_in_hosts.get(n, {'reachable': false}) -%}
+        {%- if not (h.reachable | default(false) | bool) -%}
+          {%- set _ = out.append({'name': n, 'waiting_days': -1, 'k': 100000 + loop.index}) -%}
+        {%- elif h.reboot_required | default(false) | bool -%}
+          {#- Counted from the last boot: the marker's mtime moves with every daily install (spec §2). -#}
+          {%- set d = [((_w | int) - (h.boot_epoch | int)) // 86400, 0] | max -%}
+          {%- set _ = out.append({'name': n, 'waiting_days': d, 'k': (10000 - d) * 10 + loop.index}) -%}
+        {%- elif planned_reboot_kind == 'control-plane' and (h.upgradable | default([]) | length) > 0 -%}
+          {%- set _ = out.append({'name': n, 'waiting_days': -1, 'k': 100000 + loop.index}) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ out | sort(attribute='k') }}
+
+- name: Check cluster-wide conditions (spec §3 G1-G7)
+  vars:
+    _kind: "{{ planned_reboot_kind }}"
+    _w: "{{ planned_reboot_in_window_epoch | int }}"
+    _kind_nodes: "{{ planned_reboot_kind_nodes[planned_reboot_kind] }}"
+  ansible.builtin.set_fact:
+    _planned_reboot_global: >-
+      {%- set r = [] -%}
+      {%- if planned_reboot_phase == 'window' -%}
+        {%- set m = planned_reboot_in_now_minutes | int -%}
+        {%- if (planned_reboot_in_now_weekday | int) != (planned_reboot_window_weekday[_kind] | int)
+               or m < (planned_reboot_window_start_minutes | int) -%}
+          {%- set _ = r.append('outside window') -%}
+        {%- elif m >= (planned_reboot_window_late_minutes | int) -%}
+          {%- set _ = r.append('late start') -%}
+        {%- endif -%}
+      {%- endif -%}
+      {%- for h in planned_reboot_holds -%}
+        {%- if _kind in (h.kinds | default([])) and (planned_reboot_in_window_date | string) <= (h.until | string) -%}
+          {%- set _ = r.append('hold until ' ~ h.until ~ ': ' ~ h.reason | default('')) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- for cp in planned_reboot_kind_nodes['control-plane'] -%}
+        {%- if planned_reboot_in_stop_all_markers.get(cp, 'unreadable') not in ['absent', 'present'] -%}
+          {%- set _ = r.append('stop-all marker unreadable: ' ~ cp) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- for n in planned_reboot_expected_nodes -%}
+        {%- set found = planned_reboot_in_nodes | selectattr('name', 'equalto', n) | list -%}
+        {%- if (found | length) == 0 or not (found[0].ready | bool) -%}
+          {%- set _ = r.append('node not ready: ' ~ n) -%}
+        {%- elif found[0].unschedulable | bool -%}
+          {%- set _ = r.append('node cordoned: ' ~ n) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- if not (planned_reboot_in_readyz_ok | bool) -%}{%- set _ = r.append('apiserver not ready') -%}{%- endif -%}
+      {%- if not (planned_reboot_in_mutations_known | bool) -%}
+        {%- set _ = r.append('mutation state unknown') -%}
+      {%- else -%}
+        {%- for m in planned_reboot_in_mutations -%}{%- set _ = r.append('mutation running: ' ~ m) -%}{%- endfor -%}
+      {%- endif -%}
+      {%- for n in planned_reboot_expected_nodes -%}
+        {%- set h = planned_reboot_in_hosts.get(n, {}) -%}
+        {%- if h.reachable | default(false) | bool -%}
+          {%- if n in _kind_nodes and (h.boot_epoch | int) > (_w | int) - 86400 -%}
+            {%- set _ = r.append('recent reboot: ' ~ n) -%}
+          {%- elif n not in _kind_nodes and (h.boot_date | string) == (planned_reboot_in_window_date | string) -%}
+            {%- set _ = r.append('other kind rebooted same day: ' ~ n) -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ r }}
+
+- name: Check each candidate (spec §3 N1-N11)
+  ansible.builtin.set_fact:
+    _planned_reboot_checked: >-
+      {%- set out = [] -%}
+      {%- for c in _planned_reboot_candidates -%}
+        {%- set n = c.name -%}
+        {%- set h = planned_reboot_in_hosts.get(n, {'reachable': false}) -%}
+        {%- set r = [] -%}
+        {%- if not (h.reachable | default(false) | bool) -%}
+          {%- set _ = r.append('facts unavailable') -%}
+        {%- else -%}
+          {%- if h.stop_marker | default(false) | bool -%}{%- set _ = r.append('node stopped') -%}{%- endif -%}
+          {%- for p in planned_reboot_prerequisites_open.get(n, []) -%}
+            {%- set _ = r.append('prerequisite open: ' ~ p) -%}
+          {%- endfor -%}
+          {%- if planned_reboot_kind == 'worker' -%}
+            {%- if (h.boot_free_mib | int) < (planned_reboot_min_boot_free_mib | int) -%}
+              {%- set _ = r.append('/boot free ' ~ h.boot_free_mib ~ 'MiB < ' ~ planned_reboot_min_boot_free_mib ~ 'MiB') -%}
+            {%- endif -%}
+            {%- if not (h.grub_cfg | bool) -%}{%- set _ = r.append('/boot/grub/grub.cfg missing') -%}{%- endif -%}
+            {%- if h.newest_series and h.newest_series != h.running_series -%}
+              {%- set _ = r.append('series change (B): ' ~ h.running_series ~ ' -> ' ~ h.newest_series) -%}
+            {%- endif -%}
+          {%- else -%}
+            {%- for pkg in h.upgradable | default([]) -%}
+              {%- for pre in planned_reboot_armbian_prefixes if pkg.startswith(pre) -%}
+                {%- set _ = r.append('armbian package pending (C): ' ~ pkg) -%}
+              {%- endfor -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {%- for v in planned_reboot_in_volumes -%}
+            {%- set running = v.replicas | selectattr('running') | map(attribute='node') | list -%}
+            {%- set holders = v.replicas | map(attribute='node') | list -%}
+            {%- if n in running -%}
+              {%- if v.robustness != 'healthy' -%}
+                {%- set _ = r.append('volume not healthy: ' ~ v.name ~ ' (' ~ v.robustness ~ ')') -%}
+              {%- endif -%}
+              {%- if (running | reject('equalto', n) | list | length) == 0 -%}
+                {%- set _ = r.append('last replica: ' ~ v.name) -%}
+              {%- endif -%}
+            {%- elif n in holders and (holders | reject('equalto', n) | list | length) == 0 -%}
+              {%- set _ = r.append('only copy: ' ~ v.name) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- for p in planned_reboot_in_pdb_blocked.get(n, []) if p not in planned_reboot_delete_allowlist -%}
+            {%- set _ = r.append('pdb blocked: ' ~ p) -%}
+          {%- endfor -%}
+          {%- for p in planned_reboot_in_pods if p.node == n and not (p.terminal | bool) -%}
+            {%- if p.namespace == 'bastion' and (p.labels | default({})).get('app') != 'bastion' -%}
+              {%- set _ = r.append('ssh path pod on node: ' ~ p.key) -%}
+            {%- endif -%}
+            {%- if (p.gpu | bool) and not (p.daemonset | default(false) | bool) -%}
+              {%- set _ = r.append('gpu workload: ' ~ p.key) -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- set _ = out.append({'name': n, 'waiting_days': c.waiting_days, 'reasons': r}) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Decide verdict, notification and message (spec §3 結果・通知)
+  vars:
+    _stopped: "{{ 'present' in (planned_reboot_in_stop_all_markers.values() | list) }}"
+    _passing: "{{ _planned_reboot_checked | selectattr('reasons', 'equalto', []) | map(attribute='name') | list }}"
+    _verdict: >-
+      {{ 'stopped' if _stopped | bool
+         else ('none' if (_planned_reboot_checked | length) == 0
+         else ('defer' if (_planned_reboot_global | length) > 0
+         else ('target' if (_passing | length) > 0 else 'defer'))) }}
+    _target: "{{ _passing[0] if _verdict | trim == 'target' else '' }}"
+    # Observation only (spec §3): the first candidate whose only reasons are open prerequisites.
+    _prospect: >-
+      {%- set ns = namespace(name='') -%}
+      {%- if (_planned_reboot_global | length) == 0 and not (_stopped | bool) -%}
+        {%- for c in _planned_reboot_checked if not ns.name -%}
+          {%- if (c.reasons | reject('match', 'prerequisite open: ') | list | length) == 0 -%}
+            {%- set ns.name = c.name -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {{ ns.name }}
+    _single: >-
+      {%- set out = [] -%}
+      {%- for v in planned_reboot_in_volumes if _target -%}
+        {%- set running = v.replicas | selectattr('running') | map(attribute='node') | list -%}
+        {%- if _target in running and (running | length) == 2 -%}{%- set _ = out.append(v.name) -%}{%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    _max_wait: "{{ (_planned_reboot_checked | map(attribute='waiting_days') | list + [-1]) | max }}"
+    _notify: >-
+      {{ (_verdict | trim != 'none') if planned_reboot_phase == 'notice'
+         else (_verdict | trim in ['stopped', 'target'] or (_max_wait | int) > (planned_reboot_notify_wait_days | int)) }}
+    _when: "{{ '明日' if planned_reboot_phase == 'notice' else '今回' }}"
+    _label: "{{ 'worker' if planned_reboot_kind == 'worker' else 'CP' }}"
+    _message: >-
+      {%- set v = _verdict | trim -%}
+      [計画再起動 check 専用・実行しない] {{ _label }} {{ planned_reboot_in_window_date }} 13:00 JST の窓:
+      {%- if v == 'stopped' %} 全体停止の印があるため対象なし（本人の解除が要る）。
+      {%- elif v == 'none' %} 再起動待ちの台なし。
+      {%- elif v == 'target' %} {{ _when }}の対象は {{ _target }}（有効なら再起動する台。いまは check だけ）。
+        {%- if _single | length > 0 %} 単一コピーになる volume: {{ _single | join(', ') }}。{% endif %}
+        {%- if planned_reboot_phase == 'notice' %} 止める時は hold（返事は不要）。{% endif %}
+      {%- else %}
+        {%- if _prospect | trim %} 前提がそろっていれば対象は {{ _prospect | trim }}。{% endif %} 延期。理由:
+        {%- set parts = _planned_reboot_global | list -%}
+        {%- for c in _planned_reboot_checked -%}
+          {%- set _ = parts.append(c.name ~ ': ' ~ (c.reasons | join('; '))) -%}
+        {%- endfor %} {{ parts | join(' / ') }}。
+      {%- endif %}
+      {%- if (_max_wait | int) > (planned_reboot_notify_wait_days | int) %} 再起動待ちが {{ _max_wait }} 日の台がある。{% endif %}
+  ansible.builtin.set_fact:
+    planned_reboot_decision:
+      mode: check
+      executed: false
+      kind: "{{ planned_reboot_kind }}"
+      phase: "{{ planned_reboot_phase }}"
+      window_date: "{{ planned_reboot_in_window_date }}"
+      verdict: "{{ _verdict | trim }}"
+      target: "{{ _target | trim }}"
+      target_without_prerequisites: "{{ _prospect | trim }}"
+      global_reasons: "{{ _planned_reboot_global }}"
+      candidates: "{{ _planned_reboot_checked }}"
+      single_copy_volumes: "{{ _single }}"
+      notify: "{{ _notify | bool }}"
+      message: "{{ _message | trim }}"

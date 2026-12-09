@@ -1,0 +1,25 @@
+---
+# BOXP-1170: planned reboot, check-only decision. Nothing is changed on any node or in the cluster.
+# Standalone playbook: apply-ansible never runs it; .github/workflows/planned-reboot.yml runs it on a schedule.
+# Spec: Obsidian Projects/BOXP-1165/planned-reboot-spec.md
+# Usage: ansible-playbook playbooks/planned-reboot.yml -e planned_reboot_kind=worker -e planned_reboot_phase=window \
+#          -e planned_reboot_in_now_weekday=6 ... (see the workflow for every input)
+- name: Read node facts for the planned reboot check
+  hosts: control_plane:workers
+  gather_facts: false
+  ignore_unreachable: true
+  tasks:
+    - name: Read node facts
+      ansible.builtin.include_role:
+        name: planned_reboot
+        tasks_from: gather_node.yml
+
+- name: Decide the planned reboot (check only)
+  hosts: control_plane[1]
+  gather_facts: false
+  vars_files:
+    - ../vars/planned_reboot.yml
+  tasks:
+    - name: Decide
+      ansible.builtin.include_role:
+        name: planned_reboot
