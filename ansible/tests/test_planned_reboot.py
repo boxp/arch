@@ -1,7 +1,7 @@
 """BOXP-1170: planned reboot, check-only scheduled decision.
 
 Expected values come from the Obsidian spec Projects/BOXP-1165/planned-reboot-spec.md
-(§3 rules, §5 examples E1-E32), not from the implementation.
+(§3 rules, §5 examples E1-E38), not from the implementation.
 """
 import copy
 import json
@@ -412,6 +412,16 @@ class DecideTest(unittest.TestCase):
         got = self.assert_defer(v, 'last replica: pvc-last')
         self.assertEqual(got['target_without_prerequisites'], 'golyat-3')
 
+    def test_e36_prospect_is_the_target(self):
+        got = self.assert_target(e1(planned_reboot_prerequisites_open={'golyat-2': ['p2']}), 'golyat-3')
+        self.assertEqual(got['target_without_prerequisites'], 'golyat-3')
+
+    def test_e37_node_stop_marker_unreadable(self):
+        v = e1()
+        v['planned_reboot_in_hosts']['golyat-2']['stop_marker_unreadable'] = True
+        got = self.assert_target(v, 'golyat-3')
+        self.assertIn('node stop marker unreadable', reasons_of(got, 'golyat-2'))
+
     def test_prospect_equals_target(self):
         self.assertEqual(decide(e1())['target_without_prerequisites'], 'golyat-2')
 
@@ -529,6 +539,31 @@ class GatherNodeTest(unittest.TestCase):
         self.assertIsInstance(h['reboot_required'], bool)
         self.assertIsInstance(h['upgradable'], list)
         self.assertIsInstance(h['boot_free_mib'], int)
+        self.assertIs(h['stop_marker_unreadable'], False)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can search any directory')
+    def test_unsearchable_marker_dir_is_unreadable_not_absent(self):
+        # Spec §3 G3/N1: a marker whose presence cannot be checked is not taken as absent.
+        with tempfile.TemporaryDirectory() as tmp:
+            markers = Path(tmp) / 'm'
+            markers.mkdir()
+            (markers / 'stop-all').write_text('')
+            markers.chmod(0o600)
+            try:
+                got = run_role('gather_node', {'planned_reboot_marker_dir': str(markers)},
+                               "{'host': planned_reboot_host, 'stop_all': planned_reboot_stop_all}")
+            finally:
+                markers.chmod(0o700)
+        self.assertEqual(got['stop_all'], 'unreadable')
+        self.assertIs(got['host']['stop_marker'], False)
+        self.assertIs(got['host']['stop_marker_unreadable'], True)
+
+    def test_missing_marker_dir_is_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            got = run_role('gather_node', {'planned_reboot_marker_dir': str(Path(tmp) / 'none')},
+                           "{'host': planned_reboot_host, 'stop_all': planned_reboot_stop_all}")
+        self.assertEqual(got['stop_all'], 'absent')
+        self.assertEqual((got['host']['stop_marker'], got['host']['stop_marker_unreadable']), (False, False))
 
 
 # Modules a check-only role may use: reads, pure facts and the local report.
@@ -607,6 +642,14 @@ class CheckOnlyGuardTest(unittest.TestCase):
         self.assertEqual(wf['concurrency'], {'group': 'lolice-planned-reboot', 'cancel-in-progress': False})
         for job in wf['jobs'].values():
             self.assertEqual(job['permissions'], {'id-token': 'write', 'contents': 'read', 'actions': 'read'})
+
+    def test_mutation_runs_read_by_status(self):
+        # Spec §3 G6 / E38: unfinished runs are queried by status, not picked from the newest 100 runs.
+        text = WORKFLOW.read_text()
+        for status in ('in_progress', 'queued', 'waiting', 'pending', 'requested'):
+            self.assertIn(status, text)
+        self.assertIn('runs?status=', text)
+        self.assertNotIn('select(.status != "completed")', text)
 
     def test_schedule_maps_to_kind_and_phase(self):
         text = WORKFLOW.read_text()

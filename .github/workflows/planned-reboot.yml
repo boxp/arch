@@ -86,14 +86,16 @@ jobs:
           set -uo pipefail
           out=/tmp/planned-reboot-mutations.json
           running=()
+          # Queried by status so an old unfinished run is not hidden behind newer completed ones (spec §3 G6).
           for wf in apply-ansible upgrade-k8s worker-hwe-kernel; do
-            if ! ids=$(gh api "repos/$REPO/actions/workflows/$wf.yml/runs?per_page=100" \
-                 --jq '.workflow_runs[] | select(.status != "completed") | .id'); then
-              echo "::warning::could not read runs of $wf"
-              jq -n '{planned_reboot_in_mutations_known: false, planned_reboot_in_mutations: []}' > "$out"
-              exit 0
-            fi
-            if [ -n "$ids" ]; then running+=("$wf"); fi
+            for status in in_progress queued waiting pending requested; do
+              if ! n=$(gh api "repos/$REPO/actions/workflows/$wf.yml/runs?status=$status&per_page=1" --jq '.total_count'); then
+                echo "::warning::could not read $status runs of $wf"
+                jq -n '{planned_reboot_in_mutations_known: false, planned_reboot_in_mutations: []}' > "$out"
+                exit 0
+              fi
+              if [ "$n" != 0 ]; then running+=("$wf"); break; fi
+            done
           done
           printf '%s\n' "${running[@]}" | jq -R 'select(length > 0)' | jq -s \
             '{planned_reboot_in_mutations_known: true, planned_reboot_in_mutations: .}' > "$out"
