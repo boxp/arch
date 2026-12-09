@@ -12,6 +12,8 @@
 - 共通 role `ssh_auth` を追加し、worker（`worker-image.yml`）と CP（`control-plane.yml`）の同じ task 2 つを置き換える。
   - `sshd_config.d/00-lolice-auth.conf` に 5 項目（Pubkey yes / Password no / KbdInteractive no / PermitRootLogin no / PermitEmptyPasswords no）。
   - 本体に Include が無い・00 より前に並ぶ drop-in がある・drop-in を置いても期待どおりにならない（Match 等）→ 何も変えずに失敗。
+  - 本体 `sshd_config` の従来 4 行は `enforce` だけで書き、事前検査の後・live では退避と timer の保護下で書く（`observe` は差を表示するだけ）。
+  - timer を外す前に `SubState=waiting`（未発火）を確かめ、発火済みなら成功にせず戻して失敗。
   - 予測は `sshd -T -f /dev/stdin`（drop-in + `Include 本体`）で、台に file を書かずに Plan でも出す。
   - 適用は 退避 → 10 分後に戻す timer → 書く → `sshd -t` → reload → 接続を張り直して確認（sudo -n、実効値、鍵なし接続が publickey だけで拒否）→ `50-cloud-init.conf` を消して再確認 → timer を外す。確認失敗時は退避からすぐ戻す。
 - 台ごとの段階 `ssh_auth`（`vars/worker_nodes.yml`）: golyat-1〜3 は `observe`（書かない・警告のみ）、golyat-4 は `enforce`。CP は常に `enforce`。

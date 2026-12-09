@@ -1,7 +1,0 @@
----
-- name: Reload sshd after ssh_auth change
-  ansible.builtin.shell: >-
-    {{ ssh_auth_sshd | quote }} -t -f {{ ssh_auth_main_config | quote }}
-    && {{ ssh_auth_systemctl | quote }} try-reload-or-restart {{ ssh_auth_service | quote }}
-  changed_when: true
-  when: ssh_auth_live | bool

@@ -10,3 +10,21 @@ ssh_auth_mismatch: >-
   {%- if got != v -%}{%- set ns.out = ns.out + [k ~ '=' ~ got ~ ' (expected ' ~ v ~ ')'] -%}{%- endif -%}
   {%- endfor -%}
   {{ ns.out | join(', ') }}
+# Lines the playbooks have always kept in the main file (second line of
+# defence; drop-ins read first win). Written only in enforce mode.
+ssh_auth_main_lines:
+  - { regexp: "^#?PermitRootLogin", line: "PermitRootLogin no" }
+  - { regexp: "^#?PasswordAuthentication", line: "PasswordAuthentication no" }
+  - { regexp: "^#?PubkeyAuthentication", line: "PubkeyAuthentication yes" }
+  - { regexp: "^#?ChallengeResponseAuthentication", line: "ChallengeResponseAuthentication no" }
+# Comma separated wanted lines that differ (empty when none). Same decision
+# as lineinfile with regexp: the last matching line must already
+# be the wanted line (no match at all means lineinfile would append).
+ssh_auth_main_drift: >-
+  {%- set ns = namespace(out=[]) -%}
+  {%- set lines = (ssh_auth_main_slurp.content | b64decode).splitlines() -%}
+  {%- for item in ssh_auth_main_lines -%}
+  {%- set last = lines | select('match', item.regexp) | list | last | default('') -%}
+  {%- if last != item.line -%}{%- set ns.out = ns.out + [item.line] -%}{%- endif -%}
+  {%- endfor -%}
+  {{ ns.out | join(", ") }}

@@ -10,21 +10,8 @@
     fail_msg: "ssh_auth_mode must be 'enforce' or 'observe' (got '{{ ssh_auth_mode | default('<undefined>') }}')"
     quiet: true
 
-# Kept from the former per-playbook "Configure SSH server" task: the main file
-# carries the same values as a second line of defence (they lose to drop-ins).
-- name: Configure SSH server main file
-  ansible.builtin.lineinfile:
-    path: "{{ ssh_auth_main_config }}"
-    regexp: "{{ item.regexp }}"
-    line: "{{ item.line }}"
-    validate: "{{ ssh_auth_sshd }} -t -f %s"
-  loop:
-    - { regexp: "^#?PermitRootLogin", line: "PermitRootLogin no" }
-    - { regexp: "^#?PasswordAuthentication", line: "PasswordAuthentication no" }
-    - { regexp: "^#?PubkeyAuthentication", line: "PubkeyAuthentication yes" }
-    - { regexp: "^#?ChallengeResponseAuthentication", line: "ChallengeResponseAuthentication no" }
-  notify: Reload sshd after ssh_auth change
-
+# Every check below runs before anything is written, the main file included
+# (spec 7.1). The main-file lines are written by write.yml / apply_live.yml.
 - name: Read sshd main config
   ansible.builtin.slurp:
     src: "{{ ssh_auth_main_config }}"
@@ -81,7 +68,16 @@
   ansible.builtin.set_fact:
     ssh_auth_needs_change: >-
       {{ ssh_auth_mode == 'enforce'
-         and (not (ssh_auth_dropin_current | bool) or ssh_auth_obsolete_present | length > 0) }}
+         and (not (ssh_auth_dropin_current | bool)
+              or ssh_auth_obsolete_present | length > 0
+              or ssh_auth_main_drift | length > 0) }}
+
+- name: Report main-file lines left as they are on an observe-only node
+  ansible.builtin.debug:
+    msg: "ssh_auth observe: main file differs from (not written in observe): {{ ssh_auth_main_drift }}"
+  when:
+    - ssh_auth_mode == 'observe'
+    - ssh_auth_main_drift | length > 0
 
 - name: Check effective and predicted sshd values
   ansible.builtin.include_tasks: effective.yml

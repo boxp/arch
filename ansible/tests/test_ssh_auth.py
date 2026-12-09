@@ -72,7 +72,8 @@ class SshAuthRoleTest(unittest.TestCase):
         self.bin.mkdir()
         self.probe_reply = self.tmp / 'probe-reply'
         self.probe_reply.write_text('boxp@192.0.2.10: Permission denied (publickey).\n')
-        self._stub('systemctl', 'if [ "$1" = list-units ]; then cat "$STUB_DIR/units" 2>/dev/null; fi\nexit 0')
+        self._stub('systemctl', 'if [ "$1" = list-units ]; then cat "$STUB_DIR/units" 2>/dev/null; fi\n'
+                   'if [ "$1" = show ]; then cat "$STUB_DIR/timer-state" 2>/dev/null || echo waiting; fi\nexit 0')
         self._stub('systemd-run', 'exit 0')
         self._stub('sudo', 'exit 0')
         self._stub('ssh', 'cat "$STUB_DIR/probe-reply" >&2\nexit 255')
@@ -191,6 +192,28 @@ class SshAuthRoleTest(unittest.TestCase):
         self.assertIn('Include', out)
         self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
 
+    def test_missing_include_leaves_main_file_untouched(self):
+        # Spec 7.1: the checks run before anything is written, main file included.
+        text = self.main.read_text().replace(f'Include {self.dropins}/*.conf\n', '')
+        text = text.replace('PasswordAuthentication no', 'PasswordAuthentication yes')
+        self.main.write_text(text)
+        self.run_role(success=False)
+        self.assertEqual(self.main.read_text(), text)
+
+    def test_dropin_sorted_before_ours_leaves_main_file_untouched(self):
+        text = self.main.read_text().replace('PasswordAuthentication no', 'PasswordAuthentication yes')
+        self.main.write_text(text)
+        (self.dropins / '00-aaa.conf').write_text('PasswordAuthentication no\n')
+        self.run_role(success=False)
+        self.assertEqual(self.main.read_text(), text)
+
+    def test_observe_does_not_touch_main_file(self):
+        text = self.main.read_text().replace('PasswordAuthentication no', 'PasswordAuthentication yes')
+        self.main.write_text(text)
+        out = self.run_role(mode='observe')
+        self.assertEqual(self.main.read_text(), text)
+        self.assertIn('PasswordAuthentication', out)
+
     def test_unknown_mode_fails(self):
         self.run_role(mode='off', success=False)
         self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
@@ -248,6 +271,29 @@ class SshAuthRoleTest(unittest.TestCase):
         self.assertTrue(cloud.exists())
         self.assertEqual(self.effective()['passwordauthentication'], 'yes')
         self.assertRegex(self.calls_text(), r'systemctl stop lolice-sshd-rollback-\S+\.timer')
+
+    def test_live_main_file_drift_alone_is_applied_under_the_timer(self):
+        self.run_role(live=True)
+        self.calls.unlink()
+        self.main.write_text(self.main.read_text().replace('PasswordAuthentication no', 'PasswordAuthentication yes'))
+        self.run_role(live=True)
+        calls = self.calls_text()
+        self.assertIn('PasswordAuthentication no\n', self.main.read_text())
+        self.assertNotIn('PasswordAuthentication yes', self.main.read_text())
+        self.assertRegex(calls, r'systemd-run .*--unit=lolice-sshd-rollback-')
+        self.assertLess(calls.index('systemd-run'), calls.index('try-reload-or-restart'))
+        self.assertRegex(calls, r'systemctl stop lolice-sshd-rollback-\S+\.timer')
+        backups = sorted(self.backups.iterdir())
+        self.assertIn('PasswordAuthentication yes', (backups[-1] / 'sshd_config').read_text())
+
+    def test_live_elapsed_rollback_timer_is_not_reported_as_success(self):
+        cloud = self.cloud_init_yes()
+        (self.tmp / 'timer-state').write_text('elapsed\n')
+        out = self.run_role(live=True, success=False)
+        self.assertIn('rollback', out)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+        self.assertTrue(cloud.exists())
+        self.assertEqual(self.effective()['passwordauthentication'], 'yes')
 
     def test_live_refuses_when_previous_rollback_timer_is_pending(self):
         cloud = self.cloud_init_yes()

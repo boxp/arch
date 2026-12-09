@@ -1,0 +1,8 @@
+---
+- name: Configure SSH server main file
+  ansible.builtin.lineinfile:
+    path: "{{ ssh_auth_main_config }}"
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    validate: "{{ ssh_auth_sshd }} -t -f %s"
+  loop: "{{ ssh_auth_main_lines }}"

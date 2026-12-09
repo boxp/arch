@@ -14,3 +14,6 @@
     path: "{{ ssh_auth_dropin_dir }}/{{ item }}"
     state: absent
   loop: "{{ ssh_auth_obsolete_present }}"
+
+- name: Write the main-file lines
+  ansible.builtin.include_tasks: main_lines.yml

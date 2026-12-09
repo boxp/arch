@@ -1,7 +1,8 @@
 ---
 # Live change on a real node (policy section 12.5): keep a way back at every step.
-#   backup -> arm rollback timer -> write -> sshd -t -> reload -> fresh-connection checks
-#   -> remove obsolete drop-ins -> sshd -t -> reload -> checks again -> disarm timer.
+#   backup -> arm rollback timer -> write main lines + drop-in -> sshd -t -> reload -> fresh-connection checks
+#   -> remove obsolete drop-ins -> sshd -t -> reload -> checks again
+#   -> require the timer not to have fired -> disarm timer.
 # A failed check while the node is still reachable restores the backup at once.
 # If the node becomes unreachable the play stops and the timer restores the
 # backup after ssh_auth_rollback_delay_seconds.
@@ -60,6 +61,9 @@
 
 - name: Change sshd and verify with fresh connections
   block:
+    - name: Write the main-file lines under the backup and timer
+      ansible.builtin.include_tasks: main_lines.yml
+
     - name: Write the managed sshd drop-in
       ansible.builtin.copy:
         dest: "{{ ssh_auth_dropin_dir }}/{{ ssh_auth_dropin_name }}"
@@ -89,6 +93,24 @@
         - name: Verify with a fresh connection (obsolete drop-ins removed)
           ansible.builtin.include_tasks: verify_live.yml
 
+    # If the checks took longer than ssh_auth_rollback_delay_seconds the timer
+    # has fired (or its unit is gone) and the backup is being restored:
+    # stopping it now must not be reported as success (spec 7.1 step 7).
+    - name: Read the rollback timer state
+      ansible.builtin.command:
+        argv: ["{{ ssh_auth_systemctl }}", show, -p, SubState, --value, "{{ ssh_auth_rollback_unit }}.timer"]
+      register: ssh_auth_timer_state
+      changed_when: false
+
+    - name: Require the rollback timer not to have fired yet
+      ansible.builtin.assert:
+        that:
+          - ssh_auth_timer_state.stdout | trim == 'waiting'
+        fail_msg: >-
+          {{ ssh_auth_rollback_unit }}.timer is '{{ ssh_auth_timer_state.stdout | trim }}', not 'waiting':
+          the checks outlasted the rollback delay and the backup was (or is being) restored.
+        quiet: true
+
     - name: Disarm the rollback timer
       ansible.builtin.command:
         argv: ["{{ ssh_auth_systemctl }}", stop, "{{ ssh_auth_rollback_unit }}.timer"]
@@ -107,10 +129,13 @@
         argv: [/bin/sh, "{{ ssh_auth_backup_dir }}/rollback.sh"]
       changed_when: true
 
+    # rc 5 = unit not loaded (the timer already fired and was collected).
     - name: Disarm the rollback timer after the immediate restore
       ansible.builtin.command:
         argv: ["{{ ssh_auth_systemctl }}", stop, "{{ ssh_auth_rollback_unit }}.timer"]
+      register: ssh_auth_disarm_after_restore
       changed_when: true
+      failed_when: ssh_auth_disarm_after_restore.rc not in [0, 5]
 
     - name: Stop after restoring the previous sshd configuration
       ansible.builtin.fail:
