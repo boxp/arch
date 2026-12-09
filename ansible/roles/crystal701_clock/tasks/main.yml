@@ -154,7 +154,31 @@
       - -m
       - crystal701.main
       - prepare-wait
-    creates: "{{ crystal701_clock_home }}/wait/wait.sha256"
+    # BOXP-1160 (spec §7.12.3): the 10-minute piece seg10m.mp4 is kept for runs whose waiting
+    # part mixes day and night pieces; hosts made before it are regenerated once (same picture).
+    creates: "{{ crystal701_clock_home }}/wait/seg10m.mp4"
+  environment:
+    CRYSTAL701_HOME: "{{ crystal701_clock_home }}"
+  become: true
+  become_user: "{{ crystal701_clock_user }}"
+  when:
+    - crystal701_clock_prepare_wait | bool
+    - crystal701_clock_base_stat2.stat.checksum | default('') == crystal701_clock_base_video_sha256
+
+# BOXP-1160 (spec §7.12.3): the night waiting video (JST 0:00-8:30). The run rebuilds it
+# when its picture mark changes; generating it here keeps the first night run fast.
+# Not part of the timer material condition (the run can always rebuild it from the base video).
+- name: Generate crystal701 night waiting video
+  ansible.builtin.command:
+    argv:
+      - "{{ crystal701_clock_home }}/bin/bb"
+      - -cp
+      - "{{ crystal701_clock_home }}/app/src"
+      - -m
+      - crystal701.main
+      - prepare-wait
+      - --night
+    creates: "{{ crystal701_clock_home }}/wait-night/seg10m.mp4"
   environment:
     CRYSTAL701_HOME: "{{ crystal701_clock_home }}"
   become: true

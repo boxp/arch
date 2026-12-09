@@ -476,13 +476,15 @@
   (str "<text x=\"240\" y=\"" y "\" font-family=\"BIZ UDPGothic\" font-weight=\"700\" font-size=\"" fs "\" fill=\"" fill "\">" (v/esc s) "</text>"))
 
 (defn page-svg
-  "d = {:date :clock :page {:head :name :lines}}。上 2 行は便りのあいだ固定、下 3 行に 1 つの文。"
+  "d = {:date :clock :page {:head :name :lines} :night}。上 2 行は便りのあいだ固定、下 3 行に 1 つの文。
+  :night が真なら夜の色（spec §7.12.3。出す条件は変えない）。"
   [d]
   (let [{:keys [head-y head-fs name-y name-fs body-fs body-ys]} layout
-        {:keys [head name lines]} (:page d)]
+        {:keys [head name lines]} (:page d)
+        pal (v/palette d)]
     (str (v/frame (assoc d :band true))
          "<g text-anchor=\"middle\" filter=\"url(#sh)\">"
-         (line head-y head-fs "#f6d98f" head)
-         (line name-y name-fs "#fff" name)
-         (apply str (map (fn [y s] (line y body-fs "#e9e4f5" s)) body-ys lines))
+         (line head-y head-fs (:head pal) head)
+         (line name-y name-fs (:name pal) name)
+         (apply str (map (fn [y s] (line y body-fs (:body pal) s)) body-ys lines))
          "</g></svg>")))
