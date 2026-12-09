@@ -335,6 +335,12 @@ class SshAuthPlaybookWiringTest(unittest.TestCase):
         detect = [task for play in plays for key in ("pre_tasks", "tasks") for task in play.get(key) or []
                   if task.get("name") in ("Check if running in chroot environment", "Detect chroot environment")]
         self.assertEqual(len(detect), 2, playbook)
+        # Non-root CI runners may not stat /proc/1/root (the plays run with become);
+        # /proc/self/root is the same kind of procfs symlink and is readable.
+        for task in detect:
+            stat = task.get("ansible.builtin.stat")
+            if stat:
+                stat["path"] = stat["path"].replace("/proc/1/root", "/proc/self/root")
         self.assertIsNotNone(role_vars, playbook)
         with tempfile.TemporaryDirectory() as tmp:
             pb = Path(tmp) / "wiring.yml"
