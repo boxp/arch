@@ -49,7 +49,7 @@ ssh boxp@golyat-4 'CRYSTAL701_HOME=~/crystal701 ~/crystal701/bin/bb -cp ~/crysta
 
 - `run --no-device` は生成までで 701 に触れません。`run --seconds` は秒まで出す校正用です（開始遅れ δ の確認）。
 - 設定は `~/crystal701/config.edn`（`:delta` など。既定は `main.clj` の `defaults`。`:quota-url`・`:board-url` はもう使いません）。
-- 更新待ちの動画（`wait/wait.mp4`）は、絵の印 `wait/overlay.sha256` が今の絵と違う時に `run` が 1 度だけ作り直します（spec §7.10.3）。夜の更新待ちは `wait-night/`（`prepare-wait --night`、spec §7.12.3）。
+- 更新待ちの動画（`wait/wait.mp4`）は、絵の印 `wait/overlay.sha256` が今の絵と違う時に `run` が 1 度だけ作り直します（spec §7.10.3）。夜の更新待ちは `wait-night/`（`prepare-wait --night`、spec §7.12.3）。動画の中の更新待ちは 10 分ずつ開始時刻で昼・夜を選び、混ざる時は両方の切れ `seg10m.mp4` を並べます（切れが無ければ 1 度作り直す、spec §7.12.1）。
 - `run --no-device --at 2026-12-10T00:00` は指定の T0（JST、10 分ちょうど）の動画を 701 に触れずに作ります（記録 `state/` は書きません。spec §7.12.4）。timer の回とロックを取り合わないよう、検証は `CRYSTAL701_HOME` を別の場所（`bin`・`fonts`・`base` を参照）にして行います。
 - 記録: `journalctl -u crystal701-clock`、`~/crystal701/state/last.edn`・`history.edn`（各段の時刻、`ready-sec` = 接続〜入替完了の秒）。
 

@@ -42,6 +42,51 @@
     (let [t0 (if (= 23 h) (jst 2026 12 9 h mi) (jst 2026 12 10 h mi))]
       (is (= {:clock clock :wait-in wait-in :wait-alone wait-alone} (m/looks t0)) (str h ":" mi)))))
 
+;; §7.12.1 の例の表「動画の中の更新待ち（36 切れ）」: [T0 [[見た目 切れの数] ...]]
+(def wait-piece-table
+  [[[13 0] [[:day 36]]]
+   [[17 50] [[:day 36]]]
+   [[18 0] [[:day 35] [:night 1]]]
+   [[23 40] [[:day 1] [:night 35]]]
+   [[23 50] [[:night 36]]]
+   [[0 0] [[:night 36]]]
+   [[2 20] [[:night 36]]]
+   [[2 30] [[:night 35] [:day 1]]]
+   [[7 0] [[:night 8] [:day 28]]]
+   [[8 20] [[:day 36]]]
+   [[8 30] [[:day 36]]]])
+
+(defn- t0-of [h mi] (if (>= h 13) (jst 2026 12 9 h mi) (jst 2026 12 10 h mi)))
+
+(deftest wait-pieces-follow-the-example-table
+  (doseq [[[h mi] runs] wait-piece-table]
+    (let [ps (m/wait-pieces (t0-of h mi) 36)]
+      (is (= 36 (count ps)))
+      (is (= runs (mapv (juxt first count) (partition-by identity ps))) (str h ":" mi)))))
+
+(deftest wait-files-keep-the-whole-video-when-unmixed
+  ;; §7.12.1: 全部同じなら従来どおりその見た目の wait.mp4 を 1 本、混ざる時は 10 分の切れを 36 個。
+  (is (= ["wait/wait.mp4"] (m/wait-files (t0-of 13 0) 36)))
+  (is (= ["wait-night/wait.mp4"] (m/wait-files (t0-of 0 0) 36)))
+  (is (= ["wait/wait.mp4"] (m/wait-files (t0-of 8 20) 36)))
+  (is (= (into ["wait/seg10m.mp4"] (repeat 35 "wait-night/seg10m.mp4")) (m/wait-files (t0-of 23 40) 36)))
+  (is (= (concat (repeat 8 "wait-night/seg10m.mp4") (repeat 28 "wait/seg10m.mp4")) (m/wait-files (t0-of 7 0) 36))))
+
+(deftest no-bright-wait-longer-than-160s-at-night
+  ;; §7.12.1 の失敗が続いた時の表: どの回の後に失敗が続いても、夜の時刻に昼の更新待ちが流れるのは境目の 160 秒まで、
+  ;; 昼の時刻に夜の更新待ちが流れるのも 08:30 の後の 160 秒まで。1 日の全 T0（144 回）・全秒で確かめる。
+  (doseq [i (range 144)
+          :let [t0 (+ (jst 2026 12 9 12 0) (* 600 i))
+                ps (m/wait-pieces t0 36)]
+          [k look] (map-indexed vector ps)
+          s (range 0 600 20)
+          :let [t (+ t0 760 (* 600 k) s)
+                tod (mod (- t (jst 2026 12 9 0 0)) 86400)]]
+    (when (and (v/night? t) (= :day look))
+      (is (< tod 160) (str "bright wait at night: T0+" (* 600 i) " piece " k)))
+    (when (and (not (v/night? t)) (= :night look))
+      (is (< (- tod 30600) 160) (str "dark wait after 08:30: T0+" (* 600 i) " piece " k)))))
+
 (deftest looks-depend-only-on-t0
   ;; §7.12.1: 状態ファイルを使わず、T0 だけで選び直す（再起動・回の飛ばしの後も同じ）。
   (let [t0 (jst 2026 12 10 3 10)]
@@ -157,7 +202,11 @@
   (is (= (m/wait-mark :night) (sha (str (v/wait-svg true) "\n" m/night-grade))) "夜の印は夜の SVG と色調整の文字列")
   (is (false? (m/wait-stale? :night (m/wait-mark :night))))
   (is (true? (m/wait-stale? :night (m/wait-mark :day))) "昼の印のままなら夜は作り直す")
-  (is (true? (m/wait-stale? :night nil))))
+  (is (true? (m/wait-stale? :night nil)))
+  (testing "§7.12.3: 10 分の切れ seg10m.mp4 が無い時も 1 度だけ作り直す"
+    (is (false? (m/wait-rebuild? :day (m/wait-mark :day) true)))
+    (is (true? (m/wait-rebuild? :day (m/wait-mark :day) false)))
+    (is (true? (m/wait-rebuild? :night (m/wait-mark :day) true)))))
 
 ;; ---------- §7.12.4 検証の入口 ----------
 

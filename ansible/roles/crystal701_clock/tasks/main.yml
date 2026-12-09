@@ -154,7 +154,9 @@
       - -m
       - crystal701.main
       - prepare-wait
-    creates: "{{ crystal701_clock_home }}/wait/wait.sha256"
+    # BOXP-1160 (spec §7.12.3): the 10-minute piece seg10m.mp4 is kept for runs whose waiting
+    # part mixes day and night pieces; hosts made before it are regenerated once (same picture).
+    creates: "{{ crystal701_clock_home }}/wait/seg10m.mp4"
   environment:
     CRYSTAL701_HOME: "{{ crystal701_clock_home }}"
   become: true
@@ -176,7 +178,7 @@
       - crystal701.main
       - prepare-wait
       - --night
-    creates: "{{ crystal701_clock_home }}/wait-night/wait.sha256"
+    creates: "{{ crystal701_clock_home }}/wait-night/seg10m.mp4"
   environment:
     CRYSTAL701_HOME: "{{ crystal701_clock_home }}"
   become: true

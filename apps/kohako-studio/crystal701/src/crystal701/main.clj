@@ -69,7 +69,7 @@
 (def dawn-sec "夜明けの動画で夜の色から昼へ移す長さ（秒、spec §7.12.2）" 30)
 
 (defn looks
-  "spec §7.12.1: T0 だけから決める見た目。{:clock :day|:night|:dawn, :wait-in 動画の中の更新待ち, :wait-alone 単独の更新待ち}。"
+  "spec §7.12.1: T0 だけから決める見た目。{:clock :day|:night|:dawn, :wait-in 動画の中の更新待ちの最初の 10 分（全体は wait-pieces）, :wait-alone 単独の更新待ち}。"
   [t0]
   (let [lk #(if (v/night? %) :night :day)]
     {:clock (cond (v/night? t0) :night
@@ -89,6 +89,20 @@
 
 (defn wait-dir "更新待ちの置き場（:day → wait、:night → wait-night）。" [look] (if (= :night look) "wait-night" "wait"))
 
+(defn wait-pieces
+  "spec §7.12.1: 動画の中の更新待ちを 10 分ずつ n 切れに分け、切れごとにその開始時刻（T0+760+600k）で選んだ見た目。"
+  [t0 n]
+  (mapv #(if (v/night? (+ t0 760 (* 600 %))) :night :day) (range n)))
+
+(defn wait-files
+  "spec §7.12.1: 動画の中の更新待ちとしてつなぐファイル（home からの相対パス）。
+  全部同じ見た目ならその wait.mp4 を 1 本（従来どおり）、混ざる時は 10 分の切れ seg10m.mp4 を n 個。"
+  [t0 n]
+  (let [ps (wait-pieces t0 n)]
+    (if (apply = ps)
+      [(str (wait-dir (first ps)) "/wait.mp4")]
+      (mapv #(str (wait-dir %) "/seg10m.mp4") ps))))
+
 (defn wait-mark
   "更新待ちの面の絵の印（spec §7.10.3）: 重ね絵の SVG の sha256。夜は SVG と色調整の文字列の sha256（§7.12.3）。"
   ([] (wait-mark :day))
@@ -101,9 +115,15 @@
   ([mark] (wait-stale? :day mark))
   ([look mark] (not= (some-> mark str/trim) (wait-mark look))))
 
+(defn wait-rebuild?
+  "spec §7.12.3: 印が今の絵と違う・無い、または 10 分の切れ seg10m.mp4 が無ければ真（作り直す）。"
+  [look mark seg?]
+  (boolean (or (wait-stale? look mark) (not seg?))))
+
 (defn prepare-wait!
   "更新待ち区間（時計なし・静止・キーフレーム間隔 300 秒）を作る。10 分を書き出し、再エンコードなしで wait-hours 時間ぶんつなぐ。
-  終わりに動画の sha256 と絵の印（wait-mark）を書く。look が :night なら夜の色（wait-night/、§7.12.3）。"
+  終わりに動画の sha256 と絵の印（wait-mark）を書く。look が :night なら夜の色（wait-night/、§7.12.3）。
+  10 分の切れ seg10m.mp4 は、昼と夜が混ざる回の更新待ちに使うので残す（§7.12.1）。"
   [c & [look]]
   (let [look (or look :day)
         dir (fs/create-dirs (fs/file home (wait-dir look))) png (fs/file dir "ov.png") seg (fs/file dir "seg10m.mp4")
@@ -116,7 +136,6 @@
             "-t" "600" x264 "-preset" "veryfast" "-crf" "23" "-g" "9000" "-keyint_min" "9000" "-sc_threshold" "0" (str seg))
     (spit lst (str "ffconcat version 1.0\n" (apply str (repeat (* 6 (:wait-hours c)) (str "file '" seg "'\n")))))
     (ffmpeg "-f" "concat" "-safe" "0" "-i" (str lst) "-c" "copy" "-movflags" "+faststart" (str tmp))
-    (fs/delete seg)
     (fs/move tmp out {:replace-existing true})
     (spit (fs/file dir "wait.sha256") (sha256 out))
     (spit (fs/file dir "overlay.sha256") (wait-mark look))
@@ -127,7 +146,7 @@
   [c & [look]]
   (let [look (or look :day)
         f (fs/file home (wait-dir look) "overlay.sha256")]
-    (when (wait-stale? look (when (fs/exists? f) (slurp f)))
+    (when (wait-rebuild? look (when (fs/exists? f) (slurp f)) (fs/exists? (fs/file home (wait-dir look) "seg10m.mp4")))
       (log "wait video picture changed; rebuilding" (name look))
       (prepare-wait! c look))))
 
@@ -185,7 +204,8 @@
                    (apply str (map (fn [f {:keys [dur]}] (str "file '" f "'\nduration " dur "\n")) pngs sched))
                    "file '" (last pngs) "'\n"))
     (encode-body! c (:clock lk) lst body)
-    (spit cat (str "ffconcat version 1.0\nfile '" body "'\nfile '" (fs/file home (wait-dir (:wait-in lk)) "wait.mp4") "'\n"))
+    (spit cat (str "ffconcat version 1.0\nfile '" body "'\n"
+                   (apply str (map #(str "file '" (fs/file home %) "'\n") (wait-files t0 (* 6 (:wait-hours c)))))))
     (ffmpeg "-f" "concat" "-safe" "0" "-i" (str cat) "-c" "copy" "-movflags" "+faststart" (str out))
     ;; 検査（R4）: 長さと、時計区間の全コマが読めること
     (let [want (+ (:clock-sec c) (* 3600 (:wait-hours c))) got (duration-of out)]
@@ -361,7 +381,7 @@
         wait (fs/file home wait-d "wait.mp4")]
     (when-not (= (:idle-sha c) (sha256 base)) (throw (ex-info "base video sha256 mismatch" {})))
     (log "T0" t0 (v/hhmm t0) "looks" (pr-str lk))
-    (doseq [l (distinct [(:wait-in lk) (:wait-alone lk)])] (ensure-wait! c l))
+    (doseq [l (distinct (conj (wait-pieces t0 (* 6 (:wait-hours c))) (:wait-alone lk)))] (ensure-wait! c l))
     (let [tel (when-not seconds (not-empty (telop-for t0)))
           used (volatile! tel)
           _ (log "telop" (pr-str (mapv :head tel)))
