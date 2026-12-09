@@ -41,7 +41,7 @@ cat >"$fixture/ansible/playbooks/node-shanghai-2.yml" <<'YML'
     - ansible.builtin.template:
         src: ../templates/shanghai-2.service.j2
 YML
-cat >"$fixture/ansible/playbooks/node-golyat-1.yml" <<'YML'
+cat >"$fixture/ansible/playbooks/node-golyat-9.yml" <<'YML'
 - hosts: golyat-1
 YML
 cat >"$fixture/ansible/playbooks/upgrade-k8s.yml" <<'YML'
@@ -73,9 +73,9 @@ touch "$fixture/ansible/files/"{cp-only.conf,worker-only.conf,role-asset.txt,unr
 
 failures=0
 total=0
-ALL='["shanghai-1","shanghai-2","shanghai-3","golyat-4"]'
+ALL='["shanghai-1","shanghai-2","shanghai-3","golyat-1","golyat-2","golyat-3","golyat-4"]'
 CP='["shanghai-1","shanghai-2","shanghai-3"]'
-WORKER='["golyat-4"]'
+WORKER='["golyat-1","golyat-2","golyat-3","golyat-4"]'
 
 check() {
   local name="$1" expected="$2" root="$3"
@@ -101,7 +101,7 @@ check "workflow/doc only -> none" '[]' "$fixture" .github/workflows/apply-ansibl
 check "control-plane.yml -> CP" "$CP" "$fixture" ansible/playbooks/control-plane.yml
 check "worker-image.yml -> worker" "$WORKER" "$fixture" ansible/playbooks/worker-image.yml
 check "node-shanghai-2.yml -> shanghai-2" '["shanghai-2"]' "$fixture" ansible/playbooks/node-shanghai-2.yml
-check "node-golyat-1.yml (not an apply target) -> none" '[]' "$fixture" ansible/playbooks/node-golyat-1.yml
+check "node-golyat-9.yml (not an apply target) -> none" '[]' "$fixture" ansible/playbooks/node-golyat-9.yml
 check "standalone playbook -> none" '[]' "$fixture" ansible/playbooks/upgrade-k8s.yml ansible/playbooks/worker-standalone.yml
 check "imported playbook -> importer's nodes" "$CP" "$fixture" ansible/playbooks/cp-extra.yml
 check "shared role -> all" "$ALL" "$fixture" ansible/roles/shared_role/tasks/main.yml
@@ -125,7 +125,7 @@ check "inventory -> all" "$ALL" "$fixture" ansible/inventories/production/hosts.
 check "uv.lock -> all" "$ALL" "$fixture" ansible/uv.lock
 check "tests/md/lint -> none" '[]' "$fixture" ansible/tests/test_x.py ansible/README.md ansible/.ansible-lint
 check "union keeps canonical order" "$ALL" "$fixture" ansible/playbooks/worker-image.yml ansible/playbooks/control-plane.yml
-check "worker + cp-node union" '["shanghai-2","golyat-4"]' "$fixture" ansible/playbooks/worker-image.yml ansible/playbooks/node-shanghai-2.yml
+check "worker + cp-node union" '["shanghai-2","golyat-1","golyat-2","golyat-3","golyat-4"]' "$fixture" ansible/playbooks/worker-image.yml ansible/playbooks/node-shanghai-2.yml
 check "worker change plus tests/docs stays worker" "$WORKER" "$fixture" ansible/playbooks/worker-image.yml ansible/tests/test_x.py docs/plan.md .github/workflows/apply-ansible.yml
 
 # stdin form (space / newline separated, as emitted by tj-actions/changed-files)
@@ -147,7 +147,7 @@ fi
 # --explain writes one line per file to stderr and nothing extra to stdout
 total=$((total + 1))
 explain="$("$script" -C "$fixture" --explain ansible/playbooks/worker-image.yml docs/plan.md 2>&1 >/dev/null)"
-if [ "$explain" = $'ansible/playbooks/worker-image.yml -> golyat-4\ndocs/plan.md -> (no node)' ]; then
+if [ "$explain" = $'ansible/playbooks/worker-image.yml -> golyat-1 golyat-2 golyat-3 golyat-4\ndocs/plan.md -> (no node)' ]; then
   echo "ok   explain output"
 else
   echo "FAIL explain output: got: $explain" >&2

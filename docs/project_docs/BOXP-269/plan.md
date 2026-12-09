@@ -119,3 +119,10 @@
 OS（22.04 vs image 24.04）、カーネル（g1 5.15.0-204 / g2 5.15.0-203 / g3 6.8.0-149 vs 6.8）、iptables backend（nft vs legacy）、kubelet 設定元、netplan、journald/sysctl 永続化。統一は G2（別承認）。
 
 Lean: 使わない（設定分岐で状態遷移の規則が無い）。TLA+: 使わない（新しい並行・再試行の振る舞いが無い）。
+
+### PR 2: Apply 対象へ golyat-1〜3 を登録（2026-12-09）
+- PR 1 は merge 済み（b3215acde）。merge 連動 Apply は golyat-4 のみ。
+- `ansible-apply-targets.sh` の既定ノードを `shanghai-1〜3, golyat-1〜4` に変更。以後 worker 限定の差分（worker-image.yml・worker 専用 role/files・vars/worker_nodes.yml）は golyat-1〜4 を1台ずつ（max-parallel 1、fail-fast）適用する。CP 限定の差分は従来どおり CP のみ。
+- `workflow_dispatch` の `nodes` に golyat-1〜3 を指定可能にする（説明文更新）。
+- テスト（期待値は仕様 §6 から）: worker 集合 = golyat-1〜4、全体 = 7台、`node-golyat-9.yml`（Apply 対象外ノード）→ なし、本 PR のファイル集合（workflow/scripts/tests/docs）→ 対象なし。
+- 本 PR の merge 自体は Apply を起動しない（scripts/workflow のみ）。merge 後に dispatch で golyat-1→2→3 を1台ずつ適用・確認する。

@@ -69,7 +69,7 @@ done
 
 cd "$repo_root"
 
-read -r -a ALL_NODES <<<"${ANSIBLE_APPLY_NODES:-shanghai-1 shanghai-2 shanghai-3 golyat-4}"
+read -r -a ALL_NODES <<<"${ANSIBLE_APPLY_NODES:-shanghai-1 shanghai-2 shanghai-3 golyat-1 golyat-2 golyat-3 golyat-4}"
 PLAYBOOK_DIR="ansible/playbooks"
 ROLE_DIR="ansible/roles"
 
