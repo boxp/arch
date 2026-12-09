@@ -6,6 +6,9 @@ Crystal701（480×480 の丸い動画再生機、golyat-4 の `usb3-port5`）に
 2026-12-06 BOXP-1069 TD-01（本人の方針、spec §7.10）: Crystal701 に出すのは時計とニュースの札だけです。残り枠・作業件数・返事待ちは出しません（家の画面 kohako-home で見ます）。
 golyat-4 は利用枠の計測値も Task Board の投影も読みません。ニュースが無い・夜・古い時は時計だけです。
 
+2026-12-09 BOXP-1160（spec §7.12）: 毎日 JST 0:00〜8:30 の T0 の動画は夜の見た目（昼の下地に決まった色調整をかけた夜空・静止の星・抑えた文字色）にします。
+08:30 の動画は先頭 30 秒で夜の色から昼へ戻します。昼（08:30〜23:59 の T0）の出力は改訂前と同じです。701 本体の明るさはホストから変えられません。
+
 - 仕様（現行）: Obsidian vault `Projects/kohako-home/crystal701-clock-spec.md`（spec index `crystal701-clock`）
 - 設計の経緯: vault `Projects/kohako-home/crystal701-status-clock-design-888.md`
 - 通常の家（`apps/kohako-studio` の web・bff）の枠表示・通知・承認は変えません。
@@ -46,7 +49,8 @@ ssh boxp@golyat-4 'CRYSTAL701_HOME=~/crystal701 ~/crystal701/bin/bb -cp ~/crysta
 
 - `run --no-device` は生成までで 701 に触れません。`run --seconds` は秒まで出す校正用です（開始遅れ δ の確認）。
 - 設定は `~/crystal701/config.edn`（`:delta` など。既定は `main.clj` の `defaults`。`:quota-url`・`:board-url` はもう使いません）。
-- 更新待ちの動画（`wait/wait.mp4`）は、絵の印 `wait/overlay.sha256` が今の絵と違う時に `run` が 1 度だけ作り直します（spec §7.10.3）。
+- 更新待ちの動画（`wait/wait.mp4`）は、絵の印 `wait/overlay.sha256` が今の絵と違う時に `run` が 1 度だけ作り直します（spec §7.10.3）。夜の更新待ちは `wait-night/`（`prepare-wait --night`、spec §7.12.3）。
+- `run --no-device --at 2026-12-10T00:00` は指定の T0（JST、10 分ちょうど）の動画を 701 に触れずに作ります（記録 `state/` は書きません。spec §7.12.4）。timer の回とロックを取り合わないよう、検証は `CRYSTAL701_HOME` を別の場所（`bin`・`fonts`・`base` を参照）にして行います。
 - 記録: `journalctl -u crystal701-clock`、`~/crystal701/state/last.edn`・`history.edn`（各段の時刻、`ready-sec` = 接続〜入替完了の秒）。
 
 ## コハコの便り（BOXP-944、spec §7）

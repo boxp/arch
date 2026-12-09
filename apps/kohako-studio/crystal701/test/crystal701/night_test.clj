@@ -1,0 +1,167 @@
+(ns crystal701.night-test
+  "BOXP-1160: 夜の区間。期待値は vault crystal701-clock-spec §7.12 の例の表と色の表から取る（実装から写さない）。
+  昼の出力の正解値（SVG の sha256・ffmpeg の指定）は、改訂前（origin/main dd615c623）の出力そのもの（§7.12.3「改訂前と同じ」）。"
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [crystal701.main :as m]
+            [crystal701.telop :as tl]
+            [crystal701.view :as v]))
+
+(defn- jst [y mo d h mi]
+  (.toEpochSecond (java.time.ZonedDateTime/of y mo d h mi 0 0 (java.time.ZoneId/of "Asia/Tokyo"))))
+
+(defn- sha [s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes (str s) "UTF-8"))]
+    (apply str (map #(format "%02x" %) d))))
+
+;; ---------- §7.12.1 判定 ----------
+
+(deftest night-boundaries
+  (testing "00:00:00 ≤ t < 08:30:00（JST）"
+    (is (false? (v/night? (jst 2026 12 9 23 50))))
+    (is (false? (v/night? (- (jst 2026 12 10 0 0) 1))) "23:59:59")
+    (is (true? (v/night? (jst 2026 12 10 0 0))))
+    (is (true? (v/night? (jst 2026 12 10 7 0))))
+    (is (true? (v/night? (jst 2026 12 10 8 20))))
+    (is (true? (v/night? (- (jst 2026 12 10 8 30) 1))) "08:29:59")
+    (is (false? (v/night? (jst 2026 12 10 8 30))))
+    (is (false? (v/night? (jst 2026 12 10 12 0)))))
+  (testing "golyat-4 の TZ に依らない（UTC の 0 時は JST の 9 時 = 昼）"
+    (is (false? (v/night? (.toEpochSecond (java.time.ZonedDateTime/of 2026 12 10 0 0 0 0 java.time.ZoneOffset/UTC)))))
+    (is (true? (v/night? (.toEpochSecond (java.time.ZonedDateTime/of 2026 12 9 15 0 0 0 java.time.ZoneOffset/UTC)))) "UTC 15:00 = JST 0:00")))
+
+(deftest looks-follow-the-example-table
+  ;; §7.12.1 の例の表: [T0 時計区間 動画の中の更新待ち 単独の更新待ち]
+  (doseq [[[h mi] clock wait-in wait-alone]
+          [[[23 50] :day :night :day]
+           [[0 0] :night :night :night]
+           [[7 0] :night :night :night]
+           [[8 20] :night :day :night]
+           [[8 30] :dawn :day :day]
+           [[8 40] :day :day :day]]]
+    (let [t0 (if (= 23 h) (jst 2026 12 9 h mi) (jst 2026 12 10 h mi))]
+      (is (= {:clock clock :wait-in wait-in :wait-alone wait-alone} (m/looks t0)) (str h ":" mi)))))
+
+(deftest looks-depend-only-on-t0
+  ;; §7.12.1: 状態ファイルを使わず、T0 だけで選び直す（再起動・回の飛ばしの後も同じ）。
+  (let [t0 (jst 2026 12 10 3 10)]
+    (is (= (m/looks t0) (m/looks t0)))
+    (is (= 1 (count (filter #{t0} [t0]))))
+    (is (= :night (:clock (m/looks t0))))))
+
+(deftest failures-never-leave-a-bright-wait-at-night
+  ;; §7.12.1 の失敗が続いた時の表: 前に成功した回の動画の中の更新待ちが、その開始時刻で選ばれる。
+  (doseq [[h mi want] [[23 50 :night] [0 0 :night] [8 20 :day]]]
+    (let [t0 (if (= 23 h) (jst 2026 12 9 h mi) (jst 2026 12 10 h mi))
+          wait-start (+ t0 760)]
+      (is (= want (:wait-in (m/looks t0))))
+      (when (v/night? wait-start) (is (= :night (:wait-in (m/looks t0))) "夜の間に昼の更新待ちは流れない"))))
+  (is (= :night (:wait-alone (m/looks (jst 2026 12 10 0 0)))) "00:00 の回が遅れて単独の更新待ちになった"))
+
+;; ---------- §7.12.2 夜の見た目 ----------
+
+(deftest night-grade-is-the-spec-filter
+  (is (= "colorchannelmixer=rr=0.50:gg=0.52:bb=0.70:gb=0.04,eq=gamma=0.8:saturation=0.85,vignette=angle=0.75" m/night-grade)))
+
+(defn- lum [hex]
+  (let [c (fn [i] (let [x (/ (Integer/parseInt (subs hex i (+ i 2)) 16) 255.0)]
+                    (if (<= x 0.03928) (/ x 12.92) (Math/pow (/ (+ x 0.055) 1.055) 2.4))))]
+    (+ (* 0.2126 (c 1)) (* 0.7152 (c 3)) (* 0.0722 (c 5)))))
+
+(defn- contrast [hex bg] (/ (+ (lum hex) 0.05) (+ bg 0.05)))
+
+(defn- text-fills [svg] (map second (re-seq #"<text[^>]* fill=\"(#[0-9a-f]+)\"" svg)))
+
+(def night-colors
+  "§7.12.2 の色の表（夜）。"
+  {:date "#aeb5d8" :clock "#b7bede" :seconds "#cdb06c" :head "#cdb37a" :name "#b7bede" :body "#b2b5cf"})
+
+(def night-page
+  {:date "12月10日 木" :clock "07:30" :night true
+   :page {:head "AI ・ Zenn 12月10日 ・ 1/2" :name "「新しいモデル」" :lines ["一行目の文です。" "二行目"]}})
+
+(deftest night-faces-use-the-night-colors
+  (let [clock (v/clock-svg {:date "12月10日 木" :clock "00:00" :night true})
+        secs (v/clock-svg {:date "12月10日 木" :clock "00:00" :seconds "00:00:07" :night true})
+        wait (v/wait-svg true)
+        page (tl/page-svg night-page)]
+    (is (= [(:date night-colors) (:clock night-colors)] (text-fills clock)))
+    (is (= [(:date night-colors) (:clock night-colors) (:seconds night-colors)] (text-fills secs)))
+    (is (= [(:date night-colors) (:clock night-colors)] (text-fills wait)))
+    (is (str/includes? wait ">時計は更新待ち<"))
+    (is (= [(:date night-colors) (:clock night-colors) (:head night-colors) (:name night-colors) (:body night-colors) (:body night-colors)]
+           (text-fills page)))
+    (is (str/includes? page "stroke=\"#cdb37a\" stroke-opacity=\".40\"") "金の線も抑える")
+    (doseq [svg [clock secs wait page]]
+      (is (not (re-find #"fill=\"#fff\"" svg)) "真っ白の文字は無い")
+      (is (str/includes? svg "stop-color=\"#070a1c\" stop-opacity=\".80\"") "上の暗がりは濃く")
+      (doseq [f (text-fills svg)]
+        (is (>= (contrast f 0.06) 4.5) (str f " のコントラスト比"))))))
+
+(defn- stars [svg] (map (fn [[_ x y]] [(parse-double x) (parse-double y)]) (re-seq #"<circle class=\"star\" cx=\"([\d.]+)\" cy=\"([\d.]+)\"" svg)))
+
+(deftest night-sky-has-still-stars-in-the-sky-only
+  (let [svg (v/clock-svg {:date "12月10日 木" :clock "00:00" :night true})
+        ss (stars svg)]
+    (is (<= 3 (count ss)))
+    (is (not (re-find #"<animate|<set " svg)) "明滅しない（静止）")
+    (doseq [[x y :as s] ss]
+      (is (<= (Math/hypot (- x 240) (- y 240)) 225) (str s " は円の中"))
+      (is (or (< x 110) (> x 350)) (str s " はコハコの頭と肩の外"))
+      (is (not (and (<= 130 x 350) (< y 100))) (str s " は上の文字に重ならない")))
+    (is (= ss (stars (v/clock-svg {:date "12月10日 木" :clock "03:41" :night true}))) "どの分も同じ位置")
+    (is (= ss (stars (v/wait-svg true))))
+    (is (= ss (stars (tl/page-svg night-page))))))
+
+;; ---------- §7.12.3 昼は改訂前と同じ ----------
+
+(deftest day-output-is-unchanged
+  (is (= "5b436b4628512e726dfbb28abfed485d3ae9fa5c4914f784359a1cc9e116c218"
+         (sha (v/clock-svg {:date "12月9日 水" :clock "13:30"}))))
+  (is (= "2ff162757273bf2bd27a5427eb4b4bb8a5439ebf96e9dabc288c64f80e3f4830"
+         (sha (v/clock-svg {:date "12月9日 水" :clock "13:30" :seconds "13:30:07"}))))
+  (is (= "a45b610aed4825ad5188573a18fc166bfb6e34c315ad97c2ea3c15f2eeeddd57" (sha (v/wait-svg)) (m/wait-mark))
+      "昼の更新待ちの印も同じ（作り直さない）")
+  (is (= "98955a4614cdffb3f7c1409821f55747e40ac78babb8689802ef64b8213310ad"
+         (sha (tl/page-svg {:date "12月9日 水" :clock "13:30"
+                            :page {:head "AI ・ Zenn 12月9日 ・ 1/2" :name "「新しいモデル」" :lines ["一行目の文です。" "二行目"]}}))))
+  (is (= (v/clock-svg {:date "12月9日 水" :clock "13:30"}) (v/clock-svg {:date "12月9日 水" :clock "13:30" :night false}))))
+
+(deftest day-encode-is-unchanged
+  ;; 改訂前の encode-body! の ffmpeg の指定そのもの（下地 = base/kohako-idle-home.mp4、重ね絵の並び lst、出力 body）
+  (let [c {:clock-sec 760}]
+    (is (= ["-stream_loop" "-1" "-i" "/h/base/kohako-idle-home.mp4" "-f" "concat" "-safe" "0" "-i" "/w/list.txt"
+            "-filter_complex" "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat,format=yuv420p"
+            "-t" "760"
+            "-c:v" "libx264" "-profile:v" "baseline" "-level" "3.1" "-pix_fmt" "yuv420p" "-r" "30" "-an"
+            "-preset" "veryfast" "-crf" "23" "-maxrate" "1200k" "-bufsize" "2400k" "-g" "60" "/w/body.mp4"]
+           (vec (flatten (m/body-args c :day "/h/base/kohako-idle-home.mp4" "/w/list.txt" "/w/body.mp4")))))))
+
+(deftest night-and-dawn-encode
+  (let [c {:clock-sec 760}
+        fc (fn [look] (let [a (vec (flatten (m/body-args c look "/b.mp4" "/l.txt" "/o.mp4")))]
+                        (nth a (inc (.indexOf a "-filter_complex")))))]
+    (is (str/includes? (fc :night) (str "[0:v]" m/night-grade)) "夜は下地に色調整をかけてから重ねる")
+    (is (str/includes? (fc :dawn) m/night-grade))
+    (is (re-find #"blend=all_expr='A\*\(1-min\(T/30\\,1\)\)\+B\*min\(T/30\\,1\)'" (fc :dawn))
+        "夜明けは先頭 30 秒で色調整した絵から昼の絵へ線形に移す")
+    (is (not (str/includes? (fc :day) "blend")))))
+
+(deftest wait-variants
+  (is (= "wait" (m/wait-dir :day)))
+  (is (= "wait-night" (m/wait-dir :night)))
+  (is (re-matches #"[0-9a-f]{64}" (m/wait-mark :night)))
+  (is (not= (m/wait-mark :day) (m/wait-mark :night)))
+  (is (= (m/wait-mark) (m/wait-mark :day)))
+  (is (= (m/wait-mark :night) (sha (str (v/wait-svg true) "\n" m/night-grade))) "夜の印は夜の SVG と色調整の文字列")
+  (is (false? (m/wait-stale? :night (m/wait-mark :night))))
+  (is (true? (m/wait-stale? :night (m/wait-mark :day))) "昼の印のままなら夜は作り直す")
+  (is (true? (m/wait-stale? :night nil))))
+
+;; ---------- §7.12.4 検証の入口 ----------
+
+(deftest at-flag
+  (is (= (jst 2026 12 10 8 30) (m/parse-at "2026-12-10T08:30")))
+  (is (= (jst 2026 12 10 0 0) (m/parse-at "2026-12-10T00:00")))
+  (is (thrown? Exception (m/parse-at "2026-12-10T08:31")) "T0 は 10 分ちょうど")
+  (is (thrown? Exception (m/parse-at "08:30"))))

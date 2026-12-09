@@ -60,25 +60,58 @@
   (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes (str s) "UTF-8"))]
     (apply str (map #(format "%02x" %) d))))
 
+;; ---------- 夜の区間（BOXP-1160, spec §7.12） ----------
+
+(def night-grade
+  "夜の下地の色調整（spec §7.12.2）。昼の下地にかけて、暗く・青寄せ・周辺減光にする。"
+  "colorchannelmixer=rr=0.50:gg=0.52:bb=0.70:gb=0.04,eq=gamma=0.8:saturation=0.85,vignette=angle=0.75")
+
+(def dawn-sec "夜明けの動画で夜の色から昼へ移す長さ（秒、spec §7.12.2）" 30)
+
+(defn looks
+  "spec §7.12.1: T0 だけから決める見た目。{:clock :day|:night|:dawn, :wait-in 動画の中の更新待ち, :wait-alone 単独の更新待ち}。"
+  [t0]
+  (let [lk #(if (v/night? %) :night :day)]
+    {:clock (cond (v/night? t0) :night
+                  (v/night? (- t0 600)) :dawn
+                  :else :day)
+     :wait-in (lk (+ t0 760))
+     :wait-alone (lk t0)}))
+
+(defn parse-at
+  "--at YYYY-MM-DDTHH:MM（JST、10 分ちょうど）→ T0（秒）。"
+  [s]
+  (let [t (.toEpochSecond (.atZone (java.time.LocalDateTime/parse s) v/zone))]
+    (when-not (zero? (mod t 600)) (throw (ex-info (str "--at must be on a 10-minute boundary: " s) {})))
+    t))
+
+;; ---------- 更新待ち ----------
+
+(defn wait-dir "更新待ちの置き場（:day → wait、:night → wait-night）。" [look] (if (= :night look) "wait-night" "wait"))
+
 (defn wait-mark
-  "更新待ちの面の絵の印（spec §7.10.3）: 重ね絵の SVG の sha256。"
-  []
-  (sha256-text (v/wait-svg)))
+  "更新待ちの面の絵の印（spec §7.10.3）: 重ね絵の SVG の sha256。夜は SVG と色調整の文字列の sha256（§7.12.3）。"
+  ([] (wait-mark :day))
+  ([look] (if (= :night look)
+            (sha256-text (str (v/wait-svg true) "\n" night-grade))
+            (sha256-text (v/wait-svg)))))
 
 (defn wait-stale?
-  "作った時の印 mark（wait/overlay.sha256 の中身、無ければ nil）が今の絵と違えば真（作り直す）。"
-  [mark]
-  (not= (some-> mark str/trim) (wait-mark)))
+  "作った時の印 mark（overlay.sha256 の中身、無ければ nil）が今の絵と違えば真（作り直す）。"
+  ([mark] (wait-stale? :day mark))
+  ([look mark] (not= (some-> mark str/trim) (wait-mark look))))
 
 (defn prepare-wait!
   "更新待ち区間（時計なし・静止・キーフレーム間隔 300 秒）を作る。10 分を書き出し、再エンコードなしで wait-hours 時間ぶんつなぐ。
-  終わりに動画の sha256 と絵の印（wait-mark）を書く。"
-  [c]
-  (let [dir (fs/create-dirs (fs/file home "wait")) png (fs/file dir "ov.png") seg (fs/file dir "seg10m.mp4")
+  終わりに動画の sha256 と絵の印（wait-mark）を書く。look が :night なら夜の色（wait-night/、§7.12.3）。"
+  [c & [look]]
+  (let [look (or look :day)
+        dir (fs/create-dirs (fs/file home (wait-dir look))) png (fs/file dir "ov.png") seg (fs/file dir "seg10m.mp4")
         lst (fs/file dir "seg.txt") out (fs/file dir "wait.mp4") tmp (fs/file dir "wait.new.mp4")]
-    (render-svg! (v/wait-svg) png)
+    (render-svg! (v/wait-svg (= :night look)) png)
     (ffmpeg "-i" (str (fs/file home "base" u/idle-name)) "-i" (str png)
-            "-filter_complex" "[0:v][1:v]overlay" "-frames:v" "1" (str (fs/file dir "still.png")))
+            "-filter_complex" (if (= :night look) (str "[0:v]" night-grade "[b];[b][1:v]overlay") "[0:v][1:v]overlay")
+            "-frames:v" "1" (str (fs/file dir "still.png")))
     (ffmpeg "-loop" "1" "-framerate" "30" "-i" (str (fs/file dir "still.png"))
             "-t" "600" x264 "-preset" "veryfast" "-crf" "23" "-g" "9000" "-keyint_min" "9000" "-sc_threshold" "0" (str seg))
     (spit lst (str "ffconcat version 1.0\n" (apply str (repeat (* 6 (:wait-hours c)) (str "file '" seg "'\n")))))
@@ -86,24 +119,38 @@
     (fs/delete seg)
     (fs/move tmp out {:replace-existing true})
     (spit (fs/file dir "wait.sha256") (sha256 out))
-    (spit (fs/file dir "overlay.sha256") (wait-mark))
+    (spit (fs/file dir "overlay.sha256") (wait-mark look))
     (log "wait video" (str out) (fs/size out) "bytes" (duration-of out) "sec")))
 
 (defn ensure-wait!
-  "spec §7.10.3: 更新待ちの動画が今の絵で作られていなければ、動画を作る前に 1 度だけ作り直す。"
-  [c]
-  (let [f (fs/file home "wait" "overlay.sha256")]
-    (when (wait-stale? (when (fs/exists? f) (slurp f)))
-      (log "wait video picture changed; rebuilding")
-      (prepare-wait! c))))
+  "spec §7.10.3・§7.12.3: 更新待ちの動画（look の）が今の絵で作られていなければ、動画を作る前に 1 度だけ作り直す。"
+  [c & [look]]
+  (let [look (or look :day)
+        f (fs/file home (wait-dir look) "overlay.sha256")]
+    (when (wait-stale? look (when (fs/exists? f) (slurp f)))
+      (log "wait video picture changed; rebuilding" (name look))
+      (prepare-wait! c look))))
+
+(defn body-args
+  "時計区間の書き出しの ffmpeg の指定（副作用なし）。look :day は改訂前と同じ（spec §7.12.3）。
+  :night は下地に色調整をかけてから重ねる。:dawn は重ねた昼の絵を、先頭 dawn-sec 秒で色調整した絵から昼の絵へ線形に移す（§7.12.2）。"
+  [c look base lst body]
+  (let [k (str "min(T/" dawn-sec "\\,1)")]
+    ["-stream_loop" "-1" "-i" (str base) "-f" "concat" "-safe" "0" "-i" (str lst)
+     "-filter_complex"
+     (case look
+       :day "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat,format=yuv420p"
+       :night (str "[0:v]" night-grade "[b];[1:v]format=rgba[o];[b][o]overlay=eof_action=repeat,format=yuv420p")
+       :dawn (str "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat,format=yuv420p,split[x][y];"
+                  "[x]" night-grade ",format=yuv420p[g];"
+                  "[g][y]blend=all_expr='A*(1-" k ")+B*" k "',format=yuv420p"))
+     "-t" (str (:clock-sec c))
+     (concat x264 ["-preset" "veryfast" "-crf" "23" "-maxrate" "1200k" "-bufsize" "2400k" "-g" "60" (str body)])]))
 
 (defn- encode-body!
   "下地（繰り返し）に、ffconcat の並び lst の重ね絵を重ねて clock-sec 秒の時計区間 body を書き出す。"
-  [c lst body]
-  (ffmpeg "-stream_loop" "-1" "-i" (str (fs/file home "base" u/idle-name)) "-f" "concat" "-safe" "0" "-i" (str lst)
-          "-filter_complex" "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat,format=yuv420p"
-          "-t" (str (:clock-sec c))
-          (concat x264 ["-preset" "veryfast" "-crf" "23" "-maxrate" "1200k" "-bufsize" "2400k" "-g" "60" (str body)])))
+  [c look lst body]
+  (ffmpeg (body-args c look (fs/file home "base" u/idle-name) lst body)))
 
 (defn overlays
   "spec §7.11.8: 時計区間の重ね絵の割り付け [{:at 秒（時刻）:dur 秒 :kind :page|:clock :page 何枚目}]。
@@ -118,11 +165,13 @@
   "T0 から clock-sec 秒の時計区間を書き出し、更新待ち区間をつなぐ。戻り値 {:file :sha}。
   pages（めくる面 [{:head :name :lines}]、§7.11.8）があれば時計とめくり、空なら時計だけ（§7.10.1）。"
   [c t0 seconds? & [pages]]
-  (let [dir (fs/file home "work") _ (fs/delete-tree dir) _ (fs/create-dirs dir)
+  (let [lk (looks t0) night (= :night (:clock lk))
+        dir (fs/file home "work") _ (fs/delete-tree dir) _ (fs/create-dirs dir)
         sched (overlays t0 (:clock-sec c) pages seconds?)
         pngs (vec (pmap-all (fn [[i {:keys [at kind page]}]]
                               (let [f (fs/file dir (format "m%04d.png" i))
-                                    d {:date (v/date-label at) :clock (v/hhmm at) :seconds (when seconds? (v/hhmmss at))}]
+                                    d (cond-> {:date (v/date-label at) :clock (v/hhmm at) :seconds (when seconds? (v/hhmmss at))}
+                                        night (assoc :night true))]
                                 (render-svg! (if (= :page kind)
                                                (tl/page-svg (assoc d :page (nth pages page)))
                                                (v/clock-svg d))
@@ -134,8 +183,8 @@
     (spit lst (str "ffconcat version 1.0\n"
                    (apply str (map (fn [f {:keys [dur]}] (str "file '" f "'\nduration " dur "\n")) pngs sched))
                    "file '" (last pngs) "'\n"))
-    (encode-body! c lst body)
-    (spit cat (str "ffconcat version 1.0\nfile '" body "'\nfile '" (fs/file home "wait" "wait.mp4") "'\n"))
+    (encode-body! c (:clock lk) lst body)
+    (spit cat (str "ffconcat version 1.0\nfile '" body "'\nfile '" (fs/file home (wait-dir (:wait-in lk)) "wait.mp4") "'\n"))
     (ffmpeg "-f" "concat" "-safe" "0" "-i" (str cat) "-c" "copy" "-movflags" "+faststart" (str out))
     ;; 検査（R4）: 長さと、時計区間の全コマが読めること
     (let [want (+ (:clock-sec c) (* 3600 (:wait-hours c))) got (duration-of out)]
@@ -300,14 +349,18 @@
     (tl/pages (tl/mode {:current (read-edn* (telop-file "current.edn")) :t0 t0}))
     (catch Exception e (log "telop skipped:" (or (ex-message e) (str e))) [])))
 
-(defn run! [{:keys [seconds no-device]}]
+(defn run!
+  "at（--at、spec §7.12.4）は --no-device の時だけ。その時は記録 state/ を書かない。"
+  [{:keys [seconds no-device at]}]
   (let [c (cfg) start (now)
-        t0 (v/next-t0 (long start) (:gen-margin c))
+        t0 (or at (v/next-t0 (long start) (:gen-margin c)))
+        lk (looks t0)
         base (fs/file home "base" u/idle-name)
-        wait (fs/file home "wait" "wait.mp4")]
+        wait-d (wait-dir (:wait-alone lk))
+        wait (fs/file home wait-d "wait.mp4")]
     (when-not (= (:idle-sha c) (sha256 base)) (throw (ex-info "base video sha256 mismatch" {})))
-    (log "T0" t0 (v/hhmm t0))
-    (ensure-wait! c)
+    (log "T0" t0 (v/hhmm t0) "looks" (pr-str lk))
+    (doseq [l (distinct [(:wait-in lk) (:wait-alone lk)])] (ensure-wait! c l))
     (let [tel (when-not seconds (not-empty (telop-for t0)))
           used (volatile! tel)
           _ (log "telop" (pr-str (mapv :head tel)))
@@ -329,27 +382,31 @@
                    (do (sleep-until (- t0 lead))
                        (u/run! {:t0 t0 :delta (:delta c) :now now :sleep-until sleep-until :log log
                                 :clock-file file :clock-sha sha :clock-name name
-                                :wait-file (str wait) :wait-sha (str/trim (slurp (fs/file home "wait" "wait.sha256")))
+                                :wait-file (str wait) :wait-sha (str/trim (slurp (fs/file home wait-d "wait.sha256")))
                                 :idle-sha (:idle-sha c) :dev (real-device c)})))
           rec (merge result {:telop (when-let [x @used] {:label (:head (first x)) :items (count (distinct (map :name x))) :pages (count x)})
-                             :t0 t0 :start start :built built :end (now) :lead lead :file name :sha sha
+                             :t0 t0 :look (:clock lk) :start start :built built :end (now) :lead lead :file name :sha sha
                              :ready-sec (or (:ready-sec result) (:ready-sec prev))})]
-      (fs/create-dirs (fs/parent (state-file)))
-      (spit (state-file) (pr-str rec))
-      (spit (fs/file home "state" "history.edn") (str (pr-str rec) "\n") :append true)
+      (when-not at
+        (fs/create-dirs (fs/parent (state-file)))
+        (spit (state-file) (pr-str rec))
+        (spit (fs/file home "state" "history.edn") (str (pr-str rec) "\n") :append true))
       (log "result" (pr-str rec))
       (when-not (#{:ok :no-device-mode} (:result result)) (System/exit 2)))))
 
 (defn -main [& args]
-  (let [flags {:seconds (some #{"--seconds"} args) :no-device (some #{"--no-device"} args)}]
+  (let [at (some->> args (drop-while #(not= "--at" %)) second parse-at)
+        flags {:seconds (some #{"--seconds"} args) :no-device (some #{"--no-device"} args) :at at}]
+    (when (and at (not (:no-device flags)))
+      (println "--at is only for --no-device (spec §7.12.4)") (System/exit 64))
     (case (first args)
-      "prepare-wait" (with-lock #(prepare-wait! (cfg)))
+      "prepare-wait" (with-lock #(prepare-wait! (cfg) (if (some #{"--night"} args) :night :day)))
       "run" (with-lock #(run! flags))
       "telop-plan" (telop-plan! (some #{"--news"} args))
       "telop-accept" (telop-accept!)
       "telop-paper" (telop-paper!)
       "telop-fail" (telop-fail! (second args))
-      "preview" (let [t (long (now)) d {:date (v/date-label t) :clock (v/hhmm t)}
+      "preview" (let [t (long (now)) d (cond-> {:date (v/date-label t) :clock (v/hhmm t)} (v/night? t) (assoc :night true))
                       tel (telop-for t)]
                   (render-svg! (if (seq tel) (tl/page-svg (assoc d :page (first tel))) (v/clock-svg d)) (fs/file (second args))))
-      (do (println "usage: <prepare-wait|run|preview OUT.png|telop-plan|telop-paper|telop-accept|telop-fail REASON> [--seconds] [--no-device]") (System/exit 64)))))
+      (do (println "usage: <prepare-wait|run|preview OUT.png|telop-plan|telop-paper|telop-accept|telop-fail REASON> [--seconds] [--no-device] [--at YYYY-MM-DDTHH:MM] [--night]") (System/exit 64)))))
