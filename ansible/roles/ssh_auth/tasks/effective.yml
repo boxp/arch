@@ -1,0 +1,70 @@
+---
+# Read-only: runs in check mode too (Plan). Nothing is written on the node; the
+# prediction feeds our drop-in plus "Include <main config>" to sshd on stdin.
+
+- name: Read current effective sshd values
+  ansible.builtin.command:
+    argv: ["{{ ssh_auth_sshd }}", -T, -f, "{{ ssh_auth_main_config }}", -C, "{{ ssh_auth_conn_spec }}"]
+  register: ssh_auth_current_raw
+  check_mode: false
+  changed_when: false
+
+- name: Predict effective sshd values with the managed drop-in read first
+  ansible.builtin.command:
+    argv: ["{{ ssh_auth_sshd }}", -T, -f, /dev/stdin, -C, "{{ ssh_auth_conn_spec }}"]
+    stdin: "{{ ssh_auth_dropin_content }}\nInclude {{ ssh_auth_main_config }}"
+  register: ssh_auth_predicted_raw
+  check_mode: false
+  changed_when: false
+
+- name: Compare current values with the expectation
+  ansible.builtin.set_fact:
+    ssh_auth_current_mismatch: "{{ ssh_auth_mismatch }}"
+  vars:
+    ssh_auth_lines: "{{ ssh_auth_current_raw.stdout_lines }}"
+
+- name: Compare predicted values with the expectation
+  ansible.builtin.set_fact:
+    ssh_auth_predicted_mismatch: "{{ ssh_auth_mismatch }}"
+  vars:
+    ssh_auth_lines: "{{ ssh_auth_predicted_raw.stdout_lines }}"
+
+- name: Require the managed drop-in to yield the expected values
+  ansible.builtin.assert:
+    that:
+      - ssh_auth_predicted_mismatch | length == 0
+    fail_msg: >-
+      Even with {{ ssh_auth_dropin_name }} read first, sshd -T would give
+      {{ ssh_auth_predicted_mismatch }} (for example a Match block overrides it).
+      Nothing was changed.
+    quiet: true
+
+- name: Report current values on an observe-only node
+  ansible.builtin.debug:
+    msg: >-
+      ssh_auth observe: {{ ('WARNING current effective values differ: ' ~ ssh_auth_current_mismatch)
+      if ssh_auth_current_mismatch | length > 0 else 'current effective values match' }};
+      enforcing would give the expected values.
+  when: ssh_auth_mode == 'observe'
+
+- name: Report a pending drop-in in check mode
+  ansible.builtin.debug:
+    msg: >-
+      ssh_auth enforce: pending, apply writes {{ ssh_auth_dropin_name }}
+      {{ ('and removes ' ~ (ssh_auth_obsolete_present | join(', '))) if ssh_auth_obsolete_present | length > 0 else '' }};
+      predicted effective values match. Current: {{ ssh_auth_current_mismatch or 'match' }}.
+  when:
+    - ssh_auth_mode == 'enforce'
+    - ansible_check_mode
+    - ssh_auth_needs_change | bool
+
+- name: Require current values in check mode when nothing is pending
+  ansible.builtin.assert:
+    that:
+      - ssh_auth_current_mismatch | length == 0
+    fail_msg: "{{ ssh_auth_dropin_name }} is in place but sshd -T gives {{ ssh_auth_current_mismatch }}"
+    quiet: true
+  when:
+    - ssh_auth_mode == 'enforce'
+    - ansible_check_mode
+    - not (ssh_auth_needs_change | bool)

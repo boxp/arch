@@ -318,6 +318,21 @@ check_package_state containerd.io absent
 # --- ssh / users --------------------------------------------------------------
 check_file_contains ssh etc/ssh/sshd_config "^PasswordAuthentication no\$"
 check_file_contains ssh etc/ssh/sshd_config "^PermitRootLogin no\$"
+# BOXP-1169: drop-ins win over the main file (first value read), so judge the
+# managed drop-in (roles/ssh_auth) and refuse anything sorted before it.
+check_file_contains ssh etc/ssh/sshd_config "^Include /etc/ssh/sshd_config\.d/\*\.conf\$"
+ssh_auth_dropin=etc/ssh/sshd_config.d/00-lolice-auth.conf
+for setting in "PubkeyAuthentication yes" "PasswordAuthentication no" "KbdInteractiveAuthentication no" \
+  "PermitRootLogin no" "PermitEmptyPasswords no"; do
+  check_file_contains ssh "$ssh_auth_dropin" "^${setting}\$"
+done
+for dropin in "$ROOT"/etc/ssh/sshd_config.d/*.conf; do
+  [ -e "$dropin" ] || continue
+  name="$(basename "$dropin")"
+  if [ "$name" != 00-lolice-auth.conf ] && [[ "$name" < 00-lolice-auth.conf ]]; then
+    fail "ssh: etc/ssh/sshd_config.d/$name is read before 00-lolice-auth.conf"
+  fi
+done
 check_present ssh etc/systemd/system/multi-user.target.wants/ssh.service
 check_present ssh etc/systemd/system/ssh.service.wants/lolice-ssh-hostkeys.service
 host_keys="$(find "$ROOT/etc/ssh" -maxdepth 1 -name 'ssh_host_*_key' 2>/dev/null || true)"

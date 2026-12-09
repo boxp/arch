@@ -1,0 +1,10 @@
+---
+- name: Validate the sshd configuration
+  ansible.builtin.command:
+    argv: ["{{ ssh_auth_sshd }}", -t, -f, "{{ ssh_auth_main_config }}"]
+  changed_when: false
+
+- name: Reload sshd (established sessions stay)
+  ansible.builtin.command:
+    argv: ["{{ ssh_auth_systemctl }}", try-reload-or-restart, "{{ ssh_auth_service }}"]
+  changed_when: true

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Restore the sshd configuration saved by roles/ssh_auth (BOXP-1169).
+# Started by the transient timer {{ ssh_auth_rollback_unit }}.timer unless the
+# run verified the new configuration and stopped the timer, or run directly by
+# the role when a check fails while the connection is still alive.
+set -eu
+backup='{{ ssh_auth_backup_dir }}'
+cp -a "$backup/sshd_config" '{{ ssh_auth_main_config }}'
+rm -rf '{{ ssh_auth_dropin_dir }}'
+cp -a "$backup/sshd_config.d" '{{ ssh_auth_dropin_dir }}'
+'{{ ssh_auth_sshd }}' -t -f '{{ ssh_auth_main_config }}'
+{% if ssh_auth_live | bool %}
+'{{ ssh_auth_systemctl }}' try-reload-or-restart '{{ ssh_auth_service }}'
+{% endif %}

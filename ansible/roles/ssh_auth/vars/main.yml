@@ -1,0 +1,12 @@
+---
+ssh_auth_dropin_content: "{{ lookup('ansible.builtin.template', '00-lolice-auth.conf.j2') }}"
+ssh_auth_conn_spec: "user={{ ssh_auth_match_user }},host={{ ssh_auth_match_host }},addr={{ ssh_auth_match_addr }}"
+# Comma separated "key=got (expected want)" for every expected key that differs
+# in ssh_auth_lines (sshd -T output lines); empty when everything matches.
+ssh_auth_mismatch: >-
+  {%- set ns = namespace(out=[]) -%}
+  {%- for k, v in ssh_auth_expected.items() -%}
+  {%- set got = ssh_auth_lines | select('match', '^' ~ k ~ ' ') | map('regex_replace', '^\S+\s+', '') | first | default('<missing>') -%}
+  {%- if got != v -%}{%- set ns.out = ns.out + [k ~ '=' ~ got ~ ' (expected ' ~ v ~ ')'] -%}{%- endif -%}
+  {%- endfor -%}
+  {{ ns.out | join(', ') }}

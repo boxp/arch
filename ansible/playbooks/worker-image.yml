@@ -19,6 +19,8 @@
     # units). Image builds always bake everything. See Obsidian
     # Projects/arch-ansible-plan/spec.md section 6.
     worker_management: "{{ worker_node.management | default('') }}"
+    # BOXP-1169: observe (report only) or enforce (public key only) on live runs.
+    worker_ssh_auth_mode: "{{ worker_node.ssh_auth | default('') }}"
     worker_existing_os: "{{ worker_management == 'existing_os' and not (worker_image_build | bool) }}"
     # Kubernetes / CRI-O baseline baked into the image. Defined at play level
     # (not only as role params) so that /etc/lolice-worker-image records the
@@ -73,10 +75,12 @@
         that:
           - worker_management in ['image', 'existing_os']
           - not (worker_existing_os | bool and worker_configure_static_network | bool)
+          - worker_ssh_auth_mode in ['enforce', 'observe']
         fail_msg: >-
           worker_nodes[{{ node_name }}].management must be 'image' or 'existing_os'
           (got '{{ worker_management }}'), and an existing-OS node must not be switched
-          to the systemd-networkd static address on a live run.
+          to the systemd-networkd static address on a live run. worker_nodes[{{ node_name }}].ssh_auth
+          must be 'enforce' or 'observe' (got '{{ worker_ssh_auth_mode }}').
       tags: [always]
 
     - name: Check if running in chroot environment
@@ -193,18 +197,19 @@
       when: not (worker_existing_os | bool)
       tags: [ssh, bootstrap]
 
-    - name: Configure SSH server
-      ansible.builtin.lineinfile:
-        path: /etc/ssh/sshd_config
-        regexp: "{{ item.regexp }}"
-        line: "{{ item.line }}"
-        validate: "sshd -t -f %s"
-      loop:
-        - { regexp: "^#?PermitRootLogin", line: "PermitRootLogin no" }
-        - { regexp: "^#?PasswordAuthentication", line: "PasswordAuthentication no" }
-        - { regexp: "^#?PubkeyAuthentication", line: "PubkeyAuthentication yes" }
-        - { regexp: "^#?ChallengeResponseAuthentication", line: "ChallengeResponseAuthentication no" }
-      notify: Restart SSH service
+    # BOXP-1169: public-key-only sshd judged by effective values (sshd -T).
+    # Per node stage from vars/worker_nodes.yml (ssh_auth: observe|enforce);
+    # image builds always bake the drop-in. Spec: Obsidian
+    # Projects/arch-ansible-plan/spec.md section 7.
+    - name: Converge sshd authentication
+      ansible.builtin.import_role:
+        name: ssh_auth
+      vars:
+        ssh_auth_mode: "{{ 'enforce' if worker_image_build | bool else worker_ssh_auth_mode }}"
+        ssh_auth_effective_check: "{{ not (is_chroot | bool) }}"
+        ssh_auth_live: "{{ not (is_chroot | bool) }}"
+        ssh_auth_match_host: "{{ node_name }}"
+        ssh_auth_match_addr: "{{ node_ip }}"
       tags: [ssh, bootstrap]
 
     - name: Create systemd-networkd configuration directory
@@ -589,12 +594,6 @@
       tags: [bootstrap]
 
   handlers:
-    - name: Restart SSH service
-      ansible.builtin.systemd:
-        name: ssh
-        state: restarted
-      when: not (is_chroot | default(false) | bool)
-
     # Reload only. Never stop/restart multipathd or flush maps here; refuse to
     # reload while any multipath map exists so a live map is never dropped.
     - name: Reconfigure multipathd

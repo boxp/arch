@@ -1,0 +1,263 @@
+"""Run the ssh_auth role against a temporary sshd config tree (BOXP-1169).
+
+Expected values come from Obsidian Projects/arch-ansible-plan/spec.md section 7
+(and the policy Projects/BOXP-1165/os-kernel-update-policy.md section 12), not
+from the implementation. The real /usr/sbin/sshd evaluates the temporary tree
+with `sshd -T`, so first-match-wins and Match handling are the daemon's own.
+systemctl / systemd-run / ssh / sudo are replaced by stubs that log their calls;
+the host's sshd is never touched.
+"""
+import getpass
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+SSHD = shutil.which('sshd') or '/usr/sbin/sshd'
+HAVE_SSHD = os.access(SSHD, os.X_OK)
+
+EXPECTED_DROPIN_LINES = [
+    'PubkeyAuthentication yes',
+    'PasswordAuthentication no',
+    'KbdInteractiveAuthentication no',
+    'PermitRootLogin no',
+    'PermitEmptyPasswords no',
+]
+
+
+@unittest.skipUnless(HAVE_SSHD, 'sshd binary is required (apt install openssh-server)')
+class SshAuthRoleTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[1]
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        shutil.copytree(self.root / 'roles' / 'ssh_auth', self.tmp / 'roles' / 'ssh_auth')
+        self.playbook = self.tmp / 'test.yml'
+        self.playbook.write_text(textwrap.dedent('''\
+            ---
+            - hosts: localhost
+              connection: local
+              gather_facts: false
+              roles:
+                - ssh_auth
+            '''))
+        cfg = self.tmp / 'ansible.cfg'
+        cfg.write_text('[defaults]\n')
+        self.env = dict(os.environ, ANSIBLE_ROLES_PATH=str(self.tmp / 'roles'), ANSIBLE_CONFIG=str(cfg))
+
+        self.etc = self.tmp / 'etc' / 'ssh'
+        self.dropins = self.etc / 'sshd_config.d'
+        self.dropins.mkdir(parents=True)
+        hostkey = self.tmp / 'hostkey'
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(hostkey)], check=True)
+        # Same shape as the nodes: Include on line 12-ish, then the lines the
+        # playbooks have always written into the main file.
+        self.main = self.etc / 'sshd_config'
+        self.main.write_text(textwrap.dedent(f'''\
+            Include {self.dropins}/*.conf
+            HostKey {hostkey}
+            PidFile none
+            PermitRootLogin no
+            PubkeyAuthentication yes
+            PasswordAuthentication no
+            KbdInteractiveAuthentication no
+            UsePAM yes
+            '''))
+        self.backups = self.tmp / 'backups'
+        self.calls = self.tmp / 'calls.log'
+        self.bin = self.tmp / 'bin'
+        self.bin.mkdir()
+        self.probe_reply = self.tmp / 'probe-reply'
+        self.probe_reply.write_text('boxp@192.0.2.10: Permission denied (publickey).\n')
+        self._stub('systemctl', 'if [ "$1" = list-units ]; then cat "$STUB_DIR/units" 2>/dev/null; fi\nexit 0')
+        self._stub('systemd-run', 'exit 0')
+        self._stub('sudo', 'exit 0')
+        self._stub('ssh', 'cat "$STUB_DIR/probe-reply" >&2\nexit 255')
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _stub(self, name, body):
+        path = self.bin / name
+        path.write_text(f'#!/bin/sh\necho "{name} $*" >> "{self.calls}"\nSTUB_DIR="{self.tmp}"\n{body}\n')
+        path.chmod(0o755)
+
+    def run_role(self, *args, mode='enforce', live=False, success=True, check=False):
+        cmd = ['ansible-playbook', '-i', 'localhost,', str(self.playbook),
+               '-e', f'ssh_auth_mode={mode}',
+               '-e', f'ssh_auth_config_dir={self.etc}',
+               '-e', f'ssh_auth_sshd={SSHD}',
+               '-e', f'ssh_auth_live={str(live).lower()}',
+               '-e', f'ssh_auth_backup_root={self.backups}',
+               '-e', f'ssh_auth_systemctl={self.bin / "systemctl"}',
+               '-e', f'ssh_auth_systemd_run={self.bin / "systemd-run"}',
+               '-e', f'ssh_auth_sudo={self.bin / "sudo"}',
+               '-e', f'ssh_auth_ssh={self.bin / "ssh"}',
+               '-e', 'ssh_auth_match_user=boxp',
+               '-e', 'ssh_auth_match_host=golyat-x',
+               '-e', 'ssh_auth_match_addr=192.0.2.10',
+               '-e', f'ssh_auth_file_owner={getpass.getuser()}',
+               '-e', 'ansible_become=false',
+               *args]
+        if check:
+            cmd.append('--check')
+        result = subprocess.run(cmd, env=self.env, text=True, capture_output=True)
+        out = result.stdout + result.stderr
+        if success:
+            self.assertEqual(result.returncode, 0, out)
+        else:
+            self.assertNotEqual(result.returncode, 0, out)
+        return out
+
+    def effective(self):
+        out = subprocess.run([SSHD, '-T', '-f', str(self.main), '-C', 'user=boxp,host=golyat-x,addr=192.0.2.10'],
+                             check=True, text=True, capture_output=True).stdout
+        return dict(line.split(' ', 1) for line in out.splitlines() if ' ' in line)
+
+    def cloud_init_yes(self):
+        path = self.dropins / '50-cloud-init.conf'
+        path.write_text('PasswordAuthentication yes\n')
+        return path
+
+    def calls_text(self):
+        return self.calls.read_text() if self.calls.exists() else ''
+
+    # --- spec 7.2 examples ----------------------------------------------------
+
+    def test_observe_writes_nothing_and_warns_about_password_yes(self):
+        cloud = self.cloud_init_yes()
+        out = self.run_role(mode='observe')
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+        self.assertTrue(cloud.exists())
+        self.assertEqual(self.effective()['passwordauthentication'], 'yes')
+        self.assertIn('passwordauthentication', out)
+        self.assertIn('ssh_auth observe', out)
+
+    def test_enforce_places_dropin_removes_cloud_init_and_password_becomes_no(self):
+        cloud = self.cloud_init_yes()
+        self.assertEqual(self.effective()['passwordauthentication'], 'yes')
+        self.run_role()
+        dropin = self.dropins / '00-lolice-auth.conf'
+        self.assertEqual([line for line in dropin.read_text().splitlines() if line and not line.startswith('#')],
+                         EXPECTED_DROPIN_LINES)
+        self.assertEqual(oct(dropin.stat().st_mode & 0o777), '0o644')
+        self.assertFalse(cloud.exists())
+        eff = self.effective()
+        self.assertEqual(eff['passwordauthentication'], 'no')
+        self.assertEqual(eff['kbdinteractiveauthentication'], 'no')
+        self.assertEqual(eff['pubkeyauthentication'], 'yes')
+        self.assertEqual(eff['permitrootlogin'], 'no')
+        self.assertEqual(eff['permitemptypasswords'], 'no')
+
+    def test_enforce_second_run_changes_nothing(self):
+        self.cloud_init_yes()
+        self.run_role()
+        out = self.run_role()
+        self.assertRegex(out, r'changed=0\s')
+
+    def test_later_dropins_are_kept(self):
+        later = self.dropins / 'golyat-2.conf'
+        later.write_text('PubkeyAuthentication yes\n')
+        image = self.dropins / '60-cloudimg-settings.conf'
+        image.write_text('PasswordAuthentication no\n')
+        self.run_role()
+        self.assertTrue(later.exists())
+        self.assertTrue(image.exists())
+        self.assertEqual(self.effective()['passwordauthentication'], 'no')
+
+    def test_dropin_sorted_before_ours_fails_without_changes(self):
+        early = self.dropins / '00-aaa.conf'
+        early.write_text('PasswordAuthentication yes\n')
+        cloud = self.cloud_init_yes()
+        out = self.run_role(success=False)
+        self.assertIn('00-aaa.conf', out)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+        self.assertTrue(cloud.exists())
+
+    def test_match_block_overriding_password_fails_prediction(self):
+        with self.main.open('a') as f:
+            f.write('Match User boxp\n    PasswordAuthentication yes\n')
+        for mode in ('observe', 'enforce'):
+            out = self.run_role(mode=mode, success=False)
+            self.assertIn('passwordauthentication', out)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+
+    def test_missing_include_fails(self):
+        self.main.write_text(self.main.read_text().replace(f'Include {self.dropins}/*.conf\n', ''))
+        out = self.run_role(success=False)
+        self.assertIn('Include', out)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+
+    def test_unknown_mode_fails(self):
+        self.run_role(mode='off', success=False)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+
+    def test_check_mode_reports_pending_dropin_without_writing(self):
+        cloud = self.cloud_init_yes()
+        out = self.run_role(check=True)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+        self.assertTrue(cloud.exists())
+        self.assertIn('pending', out)
+
+    def test_check_mode_fails_when_dropin_in_place_but_effective_differs(self):
+        self.run_role()
+        with self.main.open('a') as f:
+            f.write('Match Address 192.0.2.0/24\n    PasswordAuthentication yes\n')
+        self.run_role(check=True, success=False)
+
+    # --- live flow with stubbed systemd / ssh ------------------------------------
+
+    def test_live_apply_arms_timer_verifies_and_disarms(self):
+        self.cloud_init_yes()
+        self.run_role(live=True)
+        calls = self.calls_text()
+        self.assertRegex(calls, r'systemd-run .*--on-active=600 .*--unit=lolice-sshd-rollback-')
+        self.assertIn('systemctl try-reload-or-restart ssh.service', calls)
+        self.assertIn('sudo -n true', calls)
+        self.assertIn('PreferredAuthentications=none', calls)
+        self.assertRegex(calls, r'systemctl stop lolice-sshd-rollback-\S+\.timer')
+        # Order: timer armed before the reload; disarmed after the last probe.
+        self.assertLess(calls.index('systemd-run'), calls.index('try-reload-or-restart'))
+        self.assertLess(calls.rindex('PreferredAuthentications=none'), calls.index('systemctl stop'))
+        backups = list(self.backups.iterdir())
+        self.assertEqual(len(backups), 1)
+        self.assertTrue((backups[0] / 'sshd_config').exists())
+        self.assertTrue((backups[0] / 'sshd_config.d' / '50-cloud-init.conf').exists())
+        self.assertTrue((backups[0] / 'rollback.sh').exists())
+        self.assertEqual(self.effective()['passwordauthentication'], 'no')
+
+    def test_live_second_run_does_not_touch_sshd(self):
+        self.cloud_init_yes()
+        self.run_role(live=True)
+        self.calls.unlink()
+        self.run_role(live=True)
+        calls = self.calls_text()
+        self.assertNotIn('systemd-run', calls)
+        self.assertNotIn('try-reload-or-restart', calls)
+
+    def test_live_probe_offering_password_rolls_back_immediately(self):
+        cloud = self.cloud_init_yes()
+        self.probe_reply.write_text('boxp@192.0.2.10: Permission denied (publickey,password).\n')
+        out = self.run_role(live=True, success=False)
+        self.assertIn('publickey', out)
+        # Restored from the backup by rollback.sh, timer removed.
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+        self.assertTrue(cloud.exists())
+        self.assertEqual(self.effective()['passwordauthentication'], 'yes')
+        self.assertRegex(self.calls_text(), r'systemctl stop lolice-sshd-rollback-\S+\.timer')
+
+    def test_live_refuses_when_previous_rollback_timer_is_pending(self):
+        cloud = self.cloud_init_yes()
+        (self.tmp / 'units').write_text('lolice-sshd-rollback-20261209T000000Z.timer loaded active waiting\n')
+        out = self.run_role(live=True, success=False)
+        self.assertIn('lolice-sshd-rollback', out)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+        self.assertTrue(cloud.exists())
+        self.assertNotIn('systemd-run', self.calls_text())
+
+
+if __name__ == '__main__':
+    unittest.main()
