@@ -1,0 +1,217 @@
+name: Planned Reboot (check only)
+run-name: >-
+  planned-reboot check ${{ github.event_name == 'schedule' && github.event.schedule || format('{0}:{1}', inputs.kind, inputs.phase) }}
+  by=${{ github.actor }}
+
+# BOXP-1170: scheduled, read-only decision for the planned reboot of lolice nodes (policy §13).
+# Spec: Obsidian Projects/BOXP-1165/planned-reboot-spec.md
+# This stage changes nothing: there is no execute input, no Plan lock and no mutating task.
+# Enabling real reboots is a separate ticket (spec §9).
+on:
+  schedule:
+    - cron: '0 4 * * 5' # Fri 13:00 JST: worker notice (for Sat)
+    - cron: '0 4 * * 6' # Sat 13:00 JST: worker window, control plane notice (for Sun)
+    - cron: '0 4 * * 0' # Sun 13:00 JST: control plane window
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: 'worker | control-plane'
+        required: true
+        type: choice
+        default: worker
+        options:
+          - worker
+          - control-plane
+      phase:
+        description: 'notice (the day before) | window'
+        required: true
+        type: choice
+        default: notice
+        options:
+          - notice
+          - window
+
+# Not lolice-production-cluster-mutation: GitHub keeps one pending run per group and a new pending run
+# cancels the older one, so a check could cancel a waiting Apply. Running mutations are read instead (G6).
+concurrency:
+  group: lolice-planned-reboot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+    env:
+      NODE_IPS: '{"shanghai-1":"192.168.10.102","shanghai-2":"192.168.10.103","shanghai-3":"192.168.10.104","golyat-1":"192.168.10.101","golyat-2":"192.168.10.105","golyat-3":"192.168.10.106","golyat-4":"192.168.10.107"}'
+    steps:
+      # Taken first, before setup time can push the start past the window (spec §3 G1).
+      - name: Record start time and runs
+        id: when
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          IN_KIND: ${{ inputs.kind }}
+          IN_PHASE: ${{ inputs.phase }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = schedule ]; then
+            runs=$(case "$SCHEDULE" in
+              '0 4 * * 5') echo "worker:notice" ;;
+              '0 4 * * 6') echo "worker:window control-plane:notice" ;;
+              '0 4 * * 0') echo "control-plane:window" ;;
+              *) echo "unknown schedule: $SCHEDULE" >&2; exit 1 ;;
+            esac)
+          else
+            runs="${IN_KIND}:${IN_PHASE}"
+          fi
+          {
+            echo "runs=$runs"
+            echo "now_epoch=$(date +%s)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read running cluster mutation workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          out=/tmp/planned-reboot-mutations.json
+          running=()
+          for wf in apply-ansible upgrade-k8s worker-hwe-kernel; do
+            if ! ids=$(gh api "repos/$REPO/actions/workflows/$wf.yml/runs?per_page=100" \
+                 --jq '.workflow_runs[] | select(.status != "completed") | .id'); then
+              echo "::warning::could not read runs of $wf"
+              jq -n '{planned_reboot_in_mutations_known: false, planned_reboot_in_mutations: []}' > "$out"
+              exit 0
+            fi
+            if [ -n "$ids" ]; then running+=("$wf"); fi
+          done
+          printf '%s\n' "${running[@]}" | jq -R 'select(length > 0)' | jq -s \
+            '{planned_reboot_in_mutations_known: true, planned_reboot_in_mutations: .}' > "$out"
+          cat "$out"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::839695154978:role/GitHubActions_Ansible_Apply
+          aws-region: ap-northeast-1
+
+      - name: Setup Cloudflare credentials
+        run: .github/scripts/bastion-cf-access-env.sh
+
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.ANSIBLE_SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+      - name: Install aqua
+        uses: aquaproj/aqua-installer@b8be739961814ee66b9e0d505f4d5de0d2eff047 # v4.1.2
+        with:
+          aqua_version: v2.66.1
+          working_directory: aqua
+
+      - name: Setup SSH config
+        run: |
+          cat >> ~/.ssh/config << EOF
+          Host bastion
+            HostName bastion.b0xp.io
+            User ansible
+            IdentityFile ~/.ssh/id_ed25519
+            ProxyCommand cloudflared access ssh --hostname %h --header "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" --header "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET"
+            StrictHostKeyChecking accept-new
+          EOF
+          for ip in $(echo "$NODE_IPS" | jq -r '.[]'); do
+            cat >> ~/.ssh/config << EOF
+
+          Host ${ip}
+            HostName ${ip}
+            User boxp
+            IdentityFile ~/.ssh/id_ed25519
+            ProxyJump bastion
+            StrictHostKeyChecking accept-new
+          EOF
+          done
+          chmod 600 ~/.ssh/config
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Install dependencies
+        run: |
+          cd ansible
+          uv sync
+
+      - name: Run the planned reboot check
+        env:
+          RUNS: ${{ steps.when.outputs.runs }}
+          NOW_EPOCH: ${{ steps.when.outputs.now_epoch }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd ansible
+          source .venv/bin/activate
+          mkdir -p /tmp/planned-reboot
+          failed=0
+          for run in $RUNS; do
+            kind=${run%%:*}
+            phase=${run##*:}
+            ../.github/scripts/planned-reboot-inputs.sh "$run" "$NOW_EPOCH" "/tmp/planned-reboot/${kind}-${phase}.json" \
+              > "/tmp/planned-reboot/${kind}-${phase}.vars.json"
+            window_date=$(jq -r .planned_reboot_in_window_date "/tmp/planned-reboot/${kind}-${phase}.vars.json")
+            echo "::group::${kind} ${phase} (window ${window_date} 13:00 JST)"
+            if ! ansible-playbook \
+                -i inventories/production/hosts.yml \
+                playbooks/planned-reboot.yml \
+                -e "ansible_ssh_common_args=''" \
+                -e planned_reboot_mode=check \
+                -e "@/tmp/planned-reboot/${kind}-${phase}.vars.json" \
+                -e @/tmp/planned-reboot-mutations.json; then
+              echo "::error::planned reboot check failed for ${kind} ${phase}"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
+      - name: Summarise decisions
+        if: always()
+        run: |
+          shopt -s nullglob
+          {
+            echo "## Planned reboot (check only, nothing was changed)"
+            for f in /tmp/planned-reboot/*-*.json; do
+              case "$f" in *.vars.json) continue ;; esac
+              jq -r '"### \(.kind) \(.phase) (window \(.window_date) 13:00 JST)",
+                     "- verdict: **\(.verdict)** target: `\(if .target == "" then "-" else .target end)` notify: \(.notify) executed: \(.executed)",
+                     "- if prerequisites were met: `\(if .target_without_prerequisites == "" then "-" else .target_without_prerequisites end)`",
+                     "- message: \(.message)",
+                     (.global_reasons[] | "- global: \(.)"),
+                     (.candidates[] | "- \(.name) (waiting \(.waiting_days)d): \(if (.reasons | length) == 0 then "ok" else (.reasons | join("; ")) end)")' "$f"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload decision reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: planned-reboot-${{ github.run_id }}
+          path: |
+            /tmp/planned-reboot/*.json
+            /tmp/planned-reboot-mutations.json
+          retention-days: 90
+          if-no-files-found: warn

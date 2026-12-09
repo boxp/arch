@@ -1,0 +1,72 @@
+---
+# Normalise raw kubectl JSON into decision inputs (spec §3 G4, N7-N11). Inputs:
+#   planned_reboot_in_nodes_json, planned_reboot_in_longhorn_json (volumes+replicas),
+#   planned_reboot_in_pods_json (all pods), planned_reboot_in_pdbs_json (all PDBs).
+- name: Derive nodes, volumes, pods and PDB-blocked pods
+  vars:
+    _nodes: "{{ (planned_reboot_in_nodes_json | from_json)['items'] }}"
+    _lh: "{{ (planned_reboot_in_longhorn_json | from_json)['items'] }}"
+    _replicas: "{{ _lh | selectattr('kind', 'equalto', 'Replica') | list }}"
+    _volumes: "{{ _lh | selectattr('kind', 'equalto', 'Volume') | list }}"
+    _pods: "{{ (planned_reboot_in_pods_json | from_json)['items'] }}"
+    _pdbs: "{{ (planned_reboot_in_pdbs_json | from_json)['items'] }}"
+  ansible.builtin.set_fact:
+    planned_reboot_in_nodes: >-
+      {%- set out = [] -%}
+      {%- for n in _nodes -%}
+        {%- set ready = n.status.conditions | default([]) | selectattr('type', 'equalto', 'Ready')
+                        | selectattr('status', 'equalto', 'True') | list | length > 0 -%}
+        {%- set _ = out.append({'name': n.metadata.name, 'ready': ready,
+                                'unschedulable': n.spec.unschedulable | default(false) | bool}) -%}
+      {%- endfor -%}
+      {{ out }}
+    planned_reboot_in_volumes: >-
+      {%- set out = [] -%}
+      {%- for v in _volumes -%}
+        {%- set reps = [] -%}
+        {%- for r in _replicas if r.spec.volumeName == v.metadata.name and r.spec.nodeID | default('') -%}
+          {%- set _ = reps.append({'node': r.spec.nodeID,
+                                   'running': (r.status | default({})).currentState | default('') == 'running'}) -%}
+        {%- endfor -%}
+        {%- set _ = out.append({'name': v.metadata.name,
+                                'robustness': (v.status | default({})).robustness | default('unknown'),
+                                'replicas': reps}) -%}
+      {%- endfor -%}
+      {{ out }}
+    planned_reboot_in_pods: >-
+      {%- set out = [] -%}
+      {%- for p in _pods if p.spec.nodeName | default('') -%}
+        {%- set ns = namespace(gpu=false) -%}
+        {%- for c in (p.spec.containers | default([])) + (p.spec.initContainers | default([])) -%}
+          {%- set res = c.resources | default({}) -%}
+          {%- for k in ((res.requests | default({})).keys() | list) + ((res.limits | default({})).keys() | list) -%}
+            {%- if 'gpu' in k -%}{%- set ns.gpu = true -%}{%- endif -%}
+          {%- endfor -%}
+        {%- endfor -%}
+        {%- set _ = out.append({'key': p.metadata.namespace ~ '/' ~ p.metadata.name, 'node': p.spec.nodeName,
+                                'namespace': p.metadata.namespace, 'labels': p.metadata.labels | default({}),
+                                'terminal': p.status.phase | default('') in ['Succeeded', 'Failed'],
+                                'gpu': ns.gpu,
+                                'daemonset': (p.metadata.ownerReferences | default([])
+                                              | selectattr('kind', 'equalto', 'DaemonSet') | list | length) > 0}) -%}
+      {%- endfor -%}
+      {{ out }}
+    # Same rule as worker_hwe_kernel (spec §2-7 there): pods covered by a PDB that allows 0 disruptions,
+    # Longhorn instance-manager excluded; a PDB with matchExpressions covers its whole namespace (fail closed).
+    planned_reboot_in_pdb_blocked: >-
+      {%- set out = {} -%}
+      {%- for b in _pdbs if (b.status.disruptionsAllowed | default(0) | int) == 0 -%}
+        {%- set ml = b.spec.selector.matchLabels | default({}) -%}
+        {%- set has_expr = (b.spec.selector.matchExpressions | default([]) | length) > 0 -%}
+        {%- for p in _pods if p.metadata.namespace == b.metadata.namespace and p.spec.nodeName | default('')
+                              and p.status.phase | default('') not in ['Succeeded', 'Failed'] -%}
+          {%- set pl = p.metadata.labels | default({}) -%}
+          {%- if pl.get('longhorn.io/component') != 'instance-manager'
+                 and (has_expr or (ml | dict2items | reject('in', pl | dict2items) | list | length) == 0) -%}
+            {%- set key = p.metadata.namespace ~ '/' ~ p.metadata.name -%}
+            {%- if p.spec.nodeName not in out -%}{%- set _ = out.update({p.spec.nodeName: []}) -%}{%- endif -%}
+            {%- if key not in out[p.spec.nodeName] -%}{%- set _ = out[p.spec.nodeName].append(key) -%}{%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ out }}

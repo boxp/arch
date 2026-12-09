@@ -1,0 +1,29 @@
+---
+# BOXP-1170: planned reboot settings read by playbooks/planned-reboot.yml (check-only stage).
+# Spec: Obsidian Projects/BOXP-1165/planned-reboot-spec.md §3 G2 / N3.
+
+# hold: stop the planned reboot of a kind up to and including `until` (JST date). Holding needs no approval
+# (it only stops); add an entry by PR, e.g.
+#   - {until: "2026-12-31", kinds: [worker, control-plane], reason: "年末は止める"}
+planned_reboot_holds: []
+
+# Prerequisites still open per node (policy §13.6). A node with an open item is never selected.
+# Remove an item by PR once it is done (removing one is not a safety relaxation; changing the rules is).
+planned_reboot_prerequisites_open:
+  golyat-1:
+    - "multipathd blacklist (BOXP-267)"
+    - "ssh password auth disabled (stage S, BOXP-1169)"
+  golyat-2:
+    - "ssh password auth disabled (stage S, BOXP-1169)"
+  golyat-3:
+    - "multipathd blacklist (BOXP-267)"
+    - "ssh password auth disabled (stage S, BOXP-1169)"
+    - "rep=1 volume codex-drive-verify-2 decision (policy §10-4)"
+  golyat-4:
+    - "gpu workload detection reviewed (policy §13.6)"
+  shanghai-1: &cp_open
+    - "cp reboot playbook (policy §6.4)"
+    - "armbian packages held (policy §6.2)"
+    - "initial security backlog cleared (policy §14 B)"
+  shanghai-2: *cp_open
+  shanghai-3: *cp_open

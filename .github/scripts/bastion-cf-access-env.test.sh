@@ -112,7 +112,7 @@ WF="$REPO_ROOT/.github/workflows"
 check "W1 旧 client-id パラメータの参照 0" 0 "$(grep -l 'bastion-cf-access-client-id' "$WF"/*.yml "$WF"/*.yaml 2>/dev/null | wc -l | tr -d ' ')"
 check "W1 旧 client-secret パラメータの参照 0" 0 "$(grep -l 'bastion-cf-access-client-secret' "$WF"/*.yml "$WF"/*.yaml 2>/dev/null | wc -l | tr -d ' ')"
 check "W1 CF_ACCESS_CLIENT_ID を GITHUB_ENV へ直接書く workflow 0" 0 "$(grep -l 'CF_ACCESS_CLIENT_ID=.*GITHUB_ENV' "$WF"/*.yml "$WF"/*.yaml 2>/dev/null | wc -l | tr -d ' ')"
-check "W1 Setup Cloudflare credentials 14か所がスクリプトを使う" 14 "$(grep -h -A2 'name: Setup Cloudflare credentials' "$WF"/*.yml | grep -c 'run: .github/scripts/bastion-cf-access-env.sh')"
+check "W1 Setup Cloudflare credentials 15か所がスクリプトを使う" 15 "$(grep -h -A2 'name: Setup Cloudflare credentials' "$WF"/*.yml | grep -c 'run: .github/scripts/bastion-cf-access-env.sh')"
 
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
