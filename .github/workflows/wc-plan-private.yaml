@@ -238,7 +238,11 @@ jobs:
 
       # BOXP-1119: 1-hour installation token of the plan-only App, for terraform/github
       # targets only. Contents: write is what lets GET /repos return the merge
-      # settings (push access); the App has no other write permission (BOXP-1114 CD-07).
+      # settings (push access, BOXP-1114 CD-07). Administration: write is what lets the
+      # ruleset API return bypass_actors (it is empty for read-only callers, which makes
+      # every plan show a bypass_actors change); approved by the owner (BOXP-1119 CD-04).
+      # The token is still limited to arch/lolice, and the apply App key stays in the
+      # main-only environment github-terraform-apply.
       - name: Generate token (GitHub provider, plan)
         id: github_provider_token
         if: startsWith(matrix.target.target, 'terraform/github/')
@@ -248,7 +252,7 @@ jobs:
           private_key: ${{secrets.gh_tf_plan_app_private_key}}
           permissions: >-
             {
-              "administration": "read",
+              "administration": "write",
               "contents": "write"
             }
           repositories: >-
