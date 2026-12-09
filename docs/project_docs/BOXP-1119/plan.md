@@ -42,3 +42,10 @@ CI 設定（資格情報の差し替え）のみで、状態や順序の規則�
 - それでも CI が作る installation token は `repositories: ["arch","lolice"]` と権限の明示で boxp/arch・boxp/lolice に限定し、Terraform の対象も同 2 repo のまま。plan（PR、repo secret）と apply（main のみの environment secret）の分離も維持する。
 - Secrets 4 件は名前で登録を確認済み（repo: `GH_TF_PLAN_APP_ID`・`GH_TF_PLAN_APP_PRIVATE_KEY`、environment `github-terraform-apply`: `GH_TF_APPLY_APP_ID`・`GH_TF_APPLY_APP_PRIVATE_KEY`）。
 - ci-definition-guard が CI 定義と terraform/** の同時変更を拒むため、provider.tf のコメント更新は本 PR の merge 後の確認 PR で行い、そこで新方式の plan 0 差分を見る。
+
+## 2026-12-09 旧 PAT の廃止（CD-06）
+
+- 案2（CD-04）で plan App に Administration: write を付け、確認 PR #16539 の plan で arch/lolice とも No changes、merge 後の main apply（run 48327595606）で両 target とも 0 added/0 changed/0 destroyed を確認した。
+- apply App の鍵は main のみの environment `github-terraform-apply` にだけあり、PR で動く workflow は参照しない。
+- 本人が旧 PAT 2 本を失効。続けて boxp/arch の repository secret `GH_TOKEN_PLAN` と environment `github-terraform-apply` の `GH_TOKEN_APPLY` の 2 件だけを削除した（`GH_TF_*` と他の資格情報は不変、確認は名前のみ）。
+- 本 PR（provider.tf のコメントのみ）の plan と merge 後の main apply で、旧 Secret なしに App token だけで通ることを確かめる。

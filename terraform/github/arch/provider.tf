@@ -6,4 +6,5 @@ provider "github" {
   # apply = 1-hour token of the apply-only GitHub App (secrets GH_TF_APPLY_APP_* of the
   #         main-only environment github-terraform-apply).
   # Both tokens are limited to boxp/arch and boxp/lolice.
+  # The former PATs (GH_TOKEN_PLAN / GH_TOKEN_APPLY) were revoked and deleted on 2026-12-09.
 }
