@@ -143,9 +143,10 @@
                         (nth a (inc (.indexOf a "-filter_complex")))))]
     (is (str/includes? (fc :night) (str "[0:v]" m/night-grade)) "夜は下地に色調整をかけてから重ねる")
     (is (str/includes? (fc :dawn) m/night-grade))
-    (is (re-find #"blend=all_expr='A\*\(1-min\(T/30\\,1\)\)\+B\*min\(T/30\\,1\)'" (fc :dawn))
-        "夜明けは先頭 30 秒で色調整した絵から昼の絵へ線形に移す")
-    (is (not (str/includes? (fc :day) "blend")))))
+    (is (str/includes? (fc :dawn) (str "[x]trim=duration=30," m/night-grade ",format=yuva420p,fade=t=out:st=0:d=30:alpha=1[g]"))
+        "夜明けは先頭 30 秒、色調整した絵を不透明から透明へ線形に下げて重ねる")
+    (is (str/includes? (fc :dawn) "[y][g]overlay=eof_action=pass") "30 秒以降は昼の絵そのもの")
+    (is (not (str/includes? (fc :day) "fade")))))
 
 (deftest wait-variants
   (is (= "wait" (m/wait-dir :day)))

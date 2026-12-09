@@ -135,15 +135,16 @@
   "時計区間の書き出しの ffmpeg の指定（副作用なし）。look :day は改訂前と同じ（spec §7.12.3）。
   :night は下地に色調整をかけてから重ねる。:dawn は重ねた昼の絵を、先頭 dawn-sec 秒で色調整した絵から昼の絵へ線形に移す（§7.12.2）。"
   [c look base lst body]
-  (let [k (str "min(T/" dawn-sec "\\,1)")]
+  (let [k (str dawn-sec)]
     ["-stream_loop" "-1" "-i" (str base) "-f" "concat" "-safe" "0" "-i" (str lst)
      "-filter_complex"
      (case look
        :day "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat,format=yuv420p"
        :night (str "[0:v]" night-grade "[b];[1:v]format=rgba[o];[b][o]overlay=eof_action=repeat,format=yuv420p")
-       :dawn (str "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat,format=yuv420p,split[x][y];"
-                  "[x]" night-grade ",format=yuv420p[g];"
-                  "[g][y]blend=all_expr='A*(1-" k ")+B*" k "',format=yuv420p"))
+       ;; 色調整は先頭 dawn-sec 秒だけ（透明度を 1→0 に下げて重ねる）。その後は昼の絵そのもの
+       :dawn (str "[1:v]format=rgba[o];[0:v][o]overlay=eof_action=repeat,format=yuv420p,split[y][x];"
+                  "[x]trim=duration=" k "," night-grade ",format=yuva420p,fade=t=out:st=0:d=" k ":alpha=1[g];"
+                  "[y][g]overlay=eof_action=pass,format=yuv420p"))
      "-t" (str (:clock-sec c))
      (concat x264 ["-preset" "veryfast" "-crf" "23" "-maxrate" "1200k" "-bufsize" "2400k" "-g" "60" (str body)])]))
 
