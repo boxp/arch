@@ -1,9 +1,9 @@
 # Upstream Hermes Agent, pinned by stable tag + multi-arch index digest so Renovate's
 # dockerfile manager can follow both the version and the digest (BOXP-313).
-# The annotated tag v0.23.1 records this index digest as dockerManifestDigest.
+# The annotated tag v1.0.0 records this index digest as dockerManifestDigest (BOXP-1159).
 # Do NOT drop the tag (a bare digest cannot be version-looked-up: "Updates: undefined")
 # and do NOT move to :latest / :stable (an unpinned moving tag).
-FROM docker.io/nousresearch/hermes-agent:v0.23.6@sha256:0baca7f8fc79c3cac0b06d3537e8d2e98b5ee1283f2d7d73a763d42cabfa579b
+FROM docker.io/nousresearch/hermes-agent:v1.0.0@sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8
 
 ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
 # BOXP-681: Renovate updates BABASHKA_VERSION only. Update BABASHKA_SHA256 in the same
