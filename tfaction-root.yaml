@@ -134,9 +134,11 @@ target_groups:
   # tfcmt and github-comment use). The workflows pass it with
   # `github_token_for_github_provider`, which sets GITHUB_TOKEN only for the
   # terraform / tfmigrate commands, and only for targets under terraform/github/:
-  #   plan  : repository secret GH_TOKEN_PLAN (Administration: read)
-  #   apply : environment secret GH_TOKEN_APPLY (Administration: write) of the
-  #           environment below, which only the main branch may deploy to.
+  #   plan  : 1-hour token of the plan-only GitHub App (repository secrets
+  #           GH_TF_PLAN_APP_*; Administration: read, Contents: write for the merge
+  #           settings), created in the job (BOXP-1119)
+  #   apply : 1-hour token of the apply-only GitHub App (secrets GH_TF_APPLY_APP_* of
+  #           the environment below, which only the main branch may deploy to)
   # The provider reads the token from the environment, so it is not written to
   # the plan file (which goes to the private S3 bucket, plan_file_s3) or state.
   # A job with an environment gets the OIDC sub

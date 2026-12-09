@@ -16,8 +16,10 @@ on:
         required: true
       gh_cloudflare_api_token:
         required: true
-      # BOXP-1114: GitHub provider token (Administration: read) for terraform/github/**.
-      gh_token_plan:
+      # BOXP-1119: plan-only GitHub App for the GitHub provider of terraform/github/**.
+      gh_tf_plan_app_id:
+        required: false
+      gh_tf_plan_app_private_key:
         required: false
 
 jobs:
@@ -222,27 +224,50 @@ jobs:
       - name: Filter tunnel connection details out of terraform output
         run: .github/scripts/use-terraform-redact.sh
 
-      # BOXP-1114: fail closed. Without the token tfaction would give the GitHub
-      # provider the CI App token instead.
-      - name: Require the GitHub provider token for terraform/github targets
+      # BOXP-1114/BOXP-1119: fail closed. Without the plan App tfaction would give
+      # the GitHub provider the CI App token instead.
+      - name: Require the plan GitHub App for terraform/github targets
         if: startsWith(matrix.target.target, 'terraform/github/')
         run: |
-          if [ "$HAS_TOKEN" != true ]; then
-            echo "::error::GH_TOKEN_PLAN is not passed to the plan of ${TFACTION_TARGET}."
+          if [ "$HAS_APP" != true ]; then
+            echo "::error::GH_TF_PLAN_APP_ID / GH_TF_PLAN_APP_PRIVATE_KEY are not passed to the plan of ${TFACTION_TARGET}."
             exit 1
           fi
         env:
-          HAS_TOKEN: ${{ secrets.gh_token_plan != '' }}
+          HAS_APP: ${{ secrets.gh_tf_plan_app_id != '' && secrets.gh_tf_plan_app_private_key != '' }}
+
+      # BOXP-1119: 1-hour installation token of the plan-only App, for terraform/github
+      # targets only. Contents: write is what lets GET /repos return the merge
+      # settings (push access, BOXP-1114 CD-07). Administration: write is what lets the
+      # ruleset API return bypass_actors (it is empty for read-only callers, which makes
+      # every plan show a bypass_actors change); approved by the owner (BOXP-1119 CD-04).
+      # The token is still limited to arch/lolice, and the apply App key stays in the
+      # main-only environment github-terraform-apply.
+      - name: Generate token (GitHub provider, plan)
+        id: github_provider_token
+        if: startsWith(matrix.target.target, 'terraform/github/')
+        uses: tibdex/github-app-token@3beb63f4bd073e61482598c45c71c1019b59b73a # v2.1.0
+        with:
+          app_id: ${{secrets.gh_tf_plan_app_id}}
+          private_key: ${{secrets.gh_tf_plan_app_private_key}}
+          permissions: >-
+            {
+              "administration": "write",
+              "contents": "write"
+            }
+          repositories: >-
+            ["arch", "lolice"]
 
       - uses: suzuki-shunsuke/tfaction@7e6ae7e4e2aa17f869f970f7fec8aa4b9de19138 # v2.3.5
         id: plan
         with:
           action: plan
           github_token: ${{steps.generate_token.outputs.token}}
-          # BOXP-1114: GitHub provider token for terraform/github/** only. tfaction
-          # sets it as GITHUB_TOKEN for the terraform/tfmigrate plan commands only, so
-          # tfcmt and github-comment keep the App token (env below).
-          github_token_for_github_provider: ${{ startsWith(matrix.target.target, 'terraform/github/') && secrets.gh_token_plan || '' }}
+          # BOXP-1114/BOXP-1119: GitHub provider token for terraform/github/** only (the
+          # step above is skipped for other targets, so this is empty). tfaction sets it as
+          # GITHUB_TOKEN for the terraform/tfmigrate plan commands only, so tfcmt and
+          # github-comment keep the CI App token (env below).
+          github_token_for_github_provider: ${{ steps.github_provider_token.outputs.token }}
           # No target needs a GitHub Secret here (BOXP-207). If one does, pass a JSON
           # object with only the required names instead of the whole secrets context.
           secrets: '{}'
