@@ -18,7 +18,7 @@ jobs:
       id-token: write
       contents: read
     env:
-      NODE_IPS: '{"shanghai-1":"192.168.10.102","shanghai-2":"192.168.10.103","shanghai-3":"192.168.10.104","golyat-4":"192.168.10.107"}'
+      NODE_IPS: '{"shanghai-1":"192.168.10.102","shanghai-2":"192.168.10.103","shanghai-3":"192.168.10.104","golyat-1":"192.168.10.101","golyat-2":"192.168.10.105","golyat-3":"192.168.10.106","golyat-4":"192.168.10.107"}'
       AQUA_POLICY_CONFIG: ${{ github.workspace }}/aqua/aqua-policy.yaml
       # BOXP-225 P2: control plane の MemAvailable がこの値 (MiB) を下回っている間は plan を待機し、
       # 待機上限 (秒) を超えたら plan を skip する (SSH 不達の skip と同じ経路で結果を残す)。
@@ -268,9 +268,9 @@ jobs:
               "plan_outputs/${NODE}-control-plane.fmt.json"
           elif [[ "$NODE" == golyat-* ]]; then
             run_ansible "playbooks/worker-image.yml" "$NODE" "worker-image" \
-              "plan_outputs/${NODE}-worker-image.fmt.json" \
-              -e "worker_configure_static_network=true" \
-              -e "worker_static_network_interface=enp44s0"
+              "plan_outputs/${NODE}-worker-image.fmt.json"
+            # BOXP-269 G1: static network / interface come from vars/worker_nodes.yml
+            # (golyat-4: live_static_network=true, enp44s0; golyat-1..3: existing OS, off).
           else
             echo "::error::Unsupported Ansible target node: $NODE"
             exit 1

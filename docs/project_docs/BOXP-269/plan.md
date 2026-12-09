@@ -90,3 +90,32 @@
 - 指摘: `scripts/images/build-gpu-worker-image.sh` が `-e worker_configure_static_network=${CONFIGURE_STATIC_NETWORK}` を ansible-playbook に渡しておらず verifier が常に失敗する。
 - 事実: 当該 extra var は origin/main 時点から `ansible-playbook` 呼び出しに含まれており本PRでも変更していない。aed0a88ec での3台分の実 build は内部検証 failures=0 (static network 設定・`20-wired.network` 検証を含む) で通過済み。誤検知と判断。
 - 対応: 結線を固定する回帰テスト `test_build_script_passes_resolved_settings_to_playbook_and_verifier` を追加 (node_name / gpu_host_tools / configure_static_network / static_network_interface / chroot_build の各 extra var と verifier への同値受け渡しを検証)。unittest 56 OK。
+
+## G1: golyat-1〜3 を既存 OS のまま Ansible 管理へ（2026-12-09、claude-opus）
+
+本人方針「とりあえず ansible の管理下に置きましょう」（Conditions CD-05）。再イメージ・OS/カーネル更新・再起動・drain・CP/golyat-4 の変更はしない。仕様: Obsidian `Projects/arch-ansible-plan/spec.md` §6。
+
+### 事前の check mode（2026-12-09、LAN 直 SSH、変更なし）で分かった危険
+`worker-image.yml` をそのまま golyat-1〜3 へ流すと:
+1. iptables alternatives を legacy へ切替（3台は nft で約1090規則稼働中）→ kube-proxy/Calico の規則が表をまたぎ通信断の恐れ。
+2. kubelet の設定元を kubeadm の `/var/lib/kubelet/config.yaml` から role の template（`serverTLSBootstrap: true`）へ切替 → CSR 自動承認が無く serving 証明書待ちで logs/exec/metrics 断。
+3. boxp の補助グループ（adm/lxd/docker 等）を `sudo` だけに置換。
+4. 旧カーネル全部の `linux-modules-extra` 依存で linux-image を大量導入。
+5. golyat-1 は rsyslog 無しで journald task が失敗。
+6. image 専用の初回起動 unit（SSH host key・root fs 拡張）を live に配置。
+7. workflow が全 golyat-* に `-e worker_configure_static_network=true -e worker_static_network_interface=enp44s0` を固定 → netplan 削除・誤 NIC 名で通信断。
+
+### 対応（PR 1: 本 PR）
+- `vars/worker_nodes.yml` に `management`（golyat-1〜3 `existing_os` / golyat-4 `image`）、`live_static_network`（golyat-4 のみ true）、`user_groups`（現行グループ）。
+- `worker-image.yml`: live の `existing_os` では kubernetes_components 全体を skip し `crio.yml`・`kubernetes.yml` だけ import（package 版確認・hold・CRI-O drop-in）。image GC は既存 kubeadm 設定へ `--config-dir` で重ねる。上記 4・6 を skip。管理モード不明・既存 OS への静的ネットワーク指定は assert で停止。image build は従来どおり全部焼く。
+- workflow: `-e` 固定を撤去（golyat-4 は vars から同じ値）。Plan の worker を golyat-1〜4 matrix（max-parallel 1）、集約の期待ノード7台。apply/plan の `NODE_IPS` に golyat-1〜3。
+- merge 時の Apply 対象は resolver 既定（golyat-4 のみ）。golyat-4 の check は従来どおり changed=1（apt cache）。
+- 修正後の check mode: golyat-1/2/3 は failed=0（sshd 強化・CRI-O drop-in と hold・image GC drop-in・基本 package、golyat-2 は multipath drop-in 追加）。
+
+### PR 2（予定）
+`ansible-apply-targets.sh` の既定ノードへ golyat-1〜3 を追加（workflow/scripts/tests のみ → merge 時 Apply 対象なし）。その後 `workflow_dispatch` で golyat-1→2→3 を1台ずつ Apply し、各台の Ready・Pod・Longhorn・kubelet healthz・SSH を確認してから次へ。
+
+### 残る期待値との差（今回は変えない）
+OS（22.04 vs image 24.04）、カーネル（g1 5.15.0-204 / g2 5.15.0-203 / g3 6.8.0-149 vs 6.8）、iptables backend（nft vs legacy）、kubelet 設定元、netplan、journald/sysctl 永続化。統一は G2（別承認）。
+
+Lean: 使わない（設定分岐で状態遷移の規則が無い）。TLA+: 使わない（新しい並行・再試行の振る舞いが無い）。

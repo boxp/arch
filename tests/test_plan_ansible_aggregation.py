@@ -146,7 +146,12 @@ class WorkflowGraphTests(unittest.TestCase):
         self.assertRegex(cp, r"max_parallel: '[123]'")
         self.assertIn("actions: read", cp)
         self.assertNotIn("needs:", cp)
-        self.assertIn("node: golyat-4", worker)
+        # BOXP-269 G1: golyat-1..4 を1台ずつ (fail-fast なし) Plan する。
+        self.assertIn("node: [golyat-1, golyat-2, golyat-3, golyat-4]", worker)
+        self.assertIn("max-parallel: 1", worker)
+        self.assertIn("fail-fast: false", worker)
+        self.assertIn("node: ${{ matrix.node }}", worker)
+        self.assertIn("--expected-nodes shanghai-1 shanghai-2 shanghai-3 golyat-1 golyat-2 golyat-3 golyat-4", comment)
         self.assertNotIn("needs:", worker)
         self.assertIn("needs: [control-plane, worker]", comment)
         # BOXP-845: 置き換えられた (キャンセルされた) run はコメントを出さない。
@@ -170,9 +175,12 @@ class WorkflowGraphTests(unittest.TestCase):
             "CP_PLAN_MIN_MEMAVAILABLE_MIB: '600'", "CP_PLAN_HEADROOM_WAIT_SECONDS: '300'",
             "CP_PLAN_HEADROOM_POLL_SECONDS: '30'", "--check --diff", "continue-on-error: true",
             "Record node job status", "if: always()", "actions/upload-artifact@",
-            "worker_static_network_interface=enp44s0", "expected_playbooks", "node-${NODE}",
+            "expected_playbooks", "node-${NODE}",
         ):
             self.assertIn(expected, workflow)
+        # BOXP-269 G1: 静的ネットワークは vars/worker_nodes.yml から解決する (全 golyat への -e 固定をしない)。
+        self.assertNotIn("worker_static_network_interface=enp44s0", workflow)
+        self.assertNotIn("worker_configure_static_network=true", workflow)
 
 
     def test_control_plane_workflow_keeps_safety_guards_and_always_artifact(self):
