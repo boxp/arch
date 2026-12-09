@@ -103,6 +103,9 @@
           {%- set _ = r.append('facts unavailable') -%}
         {%- else -%}
           {%- if h.stop_marker | default(false) | bool -%}{%- set _ = r.append('node stopped') -%}{%- endif -%}
+          {%- if h.stop_marker_unreadable | default(false) | bool -%}
+            {%- set _ = r.append('node stop marker unreadable') -%}
+          {%- endif -%}
           {%- for p in planned_reboot_prerequisites_open.get(n, []) -%}
             {%- set _ = r.append('prerequisite open: ' ~ p) -%}
           {%- endfor -%}
@@ -161,9 +164,10 @@
          else ('defer' if (_planned_reboot_global | length) > 0
          else ('target' if (_passing | length) > 0 else 'defer'))) }}
     _target: "{{ _passing[0] if _verdict | trim == 'target' else '' }}"
-    # Observation only (spec §3): the first candidate whose only reasons are open prerequisites.
+    # Observation only (spec §3): the target itself, else the first candidate whose only reasons are open
+    # prerequisites.
     _prospect: >-
-      {%- set ns = namespace(name='') -%}
+      {%- set ns = namespace(name=_target | trim) -%}
       {%- if (_planned_reboot_global | length) == 0 and not (_stopped | bool) -%}
         {%- for c in _planned_reboot_checked if not ns.name -%}
           {%- if (c.reasons | reject('match', 'prerequisite open: ') | list | length) == 0 -%}

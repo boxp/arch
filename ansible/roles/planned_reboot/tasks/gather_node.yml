@@ -6,10 +6,13 @@
 - name: Read reboot markers, boot time, kernels and pending packages
   ansible.builtin.shell: |
     set -o pipefail
+    # present | absent | unreadable: a marker whose presence cannot be checked is not taken as absent (spec §3 G3/N1).
+    marker() { local e; if e=$(LC_ALL=C stat -c %n -- "$1" 2>&1); then echo present
+      elif [[ $e == *'No such file or directory'* ]]; then echo absent; else echo unreadable; fi; }
     rr=false; rre=0
     if [ -e /var/run/reboot-required ]; then rr=true; rre=$(stat -c %Y /var/run/reboot-required); fi
-    stop=false; if [ -e '{{ planned_reboot_marker_dir }}/stop' ]; then stop=true; fi
-    stopall=false; if [ -e '{{ planned_reboot_marker_dir }}/stop-all' ]; then stopall=true; fi
+    stop=$(marker '{{ planned_reboot_marker_dir }}/stop')
+    stopall=$(marker '{{ planned_reboot_marker_dir }}/stop-all')
     b=$(awk '/^btime/ {print $2}' /proc/stat)
     bd=$(TZ=Asia/Tokyo date -d "@${b}" +%F)
     run=$(uname -r)
@@ -17,7 +20,7 @@
     free=$(df -Pm /boot | awk 'NR==2 {print $4}')
     grub=false; if [ -e /boot/grub/grub.cfg ]; then grub=true; fi
     upg=$( (apt list --upgradable 2>/dev/null || true) | awk -F/ 'NR>1 && NF>1 {printf "%s\"%s\"", (n++ ? "," : ""), $1}')
-    printf '{"reboot_required":%s,"reboot_required_epoch":%s,"stop_marker":%s,"stop_all":%s,"boot_epoch":%s,' \
+    printf '{"reboot_required":%s,"reboot_required_epoch":%s,"stop_marker":"%s","stop_all":"%s","boot_epoch":%s,' \
       "$rr" "$rre" "$stop" "$stopall" "$b"
     printf '"boot_date":"%s","running":"%s","newest":"%s","boot_free_mib":%s,"grub_cfg":%s,"upgradable":[%s]}\n' \
       "$bd" "$run" "$newest" "${free:-0}" "$grub" "$upg"
@@ -37,11 +40,12 @@
       {{ {'kind': _kind, 'reachable': false} if not (_ok | bool) else
          {'kind': _kind, 'reachable': true,
           'reboot_required': _raw.reboot_required, 'reboot_required_epoch': _raw.reboot_required_epoch | int,
-          'boot_epoch': _raw.boot_epoch | int, 'boot_date': _raw.boot_date, 'stop_marker': _raw.stop_marker,
+          'boot_epoch': _raw.boot_epoch | int, 'boot_date': _raw.boot_date, 'stop_marker': _raw.stop_marker == 'present',
+          'stop_marker_unreadable': _raw.stop_marker == 'unreadable',
           'boot_free_mib': _raw.boot_free_mib | int, 'grub_cfg': _raw.grub_cfg,
           'running_series': _raw.running.split('.')[:2] | join('.'),
           'newest_series': (_raw.newest.split('.')[:2] | join('.')) if _raw.newest else '',
           'running_kernel': _raw.running, 'newest_kernel': _raw.newest,
           'upgradable': _raw.upgradable} }}
     planned_reboot_stop_all: >-
-      {{ 'unreadable' if not (_ok | bool) else ('present' if _raw.stop_all else 'absent') }}
+      {{ 'unreadable' if not (_ok | bool) else (_raw.stop_all if _raw.stop_all in ['present', 'absent'] else 'unreadable') }}
