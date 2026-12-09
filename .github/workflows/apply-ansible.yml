@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       nodes:
-        description: 'Apply targets, comma separated (subset of shanghai-1,shanghai-2,shanghai-3,golyat-4)'
+        description: 'Apply targets, comma separated (subset of shanghai-1,shanghai-2,shanghai-3,golyat-1,golyat-2,golyat-3,golyat-4)'
         required: true
         type: string
 
