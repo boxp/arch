@@ -305,5 +305,67 @@ class SshAuthRoleTest(unittest.TestCase):
         self.assertNotIn('systemd-run', self.calls_text())
 
 
+class SshAuthPlaybookWiringTest(unittest.TestCase):
+    """spec 7.1: live / effective checks follow chroot_build or ansible_facts.is_chroot,
+    never whether /proc/1/root is a symlink (it always is on a real host)."""
+
+    def render(self, playbook, extra=()):
+        import yaml
+        root = Path(__file__).resolve().parents[1]
+        plays = yaml.safe_load((root / "playbooks" / playbook).read_text())
+
+        def find(node):
+            if isinstance(node, dict):
+                role = node.get("ansible.builtin.import_role") or {}
+                if isinstance(role, dict) and role.get("name") == "ssh_auth":
+                    return node.get("vars", {})
+                for value in node.values():
+                    hit = find(value)
+                    if hit is not None:
+                        return hit
+            if isinstance(node, list):
+                for value in node:
+                    hit = find(value)
+                    if hit is not None:
+                        return hit
+            return None
+
+        role_vars = find(plays)
+        # The play's own chroot detection, run on this (real, non-chroot) host.
+        detect = [task for play in plays for key in ("pre_tasks", "tasks") for task in play.get(key) or []
+                  if task.get("name") in ("Check if running in chroot environment", "Detect chroot environment")]
+        self.assertEqual(len(detect), 2, playbook)
+        self.assertIsNotNone(role_vars, playbook)
+        with tempfile.TemporaryDirectory() as tmp:
+            pb = Path(tmp) / "wiring.yml"
+            pb.write_text(yaml.safe_dump([{
+                "hosts": "localhost", "connection": "local", "gather_facts": True,
+                "vars": {"probe_live": role_vars["ssh_auth_live"],
+                         "probe_check": role_vars["ssh_auth_effective_check"]},
+                "tasks": [
+                    *detect,
+                    {"ansible.builtin.debug": {"msg": "LIVE={{ probe_live | bool }} CHECK={{ probe_check | bool }}"}},
+                ],
+            }]))
+            env = dict(os.environ, ANSIBLE_CONFIG=str(Path(tmp) / "none.cfg"))
+            result = subprocess.run(["ansible-playbook", "-i", "localhost,", str(pb), *extra],
+                                    env=env, text=True, capture_output=True)
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        return out
+
+    def test_control_plane_real_node_runs_live_and_effective_checks(self):
+        self.assertIn("LIVE=True CHECK=True", self.render("control-plane.yml"))
+
+    def test_control_plane_chroot_build_only_writes(self):
+        self.assertIn("LIVE=False CHECK=False", self.render("control-plane.yml", ("-e", "chroot_build=true")))
+
+    def test_worker_real_node_runs_live_and_effective_checks(self):
+        self.assertIn("LIVE=True CHECK=True", self.render("worker-image.yml"))
+
+    def test_worker_chroot_build_only_writes(self):
+        self.assertIn("LIVE=False CHECK=False", self.render("worker-image.yml", ("-e", "chroot_build=true")))
+
+
 if __name__ == '__main__':
     unittest.main()
