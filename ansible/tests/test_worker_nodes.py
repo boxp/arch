@@ -325,8 +325,8 @@ class WorkerNodeConfigScriptTest(unittest.TestCase):
 
 
 class WorkflowScopeGuardTest(unittest.TestCase):
-    """BOXP-269 G1: golyat-1..3 are planned and have NODE_IPS; the apply
-    resolver default is widened in a separate change (spec section 6.1)."""
+    """BOXP-269 G1: golyat-1..3 are planned, have NODE_IPS and are apply
+    resolver default targets (#16535, spec section 6.1)."""
 
     def test_apply_resolver_default_and_plan_matrix(self):
         apply = yaml.safe_load(APPLY_WORKFLOW.read_text())
@@ -334,7 +334,7 @@ class WorkflowScopeGuardTest(unittest.TestCase):
         # #13813); the allowed node set is the resolver's default list.
         self.assertEqual(apply['jobs']['apply']['strategy']['matrix']['node'],
                          '${{ fromJSON(needs.select-targets.outputs.nodes) }}')
-        self.assertIn('ALL_NODES <<<"${ANSIBLE_APPLY_NODES:-shanghai-1 shanghai-2 shanghai-3 golyat-4}"',
+        self.assertIn('ALL_NODES <<<"${ANSIBLE_APPLY_NODES:-shanghai-1 shanghai-2 shanghai-3 golyat-1 golyat-2 golyat-3 golyat-4}"',
                       APPLY_TARGETS_SCRIPT.read_text())
         self.assertEqual(json.loads(apply['jobs']['apply']['env']['NODE_IPS']),
                          {'shanghai-1': '192.168.10.102', 'shanghai-2': '192.168.10.103',
@@ -369,7 +369,9 @@ class WorkflowScopeGuardTest(unittest.TestCase):
             ANSIBLE_DIR / 'tests/test_verify_gpu_worker_image.py')]
         result = subprocess.run([str(APPLY_TARGETS_SCRIPT), '-C', str(REPO_ROOT), *changed],  # noqa: S603
                                 capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(result.stdout), ['golyat-4'])
+        resolved = json.loads(result.stdout)
+        self.assertEqual(resolved, WORKERS)
+        self.assertFalse([n for n in resolved if n.startswith('shanghai-')])
 
     def test_live_worker_runs_do_not_force_golyat_4_network_on_every_worker(self):
         # Extra vars outrank vars/worker_nodes.yml: forcing enp44s0 + static
