@@ -12,6 +12,14 @@
     worker_node: "{{ worker_nodes[node_name] }}"
     node_ip: "{{ worker_node.ip }}"
     worker_image_build: "{{ chroot_build | default(false) | bool }}"
+    # BOXP-269 G1: golyat-1..3 keep their hand-installed Ubuntu 22.04 (LVM,
+    # netplan, iptables-nft, kubeadm's kubelet config) and are managed in place.
+    # Live runs on those nodes skip what only a freshly built image may change
+    # (iptables backend, kubelet config source, static network, first-boot
+    # units). Image builds always bake everything. See Obsidian
+    # Projects/arch-ansible-plan/spec.md section 6.
+    worker_management: "{{ worker_node.management | default('') }}"
+    worker_existing_os: "{{ worker_management == 'existing_os' and not (worker_image_build | bool) }}"
     # Kubernetes / CRI-O baseline baked into the image. Defined at play level
     # (not only as role params) so that /etc/lolice-worker-image records the
     # same values the kubernetes_components role installs; role params are
@@ -21,7 +29,9 @@
     worker_kubernetes_package_version: "1.37.2-1.1"
     worker_crio_version: "1.37.4"
     worker_crio_package_version: "1.37.4-1.1"
-    worker_configure_static_network: false
+    # Live runs take the decision from vars/worker_nodes.yml (only golyat-4 is
+    # on the image's systemd-networkd static address); image builds pass -e.
+    worker_configure_static_network: "{{ worker_node.live_static_network | default(false) | bool }}"
     # Image builds bake the per-node GPU host tools decision; live runs keep the
     # historical default (off) unless the caller passes the variable explicitly.
     worker_install_gpu_host_tools: "{{ worker_node.gpu_host_tools | bool if worker_image_build | bool else false }}"
@@ -56,6 +66,17 @@
         fail_msg: >-
           node_name must be passed with -e and listed in vars/worker_nodes.yml
           (consistent with node_ips in vars/nodes.yml). Got: {{ node_name | default('<undefined>') }}
+      tags: [always]
+
+    - name: Require a known management mode and keep existing-OS nodes off the image network
+      ansible.builtin.assert:
+        that:
+          - worker_management in ['image', 'existing_os']
+          - not (worker_existing_os | bool and worker_configure_static_network | bool)
+        fail_msg: >-
+          worker_nodes[{{ node_name }}].management must be 'image' or 'existing_os'
+          (got '{{ worker_management }}'), and an existing-OS node must not be switched
+          to the systemd-networkd static address on a live run.
       tags: [always]
 
     - name: Check if running in chroot environment
@@ -96,6 +117,8 @@
       when:
         - worker_extra_kernel_modules_package | bool
         - worker_generic_kernel_modules.files | length > 0
+        # Would pull linux-image packages for every old kernel on the 22.04 nodes.
+        - not (worker_existing_os | bool)
       tags: [bootstrap, packages]
 
     - name: Create systemd multi-user.target.wants directory
@@ -150,6 +173,7 @@
 
           [Install]
           WantedBy=ssh.service
+      when: not (worker_existing_os | bool)
       tags: [ssh, bootstrap]
 
     - name: Create ssh.service.wants directory
@@ -157,6 +181,7 @@
         path: /etc/systemd/system/ssh.service.wants
         state: directory
         mode: "0755"
+      when: not (worker_existing_os | bool)
       tags: [ssh, bootstrap]
 
     - name: Enable first boot SSH host key service via symlink
@@ -165,6 +190,7 @@
         dest: /etc/systemd/system/ssh.service.wants/lolice-ssh-hostkeys.service
         state: link
         force: true
+      when: not (worker_existing_os | bool)
       tags: [ssh, bootstrap]
 
     - name: Configure SSH server
@@ -222,14 +248,33 @@
       when: worker_configure_static_network | bool
       tags: [network, bootstrap]
 
+    # On image nodes kubernetes_components creates this directory; existing-OS
+    # nodes only have the package's /usr/lib drop-in, and the image GC role
+    # writes its KUBELET_CONFIG_ARGS override here.
+    - name: Create kubelet systemd drop-in directory on existing-OS nodes
+      ansible.builtin.file:
+        path: /etc/systemd/system/kubelet.service.d
+        state: directory
+        mode: "0755"
+      when: worker_existing_os | bool
+      tags: [kubernetes, kubelet-image-gc]
+
   roles:
     - role: user_management
       tags: [users, bootstrap]
       vars:
         user_management_use_github_keys: true
         user_management_github_username: "boxp"
+        # Existing-OS nodes keep their current supplementary groups (the user
+        # module replaces the list); image nodes use the role default.
+        user_management_groups: "{{ worker_node.user_groups | default(['sudo']) }}"
 
+    # Image nodes (and every image build) get the whole role. Existing-OS nodes
+    # only take the package/CRI-O parts below (import_role tasks_from), because
+    # system_preparation switches iptables to legacy and kubelet.yml replaces
+    # kubeadm's kubelet config with serverTLSBootstrap, neither safe in place.
     - role: kubernetes_components
+      when: not (worker_existing_os | bool)
       tags: [kubernetes, k8s-components]
       vars:
         kubernetes_version: "{{ worker_kubernetes_version }}"
@@ -249,8 +294,31 @@
     # BOXP-538: reclaim unused images before Longhorn's 25% free-space DiskPressure.
     - role: worker_kubelet_image_gc
       tags: [kubernetes, kubelet-image-gc]
+      vars:
+        # Existing-OS nodes keep kubeadm's config; the GC drop-in is layered on it.
+        worker_kubelet_config_file: "{{ '/var/lib/kubelet/config.yaml' if worker_existing_os | bool else '/etc/kubernetes/kubelet-config.yaml' }}"
 
   tasks:
+    - name: Converge CRI-O packages and drop-ins on existing-OS nodes
+      ansible.builtin.import_role:
+        name: kubernetes_components
+        tasks_from: crio.yml
+      vars:
+        crio_version: "{{ worker_crio_version }}"
+        crio_package_version: "{{ worker_crio_package_version }}"
+      when: worker_existing_os | bool
+      tags: [kubernetes, k8s-components]
+
+    - name: Converge Kubernetes packages on existing-OS nodes
+      ansible.builtin.import_role:
+        name: kubernetes_components
+        tasks_from: kubernetes.yml
+      vars:
+        kubernetes_version: "{{ worker_kubernetes_version }}"
+        kubernetes_package_version: "{{ worker_kubernetes_package_version }}"
+      when: worker_existing_os | bool
+      tags: [kubernetes, k8s-components]
+
     - name: Install root filesystem grow script
       ansible.builtin.copy:
         dest: /usr/local/sbin/lolice-grow-rootfs
@@ -325,6 +393,7 @@
 
           date -u +%Y-%m-%dT%H:%M:%SZ > "$marker"
           echo "Root filesystem grow completed"
+      when: not (worker_existing_os | bool)
       tags: [bootstrap, grow-rootfs]
 
     - name: Install root filesystem grow systemd service
@@ -344,6 +413,7 @@
 
           [Install]
           WantedBy=multi-user.target
+      when: not (worker_existing_os | bool)
       tags: [bootstrap, grow-rootfs]
 
     - name: Enable root filesystem grow service via symlink
@@ -351,6 +421,7 @@
         src: /etc/systemd/system/lolice-grow-rootfs.service
         dest: /etc/systemd/system/multi-user.target.wants/lolice-grow-rootfs.service
         state: link
+      when: not (worker_existing_os | bool)
       tags: [bootstrap, grow-rootfs]
 
     - name: Create multipath drop-in directory

@@ -5,8 +5,11 @@ Covers the three contracts the P0 pipeline change relies on:
   production inventory;
 - playbooks/worker-image.yml resolves the interface / GPU decision from the
   node name (image builds) while live runs keep the historical GPU default;
-- the plan/apply workflows still target only the pre-existing nodes (adding
-  golyat-1..3 to live management is BOXP-269 G1, a separate change);
+- G1: golyat-1..3 are planned (and get NODE_IPS) as existing-OS workers,
+  while the apply resolver still defaults to the pre-existing nodes until the
+  separate registration change;
+- G1: live runs on existing-OS nodes skip what only a fresh image may change
+  (Obsidian Projects/arch-ansible-plan/spec.md section 6);
 - vars/nodes.yml (shared with the control plane playbooks) is untouched, so
   merging this change resolves to a worker-only apply.
 """
@@ -116,7 +119,8 @@ class WorkerImagePlaybookResolutionTest(unittest.TestCase):
         templar = Templar(loader=loader, variables=variables)
         return {
             key: templar.template(trust_as_template('{{ ' + key + ' }}'))
-            for key in ('node_ip', 'worker_static_network_interface', 'worker_install_gpu_host_tools')
+            for key in ('node_ip', 'worker_static_network_interface', 'worker_install_gpu_host_tools',
+                        'worker_configure_static_network', 'worker_existing_os', 'worker_management')
         }
 
     def test_image_build_resolves_interface_ip_and_gpu_from_node_name(self):
@@ -141,9 +145,37 @@ class WorkerImagePlaybookResolutionTest(unittest.TestCase):
         self.assertTrue(rendered['worker_install_gpu_host_tools'])
         self.assertEqual(rendered['worker_static_network_interface'], 'enp9s9')
 
+    def test_live_static_network_is_only_on_for_golyat_4(self):
+        # Spec 6.1: golyat-4 keeps its live systemd-networkd static address
+        # (previously forced by the workflows' -e); existing-OS nodes keep netplan.
+        expected = {'golyat-1': False, 'golyat-2': False, 'golyat-3': False, 'golyat-4': True}
+        for node, static in expected.items():
+            with self.subTest(node=node):
+                rendered = self.render(node, chroot_build=False)
+                self.assertIs(bool(rendered['worker_configure_static_network']), static)
+        rendered = self.render('golyat-4', chroot_build=False)
+        self.assertEqual(rendered['worker_static_network_interface'], 'enp44s0')
+
+    def test_management_mode_resolution(self):
+        # Spec 6.2: existing_os only applies to live runs; image builds bake everything.
+        cases = [
+            ('golyat-1', False, 'existing_os', True),
+            ('golyat-2', False, 'existing_os', True),
+            ('golyat-3', False, 'existing_os', True),
+            ('golyat-4', False, 'image', False),
+            ('golyat-1', True, 'existing_os', False),
+            ('golyat-4', True, 'image', False),
+        ]
+        for node, build, management, existing in cases:
+            with self.subTest(node=node, build=build):
+                rendered = self.render(node, chroot_build=build)
+                self.assertEqual(rendered['worker_management'], management)
+                self.assertIs(bool(rendered['worker_existing_os']), existing)
+
     def test_playbook_asserts_known_node_and_static_network_default_off(self):
         play = yaml.safe_load(PLAYBOOK.read_text())[0]
-        self.assertIs(play['vars']['worker_configure_static_network'], False)
+        self.assertEqual(play['vars']['worker_configure_static_network'],
+                         '{{ worker_node.live_static_network | default(false) | bool }}')
         guard = play['pre_tasks'][0]
         self.assertEqual(guard['name'], 'Require a known worker node_name')
         self.assertIn('node_name in worker_nodes', guard['ansible.builtin.assert']['that'])
@@ -169,6 +201,101 @@ class WorkerImagePlaybookResolutionTest(unittest.TestCase):
         self.assertEqual(metadata['when'], 'worker_image_build | bool')
         self.assertEqual(play['vars']['worker_kubernetes_version'], '1.37.2')
         self.assertEqual(play['vars']['worker_crio_package_version'], '1.37.4-1.1')
+
+
+def find_task(tasks, name):
+    return next(t for t in tasks if t.get('name') == name)
+
+
+def as_list(when):
+    if when is None:
+        return []
+    return when if isinstance(when, list) else [when]
+
+
+class ExistingOsModeTest(unittest.TestCase):
+    """BOXP-269 G1 (spec section 6): what a live run leaves alone on golyat-1..3."""
+
+    def setUp(self):
+        self.play = yaml.safe_load(PLAYBOOK.read_text())[0]
+
+    def test_every_worker_declares_a_management_mode(self):
+        workers = load_workers()
+        self.assertEqual({n: w.get('management') for n, w in workers.items()}, {
+            'golyat-1': 'existing_os', 'golyat-2': 'existing_os',
+            'golyat-3': 'existing_os', 'golyat-4': 'image'})
+        for node, worker in workers.items():
+            with self.subTest(node=node):
+                self.assertIs(worker['live_static_network'], node == 'golyat-4')
+
+    def test_existing_os_nodes_keep_their_supplementary_groups(self):
+        workers = load_workers()
+        self.assertEqual(workers['golyat-1']['user_groups'],
+                         ['sudo', 'adm', 'cdrom', 'dip', 'plugdev', 'lxd', 'docker'])
+        for node in ('golyat-2', 'golyat-3'):
+            self.assertEqual(workers[node]['user_groups'], ['sudo', 'adm', 'cdrom', 'dip', 'plugdev', 'lxd'])
+        self.assertNotIn('user_groups', workers['golyat-4'])
+        role = next(r for r in self.play['roles'] if r['role'] == 'user_management')
+        self.assertEqual(role['vars']['user_management_groups'], "{{ worker_node.user_groups | default(['sudo']) }}")
+
+    def test_mode_guard_rejects_unknown_mode_and_static_network_on_existing_os(self):
+        guard = find_task(self.play['pre_tasks'],
+                          'Require a known management mode and keep existing-OS nodes off the image network')
+        that = guard['ansible.builtin.assert']['that']
+        self.assertIn("worker_management in ['image', 'existing_os']", that)
+        self.assertIn('not (worker_existing_os | bool and worker_configure_static_network | bool)', that)
+        self.assertEqual(guard['tags'], ['always'])
+
+    def test_full_kubernetes_role_is_skipped_on_existing_os(self):
+        # system_preparation switches iptables to legacy and kubelet.yml swaps
+        # kubeadm's kubelet config for one with serverTLSBootstrap.
+        role = next(r for r in self.play['roles'] if r['role'] == 'kubernetes_components')
+        self.assertEqual(role['when'], 'not (worker_existing_os | bool)')
+        imports = [t for t in self.play['tasks'] if 'ansible.builtin.import_role' in t]
+        self.assertEqual([t['ansible.builtin.import_role'] for t in imports], [
+            {'name': 'kubernetes_components', 'tasks_from': 'crio.yml'},
+            {'name': 'kubernetes_components', 'tasks_from': 'kubernetes.yml'}])
+        for task in imports:
+            self.assertEqual(task['when'], 'worker_existing_os | bool')
+        crio, kube = imports
+        self.assertEqual(crio['vars']['crio_package_version'], '{{ worker_crio_package_version }}')
+        self.assertEqual(kube['vars']['kubernetes_package_version'], '{{ worker_kubernetes_package_version }}')
+
+    def test_image_gc_layers_on_kubeadm_config_for_existing_os(self):
+        role = next(r for r in self.play['roles'] if r['role'] == 'worker_kubelet_image_gc')
+        value = role['vars']['worker_kubelet_config_file']
+        loader = DataLoader()
+        for existing, expected in ((True, '/var/lib/kubelet/config.yaml'),
+                                   (False, '/etc/kubernetes/kubelet-config.yaml')):
+            with self.subTest(existing=existing):
+                templar = Templar(loader=loader, variables={'worker_existing_os': existing})
+                self.assertEqual(templar.template(trust_as_template(value)), expected)
+        dropin_dir = find_task(self.play['pre_tasks'], 'Create kubelet systemd drop-in directory on existing-OS nodes')
+        self.assertEqual(dropin_dir['ansible.builtin.file']['path'], '/etc/systemd/system/kubelet.service.d')
+
+    def test_image_only_tasks_are_skipped_on_existing_os(self):
+        gated = {
+            'pre_tasks': ['Install extra modules for installed generic kernels',
+                          'Install first boot SSH host key service',
+                          'Create ssh.service.wants directory',
+                          'Enable first boot SSH host key service via symlink'],
+            'tasks': ['Install root filesystem grow script',
+                      'Install root filesystem grow systemd service',
+                      'Enable root filesystem grow service via symlink'],
+        }
+        for section, names in gated.items():
+            for name in names:
+                with self.subTest(task=name):
+                    when = as_list(find_task(self.play[section], name).get('when'))
+                    self.assertTrue(any('not (worker_existing_os | bool)' in str(w) for w in when), when)
+
+    def test_network_tasks_stay_behind_the_static_network_flag(self):
+        for name in ('Remove worker netplan static configuration',
+                     'Configure worker static network with systemd-networkd',
+                     'Enable systemd-networkd service via symlink'):
+            with self.subTest(task=name):
+                self.assertEqual(find_task(self.play['pre_tasks'], name)['when'],
+                                 'worker_configure_static_network | bool')
 
 
 class WorkerNodeConfigScriptTest(unittest.TestCase):
@@ -198,9 +325,10 @@ class WorkerNodeConfigScriptTest(unittest.TestCase):
 
 
 class WorkflowScopeGuardTest(unittest.TestCase):
-    """BOXP-269 P0 must not widen live plan/apply targets. Update with G1."""
+    """BOXP-269 G1: golyat-1..3 are planned and have NODE_IPS; the apply
+    resolver default is widened in a separate change (spec section 6.1)."""
 
-    def test_apply_and_plan_matrices_exclude_golyat_1_to_3(self):
+    def test_apply_resolver_default_and_plan_matrix(self):
         apply = yaml.safe_load(APPLY_WORKFLOW.read_text())
         # apply-ansible.yml derives its matrix from the changed files (BOXP-267
         # #13813); the allowed node set is the resolver's default list.
@@ -210,7 +338,11 @@ class WorkflowScopeGuardTest(unittest.TestCase):
                       APPLY_TARGETS_SCRIPT.read_text())
         self.assertEqual(json.loads(apply['jobs']['apply']['env']['NODE_IPS']),
                          {'shanghai-1': '192.168.10.102', 'shanghai-2': '192.168.10.103',
-                          'shanghai-3': '192.168.10.104', 'golyat-4': '192.168.10.107'})
+                          'shanghai-3': '192.168.10.104', 'golyat-1': '192.168.10.101',
+                          'golyat-2': '192.168.10.105', 'golyat-3': '192.168.10.106',
+                          'golyat-4': '192.168.10.107'})
+        for node in WORKERS:
+            self.assertEqual(json.loads(apply['jobs']['apply']['env']['NODE_IPS'])[node], load_workers()[node]['ip'])
         plan = yaml.safe_load(PLAN_WORKFLOW.read_text())
         # BOXP-855: CP の Plan は matrix ではなく1つの job の supervisor が回す。
         # 対象は reusable workflow の NODE_IPS と supervisor の既定ノード列で縛る。
@@ -221,13 +353,16 @@ class WorkflowScopeGuardTest(unittest.TestCase):
                          ['shanghai-1', 'shanghai-2', 'shanghai-3'])
         self.assertIn('NODES <<<"${CP_PLAN_NODES:-shanghai-1 shanghai-2 shanghai-3}"',
                       PLAN_CP_SUPERVISOR.read_text())
-        self.assertEqual(plan['jobs']['worker']['with']['node'], 'golyat-4')
+        self.assertEqual(plan['jobs']['worker']['with']['node'], '${{ matrix.node }}')
+        self.assertEqual(plan['jobs']['worker']['strategy']['matrix']['node'], WORKERS)
+        self.assertEqual(plan['jobs']['worker']['strategy']['max-parallel'], 1)
+        self.assertIs(plan['jobs']['worker']['strategy']['fail-fast'], False)
         plan_node = yaml.safe_load(PLAN_NODE_WORKFLOW.read_text())
         self.assertEqual(json.loads(plan_node['jobs']['plan']['env']['NODE_IPS']),
                          json.loads(apply['jobs']['apply']['env']['NODE_IPS']))
 
     def test_this_change_resolves_to_a_worker_only_apply(self):
-        # The files this P0 touches under ansible/ must not make apply-ansible
+        # The files G1 touches under ansible/ must not make apply-ansible
         # target the control plane (merge must not trigger a CP apply).
         changed = [str(p.relative_to(REPO_ROOT)) for p in (
             PLAYBOOK, WORKER_NODES, Path(__file__).resolve(),
@@ -236,10 +371,14 @@ class WorkflowScopeGuardTest(unittest.TestCase):
                                 capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(result.stdout), ['golyat-4'])
 
-    def test_live_worker_runs_still_pin_golyat_4_interface_explicitly(self):
+    def test_live_worker_runs_do_not_force_golyat_4_network_on_every_worker(self):
+        # Extra vars outrank vars/worker_nodes.yml: forcing enp44s0 + static
+        # network for every golyat-* would rewrite golyat-1..3's network.
         for workflow in (APPLY_WORKFLOW, PLAN_NODE_WORKFLOW):
             with self.subTest(workflow=workflow.name):
-                self.assertIn('worker_static_network_interface=enp44s0', workflow.read_text())
+                text = workflow.read_text()
+                self.assertNotIn('worker_static_network_interface=enp44s0', text)
+                self.assertNotIn('worker_configure_static_network=true', text)
 
     def test_build_script_passes_resolved_settings_to_playbook_and_verifier(self):
         # The build defaults CONFIGURE_STATIC_NETWORK=true while the playbook

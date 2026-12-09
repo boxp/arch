@@ -19,15 +19,30 @@
 #   reinstall as long as the hardware does not change.
 # - gpu_host_tools: whether the Intel GPU runtime/host tools are baked into the
 #   image (gpu_worker_host_tools role). Only golyat-4 runs GPU workloads.
+# - management (BOXP-269 G1): how a live Ansible run treats the node.
+#   image       = built from the worker image pipeline (golyat-4); the live run
+#                 converges the full image baseline.
+#   existing_os = hand-installed Ubuntu 22.04 kept in place (golyat-1..3); the
+#                 live run leaves the iptables backend (nft), kubeadm's kubelet
+#                 config, netplan and first-boot units alone. Image builds
+#                 ignore this field. Change to image after the node is rebuilt
+#                 from the image (G2).
+# - live_static_network: live runs configure the systemd-networkd static
+#   address (true only where the image already did, i.e. golyat-4).
+# - user_groups: supplementary groups of boxp to keep on existing-OS nodes
+#   (the user module replaces the list; recorded from the nodes on 2026-12-09).
 #
 # Membership here does NOT add a node to plan-ansible / apply-ansible; those
-# workflows keep their own explicit node list (G1 of BOXP-269, separate PR).
+# workflows keep their own explicit node list.
 worker_nodes:
   golyat-1:
     hardware: "GMKtec NucBox G3 (Intel N100), Intel I225-V onboard NIC"
     ip: "192.168.10.101"
     interface: enp3s0
     gpu_host_tools: false
+    management: existing_os
+    live_static_network: false
+    user_groups: [sudo, adm, cdrom, dip, plugdev, lxd, docker]
   golyat-2:
     # Lenovo ThinkPad X1 Yoga. The production link is a USB Ethernet adapter,
     # so the name is derived from the adapter MAC (enx<mac>). Replacing the
@@ -38,13 +53,21 @@ worker_nodes:
     ip: "192.168.10.105"
     interface: enx207bd2213354
     gpu_host_tools: false
+    management: existing_os
+    live_static_network: false
+    user_groups: [sudo, adm, cdrom, dip, plugdev, lxd]
   golyat-3:
     hardware: "GMKtec NucBox G3 (Intel N100), Intel I226-V onboard NIC"
     ip: "192.168.10.106"
     interface: enp3s0
     gpu_host_tools: false
+    management: existing_os
+    live_static_network: false
+    user_groups: [sudo, adm, cdrom, dip, plugdev, lxd]
   golyat-4:
     hardware: "GMKtec EVO-T1, onboard RTL8125 2.5GbE NIC (r8169)"
     ip: "192.168.10.107"
     interface: enp44s0
     gpu_host_tools: true
+    management: image
+    live_static_network: true
