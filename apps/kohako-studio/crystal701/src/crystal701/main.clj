@@ -69,7 +69,7 @@
 (def dawn-sec "夜明けの動画で夜の色から昼へ移す長さ（秒、spec §7.12.2）" 30)
 
 (defn looks
-  "spec §7.12.1: T0 だけから決める見た目。{:clock :day|:night|:dawn, :wait-in 動画の中の更新待ちの最初の 10 分（全体は wait-pieces）, :wait-alone 単独の更新待ち}。"
+  "spec §7.12.1: T0 だけから決める見た目。{:clock :day|:night|:dawn, :wait-in 動画の中の更新待ちの最初の 10 分（全体は wait-pieces）, :wait-alone 単独の更新待ちの最初の 10 分（全体は alone-pieces）}。"
   [t0]
   (let [lk #(if (v/night? %) :night :day)]
     {:clock (cond (v/night? t0) :night
@@ -102,6 +102,24 @@
     (if (apply = ps)
       [(str (wait-dir (first ps)) "/wait.mp4")]
       (mapv #(str (wait-dir %) "/seg10m.mp4") ps))))
+
+(defn alone-pieces
+  "spec §7.12.1: 単独の更新待ち（T0 ごろから流れる）を 10 分ずつ n 切れに分け、切れごとにその開始時刻（T0+600k）で選んだ見た目。"
+  [t0 n]
+  (mapv #(if (v/night? (+ t0 (* 600 %))) :night :day) (range n)))
+
+(defn alone-wait-file
+  "spec §7.12.1: 単独の更新待ちに使うファイル（home からの相対パス）。全部同じならその wait.mp4、混ざる時は wait-mix/wait.mp4。"
+  [t0 n]
+  (let [ps (alone-pieces t0 n)]
+    (if (apply = ps) (str (wait-dir (first ps)) "/wait.mp4") "wait-mix/wait.mp4")))
+
+(declare wait-mark)
+
+(defn alone-mix-key
+  "spec §7.12.3: wait-mix/wait.mp4 を作った時の並びと両方の絵の印。同じなら作り直さない。"
+  [t0 n]
+  (str (str/join " " (map name (alone-pieces t0 n))) "\n" (wait-mark :day) "\n" (wait-mark :night)))
 
 (defn wait-mark
   "更新待ちの面の絵の印（spec §7.10.3）: 重ね絵の SVG の sha256。夜は SVG と色調整の文字列の sha256（§7.12.3）。"
@@ -140,6 +158,28 @@
     (spit (fs/file dir "wait.sha256") (sha256 out))
     (spit (fs/file dir "overlay.sha256") (wait-mark look))
     (log "wait video" (str out) (fs/size out) "bytes" (duration-of out) "sec")))
+
+(defn ensure-alone-wait!
+  "spec §7.12.1・§7.12.3: T0 の単独の更新待ちの動画と sha256（{:file :sha}）。
+  混ざる時は wait-mix/ に昼・夜の切れを再エンコードなしで並べて作る（key が同じなら作らない）。"
+  [c t0]
+  (let [n (* 6 (:wait-hours c))
+        rel (alone-wait-file t0 n)
+        f (fs/file home rel)
+        dir (fs/parent f)]
+    (when (= "wait-mix/wait.mp4" rel)
+      (let [kf (fs/file dir "key") k (alone-mix-key t0 n)]
+        (when-not (and (fs/exists? f) (fs/exists? kf) (= k (slurp kf)))
+          (fs/create-dirs dir)
+          (let [lst (fs/file dir "seg.txt") tmp (fs/file dir "wait.new.mp4")]
+            (spit lst (str "ffconcat version 1.0\n"
+                           (apply str (map #(str "file '" (fs/file home (wait-dir %) "seg10m.mp4") "'\n") (alone-pieces t0 n)))))
+            (ffmpeg "-f" "concat" "-safe" "0" "-i" (str lst) "-c" "copy" "-movflags" "+faststart" (str tmp))
+            (fs/move tmp f {:replace-existing true})
+            (spit (fs/file dir "wait.sha256") (sha256 f))
+            (spit kf k)
+            (log "mixed wait video" (str f) (pr-str (alone-pieces t0 n)))))))
+    {:file (str f) :sha (str/trim (slurp (fs/file dir "wait.sha256")))}))
 
 (defn ensure-wait!
   "spec §7.10.3・§7.12.3: 更新待ちの動画（look の）が今の絵で作られていなければ、動画を作る前に 1 度だけ作り直す。"
@@ -377,12 +417,12 @@
         t0 (or at (v/next-t0 (long start) (:gen-margin c)))
         lk (looks t0)
         base (fs/file home "base" u/idle-name)
-        wait-d (wait-dir (:wait-alone lk))
-        wait (fs/file home wait-d "wait.mp4")]
+        n (* 6 (:wait-hours c))]
     (when-not (= (:idle-sha c) (sha256 base)) (throw (ex-info "base video sha256 mismatch" {})))
     (log "T0" t0 (v/hhmm t0) "looks" (pr-str lk))
-    (doseq [l (distinct (conj (wait-pieces t0 (* 6 (:wait-hours c))) (:wait-alone lk)))] (ensure-wait! c l))
-    (let [tel (when-not seconds (not-empty (telop-for t0)))
+    (doseq [l (distinct (concat (wait-pieces t0 n) (alone-pieces t0 n)))] (ensure-wait! c l))
+    (let [alone (ensure-alone-wait! c t0)
+          tel(when-not seconds (not-empty (telop-for t0)))
           used (volatile! tel)
           _ (log "telop" (pr-str (mapv :head tel)))
           {:keys [file sha]} (if tel
@@ -403,7 +443,7 @@
                    (do (sleep-until (- t0 lead))
                        (u/run! {:t0 t0 :delta (:delta c) :now now :sleep-until sleep-until :log log
                                 :clock-file file :clock-sha sha :clock-name name
-                                :wait-file (str wait) :wait-sha (str/trim (slurp (fs/file home wait-d "wait.sha256")))
+                                :wait-file (:file alone) :wait-sha (:sha alone)
                                 :idle-sha (:idle-sha c) :dev (real-device c)})))
           rec (merge result {:telop (when-let [x @used] {:label (:head (first x)) :items (count (distinct (map :name x))) :pages (count x)})
                              :t0 t0 :look (:clock lk) :start start :built built :end (now) :lead lead :file name :sha sha

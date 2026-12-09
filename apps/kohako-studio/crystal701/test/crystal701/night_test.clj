@@ -215,3 +215,52 @@
   (is (= (jst 2026 12 10 0 0) (m/parse-at "2026-12-10T00:00")))
   (is (thrown? Exception (m/parse-at "2026-12-10T08:31")) "T0 は 10 分ちょうど")
   (is (thrown? Exception (m/parse-at "08:30"))))
+
+;; ---------- §7.12.1 単独の更新待ち（2026-12-09 codex review P2） ----------
+
+;; §7.12.1「単独の更新待ち（36 切れ、開始時刻 T0+600k）の例」: [T0 [[見た目 切れの数] ...]]
+(def alone-piece-table
+  [[[13 0] [[:day 36]]]
+   [[17 50] [[:day 36]]]
+   [[18 0] [[:day 36]]]
+   [[23 40] [[:day 2] [:night 34]]]
+   [[23 50] [[:day 1] [:night 35]]]
+   [[0 0] [[:night 36]]]
+   [[2 20] [[:night 36]]]
+   [[2 30] [[:night 36]]]
+   [[2 40] [[:night 35] [:day 1]]]
+   [[7 0] [[:night 9] [:day 27]]]
+   [[8 20] [[:night 1] [:day 35]]]
+   [[8 30] [[:day 36]]]
+   [[8 40] [[:day 36]]]])
+
+(deftest alone-pieces-follow-the-example-table
+  (doseq [[[h mi] runs] alone-piece-table]
+    (let [ps (m/alone-pieces (t0-of h mi) 36)]
+      (is (= runs (mapv (juxt first count) (partition-by identity ps))) (str h ":" mi))
+      (is (= (first ps) (:wait-alone (m/looks (t0-of h mi)))) "最初の切れは looks の :wait-alone"))))
+
+(deftest alone-wait-file-uses-the-whole-video-when-unmixed
+  ;; §7.12.1: 全部同じならその見た目の wait.mp4、混ざる時は wait-mix/wait.mp4。
+  (is (= "wait/wait.mp4" (m/alone-wait-file (t0-of 13 0) 36)))
+  (is (= "wait-night/wait.mp4" (m/alone-wait-file (t0-of 0 0) 36)))
+  (is (= "wait-night/wait.mp4" (m/alone-wait-file (t0-of 2 30) 36)))
+  (is (= "wait-mix/wait.mp4" (m/alone-wait-file (t0-of 23 50) 36)))
+  (is (= "wait-mix/wait.mp4" (m/alone-wait-file (t0-of 7 0) 36))))
+
+(deftest alone-mix-key-changes-with-the-order-and-the-pictures
+  ;; §7.12.3: 並び＋両方の絵の印が同じなら作り直さない。
+  (let [k1 (m/alone-mix-key (t0-of 23 50) 36)]
+    (is (= k1 (m/alone-mix-key (t0-of 23 50) 36)))
+    (is (not= k1 (m/alone-mix-key (t0-of 23 40) 36)))
+    (is (str/includes? k1 (m/wait-mark :day)))
+    (is (str/includes? k1 (m/wait-mark :night)))))
+
+(deftest no-bright-alone-wait-at-night
+  ;; 単独の更新待ちが T0 ちょうどに流れ始めた時、夜の時刻に昼の切れ・昼の時刻に夜の切れが流れる秒は無い（全 144 回・全切れ）。
+  (doseq [i (range 144)
+          :let [t0 (+ (jst 2026 12 9 12 0) (* 600 i))]
+          [k look] (map-indexed vector (m/alone-pieces t0 36))
+          s (range 0 600 20)
+          :let [t (+ t0 (* 600 k) s)]]
+    (is (= look (if (v/night? t) :night :day)) (str "T0+" (* 600 i) " piece " k " +" s))))
