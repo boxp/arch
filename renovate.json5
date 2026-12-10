@@ -731,12 +731,21 @@
     // PR 作成までで自動 merge しない。
     // - cursor/plugins (pstack, BOXP-851): commit 固定。plugin の中身を見て手動 merge する。
     // - @xterm/* / antigravity-cli: Dockerfile の *_SHA512 を同じ PR で更新する。
-    // - tlaplus/tlaplus: run-tlc.sh の JAR_SHA256 (3 本) を同じ PR で更新する。
+    // - tlaplus/tlaplus: 全 run-tlc.sh の JAR_SHA256 (URL を持たない notify-redelivery 分も含む) を
+    //   同じ PR で更新し、各 model の run-tlc.sh small が expected と一致することを確かめる。
     {
       matchManagers: ["custom.regex"],
       matchPackageNames: ["cursor/plugins", "@xterm/xterm", "@xterm/addon-fit", "antigravity-cli", "tlaplus/tlaplus"],
       automerge: false,
       addLabels: ["manual-review-required"],
+    },
+    // tla2tools.jar は全 model で同じ jar を共有する (notify-redelivery は lock-model の jar を検証する)。
+    // file ごとに PR が分かれると JAR_SHA256 を揃えて更新できないため 1 PR にまとめる
+    // (BOXP-459: v1.8.0 で 5 PR に分かれ、どれも単独では sha256 不一致になった)。
+    {
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["tlaplus/tlaplus"],
+      groupName: "tlaplus tla2tools.jar",
     },
     // BOXP-852: 実機確認や組での更新が要る固定は、新版の検知を Dependency Dashboard に出すだけにし、
     // Owner が Dashboard でチェックするまで PR を作らない (チェックは PR 作成の許可で merge の承認ではない)。

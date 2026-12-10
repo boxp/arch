@@ -76,6 +76,6 @@ BOXP-824 案（`proposal`）の版は BOXP-918 で外した（BOXP-826 の READM
 ## 動かし方
 
 ```bash
-./run-tlc.sh --fetch /tmp/tla            # tla2tools.jar v1.7.4（sha256 確認）
+./run-tlc.sh --fetch /tmp/tla            # tla2tools.jar v1.8.0（sha256 確認）
 JAVA=/path/to/java TLA2TOOLS_JAR=/tmp/tla/tla2tools.jar ./run-tlc.sh small
 ```
