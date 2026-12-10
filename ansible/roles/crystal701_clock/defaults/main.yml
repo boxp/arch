@@ -38,7 +38,7 @@ crystal701_clock_units:
 
 crystal701_clock_tools:
   - name: bb
-    url: https://github.com/babashka/babashka/releases/download/v1.13.230/babashka-1.13.230-linux-amd64-static.tar.gz
+    url: https://github.com/babashka/babashka/releases/download/v1.13.231/babashka-1.13.230-linux-amd64-static.tar.gz
     archive_sha256: ffa98e905c75b6b13eb0b644b778219205180569bfe6004a3e35c3a9798a145d
     member: bb
     sha256: 248c8c4d250a3789cd92434c357d14a7f5f6658e19d769d545ce663108d80915
