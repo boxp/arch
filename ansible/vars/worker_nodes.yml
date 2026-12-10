@@ -33,10 +33,10 @@
 #   (the user module replaces the list; recorded from the nodes on 2026-12-09).
 #
 # - ssh_auth (BOXP-1169): sshd authentication stage on live runs (roles/ssh_auth).
-#   observe = report the effective values only (nothing written). golyat-1
+#   observe = report the effective values only (nothing written). A node
 #             stays here until the Owner has confirmed local console recovery
-#             with boxp's local password (policy section 12.4 item 3); switch
-#             one node per PR in the order golyat-2 -> golyat-3 -> golyat-1.
+#             with boxp's local password (policy section 12.4 item 3); nodes
+#             were switched one per PR in the order golyat-2 -> 3 -> 1.
 #   enforce = write sshd_config.d/00-lolice-auth.conf (public key only), remove
 #             50-cloud-init.conf, verify with sshd -T and a fresh connection,
 #             roll back automatically when a check fails.
@@ -52,7 +52,7 @@ worker_nodes:
     gpu_host_tools: false
     management: existing_os
     live_static_network: false
-    ssh_auth: observe
+    ssh_auth: enforce  # Owner confirmed local console login 2026-12-10 (BOXP-1169)
     user_groups: [sudo, adm, cdrom, dip, plugdev, lxd, docker]
   golyat-2:
     # Lenovo ThinkPad X1 Yoga. The production link is a USB Ethernet adapter,
