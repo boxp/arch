@@ -5,6 +5,8 @@
 # the role when a check fails while the connection is still alive.
 set -eu
 backup='{{ ssh_auth_backup_dir }}'
+# First thing: leave a mark so the run can tell the timer fired (spec 7.1 step 7).
+: > "$backup/fired"
 cp -a "$backup/sshd_config" '{{ ssh_auth_main_config }}'
 rm -rf '{{ ssh_auth_dropin_dir }}'
 cp -a "$backup/sshd_config.d" '{{ ssh_auth_dropin_dir }}'

@@ -72,8 +72,14 @@ class SshAuthRoleTest(unittest.TestCase):
         self.bin.mkdir()
         self.probe_reply = self.tmp / 'probe-reply'
         self.probe_reply.write_text('boxp@192.0.2.10: Permission denied (publickey).\n')
+        # show -p SubState <timer> / show -p ActiveState <service>. With fire-on-stop,
+        # `stop <timer>` first runs the rollback (the timer fired just before the stop).
         self._stub('systemctl', 'if [ "$1" = list-units ]; then cat "$STUB_DIR/units" 2>/dev/null; fi\n'
-                   'if [ "$1" = show ]; then cat "$STUB_DIR/timer-state" 2>/dev/null || echo waiting; fi\nexit 0')
+                   'if [ "$1" = show ] && [ "$3" = ActiveState ]; then\n'
+                   '  cat "$STUB_DIR/service-state" 2>/dev/null || echo inactive; exit 0; fi\n'
+                   'if [ "$1" = show ]; then cat "$STUB_DIR/timer-state" 2>/dev/null || echo waiting; fi\n'
+                   'if [ "$1" = stop ] && [ -e "$STUB_DIR/fire-on-stop" ]; then rm "$STUB_DIR/fire-on-stop"\n'
+                   '  for s in "$STUB_DIR"/backups/*/rollback.sh; do /bin/sh "$s"; done; fi\nexit 0')
         self._stub('systemd-run', 'exit 0')
         self._stub('sudo', 'exit 0')
         self._stub('ssh', 'cat "$STUB_DIR/probe-reply" >&2\nexit 255')
@@ -178,13 +184,33 @@ class SshAuthRoleTest(unittest.TestCase):
         self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
         self.assertTrue(cloud.exists())
 
-    def test_match_block_overriding_password_fails_prediction(self):
-        with self.main.open('a') as f:
-            f.write('Match User boxp\n    PasswordAuthentication yes\n')
+    def test_match_block_fails_before_any_change(self):
+        # spec 7.1: sshd -T -C sees one assumed connection, so a Match line is refused
+        # before anything (the main file included) is written.
+        text = self.main.read_text().replace('PasswordAuthentication no', 'PasswordAuthentication yes')
+        text += 'Match User boxp\n    PasswordAuthentication yes\n'
+        self.main.write_text(text)
+        cloud = self.cloud_init_yes()
         for mode in ('observe', 'enforce'):
             out = self.run_role(mode=mode, success=False)
-            self.assertIn('passwordauthentication', out)
+            self.assertIn('Match', out)
         self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+        self.assertTrue(cloud.exists())
+        self.assertEqual(self.main.read_text(), text)
+
+    def test_match_line_in_a_dropin_fails_even_when_values_agree(self):
+        # The assumed connection agrees; a real client from another address may not.
+        (self.dropins / '90-site.conf').write_text('match address 10.0.0.0/8\n    PasswordAuthentication no\n')
+        for mode in ('observe', 'enforce'):
+            out = self.run_role(mode=mode, success=False)
+            self.assertIn('90-site.conf', out)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+
+    def test_commented_match_is_fine(self):
+        with self.main.open('a') as f:
+            f.write('#Match User anoncvs\n#\tX11Forwarding no\n')
+        self.run_role()
+        self.assertEqual(self.effective()['passwordauthentication'], 'no')
 
     def test_missing_include_fails(self):
         self.main.write_text(self.main.read_text().replace(f'Include {self.dropins}/*.conf\n', ''))
@@ -291,6 +317,25 @@ class SshAuthRoleTest(unittest.TestCase):
         (self.tmp / 'timer-state').write_text('elapsed\n')
         out = self.run_role(live=True, success=False)
         self.assertIn('rollback', out)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+        self.assertTrue(cloud.exists())
+        self.assertEqual(self.effective()['passwordauthentication'], 'yes')
+
+    def test_live_rollback_firing_just_before_the_stop_is_not_success(self):
+        # spec 7.2: SubState was still waiting, then the timer fired before the stop.
+        cloud = self.cloud_init_yes()
+        (self.tmp / 'fire-on-stop').write_text('')
+        out = self.run_role(live=True, success=False)
+        self.assertIn('fired', out)
+        self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
+        self.assertTrue(cloud.exists())
+        self.assertEqual(self.effective()['passwordauthentication'], 'yes')
+
+    def test_live_rollback_service_running_at_the_stop_is_not_success(self):
+        cloud = self.cloud_init_yes()
+        (self.tmp / 'service-state').write_text('activating\n')
+        out = self.run_role(live=True, success=False)
+        self.assertIn('activating', out)
         self.assertFalse((self.dropins / '00-lolice-auth.conf').exists())
         self.assertTrue(cloud.exists())
         self.assertEqual(self.effective()['passwordauthentication'], 'yes')

@@ -34,3 +34,12 @@ sudo（NOPASSWD）、boxp のローカルパスワード、`authorized_keys`、c
 - `ansible/tests/test_verify_gpu_worker_image.py`: drop-in の検査。
 - 実機の check mode（ssh tag、読み取りのみ）: golyat-1〜3 observe で現状 password=yes の警告・予測 no、golyat-4 は pending・予測一致、CP 3 台は予測一致。
 - Lean / TLA+: 使わない（1 本道の手順と外部応答による分岐。並行は既存 Apply の直列と CP lock の前提のまま）。
+
+## golyat-2 の切替（2026-12-10）
+
+- 前提: 本人が golyat-2 の現地コンソールで boxp のローカルパスワードでログインできることを確認（2026-12-09 23:58 UTC 受領、CD-01）。直近 30 日の journal で ssh のパスワードログイン 0 件（公開鍵 144 件）。
+- 同じ PR で残る P2 を塞ぐ（spec §7.1/7.2 を先に更新）:
+  - 戻し timer の `SubState=waiting` 確認と stop の間の発火: rollback.sh が最初に印 `fired` を書き、stop 後に印が無く戻し service の `ActiveState` が `inactive` であることを要求。
+  - `sshd -T -C` の addr が実際の接続元と違う: 本体・drop-in に `Match` 行があれば冒頭で失敗（7 台とも現在は無し）。
+  - bastion / LAN 両経路の新規接続: Apply の張り直しが bastion 経由。LAN 直結は反映後に作業者が確かめて Notes に残す。
+- golyat-3・golyat-1 は変えない（本人の現地確認後に別 PR）。
