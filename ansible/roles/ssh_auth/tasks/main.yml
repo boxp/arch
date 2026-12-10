@@ -48,6 +48,28 @@
       {{ ssh_auth_dropins.files | map(attribute='path') | map('basename')
          | reject('equalto', ssh_auth_dropin_name) | select('lt', ssh_auth_dropin_name) | sort | list }}
 
+# sshd -T -C evaluates one assumed connection (user/host/addr). A Match block
+# could give a real client (bastion or LAN source address) other values, so
+# the effective check would not be trustworthy: refuse instead (spec 7.1).
+- name: Look for Match lines in the sshd configuration
+  ansible.builtin.command:
+    argv: >-
+      {{ ['grep', '-iHnE', '^[[:space:]]*Match[[:space:]]', ssh_auth_main_config]
+         + (ssh_auth_dropins.files | map(attribute='path') | sort | list) }}
+  register: ssh_auth_match_lines
+  check_mode: false
+  changed_when: false
+  failed_when: ssh_auth_match_lines.rc not in [0, 1]
+
+- name: Require no Match block
+  ansible.builtin.assert:
+    that:
+      - ssh_auth_match_lines.rc == 1
+    fail_msg: >-
+      Match lines found ({{ ssh_auth_match_lines.stdout_lines | join('; ') }}): sshd -T -C cannot
+      stand for every client then. Nothing was changed.
+    quiet: true
+
 - name: Stat the managed drop-in
   ansible.builtin.stat:
     path: "{{ ssh_auth_dropin_dir }}/{{ ssh_auth_dropin_name }}"

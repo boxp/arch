@@ -33,7 +33,7 @@
 #   (the user module replaces the list; recorded from the nodes on 2026-12-09).
 #
 # - ssh_auth (BOXP-1169): sshd authentication stage on live runs (roles/ssh_auth).
-#   observe = report the effective values only (nothing written). golyat-1..3
+#   observe = report the effective values only (nothing written). golyat-1 and 3
 #             stay here until the Owner has confirmed local console recovery
 #             with boxp's local password (policy section 12.4 item 3); switch
 #             one node per PR in the order golyat-2 -> golyat-3 -> golyat-1.
@@ -66,7 +66,7 @@ worker_nodes:
     gpu_host_tools: false
     management: existing_os
     live_static_network: false
-    ssh_auth: observe
+    ssh_auth: enforce  # Owner confirmed local console login 2026-12-09 (BOXP-1169)
     user_groups: [sudo, adm, cdrom, dip, plugdev, lxd]
   golyat-3:
     hardware: "GMKtec NucBox G3 (Intel N100), Intel I226-V onboard NIC"

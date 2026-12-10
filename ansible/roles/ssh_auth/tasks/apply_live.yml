@@ -2,7 +2,7 @@
 # Live change on a real node (policy section 12.5): keep a way back at every step.
 #   backup -> arm rollback timer -> write main lines + drop-in -> sshd -t -> reload -> fresh-connection checks
 #   -> remove obsolete drop-ins -> sshd -t -> reload -> checks again
-#   -> require the timer not to have fired -> disarm timer.
+#   -> require the timer not to have fired -> disarm timer -> require it still had not fired.
 # A failed check while the node is still reachable restores the backup at once.
 # If the node becomes unreachable the play stops and the timer restores the
 # backup after ssh_auth_rollback_delay_seconds.
@@ -115,6 +115,30 @@
       ansible.builtin.command:
         argv: ["{{ ssh_auth_systemctl }}", stop, "{{ ssh_auth_rollback_unit }}.timer"]
       changed_when: true
+
+    # The timer may fire between the SubState check and the stop. rollback.sh
+    # marks "fired" first; a running (or failed) service also means it fired.
+    - name: Look for the rollback mark after disarming
+      ansible.builtin.stat:
+        path: "{{ ssh_auth_backup_dir }}/fired"
+      register: ssh_auth_fired_mark
+
+    - name: Read the rollback service state after disarming
+      ansible.builtin.command:
+        argv: ["{{ ssh_auth_systemctl }}", show, -p, ActiveState, --value, "{{ ssh_auth_rollback_unit }}.service"]
+      register: ssh_auth_rollback_service_state
+      changed_when: false
+
+    - name: Require the rollback not to have fired before the timer was disarmed
+      ansible.builtin.assert:
+        that:
+          - not ssh_auth_fired_mark.stat.exists
+          - ssh_auth_rollback_service_state.stdout | trim == 'inactive'
+        fail_msg: >-
+          {{ ssh_auth_rollback_unit }} fired before it was disarmed
+          (mark: {{ ssh_auth_fired_mark.stat.exists }},
+          service: '{{ ssh_auth_rollback_service_state.stdout | trim }}'): the backup was (or is being) restored.
+        quiet: true
 
     - name: Record the change
       ansible.builtin.debug:
