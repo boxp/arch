@@ -96,7 +96,7 @@ large でも結果は small と同じで、反例の手数が 1〜2 手伸びる
 
 ```sh
 cd tests/codex-workspace/tla-lock-model
-./run-tlc.sh --fetch /tmp/tla                      # tla2tools.jar v1.7.4（sha256 を確認）
+./run-tlc.sh --fetch /tmp/tla                      # tla2tools.jar v1.8.0（sha256 を確認）
 JAVA=/path/to/java TLA2TOOLS_JAR=/tmp/tla/tla2tools.jar ./run-tlc.sh          # small
 JAVA=/path/to/java TLA2TOOLS_JAR=/tmp/tla/tla2tools.jar ./run-tlc.sh large    # large
 ./repro-stale-runner-commit.sh                     # bb だけ。約 15 秒

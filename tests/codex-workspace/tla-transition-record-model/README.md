@@ -66,7 +66,7 @@ codex review 12〜16 回目の指摘（書込みの間の停止 × 本人の操�
 ## 実行
 
 ```bash
-./run-tlc.sh --fetch /path/to/dir   # tla2tools.jar v1.7.4（sha256 確認）
+./run-tlc.sh --fetch /path/to/dir   # tla2tools.jar v1.8.0（sha256 確認）
 JAVA=/path/to/java TLA2TOOLS_JAR=/path/to/dir/tla2tools.jar ./run-tlc.sh small   # 約 1 分（4 workers）
 JAVA=/path/to/java TLA2TOOLS_JAR=/path/to/dir/tla2tools.jar ./run-tlc.sh large
 ```
