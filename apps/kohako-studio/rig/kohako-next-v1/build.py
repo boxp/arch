@@ -84,14 +84,30 @@ def mesh(layer):
 for target, values in [(mesh('mouth-closed'), [(0, 1), (.08, 0), (1, 0)]), (mesh('mouth-open'), [(0, 0), (.08, 1), (1, 1)])]:
     changes = [{'op': 'set', 'target': target, 'key': {'ParamMouthOpenY': v}, 'channels': {'opacity': o}} for v, o in values]
     run('keyform_apply', {'changes': changes}, 'mouth-key-' + target.replace(':', '-'), True, True)
-# 目: 閉じきる手前で上まつ毛・まつ毛の先と白目・虹彩・光を消し、段1 の閉じ線（P6a の差分）だけにする。
-# 自動の変形だけだと、つぶした上まつ毛と閉じ線が重なって太く二重の線になる。
+# 目: 半目で上まつ毛をつぶさず、形のまま閉じ線の位置まで下げる（段1 の head-proto-v2 と同じ考え方）。
+# 自動の変形は上まつ毛を縦につぶし、閉じ線も開き 0〜1 で線形に薄くなるため、半目でつぶれた帯と閉じ線が重なる。
+# 上まつ毛・まつ毛の先: 開き 0 の形を「元の形を LASH_DROP（親の変形器の正規化単位、約 23 原画 px）だけ下げた形」にする。
+# 開き 0.18 → 0.17 で閉じ線（P6a の差分）を上まつ毛の下に出し、0.155 → 0.145 で上まつ毛を消す（形が違うので、半透明で重なる幅はほぼ切替にする）。0.12 以下で白目・虹彩・光を消す。
 # 部品名は画面基準（eyeL = 画面左 = キャラの右目 = ParamEyeROpen）。
+LASH_DROP = float(os.environ.get('LASH_DROP', '0.4'))
 for side, param in (('eyeL', 'ParamEyeROpen'), ('eyeR', 'ParamEyeLOpen')):
-    for layer, on in ((side + '-lashup', .12), (side + '-lashtip', .12),
-                      (side + '-white', .08), (side + '-iris', .08), (side + '-hl', .08)):
-        changes = [{'op': 'set', 'target': mesh(layer), 'key': {param: v}, 'channels': {'opacity': o}}
-                   for v, o in [(0, 0), (on, 1), (1, 1)]]
+    for layer in (side + '-lashup', side + '-lashtip'):
+        run('keyform_apply', {'changes': [{'op': 'reset', 'target': mesh(layer), 'key': {param: 0}, 'to': 'rest'}]},
+            'eye-rest-' + layer, True, True)
+        run('rig_deform', {'changes': [{'target': mesh(layer), 'key': {param: 0},
+                                        'operations': [{'type': 'translate', 'delta': [0, LASH_DROP]}]}]},
+            'eye-drop-' + layer, True, True)
+    # 閉じ線を上まつ毛のすぐ下の描画順に移し、不透明のまま下に敷いてから上まつ毛を消す
+    # （自動では閉じ線が上まつ毛より手前で、薄い間は灰色に透ける）。
+    lash_order = run('workspace_inspect', {'scope': 'objects', 'target': mesh(side + '-lashup')},
+                     'eye-order-' + side, required=True)['static']['draw_order']
+    run('rig_edit_structure', {'edits': [{'action': 'static', 'kind': 'mesh', 'id': mesh(side + '-closed').split(':', 1)[1],
+                                          'draw_order': int(lash_order) - 5}]}, 'eye-closed-order-' + side, True, True)
+    fades = [(side + '-lashup', [(0, 0), (.145, 0), (.155, 1), (1, 1)]), (side + '-lashtip', [(0, 0), (.145, 0), (.155, 1), (1, 1)]),
+             (side + '-closed', [(0, 1), (.17, 1), (.18, 0), (1, 0)])]
+    fades += [(side + part, [(0, 0), (.12, 0), (.16, 1), (1, 1)]) for part in ('-white', '-iris', '-hl')]
+    for layer, values in fades:
+        changes = [{'op': 'set', 'target': mesh(layer), 'key': {param: v}, 'channels': {'opacity': o}} for v, o in values]
         run('keyform_apply', {'changes': changes}, 'eye-key-' + layer, True, True)
 for scope in ['parameters', 'layers', 'objects', 'physics', 'project']:
     inspect_all(scope, scope) if scope in ('layers', 'objects') else run('workspace_inspect', {'scope': scope}, scope)
