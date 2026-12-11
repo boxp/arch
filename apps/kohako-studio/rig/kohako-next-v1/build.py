@@ -5,6 +5,7 @@
 → 口の差分の不透明度キー → 保存。差分の積み重ね（v1→v11r）は使わない。
 """
 import json
+import math
 import os
 import sys
 import time
@@ -109,6 +110,46 @@ for side, param in (('eyeL', 'ParamEyeROpen'), ('eyeR', 'ParamEyeLOpen')):
     for layer, values in fades:
         changes = [{'op': 'set', 'target': mesh(layer), 'key': {param: v}, 'channels': {'opacity': o}} for v, o in values]
         run('keyform_apply', {'changes': changes}, 'eye-key-' + layer, True, True)
+# 腕の関節（方針 §6.3）。自動リグ（legacy-standard の modifier stack）の腕は ParamArm*Swing の揺れだけで関節が無く、
+# skeleton は modifier stack では組まれず、足場（rig.scaffold）は腕のメッシュを別の親へ移すのを拒む。
+# そこで modifier stack を最後まで適用して通常の内容に確定し（psd2live が適用前後で結果が同じことを検証する）、
+# 肩・肘・手首の回転デフォーマと広袖の回転を足す。角度は画面上の時計回りが正。
+# 部品名の腕はキャラクター基準（armL = キャラの左 = 画面右）。関節は段1 の腕の試作と同じ原画 px。
+stack = run('modifier_stack', {}, 'modifier-stack', required=True)
+run('modifier_apply', {'id': stack['entries'][-1]['id']}, 'modifier-apply', True, True)
+PX = 1536 / 1143  # 原画 px → キャンバス単位
+
+
+def canvas(p):
+    return [round(p[0] / PX, 2), round(p[1] / PX, 2)]
+
+
+ARMS = {
+    # side: (画面上で外へ上げる向き, 関節 [肩, 肘, 手首] の原画 px, 上腕側の部品)
+    'L': (-1, [(985, 750), (1040, 1045), (1130, 1242)], ['armL-upper', 'armL-upper-under3']),
+    'R': (1, [(575, 700), (520, 985), (408, 1238)], ['armR-upper']),
+}
+SLEEVE_CAP = float(os.environ.get('SLEEVE_CAP', '30'))  # 広袖・肩鎧は 30·tanh(上腕の角度/30) 度まで（段1 の腕の試作 v1）
+for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
+    a, b, h = f'ParamArm{side}A', f'ParamArm{side}B', f'ParamHand{side}'
+    for pid, name, lo, hi in ((a, f'Arm {side} shoulder', -30, 120), (b, f'Arm {side} elbow', 0, 140), (h, f'Hand {side} wrist', -60, 60)):
+        run('parameter_create', {'parameter_id': pid, 'name': name, 'min': lo, 'max': hi, 'default': 0}, 'param-' + pid, True, True)
+    fore, hand, sleeve = f'arm{side}-forearm', f'arm{side}-hand-open', f'arm{side}-sleeve'
+    plain = lambda layers: [mesh(x).split(':', 1)[1] for x in layers]  # noqa: E731
+    rotations = [
+        (f'RotArm{side}Shoulder', upper + [fore, hand], shoulder, a, [(-30, -30 * out), (0, 0), (120, 120 * out)]),
+        (f'RotArm{side}Sleeve', [sleeve], shoulder, a,
+         [(v, round(SLEEVE_CAP * math.tanh(v / SLEEVE_CAP) * out, 3)) for v in (-30, -15, 0, 15, 30, 45, 60, 90, 120)]),
+        (f'RotArm{side}Elbow', [fore, hand], elbow, b, [(0, 0), (140, -140 * out)]),
+        (f'RotHand{side}', [hand], wrist, h, [(-60, -60), (0, 0), (60, 60)]),
+    ]
+    for rid, layers, origin, param, keys in rotations:
+        run('canvas_rotation', {'id': rid, 'name': rid, 'meshes': plain(layers), 'add_to': 'parent_of_selected',
+                                'origin': canvas(origin)}, 'rot-' + rid, True, True)
+        run('keyform_apply', {'changes': [{'op': 'set', 'target': 'rotation:' + rid, 'key': {param: v}, 'geometry': {'angle': ang}}
+                                          for v, ang in keys]}, 'rot-key-' + rid, True, True)
+    # 肘: 見えている上腕と前腕の継ぎ目の頂点を glue でつなぐ（つながないと肘を曲げたとき継ぎ目が離れる）。
+    run('canvas_glue', {'mesh_a': plain([upper[0]])[0], 'mesh_b': plain([fore])[0], 'distance': 8}, 'glue-elbow-' + side, True, True)
 for scope in ['parameters', 'layers', 'objects', 'physics', 'project']:
     inspect_all(scope, scope) if scope in ('layers', 'objects') else run('workspace_inspect', {'scope': scope}, scope)
 run('expression_list', {}, 'expressions')
