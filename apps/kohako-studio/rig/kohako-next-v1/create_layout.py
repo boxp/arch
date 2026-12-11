@@ -62,6 +62,28 @@ def bleed(rgba, passes=PAD + 2):
     return out
 
 
+def spread(rgb, known, region, limit=400):
+    """region の中で known でない画素を、隣の known の色の平均で 1 画素ずつ塗り伸ばす。"""
+    rgb = rgb.astype(np.float64)
+    known = known.copy()
+    for _ in range(limit):
+        todo = region & ~known
+        if not todo.any():
+            break
+        acc = np.zeros_like(rgb)
+        cnt = np.zeros(known.shape)
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            k = np.roll(np.roll(known, dy, 0), dx, 1)
+            acc += np.roll(np.roll(rgb, dy, 0), dx, 1) * k[:, :, None]
+            cnt += k
+        grow = todo & (cnt > 0)
+        if not grow.any():
+            break
+        rgb[grow] = acc[grow] / cnt[grow][:, None]
+        known |= grow
+    return np.round(rgb).astype(np.uint8), known
+
+
 SEAM = 3  # 継ぎ目の重なり（原画の画素）
 
 
@@ -80,6 +102,102 @@ def load(entry):
 
 spec = json.loads((RIG / 'parts.json').read_text())
 images = [load(entry) for entry in spec['layers']]
+
+# 顔の肌の外側を髪にする: face（head-base 由来）は髪の下の頭全体（耳のふくらみ・頭頂・桜の花の下）まで
+# 肌で埋まっており、頭を回すと髪や髪飾りの外へ肌色・暗い塊が出る。中立で手前の髪・髪飾りが不透明（255）に
+# 覆い、かつ見えている顔（目・口・眉・頬など顔の細部の下を含む）から FACE_KEEP 画素より遠い所の face を、
+# 中立で髪が一番手前に見えている画素の色（髪飾りの下はまわりの髪からの塗り伸ばし）で置き換える。
+# 中立の見え方は変わらない（置き換えるのは手前が不透明な画素だけ）。
+FACE_KEEP = int(os.environ.get('FACE_KEEP', '6'))
+face_cut = face_unfilled = 0
+ids = [entry['id'] for entry in spec['layers']]
+if 'face' in ids:
+    fi = ids.index('face')
+    cover = np.zeros((SRC_H, SRC_W), bool)  # 手前の髪・髪飾りが不透明
+    hair_top = np.zeros((SRC_H, SRC_W), bool)  # 一番手前の不透明な層が髪
+    hair_rgb = np.zeros((SRC_H, SRC_W, 3), np.float64)
+    decided = np.zeros((SRC_H, SRC_W), bool)
+    for entry, a in reversed(list(zip(spec['layers'], images))[fi + 1:]):
+        if entry.get('neutral', True) is False:
+            continue
+        opaque = a[:, :, 3] == 255
+        tags = set(entry['tags'])
+        if {'hair', 'headwear'} & tags:
+            cover |= opaque
+        if 'hair' in tags:
+            take = opaque & ~decided
+            hair_top |= take
+            hair_rgb[take] = a[take, :3]
+        decided |= opaque
+    fa = images[fi][:, :, 3] > 0
+    core = fa & ~cover  # 見えている顔と顔の細部の下
+    near = core.copy()
+    for _ in range(FACE_KEEP):
+        grown = near.copy()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            grown |= np.roll(np.roll(near, dy, 0), dx, 1)
+        near = grown
+    cut = fa & cover & ~near
+    known = cut & hair_top
+    rgb, known = spread(np.where(known[:, :, None], hair_rgb, 0.0), known, cut)
+    face_img = images[fi]
+    face_img[cut & known, :3] = rgb[cut & known]
+    face_img[cut & known, 3] = 255
+    face_img[cut & ~known, 3] = 0
+    face_cut = int(cut.sum())
+    face_unfilled = int((cut & ~known).sum())
+
+# 顔の後ろの首: 首の部品は、顔に覆われた所があごの下の茶色い影の色で縦に伸ばしてあり、頭を回すと
+# あごの下に茶色の縞の帯が出る。中立で face が不透明（255）に覆う首の画素を、列ごとに「見えている首の
+# 上端から NECK_SAMPLE 画素下」の色（首の本体の色）で塗り直す。中立の見え方は変わらない。
+NECK_SAMPLE = int(os.environ.get('NECK_SAMPLE', '14'))
+neck_recolored = 0
+if 'face' in ids:
+    fi = ids.index('face')
+    face_opaque = images[fi][:, :, 3] == 255
+    necks = [a for entry, a in zip(spec['layers'][:fi], images[:fi]) if 'neck' in entry['tags']]
+    if necks:
+        # 見えている首（首の部品を重ねた色）
+        neck_rgb = np.zeros((SRC_H, SRC_W, 3), np.uint8)
+        neck_any = np.zeros((SRC_H, SRC_W), bool)
+        for a in necks:
+            m = a[:, :, 3] == 255
+            neck_rgb[m] = a[m, :3]
+            neck_any |= m
+        visible = neck_any & ~face_opaque
+        for a in necks:
+            hidden = (a[:, :, 3] > 0) & face_opaque
+            for x in np.where(hidden.any(axis=0))[0]:
+                vis = np.where(visible[:, x])[0]
+                if not len(vis):
+                    continue
+                top = int(vis.min())
+                sy = int(vis[min(NECK_SAMPLE, len(vis) - 1)])
+                rows = np.where(hidden[:, x])[0]
+                rows = rows[rows < top]
+                a[rows, x, :3] = neck_rgb[sy, x]
+                neck_recolored += len(rows)
+
+# 顔の後ろの髪の下地（*-under の髪で face より奥のもの）: 顔に覆われた所に、あごの影や肌の色が
+# 残っていて、頭を回すとあごの横に赤茶の塊が出る。中立で face が不透明に覆う画素を、同じ部品の
+# 覆われていない画素（髪）から塗り伸ばした色にする。中立の見え方は変わらない。
+hair_under_recolored = 0
+if 'face' in ids:
+    fi = ids.index('face')
+    face_opaque = images[fi][:, :, 3] == 255
+    for entry, a in zip(spec['layers'][:fi], images[:fi]):
+        if 'hair' not in entry['tags'] or not entry['id'].endswith('-under'):
+            continue
+        present = a[:, :, 3] > 0
+        hidden = present & face_opaque
+        rgb_i = a[:, :, :3].astype(np.int32)
+        # 種は髪の色だけ（あごの縁の半透明に残る赤茶・肌の色から塗り伸ばさない）
+        seeds = present & ~face_opaque & (a[:, :, 3] == 255) & (rgb_i[:, :, 0] <= rgb_i[:, :, 2] + 4)
+        if not hidden.any() or not seeds.any():
+            continue
+        rgb, known = spread(np.where(seeds[:, :, None], a[:, :, :3], 0), seeds, hidden, limit=600)
+        a[hidden & known, :3] = rgb[hidden & known]
+        hair_under_recolored += int((hidden & known).sum())
 
 # 部品の切り口どうしが突き合わせ（重なり 0）だと、網目とテクスチャの補間で継ぎ目に背景が線状に透ける。
 # 各部品を、中立で手前の部品が不透明に覆っている所へだけ SEAM 画素広げる（中立の見え方は変わらない）。
@@ -140,5 +258,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'hair_under_recolored': hair_under_recolored}, indent=2))
 print('layers', len(layers))

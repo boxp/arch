@@ -12,6 +12,11 @@ esac
   echo 'psd2live pin mismatch' >&2
   exit 1
 }
+# 固定版に手を入れた作業ツリーでは組まない（追跡ファイルの変更・未追跡ファイルを拒否。ビルド出力は .gitignore 側）
+[ -z "$(git -C "$P2L" status --porcelain --untracked-files=normal)" ] || {
+  echo 'psd2live working tree is not clean' >&2
+  exit 1
+}
 mkdir -p "$OUT" "$GRADLE_CACHE"
 OUT=$(realpath "$OUT")
 PARTS=$(realpath -e "$PARTS")

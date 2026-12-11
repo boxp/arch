@@ -84,6 +84,15 @@ def mesh(layer):
 for target, values in [(mesh('mouth-closed'), [(0, 1), (.08, 0), (1, 0)]), (mesh('mouth-open'), [(0, 0), (.08, 1), (1, 1)])]:
     changes = [{'op': 'set', 'target': target, 'key': {'ParamMouthOpenY': v}, 'channels': {'opacity': o}} for v, o in values]
     run('keyform_apply', {'changes': changes}, 'mouth-key-' + target.replace(':', '-'), True, True)
+# 目: 閉じきる手前で上まつ毛・まつ毛の先と白目・虹彩・光を消し、段1 の閉じ線（P6a の差分）だけにする。
+# 自動の変形だけだと、つぶした上まつ毛と閉じ線が重なって太く二重の線になる。
+# 部品名は画面基準（eyeL = 画面左 = キャラの右目 = ParamEyeROpen）。
+for side, param in (('eyeL', 'ParamEyeROpen'), ('eyeR', 'ParamEyeLOpen')):
+    for layer, on in ((side + '-lashup', .12), (side + '-lashtip', .12),
+                      (side + '-white', .08), (side + '-iris', .08), (side + '-hl', .08)):
+        changes = [{'op': 'set', 'target': mesh(layer), 'key': {param: v}, 'channels': {'opacity': o}}
+                   for v, o in [(0, 0), (on, 1), (1, 1)]]
+        run('keyform_apply', {'changes': changes}, 'eye-key-' + layer, True, True)
 for scope in ['parameters', 'layers', 'objects', 'physics', 'project']:
     inspect_all(scope, scope) if scope in ('layers', 'objects') else run('workspace_inspect', {'scope': scope}, scope)
 run('expression_list', {}, 'expressions')
