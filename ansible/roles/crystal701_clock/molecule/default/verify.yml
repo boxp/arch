@@ -12,7 +12,7 @@
         path: "{{ item.path }}"
         checksum_algorithm: sha256
       loop:
-        - { path: "{{ home }}/bin/bb", sha: 248c8c4d250a3789cd92434c357d14a7f5f6658e19d769d545ce663108d80915 }
+        - { path: "{{ home }}/bin/bb", sha: 63f2bdfb33f12e15b5e1057c99fbee5bbe6a5ad73ae9be3a6fef4616a080c897 }
         - { path: "{{ home }}/bin/resvg", sha: 1fc436320a57d0a47709fc43de7b377687e0836c556708e83b79eb1a018d2304 }
         - { path: "{{ home }}/bin/ffmpeg", sha: e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99 }
         - { path: "{{ home }}/fonts/BIZUDPGothic-Bold.ttf", sha: 30eba52fc837e8b62c97d4b82e6706583149fb7294e3712dd71a655eaea80a90 }
