@@ -94,7 +94,7 @@ ssh boxp@golyat-4 'CRYSTAL701_HOME=~/crystal701 ~/crystal701/bin/bb -cp ~/crysta
 
 取得元と sha256 は role の `defaults/main.yml` に固定（違えば置かずに止まる）。
 
-- `bb` 1.13.230（linux-amd64-static）、`ffmpeg` 7.0.2（johnvansickle static、版なし URL を sha256 で固定）、`resvg` **0.49.0**（0.50.0 は GLIBC 2.43 を要し Ubuntu 24.04 で動かない。0.49.0 は 2.35 まで）。
+- `bb` 1.13.231（linux-amd64-static）、`ffmpeg` 7.0.2（johnvansickle static、版なし URL を sha256 で固定）、`resvg` **0.49.0**（0.50.0 は GLIBC 2.43 を要し Ubuntu 24.04 で動かない。0.49.0 は 2.35 まで）。
 - フォント: Rajdhani SemiBold/Bold、BIZ UDPGothic Regular/Bold（いずれも OFL、google/fonts の commit 固定）。
 
 ## 守ること
