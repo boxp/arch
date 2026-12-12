@@ -68,9 +68,7 @@ it('accepts watch turns only from the owner home with one image, and adds the tu
     await new Promise((r) => setTimeout(r, 20))
     expect(calls).toHaveLength(1)
     const input = calls[0][1] as { content: { type: string; text?: string; image_url?: { url: string } }[] }[]
-    expect(input[0].content[0].text).toBe(
-      'ヘイ、コハコ。この景色どう？\n\n【家の画面からの現在地メモ】有効な現在地なし（共有OFF）',
-    )
+    expect(input[0].content[0].text).toBe('ヘイ、コハコ。この景色どう？')
     expect(input[0].content[1].image_url?.url).toBe(`data:image/jpeg;base64,${jpeg.toString('base64')}`)
     expect(String(calls[0][3])).toContain(watchInstructions)
   } finally {
