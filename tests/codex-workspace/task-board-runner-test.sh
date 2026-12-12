@@ -869,7 +869,7 @@ test_fable_assignee_runs_via_claude() {
   assert_file_not_contains "${args_log}" 'BOXP-150'
   assert_file_contains "${prompt_log}" '^Task Board assignee/agent: fable$'
   assert_file_contains "${prompt_log}" 'Fable routing policy'
-  assert_file_contains "${prompt_log}" 'gpt-6-astra'
+  assert_file_contains "${prompt_log}" 'gpt-6.3-astra'
   assert_file_contains "${prompt_log}" 'codex-astra'
   assert_file_contains "${prompt_log}" 'Delegate long investigation, implementation, file editing, and test execution to Codex'
   assert_file_contains "${prompt_log}" 'If delegation is unavailable, report blocked'
@@ -3311,7 +3311,7 @@ test_assignee_model_routing() {
 
 test_assignee_model_tick_routing() {
   local tmp vault state bin args_log assignee expected_model
-  local pairs=("codex:gpt-6.1-terra" "codex-sol:gpt-6.2-sol" "codex-full:gpt-6.2-sol" "codex-terra:gpt-6.1-terra" "codex-mini:gpt-5.6-luna" "codex-astra:gpt-6-astra")
+  local pairs=("codex:gpt-6.1-terra" "codex-sol:gpt-6.2-sol" "codex-full:gpt-6.2-sol" "codex-terra:gpt-6.1-terra" "codex-mini:gpt-5.6-luna" "codex-astra:gpt-6.3-astra")
   for pair in "${pairs[@]}"; do
     assignee="${pair%%:*}"
     expected_model="${pair##*:}"
@@ -3340,9 +3340,9 @@ test_assignee_reasoning_tick_routing() {
     "codex-sol-xhigh:gpt-6.2-sol:xhigh"
     "codex-terra-high:gpt-6.1-terra:high"
     "codex-mini-xhigh:gpt-5.6-luna:xhigh"
-    "codex-astra-low:gpt-6-astra:low"
-    "codex-astra-medium:gpt-6-astra:medium"
-    "codex-astra-high:gpt-6-astra:high"
+    "codex-astra-low:gpt-6.3-astra:low"
+    "codex-astra-medium:gpt-6.3-astra:medium"
+    "codex-astra-high:gpt-6.3-astra:high"
   )
   for pair in "${pairs[@]}"; do
     IFS=: read -r assignee expected_model level <<<"${pair}"
@@ -3404,11 +3404,11 @@ test_codex_astra_assignee_includes_delegation_policy() {
     assert_file_contains "${prompt_log}" "^Task Board assignee/agent: ${assignee}$"
     assert_file_contains "${prompt_log}" 'Highest-capability model routing policy'
     assert_file_contains "${prompt_log}" 'You are the '"${assignee}"' top-tier entry point'
-    assert_file_contains "${prompt_log}" 'gpt-6-astra'
+    assert_file_contains "${prompt_log}" 'gpt-6.3-astra'
     assert_file_contains "${prompt_log}" 'Aggressively delegate to lower-cost models'
     assert_file_contains "${prompt_log}" 'If delegation is unavailable, report blocked'
     assert_file_contains "${prompt_log}" 'Do not fall back to another API key'
-    assert_file_contains "${args_log}" "exec.*--model gpt-6-astra"
+    assert_file_contains "${args_log}" "exec.*--model gpt-6.3-astra"
     assert_file_contains "${vault}/Boards/Task Board.md" '\[\[Tickets/BOXP-160\|BOXP-160: codex-astra\]\].*status::done'
     assert_file_contains "${vault}/Tickets/BOXP-160.md" '^status: done$'
     summary="$(find "${state}/runs/BOXP-160" -name summary.edn -print | sort | tail -n 1)"

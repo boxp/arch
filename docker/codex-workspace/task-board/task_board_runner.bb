@@ -30,17 +30,17 @@
 (def default-vault "/home/boxp/Documents/obsidian-headless/BOXP")
 (def default-root "/home/boxp/.codex-task-board")
 (def assignee->model
-  ;; Model performance order: gpt-6-astra > gpt-6.2-sol > gpt-6.1-terra > gpt-5.6-luna.
+  ;; Model performance order: gpt-6.3-astra > gpt-6.2-sol > gpt-6.1-terra > gpt-5.6-luna.
   ;; codex (default) / codex-terra route to GPT-6.1 Terra, the cost-efficient default.
   ;; codex-sol / codex-full route to gpt-6.2-sol (GPT-6.2 Sol, BOXP-881; rollback target gpt-6.1-sol; complex tasks only).
   ;; codex-mini routes to Luna (lightweight tier).
-  ;; codex-astra routes to gpt-6-astra (GPT-6 generation, most capable, highest cost).
+  ;; codex-astra routes to gpt-6.3-astra (GPT-6.3 Astra, BOXP-1213; needs codex-cli >= 0.177; rollback target gpt-6-astra; most capable, highest cost).
   {"codex"       "gpt-6.1-terra"
    "codex-sol"   "gpt-6.2-sol"
    "codex-full"  "gpt-6.2-sol"
    "codex-terra" "gpt-6.1-terra"
    "codex-mini"  "gpt-5.6-luna"
-   "codex-astra" "gpt-6-astra"})
+   "codex-astra" "gpt-6.3-astra"})
 
 (def reasoning-levels #{"minimal" "low" "medium" "high" "xhigh"})
 
@@ -48,7 +48,7 @@
 ;; authenticated control/writer gates; no environment value can enable it here.
 (defn autonomy-v2-enabled? [] false)
 
-;; gpt-6-astra supports only low/medium/high reasoning efforts.
+;; codex-astra (gpt-6.3-astra) is kept to only low/medium/high reasoning efforts.
 (def astra-reasoning-levels #{"low" "medium" "high"})
 
 ;; gpt-6.2-sol (like gpt-6.1-sol) has no minimal effort; runner exposes low/medium/high/xhigh.
@@ -3488,7 +3488,7 @@
        "- Minimize fable token and limit consumption. Keep your own work focused on short judgment, routing, review perspective, and concise direction.\n"
        (if (delegation-optional-for? "fable")
          optional-delegation-policy-line
-         (str "- Delegate long investigation, implementation, file editing, and test execution to Codex whenever practical. If no explicit Codex model is supplied, use the default Codex route: gpt-6.1-terra (cost-efficient), unless CODEX_TASK_BOARD_MODEL overrides it. Reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity tasks. Reserve gpt-6-astra (via codex-astra assignee) for the most demanding tasks requiring the highest capability. Use the prepared workspace and repository worktrees from this prompt.\n"
+         (str "- Delegate long investigation, implementation, file editing, and test execution to Codex whenever practical. If no explicit Codex model is supplied, use the default Codex route: gpt-6.1-terra (cost-efficient), unless CODEX_TASK_BOARD_MODEL overrides it. Reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity tasks. Reserve gpt-6.3-astra (via codex-astra assignee) for the most demanding tasks requiring the highest capability. Use the prepared workspace and repository worktrees from this prompt.\n"
               "- If delegation is unavailable, report blocked. Do not fall back to another API key.\n"))
        "- If Codex is delegated work, preserve the Task Board runner contract: include a concise delegated-work summary in your final response and end with exactly one TASK_BOARD_RESULT marker that the runner can parse.\n"
        "- For repository changes, make sure a GitHub PR URL is included before returning TASK_BOARD_RESULT: continue. If no repository changes were made, include TASK_BOARD_REVIEW_PR: none.\n"
@@ -3500,7 +3500,7 @@
        (when (delegation-optional-for? agent)
          optional-delegation-policy-line)
        (when (and (contains? #{"claude-fable" "claude-opus"} agent) (not (delegation-optional-for? agent)))
-         (str "- Delegate independent investigation, implementation, file editing, and test execution to Codex whenever practical. Use the default Codex route (gpt-6.1-terra, unless CODEX_TASK_BOARD_MODEL overrides it); reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity work and gpt-6-astra for the most demanding work. Retain final judgment and verify delegated results.\n"
+         (str "- Delegate independent investigation, implementation, file editing, and test execution to Codex whenever practical. Use the default Codex route (gpt-6.1-terra, unless CODEX_TASK_BOARD_MODEL overrides it); reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity work and gpt-6.3-astra for the most demanding work. Retain final judgment and verify delegated results.\n"
               "- If delegation is unavailable, report blocked. Do not fall back to another API key.\n"))
        "- Preserve the Task Board runner contract: include a concise work summary in your final response and end with exactly one TASK_BOARD_RESULT marker that the runner can parse.\n"
        "- For repository changes, make sure a GitHub PR URL is included before returning TASK_BOARD_RESULT: continue. If no repository changes were made, include TASK_BOARD_REVIEW_PR: none.\n\n"))
@@ -3702,9 +3702,9 @@
 
 (defn codex-astra-policy-prompt [agent]
   (str "Highest-capability model routing policy:\n"
-       "- You are the " agent " top-tier entry point for this Task Board run. You run on gpt-6-astra, the most capable and highest-cost model available.\n"
+       "- You are the " agent " top-tier entry point for this Task Board run. You run on gpt-6.3-astra, the most capable and highest-cost model available.\n"
        "- Reserve your own compute for the most demanding subtasks: complex reasoning, cross-cutting architectural decisions, synthesis of ambiguous requirements, and final acceptance checks.\n"
-       "- Aggressively delegate to lower-cost models for any work that does not require gpt-6-astra capability. Use the delegation helper for implementation and investigation.\n"
+       "- Aggressively delegate to lower-cost models for any work that does not require gpt-6.3-astra capability. Use the delegation helper for implementation and investigation.\n"
        "- Do NOT delegate: tasks requiring your full reasoning capacity, tasks with shared context that cannot be serialized, and final quality judgments.\n"
        "- If delegation fails, follow the Delegation contract. Do not escalate or use recursive delegation.\n"
        "- If delegation is unavailable, report blocked. Do not fall back to another API key.\n"
@@ -18873,7 +18873,7 @@
     ;; Route additions or model changes require an explicit delegation-policy review.
     (when-not (= assignee->model {"codex" "gpt-6.1-terra" "codex-terra" "gpt-6.1-terra"
                                   "codex-sol" "gpt-6.2-sol" "codex-full" "gpt-6.2-sol"
-                                  "codex-mini" "gpt-5.6-luna" "codex-astra" "gpt-6-astra"})
+                                  "codex-mini" "gpt-5.6-luna" "codex-astra" "gpt-6.3-astra"})
       (swap! failures conj "review delegation policy for changed Codex routes"))
     ;; BOXP-881: the delegation helper accepts the same Sol model as codex-sol.
     (when-not (str/includes? (slurp delegation-helper) (str "SOL_MODEL = '" (get assignee->model "codex-sol") "'"))
@@ -19000,7 +19000,7 @@
         (println "FAIL: legacy fable must remain separate from explicit Claude model mappings")
         (swap! failures conj "legacy fable route")))
 
-    (doseq [[assignee expected-model] [["codex-astra" "gpt-6-astra"]
+    (doseq [[assignee expected-model] [["codex-astra" "gpt-6.3-astra"]
                                        ["codex"       "gpt-6.1-terra"]
                                        ["codex-sol"   "gpt-6.2-sol"]
                                        ["codex-full"  "gpt-6.2-sol"]
