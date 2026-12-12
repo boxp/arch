@@ -2,3 +2,5 @@
 **/dist/
 **/*.tsbuildinfo
 **/.mutator/
+# BOXP-1179: 次世代モデルは本人限定（方針 BOXP-1177 §9）。公開リポジトリに入れない。手元の確認用に置いても追跡しない
+web/public/kohako/live2d/kohako/kohako-next-*.p2lrt

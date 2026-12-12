@@ -1,17 +1,24 @@
-import { LATEST_MODEL_ID, lostPrototypes, modelFor, normalizeModelId, rigModels } from './model'
+import {
+  LATEST_MODEL_ID,
+  isFullBodyModel,
+  lostPrototypes,
+  modelFor,
+  normalizeModelId,
+  selectorRigModels,
+} from './model'
 
 export function setupSelector(container: HTMLElement, includeSample: boolean): boolean {
   const params = new URLSearchParams(location.search)
   const id = normalizeModelId(params.get('model'))
   const lost = lostPrototypes.find((p) => p.id === id)
   const model = modelFor(location.search)
-  document.body.classList.toggle('full-model', model.id.startsWith('kohako-full-') && !lost)
+  document.body.classList.toggle('full-model', isFullBodyModel(model) && !lost)
   const select = document.createElement('select')
   select.id = 'model-select'
   const label = document.createElement('label')
   label.htmlFor = select.id
   label.textContent = '試作の選択 '
-  const all = [...rigModels.filter((m) => includeSample || m.id !== 'sample'), ...lostPrototypes]
+  const all = [...selectorRigModels(model.id).filter((m) => includeSample || m.id !== 'sample'), ...lostPrototypes]
   all.sort((a, b) => {
     const number = (id: string) => {
       if (id === 'kohako') return 0
@@ -37,7 +44,7 @@ export function setupSelector(container: HTMLElement, includeSample: boolean): b
   const selected = lost ?? (includeSample || model.id !== 'sample' ? model : modelFor(''))
   details.textContent = `${select.selectedOptions[0]?.textContent} — ${selected.evaluation}。問題: ${selected.problems} 最新の試作は ${LATEST_MODEL_ID.replace('kohako-', '')}（担当評価は選択欄を参照）です。`
   container.append(label, select, details)
-  if (model.id.startsWith('kohako-full-') && !lost) {
+  if (isFullBodyModel(model) && !lost) {
     const frameLabel = document.createElement('label')
     frameLabel.textContent = '表示: '
     const frame = document.createElement('select')

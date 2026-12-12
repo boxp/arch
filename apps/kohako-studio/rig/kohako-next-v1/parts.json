@@ -1,0 +1,874 @@
+{
+ "name": "kohako-next-v1",
+ "source": "BOXP-1179 stage1 parts-v15/m1 (Neon BOXP-1195 合格)",
+ "layers": [
+  {
+   "id": "floor-shadow",
+   "file": "parts/floor-shadow.png",
+   "tags": [
+    "object"
+   ]
+  },
+  {
+   "id": "hair-bridge",
+   "derive": "head-bridge",
+   "tags": [
+    "neck"
+   ]
+  },
+  {
+   "id": "hairR-under",
+   "file": "parts/hairR-under.png",
+   "tags": [
+    "hair",
+    "back",
+    "left"
+   ]
+  },
+  {
+   "id": "hairR-back",
+   "file": "parts/hairR-back.png",
+   "tags": [
+    "hair",
+    "back",
+    "left"
+   ]
+  },
+  {
+   "id": "hairR-back-under3",
+   "file": "parts/hairR-back-under3.png",
+   "tags": [
+    "hair",
+    "back",
+    "left"
+   ]
+  },
+  {
+   "id": "hairSR-rest",
+   "file": "parts/hairSR-rest.png",
+   "tags": [
+    "hair",
+    "back",
+    "left"
+   ]
+  },
+  {
+   "id": "hairSR-rest-under3",
+   "file": "parts/hairSR-rest-under3.png",
+   "tags": [
+    "hair",
+    "back",
+    "left"
+   ]
+  },
+  {
+   "id": "hairSL-back",
+   "file": "parts/hairSL-back.png",
+   "tags": [
+    "hair",
+    "back",
+    "right"
+   ]
+  },
+  {
+   "id": "hairSL-back-under3",
+   "file": "parts/hairSL-back-under3.png",
+   "tags": [
+    "hair",
+    "back",
+    "right"
+   ]
+  },
+  {
+   "id": "coat-back",
+   "file": "parts/coat-back.png",
+   "tags": [
+    "bottom"
+   ]
+  },
+  {
+   "id": "legL-thigh",
+   "file": "parts/legL-thigh.png",
+   "tags": [
+    "leg",
+    "right"
+   ]
+  },
+  {
+   "id": "legL-thigh-under3",
+   "file": "parts/legL-thigh-under3.png",
+   "tags": [
+    "leg",
+    "right"
+   ]
+  },
+  {
+   "id": "legL-foot",
+   "file": "parts/legL-foot.png",
+   "tags": [
+    "foot",
+    "right"
+   ]
+  },
+  {
+   "id": "legL-foot-under3",
+   "file": "parts/legL-foot-under3.png",
+   "tags": [
+    "foot",
+    "right"
+   ]
+  },
+  {
+   "id": "legL-shin",
+   "file": "parts/legL-shin.png",
+   "tags": [
+    "leg",
+    "right"
+   ]
+  },
+  {
+   "id": "legR-thigh",
+   "file": "parts/legR-thigh.png",
+   "tags": [
+    "leg",
+    "left"
+   ]
+  },
+  {
+   "id": "legR-thigh-under3",
+   "file": "parts/legR-thigh-under3.png",
+   "tags": [
+    "leg",
+    "left"
+   ]
+  },
+  {
+   "id": "legR-foot",
+   "file": "parts/legR-foot.png",
+   "tags": [
+    "foot",
+    "left"
+   ]
+  },
+  {
+   "id": "legR-foot-under3",
+   "file": "parts/legR-foot-under3.png",
+   "tags": [
+    "foot",
+    "left"
+   ]
+  },
+  {
+   "id": "legR-shin",
+   "file": "parts/legR-shin.png",
+   "tags": [
+    "leg",
+    "left"
+   ]
+  },
+  {
+   "id": "bodysuit",
+   "file": "parts/bodysuit.png",
+   "tags": [
+    "top"
+   ]
+  },
+  {
+   "id": "bodysuit-under3",
+   "file": "parts/bodysuit-under3.png",
+   "tags": [
+    "top"
+   ]
+  },
+  {
+   "id": "neck",
+   "file": "parts/neck.png",
+   "tags": [
+    "neck"
+   ]
+  },
+  {
+   "id": "neck-under3",
+   "file": "parts/neck-under3.png",
+   "tags": [
+    "neck"
+   ]
+  },
+  {
+   "id": "torso",
+   "file": "parts/torso.png",
+   "tags": [
+    "top"
+   ]
+  },
+  {
+   "id": "torso-under3",
+   "file": "parts/torso-under3.png",
+   "tags": [
+    "top"
+   ]
+  },
+  {
+   "id": "coatL",
+   "file": "parts/coatL.png",
+   "tags": [
+    "bottom",
+    "right"
+   ]
+  },
+  {
+   "id": "coatR",
+   "file": "parts/coatR.png",
+   "tags": [
+    "bottom",
+    "left"
+   ]
+  },
+  {
+   "id": "armL-under",
+   "file": "parts/armL-under.png",
+   "tags": [
+    "hair",
+    "back",
+    "left"
+   ]
+  },
+  {
+   "id": "armL-upper",
+   "file": "parts/armL-upper.png",
+   "tags": [
+    "arm",
+    "left"
+   ]
+  },
+  {
+   "id": "armL-upper-under3",
+   "file": "parts/armL-upper-under3.png",
+   "tags": [
+    "arm",
+    "left"
+   ]
+  },
+  {
+   "id": "armL-upper-fill",
+   "derive": "upper-fill",
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armL-sleeve",
+   "file": "parts/armL-sleeve.png",
+   "tags": [
+    "arm",
+    "left"
+   ]
+  },
+  {
+   "id": "armL-hand-open",
+   "file": "parts/armL-hand-open.png",
+   "tags": [
+    "arm",
+    "left"
+   ]
+  },
+  {
+   "id": "armL-hand-half",
+   "file": "parts/armL-hand-open.png",
+   "replace": {
+    "file": "diff/armL-hand-half.png",
+    "box": [
+     1137,
+     1283,
+     158,
+     173
+    ]
+   },
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armL-hand-fist",
+   "file": "parts/armL-hand-open.png",
+   "replace": {
+    "file": "diff/armL-hand-fist.png",
+    "box": [
+     1060,
+     1230,
+     280,
+     300
+    ]
+   },
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armL-hand-point",
+   "file": "parts/armL-hand-open.png",
+   "replace": {
+    "file": "diff/armL-hand-point.png",
+    "box": [
+     1060,
+     1230,
+     280,
+     300
+    ]
+   },
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armL-forearm",
+   "file": "parts/armL-forearm.png",
+   "tags": [
+    "arm",
+    "left"
+   ]
+  },
+  {
+   "id": "armR-under",
+   "file": "parts/armR-under.png",
+   "tags": [
+    "hair",
+    "back",
+    "right"
+   ]
+  },
+  {
+   "id": "head-under",
+   "file": "parts/head-under.png",
+   "tags": [
+    "hair",
+    "back"
+   ]
+  },
+  {
+   "id": "braid-under",
+   "file": "parts/braid-under.png",
+   "tags": [
+    "top"
+   ]
+  },
+  {
+   "id": "face",
+   "files": [
+    "parts/head-base.png",
+    "parts/head-face.png",
+    "parts/eye-lidskin.png",
+    "parts/mouth-skin.png",
+    "parts/eyeL-lid.png",
+    "parts/eyeR-lid.png"
+   ],
+   "tags": [
+    "face"
+   ]
+  },
+  {
+   "id": "cheek-blush",
+   "file": "parts/cheek-blush.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "role": "blush"
+  },
+  {
+   "id": "cheek-blush-strong",
+   "derive": "cheek-strong",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeL-white",
+   "file": "parts/eyeL-white.png",
+   "tags": [
+    "eye",
+    "white",
+    "right"
+   ]
+  },
+  {
+   "id": "eyeL-iris",
+   "file": "parts/eyeL-iris.png",
+   "tags": [
+    "eye",
+    "iris",
+    "right"
+   ]
+  },
+  {
+   "id": "eyeL-iris-surprise",
+   "file": "diff/eyeL-surprise-iris.png",
+   "tags": [
+    "eye",
+    "iris",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeL-hl",
+   "file": "parts/eyeL-hl.png",
+   "tags": [
+    "eye",
+    "iris",
+    "right"
+   ],
+   "role": "highlight"
+  },
+  {
+   "id": "eyeL-lashlo",
+   "file": "parts/eyeL-lashlo.png",
+   "tags": [
+    "eye",
+    "lash",
+    "right"
+   ],
+   "role": "lower"
+  },
+  {
+   "id": "eyeL-lashup",
+   "file": "parts/eyeL-lashup.png",
+   "tags": [
+    "eye",
+    "lash",
+    "right"
+   ]
+  },
+  {
+   "id": "eyeL-lashup-surprise",
+   "file": "diff/eyeL-surprise-lashup.png",
+   "tags": [
+    "eye",
+    "lash",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeL-closed",
+   "file": "diff/eyeL-closed-line.png",
+   "tags": [
+    "eye",
+    "closed",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeL-smile",
+   "file": "diff/eyeL-smile-line.png",
+   "tags": [
+    "eye",
+    "closed",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeR-white",
+   "file": "parts/eyeR-white.png",
+   "tags": [
+    "eye",
+    "white",
+    "left"
+   ]
+  },
+  {
+   "id": "eyeR-iris",
+   "file": "parts/eyeR-iris.png",
+   "tags": [
+    "eye",
+    "iris",
+    "left"
+   ]
+  },
+  {
+   "id": "eyeR-iris-surprise",
+   "file": "diff/eyeR-surprise-iris.png",
+   "tags": [
+    "eye",
+    "iris",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeR-hl",
+   "file": "parts/eyeR-hl.png",
+   "tags": [
+    "eye",
+    "iris",
+    "left"
+   ],
+   "role": "highlight"
+  },
+  {
+   "id": "eyeR-lashlo",
+   "file": "parts/eyeR-lashlo.png",
+   "tags": [
+    "eye",
+    "lash",
+    "left"
+   ],
+   "role": "lower"
+  },
+  {
+   "id": "eyeR-lashup",
+   "file": "parts/eyeR-lashup.png",
+   "tags": [
+    "eye",
+    "lash",
+    "left"
+   ]
+  },
+  {
+   "id": "eyeR-lashup-surprise",
+   "file": "diff/eyeR-surprise-lashup.png",
+   "tags": [
+    "eye",
+    "lash",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeR-closed",
+   "file": "diff/eyeR-closed-line.png",
+   "tags": [
+    "eye",
+    "closed",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeR-smile",
+   "file": "diff/eyeR-smile-line.png",
+   "tags": [
+    "eye",
+    "closed",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-closed",
+   "file": "parts/mouth-closed.png",
+   "tags": [
+    "face",
+    "detail"
+   ]
+  },
+  {
+   "id": "mouth-open",
+   "file": "diff/mouth-a.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-a25",
+   "file": "diff/mouth-a25.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-a50",
+   "file": "diff/mouth-a50.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-i",
+   "file": "diff/mouth-i.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-u",
+   "file": "diff/mouth-u.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-e",
+   "file": "diff/mouth-e.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-o",
+   "file": "diff/mouth-o.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-flat",
+   "file": "diff/mouth-flat.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-frown",
+   "file": "diff/mouth-frown.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "hair-back",
+   "file": "parts/hair-back.png",
+   "tags": [
+    "hair",
+    "back"
+   ]
+  },
+  {
+   "id": "hair-back-under3",
+   "file": "parts/hair-back-under3.png",
+   "tags": [
+    "hair",
+    "back"
+   ]
+  },
+  {
+   "id": "hair-sideL",
+   "file": "parts/hair-sideL.png",
+   "tags": [
+    "hair",
+    "front",
+    "right"
+   ],
+   "role": "side"
+  },
+  {
+   "id": "eyeL-lashtip",
+   "file": "parts/eyeL-lashtip.png",
+   "tags": [
+    "eye",
+    "lash",
+    "right"
+   ]
+  },
+  {
+   "id": "hair-sideR",
+   "file": "parts/hair-sideR.png",
+   "tags": [
+    "hair",
+    "front",
+    "left"
+   ],
+   "role": "side"
+  },
+  {
+   "id": "eyeR-lashtip",
+   "file": "parts/eyeR-lashtip.png",
+   "tags": [
+    "eye",
+    "lash",
+    "left"
+   ]
+  },
+  {
+   "id": "hair-fringe",
+   "file": "parts/hair-fringe.png",
+   "tags": [
+    "hair",
+    "front"
+   ]
+  },
+  {
+   "id": "browL",
+   "file": "parts/browL.png",
+   "tags": [
+    "brow",
+    "right"
+   ]
+  },
+  {
+   "id": "browR",
+   "file": "parts/browR.png",
+   "tags": [
+    "brow",
+    "left"
+   ]
+  },
+  {
+   "id": "sakura-tassel-under",
+   "file": "parts/sakura-tassel-under.png",
+   "tags": [
+    "headwear"
+   ]
+  },
+  {
+   "id": "sakura-tassel",
+   "file": "parts/sakura-tassel.png",
+   "tags": [
+    "headwear"
+   ],
+   "role": "pendant"
+  },
+  {
+   "id": "sakura-flower",
+   "file": "parts/sakura-flower.png",
+   "tags": [
+    "headwear"
+   ]
+  },
+  {
+   "id": "armR-upper",
+   "file": "parts/armR-upper.png",
+   "tags": [
+    "arm",
+    "right"
+   ]
+  },
+  {
+   "id": "armR-upper-fill",
+   "derive": "upper-fill",
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armR-sleeve",
+   "file": "parts/armR-sleeve.png",
+   "tags": [
+    "arm",
+    "right"
+   ]
+  },
+  {
+   "id": "armR-hand-open",
+   "file": "parts/armR-hand-open.png",
+   "tags": [
+    "arm",
+    "right"
+   ]
+  },
+  {
+   "id": "armR-hand-half",
+   "file": "parts/armR-hand-open.png",
+   "replace": {
+    "file": "diff/armR-hand-half.png",
+    "box": [
+     243,
+     1286,
+     148,
+     170
+    ]
+   },
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armR-hand-fist",
+   "file": "parts/armR-hand-open.png",
+   "replace": {
+    "file": "diff/armR-hand-fist.png",
+    "box": [
+     200,
+     1230,
+     260,
+     300
+    ]
+   },
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armR-hand-point",
+   "file": "parts/armR-hand-open.png",
+   "replace": {
+    "file": "diff/armR-hand-point.png",
+    "box": [
+     200,
+     1230,
+     260,
+     300
+    ]
+   },
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armR-forearm",
+   "file": "parts/armR-forearm.png",
+   "tags": [
+    "arm",
+    "right"
+   ]
+  },
+  {
+   "id": "braidL",
+   "file": "parts/braidL.png",
+   "tags": [
+    "hair",
+    "back",
+    "right"
+   ],
+   "role": "braid"
+  },
+  {
+   "id": "braidR",
+   "file": "parts/braidR.png",
+   "tags": [
+    "hair",
+    "back",
+    "left"
+   ],
+   "role": "braid"
+  }
+ ]
+}
