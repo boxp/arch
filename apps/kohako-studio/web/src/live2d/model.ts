@@ -74,6 +74,7 @@ export class FrameMeter {
 }
 
 export type RigModelId =
+  | 'kohako-next-v1'
   | 'kohako-full-v11r'
   | 'kohako-full-v11q'
   | 'kohako-full-v11p'
@@ -161,12 +162,30 @@ export type RigModel = {
   clipNames?: Readonly<Record<string, string>>
   skipSmallMouth?: boolean
   noExpressions?: boolean
+  /**
+   * 全身モデル（全身の枠・?frame=upper・2 倍描画）かどうか。省略時は ID が `kohako-full-` で始まるかで決める（BOXP-1179 段2、方針 §6.3）。
+   */
+  fullBody?: boolean
   status: 'candidate' | 'latest' | 'previous-latest' | 'old' | 'rejected'
   evaluation: string
   problems: string
 }
 
 export const rigModels: readonly RigModel[] = [
+  {
+    id: 'kohako-next-v1',
+    label: '次世代 next-v1（比較候補・制作中）',
+    name: '次世代 next-v1',
+    rig: '../kohako/kohako-next-v1.p2lrt',
+    fullBody: true,
+    status: 'candidate',
+    evaluation:
+      '次世代モデルの制作中の候補（BOXP-1179 段2 のリグ）。段1 で監修に合格した部品一式から 1 回で組んだ版。演技層（腕の切替・着座・補修）は未移植で、通常版の動きとは比べられない。本人の受入前',
+    problems:
+      '段2 のリグの途中版です。髪の房ごとの物理は未実装、頭を傾けると首の脇に小さな透けが残ります。家の演技（腕の切替・着座・照れなど）はまだこの版に移していません。実機 GPU での見え方は未確認です。',
+    notice: '既存の原画から作った部品の検証用試作です（新しい画像生成は使っていません）。',
+    credits: 'コハコ: Owner のオリジナルキャラクター。',
+  },
   {
     id: 'kohako-full-v11r',
     label: '全身 v11r',
@@ -1399,6 +1418,11 @@ export const KOHAKO_LOOK_SCALE = 0.3
 export function lookFor(model: RigModel, x: number, y: number): [number, number] {
   const s = model.id === 'sample' ? 1 : KOHAKO_LOOK_SCALE
   return [x * s, y * s]
+}
+
+/** 全身モデルか。モデルの設定 `fullBody` を優先し、無ければ ID が `kohako-full-` で始まるかで決める。 */
+export function isFullBodyModel(model: Pick<RigModel, 'id' | 'fullBody'>): boolean {
+  return model.fullBody ?? model.id.startsWith('kohako-full-')
 }
 
 /** `?model=` の値をモデル ID に直す（`kohako-v0` は v0 の別名）。 */

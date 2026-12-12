@@ -12,7 +12,9 @@ import {
   modelStatus,
   poseFor,
   lostPrototypes,
+  isFullBodyModel,
   rigModels,
+  type RigModel,
   rigStates,
   speechMouth,
 } from './model'
@@ -354,4 +356,32 @@ it('full-v11j keeps eyes open by not applying expressions, other models unchange
   expect(modelFor('?model=kohako-full-v11j').noExpressions).toBe(true)
   expect(modelFor('?model=kohako-full-v11g').noExpressions).toBeUndefined()
   expect(LATEST_MODEL_ID).toBe('kohako-full-v11r')
+})
+
+describe('全身モデルの判定をモデルの設定で持つ（BOXP-1179 段2、方針 §6.3）', () => {
+  it('次世代 kohako-next-v1 は候補として明示選択でき、既定は v11r のまま', () => {
+    const next = modelFor('?model=kohako-next-v1')
+    expect(next.id).toBe('kohako-next-v1')
+    expect(next.status).toBe('candidate')
+    expect(next.rig).toBe('../kohako/kohako-next-v1.p2lrt')
+    expect(modelFor('').id).toBe('kohako-full-v11r')
+    expect(LATEST_MODEL_ID).toBe('kohako-full-v11r')
+  })
+
+  it('設定 fullBody があればその値、無ければ ID の頭 kohako-full- で決める', () => {
+    expect(isFullBodyModel(modelFor('?model=kohako-next-v1'))).toBe(true)
+    expect(isFullBodyModel(modelFor('?model=kohako-full-v8'))).toBe(true)
+    expect(isFullBodyModel(modelFor(''))).toBe(true)
+    expect(isFullBodyModel(modelFor('?model=kohako-v45'))).toBe(false)
+    expect(isFullBodyModel(modelFor('?model=sample'))).toBe(false)
+    expect(isFullBodyModel({ id: 'kohako-full-x', fullBody: false } as unknown as RigModel)).toBe(false)
+    expect(isFullBodyModel({ id: 'kohako-x', fullBody: true } as unknown as RigModel)).toBe(true)
+  })
+
+  it('上半身の枠は全身モデルの判定に従う（次世代でも ?frame=upper が効く）', () => {
+    expect(frameFor(modelFor('?model=kohako-next-v1'), '?frame=upper')).toBe('upper')
+    expect(frameFor(modelFor('?model=kohako-next-v1'), '')).toBe('full')
+    expect(frameFor(modelFor('?model=kohako-v45'), '?frame=upper')).toBe('full')
+    expect(frameFor({ id: 'kohako-full-x', fullBody: false } as unknown as RigModel, '?frame=upper')).toBe('full')
+  })
 })

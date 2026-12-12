@@ -62,4 +62,8 @@ GRADLE_CACHE=/path/to/gradle-cache \
 - 半目の切替の幅（開き 0.149〜0.151）では上まつ毛が半透明で灰色に見える。頭 -30 で耳の前に平らな紺の小片。
 - 腕: 上腕のカプセルは陰影が平らな暗い色のまま（縁と穴は直した）。手首 ±60 で袖口と手の継ぎ目が見える。手の形の切替の幅（整数 ±0.45〜0.55）では 2 つの手が半透明で重なる。
 - 髪の房ごとの物理。
-- `rigModels` への `candidate` 登録（`LATEST_MODEL_ID` は `kohako-full-v11r` のまま）。
+- 演技層（腕の切替・着座・補修・mipmap）の移植は段3。
+
+## 家・Studio での表示
+
+`web/public/kohako/live2d/kohako/kohako-next-v1.p2lrt` に置き、`rigModels` に `candidate`・`fullBody: true` で登録している（`LATEST_MODEL_ID` は `kohako-full-v11r` のまま）。`?model=kohako-next-v1` を付けたときだけ読まれる。全身の枠・`?frame=upper`・2 倍描画はモデルの設定 `fullBody` で決める（仕様: vault `Projects/kohako-openamika-ui/nextgen/rig-model-registry-spec.md`）。演技層は v11r 専用の道を通らないので、v11r 用の補修は掛からない。
