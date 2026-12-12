@@ -74,6 +74,7 @@ export class FrameMeter {
 }
 
 export type RigModelId =
+  | 'kohako-next-v1'
   | 'kohako-full-v11r'
   | 'kohako-full-v11q'
   | 'kohako-full-v11p'
@@ -161,12 +162,35 @@ export type RigModel = {
   clipNames?: Readonly<Record<string, string>>
   skipSmallMouth?: boolean
   noExpressions?: boolean
+  /**
+   * 全身モデル（全身の枠・?frame=upper・2 倍描画）かどうか。省略時は ID が `kohako-full-` で始まるかで決める（BOXP-1179 段2、方針 §6.3）。
+   */
+  fullBody?: boolean
+  /**
+   * 本人限定のモデル。ファイルは公開リポジトリに入れず（方針 BOXP-1177 §9）、試作の選択欄には選んでいるときだけ出す。
+   */
+  privateRig?: boolean
   status: 'candidate' | 'latest' | 'previous-latest' | 'old' | 'rejected'
   evaluation: string
   problems: string
 }
 
 export const rigModels: readonly RigModel[] = [
+  {
+    id: 'kohako-next-v1',
+    label: '次世代 next-v1（比較候補・制作中）',
+    name: '次世代 next-v1',
+    rig: '../kohako/kohako-next-v1.p2lrt',
+    fullBody: true,
+    privateRig: true,
+    status: 'candidate',
+    evaluation:
+      '次世代モデルの制作中の候補（BOXP-1179 段2 のリグ）。段1 で監修に合格した部品一式から 1 回で組んだ版。演技層（腕の切替・着座・補修）は未移植で、通常版の動きとは比べられない。本人の受入前',
+    problems:
+      '段2 のリグの途中版です。髪は房ごとの振り子の鎖で揺れますが、大きく揺れると三つ編みと腕の後ろの下地が見えます。頭を傾けると首の脇に小さな透けが残ります。モデルのファイルは本人限定の配り方ができるまでリポジトリに含めません。家の演技（腕の切替・着座・照れなど）はまだこの版に移していません。実機 GPU での見え方は未確認です。',
+    notice: '既存の原画から作った部品の検証用試作です（新しい画像生成は使っていません）。',
+    credits: 'コハコ: Owner のオリジナルキャラクター。',
+  },
   {
     id: 'kohako-full-v11r',
     label: '全身 v11r',
@@ -1401,12 +1425,21 @@ export function lookFor(model: RigModel, x: number, y: number): [number, number]
   return [x * s, y * s]
 }
 
+/** 全身モデルか。モデルの設定 `fullBody` を優先し、無ければ ID が `kohako-full-` で始まるかで決める。 */
+export function isFullBodyModel(model: Pick<RigModel, 'id' | 'fullBody'>): boolean {
+  return model.fullBody ?? model.id.startsWith('kohako-full-')
+}
+
 /** `?model=` の値をモデル ID に直す（`kohako-v0` は v0 の別名）。 */
 export function normalizeModelId(id: string | null): string | null {
   return id === 'kohako-v0' ? 'kohako' : id
 }
 
 /** URL の `?model=` からモデルを選ぶ。無い・不明な値なら最新の配備済み本人モデル。 */
+/** 試作の選択欄に出すモデル。本人限定のモデルは選んでいるときだけ出す。 */
+export function selectorRigModels(selectedId: string): readonly RigModel[] {
+  return rigModels.filter((m) => !m.privateRig || m.id === selectedId)
+}
 export function modelFor(search: string): RigModel {
   const id = normalizeModelId(new URLSearchParams(search).get('model'))
   return rigModels.find((m) => m.id === id) ?? (rigModels.find((m) => m.id === LATEST_MODEL_ID) as RigModel)

@@ -22,4 +22,8 @@ if (($(wc -l <README.md) > 40)); then
   printf 'README.md が 40 行を超えています\n' >&2
   status=1
 fi
+# BOXP-1179 (仕様 rig-model-registry-spec.md R6): 本人限定の次世代モデルを公開リポジトリに入れない。
+# CI 定義（.github/workflows）を変えずに PR の verify で動かすため、ここから呼ぶ。
+../../ci/private-models-guard.test.sh >/dev/null || status=1
+../../ci/private-models-guard.sh || status=1
 exit "$status"

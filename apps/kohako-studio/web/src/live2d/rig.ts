@@ -1,5 +1,14 @@
 // BOXP-441: PSD2Live の .p2lrt を WebAssembly runtime + WebGL で描画する共通ローダー（公式 Cubism Core 不使用）。
-import { clipIdFor, clipName, lookFor, poseFor, type Pose, type RigModel, type RigState } from './model'
+import {
+  clipIdFor,
+  clipName,
+  isFullBodyModel,
+  lookFor,
+  poseFor,
+  type Pose,
+  type RigModel,
+  type RigState,
+} from './model'
 
 // p2l.js（PSD2Live web player, MIT）が公開する API のうち、この画面群で使うもの。
 export interface Player {
@@ -44,7 +53,7 @@ export type RigLoad = {
 }
 
 export function frameFor(model: RigModel, search: string): 'full' | 'upper' {
-  return model.id.startsWith('kohako-full-') && new URLSearchParams(search).get('frame') === 'upper' ? 'upper' : 'full'
+  return isFullBodyModel(model) && new URLSearchParams(search).get('frame') === 'upper' ? 'upper' : 'full'
 }
 
 /**
@@ -80,7 +89,7 @@ export function bleedBaseWidth(
 
 /** runtime（p2l.js / p2l_runtime.wasm）は [runtimeDir] から、モデルは model.rig（runtimeDir 相対）から読む。 */
 export async function loadRig(canvas: HTMLCanvasElement, model: RigModel, runtimeDir: string): Promise<RigLoad> {
-  canvas.dataset.fullModel = String(model.id.startsWith('kohako-full-'))
+  canvas.dataset.fullModel = String(isFullBodyModel(model))
   const t0 = performance.now()
   const base = new URL(runtimeDir, location.href)
   const [mod, wasm, rig] = await Promise.all([
@@ -99,7 +108,7 @@ export async function loadRig(canvas: HTMLCanvasElement, model: RigModel, runtim
   const t2 = performance.now()
   const player = await mod.P2LPlayer.fromBytes(canvas, instance.exports, new Uint8Array(rig))
   const cleanups: (() => void)[] = []
-  if (model.id.startsWith('kohako-full-')) {
+  if (isFullBodyModel(model)) {
     const updateFrame = () => {
       const upper = frameFor(model, location.search) === 'upper'
       const rect = canvas.getBoundingClientRect()
