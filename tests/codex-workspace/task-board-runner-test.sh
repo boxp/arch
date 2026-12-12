@@ -3330,7 +3330,7 @@ test_assignee_model_tick_routing() {
     # BOXP-1219: the Sol trial routes keep the effective reasoning level of gpt-6.2-sol
     # (catalog default low) by pinning low; gpt-6.3-astra would otherwise default to medium.
     case "${assignee}" in
-      codex-sol|codex-full) assert_file_contains "${args_log}" "exec.*--model ${expected_model}.*-c model_reasoning_effort=low" ;;
+      codex-sol | codex-full) assert_file_contains "${args_log}" "exec.*--model ${expected_model}.*-c model_reasoning_effort=low" ;;
       *) assert_file_not_contains "${args_log}" 'model_reasoning_effort=' ;;
     esac
   done
