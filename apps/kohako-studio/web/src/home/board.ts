@@ -1,4 +1,5 @@
 import { must } from '../must'
+import { attachJumpEnds } from './jumpends'
 import { noteHash, obsidianNoteUrl, refreshNoteLinks, renderMarkdown, setBoardHome } from './markdown'
 import type { NotePreview } from './notepreview'
 import { LinkNav, type Origin, type Snapshot, ticketPlace } from './linknav'
@@ -325,6 +326,8 @@ export function initBoard(opts: {
     backBtn = el('board-ticket-back') as HTMLButtonElement,
     obsidianBtn = el('board-ticket-obsidian') as HTMLAnchorElement,
     wideBtn = el('board-ticket-wide') as HTMLButtonElement
+  // BOXP-1207: 長い票の先頭・末尾へ移るボタン（送る所の兄弟）。
+  const jump = attachJumpEnds(paneBody, el('board-ticket-jump') as HTMLButtonElement)
   // BOXP-1025: 広げる（PC）。端末に覚え、票を開いている間だけ効く（CSS は .board.with-ticket.ticket-wide）。
   // 押した状態は aria-pressed で示さず、名前（広げる／元の幅へ）で次の操作を示す。
   const setWide = (on: boolean) => {
@@ -1778,6 +1781,7 @@ export function initBoard(opts: {
     ticketSeq++
     pane.hidden = true
     panel.classList.remove('with-ticket')
+    jump.reset()
     for (const b of Array.from(cols.querySelectorAll('.bcard.selected'))) b.classList.remove('selected')
     if (location.hash.startsWith('#board/')) history.replaceState(history.state, '', '#board')
   }
