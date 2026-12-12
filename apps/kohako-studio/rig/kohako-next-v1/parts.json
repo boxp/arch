@@ -188,6 +188,13 @@
    ]
   },
   {
+   "id": "neck-backfill",
+   "derive": "neck-fill",
+   "tags": [
+    "top"
+   ]
+  },
+  {
    "id": "neck",
    "file": "parts/neck.png",
    "tags": [

@@ -242,6 +242,7 @@ if 'face' in ids and JAW_CUT:
 # 首の上にあごの線が取り残された。列ごとの face の下端から JAW_LINE 画素以内の首の画素で赤み（R − G > 8。首の本体は 4 前後）のものを face へ移し
 # （中立で首の上に描かれていたのと同じ色・不透明度。face の画素が透明の所だけ）、首の側はその列の首の本体の色にする。中立の見え方は変わらない。
 JAW_LINE = int(os.environ.get('JAW_LINE', '7'))
+JAW_DARK = int(os.environ.get('JAW_DARK', '24'))
 jaw_line = 0
 if 'face' in ids and JAW_LINE:
     fi = ids.index('face')
@@ -255,12 +256,23 @@ if 'face' in ids and JAW_LINE:
         if 'neck' not in entry['tags']:
             continue
         rgb_i = a[:, :, :3].astype(np.int32)
-        warm = zone & (a[:, :, 3] > 0) & (rgb_i[:, :, 0] - rgb_i[:, :, 1] > 8)
+        lum = rgb_i.sum(axis=2)
+        # 暗い無彩色のあごの線（BOXP-1210 M2'）: 列ごとの首の本体（zone のすぐ下 JAW_LINE+2〜+8 行の中央値）より
+        # JAW_DARK 以上暗い画素も移す。首の本体より明るいシアンの回路線は移さない。
+        body_lum = np.full(SRC_W, -1.0)
+        for x in np.where(zone.any(axis=0))[0]:
+            b = bottom[x]
+            rows = np.arange(b + JAW_LINE + 2, min(SRC_H, b + JAW_LINE + 9))
+            ok = rows[a[rows, x, 3] == 255]
+            if len(ok):
+                body_lum[x] = float(np.median(lum[ok, x]))
+        dark = (body_lum[None, :] >= 0) & (lum < body_lum[None, :] - JAW_DARK)
+        warm = zone & (a[:, :, 3] > 0) & ((rgb_i[:, :, 0] - rgb_i[:, :, 1] > 8) | dark)
         if not warm.any():
             continue
         face_img[warm] = a[warm]
         zone &= ~warm
-        body = (a[:, :, 3] == 255) & (rgb_i[:, :, 0] - rgb_i[:, :, 1] <= 6)
+        body = (a[:, :, 3] == 255) & (rgb_i[:, :, 0] - rgb_i[:, :, 1] <= 6) & ~dark
         for x in np.where(warm.any(axis=0))[0]:
             rows = np.where(warm[:, x])[0]
             below = np.where(body[rows.max() + 1:, x])[0]
@@ -268,6 +280,32 @@ if 'face' in ids and JAW_LINE:
                 a[rows, x, :3] = a[rows.max() + 1 + below[min(3, len(below) - 1)], x, :3]
                 a[rows, x, 3] = 255
         jaw_line += int(warm.sum())
+
+# 頭の髪 hair-back の中のあごの線（draft16、BOXP-1210 M2'）: hair-back は face より手前に描かれ、あごの輪郭の線（赤茶）の一部を
+# 持っていた。hair-back は Back Hair Follow で頭の傾き・回転に一部しか付いていかないので、顔だけが回ってあごの線が首の上に取り残された。
+# 列ごとの face の下端から上 JAW_HB_UP 画素〜下 JAW_LINE 画素で、hair-back の画素のうち髪の色（青み B > R + 6）でないものを、
+# face の上に重ねた色で face へ移して hair-back から消す（face と hair-back の間の層はあごの輪郭には無いので中立の見え方は変わらない）。
+JAW_HB_UP = int(os.environ.get('JAW_HB_UP', '40'))
+jaw_hb = 0
+if 'face' in ids and 'hair-back' in ids and JAW_HB_UP:
+    face_img = images[ids.index('face')]
+    hb = images[ids.index('hair-back')]
+    fo = face_img[:, :, 3] == 255
+    has_face = fo.any(axis=0)
+    bottom = np.where(has_face, SRC_H - 1 - np.argmax(fo[::-1], axis=0), -10 ** 6)
+    ys = np.arange(SRC_H)[:, None]
+    zone = (ys >= bottom[None, :] - JAW_HB_UP) & (ys <= bottom[None, :] + JAW_LINE)
+    c = hb[:, :, :3].astype(np.int32)
+    mv = zone & (hb[:, :, 3] > 0) & ~(c[:, :, 2] > c[:, :, 0] + 6)
+    if mv.any():
+        ha = hb[mv, 3:4].astype(np.float64) / 255.0
+        fa_ = face_img[mv, 3:4].astype(np.float64) / 255.0
+        oa = ha + fa_ * (1 - ha)
+        orgb = (hb[mv, :3] * ha + face_img[mv, :3] * fa_ * (1 - ha)) / np.maximum(oa, 1e-6)
+        face_img[mv, :3] = np.clip(np.round(orgb), 0, 255).astype(np.uint8)
+        face_img[mv, 3] = np.clip(np.round(oa[:, 0] * 255), 0, 255).astype(np.uint8)
+        hb[mv] = 0
+        jaw_hb = int(mv.sum())
 
 
 def grow4(m, r=1):
@@ -412,6 +450,13 @@ for bfi, entry in enumerate(spec['layers']):
 ARM_LINE = int(os.environ.get('ARM_LINE', '2'))
 ARM_CLOSE = int(os.environ.get('ARM_CLOSE', '16'))
 arm_edge = {}
+FILL_OVER = int(os.environ.get('FILL_OVER', '3'))
+arm_fill_over = {}
+# 肩・肘の位置（原画 px、build.py の ARMS と同じ値）
+UPPER_TAPER = {'armR': ((575, 700), (520, 985))} if int(os.environ.get('UPPER_TAPER', '1')) else {}
+UPPER_TAPER_R0 = float(os.environ.get('UPPER_TAPER_R0', '28'))
+UPPER_TAPER_R1 = float(os.environ.get('UPPER_TAPER_R1', '48'))
+upper_taper_px = {}
 
 
 for side in sorted({e['id'].split('-')[0] for e in spec['layers'] if 'arm' in e['tags'] and '-upper' in e['id']}):
@@ -440,6 +485,23 @@ for side in sorted({e['id'].split('-')[0] for e in spec['layers'] if 'arm' in e[
             break
         reach = nxt
     closed[y0:y1, x0:x1] = ~reach
+    # 上腕の太さの段（draft16 b16h、BOXP-1210 M3'）: 画面左の腕（armR）の上腕は袖の下で幅 ±28 画素の棒で、肘の近くで前腕と合わせて
+    # ±50 画素に急に太くなるため、肩を 90° 以上上げると肘の手前で細い棒の段に見えた。肩→肘の線に沿って、t=0.4 で半径 UPPER_TAPER_R0、
+    # t=0.9 で UPPER_TAPER_R1 へ太くなる円錐の形を閉じた形に足す（足した所は埋めの層 arm*-upper-fill。中立では不透明度 0）。
+    if side in UPPER_TAPER:
+        (sx, sy), (ex, ey) = UPPER_TAPER[side]
+        yy, xx = np.mgrid[0:SRC_H, 0:SRC_W]
+        vx, vy = ex - sx, ey - sy
+        L2 = vx * vx + vy * vy
+        t = ((xx - sx) * vx + (yy - sy) * vy) / L2
+        perp = np.abs((xx - sx) * vy - (yy - sy) * vx) / np.sqrt(L2)
+        r = UPPER_TAPER_R0 + (UPPER_TAPER_R1 - UPPER_TAPER_R0) * np.clip((t - 0.4) / 0.5, 0, 1)
+        cone = (t >= 0.3) & (t <= 1.0) & (perp <= r)
+        cone_add = cone & ~closed
+        upper_taper_px[side] = int(cone_add.sum())
+        closed |= cone
+    else:
+        cone_add = None
     fill_ids = [i for i in members if spec['layers'][i].get('derive') == 'upper-fill']
     if fill_ids:
         rgb_u = np.zeros((SRC_H, SRC_W, 3), np.uint8)
@@ -448,10 +510,27 @@ for side in sorted({e['id'].split('-')[0] for e in spec['layers'] if 'arm' in e[
             rgb_u[m] = images[i][m, :3]
         seeds = union & front
         add = closed & ~union
-        rgb, known = spread(np.where(seeds[:, :, None], rgb_u, 0), seeds, add | seeds, limit=600)
+        # 上腕の部品の縁が半透明（段1 の切り口）で、埋めとの境目に背景が細い割れ線として透けた（BOXP-1210 M3'）。
+        # 埋めの層は上腕より手前なので、埋めに接する FILL_OVER 画素以内の上腕の画素も埋めの層で不透明に覆う（中立は埋めの不透明度 0）。
+        ua = np.zeros((SRC_H, SRC_W), np.uint8)
+        for i in solid:
+            ua = np.maximum(ua, images[i][:, :, 3])
+        # 網目の境目は画素の境目と一致しないので、不透明な上腕の画素にも FILL_OVER 画素重ねる（色は上腕の画素そのもの）。
+        thin = union & grow4(add, FILL_OVER) if FILL_OVER else np.zeros_like(add)
+        target = add | thin
+        rgb, known = spread(np.where(seeds[:, :, None], rgb_u, 0), seeds, target | seeds, limit=600)
+        own = thin & (ua == 255)
+        rgb[own] = rgb_u[own]
+        known |= own
         f = images[fill_ids[0]]
-        f[add & known, :3] = rgb[add & known]
-        f[add & known, 3] = 255
+        f[target & known, :3] = rgb[target & known]
+        f[target & known, 3] = 255
+        # 円錐で足した所は塗り伸ばしだと遠い種の色の筋（縞）になったので、上腕の布の色の中央値一色にする（縁は下の主線の処理で引く）
+        if cone_add is not None and cone_add.any():
+            cloth = seeds & (rgb_u.astype(np.float64) @ np.array([.299, .587, .114]) >= 40)
+            f[cone_add, :3] = np.median(rgb_u[cloth], axis=0).astype(np.uint8) if cloth.sum() >= 20 else rgb_u[seeds].mean(0)
+            f[cone_add, 3] = 255
+        arm_fill_over[side] = int((thin & known).sum())
     else:
         closed = union
     depth = np.zeros((SRC_H, SRC_W), np.int32)  # 閉じた形の縁からの深さ（1 = 縁の画素）
@@ -589,6 +668,193 @@ for entry, a in zip(spec['layers'], images):
     a[y0:y1, x0:x1][cut] = 0
     thorn_removed[entry['id']] = int(cut.sum())
 
+# 手首（BOXP-1210 M3'）: 手の部品（開きの手と、それを元にした手の形の層）の上端は前腕の金の帯の下に入っており、
+# (1) 帯の外の左上に後ろの髪の色の三角（とげ）と小さな切れ端が付いていて、腕を上げると手と一緒に出た。
+#     手の画素のうち前腕が覆わない所のつながりで、HAND_FRAG 画素以下のものを外す（大きいつながり＝手の本体は残す）。
+# (2) 帯の下の上端は淡い茶色の切り口の縞で、手首を ±60° 曲げると帯の下から飛び出した。前腕が不透明度 128 以上で覆う手の画素を、
+#     手の見えている画素から塗り伸ばした色（手袋の色）にする（中立は前腕が覆うので変わらない）。
+HAND_FRAG = int(os.environ.get('HAND_FRAG', '600'))
+HAND_BAND = int(os.environ.get('HAND_BAND', '55'))
+HAND_UNDER_A = int(os.environ.get('HAND_UNDER_A', '40'))
+HAND_THIN = int(os.environ.get('HAND_THIN', '2'))
+HAND_REACH = int(os.environ.get('HAND_REACH', '8'))
+hand_deep = {}
+hand_tan = {}
+hand_frag = {}
+hand_moved = {}
+hand_under = {}
+for entry, a in zip(spec['layers'], images):
+    hid = entry['id']
+    if not (hid.startswith(('armL-hand-', 'armR-hand-')) and HAND_FRAG):
+        continue
+    fore_a = images[ids.index(hid[:4] + '-forearm')][:, :, 3]
+    present = a[:, :, 3] > 0
+    if not present.any():
+        continue
+    ys, xs = np.where(present)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    sub = present[y0:y1, x0:x1] & (fore_a[y0:y1, x0:x1] < 128)
+    h, w = sub.shape
+    lab = np.zeros((h, w), np.int32)
+    sizes = [0]
+    n = 0
+    for sy, sx in zip(*np.where(sub)):
+        if lab[sy, sx]:
+            continue
+        n += 1
+        stack = [(sy, sx)]
+        lab[sy, sx] = n
+        cnt = 0
+        while stack:
+            y, x = stack.pop()
+            cnt += 1
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if 0 <= ny < h and 0 <= nx < w and sub[ny, nx] and not lab[ny, nx]:
+                    lab[ny, nx] = n
+                    stack.append((ny, nx))
+        sizes.append(cnt)
+    sizes = np.array(sizes)
+    small = (lab > 0) & (sizes[lab] <= HAND_FRAG)
+    removed = np.zeros((SRC_H, SRC_W), bool)
+    removed[y0:y1, x0:x1] = small
+    # 帯の外に突き出た三角（画面右の腕＝armL の手首の左上）: 手の上端から HAND_BAND 行のうち、その下の行の手袋の左端より左で
+    # 前腕が覆わない画素を外す（とげは前腕の下の切り口の縞とつながっていて、つながりの大きさでは分けられない）。
+    if hid.startswith('armL-hand-'):
+        top = int(np.where(a[:, :, 3].any(axis=1))[0].min())
+        row = np.where(a[top + HAND_BAND, :, 3] == 255)[0]
+        if len(row):
+            yy, xx = np.mgrid[0:SRC_H, 0:SRC_W]
+            spike = (a[:, :, 3] > 0) & (yy < top + HAND_BAND) & (xx < row.min() - 2) & (fore_a < 128)
+            removed |= spike
+    # 金の帯の縁の主線（暗い無彩色で前腕の不透明な所に接する）は手に残す
+    lum_h = a[:, :, :3].astype(np.int32).sum(axis=2)
+    chroma = np.abs(a[:, :, 2].astype(np.int32) - a[:, :, 0])
+    removed &= ~((lum_h < 3 * 75) & (chroma < 18) & grow4(fore_a >= 128, 3))
+    # 外した画素は原画では後ろの髪の房の先（中立で見えている）なので、消さずに近くの髪の部品（下地でないもの）へ移す（中立の見え方は変わらない）
+    if removed.any() and entry.get('neutral', True) is not False:
+        near = grow4(removed, 8)
+        best, bc = None, 0
+        for e2, b2 in zip(spec['layers'], images):
+            if 'hair' not in e2['tags'] or 'under' in e2['id'] or e2.get('neutral', True) is False:
+                continue
+            c = int((near & (b2[:, :, 3] == 255)).sum())
+            if c > bc:
+                best, bc = b2, c
+        if best is not None:
+            # 髪の色（青み）の画素だけ移す。帯の下の切り口の茶色の縞は髪へ移すと体の回転で髪と一緒に浮いた点線になったので消す（draft16）
+            hc = a[:, :, :3].astype(np.int32)
+            mv = removed & (best[:, :, 3] < a[:, :, 3]) & (hc[:, :, 2] > hc[:, :, 0] + 6)
+            best[mv] = a[mv]
+            hand_moved[hid] = int(mv.sum())
+        a[removed] = 0
+    # 手首の帯の近くの細いとげ（draft16）: 帯の外の手の輪郭に幅 HAND_THIN×2 画素以下の暗いとげ（髪の筋の先）が付いていて、
+    # 腕と一緒に動いた。帯（前腕）から 24 画素以内で前腕が覆わない所の、形の開き（半径 HAND_THIN）で消える細い出っ張りを外す。
+    if HAND_THIN:
+        pres = a[:, :, 3] > 0
+        opened = grow4(~grow4(~pres, HAND_THIN), HAND_THIN)
+        thin = pres & ~opened & grow4(fore_a > 0, 24) & (fore_a < 128)
+        a[thin] = 0
+        removed |= thin
+    # 帯の下の淡い茶色の切り口の塊（draft16）: 手の形の開き（半径 2）で残る太さの淡い茶色（R > B + 25、B > 100）で帯に接するものを
+    # 手袋の色にする（手の甲の V 字の金の細い縁は細いので残る）。
+    hc = a[:, :, :3].astype(np.int32)
+    tan = (a[:, :, 3] > 0) & (hc[:, :, 0] > hc[:, :, 2] + 25) & (hc[:, :, 2] > 100) & (hc[:, :, 0] > 140)
+    wedge = tan & grow4(~grow4(~tan, 2), 2) & grow4(fore_a > 0, 6)
+    if wedge.any():
+        glove = (a[:, :, 3] == 255) & (hc.sum(axis=2) < 3 * 90) & ~tan
+        rgb, known = spread(np.where(glove[:, :, None], a[:, :, :3], 0), glove, wedge, limit=40)
+        m = wedge & known
+        a[m, :3] = rgb[m]
+        hand_tan[hid] = int(m.sum())
+    hand_frag[hid] = int(removed.sum())
+    under = (a[:, :, 3] > 0) & (fore_a >= HAND_UNDER_A)
+    seeds = (a[:, :, 3] == 255) & (fore_a == 0)
+    rgb, known = spread(np.where(seeds[:, :, None], a[:, :, :3], 0), seeds, under, limit=80)
+    m = under & known
+    a[m, :3] = rgb[m]
+    hand_under[hid] = int(m.sum())
+
+# 広袖の先の欠片（draft16 b16h、BOXP-1210 M3'）: 画面左の腕（armR）の広袖 armR-sleeve の裏地の先（原画 x 460〜495・y 935〜990）に、
+# 前腕の上端の薄紫・淡い金と点々の主線が袖の部品として切り出されていて、肩を上げると袖の裏地の角に浮いた欠片として見えた。
+# この箱の中の袖の画素のうち薄紫（B > R + 8）・淡い金（R > 175）とその 1 画素のまわりを、前腕 armR-forearm へ「前腕を上に重ねた色」で移す
+# （袖と前腕の間の層は中立で不透明度 0 か、この箱に画素が無いので、中立の見え方は変わらない）。
+SLEEVE_FRAG = int(os.environ.get('SLEEVE_FRAG', '1'))
+sleeve_frag_px = 0
+if SLEEVE_FRAG and 'armR-sleeve' in ids and 'armR-forearm' in ids:
+    sl, fo = images[ids.index('armR-sleeve')], images[ids.index('armR-forearm')]
+    bx = (slice(935, 990), slice(460, 495))
+    sub = sl[bx]
+    c = sub[:, :, :3].astype(np.int32)
+    m = sub[:, :, 3] > 0
+    seed = m & ((c[:, :, 2] > c[:, :, 0] + 8) | (c[:, :, 0] > 175))
+    sel = m & grow4(seed, 1)
+    # 欠片の下の点々の主線（裏地の茶色から 2 画素より離れた暗い画素）も一緒に移す
+    brown = m & (c[:, :, 0] > c[:, :, 2] + 15) & (c[:, :, 0] < 175) & (c.sum(axis=2) > 200) & ~sel
+    sel |= m & ~grow4(brown, 2)
+    sel[0, :] = sel[-1, :] = False
+    sel[:, 0] = sel[:, -1] = False
+    fs = fo[bx].astype(np.float64)
+    ss = sub.astype(np.float64)
+    fa, sa = fs[:, :, 3:4] / 255, ss[:, :, 3:4] / 255
+    oa = fa + sa * (1 - fa)
+    oc = (fs[:, :, :3] * fa + ss[:, :, :3] * sa * (1 - fa)) / np.maximum(oa, 1e-6)
+    newf = fo[bx].copy()
+    newf[sel, :3] = np.round(oc[sel]).astype(np.uint8)
+    newf[sel, 3] = np.round(oa[sel, 0] * 255).astype(np.uint8)
+    fo[bx] = newf
+    sub[sel] = 0
+    sleeve_frag_px = int(sel.sum())
+
+# 後ろ裾の裏の幅（BOXP-1210 M1'）: 股下〜内腿の間に見える後ろ裾 coat-back は脚と別の変形器で動き、体を左右に回す（ParamBodyAngleX ±10・
+# body-lean）と脚との間がずれて背景の縦の穴が開いた（股下の箱の透明 中立 763 → ±10 で約 2,450 画素）。中立で脚・足の部品が不透明に覆う所へ、
+# coat-back を横方向にだけ COAT_WIDEN 画素広げる（色は coat-back の不透明な画素から塗り伸ばし）。中立の見え方は変わらない（脚が覆う所だけ）。
+COAT_WIDEN = int(os.environ.get('COAT_WIDEN', '40'))
+COAT_SEED_LUM = int(os.environ.get('COAT_SEED_LUM', '70'))
+coat_widened = 0
+if COAT_WIDEN and 'coat-back' in ids:
+    ca = images[ids.index('coat-back')]
+    legs_cover = np.zeros((SRC_H, SRC_W), bool)
+    for entry, a in zip(spec['layers'], images):
+        if {'leg', 'foot'} & set(entry['tags']) and entry.get('neutral', True) is not False:
+            legs_cover |= a[:, :, 3] == 255
+    cur = ca[:, :, 3] > 0
+    grow = np.zeros_like(cur)
+    for _ in range(COAT_WIDEN):
+        step = (np.roll(cur, 1, 1) | np.roll(cur, -1, 1)) & ~cur & legs_cover
+        if not step.any():
+            break
+        cur |= step
+        grow |= step
+    if grow.any():
+        # 色の種は裾の布の色だけ（主線・影の暗い画素を種にすると、体を回したとき股下が黒い板に見えた: b16a〜b16i）
+        cs = ca[:, :, :3].astype(np.int32).sum(axis=2)
+        seeds = (ca[:, :, 3] == 255) & (cs >= 3 * COAT_SEED_LUM)
+        # 種から広げる所まで、裾の中（主線・影の上）を通って届くようにする（色を決めるのは布の色の種だけ）
+        rgb, known = spread(np.where(seeds[:, :, None], ca[:, :, :3], 0), seeds, grow | (ca[:, :, 3] > 0), limit=COAT_WIDEN + 16)
+        m = grow & known
+        # 行ごとに塗り伸ばすと種の明暗が横縞になった（b16l）ので、広げた所の近く（外接矩形 ±COAT_WIDEN）の布の色の種の中央値 1 色で塗る
+        ys_, xs_ = np.where(m)
+        if len(ys_):
+            y0_, y1_ = max(0, ys_.min() - COAT_WIDEN), ys_.max() + COAT_WIDEN + 1
+            x0_, x1_ = max(0, xs_.min() - COAT_WIDEN), xs_.max() + COAT_WIDEN + 1
+            near_seed = seeds[y0_:y1_, x0_:x1_]
+            if near_seed.sum() >= 20:
+                rgb[m] = np.median(ca[y0_:y1_, x0_:x1_, :3][near_seed], axis=0)
+        ca[m, :3] = rgb[m]
+        ca[m, 3] = 255
+        coat_widened = int(m.sum())
+
+# 前腕の切り口の縁（BOXP-1210 M3'）: 前腕の上端・手首の切り口は半透明（不透明度 86 前後）で、継ぎ目の処理で奥の上腕・手を不透明にしたため
+# （上腕は arm*-upper-seam の層）、中立で縁の下に奥の暗い色が透け、L 字の 1 画素の線に見えた。継ぎ目の処理の前の中立の色を覚えておき、
+# 継ぎ目の処理の後で、前腕の半透明の縁のうち同じ腕の上腕・継ぎ目・手が奥にある画素をその色で不透明にする（中立の見え方は継ぎ目の処理の前に戻る）。
+acc = np.zeros((SRC_H, SRC_W, 3))
+for entry, a in zip(spec['layers'], images):
+    if entry.get('neutral', True) is False and not entry['id'].endswith('-seam'):
+        continue
+    al = a[:, :, 3:4] / 255.0
+    acc = acc * (1 - al) + a[:, :, :3] * al
+neutral_comp = np.round(acc).astype(np.uint8)
+
 # 部品の切り口どうしが突き合わせ（重なり 0）だと、網目とテクスチャの補間で継ぎ目に背景が線状に透ける。
 # 各部品を、中立で手前の部品が不透明に覆っている所へだけ SEAM 画素広げる（中立の見え方は変わらない）。
 # 中立で見えない差分（開き口・閉じ線）は手前の覆いに数えない。
@@ -633,6 +899,159 @@ for entry, a in reversed(list(zip(spec['layers'], images))):
     if entry.get('neutral', True) is not False:
         covered |= alpha == 255
 
+# 帯の下の深い所（draft16 b16h、BOXP-1210 M3'）: 手の上端は前腕の金の帯の下に入り込み、さらに上の継ぎ目の処理で前腕の下へ SEAM_JOINT 画素
+# 塗り伸ばされる。その塊（帯の幅より左右にはみ出す淡い茶色・暗い色）が手首 ±60° で帯の脇・下から突き出た。継ぎ目の処理の後で、
+# 前腕が完全に覆う（不透明度 255）手の画素のうち見えている手（前腕の不透明度 128 未満）から HAND_REACH 画素より遠いものを外し、
+# 残した帯の下の画素は見えている手袋の色から塗り伸ばした色で不透明にする（中立は前腕が覆うので変わらない。帯の下の残りの隙間は手首の円板が埋める）。
+for entry, a in zip(spec['layers'], images):
+    hid = entry['id']
+    if not (hid.startswith(('armL-hand-', 'armR-hand-')) and HAND_REACH):
+        continue
+    fore_a = images[ids.index(hid[:4] + '-forearm')][:, :, 3]
+    vis = (a[:, :, 3] > 0) & (fore_a < 128)
+    if not vis.any():
+        continue
+    near = grow4(vis, HAND_REACH)
+    deep = (a[:, :, 3] > 0) & (fore_a == 255) & ~near
+    a[deep] = 0
+    closed = ~grow4(~grow4(a[:, :, 3] > 0, 3), 3)
+    under = closed & (fore_a >= 128) & near
+    # 色の種は手袋の暗い色だけ（茶色の切り口・金の縁を種にすると帯の下が茶色の出っ張りになった）
+    hc = a[:, :, :3].astype(np.int32)
+    seeds = vis & (a[:, :, 3] == 255) & (fore_a == 0) & (hc[:, :, 0] <= hc[:, :, 2] + 8) & (hc.sum(axis=2) < 3 * 120)
+    rgb, known = spread(np.where(seeds[:, :, None], a[:, :, :3], 0), seeds, under | seeds, limit=40)
+    m = under & known
+    a[m, :3] = rgb[m]
+    a[m, 3] = 255
+    hand_deep[hid] = [int(deep.sum()), int(m.sum())]
+
+UPPER_SOLID = int(os.environ.get('UPPER_SOLID', '3'))
+FORE_RIM = int(os.environ.get('FORE_RIM', '3'))
+fore_rim = {}
+fore_baked = {}
+for side in ('armL', 'armR'):
+    fid = side + '-forearm'
+    if fid not in ids:
+        continue
+    fa = images[ids.index(fid)]
+    back = np.zeros((SRC_H, SRC_W), bool)
+    for bid in (side + '-upper', side + '-upper-seam', side + '-hand-open'):
+        if bid in ids:
+            back |= images[ids.index(bid)][:, :, 3] > 0
+    edge = (fa[:, :, 3] > 0) & (fa[:, :, 3] < 255) & back
+    fa[edge, :3] = neutral_comp[edge]
+    fa[edge, 3] = 255
+    fore_baked[fid] = int(edge.sum())
+    # 上腕の切り口（draft16、BOXP-1210 M3'）: 上腕 armX-upper の肘側の切り口も半透明で、前腕の半透明の縁と突き合わせになっており、
+    # 肩を上げると肘当ての上に斜めの細い割れ（背景）が透けた。上腕・継ぎ目の層の半透明の画素のうち前腕が乗る所（前腕の不透明度 > 0）を、
+    # 自分の色のまま不透明にする（前腕から UPPER_SOLID 画素以内まで。中立は前腕の下がほとんど。前腕の縁は上で不透明にしてある）。
+    fa_any = grow4(fa[:, :, 3] > 0, UPPER_SOLID)
+    for uid in (side + '-upper', side + '-upper-seam'):
+        if uid not in ids:
+            continue
+        ua_ = images[ids.index(uid)]
+        semi = (ua_[:, :, 3] > 0) & (ua_[:, :, 3] < 255) & fa_any
+        ua_[semi, 3] = 255
+        fore_baked[uid] = int(semi.sum())
+    # 前腕の網の縁（draft16 b16h、BOXP-1210 M3'）: 層の画像では前腕の縁は不透明でも、描画では網の外周でテクスチャの補間が外の透明と混ざり
+    # 1 画素ほど薄くなり、奥の上腕・継ぎ目の暗い色が L 字の直線として透けた（中立の左前腕、min alpha 86）。前腕の外周から FORE_RIM 画素以内で
+    # 前腕の下にある上腕・継ぎ目の画素を、中立の見え方の色（＝前腕の色）にする。前腕の下なので中立の見え方は変わらない。
+    if FORE_RIM:
+        rim = (fa[:, :, 3] > 0) & grow4(fa[:, :, 3] == 0, FORE_RIM)
+        for uid in (side + '-upper', side + '-upper-seam'):
+            if uid not in ids:
+                continue
+            ua_ = images[ids.index(uid)]
+            m = rim & (ua_[:, :, 3] > 0)
+            ua_[m, :3] = neutral_comp[m]
+            fore_rim[uid] = int(m.sum())
+
+# 前髪の上端（BOXP-1210 M2'）: 前髪 hair-fringe の上端は頭頂の髪との不透明な切り口で、上を向く（AngleY +20）と前髪と頭頂が
+# 別々にずれ、切り口が水平な直線として見えた。前髪の上端から FRINGE_FEATHER 画素を、下に頭頂の髪の続き（hair-back-under3）が
+# 不透明にある所だけ上から下へ不透明度 0→255 で溶かす（中立は前髪と下の髪の続きが混ざる。変わった画素は counts.json）。
+FRINGE_FEATHER = int(os.environ.get('FRINGE_FEATHER', '14'))
+fringe_feather_px = 0
+if FRINGE_FEATHER and 'hair-fringe' in ids and 'hair-back-under3' in ids:
+    fr = images[ids.index('hair-fringe')]
+    ub = images[ids.index('hair-back-under3')]
+    hbk = images[ids.index('hair-back')]
+    fa = fr[:, :, 3] > 0
+    # 上から数えた前髪の中の深さ（上の画素が前髪でなく頭頂の髪が不透明な列だけ）
+    depth = np.zeros((SRC_H, SRC_W), np.int32)
+    above_ok = np.zeros(SRC_W, bool)
+    for y in range(1, SRC_H):
+        start = fa[y] & ~fa[y - 1]
+        above_ok = np.where(start, hbk[y - 1, :, 3] == 255, above_ok)
+        depth[y] = np.where(fa[y], np.where(start, 1, depth[y - 1] + (depth[y - 1] > 0)), 0)
+        depth[y] = np.where(above_ok, depth[y], 0)
+    zone = (depth > 0) & (depth <= FRINGE_FEATHER) & (ub[:, :, 3] == 255)
+    ramp = depth.astype(np.float64) / (FRINGE_FEATHER + 1)
+    fr[zone, 3] = np.round(fr[zone, 3] * ramp[zone]).astype(np.uint8)
+    fringe_feather_px = int(zone.sum())
+
+# 桜の花の下の髪の外形（BOXP-1210 M2'）: 原画では桜の花が頭の髪 hair-back の外形の上に描かれ、花の下の髪の外形は描かれていない。
+# 頭を回す（AngleX ±30）と花と髪が別々にずれ、花の右脇に髪の外形のえぐれ（背景）が見えた。花が不透明に覆う所のうち、
+# hair-back の形を半径 SAKURA_CLOSE で閉じた（凹みを埋めた）形に入る所を hair-back の色で埋め、新しい外形の縁 SAKURA_LINE 画素は
+# hair-back の外形の主線の色にする。中立では花が不透明に覆うので見え方は変わらない。
+SAKURA_CLOSE = int(os.environ.get('SAKURA_CLOSE', '40'))
+SAKURA_LINE = int(os.environ.get('SAKURA_LINE', '3'))
+SAKURA_EXT = int(os.environ.get('SAKURA_EXT', '16'))
+sakura_hair_px = 0
+if SAKURA_CLOSE and 'sakura-flower' in ids and 'hair-back' in ids:
+    hb = images[ids.index('hair-back')]
+    fl = images[ids.index('sakura-flower')]
+    hm = hb[:, :, 3] > 0
+    closed = ~grow4(~grow4(hm, SAKURA_CLOSE), SAKURA_CLOSE)
+    under = ~grow4(fl[:, :, 3] < 255, 1)
+    # 花の下で髪の外形の外側（draft16）: 頭を回すと花が髪の外形から外へずれ、花と髪の外形の間に背景の細い隙間が出た（X −30）。
+    # 花が不透明に覆う所のうち hair-back から SAKURA_EXT 画素以内も髪の形に足す（中立では花の下で見えない）。
+    if SAKURA_EXT:
+        closed = closed | (under & grow4(hm, SAKURA_EXT))
+    region = closed & ~hm & under
+    if region.any():
+        seeds = hb[:, :, 3] == 255
+        rgb, known = spread(np.where(seeds[:, :, None], hb[:, :, :3], 0).astype(np.float64), seeds, region | seeds, limit=200)
+        # 外形の主線の色: hair-back の不透明な画素のうち外（透明）に接する画素の中央値
+        rim = seeds & grow4(~hm, 1)
+        line = np.median(hb[rim, :3].reshape(-1, 3), axis=0) if rim.any() else np.array([30, 28, 45])
+        edge = region & grow4(~closed, SAKURA_LINE)
+        rgb[edge] = line
+        put = region & known
+        hb[put, :3] = np.clip(rgb[put], 0, 255)
+        hb[put, 3] = 255
+        sakura_hair_px = int(put.sum())
+
+# 首の裏打ち（neck-backfill、BOXP-1210 M2'）: 首 neck は首の変形器で頭の傾き・回転に少し付いていき、白襟の内側で
+# 首だけが覆っていた所に背景の三角が開いた（AngleZ ±18〜30°）。つなぎの層 hair-bridge も首の変形器に付くので埋まらない。
+# 胴の変形器（tags top = 回らない）に付き首のすぐ奥に置く層として、首（と首の下地）の不透明な所を、首の本体の色
+# （シアンの回路線と赤茶のあごの影を除いた画素を種に塗り伸ばした色）で埋める。中立では首が不透明に覆うので見え方は変わらない。
+NECK_FILL_Y0 = int(os.environ.get('NECK_FILL_Y0', str(BRIDGE_Y0)))
+neck_fill_px = 0
+for nfi, entry in enumerate(spec['layers']):
+    if entry.get('derive') != 'neck-fill':
+        continue
+    region = np.zeros((SRC_H, SRC_W), bool)
+    seeds = np.zeros((SRC_H, SRC_W), bool)
+    seed_rgb = np.zeros((SRC_H, SRC_W, 3), np.float64)
+    for e2, b in zip(spec['layers'], images):
+        if e2['id'] not in ('neck', 'neck-under3'):
+            continue
+        op = b[:, :, 3] == 255
+        region |= op
+        if e2['id'] == 'neck':
+            c = b[:, :, :3].astype(np.int32)
+            body = op & (c[:, :, 1] - c[:, :, 0] < 20) & (c[:, :, 0] <= c[:, :, 2] + BRIDGE_WARM) & (c.sum(axis=2) < 3 * 90)
+            seeds |= body
+            seed_rgb[body] = b[body, :3]
+    yy = np.arange(SRC_H)[:, None]
+    region &= yy >= NECK_FILL_Y0
+    seeds &= region
+    rgb, known = spread(np.where(seeds[:, :, None], seed_rgb, 0.0), seeds, region, limit=600)
+    a = images[nfi]
+    a[region & known, :3] = rgb[region & known]
+    a[region & known, 3] = 255
+    neck_fill_px = int((region & known).sum())
+
 # 検査用の目印色（方針 §4 C2(a)、BOXP-1122 と同じ数え方）: MARKER=1 のときだけ、隠れ部分の下地（id に under を含む層・
 # つなぎの層・上腕の埋め）を真緑、ほかの層を真赤に塗る（不透明度はそのまま）。配る p2lrt には使わない。
 if os.environ.get('MARKER') == '1':
@@ -640,8 +1059,9 @@ if os.environ.get('MARKER') == '1':
         # BOXP-1202 S4: 動かしたときに見せるために作った層（腕の後ろの下地・上腕の埋め・関節の円板）は真青に分け、
         # 見えてはいけない裏打ち・つなぎの層だけを真緑にする。中立で広袖の下から見える上腕 armL-upper-under3 は見える部品（真赤）。
         rid = entry['id']
-        reveal = rid in ('armL-under', 'armR-under') or entry.get('derive') in ('upper-fill', 'joint-cap')
-        hidden = not reveal and rid != 'armL-upper-under3' and ('under' in rid or entry.get('derive') in ('head-bridge', 'back-fill'))
+        # BOXP-1210 S4': 頭のかしげ・体の回転で見せるために置いた埋め（hair-backfill・neck-backfill）も真青に。
+        reveal = rid in ('armL-under', 'armR-under') or entry.get('derive') in ('upper-fill', 'joint-cap', 'back-fill', 'neck-fill')
+        hidden = not reveal and rid != 'armL-upper-under3' and ('under' in rid or entry.get('derive') == 'head-bridge')
         a[:, :, :3] = (0, 0, 255) if reveal else (0, 255, 0) if hidden else (255, 0, 0)
 
 layers = []
@@ -677,5 +1097,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap, 'thorn_removed': thorn_removed, 'seam_joint': SEAM_JOINT, 'joint_edge_px': joint_edge_px}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap, 'thorn_removed': thorn_removed, 'seam_joint': SEAM_JOINT, 'joint_edge_px': joint_edge_px, 'coat_widened': coat_widened, 'hand_frag': hand_frag, 'hand_under': hand_under, 'fore_baked': fore_baked, 'jaw_dark': JAW_DARK, 'arm_fill_over': arm_fill_over, 'hand_moved': hand_moved, 'neck_fill_px': neck_fill_px, 'sakura_hair_px': sakura_hair_px, 'fringe_feather_px': fringe_feather_px, 'jaw_hb': jaw_hb, 'hand_tan': hand_tan, 'hand_deep': hand_deep, 'upper_taper_px': upper_taper_px, 'sleeve_frag_px': sleeve_frag_px, 'fore_rim': fore_rim}, indent=2))
 print('layers', len(layers))
