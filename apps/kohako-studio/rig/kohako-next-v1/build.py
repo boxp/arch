@@ -246,8 +246,11 @@ for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
 # （三つ編みは Back Hair Follow → Physics の下）。三つ編みのメッシュに傾きのキーを足し、根元（上端の中央）と先（下端の中央）を
 # 別々にずらして（landmarks）、根元は頭に付いて動き、先は胸の上にほぼ垂れたままにする。
 # BRAID_TOP / BRAID_BOT: 傾き +30 での根元・先の横の移動（三つ編みの入力範囲の幅に対する割合）。
+# 根元は 0（draft8）: 三つ編みは上端で hair-back と突き合わせで、どちらも同じ後ろ髪の変形器の下なので、根元を動かさなければ
+# hair-back と一緒に動き切り口がずれない。draft6/7 の -0.9 は根元を横にだけずらしたため、傾けると上端の水平な切り口が
+# hair-back から縦横にずれて角ばった段・暗い下地が見えた。先は -1.1 のまま（胸の上にほぼ垂れる）。
 # 回転デフォーマを後ろ髪の warp の下に入れる案は、三つ編みが剛体になって中立の見え方が変わる（先が約 7 単位ずれる）ので使わない。
-BRAID_TOP = float(os.environ.get('BRAID_TOP', '-0.9'))
+BRAID_TOP = float(os.environ.get('BRAID_TOP', '0'))
 BRAID_BOT = float(os.environ.get('BRAID_BOT', '-1.1'))
 for layer in ('braidL', 'braidR'):
     for v in (-30, 30):
