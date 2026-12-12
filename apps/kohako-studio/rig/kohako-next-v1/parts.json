@@ -270,6 +270,16 @@
    ]
   },
   {
+   "id": "armL-upper-seam",
+   "derive": "joint-seam",
+   "source": "armL-upper",
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
    "id": "armL-upper-under3",
    "file": "parts/armL-upper-under3.png",
    "tags": [
@@ -830,6 +840,16 @@
     "arm",
     "right"
    ]
+  },
+  {
+   "id": "armR-upper-seam",
+   "derive": "joint-seam",
+   "source": "armR-upper",
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
   },
   {
    "id": "armR-upper-fill",

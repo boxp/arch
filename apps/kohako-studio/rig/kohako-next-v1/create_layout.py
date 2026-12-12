@@ -85,6 +85,10 @@ def spread(rgb, known, region, limit=400):
 
 
 SEAM = 3  # 継ぎ目の重なり（原画の画素）
+# 腕の関節の奥側の部品（上腕・手）は、手前の前腕の下へ SEAM_JOINT 画素広げる（BOXP-1202 M3）。
+# 上腕と前腕は L 字の突き合わせで、腕を回すと継ぎ目が V 字の細い割れとして透けた（draft14、肩 45° で確認）。
+SEAM_JOINT = int(os.environ.get('SEAM_JOINT', '12'))
+JOINT_BACK = ('armL-upper', 'armR-upper', 'armL-hand-', 'armR-hand-')
 
 
 def load(entry):
@@ -545,10 +549,51 @@ for ci, entry in enumerate(spec['layers']):
     images[ci] = out
     joint_cap[entry['id']] = {'radius': round(radius, 1), 'fill': [int(v) for v in fill], 'line': [int(v) for v in line]}
 
+# 前腕の縁のとげ（BOXP-1202 の材料で腕を上げたとき）: 段1 の前腕の部品の外側の縁に、後ろを通る髪の色（青みの灰、
+# 例 75,85,115）の細い三角が不透明のまま付いていて、腕と一緒に動いてとげに見えた。前腕の主線（ほぼ黒）・紫・金とは色で分かれる。
+# 髪の色の画素のつながりのうち、部品の外（透明）に接し THORN_MAX 画素以下のものを外す（外した所は中立では後ろの髪の下地が見える）。
+# 大きい塊（画面左の前腕の金の V の内側の暗い裏地、約 1,500 画素）と、上端の切り口（y が部品の上から THORN_TOP 画素以内）は残す。
+THORN_MAX = int(os.environ.get('THORN_MAX', '400'))
+THORN_TOP = 20
+thorn_removed = {}
+for entry, a in zip(spec['layers'], images):
+    if not (THORN_MAX and entry['id'] in ('armL-forearm', 'armR-forearm')):
+        continue
+    ys, xs = np.where(a[:, :, 3] > 0)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    sub = a[y0:y1, x0:x1].astype(np.int32)
+    r, g, b, al = sub[:, :, 0], sub[:, :, 1], sub[:, :, 2], sub[:, :, 3]
+    hairish = (al > 0) & (r >= 30) & (r <= 115) & (g >= 30) & (g <= 120) & (b >= 55) & (b <= 160) & (np.abs(r - g) <= 16) & (b - r >= 15)
+    h, w = hairish.shape
+    seen = np.zeros_like(hairish)
+    cut = np.zeros_like(hairish)
+    for sy, sx in zip(*np.where(hairish)):
+        if seen[sy, sx]:
+            continue
+        stack, comp, ext = [(sy, sx)], [], False
+        seen[sy, sx] = True
+        while stack:
+            y, x = stack.pop()
+            comp.append((y, x))
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if not (0 <= ny < h and 0 <= nx < w) or al[ny, nx] == 0:
+                    ext = True
+                    continue
+                if hairish[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        cy = sum(y for y, _ in comp) / len(comp)
+        if ext and len(comp) <= THORN_MAX and cy >= THORN_TOP:
+            for y, x in comp:
+                cut[y, x] = True
+    a[y0:y1, x0:x1][cut] = 0
+    thorn_removed[entry['id']] = int(cut.sum())
+
 # 部品の切り口どうしが突き合わせ（重なり 0）だと、網目とテクスチャの補間で継ぎ目に背景が線状に透ける。
 # 各部品を、中立で手前の部品が不透明に覆っている所へだけ SEAM 画素広げる（中立の見え方は変わらない）。
 # 中立で見えない差分（開き口・閉じ線）は手前の覆いに数えない。
 covered = np.zeros((SRC_H, SRC_W), bool)
+joint_edge_px = {}
 seam_added = {}
 for entry, a in reversed(list(zip(spec['layers'], images))):
     alpha = a[:, :, 3]
@@ -558,17 +603,32 @@ for entry, a in reversed(list(zip(spec['layers'], images))):
     region = alpha > 0
     add = np.zeros_like(region)
     cur = alpha.astype(np.int32)
-    for _ in range(SEAM):
+    joint = entry['id'].startswith(JOINT_BACK)
+    if joint:
+        fore_a = images[ids.index(entry['id'][:4] + '-forearm')][:, :, 3]  # 相手は同じ腕の前腕だけ
+        fore, fore_in = fore_a > 0, fore_a >= 128
+        # 関節の奥側: 段1 の切り口の縁は半透明なので、縁の不透明度をそのまま広げても下に不透明な面ができない（draft15a で重なり 0）。
+        # 同じ腕の前腕が少しでも乗る所（半透明の縁を含む）の自分の画素を不透明にし、そこから前腕の内側（不透明度 128 以上）の下へだけ不透明のまま広げる。
+        # 広袖・髪など前腕以外の下へ広げると、腕を回したとき広袖と離れて暗い板が出た（draft15b の画面左の腕）。
+        # 中立で変わるのは手前の半透明の縁の下の 1〜2 画素の線だけ（counts.json の joint_edge_px）。
+        edge = region & fore & (cur < 255)
+        cur[edge] = 255
+        joint_edge_px[entry['id']] = int(edge.sum())
+    for _ in range(SEAM_JOINT if joint else SEAM):
         nb = np.zeros_like(cur)
         for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             nb = np.maximum(nb, np.roll(np.roll(cur, dy, 0), dx, 1))
-        step = (cur == 0) & (nb > 0) & covered
-        cur[step] = nb[step]
+        step = (cur == 0) & (nb > 0) & (fore_in if joint else covered)
+        cur[step] = 255 if joint else nb[step]
         add |= step
+    if joint:
+        add |= edge
     if add.any():
-        filled = bleed(a, passes=SEAM + 1)
-        a[add, :3] = filled[add, :3]
-        a[add, 3] = cur[add].astype(np.uint8)
+        filled = bleed(a, passes=(SEAM_JOINT if joint else SEAM) + 1)
+        # 上腕の重なりは別の層 arm*-upper-seam に書く（肘を曲げると前腕の下から暗い板として出るので、肘をまっすぐのときだけ出す。build.py）
+        dst = images[ids.index(entry['id'] + '-seam')] if joint and (entry['id'] + '-seam') in ids else a
+        dst[add, :3] = filled[add, :3]
+        dst[add, 3] = cur[add].astype(np.uint8)
     seam_added[entry['id']] = int(add.sum())
     if entry.get('neutral', True) is not False:
         covered |= alpha == 255
@@ -577,8 +637,12 @@ for entry, a in reversed(list(zip(spec['layers'], images))):
 # つなぎの層・上腕の埋め）を真緑、ほかの層を真赤に塗る（不透明度はそのまま）。配る p2lrt には使わない。
 if os.environ.get('MARKER') == '1':
     for entry, a in zip(spec['layers'], images):
-        hidden = 'under' in entry['id'] or entry.get('derive') in ('head-bridge', 'upper-fill', 'joint-cap', 'back-fill')
-        a[:, :, :3] = (0, 255, 0) if hidden else (255, 0, 0)
+        # BOXP-1202 S4: 動かしたときに見せるために作った層（腕の後ろの下地・上腕の埋め・関節の円板）は真青に分け、
+        # 見えてはいけない裏打ち・つなぎの層だけを真緑にする。中立で広袖の下から見える上腕 armL-upper-under3 は見える部品（真赤）。
+        rid = entry['id']
+        reveal = rid in ('armL-under', 'armR-under') or entry.get('derive') in ('upper-fill', 'joint-cap')
+        hidden = not reveal and rid != 'armL-upper-under3' and ('under' in rid or entry.get('derive') in ('head-bridge', 'back-fill'))
+        a[:, :, :3] = (0, 0, 255) if reveal else (0, 255, 0) if hidden else (255, 0, 0)
 
 layers = []
 counts = {}
@@ -613,5 +677,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap, 'thorn_removed': thorn_removed, 'seam_joint': SEAM_JOINT, 'joint_edge_px': joint_edge_px}, indent=2))
 print('layers', len(layers))

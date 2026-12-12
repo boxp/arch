@@ -380,14 +380,17 @@ def canvas(p):
 
 ARMS = {
     # side: (画面上で外へ上げる向き, 関節 [肩, 肘, 手首] の原画 px, 上腕側の部品)
-    'L': (-1, [(985, 750), (1040, 1045), (1130, 1242)], ['armL-upper', 'armL-upper-under3', 'armL-upper-fill']),
-    'R': (1, [(575, 700), (520, 985), (408, 1238)], ['armR-upper', 'armR-upper-fill']),
+    'L': (-1, [(985, 750), (1040, 1045), (1130, 1242)], ['armL-upper', 'armL-upper-under3', 'armL-upper-fill', 'armL-upper-seam']),
+    'R': (1, [(575, 700), (520, 985), (408, 1238)], ['armR-upper', 'armR-upper-fill', 'armR-upper-seam']),
 }
 HAND_FORMS = ('open', 'half', 'fist', 'point')
 ELBOW_GLUE = float(os.environ.get('ELBOW_GLUE', '0'))
 HAND_EDGE = 0.45
 FILL_FROM, FILL_TO = 30, 60
 CAP_FROM = float(os.environ.get('CAP_FROM', '12'))
+# 上腕と前腕の継ぎ目の重なり（create_layout.py の arm*-upper-seam、BOXP-1202 M3）: 肘がまっすぐのときだけ出し、
+# SEAM_FADE 度までに消す（曲げると前腕の下から暗い板として出るため。曲げた肘は関節の円板が受け持つ）。
+SEAM_FADE = float(os.environ.get('SEAM_FADE', '6'))
 SLEEVE_CAP = float(os.environ.get('SLEEVE_CAP', '30'))  # 広袖・肩鎧は 30·tanh(上腕の角度/30) 度まで（段1 の腕の試作 v1）
 for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
     a, b, h = f'ParamArm{side}A', f'ParamArm{side}B', f'ParamHand{side}'
@@ -417,6 +420,8 @@ for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
                                       for v, o in ((0, 0), (CAP_FROM, 1), (140, 1))]}, f'ecap-key-{side}', True, True)
     run('keyform_apply', {'changes': [{'op': 'set', 'target': mesh(wcap), 'key': {h: v}, 'channels': {'opacity': o}}
                                       for v, o in ((-60, 1), (-CAP_FROM, 1), (0, 0), (CAP_FROM, 1), (60, 1))]}, f'wcap-key-{side}', True, True)
+    run('keyform_apply', {'changes': [{'op': 'set', 'target': mesh(f'arm{side}-upper-seam'), 'key': {b: v}, 'channels': {'opacity': o}}
+                                      for v, o in ((0, 1), (SEAM_FADE, 0), (140, 0))]}, f'seam-key-{side}', True, True)
     # 手の形: ParamHand{L,R}Form（0 開き・1 半握り・2 拳・3 指さし）で段1 の差分を不透明度で切り替える。
     # 形が違う手を半透明で重ねると二重に見えるので、整数の ±HAND_EDGE の外はほぼ切替（幅 0.1）。
     form = f'ParamHand{side}Form'
