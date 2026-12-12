@@ -1111,6 +1111,72 @@ if JAWCOL_D and 'hair-back-low' in ids and 'hair-back' in ids and 'face' in ids:
     hb[mv] = 0
     jawcol_px, jawcol_baked, jawcol_cleared = int(mv.sum()), int(bake.sum()), int(clear.sum())
 
+# 三つ編みを顔の奥へ・境のぼかし（draft18、BOXP-1216 M1'''）: draft17 で三つ編みの付け根（hair-back の y>=JAWCOL_Y0）だけを face の奥
+# （hair-back-low）へ移し、三つ編み本体 braidL/R（上端 y=465 で水平に切れている）は face より手前のままだったので、頭を傾けた・回したときに
+# 頬が付け根の上へ台形に出て、三つ編みの水平な上端が頬を L 字にえぐった。また hair-back（face の手前）と hair-back-low（face の奥）の
+# 境 y=JAWCOL_Y0 が水平な段として頬の脇に出た。
+# (1) JAWCOL_FEATHER: 境の上 JAWCOL_FEATHER 画素の帯（顔から JAWCOL_D 以内）の hair-back を hair-back-low へ写し、hair-back 側は
+#     上から下へ不透明度を 1→0 に落とす。重なる face の画素（顔から FACE_KEEP 以内）は髪を重ねた色を焼き込む（中立はほぼ同じ）。
+# (2) BRAID_BEHIND: braidL/R の描画順を hair-back-low のすぐ後（face より奥）へ移す。中立を変えないため、三つ編みに重なる
+#     y>=JAWCOL_Y0 の hair-back は hair-back-low へ移し（三つ編みの奥になる）、ほかの face〜三つ編みの間の層（face・袖など）が三つ編みと
+#     重なる画素は「三つ編みをその層の上に重ねた色」を焼き込む（三つ編みが不透明な所は三つ編みの色、半透明の縁は合成）。
+BRAID_BEHIND = os.environ.get('BRAID_BEHIND', '1') == '1'
+JAWCOL_FEATHER = int(os.environ.get('JAWCOL_FEATHER', '30'))
+braid_moved_hb = braid_baked = feather_px = 0
+
+
+def over(top, bot, m):
+    ta = top[m, 3:4].astype(np.float64) / 255.0
+    ba = bot[m, 3:4].astype(np.float64) / 255.0
+    oa = ta + ba * (1 - ta)
+    rgb = (top[m, :3] * ta + bot[m, :3] * ba * (1 - ta)) / np.maximum(oa, 1e-6)
+    out = np.zeros((int(m.sum()), 4), np.uint8)
+    out[:, :3] = np.clip(np.round(rgb), 0, 255)
+    out[:, 3] = np.clip(np.round(oa[:, 0] * 255), 0, 255)
+    return out
+
+
+if JAWCOL_D and JAWCOL_FEATHER and {'hair-back', 'hair-back-low', 'face'} <= set(ids):
+    hb = images[ids.index('hair-back')]
+    low = images[ids.index('hair-back-low')]
+    face_img = images[ids.index('face')]
+    yy = np.arange(SRC_H)[:, None]
+    band = (hb[:, :, 3] > 0) & near_d & (yy >= JAWCOL_Y0 - JAWCOL_FEATHER) & (yy < JAWCOL_Y0)
+    fb = band & (face_img[:, :, 3] > 0) & near_k
+    if fb.any():
+        face_img[fb] = over(hb, face_img, fb)
+    low[band] = over(hb, low, band)
+    ramp = np.broadcast_to(((JAWCOL_Y0 - yy) / float(JAWCOL_FEATHER)).clip(0, 1), (SRC_H, SRC_W))
+    hb[band, 3] = np.round(hb[band, 3] * ramp[band]).astype(np.uint8)
+    feather_px = int(band.sum())
+if BRAID_BEHIND and {'braidL', 'braidR', 'hair-back', 'hair-back-low', 'face'} <= set(ids):
+    hb = images[ids.index('hair-back')]
+    low = images[ids.index('hair-back-low')]
+    yy = np.arange(SRC_H)[:, None]
+    for bid in ('braidL', 'braidR'):
+        bimg = images[ids.index(bid)]
+        bm = bimg[:, :, 3] > 0
+        m = bm & (hb[:, :, 3] > 0) & (yy >= JAWCOL_Y0)
+        low[m] = over(hb, low, m)
+        hb[m] = 0
+        braid_moved_hb += int(m.sum())
+        for k in range(ids.index('face'), ids.index(bid)):
+            if ids[k] in ('braidL', 'braidR'):
+                continue
+            a = images[k]
+            m2 = bm & (a[:, :, 3] > 0)
+            if m2.any():
+                a[m2] = over(bimg, a, m2)
+                braid_baked += int(m2.sum())
+    li = ids.index('hair-back-low') + 1
+    for bid in ('braidR', 'braidL'):
+        k = ids.index(bid)
+        e, im = spec['layers'].pop(k), images.pop(k)
+        ids.pop(k)
+        spec['layers'].insert(li, e)
+        images.insert(li, im)
+        ids.insert(li, bid)
+
 # 検査用の目印色（方針 §4 C2(a)、BOXP-1122 と同じ数え方）: MARKER=1 のときだけ、隠れ部分の下地（id に under を含む層・
 # つなぎの層・上腕の埋め）を真緑、ほかの層を真赤に塗る（不透明度はそのまま）。配る p2lrt には使わない。
 if os.environ.get('MARKER') == '1':
@@ -1156,5 +1222,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap, 'thorn_removed': thorn_removed, 'seam_joint': SEAM_JOINT, 'joint_edge_px': joint_edge_px, 'coat_widened': coat_widened, 'hand_frag': hand_frag, 'hand_under': hand_under, 'fore_baked': fore_baked, 'jaw_dark': JAW_DARK, 'arm_fill_over': arm_fill_over, 'hand_moved': hand_moved, 'neck_fill_px': neck_fill_px, 'sakura_hair_px': sakura_hair_px, 'fringe_feather_px': fringe_feather_px, 'jaw_hb': jaw_hb, 'hand_tan': hand_tan, 'hand_deep': hand_deep, 'upper_taper_px': upper_taper_px, 'sleeve_frag_px': sleeve_frag_px, 'fore_rim': fore_rim, 'jawcol_px': jawcol_px, 'jawcol_baked': jawcol_baked, 'jawcol_cleared': jawcol_cleared, 'jawcol_skin': jawcol_skin}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap, 'thorn_removed': thorn_removed, 'seam_joint': SEAM_JOINT, 'joint_edge_px': joint_edge_px, 'coat_widened': coat_widened, 'hand_frag': hand_frag, 'hand_under': hand_under, 'fore_baked': fore_baked, 'jaw_dark': JAW_DARK, 'arm_fill_over': arm_fill_over, 'hand_moved': hand_moved, 'neck_fill_px': neck_fill_px, 'sakura_hair_px': sakura_hair_px, 'fringe_feather_px': fringe_feather_px, 'jaw_hb': jaw_hb, 'hand_tan': hand_tan, 'hand_deep': hand_deep, 'upper_taper_px': upper_taper_px, 'sleeve_frag_px': sleeve_frag_px, 'fore_rim': fore_rim, 'jawcol_px': jawcol_px, 'jawcol_baked': jawcol_baked, 'jawcol_cleared': jawcol_cleared, 'jawcol_skin': jawcol_skin, 'braid_moved_hb': braid_moved_hb, 'braid_baked': braid_baked, 'feather_px': feather_px}, indent=2))
 print('layers', len(layers))
