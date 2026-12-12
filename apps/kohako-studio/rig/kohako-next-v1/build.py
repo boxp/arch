@@ -62,10 +62,25 @@ run('rig_generate', {'preset_group': os.environ.get('PRESET', 'legacy-standard')
 # 頭の傾き（Angle Z）: あごより下の髪が傾きを打ち消す割合。既定の 80% では膝まである後ろ髪の先が 20% ぶん
 # 頭の軸で回って大きく振れ、腕・肩の後ろに穴が出るので 100%（髪先は動かず、根元だけ頭に付いていく）にする。
 HAIR_ROLL_HOLD = float(os.environ.get('HAIR_ROLL_HOLD', '100'))
-hair_mod = [e for e in run('modifier_stack', {}, 'modifier-stack-generated', required=True)['entries'] if e['type'] == 'hair/legacy']
+generated = run('modifier_stack', {}, 'modifier-stack-generated', required=True)['entries']
+hair_mod = [e for e in generated if e['type'] == 'hair/legacy']
 assert len(hair_mod) == 1, hair_mod
-run('modifier_update', {'id': hair_mod[0]['id'], 'type': 'hair/legacy',
-                        'config': dict(hair_mod[0]['config'], tuning={'hairRollHold': HAIR_ROLL_HOLD})}, 'hair-roll-hold', True, True)
+# 髪の物理（HAIR_PHYS）: legacy-standard の髪（hair/legacy）は後ろ髪全体・前髪全体を 1 つずつの振り子で揺らすだけで、
+# この素材では振り子の物理グループすら作られない（ParamHairFront/Back を動かすものが無い）。
+# 'chains' では hair/legacy を外して hair/chains に替え、髪の層ごとに根元から 2〜4 段の振り子の鎖（幅の広い後ろ髪は
+# 左・中・右の 3 本）を作る。頭に付いていく Back/Front Hair Follow は足場（rig.scaffold）のものなので残る。
+HAIR_PHYS = os.environ.get('HAIR_PHYS', 'chains')
+if HAIR_PHYS == 'chains':
+    run('modifier_remove', {'id': hair_mod[0]['id']}, 'hair-legacy-remove', True, True)
+    chains = run('modifier_plan', {'type': 'hair/chains', 'targets': generated[0]['targets']}, 'hair-chains-plan', required=True)
+    # HAIR_SWING: 鎖の曲がる大きさ（hair/chains の swing、30〜200%、既定 100）。頭を 30° 急に回すと各段の出力は端（±1）に
+    # 届くので、端での曲がりが三つ編みの下地や腕の後ろの下地を大きく見せない大きさにする。
+    for entry in chains['entries']:
+        entry['config'] = dict(entry['config'], values={'swing': float(os.environ.get('HAIR_SWING', '60'))})
+        run('modifier_add', entry, 'hair-chains-' + entry['id'], True, True)
+else:
+    run('modifier_update', {'id': hair_mod[0]['id'], 'type': 'hair/legacy',
+                            'config': dict(hair_mod[0]['config'], tuning={'hairRollHold': HAIR_ROLL_HOLD})}, 'hair-roll-hold', True, True)
 
 
 # 生成されたメッシュ ID を層 ID から引く（各編集は必須）。
