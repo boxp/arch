@@ -297,6 +297,15 @@ by_layer2 = {x.get('layerId'): x for x in applied2 if x.get('layerId')}
 legs_parent = by_layer2['legL-thigh']['parentId']
 run('object_edit_appearance', {'edits': [{'action': 'bind', 'kind': 'mesh', 'id': by_layer2['floor-shadow']['target'].split(':', 1)[1],
                                           'parent_id': legs_parent, 'space': 'canvas'}]}, 'floor-shadow-follow', True, True)
+# 後ろ髪の奥の埋め hair-backfill（create_layout.py）を Back Hair Follow の子へ付け替える試し（BACKFILL_FOLLOW=1）。
+# draft14e で試すと、髪と一緒に動くので外形の外の残像はほぼ消えたが、穴も減らなかった（穴は髪が体・腕から離れる所で開くため）。
+# 既定は体の変形器のまま（範囲を体・腕の縁の近くに絞る、create_layout.py の BACKFILL_NEAR）。
+if os.environ.get('BACKFILL_FOLLOW', '0') == '1' and 'hair-backfill' in by_layer2:
+    hb_follow = [x['target'] for x in applied2 if x['target'].startswith('warp:')
+                 and 'HairBackFollow' in bytes.fromhex(x['target'].rsplit(':', 1)[1]).decode(errors='ignore')]
+    assert len(hb_follow) == 1, hb_follow
+    run('object_edit_appearance', {'edits': [{'action': 'bind', 'kind': 'mesh', 'id': by_layer2['hair-backfill']['target'].split(':', 1)[1],
+                                              'parent_id': hb_follow[0].split(':', 1)[1], 'space': 'canvas'}]}, 'backfill-follow', True, True)
 legs_warp = [x['target'] for x in applied2 if x['target'].split(':', 1)[1] == legs_parent or x['target'].endswith(legs_parent)]
 # 体 Y（前後の傾き）で脚の変形器 Legs が膝を内側へ寄せ、-6〜-10 で両膝が X 字に重なって崩れた（M4）。
 # Legs の体 Y ±10 の形を、同じ体 X・体格の体 Y 0 の形に写す（脚は体の前後の傾きで形を変えない）。
@@ -378,6 +387,7 @@ HAND_FORMS = ('open', 'half', 'fist', 'point')
 ELBOW_GLUE = float(os.environ.get('ELBOW_GLUE', '0'))
 HAND_EDGE = 0.45
 FILL_FROM, FILL_TO = 30, 60
+CAP_FROM = float(os.environ.get('CAP_FROM', '12'))
 SLEEVE_CAP = float(os.environ.get('SLEEVE_CAP', '30'))  # 広袖・肩鎧は 30·tanh(上腕の角度/30) 度まで（段1 の腕の試作 v1）
 for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
     a, b, h = f'ParamArm{side}A', f'ParamArm{side}B', f'ParamHand{side}'
@@ -386,11 +396,12 @@ for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
     fore, sleeve = f'arm{side}-forearm', f'arm{side}-sleeve'
     hands = [f'arm{side}-hand-{h}' for h in HAND_FORMS]
     plain = lambda layers: [mesh(x).split(':', 1)[1] for x in layers]  # noqa: E731
+    ecap, wcap = f'arm{side}-elbow-cap', f'arm{side}-wrist-cap'
     rotations = [
-        (f'RotArm{side}Shoulder', upper + [fore] + hands, shoulder, a, [(-30, -30 * out), (0, 0), (120, 120 * out)]),
+        (f'RotArm{side}Shoulder', upper + [ecap, wcap, fore] + hands, shoulder, a, [(-30, -30 * out), (0, 0), (120, 120 * out)]),
         (f'RotArm{side}Sleeve', [sleeve], shoulder, a,
          [(v, round(SLEEVE_CAP * math.tanh(v / SLEEVE_CAP) * out, 3)) for v in (-30, -15, 0, 15, 30, 45, 60, 90, 120)]),
-        (f'RotArm{side}Elbow', [fore] + hands, elbow, b, [(0, 0), (140, -140 * out)]),
+        (f'RotArm{side}Elbow', [wcap, fore] + hands, elbow, b, [(0, 0), (140, -140 * out)]),
         (f'RotHand{side}', hands, wrist, h, [(-60, -60), (0, 0), (60, 60)]),
     ]
     for rid, layers, origin, param, keys in rotations:
@@ -401,6 +412,11 @@ for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
     # 上腕の埋め（create_layout.py）: 中立では出さず、肩 FILL_FROM〜FILL_TO 度で出す（広袖の下から上腕が出る角度）。
     run('keyform_apply', {'changes': [{'op': 'set', 'target': mesh(f'arm{side}-upper-fill'), 'key': {a: v}, 'channels': {'opacity': o}}
                                       for v, o in ((-30, 0), (FILL_FROM, 0), (FILL_TO, 1), (120, 1))]}, f'fill-key-{side}', True, True)
+    # 関節の継ぎ目の円板（create_layout.py、BOXP-1202 M3）: 中立では出さず、肘・手首を CAP_FROM 度曲げたら不透明度 1。
+    run('keyform_apply', {'changes': [{'op': 'set', 'target': mesh(ecap), 'key': {b: v}, 'channels': {'opacity': o}}
+                                      for v, o in ((0, 0), (CAP_FROM, 1), (140, 1))]}, f'ecap-key-{side}', True, True)
+    run('keyform_apply', {'changes': [{'op': 'set', 'target': mesh(wcap), 'key': {h: v}, 'channels': {'opacity': o}}
+                                      for v, o in ((-60, 1), (-CAP_FROM, 1), (0, 0), (CAP_FROM, 1), (60, 1))]}, f'wcap-key-{side}', True, True)
     # 手の形: ParamHand{L,R}Form（0 開き・1 半握り・2 拳・3 指さし）で段1 の差分を不透明度で切り替える。
     # 形が違う手を半透明で重ねると二重に見えるので、整数の ±HAND_EDGE の外はほぼ切替（幅 0.1）。
     form = f'ParamHand{side}Form'

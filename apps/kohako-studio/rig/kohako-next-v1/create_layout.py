@@ -335,6 +335,68 @@ for bi, entry in enumerate(spec['layers']):
     a[region & known, 3] = 255
     bridge_px = int((region & known).sum())
 
+# 後ろ髪の奥の埋め（hair-backfill、BOXP-1202 M5・M4）: 頭の傾き・体の回転で後ろ髪の房（鎖ごとに揺れる）どうし・房と肩鎧や腕の間が
+# 開き、中立で髪だった所に背景が透ける。体の変形器（回らない・首より下）に付く一番奥の層として、y が BACKFILL_Y0（原画 px）より下で
+# 中立の一番手前の不透明な層が後ろ髪（tags に hair、三つ編みを除く）の画素を、髪の色を半径 BACKFILL_BLUR でぼかした色で埋める
+# （房の筋をそのまま写すと、ずれたとき二重の筋に見える）。外周から BACKFILL_ERODE 画素・中立の内側のすき間から BRIDGE_GAP 画素は
+# 空ける（髪が内側へ振れたとき、外形の外に取り残された髪として出ないように）。中立の見え方は変わらない（手前が不透明な所だけ）。
+# hair-bridge（首の変形器）をここまで広げる案は、傾きで首を中心に回って体の下まで残像が出たので使わない（draft14a）。
+BACKFILL_Y0 = int(os.environ.get('BACKFILL_Y0', '560'))
+BACKFILL_ERODE = int(os.environ.get('BACKFILL_ERODE', '24'))
+BACKFILL_BLUR = int(os.environ.get('BACKFILL_BLUR', '6'))
+# 体・腕などの髪でない手前の部品の縁から BACKFILL_NEAR 画素以内の髪だけ埋める（穴は髪が体・腕から離れる側で開く。外側の縁に
+# 置くと髪が内側へ寄ったとき外形の外に残る: draft14d で ±30° 約 1.6 万画素）。0 で制限なし。
+BACKFILL_NEAR = int(os.environ.get('BACKFILL_NEAR', '40'))
+backfill_px = 0
+for bfi, entry in enumerate(spec['layers']):
+    if entry.get('derive') != 'back-fill':
+        continue
+    top_hair = np.zeros((SRC_H, SRC_W), bool)
+    top_other = np.zeros((SRC_H, SRC_W), bool)
+    front = np.zeros((SRC_H, SRC_W), bool)
+    rgb_h = np.zeros((SRC_H, SRC_W, 3), np.float64)
+    decided = np.zeros((SRC_H, SRC_W), bool)
+    for j in range(len(images) - 1, bfi, -1):
+        e2, b = spec['layers'][j], images[j]
+        if e2.get('neutral', True) is False:
+            continue
+        opaque = b[:, :, 3] == 255
+        take = opaque & ~decided
+        if 'hair' in e2['tags'] and e2.get('role') != 'braid' and not e2['id'].startswith('braid'):
+            top_hair |= take
+            rgb_h[take] = b[take, :3]
+        elif 'hair' not in e2['tags'] and 'face' not in e2['tags']:
+            top_other |= take
+        front |= opaque
+        decided |= opaque
+    outside = np.zeros_like(front)
+    outside[0, :] = outside[-1, :] = outside[:, 0] = outside[:, -1] = True
+    outside &= ~front
+    while True:
+        nxt = grow4(outside, 8) & ~front
+        if (nxt == outside).all():
+            break
+        outside = nxt
+    yy = np.arange(SRC_H)[:, None]
+    region = top_hair & (yy >= BACKFILL_Y0) & ~grow4(outside, BACKFILL_ERODE) & ~grow4(~front, BRIDGE_GAP)
+    if BACKFILL_NEAR:
+        region &= grow4(top_other & (yy >= BACKFILL_Y0 - BACKFILL_NEAR), BACKFILL_NEAR)
+    # ぼかし（髪の画素だけの平均。箱フィルタを縦横に分けて）
+    acc = np.where(top_hair[:, :, None], rgb_h, 0.0)
+    cnt = top_hair.astype(np.float64)
+    for axis in (0, 1):
+        a2, c2 = np.zeros_like(acc), np.zeros_like(cnt)
+        for d in range(-BACKFILL_BLUR, BACKFILL_BLUR + 1):
+            a2 += np.roll(acc, d, axis)
+            c2 += np.roll(cnt, d, axis)
+        acc, cnt = a2, c2
+    col = acc / np.maximum(cnt, 1)[:, :, None]
+    out = np.zeros((SRC_H, SRC_W, 4), np.uint8)
+    out[region, :3] = np.clip(np.round(col[region]), 0, 255).astype(np.uint8)
+    out[region, 3] = 255
+    images[bfi] = out
+    backfill_px = int(region.sum())
+
 # 上腕の隠れた部分（広袖の下のカプセル）: 段1 では中立で見えないので縁が 2 値の不透明度で、画面左の腕は縁が点線、
 # 画面右の腕は下端（肘の上）が二股に切れている（切れ込みは中立で袖の内側が見えている所なので、上腕には足せない）。
 # 肩を 75 度より上げると広袖の下から出て、ギザギザの棒・二股に見える。
@@ -443,6 +505,46 @@ if 'cheek-blush-strong' in ids:
     cheek_strong = {'pixels': int((out[:, :, 3] > 0).sum()), 'ref': float(ref), 'alpha_max': int(out[:, :, 3].max()),
                     'gain': CHEEK_GAIN}
 
+# 関節の継ぎ目の円板（BOXP-1202 M3）: 肘・手首は上腕と前腕・前腕と手を別々に回すので、曲げると関節の外側に背景が
+# V 字に透ける。関節の回転の中心に、関係する部品の形の内側に収まる半径の円板（色は関節のまわりの部品の中立の画素の中央値、
+# 縁は主線の色）を置き、奥の部品として描く（parts.json で上腕・手より奥の位置、build.py で曲げたときだけ不透明度 1）。
+# 円板は回しても形が変わらないので、どちらの部品と一緒に動いても継ぎ目の奥を埋める。
+joint_cap = {}
+for ci, entry in enumerate(spec['layers']):
+    if entry.get('derive') != 'joint-cap':
+        continue
+    jx, jy = entry['joint']
+    union = np.zeros((SRC_H, SRC_W), bool)
+    for pid in entry['from']:
+        union |= images[ids.index(pid)][:, :, 3] > 0
+    yy, xx = np.mgrid[0:SRC_H, 0:SRC_W]
+    dist = np.hypot(xx - jx, yy - jy)
+    outside = ~union & (dist < 400)
+    radius = float(dist[outside].min()) if outside.any() else 40.0
+    radius = max(8.0, min(radius * entry.get('scale', 1.0), entry.get('max_radius', 60)))
+    near = union & (dist < radius + 30)
+    rgb = np.zeros((SRC_H, SRC_W, 3), np.uint8)
+    for pid in entry['color_from']:
+        b = images[ids.index(pid)]
+        m = b[:, :, 3] == 255
+        rgb[m] = b[m, :3]
+    lum = rgb.astype(np.float64) @ np.array([.299, .587, .114])
+    body = near & (lum >= 40) & rgb.any(axis=2)
+    dark = near & (lum < 40) & rgb.any(axis=2)
+    fill = np.median(rgb[body], axis=0) if body.sum() >= 20 else np.array([40, 36, 56])
+    line = np.median(rgb[dark], axis=0) if dark.sum() >= 20 else np.array([28, 24, 38])
+    out = np.zeros((SRC_H, SRC_W, 4), np.uint8)
+    disc = dist <= radius
+    out[disc, :3] = fill.astype(np.uint8)
+    ring = disc & (dist > radius - 2)
+    out[ring, :3] = line.astype(np.uint8)
+    out[disc, 3] = 255
+    aa = (dist > radius) & (dist <= radius + 1)
+    out[aa, :3] = line.astype(np.uint8)
+    out[aa, 3] = 110
+    images[ci] = out
+    joint_cap[entry['id']] = {'radius': round(radius, 1), 'fill': [int(v) for v in fill], 'line': [int(v) for v in line]}
+
 # 部品の切り口どうしが突き合わせ（重なり 0）だと、網目とテクスチャの補間で継ぎ目に背景が線状に透ける。
 # 各部品を、中立で手前の部品が不透明に覆っている所へだけ SEAM 画素広げる（中立の見え方は変わらない）。
 # 中立で見えない差分（開き口・閉じ線）は手前の覆いに数えない。
@@ -475,7 +577,7 @@ for entry, a in reversed(list(zip(spec['layers'], images))):
 # つなぎの層・上腕の埋め）を真緑、ほかの層を真赤に塗る（不透明度はそのまま）。配る p2lrt には使わない。
 if os.environ.get('MARKER') == '1':
     for entry, a in zip(spec['layers'], images):
-        hidden = 'under' in entry['id'] or entry.get('derive') in ('head-bridge', 'upper-fill')
+        hidden = 'under' in entry['id'] or entry.get('derive') in ('head-bridge', 'upper-fill', 'joint-cap', 'back-fill')
         a[:, :, :3] = (0, 255, 0) if hidden else (255, 0, 0)
 
 layers = []
@@ -511,5 +613,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap}, indent=2))
 print('layers', len(layers))

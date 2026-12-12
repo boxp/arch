@@ -10,6 +10,13 @@
    ]
   },
   {
+   "id": "hair-backfill",
+   "derive": "back-fill",
+   "tags": [
+    "top"
+   ]
+  },
+  {
    "id": "hair-bridge",
    "derive": "head-bridge",
    "tags": [
@@ -234,6 +241,27 @@
    ]
   },
   {
+   "id": "armL-elbow-cap",
+   "derive": "joint-cap",
+   "joint": [
+    1040,
+    1045
+   ],
+   "from": [
+    "armL-upper",
+    "armL-upper-under3",
+    "armL-forearm"
+   ],
+   "color_from": [
+    "armL-forearm"
+   ],
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
    "id": "armL-upper",
    "file": "parts/armL-upper.png",
    "tags": [
@@ -265,6 +293,26 @@
     "arm",
     "left"
    ]
+  },
+  {
+   "id": "armL-wrist-cap",
+   "derive": "joint-cap",
+   "joint": [
+    1130,
+    1242
+   ],
+   "from": [
+    "armL-forearm",
+    "armL-hand-open"
+   ],
+   "color_from": [
+    "armL-hand-open"
+   ],
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
   },
   {
    "id": "armL-hand-open",
@@ -756,6 +804,26 @@
    ]
   },
   {
+   "id": "armR-elbow-cap",
+   "derive": "joint-cap",
+   "joint": [
+    520,
+    985
+   ],
+   "from": [
+    "armR-upper",
+    "armR-forearm"
+   ],
+   "color_from": [
+    "armR-forearm"
+   ],
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
    "id": "armR-upper",
    "file": "parts/armR-upper.png",
    "tags": [
@@ -779,6 +847,26 @@
     "arm",
     "right"
    ]
+  },
+  {
+   "id": "armR-wrist-cap",
+   "derive": "joint-cap",
+   "joint": [
+    408,
+    1238
+   ],
+   "from": [
+    "armR-forearm",
+    "armR-hand-open"
+   ],
+   "color_from": [
+    "armR-hand-open"
+   ],
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
   },
   {
    "id": "armR-hand-open",
