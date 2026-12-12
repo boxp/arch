@@ -4,6 +4,8 @@ import type { NoteChat } from './note-chat.js'
 import { createIncidents, syntheticIncidents } from './incidents.js'
 import { must } from './must.js'
 import { isVisitText } from './visit.js'
+import { VERIFY_MODEL_HEADER, verifyModelTag } from './verify-models.js'
+import type { ModelRoute } from './model-trial.js'
 import { createAttachments, AttachmentError, ATTACHMENT_IMAGE_TOTAL, ATTACHMENT_TEXT_TOTAL } from './attachments.js'
 import { OTHER_MAX_BYTES, PDF_MAX_BYTES } from './attachment-limits.js'
 import { createGeocoder } from './geocode.js'
@@ -107,7 +109,11 @@ export function createApp(opts: {
     verifier: ReturnType<typeof createConversation>
     /** BOXP-1074: Even AI 専用の会話（家の通常会話・送信待ちと分ける）。無ければ Even の発言は 503。 */
     evenai?: ReturnType<typeof createConversation>
+    /** BOXP-1218: 検証用のモデル別の会話（model 名 → 会話）。header x-kohako-model で選ぶ。無ければ header は 400。 */
+    verifierModels?: Map<string, ReturnType<typeof createConversation>>
   }
+  /** BOXP-1218: conversations を渡さない時に作る、検証用のモデル別の会話の一覧（設定の並び順）。 */
+  verifyModels?: ModelRoute[]
   /** BOXP-1074 決まり 7: 会話をまたぐ排他と Even の受付が見る台帳（conversations と同じものを渡す）。 */
   ledger?: GateLedger
   status?: { get: () => Promise<StatusPayload>; ticket: (id: string) => Promise<TicketResult> }
@@ -159,6 +165,20 @@ export function createApp(opts: {
             delivery: opts.delivery,
           }),
           evenai: createConversation({ now, hermes: opts.hermes, prefix: 'kohako-web-evenai', ledger }),
+          verifierModels: new Map(
+            (opts.verifyModels ?? []).map((route, i) => [
+              route.model,
+              createConversation({
+                now,
+                hermes: must(opts.hermes),
+                prefix: 'kohako-verify',
+                geocode,
+                delivery: opts.delivery,
+                route,
+                sessionTag: verifyModelTag(i),
+              }),
+            ]),
+          ),
         }
       : undefined)
   const telop =
@@ -218,13 +238,23 @@ export function createApp(opts: {
       if (path === '/healthz' && method === 'GET') return json(200, { ok: true })
       const principal = await opts.authenticate(req.headers)
       if (!principal) return json(401, { error: 'unauthenticated' })
+      // BOXP-1218: header x-kohako-model は検証用だけ。設定に無いモデル・他の身元は既定の会話へ流さず断る。
+      const pickedModel = req.headers[VERIFY_MODEL_HEADER]
+      const modelConv =
+        pickedModel === undefined
+          ? undefined
+          : principal === 'verifier' && typeof pickedModel === 'string'
+            ? conversations?.verifierModels?.get(pickedModel)
+            : undefined
+      if (pickedModel !== undefined && !modelConv) return json(400, { error: 'model_not_allowed' })
       // 眼鏡の入口は本人の操作なので、家と同じ会話（owner）を使う。BOXP-1074: Even AI は Even 専用の会話。
       const conv =
-          principal === 'notifier' || principal === 'telop'
+          modelConv ??
+          (principal === 'notifier' || principal === 'telop'
             ? undefined
             : principal === 'evenai'
               ? conversations?.evenai
-              : conversations?.[principal === 'g2' ? 'owner' : principal],
+              : conversations?.[principal === 'g2' ? 'owner' : principal]),
         base = '/kohako/api/v1/'
       /**
        * BOXP-1074: 依頼を受付番号で探す。家の本人は家の会話と Even の会話の両方（Even の承認・停止は家の画面だけ）。

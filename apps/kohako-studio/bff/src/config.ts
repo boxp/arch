@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path'
 import { parseModelTrial } from './model-trial.js'
+import { parseVerifyModels } from './verify-models.js'
 export function readConfig(env: NodeJS.ProcessEnv) {
   const team = env.KOHAKO_ACCESS_TEAM_DOMAIN ?? '',
     audience = env.KOHAKO_ACCESS_AUD ?? '',
@@ -87,6 +88,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   const modelTrial = parseModelTrial(env.KOHAKO_MODEL_TRIAL)
   // 保存先が無いと回数と失敗の回数が再起動で消え、上限を超えて指定が続くので、試行を始めない。
   if (modelTrial && !dataDir) throw Error('invalid model trial configuration')
+  // BOXP-1218: 検証用会話だけが選べるモデル（provider:model のカンマ区切り）。未設定なら header は 400。
+  const verifyModels = parseVerifyModels(env.KOHAKO_VERIFY_MODELS)
   const port = Number(env.KOHAKO_BFF_PORT ?? '8787')
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('invalid port')
   return {
@@ -98,6 +101,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     g2SharedContext: g2SharedContext === 'telegram-dm',
     g2TelegramUserId,
     modelTrial,
+    verifyModels,
     dataDir,
     pushSubject,
     quietHours,
