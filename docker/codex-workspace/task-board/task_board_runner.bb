@@ -9431,13 +9431,15 @@
 (defn continuation-step
   "Spec 6, steps 1-8, for one continuation run. Pure.
   facts: {:run-id, :class (:progress|:probe|:none), :external? bool, :dep? bool,
-          :receipt review-id-or-nil, :review-hold? bool, :review-ticket? bool}.
+          :receipt review-id-or-nil, :review-hold? bool, :review-ticket? bool,
+          :review-unknown? bool}. :review-unknown? (the scan failed) keeps a
+  review ticket from stopping: spec 8 never makes a Blocked of an unknown.
   Returns {:state, :outcome (:continue|:gate-opened|:stop), :reason, :milestone?, :review}."
   [state facts cfg]
   (let [state (merge continuation-zero state)]
     (if (and (:run-id facts) (= (:run-id facts) (:last-run-id state)))
       (assoc (:last-result state) :state state)
-      (let [{:keys [class external? dep? receipt review-hold? review-ticket?]} facts
+      (let [{:keys [class external? dep? receipt review-hold? review-ticket? review-unknown?]} facts
             s (update state :total inc)
             s (case class
                 :progress (assoc s :hard 0 :soft 0)
@@ -9455,6 +9457,7 @@
                 (:applied? review) (-> (assoc :hard 0 :soft 0 :unverified 0 :gate nil) (update :reviews inc)))
             cond* (continuation-gate-condition s cfg)
             [s outcome] (cond
+                          (and cond* review-ticket? review-unknown?) [s :continue]
                           (and cond* review-ticket?) [s :stop]
                           (and (:gate s) (not cond*)) [(assoc s :gate nil) :continue]
                           (and (:gate s) review-hold?) [s :continue]
@@ -9509,20 +9512,44 @@
 
 (defn continuation-restore
   "Spec 12: the counts of a ticket missing from the state file come from its
-  latest summary.edn (`:review-gate :continuation`), otherwise zero."
+  latest summary.edn (`:review-gate :continuation`), otherwise zero. The
+  duplicate checks are rebuilt from every summary of a continuation run under
+  observe / progress (one with `:review-gate :continuation`), oldest first:
+  the reviews decided there (spec 8: never decided twice), the PR heads and
+  merges the gate checked (spec 5: not a new external check again) and the
+  last progress pairs (spec 4: the same text stays the same). Only those
+  summaries are read, so nothing is remembered that the state file would not
+  have held. What cannot be rebuilt (the highest stage, the TODO count, the
+  last run id) is left out: a missing value only makes a gate come earlier."
   [ticket-id]
   (try
-    (let [dir (fs/path (root) "runs" ticket-id)]
-      (or (when (fs/exists? dir)
-            (->> (fs/list-dir dir)
-                 (map #(fs/path % "summary.edn"))
-                 (filter fs/exists?)
-                 (sort-by #(fs/file-time->millis (fs/last-modified-time %)))
-                 reverse
-                 (some #(try (some-> (read-edn-file % nil) :review-gate :continuation
-                                     (select-keys [:hard :soft :unverified :reviews :gate :total]))
-                             (catch Exception _ nil)))))
-          {}))
+    (let [dir (fs/path (root) "runs" ticket-id)
+          cfg (continuation-config)
+          sums (when (fs/exists? dir)
+                 (->> (fs/list-dir dir)
+                      (map #(fs/path % "summary.edn"))
+                      (filter fs/exists?)
+                      (sort-by #(fs/file-time->millis (fs/last-modified-time %)))
+                      (keep #(try (let [m (read-edn-file % nil)]
+                                    (when (map? (get-in m [:review-gate :continuation])) m))
+                                  (catch Exception _ nil)))
+                      vec))]
+      (if-let [latest (peek sums)]
+        (let [heads (mapcat (fn [m] (map (fn [[u h]] (str u "@" h)) (get-in m [:review-gate :checked-pr-heads]))) sums)
+              merged (mapcat #(get-in % [:review-gate :merged-pr-urls]) sums)
+              decided (into {} (keep (fn [m] (when-let [{:keys [id] :as r} (get-in m [:review-gate :continuation :review])]
+                                               (when id [id (dissoc r :id)])))
+                                     sums))
+              recent (keep (fn [m] (when (string? (:progress m))
+                                     (let [{:keys [pair]} (progress-class (:progress m) [])]
+                                       (when (and pair (some seq pair)) pair))))
+                           sums)]
+          (cond-> (select-keys (get-in latest [:review-gate :continuation]) [:hard :soft :unverified :reviews :gate :total])
+            (seq heads) (assoc :heads (vec (take-last 64 (distinct heads))))
+            (seq merged) (assoc :merged (vec (take-last 64 (distinct merged))))
+            (seq decided) (assoc :decided-reviews decided)
+            (seq recent) (assoc :recent (vec (take-last (:recent cfg) recent)))))
+        {}))
     (catch Exception _ {})))
 
 (defn read-continuation-state
@@ -9587,7 +9614,8 @@
                                       {:run-id run-id :class (:class cls)
                                        :external? (boolean (seq kinds)) :dep? (boolean (:dep? facts))
                                        :receipt (:receipt facts) :review-hold? (boolean (:review-hold? facts))
-                                       :review-ticket? (boolean (:review-ticket? facts))}
+                                       :review-ticket? (boolean (:review-ticket? facts))
+                                       :review-unknown? (boolean (:review-unknown? facts))}
                                       cfg)
                res (assoc res :class (:reason cls) :external kinds)
                s (cond-> (:state res)
@@ -9625,7 +9653,8 @@
                                 (some #(or (contains? #{"ready" "in-progress"} (:status %))
                                            (and (= "done" (:status %)) (not (stagnation-review-received? text (:id %)))))
                                       (when (sequential? reviews) reviews))))
-     :review-ticket? (boolean (and text (stagnation-review-of text)))}))
+     :review-ticket? (boolean (and text (stagnation-review-of text)))
+     :review-unknown? (boolean (or (nil? text) (= ::unknown reviews) (nil? received)))}))
 
 (defn continuation-reason-text [[kind n]]
   (case kind :hard (str "無進展 " n " 連続") :probe (str "無進展と仮説検証 " n " 連続") :unverified (str "外の確認なし " n " 連続") nil))
@@ -9739,6 +9768,19 @@
          (when (:milestone? c)
            (str " 節目の記録: " (continuation-counts-text c) "・直近の外の確認 "
                 (if (seq (:last-external c)) (str/join "・" (map continuation-kind-labels (:last-external c))) "なし") "。")))))
+
+(defn continuation-note-tail
+  "The final note's continuation part. A handoff keeps its own bullet for the
+  move, but the gate, milestone and review lines (spec 6 steps 7-8, 8) are
+  written on it as well (codex review of arch#16630)."
+  [continuing? handoff-to assignee review-gate]
+  (when continuing?
+    (if handoff-to
+      (continuation-note-extra review-gate)
+      (str " Ready継続: 担当 " assignee " のまま次 run へ（"
+           (continuation-label review-gate)
+           "）。次action: 残作業を確認し、gate 通過済みなら承認範囲内で merge・配備・検証を進める。"
+           (continuation-note-extra review-gate)))))
 
 
 (defn final-note [run-id next-status result last-message review-gate idle-timeout?]
@@ -13378,7 +13420,7 @@
                                                            (try (continuation-facts ticket-id run-id review-gate last-message)
                                                                 (catch Exception e
                                                                   (log! (str "continuation facts unavailable for " ticket-id ": " (.getMessage e)))
-                                                                  {:progress-line (progress-marker last-message) :review-hold? true}))))
+                                                                  {:progress-line (progress-marker last-message) :review-hold? true :review-unknown? true}))))
                                   review-gate)
                     next-status (if idle-timeout?
                                   "in-progress"
@@ -13686,11 +13728,7 @@
                     (append-note! ticket-id (str (final-note run-id next-status result last-message review-gate idle-timeout?)
                                                  (when-let [progress (when-not idle-timeout? (progress-marker last-message))]
                                                    (str " 進展記録: " progress))
-                                                 (when (and continuing? (not handoff-to))
-                                                   (str " Ready継続: 担当 " assignee " のまま次 run へ（"
-                                                        (continuation-label review-gate)
-                                                        "）。次action: 残作業を確認し、gate 通過済みなら承認範囲内で merge・配備・検証を進める。"
-                                                        (continuation-note-extra review-gate)))
+                                                 (continuation-note-tail continuing? handoff-to assignee review-gate)
                                                  (when (= "owner-acceptance" outcome)
                                                    owner-acceptance-contract)))
                     ;; The handoff record is its own bullet that starts with its

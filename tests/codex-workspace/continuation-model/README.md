@@ -44,9 +44,9 @@ Task Board runner の **継続 run ごとの数え（無進展・仮説検証・
 
 ## モデルが扱わないもの（この方式では見つけられない）
 
-- **区分と外の確認の読み取り**: 進展記録の文字列の解釈（`progress-class`、同文の判定）、PR の head・merge・段階・TODO の比較（`continuation-observe`）、
+- **区分と外の確認の読み取り**（レビュー票そのもので走査に失敗したときに止めない分岐 `:review-unknown?` を含む）: 進展記録の文字列の解釈（`progress-class`、同文の判定）、PR の head・merge・段階・TODO の比較（`continuation-observe`）、
   レビュー票と Notes の走査（`continuation-facts`）。これらは `../task-board-continuation-policy-test.bb` が仕様 13 章の例で見る。
-- **状態ファイルの読み書き**（`continuation-state.edn`、`summary.edn` からの復元、読めないファイルの退避）と方針の切り替え（`count`・`observe`・`progress`）。同じく単体テストと e2e（`task-board-runner-test.sh` の `test_continuation_progress_policy_end_to_end`）。
+- **状態ファイルの読み書き**（`continuation-state.edn`、`summary.edn` からの復元＝数えと判定済みレビュー・既出 head・直近の記録、読めないファイルの退避）と方針の切り替え（`count`・`observe`・`progress`）。同じく単体テストと e2e（`task-board-runner-test.sh` の `test_continuation_progress_policy_end_to_end`）。
 - **TODO 保留の連続**（9 章、`consume-todo-hold!`）と Blocked への遷移・イベント・文面。単体テスト・e2e が見る。
 - **同時実行**。数えは `with-gate-failure-budget-lock` の中で 1 回だけ書く。排他そのものは対象外。TLA+ は使わない（新しい process・再送・割り込み再開を足さず、終了処理の 1 区間でだけ書くため。仕様 14 章）。
 - **同じ run id の 2 回目**は手順に入れない（`same_run_once` と単体テスト `n10` が見る）。
