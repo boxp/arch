@@ -308,6 +308,25 @@ for (const [device, viewport, mobile] of [
     await settle(page)
     s = await jumpState(page, ...NB)
     check('note-short-hidden', !s.visible && s.hidden, s)
+    // 4b: 長い本文（ボタンと余白あり）から、余白を足すと 2 倍を超えるが本文だけでは 2 倍に満たない本文へ替える → 出ない（J1 は足す前の本文の高さで見る）
+    const boundary = await page.evaluate(async () => {
+      const el = document.querySelector('#note-preview-body'),
+        btn = document.querySelector('#note-preview-jump'),
+        frame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+        block = (px) => Object.assign(document.createElement('div'), { style: `height:${px}px` })
+      // 本文だけの高さ（ボタンを出さない 1〜2 倍の間で測る。見える高さより短いと scrollHeight が切り上がるため）
+      const h = el.clientHeight
+      el.replaceChildren(block(h * 1.2))
+      await frame()
+      const base = el.scrollHeight - h * 1.2
+      el.replaceChildren(block(h * 3))
+      await frame()
+      const longShown = !btn.hidden
+      el.replaceChildren(block(2 * h - base - 20))
+      await frame()
+      return { h, base, longShown, natural: 2 * h - 20, sh: el.scrollHeight, hidden: btn.hidden }
+    })
+    check('note-boundary-after-long-hidden', boundary.longShown && boundary.hidden, boundary)
     await page.click('#note-preview-close')
     await page.waitForFunction(() => document.querySelector('#note-preview').hidden)
 
@@ -374,6 +393,11 @@ for (const [device, viewport, mobile] of [
     await settle(page)
     s = await jumpState(page, ...TB)
     check('nav-back-restores-and-direction', Math.abs(s.top - topBefore) <= 2 && s.aria === '先頭へ移動', { s, topBefore })
+    // 7: 長い票で末尾から「先頭へ」を押す
+    await page.click('#board-ticket-jump')
+    await settle(page)
+    s = await jumpState(page, ...TB)
+    check('ticket-press-start', s.top === 0 && s.aria === '末尾へ移動', s)
     check('no-storage', await page.evaluate(() => !Object.keys(localStorage).some((k) => /jump|末尾|先頭/.test(k))))
   } catch (e) {
     failures.push(`${device}: exception ${e.message}`)

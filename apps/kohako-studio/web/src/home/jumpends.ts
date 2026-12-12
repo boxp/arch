@@ -61,14 +61,35 @@ export function attachJumpEnds(scroller: HTMLElement, button: HTMLButtonElement,
   he.textContent = 'へ'
   button.replaceChildren(arrow, word)
   let dir: JumpDir | null = null
+  // .je-on で足した本文の下の余白の高さ。出すかの判定（J1）は足す前の本文の高さで見る（足した余白で居残らない）。
+  let extra = 0
+  function measureExtra() {
+    if (!scroller.classList.contains('je-on')) return 0
+    const top = scroller.scrollTop
+    const on = scroller.scrollHeight
+    scroller.classList.remove('je-on')
+    const off = scroller.scrollHeight
+    scroller.classList.add('je-on')
+    scroller.scrollTop = top
+    return Math.max(0, on - off)
+  }
+  /** measure: 中身や大きさが変わったかもしれない時だけ余白を測り直す（送っただけなら前の値を使う）。 */
+  function view(measure: boolean) {
+    if (measure) extra = measureExtra()
+    const sh = scroller.scrollHeight,
+      h = scroller.clientHeight
+    if (!jumpView(0, sh - extra, h)) return null
+    return jumpView(scroller.scrollTop, sh, h)
+  }
 
-  function update() {
-    const next = jumpView(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight)
+  function update(measure = true) {
+    const next = view(measure)
     if (next === dir) return
     dir = next
     button.hidden = !next
     // 出している間だけ本文の下の余白を広げる（CSS の .je-on）。
     scroller.classList.toggle('je-on', !!next)
+    extra = measureExtra()
     if (!next) return
     const l = jumpLabel(next)
     arrow.textContent = l.short[0]
@@ -96,11 +117,11 @@ export function attachJumpEnds(scroller: HTMLElement, button: HTMLButtonElement,
     watchChildren()
     update()
   }).observe(scroller, { childList: true })
-  scroller.addEventListener('scroll', update, { passive: true })
+  scroller.addEventListener('scroll', () => update(false), { passive: true })
   for (const t of ['wheel', 'touchstart', 'pointerdown', 'keydown'])
     scroller.addEventListener(t, () => follow.stop(), { passive: true })
   button.addEventListener('click', () => {
-    const d = jumpView(scroller.scrollTop, scroller.scrollHeight, scroller.clientHeight)
+    const d = view(true)
     if (!d) return
     follow.press(d, now())
     scroller.scrollTop = jumpTarget(d, scroller.scrollHeight, scroller.clientHeight)
