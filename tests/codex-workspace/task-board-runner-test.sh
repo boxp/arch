@@ -3587,6 +3587,74 @@ BOARD
 
 test_task_board_pbt_properties() { bb "${ROOT_DIR}/tests/codex-workspace/task_board_pbt_test.bb"; }
 
+# BOXP-1200: the progress / stagnation continuation policy (vault spec
+# Projects/task-board-continuation-policy/spec.md, examples P1 and N1).
+test_continuation_policy_unit() { bb "${ROOT_DIR}/tests/codex-workspace/task-board-continuation-policy-test.bb"; }
+# Replay of the Lean model sequences (continuation-model/) until the model is in
+# test-task-board-lock-model.yml (a CI definition change, owner-confirmed).
+test_continuation_model_replay() { bb "${ROOT_DIR}/tests/codex-workspace/task-board-continuation-trace-test.bb"; }
+
+test_continuation_progress_policy_end_to_end() {
+  local tmp vault state bin prompt_log round
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  prompt_log="${tmp}/prompt"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  make_fake_gh "${bin}"
+
+  # P1: progress runs continue past the old limit (set to 2 here); no Owner stop.
+  write_board "${vault}" "- [ ] [[Tickets/BOXP-601|BOXP-601: progress]] #ticket status::in-progress"
+  write_ticket "${vault}" BOXP-601 in-progress codex
+  for round in 1 2 3 4 5 6 7 8 9 10; do
+    PATH="${bin}:$PATH" CODEX_TASK_BOARD_CONTINUATION_POLICY=progress CODEX_TASK_BOARD_CONTINUATION_LIMIT=2 \
+      CODEX_FAKE_PROMPT_LOG="${prompt_log}" \
+      CODEX_FAKE_MESSAGE="TASK_BOARD_PROGRESS: 区分=進展; 段階=作成; 進展=改善 ${round}; 根拠=比較 ${round}; 次=続き
+TASK_BOARD_REVIEW_PR: none
+TASK_BOARD_RESULT: continue" run_tick "${vault}" "${state}" env >"${tmp}/p${round}"
+    assert_file_contains "${vault}/Tickets/BOXP-601.md" '^status: ready$'
+  done
+  assert_file_contains "${vault}/Tickets/BOXP-601.md" '^assignee: codex$'
+  assert_file_contains "${vault}/Tickets/BOXP-601.md" '継続 通算 10・無進展 0・仮説検証 0・外の確認なし 10'
+  assert_file_contains "${vault}/Tickets/BOXP-601.md" '節目の記録: 継続 通算 8'
+  assert_file_not_contains "${vault}/Tickets/BOXP-601.md" '停滞関門'
+  assert_file_contains "${prompt_log}" 'TASK_BOARD_PROGRESS: 区分=<進展|仮説検証|進展なし>'
+  [[ ! -e "${state}/continuation-budget.edn" ]] || assert_file_not_contains "${state}/continuation-budget.edn" 'BOXP-601'
+
+  # N1: the same failure again: the gate opens at the 3rd run, the 5th stops for the Owner.
+  write_board "${vault}" "- [ ] [[Tickets/BOXP-602|BOXP-602: stuck]] #ticket status::in-progress"
+  write_ticket "${vault}" BOXP-602 in-progress codex
+  for round in 1 2 3 4 5; do
+    : >"${prompt_log}"
+    PATH="${bin}:$PATH" CODEX_TASK_BOARD_CONTINUATION_POLICY=progress \
+      CODEX_FAKE_PROMPT_LOG="${prompt_log}" \
+      CODEX_FAKE_MESSAGE=$'TASK_BOARD_PROGRESS: 区分=進展なし; 段階=検証; 進展=なし; 根拠=同じ失敗; 次=再試行\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+      run_tick "${vault}" "${state}" env >"${tmp}/n${round}"
+    if [[ "${round}" == 3 ]]; then
+      assert_file_contains "${vault}/Tickets/BOXP-602.md" '停滞関門: 理由=無進展 3 連続'
+      assert_file_contains "${vault}/Tickets/BOXP-602.md" '^status: ready$'
+    fi
+    if [[ "${round}" == 4 ]]; then
+      assert_file_contains "${prompt_log}" 'Stagnation gate .停滞関門. is open for this ticket'
+      assert_file_contains "${vault}/Tickets/BOXP-602.md" '^status: ready$'
+    fi
+  done
+  assert_file_contains "${vault}/Tickets/BOXP-602.md" '^status: blocked$'
+  assert_file_contains "${vault}/Tickets/BOXP-602.md" '^assignee: boxp$'
+  assert_file_contains "${vault}/Tickets/BOXP-602.md" 'category=stagnation-stop'
+  # Stays stopped; the Owner's resume starts the counts again.
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_CONTINUATION_POLICY=progress CODEX_FAKE_START_LOG="${tmp}/starts" run_tick "${vault}" "${state}" env >"${tmp}/n6"
+  [[ ! -e "${tmp}/starts" ]] || fail 'a stagnation stop must not start again by itself'
+  bb "${HELPER}" update BOXP-602 --vault "${vault}" --lane Blocked --assignee codex >/dev/null
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_CONTINUATION_POLICY=progress \
+    CODEX_FAKE_MESSAGE=$'TASK_BOARD_PROGRESS: 区分=進展なし; 段階=検証; 進展=なし; 根拠=同じ失敗; 次=再試行\nTASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue' \
+    run_tick "${vault}" "${state}" env >"${tmp}/n7"
+  assert_file_contains "${vault}/Tickets/BOXP-602.md" '^status: ready$'
+  assert_file_contains "${vault}/Tickets/BOXP-602.md" '継続 通算 1・無進展 1・'
+}
+
 prune_git() {
   git -c user.name=prune-test -c user.email=prune-test@example.com -c commit.gpgsign=false "$@"
 }

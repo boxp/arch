@@ -2390,7 +2390,9 @@
                             ;; BOXP-1141: enumerated value, class and in-gate re-runs only.
                             :review-failure-code :review-failure-class :review-reruns
                             ;; BOXP-1143: designated reviewer records (enumerated/structured only).
-                            :reviewer :reviewers :reviewer-designation]))
+                            :reviewer :reviewers :reviewer-designation
+                            ;; BOXP-1200: progress counts (numbers and enumerated values only).
+                            :continuation :stagnation-stop? :todo-hold-count]))
 
 (defn review-judgment-ids
   "BOXP-984: the Hn named by an invalid-output gate, kept only when Hn-shaped."
@@ -3771,7 +3773,7 @@
 (defn delegation-prompt []
   (str "Delegation contract: run `python3 " delegation-helper " run` with the subtask on stdin. "
        "This runs one lower-cost Codex child; verify its result. Each run gets one attempt, so put the whole subtask in it, and let the helper finish: it stops itself after 30 minutes, so give any wrapper a longer timeout and do not stop it early. "
-       "A refused second attempt ('Delegation already attempted'), a child failure or a timeout is not a blocker by itself: record what happened in Notes, then finish what you safely can or return continue so the next run gets a new attempt (automatic continuations are limited). "
+       "A refused second attempt ('Delegation already attempted'), a child failure or a timeout is not a blocker by itself: record what happened in Notes, then finish what you safely can or return continue so the next run gets a new attempt (automatic continuations without progress are limited). "
        "Delegation counts as unavailable, so return blocked, only when a retry cannot help: missing authentication or permission, an authentication or budget hold, or the same failure repeating across runs. Never substitute another model or API. "
        "If the entire task is exempt, record exactly one reason using `python3 " delegation-helper
        " exempt <reason>` where reason is small-task, shared-context, elevated-permissions, final-judgment, or full-reasoning. "
@@ -3831,7 +3833,7 @@
          "- blocked: only for a new Owner decision, owner-only acceptance, missing permission, an external dependency, an unrecoverable failure or a finite retry limit. ")
        "Before returning it, append to Notes: reason, required input or clearing condition, who resolves it, and the next action after it clears. 'PR created', 'reported', or fixable review findings are not blockers.\n"
        "- Outside the approved scope, or anything needing new permission, billing or an unapproved production change: do not perform it; return blocked.\n"
-       "- Do not return continue just to wait for time to pass or an outside event: the next run starts right away and automatic continuations are limited. "
+       "- Do not return continue just to wait for time to pass or an outside event: the next run starts right away and automatic continuations without progress are limited. "
        (if (waiting-lane-enabled?)
          (if (blocked-owner-only?)
            "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when only the Owner can act.\n"
@@ -4104,20 +4106,54 @@
     nil (str "Review route " stagnation-review-assignee " quota: unknown (not read as available). A review ticket may still be created; the runner holds its start while the limit is rejected.\n")
     (str "Review route " stagnation-review-assignee " quota: last observation does not reject it (not a promise of capacity).\n")))
 
-(def progress-record-contract
+(declare continuation-policy continuation-state-of continuation-reason-text continuation-config)
+
+(def progress-class-contract
+  (str "区分 (BOXP-1200) is the kind of this run: 進展 = the acceptance criteria are closer, shown by an artifact, a reproduction or a comparison; "
+       "仮説検証 = no better result yet, but you tested one named hypothesis and its result changed the next step (a rejected option or an isolated cause counts); "
+       "進展なし = neither (only rebuilding the environment, only a CI re-run, only waiting, the same attempt again). "
+       "The runner counts runs without 進展 and runs where it sees no outside change (a new PR head that passed the gates, a merge, a later 段階, a completed TODO); "
+       "after too many in a row it opens a stagnation gate (no Owner notification), and only an unpassed gate stops the ticket for the Owner. Write the kind honestly; the same 進展/根拠 text as a recent run counts as 進展なし.\n"))
+
+(defn progress-record-contract []
   (str "Progress record (進展記録): put exactly one line in your final message, in short Japanese:\n"
-       "  TASK_BOARD_PROGRESS: 段階=<作成|検証|配備|本人受入>; 進展=<受入条件に対して今回進んだ点>; 根拠=<現物・再現・比較の証拠>; 次=<残る問題と次に変える仮説>\n"
+       (if (= "count" (continuation-policy))
+         "  TASK_BOARD_PROGRESS: 段階=<作成|検証|配備|本人受入>; 進展=<受入条件に対して今回進んだ点>; 根拠=<現物・再現・比較の証拠>; 次=<残る問題と次に変える仮説>\n"
+         (str "  TASK_BOARD_PROGRESS: 区分=<進展|仮説検証|進展なし>; 段階=<作成|検証|配備|本人受入>; 進展=<受入条件に対して今回進んだ点>; 根拠=<現物・再現・比較の証拠>; 次=<残る問題と次に変える仮説>\n"
+              progress-class-contract))
        "The runner copies this line into Notes and the run summary, and shows it to the next run under Previous run summaries (:progress). Do not repeat it as a long note. "
        "PR count, changed lines, run count or green CI alone is not progress; progress means the acceptance criteria are closer, shown by an artifact, a reproduction or a comparison.\n"))
 
+(defn continuation-gate-section
+  "Policy progress (spec 7, 12): the fixed section for a run whose ticket has
+  an open stagnation gate, and one line when the previous run had no progress
+  record. Empty under count and observe."
+  [ticket-id]
+  (when (= "progress" (continuation-policy))
+    (let [s (try (continuation-state-of ticket-id) (catch Exception _ nil))
+          gate (:gate s)]
+      (str (when (= :missing (get-in s [:last-result :class]))
+             "The previous run had no progress record (TASK_BOARD_PROGRESS); it was counted as no progress.\n")
+           (when gate
+             (str "Stagnation gate (停滞関門) is open for this ticket: reason="
+                  (continuation-reason-text [(:reason gate) (case (:reason gate) :hard (:hard s) :probe (+ (:hard s 0) (:soft s 0)) (:unverified s))])
+                  ", runs that did not pass it so far: " (:misses gate 0) " of " (:max-misses (continuation-config)) ". Before other work choose exactly one exit:\n"
+                  "1. Show evidence: for no progress / probes, do work that lets you write 区分=進展 with a comparison as 根拠; for no outside check, cause one the runner sees (a new PR head that passes the gates, a merge, a later 段階, a completed TODO). A self-report alone does not close the gate.\n"
+                  "2. Request a stagnation review with the procedure below (receive a finished, unreceived review first; if a review of the same problem was already received and there is no new evidence, choose 4 instead).\n"
+                  "3. Wait: if only an outside party or a time is awaited, return waiting with its condition (when the review route's quota is rejected, wait until its reset; without a known time, blocked with TASK_BOARD_WAIT_REASON: external-hold).\n"
+                  "4. Ask the Owner: if only the Owner can decide, return blocked with TASK_BOARD_WAIT_REASON: owner-decision and one short choice.\n"
+                  "A second run that leaves the gate open without one of these stops the ticket for the Owner (stagnation-stop).\n"))))))
+
 (defn stagnation-requester-prompt [ticket-id ticket-text reviews quota-status]
+
   (let [helper "~/.claude/skills/obsidian-task-board/bin/task-board.bb"
         open (filter stagnation-review-open? reviews)
         unreceived (filter #(and (= "done" (:status %)) (not (stagnation-review-received? ticket-text (:id %)))) reviews)
         stopped (filter #(not (contains? #{"ready" "in-progress" "done"} (:status %))) reviews)]
-    (str progress-record-contract
+    (str (progress-record-contract)
+         (continuation-gate-section ticket-id)
          "Stagnation check (停滞確認, judged by you from the :progress lines above and the Notes): a stagnation candidate is the same unresolved problem with no comparative improvement, repeated rejection without an updated usable artifact, the same hypothesis retried with small tweaks, or a local metric improving while the goal does not get closer. "
-         "It is NOT stagnation when an independent stage is progressing, when waiting for the Owner or an external system, on a real quota/permission/cost shortage, for a legitimate CI re-run, or merely because of the run count or the continuation limit.\n"
+         "It is NOT stagnation when an independent stage is progressing, when waiting for the Owner or an external system, on a real quota/permission/cost shortage, for a legitimate CI re-run, or merely because of the run count.\n"
          (stagnation-review-status-line ticket-text reviews)
          (fable-review-quota-line quota-status)
          (cond
@@ -9313,17 +9349,297 @@
 (defn continuation-limit []
   (env-long "CODEX_TASK_BOARD_CONTINUATION_LIMIT" "8"))
 
-(defn clear-continuation-budget! [ticket-id]
+(declare clear-continuation-state!)
+(defn clear-continuation-budget!
+  "Done and the Owner's blocked-retry: the fixed-limit count and the progress
+  counts (BOXP-1200) of the ticket start again."
+  [ticket-id]
   (with-gate-failure-budget-lock
    (fn []
      (let [budget (read-edn-file (continuation-budget-path) {})]
        (when (contains? budget ticket-id)
-         (write-edn-file! (continuation-budget-path) (dissoc budget ticket-id)))))))
+         (write-edn-file! (continuation-budget-path) (dissoc budget ticket-id))))
+     (try (clear-continuation-state! ticket-id)
+          (catch Exception e (log! (str "continuation state clear failed for " ticket-id ": " (.getMessage e))))))))
 
-(defn consume-continuation!
-  "Count one automatic continuation for the ticket and return the gate result:
-  unchanged with :continuation-count, or failed non-retryably past the limit so
-  the normal Blocked path applies. A repeat for the same run is not counted again."
+;; BOXP-1200: continuation policy (vault spec
+;; Projects/task-board-continuation-policy/spec.md). `count` keeps the fixed
+;; limit above; `observe` keeps it and records the new counts; `progress`
+;; replaces it with the progress / stagnation rule: no-progress and probe
+;; streaks, runs without an external check, a stagnation gate before any Owner
+;; stop, and the existing stagnation review as the way to reset the counts.
+(def continuation-policies #{"count" "observe" "progress"})
+
+(defn continuation-policy []
+  (let [v (str/lower-case (str/trim (or (System/getenv "CODEX_TASK_BOARD_CONTINUATION_POLICY") "")))]
+    (if (contains? continuation-policies v) v "count")))
+
+(defn continuation-config
+  "Thresholds (spec 6). A value that is not a positive integer uses the default."
+  []
+  (let [pos (fn [k d] (let [n (try (Long/parseLong (str/trim (str (env k (str d))))) (catch Exception _ nil))]
+                        (if (and n (pos? n)) n d)))]
+    {:stall (pos "CODEX_TASK_BOARD_STALL_GATE_AT" 3)
+     :probe (pos "CODEX_TASK_BOARD_PROBE_GATE_AT" 5)
+     :unverified (pos "CODEX_TASK_BOARD_UNVERIFIED_GATE_AT" 16)
+     :note-every (pos "CODEX_TASK_BOARD_CONTINUATION_NOTE_EVERY" 8)
+     :max-reviews 2
+     :max-misses 2
+     :recent 8}))
+
+(def continuation-stage-order ["作成" "検証" "配備" "本人受入"])
+
+(defn- progress-field [line k]
+  (some-> (re-find (re-pattern (str "(?:^|;)\\s*" k "\\s*[=＝]([^;]*)")) line) second str/trim))
+
+(defn- normalize-progress-text [s]
+  (str/replace (str/trim (or s "")) #"\s+" " "))
+
+(defn progress-class
+  "Spec 4: classify one progress line against the ticket's recent
+  [進展 根拠] pairs. Returns {:class :progress|:probe|:none, :reason, :pair, :stage}."
+  [line recent]
+  (if (str/blank? line)
+    {:class :none :reason :missing}
+    (let [kind (progress-field line "区分")
+          prog (normalize-progress-text (progress-field line "進展"))
+          basis (normalize-progress-text (progress-field line "根拠"))
+          stage (let [s (progress-field line "段階")] (when (some #{s} continuation-stage-order) s))
+          pair [prog basis]
+          base {:pair pair :stage stage}]
+      (merge base
+             (cond
+               (and (or (seq prog) (seq basis)) (some #{pair} recent)) {:class :none :reason :same}
+               (= "進展なし" kind) {:class :none :reason :no-progress}
+               (and (= "進展" kind) (seq prog) (seq basis)) {:class :progress :reason :progress}
+               :else {:class :probe :reason :probe})))))
+
+(def continuation-zero {:hard 0 :soft 0 :unverified 0 :reviews 0 :total 0 :gate nil})
+
+(defn continuation-owner-reset
+  "Spec 5 (Owner input): every count and the gate are cleared and a new
+  section starts. Decided reviews stay decided."
+  [state]
+  (-> (merge state continuation-zero)
+      (dissoc :max-stage :last-run-id :last-result :todo-hold :todo-done)))
+
+(defn continuation-gate-condition [{:keys [hard soft unverified]} cfg]
+  (cond (>= hard (:stall cfg)) [:hard hard]
+        (>= (+ hard soft) (:probe cfg)) [:probe (+ hard soft)]
+        (>= unverified (:unverified cfg)) [:unverified unverified]))
+
+(defn continuation-step
+  "Spec 6, steps 1-8, for one continuation run. Pure.
+  facts: {:run-id, :class (:progress|:probe|:none), :external? bool, :dep? bool,
+          :receipt review-id-or-nil, :review-hold? bool, :review-ticket? bool}.
+  Returns {:state, :outcome (:continue|:gate-opened|:stop), :reason, :milestone?, :review}."
+  [state facts cfg]
+  (let [state (merge continuation-zero state)]
+    (if (and (:run-id facts) (= (:run-id facts) (:last-run-id state)))
+      (assoc (:last-result state) :state state)
+      (let [{:keys [class external? dep? receipt review-hold? review-ticket?]} facts
+            s (update state :total inc)
+            s (case class
+                :progress (assoc s :hard 0 :soft 0)
+                :probe (update s :soft inc)
+                (update s :hard inc))
+            s (if (or external? dep?) (assoc s :unverified 0) (update s :unverified inc))
+            s (cond-> s dep? (-> (assoc :reviews 0) (dissoc :max-stage)))
+            decided? (and receipt (contains? (:decided-reviews s) receipt))
+            review (when (and receipt (not decided?))
+                     (if (< (:reviews s) (:max-reviews cfg))
+                       {:id receipt :applied? true}
+                       {:id receipt :applied? false :reason :review-limit}))
+            s (cond-> s
+                review (assoc-in [:decided-reviews receipt] (dissoc review :id))
+                (:applied? review) (-> (assoc :hard 0 :soft 0 :unverified 0 :gate nil) (update :reviews inc)))
+            cond* (continuation-gate-condition s cfg)
+            [s outcome] (cond
+                          (and cond* review-ticket?) [s :stop]
+                          (and (:gate s) (not cond*)) [(assoc s :gate nil) :continue]
+                          (and (:gate s) review-hold?) [s :continue]
+                          (:gate s) (let [m (inc (get-in s [:gate :misses] 0))]
+                                      (if (>= m (:max-misses cfg))
+                                        [(assoc-in s [:gate :misses] m) :stop]
+                                        [(assoc-in s [:gate :misses] m) :continue]))
+                          (and cond* (>= (:reviews s) (:max-reviews cfg))) [s :stop]
+                          cond* [(assoc s :gate {:misses 0 :reason (first cond*)}) :gate-opened]
+                          :else [s :continue])
+            result {:outcome outcome
+                    :reason (when cond* cond*)
+                    :milestone? (zero? (mod (:total s) (:note-every cfg)))
+                    :review review}
+            s (assoc s :last-run-id (:run-id facts) :last-result result)]
+        (assoc result :state s)))))
+
+(defn continuation-observe
+  "Spec 5: which external checks the runner saw for this run, compared with
+  what the ticket's state remembers. Pure. raw: {:heads #{\"url@sha\"}
+  :merged #{url} :stage str :todo-done n}. Returns {:kinds [...] :state s}."
+  [state {:keys [heads merged stage todo-done]}]
+  (let [state (or state {})
+        new-heads (remove (set (:heads state)) heads)
+        new-merged (remove (set (:merged state)) merged)
+        rank (fn [s] (when s (.indexOf ^java.util.List continuation-stage-order s)))
+        stage-up? (and stage (:max-stage state) (> (rank stage) (rank (:max-stage state))))
+        todo-up? (and (number? todo-done) (number? (:todo-done state)) (> todo-done (:todo-done state)))
+        kinds (cond-> []
+                (seq new-heads) (conj :pr-head)
+                (seq new-merged) (conj :pr-merged)
+                stage-up? (conj :stage)
+                todo-up? (conj :todo))]
+    {:kinds kinds
+     :state (cond-> (assoc state
+                           :heads (vec (take-last 64 (distinct (concat (:heads state) heads))))
+                           :merged (vec (take-last 64 (distinct (concat (:merged state) merged)))))
+              (and stage (or (nil? (:max-stage state)) (> (rank stage) (rank (:max-stage state))))) (assoc :max-stage stage)
+              (number? todo-done) (assoc :todo-done todo-done))}))
+
+(defn continuation-state-path []
+  (fs/path (root) "continuation-state.edn"))
+
+(defn- write-edn-atomically! [path value]
+  (fs/create-dirs (fs/parent path))
+  (let [tmp (fs/path (fs/parent path) (str "." (fs/file-name path) "." (random-uuid) ".tmp"))]
+    (spit (str tmp) (str (pr-str value) "\n"))
+    (fs/move tmp path {:replace-existing true :atomic-move true})))
+
+(defn- continuation-summary-of [state]
+  (select-keys state [:hard :soft :unverified :reviews :gate :total :last-external]))
+
+(defn continuation-restore
+  "Spec 12: the counts of a ticket missing from the state file come from its
+  latest summary.edn (`:review-gate :continuation`), otherwise zero."
+  [ticket-id]
+  (try
+    (let [dir (fs/path (root) "runs" ticket-id)]
+      (or (when (fs/exists? dir)
+            (->> (fs/list-dir dir)
+                 (map #(fs/path % "summary.edn"))
+                 (filter fs/exists?)
+                 (sort-by #(fs/file-time->millis (fs/last-modified-time %)))
+                 reverse
+                 (some #(try (some-> (read-edn-file % nil) :review-gate :continuation
+                                     (select-keys [:hard :soft :unverified :reviews :gate :total]))
+                             (catch Exception _ nil)))))
+          {}))
+    (catch Exception _ {})))
+
+(defn read-continuation-state
+  "The whole state file. An unreadable file is kept under another name and
+  logged; its tickets are restored one by one from their summaries (spec 12)."
+  []
+  (let [path (continuation-state-path)]
+    (if-not (fs/exists? path)
+      {}
+      (try (let [v (edn/read-string (slurp (str path)))] (if (map? v) v (throw (ex-info "not a map" {}))))
+           (catch Exception e
+             (let [kept (fs/path (fs/parent path) (str "continuation-state.edn.unreadable-" (System/currentTimeMillis)))]
+               (try (fs/move path kept) (catch Exception _ nil))
+               (log! (str "continuation state unreadable, kept as " (fs/file-name kept) ": " (.getMessage e)))
+               (try (record-ai-ops-event! "-" "-" "-" :continuation "continuation_state_unreadable" {:event_type "continuation.state_unreadable"})
+                    (catch Throwable _ nil))
+               {}))))))
+
+(defn- ticket-continuation-state [all ticket-id]
+  (or (get all ticket-id) (continuation-restore ticket-id)))
+
+(defn update-continuation-state!
+  "Apply f to one ticket's state under the budget lock; returns f's result.
+  f gets the current state and returns {:state new :value v}."
+  [ticket-id f]
+  (with-gate-failure-budget-lock
+   (fn []
+     (let [all (read-continuation-state)
+           {:keys [state value]} (f (ticket-continuation-state all ticket-id))]
+       (write-edn-atomically! (continuation-state-path) (assoc all ticket-id state))
+       value))))
+
+(defn continuation-state-of [ticket-id]
+  (try (ticket-continuation-state (read-continuation-state) ticket-id)
+       (catch Exception _ nil)))
+
+(defn clear-continuation-state!
+  "Owner input (blocked-retry) and done: every count is cleared; the ticket
+  keeps the reviews it has decided and the PR heads it has seen."
+  [ticket-id]
+  (when (fs/exists? (continuation-state-path))
+    (update-continuation-state! ticket-id (fn [s] {:state (continuation-owner-reset s)}))))
+
+(defn continuation-step!
+  "Run spec 6 for one continuation run under the budget lock and persist it.
+  `facts` carries :progress-line and the raw external observations."
+  [ticket-id run-id facts]
+  (let [cfg (continuation-config)]
+    (update-continuation-state!
+     ticket-id
+     (fn [state]
+       (if (and (= run-id (:last-run-id state)) (:last-result state))
+         {:state state :value (assoc (:last-result state) :state state)}
+         (let [;; observe: a run that would have stopped stands for the
+               ;; Owner's retry, so the next one starts from zero.
+               state (if (and (:observe? facts) (:observed-stop? state))
+                       (dissoc (continuation-owner-reset state) :observed-stop?)
+                       state)
+               cls (progress-class (:progress-line facts) (:recent state))
+               {:keys [kinds] :as obs} (continuation-observe (if (:dep? facts) (dissoc state :max-stage) state) facts)
+               res (continuation-step (:state obs)
+                                      {:run-id run-id :class (:class cls)
+                                       :external? (boolean (seq kinds)) :dep? (boolean (:dep? facts))
+                                       :receipt (:receipt facts) :review-hold? (boolean (:review-hold? facts))
+                                       :review-ticket? (boolean (:review-ticket? facts))}
+                                      cfg)
+               res (assoc res :class (:reason cls) :external kinds)
+               s (cond-> (:state res)
+                   (:pair cls) (update :recent #(vec (take-last (:recent cfg) (conj (vec %) (:pair cls)))))
+                   (seq kinds) (assoc :last-external kinds)
+                   ;; spec 9: a run that ends without a TODO hold ends the hold streak.
+                   true (dissoc :todo-hold)
+                   (and (:observe? facts) (= :stop (:outcome res))) (-> (assoc :observed-stop? true) (update :observed-stops (fnil inc 0)))
+                   true (assoc :last-result (dissoc res :state) :updated-at (now-str)))]
+           {:state s :value (assoc res :state s)}))))))
+
+(declare read-rechecks stagnation-reviews-for received-stagnation-review-ids stagnation-review-of stagnation-review-received? progress-marker)
+
+(defn continuation-facts
+  "The runner's observations for spec 4, 5 and 8 at the end of a run. Every
+  read that fails is treated as unknown: no external check, the review hold
+  kept (never a stop because of a failed read)."
+  [ticket-id run-id review-gate last-message]
+  (let [text (try (slurp (str (ticket-path ticket-id))) (catch Exception _ nil))
+        state (continuation-state-of ticket-id)
+        decided (set (keys (:decided-reviews state)))
+        reviews (when text (try (stagnation-reviews-for ticket-id) (catch Exception _ ::unknown)))
+        received (when text (received-stagnation-review-ids ticket-id decided))
+        rec (try (get (read-rechecks) ticket-id) (catch Exception _ nil))
+        todo (try (todo-view ticket-id) (catch Throwable _ nil))]
+    {:progress-line (progress-marker last-message)
+     :heads (set (map (fn [[u h]] (str u "@" h)) (:checked-pr-heads review-gate)))
+     :merged (set (:merged-pr-urls review-gate))
+     :stage (:stage (progress-class (progress-marker last-message) []))
+     :todo-done (when todo (count (filter #(= :done (:state %)) (:items todo))))
+     :dep? (boolean (and (= :consumed (:state rec)) (= run-id (:consumed-run-id rec)) (= :waiting (:lane rec))
+                         (not (:late rec)) (some #(= :ticket (:kind %)) (:conditions rec))))
+     :receipt (first received)
+     :review-hold? (boolean (or (nil? text) (= ::unknown reviews) (nil? received)
+                                (some #(or (contains? #{"ready" "in-progress"} (:status %))
+                                           (and (= "done" (:status %)) (not (stagnation-review-received? text (:id %)))))
+                                      (when (sequential? reviews) reviews))))
+     :review-ticket? (boolean (and text (stagnation-review-of text)))}))
+
+(defn continuation-reason-text [[kind n]]
+  (case kind :hard (str "無進展 " n " 連続") :probe (str "無進展と仮説検証 " n " 連続") :unverified (str "外の確認なし " n " 連続") nil))
+
+(defn continuation-gate-summary [res]
+  (let [s (:state res)]
+    (cond-> (assoc (continuation-summary-of s) :class (:class res) :external (:external res) :outcome (:outcome res))
+      (= :gate-opened (:outcome res)) (assoc :gate-opened? true)
+      (:reason res) (assoc :reason (first (:reason res)))
+      (:milestone? res) (assoc :milestone? true)
+      (:review res) (assoc :review (:review res)))))
+
+(defn- count-continuation!
+  "The fixed limit (policy count and observe), unchanged since BOXP-395."
   [ticket-id run-id review-gate]
   (with-gate-failure-budget-lock
    (fn []
@@ -9338,6 +9654,92 @@
                 :ok? false :retryable? false :continuation-exhausted? true
                 :message (str "Automatic continuation limit reached (" limit " runs without done or blocked)."))
          (assoc review-gate :continuation-count n))))))
+
+(defn consume-continuation!
+  "Count one automatic continuation for the ticket and return the gate result.
+  Policy count: unchanged with :continuation-count, or failed non-retryably
+  past the limit. Policy observe: the same, plus the progress counts recorded
+  under :continuation (never a stop by them). Policy progress: the spec 6
+  decision; a stagnation stop fails the gate non-retryably with
+  :stagnation-stop?. A repeat for the same run is not counted again."
+  ([ticket-id run-id review-gate] (consume-continuation! ticket-id run-id review-gate nil))
+  ([ticket-id run-id review-gate facts]
+   (with-gate-failure-budget-lock
+    (fn []
+      (case (continuation-policy)
+        "count" (count-continuation! ticket-id run-id review-gate)
+        "observe" (let [g (count-continuation! ticket-id run-id review-gate)
+                        res (try (continuation-step! ticket-id run-id (assoc (or facts {}) :observe? true))
+                                 (catch Exception e (log! (str "continuation observe failed for " ticket-id ": " (.getMessage e))) nil))]
+                    (cond-> g
+                      res (assoc :continuation (cond-> (continuation-gate-summary res)
+                                                 (= :stop (:outcome res)) (assoc :would-stop? true)))))
+        "progress" (let [res (continuation-step! ticket-id run-id (or facts {}))
+                         summary (continuation-gate-summary res)]
+                     (if (= :stop (:outcome res))
+                       (assoc review-gate
+                              :ok? false :retryable? false :continuation-exhausted? true :stagnation-stop? true
+                              :continuation summary
+                              :message (str "Stagnation stop: " (or (continuation-reason-text (:reason res)) "no progress")
+                                            " and the stagnation gate was not passed (total " (:total summary) " continuations)."))
+                       (assoc review-gate :continuation summary :continuation-count (:total summary)))))))))
+
+(defn todo-ack-rev-of [ticket-id]
+  (try (:todo_ack_rev (ticket-frontmatter ticket-id)) (catch Exception _ nil)))
+
+(def todo-hold-limit 3)
+
+(defn consume-todo-hold!
+  "A result held for unreceived required TODO items (spec 9). Policy count and
+  observe keep using the continuation budget; policy progress counts its own
+  streak, cleared by a new acknowledged revision, an Owner retry or done."
+  ([ticket-id run-id review-gate] (consume-todo-hold! ticket-id run-id review-gate (todo-ack-rev-of ticket-id)))
+  ([ticket-id run-id review-gate ack-rev]
+   (if (not= "progress" (continuation-policy))
+     (consume-continuation! ticket-id run-id review-gate)
+     (let [n (update-continuation-state!
+              ticket-id
+              (fn [s]
+                (let [{:keys [count run ack]} (:todo-hold s)
+                      n (cond (= run run-id) count
+                              (not= ack ack-rev) 1
+                              :else (inc (or count 0)))]
+                  {:state (assoc s :todo-hold {:count n :run run-id :ack ack-rev}) :value n})))]
+       (if (>= n todo-hold-limit)
+         (assoc review-gate :ok? false :retryable? false :continuation-exhausted? true :todo-gate-exhausted? true
+                :todo-hold-count n
+                :message (str "Results held for unreceived required TODO items " n " times in a row."))
+         (assoc review-gate :todo-hold-count n))))))
+
+(defn continuation-counts-text [{:keys [total hard soft unverified]}]
+  (str "継続 通算 " total "・無進展 " hard "・仮説検証 " soft "・外の確認なし " unverified))
+
+(defn continuation-label
+  "The count shown in the final note and the handoff note."
+  [review-gate]
+  (if-let [c (when (= "progress" (continuation-policy)) (:continuation review-gate))]
+    (continuation-counts-text c)
+    (str "自動継続 " (:continuation-count review-gate) "/" (continuation-limit))))
+
+(def continuation-kind-labels {:pr-head "PR の版" :pr-merged "PR の merge" :stage "段階" :todo "TODO"})
+
+(defn continuation-note-extra
+  "Policy progress: the gate, the milestone and the review decision as fixed
+  text after the final note (spec 6 steps 7-8, 8). Never the agent's words."
+  [review-gate]
+  (when-let [c (when (= "progress" (continuation-policy)) (:continuation review-gate))]
+    (str (when-let [{:keys [id applied?]} (:review c)]
+           (if applied?
+             (str " 停滞レビュー " id " の受領で数えを戻した（戻した回数 " (:reviews c) "）。")
+             (str " 停滞レビュー " id " は戻せる回数の上限のため数えを戻さない。")))
+         (when (:gate-opened? c)
+           (str " 停滞関門: 理由="
+                (continuation-reason-text [(:reason c) (case (:reason c) :hard (:hard c) :probe (+ (:hard c) (:soft c)) (:unverified c))])
+                "（次 run は 証拠を示す／停滞レビューを頼む／waiting／本人に聞く のどれかを選ぶ。本人通知なし）。"))
+         (when (:milestone? c)
+           (str " 節目の記録: " (continuation-counts-text c) "・直近の外の確認 "
+                (if (seq (:last-external c)) (str/join "・" (map continuation-kind-labels (:last-external c))) "なし") "。")))))
+
 
 (defn final-note [run-id next-status result last-message review-gate idle-timeout?]
   (let [base (str "Codex task-board run " run-id " finished with result " next-status ".")
@@ -9391,6 +9793,7 @@
         (case category
           "agent-reported-blocked" ["担当が Notes に記した判断点・必要入力" "Notes 記載の解消責任者" "解消後に担当を戻すと blocked-retry で再開"]
           "todo-gate-exhausted" ["未受領 TODO の確認と続行可否" "boxp" "担当を戻して再開"]
+          "stagnation-stop" ["停滞の原因確認と方針（続行・やり方の変更・中止）の判断" "boxp" "続行するなら Blocked のまま担当を戻す（blocked-retry で数えを新しくする）"]
           "continuation-limit" ["自動継続上限の原因確認と続行可否" "boxp" "続行するなら Blocked のまま担当を戻す（blocked-retry で継続回数を再設定）"]
           "gate-failure-budget-exhausted" ["Owner の ticket gate-budget-grant" "boxp" "ticket grant 後に担当を戻すと再開"]
           ("assignment-invalid" "assignment-unapproved" "assignment-handoff-refused")
@@ -9467,7 +9870,7 @@
   (case (review-findings-stop-state g)
     "budget-exhausted" "gate 失敗予算枯渇で自動再試行は停止（Owner の grant 待ち）"
     "retry-exhausted" (str "再試行 " (:retry-count g) "/" (:retry-limit g) "・自動再試行は停止（Owner 判断待ち）")
-    "continuation-exhausted" "自動継続上限で停止"
+    "continuation-exhausted" (if (:stagnation-stop? g) "停滞関門を通れず停止" "自動継続上限で停止")
     "retrying" (if (:retry-count g) (str "再試行 " (:retry-count g) "/" (:retry-limit g)) "再試行予定")
     "自動再試行なし"))
 
@@ -9748,6 +10151,7 @@
     (= "waiting" result) "wait-condition-invalid"
     (:todo-gate-exhausted? review-gate) "todo-gate-exhausted"
     (= "blocked" result) "agent-reported-blocked"
+    (:stagnation-stop? review-gate) "stagnation-stop"
     (:continuation-exhausted? review-gate) "continuation-limit"
     (= :pr-url (:gate review-gate)) "pr-gate-pr-url"
     (:budget-exhausted? review-gate) "gate-failure-budget-exhausted"
@@ -12152,7 +12556,7 @@
                                     :chain (:chain t)}
                   :note-marker (handoff-note-marker ticket-id run-id)
                   :note (str (handoff-note ticket-id run-id t)
-                             (when-let [c (:continuation t)] (str "（自動継続 " c "）")))}]
+                             (when-let [c (:continuation t)] (str "（" c "）")))}]
       ;; BOXP-950 (spec T2): the target and its chain entry in one write.
       (commit-transition! ticket-id run-id target)
       target)))
@@ -12339,7 +12743,7 @@
                              {:view latest :start-rev (:rev start-todo) :result "done"})]
                 (if-not (:hold? recheck)
                   (clear!)
-                  (let [gate (consume-continuation! ticket-id run-id {:ok? true})
+                  (let [gate (consume-todo-hold! ticket-id run-id {:ok? true})
                         target (done-held-target {:ticket-id ticket-id :run-id run-id :agent agent :start-rev start-rev
                                                   :done done :latest latest :recheck recheck
                                                   :exhausted? (:continuation-exhausted? gate)
@@ -12966,7 +13370,15 @@
                     ;; looping forever. Persisted first: a crash can only
                     ;; over-count, and a rollout never resets it.
                     review-gate (if (and (= "continue" intended) (:ok? review-gate) (not idle-timeout?))
-                                  (consume-continuation! ticket-id run-id review-gate)
+                                  ;; BOXP-1200: observe / progress also read the run's
+                                  ;; progress line and the external checks (spec 4, 5, 8).
+                                  (if (= "count" (continuation-policy))
+                                    (consume-continuation! ticket-id run-id review-gate)
+                                    (consume-continuation! ticket-id run-id review-gate
+                                                           (try (continuation-facts ticket-id run-id review-gate last-message)
+                                                                (catch Exception e
+                                                                  (log! (str "continuation facts unavailable for " ticket-id ": " (.getMessage e)))
+                                                                  {:progress-line (progress-marker last-message) :review-hold? true}))))
                                   review-gate)
                     next-status (if idle-timeout?
                                   "in-progress"
@@ -13023,7 +13435,7 @@
                       ;; handoff into a refused one (Blocked / boxp).
                       handoff-commit (when (and (= :handoff (:kind transition)) (not (:direct? transition)))
                                        (plan-handoff! ticket-id run-id (new-rev)
-                                                      (assoc transition :continuation (str (:continuation-count review-gate) "/" (continuation-limit)))
+                                                      (assoc transition :continuation (continuation-label review-gate))
                                                       (read-edn-file (fs/path dir "todo-start.edn") nil)))
                       transition (if-let [rules (:refused handoff-commit)]
                                    (-> transition
@@ -13061,7 +13473,7 @@
                         decision (when (and view (not assignment-block) (zero? (long (or exit 1))) (not idle-timeout?) (:ok? review-gate) (#{"done" "blocked" "waiting"} result))
                                    ((resolve 'task-board-todos/gate-decision) {:view view :start-rev (:rev start-todo) :result result}))
                         held? (:hold? decision)
-                        review-gate (if held? (let [g (consume-continuation! ticket-id run-id review-gate)]
+                        review-gate (if held? (let [g (consume-todo-hold! ticket-id run-id review-gate)]
                                                 (cond-> g (:continuation-exhausted? g) (assoc :todo-gate-exhausted? true))) review-gate)
                         next-status (if held? (if (:continuation-exhausted? review-gate) "blocked" "ready") next-status)
                         intended (if held? "continue" intended)
@@ -13131,7 +13543,7 @@
                           recheck (when latest ((resolve 'task-board-todos/gate-decision)
                                                 {:view latest :start-rev (:rev start-todo) :result "blocked"}))]
                       (if (:hold? recheck)
-                        (let [gate (consume-continuation! ticket-id run-id review-gate)
+                        (let [gate (consume-todo-hold! ticket-id run-id review-gate)
                               exhausted? (:continuation-exhausted? gate)
                               final (if exhausted? "blocked" "ready")
                               final-result (if exhausted? result "continue")
@@ -13221,7 +13633,7 @@
                                   recheck (when latest ((resolve 'task-board-todos/gate-decision)
                                                         {:view latest :start-rev (:rev start-todo) :result "done"}))]
                               (if (:hold? recheck)
-                                (let [gate (consume-continuation! ticket-id run-id review-gate)
+                                (let [gate (consume-todo-hold! ticket-id run-id review-gate)
                                       exhausted? (:continuation-exhausted? gate)
                                       gate (cond-> gate exhausted? (assoc :todo-gate-exhausted? true))
                                       final (if exhausted? "blocked" "ready")
@@ -13275,9 +13687,10 @@
                                                  (when-let [progress (when-not idle-timeout? (progress-marker last-message))]
                                                    (str " 進展記録: " progress))
                                                  (when (and continuing? (not handoff-to))
-                                                   (str " Ready継続: 担当 " assignee " のまま次 run へ（自動継続 "
-                                                        (:continuation-count review-gate) "/" (continuation-limit)
-                                                        "）。次action: 残作業を確認し、gate 通過済みなら承認範囲内で merge・配備・検証を進める。"))
+                                                   (str " Ready継続: 担当 " assignee " のまま次 run へ（"
+                                                        (continuation-label review-gate)
+                                                        "）。次action: 残作業を確認し、gate 通過済みなら承認範囲内で merge・配備・検証を進める。"
+                                                        (continuation-note-extra review-gate)))
                                                  (when (= "owner-acceptance" outcome)
                                                    owner-acceptance-contract)))
                     ;; The handoff record is its own bullet that starts with its

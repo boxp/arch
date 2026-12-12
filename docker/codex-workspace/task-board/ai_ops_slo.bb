@@ -154,7 +154,7 @@
         :when (and (or (= "blocked" (:status r)) (= "blocked" (:result r))) at (or (nil? since) (not (neg? (compare at since)))))]
     (let [c (:blocker r)]
       {:category (cond (nil? c) "none-recorded"
-                       (#{"external" "agent-reported-blocked" "agent-process-error" "pr-gate-pr-url" "pr-gate-budget" "runner-internal-error" "continuation-limit" "gate-failure-budget-exhausted" "pr-gate-retry-limit" "codex-review-invalid-output" "reason-unavailable"} c) c
+                       (#{"external" "agent-reported-blocked" "agent-process-error" "pr-gate-pr-url" "pr-gate-budget" "runner-internal-error" "continuation-limit" "stagnation-stop" "gate-failure-budget-exhausted" "pr-gate-retry-limit" "codex-review-invalid-output" "reason-unavailable"} c) c
                        :else "other")
        :wait-reason (or (:wait-reason r) "unrecorded")})))
 
@@ -335,7 +335,7 @@
     (emit "ai_ops_v2_owner_rescue_status" [[{:status (get-in s [:owner_rescue :status])} 1]])
     (parts "ai_ops_v2_approved_work_stall" :approved_work_stall [:numerator :denominator :excluded_unclassified_blocked :blocked_agent_recoverable :blocked_acceptable_wait])
     (emit "ai_ops_v2_blocked_stops" (for [v wait-reasons] [{:wait_reason v} (get-in s [:blocked_stops :by_wait_reason (keyword v)] 0)]))
-    (emit "ai_ops_v2_blocked_stops_by_category" (for [v ["external" "agent-reported-blocked" "agent-process-error" "pr-gate-pr-url" "pr-gate-budget" "runner-internal-error" "continuation-limit" "gate-failure-budget-exhausted" "pr-gate-retry-limit" "codex-review-invalid-output" "reason-unavailable" "none-recorded" "other"]] [{:category v} (get-in s [:blocked_stops :by_category (keyword v)] 0)]))
+    (emit "ai_ops_v2_blocked_stops_by_category" (for [v ["external" "agent-reported-blocked" "agent-process-error" "pr-gate-pr-url" "pr-gate-budget" "runner-internal-error" "continuation-limit" "stagnation-stop" "gate-failure-budget-exhausted" "pr-gate-retry-limit" "codex-review-invalid-output" "reason-unavailable" "none-recorded" "other"]] [{:category v} (get-in s [:blocked_stops :by_category (keyword v)] 0)]))
     (emit "ai_ops_v2_owner_acceptance_stops" [[{} (get-in s [:owner_acceptance_stops :total])]])
     (parts "ai_ops_v2_review_stops" :review_stops [:total :closed_by_acceptance :closed_by_migration :closed_unclassified :followed :followed_over_24h :open :open_over_24h :unknown_lane :unknown_resume])
     (parts "ai_ops_v2_instructed_not_started" :instructed_not_started [:followed_over_1h :followed_over_24h :open_over_1h :open_over_24h :unevaluated_stops])
