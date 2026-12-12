@@ -275,3 +275,26 @@ body.reduce-motion .board{animation:none}
   .nc-head button,.nc-chip,.nc-alert button{min-height:44px}
   .nc-send,.nc-stop{min-height:44px}
 }
+/* BOXP-1207: 長いプレビュー（ノート・票の欄）の先頭・末尾へ移るボタン（note-preview-spec・kanban-board-spec「先頭・末尾へ移るボタン」）。
+   送る所の兄弟として面の右下に置く。PC は丸い帯、スマホは 56px の丸（ノートでは目次の上に積む）。出している間だけ本文の下を空ける（.je-on）。 */
+.je-btn{position:absolute;z-index:3;right:16px;bottom:16px;display:inline-flex;align-items:center;gap:.3em;min-height:36px;padding:6px 14px;border-radius:999px;font-size:.85rem;line-height:1.2;white-space:nowrap;box-shadow:0 8px 20px -8px rgba(52,30,96,.5)}
+.je-btn[hidden]{display:none}
+.je-btn .je-t{display:inline-flex}
+@media (min-width:721px){
+  .board-ticket{position:relative}
+  .note-preview-body.je-on,.board-ticket-body.je-on{padding-bottom:64px}
+  .note-preview.consult-open .np-jump{right:408px}
+}
+@media (pointer:coarse){.je-btn{min-height:44px}}
+@media (max-width:720px){
+  .je-btn{position:fixed;z-index:35;right:16px;bottom:20px;width:56px;height:56px;min-height:56px;padding:0;flex-direction:column;justify-content:center;gap:0}
+  .je-btn .je-he{display:none}
+  .note-preview:not(.consult-open):has(.np-toc-open:not([hidden])) .np-jump{bottom:88px}
+  .note-preview:has(.np-toc:not([hidden])) .np-jump{display:none}
+  .note-preview.consult-open .np-jump{bottom:calc(55vh + 12px);bottom:calc(55dvh + 12px)}
+  .note-preview-body.je-on{padding-bottom:88px}
+  .note-preview:not(.consult-open):has(.np-toc-open:not([hidden])) .note-preview-body.je-on{padding-bottom:156px}
+  .note-preview.consult-open .note-preview-body.je-on{padding-bottom:calc(55vh + 80px);padding-bottom:calc(55dvh + 80px)}
+  .bt-jump{bottom:calc(20px + env(safe-area-inset-bottom))}
+  .board-ticket-body.je-on{padding-bottom:calc(88px + env(safe-area-inset-bottom))}
+}

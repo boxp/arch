@@ -1,3 +1,4 @@
+import { attachJumpEnds } from './jumpends'
 import { LinkNav } from './linknav'
 import { noteHash, obsidianNoteUrl, parseMarkdown, renderMarkdown, setNoteHome, refreshNoteLinks } from './markdown'
 
@@ -95,6 +96,8 @@ export function initNotePreview(opts: {
     tocList = el('note-preview-toc'),
     reloadBtn = el('note-preview-reload') as HTMLButtonElement,
     body = el('note-preview-body')
+  // BOXP-1207: 長い本文の先頭・末尾へ移るボタン（送る所の兄弟）。
+  const jump = attachJumpEnds(body, el('note-preview-jump') as HTMLButtonElement)
   const nav = new LinkNav(history)
   let openPath: string | undefined,
     seq = 0,
@@ -264,6 +267,7 @@ export function initNotePreview(opts: {
     window.clearInterval(tick)
     // 本文を画面に残さない。
     body.replaceChildren()
+    jump.reset()
     tocList.replaceChildren()
     returnFocus?.focus?.({ preventScroll: true })
     returnFocus = null
