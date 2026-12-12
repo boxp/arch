@@ -209,6 +209,71 @@ if 'face' in ids:
         a[hidden & known, :3] = rgb[hidden & known]
         hair_under_recolored += int((hidden & known).sum())
 
+def grow4(m, r=1):
+    g = m.copy()
+    for _ in range(r):
+        h = g.copy()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            h |= np.roll(np.roll(g, dy, 0), dx, 1)
+        g = h
+    return g
+
+
+# 頭の後ろのつなぎ（hair-bridge）: 頭と一緒に回る層（head-under〜桜の髪飾り）の下端は y≈552 の水平な切り口で、
+# 首・胴は頭の傾き（ParamAngleZ）で回らず、後ろ髪は Back Hair Follow で一部だけ回る。傾けるとあごの横・三つ編みの付け根の外・
+# 首の脇に、どの層も無い所ができて背景が透ける（draft5 から）。いちばん奥（描画順の先頭、体の変形器 = 回らない）に、
+# 頭の層の BRIDGE_NEAR 画素以内・y が BRIDGE_Y0〜BRIDGE_Y1（原画 px）・中立で手前が不透明に覆う所（縁から BRIDGE_ERODE 画素内側）を
+# 埋めた層を置く。色は中立で頭以外の層（首・胴・後ろ髪）が一番手前に見えている画素の色を種にして塗り伸ばす
+# （首の脇は首の色、髪の後ろは髪の色）。中立の見え方は変わらない（不透明に覆われた画素だけ）。
+BRIDGE_Y0 = int(os.environ.get('BRIDGE_Y0', '420'))
+BRIDGE_Y1 = int(os.environ.get('BRIDGE_Y1', '700'))
+BRIDGE_NEAR = int(os.environ.get('BRIDGE_NEAR', '60'))
+BRIDGE_ERODE = int(os.environ.get('BRIDGE_ERODE', '24'))
+BRIDGE_GAP = int(os.environ.get('BRIDGE_GAP', '6'))  # 中立で背景が見える内側のすき間から離す画素
+bridge_px = 0
+for bi, entry in enumerate(spec['layers']):
+    if entry.get('derive') != 'head-bridge':
+        continue
+    h0, h1 = ids.index('head-under'), ids.index('sakura-flower')
+    head_m = np.zeros((SRC_H, SRC_W), bool)
+    for j, (e2, b) in enumerate(zip(spec['layers'], images)):
+        if h0 <= j <= h1 and e2['id'] != 'braid-under' and e2.get('neutral', True) is not False:
+            head_m |= b[:, :, 3] > 0
+    front = np.zeros((SRC_H, SRC_W), bool)
+    seed_m = np.zeros((SRC_H, SRC_W), bool)
+    seed_rgb = np.zeros((SRC_H, SRC_W, 3), np.float64)
+    decided = np.zeros((SRC_H, SRC_W), bool)
+    for j in range(len(images) - 1, bi, -1):
+        e2, b = spec['layers'][j], images[j]
+        if e2.get('neutral', True) is False:
+            continue
+        opaque = b[:, :, 3] == 255
+        front |= opaque
+        if not (h0 <= j <= h1) and 'arm' not in e2['tags'] and 'braid' != e2.get('role'):
+            take = opaque & ~decided
+            seed_m |= take
+            seed_rgb[take] = b[take, :3]
+        decided |= opaque
+    yy = np.arange(SRC_H)[:, None]
+    rows = (yy >= BRIDGE_Y0) & (yy < BRIDGE_Y1)
+    # 外周 = 画像の端からつながる不透明でない所（中立で背景が見える細いすき間は外周に数えない）
+    outside = np.zeros_like(front)
+    outside[0, :] = outside[-1, :] = outside[:, 0] = outside[:, -1] = True
+    outside &= ~front
+    while True:
+        nxt = grow4(outside, 8) & ~front
+        if (nxt == outside).all():
+            break
+        outside = nxt
+    inner = ~grow4(outside, BRIDGE_ERODE) & ~grow4(~front, BRIDGE_GAP)
+    region = inner & rows & grow4(head_m & rows, BRIDGE_NEAR)
+    seeds = seed_m & region
+    rgb, known = spread(np.where(seeds[:, :, None], seed_rgb, 0.0), seeds, region, limit=600)
+    a = images[bi]
+    a[region & known, :3] = rgb[region & known]
+    a[region & known, 3] = 255
+    bridge_px = int((region & known).sum())
+
 # 上腕の隠れた部分（広袖の下のカプセル）: 段1 では中立で見えないので縁が 2 値の不透明度で、画面左の腕は縁が点線、
 # 画面右の腕は下端（肘の上）が二股に切れている（切れ込みは中立で袖の内側が見えている所なので、上腕には足せない）。
 # 肩を 75 度より上げると広袖の下から出て、ギザギザの棒・二股に見える。
@@ -220,16 +285,6 @@ if 'face' in ids:
 ARM_LINE = int(os.environ.get('ARM_LINE', '2'))
 ARM_CLOSE = int(os.environ.get('ARM_CLOSE', '16'))
 arm_edge = {}
-
-
-def grow4(m, r=1):
-    g = m.copy()
-    for _ in range(r):
-        h = g.copy()
-        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            h |= np.roll(np.roll(g, dy, 0), dx, 1)
-        g = h
-    return g
 
 
 for side in sorted({e['id'].split('-')[0] for e in spec['layers'] if 'arm' in e['tags'] and '-upper' in e['id']}):
@@ -363,5 +418,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge}, indent=2))
 print('layers', len(layers))

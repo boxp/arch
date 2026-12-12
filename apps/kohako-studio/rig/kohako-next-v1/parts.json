@@ -10,6 +10,13 @@
    ]
   },
   {
+   "id": "hair-bridge",
+   "derive": "head-bridge",
+   "tags": [
+    "neck"
+   ]
+  },
+  {
    "id": "hairR-under",
    "file": "parts/hairR-under.png",
    "tags": [
