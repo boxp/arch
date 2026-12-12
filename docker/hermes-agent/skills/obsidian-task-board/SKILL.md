@@ -223,7 +223,7 @@ Projects/codex-task-board-runner/spec.md
 - `codex` / `codex-terra`: `gpt-5.6-terra`（既定、コスト重視）
 - `codex-sol` / `codex-full`: `gpt-6.1-sol`（高難度タスク向け）
 - `codex-mini`: `gpt-5.6-luna`（軽量）
-- `codex-astra`: `gpt-6-astra`（最高性能・最高コスト）
+- `codex-astra`: `gpt-6.3-astra`（最高性能・最高コスト）
 
 これらには必要に応じて `-minimal`、`-low`、`-medium`、`-high`、`-xhigh` を付加できます。ただし `codex-sol` / `codex-full` は `-low`、`-medium`、`-high`、`-xhigh` のみ、`codex-astra` は `-low`、`-medium`、`-high` のみ有効です。例えば `assignee: codex-sol-high` は `gpt-6.1-sol` を選び、Codex CLI に `model_reasoning_effort=high` を明示します。
 
