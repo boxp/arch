@@ -59,6 +59,13 @@ for entry in spec['layers']:
     if 'role' in entry:
         run('layer_classify', {'layer_id': entry['id'], 'part': entry['role']}, 'classify-' + entry['id'], True, True)
 run('rig_generate', {'preset_group': os.environ.get('PRESET', 'legacy-standard')}, 'rig', True, True)
+# 頭の傾き（Angle Z）: あごより下の髪が傾きを打ち消す割合。既定の 80% では膝まである後ろ髪の先が 20% ぶん
+# 頭の軸で回って大きく振れ、腕・肩の後ろに穴が出るので 100%（髪先は動かず、根元だけ頭に付いていく）にする。
+HAIR_ROLL_HOLD = float(os.environ.get('HAIR_ROLL_HOLD', '100'))
+hair_mod = [e for e in run('modifier_stack', {}, 'modifier-stack-generated', required=True)['entries'] if e['type'] == 'hair/legacy']
+assert len(hair_mod) == 1, hair_mod
+run('modifier_update', {'id': hair_mod[0]['id'], 'type': 'hair/legacy',
+                        'config': dict(hair_mod[0]['config'], tuning={'hairRollHold': HAIR_ROLL_HOLD})}, 'hair-roll-hold', True, True)
 
 
 # 生成されたメッシュ ID を層 ID から引く（各編集は必須）。
@@ -80,15 +87,10 @@ def mesh(layer):
     return matches[0]['target']
 
 
-# 口: 段1 の差分（閉じ口・開き口）を不透明度で切り替える。psd2live の口の生成器は使わない
-# （閉じ口の部品は肌ごとの矩形なので、生成器の輪郭線が矩形に付く）。
-for target, values in [(mesh('mouth-closed'), [(0, 1), (.08, 0), (1, 0)]), (mesh('mouth-open'), [(0, 0), (.08, 1), (1, 1)])]:
-    changes = [{'op': 'set', 'target': target, 'key': {'ParamMouthOpenY': v}, 'channels': {'opacity': o}} for v, o in values]
-    run('keyform_apply', {'changes': changes}, 'mouth-key-' + target.replace(':', '-'), True, True)
 # 目: 半目で上まつ毛をつぶさず、形のまま閉じ線の位置まで下げる（段1 の head-proto-v2 と同じ考え方）。
 # 自動の変形は上まつ毛を縦につぶし、閉じ線も開き 0〜1 で線形に薄くなるため、半目でつぶれた帯と閉じ線が重なる。
 # 上まつ毛・まつ毛の先: 開き 0 の形を「元の形を LASH_DROP（親の変形器の正規化単位、約 23 原画 px）だけ下げた形」にする。
-# 開き 0.18 → 0.17 で閉じ線（P6a の差分）を上まつ毛の下に出し、0.155 → 0.145 で上まつ毛を消す（形が違うので、半透明で重なる幅はほぼ切替にする）。0.12 以下で白目・虹彩・光を消す。
+# 開き 0.18 → 0.17 で閉じ線（P6a の差分）を上まつ毛の下に出し、0.151 → 0.149 で上まつ毛を消す（形が違うので、半透明で重なる幅はほぼ切替にする）。0.12 以下で白目・虹彩・光を消す。
 # 部品名は画面基準（eyeL = 画面左 = キャラの右目 = ParamEyeROpen）。
 LASH_DROP = float(os.environ.get('LASH_DROP', '0.4'))
 for side, param in (('eyeL', 'ParamEyeROpen'), ('eyeR', 'ParamEyeLOpen')):
@@ -104,12 +106,84 @@ for side, param in (('eyeL', 'ParamEyeROpen'), ('eyeR', 'ParamEyeLOpen')):
                      'eye-order-' + side, required=True)['static']['draw_order']
     run('rig_edit_structure', {'edits': [{'action': 'static', 'kind': 'mesh', 'id': mesh(side + '-closed').split(':', 1)[1],
                                           'draw_order': int(lash_order) - 5}]}, 'eye-closed-order-' + side, True, True)
-    fades = [(side + '-lashup', [(0, 0), (.145, 0), (.155, 1), (1, 1)]), (side + '-lashtip', [(0, 0), (.145, 0), (.155, 1), (1, 1)]),
-             (side + '-closed', [(0, 1), (.17, 1), (.18, 0), (1, 0)])]
-    fades += [(side + part, [(0, 0), (.12, 0), (.16, 1), (1, 1)]) for part in ('-white', '-iris', '-hl')]
+    # 上まつ毛と閉じ線の不透明度は下の表情の差分（驚き目・笑い目）と組で付ける。
+    fades = [(side + '-lashtip', [(0, 0), (.149, 0), (.151, 1), (1, 1)])]
+    fades += [(side + part, [(0, 0), (.12, 0), (.16, 1), (1, 1)]) for part in ('-white', '-hl')]  # 虹彩は驚き目と組で付ける
     for layer, values in fades:
         changes = [{'op': 'set', 'target': mesh(layer), 'key': {param: v}, 'channels': {'opacity': o}} for v, o in values]
         run('keyform_apply', {'changes': changes}, 'eye-key-' + layer, True, True)
+# 表情の差分（段1 の diff。中立では出さない）。2 つのパラメータの組で不透明度を切り替える。
+# 形が違う絵を半透明で重ねると二重に見えるので、切替の幅は狭くする（目・口とも 0.1 以下）。
+def grid(layer, axes, value):
+    """axes: [(param, [keys...]), (param, [keys...])]、value(a, b) -> 不透明度"""
+    (pa, ka), (pb, kb) = axes
+    changes = [{'op': 'set', 'target': mesh(layer), 'key': {pa: x, pb: y}, 'channels': {'opacity': value(x, y)}}
+               for x in ka for y in kb]
+    run('keyform_apply', {'changes': changes}, 'expr-key-' + layer, True, True)
+
+
+def step(v, on, off):
+    """on 以上で 1、off 以下で 0（on > off）。on < off なら逆向き。"""
+    if on > off:
+        return 1 if v >= on else 0 if v <= off else (v - off) / (on - off)
+    return 1 if v <= on else 0 if v >= off else (off - v) / (off - on)
+
+
+for name, (lo, hi) in (('ParamEyeLSmile', (0, 1)), ('ParamEyeRSmile', (0, 1)), ('ParamEyeSurprise', (0, 1)),
+                       ('ParamMouthVowel', (0, 4)), ('ParamMouthShape', (-1, 1))):
+    run('parameter_create', {'parameter_id': name, 'name': name, 'min': lo, 'max': hi, 'default': 0}, 'param-' + name, True, True)
+SW = (.49, .51)  # 0〜1 の切替（ほぼ切替。形の違う絵を半透明で重ねない）
+for side, op, sm in (('eyeL', 'ParamEyeROpen', 'ParamEyeRSmile'), ('eyeR', 'ParamEyeLOpen', 'ParamEyeLSmile')):
+    # 笑い目: 閉じたとき（開き 0.17 以下）に、笑い 0.51 以上なら閉じ線の代わりに笑い目の弧を出す。
+    smk = [0, SW[0], SW[1], 1]
+    grid(side + '-closed', [(op, [0, .17, .18, 1]), (sm, smk)], lambda o, s: step(o, .17, .18) * step(s, SW[0], SW[1]))
+    grid(side + '-smile', [(op, [0, .17, .18, 1]), (sm, smk)], lambda o, s: step(o, .17, .18) * step(s, SW[1], SW[0]))
+    lash_order = run('workspace_inspect', {'scope': 'objects', 'target': mesh(side + '-lashup')},
+                     'eye-order2-' + side, required=True)['static']['draw_order']
+    run('rig_edit_structure', {'edits': [{'action': 'static', 'kind': 'mesh', 'id': mesh(side + '-smile').split(':', 1)[1],
+                                          'draw_order': int(lash_order) - 5}]}, 'eye-smile-order-' + side, True, True)
+    # 驚き目: 上まつ毛を 4px 上げ虹彩を 0.86 倍にした差分。上まつ毛は通常の上まつ毛と同じ半目の下げ方にし、驚き 0.51 以上で入れ替える。
+    run('keyform_apply', {'changes': [{'op': 'reset', 'target': mesh(side + '-lashup-surprise'), 'key': {op: 0}, 'to': 'rest'}]},
+        'eye-rest-surprise-' + side, True, True)
+    run('rig_deform', {'changes': [{'target': mesh(side + '-lashup-surprise'), 'key': {op: 0},
+                                    'operations': [{'type': 'translate', 'delta': [0, LASH_DROP]}]}]}, 'eye-drop-surprise-' + side, True, True)
+    lk = [0, .149, .151, 1]
+    grid(side + '-lashup', [(op, lk), ('ParamEyeSurprise', smk)], lambda o, s: step(o, .151, .149) * step(s, SW[0], SW[1]))
+    grid(side + '-lashup-surprise', [(op, lk), ('ParamEyeSurprise', smk)], lambda o, s: step(o, .151, .149) * step(s, SW[1], SW[0]))
+    # 驚き目の虹彩は小さいので、元の虹彩を消さないと縁が暗い輪として残る。
+    grid(side + '-iris', [(op, [0, .12, .16, 1]), ('ParamEyeSurprise', smk)],
+         lambda o, s: step(o, .16, .12) * step(s, SW[0], SW[1]))
+    grid(side + '-iris-surprise', [(op, [0, .12, .16, 1]), ('ParamEyeSurprise', smk)],
+         lambda o, s: step(o, .16, .12) * step(s, SW[1], SW[0]))
+# 口: 開き（ParamMouthOpenY）× 母音（ParamMouthVowel 0 あ・1 い・2 う・3 え・4 お）。「あ」は開きの量で 25%・50%・全開の絵を替える。
+# 閉じ口（開き 0.07 以下）は形（ParamMouthShape -1 への字・-0.5 締めた口・0 以上 ふだん）で替える。
+OPEN_ON = (.07, .08)
+VOWELS = {'open': 0, 'i': 1, 'u': 2, 'e': 3, 'o': 4}
+
+
+def vowel_keys(k):
+    return sorted({0, 4} | {round(k + d, 3) for d in (-.51, -.49, .49, .51) if 0 < k + d < 4})
+
+
+A_LEVELS = {'a25': (.08, .30), 'a50': (.31, .60), 'open': (.61, 1)}
+for layer, k in [('mouth-' + n, k) for n, k in VOWELS.items()] + [('mouth-a25', 0), ('mouth-a50', 0)]:
+    if k == 0:
+        lo, hi = A_LEVELS[layer.split('-', 1)[1]]
+        ok = sorted({0, 1} | {OPEN_ON[0] if lo == .08 else round(lo - .01, 3), lo, hi} | ({round(hi + .01, 3)} if hi < 1 else set()))
+        fo = lambda o, lo=lo, hi=hi: 1 if lo <= o <= hi else 0  # noqa: E731
+    else:
+        ok = [0, OPEN_ON[0], OPEN_ON[1], 1]
+        fo = lambda o: step(o, OPEN_ON[1], OPEN_ON[0])  # noqa: E731
+    grid(layer, [('ParamMouthOpenY', ok), ('ParamMouthVowel', vowel_keys(k))],
+         lambda o, v, fo=fo, k=k: fo(o) * step(abs(v - k), .49, .51))
+SHAPES = {'mouth-frown': (-1, -.6, -.5), 'mouth-flat': (-.5, -.2, -.1), 'mouth-closed': (-.1, 1, 1)}
+for layer, (a0, a1, _) in SHAPES.items():
+    sk = [-1, -.6, -.5, -.2, -.1, 1]
+
+    def fs(s, a0=a0, a1=a1):
+        return 1 if a0 <= s <= a1 else 0
+    grid(layer, [('ParamMouthOpenY', [0, OPEN_ON[0], OPEN_ON[1], 1]), ('ParamMouthShape', sk)],
+         lambda o, s, fs=fs: step(o, OPEN_ON[0], OPEN_ON[1]) * fs(s))
 # 腕の関節（方針 §6.3）。自動リグ（legacy-standard の modifier stack）の腕は ParamArm*Swing の揺れだけで関節が無く、
 # skeleton は modifier stack では組まれず、足場（rig.scaffold）は腕のメッシュを別の親へ移すのを拒む。
 # そこで modifier stack を最後まで適用して通常の内容に確定し（psd2live が適用前後で結果が同じことを検証する）、

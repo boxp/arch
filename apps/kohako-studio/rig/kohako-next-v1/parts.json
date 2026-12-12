@@ -395,6 +395,16 @@
    ]
   },
   {
+   "id": "eyeL-iris-surprise",
+   "file": "diff/eyeL-surprise-iris.png",
+   "tags": [
+    "eye",
+    "iris",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
    "id": "eyeL-hl",
    "file": "parts/eyeL-hl.png",
    "tags": [
@@ -424,8 +434,28 @@
    ]
   },
   {
+   "id": "eyeL-lashup-surprise",
+   "file": "diff/eyeL-surprise-lashup.png",
+   "tags": [
+    "eye",
+    "lash",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
    "id": "eyeL-closed",
    "file": "diff/eyeL-closed-line.png",
+   "tags": [
+    "eye",
+    "closed",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeL-smile",
+   "file": "diff/eyeL-smile-line.png",
    "tags": [
     "eye",
     "closed",
@@ -450,6 +480,16 @@
     "iris",
     "left"
    ]
+  },
+  {
+   "id": "eyeR-iris-surprise",
+   "file": "diff/eyeR-surprise-iris.png",
+   "tags": [
+    "eye",
+    "iris",
+    "left"
+   ],
+   "neutral": false
   },
   {
    "id": "eyeR-hl",
@@ -481,8 +521,28 @@
    ]
   },
   {
+   "id": "eyeR-lashup-surprise",
+   "file": "diff/eyeR-surprise-lashup.png",
+   "tags": [
+    "eye",
+    "lash",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
    "id": "eyeR-closed",
    "file": "diff/eyeR-closed-line.png",
+   "tags": [
+    "eye",
+    "closed",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "eyeR-smile",
+   "file": "diff/eyeR-smile-line.png",
    "tags": [
     "eye",
     "closed",
@@ -501,6 +561,78 @@
   {
    "id": "mouth-open",
    "file": "diff/mouth-a.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-a25",
+   "file": "diff/mouth-a25.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-a50",
+   "file": "diff/mouth-a50.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-i",
+   "file": "diff/mouth-i.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-u",
+   "file": "diff/mouth-u.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-e",
+   "file": "diff/mouth-e.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-o",
+   "file": "diff/mouth-o.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-flat",
+   "file": "diff/mouth-flat.png",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "mouth-frown",
+   "file": "diff/mouth-frown.png",
    "tags": [
     "face",
     "detail"
