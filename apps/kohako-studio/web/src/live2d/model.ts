@@ -170,6 +170,11 @@ export type RigModel = {
    * 本人限定のモデル。ファイルは公開リポジトリに入れず（方針 BOXP-1177 §9）、試作の選択欄には選んでいるときだけ出す。
    */
   privateRig?: boolean
+  /**
+   * 演技の作り方（BOXP-1179 段3、vault の nextgen-acting-spec.md R1）。'v11r' は v11r 用の舞台（層番号・座標・補修）、
+   * 'params' はモデルのパラメータだけで演じる舞台。省略時は表情名だけ合わせる舞台（`actingFor` を参照）。
+   */
+  acting?: 'v11r' | 'params'
   status: 'candidate' | 'latest' | 'previous-latest' | 'old' | 'rejected'
   evaluation: string
   problems: string
@@ -183,6 +188,7 @@ export const rigModels: readonly RigModel[] = [
     rig: '../kohako/kohako-next-v1.p2lrt',
     fullBody: true,
     privateRig: true,
+    acting: 'params',
     status: 'candidate',
     evaluation:
       '次世代モデルの制作中の候補（BOXP-1179 段2 のリグ）。段1 で監修に合格した部品一式から 1 回で組んだ版。演技層（腕の切替・着座・補修）は未移植で、通常版の動きとは比べられない。本人の受入前',
@@ -196,6 +202,7 @@ export const rigModels: readonly RigModel[] = [
     label: '全身 v11r',
     name: '全身 v11r',
     rig: '../kohako/kohako-full-v11r.p2lrt',
+    acting: 'v11r',
     status: 'latest',
     evaluation:
       '最新の試作（全身）・手とスカートの間に残っていた線と断片を除いた版。v11q と同じ後ろ髪で、新規生成なし。本人が通常表示への昇格を受入済み（腕と衣装の間が髪で埋まる見え方を含む）',
@@ -1428,6 +1435,11 @@ export function lookFor(model: RigModel, x: number, y: number): [number, number]
 /** 全身モデルか。モデルの設定 `fullBody` を優先し、無ければ ID が `kohako-full-` で始まるかで決める。 */
 export function isFullBodyModel(model: Pick<RigModel, 'id' | 'fullBody'>): boolean {
   return model.fullBody ?? model.id.startsWith('kohako-full-')
+}
+
+/** 演技の作り方。設定優先、書いていない古い呼び出しは ID が kohako-full-v11r のときだけ 'v11r'（nextgen-acting-spec.md R1）。 */
+export function actingFor(model: Pick<RigModel, 'id' | 'acting'>): RigModel['acting'] {
+  return model.acting ?? (model.id === 'kohako-full-v11r' ? 'v11r' : undefined)
 }
 
 /** `?model=` の値をモデル ID に直す（`kohako-v0` は v0 の別名）。 */
