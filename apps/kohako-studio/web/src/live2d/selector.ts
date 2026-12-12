@@ -1,4 +1,11 @@
-import { LATEST_MODEL_ID, isFullBodyModel, lostPrototypes, modelFor, normalizeModelId, rigModels } from './model'
+import {
+  LATEST_MODEL_ID,
+  isFullBodyModel,
+  lostPrototypes,
+  modelFor,
+  normalizeModelId,
+  selectorRigModels,
+} from './model'
 
 export function setupSelector(container: HTMLElement, includeSample: boolean): boolean {
   const params = new URLSearchParams(location.search)
@@ -11,7 +18,7 @@ export function setupSelector(container: HTMLElement, includeSample: boolean): b
   const label = document.createElement('label')
   label.htmlFor = select.id
   label.textContent = '試作の選択 '
-  const all = [...rigModels.filter((m) => includeSample || m.id !== 'sample'), ...lostPrototypes]
+  const all = [...selectorRigModels(model.id).filter((m) => includeSample || m.id !== 'sample'), ...lostPrototypes]
   all.sort((a, b) => {
     const number = (id: string) => {
       if (id === 'kohako') return 0

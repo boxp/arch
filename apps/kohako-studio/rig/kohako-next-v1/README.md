@@ -67,4 +67,4 @@ GRADLE_CACHE=/path/to/gradle-cache \
 
 ## 家・Studio での表示
 
-`web/public/kohako/live2d/kohako/kohako-next-v1.p2lrt` に置き、`rigModels` に `candidate`・`fullBody: true` で登録している（`LATEST_MODEL_ID` は `kohako-full-v11r` のまま）。`?model=kohako-next-v1` を付けたときだけ読まれる。全身の枠・`?frame=upper`・2 倍描画はモデルの設定 `fullBody` で決める（仕様: vault `Projects/kohako-openamika-ui/nextgen/rig-model-registry-spec.md`）。演技層は v11r 専用の道を通らないので、v11r 用の補修は掛からない。
+p2lrt はリポジトリに入れない（方針 BOXP-1177 §9: 素材・モデルは本人限定で外部に出さない。このリポジトリは公開）。手元で確かめるときだけ `OUT/out/kohako-next-v1.p2lrt` を `web/public/kohako/live2d/kohako/` に写す（`.gitignore` で追跡しない）。本人限定の配り方は段4 の比較環境（Cloudflare Access の候補パス）で作る。`rigModels` に `candidate`・`fullBody: true` で登録している（`LATEST_MODEL_ID` は `kohako-full-v11r` のまま）。`?model=kohako-next-v1` を付けたときだけ読まれる。全身の枠・`?frame=upper`・2 倍描画はモデルの設定 `fullBody` で決める（仕様: vault `Projects/kohako-openamika-ui/nextgen/rig-model-registry-spec.md`）。演技層は v11r 専用の道を通らないので、v11r 用の補修は掛からない。

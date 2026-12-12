@@ -10,6 +10,7 @@ import {
   micMouth,
   modelFor,
   modelStatus,
+  selectorRigModels,
   poseFor,
   lostPrototypes,
   isFullBodyModel,
@@ -86,7 +87,8 @@ describe('modelFor', () => {
     expect(modelFor('?model=kohako-v2').id).toBe('kohako-v2')
     expect(modelStatus(modelFor(''))).toContain('本人が通常表示への昇格を受入済み')
     expect(modelStatus(modelFor('?model=kohako-v0'))).toContain('旧版')
-    for (const m of rigModels) expect(existsSync(resolve('public/kohako/live2d/sample', m.rig))).toBe(true)
+    for (const m of rigModels.filter((m) => !m.privateRig))
+      expect(existsSync(resolve('public/kohako/live2d/sample', m.rig))).toBe(true)
     for (const p of lostPrototypes)
       for (const image of p.images) expect(existsSync(resolve('public', image))).toBe(true)
     expect(lostPrototypes.map((p) => p.id)).toEqual([
@@ -383,5 +385,15 @@ describe('全身モデルの判定をモデルの設定で持つ（BOXP-1179 段
     expect(frameFor(modelFor('?model=kohako-next-v1'), '')).toBe('full')
     expect(frameFor(modelFor('?model=kohako-v45'), '?frame=upper')).toBe('full')
     expect(frameFor({ id: 'kohako-full-x', fullBody: false } as unknown as RigModel, '?frame=upper')).toBe('full')
+  })
+
+  it('本人限定のモデルは選択欄に出さず、選んでいるときだけ出す（R5、方針 §9）', () => {
+    expect(modelFor('?model=kohako-next-v1').privateRig).toBe(true)
+    expect(modelFor('').privateRig).toBeFalsy()
+    const normal = selectorRigModels('kohako-full-v11r').map((m) => m.id)
+    expect(normal).not.toContain('kohako-next-v1')
+    expect(normal).toContain('kohako-full-v11r')
+    expect(normal).toContain('sample')
+    expect(selectorRigModels('kohako-next-v1').map((m) => m.id)).toContain('kohako-next-v1')
   })
 })
