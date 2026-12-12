@@ -31,6 +31,6 @@
 
 ## 限界・配備後
 
-- 配備前の家の会話 session には過去のひとこと依頼が残る。6 時間無操作で次の session に切り替わるまでは、上流の圧縮が拾う可能性が残る。
+- 配備前の家の会話 session には過去のひとこと依頼が残るため、印 `telopIsolated` の無い保存は修正後の初回読み込みで一度だけ新しい session に移す（直前の会話は持ち越す。`conversation-store.test.ts`、修正前は 2 件失敗）。前の session の Hermes 側の記録は消さない。
 - ひとことの話題選びに本人の会話の流れを使わなくなる（関心の語の表と X の控えで選ぶ）。
 - 配備後は BFF のログ `kohako_telop … session=kohako-web-telop-…` と 701 の表示、家の会話の session に時計の依頼が増えないことを確かめる。
