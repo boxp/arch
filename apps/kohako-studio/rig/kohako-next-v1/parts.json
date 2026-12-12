@@ -426,6 +426,14 @@
    ]
   },
   {
+   "id": "hair-back-low",
+   "derive": "jaw-hair",
+   "tags": [
+    "hair",
+    "back"
+   ]
+  },
+  {
    "id": "face",
    "files": [
     "parts/head-base.png",

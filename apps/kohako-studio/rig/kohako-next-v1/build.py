@@ -272,6 +272,8 @@ UNDER_OWNER = {
     'hairR-under': 'hairR-back', 'hairR-back-under3': 'hairR-back', 'hairSR-rest-under3': 'hairSR-rest',
     'armL-under': 'hairSR-rest', 'armR-under': 'hairSL-back', 'hairSL-back-under3': 'hairSL-back',
     'head-under': 'hair-back', 'hair-back-under3': 'hair-back', 'sakura-tassel-under': 'sakura-tassel',
+    # draft17（BOXP-1215 M1''）: あご脇の後ろ髪の柱を face の奥へ分けた層。hair-back と同じ鎖で動かす。
+    'hair-back-low': 'hair-back',
 }
 if os.environ.get('UNDER_FOLLOW', '1') == '1':
     applied = inspect_all('objects', 'objects-applied')

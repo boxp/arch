@@ -746,7 +746,8 @@ for entry, a in zip(spec['layers'], images):
             mv = removed & (best[:, :, 3] < a[:, :, 3]) & (hc[:, :, 2] > hc[:, :, 0] + 6)
             best[mv] = a[mv]
             hand_moved[hid] = int(mv.sum())
-        a[removed] = 0
+    # 外す処理は中立でない手の形（half/fist/point）にも当てる（BOXP-1215 M2''。draft16 は上の if の内側にあり非中立の形で消えていなかった）
+    a[removed] = 0
     # 手首の帯の近くの細いとげ（draft16）: 帯の外の手の輪郭に幅 HAND_THIN×2 画素以下の暗いとげ（髪の筋の先）が付いていて、
     # 腕と一緒に動いた。帯（前腕）から 24 画素以内で前腕が覆わない所の、形の開き（半径 HAND_THIN）で消える細い出っ張りを外す。
     if HAND_THIN:
@@ -1052,6 +1053,46 @@ for nfi, entry in enumerate(spec['layers']):
     a[region & known, 3] = 255
     neck_fill_px = int((region & known).sum())
 
+# あご脇の後ろ髪を顔の奥へ（draft17、BOXP-1215 M1''）: hair-back は face より手前に描かれ、Back Hair Follow で頭の傾き・回転に
+# 一部しか付いていかないので、あごの左右の縦の髪の柱が頭を傾けた・回したときに顎〜頬の前へ被さり顎を縦に斬った。
+# hair-back のうち y >= JAWCOL_Y0 で中立に見えている顔（face が不透明で手前の髪・髪飾りに覆われない所）から JAWCOL_D 画素以内の画素を、
+# face のすぐ奥の層 hair-back-low（build.py で hair-back と同じ鎖の warp に付け替える）へ移す。中立の見え方を変えないため、
+# 移した画素と face が重なる所は、見えている顔から FACE_KEEP 画素以内なら face に重ねた色を焼き込み（顔の縁は顔と一緒に動く）、
+# それより遠い所（face が髪の色で埋めてあった所）は移した髪が不透明なら face を透明にする（髪の柱そのものが奥で見える）。
+JAWCOL_Y0 = int(os.environ.get('JAWCOL_Y0', '430'))
+JAWCOL_D = int(os.environ.get('JAWCOL_D', '40'))
+jawcol_px = jawcol_baked = jawcol_cleared = 0
+if JAWCOL_D and 'hair-back-low' in ids and 'hair-back' in ids and 'face' in ids:
+    fi = ids.index('face')
+    face_img = images[fi]
+    hb = images[ids.index('hair-back')]
+    low = images[ids.index('hair-back-low')]
+    cover = np.zeros((SRC_H, SRC_W), bool)
+    for entry, a in list(zip(spec['layers'], images))[fi + 1:]:
+        if entry.get('neutral', True) is False:
+            continue
+        if {'hair', 'headwear'} & set(entry['tags']):
+            cover |= a[:, :, 3] == 255
+    core = (face_img[:, :, 3] == 255) & ~cover
+    near_d = grow4(core, JAWCOL_D)
+    near_k = grow4(core, FACE_KEEP)
+    yy = np.arange(SRC_H)[:, None]
+    mv = (hb[:, :, 3] > 0) & near_d & (yy >= JAWCOL_Y0)
+    low[mv] = hb[mv]
+    ov = mv & (face_img[:, :, 3] > 0)
+    bake = ov & near_k
+    if bake.any():
+        ha = hb[bake, 3:4].astype(np.float64) / 255.0
+        fa_ = face_img[bake, 3:4].astype(np.float64) / 255.0
+        oa = ha + fa_ * (1 - ha)
+        orgb = (hb[bake, :3] * ha + face_img[bake, :3] * fa_ * (1 - ha)) / np.maximum(oa, 1e-6)
+        face_img[bake, :3] = np.clip(np.round(orgb), 0, 255).astype(np.uint8)
+        face_img[bake, 3] = np.clip(np.round(oa[:, 0] * 255), 0, 255).astype(np.uint8)
+    clear = ov & ~near_k & (hb[:, :, 3] == 255)
+    face_img[clear, 3] = 0
+    hb[mv] = 0
+    jawcol_px, jawcol_baked, jawcol_cleared = int(mv.sum()), int(bake.sum()), int(clear.sum())
+
 # 検査用の目印色（方針 §4 C2(a)、BOXP-1122 と同じ数え方）: MARKER=1 のときだけ、隠れ部分の下地（id に under を含む層・
 # つなぎの層・上腕の埋め）を真緑、ほかの層を真赤に塗る（不透明度はそのまま）。配る p2lrt には使わない。
 if os.environ.get('MARKER') == '1':
@@ -1097,5 +1138,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap, 'thorn_removed': thorn_removed, 'seam_joint': SEAM_JOINT, 'joint_edge_px': joint_edge_px, 'coat_widened': coat_widened, 'hand_frag': hand_frag, 'hand_under': hand_under, 'fore_baked': fore_baked, 'jaw_dark': JAW_DARK, 'arm_fill_over': arm_fill_over, 'hand_moved': hand_moved, 'neck_fill_px': neck_fill_px, 'sakura_hair_px': sakura_hair_px, 'fringe_feather_px': fringe_feather_px, 'jaw_hb': jaw_hb, 'hand_tan': hand_tan, 'hand_deep': hand_deep, 'upper_taper_px': upper_taper_px, 'sleeve_frag_px': sleeve_frag_px, 'fore_rim': fore_rim}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap, 'thorn_removed': thorn_removed, 'seam_joint': SEAM_JOINT, 'joint_edge_px': joint_edge_px, 'coat_widened': coat_widened, 'hand_frag': hand_frag, 'hand_under': hand_under, 'fore_baked': fore_baked, 'jaw_dark': JAW_DARK, 'arm_fill_over': arm_fill_over, 'hand_moved': hand_moved, 'neck_fill_px': neck_fill_px, 'sakura_hair_px': sakura_hair_px, 'fringe_feather_px': fringe_feather_px, 'jaw_hb': jaw_hb, 'hand_tan': hand_tan, 'hand_deep': hand_deep, 'upper_taper_px': upper_taper_px, 'sleeve_frag_px': sleeve_frag_px, 'fore_rim': fore_rim, 'jawcol_px': jawcol_px, 'jawcol_baked': jawcol_baked, 'jawcol_cleared': jawcol_cleared}, indent=2))
 print('layers', len(layers))
