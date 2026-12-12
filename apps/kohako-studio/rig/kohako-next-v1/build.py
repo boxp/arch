@@ -115,7 +115,19 @@ def mesh(layer):
 # 上まつ毛・まつ毛の先: 開き 0 の形を「元の形を LASH_DROP（親の変形器の正規化単位、約 23 原画 px）だけ下げた形」にする。
 # 開き 0.18 → 0.17 で閉じ線（P6a の差分）を上まつ毛の下に出し、0.151 → 0.149 で上まつ毛を消す（形が違うので、半透明で重なる幅はほぼ切替にする）。0.12 以下で白目・虹彩・光を消す。
 # 部品名は画面基準（eyeL = 画面左 = キャラの右目 = ParamEyeROpen）。
-LASH_DROP = float(os.environ.get('LASH_DROP', '0.4'))
+# draft13: 0.4 は実測で約 13 原画 px（9.5 描画 px）しか下がらず、閉じ線（約 24 描画 px 下）に届かないまま入れ替わっていた。
+# 0.9 で開き 0.15 の上まつ毛が閉じ線の高さに来る。LASH_PX は同じ移動をキャンバス px にした値（親の変形器 1 単位 ≈ 24.4 キャンバス px、draft12 の実測）。
+LASH_DROP = float(os.environ.get('LASH_DROP', '0.9'))
+LASH_PX = LASH_DROP * float(os.environ.get('LASH_UNIT_PX', '24.4'))
+# 白目の上端は上まつ毛より少し多めに下げる（draft13f で半目 0.3 の虹彩の上端が上まつ毛の上に約 2 描画 px 出た。上まつ毛の帯の厚み約 8px の内側に隠れる量）
+WHITE_OVER = float(os.environ.get('WHITE_OVER', '1.15'))
+LAYOUT_RECTS = {x['id']: x['rect'] for x in json.loads((LAYOUT / 'layout.json').read_text())['layers']}
+
+
+def layout_rect(layer):
+    return LAYOUT_RECTS[layer]
+CLOSE_AT = float(os.environ.get('CLOSE_AT', '0.15'))
+CLOSE_LO, CLOSE_HI = round(CLOSE_AT - .001, 4), round(CLOSE_AT + .001, 4)
 for side, param in (('eyeL', 'ParamEyeROpen'), ('eyeR', 'ParamEyeLOpen')):
     for layer in (side + '-lashup', side + '-lashtip'):
         run('keyform_apply', {'changes': [{'op': 'reset', 'target': mesh(layer), 'key': {param: 0}, 'to': 'rest'}]},
@@ -130,8 +142,10 @@ for side, param in (('eyeL', 'ParamEyeROpen'), ('eyeR', 'ParamEyeLOpen')):
     run('rig_edit_structure', {'edits': [{'action': 'static', 'kind': 'mesh', 'id': mesh(side + '-closed').split(':', 1)[1],
                                           'draw_order': int(lash_order) - 5}]}, 'eye-closed-order-' + side, True, True)
     # 上まつ毛と閉じ線の不透明度は下の表情の差分（驚き目・笑い目）と組で付ける。
-    fades = [(side + '-lashtip', [(0, 0), (.149, 0), (.151, 1), (1, 1)])]
-    fades += [(side + part, [(0, 0), (.12, 0), (.16, 1), (1, 1)]) for part in ('-white', '-hl')]  # 虹彩は驚き目と組で付ける
+    # draft13（BOXP-1202 M2）: 閉じ線への入れ替えは 1 点（開き CLOSE_AT ±0.001）で、上まつ毛・まつ毛の先・白目・虹彩・光を
+    # 同時に消す。draft12 は白目・光が 0.12〜0.16、閉じ線が 0.17〜0.18 で別々に切り替わり、0.15 前後で閉じ線と上まつ毛の
+    # 二重線・虹彩の無い白い楕円の輪が出た。
+    fades = [(side + part, [(0, 0), (CLOSE_LO, 0), (CLOSE_HI, 1), (1, 1)]) for part in ('-lashtip', '-white', '-hl')]  # 虹彩は驚き目と組で付ける
     for layer, values in fades:
         changes = [{'op': 'set', 'target': mesh(layer), 'key': {param: v}, 'channels': {'opacity': o}} for v, o in values]
         run('keyform_apply', {'changes': changes}, 'eye-key-' + layer, True, True)
@@ -155,12 +169,14 @@ def step(v, on, off):
 for name, (lo, hi) in (('ParamEyeLSmile', (0, 1)), ('ParamEyeRSmile', (0, 1)), ('ParamEyeSurprise', (0, 1)),
                        ('ParamMouthVowel', (0, 4)), ('ParamMouthShape', (-1, 1))):
     run('parameter_create', {'parameter_id': name, 'name': name, 'min': lo, 'max': hi, 'default': 0}, 'param-' + name, True, True)
-SW = (.49, .51)  # 0〜1 の切替（ほぼ切替。形の違う絵を半透明で重ねない）
+# 0〜1 の切替（ほぼ切替。形の違う絵を半透明で重ねない）。draft13（M2）: 10 等分の中間 0.5 で二重に見えないよう 0.54〜0.56 に。
+SW = (.54, .56)
 for side, op, sm in (('eyeL', 'ParamEyeROpen', 'ParamEyeRSmile'), ('eyeR', 'ParamEyeLOpen', 'ParamEyeLSmile')):
     # 笑い目: 閉じたとき（開き 0.17 以下）に、笑い 0.51 以上なら閉じ線の代わりに笑い目の弧を出す。
     smk = [0, SW[0], SW[1], 1]
-    grid(side + '-closed', [(op, [0, .17, .18, 1]), (sm, smk)], lambda o, s: step(o, .17, .18) * step(s, SW[0], SW[1]))
-    grid(side + '-smile', [(op, [0, .17, .18, 1]), (sm, smk)], lambda o, s: step(o, .17, .18) * step(s, SW[1], SW[0]))
+    ck = [0, CLOSE_LO, CLOSE_HI, 1]
+    grid(side + '-closed', [(op, ck), (sm, smk)], lambda o, s: step(o, CLOSE_LO, CLOSE_HI) * step(s, SW[0], SW[1]))
+    grid(side + '-smile', [(op, ck), (sm, smk)], lambda o, s: step(o, CLOSE_LO, CLOSE_HI) * step(s, SW[1], SW[0]))
     lash_order = run('workspace_inspect', {'scope': 'objects', 'target': mesh(side + '-lashup')},
                      'eye-order2-' + side, required=True)['static']['draw_order']
     run('rig_edit_structure', {'edits': [{'action': 'static', 'kind': 'mesh', 'id': mesh(side + '-smile').split(':', 1)[1],
@@ -170,14 +186,12 @@ for side, op, sm in (('eyeL', 'ParamEyeROpen', 'ParamEyeRSmile'), ('eyeR', 'Para
         'eye-rest-surprise-' + side, True, True)
     run('rig_deform', {'changes': [{'target': mesh(side + '-lashup-surprise'), 'key': {op: 0},
                                     'operations': [{'type': 'translate', 'delta': [0, LASH_DROP]}]}]}, 'eye-drop-surprise-' + side, True, True)
-    lk = [0, .149, .151, 1]
-    grid(side + '-lashup', [(op, lk), ('ParamEyeSurprise', smk)], lambda o, s: step(o, .151, .149) * step(s, SW[0], SW[1]))
-    grid(side + '-lashup-surprise', [(op, lk), ('ParamEyeSurprise', smk)], lambda o, s: step(o, .151, .149) * step(s, SW[1], SW[0]))
+    lk = [0, CLOSE_LO, CLOSE_HI, 1]
+    grid(side + '-lashup', [(op, lk), ('ParamEyeSurprise', smk)], lambda o, s: step(o, CLOSE_HI, CLOSE_LO) * step(s, SW[0], SW[1]))
+    grid(side + '-lashup-surprise', [(op, lk), ('ParamEyeSurprise', smk)], lambda o, s: step(o, CLOSE_HI, CLOSE_LO) * step(s, SW[1], SW[0]))
     # 驚き目の虹彩は小さいので、元の虹彩を消さないと縁が暗い輪として残る。
-    grid(side + '-iris', [(op, [0, .12, .16, 1]), ('ParamEyeSurprise', smk)],
-         lambda o, s: step(o, .16, .12) * step(s, SW[0], SW[1]))
-    grid(side + '-iris-surprise', [(op, [0, .12, .16, 1]), ('ParamEyeSurprise', smk)],
-         lambda o, s: step(o, .16, .12) * step(s, SW[1], SW[0]))
+    grid(side + '-iris', [(op, lk), ('ParamEyeSurprise', smk)], lambda o, s: step(o, CLOSE_HI, CLOSE_LO) * step(s, SW[0], SW[1]))
+    grid(side + '-iris-surprise', [(op, lk), ('ParamEyeSurprise', smk)], lambda o, s: step(o, CLOSE_HI, CLOSE_LO) * step(s, SW[1], SW[0]))
 # 口: 開き（ParamMouthOpenY）× 母音（ParamMouthVowel 0 あ・1 い・2 う・3 え・4 お）。「あ」は開きの量で 25%・50%・全開の絵を替える。
 # 閉じ口（開き 0.07 以下）は形（ParamMouthShape -1 への字・-0.5 締めた口・0 以上 ふだん）で替える。
 OPEN_ON = (.07, .08)
@@ -201,12 +215,45 @@ for layer, k in [('mouth-' + n, k) for n, k in VOWELS.items()] + [('mouth-a25', 
          lambda o, v, fo=fo, k=k: fo(o) * step(abs(v - k), .49, .51))
 SHAPES = {'mouth-frown': (-1, -.6, -.5), 'mouth-flat': (-.5, -.2, -.1), 'mouth-closed': (-.1, 1, 1)}
 for layer, (a0, a1, _) in SHAPES.items():
-    sk = [-1, -.6, -.5, -.2, -.1, 1]
+    # draft13（BOXP-1202 M1）: キーに 0 が無いと、中立（0）で閉じ口が出ずへの字口になり、0.2〜0.8 で二重の口が出た。
+    sk = [-1, -.6, -.5, -.2, -.1, 0, 1]
 
     def fs(s, a0=a0, a1=a1):
         return 1 if a0 <= s <= a1 else 0
     grid(layer, [('ParamMouthOpenY', [0, OPEN_ON[0], OPEN_ON[1], 1]), ('ParamMouthShape', sk)],
          lambda o, s, fs=fs: step(o, OPEN_ON[0], OPEN_ON[1]) * fs(s))
+def eye_squash(side, param):
+    # draft13（M2）: 白目・虹彩・光は自動リグが開き 0 で下へ押しつぶす形を持ち、上まつ毛の下げ方と合わないため、半目で
+    # 上まつ毛の下に白目の帯が残り虹彩が下に押しつぶされて「白目をむく」形になった。開き 0 の形を中立に戻し、
+    # 白目の上端を上まつ毛と同じ量（LASH_PX キャンバス px）下げ下端は動かさない線形の押しつぶしにする。虹彩・光は形のキーを
+    # 持たず白目で切り抜かれる（masked_by）ので、白目の上端と一緒に上から隠れる（形の軸に開きが無い部品は飛ばす）。
+    frame = layout_rect(side + '-white')
+    for part in ('-white', '-iris', '-hl', '-iris-surprise'):
+        r = layout_rect(side + part)
+        move = lambda y: LASH_PX * WHITE_OVER * min(1, max(0, 1 - (y - frame['top']) / frame['height']))  # noqa: E731
+        top, bot = move(r['top']) / r['height'], move(r['top'] + r['height']) / r['height']
+        # 虹彩・光は視線（ParamEyeBall*）にもつながっているので、ほかの軸のキーごとに開き 1 の形を開き 0 へ写してから押しつぶす。
+        axes = run('workspace_inspect', {'scope': 'objects', 'target': mesh(side + part)}, 'eye-axes-' + side + part, required=True)['axes']
+        if param not in axes:
+            continue
+        others = [(k, v) for k, v in axes.items() if k != param]
+        combos = [{}]
+        for ax, vals in others:
+            combos = [dict(cb, **{ax: v}) for cb in combos for v in vals]
+        # 開きのキー（0・切替の 0.149/0.151 など）ごとに、開き 1 の形（形だけ。不透明度は写さない）から (1 − 開き) 倍だけ押しつぶす。
+        for i, cb in enumerate(combos):
+            for v in [v for v in axes[param] if v < 1]:
+                t_, b_ = top * (1 - v), bot * (1 - v)
+                key = dict(cb, **{param: v})
+                run('keyform_apply', {'changes': [{'op': 'copy', 'target': mesh(side + part), 'from': dict(cb, **{param: 1}), 'key': key,
+                                                   'channels': ['geometry']}]}, f'eye-rest-{side}{part}-{i}-{v}', True, True)
+                run('rig_deform', {'changes': [{'target': mesh(side + part), 'key': key, 'operations': [{'type': 'landmarks',
+                    'from': [[0, 0], [.5, 0], [1, 0], [0, 1], [.5, 1], [1, 1]],
+                    'to': [[0, round(t_, 4)], [.5, round(t_, 4)], [1, round(t_, 4)], [0, round(1 + b_, 4)], [.5, round(1 + b_, 4)], [1, round(1 + b_, 4)]]}]}]},
+                    f'eye-squash-{side}{part}-{i}-{v}', True, True)
+    # 生成された（modifier の）キーは写せないので、modifier_apply の後に呼ぶ。
+
+
 # 腕の関節（方針 §6.3）。自動リグ（legacy-standard の modifier stack）の腕は ParamArm*Swing の揺れだけで関節が無く、
 # skeleton は modifier stack では組まれず、足場（rig.scaffold）は腕のメッシュを別の親へ移すのを拒む。
 # そこで modifier stack を最後まで適用して通常の内容に確定し（psd2live が適用前後で結果が同じことを検証する）、
@@ -214,6 +261,8 @@ for layer, (a0, a1, _) in SHAPES.items():
 # 部品名の腕はキャラクター基準（armL = キャラの左 = 画面右）。関節は段1 の腕の試作と同じ原画 px。
 stack = run('modifier_stack', {}, 'modifier-stack', required=True)
 run('modifier_apply', {'id': stack['entries'][-1]['id']}, 'modifier-apply', True, True)
+for side, param in (('eyeL', 'ParamEyeROpen'), ('eyeR', 'ParamEyeLOpen')):
+    eye_squash(side, param)
 # 隠れ部分の下地を持ち主の髪の鎖に乗せる（draft11）。hair/chains は下地の層にも別の振り子の鎖を作るので、
 # 下地が持ち主と違う長さ・違う位相で揺れ、髪を振ると腕の後ろ・三つ編みの付け根で下地（筋・金の縁の色）が
 # 持ち主の外へはみ出したり持ち主の後ろから出たりする。下地のメッシュを持ち主の鎖の warp の子へ付け替え
@@ -241,6 +290,26 @@ if os.environ.get('UNDER_FOLLOW', '1') == '1':
                 run('physics_delete', {'id': g['id']}, 'under-physics-' + under + '-' + g['id'][-8:], True, True)
         run('rig_edit_structure', {'edits': [{'action': 'delete', 'kind': 'warp', 'id': own_warps[under]}]},
             'under-warp-' + under, True, True)
+# draft13（BOXP-1202 M4）: 床の影は体の変形器（DeformBodyXY・Lean・ZBreath）の下にあり、脚（DeformLegs の下）と別に動いて
+# 体 X/Y・傾きで靴底から離れた。影を脚と同じ DeformLegs の子へ付け替える（canvas の位置のまま。中立は変わらない）。
+applied2 = inspect_all('objects', 'objects-legs')
+by_layer2 = {x.get('layerId'): x for x in applied2 if x.get('layerId')}
+legs_parent = by_layer2['legL-thigh']['parentId']
+run('object_edit_appearance', {'edits': [{'action': 'bind', 'kind': 'mesh', 'id': by_layer2['floor-shadow']['target'].split(':', 1)[1],
+                                          'parent_id': legs_parent, 'space': 'canvas'}]}, 'floor-shadow-follow', True, True)
+legs_warp = [x['target'] for x in applied2 if x['target'].split(':', 1)[1] == legs_parent or x['target'].endswith(legs_parent)]
+# 体 Y（前後の傾き）で脚の変形器 Legs が膝を内側へ寄せ、-6〜-10 で両膝が X 字に重なって崩れた（M4）。
+# Legs の体 Y ±10 の形を、同じ体 X・体格の体 Y 0 の形に写す（脚は体の前後の傾きで形を変えない）。
+assert len(legs_warp) == 1, legs_warp
+legs_axes = run('workspace_inspect', {'scope': 'objects', 'target': legs_warp[0]}, 'legs-warp-inspect', required=True)['axes']
+if os.environ.get('LEGS_Y_FLAT', '1') == '1' and 'ParamBodyAngleY' in legs_axes:
+    rest_axes = [(k, v) for k, v in legs_axes.items() if k != 'ParamBodyAngleY']
+    combos = [{}]
+    for ax, vals in rest_axes:
+        combos = [dict(cb, **{ax: v}) for cb in combos for v in vals]
+    changes = [{'op': 'copy', 'target': legs_warp[0], 'from': dict(cb, ParamBodyAngleY=0), 'key': dict(cb, ParamBodyAngleY=y), 'channels': ['geometry']}
+               for cb in combos for y in legs_axes['ParamBodyAngleY'] if y != 0]
+    run('keyform_apply', {'changes': changes}, 'legs-y-flat', True, True)
 # 三つ編みの振れ幅（BRAID_SWING、振り子の出力の倍率）。三つ編みは胸の上に乗って垂れるので、ほかの髪と同じ大きさで
 # 振ると胸を横切り、下の下地（braid-under: 三つ編みの形に塗った胸の布の続き）が大きく見える。
 BRAID_SWING = float(os.environ.get('BRAID_SWING', '0.5'))
@@ -252,6 +321,15 @@ if BRAID_SWING != 1:
             for o in g['outputs']:
                 o['scale'] = round(o['scale'] * BRAID_SWING, 4)
             run('physics_put', {'id': g['id'], 'outputs': g['outputs']}, 'braid-swing-' + name.rsplit(':', 2)[-2] + '-' + name[-1], True, True)
+# draft13（BOXP-1202 M7）: 腰の後ろ裾（Skirt の鎖）・腕の揺れ（Arm*Swing）・胸の物理が頭の角度（ParamAngleX/Y/Z）も入力に持ち、
+# 頭を振っただけで後ろ裾が ±1 まで揺れた。髪以外の物理は体の入力（ParamBody*・呼吸）だけにする。
+groups = run('workspace_inspect', {'scope': 'physics'}, 'physics-before-body', required=True)['groups']
+for g in groups:
+    name = bytes.fromhex(g['id'].rsplit(':', 1)[1]).decode(errors='ignore')
+    if ':Skirt:' in name or 'Swing' in name or 'Bust' in name or 'Chest' in name:
+        kept = [i for i in g['inputs'] if not i['parameter'].startswith('ParamAngle')]
+        if len(kept) != len(g['inputs']):
+            run('physics_put', {'id': g['id'], 'inputs': kept}, 'body-physics-' + name.replace(':', '_')[-40:], True, True)
 params_now = {p.get('id') for p in inspect_all('parameters', 'parameters-cheek')}
 if 'ParamCheek' not in params_now:
     run('parameter_create', {'parameter_id': 'ParamCheek', 'name': 'ParamCheek', 'min': 0, 'max': 1, 'default': 0}, 'param-ParamCheek', True, True)
@@ -297,6 +375,7 @@ ARMS = {
     'R': (1, [(575, 700), (520, 985), (408, 1238)], ['armR-upper', 'armR-upper-fill']),
 }
 HAND_FORMS = ('open', 'half', 'fist', 'point')
+ELBOW_GLUE = float(os.environ.get('ELBOW_GLUE', '0'))
 HAND_EDGE = 0.45
 FILL_FROM, FILL_TO = 30, 60
 SLEEVE_CAP = float(os.environ.get('SLEEVE_CAP', '30'))  # 広袖・肩鎧は 30·tanh(上腕の角度/30) 度まで（段1 の腕の試作 v1）
@@ -334,7 +413,9 @@ for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
         run('keyform_apply', {'changes': [{'op': 'set', 'target': mesh(layer), 'key': {form: v}, 'channels': {'opacity': o}} for v, o in keys]},
             'hand-key-' + layer, True, True)
     # 肘: 見えている上腕と前腕の継ぎ目の頂点を glue でつなぐ（つながないと肘を曲げたとき継ぎ目が離れる）。
-    run('canvas_glue', {'mesh_a': plain([upper[0]])[0], 'mesh_b': plain([fore])[0], 'distance': 8}, 'glue-elbow-' + side, True, True)
+    # draft13（M3）: GLUE_DIST=0 で glue を使わない（中立で継ぎ目の頂点が寄って前腕の上に横の裂け目が出たかを確かめる）。
+    if ELBOW_GLUE:
+        run('canvas_glue', {'mesh_a': plain([upper[0]])[0], 'mesh_b': plain([fore])[0], 'distance': ELBOW_GLUE}, 'glue-elbow-' + side, True, True)
 # 頭の傾き（ParamAngleZ）で三つ編みが頭と一緒に丸ごと振れ、さらに下の後ろ髪の補正（FOLLOW_SHIFT）も三つ編みに及ぶ
 # （三つ編みは Back Hair Follow → Physics の下）。三つ編みのメッシュに傾きのキーを足し、根元（上端の中央）と先（下端の中央）を
 # 別々にずらして（landmarks）、根元は頭に付いて動き、先は胸の上にほぼ垂れたままにする。

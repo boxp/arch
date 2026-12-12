@@ -209,6 +209,63 @@ if 'face' in ids:
         a[hidden & known, :3] = rgb[hidden & known]
         hair_under_recolored += int((hidden & known).sum())
 
+# あごの下の帯（draft13、BOXP-1202 M5）: 顔の後ろの髪の下地（head-under など）があごの線のすぐ上まで髪色で敷いてあり、
+# 頭を上に向けると顔だけが持ち上がって、あごの下に髪色の黒い帯とあごの線が出た。中立で face が不透明に覆い、
+# 首の部品がある画素のうち、列ごとの face の下端から JAW_CUT 画素以内の下地を透明にして、首（neck・neck-under3）が見えるようにする。
+# 中立の見え方は変わらない（face が覆う画素だけ）。
+JAW_CUT = int(os.environ.get('JAW_CUT', '28'))
+jaw_cut = 0
+if 'face' in ids and JAW_CUT:
+    fi = ids.index('face')
+    face_opaque = images[fi][:, :, 3] == 255
+    neck_any = np.zeros((SRC_H, SRC_W), bool)
+    for entry, a in zip(spec['layers'][:fi], images[:fi]):
+        if 'neck' in entry['tags']:
+            neck_any |= a[:, :, 3] > 0
+    ys = np.arange(SRC_H)[:, None]
+    has_face = face_opaque.any(axis=0)
+    bottom = np.where(has_face, SRC_H - 1 - np.argmax(face_opaque[::-1], axis=0), -1)
+    band = face_opaque & neck_any & (ys > bottom[None, :] - JAW_CUT)
+    for entry, a in zip(spec['layers'][:fi], images[:fi]):
+        if 'hair' not in entry['tags'] or not entry['id'].endswith('-under'):
+            continue
+        m = band & (a[:, :, 3] > 0)
+        a[m, 3] = 0
+        jaw_cut += int(m.sum())
+
+
+# あごの線（draft13、M5）: 原画のあごの下の線と影（赤茶）は首の部品の上端に入っており、頭を回す・上に向けると顔だけが動いて、
+# 首の上にあごの線が取り残された。列ごとの face の下端から JAW_LINE 画素以内の首の画素で赤み（R − G > 8。首の本体は 4 前後）のものを face へ移し
+# （中立で首の上に描かれていたのと同じ色・不透明度。face の画素が透明の所だけ）、首の側はその列の首の本体の色にする。中立の見え方は変わらない。
+JAW_LINE = int(os.environ.get('JAW_LINE', '7'))
+jaw_line = 0
+if 'face' in ids and JAW_LINE:
+    fi = ids.index('face')
+    face_img = images[fi]
+    face_opaque = face_img[:, :, 3] == 255
+    ys = np.arange(SRC_H)[:, None]
+    has_face = face_opaque.any(axis=0)
+    bottom = np.where(has_face, SRC_H - 1 - np.argmax(face_opaque[::-1], axis=0), -10 ** 6)
+    zone = (ys > bottom[None, :]) & (ys <= bottom[None, :] + JAW_LINE) & (face_img[:, :, 3] == 0)
+    for entry, a in zip(spec['layers'][:fi], images[:fi]):
+        if 'neck' not in entry['tags']:
+            continue
+        rgb_i = a[:, :, :3].astype(np.int32)
+        warm = zone & (a[:, :, 3] > 0) & (rgb_i[:, :, 0] - rgb_i[:, :, 1] > 8)
+        if not warm.any():
+            continue
+        face_img[warm] = a[warm]
+        zone &= ~warm
+        body = (a[:, :, 3] == 255) & (rgb_i[:, :, 0] - rgb_i[:, :, 1] <= 6)
+        for x in np.where(warm.any(axis=0))[0]:
+            rows = np.where(warm[:, x])[0]
+            below = np.where(body[rows.max() + 1:, x])[0]
+            if len(below):
+                a[rows, x, :3] = a[rows.max() + 1 + below[min(3, len(below) - 1)], x, :3]
+                a[rows, x, 3] = 255
+        jaw_line += int(warm.sum())
+
+
 def grow4(m, r=1):
     g = m.copy()
     for _ in range(r):
@@ -454,5 +511,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line}, indent=2))
 print('layers', len(layers))
