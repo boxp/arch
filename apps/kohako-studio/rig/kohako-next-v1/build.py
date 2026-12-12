@@ -126,28 +126,46 @@ def canvas(p):
 
 ARMS = {
     # side: (画面上で外へ上げる向き, 関節 [肩, 肘, 手首] の原画 px, 上腕側の部品)
-    'L': (-1, [(985, 750), (1040, 1045), (1130, 1242)], ['armL-upper', 'armL-upper-under3']),
-    'R': (1, [(575, 700), (520, 985), (408, 1238)], ['armR-upper']),
+    'L': (-1, [(985, 750), (1040, 1045), (1130, 1242)], ['armL-upper', 'armL-upper-under3', 'armL-upper-fill']),
+    'R': (1, [(575, 700), (520, 985), (408, 1238)], ['armR-upper', 'armR-upper-fill']),
 }
+HAND_FORMS = ('open', 'half', 'fist', 'point')
+HAND_EDGE = 0.45
+FILL_FROM, FILL_TO = 30, 60
 SLEEVE_CAP = float(os.environ.get('SLEEVE_CAP', '30'))  # 広袖・肩鎧は 30·tanh(上腕の角度/30) 度まで（段1 の腕の試作 v1）
 for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
     a, b, h = f'ParamArm{side}A', f'ParamArm{side}B', f'ParamHand{side}'
     for pid, name, lo, hi in ((a, f'Arm {side} shoulder', -30, 120), (b, f'Arm {side} elbow', 0, 140), (h, f'Hand {side} wrist', -60, 60)):
         run('parameter_create', {'parameter_id': pid, 'name': name, 'min': lo, 'max': hi, 'default': 0}, 'param-' + pid, True, True)
-    fore, hand, sleeve = f'arm{side}-forearm', f'arm{side}-hand-open', f'arm{side}-sleeve'
+    fore, sleeve = f'arm{side}-forearm', f'arm{side}-sleeve'
+    hands = [f'arm{side}-hand-{h}' for h in HAND_FORMS]
     plain = lambda layers: [mesh(x).split(':', 1)[1] for x in layers]  # noqa: E731
     rotations = [
-        (f'RotArm{side}Shoulder', upper + [fore, hand], shoulder, a, [(-30, -30 * out), (0, 0), (120, 120 * out)]),
+        (f'RotArm{side}Shoulder', upper + [fore] + hands, shoulder, a, [(-30, -30 * out), (0, 0), (120, 120 * out)]),
         (f'RotArm{side}Sleeve', [sleeve], shoulder, a,
          [(v, round(SLEEVE_CAP * math.tanh(v / SLEEVE_CAP) * out, 3)) for v in (-30, -15, 0, 15, 30, 45, 60, 90, 120)]),
-        (f'RotArm{side}Elbow', [fore, hand], elbow, b, [(0, 0), (140, -140 * out)]),
-        (f'RotHand{side}', [hand], wrist, h, [(-60, -60), (0, 0), (60, 60)]),
+        (f'RotArm{side}Elbow', [fore] + hands, elbow, b, [(0, 0), (140, -140 * out)]),
+        (f'RotHand{side}', hands, wrist, h, [(-60, -60), (0, 0), (60, 60)]),
     ]
     for rid, layers, origin, param, keys in rotations:
         run('canvas_rotation', {'id': rid, 'name': rid, 'meshes': plain(layers), 'add_to': 'parent_of_selected',
                                 'origin': canvas(origin)}, 'rot-' + rid, True, True)
         run('keyform_apply', {'changes': [{'op': 'set', 'target': 'rotation:' + rid, 'key': {param: v}, 'geometry': {'angle': ang}}
                                           for v, ang in keys]}, 'rot-key-' + rid, True, True)
+    # 上腕の埋め（create_layout.py）: 中立では出さず、肩 FILL_FROM〜FILL_TO 度で出す（広袖の下から上腕が出る角度）。
+    run('keyform_apply', {'changes': [{'op': 'set', 'target': mesh(f'arm{side}-upper-fill'), 'key': {a: v}, 'channels': {'opacity': o}}
+                                      for v, o in ((-30, 0), (FILL_FROM, 0), (FILL_TO, 1), (120, 1))]}, f'fill-key-{side}', True, True)
+    # 手の形: ParamHand{L,R}Form（0 開き・1 半握り・2 拳・3 指さし）で段1 の差分を不透明度で切り替える。
+    # 形が違う手を半透明で重ねると二重に見えるので、整数の ±HAND_EDGE の外はほぼ切替（幅 0.1）。
+    form = f'ParamHand{side}Form'
+    run('parameter_create', {'parameter_id': form, 'name': f'Hand {side} form', 'min': 0, 'max': len(HAND_FORMS) - 1, 'default': 0},
+        'param-' + form, True, True)
+    for k, layer in enumerate(hands):
+        keys = sorted({(0, 0), (len(HAND_FORMS) - 1, 0)} - {(k, 0)} | {(k, 1)}
+                      | {(round(k + sgn * HAND_EDGE, 3), 1) for sgn in (-1, 1) if 0 < k + sgn * HAND_EDGE < len(HAND_FORMS) - 1}
+                      | {(round(k + sgn * (HAND_EDGE + .1), 3), 0) for sgn in (-1, 1) if 0 < k + sgn * (HAND_EDGE + .1) < len(HAND_FORMS) - 1})
+        run('keyform_apply', {'changes': [{'op': 'set', 'target': mesh(layer), 'key': {form: v}, 'channels': {'opacity': o}} for v, o in keys]},
+            'hand-key-' + layer, True, True)
     # 肘: 見えている上腕と前腕の継ぎ目の頂点を glue でつなぐ（つながないと肘を曲げたとき継ぎ目が離れる）。
     run('canvas_glue', {'mesh_a': plain([upper[0]])[0], 'mesh_b': plain([fore])[0], 'distance': 8}, 'glue-elbow-' + side, True, True)
 for scope in ['parameters', 'layers', 'objects', 'physics', 'project']:

@@ -243,6 +243,15 @@
    ]
   },
   {
+   "id": "armL-upper-fill",
+   "derive": "upper-fill",
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
    "id": "armL-sleeve",
    "file": "parts/armL-sleeve.png",
    "tags": [
@@ -257,6 +266,60 @@
     "arm",
     "left"
    ]
+  },
+  {
+   "id": "armL-hand-half",
+   "file": "parts/armL-hand-open.png",
+   "replace": {
+    "file": "diff/armL-hand-half.png",
+    "box": [
+     1137,
+     1283,
+     158,
+     173
+    ]
+   },
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armL-hand-fist",
+   "file": "parts/armL-hand-open.png",
+   "replace": {
+    "file": "diff/armL-hand-fist.png",
+    "box": [
+     1060,
+     1230,
+     280,
+     300
+    ]
+   },
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armL-hand-point",
+   "file": "parts/armL-hand-open.png",
+   "replace": {
+    "file": "diff/armL-hand-point.png",
+    "box": [
+     1060,
+     1230,
+     280,
+     300
+    ]
+   },
+   "tags": [
+    "arm",
+    "left"
+   ],
+   "neutral": false
   },
   {
    "id": "armL-forearm",
@@ -553,6 +616,15 @@
    ]
   },
   {
+   "id": "armR-upper-fill",
+   "derive": "upper-fill",
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
    "id": "armR-sleeve",
    "file": "parts/armR-sleeve.png",
    "tags": [
@@ -567,6 +639,60 @@
     "arm",
     "right"
    ]
+  },
+  {
+   "id": "armR-hand-half",
+   "file": "parts/armR-hand-open.png",
+   "replace": {
+    "file": "diff/armR-hand-half.png",
+    "box": [
+     243,
+     1286,
+     148,
+     170
+    ]
+   },
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armR-hand-fist",
+   "file": "parts/armR-hand-open.png",
+   "replace": {
+    "file": "diff/armR-hand-fist.png",
+    "box": [
+     200,
+     1230,
+     260,
+     300
+    ]
+   },
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
+  },
+  {
+   "id": "armR-hand-point",
+   "file": "parts/armR-hand-open.png",
+   "replace": {
+    "file": "diff/armR-hand-point.png",
+    "box": [
+     200,
+     1230,
+     260,
+     300
+    ]
+   },
+   "tags": [
+    "arm",
+    "right"
+   ],
+   "neutral": false
   },
   {
    "id": "armR-forearm",

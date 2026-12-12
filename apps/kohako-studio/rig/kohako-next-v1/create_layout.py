@@ -88,6 +88,8 @@ SEAM = 3  # 継ぎ目の重なり（原画の画素）
 
 
 def load(entry):
+    if 'derive' in entry:  # レイアウトで作る層（上腕の埋めなど）。中身は後の処理で作る
+        return np.zeros((SRC_H, SRC_W, 4), np.uint8)
     files = entry.get('files') or [entry['file']]
     im = None
     for rel in files:  # files は奥から順に重ねて 1 枚にする（顔の肌など）
@@ -97,7 +99,15 @@ def load(entry):
         if part.size != (SRC_W, SRC_H):
             raise SystemExit(f'{rel}: expected {SRC_W}x{SRC_H}, got {part.size}')
         im = part if im is None else Image.alpha_composite(im, part)
-    return np.array(im)
+    a = np.array(im)
+    rep = entry.get('replace')
+    if rep:  # 手の形: 段1 の差分の handBox [x, y, w, h] の中だけを差し替える（段1 の hands-v11 と同じ組み方）
+        if rep['file'] not in expected:
+            raise SystemExit(f"{rep['file']} is not listed in parts.sha256")
+        d = np.array(Image.open(PARTS / rep['file']).convert('RGBA'))
+        x, y, w, h = rep['box']
+        a[y:y + h, x:x + w] = d[y:y + h, x:x + w]
+    return a
 
 
 spec = json.loads((RIG / 'parts.json').read_text())
@@ -199,6 +209,99 @@ if 'face' in ids:
         a[hidden & known, :3] = rgb[hidden & known]
         hair_under_recolored += int((hidden & known).sum())
 
+# 上腕の隠れた部分（広袖の下のカプセル）: 段1 では中立で見えないので縁が 2 値の不透明度で、画面左の腕は縁が点線、
+# 画面右の腕は下端（肘の上）が二股に切れている（切れ込みは中立で袖の内側が見えている所なので、上腕には足せない）。
+# 肩を 75 度より上げると広袖の下から出て、ギザギザの棒・二股に見える。
+# (1) 埋め: 同じ腕の上腕の部品を合わせた形を半径 ARM_CLOSE 画素で閉じ（中の穴も埋める）、増えた所を別の層 arm*-upper-fill にする
+#     （色は中立で覆われた上腕の画素から塗り伸ばし）。中立では不透明度 0 で、肩を上げると出す（build.py）。
+# (2) 縁: 閉じた形の外周から ARM_LINE 画素を主線の色に塗り、外側 1 画素と縁の 1 画素を半透明にしてなめらかにする。
+#     上腕の部品では中立で手前の部品が不透明（255）に覆う画素だけを変える（中立の見え方は変わらない）。
+#     主線の色は同じ部品の中立で見えている暗い画素（明るさ 60 未満）の中央値。
+ARM_LINE = int(os.environ.get('ARM_LINE', '2'))
+ARM_CLOSE = int(os.environ.get('ARM_CLOSE', '16'))
+arm_edge = {}
+
+
+def grow4(m, r=1):
+    g = m.copy()
+    for _ in range(r):
+        h = g.copy()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            h |= np.roll(np.roll(g, dy, 0), dx, 1)
+        g = h
+    return g
+
+
+for side in sorted({e['id'].split('-')[0] for e in spec['layers'] if 'arm' in e['tags'] and '-upper' in e['id']}):
+    members = [i for i, e in enumerate(spec['layers']) if e['id'].startswith(side + '-upper')]
+    solid = [i for i in members if spec['layers'][i].get('neutral', True) is not False]
+    union = np.zeros((SRC_H, SRC_W), bool)
+    for i in solid:
+        union |= images[i][:, :, 3] > 0
+    front = np.zeros((SRC_H, SRC_W), bool)  # 上腕より手前で中立に不透明な部品
+    for e2, b in list(zip(spec['layers'], images))[min(members) + 1:]:
+        if e2.get('neutral', True) is not False and not e2['id'].startswith(side + '-upper'):
+            front |= b[:, :, 3] == 255
+    closed = ~grow4(~grow4(union, ARM_CLOSE), ARM_CLOSE)
+    # 閉じた形の中に残った穴（外周につながらない透明）も埋める
+    ys, xs = np.where(closed)
+    y0, y1, x0, x1 = ys.min() - 1, ys.max() + 2, xs.min() - 1, xs.max() + 2
+    sub = closed[y0:y1, x0:x1]
+    reach = np.zeros_like(sub)
+    reach[0, :] = reach[-1, :] = True
+    reach[:, 0] = reach[:, -1] = True
+    reach &= ~sub
+    while True:
+        nxt = grow4(reach) & ~sub
+        nxt[0, :] |= ~sub[0, :]
+        if (nxt == reach).all():
+            break
+        reach = nxt
+    closed[y0:y1, x0:x1] = ~reach
+    fill_ids = [i for i in members if spec['layers'][i].get('derive') == 'upper-fill']
+    if fill_ids:
+        rgb_u = np.zeros((SRC_H, SRC_W, 3), np.uint8)
+        for i in solid:
+            m = images[i][:, :, 3] == 255
+            rgb_u[m] = images[i][m, :3]
+        seeds = union & front
+        add = closed & ~union
+        rgb, known = spread(np.where(seeds[:, :, None], rgb_u, 0), seeds, add | seeds, limit=600)
+        f = images[fill_ids[0]]
+        f[add & known, :3] = rgb[add & known]
+        f[add & known, 3] = 255
+    else:
+        closed = union
+    depth = np.zeros((SRC_H, SRC_W), np.int32)  # 閉じた形の縁からの深さ（1 = 縁の画素）
+    inner = closed.copy()
+    for d in range(1, ARM_LINE + 2):
+        eroded = inner & ~grow4(~inner)
+        depth[inner & ~eroded] = d
+        inner = eroded
+    outside = ~closed & grow4(closed)
+    for i in members:
+        entry, a = spec['layers'][i], images[i]
+        m = a[:, :, 3] > 0
+        may = np.ones_like(m) if i in fill_ids else front  # 上腕の部品は中立で覆われた画素だけ
+        lum = a[:, :, :3].astype(np.float64) @ np.array([.299, .587, .114])
+        dark = m & ~front & (lum < 60) & (i not in fill_ids)
+        line = np.median(a[dark, :3], axis=0) if dark.sum() >= 20 else np.array([28, 24, 38])
+        band = m & may & (depth >= 1) & (depth <= ARM_LINE)
+        soft = m & may & (depth == ARM_LINE + 1)
+        edge1 = m & may & (depth == 1)
+        out1 = outside & may & grow4(m) & ~union
+        if i in fill_ids:
+            out1 &= ~union
+        else:
+            out1 &= ~(closed & ~union)  # 埋めの層が引く所は上腕の部品では引かない
+        a[band, :3] = line.astype(np.uint8)
+        a[soft, :3] = np.round((a[soft, :3].astype(np.float64) + line) / 2).astype(np.uint8)
+        a[edge1, 3] = np.minimum(a[edge1, 3], 200)
+        a[out1, :3] = line.astype(np.uint8)
+        a[out1, 3] = np.maximum(a[out1, 3], 70)
+        arm_edge[entry['id']] = {'line': [int(v) for v in line], 'band': int(band.sum()), 'outside': int(out1.sum()),
+                                 'pixels': int((a[:, :, 3] > 0).sum())}
+
 # 部品の切り口どうしが突き合わせ（重なり 0）だと、網目とテクスチャの補間で継ぎ目に背景が線状に透ける。
 # 各部品を、中立で手前の部品が不透明に覆っている所へだけ SEAM 画素広げる（中立の見え方は変わらない）。
 # 中立で見えない差分（開き口・閉じ線）は手前の覆いに数えない。
@@ -206,7 +309,8 @@ covered = np.zeros((SRC_H, SRC_W), bool)
 seam_added = {}
 for entry, a in reversed(list(zip(spec['layers'], images))):
     alpha = a[:, :, 3]
-    if entry.get('neutral', True) is False:
+    # 中立で見えない差分は手前の覆いに数えない。手の形（replace）は開きの手と同じく前腕の下へ広げる。
+    if entry.get('neutral', True) is False and 'replace' not in entry:
         continue
     region = alpha > 0
     add = np.zeros_like(region)
@@ -223,7 +327,8 @@ for entry, a in reversed(list(zip(spec['layers'], images))):
         a[add, :3] = filled[add, :3]
         a[add, 3] = cur[add].astype(np.uint8)
     seam_added[entry['id']] = int(add.sum())
-    covered |= alpha == 255
+    if entry.get('neutral', True) is not False:
+        covered |= alpha == 255
 
 layers = []
 counts = {}
@@ -258,5 +363,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'hair_under_recolored': hair_under_recolored}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge}, indent=2))
 print('layers', len(layers))
