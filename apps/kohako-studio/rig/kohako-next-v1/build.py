@@ -206,6 +206,44 @@ for layer, (a0, a1, _) in SHAPES.items():
 # 部品名の腕はキャラクター基準（armL = キャラの左 = 画面右）。関節は段1 の腕の試作と同じ原画 px。
 stack = run('modifier_stack', {}, 'modifier-stack', required=True)
 run('modifier_apply', {'id': stack['entries'][-1]['id']}, 'modifier-apply', True, True)
+# 隠れ部分の下地を持ち主の髪の鎖に乗せる（draft11）。hair/chains は下地の層にも別の振り子の鎖を作るので、
+# 下地が持ち主と違う長さ・違う位相で揺れ、髪を振ると腕の後ろ・三つ編みの付け根で下地（筋・金の縁の色）が
+# 持ち主の外へはみ出したり持ち主の後ろから出たりする。下地のメッシュを持ち主の鎖の warp の子へ付け替え
+# （canvas の位置のまま。中立は変わらない）、空になった下地の鎖の warp と振り子を消す。
+# 持ち主は段1 の部品で下地の外周 6px に接する画素がいちばん多い髪の層（armL-under は hairSR-rest 4,884 > hairR-back 3,024）。
+UNDER_OWNER = {
+    'hairR-under': 'hairR-back', 'hairR-back-under3': 'hairR-back', 'hairSR-rest-under3': 'hairSR-rest',
+    'armL-under': 'hairSR-rest', 'armR-under': 'hairSL-back', 'hairSL-back-under3': 'hairSL-back',
+    'head-under': 'hair-back', 'hair-back-under3': 'hair-back', 'sakura-tassel-under': 'sakura-tassel',
+}
+if os.environ.get('UNDER_FOLLOW', '1') == '1':
+    applied = inspect_all('objects', 'objects-applied')
+    by_layer = {x.get('layerId'): x for x in applied if x.get('layerId')}
+    own_warps = {}
+    for under, owner in UNDER_OWNER.items():
+        own_warps[under] = by_layer[under]['parentId']
+        run('object_edit_appearance', {'edits': [{'action': 'bind', 'kind': 'mesh', 'id': by_layer[under]['target'].split(':', 1)[1],
+                                                  'parent_id': by_layer[owner]['parentId'], 'space': 'canvas'}]},
+            'under-follow-' + under, True, True)
+    # 下地だけの鎖（振り子とその warp）を消す。warp 名・振り子 ID は層 ID を含む（…:Back:10:armL-under:…）。
+    groups = run('workspace_inspect', {'scope': 'physics'}, 'physics-before-under', required=True)['groups']
+    for under in UNDER_OWNER:
+        for g in groups:
+            if (':' + under + ':') in bytes.fromhex(g['id'].rsplit(':', 1)[1]).decode(errors='ignore'):
+                run('physics_delete', {'id': g['id']}, 'under-physics-' + under + '-' + g['id'][-8:], True, True)
+        run('rig_edit_structure', {'edits': [{'action': 'delete', 'kind': 'warp', 'id': own_warps[under]}]},
+            'under-warp-' + under, True, True)
+# 三つ編みの振れ幅（BRAID_SWING、振り子の出力の倍率）。三つ編みは胸の上に乗って垂れるので、ほかの髪と同じ大きさで
+# 振ると胸を横切り、下の下地（braid-under: 三つ編みの形に塗った胸の布の続き）が大きく見える。
+BRAID_SWING = float(os.environ.get('BRAID_SWING', '0.5'))
+if BRAID_SWING != 1:
+    groups = run('workspace_inspect', {'scope': 'physics'}, 'physics-before-braid', required=True)['groups']
+    for g in groups:
+        name = bytes.fromhex(g['id'].rsplit(':', 1)[1]).decode(errors='ignore')
+        if ':Tail:' in name and ':braid' in name and not name.endswith(':Y'):
+            for o in g['outputs']:
+                o['scale'] = round(o['scale'] * BRAID_SWING, 4)
+            run('physics_put', {'id': g['id'], 'outputs': g['outputs']}, 'braid-swing-' + name.rsplit(':', 2)[-2] + '-' + name[-1], True, True)
 PX = 1536 / 1143  # 原画 px → キャンバス単位
 
 
