@@ -265,5 +265,63 @@
   (is (str/includes? (blocker-contract "stagnation-stop") "停滞"))
   (is (= "stagnation-stop" (blocker-category "continue" 0 {:ok? false :continuation-exhausted? true :stagnation-stop? true} nil))))
 
+
+;; ---------------------------------------------------------------------------
+;; Follow-ups from the codex review of arch#16630 (P2, spec 8, 12, 6 step 7-8).
+
+(deftest review-ticket-unknown-scan-does-not-stop
+  (testing "spec 8 table: a failed scan is unknown, never a Blocked, also on a review ticket"
+    (let [rs (play (map #(assoc % :review-ticket? true :review-unknown? true) (repeat 5 N)))]
+      (is (nil? (stop-at rs)))
+      (is (nil? (gate-at rs)) "a review ticket never gets a gate")))
+  (testing "once the scan reads again the review ticket stops as N9"
+    (let [rs (play (concat (map #(assoc % :review-ticket? true :review-unknown? true) (repeat 3 N))
+                           [(assoc N :review-ticket? true)]))]
+      (is (= 4 (stop-at rs))))))
+
+(defn- write-summary! [dir run-id m]
+  (fs/create-dirs (fs/path dir "runs" "BOXP-1" run-id))
+  (spit (str (fs/path dir "runs" "BOXP-1" run-id "summary.edn")) (pr-str m))
+  (Thread/sleep 15))
+
+(deftest restore-keeps-decided-reviews-heads-and-recent
+  (testing "spec 8 / 12 (N11, N15): a lost state file does not re-apply a decided review, re-count a seen head or forget a repeated record"
+    (with-root
+      (fn [dir]
+        (let [line "区分=進展; 段階=作成; 進展=穴 9048→0; 根拠=reveal; 次=x"
+              heads {"https://github.com/o/r/pull/1" "aaa"}
+              g1 (gate-of "progress" {:run-id "r1" :progress-line line :heads #{"https://github.com/o/r/pull/1@aaa"}
+                                      :receipt "BOXP-9"})]
+          (is (= 1 (get-in g1 [:continuation :reviews])))
+          (write-summary! dir "r1" {:progress line
+                                    :review-gate (persisted-review-gate (assoc g1 :checked-pr-heads heads))})
+          ;; a summary of a run that was not a continuation run is not a source
+          (write-summary! dir "w1" {:progress "区分=進展; 段階=作成; 進展=別; 根拠=別; 次=x"
+                                    :review-gate {:checked-pr-heads {"https://github.com/o/r/pull/2" "bbb"}}})
+          (fs/delete (continuation-state-path))
+          (let [g2 (gate-of "progress" {:run-id "r2" :progress-line line :heads #{"https://github.com/o/r/pull/1@aaa"}
+                                        :receipt "BOXP-9"})
+                c (:continuation g2)]
+            (is (= 1 (:reviews c)) "the decided review is not applied again")
+            (is (nil? (:review c)))
+            (is (= [] (:external c)) "the seen head is not a new external check")
+            (is (= 1 (:unverified c)) "r1 saw a new head (0), r2 only the seen one (+1)")
+            (is (= :same (:class c)) "the repeated record is still the same text")
+            (is (= 1 (:hard c)))))))))
+
+(deftest handoff-final-note-keeps-gate-and-milestone
+  (testing "spec 6 steps 7-8: the gate and milestone lines are written on a handoff as well"
+    (with-redefs [continuation-policy (constantly "progress")]
+      (let [gate {:continuation {:gate-opened? true :reason :hard :hard 3 :soft 0 :unverified 3 :total 8
+                                 :milestone? true :last-external []}}
+            plain (continuation-note-tail true nil "claude-opus" gate)
+            handoff (continuation-note-tail true "claude-fable" "claude-opus" gate)]
+        (is (str/includes? plain "Ready継続"))
+        (is (str/includes? plain "停滞関門"))
+        (is (not (str/includes? handoff "Ready継続")) "the handoff record is its own bullet")
+        (is (str/includes? handoff "停滞関門: 理由=無進展 3 連続"))
+        (is (str/includes? handoff "節目の記録"))
+        (is (nil? (continuation-note-tail false nil "claude-opus" gate)))))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))
