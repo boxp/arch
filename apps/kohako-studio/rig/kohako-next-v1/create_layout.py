@@ -230,6 +230,7 @@ BRIDGE_Y1 = int(os.environ.get('BRIDGE_Y1', '700'))
 BRIDGE_NEAR = int(os.environ.get('BRIDGE_NEAR', '60'))
 BRIDGE_ERODE = int(os.environ.get('BRIDGE_ERODE', '24'))
 BRIDGE_GAP = int(os.environ.get('BRIDGE_GAP', '6'))  # 中立で背景が見える内側のすき間から離す画素
+BRIDGE_WARM = int(os.environ.get('BRIDGE_WARM', '4'))  # 種にする色の条件 R <= B + これ（あごの影の赤茶を外す）
 bridge_px = 0
 for bi, entry in enumerate(spec['layers']):
     if entry.get('derive') != 'head-bridge':
@@ -250,7 +251,10 @@ for bi, entry in enumerate(spec['layers']):
         opaque = b[:, :, 3] == 255
         front |= opaque
         if not (h0 <= j <= h1) and 'arm' not in e2['tags'] and 'braid' != e2.get('role'):
-            take = opaque & ~decided
+            # あごの下の影（首の上端の赤茶）は種にしない: 傾けるとあご下〜首の脇に赤茶の四角として出る（draft8）。
+            # 首・胴・髪の本体は紺〜紫で R <= B + BRIDGE_WARM。赤茶の所は周りの紺・髪の色から塗り伸ばされる。
+            bi_rgb = b[:, :, :3].astype(np.int32)
+            take = opaque & ~decided & (bi_rgb[:, :, 0] <= bi_rgb[:, :, 2] + BRIDGE_WARM)
             seed_m |= take
             seed_rgb[take] = b[take, :3]
         decided |= opaque
