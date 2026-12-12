@@ -3,7 +3,8 @@
 // v11r の層番号と関節位置は、実測した描画（モデル座標 1143x2048）に基づく。他のモデルでは表情名だけ適用する。
 import type { ActingStage, Emotion, Gesture } from './acting'
 import type { Player } from './rig'
-import type { RigModel } from './model'
+import { actingFor, type RigModel } from './model'
+import { createParamsStage } from './nextgen-acting'
 import { patchFaceTexture } from './face-texture'
 import {
   dimCrownRim,
@@ -876,7 +877,9 @@ export function createActingStage(
   player: Player,
   model: RigModel,
 ): ActingStage & { report(): Record<string, unknown> } {
-  if (model.id !== 'kohako-full-v11r') {
+  const acting = actingFor(model)
+  if (acting === 'params') return createParamsStage(player)
+  if (acting !== 'v11r') {
     const names: Partial<Record<Emotion, string>> = {
       smile: 'smile',
       smileClosed: 'smile',
