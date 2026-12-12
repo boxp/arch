@@ -19,7 +19,7 @@ export function partialNote(meta: Attachment): string {
 }
 import type { createHermes, RunOptions } from './hermes.js'
 import { approvalKey, type GateLedger, RUN_HOLD_MS } from './gate-ledger.js'
-import type { ModelTrial } from './model-trial.js'
+import type { ModelRoute, ModelTrial } from './model-trial.js'
 import { type Choice, extractChoices } from './choices.js'
 /**
  * BOXP-657: 眼鏡（Even G2）から来た発言を Hermes へ渡す時に、発言の先頭へ付ける 1 行（入口句）。
@@ -193,6 +193,8 @@ export function createConversation({
   ignoreOrigin,
   ledger,
   telopIsolation = false,
+  route: fixedRoute,
+  sessionTag = '',
 }: {
   now: () => number
   hermes: ReturnType<typeof createHermes>
@@ -222,7 +224,13 @@ export function createConversation({
    * 読み込み時に一度だけ新しい session へ移る（前の session に残ったひとことの依頼を Hermes の圧縮が本人の turn に再掲しないように）。
    */
   telopIsolation?: boolean
+  /** BOXP-1218: 検証用のモデル別の会話。この会話の run には常にこの指定を付ける（回数・期限なし）。 */
+  route?: ModelRoute
+  /** BOXP-1218: session の末尾と保存ファイルに付ける印（m0〜m3）。他の検証用会話と session を共有しない。 */
+  sessionTag?: string
 }) {
+  const sid = (startedAt: number) => `${prefix}-${startedAt.toString(36)}${sessionTag}`
+  const storeName = sessionTag ? `${prefix}-${sessionTag}` : prefix
   const ignored = (e: Entry) => !!ignoreOrigin && e.origin === ignoreOrigin
   const baseMs = timings.baseMs ?? DELIVERY_BASE_MS,
     maxMs = timings.maxMs ?? DELIVERY_MAX_MS,
@@ -294,7 +302,7 @@ export function createConversation({
         ),
     }
     queue = queue
-      .then(() => atomic(join(store, `conversations-${prefix}.json`), snapshot))
+      .then(() => atomic(join(store, `conversations-${storeName}.json`), snapshot))
       .catch((e) => {
         console.error('conversation save failed', e instanceof Error ? e.message : 'unknown')
       })
@@ -360,7 +368,7 @@ export function createConversation({
           .map((e) => ({
             requestId: e.requestId,
             at: e.createdAt,
-            current: live && e.sessionId === `${prefix}-${sessionStartedAt.toString(36)}`,
+            current: live && e.sessionId === sid(sessionStartedAt),
             origin: e.origin ?? ('home' as const),
             ...(e.via ? { via: e.via } : {}),
             ...(e.text === undefined ? {} : { text: e.text }),
@@ -389,7 +397,7 @@ export function createConversation({
         lastExchange: typeof lastExchange
         entries: Entry[]
         telopIsolated?: boolean
-      } | null>(join(store, `conversations-${prefix}.json`), null)
+      } | null>(join(store, `conversations-${storeName}.json`), null)
       if (!state || !Array.isArray(state.entries)) return
       sessionStartedAt = state.sessionStartedAt
       lastUse = state.lastUse
@@ -655,7 +663,7 @@ export function createConversation({
             : `kohako-visit-${now().toString(36)}${randomBytes(6).toString('hex')}`
           : typeof resume?.sessionId === 'function'
             ? resume.sessionId(sessionStartedAt)
-            : (resume?.sessionId ?? `${prefix}-${sessionStartedAt.toString(36)}`),
+            : (resume?.sessionId ?? sid(sessionStartedAt)),
         resume: !!resume && !isVisit,
       }
       entries.set(input.requestId, entry)
@@ -1027,7 +1035,7 @@ export function createConversation({
         if (result.status !== 'unknown' && result.error !== 'internal_error') return
         // BOXP-811: 古い発言を手動再確認した結果は、その発言の session が今の session の時だけ切り替える。
         // 既に別の session へ移っていれば、先の run が今の session で並行することはなく、新しい会話の文脈を捨てない。
-        if (deliverable && entry.sessionId !== `${prefix}-${sessionStartedAt.toString(36)}`) {
+        if (deliverable && entry.sessionId !== sid(sessionStartedAt)) {
           if (entry.runId) await hermes.stop(entry.runId)
           return
         }
@@ -1178,7 +1186,8 @@ export function createConversation({
         // 回数 +1 と失敗 +1（先に足す分）を試行の記録へ書けた時だけ指定が付く。書き終えてから run を送る。
         // 試行が無い時は待ちを足さない（今までと同じ順序のまま）。
         const route =
-          modelTrial && !restored && !resume && !isVisit ? await modelTrial.take(entry.requestId) : undefined
+          fixedRoute ??
+          (modelTrial && !restored && !resume && !isVisit ? await modelTrial.take(entry.requestId) : undefined)
         let result =
           restored?.runId || resume?.runId
             ? await hermes.watch(must(restored?.runId ?? must(resume).runId), onApproval)
@@ -1208,14 +1217,14 @@ export function createConversation({
           // 同じミリ秒でも必ず別の session id になるようにする（停止中 session へ再送しない）。
           sessionStartedAt = Math.max(now(), sessionStartedAt + 1)
           entry.runId = undefined
-          entry.sessionId = `${prefix}-${sessionStartedAt.toString(36)}`
+          entry.sessionId = sid(sessionStartedAt)
           save()
           if (store) await queue
           console.warn('kohako_web_conv session_rotated unknown_execution')
           result = await hermes.run(
             input.requestId,
             runInput,
-            `${prefix}-${sessionStartedAt.toString(36)}`,
+            sid(sessionStartedAt),
             instructions,
             onApproval,
             1,

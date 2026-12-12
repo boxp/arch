@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { createNotifications } from './notifications.js'
 import { createGeocoder } from './geocode.js'
 import { createConversation } from './conversation.js'
+import { verifyModelTag } from './verify-models.js'
 import { createGateLedger, openLedger } from './gate-ledger.js'
 import { createAttachments } from './attachments.js'
 import { createTts } from './tts.js'
@@ -103,9 +104,29 @@ const conversations = hermes
       verifier: createConversation({ now: Date.now, hermes, prefix: 'kohako-verify', store: config.dataDir, geocode }),
       // BOXP-1074: Even AI 専用の会話（session kohako-web-evenai-<開始時刻>）。家の通常会話・送信待ち・履歴と分ける。
       evenai: createConversation({ now: Date.now, hermes, prefix: 'kohako-web-evenai', store: config.dataDir, ledger }),
+      // BOXP-1218: 検証用のモデル別の会話（session kohako-verify-<開始時刻>m<n>、保存も別）。設定が無ければ空。
+      verifierModels: new Map(
+        config.verifyModels.map((route, i) => [
+          route.model,
+          createConversation({
+            now: Date.now,
+            hermes,
+            prefix: 'kohako-verify',
+            store: config.dataDir,
+            geocode,
+            route,
+            sessionTag: verifyModelTag(i),
+          }),
+        ]),
+      ),
     }
   : undefined
-await Promise.all([conversations?.owner.restore(), conversations?.verifier.restore(), conversations?.evenai.restore()])
+await Promise.all([
+  conversations?.owner.restore(),
+  conversations?.verifier.restore(),
+  conversations?.evenai.restore(),
+  ...[...(conversations?.verifierModels.values() ?? [])].map((c) => c.restore()),
+])
 // 会話が追っている依頼は会話が終了を確かめる。それ以外の台帳の行（結果不明・旧版から変換・通知返信）は台帳が裏で照会する。
 ledger?.track(
   ({ conv, requestId }) =>
@@ -195,6 +216,7 @@ const shutdown = () => {
         conversations?.verifier.flush(),
         // BOXP-1074: Even 専用の会話と台帳も保存を待ってから終える。
         conversations?.evenai.flush(),
+        ...[...(conversations?.verifierModels.values() ?? [])].map((c) => c.flush()),
         ledger?.flush(),
       ])
       await push?.flush()
