@@ -233,8 +233,6 @@ export function createConversation({
   const boot = randomBytes(4).toString('hex')
   let counter = 0
   let queue = Promise.resolve()
-  // BOXP-944 TD-02: Crystal701 のひとことが同じ session で走っている間は進行中とみなす（本人の発言・通知返信と並べない）。
-  let held = false
   const save = () => {
     counter++
     if (!store) return
@@ -449,7 +447,7 @@ export function createConversation({
     },
     /** BOXP-658: 進行中の run があるか（新しい submit が busy になるか）。通知返信は claim を保存する前にこれで判定する。 */
     busy() {
-      return held || [...entries.values()].some((e) => e.status === 'pending' && !ignored(e))
+      return [...entries.values()].some((e) => e.status === 'pending' && !ignored(e))
     },
     /** BOXP-1074: 条件に合う依頼（Even の確認待ち欄に使う）。 */
     where(pred: (e: Entry) => boolean) {
@@ -457,22 +455,11 @@ export function createConversation({
       return [...entries.values()].filter(pred)
     },
     /**
-     * BOXP-944 TD-02（仕様 crystal701-clock-spec §7.7.4）: Crystal701 のひとことを同じ session で走らせる間、進行中を立てる。
-     * 進行中なら null。判定と立てるのは同じ同期区間なので、本人の発言と並ばない。session は切り替えず、最後の発言時刻も変えない。
+     * BOXP-944 §7.7.3: 本人の最後の発言時刻（Crystal701 のひとことの owner_recent の判定に使う）。
+     * BOXP-1201 §7.13: ひとことは家の会話の session では走らせず、家の会話を進行中にもしない。
      */
-    hold(): { sessionId: string; lastUse: number; release: () => void } | null {
-      if (conversation.busy()) return null
-      held = true
-      let released = false
-      return {
-        sessionId: `${prefix}-${sessionStartedAt.toString(36)}`,
-        lastUse,
-        release: () => {
-          if (released) return
-          released = true
-          held = false
-        },
-      }
+    get lastUse() {
+      return lastUse
     },
     /** BOXP-811: 同じ発言で照合し直せるか（待ち中、または未送信・確認できずに終わり、本文をメモリに持ち、予約が残る期間内）。 */
     retryable(e: Entry) {

@@ -124,7 +124,7 @@ function setup(
   }
 }
 
-it('§7.7.3/7.7.4: telop がいまの家の会話のセッションで Sol を 1 回、冪等キーつきで走らせ、文面とモデルを返す', async () => {
+it('§7.7.3/7.7.4/§7.13: telop が slot ごとの専用セッションで Sol を 1 回、冪等キーつきで走らせ、文面とモデルを返す', async () => {
   const t = setup()
   try {
     t.set(at50 - 20 * 60_000)
@@ -149,8 +149,14 @@ it('§7.7.3/7.7.4: telop がいまの家の会話のセッションで Sol を 1
       model: 'gpt-6.2-sol',
     })
     const run = t.runs[1]
-    expect(run.session).toBe(t.runs[0].session)
-    expect(run.session).toMatch(/^kohako-web-/)
+    // §7.13.1: 家の会話のセッションには送らない。名前は slot だけから決まる（例: S の 36 進）
+    expect(run.session).not.toBe(t.runs[0].session)
+    expect(t.runs[0].session).toMatch(/^kohako-web-[0-9a-z]{6,12}$/)
+    expect(run.session).toBe(`kohako-web-telop-${S.toString(36)}`)
+    expect(`kohako-web-telop-${(1796961600).toString(36)}`).toBe('kohako-web-telop-tpv4g0')
+    // §7.13.1: 会話の流れは使わない（関心は X の控えだけ）
+    expect(run.text).not.toContain('この会話でご主人さまと話してきた流れ')
+    expect(run.text).not.toContain('この会話の中身')
     expect(run.key).toBe(`kohako-telop-${S}`)
     expect(run.route).toEqual({ provider: 'openai-codex', model: 'gpt-6.2-sol' })
     expect(run.text.startsWith('[System] Crystal701 のひとこと依頼')).toBe(true)
@@ -178,34 +184,87 @@ it('§7.7.3/7.7.4: telop がいまの家の会話のセッションで Sol を 1
   }
 })
 
-it('§7.7.4: 走っている間は本人の新しい発言が busy、終わったら通る。本人の最後の発言時刻は変えない', async () => {
+it('§7.13.2: ひとことの最中の本人の発言は 202 で家の会話のセッションに入り、本人の返事は本人だけに、時計の文面は時計だけに返る。本人の最後の発言時刻は変えない', async () => {
   const t = setup()
   try {
     t.set(at50)
     const pending = t.call('telop', 'POST', 'telop/generate', t.paper())
     for (let i = 0; i < 50 && t.runs.length === 0; i++) await new Promise((r) => setTimeout(r, 5))
-    const busy = await t.call('owner', 'POST', 'messages', {
+    const owner = await t.call('owner', 'POST', 'messages', {
       requestId: 'owner-5678',
       kind: 'text',
-      text: 'ねえ',
+      text: 'ねえ、票を再開して',
       expiresAt: at50 + 60_000,
     })
-    expect(busy.status).toBe(429)
+    expect(owner.status).toBe(202)
+    for (let i = 0; i < 50 && t.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 5))
+    expect(t.runs[1].text).toContain('ねえ、票を再開して')
+    expect(t.runs[1].session).toMatch(/^kohako-web-[0-9a-z]{6,12}$/)
+    expect(t.runs[1].session).not.toBe(t.runs[0].session)
+    // 本人の返事は家の履歴に本人の返事として載り、時計の文面は載らない
+    let tr = { items: [] as { text?: string; reply?: { text: string }; status: string }[] }
+    for (let i = 0; i < 50; i++) {
+      tr = (await (await t.call('owner', 'GET', 'conversation/transcript')).json()) as typeof tr
+      if (tr.items[0]?.status === 'done') break
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    expect(tr.items.map((x) => [x.text, x.reply?.text])).toEqual([['ねえ、票を再開して', 'こんにちは']])
     await t.finish()
-    expect((await pending).status).toBe(200)
-    expect(
-      (
-        await t.call('owner', 'POST', 'messages', {
-          requestId: 'owner-5679',
-          kind: 'text',
-          text: 'ねえ',
-          expiresAt: at50 + 60_000,
-        })
-      ).status,
-    ).toBe(202)
+    const res = await pending
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { text: string }).text).toBe('見出し: 便り\n1: 時計の便りが届きました。')
+    tr = (await (await t.call('owner', 'GET', 'conversation/transcript')).json()) as typeof tr
+    expect(JSON.stringify(tr)).not.toContain('時計の便り')
   } finally {
     await t.close()
   }
+})
+
+it('§7.13.2: ひとことの最中は別の slot のひとことだけが busy。家の会話は進行中にならない（通知返信も止めない）', async () => {
+  const { createTelop } = await import('./telop.js')
+  let ownerBusy = false
+  const conversation = {
+    busy: () => ownerBusy,
+    lastUse: 0,
+  } as unknown as Parameters<typeof createTelop>[0]['conversation']
+  let settle: (() => void) | undefined
+  const sessions: string[] = []
+  const hermes = {
+    run: (...args: unknown[]) => {
+      sessions.push(args[2] as string)
+      ;(args[6] as (id: string) => void)('run-1')
+      return new Promise((resolve) => {
+        settle = () => resolve({ status: 'failed', error: 'cancelled' })
+      })
+    },
+    stop: async () => 'ok',
+    approve: async () => 'ok',
+  } as unknown as ReturnType<typeof createHermes>
+  let now = S * 1000
+  const telop = createTelop({ conversation, hermes, now: () => now })
+  const first = telop.generate({ slot: S, news: ['1. ギガジン・12月4日: あいう'], material: [''], recent: [] })
+  await new Promise((r) => setTimeout(r, 5))
+  expect(sessions).toEqual([`kohako-web-telop-${S.toString(36)}`])
+  // 家の会話の進行中（本人の発言・通知返信が見る busy）はひとことで立たない
+  expect(conversation.busy()).toBe(false)
+  now = (S + H) * 1000
+  const other = await telop.generate({ slot: S + H, news: ['1. ギガジン・12月4日: えお'], material: [''], recent: [] })
+  expect(other).toEqual({ status: 429, body: { error: 'busy' } })
+  settle?.()
+  expect((await first).status).toBe(502)
+  await new Promise((r) => setTimeout(r, 5))
+  // 終わったら別の slot も通る
+  const next = telop.generate({ slot: S + H, news: ['1. ギガジン・12月4日: えお'], material: [''], recent: [] })
+  await new Promise((r) => setTimeout(r, 5))
+  expect(sessions).toEqual([`kohako-web-telop-${S.toString(36)}`, `kohako-web-telop-${(S + H).toString(36)}`])
+  settle?.()
+  await next
+  // 本人の発言が進行中なら今までどおり busy
+  ownerBusy = true
+  now = (S + 2 * H) * 1000
+  expect(
+    await telop.generate({ slot: S + 2 * H, news: ['1. ギガジン・12月4日: か'], material: [''], recent: [] }),
+  ).toEqual({ status: 429, body: { error: 'busy' } })
 })
 
 it('§7.7.3: 本人の最後の発言から 3 分以内は owner_recent、本人の発言が進行中は busy（どちらも記録しない）', async () => {
@@ -371,16 +430,12 @@ it('§7.7.2: audience kohako-bff-telop の SA token だけを principal telop �
   ).toBeNull()
 })
 
-it('§7.7.4: 3 分を過ぎても Hermes が作成中なら、進行中を外さず、run が判明した時点で止め、終わるまで本人の発言と並べない', async () => {
+it('§7.7.4/§7.13.1: 3 分を過ぎても Hermes が作成中なら、ひとこと中を外さず、run が判明した時点で止め、終わるまで次の slot と並べない', async () => {
   const { createTelop } = await import('./telop.js')
-  let held = false
-  const conversation = {
-    hold: () => {
-      if (held) return null
-      held = true
-      return { sessionId: 'kohako-web-x', lastUse: 0, release: () => (held = false) }
-    },
-  } as unknown as Parameters<typeof createTelop>[0]['conversation']
+  const conversation = { busy: () => false, lastUse: 0 } as unknown as Parameters<typeof createTelop>[0]['conversation']
+  const held = async () =>
+    (await telop.generate({ slot: S + H, news: ['1. ギガジン・12月4日: えお'], material: [''], recent: [] })).status ===
+    429
   const stops: string[] = []
   let accept: ((id: string) => void) | undefined
   let settle: (() => void) | undefined
@@ -400,26 +455,26 @@ it('§7.7.4: 3 分を過ぎても Hermes が作成中なら、進行中を外さ
     },
     approve: async () => 'ok',
   } as unknown as ReturnType<typeof createHermes>
-  const telop = createTelop({ conversation, hermes, now: () => S * 1000, runLimitMs: 20 })
+  let now = S * 1000
+  const telop = createTelop({ conversation, hermes, now: () => now, runLimitMs: 20 })
   const r = await telop.generate({ slot: S, news: ['1. ギガジン・12月4日: あいう'], material: [''], recent: [] })
   expect(r.status).toBe(502)
   expect(until).toBe(S * 1000 + 20)
-  // 時間切れの後も、Hermes の作成が戻るまでは進行中のまま
-  expect(held).toBe(true)
+  now = (S + H) * 1000
+  // 時間切れの後も、Hermes の作成が戻るまではひとこと中のまま（次の slot は busy）
+  expect(await held()).toBe(true)
   accept?.('run-late')
   await new Promise((r) => setTimeout(r, 5))
   expect(stops).toEqual(['run-late'])
-  expect(held).toBe(true)
+  expect(await held()).toBe(true)
   settle?.()
   await new Promise((r) => setTimeout(r, 5))
-  expect(held).toBe(false)
+  expect(await held()).toBe(false)
 })
 
 async function auditRun(events: Record<string, unknown>[], complete: boolean | 'missing' = true) {
   const { createTelop } = await import('./telop.js')
-  const conversation = {
-    hold: () => ({ sessionId: 'kohako-web-x', lastUse: 0, release: () => {} }),
-  } as unknown as Parameters<typeof createTelop>[0]['conversation']
+  const conversation = { busy: () => false, lastUse: 0 } as unknown as Parameters<typeof createTelop>[0]['conversation']
   const stops: string[] = []
   const hermes = {
     run: (...args: unknown[]) => {
@@ -519,7 +574,7 @@ it('§7.11.9: 依頼文は 番号・種類・名前・1〜5 の文を書かせ�
     '出典と日付',
     '残り枠・返事待ち',
     'URL・票の番号・人の名前やアカウント',
-    '会話の中身',
+    '控えの中身も書かない',
   ])
     expect(text).toContain(w)
   expect(text).toContain('前の名前')
