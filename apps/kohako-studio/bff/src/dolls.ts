@@ -32,7 +32,7 @@ export const roles: Record<string, { model: string | null; family?: string }> = 
   'codex-sol': { model: 'gpt-6.2-sol' },
   'codex-full': { model: 'gpt-6.2-sol' },
   'codex-mini': { model: 'gpt-5.6-luna' },
-  'codex-astra': { model: 'gpt-6-astra' },
+  'codex-astra': { model: 'gpt-6.3-astra' },
   // 実行モデルは票の指定か CLI の既定（agy-default）で決まる。ほとんどが Gemini 4 Neon なので絵は neon を使う。
   antigravity: { model: null, family: 'neon' },
   localllm: { model: null },
