@@ -13,7 +13,7 @@ import { createServer, type IncomingMessage } from 'node:http'
 import { createAuth } from './auth.js'
 import { createNotes } from './notes.js'
 import { createApp, instructions, ownerTaskInstructions, studioInstructions } from './app.js'
-import { locationGuide } from './location.js'
+import { locationGuide } from './location-share.js'
 import type { createHermes } from './hermes.js'
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const jwt = () => {

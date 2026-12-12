@@ -126,16 +126,14 @@ import { announcementText, canSpeak, spokenText } from './noticeSpeech'
 import { parsePrefs, parseVolume, type Prefs } from './prefs'
 import {
   acquire,
-  describe as describeLocation,
-  isVisitText,
   chipOf as locationChipOf,
-  noteOf as locationNoteOf,
-  payloadOf,
-  settle as settleLocation,
+  describeShare,
+  failureOf,
+  REFRESH_MS,
   REUSE_MS,
-  type Fix,
-  type LocationMiss,
-  type LocationPayload,
+  SHARE_NOTICE,
+  shareDecision,
+  type ShareView,
 } from './location'
 import { blendLook, followWeightFor, lookTarget, smoothLook, TouchLook, type Look } from './lookfollow'
 import { parseResume, parseUnconfirmed, pollVerdict, type Inflight } from './resume'
@@ -290,26 +288,43 @@ systemReduce.addEventListener?.('change', applyPrefs)
 document.addEventListener('visibilitychange', () => body.classList.toggle('tab-hidden', document.hidden))
 applyPrefs()
 
-// ---- BOXP-648: 現在地の共有（本人が ON にした端末だけ・送信時に 1 回取得・このタブのメモリにだけ直近 1 件） ----
+// ---- BOXP-1198: 「最後に分かっている位置」の共有（仕様 vault Projects/kohako-home/location-spec 決まり A・C・G） ----
+// この端末が参加している（合い札を持つ）間だけ、開いた時・表示に戻った時・表示中の 3 分ごと・送信前（2 分より古ければ）に
+// 1 回ずつ測り、家の BFF に最新 1 件として送る。発言には位置を添えない。画面が隠れている間・閉じた後は測らない。
+const SHARE_KEY = 'kohako-home-location-share',
+  NOTICE_KEY = 'kohako-home-location-notice'
 const locationBox = el<HTMLInputElement>('pref-location'),
   locationStatus = el('location-status'),
   locationNote = el('location-note'),
   locationChip = el<HTMLButtonElement>('location-chip')
 let locationOpen = false
-let locationFix: Fix | null = null,
-  locationMiss: LocationMiss | null = null,
-  locationBusy: Promise<void> | null = null
+let shareView: ShareView = { state: 'unset', capturedAt: null, accuracy: null, failure: null },
+  measuredAt = 0,
+  measuring: Promise<void> | null = null,
+  shareNotice = ''
+const shareToken = (): string | null => {
+  const raw = local.get(SHARE_KEY)
+  return raw && /^[A-Za-z0-9_-]{16,64}$/.test(raw) ? raw : null
+}
+const participating = () => !!shareToken()
+/** 参加の印を置く・外す。旧設定（prefs.location）も同じ値にして、移行が 1 回で終わるようにする（外した端末は二度と移行しない）。 */
+function setShare(token: string | null) {
+  local.set(SHARE_KEY, token)
+  prefs = { ...prefs, location: !!token }
+  applyPrefs()
+}
 function renderLocation() {
-  locationBox.checked = prefs.location
-  const text = describeLocation(prefs.location, locationFix, locationMiss, Date.now())
-  locationStatus.textContent = text
-  // TD-02: 入力欄の下には全文を出さず、入力欄横の小さな表示にする。全文は押したとき（と title）だけ。
-  const note = prefs.location ? locationNoteOf(locationFix, locationMiss, Date.now()) : ''
-  if (!prefs.location) locationOpen = false
-  const chip = locationChipOf(locationFix, locationMiss, Date.now())
-  locationChip.hidden = !prefs.location
+  const on = participating(),
+    now = Date.now()
+  locationBox.checked = on
+  locationStatus.textContent = describeShare(on, shareView, now)
+  // TD-02: 入力欄の下には全文を出さず、入力欄横の小さな表示にする。全文は押したとき（と title）だけ。移行のお知らせは 1 回だけ開く。
+  const note = shareNotice || (on ? `📍 ${describeShare(true, shareView, now)}` : '')
+  if (!on && !shareNotice) locationOpen = false
+  const chip = locationChipOf(shareView, now)
+  locationChip.hidden = !on
   locationChip.replaceChildren()
-  if (prefs.location) {
+  if (on) {
     const label = document.createElement('span'),
       warn = document.createElement('span')
     label.className = 'loc-label'
@@ -318,74 +333,117 @@ function renderLocation() {
     warn.textContent = chip.warn ? '⚠' : ''
     locationChip.append('📍', label, warn)
   }
-  locationChip.classList.toggle('warn', prefs.location && chip.warn)
+  locationChip.classList.toggle('warn', on && chip.warn)
   locationChip.title = note
   locationChip.setAttribute('aria-label', note ? `${note}（押すと詳しく表示）` : '')
   locationChip.setAttribute('aria-expanded', String(locationOpen))
-  locationNote.hidden = !(prefs.location && locationOpen)
+  locationNote.hidden = !(note && locationOpen)
   locationNote.textContent = locationOpen ? note : ''
 }
-/** 位置を取り直す（同時に 1 回だけ）。共有 OFF に切り替わった後に届いた結果は捨てる。 */
-function refreshLocation(): Promise<void> {
-  if (locationBusy) return locationBusy
-  locationBusy = acquire(navigator.geolocation, Date.now).then(({ fix, miss }) => {
-    locationBusy = null
-    if (!prefs.location)
-      return // 一時的な測位失敗では 10 分以内の直前の位置を取得時刻つきで使い続け、拒否・非対応・古い位置は残さない（現在地と誤って伝えないため）。
-    ;({ fix: locationFix, miss: locationMiss } = settleLocation(locationFix, { fix, miss }, Date.now()))
+const isShareView = (v: unknown): v is ShareView =>
+  !!v &&
+  typeof v === 'object' &&
+  ['unset', 'on', 'off'].includes((v as ShareView).state) &&
+  ((v as ShareView).capturedAt === null || typeof (v as ShareView).capturedAt === 'number')
+/** 家の BFF の状態（座標は含まない）を読み直す。読めなければ false。 */
+async function readShare(): Promise<boolean> {
+  const r = await call('location').catch(() => null)
+  if (r?.status !== 200 || !isShareView(r.data)) return false
+  shareView = r.data
+  return true
+}
+const postJson = (path: string, body: object) =>
+  call(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(
+    () => null,
+  )
+/** 1 回測って送る（同時に 1 回だけ）。共有が OFF にされていたら（409）この端末も参加をやめる。 */
+function measure(): Promise<void> {
+  if (measuring) return measuring
+  measuring = (async () => {
+    const token = shareToken()
+    if (!token || document.hidden) return
+    const { fix, miss } = await acquire(navigator.geolocation, Date.now)
+    measuredAt = Date.now()
+    if (shareToken() !== token) return // 測っている間に OFF にされた結果は送らない
+    const r = await postJson(
+      'location/update',
+      fix ? { token, fix } : { token, failure: { reason: failureOf(miss), at: Date.now() } },
+    )
+    if (r?.status === 409) setShare(null)
+    await readShare()
     renderLocation()
+  })().finally(() => {
+    measuring = null
   })
-  return locationBusy
+  return measuring
 }
-// 同じ端末の別タブで共有を切り替えたら、このタブにも反映する（OFF にしたのに別タブから送り続けないため）。
-// storage イベントを取りこぼしても送信直前に保存値を読み直し、保存値が OFF なら送らない。
-function syncLocationPref(): boolean {
-  const raw = local.get(PREFS_KEY)
-  if (raw === null) return prefs.location
-  const stored = parsePrefs(raw).location
-  if (stored !== prefs.location) {
-    prefs = { ...prefs, location: stored }
-    locationFix = null
-    locationMiss = null
-    renderLocation()
+/** 開いた時・表示に戻った時（決まり A2・C・G）: 状態を読み、参加中なら測る・旧設定 ON なら移行を求める・OFF なら参加をやめる。 */
+async function openShare(): Promise<void> {
+  if (document.hidden) return
+  if (!(await readShare())) return renderLocation()
+  const decision = shareDecision({ token: shareToken(), legacy: prefs.location }, shareView)
+  if (decision === 'forget') setShare(null)
+  if (decision === 'migrate') {
+    const r = await postJson('location/migrate', {})
+    if (r?.status === 200 && typeof r.data?.token === 'string') {
+      setShare(r.data.token)
+      if (r.data.notice === true && !local.get(NOTICE_KEY)) {
+        local.set(NOTICE_KEY, '1')
+        shareNotice = SHARE_NOTICE
+        locationOpen = true
+      }
+      await readShare()
+    } else if (r?.status === 409) setShare(null)
   }
-  return stored
-}
-addEventListener('storage', (e) => {
-  if (e.key !== PREFS_KEY && e.key !== null) return
-  syncLocationPref()
-  // 別タブで変えたノートを開く先もこのタブに反映する（保存値が無い・壊れていれば家の中）。
-  prefs = { ...prefs, noteTarget: parsePrefs(local.get(PREFS_KEY)).noteTarget }
-  applyNoteOpen()
-})
-/** 発言に添える位置。OFF なら取得せず 'off'。直近 2 分以内に取れていればそれを使い、なければ取り直す。 */
-async function locationForSend(): Promise<LocationPayload> {
-  if (!syncLocationPref()) return { status: 'off' }
-  if (!locationFix || Date.now() - locationFix.capturedAt > REUSE_MS) await refreshLocation()
-  if (!syncLocationPref()) return { status: 'off' }
-  return payloadOf(locationFix, locationMiss ?? 'unavailable', Date.now())
+  renderLocation()
+  if (participating()) void measure()
 }
 locationBox.addEventListener('change', () => {
-  prefs = { ...prefs, location: locationBox.checked }
-  applyPrefs()
-  locationFix = null
-  locationMiss = null
-  renderLocation()
-  // ON にした操作の直後に取得し、ブラウザの許可ダイアログを本人の操作に結び付けて出す。
-  if (prefs.location) void refreshLocation()
+  const want = locationBox.checked
+  locationBox.disabled = true
+  void (async () => {
+    const r = await postJson('location/sharing', { on: want })
+    locationBox.disabled = false
+    if (r?.status !== 200) {
+      renderLocation()
+      locationStatus.textContent = '切り替えに失敗しました。通信を確かめてもう一度試してください。'
+      return
+    }
+    shareNotice = ''
+    setShare(want && typeof r.data?.token === 'string' ? r.data.token : null)
+    await readShare()
+    renderLocation()
+    // ON にした操作の直後に測り、ブラウザの許可ダイアログを本人の操作に結び付けて出す。
+    if (want) void measure()
+  })()
 })
 // TD-02: 入力欄横の小さな表示を押すと、理由と対処の全文を入力欄の上に開閉する。
 locationChip.addEventListener('click', () => {
   locationOpen = !locationOpen
+  if (!locationOpen) shareNotice = ''
   renderLocation()
 })
-renderLocation()
+// 同じ端末の別タブで参加を切り替えたら、このタブにも反映する。
+addEventListener('storage', (e) => {
+  if (e.key === SHARE_KEY || e.key === null) renderLocation()
+  if (e.key !== PREFS_KEY && e.key !== null) return
+  // 別タブで変えたノートを開く先もこのタブに反映する（保存値が無い・壊れていれば家の中）。
+  prefs = { ...prefs, noteTarget: parsePrefs(local.get(PREFS_KEY)).noteTarget }
+  applyNoteOpen()
+})
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) void openShare()
+})
 setInterval(() => {
-  if (prefs.location && !document.hidden) renderLocation()
+  if (document.hidden || !participating()) return
+  renderLocation()
+  if (Date.now() - measuredAt >= REFRESH_MS) void measure()
 }, 30_000)
-// BOXP-648 TD-01: 入力を始めた時点で取り始め、送信時に測位待ちで「現在地なし」になりにくくする（本人が画面を操作している間だけ）。
+renderLocation()
+void openShare()
+// BOXP-648 TD-01: 入力を始めた時点で測り直す（送信は待たせない。本人が画面を操作している間だけ）。
 message.addEventListener('focus', () => {
-  if (syncLocationPref() && (!locationFix || Date.now() - locationFix.capturedAt > REUSE_MS)) void refreshLocation()
+  if (participating() && Date.now() - measuredAt > REUSE_MS) void measure()
 })
 
 // ---- 画面を一緒に見る（BOXP-779）の状態。show()・deliver() から参照するので先に宣言する ----
@@ -2781,16 +2839,12 @@ async function sendText(
     // BOXP-648: 位置は送信の直前に添えるだけで、控え（unconfirmed）・送信待ち・履歴には保存しない。現場（見てきて）は手入力・再送でも添えない。
     // BOXP-779: 共有画面への呼びかけは位置を添えず、watch の印を付ける（BFF がその turn だけ画面の扱いを指示する）。
     // 印は控え（payload.watch）から決めるので、送信結果が不明だった呼びかけを「確認して再開」で再送しても同じ扱いになる。
-    const watching = payload.watch === true
-    const location = watching || from === 'visit' || isVisitText(payload.text) ? undefined : await locationForSend()
+    // BOXP-1198: 発言には位置を添えない（家の BFF が持つ最新 1 件をコハコが道具で読む）。送信前に古ければ測り直す（待たせない）。
+    if (participating() && Date.now() - measuredAt > REUSE_MS) void measure()
     result = await call('messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...payload,
-        views: true,
-        ...(location ? { location } : {}),
-      }),
+      body: JSON.stringify({ ...payload, views: true }),
     })
   } catch {
     result = null

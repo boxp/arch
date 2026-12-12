@@ -26,7 +26,7 @@ import type { createHermes } from './hermes.js'
 import { type createTts, TtsError } from './tts.js'
 import { pcmToWav, STT_FINAL_FIELDS } from './stt.js'
 import { isRecord } from './untrusted.js'
-import { locationGuide, locationLogLine, locationNote, parseLocation, type TurnLocation } from './location.js'
+import { locationGuide, redactDeep, type LocationStore } from './location-share.js'
 import { parseWatch, watchInstructions } from './watch.js'
 import { createTelop, TELOP_BODY_MAX } from './telop.js'
 const BASE_INSTRUCTIONS = 'あなたの返答は Web UI の吹き出しに表示され、必要に応じて音声で読み上げられます。'
@@ -125,6 +125,8 @@ export function createApp(opts: {
   delivery?: DeliveryTimings
   /** BOXP-944 CD-03: Crystal701 のひとこと専用の入口（principal telop の POST telop/generate だけ）。未設定なら 503。 */
   telop?: boolean
+  /** BOXP-1198: 「最後に分かっている位置」（本人用と検証用の入れ物）。未設定なら位置の API は 503、送信前の同期はしない。 */
+  location?: { owner?: LocationStore; verifier?: LocationStore }
 }) {
   const now = opts.now ?? Date.now,
     fetcher = opts.fetch ?? fetch
@@ -176,7 +178,7 @@ export function createApp(opts: {
     principal?: Principal,
   ) => {
     const activity = e.visit ? undefined : e.activity?.snapshot()
-    return {
+    const shown = {
       ...(activity ? { activity } : {}),
       ...(e.visit ? { visit: { place: e.visit.place, steps: e.visit.steps } } : {}),
       requestId: e.requestId,
@@ -201,6 +203,8 @@ export function createApp(opts: {
           }
         : {}),
     }
+    // BOXP-1198 決まり 19: Even の接続口へ返す返答の文・進行表示から、保存中の座標と一致する数値を伏せる。
+    return principal === 'evenai' ? redactDeep(shown, opts.location?.owner?.fix() ?? null) : shown
   }
   return async (req: IncomingMessage, res: ServerResponse) => {
     const json = (status: number, data: unknown) => {
@@ -465,6 +469,42 @@ export function createApp(opts: {
         return reply(await trial.open(must(act)[1], x.via))
       }
       if (principal === 'notifier') return json(403, { error: 'forbidden' })
+      // BOXP-1198（仕様 location-spec 決まり B・C）: 位置の状態と更新。本人と検証用（自分の入れ物）だけ。座標は返さない。
+      if (route === 'location' || route.startsWith('location/')) {
+        if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
+        const store = opts.location?.[principal]
+        if (!store) return json(503, { error: 'location_disabled' })
+        if (method === 'GET' && route === 'location') return json(200, store.view())
+        if (method !== 'POST' || !['location/sharing', 'location/migrate', 'location/update'].includes(route))
+          return json(404, { error: 'not_found' })
+        if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? ''))
+          return json(415, { error: 'content_type' })
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of req) {
+          const b = Buffer.from(chunk)
+          size += b.length
+          if (size > 1024) return json(413, { error: 'too_large' })
+          chunks.push(b)
+        }
+        let x: unknown
+        try {
+          x = JSON.parse(Buffer.concat(chunks).toString())
+        } catch {
+          return json(400, { error: 'invalid' })
+        }
+        const r =
+          route === 'location/update'
+            ? await store.update(x)
+            : route === 'location/migrate'
+              ? isRecord(x) && Object.keys(x).length === 0
+                ? await store.migrate()
+                : { status: 400, body: { error: 'invalid' } }
+              : isRecord(x) && Object.keys(x).length === 1 && typeof x.on === 'boolean'
+                ? await store.sharing(x.on)
+                : { status: 400, body: { error: 'invalid' } }
+        return json(r.status, r.body)
+      }
       if (route === 'vault-image' && method === 'GET') {
         if (principal !== 'owner') return json(403, { error: 'forbidden' })
         if (!opts.hermes) return json(503, { error: 'image_unavailable' })
@@ -998,15 +1038,7 @@ export function createApp(opts: {
       )
         return json(400, { error: 'invalid' })
       if (x.kind === 'visit' && principal !== 'owner') return json(403, { error: 'forbidden' })
-      // BOXP-648 / BOXP-706 L1a: 家の画面が送信時に添えた現在地（本人の許可時のみ ok）。Hermes へ渡す本文の末尾のメモにだけ載せる
-      // （指示文は固定。家の BFF の保存・hash・log には入れない）。
-      let location: TurnLocation | undefined
-      if (x.location !== undefined) {
-        if (x.kind !== 'text' || x.views !== true) return json(400, { error: 'invalid' })
-        const parsed = parseLocation(x.location, now())
-        if (!parsed) return json(400, { error: 'invalid' })
-        location = parsed
-      }
+      // BOXP-1198 決まり 5: 発言ごとの現在地メモは廃止。古い画面が送る location 欄は受け取って捨てる（Hermes へは渡さない）。
       // BOXP-779: 家で本人が共有した画面への呼びかけ。本人の家の発言（views）で、画像 1 件だけを添えた時だけ受ける。
       const watch = parseWatch(x.watch)
       if (watch === null) return json(400, { error: 'invalid' })
@@ -1087,10 +1119,6 @@ export function createApp(opts: {
         }
       else return json(400, { error: 'invalid' })
       if (x.expiresAt <= now()) return json(410, { error: 'expired' })
-      // BOXP-648: 現場（見てきて）は手入力・再送でも位置を使わない（Hermes へ渡す前にここで捨てる）。
-      if (input.kind === 'text' && input.visit) location = undefined
-      if (input.kind === 'text' && input.views && !input.visit)
-        console.log(locationLogLine(principal, x.location !== undefined, location, now()))
       const turnInstructions =
         input.origin === 'g2'
           ? opts.g2Reference
@@ -1101,8 +1129,10 @@ export function createApp(opts: {
             : input.views
               ? instructions + locationGuide + (watch ? watchInstructions : '')
               : studioInstructions
-      if (input.kind === 'text' && input.views && !input.visit && input.origin !== 'g2')
-        input = { ...input, note: locationNote(location, now()) }
+      // BOXP-1198 決まり 12: 道具 kohako_location が読む状態を、家の本人の文字の発言・Even・検証用の発言の直前に
+      // plugin へ送り直す（Hermes の再起動後も最初の返答から読める。失敗しても発言は止めない）。
+      if (input.origin === 'evenai' || (input.kind === 'text' && input.views && !input.visit && input.origin !== 'g2'))
+        await opts.location?.[principal === 'verifier' ? 'verifier' : 'owner']?.sync()
       // 参照の取得を待つ間に期限が切れた発言は Hermes へ渡さない（待つ前の確認だけでは足りない）。
       if (x.expiresAt <= now()) return json(410, { error: 'expired' })
       // BOXP-1040 TD-02（A'、CD-10）: Even 発は家と同じ道具の規則（kohako-web-*）で、家の履歴と混ざらない Even 専用の session に送る。
@@ -1159,10 +1189,15 @@ export function createApp(opts: {
         return json(409, { error: 'request_conflict' })
       const entry =
         input.origin === 'evenai'
-          ? conv.submit(input, studioInstructions + ownerTaskInstructions + evenaiInstructions, undefined, {
-              sessionId: (startedAt) => `kohako-web-evenai-${startedAt.toString(36)}`,
-              idempotencyKey: `kohako-evenai-${input.requestId}`,
-            })
+          ? conv.submit(
+              input,
+              studioInstructions + ownerTaskInstructions + evenaiInstructions + locationGuide,
+              undefined,
+              {
+                sessionId: (startedAt) => `kohako-web-evenai-${startedAt.toString(36)}`,
+                idempotencyKey: `kohako-evenai-${input.requestId}`,
+              },
+            )
           : conv.submit(
               input,
               principal === 'owner' && input.kind === 'text'

@@ -19,6 +19,7 @@ import { createGateLedger, openLedger } from './gate-ledger.js'
 import { createAttachments } from './attachments.js'
 import { createTts } from './tts.js'
 import { createApp } from './app.js'
+import { createLocationStore, fileText } from './location-share.js'
 import { createBoardSummary, createG2Reference, createSharedContext } from './g2-context.js'
 const config = readConfig(process.env)
 const jwks = createJwksProvider({ url: `${config.team}/cdn-cgi/access/certs`, fetch, now: Date.now })
@@ -115,6 +116,19 @@ ledger?.track(
     )?.get(requestId)?.status === 'pending',
 )
 ledger?.probe()
+// BOXP-1198: 「最後に分かっている位置」（本人用・検証用）。家の BFF の保存領域にだけ置く（vault・git・バックアップの外）。
+const locationStore = (slot: 'owner' | 'verifier') =>
+  config.dataDir
+    ? createLocationStore({
+        slot,
+        file: fileText(join(config.dataDir, 'location', `${slot}.json`)),
+        now: Date.now,
+        push: hermes ? (body) => hermes.location(body) : undefined,
+      })
+    : undefined
+const location = { owner: await locationStore('owner'), verifier: await locationStore('verifier') }
+void location.owner?.sync()
+void location.verifier?.sync()
 const notes = createNotes({ base: config.noteBase, fetch, now: Date.now })
 // BOXP-1046: ノートの相談。いつもの会話とは別の session（kohako-note-…）・別の数え方。やりとりはメモリにだけ置く。
 const noteChat =
@@ -149,6 +163,7 @@ const server = createServer(
     notifications,
     deviceTrial,
     telop: config.telopEnabled,
+    location,
     kanban: createKanban({ base: config.kanbanBase, fetch, now: Date.now }),
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
     notes,

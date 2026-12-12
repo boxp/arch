@@ -473,6 +473,20 @@ export function createHermes({
     approve,
     events,
     toolCalls,
+    /**
+     * BOXP-1198 決まり 12: 「最後に分かっている位置」の状態全体を Hermes plugin kohako-location へ送る（3 秒で諦める）。
+     * 結果は ok / ignored（plugin がより新しい版を持つ）/ http_<code> / invalid。接続失敗・timeout・5xx は投げる。
+     */
+    async location(body: unknown): Promise<string> {
+      const result = await request(
+        '/v1/kohako/location',
+        { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(body) },
+        4096,
+        3000,
+      )
+      if (result.code) return `http_${result.code}`
+      return result.data?.applied === true ? 'ok' : result.data?.applied === false ? 'ignored' : 'invalid'
+    },
     async vaultImage(path: string): Promise<{ mime: string; data: Buffer } | undefined> {
       if (
         !path ||

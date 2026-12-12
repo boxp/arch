@@ -10,6 +10,7 @@ import { createApp, evenaiInstructions, evenaiRoute, ownerTaskInstructions, stud
 import { readConfig } from './config.js'
 import { createConversation, G2_ENTRY } from './conversation.js'
 import type { createHermes } from './hermes.js'
+import { locationGuide } from './location-share.js'
 
 const EVENAI_USER = 'system:serviceaccount:even-g2-lab:kohako-evenai'
 type Reviewer = NonNullable<Parameters<typeof createAuth>[0]['review']>
@@ -216,7 +217,8 @@ it('runs an Even message in its own kohako-web-evenai session with the home rule
   expect(t.calls[0]).toMatchObject({
     session: `kohako-web-evenai-${start36}`,
     key: 'kohako-evenai-evenai-0001',
-    instructions: studioInstructions + ownerTaskInstructions + evenaiInstructions,
+    // BOXP-1198 決まり 18: Even にも家と同じ位置の固定の指示文を足す。
+    instructions: studioInstructions + ownerTaskInstructions + evenaiInstructions + locationGuide,
   })
   // 入口句（眼鏡の G2 表）は付けない。発言はそのまま。
   expect(JSON.stringify(t.calls[0].input)).not.toContain(G2_ENTRY)

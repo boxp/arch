@@ -51,7 +51,7 @@
     <p class="note">声: AivisSpeech: コハク（ノーマル）／ACML 1.0。猫音コハク（©Oz Chat/Trippy）の公式とは関係ない非公式利用です。</p>
   </section>
   <section class="group"><h3>位置情報</h3>
-    <label class="opt"><span class="opt-text"><b>現在地をコハコに伝える</b><small>ONの間だけ、送信するたびにこの端末の位置を1回取得し、その発言の参考としてコハコに渡します（取得時刻と精度つき）。常時の追跡はせず、この端末にも保存しません。ONで送った発言の位置（座標・精度・取得時刻）は、コハコとの会話履歴に残ります。初回はブラウザの許可が必要です。OFFにするとすぐ新しい位置を伝えなくなります（それまでに送った位置は会話履歴に残ります）。</small></span><input id="pref-location" type="checkbox" class="switch"></label>
+    <label class="opt"><span class="opt-text"><b>現在地をコハコに伝える</b><small>ONの間、この端末で家の画面を開いている時だけ位置を測り（開いた時と表示中の3分ごと）、最後の位置を1件だけ家に保存します（取得時刻と精度つき。画面を閉じた後・ロック中は測りません）。家とEven AIでコハコが場所の話で必要な時に読み、読んだ回は位置（座標・精度・取得時刻）がコハコとの会話履歴に残ります。10分より古い位置は「最後に分かっている位置」として扱います。初回はブラウザの許可が必要です。どの端末でOFFにしても共有が止まり、保存した位置は消えます（それまでの会話履歴は残ります）。</small></span><input id="pref-location" type="checkbox" class="switch"></label>
     <p id="location-status" class="note" role="status"></p>
   </section>
   <section class="group"><h3>ノートのリンク</h3>
