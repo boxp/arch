@@ -23,4 +23,10 @@
   ;; BOXP-539: 公開活動の差分だけを起票する。
   {:id "site-refresh" :name "サイトの定期更新の確認(agent なし)" :enabled true
    :runner "command" :command "bb /opt/codex-workspace/site-refresh/site_refresh.bb tick"
-   :schedule "23 */6 * * *" :time-zone "Etc/UTC" :workdir "/home/boxp"}]}
+   :schedule "23 */6 * * *" :time-zone "Etc/UTC" :workdir "/home/boxp"}
+  ;; BOXP-1209: 現行仕様索引の check を毎日走らせ、前回に無かった食い違いだけを Backlog の票で知らせる。
+  ;; 規則は vault の Projects/spec-index-watch/spec.md。agent は起動しない。
+  {:id "spec-index-watch" :name "現行仕様索引の定期検査(agent なし)" :enabled true
+   :runner "command"
+   :command "flock -n /home/boxp/.codex-task-board/spec-index-watch.lock bb /opt/codex-workspace/task-board/spec_index_watch.bb tick"
+   :schedule "37 21 * * *" :time-zone "Etc/UTC" :workdir "/home/boxp"}]}

@@ -502,6 +502,10 @@ grep -Fq ':enabled false' "${seed_vault}/Infrastructure/Codex Cron/jobs.edn" || 
 model_job="$(bb -e '(let [j (first (filter #(= "model-updates" (:id %)) (:jobs (clojure.edn/read-string (slurp (first *command-line-args*))))))] (println (:enabled j) (:runner j) (:command j)))' "${seed_vault}/Infrastructure/Codex Cron/jobs.edn")"
 [[ "${model_job}" == "true command bb /opt/codex-workspace/model-updates/model_updates.bb tick" ]] || fail "seed model-updates job mismatch: ${model_job}"
 [[ -f "${ROOT_DIR}/docker/codex-workspace/model-updates/model_updates.bb" ]] || fail "model-updates command target missing"
+# BOXP-1209: 現行仕様索引の定期検査も agent なしの command job として seed から登録され、同時実行は flock で 1 本に絞る
+index_job="$(bb -e '(let [j (first (filter #(= "spec-index-watch" (:id %)) (:jobs (clojure.edn/read-string (slurp (first *command-line-args*))))))] (println (:enabled j) (:runner j) (:schedule j) (:command j)))' "${seed_vault}/Infrastructure/Codex Cron/jobs.edn")"
+[[ "${index_job}" == "true command 37 21 * * * flock -n /home/boxp/.codex-task-board/spec-index-watch.lock bb /opt/codex-workspace/task-board/spec_index_watch.bb tick" ]] || fail "seed spec-index-watch job mismatch: ${index_job}"
+[[ -f "${ROOT_DIR}/docker/codex-workspace/task-board/spec_index_watch.bb" ]] || fail "spec-index-watch command target missing"
 # seed の model-updates job は prompt file なしで selector と cron runner を通り command を実行する
 # (CI には /home/boxp が無いため、実行確認用の複製では command と workdir だけを差し替える)
 [[ ! -e "${seed_vault}/Infrastructure/Codex Cron/prompts/model-updates.md" ]] || fail "model-updates must not need a prompt file"
@@ -543,7 +547,7 @@ if command -v sudo >/dev/null && sudo -n true 2>/dev/null; then
     CODEX_WORKSPACE_ENTRYPOINT_SEED_ONLY=1 \
     bash "${ROOT_DIR}/docker/codex-workspace/entrypoint.sh"
   merged="$(sudo cat "${entrypoint_vault}/Infrastructure/Codex Cron/jobs.edn" | bb -e '(let [jobs (:jobs (clojure.edn/read-string (slurp *in*)))] (println (mapv :id jobs) (:schedule (first (filter #(= "recurring-events-dry-run" (:id %)) jobs)))))')"
-  [[ "${merged}" == '[existing recurring-events-dry-run model-updates site-refresh] 1 2 * * *' ]] || fail "entrypoint cron seed merge mismatch: ${merged}"
+  [[ "${merged}" == '[existing recurring-events-dry-run model-updates site-refresh spec-index-watch] 1 2 * * *' ]] || fail "entrypoint cron seed merge mismatch: ${merged}"
 
   for path in \
     "${entrypoint_vault}/Infrastructure" \
