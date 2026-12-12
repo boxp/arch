@@ -242,6 +242,36 @@ for side, (out, (shoulder, elbow, wrist), upper) in ARMS.items():
             'hand-key-' + layer, True, True)
     # 肘: 見えている上腕と前腕の継ぎ目の頂点を glue でつなぐ（つながないと肘を曲げたとき継ぎ目が離れる）。
     run('canvas_glue', {'mesh_a': plain([upper[0]])[0], 'mesh_b': plain([fore])[0], 'distance': 8}, 'glue-elbow-' + side, True, True)
+# 頭の傾き（ParamAngleZ）で三つ編みが頭と一緒に丸ごと振れ、さらに下の後ろ髪の補正（FOLLOW_SHIFT）も三つ編みに及ぶ
+# （三つ編みは Back Hair Follow → Physics の下）。三つ編みのメッシュに傾きのキーを足し、根元（上端の中央）と先（下端の中央）を
+# 別々にずらして（landmarks）、根元は頭に付いて動き、先は胸の上にほぼ垂れたままにする。
+# BRAID_TOP / BRAID_BOT: 傾き +30 での根元・先の横の移動（三つ編みの入力範囲の幅に対する割合）。
+# 回転デフォーマを後ろ髪の warp の下に入れる案は、三つ編みが剛体になって中立の見え方が変わる（先が約 7 単位ずれる）ので使わない。
+BRAID_TOP = float(os.environ.get('BRAID_TOP', '-0.9'))
+BRAID_BOT = float(os.environ.get('BRAID_BOT', '-1.1'))
+for layer in ('braidL', 'braidR'):
+    for v in (-30, 30):
+        s = v / 30
+        run('keyform_apply', {'changes': [{'op': 'reset', 'target': mesh(layer), 'key': {'ParamAngleZ': v}, 'to': 'rest'}]},
+            f'braid-rest-{layer}-{v}', True, True)
+        run('rig_deform', {'changes': [{'target': mesh(layer), 'key': {'ParamAngleZ': v},
+                                        'operations': [{'type': 'landmarks', 'from': [[0.5, 0], [0.5, 1]],
+                                                        'to': [[round(0.5 + BRAID_TOP * s, 4), 0], [round(0.5 + BRAID_BOT * s, 4), 1]]}]}]},
+            f'braid-tilt-{layer}-{v}', True, True)
+# 後ろ髪（膝まで）: hairRollHold 100% でも、頭の傾き 13° で肩〜腰の髪の外形が 40〜80 キャンバス単位横へ動く
+# （回転の打ち消しの中心が頭の回転の中心と違うため、平行移動が残る）。Back Hair Follow の格子の傾きのキーで、
+# 肩下〜腰の帯（格子の正規化 y が FOLLOW_Y0〜FOLLOW_Y1、FOLLOW_FEATHER でなじませる）だけを逆向きにずらす
+# （FOLLOW_SHIFT: 傾き +30 での格子の幅に対する割合。ずれは肩下〜腰の中ほどが膨らむ形で、髪先はあまり動かない）。
+FOLLOW_SHIFT = float(os.environ.get('FOLLOW_SHIFT', '0.15'))
+if FOLLOW_SHIFT:
+    follow = [x['target'] for x in objects if x['target'].startswith('warp:') and 'HairBackFollow' in bytes.fromhex(x['target'].rsplit(':', 1)[1]).decode(errors='ignore')]
+    assert len(follow) == 1, follow
+    y0, y1, feather = (float(os.environ.get(k, d)) for k, d in (('FOLLOW_Y0', '0.43'), ('FOLLOW_Y1', '0.78'), ('FOLLOW_FEATHER', '0.08')))
+    changes = [{'target': follow[0], 'key': {'ParamAngleZ': z, 'ParamAngleX': ax, 'ParamAngleY': ay, 'ParamBodyLean': bl},
+                'operations': [{'type': 'translate', 'delta': [round(FOLLOW_SHIFT * z / 30, 4), 0],
+                                'selection': {'rect': [-0.5, y0, 2, y1], 'feather': feather}}]}
+               for z in (-30, 30) for ax in (-45, 0, 45) for ay in (-30, 0, 30) for bl in (-10, 0, 10)]
+    run('rig_deform', {'changes': changes}, 'follow-shift', True, True)
 for scope in ['parameters', 'layers', 'objects', 'physics', 'project']:
     inspect_all(scope, scope) if scope in ('layers', 'objects') else run('workspace_inspect', {'scope': scope}, scope)
 run('expression_list', {}, 'expressions')
