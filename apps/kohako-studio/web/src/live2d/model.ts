@@ -175,6 +175,8 @@ export type RigModel = {
    * 'params' はモデルのパラメータだけで演じる舞台。省略時は表情名だけ合わせる舞台（`actingFor` を参照）。
    */
   acting?: 'v11r' | 'params'
+  /** なでの当たり判定の層名（BOXP-1179 段3b、nextgen-acting-spec.md R11）。省略時は今の HEAD_MESHES・HAND_MESHES（`petMeshesFor`）。 */
+  petMeshes?: { head: readonly string[]; hand: readonly string[] }
   status: 'candidate' | 'latest' | 'previous-latest' | 'old' | 'rejected'
   evaluation: string
   problems: string
@@ -189,6 +191,11 @@ export const rigModels: readonly RigModel[] = [
     fullBody: true,
     privateRig: true,
     acting: 'params',
+    // 次世代の ArtMeshHandwearL/R は前腕。手は armX-hand-point/fist/half/open の 2〜5（build の objects で確認）。
+    petMeshes: {
+      head: ['ArtMeshFrontHair', 'ArtMeshFrontHairL', 'ArtMeshFrontHairR', 'ArtMeshFace'],
+      hand: [2, 3, 4, 5].flatMap((i) => [`ArtMeshHandwearL${i}`, `ArtMeshHandwearR${i}`]),
+    },
     status: 'candidate',
     evaluation:
       '次世代モデルの制作中の候補（BOXP-1179 段2 のリグ）。段1 で監修に合格した部品一式から 1 回で組んだ版。演技層（腕の切替・着座・補修）は未移植で、通常版の動きとは比べられない。本人の受入前',

@@ -158,13 +158,13 @@ describe('R10 着座', () => {
   })
 })
 
-describe('3a の腕', () => {
-  it('身振りはまだ何もしない（report に pending）', () => {
+describe('3b の腕（詳しくは nextgen-arms.test.ts）', () => {
+  it('身振りで腕のパラメータが動き、report は K7 方式・待機の腕は pending（3c）', () => {
     const { player, values } = fakePlayer()
     const stage = createParamsStage(player as unknown as Player)
     stage.playGesture('joy')
     run(player, 0.5)
-    expect([...values.keys()].some((k) => k.startsWith('ParamArm') || k.startsWith('ParamHand'))).toBe(false)
-    expect(stage.report().arms).toBe('pending')
+    expect(values.get('ParamArmRA')).toBe(115)
+    expect(stage.report()).toMatchObject({ arms: 'k7', idleArms: 'pending' })
   })
 })
