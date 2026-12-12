@@ -323,5 +323,47 @@
         (is (str/includes? handoff "節目の記録"))
         (is (nil? (continuation-note-tail false nil "claude-opus" gate)))))))
 
+(defn- run-and-record!
+  "One continuation run through the end-of-run step, with its summary.edn as
+  the runner writes it (spec 12 reads those)."
+  [dir policy run-id facts heads]
+  (let [g (gate-of policy (assoc facts :run-id run-id))]
+    (write-summary! dir run-id {:progress (:progress-line facts)
+                                :review-gate (persisted-review-gate (assoc g :checked-pr-heads heads))})
+    g))
+
+(deftest recent-window-counts-records-with-empty-fields
+  (testing "spec 4 / 16: a record whose 進展 and 根拠 are both empty is still one of the last 8, live and after a restore"
+    (doseq [restore? [false true]]
+      (with-root
+        (fn [dir]
+          (let [a "区分=進展; 段階=作成; 進展=穴 9048→0; 根拠=reveal; 次=x"
+                empty-line "区分=仮説検証; 段階=作成; 進展=; 根拠=; 次=x"]
+            (run-and-record! dir "observe" "r0" {:progress-line a} {})
+            (doseq [i (range 1 9)]
+              (run-and-record! dir "observe" (str "r" i) {:progress-line empty-line} {}))
+            (when restore? (fs/delete (continuation-state-path)))
+            (let [c (:continuation (gate-of "observe" {:run-id "r9" :progress-line a}))]
+              (is (= :progress (:class c))
+                  (str "A is out of the last 8 records" (when restore? " (restored)"))))))))))
+
+(deftest seen-heads-are-not-cut-at-64
+  (testing "spec 5 / 16: a head seen before the 65th other head is still not a new external check, live and after a restore"
+    (doseq [restore? [false true]]
+      (with-root
+        (fn [dir]
+          (let [line "区分=進展; 段階=作成; 進展=p; 根拠=b; 次=x"
+                url "https://github.com/o/r/pull/1"
+                sha #(format "%07x" (+ 0x1000000 %))]
+            (doseq [i (range 65)]
+              (run-and-record! dir "observe" (str "r" i)
+                               {:progress-line (str line i) :heads #{(str url "@" (sha i))}}
+                               {url (sha i)}))
+            (when restore? (fs/delete (continuation-state-path)))
+            (let [c (:continuation (gate-of "observe" {:run-id "r65" :progress-line (str line "z")
+                                                       :heads #{(str url "@" (sha 0))}}))]
+              (is (= [] (:external c))
+                  (str "the first head was seen" (when restore? " (restored)"))))))))))
+
 (let [{:keys [fail error]} (run-tests 'user)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

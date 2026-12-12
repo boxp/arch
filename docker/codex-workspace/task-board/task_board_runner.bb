@@ -9493,8 +9493,9 @@
                 todo-up? (conj :todo))]
     {:kinds kinds
      :state (cond-> (assoc state
-                           :heads (vec (take-last 64 (distinct (concat (:heads state) heads))))
-                           :merged (vec (take-last 64 (distinct (concat (:merged state) merged)))))
+                           ;; spec 5 / 16: every earlier record of the ticket, not cut by count
+                           :heads (vec (distinct (concat (:heads state) heads)))
+                           :merged (vec (distinct (concat (:merged state) merged))))
               (and stage (or (nil? (:max-stage state)) (> (rank stage) (rank (:max-stage state))))) (assoc :max-stage stage)
               (number? todo-done) (assoc :todo-done todo-done))}))
 
@@ -9542,11 +9543,12 @@
                                      sums))
               recent (keep (fn [m] (when (string? (:progress m))
                                      (let [{:keys [pair]} (progress-class (:progress m) [])]
-                                       (when (and pair (some seq pair)) pair))))
+                                       ;; spec 4 / 16: a record with both fields empty is still one of the last 8
+                                       pair)))
                            sums)]
           (cond-> (select-keys (get-in latest [:review-gate :continuation]) [:hard :soft :unverified :reviews :gate :total])
-            (seq heads) (assoc :heads (vec (take-last 64 (distinct heads))))
-            (seq merged) (assoc :merged (vec (take-last 64 (distinct merged))))
+            (seq heads) (assoc :heads (vec (distinct heads)))
+            (seq merged) (assoc :merged (vec (distinct merged)))
             (seq decided) (assoc :decided-reviews decided)
             (seq recent) (assoc :recent (vec (take-last (:recent cfg) recent)))))
         {}))
