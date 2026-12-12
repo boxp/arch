@@ -83,6 +83,14 @@ else:
                             'config': dict(hair_mod[0]['config'], tuning={'hairRollHold': HAIR_ROLL_HOLD})}, 'hair-roll-hold', True, True)
 
 
+# 頬（ParamCheek）: 自動リグの expression.cheek は頬染めの層・顔に桃色の乗算色を掛けるだけで、段1 の cheek-blush は
+# 頬の箱の中を肌ごと不透明に持つので箱が桃色の四角に見える（review-v1）。expression.cheek を外し、
+# create_layout.py の cheek-blush-strong（原画の頬染めの形のまま濃くする半透明の層）の不透明度で照れを出す。
+cheek_mod = [e for e in run('modifier_stack', {}, 'modifier-stack-cheek', required=True)['entries'] if e['type'] == 'expression.cheek']
+for e in cheek_mod:
+    run('modifier_remove', {'id': e['id']}, 'cheek-remove', True, True)
+
+
 # 生成されたメッシュ ID を層 ID から引く（各編集は必須）。
 def inspect_all(scope, key):
     items, offset = [], 0
@@ -244,6 +252,38 @@ if BRAID_SWING != 1:
             for o in g['outputs']:
                 o['scale'] = round(o['scale'] * BRAID_SWING, 4)
             run('physics_put', {'id': g['id'], 'outputs': g['outputs']}, 'braid-swing-' + name.rsplit(':', 2)[-2] + '-' + name[-1], True, True)
+params_now = {p.get('id') for p in inspect_all('parameters', 'parameters-cheek')}
+if 'ParamCheek' not in params_now:
+    run('parameter_create', {'parameter_id': 'ParamCheek', 'name': 'ParamCheek', 'min': 0, 'max': 1, 'default': 0}, 'param-ParamCheek', True, True)
+run('keyform_apply', {'changes': [{'op': 'set', 'target': mesh('cheek-blush-strong'), 'key': {'ParamCheek': v}, 'channels': {'opacity': v}}
+                                  for v in (0, 1)]}, 'cheek-key', True, True)
+# 眉の上下（ParamBrowLY/RY、-1 下げ〜1 上げ）: 自動リグ（brow/legacy）の眉の動きは小さく（review-v1 で ±1 の変化 516 画素）、
+# 怒り・困りが中立と同じに見えた。段1 で確かめた範囲（上げ 6・下げ 4 原画 px、眉の下は face の肌）に合わせ、
+# 眉のメッシュの ±1 のキーを中立の形から縦に平行移動した形に作り直す。眉の角度（ParamBrowLAngle/RAngle、-1 内側下げ〜1 内側上げ）は
+# 内側の端だけ BROW_TILT 原画 px 上下させる。部品名は画面基準（browL = 画面左 = キャラの右眉 = ParamBrowRY）。
+BROW_UP, BROW_DOWN, BROW_TILT = (float(os.environ.get(k, d)) for k, d in (('BROW_UP', '6'), ('BROW_DOWN', '4'), ('BROW_TILT', '4')))
+brow_info = {}
+for layer, side, inner in (('browL', 'R', 1), ('browR', 'L', 0)):
+    y, ang = f'ParamBrow{side}Y', f'ParamBrow{side}Angle'
+    for pid in (y, ang):
+        if pid not in params_now:
+            run('parameter_create', {'parameter_id': pid, 'name': pid, 'min': -1, 'max': 1, 'default': 0}, 'param-' + pid, True, True)
+    im = next(x for x in json.loads((LAYOUT / 'layout.json').read_text())['layers'] if x['id'] == layer)
+    h = im['image']['height']  # 原画 px（切り出しの余白込み）。landmarks の縦はメッシュの入力範囲の高さに対する割合
+    brow_info[layer] = h
+    # 眉のメッシュは ParamBrow?Y に直接つながっているので、角度も同じメッシュに 2 軸（Y × 角度）の 9 通りのキーで持たせる。
+    for v in (-1, 0, 1):
+        for t in (-1, 0, 1):
+            dy = -BROW_UP / h if v > 0 else BROW_DOWN / h if v < 0 else 0
+            ti = -t * BROW_TILT / h
+            key = {y: v, ang: t}
+            run('keyform_apply', {'changes': [{'op': 'reset', 'target': mesh(layer), 'key': key, 'to': 'rest'}]},
+                f'brow-rest-{layer}-{v}-{t}', True, True)
+            if v or t:
+                run('rig_deform', {'changes': [{'target': mesh(layer), 'key': key, 'operations': [
+                    {'type': 'landmarks', 'from': [[inner, .5], [1 - inner, .5]],
+                     'to': [[inner, round(.5 + dy + ti, 4)], [1 - inner, round(.5 + dy, 4)]]}]}]},
+                    f'brow-move-{layer}-{v}-{t}', True, True)
 PX = 1536 / 1143  # 原画 px → キャンバス単位
 
 

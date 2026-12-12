@@ -384,6 +384,15 @@
    "role": "blush"
   },
   {
+   "id": "cheek-blush-strong",
+   "derive": "cheek-strong",
+   "tags": [
+    "face",
+    "detail"
+   ],
+   "neutral": false
+  },
+  {
    "id": "eyeL-white",
    "file": "parts/eyeL-white.png",
    "tags": [

@@ -57,7 +57,7 @@ docker cp "$P2L" "$TRANSFER:/tmp/next1/psd2live"
 docker cp "$GRADLE_CACHE" "$TRANSFER:/tmp/next1/gradle-cache"
 docker cp "$RIG" "$TRANSFER:/tmp/next1/rig"
 docker cp "$PARTS" "$TRANSFER:/tmp/next1/parts"
-docker run --rm -v "$VOL:/tmp/next1" -e PARTS=/tmp/next1/parts -e OUT=/tmp/next1/layout "$PY" sh -ec 'pip -q install numpy==2.5.4 pillow==13.0.0; python /tmp/next1/rig/create_layout.py'
+docker run --rm -v "$VOL:/tmp/next1" -e PARTS=/tmp/next1/parts -e OUT=/tmp/next1/layout -e MARKER="${MARKER:-0}" "$PY" sh -ec 'pip -q install numpy==2.5.4 pillow==13.0.0; python /tmp/next1/rig/create_layout.py'
 TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
 docker run -d --log-driver none --name "$SERVER" --network host -v "$VOL:/tmp/next1" -w /tmp/next1/psd2live -e GRADLE_USER_HOME=/tmp/next1/gradle-cache "$JDK" ./gradlew -Ppsd2live.prebuiltRuntime=false run --args="mcp --port 18767 --token $TOKEN --store /tmp/next1/mcp-store --profile full" >/dev/null
 docker run --rm --network host -v "$VOL:/tmp/next1" -e OUT=/tmp/next1/out -e LAYOUT=/tmp/next1/layout -e P2L=/tmp/next1/psd2live -e PSD2LIVE_MCP_TOKEN="$TOKEN" "$PY" python /tmp/next1/rig/build.py

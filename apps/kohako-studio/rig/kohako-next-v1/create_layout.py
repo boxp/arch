@@ -361,6 +361,31 @@ for side in sorted({e['id'].split('-')[0] for e in spec['layers'] if 'arm' in e[
         arm_edge[entry['id']] = {'line': [int(v) for v in line], 'band': int(band.sum()), 'outside': int(out1.sum()),
                                  'pixels': int((a[:, :, 3] > 0).sum())}
 
+# 強い頬染め（照れ、ParamCheek）: 段1 の cheek-blush は頬の箱の中を肌ごと不透明に持つ（中立の濃さ。下の face は頬染めを
+# 抜いた肌の補間）。自動リグの頬（expression.cheek）は層に桃色の乗算色を掛けるので箱がそのまま桃色の四角に見える。
+# そこで「cheek-blush と下の face の差」を頬染めの量とし、その差を CHEEK_GAIN 倍だけ足す半透明の層を作る
+# （形は原画の頬染めのまま、箱の縁は差が 0 なので出ない）。中立では出さない（build.py で ParamCheek 0→1 に不透明度 0→1）。
+CHEEK_GAIN = float(os.environ.get('CHEEK_GAIN', '1.0'))
+CHEEK_ALPHA = float(os.environ.get('CHEEK_ALPHA', '0.75'))
+cheek_strong = {}
+if 'cheek-blush-strong' in ids:
+    ci, fi2, si = ids.index('cheek-blush'), ids.index('face'), ids.index('cheek-blush-strong')
+    cb, fc = images[ci].astype(np.float64), images[fi2].astype(np.float64)
+    m = (images[ci][:, :, 3] == 255) & (images[fi2][:, :, 3] == 255)
+    diff = cb[:, :, :3] - fc[:, :, :3]  # 頬染めは G・B が下がる
+    amount = np.clip(-(diff[:, :, 1] + diff[:, :, 2]) / 2, 0, None) * m
+    ref = np.percentile(amount[m & (amount > 0)], 98) if (amount > 0).any() else 1.0
+    a = np.clip(amount / max(ref, 1e-6), 0, 1) * CHEEK_ALPHA
+    want = cb[:, :, :3] + CHEEK_GAIN * diff  # 目標 = 中立 + 差 × GAIN
+    color = np.where(a[:, :, None] > 1e-3, cb[:, :, :3] + (want - cb[:, :, :3]) / np.maximum(a, 1e-3)[:, :, None], cb[:, :, :3])
+    out = np.zeros((SRC_H, SRC_W, 4), np.uint8)
+    out[:, :, :3] = np.clip(np.round(color), 0, 255).astype(np.uint8)
+    out[:, :, 3] = np.round(a * 255).astype(np.uint8)
+    out[out[:, :, 3] == 0] = 0
+    images[si] = out
+    cheek_strong = {'pixels': int((out[:, :, 3] > 0).sum()), 'ref': float(ref), 'alpha_max': int(out[:, :, 3].max()),
+                    'gain': CHEEK_GAIN}
+
 # 部品の切り口どうしが突き合わせ（重なり 0）だと、網目とテクスチャの補間で継ぎ目に背景が線状に透ける。
 # 各部品を、中立で手前の部品が不透明に覆っている所へだけ SEAM 画素広げる（中立の見え方は変わらない）。
 # 中立で見えない差分（開き口・閉じ線）は手前の覆いに数えない。
@@ -388,6 +413,13 @@ for entry, a in reversed(list(zip(spec['layers'], images))):
     seam_added[entry['id']] = int(add.sum())
     if entry.get('neutral', True) is not False:
         covered |= alpha == 255
+
+# 検査用の目印色（方針 §4 C2(a)、BOXP-1122 と同じ数え方）: MARKER=1 のときだけ、隠れ部分の下地（id に under を含む層・
+# つなぎの層・上腕の埋め）を真緑、ほかの層を真赤に塗る（不透明度はそのまま）。配る p2lrt には使わない。
+if os.environ.get('MARKER') == '1':
+    for entry, a in zip(spec['layers'], images):
+        hidden = 'under' in entry['id'] or entry.get('derive') in ('head-bridge', 'upper-fill')
+        a[:, :, :3] = (0, 255, 0) if hidden else (255, 0, 0)
 
 layers = []
 counts = {}
@@ -422,5 +454,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong}, indent=2))
 print('layers', len(layers))
