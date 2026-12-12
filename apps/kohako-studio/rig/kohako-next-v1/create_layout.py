@@ -1061,11 +1061,13 @@ for nfi, entry in enumerate(spec['layers']):
 # それより遠い所（face が髪の色で埋めてあった所）は移した髪が不透明なら face を透明にする（髪の柱そのものが奥で見える）。
 JAWCOL_Y0 = int(os.environ.get('JAWCOL_Y0', '430'))
 JAWCOL_D = int(os.environ.get('JAWCOL_D', '40'))
-jawcol_px = jawcol_baked = jawcol_cleared = 0
+JAWCOL_SKIN_Y0 = int(os.environ.get('JAWCOL_SKIN_Y0', '350'))
+jawcol_px = jawcol_baked = jawcol_cleared = jawcol_skin = 0
 if JAWCOL_D and 'hair-back-low' in ids and 'hair-back' in ids and 'face' in ids:
     fi = ids.index('face')
     face_img = images[fi]
     hb = images[ids.index('hair-back')]
+    hb_orig = hb.copy()
     low = images[ids.index('hair-back-low')]
     cover = np.zeros((SRC_H, SRC_W), bool)
     for entry, a in list(zip(spec['layers'], images))[fi + 1:]:
@@ -1090,6 +1092,22 @@ if JAWCOL_D and 'hair-back-low' in ids and 'hair-back' in ids and 'face' in ids:
         face_img[bake, 3] = np.clip(np.round(oa[:, 0] * 255), 0, 255).astype(np.uint8)
     clear = ov & ~near_k & (hb[:, :, 3] == 255)
     face_img[clear, 3] = 0
+    # 顔の縁の外に残る隠れた肌（draft17 の最初の版 b17a）: face は見えている顔から FACE_KEEP 画素まで肌のまま持つので、
+    # 頭を回すと遅れて動く後ろ髪の隙間（hair-back と hair-back-low の境 y=JAWCOL_Y0 のまわり）に肌色の四角が出た。
+    # y >= JAWCOL_SKIN_Y0 で、中立で手前の不透明な髪・髪飾りに覆われ、見えている顔から 1 画素より離れた face の画素を、
+    # 中立でその上に見えている一番手前の髪の色にする（覆われているので中立の見え方は変わらない）。
+    top_rgb = np.zeros((SRC_H, SRC_W, 3), np.uint8)
+    top_hit = np.zeros((SRC_H, SRC_W), bool)
+    for entry, a in list(zip(spec['layers'], images))[fi + 1:]:
+        if entry.get('neutral', True) is False or not ({'hair', 'headwear'} & set(entry['tags'])):
+            continue
+        src = hb_orig if entry['id'] == 'hair-back' else a
+        op = src[:, :, 3] == 255
+        top_rgb[op] = src[op, :3]
+        top_hit |= op
+    hidden = (face_img[:, :, 3] > 0) & top_hit & ~grow4(core, 1) & (yy >= JAWCOL_SKIN_Y0)
+    face_img[hidden, :3] = top_rgb[hidden]
+    jawcol_skin = int(hidden.sum())
     hb[mv] = 0
     jawcol_px, jawcol_baked, jawcol_cleared = int(mv.sum()), int(bake.sum()), int(clear.sum())
 
@@ -1138,5 +1156,5 @@ manifest = {
     'layers': layers,
 }
 (OUT / 'layout.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
-(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap, 'thorn_removed': thorn_removed, 'seam_joint': SEAM_JOINT, 'joint_edge_px': joint_edge_px, 'coat_widened': coat_widened, 'hand_frag': hand_frag, 'hand_under': hand_under, 'fore_baked': fore_baked, 'jaw_dark': JAW_DARK, 'arm_fill_over': arm_fill_over, 'hand_moved': hand_moved, 'neck_fill_px': neck_fill_px, 'sakura_hair_px': sakura_hair_px, 'fringe_feather_px': fringe_feather_px, 'jaw_hb': jaw_hb, 'hand_tan': hand_tan, 'hand_deep': hand_deep, 'upper_taper_px': upper_taper_px, 'sleeve_frag_px': sleeve_frag_px, 'fore_rim': fore_rim, 'jawcol_px': jawcol_px, 'jawcol_baked': jawcol_baked, 'jawcol_cleared': jawcol_cleared}, indent=2))
+(OUT / 'counts.json').write_text(json.dumps({'pixels': counts, 'seam_added': seam_added, 'face_cut': face_cut, 'face_unfilled': face_unfilled, 'face_keep': FACE_KEEP, 'neck_recolored': neck_recolored, 'bridge_px': bridge_px, 'backfill_px': backfill_px, 'bridge_y0': BRIDGE_Y0, 'hair_under_recolored': hair_under_recolored, 'arm_edge': arm_edge, 'cheek_strong': cheek_strong, 'jaw_cut': jaw_cut, 'jaw_line': jaw_line, 'joint_cap': joint_cap, 'thorn_removed': thorn_removed, 'seam_joint': SEAM_JOINT, 'joint_edge_px': joint_edge_px, 'coat_widened': coat_widened, 'hand_frag': hand_frag, 'hand_under': hand_under, 'fore_baked': fore_baked, 'jaw_dark': JAW_DARK, 'arm_fill_over': arm_fill_over, 'hand_moved': hand_moved, 'neck_fill_px': neck_fill_px, 'sakura_hair_px': sakura_hair_px, 'fringe_feather_px': fringe_feather_px, 'jaw_hb': jaw_hb, 'hand_tan': hand_tan, 'hand_deep': hand_deep, 'upper_taper_px': upper_taper_px, 'sleeve_frag_px': sleeve_frag_px, 'fore_rim': fore_rim, 'jawcol_px': jawcol_px, 'jawcol_baked': jawcol_baked, 'jawcol_cleared': jawcol_cleared, 'jawcol_skin': jawcol_skin}, indent=2))
 print('layers', len(layers))
