@@ -149,6 +149,7 @@ export function createApp(opts: {
             recover: true,
             ignoreOrigin: 'evenai',
             ledger,
+            telopIsolation: true,
           }),
           verifier: createConversation({
             now,

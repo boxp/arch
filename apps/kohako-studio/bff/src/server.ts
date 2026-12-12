@@ -98,6 +98,7 @@ const conversations = hermes
         // BOXP-1074: 分ける前に家の会話へ入った Even 発の依頼は追跡だけ続け、家の送信待ち・進行中には数えない。
         ignoreOrigin: 'evenai',
         ledger,
+        telopIsolation: true,
       }),
       verifier: createConversation({ now: Date.now, hermes, prefix: 'kohako-verify', store: config.dataDir, geocode }),
       // BOXP-1074: Even AI 専用の会話（session kohako-web-evenai-<開始時刻>）。家の通常会話・送信待ち・履歴と分ける。

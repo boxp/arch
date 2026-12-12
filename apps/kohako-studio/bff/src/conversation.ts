@@ -192,6 +192,7 @@ export function createConversation({
   recover = false,
   ignoreOrigin,
   ledger,
+  telopIsolation = false,
 }: {
   now: () => number
   hermes: ReturnType<typeof createHermes>
@@ -216,6 +217,11 @@ export function createConversation({
   ignoreOrigin?: Origin
   /** BOXP-1074 決まり 7: 会話をまたぐ排他と Even の受付が見る台帳（家・Even の会話で共有）。無ければ排他なし（検証用）。 */
   ledger?: GateLedger
+  /**
+   * BOXP-1201 §7.13.3: 家の会話（owner）だけ true。Crystal701 のひとことを専用 session に分ける前に保存された会話は、
+   * 読み込み時に一度だけ新しい session へ移る（前の session に残ったひとことの依頼を Hermes の圧縮が本人の turn に再掲しないように）。
+   */
+  telopIsolation?: boolean
 }) {
   const ignored = (e: Entry) => !!ignoreOrigin && e.origin === ignoreOrigin
   const baseMs = timings.baseMs ?? DELIVERY_BASE_MS,
@@ -233,8 +239,6 @@ export function createConversation({
   const boot = randomBytes(4).toString('hex')
   let counter = 0
   let queue = Promise.resolve()
-  // BOXP-944 TD-02: Crystal701 のひとことが同じ session で走っている間は進行中とみなす（本人の発言・通知返信と並べない）。
-  let held = false
   const save = () => {
     counter++
     if (!store) return
@@ -243,6 +247,8 @@ export function createConversation({
       sessionStartedAt,
       lastUse,
       lastExchange: persistedExchange,
+      // BOXP-1201 §7.13.3: この保存の session にはひとことの依頼が入らない印。
+      ...(telopIsolation ? { telopIsolated: true as const } : {}),
       // BOXP-1040: Even 発（resume 付き）は本文・返信の文脈を保存しない点は通知返信と同じだが、家の画面からの承認・停止を
       // 再起動後も続けるため、追跡に要る項目（runId・session 等）と resume の印は保存する（復元で同じ run を見続ける）。
       entries: [...entries.values()]
@@ -382,11 +388,17 @@ export function createConversation({
         lastUse: number
         lastExchange: typeof lastExchange
         entries: Entry[]
+        telopIsolated?: boolean
       } | null>(join(store, `conversations-${prefix}.json`), null)
       if (!state || !Array.isArray(state.entries)) return
       sessionStartedAt = state.sessionStartedAt
       lastUse = state.lastUse
       lastExchange = persistedExchange = state.lastExchange ?? null
+      // BOXP-1201 §7.13.3: 分ける前の session は捨てて次の発言から新しい session にする。直前の会話（本人の発言と返事）は持ち越す。
+      if (telopIsolation && state.telopIsolated !== true) {
+        sessionStartedAt = Math.max(now(), sessionStartedAt + 1)
+        console.warn('kohako_web_conv session_rotated telop_isolation')
+      }
       for (const entry of state.entries.slice(-200)) {
         if (!entry?.requestId || !entry.payloadHash) continue
         entries.set(entry.requestId, entry)
@@ -449,7 +461,7 @@ export function createConversation({
     },
     /** BOXP-658: 進行中の run があるか（新しい submit が busy になるか）。通知返信は claim を保存する前にこれで判定する。 */
     busy() {
-      return held || [...entries.values()].some((e) => e.status === 'pending' && !ignored(e))
+      return [...entries.values()].some((e) => e.status === 'pending' && !ignored(e))
     },
     /** BOXP-1074: 条件に合う依頼（Even の確認待ち欄に使う）。 */
     where(pred: (e: Entry) => boolean) {
@@ -457,22 +469,11 @@ export function createConversation({
       return [...entries.values()].filter(pred)
     },
     /**
-     * BOXP-944 TD-02（仕様 crystal701-clock-spec §7.7.4）: Crystal701 のひとことを同じ session で走らせる間、進行中を立てる。
-     * 進行中なら null。判定と立てるのは同じ同期区間なので、本人の発言と並ばない。session は切り替えず、最後の発言時刻も変えない。
+     * BOXP-944 §7.7.3: 本人の最後の発言時刻（Crystal701 のひとことの owner_recent の判定に使う）。
+     * BOXP-1201 §7.13: ひとことは家の会話の session では走らせず、家の会話を進行中にもしない。
      */
-    hold(): { sessionId: string; lastUse: number; release: () => void } | null {
-      if (conversation.busy()) return null
-      held = true
-      let released = false
-      return {
-        sessionId: `${prefix}-${sessionStartedAt.toString(36)}`,
-        lastUse,
-        release: () => {
-          if (released) return
-          released = true
-          held = false
-        },
-      }
+    get lastUse() {
+      return lastUse
     },
     /** BOXP-811: 同じ発言で照合し直せるか（待ち中、または未送信・確認できずに終わり、本文をメモリに持ち、予約が残る期間内）。 */
     retryable(e: Entry) {

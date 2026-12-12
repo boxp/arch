@@ -226,3 +226,49 @@ it('BOXP-565: 24 時間を過ぎた会話本文は、API を呼ばれなくて�
   })
   expect(conv.transcript().items).toEqual([])
 })
+
+// BOXP-1201 §7.13.3: 修正前の家の会話の session には、Crystal701 のひとことの依頼が残っている（Hermes の圧縮が本人の turn に再掲しうる）。
+// 修正後に初めて読み込む時だけ新しい session に移る。直前の会話（本人の発言と返事）は持ち越し、印のある保存からは移らない。
+async function legacy(state: Record<string, unknown>, telopIsolation: boolean | undefined, nowMs = 5000) {
+  const dir = await mkdtemp(join(tmpdir(), 'kohako-conv-'))
+  dirs.push(dir)
+  await writeFile(
+    join(dir, 'conversations-kohako-web.json'),
+    JSON.stringify({
+      sessionStartedAt: 100,
+      lastUse: 4000,
+      lastExchange: { kind: 'text', text: '票を再開して', reply: '再開しました' },
+      entries: [],
+      ...state,
+    }),
+  )
+  const conv = createConversation({
+    now: () => nowMs,
+    prefix: 'kohako-web',
+    store: dir,
+    hermes: { run: vi.fn(), watch: vi.fn(), stop: vi.fn() } as unknown as ReturnType<typeof createHermes>,
+    ...(telopIsolation === undefined ? {} : { telopIsolation }),
+  })
+  await conv.restore()
+  await conv.flush()
+  const saved = JSON.parse(await readFile(join(dir, 'conversations-kohako-web.json'), 'utf8'))
+  return { conv, saved }
+}
+it('moves a session saved before telop isolation to a new session once, keeping the last exchange', async () => {
+  const { conv, saved } = await legacy({}, true)
+  expect(conv.sessionStartedAt).toBe(5000)
+  expect(conv.lastExchange).toEqual({ kind: 'text', text: '票を再開して', reply: '再開しました' })
+  expect(saved).toMatchObject({ sessionStartedAt: 5000, telopIsolated: true })
+})
+it('keeps the session when it was saved after telop isolation', async () => {
+  const { conv } = await legacy({ telopIsolated: true }, true)
+  expect(conv.sessionStartedAt).toBe(100)
+})
+it('does not move other conversations without the option', async () => {
+  const { conv } = await legacy({}, undefined)
+  expect(conv.sessionStartedAt).toBe(100)
+})
+it('moves strictly forward even if the clock is behind the saved session', async () => {
+  const { conv } = await legacy({ sessionStartedAt: 9000 }, true)
+  expect(conv.sessionStartedAt).toBe(9001)
+})
