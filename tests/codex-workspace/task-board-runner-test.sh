@@ -3311,7 +3311,7 @@ test_assignee_model_routing() {
 
 test_assignee_model_tick_routing() {
   local tmp vault state bin args_log assignee expected_model
-  local pairs=("codex:gpt-6.1-terra" "codex-sol:gpt-6.2-sol" "codex-full:gpt-6.2-sol" "codex-terra:gpt-6.1-terra" "codex-mini:gpt-5.6-luna" "codex-astra:gpt-6.3-astra")
+  local pairs=("codex:gpt-6.1-terra" "codex-sol:gpt-6.3-astra" "codex-full:gpt-6.3-astra" "codex-terra:gpt-6.1-terra" "codex-mini:gpt-5.6-luna" "codex-astra:gpt-6.3-astra")
   for pair in "${pairs[@]}"; do
     assignee="${pair%%:*}"
     expected_model="${pair##*:}"
@@ -3327,7 +3327,12 @@ test_assignee_model_tick_routing() {
     write_ticket "${vault}" BOXP-500 in-progress "${assignee}"
     PATH="${bin}:$PATH" CODEX_FAKE_ARG_LOG="${args_log}" run_tick "${vault}" "${state}" env >"/tmp/task-board-model-tick-${assignee}.out"
     assert_file_contains "${args_log}" "exec.*--model ${expected_model}"
-    assert_file_not_contains "${args_log}" 'model_reasoning_effort='
+    # BOXP-1219: the Sol trial routes keep the effective reasoning level of gpt-6.2-sol
+    # (catalog default low) by pinning low; gpt-6.3-astra would otherwise default to medium.
+    case "${assignee}" in
+      codex-sol|codex-full) assert_file_contains "${args_log}" "exec.*--model ${expected_model}.*-c model_reasoning_effort=low" ;;
+      *) assert_file_not_contains "${args_log}" 'model_reasoning_effort=' ;;
+    esac
   done
 }
 
@@ -3335,9 +3340,9 @@ test_assignee_reasoning_tick_routing() {
   local tmp vault state bin args_log assignee expected_model level
   local pairs=(
     "codex-minimal:gpt-6.1-terra:minimal"
-    "codex-sol-low:gpt-6.2-sol:low"
-    "codex-full-medium:gpt-6.2-sol:medium"
-    "codex-sol-xhigh:gpt-6.2-sol:xhigh"
+    "codex-sol-low:gpt-6.3-astra:low"
+    "codex-full-medium:gpt-6.3-astra:medium"
+    "codex-sol-xhigh:gpt-6.3-astra:xhigh"
     "codex-terra-high:gpt-6.1-terra:high"
     "codex-mini-xhigh:gpt-5.6-luna:xhigh"
     "codex-astra-low:gpt-6.3-astra:low"
