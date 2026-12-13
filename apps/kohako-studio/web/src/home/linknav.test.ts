@@ -175,3 +175,26 @@ describe('盤の外の票の場所', () => {
     expect(ticketPlace(null, 'BOXP-1', 'done')).toEqual({ label: '―' })
   })
 })
+
+import { readFileSync } from 'node:fs'
+it('資料の行選択は置換、文中リンクは積む（Lean 5操作）', () => {
+  const traces = readFileSync(new URL('./files1238/traces.txt', import.meta.url), 'utf8')
+    .trim()
+    .split('\n')
+  expect(traces).toHaveLength(88)
+  for (const line of traces) {
+    const [ops, d] = line.split(' ')
+    const h = new FakeHistory('#files'),
+      nav = new LinkNav(h)
+    for (const op of ops) {
+      if (op === 'T') {
+        nav.file('#note/a.md')
+        expect(nav.backText()).toBe('資料へ戻る')
+      } else if (op === 'L') nav.follow('#note/b.md', { kind: 'note' }, { drawer: null, scroll: 0 })
+      else if (op === 'B') nav.back()
+      else nav.closeAll()
+    }
+    expect(h.index, ops).toBe(Number(d))
+    expect(nav.depth(), ops).toBe(Number(d))
+  }
+})

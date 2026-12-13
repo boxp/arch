@@ -1,3 +1,4 @@
+import { initFiles } from './files'
 import { Seen, Shared, nextRev, planSync, validateTranscript } from './sync'
 import { classifyFailure, parseReauth, recentlyReloaded, restoredNotice, REAUTH_KEY, serializeReauth } from './reauth'
 import { submitAction } from './composer'
@@ -4490,7 +4491,10 @@ function pruneHistory(gone: string[]) {
 // BOXP-1046: ノートのプレビューからコハコに相談する（いつもの会話とは別の会話）。プレビューの初期化中に届く知らせは、相談の初期化で読み直す。
 let noteConsult: NoteConsult | undefined,
   noteChatOn = false
+let files: ReturnType<typeof initFiles> | undefined
 const notePreview = initNotePreview({
+  onRead: (path) => files?.read(path),
+  onEnabled: (value) => files?.enable(value),
   call,
   onNote: (p) => noteConsult?.note(p),
   beforeEscape: () => noteConsult?.escape() ?? false,
@@ -4527,4 +4531,5 @@ boardApi = initBoard({
   },
 })
 // 使えるか（リンクの行き先）と切替の件数を最初に確かめる。
+files = initFiles(call, notePreview)
 void incidents.load()

@@ -106,13 +106,13 @@ export function incidentTarget(path: string): string | undefined {
   if (m) return `#incident/${m[1]}`
   return /^Incidents\/Incident Board(?:\.md)?$/.test(path) ? '#incident' : undefined
 }
-/** `#note/…` から vault 相対パス。リンクと同じ検査を通った .md と .pdf だけ。 */
+/** `#note/…` から vault 相対パス。リンクと同じ検査を通った .md ・.pdf・対応画像だけ。 */
 export function noteHash(hash: string): string | undefined {
   const m = /^#note\/([^?]+)(?:\?comment=C-[1-9]\d*)?$/s.exec(hash)
   if (!m) return undefined
   try {
     const path = obsidianNotePath(obsidianNoteUrl(decodeURIComponent(m[1])))
-    return path && /\.(?:md|pdf)$/i.test(path) ? path : undefined
+    return path && /\.(?:md|pdf|png|jpe?g|gif|webp)$/i.test(path) ? path : undefined
   } catch {
     return undefined
   }

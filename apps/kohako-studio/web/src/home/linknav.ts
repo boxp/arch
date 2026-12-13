@@ -10,7 +10,7 @@ import type { BoardColumn } from './board'
 /** リンクを押した所。 */
 // BOXP-1043: incident は障害の詳細、incidents は障害の一覧（スマホで一覧の行から開いた時）。
 export type Origin =
-  | { kind: 'inbox' | 'history' | 'room' | 'note' | 'incidents' }
+  | { kind: 'inbox' | 'history' | 'room' | 'files' | 'note' | 'incidents' }
   | { kind: 'ticket' | 'incident'; id: string }
 /** リンクを押す前の画面の様子（戻った時に開き直す引き出しと送り位置、票の欄の送り位置）。 */
 export type Snapshot = { drawer: 'inbox' | 'history' | null; scroll: number; pane?: number }
@@ -26,7 +26,7 @@ export function backLabel(o: Origin): string {
   if (o.kind === 'incidents') return '一覧へ戻る'
   // BOXP-1017 段 2: プレビューの中のリンクから来た時。
   if (o.kind === 'note') return '前のノートへ戻る'
-  return `${{ inbox: '受信箱', history: '履歴', room: '部屋' }[o.kind]}へ戻る`
+  return `${{ inbox: '受信箱', history: '履歴', room: '部屋', files: '資料' }[o.kind]}へ戻る`
 }
 
 type LinkState = { kohakoLink?: unknown; back?: unknown; kohakoSnap?: unknown }
@@ -63,10 +63,36 @@ export class LinkNav {
     const depth = this.depth()
     this.h.replaceState({ ...asObject(this.h.state), kohakoSnap: snap }, '')
     this.h.pushState(
-      { kohakoLink: depth + 1, back: backLabel(from), ...(reviewTicket ? { reviewTicket } : {}) },
+      {
+        kohakoLink: depth + 1,
+        ...(asObject(this.h.state).files ? { files: true } : {}),
+        back: backLabel(from),
+        ...(reviewTicket ? { reviewTicket } : {}),
+      },
       '',
       url,
     )
+  }
+  /** 木からの選び直しは同じ履歴枠を使う。本文リンクの下からなら木まで戻って積み直す。 */
+  file(url: string, sync?: () => void): void {
+    const depth = this.depth()
+    if (depth > 1) {
+      if (sync) {
+        window.addEventListener(
+          'popstate',
+          () => {
+            if (location.hash === '#files') this.file(url, sync)
+          },
+          { once: true, capture: true },
+        )
+        this.closeAll()
+        return
+      }
+      this.closeAll()
+    }
+    if (depth === 1) this.h.replaceState({ kohakoLink: 1, back: backLabel({ kind: 'files' }), files: true }, '', url)
+    else this.h.pushState({ kohakoLink: 1, back: backLabel({ kind: 'files' }), files: true }, '', url)
+    sync?.()
   }
   /** `‹ 〇〇へ戻る`（ブラウザーの戻ると同じ）。 */
   back(): void {

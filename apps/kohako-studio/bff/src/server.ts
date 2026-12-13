@@ -1,3 +1,4 @@
+import { createFilesReader } from './files.js'
 import { createPdfReader } from './pdf.js'
 import { createServer } from 'node:http'
 import { readConfig } from './config.js'
@@ -191,6 +192,7 @@ const server = createServer(
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
     notes,
     pdf: createPdfReader({ base: config.noteBase, fetch }),
+    files: createFilesReader({ base: config.noteBase, fetch }),
     noteChat,
     status: createStatus({ fetch, now: Date.now, quotaUrl: config.quotaUrl, boardUrl: config.boardUrl }),
     sttUrl: config.sttUrl,
