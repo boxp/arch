@@ -878,7 +878,11 @@ export function createActingStage(
   model: RigModel,
 ): ActingStage & { report(): Record<string, unknown> } {
   const acting = actingFor(model)
-  if (acting === 'params') return createParamsStage(player)
+  if (acting === 'params') {
+    // R7: ?arms=continuous は連続して動かす方式（比較環境の別の切替）。既定は K7 方式。
+    const arms = typeof location !== 'undefined' && new URLSearchParams(location.search).get('arms') === 'continuous'
+    return createParamsStage(player, { arms: arms ? 'continuous' : 'k7' })
+  }
   if (acting !== 'v11r') {
     const names: Partial<Record<Emotion, string>> = {
       smile: 'smile',

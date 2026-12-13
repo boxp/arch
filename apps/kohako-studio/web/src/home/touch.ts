@@ -142,6 +142,16 @@ export const inside = (r: Rect, x: number, y: number) => x >= r.x && x <= r.x + 
 /** 頭は前髪・顔、手は手袋だけ（腕・胴・顔の部品には判定を置かない）。 */
 export const HEAD_MESHES = ['ArtMeshFrontHair', 'ArtMeshFrontHairL', 'ArtMeshFrontHairR', 'ArtMeshFace'],
   HAND_MESHES = ['ArtMeshHandwearL', 'ArtMeshHandwearR']
+/**
+ * なでの当たり判定の層名をモデルから決める（BOXP-1179 段3b、vault の nextgen-acting-spec.md R11）。
+ * モデル設定 `petMeshes` を優先し、無ければ今の HEAD_MESHES・HAND_MESHES（v11r とその他のモデル）。
+ */
+export function petMeshesFor(model: { petMeshes?: { head: readonly string[]; hand: readonly string[] } }): {
+  head: readonly string[]
+  hand: readonly string[]
+} {
+  return model.petMeshes ?? { head: HEAD_MESHES, hand: HAND_MESHES }
+}
 
 /** 接触の集約と送信頻度を制御する。異なる操作は直近の操作に切り替える。 */
 export class TouchBatcher {

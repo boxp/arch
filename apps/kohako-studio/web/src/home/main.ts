@@ -111,9 +111,8 @@ import {
   bboxOf,
   classifyTouch,
   fingerRect,
-  HAND_MESHES,
-  HEAD_MESHES,
   inside,
+  petMeshesFor,
   toScreenRect,
   TouchLimiter,
   TouchBatcher,
@@ -3992,13 +3991,14 @@ async function mountRig(): Promise<MountedRig> {
     const ids = (player as Player & { meshIds?: string[] }).meshIds ?? []
     // stage は ?acting=0 でも作る（なで追従の ParamAngle と母音口形は stage の update フックで毎フレーム反映される）。
     const stage = createActingStage(player, rigModel)
+    const pet = petMeshesFor(rigModel)
     return {
       load,
       player,
       stage,
       clips,
-      headIdx: HEAD_MESHES.map((n) => ids.indexOf(n)).filter((i) => i >= 0),
-      handIdx: HAND_MESHES.map((n) => ids.indexOf(n)).filter((i) => i >= 0),
+      headIdx: pet.head.map((n) => ids.indexOf(n)).filter((i) => i >= 0),
+      handIdx: pet.hand.map((n) => ids.indexOf(n)).filter((i) => i >= 0),
     }
   } catch (e) {
     load.release()
