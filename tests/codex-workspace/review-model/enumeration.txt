@@ -1,0 +1,15 @@
+State.draft Action.edit State.draft
+State.draft Action.resolve State.resolved
+State.draft Action.withdraw State.withdrawn
+State.draft Action.reopen State.draft
+State.draft Action.external State.draft
+State.resolved Action.edit State.resolved
+State.resolved Action.resolve State.resolved
+State.resolved Action.withdraw State.resolved
+State.resolved Action.reopen State.draft
+State.resolved Action.external State.resolved
+State.withdrawn Action.edit State.withdrawn
+State.withdrawn Action.resolve State.withdrawn
+State.withdrawn Action.withdraw State.withdrawn
+State.withdrawn Action.reopen State.draft
+State.withdrawn Action.external State.withdrawn

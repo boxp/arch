@@ -136,4 +136,15 @@ export async function drawPdf(
     update()
   })
   resize.observe(body)
+  // 選択したページ、または改版後に照合が必要な時だけ文字層を読む。
+  return async (n: number) => {
+    const page = await pdf.getPage(n)
+    const view = page.getViewport({ scale: 1 })
+    const { items } = await page.getTextContent()
+    return items.flatMap((item) => {
+      if (!('str' in item)) return []
+      const [x, y] = view.convertToViewportPoint(item.transform[4], item.transform[5])
+      return [{ text: item.str, x: x / view.width, y: y / view.height }]
+    })
+  }
 }

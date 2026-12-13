@@ -1,3 +1,4 @@
+import { reviews } from './review'
 import { attachJumpEnds } from './jumpends'
 import { LinkNav } from './linknav'
 import { noteHash, obsidianNoteUrl, parseMarkdown, renderMarkdown, setNoteHome, refreshNoteLinks } from './markdown'
@@ -99,6 +100,7 @@ export function initNotePreview(opts: {
   // BOXP-1207: 長い本文の先頭・末尾へ移るボタン（送る所の兄弟）。
   const jump = attachJumpEnds(body, el('note-preview-jump') as HTMLButtonElement)
   const nav = new LinkNav(history)
+  let review: ReturnType<typeof reviews> | undefined
   let pdf: AbortController | undefined
   let openPath: string | undefined,
     seq = 0,
@@ -187,12 +189,15 @@ export function initNotePreview(opts: {
     })
   }
   async function load(path: string, scrollTo?: number, again = false) {
+    if (again && review && !review.discard()) return
     const mine = ++seq
     pdf?.abort()
     pdf = undefined
     const isPdf = /\.pdf$/i.test(path)
     tocBtn.textContent = isPdf ? 'ページ一覧' : '目次'
     if (!again || isPdf) {
+      review?.destroy()
+      review = undefined
       shown = null
       freshUpdate()
       tocBtn.hidden = true
@@ -211,6 +216,8 @@ export function initNotePreview(opts: {
       const fail = () => {
         if (mine !== seq) return
         controller.abort()
+        review?.destroy()
+        review = undefined
         tocBtn.hidden = tocList.hidden = true
         tocList.replaceChildren()
         message({ kind: 'error', message: '開けない PDF です（パスワード付き・壊れている）', retry: true })
@@ -237,8 +244,11 @@ export function initNotePreview(opts: {
       }
       try {
         const [bytes, { drawPdf }] = await Promise.all([response.arrayBuffer(), import('./pdfpreview')])
-        await drawPdf(bytes, body, tocList, tocBtn, controller.signal, fail)
+        const reader = await drawPdf(bytes, body, tocList, tocBtn, controller.signal, fail)
         if (mine !== seq) return
+        const version = response.headers.get('x-note-version')
+        if (reader && version && !controller.signal.aborted && !/^Reviews\//i.test(path))
+          review = reviews(panel, body, path, version, opts.call, reader)
         body.scrollTop = scrollTo ?? 0
         reloadBtn.hidden = false
       } catch {
@@ -268,6 +278,8 @@ export function initNotePreview(opts: {
       return
     }
     reloadBtn.hidden = false
+    review?.destroy()
+    review = undefined
     if (!(again && shown && shown.version === v.note.version)) {
       draw(v.note)
       if (scrollTo !== undefined) body.scrollTop = scrollTo
@@ -280,6 +292,7 @@ export function initNotePreview(opts: {
     }
     freshUpdate()
     opts.onNote?.(path)
+    if (!/^Reviews\//i.test(path)) review = reviews(panel, body, path, v.note.version, opts.call)
   }
   function show(path: string, scrollTo?: number) {
     head()
@@ -307,6 +320,8 @@ export function initNotePreview(opts: {
   }
   function hide() {
     if (panel.hidden) return
+    review?.destroy()
+    review = undefined
     seq++
     pdf?.abort()
     pdf = undefined
@@ -325,12 +340,19 @@ export function initNotePreview(opts: {
   }
   /** `×`・Esc: リンクから開いていたら積んだ分を全部戻る。直接開いた時は面を閉じて部屋へ（`#…` を外す）。 */
   function closeAll() {
+    if (review && !review.discard()) return
+    review?.destroy()
+    review = undefined
     if (nav.closeAll()) return
     history.replaceState(history.state, '', location.pathname + location.search)
     hide()
   }
   const sync = () => {
     const path = noteHash(location.hash)
+    if (openPath && openPath !== path && review && !review.discard()) {
+      history.pushState(history.state, '', `#note/${encodeURIComponent(openPath)}`)
+      return
+    }
     if (path) show(path, nav.snapshot()?.pane)
     else hide()
   }
@@ -349,6 +371,7 @@ export function initNotePreview(opts: {
     if (e.key !== 'Escape') return
     e.preventDefault()
     e.stopPropagation()
+    if (review?.escape()) return
     if (opts.beforeEscape?.()) return
     if (!tocList.hidden) {
       tocList.hidden = true

@@ -1,3 +1,4 @@
+import { reviewBody, type ReviewBody } from './review.js'
 import { createHash } from 'node:crypto'
 
 /**
@@ -341,6 +342,7 @@ export const OWNER = 'boxp'
 const ASSIGNEE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 
 export type ApplyBody =
+  | ReviewBody
   | { op: 'reorder'; op_id: string; lane: string; line: string; before: string | null }
   | {
       op: 'create'
@@ -404,6 +406,10 @@ export function validateApply(
   if (!x || typeof x !== 'object' || Array.isArray(x)) return bad
   const r = x as Record<string, unknown>
   if (typeof r.op_id !== 'string' || !OP_ID.test(r.op_id)) return bad
+  if (typeof r.op === 'string' && r.op.startsWith('review-')) {
+    const body = reviewBody(r, r.op_id)
+    return body ? { ok: true, body } : bad
+  }
   if (r.op === 'reorder') {
     if (typeof r.lane !== 'string' || typeof r.line !== 'string') return bad
     if (!(r.before === null || typeof r.before === 'string')) return bad

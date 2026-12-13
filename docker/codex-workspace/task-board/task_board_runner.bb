@@ -21585,9 +21585,48 @@
         ((or (resolve 'task-board-todos/with-lock) (fn [_ f] (f))) (ticket-path ticket-id) f))
     (f)))
 
+(defn- review-no-links? [root path]
+  (and (.startsWith path root)
+       (loop [p root parts (seq (iterator-seq (.iterator (.relativize root path))))]
+         (if-let [part (first parts)]
+           (let [child (.resolve p part)]
+             (and (not (java.nio.file.Files/isSymbolicLink child))
+                  (recur child (next parts))))
+           true))))
+
+(defn- apply-review! [source adding? f]
+  ;; Only the derived Reviews note is ever replaced. Stay within the notes reader's limit.
+  (let [root (.toAbsolutePath (.normalize (fs/path (vault))))
+        original (.normalize (.resolve root source))
+        target (.normalize (.resolve root (str "Reviews/" source ".review.md")))
+        limit (* 2 1024 1024)]
+    (cond
+      (not (and (review-no-links? root original) (review-no-links? root target)))
+      {:result :rejected :reason "bad_path"}
+      (not (fs/regular-file? original)) {:result :rejected :reason "no_source"}
+      (and (not adding?) ((resolve 'home-apply/conflict-copy?) target))
+      @(resolve 'home-apply/conflict-copy-held)
+      (and (fs/exists? target) (or (not (fs/regular-file? target)) (> (fs/size target) limit)))
+      {:result :held :reason "invalid_review"}
+      :else
+      (let [lines (when (fs/exists? target) (vec (read-lines target)))]
+        (if (and lines (not= "# コメント（kohako-review/v1）" (first lines)))
+          {:result :held :reason "invalid_review"}
+          (let [out (f (or lines []))
+                next-lines (:lines out)]
+            (cond
+              (not next-lines) out
+              (> (alength (.getBytes (str (str/join "\n" next-lines) "\n") "UTF-8")) limit)
+              {:result :held :reason "review_too_large"}
+              :else (do (write-lines! target next-lines) (dissoc out :lines)))))))))
+
 (defn home-apply-env [token ledger-path]
   {:token token
    :ledger-path ledger-path
+   :review! (fn [source adding? f]
+              (binding [*fail-throws?* true]
+                (with-vault-writer-lock
+                  (fn [] (apply-review! source adding? f)))))
    :reorder! (fn [ticket-id f]
                (binding [*fail-throws?* true]
                (locking (if ticket-id (ticket-mutex ticket-id) board-mutex)
