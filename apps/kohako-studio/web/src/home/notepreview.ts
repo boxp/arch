@@ -99,6 +99,7 @@ export function initNotePreview(opts: {
   // BOXP-1207: 長い本文の先頭・末尾へ移るボタン（送る所の兄弟）。
   const jump = attachJumpEnds(body, el('note-preview-jump') as HTMLButtonElement)
   const nav = new LinkNav(history)
+  let pdf: AbortController | undefined
   let openPath: string | undefined,
     seq = 0,
     shown: { version: string; fetchedAt: number; bytes: number; text: string } | null = null,
@@ -187,7 +188,11 @@ export function initNotePreview(opts: {
   }
   async function load(path: string, scrollTo?: number, again = false) {
     const mine = ++seq
-    if (!again) {
+    pdf?.abort()
+    pdf = undefined
+    const isPdf = /\.pdf$/i.test(path)
+    tocBtn.textContent = isPdf ? 'ページ一覧' : '目次'
+    if (!again || isPdf) {
       shown = null
       freshUpdate()
       tocBtn.hidden = true
@@ -197,6 +202,49 @@ export function initNotePreview(opts: {
       p.className = 'muted'
       p.textContent = '読み込み中…'
       body.replaceChildren(p)
+    }
+    if (isPdf) {
+      const controller = new AbortController()
+      pdf = controller
+      tocList.replaceChildren()
+      tocBtn.setAttribute('aria-expanded', 'false')
+      const fail = () => {
+        if (mine !== seq) return
+        controller.abort()
+        tocBtn.hidden = tocList.hidden = true
+        tocList.replaceChildren()
+        message({ kind: 'error', message: '開けない PDF です（パスワード付き・壊れている）', retry: true })
+        reloadBtn.hidden = false
+      }
+      const response = await fetch('/kohako/api/v1/notes/pdf', {
+        method: 'POST',
+        cache: 'no-store',
+        redirect: 'manual',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', 'X-Kohako-Request': '1' },
+        body: JSON.stringify({ path }),
+        signal: controller.signal,
+      }).catch(() => null)
+      if (mine !== seq) return
+      if (!response?.ok) {
+        const status = response?.type === 'opaqueredirect' ? 401 : response?.status
+        const error = previewView(status ?? 0, null)
+        if (error.kind === 'error') {
+          message({ ...error, message: error.message.replace('ノート', 'PDF') })
+          reloadBtn.hidden = !error.retry
+        }
+        return
+      }
+      try {
+        const [bytes, { drawPdf }] = await Promise.all([response.arrayBuffer(), import('./pdfpreview')])
+        await drawPdf(bytes, body, tocList, tocBtn, controller.signal, fail)
+        if (mine !== seq) return
+        body.scrollTop = scrollTo ?? 0
+        reloadBtn.hidden = false
+      } catch {
+        fail()
+      }
+      return
     }
     const r = await opts
       .call('notes', {
@@ -253,13 +301,15 @@ export function initNotePreview(opts: {
       window.clearInterval(tick)
       tick = window.setInterval(freshUpdate, 30000)
     }
-    opts.onNote?.(path)
+    opts.onNote?.(/\.pdf$/i.test(path) ? undefined : path)
     void load(path, scrollTo)
     panel.focus({ preventScroll: true })
   }
   function hide() {
     if (panel.hidden) return
     seq++
+    pdf?.abort()
+    pdf = undefined
     openPath = undefined
     shown = null
     panel.hidden = true

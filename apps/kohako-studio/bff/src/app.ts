@@ -1,3 +1,4 @@
+import { type PdfResult, pdfPathOk, syntheticPdf } from './pdf.js'
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { type Notes, notePathOk, syntheticNote } from './notes.js'
 import type { NoteChat } from './note-chat.js'
@@ -122,6 +123,7 @@ export function createApp(opts: {
   kanbanApply?: ReturnType<typeof createKanbanApply>
   /** BOXP-1017 段 2: 通常ノートを 1 件読む。未設定なら 503 note_disabled。 */
   notes?: Notes
+  pdf?: (path: string) => Promise<PdfResult>
   /** BOXP-1046: ノートの相談（KOHAKO_NOTE_CHAT=1 の時だけ）。身元ごとに別の相談。本人のものはノートの読み取り口がある時だけ作る。 */
   noteChat?: { owner?: NoteChat; verifier?: NoteChat }
   now?: () => number
@@ -777,7 +779,7 @@ export function createApp(opts: {
           }),
         )
       }
-      if (route === 'notes') {
+      if (route === 'notes' || route === 'notes/pdf') {
         if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
         if (method !== 'POST') return json(405, { error: 'method_not_allowed' })
         const note = (status: number, data: unknown) => {
@@ -802,6 +804,23 @@ export function createApp(opts: {
           return note(400, { error: 'invalid' })
         }
         const path = x && typeof x === 'object' && !Array.isArray(x) ? (x as { path?: unknown }).path : undefined
+        if (route === 'notes/pdf') {
+          if (typeof path !== 'string' || !pdfPathOk(path)) return note(400, { error: 'invalid' })
+          const pdf = principal === 'verifier' ? syntheticPdf(path) : await opts.pdf?.(path)
+          if (pdf?.state === 'ok') {
+            res.writeHead(200, {
+              'content-type': 'application/pdf',
+              'cache-control': 'private, no-store',
+              'x-content-type-options': 'nosniff',
+              'x-note-version': pdf.version,
+              'content-length': pdf.bytes.length,
+            })
+            return res.end(pdf.bytes)
+          }
+          if (pdf?.state === 'not_found') return note(404, { error: 'not_found' })
+          if (pdf?.state === 'too_large') return note(413, { error: 'too_large' })
+          return note(503, { error: 'note_unavailable' })
+        }
         if (typeof path !== 'string' || !notePathOk(path)) return note(400, { error: 'invalid' })
         if (principal === 'verifier') {
           const n = syntheticNote(path)

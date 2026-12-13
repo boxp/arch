@@ -131,7 +131,7 @@ describe('書き方ごとの解釈（基準のノートがある時だけ）', (
   })
 
   it('出さない形式は取りに行かず「添付: 名前（家では表示できない形式）」', () => {
-    for (const src of ['![[図.svg]]', '![[a/資料.pdf]]', '![](x/動画.mp4)'])
+    for (const src of ['![[図.svg]]', '![](x/動画.mp4)'])
       expect(parseInline(src, { base: N })).toEqual([
         { type: 'text', text: `添付: ${src.match(/([^/[\]()]+)[\])]+$/)?.[1]}（家では表示できない形式）` },
       ])
@@ -196,4 +196,14 @@ describe('表示（候補を順に試す）', () => {
     expect(p.children.map((c) => c.tag)).toEqual(['span', 'span', 'span'])
     expect(p.children[2].children[0].textContent).toBe(' 後')
   })
+})
+
+it('BOXP-1233: PDF の埋め込みはリンクだけ、同じフォルダーの資料名も解決する', () => {
+  for (const src of [
+    '![[Projects/kohako-home/slides.pdf]]',
+    '![資料](Projects/kohako-home/slides.pdf)',
+    '[資料](slides.pdf)',
+  ]) {
+    expect(parseInline(src, { base: N })).toMatchObject([{ type: 'note', path: 'Projects/kohako-home/slides.pdf' }])
+  }
 })

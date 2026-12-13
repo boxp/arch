@@ -1,3 +1,4 @@
+import { createPdfReader } from './pdf.js'
 import { createServer } from 'node:http'
 import { readConfig } from './config.js'
 import { createJwksProvider } from './jwks.js'
@@ -189,6 +190,7 @@ const server = createServer(
     kanban: createKanban({ base: config.kanbanBase, fetch, now: Date.now }),
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
     notes,
+    pdf: createPdfReader({ base: config.noteBase, fetch }),
     noteChat,
     status: createStatus({ fetch, now: Date.now, quotaUrl: config.quotaUrl, boardUrl: config.boardUrl }),
     sttUrl: config.sttUrl,
