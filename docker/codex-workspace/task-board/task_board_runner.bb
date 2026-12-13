@@ -32,12 +32,14 @@
 (def assignee->model
   ;; Model performance order: gpt-6.3-astra > gpt-6.2-sol > gpt-6.1-terra > gpt-5.6-luna.
   ;; codex (default) / codex-terra route to GPT-6.1 Terra, the cost-efficient default.
-  ;; codex-sol / codex-full route to gpt-6.2-sol (GPT-6.2 Sol, BOXP-881; rollback target gpt-6.1-sol; complex tasks only).
+  ;; codex-sol / codex-full: BOXP-1219 trial switch to gpt-6.3-astra (was gpt-6.2-sol from BOXP-881;
+  ;; rollback target gpt-6.2-sol; complex tasks only). Only this direct assignee route changes:
+  ;; delegate.py SOL_MODEL (delegated Sol route) and codex-review-model stay as they are.
   ;; codex-mini routes to Luna (lightweight tier).
   ;; codex-astra routes to gpt-6.3-astra (GPT-6.3 Astra, BOXP-1213; needs codex-cli >= 0.177; rollback target gpt-6-astra; most capable, highest cost).
   {"codex"       "gpt-6.1-terra"
-   "codex-sol"   "gpt-6.2-sol"
-   "codex-full"  "gpt-6.2-sol"
+   "codex-sol"   "gpt-6.3-astra"
+   "codex-full"  "gpt-6.3-astra"
    "codex-terra" "gpt-6.1-terra"
    "codex-mini"  "gpt-5.6-luna"
    "codex-astra" "gpt-6.3-astra"})
@@ -59,6 +61,13 @@
   {"codex-astra" astra-reasoning-levels
    "codex-sol"   sol-reasoning-levels
    "codex-full"  sol-reasoning-levels})
+
+;; BOXP-1219: while codex-sol / codex-full run on gpt-6.3-astra (catalog default medium), an
+;; unsuffixed assignee pins the reasoning level gpt-6.2-sol used by default (low), so the trial
+;; changes only the model. A -low/-medium/-high/-xhigh suffix still wins. Remove with the rollback.
+(def assignee->default-reasoning-effort
+  {"codex-sol" "low"
+   "codex-full" "low"})
 
 (def board-mutex (Object.))
 (def log-mutex (Object.))
@@ -4576,7 +4585,10 @@
      (codex-model-profile-args assignee env-model env-profile)))
   ([assignee env-model env-profile]
    (let [model (get-codex-model assignee env-model)
-         reasoning-effort (:reasoning-effort (parse-codex-assignee assignee))]
+         {:keys [base-assignee reasoning-effort]} (parse-codex-assignee assignee)
+         reasoning-effort (or reasoning-effort
+                              (when-not (seq env-model)
+                                (get assignee->default-reasoning-effort base-assignee)))]
      (cond-> []
        model
        (conj "--model" model)
@@ -18872,12 +18884,15 @@
         (swap! failures conj "codex review retry fingerprint")))
     ;; Route additions or model changes require an explicit delegation-policy review.
     (when-not (= assignee->model {"codex" "gpt-6.1-terra" "codex-terra" "gpt-6.1-terra"
-                                  "codex-sol" "gpt-6.2-sol" "codex-full" "gpt-6.2-sol"
+                                  "codex-sol" "gpt-6.3-astra" "codex-full" "gpt-6.3-astra"
                                   "codex-mini" "gpt-5.6-luna" "codex-astra" "gpt-6.3-astra"})
       (swap! failures conj "review delegation policy for changed Codex routes"))
-    ;; BOXP-881: the delegation helper accepts the same Sol model as codex-sol.
-    (when-not (str/includes? (slurp delegation-helper) (str "SOL_MODEL = '" (get assignee->model "codex-sol") "'"))
-      (swap! failures conj "delegate.py SOL_MODEL differs from codex-sol route"))
+    ;; BOXP-881 / BOXP-1219: the delegation helper keeps the Sol model (gpt-6.2-sol) even while
+    ;; the direct codex-sol route is on the gpt-6.3-astra trial; delegation is outside that trial.
+    (when-not (str/includes? (slurp delegation-helper) "SOL_MODEL = 'gpt-6.2-sol'")
+      (swap! failures conj "delegate.py SOL_MODEL must stay gpt-6.2-sol during the BOXP-1219 trial"))
+    (when-not (= {"codex-sol" "low" "codex-full" "low"} assignee->default-reasoning-effort)
+      (swap! failures conj "BOXP-1219 Sol trial routes must pin the gpt-6.2-sol default reasoning (low)"))
     (when-not (and (= claude-roles #{"claude-fable" "claude-opus" "claude-sonnet"})
                    (= claude-roles (set (keys claude-builtin-models)))
                    (every? (fn [[role model]] (re-matches (re-pattern (str "^" role "-[0-9]+-[0-9]+$")) model)) claude-builtin-models)
@@ -19002,8 +19017,8 @@
 
     (doseq [[assignee expected-model] [["codex-astra" "gpt-6.3-astra"]
                                        ["codex"       "gpt-6.1-terra"]
-                                       ["codex-sol"   "gpt-6.2-sol"]
-                                       ["codex-full"  "gpt-6.2-sol"]
+                                       ["codex-sol"   "gpt-6.3-astra"]
+                                       ["codex-full"  "gpt-6.3-astra"]
                                        ["codex-terra" "gpt-6.1-terra"]
                                        ["codex-mini"  "gpt-5.6-luna"]]]
       (let [actual-model (get-codex-model assignee nil)]
@@ -19026,7 +19041,20 @@
           (do
             (println (str "FAIL: " assignee " expected model=" expected-model " reasoning level=" reasoning-effort " args=" args))
             (swap! failures conj assignee)))))
-    (doseq [assignee (keys assignee->model)]
+    (doseq [assignee ["codex-sol" "codex-full"]]
+      (let [args (codex-model-profile-args assignee nil nil)]
+        (if (= args ["--model" "gpt-6.3-astra" "-c" "model_reasoning_effort=low"])
+          (println (str "PASS: " assignee " pins low reasoning on the BOXP-1219 trial -> " args))
+          (do
+            (println (str "FAIL: " assignee " expected gpt-6.3-astra with low reasoning: " args))
+            (swap! failures conj (str "sol-trial-default:" assignee))))))
+    (let [args (codex-model-profile-args "codex-sol" "gpt-test-override" nil)]
+      (if (= args ["--model" "gpt-test-override"])
+        (println "PASS: CODEX_TASK_BOARD_MODEL override drops the Sol trial default reasoning")
+        (do
+          (println (str "FAIL: CODEX_TASK_BOARD_MODEL override kept the Sol trial default reasoning: " args))
+          (swap! failures conj "sol-trial-default:override"))))
+    (doseq [assignee (remove #{"codex-sol" "codex-full"} (keys assignee->model))]
       (let [args (codex-model-profile-args assignee nil nil)]
         (if (nil? (arg-value args "-c"))
           (println (str "PASS: " assignee " keeps Codex reasoning default"))
