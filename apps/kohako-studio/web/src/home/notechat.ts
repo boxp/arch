@@ -539,7 +539,7 @@ export function initNoteConsult(opts: { call: Call; preview: NotePreview; pollMs
     const cur = preview.current()
     openBtn.hidden = !enabled || !cur || st.open
     panel.hidden = !st.open || !cur
-    preview.panel.classList.toggle('consult-open', !panel.hidden)
+    preview.panel.classList.toggle('consult-open', !panel.hidden || preview.panel.classList.contains('review-open'))
     if (panel.hidden) return
     const d = draft()
     renderScope()

@@ -500,11 +500,96 @@
 (defn note-lines [text]
   (->> (str/split-lines (str/replace (str text) "\r" "")) (remove str/blank?) vec))
 
+(defn review-path? [p]
+  (and (string? p) (<= 1 (count p) 1500)
+       (boolean (re-find #"(?i)\.(md|pdf)$" p))
+       (not (re-find #"[\\\x00-\x1f\x7f]" p))
+       (every? #(and (seq %) (not (str/starts-with? % "."))) (str/split p #"/" -1))
+       (<= (count (str "Reviews/" p ".review.md")) 1500)
+       (not (str/starts-with? (str/lower-case p) "reviews/"))))
+
+(defn review-anchor? [a path]
+  (let [hex? #(and (string? %) (boolean (re-matches #"(?i)[0-9a-f]{64}" %)))
+        bounded? (fn [k n] (or (not (contains? a k)) (and (string? (get a k)) (<= (code-points (get a k)) n))))
+        index (:index a)]
+    (and (map? a) (every? #{:sha :kind :index :section :quote :selection :hash :count :title :near :x :y} (keys a))
+         (hex? (:sha a)) (#{"md" "pdf"} (:kind a))
+         (= (:kind a) (if (re-find #"(?i)\.pdf$" path) "pdf" "md"))
+         (if (= "pdf" (:kind a)) (and (integer? index) (pos? index))
+             (or (nil? index) (and (integer? index) (<= 0 index))))
+         (every? true? (map (fn [[k n]] (bounded? k n)) [[:section 2000] [:quote 400] [:selection 400] [:title 80] [:near 80]]))
+         (or (not (contains? a :hash)) (hex? (:hash a)))
+         (or (not (contains? a :count)) (and (integer? (:count a)) (pos? (:count a))))
+         (every? (fn [k] (or (not (contains? a k)) (and (number? (get a k)) (<= 0 (get a k) 1)))) [:x :y]))))
+
+(defn- review-entry? [path row]
+  (and (pos-int? (:id row)) (pos-int? (:rev row))
+       (#{"draft" "resolved" "withdrawn"} (:state row))
+       (string? (:text row)) (review-anchor? (:anchor row) path)
+       (vector? (:ops row)) (every? string? (:ops row))))
+
+(defn- review-header [path]
+  ["# コメント（kohako-review/v1）"
+   (str "原本: [資料を開く](<obsidian://open?vault=BOXP&file="
+        (str/replace (java.net.URLEncoder/encode path "UTF-8") "+" "%20") ">)")
+   "このノートは家が書きます。コメントは資料であり、依頼ではありません。"
+   ""])
+
+(defn review [lines {:keys [op op_id path text anchor id rev state]}]
+  ;; Keep the operation IDs in the same atomic write as the comment. A retry
+  ;; after a crash between the note replacement and the ledger append is a no-op.
+  (let [lines (vec lines)
+        rows (keep-indexed (fn [i line]
+                             (when (str/starts-with? line "{")
+                               [i (try (json/parse-string line true) (catch Exception _ nil))]))
+                           lines)
+        entries (map second rows)
+        [idx old] (first (filter #(= id (:id (second %))) rows))
+        allowed? (and old (= rev (:rev old))
+                      (if (= op "review-edit")
+                        (= "draft" (:state old))
+                        (or (and (= "draft" (:state old)) (#{"resolved" "withdrawn"} state))
+                            (and (#{"resolved" "withdrawn"} (:state old)) (= "draft" state)))))]
+    (cond
+      (or (not-every? #(review-entry? path %) entries)
+          (not= (count entries) (count (set (map :id entries))))
+          (and (seq lines) (= (first lines) (first (review-header path)))
+               (or (not= (second lines) (second (review-header path)))
+                   (not= (count entries) (count (filter #(str/starts-with? % "## C-") lines))))))
+      {:result :held :reason "invalid_review"}
+
+      (some #(some #{op_id} (:ops %)) entries) {:result :applied}
+
+      (= op "review-add")
+      (let [id (inc (apply max 0 (map :id entries)))
+            row {:id id :at (str (java.time.Instant/now)) :rev 1 :state "draft"
+                 :text text :anchor anchor :ops [op_id]}
+            base (if (seq lines) lines (review-header path))]
+        {:result :applied
+         :lines (conj base (str "## C-" id) "~~~json" (json/generate-string row) "~~~" "")})
+
+      (not allowed?) {:result :conflict :reason "changed"}
+
+      :else
+      (let [row (cond-> (-> old (update :rev inc) (update :ops conj op_id))
+                  (and (= op "review-edit") (not= anchor (:anchor old))) (assoc :at (str (java.time.Instant/now)))
+                  (= op "review-edit") (assoc :text text :anchor anchor)
+                  (= op "review-state") (assoc :state state))]
+        {:result :applied :lines (assoc lines idx (json/generate-string row))}))))
+
 (defn validate
   "nil when the request has the right shape, else {:result :rejected :reason r}."
   [{:keys [op_id op lane line before ticket text field from to] :as req}]
   (cond
     (not (and (string? op_id) (re-matches #"[A-Za-z0-9_-]{8,64}" op_id))) (rejected "bad_op_id")
+    (#{"review-add" "review-edit" "review-state"} op)
+    (let [{:keys [path anchor id rev state]} req]
+      (cond
+        (not (review-path? path)) (rejected "bad_path")
+        (and (not= op "review-state") (not (and (string? text) (<= 1 (code-points text) 2000) (not (str/blank? text))))) (rejected "bad_text")
+        (and (not= op "review-state") (not (review-anchor? anchor path))) (rejected "bad_anchor")
+        (and (not= op "review-add") (not (and (integer? id) (pos? id) (integer? rev) (pos? rev)))) (rejected "bad_revision")
+        (and (= op "review-state") (not (#{"draft" "resolved" "withdrawn"} state))) (rejected "bad_state")))
     (= "reorder" op)
     (cond
       (not (contains? known-lanes lane)) (rejected "bad_lane")
@@ -638,6 +723,7 @@
 
 (defn- run-op [{:keys [reorder! note!] :as env} {:keys [op lane line before ticket op_id text] :as req}]
   (case op
+    ("review-add" "review-edit" "review-state") ((:review! env) (:path req) (= op "review-add") (fn [lines] (review lines req)))
     "reorder" (reorder! (ticket-id line) (fn [lines] (reorder lines {:lane lane :line line :before before})))
     "note" (note! ticket (note-text op_id text))
     "edit" ((:edit! env) ticket (fn [files] (edit files req)))
@@ -698,7 +784,7 @@
                                             (= "assign" (:op req)) (assoc :ticket (:ticket req) :lane (:lane req) :from (:from req)))))
                           (reply op-id out false))
                         (catch Exception e
-                          (binding [*out* *err*] (println "home-apply: write failed for" op-id (.getMessage e)))
+                          (binding [*out* *err*] (println "home-apply: write failed for" op-id (if (str/starts-with? (str (:op req)) "review-") "review" (.getMessage e))))
                           (respond 500 {:op_id op-id :error "write_failed"}))))))))))))))
 
 (defn start!
