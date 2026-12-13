@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import {
   homeTarget,
+  parseInline,
   noteHash,
   noteLinkElement,
   obsidianNotePath,
@@ -92,7 +93,7 @@ describe('家の中の行き先', () => {
     expect(homeTarget('Tickets/README.md')).toBe('#note/Tickets%2FREADME.md')
   })
   it('ほかの拡張子・. を含む名前は無し', () => {
-    for (const p of ['Projects/a/board.canvas', 'Projects/a/x.pdf', 'Projects/a/v1.2', 'Projects/a/file.txt'])
+    for (const p of ['Projects/a/board.canvas', 'Projects/a/v1.2', 'Projects/a/file.txt'])
       expect(homeTarget(p)).toBeUndefined()
   })
 })
@@ -372,4 +373,14 @@ describe('設定の画面と見た目', () => {
     expect(wrap['flex-wrap']).toBe('wrap')
     expect(wrap.gap).toBeDefined()
   })
+})
+
+it('BOXP-1233: 通知・票・ノートの PDF を家で開く', () => {
+  const path = 'Projects/sample/slides.PDF'
+  expect(homeTarget(path)).toBe('#note/Projects%2Fsample%2Fslides.PDF')
+  expect(noteHash(must(homeTarget(path)))).toBe(path)
+  for (const s of [path, `[[${path}|資料]]`, `[資料](${path})`, `\`${path}\``])
+    expect(parseInline(s)[0]).toMatchObject({ type: 'note', path })
+  for (const s of ['[資料](../x.pdf)', '[外](https://example.org/x.pdf)'])
+    expect(parseInline(s)[0].type).not.toBe('note')
 })

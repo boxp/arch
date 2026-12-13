@@ -86,13 +86,13 @@ let noteOpen: NoteOpen = 'home'
 export function setNoteOpen(target: NoteOpen): void {
   noteOpen = target === 'obsidian' ? 'obsidian' : 'home'
 }
-/** 家の中の行き先（使えるかは見ない）。票・盤・.md のノート・. の無いパス（.md を足す）だけ。 */
+/** 家の中の行き先（使えるかは見ない）。票・盤・PDF・.md のノート・. の無いパス（.md を足す）だけ。 */
 export function homeTarget(path: string): string | undefined {
   const ticket = /^Tickets\/(BOXP-\d{1,6})(?:\.md)?$/.exec(path)
   if (ticket) return `#board/${ticket[1]}`
   if (/^Boards\/Task Board(?:\.md)?$/.test(path)) return '#board'
   const last = path.slice(path.lastIndexOf('/') + 1)
-  if (/\.md$/i.test(last)) return `#note/${encodePathParam(path)}`
+  if (/\.(?:md|pdf)$/i.test(last)) return `#note/${encodePathParam(path)}`
   return last.includes('.') ? undefined : `#note/${encodePathParam(`${path}.md`)}`
 }
 /** BOXP-1043: 障害の票・障害の盤のパスなら家の Incident Board の行き先。ほかの Incidents/ は対象外。 */
@@ -101,13 +101,13 @@ export function incidentTarget(path: string): string | undefined {
   if (m) return `#incident/${m[1]}`
   return /^Incidents\/Incident Board(?:\.md)?$/.test(path) ? '#incident' : undefined
 }
-/** `#note/…` から vault 相対パス。リンクと同じ検査を通った .md だけ。 */
+/** `#note/…` から vault 相対パス。リンクと同じ検査を通った .md と .pdf だけ。 */
 export function noteHash(hash: string): string | undefined {
   const m = /^#note\/(.+)$/s.exec(hash)
   if (!m) return undefined
   try {
     const path = obsidianNotePath(obsidianNoteUrl(decodeURIComponent(m[1])))
-    return path && /\.md$/i.test(path) ? path : undefined
+    return path && /\.(?:md|pdf)$/i.test(path) ? path : undefined
   } catch {
     return undefined
   }
@@ -240,7 +240,7 @@ const VAULT_DIRS = /^(?:Tickets|Projects|Boards|Incidents|Infrastructure)\//
 // スキームらしい書き出し（javascript: など）と vault 外の絶対パスはリンクにしない（obsidianNotePath の検査も通す）。
 // 最後の部分が「. + 英字始まりの英数字 1〜8 文字」で終われば拡張子付きとしてそのまま開く（v1.2 や空白を含むものは .md を補う）。
 const WIKI_EXT = /\.[A-Za-z][A-Za-z0-9]{0,7}$/
-function wikiNote(inner: string): Inline | undefined {
+function wikiNote(inner: string, base?: string): Inline | undefined {
   const bar = inner.indexOf('|'),
     target = (bar < 0 ? inner : inner.slice(0, bar)).replace(/#.*$/s, '').trim(),
     alias = bar < 0 ? '' : inner.slice(bar + 1).trim()
@@ -253,6 +253,7 @@ function wikiNote(inner: string): Inline | undefined {
         ? `Incidents/Tickets/${target}`
         : target
   if (!WIKI_EXT.test(rel)) rel += '.md'
+  if (/\.pdf$/i.test(rel)) rel = pdfRelative(rel, base)
   const note = obsidianNotePath(obsidianNoteUrl(rel))
   return note ? { type: 'note', text: alias || noteTitle(note), url: obsidianNoteUrl(note), path: note } : undefined
 }
@@ -324,6 +325,7 @@ function wikiEmbed(inner: string, base: string): Inline {
     size = /^(\d{1,5})(?:x\d{1,5})?$/.exec(extra),
     written: Inline = { type: 'text', text: `![[${inner}]]` }
   if (!target || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) return written
+  if (/\.pdf$/i.test(target)) return wikiNote(inner, base) ?? written
   if (EMBED_IMAGE.test(target))
     return embedImage(target, base, 'wiki', size ? '' : extra, size ? Number(size[1]) : undefined) ?? written
   if (!WIKI_EXT.test(target) || /\.md$/i.test(target)) return wikiNote(inner) ?? written
@@ -337,13 +339,29 @@ function markdownEmbed(alt: string, raw: string, base: string): Inline | undefin
   } catch {
     return undefined
   }
+  if (/\.pdf$/i.test(target)) {
+    const path = pdfLink(raw, base)
+    return path ? { type: 'note', path, text: alt || lastPart(path), url: obsidianNoteUrl(path) } : unsupported(target)
+  }
   if (EMBED_IMAGE.test(target)) return embedImage(target, base, 'md', alt)
   return WIKI_EXT.test(target) && !/\.md$/i.test(target) ? unsupported(target) : undefined
+}
+function pdfRelative(path: string, base?: string) {
+  return base?.includes('/') && !path.includes('/') ? base.slice(0, base.lastIndexOf('/') + 1) + path : path
+}
+function pdfLink(url: string, base?: string) {
+  try {
+    const path = decodeURIComponent(url)
+    if (!/\.pdf$/i.test(path) || /^[a-z][a-z0-9+.-]*:/i.test(path)) return undefined
+    return obsidianNotePath(obsidianNoteUrl(pdfRelative(path, base)))
+  } catch {
+    return undefined
+  }
 }
 export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
   const result: Inline[] = [],
     re =
-      /(!?)\[([^\]]*)\]\(([^\s)]+)\)|obsidian:\/\/open\/?\?[A-Za-z0-9\-._~%&=/+!$'()*,;:@]*[A-Za-z0-9\-_~%=+]|https:\/\/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#=&%+]|\/home\/boxp\/Documents\/obsidian-headless\/BOXP\/[^\n`'"<>「」『』、。，［］[\]{}|\\;]+?\.[mM][dD](?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])Incidents\/(?:Tickets\/INC-\d{1,6}(?:\.md)?|Incident Board(?:\.md)?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])|(?<![A-Za-z0-9_/.-])(?:Tickets|Projects|Boards|Incidents|Infrastructure)\/[^\s`'"<>()（）「」『』、。，．［］[\]{}|\\;]+\.md(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])(?:BOXP|INC)-\d{1,6}(?![A-Za-z0-9_-])|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\s][^*]*)\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|(?:(?<=(!))|)\[\[([^[\]\n]*)\]\]/g
+      /(!?)\[([^\]]*)\]\(([^\s)]+)\)|obsidian:\/\/open\/?\?[A-Za-z0-9\-._~%&=/+!$'()*,;:@]*[A-Za-z0-9\-_~%=+]|https:\/\/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#=&%+]|\/home\/boxp\/Documents\/obsidian-headless\/BOXP\/[^\n`'"<>「」『』、。，［］[\]{}|\\;]+?\.(?:[mM][dD]|[pP][dD][fF])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])Incidents\/(?:Tickets\/INC-\d{1,6}(?:\.md)?|Incident Board(?:\.md)?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])|(?<![A-Za-z0-9_/.-])(?:Tickets|Projects|Boards|Incidents|Infrastructure)\/[^\s`'"<>()（）「」『』、。，．［］[\]{}|\\;]+\.(?:md|[pP][dD][fF])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])(?:BOXP|INC)-\d{1,6}(?![A-Za-z0-9_-])|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\s][^*]*)\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|(?:(?<=(!))|)\[\[([^[\]\n]*)\]\]/g
   let pos = 0
   for (let m = re.exec(src); m; m = re.exec(src)) {
     // BOXP-1045: 基準のノートがある所（票の欄・プレビュー）だけ、直前の ! と合わせて埋め込みとして読む。
@@ -351,7 +369,7 @@ export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
     const before = embed ? m.index - 1 : m.index
     if (before > pos) result.push({ type: 'text', text: src.slice(pos, before) })
     if (embed) result.push(embed)
-    else if (m[10] !== undefined) result.push(wikiNote(m[10]) ?? { type: 'text', text: m[0] })
+    else if (m[10] !== undefined) result.push(wikiNote(m[10], ctx.base) ?? { type: 'text', text: m[0] })
     else if (m[2] !== undefined) {
       const local = m[1] && ctx.base ? markdownEmbed(m[2], m[3], ctx.base) : undefined
       if (local) {
@@ -361,7 +379,7 @@ export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
       }
       const image = m[1] && vaultImageUrl(m[3]),
         label = m[1] ? `画像: ${m[2]}` : m[2],
-        note = !m[1] ? obsidianNotePath(m[3]) : undefined,
+        note = !m[1] ? (obsidianNotePath(m[3]) ?? pdfLink(m[3], ctx.base)) : undefined,
         url = safeUrl(m[3])
       result.push(
         image
@@ -391,7 +409,7 @@ export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
             : /^BOXP-\d{1,6}$/.test(content)
               ? `Tickets/${content}.md`
               : undefined,
-        note = rel && /\.md$/i.test(rel) ? obsidianNotePath(obsidianNoteUrl(rel)) : undefined
+        note = rel && /\.(?:md|pdf)$/i.test(rel) ? obsidianNotePath(obsidianNoteUrl(rel)) : undefined
       result.push(
         note
           ? { type: 'note', text: noteTitle(note), url: obsidianNoteUrl(note), path: note }

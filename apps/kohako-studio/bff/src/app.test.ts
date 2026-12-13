@@ -2015,3 +2015,40 @@ it('段 2a: board/apply は本人だけで、開いている時だけ runner へ
     off.close()
   }
 })
+
+it('BOXP-1233: PDF は本人だけ読み取り口に渡す。検証用は固定の合成資料のみ', async () => {
+  const calls: string[] = []
+  const server = createServer(
+    createApp({
+      authenticate: async (h) => h.authorization as 'owner' | 'verifier' | 'g2' | 'telop' | 'notifier',
+      g2Mode: 'write',
+      pdf: async (path: string) => {
+        calls.push(path)
+        return { state: 'ok', bytes: Buffer.from('document'), version: 'v1' }
+      },
+    }),
+  )
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const post = (authorization: string, path = 'Projects/a.pdf', suffix = '') =>
+    fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/notes/pdf${suffix}`, {
+      method: 'POST',
+      headers: { authorization, 'content-type': 'application/json' },
+      body: JSON.stringify({ path }),
+    })
+  try {
+    for (const role of ['g2', 'telop', 'notifier']) expect((await post(role)).status).toBe(403)
+    expect((await post('verifier')).status).toBe(404)
+    const sample = await post('verifier', 'Projects/kohako-home/verify/sample.pdf')
+    expect((await sample.text()).startsWith('%PDF-')).toBe(true)
+    expect((await post('owner', 'Projects/a.md')).status).toBe(400)
+    expect((await post('owner', 'Projects/a.pdf', '?x')).status).toBe(400)
+    const r = await post('owner')
+    expect(r.headers.get('cache-control')).toBe('private, no-store')
+    expect(r.headers.get('content-type')).toBe('application/pdf')
+    expect(r.headers.get('x-note-version')).toBe('v1')
+    expect(await r.text()).toBe('document')
+    expect(calls).toEqual(['Projects/a.pdf'])
+  } finally {
+    server.close()
+  }
+})
