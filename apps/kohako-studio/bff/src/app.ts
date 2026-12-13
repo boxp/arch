@@ -1,5 +1,6 @@
 import { reviewDelivery, reviewFollowup } from './review-delivery.js'
 import { type PdfResult, pdfPathOk, syntheticPdf } from './pdf.js'
+import { folderPathOk, syntheticFiles, type FilesResult } from './files.js'
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { type Notes, notePathOk, syntheticNote } from './notes.js'
 import type { NoteChat } from './note-chat.js'
@@ -123,6 +124,7 @@ export function createApp(opts: {
   kanban?: ReturnType<typeof createKanban>
   kanbanApply?: ReturnType<typeof createKanbanApply>
   /** BOXP-1017 段 2: 通常ノートを 1 件読む。未設定なら 503 note_disabled。 */
+  files?: (path: string) => Promise<FilesResult>
   notes?: Notes
   pdf?: (path: string) => Promise<PdfResult>
   /** BOXP-1046: ノートの相談（KOHAKO_NOTE_CHAT=1 の時だけ）。身元ごとに別の相談。本人のものはノートの読み取り口がある時だけ作る。 */
@@ -788,11 +790,12 @@ export function createApp(opts: {
         return res.end(
           JSON.stringify({
             enabled: principal === 'verifier' || !!opts.notes,
+            ...(opts.files ? { files: principal === 'owner' ? 'owner' : 'fixture' } : {}),
             chat: !!opts.noteChat?.[principal] && (principal === 'verifier' || !!opts.notes),
           }),
         )
       }
-      if (route === 'notes' || route === 'notes/pdf') {
+      if (route === 'notes' || route === 'notes/pdf' || route === 'notes/files' || route === 'notes/image') {
         if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
         if (method !== 'POST') return json(405, { error: 'method_not_allowed' })
         const note = (status: number, data: unknown) => {
@@ -817,6 +820,48 @@ export function createApp(opts: {
           return note(400, { error: 'invalid' })
         }
         const path = x && typeof x === 'object' && !Array.isArray(x) ? (x as { path?: unknown }).path : undefined
+        if (route === 'notes/files') {
+          if (typeof path !== 'string' || !folderPathOk(path)) return note(404, { error: 'not_found' })
+          const result = principal === 'verifier' ? syntheticFiles(path) : await opts.files?.(path)
+          if (result?.state === 'ok') return note(200, { entries: result.entries })
+          if (result?.state === 'not_found') return note(404, { error: 'not_found' })
+          if (result?.state === 'too_large') return note(413, { error: 'too_large' })
+          return note(503, { error: 'note_unavailable' })
+        }
+        if (route === 'notes/image') {
+          if (typeof path !== 'string' || !folderPathOk(path) || !/\.(png|jpe?g|gif|webp)$/i.test(path))
+            return note(404, { error: 'not_found' })
+          if (principal === 'verifier') {
+            if (path !== 'Projects/kohako-home/verify/sample.png') return note(404, { error: 'not_found' })
+            const bytes = Buffer.from(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a9sAAAAASUVORK5CYII=',
+              'base64',
+            )
+            res.writeHead(200, {
+              'content-type': 'image/png',
+              'content-length': bytes.length,
+              'cache-control': 'private, no-store',
+              'x-content-type-options': 'nosniff',
+              'content-security-policy': "default-src 'none'; sandbox",
+            })
+            return res.end(bytes)
+          }
+          if (!opts.hermes) return note(503, { error: 'image_unavailable' })
+          try {
+            const image = await opts.hermes.vaultImage(path)
+            if (!image) return note(404, { error: 'not_found' })
+            res.writeHead(200, {
+              'content-type': image.mime,
+              'content-length': image.data.length,
+              'cache-control': 'private, no-store',
+              'x-content-type-options': 'nosniff',
+              'content-security-policy': "default-src 'none'; sandbox",
+            })
+            return res.end(image.data)
+          } catch {
+            return note(502, { error: 'image_unavailable' })
+          }
+        }
         if (route === 'notes/pdf') {
           if (typeof path !== 'string' || !pdfPathOk(path)) return note(400, { error: 'invalid' })
           const pdf = principal === 'verifier' ? syntheticPdf(path) : await opts.pdf?.(path)

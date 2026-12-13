@@ -80,14 +80,14 @@ async function check(page, kind, target, width) {
   }
 }
 
-const browser = await chromium.launch()
+const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {})
 try {
   for (const width of [1280, 721, 390, 320]) {
     const page = await browser.newPage({ viewport: { width, height: 844 }, isMobile: width < 500,
       hasTouch: width < 500, reducedMotion: 'reduce', serviceWorkers: 'block' })
     page.setDefaultTimeout(6000)
     const external = []
-    let reads = 0
+    let reads = 0, scope = "owner"
     await page.route('**/*', async route => {
       const req = route.request()
       const url = new URL(req.url())
@@ -96,6 +96,25 @@ try {
         return route.abort()
       }
       const api = url.pathname.split('/api/v1/')[1]
+      if (api === 'notes/files') {
+        const folder = req.postDataJSON().path
+        const entries = {
+          '': [{ name: 'Projects', kind: 'folder' }, { name: 'Tickets', kind: 'folder' }],
+          Projects: [{ name: 'sample', kind: 'folder' }],
+          Tickets: [{ name: id + '.md', kind: 'markdown' }],
+          'Projects/sample': [
+            ...Array.from({ length: 80 }, (_, i) => ({ name: i + '.md', kind: 'markdown' })),
+            { name: 'design.md', kind: 'markdown' }, { name: 'image.png', kind: 'image' }, { name: 'slides.pdf', kind: 'pdf' },
+          ],
+        }[folder]
+        assert(entries)
+        return route.fulfill({ json: { entries } })
+      }
+      if (api === 'notes/image') {
+        assert.equal(req.postDataJSON().path, 'Projects/sample/image.png')
+        return route.fulfill({ contentType: 'image/png', body: Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXNcAAAAASUVORK5CYII=', 'base64') })
+      }
       if (api === 'notes/pdf') {
         assert.deepEqual(req.postDataJSON(), { path })
         reads++
@@ -107,7 +126,7 @@ try {
       if (api) return route.fulfill({ json: {
         me: { authenticated: true }, conversation: { enabled: true, stt: false },
         notifications: { items: [{ eventId: 'wide1236', source: 'task-board-report', title: '合成', body: link, receivedAt: now }], unread: 1 },
-        'notes/status': { enabled: true, chat: true },
+        'notes/status': { enabled: true, chat: true, files: scope },
         notes: { schema: 'kohako-note/v1', state: 'ok', fetchedAt: now, note: { path: 'Projects/sample.md', title: '合成', text, version: 'a'.repeat(64) } },
         board: { state: 'ok', fetchedAt: now, board, writable: true },
         ['board/tickets/' + id]: { state: 'ok', fetchedAt: now, ticket },
@@ -153,6 +172,68 @@ try {
       await page.click('#note-preview-close')
     }
     assert.equal(reads, 3)
+    // BOXP-1238 木を残し、選び直しても戻る一回で同じ行に戻る。
+    await page.goto('about:blank')
+    await page.goto(base)
+    await page.click('#files-open')
+    const row = name => page.locator('#files-tree [title="' + name + '"]')
+    await row('Projects').click()
+    await row('sample').click()
+    await row('design.md').click()
+    await page.waitForSelector('.np-md')
+    const position = () => page.locator('#files-tree').evaluate(el => el.scrollTop)
+    const top = await position()
+    assert(top > 0)
+    await page.getByRole('button', { name: 'コメント', exact: true }).first().click()
+    await page.locator('.rv-panel').getByRole('button', { name: '欄を閉じる' }).click()
+    assert.equal(await position(), top)
+    if (width > 720) {
+      await page.click('#note-preview-wide')
+      await page.click('#note-preview-wide')
+      await row('slides.pdf').click()
+    } else {
+      await page.click('#note-preview-close')
+      await page.waitForURL(url => url.hash === '#files')
+      assert.equal(await position(), top)
+      await row('slides.pdf').click()
+    }
+    await page.waitForSelector('#note-preview-body canvas[data-ready]')
+    await page.goBack()
+    await page.waitForURL(url => url.hash === '#files')
+    assert.equal(await position(), top)
+    await row('image.png').click()
+    await page.waitForSelector('#note-preview-body img')
+    await page.click('#note-preview-back')
+    await page.waitForURL(url => url.hash === '#files')
+    assert.equal(await position(), top)
+    await page.click('#files-recent summary')
+    assert.deepEqual(await page.locator('#files-history button').allTextContents(),
+      ['Projects/sample/image.png', path, 'Projects/sample/design.md', 'Projects/sample.md'])
+    await page.click('#files-clear')
+    await row('Tickets').click()
+    await row(id + '.md').click()
+    await page.click('#board-ticket-back')
+    await page.waitForURL(url => url.hash === '#files')
+    await row('design.md').waitFor()
+    await page.fill('#files-filter', 'DESIGN')
+    await page.click('#files-close')
+    await page.click('#files-open')
+    assert.equal(await page.inputValue('#files-filter'), 'DESIGN')
+    await row('design.md').waitFor()
+    await page.click('#board-open')
+    assert.equal(await page.isVisible('#files'), false)
+    await page.click('#files-open')
+    assert.equal(await page.isVisible('#board'), false)
+    // 同じ端末でも検証用の身元には本人の履歴を出さない。
+    await row('design.md').click()
+    await page.waitForSelector('.np-md')
+    await page.click('#note-preview-close')
+    await page.waitForURL(url => url.hash === '#files')
+    scope = 'fixture'
+    await page.reload()
+    await page.waitForSelector('#files-tree [role=treeitem]')
+    assert.equal(await page.locator('#files-history button').count(), 0)
+    console.log('資料 OK', width, top)
     assert.deepEqual(external, [])
     await page.close()
   }

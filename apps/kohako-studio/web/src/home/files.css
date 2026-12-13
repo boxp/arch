@@ -1,0 +1,29 @@
+.ico-files{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M3 5h7l2 3h9v12H3zM3 11h18'/%3E%3C/svg%3E")}
+#files{flex-direction:row;overflow:hidden;background:#faf8fe}
+.files-pane{display:flex;flex-direction:column;gap:8px;padding:14px;box-sizing:border-box;width:min(320px,39vw);background:#fff;border-right:1px solid var(--hair);min-width:0}
+.files-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+#files-fresh,#files-place{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.8rem;color:var(--muted)}
+#files-filter{border:1px solid var(--hair);background:#f7f4fb;padding:10px;border-radius:12px;min-width:0;font:inherit}
+#files-recent{max-height:32%;overflow:auto;flex-shrink:0}
+#files-recent summary{cursor:pointer;padding:5px;color:var(--purple)}
+#files-tree{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;overflow-anchor:none}
+#files-tree button,#files-history button{display:flex;align-items:center;gap:6px;width:100%;text-align:left;min-height:30px;padding:4px 8px;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;overflow-wrap:anywhere;cursor:pointer}
+#files-tree button span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#files-tree small{margin-left:auto;flex:none;font-size:.7rem;background:#f0ecfa;padding:2px 5px;border-radius:6px;color:#594281}
+#files-tree button.seen{background:#fff1dc}
+#files-tree button:hover,#files-history button:hover{background:#f2edfc}
+#files-tree button[aria-selected=true]{box-shadow:inset 0 0 0 2px var(--purple)}
+#files-tree button:focus-visible{outline:2px solid #137785;outline-offset:-2px}
+.files-hint{margin:auto;color:var(--muted)}
+body.note-open .files-hint{display:none}
+#note-preview-body>img{display:block;width:100%;height:auto}
+@media(min-width:721px){
+ body:has(#files:not([hidden])) .note-preview:not(.preview-wide):not(.consult-open){width:calc(100vw - min(320px,39vw) - 30px)}
+}
+@media(max-width:720px){
+ .files-pane{width:100%;padding:10px 12px calc(10px + env(safe-area-inset-bottom))}
+ .files-hint{display:none}
+}
+@media(max-width:720px),(pointer:coarse){
+ #files-tree button,#files-history button,#files .files-head button{min-height:44px}
+}

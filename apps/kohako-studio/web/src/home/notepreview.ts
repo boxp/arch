@@ -80,6 +80,8 @@ type Call = (path: string, init?: RequestInit) => Promise<{ status: number; data
 /** 面を動かす。戻り方は盤の票と同じ LinkNav（リンクから開いた時だけ積み、× は積んだ分を全部戻る）。 */
 export function initNotePreview(opts: {
   call: Call
+  onRead?: (path: string) => void
+  onEnabled?: (scope: 'owner' | 'fixture' | undefined) => void
   /** BOXP-1046: ノートが替わった・読めた・閉じた時に知らせる（相談の欄が付いていく）。 */
   onNote?: (path: string | undefined) => void
   /** BOXP-1046: Esc で先に閉じるもの（相談の欄）があれば閉じて true。 */
@@ -195,9 +197,10 @@ export function initNotePreview(opts: {
     const mine = ++seq
     pdf?.abort()
     pdf = undefined
+    const isImage = /\.(png|jpe?g|gif|webp)$/i.test(path)
     const isPdf = /\.pdf$/i.test(path)
     tocBtn.textContent = isPdf ? 'ページ一覧' : '目次'
-    if (!again || isPdf) {
+    if (!again || isPdf || isImage) {
       review?.destroy()
       review = undefined
       shown = null
@@ -210,7 +213,7 @@ export function initNotePreview(opts: {
       p.textContent = '読み込み中…'
       body.replaceChildren(p)
     }
-    if (isPdf) {
+    if (isPdf || isImage) {
       const controller = new AbortController()
       pdf = controller
       tocList.replaceChildren()
@@ -222,10 +225,14 @@ export function initNotePreview(opts: {
         review = undefined
         tocBtn.hidden = tocList.hidden = true
         tocList.replaceChildren()
-        message({ kind: 'error', message: '開けない PDF です（パスワード付き・壊れている）', retry: true })
+        message({
+          kind: 'error',
+          message: isImage ? '画像を開けませんでした' : '開けない PDF です（パスワード付き・壊れている）',
+          retry: true,
+        })
         reloadBtn.hidden = false
       }
-      const response = await fetch('/kohako/api/v1/notes/pdf', {
+      const response = await fetch(isImage ? '/kohako/api/v1/notes/image' : '/kohako/api/v1/notes/pdf', {
         method: 'POST',
         cache: 'no-store',
         redirect: 'manual',
@@ -239,15 +246,38 @@ export function initNotePreview(opts: {
         const status = response?.type === 'opaqueredirect' ? 401 : response?.status
         const error = previewView(status ?? 0, null)
         if (error.kind === 'error') {
-          message({ ...error, message: error.message.replace('ノート', 'PDF') })
+          message({
+            ...error,
+            message:
+              isImage && status === 404
+                ? '画像が見つからないか、形式が違うか、5 MiB を超えているため表示できません'
+                : error.message.replace('ノート', isImage ? '画像' : 'PDF'),
+          })
           reloadBtn.hidden = !error.retry
         }
         return
       }
       try {
+        if (isImage) {
+          const blob = await response.blob()
+          if (mine !== seq) return
+          const img = new Image()
+          img.alt = titleEl.textContent ?? path
+          const url = URL.createObjectURL(blob)
+          controller.signal.addEventListener('abort', () => URL.revokeObjectURL(url), { once: true })
+          img.src = url
+          await img.decode()
+          if (mine !== seq) return
+          body.replaceChildren(img)
+          body.scrollTop = scrollTo ?? 0
+          reloadBtn.hidden = false
+          opts.onRead?.(path)
+          return
+        }
         const [bytes, { drawPdf }] = await Promise.all([response.arrayBuffer(), import('./pdfpreview')])
         const reader = await drawPdf(bytes, body, tocList, tocBtn, controller.signal, fail)
         if (mine !== seq) return
+        if (reader && !controller.signal.aborted) opts.onRead?.(path)
         const version = response.headers.get('x-note-version')
         if (reader && version && !controller.signal.aborted && !/^Reviews\//i.test(path))
           review = reviews(panel, body, path, version, opts.call, reader)
@@ -293,6 +323,7 @@ export function initNotePreview(opts: {
       text: v.note.text,
     }
     freshUpdate()
+    opts.onRead?.(path)
     opts.onNote?.(path)
     if (!/^Reviews\//i.test(path)) review = reviews(panel, body, path, v.note.version, opts.call)
   }
@@ -317,7 +348,7 @@ export function initNotePreview(opts: {
       window.clearInterval(tick)
       tick = window.setInterval(freshUpdate, 30000)
     }
-    opts.onNote?.(/\.pdf$/i.test(path) ? undefined : path)
+    opts.onNote?.(/\.md$/i.test(path) ? path : undefined)
     void load(path, scrollTo)
     panel.focus({ preventScroll: true })
   }
@@ -385,12 +416,26 @@ export function initNotePreview(opts: {
   const status = async () => {
     const r = await opts.call('notes/status').catch(() => ({ status: 0, data: null }))
     if (setNoteHome(r.status === 200 && r.data?.enabled === true)) refreshNoteLinks(document)
+    const scope = r.data?.files
+    opts.onEnabled?.(
+      r.status === 200 && r.data?.enabled === true && (scope === 'owner' || scope === 'fixture') ? scope : undefined,
+    )
     opts.onChat?.(r.status === 200 && r.data?.chat === true)
   }
   void status()
   sync()
   return {
     sync,
+    selectFile: (path: string, go: () => void) => {
+      if (path === openPath) {
+        void load(path, undefined, true)
+        return
+      }
+      if (review && !review.discard()) return
+      review?.destroy()
+      review = undefined
+      go()
+    },
     isOpen: () => !panel.hidden,
     scrollTop: () => body.scrollTop,
     focus: () => panel.focus({ preventScroll: true }),
