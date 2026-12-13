@@ -127,10 +127,14 @@ export async function drawPdf(
     { root: body },
   )
   for (const section of body.children) observer.observe(section)
-  let width = body.clientWidth
+  const contentWidth = () => {
+    const style = getComputedStyle(body)
+    return body.clientWidth - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight)
+  }
+  let width = contentWidth()
   resize = new ResizeObserver(() => {
-    if (signal.aborted || width === body.clientWidth) return
-    width = body.clientWidth
+    if (signal.aborted || width === contentWidth()) return
+    width = contentWidth()
     for (const cancel of active.values()) cancel()
     active.clear()
     update()

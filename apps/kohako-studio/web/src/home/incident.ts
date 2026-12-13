@@ -1,3 +1,4 @@
+import { attachPreviewWide } from './previewWide'
 import { must } from '../must'
 import { freshness } from './board'
 import { LinkNav } from './linknav'
@@ -140,6 +141,7 @@ export function initIncidents(opts: { call: Call; now?: () => number; close: () 
     backBtn = el('incident-back') as HTMLButtonElement,
     obsidianBtn = el('incident-obsidian') as HTMLAnchorElement,
     live = el('incident-live')
+  attachPreviewWide(el('incident-wide') as HTMLButtonElement, panel, detailBody, 'incident-wide')
   const nav = new LinkNav(history)
   let items: IncidentRow[] | null = null,
     unreadable: string[] = [],
