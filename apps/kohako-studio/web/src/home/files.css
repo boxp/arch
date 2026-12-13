@@ -1,6 +1,6 @@
 .ico-files{--i:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M3 5h7l2 3h9v12H3zM3 11h18'/%3E%3C/svg%3E")}
 #files{flex-direction:row;overflow:hidden;background:#faf8fe}
-.files-pane{display:flex;flex-direction:column;gap:8px;padding:14px;box-sizing:border-box;width:clamp(280px,30vw,420px);background:#fff;border-right:1px solid var(--hair);min-width:0}
+.files-pane{display:flex;flex-direction:column;gap:8px;padding:14px;box-sizing:border-box;width:min(320px,39vw);background:#fff;border-right:1px solid var(--hair);min-width:0}
 .files-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 #files-fresh,#files-place{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.8rem;color:var(--muted)}
 #files-filter{border:1px solid var(--hair);background:#f7f4fb;padding:10px;border-radius:12px;min-width:0;font:inherit}
@@ -18,7 +18,7 @@
 body.note-open .files-hint{display:none}
 #note-preview-body>img{display:block;width:100%;height:auto}
 @media(min-width:721px){
- body:has(#files:not([hidden])) .note-preview:not(.preview-wide):not(.consult-open){width:calc(100vw - clamp(280px,30vw,420px) - 30px)}
+ body:has(#files:not([hidden])) .note-preview:not(.preview-wide):not(.consult-open){width:calc(100vw - min(320px,39vw) - 30px)}
 }
 @media(max-width:720px){
  .files-pane{width:100%;padding:10px 12px calc(10px + env(safe-area-inset-bottom))}

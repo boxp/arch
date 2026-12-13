@@ -92,7 +92,19 @@ export function initFiles(
     preview.selectFile(path, () => {
       origin = b
       selected = path
-      nav.file(fileUrl(path), () => window.dispatchEvent(new HashChangeEvent('hashchange')))
+      nav.file(
+        fileUrl(path),
+        (resume) => {
+          window.addEventListener(
+            'popstate',
+            () => {
+              if (location.hash === '#files') resume()
+            },
+            { once: true, capture: true },
+          )
+        },
+        () => window.dispatchEvent(new HashChangeEvent('hashchange')),
+      )
     })
   }
   function historyRows() {
@@ -100,11 +112,13 @@ export function initFiles(
     box.replaceChildren()
     for (const path of paths) {
       const b = document.createElement('button')
+      b.dataset.path = path
       b.textContent = path
       b.onclick = () => select(path, b)
       box.append(b)
     }
-    el('recent').hidden = !paths.length
+    el('clear').hidden = !paths.length
+    if (!paths.length) box.textContent = 'まだありません'
   }
   function save(next: string[]) {
     paths = next
@@ -257,9 +271,16 @@ export function initFiles(
     render()
   }
   el('reload').onclick = () => {
-    const expanded = rows().filter((b) => b.getAttribute('aria-expanded') === 'true')
+    const expanded = [...open].filter((path) => {
+      let parent = path
+      while (parent.includes('/')) {
+        parent = parent.slice(0, parent.lastIndexOf('/'))
+        if (!open.has(parent)) return false
+      }
+      return true
+    })
     void read('')
-    for (const b of expanded) void read(b.dataset.path ?? '')
+    for (const path of expanded) void read(path)
   }
   function sync() {
     const root = location.hash === '#files'
@@ -278,7 +299,9 @@ export function initFiles(
     }
     mark()
     if (root && selected) {
-      const target = origin?.isConnected ? origin : rows().find((b) => b.dataset.path === selected)
+      const target = origin?.isConnected
+        ? origin
+        : [...rows(), ...el('history').querySelectorAll<HTMLElement>('button')].find((b) => b.dataset.path === selected)
       ;(target ?? filter).focus({ preventScroll: true })
       selected = ''
     }
@@ -307,6 +330,14 @@ export function initFiles(
       toggle()
     }
   }
+  document.getElementById('board-open')?.addEventListener('click', sync)
+  window.addEventListener('resize', () => {
+    if (!panel.hidden)
+      document.documentElement.style.setProperty(
+        '--board-top',
+        `${Math.round(document.querySelector('.top')?.getBoundingClientRect().bottom ?? 56) + 8}px`,
+      )
+  })
   window.addEventListener('hashchange', sync)
   window.addEventListener('popstate', sync)
   window.setInterval(fresh, 30000)

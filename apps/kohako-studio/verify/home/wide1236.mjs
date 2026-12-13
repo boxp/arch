@@ -87,7 +87,7 @@ try {
       hasTouch: width < 500, reducedMotion: 'reduce', serviceWorkers: 'block' })
     page.setDefaultTimeout(6000)
     const external = []
-    let reads = 0
+    let reads = 0, scope = "owner"
     await page.route('**/*', async route => {
       const req = route.request()
       const url = new URL(req.url())
@@ -126,7 +126,7 @@ try {
       if (api) return route.fulfill({ json: {
         me: { authenticated: true }, conversation: { enabled: true, stt: false },
         notifications: { items: [{ eventId: 'wide1236', source: 'task-board-report', title: '合成', body: link, receivedAt: now }], unread: 1 },
-        'notes/status': { enabled: true, chat: true, files: 'owner' },
+        'notes/status': { enabled: true, chat: true, files: scope },
         notes: { schema: 'kohako-note/v1', state: 'ok', fetchedAt: now, note: { path: 'Projects/sample.md', title: '合成', text, version: 'a'.repeat(64) } },
         board: { state: 'ok', fetchedAt: now, board, writable: true },
         ['board/tickets/' + id]: { state: 'ok', fetchedAt: now, ticket },
@@ -184,6 +184,9 @@ try {
     const position = () => page.locator('#files-tree').evaluate(el => el.scrollTop)
     const top = await position()
     assert(top > 0)
+    await page.getByRole('button', { name: 'コメント', exact: true }).first().click()
+    await page.locator('.rv-panel').getByRole('button', { name: '欄を閉じる' }).click()
+    assert.equal(await position(), top)
     if (width > 720) {
       await page.click('#note-preview-wide')
       await page.click('#note-preview-wide')
@@ -212,6 +215,24 @@ try {
     await page.click('#board-ticket-back')
     await page.waitForURL(url => url.hash === '#files')
     await row('design.md').waitFor()
+    await page.fill('#files-filter', 'DESIGN')
+    await page.click('#files-close')
+    await page.click('#files-open')
+    assert.equal(await page.inputValue('#files-filter'), 'DESIGN')
+    await row('design.md').waitFor()
+    await page.click('#board-open')
+    assert.equal(await page.isVisible('#files'), false)
+    await page.click('#files-open')
+    assert.equal(await page.isVisible('#board'), false)
+    // 同じ端末でも検証用の身元には本人の履歴を出さない。
+    await row('design.md').click()
+    await page.waitForSelector('.np-md')
+    await page.click('#note-preview-close')
+    await page.waitForURL(url => url.hash === '#files')
+    scope = 'fixture'
+    await page.reload()
+    await page.waitForSelector('#files-tree [role=treeitem]')
+    assert.equal(await page.locator('#files-history button').count(), 0)
     console.log('資料 OK', width, top)
     assert.deepEqual(external, [])
     await page.close()

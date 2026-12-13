@@ -74,25 +74,17 @@ export class LinkNav {
     )
   }
   /** 木からの選び直しは同じ履歴枠を使う。本文リンクの下からなら木まで戻って積み直す。 */
-  file(url: string, sync?: () => void): void {
+  file(url: string, afterReturn: (resume: () => void) => void, sync: () => void): void {
     const depth = this.depth()
     if (depth > 1) {
-      if (sync) {
-        window.addEventListener(
-          'popstate',
-          () => {
-            if (location.hash === '#files') this.file(url, sync)
-          },
-          { once: true, capture: true },
-        )
-        this.closeAll()
-        return
-      }
+      afterReturn(() => this.file(url, afterReturn, sync))
       this.closeAll()
+      return
     }
-    if (depth === 1) this.h.replaceState({ kohakoLink: 1, back: backLabel({ kind: 'files' }), files: true }, '', url)
-    else this.h.pushState({ kohakoLink: 1, back: backLabel({ kind: 'files' }), files: true }, '', url)
-    sync?.()
+    const state = { kohakoLink: 1, back: backLabel({ kind: 'files' }), files: true }
+    if (depth === 1) this.h.replaceState(state, '', url)
+    else this.h.pushState(state, '', url)
+    sync()
   }
   /** `‹ 〇〇へ戻る`（ブラウザーの戻ると同じ）。 */
   back(): void {

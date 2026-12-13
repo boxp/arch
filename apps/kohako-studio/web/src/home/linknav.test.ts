@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { backLabel, type HistoryLike, LinkNav, ticketPlace } from './linknav'
 import type { BoardColumn } from './board'
@@ -176,7 +177,6 @@ describe('盤の外の票の場所', () => {
   })
 })
 
-import { readFileSync } from 'node:fs'
 it('資料の行選択は置換、文中リンクは積む（Lean 5操作）', () => {
   const traces = readFileSync(new URL('./files1238/traces.txt', import.meta.url), 'utf8')
     .trim()
@@ -188,7 +188,16 @@ it('資料の行選択は置換、文中リンクは積む（Lean 5操作）', (
       nav = new LinkNav(h)
     for (const op of ops) {
       if (op === 'T') {
-        nav.file('#note/a.md')
+        nav.file(
+          '#note/a.md',
+          (resume) => {
+            h.onPop = () => {
+              h.onPop = () => {}
+              resume()
+            }
+          },
+          () => {},
+        )
         expect(nav.backText()).toBe('資料へ戻る')
       } else if (op === 'L') nav.follow('#note/b.md', { kind: 'note' }, { drawer: null, scroll: 0 })
       else if (op === 'B') nav.back()
