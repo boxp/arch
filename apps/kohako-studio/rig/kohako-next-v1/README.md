@@ -89,3 +89,5 @@ GRADLE_CACHE=/path/to/gradle-cache \
 ## 家・Studio での表示
 
 p2lrt はリポジトリに入れない（方針 BOXP-1177 §9: 素材・モデルは本人限定で外部に出さない。このリポジトリは公開）。手元で確かめるときだけ `OUT/out/kohako-next-v1.p2lrt` を `web/public/kohako/live2d/kohako/` に写す（`.gitignore` で追跡しない）。本人限定の配り方は段4 の比較環境（Cloudflare Access の候補パス）で作る。`rigModels` に `candidate`・`fullBody: true` で登録している（`LATEST_MODEL_ID` は `kohako-full-v11r` のまま）。`?model=kohako-next-v1` を付けたときだけ読まれる。全身の枠・`?frame=upper`・2 倍描画はモデルの設定 `fullBody` で決める（仕様: vault `Projects/kohako-openamika-ui/nextgen/rig-model-registry-spec.md`）。演技層は v11r 専用の道を通らないので、v11r 用の補修は掛からない。
+
+例外（BOXP-1222、本人承認 2026-12-13・仕様 R6a）: 凍結した rig-draft18 の `kohako-next-v1.p2lrt`（sha256 `72fc1214…`）1 ファイルだけを、本人がブラウザで確かめるプレビュー用に `web/public/kohako/live2d/kohako/` に入れている。中身は `ci/private-models-allowed.sha256` で固定し、違う中身・別の次世代ファイル（目印色の版・部品画像・レイアウト・動画など）は `ci/private-models-guard.sh` で止まる。開き方: `/kohako/live2d.html?model=kohako-next-v1&acting=1`（表情・動作のボタン）、`/kohako/home.html?model=kohako-next-v1`（家の演技）。どちらも家・Studio と同じ Cloudflare Access の内側。既定（`LATEST_MODEL_ID` = v11r）と選択欄は変えていない。

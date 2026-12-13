@@ -4,3 +4,5 @@
 **/.mutator/
 # BOXP-1179: 次世代モデルは本人限定（方針 BOXP-1177 §9）。公開リポジトリに入れない。手元の確認用に置いても追跡しない
 web/public/kohako/live2d/kohako/kohako-next-*.p2lrt
+# BOXP-1222 (R6a): 凍結版 rig-draft18 だけ本人承認でプレビュー用に公開する。sha256 は ci/private-models-allowed.sha256 で固定
+!web/public/kohako/live2d/kohako/kohako-next-v1.p2lrt

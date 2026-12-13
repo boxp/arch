@@ -396,4 +396,10 @@ describe('全身モデルの判定をモデルの設定で持つ（BOXP-1179 段
     expect(normal).toContain('sample')
     expect(selectorRigModels('kohako-next-v1').map((m) => m.id)).toContain('kohako-next-v1')
   })
+
+  it('凍結版プレビュー: kohako-next-v1 のファイルだけ配備に入り、既定は v11r のまま（R6a、BOXP-1222）', () => {
+    expect(existsSync(resolve('public/kohako/live2d/sample', modelFor('?model=kohako-next-v1').rig))).toBe(true)
+    expect(modelFor('').id).toBe('kohako-full-v11r')
+    expect(existsSync(resolve('public/kohako/live2d/kohako/kohako-next-v1-marker.p2lrt'))).toBe(false)
+  })
 })
