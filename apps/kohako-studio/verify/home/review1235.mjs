@@ -19,7 +19,6 @@ let requests = [
 const pdfPage = await browser.newPage()
 await pdfPage.setContent('<h1>Synthetic document</h1><p>Sample page</p>')
 const pdfBytes = await pdfPage.pdf()
-await pdfPage.close()
 const page = await browser.newPage({
   viewport: { width: Number(process.env.WIDTH || 390), height: 844 },
   serviceWorkers: 'block',
@@ -62,6 +61,8 @@ await page.route('**/*', async (route) => {
     calls.push(data)
     if (data.op === 'preview')
       return route.fulfill({ json: { id: 5, digest: 'digest', text: '依頼全文\n資料の文: 引用' } })
+    if (data.op === 'send' && data.mode === 'consult')
+      return route.fulfill({ json: { result: 'applied' } })
     if (data.op === 'send') {
       requests = [{ id: 5, phase: 'pending', text: '依頼全文\n資料の文: 引用', digest: 'digest', mode: data.mode }]
       return route.fulfill({ status: 503, json: { error: 'unavailable' } })
@@ -193,10 +194,15 @@ try {
   await click('コメント')
   await click('下書き 1 件をまとめて頼む…')
   assert.equal(await page.getByLabel('票番号').inputValue(), 'BOXP-1235')
+  await page.getByText(/相談だけでは票を動かしません/).waitFor()
+  await page.getByLabel('ひとこと', { exact: true }).fill('レビューしたので差し戻してください')
   await page.getByLabel('票番号').fill('')
   await click('渡る文を確認')
   assert.equal(calls.at(-1).ticket, '')
-  await page.keyboard.press('Escape')
+  await click('この内容で頼む')
+  await page.getByText(/コハコの会話に届きました/).waitFor()
+  assert.equal(calls.at(-1).mode, 'consult')
+  assert.equal(calls.at(-1).message, 'レビューしたので差し戻してください')
   console.log('Markdown/PDF・番号補完・コメント指定・中止・全文確認・未達再送・取消・送信中照合 OK')
 } finally {
   await browser.close()

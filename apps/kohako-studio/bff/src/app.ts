@@ -1,4 +1,4 @@
-import { reviewDelivery } from './review-delivery.js'
+import { reviewDelivery, reviewFollowup } from './review-delivery.js'
 import { type PdfResult, pdfPathOk, syntheticPdf } from './pdf.js'
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { type Notes, notePathOk, syntheticNote } from './notes.js'
@@ -1264,7 +1264,7 @@ export function createApp(opts: {
           : conv.submit(
               input,
               principal === 'owner' && input.kind === 'text'
-                ? turnInstructions + ownerTaskInstructions
+                ? turnInstructions + (input.views ? reviewFollowup : '') + ownerTaskInstructions
                 : turnInstructions,
             )
       // 受け付けなかった（busy・内容違い）なら置いた Even 保留を外す（Hermes へは送っていない。重なった要求が残れば任せる）。

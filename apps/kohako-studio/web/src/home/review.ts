@@ -626,7 +626,16 @@ export function reviews(
     message.placeholder = 'ひとこと（任意）'
     message.setAttribute('aria-label', 'ひとこと')
     const next = button('渡る文を確認', () => void preview(), 'rv-save')
-    form.append(mode, choices, ticket, message, error, next, button('やめる', closeDialog))
+    form.append(
+      mode,
+      choices,
+      ticket,
+      message,
+      elem('p', '相談だけでは票を動かしません。ひとことや後の会話で明示すれば、コハコに差し戻しを頼めます。'),
+      error,
+      next,
+      button('やめる', closeDialog),
+    )
     box.append(form)
     async function preview() {
       if (busy) return
@@ -689,7 +698,7 @@ export function reviews(
             closeDialog()
             await refresh(
               result.status === 200 && result.data?.result === 'applied'
-                ? '依頼しました。'
+                ? 'コハコの会話に届きました。担当への依頼結果は会話で確認してください。'
                 : requestError(items.length, result.data?.error),
             )
           } catch {
