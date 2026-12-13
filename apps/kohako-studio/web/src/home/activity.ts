@@ -8,6 +8,7 @@ type Tool = {
   status: 'running' | 'done' | 'failed' | 'interrupted' | 'unconfirmed'
   startedAt: number
   durationMs?: number
+  durationSource?: 'execution' | 'events'
   runningMs?: number
   startMissing?: true
   result?: string
@@ -149,6 +150,9 @@ export function validateActivity(value: unknown): Activity | null {
         ...(typeof s.detail === 'string' ? { detail: s.detail } : {}),
         ...(typeof s.result === 'string' ? { result: s.result } : {}),
         ...(typeof s.durationMs === 'number' ? { durationMs: s.durationMs } : {}),
+        ...(s.durationSource === 'execution' || s.durationSource === 'events'
+          ? { durationSource: s.durationSource }
+          : {}),
         ...(typeof s.runningMs === 'number' ? { runningMs: s.runningMs } : {}),
         ...(s.startMissing === true ? { startMissing: true as const } : {}),
         ...(s.argsState === 'full' || s.argsState === 'preview' ? { argsState: s.argsState } : {}),
@@ -261,13 +265,14 @@ export function formatDuration(ms: number): string {
   return `${Math.floor(seconds / 60)}分${String(Math.floor(seconds % 60)).padStart(2, '0')}秒`
 }
 export function activityTime(s: Tool): string {
-  return s.status === 'running'
-    ? ''
-    : s.durationMs === undefined
-      ? s.startMissing
-        ? '時間不明（開始記録なし）'
-        : '時間不明'
-      : formatDuration(s.durationMs)
+  if (s.startMissing) return '時間不明（開始記録なし）'
+  if (s.status === 'running') return s.runningMs ? runningTime(s.runningMs) : '時間不明'
+  if (!s.durationMs) return '時間不明'
+  const label = s.durationSource === 'execution' ? '実行 ' : s.durationSource === 'events' ? '通知間隔 ' : ''
+  return label + formatDuration(s.durationMs)
+}
+function runningTime(ms: number) {
+  return ms > 0 && ms <= 86400000 ? `開始通知から ${formatDuration(ms)}` : '時間不明'
 }
 let rootNode: HTMLElement | undefined,
   last = '',
@@ -386,7 +391,7 @@ export function tickActivity() {
   if (!rootNode) return
   rootNode.querySelectorAll<HTMLElement>('[data-running-id]').forEach((el) => {
     const at = seen.get(must(el.dataset.runningId))
-    if (at !== undefined) el.textContent = formatDuration(at.runningMs + Math.max(0, Date.now() - at.at))
+    if (at !== undefined) el.textContent = runningTime(at.runningMs + Math.max(0, Date.now() - at.at))
   })
 }
 export function renderActivity(
@@ -515,7 +520,7 @@ export function renderActivity(
         li.append(make('code', 'activity-tool', name))
       }
       const time = make('span', 'activity-time', activityTime(s))
-      if (s.status === 'running' && s.runningMs !== undefined) time.dataset.runningId = s.id
+      if (s.status === 'running' && !s.startMissing && s.runningMs) time.dataset.runningId = s.id
       li.append(time)
       if (s.detail) li.append(make('span', 'activity-detail', s.detail))
       if (s.result) li.append(make('span', 'activity-result', s.result))

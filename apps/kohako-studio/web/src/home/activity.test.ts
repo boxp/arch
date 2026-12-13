@@ -50,6 +50,15 @@ describe('activity', () => {
     if (step.kind === 'tool') expect(activityTime(step)).toBe('時間不明（開始記録なし）')
     const other = make({}).steps[0]
     if (other.kind === 'tool') expect(activityTime(other)).toBe('時間不明')
+    for (const [fields, label] of [
+      [{ durationMs: 800, durationSource: 'execution' }, '実行 0.8秒'],
+      [{ durationMs: 2000, durationSource: 'events' }, '通知間隔 2.0秒'],
+      [{ durationMs: 0 }, '時間不明'],
+      [{ status: 'running' }, '時間不明'],
+    ] as const) {
+      const item = make(fields).steps[0]
+      expect(item.kind === 'tool' && activityTime(item)).toBe(label)
+    }
     expect(formatDuration(0)).toBe('0.1秒未満')
   })
   it('道具名と橋渡しの表示を示す', () => {
