@@ -25,12 +25,22 @@ function button(label: string, action: () => void, cls = 'secondary') {
   b.onclick = action
   return b
 }
-function place(a: Anchor, p?: Position) {
+export function place(a: Anchor, p?: Position) {
   if (a.kind === 'md')
     return a.index === undefined ? 'ノート全体' : `${a.section || '本文'}・${a.selection ? '選択文' : '段落など'}`
   const n = p?.index ?? a.index
   return `${(n !== a.index ? `${a.index} → ` : '') + n} ページ${(p ?? a).x === undefined ? '' : '・印の所'}`
 }
+export function hasPin(pdf: boolean, p: Position) {
+  return !pdf || (p.x !== undefined && p.y !== undefined)
+}
+
+export function jumpTo(body: HTMLElement, target: HTMLElement, pin?: HTMLElement) {
+  const destination = pin ?? target
+  body.scrollTop += destination.getBoundingClientRect().top - body.getBoundingClientRect().top - 24
+  pin?.focus({ preventScroll: true })
+}
+
 const labels = {
   M1: '',
   M2: '位置を引き継ぎました',
@@ -317,24 +327,25 @@ export function reviews(
           if (editing?.id !== row.id || discard()) void write({ op: 'review-state', state }, row)
         })
       if (t) {
-        const pin = marker(
-          t,
-          id,
-          () => {
-            show()
-            card.scrollIntoView({ block: 'nearest' })
-            card.focus({ preventScroll: true })
-          },
-          'rv-pin',
-        )
-        if (pdf) {
-          pin.style.left = `${(p.x ?? 0) * 100}%`
-          pin.style.top = `${(p.y ?? 0) * 100}%`
+        const pin = hasPin(pdf, p)
+          ? marker(
+              t,
+              id,
+              () => {
+                show()
+                card.scrollIntoView({ block: 'nearest' })
+                card.focus({ preventScroll: true })
+              },
+              'rv-pin',
+            )
+          : undefined
+        if (pdf && pin && p.x !== undefined && p.y !== undefined) {
+          pin.style.left = `${p.x * 100}%`
+          pin.style.top = `${p.y * 100}%`
         }
         actions.append(
           button(p.rule === 'P4' ? `今の ${p.index} ページを見る` : 'その所へ', () => {
-            body.scrollTop += pin.getBoundingClientRect().top - body.getBoundingClientRect().top - 24
-            pin.focus({ preventScroll: true })
+            jumpTo(body, t.node, pin)
           }),
         )
       }

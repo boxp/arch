@@ -97,6 +97,24 @@ try{
  await click(pdf,'下書きに保存')
  await pdf.getByText('印の所',{exact:true}).waitFor()
  assert(rows[0].anchor.x>0&&rows[0].anchor.y>0&&rows[0].anchor.index===1)
- console.log('PDFの印 OK')
+ await pdf.waitForSelector('.rv-pin',{state:'attached'})
+ // 同じ合成PDFに対し、以前の版で保存したアンカーを返す。
+ const a=rows[0].anchor
+ a.sha='0'.repeat(64)
+ a.hash='1'.repeat(64)
+ if(a.near){
+ await pdf.reload()
+ await click(pdf,'コメント')
+ await pdf.getByText(/印は外しています/).waitFor()
+ assert.equal(await pdf.locator('.rv-pin').count(),0)
+ await click(pdf,'その所へ')
+ }
+ a.near='以前の版だけの文字列1234'
+ await pdf.reload()
+ await click(pdf,'コメント')
+ await pdf.getByText(/元のページは書き換わりました/).waitFor()
+ assert.equal(await pdf.locator('.rv-pin').count(),0)
+ await click(pdf,'今の 1 ページを見る')
+ console.log('PDFの印と改版後のページ移動 OK')
  }
 }finally{await browser.close()}
