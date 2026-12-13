@@ -68,6 +68,63 @@ sys.exit(int(os.environ.get("CHILD_EXIT", "0")))
         self.assertNotEqual(self.call('run'), 0)
         del self.env['CODEX_TASK_BOARD_MODEL']
         self.assertNotEqual(self.call('verify'), 0)
+    # BOXP-1221 (vault Projects/task-board-delegation-model/spec.md): only a coding
+    # delegation that asks for the Sol route runs on gpt-6.3-astra.
+    def run_kind(self, requested, *args):
+        args_file = Path(self.tmp.name) / 'args.json'
+        self.env['TEST_ARGUMENTS_FILE'] = str(args_file)
+        if requested is None:
+            self.env.pop('CODEX_TASK_BOARD_MODEL', None)
+        else:
+            self.env['CODEX_TASK_BOARD_MODEL'] = requested
+        code = self.call(*args)
+        launched = json.loads(args_file.read_text()) if args_file.exists() else None
+        evidence = json.loads(Path(self.env['TASK_BOARD_DELEGATION_EVIDENCE']).read_text())
+        self.env.pop('CODEX_TASK_BOARD_MODEL', None)
+        return code, launched, evidence
+    def launched_model(self, args):
+        return args[args.index('--model') + 1]
+    def test_coding_sol_delegation_runs_on_astra(self):
+        code, args, evidence = self.run_kind('gpt-6.2-sol', 'run', 'coding')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.launched_model(args), 'gpt-6.3-astra')
+        self.assertNotIn('model_reasoning_effort', ' '.join(args))
+        self.assertEqual((evidence['task'], evidence['requested'], evidence['model']),
+                         ('coding', 'gpt-6.2-sol', 'gpt-6.3-astra'))
+        self.assertEqual(self.call('verify'), 0)
+    def test_non_coding_sol_delegation_stays_on_sol(self):
+        code, args, evidence = self.run_kind('gpt-6.2-sol', 'run')
+        self.assertEqual(code, 0)
+        self.assertEqual(self.launched_model(args), 'gpt-6.2-sol')
+        self.assertEqual((evidence['task'], evidence['requested'], evidence['model']),
+                         ('other', 'gpt-6.2-sol', 'gpt-6.2-sol'))
+        self.assertEqual(self.call('verify'), 0)
+    def test_default_delegation_stays_on_terra_for_both_kinds(self):
+        for args in (['run', 'coding'], ['run']):
+            Path(self.env['TASK_BOARD_DELEGATION_EVIDENCE']).unlink(missing_ok=True)
+            code, launched, evidence = self.run_kind(None, *args)
+            self.assertEqual(code, 0)
+            self.assertEqual(self.launched_model(launched), 'gpt-6.1-terra')
+            self.assertEqual((evidence['requested'], evidence['model']), (None, 'gpt-6.1-terra'))
+            self.assertEqual(self.call('verify'), 0)
+    def test_explicit_astra_delegation_is_not_accepted_without_override(self):
+        code, args, evidence = self.run_kind('gpt-6.3-astra', 'run')
+        self.assertEqual(self.launched_model(args), 'gpt-6.3-astra')
+        self.assertNotEqual(self.call('verify'), 0)
+    def test_astra_evidence_without_coding_sol_request_is_rejected(self):
+        code, args, evidence = self.run_kind('gpt-6.2-sol', 'run', 'coding')
+        self.assertEqual(code, 0)
+        evidence['task'] = 'other'
+        Path(self.env['TASK_BOARD_DELEGATION_EVIDENCE']).write_text(json.dumps(evidence))
+        self.assertNotEqual(self.call('verify'), 0)
+    def test_coding_sol_delegation_with_sol_session_is_rejected(self):
+        self.env['ACTUAL_MODEL'] = 'gpt-6.2-sol'
+        code, args, evidence = self.run_kind('gpt-6.2-sol', 'run', 'coding')
+        self.assertNotEqual(code, 0)
+        self.assertNotEqual(self.call('verify'), 0)
+    def test_unknown_run_kind_is_refused_without_using_the_attempt(self):
+        self.assertEqual(self.call('run', 'other'), 2)
+        self.assertFalse(Path(self.env['TASK_BOARD_DELEGATION_EVIDENCE']).exists())
     def test_sandbox_add_dirs(self):
         args_file = Path(self.tmp.name) / 'args.json'
         self.env.update(CODEX_TASK_BOARD_BYPASS_APPROVALS='false',

@@ -21,6 +21,12 @@ def evidence_path():
 # assignee->model; rollback target is gpt-6.1-sol.
 SOL_MODEL = 'gpt-6.2-sol'
 
+# BOXP-1221 (vault Projects/task-board-delegation-model/spec.md): a coding
+# delegation (`delegate.py run coding`) that asks for the Sol route runs on
+# gpt-6.3-astra instead. Non-coding delegations (`run`), the default route and
+# the direct codex-sol / codex-full assignees keep their models.
+CODING_SOL_MODEL = 'gpt-6.3-astra'
+
 # BOXP-908: plugins the runner may enable for a delegated Codex child (vault spec
 # Projects/task-board-agent-plugins/spec.md, "Codex 経路" rule 9). The runner puts
 # the pinned official pstack tree in the Codex cache under its own namespace.
@@ -42,11 +48,22 @@ def codex_plugins(value):
             ids.append(item)
     return ids
 
-def model():
-    return os.environ.get('CODEX_TASK_BOARD_MODEL') or 'gpt-6.1-terra'
+def requested_model():
+    return os.environ.get('CODEX_TASK_BOARD_MODEL') or None
 
-def accepted_models():
-    return {model(), SOL_MODEL}
+def model():
+    return requested_model() or 'gpt-6.1-terra'
+
+def launch_model(task):
+    if task == 'coding' and requested_model() == SOL_MODEL:
+        return CODING_SOL_MODEL
+    return model()
+
+def accepted_models(data):
+    models = {model(), SOL_MODEL}
+    if data.get('task') == 'coding' and data.get('requested') == SOL_MODEL:
+        models.add(CODING_SOL_MODEL)
+    return models
 
 def session_model(thread):
     if not isinstance(thread, str) or not __import__('re').fullmatch(r'[0-9a-fA-F-]{36}', thread):
@@ -84,7 +101,7 @@ def verify():
         if data.get('kind') == 'exempt':
             return data.get('reason') in REASONS
         return (data.get('kind') == 'delegated' and data.get('exit') == 0
-                and data.get('completed') is True and data.get('model') in accepted_models()
+                and data.get('completed') is True and data.get('model') in accepted_models(data)
                 and all(m == data.get('model') for m in (session_model(data.get('thread')) or [None])))
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -93,9 +110,11 @@ def main():
     args = sys.argv[1:]
     if args == ['verify']:
         return 0 if verify() else 1
-    if args != ['run'] and not (len(args) == 2 and args[0] == 'exempt' and args[1] in REASONS):
-        print('usage: delegate.py run | exempt <reason> | verify', file=sys.stderr)
+    if args not in (['run'], ['run', 'coding']) and not (len(args) == 2 and args[0] == 'exempt' and args[1] in REASONS):
+        print('usage: delegate.py run [coding] | exempt <reason> | verify', file=sys.stderr)
         return 2
+    task = 'coding' if args == ['run', 'coding'] else 'other'
+    requested, launched = requested_model(), launch_model(task)
     # Atomically reserve the only attempt; failures cannot be replaced by exemptions.
     try:
         with evidence_path().open('x') as f:
@@ -156,7 +175,7 @@ def main():
             permissions = ['--sandbox', env.get('CODEX_TASK_BOARD_SANDBOX', 'workspace-write')]
             for directory in add_dirs:
                 permissions.extend(['--add-dir', directory])
-        child = subprocess.Popen(['codex', 'exec', '--json', '--model', model(),
+        child = subprocess.Popen(['codex', 'exec', '--json', '--model', launched,
                                   '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"',
                                   *permissions, *plugin_args, '--skip-git-repo-check', '-'],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -183,7 +202,8 @@ def main():
         if event.get('type') in ('turn.failed', 'error'):
             failed = True
     data = {'kind': 'delegated', 'thread': thread, 'exit': child.returncode,
-            'completed': completed and not failed, 'model': model(), 'plugins': plugins}
+            'completed': completed and not failed, 'model': launched, 'plugins': plugins,
+            'task': task, 'requested': requested}
     write(data)
     # Child output is delivered to the parent, but is never included in evidence.
     sys.stdout.write(stdout)
