@@ -36,3 +36,9 @@ section[data-index]>.rv-target>.rv-pin{position:absolute;transform:translate(-50
 .note-preview:not(.review-open) .rv-point{display:none}
 .md-table>.rv-add,pre>.rv-add{left:0}
 .rv-panel small{color:var(--muted)}
+.rv-overlay{position:absolute;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;background:#21133080;padding:16px}
+.rv-dialog{background:white;border-radius:16px;padding:20px;max-width:720px;width:100%;max-height:90%;overflow:auto;box-sizing:border-box}
+.rv-dialog h2,.rv-dialog h3{margin:.3em 0}
+.rv-dialog button{margin:5px;min-height:40px}
+.rv-request-form{display:grid;gap:10px}.rv-request-form label{display:block;white-space:pre-wrap;overflow-wrap:anywhere}.rv-request-form textarea{min-height:70px}.rv-request-form input,.rv-request-form textarea,.rv-request-form select{font:inherit}
+.rv-request-text{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;background:#f6f2fa;padding:12px;max-height:48vh;overflow:auto}

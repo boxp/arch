@@ -524,7 +524,7 @@
 
 (defn- review-entry? [path row]
   (and (pos-int? (:id row)) (pos-int? (:rev row))
-       (#{"draft" "resolved" "withdrawn"} (:state row))
+       (#{"draft" "resolved" "withdrawn" "requested"} (:state row))
        (string? (:text row)) (review-anchor? (:anchor row) path)
        (vector? (:ops row)) (every? string? (:ops row))))
 
@@ -535,7 +535,61 @@
    "このノートは家が書きます。コメントは資料であり、依頼ではありません。"
    ""])
 
-(defn review [lines {:keys [op op_id path text anchor id rev state]}]
+;; Only the BFF can issue these operations. Each attempt owns its claim until
+;; positive evidence of acceptance or definite rejection. No timeout unlocks it.
+(defn- delivery-valid? [{:keys [path action id mode items digest sha text attempt]}]
+  (let [hash? #(and (string? %) (re-matches #"[0-9a-f]{64}" %))]
+    (and (review-path? path) (pos-int? id) (hash? digest)
+         (case action
+           "record" (and (#{"consult" "fix"} mode) (hash? sha)
+                         (string? text) (<= 1 (alength (.getBytes text "UTF-8")) 48000)
+                         (vector? items) (<= 1 (count items) 30)
+                         (= (count items) (count (set (map :id items))))
+                         (every? #(and (pos-int? (:id %)) (pos-int? (:rev %))) items))
+           "cancel" true
+           ("claim" "mark" "release") (and (or (not= action "claim") (hash? sha))
+                                           (string? attempt) (re-matches #"[a-zA-Z0-9-]{8,64}" attempt))
+           false))))
+
+(defn- delivery [lines rows {:keys [action id mode items digest attempt sha] :as req}]
+  (let [requests (keep-indexed (fn [i l] (when (str/starts-with? l "R ")
+                                            [i (json/parse-string (subs l 2) true)])) lines)
+        [idx old] (first (filter #(= id (:id (second %))) requests))
+        selected (into {} (map (juxt :id :rev) (or (:items old) items)))
+        comments (into {} (map (fn [[_ row]] [(:id row) row]) rows))
+        change-rows (fn [f] (reduce (fn [ls [i row]]
+                                      (if (selected (:id row))
+                                        (assoc ls i (json/generate-string (f row))) ls)) lines rows))
+        render #(str "R " (json/generate-string %))
+        conflict {:result :conflict :reason "changed"}]
+    (if (= action "record")
+      (if (and (= id (inc (apply max 0 (map (comp :id second) requests))))
+               (every? (fn [[cid rev]] (let [row (comments cid)]
+                                          (and (= rev (:rev row)) (#{"draft" "requested"} (:state row))))) selected))
+        (let [request (assoc (select-keys req [:id :mode :items :text :digest :sha :ticket]) :phase "pending")
+              next-lines (change-rows #(cond-> (update % :rev inc)
+                                         (= mode "consult") (assoc :consult id)
+                                         (= mode "fix") (assoc :state "requested" :request id)))]
+          {:result :applied :lines (conj next-lines (str "## R-" id) "~~~text" (render request) "~~~" "")})
+        conflict)
+      (let [phase (case [(:phase old) action]
+                    ["pending" "claim"] (when (= sha (:sha old)) "sending")
+                    ["pending" "cancel"] "cancelled"
+                    ["sending" "release"] (when (= attempt (:attempt old)) "pending")
+                    ["sending" "mark"] (when (= attempt (:attempt old)) "sent")
+                    nil)]
+        (if (and phase (= digest (:digest old)))
+          (let [updated (cond-> (assoc old :phase phase)
+                          (= action "claim") (assoc :attempt attempt))
+                next-lines (if (= action "cancel")
+                             (change-rows #(cond-> %
+                                             (= id (:request %)) (-> (update :rev inc) (assoc :state "draft") (dissoc :request))
+                                             (= id (:consult %)) (-> (update :rev inc) (dissoc :consult))))
+                             lines)]
+            {:result :applied :lines (assoc next-lines idx (render updated))})
+          conflict)))))
+
+(defn review [lines {:keys [op op_id path text anchor id rev state] :as req}]
   ;; Keep the operation IDs in the same atomic write as the comment. A retry
   ;; after a crash between the note replacement and the ledger append is a no-op.
   (let [lines (vec lines)
@@ -548,7 +602,8 @@
         allowed? (and old (= rev (:rev old))
                       (if (= op "review-edit")
                         (= "draft" (:state old))
-                        (or (and (= "draft" (:state old)) (#{"resolved" "withdrawn"} state))
+                        (or (and (= "requested" (:state old)) (#{"resolved" "withdrawn"} state))
+                            (and (= "draft" (:state old)) (#{"resolved" "withdrawn"} state))
                             (and (#{"resolved" "withdrawn"} (:state old)) (= "draft" state)))))]
     (cond
       (or (not-every? #(review-entry? path %) entries)
@@ -557,6 +612,8 @@
                (or (not= (second lines) (second (review-header path)))
                    (not= (count entries) (count (filter #(str/starts-with? % "## C-") lines))))))
       {:result :held :reason "invalid_review"}
+
+      (= op "review-delivery") (delivery lines rows req)
 
       (some #(some #{op_id} (:ops %)) entries) {:result :applied}
 
@@ -574,7 +631,7 @@
       (let [row (cond-> (-> old (update :rev inc) (update :ops conj op_id))
                   (and (= op "review-edit") (not= anchor (:anchor old))) (assoc :at (str (java.time.Instant/now)))
                   (= op "review-edit") (assoc :text text :anchor anchor)
-                  (= op "review-state") (assoc :state state))]
+                  (= op "review-state") (-> (assoc :state state) (dissoc :request)))]
         {:result :applied :lines (assoc lines idx (json/generate-string row))}))))
 
 (defn validate
@@ -582,6 +639,7 @@
   [{:keys [op_id op lane line before ticket text field from to] :as req}]
   (cond
     (not (and (string? op_id) (re-matches #"[A-Za-z0-9_-]{8,64}" op_id))) (rejected "bad_op_id")
+    (= op "review-delivery") (when-not (delivery-valid? req) (rejected "bad_delivery"))
     (#{"review-add" "review-edit" "review-state"} op)
     (let [{:keys [path anchor id rev state]} req]
       (cond
@@ -711,7 +769,7 @@
 
 (defn- read-body
   "The body as a string, or ::too-large past max-body-bytes."
-  [body]
+  [body max-body-bytes]
   (if (nil? body)
     ""
     (let [buf (byte-array (inc max-body-bytes))
@@ -723,7 +781,10 @@
 
 (defn- run-op [{:keys [reorder! note!] :as env} {:keys [op lane line before ticket op_id text] :as req}]
   (case op
-    ("review-add" "review-edit" "review-state") ((:review! env) (:path req) (= op "review-add") (fn [lines] (review lines req)))
+    ("review-add" "review-edit" "review-state" "review-delivery")
+    ((:review! env) (:path req) (= op "review-add")
+     (when (and (= op "review-delivery") (#{"record" "claim"} (:action req))) (:sha req))
+     (fn [lines] (review lines req)))
     "reorder" (reorder! (ticket-id line) (fn [lines] (reorder lines {:lane lane :line line :before before})))
     "note" (note! ticket (note-text op_id text))
     "edit" ((:edit! env) ticket (fn [files] (edit files req)))
@@ -753,11 +814,12 @@
       (not= :post request-method) (respond 405 {:error "method_not_allowed"})
       (not (token-ok? token (get headers "authorization"))) (respond 401 {:error "unauthorized"})
       :else
-      (let [raw (read-body body)]
+      ;; The JSON escaping of a 48,000-byte request can exceed 64 KiB.
+      (let [raw (read-body body (if (= "record" (get headers "x-kohako-review")) 320000 max-body-bytes))]
         (if (= ::too-large raw)
           (respond 413 {:error "too_large"})
           (let [req (try (json/parse-string raw true) (catch Exception _ ::bad))]
-            (if-not (map? req)
+            (if-not (and (map? req) (or (= "review-delivery" (:op req)) (<= (alength (.getBytes raw "UTF-8")) max-body-bytes)))
               (respond 400 {:result "rejected" :reason "bad_json" :replayed false})
               (let [op-id (:op_id req)
                     invalid (validate req)]

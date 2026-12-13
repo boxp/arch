@@ -394,6 +394,7 @@ export function initInbox(
     line(detail, i.title).className = 'detail-title'
     const content = document.createElement('div')
     content.className = 'md'
+    if (i.ticketId && /^BOXP-\d{1,6}$/.test(i.ticketId)) content.dataset.reviewTicket = i.ticketId
     content.append(renderMarkdown(i.body))
     detail.append(content)
     line(detail, meta).className = 'detail-meta'

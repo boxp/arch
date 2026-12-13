@@ -328,3 +328,10 @@ test('BOXP-1074: an active Even AI request is not followed in the home conversat
     { op: 'follow', id: 'a1234567', kind: 'reply' },
   ])
 })
+
+test('資料依頼だけは長い原本パスのリンクも履歴に収める', () => {
+  const text = `資料のコメントの依頼 R-1: [[Projects/${'節/'.repeat(300)}原本.md]] の 1 件を相談`
+  const data = { rev: 'r', sessionStartedAt: 1, active: null, items: [item('review-12345678', { text })] }
+  expect(validateTranscript(data)).not.toBeNull()
+  expect(validateTranscript({ ...data, items: [item('normal', { text })] })).toBeNull()
+})

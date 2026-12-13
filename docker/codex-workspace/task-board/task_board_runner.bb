@@ -21594,7 +21594,7 @@
                   (recur child (next parts))))
            true))))
 
-(defn- apply-review! [source adding? f]
+(defn- apply-review! [source adding? sha f]
   ;; Only the derived Reviews note is ever replaced. Stay within the notes reader's limit.
   (let [root (.toAbsolutePath (.normalize (fs/path (vault))))
         original (.normalize (.resolve root source))
@@ -21604,6 +21604,7 @@
       (not (and (review-no-links? root original) (review-no-links? root target)))
       {:result :rejected :reason "bad_path"}
       (not (fs/regular-file? original)) {:result :rejected :reason "no_source"}
+      (and sha (not= sha (salvage-sha256 original))) {:result :conflict :reason "note_changed"}
       (and (not adding?) ((resolve 'home-apply/conflict-copy?) target))
       @(resolve 'home-apply/conflict-copy-held)
       (and (fs/exists? target) (or (not (fs/regular-file? target)) (> (fs/size target) limit)))
@@ -21623,10 +21624,10 @@
 (defn home-apply-env [token ledger-path]
   {:token token
    :ledger-path ledger-path
-   :review! (fn [source adding? f]
+   :review! (fn [source adding? sha f]
               (binding [*fail-throws?* true]
                 (with-vault-writer-lock
-                  (fn [] (apply-review! source adding? f)))))
+                  (fn [] (apply-review! source adding? sha f)))))
    :reorder! (fn [ticket-id f]
                (binding [*fail-throws?* true]
                (locking (if ticket-id (ticket-mutex ticket-id) board-mutex)

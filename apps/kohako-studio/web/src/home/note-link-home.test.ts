@@ -384,3 +384,13 @@ it('BOXP-1233: 通知・票・ノートの PDF を家で開く', () => {
   for (const s of ['[資料](../x.pdf)', '[外](https://example.org/x.pdf)'])
     expect(parseInline(s)[0].type).not.toBe('note')
 })
+
+describe('コメントを指定した資料リンク', () => {
+  it('Markdown と PDF の C 番号を家のプレビューへ引き継ぐ', () => {
+    expect(homeTarget('Projects/a.md#C-3')).toBe('#note/Projects%2Fa.md?comment=C-3')
+    expect(parseInline('[[Projects/a.md#C-3|C-3を見る]]')[0]).toMatchObject({ type: 'note', path: 'Projects/a.md#C-3' })
+    expect(homeTarget('Projects/a.pdf#C-2')).toBe('#note/Projects%2Fa.pdf?comment=C-2')
+    expect(noteHash('#note/Projects%2Fa.pdf?comment=C-2')).toBe('Projects/a.pdf')
+    expect(noteHash('#note/Projects%2Fa.pdf?comment=C-0')).toBeUndefined()
+  })
+})

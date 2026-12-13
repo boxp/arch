@@ -1912,7 +1912,9 @@ export function initBoard(opts: {
               : {}),
       }
     opts.drawers.hideAll()
-    nav.follow(url, from, snap)
+    const reviewTicket =
+      from.kind === 'ticket' ? from.id : a.closest<HTMLElement>('[data-review-ticket]')?.dataset.reviewTicket
+    nav.follow(url, from, snap, reviewTicket)
     sync()
     headUpdate(openId)
     opts.preview?.sync()

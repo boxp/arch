@@ -79,4 +79,36 @@
         (is (= "invalid_review" (:reason (post (assoc add :op_id "unknown001")))))
         (is (= "人のノート" (slurp (str target))))))))
 
+(def delivery {:op "review-delivery" :op_id "record001" :action "record" :id 1 :mode "fix"
+               :path (:path add) :sha (:sha anchor) :digest (apply str (repeat 64 "b"))
+               :items [{:id 1 :rev 1}] :text "原文"})
+
+(defn saved [lines prefix]
+  (json/parse-string (subs (first (filter #(clojure.string/starts-with? % prefix) lines))
+                           (if (= prefix "R ") 2 0)) true))
+
+(deftest request-transitions
+  (let [lines (:lines (home-apply/review (:lines (home-apply/review [] add)) (assoc add :op_id "review002")))
+        apply-op (fn [ls r] (home-apply/review ls r))
+        out (apply-op lines delivery)
+        pending (:lines out)
+        consult (:lines (apply-op lines (assoc delivery :mode "consult")))]
+    (is (= :applied (:result out)))
+    (is (= :conflict (:result (apply-op lines (assoc-in delivery [:items 0 :rev] 2)))))
+    (when pending
+      (is (= ["requested" "draft"] (for [l pending :when (clojure.string/starts-with? l "{")] (:state (json/parse-string l true)))))
+      (is (= ["draft" 1] ((juxt :state :consult) (saved consult "{"))))
+      (is (= :conflict (:result (apply-op pending (assoc delivery :op_id "duplicate")))))
+      (let [change (fn [ls a] (apply-op ls (assoc delivery :op_id (str (random-uuid)) :action a :attempt "attempt01")))
+            sending (:lines (change pending "claim"))]
+        (is (= :conflict (:result (change sending "claim"))))
+        (is (= :conflict (:result (change sending "cancel"))))
+        (is (= "draft" (:state (saved (:lines (change pending "cancel")) "{"))))
+        (doseq [line (clojure.string/split-lines (slurp "tests/codex-workspace/request-model/enumeration.txt"))]
+          (let [[s a expected] (map #(last (clojure.string/split % #"\.")) (clojure.string/split line #" "))
+                ls (case s "pending" pending "sending" sending "sent" (:lines (change sending "mark"))
+                         "cancelled" (:lines (change pending "cancel")))
+                result (change ls a)]
+            (is (= expected (:phase (saved (or (:lines result) ls) "R "))) line)))))))
+
 (let [r (run-tests)] (when (pos? (+ (:fail r) (:error r))) (System/exit 1)))

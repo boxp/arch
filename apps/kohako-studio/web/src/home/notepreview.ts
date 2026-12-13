@@ -300,6 +300,7 @@ export function initNotePreview(opts: {
     head()
     if (path === openPath && !panel.hidden) {
       if (scrollTo !== undefined) body.scrollTop = scrollTo
+      review?.focusComment()
       return
     }
     openPath = path

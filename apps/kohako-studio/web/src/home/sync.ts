@@ -33,7 +33,16 @@ export function validateTranscript(data: unknown): Transcript | null {
       !num(v.at) ||
       typeof v.current !== 'boolean' ||
       !['pending', 'done', 'failed', 'unknown'].includes(String(v.status)) ||
-      (v.text !== undefined && !str(v.text, 500)) ||
+      // 依頼の要約には最大1500文字の資料パスが入る。通常の発言上限は維持する。
+      (v.text !== undefined &&
+        !str(
+          v.text,
+          v.requestId.startsWith('review-') &&
+            typeof v.text === 'string' &&
+            v.text.startsWith('資料のコメントの依頼 R-')
+            ? 1600
+            : 500,
+        )) ||
       (v.error !== undefined && !str(v.error, 500)) ||
       (v.attachments !== undefined &&
         (!Array.isArray(v.attachments) ||
