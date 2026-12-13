@@ -112,8 +112,11 @@ describe('票の欄の読みやすさ（BOXP-1025）', () => {
     expect(mediaDecls('(max-width:720px)', '.board.with-ticket .board-head').display).toBe('none')
     expect(mediaDecls('(max-width:720px)', '.board.with-ticket .board-ticket').inset).toBe('0')
   })
-  it('広げる はスマホでは出さない', () => {
-    expect(mediaDecls('(max-width:720px)', '.bt-wide').display).toBe('none')
+  it('広げる はスマホでも使え、全幅で本文余白を縮める', () => {
+    expect(mediaDecls('(max-width:720px)', '.bt-wide').display).not.toBe('none')
+    expect(mediaDecls('(max-width:720px)', '.board.ticket-wide .board-ticket-body')['padding-inline']).toContain(
+      'safe-area-inset',
+    )
   })
   it('頭の 広げる は Obsidianで開く の左、押していない状態で始まる', () => {
     const head = /<div class="board-ticket-head">(.*?)<\/div>/.exec(html)?.[1] ?? ''

@@ -1,6 +1,7 @@
 import { attachJumpEnds } from './jumpends'
 import { LinkNav } from './linknav'
 import { noteHash, obsidianNoteUrl, parseMarkdown, renderMarkdown, setNoteHome, refreshNoteLinks } from './markdown'
+import { attachPreviewWide } from './previewWide'
 
 /**
  * BOXP-1017 段 2: vault の通常ノートを家の中で読むだけのプレビュー。
@@ -96,6 +97,7 @@ export function initNotePreview(opts: {
     tocList = el('note-preview-toc'),
     reloadBtn = el('note-preview-reload') as HTMLButtonElement,
     body = el('note-preview-body')
+  attachPreviewWide(el('note-preview-wide') as HTMLButtonElement, panel, body, 'preview-wide')
   // BOXP-1207: 長い本文の先頭・末尾へ移るボタン（送る所の兄弟）。
   const jump = attachJumpEnds(body, el('note-preview-jump') as HTMLButtonElement)
   const nav = new LinkNav(history)

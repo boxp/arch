@@ -154,18 +154,18 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
     await page.locator('#board-ticket-body .bt-section .bt-edit').first().click()
     const editing = await page.evaluate(() => !!document.querySelector('#board-ticket-body .bt-section-edit textarea'))
     check('section-edit-opens', editing)
-    // 広げる（PC だけ）
+    // 広げる（スマホは本文の余白が縮む）
     if (res.open.wideBtn && !res.open.wideBtn.hidden) {
       await page.click('#board-ticket-wide')
       await page.waitForTimeout(300)
       res.wide = await measure(page)
       await shot(page, '2-wide')
-      check('wide-hides-columns', !res.wide.columnsVisible && res.wide.paneWidth > res.open.paneWidth && res.wide.wideBtn.text === '元の幅へ' && res.wide.wideBtn.pressed === null, res.wide)
+      check('wide-hides-columns', !res.wide.columnsVisible && res.wide.textWidth > res.open.textWidth && res.wide.wideBtn.text === '元に戻す' && res.wide.wideBtn.pressed === null, res.wide)
       check('wide-keeps-edit', await page.evaluate(() => !!document.querySelector('#board-ticket-body .bt-section-edit textarea')))
       await page.reload()
       await waitTicket(page, 'BOXP-90001')
       res.wideReload = await measure(page)
-      check('wide-remembered', !res.wideReload.columnsVisible && res.wideReload.wideBtn?.text === '元の幅へ', res.wideReload)
+      check('wide-remembered', !res.wideReload.columnsVisible && res.wideReload.wideBtn?.text === '元に戻す', res.wideReload)
       await page.click('#board-ticket-wide')
       await page.waitForTimeout(300)
       res.restore = await measure(page)
@@ -186,9 +186,9 @@ for (const [device, viewport, mobile] of [['pc', { width: 1440, height: 900 }, f
       await waitTicket(page, 'BOXP-90001')
       await page.click('#board-ticket-wide')
       await page.waitForTimeout(300)
-    } else if (!mobile && process.env.MODE !== 'before') {
+    } else if (process.env.MODE !== 'before') {
       check('wide-button-present', false, res.open.wideBtn)
-    } else res.wide = mobile ? 'スマホでは出さない' : '無し（前の build）'
+    } else res.wide = '無し（前の build）'
     // Notes の囲みは一覧として読み上げられる（role="list"）
     if (process.env.MODE !== 'before') check('notes-role-list', await page.evaluate(() => document.querySelector('#board-ticket-body [data-section="Notes"] .md > ul')?.getAttribute('role') === 'list'))
     // スマホで票を開いている間は / を捕まえない（検索欄は隠れている）

@@ -1,3 +1,4 @@
+import { attachPreviewWide } from './previewWide'
 import { must } from '../must'
 import { attachJumpEnds } from './jumpends'
 import { noteHash, obsidianNoteUrl, refreshNoteLinks, renderMarkdown, setBoardHome } from './markdown'
@@ -328,14 +329,9 @@ export function initBoard(opts: {
     wideBtn = el('board-ticket-wide') as HTMLButtonElement
   // BOXP-1207: 長い票の先頭・末尾へ移るボタン（送る所の兄弟）。
   const jump = attachJumpEnds(paneBody, el('board-ticket-jump') as HTMLButtonElement)
-  // BOXP-1025: 広げる（PC）。端末に覚え、票を開いている間だけ効く（CSS は .board.with-ticket.ticket-wide）。
-  // 押した状態は aria-pressed で示さず、名前（広げる／元の幅へ）で次の操作を示す。
-  const setWide = (on: boolean) => {
-    panel.classList.toggle('ticket-wide', on)
-    wideBtn.textContent = on ? '元の幅へ' : '広げる'
-    wideBtn.title = on ? '列を戻して元の幅で読む' : '列を隠して票を広く読む'
-  }
-  setWide(readTicketWide(browserKV()))
+  attachPreviewWide(wideBtn, panel, paneBody, 'ticket-wide', readTicketWide(browserKV()), (wide) =>
+    writeTicketWide(browserKV(), wide),
+  )
   // BOXP-1017: リンクから開いた時だけ履歴に積む。×・Esc は積んだ分を全部戻る。部屋へ は戻った後に引き出しを開き直さない。
   const nav = new LinkNav(history)
   let toRoom = false
@@ -1949,11 +1945,6 @@ export function initBoard(opts: {
   el('board-close').addEventListener('click', close)
   el('board-ticket-close').addEventListener('click', closePane)
   backBtn.addEventListener('click', () => nav.back())
-  wideBtn.addEventListener('click', () => {
-    const on = !panel.classList.contains('ticket-wide')
-    writeTicketWide(browserKV(), on)
-    setWide(on)
-  })
   el('board-reload').addEventListener('click', () => void load())
   for (const b of Array.from(panel.querySelectorAll<HTMLButtonElement>('[data-filter]')))
     b.addEventListener('click', () => {

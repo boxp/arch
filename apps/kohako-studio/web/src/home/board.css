@@ -198,7 +198,6 @@ body.reduce-motion .board{animation:none}
 .bt-section[data-section="Notes"] .md>ul{list-style:none;padding:0;display:flex;flex-direction:column;gap:8px}
 .bt-section[data-section="Notes"] .md>ul>li{border:1px solid #e9e0f3;border-radius:12px;padding:8px 12px;background:#fdfbff}
 @media (max-width:720px){
-  .bt-wide{display:none}
   .bt-title{font-size:18.6px}
   .board.with-ticket .board-head{display:none}
   .board.with-ticket .board-ticket{inset:0}
@@ -297,4 +296,30 @@ body.reduce-motion .board{animation:none}
   .note-preview.consult-open .note-preview-body.je-on{padding-bottom:calc(55vh + 80px);padding-bottom:calc(55dvh + 80px)}
   .bt-jump{bottom:calc(20px + env(safe-area-inset-bottom))}
   .board-ticket-body.je-on{padding-bottom:calc(88px + env(safe-area-inset-bottom))}
+}
+
+/* BOXP-1236: 幅の操作は各欄で独立し、本文を作り直さない。 */
+@media (min-width:721px){
+  .note-preview.preview-wide,.note-preview.preview-wide.consult-open{width:calc(100vw - 20px)}
+  .board.ticket-wide .board-ticket-body{padding-inline:20px}
+}
+@media (max-width:720px){
+  .board.ticket-wide .board-ticket-body{padding-inline:max(4px,env(safe-area-inset-left)) max(4px,env(safe-area-inset-right))}
+  .note-preview.preview-wide .note-preview-body{padding-left:max(4px,env(safe-area-inset-left));padding-right:max(4px,env(safe-area-inset-right))}
+  .bt-wide{min-height:44px;padding-inline:8px}
+  .bt-back{min-width:0;max-width:90px;overflow:hidden;text-overflow:ellipsis;padding-inline:8px}
+  .np-head,.board-ticket-head,.incident-detail .board-ticket-head{gap:4px}
+  .bt-ob-text{display:none}
+  #board-ticket-obsidian::before,#note-preview-obsidian::before,#incident-obsidian::before{content:"↗";font-weight:700}
+  #board-ticket-obsidian,#note-preview-obsidian,#incident-obsidian{min-width:36px;justify-content:center}
+}
+/* 相談やコメントの横では、通常の面がすでに画面幅を使っている場合も本文を広げる。 */
+@media (min-width:721px){
+  .note-preview.preview-wide.consult-open .note-preview-body{padding-inline:6px}
+}
+@media (min-width:721px) and (max-width:960px){
+  .note-preview.consult-open .np-head{gap:4px}
+  .note-preview.consult-open .bt-back{min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .note-preview.consult-open #note-preview-obsidian .bt-ob-text{display:none}
+  .note-preview.consult-open #note-preview-obsidian::before{content:"↗";font-weight:700}
 }
