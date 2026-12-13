@@ -32,14 +32,12 @@
 (def assignee->model
   ;; Model performance order: gpt-6.3-astra > gpt-6.2-sol > gpt-6.1-terra > gpt-5.6-luna.
   ;; codex (default) / codex-terra route to GPT-6.1 Terra, the cost-efficient default.
-  ;; codex-sol / codex-full: BOXP-1219 trial switch to gpt-6.3-astra (was gpt-6.2-sol from BOXP-881;
-  ;; rollback target gpt-6.2-sol; complex tasks only). Only this direct assignee route changes:
-  ;; delegate.py SOL_MODEL (delegated Sol route) and codex-review-model stay as they are.
+  ;; codex-sol / codex-full route to gpt-6.2-sol (GPT-6.2 Sol, BOXP-881; rollback target gpt-6.1-sol; complex tasks only).
   ;; codex-mini routes to Luna (lightweight tier).
   ;; codex-astra routes to gpt-6.3-astra (GPT-6.3 Astra, BOXP-1213; needs codex-cli >= 0.177; rollback target gpt-6-astra; most capable, highest cost).
   {"codex"       "gpt-6.1-terra"
-   "codex-sol"   "gpt-6.3-astra"
-   "codex-full"  "gpt-6.3-astra"
+   "codex-sol"   "gpt-6.2-sol"
+   "codex-full"  "gpt-6.2-sol"
    "codex-terra" "gpt-6.1-terra"
    "codex-mini"  "gpt-5.6-luna"
    "codex-astra" "gpt-6.3-astra"})
@@ -61,13 +59,6 @@
   {"codex-astra" astra-reasoning-levels
    "codex-sol"   sol-reasoning-levels
    "codex-full"  sol-reasoning-levels})
-
-;; BOXP-1219: while codex-sol / codex-full run on gpt-6.3-astra (catalog default medium), an
-;; unsuffixed assignee pins the reasoning level gpt-6.2-sol used by default (low), so the trial
-;; changes only the model. A -low/-medium/-high/-xhigh suffix still wins. Remove with the rollback.
-(def assignee->default-reasoning-effort
-  {"codex-sol" "low"
-   "codex-full" "low"})
 
 (def board-mutex (Object.))
 (def log-mutex (Object.))
@@ -3497,7 +3488,7 @@
        "- Minimize fable token and limit consumption. Keep your own work focused on short judgment, routing, review perspective, and concise direction.\n"
        (if (delegation-optional-for? "fable")
          optional-delegation-policy-line
-         (str "- Delegate long investigation, implementation, file editing, and test execution to Codex whenever practical. If no explicit Codex model is supplied, use the default Codex route: gpt-6.1-terra (cost-efficient), unless CODEX_TASK_BOARD_MODEL overrides it. Reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity tasks. Reserve gpt-6.3-astra (via codex-astra assignee) for the most demanding tasks requiring the highest capability. Use the prepared workspace and repository worktrees from this prompt.\n"
+         (str "- Delegate long investigation, implementation, file editing, and test execution to Codex whenever practical. If no explicit Codex model is supplied, use the default Codex route: gpt-6.1-terra (cost-efficient), unless CODEX_TASK_BOARD_MODEL overrides it. Reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity tasks; a coding subtask (implementation, file editing, tests) delegated with `run coding` on that route runs on gpt-6.3-astra instead (BOXP-1221). Reserve gpt-6.3-astra (via codex-astra assignee) for the most demanding tasks requiring the highest capability. Use the prepared workspace and repository worktrees from this prompt.\n"
               "- If delegation is unavailable, report blocked. Do not fall back to another API key.\n"))
        "- If Codex is delegated work, preserve the Task Board runner contract: include a concise delegated-work summary in your final response and end with exactly one TASK_BOARD_RESULT marker that the runner can parse.\n"
        "- For repository changes, make sure a GitHub PR URL is included before returning TASK_BOARD_RESULT: continue. If no repository changes were made, include TASK_BOARD_REVIEW_PR: none.\n"
@@ -3509,7 +3500,7 @@
        (when (delegation-optional-for? agent)
          optional-delegation-policy-line)
        (when (and (contains? #{"claude-fable" "claude-opus"} agent) (not (delegation-optional-for? agent)))
-         (str "- Delegate independent investigation, implementation, file editing, and test execution to Codex whenever practical. Use the default Codex route (gpt-6.1-terra, unless CODEX_TASK_BOARD_MODEL overrides it); reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity work and gpt-6.3-astra for the most demanding work. Retain final judgment and verify delegated results.\n"
+         (str "- Delegate independent investigation, implementation, file editing, and test execution to Codex whenever practical. Use the default Codex route (gpt-6.1-terra, unless CODEX_TASK_BOARD_MODEL overrides it); reserve gpt-6.2-sol (the codex-sol/codex-full route; for a delegated subtask set CODEX_TASK_BOARD_MODEL=gpt-6.2-sol) for high-complexity work, where a coding subtask delegated with `run coding` runs on gpt-6.3-astra instead (BOXP-1221), and gpt-6.3-astra for the most demanding work. Retain final judgment and verify delegated results.\n"
               "- If delegation is unavailable, report blocked. Do not fall back to another API key.\n"))
        "- Preserve the Task Board runner contract: include a concise work summary in your final response and end with exactly one TASK_BOARD_RESULT marker that the runner can parse.\n"
        "- For repository changes, make sure a GitHub PR URL is included before returning TASK_BOARD_RESULT: continue. If no repository changes were made, include TASK_BOARD_REVIEW_PR: none.\n\n"))
@@ -3780,7 +3771,8 @@
   (str (fs/path (fs/parent (fs/absolutize (System/getProperty "babashka.file"))) "delegate.py")))
 
 (defn delegation-prompt []
-  (str "Delegation contract: run `python3 " delegation-helper " run` with the subtask on stdin. "
+  (str "Delegation contract: run `python3 " delegation-helper " run` with the subtask on stdin; "
+       "use `run coding` instead when the subtask is coding (implementation, file editing, tests). "
        "This runs one lower-cost Codex child; verify its result. Each run gets one attempt, so put the whole subtask in it, and let the helper finish: it stops itself after 30 minutes, so give any wrapper a longer timeout and do not stop it early. "
        "A refused second attempt ('Delegation already attempted'), a child failure or a timeout is not a blocker by itself: record what happened in Notes, then finish what you safely can or return continue so the next run gets a new attempt (automatic continuations without progress are limited). "
        "Delegation counts as unavailable, so return blocked, only when a retry cannot help: missing authentication or permission, an authentication or budget hold, or the same failure repeating across runs. Never substitute another model or API. "
@@ -3790,7 +3782,7 @@
 
 (defn optional-delegation-prompt []
   (str "Optional delegation: this run has no mandatory Codex delegation and needs no exemption record. "
-       "If one lower-cost Codex child clearly helps, `python3 " delegation-helper " run` with the subtask on stdin is still available (one attempt per run, it stops itself after 30 minutes); verify its result. "
+       "If one lower-cost Codex child clearly helps, `python3 " delegation-helper " run` with the subtask on stdin (`run coding` for a coding subtask) is still available (one attempt per run, it stops itself after 30 minutes); verify its result. "
        "Never substitute another API key or account.\n\n"))
 
 ;; BOXP-918 (spec 「担当の判断による別モデルへの引き継ぎ」): the worker may hand the
@@ -4585,10 +4577,7 @@
      (codex-model-profile-args assignee env-model env-profile)))
   ([assignee env-model env-profile]
    (let [model (get-codex-model assignee env-model)
-         {:keys [base-assignee reasoning-effort]} (parse-codex-assignee assignee)
-         reasoning-effort (or reasoning-effort
-                              (when-not (seq env-model)
-                                (get assignee->default-reasoning-effort base-assignee)))]
+         reasoning-effort (:reasoning-effort (parse-codex-assignee assignee))]
      (cond-> []
        model
        (conj "--model" model)
@@ -18884,15 +18873,15 @@
         (swap! failures conj "codex review retry fingerprint")))
     ;; Route additions or model changes require an explicit delegation-policy review.
     (when-not (= assignee->model {"codex" "gpt-6.1-terra" "codex-terra" "gpt-6.1-terra"
-                                  "codex-sol" "gpt-6.3-astra" "codex-full" "gpt-6.3-astra"
+                                  "codex-sol" "gpt-6.2-sol" "codex-full" "gpt-6.2-sol"
                                   "codex-mini" "gpt-5.6-luna" "codex-astra" "gpt-6.3-astra"})
       (swap! failures conj "review delegation policy for changed Codex routes"))
-    ;; BOXP-881 / BOXP-1219: the delegation helper keeps the Sol model (gpt-6.2-sol) even while
-    ;; the direct codex-sol route is on the gpt-6.3-astra trial; delegation is outside that trial.
-    (when-not (str/includes? (slurp delegation-helper) "SOL_MODEL = 'gpt-6.2-sol'")
-      (swap! failures conj "delegate.py SOL_MODEL must stay gpt-6.2-sol during the BOXP-1219 trial"))
-    (when-not (= {"codex-sol" "low" "codex-full" "low"} assignee->default-reasoning-effort)
-      (swap! failures conj "BOXP-1219 Sol trial routes must pin the gpt-6.2-sol default reasoning (low)"))
+    ;; BOXP-881: the delegation helper accepts the same Sol model as codex-sol.
+    (when-not (str/includes? (slurp delegation-helper) (str "SOL_MODEL = '" (get assignee->model "codex-sol") "'"))
+      (swap! failures conj "delegate.py SOL_MODEL differs from codex-sol route"))
+    ;; BOXP-1221: only a coding delegation on the Sol route runs on gpt-6.3-astra.
+    (when-not (str/includes? (slurp delegation-helper) "CODING_SOL_MODEL = 'gpt-6.3-astra'")
+      (swap! failures conj "delegate.py CODING_SOL_MODEL must be gpt-6.3-astra (BOXP-1221)"))
     (when-not (and (= claude-roles #{"claude-fable" "claude-opus" "claude-sonnet"})
                    (= claude-roles (set (keys claude-builtin-models)))
                    (every? (fn [[role model]] (re-matches (re-pattern (str "^" role "-[0-9]+-[0-9]+$")) model)) claude-builtin-models)
@@ -19017,8 +19006,8 @@
 
     (doseq [[assignee expected-model] [["codex-astra" "gpt-6.3-astra"]
                                        ["codex"       "gpt-6.1-terra"]
-                                       ["codex-sol"   "gpt-6.3-astra"]
-                                       ["codex-full"  "gpt-6.3-astra"]
+                                       ["codex-sol"   "gpt-6.2-sol"]
+                                       ["codex-full"  "gpt-6.2-sol"]
                                        ["codex-terra" "gpt-6.1-terra"]
                                        ["codex-mini"  "gpt-5.6-luna"]]]
       (let [actual-model (get-codex-model assignee nil)]
@@ -19041,20 +19030,7 @@
           (do
             (println (str "FAIL: " assignee " expected model=" expected-model " reasoning level=" reasoning-effort " args=" args))
             (swap! failures conj assignee)))))
-    (doseq [assignee ["codex-sol" "codex-full"]]
-      (let [args (codex-model-profile-args assignee nil nil)]
-        (if (= args ["--model" "gpt-6.3-astra" "-c" "model_reasoning_effort=low"])
-          (println (str "PASS: " assignee " pins low reasoning on the BOXP-1219 trial -> " args))
-          (do
-            (println (str "FAIL: " assignee " expected gpt-6.3-astra with low reasoning: " args))
-            (swap! failures conj (str "sol-trial-default:" assignee))))))
-    (let [args (codex-model-profile-args "codex-sol" "gpt-test-override" nil)]
-      (if (= args ["--model" "gpt-test-override"])
-        (println "PASS: CODEX_TASK_BOARD_MODEL override drops the Sol trial default reasoning")
-        (do
-          (println (str "FAIL: CODEX_TASK_BOARD_MODEL override kept the Sol trial default reasoning: " args))
-          (swap! failures conj "sol-trial-default:override"))))
-    (doseq [assignee (remove #{"codex-sol" "codex-full"} (keys assignee->model))]
+    (doseq [assignee (keys assignee->model)]
       (let [args (codex-model-profile-args assignee nil nil)]
         (if (nil? (arg-value args "-c"))
           (println (str "PASS: " assignee " keeps Codex reasoning default"))
