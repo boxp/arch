@@ -187,12 +187,12 @@ describe('R10 着座', () => {
 })
 
 describe('3b の腕（詳しくは nextgen-arms.test.ts）', () => {
-  it('身振りで腕のパラメータが動き、report は K7 方式・待機の腕は pending（3c）', () => {
+  it('身振りで腕のパラメータが動き、report は K7 方式・待機の腕は無し（R12）', () => {
     const { player, values } = fakePlayer()
     const stage = createParamsStage(player as unknown as Player)
     stage.playGesture('joy')
     run(player, 0.5)
     expect(values.get('ParamArmRA')).toBe(120)
-    expect(stage.report()).toMatchObject({ arms: 'k7', idleArms: 'pending' })
+    expect(stage.report()).toMatchObject({ arms: 'k7', idleArms: 'none' })
   })
 })

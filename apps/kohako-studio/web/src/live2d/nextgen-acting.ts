@@ -106,6 +106,18 @@ export const GESTURE_ARMS: Partial<Record<Gesture, Partial<Record<Side, ArmTarge
 const RELEASE_AT: Partial<Record<Gesture, number>> = { joy: 1.5, halt: 2.55, greet: 2.1, guide: 2.6, shyHand: 3.45 }
 // 大きな姿勢替え: 肩の差 0.3rad 以上か手の形が変わる（R7）。
 const BIG_SHOULDER_DEG = (0.3 * 180) / Math.PI
+// R12: 待機の腕（v11r と同じラジアンの値）を次世代の角度（度）へ写す。肘の倍率は 3c の描画で決めた（tidy の肘 1.05 → 90°）。
+type IdleArmValue = { up?: number; fo?: number; ha?: number }
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+const IDLE_ELBOW_DEG_PER_RAD = 90 / 1.05
+export function idleArmTarget(v: IdleArmValue | undefined): ArmTarget {
+  return {
+    a: clamp(((v?.up ?? 0) * 180) / Math.PI, -30, 120),
+    b: clamp((v?.fo ?? 0) * IDLE_ELBOW_DEG_PER_RAD, 0, 140),
+    hand: clamp(((v?.ha ?? 0) * 180) / Math.PI, -60, 60),
+    form: 0,
+  }
+}
 const isBig = (x: ArmTarget, y: ArmTarget) => Math.abs(x.a - y.a) >= BIG_SHOULDER_DEG || x.form !== y.form
 const sameArm = (x: ArmTarget, y: ArmTarget) => x.a === y.a && x.b === y.b && x.hand === y.hand && x.form === y.form
 const ARM_PARAMS: Record<Side, { a: string; b: string; hand: string; form: string; mesh: RegExp }> = {
@@ -175,9 +187,18 @@ export function createParamsStage(
   const swap: Record<Side, ArmSwap<ArmTarget>> = { right: armIdle(REST), left: armIdle(REST) }
   const shownValues: Record<Side, ArmTarget> = { right: { ...REST }, left: { ...REST } }
   let gesture: { g: Gesture; t: number; tag?: string; spoke: boolean; released: boolean } | null = null
-  const wantArm = (side: Side, target: ArmTarget) => {
+  // R12: 待機の腕。優先は 身振り ＞ 大きな姿勢 ＞ 小さな揺れ ＞ 休み。
+  let idleSway: Record<Side, ArmTarget> | null = null
+  let idleSet: Record<Side, ArmTarget> | null = null
+  const idleArmFor = (side: Side): ArmTarget => idleSet?.[side] ?? idleSway?.[side] ?? REST
+  const toTargets = (v: { right?: IdleArmValue; left?: IdleArmValue } | null): Record<Side, ArmTarget> | null =>
+    v ? { right: idleArmTarget(v.right), left: idleArmTarget(v.left) } : null
+  /** mode: 'auto' は大きさで決める、'swap' は必ず入替（continuous を除く）、'blend' は必ず補間。 */
+  const wantArm = (side: Side, target: ArmTarget, mode: 'auto' | 'swap' | 'blend' = 'auto') => {
     const s = swap[side]
-    if (continuous || !isBig(s.target, target)) {
+    if (sameArm(s.target, target)) return
+    const big = mode === 'swap' ? true : mode === 'blend' ? false : isBig(s.target, target)
+    if (continuous || !big) {
       // 小さな動き（または連続方式）は補間。入替の途中なら飛ばす先・描く姿勢を差し替えるだけ。
       swap[side] =
         s.phase === 'idle' ? armIdle(target) : s.phase === 'down' ? { ...s, target } : { ...s, shown: target, target }
@@ -251,8 +272,8 @@ export function createParamsStage(
       }
       if (rel != null && !gesture.released && gesture.t >= rel - 1e-9) {
         gesture.released = true
-        wantArm('right', REST)
-        wantArm('left', REST)
+        wantArm('right', idleArmFor('right'), idleSet ? 'swap' : 'auto')
+        wantArm('left', idleArmFor('left'), idleSet ? 'swap' : 'auto')
       }
       if (gesture.t >= clip.duration - 1e-9) gesture = null
     }
@@ -314,14 +335,14 @@ export function createParamsStage(
     cancelGesture(tag) {
       if (!gesture || gesture.tag !== tag) return
       gesture = null
-      wantArm('right', REST)
-      wantArm('left', REST)
+      wantArm('right', idleArmFor('right'), idleSet ? 'swap' : 'auto')
+      wantArm('left', idleArmFor('left'), idleSet ? 'swap' : 'auto')
     },
     reset() {
       emotion = 'neutral'
       gesture = null
-      wantArm('right', REST)
-      wantArm('left', REST)
+      wantArm('right', idleArmFor('right'), idleSet ? 'swap' : 'auto')
+      wantArm('left', idleArmFor('left'), idleSet ? 'swap' : 'auto')
     },
     setViseme(v) {
       vowel = v ? vowelFor(v.open, v.width) : 0
@@ -337,6 +358,25 @@ export function createParamsStage(
     setIdlePose(v) {
       idlePose = { ...v }
     },
+    setIdleArms(v) {
+      idleSway = toTargets(v)
+      // 身振り中・大きな姿勢の間は戻り先だけ変わる。揺れは大きさによらず補間。
+      if (gesture || idleSet) return
+      wantArm('right', idleArmFor('right'), 'blend')
+      wantArm('left', idleArmFor('left'), 'blend')
+    },
+    setIdleArmSet(v) {
+      const next = toTargets(v)
+      const same =
+        (next === null && idleSet === null) ||
+        (next !== null && idleSet !== null && sameArm(next.right, idleSet.right) && sameArm(next.left, idleSet.left))
+      if (same) return
+      idleSet = next
+      if (gesture) return
+      // 大きな姿勢の出し入れは大きさによらず入替（BOXP-694 TD-01: 腕を動かして運ばない）。
+      wantArm('right', idleArmFor('right'), 'swap')
+      wantArm('left', idleArmFor('left'), 'swap')
+    },
     setPetOffset(v) {
       petOffset = v
     },
@@ -349,7 +389,7 @@ export function createParamsStage(
       arms: continuous ? 'continuous' : 'k7',
       armOpacity: { right: swap.right.opacity, left: swap.left.opacity },
       gesture: gesture?.g ?? 'none',
-      idleArms: 'pending',
+      idleArms: idleSet ? 'set' : idleSway ? 'sway' : 'none',
       blink: blinkOff ? 'off' : 'on',
     }),
   }
