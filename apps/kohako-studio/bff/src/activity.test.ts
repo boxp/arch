@@ -22,6 +22,7 @@ describe('activity', () => {
         status: 'done',
         startedAt: 123,
         durationMs: 1234,
+        durationSource: 'execution',
         argsState: 'preview',
       },
     ])
@@ -131,6 +132,29 @@ describe('activity', () => {
     a.apply({ event: 'tool.completed', tool: 'terminal', tool_call_id: 'b', timestamp: 13, duration: 0 })
     a.apply({ event: 'tool.completed', tool: 'terminal', tool_call_id: 'a', timestamp: 15, duration: 0 })
     expect(must(a.snapshot()).steps.map((s) => s.durationMs)).toEqual([5000, 2000])
+  })
+  it('一括通知でも各呼び出しの実行時間を優先する', () => {
+    const a = createActivity(() => 12000)
+    for (const id of ['a', 'b', 'c'])
+      a.apply({ event: 'tool.started', tool: 'terminal', tool_call_id: id, timestamp: 10 })
+    for (const [id, duration] of [
+      ['b', 2],
+      ['c', 0],
+      ['a', 0.2],
+    ])
+      a.apply({ event: 'tool.completed', tool: 'terminal', tool_call_id: id, timestamp: 12, duration })
+    expect(must(a.snapshot()).steps).toMatchObject([
+      { durationMs: 200, durationSource: 'execution' },
+      { durationMs: 2000, durationSource: 'execution' },
+      { durationMs: 2000, durationSource: 'events' },
+    ])
+  })
+  it.each([undefined, 0, 10, 11, 100000])('時刻 %s からゼロや受信後の経過を作らない', (timestamp) => {
+    const a = createActivity(() => 10000)
+    a.apply({ event: 'tool.started', tool: 'terminal', timestamp })
+    expect(must(a.snapshot()).steps[0]).not.toHaveProperty('runningMs')
+    a.apply({ event: 'tool.completed', tool: 'terminal', timestamp: 10, duration: 0 })
+    expect(must(a.snapshot()).steps[0]).not.toHaveProperty('durationMs')
   })
   it('開始不明の完了は実行中に対応付けない', () => {
     const a = createActivity(() => 1)

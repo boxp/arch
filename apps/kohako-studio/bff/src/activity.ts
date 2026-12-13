@@ -7,6 +7,7 @@ export type ActivityStep = {
   status: 'running' | 'done' | 'failed' | 'interrupted' | 'unconfirmed'
   startedAt: number
   durationMs?: number
+  durationSource?: 'execution' | 'events'
   runningMs?: number
   startMissing?: true
   /** 開いて読める実引数があるか。full=会話記録から得た実引数、preview=開始通知の要約のみ（BOXP-560）。 */
@@ -154,6 +155,12 @@ export function publicDetail(tool: string, preview: string): string {
     return preview
   return ''
 }
+function measuredMs(seconds: unknown): number | undefined {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0 || seconds > 86400) return
+  const ms = Math.round(seconds * 1000)
+  return ms > 0 ? ms : undefined
+}
+
 export function createActivity(now: () => number) {
   const steps: Internal[] = [],
     ids = new Map<string, string>()
@@ -230,18 +237,17 @@ export function createActivity(now: () => number) {
         }
         step.status = e.error === true ? 'failed' : 'done'
         if (!step.startMissing) {
-          const diff =
-            typeof e.timestamp === 'number' && Number.isFinite(e.timestamp) && step.hermesAt !== undefined
-              ? e.timestamp - step.hermesAt
-              : -1
-          if (diff >= 0 && diff <= 86400) step.durationMs = Math.round(diff * 1000)
-          else if (
-            typeof e.duration === 'number' &&
-            Number.isFinite(e.duration) &&
-            e.duration > 0 &&
-            e.duration <= 86400
-          )
-            step.durationMs = Math.round(e.duration * 1000)
+          // 並列では全ワーカーを待ってから完了通知が並ぶ。通知間隔は実行時間と分ける。
+          const execution = measuredMs(e.duration)
+          const elapsed =
+            execution ??
+            (typeof e.timestamp === 'number' && step.hermesAt !== undefined
+              ? measuredMs(e.timestamp - step.hermesAt)
+              : undefined)
+          if (elapsed !== undefined) {
+            step.durationMs = elapsed
+            step.durationSource = execution === undefined ? 'events' : 'execution'
+          }
         }
       }
     },
@@ -278,11 +284,19 @@ export function createActivity(now: () => number) {
       return steps.length || writing
         ? {
             // 引数・要約の本文は載せない（開いた時だけ detail で返す）。
-            steps: steps.map(({ hermesAt, call, preview, args, omitted, ...s }) => ({
-              ...s,
-              ...(args || omitted ? { argsState: 'full' as const } : preview ? { argsState: 'preview' as const } : {}),
-              ...(s.status === 'running' ? { runningMs: Math.max(0, now() - s.startedAt) } : {}),
-            })),
+            steps: steps.map(({ hermesAt, call, preview, args, omitted, ...s }) => {
+              const runningMs =
+                s.status === 'running' && hermesAt !== undefined ? measuredMs((now() - s.startedAt) / 1000) : undefined
+              return {
+                ...s,
+                ...(args || omitted
+                  ? { argsState: 'full' as const }
+                  : preview
+                    ? { argsState: 'preview' as const }
+                    : {}),
+                ...(runningMs === undefined ? {} : { runningMs }),
+              }
+            }),
             writing,
             dropped,
           }
