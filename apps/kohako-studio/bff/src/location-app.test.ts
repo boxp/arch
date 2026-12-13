@@ -1,3 +1,4 @@
+import { reviewFollowup } from './review-delivery.js'
 // BOXP-1198: 位置の API・発言の直前の同期・メモの廃止・Even への伏せ字。期待値は Obsidian の
 // Projects/kohako-home/location-spec.md（決まり A5・B9・B10・D12・F19・F24、例 2・3・11・14・19）から書く。位置は架空。
 import { afterEach, expect, it, vi } from 'vitest'
@@ -161,7 +162,7 @@ it('例 2・19: 家の発言の本文に現在地メモは付かず、location �
   await vi.waitFor(() => expect(t.calls).toHaveLength(1))
   expect(JSON.stringify(t.calls[0].input)).not.toContain('現在地メモ')
   expect(JSON.stringify(t.calls[0].input)).not.toMatch(/35\.68|139\.76/)
-  expect(t.calls[0].instructions).toBe(instructions + locationGuide + ownerTaskInstructions)
+  expect(t.calls[0].instructions).toBe(instructions + locationGuide + reviewFollowup + ownerTaskInstructions)
   expect(t.order.indexOf('push owner on')).toBeGreaterThanOrEqual(0)
   expect(t.order.indexOf('push owner on')).toBeLessThan(t.order.indexOf('run home-0001'))
 })
