@@ -36,11 +36,12 @@ const opacityOf = (player: { rt: { p2l_mesh_opacity(r: number, m: number): numbe
 describe('R7 身振りの表', () => {
   it('表の値（度・手の形）', () => {
     expect(GESTURE_ARMS.joy).toEqual({
-      right: { a: 115, b: 40, hand: 0, form: 0 },
-      left: { a: 115, b: 40, hand: 0, form: 0 },
+      right: { a: 120, b: 15, hand: 0, form: 0 },
+      left: { a: 120, b: 15, hand: 0, form: 0 },
     })
-    expect(GESTURE_ARMS.halt?.right).toEqual({ a: 70, b: 110, hand: -10, form: 0 })
-    expect(GESTURE_ARMS.guide?.right).toEqual({ a: 40, b: 15, hand: 10, form: 3 })
+    expect(GESTURE_ARMS.halt?.right).toEqual({ a: 95, b: 20, hand: -10, form: 0 })
+    expect(GESTURE_ARMS.greet?.right).toEqual({ a: 120, b: 30, hand: 0, form: 0 })
+    expect(GESTURE_ARMS.guide?.right).toEqual({ a: 45, b: 15, hand: 10, form: 3 })
     expect(GESTURE_ARMS.shyHand?.right).toEqual({ a: 35, b: 135, hand: 0, form: 1 })
     expect(GESTURE_ARMS.nod).toBeUndefined()
   })
@@ -59,15 +60,15 @@ describe('R7 K7 方式（例4）', () => {
     seen.add(values.get('ParamArmRA') as number)
     tick(player)
     expect(opacityOf(player, 'ArtMeshHandwearR3')).toBe(0)
-    expect(values.get('ParamArmRA')).toBe(115)
-    expect(values.get('ParamArmLA')).toBe(115)
+    expect(values.get('ParamArmRA')).toBe(120)
+    expect(values.get('ParamArmLA')).toBe(120)
     tick(player, 2)
     expect(opacityOf(player, 'ArtMeshHandwearL12')).toBe(1)
     for (let i = 0; i < 8; i++) {
       tick(player)
       seen.add(values.get('ParamArmRA') as number)
     }
-    expect([...seen].sort()).toEqual([0, 115])
+    expect([...seen].sort()).toEqual([0, 120])
   })
   it('腕でない層の不透明度は変えない', () => {
     const { player } = fakePlayer()
@@ -100,10 +101,10 @@ describe('R8 割り込み（例5）', () => {
       rightA.add(values.get('ParamArmRA') as number)
       leftA.add(values.get('ParamArmLA') as number)
     }
-    expect([...rightA].every((a) => a === 0 || a === 70)).toBe(true)
-    expect(rightA.has(70)).toBe(true)
+    expect([...rightA].every((a) => a === 0 || a === 95)).toBe(true)
+    expect(rightA.has(95)).toBe(true)
     expect([...leftA]).toEqual([0])
-    expect(values.get('ParamArmRB')).toBe(110)
+    expect(values.get('ParamArmRB')).toBe(20)
   })
   it('照れの手は発話が始まったら拳を下げる姿勢へ入れ替える', () => {
     const { player, values } = fakePlayer()

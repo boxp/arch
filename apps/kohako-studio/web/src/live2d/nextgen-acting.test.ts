@@ -148,6 +148,34 @@ describe('R9 頭・視線・なで', () => {
   })
 })
 
+describe('R4 笑い目は目を閉じる（例12）', () => {
+  it('smileClosed で 0.2 秒後に EyeOpen ほぼ 0・EyeSmile ほぼ 1、neutral で開いて戻り終わったら書かない', () => {
+    const { player, values } = fakePlayer()
+    const stage = createParamsStage(player as unknown as Player)
+    run(player, 0.1)
+    expect(values.has('ParamEyeLOpen')).toBe(false)
+    stage.setEmotion('smileClosed')
+    run(player, 0.2)
+    expect(values.get('ParamEyeLOpen') as number).toBeLessThan(0.05)
+    expect(values.get('ParamEyeROpen') as number).toBeLessThan(0.05)
+    expect(values.get('ParamEyeLSmile') as number).toBeGreaterThan(0.95)
+    stage.setEmotion('neutral')
+    run(player, 0.2)
+    expect(values.get('ParamEyeLOpen') as number).toBeGreaterThan(0.95)
+    run(player, 0.5)
+    values.delete('ParamEyeLOpen')
+    run(player, 0.1)
+    expect(values.has('ParamEyeLOpen')).toBe(false)
+  })
+  it('smile（目は開いたまま）では EyeOpen を書かない', () => {
+    const { player, values } = fakePlayer()
+    const stage = createParamsStage(player as unknown as Player)
+    stage.setEmotion('smile')
+    run(player, 0.5)
+    expect(values.has('ParamEyeLOpen')).toBe(false)
+  })
+})
+
 describe('R10 着座', () => {
   it('例7: 着座は false を返し何も変えない', () => {
     const { player, values } = fakePlayer()
@@ -164,7 +192,7 @@ describe('3b の腕（詳しくは nextgen-arms.test.ts）', () => {
     const stage = createParamsStage(player as unknown as Player)
     stage.playGesture('joy')
     run(player, 0.5)
-    expect(values.get('ParamArmRA')).toBe(115)
+    expect(values.get('ParamArmRA')).toBe(120)
     expect(stage.report()).toMatchObject({ arms: 'k7', idleArms: 'pending' })
   })
 })

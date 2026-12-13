@@ -83,14 +83,15 @@ const POSE_PARAMS = {
 } as const
 type PoseKey = keyof typeof POSE_PARAMS
 
-// R7: 身振りの腕（度・手の形。初期値。段3 の描画で調整し、変えたら仕様の表も直す）。right はキャラの右（ParamArmR）。
+// R7: 身振りの腕（度・手の形）。right はキャラの右（ParamArmR）。肩 0 は下げた腕・90 でほぼ水平・120 で頭の上の斜め上、
+// 肘は体の内側へ曲がる向きだけ（3c の描画で確認して 3b の初期値から直した。変えたら仕様の表も直す）。
 export type ArmTarget = { a: number; b: number; hand: number; form: number }
 type Side = 'left' | 'right'
 const REST: ArmTarget = { a: 0, b: 0, hand: 0, form: 0 }
-const JOY: ArmTarget = { a: 115, b: 40, hand: 0, form: 0 }
-const HALT: ArmTarget = { a: 70, b: 110, hand: -10, form: 0 }
-const GREET: ArmTarget = { a: 70, b: 110, hand: 0, form: 0 }
-const GUIDE: ArmTarget = { a: 40, b: 15, hand: 10, form: 3 }
+const JOY: ArmTarget = { a: 120, b: 15, hand: 0, form: 0 }
+const HALT: ArmTarget = { a: 95, b: 20, hand: -10, form: 0 }
+const GREET: ArmTarget = { a: 120, b: 30, hand: 0, form: 0 }
+const GUIDE: ArmTarget = { a: 45, b: 15, hand: 10, form: 3 }
 const SHY: ArmTarget = { a: 35, b: 135, hand: 0, form: 1 }
 /** R8: 照れの手の発話後（拳を下げる）。 */
 const SHY_SPEAK: ArmTarget = { a: 20, b: 120, hand: 0, form: 2 }
@@ -164,7 +165,8 @@ export function createParamsStage(
   const current: Record<FaceParam, number> = { ...EMOTION_PARAMS.neutral }
   let vowel = 0,
     petEyes = false,
-    eyeClosed = 0
+    eyeClosed = 0,
+    lastShut = 0
   let idlePose: Partial<Record<PoseKey, number>> = {}
   let petOffset = { headX: 0, headY: 0, headZ: 0 }
   const pose: Record<PoseKey, number> = { headX: 0, headY: 0, headZ: 0, bodyX: 0, bodyZ: 0, lean: 0, eyeX: 0, eyeY: 0 }
@@ -286,13 +288,15 @@ export function createParamsStage(
       p.setParameter(ids.form, v.form)
     }
 
-    const wasClosed = eyeClosed
     eyeClosed += ((petEyes ? 1 : 0) - eyeClosed) * (1 - Math.exp(-dt * PET_EYE_RATE))
-    // なでていない間は自動まばたき（p2l の behaviors）に任せる。閉じから開き終わるまでだけ値を置く。
-    if (petEyes || wasClosed > 0.001) {
-      p.setParameter('ParamEyeLOpen', 1 - eyeClosed)
-      p.setParameter('ParamEyeROpen', 1 - eyeClosed)
+    // R4（例12）: リグの笑い目の弧は開き 0.17 以下でしか出ないので、smileClosed は笑いの量だけ目を閉じる。
+    const shut = Math.max(eyeClosed, current.ParamEyeLSmile, current.ParamEyeRSmile)
+    // なでていない・笑い目でない間は自動まばたき（p2l の behaviors）に任せる。閉じから開き終わるまでだけ値を置く。
+    if (petEyes || emotion === 'smileClosed' || lastShut > 0.001) {
+      p.setParameter('ParamEyeLOpen', 1 - shut)
+      p.setParameter('ParamEyeROpen', 1 - shut)
     }
+    lastShut = shut
     baseUpdate(dt)
   }
   const startGesture = (g: Gesture, tag?: string) => {
