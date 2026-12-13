@@ -532,30 +532,40 @@ const RESULTS = ['applied', 'conflict', 'held', 'busy', 'rejected']
 export function createKanbanApply(opts: { url: string; token: string; fetch: typeof fetch }) {
   if (!opts.url || opts.token.length < 16) return undefined
   const unavailable = { status: 503, body: { error: 'apply_unavailable' } as Record<string, unknown> }
+  async function forward(body: ApplyBody | { op: 'review-delivery'; op_id: string; [key: string]: unknown }) {
+    try {
+      const r = await opts.fetch(opts.url, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${opts.token}`,
+          'content-type': 'application/json',
+          ...(body.op === 'review-delivery' && body.action === 'record' ? { 'x-kohako-review': 'record' } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
+        redirect: 'error',
+      })
+      if (r.status !== 200 && r.status !== 400) return unavailable
+      const data = (await r.json()) as unknown
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return unavailable
+      const d = data as Record<string, unknown>
+      if (d.op_id !== body.op_id || typeof d.result !== 'string' || !RESULTS.includes(d.result)) return unavailable
+      if ((r.status === 400) !== (d.result === 'rejected')) return unavailable
+      // 段 2b-2b: 起こした票の番号は形が正しい時だけ家へ返す。
+      if ('ticket' in d && !(typeof d.ticket === 'string' && APPLIED_TICKET.test(d.ticket))) delete d.ticket
+      return { status: r.status, body: d }
+    } catch {
+      return unavailable
+    }
+  }
   return {
     async apply(x: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
       const v = validateApply(x)
-      if (!v.ok) return { status: 400, body: { result: 'rejected', reason: v.reason } }
-      try {
-        const r = await opts.fetch(opts.url, {
-          method: 'POST',
-          headers: { authorization: `Bearer ${opts.token}`, 'content-type': 'application/json' },
-          body: JSON.stringify(v.body),
-          signal: AbortSignal.timeout(10000),
-          redirect: 'error',
-        })
-        if (r.status !== 200 && r.status !== 400) return unavailable
-        const data = (await r.json()) as unknown
-        if (!data || typeof data !== 'object' || Array.isArray(data)) return unavailable
-        const d = data as Record<string, unknown>
-        if (d.op_id !== v.body.op_id || typeof d.result !== 'string' || !RESULTS.includes(d.result)) return unavailable
-        if ((r.status === 400) !== (d.result === 'rejected')) return unavailable
-        // 段 2b-2b: 起こした票の番号は形が正しい時だけ家へ返す。
-        if ('ticket' in d && !(typeof d.ticket === 'string' && APPLIED_TICKET.test(d.ticket))) delete d.ticket
-        return { status: r.status, body: d }
-      } catch {
-        return unavailable
-      }
+      return v.ok ? forward(v.body) : { status: 400, body: { result: 'rejected', reason: v.reason } }
+    },
+    // Only the server builds delivery operations. Never forward a browser body here.
+    delivery(data: { op: 'review-delivery'; op_id: string; [key: string]: unknown }) {
+      return forward(data)
     },
   }
 }

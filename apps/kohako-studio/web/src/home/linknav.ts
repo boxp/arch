@@ -59,10 +59,14 @@ export class LinkNav {
     }
   }
   /** リンクを押した: 今の画面に様子を残してから、行き先を 1 つ積む。 */
-  follow(url: string, from: Origin, snap: Snapshot): void {
+  follow(url: string, from: Origin, snap: Snapshot, reviewTicket?: string): void {
     const depth = this.depth()
     this.h.replaceState({ ...asObject(this.h.state), kohakoSnap: snap }, '')
-    this.h.pushState({ kohakoLink: depth + 1, back: backLabel(from) }, '', url)
+    this.h.pushState(
+      { kohakoLink: depth + 1, back: backLabel(from), ...(reviewTicket ? { reviewTicket } : {}) },
+      '',
+      url,
+    )
   }
   /** `‹ 〇〇へ戻る`（ブラウザーの戻ると同じ）。 */
   back(): void {

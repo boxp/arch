@@ -88,6 +88,11 @@ export function setNoteOpen(target: NoteOpen): void {
 }
 /** 家の中の行き先（使えるかは見ない）。票・盤・PDF・.md のノート・. の無いパス（.md を足す）だけ。 */
 export function homeTarget(path: string): string | undefined {
+  const comment = /#C-([1-9]\d*)$/.exec(path)
+  if (comment) {
+    const base = homeTarget(path.slice(0, comment.index))
+    return base?.startsWith('#note/') ? `${base}?comment=C-${comment[1]}` : base
+  }
   const ticket = /^Tickets\/(BOXP-\d{1,6})(?:\.md)?$/.exec(path)
   if (ticket) return `#board/${ticket[1]}`
   if (/^Boards\/Task Board(?:\.md)?$/.test(path)) return '#board'
@@ -103,7 +108,7 @@ export function incidentTarget(path: string): string | undefined {
 }
 /** `#note/…` から vault 相対パス。リンクと同じ検査を通った .md と .pdf だけ。 */
 export function noteHash(hash: string): string | undefined {
-  const m = /^#note\/(.+)$/s.exec(hash)
+  const m = /^#note\/([^?]+)(?:\?comment=C-[1-9]\d*)?$/s.exec(hash)
   if (!m) return undefined
   try {
     const path = obsidianNotePath(obsidianNoteUrl(decodeURIComponent(m[1])))
@@ -242,7 +247,9 @@ const VAULT_DIRS = /^(?:Tickets|Projects|Boards|Incidents|Infrastructure)\//
 const WIKI_EXT = /\.[A-Za-z][A-Za-z0-9]{0,7}$/
 function wikiNote(inner: string, base?: string): Inline | undefined {
   const bar = inner.indexOf('|'),
-    target = (bar < 0 ? inner : inner.slice(0, bar)).replace(/#.*$/s, '').trim(),
+    rawTarget = (bar < 0 ? inner : inner.slice(0, bar)).trim(),
+    comment = /#C-[1-9]\d*$/.exec(rawTarget)?.[0] ?? '',
+    target = rawTarget.replace(/#.*$/s, '').trim(),
     alias = bar < 0 ? '' : inner.slice(bar + 1).trim()
   if (!target || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) return undefined
   let rel = target.startsWith(VAULT_ROOT)
@@ -255,7 +262,9 @@ function wikiNote(inner: string, base?: string): Inline | undefined {
   if (!WIKI_EXT.test(rel)) rel += '.md'
   if (/\.pdf$/i.test(rel)) rel = pdfRelative(rel, base)
   const note = obsidianNotePath(obsidianNoteUrl(rel))
-  return note ? { type: 'note', text: alias || noteTitle(note), url: obsidianNoteUrl(note), path: note } : undefined
+  return note
+    ? { type: 'note', text: alias || noteTitle(note), url: obsidianNoteUrl(note + comment), path: note + comment }
+    : undefined
 }
 // BOXP-1045: 票の欄とノートのプレビューの埋め込み画像（vault Projects/kohako-home/note-preview-spec.md
 // 「埋め込み画像（BOXP-1045）」）。基準のノート（vault 相対パス）から vault の中の候補だけを作り、今の

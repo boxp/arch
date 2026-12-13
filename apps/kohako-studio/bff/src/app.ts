@@ -1,3 +1,4 @@
+import { reviewDelivery } from './review-delivery.js'
 import { type PdfResult, pdfPathOk, syntheticPdf } from './pdf.js'
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { type Notes, notePathOk, syntheticNote } from './notes.js'
@@ -686,7 +687,7 @@ export function createApp(opts: {
       }
       // BOXP-982 段 1: 盤と票の全文（Notes を含む）。本人だけ。検証用の身元には合成の盤。ほかは 403。
       // 段 2a: 並べ替え・メモを runner の適用口へ渡す。本人だけ。開いていなければ 503 board_read_only。
-      if (route === 'board/apply') {
+      if (route === 'board/apply' || route === 'board/review') {
         if (principal !== 'owner') return json(403, { error: 'forbidden' })
         if (method !== 'POST') return json(405, { error: 'method_not_allowed' })
         if (!opts.kanbanApply) return json(503, { error: 'board_read_only' })
@@ -705,6 +706,18 @@ export function createApp(opts: {
           x = JSON.parse(Buffer.concat(chunks).toString())
         } catch {
           return json(400, { result: 'rejected', reason: 'bad_request' })
+        }
+        if (route === 'board/review') {
+          if (!opts.notes || !conv) return json(503, { error: 'unavailable' })
+          const r = await reviewDelivery(x, {
+            notes: opts.notes,
+            pdf: opts.pdf,
+            apply: opts.kanbanApply,
+            conv,
+            instructions: instructions + ownerTaskInstructions,
+            now,
+          })
+          return json(r.status, r.body)
         }
         const r = await opts.kanbanApply.apply(x)
         return json(r.status, r.body)

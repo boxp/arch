@@ -1,0 +1,16 @@
+Phase.pending Action.claim Phase.sending
+Phase.pending Action.release Phase.pending
+Phase.pending Action.mark Phase.pending
+Phase.pending Action.cancel Phase.cancelled
+Phase.sending Action.claim Phase.sending
+Phase.sending Action.release Phase.pending
+Phase.sending Action.mark Phase.sent
+Phase.sending Action.cancel Phase.sending
+Phase.sent Action.claim Phase.sent
+Phase.sent Action.release Phase.sent
+Phase.sent Action.mark Phase.sent
+Phase.sent Action.cancel Phase.sent
+Phase.cancelled Action.claim Phase.cancelled
+Phase.cancelled Action.release Phase.cancelled
+Phase.cancelled Action.mark Phase.cancelled
+Phase.cancelled Action.cancel Phase.cancelled

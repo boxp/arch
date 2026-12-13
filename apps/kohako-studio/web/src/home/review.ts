@@ -1,3 +1,4 @@
+import type { Board } from './board'
 import {
   type Anchor,
   type PageReader,
@@ -8,11 +9,20 @@ import {
   prepare,
   targets,
 } from './review-position'
+import { parseRequestRows, requestError, requestSelection, type RequestRow } from './review-request'
 import './review.css'
 
 type Call = (path: string, init: RequestInit) => Promise<{ status: number; data: Record<string, unknown> | null }>
-const states = { draft: '下書き', resolved: '解決', withdrawn: '取り下げ' }
-type Row = { id: number; rev: number; state: keyof typeof states; text: string; anchor: Anchor }
+const states = { draft: '下書き', requested: '依頼中', resolved: '解決', withdrawn: '取り下げ' }
+type Row = {
+  id: number
+  rev: number
+  state: keyof typeof states
+  text: string
+  anchor: Anchor
+  request?: number
+  consult?: number
+}
 function elem<K extends keyof HTMLElementTagNameMap>(tag: K, text = '', cls = '') {
   const e = document.createElement(tag)
   e.className = cls
@@ -98,6 +108,8 @@ export function reviews(
   const status = elem('p', '', 'rv-info')
   status.setAttribute('role', 'status')
   const list = elem('div', '', 'rv-list')
+  const deliveries = elem('div', '', 'rv-deliveries')
+  const requestButton = button('まとめて頼む…', () => requestDialog())
   const head = elem('div', '', 'nc-head')
   const edit = elem('div', '', 'rv-editor')
   const input = elem('textarea')
@@ -127,14 +139,26 @@ export function reviews(
     button('読み直す', () => void refresh()),
     button('欄を閉じる', hide),
   )
-  side.append(head, status, edit, filters, list, elem('small', '保存しても、コハコにも担当にも渡りません。'))
+  side.append(
+    head,
+    status,
+    deliveries,
+    edit,
+    filters,
+    list,
+    requestButton,
+    elem('small', '保存しても、コハコにも担当にも渡りません。'),
+  )
   panel.append(side)
   let rows: Row[] = [],
+    requests: RequestRow[] = [],
     filter = '未解決',
     editing: Row | undefined,
     anchor: Anchor | undefined,
     picking = false,
     busy = false
+  const lanes = new Map<string, string>()
+  let dialog: HTMLElement | undefined
   let selected: { t: Target; text: string } | undefined
   let generation = 0,
     choice = 0
@@ -309,15 +333,42 @@ export function reviews(
       b.setAttribute('aria-pressed', String(name === filter))
       filters.append(b)
     }
+    deliveries.replaceChildren()
+    for (const { id, sha: version, ticket, phase } of requests) {
+      if (phase === 'cancelled' || !rows.some((r) => r.request === id || r.consult === id)) continue
+      if (version && version !== sha)
+        deliveries.append(elem('p', `依頼 R-${id} の後に、この資料は新しい版になりました。`, 'rv-info'))
+      if (ticket && lanes.has(ticket))
+        deliveries.append(elem('p', `R-${id} の ${ticket} は ${lanes.get(ticket)}`, 'rv-info'))
+    }
+    for (const r of requests.filter((r) => r.phase === 'pending' || r.phase === 'sending')) {
+      const box = elem('section', '', 'rv-card')
+      box.append(
+        elem(
+          'p',
+          r.phase === 'pending'
+            ? `依頼 R-${r.id} は記録しましたが、コハコへ届いていません。`
+            : `依頼 R-${r.id} の到達を確認してください。`,
+        ),
+      )
+      box.append(button('全文を確認', () => savedDialog(r)))
+      if (r.phase === 'sending') box.append(button('到達を照合', () => void delivery('recover', r)))
+      deliveries.append(box)
+    }
+    const drafts = rows.filter((r) => r.state === 'draft').length
+    requestButton.textContent = drafts ? `下書き ${drafts} 件をまとめて頼む…` : 'まとめて頼む…'
     const located = rows.map((row) => ({ row, p: locate(row.anchor, sha, parts) }))
     located.sort((a, b) => (a.p.index ?? -1) - (b.p.index ?? -1) || (a.p.y ?? 0) - (b.p.y ?? 0) || a.row.id - b.row.id)
     for (const { row, p } of located) {
-      if (filter !== 'すべて' && row.state !== 'draft') continue
+      if (filter === '下書き' && row.state !== 'draft') continue
+      if (filter === '未解決' && row.state !== 'draft' && row.state !== 'requested') continue
       const card = elem('article', '', 'rv-card')
       const id = `C-${row.id}`
       const t = parts.find((t) => t.index === p.index)
       const a = row.anchor
       card.append(elem('strong', `${id}　${place(a, p)}`), elem('span', states[row.state], 'btag'))
+      if (row.request) card.append(elem('small', `依頼中 R-${row.request}`))
+      if (row.consult) card.append(elem('small', `相談 R-${row.consult}`))
       if (labels[p.rule]) card.append(elem('p', labels[p.rule], 'rv-info'))
       if (quote(a)) card.append(elem('p', quote(a), 'rv-quote'))
       card.append(elem('p', row.text, 'rv-text'))
@@ -362,7 +413,14 @@ export function reviews(
           change('解決にする', 'resolved'),
           change('取り下げる', 'withdrawn'),
         )
+      else if (row.state === 'requested')
+        actions.append(
+          change('解決にする', 'resolved'),
+          change('取り下げる', 'withdrawn'),
+          button('もう一度頼む', () => requestDialog(row)),
+        )
       else actions.append(change('開き直す', 'draft'))
+      card.dataset.comment = String(row.id)
       card.tabIndex = -1
       card.append(actions)
       list.append(card)
@@ -392,12 +450,51 @@ export function reviews(
         }
       }
       if (signal.aborted || mine !== generation) return
+      requestButton.disabled = false
       rows = next
+      requests = typeof text === 'string' ? parseRequestRows(text) : []
+      lanes.clear()
       draw()
+      if (requests.some((r) => r.ticket && r.phase !== 'cancelled')) void loadLanes(mine)
+      focusComment()
       status.textContent = message
     } catch {
-      if (mine === generation) status.textContent = `${message} コメントを読み込めません。読み直してください。`
+      if (mine === generation) {
+        rows = []
+        requests = []
+        draw()
+        requestButton.disabled = true
+        status.textContent = `${message} コメントを読み込めません。読み直してください。`
+      }
     }
+  }
+  async function loadLanes(mine: number) {
+    try {
+      const result = await call('board', { method: 'GET', signal })
+      if (signal.aborted || mine !== generation || result.status !== 200) return
+      const board = result.data?.board as Board | undefined
+      for (const column of board?.columns ?? []) {
+        if (column.kind !== 'lane') continue
+        for (const item of column.items)
+          if (item.type === 'ticket' && !item.duplicate)
+            lanes.set(item.id, column.name === 'Done' ? '完了' : column.name)
+      }
+      draw()
+    } catch {
+      /* 盤の取得が失敗してもコメントの操作を妨げない。 */
+    }
+  }
+  function focusComment() {
+    const target = /[?]comment=C-([1-9]\d*)$/.exec(location.hash)?.[1]
+    if (!target) return
+    const row = rows.find((r) => String(r.id) === target)
+    if (!row) return
+    filter = 'すべて'
+    draw()
+    show()
+    const card = list.querySelector<HTMLElement>(`[data-comment="${target}"]`)
+    card?.scrollIntoView({ block: 'nearest' })
+    card?.focus({ preventScroll: true })
   }
   async function write(data: Record<string, unknown>, row?: Row) {
     if (busy) return
@@ -436,7 +533,187 @@ export function reviews(
       side.inert = false
     }
   }
+  function closeDialog() {
+    dialog?.remove()
+    dialog = undefined
+  }
+  function modal(title: string) {
+    closeDialog()
+    const overlay = elem('div', '', 'rv-overlay')
+    const box = elem('section', '', 'rv-dialog')
+    box.setAttribute('role', 'dialog')
+    box.setAttribute('aria-modal', 'true')
+    box.setAttribute('aria-label', title)
+    box.append(elem('h2', title))
+    overlay.append(box)
+    overlay.onclick = (e) => {
+      if (e.target === overlay && !busy) closeDialog()
+    }
+    panel.append(overlay)
+    box.tabIndex = -1
+    box.focus({ preventScroll: true })
+    dialog = overlay
+    return box
+  }
+  async function delivery(op: 'retry' | 'cancel' | 'recover', r: RequestRow) {
+    if (busy) return
+    busy = true
+    closeDialog()
+    status.textContent = '確認中…'
+    try {
+      const response = await post('board/review', { op, path, id: r.id, digest: r.digest })
+      await refresh(
+        response.status === 200 && response.data?.result === 'applied'
+          ? '依頼の状態を更新しました。'
+          : requestError(1, response.data?.error),
+      )
+    } catch {
+      await refresh('結果を確認できません。依頼の状態を確認してください。')
+    } finally {
+      busy = false
+    }
+  }
+  function savedDialog(r: RequestRow) {
+    const box = modal(`依頼 R-${r.id} の全文`)
+    box.append(elem('pre', r.text, 'rv-request-text'))
+    if (r.phase === 'pending')
+      box.append(
+        button('この内容でもう一度送る', () => void delivery('retry', r), 'rv-save'),
+        button('依頼を取り消す', () => void delivery('cancel', r)),
+      )
+    else if (r.phase === 'sending') box.append(button('到達を照合', () => void delivery('recover', r)))
+    box.append(button('閉じる', closeDialog))
+  }
+  function requestDialog(initial?: Row) {
+    if (busy) return
+    const box = modal('まとめて頼む')
+    const form = elem('div', '', 'rv-request-form')
+    const error = elem('p', '', 'rv-info')
+    error.setAttribute('role', 'status')
+    const mode = elem('select')
+    mode.setAttribute('aria-label', '宛先')
+    for (const [value, label] of [
+      ['consult', 'コハコに相談する'],
+      ['fix', '担当に修正を頼む'],
+    ]) {
+      const option = elem('option', label)
+      option.value = value
+      mode.append(option)
+    }
+    const selected = new Set(requestSelection(rows).map((r) => r.id))
+    if (initial) selected.add(initial.id)
+    const choices = elem('fieldset')
+    choices.append(elem('legend', '入れるコメント'))
+    for (const r of rows.filter((r) => r.state === 'draft' || r.state === 'requested')) {
+      const label = elem('label')
+      const check = elem('input')
+      check.type = 'checkbox'
+      check.checked = selected.has(r.id)
+      check.onchange = () => {
+        if (check.checked) selected.add(r.id)
+        else selected.delete(r.id)
+      }
+      label.append(check, document.createTextNode(` C-${r.id} ${states[r.state]}：${r.text}`))
+      choices.append(label)
+    }
+    const ticket = elem('input')
+    ticket.placeholder = '票番号（任意）'
+    ticket.setAttribute('aria-label', '票番号')
+    const origin = history.state as { reviewTicket?: unknown } | null
+    if (typeof origin?.reviewTicket === 'string') ticket.value = origin.reviewTicket
+    const message = elem('textarea')
+
+    message.placeholder = 'ひとこと（任意）'
+    message.setAttribute('aria-label', 'ひとこと')
+    const next = button('渡る文を確認', () => void preview(), 'rv-save')
+    form.append(mode, choices, ticket, message, error, next, button('やめる', closeDialog))
+    box.append(form)
+    async function preview() {
+      if (busy) return
+      const items = rows.filter((r) => selected.has(r.id)).map(({ id, rev }) => ({ id, rev }))
+      if (items.length < 1 || items.length > 30) {
+        error.textContent = requestError(items.length, '')
+        return
+      }
+      if ([...message.value].length > 500) {
+        error.textContent = 'ひとことは500字までです。'
+        return
+      }
+      if (ticket.value && !/^BOXP-[1-9]\d{0,5}$/.test(ticket.value)) {
+        error.textContent = '票番号を BOXP-1235 の形で入力するか、空欄にしてください。'
+        return
+      }
+      const selection = { path, sha, items, mode: mode.value, ticket: ticket.value, message: message.value }
+      busy = true
+      form.inert = true
+      next.disabled = true
+      error.textContent = '確認中…'
+      try {
+        const response = await post('board/review', { ...selection, op: 'preview' })
+        const data = response.data
+        if (
+          response.status !== 200 ||
+          !data ||
+          typeof data.id !== 'number' ||
+          typeof data.digest !== 'string' ||
+          typeof data.text !== 'string'
+        ) {
+          error.textContent = requestError(items.length, data?.error)
+          await refresh()
+          return
+        }
+        if (new TextEncoder().encode(data.text).length > 48000) {
+          error.textContent = requestError(items.length, 'too_large')
+          return
+        }
+        form.hidden = true
+        const confirmation = elem('div')
+        confirmation.append(elem('h3', 'コハコへ渡る文'), elem('pre', data.text, 'rv-request-text'))
+        const send = button('この内容で頼む', () => void submit(), 'rv-save')
+        confirmation.append(
+          send,
+          button('選択に戻る', () => {
+            confirmation.remove()
+            form.hidden = false
+          }),
+          button('やめる', closeDialog),
+        )
+        box.append(confirmation)
+        send.focus({ preventScroll: true })
+        async function submit() {
+          if (busy) return
+          busy = true
+          send.disabled = true
+          try {
+            const result = await post('board/review', { ...selection, op: 'send', id: data?.id, digest: data?.digest })
+            closeDialog()
+            await refresh(
+              result.status === 200 && result.data?.result === 'applied'
+                ? '依頼しました。'
+                : requestError(items.length, result.data?.error),
+            )
+          } catch {
+            closeDialog()
+            await refresh('結果を確認できません。依頼の状態を確認してください。')
+          } finally {
+            busy = false
+          }
+        }
+      } catch {
+        error.textContent = '確認できません。読み直してください。'
+        await refresh()
+      } finally {
+        busy = false
+        form.inert = false
+        next.disabled = false
+      }
+    }
+  }
   function escapePanel() {
+    if (dialog) {
+      closeDialog()
+      return true
+    }
     if (side.hidden) return false
     if (anchor || picking) {
       if (discard()) reset()
@@ -452,6 +729,16 @@ export function reviews(
   )
   document.getElementById('nc-sel')?.addEventListener('click', hide, { signal })
   window.addEventListener(
+    'keydown',
+    (e) => {
+      if (e.key !== 'Escape' || !dialog) return
+      e.preventDefault()
+      e.stopPropagation()
+      closeDialog()
+    },
+    { capture: true, signal },
+  )
+  window.addEventListener(
     'beforeunload',
     (e) => {
       if (dirty() || busy) {
@@ -465,9 +752,11 @@ export function reviews(
   void refresh()
   return {
     discard,
+    focusComment,
     escape: escapePanel,
     destroy() {
       controller.abort()
+      closeDialog()
       hide()
       panel.classList.remove('rv-picking')
       side.remove()
