@@ -177,6 +177,23 @@
   (testing "1 行目が入らなければ失敗"
     (is (= {:ok false :reason :head-long} (t/check (apply out (assoc quic-good 1 "種類: セキュリティ")) (assoc quic :label "mmmmmmmmmmmmm"))))))
 
+(deftest accept-same-month-and-day
+  (let [slot (jst 13 0 12)
+        article {:n 1 :feed "gihyo" :label "gihyo.jp" :link "https://gihyo.jp/example"
+                 :at (jst 9 0 12) :basis :body :title "新しい道具が公開"
+                 :material "新しい道具が公開されました。"}
+        pending {:slot slot :created (- slot 600) :news [article]
+                 :recent [] :seen-before #{} :recent-before []}
+        accept (fn [sentence]
+                 (t/accept {:pending pending :now (- slot 540) :current {:shelf []}
+                            :text (out "番号: 1" "種類: 開発" "名前: 新しい道具" (str "1: " sentence))}))]
+    (let [result (accept "12月12日に公開されました。")]
+      (is (= :ok (:status result)))
+      (is (= ["12月12日に公開されました。"] (get-in result [:shelf 0 :pages]))))
+    (let [result (accept "13日に公開されました。")]
+      (is (= [:failed :numbers] [(:status result) (:reason result)]))
+      (is (= [] (:shelf result))))))
+
 (deftest head-lines
   (let [e {:kind "開発" :label "gihyo.jp" :item-at (jst 9 0 6)}]
     (is (= "開発 ・ gihyo.jp 12月6日 ・ 2/5" (t/head-line e 2 5)))

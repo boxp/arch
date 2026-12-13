@@ -344,7 +344,7 @@
   "英字・数字・語・文字の決まり。source は英字と数字を許す元の文。外れたら理由。"
   [s source z]
   (let [letters (disj (into names (re-seq #"[A-Za-z]+" source)) "BOXP")
-        nums (into #{(str (.getMonthValue z)) (str (.getDayOfMonth z))} (re-seq #"\d+" source))]
+        nums (into (hash-set (str (.getMonthValue z)) (str (.getDayOfMonth z))) (re-seq #"\d+" source))]
     (cond
       (some (complement letters) (re-seq #"[A-Za-z]+" s)) :letters
       (or (re-find #"[０-９]" s) (some (complement nums) (re-seq #"\d+" s))) :numbers
