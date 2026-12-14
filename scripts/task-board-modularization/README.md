@@ -1,6 +1,6 @@
 # runner の分割・競合解消・復元（BOXP-1246）
 
-段階 1 は全 12 部品の移動を複数の PR に分けてレビューする。この版では先頭の 01-board-lock と 02-recovery-workspace を順に同じ名前空間へ読み込む。入口には require、パス固定、provider-quota-status 以降の定義と CLI が残る。部品単独では実行しない。
+段階 1 は全 12 部品の移動を複数の PR に分けてレビューする。この版では01-board-lock、02-recovery-workspace、03-quota-review、04-agents を順に同じ名前空間へ読み込む。入口には require、パス固定、localllm-coder-sandbox-args 以降の定義と CLI が残る。部品単独では実行しない。
 
 ## 同一性の確認
 

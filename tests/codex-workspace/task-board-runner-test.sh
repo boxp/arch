@@ -640,11 +640,20 @@ test_fable_stream_json() {
   ((observed <= finished - 2)) || fail "subscription observation was delayed until process exit"
 }
 
+agent_source_file() {
+  # Mutation coverage inlines the parts into the entry in its sandbox.
+  if grep -q '^(defn run-agent!' "${RUNNER}"; then
+    echo "${RUNNER}"
+  else
+    echo "${RUNNER%/*}/runner/04-agents.bb"
+  fi
+}
+
 test_claude_pump_drains_when_events_log_cannot_open() {
   local tmp
   tmp="$(mktemp -d)"
   mkdir -p "${tmp}/events.jsonl"
-  TEST_RUNNER="${RUNNER}" TEST_STATE="${tmp}/state" TEST_LOG_PATH="${tmp}/events.jsonl" bb -e '
+  TEST_RUNNER="${RUNNER}" TEST_AGENT_SOURCE="$(agent_source_file)" TEST_STATE="${tmp}/state" TEST_LOG_PATH="${tmp}/events.jsonl" bb -e '
     (require (quote [clojure.java.io :as io]) (quote [clojure.string :as str]) (quote [cheshire.core :as json]))
     (load-file (str (.getParent (io/file (System/getenv "TEST_RUNNER"))) "/ai_subscription_usage.bb"))
     (def subscription-module-loaded? (atom true))
@@ -652,7 +661,7 @@ test_claude_pump_drains_when_events_log_cannot_open() {
     (def warnings (atom []))
     (defn log! [message] (swap! warnings conj message))
     (defn sanitize-claude-line [line] line)
-    (with-open [reader (java.io.PushbackReader. (io/reader (System/getenv "TEST_RUNNER")))]
+    (with-open [reader (java.io.PushbackReader. (io/reader (System/getenv "TEST_AGENT_SOURCE")))]
       (loop []
         (let [form (read {:eof nil} reader)]
           (when form
@@ -736,6 +745,19 @@ test_claude_pump_drains_when_events_log_cannot_open() {
       (assert (some #(str/includes? % "no final result received") @warnings)))'
 }
 
+prepare_log_failure_runner() {
+  local tmp="$1"
+  cp "$(dirname "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb")"/*.bb "${tmp}/runner/"
+  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${tmp}/runner/"
+  RUNNER="${tmp}/runner/task_board_runner.bb"
+  local source
+  source="$(agent_source_file)"
+  # Make the runner create a directory at the run's events.jsonl path so every
+  # log open/write fails while the agent is still streaming its result.
+  sed -i '/^(defn run-agent!/,/^    (fs\/create-dirs dir)$/ s|^    (fs/create-dirs dir)$|    (fs/create-dirs dir)\n    (fs/create-dirs stdout-path)|' "${source}"
+  grep -q '(fs/create-dirs stdout-path)' "${source}" || fail "runner patch for log failure did not apply"
+}
+
 test_claude_result_survives_events_log_failure() {
   local tmp vault state bin last_message RUNNER
   tmp="$(mktemp -d)"
@@ -743,13 +765,7 @@ test_claude_result_survives_events_log_failure() {
   state="${tmp}/state"
   bin="${tmp}/bin"
   mkdir -p "${bin}" "${tmp}/runner"
-  cp "$(dirname "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb")"/*.bb "${tmp}/runner/"
-  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${tmp}/runner/"
-  RUNNER="${tmp}/runner/task_board_runner.bb"
-  # Make the runner create a directory at the run's events.jsonl path so every
-  # log open/write fails while the agent is still streaming its result.
-  sed -i '/^(defn run-agent!/,/^    (fs\/create-dirs dir)$/ s|^    (fs/create-dirs dir)$|    (fs/create-dirs dir)\n    (fs/create-dirs stdout-path)|' "${RUNNER}"
-  grep -q '(fs/create-dirs stdout-path)' "${RUNNER}" || fail "runner patch for log failure did not apply"
+  prepare_log_failure_runner "${tmp}"
   make_fake_claude "${bin}"
   write_board "${vault}" "- [ ] [[Tickets/BOXP-144|BOXP-144: log failure]] #ticket status::in-progress"
   write_ticket "${vault}" BOXP-144 in-progress claude-sonnet
@@ -767,11 +783,7 @@ test_claude_stream_progress_prevents_idle_timeout_when_log_unwritable() {
   state="${tmp}/state"
   bin="${tmp}/bin"
   mkdir -p "${bin}" "${tmp}/runner"
-  cp "$(dirname "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb")"/*.bb "${tmp}/runner/"
-  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${tmp}/runner/"
-  RUNNER="${tmp}/runner/task_board_runner.bb"
-  sed -i '/^(defn run-agent!/,/^    (fs\/create-dirs dir)$/ s|^    (fs/create-dirs dir)$|    (fs/create-dirs dir)\n    (fs/create-dirs stdout-path)|' "${RUNNER}"
-  grep -q '(fs/create-dirs stdout-path)' "${RUNNER}" || fail "runner patch for log failure did not apply"
+  prepare_log_failure_runner "${tmp}"
   make_fake_claude "${bin}"
   write_board "${vault}" "- [ ] [[Tickets/BOXP-145|BOXP-145: streaming progress]] #ticket status::in-progress"
   write_ticket "${vault}" BOXP-145 in-progress claude-sonnet

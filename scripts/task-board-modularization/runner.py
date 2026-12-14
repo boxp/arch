@@ -7,8 +7,10 @@ from pathlib import Path
 SECTIONS = [
     ("01-board-lock", None),
     ("02-recovery-workspace", b"(defn close-interrupted-lock!"),
+    ("03-quota-review", b"(defn provider-quota-status"),
+    ("04-agents", b"(def review-designation-marker-re"),
 ]
-NEXT = b'(defn provider-quota-status'
+NEXT = b'(defn localllm-coder-sandbox-args'
 HEADER_END = b'(def runner-entry-file *file*)\n'
 LOAD_START = b';; BOXP-1246: load definitions in their original order in the current namespace.\n'
 LOAD_END = b';; BOXP-1246: end of ordered runner parts.\n'
