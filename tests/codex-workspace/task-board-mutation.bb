@@ -27,6 +27,21 @@
 
 (def root (-> *file* fs/absolutize fs/parent fs/parent fs/parent str))
 
+;; Reconstitute the stage-0 source in isolated mutation sandboxes. The original
+;; entry path still executes normally and coverage includes all ordered parts.
+(defn source [file]
+  (let [src (slurp (str root "/" file))]
+    (if (= file "docker/codex-workspace/task-board/task_board_runner.bb")
+      (let [start (.indexOf src ";; BOXP-1246: load definitions")
+            end-marker ";; BOXP-1246: end of ordered runner parts.\n"
+            end (.indexOf src end-marker)
+            parts (sort (fs/glob (str root "/docker/codex-workspace/task-board/runner") "*.bb"))]
+        (when (or (neg? start) (neg? end) (not= 12 (count parts)))
+          (throw (ex-info "runner parts missing" {:file file})))
+        (str (subs src 0 (dec start)) (apply str (map #(slurp (str %)) parts))
+             (subs src (+ end (count end-marker)))))
+      src)))
+
 ;; ---------------------------------------------------------------------------
 ;; Mutation operators
 
@@ -287,7 +302,7 @@
   "Which runner test cases reach which target function, and how long each case takes."
   [config group out jobs]
   (let [file (:file group)
-        src (slurp (str root "/" file))
+        src (source file)
         instrumented (instrument src (:fns group))
         cases (runner-cases)
         sandboxes (vec (for [w (range jobs)] (make-sandbox! config (fs/path out "sandbox" (str "cov-" w)))))]
@@ -350,7 +365,7 @@
 
 (defn run-group! [config group {:keys [out jobs fn-filter max-cases allow-coverage-failures]}]
   (let [file (:file group)
-        src (slurp (str root "/" file))
+        src (source file)
         fns (cond->> (:fns group) fn-filter (filter #(= (str %) fn-filter)))
         mutants (vec (mapcat #(mutants-for src %) fns))
         started (System/currentTimeMillis)
@@ -411,7 +426,7 @@
 
 (defn fn-coverage! [config {:keys [out jobs allow-coverage-failures]}]
   (let [{:keys [file tests]} (:fn-coverage config)
-        src (slurp (str root "/" file))
+        src (source file)
         fns (all-defns src)
         lines (into {} (for [loc (take-while some? (iterate z/right (parse-file src)))
                              :let [f (defn-name loc)] :when f]
@@ -515,7 +530,7 @@
           (println (str "report: " out "/fn-coverage.md"))))
       (some #{"--list"} args)
       (doseq [g groups]
-        (let [src (slurp (str root "/" (:file g)))]
+        (let [src (source (:file g))]
           (println (str (:name g) " (" (:file g) ")"))
           (doseq [f (:fns g)]
             (let [ms (mutants-for src f)]

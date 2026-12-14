@@ -278,11 +278,15 @@
                          (:harness-version (edn/read-string (slurp (str (fs/path out "budget.edn")))))))]
     (fs/create-dirs tb)
     (doseq [n ["harness_eval.bb" "task_board_runner.bb"]] (fs/copy (fs/path task-board-dir n) (fs/path tb n)))
+    (fs/copy-tree (fs/path task-board-dir "runner") (fs/path tb "runner"))
     (let [v1 (plan-version)]
       (is (re-matches #"tb-[0-9a-f]{12}" v1) "Git repository の外でも unknown にならない")
       (is (= v1 (plan-version)) "内容が同じなら同じ版")
-      (spit (str (fs/path tb "task_board_runner.bb")) "\n;; changed\n" :append true)
-      (is (not= v1 (plan-version)) "runner が変われば別の版"))))
+      (spit (str (fs/path tb "runner" "01-board-lock.bb")) "\n;; changed\n" :append true)
+      (is (not= v1 (plan-version)) "runner 部品が変われば別の版")
+      (let [v2 (plan-version)]
+        (spit (str (fs/path tb "task_board_runner.bb")) "\n;; changed\n" :append true)
+        (is (not= v2 (plan-version)) "runner が変われば別の版")))))
 
 (deftest run-refuses-when-content-differs-from-the-plan
   (let [setup (fn [plan-args]

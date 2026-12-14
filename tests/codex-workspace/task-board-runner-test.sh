@@ -736,6 +736,22 @@ test_claude_pump_drains_when_events_log_cannot_open() {
       (assert (some #(str/includes? % "no final result received") @warnings)))'
 }
 
+prepare_log_failure_runner() {
+  local tmp="$1"
+  cp "$(dirname "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb")"/*.bb "${tmp}/runner/"
+  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${tmp}/runner/"
+  RUNNER="${tmp}/runner/task_board_runner.bb"
+  # Mutation coverage inlines the parts into the entry in its sandbox.
+  local source="${tmp}/runner/runner/04-agents.bb"
+  if grep -q '^(defn run-agent!' "${RUNNER}"; then
+    source="${RUNNER}"
+  fi
+  # Make the runner create a directory at the run's events.jsonl path so every
+  # log open/write fails while the agent is still streaming its result.
+  sed -i '/^(defn run-agent!/,/^    (fs\/create-dirs dir)$/ s|^    (fs/create-dirs dir)$|    (fs/create-dirs dir)\n    (fs/create-dirs stdout-path)|' "${source}"
+  grep -q '(fs/create-dirs stdout-path)' "${source}" || fail "runner patch for log failure did not apply"
+}
+
 test_claude_result_survives_events_log_failure() {
   local tmp vault state bin last_message RUNNER
   tmp="$(mktemp -d)"
@@ -743,12 +759,7 @@ test_claude_result_survives_events_log_failure() {
   state="${tmp}/state"
   bin="${tmp}/bin"
   mkdir -p "${bin}" "${tmp}/runner"
-  cp "$(dirname "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb")"/*.bb "${tmp}/runner/"
-  RUNNER="${tmp}/runner/task_board_runner.bb"
-  # Make the runner create a directory at the run's events.jsonl path so every
-  # log open/write fails while the agent is still streaming its result.
-  sed -i '/^(defn run-agent!/,/^    (fs\/create-dirs dir)$/ s|^    (fs/create-dirs dir)$|    (fs/create-dirs dir)\n    (fs/create-dirs stdout-path)|' "${RUNNER}"
-  grep -q '(fs/create-dirs stdout-path)' "${RUNNER}" || fail "runner patch for log failure did not apply"
+  prepare_log_failure_runner "${tmp}"
   make_fake_claude "${bin}"
   write_board "${vault}" "- [ ] [[Tickets/BOXP-144|BOXP-144: log failure]] #ticket status::in-progress"
   write_ticket "${vault}" BOXP-144 in-progress claude-sonnet
@@ -766,10 +777,7 @@ test_claude_stream_progress_prevents_idle_timeout_when_log_unwritable() {
   state="${tmp}/state"
   bin="${tmp}/bin"
   mkdir -p "${bin}" "${tmp}/runner"
-  cp "$(dirname "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb")"/*.bb "${tmp}/runner/"
-  RUNNER="${tmp}/runner/task_board_runner.bb"
-  sed -i '/^(defn run-agent!/,/^    (fs\/create-dirs dir)$/ s|^    (fs/create-dirs dir)$|    (fs/create-dirs dir)\n    (fs/create-dirs stdout-path)|' "${RUNNER}"
-  grep -q '(fs/create-dirs stdout-path)' "${RUNNER}" || fail "runner patch for log failure did not apply"
+  prepare_log_failure_runner "${tmp}"
   make_fake_claude "${bin}"
   write_board "${vault}" "- [ ] [[Tickets/BOXP-145|BOXP-145: streaming progress]] #ticket status::in-progress"
   write_ticket "${vault}" BOXP-145 in-progress claude-sonnet
@@ -9627,6 +9635,7 @@ test_handoff_resume_event_module_unavailable() {
   mkdir -p "${bin}" "${state}/transitions" "${broken}"
   make_fake_codex "${bin}"
   cp "${ROOT_DIR}"/docker/codex-workspace/task-board/*.bb "${broken}/"
+  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${broken}/"
   printf '(ns task-board-events)\n(this is not valid\n' >"${broken}/task_board_events.bb"
   write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::ready assignee::boxp"
   write_ticket "${vault}" "${id}" ready boxp
@@ -9782,6 +9791,7 @@ test_handoff_refused_block_event_unavailable() {
   mkdir -p "${bin}" "${state}" "${broken}"
   make_fake_codex "${bin}"
   cp "${ROOT_DIR}"/docker/codex-workspace/task-board/*.bb "${broken}/"
+  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${broken}/"
   printf '(ns task-board-events)\n(this is not valid\n' >"${broken}/task_board_events.bb"
   handoff_setup "${vault}" "${id}"
   (
