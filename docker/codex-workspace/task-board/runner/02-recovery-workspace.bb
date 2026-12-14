@@ -359,6 +359,7 @@
   (let [dir (fs/path (root) "runs" ticket-id)]
     (when (fs/exists? dir)
       (->> (fs/list-dir dir)
+           (sort-by #(str (fs/file-name %)))
            (map #(fs/path % "summary.edn"))
            (filter fs/exists?)
            (map #(try (read-edn-file % nil) (catch Exception _ nil)))
@@ -1838,8 +1839,8 @@
 (defn continuation-gate-prompt
   "Tell a continuation run which PR heads the runner's gates passed, so a merge
   decision is made against the reviewed head rather than the agent's memory."
-  [ticket-id]
-  (let [gate (:review-gate (last (previous-run-summaries ticket-id)))]
+  [previous]
+  (let [gate (:review-gate (last previous))]
     (when (and (:ok? gate) (seq (:checked-pr-heads gate)))
       (str "Runner PR gates passed in the previous run for these PR heads: "
            (str/join ", " (map (fn [[url head]] (str url " @ " head)) (:checked-pr-heads gate)))

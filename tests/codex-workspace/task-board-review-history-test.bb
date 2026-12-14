@@ -1228,5 +1228,57 @@
           (is (re-find #"\[prior:H2\] \[prior:H5\]" (str (get-in @captured [:opts :in])))
               "the prompt shows how one finding names several earlier Hn"))))))
 
+;; BOXP-1248: continuation history (task-board-review-context spec).
+(defn permutations [xs]
+  (if (empty? xs) [[]]
+      (for [x xs, tail (permutations (remove #{x} xs))] (cons x tail))))
+
+(deftest ordered-valid-summaries
+  (with-env ""
+    (fn [{:keys [runs]}]
+      ;; The last two IDs also exercise the tie-break within a UTC second.
+      (let [ids ["20261214T191133Z-a" "20261214T192611Z-a" "20261214T194412Z-a" "20261214T194412Z-b"]
+            paths (mapv #(write-run! runs % {:summary {:id %}}) ids)]
+        (doseq [order (permutations paths)]
+          (with-redefs [fs/list-dir (constantly order)]
+            (is (= (rest ids) (map :id (previous-run-summaries "BOXP-1"))))))
+        (fs/delete (fs/path (last paths) "summary.edn"))
+        (spit (str (fs/path (nth paths 2) "summary.edn")) "{")
+        (is (= (take 2 ids) (map :id (previous-run-summaries "BOXP-1"))))))))
+
+(deftest latest-gate-only
+  (let [old {:review-gate {:ok? true :checked-pr-heads {pr "fd2c8dd"}}}
+        good {:review-gate {:ok? true :checked-pr-heads {pr "bb732b2"}}}
+        prompt (continuation-gate-prompt [old good])]
+    (is (str/includes? prompt (str pr " @ bb732b2")))
+    (is (not (str/includes? prompt "fd2c8dd")))
+    (is (str/includes? prompt "head has since changed"))
+    (doseq [latest [{:review-gate {:ok? false :checked-pr-heads {pr "bb732b2"}}}
+                    {} {:review-gate {:ok? true :checked-pr-heads {}}}]]
+      (is (nil? (continuation-gate-prompt [old latest]))))
+    (is (nil? (continuation-gate-prompt [])))))
+
+;; BOXP-1243 observed this enumeration order. The previous runner selected
+;; 19:26:11 (fd2c8dd) and enumerated a second time for the gate text.
+(deftest prompt-shares-one-snapshot
+  (with-env ""
+    (fn [{:keys [runs]}]
+      (let [times ["193324" "191133" "194544" "191654" "192438" "194514" "192234" "194412" "192611"]
+            summary (fn [t] {:time t :review-gate
+                             {:ok? true :checked-pr-heads {pr (if (neg? (compare t "193324")) "fd2c8dd" "bb732b2")}}})
+            dirs (mapv #(write-run! runs (str "20261213T" % "Z-test") {:summary (summary %)}) times)
+            expected (mapv summary ["194412" "194514" "194544"])
+            calls (atom 0)
+            list-dir fs/list-dir]
+        (with-redefs [fs/list-dir (fn [dir]
+                                    (if (= dir runs)
+                                      (do (swap! calls inc) dirs)
+                                      (list-dir dir)))]
+          (let [prompt (prompt-for :implement "BOXP-1" "In Progress" {} "codex" nil)]
+            (is (= 1 @calls))
+            (is (str/includes? prompt (str "Previous run summaries:\n" (pr-str expected))))
+            (is (str/includes? prompt (str pr " @ bb732b2")))
+            (is (not (str/includes? prompt "fd2c8dd")))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

@@ -4,7 +4,7 @@
 
 ## 同一性の確認
 
-段階 0 の本体と分割直前の 53c8fd8f1 の差分は、自己テストが禁止操作を探す対象を入口と部品の両方にした 1 箇所だけ。PR の squash 後も分割直前の内容を検証できるよう SHA-256 を記す。以下はリポジトリのルートで実行する。作業用ディレクトリには空の場所を指定する。
+段階 0 の本体と分割直前の 53c8fd8f1 の差分は、自己テストが禁止操作を探す対象を入口と部品の両方にした 1 箇所だけ。競合解消時に main の 0002dc321 にもこの自己テスト差分を適用して分割した。以下の SHA-256 はその単一ファイルの値で、squash 後も比較できる。以下はリポジトリのルートで実行する。作業用ディレクトリには空の場所を指定する。
 
 ```sh
 p=docker/codex-workspace/task-board/task_board_runner.bb
@@ -12,13 +12,16 @@ tool=scripts/task-board-modularization/runner.py
 work=$(mktemp -d)
 python3 "$tool" join "$p" "$work/task_board_runner.bb"
 sha256sum "$work/task_board_runner.bb"
-git show "53c8fd8f1:$p" | cmp - "$work/task_board_runner.bb"  # PR の履歴がある場合
+# PR の履歴がある場合は main に自己テスト差分だけを当てて照合する
+git show "0002dc321:$p" > "$work/base.bb"
+git diff bc8ff05d9 53c8fd8f1 -- "$p" | patch -o "$work/expected.bb" "$work/base.bb"
+cmp "$work/expected.bb" "$work/task_board_runner.bb"
 python3 "$tool" split "$work/task_board_runner.bb"
 cmp "$p" "$work/task_board_runner.bb"
-diff -r "$(dirname "$p")/runner" "$work/runner"
+diff -r -x retirements.edn "$(dirname "$p")/runner" "$work/runner"
 ```
 
-分割直前の SHA-256 は `65eca9d61b667ade952f6d842ddee8fc7a45a4b1237cbe6ca3d9b4045fd14668`。分割後にロジックを編集した場合、結合結果にはその変更も含まれる。
+分割直前の SHA-256 は `93174fb1023b7295dd04cb7796c0189944499f6c5f22b9710021fdabb89e2440`。管理用の `retirements.edn` は分割対象外。分割後にロジックを編集した場合、結合結果にはその変更も含まれる。
 
 ## 先行する単一ファイルの枝を取り込む場合
 
