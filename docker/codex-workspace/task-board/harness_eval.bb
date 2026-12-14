@@ -120,11 +120,14 @@
     (apply str (map #(format "%02x" %) (.digest md)))))
 
 (defn harness-content-version
-  "ハーネス版の既定値。image には .git が入らないので、self-dir 直下のファイル (runner と評価本体) の
+  "ハーネス版の既定値。image には .git が入らないので、self-dir 直下と runner/ 内のファイル (runner と評価本体) の
   名前と内容の sha256 で識別する。checkout と image で内容が同じなら同じ値になる。"
   []
-  (str "tb-" (subs (content-sha256 (for [f (fs/list-dir self-dir) :when (fs/regular-file? f)]
-                                     [(str (fs/file-name f)) f]))
+  (str "tb-" (subs (content-sha256 (for [f (concat (fs/list-dir self-dir)
+                                                  (when (fs/exists? (fs/path self-dir "runner"))
+                                                    (fs/glob (fs/path self-dir "runner") "*.bb")))
+                                           :when (fs/regular-file? f)]
+                                     [(str (fs/relativize self-dir f)) f]))
                    0 12)))
 
 (defn tasks-content-version

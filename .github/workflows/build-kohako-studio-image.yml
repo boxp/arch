@@ -11,6 +11,7 @@ on:
       # BOXP-766: モデルが変わった PR でも家の人形の表との食い違いを見る
       - 'docker/codex-workspace/model-catalog.edn'
       - 'docker/codex-workspace/task-board/task_board_runner.bb'
+      - 'docker/codex-workspace/task-board/runner/*.bb'
   workflow_dispatch: {}
 
 permissions: {}

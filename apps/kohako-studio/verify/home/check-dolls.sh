@@ -6,12 +6,12 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 dolls="$root/apps/kohako-studio/bff/src/dolls.ts"
 catalog="$root/docker/codex-workspace/model-catalog.edn"
-runner="$root/docker/codex-workspace/task-board/task_board_runner.bb"
+runner=("$root"/docker/codex-workspace/task-board/runner/*.bb)
 pairs() {
   # カタログ: "role" {:family "x" :model "m" ...}
   sed -nE 's/^ *"([a-z0-9-]+)" \{:family "[a-z0-9-]+" :model "([a-z0-9.-]+)".*/\1 \2/p' "$catalog"
   # runner: (def assignee->model ... {"codex" "gpt-..." ...})
-  awk '/^\(def assignee->model/{on=1;next} on&&/^\(/{exit} on' "$runner" |
+  awk '/^\(def assignee->model/{on=1;next} on&&/^\(/{exit} on' "${runner[@]}" |
     sed -nE 's/.*"([a-z0-9-]+)" +"([a-z0-9.-]+)".*/\1 \2/p'
 }
 home_model() { sed -nE "s/^ *'?$1'?: \\{ model: '([a-z0-9.-]+)'.*/\\1/p" "$dolls" | head -1; }

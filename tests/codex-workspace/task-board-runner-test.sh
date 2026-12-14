@@ -744,6 +744,7 @@ test_claude_result_survives_events_log_failure() {
   bin="${tmp}/bin"
   mkdir -p "${bin}" "${tmp}/runner"
   cp "$(dirname "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb")"/*.bb "${tmp}/runner/"
+  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${tmp}/runner/"
   RUNNER="${tmp}/runner/task_board_runner.bb"
   # Make the runner create a directory at the run's events.jsonl path so every
   # log open/write fails while the agent is still streaming its result.
@@ -767,6 +768,7 @@ test_claude_stream_progress_prevents_idle_timeout_when_log_unwritable() {
   bin="${tmp}/bin"
   mkdir -p "${bin}" "${tmp}/runner"
   cp "$(dirname "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb")"/*.bb "${tmp}/runner/"
+  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${tmp}/runner/"
   RUNNER="${tmp}/runner/task_board_runner.bb"
   sed -i '/^(defn run-agent!/,/^    (fs\/create-dirs dir)$/ s|^    (fs/create-dirs dir)$|    (fs/create-dirs dir)\n    (fs/create-dirs stdout-path)|' "${RUNNER}"
   grep -q '(fs/create-dirs stdout-path)' "${RUNNER}" || fail "runner patch for log failure did not apply"
@@ -9627,6 +9629,7 @@ test_handoff_resume_event_module_unavailable() {
   mkdir -p "${bin}" "${state}/transitions" "${broken}"
   make_fake_codex "${bin}"
   cp "${ROOT_DIR}"/docker/codex-workspace/task-board/*.bb "${broken}/"
+  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${broken}/"
   printf '(ns task-board-events)\n(this is not valid\n' >"${broken}/task_board_events.bb"
   write_board "${vault}" "- [ ] [[Tickets/${id}|${id}: resume]] #ticket status::ready assignee::boxp"
   write_ticket "${vault}" "${id}" ready boxp
@@ -9782,6 +9785,7 @@ test_handoff_refused_block_event_unavailable() {
   mkdir -p "${bin}" "${state}" "${broken}"
   make_fake_codex "${bin}"
   cp "${ROOT_DIR}"/docker/codex-workspace/task-board/*.bb "${broken}/"
+  cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${broken}/"
   printf '(ns task-board-events)\n(this is not valid\n' >"${broken}/task_board_events.bb"
   handoff_setup "${vault}" "${id}"
   (
