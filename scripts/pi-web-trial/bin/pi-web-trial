@@ -347,7 +347,9 @@ proc_alive() {
 }
 
 group_alive() {
-  ps -o stat= -g "$1" 2>/dev/null | grep -qv '^Z'
+  local s
+  s="$(ps -o stat= -g "$1" 2>/dev/null)" && [[ -n "$s" ]] || return 1
+  grep -qv "^Z" <<<"$s"
 }
 
 sup_children_alive() {
