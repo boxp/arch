@@ -1,0 +1,18 @@
+[{:target "waiting-migrate" :ticket "BOXP-883"
+  :conditions [{:description "移行完了を元票で確認" :once true
+                :evidence {:confirmed true :verified-at "2026-12-14" :by "BOXP-1247 調査" :source "Tickets/BOXP-883.md 2026-12-01 20:16:12 UTC: 9件移行、再 dry-run 対象0件"}}
+               {:description "30日間実行なし" :days 30}]}
+ {:target "localllm-migrate-markers" :ticket "BOXP-306"
+  :conditions [{:description "移行完了を元票で確認" :once true
+                :evidence {:confirmed true :verified-at "2026-12-14" :by "BOXP-1247 調査" :source "Tickets/BOXP-306.md 2026-11-03 21:19:44 UTC: 適用後 dry-run 対象0件"}}
+               {:description "30日間実行なし" :days 30}]}
+ {:target "localllm-rollback / localllm-accept の廃止案内" :ticket "BOXP-306"
+  :conditions [{:description "30日間呼び出しなし" :days 30}]}
+ {:target "Review レーンの読み取り互換" :ticket "BOXP-395"
+  :conditions [{:description "Board に見出しとカードが30日間ない" :days 30}]}
+ {:target "autonomy-v2-enabled? と分岐" :ticket "BOXP-203"
+  :conditions [{:description "本人が autonomy v2 を進めないと決定"}]}
+ {:target "gate-budget-granted" :ticket "BOXP-369"
+  :conditions [{:description "参照なしを個別に確認" :single-definition true}]}
+ {:target "review-history-desc-limit" :ticket "BOXP-935"
+  :conditions [{:description "参照なしを個別に確認" :single-definition true}]}]
