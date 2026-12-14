@@ -11,8 +11,11 @@ SECTIONS = [
     ("04-agents", b"(def review-designation-marker-re"),
     ("05-coder-continuation", b"(defn localllm-coder-sandbox-args"),
     ("06-findings-wait", b";; Records whose Notes write and pending-file write both failed."),
+    ("07-handoff", b"(defn committed-chain-length"),
+    ("08-process-card", b"(defn process-card-inner!"),
+    ("09-worktrees", b"(defn ticket-assignee"),
 ]
-NEXT = b'(defn committed-chain-length'
+NEXT = b'(defn prune-ghq-worktrees!'
 HEADER_END = b'(def runner-entry-file *file*)\n'
 LOAD_START = b';; BOXP-1246: load definitions in their original order in the current namespace.\n'
 LOAD_END = b';; BOXP-1246: end of ordered runner parts.\n'
