@@ -2370,6 +2370,7 @@
   (let [dir (fs/path (root) "runs" ticket-id)]
     (when (fs/exists? dir)
       (->> (fs/list-dir dir)
+           (sort-by #(str (fs/file-name %)))
            (map #(fs/path % "summary.edn"))
            (filter fs/exists?)
            (map #(try (read-edn-file % nil) (catch Exception _ nil)))
@@ -3849,8 +3850,8 @@
 (defn continuation-gate-prompt
   "Tell a continuation run which PR heads the runner's gates passed, so a merge
   decision is made against the reviewed head rather than the agent's memory."
-  [ticket-id]
-  (let [gate (:review-gate (last (previous-run-summaries ticket-id)))]
+  [previous]
+  (let [gate (:review-gate (last previous))]
     (when (and (:ok? gate) (seq (:checked-pr-heads gate)))
       (str "Runner PR gates passed in the previous run for these PR heads: "
            (str/join ", " (map (fn [[url head]] (str url " @ " head)) (:checked-pr-heads gate)))
@@ -4301,7 +4302,7 @@
         review-contract (str "The codex review gate blocks only on P0/P1 findings; P2/P3/nit feedback is non-blocking and is not a reason to loop.\n"
                              "When repository changes are part of the work, create or update a GitHub PR before returning TASK_BOARD_RESULT: continue.\n"
                              "If you return TASK_BOARD_RESULT: continue, include either a GitHub PR URL or exactly one line TASK_BOARD_REVIEW_PR: none when no repository changes were made.\n"
-                             (continuation-gate-prompt ticket-id)
+                             (continuation-gate-prompt previous)
                              (lane-contract))]
     (case action
       :groom
