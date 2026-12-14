@@ -13228,7 +13228,10 @@
               ;; the patch is a copy, not necessarily complete, so the runner never
               ;; puts the worktree back after a run (no reset / clean on any path).
               ["coder runner never resets or cleans the worktree after a run"
-               (let [src (slurp localllm-coder-runner-source-path)]
+               (let [parts (fs/path (fs/parent localllm-coder-runner-source-path) "runner")
+                     src (str (slurp localllm-coder-runner-source-path)
+                              (when (fs/directory? parts)
+                                (apply str (map #(slurp (str %)) (sort (fs/glob parts "*.bb"))))))]
                  [(boolean (re-find #"\"clean\" \"-q\"" src))
                   (boolean (re-find #"\"reset\" \"-q\" \"--hard\" base\]\)" src))
                   (some? (resolve 'localllm-coder-reset!))])
