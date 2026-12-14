@@ -640,11 +640,20 @@ test_fable_stream_json() {
   ((observed <= finished - 2)) || fail "subscription observation was delayed until process exit"
 }
 
+agent_source_file() {
+  # Mutation coverage inlines the parts into the entry in its sandbox.
+  if grep -q '^(defn run-agent!' "${RUNNER}"; then
+    echo "${RUNNER}"
+  else
+    echo "${RUNNER%/*}/runner/04-agents.bb"
+  fi
+}
+
 test_claude_pump_drains_when_events_log_cannot_open() {
   local tmp
   tmp="$(mktemp -d)"
   mkdir -p "${tmp}/events.jsonl"
-  TEST_RUNNER="${RUNNER}" TEST_STATE="${tmp}/state" TEST_LOG_PATH="${tmp}/events.jsonl" bb -e '
+  TEST_RUNNER="${RUNNER}" TEST_AGENT_SOURCE="$(agent_source_file)" TEST_STATE="${tmp}/state" TEST_LOG_PATH="${tmp}/events.jsonl" bb -e '
     (require (quote [clojure.java.io :as io]) (quote [clojure.string :as str]) (quote [cheshire.core :as json]))
     (load-file (str (.getParent (io/file (System/getenv "TEST_RUNNER"))) "/ai_subscription_usage.bb"))
     (def subscription-module-loaded? (atom true))
@@ -652,7 +661,7 @@ test_claude_pump_drains_when_events_log_cannot_open() {
     (def warnings (atom []))
     (defn log! [message] (swap! warnings conj message))
     (defn sanitize-claude-line [line] line)
-    (with-open [reader (java.io.PushbackReader. (io/reader (System/getenv "TEST_RUNNER")))]
+    (with-open [reader (java.io.PushbackReader. (io/reader (System/getenv "TEST_AGENT_SOURCE")))]
       (loop []
         (let [form (read {:eof nil} reader)]
           (when form
@@ -741,11 +750,8 @@ prepare_log_failure_runner() {
   cp "$(dirname "${ROOT_DIR}/docker/codex-workspace/task-board/task_board_runner.bb")"/*.bb "${tmp}/runner/"
   cp -R "${ROOT_DIR}/docker/codex-workspace/task-board/runner" "${tmp}/runner/"
   RUNNER="${tmp}/runner/task_board_runner.bb"
-  # Mutation coverage inlines the parts into the entry in its sandbox.
-  local source="${tmp}/runner/runner/04-agents.bb"
-  if grep -q '^(defn run-agent!' "${RUNNER}"; then
-    source="${RUNNER}"
-  fi
+  local source
+  source="$(agent_source_file)"
   # Make the runner create a directory at the run's events.jsonl path so every
   # log open/write fails while the agent is still streaming its result.
   sed -i '/^(defn run-agent!/,/^    (fs\/create-dirs dir)$/ s|^    (fs/create-dirs dir)$|    (fs/create-dirs dir)\n    (fs/create-dirs stdout-path)|' "${source}"
