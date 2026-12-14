@@ -158,6 +158,71 @@
     (is (not (check-failed? {:status "COMPLETED" :conclusion "SUCCESS"})))
     (is (not (check-failed? {:status "QUEUED"})))))
 
+(deftest ci-handoff-uses-only-confirmed-metadata
+  (let [url "https://github.com/boxp/arch/pull/7"
+        sha (apply str (repeat 40 "a"))
+        link "https://github.com/boxp/arch/actions/runs/12/job/34"
+        check {:__typename "CheckRun" :name "lint-shell" :workflowName "lint-shell"
+               :status "COMPLETED" :conclusion "FAILURE" :detailsUrl link}
+        pr {:url url :headRefOid sha :mergeStateStatus "CLEAN" :statusCheckRollup [check]}
+        run {:id 12 :event "pull_request" :name "lint-shell" :head_sha sha
+             :pull_requests [{:number 7 :head {:sha sha}}]}
+        step {:name "Run scripts/lint-shell.sh" :status "completed" :conclusion "failure"}
+        job {:id 34 :run_id 12 :head_sha sha :html_url link :name "lint-shell"
+             :status "completed" :conclusion "failure" :steps [step] :output "SECRET"}
+        diagnose (fn [p r j]
+                   (with-redefs [pr-view (constantly p) no-ci-repo? (constantly false)
+                                 pr-gate-timeout-seconds (constantly -1)
+                                 run-dir (constantly "test-run")
+                                 write-edn-file! (fn [_ _])
+                                 run-string! (fn [args _]
+                                               (is (= ["timeout" "-k" "1" "5" "gh" "api"] (vec (butlast args))))
+                                               (json/generate-string
+                                                (case (last args)
+                                                  "repos/boxp/arch/actions/runs/12" r
+                                                  "repos/boxp/arch/actions/jobs/34" (or j (throw (Exception. "SECRET")))
+                                                  (throw (Exception. "SECRET")))))]
+                     (let [gate (wait-for-pr-state! url)]
+                       (is (= :ci (:gate gate)))
+                       (is (false? (:ok? gate)))
+                       (persist-pr-gate-diagnostic! "BOXP-1252" "run" gate))))
+        detail (:detail (diagnose pr run job))]
+    (with-redefs [latest-pr-gate-retry (constantly {:pr-url url :gate "ci" :diagnostic {:detail detail}})]
+      (is (str/includes? (pr-gate-retry-prompt "BOXP-1252") detail)))
+    (doseq [expected ["boxp/arch#7" sha "job-id=34" "check=lint-shell" "job=lint-shell" "step=Run scripts/lint-shell.sh" "shell lint"]]
+      (is (str/includes? detail expected)))
+    (is (not (str/includes? detail "SECRET")))
+    (doseq [[p r j] [[(assoc pr :url (str url "0")) run job]
+                     [(dissoc pr :headRefOid) run job]
+                     [(assoc-in pr [:statusCheckRollup 0 :detailsUrl] (str link "?SECRET")) run job]
+                     [(assoc-in pr [:statusCheckRollup 0 :name] "lint-shell\nSECRET") run job]
+                     [(assoc-in pr [:statusCheckRollup 0 :conclusion] "TIMED_OUT") run job]
+                     [(assoc-in pr [:statusCheckRollup 0 :workflowName] "SECRET") run job]
+                     [(assoc pr :statusCheckRollup [(assoc check :conclusion "SUCCESS")
+                                                   (assoc check :name "SECRET")]) run job]
+                     [pr (assoc-in run [:pull_requests 0 :number] 8) job]
+                     [pr (assoc run :pull_requests []) job]
+                     [pr (assoc run :head_sha "old") job]
+                     [pr run (assoc job :head_sha "old")]
+                     [pr run (assoc job :run_id 13)]
+                     [pr run (assoc job :id 35)]
+                     [pr run (assoc job :conclusion "success")]
+                     [pr run (assoc job :name "SECRET")]
+                     [pr (assoc-in run [:pull_requests 0 :head :sha] "old") job]
+                     [pr (assoc run :name "SECRET") job]
+                     [pr run (assoc job :html_url "SECRET")]
+                     [pr run nil]]]
+      (let [d (diagnose p r j)]
+        (is (= "ci-check-failure" (:category d)))
+        (is (not (re-find #"lint-shell|SECRET" (pr-str d))))))
+    (doseq [s [(assoc step :name "Run scripts/lint-shell.sh\nSECRET") (assoc step :conclusion "success")]]
+      (let [d (diagnose pr run (assoc job :steps [s]))]
+        (is (str/includes? (:detail d) "job=lint-shell"))
+        (is (not (re-find #"step=|SECRET" (pr-str d))))))
+    (let [d (diagnose (assoc pr :statusCheckRollup [{:name "SECRET" :status "IN_PROGRESS"}]) nil nil)]
+      (is (= "ci-wait-timeout" (:category d)))
+      (is (not (re-find #"failed|SECRET" (:detail d)))))))
+
 (deftest ci-state-orders-failure-before-pending
   (let [ok {:name "a" :status "COMPLETED" :conclusion "SUCCESS"}
         bad {:name "b" :status "COMPLETED" :conclusion "FAILURE"}
