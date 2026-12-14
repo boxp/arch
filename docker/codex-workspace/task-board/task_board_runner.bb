@@ -7,6 +7,9 @@
          '[clojure.java.io :as io]
          '[clojure.string :as str])
 
+;; Keep the entry path stable when definitions later move into loaded files.
+(def runner-entry-file *file*)
+
 (def lane->status
   {"Backlog" "backlog"
    "Ready" "ready"
@@ -107,7 +110,7 @@
 ;; recording and never affects a run. The runner only writes outbox files: the
 ;; signed delivery runs in the dispatcher container (task_board_events.bb loop).
 (def events-module-path
-  (str (fs/path (fs/parent (fs/canonicalize *file*)) "task_board_events.bb")))
+  (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "task_board_events.bb")))
 
 (def events-module-loaded?
   (delay
@@ -119,13 +122,13 @@
         false))))
 
 ;; BOXP-976: old done cards move to `Boards/Task Board Archive/` (board_archive.bb).
-(def board-archive-module-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "board_archive.bb")))
+(def board-archive-module-path (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "board_archive.bb")))
 (def board-archive-loaded?
   (delay (try (load-file board-archive-module-path) true
               (catch Throwable e (log! (str "board archive module unavailable: " (.getMessage e))) false))))
 (defn board-archive-fn [sym] (when @board-archive-loaded? (resolve (symbol "board-archive" (name sym)))))
 
-(def todo-module-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "task_board_todos.bb")))
+(def todo-module-path (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "task_board_todos.bb")))
 (def todo-module-loaded?
   (delay (try (load-file todo-module-path) true
               (catch Throwable e (log! (str "todo module unavailable: " (.getMessage e))) false))))
@@ -136,7 +139,7 @@
          (catch Throwable e (log! (str "todo view unavailable: " (.getMessage e))) nil))))
 
 (def localllm-docs-module-path
-  (str (fs/path (fs/parent (fs/canonicalize *file*)) "localllm_docs.bb")))
+  (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "localllm_docs.bb")))
 
 (def localllm-docs-module-loaded?
   ;; BOXP-277: document-update route for `assignee: localllm`. Loaded lazily so a
@@ -192,7 +195,7 @@
 ;; a missing or broken module, a full disk or a privacy rejection only loses
 ;; (and counts) observation events and never affects a run.
 (def ai-ops-module-path
-  (str (fs/path (fs/parent (fs/canonicalize *file*)) "ai_ops_ledger.bb")))
+  (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "ai_ops_ledger.bb")))
 
 (def ai-ops-module-loaded?
   (delay
@@ -204,7 +207,7 @@
         false))))
 
 (def conflict-module-path
-  (str (fs/path (fs/parent (fs/canonicalize *file*)) "task_board_conflict.bb")))
+  (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "task_board_conflict.bb")))
 (def conflict-module-loaded?
   (delay (try (load-file conflict-module-path) true
               (catch Throwable e (log! (str "conflict observation module unavailable: " (.getMessage e))) false))))
@@ -219,7 +222,7 @@
        (catch Throwable e (log! (str "conflict observation prompt failed: " (.getMessage e))) nil)))
 
 (def subscription-module-path
-  (str (fs/path (fs/parent (fs/canonicalize *file*)) "ai_subscription_usage.bb")))
+  (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "ai_subscription_usage.bb")))
 
 (def subscription-module-loaded?
   (delay (try (load-file subscription-module-path) true
@@ -227,7 +230,7 @@
                 (log! (str "subscription module unavailable: " (.getMessage e))) false))))
 
 (def provider-quota-module-path
-  (str (fs/path (fs/parent (fs/canonicalize *file*)) "ai_provider_quota.bb")))
+  (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "ai_provider_quota.bb")))
 
 (def provider-quota-module-loaded?
   (delay (try (load-file provider-quota-module-path) true
@@ -236,7 +239,7 @@
 
 ;; BOXP-708: re-observation of a held usage limit (ai_quota_reprobe.bb).
 (def quota-reprobe-module-path
-  (str (fs/path (fs/parent (fs/canonicalize *file*)) "ai_quota_reprobe.bb")))
+  (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "ai_quota_reprobe.bb")))
 
 (def quota-reprobe-module-loaded?
   (delay (try (load-file quota-reprobe-module-path) true
@@ -245,7 +248,7 @@
 
 ;; BOXP-204: non-secret auth expiry metadata of the agent CLIs (ai-ops/agent-auth.prom).
 (def agent-auth-module-path
-  (str (fs/path (fs/parent (fs/canonicalize *file*)) "agent_auth_expiry.bb")))
+  (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "agent_auth_expiry.bb")))
 
 (def agent-auth-module-loaded?
   (delay (try (load-file agent-auth-module-path) true
@@ -7747,7 +7750,7 @@
        (assoc result :bytes (if (fs/exists? patch-path) (fs/size patch-path) 0))
        (do (fs/delete-if-exists patch-path) result)))))
 
-(def localllm-coder-runner-source-path (str (fs/canonicalize *file*)))
+(def localllm-coder-runner-source-path (str (fs/canonicalize runner-entry-file)))
 
 ;; BOXP-1093 spec 閉じ込め 7「成果を消さない」(2026-12-07 codex review P0): the
 ;; patch is a copy and not necessarily a complete one (files the model's own
@@ -7928,7 +7931,7 @@
 ;; that branch's PR. There is deliberately no merge, auto-merge or close step.
 
 (def localllm-coder-sandbox-path
-  (str (fs/path (fs/parent (fs/canonicalize *file*)) "localllm_coder_sandbox.py")))
+  (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "localllm_coder_sandbox.py")))
 
 (def localllm-coder-listen-port 18080)
 
@@ -21574,7 +21577,7 @@
 ;; 段 2a: the home apply port (home_apply.bb). Writes go through the
 ;; runner's locks in the order of move-card!: ticket mutex, board mutex, vault
 ;; writer lock, ticket file lock. Closed unless both settings exist.
-(def home-apply-module-path (str (fs/path (fs/parent (fs/canonicalize *file*)) "home_apply.bb")))
+(def home-apply-module-path (str (fs/path (fs/parent (fs/canonicalize runner-entry-file)) "home_apply.bb")))
 (def home-apply-loaded?
   (delay (try (load-file home-apply-module-path) true
               (catch Throwable e (log! (str "home apply module unavailable: " (.getMessage e))) false))))
