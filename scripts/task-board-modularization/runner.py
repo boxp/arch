@@ -9,8 +9,10 @@ SECTIONS = [
     ("02-recovery-workspace", b"(defn close-interrupted-lock!"),
     ("03-quota-review", b"(defn provider-quota-status"),
     ("04-agents", b"(def review-designation-marker-re"),
+    ("05-coder-continuation", b"(defn localllm-coder-sandbox-args"),
+    ("06-findings-wait", b";; Records whose Notes write and pending-file write both failed."),
 ]
-NEXT = b'(defn localllm-coder-sandbox-args'
+NEXT = b'(defn committed-chain-length'
 HEADER_END = b'(def runner-entry-file *file*)\n'
 LOAD_START = b';; BOXP-1246: load definitions in their original order in the current namespace.\n'
 LOAD_END = b';; BOXP-1246: end of ordered runner parts.\n'
