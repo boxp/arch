@@ -1,0 +1,37 @@
+name: Task board unused candidates
+
+on:
+  pull_request:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Babashka
+        env:
+          BABASHKA_VERSION: 1.12.218
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          curl --retry 5 --retry-all-errors --connect-timeout 30 --max-time 300 -fsSL \
+            "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz" -o "${tmp}/bb.tar.gz"
+          tar -xzf "${tmp}/bb.tar.gz" -C "${tmp}"
+          sudo install -m 0755 "${tmp}/bb" /usr/local/bin/bb
+      - name: Test report
+        run: bb tests/codex-workspace/unused-report-test.bb
+      - name: PR reachability report
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        run: bb scripts/codex-task-board-unused-report.bb reachability >> "$GITHUB_STEP_SUMMARY"
+      - name: Weekly retirement report
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: bb scripts/codex-task-board-unused-report.bb retirements >> "$GITHUB_STEP_SUMMARY"
