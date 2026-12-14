@@ -16,7 +16,7 @@
 (deftest ticket-contents-are-not-trimmed
   ;; This change adds an instruction only. The ticket text in the prompt stays the full text
   ;; unless the ticket is in the stage 3 omission list (BOXP-241 alone by default).
-  (let [src (apply str (map #(slurp (str %)) (sort (fs/glob "docker/codex-workspace/task-board/runner" "*.bb"))))
+  (let [src (slurp "docker/codex-workspace/task-board/task_board_runner.bb")
         text (str "# BOXP-1\n\n## Notes\n\n" (str/join "\n" (repeat 50 "- 2026-01-01 00:00:00 UTC [a]: note")) "\n")]
     (is (not (contains? (notes-omission-tickets) "BOXP-1")))
     (is (= {:text text :omitted 0} (prompt-ticket-contents "BOXP-1" text)))

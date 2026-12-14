@@ -7,19 +7,9 @@ from pathlib import Path
 SECTIONS = [
     ("01-board-lock", None),
     ("02-recovery-workspace", b"(defn close-interrupted-lock!"),
-    ("03-quota-review", b"(defn provider-quota-status"),
-    ("04-agents", b"(def review-designation-marker-re"),
-    ("05-coder-continuation", b"(defn localllm-coder-sandbox-args"),
-    ("06-findings-wait", b";; Records whose Notes write and pending-file write both failed."),
-    ("07-handoff", b"(defn committed-chain-length"),
-    ("08-process-card", b"(defn process-card-inner!"),
-    ("09-worktrees", b"(defn ticket-assignee"),
-    ("10-prune-loop", b"(defn prune-ghq-worktrees!"),
-    ("11-self-tests", b"(defn run-tests*!"),
-    ("12-shutdown-home", b"(defn drain-in-flight!"),
 ]
+NEXT = b'(defn provider-quota-status'
 HEADER_END = b'(def runner-entry-file *file*)\n'
-CLI = b'\n;; Only dispatch when executed as a script (`bb task_board_runner.bb ...`), so that\n'
 LOAD_START = b';; BOXP-1246: load definitions in their original order in the current namespace.\n'
 LOAD_END = b';; BOXP-1246: end of ordered runner parts.\n'
 NAMES = [name + '.bb' for name, _ in SECTIONS]
@@ -43,7 +33,7 @@ def loader():
 def split(path):
     data = path.read_bytes()
     h = unique(data, HEADER_END) + len(HEADER_END)
-    c = unique(data, CLI)
+    c = unique(data, b'\n\n' + NEXT) + 1
     body = data[h:c]
     offsets = [0] + [unique(body, b'\n\n' + m) + 1 for _, m in SECTIONS[1:]] + [len(body)]
     if offsets != sorted(offsets) or len(set(offsets)) != len(offsets):
