@@ -29,3 +29,36 @@ it('端末の履歴は重複なしで20件、名前とパスのみ', () => {
   expect(paths.slice(0, 2)).toEqual(['1.md', '20.md'])
   expect(paths).not.toContain('0.md')
 })
+
+it('各階でフォルダーを名前順、ファイルを更新降順にし、同時刻と不明は名前順にする', () => {
+  const tree = new Map([
+    [
+      '',
+      [
+        { name: 'old.md', kind: 'markdown' as const, mtimeMs: 1000 },
+        { name: 'BOXP-10.md', kind: 'markdown' as const, mtimeMs: 2000 },
+        { name: 'BOXP-2.md', kind: 'markdown' as const, mtimeMs: 2000 },
+        { name: 'unknown10.md', kind: 'markdown' as const },
+        { name: 'unknown2.md', kind: 'markdown' as const },
+        { name: 'Z', kind: 'folder' as const },
+        { name: 'A', kind: 'folder' as const },
+      ],
+    ],
+  ])
+  expect(fileRows(tree, new Set(), '').map((r) => r.name)).toEqual([
+    'A',
+    'Z',
+    'BOXP-2.md',
+    'BOXP-10.md',
+    'old.md',
+    'unknown2.md',
+    'unknown10.md',
+  ])
+  const first = tree.get('')?.[0]
+  if (first) first.mtimeMs = 3000
+  expect(
+    fileRows(tree, new Set(), '')
+      .map((r) => r.name)
+      .slice(0, 3),
+  ).toEqual(['A', 'Z', 'old.md'])
+})

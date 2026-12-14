@@ -1,6 +1,7 @@
 export type FileEntry = {
   name: string
   kind: 'folder' | 'markdown' | 'pdf' | 'image'
+  mtimeMs?: number
 }
 export type FilesResult = { state: 'ok'; entries: FileEntry[] } | { state: 'not_found' | 'too_large' | 'unavailable' }
 
@@ -55,7 +56,11 @@ export function createFilesReader(opts: { base: string; fetch: typeof fetch }): 
           !['folder', 'markdown', 'pdf', 'image'].includes(entry.kind)
         )
           return { state: 'unavailable' }
-        clean.push({ name: entry.name, kind: entry.kind })
+        const mtimeMs =
+          entry.kind !== 'folder' && Number.isSafeInteger(entry.mtimeMs) && entry.mtimeMs >= 0
+            ? (entry.mtimeMs as number)
+            : undefined
+        clean.push({ name: entry.name, kind: entry.kind, ...(mtimeMs !== undefined ? { mtimeMs } : {}) })
       }
       return { state: 'ok', entries: clean }
     } catch {
@@ -70,11 +75,11 @@ export function syntheticFiles(path: string): FilesResult {
     Projects: [{ name: 'kohako-home', kind: 'folder' }],
     'Projects/kohako-home': [{ name: 'verify', kind: 'folder' }],
     'Projects/kohako-home/verify': [
-      { name: 'note-preview-a.md', kind: 'markdown' },
-      { name: 'note-preview-b.md', kind: 'markdown' },
-      { name: 'note-preview-long.md', kind: 'markdown' },
-      { name: 'sample.pdf', kind: 'pdf' },
-      { name: 'sample.png', kind: 'image' },
+      { name: 'note-preview-a.md', kind: 'markdown', mtimeMs: 1700000000000 },
+      { name: 'note-preview-b.md', kind: 'markdown', mtimeMs: 1700000001000 },
+      { name: 'note-preview-long.md', kind: 'markdown', mtimeMs: 1700000002000 },
+      { name: 'sample.pdf', kind: 'pdf', mtimeMs: 1700000003000 },
+      { name: 'sample.png', kind: 'image', mtimeMs: 1700000004000 },
     ],
   }
   return Object.hasOwn(tree, path) ? { state: 'ok', entries: tree[path] } : { state: 'not_found' }
