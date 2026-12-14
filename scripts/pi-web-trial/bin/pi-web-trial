@@ -5,6 +5,13 @@
 #   pi-web-trial install <built-pi-web-agent-dir>   copy the built legacy app (tg-prplx/pi-web-agent) + config
 #   pi-web-trial use pwu|legacy                     choose the UI behind the gate and restart (rollback: use legacy)
 #   pi-web-trial start | stop | restart | status
+#   pi-web-trial supervise                          foreground supervisor for the pi-web-trial container (BOXP-1254)
+#
+# Pod restarts (BOXP-1254): the codex-workspace Pod runs "pi-web-trial supervise" in its own
+# container, which starts the UI and the gate and restarts them when they exit. "stop" leaves
+# $ROOT/stopped (an explicit stop survives Pod restarts; start / restart / use remove it). While a
+# supervisor is alive (fresh $ROOT/run/supervisor.heartbeat) start / restart / use hand over to it and
+# never start the tmux instance, so the two never run at the same time.
 #
 # The UI binds to 127.0.0.1 on an internal port (pi-web-ui: $PWU_PORT, legacy: $UPSTREAM_PORT) and
 # the gate (gate.ts: Host/Origin/Access checks; for pi-web-ui also the HTTP / WebSocket allow lists)
@@ -38,11 +45,18 @@ PWU_LOCALE_URL="https://raw.githubusercontent.com/xing-shuyin/pi-web-ui/v$PWU_VE
 UI_FILE="$ROOT/ui"
 SESSION="pi-web-trial"
 # Dedicated tmux socket so the trial never shares a server with the Owner's own tmux.
-TMUX_CMD=(tmux -L pi-web-trial)
+TMUX_CMD=(tmux -L "${PI_WEB_TRIAL_TMUX_SOCKET:-pi-web-trial}")
+# BOXP-1254: explicit stop marker, supervisor heartbeat and restart request (see the header).
+STOPPED_FILE="$ROOT/stopped"
+RUN_DIR="$ROOT/run"
+HEARTBEAT_FILE="$RUN_DIR/supervisor.heartbeat"
+RESTART_FILE="$RUN_DIR/restart-request"
+HEARTBEAT_FRESH_SECONDS=20
+SUPERVISE_INTERVAL="${PI_WEB_TRIAL_SUPERVISE_INTERVAL:-2}"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
-  sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 current_ui() {
@@ -153,39 +167,291 @@ health() {
   curl -fsS -m 5 "http://127.0.0.1:$PORT/api/health"
 }
 
-start_trial() {
-  if "${TMUX_CMD[@]}" has-session -t "$SESSION" 2>/dev/null; then
+app_path() {
+  if [[ "$(current_ui)" == pwu ]]; then
+    echo "$ROOT/pwu/node_modules/pi-web-ui/dist/server/index.js"
+  else
+    echo "$ROOT/app/packages/web/dist/server/cli.js"
+  fi
+}
+
+installed() {
+  local app
+  app="$(app_path 2>/dev/null)" || return 1
+  [[ -f "$app" && -f "$ROOT/gate/gate.ts" ]]
+}
+
+tmux_running() {
+  "${TMUX_CMD[@]}" has-session -t "$SESSION" 2>/dev/null
+}
+
+# A supervisor ("pi-web-trial supervise", normally the pi-web-trial container of the Pod) is alive
+# when its heartbeat is at most HEARTBEAT_FRESH_SECONDS old. It may run in another container, so
+# only the shared files on the home volume are used, never pids.
+supervisor_alive() {
+  local t now
+  t="$(cat "$HEARTBEAT_FILE" 2>/dev/null)" || return 1
+  [[ "$t" =~ ^[0-9]+$ ]] || return 1
+  now="$(date +%s)"
+  ((now - t <= HEARTBEAT_FRESH_SECONDS))
+}
+
+wait_healthy() { # $1: seconds
+  local i
+  for ((i = 0; i < $1 * 2; i++)); do
+    health >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+wait_down() { # $1: seconds
+  local i
+  for ((i = 0; i < $1 * 2; i++)); do
+    health >/dev/null 2>&1 || return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+start_tmux() {
+  if tmux_running; then
     echo "already running (tmux session $SESSION)"
     return 0
   fi
-  local app="$ROOT/app/packages/web/dist/server/cli.js"
-  [[ "$(current_ui)" == pwu ]] && app="$ROOT/pwu/node_modules/pi-web-ui/dist/server/index.js"
-  [[ -f "$app" && -f "$ROOT/gate/gate.ts" ]] || {
+  installed || {
     echo "not installed ($(current_ui)): run install / install-pwu first" >&2
     exit 1
   }
+  mkdir -p "$ROOT/logs"
   local cmd
   cmd="$(server_command)"
   "${TMUX_CMD[@]}" new-session -d -s "$SESSION" "$cmd >> $(printf '%q' "$ROOT/logs/server.log") 2>&1"
   "${TMUX_CMD[@]}" new-window -d -t "$SESSION" -n gate "$(gate_command) >> $(printf '%q' "$ROOT/logs/gate.log") 2>&1"
-  for _ in $(seq 1 60); do
-    if health >/dev/null 2>&1; then
-      echo "running $(current_ui): http://127.0.0.1:$PORT (tmux session $SESSION)"
-      return 0
-    fi
-    sleep 0.5
-  done
+  if wait_healthy 30; then
+    echo "running $(current_ui): http://127.0.0.1:$PORT (tmux session $SESSION)"
+    return 0
+  fi
   echo "server did not become healthy; see $ROOT/logs/server.log" >&2
   exit 1
 }
 
-stop_trial() {
-  if "${TMUX_CMD[@]}" has-session -t "$SESSION" 2>/dev/null; then
+stop_tmux() {
+  if tmux_running; then
     "${TMUX_CMD[@]}" kill-session -t "$SESSION"
-    echo "stopped"
-  else
-    echo "not running"
+    echo "stopped (tmux session $SESSION)"
   fi
+}
+
+cmd_start() {
+  rm -f "$STOPPED_FILE"
+  if supervisor_alive; then
+    # The supervisor notices the removed stop marker and starts it; never start tmux as well.
+    if wait_healthy 90; then
+      echo "running $(current_ui): http://127.0.0.1:$PORT (supervisor)"
+      return 0
+    fi
+    echo "the supervisor did not bring it up; see $ROOT/logs/ and the pi-web-trial container log" >&2
+    exit 1
+  fi
+  start_tmux
+}
+
+cmd_stop() {
+  mkdir -p "$ROOT"
+  : >"$STOPPED_FILE"
+  stop_tmux
+  if supervisor_alive; then
+    if ! wait_down 30; then
+      echo "still answering on 127.0.0.1:$PORT after 30s; the stop marker stays ($STOPPED_FILE)" >&2
+      exit 1
+    fi
+    echo "stopped (supervisor)"
+  fi
+  echo "stopped; stays stopped across Pod restarts until start"
+}
+
+cmd_restart() {
+  rm -f "$STOPPED_FILE"
+  if supervisor_alive; then
+    stop_tmux
+    mkdir -p "$RUN_DIR"
+    : >"$RESTART_FILE"
+    local i
+    for ((i = 0; i < 60; i++)); do
+      [[ -f "$RESTART_FILE" ]] || break
+      sleep 0.5
+    done
+    if [[ -f "$RESTART_FILE" ]]; then
+      echo "the supervisor did not take the restart request within 30s" >&2
+      exit 1
+    fi
+    cmd_start
+    return
+  fi
+  stop_tmux
+  start_tmux
+}
+
+cmd_status() {
+  local manager=none stopped=no
+  if supervisor_alive; then
+    manager=supervisor
+  elif tmux_running; then
+    manager=tmux
+  fi
+  [[ -f "$STOPPED_FILE" ]] && stopped=yes
+  echo "ui: $(current_ui)"
+  echo "manager: $manager"
+  echo "stopped: $stopped"
+  if health; then echo; else
+    echo "not running"
+    exit 1
+  fi
+}
+
+# --- supervisor (BOXP-1254) ---------------------------------------------------------------------
+# Runs in the foreground as the main process of the pi-web-trial container. It never exits on its
+# own (missing install / config only makes it wait), so the container never crash-loops.
+SUP_PIDS=()
+SUP_LAST_BEAT=0
+
+sup_log() {
+  echo "pi-web-trial supervise: $*"
+}
+
+sup_beat() {
+  local now
+  now="$(date +%s)"
+  if ((now - SUP_LAST_BEAT >= 5)); then
+    echo "$now" >"$HEARTBEAT_FILE.tmp" && mv -f "$HEARTBEAT_FILE.tmp" "$HEARTBEAT_FILE"
+    SUP_LAST_BEAT=$now
+  fi
+}
+
+sup_sleep() { # $1: seconds; wakes early on a stop marker or a restart request
+  local end
+  end=$(($(date +%s) + $1))
+  while (($(date +%s) < end)); do
+    sup_beat
+    sleep "$SUPERVISE_INTERVAL"
+    [[ -f "$STOPPED_FILE" || -f "$RESTART_FILE" ]] && return 0
+  done
+  return 0
+}
+
+proc_alive() {
+  local s
+  s="$(ps -o stat= -p "$1" 2>/dev/null)" || return 1
+  [[ -n "$s" && "$s" != Z* ]]
+}
+
+group_alive() {
+  local s
+  s="$(ps -o stat= -g "$1" 2>/dev/null)" && [[ -n "$s" ]] || return 1
+  grep -qv "^Z" <<<"$s"
+}
+
+sup_children_alive() {
+  local p
+  for p in "${SUP_PIDS[@]}"; do
+    proc_alive "$p" || return 1
+  done
+  return 0
+}
+
+sup_kill_children() {
+  ((${#SUP_PIDS[@]})) || return 0
+  local p i any
+  for p in "${SUP_PIDS[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
+  for ((i = 0; i < 20; i++)); do
+    any=0
+    for p in "${SUP_PIDS[@]}"; do group_alive "$p" && any=1; done
+    ((any)) || break
+    sleep 0.5
+  done
+  for p in "${SUP_PIDS[@]}"; do kill -KILL -- "-$p" 2>/dev/null || true; done
+  wait "${SUP_PIDS[@]}" 2>/dev/null || true
+  SUP_PIDS=()
+}
+
+sup_term() {
+  sup_log "terminating"
+  sup_kill_children
+  rm -f "$HEARTBEAT_FILE"
+  exit 0
+}
+
+sup_spawn() {
+  local server gate
+  server="$(server_command)"
+  gate="$(gate_command)"
+  # Each child gets its own session / process group so the whole group can be stopped.
+  setsid bash -c "$server >> $(printf '%q' "$ROOT/logs/server.log") 2>&1" </dev/null &
+  SUP_PIDS=("$!")
+  setsid bash -c "$gate >> $(printf '%q' "$ROOT/logs/gate.log") 2>&1" </dev/null &
+  SUP_PIDS+=("$!")
+}
+
+supervise() {
+  mkdir -p "$RUN_DIR" "$ROOT/logs"
+  trap sup_term TERM INT
+  local backoff=2 state="" started=0 ui
+  sup_log "started (root $ROOT, gate 127.0.0.1:$PORT)"
+  while :; do
+    sup_beat
+    if [[ -f "$STOPPED_FILE" ]]; then
+      if ((${#SUP_PIDS[@]})); then
+        sup_log "explicit stop ($STOPPED_FILE): stopping the UI and the gate"
+        sup_kill_children
+      fi
+      [[ "$state" == stopped ]] || sup_log "stopped by $STOPPED_FILE; waiting for start"
+      state=stopped
+      sup_sleep 2
+      continue
+    fi
+    if ((${#SUP_PIDS[@]})); then
+      if [[ -f "$RESTART_FILE" ]]; then
+        sup_log "restart requested"
+        sup_kill_children
+        rm -f "$RESTART_FILE"
+        backoff=2
+        continue
+      fi
+      if sup_children_alive; then
+        sleep "$SUPERVISE_INTERVAL"
+        continue
+      fi
+      (($(date +%s) - started >= 60)) && backoff=2
+      sup_log "the UI or the gate exited; restarting both in ${backoff}s"
+      sup_kill_children
+      state=backoff
+      sup_sleep "$backoff"
+      backoff=$((backoff * 2 > 60 ? 60 : backoff * 2))
+      continue
+    fi
+    # Not running: a pending restart request is satisfied by the start below.
+    rm -f "$RESTART_FILE"
+    ui="$(current_ui 2>/dev/null)" || ui=""
+    if [[ -z "$ui" ]] || ! installed; then
+      [[ "$state" == not-installed ]] || sup_log "not installed (ui: ${ui:-unknown}); waiting"
+      state=not-installed
+      sup_sleep 30
+      continue
+    fi
+    if health >/dev/null 2>&1; then
+      # Someone else (e.g. a tmux instance started before this container existed) already serves
+      # the gate port: do not start a second one.
+      [[ "$state" == yield ]] || sup_log "127.0.0.1:$PORT already answers (not ours); not starting a second instance"
+      state=yield
+      sup_sleep 2
+      continue
+    fi
+    sup_spawn
+    started="$(date +%s)"
+    state=running
+    sup_log "started $ui: UI pid ${SUP_PIDS[0]}, gate pid ${SUP_PIDS[1]}"
+  done
 }
 
 case "${1:-}" in
@@ -203,22 +469,13 @@ case "${1:-}" in
         ;;
     esac
     echo "$2" >"$UI_FILE"
-    stop_trial
-    start_trial
+    cmd_restart
     ;;
-  start) start_trial ;;
-  stop) stop_trial ;;
-  restart)
-    stop_trial
-    start_trial
-    ;;
-  status)
-    echo "ui: $(current_ui)"
-    if health; then echo; else
-      echo "not running"
-      exit 1
-    fi
-    ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_restart ;;
+  status) cmd_status ;;
+  supervise) supervise ;;
   *)
     usage
     exit 2
