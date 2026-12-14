@@ -36,7 +36,7 @@
             end-marker ";; BOXP-1246: end of ordered runner parts.\n"
             end (.indexOf src end-marker)
             parts (sort (fs/glob (str root "/docker/codex-workspace/task-board/runner") "*.bb"))]
-        (when (or (neg? start) (neg? end) (not= 9 (count parts)))
+        (when (or (neg? start) (neg? end) (not= 12 (count parts)))
           (throw (ex-info "runner parts missing" {:file file})))
         (str (subs src 0 (dec start)) (apply str (map #(slurp (str %)) parts))
              (subs src (+ end (count end-marker)))))

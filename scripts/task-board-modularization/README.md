@@ -1,10 +1,10 @@
 # runner の分割・競合解消・復元（BOXP-1246）
 
-段階 1 は全 12 部品の移動を複数の PR に分けてレビューする。この版では01-board-lock、02-recovery-workspace、03-quota-review、04-agents、05-coder-continuation、06-findings-wait、07-handoff、08-process-card、09-worktrees を順に同じ名前空間へ読み込む。入口には require、パス固定、prune-ghq-worktrees! 以降の定義と CLI が残る。部品単独では実行しない。
+全 12 部品を元の定義順に同じ名前空間へ読み込む。入口には require、パス固定と CLI が残る。部品単独では実行しない。
 
 ## 同一性の確認
 
-リポジトリのルートから、空の作業場所で実行する。管理用の retirements.edn は分割対象外。比較元は単一ファイルの 0002dc321 に、禁止操作の自己テストだけを全部品対応にした 32f07893a の差分を適用したもの。分割後にロジックを編集した場合、結合結果にはその変更も含まれる。
+リポジトリのルートから、空の作業場所で実行する。管理用の retirements.edn は分割対象外。比較元は単一ファイルの 0002dc321 に、禁止操作の自己テストだけを全部品対応にした 4b5bf0704 の第 2 ハンク（第 1 ハンクは 05・06 の移動）を適用したもの。分割後にロジックを編集した場合、結合結果にはその変更も含まれる。
 
 ```sh
 p=docker/codex-workspace/task-board/task_board_runner.bb
@@ -12,7 +12,7 @@ tool=scripts/task-board-modularization/runner.py
 work=$(mktemp -d)
 python3 "$tool" join "$p" "$work/task_board_runner.bb"
 git show "0002dc321:$p" > "$work/expected.bb"
-git diff 32f07893a^ 32f07893a -- "$p" | patch "$work/expected.bb"
+git diff 4b5bf0704^ 4b5bf0704 -- "$p" | sed -n '/^@@ -13228,7 /,$p' | patch --fuzz=0 "$work/expected.bb"
 cmp "$work/expected.bb" "$work/task_board_runner.bb"
 python3 "$tool" split "$work/task_board_runner.bb"
 cmp "$p" "$work/task_board_runner.bb"
