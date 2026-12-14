@@ -3,10 +3,14 @@ import { noteHash } from './markdown'
 import { noteFresh, type NotePreview } from './notepreview'
 import './files.css'
 
-type Entry = { name: string; kind: 'folder' | 'markdown' | 'image' | 'pdf' }
+type Entry = { name: string; kind: 'folder' | 'markdown' | 'image' | 'pdf'; mtimeMs?: number }
 type Row = Entry & { path: string; parent: string; level: number; more?: number }
 const order = new Intl.Collator('ja', { numeric: true })
 const pageSize = 200
+// BFF は負の値を返さない。時刻 0 も不明より先に並べる。
+function modified({ mtimeMs }: Entry) {
+  return typeof mtimeMs === 'number' && Number.isSafeInteger(mtimeMs) && mtimeMs >= 0 ? mtimeMs : -1
+}
 export function fileRows(
   tree: Map<string, Entry[]>,
   open: Set<string>,
@@ -16,9 +20,15 @@ export function fileRows(
   const q = query.trim().toLowerCase()
   function visit(parent: string, level: number): Row[] {
     const groups: Row[][] = []
-    const entries = [...(tree.get(parent) ?? [])].sort(
-      (a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') || order.compare(a.name, b.name),
-    )
+    const entries = [...(tree.get(parent) ?? [])].sort((a, b) => {
+      const folders = Number(b.kind === 'folder') - Number(a.kind === 'folder')
+      if (folders) return folders
+      if (a.kind !== 'folder' && b.kind !== 'folder') {
+        const delta = modified(b) - modified(a)
+        if (delta) return delta
+      }
+      return order.compare(a.name, b.name)
+    })
     for (const entry of entries) {
       const path = parent ? `${parent}/${entry.name}` : entry.name
       const children = open.has(path) && entry.kind === 'folder' ? visit(path, level + 1) : []
@@ -302,7 +312,13 @@ export function initFiles(
       const target = origin?.isConnected
         ? origin
         : [...rows(), ...el('history').querySelectorAll<HTMLElement>('button')].find((b) => b.dataset.path === selected)
-      ;(target ?? filter).focus({ preventScroll: true })
+      const row = target ?? filter
+      row.focus({ preventScroll: true })
+      // 初回の履歴復帰でブラウザーが popstate 後にフォーカスを外す場合がある。
+      requestAnimationFrame(() => {
+        if (location.hash === '#files' && document.activeElement === document.body && row.isConnected)
+          row.focus({ preventScroll: true })
+      })
       selected = ''
     }
   }

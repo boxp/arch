@@ -21,6 +21,25 @@ describe('資料の一覧', () => {
       entries: [{ name: 'x.md', kind: 'markdown' }],
     })
   })
+  it('有効なファイル時刻だけを通し、旧版や不正値は省略する', async () => {
+    const entries = [
+      { name: 'a.md', kind: 'markdown', mtimeMs: 2000 },
+      { name: 'b.pdf', kind: 'pdf', mtimeMs: 1000 },
+      { name: 'old.md', kind: 'markdown' },
+      ...[null, '12', 1.5, -1, Number.MAX_SAFE_INTEGER + 1].map((mtimeMs, i) => ({
+        name: `${i}.md`,
+        kind: 'markdown',
+        mtimeMs,
+      })),
+      { name: 'D', kind: 'folder', mtimeMs: 1000 },
+    ]
+    const read = createFilesReader({ base: 'http://reader', fetch: async () => Response.json({ entries }) })
+    const result = await read('')
+    expect(result).toEqual({
+      state: 'ok',
+      entries: entries.map((entry, i) => (i < 2 ? entry : { name: entry.name, kind: entry.kind })),
+    })
+  })
   it('404 と 413 を区別する', async () => {
     for (const [status, state] of [
       [404, 'not_found'],
