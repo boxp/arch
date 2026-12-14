@@ -1,0 +1,484 @@
+{
+  "start_inclusive_utc": "2026-11-30",
+  "end_exclusive_utc": "2026-12-14",
+  "days": 14,
+  "merged_prs_searched": 798,
+  "runner_prs": 52,
+  "matched_prs": 5,
+  "ratio": 0.09615384615384616,
+  "prs": [
+    {
+      "number": 15926,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 10,
+      "matches": [
+        {
+          "sha": "6a84e41da8269e978d5cd5136ba995b5c889abfd",
+          "subject": "Merge remote-tracking branch 'origin/main' into codex-task-board/BOXP-837-20261130T003700Z-3ca0d698-5ddc-44e6-8a3f-275723f986ac"
+        }
+      ]
+    },
+    {
+      "number": 15929,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 6,
+      "matches": []
+    },
+    {
+      "number": 15931,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 15935,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 15957,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 15958,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 9,
+      "matches": []
+    },
+    {
+      "number": 15964,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 15971,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 4,
+      "matches": []
+    },
+    {
+      "number": 15972,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 15979,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 15984,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 15987,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 3,
+      "matches": []
+    },
+    {
+      "number": 15989,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 15990,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 15991,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 15992,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 15999,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 16034,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 22,
+      "matches": [
+        {
+          "sha": "06194a3d0595277bb11383ffe3a4292992493927",
+          "subject": "Merge origin/main into BOXP-935 (BOXP-951 review criteria v3)"
+        }
+      ]
+    },
+    {
+      "number": 16035,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 3,
+      "matches": [
+        {
+          "sha": "2f8bc4b1120674ff79b185f72a4b50d2adc9903b",
+          "subject": "Merge remote-tracking branch 'origin/main' into codex-task-board/BOXP-933-20261203T002805Z-f3d30841-7baa-4e91-b6b5-57807c5b09b1"
+        }
+      ]
+    },
+    {
+      "number": 16048,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 39,
+      "matches": [
+        {
+          "sha": "14e27ccd80210303a8b3d87256c2a21eec142f3c",
+          "subject": "Merge origin/main into BOXP-918 (resolve runner case count: 199 + main's 1 = 200)"
+        },
+        {
+          "sha": "502aca61f8bd218cba6e40231d2fc446091e77a3",
+          "subject": "Merge remote-tracking branch 'origin/main' into codex-task-board/BOXP-918-20261202T114249Z-dc56ec69-2d76-47ea-9fe6-f15b944d0550"
+        },
+        {
+          "sha": "c3c8611190c445911050b45671a963390c95de3a",
+          "subject": "Merge remote-tracking branch 'origin/main' into BOXP-918"
+        },
+        {
+          "sha": "4511865ea2df2b918a2ef606c49403448b2cf08d",
+          "subject": "Merge origin/main into BOXP-918"
+        },
+        {
+          "sha": "e246be17795adffbaf7ca5cd3b46b55033fe50e7",
+          "subject": "Merge remote-tracking branch 'origin/main' into codex-task-board/BOXP-918-20261202T114249Z-dc56ec69-2d76-47ea-9fe6-f15b944d0550"
+        },
+        {
+          "sha": "3b29a297efd45a6eb5e1e61fb46488f97e8efde6",
+          "subject": "Merge remote-tracking branch 'origin/main' into codex-task-board/BOXP-950-20261203T064823Z-b8b0424b-15c7-4d5a-befb-43569d9edf3a"
+        },
+        {
+          "sha": "7f2750da5793a3888ec13595f1142caedde2aeee",
+          "subject": "Merge origin/main into BOXP-950 branch (resolve normalize-pr-url conflict)"
+        }
+      ]
+    },
+    {
+      "number": 16051,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16065,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 5,
+      "matches": []
+    },
+    {
+      "number": 16073,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16074,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 3,
+      "matches": []
+    },
+    {
+      "number": 16082,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16091,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 5,
+      "matches": []
+    },
+    {
+      "number": 16094,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16101,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 7,
+      "matches": []
+    },
+    {
+      "number": 16124,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16135,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 3,
+      "matches": []
+    },
+    {
+      "number": 16239,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16327,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 18,
+      "matches": []
+    },
+    {
+      "number": 16380,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16387,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 8,
+      "matches": []
+    },
+    {
+      "number": 16411,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 11,
+      "matches": [
+        {
+          "sha": "988fb4a24595f2cb8f6b9f6fe026fccc66457ef8",
+          "subject": "Merge remote-tracking branch 'origin/main' into codex-task-board/BOXP-1136-20261208T014548Z-47b5082e-fea7-425b-b65c-cf7aaf4c339a"
+        },
+        {
+          "sha": "42029e27511b885129c93adb0c0920e68a5f720b",
+          "subject": "Merge remote-tracking branch 'origin/main' into codex-task-board/BOXP-1136-20261208T014548Z-47b5082e-fea7-425b-b65c-cf7aaf4c339a"
+        },
+        {
+          "sha": "a2bda6143704618054ce7fc5e8d3ebc865411e27",
+          "subject": "Merge remote-tracking branch 'origin/main' into codex-task-board/BOXP-1136-20261208T014548Z-47b5082e-fea7-425b-b65c-cf7aaf4c339a"
+        }
+      ]
+    },
+    {
+      "number": 16412,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 3,
+      "matches": []
+    },
+    {
+      "number": 16423,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 3,
+      "matches": []
+    },
+    {
+      "number": 16424,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 3,
+      "matches": []
+    },
+    {
+      "number": 16435,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 6,
+      "matches": []
+    },
+    {
+      "number": 16458,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16477,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 16478,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 16479,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16481,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 16630,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 16631,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16651,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16695,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 16717,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 16736,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 1,
+      "matches": []
+    },
+    {
+      "number": 16752,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    },
+    {
+      "number": 16754,
+      "paths": [
+        "docker/codex-workspace/task-board/task_board_runner.bb"
+      ],
+      "commit_count": 2,
+      "matches": []
+    }
+  ]
+}
