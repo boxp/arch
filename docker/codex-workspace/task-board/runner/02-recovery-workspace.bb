@@ -402,7 +402,7 @@
      :gate (some-> gate name)
      :pr-url (:url review-gate)
      :category (case gate
-                 :ci "ci-check-failure"
+                 :ci (if (= :timeout (:failure-kind review-gate)) "ci-wait-timeout" "ci-check-failure")
                  :mergeability "mergeability"
                  :conflict "merge-conflict"
                  :codex-review (case (:failure-kind review-gate)
@@ -420,7 +420,11 @@
                  :pr-gate "pr-gate-api-error"
                  "pr-gate-failure")
      :detail (case gate
-               :ci "One or more required CI checks failed. Inspect the PR checks."
+               :ci (if (= :timeout (:failure-kind review-gate))
+                     "CI wait timed out. The result is unknown. Inspect the PR checks."
+                     (str "One or more required CI checks failed. "
+                          (or (:ci-handoff review-gate) "Failed check unconfirmed.")
+                          " Inspect the PR checks."))
                :mergeability "The PR is not mergeable yet. Inspect its merge state."
                :conflict "The PR has merge conflicts. Resolve conflicts and update the PR."
                :codex-review (case (:failure-kind review-gate)

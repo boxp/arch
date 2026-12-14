@@ -726,6 +726,73 @@
   (let [sha (str/trim (str (:headRefOid pr)))]
     (when (re-matches #"[0-9a-f]{40}" sha) sha)))
 
+;; BOXP-1252: names (including workflow, matrix and step names) are untrusted.
+;; Only render vocabulary from this table. A check identifies a kind of work,
+;; never a root cause such as sync lag or a formatting error.
+(def ci-handoff-checks
+  (let [suite ["runner tests" #{"Install Babashka" "Check coverage and aggregate fixtures"
+                                "Runner shard 0" "Runner shard 1" "Local LLM documentation shard 0"
+                                "Local LLM documentation shard 1" "Novel board" "Remaining suites"}]]
+    (into {["boxp/arch" "lint-shell" "lint-shell"]
+           ["shell lint" #{"Run scripts/lint-shell.sh"}]
+           ["boxp/arch" "actions-lock-verify" "actions-lock-verify"]
+           ["Actions lock" #{"Install gh-actions-lock" "Verify actions.lock (read-only)"}]
+           ["boxp/arch" "Build Kohako Studio Image" "verify"]
+           ["Kohako verification" #{"Build web image" "Build bff image"
+                                    "Run apps/kohako-studio/verify/home/check-docs.sh"
+                                    "Run apps/kohako-studio/verify/home/check-dolls.sh"}]
+           ["boxp/lolice" "ArgoCD Prune Guard" "argocd-prune-guard"]
+           ["Prune Guard" #{"Judge deletions" "Render parent before and after the PR"
+                            "Read production Argo CD applications (read-only)"
+                            "Install kustomize and argocd CLI" "Install Babashka"}]}
+          (for [group ["runner-0" "runner-1" "localllm-0" "localllm-1" "novel-board" "remaining"]]
+            [["boxp/arch" "Test Codex Task Board Runner" (str "suites (" group ")")] suite]))))
+
+(defn ci-actions-metadata [path]
+  ;; Bound each optional GET. No log, annotation, retry or write endpoint.
+  (json/parse-string (run-string! ["timeout" "-k" "1" "5" "gh" "api" path] {}) true))
+
+(defn ci-handoff-candidate [repo check]
+  (when (and (= "CheckRun" (:__typename check)) (= "COMPLETED" (:status check))
+             (= "FAILURE" (:conclusion check)) (string? (:detailsUrl check)))
+    (when-let [[[_ workflow job-name] [reason steps]]
+               (find ci-handoff-checks [repo (:workflowName check) (:name check)])]
+      (when-let [[link owner-repo run-id job-id]
+                 (re-matches #"https://github\.com/([^/]+/[^/]+)/actions/runs/([1-9]\d{0,18})/job/([1-9]\d{0,18})"
+                             (:detailsUrl check))]
+        (when (= repo owner-repo)
+          {:link link :run-id run-id :job-id job-id :workflow workflow
+           :job-name job-name :reason reason :steps steps})))))
+
+(defn ci-confirmed-job [base number sha {:keys [link run-id job-id workflow job-name]}]
+  (let [run (ci-actions-metadata (str base "runs/" run-id))]
+    (when (and (= run-id (str (:id run))) (= "pull_request" (:event run))
+               (= workflow (:name run)) (= sha (:head_sha run))
+               (some #(and (= number (str (:number %))) (= sha (get-in % [:head :sha])))
+                     (:pull_requests run)))
+      (let [job (ci-actions-metadata (str base "jobs/" job-id))]
+        (when (and (= job-id (str (:id job))) (= run-id (str (:run_id job)))
+                   (= link (:html_url job)) (= sha (:head_sha job)) (= job-name (:name job))
+                   (= "completed" (:status job)) (= "failure" (:conclusion job)))
+          job)))))
+
+(defn ci-failure-handoff [pr-url pr]
+  ;; Only historical evidence for the gated snapshot. Include the exact job
+  ;; ID so the trial can be audited even after a later push or rerun.
+  (try
+    (let [[_ repo number] (re-matches #"https://github\.com/([^/]+/[^/]+)/pull/([1-9]\d*)" pr-url)
+          sha (:headRefOid pr)]
+      (when (and repo (= pr-url (:url pr)) (string? sha) (re-matches #"[0-9a-f]{40}" sha))
+        (when-let [{:keys [job-id job-name reason steps] :as candidate}
+                   (some #(ci-handoff-candidate repo %) (:statusCheckRollup pr))]
+          (when-let [job (ci-confirmed-job (str "repos/" repo "/actions/") number sha candidate)]
+            (let [step (some #(when (and (= "completed" (:status %)) (= "failure" (:conclusion %)))
+                                (steps (:name %))) (:steps job))]
+              (str "Observed at " repo "#" number " head=" sha " job-id=" job-id
+                   " check=" job-name " job=" job-name
+                   (when step (str " step=" step)) " class=" reason "."))))))
+    (catch Exception _ nil)))
+
 (defn wait-for-pr-state! [pr-url]
   (let [deadline (+ (System/currentTimeMillis) (* 1000 (pr-gate-timeout-seconds)))
         skip-ci? (no-ci-repo? pr-url)]
@@ -765,6 +832,7 @@
           {:ok? false
            :gate :ci
            :failure-kind :check-failure
+           :ci-handoff (ci-failure-handoff pr-url pr)
            :url pr-url
            :retryable? true
            :gate-results (cond-> []
