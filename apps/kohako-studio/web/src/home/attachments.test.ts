@@ -17,7 +17,8 @@ import {
 it('validates attachment count, size and supported formats', () => {
   const file = { name: 'a.txt', type: 'text/plain', size: 10 }
   expect(attachmentValidation(file, [])).toBeNull()
-  expect(attachmentValidation(file, [file, file, file])).toContain('3件まで')
+  expect(attachmentValidation(file, Array(29).fill(file))).toBeNull()
+  expect(attachmentValidation(file, Array(30).fill(file))).toContain('30件まで')
   expect(attachmentValidation({ ...file, size: 5 * 1024 * 1024 + 1 }, [])).toContain('大きすぎます')
   expect(attachmentValidation({ ...file, name: 'a.exe', type: 'application/octet-stream' }, [])).toContain(
     '対応していない',
@@ -215,4 +216,75 @@ describe('pastedAttachment (BOXP-773)', () => {
   it('has a guidance message pointing to the file picker', () => {
     expect(PASTE_UNAVAILABLE_NOTE).toContain('📎')
   })
+})
+
+it('replays Lean add and cancel traces against the reservation function', async () => {
+  const { reserveAttachment, cancelAttachment } = await import('./attachments')
+  const traces = readFileSync(new URL('../../contract/attachment-queue/traces.txt', import.meta.url), 'utf8')
+    .trim()
+    .split('\n')
+  expect(traces).toHaveLength(1296)
+  for (const trace of traces) {
+    const items: number[] = []
+    for (const entry of trace.split(';')) {
+      const [raw, expected] = entry.split(':')
+      const op = Number(raw)
+      if (op < 3) {
+        reserveAttachment(items, op)
+      } else {
+        cancelAttachment(items, op - 3)
+      }
+      expect(items.join(',')).toBe(expected)
+    }
+  }
+  const items: number[] = []
+  for (let i = 0; i < 30; i++) expect(reserveAttachment(items, i)).toBe(true)
+  expect(reserveAttachment(items, 30)).toBe(false)
+  cancelAttachment(items, 10)
+  expect(reserveAttachment(items, 30)).toBe(true)
+  expect(items).toEqual([...Array.from({ length: 30 }, (_, i) => i).filter((i) => i !== 10), 30])
+})
+
+it('serializes across entry points, skips cancelled waiting work and ignores late results', async () => {
+  const { reserveAttachment, serialAttachmentUploads } = await import('./attachments')
+  const items: { name: string; id?: string }[] = []
+  const enqueue = serialAttachmentUploads<(typeof items)[number]>((item) => items.includes(item))
+  let resolveFirst!: () => void
+  const gate = new Promise<void>((resolve) => {
+    resolveFirst = resolve
+  })
+  const started: string[] = []
+  const add = (name: string) => {
+    const item: (typeof items)[number] = { name }
+    reserveAttachment(items, item)
+    const done = enqueue(item, async () => {
+      started.push(name)
+      if (name === 'selection') await gate
+      if (items.includes(item)) item.id = name
+    })
+    return { item, done }
+  }
+  const first = add('selection')
+  const cancelled = add('drop')
+  await Promise.resolve()
+  await Promise.resolve()
+  items.splice(items.indexOf(first.item), 1)
+  items.splice(items.indexOf(cancelled.item), 1)
+  const replacement = add('paste')
+  expect(items.map((x) => x.name)).toEqual(['paste'])
+  resolveFirst()
+  await Promise.all([first.done, cancelled.done, replacement.done])
+  expect(started).toEqual(['selection', 'paste'])
+  expect(first.item.id).toBeUndefined()
+  expect(items).toEqual([{ name: 'paste', id: 'paste' }])
+})
+
+it('preserves attachments added while the message is in flight', async () => {
+  const { removeSentAttachments } = await import('./attachments')
+  const chips: { id?: string; name: string }[] = [{ id: 'old', name: 'old' }]
+  const sent = chips.map((x) => x.id as string)
+  chips.splice(0, 1)
+  chips.push({ id: 'new', name: 'old' }, { name: 'still uploading' })
+  removeSentAttachments(chips, sent)
+  expect(chips).toEqual([{ id: 'new', name: 'old' }, { name: 'still uploading' }])
 })

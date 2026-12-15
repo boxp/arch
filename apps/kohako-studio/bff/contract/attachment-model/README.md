@@ -35,4 +35,4 @@ CI: `.github/workflows/test-kohako-attachment-model.yml`（証明・sorry/公理
 
 ## 省いたもの
 
-1 回の送信の合計（画像 5.5 MiB・本文 48KB・3 件）、保存の容量・期限、同時受信 1 件（`429 attachment_busy`）、認証・通信失敗は、このモデルの外で既存の unit test が扱う。PDF の中身の解釈（pdfjs の正しさ）はモデルの事実として与えるだけで検証しない。
+1 回の送信の合計（画像 5.5 MiB・本文 48KB・30 件）、保存の容量・期限、同時受信 1 件（`429 attachment_busy`）、認証・通信失敗は、このモデルの外で既存の unit test が扱う。PDF の中身の解釈（pdfjs の正しさ）はモデルの事実として与えるだけで検証しない。
