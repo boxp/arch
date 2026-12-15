@@ -133,6 +133,13 @@ def main():
     plugins = codex_plugins(env.pop('TASK_BOARD_DELEGATION_CODEX_PLUGINS', ''))
     plugin_args = [x for pid in plugins for x in ('-c', 'plugins.' + pid + '.enabled=true')]
     prompt = sys.stdin.read() + '\nDo not delegate recursively or invoke the Task Board delegation helper.\n'
+    prompt += (
+        "Keep temporary files in this run workspace. Coordinate with the parent to avoid duplicate installs. "
+        "Reuse matching read-only dependencies only within the same run, with separate writable outputs. "
+        "Check df before large writes. Preserve evidence. For a Studio web bundle check alone, "
+        "run node /opt/codex-workspace/task-board/studio-bundle-check.mjs from apps/kohako-studio/web "
+        "without writing dist. Use the normal build for delivery or output checks.\n"
+    )
     if 'pstack@codex-task-board' in plugins:
         prompt += PSTACK_PROMPT
     def heartbeat(done):

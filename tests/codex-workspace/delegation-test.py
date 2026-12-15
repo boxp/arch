@@ -45,6 +45,13 @@ sys.exit(int(os.environ.get("CHILD_EXIT", "0")))
     def tearDown(self): self.tmp.cleanup()
     def call(self, *args):
         return subprocess.run(['python3', str(HELPER), *args], input='work', text=True, env=self.env, capture_output=True).returncode
+    def test_storage_instructions(self):
+        prompt = Path(self.tmp.name) / 'prompt'
+        self.env['TEST_PROMPT_FILE'] = str(prompt)
+        self.assertEqual(self.call('run', 'coding'), 0)
+        self.assertIn('same run', prompt.read_text())
+        self.assertIn('studio-bundle-check.mjs', prompt.read_text())
+
     def test_success_and_model_override(self):
         self.env['CODEX_TASK_BOARD_MODEL'] = 'custom-model'
         self.assertEqual(self.call('run'), 0)

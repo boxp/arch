@@ -1837,6 +1837,16 @@
                       (do (println (str "FAIL: " label " actual=" (pr-str actual))) (swap! failures conj label))))
           stage (fn [free inode] (with-redefs [disk-guard-measure (fn [] {:free-bytes free :free-inode-percent inode})]
                                    (select-keys (disk-guard) [:low? :soft? :relief-ok?])))]
+      (check "headroom normal" (capacity-headroom 25 8 16 4) {:level :normal :reserve 16 :remaining 9})
+      (check "headroom inclusive" (capacity-headroom 24 8 16 4) {:level :warning :reserve 16 :remaining 8})
+      (check "headroom negative" (capacity-headroom 15 8 16 4) {:level :warning :reserve 16 :remaining -1})
+      (check "headroom soft disabled" (capacity-headroom 17 8 0 4) {:level :normal :reserve 8 :remaining 9})
+      (check "headroom unknown" (:level (capacity-headroom nil 8 16 4)) :unknown)
+      (with-redefs [storage-headroom (constantly {:level :warning :reserve 16 :remaining 1})]
+        (let [prompt (workspace-prompt {})]
+          (check "run pressure advice" (str/includes? prompt "remaining-bytes=1") true)
+          (check "bundle check option" (str/includes? prompt "studio-bundle-check.mjs") true)
+          (check "relief takes priority" (str/includes? (workspace-prompt {:capacity-relief true}) "studio-bundle-check") false)))
       (check "guard ok above soft" (stage (* 20 gib) 50) {:low? false :soft? false :relief-ok? false})
       (check "guard soft between" (stage (* 12 gib) 50) {:low? false :soft? true :relief-ok? false})
       (check "guard hard relief ok" (stage (* 6 gib) 50) {:low? true :soft? false :relief-ok? true})

@@ -939,6 +939,24 @@
                    [])]
       (prn (criteria-trial-report events window)))))
 
+(defn capacity-headroom [free hard soft budget]
+  ;; Advisory only. Two simultaneous ticket budgets can exhaust this margin.
+  (let [reserve (max hard soft)
+        remaining (when (some? free) (- free reserve))]
+    {:reserve reserve :remaining remaining
+     :level (cond (nil? remaining) :unknown
+                  (<= remaining (*' 2 budget)) :warning
+                  :else :normal)}))
+
+(defn storage-headroom []
+  (let [store (java.io.File. (str (root)))
+        free (try (when (pos? (.getTotalSpace store)) (.getUsableSpace store))
+                  (catch Exception _ nil))]
+    (capacity-headroom free
+                       (prune-setting "CODEX_TASK_BOARD_MIN_FREE_BYTES" #(parse-bounded-long % 8589934592 0))
+                       (prune-setting "CODEX_TASK_BOARD_SOFT_MIN_FREE_BYTES" #(parse-bounded-long % 17179869184 0))
+                       (prune-setting "CODEX_TASK_BOARD_TICKET_BUDGET_BYTES" #(parse-bounded-long % default-ticket-budget-bytes 0)))))
+
 (defn capacity-attribution!
   ([] (capacity-attribution! {}))
   ([outcomes]
@@ -1042,10 +1060,15 @@
                                                 (prune-setting "CODEX_TASK_BOARD_TICKET_BUDGET_BYTES" #(parse-bounded-long % default-ticket-budget-bytes 0))
                                                 (prune-setting "CODEX_TASK_BOARD_WORKSPACES_BUDGET_BYTES" #(parse-bounded-long % default-workspaces-budget-bytes 0))
                                                 complete)
-                event (merge (dissoc r :tickets :trial-runs) ticket-budget {:workspace-budget budget} {:event :capacity-attribution :root root-path :fs-total-bytes total :fs-free-bytes free :fs-used-bytes used
+                headroom (storage-headroom)
+                event (merge {:start-headroom headroom} (dissoc r :tickets :trial-runs) ticket-budget {:workspace-budget budget} {:event :capacity-attribution :root root-path :fs-total-bytes total :fs-free-bytes free :fs-used-bytes used
                                 :scan-ms (quot (- (System/nanoTime) started) 1000000) :scan-exit exit :scan-complete complete :fresh-window-hours 24 :subareas subareas
                                 :baseline-at (:at baseline) :baseline-hours hours :used-delta-bytes delta :used-bytes-per-day rate :area-delta-bytes area-deltas :days-to-guard days})]
             (workspace-metrics-write! event)
+            (when (not= :normal (:level headroom))
+              (log! (str "capacity-headroom: " (name (:level headroom))
+                         " reserve-bytes=" (:reserve headroom) " remaining-bytes=" (or (:remaining headroom) "unknown")
+                         " check workspace-budget and area-delta-bytes before large writes")))
             (when (or (:total-over? budget) (seq (:over-tickets budget)))
               (log! (str "capacity-budget: warning over-tickets="
                          (str/join "," (map (fn [[t v]] (str t ":" v)) (sort-by (fn [[t v]] [(- v) t]) (:over-tickets budget))))
