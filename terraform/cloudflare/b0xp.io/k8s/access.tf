@@ -38,7 +38,7 @@ resource "cloudflare_zero_trust_access_application" "codex_task_board" {
   policies         = [{ id = cloudflare_zero_trust_access_policy.codex_task_board_policy.id }]
 
   lifecycle {
-    ignore_changes = [http_only_cookie_attribute, policies]
+    ignore_changes = [http_only_cookie_attribute]
   }
 }
 
@@ -58,6 +58,9 @@ resource "cloudflare_zero_trust_access_policy" "codex_task_board_policy" {
   name       = "policy for codex-task-board.b0xp.io"
   decision   = "allow"
   include = [{
+    email = { email = sensitive(one(local.codex_auth_owner_emails)) }
+  }]
+  require = [{
     login_method = {
       id = local.github_idp_id
     }
@@ -65,5 +68,10 @@ resource "cloudflare_zero_trust_access_policy" "codex_task_board_policy" {
 
   lifecycle {
     ignore_changes = [session_duration]
+
+    precondition {
+      condition     = length(local.codex_auth_owner_emails) == 1
+      error_message = "Task Board requires exactly one owner email."
+    }
   }
 }
