@@ -38,6 +38,7 @@ locals {
 
 # Creates an Access policy for the application.
 # Keep the existing policy unchanged for any other consumers.
+# Verify the dedicated binding after rollout (BOXP-632).
 resource "cloudflare_zero_trust_access_policy" "hermes_agent_access" {
   account_id = var.account_id
   name       = "policy for hermes-agent.b0xp.io"
