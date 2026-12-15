@@ -116,3 +116,22 @@ describe('検証用の合成のノート', () => {
     expect(syntheticNote('Projects/a/design.md')).toBeUndefined()
   })
 })
+
+it('保存用の原本が必要な時だけ付け、表示本文と版は変えない', async () => {
+  const read = (bytes: number[]) =>
+    createNotes({
+      base: 'http://k',
+      fetch: (async (_url, init) => {
+        expect(new Headers(init?.headers).get('accept')).toBe('application/octet-stream')
+        return new Response(new Uint8Array(bytes), { headers: { 'content-type': 'application/octet-stream' } })
+      }) as typeof fetch,
+      now: Date.now,
+    })?.note('a.md')
+  expect(await read([97, 255, 10])).toMatchObject({
+    state: 'ok',
+    note: { text: 'a�\n', version: sha('a�\n'), originalBase64: 'Yf8K' },
+  })
+  const valid = await read([239, 187, 191, 13, 10])
+  expect(valid).toMatchObject({ state: 'ok', note: { text: '\ufeff\r\n' } })
+  expect(valid).not.toHaveProperty('note.originalBase64')
+})
