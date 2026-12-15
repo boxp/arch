@@ -1846,6 +1846,8 @@
         (let [prompt (workspace-prompt {})]
           (check "run pressure advice" (str/includes? prompt "remaining-bytes=1") true)
           (check "bundle check option" (str/includes? prompt "studio-bundle-check.mjs") true)
+          (check "pinned dependency" (str/includes? prompt "--depth=1 --no-tags --revision=") true)
+          (check "no clone during relief" (str/includes? (workspace-prompt {:capacity-relief true}) "--revision=") false)
           (check "relief takes priority" (str/includes? (workspace-prompt {:capacity-relief true}) "studio-bundle-check") false)))
       (check "guard ok above soft" (stage (* 20 gib) 50) {:low? false :soft? false :relief-ok? false})
       (check "guard soft between" (stage (* 12 gib) 50) {:low? false :soft? true :relief-ok? false})
