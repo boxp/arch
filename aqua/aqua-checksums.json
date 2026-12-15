@@ -1,23 +1,23 @@
 {
   "checksums": [
     {
-      "id": "github_release/github.com/babarot/regomark/v0.5.0/regomark_darwin_amd64.tar.gz",
-      "checksum": "8FFE2D6D1FAF0FE283664898EA7CA9BF9253BE59ED78F6A222E8ED356E01CFAB",
+      "id": "github_release/github.com/babarot/regomark/v0.6.0/regomark_darwin_amd64.tar.gz",
+      "checksum": "3EB720487464D1CA16197625F231BE3C3DEB01AB8C930357C5F29CCCE3EC8901",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/babarot/regomark/v0.5.0/regomark_darwin_arm64.tar.gz",
-      "checksum": "4A918F8BFF083A937432BF6230A43704425260FDD055C83490BB3483E6548719",
+      "id": "github_release/github.com/babarot/regomark/v0.6.0/regomark_darwin_arm64.tar.gz",
+      "checksum": "3DC02E8726EA70D58D7BF13273860F09660F0C4016CF9573F2CEEA0C7549B680",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/babarot/regomark/v0.5.0/regomark_linux_amd64.tar.gz",
-      "checksum": "FAEE549BE12BD0F21BD068D248C7002D5BBB37B839078E0D98F225FD6770115A",
+      "id": "github_release/github.com/babarot/regomark/v0.6.0/regomark_linux_amd64.tar.gz",
+      "checksum": "92C56831C42152AAF2B806AF603B3F2150C726784D3E39A4F543F0D8D8128614",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/babarot/regomark/v0.5.0/regomark_linux_arm64.tar.gz",
-      "checksum": "AFF62D1E5D92D6093DECDD1E0AB8DF4C9F6C69D6396632861F1CED6216C316B6",
+      "id": "github_release/github.com/babarot/regomark/v0.6.0/regomark_linux_arm64.tar.gz",
+      "checksum": "A1CFDC9F91CDB0F7A86A881BCF5176F66CE5BAE7A5FEEAA29AB70FA9188E7F8E",
       "algorithm": "sha256"
     },
     {
