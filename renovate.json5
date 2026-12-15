@@ -730,12 +730,14 @@
     // BOXP-852: 監視漏れの是正で追わせた依存のうち、checksum の併置や実機確認が要るものは
     // PR 作成までで自動 merge しない。
     // - cursor/plugins (pstack, BOXP-851): commit 固定。plugin の中身を見て手動 merge する。
+    //   matchPackageNames は depName でなく packageName と照合する。git-refs の packageName は URL なので
+    //   URL で書く (depName で書くと当たらず、preset の automerge: true のままになる)。
     // - @xterm/* / antigravity-cli: Dockerfile の *_SHA512 を同じ PR で更新する。
     // - tlaplus/tlaplus: 全 run-tlc.sh の JAR_SHA256 (URL を持たない notify-redelivery 分も含む) を
     //   同じ PR で更新し、各 model の run-tlc.sh small が expected と一致することを確かめる。
     {
       matchManagers: ["custom.regex"],
-      matchPackageNames: ["cursor/plugins", "@xterm/xterm", "@xterm/addon-fit", "antigravity-cli", "tlaplus/tlaplus"],
+      matchPackageNames: ["https://github.com/cursor/plugins", "@xterm/xterm", "@xterm/addon-fit", "antigravity-cli", "tlaplus/tlaplus"],
       automerge: false,
       addLabels: ["manual-review-required"],
     },
@@ -755,7 +757,7 @@
     // - Qwen/Qwen-Image-2.1-Turbo: canonical.json の sha256 を取り直す評価票で上げる。
     {
       matchManagers: ["custom.regex"],
-      matchPackageNames: ["ggml-org/llama.cpp", "vladmandic/sdnext", "github/gh-actions-lock", "pi-web-ui", "Qwen/Qwen-Image-2.1-Turbo"],
+      matchPackageNames: ["https://github.com/ggml-org/llama.cpp", "https://github.com/vladmandic/sdnext", "github/gh-actions-lock", "pi-web-ui", "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo"],
       dependencyDashboardApproval: true,
       automerge: false,
       addLabels: ["manual-review-required"],
@@ -780,11 +782,26 @@
       automerge: false,
       addLabels: ["manual-review-required"],
     },
-    // pstack は main の commit ごとに PR を作らないよう週 1 回にまとめる。
+    // BOXP-852: 公開時刻を返さない datasource の更新は、preset の minimumReleaseAge (3 days) が何日待っても
+    // 満たされず、internalChecksFilter の既定 strict では PR も Dashboard の承認候補も出ない。git-refs の
+    // digest 更新は preset が enabled: false にもしている (pstack は 188 commit 遅れても検知が出なかった)。
+    // 人が merge するものに限り flexible にして検知を出す。
+    // 3 日待機そのものは外さない (PR には renovate/stability-days が pending で残る)。automerge はしない。
+    // commit ごとに PR の作成・作り直しと image build を繰り返さないよう、作成も更新も週 1 回にする。
     {
       matchManagers: ["custom.regex"],
-      matchPackageNames: ["cursor/plugins"],
+      matchPackageNames: [
+        "https://github.com/cursor/plugins",
+        "https://github.com/ggml-org/llama.cpp",
+        "https://github.com/vladmandic/sdnext",
+        "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo",
+        "antigravity-cli",
+      ],
+      enabled: true,
+      internalChecksFilter: "flexible",
       schedule: ["before 9am on monday"],
+      updateNotScheduled: false,
+      automerge: false,
     },
     // ⏸ BOXP-1125 [HASHICORP-HOLD] 一時抑止 (理由・解除条件・監視先の正本は docs/project_docs/BOXP-590/blockers.md)。
     // 2026-12-07 の Aikido の報告 (HashiCorp の CI から release 署名鍵や Terraform Registry 同期 token が
