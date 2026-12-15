@@ -245,12 +245,17 @@ const VAULT_DIRS = /^(?:Tickets|Projects|Boards|Incidents|Infrastructure)\//
 // スキームらしい書き出し（javascript: など）と vault 外の絶対パスはリンクにしない（obsidianNotePath の検査も通す）。
 // 最後の部分が「. + 英字始まりの英数字 1〜8 文字」で終われば拡張子付きとしてそのまま開く（v1.2 や空白を含むものは .md を補う）。
 const WIKI_EXT = /\.[A-Za-z][A-Za-z0-9]{0,7}$/
-function wikiNote(inner: string, base?: string): Inline | undefined {
+function wikiNote(inner: string, base?: string, preview = false): Inline | undefined {
   const bar = inner.indexOf('|'),
     rawTarget = (bar < 0 ? inner : inner.slice(0, bar)).trim(),
     comment = /#C-[1-9]\d*$/.exec(rawTarget)?.[0] ?? '',
     target = rawTarget.replace(/#.*$/s, '').trim(),
     alias = bar < 0 ? '' : inner.slice(bar + 1).trim()
+  const heading = rawTarget.slice(target.length).replace(/^#/, '').trim()
+  const label = (name: string) =>
+    alias || (preview && heading && !comment ? [name, heading].filter(Boolean).join(' › ') : name)
+  if (preview && !target.includes('/') && !/^(?:BOXP|INC)-\d{1,6}$/.test(target))
+    return { type: 'text', text: label(noteTitle(target)) || 'ノート' }
   if (!target || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) return undefined
   let rel = target.startsWith(VAULT_ROOT)
     ? target.slice(VAULT_ROOT.length)
@@ -263,13 +268,13 @@ function wikiNote(inner: string, base?: string): Inline | undefined {
   if (/\.pdf$/i.test(rel)) rel = pdfRelative(rel, base)
   const note = obsidianNotePath(obsidianNoteUrl(rel))
   return note
-    ? { type: 'note', text: alias || noteTitle(note), url: obsidianNoteUrl(note + comment), path: note + comment }
+    ? { type: 'note', text: label(noteTitle(note)), url: obsidianNoteUrl(note + comment), path: note + comment }
     : undefined
 }
 // BOXP-1045: 票の欄とノートのプレビューの埋め込み画像（vault Projects/kohako-home/note-preview-spec.md
 // 「埋め込み画像（BOXP-1045）」）。基準のノート（vault 相対パス）から vault の中の候補だけを作り、今の
 // vault-image の口で順に試す。vault の外・隠しフォルダー・外部の URL は候補にしない（取りに行かない）。
-export type InlineContext = { base?: string }
+export type InlineContext = { base?: string; notePreview?: boolean }
 const EMBED_IMAGE = /\.(?:png|jpe?g|gif|webp)$/i
 /** F（基準のフォルダー）から見た T を vault 相対に解く。根より上・空・. で始まる部分は undefined。 */
 function resolveVault(folder: string, target: string): string | undefined {
@@ -367,10 +372,26 @@ function pdfLink(url: string, base?: string) {
     return undefined
   }
 }
+function uriNote(path: string, alias: string, preview?: boolean): Inline {
+  const hash = preview ? path.indexOf('#') : -1
+  const file = hash < 0 ? path : path.slice(0, hash)
+  const heading = hash < 0 ? '' : path.slice(hash + 1)
+  const comment = /^C-[1-9]\d*$/.test(heading)
+  const name = noteTitle(file)
+  const text = alias || (heading && !comment ? [name, heading].filter(Boolean).join(' › ') : name)
+  if (preview && (!file.includes('/') || file.endsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(file)))
+    return { type: 'text', text: text || 'ノート' }
+  const target = comment ? path : file
+  return { type: 'note', text, url: obsidianNoteUrl(target), path: target }
+}
 export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
   const result: Inline[] = [],
-    re =
+    standard =
       /(!?)\[([^\]]*)\]\(([^\s)]+)\)|obsidian:\/\/open\/?\?[A-Za-z0-9\-._~%&=/+!$'()*,;:@]*[A-Za-z0-9\-_~%=+]|https:\/\/[A-Za-z0-9\-._~:/?#@!$&'*+,;=%]*[A-Za-z0-9\-_~/#=&%+]|\/home\/boxp\/Documents\/obsidian-headless\/BOXP\/[^\n`'"<>「」『』、。，［］[\]{}|\\;]+?\.(?:[mM][dD]|[pP][dD][fF])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])Incidents\/(?:Tickets\/INC-\d{1,6}(?:\.md)?|Incident Board(?:\.md)?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])|(?<![A-Za-z0-9_/.-])(?:Tickets|Projects|Boards|Incidents|Infrastructure)\/[^\s`'"<>()（）「」『』、。，．［］[\]{}|\\;]+\.(?:md|[pP][dD][fF])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_/.-])(?:BOXP|INC)-\d{1,6}(?![A-Za-z0-9_-])|`([^`]+)`|\*\*([^*]+)\*\*|~~([^~]+)~~|\*([^*\s][^*]*)\*|(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])|(?:(?<=(!))|)\[\[([^[\]\n]*)\]\]/g
+  // 日本語や未知のパラメーターを途中で切って、別の有効な URI として扱わない。
+  const re = ctx.notePreview
+    ? new RegExp(`${/obsidian:\/\/open\/?\?[^\s`'"<>「」『』、。，（）[\]|]+/.source}|${standard.source}`, 'g')
+    : standard
   let pos = 0
   for (let m = re.exec(src); m; m = re.exec(src)) {
     // BOXP-1045: 基準のノートがある所（票の欄・プレビュー）だけ、直前の ! と合わせて埋め込みとして読む。
@@ -378,8 +399,10 @@ export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
     const before = embed ? m.index - 1 : m.index
     if (before > pos) result.push({ type: 'text', text: src.slice(pos, before) })
     if (embed) result.push(embed)
-    else if (m[10] !== undefined) result.push(wikiNote(m[10], ctx.base) ?? { type: 'text', text: m[0] })
-    else if (m[2] !== undefined) {
+    else if (m[10] !== undefined) {
+      const note = wikiNote(m[10], ctx.base, ctx.notePreview)
+      result.push(note ?? { type: 'text', text: ctx.notePreview ? m[10].split('|')[1]?.trim() || 'ノート' : m[0] })
+    } else if (m[2] !== undefined) {
       const local = m[1] && ctx.base ? markdownEmbed(m[2], m[3], ctx.base) : undefined
       if (local) {
         result.push(local)
@@ -394,18 +417,14 @@ export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
         image
           ? { type: 'image', text: m[2], url: image }
           : note
-            ? { type: 'note', text: m[2] || noteTitle(note), url: obsidianNoteUrl(note), path: note }
+            ? uriNote(note, m[2], ctx.notePreview)
             : url
               ? { type: 'link', text: label, url }
               : { type: 'text', text: label },
       )
     } else if (m[0].startsWith('obsidian:')) {
       const note = obsidianNotePath(m[0])
-      result.push(
-        note
-          ? { type: 'note', text: noteTitle(note), url: obsidianNoteUrl(note), path: note }
-          : { type: 'text', text: m[0] },
-      )
+      result.push(note ? uriNote(note, '', ctx.notePreview) : { type: 'text', text: ctx.notePreview ? 'ノート' : m[0] })
     } else if (m[0].startsWith('https://')) {
       const url = safeUrl(m[0])
       result.push(url ? { type: 'link', text: m[0], url } : { type: 'text', text: m[0] })
@@ -448,12 +467,12 @@ export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
       )
     } else {
       const text = m[5] ?? m[6] ?? m[7] ?? m[8],
-        children = parseInline(text).map((c) =>
+        children = parseInline(text, ctx.notePreview ? ctx : {}).map((c) =>
           c.type === 'link' || c.type === 'note' || c.type === 'text' ? c : { type: 'text' as const, text: c.text },
         )
       result.push({
         type: m[5] ? 'bold' : m[6] ? 'strike' : 'italic',
-        ...(children.some((c) => c.type === 'link' || c.type === 'note')
+        ...(ctx.notePreview || children.some((c) => c.type === 'link' || c.type === 'note')
           ? { text: children.map((c) => c.text).join(''), children }
           : { text }),
       })
@@ -465,13 +484,13 @@ export function parseInline(src: string, ctx: InlineContext = {}): Inline[] {
 }
 // BOXP-1017 段 2: プレビューだけ、`|` の行が続き 2 行目が区切り行の時に表にする（note-preview-spec「本文」）。
 const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/
-const tableRow = (s: string) =>
+const tableRow = (s: string, notePreview?: boolean) =>
   s
     .trim()
     .replace(/^\|/, '')
     .replace(/\|$/, '')
-    .split('|')
-    .map((c) => c.trim())
+    .split(notePreview ? /(?<!\\)\|/ : '|')
+    .map((c) => (notePreview ? c.trim().replaceAll('\\|', '|') : c.trim()))
 const tableStart = (lines: string[], i: number) =>
   /^\s*\|/.test(lines[i]) && i + 1 < lines.length && lines[i + 1].includes('-') && TABLE_SEP.test(lines[i + 1])
 export type MarkdownOptions = { preview?: boolean } & InlineContext
@@ -488,9 +507,9 @@ export function parseMarkdown(src: string, opts: MarkdownOptions = {}): Block[] 
       continue
     }
     if (opts.preview && tableStart(lines, i)) {
-      const rows = [tableRow(s)]
+      const rows = [tableRow(s, opts.notePreview)]
       i += 2
-      while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(tableRow(lines[i++]))
+      while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(tableRow(lines[i++], opts.notePreview))
       blocks.push({ type: 'table', rows })
       continue
     }
@@ -586,7 +605,20 @@ export function renderMarkdown(src: string, doc: Document = document, opts: Mark
         parent.append(wrap)
         continue
       }
-      // BOXP-879: 端末の既定（Obsidian / GitHub）を主リンクに、もう一方を横の副リンクにする。
+      // 本文ではアプリや GitHub にフォールバックしない。短名から vault 直下を推測しない。
+      if (opts.notePreview && n.type === 'note' && n.path) {
+        const home = n.path.includes('/') ? usableTarget(n.path) : undefined
+        const link = home ? doc.createElement('a') : undefined
+        if (link && home) {
+          link.className = home.startsWith('#note/') ? 'home-link home-note' : 'home-link home-ticket'
+          link.href = home
+          link.referrerPolicy = 'no-referrer'
+        }
+        const node = link ?? doc.createElement('span')
+        node.textContent = n.text
+        parent.append(node)
+        continue
+      }
       const note = n.type === 'note' && n.url && n.path ? noteLinkElement(doc, n.path, n.text) : undefined
       if (note) {
         parent.append(note)
