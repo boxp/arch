@@ -26,5 +26,8 @@
     "@resvg/resvg-js": "2.6.2",
     "typescript": "6.0.3",
     "wrangler": "4.173.1"
+  },
+  "overrides": {
+    "css-what": "^8.1.0"
   }
 }
