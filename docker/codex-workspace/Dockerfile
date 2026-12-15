@@ -5,7 +5,7 @@ ARG CODEX_VERSION=0.177.3
 ARG CLAUDE_CODE_VERSION=2.1.346
 # BOXP-735: official Grok Build CLI (xai-security). Used only for the Owner's device-code
 # login on codex-auth and the isolated X read check; never with XAI_API_KEY.
-ARG GROK_CLI_VERSION=1.0.111
+ARG GROK_CLI_VERSION=1.0.112
 ARG EVEN_TERMINAL_VERSION=0.20.1
 ARG PI_AGENT_VERSION=1.9.1
 ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
