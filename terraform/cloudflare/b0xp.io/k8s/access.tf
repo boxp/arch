@@ -54,7 +54,6 @@ locals {
 }
 
 # Keep the existing policy unchanged for any other consumers.
-# Verify the dedicated binding after rollout (BOXP-632).
 resource "cloudflare_zero_trust_access_policy" "codex_task_board_policy" {
   account_id = var.account_id
   name       = "policy for codex-task-board.b0xp.io"
