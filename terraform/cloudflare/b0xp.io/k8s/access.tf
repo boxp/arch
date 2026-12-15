@@ -35,7 +35,7 @@ resource "cloudflare_zero_trust_access_application" "codex_task_board" {
   domain           = "codex-task-board.b0xp.io"
   session_duration = "24h"
   type             = "self_hosted"
-  policies         = [{ id = cloudflare_zero_trust_access_policy.codex_task_board_policy.id }]
+  policies         = [{ id = cloudflare_zero_trust_access_policy.codex_task_board_owner.id }]
 
   lifecycle {
     ignore_changes = [http_only_cookie_attribute]
@@ -53,14 +53,12 @@ locals {
   ][0]
 }
 
+# Keep the existing policy unchanged for any other consumers.
 resource "cloudflare_zero_trust_access_policy" "codex_task_board_policy" {
   account_id = var.account_id
   name       = "policy for codex-task-board.b0xp.io"
   decision   = "allow"
   include = [{
-    email = { email = sensitive(one(local.codex_auth_owner_emails)) }
-  }]
-  require = [{
     login_method = {
       id = local.github_idp_id
     }
@@ -68,10 +66,24 @@ resource "cloudflare_zero_trust_access_policy" "codex_task_board_policy" {
 
   lifecycle {
     ignore_changes = [session_duration]
+  }
+}
 
+resource "cloudflare_zero_trust_access_policy" "codex_task_board_owner" {
+  account_id = var.account_id
+  name       = "policy for codex-task-board.b0xp.io (owner via GitHub)"
+  decision   = "allow"
+  include = [{
+    email = { email = sensitive(one(local.codex_auth_owner_emails)) }
+  }]
+  require = [{
+    login_method = { id = local.github_idp_id }
+  }]
+
+  lifecycle {
     precondition {
       condition     = length(local.codex_auth_owner_emails) == 1
-      error_message = "Task Board requires exactly one owner email."
+      error_message = "codex-task-board requires exactly one owner email."
     }
   }
 }
