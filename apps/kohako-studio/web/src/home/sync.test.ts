@@ -156,7 +156,7 @@ test('履歴の各フィールドは型と長さの上限を検証する', () =>
     ...item('a'),
     text: 'x'.repeat(500),
     error: 'x'.repeat(500),
-    attachments: Array(20).fill('x'.repeat(255)),
+    attachments: Array(30).fill('x'.repeat(255)),
     reply: { text: 'x'.repeat(30000), at: 2, views: [] },
   }
   expect(validateTranscript({ ...base, rev: 'r'.repeat(100), items: Array(50).fill(validItem) })).not.toBeNull()
@@ -168,7 +168,7 @@ test('履歴の各フィールドは型と長さの上限を検証する', () =>
     { ...base, items: [{ ...validItem, at: NaN }] },
     { ...base, items: [{ ...validItem, current: 1 }] },
     { ...base, items: [{ ...validItem, error: 'x'.repeat(501) }] },
-    { ...base, items: [{ ...validItem, attachments: Array(21).fill('x') }] },
+    { ...base, items: [{ ...validItem, attachments: Array(31).fill('x') }] },
     { ...base, items: [{ ...validItem, attachments: ['ok', 42] }] },
     { ...base, items: [{ ...validItem, attachments: ['x'.repeat(256)] }] },
     { ...base, items: [{ ...validItem, reply: { text: 'x'.repeat(30001), at: 2 } }] },

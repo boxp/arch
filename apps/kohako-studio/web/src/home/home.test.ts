@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { SceneDirector, targetScene, type SceneInput } from './scene'
 import { cardsFromText } from './cards'
 import { bboxOf, classifyTouch, fingerRect, TouchLimiter, TouchBatcher, toScreenRect, type Point } from './touch'
-import { parseResume, parseUnconfirmed, pollVerdict } from './resume'
+import { messageBody, parseResume, parseUnconfirmed, pollVerdict } from './resume'
 import { parsePrefs, parseVolume } from './prefs'
 
 const base: SceneInput = { state: 'idle', thinkingMs: 0, cardsOpen: false, idleMs: 0, hasReply: false, netDown: false }
@@ -314,4 +314,26 @@ it('aggregates touches after quiet time and suppresses in-flight and frequent re
   expect(b.take(17200, false)).toBeNull()
   b.add('hand', 'tap', 18000)
   expect(b.take(19200, true)).toEqual({ zone: 'hand', action: 'tap', count: 1 })
+})
+
+it('長い表示名30件は控えに残し、再送でも8 KiB以内で全IDを渡す', () => {
+  const attachments = Array.from({ length: 30 }, (_, i) => i.toString(16).padStart(32, '0'))
+  const attachmentNames = attachments.map((_, i) => `${'検証'.repeat(39)}${i}.txt`)
+  const request = {
+    kind: 'text' as const,
+    text: '検'.repeat(500),
+    requestId: 'request-1270',
+    expiresAt: 60000,
+    attachments,
+  }
+  const draft = { ...request, attachmentNames }
+  const restored = parseUnconfirmed(JSON.stringify(draft))
+  expect(restored).toEqual(draft)
+  if (!restored) throw Error('missing draft')
+  for (const outgoing of [draft, restored]) {
+    const body = messageBody(outgoing)
+    expect(new TextEncoder().encode(body).length).toBeLessThanOrEqual(8192)
+    expect(JSON.parse(body)).toEqual({ ...request, views: true })
+    expect(outgoing.attachmentNames).toEqual(attachmentNames)
+  }
 })
