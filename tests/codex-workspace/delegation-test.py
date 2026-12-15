@@ -51,6 +51,7 @@ sys.exit(int(os.environ.get("CHILD_EXIT", "0")))
         self.assertEqual(self.call('run', 'coding'), 0)
         self.assertIn('same run', prompt.read_text())
         self.assertIn('studio-bundle-check.mjs', prompt.read_text())
+        self.assertIn('--depth=1 --no-tags --revision=', prompt.read_text())
 
     def test_success_and_model_override(self):
         self.env['CODEX_TASK_BOARD_MODEL'] = 'custom-model'

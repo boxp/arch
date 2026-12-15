@@ -1425,6 +1425,11 @@
          (when (not= level :normal)
            "Recheck df before large writes. Skip optional intermediate frames and redundant builds. Preserve required evidence and deliverables. ")
          "Coordinate installs with delegates. Reuse matching read-only dependencies within this run only, with separate writable outputs. "
+         "For a new temporary dependency pinned by full SHA that needs no history or tags, use "
+         "git clone --depth=1 --no-tags --revision=<SHA> <URL> <new-dir> and verify HEAD equals the pin. "
+         "Never substitute another revision or change ticket worktree setup. Skip cloning in capacity relief. "
+         "Before exit, clean up only disposable copies and caches you created in this run once no longer in use. "
+         "Preserve shared, resumable, unpushed, unsaved, unique, unknown or held files and evidence. "
          "For a Studio web bundle check alone, from apps/kohako-studio/web use node /opt/codex-workspace/task-board/studio-bundle-check.mjs (no dist or public copy). Use the normal build for delivery or output checks.\n")))
 
 (defn workspace-prompt [workspace]
@@ -1450,7 +1455,7 @@
              (when-not (:ghq-worktrees workspace) "No repository worktree was prepared for this ticket.\n")))
          (when-let [plan (:ghq-worktrees workspace)] (ghq-workspace-prompt plan))
          (when-not (:capacity-relief workspace) (storage-advice))
-         "Storage placement: put temporary clones, extra worktrees, caches, build outputs and verification copies inside this run workspace (it is cleaned up automatically). When verification needs a copy of a built site or large tracked assets, do not duplicate files already tracked in the repository; reference the checkout path or symlink into it, and delete such copies before the run ends; copies identical to origin are automatically removed from older runs. Do not create them under /home/boxp/ghq, ~/.cache or elsewhere in the home directory, where nothing cleans them up. Verification media (screenshots, screen recordings, rendered frames, comparison images, audio) must not be written or copied into the Obsidian vault, which syncs to a size-limited remote: keep the media that has to be kept under /home/boxp/verification-artifacts/<TICKET>/<label>/ (outside the vault, not cleaned up) and record in the vault only a text summary of the result and that path. Images the ticket itself asks for as deliverables are not verification media.\n"
+         "Storage placement: put temporary clones, extra worktrees, caches, build outputs and verification copies inside this run workspace (automatic cleanup can be held). When verification needs a copy of a built site or large tracked assets, do not duplicate files already tracked in the repository; reference the checkout path or symlink into it. Do not create temporary copies or caches under /home/boxp/ghq, ~/.cache or elsewhere in the home directory, where nothing cleans them up. Verification media (screenshots, screen recordings, rendered frames, comparison images, audio) must not be written or copied into the Obsidian vault, which syncs to a size-limited remote: keep the media that has to be kept under /home/boxp/verification-artifacts/<TICKET>/<label>/ (outside the vault, not cleaned up) and record in the vault only a text summary of the result and that path. Images the ticket itself asks for as deliverables are not verification media.\n"
          (when (:ghq-worktrees workspace)
            "The ticket-dedicated worktrees under /home/boxp/ghq described above are the only exception to that placement rule.\n")
          (when (seq unavailable)
