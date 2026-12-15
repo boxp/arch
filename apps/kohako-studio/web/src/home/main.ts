@@ -17,6 +17,11 @@ import {
 } from './watch'
 import {
   attachmentProblem,
+  reserveAttachment,
+  cancelAttachment,
+  MAX_ATTACHMENTS,
+  removeSentAttachments,
+  serialAttachmentUploads,
   attachmentSubmitAction,
   attachmentValidation,
   PASTE_UNAVAILABLE_NOTE,
@@ -136,7 +141,7 @@ import {
   type ShareView,
 } from './location'
 import { blendLook, followWeightFor, lookTarget, smoothLook, TouchLook, type Look } from './lookfollow'
-import { parseResume, parseUnconfirmed, pollVerdict, type Inflight } from './resume'
+import { messageBody, parseResume, parseUnconfirmed, pollVerdict, type Inflight } from './resume'
 import {
   addErrorText,
   holdLabel,
@@ -1242,6 +1247,7 @@ function problem(status: number, data: Record<string, unknown> | null): string {
     return '添付ファイルの期限が切れたか、別の会話のファイルです。追加し直してください。'
   if (data?.error === 'pdf_no_text') return 'PDFから文字を抽出できませんでした。'
   if (data?.error === 'pdf_unreadable') return 'PDFを読み取れませんでした。'
+  if (data?.error === 'too_many_attachments') return '添付できるのは1回につき30件までです。'
   if (data?.error === 'attachments_too_large')
     return '画像の合計サイズが大きすぎます（1回の送信で合計 5.5 MiB まで）。添付を減らしてください。'
   if (data?.error === 'attachment_text_too_large')
@@ -2506,74 +2512,96 @@ function attachmentNote(text: string, tone: 'error' | 'warn' = 'error') {
   attachmentNoteBox.hidden = !shown
   if (text) addHistory('お知らせ', text)
 }
+const chipElements = new Map<Chip, { span: HTMLSpanElement; label: Text; cancel: HTMLButtonElement }>()
+// 通信の進捗だけで他のチップの取消ボタンを取り外さない。
+function updateChip(chip: Chip) {
+  const elements = chipElements.get(chip)
+  if (!elements) return
+  elements.label.textContent = `${chip.name} (${formatFileSize(chip.size)}) ${chip.state}`
+  elements.cancel.setAttribute('aria-label', `${chip.name}の添付を取り消す`)
+  elements.span.title = chip.state.startsWith('⚠') ? '本文の一部だけを読み取りました。読んだ範囲だけで答えます' : ''
+}
 function renderChips() {
-  // 添付がすべて送られたか取り消されたら、添付の注意も消す。
+  // 更新中も取消ボタンを付け替えず、操作中のフォーカスや押下を維持する。
   if (!chips.length) attachmentNote('')
-  chipBox.replaceChildren()
-  for (const chip of chips) {
-    const span = document.createElement('span'),
-      cancel = document.createElement('button')
-    span.textContent = `${chip.name} (${formatFileSize(chip.size)}) ${chip.state}`
-    cancel.type = 'button'
-    cancel.textContent = '×'
-    cancel.setAttribute('aria-label', `${chip.name}の添付を取り消す`)
-    cancel.onclick = () => {
-      const i = chips.indexOf(chip)
-      if (i >= 0) chips.splice(i, 1)
-      // 取り消した添付についての注意は消し、残る一部読取の添付があればその読取範囲と次の手順を出し直す。
-      // 履歴には既に残しているので、注意欄だけを出し直す。
-      const remaining = remainingAttachmentNotice(chips)
-      attachmentNoteBox.textContent = remaining
-      attachmentNoteBox.dataset.tone = 'warn'
-      attachmentNoteBox.hidden = !remaining
-      renderChips()
+  for (const [chip, elements] of chipElements) {
+    if (!chips.includes(chip)) {
+      elements.span.remove()
+      chipElements.delete(chip)
     }
-    if (chip.state.startsWith('⚠')) span.title = '本文の一部だけを読み取りました。読んだ範囲だけで答えます'
-    span.append(cancel)
-    chipBox.append(span)
+  }
+  for (const chip of chips) {
+    let elements = chipElements.get(chip)
+    if (!elements) {
+      const span = document.createElement('span'),
+        label = document.createTextNode(''),
+        cancel = document.createElement('button')
+      cancel.type = 'button'
+      cancel.textContent = '×'
+      cancel.onclick = () => {
+        cancelAttachment(chips, chip)
+        const remaining = remainingAttachmentNotice(chips)
+        attachmentNoteBox.textContent = remaining
+        attachmentNoteBox.dataset.tone = 'warn'
+        attachmentNoteBox.hidden = !remaining
+        renderChips()
+      }
+      span.append(label, cancel)
+      chipBox.append(span)
+      elements = { span, label, cancel }
+      chipElements.set(chip, elements)
+    }
+    updateChip(chip)
   }
 }
-async function addFiles(files: FileList | File[]) {
+const enqueueUpload = serialAttachmentUploads<Chip>((chip) => chips.includes(chip))
+function addFiles(files: FileList | File[]) {
   for (const file of Array.from(files)) {
     const validation = attachmentValidation(file, chips)
     if (validation) {
       attachmentNote(validation)
-      if (chips.length >= 3) break
+      if (chips.length >= MAX_ATTACHMENTS) break
       continue
     }
-    const chip: Chip = { name: file.name, size: file.size, type: file.type, state: 'アップロード中…' }
-    chips.push(chip)
-    renderChips()
-    try {
-      const result = await call('attachments', {
-        method: 'POST',
-        headers: {
-          'Content-Type': uploadContentType(file),
-          'X-Kohako-Filename': encodeURIComponent(file.name),
-        },
-        body: file,
-        // 30 MiB を遅い回線で送る場合も考え 5 分で打ち切り、無言で「アップロード中」のまま残さない。
-        signal: AbortSignal.timeout(300000),
-      })
-      if (result.status !== 201 || typeof result.data?.attachmentId !== 'string') {
-        chip.state = '✕ 失敗（× で取り消し）'
-        attachmentNote(attachmentProblem(result.status, result.data, file.name))
-      } else {
-        chip.id = result.data.attachmentId
-        chip.name = String(result.data.name)
-        const shown = uploadedState(chip.name, result.data)
-        chip.state = shown.chip
-        if (shown.notice) {
-          chip.notice = shown.notice
-          attachmentNote(shown.notice, 'warn')
+    const chip: Chip = { name: file.name, size: file.size, type: file.type, state: 'アップロード待ち…' }
+    reserveAttachment(chips, chip)
+    void enqueueUpload(chip, async () => {
+      chip.state = 'アップロード中…'
+      updateChip(chip)
+      try {
+        const result = await call('attachments', {
+          method: 'POST',
+          headers: {
+            'Content-Type': uploadContentType(file),
+            'X-Kohako-Filename': encodeURIComponent(file.name),
+          },
+          body: file,
+          // 30 MiB を遅い回線で送る場合も考え 5 分で打ち切り、無言で「アップロード中」のまま残さない。
+          signal: AbortSignal.timeout(300000),
+        })
+        if (!chips.includes(chip)) return
+        if (result.status !== 201 || typeof result.data?.attachmentId !== 'string') {
+          chip.state = '✕ 失敗（× で取り消し）'
+          attachmentNote(attachmentProblem(result.status, result.data, file.name))
+        } else {
+          chip.id = result.data.attachmentId
+          chip.name = String(result.data.name)
+          const shown = uploadedState(chip.name, result.data)
+          chip.state = shown.chip
+          if (shown.notice) {
+            chip.notice = shown.notice
+            attachmentNote(shown.notice, 'warn')
+          }
         }
+      } catch {
+        if (!chips.includes(chip)) return
+        chip.state = '✕ 失敗（× で取り消し）'
+        attachmentNote(attachmentProblem(0, null, file.name))
       }
-    } catch {
-      chip.state = '✕ 失敗（× で取り消し）'
-      attachmentNote(attachmentProblem(0, null, file.name))
-    }
-    renderChips()
+      updateChip(chip)
+    })
   }
+  if (chips.length) renderChips()
 }
 el<HTMLButtonElement>('attach').onclick = () => fileInput.click()
 fileInput.onchange = () => {
@@ -2783,8 +2811,7 @@ async function sendText(
           pending.requestId,
         )
       if (pending.attachments) {
-        for (let i = chips.length - 1; i >= 0; i--)
-          if (chips[i].id && pending.attachments.includes(must(chips[i].id))) chips.splice(i, 1)
+        removeSentAttachments(chips, pending.attachments)
         renderChips()
       }
       addHistory('お知らせ', '前回の送信は受理済みでした。再送せずに結果を追います。')
@@ -2844,7 +2871,7 @@ async function sendText(
     result = await call('messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, views: true }),
+      body: messageBody(payload),
     })
   } catch {
     result = null
@@ -2860,8 +2887,7 @@ async function sendText(
         payload.requestId,
       )
     if (payload.attachments) {
-      for (let i = chips.length - 1; i >= 0; i--)
-        if (chips[i].id && payload.attachments.includes(must(chips[i].id))) chips.splice(i, 1)
+      removeSentAttachments(chips, payload.attachments)
       renderChips()
     }
     setInflight({ requestId, expiresAt: Date.now() + 11 * 60_000, accepted: true })
@@ -4212,8 +4238,7 @@ async function resumeUnconfirmed(pending: Outgoing) {
         pending.requestId,
       )
     if (pending.attachments) {
-      for (let i = chips.length - 1; i >= 0; i--)
-        if (chips[i].id && pending.attachments.includes(must(chips[i].id))) chips.splice(i, 1)
+      removeSentAttachments(chips, pending.attachments)
       renderChips()
     }
     addHistory('お知らせ', '再読み込み前の送信は受理済みでした。再送せずに結果を追います。')

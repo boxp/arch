@@ -266,8 +266,14 @@ it('keeps each message within Hermes text (64KB) and request (10MB) limits', asy
     stop: async () => 'ok',
     approve: async () => 'ok',
   } as unknown as ReturnType<typeof import('./hermes.js').createHermes>
+  const store = createAttachments()
+  const get = vi.spyOn(store, 'get')
   const server = createServer(
-    createApp({ authenticate: async (h) => (h.authorization === 'owner' ? 'owner' : null), hermes }),
+    createApp({
+      authenticate: async (h) => (h.authorization === 'owner' ? 'owner' : null),
+      hermes,
+      attachments: store,
+    }),
   )
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
   try {
@@ -300,10 +306,12 @@ it('keeps each message within Hermes text (64KB) and request (10MB) limits', asy
     const a = await upload('text/plain', 'あ'.repeat(40000)),
       b = await upload('text/plain', 'い'.repeat(40000))
     expect(a.truncated).toBe(true)
-    expect(await message([a.attachmentId, b.attachmentId])).toEqual({
+    get.mockClear()
+    expect(await message([a.attachmentId, b.attachmentId, '0'.repeat(32)])).toEqual({
       status: 413,
       data: { error: 'attachment_text_too_large' },
     })
+    expect(get).toHaveBeenCalledTimes(2)
     expect((await message([a.attachmentId])).status).toBe(202)
     await new Promise((r) => setTimeout(r, 20))
     const parts = (calls[0][1] as { content: { type: string; text?: string }[] }[])[0].content
@@ -325,3 +333,75 @@ it('keeps each message within Hermes text (64KB) and request (10MB) limits', asy
     await new Promise<void>((r) => server.close(() => r()))
   }
 })
+
+it.each(['owner', 'verifier'] as const)(
+  '%s delivers thirty distinct attachments in order to Hermes and rejects duplicates and 31',
+  async (principal) => {
+    const { createServer } = await import('node:http')
+    const { createApp } = await import('./app.js')
+    const { createHermes } = await import('./hermes.js')
+    let receive!: (body: { input: { content: { text: string }[] }[] }) => void
+    const posted = new Promise<{ input: { content: { text: string }[] }[] }>((resolve) => {
+      receive = resolve
+    })
+    const fetcher = (async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname
+      if (path === '/v1/toolsets') return Response.json({ data: [] })
+      if (path === '/v1/runs') {
+        receive(JSON.parse(String(init?.body)))
+        return Response.json({ run_id: 'run1' }, { status: 202 })
+      }
+      return Response.json({ status: 'completed', output: 'ok' })
+    }) as unknown as typeof fetch
+    const hermes = createHermes({
+      url: 'http://local-hermes.invalid',
+      key: 'fixture',
+      fetch: fetcher,
+      sleep: async () => {},
+    })
+    const server = createServer(createApp({ authenticate: async () => principal, hermes }))
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/`
+      const upload = (data: string) =>
+        fetch(`${base}attachments`, {
+          method: 'POST',
+          headers: { 'content-type': 'text/plain', 'x-kohako-filename': 'a.txt' },
+          body: data,
+        })
+      const message = (ids: string[]) =>
+        fetch(`${base}messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            requestId: `request-${crypto.randomUUID()}`,
+            kind: 'text',
+            text: 'hello',
+            expiresAt: Date.now() + 60000,
+            attachments: ids,
+          }),
+        })
+      const thirty: string[] = []
+      for (let i = 0; i < 30; i++) {
+        const response = await upload(`fixture-${i}!`.padEnd(1600, 'x'))
+        expect(response.status).toBe(201)
+        thirty.push(((await response.json()) as { attachmentId: string }).attachmentId)
+      }
+      const extra = ((await (await upload('extra')).json()) as { attachmentId: string }).attachmentId
+      const tooMany = await message([...thirty, extra])
+      expect(tooMany.status).toBe(400)
+      expect(await tooMany.json()).toEqual({ error: 'too_many_attachments' })
+      expect((await message([extra, extra])).status).toBe(400)
+      expect((await message(thirty)).status).toBe(202)
+      const parts = (await posted).input[0].content
+      expect(
+        parts
+          .slice(1)
+          .map((part) => part.text.split('<<<ATTACHMENT_BEGIN>>>\n')[1]?.split('\n<<<ATTACHMENT_END>>>')[0]),
+      ).toEqual(Array.from({ length: 30 }, (_, i) => `fixture-${i}!`.padEnd(1600, 'x')))
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  },
+)

@@ -2,6 +2,7 @@
  * 添付の上限（BFF の attachment-limits.ts と同じ値。BOXP-677 の Lean モデルの境界表で両方を照合する）。
  * 表示は 2 進単位: 1 MiB = 1024 × 1024 バイト。
  */
+export const MAX_ATTACHMENTS = 30
 export const MIB = 1024 * 1024
 export const PDF_MAX_BYTES = 30 * MIB
 export const OTHER_MAX_BYTES = 5 * MIB
@@ -28,7 +29,8 @@ export function attachmentValidation(
   file: Pick<File, 'size' | 'type' | 'name'>,
   current: { size: number; type: string }[],
 ): string | null {
-  if (current.length >= 3) return '添付できるのは1回につき3件までです。送信してから残りを追加してください。'
+  if (current.length >= MAX_ATTACHMENTS)
+    return '添付できるのは1回につき30件までです。送信してから残りを追加してください。'
   const pdf = isPdf(file)
   if (!pdf && !IMAGE.test(file.type) && !/^text\//.test(file.type) && !TEXT_NAME.test(file.name))
     return `「${file.name}」は対応していないファイル形式です。PNG/JPEG/WebP/GIF・PDF・テキストに変換して添付してください。`
@@ -169,4 +171,37 @@ export function pastedAttachment<F>(
   if (files.length) return { kind: 'files', files }
   if (items.length || Array.from(data.types).includes('Files')) return { kind: 'unavailable' }
   return { kind: 'none' }
+}
+
+/** 同一イベント内と複数入口の間で、await より前に枠を確保する。 */
+export function reserveAttachment<T>(items: T[], item: T): boolean {
+  if (items.length >= MAX_ATTACHMENTS || items.includes(item)) return false
+  items.push(item)
+  return true
+}
+
+export function cancelAttachment<T>(items: T[], item: T): void {
+  const i = items.indexOf(item)
+  if (i >= 0) items.splice(i, 1)
+}
+
+/** 入口を跨いで送信を直列化し、取り消された待機項目を飛ばす。 */
+export function serialAttachmentUploads<T>(active: (item: T) => boolean) {
+  let tail = Promise.resolve()
+  return (item: T, upload: () => Promise<void>): Promise<void> => {
+    tail = tail
+      .catch(() => {})
+      .then(async () => {
+        if (active(item)) await upload()
+      })
+    return tail
+  }
+}
+
+/** 送信時に記録した添付だけを取り除き、送信中に追加した添付は残す。 */
+export function removeSentAttachments<T extends { id?: string }>(items: T[], sent: readonly string[]): void {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const id = items[i].id
+    if (id && sent.includes(id)) items.splice(i, 1)
+  }
 }
