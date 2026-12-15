@@ -3,6 +3,7 @@ import { attachJumpEnds } from './jumpends'
 import { LinkNav } from './linknav'
 import { noteHash, obsidianNoteUrl, parseMarkdown, renderMarkdown, setNoteHome, refreshNoteLinks } from './markdown'
 import { attachPreviewWide } from './previewWide'
+import { downloadPreview, markdownFile, previewFile, type PreviewFile } from './previewDownload'
 
 /**
  * BOXP-1017 段 2: vault の通常ノートを家の中で読むだけのプレビュー。
@@ -11,7 +12,7 @@ import { attachPreviewWide } from './previewWide'
  * 本文は端末に保存しない（閉じたら面の中身を消す）。
  */
 
-export type NoteDoc = { path: string; title: string; text: string; version: string }
+export type NoteDoc = { path: string; title: string; text: string; version: string; originalBase64?: string }
 export type PreviewView =
   | { kind: 'ok'; note: NoteDoc; fetchedAt: number }
   | { kind: 'error'; message: string; hint?: string; retry: boolean }
@@ -70,7 +71,13 @@ export function previewView(status: number, data: Record<string, unknown> | null
   const at = typeof data.fetchedAt === 'string' ? Date.parse(data.fetchedAt) : Number.NaN
   return {
     kind: 'ok',
-    note: { path: n.path as string, title: n.title as string, text: n.text as string, version: n.version as string },
+    note: {
+      path: n.path as string,
+      title: n.title as string,
+      text: n.text as string,
+      version: n.version as string,
+      ...(typeof n.originalBase64 === 'string' ? { originalBase64: n.originalBase64 } : {}),
+    },
     fetchedAt: Number.isNaN(at) ? Date.now() : at,
   }
 }
@@ -99,6 +106,7 @@ export function initNotePreview(opts: {
     tocBtn = el('note-preview-toc-open') as HTMLButtonElement,
     tocList = el('note-preview-toc'),
     reloadBtn = el('note-preview-reload') as HTMLButtonElement,
+    downloadBtn = el('note-preview-download') as HTMLButtonElement,
     body = el('note-preview-body')
   attachPreviewWide(el('note-preview-wide') as HTMLButtonElement, panel, body, 'preview-wide')
   // BOXP-1207: 長い本文の先頭・末尾へ移るボタン（送る所の兄弟）。
@@ -106,6 +114,11 @@ export function initNotePreview(opts: {
   const nav = new LinkNav(history)
   let review: ReturnType<typeof reviews> | undefined
   let pdf: AbortController | undefined
+  let downloadable: PreviewFile | undefined
+  function setDownload(file?: PreviewFile) {
+    downloadable = file
+    downloadBtn.hidden = !file
+  }
   let openPath: string | undefined,
     seq = 0,
     shown: { version: string; fetchedAt: number; bytes: number; text: string } | null = null,
@@ -201,6 +214,7 @@ export function initNotePreview(opts: {
     const isPdf = /\.pdf$/i.test(path)
     tocBtn.textContent = isPdf ? 'ページ一覧' : '目次'
     if (!again || isPdf || isImage) {
+      setDownload()
       review?.destroy()
       review = undefined
       shown = null
@@ -221,6 +235,7 @@ export function initNotePreview(opts: {
       const fail = () => {
         if (mine !== seq) return
         controller.abort()
+        setDownload()
         review?.destroy()
         review = undefined
         tocBtn.hidden = tocList.hidden = true
@@ -269,15 +284,21 @@ export function initNotePreview(opts: {
           await img.decode()
           if (mine !== seq) return
           body.replaceChildren(img)
+          setDownload(previewFile(path, blob))
           body.scrollTop = scrollTo ?? 0
           reloadBtn.hidden = false
           opts.onRead?.(path)
           return
         }
         const [bytes, { drawPdf }] = await Promise.all([response.arrayBuffer(), import('./pdfpreview')])
+        if (mine !== seq) return
+        const original = new Blob([bytes], { type: 'application/pdf' })
         const reader = await drawPdf(bytes, body, tocList, tocBtn, controller.signal, fail)
         if (mine !== seq) return
-        if (reader && !controller.signal.aborted) opts.onRead?.(path)
+        if (reader && !controller.signal.aborted) {
+          setDownload(previewFile(path, original))
+          opts.onRead?.(path)
+        }
         const version = response.headers.get('x-note-version')
         if (reader && version && !controller.signal.aborted && !/^Reviews\//i.test(path))
           review = reviews(panel, body, path, version, opts.call, reader)
@@ -322,6 +343,7 @@ export function initNotePreview(opts: {
       bytes: new TextEncoder().encode(v.note.text).length,
       text: v.note.text,
     }
+    setDownload(markdownFile(path, v.note.text, v.note.originalBase64))
     freshUpdate()
     opts.onRead?.(path)
     opts.onNote?.(path)
@@ -361,6 +383,7 @@ export function initNotePreview(opts: {
     pdf = undefined
     openPath = undefined
     shown = null
+    setDownload()
     panel.hidden = true
     document.body.classList.remove('note-open')
     window.clearInterval(tick)
@@ -394,6 +417,9 @@ export function initNotePreview(opts: {
   window.addEventListener('hashchange', sync)
   backBtn.addEventListener('click', () => nav.back())
   el('note-preview-close').addEventListener('click', closeAll)
+  downloadBtn.addEventListener('click', () => {
+    if (downloadable) downloadPreview(downloadable)
+  })
   reloadBtn.addEventListener('click', () => {
     if (openPath) void load(openPath, undefined, true)
   })
