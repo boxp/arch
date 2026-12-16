@@ -539,5 +539,46 @@
       (is (nil? (try-reuse-repo-worktree! nil nil id "invalid" "boxp/arch" nil fallback)))
       (is (= "workspace-protected" @fallback)))))
 
+(deftest shallow-bundle-prerequisite
+  (with-root [dir]
+    (let [co (fs/path dir "src")
+          restore (str (fs/path dir "restore"))
+          archive (fs/create-dirs (fs/path dir "archive"))
+          scratch (fs/create-dirs (fs/path dir "scratch"))
+          git (fn [& args]
+                (let [r (command-result (into ["git" "-C" (str co) "-c" "user.name=test"
+                                               "-c" "user.email=test@example.org" "-c" "commit.gpgsign=false"] args))]
+                  (when-not (zero? (:exit r)) (throw (ex-info "fixture git failed" r)))
+                  (str/trim (:out r))))]
+      (fs/create-dirs co)
+      (git "init" "-q" "-b" "main")
+      (git "config" "core.logAllRefUpdates" "false")
+      (git "remote" "add" "origin" "https://github.com/boxp/example.git")
+      (git "commit" "--allow-empty" "-qm" "base")
+      (let [base (git "rev-parse" "HEAD")]
+        (git "commit" "--allow-empty" "-qm" "main")
+        (let [main (git "rev-parse" "HEAD")]
+          (git "clone" "-q" "--no-local" "--bare" "--single-branch" "." restore)
+          (git "update-ref" "refs/remotes/origin/main" main)
+          (git "checkout" "-qB" "main" base)
+          (git "commit" "--allow-empty" "-qm" "local")
+          (spit (str (fs/path co ".git" "shallow")) (str main "\n"))
+          (spit (str (fs/path co "edit.txt")) "keep me")
+          (is (= main (git "rev-list" main)) "source cannot see the parent of main")
+          (with-redefs [github-default-branch (constantly "main")
+                        github-on-default-branch (fn [_ _ _ sha] (if (= main sha) :yes :unknown))]
+            (let [r (salvage-checkout! {:gh-cache (atom {})} (fs/real-path dir) co archive scratch 100000)]
+              (is (= (git "rev-parse" "HEAD") (get-in r [:checkout :head])) (str (:hold r)))
+              (is (= 1 (get-in r [:checkout :untracked-paths])))
+              (git "-C" restore "fetch" "-q" (str (fs/path archive "commits.bundle")) "refs/salvage/HEAD")
+              (is (= (git "rev-parse" "HEAD") (git "-C" restore "rev-parse" "FETCH_HEAD")))
+              (is (= [base] (salvage-bundle-prerequisites (fs/path archive "commits.bundle")))))
+            (testing "a second prerequisite outside main still blocks salvage"
+              (with-redefs [salvage-bundle-prerequisites (constantly [base (git "rev-parse" "HEAD")])]
+                (is (= "salvage-verify-failed bundle-prerequisite"
+                       (:hold (salvage-checkout! {:gh-cache (atom {})} (fs/real-path dir) co
+                                                 (fs/create-dirs (fs/path dir "other-archive"))
+                                                 (fs/create-dirs (fs/path dir "other-scratch")) 100000))))))))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

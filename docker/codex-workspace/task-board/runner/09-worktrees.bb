@@ -1364,7 +1364,15 @@
                                     (not (and prereqs
                                               (every? on-boundary? (distinct (map second (remove listed keep-refs))))))
                                     {:hold "salvage-verify-failed bundle"}
-                                    (not-every? on-boundary? prereqs)
+                                    ;; Keep the source proof (even if a parent is missing).
+                                    ;; The source shallow file can hide a real parent
+                                    ;; even when its object is available via alternates.
+                                    (not-every? (fn [sha]
+                                                  (or (on-boundary? sha)
+                                                      (and (= "true" (str/trim (:out shallow)))
+                                                           (some #(zero? (:exit (vgit {} "merge-base" "--is-ancestor" sha %)))
+                                                                 excludes))))
+                                                prereqs)
                                     {:hold "salvage-verify-failed bundle-prerequisite"})))))))
                      ;; 2. Index and worktree changes as binary patches; untracked
                      ;; files (not ignored ones, as before) as a tar archive.
