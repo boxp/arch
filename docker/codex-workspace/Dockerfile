@@ -1,7 +1,7 @@
 FROM ubuntu:26.04@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944
 
 # Keep pinned versions here covered by renovate.json5 customManagers when adding new tools.
-ARG CODEX_VERSION=0.177.3
+ARG CODEX_VERSION=0.177.4
 ARG CLAUDE_CODE_VERSION=2.1.346
 # BOXP-735: official Grok Build CLI (xai-security). Used only for the Owner's device-code
 # login on codex-auth and the isolated X read check; never with XAI_API_KEY.
@@ -14,7 +14,7 @@ ARG GHQ_VERSION=1.12.0
 ARG GWQ_VERSION=0.1.2
 ARG CEEKER_VERSION=0.5.0
 ARG BABASHKA_VERSION=1.13.231
-ARG LAZYGIT_VERSION=0.67.0
+ARG LAZYGIT_VERSION=0.68.0
 ARG YAZI_VERSION=26.9.1
 ARG CURSOR_AGENT_VERSION=2026.06.12-19-59-36-f6aba9a
 # BOXP-630: Google Antigravity CLI (agy). Pinned to the release manifest
