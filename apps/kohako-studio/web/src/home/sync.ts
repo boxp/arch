@@ -16,8 +16,7 @@ type Item = {
 }
 type Active = { requestId: string; kind: 'text' | 'reply' } | null
 export type Transcript =
-  | { rev: string; sessionStartedAt: number; items: Item[]; active: Active }
-  | { rev: string; unchanged: true }
+  { rev: string; sessionStartedAt: number; items: Item[]; active: Active } | { rev: string; unchanged: true }
 const object = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x)
 const str = (x: unknown, max: number): x is string => typeof x === 'string' && x.length <= max
 const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x)

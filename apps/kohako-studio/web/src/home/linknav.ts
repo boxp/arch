@@ -10,8 +10,7 @@ import type { BoardColumn } from './board'
 /** リンクを押した所。 */
 // BOXP-1043: incident は障害の詳細、incidents は障害の一覧（スマホで一覧の行から開いた時）。
 export type Origin =
-  | { kind: 'inbox' | 'history' | 'room' | 'files' | 'note' | 'incidents' }
-  | { kind: 'ticket' | 'incident'; id: string }
+  { kind: 'inbox' | 'history' | 'room' | 'files' | 'note' | 'incidents' } | { kind: 'ticket' | 'incident'; id: string }
 /** リンクを押す前の画面の様子（戻った時に開き直す引き出しと送り位置、票の欄の送り位置）。 */
 export type Snapshot = { drawer: 'inbox' | 'history' | null; scroll: number; pane?: number }
 export type HistoryLike = {
