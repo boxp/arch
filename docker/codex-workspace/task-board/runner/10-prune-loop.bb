@@ -42,7 +42,8 @@
     (with-ticket-lock-guard
      ticket-id
      (fn []
-       (when (and (fs/directory? ticket-dir {:nofollow-links true})
+       (when (and (not (protected-workspaces ticket-id))
+                  (fs/directory? ticket-dir {:nofollow-links true})
                   (not (fs/exists? (lock-path ticket-id))))
          (let [entries (fs/list-dir ticket-dir)]
            (cond
@@ -100,7 +101,8 @@
 (defn generated-ticket-hold [ticket-id]
   (let [cards (board-card-entries ticket-id)
         ticket (ticket-frontmatter-or-nil ticket-id)]
-    (cond (fs/exists? (lock-path ticket-id) {:nofollow-links true}) "locked"
+    (cond (protected-workspaces ticket-id) "workspace-protected"
+          (fs/exists? (lock-path ticket-id) {:nofollow-links true}) "locked"
           (nil? cards) "board-unreadable"
           (nil? ticket) "ticket-missing"
           ;; One Done card or one checked status::done Archive card (BOXP-1136).
@@ -396,7 +398,8 @@
   ([ticket-id] (outside-copy-ticket-hold ticket-id false))
   ([ticket-id allow-active?]
    (let [active (outside-copy-active-run ticket-id)]
-     (cond (and active (or (not allow-active?) (= :unreadable active))) "locked"
+     (cond (protected-workspaces ticket-id) "workspace-protected"
+           (and active (or (not allow-active?) (= :unreadable active))) "locked"
            (nil? (board-card-lanes ticket-id)) "board-unreadable"
            (nil? (ticket-frontmatter-or-nil ticket-id)) "ticket-missing"))))
 
@@ -1311,6 +1314,7 @@
             old-run (when previous (run-workspace-dir ticket-id previous))
             old (when old-run (fs/path old-run "ghq/github.com" repo))]
         (cond
+          (protected-workspaces ticket-id) (reject "workspace-protected")
           (not (workspace-reuse-enabled?)) (reject "disabled")
           (< (keep-latest-runs) 2) (reject "keep-latest-too-low")
           (nil? previous) (reject "no-previous-run")
