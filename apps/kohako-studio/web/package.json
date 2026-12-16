@@ -14,7 +14,7 @@
     "fix": "biome check --write ."
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
+    "@biomejs/biome": "2.6.11",
     "@mizchi/mutator": "0.5.8",
     "@types/node": "26.6.12",
     "happy-dom": "21.0.4",
