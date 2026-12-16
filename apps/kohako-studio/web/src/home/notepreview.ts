@@ -14,8 +14,7 @@ import { downloadPreview, markdownFile, previewFile, type PreviewFile } from './
 
 export type NoteDoc = { path: string; title: string; text: string; version: string; originalBase64?: string }
 export type PreviewView =
-  | { kind: 'ok'; note: NoteDoc; fetchedAt: number }
-  | { kind: 'error'; message: string; hint?: string; retry: boolean }
+  { kind: 'ok'; note: NoteDoc; fetchedAt: number } | { kind: 'error'; message: string; hint?: string; retry: boolean }
 
 /** 先頭の frontmatter をプロパティにして本文から外す。閉じる --- が無ければ frontmatter ではない。 */
 export function splitFrontmatter(text: string): { props: [string, string][]; body: string } {

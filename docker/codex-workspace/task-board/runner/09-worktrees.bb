@@ -1004,6 +1004,15 @@
     {:reason "locked-active" :active-run-id (:run-id lock)}
     {:reason "locked"}))
 
+;; BOXP-1179 CD-18 survives Done and expiry. Additional operator holds
+;; can only extend the set. Keep it fixed for the lifetime of this runner.
+(defn workspace-protected-tickets [extra]
+  (into #{"BOXP-1179"} (comp (map str/trim) (remove str/blank?))
+        (str/split (or extra "") #",")))
+
+(def protected-workspaces
+  (workspace-protected-tickets (System/getenv "CODEX_TASK_BOARD_WORKSPACE_PROTECTED_TICKETS")))
+
 (defn prune-ticket-status [{:keys [today-date retention-days]} ticket-id]
   (let [lock-info (when (fs/exists? (lock-path ticket-id))
                     (if (stale-prune-enabled?)
@@ -1016,6 +1025,7 @@
         ;; mode) brings the reference checks; off restores the old reading.
         archive? (and (archive-done-enabled?) (some #(= "Archive" (:lane %)) cards))]
     (cond-> (cond
+        (protected-workspaces ticket-id) {:eligible? false :reason "workspace-protected"}
         (= "locked" (:reason lock-info)) (assoc lock-info :eligible? false)
         (nil? cards) {:eligible? false :reason "board-unreadable"}
         ;; The board lane is the source of truth and frontmatter only follows at

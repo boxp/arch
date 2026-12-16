@@ -182,8 +182,7 @@ export type IncidentListResult =
   | { state: 'ok'; fetchedAt: string; active: number; items: IncidentItem[]; unreadable: string[] }
   | { state: 'unavailable' }
 export type IncidentResult =
-  | { state: 'ok'; fetchedAt: string; incident: IncidentDetail }
-  | { state: 'not_found' | 'unavailable' }
+  { state: 'ok'; fetchedAt: string; incident: IncidentDetail } | { state: 'not_found' | 'unavailable' }
 
 function itemOf(card: IncidentCard, text: string | null): IncidentItem {
   const f = text === null ? {} : frontmatter(text).front

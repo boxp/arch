@@ -116,10 +116,7 @@ export function unsureOutcome(found: ServerReply): UnsureOutcome {
  * keep = 後から受理されうる・確認できないので取り消さない。
  */
 export type CancelDecision =
-  | { kind: 'accepted'; requestId: string }
-  | { kind: 'drop' }
-  | { kind: 'release' }
-  | { kind: 'keep'; error: boolean }
+  { kind: 'accepted'; requestId: string } | { kind: 'drop' } | { kind: 'release' } | { kind: 'keep'; error: boolean }
 export function cancelDecision(found: ServerReply): CancelDecision {
   if (found.state === 'mine' && found.status === 'submitted' && found.requestId)
     return { kind: 'accepted', requestId: found.requestId }

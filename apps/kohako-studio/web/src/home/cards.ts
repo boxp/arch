@@ -1,8 +1,6 @@
 // 返答文から結果カードを決まった手順で取り出す（BOXP-499 設計 3.4/4.3）。HTML として解釈せず、https だけをリンクにする。
 export type Card =
-  | { kind: 'list'; items: string[] }
-  | { kind: 'code'; text: string }
-  | { kind: 'link'; url: string; host: string }
+  { kind: 'list'; items: string[] } | { kind: 'code'; text: string } | { kind: 'link'; url: string; host: string }
 const MAX_CARDS = 6
 export function cardsFromText(text: string): Card[] {
   const cards: Card[] = []

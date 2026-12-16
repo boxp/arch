@@ -519,5 +519,25 @@
           late (assoc e :scan-at "2026-11-29T18:00:00Z" :at "2026-11-29T18:10:00Z")]
       (is (= 1 (:records (criteria-trial-report [e late] w)))))))
 
+(deftest explicit-workspace-protection-precedes-all-cleanup
+  (is (= #{"BOXP-1179"} (workspace-protected-tickets nil)))
+  (is (= #{"BOXP-1179" "BOXP-42" "BOXP-3"}
+         (workspace-protected-tickets " BOXP-42,,BOXP-3 ,BOXP-42")))
+  (let [id "BOXP-1179" fallback (atom nil)]
+    (with-redefs [protected-workspaces (workspace-protected-tickets nil)
+                  board-card-entries (constantly [{:lane "Done"}])
+                  board-card-lanes (constantly ["Done"])
+                  ticket-frontmatter-or-nil (constantly {:status "done" :closed "2026-12-13"})
+                  outside-copy-active-run (constantly nil)
+                  lock-path (constantly "nonexistent-test-lock")]
+      (is (= {:eligible? false :reason "workspace-protected"}
+             (prune-ticket-status {:today-date (java.time.LocalDate/parse "2026-12-16") :retention-days 3} id)))
+      (is (= "workspace-protected" (generated-ticket-hold id)))
+      (is (= "workspace-protected" (outside-copy-ticket-hold id true)))
+      (is (= "workspace-protected" (outside-copy-ticket-hold id)))
+      (is (nil? (generated-ticket-hold "BOXP-11790")))
+      (is (nil? (try-reuse-repo-worktree! nil nil id "invalid" "boxp/arch" nil fallback)))
+      (is (= "workspace-protected" @fallback)))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

@@ -357,9 +357,7 @@ export type StatusPayload = {
   tasks: Omit<ReturnType<typeof parseBoard> | ReturnType<typeof unavailableBoard>, 'details'>
 }
 export type TicketResult =
-  | { state: 'ok'; fetchedAt: string; item: TicketDetail }
-  | { state: 'unavailable' }
-  | { state: 'not_found' }
+  { state: 'ok'; fetchedAt: string; item: TicketDetail } | { state: 'unavailable' } | { state: 'not_found' }
 export function createStatus(opts: { fetch: typeof fetch; now: () => number; quotaUrl: string; boardUrl: string }) {
   async function read(url: string) {
     if (!url) throw Error('disabled')

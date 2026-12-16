@@ -102,15 +102,7 @@ export type WatchEvent =
   | { type: 'replied'; gen: number }
   | { type: 'spoken'; gen: number }
 export type WatchEffect =
-  | 'none'
-  | 'acquire'
-  | 'release'
-  | 'transcribe'
-  | 'discard'
-  | 'send'
-  | 'busy'
-  | 'error'
-  | 'speak'
+  'none' | 'acquire' | 'release' | 'transcribe' | 'discard' | 'send' | 'busy' | 'error' | 'speak'
 
 export function watchStep(s: WatchState, e: WatchEvent): { state: WatchState; effect: WatchEffect } {
   const to = (phase: WatchPhase, effect: WatchEffect, gen = s.gen) => ({ state: { phase, gen }, effect })
