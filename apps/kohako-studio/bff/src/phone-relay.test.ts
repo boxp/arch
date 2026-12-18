@@ -678,3 +678,16 @@ it('決まり 9: 操作が無くても、終わって 5 分で結果の値を消
     r.close()
   }
 })
+
+it('受け取りの処理待ちの間に切断したら、配達待ちの依頼を実行中にせず渡さない', async () => {
+  const s = setup(),
+    r = await s.make(),
+    k = newKey()
+  await ready(s, r, k)
+  await r.create('home', { verb: 'media', args: { action: 'play' } })
+  const ac = new AbortController()
+  const waiting = r.claim(2_000, ac.signal)
+  ac.abort()
+  expect(await waiting).toBeUndefined()
+  expect(await states(r)).toEqual(['pending'])
+})

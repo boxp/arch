@@ -280,10 +280,11 @@ export async function createPhoneRelay(opts: {
     return ok
   }
 
-  const claimOnce = () =>
+  const claimOnce = (signal?: AbortSignal) =>
     mutate(async (): Promise<Delivery | undefined> => {
       const changed = norm()
-      if (data.stopped || cur?.state !== 'pending') {
+      // 処理待ちの間に切断した受け取りにも渡さない（実行中にする直前に、同じ直列の中で確かめる）。
+      if (data.stopped || cur?.state !== 'pending' || signal?.aborted) {
         if (changed) await save()
         return undefined
       }
@@ -476,7 +477,7 @@ export async function createPhoneRelay(opts: {
         // 切断した受け取りには渡さない（渡すと実行中になり、結果不明で終わるため）。
         if (signal?.aborted) return undefined
         const seen = wakes
-        const got = await claimOnce()
+        const got = await claimOnce(signal)
         if (got || !data.device) return got
         const left = until - opts.now()
         if (left <= 0 || signal?.aborted) return undefined
