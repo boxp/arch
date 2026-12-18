@@ -12,6 +12,7 @@ import { createNoteChat } from './note-chat.js'
 import { createStatus } from './status.js'
 import { createPush } from './push.js'
 import { createDeviceTrial } from './device-trial.js'
+import { createPhoneRelay } from './phone-relay.js'
 import { atomic, load } from './storage.js'
 import { join } from 'node:path'
 import { createNotifications } from './notifications.js'
@@ -77,6 +78,15 @@ const deviceTrial =
         send: push.sendDevice,
       })
     : undefined
+// BOXP-1304: スマホ中継の依頼箱（保存先がある時だけ）。30 秒ごとの見回りで期限切れと「5 分で消す」を進める。
+const phoneRelayPath = config.dataDir ? join(config.dataDir, 'phone-relay.json') : undefined
+const phoneRelay = phoneRelayPath
+  ? await createPhoneRelay({
+      store: { load: () => load<unknown>(phoneRelayPath, undefined), save: (v) => atomic(phoneRelayPath, v) },
+      now: Date.now,
+      sweepMs: 30_000,
+    })
+  : undefined
 const geocode = createGeocoder({ fetcher: fetch })
 // BOXP-706: 家の会話（owner）にだけ渡す。検証用の会話には渡さない。
 const modelTrial =
@@ -187,6 +197,13 @@ const server = createServer(
     push,
     notifications,
     deviceTrial,
+    phoneRelay,
+    phoneRelayAccess: {
+      jwks,
+      issuer: config.team,
+      audience: config.phoneRelayAudience,
+      clientId: config.phoneRelayClientId,
+    },
     telop: config.telopEnabled,
     location,
     kanban: createKanban({ base: config.kanbanBase, fetch, now: Date.now }),
@@ -216,6 +233,7 @@ const shutdown = () => {
     void (async () => {
       await Promise.all([
         deviceTrial?.flush(),
+        phoneRelay?.flush(),
         notifications?.flush(),
         conversations?.owner.flush(),
         conversations?.verifier.flush(),

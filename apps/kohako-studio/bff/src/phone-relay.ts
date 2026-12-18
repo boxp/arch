@@ -142,6 +142,8 @@ export async function createPhoneRelay(opts: {
   now: () => number
   id?: () => string
   code?: () => string
+  /** 決まり 9: 見回りの間隔（ms）。指定した時だけ、操作が無くても期限切れと「5 分で消す」を進める。 */
+  sweepMs?: number
 }) {
   const raw = await opts.store.load()
   const data = raw === undefined || raw === null ? parse({ stopped: false }) : parse(raw)
@@ -157,7 +159,10 @@ export async function createPhoneRelay(opts: {
   /** 決まり 9: 検索語・端末の状態の値はメモリ上だけ。依頼が終わって 5 分で消す。 */
   const kept = new Map<string, { args: Args; result?: unknown; endedAt: number }>()
   const waiters = new Set<() => void>()
+  /** 知らせの回数。受け取り待ちは確認の前の値と比べて、待ちの登録より前の知らせも取り逃さない。 */
+  let wakes = 0
   const wake = () => {
+    wakes++
     for (const w of waiters) w()
     waiters.clear()
   }
@@ -288,8 +293,18 @@ export async function createPhoneRelay(opts: {
       return { id: cur.id, verb: cur.verb, args: cur.args, expiresAt: new Date(cur.deadline).toISOString() }
     })
 
+  const sweep = opts.sweepMs
+    ? setInterval(() => {
+        void mutate(async () => {
+          if (norm()) await save()
+        }).catch(() => {})
+      }, opts.sweepMs)
+    : undefined
+  sweep?.unref?.()
+
   return {
     flush: () => queue,
+    close: () => clearInterval(sweep),
     view: () =>
       mutate(async () => {
         if (norm()) await save()
@@ -455,21 +470,28 @@ export async function createPhoneRelay(opts: {
     verifyDevice: (h: SignedHeaders, method: string, path: string, body: string | Buffer) =>
       checkSigned(deviceKey, method, path, h, body),
     /** 決まり 1: 受け取り。配達待ちの依頼を渡した時点で実行中にする。無ければ最長 waitMs 待つ。 */
-    claim: async (waitMs = POLL_MS): Promise<Delivery | undefined> => {
+    claim: async (waitMs = POLL_MS, signal?: AbortSignal): Promise<Delivery | undefined> => {
       const until = opts.now() + waitMs
       for (;;) {
+        // 切断した受け取りには渡さない（渡すと実行中になり、結果不明で終わるため）。
+        if (signal?.aborted) return undefined
+        const seen = wakes
         const got = await claimOnce()
         if (got || !data.device) return got
         const left = until - opts.now()
-        if (left <= 0) return undefined
+        if (left <= 0 || signal?.aborted) return undefined
+        // 確認から待ちの登録までの間に知らせがあったら、待たずにもう一度確かめる。
+        if (wakes !== seen) continue
         await new Promise<void>((resolve) => {
           const timer = setTimeout(done, Math.min(left, cur?.state === 'pending' ? cur.deadline - opts.now() : left))
           function done() {
             clearTimeout(timer)
             waiters.delete(done)
+            signal?.removeEventListener('abort', done)
             resolve()
           }
           waiters.add(done)
+          signal?.addEventListener('abort', done, { once: true })
         })
       }
     },

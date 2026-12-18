@@ -604,3 +604,77 @@ it('モデルの並び（長さ 4 まで）と実装が一致する', async () =
     ).toBe(line)
   }
 }, 600_000)
+
+it('受け取り待ちの始まりと同時に置かれた依頼も、知らせを取り逃さずすぐ返す', async () => {
+  const s = setup(),
+    r = await s.make(),
+    k = newKey()
+  await ready(s, r, k)
+  const started = Date.now()
+  const waiting = r.claim(2_000)
+  const made = r.create('home', { verb: 'media', args: { action: 'play' } })
+  expect(await waiting).toMatchObject({ id: 'req-0000-0000' })
+  await made
+  expect(Date.now() - started).toBeLessThan(1_000)
+})
+
+it('受け取り待ちを途中でやめたら（切断）、後から置かれた依頼を渡さない', async () => {
+  const s = setup(),
+    r = await s.make(),
+    k = newKey()
+  await ready(s, r, k)
+  const ac = new AbortController()
+  const waiting = r.claim(2_000, ac.signal)
+  ac.abort()
+  expect(await waiting).toBeUndefined()
+  await r.create('home', { verb: 'media', args: { action: 'play' } })
+  expect(await states(r)).toEqual(['pending'])
+})
+
+it('決まり 9: 操作が無くても、終わって 5 分で結果の値を消す。期限を過ぎた配達待ちも見回りで期限切れ', async () => {
+  const clock = { now: T0 },
+    { store } = memory()
+  const r = await createPhoneRelay({ store, now: () => clock.now, code: () => 'ABCD2345', sweepMs: 10 })
+  try {
+    const k = newKey()
+    const s = { ...setup(), clock }
+    s.clock.now = T0
+    await r.pair()
+    const body = JSON.stringify({ code: 'ABCD2345', publicKey: k.spki })
+    const sig = (path: string, b: string) => {
+      const time = String(clock.now),
+        nonce = `nonce-${Math.random().toString(36).slice(2).padEnd(16, '0')}`
+      return {
+        time,
+        nonce,
+        signature: sign('sha256', Buffer.from(signedText('POST', path, time, nonce, b)), k.privateKey).toString(
+          'base64',
+        ),
+      }
+    }
+    expect(await r.register(sig('/r', body), 'POST', '/r', body)).toEqual({ status: 200 })
+    await r.setFeature('status', true)
+    const c = await r.create('home', { verb: 'status' })
+    if (!('id' in c)) throw Error('not created')
+    const got = await r.claim(0)
+    expect(got?.id).toBe(c.id)
+    expect(await r.result(c.id, { outcome: 'done', result: STATUS })).toEqual({ status: 200 })
+    clock.now += 300_000
+    await new Promise((res) => setTimeout(res, 50))
+    // 見回りが消した後は、時計を戻しても値は無い。
+    clock.now = T0 + 1_000
+    const after = await r.get(c.id)
+    expect(after).toMatchObject({ status: 200, request: { state: 'done' } })
+    expect(JSON.stringify(after)).not.toContain('battery')
+    // 期限切れ: 置いたまま 30 秒過ぎれば、見回りで期限切れになる（引数をメモリに残さない）。
+    clock.now = T0 + 400_000
+    const p = await r.create('home', { verb: 'status' })
+    if (!('id' in p)) throw Error('not created')
+    clock.now += 30_000
+    await new Promise((res) => setTimeout(res, 50))
+    clock.now -= 30_000
+    expect(await r.get(p.id)).toMatchObject({ status: 200, request: { state: 'expired' } })
+  } finally {
+    r.close()
+  }
+})
