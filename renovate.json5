@@ -393,7 +393,7 @@
     // TLA+ の検査で使う tla2tools.jar (JAR_SHA256 を併置)。
     {
       customType: "regex",
-      managerFilePatterns: ["/^tests/.+/run-tlc\\.sh$/", "/^apps/kohako-studio/shopping-clerk/tla/run-tlc\\.sh$/"],
+      managerFilePatterns: ["/^tests/.+/run-tlc\\.sh$/", "/^apps/kohako-studio/shopping-clerk/tla/run-tlc\\.sh$/", "/^apps/kohako-studio/bff/contract/evenai-confirm-tla/run-tlc\\.sh$/"],
       matchStrings: [
         "releases/download/v(?<currentValue>[0-9.]+)/tla2tools\\.jar"
       ],
