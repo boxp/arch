@@ -433,3 +433,72 @@ describe('コハコの口', () => {
     expect(s.ledger.snapshot().orders[TOILET_PAPER]).toBe('placed')
   })
 })
+
+describe('例 23〜25: 店の確認の画面での断り・1 度に 1 件・確定の直前の 1 日の上限', () => {
+  const TISSUE = 'tissue-5'
+
+  it('例 23: 店の確認の画面を出すときに断られる → 抜粋なし。店の確認は失効、承認待ちの案は中止（決まり 8）', () => {
+    const s = setup()
+    s.ledger.confirmStore({ stages: 3 })
+    expect(s.ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 }).status).toBe('awaiting')
+    s.store.control.refuse('captcha')
+    const screen = s.ledger.kohako.requestStoreCheck()
+    expect(screen).toMatchObject({ status: 'shown', known: 'unreadable', excerpts: [] })
+    expect(s.ledger.snapshot()).toMatchObject({ storeCheck: 'lapsed', orders: { [TOILET_PAPER]: 'cancelled' } })
+    expect(s.store.log.refusedTouches).toBe(1)
+    s.store.control.refuse(null)
+    expect(s.ledger.kohako.requestStoreCheck().previousRefusal).toBe('2026-12-18')
+    expect(s.store.log.carts).toBe(1)
+    expect(s.store.log.submits).toBe(0)
+  })
+
+  for (const approved of [false, true]) {
+    it(`例 24: 先の案が${approved ? '承認済み' : '承認待ち'}のまま別の品を頼む → busy。店に触れず、先の案はそのまま確定できる`, () => {
+      const s = setup()
+      s.ledger.confirmStore({ stages: 3 })
+      expect(s.ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 }).status).toBe('awaiting')
+      const first = s.ledger.approvalScreen(TOILET_PAPER)
+      if (!first) throw Error('no approval screen')
+      if (approved) expect(s.ledger.approve(TOILET_PAPER, first.fingerprint).status).toBe('approved')
+      const touches = s.store.log.touches.length
+      expect(s.ledger.kohako.requestOrder({ sku: TISSUE, qty: 1 }).status).toBe('busy')
+      expect(s.store.log.touches.length).toBe(touches)
+      expect(s.ledger.approvalScreen(TISSUE)).toBeUndefined()
+      expect(s.ledger.approvalScreen(TOILET_PAPER)?.fingerprint).toBe(first.fingerprint)
+      if (!approved) expect(s.ledger.approve(TOILET_PAPER, first.fingerprint).status).toBe('approved')
+      expect(s.ledger.commit(TOILET_PAPER).status).toBe('placed')
+      expect(s.link.requests[0].lines).toEqual(first.items.lines)
+      // 先の案が終われば、別の品の案を作れる。
+      expect(s.ledger.kohako.requestOrder({ sku: TISSUE, qty: 1 }).status).toBe('awaiting')
+    })
+  }
+
+  it('例 24: 別の品が結果不明のあいだは unknown_pending。店に触れない', () => {
+    const s = approvedOrder()
+    s.store.control.dropAfterNextSubmit()
+    expect(s.ledger.commit(TOILET_PAPER).status).toBe('unknown')
+    const touches = s.store.log.touches.length
+    expect(s.ledger.kohako.requestOrder({ sku: 'tissue-5', qty: 1 }).status).toBe('unknown_pending')
+    expect(s.store.log.touches.length).toBe(touches)
+  })
+
+  it('例 25: 承認済みの案を残したまま、その日の申込が上限に達してから確定 → over_limit で中止。偽 Link・申込 0 回', () => {
+    const s = setup()
+    s.ledger.confirmStore({ stages: 3 })
+    // 前の日の 23:55（JST）に承認し、日付が変わった直後に確定する。その日の申込数は既に上限。
+    s.clock.now = Date.parse('2026-12-18T14:55:00Z')
+    s.ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 })
+    s.ledger.approve(TOILET_PAPER, s.ledger.approvalScreen(TOILET_PAPER)?.fingerprint ?? '')
+    s.clock.now = Date.parse('2026-12-18T15:01:00Z')
+    const saved = JSON.parse(s.storage.text ?? '{}')
+    saved.submitsByDay = { '2026-12-19': MOCK_CONDITIONS.maxOrdersPerDay }
+    s.storage.save(JSON.stringify(saved))
+    const ledger = s.make()
+    const touches = s.store.log.touches.length
+    expect(ledger.commit(TOILET_PAPER).status).toBe('over_limit')
+    expect(ledger.snapshot().orders[TOILET_PAPER]).toBe('cancelled')
+    expect(s.store.log.touches.length).toBe(touches)
+    expect(s.link.requests).toHaveLength(0)
+    expect(s.store.log.submits).toBe(0)
+  })
+})

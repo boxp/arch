@@ -295,15 +295,15 @@ export function createShoppingLedger(opts: {
       memo: { label: MEMO_LABEL, text: input.memo ?? '' },
     }
     if (terms === 'refused') {
-      s.lastRefusal = now()
-      save()
+      // 決まり 8: 店の確認の画面を出すときに断られても、失効させ、進行中の注文案を中止する。
+      refused()
       return {
         ...base,
         termsFingerprint: null,
         offeredStages: [...STAGES],
         excerpts: [],
         known: 'unreadable',
-        previousRefusal: day(s.lastRefusal),
+        previousRefusal: day(now()),
         termsChanged: false,
       }
     }
@@ -344,9 +344,10 @@ export function createShoppingLedger(opts: {
     sweep()
     const { sku, qty } = input
     if (s.stopped) return { status: 'stopped' as const }
-    const prev = s.orders[sku]
-    if (prev?.state === 'unknown') return { status: 'unknown_pending' as const }
-    if (prev && (prev.state === 'awaiting' || prev.state === 'approved' || prev.state === 'committing'))
+    // 決まり 10: 未完了の注文案が品を問わず 1 つでもあれば作らない（カートは店に 1 つ。1 度に 1 件）。
+    const orders = Object.values(s.orders)
+    if (orders.some((o) => o.state === 'unknown')) return { status: 'unknown_pending' as const }
+    if (orders.some((o) => o.state === 'awaiting' || o.state === 'approved' || o.state === 'committing'))
       return { status: 'busy' as const }
     const rec = s.store
     if (rec?.status !== 'ok') return { status: 'no_store_check' as const }
@@ -472,6 +473,8 @@ export function createShoppingLedger(opts: {
       lapse('expired')
       return cancel(o, 'store_check_lapsed')
     }
+    // 決まり 13・M6: 確定の直前にも、その日の申込数を確かめる（店に触れずに中止）。
+    if ((s.submitsByDay[day(now())] ?? 0) >= MOCK_CONDITIONS.maxOrdersPerDay) return cancel(o, 'over_limit')
     let card: string
     try {
       if (sha(store.pages.terms().text) !== rec.termsFingerprint) {
