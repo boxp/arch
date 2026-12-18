@@ -6,7 +6,10 @@ set -euo pipefail
 
 base=${1:?usage: check-access.sh BASE_URL PATH...}
 shift
-[ "$#" -gt 0 ] || { echo "no path given" >&2; exit 2; }
+if [ "$#" -eq 0 ]; then
+  echo "no path given" >&2
+  exit 2
+fi
 failed=0
 for path in "$@"; do
   url="${base%/}${path}"
@@ -24,4 +27,7 @@ for path in "$@"; do
     *) failed=1 ;;
   esac
 done
-[ "$failed" = 0 ] || { echo "FAIL: not every path is behind Cloudflare Access" >&2; exit 1; }
+if [ "$failed" != 0 ]; then
+  echo "FAIL: not every path is behind Cloudflare Access" >&2
+  exit 1
+fi
