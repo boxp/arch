@@ -17,7 +17,15 @@ import { createGeocoder } from './geocode.js'
 import type { createNotifications } from './notifications.js'
 import type { createPush } from './push.js'
 import type { createDeviceTrial } from './device-trial.js'
-import { DEVICE_PREFIX, handleDevice, handleOwner, type PhoneRelay, type PhoneRelayAccess } from './phone-relay-http.js'
+import {
+  DEVICE_PREFIX,
+  HERMES_PATH,
+  handleDevice,
+  handleHermes,
+  handleOwner,
+  type PhoneRelay,
+  type PhoneRelayAccess,
+} from './phone-relay-http.js'
 import { VIEW_INSTRUCTIONS } from './views.js'
 import type { StatusPayload, TicketResult } from './status.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -114,6 +122,8 @@ export function createApp(opts: {
   phoneRelay?: PhoneRelay
   /** BOXP-1304: 端末の口の Access（service token の client id）。client id が空なら端末の口は 404。 */
   phoneRelayAccess?: PhoneRelayAccess
+  /** BOXP-1304: コハコ（Hermes）の口の鍵（Hermes の API キー）。未設定なら 404。 */
+  phoneRelayHermesKey?: string
   sttUrl?: string
   tts?: ReturnType<typeof createTts>
   conversations?: {
@@ -275,6 +285,8 @@ export function createApp(opts: {
         const result = await attachmentRead(attachments, body)
         return json(result.status, result.body)
       }
+      // BOXP-1304: コハコ（Hermes）の口（nginx は中継しない内部入口）。利用者の認証より先に鍵で判定する。
+      if (path === HERMES_PATH) return await handleHermes(req, opts.phoneRelay, opts.phoneRelayHermesKey, json)
       // BOXP-1304: 端末の口（Access の service token と端末の鍵の署名）。本人の認証より先に判定する。
       if (path.startsWith(DEVICE_PREFIX))
         return await handleDevice(req, res, path, opts.phoneRelay, opts.phoneRelayAccess, now, json)

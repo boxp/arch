@@ -28,7 +28,7 @@ const serviceJwt = (over: Record<string, unknown> = {}) =>
 
 type Who = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai'
 
-async function setup(o: { relay?: boolean; clientId?: string } = {}) {
+async function setup(o: { relay?: boolean; clientId?: string; hermesKey?: string } = {}) {
   const m: { value: unknown } = { value: undefined }
   const relay =
     o.relay === false
@@ -46,6 +46,7 @@ async function setup(o: { relay?: boolean; clientId?: string } = {}) {
   const app = createApp({
     authenticate: async (h) => (h['cf-access-jwt-assertion'] ? null : who.v),
     ...(relay ? { phoneRelay: relay } : {}),
+    ...(o.hermesKey ? { phoneRelayHermesKey: o.hermesKey } : {}),
     phoneRelayAccess: {
       jwks: { getKey: async () => rsa.publicKey.export({ format: 'jwk' }) },
       issuer: ISSUER,
@@ -94,7 +95,14 @@ async function setup(o: { relay?: boolean; clientId?: string } = {}) {
     const { code } = (await (await call('POST', '/pair', {})).json()) as { code: string }
     return device('register', { code, publicKey: spki })
   }
-  return { who, call, device, register, relay, close: () => server.close() }
+  /** コハコ（Hermes）の内部入口。 */
+  const hermes = (body: unknown, key: string | undefined = o.hermesKey, method = 'POST') =>
+    fetch(`${origin}/internal/v1/phone-relay`, {
+      method,
+      headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
+      ...(method === 'POST' ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+    })
+  return { who, call, device, register, hermes, relay, close: () => server.close() }
 }
 
 it('本人: 状態を見る・端末を登録・機能 ON・依頼 → 端末が受け取り・結果 → 本人が結果を見る', async () => {
@@ -296,5 +304,110 @@ it('受け取りの途中で端末が切断したら、後から置かれた依�
     expect(await (await s.call('GET', `/requests/${c.id}`)).json()).toMatchObject({ id: c.id, state: 'pending' })
   } finally {
     s.close()
+  }
+})
+
+// 「コハコ（Hermes）の口」の例 K1〜K7。
+const HKEY = 'k'.repeat(40)
+const HOME_SESSION = 'kohako-web-abc123'
+
+it('K1: 鍵なし・違う鍵は 401', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  try {
+    const body = { sessionId: HOME_SESSION, op: 'create', verb: 'status' }
+    expect((await s.hermes(body, '')).status).toBe(401)
+    expect((await s.hermes(body, 'x'.repeat(40))).status).toBe(401)
+  } finally {
+    s.close()
+  }
+})
+
+it('K2: 家の会話以外（検証用・Even AI・そのほか）は 403 forbidden', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  try {
+    for (const sessionId of ['kohako-verify-abc123', 'kohako-web-evenai-abc123', 'cli-abc', 123]) {
+      const r = await s.hermes({ sessionId, op: 'create', verb: 'status' })
+      expect(r.status).toBe(403)
+      expect(await r.json()).toEqual({ error: 'forbidden' })
+    }
+  } finally {
+    s.close()
+  }
+})
+
+it('K3: 家の会話から media pause（ON・登録済み）は配達待ち・起点 kohako、get で見える', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  try {
+    expect((await s.register()).status).toBe(200)
+    expect((await s.call('POST', '/features', { verb: 'media', on: true })).status).toBe(200)
+    const r = await s.hermes({ sessionId: HOME_SESSION, op: 'create', verb: 'media', args: { action: 'pause' } })
+    expect(r.status).toBe(201)
+    const { id, state } = (await r.json()) as { id: string; state: string }
+    expect(state).toBe('pending')
+    const g = await s.hermes({ sessionId: HOME_SESSION, op: 'get', id })
+    expect(g.status).toBe(200)
+    expect(await g.json()).toMatchObject({ id, origin: 'kohako', verb: 'media', state: 'pending' })
+  } finally {
+    s.close()
+  }
+})
+
+it('K4: 家の会話から search は確認待ち（本人の許可待ち）', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  try {
+    expect((await s.register()).status).toBe(200)
+    expect((await s.call('POST', '/features', { verb: 'search', on: true })).status).toBe(200)
+    const r = await s.hermes({ sessionId: HOME_SESSION, op: 'create', verb: 'search', args: { query: '夜に駆ける' } })
+    expect(r.status).toBe(201)
+    expect(await r.json()).toMatchObject({ state: 'awaiting' })
+  } finally {
+    s.close()
+  }
+})
+
+it('K5: get で家の画面が置いた依頼・無い番号は 404', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  try {
+    expect((await s.register()).status).toBe(200)
+    expect((await s.call('POST', '/features', { verb: 'status', on: true })).status).toBe(200)
+    const { id } = (await (await s.call('POST', '/requests', { verb: 'status' })).json()) as { id: string }
+    expect((await s.hermes({ sessionId: HOME_SESSION, op: 'get', id })).status).toBe(404)
+    expect((await s.hermes({ sessionId: HOME_SESSION, op: 'get', id: 'zzzzzzzzzzzz' })).status).toBe(404)
+  } finally {
+    s.close()
+  }
+})
+
+it('K6: 一覧にない操作・余計なキー・JSON でない本文は 400 invalid、受付の表の応答はそのまま', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  try {
+    for (const body of [
+      { sessionId: HOME_SESSION, op: 'approve', id: 'zzzzzzzzzzzz' },
+      { sessionId: HOME_SESSION, op: 'create', verb: 'status', extra: 1 },
+      { sessionId: HOME_SESSION, op: 'get', id: 'zzzzzzzzzzzz', verb: 'status' },
+      '{',
+    ]) {
+      const r = await s.hermes(body)
+      expect(r.status).toBe(400)
+      expect(await r.json()).toEqual({ error: 'invalid' })
+    }
+    expect(await (await s.hermes({ sessionId: HOME_SESSION, op: 'create', verb: 'status' })).json()).toEqual({
+      error: 'no_device',
+    })
+    expect((await s.hermes({}, HKEY, 'GET')).status).toBe(405)
+  } finally {
+    s.close()
+  }
+})
+
+it('K7: Hermes のキーが無い・依頼箱が無い時は 404', async () => {
+  const a = await setup()
+  const b = await setup({ hermesKey: HKEY, relay: false })
+  try {
+    expect((await a.hermes({ sessionId: HOME_SESSION, op: 'create', verb: 'status' }, HKEY)).status).toBe(404)
+    expect((await b.hermes({ sessionId: HOME_SESSION, op: 'create', verb: 'status' })).status).toBe(404)
+  } finally {
+    a.close()
+    b.close()
   }
 })

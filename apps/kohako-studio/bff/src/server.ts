@@ -187,7 +187,7 @@ const noteChat =
 const server = createServer(
   createApp({
     attachments: createAttachments(config.dataDir),
-    ...(config.hermesKey ? { attachmentReadKey: config.hermesKey } : {}),
+    ...(config.hermesKey ? { attachmentReadKey: config.hermesKey, phoneRelayHermesKey: config.hermesKey } : {}),
     authenticate,
     g2Mode: config.g2Mode,
     g2Reference,

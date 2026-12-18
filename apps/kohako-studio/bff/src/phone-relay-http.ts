@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { JwksProvider } from './jwks.js'
+import { bearerMatches, sessionOwner } from './attachment-read.js'
 import { verifyAccessServiceJwt } from './jwt.js'
 import type { createPhoneRelay } from './phone-relay.js'
 import { isRecord } from './untrusted.js'
@@ -155,4 +156,41 @@ export async function handleOwner(
   if (route === 'phone-relay/unregister') return reply(json, await relay.unregister())
   const [, id, what] = act as RegExpExecArray
   return reply(json, what === 'approve' ? await relay.approve(id) : await relay.cancel(id))
+}
+
+export const HERMES_PATH = '/internal/v1/phone-relay'
+
+/**
+ * コハコ（Hermes）の口。Hermes の API キーで認証し、本人の家の会話（kohako-web-<開始時刻>）からだけ、
+ * 起点 kohako の依頼を置く・コハコ起点の依頼を見る。許可・取消・停止・機能の切り替えはできない。
+ */
+export async function handleHermes(
+  req: IncomingMessage,
+  relay: PhoneRelay | undefined,
+  key: string | undefined,
+  json: Json,
+) {
+  if (!relay || !key) return json(404, { error: 'not_found' })
+  if (req.method !== 'POST') return json(405, { error: 'method_not_allowed' })
+  if (!bearerMatches(req.headers.authorization, key)) return json(401, { error: 'unauthenticated' })
+  if (!isJson(req)) return json(415, { error: 'content_type' })
+  const body = await readBody(req, OWNER_BODY_MAX)
+  if (body === 'too_large') return json(413, { error: 'too_large' })
+  const p = parse(body)
+  if (!p.ok || !isRecord(p.x)) return json(400, { error: 'invalid' })
+  const { sessionId, op, ...rest } = p.x
+  if (sessionOwner(sessionId)?.principal !== 'owner') return json(403, { error: 'forbidden' })
+  if (op === 'create') {
+    if (Object.keys(rest).some((k) => k !== 'verb' && k !== 'args')) return json(400, { error: 'invalid' })
+    return reply(json, await relay.create('kohako', rest))
+  }
+  if (op === 'get') {
+    const id = rest.id
+    if (Object.keys(rest).length !== 1 || typeof id !== 'string' || !new RegExp(`^${ID}$`).test(id))
+      return json(400, { error: 'invalid' })
+    const r = await relay.get(id)
+    if (r.status !== 200 || r.request.origin !== 'kohako') return json(404, { error: 'not_found' })
+    return json(200, r.request)
+  }
+  return json(400, { error: 'invalid' })
 }
