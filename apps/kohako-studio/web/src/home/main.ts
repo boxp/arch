@@ -51,6 +51,7 @@ import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './mark
 import { initNotePreview } from './notepreview'
 import { initNoteConsult, type NoteConsult } from './notechat'
 import { initEvenaiApprovals } from './evenai-approvals'
+import { initPhoneRelay } from './phone-relay'
 import { initBoard } from './board'
 import { initIncidents } from './incident'
 import './incident.css'
@@ -3696,6 +3697,8 @@ character.addEventListener('click', () => {
     refreshScene(true)
   }
 })
+// BOXP-1304: 設定の「スマホ中継」欄。設定を開いている間だけ取り直す。
+const phoneRelay = initPhoneRelay({ call, root: el('phone-relay'), isOpen: () => !el('settings').hidden })
 // ---- 引き出し・Esc ----
 const drawers: [string, string][] = [
   ['history', 'history-open'],
@@ -3706,6 +3709,7 @@ for (const [id, opener] of drawers) {
     for (const [other] of drawers) if (other !== id) el(other).hidden = true
     el(id).hidden = !el(id).hidden
     if (!el(id).hidden) {
+      if (id === 'settings') void phoneRelay.refresh()
       if (id === 'history') {
         const list = el('history')
         list.scrollTop = list.scrollHeight

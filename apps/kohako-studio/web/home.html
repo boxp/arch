@@ -77,6 +77,19 @@
   </section>
   <p class="note">ふれあいの表情や動きはこの端末ですぐ反応し、「ふれあいのひとこと」がONのときは会話の流れに合わせてコハコが一言返します。ふれあいが発言の代理・操作の承認・長期記憶の更新になることはありません。設定はこのブラウザにだけ保存します。</p>
   <p class="note">※手のひらを合わせる動きなど、いまのモデルで表現できないしぐさは既存の動きの範囲で反応します。</p>
+  <section id="phone-relay" class="group phone-relay" aria-labelledby="phone-relay-title" hidden><h3 id="phone-relay-title">スマホ中継</h3>
+    <p class="note">ご主人さまの Android スマホの中継アプリに、状態の確認・再生の操作・曲名検索の通知だけを頼めます。画面補助・通知の読み取り・位置は使いません。スマホでの導入と有効化はご主人さまが行います。</p>
+    <p>登録: <b data-relay-registered></b></p>
+    <div class="actions"><button type="button" class="secondary" data-relay-action="pair">スマホを登録</button><button type="button" class="secondary" data-relay-action="unregister">登録を取り消す</button></div>
+    <p data-relay-pairing class="note" hidden></p><p data-relay-device-stopped class="error" hidden></p>
+    <label class="opt"><span class="opt-text"><b>家で止める</b><small>ONの間はスマホへ何も渡しません。</small></span><input data-relay-stop type="checkbox" class="switch"></label>
+    <label class="opt"><span class="opt-text"><b>状態を見る</b><small>電池・音量・マナーモード・回線など（Wi-Fi 名・位置は含めません）。</small></span><input data-relay-feature="status" type="checkbox" class="switch"></label>
+    <label class="opt"><span class="opt-text"><b>再生の操作</b><small>最後に音を出したアプリへ再生・一時停止・曲送り・曲戻し。</small></span><input data-relay-feature="media" type="checkbox" class="switch"></label>
+    <label class="opt"><span class="opt-text"><b>曲名検索の通知</b><small>YouTube Music の検索結果を開く通知を出します（コハコが置いた時は1回ごとに許可）。</small></span><input data-relay-feature="search" type="checkbox" class="switch"></label>
+    <div class="actions"><button type="button" data-relay-action="status">状態を見る</button><button type="button" class="secondary" data-relay-action="play">再生</button><button type="button" class="secondary" data-relay-action="pause">一時停止</button><button type="button" class="secondary" data-relay-action="previous">前の曲</button><button type="button" class="secondary" data-relay-action="next">次の曲</button></div>
+    <div class="actions"><label for="phone-relay-query" class="sr-only">曲名</label><input id="phone-relay-query" data-relay-query type="text" maxlength="100" placeholder="曲名"><button type="button" data-relay-action="search">曲を探す</button></div>
+    <p data-relay-message role="status"></p><ol data-relay-list class="phone-relay-list"></ol>
+  </section>
   <section class="group facts"><h3>いまの状態</h3><p id="features" class="muted">機能を確認中</p><p id="face-mode" class="muted"></p></section>
 </aside>
 
