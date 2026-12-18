@@ -1,0 +1,43 @@
+---
+import { render } from 'astro:content';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import Mermaid from '../../components/Mermaid.astro';
+import { formatDate, getVisiblePosts, type Post } from '../../lib/posts';
+
+export async function getStaticPaths() {
+  const posts = await getVisiblePosts();
+  return posts.map((post) => ({ params: { slug: post.id }, props: { post } }));
+}
+
+interface Props {
+  post: Post;
+}
+const { post } = Astro.props;
+const { Content } = await render(post);
+---
+
+<BaseLayout title={post.data.title} description={post.data.description}>
+  <article data-pagefind-body>
+    <header class="mb-8">
+      {
+        post.data.draft && (
+          <p class="mb-2 inline-block rounded bg-amber-200 px-2 py-0.5 text-sm text-amber-900" data-pagefind-ignore>
+            下書き（production には出ません）
+          </p>
+        )
+      }
+      <h1 class="text-3xl font-bold tracking-tight">{post.data.title}</h1>
+      <p class="mt-2 text-sm text-zinc-500" data-pagefind-ignore>
+        <time datetime={post.data.pubDate.toISOString()}>{formatDate(post.data.pubDate)}</time>
+        {post.data.updatedDate && <span class="ml-2">（更新 {formatDate(post.data.updatedDate)}）</span>}
+        {post.data.tags.map((tag) => (
+          <a href={`/tags/${tag}/`} class="ml-2 hover:underline">#{tag}</a>
+        ))}
+      </p>
+    </header>
+    <div class="prose prose-zinc max-w-none dark:prose-invert">
+      <Content />
+    </div>
+  </article>
+  <Mermaid />
+</BaseLayout>
