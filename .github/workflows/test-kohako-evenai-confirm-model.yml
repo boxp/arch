@@ -5,11 +5,14 @@ name: Test Kohako Evenai Confirm Model
 # added axiom) and that cases.txt.gz holds what the model generates.
 # The implementation replay of cases.txt.gz runs in the bff unit tests (Docker build).
 # Not a required check yet: the required Lean path is being generalised in BOXP-673.
+# BOXP-1308: the tlc job model-checks the TLA+ model of the gate linked to the production approval path
+# (apps/kohako-studio/bff/contract/evenai-confirm-tla/) against expected.tsv. Not a required check either.
 
 on:
   pull_request:
     paths:
       - apps/kohako-studio/bff/contract/evenai-confirm-model/**
+      - apps/kohako-studio/bff/contract/evenai-confirm-tla/**
       - .github/workflows/test-kohako-evenai-confirm-model.yml
   workflow_dispatch: {}
 
@@ -89,3 +92,22 @@ jobs:
           lean --run EvenaiConfirmModel.lean >"${RUNNER_TEMP}/cases.txt" || status=1
           gzip -dc cases.txt.gz | cmp "${RUNNER_TEMP}/cases.txt" - || { echo "::error::cases.txt.gz differs from what EvenaiConfirmModel.lean generates"; status=1; }
           exit "${status}"
+
+  tlc:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: Model-check EvenaiConfirmLink.tla against expected.tsv
+        timeout-minutes: 20
+        working-directory: apps/kohako-studio/bff/contract/evenai-confirm-tla
+        run: |
+          set -euo pipefail
+          ./run-tlc.sh --fetch "${RUNNER_TEMP}/tla"
+          JAVA="${JAVA_HOME_17_X64:-${JAVA_HOME:-/usr}}/bin/java" TLA2TOOLS_JAR="${RUNNER_TEMP}/tla/tla2tools.jar" \
+            TLC_OUT="${RUNNER_TEMP}/tlc-out" ./run-tlc.sh

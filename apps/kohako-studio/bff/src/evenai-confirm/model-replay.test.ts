@@ -16,7 +16,7 @@ const NOW = Date.parse('2026-12-18T04:00:00Z')
  * E=3 分 1 秒たつ、R/U=別の会話の許可済み操作が始まる/終わる。
  * 1 行: `並び 各操作の結果 スイッチ 番号 承認待ち 排他 許可数 拒否数 家へ送った発言数`。
  */
-function replay(seq: string) {
+async function replay(seq: string) {
   const clock = { now: NOW }
   const storage = memoryStorage()
   const mock = createMockHome({ now: () => clock.now })
@@ -32,8 +32,8 @@ function replay(seq: string) {
       log: () => undefined,
     })
   let gate = make()
-  const say = (text: string) => {
-    const r = gate.onUtterance(text)
+  const say = async (text: string) => {
+    const r = await gate.onUtterance(text)
     return r.status === 'forward' ? (mock.home.send(text) === 'accepted' ? 'forwarded' : 'busy') : r.status
   }
   const got: string[] = []
@@ -45,12 +45,12 @@ function replay(seq: string) {
     } else if (ev === 'Q') gate = make()
     else if (ev === 'A1' || ev === 'A0') {
       const approval = mock.control.raise(ev === 'A0' ? { command: 'echo a\nrm -rf /tmp/x' } : {})
-      r = approval ? gate.onApproval(approval, { waiting: true }).status : 'ignored'
+      r = approval ? (await gate.onApproval(approval, { waiting: true })).status : 'ignored'
     } else if (ev === 'G') mock.control.gone()
-    else if (ev === 'K') r = say(`承認 ${issued ? String(issued).padStart(4, '0') : '0000'}`)
-    else if (ev === 'B') r = say('承認 9999')
-    else if (ev === 'D') r = say('拒否')
-    else if (ev === 'T') r = say('いま何時？')
+    else if (ev === 'K') r = await say(`承認 ${issued ? String(issued).padStart(4, '0') : '0000'}`)
+    else if (ev === 'B') r = await say('承認 9999')
+    else if (ev === 'D') r = await say('拒否')
+    else if (ev === 'T') r = await say('いま何時？')
     else if (ev === 'H') r = mock.control.ownerApprove('once')
     else if (ev === 'J') r = mock.control.ownerApprove('deny')
     else if (ev === 'E') clock.now += 181_000
@@ -59,7 +59,7 @@ function replay(seq: string) {
     else throw Error(`unknown event ${ev}`)
     got.push(r)
   }
-  const snap = gate.snapshot()
+  const snap = await gate.snapshot()
   return [
     got.join('.'),
     snap.enabled ? '1' : '0',
@@ -72,7 +72,7 @@ function replay(seq: string) {
   ].join(' ')
 }
 
-it('モデルの並び（contract/evenai-confirm-model/cases.txt.gz）と結果・状態が一致する', () => {
+it('モデルの並び（contract/evenai-confirm-model/cases.txt.gz）と結果・状態が一致する', async () => {
   const lines = gunzipSync(readFileSync(new URL('../../contract/evenai-confirm-model/cases.txt.gz', import.meta.url)))
     .toString('utf8')
     .trim()
@@ -81,7 +81,7 @@ it('モデルの並び（contract/evenai-confirm-model/cases.txt.gz）と結果�
   const mismatches: string[] = []
   for (const line of lines) {
     const [seq, ...expected] = line.split(' ')
-    const actual = replay(seq)
+    const actual = await replay(seq)
     if (actual !== expected.join(' ')) mismatches.push(`${seq}\n  model: ${expected.join(' ')}\n  impl:  ${actual}`)
     if (mismatches.length >= 5) break
   }
