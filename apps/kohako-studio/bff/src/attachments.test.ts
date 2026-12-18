@@ -360,6 +360,16 @@ it('keeps each message within Hermes text (64KB) and request (10MB) limits', asy
     expect(mixed.map((p) => p.type)).toEqual(['text', 'text', 'image_url', 'text', 'text', 'image_url'])
     expect(mixed[3].text).toContain(`id=${i3.attachmentId})] 一度に見られる画像の量を超えたため`)
     expect(JSON.stringify(calls[3][1]).length).toBeLessThan(10_000_000)
+    // BOXP-1289（配備後の確認で追加）: 稼働中の Hermes は 1 回の入力の画像を 10 枚までしか受け付けない（11 枚以上は 400）。
+    // 縮小済みの小さな画像 11 枚は送れて、先頭 10 枚を見せ、11 枚目は「今回は渡していない」と明示する。
+    const small: string[] = []
+    for (let k = 0; k < 11; k++) small.push((await upload('image/png', png(1000 + k))).attachmentId)
+    expect((await message(small)).status).toBe(202)
+    await vi.waitFor(() => expect(calls).toHaveLength(5))
+    const eleven = (calls[4][1] as { content: { type: string; text?: string }[] }[])[0].content
+    expect(eleven.filter((p) => p.type === 'image_url')).toHaveLength(10)
+    expect(eleven.at(-1)?.type).toBe('text')
+    expect(eleven.at(-1)?.text).toContain(`id=${small[10]})] 一度に見られる画像の量を超えたため`)
     // 本体はここで読まない（get はメタデータだけ）。
     expect(get).toHaveBeenCalled()
   } finally {

@@ -27,6 +27,26 @@ export const HERMES_TEXT_SAFE = 60000
 export const IMAGE_SEND_MAX = 180 * 1024
 /** Hermes へ一度に渡す画像の合計（生バイト 5.5 MiB。base64 化後も Hermes の要求上限 10MB に収まる）。 */
 export const IMAGE_SEND_TOTAL = 5.5 * MIB
+/**
+ * BOXP-1289（配備後の確認で追加）: Hermes へ一度に渡す画像の枚数。稼働中の Hermes v1.0.0 は 1 回の入力の画像を 10 枚までしか
+ * 受け付けず（gateway/session_api_media.py の _IMAGE_LIMIT）、11 枚以上だと要求全体を 400 で断る。
+ */
+export const IMAGE_SEND_COUNT = 10
+
+/**
+ * AI に見せる画像を受付順に決める（モデルの pick）。見せた枚数が IMAGE_SEND_COUNT 未満で、見せた合計 + 自分が
+ * IMAGE_SEND_TOTAL 以下の時だけ見せる。見せない画像は送信を断らず「今回は見ていない」と明示する。
+ */
+export function pickImages(sizes: readonly number[]): boolean[] {
+  let count = 0,
+    bytes = 0
+  return sizes.map((size) => {
+    if (count >= IMAGE_SEND_COUNT || bytes + size > IMAGE_SEND_TOTAL) return false
+    count++
+    bytes += size
+    return true
+  })
+}
 /** 道具 kohako_attachment_read が 1 回に返す本文の量（UTF-8 バイト）。 */
 export const READ_CHUNK_BYTES = 12000
 

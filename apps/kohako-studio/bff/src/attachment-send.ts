@@ -1,11 +1,12 @@
 /**
  * BOXP-1289: 送信時に Hermes へ渡す添付の部品を作る。受け付ける量（1 件 30 MiB・30 件）と AI が一度に読む量を分ける。
- * - 画像: 受付順に合計 IMAGE_SEND_TOTAL まで渡す（画面が 180 KiB 以下へ縮小するので通常は全部）。入らない画像は「今回は見ていない」と明示する。
+ * - 画像: 受付順に先頭 IMAGE_SEND_COUNT（10）枚まで・合計 IMAGE_SEND_TOTAL まで渡す（pickImages。画面が 180 KiB 以下へ縮小するので
+ *   通常は枚数だけで決まる）。入らない画像は「今回は見ていない」と明示する（Hermes は 11 枚以上の入力を 400 で断るため）。
  * - 文書: 本文を合計 INLINE_TEXT_TOTAL まで均等配分（allotText）して同送し、残りは道具 kohako_attachment_read で読めると書き添える。
  * 1 回の入力の文字部分は HERMES_TEXT_SAFE 以内（Hermes の正規化テキスト上限 64KB の内側）。
  * 仕様: vault Projects/kohako-home/attachment-paste-spec.md の BOXP-1289 節。
  */
-import { allotText, HERMES_TEXT_SAFE, IMAGE_SEND_TOTAL, INLINE_TEXT_TOTAL } from './attachment-limits.js'
+import { allotText, HERMES_TEXT_SAFE, INLINE_TEXT_TOTAL, pickImages } from './attachment-limits.js'
 import { type Attachment, utf8Prefix } from './attachments.js'
 import { escapeAttachmentText, partialNote } from './attachment-text.js'
 
@@ -69,15 +70,14 @@ export async function prepareAttachments(
   )
   const share = new Map(docs.map((x, j) => [x.i, allotted[j]]))
   const out: PreparedAttachment[] = []
-  let imageBytes = 0
+  const imageMetas = metas.filter((m) => m.kind === 'image')
+  const shown = new Map(pickImages(imageMetas.map((m) => m.stored ?? m.size)).map((v, j) => [imageMetas[j], v]))
   for (const [i, meta] of metas.entries()) {
     if (meta.kind === 'image') {
-      const size = meta.stored ?? meta.size
-      if (imageBytes + size > IMAGE_SEND_TOTAL) {
+      if (!shown.get(meta)) {
         out.push({ meta, omitted: true })
         continue
       }
-      imageBytes += size
       out.push({ meta, image: await store.readBytes(meta) })
       continue
     }

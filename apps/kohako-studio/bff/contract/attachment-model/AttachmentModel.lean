@@ -142,6 +142,86 @@ theorem send_rejects_count (sizes : List Nat) (h : sizes.length > maxCount) :
 /-- 画面が縮小した画像は 30 枚そろっても一度に渡せる合計に収まる。 -/
 theorem images_fit : maxCount * imageSendMax ≤ imageTotal := by decide
 
+/-! ### AI に見せる画像 (BOXP-1289 配備後の確認で追加)
+
+稼働中の Hermes (v1.0.0) は 1 回の入力の画像を 10 枚までしか受け付けない（11 枚以上は要求全体を 400 で断る）。
+画像は受付順に、見せた枚数が 10 未満で、見せた合計 + 自分が 5.5 MiB 以下の時だけ見せる。見せない画像は
+「今回は見ていない」と明示する（送信は断らない）。 -/
+
+/-- Hermes が 1 回の入力で受け付ける画像の枚数。 -/
+def imageCountMax : Nat := 10
+
+/-- 受付順の画像の大きさから、見せるか（true）を決める。`c` は見せた枚数、`b` は見せた合計。 -/
+def pick : Nat → Nat → List Nat → List Bool
+  | _, _, [] => []
+  | c, b, x :: xs =>
+    if c < imageCountMax ∧ b + x ≤ imageTotal then true :: pick (c + 1) (b + x) xs
+    else false :: pick c b xs
+
+def shownCount : List Bool → Nat
+  | [] => 0
+  | v :: vs => (if v then 1 else 0) + shownCount vs
+
+def shownBytes : List Nat → List Bool → Nat
+  | x :: xs, v :: vs => (if v then x else 0) + shownBytes xs vs
+  | _, _ => 0
+
+theorem pick_length (c b : Nat) (xs : List Nat) : (pick c b xs).length = xs.length := by
+  induction xs generalizing c b with
+  | nil => rfl
+  | cons x xs ih => simp only [pick]; split <;> simp [ih]
+
+/-- 見せる枚数は Hermes の上限 10 枚以下（11 枚以上を渡して送信全体を失敗させない）。 -/
+theorem pick_count_le (c b : Nat) (xs : List Nat) (h : c ≤ imageCountMax) :
+    c + shownCount (pick c b xs) ≤ imageCountMax := by
+  induction xs generalizing c b with
+  | nil => simp [pick, shownCount]; exact h
+  | cons x xs ih =>
+    simp only [pick]
+    split
+    · next hc => have := ih (c + 1) (b + x) (by omega); simp only [shownCount]; simp; omega
+    · have := ih c b h; simp only [shownCount]; simp; omega
+
+/-- 見せる画像の合計は 5.5 MiB 以下（base64 化しても Hermes の要求上限 10MB に収まる）。 -/
+theorem pick_bytes_le (c b : Nat) (xs : List Nat) (h : b ≤ imageTotal) :
+    b + shownBytes xs (pick c b xs) ≤ imageTotal := by
+  induction xs generalizing c b with
+  | nil => simp [shownBytes]; exact h
+  | cons x xs ih =>
+    simp only [pick]
+    split
+    · next hc => have := ih (c + 1) (b + x) hc.2; simp only [shownBytes]; simp; omega
+    · have := ih c b h; simp only [shownBytes]; simp; omega
+
+theorem ten_resized_fit : imageCountMax * imageSendMax ≤ imageTotal := by decide
+
+/-- 縮小済み（各 180 KiB 以下）なら、受付順の先頭 10 枚をちょうど見せ、残りは見せない。 -/
+theorem pick_resized (c b : Nat) (xs : List Nat) (hc : c ≤ imageCountMax) (hb : b ≤ c * imageSendMax)
+    (hs : ∀ x ∈ xs, x ≤ imageSendMax) :
+    pick c b xs = List.replicate (min xs.length (imageCountMax - c)) true
+      ++ List.replicate (xs.length - (imageCountMax - c)) false := by
+  induction xs generalizing c b with
+  | nil => simp [pick]
+  | cons x xs ih =>
+    have hx := hs x (by simp)
+    have hs' : ∀ y ∈ xs, y ≤ imageSendMax := fun y hy => hs y (by simp [hy])
+    simp only [pick]
+    by_cases hlt : c < imageCountMax
+    · have hfit : b + x ≤ imageTotal := by
+        have h1 : (c + 1) * imageSendMax ≤ imageCountMax * imageSendMax := Nat.mul_le_mul_right _ (by omega)
+        have h2 := ten_resized_fit
+        rw [Nat.succ_mul] at h1; omega
+      rw [ite_eq_left ⟨hlt, hfit⟩, ih (c + 1) (b + x) (by omega) (by rw [Nat.succ_mul]; omega) hs']
+      have e1 : min (xs.length + 1) (imageCountMax - c) = min xs.length (imageCountMax - (c + 1)) + 1 := by
+        simp only [imageCountMax] at *; omega
+      have e2 : xs.length + 1 - (imageCountMax - c) = xs.length - (imageCountMax - (c + 1)) := by
+        simp only [imageCountMax] at *; omega
+      simp only [List.length_cons, e1, e2, List.replicate_succ, List.cons_append]
+    · rw [ite_eq_right (fun h => hlt h.1), ih c b hc hb hs']
+      have e0 : imageCountMax - c = 0 := by omega
+      simp only [List.length_cons, e0, Nat.min_zero, Nat.sub_zero, List.replicate_zero, List.nil_append,
+        List.replicate_succ]
+
 /-! ### 本文の同送の配分
 
 文書を本文の短い順に並べ、先頭から「残りの予算 ÷ 残りの件数」と自分の長さの小さい方を配る（均等配分。
@@ -255,7 +335,17 @@ def allotCases : List (Nat × List Nat) :=
 
 def jsonList (xs : List Nat) : String := "[" ++ ",".intercalate (xs.map toString) ++ "]"
 
+/-- AI に見せる画像の照合例（受付順の大きさ）。 -/
+def imageCases : List (List Nat) :=
+  [[], List.replicate 10 imageSendMax, List.replicate 11 imageSendMax, List.replicate 30 imageSendMax,
+   List.replicate 30 1, [4 * MiB, 4 * MiB], [4 * MiB, 2 * MiB, 1 * MiB], [6 * MiB, 1], [imageTotal], [imageTotal + 1],
+   [imageTotal, 1], 6 * MiB :: List.replicate 11 1]
+
+def jsonBools (xs : List Bool) : String := "[" ++ ",".intercalate (xs.map toString) ++ "]"
+
 def main : IO Unit := do
+  for xs in imageCases do
+    IO.println s!"\{\"case\":\"images\",\"sizes\":{jsonList xs},\"expected\":{jsonBools (pick 0 0 xs)}}"
   for (b, xs) in allotCases do
     IO.println s!"\{\"case\":\"allot\",\"budget\":{b},\"lengths\":{jsonList xs},\"expected\":{jsonList (fill b xs)}}"
   for f in cases do

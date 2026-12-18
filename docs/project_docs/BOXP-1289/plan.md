@@ -29,3 +29,9 @@
 
 ## rollback
 - arch の revert（image-updater が前 sha へ）。lolice の revert で plugin・通信許可を外す。保存領域の形式は前版でも読める（文書の本文は .bin、古い前版は extractedText を参照するため、戻した直後の 24h 以内の新形式の文書は本文なしになる点に注意）。
+
+## 追補（2026-12-18 配備後の実経路確認から）: AI に一度に見せる画像は先頭 10 枚
+- 確認結果: 隔離会話で縮小相当の画像 10 枚は順序どおり正答、20 枚・30 枚（極小の画像でも）は Hermes が `POST /v1/runs` を 400 で拒否し送信全体が失敗。
+- 原因: 稼働中の Hermes v1.0.0 `gateway/session_api_media.py` の `_IMAGE_LIMIT = 10`（1 回の入力の画像は 10 枚まで、超えると invalid_params）。
+- 対応: 仕様（vault attachment-paste-spec）を「AI が一度に見る画像は受付順に先頭 10 枚まで、11 枚目以降は『今回は見ていない』と明示（送信は断らない）」に更新 → Lean に `pick`（10 枚未満かつ合計 5.5 MiB 以下の時だけ見せる）と性質 `pick_count_le` `pick_bytes_le` `pick_resized` を追加 → 照合例 12 件と 11 枚の結合テストを先に赤で確認 → BFF の `pickImages` で緑。
+- 配備後に隔離会話で 11 枚以上（30 枚）の送信が成功し、AI が先頭 10 枚を答え残りを見ていないと伝えることを確認する。
