@@ -1,0 +1,62 @@
+name: Build Kohako Phone Relay
+
+# BOXP-1304: the Android relay app for kohako-home (apps/kohako-phone-relay).
+# Runs the unit tests and lint, builds the debug APK and keeps it as an artifact for the owner
+# to install (README: 導入手順). The APK is signed with the runner's throwaway debug key.
+
+on:
+  pull_request:
+    paths:
+      - apps/kohako-phone-relay/**
+      - .github/workflows/build-kohako-phone-relay.yml
+  push:
+    branches:
+      - main
+    paths:
+      - apps/kohako-phone-relay/**
+      - .github/workflows/build-kohako-phone-relay.yml
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: Check the Gradle wrapper jar
+        timeout-minutes: 2
+        working-directory: apps/kohako-phone-relay
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's|^distributionUrl=.*/gradle-\([0-9.]*\)-bin\.zip$|\1|p' gradle/wrapper/gradle-wrapper.properties)"
+          if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::cannot read the Gradle version from gradle-wrapper.properties"
+            exit 1
+          fi
+          expected="$(curl --retry 5 --retry-all-errors --connect-timeout 30 -fsSL \
+            "https://services.gradle.org/distributions/gradle-${version}-wrapper.jar.sha256")"
+          echo "${expected}  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+      - name: Test, lint and build
+        timeout-minutes: 25
+        working-directory: apps/kohako-phone-relay
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64}"
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+          sha256sum app/build/outputs/apk/debug/app-debug.apk | tee app/build/outputs/apk/debug/SHA256SUMS
+      - name: Upload the APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kohako-phone-relay-debug
+          path: |
+            apps/kohako-phone-relay/app/build/outputs/apk/debug/app-debug.apk
+            apps/kohako-phone-relay/app/build/outputs/apk/debug/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
