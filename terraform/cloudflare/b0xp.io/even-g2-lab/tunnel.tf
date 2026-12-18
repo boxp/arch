@@ -58,6 +58,34 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "even_g2_lab" {
         }
       },
       {
+        # BOXP-1304: スマホ中継アプリの端末の口（kohako_phone_relay.tf）。下の Studio・家の
+        # ingress より前に置き、このパスだけは端末用 Access application の AUD の JWT だけを
+        # 受け付ける（本人の JWT や家の AUD では通らない）。
+        hostname = local.kohako_studio_hostname
+        path     = "^/kohako/api/v1/phone-relay/device/"
+        service  = "http://kohako-studio.kohako-studio.svc.cluster.local:80"
+        origin_request = {
+          access = {
+            required  = true
+            team_name = local.zero_trust_team_name
+            aud_tag   = [cloudflare_zero_trust_access_application.kohako_phone_relay_device.aud]
+          }
+        }
+      },
+      {
+        # BOXP-1304: 同上（家の hostname）。
+        hostname = local.kohako_home_hostname
+        path     = "^/kohako/api/v1/phone-relay/device/"
+        service  = "http://kohako-studio.kohako-studio.svc.cluster.local:80"
+        origin_request = {
+          access = {
+            required  = true
+            team_name = local.zero_trust_team_name
+            aud_tag   = [cloudflare_zero_trust_access_application.kohako_phone_relay_device.aud]
+          }
+        }
+      },
+      {
         # BOXP-441: Studio also requires its own Access JWT at the tunnel.
         hostname = local.kohako_studio_hostname
         path     = "^/(kohako/|healthz$)"

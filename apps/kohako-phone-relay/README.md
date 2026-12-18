@@ -25,18 +25,18 @@
    - APK を開いたアプリ（マイファイルなど）に「提供元不明のアプリのインストール」を許可して入れます。
 3. **通知を許可する**: アプリの「通知を許可する」。止めるボタンと曲名検索の通知に使います。
 4. **止められないようにする**: アプリの「電池の最適化の設定を開く」で「コハコ中継」を「制限なし」に。Galaxy は「設定 › バッテリー › バックグラウンドでの使用制限 › スリープさせないアプリ」にも入れます。
-5. **家の資格を入れる**: 家の URL（既定 `https://kohako-studio.b0xp.io`）と、端末用の Cloudflare Access service token の client id・secret を入れて「設定を保存」。secret はスマホの安全な領域の鍵で包んで保存します。
+5. **家の資格を入れる**: 家の URL（既定 `https://kohako-studio.b0xp.io`）と、端末用の Cloudflare Access service token の client id・secret を入れて「設定を保存」。値は AWS Systems Manager の Parameter Store（東京 ap-northeast-1）の SecureString `kohako-phone-relay-access`（JSON の `client_id`・`client_secret`）にあります。AWS コンソールで「値を表示」するか `aws ssm get-parameter --name kohako-phone-relay-access --with-decryption --region ap-northeast-1 --query Parameter.Value --output text` で読みます（`aud` は家の側の設定用で、スマホには入れません）。secret はスマホの安全な領域の鍵で包んで保存します。
 6. **登録する**: 家の画面で「スマホを登録」を押して出た 8 文字の合い言葉（5 分有効）を入れ、「この端末を登録」。スマホの中で鍵を作り、公開鍵だけを家へ送ります。
 7. **始める**: 「止めるのをやめて開始」。常時表示の通知に「コハコ中継」と「止める」が出ます。
 8. **家で機能を ON にする**: 家の画面で `status`・`media`・`search` を必要なものだけ ON にします（既定は全部 OFF）。
 
-やめる時: 家の画面で「登録を取り消す」、スマホでは「この端末の鍵を消す」、要らなければアンインストール。紛失時は Cloudflare 側の service token も失効させます。
+やめる時: 家の画面で「登録を取り消す」、スマホでは「この端末の鍵を消す」、要らなければアンインストール。紛失時は Cloudflare 側の service token も失効させます（boxp/arch `terraform/cloudflare/b0xp.io/even-g2-lab/kohako_phone_relay.tf`）。
 
 ## 試作の制限
 
 - **APK は CI の使い捨てのデバッグ鍵で署名されます。** 作り直した APK は上書きで入れられないことがあります。その時はアンインストールしてから入れ直し、登録をやり直してください（本番用の署名鍵の置き場は別の判断）。
-- 家の側で端末の口を開くには、端末用の Access service token と家の設定 `KOHAKO_PHONE_RELAY_ACCESS_CLIENT_ID` が要ります（配備の段で用意します）。それまでは登録が 404 で失敗します。
-- 家の画面の「スマホを登録」・機能の ON/OFF のボタンは次の段で足します。それまでは家の API（`POST /kohako/api/v1/phone-relay/pair` など）で行います。
+- 端末の口（`/kohako/api/v1/phone-relay/device/…`）は端末用の Access application の内側にあり、この token でだけ通ります（本人のログインでは通りません）。家の BFF の設定 `KOHAKO_PHONE_RELAY_ACCESS_CLIENT_ID`・`KOHAKO_PHONE_RELAY_ACCESS_AUD` は boxp/lolice が同じ SSM から渡します。どちらかが無い間は登録が 404 で失敗します。
+- 「スマホを登録」・機能の ON/OFF・確認待ちの許可は、家の画面の設定「スマホ中継」欄で行います。
 - 実機での動き（ロック中のメディアキー、YouTube Music が終了している時の「再生」、通知のタップ、電池の減り）は本人の実機で確かめます。
 
 ## 開発
