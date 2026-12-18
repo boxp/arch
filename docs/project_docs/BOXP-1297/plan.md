@@ -26,7 +26,12 @@
 
 ## 手順
 
-1. PR（通常 CI・codex review・tfaction plan）→ gate 通過後 merge → tfaction apply で DNS と Access を作る。
+ci-definition-guard（BOXP-937）は CI 定義と terraform/** を同じ PR に入れることを許さないので、2 つの PR に分ける。
+
+- PR A（本 PR）: apps/blog・workflow・renovate・actions.lock・docs。CI 定義を変えるので merge は Owner の確認後（D-4）。
+- PR B: terraform/cloudflare/b0xp.io/blog だけ。tfaction plan を見て merge → apply。Worker が無いので何も配信しない。
+
+1. PR B（plan・codex review）→ gate 通過後 merge → tfaction apply で DNS と Access を作る。PR A は Owner の確認後に merge。
 2. Actions の Deploy Blog Stage を main で実行（source_branch=main）。
 3. 未ログインで全入口が Access の内側（302 → boxp.cloudflareaccess.com）であることを確認。
 4. 本人が README の「本人向けの確認方法」に沿ってログインして確認（本人受入）。

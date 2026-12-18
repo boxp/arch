@@ -11,7 +11,10 @@ const page = await browser.newPage({ viewport: { width: 1000, height: 900 } });
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => {
-  if (m.type() === 'error') errors.push(m.text());
+  if (m.type() === 'error') errors.push(`${m.text()} (${m.location().url})`);
+});
+page.on('response', (r) => {
+  if (r.status() >= 400) errors.push(`HTTP ${r.status()}: ${r.url()}`);
 });
 page.on('request', (r) => {
   const u = new URL(r.url());

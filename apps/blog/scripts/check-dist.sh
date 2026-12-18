@@ -48,7 +48,10 @@ case "$mode" in
     grep -q 'name="robots" content="noindex, nofollow"' "$dist/index.html" || fail "noindex がありません"
     grep -q 'data-stage-banner' "$dist/index.html" || fail "stage バナーがありません"
     grep -qx 'Disallow: /' "$dist/robots.txt" || fail "robots.txt が Disallow: / ではありません"
-    [ "$mode" = stage-assets ] && { echo "check-dist ($mode): ok"; exit 0; }
+    if [ "$mode" = stage-assets ]; then
+      echo "check-dist ($mode): ok"
+      exit 0
+    fi
     for slug in ${drafts[@]+"${drafts[@]}"} ${published[@]+"${published[@]}"}; do
       [ -s "$dist/posts/$slug/index.html" ] || fail "記事 $slug がありません"
     done
