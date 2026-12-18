@@ -251,6 +251,28 @@ describe('具体例 14・15・19: 番号を出さない承認待ち', () => {
     expect(say(s, '承認 4821').status).toBe('no_pending')
     expect(s.mock.log.onces).toBe(0)
   })
+  it.each([
+    ['実行内容に並びを逆に見せる文字（U+202E）', { command: 'rm -rf /tmp/\u202Egpj.x' }],
+    ['実行内容に幅のない文字（U+200B）', { command: 'bb task-board.bb move BOXP-1\u200B Ready' }],
+    ['実行内容に並びの向きの印（U+200F）', { command: 'echo \u200Fabc' }],
+    ['実行内容に行の区切り（U+2028）', { command: 'echo safe\u2028rm -rf /tmp/target' }],
+    ['実行内容に段落の区切り（U+2029）', { command: 'echo safe\u2029rm' }],
+    ['実行内容に私用の文字（U+E000）', { command: 'echo \uE000' }],
+    ['実行内容に対にならないサロゲート', { command: 'echo \uD800' }],
+    ['実行内容に未割り当ての文字（U+0378）', { command: 'echo \u0378' }],
+    ['理由に並びを逆に見せる文字（U+202E）', { description: '変更\u202E' }],
+    ['理由に BOM（U+FEFF）', { description: '\uFEFF変更' }],
+  ])('14b: %s → 固定文', (_name, over) => {
+    const s = setup()
+    expect(ask(s, over)).toEqual({ status: 'home', text: CONFIRM_TEXT.home })
+    expect(s.gate.snapshot().code).toBe('none')
+    expect(say(s, '承認 4821').status).toBe('no_pending')
+    expect(s.mock.log.onces).toBe(0)
+  })
+  it('14b: 絵文字・日本語・記号だけの実行内容は出す', () => {
+    const s = setup()
+    expect(ask(s, { command: 'echo "完了 😀" > /tmp/メモ.txt' }).status).toBe('prompt')
+  })
   it('14: 実行内容 120 文字・理由 60 文字ちょうどは出す', () => {
     const s = setup()
     expect(ask(s, { command: 'x'.repeat(120), description: 'あ'.repeat(60) }).status).toBe('prompt')
@@ -314,6 +336,38 @@ describe('具体例 16〜18: 番号と承認待ちの結び付け', () => {
     expect(s.mock.log.onces).toBe(1)
     expect(say(s, '承認 7305').status).toBe('approved')
     expect(s.mock.log.executed).toEqual([COMMAND, 'bb task-board.bb move BOXP-2 Ready'])
+  })
+  it('16b: 乱数が直前と同じ番号を出したら作り直す。1 つ目の発言の送り直しは許可にならない', () => {
+    const s = setup({ codes: ['4821', '4821', '4821', '7305'] })
+    ask(s)
+    expect(say(s, '承認 4821').status).toBe('approved')
+    const second = ask(s, { command: 'bb task-board.bb move BOXP-2 Ready' })
+    expect(second.status).toBe('prompt')
+    expect(second.text).toContain('「承認 7305」')
+    expect(say(s, '承認 4821').status).toBe('wrong')
+    expect(s.mock.log.onces).toBe(1)
+    expect(s.mock.log.executed).toEqual([COMMAND])
+  })
+  it('16b: 拒否・失効で終わった直前の番号とも同じにしない', () => {
+    const s = setup({ codes: ['4821', '4821', '7305'] })
+    ask(s)
+    expect(say(s, '拒否').status).toBe('denied')
+    expect(ask(s, { command: 'bb task-board.bb move BOXP-2 Ready' }).text).toContain('「承認 7305」')
+    expect(say(s, '承認 4821').status).toBe('wrong')
+    expect(s.mock.log.onces).toBe(0)
+  })
+  it('16b: 4 回作っても直前と同じなら番号を出さず固定文。5 回目は作らない', () => {
+    const s = setup({ codes: ['4821', '4821', '4821', '4821', '4821', '7305'] })
+    ask(s)
+    expect(say(s, '承認 4821').status).toBe('approved')
+    expect(ask(s, { command: 'bb task-board.bb move BOXP-2 Ready' })).toEqual({
+      status: 'home',
+      text: CONFIRM_TEXT.home,
+    })
+    expect(s.gate.snapshot().code).toBe('none')
+    expect(say(s, '承認 4821').status).toBe('no_pending')
+    expect(say(s, '承認 7305').status).toBe('no_pending')
+    expect(s.mock.log.onces).toBe(1)
   })
   it('決まり 6: Hermes が求め直した別の承認待ちには、前の番号は確認待ちなし', () => {
     const s = setup()

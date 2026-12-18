@@ -12,6 +12,8 @@ export const CONFIRM_CONDITIONS = {
   maxWrong: 3,
   maxCommandChars: 120,
   maxDescriptionChars: 60,
+  /** 直前と同じ番号が出たときに引き直す回数の上限（最初の 1 回を含む）。 */
+  codeDraws: 4,
 } as const
 
 /** Even へ返す固定の文。home は今の adapter の承認待ちの文と同じ。 */
@@ -78,7 +80,8 @@ function showable(a: HomeApproval, now: number) {
     a.command.length <= CONFIRM_CONDITIONS.maxCommandChars &&
     a.description.length >= 1 &&
     a.description.length <= CONFIRM_CONDITIONS.maxDescriptionChars &&
-    !/\p{Cc}/u.test(a.command + a.description) &&
+    // 見え方を変える文字: 制御（Cc）・書式の制御（Cf）・私用（Co）・サロゲート（Cs）・未割り当て（Cn）と、行・段落の区切り（Zl・Zp）。
+    !/[\p{C}\p{Zl}\p{Zp}]/u.test(a.command + a.description) &&
     a.expiresAt > now
   )
 }
@@ -148,6 +151,8 @@ export function createEvenConfirmGate({
   let record: Rec | undefined = loaded === 'broken' ? undefined : loaded
   /** 番号はメモリの中だけ（決まり 6）。再起動で消える。 */
   let code: string | undefined
+  /** 直前に出した番号（メモリの中だけ）。次の承認待ちに同じ番号を出さないために覚える。再起動で消える。 */
+  let lastCode: string | undefined
 
   function save() {
     try {
@@ -213,7 +218,10 @@ export function createEvenConfirmGate({
         !showable(pending, now())
       )
         return note(toHome())
-      const fresh = newCode()
+      // 決まり 6: 前の番号は次の承認待ちに使えない。乱数が直前と同じなら引き直し、それでも同じなら番号を出さない。
+      let fresh = newCode()
+      for (let i = 1; i < CONFIRM_CONDITIONS.codeDraws && fresh === lastCode; i++) fresh = newCode()
+      if (fresh === lastCode) return note(toHome())
       if (!new RegExp(`^\\d{${CONFIRM_CONDITIONS.codeDigits}}$`).test(fresh)) return note(toHome())
       record = {
         requestId: pending.requestId,
@@ -228,6 +236,7 @@ export function createEvenConfirmGate({
         return note(toHome())
       }
       code = fresh
+      lastCode = fresh
       return note({ status: 'prompt', text: prompt(pending, fresh) })
     },
 
