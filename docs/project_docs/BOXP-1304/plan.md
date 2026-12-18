@@ -12,9 +12,11 @@ BOXP-1301 の本人回答（owner-entry の推奨 6 点すべて採用）を反�
 
 ## 段階
 
-1. PR1（この PR）: 依頼箱の本体 `src/phone-relay.ts`、仕様の例のテスト、Lean モデル（`contract/phone-relay-model`）と並びの照合、Lean の CI。
-2. PR2: 依頼箱の HTTP 口（家の画面・Even・コハコ・端末）と server への組み込み、Android 中継アプリ（Kotlin）と APK の CI ビルド、本人用の導入手順。
-3. PR3: Hermes 道具（lolice）・家の画面・端末用 Access 資格。
+1. PR1（#17012、マージ済み）: 依頼箱の本体 `src/phone-relay.ts`、仕様の例のテスト、Lean モデル（`contract/phone-relay-model`）と並びの照合、Lean の CI。
+2. PR2（#17013、マージ済み）: 依頼箱の HTTP 口（本人・Even・端末）と端末の資格確認、server への組み込み。
+3. PR3: Android 中継アプリ（`apps/kohako-phone-relay`、Kotlin・追加ライブラリなし）と本人用の導入手順（README）、受け取りの処理待ち中の切断の修正。
+4. PR4: APK を作る CI（`.github/workflows/build-kohako-phone-relay.yml`）。CI 定義の変更なのでマージは本人確認（D-4）。
+5. 以降: 配備（端末用 Access service token・家の設定）、家の画面（登録・機能の ON/OFF・許可）、Hermes 道具（コハコ起点の依頼）。
 
 本人端末への導入・設定変更・機能の有効化は本人に委ねる。
 
