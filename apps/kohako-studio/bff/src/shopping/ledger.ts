@@ -368,7 +368,11 @@ export function createShoppingLedger(opts: {
       }
       // 決まり 11: 注文係の固定の手順。自分で入れた行を片付け、空でなければ中止、品を入れ、最終確認画面を読む。
       const order = newOrder(sku, qty, input.memo ?? '')
-      for (const l of s.clerkLines) store.cart.remove(l.sku, l.qty)
+      // 注文係の行は品で特定する（最終確認画面で店が数量を変えていても片付けられるように）。
+      if (s.clerkLines.length) {
+        const mine = new Set(s.clerkLines.map((l) => l.sku))
+        for (const l of store.cart.contents()) if (mine.has(l.sku)) store.cart.remove(l.sku, l.qty)
+      }
       s.clerkLines = []
       if (store.cart.contents().length) return cancel(order, 'cart_not_empty')
       store.cart.add(sku, qty)

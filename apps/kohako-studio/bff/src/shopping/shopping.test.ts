@@ -77,6 +77,16 @@ describe('例 2〜5: 承認のあとに 6 項目が変わる', () => {
     expect(s.ledger.approvalScreen(TOILET_PAPER)?.items.lines[0].qty).toBe(2)
   })
 
+  it('例 26: 数量が変わって承認待ちに戻った案を断ると、次の案の前に注文係の行は品で特定して片付けられる', () => {
+    const s = approvedOrder()
+    s.store.control.setCartQty(TOILET_PAPER, 2)
+    expect(s.ledger.commit(TOILET_PAPER).status).toBe('changed')
+    expect(s.ledger.reject(TOILET_PAPER).status).toBe('rejected')
+    expect(s.ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 }).status).toBe('awaiting')
+    expect(s.ledger.approvalScreen(TOILET_PAPER)?.items.lines).toHaveLength(1)
+    expect(s.ledger.approvalScreen(TOILET_PAPER)?.items.lines[0].qty).toBe(1)
+  })
+
   it('例 3: 古い指紋のまま承認すると stale。承認待ちのまま。新しい指紋なら承認でき、確定できる', () => {
     const s = approvedOrder()
     s.store.control.setShipping(400)
