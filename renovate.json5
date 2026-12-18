@@ -393,7 +393,7 @@
     // TLA+ の検査で使う tla2tools.jar (JAR_SHA256 を併置)。
     {
       customType: "regex",
-      managerFilePatterns: ["/^tests/.+/run-tlc\\.sh$/"],
+      managerFilePatterns: ["/^tests/.+/run-tlc\\.sh$/", "/^apps/kohako-studio/shopping-clerk/tla/run-tlc\\.sh$/"],
       matchStrings: [
         "releases/download/v(?<currentValue>[0-9.]+)/tla2tools\\.jar"
       ],
@@ -499,6 +499,18 @@
       managerFilePatterns: ["/^docker/vrchat-unity/Dockerfile$/"],
       matchStrings: [
         "ARG FIREFOX_VERSION=(?<currentValue>[0-9.]+esr)"
+      ],
+      depNameTemplate: "firefox-esr",
+      packageNameTemplate: "firefox-esr",
+      datasourceTemplate: "custom.firefox-esr",
+      versioningTemplate: "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)esr$"
+    },
+    // BOXP-1303: 買い物の注文係の試験で使う Firefox ESR (FIREFOX_SHA256 を併置。下の packageRules で自動 merge しない)。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^\\.github/workflows/test-kohako-shopping-clerk\\.yml$/"],
+      matchStrings: [
+        "FIREFOX_VERSION: (?<currentValue>[0-9.]+esr)"
       ],
       depNameTemplate: "firefox-esr",
       packageNameTemplate: "firefox-esr",
@@ -738,6 +750,14 @@
     {
       matchManagers: ["custom.regex"],
       matchPackageNames: ["https://github.com/cursor/plugins", "@xterm/xterm", "@xterm/addon-fit", "antigravity-cli", "tlaplus/tlaplus"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
+    // BOXP-1303: 注文係の試験の Firefox ESR は FIREFOX_SHA256 を同じ PR で更新する必要があるので自動 merge しない。
+    {
+      matchManagers: ["custom.regex"],
+      matchFileNames: [".github/workflows/test-kohako-shopping-clerk.yml"],
+      matchPackageNames: ["firefox-esr"],
       automerge: false,
       addLabels: ["manual-review-required"],
     },
