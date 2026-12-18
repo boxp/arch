@@ -59,7 +59,7 @@ exceptions:
 
   - path: .github/workflows/test-kohako-shopping-clerk.yml
     match: '^\s*FIREFOX_SHA256: '
-    reason: 注文係の試験 (BOXP-1303) で取得する Firefox ESR tarball の sha256。版の行 (FIREFOX_VERSION: 153.8.0esr) は esr 付きのため検査の pin 候補にならず、checksum の持ち主として見つからない。
+    reason: 注文係の試験 (BOXP-1303) で取得する Firefox ESR tarball の sha256。版の行 (FIREFOX_VERSION の 153.8.0esr) は esr 付きのため検査の pin 候補にならず、checksum の持ち主として見つからない。
     alternative: 同じファイルの FIREFOX_VERSION を firefox-esr (custom.firefox-esr) として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
     review: 版の行が検査の pin 候補として認識されるようになったとき。
 
