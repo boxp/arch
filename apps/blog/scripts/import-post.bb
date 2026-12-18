@@ -158,6 +158,10 @@
   (let [b (str (fs/canonicalize base)) p (str (fs/canonicalize path))]
     (str/starts-with? p (str b fs/file-separator))))
 
+;; 書き出す画像名。Markdown のリンクとして壊れないよう A-Za-z0-9._- 以外を - にする（仕様 3 章）。
+(defn safe-name [name]
+  (-> name (str/replace #"[^A-Za-z0-9._-]" "-") (str/replace #"-{2,}" "-")))
+
 (defn resolve-image [vault note-dir target]
   (let [target (str/trim target)]
     (cond
@@ -180,7 +184,7 @@
             (if (seq probs)
               {:error (str "画像 " target " にメタデータがあります（" (str/join "、" probs) "）。"
                            "exiftool -all= <file> などで外してから取り込んでください")}
-              {:source found :name (fs/file-name found)})))))))
+              {:source found :name (safe-name (fs/file-name found))})))))))
 
 ;; ---------- 書き出し ----------
 (defn yaml-str [s] (str "\"" (-> s (str/replace "\\" "\\\\") (str/replace "\"" "\\\"") (str/replace "\n" "\\n")) "\""))
@@ -264,11 +268,25 @@
       (if dry-run
         (do (println "dry-run: 次のファイルを書き出します")
             (doseq [[f] files] (println " " f)))
-        (do (when (fs/exists? dest) (fs/delete-tree dest))
-            (fs/create-dirs dest)
-            (spit (first (first files)) text)
-            (doseq [[f source] (rest files)] (fs/copy source f))
-            (println (str "書き出しました: " dest))
+        ;; 出力先と同じフォルダの一時フォルダに全部書いてから入れ替える。途中で失敗しても既存の記事は残す。
+        (let [_ (fs/create-dirs out)
+              tmp (try (fs/create-temp-dir {:dir out :prefix (str "." slug ".tmp-")})
+                       (catch Exception e (die (str "一時フォルダを作れません（何も書いていません）: " (ex-message e)))))
+              backup (fs/path out (str "." slug ".old-" (System/nanoTime)))]
+          (try
+            (spit (str (fs/path tmp "index.md")) text)
+            (doseq [[f source] (rest files)] (fs/copy source (fs/path tmp (fs/file-name f))))
+            (when (fs/exists? dest) (fs/move dest backup {:atomic-move true}))
+            (try
+              (fs/move tmp dest {:atomic-move true})
+              (catch Exception e
+                (when (fs/exists? backup) (fs/move backup dest {:atomic-move true}))
+                (throw e)))
+            (when (fs/exists? backup) (fs/delete-tree backup))
+            (catch Exception e
+              (when (fs/exists? tmp) (fs/delete-tree tmp))
+              (die (str "書き出しに失敗しました（既存の記事はそのままです）: " (ex-message e)))))
+          (println (str "書き出しました: " dest))
             (doseq [[f] files] (println " " f)))))))
 
 (-main *command-line-args*)

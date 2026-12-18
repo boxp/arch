@@ -198,6 +198,40 @@
     (check "dry-run lists files" (str/includes? (:all r) "a.png"))
     (check "dry-run writes nothing" (empty-out? env))))
 
+;; 画像名に空白や括弧（仕様 3 章: 安全な名前に変えて本文も書き換える）
+(let [env (fresh)]
+  (write! (fs/path (:vault env) "Blog" "my photo (1).png") plain-png)
+  (write! (fs/path (:vault env) "Blog" "post.md") (note good-front "![[my photo (1).png|図]]\n"))
+  (let [r (run env "Blog/post.md")
+        dir (fs/path (:out env) "kohako-nenmatsu")
+        text (if (fs/exists? (fs/path dir "index.md")) (slurp (str (fs/path dir "index.md"))) "")]
+    (check "unsafe image name: exit 0" (zero? (:exit r)))
+    (when-not (zero? (:exit r)) (println (:all r)))
+    (check "unsafe image name: copied as safe name" (fs/exists? (fs/path dir "my-photo-1-.png")))
+    (check "unsafe image name: link rewritten" (str/includes? text "![図](./my-photo-1-.png)"))))
+
+;; 安全な名前にすると別の画像と同じになる
+(let [env (fresh)]
+  (write! (fs/path (:vault env) "Blog" "a b.png") plain-png)
+  (write! (fs/path (:vault env) "Blog" "a-b.png") plain-png)
+  (write! (fs/path (:vault env) "Blog" "post.md") (note good-front "![[a b.png]]\n![[a-b.png]]\n"))
+  (let [r (run env "Blog/post.md")]
+    (check "reject safe-name collision" (and (= 1 (:exit r)) (empty-out? env)))))
+
+;; --force の上書きが途中で失敗しても既存の記事は残る（出力先の親に書けない状態で失敗させる）
+(let [env (fresh)]
+  (write! (fs/path (:vault env) "Blog" "post.md") (note good-front good-body))
+  (run env "Blog/post.md")
+  (let [idx (fs/path (:out env) "kohako-nenmatsu" "index.md")
+        before (slurp (str idx))]
+    (fs/set-posix-file-permissions (:out env) "r-xr-xr-x")
+    (let [r (try (run env "Blog/post.md" "--force")
+                 (finally (fs/set-posix-file-permissions (:out env) "rwxr-xr-x")))]
+      (check "force failure: exit non-zero" (not (zero? (:exit r))))
+      (check "force failure: existing post kept" (and (fs/exists? idx) (= before (slurp (str idx)))
+                                                     (fs/exists? (fs/path (:out env) "kohako-nenmatsu" "a.png"))))
+      (check "force failure: no leftovers" (= ["kohako-nenmatsu"] (map (comp str fs/file-name) (fs/list-dir (:out env))))))))
+
 (if (seq @failures)
   (do (println (count @failures) "failure(s)") (System/exit 1))
   (println "all passed"))

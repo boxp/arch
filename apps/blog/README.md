@@ -68,7 +68,7 @@ vault 全体とは連携しません。公開する原稿を 1 本ずつ明示�
    メールアドレス・`/home/`・`obsidian://`・トークンや秘密鍵らしい文字列がある、画像が見つからない／vault の外／symlink／5 MiB 超、
    画像に Exif・XMP・PNG のテキストチャンクがある（`exiftool -all= <file>` で外す）、SVG に script・イベント属性・外部参照がある。
    書き出す frontmatter は上の 6 キーだけ（`blog_publish`・`aliases` などは落とす）。`draft` は原稿に無ければ `true`。
-   参照された画像だけをコピーする。上書きは `--force`。
+   参照された画像だけをコピーする（空白や日本語を含む画像名は `A-Za-z0-9._-` 以外を `-` にした名前でコピーし、本文のリンクも合わせる）。上書きは `--force`（途中で失敗しても既存の記事は残る）。
 3. 手元で見る: `npm ci && npm run dev`（検索は `npm run build:stage && npm run preview` で）。
 4. PR を作る。CI（`.github/workflows/test-blog.yml`）が取り込み検査・production / stage ビルド・下書き非公開の検査・
    ブラウザでの Mermaid / Shiki / MDX / 検索の動作確認を行う。

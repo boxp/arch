@@ -28,7 +28,14 @@ for f in index.html 404.html rss.xml robots.txt sitemap-index.xml search/index.h
 done
 [ -n "$(find "$dist/pagefind" -name '*.pf_meta' | head -n 1)" ] || fail "Pagefind の索引がありません"
 
-# 記事ごとの draft を原稿の frontmatter から読む。
+# 記事ごとの draft を原稿の frontmatter から読む。YAML として false になる書き方
+# （引用符付きキー・False・行末コメント）も公開と数える（仕様 2 章）。
+is_published() {
+  awk 'NR == 1 && $0 != "---" { exit }
+       NR > 1 && $0 == "---" { exit }
+       tolower($0) ~ /^["\047]?draft["\047]?[ \t]*:[ \t]*false[ \t]*(#.*)?$/ { found = 1 }
+       END { exit !found }' "$1"
+}
 drafts=()
 published=()
 for d in "$posts_dir"/*/; do
@@ -36,7 +43,7 @@ for d in "$posts_dir"/*/; do
   src=
   for f in "${d}index.md" "${d}index.mdx"; do [ -f "$f" ] && src=$f; done
   [ -n "$src" ] || continue
-  if awk 'NR==1 && $0!="---"{exit 1} NR>1 && $0=="---"{exit 1} /^draft: false$/{found=1} END{exit !found}' "$src"; then
+  if is_published "$src"; then
     published+=("$slug")
   else
     drafts+=("$slug")
