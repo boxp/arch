@@ -1,3 +1,4 @@
+import { browserReduceDeps, imageReduceProblem, reduceImage } from './image-reduce'
 import { initFiles } from './files'
 import { Seen, Shared, nextRev, planSync, validateTranscript } from './sync'
 import { classifyFailure, parseReauth, recentlyReloaded, restoredNotice, REAUTH_KEY, serializeReauth } from './reauth'
@@ -30,6 +31,7 @@ import {
   composeAttachmentNote,
   remainingAttachmentNotice,
   uploadContentType,
+  isImage,
   uploadedState,
 } from './attachments'
 import { shouldSubmit } from './keys'
@@ -1248,10 +1250,6 @@ function problem(status: number, data: Record<string, unknown> | null): string {
   if (data?.error === 'pdf_no_text') return 'PDFから文字を抽出できませんでした。'
   if (data?.error === 'pdf_unreadable') return 'PDFを読み取れませんでした。'
   if (data?.error === 'too_many_attachments') return '添付できるのは1回につき30件までです。'
-  if (data?.error === 'attachments_too_large')
-    return '画像の合計サイズが大きすぎます（1回の送信で合計 5.5 MiB まで）。添付を減らしてください。'
-  if (data?.error === 'attachment_text_too_large')
-    return 'PDFやテキストの本文が長すぎます（合計約 48 KB まで）。ファイルを分けて送ってください。'
   if (status === 413) return 'サイズ超過です。'
   if (status === 415) return '対応していないファイル形式か、拡張子と中身が一致しません。'
   if (status === 422 || data?.error === 'no_speech') return '音声を認識できませんでした。'
@@ -2566,16 +2564,34 @@ function addFiles(files: FileList | File[]) {
     const chip: Chip = { name: file.name, size: file.size, type: file.type, state: 'アップロード待ち…' }
     reserveAttachment(chips, chip)
     void enqueueUpload(chip, async () => {
+      // BOXP-1289: 画像は送る前に端末で縮小する（30 枚でも AI が一度に見られる量に収める）。縮小できなければ送らない。
+      let body: Blob = file,
+        reduced = false
+      if (isImage(file)) {
+        chip.state = '縮小中…'
+        updateChip(chip)
+        try {
+          ;({ blob: body, reduced } = await reduceImage(file, browserReduceDeps))
+        } catch {
+          if (!chips.includes(chip)) return
+          chip.state = '✕ 失敗（× で取り消し）'
+          attachmentNote(imageReduceProblem(file.name))
+          updateChip(chip)
+          return
+        }
+        if (!chips.includes(chip)) return
+        chip.size = body.size
+      }
       chip.state = 'アップロード中…'
       updateChip(chip)
       try {
         const result = await call('attachments', {
           method: 'POST',
           headers: {
-            'Content-Type': uploadContentType(file),
+            'Content-Type': reduced ? 'image/jpeg' : uploadContentType(file),
             'X-Kohako-Filename': encodeURIComponent(file.name),
           },
-          body: file,
+          body,
           // 30 MiB を遅い回線で送る場合も考え 5 分で打ち切り、無言で「アップロード中」のまま残さない。
           signal: AbortSignal.timeout(300000),
         })
@@ -2586,7 +2602,7 @@ function addFiles(files: FileList | File[]) {
         } else {
           chip.id = result.data.attachmentId
           chip.name = String(result.data.name)
-          const shown = uploadedState(chip.name, result.data)
+          const shown = uploadedState(chip.name, result.data, reduced)
           chip.state = shown.chip
           if (shown.notice) {
             chip.notice = shown.notice

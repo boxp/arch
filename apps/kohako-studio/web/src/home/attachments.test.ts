@@ -4,8 +4,8 @@ import {
   attachmentProblem,
   attachmentSubmitAction,
   attachmentValidation,
+  FILE_MAX_BYTES,
   formatFileSize,
-  OTHER_MAX_BYTES,
   PASTE_UNAVAILABLE_NOTE,
   pastedAttachment,
   PDF_MAX_BYTES,
@@ -19,7 +19,10 @@ it('validates attachment count, size and supported formats', () => {
   expect(attachmentValidation(file, [])).toBeNull()
   expect(attachmentValidation(file, Array(29).fill(file))).toBeNull()
   expect(attachmentValidation(file, Array(30).fill(file))).toContain('30件まで')
-  expect(attachmentValidation({ ...file, size: 5 * 1024 * 1024 + 1 }, [])).toContain('大きすぎます')
+  // BOXP-1289: テキストも 30 MiB まで。
+  expect(attachmentValidation({ ...file, size: 5 * 1024 * 1024 + 1 }, [])).toBeNull()
+  expect(attachmentValidation({ ...file, size: FILE_MAX_BYTES }, [])).toBeNull()
+  expect(attachmentValidation({ ...file, size: FILE_MAX_BYTES + 1 }, [])).toContain('大きすぎます')
   expect(attachmentValidation({ ...file, name: 'a.exe', type: 'application/octet-stream' }, [])).toContain(
     '対応していない',
   )
@@ -35,8 +38,10 @@ it('allows PDFs up to 30 MiB and shows the limit in the same unit (BOXP-677)', (
   expect(attachmentValidation({ name: 'b.PDF', type: '', size: 20 * 1024 * 1024 }, [])).toBeNull()
   expect(uploadContentType({ name: 'b.PDF', type: '' })).toBe('application/pdf')
   expect(uploadContentType({ name: 'b.bin', type: '' })).toBe('application/octet-stream')
-  expect(attachmentValidation({ name: 'a.png', type: 'image/png', size: OTHER_MAX_BYTES + 1 }, [])).toContain(
-    '5 MiB（5,242,880 バイト）',
+  // BOXP-1289: 画像も 30 MiB まで（送る前に縮小する）。
+  expect(attachmentValidation({ name: 'a.png', type: 'image/png', size: FILE_MAX_BYTES }, [])).toBeNull()
+  expect(attachmentValidation({ name: 'a.png', type: 'image/png', size: FILE_MAX_BYTES + 1 }, [])).toContain(
+    '1件 30 MiB（31,457,280 バイト）',
   )
   expect(formatFileSize(PDF_MAX_BYTES)).toBe('30.0 MiB')
   expect(formatFileSize(PDF_MAX_BYTES + 1)).toBe('30.0 MiB')
@@ -46,8 +51,10 @@ it('agrees with the Lean model on which sizes the screen refuses before upload',
   const cases = readFileSync(new URL('./attachment-cases.jsonl', import.meta.url), 'utf8')
     .trim()
     .split('\n')
-    .map((l) => JSON.parse(l) as { kind: string; size: number; clientRejects: boolean })
-  expect(cases.length).toBeGreaterThan(700)
+    .map((l) => JSON.parse(l) as { case?: string; kind: string; size: number; clientRejects: boolean })
+    // BOXP-1289: 本文の配分の照合例（case=allot）は BFF だけが照合する。
+    .filter((c) => c.case === undefined)
+  expect(cases.length).toBeGreaterThan(800)
   const file = (kind: string, size: number) =>
     kind === 'pdf'
       ? { name: 'a.pdf', type: 'application/pdf', size }
@@ -65,6 +72,10 @@ it('agrees with the Lean model on which sizes the screen refuses before upload',
 })
 it('separates uploaded from fully read and explains partial reads', () => {
   expect(uploadedState('a.png', { kind: 'image', read: 'none' })).toEqual({ chip: '✓ 添付済み', notice: null })
+  expect(uploadedState('a.png', { kind: 'image', read: 'none' }, true)).toEqual({
+    chip: '✓ 添付済み（縮小）',
+    notice: null,
+  })
   expect(uploadedState('a.pdf', { kind: 'pdf', read: 'full', pages: 12 })).toEqual({
     chip: '✓ 本文読取済（12ページ）',
     notice: null,
@@ -73,11 +84,12 @@ it('separates uploaded from fully read and explains partial reads', () => {
     kind: 'pdf',
     read: 'partial',
     partialReason: 'pages',
-    pages: 120,
-    pagesRead: 30,
+    pages: 2400,
+    pagesRead: 2000,
   })
   expect(pages.chip).toBe('⚠ 一部のみ読取')
-  expect(pages.notice).toContain('全120ページのうち先頭30ページだけ')
+  expect(pages.notice).toContain('全2400ページのうち先頭2000ページだけ')
+  expect(pages.notice).not.toContain('48KB')
   expect(pages.notice).toContain('ファイルを分けて')
   const text = uploadedState('c.pdf', { kind: 'pdf', read: 'partial', partialReason: 'text', pages: 10, pagesRead: 9 })
   expect(text.notice).toContain('9ページ目の途中まで')
@@ -106,11 +118,13 @@ it('tells what went wrong and what to do next for every upload failure', () => {
     expect(msg).toContain('「x.pdf」')
   }
 })
-it('limits the total image size per message', () => {
+it('BOXP-1289: never refuses by the total size of the attachments, only by count', () => {
   const img = (mb: number) => ({ name: 'a.png', type: 'image/png', size: mb * 1024 * 1024 })
-  expect(attachmentValidation(img(2.5), [img(2.5)])).toBeNull()
-  expect(attachmentValidation(img(5), [img(2.5)])).toContain('合計 5.5 MiB')
-  expect(attachmentValidation(img(5), [{ type: 'text/plain', size: 5 * 1024 * 1024 }])).toBeNull()
+  const doc = (mb: number) => ({ name: 'a.txt', type: 'text/plain', size: mb * 1024 * 1024 })
+  expect(attachmentValidation(img(5), [img(2.5)])).toBeNull()
+  expect(attachmentValidation(img(30), Array(29).fill(img(30)))).toBeNull()
+  expect(attachmentValidation(doc(30), Array(29).fill(doc(30)))).toBeNull()
+  expect(attachmentValidation(img(1), Array(30).fill(img(1)))).toContain('30件まで')
 })
 it('confirms an unconfirmed request before sending attachments instead of rejecting', () => {
   expect(attachmentSubmitAction(true, false, true)).toBe('confirm-pending')

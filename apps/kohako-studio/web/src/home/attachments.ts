@@ -1,25 +1,24 @@
 /**
- * 添付の上限（BFF の attachment-limits.ts と同じ値。BOXP-677 の Lean モデルの境界表で両方を照合する）。
+ * 添付の上限（BFF の attachment-limits.ts と同じ値。BOXP-677 / BOXP-1289 の Lean モデルの境界表で両方を照合する）。
  * 表示は 2 進単位: 1 MiB = 1024 × 1024 バイト。
+ * BOXP-1289: 対応形式すべて 1 件 30 MiB・1 回 30 件。画像の合計・本文の合計では断らない（大きな画像は送る前に縮小する）。
  */
 export const MAX_ATTACHMENTS = 30
 export const MIB = 1024 * 1024
-export const PDF_MAX_BYTES = 30 * MIB
-export const OTHER_MAX_BYTES = 5 * MIB
-export const PDF_MAX_PAGES = 30
-/** 画像は 1 メッセージ合計 5.5 MiB（Hermes の要求上限 10MB に base64 で収まる値）。 */
-export const IMAGE_TOTAL = 5.5 * MIB
+export const FILE_MAX_BYTES = 30 * MIB
+/** 旧名（BOXP-677）。PDF の上限は全形式の上限と同じ。 */
+export const PDF_MAX_BYTES = FILE_MAX_BYTES
+export const PDF_MAX_PAGES = 2000
 const IMAGE = /^image\/(png|jpeg|webp|gif)$/
 const TEXT_NAME = /\.(txt|md|csv|json|log|yaml|yml|tsv)$/i
 export const isPdf = (file: Pick<File, 'type' | 'name'>) => file.type === 'application/pdf' || /\.pdf$/i.test(file.name)
+export const isImage = (file: Pick<File, 'type'>) => IMAGE.test(file.type)
 /** ファイルサイズの表示。上限と同じ 2 進単位（KiB / MiB）にそろえる。 */
 export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < MIB) return `${(bytes / 1024).toFixed(1)} KiB`
   return `${(Math.floor((bytes / MIB) * 10) / 10).toFixed(1)} MiB`
 }
-const limitText = (pdf: boolean) =>
-  pdf ? 'PDF は1件 30 MiB（31,457,280 バイト）まで' : '画像・テキストは1件 5 MiB（5,242,880 バイト）まで'
 /** アップロード時に送る Content-Type。拡張子だけ分かる PDF（スマホで型が空のとき）も PDF として送る。 */
 export function uploadContentType(file: Pick<File, 'type' | 'name'>): string {
   if (!file.type && isPdf(file)) return 'application/pdf'
@@ -27,22 +26,17 @@ export function uploadContentType(file: Pick<File, 'type' | 'name'>): string {
 }
 export function attachmentValidation(
   file: Pick<File, 'size' | 'type' | 'name'>,
-  current: { size: number; type: string }[],
+  current: readonly unknown[],
 ): string | null {
   if (current.length >= MAX_ATTACHMENTS)
     return '添付できるのは1回につき30件までです。送信してから残りを追加してください。'
   const pdf = isPdf(file)
-  if (!pdf && !IMAGE.test(file.type) && !/^text\//.test(file.type) && !TEXT_NAME.test(file.name))
+  if (!pdf && !isImage(file) && !/^text\//.test(file.type) && !TEXT_NAME.test(file.name))
     return `「${file.name}」は対応していないファイル形式です。PNG/JPEG/WebP/GIF・PDF・テキストに変換して添付してください。`
-  if (file.size > (pdf ? PDF_MAX_BYTES : OTHER_MAX_BYTES))
-    return `「${file.name}」（${formatFileSize(file.size)} = ${file.size.toLocaleString('en-US')} バイト）は大きすぎます。${limitText(pdf)}です。${
+  if (file.size > FILE_MAX_BYTES)
+    return `「${file.name}」（${formatFileSize(file.size)} = ${file.size.toLocaleString('en-US')} バイト）は大きすぎます。添付できるのは1件 30 MiB（31,457,280 バイト）までです。${
       pdf ? 'ページを分けるか圧縮して小さくしてから' : '小さくしてから'
     }添付し直してください。`
-  if (
-    IMAGE.test(file.type) &&
-    current.filter((x) => IMAGE.test(x.type)).reduce((n, x) => n + x.size, file.size) > IMAGE_TOTAL
-  )
-    return '画像の合計サイズが大きすぎます（1回の送信で合計 5.5 MiB まで）。画像を減らすか、分けて送ってください。'
   return null
 }
 
@@ -57,9 +51,9 @@ export type UploadResult = {
 /**
  * アップロード成功後のチップ表示。「受け取れた」と「本文を全部読めた」を分け、一部しか読めないときは注意文も返す。
  */
-export function uploadedState(name: string, r: UploadResult): { chip: string; notice: string | null } {
+export function uploadedState(name: string, r: UploadResult, reduced = false): { chip: string; notice: string | null } {
   const read = r.read ?? (r.truncated ? 'partial' : r.kind === 'image' ? 'none' : 'full')
-  if (read === 'none') return { chip: '✓ 添付済み', notice: null }
+  if (read === 'none') return { chip: reduced ? '✓ 添付済み（縮小）' : '✓ 添付済み', notice: null }
   if (read !== 'partial')
     return {
       chip: typeof r.pages === 'number' ? `✓ 本文読取済（${r.pages}ページ）` : '✓ 本文読取済',
@@ -69,11 +63,11 @@ export function uploadedState(name: string, r: UploadResult): { chip: string; no
     r.partialReason === 'pages' && typeof r.pages === 'number'
       ? `全${r.pages}ページのうち先頭${typeof r.pagesRead === 'number' ? r.pagesRead : PDF_MAX_PAGES}ページだけ`
       : typeof r.pages === 'number'
-        ? `全${r.pages}ページのうち${typeof r.pagesRead === 'number' ? `${r.pagesRead}ページ目の途中` : '途中'}まで（本文の上限 約48KB）`
-        : '途中まで（本文の上限 約48KB）'
+        ? `全${r.pages}ページのうち${typeof r.pagesRead === 'number' ? `${r.pagesRead}ページ目の途中` : '途中'}まで（本文の上限 30 MiB）`
+        : '途中まで（本文の上限 30 MiB）'
   return {
     chip: '⚠ 一部のみ読取',
-    notice: `「${name}」はアップロードできましたが、本文は${where}しか読めません。このまま送ると読んだ範囲だけで答えます。全体を読ませたい場合は、取り消してファイルを分けて（PDF は${PDF_MAX_PAGES}ページ・本文 約48KB ごと）送ってください。`,
+    notice: `「${name}」はアップロードできましたが、本文は${where}しか読めません。このまま送ると読んだ範囲だけで答えます。全体を読ませたい場合は、取り消してファイルを分けて（PDF は${PDF_MAX_PAGES}ページごと）送ってください。`,
   }
 }
 
@@ -89,7 +83,7 @@ export function attachmentProblem(status: number, data: Record<string, unknown> 
   if (status === 401 || status === 403)
     return `${f}を送れませんでした。ログインの有効期限が切れています。画面を再読み込みしてログインし直してから、追加し直してください。`
   if (error === 'too_large' || status === 413)
-    return `${f}は大きすぎて受け付けられませんでした。PDF は1件 30 MiB、画像・テキストは1件 5 MiB までです。小さくしてから追加し直してください。`
+    return `${f}は大きすぎて受け付けられませんでした。添付できるのは1件 30 MiB までです。小さくしてから追加し直してください。`
   if (error === 'unsupported_type' || status === 415)
     return `${f}は対応していない形式か、拡張子と中身が一致しません。PNG/JPEG/WebP/GIF・PDF・UTF-8 テキストとして保存し直して添付してください。`
   if (error === 'pdf_encrypted')
