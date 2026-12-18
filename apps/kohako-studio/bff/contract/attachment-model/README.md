@@ -16,13 +16,14 @@
 
 | 送信 | 31 件以上 | `400 too_many_attachments`。30 件以下は大きさの合計で断らない |
 | 同送 | 文書本文を短い順に並べ、残りの予算 ÷ 残りの件数と自分の長さの小さい方を配る（予算 40,000 バイト） | 残りは道具 `kohako_attachment_read` で読む |
+| 画像 | 受付順に、見せた枚数が 10 未満で見せた合計 + 自分が 5.5 MiB 以下の時だけ見せる（Hermes v1.0.0 は 1 回の入力の画像を 10 枚まで。11 枚以上は要求全体を 400） | 見せない画像は「今回は見ていない」と明示（送信は断らない） |
 
-証明している性質: 上限の並び（30 MiB < 31 MiB）、どの形式も同じ上限、受け付けた添付は上限内、`full` は本文・ページ上限内のときだけ、ページ上限超えは `full` にならない、画面の事前検査が通したものを BFF・中継がサイズで断らない、30 件以下の送信は大きさで断らない・31 件以上は件数超過、縮小後の画像（180 KiB）30 枚は一度に渡す画像の合計（5.5 MiB）に収まる、同送の配分は予算以下・各文書は自分の長さ以下・短い順で全部入るなら全文。
+証明している性質: 上限の並び（30 MiB < 31 MiB）、どの形式も同じ上限、受け付けた添付は上限内、`full` は本文・ページ上限内のときだけ、ページ上限超えは `full` にならない、画面の事前検査が通したものを BFF・中継がサイズで断らない、30 件以下の送信は大きさで断らない・31 件以上は件数超過、縮小後の画像（180 KiB）30 枚は一度に渡す画像の合計（5.5 MiB）に収まる、同送の配分は予算以下・各文書は自分の長さ以下・短い順で全部入るなら全文、AI に見せる画像は 10 枚以下・合計 5.5 MiB 以下、縮小済み（各 180 KiB 以下）なら受付順の先頭 10 枚をちょうど見せる（`pick_count_le` `pick_bytes_le` `pick_resized`）。
 
 ## 実装との対応
 
 - `bff/src/attachment-limits.ts` の `classifyUpload` が規則の実装。`bff/src/attachments.ts` の `upload` は事実（種類・サイズ・PDF の開封結果・ページ数・本文バイト数）を集めてこれを呼ぶ。
-- `bff/src/attachment-limits.test.ts` が `cases.jsonl`（1 件の境界 864 件）を `classifyUpload` に、配分の例 14 件を `allotText` に照合する。
+- `bff/src/attachment-limits.test.ts` が `cases.jsonl`（1 件の境界 864 件）を `classifyUpload` に、配分の例 14 件を `allotText` に、画像の例 12 件を `pickImages` に照合する。
 - `web/src/home/attachment-cases.jsonl` は `cases.jsonl` の写しで、`web/src/home/attachments.test.ts` が画面の事前検査（`attachmentValidation`）を `clientRejects` に照合する（web の Docker build には bff/ が入らないため写しを置く）。
 - `nginx.conf` の添付 route の `client_max_body_size 31m` がモデルの `proxyMax`。
 
