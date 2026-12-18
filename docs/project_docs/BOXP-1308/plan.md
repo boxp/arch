@@ -15,7 +15,7 @@ BOXP-1302 の隔離試作（Even AI から、いま止まっている 1 つの�
 
 ## 順序
 
-1. 仕様: Obsidian `Projects/kohako-even-g2/evenai-confirm-spec.md` に決まり L1〜L10・具体例 L-1〜L-16・配線するときの口を追記。
+1. 仕様: Obsidian `Projects/kohako-even-g2/evenai-confirm-spec.md` に決まり L1〜L11・具体例 L-1〜L-17・配線するときの口を追記（L11・L-17 は review 所見を受けて後から足した: 文面を返す前に届いた発言を番号に使わない）。
 2. モデル: Lean は変えない（1 つずつの操作での結果は同じ）。割り込み・重複・再起動は TLA+（`contract/evenai-confirm-tla/`）。
    期待値 `expected.tsv` は TLC の前に書く。
 3. 試験: 具体例から期待値を取る。門を壊した版で試験が落ちることを確かめる。

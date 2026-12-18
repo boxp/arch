@@ -1,8 +1,9 @@
 // BOXP-1302: Even AI（Custom Agent）から本人が対象を確かめてツール操作を承認する「声の確認」の門（隔離試作）。
 // 仕様: Obsidian の Projects/kohako-even-g2/evenai-confirm-spec.md（決まり 1〜14、仮の値 V1〜V6）。
 // Lean モデル: contract/evenai-confirm-model/。本番の BFF（server.ts・app.ts）には配線しない。既定は無効。
-// BOXP-1308: 本番の承認経路（非同期の approve・保存）へつなげる形にした（仕様の「本番の承認経路へのつなぎ」L1〜L10）。
+// BOXP-1308: 本番の承認経路（非同期の approve・保存）へつなげる形にした（仕様の「本番の承認経路へのつなぎ」L1〜L11）。
 // 門は 1 つで、家の代わりが 2 つ: 模擬の家（mock-home.ts）と、本番の部品へのつなぎ（home-link.ts）。
+// BOXP-1308 の review 所見: 確認の文面を返す前に届いた発言を番号に使わない（L11）。
 // 割り込み・重複・再起動のモデル: contract/evenai-confirm-tla/。
 // 門はモデル（コハコ）の外にある: 文面は Hermes の承認待ちの中身だけから作り、番号はモデルへ渡さない。
 import { createHash, randomInt } from 'node:crypto'
@@ -172,6 +173,9 @@ export function createEvenConfirmGate({
   let issued: Issued[] = []
   /** 有効な番号（メモリ）。再起動で消える＝再起動をまたいで有効なままにはならない（決まり 11）。 */
   let code: string | undefined
+  /** L11: 届いた順の番号。番号は、有効になった後に届いた発言にだけ使う。 */
+  let arrivals = 0
+  let codeSince = 0
 
   async function save() {
     try {
@@ -289,16 +293,19 @@ export function createEvenConfirmGate({
           return note(toHome())
         }
         code = fresh
+        codeSince = ++arrivals
         return note({ status: 'prompt', text: prompt(pending, fresh) })
       }),
 
     /** Even の発言 1 つ。forward なら呼ぶ側が今までどおり家へ送る。それ以外は text を Even への返事にする。 */
-    onUtterance: (text: string): Promise<OnUtteranceResult> =>
-      serial(async (): Promise<OnUtteranceResult> => {
+    onUtterance: (text: string): Promise<OnUtteranceResult> => {
+      const arrived = ++arrivals
+      return serial(async (): Promise<OnUtteranceResult> => {
         if (!on) return { status: 'forward' }
         const pending = await reconcile()
         const said = parseUtterance(text)
-        if (record?.state !== 'live' || !code || !pending) {
+        // L11: 番号が有効になる前（確認の文面を返す前）に届いて順番を待っていた発言は、番号が無い時と同じに扱う。
+        if (record?.state !== 'live' || !code || !pending || arrived < codeSince) {
           // 決まり 9: 有効な番号が無いとき、承認・拒否の形の発言は家へ送らない。
           return said ? note({ status: 'no_pending', text: CONFIRM_TEXT.noPending }) : { status: 'forward' }
         }
@@ -338,7 +345,8 @@ export function createEvenConfirmGate({
         return result === 'operation_running'
           ? note({ status: 'operation_running', text: CONFIRM_TEXT.operationRunning })
           : note({ status: 'failed', text: CONFIRM_TEXT.home })
-      }),
+      })
+    },
 
     /** 試験と照合用: スイッチと、今の承認待ちに対する番号の状態。 */
     snapshot: (): Promise<{ enabled: boolean; code: 'none' | 'dead' | `live${number}` }> =>

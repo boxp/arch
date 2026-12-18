@@ -1,6 +1,6 @@
 // BOXP-1302: Even AI からの「声の確認」の門（隔離試作）の単体試験。
 // 期待値は仕様（Obsidian の Projects/kohako-even-g2/evenai-confirm-spec.md）の決まりと具体例 1〜21 から取る。
-// BOXP-1308: 門を非同期（1 つずつ処理）にし、つなぎの決まり L5〜L8 の試験を足した。本番の部品とつないだ試験は connect.test.ts。
+// BOXP-1308: 門を非同期（1 つずつ処理）にし、つなぎの決まり L5〜L8・L11 の試験を足した。本番の部品とつないだ試験は connect.test.ts。
 // 依頼・実行内容はすべて架空。模擬の家はプロセスの中の関数で、通信しない。
 import { readdirSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
@@ -494,7 +494,7 @@ describe('具体例 20・21 と保存', () => {
   })
 })
 
-describe('つなぎの決まり L5〜L8（BOXP-1308。模擬の家で）', () => {
+describe('つなぎの決まり L5〜L8・L11（BOXP-1308。模擬の家で）', () => {
   it('L5: 番号を出した承認待ちが一度見えなくなり、また見えても、番号を出し直さない', async () => {
     const s = setup()
     await ask(s)
@@ -531,6 +531,29 @@ describe('つなぎの決まり L5〜L8（BOXP-1308。模擬の家で）', () =>
     expect(results.map((r) => r.status)).toEqual(['wrong', 'wrong', 'locked'])
     expect((await say(s, '承認 4821')).status).toBe('no_pending')
     expect(s.mock.log.approveCalls).toBe(0)
+  })
+  it('L11: 番号の保存を待つ間に届いた発言は、その番号に使わない（許可・拒否・誤りのどれにもならない）', async () => {
+    const s = setup()
+    const save = s.storage.save
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    s.storage.save = async (text: string) => {
+      await held
+      save(text)
+    }
+    // 確認の文面が返る前（番号の保存を待つ間）に、当てずっぽうの番号・違う番号・拒否・ふつうの発言が届く。
+    const asked = ask(s)
+    const early = [say(s, '承認 4821'), say(s, '承認 0001'), say(s, '拒否'), say(s, 'いま何時？')]
+    release()
+    expect((await asked).text).toContain('「承認 4821」')
+    expect((await Promise.all(early)).map((r) => r.status)).toEqual(['no_pending', 'no_pending', 'no_pending', 'busy'])
+    expect(s.mock.log).toMatchObject({ approveCalls: 0, onces: 0, denies: 0 })
+    // 誤りにも数えず、番号は有効なまま。文面が返った後の発言では許可できる。
+    expect((await s.gate.snapshot()).code).toBe('live0')
+    expect((await say(s, '承認 4821')).status).toBe('approved')
+    expect(s.mock.log).toMatchObject({ approveCalls: 1, onces: 1 })
   })
   it('L7: 2 つ前の番号とも同じにしない', async () => {
     const s = setup({ codes: ['4821', '7305', '4821', '1188'] })
