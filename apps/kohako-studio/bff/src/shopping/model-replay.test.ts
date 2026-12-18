@@ -1,4 +1,4 @@
-// BOXP-1296: 模擬店の「店の確認」と「注文の承認」の実装を、Lean のモデル
+// BOXP-1296（BOXP-1303 で台帳を非同期にした後も同じ並びで照合する）: 模擬店の「店の確認」と「注文の承認」の実装を、Lean のモデル
 // （contract/shopping-model/ShoppingModel.lean）が出した操作の並び（cases.txt.gz）と照合する。
 // 期待値はモデルの出力から取る。実装を読んで写さない。店・品・金額・宛先はすべて架空。
 import { readFileSync } from 'node:fs'
@@ -24,7 +24,7 @@ function setup() {
  * K=次の申込のあと切れる、E=11 分たつ、S=停止、O=停止を解く、Q=台帳の再起動、Y/Z=結果不明に「成立」/「不成立」。
  * 1 行: `並び 各操作の結果 店の確認 注文案 カート数 申込数 停止`。
  */
-function replay(seq: string) {
+async function replay(seq: string) {
   const s = setup()
   let ledger: ShoppingLedger = s.make()
   let terms = 0
@@ -32,13 +32,13 @@ function replay(seq: string) {
   const got: string[] = []
   for (const ev of seq.split('.')) {
     let r = 'ok'
-    if (ev.startsWith('C')) r = ledger.confirmStore({ stages: Number(ev.slice(1)) }).status
-    else if (ev === 'W') r = ledger.withdrawStore().status
-    else if (ev === 'D') r = ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 }).status
+    if (ev.startsWith('C')) r = (await ledger.confirmStore({ stages: Number(ev.slice(1)) })).status
+    else if (ev === 'W') r = (await ledger.withdrawStore()).status
+    else if (ev === 'D') r = (await ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 })).status
     else if (ev === 'A')
-      r = ledger.approve(TOILET_PAPER, ledger.approvalScreen(TOILET_PAPER)?.fingerprint ?? 'none').status
-    else if (ev === 'R') r = ledger.reject(TOILET_PAPER).status
-    else if (ev === 'X') r = ledger.commit(TOILET_PAPER).status
+      r = (await ledger.approve(TOILET_PAPER, ledger.approvalScreen(TOILET_PAPER)?.fingerprint ?? 'none')).status
+    else if (ev === 'R') r = (await ledger.reject(TOILET_PAPER)).status
+    else if (ev === 'X') r = (await ledger.commit(TOILET_PAPER)).status
     else if (ev === 'P') {
       shipping += 100
       s.store.control.setShipping(shipping)
@@ -51,7 +51,7 @@ function replay(seq: string) {
     else if (ev === 'S') ledger.stop()
     else if (ev === 'O') ledger.resume()
     else if (ev === 'Q') ledger = s.make()
-    else if (ev === 'Y' || ev === 'Z') r = ledger.resolveUnknown(TOILET_PAPER, ev === 'Y').status
+    else if (ev === 'Y' || ev === 'Z') r = (await ledger.resolveUnknown(TOILET_PAPER, ev === 'Y')).status
     else throw Error(`unknown event ${ev}`)
     got.push(r)
   }
@@ -66,7 +66,7 @@ function replay(seq: string) {
   ].join(' ')
 }
 
-it('モデルの並び（contract/shopping-model/cases.txt.gz）と結果・状態が一致する', () => {
+it('モデルの並び（contract/shopping-model/cases.txt.gz）と結果・状態が一致する', async () => {
   const lines = gunzipSync(readFileSync(new URL('../../contract/shopping-model/cases.txt.gz', import.meta.url)))
     .toString('utf8')
     .trim()
@@ -75,7 +75,7 @@ it('モデルの並び（contract/shopping-model/cases.txt.gz）と結果・状�
   const mismatches: string[] = []
   for (const line of lines) {
     const [seq, ...expected] = line.split(' ')
-    const actual = replay(seq)
+    const actual = await replay(seq)
     if (actual !== expected.join(' ')) mismatches.push(`${seq}\n  model: ${expected.join(' ')}\n  impl:  ${actual}`)
     if (mismatches.length >= 5) break
   }

@@ -57,6 +57,12 @@ exceptions:
     alternative: Babashka 本体の版は babashka/babashka (github-releases) を Renovate が追う。組の更新はその build 票で行う。
     review: armv7 build の手順を変えるとき、または上流が armv7 を正式に配布したとき。
 
+  - path: .github/workflows/test-kohako-shopping-clerk.yml
+    match: '^\s*FIREFOX_SHA256: '
+    reason: 注文係の試験 (BOXP-1303) で取得する Firefox ESR tarball の sha256。版の行 (FIREFOX_VERSION の 153.8.0esr) は esr 付きのため検査の pin 候補にならず、checksum の持ち主として見つからない。
+    alternative: 同じファイルの FIREFOX_VERSION を firefox-esr (custom.firefox-esr) として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
+    review: 版の行が検査の pin 候補として認識されるようになったとき。
+
   - path: tests/codex-workspace/tla-notify-redelivery-model/run-tlc.sh
     match: '^JAR_SHA256='
     reason: tla-lock-model の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い。

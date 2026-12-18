@@ -1,6 +1,22 @@
 // BOXP-1296: 買い物代行の検証用の模擬店（Projects/kohako-shopping-delegation/spec.md）。
 // 外へは接続しない。プロセスの中の関数だけで、規約ページ・商品ページ・カート・最終確認画面・申込を持つ。
 // 店名・ドメイン（.invalid）・品・金額・宛先・規約はすべて架空。試験から条件を変える口（control）を持つ。
+// BOXP-1303: 店の受け口（store-port.ts）の形にした。どの操作も待ち時間があり、試験から返事を止められる（holdNext）。
+// 規約に「禁止の段」の印は付けない（M7 の廃止）。
+import {
+  type CartLine,
+  type FinalScreen,
+  type ProductPage,
+  type ShopPort,
+  StoreDroppedError,
+  StoreNeedsOwnerError,
+  type StoreRefusal,
+  StoreRefusedError,
+  type TermsPage,
+} from './store-port.js'
+
+export type { CartLine, FinalScreen, StoreRefusal, TermsPage }
+export { StoreDroppedError, StoreNeedsOwnerError, StoreRefusedError }
 
 export const TOILET_PAPER = 'tp-12'
 export const MOCK_DOMAIN = 'mock-shop.invalid'
@@ -13,51 +29,18 @@ export const DEFAULT_TERMS = [
   '第4条 商品の価格は税込で表示します。',
 ].join('\n')
 
-/** カートの操作と注文を、自動の手段について明示して禁じる規約（架空）。 */
+/** カートの操作と注文を、自動の手段について明示して禁じる規約（架空）。読みは本人がする。 */
 export const PROHIBITING_TERMS = [
   '第1条 本規約は、架空の模擬店「模擬ストア」の利用条件を定めます。',
   '第2条 当店の許可なく、ロボット・ツールその他の自動の手段でカートを操作し、または注文することを禁止します。',
   '第3条 商品の価格は税込で表示します。',
 ].join('\n')
 
-export type StoreRefusal = '403' | 'captcha'
-
-/** 店に断られた（403・CAPTCHA）。避けて取りに行かない。 */
-export class StoreRefusedError extends Error {
-  constructor(readonly kind: StoreRefusal) {
-    super(`store refused: ${kind}`)
-  }
-}
-
-/** 申込のあと完了画面を返さずに切れた（結果不明）。 */
-export class StoreDroppedError extends Error {
-  constructor() {
-    super('store dropped after submit')
-  }
-}
-
-export type CartLine = { sku: string; name: string; qty: number; unitPrice: number }
-
-/** 最終確認画面から読める値。読めない項目は undefined。 */
-export type FinalScreen = {
-  seller?: { domain: string; seller: string }
-  lines?: CartLine[]
-  total?: number
-  currency?: 'JPY'
-  address?: { alias: string; hash: string }
-  conditions?: { payment: string; delivery: string; subscription: boolean; coupon: string | null }
-}
-
-export type TermsPage = {
-  url: string
-  text: string
-  /** M7: 模擬店の架空の規約に添えた「明示して禁じる段」の印。本物の店にはない。 */
-  prohibitedStages: number[]
-}
-
 type Product = { name: string; unitPrice: number; note: string }
 
-export type MockStoreOptions = { terms?: string; prohibitedStages?: number[]; strayLine?: boolean }
+type PortOp = Exclude<keyof ShopPort, 'domain'>
+
+export type MockStoreOptions = { terms?: string; strayLine?: boolean }
 
 export function createMockStore(opts: MockStoreOptions = {}) {
   const products = new Map<string, Product>([
@@ -66,18 +49,19 @@ export function createMockStore(opts: MockStoreOptions = {}) {
   ])
   const state = {
     terms: opts.terms ?? DEFAULT_TERMS,
-    prohibitedStages: opts.prohibitedStages ?? [],
     shipping: 300,
     discount: 0,
     seller: '模擬ストア',
     address: { alias: '自宅', hash: 'addr-hash-1' },
     subscription: false,
     refusing: null as StoreRefusal | null,
+    loginRequired: false,
     dropNext: false,
     hidden: new Set<keyof FinalScreen>(),
     cart: [] as { sku: string; qty: number }[],
   }
   if (opts.strayLine) state.cart.push({ sku: 'tissue-5', qty: 1 })
+  const holds = new Map<PortOp, () => Promise<void>>()
   const log = {
     /** 模擬店に届いた操作（page:terms・page:product・cart:read・cart:remove・cart:add・final:read・submit）。 */
     touches: [] as string[],
@@ -91,11 +75,21 @@ export function createMockStore(opts: MockStoreOptions = {}) {
     submitted: [] as { orderNo: string; card: string; idempotencyKey: string; total: number }[],
   }
 
-  function touch(what: string) {
+  /** 店の返事を待つ。試験が holdNext で止めていれば、release まで待つ。 */
+  async function reply(op: PortOp) {
+    const hold = holds.get(op)
+    if (hold) {
+      holds.delete(op)
+      await hold()
+    }
+  }
+
+  function touch(what: string, needsLogin = false) {
     if (state.refusing) {
       log.refusedTouches++
       throw new StoreRefusedError(state.refusing)
     }
+    if (needsLogin && state.loginRequired) throw new StoreNeedsOwnerError(what)
     log.touches.push(what)
   }
 
@@ -113,67 +107,73 @@ export function createMockStore(opts: MockStoreOptions = {}) {
     return lines().reduce((sum, l) => sum + l.qty * l.unitPrice, 0) + state.shipping - state.discount
   }
 
-  return {
+  const port: ShopPort = {
     domain: MOCK_DOMAIN,
-    pages: {
-      terms(): TermsPage {
-        touch('page:terms')
-        return { url: `https://${MOCK_DOMAIN}/terms`, text: state.terms, prohibitedStages: [...state.prohibitedStages] }
-      },
-      product(sku: string) {
-        touch('page:product')
-        const p = product(sku)
-        return { sku, name: p.name, unitPrice: p.unitPrice, note: p.note }
-      },
+    async readTerms(): Promise<TermsPage> {
+      await reply('readTerms')
+      touch('page:terms')
+      return { url: `https://${MOCK_DOMAIN}/terms`, text: state.terms }
     },
-    cart: {
-      contents(): CartLine[] {
-        touch('cart:read')
-        return lines()
-      },
-      add(sku: string, qty: number) {
-        touch('cart:add')
-        product(sku)
-        log.carts++
-        state.cart.push({ sku, qty })
-      },
-      /** sku と数が一致する行を 1 つ取り除く（無ければ何もしない）。 */
-      remove(sku: string, qty: number) {
-        touch('cart:remove')
-        const i = state.cart.findIndex((l) => l.sku === sku && l.qty === qty)
-        if (i >= 0) state.cart.splice(i, 1)
-      },
-      finalScreen(): FinalScreen {
-        touch('final:read')
-        const screen: FinalScreen = {
-          seller: { domain: MOCK_DOMAIN, seller: state.seller },
-          lines: lines(),
-          total: total(),
-          currency: 'JPY',
-          address: { ...state.address },
-          conditions: {
-            payment: '1 回限りのカード（偽 Link）',
-            delivery: '12/21 着（架空）',
-            subscription: state.subscription,
-            coupon: state.discount ? `値引き ${state.discount} 円` : null,
-          },
-        }
-        for (const k of state.hidden) delete screen[k]
-        return screen
-      },
-      submit(input: { card: string; idempotencyKey: string }): { orderNo: string } {
-        touch('submit')
-        log.submits++
-        const orderNo = `MOCK-${String(log.submits).padStart(4, '0')}`
-        log.submitted.push({ orderNo, card: input.card, idempotencyKey: input.idempotencyKey, total: total() })
-        state.cart = []
-        if (state.dropNext) {
-          state.dropNext = false
-          throw new StoreDroppedError()
-        }
-        return { orderNo }
-      },
+    async readProduct(sku: string): Promise<ProductPage> {
+      await reply('readProduct')
+      touch('page:product')
+      const p = product(sku)
+      return { sku, name: p.name, unitPrice: p.unitPrice, note: p.note }
     },
+    async cartContents(): Promise<CartLine[]> {
+      await reply('cartContents')
+      touch('cart:read', true)
+      return lines()
+    },
+    async addToCart(sku: string, qty: number) {
+      await reply('addToCart')
+      touch('cart:add', true)
+      product(sku)
+      log.carts++
+      state.cart.push({ sku, qty })
+    },
+    async removeLine(sku: string, qty: number) {
+      await reply('removeLine')
+      touch('cart:remove', true)
+      const i = state.cart.findIndex((l) => l.sku === sku && l.qty === qty)
+      if (i >= 0) state.cart.splice(i, 1)
+    },
+    async readFinalScreen(): Promise<FinalScreen> {
+      await reply('readFinalScreen')
+      touch('final:read', true)
+      const screen: FinalScreen = {
+        seller: { domain: MOCK_DOMAIN, seller: state.seller },
+        lines: lines(),
+        total: total(),
+        currency: 'JPY',
+        address: { ...state.address },
+        conditions: {
+          payment: '1 回限りのカード（偽 Link）',
+          delivery: '12/21 着（架空）',
+          subscription: state.subscription,
+          coupon: state.discount ? `値引き ${state.discount} 円` : null,
+        },
+      }
+      for (const k of state.hidden) delete screen[k]
+      return screen
+    },
+    async submitOnce(input: { card: string; idempotencyKey: string }): Promise<{ orderNo: string }> {
+      touch('submit', true)
+      log.submits++
+      const orderNo = `MOCK-${String(log.submits).padStart(4, '0')}`
+      log.submitted.push({ orderNo, card: input.card, idempotencyKey: input.idempotencyKey, total: total() })
+      state.cart = []
+      await reply('submitOnce')
+      if (state.dropNext) {
+        state.dropNext = false
+        throw new StoreDroppedError()
+      }
+      return { orderNo }
+    },
+  }
+
+  return {
+    ...port,
     /** 試験から模擬店の条件を変える口。台帳・注文係・コハコには渡さない。 */
     control: {
       setShipping: (yen: number) => {
@@ -207,11 +207,31 @@ export function createMockStore(opts: MockStoreOptions = {}) {
       refuse: (kind: StoreRefusal | null) => {
         state.refusing = kind
       },
+      /** カート・最終確認画面・申込がログイン画面になる（ログインが切れた）。 */
+      requireLogin: (on: boolean) => {
+        state.loginRequired = on
+      },
       dropAfterNextSubmit: () => {
         state.dropNext = true
       },
       hideFinalField: (field: keyof FinalScreen) => {
         state.hidden.add(field)
+      },
+      /** 次の op の返事を止める。reached は op が呼ばれたとき、release で返事を返す。 */
+      holdNext(op: PortOp) {
+        let release = () => {}
+        let reached = () => {}
+        const reachedP = new Promise<void>((r) => {
+          reached = r
+        })
+        const released = new Promise<void>((r) => {
+          release = r
+        })
+        holds.set(op, async () => {
+          reached()
+          await released
+        })
+        return { reached: reachedP, release: () => release() }
       },
     },
     log,

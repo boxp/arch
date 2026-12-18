@@ -1,0 +1,24 @@
+{
+  "name": "@boxp/kohako-shopping-clerk",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "TZ=UTC vitest run",
+    "check": "biome ci --error-on-warnings .",
+    "fix": "biome check --write ."
+  },
+  "dependencies": {
+    "puppeteer-core": "26.3.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "26.6.12",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

@@ -1,0 +1,83 @@
+name: Test Kohako Shopping Clerk
+
+# BOXP-1303: the browser order clerk (apps/kohako-studio/shopping-clerk/) driven against the local HTTP mock
+# store with Firefox 153.8.0esr (spec M9), and the TLA+ model of commit/resend (tla/ShoppingCommit.tla).
+# The mock store listens on 127.0.0.1 only; no real store is contacted. Not a required check yet.
+
+on:
+  pull_request:
+    paths:
+      - apps/kohako-studio/shopping-clerk/**
+      - apps/kohako-studio/bff/src/shopping/**
+      - .github/workflows/test-kohako-shopping-clerk.yml
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  clerk:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FIREFOX_VERSION: 153.8.0esr
+      FIREFOX_SHA256: a252c83e79b5520d452c6d49917c4ab3482ba9f35f856477b6c545efc5c493ac
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/kohako-studio/shopping-clerk/package-lock.json
+      - name: Install Firefox ESR (pinned)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          tmp="${RUNNER_TEMP}/firefox"
+          mkdir -p "${tmp}"
+          curl --retry 5 --retry-all-errors --connect-timeout 30 --max-time 300 -fsSL \
+            "https://ftp.mozilla.org/pub/firefox/releases/${FIREFOX_VERSION}/linux-x86_64/en-US/firefox-${FIREFOX_VERSION}.tar.xz" \
+            -o "${tmp}/firefox.tar.xz"
+          echo "${FIREFOX_SHA256}  ${tmp}/firefox.tar.xz" | sha256sum -c -
+          tar -xJf "${tmp}/firefox.tar.xz" -C "${tmp}"
+          rm "${tmp}/firefox.tar.xz"
+          "${tmp}/firefox/firefox" --version
+          echo "FIREFOX_BIN=${tmp}/firefox/firefox" >>"${GITHUB_ENV}"
+      - name: Install
+        timeout-minutes: 5
+        working-directory: apps/kohako-studio/shopping-clerk
+        run: npm ci
+      - name: Typecheck and lint
+        timeout-minutes: 3
+        working-directory: apps/kohako-studio/shopping-clerk
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          npm run check
+      - name: Test against the local mock store
+        timeout-minutes: 10
+        working-directory: apps/kohako-studio/shopping-clerk
+        run: npm test
+
+  tlc:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: Model-check ShoppingCommit.tla against expected.tsv
+        timeout-minutes: 10
+        working-directory: apps/kohako-studio/shopping-clerk/tla
+        run: |
+          set -euo pipefail
+          ./run-tlc.sh --fetch "${RUNNER_TEMP}/tla"
+          JAVA="${JAVA_HOME_17_X64:-${JAVA_HOME:-/usr}}/bin/java" TLA2TOOLS_JAR="${RUNNER_TEMP}/tla/tla2tools.jar" \
+            TLC_OUT="${RUNNER_TEMP}/tlc-out" ./run-tlc.sh

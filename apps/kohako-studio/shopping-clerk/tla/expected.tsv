@@ -1,0 +1,22 @@
+# BOXP-1303: TLC を動かす前に、仕様（決まり 19〜21・M9）とモデルを読んで書いた期待値。TLC の出力は写していない。
+# 版	性質	結果
+impl	AtMostOneSubmit	ok
+impl	NoPressAfterStop	ok
+impl	NoPressExpired	ok
+impl	NeverPlaced	violated
+no-lock	AtMostOneSubmit	ok
+no-lock	NoPressAfterStop	ok
+no-lock	NoPressExpired	ok
+no-lock	NeverPlaced	violated
+no-recheck	AtMostOneSubmit	ok
+no-recheck	NoPressAfterStop	violated
+no-recheck	NoPressExpired	violated
+no-recheck	NeverPlaced	violated
+no-lock-no-recheck	AtMostOneSubmit	violated
+no-lock-no-recheck	NoPressAfterStop	violated
+no-lock-no-recheck	NoPressExpired	violated
+no-lock-no-recheck	NeverPlaced	violated
+firefox-default	AtMostOneSubmit	violated
+firefox-default	NoPressAfterStop	ok
+firefox-default	NoPressExpired	ok
+firefox-default	NeverPlaced	violated
