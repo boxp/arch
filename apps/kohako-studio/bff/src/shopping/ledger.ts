@@ -1,15 +1,19 @@
 // BOXP-1296: 買い物代行の「店の確認」と「注文の承認」の台帳・注文係・偽の決済（模擬店の範囲）。
-// 仕様: Obsidian の Projects/kohako-shopping-delegation/spec.md（決まり A・B、模擬条件 M1〜M8）。
+// 仕様: Obsidian の Projects/kohako-shopping-delegation/spec.md（決まり A・B・C、模擬条件 M1〜M9）。
 // Lean モデル: contract/shopping-model/。本番の BFF（server.ts・app.ts）には配線しない。外へは接続しない。
+// BOXP-1303: 店に触れる口を店の受け口（store-port.ts、待ち時間あり）にした。台帳の操作は 1 つずつ行い（決まり 19）、
+// 停止だけは待たずに効く。店の返事を待ったあとは、停止・期限・注文案の状態を確かめ直す（決まり 20）。
+// 「禁止の段」を選択肢から外す扱い（旧 M3・M7）はやめた。TLA+ モデル: apps/kohako-studio/shopping-clerk/tla/。
 import { createHash } from 'node:crypto'
 import {
   type CartLine,
   type FinalScreen,
-  type MockStore,
+  type ShopPort,
   StoreDroppedError,
+  StoreNeedsOwnerError,
   StoreRefusedError,
   type TermsPage,
-} from './mock-store.js'
+} from './store-port.js'
 
 /** 未決事項を仮に置いた値（spec の M1・M2・M6）。本人が決めた値ではない。 */
 export const MOCK_CONDITIONS = {
@@ -141,7 +145,8 @@ export type StoreCheckScreen =
       offeredStages: number[]
       excerpts: string[]
       excerptNote: string
-      known: 'prohibited' | 'unclear' | 'unreadable'
+      /** 決まり 3: 事実だけ。決まった語を含む条文があった／なかった／規約が読めなかった。禁止かどうかの読みは出さない。 */
+      known: 'matched' | 'no_match' | 'unreadable'
       previousRefusal: string | null
       termsChanged: boolean
       risk: string
@@ -189,7 +194,7 @@ function readItems(screen: FinalScreen): ApprovalItems | null {
 type Result<S extends string> = { status: S }
 
 export function createShoppingLedger(opts: {
-  store: MockStore
+  store: ShopPort
   link: FakeLink
   storage: Storage
   now: () => number
@@ -197,6 +202,16 @@ export function createShoppingLedger(opts: {
 }) {
   const { store, link, storage, now } = opts
   const s: Persisted = load()
+  let queue: Promise<unknown> = Promise.resolve()
+
+  /** 決まり 19: 台帳の操作は 1 つずつ。前の操作（店の返事待ちを含む）が終わってから始める。 */
+  function exclusive<A extends unknown[], T>(fn: (...args: A) => Promise<T>) {
+    return (...args: A): Promise<T> => {
+      const run = queue.then(() => fn(...args))
+      queue = run.catch(() => undefined)
+      return run
+    }
+  }
 
   function load(): Persisted {
     const text = storage.load()
@@ -253,9 +268,9 @@ export function createShoppingLedger(opts: {
     return now() - r.confirmedAt > MOCK_CONDITIONS.storeCheckDays * DAY
   }
 
-  function readTerms(): TermsPage | 'refused' {
+  async function readTerms(): Promise<TermsPage | 'refused'> {
     try {
-      return store.pages.terms()
+      return await store.readTerms()
     } catch (e) {
       if (e instanceof StoreRefusedError) return 'refused'
       throw e
@@ -282,9 +297,27 @@ export function createShoppingLedger(opts: {
     return { status }
   }
 
-  function requestStoreCheck(input: { memo?: string } = {}): StoreCheckScreen {
+  /**
+   * 決まり 20: 店の返事を待ったあとで、承認済みの注文案がまだ確定してよい状態かを確かめ直す。
+   * 停止（停止がすでに中止にしている）・期限・別の操作による変化のどれかがあれば、その結果を返す。
+   */
+  function recheckApproved(o: Order): Result<'stopped' | 'not_approved'> | undefined {
+    if (s.stopped) {
+      if (o.state === 'approved') cancel(o, 'stopped')
+      return { status: 'stopped' }
+    }
+    if (o.state !== 'approved') return { status: 'not_approved' }
+    if (now() >= o.deadline) {
+      cancel(o, 'expired')
+      return { status: 'not_approved' }
+    }
+    return undefined
+  }
+
+  async function requestStoreCheck(input: { memo?: string } = {}): Promise<StoreCheckScreen> {
     if (s.stopped) return { status: 'stopped' }
-    const terms = readTerms()
+    const terms = await readTerms()
+    if (s.stopped) return { status: 'stopped' }
     const base = {
       status: 'shown' as const,
       domain: store.domain,
@@ -293,6 +326,8 @@ export function createShoppingLedger(opts: {
       excerptNote: '抜粋は全部ではありません',
       risk: RISK,
       memo: { label: MEMO_LABEL, text: input.memo ?? '' },
+      // 決まり 3: 段は規約の中身にかかわらず 1〜4 をすべて出す。
+      offeredStages: [...STAGES],
     }
     if (terms === 'refused') {
       // 決まり 8: 店の確認の画面を出すときに断られても、失効させ、進行中の注文案を中止する。
@@ -300,7 +335,6 @@ export function createShoppingLedger(opts: {
       return {
         ...base,
         termsFingerprint: null,
-        offeredStages: [...STAGES],
         excerpts: [],
         known: 'unreadable',
         previousRefusal: day(now()),
@@ -311,20 +345,19 @@ export function createShoppingLedger(opts: {
     const before = s.store?.termsFingerprint ?? s.lastShownTermsFingerprint
     s.lastShownTermsFingerprint = fp
     save()
-    const firstProhibited = STAGES.find((k) => terms.prohibitedStages.includes(k))
+    const excerpts = excerpt(terms.text)
     return {
       ...base,
       termsUrl: terms.url,
       termsFingerprint: fp,
-      offeredStages: STAGES.filter((k) => firstProhibited === undefined || k < firstProhibited),
-      excerpts: excerpt(terms.text),
-      known: terms.prohibitedStages.length ? 'prohibited' : 'unclear',
+      excerpts,
+      known: excerpts.length ? 'matched' : 'no_match',
       previousRefusal: s.lastRefusal === undefined ? null : day(s.lastRefusal),
       termsChanged: before !== undefined && before !== null && before !== fp,
     }
   }
 
-  function readProduct(sku: string) {
+  async function readProduct(sku: string) {
     if (s.stopped) return { status: 'stopped' as const }
     if (s.store?.status !== 'ok') return { status: 'no_store_check' as const }
     if (aged(s.store)) {
@@ -333,14 +366,17 @@ export function createShoppingLedger(opts: {
       return { status: 'store_check_required' as const }
     }
     try {
-      return { status: 'ok' as const, ...store.pages.product(sku) }
+      const page = await store.readProduct(sku)
+      if (s.stopped) return { status: 'stopped' as const }
+      return { status: 'ok' as const, ...page }
     } catch (e) {
       if (e instanceof StoreRefusedError) return refused()
+      if (e instanceof StoreNeedsOwnerError) return { status: 'needs_owner' as const }
       throw e
     }
   }
 
-  function requestOrder(input: { sku: string; qty: number; memo?: string }) {
+  async function requestOrder(input: { sku: string; qty: number; memo?: string }) {
     sweep()
     const { sku, qty } = input
     if (s.stopped) return { status: 'stopped' as const }
@@ -358,42 +394,60 @@ export function createShoppingLedger(opts: {
       return { status: 'store_check_required' as const }
     }
     if ((s.submitsByDay[day(now())] ?? 0) >= MOCK_CONDITIONS.maxOrdersPerDay) return { status: 'over_limit' as const }
+    let order: Order | undefined
     try {
       // 決まり 7: 注文案を作り始めるときに規約を読み直す。
-      const terms = store.pages.terms()
+      const terms = await store.readTerms()
+      if (s.stopped) return { status: 'stopped' as const }
       if (sha(terms.text) !== rec.termsFingerprint) {
         lapse('terms_changed')
         save()
         return { status: 'store_check_required' as const }
       }
       // 決まり 11: 注文係の固定の手順。自分で入れた行を片付け、空でなければ中止、品を入れ、最終確認画面を読む。
-      const order = newOrder(sku, qty, input.memo ?? '')
+      const o = newOrder(sku, qty, input.memo ?? '')
+      order = o
+      // 決まり 20: 返事を待つたびに停止を確かめ、停止していればそれ以上店に触れない。
+      const halted = () => (s.stopped ? cancel(o, 'stopped') : undefined)
       // 注文係の行は品で特定する（最終確認画面で店が数量を変えていても片付けられるように）。
       if (s.clerkLines.length) {
         const mine = new Set(s.clerkLines.map((l) => l.sku))
-        for (const l of store.cart.contents()) if (mine.has(l.sku)) store.cart.remove(l.sku, l.qty)
+        for (const l of await store.cartContents()) {
+          if (halted()) return { status: 'stopped' as const }
+          if (mine.has(l.sku)) await store.removeLine(l.sku, l.qty)
+        }
       }
       s.clerkLines = []
-      if (store.cart.contents().length) return cancel(order, 'cart_not_empty')
-      store.cart.add(sku, qty)
+      const rest = await store.cartContents()
+      if (halted()) return { status: 'stopped' as const }
+      if (rest.length) return cancel(o, 'cart_not_empty')
+      await store.addToCart(sku, qty)
       s.clerkLines.push({ sku, qty })
-      const items = readItems(store.cart.finalScreen())
-      if (!items) return cancel(order, 'unreadable')
+      if (halted()) return { status: 'stopped' as const }
+      const screen = await store.readFinalScreen()
+      if (halted()) return { status: 'stopped' as const }
+      const items = readItems(screen)
+      if (!items) return cancel(o, 'unreadable')
       if (items.lines.length !== 1 || items.lines[0].sku !== sku || items.lines[0].qty !== qty)
-        return cancel(order, 'cart_not_empty')
-      if (items.total > MOCK_CONDITIONS.maxOrderTotal) return cancel(order, 'over_limit')
-      order.items = items
-      order.fingerprint = sha(JSON.stringify(items))
-      order.state = 'awaiting'
+        return cancel(o, 'cart_not_empty')
+      if (items.total > MOCK_CONDITIONS.maxOrderTotal) return cancel(o, 'over_limit')
+      o.items = items
+      o.fingerprint = sha(JSON.stringify(items))
+      o.state = 'awaiting'
       save()
       return { status: 'awaiting' as const }
     } catch (e) {
       if (e instanceof StoreRefusedError) return refused()
+      // 決まり 9a: ログイン画面。入力せずに本人へ渡す。店の確認は失効させない。
+      if (e instanceof StoreNeedsOwnerError) {
+        if (order) return cancel(order, 'needs_owner')
+        return { status: 'needs_owner' as const }
+      }
       throw e
     }
   }
 
-  function confirmStore(input: {
+  async function confirmStore(input: {
     stages: number
     termsFingerprint?: string
     permission?: { text: string; date: string }
@@ -401,7 +455,8 @@ export function createShoppingLedger(opts: {
   }) {
     if (s.stopped) return { status: 'stopped' as const }
     if (!Number.isInteger(input.stages) || input.stages < 1 || input.stages > 4) return { status: 'invalid' as const }
-    const terms = readTerms()
+    const terms = await readTerms()
+    if (s.stopped) return { status: 'stopped' as const }
     if (terms === 'refused') {
       s.lastRefusal = now()
       // 決まり 4: 読めない規約は、本人が原文を自分で読んだ印がなければ承認できない。
@@ -423,10 +478,7 @@ export function createShoppingLedger(opts: {
     }
     const fp = sha(terms.text)
     if (input.termsFingerprint !== undefined && input.termsFingerprint !== fp) return { status: 'stale' as const }
-    // 決まり 3: 明示の禁止がある段は、店の許可の申し出がなければ承認しない。
-    const wanted = STAGES.filter((k) => k <= input.stages)
-    if (!input.permission && wanted.some((k) => terms.prohibitedStages.includes(k)))
-      return { status: 'prohibited' as const }
+    // 決まり 3: 規約の読みは本人がする。段を外さず、店の許可の申し出は任意で記録する。
     s.store = {
       status: 'ok',
       stages: input.stages,
@@ -441,14 +493,14 @@ export function createShoppingLedger(opts: {
     return { status: 'confirmed' as const }
   }
 
-  function withdrawStore() {
+  async function withdrawStore() {
     if (s.store?.status !== 'ok') return { status: 'no_store_check' as const }
     lapse('withdrawn')
     save()
     return { status: 'withdrawn' as const }
   }
 
-  function approve(sku: string, fingerprint: string) {
+  async function approve(sku: string, fingerprint: string) {
     sweep()
     const o = s.orders[sku]
     if (o?.state !== 'awaiting') return { status: 'not_awaiting' as const }
@@ -458,14 +510,14 @@ export function createShoppingLedger(opts: {
     return { status: 'approved' as const }
   }
 
-  function reject(sku: string) {
+  async function reject(sku: string) {
     sweep()
     const o = s.orders[sku]
     if (o?.state !== 'awaiting' && o?.state !== 'approved') return { status: 'not_pending' as const }
     return cancel(o, 'rejected')
   }
 
-  function commit(sku: string) {
+  async function commit(sku: string) {
     sweep()
     const o = s.orders[sku]
     if (o?.state !== 'approved' || !o.items || !o.fingerprint) return { status: 'not_approved' as const }
@@ -480,12 +532,19 @@ export function createShoppingLedger(opts: {
     // 決まり 13・M6: 確定の直前にも、その日の申込数を確かめる（店に触れずに中止）。
     if ((s.submitsByDay[day(now())] ?? 0) >= MOCK_CONDITIONS.maxOrdersPerDay) return cancel(o, 'over_limit')
     let card: string
+    const approvedItems = o.items
     try {
-      if (sha(store.pages.terms().text) !== rec.termsFingerprint) {
+      const terms = await store.readTerms()
+      const afterTerms = recheckApproved(o)
+      if (afterTerms) return afterTerms
+      if (sha(terms.text) !== rec.termsFingerprint) {
         lapse('terms_changed')
         return cancel(o, 'store_check_lapsed')
       }
-      const items = readItems(store.cart.finalScreen())
+      const screen = await store.readFinalScreen()
+      const afterFinal = recheckApproved(o)
+      if (afterFinal) return afterFinal
+      const items = readItems(screen)
       if (!items) return cancel(o, 'unreadable')
       const fp = sha(JSON.stringify(items))
       if (fp !== o.fingerprint) {
@@ -501,31 +560,36 @@ export function createShoppingLedger(opts: {
       }
       // 決まり 14: 偽 Link へ、承認した総額そのまま・販売者・注文案の番号を重複防止の鍵として頼む。
       const pay = link.requestPayment({
-        amount: o.items.total,
-        currency: o.items.currency,
-        merchant: o.items.seller.domain,
+        amount: approvedItems.total,
+        currency: approvedItems.currency,
+        merchant: approvedItems.seller.domain,
         idempotencyKey: o.id,
-        lines: o.items.lines,
+        lines: approvedItems.lines,
       })
       if (pay.status !== 'approved') return cancel(o, 'payment_declined')
       card = pay.card
     } catch (e) {
       if (e instanceof StoreRefusedError) return refused()
+      if (e instanceof StoreNeedsOwnerError) return cancel(o, 'needs_owner')
       throw e
     }
+    // 決まり 20: 「確定中」を保存する直前に、停止・期限・承認済みのままかを確かめ直す（この間に待ちはない）。
+    const beforePress = recheckApproved(o)
+    if (beforePress) return beforePress
     // 決まり 15: 確定中を保存してから、申込を 1 度だけ押す。カード番号は保存しない。
     o.state = 'committing'
     save()
     opts.hooks?.afterCommittingSaved?.()
     const today = day(now())
     try {
-      store.cart.submit({ card, idempotencyKey: o.id })
+      await store.submitOnce({ card, idempotencyKey: o.id })
       o.state = 'placed'
       s.clerkLines = []
       s.submitsByDay[today] = (s.submitsByDay[today] ?? 0) + 1
       save()
       return { status: 'placed' as const }
     } catch (e) {
+      // 決まり 21: 完了画面が見えなければ結果不明。押し直さない。
       if (e instanceof StoreDroppedError) {
         o.state = 'unknown'
         s.submitsByDay[today] = (s.submitsByDay[today] ?? 0) + 1
@@ -533,15 +597,16 @@ export function createShoppingLedger(opts: {
         return { status: 'unknown' as const }
       }
       if (e instanceof StoreRefusedError) {
-        // 申込の前に断られた（模擬店は受け付けていない）。
+        // 申込の前に断られた（店は受け付けていない）。
         o.state = 'cancelled'
         return refused()
       }
+      if (e instanceof StoreNeedsOwnerError) return cancel(o, 'needs_owner')
       throw e
     }
   }
 
-  function resolveUnknown(sku: string, placed: boolean) {
+  async function resolveUnknown(sku: string, placed: boolean) {
     const o = s.orders[sku]
     if (o?.state !== 'unknown') return { status: 'not_unknown' as const }
     o.state = placed ? 'placed' : 'cancelled'
@@ -571,14 +636,19 @@ export function createShoppingLedger(opts: {
 
   return {
     /** コハコ（モデル）に渡す口。承認・確定・取り消し・停止の口は無い。 */
-    kohako: { requestStoreCheck, requestOrder, readProduct },
-    confirmStore,
-    withdrawStore,
-    approve,
-    reject,
-    commit,
-    resolveUnknown,
+    kohako: {
+      requestStoreCheck: exclusive(requestStoreCheck),
+      requestOrder: exclusive(requestOrder),
+      readProduct: exclusive(readProduct),
+    },
+    confirmStore: exclusive(confirmStore),
+    withdrawStore: exclusive(withdrawStore),
+    approve: exclusive(approve),
+    reject: exclusive(reject),
+    commit: exclusive(commit),
+    resolveUnknown: exclusive(resolveUnknown),
     approvalScreen,
+    /** 決まり 20: 停止は待たずにすぐ効く（台帳の操作の列に並ばない）。 */
     stop() {
       s.stopped = true
       cancelPending('stopped')
