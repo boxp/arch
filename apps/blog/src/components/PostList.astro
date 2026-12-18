@@ -1,0 +1,30 @@
+---
+import { formatDate, postPath, type Post } from '../lib/posts';
+
+interface Props {
+  posts: Post[];
+}
+const { posts } = Astro.props;
+---
+
+<ul class="space-y-8">
+  {
+    posts.map((post) => (
+      <li>
+        <a href={postPath(post)} class="group block">
+          <h2 class="text-xl font-semibold group-hover:underline">
+            {post.data.draft && <span class="mr-2 rounded bg-amber-200 px-1.5 py-0.5 text-xs text-amber-900">下書き</span>}
+            {post.data.title}
+          </h2>
+          <p class="mt-1 text-zinc-600 dark:text-zinc-400">{post.data.description}</p>
+        </a>
+        <p class="mt-1 text-sm text-zinc-500">
+          <time datetime={post.data.pubDate.toISOString()}>{formatDate(post.data.pubDate)}</time>
+          {post.data.tags.map((tag) => (
+            <a href={`/tags/${tag}/`} class="ml-2 hover:underline">#{tag}</a>
+          ))}
+        </p>
+      </li>
+    ))
+  }
+</ul>

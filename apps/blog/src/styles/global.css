@@ -1,0 +1,29 @@
+@import 'tailwindcss';
+@plugin '@tailwindcss/typography';
+
+@custom-variant dark (@media (prefers-color-scheme: dark));
+
+:root {
+  color-scheme: light dark;
+}
+
+/* Shiki の 2 テーマ（github-light / github-dark）を OS の配色で切り替える。 */
+@media (prefers-color-scheme: dark) {
+  .astro-code,
+  .astro-code span {
+    color: var(--shiki-dark) !important;
+    background-color: var(--shiki-dark-bg) !important;
+  }
+}
+
+.prose pre.astro-code {
+  padding: 1rem;
+  border-radius: 0.5rem;
+}
+
+/* Mermaid の図（scripts は components/Mermaid.astro）。 */
+.mermaid-figure svg {
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
