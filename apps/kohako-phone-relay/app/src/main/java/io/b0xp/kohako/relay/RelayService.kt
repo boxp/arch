@@ -97,11 +97,14 @@ class RelayService : Service() {
     private fun handle(client: RelayClient, actions: Actions, d: JSONObject) {
         val id = d.optString("id")
         if (!ID.matches(id)) return
-        val body = when (val decision = RelayCore.decide(settings.stopped, d)) {
-            is Decision.Refuse -> RelayCore.refusedBody(decision.reason)
-            // 実行に失敗したら何も返さない（家では結果不明になる。やり直さない）。
-            is Decision.Execute -> runCatching { actions.run(decision.command) }.getOrNull() ?: return
-        }
+        // 停止の確認から実行までを停止と同じ錠の中で行う（確認の後に押された「止める」はこの実行の後に効く）。
+        val body = gate.checkAndRun({ settings.stopped }) { stopped ->
+            when (val decision = RelayCore.decide(stopped, d)) {
+                is Decision.Refuse -> RelayCore.refusedBody(decision.reason)
+                // 実行に失敗したら何も返さない（家では結果不明になる。やり直さない）。
+                is Decision.Execute -> runCatching { actions.run(decision.command) }.getOrNull()
+            }
+        } ?: return
         client.post("result/$id", body)
         show("最後の依頼: ${d.optString("verb")}")
     }
@@ -140,13 +143,16 @@ class RelayService : Service() {
         private const val ONGOING = 1
         private val ID = Regex("^[A-Za-z0-9-]{8,64}$")
 
+        /** 端末の停止と実行判定の錠（プロセスで 1 つ。停止はどの画面・通知から押しても同じ錠を通る）。 */
+        private val gate = StopGate()
+
         @Volatile var state: String = "止めています"
             private set
 
         /** 端末の停止。家が落ちていても圏外でも効く（端末の中だけで決まる）。家への知らせは届けばでよい。 */
         fun stopLocally(context: Context) {
             val settings = Settings(context)
-            settings.stopped = true
+            gate.stop { settings.stopped = true }
             state = "止めています"
             context.stopService(Intent(context, RelayService::class.java))
             if (settings.registered && settings.ready()) {

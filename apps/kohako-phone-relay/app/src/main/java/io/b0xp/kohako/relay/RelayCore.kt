@@ -105,3 +105,16 @@ object RelayCore {
             .put("freeGb", s.freeGb),
     )
 }
+
+/**
+ * 端末の停止と「停止の確認＋実行」を重ねないための錠（仕様「中継アプリ」2）。
+ * 停止は判定と実行の最中には書き込まれず、その実行が終わってから効く。止めた後に始まる判定は必ず停止を見る。
+ */
+class StopGate {
+    private val lock = Any()
+
+    fun stop(set: () -> Unit) = synchronized(lock) { set() }
+
+    fun <T> checkAndRun(isStopped: () -> Boolean, body: (stopped: Boolean) -> T): T =
+        synchronized(lock) { body(isStopped()) }
+}
