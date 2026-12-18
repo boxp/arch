@@ -1,0 +1,28 @@
+---
+// BOXP-1297: 記事内の ```mermaid ブロック（Shiki の対象外で <pre><code class="language-mermaid"> のまま出る）を
+// ページ上で SVG に描く。mermaid は自前のバンドルから遅延読み込みし、外部 CDN は使わない。
+// 描けなかったときや JavaScript が無いときは元のコードがそのまま見える。
+---
+
+<script>
+  const blocks = document.querySelectorAll<HTMLElement>('pre > code.language-mermaid');
+  if (blocks.length > 0) {
+    const { default: mermaid } = await import('mermaid');
+    const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default' });
+    let i = 0;
+    for (const code of blocks) {
+      const pre = code.parentElement as HTMLPreElement;
+      const source = code.textContent ?? '';
+      try {
+        const { svg } = await mermaid.render(`mermaid-${i++}`, source);
+        const figure = document.createElement('figure');
+        figure.className = 'mermaid-figure not-prose my-6';
+        figure.innerHTML = svg;
+        pre.replaceWith(figure);
+      } catch (err) {
+        console.error('mermaid render failed', err);
+      }
+    }
+  }
+</script>

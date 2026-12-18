@@ -1,0 +1,17 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+// Pagefind の索引と UI はビルド後に `pagefind --site dist` が dist/pagefind/ に作る（astro dev では動かない）。
+---
+
+<BaseLayout title="検索">
+  <h1 class="mb-6 text-2xl font-bold">検索</h1>
+  <link href="/pagefind/pagefind-ui.css" rel="stylesheet" />
+  <div id="search"></div>
+  <script is:inline src="/pagefind/pagefind-ui.js"></script>
+  <script is:inline>
+    window.addEventListener('DOMContentLoaded', () => {
+      // eslint-disable-next-line no-undef
+      new PagefindUI({ element: '#search', showSubResults: true, showImages: false });
+    });
+  </script>
+</BaseLayout>

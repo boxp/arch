@@ -648,7 +648,7 @@
     // peerDependencies typescript "^5.0.0 || ^6.0.0" で TS7 を受けず lock 更新も失敗する
     // (arch#13832)。TS 6.x までは通常どおり追従する。
     {
-      matchFileNames: ["apps/portfolio/package.json"],
+      matchFileNames: ["apps/portfolio/package.json", "apps/blog/package.json"],
       matchPackageNames: ["typescript"],
       allowedVersions: "<7.0.0",
     },

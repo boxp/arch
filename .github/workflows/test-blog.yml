@@ -1,0 +1,86 @@
+name: Test blog
+
+# BOXP-1297: apps/blog（blog.b0xp.io の Astro サイト）の通常 CI。secret は使わず、配備もしない。
+# - Obsidian 取り込み（scripts/import-post.bb）の検査（仕様 Projects/blog-b0xp-io/spec.md 3 章の例）
+# - production 設定のビルド（astro check 込み）と、下書きが一切出ないことの検査
+# - stage 設定のビルドと、noindex・下書きの表示の検査、ブラウザでの Mermaid / Shiki / MDX / Pagefind の動作確認
+# 配備は手動の deploy-blog-stage.yml（main 上の定義だけ、Cloudflare Access の内側の stage のみ）。
+on:
+  pull_request:
+    paths:
+      - 'apps/blog/**'
+      - '.github/workflows/test-blog.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/blog/**'
+      - '.github/workflows/test-blog.yml'
+
+permissions: {}
+
+concurrency:
+  group: test-blog-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      BABASHKA_VERSION: 1.13.230
+    defaults:
+      run:
+        working-directory: apps/blog
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Babashka
+        working-directory: .
+        run: |
+          set -eux
+          tmp="$(mktemp -d)"
+          curl --retry 5 --retry-all-errors --connect-timeout 30 --max-time 300 -fsSL \
+            "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz" \
+            -o "${tmp}/bb.tar.gz"
+          tar -xzf "${tmp}/bb.tar.gz" -C "${tmp}"
+          sudo install -m 0755 "$(find "${tmp}" -type f -name bb | head -n 1)" /usr/local/bin/bb
+
+      - name: Test the Obsidian importer
+        run: bb test/import-post-test.bb
+
+      - name: Shellcheck
+        run: shellcheck scripts/check-dist.sh scripts/check-access.sh
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/blog/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build (production settings) and check that no draft is published
+        run: |
+          npm run build
+          scripts/check-dist.sh production
+
+      - name: Build (stage settings) and check stage output
+        run: |
+          npm run build:stage
+          scripts/check-dist.sh stage
+
+      - name: Browser smoke test on the stage build
+        run: |
+          set -euo pipefail
+          npx astro preview --port 4321 > "${RUNNER_TEMP}/preview.log" 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -fsS -o /dev/null http://localhost:4321/ && break
+            sleep 1
+          done
+          mkdir -p "${RUNNER_TEMP}/shots"
+          BASE_URL=http://localhost:4321 CHROME_PATH="$(command -v google-chrome)" node test/browser-smoke.mjs "${RUNNER_TEMP}/shots"
