@@ -6,6 +6,11 @@
 export type HomeApproval = {
   requestId: string
   approvalId: string
+  /**
+   * 承認待ちの同一性（BOXP-1308 L5）。家 BFF が再起動しても変わらない（本番では Hermes の run id・承認 id・generation）。
+   * 分からなければ undefined（番号を出さない）。approvalId は再起動で作り直されるので、結び付けには使わない。
+   */
+  key: string | undefined
   /** 依頼の出どころ。門が扱うのは evenai だけ。 */
   origin: 'evenai' | 'home' | 'g2'
   /** Hermes が承認を求めた理由。 */
@@ -89,12 +94,13 @@ export function createMockHome({ now }: { now: () => number }) {
     log,
     control: {
       /** Even の依頼が承認を求める。すでに承認待ちがあれば起きない（undefined）。 */
-      raise(over: Partial<Omit<HomeApproval, 'origin' | 'approvalId'>> = {}): HomeApproval | undefined {
+      raise(over: Partial<Omit<HomeApproval, 'origin' | 'approvalId' | 'key'>> = {}): HomeApproval | undefined {
         if (state.pending) return undefined
         const n = ++state.seq
         state.pending = {
           requestId: `evenai-${String(n).padStart(32, '0')}`,
           approvalId: n.toString(16).padStart(16, '0'),
+          key: `mock-${n}`,
           origin: 'evenai',
           description: 'Task Board の変更',
           command: 'bb task-board.bb move BOXP-1 Ready',

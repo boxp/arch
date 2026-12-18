@@ -1,9 +1,12 @@
 // BOXP-1302: Even AI（Custom Agent）から本人が対象を確かめてツール操作を承認する「声の確認」の門（隔離試作）。
 // 仕様: Obsidian の Projects/kohako-even-g2/evenai-confirm-spec.md（決まり 1〜14、仮の値 V1〜V6）。
 // Lean モデル: contract/evenai-confirm-model/。本番の BFF（server.ts・app.ts）には配線しない。既定は無効。
+// BOXP-1308: 本番の承認経路（非同期の approve・保存）へつなげる形にした（仕様の「本番の承認経路へのつなぎ」L1〜L10）。
+// 門は 1 つで、家の代わりが 2 つ: 模擬の家（mock-home.ts）と、本番の部品へのつなぎ（home-link.ts）。
+// 割り込み・重複・再起動のモデル: contract/evenai-confirm-tla/。
 // 門はモデル（コハコ）の外にある: 文面は Hermes の承認待ちの中身だけから作り、番号はモデルへ渡さない。
 import { createHash, randomInt } from 'node:crypto'
-import type { Home, HomeApproval } from './mock-home.js'
+import type { ApproveResult, HomeApproval } from './mock-home.js'
 
 /** 未決事項を仮に置いた値（spec の V1〜V4）。本人が決めた値ではない。 */
 export const CONFIRM_CONDITIONS = {
@@ -12,8 +15,10 @@ export const CONFIRM_CONDITIONS = {
   maxWrong: 3,
   maxCommandChars: 120,
   maxDescriptionChars: 60,
-  /** 直前と同じ番号が出たときに引き直す回数の上限（最初の 1 回を含む）。 */
+  /** 覚えている番号と同じ番号が出たときに引き直す回数の上限（最初の 1 回を含む）。 */
   codeDraws: 4,
+  /** 出した番号と、番号を出した承認待ちを覚える長さ（L5・L7、仮の値 V7）。 */
+  rememberSeconds: 86_400,
 } as const
 
 /** Even へ返す固定の文。home は今の adapter の承認待ちの文と同じ。 */
@@ -24,7 +29,17 @@ export const CONFIRM_TEXT = {
   operationRunning: '別の操作の実行中です。終わってから家の画面（kohako-home）で確認してください。',
 } as const
 
-export type Storage = { load(): string | undefined; save(text: string): void }
+/** 門の記録の置き場。本番はファイル（非同期）、試験はメモリ（同期）。 */
+export type Storage = {
+  load(): string | undefined | Promise<string | undefined>
+  save(text: string): void | Promise<void>
+}
+
+/** 門が家に頼めること（決まり 12・L2）: 今の承認待ちを見ることと、家の画面と同じ approve だけ。 */
+export type GateHome = {
+  evenPending(): HomeApproval | undefined
+  approve(requestId: string, approvalId: string, choice: 'once' | 'deny'): ApproveResult | Promise<ApproveResult>
+}
 
 export function memoryStorage(): Storage & { text: string | undefined; failSaves: boolean } {
   const s = {
@@ -74,6 +89,7 @@ function prompt(a: Pick<HomeApproval, 'description' | 'command'>, code: string) 
 function showable(a: HomeApproval, now: number) {
   return (
     a.origin === 'evenai' &&
+    a.key !== undefined &&
     a.fullyShown &&
     a.choices.includes('once') &&
     a.command.length >= 1 &&
@@ -86,30 +102,41 @@ function showable(a: HomeApproval, now: number) {
   )
 }
 
-/** 保存する記録。番号そのものは入れない（決まり 6）。 */
+/**
+ * 保存する記録。承認待ちは key（再起動をまたいで変わらない同一性。L5）で結ぶ。家 BFF の approvalId は再起動で
+ * 作り直されるので入れない。
+ */
 type Rec = {
   requestId: string
-  approvalId: string
+  key: string
   fingerprint: string
   state: 'live' | 'dead'
   wrong: number
   expiresAt: number
 }
+/** 出した番号と、その番号を出した承認待ち（L5・L7）。rememberSeconds の間だけ覚える。 */
+type Issued = { code: string; key: string; at: number }
+type Saved = { record: Rec | undefined; issued: Issued[] }
 
-function parseRecord(text: string | undefined): Rec | undefined | 'broken' {
-  if (text === undefined) return undefined
+function parseSaved(text: string | undefined): Saved | 'broken' {
+  if (text === undefined) return { record: undefined, issued: [] }
   try {
-    const x = JSON.parse(text) as { v?: unknown; record?: Partial<Rec> | null }
-    if (!x || typeof x !== 'object' || x.v !== 1) return 'broken'
+    const x = JSON.parse(text) as { v?: unknown; record?: Partial<Rec> | null; issued?: unknown }
+    if (!x || typeof x !== 'object' || x.v !== 2 || !Array.isArray(x.issued)) return 'broken'
+    const issued = x.issued as Partial<Issued>[]
+    if (
+      !issued.every((i) => i && typeof i.code === 'string' && typeof i.key === 'string' && Number.isSafeInteger(i.at))
+    )
+      return 'broken'
     const r = x.record
-    if (r === undefined || r === null) return undefined
+    if (r === undefined || r === null) return { record: undefined, issued: issued as Issued[] }
     return typeof r.requestId === 'string' &&
-      typeof r.approvalId === 'string' &&
+      typeof r.key === 'string' &&
       typeof r.fingerprint === 'string' &&
       (r.state === 'live' || r.state === 'dead') &&
       Number.isSafeInteger(r.wrong) &&
       Number.isSafeInteger(r.expiresAt)
-      ? (r as Rec)
+      ? { record: r as Rec, issued: issued as Issued[] }
       : 'broken'
   } catch {
     return 'broken'
@@ -132,7 +159,7 @@ export function createEvenConfirmGate({
   newCode = () => String(randomInt(10 ** CONFIRM_CONDITIONS.codeDigits)).padStart(CONFIRM_CONDITIONS.codeDigits, '0'),
   log = (line: string) => console.log(line),
 }: {
-  home: Home
+  home: GateHome
   storage: Storage
   /** 門のスイッチ（V6）。配備の設定で決まり、動かしている間は変わらない。既定は無効。 */
   enabled?: boolean
@@ -140,30 +167,22 @@ export function createEvenConfirmGate({
   newCode?: () => string
   log?: (line: string) => void
 }) {
-  let loaded: Rec | undefined | 'broken'
-  try {
-    loaded = parseRecord(storage.load())
-  } catch {
-    loaded = 'broken'
-  }
-  // 決まり 4: 記録が読めない起動では、番号を出さず、無効と同じに振る舞う。
-  const on = enabled && loaded !== 'broken'
-  let record: Rec | undefined = loaded === 'broken' ? undefined : loaded
-  /** 番号はメモリの中だけ（決まり 6）。再起動で消える。 */
+  let on = false
+  let record: Rec | undefined
+  let issued: Issued[] = []
+  /** 有効な番号（メモリ）。再起動で消える＝再起動をまたいで有効なままにはならない（決まり 11）。 */
   let code: string | undefined
-  /** 直前に出した番号（メモリの中だけ）。次の承認待ちに同じ番号を出さないために覚える。再起動で消える。 */
-  let lastCode: string | undefined
 
-  function save() {
+  async function save() {
     try {
-      storage.save(JSON.stringify({ v: 1, record: record ?? null }))
+      await storage.save(JSON.stringify({ v: 2, record: record ?? null, issued }))
       return true
     } catch {
       return false
     }
   }
   /** 有効な番号を失効にする。保存に失敗してもメモリでは失効（保存に残った live は次の起動で失効にする）。 */
-  function kill() {
+  async function kill() {
     code = undefined
     if (record?.state === 'live') {
       record = { ...record, state: 'dead' }
@@ -171,28 +190,52 @@ export function createEvenConfirmGate({
     }
     return true
   }
-  // 決まり 11: 門の再起動・入れ直しで、有効だった番号は失効する。
-  if (record?.state === 'live') kill()
+
+  /**
+   * L6: 門の操作は 1 つずつ。保存や approve を待つ間に届いた次の発言・通知は、前の操作が終わってから見る。
+   * 最初の操作は起動時の読み込み。
+   */
+  let queue: Promise<unknown> = (async () => {
+    let loaded: Saved | 'broken'
+    try {
+      loaded = parseSaved(await storage.load())
+    } catch {
+      loaded = 'broken'
+    }
+    // 決まり 4: 記録が読めない起動では、番号を出さず、無効と同じに振る舞う。
+    if (loaded === 'broken') return
+    on = enabled
+    record = loaded.record
+    issued = loaded.issued
+    // 決まり 11: 門の再起動・入れ直しで、有効だった番号は失効する。
+    if (record?.state === 'live') await kill()
+  })()
+  const serial = <T>(op: () => Promise<T>): Promise<T> => {
+    const done = queue.then(op, op)
+    queue = done.catch(() => undefined)
+    return done
+  }
 
   /** 記録を今の承認待ちと照らす（決まり 6・11）。返すのは、記録が指している今の承認待ち。 */
-  function reconcile(): HomeApproval | undefined {
+  async function reconcile(): Promise<HomeApproval | undefined> {
     const pending = home.evenPending()
-    if (record && (!pending || pending.approvalId !== record.approvalId || pending.requestId !== record.requestId)) {
+    if (record && (!pending || pending.key !== record.key || pending.requestId !== record.requestId)) {
       // 家の画面で許可・拒否・停止された、または承認待ちが消えた: 番号ごと消える。
+      // その承認待ちに番号を出したこと（issued）は残るので、同じ承認待ちがまた見えても出し直さない（L5）。
       record = undefined
       code = undefined
-      save()
+      await save()
     }
     if (
       record?.state === 'live' &&
       pending &&
       (!code || now() >= record.expiresAt || fingerprint(pending) !== record.fingerprint)
     )
-      kill()
+      await kill()
     return record ? pending : undefined
   }
 
-  const note = <T extends { status: string }>(result: T): T => {
+  const note = <const T extends { status: string }>(result: T): T => {
     // 決まり 13: 結果の種類だけ。番号・発言・実行内容は出さない。
     log(JSON.stringify({ event: 'evenai_confirm', outcome: result.status }))
     return result
@@ -204,88 +247,105 @@ export function createEvenConfirmGate({
      * Even の依頼が承認待ちになった時に 1 回呼ぶ。waiting は、Even がその依頼の返事をまだ待っている
      * （返す文面をその返事にできる）こと。返す text を Even への返事にする。
      */
-    onApproval(approval: HomeApproval, { waiting }: { waiting: boolean }): OnApprovalResult {
-      if (!on) return note(toHome())
-      reconcile()
-      const pending = home.evenPending()
-      if (
-        !waiting ||
-        record || // 決まり 4: 同じ承認待ちに出し直さない
-        !pending ||
-        pending.approvalId !== approval.approvalId ||
-        pending.requestId !== approval.requestId ||
-        fingerprint(pending) !== fingerprint(approval) ||
-        !showable(pending, now())
-      )
-        return note(toHome())
-      // 決まり 6: 前の番号は次の承認待ちに使えない。乱数が直前と同じなら引き直し、それでも同じなら番号を出さない。
-      let fresh = newCode()
-      for (let i = 1; i < CONFIRM_CONDITIONS.codeDraws && fresh === lastCode; i++) fresh = newCode()
-      if (fresh === lastCode) return note(toHome())
-      if (!new RegExp(`^\\d{${CONFIRM_CONDITIONS.codeDigits}}$`).test(fresh)) return note(toHome())
-      record = {
-        requestId: pending.requestId,
-        approvalId: pending.approvalId,
-        fingerprint: fingerprint(pending),
-        state: 'live',
-        wrong: 0,
-        expiresAt: Math.min(now() + CONFIRM_CONDITIONS.codeSeconds * 1000, pending.expiresAt),
-      }
-      if (!save()) {
-        record = undefined
-        return note(toHome())
-      }
-      code = fresh
-      lastCode = fresh
-      return note({ status: 'prompt', text: prompt(pending, fresh) })
-    },
+    onApproval: (approval: HomeApproval, { waiting }: { waiting: boolean }): Promise<OnApprovalResult> =>
+      serial(async (): Promise<OnApprovalResult> => {
+        if (!on) return note(toHome())
+        await reconcile()
+        const pending = home.evenPending()
+        const t = now()
+        issued = issued.filter((i) => t - i.at < CONFIRM_CONDITIONS.rememberSeconds * 1000)
+        if (
+          !waiting ||
+          record || // 決まり 4: 同じ承認待ちに出し直さない
+          !pending ||
+          pending.approvalId !== approval.approvalId ||
+          pending.requestId !== approval.requestId ||
+          fingerprint(pending) !== fingerprint(approval) ||
+          !showable(pending, t)
+        )
+          return note(toHome())
+        const key = pending.key
+        // L5: 番号を出したことのある承認待ちには、記録が消えた後（再起動の直後など）でも出し直さない。
+        if (key === undefined || issued.some((i) => i.key === key)) return note(toHome())
+        // L7: 覚えている番号とは違う番号だけを出す。引き直しても重なるなら番号を出さない。
+        const taken = (c: string) => issued.some((i) => i.code === c)
+        let fresh = newCode()
+        for (let i = 1; i < CONFIRM_CONDITIONS.codeDraws && taken(fresh); i++) fresh = newCode()
+        if (taken(fresh)) return note(toHome())
+        if (!new RegExp(`^\\d{${CONFIRM_CONDITIONS.codeDigits}}$`).test(fresh)) return note(toHome())
+        const before = issued
+        record = {
+          requestId: pending.requestId,
+          key,
+          fingerprint: fingerprint(pending),
+          state: 'live',
+          wrong: 0,
+          expiresAt: Math.min(t + CONFIRM_CONDITIONS.codeSeconds * 1000, pending.expiresAt),
+        }
+        issued = [...issued, { code: fresh, key, at: t }]
+        if (!(await save())) {
+          record = undefined
+          issued = before
+          return note(toHome())
+        }
+        code = fresh
+        return note({ status: 'prompt', text: prompt(pending, fresh) })
+      }),
 
     /** Even の発言 1 つ。forward なら呼ぶ側が今までどおり家へ送る。それ以外は text を Even への返事にする。 */
-    onUtterance(text: string): OnUtteranceResult {
-      if (!on) return { status: 'forward' }
-      const pending = reconcile()
-      const said = parseUtterance(text)
-      if (record?.state !== 'live' || !code || !pending) {
-        // 決まり 9: 有効な番号が無いとき、承認・拒否の形の発言は家へ送らない。
-        return said ? note({ status: 'no_pending', text: CONFIRM_TEXT.noPending }) : { status: 'forward' }
-      }
-      if (!said) return note({ status: 'reminder', text: `確認待ちの操作があります。\n${prompt(pending, code)}` })
-      if (said.kind === 'approve' && said.code !== code) {
-        // 決まり 8: 誤りを数える。上限で失効。数を保存できなければ失効にする。
-        const wrong = record.wrong + 1
-        if (wrong >= CONFIRM_CONDITIONS.maxWrong) {
-          kill()
-          return note({ status: 'locked', text: CONFIRM_TEXT.locked })
+    onUtterance: (text: string): Promise<OnUtteranceResult> =>
+      serial(async (): Promise<OnUtteranceResult> => {
+        if (!on) return { status: 'forward' }
+        const pending = await reconcile()
+        const said = parseUtterance(text)
+        if (record?.state !== 'live' || !code || !pending) {
+          // 決まり 9: 有効な番号が無いとき、承認・拒否の形の発言は家へ送らない。
+          return said ? note({ status: 'no_pending', text: CONFIRM_TEXT.noPending }) : { status: 'forward' }
         }
-        record = { ...record, wrong }
-        if (!save()) {
-          kill()
-          return note({ status: 'locked', text: CONFIRM_TEXT.locked })
+        if (!said) return note({ status: 'reminder', text: `確認待ちの操作があります。\n${prompt(pending, code)}` })
+        if (said.kind === 'approve' && said.code !== code) {
+          // 決まり 8: 誤りを数える。上限で失効。数を保存できなければ失効にする。
+          const wrong = record.wrong + 1
+          if (wrong >= CONFIRM_CONDITIONS.maxWrong) {
+            await kill()
+            return note({ status: 'locked', text: CONFIRM_TEXT.locked })
+          }
+          record = { ...record, wrong }
+          if (!(await save())) {
+            await kill()
+            return note({ status: 'locked', text: CONFIRM_TEXT.locked })
+          }
+          return note({
+            status: 'wrong',
+            text: `番号が違います（あと${CONFIRM_CONDITIONS.maxWrong - wrong}回）。\n${prompt(pending, code)}`,
+          })
         }
-        return note({
-          status: 'wrong',
-          text: `番号が違います（あと${CONFIRM_CONDITIONS.maxWrong - wrong}回）。\n${prompt(pending, code)}`,
-        })
-      }
-      // 決まり 7・8: 先に「使った」と保存してから、家と同じ approve を 1 回だけ呼ぶ。結果が何であれ番号は戻らない。
-      const { requestId, approvalId } = record
-      if (!kill()) return note({ status: 'failed', text: CONFIRM_TEXT.home })
-      const result = home.approve(requestId, approvalId, said.kind === 'approve' ? 'once' : 'deny')
-      if (result === 'ok') {
-        reconcile()
-        return note({ status: said.kind === 'approve' ? 'approved' : 'denied', requestId })
-      }
-      // 決まり 10: 送り直さない。承認待ちは家に残る。
-      return result === 'operation_running'
-        ? note({ status: 'operation_running', text: CONFIRM_TEXT.operationRunning })
-        : note({ status: 'failed', text: CONFIRM_TEXT.home })
-    },
+        // 決まり 7・8、L8: 先に「使った」と保存してから、家と同じ approve を 1 回だけ呼ぶ。結果が何であれ番号は戻らない。
+        // 送る approvalId は、いま照らした承認待ちのもの（保存を待つ間に承認待ちが替わっても、別の承認待ちを許可しない）。
+        const { requestId, approvalId } = pending
+        if (!(await kill())) return note({ status: 'failed', text: CONFIRM_TEXT.home })
+        let result: ApproveResult
+        try {
+          result = await home.approve(requestId, approvalId, said.kind === 'approve' ? 'once' : 'deny')
+        } catch {
+          result = 'unknown'
+        }
+        if (result === 'ok') {
+          await reconcile()
+          return note({ status: said.kind === 'approve' ? 'approved' : 'denied', requestId })
+        }
+        // 決まり 10: 送り直さない。承認待ちは家に残る。
+        return result === 'operation_running'
+          ? note({ status: 'operation_running', text: CONFIRM_TEXT.operationRunning })
+          : note({ status: 'failed', text: CONFIRM_TEXT.home })
+      }),
 
     /** 試験と照合用: スイッチと、今の承認待ちに対する番号の状態。 */
-    snapshot(): { enabled: boolean; code: 'none' | 'dead' | `live${number}` } {
-      reconcile()
-      return { enabled: on, code: !record ? 'none' : record.state === 'dead' ? 'dead' : `live${record.wrong}` }
-    },
+    snapshot: (): Promise<{ enabled: boolean; code: 'none' | 'dead' | `live${number}` }> =>
+      serial(async () => {
+        await reconcile()
+        return { enabled: on, code: !record ? 'none' : record.state === 'dead' ? 'dead' : `live${record.wrong}` }
+      }),
   }
 }
 
