@@ -17,6 +17,7 @@ import { createGeocoder } from './geocode.js'
 import type { createNotifications } from './notifications.js'
 import type { createPush } from './push.js'
 import type { createDeviceTrial } from './device-trial.js'
+import { DEVICE_PREFIX, handleDevice, handleOwner, type PhoneRelay, type PhoneRelayAccess } from './phone-relay-http.js'
 import { VIEW_INSTRUCTIONS } from './views.js'
 import type { StatusPayload, TicketResult } from './status.js'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -84,6 +85,8 @@ type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai'
  * 承認・停止・履歴・その他は 403（承認と停止は本人認証済みの家の画面でだけ）。
  */
 export function evenaiRoute(method: string | undefined, route: string): boolean {
+  // BOXP-1304: スマホ中継は依頼を置くのと Even 起点の依頼を見るだけ（細かい判定は phone-relay-http）。
+  if (route === 'phone-relay' || route.startsWith('phone-relay/')) return true
   if (method === 'GET') return /^requests\/[A-Za-z0-9-]{8,64}$/.test(route)
   return method === 'POST' && route === 'messages'
 }
@@ -107,6 +110,10 @@ export function createApp(opts: {
   push?: Awaited<ReturnType<typeof createPush>>
   /** BOXP-752: 端末へ 1 タップで地図を開く試験（本人だけ）。未設定なら 503。 */
   deviceTrial?: Awaited<ReturnType<typeof createDeviceTrial>>
+  /** BOXP-1304: スマホ中継の依頼箱。未設定なら本人の口は 503、端末の口は 404。 */
+  phoneRelay?: PhoneRelay
+  /** BOXP-1304: 端末の口の Access（service token の client id）。client id が空なら端末の口は 404。 */
+  phoneRelayAccess?: PhoneRelayAccess
   sttUrl?: string
   tts?: ReturnType<typeof createTts>
   conversations?: {
@@ -268,6 +275,9 @@ export function createApp(opts: {
         const result = await attachmentRead(attachments, body)
         return json(result.status, result.body)
       }
+      // BOXP-1304: 端末の口（Access の service token と端末の鍵の署名）。本人の認証より先に判定する。
+      if (path.startsWith(DEVICE_PREFIX))
+        return await handleDevice(req, res, path, opts.phoneRelay, opts.phoneRelayAccess, now, json)
       const principal = await opts.authenticate(req.headers)
       if (!principal) return json(401, { error: 'unauthenticated' })
       // BOXP-1218: header x-kohako-model は検証用だけ。設定に無いモデル・他の身元は既定の会話へ流さず断る。
@@ -349,6 +359,9 @@ export function createApp(opts: {
         )
         if (!allowed) return json(403, { error: 'forbidden' })
       }
+      // BOXP-1304: スマホ中継（本人・Even の口）。
+      if (route === 'phone-relay' || route.startsWith('phone-relay/'))
+        return await handleOwner(req, route, principal, opts.phoneRelay, json)
       if (route === 'notifications' || route.startsWith('notifications/') || route.startsWith('push/')) {
         if (!opts.notifications || !opts.push) return json(503, { error: 'notifications_disabled' })
         const status = route === 'notifications/status',

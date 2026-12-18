@@ -90,6 +90,14 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   if (modelTrial && !dataDir) throw Error('invalid model trial configuration')
   // BOXP-1218: 検証用会話だけが選べるモデル（provider:model のカンマ区切り）。未設定なら header は 400。
   const verifyModels = parseVerifyModels(env.KOHAKO_VERIFY_MODELS)
+  // BOXP-1304: スマホ中継の端末の口。Access の service token の client id（空なら端末の口は閉じる）と、その JWT の audience。
+  const phoneRelayClientId = env.KOHAKO_PHONE_RELAY_ACCESS_CLIENT_ID ?? '',
+    phoneRelayAudience = env.KOHAKO_PHONE_RELAY_ACCESS_AUD || audience
+  if (
+    phoneRelayClientId &&
+    (!team || !/^[A-Za-z0-9._-]{1,200}$/.test(phoneRelayClientId) || !/^[a-f\d]+$/i.test(phoneRelayAudience))
+  )
+    throw Error('invalid phone relay configuration')
   const port = Number(env.KOHAKO_BFF_PORT ?? '8787')
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('invalid port')
   return {
@@ -97,6 +105,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     g2Audience,
     g2Username,
     evenaiUsername,
+    phoneRelayClientId,
+    phoneRelayAudience,
     g2BoardContext: g2BoardContext === 'summary',
     g2SharedContext: g2SharedContext === 'telegram-dm',
     g2TelegramUserId,
