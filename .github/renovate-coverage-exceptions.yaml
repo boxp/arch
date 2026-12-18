@@ -157,6 +157,18 @@ exceptions:
     alternative: 不要。
     review: 不要。
 
+  - path: apps/kohako-phone-relay/**/*.xml
+    match: '<\?xml version="1\.0"'
+    reason: Android の XML 宣言の版 (XML 1.0)。依存の固定ではない。
+    alternative: 不要。
+    review: 不要。
+
+  - path: apps/kohako-phone-relay/gradlew.bat
+    match: 'apache\.org/licenses/LICENSE-2\.0'
+    reason: Gradle が生成する wrapper スクリプトのライセンス表記 URL (Apache License 2.0)。依存の固定ではない。
+    alternative: 不要 (Gradle 本体の版は gradle-wrapper.properties の distributionUrl を Renovate の gradle-wrapper manager が追う)。
+    review: 不要。
+
 exclude-paths:
   - path: ansible/roles/*/molecule/**
     reason: molecule の試験シナリオが再現する版 (例 kube-apiserver v1.36.1、upgrade 前後の版)。本番に入る版の固定ではない。

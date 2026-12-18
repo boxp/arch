@@ -6,7 +6,6 @@ plugins {
 android {
     namespace = "io.b0xp.kohako.relay"
     compileSdk = 35
-    buildToolsVersion = "35.0.0"
 
     defaultConfig {
         applicationId = "io.b0xp.kohako.relay"

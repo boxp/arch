@@ -41,7 +41,7 @@
 
 ## 開発
 
-JDK 17 と Android SDK（platform 35・build-tools 35.0.0）で:
+JDK 17 と Android SDK（platform 35。build-tools は Android Gradle Plugin の既定版）で:
 
 ```sh
 ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
