@@ -9,8 +9,10 @@ import { must } from './must.js'
 import { isVisitText } from './visit.js'
 import { VERIFY_MODEL_HEADER, verifyModelTag } from './verify-models.js'
 import type { ModelRoute } from './model-trial.js'
-import { createAttachments, AttachmentError, ATTACHMENT_IMAGE_TOTAL, ATTACHMENT_TEXT_TOTAL } from './attachments.js'
-import { OTHER_MAX_BYTES, PDF_MAX_BYTES } from './attachment-limits.js'
+import { createAttachments, AttachmentError, type Attachment } from './attachments.js'
+import { FILE_MAX_BYTES, LARGE_UPLOAD_BYTES, MAX_ATTACHMENTS } from './attachment-limits.js'
+import { prepareAttachments } from './attachment-send.js'
+import { ATTACHMENT_READ_PATH, attachmentRead, bearerMatches } from './attachment-read.js'
 import { createGeocoder } from './geocode.js'
 import type { createNotifications } from './notifications.js'
 import type { createPush } from './push.js'
@@ -132,6 +134,8 @@ export function createApp(opts: {
   now?: () => number
   fetch?: typeof fetch
   attachments?: ReturnType<typeof createAttachments>
+  /** BOXP-1289: Hermes plugin kohako-attachments が内部入口で使う鍵（Hermes の API キー）。無ければ内部入口は 404。 */
+  attachmentReadKey?: string
   /** BOXP-811: 家の発言の照合の待ち方（テスト用。未設定なら仕様の既定）。 */
   delivery?: DeliveryTimings
   /** BOXP-944 CD-03: Crystal701 のひとこと専用の入口（principal telop の POST telop/generate だけ）。未設定なら 503。 */
@@ -241,6 +245,29 @@ export function createApp(opts: {
       const path = new URL(req.url ?? '/', 'http://localhost').pathname,
         method = req.method
       if (path === '/healthz' && method === 'GET') return json(200, { ok: true })
+      // BOXP-1289: Hermes の道具 kohako_attachment_read だけが使う内部入口（nginx は中継しない）。利用者の認証より先に鍵で判定する。
+      if (path === ATTACHMENT_READ_PATH) {
+        if (!opts.attachmentReadKey) return json(404, { error: 'not_found' })
+        if (method !== 'POST') return json(405, { error: 'method_not_allowed' })
+        if (!bearerMatches(req.headers.authorization, opts.attachmentReadKey))
+          return json(401, { error: 'unauthenticated' })
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of req) {
+          const b = Buffer.from(chunk)
+          size += b.length
+          if (size > 4096) return json(413, { error: 'too_large' })
+          chunks.push(b)
+        }
+        let body: unknown
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString())
+        } catch {
+          return json(400, { error: 'invalid' })
+        }
+        const result = await attachmentRead(attachments, body)
+        return json(result.status, result.body)
+      }
       const principal = await opts.authenticate(req.headers)
       if (!principal) return json(401, { error: 'unauthenticated' })
       // BOXP-1218: header x-kohako-model は検証用だけ。設定に無いモデル・他の身元は既定の会話へ流さず断る。
@@ -615,8 +642,8 @@ export function createApp(opts: {
         if (!conv) return json(503, { error: 'conversation_disabled' })
         // 宣言サイズが上限を超えていれば本文を読まずに断る。宣言がなければ受信しながら上限で打ち切る。
         const declared = Number(req.headers['content-length'] ?? Number.NaN)
-        if (declared > PDF_MAX_BYTES) return json(413, { error: 'too_large' })
-        const large = !(declared <= OTHER_MAX_BYTES)
+        if (declared > FILE_MAX_BYTES) return json(413, { error: 'too_large' })
+        const large = !(declared <= LARGE_UPLOAD_BYTES)
         if (large && largeUpload) return json(429, { error: 'attachment_busy' })
         if (large) largeUpload = true
         try {
@@ -637,7 +664,7 @@ export function createApp(opts: {
             for await (const chunk of req) {
               const b = Buffer.from(chunk)
               size += b.length
-              if (size > PDF_MAX_BYTES) return json(413, { error: 'too_large' })
+              if (size > FILE_MAX_BYTES) return json(413, { error: 'too_large' })
               chunks.push(b)
             }
             body = Buffer.concat(chunks, size)
@@ -1165,21 +1192,19 @@ export function createApp(opts: {
           !x.attachments.every((id: unknown) => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id))
         )
           return json(400, { error: 'invalid' })
-        if (x.attachments.length > 30) return json(400, { error: 'too_many_attachments' })
+        if (x.attachments.length > MAX_ATTACHMENTS) return json(400, { error: 'too_many_attachments' })
         if (new Set(x.attachments).size !== x.attachments.length) return json(400, { error: 'invalid' })
-        // 合計超過が確定したら残りのファイルを読み込まない。
-        let imageBytes = 0,
-          textBytes = 0
+        // BOXP-1289: 件数だけで断り、画像の合計・本文の合計では断らない。AI が一度に読む量は prepareAttachments が分ける
+        // （画像は入る分だけ、文書は本文の配分した先頭だけを読み、本体全部をメモリへ載せない）。
+        const metas: Attachment[] = []
         for (const id of x.attachments) {
           const item = await attachments.get(id, principal, conv.attachmentSessionKey())
           if (!item) return json(404, { error: 'unknown_attachment' })
-          imageBytes += item.meta.kind === 'image' ? item.data.length : 0
-          textBytes += Buffer.byteLength(item.meta.extractedText ?? '')
-          if (imageBytes > ATTACHMENT_IMAGE_TOTAL) return json(413, { error: 'attachments_too_large' })
-          if (textBytes > ATTACHMENT_TEXT_TOTAL) return json(413, { error: 'attachment_text_too_large' })
-          files.push(item)
+          metas.push(item.meta)
         }
-        if (watch && files.some((f) => f.meta.kind !== 'image')) return json(400, { error: 'invalid' })
+        if (watch && metas.some((m) => m.kind !== 'image')) return json(400, { error: 'invalid' })
+        // 本文 500 字（UTF-8 で最大 2,000 バイト）と入口句などの余白を見込む。
+        files.push(...(await prepareAttachments(metas, attachments, 2048)))
       }
       if (x.kind === 'visit' && x.attachments === undefined)
         input = {

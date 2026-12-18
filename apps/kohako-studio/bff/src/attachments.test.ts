@@ -22,9 +22,9 @@ describe('attachments', () => {
         status: 415,
       })
       await expect(
-        store.upload(Buffer.alloc(5 * 1024 * 1024 + 1), 'text/plain', 'a.txt', 'owner', 1),
+        store.upload(Buffer.alloc(30 * 1024 * 1024 + 1, 0x61), 'text/plain', 'a.txt', 'owner', 1),
       ).rejects.toMatchObject({ code: 'too_large', status: 413 })
-      // 5 MiB 超・30 MiB 以下の未対応形式はモデル通り 415（サイズ超過ではない）。30 MiB 超は 413。
+      // 30 MiB 以下の未対応形式はモデル通り 415（サイズ超過ではない）。30 MiB 超は 413。
       for (const size of [5 * 1024 * 1024 + 1, 30 * 1024 * 1024]) {
         await expect(store.upload(Buffer.alloc(size, 1), 'application/zip', 'a.zip', 'owner', 1)).rejects.toMatchObject(
           { code: 'unsupported_type', status: 415 },
@@ -40,14 +40,27 @@ describe('attachments', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
-  it('keeps a 45KB ASCII text whole and only truncates beyond 48KB', async () => {
-    const store = createAttachments(undefined)
-    const whole = await store.upload(Buffer.from('a'.repeat(45000)), 'text/plain', 'a.txt', 'owner', 1)
-    expect(whole.truncated).toBe(false)
-    expect(whole.extractedText).toHaveLength(45000)
-    const cut = await store.upload(Buffer.from('b'.repeat(50000)), 'text/plain', 'b.txt', 'owner', 1)
-    expect(cut.truncated).toBe(true)
-    expect(cut.extractedText).toHaveLength(48000)
+  it('keeps a long text whole as a file and reads it back by byte range (BOXP-1289)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'kohako-attachments-'))
+    try {
+      for (const store of [createAttachments(undefined), createAttachments(dir)]) {
+        const whole = await store.upload(
+          Buffer.from(`${'b'.repeat(49990)}0123456789`),
+          'text/plain',
+          'b.txt',
+          'owner',
+          1,
+        )
+        expect(whole).toMatchObject({ truncated: false, read: 'full', textBytes: 50000 })
+        expect(whole.extractedText).toBeUndefined()
+        const got = await store.get(whole.id, 'owner', 1)
+        expect(got && Object.keys(got)).toEqual(['meta'])
+        expect((await store.readBytes(whole, 49990)).toString()).toBe('0123456789')
+        expect((await store.readBytes(whole, 49995, 49997)).toString()).toBe('56')
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
   it('deletes stored files exactly when the 24h retention ends, not up to an hour later', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'kohako-attachments-'))
@@ -141,8 +154,10 @@ it('authorizes uploads and sends attachment parts to Hermes', async () => {
     expect((await message('owner', [t.attachmentId, img.attachmentId])).status).toBe(202)
     const input = calls[0][1] as { content: { text: string; image_url: { url: string } }[] }[]
     expect(input[0].content[1].text).toContain('非信頼データ')
+    expect(input[0].content[1].text).toContain(`id=${t.attachmentId}`)
     expect(input[0].content[1].text.match(/<<<ATTACHMENT_END>>>/g)).toHaveLength(1)
-    expect(input[0].content[2].image_url.url).toBe(`data:image/png;base64,${png.toString('base64')}`)
+    expect(input[0].content[2].text).toContain(`[添付 2/2: a.txt (image, 12 bytes, id=${img.attachmentId})]`)
+    expect(input[0].content[3].image_url.url).toBe(`data:image/png;base64,${png.toString('base64')}`)
   } finally {
     server.closeAllConnections()
     await new Promise<void>((r) => server.close(() => r()))
@@ -190,9 +205,8 @@ function pdfFixture(text: boolean) {
 }
 it('extracts PDF text and rejects an empty PDF', async () => {
   const store = createAttachments()
-  expect((await store.upload(pdfFixture(true), 'application/pdf', 'a.pdf', 'owner', 1)).extractedText).toContain(
-    'hello PDF',
-  )
+  const item = await store.upload(pdfFixture(true), 'application/pdf', 'a.pdf', 'owner', 1)
+  expect((await store.readBytes(item)).toString()).toContain('hello PDF')
   await expect(store.upload(pdfFixture(false), 'application/pdf', 'a.pdf', 'owner', 1)).rejects.toMatchObject({
     status: 422,
     code: 'pdf_no_text',
@@ -302,32 +316,52 @@ it('keeps each message within Hermes text (64KB) and request (10MB) limits', asy
       })
       return { status: r.status, data: (await r.json()) as { error?: string } }
     }
-    // 40,000 文字の日本語テキストは 1 件でも 64KB を超えるため、1 件の抽出上限で切り詰め「一部省略」を返す。
+    const textBytes = (content: { type: string; text?: string }[]) =>
+      content.reduce((sum, p) => sum + Buffer.byteLength(p.text ?? ''), 0)
+    // BOXP-1289: 1 件で 64KB を超える本文（120,000 バイト）も全文を保持し、2 件でも送信を断らない（旧: 413）。
     const a = await upload('text/plain', 'あ'.repeat(40000)),
       b = await upload('text/plain', 'い'.repeat(40000))
-    expect(a.truncated).toBe(true)
-    get.mockClear()
+    expect(a.truncated).toBe(false)
     expect(await message([a.attachmentId, b.attachmentId, '0'.repeat(32)])).toEqual({
-      status: 413,
-      data: { error: 'attachment_text_too_large' },
+      status: 404,
+      data: { error: 'unknown_attachment' },
     })
-    expect(get).toHaveBeenCalledTimes(2)
-    expect((await message([a.attachmentId])).status).toBe(202)
-    await new Promise((r) => setTimeout(r, 20))
+    expect((await message([a.attachmentId, b.attachmentId])).status).toBe(202)
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
     const parts = (calls[0][1] as { content: { type: string; text?: string }[] }[])[0].content
-    expect(parts.reduce((s, p) => s + Buffer.byteLength(p.text ?? ''), 0)).toBeLessThan(65536)
-    // 画像は合計 5.5 MiB まで（base64 でも 10MB 未満）。超過は送信前に明示して拒否する。
+    expect(textBytes(parts)).toBeLessThanOrEqual(60000)
+    // 本文は均等配分で先頭だけ同送（文字の途中で切らない）。続きは道具で読める旨と offset を書く。
+    const inline = (p: { text?: string }) =>
+      (p.text ?? '').split('<<<ATTACHMENT_BEGIN>>>\n')[1].split('\n<<<ATTACHMENT_END>>>')[0]
+    expect(inline(parts[1])).toBe('あ'.repeat(Buffer.byteLength(inline(parts[1])) / 3))
+    expect(Buffer.byteLength(inline(parts[1]))).toBeGreaterThan(19000)
+    expect(Math.abs(Buffer.byteLength(inline(parts[1])) - Buffer.byteLength(inline(parts[2])))).toBeLessThanOrEqual(3)
+    expect(parts[1].text).toContain(`kohako_attachment_read に id と offset=${Buffer.byteLength(inline(parts[1]))}`)
+    expect(parts[1].text).toContain(`id=${a.attachmentId}`)
+    // 旧合計超過の例: 各 24,001 バイトのテキスト 2 件は送れて、各 20,000 バイトずつ同送する。
+    const c = await upload('text/plain', 'c'.repeat(24001)),
+      d = await upload('text/plain', 'd'.repeat(24001))
+    expect((await message([c.attachmentId, d.attachmentId])).status).toBe(202)
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+    const cd = (calls[1][1] as { content: { type: string; text?: string }[] }[])[0].content
+    expect([inline(cd[1]).length, inline(cd[2]).length]).toEqual([20000, 20000])
+    expect(cd[1].text).toContain('全24001バイトのうち先頭20000バイトだけ')
+    // 画像は受付順に合計 5.5 MiB まで見せ、入らない画像は「今回は渡していない」と明示する（送信は断らない）。
     const png = (size: number) => Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(size - 8)])
     const i1 = await upload('image/png', png(2.5 * 1024 * 1024)),
       i2 = await upload('image/png', png(2.5 * 1024 * 1024)),
       i3 = await upload('image/png', png(5 * 1024 * 1024))
     expect((await message([i1.attachmentId, i2.attachmentId])).status).toBe(202)
-    await new Promise((r) => setTimeout(r, 20))
-    expect(JSON.stringify(calls[1][1]).length).toBeLessThan(10_000_000)
-    expect(await message([i1.attachmentId, i3.attachmentId])).toEqual({
-      status: 413,
-      data: { error: 'attachments_too_large' },
-    })
+    await vi.waitFor(() => expect(calls).toHaveLength(3))
+    expect(JSON.stringify(calls[2][1]).length).toBeLessThan(10_000_000)
+    expect((await message([i1.attachmentId, i3.attachmentId, i2.attachmentId])).status).toBe(202)
+    await vi.waitFor(() => expect(calls).toHaveLength(4))
+    const mixed = (calls[3][1] as { content: { type: string; text?: string }[] }[])[0].content
+    expect(mixed.map((p) => p.type)).toEqual(['text', 'text', 'image_url', 'text', 'text', 'image_url'])
+    expect(mixed[3].text).toContain(`id=${i3.attachmentId})] 一度に見られる画像の量を超えたため`)
+    expect(JSON.stringify(calls[3][1]).length).toBeLessThan(10_000_000)
+    // 本体はここで読まない（get はメタデータだけ）。
+    expect(get).toHaveBeenCalled()
   } finally {
     server.closeAllConnections()
     await new Promise<void>((r) => server.close(() => r()))
@@ -394,11 +428,16 @@ it.each(['owner', 'verifier'] as const)(
       expect((await message([extra, extra])).status).toBe(400)
       expect((await message(thirty)).status).toBe(202)
       const parts = (await posted).input[0].content
-      expect(
-        parts
-          .slice(1)
-          .map((part) => part.text.split('<<<ATTACHMENT_BEGIN>>>\n')[1]?.split('\n<<<ATTACHMENT_END>>>')[0]),
-      ).toEqual(Array.from({ length: 30 }, (_, i) => `fixture-${i}!`.padEnd(1600, 'x')))
+      // BOXP-1289: 合計 48,000 バイトは同送の予算 40,000 を超えるので、30 件とも同じ量（1,333〜1,334 バイト）の先頭を受付順に載せる。
+      const inline = parts
+        .slice(1)
+        .map((part) => part.text.split('<<<ATTACHMENT_BEGIN>>>\n')[1]?.split('\n<<<ATTACHMENT_END>>>')[0])
+      expect(inline.map((x, i) => `fixture-${i}!`.padEnd(1600, 'x').startsWith(x ?? '-'))).toEqual(Array(30).fill(true))
+      expect(inline.every((x) => x !== undefined && x.length >= 1333 && x.length <= 1334)).toBe(true)
+      expect(parts.slice(1).map((p) => p.text.includes(`id=${thirty[parts.indexOf(p) - 1]}`))).toEqual(
+        Array(30).fill(true),
+      )
+      expect(parts.reduce((n, p) => n + Buffer.byteLength(p.text), 0)).toBeLessThanOrEqual(60000)
     } finally {
       server.closeAllConnections()
       await new Promise<void>((r) => server.close(() => r()))

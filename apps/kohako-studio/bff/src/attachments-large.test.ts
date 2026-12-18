@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { OTHER_MAX_BYTES, PDF_MAX_BYTES, PDF_MAX_PAGES } from './attachment-limits.js'
+import { FILE_MAX_BYTES, PDF_MAX_BYTES, PDF_MAX_PAGES } from './attachment-limits.js'
 import { createAttachments } from './attachments.js'
 import { partialNote } from './conversation.js'
 
@@ -55,7 +55,7 @@ function pdf(pages: number, padTo = 0, line = (p: number) => `page ${p} ID-677`)
 }
 
 describe('large PDF attachments (BOXP-677)', () => {
-  it('accepts a 30 MiB PDF, reads its text and does not keep the original', async () => {
+  it('accepts a 30 MiB PDF, keeps only its text and not the original', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'kohako-677-'))
     try {
       const store = createAttachments(dir)
@@ -66,13 +66,15 @@ describe('large PDF attachments (BOXP-677)', () => {
         truncated: false,
         pages: 3,
         pagesRead: 3,
-        stored: 0,
       })
-      expect(item.extractedText).toContain('page 3 ID-677')
+      expect(item.extractedText).toBeUndefined()
+      // BOXP-1289: 保存するのは抽出した本文（UTF-8）だけで、原本 30 MiB は残さない。
+      expect(item.stored).toBe(item.textBytes)
+      expect(item.textBytes).toBeLessThan(1000)
       const bin = (await readdir(join(dir, 'attachments'))).find((x) => x.endsWith('.bin')) as string
-      expect((await stat(join(dir, 'attachments', bin))).size).toBe(0)
+      expect((await stat(join(dir, 'attachments', bin))).size).toBe(item.textBytes)
       const got = await store.get(item.id, 'owner', 1)
-      expect(got?.meta.extractedText).toContain('page 1 ID-677')
+      expect((await store.readBytes(got?.meta as typeof item)).toString()).toContain('page 3 ID-677')
       // 30 MiB を 1 バイト超えたら読まずに断る
       await expect(
         store.upload(pdf(1, PDF_MAX_BYTES + 1), 'application/pdf', 'over.pdf', 'owner', 1),
@@ -82,38 +84,50 @@ describe('large PDF attachments (BOXP-677)', () => {
     }
   })
 
-  it('keeps 5 MiB for images and text', async () => {
-    const store = createAttachments()
+  it('accepts images and text up to 30 MiB as well (BOXP-1289)', async () => {
+    const store = createAttachments(undefined, Date.now, 200 * 1024 * 1024)
     const png = (n: number) => Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(n - 8)])
-    expect((await store.upload(png(OTHER_MAX_BYTES), 'image/png', 'a.png', 'owner', 1)).read).toBe('none')
-    await expect(store.upload(png(OTHER_MAX_BYTES + 1), 'image/png', 'a.png', 'owner', 1)).rejects.toMatchObject({
+    expect((await store.upload(png(FILE_MAX_BYTES), 'image/png', 'a.png', 'owner', 1)).read).toBe('none')
+    await expect(store.upload(png(FILE_MAX_BYTES + 1), 'image/png', 'a.png', 'owner', 1)).rejects.toMatchObject({
       status: 413,
+      code: 'too_large',
     })
+    const text = await store.upload(Buffer.alloc(FILE_MAX_BYTES, 0x61), 'text/plain', 'a.txt', 'owner', 1)
+    expect(text).toMatchObject({ read: 'full', truncated: false, textBytes: FILE_MAX_BYTES })
+    expect((await store.readBytes(text, FILE_MAX_BYTES - 3)).toString()).toBe('aaa')
     await expect(
-      store.upload(Buffer.alloc(OTHER_MAX_BYTES + 1, 0x61), 'text/plain', 'a.txt', 'owner', 1),
+      store.upload(Buffer.alloc(FILE_MAX_BYTES + 1, 0x61), 'text/plain', 'a.txt', 'owner', 1),
     ).rejects.toMatchObject({ status: 413, code: 'too_large' })
   })
 
-  it('reports a PDF over the page limit as partially read, never as fully read', async () => {
+  it('reads every page up to the page limit and reports more pages as partially read', { timeout: 60000 }, async () => {
     const store = createAttachments()
-    const at = await store.upload(pdf(PDF_MAX_PAGES), 'application/pdf', 'a.pdf', 'owner', 1)
-    expect(at).toMatchObject({ read: 'full', truncated: false, pages: 30, pagesRead: 30 })
-    const over = await store.upload(pdf(PDF_MAX_PAGES + 1), 'application/pdf', 'b.pdf', 'owner', 1)
-    expect(over).toMatchObject({ read: 'partial', partialReason: 'pages', truncated: true, pages: 31, pagesRead: 30 })
-    expect(over.extractedText).toContain('page 30 ID-677')
-    expect(over.extractedText).not.toContain('page 31 ID-677')
-    expect(partialNote(over)).toContain('全31ページのうち先頭30ページだけ')
-    expect(partialNote(at)).toBe('')
+    // BOXP-1289: 旧上限（30 ページ・48KB）を超える PDF も全文を保持する。
     const long = await store.upload(
-      pdf(10, 0, (p) => Array.from({ length: 60 }, (_, i) => `p${p}-${i} ${'x'.repeat(90)}`).join('\n')),
+      pdf(40, 0, (p) => Array.from({ length: 30 }, (_, i) => `p${p}-${i} ${'x'.repeat(90)}`).join('\n')),
       'application/pdf',
       'c.pdf',
       'owner',
       1,
     )
-    expect(long).toMatchObject({ read: 'partial', partialReason: 'text', truncated: true, pages: 10 })
-    expect(Buffer.byteLength(long.extractedText ?? '')).toBeLessThanOrEqual(48000)
-    expect(partialNote(long)).toContain('本文上限')
+    expect(long).toMatchObject({ read: 'full', truncated: false, pages: 40, pagesRead: 40 })
+    expect(long.textBytes).toBeGreaterThan(48000)
+    expect((await store.readBytes(long)).toString()).toContain('p40-29 ')
+    const at = await store.upload(pdf(PDF_MAX_PAGES), 'application/pdf', 'a.pdf', 'owner', 1)
+    expect(at).toMatchObject({ read: 'full', truncated: false, pages: PDF_MAX_PAGES, pagesRead: PDF_MAX_PAGES })
+    const over = await store.upload(pdf(PDF_MAX_PAGES + 1), 'application/pdf', 'b.pdf', 'owner', 1)
+    expect(over).toMatchObject({
+      read: 'partial',
+      partialReason: 'pages',
+      truncated: true,
+      pages: PDF_MAX_PAGES + 1,
+      pagesRead: PDF_MAX_PAGES,
+    })
+    const text = (await store.readBytes(over)).toString()
+    expect(text).toContain(`page ${PDF_MAX_PAGES} ID-677`)
+    expect(text).not.toContain(`page ${PDF_MAX_PAGES + 1} ID-677`)
+    expect(partialNote(over)).toContain(`全${PDF_MAX_PAGES + 1}ページのうち先頭${PDF_MAX_PAGES}ページだけ`)
+    expect(partialNote(at)).toBe('')
   })
 
   it('rejects a broken PDF as unreadable', async () => {
