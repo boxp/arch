@@ -15,7 +15,7 @@ on:
       llama_ref:
         description: 'llama.cpp source ref'
         required: true
-        default: '309dc3403ad7ce504ef0dec3d3cae079d08e0616'
+        default: '3ea58b123c87a5a9f414fd9cd7476092655e6b8f'
 
 jobs:
   build-and-push:
@@ -36,7 +36,7 @@ jobs:
           INPUT_LLAMA_REF: ${{ inputs.llama_ref }}
         run: |
           repo="${INPUT_LLAMA_REPO:-https://github.com/ggml-org/llama.cpp.git}"
-          ref="${INPUT_LLAMA_REF:-309dc3403ad7ce504ef0dec3d3cae079d08e0616}"
+          ref="${INPUT_LLAMA_REF:-3ea58b123c87a5a9f414fd9cd7476092655e6b8f}"
           echo "repo=$repo" >> "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 

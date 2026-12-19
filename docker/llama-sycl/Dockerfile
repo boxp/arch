@@ -1,7 +1,7 @@
 FROM ubuntu:26.04@sha256:f144425ff09be612d6d9ad965196e9cdc23dae1f42110a8a11a3e9a8198759f7 AS builder
 
 ARG LLAMA_REPO=https://github.com/ggml-org/llama.cpp.git
-ARG LLAMA_REF=309dc3403ad7ce504ef0dec3d3cae079d08e0616
+ARG LLAMA_REF=3ea58b123c87a5a9f414fd9cd7476092655e6b8f
 
 ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -59,7 +59,7 @@ RUN source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 \
 FROM ubuntu:26.04@sha256:f144425ff09be612d6d9ad965196e9cdc23dae1f42110a8a11a3e9a8198759f7
 
 ARG LLAMA_REPO=https://github.com/ggml-org/llama.cpp.git
-ARG LLAMA_REF=309dc3403ad7ce504ef0dec3d3cae079d08e0616
+ARG LLAMA_REF=3ea58b123c87a5a9f414fd9cd7476092655e6b8f
 
 LABEL org.opencontainers.image.title="llama-server SYCL" \
       org.opencontainers.image.description="Intel GPU SYCL build of llama-server for lolice local LLM workers" \
