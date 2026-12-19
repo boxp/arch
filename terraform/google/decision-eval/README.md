@@ -48,3 +48,7 @@ Decision 候補（Gemini）の無料枠を合成例 40 件・1 回だけ測る�
 - 手順 2: `key.tf` を消した（この変更の apply で鍵と SSM `/lolice/decision-eval/gemini-api-key` が削除される）。
   lolice 側の ExternalSecret を消す PR が merge されてから merge する。
 - 手順 3（state から外してディレクトリを消す）は次の PR。
+- 2026-12-19 03:02 UTC: 手順 2 完了（arch#17049 の apply run 50434979673 で鍵と SSM が削除、2 destroyed）。
+- 手順 3 の前半: プロジェクトと API 有効化を `removed` ブロック（`destroy = false`）で state から外した。
+  plan は「0 to add, 0 to change, 0 to destroy」で、state から外れる 3 件だけが表示される。
+  ディレクトリの削除は次の PR。

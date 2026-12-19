@@ -22,3 +22,10 @@ BOXP-1305（CD-05）: Clef 2（Workers AI）を合成例 40 件・1 回だけ測
 1. lolice から Job と ExternalSecret を消す。
 2. このディレクトリの `token.tf` の資源を消す PR を merge する（トークンと SSM の削除要求が出る）。
 3. Cloudflare の画面でトークンが無いことを本人が確かめる。
+
+## 撤去の進み具合
+
+- 2026-12-19 03:00 UTC: 測定済み（lolice の Job `decision-eval-clef2-1` が合成例 40 件を 1 回送って Completed）。
+- 手順 2: `token.tf` を消した（この変更の apply でトークンと SSM `/lolice/decision-eval/cloudflare-api-token` が削除される）。
+  lolice 側の ExternalSecret を消す PR（boxp/lolice#2043）が merge されてから merge する。
+- ディレクトリの削除は次の PR。CI 用トークンの「Account API Tokens Write」は本人の承認（CD-05）で残す。
