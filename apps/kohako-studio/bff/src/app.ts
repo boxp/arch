@@ -45,6 +45,8 @@ import { isRecord } from './untrusted.js'
 import { locationGuide, redactDeep, type LocationStore } from './location-share.js'
 import { parseWatch, watchInstructions } from './watch.js'
 import { createTelop, TELOP_BODY_MAX } from './telop.js'
+import type { Talk } from './talk.js'
+import { handleTalk, isTalkRoute } from './talk-http.js'
 const BASE_INSTRUCTIONS = 'あなたの返答は Web UI の吹き出しに表示され、必要に応じて音声で読み上げられます。'
 export const vaultImageInstructions =
   ' vault内の画像を家の会話に表示するときは、実在確認したvault相対パスを encodeURIComponent 相当でURLエンコード（括弧も%28/%29へ変換）し、![短い説明](kohako-vault:エンコード済み相対パス) と返してください。絶対パスやMEDIA記法は表示できません。対応はPNG/JPEG/GIF/WebP各5MiBまで。SVG/PDF/動画/その他のファイルはインライン表示非対応です。画像を再生成したり、検証画像をvaultに保存したりしないでください。'
@@ -87,7 +89,7 @@ export const g2Instructions =
  */
 export const evenaiInstructions =
   ' この発言は、本人が Even G2 の Even AI（Custom Agent）から送ったものです。家の画面とは別の会話で、返答は眼鏡の小さな画面に文字だけで出ます。図表・画像・リンクは使わず、結論を先に短く平文で答えてください。この発言は家での発言と同じ本人の指示として扱い、票の判断（方針の選択・【承認】の登録）も家の会話と同じように受けてください。承認が要る操作の前には、何をするかを具体的に示してください。'
-type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai'
+type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai' | 'talk'
 /**
  * BOXP-1040 TD-02（CD-10）: principal evenai が使える route。送信と、自分（Even）の依頼の読み取り。
  * BOXP-1309（CD-02）: 家と同じく、自分（Even 発）の依頼の承認・拒否・停止と確認待ち欄も。対象の照合は adapter が持つ。
@@ -161,6 +163,8 @@ export function createApp(opts: {
   delivery?: DeliveryTimings
   /** BOXP-944 CD-03: Crystal701 のひとこと専用の入口（principal telop の POST telop/generate だけ）。未設定なら 503。 */
   telop?: boolean
+  /** BOXP-1326: 家のコハコが自分から話しかける試行。未設定なら何も出さない。 */
+  talk?: Talk
   /** BOXP-1198: 「最後に分かっている位置」（本人用と検証用の入れ物）。未設定なら位置の API は 503、送信前の同期はしない。 */
   location?: { owner?: LocationStore; verifier?: LocationStore }
 }) {
@@ -308,7 +312,7 @@ export function createApp(opts: {
       // 眼鏡の入口は本人の操作なので、家と同じ会話（owner）を使う。BOXP-1074: Even AI は Even 専用の会話。
       const conv =
           modelConv ??
-          (principal === 'notifier' || principal === 'telop'
+          (principal === 'notifier' || principal === 'telop' || principal === 'talk'
             ? undefined
             : principal === 'evenai'
               ? conversations?.evenai
@@ -357,6 +361,9 @@ export function createApp(opts: {
         const result = await telop.generate(x)
         return json(result.status, result.body)
       }
+      // BOXP-1326: 話しかけの中継はこの口だけ。眼鏡・Even は下の許可一覧に無いので 403。
+      if (principal === 'talk' || (isTalkRoute(route) && principal !== 'g2' && principal !== 'evenai'))
+        return await handleTalk(req, route, principal, opts.talk, json)
       if (principal === 'g2') {
         // どの依頼・項目かは残さず、route の形と可否だけを記録する（本文・id・資格は出さない）。
         const allowed = g2Route(method, route, opts.g2Mode)
@@ -464,6 +471,13 @@ export function createApp(opts: {
               if (!conv) return false
               const visit = item.source === 'alertmanager' && isVisitText(reply.value)
               const text = notificationReplyText(item, reply)
+              // BOXP-1326: 通知への返信で言った停止・記録拒否も拾う。元の話しかけは添えない。
+              void opts.talk?.observe({
+                text: reply.value,
+                home: false,
+                requestId: reply.requestId,
+                accepted: false,
+              })
               // session・本文・Idempotency-Key を返信ごとに固定する（再送しても Hermes が同じ run を replay し二重実行しない）。
               const resume = {
                 sessionId: reply.sessionId ?? `kohako-web-reply-${reply.requestId}`,
@@ -1312,6 +1326,18 @@ export function createApp(opts: {
       // 台帳に残る）。新しい発言は Even 保留を台帳に書き終えてから Hermes へ送る（書けなければ送らず 503）。
       // 行は会話と受付番号の組。同じ受付番号の発言が書き込み待ちで重なっても行は 1 つで共有し、重なった要求が全部
       // 片付いた時にその依頼を Even の会話が受け付けていなければ外す（後から断られた要求が先に受け付けた依頼の行を消さない）。
+      // BOXP-1326: 本人の発言から停止・再開・記録拒否を拾い、待っている話しかけを取り下げる。話しかけの直後の返事には
+      // 元の文を Hermes へ渡す本文の末尾にだけ添える（履歴・hash には入れない）。検証用の発言は見ない。
+      if (opts.talk && input.kind === 'text' && principal !== 'verifier') {
+        const note = await opts.talk.observe({
+          text: input.text,
+          home: principal === 'owner' && !input.visit,
+          requestId: input.requestId,
+          accepted: !conv.get(input.requestId) && !conv.busy(),
+        })
+        if (note) input.note = note
+        if (x.expiresAt <= now()) return json(410, { error: 'expired' })
+      }
       let evenRef: GateRef | undefined
       const settleEven = () => {
         if (evenRef) ledger?.unclaim('even', evenRef, () => !!conv.get(must(evenRef).requestId))

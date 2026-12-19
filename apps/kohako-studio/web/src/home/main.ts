@@ -133,6 +133,7 @@ import { createSpeechTurn } from './speechturn'
 import { createVoicePlayer, replyTextWaitMs, speechHoldsQueue, splitVoiceSentences } from './voice'
 import { chibiVoice, createChibiEngine } from './chibi'
 import { announcementText, canSpeak, spokenText } from './noticeSpeech'
+import { initTalk } from './talk'
 import { parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
 import {
   acquire,
@@ -4335,21 +4336,22 @@ function followRequest(id: string, text: string): boolean {
   void poll(requestId)
   return true
 }
+const canAnnounce = () =>
+  watchState.phase === 'off' &&
+  enabled &&
+  !busy &&
+  !unconfirmed &&
+  !queue.size &&
+  !dispatching &&
+  !netDown &&
+  !recording &&
+  !starting &&
+  !touchActive &&
+  !CONVERSING.includes(state)
 const inbox = initInbox(
   followRequest,
   {
-    canAnnounce: () =>
-      watchState.phase === 'off' &&
-      enabled &&
-      !busy &&
-      !unconfirmed &&
-      !queue.size &&
-      !dispatching &&
-      !netDown &&
-      !recording &&
-      !starting &&
-      !touchActive &&
-      !CONVERSING.includes(state),
+    canAnnounce,
     announce: (item, actions, more) => {
       const text = announcementText(item, more)
       // BOXP-756: 読み上げ ON なら、案内文（見出し＋本文）を返答と同じ声・同じ再生器で読む。
@@ -4561,6 +4563,57 @@ function pruneHistory(gone: string[]) {
     setBubble('（前の返答は保存期間を過ぎたため、表示を終了しました）')
   } else renderChat()
 }
+/**
+ * BOXP-1326: コハコからの話しかけ（7 日間の試行）。お知らせの前置き・選択肢は付けず、コハコの発言として 1 回だけ出す。
+ * 返事はいつもの入力欄から送る（元の話しかけは BFF が添える）。
+ */
+const talk = initTalk({
+  call,
+  free: () => canAnnounce() && el('notice-actions').hidden && el('reply-choices').hidden && !message.value.trim(),
+  spoken: () => history.filter((e) => e.who === 'あなた').at(-1)?.at,
+  show: (text) => {
+    const speak = canSpeak({
+      on: speech.checked,
+      voice: prefs.voice,
+      deviceVoice: !!speaker,
+      resumePending: !resumeSpeech.hidden,
+    })
+    setBubble(text)
+    addHistory('コハコ', text)
+    stage?.setEmotion('smile')
+    const box = el('notice-actions'),
+      status = el('notice-status'),
+      stop = document.createElement('button')
+    stop.type = 'button'
+    stop.textContent = 'もう話しかけないで'
+    stop.addEventListener('click', async () => {
+      stop.disabled = true
+      if (await talk.stop())
+        setBubble('わかりました。こちらからは話しかけません。「話しかけを再開して」と言えば戻します。')
+      else {
+        stop.disabled = false
+        status.textContent = '止められませんでした。もう一度押してください。'
+      }
+    })
+    box.replaceChildren(stop)
+    status.textContent = ''
+    box.hidden = false
+    updateMessage()
+    // 返事がなければ 10 分でボタンをしまい、吹き出しはいつもどおり引っ込む。
+    window.setTimeout(() => {
+      if (stop.parentElement !== box || box.hidden) return
+      box.hidden = true
+      updateMessage()
+    }, 600_000)
+    report.talk = { shownAt: Date.now(), speak }
+    if (speak) {
+      clearSpeechResume()
+      speechChunks = splitVoiceSentences(splitSentences(spokenText(text)))
+      speechNext = 0
+      playReply()
+    }
+  },
+})
 // 家の盤。段 1 は閲覧、段 2a で並べ替え・メモ（本人で適用口が開いている時だけ）。
 // BOXP-1017 段 2: ノートのプレビュー（読むだけ）。盤と同じ戻り方で、盤の上にも重なる。
 // BOXP-1046: ノートのプレビューからコハコに相談する（いつもの会話とは別の会話）。プレビューの初期化中に届く知らせは、相談の初期化で読み直す。
