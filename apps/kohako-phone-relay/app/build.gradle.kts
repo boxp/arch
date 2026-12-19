@@ -24,6 +24,9 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
     lint {
         abortOnError = true
         warningsAsErrors = false
@@ -41,4 +44,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // 単体テストでは android.jar の org.json が空の stub なので、本物を入れる。
     testImplementation("org.json:json:20240303")
+    // TD-02: 画面が開いて表示・作り直しまで落ちないことを JVM 上の Android（Robolectric）で確かめる。
+    testImplementation("org.robolectric:robolectric:4.18.1")
 }
