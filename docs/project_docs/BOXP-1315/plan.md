@@ -30,3 +30,11 @@
 3. lolice `argoproj/codex-workspace`: 鍵を持つ envoy 中継（127.0.0.1:13010、POST /clef-2 だけ、本文 4KB 以下、1 日 30 件の local rate limit）と ExternalSecret。Runner・エージェントのコンテナには鍵を置かない（BOXP-803 と同じ形）。
 4. 順序: arch merge → apply（トークン・SSM）とイメージ build → lolice merge → 反映確認 → review-loop-trial.edn に `:clef2 {:enabled true}` を足す（salt・開始・終了・trial-id は変えない、CD-03）→ 合成の特徴量 1 件で経路確認 → 判断点の実記録確認。
 5. 試行終了（2027-02-13T08:00:19Z）で Runner は送らなくなり、トークンは翌日失効。撤去 PR は終了回収の run で出す。
+
+## CD-06: Clef 2 を介入群の修正戦略の選択に適用（2026-12-19）
+
+- 仕様: vault `Projects/review-loop-trial/spec.md` §9（例つき）。
+- 介入群の判断点で、Clef 2 の通過見込み p（§8 で記録済み）から指示文を選ぶ: p>=0.40 → 指摘中心（focused）、p<0.40 → 関連箇所も見直す（broad = 従来 §4 文面）、同じ PR で broad/rethink/fallback を出した後の p<0.40 → 方針再検討（rethink）、p 無し → 従来 §4 文面（fallback）。
+- p は指示文・レビュー・ゲート・Notes に出さない。`instructed` に strategy・由来・単純ルールでの選択（比較用）・policy を記録。
+- 有効化は `review-loop-trial.edn` の `:clef2 {:enabled true :strategy true}`。trial-id・salt・開始・終了は変えない。policy の付かない記録（旧版）とは集計で混ぜない。
+- 対照群・CI・レビュー・合否・merge・予算・担当は変えない。

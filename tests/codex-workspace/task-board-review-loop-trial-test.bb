@@ -263,4 +263,113 @@
           (blocking! "BOXP-1" "d6" (gate "https://github.com/boxp/repo/pull/30" ["a"])))
         (is (zero? @called))))))
 
+
+;; ---- spec §9: Clef 2 picks the intervention group's fix strategy (CD-06) ----
+(def strategy-config {:clef2 {:enabled true :strategy true}})
+(defn fake-clef2
+  "Stands in for the relay: records the clef2 result spec §8 would record, with p
+  taken from the atom (nil = failed)."
+  [p]
+  (fn [config decision]
+    (when decision
+      (spit (str (review-loop-trial-log-path))
+            (str (json/generate-string (cond-> {:event "clef2" :trial-id (:trial-id config) :ticket (:ticket decision) :pr (:pr decision)
+                                                :run (:run decision) :status (if @p "ok" "failed") :recorded-at (str (java.time.Instant/now))}
+                                         @p (assoc :p @p))) "\n")
+            :append true))))
+(defn instructed [dir] (filterv #(= "instructed" (:event %)) (events dir)))
+(def focused-text "今回は指摘された箇所を中心に直してください")
+(def broad-text "指摘されたファイルを最初から読み直し")
+(def rethink-text "今の実装方針のままで指摘が止まるか")
+
+(deftest strategy-selection
+  (with-root [dir]
+    (write-config! dir strategy-config)
+    (let [p (atom 0.55) url "https://github.com/boxp/repo/pull/40"]
+      (with-redefs [review-loop-trial-clef2! (fake-clef2 p)]
+        (doseq [r ["s1" "s2" "s3"]] (blocking! "BOXP-3" r (gate url ["a"])))
+        (testing "k=3, p=0.55: focused, the value never reaches the prompt"
+          (let [text (review-loop-trial-prompt "BOXP-3")]
+            (is (str/includes? text focused-text))
+            (is (str/includes? text "省略せず"))
+            (is (str/includes? text "これは承認ではありません"))
+            (is (not (str/includes? text broad-text)))
+            (is (not (re-find #"0\.55|55|clef|Clef|確率" text))))
+          (is (= {:strategy "focused" :strategy-source "clef2" :policy "clef2-strategy-v1" :k 3 :rule-strategy "focused"}
+                 (select-keys (last (instructed dir)) [:strategy :strategy-source :policy :k :rule-strategy])))
+          (is (= "clef2-strategy-v1" (:policy (last (decisions dir))))))
+        (testing "k=4 after focused, p=0.20: broad (the §4 text)"
+          (reset! p 0.20)
+          (blocking! "BOXP-3" "s4" (gate url ["a" "b"]))
+          (let [text (review-loop-trial-prompt "BOXP-3")]
+            (is (str/includes? text broad-text))
+            (is (str/includes? text "4 回続いています")))
+          (is (= ["broad" "broad"] ((juxt :strategy :rule-strategy) (last (instructed dir)))) "k=4 x 2 findings rule 2/18"))
+        (testing "k=5 after broad, p=0.20: rethink"
+          (blocking! "BOXP-3" "s5" (gate url ["a"]))
+          (let [text (review-loop-trial-prompt "BOXP-3")]
+            (is (str/includes? text rethink-text))
+            (is (str/includes? text "blocked で本人に返して"))
+            (is (str/includes? text "省略しないで")))
+          (is (= "rethink" (:strategy (last (instructed dir))))))
+        (testing "k=6 after rethink, p=0.40 exactly: focused"
+          (reset! p 0.40)
+          (blocking! "BOXP-3" "s6" (gate url ["a"]))
+          (is (str/includes? (review-loop-trial-prompt "BOXP-3") focused-text))
+          (is (= "focused" (:strategy (last (instructed dir))))))
+        (testing "k=7 after rethink earlier, p=0.39: rethink again"
+          (reset! p 0.39)
+          (blocking! "BOXP-3" "s7" (gate url ["a"]))
+          (review-loop-trial-prompt "BOXP-3")
+          (is (= "rethink" (:strategy (last (instructed dir))))))))))
+
+(deftest strategy-fallback-and-scope
+  (with-root [dir]
+    (let [p (atom nil) url "https://github.com/boxp/repo/pull/41"]
+      (with-redefs [review-loop-trial-clef2! (fake-clef2 p)]
+        (write-config! dir strategy-config)
+        (testing "clef2 failed: fallback with the §4 text (the previous behaviour)"
+          (doseq [r ["u1" "u2" "u3"]] (blocking! "BOXP-3" r (gate url ["a"])))
+          (is (str/includes? (review-loop-trial-prompt "BOXP-3") broad-text))
+          (is (= {:strategy "fallback" :strategy-source "fallback"} (select-keys (last (instructed dir)) [:strategy :strategy-source]))))
+        (testing "after a fallback, a low p rethinks"
+          (reset! p 0.1)
+          (blocking! "BOXP-3" "u4" (gate url ["a"]))
+          (is (str/includes? (review-loop-trial-prompt "BOXP-3") rethink-text)))
+        (testing "no clef2 record at all (skipped, not sent): fallback"
+          (with-redefs [review-loop-trial-clef2! (fn [_ _] nil)]
+            (blocking! "BOXP-6" "v1" (gate "https://github.com/boxp/repo/pull/42" ["a"]))
+            (blocking! "BOXP-6" "v2" (gate "https://github.com/boxp/repo/pull/42" ["a"]))
+            (blocking! "BOXP-6" "v3" (gate "https://github.com/boxp/repo/pull/42" ["a"])))
+          (is (str/includes? (review-loop-trial-prompt "BOXP-6") broad-text))
+          (is (= "fallback" (:strategy (last (instructed dir))))))
+        (testing "control group gets nothing even with p"
+          (reset! p 0.9)
+          (doseq [r ["w1" "w2" "w3"]] (blocking! "BOXP-1" r (gate "https://github.com/boxp/repo/pull/43" ["a"])))
+          (is (nil? (review-loop-trial-prompt "BOXP-1"))))
+        (testing "without :strategy the §4 text is used and the records carry no strategy or policy"
+          (write-config! dir {:clef2 {:enabled true}})
+          (reset! p 0.9)
+          (doseq [r ["x1" "x2" "x3"]] (blocking! "BOXP-13" r (gate "https://github.com/boxp/repo/pull/44" ["a"])))
+          (is (= :intervention (review-loop-trial-group salt "BOXP-13")))
+          (let [text (review-loop-trial-prompt "BOXP-13")]
+            (is (str/includes? text broad-text))
+            (is (not (str/includes? text focused-text))))
+          (let [i (last (instructed dir)) d (last (decisions dir))]
+            (is (= "BOXP-13" (:ticket i)))
+            (is (not-any? #(contains? i %) [:strategy :strategy-source :policy :rule-strategy]))
+            (is (not (contains? d :policy)))))
+        (testing "a corrupt log line still gives a prompt"
+          (write-config! dir strategy-config)
+          (spit (str (review-loop-trial-log-path)) "{broken\n" :append true)
+          (is (some? (review-loop-trial-prompt "BOXP-3"))))))))
+
+(deftest strategy-choice-table
+  (is (= "focused" (review-loop-trial-strategy 0.55 [])))
+  (is (= "focused" (review-loop-trial-strategy 0.40 ["broad"])))
+  (is (= "broad" (review-loop-trial-strategy 0.20 [])))
+  (is (= "broad" (review-loop-trial-strategy 0.20 ["focused"])))
+  (is (= "rethink" (review-loop-trial-strategy 0.20 ["focused" "broad"])))
+  (is (= "rethink" (review-loop-trial-strategy 0.20 ["fallback"])))
+  (is (= "fallback" (review-loop-trial-strategy nil ["broad"]))))
 (let [result (run-tests 'user)] (when (pos? (+ (:fail result) (:error result))) (System/exit 1)))
