@@ -26,7 +26,7 @@ object Registration {
     const val ALIAS_B = "kohako-relay-device-2"
 
     private val CODE = Regex("^[A-Z0-9]{8}$")
-    private val ERROR = Regex("""^\s*\{\s*"error"\s*:\s*"([a-z_]+)"\s*}\s*$""")
+    private val ERROR = Regex("""^\s*\{\s*"error"\s*:\s*"([a-z_]+)"\s*\}\s*$""")
     private val NETWORK = Regex("^network:([A-Za-z0-9_$]+)$")
     private val HTTP = Regex("^http_([0-9]{3})$")
 
