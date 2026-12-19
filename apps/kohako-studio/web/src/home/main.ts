@@ -129,6 +129,7 @@ import {
   type Rect,
   type Zone,
 } from './touch'
+import { createSpeechTurn } from './speechturn'
 import { createVoicePlayer, replyTextWaitMs, speechHoldsQueue, splitVoiceSentences } from './voice'
 import { chibiVoice, createChibiEngine } from './chibi'
 import { announcementText, canSpeak, spokenText } from './noticeSpeech'
@@ -472,7 +473,7 @@ const watchMuted = new Set<string>()
 
 // ---- 会話の状態（Studio と同じ） ----
 let voiceTrouble = false
-/** 読み上げを本人が止めて「続きから読む」を出している（送信待ちの自動送信で再開位置を消さないため）。 */
+/** 読み上げを本人が OFF にして止め「続きから読む」を出している（送信待ちの自動送信で再開位置を消さないため）。 */
 let speechPaused = false
 let state: State = 'offline',
   enabled = false,
@@ -1930,12 +1931,8 @@ function playReply() {
       if (generation !== speechGeneration) return
       speechNext = index + 1
     },
-    // 読み上げ失敗で止めた送信待ちは、続きを読み終えたら元どおり自動送信へ戻す。
     onEnd: () => {
-      if (generation !== speechGeneration) return
-      clearSpeechResume()
-      if (queue.held === 'speech') queue.resume()
-      if (state === 'speaking') show('done')
+      if (generation === speechGeneration) speechTurn.finish()
     },
     onError: () => {
       if (generation !== speechGeneration) return
@@ -2061,7 +2058,7 @@ speech.addEventListener('change', () => {
 mixBox.addEventListener('change', () => {
   if (!mixBox.checked && speech.checked) primeVoiceAudio()
 })
-/** 読み上げを止める。pause は本人の「止める」/読み上げOFF で、続きが残るなら送信待ちの自動送信を止めて再開位置を守る（録音開始など新しい発言のための中断では止めない）。 */
+/** 読み上げを途中で止める。pause は読み上げOFF で、続きが残るなら送信待ちの自動送信を止めて再開位置を守る（録音開始など新しい発言のための中断では止めない）。 */
 function hushNow(pause = false) {
   clearReading()
   voicePlayer.cancel()
@@ -2073,7 +2070,19 @@ function hushNow(pause = false) {
     offerSpeechResume()
   }
 }
-hush.addEventListener('click', () => hushNow(true))
+// BOXP-1327: 「読み上げをスキップ」は今の発言の残りの音だけを飛ばし、読み終えた時と同じに次の発言へ進む。
+const speechTurn = createSpeechTurn({
+  speaking: () => state === 'speaking',
+  silence: () => {
+    voicePlayer.cancel()
+    speaker?.cancel()
+    if (actingEnabled) interruptActing()
+  },
+  clear: clearSpeechResume,
+  queue,
+  done: () => show('done'),
+})
+hush.addEventListener('click', speechTurn.skip)
 
 // ---- 送信待ち（BOXP-508） ----
 /** 入力欄からの送信を送信待ちへ積むか。応答待ち中・送信中・読み上げ中、または送信待ち（保留を含む）が残っている間は順序を守るため積む（読み上げを新しい発言で中断しない）。 */
@@ -2087,7 +2096,7 @@ function holdFor(): HoldReason | null {
   if (netDown || state === 'offline') return 'offline'
   if (state === 'stopped') return 'stopped'
   if (state === 'failed') return 'failed'
-  // 読み上げ失敗・本人の停止で「続きから読む」を出している間は、次の送信で再開位置が消えないよう自動送信を止める。
+  // 読み上げ失敗・読み上げ OFF で「続きから読む」を出している間は、次の送信で再開位置が消えないよう自動送信を止める。
   if (
     speechHoldsQueue({
       trouble: voiceTrouble,
