@@ -2,14 +2,15 @@
 ;; From the 3rd P0/P1 codex review result on the same PR, tickets in the
 ;; intervention group get one extra instruction in the worker prompt. Both
 ;; groups get the decision point, a fixed rule prediction and identifier-free
-;; features recorded. Predictions never reach a prompt, a review or a gate.
+;; features recorded. Predictions never reach a prompt, a review or a gate; with
+;; :clef2 {:strategy true} Clef 2 only picks which intervention text is used (§9).
 ;; Disabled unless review-loop-trial.edn is valid and inside its window; any
 ;; failure here only loses a record and never stops the runner.
 
 (def review-loop-trial-max-days 57)
 (def review-loop-trial-stale-days 7)
 (def review-loop-trial-mutex (Object.))
-(declare review-loop-trial-clef2!)
+(declare review-loop-trial-clef2! review-loop-trial-strategy-enabled? review-loop-trial-strategy-policy)
 
 (defn review-loop-trial-config-path [] (fs/path (root) "review-loop-trial.edn"))
 (defn review-loop-trial-log-path [] (fs/path (root) "review-loop-trial.jsonl"))
@@ -131,11 +132,12 @@
                                prior (count (distinct (keep #(when (some-> (trial-instant (:recorded-at %)) (.isBefore (:start config))) (:run %)) history)))]
                            (when (>= k 3)
                              (let [features (decision-features pr history (assoc gate-result :run-id run-id :ticket-id ticket-id) k)]
-                               (assoc base :event "decision" :pr pr :k k :prior-blocking prior :eligible (< prior 3)
+                               (cond-> (assoc base :event "decision" :pr pr :k k :prior-blocking prior :eligible (< prior 3)
                                       :group (name (review-loop-trial-group (:salt config) ticket-id))
                                       :rule-prediction (review-loop-trial-rule-prediction k (:findings features))
                                       :features features
-                                      :features-sha256 (sha256-hex (json/generate-string (into (sorted-map) features))))))))
+                                      :features-sha256 (sha256-hex (json/generate-string (into (sorted-map) features))))
+                                 (review-loop-trial-strategy-enabled? config) (assoc :policy review-loop-trial-strategy-policy))))))
                          ;; An unreadable history gives no k: record nothing rather than a wrong one.
                          (catch Exception e
                            (log! (str "review loop trial decision not recorded: " (.getMessage e)))
@@ -143,8 +145,68 @@
           (append-trial-events! (concat (map #(assoc base :event "pass" :pr %) passed) (when decision [decision])))
           decision))))))
 
+(def review-loop-trial-strategy-threshold
+  "spec §9.2: fixed before use; the November k>=3 pass rate was 85/356." 0.40)
+(def review-loop-trial-strategy-policy "clef2-strategy-v1")
+
+(defn review-loop-trial-strategy-enabled? [config]
+  (and (true? (get-in config [:clef2 :enabled])) (true? (get-in config [:clef2 :strategy]))))
+
+(defn review-loop-trial-strategy
+  "spec §9.2: the fix strategy from Clef 2's pass probability p (nil = no result)
+  and the strategies already given at earlier decision points of the same PR."
+  [p earlier]
+  (cond (not (number? p)) "fallback"
+        (>= p review-loop-trial-strategy-threshold) "focused"
+        (some #{"broad" "rethink" "fallback"} earlier) "rethink"
+        :else "broad"))
+
+(def ^:private review-loop-trial-tail
+  "PR の目的と承認範囲は広げないでください。")
+(def ^:private review-loop-trial-footer
+  "これは承認ではありません。 Gates, the P0/P1 policy, retry limits and budgets are unchanged.\n\n")
+
+(defn- review-loop-trial-text [strategy n]
+  (str "Review loop trial (BOXP-1315): "
+       (case strategy
+         "focused"
+         (str "この PR は P0/P1 の指摘が " n " 回続いています。今回は指摘された箇所を中心に直してください。"
+              "(1) 指摘ごとに原因を確かめて直し、(2) 必須の修正と、直した箇所に関わるテスト・既存の確認は省略せずに通し、(3) 指摘と関係のない書き換えは避けてください。"
+              "(4) 直した指摘の数を Notes に 1 行で残してください。" review-loop-trial-tail)
+         "rethink"
+         (str "この PR は P0/P1 の指摘が " n " 回続き、関連箇所を見直したあとも指摘が残っています。"
+              "直す前に、(1) 今回と前回までの指摘を並べて共通する原因を書き出し、(2) 今の実装方針のままで指摘が止まるかを考え、止まらないなら承認範囲の中で方針を変えて直してください。"
+              "(3) 必須の修正と既存の確認は省略しないでください。(4) 方針を続けるか変えるかの結論と理由を Notes に 1 行で残してください。"
+              review-loop-trial-tail "承認範囲の外が要るなら blocked で本人に返してください。")
+         ;; broad, fallback and the pre-§9 instruction: spec §4.2
+         (str "この PR は P0/P1 の指摘が " n " 回続いています。"
+              "今回の指摘を直す前に、(1) 指摘されたファイルを最初から読み直し、(2) 今回と前回までの指摘と同じ種類の問題が、この PR の変更範囲のほかの箇所にないか洗い出し、(3) 見つけたものをまとめて直してください。"
+              "(4) 見直した範囲と見つけた件数を Notes に 1 行で残してください。" review-loop-trial-tail))
+       review-loop-trial-footer))
+
+(defn- review-loop-trial-choose
+  "spec §9.2-9.3: the strategy record for the newest open decision point. Any
+  read problem falls back to the §4 instruction."
+  [config events target]
+  (try
+    (let [same-pr #(and (= (:pr target) (:pr %)) (= (:trial-id config) (:trial-id %)))
+          p (some #(when (and (same-pr %) (= "clef2" (:event %)) (= "ok" (:status %)) (= (:run target) (:run %))
+                              (number? (:p %)))
+                     (:p %))
+                  (reverse events))
+          earlier (keep #(when (and (same-pr %) (= "instructed" (:event %)) (number? (:k %)) (< (:k %) (:k target))) (:strategy %)) events)
+          [passed total] (:rule-prediction target)
+          rule-p (when (and (number? passed) (number? total) (pos? total)) (/ (double passed) total))
+          strategy (review-loop-trial-strategy p earlier)]
+      {:strategy strategy :strategy-source (if (= "fallback" strategy) "fallback" "clef2")
+       :rule-strategy (review-loop-trial-strategy rule-p earlier) :policy review-loop-trial-strategy-policy})
+    (catch Exception e
+      (log! (str "review loop trial strategy fell back: " (.getMessage e)))
+      {:strategy "fallback" :strategy-source "fallback" :policy review-loop-trial-strategy-policy})))
+
 (defn review-loop-trial-prompt
-  "The intervention instruction (spec §4), or nil. Never includes predictions."
+  "The intervention instruction (spec §4, strategy by §9), or nil. Never includes
+  predictions."
   [ticket-id]
   (try
     (when-let [config (review-loop-trial-config)]
@@ -158,15 +220,14 @@
                                     (some-> (trial-instant (:recorded-at last-ev)) (.isAfter cutoff)))]
                      last-ev)]
           (when (seq open)
-            (let [n (apply max (map :k open))]
+            (let [target (apply max-key :k open)
+                  n (:k target)
+                  choice (when (review-loop-trial-strategy-enabled? config) (review-loop-trial-choose config events target))]
               (with-review-loop-trial-lock
-                (fn [] (append-trial-events! (for [d open] {:trial-id (:trial-id config) :event "instructed" :ticket ticket-id
-                                                            :pr (:pr d) :k (:k d) :recorded-at (now-str)}))))
-              (str "Review loop trial (BOXP-1315): この PR は P0/P1 の指摘が " n " 回続いています。"
-                   "今回の指摘を直す前に、(1) 指摘されたファイルを最初から読み直し、(2) 今回と前回までの指摘と同じ種類の問題が、この PR の変更範囲のほかの箇所にないか洗い出し、(3) 見つけたものをまとめて直してください。"
-                   "(4) 見直した範囲と見つけた件数を Notes に 1 行で残してください。"
-                   "PR の目的と承認範囲は広げないでください。これは承認ではありません。"
-                   " Gates, the P0/P1 policy, retry limits and budgets are unchanged.\n\n"))))))
+                (fn [] (append-trial-events! (for [d open] (merge {:trial-id (:trial-id config) :event "instructed" :ticket ticket-id
+                                                                   :pr (:pr d) :k (:k d) :recorded-at (now-str)}
+                                                                  (when (= d target) choice))))))
+              (review-loop-trial-text (:strategy choice) n))))))
     (catch Exception e
       (log! (str "review loop trial prompt skipped: " (.getMessage e)))
       nil)))
