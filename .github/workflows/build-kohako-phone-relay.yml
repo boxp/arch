@@ -93,7 +93,7 @@ jobs:
           sudo chmod 0666 /dev/kvm
           sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
           image="system-images;android-${API};google_apis;x86_64"
-          yes | "${sdk}/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "${image}" > /dev/null
+          { yes || true; } | "${sdk}/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "${image}" > /dev/null
           echo no | "${sdk}/cmdline-tools/latest/bin/avdmanager" create avd -n smoke -k "${image}" --force > /dev/null
           nohup "${sdk}/emulator/emulator" -avd smoke -no-window -no-audio -no-boot-anim -no-snapshot \
             -gpu swiftshader_indirect -camera-back none > "${RUNNER_TEMP}/emulator.log" 2>&1 &
