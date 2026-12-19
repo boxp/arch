@@ -746,7 +746,9 @@ it('keeps the Even busy lock when an Even run with a run id ends unconfirmed, un
   await flushAll(t)
 })
 
-it('keeps all 250 holds across a restart, without a count limit (example 18)', async () => {
+it('keeps all 250 holds across a restart, without a count limit (example 18)', { timeout: 60_000 }, async () => {
+  // 250 件を書くので、変異試験の計測つきの CI では waitFor の既定 1 秒に収まらないことがある。
+  const slow = { timeout: 15_000 }
   const dir = await tempDir('many')
   const now = Date.now()
   const replies = Array.from({ length: 250 }, (_, i) => ({
@@ -758,17 +760,17 @@ it('keeps all 250 holds across a restart, without a count limit (example 18)', a
   await flushAll(t)
   const again = await start(dir)
   await again.call('evenai', 'messages', again.msg('evenai-0001'))
-  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  await vi.waitFor(() => expect(again.calls).toHaveLength(1), slow)
   const evenApproval = await evenAsk(again, 'evenai-0001')
   // 最も古い返信だけが残っていても断る。
-  await vi.waitFor(() => expect(again.watched).toContain('run-reply-0249'))
+  await vi.waitFor(() => expect(again.watched).toContain('run-reply-0249'), slow)
   for (const r of replies.slice(1)) again.done(r.requestId)
-  await vi.waitFor(() => expect(again.ledger.rows().filter((r) => r.kind === 'once')).toHaveLength(1))
+  await vi.waitFor(() => expect(again.ledger.rows().filter((r) => r.kind === 'once')).toHaveLength(1), slow)
   expect((await again.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
   await vi.waitFor(async () => {
     again.done('reply-0000')
     expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
-  })
+  }, slow)
   await flushAll(t, again)
 })
 
