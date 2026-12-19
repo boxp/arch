@@ -71,7 +71,7 @@ type WorkerLike = Pick<Worker, 'postMessage' | 'terminate'> & {
 
 /**
  * Worker を 1 つだけ作って使い続け、区切りごとの合成を頼む。Worker が壊れたら（読み込めない・SIMD 非対応など）待っている要求を
- * 失敗にして捨て、次の要求で作り直す。モデルの読み込み失敗は Worker 側で忘れ、次の要求で読み込みから試す。
+ * 失敗にして捨て、次の要求で作り直す。90 秒の待ち上限を超えた時も同じく捨てる。モデルの読み込み失敗は Worker 側で忘れ、次の要求で読み込みから試す。
  */
 export function createChibiEngine(deps: { createWorker(): Worker }) {
   let worker: WorkerLike | null = null,
@@ -116,7 +116,11 @@ export function createChibiEngine(deps: { createWorker(): Worker }) {
     return new Promise<Blob>((resolve, reject) => {
       const onAbort = () => {
         pending.delete(id)
-        reject(aborted())
+        // 90 秒の待ち上限で打ち切られた: 読み込みや合成が終わらない Worker の後ろに次の要求を並べないよう、Worker ごと捨てる。
+        // 本人の停止（理由なし）では捨てない（合成は数十〜数百 ms で終わる）。
+        const timedOut = signal.reason instanceof Error && signal.reason.message === 'timeout'
+        reject(timedOut ? signal.reason : aborted())
+        if (timedOut && worker === w) drop(Error('chibi_timeout'))
       }
       signal.addEventListener('abort', onAbort, { once: true })
       pending.set(id, {

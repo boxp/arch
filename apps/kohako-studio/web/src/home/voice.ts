@@ -118,7 +118,8 @@ export function createVoicePlayer(deps: {
       let timedOut = false
       const timer = setTimeout(() => {
         timedOut = true
-        request.abort()
+        // 理由を付けて打ち切る（端末合成は終わらない Worker を捨てる目印にする。BOXP-1320）。
+        request.abort(Error('timeout'))
       }, VOICE_REQUEST_TIMEOUT_MS)
       signal.addEventListener('abort', stop, { once: true })
       try {

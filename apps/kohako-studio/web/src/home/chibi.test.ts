@@ -239,3 +239,73 @@ it('falls back to the BFF when the synthesis hook declines (コハク chosen)', 
   await vi.waitFor(() => expect(events.onEnd).toHaveBeenCalled())
   expect(fetcher).toHaveBeenCalledTimes(1)
 })
+
+it('throws away a worker whose load or synthesis outlives the 90s limit, so the next reading starts on a new worker', async () => {
+  vi.useFakeTimers()
+  try {
+    const f = fakeWorkers()
+    const engine = createChibiEngine({ createWorker: f.create })
+    const audio = {
+      src: '',
+      duration: 1,
+      onplaying: null as null | (() => void),
+      onended: null as null | (() => void),
+      play: vi.fn(async () => {
+        queueMicrotask(() => {
+          audio.onplaying?.()
+          audio.onended?.()
+        })
+      }),
+      pause: vi.fn(),
+      load: vi.fn(),
+      removeAttribute: vi.fn(),
+    }
+    const fetcher = vi.fn() as unknown as typeof fetch
+    const p = createVoicePlayer({
+      fetcher,
+      audio: audio as unknown as HTMLAudioElement,
+      createUrl: () => 'blob:x',
+      revokeUrl: () => {},
+      retryDelay: async () => {},
+      synthesize: (text, signal) => engine.synthesize(text, 'mio', signal),
+    })
+    const first = { onSentence: vi.fn(), onEnd: vi.fn(), onError: vi.fn() }
+    p.speak(['おはよう。'], first, 0)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.create).toHaveBeenCalledTimes(1)
+    // 読み込みが終わらないまま 90 秒を超える。
+    await vi.advanceTimersByTimeAsync(90000)
+    expect(first.onError).toHaveBeenCalled()
+    expect(f.workers[0].terminate).toHaveBeenCalled()
+    // 「続きから読む」: 終わらない Worker の後ろに並ばず、新しい Worker で読み込みから。
+    const again = { onSentence: vi.fn(), onEnd: vi.fn(), onError: vi.fn() }
+    p.speak(['おはよう。'], again, 0)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.create).toHaveBeenCalledTimes(2)
+    const w = f.workers[1]
+    w.reply(wavReply(w.posted[0].id))
+    await vi.advanceTimersByTimeAsync(10)
+    expect(again.onEnd).toHaveBeenCalled()
+    expect(fetcher).not.toHaveBeenCalled()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('keeps the worker when the reading is stopped by hand, and fails the other waiting parts when it times out', async () => {
+  const f = fakeWorkers()
+  const engine = createChibiEngine({ createWorker: f.create })
+  const stop = new AbortController()
+  const a = engine.synthesize('おはよう。', 'mio', stop.signal)
+  stop.abort()
+  await expect(a).rejects.toMatchObject({ name: 'AbortError' })
+  expect(f.workers[0].terminate).not.toHaveBeenCalled()
+  const timeout = new AbortController()
+  const b = engine.synthesize('おはよう。', 'mio', timeout.signal)
+  const c = engine.synthesize('こんばんは。', 'mio', new AbortController().signal)
+  expect(f.create).toHaveBeenCalledTimes(1)
+  timeout.abort(Error('timeout'))
+  await expect(b).rejects.toThrow()
+  await expect(c).rejects.toThrow('chibi_timeout')
+  expect(f.workers[0].terminate).toHaveBeenCalled()
+})
