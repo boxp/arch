@@ -80,7 +80,7 @@ jobs:
           name: kohako-phone-relay-debug
           path: apk
       - name: Start the emulator
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           API: ${{ matrix.api }}
         run: |
@@ -91,15 +91,34 @@ jobs:
             exit 1
           fi
           sudo chmod 0666 /dev/kvm
+          out="${RUNNER_TEMP}/launch-${API}"
+          mkdir -p "${out}"
           sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          # avdmanager and the emulator look in different places unless this is set.
+          export ANDROID_AVD_HOME="${RUNNER_TEMP}/avd"
+          mkdir -p "${ANDROID_AVD_HOME}"
+          echo "ANDROID_AVD_HOME=${ANDROID_AVD_HOME}" >> "${GITHUB_ENV}"
           image="system-images;android-${API};google_apis;x86_64"
-          { yes || true; } | "${sdk}/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "${image}" > /dev/null
-          echo no | "${sdk}/cmdline-tools/latest/bin/avdmanager" create avd -n smoke -k "${image}" --force > /dev/null
+          { yes || true; } | "${sdk}/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "${image}" > "${out}/sdkmanager.txt" 2>&1 || {
+            tail -n 30 "${out}/sdkmanager.txt"
+            exit 1
+          }
+          echo no | "${sdk}/cmdline-tools/latest/bin/avdmanager" create avd -n smoke -k "${image}" --force
+          "${sdk}/emulator/emulator" -list-avds
           nohup "${sdk}/emulator/emulator" -avd smoke -no-window -no-audio -no-boot-anim -no-snapshot \
-            -gpu swiftshader_indirect -camera-back none > "${RUNNER_TEMP}/emulator.log" 2>&1 &
-          "${sdk}/platform-tools/adb" wait-for-device
-          timeout 600 bash -c "until [ \"\$('${sdk}/platform-tools/adb' shell getprop sys.boot_completed | tr -d '\r')\" = 1 ]; do sleep 5; done"
-          "${sdk}/platform-tools/adb" shell input keyevent 82 || true
+            -gpu swiftshader_indirect -camera-back none -accel on > "${out}/emulator.log" 2>&1 &
+          adb="${sdk}/platform-tools/adb"
+          if ! timeout 300 "${adb}" wait-for-device; then
+            echo "::error::the emulator did not come up"
+            tail -n 50 "${out}/emulator.log"
+            exit 1
+          fi
+          if ! timeout 600 bash -c "until [ \"\$('${adb}' shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')\" = 1 ]; do sleep 5; done"; then
+            echo "::error::the emulator did not finish booting"
+            tail -n 50 "${out}/emulator.log"
+            exit 1
+          fi
+          "${adb}" shell input keyevent 82 || true
           echo "${sdk}/platform-tools" >> "${GITHUB_PATH}"
       - name: Install, open, stop and open again
         timeout-minutes: 10
