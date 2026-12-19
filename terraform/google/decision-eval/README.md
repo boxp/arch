@@ -41,3 +41,10 @@ Decision 候補（Gemini）の無料枠を合成例 40 件・1 回だけ測る�
 `google_apikeys_key` の呼び出しは、CI の実行主体（サービスアカウント）が属する `boxp-terraform-ci` に割り当てられる。
 そこで `apikeys.googleapis.com` が無効だと、測定用プロジェクトで有効でも 403 になる（apply run 50429117742・50429971604）。
 本人が 2026-12-19 に `gcloud services enable apikeys.googleapis.com --project boxp-terraform-ci` を実行済みで、`../bootstrap.sh` の一覧にも足した。
+
+## 撤去の進み具合
+
+- 2026-12-19 02:47 UTC: 測定済み（lolice の Job `decision-eval-gemini-1` が合成例 40 件を 1 回送って Completed）。
+- 手順 2: `key.tf` を消した（この変更の apply で鍵と SSM `/lolice/decision-eval/gemini-api-key` が削除される）。
+  lolice 側の ExternalSecret を消す PR が merge されてから merge する。
+- 手順 3（state から外してディレクトリを消す）は次の PR。
