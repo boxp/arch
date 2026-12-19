@@ -129,6 +129,7 @@ jobs:
           out="${RUNNER_TEMP}/launch-${API}"
           mkdir -p "${out}"
           pkg=io.b0xp.kohako.relay
+          trap 'adb logcat -d > "${out}/logcat.txt" || true; adb logcat -d -b crash > "${out}/crash.txt" || true' EXIT
           adb install apk/app-debug.apk | tee "${out}/install.txt"
           grep -q '^Success' "${out}/install.txt"
           adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "${pkg}" | tee "${out}/launcher.txt"
@@ -140,6 +141,7 @@ jobs:
               -n "${pkg}/.MainActivity" | tee "${out}/start-${n}.txt"
             grep -q 'Status: ok' "${out}/start-${n}.txt"
             sleep 8
+            adb exec-out screencap -p > "${out}/screen-${n}-after-8s.png" || true
             adb shell pidof "${pkg}" | tee "${out}/pid-${n}.txt"
             test -s "${out}/pid-${n}.txt"
             adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | tee "${out}/top-${n}.txt"
@@ -155,7 +157,6 @@ jobs:
           adb shell am force-stop "${pkg}"
           sleep 2
           check 2
-          adb logcat -d > "${out}/logcat.txt"
           adb logcat -d -b crash > "${out}/crash.txt"
           if grep -E "FATAL EXCEPTION|Process: ${pkg}" "${out}/crash.txt"; then
             echo "::error::the app crashed"
