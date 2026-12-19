@@ -1,6 +1,6 @@
 # terraform/cloudflare/b0xp.io/decision-eval
 
-BOXP-1305（CD-03）: Clef 2（Workers AI）を合成例 40 件・1 回だけ測るための一時的なトークン。**測定が済んだら撤去する。**
+BOXP-1305（CD-05）: Clef 2（Workers AI）を合成例 40 件・1 回だけ測るための一時的なトークン。**測定が済んだら撤去する。**
 
 | もの | 内容 |
 | --- | --- |
@@ -9,7 +9,7 @@ BOXP-1305（CD-03）: Clef 2（Workers AI）を合成例 40 件・1 回だけ測
 
 ## merge の前提（本人の確認）
 
-- CI 用 Cloudflare トークンに「Account API Tokens Write」があること（無ければ apply が失敗する。権限は足さない）。
+- CI 用 Cloudflare トークンに「Account API Tokens Write」があること。本人が 2026-12-19 に追加し（CD-05 で追加と保持を承認）、同日 01:36 UTC の plan が権限グループの読取を通って成功した（それまでは 403 code 9109）。発行（書込）が通るかは apply で確かまる。通らなければ apply が失敗し、何も作られない。
 - merge すると apply が走り、その場で実トークンができる。
 
 ## 秘密の残る場所

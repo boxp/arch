@@ -1,4 +1,4 @@
-# BOXP-1305 (CD-03): Clef 2 (Workers AI) を合成例 40 件・1 回だけ測るための、期限つき・最小権限のトークン。
+# BOXP-1305 (CD-05): Clef 2 (Workers AI) を合成例 40 件・1 回だけ測るための、期限つき・最小権限のトークン。
 # 測定が済んだら、このディレクトリの資源を消す PR で撤去する（README.md）。
 #
 # - 権限は Workers AI Read だけ（モデルの実行に足りる最小）。対象はこのアカウントだけ。
@@ -6,7 +6,7 @@
 # - 値は SSM へ value_wo（書き込み専用）で渡し、SSM 資源の state には残さない。
 #   cloudflare_account_token の value は state に残る（プロバイダーに書き込み専用の属性がない）。
 #   残った値を無害にするのは失効と削除。
-# - apply には CI 用 Cloudflare トークンの「Account API Tokens Write」が要る。無ければ apply は失敗し、何も作られない。
+# - apply には CI 用 Cloudflare トークンの「Account API Tokens Write」が要る（本人が 2026-12-19 に追加、CD-05）。無ければ apply は失敗し、何も作られない。
 
 # 権限グループの ID は名前で引く（読取）。
 data "cloudflare_account_api_token_permission_groups_list" "workers_ai_read" {
