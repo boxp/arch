@@ -23,5 +23,5 @@ Cloudflare GraphQL Analytics API → exporter（lolice `argoproj/prometheus-oper
 
 ## 入れ替え・撤去
 
-- 入れ替え: `value_wo_version` を上げる PR か、トークンの資源を作り直す PR。
+- 入れ替え: `token.tf` の `local.token_rotation` を 1 つ上げる PR。トークンの作り直しと SSM への新しい値の書き込みが同じ番号で連動する（`value_wo_version` だけを上げると同じ値を書き直すだけ、トークンだけを作り直すと SSM が旧値のまま）。
 - 撤去: lolice から exporter と ExternalSecret を消してから、このディレクトリの資源を消す PR を merge する。
