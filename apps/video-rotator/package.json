@@ -12,7 +12,7 @@
   "devDependencies": {
     "typescript": "latest",
     "vite": "latest",
-    "wrangler": "4.173.1"
+    "wrangler": "4.174.0"
   },
   "dependencies": {
     "@ffmpeg/ffmpeg": "^0.12.15",
