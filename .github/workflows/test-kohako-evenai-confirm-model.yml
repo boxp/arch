@@ -13,6 +13,7 @@ on:
     paths:
       - apps/kohako-studio/bff/contract/evenai-confirm-model/**
       - apps/kohako-studio/bff/contract/evenai-confirm-tla/**
+      - apps/kohako-studio/bff/contract/evenai-parity-tla/**
       - .github/workflows/test-kohako-evenai-confirm-model.yml
   workflow_dispatch: {}
 
@@ -106,6 +107,26 @@ jobs:
       - name: Model-check EvenaiConfirmLink.tla against expected.tsv
         timeout-minutes: 20
         working-directory: apps/kohako-studio/bff/contract/evenai-confirm-tla
+        run: |
+          set -euo pipefail
+          ./run-tlc.sh --fetch "${RUNNER_TEMP}/tla"
+          JAVA="${JAVA_HOME_17_X64:-${JAVA_HOME:-/usr}}/bin/java" TLA2TOOLS_JAR="${RUNNER_TEMP}/tla/tla2tools.jar" \
+            TLC_OUT="${RUNNER_TEMP}/tlc-out" ./run-tlc.sh
+  # BOXP-1309: TLA+ model of how the Even AI adapter matches a spoken approval to the last fully delivered
+  # approval request (apps/kohako-studio/bff/contract/evenai-parity-tla/). Not a required check.
+  tlc-parity:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: Model-check EvenaiParity.tla against expected.tsv
+        timeout-minutes: 5
+        working-directory: apps/kohako-studio/bff/contract/evenai-parity-tla
         run: |
           set -euo pipefail
           ./run-tlc.sh --fetch "${RUNNER_TEMP}/tla"

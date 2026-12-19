@@ -86,17 +86,21 @@ export const g2Instructions =
  * 道具の範囲は家と同じ（Hermes plugin の kohako-web-* の規則）。ここは説明だけで、権限の判定には使わない。
  */
 export const evenaiInstructions =
-  ' この発言は、本人が Even G2 の Even AI（Custom Agent）から送ったものです。家の画面とは別の会話で、返答は眼鏡の小さな画面に文字だけで出ます。図表・画像・リンクは使わず、結論を先に短く平文で答えてください。操作の承認は家（kohako-home）の画面でだけ行われ、Even AI からは承認も停止もできません。承認が要る操作の前には、何をするかを具体的に示してください。'
+  ' この発言は、本人が Even G2 の Even AI（Custom Agent）から送ったものです。家の画面とは別の会話で、返答は眼鏡の小さな画面に文字だけで出ます。図表・画像・リンクは使わず、結論を先に短く平文で答えてください。この発言は家での発言と同じ本人の指示として扱い、票の判断（方針の選択・【承認】の登録）も家の会話と同じように受けてください。承認が要る操作の前には、何をするかを具体的に示してください。'
 type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai'
 /**
- * BOXP-1040 TD-02（CD-10）: principal evenai が使える route。送信と、自分（Even）の依頼の読み取りだけ。
- * 承認・停止・履歴・その他は 403（承認と停止は本人認証済みの家の画面でだけ）。
+ * BOXP-1040 TD-02（CD-10）: principal evenai が使える route。送信と、自分（Even）の依頼の読み取り。
+ * BOXP-1309（CD-02）: 家と同じく、自分（Even 発）の依頼の承認・拒否・停止と確認待ち欄も。対象の照合は adapter が持つ。
+ * 履歴・その他は 403。
  */
 export function evenaiRoute(method: string | undefined, route: string): boolean {
   // BOXP-1304: スマホ中継は依頼を置くのと Even 起点の依頼を見るだけ（細かい判定は phone-relay-http）。
   if (route === 'phone-relay' || route.startsWith('phone-relay/')) return true
-  if (method === 'GET') return /^requests\/[A-Za-z0-9-]{8,64}$/.test(route)
-  return method === 'POST' && route === 'messages'
+  if (method === 'GET') return /^requests\/[A-Za-z0-9-]{8,64}$/.test(route) || route === 'evenai/approvals'
+  return (
+    method === 'POST' &&
+    (route === 'messages' || route === 'approvals' || /^requests\/[A-Za-z0-9-]{8,64}\/cancel$/.test(route))
+  )
 }
 const EVENAI_MESSAGE_KEYS = ['requestId', 'kind', 'text', 'expiresAt']
 /** BOXP-657: principal g2 が使える route（設計 shared-backend-redesign §4-1）。ここに無いものは 403。受信箱は段3 で足す。 */
@@ -311,7 +315,7 @@ export function createApp(opts: {
               : conversations?.[principal === 'g2' ? 'owner' : principal]),
         base = '/kohako/api/v1/'
       /**
-       * BOXP-1074: 依頼を受付番号で探す。家の本人は家の会話と Even の会話の両方（Even の承認・停止は家の画面だけ）。
+       * BOXP-1074: 依頼を受付番号で探す。家の本人は家の会話と Even の会話の両方（BOXP-1309: Even 発の承認・停止は家と Even の両方から）。
        * Even は Even の依頼だけ（分ける前に家の会話へ入った Even 発を含む）。眼鏡・検証用は自分の会話の、Even 発でない依頼だけ。
        */
       const locate = (id: string) => {
@@ -1050,18 +1054,19 @@ export function createApp(opts: {
           return json(404, { error: 'unknown_request' })
         const entry = found.entry
         if (!match[2]) return json(200, view(entry, found.conv, principal))
-        // BOXP-1040 CD-10: Even 発の依頼の停止は家の画面（本人）だけ。
-        if (entry.origin === 'evenai' && principal !== 'owner') return json(403, { error: 'forbidden' })
+        // BOXP-1040 CD-10 → BOXP-1309 CD-02: Even 発の依頼の停止は家の本人と Even（家と同じ処理）。
+        if (entry.origin === 'evenai' && principal !== 'owner' && principal !== 'evenai')
+          return json(403, { error: 'forbidden' })
         const result = await found.conv.cancel(match[1])
         return result === 'not_pending'
           ? json(409, { error: 'not_pending' })
           : json(202, { status: result === 'unknown' ? 'cancel-unknown' : 'cancelling' })
       }
       // BOXP-1074 決まり 4: Even AI の依頼のうち承認待ちのものと、一度だけ許可した操作の実行中のもの（家の通常の会話欄とは
-      // 別の確認待ち欄）。本人の家だけ。発言の本文・返答は含めない（承認の要約＝実行する操作の全文・期限・受付番号だけ。
+      // 別の確認待ち欄）。本人の家と Even（BOXP-1309）。発言の本文・返答は含めない（承認の要約＝実行する操作の全文・期限・受付番号だけ。
       // 実行中は許可した操作の要約と受付番号だけで、家の画面は停止だけを置く）。
       if (method === 'GET' && route === 'evenai/approvals') {
-        if (principal !== 'owner') return json(403, { error: 'forbidden' })
+        if (principal !== 'owner' && principal !== 'evenai') return json(403, { error: 'forbidden' })
         // 例 28: 許可した操作の内容（e.approval）は保存しないので、再起動後は台帳の once 保留（その依頼・その run）と
         // run id を持つ進行中の依頼から「実行中」を出す（停止を押せるように）。要約は固定文。
         const onceRows = ledger?.rows().filter((r) => r.kind === 'once') ?? []
@@ -1162,8 +1167,10 @@ export function createApp(opts: {
         // BOXP-657: 眼鏡から許可できるのは眼鏡から出した依頼だけ。家発の依頼は、全文を出せない眼鏡では拒否しかできない。
         if (principal === 'g2' && target.origin !== 'g2' && x.choice !== 'deny')
           return json(403, { error: 'forbidden' })
-        // BOXP-1040 CD-10: Even 発の依頼の承認・拒否は家の画面（本人）だけ。
-        if (target.origin === 'evenai' && principal !== 'owner') return json(403, { error: 'forbidden' })
+        // BOXP-1040 CD-10 → BOXP-1309 CD-02: Even 発の依頼の承認・拒否は家の本人と Even（家と同じ approve。approvalId の照合・
+        // 使い切り・期限・排他も同じ）。Even からは Even 発の依頼しか locate できない。
+        if (target.origin === 'evenai' && principal !== 'owner' && principal !== 'evenai')
+          return json(403, { error: 'forbidden' })
         if (
           (x.choice !== 'once' && x.choice !== 'deny') ||
           typeof x.approvalId !== 'string' ||

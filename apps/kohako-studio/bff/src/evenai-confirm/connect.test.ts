@@ -519,22 +519,22 @@ it('L-12: 台帳に書けなければ許可は届かず、家の画面へ案内�
   expect(w.h.onces()).toHaveLength(1)
 })
 
-it('L-13: 門が無効（既定）なら今と同じ。番号なし、発言は家へ、Even の POST approvals は 403、記録ファイルは作られない', async () => {
+it('L-13: 門が無効（既定）なら今と同じ。番号なし、発言は家へ、番号では承認されない、記録ファイルは作られない', async () => {
   const w = await world()
   const b = await boot(w)
   expect(await open(w, b)).toEqual({ status: 'home', text: CONFIRM_TEXT.home })
   expect((await b.says('承認 4821')).status).toBe('busy')
   expect((await b.says('拒否')).status).toBe('busy')
-  const card = (await b.homeCards())[0]
+  // BOXP-1309 で本番の POST approvals は Even にも開いた（家と同じ approve。番号の門は通らない）。今の承認待ちと違う id は 409。
   expect(
     (
       await b.call('evenai', 'approvals', {
         requestId: 'evenai-0001',
-        approvalId: card.approval?.approvalId,
+        approvalId: '0000000000000000',
         choice: 'once',
       })
     ).status,
-  ).toBe(403)
+  ).toBe(409)
   expect(w.h.delivered).toEqual([])
   expect(existsSync(join(w.dir, FILE))).toBe(false)
   // 無効のまま再起動しても同じ。
@@ -601,9 +601,8 @@ it('L-15: 家の画面から出した依頼の承認待ちに、門は関与し�
   expect(existsSync(join(w.dir, FILE))).toBe(false)
 })
 
-it('つなぎは本番の BFF に配線されていない（app.ts・server.ts は門を読み込まず、evenai に承認の route は増えていない）', async () => {
+it('つなぎは本番の BFF に配線されていない（app.ts・server.ts は門を読み込まず、evenai に番号の route は無い。BOXP-1309 の承認・停止は家と同じ route）', async () => {
   const { evenaiRoute } = await import('../app.js')
-  expect(evenaiRoute('POST', 'approvals')).toBe(false)
   expect(evenaiRoute('POST', 'evenai/confirm/prompt')).toBe(false)
   for (const name of ['app.ts', 'server.ts', 'conversation.ts', 'gate-ledger.ts', 'config.ts'])
     expect(readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')).not.toMatch(/evenai-confirm|EvenConfirm/)

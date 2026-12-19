@@ -176,7 +176,11 @@ it('home can talk while an Even request waits for approval, and Even never shows
   expect(list.items[0]).toMatchObject({ requestId: 'evenai-0001', origin: 'evenai', status: 'approval' })
   expect(list.items[0].approval.summary).toContain('touch /tmp/x1')
   expect(JSON.stringify(list)).not.toContain('Ready にして')
-  for (const who of ['evenai', 'g2', 'verifier']) expect((await t.call(who, 'evenai/approvals')).status).toBe(403)
+  for (const who of ['g2', 'verifier']) expect((await t.call(who, 'evenai/approvals')).status).toBe(403)
+  // BOXP-1309: Even からも同じ欄を読める（Even 発だけ・同じ要約）。
+  expect((await t.call('evenai', 'evenai/approvals')).body.items).toMatchObject([
+    { requestId: 'evenai-0001', status: 'approval' },
+  ])
   // 家で一度だけ許可 → Hermes へ届き、Even 側で結果が読める。家の履歴には残らない。
   expect((await t.decide('evenai-0001', list.items[0].approval.approvalId, 'once')).status).toBe(200)
   expect(t.approve).toHaveBeenCalledWith('run-evenai-0001', 'once', undefined, undefined)
@@ -239,7 +243,7 @@ it('refuses once-approval while the other conversation runs an approved operatio
   expect(t.stop).toHaveBeenCalledWith('run-evenai-0001')
 })
 
-it('the glasses and Even cannot reach the other side (example 8)', async () => {
+it('the glasses and Even cannot reach the other side; Even reaches its own (example 8, BOXP-1309)', async () => {
   const t = await start()
   await t.call('owner', 'messages', t.msg('home-0001'))
   await t.call('evenai', 'messages', t.msg('evenai-0001'))
@@ -250,11 +254,11 @@ it('the glasses and Even cannot reach the other side (example 8)', async () => {
   expect((await t.call('g2', 'requests/evenai-0001/cancel', {})).status).toBe(404)
   expect((await t.call('g2', 'conversation/transcript')).body.active).toMatchObject({ requestId: 'home-0001' })
   expect((await t.call('evenai', 'requests/home-0001')).status).toBe(404)
-  expect((await t.call('evenai', 'approvals', { requestId: 'evenai-0001', approvalId, choice: 'once' })).status).toBe(
-    403,
-  )
-  expect((await t.call('evenai', 'requests/evenai-0001/cancel', {})).status).toBe(403)
   expect(t.approve).not.toHaveBeenCalled()
+  expect((await t.call('evenai', 'approvals', { requestId: 'evenai-0001', approvalId, choice: 'once' })).status).toBe(
+    200,
+  )
+  expect((await t.call('evenai', 'requests/evenai-0001/cancel', {})).status).toBe(202)
 })
 
 it('keeps an Even approval across a home BFF restart without blocking home (example 6)', async () => {
