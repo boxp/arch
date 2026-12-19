@@ -364,6 +364,29 @@
           (spit (str (review-loop-trial-log-path)) "{broken\n" :append true)
           (is (some? (review-loop-trial-prompt "BOXP-3"))))))))
 
+(deftest strategy-several-open-prs
+  ;; spec §9.3 4 / §9.4: one instruction for the ticket; the other open PR's record
+  ;; carries the same strategy and policy, marked other-pr, and counts as earlier.
+  (with-root [dir]
+    (write-config! dir strategy-config)
+    (let [p (atom 0.20) a "https://github.com/boxp/repo/pull/50" b "https://github.com/boxp/repo/pull/51" a-id "boxp/repo#50" b-id "boxp/repo#51"]
+      (with-redefs [review-loop-trial-clef2! (fake-clef2 p)]
+        (doseq [r ["b1" "b2" "b3"]] (blocking! "BOXP-6" r (gate b ["x"])))
+        (doseq [r ["a1" "a2" "a3" "a4"]] (blocking! "BOXP-6" r (gate a ["y"])))
+        (is (str/includes? (review-loop-trial-prompt "BOXP-6") broad-text))
+        (let [by-pr (into {} (map (juxt :pr identity) (take-last 2 (instructed dir))))]
+          (is (= {:strategy "broad" :strategy-source "clef2" :policy "clef2-strategy-v1" :k 4}
+                 (select-keys (by-pr a-id) [:strategy :strategy-source :policy :k])))
+          (is (= {:strategy "broad" :strategy-source "other-pr" :policy "clef2-strategy-v1" :k 3}
+                 (select-keys (by-pr b-id) [:strategy :strategy-source :policy :k])))
+          (is (not (contains? (by-pr b-id) :rule-strategy))))
+        (testing "PR-B k=4, p=0.20 after its other-pr broad: rethink"
+          (reset! p 0.20)
+          (record-review-loop-trial! "BOXP-6" "a5" {:gate :ci :checked-pr-urls [a]})
+          (blocking! "BOXP-6" "b4" (gate b ["x"]))
+          (is (str/includes? (review-loop-trial-prompt "BOXP-6") rethink-text))
+          (is (= [b-id "rethink" "clef2"] ((juxt :pr :strategy :strategy-source) (last (instructed dir))))))))))
+
 (deftest strategy-choice-table
   (is (= "focused" (review-loop-trial-strategy 0.55 [])))
   (is (= "focused" (review-loop-trial-strategy 0.40 ["broad"])))

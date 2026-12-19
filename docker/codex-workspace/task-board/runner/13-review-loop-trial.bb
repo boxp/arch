@@ -226,7 +226,11 @@
               (with-review-loop-trial-lock
                 (fn [] (append-trial-events! (for [d open] (merge {:trial-id (:trial-id config) :event "instructed" :ticket ticket-id
                                                                    :pr (:pr d) :k (:k d) :recorded-at (now-str)}
-                                                                  (when (= d target) choice))))))
+                                                                  ;; spec §9.3 4: other open PRs got the same instruction
+                                                                  (cond (nil? choice) nil
+                                                                        (= d target) choice
+                                                                        :else (assoc (select-keys choice [:strategy :policy])
+                                                                                     :strategy-source "other-pr")))))))
               (review-loop-trial-text (:strategy choice) n))))))
     (catch Exception e
       (log! (str "review loop trial prompt skipped: " (.getMessage e)))
