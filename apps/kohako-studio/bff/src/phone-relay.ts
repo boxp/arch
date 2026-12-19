@@ -52,6 +52,9 @@ type Saved = {
 }
 type Fail = { status: 400 | 401 | 403 | 404 | 409 | 429; error: string }
 const fail = (status: Fail['status'], error: string): Fail => ({ status, error })
+/** TD-01: 最後の登録の試みの結果（仕様「登録の結果と見え方」）。 */
+export type RegisterResult =
+  'ok' | 'invalid' | 'pairing_none' | 'pairing_expired' | 'pairing_mismatch' | 'unauthenticated'
 
 const isVerb = (v: unknown): v is Verb => typeof v === 'string' && (VERBS as readonly string[]).includes(v)
 const STATES: readonly string[] = [
@@ -155,6 +158,9 @@ export async function createPhoneRelay(opts: {
   let pairing: { code: string; expiresAt: number } | undefined
   let deviceKey = data.device ? readDeviceKey(data.device.publicKey) : undefined
   let deviceStopped: boolean | undefined
+  /** TD-01: 最後の登録の試みと、署名の通った端末の要求が最後に届いた時刻（メモリだけ）。 */
+  let lastRegister: { at: number; result: RegisterResult } | undefined
+  let deviceSeenAt: number | undefined
   const nonces = new Map<string, number>()
   /** 決まり 9: 検索語・端末の状態の値はメモリ上だけ。依頼が終わって 5 分で消す。 */
   const kept = new Map<string, { args: Args; result?: unknown; endedAt: number }>()
@@ -222,6 +228,11 @@ export async function createPhoneRelay(opts: {
     stopped: data.stopped,
     features: { ...data.features },
     ...(deviceStopped !== undefined ? { deviceStopped } : {}),
+    ...(data.device ? { registeredAt: new Date(data.device.registeredAt).toISOString() } : {}),
+    ...(lastRegister
+      ? { lastRegister: { at: new Date(lastRegister.at).toISOString(), result: lastRegister.result } }
+      : {}),
+    ...(deviceSeenAt !== undefined ? { deviceSeenAt: new Date(deviceSeenAt).toISOString() } : {}),
     ...(pairing && pairing.expiresAt > opts.now()
       ? { pairing: { code: pairing.code, expiresAt: new Date(pairing.expiresAt).toISOString() } }
       : {}),
@@ -233,6 +244,41 @@ export async function createPhoneRelay(opts: {
       }),
     ),
   })
+
+  /** 端末の登録の 1 回分（mutate の中で呼ぶ）。合い言葉の無し・期限切れ・違いと署名の失敗を分けて返す。 */
+  const registerOnce = async (
+    h: SignedHeaders,
+    method: string,
+    path: string,
+    body: string,
+  ): Promise<{ status: 200 } | Fail> => {
+    let x: unknown
+    try {
+      x = JSON.parse(body)
+    } catch {
+      return fail(400, 'invalid')
+    }
+    if (!isRecord(x) || Object.keys(x).some((k) => k !== 'code' && k !== 'publicKey')) return fail(400, 'invalid')
+    const key = readDeviceKey(x.publicKey)
+    if (!key || typeof x.code !== 'string') return fail(400, 'invalid')
+    const t = opts.now()
+    if (!pairing) return fail(401, 'pairing_none')
+    if (pairing.expiresAt <= t) {
+      pairing = undefined
+      return fail(401, 'pairing_expired')
+    }
+    if (x.code.toUpperCase() !== pairing.code) return fail(401, 'pairing_mismatch')
+    if (!checkSigned(key, method, path, h, body)) return fail(401, 'unauthenticated')
+    pairing = undefined
+    norm()
+    dropAll(t)
+    data.device = { publicKey: x.publicKey as string, registeredAt: t }
+    deviceKey = key
+    deviceStopped = undefined
+    deviceSeenAt = undefined
+    await save()
+    return { status: 200 }
+  }
 
   /** 端末を置き換える・取り消す。未完了は、実行中なら結果不明、それ以外は取消。 */
   const dropAll = (t: number) => {
@@ -433,27 +479,9 @@ export async function createPhoneRelay(opts: {
      */
     register: (h: SignedHeaders, method: string, path: string, body: string) =>
       mutate(async (): Promise<{ status: 200 } | Fail> => {
-        let x: unknown
-        try {
-          x = JSON.parse(body)
-        } catch {
-          return fail(400, 'invalid')
-        }
-        if (!isRecord(x) || Object.keys(x).some((k) => k !== 'code' && k !== 'publicKey')) return fail(400, 'invalid')
-        const key = readDeviceKey(x.publicKey)
-        if (!key || typeof x.code !== 'string') return fail(400, 'invalid')
-        const t = opts.now()
-        if (!pairing || pairing.expiresAt <= t || x.code.toUpperCase() !== pairing.code)
-          return fail(401, 'unauthorized')
-        if (!checkSigned(key, method, path, h, body)) return fail(401, 'unauthorized')
-        pairing = undefined
-        norm()
-        dropAll(t)
-        data.device = { publicKey: x.publicKey as string, registeredAt: t }
-        deviceKey = key
-        deviceStopped = undefined
-        await save()
-        return { status: 200 }
+        const r = await registerOnce(h, method, path, body)
+        lastRegister = { at: opts.now(), result: r.status === 200 ? 'ok' : (r.error as RegisterResult) }
+        return r
       }),
     unregister: () =>
       mutate(async () => {
@@ -463,13 +491,17 @@ export async function createPhoneRelay(opts: {
         data.device = undefined
         deviceKey = undefined
         deviceStopped = undefined
+        deviceSeenAt = undefined
         await save()
         wake()
         return { status: 200 as const }
       }),
     /** 端末の要求の署名を確かめる（受け取り・結果・停止の知らせの前に route が呼ぶ）。 */
-    verifyDevice: (h: SignedHeaders, method: string, path: string, body: string | Buffer) =>
-      checkSigned(deviceKey, method, path, h, body),
+    verifyDevice: (h: SignedHeaders, method: string, path: string, body: string | Buffer) => {
+      const ok = checkSigned(deviceKey, method, path, h, body)
+      if (ok) deviceSeenAt = opts.now()
+      return ok
+    },
     /** 決まり 1: 受け取り。配達待ちの依頼を渡した時点で実行中にする。無ければ最長 waitMs 待つ。 */
     claim: async (waitMs = POLL_MS, signal?: AbortSignal): Promise<Delivery | undefined> => {
       const until = opts.now() + waitMs

@@ -76,8 +76,14 @@ class RelayCoreTest {
         assertEquals("https://music.youtube.com/search?q=a%20b%26c%3Dd%2F", RelayCore.searchUrl("a b&c=d/"))
     }
 
+    // AGP 8.13 から単体テストのコンパイルで android.jar の JSONObject（similar なし）が先に見えるので、値を Kotlin の Map に直して比べる。
+    private fun plain(x: Any?): Any? = when (x) {
+        is JSONObject -> x.keys().asSequence().associateWith { plain(x.get(it)) }
+        else -> x
+    }
+
     private fun same(expected: String, actual: String) =
-        assertTrue(actual, JSONObject(expected).similar(JSONObject(actual)))
+        assertEquals(actual, plain(JSONObject(expected)), plain(JSONObject(actual)))
 
     @Test
     fun `結果の本文は家が受け取る形だけ`() {

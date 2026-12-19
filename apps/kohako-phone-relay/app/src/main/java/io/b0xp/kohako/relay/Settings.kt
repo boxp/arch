@@ -39,9 +39,37 @@ class Settings(context: Context) {
             prefs.edit().putBoolean("stopped", v).commit()
         }
 
+    /**
+     * 使っている端末の鍵の名前（TD-01: 登録し直しは別の名前で作り、成功した時だけ替える）。
+     * 前の版は鍵を [Registration.ALIAS_A] に置いていたので、記録が無ければそれを使う。
+     */
+    var keyAlias: String?
+        get() = prefs.getString("keyAlias", null) ?: Registration.ALIAS_A.takeIf { Keys.exists(it) }
+        set(v) {
+            prefs.edit().putString("keyAlias", v).commit()
+        }
+
     var registered: Boolean
-        get() = prefs.getBoolean("registered", false) && Keys.exists()
-        set(v) = prefs.edit().putBoolean("registered", v).apply()
+        get() = prefs.getBoolean("registered", false) && keyAlias?.let { Keys.exists(it) } == true
+        set(v) {
+            prefs.edit().putBoolean("registered", v).commit()
+        }
+
+    /** 登録した時刻（ms）。 */
+    var registeredAt: Long
+        get() = prefs.getLong("registeredAt", 0L)
+        set(v) = prefs.edit().putLong("registeredAt", v).apply()
+
+    /** 最後の登録の試み（時刻 ms と [Registration.Outcome.code]）。再起動をまたいで残す。 */
+    var lastRegister: Pair<Long, String>?
+        get() = prefs.getString("lastRegisterCode", null)?.let { prefs.getLong("lastRegisterAt", 0L) to it }
+        set(v) {
+            val e = prefs.edit()
+            if (v == null) e.remove("lastRegisterCode").remove("lastRegisterAt") else e.putLong("lastRegisterAt", v.first).putString("lastRegisterCode", v.second)
+            e.commit()
+        }
+
+    fun hasSecret() = clientSecret.isNotEmpty()
 
     fun ready() = baseUrl.startsWith("https://") && clientId.isNotEmpty() && clientSecret.isNotEmpty()
 
@@ -78,20 +106,21 @@ class Settings(context: Context) {
     }
 }
 
-/** 端末の鍵（P-256、Android Keystore の中で作り、取り出せない）。仕様「端末の登録」2。 */
-object Keys {
-    private const val ALIAS = "kohako-relay-device"
-
+/**
+ * 端末の鍵（P-256、Android Keystore の中で作り、取り出せない）。仕様「端末の登録」2。
+ * 名前は [Registration.ALIAS_A]・[Registration.ALIAS_B] の 2 つを入れ替えて使う（TD-01）。
+ */
+object Keys : Registration.KeyOps {
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
-    fun exists() = store().containsAlias(ALIAS)
+    fun exists(alias: String) = store().containsAlias(alias)
 
     /** 新しく作り直して、公開鍵（SPKI DER の base64url）を返す。 */
-    fun create(): String {
-        delete()
+    override fun create(alias: String): String {
+        delete(alias)
         val g = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
         g.initialize(
-            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
                 .setAlgorithmParameterSpec(java.security.spec.ECGenParameterSpec("secp256r1"))
                 .setDigests(KeyProperties.DIGEST_SHA256)
                 .build(),
@@ -99,14 +128,19 @@ object Keys {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(g.generateKeyPair().public.encoded)
     }
 
-    fun delete() {
+    override fun delete(alias: String) {
         val ks = store()
-        if (ks.containsAlias(ALIAS)) ks.deleteEntry(ALIAS)
+        if (ks.containsAlias(alias)) ks.deleteEntry(alias)
+    }
+
+    fun deleteAll() {
+        delete(Registration.ALIAS_A)
+        delete(Registration.ALIAS_B)
     }
 
     /** DER の ECDSA P-256／SHA-256 署名を base64 で返す。 */
-    fun sign(text: String): String {
-        val key = store().getKey(ALIAS, null) as PrivateKey
+    fun sign(alias: String, text: String): String {
+        val key = store().getKey(alias, null) as PrivateKey
         val s = Signature.getInstance("SHA256withECDSA")
         s.initSign(key)
         s.update(text.toByteArray())

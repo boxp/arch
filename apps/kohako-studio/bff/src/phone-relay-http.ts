@@ -73,7 +73,7 @@ export async function handleDevice(
   const raw = body.toString()
   if (route === 'register') {
     const r = await relay.register(h, 'POST', path, raw)
-    return reply(json, r.status === 401 ? { status: 401, error: 'unauthenticated' } : r)
+    return reply(json, r)
   }
   if (!relay.verifyDevice(h, 'POST', path, body)) return json(401, { error: 'unauthenticated' })
   const p = parse(body)
