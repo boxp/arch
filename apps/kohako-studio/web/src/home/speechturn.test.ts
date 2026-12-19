@@ -201,3 +201,27 @@ it('読み上げの途中で保留にした送信待ちは解き、ほかの理�
     expect([queue.held, speaking]).toEqual([after, false])
   }
 })
+
+it('素早い連打は 1 回の操作とみなし、すぐ読み始めた次の発言を飛ばさない', () => {
+  let time = 1000,
+    done = 0
+  const { skip } = createSpeechTurn({
+    // 次の発言（通知など）がその場で読まれ始める、いちばん悪い場合。
+    speaking: () => true,
+    silence: () => {},
+    clear: () => {},
+    queue: new MessageQueue(),
+    done: () => done++,
+    now: () => time,
+  })
+  const press = (after: number) => {
+    time += after
+    skip()
+    return done
+  }
+  expect(press(0)).toBe(1)
+  // 続けて押している間は、初めの 1 回から時間がたっても同じ操作。
+  expect([press(180), press(400), press(400)]).toEqual([1, 1, 1])
+  // 間を空けて押せば、次の発言をスキップできる。
+  expect(press(600)).toBe(2)
+})

@@ -93,7 +93,7 @@ async function scenario(label, { voice, viewport = { width: 1440, height: 900 },
     /** 「あ」の返答を待たせている間に送信待ちを積み、それから返答を届ける。 */
     begin: async (queued) => { log.gate['あ'] = true; await h.say('あ'); await h.state('thinking'); await page.waitForFunction(() => !document.getElementById('stop').hidden); for (const q of queued) await h.say(q); log.gate['あ'] = false; await h.state('speaking') },
     playing: (n = 1) => page.waitForFunction((n) => window.heard.length >= n, n, { timeout: 60000 }),
-    skip: () => page.evaluate(() => { const b = document.getElementById('hush'); if (b.hidden) throw Error('button hidden'); window.skippedAt = performance.now(); window.skippedWall = Date.now(); b.click() }),
+    skip: () => page.evaluate(() => { const b = document.getElementById('hush'); if (b.hidden) throw Error('button hidden'); window.skippedAt = performance.now(); window.skippedWall = Date.now(); window.prefsBefore = localStorage.getItem('kohako-home-prefs'); b.click() }),
   }
   try {
     await page.goto(`${origin}/kohako/home.html?acting=0&face=static&daypart=day`)
@@ -121,7 +121,7 @@ async function verifyQueueDrained(h, before) {
   check('鳴っていた音はその場で止まる', hs.slice(0, before).every((x) => x.end !== null && x.end <= at + 50), hs.slice(0, before).map((x) => [x.text.slice(0, 5), x.end - at]))
   check('音が重ならない', hs.every((x, i) => !i || (hs[i - 1].end !== null && x.at >= hs[i - 1].end - 30)), hs.map((x) => [x.at, x.end]))
   check('最後は待機へ戻り「続きから読む」を出さない', ui.state === 'done' && !ui.resume && !ui.hush, ui.state)
-  check('読み上げ設定を変えない', ui.speech && ui.prefs === (await page.evaluate(() => localStorage.getItem('kohako-home-prefs'))), ui)
+  check('読み上げ設定を変えない', ui.speech && !!ui.prefs && ui.prefs === (await page.evaluate(() => window.prefsBefore)), ui)
   check('会話履歴に飛ばした返答の全文が残る', plain(ui.log).includes('赤い屋根の家まで行きましょう。'), ui.log.length)
   check('処理の停止は送らない', log.cancels === 0, log.cancels)
 }
@@ -136,7 +136,7 @@ for (const voice of voices) {
   await scenario(`${voice}-終了直前`, { voice }, async (h) => {
     await h.begin(['い', 'う'])
     // 「あ」の最後の区切りが鳴り終わる約 30ms 前に、ページの中から押す。
-    await h.page.evaluate((end) => new Promise((resolve, reject) => { const t0 = performance.now(), tick = () => { const last = window.heard.at(-1); if (performance.now() - t0 > 60000) return reject(Error('timeout')); if (last?.text.trim().endsWith(end) && performance.now() >= last.at + last.seconds * 1000 - 30) { const b = document.getElementById('hush'); window.skippedAt = performance.now(); window.skippedWall = Date.now(); window.wasHidden = b.hidden; b.click(); return resolve() } setTimeout(tick, 4) }; tick() }), '行きましょう。')
+    await h.page.evaluate((end) => new Promise((resolve, reject) => { const t0 = performance.now(), tick = () => { const last = window.heard.at(-1); if (performance.now() - t0 > 60000) return reject(Error('timeout')); if (last?.text.trim().endsWith(end) && performance.now() >= last.at + last.seconds * 1000 - 30) { const b = document.getElementById('hush'); window.skippedAt = performance.now(); window.skippedWall = Date.now(); window.prefsBefore = localStorage.getItem('kohako-home-prefs'); window.wasHidden = b.hidden; b.click(); return resolve() } setTimeout(tick, 4) }; tick() }), '行きましょう。')
     h.check('押した時点でまだ読み上げ中', !(await h.page.evaluate(() => window.wasHidden)))
     const n = (await h.heard()).filter((x) => plain(REPLIES['あ']).includes(plain(x.text))).length
     await verifyQueueDrained(h, n)
@@ -154,7 +154,7 @@ const voice = voices[0]
 await scenario('スマホ幅・連打', { voice, viewport: { width: 412, height: 915 }, latency: 50 }, async (h) => {
   await h.begin(['い', 'う']); await h.playing(); await h.shot('button-mobile')
   const n = (await h.heard()).length, box = await h.page.locator('#hush').boundingBox()
-  await h.page.evaluate(() => { window.skippedAt = performance.now(); window.skippedWall = Date.now() })
+  await h.page.evaluate(() => { window.skippedAt = performance.now(); window.skippedWall = Date.now(); window.prefsBefore = localStorage.getItem('kohako-home-prefs') })
   const x = box.x + box.width / 2, y = box.y + box.height / 2
   await h.page.touchscreen.tap(x, y); await h.page.evaluate(() => { window.skippedAt = performance.now() }); await h.page.waitForTimeout(180); await h.page.touchscreen.tap(x, y)
   await verifyQueueDrained(h, n)
@@ -172,6 +172,17 @@ await scenario('通知', { voice }, async (h) => {
   const n = (await h.heard()).length; await h.skip()
   await h.page.waitForFunction(() => document.getElementById('reply').textContent.includes('通知乙'), null, { timeout: 45000 }); await h.playing(n + 1); await h.state('done')
   const after = joined((await h.heard()).slice(n)); h.check('次の通知を全文 1 回読み、前の通知は鳴らない', after.includes('乙の本文です。') && !after.includes('甲') && after.split('乙の本文').length === 2, after)
+})
+await scenario('通知がすぐ始まる連打', { voice, latency: 50 }, async (h) => {
+  await h.begin([]); await h.playing()
+  h.log.notices.push({ eventId: 'event-1327-丙', source: 'hermes-cron', title: '通知丙', body: '丙の本文です。', receivedAt: new Date().toISOString() })
+  await h.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); await h.page.waitForTimeout(300)
+  const n = (await h.heard()).length
+  // 1 回目の後、通知の読み上げが始まってボタンが出た瞬間に 2 回目を押す。
+  const gap = await h.page.evaluate(() => new Promise((resolve) => { const b = document.getElementById('hush'), t0 = performance.now(); b.click(); const tick = () => { const t = performance.now() - t0; if (!b.hidden && document.getElementById('reply').textContent.includes('通知丙')) { b.click(); return resolve(t) } if (t > 45000) return resolve(null); setTimeout(tick, 4) }; tick() }))
+  h.check('2 回目は連打の間隔（0.5 秒未満）で、次の読み上げに当たった', gap !== null && gap < 450, gap)
+  await h.playing(n + 1).catch(() => {}); await h.state('done')
+  const after = joined((await h.heard()).slice(n)); h.check('連打しても次の通知を全文 1 回読む', after.split('丙の本文です。').length === 2 && !after.includes('赤い'), after)
 })
 await scenario('停止と録音終了', { voice }, async (h) => {
   h.log.gate['あ'] = true; await h.say('あ'); await h.page.waitForFunction(() => !document.getElementById('stop').hidden); await h.page.click('#stop'); await h.page.waitForTimeout(300)
