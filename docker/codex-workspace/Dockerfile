@@ -35,7 +35,7 @@ ARG NODE_MAJOR=26
 # BOXP-851: Poteto official pstack (cursor/plugins). Claude Code loads the generated
 # harness/pstack/claude-code tree, only for tickets with `agent-plugins: pstack`.
 # Update by changing the commit (pstack 0.15.49 at this commit).
-ARG PSTACK_COMMIT=4d5593ed7f5d978ab643800443aad3d8c131d289
+ARG PSTACK_COMMIT=f99500fad55ea7f3fd1e54fc392364c0762321bc
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV CODEX_TASK_BOARD_CLAUDE_BIN=/usr/bin/claude
