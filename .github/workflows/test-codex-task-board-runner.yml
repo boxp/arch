@@ -134,6 +134,7 @@ jobs:
           time bb tests/codex-workspace/spec-index-watch-test.bb
           time bb tests/codex-workspace/task-board-todos-test.bb
           time bb tests/codex-workspace/task-board-same-file-review-test.bb
+          time bb tests/codex-workspace/task-board-review-loop-trial-test.bb
           time bb tests/codex-workspace/task-board-review-context-test.bb
           time bb tests/codex-workspace/task-board-review-history-test.bb
           time bb tests/codex-workspace/task-board-review-criteria-test.bb

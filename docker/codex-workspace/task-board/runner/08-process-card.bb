@@ -231,6 +231,7 @@
                     _ (reset! findings-gate gate-result)
                     _ (when gate-result (record-gate-pr-registrations! ticket-id run-id gate-result))
                     _ (when gate-result (try (record-same-file-review-streak! ticket-id run-id gate-result) (catch Throwable e (log! (str "same-file review streak recording failed: " (.getMessage e))))))
+                    _ (when gate-result (try (record-review-loop-trial! ticket-id run-id gate-result) (catch Throwable e (log! (str "review loop trial recording failed: " (.getMessage e))))))
                     review-gate (if gate-result
                                   (let [gate-result (assoc gate-result :diagnostic
                                                            (persist-pr-gate-diagnostic! ticket-id run-id gate-result))]
