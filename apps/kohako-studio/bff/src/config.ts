@@ -98,6 +98,16 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     (!team || !/^[A-Za-z0-9._-]{1,200}$/.test(phoneRelayClientId) || !/^[a-f\d]+$/i.test(phoneRelayAudience))
   )
     throw Error('invalid phone relay configuration')
+  // BOXP-1326: 家のコハコが自分から話しかける試行の開始時刻（時差つきの ISO 8601）。未設定なら無効。長さは talk.ts の定数（7 日）。
+  const talkStart = env.KOHAKO_TALK_START_AT || undefined,
+    talkStartAt = talkStart === undefined ? undefined : Date.parse(talkStart)
+  if (
+    talkStart !== undefined &&
+    (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$/.test(talkStart) ||
+      !Number.isFinite(talkStartAt) ||
+      !dataDir)
+  )
+    throw Error('invalid talk configuration')
   const port = Number(env.KOHAKO_BFF_PORT ?? '8787')
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('invalid port')
   return {
@@ -121,6 +131,9 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     // BOXP-944 CD-03: Crystal701 のひとこと専用の入口。audience kohako-bff-telop の SA token だけを通す（既定は無効）。
     telopEnabled: env.KOHAKO_TELOP_ENABLED === 'true',
     telopUsername: env.KOHAKO_TELOP_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',
+    talkStartAt,
+    // 中継 kohako-talk-relay の token（audience kohako-bff-talk）だけを通す。
+    talkUsername: env.KOHAKO_TALK_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',
     quotaUrl:
       env.KOHAKO_STATUS_QUOTA_URL ??
       'http://codex-workspace-ai-ops-metrics.codex-workspace.svc.cluster.local:9464/metrics',

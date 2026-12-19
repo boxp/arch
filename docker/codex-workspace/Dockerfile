@@ -235,6 +235,7 @@ COPY model-updates/ /opt/codex-workspace/model-updates/
 COPY infra-diagram-refresh/ /opt/codex-workspace/infra-diagram-refresh/
 COPY site-refresh/ /opt/codex-workspace/site-refresh/
 COPY kohako-telop/ /opt/codex-workspace/kohako-telop/
+COPY kohako-talk/ /opt/codex-workspace/kohako-talk/
 COPY skills/ /opt/codex-workspace/skills/
 # BOXP-634: Owner-only login page for the AI CLIs (codex-auth.b0xp.io).
 COPY auth-gateway/ /opt/codex-workspace/auth-gateway/

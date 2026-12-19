@@ -479,6 +479,26 @@ export function createConversation({
     get lastUse() {
       return lastUse
     },
+    /**
+     * BOXP-1326 決まり 2・3: 話しかけの判定に使ってよい往復。家の画面からの文字の発言で、返答まで終わったものだけ。
+     * 眼鏡・Even・通知への返信・現場・レビュー返信・なでる・添付つきは入口の印で除く（中身の除外は talk.ts）。
+     */
+    talkSource() {
+      return [...entries.values()].flatMap((e) =>
+        e.status === 'done' &&
+        e.kind === 'text' &&
+        e.text !== undefined &&
+        e.reply &&
+        e.views &&
+        !e.origin &&
+        !e.resume &&
+        !e.visit &&
+        !e.reviewKey &&
+        !e.attachments?.length
+          ? [{ at: e.createdAt, text: e.text, reply: e.reply.text }]
+          : [],
+      )
+    },
     /** BOXP-811: 同じ発言で照合し直せるか（待ち中、または未送信・確認できずに終わり、本文をメモリに持ち、予約が残る期間内）。 */
     retryable(e: Entry) {
       if (e.status === 'pending') return !!e.delivery
