@@ -4,14 +4,14 @@
 #
 # 使い方:
 #   JAVA=/path/to/java TLA2TOOLS_JAR=/path/to/tla2tools.jar ./run-tlc.sh
-#   ./run-tlc.sh --fetch DIR      # tla2tools.jar v1.7.4 を DIR に取得 (sha256 を確認)
+#   ./run-tlc.sh --fetch DIR      # tla2tools.jar v1.8.0 を DIR に取得 (sha256 を確認)
 # 出力: 1 行 = 版 性質 結果。expected.tsv と違えば終了コード 1。反例は $TLC_OUT/<版>.<性質>.out に残る。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-# v1.8.0 は作り直され続ける pre-release で sha256 が変わるため、安定版 v1.7.4 に固定する。
-JAR_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
-JAR_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+# v1.8.0 は 2026-12-16 に正式版として公開し直された (jar の sha256 も変わった)。その正式版に固定する。
+JAR_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+JAR_SHA256="b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
 
 if [[ "${1:-}" == "--fetch" ]]; then
   dir="${2:?usage: run-tlc.sh --fetch DIR}"
@@ -68,7 +68,7 @@ INVARIANT TypeOK
 INVARIANT ${prop}
 CFG
     log="${out}/${name}.${prop}.out"
-    if "${JAVA}" -XX:+UseParallelGC -cp "${TLA2TOOLS_JAR}" tlc2.TLC -deadlock -workers 1 \
+    if "${JAVA}" -XX:+UseParallelGC -cp "${TLA2TOOLS_JAR}" tlc2.TLC -noGenerateSpecTE -deadlock -workers 1 \
       -metadir "${out}/states/${name}.${prop}" -config "${cfg}" EvenaiConfirmLink.tla >"${log}" 2>&1; then
       result=ok
     elif grep -q "Invariant ${prop} is violated" "${log}"; then
