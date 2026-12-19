@@ -149,4 +149,118 @@
     (testing "recording runs after the BOXP-588 record and cannot break the gate"
       (is (re-find #"record-same-file-review-streak! ticket-id run-id gate-result\).*\n.*\(try \(record-review-loop-trial! ticket-id run-id gate-result\) \(catch Throwable" (parts "08-process-card.bb"))))))
 
+
+;; ---- spec §8: Clef 2 prediction alongside the trial (CD-05) ----
+(def now-i (java.time.Instant/parse "2026-12-19T12:00:00Z"))
+(def fresh-usage {:status "ok" :success 1 :neurons 239.1 :fetched-at (- (.getEpochSecond now-i) 300)})
+(defn live-usage [] (assoc fresh-usage :fetched-at (- (.getEpochSecond (java.time.Instant/now)) 60)))
+(defn attempts [n at] (vec (repeat n {:event "clef2-attempt" :recorded-at at})))
+
+(deftest clef2-check
+  (testing "spec §8.3 examples"
+    (is (nil? (review-loop-trial-clef2-check fresh-usage [] now-i)) "fresh usage, no attempts: send")
+    (is (= "daily-neurons" (review-loop-trial-clef2-check (assoc fresh-usage :neurons 8001) [] now-i)))
+    (is (nil? (review-loop-trial-clef2-check (assoc fresh-usage :neurons 8000) [] now-i)) "8,000 is still inside")
+    (is (= "usage-unknown" (review-loop-trial-clef2-check (assoc fresh-usage :fetched-at (- (.getEpochSecond now-i) 1860)) [] now-i)) "31 minutes old")
+    (is (= "usage-unknown" (review-loop-trial-clef2-check (assoc fresh-usage :success 0) [] now-i)))
+    (is (= "usage-unknown" (review-loop-trial-clef2-check {:status "unavailable"} [] now-i)))
+    (is (= "usage-unknown" (review-loop-trial-clef2-check (dissoc fresh-usage :neurons) [] now-i)) "no series is not zero")
+    (is (= "daily-cap" (review-loop-trial-clef2-check fresh-usage (attempts 20 "2026-12-19T01:00:00Z") now-i)))
+    (is (nil? (review-loop-trial-clef2-check fresh-usage (attempts 19 "2026-12-19T01:00:00Z") now-i)))
+    (is (nil? (review-loop-trial-clef2-check fresh-usage (attempts 20 "2026-12-18T23:59:59Z") now-i)) "yesterday does not count for the day")
+    (is (= "monthly-cap" (review-loop-trial-clef2-check fresh-usage (attempts 200 "2026-12-02T00:00:00Z") now-i)))
+    (is (nil? (review-loop-trial-clef2-check fresh-usage (attempts 200 "2026-11-30T00:00:00Z") now-i)) "last month does not count")))
+
+(deftest clef2-usage-parse
+  (let [body (fn [rs] (json/generate-string {:status "success" :data {:resultType "vector" :result rs}}))
+        s (fn [nm labels v] {:metric (assoc labels :__name__ nm) :value [1797684082.6 (str v)]})
+        ok [(s "cloudflare_workers_ai_neurons_utc_day" {:date "2026-12-19" :basis "graphql_analytics"} 239.1)
+            (s "cloudflare_workers_ai_neurons_fetched_timestamp_seconds" {:date "2026-12-19"} 1797683917)
+            (s "cloudflare_workers_ai_usage_last_attempt_success" {} 1)]]
+    (is (= {:status "ok" :neurons 239.1 :fetched-at 1797683917 :success 1}
+           (parse-review-loop-trial-clef2-usage (body ok) "2026-12-19")))
+    (is (nil? (:neurons (parse-review-loop-trial-clef2-usage (body ok) "2026-12-20"))) "another day's series is not today's")
+    (is (= "unavailable" (:status (parse-review-loop-trial-clef2-usage "{broken" "2026-12-19"))))
+    (is (= "unavailable" (:status (parse-review-loop-trial-clef2-usage (json/generate-string {:status "error"}) "2026-12-19"))))))
+
+(deftest clef2-request-body
+  (let [features {:k 3 :findings 2 :p0 1 :p1 1 :files 2 :repeat-files 1 :same-file-escalation true}
+        b (review-loop-trial-clef2-body features)
+        s (json/generate-string b)]
+    (is (= "clef-2" (:model b)))
+    (is (= "noul" (get-in b [:questions :q :type])))
+    (is (= features (json/parse-string (last (str/split-lines (:state b))) true)) "the state carries exactly the 7 features")
+    (is (not (re-find #"(?i)boxp|#|/|github|pull|trial|run" s)) "no identifiers in what is sent")
+    (is (< (count (.getBytes s "UTF-8")) 4096) "fits the relay's 4KB body limit")
+    (is (thrown? Exception (review-loop-trial-clef2-body (assoc features :ticket "BOXP-1"))) "an unexpected key is never sent")))
+
+(defn serve! [handler]
+  (let [port (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
+        stop (org.httpkit.server/run-server handler {:port port :ip "127.0.0.1"})]
+    [(str "http://127.0.0.1:" port "/clef-2") stop]))
+
+(deftest clef2-flow
+  (with-root [dir]
+    (write-config! dir {:clef2 {:enabled true}})
+    (let [received (atom [])
+          [url stop] (serve! (fn [req] (swap! received conj (slurp (:body req)))
+                               {:status 200 :headers {"Content-Type" "application/json"}
+                                :body (json/generate-string {:result {:answers {:q 0.37}} :success true})}))
+          pr-url "https://github.com/boxp/repo/pull/21"
+          clef2 (fn [] (filterv #(= "clef2" (:event %)) (events dir)))]
+      (try
+        (with-redefs [review-loop-trial-clef2-url (fn [] url)
+                      review-loop-trial-clef2-usage live-usage]
+          (doseq [r ["f1" "f2" "f3"]] (blocking! "BOXP-1" r (gate pr-url ["src/a.bb"])))
+          (is (= 1 (count @received)) "sent once at the decision point")
+          (is (not (re-find #"(?i)boxp|repo|src/|secret|f3" (first @received))) "no identifiers leave the runner")
+          (let [[c] (clef2) d (first (decisions dir))]
+            (is (= {:status "ok" :p 0.37 :features-sha256 (:features-sha256 d) :run "f3" :pr "boxp/repo#21"}
+                   (select-keys c [:status :p :features-sha256 :run :pr]))))
+          (is (= 1 (count (filter #(= "clef2-attempt" (:event %)) (events dir)))))
+          (testing "re-processing the same run does not send again"
+            (record-review-loop-trial! "BOXP-1" "f3" (gate pr-url ["src/a.bb"]))
+            (is (= 1 (count @received))))
+          (testing "the prediction never reaches the worker prompt"
+            (is (nil? (review-loop-trial-prompt "BOXP-1")) "control group"))
+          (with-redefs [review-loop-trial-clef2-usage (fn [] {:status "unavailable"})]
+            (blocking! "BOXP-1" "f4" (gate pr-url ["src/a.bb"]))
+            (is (= 1 (count @received)) "usage unknown: not sent")
+            (is (= ["skipped" "usage-unknown"] ((juxt :status :reason) (last (clef2)))))))
+        (finally (stop))))))
+
+(deftest clef2-failures-and-default
+  (with-root [dir]
+    (testing "without :clef2 nothing is sent and no clef2 record is made"
+      (write-config! dir {})
+      (let [called (atom 0)]
+        (with-redefs [review-loop-trial-clef2-usage (fn [] (swap! called inc) fresh-usage)]
+          (doseq [r ["d1" "d2" "d3"]] (blocking! "BOXP-1" r (gate "https://github.com/boxp/repo/pull/30" ["a"]))))
+        (is (zero? @called))
+        (is (empty? (filter #(str/starts-with? (str (:event %)) "clef2") (events dir))))))
+    (testing "a 429 is recorded as failed, not retried, and does not break the decision record"
+      (write-config! dir {:clef2 {:enabled true}})
+      (let [hits (atom 0)
+            [url stop] (serve! (fn [_] (swap! hits inc) {:status 429 :body "{}"}))]
+        (try
+          (with-redefs [review-loop-trial-clef2-url (fn [] url)
+                        review-loop-trial-clef2-usage live-usage]
+            (blocking! "BOXP-1" "d4" (gate "https://github.com/boxp/repo/pull/30" ["a"]))
+            (record-review-loop-trial! "BOXP-1" "d4" (gate "https://github.com/boxp/repo/pull/30" ["a"])))
+          (finally (stop)))
+        (is (= 1 @hits))
+        (is (= ["failed"] (mapv :status (filter #(= "clef2" (:event %)) (events dir)))))
+        (is (= 2 (count (decisions dir))))))
+    (testing "an unreachable relay is failed, not an exception"
+      (with-redefs [review-loop-trial-clef2-url (fn [] "http://127.0.0.1:1/clef-2")
+                    review-loop-trial-clef2-usage live-usage]
+        (blocking! "BOXP-1" "d5" (gate "https://github.com/boxp/repo/pull/30" ["a"])))
+      (is (= ["failed" "failed"] (mapv :status (filter #(= "clef2" (:event %)) (events dir))))))
+    (testing "after the trial ends nothing is sent"
+      (write-config! dir {:clef2 {:enabled true} :starts-at (instant -9) :ends-at (instant -1)})
+      (let [called (atom 0)]
+        (with-redefs [review-loop-trial-clef2-usage (fn [] (swap! called inc) (live-usage))]
+          (blocking! "BOXP-1" "d6" (gate "https://github.com/boxp/repo/pull/30" ["a"])))
+        (is (zero? @called))))))
+
 (let [result (run-tests 'user)] (when (pos? (+ (:fail result) (:error result))) (System/exit 1)))

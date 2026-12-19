@@ -20,3 +20,13 @@
 - 仕様（例と状態遷移図）→ 仕様の例から書いたテストが失敗することを確認 → 実装で通過。
 - Lean は不使用: 規則は追記のみの記録と設定から決まる関数で、テストで仕様の例を直接確かめる。
 - TLA+ は不使用: 記録は BOXP-588 と同じく 1 つの Runner プロセスのファイルロック下の追記で、並行する書き手がない。並行実行は網羅していない。
+
+## 追記（2026-12-19、CD-05: Clef 2 予測の並走）
+
+本人の選択 1 と「月 100 円」（CD-05）を受けて、本試行に限り Clef 2 の実運用予測を並走させる。仕様は vault `Projects/review-loop-trial/spec.md` §8。
+
+1. arch `terraform/cloudflare/b0xp.io/review-loop-trial-clef2/`: Workers AI Read だけの専用トークン（期限 2027-02-14T08:00Z）と SSM `/lolice/codex-workspace/clef2-trial-cloudflare-api-token`（value_wo）。BOXP-1305 の鍵は使わない（撤去済み）。
+2. arch Runner `13-review-loop-trial.bb`: decision 記録後に、上限（日 20・月 200）と Grafana の当日 neurons（8,000 以下・取得 30 分以内・success=1）を確かめてから、特徴量 7 項目だけを Pod 内の中継へ送る。送る前に attempt を記録し再送しない。結果はローカル jsonl だけ。
+3. lolice `argoproj/codex-workspace`: 鍵を持つ envoy 中継（127.0.0.1:13010、POST /clef-2 だけ、本文 4KB 以下、1 日 30 件の local rate limit）と ExternalSecret。Runner・エージェントのコンテナには鍵を置かない（BOXP-803 と同じ形）。
+4. 順序: arch merge → apply（トークン・SSM）とイメージ build → lolice merge → 反映確認 → review-loop-trial.edn に `:clef2 {:enabled true}` を足す（salt・開始・終了・trial-id は変えない、CD-03）→ 合成の特徴量 1 件で経路確認 → 判断点の実記録確認。
+5. 試行終了（2027-02-13T08:00:19Z）で Runner は送らなくなり、トークンは翌日失効。撤去 PR は終了回収の run で出す。
