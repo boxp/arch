@@ -25,6 +25,7 @@
                 "10-prune-loop.bb"
                 "11-self-tests.bb"
                 "12-shutdown-home.bb"
+                "13-review-loop-trial.bb"
   ]]
     (load-file (str (fs/path dir part)))))
 ;; BOXP-1246: end of ordered runner parts.
