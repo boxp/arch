@@ -45,6 +45,8 @@ export function createVoicePlayer(deps: {
   revokeUrl(url: string): void
   retryDelay?(): Promise<void>
   mixer?: { enabled(): boolean; context(): Promise<AudioContext | null>; gain(): number }
+  /** BOXP-1320: 端末で合成する声。Blob を返す約束を返せばそれを使い、null なら BFF の合成へ送る。 */
+  synthesize?(text: string, signal: AbortSignal): Promise<Blob> | null
 }) {
   let generation = 0,
     controller = new AbortController(),
@@ -120,6 +122,8 @@ export function createVoicePlayer(deps: {
       }, VOICE_REQUEST_TIMEOUT_MS)
       signal.addEventListener('abort', stop, { once: true })
       try {
+        const local = deps.synthesize?.(sentence, request.signal)
+        if (local) return await local
         const r = await fetcher('/kohako/api/v1/tts', {
           method: 'POST',
           credentials: 'same-origin',

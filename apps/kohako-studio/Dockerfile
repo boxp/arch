@@ -10,6 +10,9 @@ COPY nginx.conf /nginx.conf
 # BFF イメージの文脈は bff/ だけなので、この試験は web 側で /bff/src を読んで走らせる（読むだけ）
 COPY bff/src/ /bff/src/
 RUN npm run typecheck && npm run check && npm test && npm run build
+# BOXP-1320: 端末で合成する試用声 chibi-tts のモデル（int4 2 本と辞書、計約 10 MB）を /kohako/chibi/ へ同梱する。
+# chibi-runtime の catalog が固定する revision から取り、サイズと SHA-256 が合わなければビルドを失敗させる。
+RUN node scripts/fetch-chibi-models.mjs dist/chibi
 
 # 試作候補: candidates/fetch.sh が取り出した各版を /kohako/candidates/<id>/ 用に個別ビルドする。
 FROM node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS candidates-build

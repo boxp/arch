@@ -13,10 +13,15 @@ it('keeps コハク as the default and sends a former drama3 choice back to コ�
   expect(parsePrefs('{"voice":"other"}').voice).toBe('kohaku')
 })
 
-it('offers only コハク and the device voice in the settings, without the trial voice note', () => {
+it('offers コハク, the device voice and the two chibi-tts voices in the settings, without the Drama-3 note', () => {
   const html = readFileSync(new URL('../../home.html', import.meta.url), 'utf8')
   const select = /<select id="pref-voice">([\s\S]*?)<\/select>/.exec(html)?.[1] ?? ''
-  expect([...select.matchAll(/<option value="([^"]+)"/g)].map((m) => m[1])).toEqual(['kohaku', 'browser'])
+  expect([...select.matchAll(/<option value="([^"]+)"/g)].map((m) => m[1])).toEqual([
+    'kohaku',
+    'browser',
+    'chibi-mio',
+    'chibi-yamato',
+  ])
   expect(html).not.toMatch(/Drama-3|drama3|Fish Audio/)
 })
 
