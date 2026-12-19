@@ -60,3 +60,93 @@ jobs:
             apps/kohako-phone-relay/app/build/outputs/apk/debug/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
+
+  # BOXP-1304 TD-02: install the APK built above on an emulator and check that it opens, shows
+  # its first screen (いまの状態・次にすること) and opens again after being stopped, on the lowest
+  # (29) and the target (35) Android versions. Screenshots, the screen dump and the log are kept.
+  launch:
+    needs: build
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [29, 35]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kohako-phone-relay-debug
+          path: apk
+      - name: Start the emulator
+        timeout-minutes: 15
+        env:
+          API: ${{ matrix.api }}
+        run: |
+          set -euo pipefail
+          (cd apk && sed "s|app/build/outputs/apk/debug/||" SHA256SUMS | sha256sum -c -)
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::no /dev/kvm on this runner"
+            exit 1
+          fi
+          sudo chmod 0666 /dev/kvm
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          image="system-images;android-${API};google_apis;x86_64"
+          yes | "${sdk}/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "${image}" > /dev/null
+          echo no | "${sdk}/cmdline-tools/latest/bin/avdmanager" create avd -n smoke -k "${image}" --force > /dev/null
+          nohup "${sdk}/emulator/emulator" -avd smoke -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -camera-back none > "${RUNNER_TEMP}/emulator.log" 2>&1 &
+          "${sdk}/platform-tools/adb" wait-for-device
+          timeout 600 bash -c "until [ \"\$('${sdk}/platform-tools/adb' shell getprop sys.boot_completed | tr -d '\r')\" = 1 ]; do sleep 5; done"
+          "${sdk}/platform-tools/adb" shell input keyevent 82 || true
+          echo "${sdk}/platform-tools" >> "${GITHUB_PATH}"
+      - name: Install, open, stop and open again
+        timeout-minutes: 10
+        env:
+          API: ${{ matrix.api }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/launch-${API}"
+          mkdir -p "${out}"
+          pkg=io.b0xp.kohako.relay
+          adb install apk/app-debug.apk | tee "${out}/install.txt"
+          grep -q '^Success' "${out}/install.txt"
+          adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "${pkg}" | tee "${out}/launcher.txt"
+          grep -q "${pkg}/.MainActivity" "${out}/launcher.txt"
+          adb logcat -c
+          check() {
+            local n="$1"
+            adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER \
+              -n "${pkg}/.MainActivity" | tee "${out}/start-${n}.txt"
+            grep -q 'Status: ok' "${out}/start-${n}.txt"
+            sleep 8
+            adb shell pidof "${pkg}" | tee "${out}/pid-${n}.txt"
+            test -s "${out}/pid-${n}.txt"
+            adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | tee "${out}/top-${n}.txt"
+            grep -q "${pkg}/.MainActivity" "${out}/top-${n}.txt"
+            adb shell uiautomator dump /sdcard/ui.xml > /dev/null
+            adb pull /sdcard/ui.xml "${out}/ui-${n}.xml" > /dev/null
+            grep -q 'いまの状態' "${out}/ui-${n}.xml"
+            grep -q '次にすること' "${out}/ui-${n}.xml"
+            grep -q 'この端末を登録' "${out}/ui-${n}.xml"
+            adb exec-out screencap -p > "${out}/screen-${n}.png"
+          }
+          check 1
+          adb shell am force-stop "${pkg}"
+          sleep 2
+          check 2
+          adb logcat -d > "${out}/logcat.txt"
+          adb logcat -d -b crash > "${out}/crash.txt"
+          if grep -E "FATAL EXCEPTION|Process: ${pkg}" "${out}/crash.txt"; then
+            echo "::error::the app crashed"
+            exit 1
+          fi
+      - name: Keep the evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kohako-phone-relay-launch-${{ matrix.api }}
+          path: ${{ runner.temp }}/launch-${{ matrix.api }}
+          if-no-files-found: warn
+          retention-days: 30
