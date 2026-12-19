@@ -15,8 +15,11 @@ export const defaults = {
   noteTarget: 'home',
 } as const
 export type Prefs = {
-  /** 既定はコハク。BOXP-1029: 試用声 drama3 は撤去済みで、保存値 drama3 はコハクへ戻す。 */
-  voice: 'kohaku' | 'browser'
+  /**
+   * 既定はコハク。BOXP-1029: 試用声 drama3 は撤去済みで、保存値 drama3 はコハクへ戻す。
+   * BOXP-1320: chibi-mio / chibi-yamato は本人が選んだ端末だけで、端末内で合成する試用声。
+   */
+  voice: VoiceChoice
   volume: number
   mix: boolean
   touch: boolean
@@ -41,13 +44,19 @@ export function parseVolume(raw: unknown): number {
   const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw
   return typeof n === 'number' && Number.isFinite(n) ? Math.min(100, Math.max(0, Math.round(n))) : defaults.volume
 }
+export const VOICE_CHOICES = ['kohaku', 'browser', 'chibi-mio', 'chibi-yamato'] as const
+export type VoiceChoice = (typeof VOICE_CHOICES)[number]
+/** 設定の保存値・選択肢の値 → 声。知らない値はコハク。 */
+export function parseVoice(raw: unknown): VoiceChoice {
+  return VOICE_CHOICES.find((v) => v === raw) ?? defaults.voice
+}
 export function parsePrefs(raw: string | null): Prefs {
   try {
     const p: unknown = JSON.parse(raw ?? '{}')
     if (!p || typeof p !== 'object' || Array.isArray(p)) return { ...defaults }
     const v = p as Record<string, unknown>
     return {
-      voice: v.voice === 'browser' || v.voice === 'kohaku' ? v.voice : defaults.voice,
+      voice: parseVoice(v.voice),
       volume: parseVolume(v.volume),
       mix: typeof v.mix === 'boolean' ? v.mix : defaults.mix,
       touch: typeof v.touch === 'boolean' ? v.touch : defaults.touch,

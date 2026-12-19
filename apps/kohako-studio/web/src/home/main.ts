@@ -130,8 +130,9 @@ import {
   type Zone,
 } from './touch'
 import { createVoicePlayer, replyTextWaitMs, speechHoldsQueue, splitVoiceSentences } from './voice'
+import { chibiVoice, createChibiEngine } from './chibi'
 import { announcementText, canSpeak, spokenText } from './noticeSpeech'
-import { parsePrefs, parseVolume, type Prefs } from './prefs'
+import { parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
 import {
   acquire,
   chipOf as locationChipOf,
@@ -268,7 +269,7 @@ for (const [key, box] of prefBoxes)
 voiceSelect.addEventListener('change', () => {
   prefs = {
     ...prefs,
-    voice: voiceSelect.value === 'browser' ? 'browser' : 'kohaku',
+    voice: parseVoice(voiceSelect.value),
   }
   applyPrefs()
 })
@@ -571,8 +572,24 @@ async function runningMixContext() {
   }
   return context.state === 'running' ? context : null
 }
+// BOXP-1320: chibi-tts は選んだ時だけ Worker を作り、端末内で合成する（BFF へは送らない）。読み上げ中の声は始めた時の声のまま。
+let chibiEngine: ReturnType<typeof createChibiEngine> | null = null,
+  speakingVoice: Prefs['voice'] = prefs.voice
+function chibi() {
+  if (!chibiEngine) {
+    chibiEngine = createChibiEngine({
+      createWorker: () => new Worker(new URL('./chibi.worker.ts', import.meta.url), { type: 'module' }),
+    })
+    report.chibi = chibiEngine.stats
+  }
+  return chibiEngine
+}
 const voicePlayer = createVoicePlayer({
   fetcher: (input, init) => window.fetch(input, init),
+  synthesize: (text, signal) => {
+    const v = chibiVoice(speakingVoice)
+    return v ? chibi().synthesize(text, v, signal) : null
+  },
   audio: voiceAudio,
   createUrl: (blob) => URL.createObjectURL(blob),
   revokeUrl: (url) => URL.revokeObjectURL(url),
@@ -1868,7 +1885,9 @@ function playReply() {
     return
   }
   // コハクは BFF の合成音声、端末の声はブラウザの音声合成。停止・追従・口パクは同じ経路。
-  const kohaku = prefs.voice !== 'browser'
+  const kohaku = prefs.voice !== 'browser',
+    local = chibiVoice(prefs.voice) !== null
+  speakingVoice = prefs.voice
   resumeSpeech.hidden = true
   voiceTrouble = false
   speechPaused = false
@@ -1924,9 +1943,11 @@ function playReply() {
       if (state !== 'speaking') return
       retainReply()
       voiceTrouble = true
-      error.textContent = kohaku
-        ? 'コハクの声で読み上げられませんでした。「続きから読む」で再試行できるほか、設定の「読み上げの声」から端末の声へ切り替えられます。'
-        : '読み上げが途中で止まりました。「続きから読む」で続きを読めます。'
+      error.textContent = local
+        ? 'chibi-tts の声で読み上げられませんでした。「続きから読む」で再試行できるほか、設定の「読み上げの声」からコハク・端末の声へ戻せます。'
+        : kohaku
+          ? 'コハクの声で読み上げられませんでした。「続きから読む」で再試行できるほか、設定の「読み上げの声」から端末の声へ切り替えられます。'
+          : '読み上げが途中で止まりました。「続きから読む」で続きを読めます。'
       offerSpeechResume()
       show('done')
     },
