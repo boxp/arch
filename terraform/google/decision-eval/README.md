@@ -35,3 +35,9 @@ Decision 候補（Gemini）の無料枠を合成例 40 件・1 回だけ測る�
 ## CI の認証
 
 共通基盤（[`../README.md`](../README.md)）の `tfaction-plan` / `tfaction-apply` を使う。追加の認証設定はない。
+
+## 鍵の作成に要る基盤側の設定
+
+`google_apikeys_key` の呼び出しは、CI の実行主体（サービスアカウント）が属する `boxp-terraform-ci` に割り当てられる。
+そこで `apikeys.googleapis.com` が無効だと、測定用プロジェクトで有効でも 403 になる（apply run 50429117742・50429971604）。
+本人が 2026-12-19 に `gcloud services enable apikeys.googleapis.com --project boxp-terraform-ci` を実行済みで、`../bootstrap.sh` の一覧にも足した。

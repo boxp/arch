@@ -128,6 +128,7 @@ fi
 log "基盤プロジェクト $HOST_PROJECT (number=$project_number) を使います"
 
 # WIF・SA の借用と、CI からの API 呼び出しの割り当て先（SA の所属プロジェクト）に要る API。どれも課金なしで有効化できる。
+# apikeys は google_apikeys_key の呼び出しがここに割り当てられるため要る（BOXP-1305、本人が 2026-12-19 に手で有効化済み）。
 log "WIF と Terraform の読取に要る API を有効化します"
 gcloud services enable \
   iam.googleapis.com \
@@ -136,6 +137,7 @@ gcloud services enable \
   cloudresourcemanager.googleapis.com \
   serviceusage.googleapis.com \
   cloudbilling.googleapis.com \
+  apikeys.googleapis.com \
   --project "$HOST_PROJECT"
 
 if ! gcloud iam workload-identity-pools describe "$POOL_ID" \
