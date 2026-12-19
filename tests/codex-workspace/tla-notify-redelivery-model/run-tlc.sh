@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-JAR_SHA256="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"
+JAR_SHA256="b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
 size="${1:-small}"
 case "${size}" in
   small) consts=("MaxRd = 1" "MaxAttempts = 2" "MaxRestarts = 2" "MaxLost = 1") ;;

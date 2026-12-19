@@ -4,7 +4,7 @@
 #
 # 使い方:
 #   JAVA=/path/to/java TLA2TOOLS_JAR=/path/to/tla2tools.jar ./run-tlc.sh
-#   ./run-tlc.sh --fetch DIR      # tla2tools.jar v1.7.4 を DIR に取得 (sha256 を確認)
+#   ./run-tlc.sh --fetch DIR      # tla2tools.jar v1.8.0 を DIR に取得 (sha256 を確認)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -12,7 +12,7 @@ if [[ "${1:-}" == "--fetch" ]]; then
   exec ../evenai-confirm-tla/run-tlc.sh --fetch "${2:?usage: run-tlc.sh --fetch DIR}"
 fi
 
-JAR_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+JAR_SHA256="b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
 JAVA="${JAVA:-java}"
 : "${TLA2TOOLS_JAR:?set TLA2TOOLS_JAR (or run ./run-tlc.sh --fetch DIR)}"
 echo "${JAR_SHA256}  ${TLA2TOOLS_JAR}" | sha256sum -c --quiet - || {
@@ -43,7 +43,7 @@ INVARIANT TypeOK
 INVARIANT ${prop}
 CFG
     log="${out}/${name}.${prop}.out"
-    if "${JAVA}" -XX:+UseParallelGC -cp "${TLA2TOOLS_JAR}" tlc2.TLC -deadlock -workers 1 \
+    if "${JAVA}" -XX:+UseParallelGC -cp "${TLA2TOOLS_JAR}" tlc2.TLC -noGenerateSpecTE -deadlock -workers 1 \
       -metadir "${out}/states/${name}.${prop}" -config "${cfg}" EvenaiParity.tla >"${log}" 2>&1; then
       result=ok
     elif grep -q "Invariant ${prop} is violated" "${log}"; then

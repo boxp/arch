@@ -764,10 +764,14 @@
     // tla2tools.jar は全 model で同じ jar を共有する (notify-redelivery は lock-model の jar を検証する)。
     // file ごとに PR が分かれると JAR_SHA256 を揃えて更新できないため 1 PR にまとめる
     // (BOXP-459: v1.8.0 で 5 PR に分かれ、どれも単独では sha256 不一致になった)。
+    // groupName だけでは上の全依存向け additionalBranchPrefix ('{{packageFileDir}}-') で branch が
+    // ディレクトリごとに分かれたままになる (12-18 にも #17051 / #17052 に分かれた) ので、ここで空に戻す。
     {
       matchManagers: ["custom.regex"],
       matchPackageNames: ["tlaplus/tlaplus"],
       groupName: "tlaplus tla2tools.jar",
+      additionalBranchPrefix: "",
+      commitMessageSuffix: "",
     },
     // BOXP-852: 実機確認や組での更新が要る固定は、新版の検知を Dependency Dashboard に出すだけにし、
     // Owner が Dashboard でチェックするまで PR を作らない (チェックは PR 作成の許可で merge の承認ではない)。

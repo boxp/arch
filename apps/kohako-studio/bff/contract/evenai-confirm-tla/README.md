@@ -81,7 +81,7 @@ Lean のモデル（[../evenai-confirm-model/](../evenai-confirm-model/README.md
 ## 動かし方
 
 ```sh
-./run-tlc.sh --fetch /tmp/tla                                   # tla2tools.jar v1.7.4（sha256 を確認）
+./run-tlc.sh --fetch /tmp/tla                                   # tla2tools.jar v1.8.0（sha256 を確認）
 JAVA=java TLA2TOOLS_JAR=/tmp/tla/tla2tools.jar ./run-tlc.sh     # Java 17
 ```
 
