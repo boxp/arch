@@ -9,6 +9,7 @@
 (def review-loop-trial-max-days 57)
 (def review-loop-trial-stale-days 7)
 (def review-loop-trial-mutex (Object.))
+(declare review-loop-trial-clef2!)
 
 (defn review-loop-trial-config-path [] (fs/path (root) "review-loop-trial.edn"))
 (defn review-loop-trial-log-path [] (fs/path (root) "review-loop-trial.jsonl"))
@@ -106,7 +107,9 @@
   record-same-file-review-streak!, whose history gives k."
   [ticket-id run-id gate-result]
   (when-let [config (review-loop-trial-config)]
-    (with-review-loop-trial-lock
+    (review-loop-trial-clef2!
+     config
+     (with-review-loop-trial-lock
       (fn []
         (let [existing (read-trial-log-lenient (review-loop-trial-log-path))
               timestamp (now-str)
@@ -137,7 +140,8 @@
                          (catch Exception e
                            (log! (str "review loop trial decision not recorded: " (.getMessage e)))
                            nil))]
-          (append-trial-events! (concat (map #(assoc base :event "pass" :pr %) passed) (when decision [decision]))))))))
+          (append-trial-events! (concat (map #(assoc base :event "pass" :pr %) passed) (when decision [decision])))
+          decision))))))
 
 (defn review-loop-trial-prompt
   "The intervention instruction (spec §4), or nil. Never includes predictions."
@@ -165,4 +169,139 @@
                    " Gates, the P0/P1 policy, retry limits and budgets are unchanged.\n\n"))))))
     (catch Exception e
       (log! (str "review loop trial prompt skipped: " (.getMessage e)))
+      nil)))
+
+;; ---- spec §8: Clef 2 prediction alongside the trial (CD-05) ----
+;; Both groups, once per decision point, only the 7 identifier-free features.
+;; The runner holds no Cloudflare key: it posts to the clef2-auth-proxy sidecar,
+;; which alone holds the token and caps requests per day and body size. The
+;; result stays in review-loop-trial.jsonl and never reaches a prompt or a gate.
+(require '[babashka.http-client :as review-loop-trial-http])
+
+(def review-loop-trial-clef2-daily-cap 20)
+(def review-loop-trial-clef2-monthly-cap 200)
+(def review-loop-trial-clef2-neurons-ceiling 8000)
+(def review-loop-trial-clef2-usage-max-age-seconds 1800)
+(def review-loop-trial-clef2-timeout-ms 10000)
+(def review-loop-trial-clef2-feature-keys #{:k :findings :p0 :p1 :files :repeat-files :same-file-escalation})
+
+(defn review-loop-trial-clef2-url []
+  (let [u (System/getenv "CODEX_TASK_BOARD_CLEF2_URL")]
+    (if (str/blank? u) "http://127.0.0.1:13010/clef-2" u)))
+
+(defn review-loop-trial-clef2-check
+  "nil when a send is allowed, else the skip reason (spec §8.1 3-4). Unknown usage
+  is never read as zero."
+  [usage attempts ^java.time.Instant now]
+  (let [today (str (.toLocalDate (.atZone now java.time.ZoneOffset/UTC)))
+        month (subs today 0 7)
+        days (keep #(some-> (trial-instant (:recorded-at %)) (.atZone java.time.ZoneOffset/UTC) .toLocalDate str) attempts)
+        neurons (:neurons usage)
+        fetched (:fetched-at usage)]
+    (cond
+      (>= (count (filter #(= today %) days)) review-loop-trial-clef2-daily-cap) "daily-cap"
+      (>= (count (filter #(str/starts-with? % month) days)) review-loop-trial-clef2-monthly-cap) "monthly-cap"
+      (not (and (= "ok" (:status usage)) (= 1 (:success usage)) (number? neurons) (number? fetched)
+                (<= (- (.getEpochSecond now) fetched) review-loop-trial-clef2-usage-max-age-seconds)))
+      "usage-unknown"
+      (> neurons review-loop-trial-clef2-neurons-ceiling) "daily-neurons"
+      :else nil)))
+
+(defn parse-review-loop-trial-clef2-usage
+  "Today's account neurons, their fetch time and the exporter's last success from
+  a Prometheus /api/v1/query body (BOXP-1312 series). Missing series stay missing."
+  [body today]
+  (try
+    (let [data (json/parse-string body true)]
+      (if-not (and (= "success" (:status data)) (sequential? (get-in data [:data :result])))
+        {:status "unavailable"}
+        (let [rs (get-in data [:data :result])
+              value (fn [nm pred] (some #(when (and (= nm (get-in % [:metric :__name__])) (pred (:metric %)))
+                                           (some-> (get-in % [:value 1]) str parse-double))
+                                        rs))
+              today? #(= today (:date %))
+              neurons (value "cloudflare_workers_ai_neurons_utc_day" today?)
+              fetched (value "cloudflare_workers_ai_neurons_fetched_timestamp_seconds" today?)
+              success (value "cloudflare_workers_ai_usage_last_attempt_success" (constantly true))]
+          (cond-> {:status "ok"}
+            neurons (assoc :neurons neurons)
+            fetched (assoc :fetched-at (long fetched))
+            success (assoc :success (long success))))))
+    (catch Exception _ {:status "unavailable"})))
+
+(defn review-loop-trial-clef2-usage
+  "Reads today's neurons through the existing read-only Grafana route."
+  []
+  (let [url (System/getenv "GRAFANA_URL")
+        uid (System/getenv "CODEX_TASK_BOARD_AI_OPS_ALERTS_DATASOURCE_UID")]
+    (if (or (str/blank? url) (str/blank? uid) (str/blank? (System/getenv "GRAFANA_SERVICE_ACCOUNT_TOKEN")))
+      {:status "unavailable"}
+      (try
+        (let [query "cloudflare_workers_ai_neurons_utc_day or cloudflare_workers_ai_neurons_fetched_timestamp_seconds or cloudflare_workers_ai_usage_last_attempt_success"
+              endpoint (str (str/replace url #"/+$" "") "/api/datasources/proxy/uid/" uid "/api/v1/query")
+              result @(p/process ["curl" "--fail" "--silent" "--show-error" "--max-time" "5" "-G"
+                                  "--variable" "%GRAFANA_SERVICE_ACCOUNT_TOKEN"
+                                  "--expand-header" "Authorization: Bearer {{GRAFANA_SERVICE_ACCOUNT_TOKEN}}"
+                                  "--data-urlencode" (str "query=" query) endpoint]
+                                 {:out :string :err :string})]
+          (if (zero? (:exit result))
+            (parse-review-loop-trial-clef2-usage (:out result) (str (java.time.LocalDate/now java.time.ZoneOffset/UTC)))
+            {:status "unavailable"}))
+        (catch Exception _ {:status "unavailable"})))))
+
+(defn review-loop-trial-clef2-body
+  "The request sent to Clef 2: fixed text and the 7 features only (spec §8.1 5).
+  Throws on any other key so an identifier can never be added by accident."
+  [features]
+  (when-not (= review-loop-trial-clef2-feature-keys (set (keys features)))
+    (throw (ex-info "unexpected clef2 feature keys" {:keys (sort (map name (keys features)))})))
+  {:model "clef-2"
+   :state (str "コードレビューの往復の判断点。同じ PR に重大な指摘（P0 か P1）が付いた通算回数と、今回の指摘の内訳。\n"
+               "k=通算回数, findings=今回の指摘件数, p0 と p1=重大度ごとの件数, files=指摘のあったファイル数, "
+               "repeat-files=前回までにも指摘されたファイル数, same-file-escalation=同じファイルへの繰り返し指摘の注意が出ているか。\n"
+               (json/generate-string (into (sorted-map) features)))
+   :questions {:q {:type "noul"
+                   :instructions "この指摘を直したあとの次のレビューは、重大な指摘（P0 か P1）なしで通るか。"}}})
+
+(defn- review-loop-trial-clef2-p [body]
+  (let [j (json/parse-string body true)
+        j (if (and (map? j) (map? (:result j))) (:result j) j)
+        a (get-in j [:answers :q])]
+    (cond (number? a) a (map? a) (:noul a))))
+
+(defn review-loop-trial-clef2!
+  "Sends one decision point's features to Clef 2 when §8.1 allows it and records
+  the result. Never throws, never retries."
+  [config decision]
+  (try
+    (when (and decision (true? (get-in config [:clef2 :enabled])))
+      (let [base (select-keys decision [:trial-id :ticket :pr :run :features-sha256])
+            usage (review-loop-trial-clef2-usage)
+            verdict (with-review-loop-trial-lock
+                      (fn []
+                        (let [existing (read-trial-log-lenient (review-loop-trial-log-path))
+                              attempts (filter #(and (= "clef2-attempt" (:event %)) (= (:trial-id config) (:trial-id %))) existing)]
+                          (cond
+                            (some #(and (= (:pr decision) (:pr %)) (= (:run decision) (:run %))) attempts) :already
+                            :else
+                            (if-let [reason (review-loop-trial-clef2-check usage attempts (java.time.Instant/now))]
+                              (do (append-trial-events! [(assoc base :event "clef2" :status "skipped" :reason reason :recorded-at (now-str))])
+                                  :skipped)
+                              (do (append-trial-events! [(assoc base :event "clef2-attempt" :neurons-before (:neurons usage) :recorded-at (now-str))])
+                                  :send))))))]
+        (when (= :send verdict)
+          (let [t0 (System/nanoTime)
+                res (try (review-loop-trial-http/post (review-loop-trial-clef2-url)
+                                                      {:headers {"Content-Type" "application/json"}
+                                                       :body (json/generate-string (review-loop-trial-clef2-body (:features decision)))
+                                                       :timeout review-loop-trial-clef2-timeout-ms :throw false})
+                         (catch Exception e {:status -1 :error (.getName (class e))}))
+                ms (quot (- (System/nanoTime) t0) 1000000)
+                p (when (= 200 (:status res)) (try (review-loop-trial-clef2-p (:body res)) (catch Exception _ nil)))]
+            (with-review-loop-trial-lock
+              (fn [] (append-trial-events! [(cond-> (assoc base :event "clef2" :status (if (number? p) "ok" "failed")
+                                                           :http-status (:status res) :ms ms :recorded-at (now-str))
+                                              (number? p) (assoc :p p))])))))))
+    (catch Throwable e
+      (log! (str "review loop trial clef2 skipped: " (.getMessage e)))
       nil)))
