@@ -23,19 +23,30 @@ export function initTalk(opts: {
   show: (text: string) => void
 }) {
   let running = false
-  let owed: { text: string; until: number; spoken: unknown } | null = null
+  let owed: { id: string; text: string; until: number; spoken: unknown } | null = null
   const free = () => !document.hidden && opts.free()
   const poll = async () => {
     if (running || !free()) return
-    if (owed) {
-      const { text, until, spoken } = owed
-      owed = null
-      // 待つ間に本人が話したら、古い話は出さない。
-      if (Date.now() < until && spoken === opts.spoken()) opts.show(text)
-      return
-    }
     running = true
     try {
+      if (owed) {
+        const { id, text, until, spoken } = owed
+        // 待つ間に本人が話したら、古い話は出さない。
+        const stale = () => Date.now() >= until || spoken !== opts.spoken()
+        if (stale()) {
+          owed = null
+          return
+        }
+        // 待つ間に別の画面で止めた・静かな時間に入ったなどは BFF が知っている。確かめられなければ次の見回りで見直す。
+        const { status, data } = await opts.call('talk/confirm', post({ id }))
+        if (status !== 200) return
+        if (data?.ok !== true || stale()) owed = null
+        else if (free()) {
+          owed = null
+          opts.show(text)
+        }
+        return
+      }
       const { status, data } = await opts.call('talk')
       const ready = status === 200 ? (data?.ready as { id?: unknown } | null | undefined) : null
       if (typeof ready?.id !== 'string' || !free()) return
@@ -44,7 +55,7 @@ export function initTalk(opts: {
       const talk = claimed.status === 200 ? (claimed.data?.talk as { text?: unknown } | null | undefined) : null
       if (typeof talk?.text !== 'string') return
       if (free() && spoken === opts.spoken()) opts.show(talk.text)
-      else owed = { text: talk.text, until: Date.now() + OWED_MS, spoken }
+      else owed = { id: ready.id, text: talk.text, until: Date.now() + OWED_MS, spoken }
     } catch {
       /* 次の見回りで見直す */
     } finally {

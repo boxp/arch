@@ -20,6 +20,8 @@ const GAP_MS = 6 * HOUR
 const LIFE_MS = 12 * HOUR
 const ANSWER_MS = 10 * MIN
 const REPLY_MS = 60 * MIN
+/** 受け取った画面が、空くのを待ってから出してよい長さ（web の OWED_MS と同じ）。 */
+const SHOW_MS = 10 * MIN
 const MAX_EXCHANGES = 20
 
 /** 家の会話の 1 往復（conversation.talkSource が入口で選んだ、本人の通常の発言と返答）。 */
@@ -63,8 +65,16 @@ const REFUSE = [
   /蒸し返/,
   /(?:話|件|こと)は?.{0,4}(?:もういい|もう結構|おしまい|終わりに|やめ(?:て|よう)|しないで|なしで)/,
   /忘れて(?:$|ください|くれ|ほしい|欲しい|ね|よ|いい|[。！!])/,
-  /内緒|秘密に|ここだけの話|オフレコ|他言/,
+  /内緒|内密|秘密(?:に|で|だ|です|ね|の話|\$|[。！!])|ここだけの|この場限り|オフレコ|他言|口外|口止め|非公開/,
+  /(?:誰に|だれに|人に|には)(?:も|は)?.{0,4}(?:言わ|話さ|教え|伝え|見せ|漏らさ|バラさ|ばらさ)(?:ない|なくて|ず)/,
+  /黙って(?:て|い(?:て|ろ)|おいて)|伏せて(?:て|い(?:て|ろ)|おいて)|(?:漏らさ|もらさ|バラさ|ばらさ)ない/,
+  /(?:保存し|覚え|メモら|残さ|触れ|聞か|言わ|話題にし)(?:ないで|なくて(?:も)?(?:いい|良い|よい|大丈夫|結構))/,
+  /(?:話|件|こと)(?:に|に?は|を)?.{0,4}(?:したくない|されたくない|(?:触れ|聞い|話し|言っ)て?(?:ほしく|欲しく)ない|話したくない|触れたくない|思い出したくない)/,
+  /なかったことに/,
 ]
+/** 返答が「内緒にします」「記録しません」と引き受けている形。 */
+const PROMISE =
+  /内緒|内密|秘密に|口外|他言|蒸し返し(?:ません|ない)|(?:残し|言い|話し|触れ|(?:記録|ログ|メモ|保存)(?:は|を)?し)ません|黙って(?:い|お)き|胸にしまって/
 const STOP = [
   /(?:話しかけ|話し掛け|声(?:を)?(?:か|掛)け)(?:て(?:こ|来|き))?(?:ないで|なくて(?:いい|大丈夫|結構))/,
   /(?:話しかけ|話し掛け|声(?:を)?(?:か|掛)け)(?:て(?:くる|来る)|る)?(?:の)?(?:は|を|も)?(?:もう)?(?:停止|止め|やめ|オフ|不要|いらない|要らない|なしで)/,
@@ -101,6 +111,8 @@ export function eligible(all: Exchange[], now: number, after: number): Exchange[
         e.at >= after &&
         now - e.at < DAY &&
         speechKind(e.text) === 'plain' &&
+        // 「内緒にしておきますね」のように、返答が拒否を引き受けている往復も除く（発言の言い方を拾えなかった時の備え）。
+        !PROMISE.test(e.reply) &&
         ![e.text, e.reply].some((x) => TOPIC.test(x) || secretLike(x)),
     )
     .map((e) => ({ at: e.at, text: cut(strip(e.text), 300), reply: cut(strip(e.reply), 200) }))
@@ -302,7 +314,7 @@ export async function createTalk(opts: {
     const next = prune(state, now())
     if (next.items.length !== state.items.length || next.days.length !== state.days.length) await apply(next)
   }
-  const sweepMs = opts.sweepMs ?? HOUR
+  const sweepMs = opts.sweepMs ?? MIN
   if (sweepMs > 0) setInterval(() => void sweep(), sweepMs).unref?.()
 
   return {
@@ -427,6 +439,23 @@ export async function createTalk(opts: {
         if (!(await commit({ ...state, items: state.items.map((i) => (i === item ? shown : i)) }))) return null
         log(`kohako_talk ${dayOf(now())} shown wait_min=${Math.round((now() - item.createdAt) / MIN)}`)
         return { id: item.id, text: item.message }
+      }),
+    /** 受け取った後に待った画面が、出す直前に確かめる（決まり 10）。待つ間の停止・拒否・発言・静かな時間・期間の終わりを見る。 */
+    confirm: (id: unknown): Promise<boolean> =>
+      serial(async () => {
+        const item = state.items.find((i) => i.id === id && i.status === 'shown')
+        const at = item?.shownAt
+        if (!item || at === undefined) return false
+        return (
+          active() &&
+          !state.stopped &&
+          !quiet(now()) &&
+          now() - at < SHOW_MS &&
+          state.cut <= at &&
+          !opts.busy() &&
+          opts.lastUse() <= at &&
+          !noticed(item.keywords)
+        )
       }),
     /**
      * 本人の発言を受けた時（家・眼鏡・Even AI・通知への返信）。止める・再開・拒否を拾い、待ちを取り下げる。

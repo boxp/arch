@@ -175,6 +175,73 @@ describe('出す（決まり 9・11・13、例 1〜6・9）', () => {
   })
 })
 
+describe('受け取った後に待った画面が、出す直前に確かめる（決まり 10）', () => {
+  const claimed = async (at = '2026-12-21T11:00') => {
+    const x = await pending()
+    x.s.now = jst(at)
+    const got = await show(x.t)
+    if (!got) throw Error('not shown')
+    return { ...x, id: got.id }
+  }
+  it('何も起きていなければ出してよい。10 分で切れ、別の番号は通さない', async () => {
+    const { s, t, id } = await claimed()
+    s.now += 9 * MIN
+    expect(await t.confirm(id)).toBe(true)
+    expect(await t.confirm('talk-x')).toBe(false)
+    s.now += MIN
+    expect(await t.confirm(id)).toBe(false)
+  })
+  it('受け取る前の話は通さない', async () => {
+    const { t } = await pending()
+    expect(await t.confirm(t.snapshot().items[0]?.id)).toBe(false)
+  })
+  it('待つ間に、止めた・拒否した・別の画面や眼鏡で話した・会話が進行中なら出さない', async () => {
+    const cases: ((t: Talk, s: S) => Promise<unknown>)[] = [
+      (t) => t.stop(),
+      (t) => t.observe({ text: '今日は記録なし', home: false, requestId: 'refuse-01', accepted: true }),
+      (t, s) => say(t, s, '天気は？'),
+      async (_t, s) => {
+        s.lastUse = s.now
+      },
+      async (_t, s) => {
+        s.busy = true
+      },
+    ]
+    for (const act of cases) {
+      const { s, t, id } = await claimed()
+      s.now += MIN
+      await act(t, s)
+      expect(await t.confirm(id)).toBe(false)
+    }
+  })
+  it('待つ間に静かな時間に入った・試行が終わったら出さない', async () => {
+    const { s, open } = setup()
+    const t = await open()
+    s.now = jst('2026-12-20T19:00')
+    await say(t, s, '喉が痛い')
+    s.now = jst('2026-12-20T20:30')
+    await decide(t, (await judge(t)).id, answer())
+    s.now = jst('2026-12-21T01:58')
+    const got = await show(t)
+    s.now = jst('2026-12-21T01:59')
+    expect(await t.confirm(got?.id)).toBe(true)
+    s.now = jst('2026-12-21T02:00')
+    expect(await t.confirm(got?.id)).toBe(false)
+
+    const end = setup({ start: jst('2026-12-20T12:00') })
+    const u = await end.open()
+    end.s.now = jst('2026-12-26T20:00')
+    await say(u, end.s, '喉が痛い')
+    end.s.now = jst('2026-12-27T11:00')
+    await decide(u, (await judge(u)).id, answer())
+    end.s.now = jst('2026-12-27T11:55')
+    const last = await show(u)
+    expect(await u.confirm(last?.id)).toBe(true)
+    end.s.now = jst('2026-12-27T12:00')
+    expect(await u.confirm(last?.id)).toBe(false)
+  })
+})
+
 describe('期間と停止（決まり 1・15、例 9）', () => {
   it('開始前・開始が無い・ちょうど 7 日後は判定しない', async () => {
     for (const [start, at, reason] of [
@@ -276,6 +343,20 @@ describe('AI に渡す前の除外（決まり 2〜4、例 7・8・11）', () =>
     '記録しないでほしい',
     'もう聞かないで',
     'その話には触れないで',
+    'この件は内密で',
+    'これは秘密ね',
+    '秘密だよ、転職する',
+    '誰にも言わないで',
+    '家族には黙っておいて',
+    '口外しないでね',
+    '人には話さないでほしい',
+    'これは保存しないで',
+    'このことは覚えなくていい',
+    'その話には触れなくていい',
+    'その話は触れてほしくない',
+    'その話はしたくない',
+    '聞かなかったことにして',
+    'この話は伏せておいて',
   ])('例 7・8: 「%s」と言った日は、前も後も全部除く', async (text) => {
     expect(
       await user([
@@ -284,6 +365,21 @@ describe('AI に渡す前の除外（決まり 2〜4、例 7・8・11）', () =>
         ['2026-12-20T21:00', '歯医者の予約をした'],
       ]),
     ).toBe('empty')
+  })
+  it.each(['はい、内緒にしておきますね。', '承知しました。記録しません。', '誰にも話しませんね。'])(
+    'コハコの返答が「%s」と引き受けている往復は、その往復だけ除く',
+    async (reply) => {
+      const u = await user([
+        ['2026-12-20T12:00', '喉が痛い', '無理なことはしないでくださいね。'],
+        ['2026-12-20T12:30', '転職のことは二人だけにしたい', reply],
+      ])
+      expect(u).toContain('喉')
+      expect(u).not.toContain('転職')
+    },
+  )
+  it('秘密を頼んでいない普通の言葉では除かない', async () => {
+    for (const text of ['秘密基地の模型を買った', '駅前の人に話を聞いた', '新しい歌を覚えた'])
+      expect(await user([['2026-12-20T20:00', text]])).toContain(text)
   })
   it('拒否した次の日の発言は入る', async () => {
     const u = await user([
@@ -678,7 +774,7 @@ it('モデルの並びと実装が一致する', { timeout: 240_000 }, async () 
   }
 })
 
-it('見回りは 1 時間ごとに動く', async () => {
+it('見回りは 1 分ごとに動く（30 日の期限から 1 分以内に消す）', async () => {
   vi.useFakeTimers()
   try {
     const { s } = await pending()
@@ -698,8 +794,8 @@ it('見回りは 1 時間ごとに動く', async () => {
       notices: () => [],
       log: () => {},
     })
-    at += 31 * 24 * HOUR
-    await vi.advanceTimersByTimeAsync(HOUR)
+    at += 30 * 24 * HOUR
+    await vi.advanceTimersByTimeAsync(MIN)
     expect(JSON.stringify(disk)).not.toContain('喉')
   } finally {
     vi.useRealTimers()

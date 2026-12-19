@@ -137,6 +137,7 @@ it('例 1・3: 発言 → 判定 → 家が 1 回だけ受け取る → 短い�
     })
     expect((await t.call('owner', 'POST', 'talk/claim', ready)).body).toEqual({ talk: null })
     expect((await t.call('owner', 'GET', 'talk')).body).toEqual({ ready: null })
+    expect((await t.call('owner', 'POST', 'talk/confirm', ready)).body).toEqual({ ok: true })
     t.at('2026-12-21T11:10')
     await t.say('owner', 'まだちょっと')
     const sent = t.runs.at(-1)
@@ -219,6 +220,7 @@ it('入口ごとの権限: 中継は材料と判定だけ、家は見る・受�
       for (const [m, p] of [
         ['GET', 'talk'],
         ['POST', 'talk/claim'],
+        ['POST', 'talk/confirm'],
         ['POST', 'talk/stop'],
       ])
         expect([as, p, (await t.call(as, m, p, m === 'POST' ? {} : undefined)).status]).toEqual([as, p, 403])
@@ -228,6 +230,7 @@ it('入口ごとの権限: 中継は材料と判定だけ、家は見る・受�
     expect((await t.call('verifier', 'GET', 'talk')).body).toEqual({ ready: null })
     expect((await t.call('verifier', 'POST', 'talk/claim', { id: 'x' })).status).toBe(403)
     expect((await t.call('verifier', 'POST', 'talk/stop', {})).status).toBe(403)
+    expect((await t.call('verifier', 'POST', 'talk/confirm', { id: 'x' })).status).toBe(403)
   } finally {
     await t.close()
   }

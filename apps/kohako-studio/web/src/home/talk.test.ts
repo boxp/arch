@@ -11,12 +11,23 @@ afterEach(() => {
 const hide = (hidden: boolean) => Object.defineProperty(document, 'hidden', { configurable: true, value: hidden })
 
 function setup(over: { onClaim?: () => void } = {}) {
-  const s = { free: true, spoken: 'a', ready: { id: 'talk-1' } as { id: string } | null, calls: [] as string[] }
+  const s = {
+    free: true,
+    spoken: 'a',
+    ready: { id: 'talk-1' } as { id: string } | null,
+    calls: [] as string[],
+    ok: true,
+    down: false,
+  }
   const shown: string[] = []
   const talk = initTalk({
     call: async (path, init) => {
       s.calls.push(path)
       if (path === 'talk') return { status: 200, data: { ready: s.ready } }
+      if (path === 'talk/confirm') {
+        if (s.down) throw Error('offline')
+        return { status: 200, data: { ok: s.ok } }
+      }
       if (path === 'talk/stop') return { status: 200, data: { status: 'ok' } }
       expect(JSON.parse(String(init?.body))).toEqual({ id: 'talk-1' })
       // BFF は 1 回だけ渡す。
@@ -58,6 +69,36 @@ it('受け取る間に本人が打ち始めたら待ち、空いてから出す'
   await vi.advanceTimersByTimeAsync(60_000)
   expect(x.shown).toEqual([])
   x.s.free = true
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(x.shown).toHaveLength(1)
+})
+it('待った後は出す直前に BFF へ確かめ、だめなら（別の画面で止めた・静かな時間など）出さない', async () => {
+  const x = setup({
+    onClaim: () => {
+      x.s.free = false
+    },
+  })
+  await vi.advanceTimersByTimeAsync(60_000)
+  x.s.ok = false
+  x.s.free = true
+  await vi.advanceTimersByTimeAsync(60_000)
+  expect(x.s.calls).toContain('talk/confirm')
+  x.s.ok = true
+  await vi.advanceTimersByTimeAsync(5 * 60_000)
+  expect(x.shown).toEqual([])
+})
+it('確かめられない間は出さず、つながってから出す', async () => {
+  const x = setup({
+    onClaim: () => {
+      x.s.free = false
+    },
+  })
+  await vi.advanceTimersByTimeAsync(60_000)
+  x.s.down = true
+  x.s.free = true
+  await vi.advanceTimersByTimeAsync(2 * 60_000)
+  expect(x.shown).toEqual([])
+  x.s.down = false
   await vi.advanceTimersByTimeAsync(60_000)
   expect(x.shown).toHaveLength(1)
 })
