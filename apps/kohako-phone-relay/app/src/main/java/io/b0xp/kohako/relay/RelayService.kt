@@ -49,6 +49,7 @@ class RelayService : Service() {
         }
         if (worker?.isAlive != true) {
             running = true
+            active = true
             worker = Thread(::loop, "kohako-relay").also { it.start() }
         }
         return START_STICKY
@@ -56,6 +57,7 @@ class RelayService : Service() {
 
     override fun onDestroy() {
         running = false
+        active = false
         worker?.interrupt()
         super.onDestroy()
     }
@@ -78,7 +80,14 @@ class RelayService : Service() {
                         show("待っています")
                     }
                     else -> {
-                        show(if (r.status == 401) "家に断られました（登録を確かめてください）" else "家の応答 ${r.status}")
+                        show(
+                            when {
+                                Registration.fromResponse(r.status, r.body).code == "access_denied" ->
+                                    "Cloudflare Access で断られました（client id と secret を確かめてください）"
+                                r.status == 401 -> "家に断られました（アプリで登録し直してください）"
+                                else -> "家の応答 ${r.status}"
+                            },
+                        )
                         backoff = pause(if (r.status == 401) 30_000L else backoff)
                     }
                 }
@@ -89,6 +98,7 @@ class RelayService : Service() {
                 backoff = pause(backoff)
             }
         }
+        active = false
         show("止めています")
         stopSelf()
     }
@@ -147,6 +157,10 @@ class RelayService : Service() {
         private val gate = StopGate()
 
         @Volatile var state: String = "止めています"
+            private set
+
+        /** 受け取りの繰り返しが動いているか（画面の「次にすること」に使う）。 */
+        @Volatile var active: Boolean = false
             private set
 
         /** 端末の停止。家が落ちていても圏外でも効く（端末の中だけで決まる）。家への知らせは届けばでよい。 */

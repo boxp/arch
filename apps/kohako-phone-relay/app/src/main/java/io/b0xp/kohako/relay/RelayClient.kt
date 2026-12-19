@@ -7,7 +7,7 @@ import java.net.URL
  * 家の端末の口（`/kohako/api/v1/phone-relay/device/…`）。
  * Cloudflare Access の service token（CF-Access-Client-Id/Secret）と、端末の鍵の署名を毎回付ける。
  */
-class RelayClient(private val settings: Settings) {
+class RelayClient(private val settings: Settings, private val alias: String? = settings.keyAlias) {
     data class Response(val status: Int, val body: String)
 
     fun post(route: String, body: String, readTimeoutMs: Int = 15_000): Response {
@@ -15,7 +15,7 @@ class RelayClient(private val settings: Settings) {
         val bytes = body.toByteArray()
         val time = System.currentTimeMillis()
         val nonce = RelayCore.nonce()
-        val signature = Keys.sign(RelayCore.signedText("POST", path, time, nonce, bytes))
+        val signature = Keys.sign(alias ?: error("no device key"), RelayCore.signedText("POST", path, time, nonce, bytes))
         val c = URL(settings.baseUrl + path).openConnection() as HttpURLConnection
         try {
             c.requestMethod = "POST"
