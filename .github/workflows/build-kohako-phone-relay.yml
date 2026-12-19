@@ -64,6 +64,7 @@ jobs:
   # BOXP-1304 TD-02: install the APK built above on an emulator and check that it opens, shows
   # its first screen (いまの状態・次にすること) and opens again after being stopped, on the lowest
   # (29) and the target (35) Android versions. Screenshots, the screen dump and the log are kept.
+  # The screen dump only holds what is on screen, so only texts at the top are checked.
   launch:
     needs: build
     permissions:
@@ -150,7 +151,7 @@ jobs:
             adb pull /sdcard/ui.xml "${out}/ui-${n}.xml" > /dev/null
             grep -q 'いまの状態' "${out}/ui-${n}.xml"
             grep -q '次にすること' "${out}/ui-${n}.xml"
-            grep -q 'この端末を登録' "${out}/ui-${n}.xml"
+            grep -q '1. 家とつなぐ設定' "${out}/ui-${n}.xml"
             adb exec-out screencap -p > "${out}/screen-${n}.png"
           }
           check 1
