@@ -86,7 +86,7 @@ type Reply = { requestId: string; runId: string; claimedAt: string }
 async function start(store?: string, h = fakeHermes(), o: { replies?: Reply[]; probeMs?: number } = {}) {
   vi.spyOn(console, 'log').mockImplementation(() => {})
   const gates = await import('./gate-ledger.js')
-  const ledger = gates.createGateLedger({ store, now: Date.now, hermes: h.hermes, probeMs: o.probeMs ?? 20 })
+  const ledger = gates.createGateLedger({ store, now: Date.now, hermes: h.hermes, probeMs: 0 })
   ledgers.push(ledger)
   await gates.openLedger(ledger, { store, now: Date.now, replies: () => o.replies ?? [] })
   const conv = (prefix: string, ignoreOrigin?: 'evenai', shared?: typeof ledger) =>
@@ -118,6 +118,9 @@ async function start(store?: string, h = fakeHermes(), o: { replies?: Reply[]; p
       )?.get(requestId)?.status === 'pending',
   )
   ledger.probe()
+  // 照会の繰り返しは会話を戻して track した後に始める。戻す前に照会が走ると（保存先が遅い時）、会話が追う run まで見てしまう。
+  const probeMs = o.probeMs ?? 20
+  if (probeMs > 0) setInterval(ledger.probe, probeMs).unref()
   const server = createServer(
     createApp({
       authenticate: async (x) =>
