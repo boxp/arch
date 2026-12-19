@@ -4,26 +4,39 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings as AndroidSettings
 import android.text.InputType
-import android.view.View
+import android.text.format.DateFormat
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONObject
+import java.util.Date
 
-/** 本人が設定・登録・開始・停止をする画面。 */
+/**
+ * 本人が設定・登録・開始・停止をする画面。
+ * TD-01: 一番上に「いまの状態」と「次にすること」、各操作の結果はそのボタンのすぐ下にも出す
+ * （仕様 relay-spec.md「登録の結果と見え方」）。
+ */
 class MainActivity : Activity() {
     private lateinit var settings: Settings
-    private lateinit var info: TextView
+    private lateinit var status: TextView
     private lateinit var url: EditText
     private lateinit var clientId: EditText
     private lateinit var secret: EditText
+    private lateinit var secretHint: TextView
+    private lateinit var settingsResult: TextView
     private lateinit var code: EditText
+    private lateinit var registerButton: Button
+    private lateinit var registerResult: TextView
+    private lateinit var relayResult: TextView
+    private var registering = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,6 +46,13 @@ class MainActivity : Activity() {
             setPadding(48, 48, 48, 48)
         }
         fun label(t: String) = TextView(this).apply { text = t }.also(box::addView)
+        fun heading(t: String) = TextView(this).apply {
+            text = t
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 40, 0, 8)
+        }.also(box::addView)
+        fun result() = TextView(this).apply { setPadding(0, 8, 0, 8) }.also(box::addView)
         fun field(hint: String, value: String, secretInput: Boolean = false) = EditText(this).apply {
             this.hint = hint
             setText(value)
@@ -44,40 +64,60 @@ class MainActivity : Activity() {
             setOnClickListener { f() }
         }.also(box::addView)
 
-        info = label("")
+        heading("いまの状態")
+        status = label("")
+
+        heading("1. 家とつなぐ設定")
         label("家の URL")
         url = field("https://…", settings.baseUrl)
         label("端末用の Access client id")
         clientId = field("….access", settings.clientId)
-        label("端末用の Access client secret（保存済みなら空のままで可）")
+        label("端末用の Access client secret")
+        secretHint = label("")
         secret = field("", "", secretInput = true)
-        button("設定を保存") { save(); refresh("保存しました") }
-        label("家の画面の「スマホを登録」で出た合い言葉")
-        code = field("8 文字", "")
-        button("この端末を登録") { register() }
+        button("設定を保存") {
+            save()
+            say(settingsResult, "保存しました")
+        }
+        settingsResult = result()
+
+        heading("2. この端末を登録")
+        label("家の画面の「スマホを登録」で出た合い言葉（英数字 8 文字、5 分以内）")
+        code = field("ABCD2345", "")
+        registerButton = button("この端末を登録") { register() }
+        registerResult = result()
+
+        heading("3. 中継")
         button("開始") { start() }
-        button("止める") { RelayService.stopLocally(this); refresh("止めました") }
+        button("止める") {
+            RelayService.stopLocally(this)
+            say(relayResult, "止めました。戻すのは「止めるのをやめて開始」です")
+        }
         button("止めるのをやめて開始") {
             settings.stopped = false
             start()
         }
+        relayResult = result()
+
+        heading("そのほか")
         button("通知を許可する") { askNotifications() }
         button("電池の最適化の設定を開く") {
             startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
         button("この端末の鍵を消す") {
             RelayService.stopLocally(this)
-            Keys.delete()
+            Keys.deleteAll()
+            settings.keyAlias = null
             settings.registered = false
-            refresh("鍵を消しました。家の画面でも登録を取り消してください")
+            say(relayResult, "鍵を消しました。家の画面でも登録を取り消してください")
         }
         setContentView(ScrollView(this).apply { addView(box) })
-        refresh("")
+        refresh()
     }
 
     override fun onResume() {
         super.onResume()
-        refresh("")
+        refresh()
     }
 
     private fun save() {
@@ -87,36 +127,60 @@ class MainActivity : Activity() {
         secret.setText("")
     }
 
+    /** 結果をボタンのすぐ下と短い通知に出し、上の「いまの状態」も取り直す。 */
+    private fun say(where: TextView, text: String) {
+        where.text = text
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+        refresh()
+    }
+
     private fun register() {
+        if (registering) return
         save()
-        val c = code.text.toString().trim()
-        if (!settings.ready() || c.isEmpty()) return refresh("家の URL（https）・client id・secret・合い言葉を入れてください")
-        refresh("登録しています…")
+        val now = System.currentTimeMillis()
+        Registration.checkInput(settings.baseUrl, settings.clientId, settings.hasSecret(), code.text.toString())?.let {
+            settings.lastRegister = now to it.code
+            return say(registerResult, Registration.message(it.code))
+        }
+        val c = Registration.normalizeCode(code.text.toString()) ?: return
+        registering = true
+        registerButton.isEnabled = false
+        registerResult.text = "登録しています…（家に送っています）"
+        refresh()
         Thread {
-            val msg = runCatching {
-                RelayService.stopLocally(this)
-                val publicKey = Keys.create()
-                val r = RelayClient(settings).post("register", JSONObject().put("code", c).put("publicKey", publicKey).toString())
-                if (r.status == 200) {
-                    settings.registered = true
-                    "登録しました。「止めるのをやめて開始」で始めます"
-                } else {
-                    Keys.delete()
-                    settings.registered = false
-                    "登録できませんでした（${r.status}）。合い言葉の期限（5 分）と Access の資格を確かめてください"
-                }
-            }.getOrElse { "家につながりません: ${it.javaClass.simpleName}" }
-            runOnUiThread { refresh(msg) }
+            val active = settings.keyAlias
+            val next = Registration.nextAlias(active)
+            val attempt = Registration.attempt(active, Keys) { publicKey ->
+                val r = RelayClient(settings, next).post(
+                    "register",
+                    JSONObject().put("code", c).put("publicKey", publicKey).toString(),
+                )
+                Registration.fromResponse(r.status, r.body)
+            }
+            if (attempt.outcome.ok) {
+                // 前の鍵で動いている中継を止める（端末の停止の設定は変えない）。
+                stopService(Intent(this, RelayService::class.java))
+                settings.keyAlias = attempt.active
+                settings.registered = true
+                settings.registeredAt = System.currentTimeMillis()
+            }
+            settings.lastRegister = System.currentTimeMillis() to attempt.outcome.code
+            runOnUiThread {
+                registering = false
+                registerButton.isEnabled = true
+                if (attempt.outcome.ok) code.setText("")
+                say(registerResult, Registration.message(attempt.outcome.code))
+            }
         }.start()
     }
 
     private fun start() {
         save()
-        if (!settings.registered) return refresh("先に登録してください")
-        if (settings.stopped) return refresh("端末で止めています。「止めるのをやめて開始」で再開します")
+        if (!settings.registered) return say(relayResult, "先に「2. この端末を登録」をしてください")
+        if (settings.stopped) return say(relayResult, "端末で止めています。「止めるのをやめて開始」で再開します")
         askNotifications()
         startForegroundService(Intent(this, RelayService::class.java))
-        refresh("開始しました")
+        say(relayResult, "開始しました。家の画面で「スマホとつながっています」と出れば使えます")
     }
 
     private fun askNotifications() {
@@ -127,13 +191,37 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refresh(message: String) {
-        info.text = buildString {
-            append("登録: ").append(if (settings.registered) "済み" else "まだ").append('\n')
+    private fun time(ms: Long): String = DateFormat.format("M/d HH:mm:ss", Date(ms)).toString()
+
+    private fun refresh() {
+        val ready = settings.ready()
+        val registered = settings.registered
+        secretHint.text = if (settings.hasSecret()) "保存済み（変える時だけ入れる）" else "まだ入っていません"
+        status.text = buildString {
+            append("設定: ")
+            append(
+                listOfNotNull(
+                    "家の URL".takeIf { !settings.baseUrl.startsWith("https://") },
+                    "client id".takeIf { settings.clientId.isEmpty() },
+                    "secret".takeIf { !settings.hasSecret() },
+                ).let { if (it.isEmpty()) "済み" else "足りません（${it.joinToString("・")}）" },
+            ).append('\n')
+            append("登録: ")
+            when {
+                registering -> append("登録しています…")
+                registered -> append("済み").append(
+                    settings.registeredAt.takeIf { it > 0 }?.let { "（${time(it)}）" } ?: "",
+                )
+                else -> append("まだ")
+            }
+            append('\n')
             append("端末の停止: ").append(if (settings.stopped) "止めています" else "止めていない").append('\n')
-            append("中継: ").append(RelayService.state)
-            if (message.isNotEmpty()) append("\n\n").append(message)
+            append("中継: ").append(RelayService.state).append('\n')
+            settings.lastRegister?.let { (at, c) ->
+                append("最後の登録: ").append(time(at)).append(' ').append(Registration.message(c)).append('\n')
+            }
+            append("\n次にすること: ")
+            append(Registration.nextStep(ready, registered, settings.stopped, RelayService.active))
         }
-        info.visibility = View.VISIBLE
     }
 }

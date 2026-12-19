@@ -378,15 +378,16 @@ it('端末の登録: 合い言葉は 1 回だけ・5 分まで。鍵の署名が
     const body = JSON.stringify({ code, publicKey: key.spki })
     return r.register(s.headers(signer.privateKey, 'POST', path, body), 'POST', path, body)
   }
-  expect(await reg(k, 'ABCD2345')).toEqual({ status: 401, error: 'unauthorized' })
+  expect(await reg(k, 'ABCD2345')).toEqual({ status: 401, error: 'pairing_none' })
   await r.pair()
   expect((await r.view()).pairing?.code).toBe('ABCD2345')
-  expect(await reg(k, 'ABCD2345', k2)).toEqual({ status: 401, error: 'unauthorized' })
+  expect(await reg(k, 'ABCD2345', k2)).toEqual({ status: 401, error: 'unauthenticated' })
   expect(await reg(k, 'abcd2345')).toEqual({ status: 200 })
-  expect(await reg(k2, 'ABCD2345')).toEqual({ status: 401, error: 'unauthorized' })
+  expect(await reg(k2, 'ABCD2345')).toEqual({ status: 401, error: 'pairing_none' })
   await r.pair()
   s.clock.now += 300_000
-  expect(await reg(k2, 'ABCD2345')).toEqual({ status: 401, error: 'unauthorized' })
+  expect(await reg(k2, 'ABCD2345')).toEqual({ status: 401, error: 'pairing_expired' })
+  expect(await reg(k2, 'ABCD2345')).toEqual({ status: 401, error: 'pairing_none' })
   const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 })
     .publicKey.export({ format: 'der', type: 'spki' })
     .toString('base64url')
@@ -690,4 +691,55 @@ it('受け取りの処理待ちの間に切断したら、配達待ちの依頼�
   ac.abort()
   expect(await waiting).toBeUndefined()
   expect(await states(r)).toEqual(['pending'])
+})
+
+// TD-01: 仕様「登録の結果と見え方」の表。
+it('登録の結果: 合い言葉の違い・期限切れ・無しを分け、最後の試みと登録の時刻・端末が最後に来た時刻を出す', async () => {
+  const s = setup(),
+    r = await s.make(),
+    k = newKey()
+  const path = '/phone-relay/device/register'
+  const reg = (code: string) => {
+    const body = JSON.stringify({ code, publicKey: k.spki })
+    return r.register(s.headers(k.privateKey, 'POST', path, body), 'POST', path, body)
+  }
+  const v0 = (await r.view()) as Record<string, unknown>
+  expect(v0.lastRegister).toBeUndefined()
+  expect(v0.registeredAt).toBeUndefined()
+  expect(v0.deviceSeenAt).toBeUndefined()
+  await r.pair()
+  // 違う合い言葉では合い言葉を残す（入れ直せる）。
+  expect(await reg('WXYZ6789')).toEqual({ status: 401, error: 'pairing_mismatch' })
+  expect((await r.view()).pairing?.code).toBe('ABCD2345')
+  expect((await r.view()).lastRegister).toEqual({ at: new Date(T0).toISOString(), result: 'pairing_mismatch' })
+  // 本文の形が違うのも覚える。
+  expect(await r.register(s.headers(k.privateKey, 'POST', path, '{'), 'POST', path, '{')).toEqual({
+    status: 400,
+    error: 'invalid',
+  })
+  expect((await r.view()).lastRegister?.result).toBe('invalid')
+  s.clock.now += 1000
+  expect(await reg('abcd2345')).toEqual({ status: 200 })
+  const v1 = await r.view()
+  expect(v1.registered).toBe(true)
+  expect(v1.registeredAt).toBe(new Date(T0 + 1000).toISOString())
+  expect(v1.lastRegister).toEqual({ at: new Date(T0 + 1000).toISOString(), result: 'ok' })
+  expect(v1.deviceSeenAt).toBeUndefined()
+  // 署名の通った端末の要求で「最後に来た時刻」が進む。通らない要求では進まない。
+  s.clock.now += 5000
+  const hp = '/phone-relay/device/claim'
+  expect(r.verifyDevice(s.headers(k.privateKey, 'POST', hp, '{}'), 'POST', hp, '{}')).toBe(true)
+  expect((await r.view()).deviceSeenAt).toBe(new Date(T0 + 6000).toISOString())
+  s.clock.now += 5000
+  expect(r.verifyDevice(s.headers(newKey().privateKey, 'POST', hp, '{}'), 'POST', hp, '{}')).toBe(false)
+  expect((await r.view()).deviceSeenAt).toBe(new Date(T0 + 6000).toISOString())
+  // 登録の時刻は保存され、再起動の後も出る。最後の試み・最後に来た時刻はメモリだけ。
+  const r2 = await s.make()
+  const v2 = await r2.view()
+  expect(v2.registeredAt).toBe(new Date(T0 + 1000).toISOString())
+  expect(v2.lastRegister).toBeUndefined()
+  expect(v2.deviceSeenAt).toBeUndefined()
+  // 取り消すと登録の時刻も消える。
+  await r2.unregister()
+  expect((await r2.view()).registeredAt).toBeUndefined()
 })

@@ -411,3 +411,35 @@ it('K7: Hermes のキーが無い・依頼箱が無い時は 404', async () => {
     b.close()
   }
 })
+
+// TD-01: 登録の失敗の理由は端末に返す（仕様「登録の結果と見え方」）。
+it('端末の登録: 合い言葉が無い・違うは理由つきの 401、Access の JWT が違えば unauthenticated', async () => {
+  const s = await setup()
+  try {
+    const ec = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    const spki = ec.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url')
+    const r1 = await s.device('register', { code: 'ABCD2345', publicKey: spki }, { key: ec.privateKey })
+    expect(r1.status).toBe(401)
+    expect(await r1.json()).toEqual({ error: 'pairing_none' })
+    const { code } = (await (await s.call('POST', '/pair', {})).json()) as { code: string }
+    const wrong = code === 'ZZZZ2222' ? 'YYYY3333' : 'ZZZZ2222'
+    const r2 = await s.device('register', { code: wrong, publicKey: spki }, { key: ec.privateKey })
+    expect(r2.status).toBe(401)
+    expect(await r2.json()).toEqual({ error: 'pairing_mismatch' })
+    const r3 = await s.device(
+      'register',
+      { code, publicKey: spki },
+      { key: ec.privateKey, jwt: serviceJwt({ common_name: 'other.access' }) },
+    )
+    expect(r3.status).toBe(401)
+    expect(await r3.json()).toEqual({ error: 'unauthenticated' })
+    const view = (await (await s.call('GET', '')).json()) as Record<string, unknown>
+    expect((view.lastRegister as { result: string }).result).toBe('pairing_mismatch')
+    expect((await s.device('register', { code, publicKey: spki }, { key: ec.privateKey })).status).toBe(200)
+    const v2 = (await (await s.call('GET', '')).json()) as Record<string, unknown>
+    expect(v2).toMatchObject({ registered: true, lastRegister: { result: 'ok' } })
+    expect(typeof v2.registeredAt).toBe('string')
+  } finally {
+    s.close()
+  }
+})

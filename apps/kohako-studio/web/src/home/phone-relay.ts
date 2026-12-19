@@ -16,8 +16,20 @@ export type RelayView = {
   features: Record<Verb, boolean>
   deviceStopped?: boolean
   pairing?: { code: string; expiresAt: number }
+  registeredAt?: number
+  deviceSeenAt?: number
+  lastRegister?: { at: number; result: RegisterResult }
   requests: RelayRequest[]
 }
+const REGISTER_RESULTS = [
+  'ok',
+  'invalid',
+  'pairing_none',
+  'pairing_expired',
+  'pairing_mismatch',
+  'unauthenticated',
+] as const
+export type RegisterResult = (typeof REGISTER_RESULTS)[number]
 
 const has = <T extends string>(list: readonly T[], v: unknown): v is T => (list as readonly unknown[]).includes(v)
 const time = (v: unknown) => (typeof v === 'string' ? Date.parse(v) : Number.NaN)
@@ -41,14 +53,62 @@ export function validateRelayView(data: unknown): RelayView | null {
     object(p) && typeof p.code === 'string' && /^[A-Z0-9]{8}$/.test(p.code) && Number.isFinite(time(p.expiresAt))
       ? { code: p.code, expiresAt: time(p.expiresAt) }
       : undefined
+  const registeredAt = time(data.registeredAt),
+    deviceSeenAt = time(data.deviceSeenAt)
+  const lr = data.lastRegister
+  const lastRegister =
+    object(lr) && has(REGISTER_RESULTS, lr.result) && Number.isFinite(time(lr.at))
+      ? { at: time(lr.at), result: lr.result }
+      : undefined
   return {
     registered: data.registered,
     stopped: data.stopped,
     features: { status: f.status as boolean, media: f.media as boolean, search: f.search as boolean },
     ...(typeof data.deviceStopped === 'boolean' ? { deviceStopped: data.deviceStopped } : {}),
     ...(pairing ? { pairing } : {}),
+    ...(Number.isFinite(registeredAt) ? { registeredAt } : {}),
+    ...(Number.isFinite(deviceSeenAt) ? { deviceSeenAt } : {}),
+    ...(lastRegister ? { lastRegister } : {}),
     requests,
   }
+}
+
+const REGISTER_TEXT: Record<RegisterResult, string> = {
+  ok: '登録しました',
+  pairing_none: '有効な合い言葉がありませんでした。「スマホを登録」で出し直してください',
+  pairing_expired: '合い言葉の期限が切れていました。出し直してください',
+  pairing_mismatch: '合い言葉が違いました。入れ直してください',
+  unauthenticated: 'スマホの鍵を確かめられませんでした。スマホの時計（自動設定）を確かめて登録し直してください',
+  invalid: '内容が正しくありませんでした。アプリを更新してください',
+}
+const SEEN_MS = 60_000
+type Fmt = { time: (t: number) => string; dateTime: (t: number) => string }
+const localFmt: Fmt = {
+  time: (t) => new Date(t).toLocaleTimeString('ja-JP'),
+  dateTime: (t) =>
+    new Date(t).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+}
+
+/** 登録の行（仕様「登録の結果と見え方」H1〜H6）。登録の状態と、その下に出す次の操作・最後の登録の試み。 */
+export function registrationText(v: RelayView, now: number, fmt: Fmt = localFmt): { label: string; notes: string[] } {
+  const notes: string[] = []
+  let label = '未登録'
+  if (v.registered) {
+    label = v.registeredAt !== undefined ? `登録済み（${fmt.dateTime(v.registeredAt)}）` : '登録済み'
+    if (v.deviceSeenAt === undefined)
+      notes.push('登録後、まだスマホからの接続がありません。アプリで「開始」を押してください')
+    else if (now - v.deviceSeenAt <= SEEN_MS) notes.push('スマホとつながっています')
+    else notes.push(`スマホから最後に届いたのは ${fmt.time(v.deviceSeenAt)} です。アプリで「開始」を押すとつながります`)
+  } else if (v.pairing) {
+    notes.push(
+      `合い言葉 ${v.pairing.code}（${fmt.time(v.pairing.expiresAt)} まで）。スマホのアプリに入れて「この端末を登録」を押してください。届かない時はアプリの表示を見てください`,
+    )
+  } else {
+    notes.push('「スマホを登録」で合い言葉を出してください')
+  }
+  if (v.lastRegister)
+    notes.push(`${fmt.time(v.lastRegister.at)} スマホからの登録: ${REGISTER_TEXT[v.lastRegister.result]}`)
+  return { label, notes }
 }
 
 /** 最近の依頼 5 件を新しい順に。 */
@@ -181,8 +241,9 @@ export function initPhoneRelay({
     stop = q<HTMLInputElement>('[data-relay-stop]'),
     list = q('[data-relay-list]'),
     message = q('[data-relay-message]'),
+    registerNote = q('[data-relay-register-note]'),
     queryInput = q<HTMLInputElement>('[data-relay-query]')
-  if (!reg || !pairing || !deviceStopped || !stop || !list || !message || !queryInput)
+  if (!reg || !registerNote || !pairing || !deviceStopped || !stop || !list || !message || !queryInput)
     return { refresh: async () => {} }
   let loading = false
   let current: RelayView | null = null
@@ -191,11 +252,18 @@ export function initPhoneRelay({
   }
 
   const render = (v: RelayView) => {
-    reg.textContent = v.registered ? '登録済み' : '未登録'
-    pairing.hidden = !v.pairing
-    pairing.textContent = v.pairing
-      ? `合い言葉 ${v.pairing.code}（${new Date(v.pairing.expiresAt).toLocaleTimeString('ja-JP')} まで）`
-      : ''
+    const rt = registrationText(v, Date.now())
+    reg.textContent = rt.label
+    registerNote.replaceChildren(
+      ...rt.notes.map((t) => {
+        const p = document.createElement('p')
+        p.textContent = t
+        return p
+      }),
+    )
+    // 合い言葉は登録の行の下（registerNote）に出す。
+    pairing.hidden = true
+    pairing.textContent = v.pairing?.code ?? ''
     deviceStopped.hidden = v.deviceStopped !== true
     deviceStopped.textContent = 'スマホ側で止まっています。戻すのはスマホのアプリで'
     stop.checked = v.stopped

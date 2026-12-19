@@ -5,6 +5,7 @@ import {
   decisionErrorText,
   outcomeText,
   recent,
+  registrationText,
   requestActions,
   statusLine,
   validateRelayView,
@@ -283,5 +284,95 @@ describe('initPhoneRelay（欄）', async () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(calls.some((c) => c.path === 'phone-relay/requests')).toBe(false)
     expect(q('[data-relay-message]').textContent).toBe('曲名は 1〜100 文字で、改行なしで入れてください')
+  })
+})
+
+// TD-01: 仕様「登録の結果と見え方」の家の画面の表 H1〜H6。時刻の書き方は差し替えて固定する。
+describe('registrationText', () => {
+  const NOW = Date.parse('2026-12-19T00:10:00.000Z')
+  const fmt = { time: (t: number) => `T${new Date(t).toISOString().slice(11, 19)}`, dateTime: (t: number) => `D${t}` }
+  const v = (over: Record<string, unknown>) =>
+    validateRelayView(view(over)) as NonNullable<ReturnType<typeof validateRelayView>>
+  const REG = '2026-12-19T00:00:00.000Z'
+  it('H1: 登録済みで 60 秒以内に端末が来ていればつながっている', () => {
+    const r = registrationText(v({ registeredAt: REG, deviceSeenAt: '2026-12-19T00:09:30.000Z' }), NOW, fmt)
+    expect(r.label).toBe(`登録済み（D${Date.parse(REG)}）`)
+    expect(r.notes).toEqual(['スマホとつながっています'])
+  })
+  it('H2: 登録済みで最後に来たのが 60 秒より前', () => {
+    const r = registrationText(v({ registeredAt: REG, deviceSeenAt: '2026-12-19T00:08:59.000Z' }), NOW, fmt)
+    expect(r.notes).toEqual(['スマホから最後に届いたのは T00:08:59 です。アプリで「開始」を押すとつながります'])
+  })
+  it('H3: 登録済みで端末がまだ来ていない', () => {
+    const r = registrationText(v({ registeredAt: REG }), NOW, fmt)
+    expect(r.notes).toEqual(['登録後、まだスマホからの接続がありません。アプリで「開始」を押してください'])
+  })
+  it('H4: 未登録で合い言葉あり', () => {
+    const r = registrationText(
+      v({ registered: false, pairing: { code: 'ABCD2345', expiresAt: '2026-12-19T00:15:00.000Z' } }),
+      NOW,
+      fmt,
+    )
+    expect(r.label).toBe('未登録')
+    expect(r.notes).toEqual([
+      '合い言葉 ABCD2345（T00:15:00 まで）。スマホのアプリに入れて「この端末を登録」を押してください。届かない時はアプリの表示を見てください',
+    ])
+  })
+  it('H5: 未登録で合い言葉なし', () => {
+    const r = registrationText(v({ registered: false }), NOW, fmt)
+    expect(r.notes).toEqual(['「スマホを登録」で合い言葉を出してください'])
+  })
+  it('H6: 最後の登録の試みを結果の文で足す', () => {
+    const at = '2026-12-19T00:05:00.000Z'
+    const cases: [string, string][] = [
+      ['ok', '登録しました'],
+      ['pairing_none', '有効な合い言葉がありませんでした。「スマホを登録」で出し直してください'],
+      ['pairing_expired', '合い言葉の期限が切れていました。出し直してください'],
+      ['pairing_mismatch', '合い言葉が違いました。入れ直してください'],
+      ['unauthenticated', 'スマホの鍵を確かめられませんでした。スマホの時計（自動設定）を確かめて登録し直してください'],
+      ['invalid', '内容が正しくありませんでした。アプリを更新してください'],
+    ]
+    for (const [result, text] of cases) {
+      const r = registrationText(v({ registered: false, lastRegister: { at, result } }), NOW, fmt)
+      expect(r.notes).toEqual(['「スマホを登録」で合い言葉を出してください', `T00:05:00 スマホからの登録: ${text}`])
+    }
+  })
+  it('知らない結果・壊れた時刻は読み飛ばす', () => {
+    const r = registrationText(
+      v({ registered: false, lastRegister: { at: '2026-12-19T00:05:00.000Z', result: 'boom' }, deviceSeenAt: 'x' }),
+      NOW,
+      fmt,
+    )
+    expect(r.notes).toEqual(['「スマホを登録」で合い言葉を出してください'])
+  })
+})
+
+describe('initPhoneRelay（登録の行・TD-01）', async () => {
+  const { Window } = await import('happy-dom')
+  const { readFileSync } = await import('node:fs')
+  const { initPhoneRelay } = await import('./phone-relay')
+  const html = readFileSync(new URL('../../home.html', import.meta.url), 'utf8')
+  const section = /<section id="phone-relay"[\s\S]*?<\/section>/.exec(html)?.[0] ?? ''
+  it('登録の行の下に、次の操作と最後の登録の試みを出す', async () => {
+    const win = new Window()
+    ;(globalThis as Record<string, unknown>).document = win.document
+    win.document.body.innerHTML = section
+    const root = win.document.getElementById('phone-relay') as unknown as HTMLElement
+    const relay = initPhoneRelay({
+      call: async () => ({
+        status: 200,
+        data: view({
+          registered: false,
+          lastRegister: { at: '2026-12-19T00:05:00.000Z', result: 'pairing_expired' },
+        }),
+      }),
+      root,
+      isOpen: () => false,
+    })
+    await relay.refresh()
+    const note = root.querySelector('[data-relay-register-note]') as HTMLElement
+    expect(note).not.toBeNull()
+    expect(note.textContent).toContain('「スマホを登録」で合い言葉を出してください')
+    expect(note.textContent).toContain('スマホからの登録: 合い言葉の期限が切れていました。出し直してください')
   })
 })

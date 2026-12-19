@@ -74,13 +74,18 @@ it('validates the Even AI configuration', () => {
   expect(() => readConfig({ KOHAKO_EVENAI_USERNAME: EVENAI_USER })).toThrow()
 })
 
-it('opens only POST messages and GET requests/{id} to evenai', () => {
+it('opens send, read, approve/deny, stop and the Even approvals list to evenai (BOXP-1309 決まり 2)', () => {
   expect(evenaiRoute('POST', 'messages')).toBe(true)
   expect(evenaiRoute('GET', 'requests/evenai-0001')).toBe(true)
+  expect(evenaiRoute('POST', 'approvals')).toBe(true)
+  expect(evenaiRoute('POST', 'requests/evenai-0001/cancel')).toBe(true)
+  expect(evenaiRoute('GET', 'evenai/approvals')).toBe(true)
   for (const [m, r] of [
     ['GET', 'messages'],
-    ['POST', 'approvals'],
-    ['POST', 'requests/evenai-0001/cancel'],
+    ['GET', 'approvals'],
+    ['GET', 'requests/evenai-0001/cancel'],
+    ['POST', 'evenai/approvals'],
+    ['POST', 'requests/x/cancel'],
     ['POST', 'requests/evenai-0001/retry'],
     ['GET', 'requests/evenai-0001/activity/t1'],
     ['GET', 'conversation/transcript'],
@@ -89,7 +94,6 @@ it('opens only POST messages and GET requests/{id} to evenai', () => {
     ['POST', 'transcriptions'],
     ['POST', 'attachments'],
     ['GET', 'kanban/board'],
-    ['GET', 'evenai/approvals'],
     ['GET', 'requests/x'],
   ])
     expect(evenaiRoute(m, r)).toBe(false)
@@ -244,7 +248,7 @@ it('runs an Even message in its own kohako-web-evenai session with the home rule
   expect(transcript.items.map((x: { requestId: string }) => x.requestId)).toEqual(['home-0001'])
 })
 
-it('evenai cannot approve, stop, read home requests or other routes (example 4)', async () => {
+it('evenai approves, denies and stops its own requests like home, but not home requests (BOXP-1309 例 1・9)', async () => {
   const t = await start()
   await t.call('owner', 'messages', t.msg('home-0001', '家の依頼'))
   expect((await t.call('evenai', 'requests/home-0001')).status).toBe(404)
@@ -255,16 +259,40 @@ it('evenai cannot approve, stop, read home requests or other routes (example 4)'
   const seen = (await t.call('evenai', 'requests/evenai-0001')).body
   expect(seen).toMatchObject({ status: 'approval', origin: 'evenai' })
   const approval = { requestId: 'evenai-0001', approvalId: seen.approval.approvalId }
+  // 確認待ち欄は Even からも読める（Even 発だけ）。
+  const list = (await t.call('evenai', 'evenai/approvals')).body.items
+  expect(list.map((i: { requestId: string }) => i.requestId)).toEqual(['evenai-0001'])
+  // 違う approvalId は家と同じく 409（今の承認待ちとだけ照合する）。
+  expect(
+    (await t.call('evenai', 'approvals', { ...approval, approvalId: '0123456789abcdef', choice: 'once' })).status,
+  ).toBe(409)
+  expect(t.approve).not.toHaveBeenCalled()
+  // Even から一度だけ許可 → 家と同じ処理で Hermes へ。同じ答えの 2 回目は家と同じく先の結果を返すだけ（Hermes へは 1 回）、
+  // 違う答え（家が後から拒否）は 409。
+  expect((await t.call('evenai', 'approvals', { ...approval, choice: 'once' })).status).toBe(200)
+  expect(t.approve).toHaveBeenCalledWith('run-evenai-0001', 'once', undefined, undefined)
+  expect((await t.call('evenai', 'approvals', { ...approval, choice: 'once' })).status).toBe(200)
+  expect((await t.call('owner', 'approvals', { ...approval, choice: 'deny' })).status).toBe(409)
+  expect(t.approve).toHaveBeenCalledTimes(1)
+  // Even から停止 → 家の停止ボタンと同じ処理。
+  expect((await t.call('evenai', 'requests/evenai-0001/cancel', {})).status).toBe(202)
+  expect(t.stop).toHaveBeenCalledWith('run-evenai-0001')
+  // 家の依頼の承認・停止は Even からは見えない（404）。ほかの route は今までどおり 403。
+  await t.call('owner', 'messages', t.msg('home-0002', '家の依頼'))
+  t.ask('home-0002')
+  const home = (await t.call('owner', 'requests/home-0002')).body
+  expect(home.status).toBe('approval')
+  const homeApproval = { requestId: 'home-0002', approvalId: home.approval.approvalId }
   for (const choice of ['once', 'deny'])
-    expect((await t.call('evenai', 'approvals', { ...approval, choice })).status).toBe(403)
-  expect((await t.call('evenai', 'requests/evenai-0001/cancel', {})).status).toBe(403)
+    expect((await t.call('evenai', 'approvals', { ...homeApproval, choice })).status).toBe(404)
+  expect((await t.call('evenai', 'requests/home-0002/cancel', {})).status).toBe(404)
+  expect((await t.call('evenai', 'evenai/approvals')).body.items).toEqual([])
   expect((await t.call('evenai', 'conversation/transcript')).status).toBe(403)
   expect((await t.call('evenai', 'status')).status).toBe(403)
-  expect(t.approve).not.toHaveBeenCalled()
-  expect(t.stop).not.toHaveBeenCalled()
+  expect(t.approve).toHaveBeenCalledTimes(1)
 })
 
-it('only the home screen answers or stops an Even request; the glasses see it as home and cannot (example 2)', async () => {
+it('the home screen still answers or stops an Even request; the glasses see it as home and cannot (example 2)', async () => {
   const t = await start()
   await t.call('evenai', 'messages', t.msg('evenai-0001', 'Ready にして'))
   t.ask('evenai-0001')
@@ -348,13 +376,13 @@ it('keeps tracking an Even request across a home BFF restart so home can still a
   expect(transcript.active).toBeNull()
   expect(transcript.items).toEqual([])
   expect((await again.call('owner', 'evenai/approvals')).body.items).toHaveLength(1)
-  // Even からは引き続き承認・停止できず、家の本人はできる。
+  // BOXP-1309: 再起動後も Even から家と同じく承認・停止できる（家の本人も今までどおり）。
   const approval = { requestId: 'evenai-0001', approvalId: seen.approval.approvalId }
-  expect((await again.call('evenai', 'approvals', { ...approval, choice: 'once' })).status).toBe(403)
-  expect((await again.call('evenai', 'requests/evenai-0001/cancel', {})).status).toBe(403)
-  expect((await again.call('owner', 'approvals', { ...approval, choice: 'once' })).status).toBe(200)
+  expect((await again.call('evenai', 'approvals', { ...approval, choice: 'once' })).status).toBe(200)
   expect(again.approve).toHaveBeenCalledWith('run-evenai-0001', 'once', undefined, undefined)
-  expect((await again.call('owner', 'requests/evenai-0001/cancel', {})).status).toBe(202)
+  expect((await again.call('owner', 'approvals', { ...approval, choice: 'deny' })).status).toBe(409)
+  expect(again.approve).toHaveBeenCalledTimes(1)
+  expect((await again.call('evenai', 'requests/evenai-0001/cancel', {})).status).toBe(202)
   expect(again.stop).toHaveBeenCalledWith('run-evenai-0001')
   // 再起動後も新しい run は作らず、保存済みの run の結果で終わる。
   await vi.waitFor(async () =>
@@ -363,4 +391,13 @@ it('keeps tracking an Even request across a home BFF restart so home can still a
   expect(again.calls).toEqual([])
   await again.conversations.evenai.flush()
   await t.conversations.evenai.flush()
+})
+
+it('tells Kohako to treat Even utterances like home ones, including ticket decisions (BOXP-1309 決まり 3)', () => {
+  expect(evenaiInstructions).not.toContain('承認も停止もできません')
+  expect(evenaiInstructions).not.toContain('家（kohako-home）の画面でだけ')
+  expect(evenaiInstructions).toContain('家での発言と同じ本人の指示')
+  expect(evenaiInstructions).toContain('票の判断')
+  // 危険な操作の前に具体的に示すのは家と同じく残す。
+  expect(evenaiInstructions).toContain('何をするかを具体的に示してください')
 })
