@@ -11,6 +11,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   const hermesUrl = env.KOHAKO_HERMES_URL,
     hermesKey = env.KOHAKO_HERMES_KEY,
     sttUrl = env.KOHAKO_STT_URL,
+    haasUrl = env.KOHAKO_HAAS_URL || undefined,
     ttsUrl = env.KOHAKO_TTS_URL || undefined,
     ttsConcurrency = Number(env.KOHAKO_TTS_CONCURRENCY ?? '1')
   const origin = (x: string, https = false) => {
@@ -36,6 +37,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   if (!Number.isInteger(ttsConcurrency) || ttsConcurrency < 1 || ttsConcurrency > 4)
     throw Error('invalid TTS concurrency')
   if (sttUrl && !origin(sttUrl)) throw Error('invalid STT configuration')
+  if (haasUrl && (!sttUrl || haasUrl !== 'http://kohako-stt-haas.even-g2-lab.svc.cluster.local:8080'))
+    throw Error('invalid Haas configuration')
   const dataDir = env.KOHAKO_DATA_DIR || undefined,
     pushSubject = env.KOHAKO_PUSH_SUBJECT ?? 'https://kohako-home.b0xp.io',
     quietHours = env.KOHAKO_PUSH_QUIET_HOURS ?? '2-9'
@@ -155,6 +158,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     hermesUrl,
     hermesKey,
     sttUrl,
+    haasUrl,
     ttsUrl,
     ttsConcurrency,
     port,
