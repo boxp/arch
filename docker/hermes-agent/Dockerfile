@@ -9,7 +9,7 @@ ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
 # BOXP-681: Renovate updates BABASHKA_VERSION only. Update BABASHKA_SHA256 in the same
 # PR from the release asset babashka-<ver>-linux-amd64-static.tar.gz.sha256; the build
 # fails closed on a mismatch (do NOT drop the checksum to make it pass).
-ARG BABASHKA_VERSION=1.13.231
+ARG BABASHKA_VERSION=1.13.232
 ARG BABASHKA_SHA256=9ab4211e8570044ce0d92521393ee38a15a5acacbf694f9cce98a88c5cdcbfa8
 
 # Keep the upstream PATH order (hermes shim, venv, then the pm-managed node/python
