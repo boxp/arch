@@ -2,6 +2,19 @@ import { must } from '../must'
 import { pcm16 } from '../studio/model'
 
 export type DictationState = 'idle' | 'starting' | 'recording' | 'transcribing'
+export type CaptionPhase = 'idle' | 'recording' | 'finalizing'
+export type CaptionEvent = 'start' | 'stop' | 'cancel' | 'partial' | 'stalePartial' | 'final' | 'staleFinal'
+export function captionStep(
+  phase: CaptionPhase,
+  event: CaptionEvent,
+): [CaptionPhase, 'none' | 'show' | 'clear' | 'append'] {
+  if (event === 'cancel') return ['idle', 'clear']
+  if (phase === 'idle' && event === 'start') return ['recording', 'none']
+  if (phase === 'recording' && event === 'stop') return ['finalizing', 'clear']
+  if (phase === 'recording' && event === 'partial') return ['recording', 'show']
+  if (phase === 'finalizing' && event === 'final') return ['idle', 'append']
+  return [phase, 'none']
+}
 type Result = { status: number; data: Record<string, unknown> | null }
 type Resources = {
   stream: MediaStream
@@ -13,6 +26,12 @@ type Resources = {
   timer: number
   tick: number
   started: number
+  partial?: Promise<void>
+  nextPartial: number
+  ended?: () => void
+}
+export function captionsAllowed(search: string, available: boolean): boolean {
+  return available && new URLSearchParams(search).get('captions') === '1'
 }
 export function supportsDictation(env: { secure: boolean; getUserMedia: unknown; audioContext: unknown }): boolean {
   return env.secure && typeof env.getUserMedia === 'function' && typeof env.audioContext === 'function'
@@ -25,7 +44,9 @@ export function appendDictation(draft: string, text: string, max: number): { val
 export function createDictation(deps: {
   getUserMedia: (constraints: MediaStreamConstraints) => Promise<MediaStream>
   createContext: () => AudioContext
-  transcribe: (pcm: Uint8Array) => Promise<Result>
+  transcribe: (pcm: Uint8Array, options?: { partial: boolean; signal: AbortSignal }) => Promise<Result>
+  captionsEnabled?: () => boolean
+  onCaption?: (text: string) => void
   now: () => number
   setTimeout: (fn: () => void, ms: number) => number
   clearTimeout: (id: number) => void
@@ -36,9 +57,12 @@ export function createDictation(deps: {
 }) {
   let state: DictationState = 'idle',
     generation = 0,
-    resources: Resources | null = null
+    resources: Resources | null = null,
+    captionPhase: CaptionPhase = 'idle',
+    pendingAbort: AbortController | undefined
   const update = (next: DictationState, seconds = 0) => {
     state = next
+    if (next === 'idle') captionPhase = 'idle'
     deps.onState(next, seconds)
   }
   async function release(r: Resources) {
@@ -48,13 +72,18 @@ export function createDictation(deps: {
     r.processor.disconnect()
     r.source.disconnect()
     r.stream.getTracks().forEach((t) => {
+      if (r.ended) t.removeEventListener?.('ended', r.ended)
       t.stop()
     })
     await r.context.close().catch(() => {})
   }
   async function cancel() {
     ++generation
+    captionPhase = captionStep(captionPhase, 'cancel')[0]
+    deps.onCaption?.('')
     const r = resources
+    pendingAbort?.abort()
+    pendingAbort = undefined
     resources = null
     update('idle')
     if (r) await release(r)
@@ -89,18 +118,76 @@ export function createDictation(deps: {
         timer: 0,
         tick: 0,
         started: deps.now(),
+        nextPartial: deps.now() + 1000,
       }
       mine = r
       resources = r
+      const ended = () => {
+        if (id === generation) void cancel()
+      }
+      r.ended = ended
+      stream.getTracks().forEach((t) => {
+        t.addEventListener?.('ended', ended)
+      })
       processor.onaudioprocess = (e) => {
         const chunk = new Float32Array(e.inputBuffer.getChannelData(0))
         r.chunks.push(chunk)
         r.size += chunk.length
+        // 1秒の tick 直後に音声が1秒分に達した場合も、次の tick まで待たない。
+        if (resources === r && deps.now() >= r.nextPartial) partial()
       }
       source.connect(processor)
       processor.connect(context.destination)
+      captionPhase = captionStep(captionPhase, 'start')[0]
+      const partial = () => {
+        if (!deps.captionsEnabled?.() || r.partial || deps.now() < r.nextPartial || r.size < r.context.sampleRate)
+          return
+        const length = Math.min(r.size, Math.floor(r.context.sampleRate * 12))
+        const truncated = r.size > length
+        const samples = new Float32Array(length)
+        let remaining = length
+        for (let i = r.chunks.length - 1; i >= 0 && remaining > 0; i--) {
+          const chunk = r.chunks[i],
+            take = Math.min(remaining, chunk.length)
+          remaining -= take
+          samples.set(chunk.subarray(chunk.length - take), remaining)
+        }
+        const controller = new AbortController()
+        pendingAbort = controller
+        let timeout = 0
+        const deadline = new Promise<null>((resolve) => {
+          timeout = deps.setTimeout(() => {
+            controller.abort()
+            resolve(null)
+          }, 5000)
+        })
+        const request = Promise.resolve()
+          .then(() =>
+            deps.transcribe(pcm16(samples, r.context.sampleRate), { partial: true, signal: controller.signal }),
+          )
+          .catch(() => null)
+        r.partial = Promise.race([request, deadline])
+          .then((result) => {
+            if (
+              id === generation &&
+              captionStep(captionPhase, 'partial')[1] === 'show' &&
+              result?.status === 200 &&
+              typeof result.data?.text === 'string'
+            ) {
+              const text = result.data.text.trim()
+              deps.onCaption?.(text ? `${truncated ? '…' : ''}${text}` : '')
+            }
+          })
+          .finally(() => {
+            deps.clearTimeout(timeout)
+            if (pendingAbort === controller) pendingAbort = undefined
+            r.partial = undefined
+            r.nextPartial = deps.now() + 1000
+          })
+      }
       const tick = () => {
         if (resources !== r) return
+        partial()
         update('recording', Math.min(30, Math.floor((deps.now() - r.started) / 1000)))
         r.tick = deps.setTimeout(tick, 1000)
       }
@@ -141,8 +228,11 @@ export function createDictation(deps: {
     if (!r || state !== 'recording') return
     const id = generation
     resources = null
+    captionPhase = captionStep(captionPhase, 'stop')[0]
+    deps.onCaption?.('')
     update('transcribing')
     await release(r)
+    if (r.partial) await r.partial
     if (id !== generation) return
     const samples = new Float32Array(r.size)
     let offset = 0,
@@ -163,7 +253,12 @@ export function createDictation(deps: {
       return
     }
     try {
-      const result = await deps.transcribe(pcm16(samples, r.context.sampleRate).slice(0, 960000))
+      const controller = new AbortController()
+      pendingAbort = controller
+      const result = await deps.transcribe(pcm16(samples, r.context.sampleRate).slice(0, 960000), {
+        partial: false,
+        signal: controller.signal,
+      })
       if (id !== generation) return
       if (result.status === 401 || result.status === 403) deps.onAuth(result.status, result.data)
       else if (
@@ -174,11 +269,18 @@ export function createDictation(deps: {
         deps.onError('音声を認識できませんでした。')
       else if (result.status === 413) deps.onError('録音が長すぎます（最大30秒までです）。')
       else if (result.status !== 200) deps.onError('音声認識に接続できませんでした。もう一度お試しください。')
-      else deps.onText((must(result.data).text as string).trim())
+      else if (captionStep(captionPhase, 'final')[1] === 'append') {
+        captionPhase = captionStep(captionPhase, 'final')[0]
+        deps.onText((must(result.data).text as string).trim())
+      }
     } catch {
       if (id === generation) deps.onError('音声認識に接続できませんでした。もう一度お試しください。')
     } finally {
-      if (id === generation) update('idle')
+      if (id === generation) {
+        pendingAbort = undefined
+        captionPhase = 'idle'
+        update('idle')
+      }
     }
   }
   return {

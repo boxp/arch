@@ -6,7 +6,7 @@ import { submitAction } from './composer'
 import { must } from '../must'
 import './activity.css'
 import { validateActivity, renderActivity, tickActivity } from './activity'
-import { createDictation, supportsDictation, appendDictation } from './dictation'
+import { createDictation, supportsDictation, appendDictation, captionsAllowed } from './dictation'
 import {
   createSegmenter,
   frameSize,
@@ -479,6 +479,7 @@ let speechPaused = false
 let state: State = 'offline',
   enabled = false,
   stt = false,
+  homeCaptions = false,
   requestId = '',
   started = 0,
   approvalId = '',
@@ -1553,6 +1554,7 @@ async function initialize() {
     }
     enabled = conv.data.enabled === true
     stt = enabled && !!conv.data.stt
+    homeCaptions = enabled && conv.data.homeCaptions === true
     netDown = false
     connection.title = 'Web専用の会話・端末間で共有中'
     connection.textContent = enabled ? '接続中' : '会話オフ'
@@ -3079,7 +3081,8 @@ stop.addEventListener('click', async () => {
 // ---- 音声入力 ----
 const recordCancel = el<HTMLButtonElement>('record-cancel'),
   recordStatus = el('record-status'),
-  dictationNote = el('dictation-note')
+  dictationNote = el('dictation-note'),
+  caption = el('dictation-caption')
 const syncDictationNote = () => {
   dictationNote.hidden = !stt || (dictation.state === 'idle' && !recordStatus.textContent)
 }
@@ -3093,10 +3096,22 @@ if (!supported) recordStatus.textContent = 'このブラウザでは音声入力
 const dictation = createDictation({
   getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
   createContext: () => new AudioContext(),
-  transcribe: (pcm) =>
+  captionsEnabled: () => captionsAllowed(location.search, homeCaptions),
+  onCaption: (text) => {
+    caption.textContent = text
+    caption.hidden = !text
+    if (text) caption.scrollTop = caption.scrollHeight
+  },
+  transcribe: (pcm, options) =>
     call('transcriptions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream', 'X-Kohako-Transcription-Id': crypto.randomUUID() },
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Kohako-Transcription-Id': crypto.randomUUID(),
+        'X-Kohako-Transcription-Mode': 'home',
+        ...(options?.partial ? { 'X-Kohako-Transcription-Partial': '1' } : {}),
+      },
+      signal: options?.signal,
       body: new Blob([new Uint8Array(pcm)]),
     }),
   now: () => Date.now(),

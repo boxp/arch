@@ -250,6 +250,7 @@ const server = createServer(
     noteChat,
     status: createStatus({ fetch, now: Date.now, quotaUrl: config.quotaUrl, boardUrl: config.boardUrl }),
     sttUrl: config.sttUrl,
+    haasUrl: config.haasUrl,
     tts: config.ttsUrl
       ? createTts({ url: config.ttsUrl, fetcher: fetch, now: Date.now, concurrency: config.ttsConcurrency })
       : undefined,

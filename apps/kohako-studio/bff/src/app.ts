@@ -131,6 +131,7 @@ export function createApp(opts: {
   /** BOXP-1304: コハコ（Hermes）の口の鍵（Hermes の API キー）。未設定なら 404。 */
   phoneRelayHermesKey?: string
   sttUrl?: string
+  haasUrl?: string
   tts?: ReturnType<typeof createTts>
   conversations?: {
     owner: ReturnType<typeof createConversation>
@@ -1038,6 +1039,7 @@ export function createApp(opts: {
           enabled: !!conv,
           tts: !!opts.tts,
           stt: opts.sttUrl ? 'whisper' : null,
+          homeCaptions: !!opts.haasUrl,
           sessionStartedAt: conv?.sessionStartedAt,
         })
       // BOXP-560: 手順を開いた時だけ、その手順の実引数（伏字済み）を返す。依頼の照会と同じ認証・同じ会話（owner/verifier 別）の範囲。
@@ -1135,8 +1137,12 @@ export function createApp(opts: {
       }
       const body = Buffer.concat(chunks)
       if (route === 'transcriptions' || route === 'stt') {
-        // BOXP-524 Owner承認: 自動E2E用に既存 verifier にも STT を許可（音声は保存せず whisper へ転送するのみ）。
-        if (!opts.sttUrl) return json(503, { error: 'stt_disabled' })
+        // BOXP-524 Owner承認: 自動E2E用に既存 verifier にも STT を許可（音声は保存せずクラスタ内で認識）。
+        const home = route === 'transcriptions' && req.headers['x-kohako-transcription-mode'] === 'home'
+        const partial = req.headers['x-kohako-transcription-partial'] === '1'
+        const haas = home && !!opts.haasUrl
+        if (partial && !haas) return json(503, { error: 'stt_disabled' })
+        if (!haas && !opts.sttUrl) return json(503, { error: 'stt_disabled' })
         if (
           body.length < 16000 ||
           body.length % 2 ||
@@ -1145,15 +1151,27 @@ export function createApp(opts: {
           return json(400, { error: 'invalid' })
         const start = now(),
           form = new FormData()
-        form.append('file', new Blob([new Uint8Array(pcmToWav(body))], { type: 'audio/wav' }), 'audio.wav')
-        for (const [k, v] of Object.entries(STT_FINAL_FIELDS)) form.append(k, v)
+        form.append(
+          'file',
+          new Blob([new Uint8Array(pcmToWav(partial ? body.subarray(-384000) : body))], { type: 'audio/wav' }),
+          'audio.wav',
+        )
+        if (haas) {
+          form.append('response_format', 'json')
+          form.append('transcript_mode', 'verbatim')
+        } else for (const [k, v] of Object.entries(STT_FINAL_FIELDS)) form.append(k, v)
         try {
-          const response = await fetcher(`${opts.sttUrl}/inference`, {
-            method: 'POST',
-            body: form,
-            signal: AbortSignal.timeout(40000),
-            redirect: 'error',
-          })
+          const disconnected = new AbortController()
+          res.once('close', () => disconnected.abort())
+          const response = await fetcher(
+            haas ? `${opts.haasUrl}/v1/audio/transcriptions` : `${opts.sttUrl}/inference`,
+            {
+              method: 'POST',
+              body: form,
+              signal: AbortSignal.any([AbortSignal.timeout(partial ? 5000 : 40000), disconnected.signal]),
+              redirect: 'error',
+            },
+          )
           if (!response.ok) throw Error()
           const data = (await response.json()) as { text?: unknown }
           if (typeof data.text !== 'string') throw Error()

@@ -312,3 +312,12 @@ body[data-shape="portrait"][data-message="0"]:not([data-kbd="1"]):has(.bubble[da
 @media (pointer: coarse){
   textarea,input[type=text],input[type=search],input:not([type]){font-size:max(16px,1em) !important}
 }
+
+.dictation-caption {
+  width: 100%;
+  overflow: hidden;
+  line-height: 1.5;
+  max-height: 3em;
+  overflow-wrap: anywhere;
+}
+.dictation-caption[hidden] { display: none; }

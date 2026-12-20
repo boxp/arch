@@ -2059,3 +2059,99 @@ it('BOXP-1233: PDF は本人だけ読み取り口に渡す。検証用は固定�
     server.close()
   }
 })
+
+it('BOXP-1336 routes only explicit home microphone to Haas, and disables partials without Haas', async () => {
+  const fetcher = vi.fn(async () => new Response(JSON.stringify({ text: 'ok' }))) as unknown as typeof fetch
+  const server = createServer(
+    createApp({
+      authenticate: async () => 'owner',
+      hermes: {} as ReturnType<typeof createHermes>,
+      sttUrl: 'http://whisper',
+      haasUrl: 'http://haas',
+      fetch: fetcher,
+    }),
+  )
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/`
+    const post = (headers: Record<string, string>) =>
+      fetch(`${base}transcriptions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream', ...headers },
+        body: Buffer.alloc(32000),
+      })
+    expect((await post({ 'x-kohako-transcription-mode': 'home' })).status).toBe(200)
+    expect(vi.mocked(fetcher).mock.calls[0][0]).toBe('http://haas/v1/audio/transcriptions')
+    const form = vi.mocked(fetcher).mock.calls[0][1]?.body as FormData
+    expect([...form.keys()].sort()).toEqual(['file', 'response_format', 'transcript_mode'])
+    expect(form.get('transcript_mode')).toBe('verbatim')
+    expect(vi.mocked(fetcher).mock.calls[0][1]?.headers).toBeUndefined()
+    const wav = Buffer.from(await (form.get('file') as Blob).arrayBuffer())
+    expect(wav.byteLength).toBe(32044)
+    expect(wav.toString('ascii', 0, 4)).toBe('RIFF')
+    expect(wav.toString('ascii', 8, 12)).toBe('WAVE')
+    await post({})
+    expect(vi.mocked(fetcher).mock.calls[1][0]).toBe('http://whisper/inference')
+    await post({ 'x-kohako-transcription-mode': 'watch' })
+    expect(vi.mocked(fetcher).mock.calls[2][0]).toBe('http://whisper/inference')
+    expect((await post({ 'x-kohako-transcription-mode': 'watch', 'x-kohako-transcription-partial': '1' })).status).toBe(
+      503,
+    )
+    expect(vi.mocked(fetcher)).toHaveBeenCalledTimes(3)
+    expect((await post({ 'x-kohako-transcription-mode': 'home', 'x-kohako-transcription-partial': '1' })).status).toBe(
+      200,
+    )
+    expect(vi.mocked(fetcher).mock.calls[3][0]).toBe('http://haas/v1/audio/transcriptions')
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+it('BOXP-1336 refuses partial requests without Haas instead of loading Whisper', async () => {
+  const fetcher = vi.fn(async () => new Response(JSON.stringify({ text: 'ok' }))) as unknown as typeof fetch
+  const server = createServer(
+    createApp({
+      authenticate: async () => 'owner',
+      hermes: {} as ReturnType<typeof createHermes>,
+      sttUrl: 'http://whisper',
+      fetch: fetcher,
+    }),
+  )
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/`
+    const headers = {
+      'content-type': 'application/octet-stream',
+      'x-kohako-transcription-mode': 'home',
+      'x-kohako-transcription-partial': '1',
+    }
+    expect((await fetch(`${base}transcriptions`, { method: 'POST', headers, body: Buffer.alloc(32000) })).status).toBe(
+      503,
+    )
+    expect(fetcher).not.toHaveBeenCalled()
+    const { 'x-kohako-transcription-partial': _, ...finalHeaders } = headers
+    expect(
+      (await fetch(`${base}transcriptions`, { method: 'POST', headers: finalHeaders, body: Buffer.alloc(32000) }))
+        .status,
+    ).toBe(200)
+    expect(vi.mocked(fetcher).mock.calls[0][0]).toBe('http://whisper/inference')
+    const config = await (await fetch(`${base}conversation`)).json()
+    expect(config).toMatchObject({ homeCaptions: false, stt: 'whisper' })
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+it('BOXP-1336 restricts Haas to the internal service and keeps a Whisper fallback', async () => {
+  const { readConfig } = await import('./config.js')
+  const stt = { KOHAKO_STT_URL: 'http://whisper:8080' }
+  const haas = 'http://kohako-stt-haas.even-g2-lab.svc.cluster.local:8080'
+  expect(readConfig({}).haasUrl).toBeUndefined()
+  expect(readConfig({ ...stt, KOHAKO_HAAS_URL: haas }).haasUrl).toBe(haas)
+  expect(() => readConfig({ KOHAKO_HAAS_URL: haas })).toThrow('invalid Haas configuration')
+  for (const url of ['https://external.test', `${haas}/path`]) {
+    expect(() => readConfig({ ...stt, KOHAKO_HAAS_URL: url })).toThrow('invalid Haas configuration')
+  }
+})
