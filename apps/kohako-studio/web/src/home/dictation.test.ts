@@ -331,11 +331,15 @@ it('discards in-flight work if the microphone disconnects', async () => {
   expect(x.captions.at(-1)).toBe('')
 })
 
-it('enables captions only for the explicit query and Haas capability', () => {
-  expect(captionsAllowed('?captions=1', true)).toBe(true)
-  expect(captionsAllowed('?captions=1', false)).toBe(false)
-  expect(captionsAllowed('', true)).toBe(false)
-  expect(captionsAllowed('?captions=0', true)).toBe(false)
+it('defaults captions on only when Haas is available and accepts only the value 1', () => {
+  for (const search of ['', '?other=1', '?captions=1']) {
+    expect(captionsAllowed(search, true), search).toBe(true)
+    expect(captionsAllowed(search, false), search).toBe(false)
+  }
+  for (const search of ['?captions=0', '?captions=', '?captions=other']) {
+    expect(captionsAllowed(search, true), search).toBe(false)
+    expect(captionsAllowed(search, false), search).toBe(false)
+  }
 })
 
 it('starts a caption as soon as buffered audio reaches one second between clock ticks', async () => {

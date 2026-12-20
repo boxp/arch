@@ -31,7 +31,8 @@ type Resources = {
   ended?: () => void
 }
 export function captionsAllowed(search: string, available: boolean): boolean {
-  return available && new URLSearchParams(search).get('captions') === '1'
+  const value = new URLSearchParams(search).get('captions')
+  return available && (value === null || value === '1')
 }
 export function supportsDictation(env: { secure: boolean; getUserMedia: unknown; audioContext: unknown }): boolean {
   return env.secure && typeof env.getUserMedia === 'function' && typeof env.audioContext === 'function'
