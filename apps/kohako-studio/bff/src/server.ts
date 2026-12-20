@@ -25,6 +25,7 @@ import { createAttachments } from './attachments.js'
 import { createTts } from './tts.js'
 import { createApp } from './app.js'
 import { createTalk } from './talk.js'
+import { createVoiceLab } from './voice-lab.js'
 import { createLocationStore, fileText } from './location-share.js'
 import { createBoardSummary, createG2Reference, createSharedContext } from './g2-context.js'
 const config = readConfig(process.env)
@@ -248,6 +249,11 @@ const server = createServer(
     pdf: createPdfReader({ base: config.noteBase, fetch }),
     files: createFilesReader({ base: config.noteBase, fetch }),
     noteChat,
+    // 試聴ページの保存領域が使えなくても、家の起動は止めない（ページは 404）。
+    voiceLab: await createVoiceLab(config.dataDir, config.voiceLabSha256).catch((e: NodeJS.ErrnoException) => {
+      console.error(`kohako voice lab disabled: ${e.code ?? e.name}`)
+      return undefined
+    }),
     status: createStatus({ fetch, now: Date.now, quotaUrl: config.quotaUrl, boardUrl: config.boardUrl }),
     sttUrl: config.sttUrl,
     haasUrl: config.haasUrl,

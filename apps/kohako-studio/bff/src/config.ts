@@ -43,6 +43,10 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     pushSubject = env.KOHAKO_PUSH_SUBJECT ?? 'https://kohako-home.b0xp.io',
     quietHours = env.KOHAKO_PUSH_QUIET_HOURS ?? '2-9'
   if (dataDir && !isAbsolute(dataDir)) throw Error('invalid data directory')
+  // BOXP-1322: 声の候補の試聴ページで配る HTML の SHA-256。未設定ならページは無く、保存済みのファイルも消す。
+  const voiceLabSha256 = env.KOHAKO_VOICE_LAB_SHA256 || undefined
+  if (voiceLabSha256 && (!dataDir || !/^[a-f\d]{64}$/.test(voiceLabSha256)))
+    throw Error('invalid voice lab configuration')
   if (!origin(pushSubject, true) && !/^mailto:[^\s@]+@[^\s@]+$/.test(pushSubject)) throw Error('invalid push subject')
   if (!/^(?:[01]?\d|2[0-3])-(?:[01]?\d|2[0-3])$/.test(quietHours)) throw Error('invalid quiet hours')
   // BOXP-657: 眼鏡の入口（principal g2）。未設定なら無効で、今までと同じ動作。read = 履歴と依頼の読み取りだけ、write = 送信・停止・許可も。
@@ -126,6 +130,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     modelTrial,
     verifyModels,
     dataDir,
+    voiceLabSha256,
     pushSubject,
     quietHours,
     pushMinimal: env.KOHAKO_PUSH_CONTENT === 'minimal',
