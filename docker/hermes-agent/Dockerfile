@@ -10,7 +10,7 @@ ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
 # PR from the release asset babashka-<ver>-linux-amd64-static.tar.gz.sha256; the build
 # fails closed on a mismatch (do NOT drop the checksum to make it pass).
 ARG BABASHKA_VERSION=1.13.232
-ARG BABASHKA_SHA256=9ab4211e8570044ce0d92521393ee38a15a5acacbf694f9cce98a88c5cdcbfa8
+ARG BABASHKA_SHA256=37fac9e46e36c6675a91154f047c19d5924085c9f9b99c93f602db6c3671e571
 
 # Keep the upstream PATH order (hermes shim, venv, then the pm-managed node/python
 # symlinks under /usr/local/bin) and prepend only the obsidian-headless prefix.
