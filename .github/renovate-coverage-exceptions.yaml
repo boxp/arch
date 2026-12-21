@@ -12,6 +12,12 @@
 # exclude-paths: 置かれた版が依存の固定ではないディレクトリ (test fixture 等) を検査対象から外す。
 
 exceptions:
+  - path: apps/kohako-studio/{bff/src/voice-lab.ts,web/src/home/voice-g.ts}
+    match: '^export const VOICE_G_SHA256 = '
+    reason: BOXP-1348 で本人が試聴して採用した非公開の声の識別値。外部依存の更新対象ではない。
+    alternative: BFF への投入時と端末での合成前に採用版の SHA-256 と照合し、不一致なら拒否する。
+    review: 本人が声を選び直すとき、または専用の配信経路を撤去するとき。
+
   - path: ansible/{inventories,playbooks}/**
     match: '(kubernetes|crio)_package_version:'
     reason: >-
