@@ -27,10 +27,10 @@
     # same values the kubernetes_components role installs; role params are
     # scoped to the role and the record task used to fall back to the role
     # defaults (found by the BOXP-269 image verifier on 2026-10-22).
-    worker_kubernetes_version: "1.37.2"
-    worker_kubernetes_package_version: "1.37.2-1.1"
-    worker_crio_version: "1.37.4"
-    worker_crio_package_version: "1.37.4-1.1"
+    worker_kubernetes_version: "1.37.4"
+    worker_kubernetes_package_version: "1.37.4-1.1"
+    worker_crio_version: "1.37.5"
+    worker_crio_package_version: "1.37.5-1.1"
     # Live runs take the decision from vars/worker_nodes.yml (only golyat-4 is
     # on the image's systemd-networkd static address); image builds pass -e.
     worker_configure_static_network: "{{ worker_node.live_static_network | default(false) | bool }}"
