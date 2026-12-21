@@ -55,12 +55,12 @@
     <label class="opt"><span class="opt-text"><b>反応を控えめにする</b><small>ふれあいや待機中の動き・視線の変化を穏やかにします。</small></span><input id="pref-subtle" type="checkbox" class="switch"></label>
   </section>
   <section class="group"><h3>読み上げ</h3>
-    <label class="opt"><span class="opt-text"><b>読み上げの声</b></span><select id="pref-voice"><option value="kohaku">コハク（ノーマル）</option><option value="browser">端末の声</option><option value="chibi-mio">chibi-tts mio（端末で合成・試用）</option><option value="chibi-yamato">chibi-tts yamato（端末で合成・試用）</option></select></label>
+    <label class="opt"><span class="opt-text"><b>読み上げの声</b></span><select id="pref-voice"><option value="kohaku">コハク（ノーマル）</option><option value="browser">端末の声</option><option value="chibi-mio">chibi-tts mio（端末で合成・試用）</option><option value="chibi-yamato">chibi-tts yamato（端末で合成・試用）</option><option value="chibi-g">コハコ G</option></select></label>
     <label class="opt"><span class="opt-text"><b>他アプリの音楽を止めない</b><small>コハクの声を音楽と重ねて再生します。OFFにすると再生時に他アプリの音楽が一時停止します。iPhone/iPadではマナーモード中に声が出ないことがあります。</small></span><input id="pref-mix" class="switch" type="checkbox"></label>
     <label class="opt"><span class="opt-text"><b>読み上げの音量</b><small>コハクの声・端末の声の両方に効きます。iPhone/iPad では端末の音量ボタンで調整してください。</small></span><span class="volume"><input id="pref-volume" type="range" min="0" max="100" step="5" value="100" aria-describedby="pref-volume-value"><output id="pref-volume-value" for="pref-volume">100%</output></span></label>
     <p id="voice-unavailable" class="note" hidden>コハクの声は現在利用できません（端末の声は使えます）。</p>
     <p class="note">声: AivisSpeech: コハク（ノーマル）／ACML 1.0。猫音コハク（©Oz Chat/Trippy）の公式とは関係ない非公式利用です。</p>
-    <p class="note">chibi-tts を選ぶと、返答の文をこの端末のブラウザ内で合成します（文は外へ送りません。初回だけ家のサイトから約10MBのモデルを取得し、以後はブラウザに保存したものを使います）。chibi-tts / chibi-yomi（Simulacra、Apache-2.0）。mio・yamato は文章から設計した合成の声で、実在の人の声ではありません。</p>
+    <p class="note">コハコ G と chibi-tts はこの端末で合成し、読み上げる文を外へ送りません。初回に家から約10MBを取得します。G の声のデータ（約3MB）は端末に保存せず、再読込後に使うときはもう一度取得します。chibi-tts / chibi-yomi（Simulacra、Apache-2.0）。G・mio・yamato は Irodori-TTS（MIT）で文章から設計した合成の声で、実在の人の声ではありません。</p>
   </section>
   <section class="group"><h3>位置情報</h3>
     <label class="opt"><span class="opt-text"><b>現在地をコハコに伝える</b><small>ONの間、この端末で家の画面を開いている時だけ位置を測り（開いた時と表示中の3分ごと）、最後の位置を1件だけ家に保存します（取得時刻と精度つき。画面を閉じた後・ロック中は測りません）。家とEven AIでコハコが場所の話で必要な時に読み、読んだ回は位置（座標・精度・取得時刻）がコハコとの会話履歴に残ります。10分より古い位置は「最後に分かっている位置」として扱います。初回はブラウザの許可が必要です。どの端末でOFFにしても共有が止まり、保存した位置は消えます（それまでの会話履歴は残ります）。</small></span><input id="pref-location" type="checkbox" class="switch"></label>

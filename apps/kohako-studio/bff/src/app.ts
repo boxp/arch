@@ -172,6 +172,7 @@ export function createApp(opts: {
   location?: { owner?: LocationStore; verifier?: LocationStore }
   /** BOXP-1322: 声の候補の試聴ページ。未設定なら 404。 */
   voiceLab?: VoiceLab
+  voiceG?: VoiceLab
 }) {
   const now = opts.now ?? Date.now,
     fetcher = opts.fetch ?? fetch
@@ -581,6 +582,7 @@ export function createApp(opts: {
       }
       if (principal === 'notifier') return json(403, { error: 'forbidden' })
       // BOXP-1322: 声の候補の試聴ページ（本人だけ。置くのは検証用で、設定の SHA-256 と一致する内容だけ）。
+      if (route === 'voice-g') return await handleVoiceLab(req, res, principal, opts.voiceG, json)
       if (route === 'voice-lab') return await handleVoiceLab(req, res, principal, opts.voiceLab, json)
       // BOXP-1198（仕様 location-spec 決まり B・C）: 位置の状態と更新。本人と検証用（自分の入れ物）だけ。座標は返さない。
       if (route === 'location' || route.startsWith('location/')) {

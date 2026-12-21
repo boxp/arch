@@ -44,7 +44,7 @@ export function parseVolume(raw: unknown): number {
   const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw
   return typeof n === 'number' && Number.isFinite(n) ? Math.min(100, Math.max(0, Math.round(n))) : defaults.volume
 }
-export const VOICE_CHOICES = ['kohaku', 'browser', 'chibi-mio', 'chibi-yamato'] as const
+export const VOICE_CHOICES = ['kohaku', 'browser', 'chibi-mio', 'chibi-yamato', 'chibi-g'] as const
 export type VoiceChoice = (typeof VOICE_CHOICES)[number]
 /** 設定の保存値・選択肢の値 → 声。知らない値はコハク。 */
 export function parseVoice(raw: unknown): VoiceChoice {
