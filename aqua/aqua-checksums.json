@@ -201,6 +201,11 @@
       "algorithm": "sha256"
     },
     {
+      "id": "github_release/github.com/open-policy-agent/regal/v0.45.0/regal_Windows_arm64.exe",
+      "checksum": "C3BCEE1B2ECEA2D9064115ED3E57AAF2BB3BEA1BEAF253791887A94CFFD9E90A",
+      "algorithm": "sha256"
+    },
+    {
       "id": "github_release/github.com/open-policy-agent/regal/v0.45.0/regal_Windows_x86_64.exe",
       "checksum": "1021572199874F36E1D2AA4D2F2D52EAB2DBAB398430BAC73BB85A6B06CFF1D6",
       "algorithm": "sha256"
@@ -356,8 +361,8 @@
       "algorithm": "sha256"
     },
     {
-      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.608.0/registry.yaml",
-      "checksum": "B4DB7C721281F78043193FBE0200E832D93C4B56F63798A6BC1EFAE211ED8763",
+      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.609.0/registry.yaml",
+      "checksum": "BCFE2CA3FDD5691AAE04A07F3FE2BE84A55A34332775BE7BFD45F6294975CBB2",
       "algorithm": "sha256"
     }
   ]
