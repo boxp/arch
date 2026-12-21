@@ -14,6 +14,10 @@ WORKER_NETWORK_INTERFACE="${WORKER_NETWORK_INTERFACE:-auto}"
 VERIFY_IMAGE="${VERIFY_IMAGE:-true}"
 GUESTFS_MEMSIZE="${GUESTFS_MEMSIZE:-4096}"
 GUESTFS_SMP="${GUESTFS_SMP:-2}"
+# BOXP-1343: image の中で playbook を流す ansible の版。Renovate (pypi、自動 merge なし) が追う。
+# BASE_RELEASE=jammy の Python は 3.10 で、ansible 11 以降は Python 3.11 以上が要るため、
+# jammy を選べる間は 10 系まで (renovate.json5 の allowedVersions)。
+ANSIBLE_VERSION=9.13.0
 
 case "$BASE_RELEASE" in
   jammy | noble) ;;
@@ -145,7 +149,7 @@ virt-customize \
   --run-command "apt-get update" \
   --run-command "DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg python3-apt python3-pip python3-venv sudo" \
   --run-command "python3 -m venv /opt/ansible-venv" \
-  --run-command "/opt/ansible-venv/bin/python -m pip install --no-cache-dir ansible==9.13.0" \
+  --run-command "/opt/ansible-venv/bin/python -m pip install --no-cache-dir ansible==${ANSIBLE_VERSION}" \
   --run-command "LANG=C.UTF-8 LC_ALL=C.UTF-8 PATH=/opt/ansible-venv/bin:\$PATH ansible-galaxy collection install -r /opt/arch-ansible/ansible/requirements.yml" \
   --run-command "cd /opt/arch-ansible/ansible && LANG=C.UTF-8 LC_ALL=C.UTF-8 PATH=/opt/ansible-venv/bin:\$PATH ansible-playbook -i inventories/image-build/hosts.ini playbooks/worker-image.yml -e node_name=${NODE_NAME} -e worker_install_gpu_host_tools=${INSTALL_GPU_HOST_TOOLS} -e worker_configure_static_network=${CONFIGURE_STATIC_NETWORK} -e worker_static_network_interface=${WORKER_NETWORK_INTERFACE} -e chroot_build=true" \
   --run-command "apt-get clean" \

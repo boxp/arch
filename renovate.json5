@@ -327,6 +327,15 @@
       depNameTemplate: "node",
       datasourceTemplate: "node-version"
     },
+    // BOXP-1343: GPU worker image の build で入れる ansible (scripts/images/build-gpu-worker-image.sh)。
+    // 版の範囲と自動 merge なしは下の packageRules。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^scripts/images/build-gpu-worker-image\\.sh$/"],
+      matchStrings: ["ANSIBLE_VERSION=(?<currentValue>[0-9.]+)"],
+      depNameTemplate: "ansible",
+      datasourceTemplate: "pypi",
+    },
     // BOXP-852: Renovate 監視漏れの是正。ここから下の manager は、検査
     // scripts/renovate-coverage/check.bb (test.yaml の job renovate-coverage) が見つけた
     // 「固定されているのに Renovate が抽出していなかった」依存を追わせるもの。
@@ -803,6 +812,16 @@
     {
       matchManagers: ["custom.regex"],
       matchFileNames: ["ansible/roles/crystal701_clock/defaults/main.yml", "docker/vrchat-unity/Dockerfile"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
+    // BOXP-1343: GPU worker image の ansible。workflow (build-worker-image.yml) は base に jammy (Python 3.10) も
+    // 選べ、ansible 11 以降は Python 3.11 以上が要るので 10 系までに限る。image は手動 build でしか確かめられない
+    // ので自動 merge しない (版を上げるかは PR で Owner が決める)。
+    {
+      matchFileNames: ["scripts/images/build-gpu-worker-image.sh"],
+      matchPackageNames: ["ansible"],
+      allowedVersions: "<11",
       automerge: false,
       addLabels: ["manual-review-required"],
     },
