@@ -6,8 +6,8 @@
 ;; 守ること:
 ;; - 起動できるのは固定のログインコマンド 4 つだけ（汎用シェルや任意コマンドは起動しない）。
 ;;   Antigravity: 対話 `agy`（login 専用 subcommand が無いため）/ Claude: `claude auth login
-;;   --claudeai` / Codex: `codex login --device-auth` / Grok (BOXP-735): `grok login --device-auth`。
-;; - Grok は専用の資格情報領域 ($HOME/.grok-x-read, 0700) を HOME/GROK_HOME として起動し、
+;;   --claudeai` / Codex: `codex login --device-auth` / Grok (BOXP-735, BOXP-1364): `grok login --device-auth`。
+;; - Grok は専用の資格情報領域（X 用 .grok-x-read、動画用 .grok-video、各 0700）を HOME/GROK_HOME として起動し、
 ;;   他 CLI の資格情報の場所や既定の ~/.grok とは混ぜない。
 ;; - 全リクエスト (WebSocket upgrade を含む) で Cloudflare Access JWT の署名・aud・iss・期限と
 ;;   Owner の email を検証する。cloudflared 側の Access 検証に加えた二重の確認で、設定が欠けて
@@ -83,7 +83,10 @@
          ;; :private-home (relative to HOME) becomes its HOME, GROK_HOME and cwd.
          "grok" {:label "Grok CLI (X 読み取り用)" :argv ["/usr/bin/grok" "login" "--device-auth"]
                  :private-home ".grok-x-read"
-                 :env {"GROK_TELEMETRY_ENABLED" "false"}}}))
+                 :env {"GROK_TELEMETRY_ENABLED" "false"}}
+         "grok-video" {:label "Grok Build（動画用）" :argv ["/usr/bin/grok" "login" "--device-auth"]
+                       :private-home ".grok-video"
+                       :env {"GROK_TELEMETRY_ENABLED" "false"}}}))
 
 ;; Only these variables reach the CLI. API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY,
 ;; GEMINI_API_KEY, GOOGLE_API_KEY), ADC (GOOGLE_APPLICATION_CREDENTIALS), OAuth token

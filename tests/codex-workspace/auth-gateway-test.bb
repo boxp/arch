@@ -107,8 +107,8 @@
     (doseq [k keys]
       (is (re-find (re-pattern (str "\\b" k ": '")) js) (str "key mapped: " k)))
     (is (str/includes? js "applicationCursorKeysMode") "arrows follow DECCKM")
-    (is (= #{"antigravity" "claude" "codex" "grok"}
-           (set (map second (re-seq #"data-provider=\"([a-z]+)\"" html))))
+    (is (= #{"antigravity" "claude" "codex" "grok" "grok-video"}
+           (set (map second (re-seq #"data-provider=\"([a-z-]+)\"" html))))
         "one button per fixed command")))
 
 (deftest grok-session-environment
@@ -126,6 +126,17 @@
     (is (= (ag/child-env parent) x) "codex env unchanged")
     (is (= "/home/boxp" (ag/session-dir (get production-commands "codex") c)))))
 
+(deftest grok-video-login
+  (let [spec (get production-commands "grok-video")
+        c (assoc cfg :home "/home/boxp")
+        env (ag/session-env spec c {"HOME" "/home/boxp" "PATH" "/usr/bin"
+                                    "GROK_HOME" "/elsewhere" "XAI_API_KEY" "ignored"})]
+    (is (= ["/usr/bin/grok" "login" "--device-auth"] (:argv spec)))
+    (is (= "/home/boxp/.grok-video" (ag/session-dir spec c)
+           (get env "HOME") (get env "GROK_HOME")))
+    (is (= "false" (get env "GROK_TELEMETRY_ENABLED")))
+    (is (not (contains? env "XAI_API_KEY")))))
+
 (deftest child-environment
   (let [e (ag/child-env {"HOME" "/home/boxp" "PATH" "/usr/bin" "ANTHROPIC_API_KEY" "x" "OPENAI_API_KEY" "x"
                          "GEMINI_API_KEY" "x" "GOOGLE_API_KEY" "x" "GOOGLE_APPLICATION_CREDENTIALS" "/x"
@@ -133,7 +144,7 @@
     (is (= #{"HOME" "PATH" "TERM" "COLORTERM" "SHELL"} (set (keys e))))))
 
 (deftest fixed-commands
-  (is (= #{"antigravity" "claude" "codex" "grok"} (set (keys production-commands))))
+  (is (= #{"antigravity" "claude" "codex" "grok" "grok-video"} (set (keys production-commands))))
   (is (= ["/usr/bin/grok" "login" "--device-auth"] (:argv (get production-commands "grok")))
       "BOXP-735: official device-code login, no API key path")
   (is (= ".grok-x-read" (:private-home (get production-commands "grok"))) "dedicated credential area")
@@ -190,14 +201,15 @@
                      "echo \"home=$HOME grok=$GROK_HOME pwd=$(pwd) tel=$GROK_TELEMETRY_ENABLED codex=${CODEX_HOME:-none}\"\n"
                      "sleep 1\n"))
     (fs/set-posix-file-permissions probe "rwx------")
-    (reset! ag/commands {"grok" (assoc (get production-commands "grok") :argv [probe])})
-    (let [ph (str (fs/path home ".grok-x-read"))
-          s (ag/start-session! "grok" 80 24 (assoc cfg :home (str home)))]
-      (is (some? s))
-      (is (wait-until #(str/includes? (str (:buffer s)) "home=") 5000))
-      (is (str/includes? (str (:buffer s)) (str "home=" ph " grok=" ph " pwd=" ph " tel=false codex=none")))
-      (is (= "rwx------" (fs/posix->str (fs/posix-file-permissions ph))))
-      (is (wait-until #(nil? @ag/session) 5000)))
+    (doseq [[provider area] [["grok" ".grok-x-read"] ["grok-video" ".grok-video"]]]
+      (reset! ag/commands {provider (assoc (get production-commands provider) :argv [probe])})
+      (let [ph (str (fs/path home area))
+            s (ag/start-session! provider 80 24 (assoc cfg :home (str home)))]
+        (is (some? s))
+        (is (wait-until #(str/includes? (str (:buffer s)) "home=") 5000))
+        (is (str/includes? (str (:buffer s)) (str "home=" ph " grok=" ph " pwd=" ph " tel=false codex=none")))
+        (is (= "rwx------" (fs/posix->str (fs/posix-file-permissions ph))))
+        (is (wait-until #(nil? @ag/session) 5000))))
     (fs/delete-tree home)))
 
 (deftest websocket-end-to-end
