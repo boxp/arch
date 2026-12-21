@@ -10,24 +10,33 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 
+// BOXP-1348: 本人が試聴した学習後 G。試聴 HTML の差し替え・撤去とは独立させる。
+export const VOICE_G_SHA256 = '5975b2484f103572c54a63e9c3823df9bc95ed2b9ef86c8fa3efd63638c39215'
 const MAX_BYTES = 64 * 1024 * 1024
 /** 内蔵の Worker・WASM・録音（blob）だけを許す。connect-src は default-src 'none' のまま＝どこへも通信しない。 */
 const CSP =
   "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; media-src blob:; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 export type VoiceLab = Awaited<ReturnType<typeof createVoiceLab>>
-export async function createVoiceLab(dataDir: string | undefined, sha256: string | undefined) {
+export async function createVoiceLab(
+  dataDir: string | undefined,
+  sha256: string | undefined,
+  kind: 'voice-lab' | 'voice-g' = 'voice-lab',
+) {
   if (!dataDir) return undefined
-  const dir = join(dataDir, 'voice-lab')
+  const dir = join(dataDir, kind)
   if (!sha256) {
-    await rm(dir, { recursive: true, force: true })
+    if (kind === 'voice-lab') await rm(dir, { recursive: true, force: true })
     return undefined
   }
-  const name = `${sha256}.html`
+  const name = `${sha256}.${kind === 'voice-g' ? 'gguf' : 'html'}`
   await mkdir(dir, { recursive: true, mode: 0o700 })
   // 前の版と、停止で残った書きかけを消す。
-  for (const old of await readdir(dir)) if (old !== name) await rm(join(dir, old), { recursive: true, force: true })
+  if (kind === 'voice-lab')
+    for (const old of await readdir(dir)) if (old !== name) await rm(join(dir, old), { recursive: true, force: true })
   return {
+    contentType: kind === 'voice-g' ? 'application/octet-stream' : 'text/html; charset=utf-8',
+    maxBytes: kind === 'voice-g' ? 3101664 : MAX_BYTES,
     /** 置いてあれば開いて返す。閉じるのは読み出しの stream。 */
     open: async () => {
       try {
@@ -76,7 +85,7 @@ export async function handleVoiceLab(
     const page = await lab.open()
     if (!page) return json(404, { error: 'not_found' })
     res.writeHead(200, {
-      'content-type': 'text/html; charset=utf-8',
+      'content-type': lab.contentType,
       'content-length': page.size,
       'cache-control': 'private, no-store, no-transform',
       'content-security-policy': CSP,
@@ -93,6 +102,6 @@ export async function handleVoiceLab(
   if (principal !== 'verifier') return json(403, { error: 'forbidden' })
   const length = req.headers['content-length']
   if (length === undefined) return json(411, { error: 'length_required' })
-  if (Number(length) > MAX_BYTES) return json(413, { error: 'too_large' })
+  if (Number(length) > lab.maxBytes) return json(413, { error: 'too_large' })
   return (await lab.put(req)) ? json(201, { status: 'ok' }) : json(400, { error: 'sha256_mismatch' })
 }

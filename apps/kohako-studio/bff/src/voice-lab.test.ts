@@ -50,6 +50,7 @@ const start = async (expected: string | undefined, as?: 'notifier' | 'g2' | 'eve
       authenticate: as ? async () => as : authenticate,
       g2Mode: 'write',
       voiceLab: await createVoiceLab(dir, expected),
+      voiceG: await createVoiceLab(dir, sha(page), 'voice-g'),
     }),
   )
   servers.push(server)
@@ -168,4 +169,29 @@ it('設定は小文字 64 桁の SHA-256 だけを受け付ける', () => {
   for (const bad of ['x', sha(page).toUpperCase(), '../../etc/passwd'])
     expect(() => readConfig({ KOHAKO_DATA_DIR: '/data', KOHAKO_VOICE_LAB_SHA256: bad })).toThrow('invalid voice lab')
   expect(() => readConfig({ KOHAKO_VOICE_LAB_SHA256: sha(page) })).toThrow('invalid voice lab')
+})
+
+// BOXP-1348: tts-trial-voice-spec.md の配信例。実際の重みは使わない。
+it('試聴が無効でも G は独立して配信し、本人の書込と別版を拒む', async () => {
+  const lab = (await start(undefined)).url
+  const url = lab.replace('voice-lab', 'voice-g')
+  expect((await fetch(url, { headers: owner })).status).toBe(404)
+  expect((await put(url, page, owner)).status).toBe(403)
+  expect((await put(url, page)).status).toBe(201)
+  expect((await put(url, other)).status).toBe(400)
+  expect((await fetch(lab, { headers: owner })).status).toBe(404)
+  for (const headers of [owner, verifier]) {
+    const r = await fetch(url, { headers })
+    expect(r.status).toBe(200)
+    expect(r.headers.get('content-type')).toBe('application/octet-stream')
+    expect(r.headers.get('cache-control')).toBe('private, no-store, no-transform')
+    expect(sha(Buffer.from(await r.arrayBuffer()))).toBe(sha(page))
+  }
+  expect((await fetch(url)).status).toBe(401)
+  expect((await fetch(url, { headers: { 'cf-access-jwt-assertion': jwt('other@example.test') } })).status).toBe(401)
+})
+it.each(['notifier', 'g2', 'evenai', 'telop', 'talk'] as const)('%s に G は配信しない', async (as) => {
+  const url = (await start(undefined, as)).url.replace('voice-lab', 'voice-g')
+  expect((await fetch(url)).status).toBe(403)
+  expect((await put(url, page)).status).toBe(403)
 })
