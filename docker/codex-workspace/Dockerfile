@@ -21,8 +21,8 @@ ARG CURSOR_AGENT_VERSION=2026.06.12-19-59-36-f6aba9a
 # (https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json)
 # and verified with its sha512. Update all three values together.
 ARG ANTIGRAVITY_CLI_VERSION=1.6.1
-ARG ANTIGRAVITY_CLI_BUILD=5281398513336320
-ARG ANTIGRAVITY_CLI_SHA512=26de25fccb3fbf0b093e090ce14a14ac1df1ec3e90ef4ea6106887d3a81b0cc9edb0dadea7b9101d07f9606eba159062a6fb7b78e91b73f7520684a24db73428
+ARG ANTIGRAVITY_CLI_BUILD=5833254750781440
+ARG ANTIGRAVITY_CLI_SHA512=30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0
 # BOXP-634: xterm.js for the auth gateway page, served from the image (no CDN).
 # sha512 = the npm registry dist.integrity of each tarball (hex). Update together.
 ARG XTERM_VERSION=5.5.0
