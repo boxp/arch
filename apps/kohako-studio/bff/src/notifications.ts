@@ -1,3 +1,4 @@
+import { fitsHomeText } from './message-limit.js'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { atomic, load } from './storage.js'
@@ -213,7 +214,8 @@ export async function createNotifications(
           typeof x.replyId !== 'string' ||
           !/^[A-Za-z0-9-]{8,64}$/.test(x.replyId) ||
           (x.kind !== 'text' && x.kind !== 'choice') ||
-          !string(x.value, 500) ||
+          typeof x.value !== 'string' ||
+          (x.kind === 'text' ? !fitsHomeText(x.value) : !string(x.value, 500)) ||
           !x.value.trim()
         )
           return { error: 'invalid' }

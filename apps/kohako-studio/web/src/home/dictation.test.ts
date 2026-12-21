@@ -74,10 +74,10 @@ function setup(
   }
 }
 describe('dictation', () => {
-  it('checks support and appends without exceeding the draft limit', () => {
+  it('checks support and appends without clipping the draft', () => {
     expect(supportsDictation({ secure: false, getUserMedia: () => {}, audioContext: () => {} })).toBe(false)
     expect(supportsDictation({ secure: true, getUserMedia: () => {}, audioContext: () => {} })).toBe(true)
-    expect(appendDictation('草稿', '認識文', 5)).toEqual({ value: '草稿\n認識', truncated: true })
+    expect(appendDictation('草稿', '認識文')).toBe('草稿\n認識文')
   })
   it('releases resources before uploading and appends the result', async () => {
     const x = setup()

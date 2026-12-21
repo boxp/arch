@@ -1,3 +1,4 @@
+import { watchLength } from './message'
 import { browserReduceDeps, imageReduceProblem, reduceImage } from './image-reduce'
 import { initFiles } from './files'
 import { Seen, Shared, nextRev, planSync, validateTranscript } from './sync'
@@ -1180,6 +1181,8 @@ window.addEventListener('resize', () => {
   if (shapeOf() === 'portrait') closeStatus()
 })
 window.visualViewport?.addEventListener('resize', () => refreshScene())
+const messageLength = watchLength(message)
+message.before(messageLength.note)
 message.addEventListener('input', () => {
   typedSinceLoad = true
   typingUntil = Date.now() + 2000
@@ -1547,6 +1550,7 @@ async function initialize() {
           draftRestored = true
         }
       }
+      messageLength.check()
       if (restored) queue.hold('auth')
       if (restored || draftRestored) addHistory('お知らせ', restoredNotice(draftRestored, merged, restored))
       tab.set(REAUTH_KEY, null)
@@ -2682,7 +2686,8 @@ el('visit').addEventListener('click', () => {
 })
 el<HTMLFormElement>('form').addEventListener('submit', (event) => {
   event.preventDefault()
-  const text = message.value.trim() || (chips.length ? '添付ファイルを見てください' : '')
+  if (!messageLength.check()) return
+  const text = message.value.trim() ? message.value : chips.length ? '添付ファイルを見てください' : ''
   if (!text || touchActive || !enabled || recording || starting) return
   if (chips.length && chips.some((x) => !x.id)) {
     attachmentNote('添付のアップロード完了を待つか、失敗した添付を × で取り消してから送信してください。')
@@ -3156,8 +3161,7 @@ const dictation = createDictation({
   },
   onAuth: (status, data) => fail(status, data),
   onText: (text) => {
-    const result = appendDictation(message.value, text, message.maxLength)
-    message.value = result.value
+    message.value = appendDictation(message.value, text)
     message.focus()
     message.setSelectionRange(message.value.length, message.value.length)
     message.dispatchEvent(new Event('input', { bubbles: true }))
@@ -3169,7 +3173,6 @@ const dictation = createDictation({
         syncDictationNote()
       }
     }, 10000)
-    if (result.truncated) setError('入力欄の上限（500文字）を超えたため、末尾を省略しました。')
     syncDictationNote()
   },
 })
@@ -4402,11 +4405,13 @@ const inbox = initInbox(
       // BOXP-646: 受信箱（BOXP-568）と同じく、選択肢ボタンと自由文の返信を並べて出す。
       for (const choice of noticeChoices(item)) button(choice.text, () => void sendNotice('choice', choice.value))
       const input = document.createElement('textarea')
-      input.maxLength = 500
+      input.value = actions.draft
+      input.addEventListener('input', () => actions.edit(input.value))
+      const length = watchLength(input)
       input.placeholder = '返信を入力'
-      box.append(input)
+      box.append(input, length.note)
       button('返信する', () => {
-        if (input.value.trim()) void sendNotice('text', input.value)
+        if (length.check() && input.value.trim()) void sendNotice('text', input.value)
       })
       button('受信箱で開く', () => {
         box.hidden = true
