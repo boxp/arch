@@ -11,7 +11,7 @@ export function partialNote(meta: Attachment): string {
   return ` 【注意: 本文は${where}を保持しています。残りは読めません。全文を読んだようには答えず、読める範囲を伝えてください】`
 }
 
-/** 添付本文中の終端区切りを無効化する。UTF-8 バイト数を増やさない置換のみ使い、配分した本文が Hermes の 64KB 上限を超えないようにする。 */
+/** 添付本文中の終端区切りを無効化する。UTF-8 バイト数を増やさない置換のみ使い、配分した添付本文の範囲を守る。 */
 export function escapeAttachmentText(text: string): string {
   // 置換ごとに 2 文字短くなるので必ず終わる。置換で新たな区切りが生まれる場合（例: <<<<ATTACHMENT_END>>>>）も残らないよう繰り返す。
   while (text.includes('<<<ATTACHMENT_END>>>')) text = text.replaceAll('<<<ATTACHMENT_END>>>', '<<ATTACHMENT_END>>')

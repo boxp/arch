@@ -37,10 +37,8 @@ export function captionsAllowed(search: string, available: boolean): boolean {
 export function supportsDictation(env: { secure: boolean; getUserMedia: unknown; audioContext: unknown }): boolean {
   return env.secure && typeof env.getUserMedia === 'function' && typeof env.audioContext === 'function'
 }
-export function appendDictation(draft: string, text: string, max: number): { value: string; truncated: boolean } {
-  const addition = (draft ? '\n' : '') + text.trim(),
-    room = Math.max(0, max - draft.length)
-  return { value: draft + addition.slice(0, room), truncated: addition.length > room }
+export function appendDictation(draft: string, text: string): string {
+  return draft + (draft ? '\n' : '') + text.trim()
 }
 export function createDictation(deps: {
   getUserMedia: (constraints: MediaStreamConstraints) => Promise<MediaStream>

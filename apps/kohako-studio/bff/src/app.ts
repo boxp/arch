@@ -1,3 +1,4 @@
+import { fitsHomeText, HOME_JSON_BYTES } from './message-limit.js'
 import { reviewDelivery, reviewFollowup } from './review-delivery.js'
 import { type PdfResult, pdfPathOk, syntheticPdf } from './pdf.js'
 import { folderPathOk, syntheticFiles, type FilesResult } from './files.js'
@@ -437,7 +438,7 @@ export function createApp(opts: {
         for await (const chunk of req) {
           const b = Buffer.from(chunk)
           size += b.length
-          if (size > 16384) return json(413, { error: 'too_large' })
+          if (size > (match?.[2] === 'reply' ? HOME_JSON_BYTES : 16384)) return json(413, { error: 'too_large' })
           chunks.push(b)
         }
         let x: unknown
@@ -1131,7 +1132,12 @@ export function createApp(opts: {
       if (method !== 'POST' || !['messages', 'approvals', 'transcriptions', 'stt'].includes(route))
         return json(404, { error: 'not_found' })
       if (!conv) return json(503, { error: 'conversation_disabled' })
-      const limit = route === 'transcriptions' || route === 'stt' ? 960000 : 8192,
+      const limit =
+          route === 'transcriptions' || route === 'stt'
+            ? 960000
+            : route === 'messages' && principal === 'owner'
+              ? HOME_JSON_BYTES
+              : 8192,
         chunks: Buffer[] = []
       let size = 0
       for await (const chunk of req) {
@@ -1252,6 +1258,10 @@ export function createApp(opts: {
         (x.kind !== 'text' || x.views !== true || !Array.isArray(x.attachments) || x.attachments.length !== 1)
       )
         return json(400, { error: 'invalid' })
+      const homeText = principal === 'owner' && x.kind === 'text' && x.views === true && !watch
+      if (!homeText && size > 8192) return json(413, { error: 'too_large' })
+      if (typeof x.text === 'string' && !(homeText ? fitsHomeText(x.text) : x.text.length <= 500))
+        return json(400, { error: 'invalid' })
       let input: Input
       const files: NonNullable<Extract<Input, { kind: 'text' }>['attachments']> = []
       if (x.attachments !== undefined) {
@@ -1272,8 +1282,9 @@ export function createApp(opts: {
           metas.push(item.meta)
         }
         if (watch && metas.some((m) => m.kind !== 'image')) return json(400, { error: 'invalid' })
-        // 本文 500 字（UTF-8 で最大 2,000 バイト）と入口句などの余白を見込む。
-        files.push(...(await prepareAttachments(metas, attachments, 2048)))
+        // 実際の本文と入口句の余白を見込み、添付本文の配分に含める。
+        const bodyBytes = typeof x.text === 'string' ? Buffer.byteLength(x.text) : 0
+        files.push(...(await prepareAttachments(metas, attachments, Math.max(2048, bodyBytes + 128))))
       }
       if (x.kind === 'visit' && x.attachments === undefined)
         input = {
@@ -1287,7 +1298,6 @@ export function createApp(opts: {
         x.kind === 'text' &&
         typeof x.text === 'string' &&
         (x.text.trim() || files.length) &&
-        x.text.length <= 500 &&
         (x.views === undefined || x.views === true)
       )
         input = {

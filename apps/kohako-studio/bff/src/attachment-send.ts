@@ -3,7 +3,7 @@
  * - 画像: 受付順に先頭 IMAGE_SEND_COUNT（10）枚まで・合計 IMAGE_SEND_TOTAL まで渡す（pickImages。画面が 180 KiB 以下へ縮小するので
  *   通常は枚数だけで決まる）。入らない画像は「今回は見ていない」と明示する（Hermes は 11 枚以上の入力を 400 で断るため）。
  * - 文書: 本文を合計 INLINE_TEXT_TOTAL まで均等配分（allotText）して同送し、残りは道具 kohako_attachment_read で読めると書き添える。
- * 1 回の入力の文字部分は HERMES_TEXT_SAFE 以内（Hermes の正規化テキスト上限 64KB の内側）。
+ * HERMES_TEXT_SAFE は添付本文の配分用。会話本文だけで超えるときも会話本文は削らない。
  * 仕様: vault Projects/kohako-home/attachment-paste-spec.md の BOXP-1289 節。
  */
 import { allotText, HERMES_TEXT_SAFE, INLINE_TEXT_TOTAL, pickImages } from './attachment-limits.js'
