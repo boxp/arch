@@ -75,6 +75,12 @@ exceptions:
     alternative: 同じ jar の版 (tests/codex-workspace/tla-lock-model/run-tlc.sh の URL) を tlaplus/tlaplus として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
     review: この script が自分で jar を取得するようになったとき。
 
+  - path: tests/codex-workspace/tla-cron-recovery-model/run-tlc.sh
+    match: '^JAR_SHA256='
+    reason: tla-lock-model の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い。
+    alternative: 同じ jar の版 (tests/codex-workspace/tla-lock-model/run-tlc.sh の URL) を tlaplus/tlaplus として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
+    review: この script が自分で jar を取得するようになったとき。
+
   - path: apps/kohako-studio/bff/contract/evenai-parity-tla/run-tlc.sh
     match: '^JAR_SHA256='
     reason: evenai-confirm-tla の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い (--fetch は evenai-confirm-tla に委ねる)。

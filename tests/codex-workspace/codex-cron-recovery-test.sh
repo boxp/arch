@@ -160,7 +160,7 @@ case_retry_completes() { # 決まり 6: 再実行の印・prompt・summary。も
 }
 
 case_decision_table() { # :retry の表。どれも再実行しない
-  local id=20260101T000000Z row
+  local id=20260101T000000Z name jobfield age trigger want
   while IFS='|' read -r name jobfield age trigger want; do
     new_case "table-${name}"
     write_jobs "${jobfield}"
@@ -265,6 +265,7 @@ case_schedule_waits() { # 例 8: 短い間だけ lock が取られていても�
   new_case schedule-waits
   write_jobs ""
   spawn flock "${root}/locks/job.flock" sleep 4
+  # shellcheck disable=SC2329 # called through wait_for
   held() { ! flock -n "${root}/locks/job.flock" true; }
   wait_for held
   local code=0
@@ -292,6 +293,7 @@ case_existing_behaviour() { # 失敗は :error のまま、残った子 process 
   mkdir "${root}/locks/job.lock" "${root}/locks/kept.lock"
   touch "${root}/locks/kept.lock/file"
   spawn bb "${CRON_DIR}/scheduler.bb"
+  # shellcheck disable=SC2329 # called through wait_for
   gone() { [[ ! -e "${root}/locks/job.lock" ]]; }
   wait_for gone
   [[ -e "${root}/locks/kept.lock/file" ]] || fail "a non-empty directory must be kept"

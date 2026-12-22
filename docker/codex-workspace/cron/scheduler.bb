@@ -84,7 +84,7 @@
 (defn remove-legacy-locks!
   "flock に替える前の lock ディレクトリ (locks/<job>.lock) の残りを消す。空でなければ触らない。"
   []
-  (doseq [dir (fs/glob (lib/locks-dir) "*.lock")
+  (doseq [dir (fs/list-dir (lib/locks-dir) "*.lock")
           :when (and (fs/directory? dir) (empty? (fs/list-dir dir)))]
     (println (str "removing legacy codex cron lock " dir))
     (fs/delete dir)))
