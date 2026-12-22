@@ -182,7 +182,10 @@ jobs:
   # BOXP-616: report-only mutation run over the runner's safety boundaries with the
   # direct tests. Surviving mutants are listed in the job summary; they do not fail
   # the job and the job is not part of the required result below.
+  # BOXP-1382: it outlasted every other check and delayed pull requests, so it runs only
+  # on pushes to main and by hand (workflow_dispatch).
   mutation:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
     runs-on: ubuntu-latest
