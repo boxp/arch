@@ -269,9 +269,12 @@
 (defn with-tickets [rows tickets]
   (let [number #(parse-long (subs (:id %) 5))]
     (map (fn [row]
-           (let [file (last (str/split (:wf row) #"/"))
-                 handled (filter #(and (:open %) (contains? (:marks %) (short-key row))) tickets)
-                 named (filter #(str/includes? (:head %) file) tickets)]
+           (let [word #(re-pattern (str "(?<![\\w.-])" (java.util.regex.Pattern/quote %) "(?![\\w-])"))
+                 file (word (last (str/split (:wf row) #"/")))
+                 repo (word (str owner "/" (:repo row)))
+                 marked (filter #(contains? (:marks %) (short-key row)) tickets)
+                 handled (filter :open marked)
+                 named (concat marked (filter #(and (re-find file (:head %)) (re-find repo (:head %))) tickets))]
              (assoc row :handled (mapv :id handled)
                     :related (->> (concat handled (sort-by (juxt (comp not :open) (comp - number)) named)) distinct (take 3)
                                   (mapv #(select-keys % [:id :open]))))))
@@ -298,7 +301,7 @@
        (when (:base r) (str "（基準 " (mins (:base r)) "）"))))
 (defn related-cell [r] (if (seq (:related r)) (str/join " " (map #(str "[[Tickets/" (:id %) "]]" (if (:open %) "(未完)" "(完了)")) (:related r))) "—"))
 (defn table [head rows] (str "| " (str/join " | " head) " |\n|" (str/join "|" (repeat (count head) "---")) "|\n"
-                             (str/join "\n" (map #(str "| " (str/join " | " (map cell %)) " |") rows)) "\n"))
+                             (str/join "\n" (map #(str "| " (str/join " | " (map (fn [c] (if (map? c) (:raw c) (cell c))) %)) " |") rows)) "\n"))
 (defn workflow-table [rows]
   (if (empty? rows) "該当なし。\n"
       (table ["workflow" "区分" "傾向" "成功 n（5分以上）" "中央値" "90%点" "最大" "実行/キュー/その他" "律速 job" "PR を待たせた件数（余分に待った中央値）" "失敗5分以上・再実行" "関連票"]
@@ -307,7 +310,7 @@
                 (str (:n r) "（" (:slow r) "）") (run-link (:repo r) (:typical-run r) (mins (:median r))) (mins (:p90 r))
                 (run-link (:repo r) (:max-run r) (mins (:max r))) (str (mins (:exec r)) "/" (mins (:queue r)) "/" (mins (:other r)))
                 (or (:bottleneck r) "—") (if (= :pr (:class r)) (str (:blocks r) "（" (mins (:gap r)) "）") "—")
-                (str (run-link (:repo r) (:fail-run r) (str (:slow-failures r))) "・" (:reruns r)) (related-cell r)]))))
+                (str (run-link (:repo r) (:fail-run r) (str (:slow-failures r))) "・" (:reruns r)) {:raw (related-cell r)}]))))
 
 (defn report [week this before rows told]
   (let [normal (remove :ansible rows) usual? (comp #{:steady :sometimes} :kind)

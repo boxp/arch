@@ -182,6 +182,17 @@
     (tick! w monday (history 10 8)) (is (= 1 (count (calls w))))
     (is (str/includes? (last (first (calls w))) "BOXP-10") "the notice names the earlier ticket about the same workflow")))
 
+(deftest related-tickets-name-the-same-workflow-of-the-same-repository
+  (let [w (world "related") t (fn [n text] (spit (str (:vault w) "/Tickets/BOXP-" n ".md") (str "---\nstatus: done\n---\n" text "\n")))]
+    (t 11 "boxp/arch の slow.yml を速くする")
+    (t 12 "boxp/arch の very-slow.yml を速くする")
+    (t 13 "boxp/lolice の slow.yml を速くする")
+    (t 14 "boxp/arch-tools の slow.yml を速くする")
+    (tick! w monday (history 10 8))
+    (let [line (first (filter #(str/includes? % "arch / Slow") (str/split-lines (slurp (str (:vault w) "/Projects/ci-weekly-inventory/latest.md")))))]
+      (is (str/includes? line "[[Tickets/BOXP-11]](完了)") "a working link")
+      (is (not (re-find #"BOXP-1[234]" line))))))
+
 (deftest tick-retries-an-incomplete-week-and-gives-up-after-four
   (let [w (world "missing") data (history 10 8) miss {week [{:repo "arch" :what "runs" :why "HTTP 502"}]}
         latest #(slurp (str (:vault w) "/Projects/ci-weekly-inventory/latest.md"))]
