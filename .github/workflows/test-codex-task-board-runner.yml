@@ -15,6 +15,7 @@ on:
       - docker/codex-workspace/recurring-events/**
       - docker/codex-workspace/infra-diagram-refresh/**
       - docker/codex-workspace/site-refresh/**
+      - docker/codex-workspace/ci-inventory/**
       - docker/codex-workspace/kohako-telop/**
       - docker/codex-workspace/kohako-talk/**
       - docker/codex-workspace/auth-gateway/**
@@ -40,6 +41,7 @@ on:
       - docker/codex-workspace/recurring-events/**
       - docker/codex-workspace/infra-diagram-refresh/**
       - docker/codex-workspace/site-refresh/**
+      - docker/codex-workspace/ci-inventory/**
       - docker/codex-workspace/kohako-telop/**
       - docker/codex-workspace/kohako-talk/**
       - docker/codex-workspace/auth-gateway/**
@@ -126,6 +128,7 @@ jobs:
           time tests/codex-workspace/codex-cron-agy-runner-test.sh
           time bb tests/codex-workspace/infra-diagram-refresh-test.bb
           time bb tests/codex-workspace/site-refresh-test.bb
+          time bb tests/codex-workspace/ci-inventory-test.bb
           time bb tests/codex-workspace/kohako-telop-relay-test.bb
           time bb tests/codex-workspace/kohako-talk-relay-test.bb
           time bb tests/codex-workspace/autonomy-policy-test.bb
