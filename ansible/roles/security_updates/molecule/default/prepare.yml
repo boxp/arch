@@ -22,3 +22,9 @@
                   "origin=${distro_id},codename=${distro_codename}";
                   "origin=Armbian";
           };
+
+    # Only in this test image. It sorts after 99-* and would hide the setting under test.
+    - name: Remove the container-only switch for periodic runs
+      ansible.builtin.file:
+        path: /etc/apt/apt.conf.d/docker-disable-periodic-update
+        state: absent
