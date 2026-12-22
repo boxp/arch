@@ -253,8 +253,6 @@
          "The file has every entry; read it when you need the history of a decision, and where an old entry and Conditions differ, follow the narrower one and ask the Owner. "
          "When you have read all the Notes below and registered what later runs must keep to, you may move the mark: bb " todo-module-path " conditions checkpoint " ticket-id " --vault \"$CODEX_TASK_BOARD_VAULT\" --through UTC-INSTANT --reason TEXT --source " agent ". Do not edit conditions_through by hand.\n")))
 
-(declare review-loop-trial-prompt record-review-loop-trial!) ; BOXP-1315: runner/13-review-loop-trial.bb
-
 (defn prompt-for
   ([action ticket-id lane workspace agent]
    (prompt-for action ticket-id lane workspace agent (fetch-ai-ops-alerts)))
@@ -278,7 +276,6 @@
                     "Previous run summaries:\n" (pr-str previous) "\n\n"
                     (or (pr-gate-retry-prompt ticket-id) "")
                     (when (#{:implement :review-fix :blocked-retry} action) (same-file-review-escalation-prompt ticket-id))
-                    (when (#{:implement :review-fix :blocked-retry} action) (review-loop-trial-prompt ticket-id))
                     (when (= "fable" agent) (fable-policy-prompt))
                     (when (contains? claude-roles agent) (claude-policy-prompt agent))
                     (agent-plugin-prompt (agent-plugin-plan agent (frontmatter-map (vec (str/split-lines ticket-text)))))
