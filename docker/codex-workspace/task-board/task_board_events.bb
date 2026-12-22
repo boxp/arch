@@ -216,8 +216,9 @@
                          (fs/path (outbox-dir) "record.lock")
                          (into-array java.nio.file.OpenOption
                                      [java.nio.file.StandardOpenOption/CREATE
-                                      java.nio.file.StandardOpenOption/WRITE]))
-                lock (.lock channel)]
+                                      java.nio.file.StandardOpenOption/WRITE]))]
+      ;; Closing the channel releases the lock. CI Babashka cannot close FileLock directly.
+      (.lock channel)
       (f))))
 
 (defn build-event [{:keys [event-id ticket-id run-id from-status to-status result source]}]
