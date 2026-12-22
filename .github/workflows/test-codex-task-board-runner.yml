@@ -123,6 +123,7 @@ jobs:
           time bash tests/codex-workspace/localllm-coder-limit-test.sh
           time tests/codex-workspace/recurring-events-test.sh
           time tests/codex-workspace/recurring-events-lock-test.sh
+          time bb tests/codex-workspace/recurring-events-assign-test.bb
           time tests/codex-workspace/codex-cron-agy-runner-test.sh
           time bb tests/codex-workspace/infra-diagram-refresh-test.bb
           time bb tests/codex-workspace/site-refresh-test.bb

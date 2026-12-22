@@ -1,6 +1,7 @@
 #!/usr/bin/env bb
 
 (require '[babashka.fs :as fs]
+         '[cheshire.core :as json]
          '[clojure.edn :as edn]
          '[clojure.string :as str])
 
@@ -9,6 +10,9 @@
 
 (def default-vault "/home/boxp/Documents/obsidian-headless/BOXP")
 (def allowed-lanes #{"Backlog" "Ready"})
+;; BOXP-1181: 委任区分と、コハコが選べる担当 (Projects/recurring-events/spec.md 決まり 9・11)。
+(def delegations #{"owner" "prepare" "agent"})
+(def agent-assignees #{"codex" "codex-sol" "codex-astra" "claude-fable" "claude-opus" "claude-sonnet"})
 (def required-fields
   [:id :title :description :schedule :time-zone :lead-days :priority :project
    :initial-lane :ticket-template :enabled])
@@ -55,6 +59,10 @@
 
 (defn state-path []
   (fs/path (recurring-root) "state.edn"))
+
+;; BOXP-1181: state.edn は Obsidian の同期対象外なので、同期される Markdown に履歴を置く (決まり 7)。
+(defn state-note-path []
+  (fs/path (recurring-root) "state.md"))
 
 (defn board-path []
   (fs/path (vault) "Boards" "Task Board.md"))
@@ -287,6 +295,8 @@
                  (and (integer? (:lead-days fm)) (neg? (:lead-days fm))) (conj "lead-days must be >= 0")
                  (not (boolean? (:enabled fm))) (conj "enabled must be true or false")
                  (not (allowed-lanes (:initial-lane fm))) (conj "initial-lane must be Backlog or Ready")
+                 (and (contains? fm :delegation) (not (delegations (:delegation fm))))
+                 (conj "delegation must be owner, prepare or agent")
                  (not (#{"cron" "occurrences"} (:type schedule))) (conj "schedule.type must be cron or occurrences")
                  (and (= "cron" (:type schedule))
                       (not (valid-cron? (:value schedule))))
@@ -360,8 +370,43 @@
     "occurrences" (filter :in-window? (explicit-occurrences fm today))
     []))
 
-(defn state []
+(defn valid-state? [value]
+  (and (map? value) (= 1 (:version value)) (map? (:created-occurrences value))))
+
+(defn read-state-note
+  "state.md の履歴。無ければ nil。読めないときは空とみなさず失敗する (重複起票を防ぐ)。"
+  []
+  (when (fs/exists? (state-note-path))
+    (let [blocks (re-seq #"(?s)```edn\n(.*?)\n```" (slurp (str (state-note-path))))
+          value (when (= 1 (count blocks))
+                  (try (edn/read-string (second (first blocks))) (catch Exception _ nil)))]
+      (when-not (valid-state? value)
+        (throw (ex-info "state.md is unreadable: expected one ```edn block with :version 1 and :created-occurrences"
+                        {:type ::state-unreadable})))
+      value)))
+
+(defn legacy-state []
   (read-edn-file (state-path) {:version 1 :created-occurrences {}}))
+
+(defn state []
+  (update (legacy-state) :created-occurrences merge (:created-occurrences (read-state-note))))
+
+(defn write-state-note! [value]
+  (let [entries (map (fn [[k v]] (str (pr-str k) " " (pr-str v))) (sort-by key (:created-occurrences value)))
+        path (state-note-path)
+        tmp (fs/path (fs/parent path) (str ".state." (random-uuid) ".tmp"))]
+    (spit (str tmp)
+          (str "# 定期イベントの起票履歴\n\n"
+               "recurring_events.bb が書く。手で直さない。同じ key は再起票されない。\n\n"
+               "```edn\n{:version 1\n :created-occurrences\n {" (str/join "\n  " entries) "}}\n```\n"))
+    (fs/move tmp path {:replace-existing true :atomic-move true})))
+
+(defn record-occurrence!
+  "state.md があればそこだけに、無ければ従来どおり state.edn に記録する。"
+  [occurrence-key record]
+  (if-let [note (read-state-note)]
+    (write-state-note! (assoc-in note [:created-occurrences occurrence-key] record))
+    (write-edn-file! (state-path) (assoc-in (legacy-state) [:created-occurrences occurrence-key] record))))
 
 (defn next-ticket-id []
   ;; BOXP-1107: runner / helper と同じく、Tickets のファイルと Board のカードの最大番号 + 1。
@@ -442,6 +487,10 @@
          "  - recurring-event\n"
          "---\n\n"
          "# " ticket-id ": " title "\n\n"
+         (when (and (:assign-reason fm) (= "prepare" (:delegation fm)))
+           (str "## 委任の範囲\n\n"
+                "この票で行うのは準備 (調査・計画・手順の用意) だけ。支払い・申告、秘密の入力や閲覧、本番の操作 (更新・再起動・反映) は含まない。\n"
+                "それらが必要になったら実行せず、内容と手順を Notes に書いて本人に渡す。\n\n"))
          (if (str/blank? tmpl)
            (str "## Summary\n\n" (:description fm) "\n\n"
                 "## Acceptance Criteria\n\n- [ ] 作業を完了する\n\n"
@@ -452,12 +501,15 @@
                 ;; 決まり 6: 票だけ残っても次回に見つけられるよう、この行を必ず持たせる。
                 (when-not (has-occurrence-line? tmpl (:occurrence-key occ))
                   (str "- recurring-events metadata\n" meta))))
+         (when-let [reason (:assign-reason fm)]
+           (str "\n- " (now-str) " [recurring-events]: 担当 " (:assignee fm) " / 委任区分 " (or (:delegation fm) "なし") " / 理由: " reason "\n"))
          (when dry-run?
            "- dry-run: この本文は候補表示であり、まだ作成されていません。\n"))))
 
 (defn card-line [ticket-id title fm occ]
   (str "- [ ] [[Tickets/" ticket-id "|" ticket-id ": " title "]] #ticket status::"
        (str/lower-case (:initial-lane fm)) " priority::" (:priority fm)
+       (when (:assign-reason fm) (str " assignee::" (:assignee fm)))
        " occurrence::" (:occurrence-key occ)
        (when-let [repo (not-empty (:repo fm))] (str " repo::" repo))))
 
@@ -490,13 +542,12 @@
     ;; 票は同名が無いときだけ作る (fs/move は既存を上書きせず失敗する)。Board はその後。
     (fs/move tmp final)
     (spit (str (board-path)) new-board)
-    (write-edn-file! (state-path)
-                     (assoc-in (state) [:created-occurrences (:occurrence-key occ)]
-                               {:event-id (:id fm)
-                                :scheduled-date (:scheduled-date occ)
-                                :created-ticket ticket-id
-                                :created-at (now-str)
-                                :source-file (:source-file occ)}))
+    (record-occurrence! (:occurrence-key occ)
+                        {:event-id (:id fm)
+                         :scheduled-date (:scheduled-date occ)
+                         :created-ticket ticket-id
+                         :created-at (now-str)
+                         :source-file (:source-file occ)})
     {:ticket-id ticket-id :title title :lane (:initial-lane fm)}))
 
 (defn event-id-from-path [path]
@@ -566,7 +617,8 @@
       (empty? args) {:opts opts :pos pos}
       (= "--vault" (first args)) (do (System/setProperty "recurring.events.vault" (second args))
                                      (recur (drop 2 args) opts pos))
-      (= "--today" (first args)) (recur (drop 2 args) (assoc opts :today (second args)) pos)
+      (#{"--today" "--key" "--assignee" "--reason" "--cache" "--now" "--fingerprint"} (first args))
+      (recur (drop 2 args) (assoc opts (keyword (subs (first args) 2)) (second args)) pos)
       :else (recur (rest args) opts (conj pos (first args))))))
 
 (defn dry-run! [today]
@@ -593,9 +645,120 @@
     (when (= ::busy outcome)
       (println "skipped\tapply-already-running"))))
 
+;; --- BOXP-1181: コハコによる担当の割り振り (決まり 8・10〜12) ---
+
+(defn require-state-note! []
+  (when-not (read-state-note)
+    (throw (ex-info "state.md is missing: run migrate-state on the vault that has state.edn" {:type ::state-missing}))))
+
+(defn migrate-state! []
+  (let [outcome (try-with-apply-lock
+                 (fn []
+                   (when (fs/exists? (state-note-path)) (fail "state.md already exists"))
+                   (when-not (fs/exists? (state-path)) (fail "state.edn does not exist"))
+                   (let [value (legacy-state)]
+                     (when-not (valid-state? value) (fail "state.edn has an unexpected shape"))
+                     (write-state-note! value)
+                     (when-not (= (:created-occurrences value) (:created-occurrences (read-state-note)))
+                       (fail "state.md does not match state.edn"))
+                     (println (str "migrated\t" (count (:created-occurrences value)))))))]
+    (when (= ::busy outcome) (fail "apply-already-running"))))
+
+(defn ticket-status [text]
+  (some->> (re-find #"(?m)^status:\s*(\S+)" text) second))
+
+(defn created-missing
+  "3 日以内に起票した票のうち、票が無いか、Done でないのにカードが無いもの。"
+  [now]
+  (let [board (if (fs/exists? (board-path)) (slurp (str (board-path))) "")]
+    (for [[k {:keys [created-ticket created-at event-id]}] (sort-by key (:created-occurrences (state)))
+          :when (and created-ticket created-at
+                     (.isAfter (java.time.Instant/parse created-at) (.minus now (java.time.Duration/ofDays 3))))
+          :let [path (fs/path (tickets-dir) (str created-ticket ".md"))
+                ticket? (fs/exists? path)
+                card? (str/includes? board (str "[[Tickets/" created-ticket "|"))]
+          :when (or (not ticket?)
+                    (and (not card?) (not= "done" (ticket-status (slurp (str path))))))]
+      {:type "created-missing" :event-id event-id :key k :ticket created-ticket
+       :missing (if ticket? "card" "ticket")})))
+
+(defn plan-data [today now]
+  (require-state-note!)
+  (let [results (mapcat #(evaluate-event % today) (event-files))]
+    {:candidates (vec (for [{:keys [status event occurrence]} results :when (= :candidate status)]
+                        {:event-id (:id event) :key (:occurrence-key occurrence)
+                         :title (render-template (or (get-in event [:ticket-template :title]) (:title event)) occurrence)
+                         :description (:description event) :scheduled-date (:scheduled-date occurrence)
+                         :delegation (:delegation event) :event-assignee (or (:assignee event) "boxp")
+                         :event-lane (:initial-lane event) :priority (:priority event) :repo (:repo event)}))
+     :anomalies (vec (concat
+                      (for [{:keys [status errors occurrence] :as r} results :when (#{:invalid :needs-human-check} status)]
+                        (cond-> {:type (name status) :event-id (result-event-id r)}
+                          occurrence (assoc :key (:occurrence-key occurrence))
+                          (seq errors) (assoc :errors (vec errors))))
+                      (created-missing now)))}))
+
+(defn assignment
+  "委任区分に合う担当なら起票用の Event を返す。合わなければ失敗する。"
+  [fm assignee reason]
+  (let [delegation (:delegation fm)
+        lane (case delegation
+               "owner" (when (= "boxp" assignee) "Backlog")
+               ("prepare" "agent") (when (agent-assignees assignee) "Ready")
+               (when (= assignee (or (:assignee fm) "boxp")) (:initial-lane fm)))]
+    (when-not lane
+      (fail (str "assignee " assignee " is not allowed for delegation " (or delegation "(none)"))))
+    (assoc fm :assignee assignee :initial-lane lane :assign-reason reason)))
+
+(defn assign! [{:keys [today key assignee reason]}]
+  (when (some str/blank? [key assignee reason])
+    (fail "assign needs --key, --assignee and --reason"))
+  (let [reason (str/trim (str/replace reason #"\s+" " "))
+        outcome (try-with-apply-lock
+                 (fn []
+                   (require-state-note!)
+                   (let [r (first (filter #(= key (get-in % [:occurrence :occurrence-key]))
+                                          (mapcat #(evaluate-event % today) (event-files))))]
+                     (case (:status r)
+                       :candidate (apply-candidate! (update r :event assignment assignee reason))
+                       :already-created (print-result r)
+                       (fail (str "not a candidate: " key (when r (str " (" (name (:status r)) ")"))))))))]
+    (when (= ::busy outcome)
+      (fail "apply-already-running"))))
+
+(defn reported-path [cache]
+  (fs/path cache "reported-anomaly"))
+
+(defn gate!
+  "Hermes cron の前処理。1 行目に plan、最後の行に wakeAgent を出す (決まり 12)。"
+  [{:keys [today now cache]}]
+  (when (str/blank? cache) (fail "gate needs --cache"))
+  (let [now (if now (java.time.Instant/parse now) (java.time.Instant/now))
+        hour (.getHour (.atZone now (java.time.ZoneId/of "Asia/Tokyo")))
+        quiet? (and (<= 2 hour) (< hour 9))
+        plan (try (plan-data today now)
+                  (catch Exception e
+                    {:candidates [] :anomalies [{:type "plan-failed" :errors [(str (.getMessage e))]}]}))
+        fingerprint (when (seq (:anomalies plan)) (sha256-hex (pr-str (map #(into (sorted-map) %) (:anomalies plan)))))
+        reported (when (fs/exists? (reported-path cache)) (str/trim (slurp (str (reported-path cache)))))
+        notify? (boolean (and (not quiet?) fingerprint (not= fingerprint reported)))]
+    (println (json/generate-string (assoc plan :notify notify? :fingerprint fingerprint)))
+    (println (json/generate-string {:wakeAgent (boolean (or (seq (:candidates plan)) notify?))}))))
+
+(defn gate-ack! [{:keys [cache fingerprint]}]
+  (when-not (and (not (str/blank? cache)) (re-matches #"[0-9a-f]{64}" (or fingerprint "")))
+    (fail "gate-ack needs --cache and --fingerprint"))
+  (fs/create-dirs cache)
+  (spit (str (reported-path cache)) (str fingerprint "\n")))
+
 (let [{:keys [opts pos]} (parse-args *command-line-args*)
       command (or (first pos) "dry-run")]
   (case command
     "dry-run" (dry-run! (:today opts))
     "apply" (apply! (:today opts))
-    (fail "usage: recurring_events.bb [--vault PATH] [--today YYYY-MM-DD] <dry-run|apply>")))
+    "migrate-state" (migrate-state!)
+    "plan" (println (json/generate-string (plan-data (:today opts) (java.time.Instant/now))))
+    "assign" (assign! opts)
+    "gate" (gate! opts)
+    "gate-ack" (gate-ack! opts)
+    (fail "usage: recurring_events.bb [--vault PATH] [--today YYYY-MM-DD] <dry-run|apply|migrate-state|plan|assign|gate|gate-ack>")))
