@@ -3608,6 +3608,20 @@ test_continuation_policy_unit() { bb "${ROOT_DIR}/tests/codex-workspace/task-boa
 # test-task-board-lock-model.yml (a CI definition change, owner-confirmed).
 test_continuation_model_replay() { bb "${ROOT_DIR}/tests/codex-workspace/task-board-continuation-trace-test.bb"; }
 
+# BOXP-1370: tickets without a card (vault spec Projects/task-board-card-recovery/spec.md),
+# with and without the vault writer lock. Listed here, not in the workflow: that
+# would be a CI definition change (owner-confirmed).
+test_card_recovery() {
+  local lock_dir
+  lock_dir="$(mktemp -d)"
+  (
+    cd "${ROOT_DIR}"
+    env -u TASK_BOARD_VAULT_WRITER_LOCK_DIR bb tests/codex-workspace/task-board-card-recovery-test.bb
+    TASK_BOARD_VAULT_WRITER_LOCK_DIR="${lock_dir}" bb tests/codex-workspace/task-board-card-recovery-test.bb
+  )
+  rm -rf "${lock_dir}"
+}
+
 test_continuation_progress_policy_end_to_end() {
   local tmp vault state bin prompt_log round
   tmp="$(mktemp -d)"
