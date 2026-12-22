@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 def check_cases(cases, definitions):
-    if len(cases) != 223 or len(set(cases)) != len(cases):
+    if len(cases) != 224 or len(set(cases)) != len(cases):
         raise ValueError('missing or duplicate baseline case')
     if set(cases) != {name for name in definitions if name.startswith('test_')} | {'root_guard_test'}:
         raise ValueError('missing or unknown case')
@@ -108,8 +108,10 @@ class PartitionTest(unittest.TestCase):
             'bb docker/codex-workspace/novel-board/novel_board_runner.bb test',
             'tests/codex-workspace/novel-board-runner-test.sh',
             'tests/codex-workspace/recurring-events-test.sh',
+            'bb tests/codex-workspace/recurring-events-assign-test.bb',
             'bb tests/codex-workspace/infra-diagram-refresh-test.bb',
             'bb tests/codex-workspace/site-refresh-test.bb',
+            'bb tests/codex-workspace/ci-inventory-test.bb',
             'bb tests/codex-workspace/auth-gateway-test.bb',
             'bb docker/codex-workspace/task-board/test/langfuse_exporter_test.bb',
             'bb tests/codex-workspace/autonomy-policy-test.bb',

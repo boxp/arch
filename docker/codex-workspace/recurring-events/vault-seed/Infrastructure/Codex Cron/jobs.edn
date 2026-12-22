@@ -29,4 +29,11 @@
   {:id "spec-index-watch" :name "現行仕様索引の定期検査(agent なし)" :enabled true
    :runner "command"
    :command "flock -n /home/boxp/.codex-task-board/spec-index-watch.lock bb /opt/codex-workspace/task-board/spec_index_watch.bb tick"
-   :schedule "37 21 * * *" :time-zone "Etc/UTC" :workdir "/home/boxp"}]}
+   :schedule "37 21 * * *" :time-zone "Etc/UTC" :workdir "/home/boxp"}
+  ;; BOXP-858: 5分以上かかる GitHub Actions を週次で棚卸しする (GitHub は読むだけ)。
+  ;; 直近の終わった週が報告済みなら何もしないので、実処理は通常、月曜 09:25 JST の 1 回だけ。
+  ;; 規則は vault の Projects/ci-weekly-inventory/spec.md。agent は起動しない。
+  {:id "ci-weekly-inventory" :name "5分以上かかる CI の週次棚卸し(agent なし)" :enabled true
+   :runner "command"
+   :command "flock -n /home/boxp/.codex-task-board/ci-inventory.lock bb -Xmx512m /opt/codex-workspace/ci-inventory/ci_inventory.bb tick"
+   :schedule "25 9,15,21 * * *" :time-zone "Asia/Tokyo" :workdir "/home/boxp"}]}

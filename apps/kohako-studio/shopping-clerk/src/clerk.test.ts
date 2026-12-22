@@ -1,52 +1,10 @@
 // BOXP-1303: ブラウザの注文係（Firefox）を HTTP の模擬店と台帳で動かす。期待値は vault の
 // Projects/kohako-shopping-delegation/spec.md（決まり C・M9・例 28・29・33〜35）から取る。実装を読んで写さない。
 // 店・品・金額・宛先・規約はすべて架空。模擬店は 127.0.0.1 だけで待ち受け、外へは接続しない。
-// FIREFOX_BIN に Firefox 153.8.0esr（M9）の実行ファイルを渡す。
-import { afterEach, describe, expect, it } from 'vitest'
-import { createFakeLink, createShoppingLedger, memoryStorage } from '../../bff/src/shopping/ledger.js'
-import { type BrowserClerk, launchBrowserClerk } from './browser-clerk.js'
-import { type HttpMockStore, startHttpMockStore, TOILET_PAPER } from './http-mock-store.js'
-
-const firefoxPath = process.env.FIREFOX_BIN
-if (!firefoxPath) throw Error('set FIREFOX_BIN to the Firefox 153.8.0esr executable (spec M9)')
-const DOMAIN = 'mock-shop.invalid'
-const NOW = Date.parse('2026-12-18T04:00:00Z')
-
-let opened: { store: HttpMockStore; clerk: BrowserClerk }[] = []
-afterEach(async () => {
-  for (const { store, clerk } of opened) {
-    await clerk.close()
-    await store.close()
-  }
-  opened = []
-})
-
-async function setup(opts: { withoutM9?: boolean; pageTimeoutMs?: number } = {}) {
-  const store = await startHttpMockStore()
-  const clerk = await launchBrowserClerk({
-    origin: store.origin,
-    domain: DOMAIN,
-    firefoxPath: firefoxPath as string,
-    ...opts,
-  })
-  opened.push({ store, clerk })
-  const link = createFakeLink()
-  const ledger = createShoppingLedger({ store: clerk.port, link, storage: memoryStorage(), now: () => NOW })
-  return { store, clerk, link, ledger }
-}
-
-async function approved(opts: Parameters<typeof setup>[0] = {}) {
-  const s = await setup(opts)
-  expect((await s.ledger.confirmStore({ stages: 3 })).status).toBe('confirmed')
-  expect((await s.ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 })).status).toBe('awaiting')
-  const screen = s.ledger.approvalScreen(TOILET_PAPER)
-  if (!screen) throw Error('no approval screen')
-  expect((await s.ledger.approve(TOILET_PAPER, screen.fingerprint)).status).toBe('approved')
-  return { ...s, screen }
-}
-
-const submits = (s: { store: HttpMockStore }) =>
-  s.store.log.requests.filter((r) => r === 'POST /checkout/submit').length
+// 押す直前の確かめ（例 36〜39）は press.test.ts。
+import { describe, expect, it } from 'vitest'
+import { TOILET_PAPER } from './http-mock-store.js'
+import { approved, DOMAIN, setup, submits } from './test-setup.js'
 
 describe('ブラウザの注文係（Firefox + HTTP の模擬店）', () => {
   it('例 28: 例 1 を通す → 申込済み。承認画面は 980 円 1 個・総額 1,280 円・模擬ストア。申込 1 回', async () => {

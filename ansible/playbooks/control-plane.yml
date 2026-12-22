@@ -150,6 +150,13 @@
             }[node_name]
           }}
 
+    # BOXP-839: Ubuntu security updates only, one control plane per weekday.
+    # Kernel and Armbian packages stay manual; no automatic reboot.
+    - role: security_updates
+      tags: [security-updates]
+      vars:
+        security_updates_live: "{{ not (chroot_build | default(false) | bool or ansible_facts.is_chroot | default(false) | bool) }}"
+
   post_tasks:
     # serial: 1 で次のノードへ進む前に、ハンドラ (Restart crio / Restart kubelet) を
     # ここで実行し切る。既定ではハンドラは play の最後、つまり role 内の etcd 健全性確認より
