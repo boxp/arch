@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read or explicitly opt in using Grok's official privacy dialog."""
+"""Read or explicitly change the setting using Grok's official privacy dialog."""
 import os
 import re
 import shutil
@@ -43,15 +43,15 @@ def dialog(screen):
     return None
 
 
-def highlighted_in(screen):
+def highlighted(screen, target):
     # The pinned CLI uses a dark grey background and bold text on the
     # focused row. The filled circle still identifies the saved setting.
     focus = re.compile(r'\x1b\[48;(?:2;54;54;54|5;237)m([○●])\x1b\[1m(?:\x1b\[38;[0-9;]+m)?  Opt (in|out)\x1b\[0m')
-    return focus.findall(screen) == [('○', 'in')]
+    return focus.findall(screen) == [('○', target)]
 
 
 def interact(client, action):
-    if action not in ('read', 'opt-in'):
+    if action not in ('read', 'opt-in', 'opt-out'):
         raise ValueError('invalid action')
     wait_for(client, lambda s: re.search(r'Grok Build +1\.0\.116 +│', plain(s))
              and re.search(r'(?m)^ *│ ❯ +│ *$', plain(s)))
@@ -61,10 +61,11 @@ def interact(client, action):
     client.send('Enter')
     screen = wait_for(client, lambda s: dialog(s) is not None)
     current = dialog(screen)
-    if action == 'read' or current == 'in':
+    target = {'opt-in': 'in', 'opt-out': 'out'}.get(action)
+    if action == 'read' or current == target:
         return current
-    client.send('Up')
-    wait_for(client, lambda s: dialog(s) == 'out' and highlighted_in(s))
+    client.send('Up' if target == 'in' else 'Down')
+    wait_for(client, lambda s: dialog(s) == current and highlighted(s, target))
     client.send('Enter')
     wait_for(client, lambda s: TITLE not in plain(s))
     time.sleep(1)  # Let the CLI finish saving before opening a fresh session.
@@ -120,13 +121,13 @@ def execute(action, factory=Tmux):
     finally:
         if hasattr(client, 'close'):
             client.close()
-    if result != 'in':
+    if result != {'opt-in': 'in', 'opt-out': 'out'}.get(action):
         raise RuntimeError('unverified')
     return result
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ('read', 'opt-in'):
+    if len(sys.argv) != 2 or sys.argv[1] not in ('read', 'opt-in', 'opt-out'):
         return 1
     try:
         result = execute(sys.argv[1])
