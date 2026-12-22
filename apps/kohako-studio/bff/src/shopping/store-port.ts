@@ -18,6 +18,13 @@ export type TermsPage = { url: string; text: string }
 
 export type ProductPage = { sku: string; name: string; unitPrice: number; note: string }
 
+export type SubmitInput = {
+  card: string
+  idempotencyKey: string
+  /** 台帳の確かめ。これから押す画面を受け取り、押してよければ「確定中」を保存して true を返す。 */
+  beforePress: (screen: FinalScreen) => boolean
+}
+
 export type ShopPort = {
   readonly domain: string
   readTerms(): Promise<TermsPage>
@@ -27,8 +34,12 @@ export type ShopPort = {
   removeLine(sku: string, qty: number): Promise<void>
   addToCart(sku: string, qty: number): Promise<void>
   readFinalScreen(): Promise<FinalScreen>
-  /** 申込を 1 度だけ押す。完了画面（注文番号）が見えなければ StoreDroppedError。押し直さない。 */
-  submitOnce(input: { card: string; idempotencyKey: string }): Promise<{ orderNo: string }>
+  /**
+   * 最終確認画面を開き直し、その画面の中身を beforePress に渡し、true のときだけ申込を 1 度押す（決まり 15・20・20a）。
+   * beforePress が true を返してから押す命令を出すまでに、待ちを入れない。false なら押さずに StoreNotPressedError。
+   * 押したあと完了画面（注文番号）が見えなければ StoreDroppedError。押し直さない。
+   */
+  submitOnce(input: SubmitInput): Promise<{ orderNo: string }>
 }
 
 export type StoreRefusal = '403' | '429' | '503' | 'captcha'
@@ -40,9 +51,19 @@ export class StoreRefusedError extends Error {
   }
 }
 
-/** 申込のあと完了画面が見えない（切断・待ち時間切れ・別の画面）。結果不明（決まり 21）。 */
+/** 申込を押さなかった（beforePress が断った、または確かめた画面が押すまでに変わった）。 */
+export class StoreNotPressedError extends Error {
+  constructor() {
+    super('submit was not pressed')
+  }
+}
+
+/** 申込のあと完了画面が見えない（切断・待ち時間切れ・別の画面・店の断り）。結果不明（決まり 21）。断られたなら refusal（決まり 21a）。 */
 export class StoreDroppedError extends Error {
-  constructor(readonly detail = 'no completion page after submit') {
+  constructor(
+    readonly detail = 'no completion page after submit',
+    readonly refusal?: StoreRefusal,
+  ) {
     super(`store dropped after submit: ${detail}`)
   }
 }
