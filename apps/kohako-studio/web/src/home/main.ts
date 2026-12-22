@@ -146,9 +146,10 @@ import {
   initialAvatar,
   LOAD_MS,
   type Motion,
-  motionFor,
+  needFor,
   nextAvatar,
   parseAvatar,
+  parseExtra,
   type AvatarEvent,
   SOURCE_ORIGIN,
   SOURCE_PAGE,
@@ -4316,7 +4317,7 @@ Object.assign(window, {
   },
 })
 setBubble('おかえりなさい、ご主人さま。')
-// ---- BOXP-1364: 動画の姿（試作候補だけ。仕様 vault Projects/kohako-home/video-avatar-spec.md「第10版」） ----
+// ---- BOXP-1364: 動画の姿（試作候補だけ。仕様 vault Projects/kohako-home/video-avatar-spec.md「第10版」「第11版」） ----
 const avatarSelect = el<HTMLSelectElement>('pref-avatar'),
   avatarExtra = el<HTMLInputElement>('pref-avatar-extra'),
   avatarStatus = el('avatar-status'),
@@ -4324,8 +4325,6 @@ const avatarSelect = el<HTMLSelectElement>('pref-avatar'),
 let avatar = initialAvatar,
   avatarLinked = false,
   avatarSentence = '',
-  avatarReaction: Motion | null = null,
-  avatarReactionTimer = 0,
   avatarStartedAt = 0,
   avatarPlaying = false
 const tellSource = (data: Record<string, unknown>) => {
@@ -4415,17 +4414,10 @@ function renderAvatar() {
 function syncAvatarMotion(sentence = '') {
   avatarSentence = state === 'speaking' ? sentence : ''
   if (state !== 'speaking') voiceTap.clear()
-  if (state !== 'idle' && state !== 'done') avatarReaction = null
-  videoAvatar.choose(avatarReaction ?? motionFor(state, avatarSentence))
+  videoAvatar.choose(needFor(state, avatarSentence))
 }
 function avatarReact(motion: Motion) {
-  avatarReaction = motion
-  clearTimeout(avatarReactionTimer)
-  avatarReactionTimer = window.setTimeout(() => {
-    avatarReaction = null
-    syncAvatarMotion(avatarSentence)
-  }, 3200)
-  syncAvatarMotion(avatarSentence)
+  videoAvatar.choose({ ...needFor(state, avatarSentence), once: motion })
 }
 function chooseAvatar(value: string) {
   if (!avatarLinked || avatarForced) return
@@ -4433,8 +4425,8 @@ function chooseAvatar(value: string) {
   local.set(AVATAR_KEY, next)
   avatarEvent({ type: 'choose', avatar: next })
 }
-avatarExtra.checked = local.get(EXTRA_KEY) === '1'
-avatarExtra.addEventListener('change', () => local.set(EXTRA_KEY, avatarExtra.checked ? '1' : null))
+avatarExtra.checked = parseExtra(local.get(EXTRA_KEY))
+avatarExtra.addEventListener('change', () => local.set(EXTRA_KEY, avatarExtra.checked ? null : '0'))
 avatarSelect.addEventListener('change', () => chooseAvatar(avatarSelect.value))
 window.addEventListener('message', (e) => {
   if (window.parent === window || e.origin !== SOURCE_ORIGIN || e.source !== window.parent) return

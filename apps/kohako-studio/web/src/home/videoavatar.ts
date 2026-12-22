@@ -1,4 +1,4 @@
-// BOXP-1364 TD-12: 家の画面で選べる「動画の姿」（試作候補だけ。仕様 vault Projects/kohako-home/video-avatar-spec.md「第10版」）。
+// BOXP-1364 TD-12: 家の画面で選べる「動画の姿」（試作候補だけ。仕様 vault Projects/kohako-home/video-avatar-spec.md「第10版」「第11版」）。
 // 動画は家のサーバーにも公開リポジトリにも置かず、本人限定ページ（pi-web）が外側の窓から Blob で渡す。既定は今の姿（rig）。
 import { cueForSentence } from '../live2d/acting'
 import { must } from '../must'
@@ -9,12 +9,10 @@ export const AVATAR_KEY = 'kohako-home-avatar-1364',
   EXTRA_KEY = 'kohako-home-avatar-1364-extra'
 /** 素材を渡すページ。この 1 つのオリジンの、外側の窓そのものからだけ受け取る。 */
 export const SOURCE_ORIGIN = 'https://pi-web.b0xp.io',
-  SOURCE_PAGE = `${SOURCE_ORIGIN}/icons/kohako-1364-v10.html`
+  SOURCE_PAGE = `${SOURCE_ORIGIN}/icons/kohako-1364-v11.html`
 export const STALL_MS = 4000,
   LOAD_MS = 60000
 const FPS = 24,
-  HURRY = 2.5,
-  HURRY_MS = 900,
   W = 736,
   H = 1384
 export const parseAvatar = (raw: string | null): Avatar => (raw === 'video' ? 'video' : 'rig')
@@ -44,6 +42,8 @@ export const videoVisible = (s: AvatarState, x: { forced: boolean; reduced: bool
 export const EXTRA_IDLES = ['breathe', 'tilt', 'chest', 'down'] as const
 export const MOTIONS = ['idle', 'talk', 'think', 'joy', 'bow', 'shy', ...EXTRA_IDLES] as const
 export type Motion = (typeof MOTIONS)[number]
+/** 読む順。最初の待機が一巡する前に、別の待機を 1 本用意する。 */
+const PRELOAD: readonly Motion[] = ['idle', 'think', 'talk', 'tilt', 'breathe', 'joy', 'bow', 'shy', 'chest', 'down']
 export function motionFor(
   state: 'idle' | 'listening' | 'thinking' | 'speaking' | 'done' | 'approval' | 'failed' | 'offline' | 'stopped',
   sentence: string,
@@ -56,6 +56,38 @@ export function motionFor(
   if (emotion === 'troubled' || (emotion === 'smile' && gesture === 'nod')) return 'bow'
   return 'talk'
 }
+/** 始めたら最後まで流す、感情の動き。 */
+const ONE_SHOTS: readonly Motion[] = ['joy', 'bow', 'shy']
+const resting = (m: Motion) => m === 'idle' || (EXTRA_IDLES as readonly Motion[]).includes(m)
+export const parseExtra = (raw: string | null) => raw !== '0'
+/** 予約した感情の動きを、これより後には始めない。 */
+export const ONCE_MS = 10000
+export type Need = { base: Motion; once: Motion | null; cancel: boolean }
+/** base は続ける動き、once は 1 回だけ流す感情の動き。cancel は待っている once を捨てる。 */
+export function needFor(state: Parameters<typeof motionFor>[0], sentence: string): Need {
+  const m = motionFor(state, sentence),
+    once = ONE_SHOTS.includes(m) ? m : null
+  return { base: once ? 'talk' : m, once, cancel: state !== 'speaking' && state !== 'done' && state !== 'idle' }
+}
+/** 次の立ち姿で移る先。今のままでよければ null。 */
+export function targetMotion(p: {
+  mode: Motion
+  base: Motion
+  once: { motion: Motion; at: number } | null
+  now: number
+  ready: { has(m: Motion): boolean }
+}): Motion | null {
+  if (p.once && p.now - p.once.at <= ONCE_MS && p.ready.has(p.once.motion)) return p.once.motion
+  if (p.base === 'idle') return resting(p.mode) ? null : 'idle'
+  if (p.ready.has(p.base)) return p.base === p.mode ? null : p.base
+  return ONE_SHOTS.includes(p.mode) ? 'idle' : null
+}
+/** 実時間より速くはしない。slow は、原画より速く送っている区間（始め以上・終わり未満のコマ）。 */
+export const rateAt = (k: number, slow: readonly [number, number][] | undefined) =>
+  slow?.some(([a, b]) => k >= a && k < b) ? 2 / 3 : 1
+/** 前の絵と短く重ねてよいか。顔が揃わない絵どうしを重ねると、口が顔から外れて見える。 */
+export const aligned = (a: Mouth | null | undefined, b: Mouth | null | undefined) =>
+  !!a && !!b && Math.hypot(a[0] - b[0], a[1] - b[1]) <= 2.5 && Math.abs(a[2] - b[2]) <= (1.5 * Math.PI) / 180
 /** 待機の終わりに次へ流すもの。基本と交互で、追加どうしは続けて同じにしない。 */
 export function nextIdle(
   now: Motion,
@@ -71,7 +103,7 @@ export function nextIdle(
 // ---- 素材の受け取り ----
 /** 口の位置: [x, y, 傾き, 肌の色, 縦の縮み]。null は口を描かないコマ。 */
 type Mouth = [number, number, number, string, number?]
-type Track = { track: (Mouth | null)[]; end: unknown[]; next: number[]; far: unknown[] }
+type Track = { track: (Mouth | null)[]; end: unknown[]; next: number[]; far: unknown[]; slow?: [number, number][] }
 type Clip = { name: Motion; blob: Blob; track: Track }
 export function acceptClip(e: { origin: string; source: unknown; data: unknown }, outer: unknown): Clip | null {
   if (e.origin !== SOURCE_ORIGIN || e.source !== outer) return null
@@ -163,27 +195,30 @@ export function createVideoAvatar(deps: {
   const tag = document.createElement('canvas')
   Object.assign(tag, { width: 160, height: 2 })
   const tagCtx = must(tag.getContext('2d', { willReadFrequently: true }))
-  // 口を描く前のコマ。頭出しや切替で次のコマが来ない間も、この上で口だけを動かす。
-  const base = document.createElement('canvas')
-  Object.assign(base, { width: W, height: H })
-  const baseCtx = must(base.getContext('2d'))
+  // 次のコマの下書き。番号を読めた時だけ base と入れ替える。
+  let base = document.createElement('canvas'),
+    spare = document.createElement('canvas')
+  for (const c of [base, spare]) Object.assign(c, { width: W, height: H })
+  // base: 口を描く前のコマ。頭出しや切替で次のコマが来ない間も、この上で口だけを動かす。
   const clips = new Map<Motion, Loaded>(),
     asked = new Set<Motion>()
   let running = false,
     mode: Motion = 'idle',
     active: FrameVideo | null = null,
     wanted: Motion = 'idle',
-    goal: Motion | null = null,
+    once: { motion: Motion; at: number } | null = null,
+    rush = false,
     hop = -1,
     pending = false,
     lastTrack: Mouth | null = null,
+    held: Mouth | null = null,
     lastExtra: Motion | null = null,
     upcoming: Motion = 'idle',
     paintedAt = 0,
     alphaChecked = false,
     composedAt = 0,
     tick = 0
-  const stats = { frame: -1, open: 0, wide: 0, painted: 0, composed: 0, misread: 0 }
+  const stats = { motion: 'idle' as Motion, frame: -1, open: 0, wide: 0, painted: 0, composed: 0, misread: 0 }
 
   function ask(name: Motion) {
     if (clips.has(name) || asked.has(name)) return
@@ -220,14 +255,15 @@ export function createVideoAvatar(deps: {
   }
   function plan() {
     const ready = deps.extra() ? EXTRA_IDLES.filter((m) => clips.has(m)) : []
-    upcoming = wanted === 'idle' ? nextIdle(mode, ready, lastExtra, Math.random) : wanted
+    upcoming = wanted === 'idle' || !clips.has(wanted) ? nextIdle(mode, ready, lastExtra, Math.random) : wanted
     if (clips.has(upcoming)) video(upcoming)
   }
-  const resting = (m: Motion) => m === 'idle' || (EXTRA_IDLES as readonly Motion[]).includes(m)
+  const target = () => targetMotion({ mode, base: wanted, once, now: performance.now(), ready: clips })
   /** 終端 = 立ち姿。 */
   function after() {
-    if (goal !== null) return begin(goal)
-    if (wanted === 'idle') {
+    const next = target() ?? (ONE_SHOTS.includes(mode) ? 'idle' : null)
+    if (next !== null) return begin(next)
+    if (resting(mode)) {
       if (upcoming !== mode) return begin(upcoming, true)
       plan()
     }
@@ -240,6 +276,10 @@ export function createVideoAvatar(deps: {
       if (active === v && running && !(e instanceof Error && e.name === 'AbortError')) deps.onFailed('play')
     })
   }
+  function dropFade() {
+    for (const a of fade.getAnimations()) a.cancel()
+    held = null
+  }
   /** 直前の画面を重ねて短く消す。口だけは抜いて二重にしない。 */
   function hold() {
     old.clearRect(0, 0, W, H)
@@ -251,7 +291,8 @@ export function createVideoAvatar(deps: {
       old.clearRect(-19, -9, 38, 25)
       old.restore()
     }
-    for (const a of fade.getAnimations()) a.cancel()
+    dropFade()
+    held = lastTrack
     pending = true
   }
   function begin(name: Motion, smooth = false) {
@@ -263,7 +304,8 @@ export function createVideoAvatar(deps: {
       if (last.frameCallback !== undefined) last.cancelVideoFrameCallback(last.frameCallback)
     }
     mode = name
-    goal = null
+    if (once?.motion === name) once = null
+    rush = false
     hop = -1
     const v = video(name)
     active = v
@@ -276,28 +318,10 @@ export function createVideoAvatar(deps: {
     plan()
     trim([name, from, upcoming])
   }
-  function go(name: Motion) {
-    if (!active) return begin(name)
-    // 追加の待機の途中で「待機」が選ばれたら、そのまま最後まで流す。
-    if (name === mode || (name === 'idle' && resting(mode))) {
-      goal = null
-      active.playbackRate = 1
-      return
-    }
-    video(name)
-    const first = goal === null
-    goal = name
-    if (!first) return
-    active.playbackRate = HURRY
-    const v = active
-    setTimeout(() => {
-      if (goal !== null && active === v && running) begin(goal)
-    }, HURRY_MS)
-  }
   /** 動画の下端に埋めたコマ番号。通知の時刻ではなく、描いた画素から読む。 */
   function frameNo(): number {
     tagCtx.clearRect(0, 0, 160, 2)
-    tagCtx.drawImage(base, 0, 1366, 160, 2, 0, 0, 160, 2)
+    tagCtx.drawImage(spare, 0, 1366, 160, 2, 0, 0, 160, 2)
     const d = tagCtx.getImageData(0, 0, 160, 1).data
     let k = 0,
       parity = 0
@@ -366,11 +390,11 @@ export function createVideoAvatar(deps: {
     ctx.stroke()
     ctx.restore()
   }
-  function compose(now: number, known = true) {
+  function compose(now: number) {
     const [o, w] = deps.mouth(now)
     ctx.clearRect(0, 0, W, H)
     ctx.drawImage(base, 0, 0)
-    if (lastTrack && known) {
+    if (lastTrack) {
       if (o) openMouth(lastTrack, o, w)
       else closedMouth(lastTrack)
     }
@@ -388,31 +412,46 @@ export function createVideoAvatar(deps: {
       clip = clips.get(mode)
     if (!v || !clip || !running) return
     v.frameCallback = v.requestVideoFrameCallback(paint)
-    baseCtx.clearRect(0, 0, W, H)
-    baseCtx.drawImage(v, 0, 0, W, H)
+    const next = must(spare.getContext('2d'))
+    next.clearRect(0, 0, W, H)
+    next.drawImage(v, 0, 0, W, H)
     const k = frameNo(),
       t = clip.track.track[k]
     if (!alphaChecked) {
-      if (baseCtx.getImageData(0, 0, 1, 1).data[3] > 5) return deps.onFailed('alpha')
+      if (next.getImageData(0, 0, 1, 1).data[3] > 5) return deps.onFailed('alpha')
       alphaChecked = true
     }
-    baseCtx.clearRect(0, 1352, W, 32)
-    if (k >= 0) lastTrack = t ?? null
-    else stats.misread++
-    compose(now, k >= 0)
+    // 番号を読めない絵に前の口を重ねない。直前の絵と口の組のまま待つ（続けば親が停止とみなす）。
+    if (k < 0) {
+      stats.misread++
+      return
+    }
+    next.clearRect(0, 1352, W, 32)
+    ;[base, spare] = [spare, base]
+    lastTrack = t ?? null
+    compose(now)
+    const rate = rateAt(k, clip.track.slow)
+    if (v.playbackRate !== rate) v.playbackRate = rate
+    // 描画が遅れて顔が動いた後まで、前の顔を残さない。
+    if (held && !aligned(t, held)) {
+      dropFade()
+      pending = false
+    }
     if (pending) {
       pending = false
       fade.animate([{ opacity: 1 }, { opacity: 0 }], 120)
     }
-    Object.assign(stats, { frame: k, painted: stats.painted + 1 })
+    Object.assign(stats, { motion: mode, frame: k, painted: stats.painted + 1 })
     paintedAt = performance.now()
     deps.onPainted()
-    if (goal === null || k < 0) return
-    if (clip.track.end[k]) return begin(goal)
+    if (target() === null) return
+    const whole = ONE_SHOTS.includes(mode) && !rush
+    if (clip.track.end[k] && (!whole || k > clip.track.track.length / 2)) return after()
+    if (whole) return
     const n = clip.track.next[k]
-    if (n !== k + 1 && hop !== n) {
+    if (n !== k + 1 && hop !== n && aligned(t, clip.track.track[n])) {
       hop = n
-      if (clip.track.far[k]) hold()
+      hold()
       v.currentTime = (n + 0.5) / FPS
     }
   }
@@ -431,8 +470,9 @@ export function createVideoAvatar(deps: {
       cancelAnimationFrame(tick)
       for (const c of clips.values()) release(c)
       active = null
-      goal = null
+      once = null
       lastTrack = null
+      dropFade()
       pending = false
       mode = 'idle'
       alphaChecked = false
@@ -446,27 +486,33 @@ export function createVideoAvatar(deps: {
       if (!running) return
       if (!active) {
         if (clip.name === 'idle') begin('idle', true)
-      } else if (clip.name === wanted) go(wanted)
+      } else if (clip.name === wanted) video(clip.name)
       else if (wanted === 'idle' && resting(clip.name)) plan()
     },
     refused(name: Motion) {
       asked.delete(name)
       if (name === 'idle' && running && !active) deps.onFailed('load')
     },
-    choose(name: Motion) {
-      wanted = name
-      if (!running) return
-      ask(name)
-      if (active && clips.has(name)) go(name)
-      else if (active && goal !== null) {
-        goal = null
-        active.playbackRate = 1
+    /** 切替は次の立ち姿で行う。速さは変えない。 */
+    choose(need: Need) {
+      wanted = need.base
+      if (need.cancel) {
+        once = null
+        rush = true
       }
+      if (!running) return
+      ask(wanted)
+      if (need.once) {
+        ask(need.once)
+        if (mode !== need.once) once = { motion: need.once, at: performance.now() }
+      }
+      const next = target()
+      if (active && next !== null) video(next)
     },
     /** 待機が動き出した後に、残りを 1 本ずつ頼む。 */
     preload() {
       if (!active) return
-      const order = MOTIONS.filter((m) => deps.extra() || !(EXTRA_IDLES as readonly Motion[]).includes(m))
+      const order = PRELOAD.filter((m) => deps.extra() || m === 'idle' || !resting(m))
       if (order.some((m) => asked.has(m) && !clips.has(m))) return
       const next = order.find((m) => !asked.has(m))
       if (next) ask(next)
@@ -488,7 +534,9 @@ export function createVideoAvatar(deps: {
       ...stats,
       mode,
       wanted,
-      goal,
+      goal: active ? target() : null,
+      once: once?.motion ?? null,
+      rate: active?.playbackRate ?? 1,
       upcoming,
       clips: [...clips.keys()],
       videos: [...clips.values()].filter((c) => c.video).length,

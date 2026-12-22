@@ -1,15 +1,23 @@
-// BOXP-1364 TD-12: 期待値は vault Projects/kohako-home/video-avatar-spec.md「第10版」の表と遷移図から取る。
+// BOXP-1364 TD-12: 期待値は vault Projects/kohako-home/video-avatar-spec.md「第10版」「第11版」の表と遷移図から取る。
 import { expect, it } from 'vitest'
 import {
   type AvatarEvent,
   type AvatarState,
   acceptClip,
+  aligned,
   forcedRig,
   initialAvatar,
+  MOTIONS,
+  type Motion,
   motionFor,
+  needFor,
   nextAvatar,
   nextIdle,
+  ONCE_MS,
   parseAvatar,
+  parseExtra,
+  rateAt,
+  targetMotion,
   videoVisible,
   visemeMouth,
 } from './videoavatar'
@@ -146,4 +154,59 @@ it('波形が無い時の口は母音の値から作り、閉口は 0', () => {
   expect(iw).toBeGreaterThan(0)
   expect(uw).toBeLessThan(0)
   for (const w of [iw, uw]) expect(Math.abs(w)).toBeLessThanOrEqual(1)
+})
+
+it('追加の待機は既定 ON。OFF にした選択だけ保つ', () => {
+  expect(parseExtra(null)).toBe(true)
+  expect(parseExtra('1')).toBe(true)
+  expect(parseExtra('0')).toBe(false)
+})
+
+it('速さは 1 倍を超えない。腕の上げ下げの区間だけ 2/3 倍', () => {
+  const slow: [number, number][] = [
+    [14, 30],
+    [122, 138],
+  ]
+  for (let k = 0; k < 164; k++)
+    expect(rateAt(k, slow)).toBeCloseTo((k >= 14 && k < 30) || (k >= 122 && k < 138) ? 2 / 3 : 1)
+  expect(rateAt(20, undefined)).toBe(1)
+})
+
+it('重ねるのは顔の差が 2.5px・1.5 度以内の時だけ', () => {
+  const deg = Math.PI / 180
+  expect(aligned([370, 280, 0, '#fff'], [372, 281, deg, '#fff'])).toBe(true)
+  expect(aligned([370, 280, 0, '#fff'], [373, 280, 0, '#fff'])).toBe(false)
+  expect(aligned([370, 280, 0, '#fff'], [370, 280, -2 * deg, '#fff'])).toBe(false)
+  expect(aligned([370, 280, 0, '#fff'], null)).toBe(false)
+})
+
+it('感情の動きは予約になり、続く文では消えず、送信・聞き取り・停止・失敗で捨てる', () => {
+  expect(needFor('speaking', 'テストが成功しました。')).toEqual({ base: 'talk', once: 'joy', cancel: false })
+  expect(needFor('speaking', '次へ進みます。')).toEqual({ base: 'talk', once: null, cancel: false })
+  for (const s of ['idle', 'done'] as const) expect(needFor(s, '')).toEqual({ base: 'idle', once: null, cancel: false })
+  expect(needFor('thinking', '')).toEqual({ base: 'think', once: null, cancel: true })
+  for (const s of ['listening', 'approval', 'failed', 'offline', 'stopped'] as const)
+    expect(needFor(s, '')).toEqual({ base: 'idle', once: null, cancel: true })
+})
+
+it('立ち姿での行き先: 10 秒以内の予約 → 今の状態 → 待機。届いていない動きは選ばない（全組合せ）', () => {
+  const resting = ['idle', 'breathe', 'tilt', 'chest', 'down']
+  let checked = 0
+  for (const mode of MOTIONS)
+    for (const base of ['idle', 'talk', 'think'] as Motion[])
+      for (const once of [null, 'joy', 'bow', 'shy'] as (Motion | null)[])
+        for (const age of [0, ONCE_MS, ONCE_MS + 1])
+          for (const have of [[], [base], once ? [once] : [], once ? [base, once] : [base]] as Motion[][]) {
+            const ready = new Set<Motion>(['idle', mode, ...have])
+            const got = targetMotion({ mode, base, once: once && { motion: once, at: 1000 }, now: 1000 + age, ready })
+            // 仕様側: 変えないなら null
+            let want: Motion | null
+            if (once && age <= 10000 && ready.has(once)) want = once
+            else if (base !== 'idle' && ready.has(base)) want = base === mode ? null : base
+            else if (base !== 'idle') want = ['joy', 'bow', 'shy'].includes(mode) ? 'idle' : null
+            else want = resting.includes(mode) ? null : 'idle'
+            expect(got).toBe(want)
+            checked++
+          }
+  expect(checked).toBe(10 * 3 * 4 * 3 * 4)
 })
