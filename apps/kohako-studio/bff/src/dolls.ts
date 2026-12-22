@@ -25,8 +25,8 @@ export const order = [...Object.keys(designs), 'plain']
 export const roles: Record<string, { model: string | null; family?: string }> = {
   'claude-fable': { model: 'claude-fable-5-2' },
   fable: { model: 'claude-fable-5-2' },
-  'claude-opus': { model: 'claude-opus-5-5' },
-  'claude-sonnet': { model: 'claude-sonnet-5-5' },
+  'claude-opus': { model: 'claude-opus-5-6' },
+  'claude-sonnet': { model: 'claude-sonnet-5-6' },
   codex: { model: 'gpt-6.1-terra' },
   'codex-terra': { model: 'gpt-6.1-terra' },
   'codex-sol': { model: 'gpt-6.2-sol' },
