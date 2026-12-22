@@ -38,7 +38,8 @@ jobs:
 
   build-images:
     needs: determine-nodes
-    runs-on: ubuntu-latest
+    # ubuntu-latest (26.04) has no qemu-user-static package, which the pinned armbian/build needs.
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       id-token: write

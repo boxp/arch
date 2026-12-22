@@ -525,6 +525,18 @@
       packageNameTemplate: "firefox-esr",
       datasourceTemplate: "custom.firefox-esr",
       versioningTemplate: "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)esr$"
+    },
+    // BOXP-839: Orange Pi image に入れる修正済み kernel。image と dtb は同じ版を使う (下の packageRules で自動 merge しない)。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^userpatches/extensions/fixed-kernel\\.sh$/"],
+      matchStrings: [
+        "FIXED_KERNEL_VERSION=\"(?<currentValue>[0-9.]+)\""
+      ],
+      depNameTemplate: "linux-image-current-sunxi64",
+      datasourceTemplate: "deb",
+      registryUrlTemplate: "https://apt.armbian.com?suite=noble&components=main&binaryArch=arm64",
+      versioningTemplate: "deb"
     }
   ],
   customDatasources: {
@@ -875,6 +887,12 @@
       matchManagers: ["terraform"],
       matchUpdateTypes: ["lockFileMaintenance"],
       enabled: false,
+    },
+    // BOXP-839: PR の CI は Orange Pi image を build も起動もしないため、control plane の kernel は自動 merge しない。
+    {
+      matchPackageNames: ["linux-image-current-sunxi64"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
     },
   ],
 }
