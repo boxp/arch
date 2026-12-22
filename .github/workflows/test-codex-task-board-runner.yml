@@ -21,6 +21,7 @@ on:
       - docker/codex-workspace/auth-gateway/**
       - .github/workflows/schedule-infra-diagram-refresh.yml
       - docker/hermes-agent/skills/obsidian-task-board/**
+      - docker/hermes-agent/recurring-events/**
       - tests/codex-workspace/**
       - tests/ai-observability/test_agent_auth_expiry.bb
       - tests/harness-eval/**
@@ -47,6 +48,7 @@ on:
       - docker/codex-workspace/auth-gateway/**
       - .github/workflows/schedule-infra-diagram-refresh.yml
       - docker/hermes-agent/skills/obsidian-task-board/**
+      - docker/hermes-agent/recurring-events/**
       - tests/codex-workspace/**
       - tests/ai-observability/test_agent_auth_expiry.bb
       - tests/harness-eval/**
@@ -125,6 +127,7 @@ jobs:
           time bash tests/codex-workspace/localllm-coder-limit-test.sh
           time tests/codex-workspace/recurring-events-test.sh
           time tests/codex-workspace/recurring-events-lock-test.sh
+          time bb tests/codex-workspace/recurring-events-assign-test.bb
           time tests/codex-workspace/codex-cron-agy-runner-test.sh
           time bb tests/codex-workspace/infra-diagram-refresh-test.bb
           time bb tests/codex-workspace/site-refresh-test.bb
