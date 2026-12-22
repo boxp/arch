@@ -142,6 +142,12 @@
     (check (true? (:wake (gate v am10))) "unacknowledged anomaly is reported again")
     (check (zero? (:exit (run v "gate-ack" "--cache" (str v "/cache") "--fingerprint" (str fp)))) "gate-ack")
     (check (false? (:wake (gate v am10))) "acknowledged anomaly is not reported again")
+    ;; なくなった異常が同じ内容で再発したら、また報告する
+    (let [f (first (fs/glob v "**/bad.md")) text (slurp (str f))]
+      (fs/delete f)
+      (check (= [false nil] ((juxt :wake (comp :fingerprint :json)) (gate v am8))) "anomaly resolved: asleep")
+      (spit (str f) text)
+      (let [g (gate v am10)] (check (= [true fp] ((juxt :wake (comp :fingerprint :json)) g)) "same anomaly after recovery is reported again" g)))
     (event! v "bad2" "delegation: anyone\n")
     (check (true? (:wake (gate v am10))) "changed anomaly is reported"))
   (fs/delete-if-exists (root-path v "state.md"))

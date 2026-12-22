@@ -21,9 +21,10 @@ Hermes は別 PVC に vault の同期コピーを持つ。`state.edn` は Obsidi
 
 ## 戻し方
 
-1. Hermes の 2 job を pause する。
-2. `codex_cron_jobs.bb enable recurring-events-apply`。
-3. `state.md` は消さない。旧 `apply` も `state.md` を読み、そこへ記録するので再起票しない。
+1. Hermes の 2 job を pause し、実行中でないことを確かめる。
+2. codex-workspace 側と Hermes 側の `state.md` の sha256 が一致するまで待つ (同期前に旧 job が動くと、Hermes が起票した分を知らずに再起票しうる)。
+3. `codex_cron_jobs.bb enable recurring-events-apply`。
+4. `state.md` は消さない。旧 `apply` も `state.md` を読み、そこへ記録するので再起票しない。
 
 ## 検証
 

@@ -742,6 +742,8 @@
         fingerprint (when (seq (:anomalies plan)) (sha256-hex (pr-str (map #(into (sorted-map) %) (:anomalies plan)))))
         reported (when (fs/exists? (reported-path cache)) (str/trim (slurp (str (reported-path cache)))))
         notify? (boolean (and (not quiet?) fingerprint (not= fingerprint reported)))]
+    ;; 異常がなくなったら報告済みの印を消し、同じ異常の再発をまた報告する。
+    (when-not fingerprint (fs/delete-if-exists (reported-path cache)))
     (println (json/generate-string (assoc plan :notify notify? :fingerprint fingerprint)))
     (println (json/generate-string {:wakeAgent (boolean (or (seq (:candidates plan)) notify?))}))))
 
