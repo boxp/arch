@@ -1,6 +1,7 @@
 // BOXP-1303: ブラウザ（Firefox）を動かす注文係。台帳（bff/src/shopping/ledger.ts）から見ると店の受け口（ShopPort）の実装。
 // 仕様: vault の Projects/kohako-shopping-delegation/spec.md（部品「注文係」・決まり 8・9a・21・22・M9）。
 // - 店の決まった道（規約・商品・カート・最終確認・申込）だけを開く。ページの中のリンクはたどらない。ログインの入力はしない。
+// - 申込は、開き直した最終確認画面の中身を台帳に確かめてもらい、続けて押す（決まり 15・20a、BOXP-1306）。
 // - 申込は 1 度だけ押す。完了画面（注文番号）が見えなければ結果不明（StoreDroppedError）。押し直さない。
 // - ブラウザが切れた接続の要求を自分で送り直さないよう、専用プロファイルに network.http.request.max-attempts=1 を置く（M9）。
 // - 店に断られたら、そのあとは店へ 1 度も触れない（決まり 8・22）。
@@ -15,8 +16,10 @@ import {
   type ShopPort,
   StoreDroppedError,
   StoreNeedsOwnerError,
+  StoreNotPressedError,
   type StoreRefusal,
   StoreRefusedError,
+  type SubmitInput,
   type TermsPage,
 } from '../../bff/src/shopping/store-port.js'
 
@@ -77,17 +80,18 @@ export async function launchBrowserClerk(opts: ClerkOptions) {
     if (refused) throw new StoreRefusedError(refused)
   }
 
+  /** 断り（403・429・503・CAPTCHA）なら覚えて返す。覚えたあとは店に触れない（決まり 8・21a）。 */
+  async function detectRefusal(res: HTTPResponse | null): Promise<StoreRefusal | null> {
+    const status = res?.status() ?? 0
+    if (status === 403 || status === 429 || status === 503) refused = String(status) as StoreRefusal
+    else if (await page.$('#captcha')) refused = 'captcha'
+    return refused
+  }
+
   /** 決まり 8・9a・22: 断られた・CAPTCHA・ログイン画面を確かめ、そうならその場でやめる。 */
   async function inspect(res: HTTPResponse | null, where: string) {
-    const status = res?.status() ?? 0
-    if (status === 403 || status === 429 || status === 503) {
-      refused = String(status) as StoreRefusal
-      throw new StoreRefusedError(refused)
-    }
-    if (await page.$('#captcha')) {
-      refused = 'captcha'
-      throw new StoreRefusedError(refused)
-    }
+    const kind = await detectRefusal(res)
+    if (kind) throw new StoreRefusedError(kind)
     const url = new URL(page.url())
     if (url.origin !== opts.origin) throw Error(`left the store: ${url.origin}`)
     if (url.pathname === '/login' || (await page.$('#login'))) throw new StoreNeedsOwnerError(where)
@@ -118,6 +122,46 @@ export async function launchBrowserClerk(opts: ClerkOptions) {
   const text = (selector: string) => page.$eval(selector, (el) => el.textContent ?? '').catch(() => undefined)
   const data = (selector: string, key: string) =>
     page.$eval(selector, (el, k) => (el as HTMLElement).dataset[k], key).catch(() => undefined)
+
+  /** 開いている最終確認画面の 6 項目と、その部分の HTML（押す直前に同じ画面かを比べるため）を 1 度に読む。 */
+  async function finalScreen(): Promise<{ screen: FinalScreen; html: string }> {
+    const raw = await page.evaluate(() => {
+      const text = (selector: string) => document.querySelector(selector)?.textContent ?? undefined
+      const data = (selector: string, key: string) => document.querySelector<HTMLElement>(selector)?.dataset[key]
+      return {
+        html: document.querySelector('#final')?.outerHTML ?? '',
+        seller: text('#seller'),
+        total: data('#total', 'yen'),
+        alias: data('#address', 'alias'),
+        hash: data('#address', 'hash'),
+        payment: text('#payment'),
+        delivery: text('#delivery'),
+        subscription: data('#subscription', 'on'),
+        coupon: text('#coupon'),
+        lines: [...document.querySelectorAll<HTMLElement>('#lines .line')].map(({ dataset: d }) => ({
+          sku: d.sku ?? '',
+          name: d.name ?? '',
+          qty: Number(d.qty),
+          unitPrice: Number(d.price),
+        })),
+      }
+    })
+    const { html, seller, total, alias, hash, payment, delivery, subscription, coupon, lines } = raw
+    return {
+      html,
+      screen: {
+        seller: seller ? { domain: opts.domain, seller } : undefined,
+        lines: lines.length ? lines : undefined,
+        total: total === undefined ? undefined : Number(total),
+        currency: 'JPY',
+        address: alias && hash ? { alias, hash } : undefined,
+        conditions:
+          payment && delivery && subscription !== undefined
+            ? { payment, delivery, subscription: subscription === 'true', coupon: coupon ?? null }
+            : undefined,
+      },
+    }
+  }
 
   const port: ShopPort = {
     domain: opts.domain,
@@ -158,28 +202,9 @@ export async function launchBrowserClerk(opts: ClerkOptions) {
     },
     async readFinalScreen(): Promise<FinalScreen> {
       await open(PATHS.checkout)
-      const seller = await text('#seller')
-      const total = await data('#total', 'yen')
-      const alias = await data('#address', 'alias')
-      const hash = await data('#address', 'hash')
-      const payment = await text('#payment')
-      const delivery = await text('#delivery')
-      const subscription = await data('#subscription', 'on')
-      const coupon = await text('#coupon')
-      const lines = await readLines('#lines .line')
-      return {
-        seller: seller ? { domain: opts.domain, seller } : undefined,
-        lines: lines.length ? lines : undefined,
-        total: total === undefined ? undefined : Number(total),
-        currency: 'JPY',
-        address: alias && hash ? { alias, hash } : undefined,
-        conditions:
-          payment && delivery && subscription !== undefined
-            ? { payment, delivery, subscription: subscription === 'true', coupon: coupon ?? null }
-            : undefined,
-      }
+      return (await finalScreen()).screen
     },
-    async submitOnce(input: { card: string; idempotencyKey: string }): Promise<{ orderNo: string }> {
+    async submitOnce({ card, idempotencyKey, beforePress }: SubmitInput): Promise<{ orderNo: string }> {
       // 決まり 22: 申込の前にログイン画面・CAPTCHA・断りを確かめる（最終確認画面を開き直すのは GET で、申込ではない）。
       await open(PATHS.checkout)
       await page.$eval(
@@ -188,15 +213,37 @@ export async function launchBrowserClerk(opts: ClerkOptions) {
           ;(form.querySelector('input[name=card]') as HTMLInputElement).value = v.card
           ;(form.querySelector('input[name=idempotencyKey]') as HTMLInputElement).value = v.idempotencyKey
         },
-        input,
+        { card, idempotencyKey },
       )
+      const { screen, html } = await finalScreen()
+      // 決まり 15・20・20a: 台帳の確かめから押す命令を出すまでに待ちを入れない（await を挟まない）。
+      if (!beforePress(screen)) throw new StoreNotPressedError()
       // ここから先は 1 度だけ。失敗しても押し直さない（決まり 21）。
       visits.push('submit')
+      const giveUp = new AbortController()
+      const navigation = page.waitForNavigation({ waitUntil: 'load', signal: giveUp.signal })
+      // 押す命令の失敗を先に投げたとき、こちらの失敗を拾い手なしにしない。
+      navigation.catch(() => {})
+      let pressed: boolean
+      let res: HTTPResponse | null = null
+      let refusal: StoreRefusal | null
       try {
-        await Promise.all([page.waitForNavigation({ waitUntil: 'load' }), page.click('#place-order')])
+        // 読んだ画面と同じであることの確かめと押下を、ページの中の 1 続きの処理で行う。
+        pressed = await page.evaluate((seen) => {
+          const button = document.querySelector<HTMLElement>('#place-order')
+          if (!button || document.querySelector('#final')?.outerHTML !== seen) return false
+          button.click()
+          return true
+        }, html)
+        if (pressed) res = await navigation
+        else giveUp.abort()
+        refusal = pressed ? await detectRefusal(res) : null
       } catch (e) {
+        giveUp.abort()
         throw new StoreDroppedError(`navigation failed: ${(e as Error).message}`)
       }
+      if (!pressed) throw new StoreNotPressedError()
+      if (refusal) throw new StoreDroppedError(`refused after submit: ${refusal}`, refusal)
       const url = new URL(page.url())
       const orderNo = await text('#order-no')
       if (url.origin !== opts.origin || url.pathname !== '/complete' || !orderNo)

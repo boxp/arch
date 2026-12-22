@@ -3,6 +3,7 @@
 // Lean モデル: contract/shopping-model/。本番の BFF（server.ts・app.ts）には配線しない。外へは接続しない。
 // BOXP-1303: 店に触れる口を店の受け口（store-port.ts、待ち時間あり）にした。台帳の操作は 1 つずつ行い（決まり 19）、
 // 停止だけは待たずに効く。店の返事を待ったあとは、停止・期限・注文案の状態を確かめ直す（決まり 20）。
+// BOXP-1306: 確定の最後の確かめと「確定中」の保存は、注文係が開き直した画面を受け取ってから、押す直前に行う（決まり 15・20・20a）。
 // 「禁止の段」を選択肢から外す扱い（旧 M3・M7）はやめた。TLA+ モデル: apps/kohako-studio/shopping-clerk/tla/。
 import { createHash } from 'node:crypto'
 import {
@@ -11,6 +12,7 @@ import {
   type ShopPort,
   StoreDroppedError,
   StoreNeedsOwnerError,
+  StoreNotPressedError,
   StoreRefusedError,
   type TermsPage,
 } from './store-port.js'
@@ -109,6 +111,8 @@ type Order = {
   fingerprint?: string
   changedFrom?: string
   reason?: string
+  /** 偽 Link に頼んだ。このあと承認待ち・承認済みには戻さない（決まり 20a）。 */
+  paymentRequested?: boolean
 }
 
 type StoreRecord = {
@@ -219,7 +223,14 @@ export function createShoppingLedger(opts: {
     if (!text) return fresh
     const p = JSON.parse(text) as Persisted
     // 決まり 16: 再起動のとき確定中だったものは結果不明にする（申込を押したか分からない）。
-    for (const o of Object.values(p.orders)) if (o.state === 'committing') o.state = 'unknown'
+    for (const o of Object.values(p.orders)) {
+      if (o.state === 'committing') o.state = 'unknown'
+      // 決まり 20a: 偽 Link に頼んだが「確定中」を保存していない。申込は押していないので中止にする。
+      else if (o.state === 'approved' && o.paymentRequested) {
+        o.state = 'cancelled'
+        o.reason = 'restarted_before_press'
+      }
+    }
     return p
   }
 
@@ -412,9 +423,11 @@ export function createShoppingLedger(opts: {
       // 注文係の行は品で特定する（最終確認画面で店が数量を変えていても片付けられるように）。
       if (s.clerkLines.length) {
         const mine = new Set(s.clerkLines.map((l) => l.sku))
-        for (const l of await store.cartContents()) {
-          if (halted()) return { status: 'stopped' as const }
+        const left = await store.cartContents()
+        if (halted()) return { status: 'stopped' as const }
+        for (const l of left) {
           if (mine.has(l.sku)) await store.removeLine(l.sku, l.qty)
+          if (halted()) return { status: 'stopped' as const }
         }
       }
       s.clerkLines = []
@@ -559,6 +572,8 @@ export function createShoppingLedger(opts: {
         return { status: 'changed' as const }
       }
       // 決まり 14: 偽 Link へ、承認した総額そのまま・販売者・注文案の番号を重複防止の鍵として頼む。
+      o.paymentRequested = true
+      save()
       const pay = link.requestPayment({
         amount: approvedItems.total,
         currency: approvedItems.currency,
@@ -573,16 +588,28 @@ export function createShoppingLedger(opts: {
       if (e instanceof StoreNeedsOwnerError) return cancel(o, 'needs_owner')
       throw e
     }
-    // 決まり 20: 「確定中」を保存する直前に、停止・期限・承認済みのままかを確かめ直す（この間に待ちはない）。
-    const beforePress = recheckApproved(o)
-    if (beforePress) return beforePress
-    // 決まり 15: 確定中を保存してから、申込を 1 度だけ押す。カード番号は保存しない。
-    o.state = 'committing'
-    save()
-    opts.hooks?.afterCommittingSaved?.()
-    const today = day(now())
+    let notPressed: Result<'stopped' | 'not_approved' | 'unreadable' | 'changed_before_press'> | undefined
+    let today = day(now())
+    /**
+     * 決まり 15・20・20a: 注文係が開き直した画面を受け取り、押す直前に確かめて「確定中」を保存する。
+     * 待ちを入れない（同期の関数のまま）。true を返したら、注文係は続けて 1 度だけ押す。
+     */
+    const beforePress = (screen: FinalScreen): boolean => {
+      notPressed = recheckApproved(o)
+      if (notPressed) return false
+      const items = readItems(screen)
+      if (!items) notPressed = cancel(o, 'unreadable')
+      else if (sha(JSON.stringify(items)) !== o.fingerprint) notPressed = cancel(o, 'changed_before_press')
+      if (notPressed) return false
+      o.state = 'committing'
+      today = day(now())
+      save()
+      opts.hooks?.afterCommittingSaved?.()
+      return true
+    }
     try {
-      await store.submitOnce({ card, idempotencyKey: o.id })
+      // カード番号は保存しない。
+      await store.submitOnce({ card, idempotencyKey: o.id, beforePress })
       o.state = 'placed'
       s.clerkLines = []
       s.submitsByDay[today] = (s.submitsByDay[today] ?? 0) + 1
@@ -593,15 +620,21 @@ export function createShoppingLedger(opts: {
       if (e instanceof StoreDroppedError) {
         o.state = 'unknown'
         s.submitsByDay[today] = (s.submitsByDay[today] ?? 0) + 1
-        save()
+        // 決まり 21a: 断られたことも記録する（店の確認は失効）。結果不明の注文案はそのまま。
+        if (e.refusal) refused()
+        else save()
         return { status: 'unknown' as const }
       }
+      // 押していない。理由が無いのは、確かめたあと押すまでに画面が変わったとき。
+      if (e instanceof StoreNotPressedError) return notPressed ?? cancel(o, 'changed_before_press')
       if (e instanceof StoreRefusedError) {
         // 申込の前に断られた（店は受け付けていない）。
         o.state = 'cancelled'
         return refused()
       }
       if (e instanceof StoreNeedsOwnerError) return cancel(o, 'needs_owner')
+      // 押す前の失敗（待ち時間切れなど）。偽 Link に頼んだあとなので承認済みに残さない（決まり 20a）。
+      if (o.state === 'approved') cancel(o, 'failed_before_press')
       throw e
     }
   }
