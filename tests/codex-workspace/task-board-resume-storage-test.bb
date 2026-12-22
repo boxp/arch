@@ -294,6 +294,30 @@
           (age! 100) (reclaim!)
           (is (fs/exists? (fs/path target "keep"))))))))
 
+(defn put! [d rel] (fs/create-dirs (fs/parent (fs/path d rel))) (spit (str (fs/path d rel)) "k"))
+
+(deftest content-that-is-not-known-to-be-regenerable-is-kept
+  (doseq [rel ["out.npy" "notes.md" "other/x.npy" "arrays/notes.md" "arrays/sub/model.pt" "frames/final.mp4"
+               "venv/x/lib/a.py" "venv/pyvenv.cfg" "clones/readme.txt" "clones/plain/a.txt"]]
+    (testing rel
+      (with-env
+        (fn [_]
+          (let [d (scratch-of R1)]
+            (put! d rel) (put! d "cache/ok")
+            (age! 100) (reclaim!)
+            (is (= "k" (slurp (str (fs/path d rel)))))
+            (is (fs/exists? (fs/path d "cache/ok")) "the whole directory stays")
+            (is (some #(str/includes? % "unknown-content path=") @logs)))))))
+  (doseq [rel ["frames/a.png" "arrays/a.npy" "cache" "venv/x" "clones/x"]]
+    (testing (str "a symlink at " rel)
+      (with-env
+        (fn [{:keys [dir]}]
+          (let [d (scratch-of R1)]
+            (fs/create-dirs (fs/parent (fs/path d rel)))
+            (fs/create-sym-link (fs/path d rel) dir)
+            (age! 100) (reclaim!)
+            (is (fs/exists? (fs/path d rel) {:nofollow-links true}))))))))
+
 (deftest unused-scratch-is-removed-after-six-hours
   (with-env
     (fn [{:keys [scratch dir]}]
@@ -301,13 +325,13 @@
         (fs/create-dirs outside) (spit (str (fs/path outside "keep")) "k")
         (fs/create-dirs (fs/path d "cache/sdists-v9"))
         (spit (str (fs/path d "cache/sdists-v9/.git")) "")  ; uv's marker, not a checkout
-        (spit (str (fs/path d "a.npy")) "x")
-        (fs/create-dirs (fs/path d "ro")) (spit (str (fs/path d "ro/f")) "x") (sh "chmod" "555" (str (fs/path d "ro")))
-        (fs/create-sym-link (fs/path d "link") outside)
+        (put! d "arrays/a.npy") (put! d "frames/s1/0001.PNG") (put! d "venv/v/pyvenv.cfg") (put! d "venv/v/lib/x.py") (fs/create-dirs (fs/path d "empty/dir"))
+        (fs/create-dirs (fs/path d "cache/ro")) (spit (str (fs/path d "cache/ro/f")) "x") (sh "chmod" "555" (str (fs/path d "cache/ro")))
+        (fs/create-sym-link (fs/path d "cache/link") outside)
         (age! 5) (reclaim!)
-        (is (fs/exists? (fs/path d "a.npy")) "five hours: kept")
+        (is (fs/exists? (fs/path d "arrays/a.npy")) "five hours: kept")
         (age! 1) (reclaim! {:dry-run? true})
-        (is (fs/exists? (fs/path d "a.npy")) "dry run: kept")
+        (is (fs/exists? (fs/path d "arrays/a.npy")) "dry run: kept")
         (reclaim!)
         (is (not (fs/exists? d)))
         (is (empty? (fs/list-dir scratch)) "nothing is left behind")
@@ -318,23 +342,27 @@
           {"the ticket has a lock" (fn [_ _] (spit (str (lock-path T)) (pr-str {:ticket T :run-id R2})))
            "the lock cannot be read" (fn [_ _] (spit (str (lock-path T)) "{:ticket"))
            "protected ticket" (fn [_ _] (reset! protected #{T}))
-           "uncommitted change in a clone" (fn [{:keys [source]} d] (sh "git" "clone" "-q" (str source) (str (fs/path d "c")))
-                                             (sh "git" "-C" (str (fs/path d "c")) "remote" "set-url" "origin" "https://github.com/boxp/example.git")
-                                             (spit (str (fs/path d "c/new")) "x"))
+           "uncommitted change in a clone" (fn [{:keys [source]} d] (sh "git" "clone" "-q" (str source) (str (fs/path d "clones/c")))
+                                             (sh "git" "-C" (str (fs/path d "clones/c")) "remote" "set-url" "origin" "https://github.com/boxp/example.git")
+                                             (spit (str (fs/path d "clones/c/new")) "x"))
            "commit that is not on GitHub" (fn [{:keys [source]} d] (reset! on-github false)
-                                            (sh "git" "clone" "-q" (str source) (str (fs/path d "c")))
-                                            (sh "git" "-C" (str (fs/path d "c")) "remote" "set-url" "origin" "https://github.com/boxp/example.git"))
-           "bare repository" (fn [{:keys [source]} d] (sh "git" "clone" "-q" "--bare" (str source) (str (fs/path d "b.git"))))
-           "linked worktree of a shared checkout" (fn [{:keys [source]} d] (sh "git" "-C" (str source) "worktree" "add" "-q" "-b" "y" (str (fs/path d "w")) "HEAD"))
-           "broken .git" (fn [_ d] (fs/create-dirs (fs/path d "c")) (spit (str (fs/path d "c/.git")) "gitdir: /nowhere"))}]
+                                            (sh "git" "clone" "-q" (str source) (str (fs/path d "clones/c")))
+                                            (sh "git" "-C" (str (fs/path d "clones/c")) "remote" "set-url" "origin" "https://github.com/boxp/example.git"))
+           "ignored file nobody knows" (fn [{:keys [source]} d] (sh "git" "clone" "-q" (str source) (str (fs/path d "clones/c")))
+                                        (sh "git" "-C" (str (fs/path d "clones/c")) "remote" "set-url" "origin" "https://github.com/boxp/example.git")
+                                        (spit (str (fs/path d "clones/c/.git/info/exclude")) "notes.txt\n")
+                                        (put! d "clones/c/notes.txt"))
+           "bare repository" (fn [{:keys [source]} d] (sh "git" "clone" "-q" "--bare" (str source) (str (fs/path d "cache/b.git"))))
+           "linked worktree of a shared checkout" (fn [{:keys [source]} d] (sh "git" "-C" (str source) "worktree" "add" "-q" "-b" "y" (str (fs/path d "clones/w")) "HEAD"))
+           "broken .git" (fn [_ d] (fs/create-dirs (fs/path d "clones/c")) (spit (str (fs/path d "clones/c/.git")) "gitdir: /nowhere"))}]
     (testing label
       (with-env
         (fn [env]
           (let [d (scratch-of R1)]
-            (spit (str (fs/path d "keep")) "k")
+            (put! d "cache/keep")
             (setup env d)
             (age! 100) (reclaim!)
-            (is (= "k" (slurp (str (fs/path d "keep"))))))))))
+            (is (= "k" (slurp (str (fs/path d "cache/keep"))))))))))
   (testing "a process works in it, or the scan fails"
     (doseq [hold ["process-active" "process-scan-unavailable"]]
       (with-env
@@ -347,8 +375,8 @@
     (with-env
       (fn [{:keys [source]}]
         (let [d (scratch-of R1)]
-          (sh "git" "clone" "-q" (str source) (str (fs/path d "c")))
-          (sh "git" "-C" (str (fs/path d "c")) "remote" "set-url" "origin" "https://github.com/boxp/example.git")
+          (sh "git" "clone" "-q" (str source) (str (fs/path d "clones/c")))
+          (sh "git" "-C" (str (fs/path d "clones/c")) "remote" "set-url" "origin" "https://github.com/boxp/example.git")
           (age! 100) (reclaim!)
           (is (not (fs/exists? d))))))))
 
@@ -357,8 +385,8 @@
   (let [real-hold stale-process-hold]
     (with-env
       (fn [_]
-        (let [d (scratch-of R1) f (str (fs/path d "open.bin"))]
-          (spit f "x")
+        (let [d (scratch-of R1) f (str (fs/path d "cache/open.bin"))]
+          (put! d "cache/open.bin")
           (age! 100)
           (let [proc (p/process ["bash" "-c" "exec 9<\"$F\"; echo ready; exec sleep 60"] {:dir "/" :extra-env {"F" f} :out :stream})]
             (try
@@ -369,14 +397,31 @@
 
 (deftest a-leftover-of-an-interrupted-removal-is-finished
   (with-env
-    (fn [{:keys [scratch]}]
+    (fn [{:keys [scratch state]}]
       (scratch-of R1)
-      (let [left (fs/path scratch (str ".trash-" T "-123")) other (fs/path scratch ".trash-other")]
-        (fs/create-dirs left) (fs/create-dirs other)
+      (let [mark (fn [d m] (put! d "cache/f") (when m (spit (str (fs/path d ".task-board-scratch.edn")) (pr-str m))))
+            trash #(fs/path scratch (str ".trash-" T "-" %))
+            other (fs/path scratch ".trash-other")]
+        (mark (trash 1) {:ticket T :root (str state) :last-used "2025-01-01T00:00:00Z"})
+        (mark (trash 2) nil)
+        (mark (trash 3) {:ticket "BOXP-1" :root (str state)})
+        (mark (trash 4) {:ticket T :root "/other"})
+        (mark other nil)
         (reclaim!)
-        (is (not (fs/exists? left)))
-        (is (fs/exists? other) "only the runner's own names")
+        (is (not (fs/exists? (trash 1))))
+        (doseq [d [(trash 2) (trash 3) (trash 4) other]] (is (fs/exists? (fs/path d "cache/f")) (str d)))
         (is (fs/exists? (fs/path scratch T)))))))
+
+(deftest the-mark-goes-last
+  (with-env
+    (fn [{:keys [scratch]}]
+      (let [d (scratch-of R1) real fs/delete-tree]
+        (put! d "cache/f") (age! 100)
+        (with-redefs [fs/delete-tree (fn [p & more] (apply real p more) (throw (ex-info "interrupted" {})))] (reclaim!))
+        (is (not (fs/exists? d)))
+        (is (= 1 (count (fs/list-dir scratch))) "the leftover")
+        (with-redefs [fs/delete-tree real] (reclaim!))
+        (is (empty? (fs/list-dir scratch)) "the next pass can still prove it is ours")))))
 
 (deftest the-run-end-refreshes-the-last-use
   (with-env

@@ -10,7 +10,7 @@
 
 1. 中断した run の登録の引き継ぎ（`runner/13-resume-storage.bb`）: 中断 run の開始記録に無く、作成時刻がその run の生存区間内にある worktree だけを、次の run の開始時に台帳へ登録する。証明できなければ今までどおり触らない。
 2. clone の代わりに linked worktree: 票専用 worktree を使えないときの案内を、共有元の linked worktree を run 内に作るコマンドに変える。次の run は `repo` 欄に無いリポジトリでも引き継ぐ。前の run の作業領域の場所も案内する。
-3. 再生成できる中間物の置き場: Pod のローカルディスクに票ごとの scratch を用意し、`CODEX_TASK_BOARD_SCRATCH_DIR` で渡す。未使用・所有・再生成可能を確かめて 6 時間後に消す。不明なら残す。
+3. 再生成できる中間物の置き場: Pod のローカルディスクに票ごとの scratch を用意し、`CODEX_TASK_BOARD_SCRATCH_DIR` で渡す。種類別の場所（`cache`・`venv`・`arrays`・`frames`・`clones`）に入れた物だけを再生成可能と扱い、中身も確かめる。未使用・所有・再生成可能がそろえば 6 時間後に消す。不明な物が 1 つでもあれば丸ごと残す。
 
 PVC の既存データの削除・移動、容量ガード、保持日数、配備の設定は変えない。
 

@@ -140,14 +140,16 @@
 (defn own-directory? [path]
   (and (not (fs/sym-link? path)) (fs/directory? path {:nofollow-links true})))
 
-(defn scratch-mark
-  "The runner's mark in the ticket's scratch directory, or nil when the
-  directory is not provably this runner's for this ticket."
-  [ticket-id]
-  (let [dir (scratch-dir-of ticket-id) marker (fs/path dir scratch-marker)]
+(defn scratch-mark-in
+  "The runner's mark in `dir`, or nil when the directory is not provably this
+  runner's for this ticket."
+  [ticket-id dir]
+  (let [marker (fs/path dir scratch-marker)]
     (when (and (own-directory? (scratch-root)) (own-directory? dir) (fs/regular-file? marker {:nofollow-links true}))
       (let [m (try (edn/read-string (slurp (str marker))) (catch Exception _ nil))]
         (when (and (map? m) (= ticket-id (:ticket m)) (= (str (root)) (:root m))) m)))))
+
+(defn scratch-mark [ticket-id] (scratch-mark-in ticket-id (scratch-dir-of ticket-id)))
 
 (defn write-scratch-mark! [ticket-id run-id]
   (let [dir (scratch-dir-of ticket-id) tmp (fs/path dir (str scratch-marker ".tmp"))]
@@ -211,9 +213,38 @@
       (visit dir))
     @found))
 
+(defn scratch-unknown-content
+  "The first entry of `dir` that is not known to be regenerable, or nil. A run
+  declares what it can make again by the place it puts it in, and the content
+  has to match the place. Empty directories count for nothing."
+  [dir]
+  (let [entries #(sort-by str (fs/list-dir %))
+        file? #(fs/regular-file? % {:nofollow-links true})
+        any-in (fn any-in [e] (if (own-directory? e) (some any-in (entries e)) e))
+        only (fn [extensions]
+               (fn walk [e]
+                 (cond
+                   (own-directory? e) (some walk (entries e))
+                   (and (file? e) (extensions (some-> (fs/extension e) str/lower-case))) nil
+                   :else e)))
+        each (fn [proof] #(if (and (own-directory? %) (proof %)) nil (any-in %)))
+        rules {"cache" (constantly nil)
+               "venv" (each #(file? (fs/path % "pyvenv.cfg")))
+               "arrays" (only #{"npy" "npz" "pkl"})
+               "frames" (only #{"png" "jpg" "jpeg" "webp" "bmp" "ppm"})
+               ;; What a checkout holds is judged by scratch-hold.
+               "clones" (each #(fs/exists? (fs/path % ".git") {:nofollow-links true}))}]
+    (some (fn [e]
+            (let [n (str (fs/file-name e)) rule (rules n)]
+              (cond
+                (and (file? e) (#{scratch-marker (str scratch-marker ".tmp")} n)) nil
+                (and rule (own-directory? e)) (some rule (entries e))
+                :else (any-in e))))
+          (entries dir))))
+
 (defn scratch-hold
   "Why the ticket's scratch directory has to stay, or nil. Unknown means stay.
-  Without `contents?` only ownership and use are checked, not the checkouts."
+  Without `contents?` only ownership and use are checked, not what is in it."
   [ticket-id gh-cache contents?]
   (try
     (let [mark (scratch-mark ticket-id)
@@ -229,15 +260,22 @@
           (or (stale-process-hold real {:deep? true})
               (when contents?
                (let [{:keys [checkouts bare]} (scratch-git-entries real)]
-                (or (when (seq bare) "bare-repository")
+                (or (when-let [e (scratch-unknown-content real)]
+                      (str "unknown-content path=" (one-line (str (fs/relativize real e)))))
+                    (when (seq bare) "bare-repository")
                     (some (fn [co]
                             (let [i (inspect-checkout real co gh-cache)]
-                              (or (:hold i) (when (:external-common-dir i) "linked-worktree"))))
+                              (or (:hold i) (when (:external-common-dir i) "linked-worktree") (inspect-ignored co (:repo i)))))
                           checkouts))))))))
     (catch Exception e (str "error " (one-line (.getMessage e))))))
 
-(defn delete-scratch-trash! [path]
-  (try (fs/delete-tree path {:force true})
+(defn delete-scratch-trash!
+  "The mark goes last: what an interrupted removal leaves can still be proven
+  the runner's."
+  [path]
+  (try (doseq [e (fs/list-dir path) :when (not= scratch-marker (str (fs/file-name e)))]
+         (fs/delete-tree e {:force true}))
+       (fs/delete-tree path {:force true})
        (catch Exception e (log! (str "scratch: delete-failed " path " " (one-line (.getMessage e)))))))
 
 (defn reclaim-scratch!
@@ -250,8 +288,11 @@
             :let [n (str (fs/file-name dir))]
             :when (not (stop?))]
       (cond
-        (re-matches #"\.trash-[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]+" n)
-        (when-not dry-run? (delete-scratch-trash! dir))
+        (str/starts-with? n ".trash-")
+        (when-let [[_ ticket] (re-matches #"\.trash-([A-Za-z0-9][A-Za-z0-9_-]*)-[0-9]+" n)]
+          (cond
+            (nil? (scratch-mark-in ticket dir)) (log! (str "scratch: hold leftover=" n " reason=not-ours"))
+            (not dry-run?) (delete-scratch-trash! dir)))
 
         (re-matches #"[A-Za-z0-9][A-Za-z0-9_-]*" n)
         (let [trash (fs/path (scratch-root) (str ".trash-" n "-" (System/currentTimeMillis)))
@@ -272,7 +313,8 @@
 
 (defn scratch-prompt [dir]
   (str "Regenerable scratch for this ticket: " dir " (also in $CODEX_TASK_BOARD_SCRATCH_DIR). It is on the container's own disk, not on the PVC, and takes precedence over the placement rule above for what can be made again: "
-       "tool caches (set UV_CACHE_DIR, PIP_CACHE_DIR, npm_config_cache, HF_HOME, GRADLE_USER_HOME and the like to a directory in it), virtualenvs, .npy/.npz/.pkl arrays, intermediate frames, and temporary clones of third-party repositories. "
+       "cache/ for tool caches (set UV_CACHE_DIR, PIP_CACHE_DIR, npm_config_cache, HF_HOME, GRADLE_USER_HOME and the like to a directory in it), venv/<name>/ for virtualenvs, arrays/ for .npy/.npz/.pkl, frames/ for intermediate images, clones/<name>/ for temporary clones of third-party repositories. "
+       "Putting something there declares that it can be made again; anything elsewhere or of another kind counts as unknown and keeps the whole directory from being reclaimed. "
        "It is erased without notice when the Pod is replaced, which can happen several times a day, and by the runner after " scratch-idle-hours " hours without a run. "
        "So never keep there: deliverables, evidence, trained weights, hand-edited files, uncommitted or unpushed changes, the only copy of anything, or what takes more than about 30 minutes to make again. Keep those in the run workspace or their proper place, and keep the scripts and parameters that regenerate the scratch content there too. "
        "Stay below about " (quot scratch-ticket-bytes 1073741824) " GiB. A later run of this ticket finds the same directory: reuse what is still there, and check that a file is complete before using it. "
