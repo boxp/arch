@@ -88,6 +88,34 @@ class PartitionTest(unittest.TestCase):
             self.assertEqual(result.returncode, 23)
             self.assertNotIn('localllm docs tests passed', result.stdout)
 
+    def test_mutation_runs_only_on_main_push_and_manual(self):
+        # BOXP-1382: the report-only mutation job is left out of pull requests only.
+        workflow = (ROOT / '.github/workflows/test-codex-task-board-runner.yml').read_text()
+        triggers, jobs = workflow.split('\njobs:\n')
+        self.assertEqual(re.findall(r'^  (\w+):', triggers.split('\non:\n')[1].split('\npermissions:')[0], re.M),
+                         ['pull_request', 'push', 'workflow_dispatch'])
+        self.assertIn('\n  push:\n    branches: [main]\n', triggers)
+        parts = re.split(r'^  ([\w-]+):\n', jobs, flags=re.M)
+        blocks = dict(zip(parts[1::2], parts[2::2]))
+        self.assertEqual(list(blocks), ['suites', 'mutation', 'test'])
+        conditions = {name: re.findall(r'^    if: (.+)$', body, re.M) for name, body in blocks.items()}
+
+        def runs(name, event):
+            if conditions[name] in ([], ['always()']):
+                return True
+            self.assertEqual(len(conditions[name]), 1)
+            terms = [re.fullmatch(r"github\.event_name == '(\w+)'", term)
+                     for term in conditions[name][0].split(' || ')]
+            self.assertTrue(all(terms), conditions[name])
+            return event in {term[1] for term in terms}
+
+        expected = {'pull_request': ['suites', 'test'],
+                    'push': ['suites', 'mutation', 'test'],
+                    'workflow_dispatch': ['suites', 'mutation', 'test']}
+        for event, names in expected.items():
+            self.assertEqual([name for name in blocks if runs(name, event)], names, event)
+        self.assertRegex(blocks['test'], r'(?m)^    needs: \[suites\]$')
+
     def test_suite_inventory(self):
         workflow = (ROOT / '.github/workflows/test-codex-task-board-runner.yml').read_text()
         commands = [
