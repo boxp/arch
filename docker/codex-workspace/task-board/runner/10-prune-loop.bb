@@ -1087,6 +1087,8 @@
                        " top-fresh=" (str/join "," (map (fn [[a v]] (str (one-line a) ":" (:fresh-bytes v))) (capacity-top-fresh (:areas r))))))))))
     (catch Throwable e (log! (str "capacity-attribution: warning " (one-line (.getMessage e))))))))
 
+(declare reclaim-scratch!)
+
 (defn prune-workspaces!
   ([] (prune-workspaces! {}))
   ([{:keys [dry-run? stop?] :or {dry-run? false stop? (constantly false)}}]
@@ -1123,6 +1125,8 @@
                 #(prune-empty-ticket-dir! ctx ticket-dir)))
      (when-not (stop?)
        (guarded "ghq-worktrees" (root) #(prune-ghq-worktrees! ctx)))
+     (when-not (stop?)
+       (guarded "scratch" (root) #(reclaim-scratch! ctx)))
      (doseq [common-dir (sort @(:affected-repos ctx))]
        (let [pruned (command-result ["git" "--git-dir" common-dir "worktree" "prune"])]
          (when-not (zero? (:exit pruned))
