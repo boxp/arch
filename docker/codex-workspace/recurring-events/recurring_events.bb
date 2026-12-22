@@ -375,15 +375,31 @@
                      [])]
     (str "BOXP-" (inc (apply max 0 (concat file-nums board-nums))))))
 
+;; BOXP-1245: 既存票とみなす場所は 2 つだけ (Projects/recurring-events/spec.md 決まり 5)。
+;; Notes などの文中に key が書かれていても既存票とみなさない。
+(defn occurrence-line [occurrence-key]
+  (str "- occurrence-key: " occurrence-key))
+
+(defn has-occurrence-line? [text occurrence-key]
+  (let [expected (occurrence-line occurrence-key)]
+    (boolean (some #(= expected (str/trimr %)) (str/split-lines text)))))
+
+(defn card-has-occurrence? [line occurrence-key]
+  (when-let [[_ fields] (re-matches #"- \[.\] \[\[Tickets/BOXP-\d+\|.*?\]\](.*)" line)]
+    (str/includes? (str (str/replace fields #"\s" " ") " ")
+                   (str " occurrence::" occurrence-key " "))))
+
 (defn ticket-exists-for-occurrence? [occurrence-key]
   (boolean
    (when (fs/exists? (tickets-dir))
-     (some #(str/includes? (slurp (str %)) occurrence-key)
+     (some #(has-occurrence-line? (slurp (str %)) occurrence-key)
            (fs/list-dir (tickets-dir) "BOXP-*.md")))))
 
 (defn board-contains-occurrence? [occurrence-key]
-  (and (fs/exists? (board-path))
-       (str/includes? (slurp (str (board-path))) occurrence-key)))
+  (boolean
+   (when (fs/exists? (board-path))
+     (some #(card-has-occurrence? % occurrence-key)
+           (str/split-lines (slurp (str (board-path))))))))
 
 (defn render-template [s occ]
   (reduce (fn [acc [k v]]
@@ -433,7 +449,8 @@
                 "## Plan\n\n- [ ] 内容を確認する\n\n"
                 "## Notes\n\n")
            (str tmpl "\n\n## Notes\n\n"
-                (when-not (str/includes? tmpl "元イベントファイル")
+                ;; 決まり 6: 票だけ残っても次回に見つけられるよう、この行を必ず持たせる。
+                (when-not (has-occurrence-line? tmpl (:occurrence-key occ))
                   (str "- recurring-events metadata\n" meta))))
          (when dry-run?
            "- dry-run: この本文は候補表示であり、まだ作成されていません。\n"))))
