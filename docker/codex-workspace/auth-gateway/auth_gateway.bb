@@ -7,7 +7,7 @@
 ;; - 端末に接続できるのは固定のログインコマンド 4 つだけ（汎用シェルや任意コマンドは起動しない）。
 ;;   Antigravity: 対話 `agy`（login 専用 subcommand が無いため）/ Claude: `claude auth login
 ;;   --claudeai` / Codex: `codex login --device-auth` / Grok (BOXP-735, BOXP-1364): `grok login --device-auth`。
-;; - 動画用の公式 /privacy は非公開の端末で状態確認または明示した Opt in のみを行う。
+;; - 動画用の公式 /privacy は非公開の端末で状態確認または明示した Opt in / Opt out のみを行う。
 ;; - Grok は専用の資格情報領域（X 用 .grok-x-read、動画用 .grok-video、各 0700）を HOME/GROK_HOME として起動し、
 ;;   他 CLI の資格情報の場所や既定の ~/.grok とは混ぜない。
 ;; - 全リクエスト (WebSocket upgrade を含む) で Cloudflare Access JWT の署名・aud・iss・期限と
@@ -426,7 +426,7 @@
 
 ;; Reserve the login slot without publishing a PTY or accepting WebSocket input.
 (defn privacy-response [req cfg]
-  (let [action (get {"read" "read" "confirm-opt-in" "opt-in"}
+  (let [action (get {"read" "read" "confirm-opt-in" "opt-in" "confirm-opt-out" "opt-out"}
                     (get-in req [:headers "x-privacy-action"]))
         slot {:privacy true}]
     (cond
@@ -444,7 +444,8 @@
               result (deref proc 40000 nil)
               state (get {"in\n" "in" "out\n" "out"} (:out result))]
           (when-not result (p/destroy-tree proc))
-          (if (and (= 0 (:exit result)) state)
+          (if (and (= 0 (:exit result)) state
+                   (or (= action "read") (= action (str "opt-" state))))
             (json-response 200 {:state state})
             (respond 503 "unknown")))
         (catch Exception _ (respond 503 "unknown"))

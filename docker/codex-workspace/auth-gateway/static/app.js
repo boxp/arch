@@ -4,9 +4,13 @@
   const read = $('#privacy-read'), save = $('#privacy-save');
   const consent = $('#privacy-consent'), choice = $('#privacy-choice');
   const result = $('#privacy-result');
+  const impact = $('#privacy-impact');
+  let target = null;
   async function privacy(change) {
-    if (read.disabled || (change && (choice.hidden || !consent.checked))) return;
-    if (change && !window.confirm('Grok Build のデータ保持・学習利用を許可しますか？')) return;
+    if (read.disabled || (change && (!target || choice.hidden || !consent.checked))) return;
+    const requested = change ? target : null;
+    if (change && !window.confirm('Grok Build の設定を Opt ' + requested + ' に変更しますか？')) return;
+    target = null;
     choice.hidden = true;
     consent.checked = false;
     read.disabled = save.disabled = true;
@@ -14,7 +18,7 @@
     try {
       const response = await fetch('/api/grok-video/privacy', {
         method: 'POST', credentials: 'same-origin', redirect: 'error',
-        headers: { 'X-Privacy-Action': change ? 'confirm-opt-in' : 'read' }
+        headers: { 'X-Privacy-Action': change ? 'confirm-opt-' + requested : 'read' }
       });
       if (response.status === 409) {
         result.textContent = '他の操作が終了してから、もう一度確認してください。';
@@ -24,7 +28,15 @@
       const { state } = await response.json();
       if (state !== 'in' && state !== 'out') throw new Error();
       result.textContent = '公式 /privacy の確認結果　Opt ' + state;
-      choice.hidden = state !== 'out';
+      if (change) {
+        if (state !== requested) throw new Error();
+        return;
+      }
+      target = state === 'in' ? 'out' : 'in';
+      impact.textContent = '同じアカウントへの影響を理解し、' + (target === 'out'
+        ? '保持・学習利用への同意を取り消します' : '保持・学習利用に同意します');
+      save.textContent = 'Opt ' + target + ' に変更して再確認';
+      choice.hidden = false;
     } catch (_) {
       result.textContent = '現在の設定は不明です。変更を繰り返さず、ログイン状態を確認してから設定を再確認してください。';
     } finally {
