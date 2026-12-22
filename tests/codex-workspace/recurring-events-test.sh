@@ -564,7 +564,6 @@ out="$(bb "${RUNNER}" --vault "${detect_vault}" --today 2030-01-07 apply)"
 assert_contains "${out}" $'needs-human-check\tweekly-audit\t'"${detect_key}"
 [[ ! -e "${detect_vault}/Tickets/BOXP-5.md" ]] || fail "duplicate ticket was created"
 
-
 seed_vault="${tmp}/seed-vault"
 mkdir -p "${seed_vault}"
 cp -R "${ROOT_DIR}/docker/codex-workspace/recurring-events/vault-seed/." "${seed_vault}/"
