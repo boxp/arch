@@ -6,7 +6,7 @@
 ;;   bb ci_inventory.bb tick              (Codex cron job `ci-weekly-inventory`, :runner "command")
 ;;   bb ci_inventory.bb report [MONDAY]   (print a report from the saved data; writes nothing)
 ;;
-;; Environment: CODEX_TASK_BOARD_VAULT, CI_INVENTORY_STATE_DIR, TASK_BOARD_HELPER.
+;; Environment: CODEX_TASK_BOARD_VAULT, CI_INVENTORY_STATE_DIR, TASK_BOARD_HELPER, TASK_BOARD_TODOS.
 (ns ci-inventory
   (:require [babashka.fs :as fs] [babashka.http-client :as http] [babashka.process :as p]
             [cheshire.core :as json] [clojure.edn :as edn] [clojure.string :as str])
@@ -28,6 +28,7 @@
 (def ^:dynamic *vault* (env "CODEX_TASK_BOARD_VAULT" "/home/boxp/Documents/obsidian-headless/BOXP"))
 (def ^:dynamic *state-dir* (env "CI_INVENTORY_STATE_DIR" (str home "/.codex-task-board/ci-inventory")))
 (def ^:dynamic *helper* (env "TASK_BOARD_HELPER" (str home "/.claude/skills/obsidian-task-board/bin/task-board.bb")))
+(def ^:dynamic *todos* (env "TASK_BOARD_TODOS" "/opt/codex-workspace/task-board/task_board_todos.bb"))
 
 ;; --- time -----------------------------------------------------------------------------------------
 
@@ -285,9 +286,30 @@
     (when-not (zero? (:exit r)) (throw (ex-info (str "task-board helper failed: " (str/trim (:err r))) {})))
     (:out r)))
 
-(defn ticket-open? [id]
-  (let [f (fs/path *vault* "Tickets" (str id ".md"))]
-    (and id (fs/exists? f) (not= "done" (second (re-find #"(?m)^status:\s*(\S+)" (slurp (str f))))))))
+(defn read-notices
+  "The tickets this script made (the mark is a line of its own), newest first."
+  []
+  (->> (for [f (fs/glob (fs/path *vault* "Tickets") "BOXP-*.md")
+             :let [text (slurp (str f)) id (second (re-find #"(BOXP-\d+)\.md$" (str f)))
+                   head (first (str/split text #"(?m)^## Notes"))
+                   field #(second (re-find (re-pattern (str "(?m)^" % ":[ \\t]*(\\S+)")) head))]
+             :when (and id (re-find (re-pattern (str "(?m)^" notice-mark "\\s*$")) head))]
+         {:id id :status (field "status") :assignee (field "assignee") :lines (str/split-lines head)})
+       (sort-by #(- (parse-long (subs (:id %) 5))))))
+
+(defn destination
+  "R11: :skip, the id of the notice that gets a TODO, or :new."
+  [notices week row]
+  (let [named (re-pattern (str "(?<![\\w./-])" (java.util.regex.Pattern/quote (short-key row)) "（"))
+        lines (fn [n] (filter #(re-find named %) (:lines n)))
+        first-id (fn [pred] (:id (first (filter pred notices))))]
+    (cond
+      ;; An unfinished TODO on a finished notice is one that landed too late: nobody will do it.
+      (some (fn [n] (some #(and (str/includes? % (str week " の週"))
+                                (not (and (= "done" (:status n)) (str/starts-with? % "- [ ] TD-")))) (lines n))) notices) :skip
+      :else (or (first-id #(and (#{"ready" "in-progress" "waiting" "blocked"} (:status %)) (seq (lines %))))
+                (first-id #(and (#{"ready" "in-progress"} (:status %)) (not (#{nil "boxp"} (:assignee %)))))
+                :new))))
 
 ;; --- report --------------------------------------------------------------------------------------
 
@@ -375,28 +397,50 @@
 (defn told-before? [told row]
   (when-let [m (get told (pr-str (:key row)))] (not (and (>= (:median row) (* 1.25 m)) (>= (:median row) (+ m 60))))))
 
-(defn notice-line [r]
-  (str "- " (short-key r) "（" (:name r) "）: " (trend-ja (:trend r)) "、中央値 " (mins (:median r)) " 分"
-       (when (:base r) (str "（前 4 週の基準 " (mins (:base r)) " 分）")) "、律速 job " (or (:bottleneck r) "不明")
-       (when (= :pr (:class r)) (str "、PR を待たせた commit " (:blocks r) " 件・余分に待った中央値 " (mins (:gap r)) " 分"))
-       "、実行 https://github.com/" owner "/" (:repo r) "/actions/runs/" (:typical-run r)
-       (when (seq (:related r)) (str "、関連票 " (related-cell r)))))
+(defn notice-line
+  "One line: the workflow and the week in it are what `destination` looks for."
+  [week r]
+  (-> (str (short-key r) "（" (:name r) "）: " (trend-ja (:trend r)) "、中央値 " (mins (:median r)) " 分"
+           (when (:base r) (str "（前 4 週の基準 " (mins (:base r)) " 分）")) "、律速 job " (or (:bottleneck r) "不明")
+           (when (= :pr (:class r)) (str "、PR を待たせた commit " (:blocks r) " 件・余分に待った中央値 " (mins (:gap r)) " 分"))
+           "、実行 https://github.com/" owner "/" (:repo r) "/actions/runs/" (:typical-run r)
+           (when (seq (:related r)) (str "、関連票 " (related-cell r))) "、" week " の週")
+      (str/replace #"\s+" " ")))
 
-(defn notify! [notice week rows]
-  (let [text (str (str/join "\n" (map notice-line rows)) "\n\n全体: [[Projects/ci-weekly-inventory/weeks/" week "]]")]
-    (if (ticket-open? notice)
-      (do (sh! "bb" *helper* "append-note" notice "--vault" *vault* "--source" "ci-weekly-inventory"
-               "--note" (str week " の週に新しく見つかった遅い CI:\n" text))
-          notice)
-      (let [body (fs/create-temp-file {:prefix "ci-inventory-" :suffix ".md"})]
-        (try
-          (spit (str body) (str notice-mark "\n\n" text "\n\n改善票を作るときは、その票に `ci-inventory:: <repo>/<workflow ファイル名>` の行を入れると、開いている間は重ねて知らせません。決まり: [[Projects/ci-weekly-inventory/spec]]\n"))
-          (:id (json/parse-string
-                (sh! "bb" *helper* "create" "--vault" *vault* "--title" (str "CI の週次棚卸し: 新規・悪化 " (count rows) " 件（" week " の週）")
-                     "--lane" "Backlog" "--assignee" "boxp" "--priority" "medium" "--repo" (str owner "/" (:repo (first rows))) "--json"
-                     "--summary" "5分以上かかる CI の週次棚卸しで、PR の完了を待たせる新規・悪化、または Ansible 系の大きな悪化が見つかりました。CI は変更していません。"
-                     "--context-file" (str body)) true))
-          (finally (fs/delete-if-exists body)))))))
+(def todo-done-when "原因・直近の再現性・PR 待ちへの影響・対策案・優先順位・担当と次の手順を、この票の報告に足す。CI・runner・本番設定の変更と再実行はしない")
+(def acceptance
+  (str "- [ ] Context の検出すべてについて、原因・直近の再現性・PR 待ちへの影響を、実行記録とログの読み取りで調べ、根拠つきで書く。\n"
+       "- [ ] それぞれに対策案・優先順位・担当と次の手順（または変更しない理由）を書く。既存の票が扱っているものはその票に任せ、重ねて起票しない。\n"
+       "- [ ] 報告を `Projects/ci-weekly-inventory/followup-<この票の番号>.md` に置く。作業中に足された必須 TODO も同じ条件で調べる。\n"
+       "- [ ] この票では CI・必須チェック・runner・本番設定の変更も CI の再実行もしない。対策の実施は、本人が選んだ後に別の票で行う。"))
+
+(defn add-todo!
+  "True when the notice still was open after the TODO landed. The lane and the assignee stay as they are."
+  [id week row]
+  (sh! "bb" *todos* "add" id "--vault" *vault* "--source" "ci-weekly-inventory" "--required"
+       "--text" (notice-line week row) "--ac" todo-done-when)
+  (boolean (some #(and (= id (:id %)) (not= "done" (:status %))) (read-notices))))
+
+(defn create-notice! [week rows]
+  (let [body (fs/create-temp-file {:prefix "ci-inventory-" :suffix ".md"})]
+    (try
+      (spit (str body) (str notice-mark "\n\n" (str/join "\n" (map #(str "- " (notice-line week %)) rows))
+                            "\n\n全体: [[Projects/ci-weekly-inventory/weeks/" week "]]\n\n"
+                            "改善票を作るときは、その票に `ci-inventory:: <repo>/<workflow ファイル名>` の行を入れると、開いている間は重ねて知らせません。決まり: [[Projects/ci-weekly-inventory/spec]]\n"))
+      (sh! "bb" *helper* "create" "--vault" *vault* "--title" (str "CI の週次棚卸し: 新規・悪化 " (count rows) " 件の調査（" week " の週）")
+           "--lane" "Ready" "--assignee" "claude-opus" "--priority" "medium" "--repo" (str owner "/" (:repo (first rows))) "--json"
+           "--summary" (str "5分以上かかる CI の週次棚卸しで、PR の完了を待たせる新規・悪化、または Ansible 系の大きな悪化が見つかりました。"
+                            "担当 claude-opus が、原因調査・影響評価・対策の提案と報告まで行います。CI は変更していません。")
+           "--acceptance" acceptance "--context-file" (str body))
+      (finally (fs/delete-if-exists body)))))
+
+(defn notify! [week rows]
+  (let [notices (read-notices)
+        left (filterv (fn [row]
+                        (let [to (destination notices week row)]
+                          (case to :skip false :new true (not (add-todo! to week row)))))
+                      rows)]
+    (when (seq left) (create-notice! week left))))
 
 (defn tick! [now]
   (when-not (fs/directory? *vault*) (throw (ex-info (str "vault not found: " *vault*) {})))
@@ -414,13 +458,12 @@
                      (filterv #(and (:important %) (empty? (:handled %)) (not (incomplete (:repo %))) (not (told-before? told %))) rows))
             text (report week this before rows tell)
             _ (doseq [n [(str "weeks/" week ".md") "latest.md"]] (write-atomic! (note-file n) text))
-            notice (if (seq tell) (notify! (:notice state) week tell) (:notice state))
+            _ (notify! week tell)
             attempts (inc (get-in state [:attempts week] 0))
             done (or (empty? missing) (>= attempts max-attempts))]
         (write-atomic! (state-file)
-                       (pr-str (cond-> {:told (into told (map (fn [r] [(pr-str (:key r)) (:median r)]) tell)) :attempts {week attempts}
-                                        :reported (if done week (:reported state)) :ticked-at (str now)}
-                                 notice (assoc :notice notice))))
+                       (pr-str {:told (into told (map (fn [r] [(pr-str (:key r)) (:median r)]) tell)) :attempts {week attempts}
+                                        :reported (if done week (:reported state)) :ticked-at (str now)}))
         (doseq [f (fs/glob (fs/path *state-dir* "weeks") "*.json")
                 :when (neg? (compare (fs/file-name f) (plus-days week (* -7 keep-weeks))))] (fs/delete f))
         (println (str "ci-inventory: " week " " (count (:runs this)) " runs, " (count rows) " rows, " (count tell) " told"

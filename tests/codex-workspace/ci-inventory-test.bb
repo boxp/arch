@@ -2,9 +2,10 @@
 ;; BOXP-858: the weekly inventory of slow GitHub Actions runs (ci_inventory.bb).
 ;; The expected results come from the rules and the examples in the vault note
 ;; Projects/ci-weekly-inventory/spec.md, not from the script. No network: the API
-;; function is replaced, and the task-board helper is a stand-in that records its arguments.
+;; function is replaced, and the task-board commands are stand-ins that record their arguments.
+;; Only `the-real-helper-and-runner-...` uses the real ones, on a temporary vault.
 (require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str]
-         '[babashka.fs :as fs] '[clojure.edn :as edn])
+         '[babashka.fs :as fs] '[clojure.edn :as edn] '[babashka.process :as p])
 
 (load-file "docker/codex-workspace/ci-inventory/ci_inventory.bb")
 
@@ -133,22 +134,35 @@
 
 ;; --- tick: the record, the retry and the notice -----------------------------------------------
 
-(defn helper! [dir]
-  (let [path (str (fs/path dir "helper.bb"))]
-    (spit path (str "(def a (vec *command-line-args*)) (defn arg [f] (second (drop-while #(not= f %) a)))\n"
-                    "(spit " (pr-str (str dir "/calls.edn")) " (str (pr-str (cond-> a (arg \"--context-file\") (conj (slurp (arg \"--context-file\"))))) \"\\n\") :append true)\n"
-                    "(when (= \"create\" (first a)) (spit (str (arg \"--vault\") \"/Tickets/BOXP-900.md\") \"---\\nstatus: backlog\\n---\\n\") (println \"{\\\"id\\\":\\\"BOXP-900\\\"}\"))\n"))
-    path))
+(def fake-commands
+  "Stands in for task-board.bb and task_board_todos.bb: records the call, and writes the ticket the
+  way the real ones do (a ticket in the asked lane; a required TODO in Plan). With a file `close`
+  next to it, the run of the ticket finishes just before the TODO lands; with `fail`, the add fails."
+  '(let [a (vec *command-line-args*) arg (fn [f] (second (drop-while #(not= f %) a)))
+         here (babashka.fs/parent *file*) vault (arg "--vault")
+         ticket (fn [id] (str vault "/Tickets/" id ".md"))]
+     (spit (str here "/calls.edn") (str (pr-str (cond-> a (arg "--context-file") (conj (slurp (arg "--context-file"))))) "\n") :append true)
+     (case (first a)
+       "create" (let [id (str "BOXP-" (inc (apply max 899 (map #(parse-long (re-find #"\d+" (babashka.fs/file-name %))) (babashka.fs/glob vault "Tickets/BOXP-*.md")))))]
+                  (spit (ticket id) (str "---\nstatus: " (clojure.string/lower-case (arg "--lane")) "\nassignee: " (arg "--assignee") "\n---\n\n## Context\n\n"
+                                         (slurp (arg "--context-file")) "\n\n## Plan\n\n## Notes\n"))
+                  (println (str "{\"id\":\"" id "\"}")))
+       "add" (let [f (ticket (second a)) text (slurp f)]
+               (when (babashka.fs/exists? (str here "/fail")) (System/exit 1))
+               (spit f (cond-> (clojure.string/replace text "## Plan\n" (str "## Plan\n\n- [ ] TD-01【必須】" (arg "--text") "\n"))
+                         (babashka.fs/exists? (str here "/close")) (clojure.string/replace #"(?m)^status: .*$" "status: done")))))))
 (defn world [name]
-  (let [dir (str (fs/path tmp name))]
+  (let [dir (str (fs/path tmp name)) fake (str dir "/fake.bb")]
     (fs/create-dirs (fs/path dir "vault/Tickets")) (fs/create-dirs (fs/path dir "vault/Projects"))
-    {:dir dir :vault (str dir "/vault") :state (str dir "/state") :helper (helper! dir)}))
+    (spit fake (pr-str fake-commands))
+    {:dir dir :vault (str dir "/vault") :state (str dir "/state") :helper fake :todos fake}))
 (defn calls [w] (let [f (str (:dir w) "/calls.edn")] (if (fs/exists? f) (mapv edn/read-string (str/split-lines (slurp f))) [])))
 
 (defn tick! [w now by-week & {:keys [missing]}]
   (with-redefs [ci-inventory/collect-week (fn [day _] {:week day :runs (vec (get by-week day [])) :repos ["arch"]
                                                       :missing (if (= day (first (keys missing))) (get missing day) [])})]
-    (binding [ci-inventory/*vault* (:vault w) ci-inventory/*state-dir* (:state w) ci-inventory/*helper* (:helper w)]
+    (binding [ci-inventory/*vault* (:vault w) ci-inventory/*state-dir* (:state w) ci-inventory/*helper* (:helper w)
+              ci-inventory/*todos* (:todos w)]
       (with-out-str (ci-inventory/tick! (java.time.Instant/parse now))))))
 (def monday "2026-12-21T00:25:00Z") ; 09:25 JST
 (defn history [mins-now mins-before]
@@ -162,15 +176,15 @@
       (is (= report (slurp (str (:vault w) "/Projects/ci-weekly-inventory/latest.md"))))
       (is (str/includes? report "slow.yml")) (is (str/includes? report "https://github.com/boxp/arch/actions/runs/")))
     (is (= ["create"] (map first (calls w))))
-    (is (= ["--lane" "Backlog" "--assignee" "boxp"] (->> (first (calls w)) (drop-while #(not= "--lane" %)) (take 4))))
+    (is (= ["--lane" "Ready" "--assignee" "claude-opus"] (->> (first (calls w)) (drop-while #(not= "--lane" %)) (take 4))))
     (is (str/includes? (tick! w "2026-12-21T06:25:00Z" data) "already reported"))
     (is (= 1 (count (calls w))))
-    (testing "next week: still worse, not told again; much worse, appended to the open notice"
+    (testing "next week: still worse, not told again; much worse, a TODO on the open notice"
       (let [next-week (fn [m] (assoc data "2026-12-21" (pr-runs "2026-12-21" [m m m] 3 2 nil)))
             w2 (world "again")]
         (tick! w "2026-12-28T00:25:00Z" (next-week 11)) (is (= 1 (count (calls w))))
         (tick! w2 monday data) (tick! w2 "2026-12-28T00:25:00Z" (next-week 13))
-        (is (= ["create" "append-note"] (map first (calls w2))))))))
+        (is (= ["create" "add"] (map first (calls w2))))))))
 
 (deftest tick-does-not-tell-what-an-open-ticket-handles
   (let [w (world "handled") ticket (str (:vault w) "/Tickets/BOXP-10.md") data (history 10 8)]
@@ -181,6 +195,119 @@
     (spit (str (:vault w) "/Tickets/BOXP-10.md") "---\nstatus: done\n---\nci-inventory:: arch/slow.yml\n")
     (tick! w monday (history 10 8)) (is (= 1 (count (calls w))))
     (is (str/includes? (last (first (calls w))) "BOXP-10") "the notice names the earlier ticket about the same workflow")))
+
+;; --- where a detection goes (the table of rule 11, BOXP-1381) --------------------------------------
+
+(defn ticket-file [w n] (str (:vault w) "/Tickets/BOXP-" n ".md"))
+(defn notice! [w n status assignee line]
+  (spit (ticket-file w n) (str "---\nstatus: " status "\nassignee: " assignee "\n---\n\n## Context\n\nci-inventory-notice\n\n" line "\n\n## Plan\n\n## Notes\n\n- log\n")))
+(defn line-of [file day] (str "- arch/" file "（X）: 悪化、" day " の週"))
+(defn went [w] (mapv (fn [c] (if (= "add" (first c)) ["add" (second c)] [(first c)])) (calls w)))
+(defn without-plan [text] (str/replace text #"(?s)## Plan.*?## Notes" ""))
+
+(deftest a-detection-goes-where-the-table-says
+  (doseq [[label status assignee file day expected]
+          [["finished"              "done"        "claude-opus" "other.yml" "2026-12-07" [["create"]]]
+           ["running"               "in-progress" "claude-opus" "other.yml" "2026-12-07" [["add" "BOXP-50"]]]
+           ["ready"                 "ready"       "codex"       "other.yml" "2026-12-07" [["add" "BOXP-50"]]]
+           ["ready, nobody starts"  "ready"       "boxp"        "other.yml" "2026-12-07" [["create"]]]
+           ["waiting"               "waiting"     "claude-opus" "other.yml" "2026-12-07" [["create"]]]
+           ["blocked"               "blocked"     "claude-opus" "other.yml" "2026-12-07" [["create"]]]
+           ["backlog"               "backlog"     "boxp"        "other.yml" "2026-12-07" [["create"]]]
+           ["same, waiting"         "waiting"     "claude-opus" "slow.yml"  "2026-12-07" [["add" "BOXP-50"]]]
+           ["same, blocked"         "blocked"     "boxp"        "slow.yml"  "2026-12-07" [["add" "BOXP-50"]]]
+           ["same, backlog"         "backlog"     "boxp"        "slow.yml"  "2026-12-07" [["create"]]]
+           ["longer name, blocked"  "blocked"     "claude-opus" "very-slow.yml" "2026-12-07" [["create"]]]
+           ["same week, open"       "in-progress" "claude-opus" "slow.yml"  week         []]
+           ["same week, finished"   "done"        "claude-opus" "slow.yml"  week         []]]]
+    (testing label
+      (let [w (world (str "to-" (str/replace label #"\W+" "-")))]
+        (notice! w 50 status assignee (line-of file day))
+        (let [before (slurp (ticket-file w 50))]
+          (tick! w monday (history 10 8))
+          (is (= expected (went w)))
+          (is (= (without-plan before) (without-plan (slurp (ticket-file w 50)))) "only a TODO is added"))))))
+
+(deftest a-notice-says-what-finishes-the-investigation
+  (let [w (world "terms")]
+    (tick! w monday (history 10 8))
+    (let [c (first (calls w)) arg (fn [f] (second (drop-while #(not= f %) c)))]
+      (doseq [word ["原因" "再現性" "影響" "対策" "優先順位" "担当" "followup-" "変更" "再実行"]] (is (str/includes? (arg "--acceptance") word) word))
+      (is (str/includes? (arg "--summary") "claude-opus"))
+      (is (re-find #"(?m)^- arch/slow\.yml（.*、2026-12-14 の週$" (last c)))))
+  (let [w (world "todo-terms")]
+    (notice! w 50 "in-progress" "claude-opus" (line-of "other.yml" "2026-12-07"))
+    (tick! w monday (history 10 8))
+    (let [c (first (calls w)) arg (fn [f] (second (drop-while #(not= f %) c)))]
+      (is (some #{"--required"} c)) (is (= "ci-weekly-inventory" (arg "--source")))
+      (is (str/starts-with? (arg "--text") "arch/slow.yml（")) (is (str/includes? (arg "--text") "2026-12-14 の週"))
+      (is (not (str/includes? (arg "--text") "\n"))) (is (str/includes? (arg "--ac") "原因")))))
+
+(deftest a-notice-finished-while-the-todo-is-added-is-not-relied-on
+  (let [w (world "closing")]
+    (notice! w 50 "in-progress" "claude-opus" (line-of "other.yml" "2026-12-07"))
+    (spit (str (:dir w) "/close") "")
+    (tick! w monday (history 10 8))
+    (is (= [["add" "BOXP-50"] ["create"]] (went w))))
+  (testing "cut off between the two: the open TODO on a finished notice does not count as told"
+    (let [w (world "closing-cut")]
+      (notice! w 50 "done" "claude-opus" (str "- [ ] TD-01【必須】" (subs (line-of "slow.yml" week) 2)))
+      (tick! w monday (history 10 8))
+      (is (= [["create"]] (went w))))))
+
+(deftest a-tick-cut-off-before-its-record-does-not-tell-twice
+  (testing "after the ticket was made"
+    (let [w (world "cut") data (history 10 8)]
+      (tick! w monday data) (fs/delete (str (:state w) "/state.edn"))
+      (tick! w "2026-12-21T06:25:00Z" data)
+      (is (= [["create"]] (went w)))
+      (is (str/includes? (tick! w "2026-12-21T12:25:00Z" data) "already reported"))))
+  (testing "a failed add keeps the week open, and the next tick adds it"
+    (let [w (world "failed") data (history 10 8)]
+      (notice! w 50 "in-progress" "claude-opus" (line-of "other.yml" "2026-12-07"))
+      (spit (str (:dir w) "/fail") "")
+      (is (thrown? Exception (tick! w monday data)))
+      (is (not (fs/exists? (str (:state w) "/state.edn"))))
+      (fs/delete (str (:dir w) "/fail"))
+      (tick! w "2026-12-21T06:25:00Z" data)
+      (is (= [["add" "BOXP-50"] ["add" "BOXP-50"]] (went w)))
+      (is (= 1 (count (re-seq #"TD-01" (slurp (ticket-file w 50)))))))))
+
+(deftest nothing-to-tell-makes-no-ticket
+  (let [w (world "quiet")] (tick! w monday (history 8 8)) (is (empty? (calls w)))))
+
+(deftest the-real-helper-and-runner-start-the-notice
+  ;; TASK_BOARD_HELPER_UNDER_TEST: the helper to try instead of the copy in this repository.
+  (let [w (assoc (world "real") :helper (or (System/getenv "TASK_BOARD_HELPER_UNDER_TEST") "docker/hermes-agent/skills/obsidian-task-board/bin/task-board.bb")
+                                :todos "docker/codex-workspace/task-board/task_board_todos.bb")
+        board (str (:vault w) "/Boards/Task Board.md") root (str (:dir w) "/root") data (history 10 8)
+        startable (fn [] (-> (p/shell {:out :string :extra-env {"CODEX_TASK_BOARD_VAULT" (:vault w) "CODEX_TASK_BOARD_ROOT" root}}
+                                      "bb" "-e" (pr-str '(do (System/setProperty "babashka.file" "/tmp/load-runner.bb")
+                                                               (load-file "docker/codex-workspace/task-board/task_board_runner.bb")
+                                                               (println (str "\nSTART " (pr-str (mapv (fn [c] [(:ticket-id c) (ticket-assignee (:ticket-id c)) (candidate-action c (ticket-assignee (:ticket-id c)))]) (candidate-cards))))))))
+                             :out (->> (re-find #"(?m)^START (.*)$")) second edn/read-string))
+        swap-files? (let [a (str (:dir w) "/a") b (str (:dir w) "/b")] (spit a "a") (spit b "b")
+                      (zero? (:exit (p/shell {:continue true :out :string :err :string} "mv" "--exchange" "--no-copy" "-T" "--" a b))))]
+    (doseq [d [(fs/parent board) (str root "/runs") (str root "/locks")]] (fs/create-dirs d))
+    (spit board (str "---\n\nkanban-plugin: board\n\n---\n\n" (str/join "\n\n" (map #(str "## " %) ["Draft" "Backlog" "Ready" "In Progress" "Waiting" "Blocked" "Done"])) "\n"))
+    (tick! w monday data)
+    (is (= [["BOXP-1" "claude-opus" :implement]] (startable)) "the runner would start it")
+    (tick! w "2026-12-21T06:25:00Z" data)
+    (is (= 1 (count (fs/glob (:vault w) "Tickets/BOXP-*.md"))) "the same week again makes no second ticket")
+    ;; The real TODO command needs coreutils 9.5 or newer, which the image has and a CI host may not.
+    (if-not swap-files?
+      (println "SKIP: the TODO part of the real-command test (mv --exchange is unavailable)")
+      (let [text (slurp (ticket-file w 1)) before-board (slurp board)
+            worse (assoc data "2026-12-21" (pr-runs "2026-12-21" [13 13 13] 3 2 nil))]
+        (spit (ticket-file w 1) (str/replace text "status: ready" "status: in-progress"))
+        (tick! w "2026-12-28T00:25:00Z" worse)
+        (let [now-text (slurp (ticket-file w 1))]
+          (is (re-find #"(?m)^- \[ \] TD-01【必須】arch/slow\.yml（.*2026-12-21 の週" now-text))
+          (is (str/includes? now-text "status: in-progress")) (is (= before-board (slurp board)) "the lane is not touched"))
+        (fs/delete (str (:state w) "/state.edn"))
+        (tick! w "2026-12-28T06:25:00Z" worse)
+        (is (= 1 (count (re-seq #"TD-\d+【" (slurp (ticket-file w 1))))) "cut off and run again: still one TODO")
+        (is (= 1 (count (fs/glob (:vault w) "Tickets/BOXP-*.md"))))))))
 
 (deftest related-tickets-name-the-same-workflow-of-the-same-repository
   (let [w (world "related") t (fn [n text] (spit (str (:vault w) "/Tickets/BOXP-" n ".md") (str "---\nstatus: done\n---\n" text "\n")))]
