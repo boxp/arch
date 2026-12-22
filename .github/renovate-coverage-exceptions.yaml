@@ -201,6 +201,11 @@ exclude-paths:
     alternative: 不要 (検査の動作はこのテストと CI の実抽出で確かめる)。
     review: テストを別の場所へ移すとき。
 
+  - path: tests/prepush-check/**
+    reason: push 前ローカル検証 (scripts/prepush-check) のテストで、一時リポジトリに書く架空の workflow の action と版。依存ではない。
+    alternative: 不要。
+    review: テストが実在の外部依存の版を固定して取得するようになったとき。
+
   - path: ansible/tests/**
     reason: ansible の upgrade 入力検査・GPU worker image 検査の unittest で、検査させるための版 (1.37.1、1.36.1 等) を書いている。本番に入る版ではない。
     alternative: 本番の版は ansible/playbooks・ansible/inventories を Renovate が抽出している。

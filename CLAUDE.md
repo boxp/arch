@@ -30,6 +30,9 @@
 - `cd ansible && uv run ansible-lint` - Ansibleプレイブック/ロールをリント
 - `.regomark/check.sh` - ADR の構造検査と ADR policy の Rego lint (`docs/adr/README.md`)
 
+### push 前のローカル検証（BOXP-1379 の試行）
+- push の前に commit して `scripts/prepush-check` を実行し、最後に出る要約を PR の本文に貼る。0 だけが合格（1 は不合格、2 は前提の誤り、3 は判定できない検査あり）。検査を弱めて通さない。保証は CI なので、合格しても CI を待つ
+
 ### コミット前の必須チェック
 **重要**: コミット前に必ず以下のlintチェックを実行してください：
 - Shellスクリプトの場合: `scripts/lint-shell.sh`

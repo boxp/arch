@@ -1,0 +1,2 @@
+packages:
+- name: gitleaks/gitleaks@v8.24.3
