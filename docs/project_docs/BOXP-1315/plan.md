@@ -45,8 +45,8 @@
 
 1. `review-loop-trial.edn` を `:enabled false` にした（2026-12-22T10:01:06Z）。開始から終了まで判断点は 0 件で、試行からの Clef 2 への送信も 0 件（経路確認の合成 1 件を除く）。効果は判定できない。
 2. lolice: `clef2-auth-proxy`・ConfigMap・ExternalSecret を撤去する PR を先に merge し、同期を確認する。
-3. arch（この PR）: Runner の `13-review-loop-trial.bb` と呼び出し 2 か所・専用テストを消し、専用トークンと SSM を削除する。BOXP-588 の同一ファイル指摘の記録と注意書きは変えない。
-4. apply（2 destroyed）と稼働 Pod への反映を確認したあと、空になった `terraform/cloudflare/b0xp.io/review-loop-trial-clef2/` を消す。
+3. arch（鍵の PR）: 専用トークンと SSM を削除する。apply で 2 destroyed を確認する。
+4. arch（Runner の PR、3 のあと）: `13-review-loop-trial.bb` と呼び出し 2 か所・専用テストを消し、稼働 Pod への反映を確認する。CI 定義も変わるため Terraform の変更とは分ける（BOXP-937）。BOXP-588 の同一ファイル指摘の記録と注意書きは変えない。空になった `terraform/cloudflare/b0xp.io/review-loop-trial-clef2/` は別の PR で消す。
 5. 状態置き場の設定ファイルは記録として残す。`docs/infra-diagram-refresh/iac-baseline.json` はインフラ図の更新票が担当するため触らない。
 
 仕様先行・Lean・TLA+: 追加した分岐を取り除いて試行前の動きに戻すだけなので、新しい仕様・モデルは作らない。既存の Runner テストで確かめる。
