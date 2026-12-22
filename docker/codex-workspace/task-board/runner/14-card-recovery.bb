@@ -193,7 +193,9 @@
                 (let [fm (ticket-frontmatter ticket-id)
                       lines (vec (read-lines (board-path)))]
                   (cond
-                    (or (not= sig (signature fm)) (fs/exists? (lock-path ticket-id))) [state false]
+                    (or (not= sig (signature fm)) (fs/exists? (lock-path ticket-id))
+                        ;; C3-5: a copy that arrived after the decision; the next sweep judges it.
+                        (conflict-copy? (mapv (comp str fs/file-name) (fs/list-dir (tickets-dir))) ticket-id)) [state false]
                     (contains? (linked-ticket-ids lines) ticket-id)
                     [(card-returned state ticket-id (get-in state [:recoveries ticket-id])) false]
                     :else
@@ -266,13 +268,14 @@
   "C9: from the restored card to the start of its run."
   [state ticket-id card]
   (let [state (if (= :restoring (get-in state [:recoveries ticket-id :state])) (finish-restore! state ticket-id) state)
-        {:keys [rev assignee at] :as record} (get-in state [:recoveries ticket-id])
+        {:keys [rev status assignee at] :as record} (get-in state [:recoveries ticket-id])
         restored (epoch-seconds at)
         run (run-started-since ticket-id restored)
         fm (ticket-frontmatter ticket-id)
         done! #(save-record! state ticket-id (merge record %))]
     (cond
-      (not (supported-assignee? assignee)) (done! {:state :closed})
+      ;; The dispatch starts no run for this card, so there is no start to miss.
+      (nil? (candidate-action {:status status} assignee)) (done! {:state :closed})
       run (do (append-note-once! ticket-id (str "カード復元後の run 開始確認（rev=" rev "）:")
                                  (str "カード復元後の run 開始確認（rev=" rev "）: run " run " が始まった。追跡を終える。"))
               (done! {:state :started :run run}))

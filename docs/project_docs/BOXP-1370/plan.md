@@ -1,6 +1,6 @@
 # BOXP-1370 カードのない票の検出・一度だけの復元・起動までの追跡
 
-仕様の正本: Obsidian `Projects/task-board-card-recovery/spec.md`（C1〜C12、例 E1〜E19）
+仕様の正本: Obsidian `Projects/task-board-card-recovery/spec.md`（C1〜C12、例 E1〜E21）
 
 ## 原因
 
@@ -16,7 +16,7 @@ Hermes と codex-workspace が別々の vault で同じ盤ファイルを丸ご�
 
 ## 検証
 
-- 隔離: `bb tests/codex-workspace/task-board-card-recovery-test.bb`（合成データのみ、agent は起動しない）。
+- 隔離: `bb tests/codex-workspace/task-board-card-recovery-test.bb`（合成データのみ、agent は起動しない）。CI では runner テストの case `test_card_recovery` として動く（CI 定義は変えない）。
 - 実稼働: 配備後に `task_board_runner.bb card-audit` で照合時刻が進むことと、誤った復元・停止がないことを見る。
 - TLA+・Lean は不使用（理由は仕様の「検証の分担」）。Obsidian Sync 自体と 2 Pod の本当の同時書き込みは確かめていない。
 

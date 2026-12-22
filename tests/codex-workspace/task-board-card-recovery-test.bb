@@ -1,7 +1,7 @@
 #!/usr/bin/env bb
 ;; BOXP-1370: a ticket whose card never reached (or left) the Board is found,
 ;; its card restored at most once, and the start of its run followed. Expected
-;; values come from the rules C1-C12 and the examples E1-E19 of
+;; values come from the rules C1-C12 and the examples E1-E21 of
 ;; Projects/task-board-card-recovery/spec.md (Obsidian vault), not from the
 ;; implementation. All data is synthetic; no agent is started.
 (require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str] '[babashka.fs :as fs] '[clojure.edn :as edn])
@@ -465,6 +465,40 @@
                    (map (juxt :ticket :state :status :assignee) (:tickets (card-audit))))))
           (write-ticket! env "BOXP-1" "ready" "claude-opus" R2) (settle!)
           (is (= ["Ready"] (lanes-of "BOXP-1")) "a new revision is a new assignment"))))))
+
+;; A Backlog card of localllm-coder waits for its plan: the dispatch starts no run.
+(deftest e20-a-card-that-starts-no-run-is-not-followed
+  (started-env
+   (fn [env]
+     (write-ticket! env "BOXP-1" "backlog" "localllm-coder" R1) (settle!)
+     (is (= ["Backlog"] (lanes-of "BOXP-1")))
+     (dotimes [_ 5] (advance! 1800) (sweep!))
+     (is (= [["Backlog" R1]] (map (juxt :lane card-rev) (cards-of "BOXP-1"))))
+     (is (= ["backlog" "localllm-coder"] ((juxt :status :assignee) (ticket-frontmatter "BOXP-1"))))
+     (is (empty? @events))
+     (is (empty? (:following (card-audit))))))
+  (testing "a Backlog card of an agent starts a groom run, so it is followed"
+    (started-env
+     (fn [env]
+       (write-ticket! env "BOXP-1" "backlog" "claude-opus" R1) (settle!)
+       (is (= ["BOXP-1"] (map :ticket (:following (card-audit)))))
+       (advance! 1800) (sweep!)
+       (is (stopped? env "BOXP-1"))))))
+
+(deftest e21-a-conflict-copy-that-arrives-before-the-restore-stops-it
+  (started-env
+   (fn [env]
+     (write-ticket! env "BOXP-1" "ready" "claude-opus" R1)
+     (let [copy (fs/path (:vault env) "Tickets" "BOXP-1 (Conflicted copy).md")
+           due? #(and (= % :decided) (= :restore (get-in (read-card-recovery-state) [:missing "BOXP-1" :decision])))]
+       (with-redefs [card-recovery-checkpoint! (fn [p] (when (and (due? p) (not (fs/exists? copy))) (fs/copy (ticket-file env "BOXP-1") copy)))]
+         (settle!))
+       (is (fs/exists? copy))
+       (is (empty? (cards-of "BOXP-1")) "not restored")
+       (is (empty? @events))
+       (advance! 60) (sweep!)
+       (is (stopped? env "BOXP-1"))
+       (is (= 0 (notes env "BOXP-1" #"カード復元（")))))))
 
 (deftest archived-cards-are-not-missing
   (started-env
