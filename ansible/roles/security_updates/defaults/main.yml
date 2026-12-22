@@ -1,0 +1,25 @@
+---
+# BOXP-839: Ubuntu security updates on the control planes, one node per weekday.
+# Spec: Obsidian Projects/BOXP-1165/cp-security-updates-spec.md
+
+# false keeps the files in place but turns the periodic run off.
+security_updates_enabled: true
+
+# Node name -> weekday (Asia/Tokyo). No default for unknown nodes on purpose:
+# two control planes must never fall on the same day.
+security_updates_node: "{{ node_name | default(inventory_hostname) }}"
+security_updates_weekdays:
+  shanghai-1: Mon
+  shanghai-2: Wed
+  shanghai-3: Fri
+security_updates_refresh_time: "10:00"
+security_updates_install_time: "11:00"
+security_updates_timezone: Asia/Tokyo
+
+# The run is skipped unless every apiserver below is ready and this node has
+# at least this much MemAvailable (same floor as apply-ansible.yml).
+security_updates_apiserver_ips: "{{ security_updates_weekdays | map('extract', node_ips) | list }}"
+security_updates_min_available_mib: 600
+
+# false for image builds (chroot): write files only.
+security_updates_live: true

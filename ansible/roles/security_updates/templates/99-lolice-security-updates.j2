@@ -1,0 +1,22 @@
+// Managed by ansible role security_updates (BOXP-839)
+// Read after 02-armbian-periodic (which adds origin=Armbian) and
+// 50unattended-upgrades, so both lists are cleared before ours is set.
+#clear Unattended-Upgrade::Allowed-Origins;
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Ubuntu,codename=${distro_codename},label=Ubuntu,archive=${distro_codename}-security";
+};
+// Kernel, dtb, u-boot, bsp and firmware stay manual whatever the origin is.
+Unattended-Upgrade::Package-Blacklist {
+        "linux-";
+        "armbian-";
+};
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
+Unattended-Upgrade::SyslogEnable "true";
+
+// The weekday comes from the systemd timers, not from these intervals.
+APT::Periodic::Enable "{{ '1' if security_updates_enabled | bool else '0' }}";
+APT::Periodic::Update-Package-Lists "always";
+APT::Periodic::Download-Upgradeable-Packages "0";
+APT::Periodic::Unattended-Upgrade "always";

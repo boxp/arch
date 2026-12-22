@@ -1,0 +1,24 @@
+---
+# The Armbian defaults found on shanghai-1..3: periodic runs off, Armbian added
+# to the allowed origins.
+- name: Prepare
+  hosts: all
+  become: true
+  tasks:
+    - name: Install tools the gate and the checks use
+      ansible.builtin.apt:
+        name: [curl, python3-apt]
+        update_cache: true
+
+    - name: Put the Armbian apt defaults in place
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/02-armbian-periodic
+        mode: '0644'
+        content: |
+          APT::Periodic::Enable "0";
+          APT::Periodic::Update-Package-Lists "21";
+          APT::Periodic::Unattended-Upgrade "7";
+          Unattended-Upgrade::Origins-Pattern {
+                  "origin=${distro_id},codename=${distro_codename}";
+                  "origin=Armbian";
+          };
