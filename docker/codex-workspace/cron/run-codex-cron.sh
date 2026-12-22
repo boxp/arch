@@ -39,7 +39,9 @@ output_root="${CODEX_CRON_OUTPUT_ROOT:-${cron_root}/runs}"
 lock_root="${CODEX_CRON_LOCK_ROOT:-${cron_root}/locks}"
 runner="${CODEX_CRON_RUNNER:-codex}"
 job_dir="${output_root}/${job_id}"
-recovery="${CODEX_CRON_RECOVERY:-$(dirname "${BASH_SOURCE[0]}")/codex_cron_recovery.bb}"
+script_dir=.
+if [[ "${BASH_SOURCE[0]}" == */* ]]; then script_dir="${BASH_SOURCE[0]%/*}"; fi
+recovery="${CODEX_CRON_RECOVERY:-${script_dir}/codex_cron_recovery.bb}"
 
 mkdir -p "${job_dir}" "${lock_root}"
 
