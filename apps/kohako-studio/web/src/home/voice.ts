@@ -44,7 +44,12 @@ export function createVoicePlayer(deps: {
   createUrl(blob: Blob): string
   revokeUrl(url: string): void
   retryDelay?(): Promise<void>
-  mixer?: { enabled(): boolean; context(): Promise<AudioContext | null>; gain(): number }
+  mixer?: {
+    enabled(): boolean
+    context(): Promise<AudioContext | null>
+    gain(): number
+    tap?(node: AudioNode | null): void
+  }
   /** BOXP-1320: 端末で合成する声。Blob を返す約束を返せばそれを使い、null なら BFF の合成へ送る。 */
   synthesize?(text: string, signal: AbortSignal): Promise<Blob> | null
 }) {
@@ -220,6 +225,10 @@ export function createVoicePlayer(deps: {
             gain.gain.value = must(deps.mixer).gain()
             source.connect(gain)
             gain.connect(ctx.destination)
+            // BOXP-1364: 口の動き用の分岐（音量の手前）。失敗しても音はそのまま鳴らす。
+            try {
+              deps.mixer?.tap?.(source)
+            } catch {}
             source.onended = () => {
               if (current !== generation) return
               clearNodes()
@@ -231,6 +240,7 @@ export function createVoicePlayer(deps: {
             events.onSentence(group.first, group.text, decoded.duration)
           })
         } else {
+          deps.mixer?.tap?.(null)
           url = deps.createUrl(result.blob)
           audio.src = url
           await new Promise<void>((resolve, reject) => {
