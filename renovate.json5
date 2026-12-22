@@ -342,6 +342,17 @@
     // checksum を併置しているものは下の packageRules で automerge しない (版だけ上がる PR を
     // merge すると checksum 検証で build が止まるため、人が checksum を同じ PR で直す)。
     //
+    // BOXP-1379: 作業環境の aqua。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^docker/codex-workspace/Dockerfile$/"],
+      matchStrings: [
+        "ARG AQUA_VERSION=(?<currentValue>[0-9.]+)"
+      ],
+      depNameTemplate: "aquaproj/aqua",
+      datasourceTemplate: "github-releases",
+      extractVersionTemplate: "^v(?<version>.*)$"
+    },
     // pstack (BOXP-851): cursor/plugins に tag が無いので main の commit を git-refs で追う。
     // PR 作成までで自動 merge しない (下の packageRules)。
     {
@@ -558,6 +569,11 @@
     }
   },
   packageRules: [
+    // BOXP-1379: push 前ローカル検証の gitleaks は gitleaks-action の既定の版に合わせるので、単独では上げない。
+    {
+      matchFileNames: ["aqua/imports/gitleaks.yaml"],
+      enabled: false,
+    },
     // SD.Next supports Python 3.12 on noble; keep OS upgrades manual.
     // Digest updates within Ubuntu 24.04 remain enabled.
     {

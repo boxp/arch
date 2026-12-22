@@ -304,6 +304,7 @@
                     "Ticket contents:\n\n" (:text contents) "\n\n")
         review-contract (str "The codex review gate blocks only on P0/P1 findings; P2/P3/nit feedback is non-blocking and is not a reason to loop.\n"
                              "When repository changes are part of the work, create or update a GitHub PR before returning TASK_BOARD_RESULT: continue.\n"
+                             "Before every git push to boxp/arch or boxp/lolice, commit and run scripts/prepush-check when the worktree has it, and put the summary it prints last (### push 前ローカル検証) in the PR body; exit 3 is not a pass, never weaken a check to pass it, and still wait for CI (BOXP-1379 trial).\n"
                              "If you return TASK_BOARD_RESULT: continue, include either a GitHub PR URL or exactly one line TASK_BOARD_REVIEW_PR: none when no repository changes were made.\n"
                              (continuation-gate-prompt previous)
                              (lane-contract))]
