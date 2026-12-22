@@ -8,7 +8,7 @@ BOXP-858 の週次棚卸しは、新規・悪化を見つけると Backlog・担
   - 通知票を Ready・担当 `claude-opus` で作り、調査の完了条件を受入条件に書く。
   - 開いている通知票が Ready・In Progress なら、新着を必須 TODO として足す（TODO が残る間は完了にならない）。
   - Waiting・Blocked・Backlog の票は触らず、新着は別の Ready 票にする。同じ workflow の再悪化だけは、Waiting・Blocked の元の票へ TODO を足す。
-  - 状態を保存する前に落ちても、票にある「workflow と週」の行を見て二重にしない。
+  - 状態を保存する前に落ちても、票にある「workflow・区分（PR か PR 以外か）・週」の行を見て二重にしない。
 - `tests/codex-workspace/ci-inventory-test.bb`: 仕様の表から期待値を決めたテスト。一時 vault で本物の起票コマンド・TODO コマンド・runner の候補選びも通す。
 
 変えないもの: 測り方・しきい値・知らせる条件・GitHub の読み取り専用・cron の時刻・CI の定義・他の定期票。

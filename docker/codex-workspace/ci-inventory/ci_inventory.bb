@@ -297,15 +297,17 @@
          {:id id :status (field "status") :assignee (field "assignee") :lines (str/split-lines head)})
        (sort-by #(- (parse-long (subs (:id %) 5))))))
 
+(def other-mark "Marks a line about the runs that are not PR runs." "（PR 以外）")
 (defn destination
   "R11: :skip, the id of the notice that gets a TODO, or :new."
   [notices week row]
   (let [named (re-pattern (str "(?<![\\w./-])" (java.util.regex.Pattern/quote (short-key row)) "（"))
         lines (fn [n] (filter #(re-find named %) (:lines n)))
+        same-class? #(= (= :other (:class row)) (str/includes? % (str (short-key row) other-mark)))
         first-id (fn [pred] (:id (first (filter pred notices))))]
     (cond
       ;; An unfinished TODO on a finished notice is one that landed too late: nobody will do it.
-      (some (fn [n] (some #(and (str/includes? % (str week " の週"))
+      (some (fn [n] (some #(and (str/includes? % (str week " の週")) (same-class? %)
                                 (not (and (= "done" (:status n)) (str/starts-with? % "- [ ] TD-")))) (lines n))) notices) :skip
       :else (or (first-id #(and (#{"ready" "in-progress" "waiting" "blocked"} (:status %)) (seq (lines %))))
                 (first-id #(and (#{"ready" "in-progress"} (:status %)) (not (#{nil "boxp"} (:assignee %)))))
@@ -398,9 +400,9 @@
   (when-let [m (get told (pr-str (:key row)))] (not (and (>= (:median row) (* 1.25 m)) (>= (:median row) (+ m 60))))))
 
 (defn notice-line
-  "One line: the workflow and the week in it are what `destination` looks for."
+  "One line: the workflow, the class and the week in it are what `destination` looks for."
   [week r]
-  (-> (str (short-key r) "（" (:name r) "）: " (trend-ja (:trend r)) "、中央値 " (mins (:median r)) " 分"
+  (-> (str (short-key r) (when (= :other (:class r)) other-mark) "（" (:name r) "）: " (trend-ja (:trend r)) "、中央値 " (mins (:median r)) " 分"
            (when (:base r) (str "（前 4 週の基準 " (mins (:base r)) " 分）")) "、律速 job " (or (:bottleneck r) "不明")
            (when (= :pr (:class r)) (str "、PR を待たせた commit " (:blocks r) " 件・余分に待った中央値 " (mins (:gap r)) " 分"))
            "、実行 https://github.com/" owner "/" (:repo r) "/actions/runs/" (:typical-run r)

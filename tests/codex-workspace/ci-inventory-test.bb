@@ -273,6 +273,26 @@
       (is (= [["add" "BOXP-50"] ["add" "BOXP-50"]] (went w)))
       (is (= 1 (count (re-seq #"TD-01" (slurp (ticket-file w 50)))))))))
 
+(deftest pr-runs-and-other-runs-of-one-workflow-are-told-apart
+  ;; An Ansible workflow can be told for both. Cut off between the two, the other one is still told.
+  (let [ansible {:name "Plan Ansible"}
+        both (fn [day m] (concat (pr-runs day [m m m] 3 2 ansible) (map #(merge % ansible) (repeatedly 3 #(run day m)))))
+        data (into {week (both week 28)} (map (fn [d] [d (both d 12)]) weeks-before))
+        marked (str/replace (line-of "slow.yml" week) "slow.yml（" "slow.yml（PR 以外）（")
+        others (fn [w] (mapv #(str/includes? (second (drop-while (complement #{"--text"}) %)) "slow.yml（PR 以外）（") (calls w)))]
+    (doseq [[label line expected] [["pr-told" (line-of "slow.yml" week) [true]] ["other-told" marked [false]]
+                                   ["both-told" (str (line-of "slow.yml" week) "\n" marked) []]]]
+      (testing label
+        (let [w (world label)]
+          (notice! w 50 "in-progress" "claude-opus" line)
+          (tick! w monday data)
+          (is (= expected (others w))))))
+    (testing "the lines this script writes itself are recognised"
+      (let [w (world "both-new")]
+        (tick! w monday data) (fs/delete (str (:state w) "/state.edn")) (tick! w "2026-12-21T06:25:00Z" data)
+        (is (= [["create"]] (went w)))
+        (is (= 2 (count (re-seq #"(?m)^- arch/slow\.yml（" (last (first (calls w)))))))))))
+
 (deftest nothing-to-tell-makes-no-ticket
   (let [w (world "quiet")] (tick! w monday (history 8 8)) (is (empty? (calls w)))))
 
