@@ -4,9 +4,10 @@
 ;; 限定認証ページ (codex-auth.b0xp.io)。
 ;;
 ;; 守ること:
-;; - 起動できるのは固定のログインコマンド 4 つだけ（汎用シェルや任意コマンドは起動しない）。
+;; - 端末に接続できるのは固定のログインコマンド 4 つだけ（汎用シェルや任意コマンドは起動しない）。
 ;;   Antigravity: 対話 `agy`（login 専用 subcommand が無いため）/ Claude: `claude auth login
 ;;   --claudeai` / Codex: `codex login --device-auth` / Grok (BOXP-735, BOXP-1364): `grok login --device-auth`。
+;; - 動画用の公式 /privacy は非公開の端末で状態確認または明示した Opt in のみを行う。
 ;; - Grok は専用の資格情報領域（X 用 .grok-x-read、動画用 .grok-video、各 0700）を HOME/GROK_HOME として起動し、
 ;;   他 CLI の資格情報の場所や既定の ~/.grok とは混ぜない。
 ;; - 全リクエスト (WebSocket upgrade を含む) で Cloudflare Access JWT の署名・aud・iss・期限と
@@ -57,6 +58,7 @@
    :task-board-root (env "CODEX_TASK_BOARD_ROOT" "/home/boxp/.codex-task-board")
    :static-dir (env "CODEX_AUTH_GATEWAY_STATIC_DIR"
                     (str (fs/path (fs/parent (fs/canonicalize *file*)) "static")))
+   :privacy-script (str (fs/path (fs/parent (fs/canonicalize *file*)) "grok_privacy.py"))
    :auth-module (env "CODEX_AUTH_GATEWAY_AUTH_MODULE"
                      "/opt/codex-workspace/task-board/agent_auth_expiry.bb")})
 
@@ -420,6 +422,34 @@
         (when-let [s @session]
           (when (:channels s) (swap! (:channels s) disj ch))))})))
 
+(def video-spec (get @commands "grok-video"))
+
+;; Reserve the login slot without publishing a PTY or accepting WebSocket input.
+(defn privacy-response [req cfg]
+  (let [action (get {"read" "read" "confirm-opt-in" "opt-in"}
+                    (get-in req [:headers "x-privacy-action"]))
+        slot {:privacy true}]
+    (cond
+      (not (same-origin? req cfg)) (respond 403 "forbidden")
+      (nil? action) (respond 400 "invalid action")
+      (not (compare-and-set! session nil slot)) (respond 409 "busy")
+      :else
+      (try
+        (let [spec video-spec
+              _ (when-not (:private-home spec) (throw (ex-info "unavailable" {})))
+              proc (p/process {:cmd ["/usr/bin/python3" "-I" (:privacy-script cfg) action]
+                               :dir (session-dir spec cfg)
+                               :env (session-env spec cfg (into {} (System/getenv)))
+                               :out :string :err (java.io.File. "/dev/null")})
+              result (deref proc 40000 nil)
+              state (get {"in\n" "in" "out\n" "out"} (:out result))]
+          (when-not result (p/destroy-tree proc))
+          (if (and (= 0 (:exit result)) state)
+            (json-response 200 {:state state})
+            (respond 503 "unknown")))
+        (catch Exception _ (respond 503 "unknown"))
+        (finally (compare-and-set! session slot nil))))))
+
 (defn handler [cfg]
   (fn [req]
     (let [uri (:uri req) method (:request-method req)]
@@ -427,6 +457,7 @@
         (= uri "/healthz") (respond 200 "ok")
         (not (config-ready? cfg)) (respond 503 "not configured")
         (nil? (authenticated-email req cfg)) (respond 403 "forbidden")
+        (and (= method :post) (= uri "/api/grok-video/privacy")) (privacy-response req cfg)
         (= uri "/ws")
         (if (and (:websocket? req) (same-origin? req cfg)) (ws-handler req cfg) (respond 403 "forbidden"))
         (and (= method :get) (= uri "/api/status")) (json-response 200 (auth-status cfg))
