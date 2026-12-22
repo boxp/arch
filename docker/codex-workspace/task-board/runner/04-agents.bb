@@ -1227,6 +1227,8 @@
                (str "Antigravity CLI run ended with status " (:status result) ": " (:error result)))]
     (str response (when note (str (when-not (str/blank? response) "\n\n") "[task-board runner] " note "\n")))))
 
+(declare finish-scratch!)
+
 (defn run-agent! [ticket-id action lane agent lock]
   (let [run (:run-id lock)
         dir (run-dir ticket-id run)
@@ -1336,6 +1338,8 @@
                                                           "CODEX_TASK_BOARD_RUN_ID" run
                                                           ;; BOXP-826: the helpers refuse an assignee change of this ticket from its own run.
                                                           "CODEX_TASK_BOARD_TICKET" ticket-id
+                                                          ;; BOXP-1387: empty when the run has no scratch.
+                                                          "CODEX_TASK_BOARD_SCRATCH_DIR" (or (:scratch-dir workspace) "")
                                                           "TASK_BOARD_DELEGATION_EVIDENCE" evidence-path
                                                           "TASK_BOARD_DELEGATION_ADD_DIRS" (json/generate-string
                                                                                            (vec (cons (vault) (workspace-add-dirs workspace))))}}
@@ -1371,7 +1375,8 @@
                                                      (unregister-agent-process! run)
                                                      (when tail (deref tail 10000 nil))
                                                      (when (:ghq-worktrees workspace)
-                                                       (register-ghq-worktrees! ticket-id run))))
+                                                       (register-ghq-worktrees! ticket-id run))
+                                                     (finish-scratch! ticket-id run (:scratch-dir workspace))))
           _ (when (and todo-hooks? (claude-assignee? agent))
               (try (fs/delete-if-exists hooks-alias) (catch Exception _ nil)))
           pump-summary (when tail (await-claude-pump! tail pump-summary-atom 0 120000))
