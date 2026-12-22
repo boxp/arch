@@ -20,6 +20,7 @@ on:
       - docker/codex-workspace/auth-gateway/**
       - .github/workflows/schedule-infra-diagram-refresh.yml
       - docker/hermes-agent/skills/obsidian-task-board/**
+      - docker/hermes-agent/recurring-events/**
       - tests/codex-workspace/**
       - tests/ai-observability/test_agent_auth_expiry.bb
       - tests/harness-eval/**
@@ -45,6 +46,7 @@ on:
       - docker/codex-workspace/auth-gateway/**
       - .github/workflows/schedule-infra-diagram-refresh.yml
       - docker/hermes-agent/skills/obsidian-task-board/**
+      - docker/hermes-agent/recurring-events/**
       - tests/codex-workspace/**
       - tests/ai-observability/test_agent_auth_expiry.bb
       - tests/harness-eval/**

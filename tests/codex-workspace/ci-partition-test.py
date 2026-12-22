@@ -108,6 +108,7 @@ class PartitionTest(unittest.TestCase):
             'bb docker/codex-workspace/novel-board/novel_board_runner.bb test',
             'tests/codex-workspace/novel-board-runner-test.sh',
             'tests/codex-workspace/recurring-events-test.sh',
+            'bb tests/codex-workspace/recurring-events-assign-test.bb',
             'bb tests/codex-workspace/infra-diagram-refresh-test.bb',
             'bb tests/codex-workspace/site-refresh-test.bb',
             'bb tests/codex-workspace/auth-gateway-test.bb',
