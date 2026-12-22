@@ -122,4 +122,27 @@ jobs:
                   (is (= 1 (:exit e))) (is (= {:bad "fail" :good "pass"} (into {} (map (fn [c] [(keyword (:id c)) (:status c)]) (:checks e)))))
                   (is (= "topic" (:branch e))) (is (re-matches #"[0-9a-f]{40}" (:head e))))))
 
+(deftest image-shim
+  ;; 偽の aqua は本物（2.66.1 で確認）と同じく、設定に無い道具を PATH から探す。
+  (let [d (str (fs/create-temp-dir)) bin (str (fs/create-dirs (fs/path d "bin")))
+        shim (str (fs/canonicalize (fs/path (fs/parent *file*) "../../docker/codex-workspace/aqua-shim.sh")))
+        put (fn [path body] (spit path body) (fs/set-posix-file-permissions path "rwxr-xr-x"))
+        call (fn [tool] (p/shell {:out :string :err :string :in "" :continue true
+                                  :extra-env {"PATH" (str bin ":" (System/getenv "PATH")) "D" d}}
+                                 "timeout" "10" (str bin "/" tool) "a b"))]
+    (put (str bin "/aqua") "#!/usr/bin/env bash
+if [ \"$1\" = exec ]; then shift; fi
+shift
+t=\"$1\"; shift
+p=\"$D/pkg/$t\"; [ -x \"$p\" ] || p=\"$(command -v \"$t\")\"
+if [ $# -eq 0 ]; then echo \"$p\"; else exec \"$p\" \"$@\"; fi
+")
+    (fs/create-dirs (fs/path d "pkg"))
+    (put (str d "/pkg/yq") "#!/usr/bin/env bash\necho \"real:$1\"\n")
+    (doseq [t ["yq" "shfmt"]] (fs/create-sym-link (fs/path bin t) shim))
+    (try
+      (testing "設定にある道具は引数ごと渡す" (let [r (call "yq")] (is (= 0 (:exit r))) (is (= "real:a b\n" (:out r)))))
+      (testing "E16" (let [r (call "shfmt")] (is (= 127 (:exit r))) (is (str/includes? (:err r) "shfmt"))))
+      (finally (fs/delete-tree d)))))
+
 (let [{:keys [fail error]} (run-tests)] (System/exit (if (zero? (+ fail error)) 0 1)))
