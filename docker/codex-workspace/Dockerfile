@@ -231,6 +231,9 @@ COPY qwen-eval/ /opt/codex-workspace/qwen-eval/
 COPY novel-board/ /opt/codex-workspace/novel-board/
 COPY recurring-events/ /opt/codex-workspace/recurring-events/
 COPY model-catalog.edn /opt/codex-workspace/model-catalog.edn
+COPY novel-model-overrides.edn /opt/codex-workspace/novel-model-overrides.edn
+RUN bb -e '(let [read-edn (comp clojure.edn/read-string slurp)] (prn (update (read-edn "/opt/codex-workspace/model-catalog.edn") :roles merge (read-edn "/opt/codex-workspace/novel-model-overrides.edn"))))' > /opt/codex-workspace/novel-model-catalog.edn
+ENV CODEX_NOVEL_BOARD_MODEL_CATALOG=/opt/codex-workspace/novel-model-catalog.edn
 COPY model-updates/ /opt/codex-workspace/model-updates/
 COPY infra-diagram-refresh/ /opt/codex-workspace/infra-diagram-refresh/
 COPY site-refresh/ /opt/codex-workspace/site-refresh/

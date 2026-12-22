@@ -1,12 +1,14 @@
 # Claude モデルの自動追従 (BOXP-487)
 
-Task Board と Novel Board の Claude 担当 (`claude-fable` / `claude-opus` / `claude-sonnet`) が使う model ID を、
+Task Board の Claude 担当 (`claude-fable` / `claude-opus` / `claude-sonnet`) が使う model ID を、
 同じ family の正式版へ追従させる仕組みです。差分が無い日は LLM を呼びません。
 
 ## 正本
 
 - `docker/codex-workspace/model-catalog.edn` (image では `/opt/codex-workspace/model-catalog.edn`):
-  role ごとの `:model` (現 pin)、`:previous` (旧正常版)、`:min-cli`、`:source`、`:verified-at`、`:history`。
+  role ごとの `:model` (現 pin)、`:previous` (旧正常版)、`:min-cli`、`:source`、`:verified-at`、`:history`。日次 check と pin の対象です。
+- Novel Board は image のビルド時に同じ catalog に `novel-model-overrides.edn` を重ね、生成した `novel-model-catalog.edn` を `CODEX_NOVEL_BOARD_MODEL_CATALOG` で指定します。Opus と Sonnet は 5.5 を維持し、Fable は引き続き共通です。
+- hold の state は両 Board で共有しますが、Novel Board ではその catalog の `:model` または `:previous` と一致する hold だけを適用します。
 - 両 runner は run 開始時に一度だけ model を解決し、起動引数の `--model` と run summary の
   `:model` / `:model-source` (`:catalog` / `:hold` / `:builtin`) に固定します。実行中の run は差し替えません。
 - catalog が読めない、または role の model が `claude-<family>-<major>-<minor>` でない場合は runner 内蔵の既定値を使います。
