@@ -1,0 +1,35 @@
+---
+- name: Converge
+  hosts: all
+  become: true
+  vars:
+    node_name: shanghai-1
+    node_ips:
+      shanghai-1: "192.168.10.102"
+      shanghai-2: "192.168.10.103"
+      shanghai-3: "192.168.10.104"
+  tasks:
+    - name: U7 refuse a node without a weekday
+      vars:
+        security_updates_node: shanghai-9
+      block:
+        - name: Apply to an unknown node
+          ansible.builtin.include_role:
+            name: ../../../../security_updates
+        - name: Remember that it was accepted
+          ansible.builtin.set_fact:
+            unknown_node_accepted: true
+      rescue:
+        - name: Remember which task refused it
+          ansible.builtin.set_fact:
+            unknown_node_refused_by: "{{ ansible_failed_task.name }}"
+
+    - name: U7 it was refused by the first task, before any change
+      ansible.builtin.assert:
+        that:
+          - unknown_node_accepted is not defined
+          - unknown_node_refused_by is search('Require a weekday')
+
+    - name: Apply to shanghai-1
+      ansible.builtin.include_role:
+        name: ../../../../security_updates

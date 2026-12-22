@@ -1,0 +1,114 @@
+---
+# Expected values come from Obsidian Projects/BOXP-1165/cp-security-updates-spec.md section 2.
+- name: Verify
+  hosts: all
+  become: true
+  gather_facts: true
+  tasks:
+    - name: U1 read the origins unattended-upgrades really allows
+      ansible.builtin.command: unattended-upgrade --dry-run --verbose
+      register: dry_run
+      changed_when: false
+
+    - name: U1 read the pattern list
+      ansible.builtin.shell: >-
+        apt-config dump | grep -E
+        '^Unattended-Upgrade::(Allowed-Origins|Origins-Pattern)::'
+      register: origins
+      changed_when: false
+
+    - name: U1 only noble-security is allowed
+      ansible.builtin.assert:
+        that:
+          - origins.stdout_lines | length == 1
+          - "'label=Ubuntu,archive=${distro_codename}-security' in origins.stdout"
+          - >-
+            'Allowed origins are: origin=Ubuntu,codename=noble,label=Ubuntu,archive=noble-security'
+            in (dry_run.stdout + dry_run.stderr)
+          - "'Armbian' not in (dry_run.stdout + dry_run.stderr)"
+
+    - name: U2 read the effective apt settings
+      ansible.builtin.command: apt-config dump
+      register: apt_config
+      changed_when: false
+
+    - name: U2 periodic run on, reboot off, kernel packages excluded
+      ansible.builtin.assert:
+        that:
+          - "'APT::Periodic::Enable \"1\";' in apt_config.stdout_lines"
+          - "'Unattended-Upgrade::Automatic-Reboot \"false\";' in apt_config.stdout_lines"
+          - "'Unattended-Upgrade::Package-Blacklist:: \"linux-\";' in apt_config.stdout_lines"
+          - "'Unattended-Upgrade::Package-Blacklist:: \"armbian-\";' in apt_config.stdout_lines"
+
+    - name: U3 read the loaded timers
+      ansible.builtin.command: >-
+        systemctl show {{ item.timer }}
+        --property=TimersCalendar,Persistent,RandomizedDelayUSec,ActiveState
+      loop:
+        - {timer: apt-daily.timer, calendar: "Mon *-*-* 10:00:00 Asia/Tokyo"}
+        - {timer: apt-daily-upgrade.timer, calendar: "Mon *-*-* 11:00:00 Asia/Tokyo"}
+      register: timers
+      changed_when: false
+
+    - name: U3 one weekday only, no catch-up
+      ansible.builtin.assert:
+        that:
+          - item.stdout | regex_findall('OnCalendar=') | length == 1
+          - ("OnCalendar=" ~ item.item.calendar) in item.stdout
+          - "'Persistent=no' in item.stdout_lines"
+          - "'ActiveState=active' in item.stdout_lines"
+      loop: "{{ timers.results }}"
+      loop_control:
+        label: "{{ item.item.timer }}"
+
+    - name: U3 the three control planes use different weekdays
+      ansible.builtin.include_vars:
+        file: ../../defaults/main.yml
+        name: role_defaults
+
+    - name: U3 compare with the spec
+      ansible.builtin.assert:
+        that:
+          - role_defaults.security_updates_weekdays == expected
+      vars:
+        expected: {shanghai-1: Mon, shanghai-2: Wed, shanghai-3: Fri}
+
+    - name: The gate runs before the install service
+      ansible.builtin.command: systemctl show apt-daily-upgrade.service --property=ExecCondition
+      register: gate_wiring
+      changed_when: false
+      failed_when: "'/usr/local/sbin/lolice-security-update-gate' not in gate_wiring.stdout"
+
+    - name: Create the fake curl directory
+      ansible.builtin.file:
+        path: /opt/fake
+        state: directory
+        mode: '0755'
+
+    - name: Fake apiservers, DOWN names the broken one
+      ansible.builtin.copy:
+        dest: /opt/fake/curl
+        mode: '0755'
+        content: |
+          #!/bin/bash
+          for url in "$@"; do :; done
+          if [ "$url" = "https://$DOWN:6443/readyz" ]; then echo "etcd failed"; else printf ok; fi
+
+    - name: U4-U6 run the gate
+      ansible.builtin.shell: |
+        printf 'MemTotal: 4013000 kB\nMemAvailable: %s kB\n' "$KIB" > /opt/fake/meminfo
+        /usr/local/sbin/lolice-security-update-gate /opt/fake/meminfo
+      environment:
+        PATH: "/opt/fake:/usr/sbin:/usr/bin:/sbin:/bin"
+        DOWN: "{{ item.down }}"
+        KIB: "{{ item.mib * 1024 }}"
+      register: gate
+      changed_when: false
+      failed_when: gate.rc != item.rc
+      loop:
+        - {case: U4, down: none, mib: 996, rc: 0}
+        - {case: U5 first, down: 192.168.10.102, mib: 996, rc: 1}
+        - {case: U5 second, down: 192.168.10.103, mib: 996, rc: 1}
+        - {case: U5 third, down: 192.168.10.104, mib: 996, rc: 1}
+        - {case: U6 below, down: none, mib: 599, rc: 1}
+        - {case: U6 floor, down: none, mib: 600, rc: 0}
