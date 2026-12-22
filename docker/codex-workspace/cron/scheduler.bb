@@ -73,11 +73,29 @@
   (java.time.ZonedDateTime/now
    (java.time.ZoneId/of (or (:time-zone job) "Etc/UTC"))))
 
+(def runner (str (fs/parent *file*) "/run-codex-cron.sh"))
+
 (defn fire! [job]
   (let [id (:id job)]
     (println (str "codex cron firing " id))
-    (p/process ["/opt/codex-workspace/cron/run-codex-cron.sh" id]
-               {:out :inherit :err :inherit})))
+    (p/process ["bash" runner id]
+               {:out :inherit :err :inherit :extra-env {"CODEX_CRON_TRIGGER" "schedule"}})))
+
+(defn remove-legacy-locks!
+  "flock に替える前の lock ディレクトリ (locks/<job>.lock) の残りを消す。空でなければ触らない。"
+  []
+  (doseq [dir (fs/glob (lib/locks-dir) "*.lock")
+          :when (and (fs/directory? dir) (empty? (fs/list-dir dir)))]
+    (println (str "removing legacy codex cron lock " dir))
+    (fs/delete dir)))
+
+(defn recover!
+  "起動時に 1 回、中断された run の記録と許可された再実行を job ごとに始める (BOXP-1228)。
+  この container の process は前の終了で全て消えている。job の lock は run-codex-cron.sh が取る。"
+  []
+  (doseq [job (lib/jobs)
+          :when (true? (:enabled job))]
+    (p/process ["bash" runner "--recover" (:id job)] {:out :inherit :err :inherit})))
 
 (defn tick! []
   (let [state (state)]
@@ -102,6 +120,12 @@
 (defn -main []
   (lib/ensure-root!)
   (println (str "codex cron scheduler started, registry=" (lib/registry-path)))
+  (doseq [step [remove-legacy-locks! recover!]]
+    (try
+      (step)
+      (catch Exception e
+        (binding [*out* *err*]
+          (println (str "codex cron scheduler recovery failed: " (.getMessage e)))))))
   (loop []
     (try
       (tick!)

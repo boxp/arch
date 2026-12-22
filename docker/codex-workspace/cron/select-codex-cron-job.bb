@@ -26,4 +26,5 @@
     (lib/emit "CODEX_CRON_MODEL" (:model job))
     (lib/emit "CODEX_CRON_PROFILE" (:profile job))
     (lib/emit "CODEX_CRON_BYPASS_APPROVALS" (str (get job :bypass-approvals true)))
-    (lib/emit "CODEX_CRON_EXTRA_ARGS" (:extra-args job))))
+    (lib/emit "CODEX_CRON_EXTRA_ARGS" (:extra-args job))
+    (lib/emit "CODEX_CRON_RETRY_WITHIN_MINUTES" (:retry-interrupted-within-minutes job))))
