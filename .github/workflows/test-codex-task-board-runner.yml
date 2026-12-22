@@ -133,6 +133,7 @@ jobs:
           time bb tests/codex-workspace/infra-diagram-refresh-test.bb
           time bb tests/codex-workspace/site-refresh-test.bb
           time bb tests/codex-workspace/ci-inventory-test.bb
+          time bb tests/codex-workspace/task-board-resume-storage-test.bb
           time bb tests/codex-workspace/kohako-telop-relay-test.bb
           time bb tests/codex-workspace/kohako-talk-relay-test.bb
           time bb tests/codex-workspace/autonomy-policy-test.bb

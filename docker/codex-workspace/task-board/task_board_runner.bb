@@ -25,6 +25,7 @@
                 "10-prune-loop.bb"
                 "11-self-tests.bb"
                 "12-shutdown-home.bb"
+                "13-resume-storage.bb"
                 "14-card-recovery.bb"
   ]]
     (load-file (str (fs/path dir part)))))
