@@ -27,12 +27,12 @@
     <summary>Grok Build（動画用） · プライバシー設定 /privacy</summary>
     <p>ログイン済みなら、ここから公式 CLI の設定を確認できます。ログインし直す必要はありません。</p>
     <p><b>Opt in</b> にすると、提供元がコーディング関連の入力、処理の記録、利用指標を保持し、モデルの学習やデバッグに使えるようになります。動画用にログイン情報を分けても、設定が動画だけに限定される保証はありません。同じアカウントでの他の利用にも影響する可能性があります。</p>
-    <p><b>Opt out</b> はこの利用に同意しない設定です。利用回数などの簡単な指標は収集される場合があります。</p>
+    <p><b>Opt out</b> は今後の保持・学習利用への同意を取り消します。過去のデータの削除は保証されません。専用の保存先がない場合、動画生成が制限されることがあります。利用回数などの簡単な指標は収集される場合があります。</p>
     <button id="privacy-read">現在の設定を確認</button>
     <p id="privacy-result" role="status">未確認</p>
     <div id="privacy-choice" hidden>
-      <label><input type="checkbox" id="privacy-consent" autocomplete="off"> 同じアカウントへの影響を理解し、保持・学習利用に同意します</label>
-      <button id="privacy-save" class="danger" disabled>Opt in に変更して再確認</button>
+      <label><input type="checkbox" id="privacy-consent" autocomplete="off"> <span id="privacy-impact"></span></label>
+      <button id="privacy-save" class="danger" disabled>変更して再確認</button>
     </div>
     <p class="note">この操作で画像の送信や動画生成は始まりません。変更後は「現在の設定を確認」で再確認できます。</p>
   </details>

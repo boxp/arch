@@ -175,24 +175,31 @@
                :headers {"cf-access-jwt-assertion" (token good) "origin" (:public-origin cfg)
                          "x-privacy-action" "read"}}
             change (assoc-in r [:headers "x-privacy-action"] "confirm-opt-in")
+            revert (assoc-in r [:headers "x-privacy-action"] "confirm-opt-out")
             html (slurp (fs/file (:static-dir cfg) "index.html"))]
-        (is (every? #(str/includes? html %) ["/privacy" "保持" "学習" "アカウント" "Opt in"]))
+        (is (every? #(str/includes? html %) ["/privacy" "保持" "学習" "アカウント" "Opt in" "Opt out" "削除" "動画生成が制限"]))
         (fs/create-dirs video)
         (spit script (str "import sys,os\n"
                           "assert os.getcwd()==os.environ['HOME']==os.environ['GROK_HOME']\n"
                           "assert os.environ['GROK_TELEMETRY_ENABLED']=='false'\n"
                           "open('calls','a').write(sys.argv[1]+'\\n')\n"
-                          "print({'read':'out','opt-in':'in'}[sys.argv[1]])\n"))
+                          "print({'read':'out','opt-in':'in','opt-out':'out'}[sys.argv[1]])\n"))
         (is (= 403 (:status (h (update change :headers dissoc "cf-access-jwt-assertion")))))
         (is (= 403 (:status (h (assoc-in change [:headers "origin"] "https://evil.example")))))
         (is (= 404 (:status (h (assoc change :request-method :get)))))
         (is (= 400 (:status (h (assoc-in change [:headers "x-privacy-action"] "opt-in")))))
         (reset! ag/session {:provider "codex"})
         (try (is (= 409 (:status (h change)))) (finally (reset! ag/session nil)))
+        (is (= 403 (:status (h (update revert :headers dissoc "cf-access-jwt-assertion")))))
+        (is (= 403 (:status (h (assoc-in revert [:headers "origin"] "https://evil.example")))))
+        (is (= 400 (:status (h (assoc-in revert [:headers "x-privacy-action"] "opt-out")))))
         (is (not (fs/exists? calls)))
         (is (= "{\"state\":\"out\"}" (:body (h r))))
         (is (= "{\"state\":\"in\"}" (:body (h change))))
-        (is (= "read\nopt-in\n" (when (fs/exists? calls) (slurp (str calls)))))
+        (is (= "{\"state\":\"out\"}" (:body (h revert))))
+        (is (= "read\nopt-in\nopt-out\n" (when (fs/exists? calls) (slurp (str calls)))))
+        (spit script "print('in')\n")
+        (is (= 503 (:status (h revert))))
         (spit script "print('unexpected output')\n")
         (is (= 503 (:status (h r))))
         (is (nil? @ag/session))))))
