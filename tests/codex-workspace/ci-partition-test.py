@@ -111,6 +111,7 @@ class PartitionTest(unittest.TestCase):
             'bb tests/codex-workspace/recurring-events-assign-test.bb',
             'bb tests/codex-workspace/infra-diagram-refresh-test.bb',
             'bb tests/codex-workspace/site-refresh-test.bb',
+            'bb tests/codex-workspace/ci-inventory-test.bb',
             'bb tests/codex-workspace/auth-gateway-test.bb',
             'bb docker/codex-workspace/task-board/test/langfuse_exporter_test.bb',
             'bb tests/codex-workspace/autonomy-policy-test.bb',
