@@ -183,18 +183,43 @@
 (defn dedupe-window-seconds []
   (env-long "CODEX_TASK_BOARD_EVENT_DEDUPE_SECONDS" "900"))
 
-(defn recent-duplicate
-  "An event for the same ticket and target status created inside the dedupe
-  window. Runner-recorded and board-diff events for the same transition
-  collapse into one wake-up."
-  [ticket-id to-status]
-  (let [window (dedupe-window-seconds)]
-    (first (filter (fn [e]
-                     (and (not= "task-board.morning-digest" (:event-type e))
-                          (= ticket-id (:ticket-id e))
-                          (= to-status (:to-status e))
-                          (< (seconds-since (:created-at e)) window)))
-                   (all-events)))))
+(defn ticket-run-epoch [ticket-id]
+  ;; claim-run-start! replaces this before the run, so both observers
+  ;; can identify the stop even if Notes change or the diff wins the race.
+  (let [path (ticket-path ticket-id)]
+    (when (fs/exists? path)
+      (let [frontmatter (second (str/split (slurp path) #"(?m)^---[ \t]*\r?$" 3))]
+        (second (re-find #"(?m)^run_epoch:[ \t]*([^\s]+)[ \t]*\r?$" (or frontmatter "")))))))
+
+(defn duplicate-event? [event existing]
+  (and (not= "task-board.morning-digest" (:event-type existing))
+       (= (:ticket-id event) (:ticket-id existing))
+       (= (:to-status event) (:to-status existing))
+       (let [blocked? (= "blocked" (:to-status event))]
+         (cond
+           (and blocked? (:run-id event) (:run-id existing))
+           (= (:run-id event) (:run-id existing))
+
+           (and blocked? (:run-epoch event) (:run-epoch existing))
+           (= (:run-epoch event) (:run-epoch existing))
+
+           ;; Legacy events, manual changes without an epoch, Done and
+           ;; the explicit Waiting fallback keep the original window.
+           :else (< (seconds-since (:created-at existing)) (dedupe-window-seconds))))))
+
+(def event-record-mutex (Object.))
+
+(defn with-event-record-lock [f]
+  (locking event-record-mutex
+    (fs/create-dirs (outbox-dir))
+    (with-open [channel (java.nio.channels.FileChannel/open
+                         (fs/path (outbox-dir) "record.lock")
+                         (into-array java.nio.file.OpenOption
+                                     [java.nio.file.StandardOpenOption/CREATE
+                                      java.nio.file.StandardOpenOption/WRITE]))]
+      ;; Closing the channel releases the lock. CI Babashka cannot close FileLock directly.
+      (.lock channel)
+      (f))))
 
 (defn build-event [{:keys [event-id ticket-id run-id from-status to-status result source]}]
   {:schema-version schema-version
@@ -207,26 +232,38 @@
    :result result
    :source source
    :revision (ticket-revision ticket-id)
+   :run-epoch (when (= "blocked" to-status) (ticket-run-epoch ticket-id))
    :created-at (now-str)
    :status :pending
    :attempts 0
    :redeliveries 0})
 
-(defn record-event!
+(defn record-event-in-lock!
   "Persist an event unless the status is not a trigger or a duplicate exists.
   Returns the written path, or nil when nothing was recorded."
   [{:keys [ticket-id to-status] :as spec}]
-  (when (contains? trigger-statuses to-status)
-    (if-let [dup (recent-duplicate ticket-id to-status)]
-      (do (log! (str "skip duplicate event for " ticket-id " -> " to-status
-                     " (existing " (:event-id dup) ")"))
+  (let [event (build-event spec)
+        alias-dir (str (fs/path (outbox-dir) "record-aliases"))
+        alias-path (fs/path alias-dir (str (:event-id event) ".edn"))
+        alias (when (and (= to-status "blocked") (:run-id event) (fs/exists? alias-path))
+                (read-event alias-path))]
+    (if-let [dup (or alias (first (filter #(duplicate-event? event %) (all-events))))]
+      (do (when (and (= to-status "blocked") (:run-id event) (not (:run-id dup)) (nil? alias))
+            ;; When the diff won, remember the runner ID for retries even
+            ;; after the ticket moves on to another epoch.
+            (write-event! alias-dir {:event-id (:event-id event) :duplicate-of (:event-id dup)}))
+          (log! (str "skip duplicate event for " ticket-id " -> " to-status
+                     " (existing " (or (:duplicate-of dup) (:event-id dup)) ")"))
           nil)
-      (let [event (build-event spec)
-            path (write-event! (pending-dir) event)]
+      (let [path (write-event! (pending-dir) event)]
         (log! (str "recorded " (:event-type event) " " (:event-id event)
                    " ticket=" ticket-id " " (:from-status event) "->" to-status
                    " source=" (:source event)))
         path))))
+
+(defn record-event! [{:keys [to-status] :as spec}]
+  (when (contains? trigger-statuses to-status)
+    (with-event-record-lock #(record-event-in-lock! spec))))
 
 (defn record-run-event!
   "Called by the runner after a run's final transition has been committed."
@@ -249,13 +286,7 @@
   (let [spec {:event-id (str ticket-id "-" run-id "-waiting")
               :ticket-id ticket-id :run-id run-id :from-status from-status
               :to-status "waiting" :result "blocked" :source "task-board-runner"}]
-    (if-let [dup (recent-duplicate ticket-id "waiting")]
-      (do (log! (str "skip duplicate event for " ticket-id " -> waiting (existing " (:event-id dup) ")"))
-          nil)
-      (let [event (build-event spec)
-            path (write-event! (pending-dir) event)]
-        (log! (str "recorded " (:event-type event) " " (:event-id event) " ticket=" ticket-id " " from-status "->waiting source=task-board-runner"))
-        path))))
+    (with-event-record-lock #(record-event-in-lock! spec))))
 
 ;; ---------------------------------------------------------------------------
 ;; Manual Board edits: lane snapshot diff
