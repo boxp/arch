@@ -253,8 +253,6 @@
          "The file has every entry; read it when you need the history of a decision, and where an old entry and Conditions differ, follow the narrower one and ask the Owner. "
          "When you have read all the Notes below and registered what later runs must keep to, you may move the mark: bb " todo-module-path " conditions checkpoint " ticket-id " --vault \"$CODEX_TASK_BOARD_VAULT\" --through UTC-INSTANT --reason TEXT --source " agent ". Do not edit conditions_through by hand.\n")))
 
-(declare review-loop-trial-prompt record-review-loop-trial!) ; BOXP-1315: runner/13-review-loop-trial.bb
-
 (defn prompt-for
   ([action ticket-id lane workspace agent]
    (prompt-for action ticket-id lane workspace agent (fetch-ai-ops-alerts)))
@@ -278,7 +276,6 @@
                     "Previous run summaries:\n" (pr-str previous) "\n\n"
                     (or (pr-gate-retry-prompt ticket-id) "")
                     (when (#{:implement :review-fix :blocked-retry} action) (same-file-review-escalation-prompt ticket-id))
-                    (when (#{:implement :review-fix :blocked-retry} action) (review-loop-trial-prompt ticket-id))
                     (when (= "fable" agent) (fable-policy-prompt))
                     (when (contains? claude-roles agent) (claude-policy-prompt agent))
                     (agent-plugin-prompt (agent-plugin-plan agent (frontmatter-map (vec (str/split-lines ticket-text)))))
@@ -304,6 +301,7 @@
                     "Ticket contents:\n\n" (:text contents) "\n\n")
         review-contract (str "The codex review gate blocks only on P0/P1 findings; P2/P3/nit feedback is non-blocking and is not a reason to loop.\n"
                              "When repository changes are part of the work, create or update a GitHub PR before returning TASK_BOARD_RESULT: continue.\n"
+                             "Before every git push to boxp/arch or boxp/lolice, commit and run scripts/prepush-check when the worktree has it, and put the summary it prints last (### push 前ローカル検証) in the PR body; exit 3 is not a pass, never weaken a check to pass it, and still wait for CI (BOXP-1379 trial).\n"
                              "If you return TASK_BOARD_RESULT: continue, include either a GitHub PR URL or exactly one line TASK_BOARD_REVIEW_PR: none when no repository changes were made.\n"
                              (continuation-gate-prompt previous)
                              (lane-contract))]

@@ -31,6 +31,18 @@ job 定義は `recurring-events/vault-seed/Infrastructure/Codex Cron/jobs.edn` �
 6. 更新票の担当 agent は `model_updates.bb pin` で catalog を更新し、通常の PR、review、CI、merge を通します。pin は候補 canary の合格記録 (`:candidate-verified`) が無ければその場で canary し、不合格なら catalog を変えません。waiting-cli の票は先に CLI 更新だけを配備し、tick で候補が `proposed` になってから pin します。
    image が配備されると、次の tick が新しい pin を canary で検証します。
 
+## 週枠の係数表 (BOXP-1371)
+
+モデルを足す・改名するときは、catalog の PR より先に boxp/lolice の `scripts/ai-ops-dashboard/quota-coefficients.edn` へ新しい model を足して merge します (改名も別の model として扱います)。
+
+1. 係数の根拠を選ぶ: 実測 (`:coef`、2 日以上の記録があり信号が誤差を上回るとき)、暫定 (`:provisional`、同じ family の旧版に実測係数があり公式の単価比が分かるとき)、どちらも無ければ未推定。旧版の係数を実測として写さない。
+2. 実測が無ければ `:reevaluate` に理由・条件・担当・票を書く。条件に届くと Hermes に 1 回通知される。
+3. lolice で `bb scripts/ai-ops-dashboard/quota_estimate.bb check --catalog <arch の model-catalog.edn>` を実行し、写し (`argoproj/codex-workspace/quota-estimate/`) と dashboard を更新して PR を出す。
+4. arch の PR では CI `check-model-quota-table` が lolice の main と照合する。lolice の merge 後に再実行する。
+5. 漏れたまま配備されても、`AiOpsQuotaModelUnreserved` が使われる前に知らせる。
+
+仕様: Obsidian `Projects/model-usage-attribution/quota-estimate-spec.md` 5-3。
+
 ## 配備後の検証と rollback
 
 - 配備中の pin が state の検証済み (`:verified`) と違えば、その pin で canary を実行します。

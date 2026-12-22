@@ -1,0 +1,52 @@
+---
+name: check-model-quota-table
+# BOXP-1371: モデルを足す・改名する PR で、lolice の週枠の係数表（quota-coefficients.edn）に
+# 実測の係数か再評価の予約があることを確かめる。無ければ、先に lolice の PR を merge する。
+# 手順: docker/codex-workspace/model-updates/README.md「週枠の係数表」
+on:
+  pull_request:
+    paths:
+      - docker/codex-workspace/model-catalog.edn
+      - docker/codex-workspace/novel-model-overrides.edn
+      - docker/codex-workspace/task-board/delegate.py
+      - docker/codex-workspace/task-board/runner/0*.bb
+      - .github/workflows/check-model-quota-table.yml
+
+permissions: {}
+
+jobs:
+  check-model-quota-table:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      BABASHKA_VERSION: 1.12.218
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: boxp/lolice
+          ref: main
+          path: lolice
+          sparse-checkout: scripts/ai-ops-dashboard
+      - name: Install Babashka
+        run: |
+          set -eux
+          tmp="$(mktemp -d)"
+          curl --retry 5 --retry-all-errors --connect-timeout 30 --max-time 300 -fsSL \
+            "https://github.com/babashka/babashka/releases/download/v${BABASHKA_VERSION}/babashka-${BABASHKA_VERSION}-linux-amd64-static.tar.gz" \
+            -o "${tmp}/bb.tar.gz"
+          tar -xzf "${tmp}/bb.tar.gz" -C "${tmp}"
+          sudo install -m 0755 "$(find "${tmp}" -type f -name bb | head -n 1)" /usr/local/bin/bb
+      - name: Check that every model has a measured coefficient or a reevaluation reservation
+        run: |
+          set -euo pipefail
+          d=docker/codex-workspace
+          # novel-model-overrides.edn は role の map だけなので、catalog の形（:roles）に包んで渡す。
+          printf '{:roles %s}\n' "$(cat "$d/novel-model-overrides.edn")" > "$RUNNER_TEMP/novel.edn"
+          bb lolice/scripts/ai-ops-dashboard/quota_estimate.bb check \
+            --catalog "$d/model-catalog.edn:$RUNNER_TEMP/novel.edn:$d/task-board/runner/0*.bb:$d/task-board/delegate.py"

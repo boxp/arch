@@ -17,7 +17,7 @@ GUESTFS_SMP="${GUESTFS_SMP:-2}"
 # BOXP-1343: image の中で playbook を流す ansible の版。Renovate (pypi、自動 merge なし) が追う。
 # BASE_RELEASE=jammy の Python は 3.10 で、ansible 11 以降は Python 3.11 以上が要るため、
 # jammy を選べる間は 10 系まで (renovate.json5 の allowedVersions)。
-ANSIBLE_VERSION=9.13.0
+ANSIBLE_VERSION=10.7.0
 
 case "$BASE_RELEASE" in
   jammy | noble) ;;

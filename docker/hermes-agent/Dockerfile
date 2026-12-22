@@ -81,6 +81,11 @@ RUN chmod 0644 /opt/boxp/hermes-agent/skills/obsidian-task-board/SKILL.md \
     && chmod 0755 /opt/boxp/hermes-agent/skills/obsidian-task-board/bin/task-board.bb /opt/boxp/hermes-agent/skills/obsidian-task-board/bin/task_board_todos.bb \
     && chown -R root:root /opt/obsidian-headless /opt/boxp/hermes-agent/skills
 
+# BOXP-1181: Recurring Events evaluator run by the Hermes cron (gate / assign). Byte-identical copy of
+# docker/codex-workspace/recurring-events/recurring_events.bb (CI: recurring-events-assign-test.bb).
+COPY recurring-events/ /opt/boxp/hermes-agent/recurring-events/
+RUN chmod 0755 /opt/boxp/hermes-agent/recurring-events/recurring_events.bb
+
 # BOXP-556: this image carries NO patch of the upstream Hermes source. Everything
 # site-specific lives in plugins using the documented extension points (lolice
 # argoproj/hermes-agent/plugins): notification delivery (boxp-notify), the home

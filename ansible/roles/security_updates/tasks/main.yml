@@ -1,0 +1,73 @@
+---
+- name: Require a weekday of its own for this node
+  ansible.builtin.assert:
+    that:
+      - security_updates_node in security_updates_weekdays
+      - security_updates_weekdays.values() | unique | length == security_updates_weekdays | length
+    fail_msg: >-
+      {{ security_updates_node }} needs its own weekday in security_updates_weekdays
+
+# The schedule and the gate go in before the package, so an apt timer that
+# fires in between can never run with the distribution defaults.
+- name: Create apt timer and service drop-in directories
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}.d"
+    state: directory
+    mode: '0755'
+  become: true
+  loop:
+    - apt-daily.timer
+    - apt-daily-upgrade.timer
+    - apt-daily-upgrade.service
+
+- name: Install the pre-update health gate
+  ansible.builtin.template:
+    src: lolice-security-update-gate.sh.j2
+    dest: /usr/local/sbin/lolice-security-update-gate
+    mode: '0755'
+  become: true
+
+- name: Run the health gate before every install
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/apt-daily-upgrade.service.d/10-lolice.conf
+    mode: '0644'
+    content: |
+      # Managed by ansible role security_updates
+      [Service]
+      ExecCondition=/usr/local/sbin/lolice-security-update-gate
+  become: true
+  notify: Restart security update timers
+
+- name: Give this node its own weekday
+  ansible.builtin.template:
+    src: timer.conf.j2
+    dest: "/etc/systemd/system/{{ item.timer }}.d/10-lolice.conf"
+    mode: '0644'
+  become: true
+  loop:
+    - timer: apt-daily.timer
+      time: "{{ security_updates_refresh_time }}"
+    - timer: apt-daily-upgrade.timer
+      time: "{{ security_updates_install_time }}"
+  loop_control:
+    label: "{{ item.timer }}"
+  notify: Restart security update timers
+
+- name: Limit automatic updates to Ubuntu security
+  ansible.builtin.template:
+    src: 99-lolice-security-updates.j2
+    dest: /etc/apt/apt.conf.d/99-lolice-security-updates
+    mode: '0644'
+  become: true
+
+- name: Activate the new schedule before the package can act on it
+  ansible.builtin.meta: flush_handlers
+
+- name: Install unattended-upgrades
+  ansible.builtin.apt:
+    name: unattended-upgrades
+    state: present
+    install_recommends: false
+    update_cache: true
+    cache_valid_time: 86400
+  become: true

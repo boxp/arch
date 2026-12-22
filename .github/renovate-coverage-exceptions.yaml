@@ -75,6 +75,12 @@ exceptions:
     alternative: 同じ jar の版 (tests/codex-workspace/tla-lock-model/run-tlc.sh の URL) を tlaplus/tlaplus として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
     review: この script が自分で jar を取得するようになったとき。
 
+  - path: tests/codex-workspace/tla-cron-recovery-model/run-tlc.sh
+    match: '^JAR_SHA256='
+    reason: tla-lock-model の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い。
+    alternative: 同じ jar の版 (tests/codex-workspace/tla-lock-model/run-tlc.sh の URL) を tlaplus/tlaplus として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
+    review: この script が自分で jar を取得するようになったとき。
+
   - path: apps/kohako-studio/bff/contract/evenai-parity-tla/run-tlc.sh
     match: '^JAR_SHA256='
     reason: evenai-confirm-tla の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い (--fetch は evenai-confirm-tla に委ねる)。
@@ -194,6 +200,11 @@ exclude-paths:
     reason: 監視漏れ検査そのもののテストで、検出させるための架空の版・commit・URL を書いている。
     alternative: 不要 (検査の動作はこのテストと CI の実抽出で確かめる)。
     review: テストを別の場所へ移すとき。
+
+  - path: tests/prepush-check/**
+    reason: push 前ローカル検証 (scripts/prepush-check) のテストで、一時リポジトリに書く架空の workflow の action と版。依存ではない。
+    alternative: 不要。
+    review: テストが実在の外部依存の版を固定して取得するようになったとき。
 
   - path: ansible/tests/**
     reason: ansible の upgrade 入力検査・GPU worker image 検査の unittest で、検査させるための版 (1.37.1、1.36.1 等) を書いている。本番に入る版ではない。

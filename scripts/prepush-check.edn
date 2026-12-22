@@ -1,0 +1,60 @@
+;; scripts/prepush-check が走らせる検査の表（BOXP-1379）。
+;; 実行内容は CI の step の run を読んで使う。:cmd は、action で動く検査と、差分に絞る・速い版にする検査だけ。
+;; 載せていないもの: opa-fmt（CI が整形して commit するので落ちない）、
+;; bff-image-needed.test.sh（worktree の path に = があると env が誤読する。CI だけで走る）。
+{:checks
+ [{:id "lint-shell"
+   :ci {:file ".github/workflows/lint-shell.yaml" :job "lint-shell" :step "scripts/lint-shell.sh"}
+   :cmd "scripts/lint-shell.sh \"$@\"" :changed-args true
+   :full-when ["scripts/lint-shell.sh" ".shellcheckrc" "**/.shellcheckrc" ".editorconfig" "aqua/aqua.yaml" "aqua/imports/shfmt.yaml" "aqua/imports/shellcheck.yaml"]
+   :tools {"shfmt" {:via :aqua} "shellcheck" {:via :aqua}}}
+  {:id "gitleaks"
+   :ci {:file ".github/workflows/gitleaks.yaml" :job "gitleaks" :uses "gitleaks/gitleaks-action"}
+   :cmd "gitleaks detect --redact --no-banner --exit-code=2 --log-opts=\"--no-merges --first-parent $PREPUSH_BASE..HEAD\""
+   :tools {"gitleaks" {:via :aqua}}}
+  {:id "adr"
+   :ci {:file ".github/workflows/wc-adr.yaml" :job "adr" :step ".regomark/check.sh"}
+   :cmd ".regomark/check.sh --docs"
+   :tools {"aqua" {:via :path}}}
+  {:id "actions-lock"
+   :when {:workflow-paths ".github/workflows/actions-lock-verify.yml"}
+   :ci {:file ".github/workflows/actions-lock-verify.yml" :job "actions-lock-verify" :step "Verify actions.lock (read-only)"}
+   :tools {"gh-actions-lock" {:via :gh-extension :repo "github/gh-actions-lock"
+                              :ci-version [".github/workflows/actions-lock-verify.yml" "GH_ACTIONS_LOCK_VERSION: (v[0-9.]+)"]}}}
+  {:id "actionlint"
+   :when {:workflow-paths ".github/workflows/actionlint.yaml"}
+   :ci {:file ".github/workflows/actionlint.yaml" :job "actionlint" :uses "suzuki-shunsuke/github-action-actionlint"}
+   :cmd "actionlint -config-file .github/actionlint.yaml"
+   :tools {"actionlint" {:via :aqua} "shellcheck" {:via :aqua}}}
+  {:id "ghalint"
+   :when {:filter [".github/scripts/ci-changed-files.sh" "ghalint"]}
+   :ci {:file ".github/workflows/wc-ghalint.yaml" :job "ghalint" :step "ghalint run"}
+   :tools {"ghalint" {:via :aqua}}}
+  {:id "conftest-verify"
+   :when {:filter [".github/scripts/ci-changed-files.sh" "conftest-verify"]}
+   :ci {:file ".github/workflows/wc-conftest-verify.yaml" :job "conftest-verify" :step "conftest verify --no-color -p policy/terraform"}
+   :tools {"conftest" {:via :aqua}}}
+  {:id "ci-changed-files-test" :ci {:file ".github/workflows/wc-path-filter.yaml" :job "path-filter" :step "Test the changed-files script"}}
+  {:id "status-check-needs-test" :ci {:file ".github/workflows/wc-path-filter.yaml" :job "path-filter" :step "Test the aggregation of status-check"}}
+  {:id "apply-gate-test" :ci {:file ".github/workflows/wc-path-filter.yaml" :job "path-filter" :step "Test the apply gate, the paused-target guard and the redaction"}}
+  {:id "ci-trust-decision-test" :ci {:file ".github/workflows/wc-path-filter.yaml" :job "path-filter" :step "Test the decision script"}}
+  {:id "runner-test-partition"
+   :when {:workflow-paths ".github/workflows/test-codex-task-board-runner.yml"}
+   :ci {:file ".github/workflows/test-codex-task-board-runner.yml" :job "suites" :step "Check coverage and aggregate fixtures"}}
+  {:id "kohako-home-docs"
+   :when {:workflow-paths ".github/workflows/build-kohako-studio-image.yml"}
+   :ci {:file ".github/workflows/build-kohako-studio-image.yml" :job "verify" :step "apps/kohako-studio/verify/home/check-docs.sh"}}
+  {:id "kohako-home-dolls"
+   :when {:workflow-paths ".github/workflows/build-kohako-studio-image.yml"}
+   :ci {:file ".github/workflows/build-kohako-studio-image.yml" :job "verify" :step "apps/kohako-studio/verify/home/check-dolls.sh"}}]
+ :heavy
+ [{:id "renovate-coverage" :how "scripts/renovate-coverage/run.sh"
+   :when {:paths [".github/**" "**/Dockerfile*" "**/*.env" "aqua/**" "ansible/**" "scripts/**" "tests/**" "renovate.json5"]}}
+  {:id "Runner のテスト" :how "tests/codex-workspace/task-board-runner-test.sh と、変更に関係する tests/codex-workspace/*-test.bb"
+   :when {:workflow-paths ".github/workflows/test-codex-task-board-runner.yml"}}
+  {:id "Studio の build" :how "docker build apps/kohako-studio（画面だけなら web で npm run build）"
+   :when {:workflow-paths ".github/workflows/build-kohako-studio-image.yml"}}
+  {:id "ansible" :how "cd ansible && uv run ansible-lint"
+   :when {:filter [".github/scripts/ci-changed-files.sh" "test-ansible"]}}
+  {:id "terraform" :how "対象のディレクトリで terraform fmt -check && terraform validate && tflint"
+   :when {:paths ["terraform/**"]}}]}

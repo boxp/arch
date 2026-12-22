@@ -1,5 +1,5 @@
 // BOXP-1296・BOXP-1303: 模擬店の「店の確認」と「注文の承認」。期待値は vault の
-// Projects/kohako-shopping-delegation/spec.md（決まり A・B・C と具体例 1〜35）から取る。実装を読んで写さない。
+// Projects/kohako-shopping-delegation/spec.md（決まり A・B・C と具体例 1〜41）から取る。実装を読んで写さない。
 // 店・品・金額・宛先・規約はすべて架空。外へは接続しない。
 import { describe, expect, it } from 'vitest'
 import { createFakeLink, createShoppingLedger, MOCK_CONDITIONS, memoryStorage } from './ledger.js'
@@ -599,6 +599,124 @@ describe('決まり C（BOXP-1303）: 店の受け口の待ち時間と割り込
     s.store.control.requireLogin(true)
     expect((await s.ledger.commit(TOILET_PAPER)).status).toBe('needs_owner')
     expect(s.ledger.snapshot()).toMatchObject({ storeCheck: 'ok3', orders: { [TOILET_PAPER]: 'cancelled' } })
+    expect(s.store.log.submits).toBe(0)
+  })
+})
+
+describe('押す直前の確かめと申込のあとの断り（BOXP-1306）', () => {
+  it('例 36: 申込のために開き直した画面を待つ間に停止 → stopped、注文案は中止。申込 0 回', async () => {
+    const s = await approvedOrder()
+    const gate = s.store.control.holdNext('submitOnce:open')
+    const committing = s.ledger.commit(TOILET_PAPER)
+    await gate.reached
+    s.ledger.stop()
+    gate.release()
+    expect((await committing).status).toBe('stopped')
+    expect(s.ledger.snapshot().orders[TOILET_PAPER]).toBe('cancelled')
+    expect(s.store.log.submits).toBe(0)
+  })
+
+  it('例 36: 待つ間に停止して解いても、中止になった注文案は押さない', async () => {
+    const s = await approvedOrder()
+    const gate = s.store.control.holdNext('submitOnce:open')
+    const committing = s.ledger.commit(TOILET_PAPER)
+    await gate.reached
+    s.ledger.stop()
+    s.ledger.resume()
+    gate.release()
+    expect((await committing).status).toBe('not_approved')
+    expect(s.ledger.snapshot().orders[TOILET_PAPER]).toBe('cancelled')
+    expect(s.store.log.submits).toBe(0)
+  })
+
+  it('例 37: 開き直した画面を待つ間に承認の期限が過ぎる → not_approved で中止。申込 0 回', async () => {
+    const s = await approvedOrder()
+    s.clock.now += 9 * 60_000
+    const gate = s.store.control.holdNext('submitOnce:open')
+    const committing = s.ledger.commit(TOILET_PAPER)
+    await gate.reached
+    s.clock.now += 2 * 60_000
+    gate.release()
+    expect((await committing).status).toBe('not_approved')
+    expect(s.ledger.snapshot().orders[TOILET_PAPER]).toBe('cancelled')
+    expect(s.store.log.submits).toBe(0)
+  })
+
+  it('例 38: 開き直す前に送料が上がる → changed_before_press で中止。申込 0 回。次の案は新しい番号で 1,380 円', async () => {
+    const s = await approvedOrder()
+    const gate = s.store.control.holdNext('submitOnce:open')
+    const committing = s.ledger.commit(TOILET_PAPER)
+    await gate.reached
+    s.store.control.setShipping(400)
+    gate.release()
+    expect((await committing).status).toBe('changed_before_press')
+    expect(s.ledger.snapshot().orders[TOILET_PAPER]).toBe('cancelled')
+    expect(s.store.log.submits).toBe(0)
+    expect((await s.ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 })).status).toBe('awaiting')
+    const next = s.ledger.approvalScreen(TOILET_PAPER)
+    expect(next?.items.total).toBe(1380)
+    expect(next?.orderId).not.toBe(s.screen.orderId)
+  })
+
+  it('決まり 20a: 開き直した画面の 6 項目が読めない → unreadable で中止。申込 0 回', async () => {
+    const s = await approvedOrder()
+    const gate = s.store.control.holdNext('submitOnce:open')
+    const committing = s.ledger.commit(TOILET_PAPER)
+    await gate.reached
+    s.store.control.hideFinalField('total')
+    gate.release()
+    expect((await committing).status).toBe('unreadable')
+    expect(s.ledger.snapshot().orders[TOILET_PAPER]).toBe('cancelled')
+    expect(s.store.log.submits).toBe(0)
+  })
+
+  for (const kind of ['403', '429', '503', 'captcha'] as const) {
+    it(`例 39: 申込のあとの返事が ${kind} → unknown のまま、店の確認は失効。「不成立」のあとも店に触れない`, async () => {
+      const s = await approvedOrder()
+      s.store.control.refuseNextSubmit(kind)
+      expect((await s.ledger.commit(TOILET_PAPER)).status).toBe('unknown')
+      expect(s.ledger.snapshot()).toMatchObject({ storeCheck: 'lapsed', orders: { [TOILET_PAPER]: 'unknown' } })
+      expect(s.store.log.submits).toBe(1)
+      expect((await s.ledger.resolveUnknown(TOILET_PAPER, false)).status).toBe('resolved')
+      const touches = s.store.log.touches.length
+      expect((await s.ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 })).status).toBe('no_store_check')
+      expect(s.store.log.touches.length).toBe(touches)
+      const next = await s.ledger.kohako.requestStoreCheck()
+      expect(next.status === 'shown' && next.previousRefusal).toBe('2026-12-18')
+    })
+  }
+
+  it('例 40: 前の行を取り除く返事を待つ間に停止 → stopped。そのあと店への操作 0 回', async () => {
+    const s = await approvedOrder()
+    expect((await s.ledger.reject(TOILET_PAPER)).status).toBe('rejected')
+    const gate = s.store.control.holdNext('removeLine')
+    const requesting = s.ledger.kohako.requestOrder({ sku: TOILET_PAPER, qty: 1 })
+    await gate.reached
+    s.ledger.stop()
+    gate.release()
+    expect((await requesting).status).toBe('stopped')
+    expect(s.store.log.touches.at(-1)).toBe('cart:remove')
+    expect(s.ledger.snapshot().orders[TOILET_PAPER]).toBe('cancelled')
+  })
+
+  it('例 41: 偽 Link に頼んだあと、画面を開き直す間に再起動 → 注文案は中止。申込 0 回', async () => {
+    const s = await approvedOrder()
+    const gate = s.store.control.holdNext('submitOnce:open')
+    void s.ledger.commit(TOILET_PAPER)
+    await gate.reached
+    expect(s.link.requests).toHaveLength(1)
+    const restarted = s.make()
+    expect(restarted.snapshot().orders[TOILET_PAPER]).toBe('cancelled')
+    expect((await restarted.commit(TOILET_PAPER)).status).toBe('not_approved')
+    expect(s.store.log.submits).toBe(0)
+  })
+
+  it('決まり 20a: 開き直しが失敗したら（店の返事の失敗）、承認済みに残さず中止する。申込 0 回', async () => {
+    const s = await approvedOrder()
+    const store = { ...s.store, submitOnce: () => Promise.reject(Error('page timeout')) }
+    const ledger = createShoppingLedger({ store, link: s.link, storage: s.storage, now: () => s.clock.now })
+    await expect(ledger.commit(TOILET_PAPER)).rejects.toThrow('page timeout')
+    expect(ledger.snapshot().orders[TOILET_PAPER]).toBe('cancelled')
     expect(s.store.log.submits).toBe(0)
   })
 })

@@ -12,6 +12,8 @@ ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
 ARG GH_VERSION=2.108.0
 ARG GHQ_VERSION=1.12.0
 ARG GWQ_VERSION=0.1.2
+# BOXP-1379: push 前ローカル検証の道具は、各リポジトリの aqua の設定の版で動かす。
+ARG AQUA_VERSION=2.66.6
 ARG CEEKER_VERSION=0.5.0
 ARG BABASHKA_VERSION=1.13.232
 ARG LAZYGIT_VERSION=0.68.0
@@ -124,6 +126,9 @@ RUN set -eux; \
     download "https://github.com/d-kuro/gwq/releases/download/v${GWQ_VERSION}/gwq_Linux_x86_64.tar.gz" "$tmp/gwq.tar.gz"; \
     tar -xzf "$tmp/gwq.tar.gz" -C "$tmp"; \
     install -m 0755 "$(find "$tmp" -type f -name gwq | head -n 1)" /usr/local/bin/gwq; \
+    download "https://github.com/aquaproj/aqua/releases/download/v${AQUA_VERSION}/aqua_linux_amd64.tar.gz" "$tmp/aqua.tar.gz"; \
+    tar -xzf "$tmp/aqua.tar.gz" -C "$tmp" aqua; \
+    install -m 0755 "$tmp/aqua" /usr/local/bin/aqua; \
     download "https://github.com/boxp/ceeker/releases/download/v${CEEKER_VERSION}/ceeker-linux-amd64.tar.gz" "$tmp/ceeker.tar.gz"; \
     tar -xzf "$tmp/ceeker.tar.gz" -C "$tmp"; \
     install -m 0755 "$tmp/ceeker-linux-amd64" /usr/local/bin/ceeker; \
@@ -221,6 +226,10 @@ COPY even-terminal-config.sh /usr/local/bin/even-terminal-config
 # BOXP-1071: every even-terminal command uses config.v2.json, so 0.20 never
 # migrates the 0.10-era config.json that a revert to 0.10.5 needs.
 COPY even-terminal-wrapper.sh /usr/local/libexec/even-terminal-wrapper
+COPY aqua-shim.sh /usr/local/libexec/aqua-shim
+RUN chmod 0755 /usr/local/libexec/aqua-shim \
+    && for tool in shfmt shellcheck actionlint yq conftest; do ln -s /usr/local/libexec/aqua-shim "/usr/local/bin/$tool"; done \
+    && aqua version
 COPY dotfiles-sync.sh /opt/codex-workspace/dotfiles-sync.sh
 COPY cron/ /opt/codex-workspace/cron/
 # task_board_todos.bb refuses to update a ticket without `mv --exchange` (BOXP-408).
@@ -237,6 +246,7 @@ ENV CODEX_NOVEL_BOARD_MODEL_CATALOG=/opt/codex-workspace/novel-model-catalog.edn
 COPY model-updates/ /opt/codex-workspace/model-updates/
 COPY infra-diagram-refresh/ /opt/codex-workspace/infra-diagram-refresh/
 COPY site-refresh/ /opt/codex-workspace/site-refresh/
+COPY ci-inventory/ /opt/codex-workspace/ci-inventory/
 COPY kohako-telop/ /opt/codex-workspace/kohako-telop/
 COPY kohako-talk/ /opt/codex-workspace/kohako-talk/
 COPY skills/ /opt/codex-workspace/skills/
@@ -273,6 +283,7 @@ RUN chmod 0755 /usr/local/bin/codex-workspace-entrypoint /usr/local/bin/even-ter
     && find /opt/codex-workspace/recurring-events -type f -name "*.bb" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/model-updates -type f -name "*.bb" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/site-refresh -type f -name "*.bb" -exec chmod 0755 {} + \
+    && find /opt/codex-workspace/ci-inventory -type f -name "*.bb" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/infra-diagram-refresh -type f \( -name "*.bb" -o -name "*.sh" \) -exec chmod 0755 {} +
 
 EXPOSE 2222 3456

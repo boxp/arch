@@ -342,6 +342,17 @@
     // checksum を併置しているものは下の packageRules で automerge しない (版だけ上がる PR を
     // merge すると checksum 検証で build が止まるため、人が checksum を同じ PR で直す)。
     //
+    // BOXP-1379: 作業環境の aqua。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^docker/codex-workspace/Dockerfile$/"],
+      matchStrings: [
+        "ARG AQUA_VERSION=(?<currentValue>[0-9.]+)"
+      ],
+      depNameTemplate: "aquaproj/aqua",
+      datasourceTemplate: "github-releases",
+      extractVersionTemplate: "^v(?<version>.*)$"
+    },
     // pstack (BOXP-851): cursor/plugins に tag が無いので main の commit を git-refs で追う。
     // PR 作成までで自動 merge しない (下の packageRules)。
     {
@@ -525,6 +536,18 @@
       packageNameTemplate: "firefox-esr",
       datasourceTemplate: "custom.firefox-esr",
       versioningTemplate: "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)esr$"
+    },
+    // BOXP-839: Orange Pi image に入れる修正済み kernel。image と dtb は同じ版を使う (下の packageRules で自動 merge しない)。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^userpatches/extensions/fixed-kernel\\.sh$/"],
+      matchStrings: [
+        "FIXED_KERNEL_VERSION=\"(?<currentValue>[0-9.]+)\""
+      ],
+      depNameTemplate: "linux-image-current-sunxi64",
+      datasourceTemplate: "deb",
+      registryUrlTemplate: "https://apt.armbian.com?suite=noble&components=main&binaryArch=arm64",
+      versioningTemplate: "deb"
     }
   ],
   customDatasources: {
@@ -546,6 +569,11 @@
     }
   },
   packageRules: [
+    // BOXP-1379: push 前ローカル検証の gitleaks は gitleaks-action の既定の版に合わせるので、単独では上げない。
+    {
+      matchFileNames: ["aqua/imports/gitleaks.yaml"],
+      enabled: false,
+    },
     // SD.Next supports Python 3.12 on noble; keep OS upgrades manual.
     // Digest updates within Ubuntu 24.04 remain enabled.
     {
@@ -875,6 +903,12 @@
       matchManagers: ["terraform"],
       matchUpdateTypes: ["lockFileMaintenance"],
       enabled: false,
+    },
+    // BOXP-839: PR の CI は Orange Pi image を build も起動もしないため、control plane の kernel は自動 merge しない。
+    {
+      matchPackageNames: ["linux-image-current-sunxi64"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
     },
   ],
 }

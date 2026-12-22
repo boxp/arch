@@ -1,8 +1,8 @@
 terraform {
-  required_version = ">= 1.11"
+  required_version = ">= 1.0"
   backend "s3" {
     bucket = "tfaction-state"
-    key    = "terraform/cloudflare/b0xp.io/review-loop-trial-clef2/v1/terraform.tfstate"
+    key    = "terraform/cloudflare/b0xp.io/grok-video-storage/v1/terraform.tfstate"
     region = "ap-northeast-1"
   }
 
@@ -14,6 +14,10 @@ terraform {
     aws = {
       source  = "hashicorp/aws"
       version = "~> 6.0"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "3.9.1"
     }
   }
 }
