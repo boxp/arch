@@ -16,8 +16,10 @@ const DEFAULT_TERMS = [
 
 type Product = { name: string; unitPrice: number; note: string }
 
-/** 申込のあとの振る舞い（例 29・35）。 */
-export type SubmitMode = 'complete' | 'drop' | 'other-page'
+type Refusal = '403' | '429' | '503' | 'captcha'
+
+/** 申込のあとの振る舞い（例 29・35・39）。断りは、申込を受けたうえで返事だけを断りにする。 */
+export type SubmitMode = 'complete' | 'drop' | 'other-page' | Refusal
 
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c)
@@ -35,7 +37,7 @@ export async function startHttpMockStore() {
     terms: DEFAULT_TERMS,
     shipping: 300,
     address: { alias: '自宅', hash: 'addr-hash-1' },
-    refusing: null as null | '403' | '429' | '503' | 'captcha',
+    refusing: null as null | Refusal,
     loginRequired: false,
     submitMode: 'complete' as SubmitMode,
     cart: [] as { sku: string; qty: number }[],
@@ -79,16 +81,28 @@ export async function startHttpMockStore() {
     '<form id="login" method="post" action="/login"><input name="email"><input name="password" type="password"><button>ログイン</button></form>',
   )
 
+  function refuse(res: ServerResponse, kind: Refusal) {
+    if (kind === 'captcha')
+      return send(res, 200, page('確認', '<form id="captcha"><p>ロボットではないことを確認してください</p></form>'))
+    return send(res, Number(kind), page('エラー', `<p>${kind}</p>`))
+  }
+
+  /** 試験が止めている要求（例 36〜38）。skip 回は止めずに通す。 */
+  let hold: { request: string; skip: number; wait: () => Promise<void> } | undefined
+
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const path = url.pathname
     log.requests.push(`${req.method} ${path}`)
+    if (hold?.request === `${req.method} ${path}` && hold.skip-- === 0) {
+      const { wait } = hold
+      hold = undefined
+      await wait()
+    }
     if (path === '/favicon.ico') return send(res, 404, '')
     if (state.refusing) {
       log.requestsWhileRefusing++
-      if (state.refusing === 'captcha')
-        return send(res, 200, page('確認', '<form id="captcha"><p>ロボットではないことを確認してください</p></form>'))
-      return send(res, Number(state.refusing), page('エラー', `<p>${state.refusing}</p>`))
+      return refuse(res, state.refusing)
     }
     const needsLogin = path.startsWith('/cart') || path.startsWith('/checkout')
     if (needsLogin && state.loginRequired) return redirect(res, '/login')
@@ -174,6 +188,7 @@ export async function startHttpMockStore() {
       }
       state.cart = []
       if (state.submitMode === 'other-page') return redirect(res, '/cart')
+      if (state.submitMode !== 'complete') return refuse(res, state.submitMode)
       return redirect(res, `/complete?order=${orderNo}`)
     }
     if (req.method === 'GET' && path === '/complete') {
@@ -221,6 +236,26 @@ export async function startHttpMockStore() {
       },
       setSubmitMode: (mode: SubmitMode) => {
         state.submitMode = mode
+      },
+      /** request（例: 'GET /checkout'）の返事を、skip 回通したあとで 1 度止める。中身は release のあとの店の値で作る。 */
+      holdRequest(request: string, skip = 0) {
+        let reached = () => {}
+        let release = () => {}
+        const reachedP = new Promise<void>((r) => {
+          reached = r
+        })
+        const released = new Promise<void>((r) => {
+          release = r
+        })
+        hold = {
+          request,
+          skip,
+          wait: async () => {
+            reached()
+            await released
+          },
+        }
+        return { reached: reachedP, release: () => release() }
       },
       setProductNote: (sku: string, note: string) => {
         const p = products.get(sku)

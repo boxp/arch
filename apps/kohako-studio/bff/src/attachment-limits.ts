@@ -21,7 +21,7 @@ export const DOC_TEXT_MAX_BYTES = 30 * MIB
 export const MAX_ATTACHMENTS = 30
 /** BOXP-1289: 送信時に文書本文を同送する合計の上限（UTF-8 バイト）。残りは道具 kohako_attachment_read で読む。 */
 export const INLINE_TEXT_TOTAL = 40000
-/** Hermes の正規化テキスト上限（64KB）に余裕を持たせた、1 回の入力の文字部分の上限（UTF-8 バイト）。 */
+/** 添付文書の同送量を決めるための、本文と添付の合計の目安（UTF-8 バイト）。 */
 export const HERMES_TEXT_SAFE = 60000
 /** 画面が縮小した画像 1 枚の上限（180 KiB）。30 枚でも IMAGE_SEND_TOTAL に収まる。 */
 export const IMAGE_SEND_MAX = 180 * 1024

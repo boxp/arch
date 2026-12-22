@@ -1,0 +1,20 @@
+#!/bin/bash
+# Managed by ansible role security_updates (BOXP-839)
+# ExecCondition of apt-daily-upgrade.service: exit 1 skips this week's run.
+set -u
+meminfo="${1:-/proc/meminfo}"
+
+available_kib="$(awk '/^MemAvailable:/ {print $2}' "$meminfo")"
+if ! [[ "$available_kib" =~ ^[0-9]+$ ]] ||
+  [ "$available_kib" -lt $(({{ security_updates_min_available_mib }} * 1024)) ]; then
+  echo "skip: MemAvailable ${available_kib:-unknown} KiB is below {{ security_updates_min_available_mib }} MiB"
+  exit 1
+fi
+
+for ip in {{ security_updates_apiserver_ips | join(' ') }}; do
+  if [ "$(curl -sk --noproxy '*' --max-time 10 "https://${ip}:6443/readyz")" != "ok" ]; then
+    echo "skip: apiserver ${ip} is not ready"
+    exit 1
+  fi
+done
+echo "ok: all apiservers ready, MemAvailable ${available_kib} KiB"

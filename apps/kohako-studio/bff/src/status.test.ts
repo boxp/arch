@@ -586,11 +586,11 @@ it('In Progress の票を人形ごとにまとめ、本人・食い違い・他�
       key: 'opus',
       name: '楽長の人形',
       version: 2,
-      model: 'claude-opus-5-5',
+      model: 'claude-opus-5-6',
       plainLabel: null,
       tickets: [
-        { id: 'BOXP-1', assignee: 'claude-opus', model: 'claude-opus-5-5' },
-        { id: 'BOXP-2', assignee: 'claude-opus', model: 'claude-opus-5-5' },
+        { id: 'BOXP-1', assignee: 'claude-opus', model: 'claude-opus-5-6' },
+        { id: 'BOXP-2', assignee: 'claude-opus', model: 'claude-opus-5-6' },
       ],
     },
     {
@@ -691,9 +691,9 @@ it('Waiting の票は休憩姿の人形として別に返し、作業中の件�
       key: 'opus',
       name: '楽長の人形',
       version: 2,
-      model: 'claude-opus-5-5',
+      model: 'claude-opus-5-6',
       plainLabel: null,
-      tickets: [{ id: 'BOXP-1', assignee: 'claude-opus', model: 'claude-opus-5-5' }],
+      tickets: [{ id: 'BOXP-1', assignee: 'claude-opus', model: 'claude-opus-5-6' }],
     },
   ])
   expect(r.waiting).toEqual({ total: 4, complete: true })
@@ -703,11 +703,11 @@ it('Waiting の票は休憩姿の人形として別に返し、作業中の件�
       name: '楽長の人形',
       version: 1,
       pose: 'rest',
-      model: 'claude-opus-5-5',
+      model: 'claude-opus-5-6',
       plainLabel: null,
       tickets: [
-        { id: 'BOXP-2', assignee: 'claude-opus', model: 'claude-opus-5-5' },
-        { id: 'BOXP-3', assignee: 'claude-opus', model: 'claude-opus-5-5' },
+        { id: 'BOXP-2', assignee: 'claude-opus', model: 'claude-opus-5-6' },
+        { id: 'BOXP-3', assignee: 'claude-opus', model: 'claude-opus-5-6' },
       ],
     },
     {

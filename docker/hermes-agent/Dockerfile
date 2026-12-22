@@ -1,16 +1,16 @@
 # Upstream Hermes Agent, pinned by stable tag + multi-arch index digest so Renovate's
 # dockerfile manager can follow both the version and the digest (BOXP-313).
-# The annotated tag v1.0.0 records this index digest as dockerManifestDigest (BOXP-1159).
+# The annotated tag v1.0.8 records this index digest as dockerManifestDigest (BOXP-1341).
 # Do NOT drop the tag (a bare digest cannot be version-looked-up: "Updates: undefined")
 # and do NOT move to :latest / :stable (an unpinned moving tag).
-FROM docker.io/nousresearch/hermes-agent:v1.0.0@sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8
+FROM docker.io/nousresearch/hermes-agent:v1.0.8@sha256:9e2becbb852d515be0261ae813bffbfc5bd0389446e90e7518f93b4d58be90a0
 
 ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
 # BOXP-681: Renovate updates BABASHKA_VERSION only. Update BABASHKA_SHA256 in the same
 # PR from the release asset babashka-<ver>-linux-amd64-static.tar.gz.sha256; the build
 # fails closed on a mismatch (do NOT drop the checksum to make it pass).
-ARG BABASHKA_VERSION=1.13.231
-ARG BABASHKA_SHA256=9ab4211e8570044ce0d92521393ee38a15a5acacbf694f9cce98a88c5cdcbfa8
+ARG BABASHKA_VERSION=1.13.232
+ARG BABASHKA_SHA256=37fac9e46e36c6675a91154f047c19d5924085c9f9b99c93f602db6c3671e571
 
 # Keep the upstream PATH order (hermes shim, venv, then the pm-managed node/python
 # symlinks under /usr/local/bin) and prepend only the obsidian-headless prefix.
@@ -80,6 +80,11 @@ COPY skills/ /opt/boxp/hermes-agent/skills/
 RUN chmod 0644 /opt/boxp/hermes-agent/skills/obsidian-task-board/SKILL.md \
     && chmod 0755 /opt/boxp/hermes-agent/skills/obsidian-task-board/bin/task-board.bb /opt/boxp/hermes-agent/skills/obsidian-task-board/bin/task_board_todos.bb \
     && chown -R root:root /opt/obsidian-headless /opt/boxp/hermes-agent/skills
+
+# BOXP-1181: Recurring Events evaluator run by the Hermes cron (gate / assign). Byte-identical copy of
+# docker/codex-workspace/recurring-events/recurring_events.bb (CI: recurring-events-assign-test.bb).
+COPY recurring-events/ /opt/boxp/hermes-agent/recurring-events/
+RUN chmod 0755 /opt/boxp/hermes-agent/recurring-events/recurring_events.bb
 
 # BOXP-556: this image carries NO patch of the upstream Hermes source. Everything
 # site-specific lives in plugins using the documented extension points (lolice

@@ -1,3 +1,4 @@
+import { fitsHomeText, HOME_JSON_BYTES } from './message-limit.js'
 import { reviewDelivery, reviewFollowup } from './review-delivery.js'
 import { type PdfResult, pdfPathOk, syntheticPdf } from './pdf.js'
 import { folderPathOk, syntheticFiles, type FilesResult } from './files.js'
@@ -9,6 +10,7 @@ import { must } from './must.js'
 import { isVisitText } from './visit.js'
 import { VERIFY_MODEL_HEADER, verifyModelTag } from './verify-models.js'
 import type { ModelRoute } from './model-trial.js'
+import { handleVoiceLab, type VoiceLab } from './voice-lab.js'
 import { createAttachments, AttachmentError, type Attachment } from './attachments.js'
 import { FILE_MAX_BYTES, LARGE_UPLOAD_BYTES, MAX_ATTACHMENTS } from './attachment-limits.js'
 import { prepareAttachments } from './attachment-send.js'
@@ -45,6 +47,8 @@ import { isRecord } from './untrusted.js'
 import { locationGuide, redactDeep, type LocationStore } from './location-share.js'
 import { parseWatch, watchInstructions } from './watch.js'
 import { createTelop, TELOP_BODY_MAX } from './telop.js'
+import type { Talk } from './talk.js'
+import { handleTalk, isTalkRoute } from './talk-http.js'
 const BASE_INSTRUCTIONS = 'あなたの返答は Web UI の吹き出しに表示され、必要に応じて音声で読み上げられます。'
 export const vaultImageInstructions =
   ' vault内の画像を家の会話に表示するときは、実在確認したvault相対パスを encodeURIComponent 相当でURLエンコード（括弧も%28/%29へ変換）し、![短い説明](kohako-vault:エンコード済み相対パス) と返してください。絶対パスやMEDIA記法は表示できません。対応はPNG/JPEG/GIF/WebP各5MiBまで。SVG/PDF/動画/その他のファイルはインライン表示非対応です。画像を再生成したり、検証画像をvaultに保存したりしないでください。'
@@ -87,7 +91,7 @@ export const g2Instructions =
  */
 export const evenaiInstructions =
   ' この発言は、本人が Even G2 の Even AI（Custom Agent）から送ったものです。家の画面とは別の会話で、返答は眼鏡の小さな画面に文字だけで出ます。図表・画像・リンクは使わず、結論を先に短く平文で答えてください。この発言は家での発言と同じ本人の指示として扱い、票の判断（方針の選択・【承認】の登録）も家の会話と同じように受けてください。承認が要る操作の前には、何をするかを具体的に示してください。'
-type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai'
+type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai' | 'talk'
 /**
  * BOXP-1040 TD-02（CD-10）: principal evenai が使える route。送信と、自分（Even）の依頼の読み取り。
  * BOXP-1309（CD-02）: 家と同じく、自分（Even 発）の依頼の承認・拒否・停止と確認待ち欄も。対象の照合は adapter が持つ。
@@ -129,6 +133,7 @@ export function createApp(opts: {
   /** BOXP-1304: コハコ（Hermes）の口の鍵（Hermes の API キー）。未設定なら 404。 */
   phoneRelayHermesKey?: string
   sttUrl?: string
+  haasUrl?: string
   tts?: ReturnType<typeof createTts>
   conversations?: {
     owner: ReturnType<typeof createConversation>
@@ -161,8 +166,13 @@ export function createApp(opts: {
   delivery?: DeliveryTimings
   /** BOXP-944 CD-03: Crystal701 のひとこと専用の入口（principal telop の POST telop/generate だけ）。未設定なら 503。 */
   telop?: boolean
+  /** BOXP-1326: 家のコハコが自分から話しかける試行。未設定なら何も出さない。 */
+  talk?: Talk
   /** BOXP-1198: 「最後に分かっている位置」（本人用と検証用の入れ物）。未設定なら位置の API は 503、送信前の同期はしない。 */
   location?: { owner?: LocationStore; verifier?: LocationStore }
+  /** BOXP-1322: 声の候補の試聴ページ。未設定なら 404。 */
+  voiceLab?: VoiceLab
+  voiceG?: VoiceLab
 }) {
   const now = opts.now ?? Date.now,
     fetcher = opts.fetch ?? fetch
@@ -308,7 +318,7 @@ export function createApp(opts: {
       // 眼鏡の入口は本人の操作なので、家と同じ会話（owner）を使う。BOXP-1074: Even AI は Even 専用の会話。
       const conv =
           modelConv ??
-          (principal === 'notifier' || principal === 'telop'
+          (principal === 'notifier' || principal === 'telop' || principal === 'talk'
             ? undefined
             : principal === 'evenai'
               ? conversations?.evenai
@@ -357,6 +367,9 @@ export function createApp(opts: {
         const result = await telop.generate(x)
         return json(result.status, result.body)
       }
+      // BOXP-1326: 話しかけの中継はこの口だけ。眼鏡・Even は下の許可一覧に無いので 403。
+      if (principal === 'talk' || (isTalkRoute(route) && principal !== 'g2' && principal !== 'evenai'))
+        return await handleTalk(req, route, principal, opts.talk, json)
       if (principal === 'g2') {
         // どの依頼・項目かは残さず、route の形と可否だけを記録する（本文・id・資格は出さない）。
         const allowed = g2Route(method, route, opts.g2Mode)
@@ -426,7 +439,7 @@ export function createApp(opts: {
         for await (const chunk of req) {
           const b = Buffer.from(chunk)
           size += b.length
-          if (size > 16384) return json(413, { error: 'too_large' })
+          if (size > (match?.[2] === 'reply' ? HOME_JSON_BYTES : 16384)) return json(413, { error: 'too_large' })
           chunks.push(b)
         }
         let x: unknown
@@ -464,6 +477,13 @@ export function createApp(opts: {
               if (!conv) return false
               const visit = item.source === 'alertmanager' && isVisitText(reply.value)
               const text = notificationReplyText(item, reply)
+              // BOXP-1326: 通知への返信で言った停止・記録拒否も拾う。元の話しかけは添えない。
+              void opts.talk?.observe({
+                text: reply.value,
+                home: false,
+                requestId: reply.requestId,
+                accepted: false,
+              })
               // session・本文・Idempotency-Key を返信ごとに固定する（再送しても Hermes が同じ run を replay し二重実行しない）。
               const resume = {
                 sessionId: reply.sessionId ?? `kohako-web-reply-${reply.requestId}`,
@@ -561,6 +581,9 @@ export function createApp(opts: {
         return reply(await trial.open(must(act)[1], x.via))
       }
       if (principal === 'notifier') return json(403, { error: 'forbidden' })
+      // BOXP-1322: 声の候補の試聴ページ（本人だけ。置くのは検証用で、設定の SHA-256 と一致する内容だけ）。
+      if (route === 'voice-g') return await handleVoiceLab(req, res, principal, opts.voiceG, json)
+      if (route === 'voice-lab') return await handleVoiceLab(req, res, principal, opts.voiceLab, json)
       // BOXP-1198（仕様 location-spec 決まり B・C）: 位置の状態と更新。本人と検証用（自分の入れ物）だけ。座標は返さない。
       if (route === 'location' || route.startsWith('location/')) {
         if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
@@ -1024,6 +1047,7 @@ export function createApp(opts: {
           enabled: !!conv,
           tts: !!opts.tts,
           stt: opts.sttUrl ? 'whisper' : null,
+          homeCaptions: !!opts.haasUrl,
           sessionStartedAt: conv?.sessionStartedAt,
         })
       // BOXP-560: 手順を開いた時だけ、その手順の実引数（伏字済み）を返す。依頼の照会と同じ認証・同じ会話（owner/verifier 別）の範囲。
@@ -1110,7 +1134,12 @@ export function createApp(opts: {
       if (method !== 'POST' || !['messages', 'approvals', 'transcriptions', 'stt'].includes(route))
         return json(404, { error: 'not_found' })
       if (!conv) return json(503, { error: 'conversation_disabled' })
-      const limit = route === 'transcriptions' || route === 'stt' ? 960000 : 8192,
+      const limit =
+          route === 'transcriptions' || route === 'stt'
+            ? 960000
+            : route === 'messages' && principal === 'owner'
+              ? HOME_JSON_BYTES
+              : 8192,
         chunks: Buffer[] = []
       let size = 0
       for await (const chunk of req) {
@@ -1121,8 +1150,12 @@ export function createApp(opts: {
       }
       const body = Buffer.concat(chunks)
       if (route === 'transcriptions' || route === 'stt') {
-        // BOXP-524 Owner承認: 自動E2E用に既存 verifier にも STT を許可（音声は保存せず whisper へ転送するのみ）。
-        if (!opts.sttUrl) return json(503, { error: 'stt_disabled' })
+        // BOXP-524 Owner承認: 自動E2E用に既存 verifier にも STT を許可（音声は保存せずクラスタ内で認識）。
+        const home = route === 'transcriptions' && req.headers['x-kohako-transcription-mode'] === 'home'
+        const partial = req.headers['x-kohako-transcription-partial'] === '1'
+        const haas = home && !!opts.haasUrl
+        if (partial && !haas) return json(503, { error: 'stt_disabled' })
+        if (!haas && !opts.sttUrl) return json(503, { error: 'stt_disabled' })
         if (
           body.length < 16000 ||
           body.length % 2 ||
@@ -1131,15 +1164,27 @@ export function createApp(opts: {
           return json(400, { error: 'invalid' })
         const start = now(),
           form = new FormData()
-        form.append('file', new Blob([new Uint8Array(pcmToWav(body))], { type: 'audio/wav' }), 'audio.wav')
-        for (const [k, v] of Object.entries(STT_FINAL_FIELDS)) form.append(k, v)
+        form.append(
+          'file',
+          new Blob([new Uint8Array(pcmToWav(partial ? body.subarray(-384000) : body))], { type: 'audio/wav' }),
+          'audio.wav',
+        )
+        if (haas) {
+          form.append('response_format', 'json')
+          form.append('transcript_mode', 'verbatim')
+        } else for (const [k, v] of Object.entries(STT_FINAL_FIELDS)) form.append(k, v)
         try {
-          const response = await fetcher(`${opts.sttUrl}/inference`, {
-            method: 'POST',
-            body: form,
-            signal: AbortSignal.timeout(40000),
-            redirect: 'error',
-          })
+          const disconnected = new AbortController()
+          res.once('close', () => disconnected.abort())
+          const response = await fetcher(
+            haas ? `${opts.haasUrl}/v1/audio/transcriptions` : `${opts.sttUrl}/inference`,
+            {
+              method: 'POST',
+              body: form,
+              signal: AbortSignal.any([AbortSignal.timeout(partial ? 5000 : 40000), disconnected.signal]),
+              redirect: 'error',
+            },
+          )
           if (!response.ok) throw Error()
           const data = (await response.json()) as { text?: unknown }
           if (typeof data.text !== 'string') throw Error()
@@ -1215,6 +1260,10 @@ export function createApp(opts: {
         (x.kind !== 'text' || x.views !== true || !Array.isArray(x.attachments) || x.attachments.length !== 1)
       )
         return json(400, { error: 'invalid' })
+      const homeText = principal === 'owner' && x.kind === 'text' && x.views === true && !watch
+      if (!homeText && size > 8192) return json(413, { error: 'too_large' })
+      if (typeof x.text === 'string' && !(homeText ? fitsHomeText(x.text) : x.text.length <= 500))
+        return json(400, { error: 'invalid' })
       let input: Input
       const files: NonNullable<Extract<Input, { kind: 'text' }>['attachments']> = []
       if (x.attachments !== undefined) {
@@ -1235,8 +1284,9 @@ export function createApp(opts: {
           metas.push(item.meta)
         }
         if (watch && metas.some((m) => m.kind !== 'image')) return json(400, { error: 'invalid' })
-        // 本文 500 字（UTF-8 で最大 2,000 バイト）と入口句などの余白を見込む。
-        files.push(...(await prepareAttachments(metas, attachments, 2048)))
+        // 実際の本文と入口句の余白を見込み、添付本文の配分に含める。
+        const bodyBytes = typeof x.text === 'string' ? Buffer.byteLength(x.text) : 0
+        files.push(...(await prepareAttachments(metas, attachments, Math.max(2048, bodyBytes + 128))))
       }
       if (x.kind === 'visit' && x.attachments === undefined)
         input = {
@@ -1250,7 +1300,6 @@ export function createApp(opts: {
         x.kind === 'text' &&
         typeof x.text === 'string' &&
         (x.text.trim() || files.length) &&
-        x.text.length <= 500 &&
         (x.views === undefined || x.views === true)
       )
         input = {
@@ -1312,6 +1361,18 @@ export function createApp(opts: {
       // 台帳に残る）。新しい発言は Even 保留を台帳に書き終えてから Hermes へ送る（書けなければ送らず 503）。
       // 行は会話と受付番号の組。同じ受付番号の発言が書き込み待ちで重なっても行は 1 つで共有し、重なった要求が全部
       // 片付いた時にその依頼を Even の会話が受け付けていなければ外す（後から断られた要求が先に受け付けた依頼の行を消さない）。
+      // BOXP-1326: 本人の発言から停止・再開・記録拒否を拾い、待っている話しかけを取り下げる。話しかけの直後の返事には
+      // 元の文を Hermes へ渡す本文の末尾にだけ添える（履歴・hash には入れない）。検証用の発言は見ない。
+      if (opts.talk && input.kind === 'text' && principal !== 'verifier') {
+        const note = await opts.talk.observe({
+          text: input.text,
+          home: principal === 'owner' && !input.visit,
+          requestId: input.requestId,
+          accepted: !conv.get(input.requestId) && !conv.busy(),
+        })
+        if (note) input.note = note
+        if (x.expiresAt <= now()) return json(410, { error: 'expired' })
+      }
       let evenRef: GateRef | undefined
       const settleEven = () => {
         if (evenRef) ledger?.unclaim('even', evenRef, () => !!conv.get(must(evenRef).requestId))

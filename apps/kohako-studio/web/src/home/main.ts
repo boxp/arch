@@ -1,3 +1,4 @@
+import { watchLength } from './message'
 import { browserReduceDeps, imageReduceProblem, reduceImage } from './image-reduce'
 import { initFiles } from './files'
 import { Seen, Shared, nextRev, planSync, validateTranscript } from './sync'
@@ -6,7 +7,7 @@ import { submitAction } from './composer'
 import { must } from '../must'
 import './activity.css'
 import { validateActivity, renderActivity, tickActivity } from './activity'
-import { createDictation, supportsDictation, appendDictation } from './dictation'
+import { createDictation, supportsDictation, appendDictation, captionsAllowed } from './dictation'
 import {
   createSegmenter,
   frameSize,
@@ -129,9 +130,11 @@ import {
   type Rect,
   type Zone,
 } from './touch'
+import { createSpeechTurn } from './speechturn'
 import { createVoicePlayer, replyTextWaitMs, speechHoldsQueue, splitVoiceSentences } from './voice'
 import { chibiVoice, createChibiEngine } from './chibi'
 import { announcementText, canSpeak, spokenText } from './noticeSpeech'
+import { initTalk } from './talk'
 import { parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
 import {
   acquire,
@@ -472,11 +475,12 @@ const watchMuted = new Set<string>()
 
 // ---- 会話の状態（Studio と同じ） ----
 let voiceTrouble = false
-/** 読み上げを本人が止めて「続きから読む」を出している（送信待ちの自動送信で再開位置を消さないため）。 */
+/** 読み上げを本人が OFF にして止め「続きから読む」を出している（送信待ちの自動送信で再開位置を消さないため）。 */
 let speechPaused = false
 let state: State = 'offline',
   enabled = false,
   stt = false,
+  homeCaptions = false,
   requestId = '',
   started = 0,
   approvalId = '',
@@ -1177,6 +1181,8 @@ window.addEventListener('resize', () => {
   if (shapeOf() === 'portrait') closeStatus()
 })
 window.visualViewport?.addEventListener('resize', () => refreshScene())
+const messageLength = watchLength(message)
+message.before(messageLength.note)
 message.addEventListener('input', () => {
   typedSinceLoad = true
   typingUntil = Date.now() + 2000
@@ -1544,6 +1550,7 @@ async function initialize() {
           draftRestored = true
         }
       }
+      messageLength.check()
       if (restored) queue.hold('auth')
       if (restored || draftRestored) addHistory('お知らせ', restoredNotice(draftRestored, merged, restored))
       tab.set(REAUTH_KEY, null)
@@ -1551,6 +1558,7 @@ async function initialize() {
     }
     enabled = conv.data.enabled === true
     stt = enabled && !!conv.data.stt
+    homeCaptions = enabled && conv.data.homeCaptions === true
     netDown = false
     connection.title = 'Web専用の会話・端末間で共有中'
     connection.textContent = enabled ? '接続中' : '会話オフ'
@@ -1930,12 +1938,8 @@ function playReply() {
       if (generation !== speechGeneration) return
       speechNext = index + 1
     },
-    // 読み上げ失敗で止めた送信待ちは、続きを読み終えたら元どおり自動送信へ戻す。
     onEnd: () => {
-      if (generation !== speechGeneration) return
-      clearSpeechResume()
-      if (queue.held === 'speech') queue.resume()
-      if (state === 'speaking') show('done')
+      if (generation === speechGeneration) speechTurn.finish()
     },
     onError: () => {
       if (generation !== speechGeneration) return
@@ -2061,7 +2065,7 @@ speech.addEventListener('change', () => {
 mixBox.addEventListener('change', () => {
   if (!mixBox.checked && speech.checked) primeVoiceAudio()
 })
-/** 読み上げを止める。pause は本人の「止める」/読み上げOFF で、続きが残るなら送信待ちの自動送信を止めて再開位置を守る（録音開始など新しい発言のための中断では止めない）。 */
+/** 読み上げを途中で止める。pause は読み上げOFF で、続きが残るなら送信待ちの自動送信を止めて再開位置を守る（録音開始など新しい発言のための中断では止めない）。 */
 function hushNow(pause = false) {
   clearReading()
   voicePlayer.cancel()
@@ -2073,7 +2077,19 @@ function hushNow(pause = false) {
     offerSpeechResume()
   }
 }
-hush.addEventListener('click', () => hushNow(true))
+// BOXP-1327: 「読み上げをスキップ」は今の発言の残りの音だけを飛ばし、読み終えた時と同じに次の発言へ進む。
+const speechTurn = createSpeechTurn({
+  speaking: () => state === 'speaking',
+  silence: () => {
+    voicePlayer.cancel()
+    speaker?.cancel()
+    if (actingEnabled) interruptActing()
+  },
+  clear: clearSpeechResume,
+  queue,
+  done: () => show('done'),
+})
+hush.addEventListener('click', speechTurn.skip)
 
 // ---- 送信待ち（BOXP-508） ----
 /** 入力欄からの送信を送信待ちへ積むか。応答待ち中・送信中・読み上げ中、または送信待ち（保留を含む）が残っている間は順序を守るため積む（読み上げを新しい発言で中断しない）。 */
@@ -2087,7 +2103,7 @@ function holdFor(): HoldReason | null {
   if (netDown || state === 'offline') return 'offline'
   if (state === 'stopped') return 'stopped'
   if (state === 'failed') return 'failed'
-  // 読み上げ失敗・本人の停止で「続きから読む」を出している間は、次の送信で再開位置が消えないよう自動送信を止める。
+  // 読み上げ失敗・読み上げ OFF で「続きから読む」を出している間は、次の送信で再開位置が消えないよう自動送信を止める。
   if (
     speechHoldsQueue({
       trouble: voiceTrouble,
@@ -2670,7 +2686,8 @@ el('visit').addEventListener('click', () => {
 })
 el<HTMLFormElement>('form').addEventListener('submit', (event) => {
   event.preventDefault()
-  const text = message.value.trim() || (chips.length ? '添付ファイルを見てください' : '')
+  if (!messageLength.check()) return
+  const text = message.value.trim() ? message.value : chips.length ? '添付ファイルを見てください' : ''
   if (!text || touchActive || !enabled || recording || starting) return
   if (chips.length && chips.some((x) => !x.id)) {
     attachmentNote('添付のアップロード完了を待つか、失敗した添付を × で取り消してから送信してください。')
@@ -3069,7 +3086,8 @@ stop.addEventListener('click', async () => {
 // ---- 音声入力 ----
 const recordCancel = el<HTMLButtonElement>('record-cancel'),
   recordStatus = el('record-status'),
-  dictationNote = el('dictation-note')
+  dictationNote = el('dictation-note'),
+  caption = el('dictation-caption')
 const syncDictationNote = () => {
   dictationNote.hidden = !stt || (dictation.state === 'idle' && !recordStatus.textContent)
 }
@@ -3083,10 +3101,22 @@ if (!supported) recordStatus.textContent = 'このブラウザでは音声入力
 const dictation = createDictation({
   getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
   createContext: () => new AudioContext(),
-  transcribe: (pcm) =>
+  captionsEnabled: () => captionsAllowed(location.search, homeCaptions),
+  onCaption: (text) => {
+    caption.textContent = text
+    caption.hidden = !text
+    if (text) caption.scrollTop = caption.scrollHeight
+  },
+  transcribe: (pcm, options) =>
     call('transcriptions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream', 'X-Kohako-Transcription-Id': crypto.randomUUID() },
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Kohako-Transcription-Id': crypto.randomUUID(),
+        'X-Kohako-Transcription-Mode': 'home',
+        ...(options?.partial ? { 'X-Kohako-Transcription-Partial': '1' } : {}),
+      },
+      signal: options?.signal,
       body: new Blob([new Uint8Array(pcm)]),
     }),
   now: () => Date.now(),
@@ -3131,8 +3161,7 @@ const dictation = createDictation({
   },
   onAuth: (status, data) => fail(status, data),
   onText: (text) => {
-    const result = appendDictation(message.value, text, message.maxLength)
-    message.value = result.value
+    message.value = appendDictation(message.value, text)
     message.focus()
     message.setSelectionRange(message.value.length, message.value.length)
     message.dispatchEvent(new Event('input', { bubbles: true }))
@@ -3144,7 +3173,6 @@ const dictation = createDictation({
         syncDictationNote()
       }
     }, 10000)
-    if (result.truncated) setError('入力欄の上限（500文字）を超えたため、末尾を省略しました。')
     syncDictationNote()
   },
 })
@@ -4326,21 +4354,22 @@ function followRequest(id: string, text: string): boolean {
   void poll(requestId)
   return true
 }
+const canAnnounce = () =>
+  watchState.phase === 'off' &&
+  enabled &&
+  !busy &&
+  !unconfirmed &&
+  !queue.size &&
+  !dispatching &&
+  !netDown &&
+  !recording &&
+  !starting &&
+  !touchActive &&
+  !CONVERSING.includes(state)
 const inbox = initInbox(
   followRequest,
   {
-    canAnnounce: () =>
-      watchState.phase === 'off' &&
-      enabled &&
-      !busy &&
-      !unconfirmed &&
-      !queue.size &&
-      !dispatching &&
-      !netDown &&
-      !recording &&
-      !starting &&
-      !touchActive &&
-      !CONVERSING.includes(state),
+    canAnnounce,
     announce: (item, actions, more) => {
       const text = announcementText(item, more)
       // BOXP-756: 読み上げ ON なら、案内文（見出し＋本文）を返答と同じ声・同じ再生器で読む。
@@ -4376,11 +4405,13 @@ const inbox = initInbox(
       // BOXP-646: 受信箱（BOXP-568）と同じく、選択肢ボタンと自由文の返信を並べて出す。
       for (const choice of noticeChoices(item)) button(choice.text, () => void sendNotice('choice', choice.value))
       const input = document.createElement('textarea')
-      input.maxLength = 500
+      input.value = actions.draft
+      input.addEventListener('input', () => actions.edit(input.value))
+      const length = watchLength(input)
       input.placeholder = '返信を入力'
-      box.append(input)
+      box.append(input, length.note)
       button('返信する', () => {
-        if (input.value.trim()) void sendNotice('text', input.value)
+        if (length.check() && input.value.trim()) void sendNotice('text', input.value)
       })
       button('受信箱で開く', () => {
         box.hidden = true
@@ -4552,6 +4583,57 @@ function pruneHistory(gone: string[]) {
     setBubble('（前の返答は保存期間を過ぎたため、表示を終了しました）')
   } else renderChat()
 }
+/**
+ * BOXP-1326: コハコからの話しかけ（7 日間の試行）。お知らせの前置き・選択肢は付けず、コハコの発言として 1 回だけ出す。
+ * 返事はいつもの入力欄から送る（元の話しかけは BFF が添える）。
+ */
+const talk = initTalk({
+  call,
+  free: () => canAnnounce() && el('notice-actions').hidden && el('reply-choices').hidden && !message.value.trim(),
+  spoken: () => history.filter((e) => e.who === 'あなた').at(-1)?.at,
+  show: (text) => {
+    const speak = canSpeak({
+      on: speech.checked,
+      voice: prefs.voice,
+      deviceVoice: !!speaker,
+      resumePending: !resumeSpeech.hidden,
+    })
+    setBubble(text)
+    addHistory('コハコ', text)
+    stage?.setEmotion('smile')
+    const box = el('notice-actions'),
+      status = el('notice-status'),
+      stop = document.createElement('button')
+    stop.type = 'button'
+    stop.textContent = 'もう話しかけないで'
+    stop.addEventListener('click', async () => {
+      stop.disabled = true
+      if (await talk.stop())
+        setBubble('わかりました。こちらからは話しかけません。「話しかけを再開して」と言えば戻します。')
+      else {
+        stop.disabled = false
+        status.textContent = '止められませんでした。もう一度押してください。'
+      }
+    })
+    box.replaceChildren(stop)
+    status.textContent = ''
+    box.hidden = false
+    updateMessage()
+    // 返事がなければ 10 分でボタンをしまい、吹き出しはいつもどおり引っ込む。
+    window.setTimeout(() => {
+      if (stop.parentElement !== box || box.hidden) return
+      box.hidden = true
+      updateMessage()
+    }, 600_000)
+    report.talk = { shownAt: Date.now(), speak }
+    if (speak) {
+      clearSpeechResume()
+      speechChunks = splitVoiceSentences(splitSentences(spokenText(text)))
+      speechNext = 0
+      playReply()
+    }
+  },
+})
 // 家の盤。段 1 は閲覧、段 2a で並べ替え・メモ（本人で適用口が開いている時だけ）。
 // BOXP-1017 段 2: ノートのプレビュー（読むだけ）。盤と同じ戻り方で、盤の上にも重なる。
 // BOXP-1046: ノートのプレビューからコハコに相談する（いつもの会話とは別の会話）。プレビューの初期化中に届く知らせは、相談の初期化で読み直す。

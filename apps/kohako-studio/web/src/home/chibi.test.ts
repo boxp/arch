@@ -21,7 +21,7 @@ it('keeps コハク as the default and keeps a saved chibi voice as it is', () =
   expect(parsePrefs('{"voice":"drama3"}').voice).toBe('kohaku')
 })
 
-it('maps only the two chibi choices to a chibi-tts voice', () => {
+it('maps the standard chibi choices to a chibi-tts voice', () => {
   expect(chibiVoice('chibi-mio')).toBe('mio')
   expect(chibiVoice('chibi-yamato')).toBe('yamato')
   expect(chibiVoice('kohaku')).toBeNull()
@@ -39,7 +39,7 @@ it('labels the chibi choices and notes their licence and that the voices are not
   expect(html).toContain('<option value="chibi-mio">chibi-tts mio（端末で合成・試用）</option>')
   expect(html).toContain('<option value="chibi-yamato">chibi-tts yamato（端末で合成・試用）</option>')
   expect(html).toContain(
-    'chibi-tts / chibi-yomi（Simulacra、Apache-2.0）。mio・yamato は文章から設計した合成の声で、実在の人の声ではありません。',
+    'chibi-tts / chibi-yomi（Simulacra、Apache-2.0）。G・mio・yamato は Irodori-TTS（MIT）で文章から設計した合成の声で、実在の人の声ではありません。',
   )
 })
 

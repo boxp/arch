@@ -307,3 +307,17 @@ body[data-shape="portrait"][data-message="0"]:not([data-kbd="1"]):has(.bubble[da
 /* ノートは紙の印（角を折った紙） */
 .home-link.home-note::before{border-radius:2px;background:linear-gradient(225deg,currentColor 0 22%,transparent 22%),linear-gradient(transparent 45%,currentColor 45% 52%,transparent 52% 68%,currentColor 68% 75%,transparent 75%)}
 .phone-relay-list{list-style:none;margin:8px 0 0;padding:0}.phone-relay-list li{border-top:1px solid #ddd;padding:6px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center}.phone-relay input[type=text]{flex:1;min-width:10em}
+
+/* フォーカス時の自動拡大を避ける。盤など各パネルの小さい文字指定より優先する。 */
+@media (pointer: coarse){
+  textarea,input[type=text],input[type=search],input:not([type]){font-size:max(16px,1em) !important}
+}
+
+.dictation-caption {
+  width: 100%;
+  overflow: hidden;
+  line-height: 1.5;
+  max-height: 3em;
+  overflow-wrap: anywhere;
+}
+.dictation-caption[hidden] { display: none; }

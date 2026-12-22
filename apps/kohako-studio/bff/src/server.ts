@@ -1,6 +1,7 @@
 import { createFilesReader } from './files.js'
 import { createPdfReader } from './pdf.js'
 import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
 import { readConfig } from './config.js'
 import { createJwksProvider } from './jwks.js'
 import { createAuth } from './auth.js'
@@ -23,6 +24,8 @@ import { createGateLedger, openLedger } from './gate-ledger.js'
 import { createAttachments } from './attachments.js'
 import { createTts } from './tts.js'
 import { createApp } from './app.js'
+import { createTalk } from './talk.js'
+import { createVoiceLab, VOICE_G_SHA256 } from './voice-lab.js'
 import { createLocationStore, fileText } from './location-share.js'
 import { createBoardSummary, createG2Reference, createSharedContext } from './g2-context.js'
 const config = readConfig(process.env)
@@ -42,6 +45,8 @@ const authenticate = createAuth({
   g2Username: config.g2Username,
   g2Audience: config.g2Audience,
   evenaiUsername: config.evenaiUsername,
+  talkEnabled: config.talkStartAt !== undefined,
+  talkUsername: config.talkUsername,
   now: Date.now,
 })
 const hermes =
@@ -139,6 +144,37 @@ await Promise.all([
   conversations?.evenai.restore(),
   ...[...(conversations?.verifierModels.values() ?? [])].map((c) => c.restore()),
 ])
+// BOXP-1326: 家のコハコが自分から話しかける試行。開始の設定が無くても、控えの 30 日削除と「話しかけないで」は続ける。
+const talkPath = config.dataDir ? join(config.dataDir, 'talk.json') : undefined
+const talk =
+  talkPath && conversations
+    ? await createTalk({
+        store: {
+          // 無ければ初回。読めない時は null（talk.ts が止まった状態から始める）。
+          load: () =>
+            readFile(talkPath, 'utf8').then(
+              (s) => {
+                try {
+                  return JSON.parse(s) as unknown
+                } catch {
+                  return null
+                }
+              },
+              (e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? undefined : null),
+            ),
+          save: (v) => atomic(talkPath, v),
+        },
+        now: Date.now,
+        startAt: config.talkStartAt,
+        source: conversations.owner.talkSource,
+        lastUse: () => Math.max(conversations.owner.lastUse, conversations.evenai.lastUse),
+        busy: () => conversations.owner.busy() || conversations.evenai.busy(),
+        notices: () =>
+          (notifications?.list().items ?? [])
+            .filter((i) => Date.now() - Date.parse(i.receivedAt) < 86_400_000)
+            .map((i) => `${i.title}\n${i.body}`),
+      })
+    : undefined
 // 会話が追っている依頼は会話が終了を確かめる。それ以外の台帳の行（結果不明・旧版から変換・通知返信）は台帳が裏で照会する。
 ledger?.track(
   ({ conv, requestId }) =>
@@ -205,6 +241,7 @@ const server = createServer(
       clientId: config.phoneRelayClientId,
     },
     telop: config.telopEnabled,
+    talk,
     location,
     kanban: createKanban({ base: config.kanbanBase, fetch, now: Date.now }),
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
@@ -212,8 +249,18 @@ const server = createServer(
     pdf: createPdfReader({ base: config.noteBase, fetch }),
     files: createFilesReader({ base: config.noteBase, fetch }),
     noteChat,
+    // 試聴ページの保存領域が使えなくても、家の起動は止めない（ページは 404）。
+    voiceG: await createVoiceLab(config.dataDir, VOICE_G_SHA256, 'voice-g').catch((e: NodeJS.ErrnoException) => {
+      console.error(`kohako voice G disabled: ${e.code ?? e.name}`)
+      return undefined
+    }),
+    voiceLab: await createVoiceLab(config.dataDir, config.voiceLabSha256).catch((e: NodeJS.ErrnoException) => {
+      console.error(`kohako voice lab disabled: ${e.code ?? e.name}`)
+      return undefined
+    }),
     status: createStatus({ fetch, now: Date.now, quotaUrl: config.quotaUrl, boardUrl: config.boardUrl }),
     sttUrl: config.sttUrl,
+    haasUrl: config.haasUrl,
     tts: config.ttsUrl
       ? createTts({ url: config.ttsUrl, fetcher: fetch, now: Date.now, concurrency: config.ttsConcurrency })
       : undefined,
@@ -234,6 +281,7 @@ const shutdown = () => {
       await Promise.all([
         deviceTrial?.flush(),
         phoneRelay?.flush(),
+        talk?.flush(),
         notifications?.flush(),
         conversations?.owner.flush(),
         conversations?.verifier.flush(),

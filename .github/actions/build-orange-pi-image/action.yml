@@ -19,9 +19,11 @@ runs:
       with:
         platforms: linux/arm64
 
-    - name: Verify Armbian build dependencies
+    - name: Install Armbian build dependencies
       shell: bash
       run: |
+        sudo apt-get update -q
+        sudo apt-get install -y -q debootstrap qemu-user-static
         command -v debootstrap
         command -v qemu-aarch64-static
 
@@ -103,7 +105,8 @@ runs:
           PROGRESS_LOG_TO_FILE=yes \
           SYNC_CLOCK=no \
           SKIP_EXTERNAL_TOOLCHAINS=yes \
-          INCLUDE_HOME_DIR=yes
+          INCLUDE_HOME_DIR=yes \
+          ENABLE_EXTENSIONS=fixed-kernel
         
         echo "🎯 Armbian build with customization completed!"
         
@@ -148,6 +151,10 @@ runs:
         EOF
         
         echo "FINAL_IMAGE=$FINAL_IMAGE" >> "$GITHUB_ENV"
+
+    - name: Verify that the image boots a fixed kernel
+      shell: bash
+      run: .github/scripts/verify-orange-pi-image-kernel.sh "$FINAL_IMAGE"
 
     - name: Configure AWS credentials
       uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4

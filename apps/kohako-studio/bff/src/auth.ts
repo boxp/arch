@@ -79,12 +79,15 @@ export function createAuth(options: {
    * 開ける route は app.ts の evenaiRoute（送信と自分の依頼の読み取りだけ。承認・停止は家の画面だけ）。
    */
   evenaiUsername?: string
+  /** BOXP-1326: 話しかけの試行の中継（POST talk/material・talk/decision だけ）に使う principal。試行の設定がある時だけ有効。 */
+  talkEnabled?: boolean
+  talkUsername?: string
   review?: (token: string, audience: string) => Promise<Review>
 }) {
   const cache = new Map<string, number>()
   return async (
     headers: import('node:http').IncomingHttpHeaders,
-  ): Promise<'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai' | null> => {
+  ): Promise<'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai' | 'talk' | null> => {
     const jwt = headers['cf-access-jwt-assertion']
     if (typeof jwt === 'string') {
       const result = await verifyAccessJwt(jwt, { ...options, now: options.now })
@@ -107,6 +110,7 @@ export function createAuth(options: {
           options.g2Enabled && !!options.g2Username && !!options.g2Audience,
         ],
         ['evenai', EVENAI_TOKEN_AUDIENCE, options.evenaiUsername, !!options.evenaiUsername],
+        ['talk', 'kohako-bff-talk', options.talkUsername, options.talkEnabled && !!options.talkUsername],
       ] as const
     ).filter((p) => p[3])
     // Pod の確認は 60 秒使い回すが、本人の証明は依頼ごとに確かめる（期限切れ・別 AUD・本人以外はその場で拒否）。

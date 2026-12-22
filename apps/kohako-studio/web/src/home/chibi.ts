@@ -2,11 +2,12 @@
 // 合成は Web Worker の WebAssembly（chibi.worker.ts）で行い、文は端末の外へ出さない。このモジュールは Worker との受け渡しと
 // WAV への書き出しだけを持ち、chibi-runtime 本体は Worker 側だけが読み込む（選んだ時だけ取りに行く）。
 
-export type ChibiVoiceName = 'mio' | 'yamato'
+export type ChibiVoiceName = 'mio' | 'yamato' | 'kohako-akarui'
 /** 設定の保存値 → chibi-tts の声。chibi 以外の声は null。 */
 export function chibiVoice(voice: string): ChibiVoiceName | null {
   if (voice === 'chibi-mio') return 'mio'
   if (voice === 'chibi-yamato') return 'yamato'
+  if (voice === 'chibi-g') return 'kohako-akarui'
   return null
 }
 /** モデルを置く場所（同じ家のサイト。画像のビルドで固定 revision から取り、SHA-256 を確かめて同梱する）。 */

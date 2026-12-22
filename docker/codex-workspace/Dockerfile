@@ -1,28 +1,28 @@
 FROM ubuntu:26.04@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944
 
 # Keep pinned versions here covered by renovate.json5 customManagers when adding new tools.
-ARG CODEX_VERSION=0.178.0
-ARG CLAUDE_CODE_VERSION=2.1.348
+ARG CODEX_VERSION=0.179.0
+ARG CLAUDE_CODE_VERSION=2.1.354
 # BOXP-735: official Grok Build CLI (xai-security). Used only for the Owner's device-code
 # login on codex-auth and the isolated X read check; never with XAI_API_KEY.
-ARG GROK_CLI_VERSION=1.0.114
+ARG GROK_CLI_VERSION=1.0.116
 ARG EVEN_TERMINAL_VERSION=0.20.1
 ARG PI_AGENT_VERSION=1.10.0
 ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
-ARG GH_VERSION=2.107.0
+ARG GH_VERSION=2.108.0
 ARG GHQ_VERSION=1.12.0
 ARG GWQ_VERSION=0.1.2
 ARG CEEKER_VERSION=0.5.0
-ARG BABASHKA_VERSION=1.13.231
+ARG BABASHKA_VERSION=1.13.232
 ARG LAZYGIT_VERSION=0.68.0
 ARG YAZI_VERSION=26.9.1
 ARG CURSOR_AGENT_VERSION=2026.06.12-19-59-36-f6aba9a
 # BOXP-630: Google Antigravity CLI (agy). Pinned to the release manifest
 # (https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json)
 # and verified with its sha512. Update all three values together.
-ARG ANTIGRAVITY_CLI_VERSION=1.5.12
-ARG ANTIGRAVITY_CLI_BUILD=5281398513336320
-ARG ANTIGRAVITY_CLI_SHA512=26de25fccb3fbf0b093e090ce14a14ac1df1ec3e90ef4ea6106887d3a81b0cc9edb0dadea7b9101d07f9606eba159062a6fb7b78e91b73f7520684a24db73428
+ARG ANTIGRAVITY_CLI_VERSION=1.6.1
+ARG ANTIGRAVITY_CLI_BUILD=5833254750781440
+ARG ANTIGRAVITY_CLI_SHA512=30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0
 # BOXP-634: xterm.js for the auth gateway page, served from the image (no CDN).
 # sha512 = the npm registry dist.integrity of each tarball (hex). Update together.
 ARG XTERM_VERSION=5.5.0
@@ -231,10 +231,15 @@ COPY qwen-eval/ /opt/codex-workspace/qwen-eval/
 COPY novel-board/ /opt/codex-workspace/novel-board/
 COPY recurring-events/ /opt/codex-workspace/recurring-events/
 COPY model-catalog.edn /opt/codex-workspace/model-catalog.edn
+COPY novel-model-overrides.edn /opt/codex-workspace/novel-model-overrides.edn
+RUN bb -e '(let [read-edn (comp clojure.edn/read-string slurp)] (prn (update (read-edn "/opt/codex-workspace/model-catalog.edn") :roles merge (read-edn "/opt/codex-workspace/novel-model-overrides.edn"))))' > /opt/codex-workspace/novel-model-catalog.edn
+ENV CODEX_NOVEL_BOARD_MODEL_CATALOG=/opt/codex-workspace/novel-model-catalog.edn
 COPY model-updates/ /opt/codex-workspace/model-updates/
 COPY infra-diagram-refresh/ /opt/codex-workspace/infra-diagram-refresh/
 COPY site-refresh/ /opt/codex-workspace/site-refresh/
+COPY ci-inventory/ /opt/codex-workspace/ci-inventory/
 COPY kohako-telop/ /opt/codex-workspace/kohako-telop/
+COPY kohako-talk/ /opt/codex-workspace/kohako-talk/
 COPY skills/ /opt/codex-workspace/skills/
 # BOXP-634: Owner-only login page for the AI CLIs (codex-auth.b0xp.io).
 COPY auth-gateway/ /opt/codex-workspace/auth-gateway/
@@ -269,6 +274,7 @@ RUN chmod 0755 /usr/local/bin/codex-workspace-entrypoint /usr/local/bin/even-ter
     && find /opt/codex-workspace/recurring-events -type f -name "*.bb" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/model-updates -type f -name "*.bb" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/site-refresh -type f -name "*.bb" -exec chmod 0755 {} + \
+    && find /opt/codex-workspace/ci-inventory -type f -name "*.bb" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/infra-diagram-refresh -type f \( -name "*.bb" -o -name "*.sh" \) -exec chmod 0755 {} +
 
 EXPOSE 2222 3456

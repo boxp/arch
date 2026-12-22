@@ -6,7 +6,7 @@ Node 22 で `cd web && npm ci && npm run typecheck && npm run check && npm test 
 
 Web と BFF は別イメージです（BOXP-1036）。`docker build -t kohako-studio-web .` で Web（nginx :8080、既定コマンド `nginx -g 'daemon off;'`）を、`docker build -t kohako-studio-bff bff` で BFF（:8787）を作り、それぞれ非 root で別の Pod として実行します。CI は Web を毎回、BFF は `bff/` の中身（git tree hash）が公開中の `latest` と違う時だけ作り直すため、`bff/` 以外の変更の配備では BFF は入れ替わりません（判定は `ci/bff-image-needed.sh`、仕様は vault の `Projects/kohako-home/image-split-spec.md`）。Web は `/kohako/studio.html` と `/kohako/live2d.html` で公開し、API と `/healthz` は BFF にプロキシします。
 
-BFF は Owner 認証用に `KOHAKO_ACCESS_TEAM_DOMAIN`、`KOHAKO_ACCESS_AUD`、`KOHAKO_OWNER_EMAILS`、Hermes 接続用に `KOHAKO_HERMES_URL`、`KOHAKO_HERMES_KEY`、`KOHAKO_HERMES_TOOLSETS` を環境から読みます。音声認識には `KOHAKO_STT_URL` を任意で設定します。Verifier は `KOHAKO_VERIFIER_ENABLED=true` で有効になり、`KOHAKO_VERIFIER_USERNAME` で対象 ServiceAccount を指定できます。TokenReview の権限と専用 audience の投影 token が必要です。 Verifier は自動検証用に会話（承認は deny のみ）に加えて音声認識 `transcriptions` と読み上げ `tts` を使えます（BOXP-524 Owner承認）。通知API・承認の許可は Owner のみです。
+BFF は Owner 認証用に `KOHAKO_ACCESS_TEAM_DOMAIN`、`KOHAKO_ACCESS_AUD`、`KOHAKO_OWNER_EMAILS`、Hermes 接続用に `KOHAKO_HERMES_URL`、`KOHAKO_HERMES_KEY`、`KOHAKO_HERMES_TOOLSETS` を環境から読みます。音声認識には `KOHAKO_STT_URL` を任意で設定します。 home 通常マイクのみ Haas に切り替える場合は、クラスタ内サービスの origin を `KOHAKO_HAAS_URL` に設定します。未設定時は既存の Whisper を使い、途中認識は行いません。Haas が利用可能なとき、home 通常マイクでは録音中に読み取り専用の字幕を表示します。`?captions=1` でも表示し、`?captions=0` や未知の値では表示しません。Haas が利用できない場合は指定にかかわらず字幕を表示しません。音声は保存されず、確定文は送信せず下書きに追記されます。Studio と「一緒に見る」は引き続き Whisper を使います。Verifier は `KOHAKO_VERIFIER_ENABLED=true` で有効になり、`KOHAKO_VERIFIER_USERNAME` で対象 ServiceAccount を指定できます。TokenReview の権限と専用 audience の投影 token が必要です。 Verifier は自動検証用に会話（承認は deny のみ）に加えて音声認識 `transcriptions` と読み上げ `tts` を使えます（BOXP-524 Owner承認）。通知API・承認の許可は Owner のみです。
 
 試作は Studio と Web リグ画面の選択欄で比較できます。クエリなしでは最新の試作 v12（担当不採用・本人確認用）を表示し、v0〜v3、v5、v6、v11 に戻せます。v4、v7〜v10 は p2lrt が消失したため比較画像と不採用理由を表示します。
 
@@ -66,7 +66,9 @@ web はステートレスな複数レプリカ、BFF は単一 writer の 1 レ�
 
 直近24時間・最大50件の発言と返答、進行中の実行状態・停止・承認を同じ本人の端末間で共有します。Hermes の同一 session を使うため、別端末からも同じ文脈で続きを話せます。同時送信は1件だけ受理します。
 
-未送信の草稿、送信待ち、受理未確認の控え、なでる反応、読み上げ、通知返信の本文、Telegram/G2 の会話は共有しません。本文は500字まで、BFF の `KOHAKO_DATA_DIR/conversations-kohako-web.json` に保存され、24時間で削除されます（誰も開いていなくても BFF が1分ごとに見回って消します）。開いたままの端末の画面からも、期限切れや最新50件から外れた発言・返答は次の同期で消えます。
+未送信の草稿、送信待ち、受理未確認の控え、なでる反応、読み上げ、通知返信の本文、Telegram/G2 の会話は共有しません。家の会話本文は100,000文字（Unicode コードポイント）まで。BFF の `KOHAKO_DATA_DIR/conversations-kohako-web.json` に保存され、24時間で削除されます（誰も開いていなくても BFF が1分ごとに見回って消します）。開いたままの端末の画面からも、期限切れや最新50件から外れた発言・返答は次の同期で消えます。
+
+通常の会話と、受信箱・吹き出しの通知への自由返信は同じ上限です。改行や前後の空白も数えます。貼り付けた文が長すぎる場合は全文を入力欄に残し、分割を案内します。通知の文脈と添付は本文の文字数に含めません。添付文書の同送量は会話本文のバイト数に応じて減り、同送できない部分は従来の添付読み取り機能で参照できます。
 
 ## 現場（BOXP-599）
 
@@ -93,3 +95,7 @@ BFF は家の発言だけで位置を受け付け、10分より古い位置は�
 ## ノートの相談（BOXP-1046）
 
 家のノートプレビューで `コハコに相談` を押すと、いつもの会話とは別の会話（Hermes の session `kohako-note-<乱数>`、検証用は `kohako-verify-note-<乱数>`）でそのノートについて聞けます。本文の文を選ぶと `選んだ所を聞く` で引用を付けられます。コハコへ渡るのは `送信`（と失敗後の `もう一度送る`・`読み直して送る`）を押した時だけで、最初の送信で BFF が読み取り口から読んだノートの本文（48,000 バイトを超える時は見出しの一覧と節 1 つ）を区切った資料として渡します。画面の版と今の版が違えば渡しません（409 `note_changed`）。道具は使えません（承認の求めは拒否、道具の開始を見たら run を止める）。やりとりは BFF のメモリにだけ、ノート 20 個・24 時間まで置き、本文は残しません。いつもの会話の履歴・読み上げ・吹き出し・通知には出ません。BFF の環境 `KOHAKO_NOTE_CHAT=1` で有効（既定は無効。本人はノートの読み取り口 `KOHAKO_NOTE_BASE_URL` も要る）。仕様は vault の `Projects/kohako-home/note-consult-spec.md`、実ブラウザの確認は `verify/home/consult1046.mjs`（`verify/home/docs/consult1046.md`）。
+
+## 声の候補の試聴ページ（BOXP-1322・本人限定）
+
+`https://kohako-home.b0xp.io/kohako/voice-lab` は、学習した声の候補を聴き比べる HTML 1 ファイル（音源・重み・WASM を内蔵）を返します。中身は公開できないため、リポジトリにもイメージにも入れず、BFF の `KOHAKO_DATA_DIR/voice-lab/` にだけ置きます。BFF の環境 `KOHAKO_VOICE_LAB_SHA256`（小文字 64 桁）に書いた SHA-256 と一致する内容だけを受け取り、本人と検証用にだけ `private, no-store` で返します。設定を外すと 404 になり、起動時に保存済みのファイルも消えます。置く時は codex-workspace から検証用 token（audience `kohako-bff-verifier`）を付けて同じパスへ `PUT` します（64 MiB まで、長さの指定が必要）。仕様は vault の `Projects/kohako-home/voice-lab-1322-spec.md`。

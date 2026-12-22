@@ -327,6 +327,15 @@
       depNameTemplate: "node",
       datasourceTemplate: "node-version"
     },
+    // BOXP-1343: GPU worker image の build で入れる ansible (scripts/images/build-gpu-worker-image.sh)。
+    // 版の範囲と自動 merge なしは下の packageRules。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^scripts/images/build-gpu-worker-image\\.sh$/"],
+      matchStrings: ["ANSIBLE_VERSION=(?<currentValue>[0-9.]+)"],
+      depNameTemplate: "ansible",
+      datasourceTemplate: "pypi",
+    },
     // BOXP-852: Renovate 監視漏れの是正。ここから下の manager は、検査
     // scripts/renovate-coverage/check.bb (test.yaml の job renovate-coverage) が見つけた
     // 「固定されているのに Renovate が抽出していなかった」依存を追わせるもの。
@@ -516,6 +525,18 @@
       packageNameTemplate: "firefox-esr",
       datasourceTemplate: "custom.firefox-esr",
       versioningTemplate: "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)esr$"
+    },
+    // BOXP-839: Orange Pi image に入れる修正済み kernel。image と dtb は同じ版を使う (下の packageRules で自動 merge しない)。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^userpatches/extensions/fixed-kernel\\.sh$/"],
+      matchStrings: [
+        "FIXED_KERNEL_VERSION=\"(?<currentValue>[0-9.]+)\""
+      ],
+      depNameTemplate: "linux-image-current-sunxi64",
+      datasourceTemplate: "deb",
+      registryUrlTemplate: "https://apt.armbian.com?suite=noble&components=main&binaryArch=arm64",
+      versioningTemplate: "deb"
     }
   ],
   customDatasources: {
@@ -806,6 +827,16 @@
       automerge: false,
       addLabels: ["manual-review-required"],
     },
+    // BOXP-1343: GPU worker image の ansible。workflow (build-worker-image.yml) は base に jammy (Python 3.10) も
+    // 選べ、ansible 11 以降は Python 3.11 以上が要るので 10 系までに限る。image は手動 build でしか確かめられない
+    // ので自動 merge しない (版を上げるかは PR で Owner が決める)。
+    {
+      matchFileNames: ["scripts/images/build-gpu-worker-image.sh"],
+      matchPackageNames: ["ansible"],
+      allowedVersions: "<11",
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
     // BOXP-852: 公開時刻を返さない datasource の更新は、preset の minimumReleaseAge (3 days) が何日待っても
     // 満たされず、internalChecksFilter の既定 strict では PR も Dashboard の承認候補も出ない。git-refs の
     // digest 更新は preset が enabled: false にもしている (pstack は 188 commit 遅れても検知が出なかった)。
@@ -856,6 +887,12 @@
       matchManagers: ["terraform"],
       matchUpdateTypes: ["lockFileMaintenance"],
       enabled: false,
+    },
+    // BOXP-839: PR の CI は Orange Pi image を build も起動もしないため、control plane の kernel は自動 merge しない。
+    {
+      matchPackageNames: ["linux-image-current-sunxi64"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
     },
   ],
 }

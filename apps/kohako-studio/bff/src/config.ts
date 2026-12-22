@@ -11,6 +11,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   const hermesUrl = env.KOHAKO_HERMES_URL,
     hermesKey = env.KOHAKO_HERMES_KEY,
     sttUrl = env.KOHAKO_STT_URL,
+    haasUrl = env.KOHAKO_HAAS_URL || undefined,
     ttsUrl = env.KOHAKO_TTS_URL || undefined,
     ttsConcurrency = Number(env.KOHAKO_TTS_CONCURRENCY ?? '1')
   const origin = (x: string, https = false) => {
@@ -36,10 +37,16 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   if (!Number.isInteger(ttsConcurrency) || ttsConcurrency < 1 || ttsConcurrency > 4)
     throw Error('invalid TTS concurrency')
   if (sttUrl && !origin(sttUrl)) throw Error('invalid STT configuration')
+  if (haasUrl && (!sttUrl || haasUrl !== 'http://kohako-stt-haas.even-g2-lab.svc.cluster.local:8080'))
+    throw Error('invalid Haas configuration')
   const dataDir = env.KOHAKO_DATA_DIR || undefined,
     pushSubject = env.KOHAKO_PUSH_SUBJECT ?? 'https://kohako-home.b0xp.io',
     quietHours = env.KOHAKO_PUSH_QUIET_HOURS ?? '2-9'
   if (dataDir && !isAbsolute(dataDir)) throw Error('invalid data directory')
+  // BOXP-1322: 声の候補の試聴ページで配る HTML の SHA-256。未設定ならページは無く、保存済みのファイルも消す。
+  const voiceLabSha256 = env.KOHAKO_VOICE_LAB_SHA256 || undefined
+  if (voiceLabSha256 && (!dataDir || !/^[a-f\d]{64}$/.test(voiceLabSha256)))
+    throw Error('invalid voice lab configuration')
   if (!origin(pushSubject, true) && !/^mailto:[^\s@]+@[^\s@]+$/.test(pushSubject)) throw Error('invalid push subject')
   if (!/^(?:[01]?\d|2[0-3])-(?:[01]?\d|2[0-3])$/.test(quietHours)) throw Error('invalid quiet hours')
   // BOXP-657: 眼鏡の入口（principal g2）。未設定なら無効で、今までと同じ動作。read = 履歴と依頼の読み取りだけ、write = 送信・停止・許可も。
@@ -98,6 +105,16 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     (!team || !/^[A-Za-z0-9._-]{1,200}$/.test(phoneRelayClientId) || !/^[a-f\d]+$/i.test(phoneRelayAudience))
   )
     throw Error('invalid phone relay configuration')
+  // BOXP-1326: 家のコハコが自分から話しかける試行の開始時刻（時差つきの ISO 8601）。未設定なら無効。長さは talk.ts の定数（7 日）。
+  const talkStart = env.KOHAKO_TALK_START_AT || undefined,
+    talkStartAt = talkStart === undefined ? undefined : Date.parse(talkStart)
+  if (
+    talkStart !== undefined &&
+    (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$/.test(talkStart) ||
+      !Number.isFinite(talkStartAt) ||
+      !dataDir)
+  )
+    throw Error('invalid talk configuration')
   const port = Number(env.KOHAKO_BFF_PORT ?? '8787')
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('invalid port')
   return {
@@ -113,6 +130,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     modelTrial,
     verifyModels,
     dataDir,
+    voiceLabSha256,
     pushSubject,
     quietHours,
     pushMinimal: env.KOHAKO_PUSH_CONTENT === 'minimal',
@@ -121,6 +139,9 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     // BOXP-944 CD-03: Crystal701 のひとこと専用の入口。audience kohako-bff-telop の SA token だけを通す（既定は無効）。
     telopEnabled: env.KOHAKO_TELOP_ENABLED === 'true',
     telopUsername: env.KOHAKO_TELOP_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',
+    talkStartAt,
+    // 中継 kohako-talk-relay の token（audience kohako-bff-talk）だけを通す。
+    talkUsername: env.KOHAKO_TALK_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',
     quotaUrl:
       env.KOHAKO_STATUS_QUOTA_URL ??
       'http://codex-workspace-ai-ops-metrics.codex-workspace.svc.cluster.local:9464/metrics',
@@ -142,6 +163,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     hermesUrl,
     hermesKey,
     sttUrl,
+    haasUrl,
     ttsUrl,
     ttsConcurrency,
     port,

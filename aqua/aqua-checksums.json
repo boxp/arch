@@ -1,23 +1,23 @@
 {
   "checksums": [
     {
-      "id": "github_release/github.com/babarot/regomark/v0.6.2/regomark_darwin_amd64.tar.gz",
-      "checksum": "3D4F331F91771B06763F790D91F7D7FBA38F420E67CFC5AFBFF07BEA0EC421A2",
+      "id": "github_release/github.com/babarot/regomark/v0.6.3/regomark_darwin_amd64.tar.gz",
+      "checksum": "ED44097C1C434B54FAD02EF24288DDC6B81210C07A597E0D4F7A40FD1283DD3B",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/babarot/regomark/v0.6.2/regomark_darwin_arm64.tar.gz",
-      "checksum": "3E883CB1B8EDBA782ECF29E900681E9B779DCA9350D477ACE9D25D5772B0BFD7",
+      "id": "github_release/github.com/babarot/regomark/v0.6.3/regomark_darwin_arm64.tar.gz",
+      "checksum": "AD99D917323F9F6BCACEFC802E9B8BA47DCCFCA38F674AE6DCFDAAF4C0B97211",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/babarot/regomark/v0.6.2/regomark_linux_amd64.tar.gz",
-      "checksum": "4EAA570D2D18F02A8C953CB3D7A53FB83D3BCE259424ED98E724D24259AD68AD",
+      "id": "github_release/github.com/babarot/regomark/v0.6.3/regomark_linux_amd64.tar.gz",
+      "checksum": "AE54986C19291566A5BE863F0C6F4109033832CBED2C5A53F54DD50B68458E3B",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/babarot/regomark/v0.6.2/regomark_linux_arm64.tar.gz",
-      "checksum": "1229F91F2736B580B70BE4EEBBDD765BFDCA01F6BE80775DD3570EA3E6B77619",
+      "id": "github_release/github.com/babarot/regomark/v0.6.3/regomark_linux_arm64.tar.gz",
+      "checksum": "1396DFC8F1A55B00499993CD206A36AEACEB0EE8B4FF9886AAEEBEA6B009C38E",
       "algorithm": "sha256"
     },
     {
@@ -26,58 +26,58 @@
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cli/cli/v2.107.0/gh_2.107.0_linux_amd64.tar.gz",
-      "checksum": "3FF57EE1D323CF8CCB836F8FA4E59B9490AEC0EBF596478E90F2DDD796BBB270",
+      "id": "github_release/github.com/cli/cli/v2.108.0/gh_2.108.0_linux_amd64.tar.gz",
+      "checksum": "09E70FD99387E52BE0194131AAFBAC111D3404970CCC0A936F77654BBA5F691E",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cli/cli/v2.107.0/gh_2.107.0_linux_arm64.tar.gz",
-      "checksum": "2AA49071B5CC4665AE6F3AF7D513F874FA9A648DAF0AA4107F0630444FFBCA1F",
+      "id": "github_release/github.com/cli/cli/v2.108.0/gh_2.108.0_linux_arm64.tar.gz",
+      "checksum": "46BB1B078DC84CE817B6A14DC1EEB3E1D7C7E6C16F61A84B73ED8A2F4466DF02",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cli/cli/v2.107.0/gh_2.107.0_macOS_amd64.zip",
-      "checksum": "FDAEB8BC75E2AF94EF5BEB57723C9D7521E546070479DFFA370F98DE95F006BE",
+      "id": "github_release/github.com/cli/cli/v2.108.0/gh_2.108.0_macOS_amd64.zip",
+      "checksum": "6CBEE34B495083414C5D24539741B1CD0628AC96F8EE1007CA205F1A4A3F50C4",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cli/cli/v2.107.0/gh_2.107.0_macOS_arm64.zip",
-      "checksum": "91E143FC21DF77EC3130B7E68711F71075DD6AAE330296F25FC8819A2F574FBE",
+      "id": "github_release/github.com/cli/cli/v2.108.0/gh_2.108.0_macOS_arm64.zip",
+      "checksum": "1D64E18A3B08C9C22109179B4C7E71EFEE59851AFDCF36A67F0DBEDBB77DC509",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cli/cli/v2.107.0/gh_2.107.0_windows_amd64.zip",
-      "checksum": "C3614688F33174151507C695FECDCF6CB66455106A6C6BCD765D6B1EF71C2135",
+      "id": "github_release/github.com/cli/cli/v2.108.0/gh_2.108.0_windows_amd64.zip",
+      "checksum": "FBF16C540C4C167FD0B55DA15E52CD62EE47A36BDB54E3092583699EFF301EF7",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cli/cli/v2.107.0/gh_2.107.0_windows_arm64.zip",
-      "checksum": "1C5EB26BB083AC483871170DFEEFB535803B69A327BBEBEE9B0BAA0CA83B3A20",
+      "id": "github_release/github.com/cli/cli/v2.108.0/gh_2.108.0_windows_arm64.zip",
+      "checksum": "B5C83AB9C836E89EBBE779902495565903B9EDDF98688C7BF4AF8898693C087E",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.0/cloudflared-darwin-amd64.tgz",
-      "checksum": "09D1BF18AC1659E14D008E4111BE2E312B0227173ACE39F96219C8E1FA3BF5A7",
+      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.2/cloudflared-darwin-amd64.tgz",
+      "checksum": "F64432DC7B116F78F70853900CC2BB2FD8BC2D9B38ACD704B23DCDCE2CACFA97",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.0/cloudflared-darwin-arm64.tgz",
-      "checksum": "898C3FBB9660B56C1BADC03E9CB978E9C503C206DC9CE611126DA681DE726D60",
+      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.2/cloudflared-darwin-arm64.tgz",
+      "checksum": "9A01239DC2FBDB1AF4B7EA7230DB612069AE2E6A2CA4466EE70E18B04B7156E3",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.0/cloudflared-linux-amd64",
-      "checksum": "55A73F40DFAC9BEE4A3BDE83D8E8FF9364BA35816C4921ADCA949DC4FB9BA3EF",
+      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.2/cloudflared-linux-amd64",
+      "checksum": "758796D8FDEA3C095A6899865E50A7A80B99D12D63A6E0E881AC14DCB1DA51C2",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.0/cloudflared-linux-arm64",
-      "checksum": "113022BEB797EB4BB1FA4A32F451AAC7EA013DBFAD1A55EE22B59C424BF2D373",
+      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.2/cloudflared-linux-arm64",
+      "checksum": "4DCAB96C353485A9B7F3919C2762F2875560553469460C821A696B6F16E2D947",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.0/cloudflared-windows-amd64.exe",
-      "checksum": "D0E5EA55D46D0D28E5B55029F5A960B08751594634EB75E43652AEEB0082BCBA",
+      "id": "github_release/github.com/cloudflare/cloudflared/2026.12.2/cloudflared-windows-amd64.exe",
+      "checksum": "6957105ACAF646BD45A85F651057BDE93738A7124DC41D6324F8ABFE530A7264",
       "algorithm": "sha256"
     },
     {
@@ -161,53 +161,53 @@
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/opa/v1.23.2/opa_darwin_amd64",
-      "checksum": "69BA51F90105339B3803F57A855D01F8DB1480616CD2A35D5630C3063AAC1358",
+      "id": "github_release/github.com/open-policy-agent/opa/v1.23.3/opa_darwin_amd64",
+      "checksum": "DD9596C39197C7AED6D828C96E44DAB7014897F0DC50DE1CB2F9C62A7FB8198D",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/opa/v1.23.2/opa_darwin_arm64_static",
-      "checksum": "BE2C309FCC165FF6A8B265FF04B5E96BE8B7898C9E3F655542D3A40999479088",
+      "id": "github_release/github.com/open-policy-agent/opa/v1.23.3/opa_darwin_arm64_static",
+      "checksum": "25BB390076004088C21F5F8ECF99FF75F3D7510A208217301D8D009BC7D384F1",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/opa/v1.23.2/opa_linux_amd64_static",
-      "checksum": "287FD4055E516C612D6BEAF04D29413CDEA2C3BCBAC57D8E0B385F83EC025C5B",
+      "id": "github_release/github.com/open-policy-agent/opa/v1.23.3/opa_linux_amd64_static",
+      "checksum": "EB9F15FA31DCEF64B0BECAE753DBD3E27EC6FE7641748614D4EA7903AF50BD1C",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/opa/v1.23.2/opa_linux_arm64_static",
-      "checksum": "180F52928B6463EA98C00888BCC2B099CFE2A0BBE1BA167D30C3FE9A1EA050CB",
+      "id": "github_release/github.com/open-policy-agent/opa/v1.23.3/opa_linux_arm64_static",
+      "checksum": "74EBCC877967025EEFBF609436AE620470DDB6A504547D577B717C5610FC85C5",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/opa/v1.23.2/opa_windows_amd64.exe",
-      "checksum": "756E0CEF0728FAA766BDB3658398CC2217D54D131F8A9FB1FE1736F1172B9F56",
+      "id": "github_release/github.com/open-policy-agent/opa/v1.23.3/opa_windows_amd64.exe",
+      "checksum": "1E437B6BAAD831479E3A87A269095CFD2886C1E0C2FE50B017137E25BEEE650E",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/regal/v0.43.0/regal_Darwin_arm64",
-      "checksum": "23A6E4EF62F288C53E65D770E9325E6D8A9C35CA3F33F6FFB5943C1F381EF540",
+      "id": "github_release/github.com/open-policy-agent/regal/v0.45.0/regal_Darwin_arm64",
+      "checksum": "31BD6653C97509C5D2D8C63D373D1F1C1C64AA774ABAD63D32CC5C51DFC77F87",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/regal/v0.43.0/regal_Darwin_x86_64",
-      "checksum": "F33FC0AC70B6A5783B92C324123C314F7FF127BB970CF1E3DDE807925CD821B7",
+      "id": "github_release/github.com/open-policy-agent/regal/v0.45.0/regal_Linux_arm64",
+      "checksum": "329E515B2F3D9A12AE708224BFB109E679C1EDBC0D91F2F95C763A7DF111A549",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/regal/v0.43.0/regal_Linux_arm64",
-      "checksum": "D4FD44A191D5B12A5AB980F56D7EDDFED0718129C43D1EDE5E8DBC9D217FDCB8",
+      "id": "github_release/github.com/open-policy-agent/regal/v0.45.0/regal_Linux_x86_64",
+      "checksum": "1FCEFEFE6D0E038DFA129914D96A7E3B3341B149C7D33A964B6DB4BF1E8EF732",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/regal/v0.43.0/regal_Linux_x86_64",
-      "checksum": "5E7D030064E307D54E6FFA3D85B8D9052D3D40B7AFA10262C86C886F8A76559D",
+      "id": "github_release/github.com/open-policy-agent/regal/v0.45.0/regal_Windows_arm64.exe",
+      "checksum": "C3BCEE1B2ECEA2D9064115ED3E57AAF2BB3BEA1BEAF253791887A94CFFD9E90A",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/open-policy-agent/regal/v0.43.0/regal_Windows_x86_64.exe",
-      "checksum": "7239B548B0298FD4538B2555CCE9B09A359E4D77E12D31E4210B94F154C75215",
+      "id": "github_release/github.com/open-policy-agent/regal/v0.45.0/regal_Windows_x86_64.exe",
+      "checksum": "1021572199874F36E1D2AA4D2F2D52EAB2DBAB398430BAC73BB85A6B06CFF1D6",
       "algorithm": "sha256"
     },
     {
@@ -361,8 +361,8 @@
       "algorithm": "sha256"
     },
     {
-      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.607.0/registry.yaml",
-      "checksum": "B8F6F4C568DFA650AC85E0CB543E8428280FAB6373E724784A8DD181A907DF82",
+      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.609.0/registry.yaml",
+      "checksum": "BCFE2CA3FDD5691AAE04A07F3FE2BE84A55A34332775BE7BFD45F6294975CBB2",
       "algorithm": "sha256"
     }
   ]
