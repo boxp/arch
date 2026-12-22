@@ -573,7 +573,7 @@
   (let [s (sandbox) d (:d s) cron (str d "/cron") selector (str repo "/docker/codex-workspace/cron/select-codex-cron-job.bb") script (str repo "/docker/codex-workspace/cron/run-codex-cron.sh") env (merge (:env s) {"CODEX_CRON_ROOT" cron "CODEX_CRON_SELECTOR" selector "CODEX_CRON_RUN_ID" "test"})]
     (fs/create-dirs cron)
     (fs/create-dirs (str d "/cron-bin"))
-    (doseq [x ["bb" "bash" "mkdir" "stat" "date" "tr" "cp" "cat" "rmdir" "rm"]]
+    (doseq [x ["bb" "bash" "mkdir" "flock" "date" "tr" "cp" "cat"]]
       (fs/create-sym-link (str d "/cron-bin/" x) (str/trim (:out (run {} "which" x)))))
     (doseq [[command expected] [["/bin/true" :ok] ["/bin/false" :error]]]
       (spit (str cron "/jobs.edn") (pr-str {:jobs [{:id "test" :enabled true :runner "command" :command command :workdir d}]}))
