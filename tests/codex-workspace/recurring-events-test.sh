@@ -57,7 +57,7 @@ cat >"${vault}/Tickets/BOXP-9.md" <<'TICKET'
 id: BOXP-9
 ---
 
-occurrence-key: needs-check:2026-07-08
+- occurrence-key: needs-check:2026-07-08
 TICKET
 
 cat >"${vault}/Infrastructure/Recurring Events/state.edn" <<'STATE'
@@ -488,6 +488,82 @@ grep -Fq 'occurrence-key: tax-return-preparation:2026' "${vault}/Tickets/BOXP-11
 grep -Fq 'Prepare tax return from custom template.' "${vault}/Tickets/BOXP-11.md" || fail "ticket template body was not preserved"
 grep -Fq '## Summary' "${vault}/Tickets/BOXP-11.md" || fail "ticket headings were not normalized"
 grep -Fq '"tax-return-preparation:2026"' "${vault}/Infrastructure/Recurring Events/state.edn" || fail "state not updated"
+
+# BOXP-1245: 既存票の見分け方。期待値は vault の Projects/recurring-events/spec.md 決まり 5・6 と例の表から取る。
+detect_key='weekly-audit:2030-01-07'
+make_detect_vault() {
+  local v="$1"
+  mkdir -p "${v}/Infrastructure/Recurring Events/Events" "${v}/Tickets" "${v}/Boards"
+  printf '# Task Board\n\n## Backlog\n\n## Ready\n\n## Done\n' >"${v}/Boards/Task Board.md"
+  printf '{:version 1 :created-occurrences {}}\n' >"${v}/Infrastructure/Recurring Events/state.edn"
+  cat >"${v}/Infrastructure/Recurring Events/Events/weekly-audit.md" <<'EVENT'
+---
+id: weekly-audit
+title: Weekly audit
+description: Weekly audit.
+enabled: true
+schedule:
+  type: cron
+  value: "0 0 * * 1"
+time-zone: Asia/Tokyo
+lead-days: 0
+priority: medium
+project: BOXP
+initial-lane: Ready
+ticket-template:
+  title: "Weekly audit {{scheduled-date}}"
+---
+
+## Ticket Template
+
+## Context
+
+- 元イベントファイル: {{source-file}}
+- occurrence: {{occurrence-key}}
+
+## Notes
+EVENT
+}
+detect_failures=0
+# check_detect <名前> <期待 status> <票の本文行> <Board の Backlog に足す行>
+check_detect() {
+  local name="$1" expected="$2" ticket_line="$3" board_line="$4"
+  local v="${tmp}/detect-${name}" got
+  make_detect_vault "${v}"
+  printf -- '---\nid: BOXP-3\n---\n\n## Notes\n\n%s\n' "${ticket_line}" >"${v}/Tickets/BOXP-3.md"
+  printf '# Task Board\n\n## Backlog\n\n%s\n\n## Ready\n\n## Done\n' "${board_line}" >"${v}/Boards/Task Board.md"
+  got="$(bb "${RUNNER}" --vault "${v}" --today 2030-01-07 dry-run | head -n 1)"
+  if [[ "${got}" != "${expected}"$'\tweekly-audit\t'"${detect_key}" ]]; then
+    echo "error: detect ${name}: expected ${expected}, got: ${got}" >&2
+    detect_failures=$((detect_failures + 1))
+  fi
+}
+card='- [ ] [[Tickets/BOXP-3|BOXP-3: Audit]] #ticket status::backlog priority::medium'
+check_detect ticket-line needs-human-check "- occurrence-key: ${detect_key}" "${card}"
+check_detect ticket-line-trailing-space needs-human-check "- occurrence-key: ${detect_key}  " "${card}"
+check_detect card-token needs-human-check '- memo' "${card} occurrence::${detect_key} repo::boxp/arch"
+check_detect card-token-done needs-human-check '- memo' "${card/\[ \]/[x]} occurrence::${detect_key}"
+check_detect notes-mention candidate "- 2030-01-06: ${detect_key} が candidate と確認" "${card}"
+check_detect notes-midline candidate "- 調査: occurrence-key: ${detect_key} を確認" "${card}"
+check_detect ticket-longer-key candidate "- occurrence-key: ${detect_key}-extra" "${card}"
+check_detect card-title candidate '- memo' "- [ ] [[Tickets/BOXP-3|BOXP-3: occurrence::${detect_key} の調査]] #ticket status::backlog"
+check_detect board-non-card candidate '- memo' "メモ: occurrence::${detect_key} を確認"
+check_detect card-longer-key candidate '- memo' "${card} occurrence::${detect_key}-extra"
+[[ "${detect_failures}" == "0" ]] || fail "existing-ticket detection: ${detect_failures} case(s) failed"
+
+# Notes に key があるだけなら apply でも起票される (lock の中の再確認も同じ判定)
+detect_vault="${tmp}/detect-notes-mention"
+out="$(bb "${RUNNER}" --vault "${detect_vault}" --today 2030-01-07 apply)"
+assert_contains "${out}" $'created\tBOXP-4\tReady\tWeekly audit 2030-01-07'
+# Template が元イベントファイルを自前で書いていても、生成票は決まり 5 の行を 1 つ持つ
+[[ "$(grep -Fxc -- "- occurrence-key: ${detect_key}" "${detect_vault}/Tickets/BOXP-4.md")" == "1" ]] || fail "generated ticket lacks the occurrence-key line"
+# 票だけ書けて Board と state が残らなかった場合も、次回に見つけて二重起票しない
+printf '{:version 1 :created-occurrences {}}\n' >"${detect_vault}/Infrastructure/Recurring Events/state.edn"
+printf '# Task Board\n\n## Backlog\n\n## Ready\n\n## Done\n' >"${detect_vault}/Boards/Task Board.md"
+out="$(bb "${RUNNER}" --vault "${detect_vault}" --today 2030-01-07 apply)"
+assert_contains "${out}" $'needs-human-check\tweekly-audit\t'"${detect_key}"
+[[ ! -e "${detect_vault}/Tickets/BOXP-5.md" ]] || fail "duplicate ticket was created"
+
 
 seed_vault="${tmp}/seed-vault"
 mkdir -p "${seed_vault}"
