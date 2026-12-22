@@ -1,7 +1,7 @@
 #!/usr/bin/env bb
 ;; BOXP-1370: a ticket whose card never reached (or left) the Board is found,
 ;; its card restored at most once, and the start of its run followed. Expected
-;; values come from the rules C1-C12 and the examples E1-E16 of
+;; values come from the rules C1-C12 and the examples E1-E19 of
 ;; Projects/task-board-card-recovery/spec.md (Obsidian vault), not from the
 ;; implementation. All data is synthetic; no agent is started.
 (require '[clojure.test :refer [deftest is testing run-tests]] '[clojure.string :as str] '[babashka.fs :as fs] '[clojure.edn :as edn])
@@ -394,6 +394,77 @@
      (write-ticket! env "BOXP-1" "ready" "claude-opus" R1)
      (with-redefs [card-recovery-checkpoint! (fn [p] (when (= p :decided) (write-board! env [["BOXP-1" "ready" "claude-opus" R1]])))] (settle!))
      (is (= ["Ready"] (lanes-of "BOXP-1")) "one card, not two"))))
+
+;; The halted write is the moment after the decision (:decided) or after the
+;; stop was recorded (:stop-recorded); the card of R1 comes back there.
+(deftest e18-a-card-that-returns-before-the-stop-is-written-is-kept
+  (doseq [point [:decided :stop-recorded]]
+    (testing point
+      (started-env
+       (fn [env]
+         (write-ticket! env "BOXP-1" "ready" "claude-opus" R1)
+         (write-board! env [["BOXP-1" "ready" "claude-opus" R1]]) (sweep!)
+         (write-board! env [])
+         (let [before (ticket env "BOXP-1") back! #(write-board! env [["BOXP-1" "ready" "claude-opus" R1]])]
+           (with-redefs [card-recovery-checkpoint! (fn [p] (when (and (= p point) (empty? (cards-of "BOXP-1"))) (back!)))] (settle!))
+           (sweep!)
+           (is (= [["Ready" R1]] (map (juxt :lane card-rev) (cards-of "BOXP-1"))))
+           (is (= before (ticket env "BOXP-1")) "the ticket is unchanged")
+           (is (empty? @events))
+           (is (empty? (:following (card-audit))) "nothing is left to resume"))
+         (testing "a later loss is judged again"
+           (write-board! env []) (settle!)
+           (is (stopped? env "BOXP-1")))))))
+  (testing "a stop interrupted before its card is written"
+    (started-env
+     (fn [env]
+       (write-ticket! env "BOXP-1" "ready" "claude-opus" R1)
+       (write-board! env [["BOXP-1" "ready" "claude-opus" R1]]) (sweep!)
+       (write-board! env [])
+       (with-redefs [card-recovery-checkpoint! (fn [p] (when (= p :stop-recorded) (throw (ex-info "halt" {}))))] (settle!))
+       (write-board! env [["BOXP-1" "ready" "claude-opus" R1]]) (advance! 60) (sweep!)
+       (is (= [["Ready" R1]] (map (juxt :lane card-rev) (cards-of "BOXP-1"))))
+       (is (empty? @events))))))
+
+(deftest c4-a-cancelled-stop-keeps-what-was-restored
+  ;; The restored card is lost before a sweep saw it and comes back at the stop:
+  ;; its start is still followed, and R1 is never restored a second time.
+  (started-env
+   (fn [env]
+     (write-ticket! env "BOXP-1" "ready" "claude-opus" R1) (settle!)
+     (write-board! env [])
+     (with-redefs [card-recovery-checkpoint! (fn [p] (when (= p :stop-recorded) (write-board! env [["BOXP-1" "ready" "claude-opus" R1]])))] (settle!))
+     (is (= [["BOXP-1" :restored R1]] (map (juxt :ticket :state :rev) (:following (card-audit)))))
+     (is (= ["Ready"] (lanes-of "BOXP-1")))
+     (write-board! env []) (settle!)
+     (is (stopped? env "BOXP-1") "lost again: stopped, not restored")
+     (is (= 1 (notes env "BOXP-1" #"カード復元（")))))
+  (testing "a card of an older revision also cancels the stop"
+    (started-env
+     (fn [env]
+       (write-ticket! env "BOXP-1" "ready" "claude-opus" R2)
+       (write-board! env [["BOXP-1" "ready" "claude-opus" R2]]) (sweep!)
+       (write-board! env [])
+       (let [before (ticket env "BOXP-1")]
+         (with-redefs [card-recovery-checkpoint! (fn [p] (when (= p :stop-recorded) (write-board! env [["BOXP-1" "backlog" "boxp" R1]])))] (settle!))
+         (is (= [["Backlog" R1]] (map (juxt :lane card-rev) (cards-of "BOXP-1"))) "left to the existing repair (E17)")
+         (is (= before (ticket env "BOXP-1")))
+         (is (empty? @events)))))))
+
+(deftest e19-a-baseline-ends-only-with-a-new-revision
+  (doseq [[status assignee] [["ready" "codex-astra"] ["in-progress" "claude-opus"]]]
+    (testing [status assignee]
+      (with-env
+        (fn [env]
+          (write-board! env []) (write-ticket! env "BOXP-1" "ready" "claude-opus" R0) (settle!)
+          (write-ticket! env "BOXP-1" status assignee R0)
+          (let [before (ticket env "BOXP-1")]
+            (settle!)
+            (is (untouched? env "BOXP-1" before))
+            (is (= [["BOXP-1" :baseline status assignee]]
+                   (map (juxt :ticket :state :status :assignee) (:tickets (card-audit))))))
+          (write-ticket! env "BOXP-1" "ready" "claude-opus" R2) (settle!)
+          (is (= ["Ready"] (lanes-of "BOXP-1")) "a new revision is a new assignment"))))))
 
 (deftest archived-cards-are-not-missing
   (started-env

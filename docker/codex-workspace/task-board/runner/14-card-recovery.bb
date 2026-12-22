@@ -156,6 +156,18 @@
     (write-card-recovery-state! state)
     state))
 
+(defn- card-returned
+  "C2: a card came back before the write. The write is dropped, the window starts
+  again, and what was restored before (C4) stays known."
+  [state ticket-id previous]
+  (let [state (-> state
+                  (update :missing dissoc ticket-id)
+                  (update :mass-held dissoc ticket-id)
+                  (update :recoveries #(if (seq previous) (assoc % ticket-id previous) (dissoc % ticket-id))))]
+    (log! (str "card recovery: the card of " ticket-id " came back before the write; nothing is written"))
+    (write-card-recovery-state! state)
+    state))
+
 (defn- signature [fm] (mapv #(or (get fm %) "") [:board_rev :status :assignee]))
 
 (defn- finish-restore!
@@ -180,9 +192,11 @@
               (fn []
                 (let [fm (ticket-frontmatter ticket-id)
                       lines (vec (read-lines (board-path)))]
-                  (if (or (not= sig (signature fm)) (fs/exists? (lock-path ticket-id))
-                          (contains? (linked-ticket-ids lines) ticket-id))
-                    [state false]
+                  (cond
+                    (or (not= sig (signature fm)) (fs/exists? (lock-path ticket-id))) [state false]
+                    (contains? (linked-ticket-ids lines) ticket-id)
+                    [(card-returned state ticket-id (get-in state [:recoveries ticket-id])) false]
+                    :else
                     (let [state (save-record! state ticket-id {:state :restoring :rev (:board_rev fm) :status (:status fm)
                                                                :assignee (:assignee fm) :at (str (now))})]
                       (card-recovery-checkpoint! :restore-recorded)
@@ -194,15 +208,19 @@
   "Under the ticket guard. Every step is idempotent for the revision in the
   record; a later sweep resumes an interrupted one."
   [state ticket-id]
-  (let [{:keys [rev from reason] :as record} (get-in state [:recoveries ticket-id])
+  (let [{:keys [rev from reason had-card? previous] :as record} (get-in state [:recoveries ticket-id])
         marker (str "Blocked transition recorded: ticket=" ticket-id "; run=none; transition-id=" ticket-id "/card-recovery:" rev ";")
         blocked [rev "blocked" "boxp"]
-        board-card (fn [] (first (filter #(= ticket-id (:ticket-id %)) (parse-board-cards (vec (read-lines (board-path)))))))
         outcome (with-card-write-locks
                   ticket-id
                   (fn []
-                    (let [fm (ticket-frontmatter ticket-id) card (board-card)]
+                    (let [fm (ticket-frontmatter ticket-id)
+                          lines (vec (read-lines (board-path)))
+                          card (first (filter #(= ticket-id (:ticket-id %)) (parse-board-cards lines)))]
                       (cond
+                        ;; Stopped for a missing card, which is there again (also in the archive).
+                        (and (not had-card?) (= from (signature fm)) (not= rev (some-> card card-rev))
+                             (contains? (linked-ticket-ids lines) ticket-id)) :returned
                         ;; A newer assignment arrived: it wins and nothing is stopped.
                         (or (not (contains? #{from blocked} (signature fm)))
                             (and card (not (contains? #{rev (first from)} (or (card-rev card) ""))))) :superseded
@@ -211,6 +229,7 @@
                         :else :incomplete-board))))]
     (case outcome
       :superseded (save-record! state ticket-id (assoc record :state :superseded))
+      :returned (card-returned state ticket-id previous)
       :incomplete-board state
       (do
         (when (vector? outcome)
@@ -231,13 +250,15 @@
         (save-record! state ticket-id (assoc record :state :stopped))))))
 
 (defn stop-ticket!
-  "C5: hand the ticket to the Owner once. No run starts."
-  [state ticket-id sig reason]
+  "C5: hand the ticket to the Owner once. No run starts. `had-card?`: the card is
+  on the Board and its run did not start (C9); otherwise the card is missing."
+  [state ticket-id sig reason had-card?]
   (with-ticket-lock-guard ticket-id
     (fn []
       (if (or (not= sig (signature (ticket-frontmatter ticket-id))) (fs/exists? (lock-path ticket-id)))
         state
-        (let [state (save-record! state ticket-id {:state :stopping :rev (new-rev) :from sig :reason reason :at (str (now))})]
+        (let [state (save-record! state ticket-id {:state :stopping :rev (new-rev) :from sig :reason reason :had-card? had-card?
+                                                    :previous (dissoc (get-in state [:recoveries ticket-id]) :previous) :at (str (now))})]
           (card-recovery-checkpoint! :stop-recorded)
           (finish-stop! state ticket-id))))))
 
@@ -260,7 +281,8 @@
       (< (- (.getEpochSecond (now)) restored) card-recovery-start-seconds) state
       (card-recovery-start-hold ticket-id assignee) state
       :else (stop-ticket! state ticket-id (signature fm)
-                          (str "カードを戻して" (quot card-recovery-start-seconds 60) "分たっても run が始まらず、保留の理由も見つからない")))))
+                          (str "カードを戻して" (quot card-recovery-start-seconds 60) "分たっても run が始まらず、保留の理由も見つからない")
+                          true))))
 
 (defn- stop-reason [{:keys [fm seen recovered]}]
   (cond
@@ -269,12 +291,15 @@
     :else "盤にカードがなく、自動で戻してよい条件を確かめられない"))
 
 (defn- observe-missing
-  "The :missing map of this tick: the window of an unchanged ticket goes on."
+  "The :missing map of this tick: the window of an unchanged ticket goes on, and a
+  baseline lasts until the ticket gets another revision (C7)."
   [state ids first-start? fm-of]
   (into {} (for [id ids
                  :let [fm (fm-of id) sig (signature fm) old (get-in state [:missing id])]]
-             [id (if (= sig (:sig old)) old
-                     (cond-> {:sig sig :since (str (now))} first-start? (assoc :baseline? true)))])))
+             [id (cond
+                   (= sig (:sig old)) old
+                   (and (:baseline? old) (= (first sig) (first (:sig old)))) (assoc old :sig sig)
+                   :else (cond-> {:sig sig :since (str (now))} first-start? (assoc :baseline? true)))])))
 
 (defn- each-ticket
   "Fold over tickets; a failure on one is logged and leaves the others alone."
@@ -341,7 +366,7 @@
                        (when (not= :on mode) " (observe only)")))))
         (when (= :on mode)
           (card-recovery-checkpoint! :decided)
-          (let [stop! (fn [state {:keys [id fm] :as facts} extra] (stop-ticket! state id (signature fm) (str (stop-reason facts) extra)))
+          (let [stop! (fn [state {:keys [id fm] :as facts} extra] (stop-ticket! state id (signature fm) (str (stop-reason facts) extra) false))
                 facts-of (into {} (map (juxt :id identity)) judged)
                 resume (for [[id r] (:recoveries state) :when (= :stopping (:state r))] id)
                 follow (for [[id r] (:recoveries state)

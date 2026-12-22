@@ -1,6 +1,6 @@
 # BOXP-1370 カードのない票の検出・一度だけの復元・起動までの追跡
 
-仕様の正本: Obsidian `Projects/task-board-card-recovery/spec.md`（C1〜C12、例 E1〜E17）
+仕様の正本: Obsidian `Projects/task-board-card-recovery/spec.md`（C1〜C12、例 E1〜E19）
 
 ## 原因
 
