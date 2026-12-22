@@ -1,6 +1,40 @@
 'use strict';
 (function () {
   const $ = (s) => document.querySelector(s);
+  const read = $('#privacy-read'), save = $('#privacy-save');
+  const consent = $('#privacy-consent'), choice = $('#privacy-choice');
+  const result = $('#privacy-result');
+  async function privacy(change) {
+    if (read.disabled || (change && (choice.hidden || !consent.checked))) return;
+    if (change && !window.confirm('Grok Build のデータ保持・学習利用を許可しますか？')) return;
+    choice.hidden = true;
+    consent.checked = false;
+    read.disabled = save.disabled = true;
+    result.textContent = change ? '変更して再確認しています…' : '確認しています…';
+    try {
+      const response = await fetch('/api/grok-video/privacy', {
+        method: 'POST', credentials: 'same-origin', redirect: 'error',
+        headers: { 'X-Privacy-Action': change ? 'confirm-opt-in' : 'read' }
+      });
+      if (response.status === 409) {
+        result.textContent = '他の操作が終了してから、もう一度確認してください。';
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const { state } = await response.json();
+      if (state !== 'in' && state !== 'out') throw new Error();
+      result.textContent = '公式 /privacy の確認結果　Opt ' + state;
+      choice.hidden = state !== 'out';
+    } catch (_) {
+      result.textContent = '現在の設定は不明です。変更を繰り返さず、ログイン状態を確認してから設定を再確認してください。';
+    } finally {
+      read.disabled = false;
+    }
+  }
+  read.addEventListener('click', () => privacy(false));
+  consent.addEventListener('change', () => { save.disabled = !consent.checked; });
+  save.addEventListener('click', () => privacy(true));
+
   // Keys a phone soft keyboard cannot type. Arrows follow the terminal's
   // cursor-key mode (DECCKM) like a real keyboard: ESC O x in application
   // mode, ESC [ x otherwise.
