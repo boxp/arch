@@ -1,0 +1,51 @@
+name: tmp-boxp-839-image-compare
+# Temporary (BOXP-839): build both candidate images without AWS access or upload. Removed before the PR.
+on:
+  push:
+    branches: [codex-task-board/BOXP-839]
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [a-new-pin, b-package-swap]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the variant without publishing
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          f=.github/actions/build-orange-pi-image/action.yml
+          sed -i '/- name: Configure AWS credentials/,$d' "$f"
+          if [ "$VARIANT" = a-new-pin ]; then
+            sed -i -e 's/v25\.8\.0-trunk\.393/v26.11.0-trunk.176/' -e 's/ENABLE_EXTENSIONS=fixed-kernel/ENABLE_EXTENSIONS=/' "$f"
+          fi
+          ! grep -n 'aws' "$f" | grep -v 'aws_role_arn'
+          command -v debootstrap qemu-aarch64-static || (sudo apt-get update -q && sudo apt-get install -y -q debootstrap qemu-user-static)
+          df -h /
+      - uses: ./.github/actions/build-orange-pi-image
+        with:
+          node_name: shanghai-1
+          aws_role_arn: unused
+          s3_bucket: unused
+      - name: Show the boot files and packages
+        if: always()
+        run: |
+          image="$(ls orangepi-zero3-*.img.xz)"
+          mkdir -p /tmp/r && xz -dc "$image" | dd of=/tmp/i bs=4M conv=sparse status=none
+          loop="$(sudo losetup -f --show -r -P /tmp/i)" && sudo udevadm settle
+          sudo mount -o ro,noload "${loop}p1" /tmp/r
+          ls -l /tmp/r/boot /tmp/r/lib/modules
+          dpkg-query --admindir=/tmp/r/var/lib/dpkg -W -f='${Package} ${Version} ${source:Package}\n' | grep -E '^(linux-|armbian|cri-o|kube)'
+          cat /tmp/r/etc/armbian-release /tmp/r/boot/armbianEnv.txt
+          sha256sum /tmp/r/boot/vmlinuz-* /tmp/r/boot/boot.scr
+      - name: Keep the build logs
+        if: always()
+        run: tail -c 200000 armbian/output/logs/*.log* 2>/dev/null | tail -300 || true
