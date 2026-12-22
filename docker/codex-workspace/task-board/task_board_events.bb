@@ -200,11 +200,18 @@
            (and blocked? (:run-id event) (:run-id existing))
            (= (:run-id event) (:run-id existing))
 
-           (and blocked? (:run-epoch event) (:run-epoch existing))
-           (= (:run-epoch event) (:run-epoch existing))
+           (and blocked? (:run-epoch event) (:run-epoch existing)
+                (not= (:run-epoch event) (:run-epoch existing)))
+           false
 
-           ;; Legacy events, manual changes without an epoch, Done and
-           ;; the explicit Waiting fallback keep the original window.
+           ;; A runner event names its stop, so a late retry still matches.
+           (and blocked? (:run-id event) (:run-epoch event) (:run-epoch existing))
+           true
+
+           ;; A manual return to Blocked keeps the epoch of the last run, so
+           ;; for a lane diff an equal epoch does not prove the same stop.
+           ;; It keeps the original window, as do legacy events, Done and
+           ;; the explicit Waiting fallback.
            :else (< (seconds-since (:created-at existing)) (dedupe-window-seconds))))))
 
 (def event-record-mutex (Object.))

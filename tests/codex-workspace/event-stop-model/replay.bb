@@ -55,6 +55,19 @@
     (ev/record-run-event! "BOXP-1" "A" "ready" "blocked" "blocked")
     (check! 2 "retry of the diff-first run after the epoch changed")
     (fs/delete-tree (ev/root))
+    ;; A manual move back to Blocked has no new run, so its epoch is unchanged.
+    ;; Outside the window it is a new stop; the runner's late retry is not.
+    (submit! "runnerA")
+    (submit! "diffA")
+    (check! 1 "diff of the same stop inside the window")
+    (let [later (.plusSeconds (ev/now) 950)]
+      (with-redefs [ev/now (constantly later)]
+        (submit! "diffA")
+        (check! 2 "manual return to Blocked with the old epoch after the window")
+        (submit! "diffA")
+        (submit! "runnerA")
+        (check! 2 "repeat of the manual stop and late runner retry")))
+    (fs/delete-tree (ev/root))
     (fs/create-dirs (ev/done-dir))
     (spit (str (fs/path (ev/done-dir) "BOXP-1-A-blocked.edn"))
           (pr-str {:event-id "BOXP-1-A-blocked" :ticket-id "BOXP-1" :run-id "A" :to-status "blocked"
