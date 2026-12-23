@@ -4432,7 +4432,7 @@ setInterval(() => {
   if (avatar.phase === 'loading' && now - avatarStartedAt > LOAD_MS)
     avatarEvent({ type: 'failed', seq: avatar.seq, reason: 'load' })
   else if (character.dataset.avatar === 'video') {
-    if (videoAvatar.quietFor(now) > STALL_MS) avatarEvent({ type: 'failed', seq: avatar.seq, reason: 'stall' })
+    if (videoAvatar.quiet() > STALL_MS) avatarEvent({ type: 'failed', seq: avatar.seq, reason: 'stall' })
     else if (!saveData()) videoAvatar.preload()
   }
 }, 500)

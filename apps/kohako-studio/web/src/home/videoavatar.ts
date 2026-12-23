@@ -210,6 +210,29 @@ export function createVoiceTap() {
   }
 }
 
+/**
+ * 動画だけが止まっている時間。画面の描画（rAF）ごとに数え、1 回は 0.25 秒まで。
+ * 端末が混んで画面全体が止まった間は今の姿でも描けないので、動画の故障にしない。
+ */
+export function createStallClock() {
+  let last: number | null = null,
+    quiet = 0
+  return {
+    tick(now: number) {
+      if (last !== null) quiet += Math.min(250, Math.max(0, now - last))
+      last = now
+    },
+    painted() {
+      quiet = 0
+    },
+    reset() {
+      last = null
+      quiet = 0
+    },
+    quiet: () => quiet,
+  }
+}
+
 type FrameVideo = HTMLVideoElement & { frameCallback?: number }
 type Loaded = Clip & { video?: FrameVideo }
 /** 動画を描く部品。画面に出すかどうかは親が決める。 */
@@ -248,11 +271,11 @@ export function createVideoAvatar(deps: {
     lastTrack: Mouth | null = null,
     held: Mouth | null = null,
     upcoming: Motion = 'rest',
-    paintedAt = 0,
     alphaChecked = false,
     composedAt = 0,
     tick = 0
-  const idlePlan = createIdlePlan()
+  const idlePlan = createIdlePlan(),
+    stall = createStallClock()
   const stats = { motion: 'rest' as Motion, frame: -1, open: 0, wide: 0, painted: 0, composed: 0, misread: 0 }
 
   function ask(name: Motion) {
@@ -441,6 +464,7 @@ export function createVideoAvatar(deps: {
   function keepMouth(now: number) {
     if (!running) return
     tick = requestAnimationFrame(keepMouth)
+    stall.tick(now)
     if (stats.painted && performance.now() - composedAt > 60 && (stats.open || deps.mouth(now)[0])) compose(now)
   }
   function paint(now: number) {
@@ -478,7 +502,7 @@ export function createVideoAvatar(deps: {
       fade.animate([{ opacity: 1 }, { opacity: 0 }], 120)
     }
     Object.assign(stats, { motion: mode, frame: k, painted: stats.painted + 1 })
-    paintedAt = performance.now()
+    stall.painted()
     deps.onPainted()
     if (target() === null) return
     const whole = ONE_SHOTS.includes(mode) && !rush
@@ -495,7 +519,7 @@ export function createVideoAvatar(deps: {
     start() {
       if (running) return
       running = true
-      paintedAt = performance.now()
+      stall.reset()
       stats.painted = 0
       tick = requestAnimationFrame(keepMouth)
       ask('rest')
@@ -557,12 +581,12 @@ export function createVideoAvatar(deps: {
       if (!running) return
       if (on) active?.pause()
       else {
-        paintedAt = performance.now()
+        stall.reset()
         if (active) play(active)
       }
     },
-    /** 待っているのに描けていない時間（ms）。 */
-    quietFor: (now: number) => now - paintedAt,
+    /** 画面は描けているのに、動画が進んでいない時間（ms）。 */
+    quiet: stall.quiet,
     get waiting() {
       return running && !active
     },

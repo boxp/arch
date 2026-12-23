@@ -1,10 +1,11 @@
 // BOXP-1364 TD-12: 期待値は vault Projects/kohako-home/video-avatar-spec.md「第10版」〜「第12版」の表と遷移図から取る。
-import { expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import {
   type AvatarEvent,
   type AvatarState,
   aligned,
   createIdlePlan,
+  createStallClock,
   forcedRig,
   idleRound,
   initialAvatar,
@@ -16,6 +17,7 @@ import {
   ONCE_MS,
   parseAvatar,
   rateAt,
+  STALL_MS,
   targetMotion,
   videoVisible,
   visemeMouth,
@@ -253,4 +255,38 @@ it('立ち姿での行き先: 10 秒以内の予約 → 今の状態 → 待機�
             checked++
           }
   expect(checked).toBe(14 * 3 * 4 * 3 * 4)
+})
+
+describe('動画だけが止まったかの見分け', () => {
+  const run = (gaps: number[]) => {
+    const c = createStallClock()
+    let now = 1000
+    c.reset()
+    c.tick(now)
+    for (const g of gaps) {
+      now += g
+      c.tick(now)
+    }
+    return c
+  }
+  it('画面は描けているのに動画が 4 秒進まなければ、止まったとみなす', () => {
+    expect(run(Array(239).fill(16)).quiet()).toBeLessThan(STALL_MS)
+    expect(run(Array(251).fill(16)).quiet()).toBeGreaterThan(STALL_MS)
+  })
+  it('画面全体が 5 秒描けなかっただけでは、止まったとみなさない', () => {
+    expect(run([16, 5000, 16]).quiet()).toBe(282)
+  })
+  it('動画のコマが描けたら数え直す', () => {
+    const c = run(Array(200).fill(16))
+    c.painted()
+    expect(c.quiet()).toBe(0)
+    c.tick(1000 + 3200 + 16)
+    expect(c.quiet()).toBe(16)
+  })
+  it('隠れていた間は数えない', () => {
+    const c = run([16])
+    c.reset()
+    c.tick(900000)
+    expect(c.quiet()).toBe(0)
+  })
 })
