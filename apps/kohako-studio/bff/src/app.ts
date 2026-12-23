@@ -10,6 +10,7 @@ import { must } from './must.js'
 import { isVisitText } from './visit.js'
 import { VERIFY_MODEL_HEADER, verifyModelTag } from './verify-models.js'
 import type { ModelRoute } from './model-trial.js'
+import type { AvatarFiles } from './avatar-files.js'
 import { handleVoiceLab, type VoiceLab } from './voice-lab.js'
 import { createAttachments, AttachmentError, type Attachment } from './attachments.js'
 import { FILE_MAX_BYTES, LARGE_UPLOAD_BYTES, MAX_ATTACHMENTS } from './attachment-limits.js'
@@ -173,6 +174,8 @@ export function createApp(opts: {
   /** BOXP-1322: 声の候補の試聴ページ。未設定なら 404。 */
   voiceLab?: VoiceLab
   voiceG?: VoiceLab
+  /** BOXP-1364: 動画の姿の素材。鍵は SHA-256。 */
+  avatar?: AvatarFiles
 }) {
   const now = opts.now ?? Date.now,
     fetcher = opts.fetch ?? fetch
@@ -583,6 +586,8 @@ export function createApp(opts: {
       if (principal === 'notifier') return json(403, { error: 'forbidden' })
       // BOXP-1322: 声の候補の試聴ページ（本人だけ。置くのは検証用で、設定の SHA-256 と一致する内容だけ）。
       if (route === 'voice-g') return await handleVoiceLab(req, res, principal, opts.voiceG, json)
+      if (route.startsWith('avatar/'))
+        return await handleVoiceLab(req, res, principal, opts.avatar?.get(route.slice(7)), json)
       if (route === 'voice-lab') return await handleVoiceLab(req, res, principal, opts.voiceLab, json)
       // BOXP-1198（仕様 location-spec 決まり B・C）: 位置の状態と更新。本人と検証用（自分の入れ物）だけ。座標は返さない。
       if (route === 'location' || route.startsWith('location/')) {

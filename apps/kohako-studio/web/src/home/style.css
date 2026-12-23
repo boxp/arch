@@ -321,3 +321,10 @@ body[data-shape="portrait"][data-message="0"]:not([data-kbd="1"]):has(.bubble[da
   overflow-wrap: anywhere;
 }
 .dictation-caption[hidden] { display: none; }
+/* BOXP-1364: 動画の姿。ふれあいは下の #rig がそのまま受けるので、見た目だけ消して当たり判定は残す。 */
+/* 余白の違いを直し、頭の上端・足元・中心を今の姿とそろえる。 */
+.video-avatar{position:absolute;z-index:1;left:calc(50% - 1.3cqh);bottom:-2.7cqh;height:108.9cqh;width:auto;max-width:none;transform:translateX(-50%);pointer-events:none;visibility:hidden}
+#video-avatar-fade{opacity:0}
+.character[data-frame="upper"] .video-avatar{left:calc(50% - 2.4cqh);bottom:auto;top:-13.3cqh;height:201cqh}
+.character[data-avatar="video"] .video-avatar{visibility:visible}
+.character[data-avatar="video"] > #rig,.character[data-avatar="video"] > #face{opacity:0}

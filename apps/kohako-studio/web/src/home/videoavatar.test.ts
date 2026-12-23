@@ -1,0 +1,292 @@
+// BOXP-1364 TD-12: 期待値は vault Projects/kohako-home/video-avatar-spec.md「第10版」〜「第12版」の表と遷移図から取る。
+import { describe, expect, it } from 'vitest'
+import {
+  type AvatarEvent,
+  type AvatarState,
+  aligned,
+  createIdlePlan,
+  createStallClock,
+  forcedRig,
+  idleRound,
+  initialAvatar,
+  MOTIONS,
+  type Motion,
+  motionFor,
+  needFor,
+  nextAvatar,
+  ONCE_MS,
+  parseAvatar,
+  rateAt,
+  STALL_MS,
+  targetMotion,
+  videoVisible,
+  visemeMouth,
+} from './videoavatar'
+
+it('既定・壊れた値・知らない値は今の姿', () => {
+  for (const raw of [null, '', '{', 'rig', 'VIDEO', '1']) expect(parseAvatar(raw)).toBe('rig')
+  expect(parseAvatar('video')).toBe('video')
+  expect(forcedRig('?avatar=rig')).toBe(true)
+  expect(forcedRig('?avatar=video')).toBe(false)
+  expect(forcedRig('')).toBe(false)
+})
+
+it('選ぶ → 描けた → 戻す', () => {
+  let s = initialAvatar
+  expect(s.phase).toBe('rig')
+  s = nextAvatar(s, { type: 'choose', avatar: 'video' })
+  expect(s.phase).toBe('loading')
+  const seq = s.seq
+  s = nextAvatar(s, { type: 'painted', seq })
+  expect(s.phase).toBe('video')
+  s = nextAvatar(s, { type: 'choose', avatar: 'rig' })
+  expect(s.phase).toBe('rig')
+  expect(nextAvatar(s, { type: 'painted', seq }).phase).toBe('rig')
+})
+
+it('失敗したら今の姿。選び直すとやり直し、前回の遅い通知では変わらない', () => {
+  let s = nextAvatar(initialAvatar, { type: 'choose', avatar: 'video' })
+  const old = s.seq
+  s = nextAvatar(s, { type: 'failed', seq: old, reason: 'load' })
+  expect(s).toMatchObject({ phase: 'failed', reason: 'load' })
+  expect(nextAvatar(s, { type: 'painted', seq: old }).phase).toBe('failed')
+  s = nextAvatar(s, { type: 'choose', avatar: 'video' })
+  expect(s.phase).toBe('loading')
+  expect(nextAvatar(s, { type: 'failed', seq: old, reason: 'stall' }).phase).toBe('loading')
+  expect(nextAvatar(s, { type: 'painted', seq: old }).phase).toBe('loading')
+})
+
+it('どの順の出来事でも、選んでいない・描けていない・失敗した動画は出ない（長さ 6 までの全列）', () => {
+  type Step = 'video' | 'rig' | 'painted' | 'failed' | 'oldPainted' | 'oldFailed'
+  const steps: Step[] = ['video', 'rig', 'painted', 'failed', 'oldPainted', 'oldFailed']
+  let checked = 0
+  // 仕様側の追跡: 最後の選択と、その選択の後に今の番号で届いた描画・失敗だけを見る。
+  const walk = (s: AvatarState, want: { video: boolean; painted: boolean; failed: boolean }, depth: number) => {
+    const shown = want.video && want.painted && !want.failed
+    expect(s.phase === 'video').toBe(shown)
+    expect(videoVisible(s, { forced: false, reduced: false, arrival: 'home' })).toBe(shown)
+    checked++
+    if (!depth) return
+    for (const step of steps) {
+      const w = { ...want }
+      let e: AvatarEvent
+      if (step === 'video') {
+        e = { type: 'choose', avatar: 'video' }
+        if (!w.video || w.failed) Object.assign(w, { video: true, painted: false, failed: false })
+      } else if (step === 'rig') {
+        e = { type: 'choose', avatar: 'rig' }
+        Object.assign(w, { video: false, painted: false, failed: false })
+      } else {
+        const old = step.startsWith('old'),
+          seq = old ? s.seq - 1 : s.seq
+        if (step.toLowerCase().endsWith('painted')) {
+          e = { type: 'painted', seq }
+          if (!old && w.video && !w.failed) w.painted = true
+        } else {
+          e = { type: 'failed', seq, reason: 'stall' }
+          if (!old && w.video) w.failed = true
+        }
+      }
+      walk(nextAvatar(s, e), w, depth - 1)
+    }
+  }
+  walk(initialAvatar, { video: false, painted: false, failed: false }, 6)
+  expect(checked).toBe((6 ** 7 - 1) / 5)
+})
+
+it('強制・動きを減らす・転送の演出中は今の姿', () => {
+  const s: AvatarState = { phase: 'video', seq: 1 }
+  expect(videoVisible(s, { forced: true, reduced: false, arrival: 'home' })).toBe(false)
+  expect(videoVisible(s, { forced: false, reduced: true, arrival: 'home' })).toBe(false)
+  for (const arrival of ['arriving', 'away', 'landing'])
+    expect(videoVisible(s, { forced: false, reduced: false, arrival })).toBe(false)
+})
+
+it('家の状態と文の内容 → 動き', () => {
+  for (const s of ['idle', 'done', 'listening', 'approval', 'failed', 'offline', 'stopped'] as const)
+    expect(motionFor(s, '')).toBe('rest')
+  expect(motionFor('thinking', '')).toBe('think')
+  expect(motionFor('speaking', '明日は晴れです。')).toBe('talk')
+  expect(motionFor('speaking', 'テストが成功しました。')).toBe('joy')
+  expect(motionFor('speaking', '照れてしまいます。')).toBe('shy')
+  expect(motionFor('speaking', 'ありがとうございます。')).toBe('bow')
+  expect(motionFor('speaking', '申し訳ありません。')).toBe('bow')
+  expect(motionFor('thinking', '申し訳ありません。')).toBe('think')
+})
+
+const calm: Motion[] = ['idle', 'breathe'],
+  peeks: Motion[] = ['peek', 'lean'],
+  lively: Motion[] = ['peek', 'lean', 'tilt', 'look', 'chest', 'down']
+/** 値を順に返し、使い切ったら再現できる乱数を続ける。 */
+const values = (first: number[], seed = 1) => {
+  let i = 0,
+    x = seed
+  return () => {
+    if (i < first.length) return first[i++]
+    x = (x * 48271) % 2147483647
+    return x / 2147483647
+  }
+}
+const ruleOk = (list: (Motion | null)[]) =>
+  list.every((m, i) => {
+    const before = list[i - 1]
+    return !i || (m !== before && !(peeks.includes(m as Motion) && peeks.includes(before as Motion)))
+  })
+
+it('一巡はしぐさ 6 種と目を閉じる動き 1 つ。同じもの・覗き込みどうしは隣り合わない（並べ替えの全通り）', () => {
+  let checked = 0
+  for (const last of [null, 'peek', 'down'] as (Motion | null)[])
+    for (let n = 0; n < 720 * 3; n++) {
+      const v: number[] = []
+      let q = n
+      for (const size of [6, 5, 4, 3, 2, 3]) {
+        v.push(((q % size) + 0.5) / size)
+        q = Math.floor(q / size)
+      }
+      const c = calm[n % 2],
+        round = idleRound(c, last, values(v, n + 1))
+      expect([...round].sort()).toEqual([...lively, c].sort())
+      expect(round.indexOf(c)).toBeGreaterThanOrEqual(2)
+      expect(round.indexOf(c)).toBeLessThanOrEqual(4)
+      expect(ruleOk([last, ...round])).toBe(true)
+      checked++
+    }
+  expect(checked).toBe(3 * 720 * 3)
+})
+
+it('静かな立ち姿と交互で、深呼吸は二巡に 1 回、目を閉じる動きの間は 4 つ以上', () => {
+  for (let seed = 1; seed <= 30; seed++) {
+    const plan = createIdlePlan(values([], seed)),
+      ready = new Set<Motion>(MOTIONS),
+      seen: Motion[] = []
+    let now: Motion = 'rest'
+    for (let i = 0; i < 280; i++) {
+      const next = plan.next(now, ready)
+      expect(plan.next(now, ready)).toBe(next) // 見るだけでは進まない
+      expect(next === 'rest').toBe(now !== 'rest')
+      plan.used(next)
+      if (next !== 'rest') seen.push(next)
+      now = next
+    }
+    expect(seen).toHaveLength(140)
+    expect(ruleOk(seen)).toBe(true)
+    expect(seen.filter((m) => m === 'breathe')).toHaveLength(10)
+    expect(seen.filter((m) => m === 'idle')).toHaveLength(10)
+    expect(seen.filter((m) => peeks.includes(m))).toHaveLength(40)
+    const at = seen.flatMap((m, i) => (calm.includes(m) ? [i] : []))
+    at.slice(1).forEach((x, i) => {
+      expect(x - at[i] - 1).toBeGreaterThanOrEqual(4)
+    })
+  }
+})
+
+it('届いていないしぐさは飛ばし、1 つも無ければ静かな立ち姿', () => {
+  const plan = createIdlePlan(values([]))
+  expect(plan.next('rest', new Set<Motion>(['rest', 'talk']))).toBe('rest')
+  const one = new Set<Motion>(['rest', 'tilt'])
+  expect(plan.next('rest', one)).toBe('tilt')
+  plan.used('tilt')
+  expect(plan.next('tilt', one)).toBe('rest')
+  expect(plan.next('rest', one)).toBe('rest') // 同じしぐさは続けない
+  one.add('chest')
+  expect(plan.next('rest', one)).toBe('chest')
+  plan.used('chest')
+  expect(plan.next('rest', one)).toBe('tilt')
+})
+
+it('波形が無い時の口は母音の値から作り、閉口は 0', () => {
+  expect(visemeMouth({ open: 0, width: 1 })).toEqual([0, 0])
+  const [ao, aw] = visemeMouth({ open: 0.9, width: 1 }),
+    [, iw] = visemeMouth({ open: 0.3, width: 1.12 }),
+    [, uw] = visemeMouth({ open: 0.3, width: 0.8 })
+  expect(ao).toBeGreaterThan(0.5)
+  expect(aw).toBe(0)
+  expect(iw).toBeGreaterThan(0)
+  expect(uw).toBeLessThan(0)
+  for (const w of [iw, uw]) expect(Math.abs(w)).toBeLessThanOrEqual(1)
+})
+
+it('速さは 1 倍を超えない。腕の上げ下げの区間だけ 2/3 倍', () => {
+  const slow: [number, number][] = [
+    [14, 30],
+    [122, 138],
+  ]
+  for (let k = 0; k < 164; k++)
+    expect(rateAt(k, slow)).toBeCloseTo((k >= 14 && k < 30) || (k >= 122 && k < 138) ? 2 / 3 : 1)
+  expect(rateAt(20, undefined)).toBe(1)
+})
+
+it('重ねるのは顔の差が 2.5px・1.5 度以内の時だけ', () => {
+  const deg = Math.PI / 180
+  expect(aligned([370, 280, 0, '#fff'], [372, 281, deg, '#fff'])).toBe(true)
+  expect(aligned([370, 280, 0, '#fff'], [373, 280, 0, '#fff'])).toBe(false)
+  expect(aligned([370, 280, 0, '#fff'], [370, 280, -2 * deg, '#fff'])).toBe(false)
+  expect(aligned([370, 280, 0, '#fff'], null)).toBe(false)
+  expect(aligned([370, 280, 0, '#fff'], [370, 280, 0, '#fff', 1, 1.029])).toBe(true)
+  expect(aligned([370, 280, 0, '#fff'], [370, 280, 0, '#fff', 1, 1.04])).toBe(false)
+})
+
+it('感情の動きは予約になり、続く文では消えず、送信・聞き取り・停止・失敗で捨てる', () => {
+  expect(needFor('speaking', 'テストが成功しました。')).toEqual({ base: 'talk', once: 'joy', cancel: false })
+  expect(needFor('speaking', '次へ進みます。')).toEqual({ base: 'talk', once: null, cancel: false })
+  for (const s of ['idle', 'done'] as const) expect(needFor(s, '')).toEqual({ base: 'rest', once: null, cancel: false })
+  expect(needFor('thinking', '')).toEqual({ base: 'think', once: null, cancel: true })
+  for (const s of ['listening', 'approval', 'failed', 'offline', 'stopped'] as const)
+    expect(needFor(s, '')).toEqual({ base: 'rest', once: null, cancel: true })
+})
+
+it('立ち姿での行き先: 10 秒以内の予約 → 今の状態 → 待機。届いていない動きは選ばない（全組合せ）', () => {
+  const resting = ['rest', 'idle', 'breathe', 'peek', 'lean', 'tilt', 'look', 'chest', 'down']
+  let checked = 0
+  for (const mode of MOTIONS)
+    for (const base of ['rest', 'talk', 'think'] as Motion[])
+      for (const once of [null, 'joy', 'bow', 'shy'] as (Motion | null)[])
+        for (const age of [0, ONCE_MS, ONCE_MS + 1])
+          for (const have of [[], [base], once ? [once] : [], once ? [base, once] : [base]] as Motion[][]) {
+            const ready = new Set<Motion>(['rest', mode, ...have])
+            const got = targetMotion({ mode, base, once: once && { motion: once, at: 1000 }, now: 1000 + age, ready })
+            // 仕様側: 変えないなら null
+            let want: Motion | null
+            if (once && age <= 10000 && ready.has(once)) want = once
+            else if (base !== 'rest' && ready.has(base)) want = base === mode ? null : base
+            else if (base !== 'rest') want = ['joy', 'bow', 'shy'].includes(mode) ? 'rest' : null
+            else want = resting.includes(mode) ? null : 'rest'
+            expect(got).toBe(want)
+            checked++
+          }
+  expect(checked).toBe(14 * 3 * 4 * 3 * 4)
+})
+
+describe('動画だけが止まったかの見分け', () => {
+  const run = (gaps: number[]) => {
+    const c = createStallClock()
+    let now = 1000
+    c.reset()
+    c.tick(now)
+    for (const g of gaps) {
+      now += g
+      c.tick(now)
+    }
+    return c
+  }
+  it('画面は描けているのに動画が 4 秒進まなければ、止まったとみなす', () => {
+    expect(run(Array(239).fill(16)).quiet()).toBeLessThan(STALL_MS)
+    expect(run(Array(251).fill(16)).quiet()).toBeGreaterThan(STALL_MS)
+  })
+  it('画面全体が 5 秒描けなかっただけでは、止まったとみなさない', () => {
+    expect(run([16, 5000, 16]).quiet()).toBe(282)
+  })
+  it('動画のコマが描けたら数え直す', () => {
+    const c = run(Array(200).fill(16))
+    c.painted()
+    expect(c.quiet()).toBe(0)
+    c.tick(1000 + 3200 + 16)
+    expect(c.quiet()).toBe(16)
+  })
+  it('隠れていた間は数えない', () => {
+    const c = run([16])
+    c.reset()
+    c.tick(900000)
+    expect(c.quiet()).toBe(0)
+  })
+})

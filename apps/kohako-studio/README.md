@@ -102,6 +102,10 @@ BFF は家の発言だけで位置を受け付け、10分より古い位置は�
 
 家のノートプレビューで `コハコに相談` を押すと、いつもの会話とは別の会話（Hermes の session `kohako-note-<乱数>`、検証用は `kohako-verify-note-<乱数>`）でそのノートについて聞けます。本文の文を選ぶと `選んだ所を聞く` で引用を付けられます。コハコへ渡るのは `送信`（と失敗後の `もう一度送る`・`読み直して送る`）を押した時だけで、最初の送信で BFF が読み取り口から読んだノートの本文（48,000 バイトを超える時は見出しの一覧と節 1 つ）を区切った資料として渡します。画面の版と今の版が違えば渡しません（409 `note_changed`）。道具は使えません（承認の求めは拒否、道具の開始を見たら run を止める）。やりとりは BFF のメモリにだけ、ノート 20 個・24 時間まで置き、本文は残しません。いつもの会話の履歴・読み上げ・吹き出し・通知には出ません。BFF の環境 `KOHAKO_NOTE_CHAT=1` で有効（既定は無効。本人はノートの読み取り口 `KOHAKO_NOTE_BASE_URL` も要る）。仕様は vault の `Projects/kohako-home/note-consult-spec.md`、実ブラウザの確認は `verify/home/consult1046.mjs`（`verify/home/docs/consult1046.md`）。
 
+## 動画の姿（BOXP-1364・本人限定の素材）
+
+家の設定「コハコの姿」で、今の姿（Live2D・既定）と動画を切り替えます。動画と口の座標は公開できないため、リポジトリにもイメージにも入れず、BFF の `KOHAKO_DATA_DIR/avatar/` にだけ置きます。`bff/src/avatar-list.ts` に書いた SHA-256 とバイト数に一致する内容だけを受け取り、`/kohako/api/v1/avatar/<SHA-256>` で本人と検証用にだけ返します。web は `web/src/home/avatar-set.ts` の目録を最初に読みます。置く時は codex-workspace から検証用 token（audience `kohako-bff-verifier`）を付けて同じパスへ `PUT` します。素材が無い時・読めない時・再生が止まった時は今の姿へ戻ります。仕様は vault の `Projects/kohako-home/video-avatar-spec.md`。
+
 ## 声の候補の試聴ページ（BOXP-1322・本人限定）
 
 `https://kohako-home.b0xp.io/kohako/voice-lab` は、学習した声の候補を聴き比べる HTML 1 ファイル（音源・重み・WASM を内蔵）を返します。中身は公開できないため、リポジトリにもイメージにも入れず、BFF の `KOHAKO_DATA_DIR/voice-lab/` にだけ置きます。BFF の環境 `KOHAKO_VOICE_LAB_SHA256`（小文字 64 桁）に書いた SHA-256 と一致する内容だけを受け取り、本人と検証用にだけ `private, no-store` で返します。設定を外すと 404 になり、起動時に保存済みのファイルも消えます。置く時は codex-workspace から検証用 token（audience `kohako-bff-verifier`）を付けて同じパスへ `PUT` します（64 MiB まで、長さの指定が必要）。仕様は vault の `Projects/kohako-home/voice-lab-1322-spec.md`。
