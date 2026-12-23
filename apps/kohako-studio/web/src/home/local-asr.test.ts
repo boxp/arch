@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { pcm16 } from '../studio/model'
 import { createDictation } from './dictation'
 import { type AsrReply, type AsrRequest, createDownsampler, createLocalAsr, LOCAL_ASR_TIMEOUT_MS } from './local-asr'
-import { defaults, parsePrefs } from './prefs'
+import { createAsrWatch, defaults, parsePrefs } from './prefs'
 
 const { load } = vi.hoisted(() => ({ load: vi.fn() }))
 vi.mock('chibi-runtime-asr/asr', () => ({ load }))
@@ -28,6 +28,42 @@ describe('settings', () => {
     const html = readFileSync(new URL('../../home.html', import.meta.url), 'utf8')
     const select = /<select id="pref-asr">([\s\S]*?)<\/select>/.exec(html)?.[1] ?? ''
     expect([...select.matchAll(/<option value="([^"]+)"/g)].map((m) => m[1])).toEqual(['haas', 'local'])
+  })
+})
+
+describe('choice made in another tab', () => {
+  const setup = (raw: string | null) => {
+    const store = { raw }
+    return { store, watch: createAsrWatch(() => store.raw) }
+  }
+  it('is adopted once when the saved choice changes', () => {
+    const { store, watch } = setup('{"asr":"haas"}')
+    expect(watch.changed()).toBeNull()
+    store.raw = '{"asr":"local"}'
+    expect(watch.changed()).toBe('local')
+    expect(watch.changed()).toBeNull()
+    store.raw = '{"asr":"haas"}'
+    expect(watch.changed()).toBe('haas')
+  })
+  it('is adopted when nothing was saved before', () => {
+    const { store, watch } = setup(null)
+    store.raw = '{"asr":"local"}'
+    expect(watch.changed()).toBe('local')
+  })
+  it('does not treat the value saved by this tab as a change', () => {
+    const { store, watch } = setup('{"asr":"haas"}')
+    store.raw = '{"asr":"local"}'
+    watch.saved()
+    expect(watch.changed()).toBeNull()
+  })
+  it('keeps the choice of this tab when saving failed or the saved value is missing or broken', () => {
+    const { store, watch } = setup('{"asr":"haas"}')
+    watch.saved() // 書き込みに失敗し、古い haas が残った
+    expect(watch.changed()).toBeNull()
+    for (const raw of [null, '', 'x', 'null', '[]', '{}', '{"asr":"other"}', '{"asr":true}']) {
+      store.raw = raw
+      expect(watch.changed(), String(raw)).toBeNull()
+    }
   })
 })
 

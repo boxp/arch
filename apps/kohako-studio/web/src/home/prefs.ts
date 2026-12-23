@@ -53,6 +53,33 @@ export type VoiceChoice = (typeof VOICE_CHOICES)[number]
 export function parseVoice(raw: unknown): VoiceChoice {
   return VOICE_CHOICES.find((v) => v === raw) ?? defaults.voice
 }
+/**
+ * BOXP-1388: 同じ端末の別のタブが保存した 🎤 の認識先。changed() は、前に見た時から保存値が変わった時だけその値を返す。
+ * 保存値が無い・壊れている・このタブの保存が失敗して古い値が残っている時は null（このタブで選んだ認識先を保つ）。
+ */
+export function createAsrWatch(read: () => string | null) {
+  const stored = (): Prefs['asr'] | null => {
+    try {
+      const asr = (JSON.parse(read() ?? 'null') as { asr?: unknown } | null)?.asr
+      return asr === 'local' || asr === 'haas' ? asr : null
+    } catch {
+      return null
+    }
+  }
+  let seen = stored()
+  return {
+    /** このタブが保存した後に呼ぶ。 */
+    saved: () => {
+      seen = stored()
+    },
+    changed: () => {
+      const now = stored()
+      if (now === seen) return null
+      seen = now
+      return now
+    },
+  }
+}
 export function parsePrefs(raw: string | null): Prefs {
   try {
     const p: unknown = JSON.parse(raw ?? '{}')

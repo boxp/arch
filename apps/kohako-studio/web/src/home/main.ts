@@ -136,7 +136,7 @@ import { chibiVoice, createChibiEngine } from './chibi'
 import { createLocalAsr, type LocalAsrStatus } from './local-asr'
 import { announcementText, canSpeak, spokenText } from './noticeSpeech'
 import { initTalk } from './talk'
-import { parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
+import { createAsrWatch, parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
 import {
   acquire,
   chipOf as locationChipOf,
@@ -254,7 +254,10 @@ function applyNoteOpen() {
   setNoteOpen(prefs.noteTarget)
   refreshNoteLinks(document, prefs.noteTarget)
 }
+const asrWatch = createAsrWatch(() => local.get(PREFS_KEY))
 function applyPrefs() {
+  // 別のタブで変えた認識先を、このタブの古い値で上書きしない（BOXP-1388）。
+  adoptAsr()
   for (const [key, box] of prefBoxes) box.checked = prefs[key] as boolean
   voiceSelect.value = prefs.voice
   asrSelect.value = prefs.asr
@@ -265,6 +268,7 @@ function applyPrefs() {
   body.classList.toggle('reduce', reduced())
   body.classList.toggle('bg-still', !prefs.bgMotion || reduced())
   local.set(PREFS_KEY, JSON.stringify(prefs))
+  asrWatch.saved()
 }
 for (const [key, box] of prefBoxes)
   box.addEventListener('change', () => {
@@ -445,7 +449,10 @@ addEventListener('storage', (e) => {
   // 別タブで変えたノートを開く先もこのタブに反映する（保存値が無い・壊れていれば家の中）。
   prefs = { ...prefs, noteTarget: parsePrefs(local.get(PREFS_KEY)).noteTarget }
   applyNoteOpen()
+  adoptAsr()
 })
+// 戻る操作で復元した画面には、隠れていた間の storage の知らせが届かない。
+addEventListener('pageshow', () => adoptAsr())
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) void openShare()
 })
@@ -3131,18 +3138,32 @@ function renderAsr() {
   record.title = `音声入力（${where.slice(0, -1)}）`
 }
 asrSelect.addEventListener('change', () => {
-  prefs = { ...prefs, asr: asrSelect.value === 'local' ? 'local' : 'haas' }
+  const next = asrSelect.value === 'local' ? 'local' : 'haas'
+  asrWatch.changed() // このタブで今選んだ値を優先する。
+  useAsr(next)
   applyPrefs()
-  if (prefs.asr === 'local') {
-    // 「画面を一緒に見る」は声を自宅サーバーへ送るので、端末内を選んだら止める。
+  if (next === 'local') localAsr.prepare()
+})
+/** 別のタブが保存した認識先に合わせる。モデルは次に 🎤 を押すまで読まない。 */
+function adoptAsr() {
+  const next = asrWatch.changed()
+  if (next) useAsr(next)
+}
+function useAsr(next: Prefs['asr']) {
+  asrSelect.value = next
+  if (next === prefs.asr) return
+  prefs = { ...prefs, asr: next }
+  // 認識先は録音の開始時に決まる。表示と違う所へ送り続けないよう、途中の録音は捨てる。
+  if (dictation.state !== 'idle') void dictation.cancel()
+  // 「画面を一緒に見る」は声を自宅サーバーへ送るので、端末内を選んだら止める。
+  if (next === 'local') {
     if (watchState.phase !== 'off') watchDispatch({ type: 'stop' })
-    localAsr.prepare()
   } else releaseLocalAsr()
   renderAsr()
   renderFeatures()
   renderWatch()
   show(state)
-})
+}
 /** Haas へ戻した後、端末内で認識中の録音がなければ Worker を止める。 */
 function releaseLocalAsr() {
   if (prefs.asr !== 'local' && dictation.state === 'idle') localAsr.dispose()

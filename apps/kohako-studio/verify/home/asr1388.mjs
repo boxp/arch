@@ -161,6 +161,35 @@ await scene('watch-blocked', { query: '?watch=1' }, async ({ page, choose, ready
   const before = await at(); await choose('local'); await ready(); const local = await at(); await choose('haas'); const after = await at()
   check('端末内の間だけ「画面を一緒に見る」を始められない', !before && local && !after, { before, local, after })
 })
+// 録音中・確定待ちに認識先を変えたら捨てる。以後の音声はどこへも送らない
+await scene('switch-while-recording', {}, async ({ page, choose, ready, start, check }) => {
+  const state = () => page.evaluate(() => ({ draft: document.getElementById('message').value, record: document.getElementById('record').textContent, status: document.getElementById('record-status').textContent, caption: document.getElementById('dictation-caption').hidden }))
+  const dropped = (s) => s.draft === '' && s.record === '🎤' && s.caption && /破棄しました/.test(s.status)
+  await start(); await page.waitForTimeout(1800)
+  await choose('local'); await page.waitForTimeout(200); hits = []
+  await page.waitForTimeout(2500)
+  const a = await state(); check('Haas の録音中に端末内へ変えると破棄し、以後送らない', dropped(a) && transcriptions() === 0 && uploads().length === 0, { a, hits })
+  await ready(); await start(); await page.waitForTimeout(1800)
+  await choose('haas'); await page.waitForTimeout(2500)
+  const b = await state(); check('端末内の録音中に Haas へ変えても、その録音は送らず破棄', dropped(b) && transcriptions() === 0 && uploads().length === 0, { b, hits })
+})
+// 同じ端末の別のタブ
+await scene('two-tabs', {}, async ({ page, choose, start, check, ctx }) => {
+  const other = await ctx.newPage()
+  await other.goto(`http://localhost:${PORT}/kohako/home.html`)
+  await other.waitForFunction(() => document.getElementById('connection').textContent.startsWith('接続中'), null, { timeout: 30000 })
+  const set = (id, value) => other.evaluate(([i, v]) => { const s = document.getElementById(i); s.value = v; s.dispatchEvent(new Event('change', { bubbles: true })) }, [id, value])
+  const asr = (p) => p.evaluate(() => [document.getElementById('pref-asr').value, JSON.parse(localStorage.getItem('kohako-home-prefs')).asr])
+  await page.bringToFront(); await start(); await page.waitForTimeout(1800)
+  await set('pref-asr', 'local'); await page.waitForTimeout(300); hits = []
+  await page.waitForTimeout(2000)
+  const rec = await page.evaluate(() => document.getElementById('record').textContent), a = await asr(page)
+  check('別タブで端末内を選ぶと、このタブの録音を捨てて端末内になる', rec === '🎤' && a.join() === 'local,local' && transcriptions() === 0, { rec, a, hits })
+  await page.evaluate(() => { const v = document.getElementById('pref-volume'); v.value = '55'; v.dispatchEvent(new Event('change', { bubbles: true })) })
+  const b = await asr(page); check('ほかの設定を保存しても端末内のまま', b.join() === 'local,local', b)
+  await choose('haas'); await other.waitForTimeout(300)
+  const c = await asr(other); check('Haas へ戻すのも他のタブに届く', c.join() === 'haas,haas', c)
+})
 fs.writeFileSync(`${OUT}/asr1388.json`, JSON.stringify({ upstream: !!UPSTREAM, results, failures }, null, 1))
 console.log(JSON.stringify({ scenes: Object.keys(results), failures, results }, null, 1))
 server.close(); process.exit(failures.length ? 1 : 0)
