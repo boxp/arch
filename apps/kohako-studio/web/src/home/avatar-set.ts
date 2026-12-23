@@ -2,7 +2,7 @@
 import { MOTIONS, type Motion, type Track } from './videoavatar'
 
 /** 一式の目録。BFF の avatar-list.ts にある SHA-256 のうちの 1 つ。 */
-export const AVATAR_SET = '3626f8d3b4afbb1b3d2bebd063d8dc0e43c6c35c2fc3ccc20606fce1009e37aa'
+export const AVATAR_SET = '71884318bdff4403fecc13d29d4548cb88b8c65171a79532b8455f5990e62627'
 type File = [sha256: string, bytes: number]
 type Entry = { std: File; light: File; track: Track }
 /** 小さい表示・通信量の節約では軽量版。 */
