@@ -46,6 +46,7 @@ import {
   scrollReading,
   type Span,
 } from './readfollow'
+import { createCancelNotice } from './cancel-notice'
 import { chatEntries } from './chatlog'
 import { TouchBubble } from './touch-bubble'
 import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './markdown'
@@ -3294,6 +3295,16 @@ const dictation = createDictation({
     syncDictationNote()
   },
 })
+const cancelNotice = createCancelNotice({
+  read: () => recordStatus.textContent ?? '',
+  write: (text) => {
+    recordStatus.textContent = text
+    syncDictationNote()
+  },
+  setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: (id) => window.clearTimeout(id),
+})
+message.addEventListener('input', cancelNotice.dismiss)
 cancelDictation = () => {
   void dictation.cancel()
 }
@@ -3313,7 +3324,7 @@ record.addEventListener('click', () => {
   void dictation.start()
 })
 recordCancel.addEventListener('click', () => {
-  recordStatus.textContent = '録音を取り消しました（音声は破棄しました）。'
+  cancelNotice.show()
   void dictation.cancel().then(syncDictationNote)
 })
 document.addEventListener('visibilitychange', () => {
