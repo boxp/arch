@@ -40,6 +40,11 @@
           - "'Unattended-Upgrade::Package-Blacklist:: \"linux-\";' in apt_config.stdout_lines"
           - "'Unattended-Upgrade::Package-Blacklist:: \"armbian-\";' in apt_config.stdout_lines"
 
+    - name: U9 all packages go in together, not in minimal steps
+      ansible.builtin.assert:
+        that:
+          - "'Unattended-Upgrade::MinimalSteps \"false\";' in apt_config.stdout_lines"
+
     - name: U3 read the loaded timers
       ansible.builtin.command: >-
         systemctl show {{ item.timer }}

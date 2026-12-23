@@ -14,6 +14,9 @@ Unattended-Upgrade::Package-Blacklist {
 Unattended-Upgrade::Automatic-Reboot "false";
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
 Unattended-Upgrade::SyslogEnable "true";
+// One dpkg run for everything. The default (minimal steps) rewrites the 58 MB
+// apt caches after every step; on the SD card that slowed etcd down.
+Unattended-Upgrade::MinimalSteps "false";
 
 // The weekday comes from the systemd timers, not from these intervals.
 APT::Periodic::Enable "{{ '1' if security_updates_enabled | bool else '0' }}";
