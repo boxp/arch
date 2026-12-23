@@ -1020,6 +1020,8 @@
                 (swap! summary assoc :received-at-ms received-at)
                 (when (map? event)
                   (swap! summary #(cond-> (assoc % :json? true)
+                                    ;; BOXP-1391: in memory only, to read the parent transcript.
+                                    (and (= "init" (:subtype event)) (:session_id event)) (assoc :session-id (:session_id event))
                                     (and (= "result" (:type event)) (string? (:result event))) (assoc :result (:result event))
                                     (= "assistant" (:type event)) (assoc :assistant event))))
                 (when writer
@@ -1229,7 +1231,119 @@
 
 (declare finish-scratch!)
 
-(defn run-agent! [ticket-id action lane agent lock]
+;; BOXP-1391: per-ticket effort for the Claude parent run (vault spec
+;; Projects/task-board-claude-effort/spec.md). The ticket is read at every start,
+;; and the effective value is read from the parent session's own transcript.
+(def claude-effort-levels #{"low" "medium" "high" "xhigh" "max"})
+
+(defn claude-model-efforts
+  "The levels a Claude model accepts; the CLI silently lowers any other one."
+  [model]
+  (when-let [[_ family major minor] (re-matches #"claude-(opus|sonnet|haiku|fable)-(\d{1,2})-(\d{1,2})(?:-\d{8})?" (str model))]
+    (let [version [(parse-long major) (parse-long minor)]]
+      (cond (not (neg? (compare version (if (= "haiku" family) [5 5] [4 7])))) claude-effort-levels
+            (and (= [4 6] version) (#{"opus" "sonnet"} family)) (disj claude-effort-levels "xhigh")
+            :else #{}))))
+
+(defn claude-effort-plan
+  "nil without a request; otherwise the requested value, with :refused (the run
+  must not start) or :not-applied (another runtime) when it is not passed."
+  [agent ticket-fm model]
+  (let [requested (str/replace (str/trim (str (:claude-effort ticket-fm))) #"^([\"'])(.*)\1$" "$2")]
+    (when-not (str/blank? requested)
+      (cond-> {:requested requested}
+        (not (claude-assignee? agent)) (assoc :not-applied "not-claude-route")
+        (and (claude-assignee? agent) (not (claude-effort-levels requested))) (assoc :refused "invalid-value")
+        ;; `fable` may run on the CLI's own model: its value is checked after the run.
+        (and (claude-assignee? agent) (claude-effort-levels requested) model
+             (not (contains? (claude-model-efforts model) requested)))
+        (assoc :refused "unsupported-by-model")))))
+
+(defn claude-effort-args [{:keys [requested refused not-applied]}]
+  (if (and requested (not refused) (not not-applied)) ["--effort" requested] []))
+
+(defn claude-effective-effort
+  "Effort of each parent response in the session transcript, or nil when it
+  cannot be read. The session id is used here only and never recorded."
+  [config-dir session-id]
+  (try
+    (when (re-matches #"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}" (str session-id))
+      (when-let [f (first (fs/glob (fs/path config-dir "projects") (str "*/" session-id ".jsonl")))]
+        (with-open [reader (io/reader (str f))]
+          (let [responses (reduce (fn [acc line]
+                                    (let [v (when (str/includes? line "\"assistant\"")
+                                              (try (json/parse-string line true) (catch Exception _ nil)))
+                                          model (get-in v [:message :model])]
+                                      (if (and (map? v) (= "assistant" (:type v)) (not (:isSidechain v))
+                                               (string? model) (not= "<synthetic>" model))
+                                        (assoc acc (or (get-in v [:message :id]) (:uuid v))
+                                               [(usage-meta-string #"[a-z]{1,16}" (or (:effort v) "none"))
+                                                (usage-meta-string #"[A-Za-z0-9][A-Za-z0-9._:+-]{0,63}" model)])
+                                        acc)))
+                                  {} (line-seq reader))]
+            (when (seq responses)
+              {:effective (frequencies (map #(or (first %) "unknown") (vals responses)))
+               :models (vec (sort (distinct (keep second (vals responses)))))})))))
+    (catch Exception e
+      (log! (str "claude effort read failed: " (.getMessage e)))
+      nil)))
+
+(defn claude-effort-verdict
+  "The record of one finished run; nil when nothing was requested or read."
+  [requested {:keys [effective models]}]
+  (when (or requested (seq effective))
+    (cond-> {:requested requested
+             :verdict (cond (nil? requested) "unrequested"
+                            (empty? effective) "unverified"
+                            (= #{requested} (set (keys effective))) "match"
+                            (contains? effective requested) "mixed"
+                            :else "mismatch")}
+      (seq effective) (assoc :effective effective :models models))))
+
+(defn claude-effort-note [{:keys [requested effective models verdict]}]
+  (str "Claude effort: 要求=" (sanitize-blocker-reason requested) " / 実効="
+       (if (seq effective)
+         (str (str/join ", " (map (fn [[k n]] (str k "×" n)) (sort-by (comp - val) effective))) "（親 run、" (str/join ", " models) "）")
+         "未確認")
+       " / 判定=" verdict))
+
+(defn append-claude-effort-note! [ticket-id run record]
+  (try (append-note! ticket-id (str (claude-effort-note record) " / run=" run))
+       (catch Exception e (log! (str "claude effort note failed: " (.getMessage e))))))
+
+(defn claude-effort-blocked-message
+  "The run's message with its own markers replaced by a stop for the Owner."
+  [text record]
+  (str (str/trimr (str/replace (or text "") #"(?im)^[ \t]*TASK_BOARD_(?:RESULT|WAIT_[A-Z]+|RECHECK_AT|HANDOFF(?:_REASON)?):[^\r\n]*" ""))
+       "\n\n[task-board runner] " (claude-effort-note record)
+       "。票の claude-effort を直すか（`task-board.bb update <票> --claude-effort <値|none>`）、担当を変えてから Ready へ戻してください。\n"
+       "TASK_BOARD_WAIT_REASON: owner-decision\nTASK_BOARD_RESULT: blocked\n"))
+
+(declare run-agent-process!)
+
+(defn run-agent!
+  "Starts the worker, unless the ticket asks for a Claude effort that this
+  route cannot run: then nothing starts and the ticket goes to the Owner."
+  [ticket-id action lane agent lock]
+  (let [fm (try (ticket-frontmatter ticket-id) (catch Exception _ {}))
+        model (when (and (claude-assignee? agent) (not= agent "fable")) (resolve-claude-model agent))
+        plan (claude-effort-plan agent fm (:model model))
+        run (:run-id lock)
+        record (when-let [reason (or (:refused plan) (:not-applied plan))]
+                 {:requested (let [v (sanitize-blocker-reason (:requested plan))] (subs v 0 (min 40 (count v)))) :verdict reason})]
+    (when record (append-claude-effort-note! ticket-id run record))
+    (if (:refused plan)
+      (let [dir (run-dir ticket-id run)
+            message (claude-effort-blocked-message nil record)]
+        (fs/create-dirs dir)
+        (spit (str (fs/path dir "last-message.md")) message)
+        (mark-run! ticket-id run :succeeded
+                   (merge {:action action :agent agent :lane lane :exit-code 0 :result "blocked" :claude-effort record
+                           :started-at (now-str) :finished-at (now-str)} model))
+        {:exit 0 :result "blocked" :run-id run :dir (str dir) :last-message message :idle-timeout? false :shutdown? false})
+      (run-agent-process! ticket-id action lane agent lock {:model model :plan plan :record record}))))
+
+(defn run-agent-process! [ticket-id action lane agent lock effort]
   (let [run (:run-id lock)
         dir (run-dir ticket-id run)
         ;; BOXP-1139: skill-capable routes without a sandbox use ticket-dedicated
@@ -1276,7 +1390,7 @@
           codex-hooks? (and todo-hooks? (not (claude-assignee? agent)) (= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true")))
           toml-hook (fn [event matcher] (str "[{matcher=" (pr-str matcher) ",hooks=[{type=\"command\",command=" (pr-str (hook-command event)) "}]}]"))
           plugin-plan (agent-plugin-plan agent (try (ticket-frontmatter ticket-id) (catch Exception _ {})))
-          model-info (cond (and (claude-assignee? agent) (not= agent "fable")) (resolve-claude-model agent)
+          model-info (cond (:model effort) (:model effort)
                            (antigravity-assignee? agent)
                            (let [choice (antigravity-model-choice (try (ticket-frontmatter ticket-id) (catch Exception _ {})))]
                              (if-let [pinned (antigravity-pinned-model choice)]
@@ -1300,7 +1414,9 @@
                    true
                    (into (agent-plugin-args plugin-plan))
                    true
-                   (into (claude-model-args agent model-info)))
+                   (into (claude-model-args agent model-info))
+                   true
+                   (into (claude-effort-args (:plan effort))))
 
                        :else
                        (cond-> ["codex" "exec" "--json" "--cd" (:workspace-dir workspace)
@@ -1414,7 +1530,17 @@
           antigravity-init (when (antigravity-assignee? agent)
                              (try (antigravity-stream-init stdout-path)
                                   (catch Exception e (log! (str "antigravity init read failed: " (.getMessage e))) nil)))
+          effort-record (or (:record effort)
+                            (when (claude-assignee? agent)
+                              (claude-effort-verdict (get-in effort [:plan :requested])
+                                                     (claude-effective-effort
+                                                      (env "CLAUDE_CONFIG_DIR" (str (System/getProperty "user.home") "/.claude"))
+                                                      (:session-id @pump-summary-atom)))))
+          _ (when (and (not (:record effort)) (:requested effort-record))
+              (append-claude-effort-note! ticket-id run effort-record))
           model-info (cond-> model-info
+                       effort-record
+                       (assoc :claude-effort effort-record)
                        plugin-plan
                        (assoc :agent-plugins (dissoc plugin-plan :dirs))
                        codex-plan
@@ -1428,6 +1554,13 @@
                                              (map? (:usage antigravity-result)) (assoc :usage (select-keys (:usage antigravity-result) [:input_tokens :output_tokens :thinking_tokens :cache_read_tokens :total_tokens])))))
           last-message (when (fs/exists? last-message-path)
                          (slurp (str last-message-path)))
+          ;; The requested effort never ran: stop for the Owner instead of going on
+          ;; with another value. A failed or interrupted run keeps its own handling.
+          last-message (if (and (= "mismatch" (:verdict effort-record)) (zero? raw-exit) (not shutdown?) (not idle-timeout?))
+                         (let [message (claude-effort-blocked-message last-message effort-record)]
+                           (spit (str last-message-path) message)
+                           message)
+                         last-message)
           marker (result-marker last-message)
           delegation-ok? (or (not (delegation-required? agent))
                              (not (zero? raw-exit))

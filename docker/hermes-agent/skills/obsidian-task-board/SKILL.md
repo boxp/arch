@@ -105,6 +105,25 @@ Create a ticket:
   --json
 ```
 
+### Claude の effort を票ごとに指定する（BOXP-1391）
+
+仕様: vault `Projects/task-board-claude-effort/spec.md`。Owner が effort を指定した Claude 担当の票にだけ付ける。指定しない票は今までどおり。
+
+```bash
+# 起票時に指定
+"$TASK_BOARD_HELPER" create --vault /home/boxp/Documents/obsidian-headless/BOXP \
+  --title "..." --summary "..." --lane Ready --priority medium \
+  --assignee claude-opus --claude-effort max --json
+# 既存の票に指定・変更（担当・レーン・rev は変わらず、実行中の run は止まらない。次の起動から効く）
+"$TASK_BOARD_HELPER" update BOXP-55 --vault /home/boxp/Documents/obsidian-headless/BOXP --claude-effort max --json
+# 解除
+"$TASK_BOARD_HELPER" update BOXP-55 --vault /home/boxp/Documents/obsidian-headless/BOXP --claude-effort none --json
+```
+
+- 値は `low` `medium` `high` `xhigh` `max`。Codex 担当には使えない（`codex-sol-high` のような担当名で指定する）。
+- 効いたかどうかは、run 終了後に票の Notes の `Claude effort: 要求=max / 実効=max×57 … / 判定=match` で確かめる。`match` 以外や、この行が無いうちは「適用済み」と報告しない。
+- 不正な値や、モデルが対応しない値の票は起動せず Blocked になる。別の値に置き換えない。
+
 Update only explicit fields:
 
 ```bash
