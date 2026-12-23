@@ -1270,9 +1270,11 @@
     (when (re-matches #"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}" (str session-id))
       (when-let [f (first (fs/glob (fs/path config-dir "projects") (str "*/" session-id ".jsonl")))]
         (with-open [reader (io/reader (str f))]
-          (let [responses (reduce (fn [acc line]
+          (let [unparsed (atom 0)
+                responses (reduce (fn [acc line]
                                     (let [v (when (str/includes? line "\"assistant\"")
-                                              (try (json/parse-string line true) (catch Exception _ nil)))
+                                              (try (json/parse-string line true)
+                                                   (catch Exception _ (swap! unparsed inc) nil)))
                                           model (get-in v [:message :model])]
                                       (if (and (map? v) (= "assistant" (:type v)) (not (:isSidechain v))
                                                (string? model) (not= "<synthetic>" model))
@@ -1281,30 +1283,35 @@
                                                 (usage-meta-string #"[A-Za-z0-9][A-Za-z0-9._:+-]{0,63}" model)])
                                         acc)))
                                   {} (line-seq reader))]
-            (when (seq responses)
-              {:effective (frequencies (map #(or (first %) "unknown") (vals responses)))
-               :models (vec (sort (distinct (keep second (vals responses)))))})))))
+            (when (or (seq responses) (pos? @unparsed))
+              (cond-> {:effective (frequencies (map #(or (first %) "unknown") (vals responses)))
+                       :models (vec (sort (distinct (keep second (vals responses)))))}
+                (pos? @unparsed) (assoc :unparsed @unparsed)))))))
     (catch Exception e
       (log! (str "claude effort read failed: " (.getMessage e)))
       nil)))
 
 (defn claude-effort-verdict
   "The record of one finished run; nil when nothing was requested or read."
-  [requested {:keys [effective models]}]
+  [requested {:keys [effective models unparsed]}]
   (when (or requested (seq effective))
     (cond-> {:requested requested
              :verdict (cond (nil? requested) "unrequested"
                             (empty? effective) "unverified"
-                            (= #{requested} (set (keys effective))) "match"
-                            (contains? effective requested) "mixed"
+                            (and (contains? effective requested) (next effective)) "mixed"
+                            ;; A row that cannot be read may be a parent response with any value.
+                            unparsed "unverified"
+                            (contains? effective requested) "match"
                             :else "mismatch")}
-      (seq effective) (assoc :effective effective :models models))))
+      (seq effective) (assoc :effective effective :models models)
+      unparsed (assoc :unparsed unparsed))))
 
-(defn claude-effort-note [{:keys [requested effective models verdict]}]
+(defn claude-effort-note [{:keys [requested effective models unparsed verdict]}]
   (str "Claude effort: 要求=" (sanitize-blocker-reason requested) " / 実効="
        (if (seq effective)
          (str (str/join ", " (map (fn [[k n]] (str k "×" n)) (sort-by (comp - val) effective))) "（親 run、" (str/join ", " models) "）")
          "未確認")
+       (when unparsed (str "、読めない応答行 " unparsed))
        " / 判定=" verdict))
 
 (defn append-claude-effort-note! [ticket-id run record]
@@ -1316,8 +1323,23 @@
   [text record]
   (str (str/trimr (str/replace (or text "") #"(?im)^[ \t]*TASK_BOARD_(?:RESULT|WAIT_[A-Z]+|RECHECK_AT|HANDOFF(?:_REASON)?):[^\r\n]*" ""))
        "\n\n[task-board runner] " (claude-effort-note record)
-       "。票の claude-effort を直すか（`task-board.bb update <票> --claude-effort <値|none>`）、担当を変えてから Ready へ戻してください。\n"
-       "TASK_BOARD_WAIT_REASON: owner-decision\nTASK_BOARD_RESULT: blocked\n"))
+       (if (= "unreadable-ticket" (:verdict record))
+         "。票を読めず effort の指定の有無が分からないため起動していません。票が読めることを確かめてから Ready へ戻してください。\nTASK_BOARD_WAIT_REASON: agent-recoverable"
+         "。票の claude-effort を直すか（`task-board.bb update <票> --claude-effort <値|none>`）、担当を変えてから Ready へ戻してください。\nTASK_BOARD_WAIT_REASON: owner-decision")
+       "\nTASK_BOARD_RESULT: blocked\n"))
+
+(def claude-effort-read-wait-ms 1000)
+
+(defn claude-effort-frontmatter
+  "The ticket's frontmatter, or nil when it stays unreadable or empty: then
+  whether an effort was requested is unknown."
+  [ticket-id]
+  (loop [left 3]
+    (or (try (not-empty (ticket-frontmatter ticket-id))
+             (catch Exception e (log! (str "claude effort ticket read failed: " (.getMessage e))) nil))
+        (when (> left 1)
+          (Thread/sleep claude-effort-read-wait-ms)
+          (recur (dec left))))))
 
 (declare run-agent-process!)
 
@@ -1325,9 +1347,11 @@
   "Starts the worker, unless the ticket asks for a Claude effort that this
   route cannot run: then nothing starts and the ticket goes to the Owner."
   [ticket-id action lane agent lock]
-  (let [fm (try (ticket-frontmatter ticket-id) (catch Exception _ {}))
+  (let [fm (if (claude-assignee? agent)
+             (claude-effort-frontmatter ticket-id)
+             (try (ticket-frontmatter ticket-id) (catch Exception _ {})))
         model (when (and (claude-assignee? agent) (not= agent "fable")) (resolve-claude-model agent))
-        plan (claude-effort-plan agent fm (:model model))
+        plan (if fm (claude-effort-plan agent fm (:model model)) {:requested "不明" :refused "unreadable-ticket"})
         run (:run-id lock)
         record (when-let [reason (or (:refused plan) (:not-applied plan))]
                  {:requested (let [v (sanitize-blocker-reason (:requested plan))] (subs v 0 (min 40 (count v)))) :verdict reason})]

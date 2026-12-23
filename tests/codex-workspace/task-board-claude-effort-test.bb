@@ -52,7 +52,30 @@
     (is (= "unverified" (v "max" nil)))
     (is (= "unverified" (v "max" {})))
     (is (= "unrequested" (v nil {"medium" 3})))
-    (is (nil? (claude-effort-verdict nil nil)))))
+    (is (nil? (claude-effort-verdict nil nil)))
+    (testing "an unreadable response row leaves only `mixed` certain"
+      (doseq [[effective verdict] [[{"max" 3} "unverified"] [{"medium" 3} "unverified"] [{"max" 1 "low" 1} "mixed"]]]
+        (let [r (claude-effort-verdict "max" {:effective effective :models [opus] :unparsed 1})]
+          (is (= verdict (:verdict r)))
+          (is (= 1 (:unparsed r)))
+          (is (str/includes? (claude-effort-note r) "読めない応答行 1")))))))
+
+(deftest unreadable-ticket-is-not-taken-as-no-request
+  (doseq [[agent reads refused?] [["claude-opus" [:throw :throw :throw] true] ["claude-opus" [{} {} {}] true]
+                                  ["claude-opus" [:throw {:id "BOXP-1" :claude-effort "max"}] false]
+                                  ["codex" [:throw :throw :throw] false]]]
+    (let [left (atom reads) started (atom nil) tmp (str (fs/create-temp-dir))]
+      (with-redefs [root (constantly tmp) append-note! (fn [& _]) claude-effort-read-wait-ms 1
+                    ticket-frontmatter (fn [_] (let [r (first @left)] (swap! left rest) (if (= :throw r) (throw (ex-info "io" {})) r)))
+                    run-agent-process! (fn [_ _ _ _ _ effort] (reset! started effort) {:result "done"})]
+        (let [r (run-agent! "BOXP-1" :implement "In Progress" agent {:run-id "r"})]
+          (is (= refused? (nil? @started)) (pr-str agent reads))
+          (when refused?
+            (is (= "blocked" (:result r)))
+            (is (= "agent-recoverable" (wait-reason-marker (:last-message r))))
+            (is (= "unreadable-ticket" (get-in (edn/read-string (slurp (str (fs/path (run-dir "BOXP-1" "r") "summary.edn")))) [:claude-effort :verdict]))))
+          (when (and (not refused?) (= agent "claude-opus"))
+            (is (= {:requested "max"} (:plan @started)))))))))
 
 (defn row [id effort & [extra]]
   (json/generate-string (merge {:type "assistant" :effort effort :isSidechain false :message {:id id :model opus}} extra)))
@@ -64,7 +87,7 @@
     (spit (str (fs/path dir (str sid ".jsonl")))
           (str/join "\n" [(row "m1" "max") (row "m1" "max") (row "m2" "max") (row "s" "low" {:isSidechain true})
                           (row "e" "low" {:message {:id "e" :model "<synthetic>"}}) "{broken \"type\":\"assistant\"" "{\"type\":\"user\"}"]))
-    (is (= {:effective {"max" 2} :models [opus]} (claude-effective-effort home sid)))
+    (is (= {:effective {"max" 2} :models [opus] :unparsed 1} (claude-effective-effort home sid)))
     (testing "missing or unusable session ids are unknown, never applied"
       (is (nil? (claude-effective-effort home nil)))
       (is (nil? (claude-effective-effort home "../../etc")))
