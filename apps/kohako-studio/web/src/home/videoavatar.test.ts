@@ -195,6 +195,40 @@ it('届いていないしぐさは飛ばし、1 つも無ければ静かな立�
   expect(plan.next('rest', one)).toBe('tilt')
 })
 
+it('届く途中で飛ばしても、覗き込みどうし・近すぎる深呼吸は並ばない', () => {
+  const only = createIdlePlan(values([]))
+  only.next('rest', new Set<Motion>(['peek']))
+  only.used('peek')
+  expect(only.next('rest', new Set<Motion>(['peek', 'lean']))).toBe('rest')
+  expect(only.next('rest', new Set<Motion>(['peek', 'lean', 'tilt']))).toBe('tilt')
+  const gestures = [...lively, ...calm]
+  for (let seed = 1; seed <= 60; seed++) {
+    // 届く順をずらし、しぐさ 1 つごと・3 つごとに 1 本ずつ届く場合を見る
+    const order = gestures.map((_, i) => gestures[(i * (1 + (seed % 7)) + seed) % gestures.length]),
+      arrival = [...new Set([...order, ...gestures])],
+      plan = createIdlePlan(values([], seed)),
+      ready = new Set<Motion>(['rest']),
+      seen: Motion[] = []
+    for (let i = 0; i < 120; i++) {
+      if (i % (seed % 2 ? 1 : 3) === 0 && arrival.length) ready.add(arrival.shift() as Motion)
+      const next = plan.next('rest', ready)
+      if (next === 'rest') continue
+      expect(ready.has(next)).toBe(true)
+      plan.used(next)
+      seen.push(next)
+    }
+    seen.slice(1).forEach((m, i) => {
+      expect(m).not.toBe(seen[i])
+      expect(peeks.includes(m) && peeks.includes(seen[i])).toBe(false)
+    })
+    const at = seen.flatMap((m, i) => (calm.includes(m) ? [i] : []))
+    at.slice(1).forEach((x, i) => {
+      expect(x - at[i] - 1).toBeGreaterThanOrEqual(4)
+    })
+    expect(new Set(seen).size).toBe(gestures.length) // 止まらず、全部出る
+  }
+})
+
 it('波形が無い時の口は母音の値から作り、閉口は 0', () => {
   expect(visemeMouth({ open: 0, width: 1 })).toEqual([0, 0])
   const [ao, aw] = visemeMouth({ open: 0.9, width: 1 }),

@@ -122,10 +122,11 @@ export const aligned = (a: Mouth | null | undefined, b: Mouth | null | undefined
   Math.hypot(a[0] - b[0], a[1] - b[1]) <= 2.5 &&
   Math.abs(a[2] - b[2]) <= (1.5 * Math.PI) / 180 &&
   Math.abs((a[5] ?? 1) - (b[5] ?? 1)) <= 0.03
+const PEEKS: readonly (Motion | null)[] = ['peek', 'lean']
+/** 続けて出さない組: 同じしぐさ、覗き込みどうし。 */
+const clash = (a: Motion | null, b: Motion) => a === b || (PEEKS.includes(a) && PEEKS.includes(b))
 /** しぐさの一巡。覗き込み 2 種は隣り合わず、CALM は真ん中（3〜5 番目）に 1 つ。前の巡の終わりとも同じ決まりを保つ。 */
 export function idleRound(calm: Motion, last: Motion | null, random: () => number): Motion[] {
-  const peeks: readonly (Motion | null)[] = ['peek', 'lean']
-  const bad = (a: Motion | null, b: Motion) => a === b || (peeks.includes(a) && peeks.includes(b))
   for (;;) {
     const round: Motion[] = [...LIVELY]
     for (let i = round.length - 1; i > 0; i--) {
@@ -133,28 +134,33 @@ export function idleRound(calm: Motion, last: Motion | null, random: () => numbe
       ;[round[i], round[j]] = [round[j], round[i]]
     }
     round.splice(2 + Math.floor(random() * 3), 0, calm)
-    if (!round.some((m, i) => bad(i ? round[i - 1] : last, m))) return round
+    if (!round.some((m, i) => clash(i ? round[i - 1] : last, m))) return round
   }
 }
 /** 静かな立ち姿としぐさを交互に。peek は次の候補を見るだけで、流し始めた時に used で消す。 */
 export function createIdlePlan(random: () => number = Math.random) {
   let round: Motion[] = [],
     count = 0,
-    last: Motion | null = null
+    last: Motion | null = null,
+    /** 前に目を閉じる動きを出してから挟んだしぐさの数。 */
+    since = 4
+  // 届いていないしぐさを飛ばしても、並びの決まりを守る
+  const fits = (m: Motion) => !clash(last, m) && (since >= 4 || !CALM.some((c) => c === m))
   const refill = () => {
     round = idleRound(CALM[count++ % CALM.length], last, random)
   }
   return {
     next(now: Motion, ready: { has(m: Motion): boolean }): Motion {
       if (now !== 'rest') return 'rest'
-      const pick = () => round.find((m) => m !== last && ready.has(m))
-      if (!pick() && GESTURES.some((m) => m !== last && ready.has(m))) refill()
+      const pick = () => round.find((m) => fits(m) && ready.has(m))
+      if (!pick() && GESTURES.some((m) => fits(m) && ready.has(m))) refill()
       return pick() ?? 'rest'
     },
     used(m: Motion) {
       if (!round.includes(m)) return
       round = round.filter((x) => x !== m)
       last = m
+      since = CALM.some((c) => c === m) ? 0 : since + 1
     },
   }
 }
