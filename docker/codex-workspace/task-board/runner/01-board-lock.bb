@@ -1885,7 +1885,7 @@
         ;; `:agent-plugins` (BOXP-851 spec rule 7) marks a plugin-trial run and must
         ;; survive the later blocked/held rewrite.
         previous-agent (try
-                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source :agent-plugins :codex-plugins
+                         (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source :agent-plugins :codex-plugins :claude-effort
                                                               :hold-released-at :hold-released-lanes])
                          (catch Exception _ {}))
         summary (merge previous-agent
