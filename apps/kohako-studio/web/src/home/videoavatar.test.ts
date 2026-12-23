@@ -10,6 +10,7 @@ import {
   idleRound,
   initialAvatar,
   loopBack,
+  nextHop,
   MOTIONS,
   type Motion,
   motionFor,
@@ -386,4 +387,23 @@ it('そろう前に姿を往復しても、届いている動画の続きから�
     expect([...loaded].sort()).toEqual(want.sort())
     expect(nextLoad({ ...back, lite, loaded })).toBeNull()
   }
+})
+
+describe('nextHop(戻り道の移り先)', () => {
+  const next = [1, 2, 3, 40, 41, 6, 7, 8]
+  it('全コマを描けている間は、そのコマの移り先だけを見る', () => {
+    expect(nextHop(next, 2, 1)).toBeNull()
+    expect(nextHop(next, 3, 1)).toEqual([3, 40])
+    expect(nextHop(next, 5, 1)).toBeNull()
+  })
+  it('描画が落ちている間は、次に描くまでに過ぎてしまう移り先を先に使う', () => {
+    expect(nextHop(next, 0, 4)).toEqual([3, 40])
+    expect(nextHop(next, 0, 3)).toBeNull()
+  })
+  it('半秒より先の移り先は使わない', () => {
+    const far = Array.from({ length: 30 }, (_, i) => (i === 13 ? 90 : i + 1))
+    expect(nextHop(far, 0, 100)).toBeNull()
+    expect(nextHop(far, 2, 100)).toEqual([13, 90])
+  })
+  it('終わりを越えて探さない', () => expect(nextHop(next, 7, 5)).toBeNull())
 })
