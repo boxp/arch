@@ -94,6 +94,24 @@ export function targetMotion(p: {
   if (p.ready.has(p.base)) return p.base === p.mode ? null : p.base
   return ONE_SHOTS.includes(p.mode) ? 'rest' : null
 }
+/**
+ * 次に読む 1 本。読んでいる途中なら null。lite（通信量の節約）では会話の動きを先読みせず、
+ * 待機の立ち姿 1 回（fresh）につき、しぐさを 1 本だけ足す。
+ */
+export function nextLoad(p: {
+  lite: boolean
+  fresh: boolean
+  gestures: boolean
+  mode: Motion
+  wanted: Motion
+  asked: { has(m: Motion): boolean }
+  loaded: { has(m: Motion): boolean }
+}): Motion | null {
+  if (p.lite && !(p.fresh && p.mode === 'rest' && p.wanted === 'rest')) return null
+  const order = PRELOAD.filter((m) => m === 'rest' || (resting(m) ? p.gestures : !p.lite))
+  if (order.some((m) => p.asked.has(m) && !p.loaded.has(m))) return null
+  return order.find((m) => !p.asked.has(m)) ?? null
+}
 /** 実時間より速くはしない。slow は、原画より速く送っている区間（始め以上・終わり未満のコマ）。 */
 export const rateAt = (k: number, slow: readonly [number, number][] | undefined) =>
   slow?.some(([a, b]) => k >= a && k < b) ? 2 / 3 : 1
@@ -272,6 +290,8 @@ export function createVideoAvatar(deps: {
     held: Mouth | null = null,
     upcoming: Motion = 'rest',
     alphaChecked = false,
+    /** 今の立ち姿で、まだ新しいしぐさを頼んでいない。 */
+    fresh = true,
     composedAt = 0,
     tick = 0
   const idlePlan = createIdlePlan(),
@@ -363,6 +383,7 @@ export function createVideoAvatar(deps: {
       if (last.frameCallback !== undefined) last.cancelVideoFrameCallback(last.frameCallback)
     }
     mode = name
+    if (name === 'rest') fresh = true
     if (once?.motion === name) once = null
     rush = false
     hop = -1
@@ -551,6 +572,7 @@ export function createVideoAvatar(deps: {
     },
     refused(name: Motion) {
       asked.delete(name)
+      fresh = true
       if (name === 'rest' && running && !active) deps.onFailed('load')
     },
     /** 切替は次の立ち姿で行う。速さは変えない。 */
@@ -570,12 +592,12 @@ export function createVideoAvatar(deps: {
       if (active && next !== null) video(next)
     },
     /** 待機が動き出した後に、残りを 1 本ずつ頼む。 */
-    preload() {
+    preload(lite: boolean) {
       if (!active) return
-      const order = PRELOAD.filter((m) => deps.gestures() || m === 'rest' || !resting(m))
-      if (order.some((m) => asked.has(m) && !clips.has(m))) return
-      const next = order.find((m) => !asked.has(m))
-      if (next) ask(next)
+      const next = nextLoad({ lite, fresh, gestures: deps.gestures(), mode, wanted, asked, loaded: clips })
+      if (!next) return
+      fresh = false
+      ask(next)
     },
     pause(on: boolean) {
       if (!running) return

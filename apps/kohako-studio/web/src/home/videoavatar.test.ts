@@ -14,6 +14,7 @@ import {
   motionFor,
   needFor,
   nextAvatar,
+  nextLoad,
   ONCE_MS,
   parseAvatar,
   rateAt,
@@ -289,4 +290,34 @@ describe('動画だけが止まったかの見分け', () => {
     c.tick(900000)
     expect(c.quiet()).toBe(0)
   })
+})
+
+it('通信量の節約では、立ち姿 1 回につき新しいしぐさを 1 本だけ読む', () => {
+  const at = { lite: true, fresh: true, gestures: true, mode: 'rest' as Motion, wanted: 'rest' as Motion }
+  const has = (...m: Motion[]) => new Set<Motion>(m)
+  expect(nextLoad({ ...at, asked: has('rest'), loaded: has('rest') })).toBe('peek')
+  expect(nextLoad({ ...at, asked: has('rest', 'peek'), loaded: has('rest', 'peek') })).toBe('tilt')
+  const later = { asked: has('rest', 'peek'), loaded: has('rest', 'peek') }
+  expect(nextLoad({ ...at, ...later, fresh: false })).toBeNull() // この立ち姿ではもう読んだ
+  expect(nextLoad({ ...at, ...later, mode: 'peek' })).toBeNull()
+  expect(nextLoad({ ...at, ...later, wanted: 'talk' })).toBeNull()
+  expect(nextLoad({ ...at, ...later, gestures: false })).toBeNull()
+  expect(nextLoad({ ...at, asked: has('rest', 'peek'), loaded: has('rest') })).toBeNull() // 読んでいる途中
+  // 待ち続ければ、しぐさは全部そろう。会話の動きは読まない。
+  const all = has('rest')
+  for (let m = nextLoad({ ...at, asked: all, loaded: all }); m; m = nextLoad({ ...at, asked: all, loaded: all }))
+    all.add(m)
+  expect([...all].sort()).toEqual(['rest', ...lively, ...calm].sort())
+})
+
+it('節約でなければ、会話の動きも含めて 1 本ずつ先読みする', () => {
+  const at = { lite: false, fresh: false, gestures: true, mode: 'talk' as Motion, wanted: 'talk' as Motion }
+  const all = new Set<Motion>(['rest'])
+  expect(nextLoad({ ...at, asked: all, loaded: all })).toBe('think')
+  expect(nextLoad({ ...at, asked: new Set<Motion>(['rest', 'think']), loaded: all })).toBeNull()
+  for (let m = nextLoad({ ...at, asked: all, loaded: all }); m; m = nextLoad({ ...at, asked: all, loaded: all }))
+    all.add(m)
+  expect([...all].sort()).toEqual([...MOTIONS].sort())
+  const off = new Set<Motion>(['rest', 'think', 'talk', 'joy', 'bow', 'shy'])
+  expect(nextLoad({ ...at, gestures: false, asked: off, loaded: off })).toBeNull()
 })
