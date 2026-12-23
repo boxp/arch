@@ -355,3 +355,26 @@ it('節約でなければ、会話の動きも含めて 1 本ずつ先読みす�
   const off = new Set<Motion>(['rest', 'think', 'talk', 'joy', 'bow', 'shy'])
   expect(nextLoad({ ...at, gestures: false, asked: off, loaded: off })).toBeNull()
 })
+
+it('そろう前に姿を往復しても、届いている動画の続きから読む', () => {
+  // 今の姿へ戻すと asked は空になり、届いた動画だけが残る。
+  const back = {
+    gestures: true,
+    mode: 'rest' as Motion,
+    wanted: 'rest' as Motion,
+    fresh: true,
+    asked: new Set<Motion>(),
+  }
+  for (const lite of [true, false]) {
+    const loaded = new Set<Motion>(['rest', lite ? 'peek' : 'think'])
+    const want: Motion[] = lite ? ['rest', ...lively, ...calm] : [...MOTIONS]
+    while (loaded.size < want.length) {
+      const m = nextLoad({ ...back, lite, loaded })
+      expect(m).not.toBeNull()
+      expect(loaded.has(m as Motion)).toBe(false)
+      loaded.add(m as Motion)
+    }
+    expect([...loaded].sort()).toEqual(want.sort())
+    expect(nextLoad({ ...back, lite, loaded })).toBeNull()
+  }
+})

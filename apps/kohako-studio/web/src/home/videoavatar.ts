@@ -110,7 +110,8 @@ export function nextLoad(p: {
   if (p.lite && !(p.fresh && p.mode === 'rest' && p.wanted === 'rest')) return null
   const order = PRELOAD.filter((m) => m === 'rest' || (resting(m) ? p.gestures : !p.lite))
   if (order.some((m) => p.asked.has(m) && !p.loaded.has(m))) return null
-  return order.find((m) => !p.asked.has(m)) ?? null
+  // 姿を往復すると asked は空に戻るが、届いた動画は残っている。
+  return order.find((m) => !p.asked.has(m) && !p.loaded.has(m)) ?? null
 }
 /** 実時間より速くはしない。slow は、原画より速く送っている区間（始め以上・終わり未満のコマ）。 */
 export const rateAt = (k: number, slow: readonly [number, number][] | undefined) =>
