@@ -17,12 +17,13 @@ const MAX_BYTES = 64 * 1024 * 1024
 const CSP =
   "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; worker-src blob:; media-src blob:; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
-export type VoiceLab = Awaited<ReturnType<typeof createVoiceLab>>
+const NO_STORE = 'private, no-store, no-transform'
+export type VoiceLab = ReturnType<typeof verifiedFile> | undefined
 export async function createVoiceLab(
   dataDir: string | undefined,
   sha256: string | undefined,
   kind: 'voice-lab' | 'voice-g' = 'voice-lab',
-) {
+): Promise<VoiceLab> {
   if (!dataDir) return undefined
   const dir = join(dataDir, kind)
   if (!sha256) {
@@ -34,9 +35,25 @@ export async function createVoiceLab(
   // 前の版と、停止で残った書きかけを消す。
   if (kind === 'voice-lab')
     for (const old of await readdir(dir)) if (old !== name) await rm(join(dir, old), { recursive: true, force: true })
+  return verifiedFile(
+    dir,
+    name,
+    sha256,
+    kind === 'voice-g'
+      ? { contentType: 'application/octet-stream', maxBytes: 3101664, cacheControl: NO_STORE }
+      : { contentType: 'text/html; charset=utf-8', maxBytes: MAX_BYTES, cacheControl: NO_STORE },
+  )
+}
+
+/** 決めた SHA-256 の内容だけを受け取り、返す 1 ファイル。 */
+export function verifiedFile(
+  dir: string,
+  name: string,
+  sha256: string,
+  kind: { contentType: string; maxBytes: number; cacheControl: string },
+) {
   return {
-    contentType: kind === 'voice-g' ? 'application/octet-stream' : 'text/html; charset=utf-8',
-    maxBytes: kind === 'voice-g' ? 3101664 : MAX_BYTES,
+    ...kind,
     /** 置いてあれば開いて返す。閉じるのは読み出しの stream。 */
     open: async () => {
       try {
@@ -87,7 +104,7 @@ export async function handleVoiceLab(
     res.writeHead(200, {
       'content-type': lab.contentType,
       'content-length': page.size,
-      'cache-control': 'private, no-store, no-transform',
+      'cache-control': lab.cacheControl,
       'content-security-policy': CSP,
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',

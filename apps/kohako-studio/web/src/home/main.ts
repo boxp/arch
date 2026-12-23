@@ -136,6 +136,23 @@ import { chibiVoice, createChibiEngine } from './chibi'
 import { announcementText, canSpeak, spokenText } from './noticeSpeech'
 import { initTalk } from './talk'
 import { parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
+import { createAvatarSource, wantsLight } from './avatar-set'
+import {
+  AVATAR_KEY,
+  type AvatarEvent,
+  createVideoAvatar,
+  createVoiceTap,
+  forcedRig,
+  initialAvatar,
+  LOAD_MS,
+  type Motion,
+  needFor,
+  nextAvatar,
+  parseAvatar,
+  STALL_MS,
+  videoVisible,
+  visemeMouth,
+} from './videoavatar'
 import {
   acquire,
   chipOf as locationChipOf,
@@ -588,6 +605,7 @@ function chibi() {
   }
   return chibiEngine
 }
+const voiceTap = createVoiceTap()
 const voicePlayer = createVoicePlayer({
   fetcher: (input, init) => window.fetch(input, init),
   synthesize: (text, signal) => {
@@ -597,7 +615,12 @@ const voicePlayer = createVoicePlayer({
   audio: voiceAudio,
   createUrl: (blob) => URL.createObjectURL(blob),
   revokeUrl: (url) => URL.revokeObjectURL(url),
-  mixer: { enabled: () => prefs.mix, context: runningMixContext, gain: () => prefs.volume / 100 },
+  mixer: {
+    enabled: () => prefs.mix,
+    context: runningMixContext,
+    gain: () => prefs.volume / 100,
+    tap: (node) => (node ? voiceTap.tap(node) : voiceTap.clear()),
+  },
 })
 const syncVolume = () => {
   voiceAudio.volume = prefs.volume / 100
@@ -1068,6 +1091,7 @@ function show(next: State) {
   el('voice-error').hidden = !voiceTrouble
   updateTrouble()
   refreshScene()
+  syncAvatarMotion()
   renderQueue()
   scheduleDispatch()
   watchOnShow(next)
@@ -1095,7 +1119,12 @@ const morph = createCharacterMorph({
   frameChanged: () => window.dispatchEvent(new Event('kohako-frame-change')),
   // リグを描いている間だけ。動きを減らす設定・OS の reduced-motion・転送ゲートの出入りの間は即時に切り替える。
   enabled: () =>
-    !!rig && !rigCanvas.hidden && !reduced() && !document.hidden && (character.dataset.arrival ?? 'home') === 'home',
+    !!rig &&
+    !rigCanvas.hidden &&
+    character.dataset.avatar !== 'video' &&
+    !reduced() &&
+    !document.hidden &&
+    (character.dataset.arrival ?? 'home') === 'home',
 })
 // BOXP-599 TD-01: 帰還の演出（転送ゲート）の状態。リグを読み込む間は「戻る途中」、現場の実行中は「出ている」、終わった直後だけ短く姿を現す。
 let rigLoading = wantsRig(location.search),
@@ -1111,6 +1140,7 @@ function refreshArrival() {
   }
   if (before === phase) return
   character.dataset.arrival = phase
+  renderAvatar()
   const note = el('arrival-note')
   note.textContent = arrivalNote[phase]
   note.hidden = !arrivalNote[phase]
@@ -1925,6 +1955,7 @@ function playReply() {
       readGroup = { first: index, last, start: performance.now(), duration }
       updateReading()
       startViseme(sentence, duration || spokenSeconds(sentence), kohaku === false)
+      syncAvatarMotion(sentence)
       acting?.sentence(cueForSentence(sentence))
       if (acting) report.acting = acting.snapshot
     },
@@ -2019,6 +2050,7 @@ function deliver(text: string, views: View[] = [], id = '', quiet = false) {
       {
         onSentence: (_index, sentence) => {
           startViseme(sentence)
+          syncAvatarMotion(sentence)
           acting?.sentence(cueForSentence(sentence))
           if (acting) report.acting = acting.snapshot
         },
@@ -3643,6 +3675,7 @@ function touchReact(zone: Zone, kind: 'tap' | 'pat', via: 'pointer' | 'menu') {
       )
     }
   }
+  if (!quietOnly) avatarReact(reaction === 'patShy' || kind === 'pat' ? 'shy' : 'joy')
   const words = zone === 'hand' ? 'ハイタッチしました' : kind === 'pat' ? '頭をなでました' : '頭にタッチしました'
   announceTouch(`${words}。`)
   if (!touchActive && touchSendable()) {
@@ -3903,6 +3936,7 @@ function seatKeep(): boolean {
     seatConfig.enabled &&
     prefs.idleActs &&
     !reduced() &&
+    character.dataset.avatar !== 'video' &&
     !document.hidden &&
     enabled &&
     character.dataset.arrival === 'home' &&
@@ -4119,6 +4153,7 @@ function showRig(m: MountedRig) {
   el('face-mode').textContent = `表示モデル: ${rigModel.name}（独自描画・公式 Live2D ではありません）`
   show(state)
   startRigTick()
+  renderAvatar()
 }
 // ---- BOXP-663: WebGL のコンテキストが失われた時（開き直し・GPU のメモリ逼迫）の静止画への切替と、戻った後の読み直し ----
 let rigLoad: RigLoad | null = null,
@@ -4278,6 +4313,132 @@ Object.assign(window, {
   },
 })
 setBubble('おかえりなさい、ご主人さま。')
+// ---- BOXP-1364: 動画の姿（仕様 vault Projects/kohako-home/video-avatar-spec.md「第10版」〜「第12版」） ----
+const avatarSelect = el<HTMLSelectElement>('pref-avatar'),
+  avatarStatus = el('avatar-status'),
+  avatarForced = forcedRig(location.search)
+let avatar = initialAvatar,
+  avatarSentence = '',
+  avatarStartedAt = 0,
+  avatarPlaying = false
+const saveData = () => (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData === true
+const loadAvatar = createAvatarSource({
+  fetcher: (input, init) => window.fetch(input, init),
+  light: () =>
+    wantsLight({
+      width: Math.min(screen.width, innerWidth),
+      height: innerHeight,
+      ratio: devicePixelRatio,
+      saveData: saveData(),
+    }),
+})
+const videoAvatar = createVideoAvatar({
+  canvas: el('video-avatar'),
+  fade: el('video-avatar-fade'),
+  request: (name) => {
+    loadAvatar(name).then(
+      (clip) => videoAvatar.receive(clip),
+      // 最初の 1 本の失敗はすぐ今の姿へ。ほかは 30 秒おいてから読み直す。
+      () => (name === 'rest' ? videoAvatar.refused(name) : setTimeout(() => videoAvatar.refused(name), 30000)),
+    )
+  },
+  gestures: () => prefs.idleActs,
+  mouth: (now) => {
+    if (state !== 'speaking' || !speakingSince) return [0, 0]
+    return (
+      voiceTap.read(now) ??
+      (visemes ? visemeMouth(visemeAt(visemes, visemeAnchor + (now - speakingSince) / 1000, visemeLive)) : [0, 0])
+    )
+  },
+  onPainted: () => {
+    if (avatar.phase === 'loading') avatarEvent({ type: 'painted', seq: avatar.seq })
+  },
+  onFailed: (reason) => avatarEvent({ type: 'failed', seq: avatar.seq, reason }),
+})
+Object.defineProperty(report, 'avatar', {
+  enumerable: true,
+  get: () => ({ ...avatar, shown: character.dataset.avatar, ...videoAvatar.report() }),
+})
+function avatarEvent(e: AvatarEvent) {
+  const before = avatar
+  avatar = nextAvatar(avatar, e)
+  if (avatar === before) return
+  if (avatar.phase === 'loading') {
+    avatarStartedAt = performance.now()
+    avatarPlaying = true
+    videoAvatar.start()
+    syncAvatarMotion(avatarSentence)
+  } else if (avatar.phase !== 'video') videoAvatar.stop()
+  renderAvatar()
+}
+function renderAvatar() {
+  const shown = videoVisible(avatar, {
+    forced: avatarForced,
+    reduced: reduced(),
+    arrival: character.dataset.arrival ?? 'home',
+  })
+  if ((character.dataset.avatar === 'video') !== shown) {
+    character.dataset.avatar = shown ? 'video' : 'rig'
+    // 見えていない方は描かない（端末の負担を二重にしない）。
+    if (shown) rig?.stop()
+    else rig?.start()
+  } else if (shown) rig?.stop()
+  const play = !document.hidden && (shown || avatar.phase === 'loading')
+  if (play !== avatarPlaying) {
+    avatarPlaying = play
+    videoAvatar.pause(!play)
+  }
+  avatarSelect.disabled = avatarForced
+  const failed = {
+    load: '動画を読み込めなかった',
+    alpha: 'このブラウザは動画の透過に対応していない',
+    stall: '動画が止まった',
+    play: '動画を再生できなかった',
+  }
+  const text = avatarForced
+    ? 'URL の指定（?avatar=rig）で、今の姿を表示しています。'
+    : avatar.phase === 'loading'
+      ? '動画を読み込んでいます。届くまで今の姿のままです。'
+      : avatar.phase === 'failed'
+        ? `${failed[avatar.reason ?? 'load']}ため、今の姿に戻しました。「今の姿」にしてから「動画」を選ぶとやり直します。`
+        : avatar.phase === 'video' && !shown
+          ? '動きを減らす設定の間などは、今の姿を表示します。'
+          : ''
+  if (avatarStatus.textContent !== text) avatarStatus.textContent = text
+}
+/** 会話の状態と読んでいる文から動きを選ぶ。声は待たせない。 */
+function syncAvatarMotion(sentence = '') {
+  avatarSentence = state === 'speaking' ? sentence : ''
+  if (state !== 'speaking') voiceTap.clear()
+  videoAvatar.choose(needFor(state, avatarSentence))
+}
+function avatarReact(motion: Motion) {
+  videoAvatar.choose({ ...needFor(state, avatarSentence), once: motion })
+}
+function chooseAvatar(value: string) {
+  if (avatarForced) return
+  const next = parseAvatar(value)
+  local.set(AVATAR_KEY, next)
+  avatarEvent({ type: 'choose', avatar: next })
+}
+avatarSelect.value = parseAvatar(local.get(AVATAR_KEY))
+avatarSelect.addEventListener('change', () => chooseAvatar(avatarSelect.value))
+document.addEventListener('visibilitychange', renderAvatar)
+systemReduce.addEventListener?.('change', renderAvatar)
+prefBoxes.find(([key]) => key === 'reducedMotion')?.[1].addEventListener('change', renderAvatar)
+setInterval(() => {
+  if (document.hidden) return
+  const now = performance.now()
+  if (avatar.phase === 'loading' && now - avatarStartedAt > LOAD_MS)
+    avatarEvent({ type: 'failed', seq: avatar.seq, reason: 'load' })
+  else if (character.dataset.avatar === 'video') {
+    if (videoAvatar.quietFor(now) > STALL_MS) avatarEvent({ type: 'failed', seq: avatar.seq, reason: 'stall' })
+    else if (!saveData()) videoAvatar.preload()
+  }
+}, 500)
+if (!avatarForced && avatarSelect.value === 'video') avatarEvent({ type: 'choose', avatar: 'video' })
+renderAvatar()
+
 show('offline')
 void initialize()
 void startRig()

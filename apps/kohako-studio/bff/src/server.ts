@@ -25,6 +25,7 @@ import { createAttachments } from './attachments.js'
 import { createTts } from './tts.js'
 import { createApp } from './app.js'
 import { createTalk } from './talk.js'
+import { createAvatarFiles } from './avatar-files.js'
 import { createVoiceLab, VOICE_G_SHA256 } from './voice-lab.js'
 import { createLocationStore, fileText } from './location-share.js'
 import { createBoardSummary, createG2Reference, createSharedContext } from './g2-context.js'
@@ -252,6 +253,10 @@ const server = createServer(
     // 試聴ページの保存領域が使えなくても、家の起動は止めない（ページは 404）。
     voiceG: await createVoiceLab(config.dataDir, VOICE_G_SHA256, 'voice-g').catch((e: NodeJS.ErrnoException) => {
       console.error(`kohako voice G disabled: ${e.code ?? e.name}`)
+      return undefined
+    }),
+    avatar: await createAvatarFiles(config.dataDir).catch((e: NodeJS.ErrnoException) => {
+      console.error(`kohako avatar files disabled: ${e.code ?? e.name}`)
       return undefined
     }),
     voiceLab: await createVoiceLab(config.dataDir, config.voiceLabSha256).catch((e: NodeJS.ErrnoException) => {
