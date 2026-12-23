@@ -24,6 +24,7 @@
   },
   "dependencies": {
     "chibi-runtime": "0.1.0",
+    "chibi-runtime-asr": "npm:chibi-runtime@0.4.0",
     "pdfjs-dist": "6.5.438"
   }
 }

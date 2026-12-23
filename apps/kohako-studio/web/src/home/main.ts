@@ -133,9 +133,10 @@ import {
 import { createSpeechTurn } from './speechturn'
 import { createVoicePlayer, replyTextWaitMs, speechHoldsQueue, splitVoiceSentences } from './voice'
 import { chibiVoice, createChibiEngine } from './chibi'
+import { createLocalAsr, type LocalAsrStatus } from './local-asr'
 import { announcementText, canSpeak, spokenText } from './noticeSpeech'
 import { initTalk } from './talk'
-import { parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
+import { createAsrWatch, parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
 import {
   acquire,
   chipOf as locationChipOf,
@@ -238,6 +239,7 @@ const prefBoxes: [keyof Prefs, HTMLInputElement][] = [
   ['idleActs', el('pref-idle')],
 ]
 const voiceSelect = el<HTMLSelectElement>('pref-voice'),
+  asrSelect = el<HTMLSelectElement>('pref-asr'),
   volumeInput = el<HTMLInputElement>('pref-volume'),
   volumeValue = el('pref-volume-value')
 const subtleBox = el<HTMLInputElement>('pref-subtle')
@@ -252,9 +254,13 @@ function applyNoteOpen() {
   setNoteOpen(prefs.noteTarget)
   refreshNoteLinks(document, prefs.noteTarget)
 }
+const asrWatch = createAsrWatch(() => local.get(PREFS_KEY))
 function applyPrefs() {
+  // 別のタブで変えた認識先を、このタブの古い値で上書きしない（BOXP-1388）。
+  adoptAsr()
   for (const [key, box] of prefBoxes) box.checked = prefs[key] as boolean
   voiceSelect.value = prefs.voice
+  asrSelect.value = prefs.asr
   volumeInput.value = String(prefs.volume)
   volumeValue.textContent = `${prefs.volume}%`
   subtleBox.checked = prefs.intensity === 'subtle'
@@ -262,6 +268,7 @@ function applyPrefs() {
   body.classList.toggle('reduce', reduced())
   body.classList.toggle('bg-still', !prefs.bgMotion || reduced())
   local.set(PREFS_KEY, JSON.stringify(prefs))
+  asrWatch.saved()
 }
 for (const [key, box] of prefBoxes)
   box.addEventListener('change', () => {
@@ -442,7 +449,10 @@ addEventListener('storage', (e) => {
   // 別タブで変えたノートを開く先もこのタブに反映する（保存値が無い・壊れていれば家の中）。
   prefs = { ...prefs, noteTarget: parsePrefs(local.get(PREFS_KEY)).noteTarget }
   applyNoteOpen()
+  adoptAsr()
 })
+// 戻る操作で復元した画面には、隠れていた間の storage の知らせが届かない。
+addEventListener('pageshow', () => adoptAsr())
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) void openShare()
 })
@@ -1003,6 +1013,18 @@ el('cards-close').addEventListener('click', () => {
   refreshScene(true)
 })
 
+let sessionStarted = ''
+/** 接続した後の「音声入力はどこで認識するか・会話の開始」。認識先の設定を変えた時も書き直す。 */
+function renderFeatures() {
+  if (!sessionStarted) return
+  const where = prefs.asr === 'local' ? 'この端末の中' : '自宅サーバー内'
+  el('features').textContent =
+    `音声入力: ${micUsable() ? `利用可能（${where}で認識・音声保存なし）` : 'オフ'} ／ 会話の開始: ${sessionStarted}`
+}
+/** 🎤 を使えるか。端末内の認識を選んだ端末では、自宅サーバーの音声認識が止まっていても使える（BOXP-1388）。 */
+function micUsable(): boolean {
+  return stt || (enabled && prefs.asr === 'local')
+}
 function show(next: State) {
   if (actingEnabled && (next === 'failed' || next === 'stopped') && state !== next) interruptActing()
   if (next === 'thinking' && state !== 'thinking') thinkingSince = Date.now()
@@ -1048,10 +1070,10 @@ function show(next: State) {
   el<HTMLButtonElement>('visit').hidden = busy
   el<HTMLButtonElement>('visit').disabled =
     !enabled || !!unconfirmed || touchActive || !!recording || starting || queueing()
-  record.hidden = !stt
+  record.hidden = !micUsable()
   record.disabled =
     !enabled ||
-    !stt ||
+    !micUsable() ||
     busy ||
     netDown ||
     starting ||
@@ -1562,8 +1584,11 @@ async function initialize() {
     netDown = false
     connection.title = 'Web専用の会話・端末間で共有中'
     connection.textContent = enabled ? '接続中' : '会話オフ'
-    el('features').textContent =
-      `音声入力: ${stt ? '利用可能（自宅サーバー内で認識・音声保存なし）' : 'オフ'} ／ 会話の開始: ${typeof conv.data.sessionStartedAt === 'number' ? new Date(conv.data.sessionStartedAt).toLocaleString('ja-JP') : '未開始'}`
+    sessionStarted =
+      typeof conv.data.sessionStartedAt === 'number'
+        ? new Date(conv.data.sessionStartedAt).toLocaleString('ja-JP')
+        : '未開始'
+    renderFeatures()
     error.textContent = ''
     show(enabled ? 'idle' : 'offline')
     if (enabled) {
@@ -3084,12 +3109,71 @@ stop.addEventListener('click', async () => {
 })
 
 // ---- 音声入力 ----
+// BOXP-1388: 端末内の認識。選んだ端末だけで Worker を作り、録音は Worker にだけ渡す（サーバーの認識へは切り替えない）。
+const asrStatus = el('asr-status')
+let localAsrState: LocalAsrStatus = 'idle'
+const localAsr = createLocalAsr({
+  createWorker: () => new Worker(new URL('./local-asr.worker.ts', import.meta.url), { type: 'module' }),
+  onStatus: (status) => {
+    localAsrState = status
+    renderAsr()
+  },
+  setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: (id) => window.clearTimeout(id),
+})
+report.asr = localAsr.stats
+function renderAsr() {
+  const local = prefs.asr === 'local'
+  asrStatus.hidden = !local
+  asrStatus.textContent = {
+    idle: 'この端末の中で認識します。準備は次に 🎤 を押した時に始めます。',
+    loading: 'この端末の中で認識する準備をしています…（初回は約30MBを取得します）',
+    ready: 'この端末の中で認識する準備ができました。',
+    failed: 'この端末の中で認識する準備か処理に失敗しました。次に 🎤 を押すとやり直します。Haas にも戻せます。',
+  }[localAsrState]
+  const where = local
+    ? '音声はこの端末の中だけで文字にし、どこにも送らず保存しません。'
+    : '音声は自宅サーバー内の音声認識だけに送り、音声データは保存しません。'
+  el('dictation-where').textContent = where
+  record.title = `音声入力（${where.slice(0, -1)}）`
+}
+asrSelect.addEventListener('change', () => {
+  const next = asrSelect.value === 'local' ? 'local' : 'haas'
+  asrWatch.changed() // このタブで今選んだ値を優先する。
+  useAsr(next)
+  applyPrefs()
+  if (next === 'local') localAsr.prepare()
+})
+/** 別のタブが保存した認識先に合わせる。モデルは次に 🎤 を押すまで読まない。 */
+function adoptAsr() {
+  const next = asrWatch.changed()
+  if (next) useAsr(next)
+}
+function useAsr(next: Prefs['asr']) {
+  asrSelect.value = next
+  if (next === prefs.asr) return
+  prefs = { ...prefs, asr: next }
+  // 認識先は録音の開始時に決まる。表示と違う所へ送り続けないよう、途中の録音は捨てる。
+  if (dictation.state !== 'idle') void dictation.cancel()
+  // 「画面を一緒に見る」は声を自宅サーバーへ送るので、端末内を選んだら止める。
+  if (next === 'local') {
+    if (watchState.phase !== 'off') watchDispatch({ type: 'stop' })
+  } else releaseLocalAsr()
+  renderAsr()
+  renderFeatures()
+  renderWatch()
+  show(state)
+}
+/** Haas へ戻した後、端末内で認識中の録音がなければ Worker を止める。 */
+function releaseLocalAsr() {
+  if (prefs.asr !== 'local' && dictation.state === 'idle') localAsr.dispose()
+}
 const recordCancel = el<HTMLButtonElement>('record-cancel'),
   recordStatus = el('record-status'),
   dictationNote = el('dictation-note'),
   caption = el('dictation-caption')
 const syncDictationNote = () => {
-  dictationNote.hidden = !stt || (dictation.state === 'idle' && !recordStatus.textContent)
+  dictationNote.hidden = !micUsable() || (dictation.state === 'idle' && !recordStatus.textContent)
 }
 const supported = supportsDictation({
   secure: window.isSecureContext,
@@ -3101,7 +3185,8 @@ if (!supported) recordStatus.textContent = 'このブラウザでは音声入力
 const dictation = createDictation({
   getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
   createContext: () => new AudioContext(),
-  captionsEnabled: () => captionsAllowed(location.search, homeCaptions),
+  openLocal: (handlers) => (prefs.asr === 'local' ? localAsr.open(handlers) : null),
+  captionsEnabled: (local) => captionsAllowed(location.search, local || homeCaptions),
   onCaption: (text) => {
     caption.textContent = text
     caption.hidden = !text
@@ -3153,6 +3238,7 @@ const dictation = createDictation({
           : state,
     )
     syncDictationNote()
+    if (phase === 'idle') queueMicrotask(releaseLocalAsr)
   },
   onError: (text) => {
     setError(text)
@@ -3180,12 +3266,13 @@ cancelDictation = () => {
   void dictation.cancel()
 }
 syncDictationNoteHook = syncDictationNote
+renderAsr()
 record.addEventListener('click', () => {
   if (dictation.state === 'recording') {
     void dictation.stop()
     return
   }
-  if (dictation.state !== 'idle' || !enabled || !stt || busy || netDown || !supported) return
+  if (dictation.state !== 'idle' || !enabled || !micUsable() || busy || netDown || !supported) return
   const wasSpeaking = state === 'speaking'
   recordStatus.dataset.hushed = String(wasSpeaking)
   hushNow()
@@ -3230,6 +3317,7 @@ let watchRes: WatchResources | null = null
 const watchPending = new Set<MediaStream>()
 /** 区切れた発話の時点の共有画面（呼びかけでなければ捨てる。上げるのは呼びかけの時だけ）。 */
 let watchFrame: Promise<Blob | null> | null = null
+const WATCH_TITLE = watchButton.title
 function watchSay(note = '') {
   watchNote.textContent = note
   watchNote.hidden = !note
@@ -3237,7 +3325,12 @@ function watchSay(note = '') {
 function renderWatch() {
   const phase = watchState.phase
   watchButton.hidden = !watchEnabled
-  watchButton.disabled = phase !== 'off' || !watchSupported || !enabled || !stt
+  // BOXP-1388: 声を自宅サーバーへ送るため、音声入力の認識を「この端末の中」にしている間は始められない。
+  const localOnly = prefs.asr === 'local'
+  watchButton.disabled = phase !== 'off' || !watchSupported || !enabled || !stt || localOnly
+  watchButton.title = localOnly
+    ? '「音声入力の認識」を「この端末の中」にしている間は使えません（声を自宅サーバーへ送るため）'
+    : WATCH_TITLE
   watchButton.setAttribute('aria-pressed', String(phase !== 'off'))
   watchPanel.hidden = !watchEnabled || (phase === 'off' && watchNote.hidden)
   watchPanel.dataset.phase = phase

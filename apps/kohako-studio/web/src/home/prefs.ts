@@ -1,5 +1,6 @@
 export const defaults = {
   voice: 'kohaku',
+  asr: 'haas',
   volume: 100,
   mix: true,
   touch: true,
@@ -20,6 +21,8 @@ export type Prefs = {
    * BOXP-1320: chibi-mio / chibi-yamato は本人が選んだ端末だけで、端末内で合成する試用声。
    */
   voice: VoiceChoice
+  /** BOXP-1388: 🎤 の認識先。既定は自宅サーバーの Haas。local は本人が選んだ端末だけで、録音を端末の外へ出さない。 */
+  asr: 'haas' | 'local'
   volume: number
   mix: boolean
   touch: boolean
@@ -50,6 +53,33 @@ export type VoiceChoice = (typeof VOICE_CHOICES)[number]
 export function parseVoice(raw: unknown): VoiceChoice {
   return VOICE_CHOICES.find((v) => v === raw) ?? defaults.voice
 }
+/**
+ * BOXP-1388: 同じ端末の別のタブが保存した 🎤 の認識先。changed() は、前に見た時から保存値が変わった時だけその値を返す。
+ * 保存値が無い・壊れている・このタブの保存が失敗して古い値が残っている時は null（このタブで選んだ認識先を保つ）。
+ */
+export function createAsrWatch(read: () => string | null) {
+  const stored = (): Prefs['asr'] | null => {
+    try {
+      const asr = (JSON.parse(read() ?? 'null') as { asr?: unknown } | null)?.asr
+      return asr === 'local' || asr === 'haas' ? asr : null
+    } catch {
+      return null
+    }
+  }
+  let seen = stored()
+  return {
+    /** このタブが保存した後に呼ぶ。 */
+    saved: () => {
+      seen = stored()
+    },
+    changed: () => {
+      const now = stored()
+      if (now === seen) return null
+      seen = now
+      return now
+    },
+  }
+}
 export function parsePrefs(raw: string | null): Prefs {
   try {
     const p: unknown = JSON.parse(raw ?? '{}')
@@ -57,6 +87,7 @@ export function parsePrefs(raw: string | null): Prefs {
     const v = p as Record<string, unknown>
     return {
       voice: parseVoice(v.voice),
+      asr: v.asr === 'local' ? 'local' : defaults.asr,
       volume: parseVolume(v.volume),
       mix: typeof v.mix === 'boolean' ? v.mix : defaults.mix,
       touch: typeof v.touch === 'boolean' ? v.touch : defaults.touch,
