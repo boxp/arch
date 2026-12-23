@@ -187,6 +187,7 @@ describe('保存', () => {
   it('不正な設定は既定値にする', () => {
     expect(parsePrefs('{"touch":"yes","intensity":"loud","pinned":true}')).toEqual({
       voice: 'kohaku',
+      asr: 'haas',
       volume: 100,
       mix: true,
       touch: true,

@@ -1,5 +1,6 @@
 export const defaults = {
   voice: 'kohaku',
+  asr: 'haas',
   volume: 100,
   mix: true,
   touch: true,
@@ -20,6 +21,8 @@ export type Prefs = {
    * BOXP-1320: chibi-mio / chibi-yamato は本人が選んだ端末だけで、端末内で合成する試用声。
    */
   voice: VoiceChoice
+  /** BOXP-1388: 🎤 の認識先。既定は自宅サーバーの Haas。local は本人が選んだ端末だけで、録音を端末の外へ出さない。 */
+  asr: 'haas' | 'local'
   volume: number
   mix: boolean
   touch: boolean
@@ -57,6 +60,7 @@ export function parsePrefs(raw: string | null): Prefs {
     const v = p as Record<string, unknown>
     return {
       voice: parseVoice(v.voice),
+      asr: v.asr === 'local' ? 'local' : defaults.asr,
       volume: parseVolume(v.volume),
       mix: typeof v.mix === 'boolean' ? v.mix : defaults.mix,
       touch: typeof v.touch === 'boolean' ? v.touch : defaults.touch,
