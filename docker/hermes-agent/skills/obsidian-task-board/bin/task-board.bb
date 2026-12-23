@@ -142,6 +142,7 @@
           "--writer-generation" (recur (nnext xs) (assoc opts :writer-generation (first more)))
           "--priority" (recur (nnext xs) (assoc opts :priority (first more)))
           "--assignee" (recur (nnext xs) (assoc opts :assignee (first more)))
+          "--claude-effort" (recur (nnext xs) (assoc opts :claude-effort (first more)))
           "--until" (recur (nnext xs) (assoc opts :until (first more)))
           "--for" (recur (nnext xs) (assoc opts :for (first more)))
           "--deadline" (recur (nnext xs) (assoc opts :deadline (first more)))
@@ -359,6 +360,7 @@
      :status (fm-get frontmatter-lines "status")
      :priority (fm-get frontmatter-lines "priority")
      :assignee (fm-get frontmatter-lines "assignee")
+     :claude-effort (present (fm-get frontmatter-lines "claude-effort"))
      :repo (fm-get frontmatter-lines "repo")
      :rev (present (fm-get frontmatter-lines "board_rev"))}))
 
@@ -471,6 +473,7 @@
                              "priority" (:priority updates)
                              "assignee" (:assignee updates)
                              "repo" (:repo updates)
+                             "claude-effort" (:claude-effort updates)
                              "closed" (:closed updates)}))
         body0 (:body-lines ticket)
         body1 (if-let [title (:title updates)]
@@ -504,7 +507,33 @@
         ids (concat file-ids board-ids)]
     (str "BOXP-" (inc (apply max 0 ids)))))
 
-(defn create-ticket-content [{:keys [id title summary acceptance context plan notes priority assignee repo lane closed-date rev]}]
+(def claude-effort-levels ["low" "medium" "high" "xhigh" "max"])
+
+(defn check-claude-effort
+  "BOXP-1391 (vault Projects/task-board-claude-effort/spec.md): opts with
+  :claude-effort checked, \"\" for none. Refused before anything is written; the
+  runner checks the model when it starts the run."
+  [opts assignee]
+  (if-not (contains? opts :claude-effort)
+    opts
+    (let [value (:claude-effort opts)]
+      (when-not (some #{value} (conj claude-effort-levels "none"))
+        (die (str "--claude-effort expects one of " (str/join ", " claude-effort-levels) ", or none to clear it: " (pr-str value))))
+      (when (and (not= "none" value) (present assignee)
+                 (not (or (#{"boxp" "fable"} assignee) (str/starts-with? assignee "claude-"))))
+        (die (str "--claude-effort applies to Claude assignees only, not " assignee " (Codex: use an assignee such as codex-sol-high)")))
+      (when (and (not= "none" value) (contains? opts :s1-trial))
+        (die "--claude-effort cannot be combined with --s1-trial"))
+      (assoc opts :claude-effort (if (= "none" value) "" value)))))
+
+(defn claude-effort-change-note
+  "The Notes line of a change, or nil when the value stays the same."
+  [opts ticket]
+  (let [old (or (present (fm-get (:frontmatter-lines ticket) "claude-effort")) "") new (:claude-effort opts)]
+    (when (and new (not= old new))
+      (str "claude-effort: " (or (present old) "指定なし") " → " (or (present new) "指定なし") "（次の起動から）"))))
+
+(defn create-ticket-content [{:keys [id title summary acceptance context plan notes priority assignee repo lane closed-date rev claude-effort]}]
   (let [status (lanes lane)]
     (str "---\n"
          "id: " id "\n"
@@ -522,6 +551,7 @@
          "created: " (now-date) "\n"
          "due:\n"
          "closed:" (when (seq closed-date) (str " " closed-date)) "\n"
+         (when (present claude-effort) (str "claude-effort: " claude-effort "\n"))
          "tags:\n"
          "  - ticket\n"
          "---\n\n"
@@ -556,7 +586,7 @@
         ticket (ticket-data vault id)
         cards (vec (filter #(= id (:id %)) (board-cards board)))
         card (first cards)]
-    (print-result opts {:ticket (select-keys ticket [:id :path :title :status :priority :assignee :repo :rev])
+    (print-result opts {:ticket (select-keys ticket [:id :path :title :status :priority :assignee :claude-effort :repo :rev])
                         :card card
                         :wait-request (wait-request-view (:frontmatter-lines ticket))
                         :consistency {:ticket-rev (:rev ticket) :card-rev (:rev card)
@@ -673,6 +703,7 @@
 (defn cmd-create [opts]
   (let [vault (vault-path opts)
         title (or (:title opts) (die "create requires --title"))
+        opts (check-claude-effort opts (:assignee opts))
         lane (require-lane (or (:lane opts) "Backlog"))
         s1? (contains? opts :s1-trial)
         reason (when s1? (s1-clean (:s1-trial opts)))
@@ -769,6 +800,8 @@
         (with-ticket-lock opts path
           (fn []
             (let [ticket (ticket-data vault id)
+                  opts (check-claude-effort opts (or (:assignee opts) (:assignee ticket)))
+                  effort-note (claude-effort-change-note opts ticket)
                   _ (when (and (:plan opts) (not (:force-plan opts)) (= "v1" (fm-get (:frontmatter-lines ticket) "todo_contract")))
                       (load-file (str (fs/path (fs/parent (fs/canonicalize *file*)) "task_board_todos.bb")))
                       (let [parse (resolve 'task-board-todos/parse-items) hash-item (resolve 'task-board-todos/item-hash)
@@ -815,7 +848,8 @@
                   ;; newer revision; codex review of arch#16000 / arch#16048). Only
                   ;; a new revision (lane or assignee change) writes both sides.
                   keep? (not reassigned?)
-                  updates {:rev (when-not keep? rev) :append-note (:note opts) :note-source (or (:source opts) "hermes-agent")
+                  updates {:rev (when-not keep? rev) :append-note (not-empty (str/join "\n" (keep present [(:note opts) effort-note]))) :note-source (or (:source opts) "hermes-agent")
+                           :claude-effort (when effort-note (:claude-effort opts))
                            :title (:title opts)
                            :summary (:summary opts)
                            :acceptance (:acceptance opts)

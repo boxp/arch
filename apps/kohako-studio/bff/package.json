@@ -15,7 +15,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
-    "@mizchi/mutator": "0.5.9",
+    "@mizchi/mutator": "0.5.10",
     "@types/node": "26.6.12",
     "@types/web-push": "3.6.4",
     "typescript": "7.1.2",

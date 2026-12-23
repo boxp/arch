@@ -15,7 +15,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
-    "@mizchi/mutator": "0.5.9",
+    "@mizchi/mutator": "0.5.10",
     "@types/node": "26.6.12",
     "happy-dom": "21.0.4",
     "typescript": "7.1.2",
@@ -23,7 +23,7 @@
     "vitest": "5.1.2"
   },
   "dependencies": {
-    "chibi-runtime": "0.1.0",
+    "chibi-runtime": "0.2.0",
     "chibi-runtime-asr": "npm:chibi-runtime@0.4.0",
     "pdfjs-dist": "6.5.438"
   }
