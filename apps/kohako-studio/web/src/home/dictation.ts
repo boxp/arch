@@ -1,5 +1,6 @@
 import { must } from '../must'
 import { pcm16 } from '../studio/model'
+import type { LocalSession } from './local-asr'
 
 export type DictationState = 'idle' | 'starting' | 'recording' | 'transcribing'
 export type CaptionPhase = 'idle' | 'recording' | 'finalizing'
@@ -23,6 +24,10 @@ type Resources = {
   processor: ScriptProcessorNode
   chunks: Float32Array[]
   size: number
+  /** 二乗の和（無音の判定用）。 */
+  energy: number
+  /** BOXP-1388: 端末内で認識する録音。録音の開始時に決まり、途中で変わらない。ある間は deps.transcribe を呼ばない。 */
+  local: LocalSession | null
   timer: number
   tick: number
   started: number
@@ -40,11 +45,15 @@ export function supportsDictation(env: { secure: boolean; getUserMedia: unknown;
 export function appendDictation(draft: string, text: string): string {
   return draft + (draft ? '\n' : '') + text.trim()
 }
+export const LOCAL_ASR_ERROR =
+  '「この端末の中」での音声認識に失敗しました。録音は捨て、どこにも送っていません。もう一度録音するか、設定の「音声入力の認識」で Haas に戻せます。'
 export function createDictation(deps: {
   getUserMedia: (constraints: MediaStreamConstraints) => Promise<MediaStream>
   createContext: () => AudioContext
   transcribe: (pcm: Uint8Array, options?: { partial: boolean; signal: AbortSignal }) => Promise<Result>
-  captionsEnabled?: () => boolean
+  /** 端末内で認識する時だけ、その録音の受け口を返す（BOXP-1388）。null なら従来どおり transcribe で認識する。 */
+  openLocal?: (handlers: { onCaption: (text: string) => void; onFail: () => void }) => LocalSession | null
+  captionsEnabled?: (local: boolean) => boolean
   onCaption?: (text: string) => void
   now: () => number
   setTimeout: (fn: () => void, ms: number) => number
@@ -58,7 +67,8 @@ export function createDictation(deps: {
     generation = 0,
     resources: Resources | null = null,
     captionPhase: CaptionPhase = 'idle',
-    pendingAbort: AbortController | undefined
+    pendingAbort: AbortController | undefined,
+    pendingLocal: LocalSession | null = null
   const update = (next: DictationState, seconds = 0) => {
     state = next
     if (next === 'idle') captionPhase = 'idle'
@@ -83,6 +93,9 @@ export function createDictation(deps: {
     const r = resources
     pendingAbort?.abort()
     pendingAbort = undefined
+    pendingLocal?.cancel()
+    pendingLocal = null
+    r?.local?.cancel()
     resources = null
     update('idle')
     if (r) await release(r)
@@ -114,6 +127,8 @@ export function createDictation(deps: {
         processor,
         chunks: [],
         size: 0,
+        energy: 0,
+        local: null,
         timer: 0,
         tick: 0,
         started: deps.now(),
@@ -121,6 +136,18 @@ export function createDictation(deps: {
       }
       mine = r
       resources = r
+      r.local =
+        deps.openLocal?.({
+          onCaption: (text) => {
+            if (id !== generation || captionStep(captionPhase, 'partial')[1] !== 'show') return
+            if (deps.captionsEnabled?.(true)) deps.onCaption?.(text.trim())
+          },
+          onFail: () => {
+            if (id !== generation) return
+            void cancel()
+            deps.onError(LOCAL_ASR_ERROR)
+          },
+        }) ?? null
       const ended = () => {
         if (id === generation) void cancel()
       }
@@ -130,8 +157,13 @@ export function createDictation(deps: {
       })
       processor.onaudioprocess = (e) => {
         const chunk = new Float32Array(e.inputBuffer.getChannelData(0))
-        r.chunks.push(chunk)
         r.size += chunk.length
+        for (const sample of chunk) r.energy += sample * sample
+        if (r.local) {
+          r.local.push(chunk, r.context.sampleRate)
+          return
+        }
+        r.chunks.push(chunk)
         // 1秒の tick 直後に音声が1秒分に達した場合も、次の tick まで待たない。
         if (resources === r && deps.now() >= r.nextPartial) partial()
       }
@@ -139,7 +171,13 @@ export function createDictation(deps: {
       processor.connect(context.destination)
       captionPhase = captionStep(captionPhase, 'start')[0]
       const partial = () => {
-        if (!deps.captionsEnabled?.() || r.partial || deps.now() < r.nextPartial || r.size < r.context.sampleRate)
+        if (
+          r.local ||
+          !deps.captionsEnabled?.(false) ||
+          r.partial ||
+          deps.now() < r.nextPartial ||
+          r.size < r.context.sampleRate
+        )
           return
         const length = Math.min(r.size, Math.floor(r.context.sampleRate * 12))
         const truncated = r.size > length
@@ -196,6 +234,7 @@ export function createDictation(deps: {
       // Release only what this attempt acquired; a stale attempt must never touch a newer recording's resources.
       if (mine) {
         if (resources === mine) resources = null
+        mine.local?.cancel()
         await release(mine)
       } else {
         processor?.disconnect()
@@ -222,6 +261,25 @@ export function createDictation(deps: {
       update('idle')
     }
   }
+  function dropLocal(r: Resources) {
+    r.local?.cancel()
+    pendingLocal = null
+  }
+  async function recognize(r: Resources): Promise<Result> {
+    if (r.local) return { status: 200, data: { text: await r.local.finish() } }
+    const samples = new Float32Array(r.size)
+    let offset = 0
+    for (const chunk of r.chunks) {
+      samples.set(chunk, offset)
+      offset += chunk.length
+    }
+    const controller = new AbortController()
+    pendingAbort = controller
+    return deps.transcribe(pcm16(samples, r.context.sampleRate).slice(0, 960000), {
+      partial: false,
+      signal: controller.signal,
+    })
+  }
   async function stop() {
     const r = resources
     if (!r || state !== 'recording') return
@@ -230,34 +288,24 @@ export function createDictation(deps: {
     captionPhase = captionStep(captionPhase, 'stop')[0]
     deps.onCaption?.('')
     update('transcribing')
+    pendingLocal = r.local
     await release(r)
     if (r.partial) await r.partial
     if (id !== generation) return
-    const samples = new Float32Array(r.size)
-    let offset = 0,
-      sum = 0
-    for (const chunk of r.chunks) {
-      samples.set(chunk, offset)
-      offset += chunk.length
-      for (const sample of chunk) sum += sample * sample
-    }
-    if (samples.length < r.context.sampleRate * 0.5) {
+    if (r.size < r.context.sampleRate * 0.5) {
+      dropLocal(r)
       deps.onError('0.5秒以上話してください。')
       update('idle')
       return
     }
-    if (Math.sqrt(sum / samples.length) < 0.004) {
+    if (Math.sqrt(r.energy / r.size) < 0.004) {
+      dropLocal(r)
       deps.onError('声が聞き取れませんでした。もう一度お試しください。')
       update('idle')
       return
     }
     try {
-      const controller = new AbortController()
-      pendingAbort = controller
-      const result = await deps.transcribe(pcm16(samples, r.context.sampleRate).slice(0, 960000), {
-        partial: false,
-        signal: controller.signal,
-      })
+      const result = await recognize(r)
       if (id !== generation) return
       if (result.status === 401 || result.status === 403) deps.onAuth(result.status, result.data)
       else if (
@@ -273,10 +321,12 @@ export function createDictation(deps: {
         deps.onText((must(result.data).text as string).trim())
       }
     } catch {
-      if (id === generation) deps.onError('音声認識に接続できませんでした。もう一度お試しください。')
+      if (id === generation)
+        deps.onError(r.local ? LOCAL_ASR_ERROR : '音声認識に接続できませんでした。もう一度お試しください。')
     } finally {
       if (id === generation) {
         pendingAbort = undefined
+        pendingLocal = null
         captionPhase = 'idle'
         update('idle')
       }
