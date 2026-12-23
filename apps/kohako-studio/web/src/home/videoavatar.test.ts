@@ -14,6 +14,7 @@ import {
   motionFor,
   needFor,
   nextAvatar,
+  nextLoad,
   ONCE_MS,
   parseAvatar,
   rateAt,
@@ -194,6 +195,40 @@ it('届いていないしぐさは飛ばし、1 つも無ければ静かな立�
   expect(plan.next('rest', one)).toBe('tilt')
 })
 
+it('届く途中で飛ばしても、覗き込みどうし・近すぎる深呼吸は並ばない', () => {
+  const only = createIdlePlan(values([]))
+  only.next('rest', new Set<Motion>(['peek']))
+  only.used('peek')
+  expect(only.next('rest', new Set<Motion>(['peek', 'lean']))).toBe('rest')
+  expect(only.next('rest', new Set<Motion>(['peek', 'lean', 'tilt']))).toBe('tilt')
+  const gestures = [...lively, ...calm]
+  for (let seed = 1; seed <= 60; seed++) {
+    // 届く順をずらし、しぐさ 1 つごと・3 つごとに 1 本ずつ届く場合を見る
+    const order = gestures.map((_, i) => gestures[(i * (1 + (seed % 7)) + seed) % gestures.length]),
+      arrival = [...new Set([...order, ...gestures])],
+      plan = createIdlePlan(values([], seed)),
+      ready = new Set<Motion>(['rest']),
+      seen: Motion[] = []
+    for (let i = 0; i < 120; i++) {
+      if (i % (seed % 2 ? 1 : 3) === 0 && arrival.length) ready.add(arrival.shift() as Motion)
+      const next = plan.next('rest', ready)
+      if (next === 'rest') continue
+      expect(ready.has(next)).toBe(true)
+      plan.used(next)
+      seen.push(next)
+    }
+    seen.slice(1).forEach((m, i) => {
+      expect(m).not.toBe(seen[i])
+      expect(peeks.includes(m) && peeks.includes(seen[i])).toBe(false)
+    })
+    const at = seen.flatMap((m, i) => (calm.includes(m) ? [i] : []))
+    at.slice(1).forEach((x, i) => {
+      expect(x - at[i] - 1).toBeGreaterThanOrEqual(4)
+    })
+    expect(new Set(seen).size).toBe(gestures.length) // 止まらず、全部出る
+  }
+})
+
 it('波形が無い時の口は母音の値から作り、閉口は 0', () => {
   expect(visemeMouth({ open: 0, width: 1 })).toEqual([0, 0])
   const [ao, aw] = visemeMouth({ open: 0.9, width: 1 }),
@@ -289,4 +324,57 @@ describe('動画だけが止まったかの見分け', () => {
     c.tick(900000)
     expect(c.quiet()).toBe(0)
   })
+})
+
+it('通信量の節約では、立ち姿 1 回につき新しいしぐさを 1 本だけ読む', () => {
+  const at = { lite: true, fresh: true, gestures: true, mode: 'rest' as Motion, wanted: 'rest' as Motion }
+  const has = (...m: Motion[]) => new Set<Motion>(m)
+  expect(nextLoad({ ...at, asked: has('rest'), loaded: has('rest') })).toBe('peek')
+  expect(nextLoad({ ...at, asked: has('rest', 'peek'), loaded: has('rest', 'peek') })).toBe('tilt')
+  const later = { asked: has('rest', 'peek'), loaded: has('rest', 'peek') }
+  expect(nextLoad({ ...at, ...later, fresh: false })).toBeNull() // この立ち姿ではもう読んだ
+  expect(nextLoad({ ...at, ...later, mode: 'peek' })).toBeNull()
+  expect(nextLoad({ ...at, ...later, wanted: 'talk' })).toBeNull()
+  expect(nextLoad({ ...at, ...later, gestures: false })).toBeNull()
+  expect(nextLoad({ ...at, asked: has('rest', 'peek'), loaded: has('rest') })).toBeNull() // 読んでいる途中
+  // 待ち続ければ、しぐさは全部そろう。会話の動きは読まない。
+  const all = has('rest')
+  for (let m = nextLoad({ ...at, asked: all, loaded: all }); m; m = nextLoad({ ...at, asked: all, loaded: all }))
+    all.add(m)
+  expect([...all].sort()).toEqual(['rest', ...lively, ...calm].sort())
+})
+
+it('節約でなければ、会話の動きも含めて 1 本ずつ先読みする', () => {
+  const at = { lite: false, fresh: false, gestures: true, mode: 'talk' as Motion, wanted: 'talk' as Motion }
+  const all = new Set<Motion>(['rest'])
+  expect(nextLoad({ ...at, asked: all, loaded: all })).toBe('think')
+  expect(nextLoad({ ...at, asked: new Set<Motion>(['rest', 'think']), loaded: all })).toBeNull()
+  for (let m = nextLoad({ ...at, asked: all, loaded: all }); m; m = nextLoad({ ...at, asked: all, loaded: all }))
+    all.add(m)
+  expect([...all].sort()).toEqual([...MOTIONS].sort())
+  const off = new Set<Motion>(['rest', 'think', 'talk', 'joy', 'bow', 'shy'])
+  expect(nextLoad({ ...at, gestures: false, asked: off, loaded: off })).toBeNull()
+})
+
+it('そろう前に姿を往復しても、届いている動画の続きから読む', () => {
+  // 今の姿へ戻すと asked は空になり、届いた動画だけが残る。
+  const back = {
+    gestures: true,
+    mode: 'rest' as Motion,
+    wanted: 'rest' as Motion,
+    fresh: true,
+    asked: new Set<Motion>(),
+  }
+  for (const lite of [true, false]) {
+    const loaded = new Set<Motion>(['rest', lite ? 'peek' : 'think'])
+    const want: Motion[] = lite ? ['rest', ...lively, ...calm] : [...MOTIONS]
+    while (loaded.size < want.length) {
+      const m = nextLoad({ ...back, lite, loaded })
+      expect(m).not.toBeNull()
+      expect(loaded.has(m as Motion)).toBe(false)
+      loaded.add(m as Motion)
+    }
+    expect([...loaded].sort()).toEqual(want.sort())
+    expect(nextLoad({ ...back, lite, loaded })).toBeNull()
+  }
 })

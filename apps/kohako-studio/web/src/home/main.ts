@@ -4537,7 +4537,7 @@ setInterval(() => {
     avatarEvent({ type: 'failed', seq: avatar.seq, reason: 'load' })
   else if (character.dataset.avatar === 'video') {
     if (videoAvatar.quiet() > STALL_MS) avatarEvent({ type: 'failed', seq: avatar.seq, reason: 'stall' })
-    else if (!saveData()) videoAvatar.preload()
+    else videoAvatar.preload(saveData())
   }
 }, 500)
 if (!avatarForced && avatarSelect.value === 'video') avatarEvent({ type: 'choose', avatar: 'video' })

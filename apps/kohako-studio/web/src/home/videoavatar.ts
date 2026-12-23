@@ -94,6 +94,25 @@ export function targetMotion(p: {
   if (p.ready.has(p.base)) return p.base === p.mode ? null : p.base
   return ONE_SHOTS.includes(p.mode) ? 'rest' : null
 }
+/**
+ * 次に読む 1 本。読んでいる途中なら null。lite（通信量の節約）では会話の動きを先読みせず、
+ * 待機の立ち姿 1 回（fresh）につき、しぐさを 1 本だけ足す。
+ */
+export function nextLoad(p: {
+  lite: boolean
+  fresh: boolean
+  gestures: boolean
+  mode: Motion
+  wanted: Motion
+  asked: { has(m: Motion): boolean }
+  loaded: { has(m: Motion): boolean }
+}): Motion | null {
+  if (p.lite && !(p.fresh && p.mode === 'rest' && p.wanted === 'rest')) return null
+  const order = PRELOAD.filter((m) => m === 'rest' || (resting(m) ? p.gestures : !p.lite))
+  if (order.some((m) => p.asked.has(m) && !p.loaded.has(m))) return null
+  // 姿を往復すると asked は空に戻るが、届いた動画は残っている。
+  return order.find((m) => !p.asked.has(m) && !p.loaded.has(m)) ?? null
+}
 /** 実時間より速くはしない。slow は、原画より速く送っている区間（始め以上・終わり未満のコマ）。 */
 export const rateAt = (k: number, slow: readonly [number, number][] | undefined) =>
   slow?.some(([a, b]) => k >= a && k < b) ? 2 / 3 : 1
@@ -104,10 +123,11 @@ export const aligned = (a: Mouth | null | undefined, b: Mouth | null | undefined
   Math.hypot(a[0] - b[0], a[1] - b[1]) <= 2.5 &&
   Math.abs(a[2] - b[2]) <= (1.5 * Math.PI) / 180 &&
   Math.abs((a[5] ?? 1) - (b[5] ?? 1)) <= 0.03
+const PEEKS: readonly (Motion | null)[] = ['peek', 'lean']
+/** 続けて出さない組: 同じしぐさ、覗き込みどうし。 */
+const clash = (a: Motion | null, b: Motion) => a === b || (PEEKS.includes(a) && PEEKS.includes(b))
 /** しぐさの一巡。覗き込み 2 種は隣り合わず、CALM は真ん中（3〜5 番目）に 1 つ。前の巡の終わりとも同じ決まりを保つ。 */
 export function idleRound(calm: Motion, last: Motion | null, random: () => number): Motion[] {
-  const peeks: readonly (Motion | null)[] = ['peek', 'lean']
-  const bad = (a: Motion | null, b: Motion) => a === b || (peeks.includes(a) && peeks.includes(b))
   for (;;) {
     const round: Motion[] = [...LIVELY]
     for (let i = round.length - 1; i > 0; i--) {
@@ -115,28 +135,33 @@ export function idleRound(calm: Motion, last: Motion | null, random: () => numbe
       ;[round[i], round[j]] = [round[j], round[i]]
     }
     round.splice(2 + Math.floor(random() * 3), 0, calm)
-    if (!round.some((m, i) => bad(i ? round[i - 1] : last, m))) return round
+    if (!round.some((m, i) => clash(i ? round[i - 1] : last, m))) return round
   }
 }
 /** 静かな立ち姿としぐさを交互に。peek は次の候補を見るだけで、流し始めた時に used で消す。 */
 export function createIdlePlan(random: () => number = Math.random) {
   let round: Motion[] = [],
     count = 0,
-    last: Motion | null = null
+    last: Motion | null = null,
+    /** 前に目を閉じる動きを出してから挟んだしぐさの数。 */
+    since = 4
+  // 届いていないしぐさを飛ばしても、並びの決まりを守る
+  const fits = (m: Motion) => !clash(last, m) && (since >= 4 || !CALM.some((c) => c === m))
   const refill = () => {
     round = idleRound(CALM[count++ % CALM.length], last, random)
   }
   return {
     next(now: Motion, ready: { has(m: Motion): boolean }): Motion {
       if (now !== 'rest') return 'rest'
-      const pick = () => round.find((m) => m !== last && ready.has(m))
-      if (!pick() && GESTURES.some((m) => m !== last && ready.has(m))) refill()
+      const pick = () => round.find((m) => fits(m) && ready.has(m))
+      if (!pick() && GESTURES.some((m) => fits(m) && ready.has(m))) refill()
       return pick() ?? 'rest'
     },
     used(m: Motion) {
       if (!round.includes(m)) return
       round = round.filter((x) => x !== m)
       last = m
+      since = CALM.some((c) => c === m) ? 0 : since + 1
     },
   }
 }
@@ -272,6 +297,8 @@ export function createVideoAvatar(deps: {
     held: Mouth | null = null,
     upcoming: Motion = 'rest',
     alphaChecked = false,
+    /** 今の立ち姿で、まだ新しいしぐさを頼んでいない。 */
+    fresh = true,
     composedAt = 0,
     tick = 0
   const idlePlan = createIdlePlan(),
@@ -363,6 +390,7 @@ export function createVideoAvatar(deps: {
       if (last.frameCallback !== undefined) last.cancelVideoFrameCallback(last.frameCallback)
     }
     mode = name
+    if (name === 'rest') fresh = true
     if (once?.motion === name) once = null
     rush = false
     hop = -1
@@ -551,6 +579,7 @@ export function createVideoAvatar(deps: {
     },
     refused(name: Motion) {
       asked.delete(name)
+      fresh = true
       if (name === 'rest' && running && !active) deps.onFailed('load')
     },
     /** 切替は次の立ち姿で行う。速さは変えない。 */
@@ -570,12 +599,12 @@ export function createVideoAvatar(deps: {
       if (active && next !== null) video(next)
     },
     /** 待機が動き出した後に、残りを 1 本ずつ頼む。 */
-    preload() {
+    preload(lite: boolean) {
       if (!active) return
-      const order = PRELOAD.filter((m) => deps.gestures() || m === 'rest' || !resting(m))
-      if (order.some((m) => asked.has(m) && !clips.has(m))) return
-      const next = order.find((m) => !asked.has(m))
-      if (next) ask(next)
+      const next = nextLoad({ lite, fresh, gestures: deps.gestures(), mode, wanted, asked, loaded: clips })
+      if (!next) return
+      fresh = false
+      ask(next)
     },
     pause(on: boolean) {
       if (!running) return
