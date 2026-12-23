@@ -9,6 +9,7 @@ import {
   forcedRig,
   idleRound,
   initialAvatar,
+  loopBack,
   MOTIONS,
   type Motion,
   motionFor,
@@ -249,6 +250,14 @@ it('速さは 1 倍を超えない。腕の上げ下げの区間だけ 2/3 倍',
   for (let k = 0; k < 164; k++)
     expect(rateAt(k, slow)).toBeCloseTo((k >= 14 && k < 30) || (k >= 122 && k < 138) ? 2 / 3 : 1)
   expect(rateAt(20, undefined)).toBe(1)
+})
+
+it('続ける動きは区間の終わりで区間の始めへ戻る。飛び越えた時・区間が無い時は戻らない', () => {
+  const at = (k: number) => loopBack(k, [16, 213])
+  expect([0, 16, 212].map(at)).toEqual([null, null, null])
+  expect([213, 214, 215].map(at)).toEqual([16, 16, 16])
+  expect([216, 229].map(at)).toEqual([null, null])
+  expect(loopBack(213, undefined)).toBeNull()
 })
 
 it('重ねるのは顔の差が 2.5px・1.5 度以内の時だけ', () => {

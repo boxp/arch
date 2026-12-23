@@ -116,6 +116,9 @@ export function nextLoad(p: {
 /** 実時間より速くはしない。slow は、原画より速く送っている区間（始め以上・終わり未満のコマ）。 */
 export const rateAt = (k: number, slow: readonly [number, number][] | undefined) =>
   slow?.some(([a, b]) => k >= a && k < b) ? 2 / 3 : 1
+/** 続ける動きのくり返し。区間の終わりのコマなら戻る先、そうでなければ null。飛び越えた後は姿勢が違うので戻らない。 */
+export const loopBack = (k: number, loop: readonly [number, number] | undefined) =>
+  loop && k >= loop[1] && k <= loop[1] + 2 ? loop[0] : null
 /** 前の絵と短く重ねてよいか。顔が揃わない絵どうしを重ねると、口が顔から外れて見える。 */
 export const aligned = (a: Mouth | null | undefined, b: Mouth | null | undefined) =>
   !!a &&
@@ -172,7 +175,13 @@ export function createIdlePlan(random: () => number = Math.random) {
  * 後ろの 3 つは、動画の口が顔に対してずれているコマだけにある。null は口を描かないコマ。
  */
 export type Mouth = [number, number, number, string, number?, number?, number?, number?, number?]
-export type Track = { track: (Mouth | null)[]; end: unknown[]; next: number[]; slow?: [number, number][] }
+export type Track = {
+  track: (Mouth | null)[]
+  end: unknown[]
+  next: number[]
+  slow?: [number, number][]
+  loop?: [number, number]
+}
 type Clip = { name: Motion; blob: Blob; track: Track }
 
 // ---- 口 ----
@@ -495,6 +504,12 @@ export function createVideoAvatar(deps: {
     stall.tick(now)
     if (stats.painted && performance.now() - composedAt > 60 && (stats.open || deps.mouth(now)[0])) compose(now)
   }
+  /** 同じ動画の中の、姿勢がそろうコマへ移る。 */
+  function jump(v: FrameVideo, k: number) {
+    hop = k
+    hold()
+    v.currentTime = (k + 0.5) / FPS
+  }
   function paint(now: number) {
     const v = active,
       clip = clips.get(mode)
@@ -532,15 +547,18 @@ export function createVideoAvatar(deps: {
     Object.assign(stats, { motion: mode, frame: k, painted: stats.painted + 1 })
     stall.painted()
     deps.onPainted()
-    if (target() === null) return
+    if (target() === null) {
+      const back = loopBack(k, clip.track.loop)
+      if (back === null) hop = -1
+      else if (hop !== back) jump(v, back)
+      return
+    }
     const whole = ONE_SHOTS.includes(mode) && !rush
     if (clip.track.end[k] && (!whole || k > clip.track.track.length / 2)) return after()
     if (whole) return
     const n = clip.track.next[k]
     if (n !== k + 1 && hop !== n && aligned(t, clip.track.track[n])) {
-      hop = n
-      hold()
-      v.currentTime = (n + 0.5) / FPS
+      jump(v, n)
     }
   }
   return {
