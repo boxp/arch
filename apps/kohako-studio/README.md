@@ -109,3 +109,7 @@ BFF は家の発言だけで位置を受け付け、10分より古い位置は�
 ## 声の候補の試聴ページ（BOXP-1322・本人限定）
 
 `https://kohako-home.b0xp.io/kohako/voice-lab` は、学習した声の候補を聴き比べる HTML 1 ファイル（音源・重み・WASM を内蔵）を返します。中身は公開できないため、リポジトリにもイメージにも入れず、BFF の `KOHAKO_DATA_DIR/voice-lab/` にだけ置きます。BFF の環境 `KOHAKO_VOICE_LAB_SHA256`（小文字 64 桁）に書いた SHA-256 と一致する内容だけを受け取り、本人と検証用にだけ `private, no-store` で返します。設定を外すと 404 になり、起動時に保存済みのファイルも消えます。置く時は codex-workspace から検証用 token（audience `kohako-bff-verifier`）を付けて同じパスへ `PUT` します（64 MiB まで、長さの指定が必要）。仕様は vault の `Projects/kohako-home/voice-lab-1322-spec.md`。
+
+## VRChat の部屋の試用（BOXP-1403）
+
+`home.html?vrchat=1` にだけ出る欄です。模擬の場面を選ぶと、部屋の中のコハコから見えている物（状態値。画像ではない）を、その発言の指示にだけ足します。接触の受信は、本人が始めている間だけ BFF が UDP の口（`KOHAKO_VRCHAT_OSC_PORT`、未設定なら使えない）を開き、許可した真偽 1 つだけを読みます。どちらも 60 分で終わり、何も保存しません。仕様は Obsidian の `Projects/kohako-home/vrchat-room-spec.md`。

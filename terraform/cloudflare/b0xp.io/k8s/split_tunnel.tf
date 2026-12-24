@@ -86,6 +86,13 @@ resource "cloudflare_zero_trust_device_default_profile" "warp_include" {
       description = "kohako-evenai (Even AI Custom Agent)"
     },
     {
+      # BOXP-1403: VRChat contact OSC (UDP 9001, lolice kohako-vrchat-osc ClusterIP).
+      # Routed by its own tunnel; only the Owner identity passes Gateway
+      # (../even-g2-lab/kohako_vrchat_osc.tf).
+      address     = "10.104.181.161/32"
+      description = "kohako-vrchat-osc (VRChat contact OSC)"
+    },
+    {
       # BOXP-328: send Kohako G2 (published route on Cloudflare shared IPs)
       # through WARP/Gateway so the Access "Require Gateway" posture matches.
       # Side effect: other sites on the same Cloudflare IPs also go through
