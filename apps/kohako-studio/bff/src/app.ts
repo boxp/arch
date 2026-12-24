@@ -50,6 +50,7 @@ import { parseWatch, watchInstructions } from './watch.js'
 import { createTelop, TELOP_BODY_MAX } from './telop.js'
 import type { Talk } from './talk.js'
 import { handleTalk, isTalkRoute } from './talk-http.js'
+import { handleVrchatRoom, isVrchatRoute, type VrchatRoom } from './vrchat-room.js'
 const BASE_INSTRUCTIONS = 'あなたの返答は Web UI の吹き出しに表示され、必要に応じて音声で読み上げられます。'
 export const vaultImageInstructions =
   ' vault内の画像を家の会話に表示するときは、実在確認したvault相対パスを encodeURIComponent 相当でURLエンコード（括弧も%28/%29へ変換）し、![短い説明](kohako-vault:エンコード済み相対パス) と返してください。絶対パスやMEDIA記法は表示できません。対応はPNG/JPEG/GIF/WebP各5MiBまで。SVG/PDF/動画/その他のファイルはインライン表示非対応です。画像を再生成したり、検証画像をvaultに保存したりしないでください。'
@@ -169,6 +170,8 @@ export function createApp(opts: {
   telop?: boolean
   /** BOXP-1326: 家のコハコが自分から話しかける試行。未設定なら何も出さない。 */
   talk?: Talk
+  /** BOXP-1403: VRChat の部屋の試用（見えている物の模擬の場面と、接触の疎通確認）。未設定なら 503。 */
+  vrchatRoom?: VrchatRoom
   /** BOXP-1198: 「最後に分かっている位置」（本人用と検証用の入れ物）。未設定なら位置の API は 503、送信前の同期はしない。 */
   location?: { owner?: LocationStore; verifier?: LocationStore }
   /** BOXP-1322: 声の候補の試聴ページ。未設定なら 404。 */
@@ -373,6 +376,8 @@ export function createApp(opts: {
       // BOXP-1326: 話しかけの中継はこの口だけ。眼鏡・Even は下の許可一覧に無いので 403。
       if (principal === 'talk' || (isTalkRoute(route) && principal !== 'g2' && principal !== 'evenai'))
         return await handleTalk(req, route, principal, opts.talk, json)
+      // BOXP-1403: 本人の家の画面（と検証用の模擬の場面）だけ。眼鏡・Even などは中で 403。
+      if (isVrchatRoute(route)) return await handleVrchatRoom(req, route, principal, opts.vrchatRoom, json)
       if (principal === 'g2') {
         // どの依頼・項目かは残さず、route の形と可否だけを記録する（本文・id・資格は出さない）。
         const allowed = g2Route(method, route, opts.g2Mode)
@@ -1351,6 +1356,11 @@ export function createApp(opts: {
             : input.views
               ? instructions + locationGuide + (watch ? watchInstructions : '')
               : studioInstructions
+      // BOXP-1403: 試用中だけ、部屋で見えている物（と接触の回数）をこの turn の指示の末尾に足す。何もしていなければ空。
+      const roomNote =
+        input.kind === 'text' && !input.visit && !input.origin && (principal === 'owner' || principal === 'verifier')
+          ? opts.vrchatRoom?.note(principal, input.requestId)
+          : undefined
       // BOXP-1198 決まり 12: 道具 kohako_location が読む状態を、家の本人の文字の発言・Even・検証用の発言の直前に
       // plugin へ送り直す（Hermes の再起動後も最初の返答から読める。失敗しても発言は止めない）。
       if (input.origin === 'evenai' || (input.kind === 'text' && input.views && !input.visit && input.origin !== 'g2'))
@@ -1421,6 +1431,8 @@ export function createApp(opts: {
           ledger?.claimed('even', { conv: EVENAI_CONV, requestId: input.requestId }))
       )
         return json(409, { error: 'request_conflict' })
+      const isNew = !conv.get(input.requestId),
+        roomText = roomNote?.text ?? ''
       const entry =
         input.origin === 'evenai'
           ? conv.submit(
@@ -1435,9 +1447,11 @@ export function createApp(opts: {
           : conv.submit(
               input,
               principal === 'owner' && input.kind === 'text'
-                ? turnInstructions + (input.views ? reviewFollowup : '') + ownerTaskInstructions
-                : turnInstructions,
+                ? turnInstructions + (input.views ? reviewFollowup : '') + ownerTaskInstructions + roomText
+                : turnInstructions + roomText,
             )
+      // 断られた発言や送り直しでは、部屋の知らせを使ったことにしない。
+      if (isNew && 'payloadHash' in entry) roomNote?.used()
       // 受け付けなかった（busy・内容違い）なら置いた Even 保留を外す（Hermes へは送っていない。重なった要求が残れば任せる）。
       settleEven()
       return 'payloadHash' in entry

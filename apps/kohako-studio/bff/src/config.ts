@@ -115,6 +115,13 @@ export function readConfig(env: NodeJS.ProcessEnv) {
       !dataDir)
   )
     throw Error('invalid talk configuration')
+  // BOXP-1403: VRChat の接触の疎通確認で受ける UDP のポート。未設定なら始められない（開くのは本人が始めている間だけ）。
+  const vrchatOscPort = env.KOHAKO_VRCHAT_OSC_PORT ? Number(env.KOHAKO_VRCHAT_OSC_PORT) : undefined
+  if (
+    vrchatOscPort !== undefined &&
+    !(Number.isInteger(vrchatOscPort) && vrchatOscPort > 1023 && vrchatOscPort < 65536)
+  )
+    throw Error('invalid VRChat OSC port')
   const port = Number(env.KOHAKO_BFF_PORT ?? '8787')
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('invalid port')
   return {
@@ -139,6 +146,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     // BOXP-944 CD-03: Crystal701 のひとこと専用の入口。audience kohako-bff-telop の SA token だけを通す（既定は無効）。
     telopEnabled: env.KOHAKO_TELOP_ENABLED === 'true',
     telopUsername: env.KOHAKO_TELOP_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',
+    vrchatOscPort,
     talkStartAt,
     // 中継 kohako-talk-relay の token（audience kohako-bff-talk）だけを通す。
     talkUsername: env.KOHAKO_TALK_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',

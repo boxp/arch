@@ -54,6 +54,7 @@ import { initNotePreview } from './notepreview'
 import { initNoteConsult, type NoteConsult } from './notechat'
 import { initEvenaiApprovals } from './evenai-approvals'
 import { initPhoneRelay } from './phone-relay'
+import { initVrchatRoom } from './vrchat-room'
 import { initBoard } from './board'
 import { initIncidents } from './incident'
 import './incident.css'
@@ -3884,6 +3885,9 @@ character.addEventListener('click', () => {
   }
 })
 // BOXP-1304: 設定の「スマホ中継」欄。設定を開いている間だけ取り直す。
+// BOXP-1403: VRChat の部屋の試用欄。?vrchat=1 の時だけ出す（開いただけでは何も始めない）。
+if (new URLSearchParams(window.location.search).get('vrchat') === '1')
+  initVrchatRoom({ call, root: el('vrchat-panel') })
 const phoneRelay = initPhoneRelay({ call, root: el('phone-relay'), isOpen: () => !el('settings').hidden })
 // ---- 引き出し・Esc ----
 const drawers: [string, string][] = [

@@ -25,6 +25,7 @@ import { createAttachments } from './attachments.js'
 import { createTts } from './tts.js'
 import { createApp } from './app.js'
 import { createTalk } from './talk.js'
+import { createVrchatRoom } from './vrchat-room.js'
 import { createAvatarFiles } from './avatar-files.js'
 import { createVoiceLab, VOICE_G_SHA256 } from './voice-lab.js'
 import { createLocationStore, fileText } from './location-share.js'
@@ -221,6 +222,8 @@ const noteChat =
         }),
       }
     : undefined
+// BOXP-1403: VRChat の部屋の試用。何も保存しない（再起動で全部 OFF）。
+const vrchatRoom = createVrchatRoom({ port: config.vrchatOscPort, now: Date.now })
 const server = createServer(
   createApp({
     attachments: createAttachments(config.dataDir),
@@ -243,6 +246,7 @@ const server = createServer(
     },
     telop: config.telopEnabled,
     talk,
+    vrchatRoom,
     location,
     kanban: createKanban({ base: config.kanbanBase, fetch, now: Date.now }),
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
@@ -276,6 +280,7 @@ let closing = false
 const shutdown = () => {
   if (closing) process.exit(0)
   closing = true
+  vrchatRoom.stop()
   console.log('kohako bff shutting down')
   const timeout = setTimeout(() => {
     server.closeAllConnections()
