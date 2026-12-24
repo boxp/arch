@@ -80,6 +80,21 @@ it('操作の前に出した照会の遅れた答えで、操作後の表示を�
   await flush()
   expect(root.textContent).toContain('止まっています')
 })
+it('空の欄は出さず、操作に失敗した時だけ案内を出す', async () => {
+  const root = document.createElement('section')
+  initVrchatRoom({
+    root,
+    call: async (path) => (path === 'vrchat-room' ? { status: 200, data: off } : { status: 500, data: null }),
+  })
+  await flush()
+  const shown = () => [...root.querySelectorAll('p')].filter((p) => !p.hidden)
+  expect(shown().every((p) => p.textContent)).toBe(true)
+  expect(shown()).toHaveLength(2)
+  for (const b of root.querySelectorAll('button')) if (b.textContent === 'この場面にする') b.click()
+  await flush()
+  expect(root.textContent).toContain('操作できませんでした')
+  expect(shown()).toHaveLength(3)
+})
 it('?vrchat=1 の時だけ欄を出す', () => {
   expect(readFileSync('home.html', 'utf8')).toMatch(/<section id="vrchat-panel"[^>]* hidden>/)
   expect(readFileSync('src/home/main.ts', 'utf8')).toContain(

@@ -87,13 +87,14 @@ export function initVrchatRoom(opts: { call: Call; root: HTMLElement }) {
   title.textContent = 'VRChatの部屋（試用）'
   label.append('場面 ', select)
   note.setAttribute('role', 'alert')
+  note.hidden = true
   let busy = false,
     turn = 0
   const post = async (action: string, body: unknown) => {
     if (busy && action !== 'stop') return
     busy = true
     const mine = ++turn
-    note.textContent = ''
+    note.hidden = true
     try {
       const r = await opts.call(`vrchat-room/${action}`, {
         method: 'POST',
@@ -104,6 +105,7 @@ export function initVrchatRoom(opts: { call: Call; root: HTMLElement }) {
       if (mine === turn) render(validateRoomView(r.data))
     } catch {
       note.textContent = '操作できませんでした。もう一度押してください。'
+      note.hidden = false
     } finally {
       busy = false
     }
@@ -115,7 +117,7 @@ export function initVrchatRoom(opts: { call: Call; root: HTMLElement }) {
   const render = (v: RoomView | null) => {
     if (!v) {
       sight.textContent = '試用の状態を読めませんでした。'
-      contact.textContent = ''
+      contact.hidden = true
       for (const b of [use, clear, start, stop]) b.hidden = true
       return
     }
@@ -130,6 +132,7 @@ export function initVrchatRoom(opts: { call: Call; root: HTMLElement }) {
       )
     sight.textContent = sightText(v.mock)
     contact.textContent = contactText(v.contact)
+    contact.hidden = false
     use.hidden = false
     clear.hidden = !v.mock
     start.hidden = v.contact.state !== 'off'
