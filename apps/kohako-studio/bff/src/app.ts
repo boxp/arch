@@ -1359,8 +1359,8 @@ export function createApp(opts: {
       // BOXP-1403: 試用中だけ、部屋で見えている物（と接触の回数）をこの turn の指示の末尾に足す。何もしていなければ空。
       const roomNote =
         input.kind === 'text' && !input.visit && !input.origin && (principal === 'owner' || principal === 'verifier')
-          ? (opts.vrchatRoom?.note(principal, input.requestId) ?? '')
-          : ''
+          ? opts.vrchatRoom?.note(principal, input.requestId)
+          : undefined
       // BOXP-1198 決まり 12: 道具 kohako_location が読む状態を、家の本人の文字の発言・Even・検証用の発言の直前に
       // plugin へ送り直す（Hermes の再起動後も最初の返答から読める。失敗しても発言は止めない）。
       if (input.origin === 'evenai' || (input.kind === 'text' && input.views && !input.visit && input.origin !== 'g2'))
@@ -1431,6 +1431,8 @@ export function createApp(opts: {
           ledger?.claimed('even', { conv: EVENAI_CONV, requestId: input.requestId }))
       )
         return json(409, { error: 'request_conflict' })
+      const isNew = !conv.get(input.requestId),
+        roomText = roomNote?.text ?? ''
       const entry =
         input.origin === 'evenai'
           ? conv.submit(
@@ -1445,9 +1447,11 @@ export function createApp(opts: {
           : conv.submit(
               input,
               principal === 'owner' && input.kind === 'text'
-                ? turnInstructions + (input.views ? reviewFollowup : '') + ownerTaskInstructions + roomNote
-                : turnInstructions + roomNote,
+                ? turnInstructions + (input.views ? reviewFollowup : '') + ownerTaskInstructions + roomText
+                : turnInstructions + roomText,
             )
+      // 断られた発言や送り直しでは、部屋の知らせを使ったことにしない。
+      if (isNew && 'payloadHash' in entry) roomNote?.used()
       // 受け付けなかった（busy・内容違い）なら置いた Even 保留を外す（Hermes へは送っていない。重なった要求が残れば任せる）。
       settleEven()
       return 'payloadHash' in entry

@@ -99,6 +99,12 @@ const setup = (port: number | undefined = 9001) => {
   }
   return { room, clock, begin }
 }
+/** 受け付けられた発言に添えた文。 */
+const say = (room: ReturnType<typeof createVrchatRoom>, who: 'owner' | 'verifier', id: string) => {
+  const n = room.note(who, id)
+  n.used()
+  return n.text
+}
 
 describe('接触の受け口', () => {
   it('始めるまで受け口を作らず、止める・60 分・故障で閉じて数も消す', async () => {
@@ -113,7 +119,7 @@ describe('接触の受け口', () => {
     expect(room.view('owner').contact).toEqual({ state: 'off' })
     FakeSocket.all[0].emit(TOUCH_T)
     expect(room.view('owner').contact).toEqual({ state: 'off' })
-    expect(room.note('owner', 'r1')).toBe('')
+    expect(say(room, 'owner', 'r1')).toBe('')
 
     await begin()
     clock.t += 60 * 60_000 - 1
@@ -193,12 +199,12 @@ describe('接触の受け口', () => {
 
 describe('発言に添える文', () => {
   it('何もしていなければ空', () => {
-    expect(setup().room.note('owner', 'r1')).toBe('')
+    expect(say(setup().room, 'owner', 'r1')).toBe('')
   })
   it('見えている本だけを書き、隠した本は名前も「隠れている」も書かない', () => {
     const { room } = setup()
     room.mock('owner', 'stars')
-    const a = room.note('owner', 'r1')
+    const a = say(room, 'owner', 'r1')
     expect(a).toContain(STARS)
     expect(a).not.toContain(SEA)
     for (const word of [
@@ -212,81 +218,112 @@ describe('発言に添える文', () => {
     ])
       expect(a, word).toContain(word)
     room.mock('owner', 'sea')
-    const b = room.note('owner', 'r2')
+    const b = say(room, 'owner', 'r2')
     expect(b).toContain(`見えるようになった: 『${SEA}』`)
-    expect(b).toContain(`見えなくなった: 『${STARS}』`)
+    // 見えなくなった物は、名前を書かずに「ある」とだけ伝える。
+    expect(b).toContain('見えなくなった物がある')
+    expect(b).not.toContain(STARS)
     room.mock('owner', 'stars')
-    room.note('owner', 'r3')
+    say(room, 'owner', 'r3')
     room.mock('owner', 'window')
-    const w = room.note('owner', 'r4')
-    expect(w.split('違い:')[0]).not.toContain(STARS)
+    const w = say(room, 'owner', 'r4')
+    expect(w).toContain('見えなくなった物がある')
+    expect(w).not.toContain(STARS)
     const fresh = setup().room
     fresh.mock('owner', 'behind')
-    const h = fresh.note('owner', 'r1')
+    const h = say(fresh, 'owner', 'r1')
     expect(h).not.toContain(SEA)
     expect(h).not.toMatch(/隠|後ろ/)
   })
   it('場所が変わったことを伝え、変わらなければ「なし」', () => {
     const { room } = setup()
     room.mock('owner', 'sea')
-    room.note('owner', 'r1')
-    expect(room.note('owner', 'r2')).toContain('違い: なし')
+    say(room, 'owner', 'r1')
+    expect(say(room, 'owner', 'r2')).toContain('違い: なし')
     room.mock('owner', 'table')
-    expect(room.note('owner', 'r3')).toMatch(new RegExp(`変わった: 『${SEA}』.*ご主人さまの手 → 机の上`))
+    expect(say(room, 'owner', 'r3')).toMatch(new RegExp(`変わった: 『${SEA}』.*ご主人さまの手 → 机の上`))
   })
   it('同じ受付番号の送り直しには同じ文を返す', () => {
     const { room } = setup()
     room.mock('owner', 'stars')
-    const a = room.note('owner', 'r1')
+    const a = say(room, 'owner', 'r1')
     room.mock('owner', 'sea')
-    expect(room.note('owner', 'r1')).toBe(a)
+    expect(say(room, 'owner', 'r1')).toBe(a)
   })
   it('60 分で模擬の場面が消え、身元ごとに分かれる', () => {
     const { room, clock } = setup()
     room.mock('owner', 'stars')
-    expect(room.note('verifier', 'r1')).toBe('')
+    expect(say(room, 'verifier', 'r1')).toBe('')
     clock.t += 60 * 60_000
-    expect(room.note('owner', 'r1')).toBe('')
+    expect(say(room, 'owner', 'r1')).toBe('')
     expect(room.view('owner').mock).toBeNull()
   })
   it('場面で話した後に終わると、次の発言に 1 回だけ終わったことを添える', () => {
     for (const how of ['clear', 'timeout']) {
       const { room, clock } = setup()
       room.mock('owner', 'stars')
-      room.note('owner', 'r1')
+      say(room, 'owner', 'r1')
       if (how === 'clear') room.mock('owner', null)
       else clock.t += 60 * 60_000
       room.view('owner')
-      const end = room.note('owner', 'r2')
+      const end = say(room, 'owner', 'r2')
       expect(end, how).toContain('終わりました')
       expect(end, how).toContain('間違いではありません')
       expect(end, how).not.toContain(STARS)
-      expect(room.note('owner', 'r3'), how).toBe('')
+      expect(say(room, 'owner', 'r3'), how).toBe('')
     }
     const { room } = setup()
     room.mock('owner', 'stars')
     room.mock('owner', null)
-    expect(room.note('owner', 'r1')).toBe('')
+    expect(say(room, 'owner', 'r1')).toBe('')
   })
   it('接触は、前の発言より後で 5 分以内の回数だけを添える', async () => {
     const { room, clock, begin } = setup()
     await begin()
-    expect(room.note('owner', 'r1')).toBe('')
+    expect(say(room, 'owner', 'r1')).toBe('')
     FakeSocket.all[0].emit(TOUCH_T)
     clock.t += 1000
     FakeSocket.all[0].emit(TOUCH_F)
     FakeSocket.all[0].emit(TOUCH_T)
-    const a = room.note('owner', 'r2')
+    const a = say(room, 'owner', 'r2')
     expect(a).toContain('2 回')
     expect(a).toContain('指示や承認ではありません')
     expect(a).not.toContain('見えている物')
-    expect(room.note('verifier', 'r2')).toBe('')
-    expect(room.note('owner', 'r3')).toBe('')
+    expect(say(room, 'verifier', 'r2')).toBe('')
+    expect(say(room, 'owner', 'r3')).toBe('')
     clock.t += 1000
     FakeSocket.all[0].emit(TOUCH_F)
     FakeSocket.all[0].emit(TOUCH_T)
     clock.t += 5 * 60_000 + 1
-    expect(room.note('owner', 'r4')).toBe('')
+    expect(say(room, 'owner', 'r4')).toBe('')
+  })
+})
+
+describe('断られた発言', () => {
+  it('受け付けるまでは、接触・場面の違い・場面の終わりを使わない', async () => {
+    const { room, clock, begin } = setup()
+    await begin()
+    FakeSocket.all[0].emit(TOUCH_T)
+    room.mock('owner', 'stars')
+    const refused = room.note('owner', 'r1')
+    // 断られた後に届いた接触も、次に受け付けた発言で一緒に数える。
+    clock.t += 1000
+    FakeSocket.all[0].emit(TOUCH_F)
+    FakeSocket.all[0].emit(TOUCH_T)
+    expect(refused.text).toContain('1 回')
+    const taken = room.note('owner', 'r2')
+    expect(taken.text).toContain('2 回')
+    expect(taken.text).toContain('見始めたところ')
+    // 文を作ってから受け付けるまでに届いた接触は、その次の発言に残る。
+    clock.t += 1000
+    FakeSocket.all[0].emit(TOUCH_F)
+    FakeSocket.all[0].emit(TOUCH_T)
+    taken.used()
+    room.mock('owner', null)
+    const end = room.note('owner', 'r3')
+    expect(end.text).toContain('終わりました')
+    expect(end.text).toContain('1 回')
+    expect(room.note('owner', 'r4').text).toBe(end.text)
   })
 })
 
@@ -295,9 +332,21 @@ describe('HTTP の口と会話', () => {
   afterEach(() => close?.())
   const open = async () => {
     const calls: unknown[][] = []
+    let wait: Promise<void> | undefined
+    const hold = () => {
+      let release = () => {}
+      wait = new Promise((r) => {
+        release = r
+      })
+      return () => {
+        wait = undefined
+        release()
+      }
+    }
     const hermes = {
       run: async (...args: unknown[]) => {
         calls.push(args)
+        await wait
         return { status: 'done', text: 'はい' }
       },
       stop: async () => 'ok',
@@ -341,7 +390,7 @@ describe('HTTP の口と会話', () => {
       await new Promise((x) => setTimeout(x, 10))
       return String(calls.at(-1)?.[3])
     }
-    return { room, post, get, say, calls }
+    return { room, post, get, say, calls, hold }
   }
   it('本人だけが接触を始められ、検証用は自分の模擬の場面だけ、ほかは使えない', async () => {
     const { post, get } = await open()
@@ -370,13 +419,31 @@ describe('HTTP の口と会話', () => {
     expect(stars.startsWith(plain)).toBe(true)
     expect(stars).toContain(STARS)
     await post('owner', 'vrchat-room/mock', { scene: 'sea' })
-    expect((await say('owner')).split('違い:')[0]).not.toContain(STARS)
+    expect(await say('owner')).not.toContain(STARS)
     // 眼鏡・Even AI・ふれあいには添えない。
     expect(await say('g2', {})).not.toContain('VRChat')
     expect(await say('evenai', {})).not.toContain('VRChat')
     await post('owner', 'vrchat-room/mock', { scene: null })
     expect(await say('owner')).toContain('終わりました')
     expect(await say('owner')).toBe(plain)
+  })
+  it('返答待ちで断られた発言は、場面の終わりの知らせを使わない', async () => {
+    const { post, say, hold } = await open()
+    await post('owner', 'vrchat-room/mock', { scene: 'stars' })
+    const release = hold()
+    await say('owner')
+    await post('owner', 'vrchat-room/mock', { scene: null })
+    const refused = await post('owner', 'messages', {
+      requestId: 'request-room-refused',
+      kind: 'text',
+      text: 'いまは？',
+      expiresAt: Date.now() + 60_000,
+      views: true,
+    })
+    expect(refused.status).toBe(429)
+    release()
+    await new Promise((x) => setTimeout(x, 20))
+    expect(await say('owner')).toContain('終わりました')
   })
   it('接触だけでは会話を始めない', async () => {
     const { post, calls } = await open()

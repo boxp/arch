@@ -80,6 +80,35 @@ it('操作の前に出した照会の遅れた答えで、操作後の表示を�
   await flush()
   expect(root.textContent).toContain('止まっています')
 })
+it('始める直後から止められ、始める要求が遅れて通っても、もう一度止める', async () => {
+  const calls: string[] = []
+  let started: (() => void) | undefined
+  const root = document.createElement('section')
+  initVrchatRoom({
+    root,
+    call: (path) => {
+      calls.push(path)
+      return path.endsWith('/start')
+        ? new Promise((r) => {
+            started = () => r({ status: 200, data: on })
+          })
+        : Promise.resolve({ status: 200, data: off })
+    },
+  })
+  await flush()
+  const find = (text: string) => [...root.querySelectorAll('button')].find((b) => b.textContent === text)
+  find('接触の受信を始める')?.click()
+  expect(find('■ 受信を止める')?.hidden).toBe(false)
+  expect(find('接触の受信を始める')?.hidden).toBe(true)
+  expect(root.textContent).toContain('準備しています')
+  find('■ 受信を止める')?.click()
+  await flush()
+  expect(calls.filter((c) => c.endsWith('/stop'))).toHaveLength(1)
+  started?.()
+  await flush()
+  expect(calls.filter((c) => c.endsWith('/stop'))).toHaveLength(2)
+  expect(root.textContent).toContain('止まっています')
+})
 it('空の欄は出さず、操作に失敗した時だけ案内を出す', async () => {
   const root = document.createElement('section')
   initVrchatRoom({

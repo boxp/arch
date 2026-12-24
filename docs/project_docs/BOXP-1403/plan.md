@@ -8,7 +8,7 @@
    - 見えている物: 模擬の場面 5 つから選ぶと、コハコの目の位置から見える物の状態値を、その発言の turn の指示にだけ足す。
    - 接触: 本人が始めている間だけ UDP の口を開く（最長 60 分）。許可した真偽 1 つだけを読み、ほかは件数だけ。
    - 本物の部屋の状態値の受け口は作らない（受信対象の拡大は未承認）。
-2. 本人の WARP だけが届く道（`terraform/cloudflare/b0xp.io/even-g2-lab/kohako_vrchat_osc.tf`、`k8s/split_tunnel.tf`）。専用の QUIC tunnel、固定 ClusterIP への /32 route、Gateway は本人の身元・UDP 9001 だけ許可。
+2. 本人の WARP だけが届く道（`terraform/cloudflare/b0xp.io/even-g2-lab/kohako_vrchat_osc.tf`、`k8s/split_tunnel.tf`）。専用の QUIC tunnel、固定 ClusterIP への /32 route、Gateway は本人の身元・UDP 9001 だけ許可。Gateway の UDP proxy が無効なら plan で止まる。
 3. boxp/lolice: 固定 ClusterIP の Service、専用 tunnel、NetworkPolicy、BFF の設定。
 
 ## 順番

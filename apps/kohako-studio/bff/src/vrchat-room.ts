@@ -112,7 +112,8 @@ function differences(before: Seen[] | undefined, now: Seen[]): string {
     current = new Set(now.map((s) => s.thing))
   const list = [
     ...now.filter((s) => !old.has(s.thing)).map((s) => `見えるようになった: ${name(s)}`),
-    ...before.filter((s) => !current.has(s.thing)).map((s) => `見えなくなった: ${name(s)}`),
+    // 今見えていない物の名前は書かない（決まり 3）。
+    ...(before.some((s) => !current.has(s.thing)) ? ['見えなくなった物がある'] : []),
     ...now.flatMap((s) => {
       const b = old.get(s.thing)
       return b && where(b) !== where(s) ? [`変わった: ${name(s)}（${where(b)} → ${where(s)}）`] : []
@@ -270,27 +271,33 @@ export function createVrchatRoom(opts: {
         scenes: Object.entries(MOCKS).map(([id, x]) => ({ id, label: x.label })),
       }
     },
-    /** この発言の turn にだけ足す指示。同じ受付番号の送り直しには同じ文を返す。何も無ければ空。 */
-    note(who: Who, requestId: string): string {
+    /**
+     * この発言の turn にだけ足す指示。何も無ければ空。発言を受け付けたら used を呼ぶ。
+     * 呼ぶまでは、違い・場面の終わり・接触を使ったことにしない。受け付けた受付番号の送り直しには同じ文を返す。
+     */
+    note(who: Who, requestId: string): { text: string; used: () => void } {
       const key = `${who}:${requestId}`,
         made = notes.get(key)
-      if (made !== undefined) return made
+      if (made !== undefined) return { text: made, used: () => {} }
       let text = ''
-      const m = mockOf(who)
-      if (m) {
-        const seen = sight(MOCKS[m.scene].world)
-        text += seenNote(seen, before.get(who))
-        before.set(who, seen)
-      } else if (before.delete(who)) text += endNote
-      const s = who === 'owner' ? current() : null
-      if (s) {
-        const count = s.fresh.filter((t) => now() - t <= TOUCH_FRESH_MS).length
-        s.fresh = []
-        if (count) text += touchNote(count)
+      const m = mockOf(who),
+        seen = m ? sight(MOCKS[m.scene].world) : null
+      if (seen) text += seenNote(seen, before.get(who))
+      else if (before.has(who)) text += endNote
+      const s = who === 'owner' ? current() : null,
+        told = s?.fresh ?? [],
+        count = told.filter((t) => now() - t <= TOUCH_FRESH_MS).length
+      if (count) text += touchNote(count)
+      const used = () => {
+        if (notes.has(key)) return
+        if (seen) before.set(who, seen)
+        else before.delete(who)
+        // 文を作った後に届いた接触は、次の発言に残す。
+        if (s) s.fresh = s.fresh.filter((t) => !told.includes(t))
+        notes.set(key, text)
+        if (notes.size > 200) notes.delete(notes.keys().next().value ?? '')
       }
-      notes.set(key, text)
-      if (notes.size > 200) notes.delete(notes.keys().next().value ?? '')
-      return text
+      return { text, used }
     },
   }
 }

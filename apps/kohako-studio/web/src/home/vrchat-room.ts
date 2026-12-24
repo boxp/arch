@@ -89,12 +89,20 @@ export function initVrchatRoom(opts: { call: Call; root: HTMLElement }) {
   note.setAttribute('role', 'alert')
   note.hidden = true
   let busy = false,
-    turn = 0
+    turn = 0,
+    stopped = 0
   const post = async (action: string, body: unknown) => {
     if (busy && action !== 'stop') return
     busy = true
     const mine = ++turn
     note.hidden = true
+    if (action === 'stop') stopped = mine
+    if (action === 'start') {
+      // 答えを待つ間も止められるようにする。
+      contact.textContent = contactText({ state: 'starting', touches: 0, other: 0, dropped: 0 })
+      start.hidden = true
+      stop.hidden = false
+    }
     try {
       const r = await opts.call(`vrchat-room/${action}`, {
         method: 'POST',
@@ -109,6 +117,8 @@ export function initVrchatRoom(opts: { call: Call; root: HTMLElement }) {
     } finally {
       busy = false
     }
+    // 「止める」より後に「始める」が通ったかもしれないので、もう一度止める。
+    if (action === 'start' && stopped > mine) await post('stop', {})
   }
   const use = button('この場面にする', 'secondary', () => void post('mock', { scene: select.value })),
     clear = button('場面をやめる', 'danger', () => void post('mock', { scene: null })),

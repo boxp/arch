@@ -25,6 +25,12 @@ locals {
   kohako_vrchat_osc_port       = 9001
 }
 
+# Read-only. Gateway applies network policies to UDP only while its UDP proxy is
+# enabled, so without it the Owner-only rules below would not cover this path.
+data "cloudflare_zero_trust_device_settings" "current" {
+  account_id = var.account_id
+}
+
 resource "random_password" "kohako_vrchat_osc_tunnel_secret" {
   length = 64
 }
@@ -72,6 +78,13 @@ resource "cloudflare_zero_trust_gateway_policy" "kohako_vrchat_osc_allow_owner" 
   precedence  = 1539
   identity    = local.kohako_evenai_owner_identity
   traffic     = format("net.dst.ip == %s and net.dst.port == %d and net.protocol == \"udp\"", local.kohako_vrchat_osc_cluster_ip, local.kohako_vrchat_osc_port)
+
+  lifecycle {
+    precondition {
+      condition     = coalesce(data.cloudflare_zero_trust_device_settings.current.gateway_udp_proxy_enabled, false)
+      error_message = "The Gateway UDP proxy is not enabled (or could not be read): the Owner-only policies would not apply to UDP, so the VRChat OSC path must not exist."
+    }
+  }
 }
 
 resource "cloudflare_zero_trust_gateway_policy" "kohako_vrchat_osc_block_others" {
