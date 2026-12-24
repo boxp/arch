@@ -56,7 +56,7 @@ let ffmpeg: FFmpegInstance | null = null
 let fetchFileForFfmpeg: FetchFile | null = null
 let lastFfmpegLog = ''
 
-const ffmpegCoreBaseUrl = 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd'
+const ffmpegCoreBaseUrl = 'https://unpkg.com/@ffmpeg/core@0.13.0/dist/umd'
 const rangeInputs = [timeline, rangeStart, rangeEnd]
 
 function getRotation(): Rotation {
