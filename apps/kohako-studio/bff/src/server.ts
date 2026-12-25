@@ -14,6 +14,7 @@ import { createStatus } from './status.js'
 import { createPush } from './push.js'
 import { createDeviceTrial } from './device-trial.js'
 import { createPhoneRelay } from './phone-relay.js'
+import { createShutdown } from './shutdown.js'
 import { atomic, load } from './storage.js'
 import { join } from 'node:path'
 import { createNotifications } from './notifications.js'
@@ -284,36 +285,29 @@ const server = createServer(
   }),
 )
 server.listen(config.port, config.host)
-let closing = false
-const shutdown = () => {
-  if (closing) process.exit(0)
-  closing = true
-  vrchatRoom.stop()
-  console.log('kohako bff shutting down')
-  const timeout = setTimeout(() => {
-    server.closeAllConnections()
-    process.exit(0)
-  }, 20_000)
-  server.close(() => {
-    void (async () => {
-      await Promise.all([
-        deviceTrial?.flush(),
-        phoneRelay?.flush(),
-        talk?.flush(),
-        notifications?.flush(),
-        conversations?.owner.flush(),
-        conversations?.verifier.flush(),
-        // BOXP-1074: Even 専用の会話と台帳も保存を待ってから終える。
-        conversations?.evenai.flush(),
-        ...[...(conversations?.verifierModels.values() ?? [])].map((c) => c.flush()),
-        ledger?.flush(),
-      ])
-      await push?.flush()
-      clearTimeout(timeout)
-      process.exit(0)
-    })()
-  })
-  server.closeIdleConnections()
-}
+const shutdown = createShutdown({
+  server,
+  drain: () => {
+    console.log('kohako bff shutting down')
+    vrchatRoom.stop()
+    phoneRelay?.drain()
+  },
+  flush: [
+    () => deviceTrial?.flush(),
+    () => phoneRelay?.flush(),
+    () => talk?.flush(),
+    () => notifications?.flush(),
+    () => conversations?.owner.flush(),
+    () => conversations?.verifier.flush(),
+    // BOXP-1074: Even 専用の会話と台帳も保存を待ってから終える。
+    () => conversations?.evenai.flush(),
+    ...[...(conversations?.verifierModels.values() ?? [])].map((c) => () => c.flush()),
+    () => ledger?.flush(),
+  ],
+  // 保存の間に出た送信の控えまで書き出す。
+  flushLast: () => push?.flush(),
+  exit: () => process.exit(0),
+  onError: (message) => console.error(`kohako bff: ${message}`),
+})
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
