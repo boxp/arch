@@ -16,6 +16,6 @@
   },
   "dependencies": {
     "@ffmpeg/ffmpeg": "^0.13.0",
-    "@ffmpeg/util": "^0.12.2"
+    "@ffmpeg/util": "^0.13.0"
   }
 }
