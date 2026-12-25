@@ -600,6 +600,24 @@ it('Grok の共有の週間枠と動画の呼び出し回数を写し、取れ�
   expect(failed.up).toBe(false)
   expect(failed.window).toMatchObject({ usedPercent: 79 })
   expect(failed.note).toBe('動画専用の枠ではありません・最新の取得: CLIが枠の取得に未対応')
+  // ほかの提供元の状態・回数や、値が 0 の古い状態を Grok のものと取り違えない。注記は Grok の枠にだけ付く。
+  const mixed = parseQuota(
+    [
+      'ai_subscription_generated_timestamp_seconds 1',
+      'ai_subscription_source_up{provider="antigravity"} 0',
+      'ai_subscription_source_state{provider="antigravity",state="timeout"} 1',
+      'ai_subscription_source_up{provider="grok"} 0',
+      'ai_subscription_source_state{provider="grok",state="command_failed"} 0',
+      'ai_subscription_source_state{provider="grok",state="auth_required"} 1',
+      'ai_subscription_video_calls{provider="codex",limit="primary",name="primary",window="7d"} 5',
+      g('video_calls{} 3'),
+    ].join('\n'),
+    now,
+  )
+  const notes = Object.fromEntries(mixed.pools.map((p) => [p.id, p.note]))
+  expect(notes.grok_shared).toBe('動画専用の枠ではありません・この期間の動画ツール呼び出し 3回・最新の取得: 未ログイン')
+  expect(notes.antigravity_argon).toBe('最新の取得: CLI応答なし')
+  expect(notes.codex_shared).toBeUndefined()
 })
 // BOXP-766: 人形（現行仕様 Projects/kohako-home/model-dolls-home-spec.md）。
 const full = (id: string, assignee: string, extra: object = {}) => ({
