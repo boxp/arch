@@ -15,7 +15,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
-    "@mizchi/mutator": "0.5.10",
+    "@mizchi/mutator": "0.5.12",
     "@types/node": "26.6.12",
     "happy-dom": "21.0.4",
     "typescript": "7.1.2",
