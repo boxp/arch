@@ -46,10 +46,13 @@ export function relativeTime(s: string, now = Date.now()) {
   const hours = Math.ceil(ms / 3600000)
   return hours >= 24 ? `あと${Math.ceil(hours / 24)}日` : `あと${hours}時間`
 }
+/** 残り。分からない窓とリセットを過ぎた窓では出さない（BOXP-1415）。 */
+const remaining = (w: Window) =>
+  w.usedPercent === null || w.state === 'expired' ? '' : `・残り ${formatPercent(Math.max(0, 100 - w.usedPercent))}`
 export function formatPool(pool: Pool, now = Date.now()): string {
   const windows = pool.windows.map(
     (w) =>
-      `${w.label} ${formatPercent(w.usedPercent)}（${states[w.state] ?? '不明'}）${w.resetsAt ? `・リセット ${new Date(w.resetsAt).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}（${relativeTime(w.resetsAt, now)}）` : ''}${w.observedAt ? `・観測 ${time(w.observedAt)}` : ''}`,
+      `${w.label} ${formatPercent(w.usedPercent)}${remaining(w)}（${states[w.state] ?? '不明'}）${w.resetsAt ? `・リセット ${new Date(w.resetsAt).toLocaleString('ja-JP', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}（${relativeTime(w.resetsAt, now)}）` : ''}${w.observedAt ? `・観測 ${time(w.observedAt)}` : ''}`,
   )
   return [
     pool.label,
@@ -76,7 +79,7 @@ export function summaryLine(status: Status): string {
     const top = ws.reduce((a, b) => ((b.usedPercent as number) > (a.usedPercent as number) ? b : a))
     return `${formatPercent(top.usedPercent)}${['stale', 'expired'].includes(top.state) ? '（古い）' : top.state === 'freshness_unknown' ? '（時刻不明）' : ''}`
   }
-  return `Claude ${percent((id) => id === 'claude_shared')}・Codex ${percent((id) => id === 'codex_shared')}・Antigravity ${percent((id) => id.startsWith('antigravity_'))}・${status.tasks.state === 'ok' ? `進行中 ${status.tasks.inProgress.total}件${status.tasks.inProgress.complete ? '' : '以上'}` : '進行中 不明'}`
+  return `Claude ${percent((id) => id === 'claude_shared')}・Codex ${percent((id) => id === 'codex_shared')}・Antigravity ${percent((id) => id.startsWith('antigravity_'))}・Grok ${percent((id) => id === 'grok_shared')}・${status.tasks.state === 'ok' ? `進行中 ${status.tasks.inProgress.total}件${status.tasks.inProgress.complete ? '' : '以上'}` : '進行中 不明'}`
 }
 /** BFF は上流の取得失敗も HTTP 200 の unavailable で返すため、どちらかが取れていなければ再取得を間引く対象にする。 */
 export function upstreamUnavailable(status: Status): boolean {
@@ -137,6 +140,7 @@ export function taskBadgeOf(tasks?: Tasks) {
 /** ウィジェットの小さな帯に出す短い名前と、まとめて見出しを付ける群（BOXP-504 TD-02）。詳細では元の label を使う。 */
 export function miniLabelOf(pool: Pool): { group: string; name: string } {
   if (pool.id === 'claude_fable') return { group: '', name: 'Fable専用' }
+  if (pool.id === 'grok_shared') return { group: '', name: 'Grok共有' }
   if (pool.id.startsWith('antigravity_'))
     return { group: 'Antigravity', name: pool.label.replace(/^Antigravity\s*/, '') || pool.label }
   return { group: '', name: pool.label }

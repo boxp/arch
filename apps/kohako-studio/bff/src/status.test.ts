@@ -31,6 +31,7 @@ it('parses real exposition, absent present series, and fixed pools', () => {
     'antigravity_gemini',
     'antigravity_claude_gpt',
     'antigravity_argon',
+    'grok_shared',
     'localllm',
   ])
   expect(q.pools[0].windows[0].state).toBe('not_provided')
@@ -213,6 +214,14 @@ it('プールの定義（対象の担当・窓・提供状態）を固定の一�
       note: undefined,
     },
     {
+      id: 'grok_shared',
+      label: 'Grok共有（Build/動画/チャット）',
+      agents: [],
+      windows: [['grok_7d', '7日']],
+      state: undefined,
+      note: '動画専用の枠ではありません',
+    },
+    {
       id: 'localllm',
       label: 'ローカルLLM',
       agents: ['localllm'],
@@ -378,7 +387,7 @@ it('取得できない時は値の無い unavailable を返し、URL の無い�
     fetchedAt: new Date(now).toISOString(),
     generatedAt: null,
     fileAgeSeconds: null,
-    sourceUp: { claude: null, codex: null, antigravity: null },
+    sourceUp: { claude: null, codex: null, antigravity: null, grok: null },
     pools: parseQuota(metrics, now).pools.map((p) => ({
       ...p,
       windows: p.windows.map((w) => ({
@@ -547,6 +556,50 @@ it('Antigravity の群ごとの枠を写し、残量 0 は上限到達、取得�
     'unobserved',
     'unobserved',
   ])
+})
+// BOXP-1415: Grok（現行仕様 Projects/kohako-home/grok-subscription-usage-spec.md）。
+it('Grok の共有の週間枠と動画の呼び出し回数を写し、取れない値は不明のまま理由を添える', () => {
+  const sec = now / 1000
+  const labels = 'provider="grok",limit="weekly",name="grok_7d"'
+  const g = (rest: string) => `ai_subscription_${rest.replace('{}', `{${labels},window="7d"}`)}`
+  const source = (up: number, state: string) => [
+    `ai_subscription_source_up{provider="grok"} ${up}`,
+    `ai_subscription_source_state{provider="grok",state="${state}"} 1`,
+  ]
+  const base = [
+    `ai_subscription_window_present{${labels}} 1`,
+    g(`window_resets_at_seconds{} ${sec + 3600}`),
+    g(`window_observed_timestamp_seconds{} ${sec - 60}`),
+  ]
+  const read = (...lines: string[]) => {
+    const q = parseQuota(lines.join('\n'), now)
+    const pool = q.pools.find((p) => p.id === 'grok_shared')
+    return { up: q.sourceUp.grok, note: pool?.note, window: pool?.windows[0] }
+  }
+  const ok = read(...source(1, 'ok'), ...base, g('window_used_percent{} 79'), g('video_calls{} 29'))
+  expect(ok.up).toBe(true)
+  expect(ok.window).toEqual({
+    name: 'grok_7d',
+    label: '7日',
+    state: 'ok',
+    usedPercent: 79,
+    resetsAt: new Date(now + 3600_000).toISOString(),
+    observedAt: new Date(now - 60_000).toISOString(),
+    status: null,
+  })
+  expect(ok.note).toBe('動画専用の枠ではありません・この期間の動画ツール呼び出し 29回')
+  // 使用率が無い応答は 0% にしない。回数が無ければ書かない。本物の 0 は 0。
+  const unknown = read(...source(1, 'ok'), ...base)
+  expect(unknown.window).toMatchObject({ state: 'unobserved', usedPercent: null })
+  expect(unknown.note).toBe('動画専用の枠ではありません')
+  const zero = read(...source(1, 'ok'), ...base, g('window_used_percent{} 0'), g('video_calls{} 0'))
+  expect(zero.window).toMatchObject({ state: 'ok', usedPercent: 0 })
+  expect(zero.note).toContain('呼び出し 0回')
+  // 取得失敗: 前回の値は残し、理由を添える。
+  const failed = read(...source(0, 'unsupported_cli'), ...base, g('window_used_percent{} 79'))
+  expect(failed.up).toBe(false)
+  expect(failed.window).toMatchObject({ usedPercent: 79 })
+  expect(failed.note).toBe('動画専用の枠ではありません・最新の取得: CLIが枠の取得に未対応')
 })
 // BOXP-766: 人形（現行仕様 Projects/kohako-home/model-dolls-home-spec.md）。
 const full = (id: string, assignee: string, extra: object = {}) => ({

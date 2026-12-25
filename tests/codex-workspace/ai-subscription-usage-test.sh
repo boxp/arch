@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Inside codex-workspace these are set for the real CLIs; a test must never start them.
+unset CODEX_TASK_BOARD_ANTIGRAVITY_USAGE CODEX_TASK_BOARD_ANTIGRAVITY_BIN CODEX_TASK_BOARD_GROK_USAGE CODEX_TASK_BOARD_GROK_BIN CODEX_TASK_BOARD_GROK_USAGE_HOME
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 module="${repo}/docker/codex-workspace/task-board/ai_subscription_usage.bb"
 tmp="$(mktemp -d)"
@@ -405,6 +407,134 @@ CODEX_TASK_BOARD_ANTIGRAVITY_BIN="${tmp}/bin/agy" CODEX_TASK_BOARD_ANTIGRAVITY_U
 (let [root (str (System/getenv "TEST_AGY_ROOT") "-sync")]
   (assert (= "ok" (:last_state (ai-subscription-usage/maybe-refresh-antigravity! root true))))
   (assert (nil? (ai-subscription-usage/maybe-refresh-antigravity! root true))))'
+# BOXP-1415: Grok weekly usage (official CLI over ACP, fake binary here).
+# Expected values come from Projects/kohako-home/grok-subscription-usage-spec.
+cat >"${tmp}/bin/grok" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >"${GROK_HOME}/fake.args"
+env >"${GROK_HOME}/fake.env"
+: >"${GROK_HOME}/fake.in"
+mode="$(cat "${GROK_HOME}/fake.mode" 2>/dev/null || echo ok)"
+while IFS= read -r line; do
+  printf '%s\n' "${line}" >>"${GROK_HOME}/fake.in"
+  case "${line}" in
+    *'"initialize"'*)
+      echo '{"jsonrpc":"2.0","method":"_x.ai/mcp/servers_updated","params":{}}'
+      echo '{"jsonrpc":"2.0","id":1,"result":{"_meta":{"hostname":"SECRET_HOST"}}}' ;;
+    *'"_x.ai/billing"'*)
+      case "${mode}" in
+        ok) echo '{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":79.0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2030-03-15T00:00:00.500+00:00","end":"2030-03-22T00:00:00.500+00:00"},"prepaidBalance":{"val":0},"note":"SECRET_NOTE"},"subscription_tier":"SuperGrok"}}' ;;
+        auth) echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}' ;;
+        nomethod) echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}' ;;
+        garbage) echo '{"jsonrpc":"2.0","id":2,"result":{"config":"x"}}' ;;
+        hang) ;;
+        die) exit 3 ;;
+      esac ;;
+  esac
+done
+echo clean >"${GROK_HOME}/fake.exit"
+FAKE
+chmod +x "${tmp}/bin/grok"
+mkdir -p "${tmp}/grok-home/sessions/dir/s1" "${tmp}/grok-home/sessions/dir/s2"
+cat >"${tmp}/grok-home/sessions/dir/s1/events.jsonl" <<'JSON'
+{"ts":"2030-03-14T23:59:59Z","type":"tool_completed","tool_name":"image_to_video","outcome":"success"}
+{"ts":"2030-03-15T01:00:00Z","type":"tool_started","tool_name":"image_to_video"}
+{"ts":"2030-03-15T01:01:00Z","type":"tool_completed","tool_name":"image_to_video","outcome":"success"}
+{"ts":"2030-03-15T01:02:00Z","type":"tool_completed","tool_name":"image_gen","outcome":"success"}
+not json "tool_completed"
+JSON
+cat >"${tmp}/grok-home/sessions/dir/s2/events.jsonl" <<'JSON'
+{"ts":"2030-03-16T01:01:00Z","type":"tool_completed","tool_name":"reference_to_video","outcome":"error"}
+JSON
+touch -d 2030-03-16T02:00:00Z "${tmp}"/grok-home/sessions/dir/*/events.jsonl
+export TEST_GROK="${tmp}/bin/grok" TEST_GROK_HOME="${tmp}/grok-home" TEST_GROK_ROOT="${tmp}/grok-root"
+XAI_API_KEY=SECRET_KEY bb -e '
+(load-file (System/getenv "TEST_MODULE"))
+(require (quote [clojure.string :as str]) (quote [babashka.fs :as fs]))
+(let [root (System/getenv "TEST_GROK_ROOT") bin (System/getenv "TEST_GROK") home (System/getenv "TEST_GROK_HOME")
+      ;; 2030-03-17T17:46:40Z, inside the fake week.
+      now 1900000000 start 1899763200 end 1900368000
+      f #(slurp (str home "/fake." %))
+      mode! #(spit (str home "/fake.mode") %)
+      call #(ai-subscription-usage/call-grok-usage bin home 20000)
+      refresh! (fn [t] (ai-subscription-usage/refresh-grok! root t call home))
+      prom #(ai-subscription-usage/prom-text root "/nonexistent" %)
+      has? (fn [out part] (assert (str/includes? out part) part))
+      lacks? (fn [out part] (assert (not (str/includes? out part)) part))
+      w "{provider=\"grok\",limit=\"weekly\",name=\"grok_7d\",window=\"7d\""
+      clean ai-subscription-usage/clean-grok-usage
+      answer (fn [config] {:config (merge {:creditUsagePercent 79.0 :currentPeriod {:type "USAGE_PERIOD_TYPE_WEEKLY" :start "2030-03-15T00:00:00Z" :end "2030-03-22T00:00:00Z"}} config)})]
+  ;; Not opted in: no call. Never observed: unknown, not 0%.
+  (assert (nil? (ai-subscription-usage/maybe-refresh-grok! root true)))
+  (assert (not (fs/exists? (str home "/fake.args"))))
+  (let [out (prom now)]
+    (has? out "ai_subscription_source_up{provider=\"grok\"} 0")
+    (has? out "ai_subscription_source_state{provider=\"grok\",state=\"no_snapshot\"} 1")
+    (lacks? out "provider=\"grok\",limit="))
+  ;; Success: only initialize and billing are sent, no key in the environment.
+  (assert (= "ok" (:last_state (refresh! now))))
+  (assert (= "agent --no-leader stdio" (str/trim (f "args"))))
+  (assert (= ["initialize" "_x.ai/billing"] (map #(:method (cheshire.core/parse-string % true)) (str/split-lines (f "in")))))
+  (assert (not (str/includes? (f "env") "SECRET")))
+  (assert (= "clean" (str/trim (f "exit"))) "the CLI must see end of input, not a kill")
+  (let [raw (slurp (str root "/ai-ops/subscription/grok.json")) out (prom now)]
+    (assert (not (str/includes? raw "SECRET")) raw)
+    (has? out "ai_subscription_source_up{provider=\"grok\"} 1")
+    (has? out (str "ai_subscription_window_present{provider=\"grok\",limit=\"weekly\",name=\"grok_7d\"} 1"))
+    (has? out (str "ai_subscription_window_used_percent" w "} 79"))
+    (has? out (str "ai_subscription_window_resets_at_seconds" w "} " end))
+    (has? out (str "ai_subscription_window_duration_seconds" w "} 604800"))
+    (has? out (str "ai_subscription_window_observed_timestamp_seconds" w "} " now))
+    (lacks? out (str "ai_subscription_window_status" w))
+    ;; Calls inside this week only; both outcomes count, image_gen does not.
+    (has? out (str "ai_subscription_video_calls" w "} 2"))
+    (has? out "ai_subscription_plan_info{provider=\"grok\",plan=\"supergrok\"} 1"))
+  ;; After the reset nothing from the old week is shown as current.
+  (let [out (prom (inc end))]
+    (has? out (str "ai_subscription_window_expired" w "} 1"))
+    (lacks? out (str "ai_subscription_window_used_percent" w))
+    (lacks? out "ai_subscription_video_calls{"))
+  ;; Throttled.
+  (assert (nil? (ai-subscription-usage/refresh-grok! root (+ now 60) (fn [] (throw (ex-info "called" {}))) home)))
+  ;; Failures keep the last value with its own time and say why.
+  (doseq [[i m state] [[1 "auth" "auth_required"] [2 "nomethod" "unsupported_cli"] [3 "garbage" "invalid_output"] [4 "die" "command_failed"]]]
+    (mode! m)
+    (let [t (+ now (* i 700)) data (refresh! t) out (prom t)]
+      (assert (= [state now] [(:last_state data) (:observed_at data)]) [m data])
+      (has? out "ai_subscription_source_up{provider=\"grok\"} 0")
+      (has? out (str "ai_subscription_source_state{provider=\"grok\",state=\"" state "\"} 1"))
+      (has? out (str "ai_subscription_window_used_percent" w "} 79"))
+      (has? out (str "ai_subscription_window_observed_timestamp_seconds" w "} " now))))
+  (mode! "hang")
+  (assert (= {:timeout true} (ai-subscription-usage/call-grok-usage bin home 1500)))
+  (assert (= {:missing true} (ai-subscription-usage/call-grok-usage "/nonexistent/grok" home 1000)))
+  (assert (= "auth_required" (:state (ai-subscription-usage/grok-classify (ai-subscription-usage/call-grok-usage bin "/nonexistent/home" 1000)))))
+  ;; Percent rules: real 0 stays 0, missing/odd is unknown, over 100 is 100.
+  (let [used #(get-in (clean (answer {:creditUsagePercent %})) [:buckets "weekly" :used])]
+    (assert (= [0.0 100.0 100.0] (mapv (comp double used) [0.0 100.0 104.2])))
+    (assert (= [nil nil nil] (mapv used [nil "79" -1])))
+    (assert (= end (get-in (clean (answer {:creditUsagePercent nil})) [:buckets "weekly" :resetsAt]))))
+  (assert (nil? (clean {:config {}})))
+  (assert (nil? (clean {:config {:creditUsagePercent 5}})))
+  (let [other (clean (answer {:currentPeriod {:type "USAGE_PERIOD_TYPE_MONTHLY" :start "2030-03-01T00:00:00Z" :end "2030-04-01T00:00:00Z"}}))]
+    (assert (= {"monthly" "unknown"} (update-vals (:buckets other) :window))))
+  ;; Unknown percent is absent from the output, exhausted is marked.
+  (let [show (fn [pct] (let [r (str root "-" pct)]
+                         (ai-subscription-usage/refresh-grok! r now (fn [] {:result (answer {:creditUsagePercent pct})}) "/nonexistent/home")
+                         (ai-subscription-usage/prom-text r "/nonexistent" now)))]
+    (let [out (show nil)]
+      (has? out (str "ai_subscription_window_resets_at_seconds" w "} " end))
+      (lacks? out (str "ai_subscription_window_used_percent" w))
+      ;; No session records: the count is unknown, not 0.
+      (lacks? out "ai_subscription_video_calls{"))
+    (has? (show 0.0) (str "ai_subscription_window_used_percent" w "} 0"))
+    (has? (show 100.0) (str "ai_subscription_window_status" w ",status=\"rejected\"} 1")))
+  (assert (= 0 (ai-subscription-usage/grok-video-calls home end (+ end 604800))))
+  (spit (str root "/ai-ops/subscription/grok.json") "{")
+  (has? (prom now) "ai_subscription_source_state{provider=\"grok\",state=\"parse_error\"} 1")
+  (mode! "ok"))
+'
 cat >"${tmp}/bin/claude" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -415,12 +545,13 @@ fi
 printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"},"session_id":"SECRET_SESSION"}' '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}' '{"type":"result","result":"TASK_BOARD_RESULT: done"}'
 FAKE
 chmod +x "${tmp}/bin/claude"
-CODEX_TASK_BOARD_ANTIGRAVITY_USAGE=true CODEX_TASK_BOARD_ANTIGRAVITY_BIN="${tmp}/bin/agy" PATH="${tmp}/bin:${PATH}" TASK_BOARD_DELEGATION_HELPER="${repo}/docker/codex-workspace/task-board/delegate.py" CODEX_TASK_BOARD_CLAUDE_BIN="${tmp}/bin/claude" CODEX_TASK_BOARD_VAULT="${tmp}/vault" CODEX_TASK_BOARD_ROOT="${tmp}/runner-state" \
+CODEX_TASK_BOARD_ANTIGRAVITY_USAGE=true CODEX_TASK_BOARD_ANTIGRAVITY_BIN="${tmp}/bin/agy" CODEX_TASK_BOARD_GROK_USAGE=true CODEX_TASK_BOARD_GROK_BIN="${tmp}/bin/grok" CODEX_TASK_BOARD_GROK_USAGE_HOME="${tmp}/grok-home" PATH="${tmp}/bin:${PATH}" TASK_BOARD_DELEGATION_HELPER="${repo}/docker/codex-workspace/task-board/delegate.py" CODEX_TASK_BOARD_CLAUDE_BIN="${tmp}/bin/claude" CODEX_TASK_BOARD_VAULT="${tmp}/vault" CODEX_TASK_BOARD_ROOT="${tmp}/runner-state" \
   bb "${repo}/docker/codex-workspace/task-board/task_board_runner.bb" tick >/dev/null
 message="$(find "${tmp}/runner-state/runs/BOXP-149" -name last-message.md -print -quit)"
 [[ "$(cat "${message}")" == 'TASK_BOARD_RESULT: done' ]]
 [[ -f "${tmp}/runner-state/ai-ops/subscription/claude.json" ]]
 grep -q '"last_state":"ok"' "${tmp}/runner-state/ai-ops/subscription/antigravity.json"
 grep -q '^ai_subscription_source_up{provider="antigravity"} 1$' "${tmp}/runner-state/ai-ops/subscription-usage.prom"
+grep -q '^ai_subscription_source_up{provider="grok"} 1$' "${tmp}/runner-state/ai-ops/subscription-usage.prom"
 grep -q '^status: done$' "${tmp}/vault/Tickets/BOXP-149.md"
 echo 'ai-subscription-usage tests passed'

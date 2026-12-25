@@ -79,15 +79,24 @@ const definitions = [
     note: 'Claude CLIの枠とは別',
   },
   { id: 'antigravity_argon', label: 'Antigravity Argon', agents: [], windows: [['argon_7d', '7日']] },
+  // BOXP-1415: SuperGrok の週間枠。Chat・動画・Build・Voice で 1 本を共有する。
+  {
+    id: 'grok_shared',
+    label: 'Grok共有（Build/動画/チャット）',
+    agents: [],
+    windows: [['grok_7d', '7日']],
+    note: '動画専用の枠ではありません',
+  },
   { id: 'localllm', label: 'ローカルLLM', agents: ['localllm'], windows: [], state: 'not_applicable' as const },
 ]
-const antigravityFailure: Record<string, string> = {
+const sourceFailure: Record<string, string> = {
   no_snapshot: '未観測',
   parse_error: '集計データの読み取り失敗',
   not_installed: 'CLI未導入',
   timeout: 'CLI応答なし',
   auth_required: '未ログイン',
   unsupported_auth: 'API鍵接続のため枠なし',
+  unsupported_cli: 'CLIが枠の取得に未対応',
   command_failed: 'CLI失敗',
   invalid_output: '応答の読み取り失敗',
 }
@@ -107,7 +116,7 @@ const pools = (state: WindowState): Pool[] =>
 const iso = (n: number | undefined) =>
   n !== undefined && Number.isFinite(n) && Math.abs(n) <= 8640000000000 / 1000 ? new Date(n * 1000).toISOString() : null
 const labelsAllowed: Record<string, string[]> = {
-  provider: ['claude', 'codex', 'antigravity'],
+  provider: ['claude', 'codex', 'antigravity', 'grok'],
   limit: [
     'five_hour',
     'seven_day',
@@ -118,6 +127,7 @@ const labelsAllowed: Record<string, string[]> = {
     '3p_5h',
     '3p_weekly',
     'gemini_argon_wtu_weekly',
+    'weekly',
   ],
   name: [
     'shared_5h',
@@ -129,10 +139,11 @@ const labelsAllowed: Record<string, string[]> = {
     'claude_gpt_5h',
     'claude_gpt_7d',
     'argon_7d',
+    'grok_7d',
   ],
   window: ['5h', '7d'],
   status: ['allowed', 'allowed_warning', 'rejected'],
-  state: ['ok', ...Object.keys(antigravityFailure)],
+  state: ['ok', ...Object.keys(sourceFailure)],
 }
 type Sample = { metric: string; labels: Record<string, string>; value: number }
 function parseMetrics(text: string): Sample[] {
@@ -179,6 +190,7 @@ export function parseQuota(text: string, now: number) {
     claude_gpt_5h: ['antigravity', '3p_5h'],
     claude_gpt_7d: ['antigravity', '3p_weekly'],
     argon_7d: ['antigravity', 'gemini_argon_wtu_weekly'],
+    grok_7d: ['grok', 'weekly'],
   }
   for (const pool of result)
     for (const w of pool.windows) {
@@ -224,21 +236,27 @@ export function parseQuota(text: string, now: number) {
     const n = get('source_up', { provider })
     return n === undefined ? null : n === 1
   }
-  // 最新の取得が失敗した Antigravity は、前回の観測を残したまま理由を添える（0% や無制限とは読まない）。
-  const agyState = samples.find(
-    (s) => s.metric === 'ai_subscription_source_state' && s.labels.provider === 'antigravity' && s.value === 1,
-  )?.labels.state
-  if (up('antigravity') === false) {
-    const reason = `最新の取得: ${(agyState && antigravityFailure[agyState]) ?? '不明'}`
+  const addNote = (prefix: string, text: string) => {
     for (const pool of result)
-      if (pool.id.startsWith('antigravity_')) pool.note = pool.note ? `${pool.note}・${reason}` : reason
+      if (pool.id.startsWith(prefix)) pool.note = pool.note ? `${pool.note}・${text}` : text
+  }
+  // 動画ごとの消費は取れないので、実測できる呼び出し回数だけを添える（無ければ書かない）。
+  const videoCalls = get('video_calls', { provider: 'grok', name: 'grok_7d' })
+  if (videoCalls !== undefined) addNote('grok_', `この期間の動画ツール呼び出し ${videoCalls}回`)
+  // 最新の取得が失敗した提供元は、前回の観測を残したまま理由を添える（0% や無制限とは読まない）。
+  for (const provider of ['antigravity', 'grok']) {
+    if (up(provider) !== false) continue
+    const state = samples.find(
+      (s) => s.metric === 'ai_subscription_source_state' && s.labels.provider === provider && s.value === 1,
+    )?.labels.state
+    addNote(`${provider}_`, `最新の取得: ${(state && sourceFailure[state]) ?? '不明'}`)
   }
   return {
     state: 'ok' as const,
     fetchedAt: new Date(now).toISOString(),
     generatedAt: iso(get('generated_timestamp_seconds')),
     fileAgeSeconds: get('metrics_file_age_seconds') ?? null,
-    sourceUp: { claude: up('claude'), codex: up('codex'), antigravity: up('antigravity') },
+    sourceUp: { claude: up('claude'), codex: up('codex'), antigravity: up('antigravity'), grok: up('grok') },
     pools: result,
   }
 }
@@ -336,7 +354,7 @@ const unavailableQuota = (now: number) => ({
   fetchedAt: new Date(now).toISOString(),
   generatedAt: null,
   fileAgeSeconds: null,
-  sourceUp: { claude: null, codex: null, antigravity: null },
+  sourceUp: { claude: null, codex: null, antigravity: null, grok: null },
   pools: pools('unavailable'),
 })
 const unavailableBoard = (now: number) => ({

@@ -366,6 +366,9 @@
           ;; CLI call per interval, in the background unless sync?).
           (try ((resolve 'ai-subscription-usage/maybe-refresh-antigravity!) (root) sync?)
                (catch Exception e (log! (str "antigravity usage refresh failed: " (.getMessage e)))))
+          ;; BOXP-1415: opt-in Grok weekly allowance refresh, same rules.
+          (try ((resolve 'ai-subscription-usage/maybe-refresh-grok!) (root) sync?)
+               (catch Exception e (log! (str "grok usage refresh failed: " (.getMessage e)))))
           ((resolve 'ai-subscription-usage/write-metrics!) (root)))
         (catch Exception e (log! (str "subscription metrics write failed: " (.getMessage e)))))
       (try

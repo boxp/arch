@@ -258,9 +258,9 @@
    "3p_weekly" "claude_gpt_7d"
    "gemini_argon_wtu_weekly" "argon_7d"})
 
-(def antigravity-states
+(def cli-usage-states
   #{"ok" "no_snapshot" "parse_error" "not_installed" "timeout" "auth_required"
-    "unsupported_auth" "command_failed" "invalid_output"})
+    "unsupported_auth" "unsupported_cli" "command_failed" "invalid_output"})
 
 (def max-antigravity-buckets 20)
 
@@ -293,13 +293,14 @@
 
 (defn antigravity-snapshot-path [root] (fs/path root "ai-ops/subscription/antigravity.json"))
 
-(defn antigravity-snapshot [root]
-  (let [path (antigravity-snapshot-path root)]
-    (if-not (fs/exists? path) {:state "no_snapshot"}
-      (try (let [v (json/parse-string (slurp (str path)) true)]
-             (if (and (map? v) (contains? antigravity-states (:last_state v)))
-               {:state "ok" :data v} {:state "parse_error"}))
-           (catch Exception _ {:state "parse_error"})))))
+(defn cli-usage-snapshot
+  "Snapshot written by an official-CLI usage call (antigravity.json, grok.json)."
+  [path]
+  (if-not (fs/exists? path) {:state "no_snapshot"}
+    (try (let [v (json/parse-string (slurp (str path)) true)]
+           (if (and (map? v) (contains? cli-usage-states (:last_state v)))
+             {:state "ok" :data v} {:state "parse_error"}))
+         (catch Exception _ {:state "parse_error"}))))
 
 (defn antigravity-classify
   "State and buckets for one CLI call result {:exit :out} (or {:timeout true}
@@ -318,15 +319,17 @@
                 (and (= 0 exit) (not (map? payload))) {:state "invalid_output"}
                 :else {:state "command_failed"}))))
 
-(defn merge-antigravity-snapshot
+(defn merge-cli-usage-snapshot
   "A failed call keeps the last good buckets with their own observation time, so
   they go stale instead of disappearing; last_state tells why nothing newer came."
   [prior result attempt-s]
   (if (= "ok" (:state result))
-    {:last_attempt_at attempt-s :last_state "ok" :observed_at attempt-s :buckets (:buckets result)}
+    (cond-> {:last_attempt_at attempt-s :last_state "ok" :observed_at attempt-s :buckets (:buckets result)}
+      (:plan result) (assoc :plan (:plan result)))
     (cond-> {:last_attempt_at attempt-s :last_state (:state result)}
       (number? (:observed_at prior)) (assoc :observed_at (:observed_at prior))
-      (map? (:buckets prior)) (assoc :buckets (:buckets prior)))))
+      (map? (:buckets prior)) (assoc :buckets (:buckets prior))
+      (:plan prior) (assoc :plan (:plan prior)))))
 
 (defn antigravity-bin [] (let [b (System/getenv "CODEX_TASK_BOARD_ANTIGRAVITY_BIN")] (if (str/blank? b) "agy" b)))
 
@@ -349,34 +352,39 @@
 (defn antigravity-interval-s []
   (or (some-> (System/getenv "CODEX_TASK_BOARD_ANTIGRAVITY_USAGE_INTERVAL_SECONDS") parse-long (max 300)) 600))
 
-(defn claim-antigravity-refresh!
+(defn claim-cli-usage-refresh!
   "Under the snapshot file lock, record an attempt time when the last one is at
   least interval-s old. Returns the prior snapshot data (or {}) when claimed, so
   several runner processes start at most one call per interval."
-  [root now-s interval-s]
-  (let [path (antigravity-snapshot-path root)]
-    (with-snapshot-file-lock path
-      (fn []
-        (let [existing (antigravity-snapshot root)
-              prior (if (= "ok" (:state existing)) (:data existing) {})]
-          (when (or (not (number? (:last_attempt_at prior))) (>= (- now-s (:last_attempt_at prior)) interval-s)
-                    (> (:last_attempt_at prior) now-s))
-            (atomic-write! path (json/generate-string (assoc (merge {:last_state "no_snapshot"} prior) :last_attempt_at now-s)))
-            prior))))))
+  [path now-s interval-s]
+  (with-snapshot-file-lock path
+    (fn []
+      (let [existing (cli-usage-snapshot path)
+            prior (if (= "ok" (:state existing)) (:data existing) {})]
+        (when (or (not (number? (:last_attempt_at prior))) (>= (- now-s (:last_attempt_at prior)) interval-s)
+                  (> (:last_attempt_at prior) now-s))
+          (atomic-write! path (json/generate-string (assoc (merge {:last_state "no_snapshot"} prior) :last_attempt_at now-s)))
+          prior)))))
+
+(defn refresh-cli-usage!
+  "One refresh when due: claim the attempt, read (a function giving {:state ..
+  :buckets ..}), merge. Returns the written snapshot data, or nil when not due."
+  [path now-s interval-s read]
+  (when-let [prior (claim-cli-usage-refresh! path now-s interval-s)]
+    (let [result (try (read) (catch Exception _ {:state "command_failed"}))]
+      (with-snapshot-file-lock path
+        (fn []
+          (let [merged (merge-cli-usage-snapshot prior result now-s)]
+            (atomic-write! path (json/generate-string merged))
+            merged))))))
 
 (defn refresh-antigravity!
   "One refresh when due. Returns the written snapshot data, or nil when not due."
   ([root] (refresh-antigravity! root (quot (System/currentTimeMillis) 1000)
                                 (fn [] (call-antigravity-usage (antigravity-bin) 90000))))
   ([root now-s call]
-   (when-let [prior (claim-antigravity-refresh! root now-s (antigravity-interval-s))]
-     (let [result (try (antigravity-classify (call)) (catch Exception _ {:state "command_failed"}))
-           path (antigravity-snapshot-path root)]
-       (with-snapshot-file-lock path
-         (fn []
-           (let [merged (merge-antigravity-snapshot prior result now-s)]
-             (atomic-write! path (json/generate-string merged))
-             merged)))))))
+   (refresh-cli-usage! (antigravity-snapshot-path root) now-s (antigravity-interval-s)
+                       #(antigravity-classify (call)))))
 
 (defn maybe-refresh-antigravity!
   "Called from the runner's metrics tick. Opt-in with
@@ -391,12 +399,141 @@
                      (catch Exception _ nil)
                      (finally (reset! antigravity-refresh-running false))))))))
 
+;; BOXP-1415: weekly SuperGrok allowance (spec: Projects/kohako-home/grok-subscription-usage-spec).
+;; `grok usage` cannot print the plan's limit on this route, so the runner starts
+;; the official CLI's agent mode and sends only `initialize` and its own billing
+;; request: no session, no prompt, no generation. The login files are never read
+;; and API-key variables are not passed on. The allowance is one pool shared by
+;; Grok's chat, video, Build and voice; it is not a video quota.
+
+(defn grok-snapshot-path [root] (fs/path root "ai-ops/subscription/grok.json"))
+(defn grok-bin [] (let [b (System/getenv "CODEX_TASK_BOARD_GROK_BIN")] (if (str/blank? b) "/usr/bin/grok" b)))
+(defn grok-home []
+  (let [h (System/getenv "CODEX_TASK_BOARD_GROK_USAGE_HOME")]
+    (if (str/blank? h) (str (fs/path (System/getProperty "user.home") ".grok-video")) h)))
+(defn grok-interval-s []
+  (or (some-> (System/getenv "CODEX_TASK_BOARD_GROK_USAGE_INTERVAL_SECONDS") parse-long (max 300)) 600))
+
+(defn- offset-epoch-s [s]
+  (try (when (string? s) (.toEpochSecond (java.time.OffsetDateTime/parse s))) (catch Exception _ nil)))
+
+(defn clean-grok-usage
+  "{:buckets {limit {...}} :plan ..} of a billing answer, or nil when it names no
+  period. A missing or odd percentage stays absent (unknown), never 0."
+  [result]
+  (let [config (:config result)
+        period (when (map? config) (:currentPeriod config))
+        kind (when (and (map? period) (string? (:type period)))
+               (enum-value (str/lower-case (str/replace (:type period) #"^USAGE_PERIOD_TYPE_" "")) nil))]
+    (when kind
+      (let [used (:creditUsagePercent config)
+            start (offset-epoch-s (:start period)) end (offset-epoch-s (:end period))
+            plan (when (string? (:subscription_tier result))
+                   (enum-value (str/lower-case (:subscription_tier result)) nil))]
+        (cond-> {:buckets {kind (cond-> {:window (if (= "weekly" kind) "7d" "unknown")}
+                                  (and (number? used) (>= used 0)) (assoc :used (min used 100))
+                                  start (assoc :startsAt start)
+                                  end (assoc :resetsAt end))}}
+          plan (assoc :plan plan))))))
+
+(defn call-grok-usage
+  "Ask the official CLI once. Returns {:result ..}, {:error ..}, {:timeout true},
+  {:missing true}, {:no-login true} or {} when the CLI ended without an answer.
+  The CLI is ended by closing its input, so that a login renewal it is writing is
+  not cut off; it is killed only when it does not leave by itself."
+  [bin home timeout-ms]
+  (cond
+    (not (fs/which bin)) {:missing true}
+    (not (fs/directory? home)) {:no-login true}
+    :else
+    (let [proc (p/process [bin "agent" "--no-leader" "stdio"]
+                          {:dir home :err :discard
+                           :env {"HOME" (str home) "GROK_HOME" (str home) "PATH" (or (System/getenv "PATH") "/usr/bin:/bin")
+                                 "GROK_TELEMETRY_ENABLED" "false"}})
+          in (io/writer (:in proc))
+          out (io/reader (:out proc))
+          ask (fn [id method params]
+                (.write in (str (json/generate-string {:jsonrpc "2.0" :id id :method method :params params}) "\n"))
+                (.flush in)
+                (loop []
+                  (when-let [line (.readLine out)]
+                    (let [m (try (json/parse-string line true) (catch Exception _ nil))]
+                      (if (and (map? m) (= id (:id m)) (not (:method m)))
+                        (select-keys m [:result :error])
+                        (recur))))))
+          answer (future (try (let [init (ask 1 "initialize" {:protocolVersion 1 :clientCapabilities {}})]
+                                (if (:result init) (or (ask 2 "_x.ai/billing" {}) {}) (or init {})))
+                              (catch Exception _ {})))
+          result (deref answer timeout-ms {:timeout true})]
+      (try (.close in) (catch Exception _ nil))
+      (when (= ::running (deref proc 5000 ::running)) (p/destroy-tree proc))
+      result)))
+
+(defn grok-classify [{:keys [result error timeout missing no-login]}]
+  (cond missing {:state "not_installed"}
+        no-login {:state "auth_required"}
+        timeout {:state "timeout"}
+        error {:state (cond (= -32601 (:code error)) "unsupported_cli"
+                            (re-find #"(?i)authenticat|sign.?in|log.?in|unauthori[sz]ed" (str (:message error))) "auth_required"
+                            :else "command_failed")}
+        result (if-let [clean (clean-grok-usage result)] (assoc clean :state "ok") {:state "invalid_output"})
+        :else {:state "command_failed"}))
+
+(defn grok-video-calls
+  "Finished video tool calls recorded by this login in [start-s, end-s), or nil
+  when there are no session records to read. Only the event type, tool name and
+  time are used. The CLI's outcome is ignored: it says error even for videos that
+  were made and stored, so this is a number of calls, not of successes."
+  [home start-s end-s]
+  (let [sessions (fs/path home "sessions")]
+    (when (and start-s end-s (fs/directory? sessions))
+      (->> (fs/glob sessions "*/*/events.jsonl")
+           (filter #(>= (quot (.toMillis (fs/last-modified-time %)) 1000) start-s))
+           (map (fn [file]
+                  (with-open [r (io/reader (str file))]
+                    (count (filter (fn [line]
+                                     (when (str/includes? line "\"tool_completed\"")
+                                       (let [e (try (json/parse-string line true) (catch Exception _ nil))
+                                             t (iso-epoch-s (:ts e))]
+                                         (and (= "tool_completed" (:type e))
+                                              (re-matches #"[a-z0-9_]+_to_video" (str (:tool_name e)))
+                                              t (<= start-s t) (< t end-s)))))
+                                   (line-seq r))))))
+           (reduce + 0)))))
+
+(defn- with-grok-video-calls [{:keys [buckets] :as usage} home]
+  (let [{:keys [startsAt resetsAt]} (get buckets "weekly")
+        n (try (grok-video-calls home startsAt resetsAt) (catch Exception _ nil))]
+    (cond-> usage n (assoc-in [:buckets "weekly" :video_calls] n))))
+
+(defn refresh-grok!
+  ([root] (let [home (grok-home)]
+            (refresh-grok! root (quot (System/currentTimeMillis) 1000)
+                           #(call-grok-usage (grok-bin) home 60000) home)))
+  ([root now-s call home]
+   (refresh-cli-usage! (grok-snapshot-path root) now-s (grok-interval-s)
+                       #(with-grok-video-calls (grok-classify (call)) home))))
+
+(def grok-refresh-running (atom false))
+
+(defn maybe-refresh-grok!
+  "Like maybe-refresh-antigravity!, opt-in with CODEX_TASK_BOARD_GROK_USAGE=true."
+  [root sync?]
+  (when (= "true" (System/getenv "CODEX_TASK_BOARD_GROK_USAGE"))
+    (if sync?
+      (refresh-grok! root)
+      (when (compare-and-set! grok-refresh-running false true)
+        (future (try (refresh-grok! root)
+                     (catch Exception _ nil)
+                     (finally (reset! grok-refresh-running false))))))))
+
 (defn window-name [provider limit]
   (case provider
     "claude" (get {"five_hour" "shared_5h" "seven_day" "shared_7d"
                    "seven_day_overage_included" "fable_7d" "seven_day_opus" "opus_7d"
                    "seven_day_sonnet" "sonnet_7d"} limit limit)
     "antigravity" (get antigravity-known-limits limit limit)
+    "grok" (if (= "weekly" limit) "grok_7d" (str "grok_" limit))
     limit))
 
 (defn prom-text [root codex-home now-s]
@@ -467,7 +604,7 @@
     ;; succeeded; source_state names why not (not_installed, auth_required,
     ;; timeout, ...). The last good buckets stay with their own observation
     ;; time so they go stale rather than read as 0% or unlimited.
-    (let [agy (antigravity-snapshot root)
+    (let [agy (cli-usage-snapshot (antigravity-snapshot-path root))
           data (:data agy)
           state (if (= "ok" (:state agy)) (:last_state data) (:state agy))
           labels [[:provider "antigravity"]]]
@@ -489,6 +626,30 @@
                      ;; The CLI reports no status; nothing left is the only case it implies.
                      (when (and remaining (zero? remaining)) "rejected")
                      (:observed_at data))))))
+    ;; BOXP-1415: Grok, same contract as Antigravity.
+    (let [grok (cli-usage-snapshot (grok-snapshot-path root))
+          data (:data grok)
+          state (if (= "ok" (:state grok)) (:last_state data) (:state grok))
+          labels [[:provider "grok"]]]
+      (emit "ai_subscription_source_up" labels (if (= "ok" state) 1 0))
+      (emit "ai_subscription_source_state" (conj labels [:state state]) 1)
+      (when (number? (:observed_at data)) (emit "ai_subscription_observed_timestamp_seconds" labels (:observed_at data)))
+      (when (number? (:last_attempt_at data)) (emit "ai_subscription_attempt_timestamp_seconds" labels (:last_attempt_at data)))
+      (when (:plan data) (emit "ai_subscription_plan_info" (conj labels [:plan (enum-value (:plan data) "other")]) 1))
+      (when-let [buckets (when (map? (:buckets data)) (:buckets data))]
+        (doseq [limit (distinct (cons "weekly" (map name (keys buckets)))) :when (enum-value limit nil)]
+          (emit "ai_subscription_window_present" (conj labels [:limit limit] [:name (window-name "grok" limit)])
+                (if (contains? buckets (keyword limit)) 1 0)))
+        (doseq [[k v] buckets :let [limit (name k)] :when (and (map? v) (enum-value limit nil))]
+          (let [window (get #{"7d"} (:window v) "unknown")
+                {:keys [used startsAt resetsAt video_calls]} v]
+            (window! "grok" limit window used resetsAt
+                     (when (and (number? startsAt) (number? resetsAt)) (- resetsAt startsAt))
+                     ;; The CLI reports no status; nothing left is the only case it implies.
+                     (when (and (number? used) (>= used 100)) "rejected")
+                     (:observed_at data))
+            (when (and (number? video_calls) (number? resetsAt) (> resetsAt now-s))
+              (emit "ai_subscription_video_calls" (conj labels [:limit limit] [:name (window-name "grok" limit)] [:window window]) video_calls))))))
     (let [metrics (distinct (map #(first (str/split % #"[ {]")) @lines))]
       (str (str/join "\n" (mapcat (fn [m] (concat [(str "# HELP " m " AI subscription " (subs m 16) ".") (str "# TYPE " m " gauge")] (filter #(str/starts-with? % (str m (if (str/includes? % "{") "{" " "))) @lines))) metrics)) "\n"))))
 
