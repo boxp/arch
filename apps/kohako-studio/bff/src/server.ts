@@ -31,7 +31,15 @@ import { createVoiceLab, VOICE_G_SHA256 } from './voice-lab.js'
 import { createLocationStore, fileText } from './location-share.js'
 import { createBoardSummary, createG2Reference, createSharedContext } from './g2-context.js'
 const config = readConfig(process.env)
-const jwks = createJwksProvider({ url: `${config.team}/cdn-cgi/access/certs`, fetch, now: Date.now })
+const jwks = createJwksProvider({
+  url: `${config.team}/cdn-cgi/access/certs`,
+  fetch,
+  now: Date.now,
+  onError: (reason) => console.warn(`access keys refresh failed: ${reason}`),
+})
+// BOXP-1422: 控えの期限（10 分）が来る前に裏で取り直す。
+void jwks.maintain()
+setInterval(() => void jwks.maintain(), 10_000).unref()
 const authenticate = createAuth({
   jwks,
   issuer: config.team,
