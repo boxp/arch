@@ -124,6 +124,29 @@ it('最後に書き出すものは、ほかの書き出しが（失敗も含め�
   expect(order).toEqual(['store', 'last'])
 })
 
+it('ほかの書き出しが終わらなくても、最後に書き出すものを書き出してから終わる', async () => {
+  const s = await setup((_req, res) => void res.end(), {
+    flushMs: 50,
+    flush: [() => new Promise(() => {})],
+    flushLast: async () => {
+      await new Promise((r) => setTimeout(r, 30))
+      s.log.push('last')
+    },
+  })
+  s.shutdown()
+  await vi.waitFor(() => expect(s.exit).toHaveBeenCalledTimes(1))
+  expect(s.log).toEqual(['drain', 'flush timed out during shutdown', 'last', 'exit'])
+})
+
+it('最後に書き出すものが終わらない時も、上限で打ち切って終わる', async () => {
+  const s = await setup((_req, res) => void res.end(), {
+    flushLastMs: 50,
+    flushLast: () => new Promise(() => {}),
+  })
+  s.shutdown()
+  await vi.waitFor(() => expect(s.log).toEqual(['drain', 'flush', 'flush timed out during shutdown', 'exit']))
+})
+
 it('2 回目の合図ではすぐ終わる', async () => {
   const arrived = Promise.withResolvers<void>()
   const s = await setup(() => arrived.resolve())
