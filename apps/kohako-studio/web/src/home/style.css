@@ -290,6 +290,8 @@ body[data-shape="pc"] .status-row{grid-area:row;gap:8px}body[data-shape="pc"] .s
 body[data-shape="pc"] .status-widget:not(.is-stale) .status-tag{display:none}body[data-shape="pc"] .status-widget.is-stale{grid-template-areas:"row tag" "row minis" "chips minis"}body[data-shape="pc"] .status-widget.is-stale .status-tag{grid-area:tag;margin-bottom:2px}body[data-shape="pc"] .gauge-ring{width:52px;height:52px}body[data-shape="pc"] .gauge-value{font-size:.8125rem}body[data-shape="pc"] .task-total{font-size:1.5rem}
 body[data-shape="pc"] .status-panel,body[data-shape="pc"][data-scene="show"] .status-panel{top:auto;bottom:0;left:auto;right:0;width:min(400px,100%)}
 body[data-shape="pc"][data-scene="show"] .bubble{left:22%;width:28%}
+/* BOXP-1415: 枠の帯と状態の文字が増えても、左の吹き出し（右端 50%）に掛からない幅に抑える。 */
+body[data-shape="pc"][data-scene="show"] .status-anchor{max-width:47%}
 body[data-shape="pc"]:not([data-scene="relax"]) .bubble{max-height:calc(95cqh - var(--status-h,0px) - 14px)}
 body[data-shape="pc"][data-scene="show"] .cards{max-height:calc(95cqh - var(--status-h,0px) - 14px)}
 }

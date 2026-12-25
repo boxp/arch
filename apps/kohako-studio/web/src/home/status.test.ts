@@ -139,7 +139,7 @@ it('formats used percent without float noise and never invents zero for missing 
       },
     ],
   }
-  expect(formatPool(fable)).toBe('Fable専用上限 7日 7%（正常）')
+  expect(formatPool(fable)).toBe('Fable専用上限 7日 7%・残り 93%（正常）')
   expect(gaugeOf(fable).percent).toBe(0.07 * 100)
   const expired: Pool = { ...fable, windows: [{ ...fable.windows[0], state: 'expired', usedPercent: null }] }
   expect(formatPool(expired)).toBe('Fable専用上限 7日 —（リセット後未観測）')
@@ -189,5 +189,31 @@ describe('miniLabelOf (BOXP-504 TD-02)', () => {
   it('Fable 専用枠とその他の枠', () => {
     expect(miniLabelOf(pool('claude_fable', 'Fable専用上限'))).toEqual({ group: '', name: 'Fable専用' })
     expect(miniLabelOf(pool('other', '別の枠'))).toEqual({ group: '', name: '別の枠' })
+  })
+})
+
+describe('Grok の共有の週間枠と残り（BOXP-1415）', () => {
+  const grok = (usedPercent: number | null, state: string): Pool => ({
+    id: 'grok_shared',
+    label: 'Grok共有（Build/動画/チャット）',
+    windows: [{ name: 'grok_7d', label: '7日', state, usedPercent, resetsAt: null, observedAt: null, status: null }],
+  })
+  const summary = (pool: Pool) =>
+    summaryLine({
+      schema: '',
+      generatedAt: '',
+      quota: { state: 'ok', pools: [pool] },
+      tasks: { state: 'unavailable', inProgress: { total: null, complete: false, byAgent: [], conflicts: [] } },
+    } as Status)
+  it('要約と小さな帯に出し、不明は 0% にしない', () => {
+    expect(summary(grok(79, 'ok'))).toContain('Grok 79%')
+    expect(summary(grok(null, 'unobserved'))).toContain('Grok 不明')
+    expect(miniLabelOf(grok(79, 'ok'))).toEqual({ group: '', name: 'Grok共有' })
+  })
+  it('詳細に残りを出し、分からない窓とリセット後の窓には出さない', () => {
+    expect(formatPool(grok(79, 'ok'))).toContain('7日 79%・残り 21%（正常）')
+    expect(formatPool(grok(100, 'exhausted'))).toContain('7日 100%・残り 0%（上限到達）')
+    expect(formatPool(grok(null, 'unobserved'))).toContain('7日 —（不明）')
+    expect(formatPool(grok(79, 'expired'))).not.toContain('残り')
   })
 })
