@@ -9,13 +9,14 @@ export function createShutdown(o: {
   /** 長い待ち受けをすぐ返させる。 */
   drain: () => void
   flush: (() => unknown)[]
-  /** flush が全部済んだ（失敗を含む）後に書き出すもの。 */
+  /** flush が済むか打ち切られた後に書き出すもの。前が終わらなくても必ず始める。 */
   flushLast?: () => unknown
   exit: () => void
   onError: (message: string) => void
-  /** 処理中の要求を待つ上限と、書き出しを待つ上限。合わせて Pod の猶予（30 秒）より短くする。 */
+  /** 処理中の要求を待つ上限と、書き出し（先・最後）を待つ上限。合わせて Pod の猶予（30 秒）より短くする。 */
   drainMs?: number
   flushMs?: number
+  flushLastMs?: number
 }) {
   let closing = false
   const active = new Set<ServerResponse>()
@@ -34,15 +35,19 @@ export function createShutdown(o: {
       Promise.resolve()
         .then(f)
         .catch(() => o.onError('flush failed during shutdown'))
-    let timer: NodeJS.Timeout | undefined
-    const limit = new Promise<void>((resolve) => {
-      timer = setTimeout(() => {
-        o.onError('flush timed out during shutdown')
-        resolve()
-      }, o.flushMs ?? 5_000)
-    })
-    await Promise.race([Promise.all(o.flush.map(run)).then(() => run(o.flushLast)), limit])
-    clearTimeout(timer)
+    const within = async (work: Promise<unknown>, ms: number) => {
+      let timer: NodeJS.Timeout | undefined
+      const limit = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          o.onError('flush timed out during shutdown')
+          resolve()
+        }, ms)
+      })
+      await Promise.race([work, limit])
+      clearTimeout(timer)
+    }
+    await within(Promise.all(o.flush.map(run)), o.flushMs ?? 4_000)
+    await within(run(o.flushLast), o.flushLastMs ?? 1_000)
     o.exit()
   }
 
