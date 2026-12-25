@@ -1,5 +1,13 @@
 [
   {
+    "id": "2026-pairs-data-platform-monorepo",
+    "title": "AI Agent時代に向けてPairsのデータ基盤をモノレポ化した話",
+    "url": "https://medium.com/eureka-engineering/data-platform-monorepo-migration-e7dc4f013db2",
+    "publishedAt": "2026-12-25",
+    "publisher": "Eureka Engineering (Medium)",
+    "summary": "dbt・Dagster・Terraform のリポジトリをモノレポに統合した背景と移行手順、認証設定の問題への対応を紹介しています。"
+  },
+  {
     "id": "2025-asa-incident",
     "title": "自宅k8s clusterインシデント 〜Claude Codeで思い出のPersistent Volumeを爆破してしまったはなし〜",
     "url": "https://medium.com/eureka-engineering/asa-incident-93c14991691b",
