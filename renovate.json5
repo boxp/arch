@@ -823,10 +823,15 @@
       automerge: false,
       addLabels: ["manual-review-required"],
     },
-    // BOXP-852: @ffmpeg/core は @ffmpeg/ffmpeg と組で動くので PR までで自動 merge しない。
+    // BOXP-852, BOXP-459: video-rotator の @ffmpeg/core・@ffmpeg/ffmpeg・@ffmpeg/util は組で動くので、
+    // 1 つの PR にまとめて自動 merge しない。CI は build だけなので、ブラウザで WebM→MP4 変換を試してから merge する。
+    // branch 名の接頭辞が manager ごとの directory で分かれないように additionalBranchPrefix を空にする。
     {
-      matchManagers: ["custom.regex"],
-      matchPackageNames: ["@ffmpeg/core"],
+      matchFileNames: ["apps/video-rotator/**"],
+      matchPackageNames: ["@ffmpeg/core", "@ffmpeg/ffmpeg", "@ffmpeg/util"],
+      groupName: "video-rotator ffmpeg",
+      additionalBranchPrefix: "",
+      commitMessageSuffix: "",
       automerge: false,
       addLabels: ["manual-review-required"],
     },
