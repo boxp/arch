@@ -167,6 +167,8 @@ export async function createPhoneRelay(opts: {
   const waiters = new Set<() => void>()
   /** 知らせの回数。受け取り待ちは確認の前の値と比べて、待ちの登録より前の知らせも取り逃さない。 */
   let wakes = 0
+  /** BOXP-1422: 家の BFF が終わり始めた。以後は依頼を渡さない。 */
+  let draining = false
   const wake = () => {
     wakes++
     for (const w of waiters) w()
@@ -330,7 +332,7 @@ export async function createPhoneRelay(opts: {
     mutate(async (): Promise<Delivery | undefined> => {
       const changed = norm()
       // 処理待ちの間に切断した受け取りにも渡さない（実行中にする直前に、同じ直列の中で確かめる）。
-      if (data.stopped || cur?.state !== 'pending' || signal?.aborted) {
+      if (data.stopped || cur?.state !== 'pending' || signal?.aborted || draining) {
         if (changed) await save()
         return undefined
       }
@@ -351,6 +353,11 @@ export async function createPhoneRelay(opts: {
 
   return {
     flush: () => queue,
+    /** 受け取り待ちをすぐ返し、以後は待たせず依頼も渡さない（入替を延ばさないため）。 */
+    drain: () => {
+      draining = true
+      wake()
+    },
     close: () => clearInterval(sweep),
     view: () =>
       mutate(async () => {
@@ -510,7 +517,7 @@ export async function createPhoneRelay(opts: {
         if (signal?.aborted) return undefined
         const seen = wakes
         const got = await claimOnce(signal)
-        if (got || !data.device) return got
+        if (got || !data.device || draining) return got
         const left = until - opts.now()
         if (left <= 0 || signal?.aborted) return undefined
         // 確認から待ちの登録までの間に知らせがあったら、待たずにもう一度確かめる。

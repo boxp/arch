@@ -516,6 +516,20 @@ it('受け取り口は依頼が来たらすぐ返す（待っている間に置�
   expect(await waiting).toMatchObject({ id: 'req-0000-0000' })
 })
 
+it('家の BFF が終わる時は待ちをすぐ返し、以後は配達待ちの依頼を渡さない (BOXP-1422)', async () => {
+  const s = setup(),
+    r = await s.make(),
+    k = newKey()
+  await ready(s, r, k)
+  const waiting = r.claim(60_000)
+  await r.view()
+  r.drain()
+  expect(await waiting).toBeUndefined()
+  await r.create('home', { verb: 'media', args: { action: 'play' } })
+  expect(await r.claim(60_000)).toBeUndefined()
+  expect(await states(r)).toEqual(['pending'])
+})
+
 /**
  * モデルとの照合: Lean のモデルが出した操作の並び（cases.txt.gz）を実装に流し、各操作の結果と、
  * 並びの後の登録・停止・機能 2 つ・各依頼の状態がモデルと同じであることを確かめる。
