@@ -309,3 +309,33 @@ it('keeps the worker when the reading is stopped by hand, and fails the other wa
   await expect(c).rejects.toThrow('chibi_timeout')
   expect(f.workers[0].terminate).toHaveBeenCalled()
 })
+
+// BOXP-1414: 期待値は同じ仕様の「固有名詞の読み（BOXP-1414）」の表から取る。
+it.each([
+  ['Hermesから通知です。', [['Hermes', 'ヘルメス']]],
+  ['hermes-agentの設定です。', [['Hermes', 'ヘルメス']]],
+  ['golyat-4のメモリです。', [['golyat', 'ゴリアテ']]],
+  ['LOLICEへ反映しました。', [['lolice', 'ロリス']]],
+  ['Claudeの利用枠です。', [['Claude', 'クロード']]],
+  ['一箱', [['一箱', 'ヒトハコ']]],
+  [
+    'Hermesと一箱さん',
+    [
+      ['Hermes', 'ヘルメス'],
+      ['一箱', 'ヒトハコ'],
+    ],
+  ],
+  // 数の一部・別の語は変えない
+  ['十一箱あります。', []],
+  ['21一箱', []],
+  ['第一箱', []],
+  ['一箱根', []],
+  ['十一箱と一箱です。', []],
+  // 読みが未確定の語と、今の読みで正しい語は登録しない
+  ['IS01とBOXP-1414とkohako-homeです。', []],
+  ['おはようございます。', []],
+])('gives the fixed readings of names in %s', (text, words) => {
+  const speak = vi.fn(() => ({ audio: new Float32Array(1) }))
+  speakOrSilence({ sampleRate: 24000, speak }, text, 'kohako-akarui')
+  expect(speak).toHaveBeenCalledWith(text, { voice: 'kohako-akarui', words })
+})
