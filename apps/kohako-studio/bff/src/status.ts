@@ -237,8 +237,7 @@ export function parseQuota(text: string, now: number) {
     return n === undefined ? null : n === 1
   }
   const addNote = (prefix: string, text: string) => {
-    for (const pool of result)
-      if (pool.id.startsWith(prefix)) pool.note = pool.note ? `${pool.note}・${text}` : text
+    for (const pool of result) if (pool.id.startsWith(prefix)) pool.note = pool.note ? `${pool.note}・${text}` : text
   }
   // 動画ごとの消費は取れないので、実測できる呼び出し回数だけを添える（無ければ書かない）。
   const videoCalls = get('video_calls', { provider: 'grok', name: 'grok_7d' })
