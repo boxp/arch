@@ -47,11 +47,28 @@ export function encodeWav(samples: Float32Array, sampleRate: number): ArrayBuffe
   return buffer
 }
 
-type SpeakerLike = { sampleRate: number; speak(text: string, options: { voice: string }): { audio: Float32Array } }
+type Reading = [word: string, reading: string]
+// BOXP-1414: 読みの正本があり、登録しないと誤読する固有名詞だけ（仕様「固有名詞の読み」）。未確定の読みは足さない。
+const NAMES: { word: string; reading: string; found: RegExp; part?: RegExp }[] = [
+  { word: 'Hermes', reading: 'ヘルメス', found: /hermes/i },
+  { word: 'golyat', reading: 'ゴリアテ', found: /golyat/i },
+  { word: 'lolice', reading: 'ロリス', found: /lolice/i },
+  { word: 'Claude', reading: 'クロード', found: /claude/i },
+  // 「十一箱」「第一箱」「一箱根」の一部は名前ではない。登録は区切り全体に効くため、1 つでもあれば使わない。
+  { word: '一箱', reading: 'ヒトハコ', found: /一箱/, part: /[\d０-９〇一二三四五六七八九十百千万第]一箱|一箱根/ },
+]
+export function nameReadings(text: string): Reading[] {
+  return NAMES.filter((n) => n.found.test(text) && !n.part?.test(text)).map((n) => [n.word, n.reading])
+}
+
+type SpeakerLike = {
+  sampleRate: number
+  speak(text: string, options: { voice: string; words: Reading[] }): { audio: Float32Array }
+}
 /** 合成する。日本語として読めない区切り（chibi-tts が文を見つけない）は短い無音にして読み上げを止めない。 */
 export function speakOrSilence(speaker: SpeakerLike, text: string, voice: ChibiVoiceName): { audio: Float32Array } {
   try {
-    return speaker.speak(text, { voice })
+    return speaker.speak(text, { voice, words: nameReadings(text) })
   } catch (e) {
     if (e instanceof Error && /Japanese sentences only/.test(e.message))
       return { audio: new Float32Array(Math.round(speaker.sampleRate * CHIBI_SILENCE_SECONDS)) }
