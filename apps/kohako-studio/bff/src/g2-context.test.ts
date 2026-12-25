@@ -1,7 +1,7 @@
 // BOXP-657 段2: 眼鏡発の turn の指示文にだけ添える参照（Board 要約・本人の Telegram DM の直近）。
 import { createServer } from 'node:http'
 import { afterEach, expect, it, vi } from 'vitest'
-import { createApp, g2Instructions, instructions, ownerTaskInstructions } from './app.js'
+import { createApp, g2Instructions, homeInstructions } from './app.js'
 import { readConfig } from './config.js'
 import { createConversation } from './conversation.js'
 import {
@@ -732,8 +732,7 @@ it('adds the reference only to turns sent from the glasses and leaves home turns
   expect((await plain.send('owner', 'home-0001', { views: true })).status).toBe(202)
   expect((await t.send('owner', 'home-0001', { views: true })).status).toBe(202)
   expect(t.calls[0].instructions).toBe(plain.calls[0].instructions)
-  expect(t.calls[0].instructions.startsWith(instructions)).toBe(true)
-  expect(t.calls[0].instructions.endsWith(ownerTaskInstructions)).toBe(true)
+  expect(t.calls[0].instructions).toBe(homeInstructions)
   expect(reference).not.toHaveBeenCalled()
   expect(fake.calls).toEqual([])
   await t.finish('owner', 'home-0001')

@@ -13,7 +13,7 @@ import { generateKeyPairSync, sign } from 'node:crypto'
 import { createServer, type IncomingMessage } from 'node:http'
 import { createAuth } from './auth.js'
 import { createNotes } from './notes.js'
-import { createApp, instructions, ownerTaskInstructions, studioInstructions } from './app.js'
+import { createApp, homeInstructions, instructions, ownerTaskInstructions, studioInstructions } from './app.js'
 import { locationGuide } from './location-share.js'
 import type { createHermes } from './hermes.js'
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
@@ -900,7 +900,7 @@ it('returns cleaned replies and only valid views', async () => {
       expect(item.reply.views).toEqual(valid ? [{ kind: 'usage' }] : undefined)
     }
     // Studio（views 未指定）では view 形式を指示せず、本文もそのまま返す（ブロックを消して結果を失わない）。
-    expect(seen.at(-1)).toBe(instructions + locationGuide + reviewFollowup + ownerTaskInstructions)
+    expect(seen.at(-1)).toBe(homeInstructions)
     output = '返答\n```kohako-view\n{"kind":"usage"}\n```'
     await fetch(`${base}messages`, {
       method: 'POST',
@@ -1198,7 +1198,7 @@ it('resumes a notification reply after a BFF restart without executing it twice 
   }
 })
 
-it('asks Hermes to register home-requested tickets only on owner text turns', async () => {
+it('asks Hermes to register home-requested tickets only in the owner conversation', async () => {
   const seen: string[] = [],
     hermes = {
       run: async (_i: string, _t: string, _s: string, ins: string) => {
@@ -1213,6 +1213,7 @@ it('asks Hermes to register home-requested tickets only on owner text turns', as
   expect(reviewFollowup).toContain('重複')
   expect(ownerTaskInstructions).toContain('ナビログ/停止中.md')
   expect(ownerTaskInstructions).toContain('自動では消えません')
+  expect(homeInstructions).toContain(reviewFollowup + ownerTaskInstructions)
   for (const principal of ['owner', 'verifier'] as const) {
     const server = createServer(createApp({ authenticate: async () => principal, hermes }))
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
@@ -1226,12 +1227,11 @@ it('asks Hermes to register home-requested tickets only on owner text turns', as
         })
       await post({ requestId: `${principal}-text-1`, kind: 'text', text: 'これを票にして', views: true })
       await new Promise((r) => setTimeout(r, 10))
-      expect(seen.at(-1)).toBe(
-        instructions + locationGuide + (principal === 'owner' ? reviewFollowup + ownerTaskInstructions : ''),
-      )
+      // BOXP-1416: 本人の家の会話は発言の種類によらず同じ固定文（中に登録の指示を含む）。検証用は今までどおり。
+      expect(seen.at(-1)).toBe(principal === 'owner' ? homeInstructions : instructions + locationGuide)
       await post({ requestId: `${principal}-touch-1`, kind: 'touch', touch: { zone: 'head', action: 'pat', count: 1 } })
       await new Promise((r) => setTimeout(r, 10))
-      expect(seen.at(-1)).toBe(instructions)
+      expect(seen.at(-1)).toBe(principal === 'owner' ? homeInstructions : instructions)
     } finally {
       server.closeAllConnections()
       await new Promise<void>((resolve) => server.close(() => resolve()))
