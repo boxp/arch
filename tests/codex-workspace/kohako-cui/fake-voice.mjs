@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 // kohako-voice の代わり。仕様「IS01 向けの合成 kohako-voice」の受け渡しだけを真似る。音の代わりに、受け取った物をそのまま返す。
 // 「落ちて」で終わり、「だめ」で失敗を返す。--broken は読み込みに失敗する。
 let buf = Buffer.alloc(0), blocks = 0

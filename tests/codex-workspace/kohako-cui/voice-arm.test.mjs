@@ -7,7 +7,8 @@ import { startNative } from '../../../docker/codex-workspace/kohako-cui/src/engi
 const file = fileURLToPath(new URL('fake-voice.mjs', import.meta.url))
 const models = [Buffer.alloc(300_000, 1), Buffer.alloc(5, 2), Buffer.from('辞書')]
 const names = (text) => (text.includes('Hermes') ? [['Hermes', 'ヘルメス'], ['一箱', 'ヒトハコ']] : [])
-const open = (args = []) => startNative(models, { file, args, names })
+// 合成のプロセスには環境を渡さない（PATH も無い）ので、node を直接起動する。
+const open = (args = []) => startNative(models, { file: process.execPath, args: [file, ...args], names })
 
 test('重みを渡して読み込み、文と名前の読みを渡し、24000Hz の音を受け取る', async () => {
   const e = await open()
