@@ -3635,6 +3635,10 @@ test_unreadable_ticket() {
   rm -rf "${lock_dir}"
 }
 
+# BOXP-1439: starts held back by the disk guard, the finite early prunes and the incident
+# response ticket as relief (vault spec Projects/lolice-incident-recovery/spec.md 13).
+test_start_guard() { (cd "${ROOT_DIR}" && bb tests/codex-workspace/task-board-start-guard-test.bb); }
+
 # U4 / U6 / U7 with the real runner process and a fake agent: BOXP-981 is emptied
 # before the tick, BOXP-982 during its run (which returns done), BOXP-983 stays fine.
 test_unreadable_ticket_end_to_end() {

@@ -1508,9 +1508,12 @@
            :relief-ok? (and low? (< relief-bytes min-bytes) (some? free-bytes) (>= free-bytes relief-bytes)
                             (not (and (some? free-inode-percent) (< free-inode-percent min-inode)))))))
 
+(declare capacity-incident-response?)
 (defn capacity-relief-ticket? [ticket-id]
-  (contains? #{"true" "yes" "on"}
-             (some-> (:capacity_relief (ticket-frontmatter-or-nil ticket-id)) str/trim str/lower-case)))
+  (or (contains? #{"true" "yes" "on"}
+                 (some-> (:capacity_relief (ticket-frontmatter-or-nil ticket-id)) str/trim str/lower-case))
+      ;; BOXP-1439: the response ticket of an open capacity incident.
+      (capacity-incident-response? ticket-id)))
 
 ;; codex review P1: localllm-coder (pi) cannot work without a repository
 ;; worktree (localllm-coder-workspace-check fails with no-repo-worktree), so
@@ -1603,7 +1606,7 @@
         (catch Exception e
           (log! (str "board archive failed: " (.getMessage e))))))))
 
-(declare sweep-card-recovery! observe-unreadable-tickets!)
+(declare sweep-card-recovery! observe-unreadable-tickets! observe-start-guard!)
 (defn tick! []
   (recover-locks!)
   (if (draining?)
@@ -1627,11 +1630,13 @@
             _ (when low?
                 (log! (str "disk-guard: low free space free-bytes=" free-bytes
                            " free-inode-percent=" free-inode-percent " ; not starting " waiting " candidate(s)"
-                           (when (seq relief) (str ", starting capacity-relief without checkout: " (str/join "," (sort relief))))))
-                (maybe-start-workspace-prune! true))
+                           (when (seq relief) (str ", starting capacity-relief without checkout: " (str/join "," (sort relief)))))))
             _ (when (and soft? (pos? waiting))
                 (log! (str "disk-guard: soft stage free-bytes=" free-bytes " ; " waiting
                            " candidate(s) without a run workspace wait, continuing tickets start")))
+            ;; BOXP-1439: records what waits and starts the finite early prunes.
+            _ (observe-start-guard! {:guard guard :hold-starts? hold-starts?
+                                     :held (remove (set start) new-candidates)})
             new-candidates start]
         (doseq [card new-candidates]
           (let [relief? (contains? relief (:ticket-id card))
