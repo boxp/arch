@@ -98,7 +98,7 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
   const rows = (l) =>
     (l.lanes ?? []).flatMap((lane) => {
       const closed = l.folded.get(lane.key) ?? lane.closed
-      return [{ key: `lane/${lane.key}`, lane, closed }, ...(closed ? [] : lane.rows.map((r, i) => ({ ...r, key: r.id ? `${lane.key}/${r.id}/${lane.rows.slice(0, i).filter((o) => o.id === r.id).length}` : `${lane.key}/#${i}` })))]
+      return [{ key: `lane/${lane.key}`, lane, closed }, ...(closed ? [] : lane.rows)]
     })
   const at = (l, all = rows(l)) => Math.max(0, all.findIndex((r) => r.key === l.selected))
 
@@ -113,6 +113,15 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
       if (res.status !== 200) l.error = problem(res)
       else {
         l.lanes = kinds[kind].lanes(res.body)
+        // 同じ番号のカードが 2 枚ある時も区別する。
+        for (const lane of l.lanes) {
+          const seen = new Map()
+          lane.rows.forEach((row, i) => {
+            const n = seen.get(row.id) ?? 0
+            seen.set(row.id, n + 1)
+            row.key = row.id ? `${lane.key}/${row.id}/${n}` : `${lane.key}/#${i}`
+          })
+        }
         l.at = now()
         l.error = null
       }
@@ -229,7 +238,9 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
       const head = clip(`${tabs} 閲覧のみ ${fresh}`, cols)
       let body = [], cursor = 0
       if (detail) {
-        const d = detailLines(cols)
+        // 長い票を 1 打鍵ごとに折り返し直さない（IS01 で重い）。
+        if (detail.cols !== cols || detail.from !== (detail.body ?? detail.error)) Object.assign(detail, { cols, from: detail.body ?? detail.error, laid: detailLines(cols) })
+        const d = detail.laid
         heads = d.heads
         length = d.lines.length
         detail.top = Math.min(detail.top, Math.max(0, length - page))
