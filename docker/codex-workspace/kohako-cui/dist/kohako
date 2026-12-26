@@ -4223,6 +4223,10 @@ function createSender({ api: api2, now = Date.now, serverNow: serverNow2 = now, 
       set({ requestId: id, text: void 0, since: now(), view: void 0, last: void 0, returned: void 0 });
       return track(id);
     },
+    /** 入り直せた。前に断られた時の「ログイン切れ」を消す（送りかけの発言の番号や期限には触らない）。 */
+    loggedIn() {
+      if (state.login) set({ login: false });
+    },
     /** 家が「同じ発言で確かめ直せる」と言った依頼を、家に照合し直してもらう（新しい発言は作らない）。 */
     async recheck() {
       const id = state.last?.requestId;
@@ -4306,6 +4310,7 @@ ${typed}` : text;
   const signIn = () => void access?.start().then((ok) => {
     if (ok) {
       login2 = false;
+      sender.loggedIn();
       void refresh();
     }
   });

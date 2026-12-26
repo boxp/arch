@@ -123,17 +123,17 @@ test('ログインの入口が家の外へ向けたら、その URL は出さな
   assert.equal(await done, false)
 })
 
-function screenSetup() {
+function screenSetup(over = {}, onQuit) {
   const t = setup()
   const bff = createFakeBff({ now: t.now })
   bff.loggedIn = false
   const api = {
     send: async (m) => bff.receive(m), request: async (id) => bff.lookup(id),
     transcript: async () => (bff.loggedIn ? bff.transcript() : { status: 401, body: {} }),
-    cancel: async () => ({ status: 202, body: {} }), recheck: async () => ({ status: 409, body: {} }),
+    cancel: async () => ({ status: 202, body: {} }), recheck: async () => ({ status: 409, body: {} }), ...over,
   }
   let naps = 0
-  const app = createApp({ api, login: t.login, now: t.now, sleep: () => new Promise((r) => { if (++naps < 5000) setImmediate(r) }) })
+  const app = createApp({ api, login: t.login, now: t.now, onQuit, sleep: () => new Promise((r) => { if (++naps < 5000) setImmediate(r) }) })
   const keys = createKeys()
   return { ...t, bff, app, type: (s) => keys.feed(Buffer.from(s)).forEach(app.input), lines: (r, c) => app.render(r, c).lines.map(plain) }
 }
@@ -172,6 +172,67 @@ test('送信中にログインが切れても、入り直すと同じ発言が 1
   await until(() => t.bff.runs === 1 && /待機中/.test(t.lines(26, 60)[0]))
   assert.match(t.lines(26, 60).join('\n'), /返事: hello/)
   assert.equal(t.bff.runs, 1)
+})
+
+/** 結果の分からない発言が 1 件残った画面で、^R がログイン切れで断られるところまで進める。 */
+async function rejectedRecheck() {
+  const requestId = 'r1'
+  let ok = true, down = false, done = false
+  const calls = []
+  const api = {
+    transcript: async () => (down ? { status: 0, body: {} } : ok ? { status: 200, body: { items: [], ...(done ? {} : { active: { requestId } }) } } : { status: 401, body: {} }),
+    request: async () => { done = true; return { status: 200, body: { requestId, status: 'unknown', error: 'delivery_unconfirmed', retryable: true } } },
+    recheck: async (id) => { calls.push(id); return { status: ok ? 202 : 401, body: {} } },
+    send: async () => assert.fail('新しい発言は作らない'), cancel: async () => ({ status: 202, body: {} }),
+  }
+  const t = screenSetup(api)
+  await t.app.refresh()
+  await until(() => done && !t.app.sender.busy)
+  ok = false
+  t.type('\x12')
+  await until(() => /ログイン切れ/.test(t.lines(26, 60)[0]))
+  t.type('\x0c')
+  await until(() => t.login.state.phase === 'waiting')
+  return { ...t, calls, set: (v) => { ({ ok = ok, down = down } = v) } }
+}
+
+test('^R がログイン切れで断られても、入り直すと「ログイン切れ」が消え、もう一度 ^R できる', async () => {
+  const t = await rejectedRecheck()
+  t.set({ ok: true })
+  t.access.approve(t.login.state.url)
+  await until(() => t.login.state.phase === 'in')
+  await until(() => /待機中/.test(t.lines(26, 60)[0]))
+  assert.doesNotMatch(t.lines(26, 60).at(-1), /\^L/)
+  t.type('\x12')
+  await until(() => t.calls.length === 2)
+  assert.deepEqual(t.calls, ['r1', 'r1'])
+})
+
+test('入り直した直後に通信が切れたら「ログイン切れ」ではなく「切断中」と出る', async () => {
+  const t = await rejectedRecheck()
+  t.set({ ok: true, down: true })
+  t.access.approve(t.login.state.url)
+  await until(() => t.login.state.phase === 'in')
+  await until(() => /切断中/.test(t.lines(26, 60)[0]))
+})
+
+test('ログイン画面の ^C 2 回は、返事を待つ間でも停止ではなく終了', async () => {
+  let cancels = 0, quits = 0
+  const t = screenSetup({
+    transcript: async () => ({ status: 200, body: { items: [], active: { requestId: 'r1' } } }),
+    request: async () => ({ status: 200, body: { requestId: 'r1', status: 'pending' } }),
+    cancel: async () => { cancels++; return { status: 202, body: {} } },
+  }, () => quits++)
+  await t.app.refresh()
+  await until(() => t.app.sender.state.phase === 'tracking')
+  t.type('\x0c')
+  await until(() => t.login.state.phase === 'waiting')
+  t.type('\x03')
+  assert.equal(quits, 0)
+  assert.match(t.lines(26, 60).join('\n'), /もう一度押すと終わります/)
+  t.type('\x03')
+  assert.deepEqual([quits, cancels], [1, 0])
+  t.login.cancel()
 })
 
 test('ログイン画面は Esc で閉じて、書きかけに戻れる', async () => {
