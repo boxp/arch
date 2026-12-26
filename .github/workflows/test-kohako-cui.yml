@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - docker/codex-workspace/kohako-cui/**
+      - apps/kohako-studio/nginx.conf
       - tests/codex-workspace/kohako-cui/**
       - tests/codex-workspace/tla-kohako-cui-model/**
       - .github/workflows/test-kohako-cui.yml

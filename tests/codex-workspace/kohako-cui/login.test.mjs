@@ -6,7 +6,7 @@ import { createKeys } from '../../../docker/codex-workspace/kohako-cui/src/keys.
 import { createLogin } from '../../../docker/codex-workspace/kohako-cui/src/login.mjs'
 import { qrLines } from '../../../docker/codex-workspace/kohako-cui/src/qr.mjs'
 import { width } from '../../../docker/codex-workspace/kohako-cui/src/text.mjs'
-import { createFakeAccess, ORIGIN, STORE } from './fake-access.mjs'
+import { cliGate, createFakeAccess, ORIGIN, STORE } from './fake-access.mjs'
 import { createFakeBff } from './fake-bff.mjs'
 
 const turn = () => new Promise((r) => setImmediate(r))
@@ -34,9 +34,10 @@ test('本人がブラウザで通すと、証明が付いた要求になる。�
   assert.equal(await t.login.headers(), null)
   const done = t.login.start()
   await until(() => t.login.state.phase === 'waiting')
-  assert.match(t.login.state.url, /^https:\/\/kohako-home\.example\/\?aud=(ab){32}&token=[\w%-]+&isCLI=true&send_org_token=true$/)
+  assert.match(t.login.state.url, /^https:\/\/kohako-home\.example\/kohako\/cli\?a=(ab){32}&k=[\w-]{43}$/)
   assert.deepEqual(t.opened, [t.login.state.url])
-  const token = t.access.approve(t.login.state.url)
+  assert.equal(t.access.browse(t.login.state.url), 'transferred')
+  const token = t.access.issued.at(-1)
   assert.equal(await done, true)
   assert.equal(t.login.state.phase, 'in')
   assert.deepEqual(await t.login.headers(), { 'cf-access-token': token })
@@ -50,7 +51,7 @@ test('通信が切れていても、戻ったら続きから進む', async () =>
   await until(() => t.login.state.phase === 'waiting')
   t.access.down = 3
   await turn()
-  t.access.approve(t.login.state.url)
+  t.access.browse(t.login.state.url)
   assert.equal(await done, true)
 })
 
@@ -64,7 +65,7 @@ test('10 分で待つのをやめる。やり直すと別の URL になる', asy
   const second = t.login.start()
   await until(() => t.login.state.phase === 'waiting')
   assert.notEqual(t.login.state.url, old)
-  t.access.approve(t.login.state.url)
+  t.access.browse(t.login.state.url)
   assert.equal(await second, true)
 })
 
@@ -76,10 +77,10 @@ test('やり直した後は、前の URL で通しても使わない', async () 
   const second = t.login.start()
   assert.equal(await first, false)
   await until(() => t.login.state.phase === 'waiting' && t.login.state.url !== old)
-  t.access.approve(old)
+  t.access.browse(old)
   for (let i = 0; i < 20; i++) await turn()
   assert.equal(t.login.state.phase, 'waiting')
-  t.access.approve(t.login.state.url)
+  t.access.browse(t.login.state.url)
   assert.equal(await second, true)
 })
 
@@ -88,7 +89,7 @@ test('別のアプリの証明・期限切れの証明は使わない', async ()
     const t = setup()
     const done = t.login.start()
     await until(() => t.login.state.phase === 'waiting')
-    t.access.approve(t.login.state.url, claims)
+    t.access.browse(t.login.state.url, { claims })
     assert.equal(await done, false)
     assert.equal(t.login.state.phase, 'failed')
     assert.equal(await t.login.headers(), null)
@@ -99,7 +100,7 @@ test('24 時間で切れたら、証明を付けず「ログイン切れ」に�
   const t = setup()
   const done = t.login.start()
   await until(() => t.login.state.phase === 'waiting')
-  t.access.approve(t.login.state.url)
+  t.access.browse(t.login.state.url)
   await done
   t.tick(86_400_001)
   assert.equal(await t.login.headers(), null)
@@ -109,18 +110,55 @@ test('24 時間で切れたら、証明を付けず「ログイン切れ」に�
   assert.equal(asked, 0)
 })
 
-test('ログインの入口が家の外へ向けたら、その URL は出さない', async () => {
-  const t = setup()
-  const real = t.access.fetch
-  const login = createLogin({
-    origin: ORIGIN, store: STORE, now: t.now, sleep: async (ms) => { t.tick(ms); await turn() },
-    fetch: (url, init) => url.includes('/cdn-cgi/access/cli') ? new Response('', { status: 302, headers: { location: 'https://evil.example/' } }) : real(url, init),
-  })
-  const done = login.start()
-  await until(() => login.state.phase === 'waiting')
-  assert.equal(new URL(login.state.url).origin, ORIGIN)
-  login.cancel()
-  assert.equal(await done, false)
+test('家にログイン済みのブラウザでも、未ログインのブラウザでも、証明が渡る', async () => {
+  for (const signedIn of [true, false]) {
+    const t = setup()
+    const done = t.login.start()
+    await until(() => t.login.state.phase === 'waiting')
+    assert.equal(t.access.browse(t.login.state.url, { signedIn }), 'transferred')
+    assert.equal(await done, true)
+  }
+})
+
+test('案内口は、形の違う値を断る', () => {
+  const k = 'A'.repeat(43), a = 'ab'.repeat(32), at = (q) => cliGate(`${ORIGIN}/kohako/cli?${q}`)
+  assert.match(at(`a=${a}&k=${k}`), /^\/cdn-cgi\/access\/cli\?/)
+  for (const q of ['', `a=${a}`, `k=${k}`, `a=${a}&k=${k}A`, `a=${a}&k=${k}%26x`, `a=${a.toUpperCase()}&k=${k}`, `a=${a}&k=https://evil.example/`]) assert.equal(at(q), null, q)
+})
+
+test('失敗の理由が分かれる: 時間切れ・別のアプリ・期限切れ・読めない応答', async () => {
+  const reason = async (act) => {
+    const t = setup()
+    const done = t.login.start()
+    await until(() => t.login.state.phase === 'waiting')
+    act(t)
+    assert.equal(await done, false)
+    return t.login.state.reason
+  }
+  assert.equal(await reason(() => {}), 'timeout')
+  assert.equal(await reason((t) => t.access.browse(t.login.state.url, { claims: { aud: ['cd'.repeat(32)] } })), 'other-app')
+  assert.equal(await reason((t) => t.access.browse(t.login.state.url, { claims: { exp: 1 } })), 'expired')
+  assert.equal(await reason((t) => { t.access.broken = true }), 'unreadable')
+})
+
+test('待つ間に受け取り口へつながらないと「切断中」と出て、戻ると進む', async () => {
+  const t = screenSetup()
+  t.app.signIn()
+  await until(() => t.login.state.phase === 'waiting')
+  t.access.down = 5
+  await until(() => /切断中/.test(t.lines(30, 120)[0]))
+  await until(() => /ログイン待ち/.test(t.lines(30, 120)[0]))
+  t.access.browse(t.login.state.url)
+  await until(() => t.login.state.phase === 'in')
+})
+
+test('ログイン待ちの画面は、家が開いただけでは終わりでないと伝える', async () => {
+  const t = screenSetup()
+  t.app.signIn()
+  await until(() => t.login.state.phase === 'waiting')
+  assert.match(t.lines(40, 120).join('').replace(/\s/g, ''), /家の画面が開いただけなら/)
+  await until(() => t.login.state.phase === 'failed')
+  assert.match(t.lines(26, 60).join('\n'), /10 分/)
 })
 
 function screenSetup(over = {}, onQuit) {
@@ -138,17 +176,17 @@ function screenSetup(over = {}, onQuit) {
   return { ...t, bff, app, type: (s) => keys.feed(Buffer.from(s)).forEach(app.input), lines: (r, c) => app.render(r, c).lines.map(plain) }
 }
 
-test('ログイン画面: IS01 の端末（120×30）には QR と URL が入り、60×26 では URL だけを出す', async () => {
+test('ログイン画面: IS01 の端末（120×30）には QR と URL が入り、60×26 でも QR が入る', async () => {
   const t = screenSetup()
   t.app.signIn()
   await until(() => t.login.state.phase === 'waiting')
-  for (const [rows, cols, qr] of [[30, 120, true], [30, 60, true], [26, 60, false], [10, 20, false]]) {
+  for (const [rows, cols, qr] of [[30, 120, true], [30, 60, true], [26, 60, true], [25, 60, false], [10, 20, false]]) {
     const lines = t.lines(rows, cols)
     assert.equal(lines.length, rows)
     for (const l of lines) assert.ok(width(l) <= cols, `${cols} 桁を超えた: ${l}`)
     assert.equal(/[▀▄█]/.test(lines.join('')), qr, `${cols}×${rows}`)
   }
-  const joined = t.lines(26, 60).join('').replace(/\s/g, '')
+  const joined = t.lines(25, 60).join('').replace(/\s/g, '')
   assert.ok(joined.includes(t.login.state.url))
   t.login.cancel()
 })
@@ -157,7 +195,7 @@ test('送信中にログインが切れても、入り直すと同じ発言が 1
   const t = screenSetup()
   t.app.signIn()
   await until(() => t.login.state.phase === 'waiting')
-  t.access.approve(t.login.state.url)
+  t.access.browse(t.login.state.url)
   t.bff.loggedIn = true
   await until(() => t.login.state.phase === 'in')
   await until(() => /待機中/.test(t.lines(26, 60)[0]))
@@ -167,7 +205,7 @@ test('送信中にログインが切れても、入り直すと同じ発言が 1
   assert.match(t.lines(26, 60).at(-1), /\^L/)
   t.type('\x0c')
   await until(() => t.login.state.phase === 'waiting')
-  t.access.approve(t.login.state.url)
+  t.access.browse(t.login.state.url)
   t.bff.loggedIn = true
   await until(() => t.bff.runs === 1 && /待機中/.test(t.lines(26, 60)[0]))
   assert.match(t.lines(26, 60).join('\n'), /返事: hello/)
@@ -199,7 +237,7 @@ async function rejectedRecheck() {
 test('^R がログイン切れで断られても、入り直すと「ログイン切れ」が消え、もう一度 ^R できる', async () => {
   const t = await rejectedRecheck()
   t.set({ ok: true })
-  t.access.approve(t.login.state.url)
+  t.access.browse(t.login.state.url)
   await until(() => t.login.state.phase === 'in')
   await until(() => /待機中/.test(t.lines(26, 60)[0]))
   assert.doesNotMatch(t.lines(26, 60).at(-1), /\^L/)
@@ -211,7 +249,7 @@ test('^R がログイン切れで断られても、入り直すと「ログイ�
 test('入り直した直後に通信が切れたら「ログイン切れ」ではなく「切断中」と出る', async () => {
   const t = await rejectedRecheck()
   t.set({ ok: true, down: true })
-  t.access.approve(t.login.state.url)
+  t.access.browse(t.login.state.url)
   await until(() => t.login.state.phase === 'in')
   await until(() => /切断中/.test(t.lines(26, 60)[0]))
 })
@@ -248,9 +286,9 @@ test('ログイン画面は Esc で閉じて、書きかけに戻れる', async 
 })
 
 test('QR は全部の行が同じ桁数で、まわりに 2 目盛り以上の余白がある', () => {
-  const lines = qrLines(`${ORIGIN}/?aud=${'ab'.repeat(32)}&token=${'A'.repeat(43)}%3D&isCLI=true&send_org_token=true`).map(plain)
+  const lines = qrLines(`${ORIGIN}/kohako/cli?a=${'ab'.repeat(32)}&k=${'A'.repeat(43)}`).map(plain)
   assert.equal(new Set(lines.map(width)).size, 1)
-  assert.ok(lines.length <= 28)
+  assert.ok(lines.length <= 25)
   assert.match(lines[0], /^ +$/)
   for (const l of lines) assert.match(l, /^ {2}.* {2}$/)
 })

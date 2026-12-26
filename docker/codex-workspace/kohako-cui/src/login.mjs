@@ -41,6 +41,7 @@ export function createLogin({ origin = ORIGIN, store = STORE, fetch: fetcher = f
     }
   }
 
+  /** 通ったら null。通らなければ理由（timeout / unreadable / other-app / expired）。 */
   async function login(signal) {
     const deadline = now() + WAIT_MS
     const alive = () => !signal.aborted && now() < deadline
@@ -56,41 +57,40 @@ export function createLogin({ origin = ORIGIN, store = STORE, fetch: fetcher = f
     // 家の入口がログイン画面へ転送する時の kid が、この家の AUD。
     const kid = (res) => /[?&]kid=([0-9a-f]{64})(&|$)/.exec(res.headers.get('location') ?? '')?.[1]
     const gate = await retry(`${origin}/kohako/api/v1/me`, kid)
-    if (!gate) return false
+    if (!gate) return 'timeout'
     const aud = kid(gate)
     const pair = nacl.box.keyPair(), key = b64url(pair.publicKey)
-    const back = new URLSearchParams({ aud, token: key })
-    const cli = `${origin}/cdn-cgi/access/cli?${new URLSearchParams({ aud, edge_token_transfer: 'true', redirect_url: `${origin}?${back}`, send_org_token: 'true', token: key })}`
-    // この入口は短い URL へ転送するだけなので、先に読んで短い方を出す（QR が小さい画面に入る）。家の外へ向く時は使わない。
-    const next = (await get(cli, signal))?.headers.get('location') ?? ''
-    if (!alive()) return false
-    const url = next.startsWith(`${origin}/?`) ? next : cli
+    // 端末用の入口（/cdn-cgi/access/cli）の URL は長く、IS01 の画面で QR にならない。家の案内口が同じ物を組み立てて送る。
+    // 入口の転送先（家のトップ）を代わりに出してはいけない。ログイン済みのブラウザでは普通の家が開くだけで、証明が渡らない。
+    const url = `${origin}/kohako/cli?a=${aud}&k=${key.replace(/=+$/, '')}`
     set({ phase: 'waiting', url })
     open(url)
     while (alive()) {
       // 通すまで 50 秒ほど応答を保留し、404 を返す口。
       const res = await get(`${store}transfer/${key}`, signal, 90_000)
-      if (signal.aborted) return false
+      if (signal.aborted) return 'canceled'
+      if (!res !== !!state.offline) set({ phase: 'waiting', url, offline: !res })
       if (res?.status !== 200) {
         await sleep(res && res.status < 500 ? 1000 : 3000)
         continue
       }
       const sealed = bytes(res.text), sender = bytes(res.headers.get('service-public-key') ?? '')
       const opened = sealed.length > 24 && sender.length === 32 && nacl.box.open(sealed.subarray(24), sealed.subarray(0, 24), sender, pair.secretKey)
-      if (!opened) return false
+      if (!opened) return 'unreadable'
       // 一緒に届く組織用の証明（org_token）は使わず、残さない。
       const app = claims('.' + Buffer.from(opened).toString('base64')).app_token
       const { aud: audience, exp } = claims(String(app))
-      if (![audience].flat().includes(aud) || !(exp * 1000 > now())) return false
+      if (![audience].flat().includes(aud)) return app ? 'other-app' : 'unreadable'
+      if (!(exp * 1000 > now())) return 'expired'
       token = app
       expires = exp * 1000
-      return true
+      return null
     }
-    return false
+    return 'timeout'
   }
 
   const api = {
-    /** {phase: 'out' | 'preparing' | 'waiting' | 'in' | 'failed', url?, offline?} */
+    /** {phase: 'out' | 'preparing' | 'waiting' | 'in' | 'failed', url?, offline?, reason?} */
     get state() {
       return state
     },
@@ -101,11 +101,11 @@ export function createLogin({ origin = ORIGIN, store = STORE, fetch: fetcher = f
       const mine = new AbortController()
       run = mine
       set({ phase: 'preparing' })
-      const ok = await login(mine.signal).catch(() => false)
+      const reason = await login(mine.signal).catch(() => 'unreadable')
       if (run !== mine) return false
       run = null
-      set({ phase: ok ? 'in' : 'failed' })
-      return ok
+      set(reason ? { phase: 'failed', reason } : { phase: 'in' })
+      return !reason
     },
     cancel() {
       run?.abort()

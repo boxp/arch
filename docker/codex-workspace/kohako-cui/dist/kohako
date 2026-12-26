@@ -4463,10 +4463,10 @@ ${typed}` : text;
     return out2;
   }
   function loginScreen(rows, width_) {
-    const { phase, url, offline: cut } = access.state;
-    const head = { preparing: cut ? "切断中・つなぎ直しています" : "ログインの準備中", waiting: "ログイン待ち", failed: "ログインできませんでした" }[phase];
+    const { phase, url, offline: cut, reason } = access.state;
+    const head = { preparing: cut ? "切断中・つなぎ直しています" : "ログインの準備中", waiting: cut ? "切断中・つなぎ直しています" : "ログイン待ち", failed: "ログインできませんでした" }[phase];
     const guide = [
-      ...phase === "waiting" ? ["スマホか PC のブラウザで開いて、いつもの本人ログインをしてください。終わると自動で会話に進みます。", "", url, "", "ログインはこの端末のメモリだけに置き、終了すると消えます。24 時間で切れます。"] : phase === "failed" ? ["時間切れか、受け取れない応答でした。^L でやり直せます。"] : [],
+      ...phase === "waiting" ? ["スマホか PC のブラウザで開いて、いつもの本人ログインをしてください。終わると自動で会話に進みます。", "", url, "", "家の画面が開いただけなら、まだ通っていません。^L で新しい QR を出して開き直してください。", "ログインはこの端末のメモリだけに置き、終了すると消えます。24 時間で切れます。"] : phase === "failed" ? [`${{ timeout: "10 分の間に、ブラウザからログインの証明が届きませんでした。", "other-app": "届いた証明が、この家のものではありませんでした。", expired: "届いた証明は期限が切れていました。" }[reason] ?? "届いた証明を読めませんでした。"}^L でやり直せます。`] : [],
       "",
       hint || "^L やり直す  Esc 閉じる  ^C 2 回で終了"
     ];
@@ -4480,6 +4480,7 @@ ${typed}` : text;
       qr.forEach((l, i) => lines.push(l + (side[i] ? `  ${side[i]}` : "")));
     } else if (qr.length && room) {
       lines.push(...qr, ...wrap(guide.at(-1), width_));
+      if (qr.length + 1 >= rows) lines[0] = clip(hint || `${head}  ${guide.at(-1)}`, width_);
     } else lines.push("", ...text(width_));
     while (lines.length < rows) lines.push("");
     return { lines: lines.slice(0, rows), row: 0, col: 0 };
@@ -4654,37 +4655,35 @@ function createLogin({ origin: origin2 = ORIGIN, store = STORE, fetch: fetcher =
     };
     const kid = (res) => /[?&]kid=([0-9a-f]{64})(&|$)/.exec(res.headers.get("location") ?? "")?.[1];
     const gate = await retry(`${origin2}/kohako/api/v1/me`, kid);
-    if (!gate) return false;
+    if (!gate) return "timeout";
     const aud = kid(gate);
     const pair = import_tweetnacl.default.box.keyPair(), key = b64url(pair.publicKey);
-    const back = new URLSearchParams({ aud, token: key });
-    const cli = `${origin2}/cdn-cgi/access/cli?${new URLSearchParams({ aud, edge_token_transfer: "true", redirect_url: `${origin2}?${back}`, send_org_token: "true", token: key })}`;
-    const next = (await get(cli, signal))?.headers.get("location") ?? "";
-    if (!alive()) return false;
-    const url = next.startsWith(`${origin2}/?`) ? next : cli;
+    const url = `${origin2}/kohako/cli?a=${aud}&k=${key.replace(/=+$/, "")}`;
     set({ phase: "waiting", url });
     open(url);
     while (alive()) {
       const res = await get(`${store}transfer/${key}`, signal, 9e4);
-      if (signal.aborted) return false;
+      if (signal.aborted) return "canceled";
+      if (!res !== !!state.offline) set({ phase: "waiting", url, offline: !res });
       if (res?.status !== 200) {
         await sleep(res && res.status < 500 ? 1e3 : 3e3);
         continue;
       }
       const sealed = bytes(res.text), sender = bytes(res.headers.get("service-public-key") ?? "");
       const opened = sealed.length > 24 && sender.length === 32 && import_tweetnacl.default.box.open(sealed.subarray(24), sealed.subarray(0, 24), sender, pair.secretKey);
-      if (!opened) return false;
+      if (!opened) return "unreadable";
       const app2 = claims("." + Buffer.from(opened).toString("base64")).app_token;
       const { aud: audience, exp } = claims(String(app2));
-      if (![audience].flat().includes(aud) || !(exp * 1e3 > now())) return false;
+      if (![audience].flat().includes(aud)) return app2 ? "other-app" : "unreadable";
+      if (!(exp * 1e3 > now())) return "expired";
       token = app2;
       expires = exp * 1e3;
-      return true;
+      return null;
     }
-    return false;
+    return "timeout";
   }
   const api2 = {
-    /** {phase: 'out' | 'preparing' | 'waiting' | 'in' | 'failed', url?, offline?} */
+    /** {phase: 'out' | 'preparing' | 'waiting' | 'in' | 'failed', url?, offline?, reason?} */
     get state() {
       return state;
     },
@@ -4695,11 +4694,11 @@ function createLogin({ origin: origin2 = ORIGIN, store = STORE, fetch: fetcher =
       const mine = new AbortController();
       run = mine;
       set({ phase: "preparing" });
-      const ok = await login2(mine.signal).catch(() => false);
+      const reason = await login2(mine.signal).catch(() => "unreadable");
       if (run !== mine) return false;
       run = null;
-      set({ phase: ok ? "in" : "failed" });
-      return ok;
+      set(reason ? { phase: "failed", reason } : { phase: "in" });
+      return !reason;
     },
     cancel() {
       run?.abort();
