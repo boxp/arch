@@ -25,9 +25,16 @@ jobs:
         timeout-minutes: 3
         with:
           persist-credentials: false
+      - name: The file handed to devices (dist/kohako) matches src/
+        timeout-minutes: 2
+        working-directory: docker/codex-workspace/kohako-cui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          git diff --exit-code -- dist
       - name: Unit tests
         timeout-minutes: 2
-        run: node --test tests/codex-workspace/kohako-cui/app.test.mjs tests/codex-workspace/kohako-cui/sender.test.mjs
+        run: node --test tests/codex-workspace/kohako-cui/{app,login,sender}.test.mjs
   tlc:
     permissions:
       contents: read

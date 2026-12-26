@@ -22,15 +22,21 @@ const REPLACE = new Map(
   }),
 )
 
+// 広い字体のある端末（PC など）では、絵文字なども置き換えずに出す。
+let wide = false
+export const useWideFont = (on) => {
+  wide = on
+}
+
 /** 端末を操作する文字を消し、字体に無い文字を置き換える。返り値に制御文字は改行しか残らない。 */
 export function sanitize(text) {
   let out = ''
   for (const ch of String(text).replace(/\r\n?/g, '\n').replace(/\t/g, '  ').normalize('NFC')) {
     const cp = ch.codePointAt(0)
     if (ch === '\n' || (cp >= 0x20 && cp < 0x7f)) out += ch
-    else if (REPLACE.has(ch)) out += REPLACE.get(ch)
+    else if (!wide && REPLACE.has(ch)) out += REPLACE.get(ch)
     else if (/[\p{Cc}\p{Cf}\p{Mn}\p{Me}\p{Cs}]/u.test(ch) || (cp >= 0x1f3fb && cp <= 0x1f3ff)) continue
-    else if (cp932.has(ch)) out += ch
+    else if (wide || cp932.has(ch)) out += ch
     else {
       const base = ch.normalize('NFKD').replace(/\p{M}/gu, '')
       out += /^[\x20-\x7e]+$/.test(base) ? base : charWidth(ch) === 2 ? '〓' : '?'

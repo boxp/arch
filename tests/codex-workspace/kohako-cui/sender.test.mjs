@@ -174,3 +174,34 @@ test('遅れて届く送信・応答の喪失・ログイン切れ・ほかの�
   }
   assert.ok(recovered > 300 && back > 300, `recovered ${recovered} back ${back}`)
 })
+
+test('^R の確かめ直しがログイン切れ・混雑で断られても、後でもう一度できる', async () => {
+  for (const status of [401, 429]) {
+    const answers = [{ status, body: {} }, { status: 202, body: {} }]
+    let done = false
+    const sender = createSender({
+      sleep: () => new Promise((r) => setImmediate(r)),
+      api: {
+        request: async (id) => ({ status: 200, body: done ? { requestId: id, status: 'done', reply: { text: 'はい', at: 1 } } : { requestId: id, status: 'unknown', error: 'delivery_unconfirmed', retryable: true } }),
+        recheck: async () => { const a = answers.shift(); done = a.status === 202; return a },
+      },
+    })
+    await sender.follow('request-1')
+    await sender.recheck()
+    assert.equal(sender.state.phase, 'idle')
+    assert.equal(sender.state.last.retryable, true)
+    assert.equal(!!sender.state.login, status === 401)
+    await sender.recheck()
+    assert.equal(sender.state.last.reply.text, 'はい')
+  }
+})
+
+test('端末の時計がずれていても、期限は家の時計で決める', async () => {
+  let sent
+  const sender = createSender({
+    now: () => 0, serverNow: () => 1_000_000_000, sleep: () => new Promise((r) => setImmediate(r)),
+    api: { send: async (m) => { sent = m; return { status: 400, body: {} } } },
+  })
+  await sender.send('a')
+  assert.equal(sent.expiresAt, 1_000_000_000 + 9 * 60_000)
+})

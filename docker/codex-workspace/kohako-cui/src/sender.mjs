@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 export const EXPIRES_MS = 9 * 60_000
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 
-export function createSender({ api, now = Date.now, sleep = wait, newId = randomUUID, onChange = () => {}, onReturned = () => {} }) {
+export function createSender({ api, now = Date.now, serverNow = now, sleep = wait, newId = randomUUID, onChange = () => {}, onReturned = () => {} }) {
   let state = { phase: 'idle' }
   const set = (next) => {
     state = { ...state, ...next }
@@ -52,7 +52,7 @@ export function createSender({ api, now = Date.now, sleep = wait, newId = random
       } else {
         // 4xx でも、前に結果の分からない送信があれば「届いていない」とは言えない。期限が過ぎるまで同じ内容で続ける。
         if (!(status >= 400 && status < 500)) uncertain = true
-        else if (now() > expiresAt + 120_000) {
+        else if (serverNow() > expiresAt + 120_000) {
           if (await probe(requestId)) return track(requestId)
           return giveBack('expired')
         }
@@ -86,7 +86,7 @@ export function createSender({ api, now = Date.now, sleep = wait, newId = random
     /** 受け付けたら送信と追跡の終わりを待つ Promise、進行中なら null。 */
     send(text) {
       if (state.phase !== 'idle') return null
-      return deliver(Object.freeze({ requestId: newId(), text, expiresAt: now() + EXPIRES_MS }))
+      return deliver(Object.freeze({ requestId: newId(), text, expiresAt: serverNow() + EXPIRES_MS }))
     },
     /** ほかの画面で始まった依頼を追う。 */
     follow(id) {
@@ -101,7 +101,11 @@ export function createSender({ api, now = Date.now, sleep = wait, newId = random
       set({ phase: 'tracking', since: now() })
       const { status } = await api.recheck(id)
       if (status === 202 || status === 0 || status >= 500) await track(id)
-      else set({ phase: 'idle', last: { ...state.last, retryable: false } })
+      // ログイン切れと混雑は後で変わるので、もう一度できるように残す。
+      else {
+        const login = status === 401 || status === 403
+        set({ phase: 'idle', login, last: { ...state.last, retryable: login || status === 429 } })
+      }
       return true
     },
     async cancel() {

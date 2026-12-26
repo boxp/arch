@@ -13,9 +13,12 @@ export function createApi({ base, headers, timeoutMs = 20_000, fetch: fetcher = 
   /** {status, body}。応答が無い・読めない時は status 0（要求が届いたかは分からない）。 */
   const call = async (method, path, data) => {
     try {
+      const proof = await headers()
+      // 証明が無い・切れた時は、送らずに「ログイン切れ」。
+      if (!proof) return { status: 401, body: {} }
       const res = await fetcher(base + path, {
         method,
-        headers: { ...(await headers()), ...(data ? { 'content-type': 'application/json' } : {}) },
+        headers: { ...proof, ...(data ? { 'content-type': 'application/json' } : {}) },
         body: data ? JSON.stringify(data) : undefined,
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),

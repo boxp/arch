@@ -249,7 +249,7 @@ COPY site-refresh/ /opt/codex-workspace/site-refresh/
 COPY ci-inventory/ /opt/codex-workspace/ci-inventory/
 COPY kohako-telop/ /opt/codex-workspace/kohako-telop/
 COPY kohako-talk/ /opt/codex-workspace/kohako-talk/
-# BOXP-1406: terminal client for Kohako (`kohako --verify`), opened from IS01 through tmux.
+# BOXP-1406: terminal client for Kohako. Devices run dist/kohako themselves; here it is for `kohako --verify`.
 COPY kohako-cui/ /opt/codex-workspace/kohako-cui/
 RUN ln -s /opt/codex-workspace/kohako-cui/kohako /usr/local/bin/kohako && kohako --help
 COPY skills/ /opt/codex-workspace/skills/

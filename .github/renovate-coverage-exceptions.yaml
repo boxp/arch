@@ -154,6 +154,12 @@ exceptions:
     alternative: 不要 (取得物は実行コードではなく、出典ホストと日付を golyat-4 で検査する)。
     review: フィードを差し替えるとき。
 
+  - path: docker/codex-workspace/kohako-cui/dist/kohako
+    match: '<svg version="1\.1" xmlns='
+    reason: 生成物に同梱した qrcode-generator が書き出す SVG の規格の版 (1.1)。依存の固定ではない。
+    alternative: 不要。同梱する npm の版は隣の package.json で Renovate が追う。
+    review: 不要。
+
   - path: tests/codex-workspace/kohako-telop-relay-test.bb
     match: 'xmlns:dc=\\"http://purl\.org/dc/elements/1\.1/'
     reason: 中継テストの RSS fixture にある Dublin Core 名前空間 URI (elements/1.1)。依存の固定ではない。
