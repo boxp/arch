@@ -1556,7 +1556,7 @@
         (fn []
           (let [lines (vec (read-lines (board-path)))
                 p (plan lines {:today today :retain (retain-days (env "CODEX_TASK_BOARD_ARCHIVE_RETAIN_DAYS" ""))}
-                        (fn [id] (when (fs/exists? (ticket-path id)) (ticket-frontmatter id))))
+                        (fn [id] (when (fs/exists? (ticket-path id)) (when-readable nil #(ticket-frontmatter id)))))
                 moves (:move p)
                 new-lines (apply-board lines moves)
                 result (summary lines new-lines p)]
@@ -1603,12 +1603,13 @@
         (catch Exception e
           (log! (str "board archive failed: " (.getMessage e))))))))
 
-(declare sweep-card-recovery!)
+(declare sweep-card-recovery! observe-unreadable-tickets!)
 (defn tick! []
   (recover-locks!)
   (if (draining?)
     (log! (str "runner owner " (owner-id) " is draining; not accepting new tickets"))
     (do
+      (observe-unreadable-tickets!)
       (sync-all!)
       (let [done (collect-completed-futures!)
             _ (apply-wait-requests!)
@@ -1617,7 +1618,9 @@
             _ (sweep-card-recovery!)
             _ (flush-all-pending-review-findings!)
             in-flight-ids (set (keys @in-flight-futures))
-            candidates (candidate-cards)
+            ;; Again right before the starts: the files may have changed since the tick began.
+            hold-starts? (:hold? (observe-unreadable-tickets!))
+            candidates (if hold-starts? [] (candidate-cards))
             new-candidates (vec (remove #(contains? in-flight-ids (:ticket-id %)) candidates))
             {:keys [low? soft? free-bytes free-inode-percent] :as guard} (when (seq new-candidates) (disk-guard))
             {:keys [start relief waiting]} (disk-guard-admit new-candidates guard)
@@ -1717,7 +1720,7 @@
     (->> (parse-board-cards (vec (read-lines (board-path))))
          (keep (fn [{:keys [ticket-id status]}]
                  (when (and (= "blocked" status) (fs/exists? (ticket-path ticket-id))
-                            (= "boxp" (:assignee (ticket-frontmatter ticket-id)))
+                            (= "boxp" (when-readable nil #(:assignee (ticket-frontmatter ticket-id))))
                             (not (contains? #{:pending :firing} (:state (get db ticket-id)))))
                    (let [lines (str/split-lines (slurp (str (ticket-path ticket-id))))
                          line (last (filter #(str/includes? % "Blocked transition recorded:") lines))

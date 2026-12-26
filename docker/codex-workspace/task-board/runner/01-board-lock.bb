@@ -1458,6 +1458,51 @@
          (into {}))
     {}))
 
+;; BOXP-1434 (spec Projects/task-board-unreadable-ticket/spec.md, U1-U4). A ticket
+;; file that exists but holds no frontmatter (0 bytes after a bad sync, cut off,
+;; an I/O error) says nothing about its state. Reading it as a ticket with empty
+;; fields cancelled wait records, and writing to it ended the whole runner
+;; (2026-12-25: 100 restarts). Every read and write of the runner goes through
+;; `readable-ticket-lines`, which throws for that one ticket; the loops skip it.
+(defn ticket-lines-problem [lines]
+  (cond
+    (every? str/blank? lines) "empty"
+    (nil? (frontmatter-range lines)) "no-frontmatter"
+    (empty? (frontmatter-map lines)) "empty-frontmatter"))
+
+(defn unreadable-ticket! [ticket-id reason]
+  (throw (ex-info (str "unreadable ticket " ticket-id ": " reason) {:type :unreadable-ticket :ticket ticket-id :reason reason})))
+
+(defn readable-lines [ticket-id lines]
+  (when-let [problem (ticket-lines-problem lines)] (unreadable-ticket! ticket-id problem))
+  lines)
+
+(defn readable-ticket-text [ticket-id]
+  (try (slurp (str (ticket-path ticket-id)))
+       (catch java.io.FileNotFoundException _
+         (unreadable-ticket! ticket-id (if (fs/exists? (ticket-path ticket-id)) "read-error" "missing")))
+       (catch java.io.IOException _ (unreadable-ticket! ticket-id "read-error"))))
+
+(defn readable-ticket-lines [ticket-id]
+  (readable-lines ticket-id (vec (str/split-lines (readable-ticket-text ticket-id)))))
+
+(defn ticket-problem
+  "Why the existing ticket file cannot be read (`empty`, `no-frontmatter`,
+  `empty-frontmatter`, `read-error`), or nil. A missing file is not a problem
+  here: it keeps its own handling."
+  [ticket-id]
+  (when (fs/exists? (ticket-path ticket-id))
+    (try (readable-ticket-lines ticket-id) nil
+         (catch clojure.lang.ExceptionInfo e
+           (let [reason (:reason (ex-data e))] (when (not= "missing" reason) reason))))))
+
+(defn when-readable
+  "(f), or `default` when the ticket turns out unreadable meanwhile."
+  [default f]
+  (try (f)
+       (catch clojure.lang.ExceptionInfo e
+         (if (= :unreadable-ticket (:type (ex-data e))) default (throw e)))))
+
 (defn set-frontmatter-key [fm-lines key value]
   (let [pattern (re-pattern (str "^" (name key) ":\\s*.*$"))
         replacement (str (name key) ": " value)]
@@ -1474,9 +1519,8 @@
         (fn []
        (check-expected-revs! ticket-id)
        (let [path (ticket-path ticket-id)
-             lines (vec (read-lines path))
-             {:keys [end]} (or (frontmatter-range lines)
-                               (fail (str "missing frontmatter: " path)))
+             lines (readable-ticket-lines ticket-id)
+             {:keys [end]} (frontmatter-range lines)
              before (subvec lines 0 (inc end))
              body (subvec lines (inc end))
              fm-lines (subvec before 1 end)
@@ -1511,7 +1555,7 @@
                     ((resolve 'task-board-todos/write-if-unchanged) path text updated))))))))))))
 
 (defn ticket-frontmatter [ticket-id]
-  (frontmatter-map (vec (read-lines (ticket-path ticket-id)))))
+  (frontmatter-map (readable-ticket-lines ticket-id)))
 
 (defn read-ticket
   "One consistent view of a ticket for a localllm run: text and frontmatter
@@ -1520,14 +1564,20 @@
   E2E: two separate reads let a run see a complete body with an empty
   frontmatter map). Returns {:text :frontmatter}."
   [ticket-id]
-  (let [text (with-vault-writer-lock (fn [] (slurp (str (ticket-path ticket-id)))))]
+  (let [text (with-vault-writer-lock (fn [] (readable-ticket-text ticket-id)))]
     {:text text
-     :frontmatter (frontmatter-map (vec (str/split-lines text)))}))
+     :frontmatter (frontmatter-map (readable-lines ticket-id (vec (str/split-lines text))))}))
 
 (declare append-note-lines!)
 
 (defn append-note! [ticket-id note]
   (append-note-lines! ticket-id note nil))
+
+(defn append-note-if-readable!
+  "For lock recovery: an unreadable ticket gets no note, and the lock is still closed."
+  [ticket-id note]
+  (when-not (when-readable :unreadable #(do (append-note! ticket-id note) nil))
+    true))
 
 (defn append-note-once!
   "BOXP-775: append note unless a line of the ticket already contains marker.
@@ -1552,7 +1602,7 @@
        ((or (resolve 'task-board-todos/with-lock) (fn [_ f] (f))) (ticket-path ticket-id)
         (fn []
        (let [path (ticket-path ticket-id)
-             lines (vec (read-lines path))
+             lines (readable-ticket-lines ticket-id)
              bullet (str "- " (today) ": " note)
              idx (or (section-index lines "## Notes") (dec (count lines)))
              insert-idx (if (= "## Notes" (nth lines idx))
@@ -1588,7 +1638,8 @@
             :when (not (duplicates ticket-id))
             :when (synced-card? card)
             :let [path (ticket-path ticket-id)]
-            :when (fs/exists? path)]
+            :when (and (fs/exists? path) (not (ticket-problem ticket-id)))]
+     (when-readable nil (fn []
       (if (vault-writer-lock-dir)
         ;; With the shared lock, another writer may move the card after the
         ;; snapshot above. Re-read the lane inside the lock so a stale status is
@@ -1612,7 +1663,7 @@
           (cond
             (fn? held) (held)
             (not held) (do (project-ticket-status! ticket-id card)
-                           (when-let [project (observe-assignee! card fm)] (project)))))))))
+                           (when-let [project (observe-assignee! card fm)] (project)))))))))))
 
 ;; BOXP-847 (spec: Projects/task-board-assignment-integrity/spec.md, D4).
 ;; Obsidian Sync merges the Board line by line, so a card move that races
@@ -1673,7 +1724,7 @@
                              id)]
             :when (>= (.getSeconds (java.time.Duration/between (:first-seen entry) (now)))
                       (duplicate-settle-seconds))
-            :when (fs/exists? (ticket-path id))]
+            :when (and (fs/exists? (ticket-path id)) (not (ticket-problem id)))]
       (when-let [{:keys [keep drop rule]}
                  (locking board-mutex
                    (with-vault-writer-lock

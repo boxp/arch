@@ -3622,6 +3622,63 @@ test_card_recovery() {
   rm -rf "${lock_dir}"
 }
 
+# BOXP-1434: an unreadable ticket never ends the runner (vault spec
+# Projects/task-board-unreadable-ticket/spec.md), with and without the vault writer lock.
+test_unreadable_ticket() {
+  local lock_dir
+  lock_dir="$(mktemp -d)"
+  (
+    cd "${ROOT_DIR}"
+    env -u TASK_BOARD_VAULT_WRITER_LOCK_DIR bb tests/codex-workspace/task-board-unreadable-ticket-test.bb
+    TASK_BOARD_VAULT_WRITER_LOCK_DIR="${lock_dir}" bb tests/codex-workspace/task-board-unreadable-ticket-test.bb
+  )
+  rm -rf "${lock_dir}"
+}
+
+# U4 / U6 / U7 with the real runner process and a fake agent: BOXP-981 is emptied
+# before the tick, BOXP-982 during its run (which returns done), BOXP-983 stays fine.
+test_unreadable_ticket_end_to_end() {
+  local tmp vault state bin pid
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  write_board "${vault}" '- [ ] [[Tickets/BOXP-981|BOXP-981: test]] #ticket status::in-progress assignee::codex
+- [ ] [[Tickets/BOXP-982|BOXP-982: test]] #ticket status::in-progress assignee::codex
+- [ ] [[Tickets/BOXP-983|BOXP-983: test]] #ticket status::in-progress assignee::codex'
+  write_ticket "${vault}" BOXP-981 in-progress codex
+  write_ticket "${vault}" BOXP-982 in-progress codex
+  write_ticket "${vault}" BOXP-983 in-progress codex
+  cp "${vault}/Tickets/BOXP-981.md" "${tmp}/981"
+  cp "${vault}/Tickets/BOXP-982.md" "${tmp}/982"
+  : >"${vault}/Tickets/BOXP-981.md"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_SLEEP=4 CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 150); do
+    [[ "$(grep -c 'BOXP-98[23]' "${tmp}/starts" 2>/dev/null)" -ge 2 ]] && break
+    sleep 0.1
+  done
+  : >"${vault}/Tickets/BOXP-982.md"
+  wait "${pid}" || fail "the runner ended on an unreadable ticket: $(tail -5 "${tmp}/tick")"
+  assert_file_not_contains "${tmp}/starts" BOXP-981
+  assert_file_contains "${vault}/Tickets/BOXP-983.md" '^status: done$'
+  [[ ! -s "${vault}/Tickets/BOXP-981.md" && ! -s "${vault}/Tickets/BOXP-982.md" ]] || fail 'an unreadable ticket was written'
+  assert_run_summary_contains "${state}" BOXP-982 ':status :transition-pending'
+  # Restored: BOXP-981 runs for the first time; the finished BOXP-982 is not run again.
+  cp "${tmp}/981" "${vault}/Tickets/BOXP-981.md"
+  cp "${tmp}/982" "${vault}/Tickets/BOXP-982.md"
+  rm -f "${tmp}/starts"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1 || fail 'the tick after the restore failed'
+  assert_file_contains "${tmp}/starts" BOXP-981
+  assert_file_not_contains "${tmp}/starts" BOXP-982
+  assert_file_contains "${vault}/Tickets/BOXP-981.md" '^status: done$'
+  assert_file_contains "${vault}/Tickets/BOXP-982.md" '結果返却済みの保留'
+}
+
 test_continuation_progress_policy_end_to_end() {
   local tmp vault state bin prompt_log round
   tmp="$(mktemp -d)"
