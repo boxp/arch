@@ -9,7 +9,7 @@ export const verifierHeaders = (file = VERIFY_TOKEN) => async () => ({
   authorization: `Bearer ${(await readFile(file, 'utf8')).trim()}`,
 })
 
-export function createApi({ base, headers, timeoutMs = 20_000, fetch: fetcher = fetch }) {
+export function createApi({ base, headers, timeoutMs = 20_000, downloadMs = 600_000, fetch: fetcher = fetch }) {
   /** {status, body}。応答が無い・読めない時は status 0（要求が届いたかは分からない）。 */
   const call = async (method, path, data) => {
     try {
@@ -36,7 +36,22 @@ export function createApi({ base, headers, timeoutMs = 20_000, fetch: fetcher = 
       return { status: 0, body: {} }
     }
   }
+  /** 大きなファイルをメモリへ読む。応答が無い時は status 0。 */
+  const download = async (path) => {
+    try {
+      const proof = await headers()
+      if (!proof) return { status: 401 }
+      const res = await fetcher(base + path, { headers: proof, redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(downloadMs) })
+      if (res.status >= 300 && res.status < 400) return { status: 401 }
+      return { status: res.status, bytes: Buffer.from(await res.arrayBuffer()) }
+    } catch {
+      return { status: 0 }
+    }
+  }
   return {
+    /** 読むだけの口（盤）。 */
+    get: (path) => call('GET', path),
+    download,
     // views: 家の画面と同じ指示文で答えてもらう印。
     send: ({ requestId, text, expiresAt }) => call('POST', 'messages', { requestId, kind: 'text', text, expiresAt, views: true }),
     request: (id) => call('GET', `requests/${id}`),

@@ -1,6 +1,6 @@
 # kohako-cui — 端末でコハコと話す
 
-IS01・PC など、手元の端末だけで動く日本語 CUI。家（`https://kohako-home.b0xp.io`）へ直接つなぎ、家の画面と同じ本人の会話の続きを読み書きする。SSH・tmux・codex-workspace は要らない。決まりの正本は vault `Projects/is01/kohako-cui-spec.md`（BOXP-1406）。
+IS01・PC など、手元の端末だけで動く日本語 CUI。家（`https://kohako-home.b0xp.io`）へ直接つなぎ、家の画面と同じ本人の会話の続きを読み書きする。SSH・tmux・codex-workspace は要らない。コハコの姿、盤（タスク盤・障害盤）、コハコ G の声での読み上げも入っている。決まりの正本は vault `Projects/is01/kohako-cui-spec.md`（BOXP-1406・BOXP-1440）。
 
 ## 入れる
 
@@ -37,6 +37,9 @@ Windows は同じファイルを置いて `node kohako`。更新は同じ手順�
 | ^D 2 回 | 終了 |
 | ^L | ログイン（切れた時・やり直す時） |
 | ^R | 届いたか分からずに終わった発言を、同じ番号のまま確かめ直す |
+| ^O | 盤を開く・会話へ戻る |
+| ^T | 声を入れる・切る（読み上げ中に Esc で、その返事だけ止める） |
+| ^P | コハコの絵を消す・出す |
 
 - 許可はここではできない。家の画面で選ぶ。
 - 会話・下書き・証明はプロセスのメモリだけに置く。ログもファイルも書かない。終わると端末の履歴にも残らない。
@@ -44,10 +47,19 @@ Windows は同じファイルを置いて `node kohako`。更新は同じ手順�
 
 IS01 で日本語を打つのは、いつもの Ctrl+空白（uim-fep + anthy）。変換した語は anthy の学習として端末に残る（この CUI に限らない）。
 
+## 姿・盤・声
+
+- 絵は 96 桁 × 24 行・256 色以上の端末で出る（150 桁 × 42 行以上なら大きい絵）。小さい画面では 1 行目の顔文字だけになり、会話の広さは変わらない。`--no-face` で初めから消せる。
+- 盤は読むだけ。↑↓ で選び、Enter で開き、←→ で列や節を飛び、Tab でタスク盤と障害盤を替え、Esc で戻る。書きかけの文は残る。
+- 声は初めは切れている。^T か、起動時の `kohako --voice` で入る。入れるたびに声と読みのモデル（約 10 MB）を家からメモリへ取り、この端末の中で合成する。返事の文は外へ送らず、ファイルにも書かない。
+- 読むのは、ここから送った発言の返事だけ。
+- 音は端末の再生コマンドで出す。Linux は `paplay`（pulseaudio-utils）・`aplay`（alsa-utils）・`play`（sox）・`ffplay` のどれか、Windows と WSL は標準の PowerShell、mac は `brew install sox`。無ければ理由を出して、会話だけ続ける。
+- **IS01 の今のカーネルには音のドライバが無いので、IS01 では声は出ない**（^T で「音を出せません」と出る）。Windows・WSL・mac の実機での音は未確認。
+
 ## codex-workspace の中で
 
 `kohako --verify` は検証用の会話につながる。本人の会話とは混ざらない。IS01 の旧い経路（`is01-term` から SSH で開く）も `IS01_TERM_POD_CMD='kohako --verify --then-shell' is01-term kohako` のまま残してある。
 
 ## 直す
 
-`src/` を直したら `npm ci && npm run build` で `dist/kohako` を作り直し、一緒に commit する（CI が一致を確かめる）。試験は `node --test tests/codex-workspace/kohako-cui/*.test.mjs`、送信順序のモデルは `tests/codex-workspace/tla-kohako-cui-model/`。
+`src/` を直したら `npm ci && npm run build` で `dist/kohako` を作り直し、一緒に commit する（CI が一致を確かめる）。絵は `apps/kohako-studio/web/public/kohako/studio/`、名前の読みと声の照合値は `apps/kohako-studio/web/src/home/` の `chibi.ts`・`voice-g.ts` を取り込むので、そちらを直した時も作り直す。声の重みと非公開の絵は入れない。同梱する chibi-runtime の許諾は `chibi-runtime-LICENSE.txt`（Apache-2.0）。試験は `node --test tests/codex-workspace/kohako-cui/*.test.mjs`、送信順序のモデルは `tests/codex-workspace/tla-kohako-cui-model/`。
