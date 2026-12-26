@@ -2,6 +2,8 @@ import { reviews } from './review'
 import { attachJumpEnds } from './jumpends'
 import { LinkNav } from './linknav'
 import { noteHash, obsidianNoteUrl, parseMarkdown, renderMarkdown, setNoteHome, refreshNoteLinks } from './markdown'
+import { drawDiagrams } from './diagram'
+import { noteMedia } from './notemedia'
 import { attachPreviewWide } from './previewWide'
 import { downloadPreview, markdownFile, previewFile, type PreviewFile } from './previewDownload'
 
@@ -113,6 +115,8 @@ export function initNotePreview(opts: {
   const nav = new LinkNav(history)
   let review: ReturnType<typeof reviews> | undefined
   let pdf: AbortController | undefined
+  /** BOXP-1441: 表示中の本文の図・動画・音声。描き直し・切替・閉じるで取得をやめ、写しを捨てる。 */
+  let assets: AbortController | undefined
   let downloadable: PreviewFile | undefined
   function setDownload(file?: PreviewFile) {
     downloadable = file
@@ -152,6 +156,9 @@ export function initNotePreview(opts: {
     body.replaceChildren(box)
   }
   function draw(note: NoteDoc) {
+    assets?.abort()
+    assets = new AbortController()
+    const media = noteMedia(assets.signal)
     const { props, body: text } = splitFrontmatter(note.text)
     const frag = document.createDocumentFragment()
     if (props.length) {
@@ -172,9 +179,10 @@ export function initNotePreview(opts: {
     }
     const md = document.createElement('div')
     md.className = 'md np-md'
-    md.append(renderMarkdown(text, document, { preview: true, notePreview: true, base: note.path }))
+    md.append(renderMarkdown(text, document, { preview: true, notePreview: true, base: note.path, media }))
     frag.append(md)
     body.replaceChildren(frag)
+    drawDiagrams(body, media, assets.signal)
     // 横に送れる表だけに「表は横に送れます →」を出す（送り位置を戻す前に、同じ流れで足す）。
     for (const t of Array.from(body.querySelectorAll<HTMLElement>('.md-table')))
       if (t.scrollWidth > t.clientWidth + 1) {
@@ -213,6 +221,7 @@ export function initNotePreview(opts: {
     const isPdf = /\.pdf$/i.test(path)
     tocBtn.textContent = isPdf ? 'ページ一覧' : '目次'
     if (!again || isPdf || isImage) {
+      assets?.abort()
       setDownload()
       review?.destroy()
       review = undefined
@@ -378,6 +387,7 @@ export function initNotePreview(opts: {
     review?.destroy()
     review = undefined
     seq++
+    assets?.abort()
     pdf?.abort()
     pdf = undefined
     openPath = undefined
