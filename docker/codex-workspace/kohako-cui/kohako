@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# 端末でコハコと話す（BOXP-1406）。使い方は README.md。
+set -u
+shell=0
+args=()
+for a in "$@"; do
+	if [[ "${a}" == --then-shell ]]; then shell=1; else args+=("${a}"); fi
+done
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+node "${here}/src/main.mjs" ${args[@]+"${args[@]}"}
+status=$?
+# tmux の最初の命令として開かれた時、終わると画面ごと消えてしまうので shell に戻す。
+if ((shell)); then exec "${SHELL:-/bin/bash}" -l; fi
+exit "${status}"

@@ -249,6 +249,9 @@ COPY site-refresh/ /opt/codex-workspace/site-refresh/
 COPY ci-inventory/ /opt/codex-workspace/ci-inventory/
 COPY kohako-telop/ /opt/codex-workspace/kohako-telop/
 COPY kohako-talk/ /opt/codex-workspace/kohako-talk/
+# BOXP-1406: terminal client for Kohako (`kohako --verify`), opened from IS01 through tmux.
+COPY kohako-cui/ /opt/codex-workspace/kohako-cui/
+RUN ln -s /opt/codex-workspace/kohako-cui/kohako /usr/local/bin/kohako && kohako --help
 COPY skills/ /opt/codex-workspace/skills/
 # BOXP-634: Owner-only login page for the AI CLIs (codex-auth.b0xp.io).
 COPY auth-gateway/ /opt/codex-workspace/auth-gateway/
