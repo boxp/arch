@@ -1,0 +1,248 @@
+// 画面の状態と操作。端末とネットワークには触らない（main.mjs がつなぐ）。
+import { createEditor } from './editor.mjs'
+import { createSender } from './sender.mjs'
+import { clip, sanitize, width, wrap } from './text.mjs'
+
+/** かなの確定直後の Enter を送信にしない時間。IS01 で Enter を押し続けた時の連打（約 33ms ごと）も止まる。 */
+export const COMMIT_GUARD_MS = 400
+const CONFIRM_MS = 3000
+const INPUT_ROWS = 5
+
+const clock = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+
+const ERRORS = {
+  busy: 'ほかの返事の途中なので、送っていません。下書きに戻しました。',
+  expired: '期限までに届かなかったので、送っていません。下書きに戻しました。',
+  too_large: '長すぎて送れません。下書きに戻しました。',
+  rejected: '家が受け付けませんでした。送っていません。下書きに戻しました。',
+}
+const ENDINGS = {
+  cancelled: '（止めました）',
+  hermes_unavailable: '（コハコにつながらず、届いていません）',
+  delivery_unconfirmed: '（コハコに届いたか確認できませんでした）',
+  gone: '（結果を確認できません。家の画面で確かめてください）',
+}
+const ending = (e) =>
+  `${ENDINGS[e.error] ?? (e.status === 'unknown' ? '（結果を確認できませんでした）' : '（返事を作れませんでした）')}${e.retryable ? ' ^R で同じ発言のまま確かめ直せます' : ''}`
+
+export function createApp({ api, now = Date.now, sleep, newId, limit = 500, label = '', onChange = () => {}, onQuit = () => {} }) {
+  const editor = createEditor()
+  let items = [], rev, offline = false, login = false, hint = '', fromBottom = 0, seen = 0, page = 10, cols = 60
+  let guardUntil = 0, confirm = null, pick = -1, refreshing = null
+
+  const sender = createSender({
+    api, now, sleep, newId,
+    onChange,
+    onReturned: (text, reason) => {
+      // 待つ間に書いた続きがあれば、消さずに後ろへ残す。
+      const typed = editor.text
+      editor.text = typed ? `${text}\n${typed}` : text
+      hint = ERRORS[reason]
+    },
+  })
+  const settle = (done) => done?.then(() => refresh()).then(onChange)
+
+  /** 家にある履歴を読み直す。ほかの画面で進行中の依頼があれば、その返事も追う。 */
+  function refresh() {
+    refreshing ??= (async () => {
+      const { status, body } = await api.transcript(rev)
+      login = status === 401 || status === 403
+      offline = status !== 200 && !login
+      if (status !== 200) return
+      if (!body.unchanged && Array.isArray(body.items)) {
+        items = body.items
+        rev = body.rev
+      }
+      if (body.active && !sender.busy) settle(sender.follow(body.active.requestId))
+    })().finally(() => {
+      refreshing = null
+      onChange()
+    })
+    return refreshing
+  }
+
+  function submit() {
+    const text = editor.text
+    if (!text.trim()) return
+    if (now() < guardUntil) {
+      guardUntil = now() + COMMIT_GUARD_MS
+      hint = '確定の直後なので送っていません。もう一度 Enter で送信。'
+      return
+    }
+    if (sender.busy) {
+      hint = '返事の途中です。終わってから Enter で送れます。'
+      return
+    }
+    const size = limit === 500 ? text.length : [...text].length
+    if (size > limit) {
+      hint = `長すぎて送れません（${size} / ${limit} 文字）。`
+      return
+    }
+    editor.text = ''
+    pick = -1
+    fromBottom = 0
+    guardUntil = now() + COMMIT_GUARD_MS
+    settle(sender.send(text))
+  }
+
+  /** 2 度押しで実行する操作。小さなキーの押し間違いで終わらせない。 */
+  function twice(id, message, run) {
+    if (confirm?.id === id && now() < confirm.until) {
+      confirm = null
+      hint = ''
+      run()
+    } else {
+      confirm = { id, until: now() + CONFIRM_MS }
+      hint = message
+    }
+  }
+
+  function interrupt() {
+    const { phase } = sender.state
+    if (phase === 'tracking')
+      return twice('stop', 'もう一度 ^C で返事を止めます。', () => {
+        void sender.cancel().then((ok) => {
+          hint = ok ? '' : '止められたか確認できません。'
+          onChange()
+        })
+      })
+    quit()
+  }
+  function quit() {
+    const { phase } = sender.state
+    const warn = phase !== 'idle' && phase !== 'tracking' ? '送ったか確認中です。' : editor.text.trim() ? '下書きは消えます。' : ''
+    twice('quit', `${warn}もう一度押すと終わります。`, onQuit)
+  }
+
+  const choices = () => {
+    const last = items.at(-1)
+    return last?.current === false ? [] : (last?.reply?.choices ?? [])
+  }
+  function choose() {
+    const list = choices().map((c) => (c.label ? `${c.value}：${c.label}` : c.value))
+    if (!list.length || (editor.text && !list.includes(editor.text))) return
+    pick = (pick + 1) % list.length
+    editor.text = list[pick]
+  }
+
+  const scroll = (n) => {
+    fromBottom = Math.max(0, fromBottom + n)
+  }
+  const KEYS = {
+    enter: submit,
+    newline: () => editor.insert('\n'),
+    tab: choose,
+    backspace: () => editor.backspace(),
+    delete: () => editor.delete(),
+    left: () => editor.left(),
+    right: () => editor.right(),
+    up: () => editor.vertical(-1, cols) || scroll(2),
+    down: () => editor.vertical(1, cols) || scroll(-2),
+    pageup: () => scroll(page),
+    pagedown: () => scroll(-page),
+    home: () => editor.home(),
+    end: () => editor.end(),
+    escape: () => {
+      fromBottom = 0
+    },
+    'ctrl-a': () => editor.home(),
+    'ctrl-e': () => editor.end(),
+    'ctrl-b': () => scroll(page),
+    'ctrl-f': () => scroll(-page),
+    'ctrl-k': () => editor.killToEnd(),
+    'ctrl-u': () => editor.killToStart(),
+    'ctrl-c': interrupt,
+    'ctrl-d': quit,
+    'ctrl-r': () => settle(sender.recheck()),
+  }
+  function input(event) {
+    if (!(event.key === 'ctrl-c' || event.key === 'ctrl-d')) confirm = null
+    if (event.key !== 'enter' && !confirm) hint = ''
+    if (event.text) {
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: ASCII 以外を含むか
+      if (/[^\x00-\x7f]/.test(event.text)) guardUntil = now() + COMMIT_GUARD_MS
+      editor.insert(event.text)
+    } else KEYS[event.key]?.()
+    onChange()
+  }
+
+  function status() {
+    const { phase, view, since } = sender.state
+    const cut = offline || sender.state.offline ? '切断中・つなぎ直しています' : ''
+    if (login || sender.state.login) return 'ログイン切れ'
+    if (phase === 'idle') return cut || '待機中'
+    if (phase === 'posting' && !sender.state.doubt) return '送信中'
+    if (phase !== 'tracking') return '届いたか確認中'
+    if (cut) return cut
+    if (view?.status === 'approval') return '許可待ち'
+    if (view?.delivery) return view.delivery.phase === 'confirming' ? '受付確認中' : '再接続待ち'
+    // 5 秒ごとに変える。画面の差分を無線へ流す量を抑える。
+    const sec = Math.floor((now() - since) / 5000) * 5
+    const running = view?.activity?.steps?.filter((s) => s.status === 'running').at(-1)?.tool
+    return `考え中 ${sec >= 60 ? `${Math.floor(sec / 60)}分` : ''}${sec % 60}秒${running ? ` ${running}` : ''}`
+  }
+
+  function conversation(width) {
+    const out = []
+    const block = (who, at, text) => {
+      if (out.length) out.push('')
+      out.push(clip(`■ ${who}${at ? `  ${clock.format(at)}` : ''}`, width))
+      out.push(...wrap(sanitize(text).replace(/\*\*(.+?)\*\*/g, '$1'), width))
+    }
+    const reply = (e) => {
+      const extra = e.reply?.views?.length ? '\n（地図や図は家の画面で見られます）' : ''
+      const list = e.reply?.choices?.length ? '\n（Tab で選択肢を入力）' : ''
+      if (e.reply) block('コハコ', e.reply.at, e.reply.text + extra + list)
+      if (e.status === 'failed' || e.status === 'unknown') block('コハコ', 0, ending(e))
+    }
+    const { requestId, text, last } = sender.state
+    for (const item of items) {
+      const files = item.attachments?.length ? `\n（添付: ${item.attachments.join('、')}）` : ''
+      block('あなた', item.at, (item.text ?? '（本文は家の画面で見られます）') + files)
+      reply(item.requestId === last?.requestId ? { ...item, ...last } : item)
+    }
+    // 送ったばかりの発言は、家の履歴に載るまで手元の本文で出す。
+    if (requestId && text !== undefined && !items.some((i) => i.requestId === requestId)) {
+      block('あなた', sender.state.since, text)
+      if (last) reply(last)
+    }
+    const view = sender.busy ? sender.state.view : null
+    if (view?.approval)
+      block('許可が必要です', 0, `${view.approval.summary}\n家の画面（kohako-home）で許可か拒否を選んでください。ここでは ^C で止めるだけできます。`)
+    return out
+  }
+
+  /** 画面 1 枚。lines はちょうど rows 行で、どの行も cols 桁以内。 */
+  function render(rows, width_) {
+    cols = Math.max(10, width_ - 2)
+    const box = editor.view(cols)
+    const shown = Math.min(INPUT_ROWS, box.lines.length, Math.max(1, rows - 5))
+    const first = Math.min(Math.max(0, box.row - shown + 1), box.lines.length - shown)
+    const body = Math.max(1, rows - shown - 3)
+    page = Math.max(1, body - 2)
+    const all = conversation(width_)
+    // 読み返している間に返事が増えても、見ている場所を動かさない。
+    if (fromBottom > 0 && all.length > seen) fromBottom += all.length - seen
+    seen = all.length
+    fromBottom = Math.min(fromBottom, Math.max(0, all.length - body))
+    const start = Math.max(0, all.length - body - fromBottom)
+    const visible = all.slice(start, start + body)
+    while (visible.length < body) visible.push('')
+    const right = fromBottom > 0 ? `下に${fromBottom}行` : ''
+    const left = clip(`コハコ${label}  ${status()}`, width_ - width(right) - 1)
+    const help = sender.state.phase === 'tracking' ? '^C 停止  ↑↓ 読み返す' : 'Enter 送信  ^J 改行  ↑↓ 読み返す  ^D 終了'
+    return {
+      lines: [
+        left + ' '.repeat(Math.max(1, width_ - width(left) - width(right))) + right,
+        ...visible,
+        '-'.repeat(width_),
+        ...box.lines.slice(first, first + shown).map((l, i) => `${first + i === 0 ? '>' : ' '} ${l}`),
+        clip(sanitize(hint) || help, width_),
+      ],
+      row: 2 + body + box.row - first,
+      col: Math.min(width_ - 1, 2 + box.col),
+    }
+  }
+
+  return { input, refresh, render, status, sender, editor, get hint() { return hint } }
+}

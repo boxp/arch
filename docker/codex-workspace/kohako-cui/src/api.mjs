@@ -1,0 +1,44 @@
+// 家の BFF を呼ぶ。応答の本文・証明をログにもファイルにも書かない。
+import { readFile } from 'node:fs/promises'
+
+export const VERIFY_BASE = 'http://kohako-studio.kohako-studio.svc.cluster.local/kohako/api/v1/'
+export const VERIFY_TOKEN = '/var/run/secrets/kohako-bff-verifier/token'
+
+/** 検証用の身元。token は入れ替わるので毎回読む。 */
+export const verifierHeaders = (file = VERIFY_TOKEN) => async () => ({
+  authorization: `Bearer ${(await readFile(file, 'utf8')).trim()}`,
+})
+
+export function createApi({ base, headers, timeoutMs = 20_000, fetch: fetcher = fetch }) {
+  /** {status, body}。応答が無い・読めない時は status 0（要求が届いたかは分からない）。 */
+  const call = async (method, path, data) => {
+    try {
+      const res = await fetcher(base + path, {
+        method,
+        headers: { ...(await headers()), ...(data ? { 'content-type': 'application/json' } : {}) },
+        body: data ? JSON.stringify(data) : undefined,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      // Access のログイン画面への転送は「ログイン切れ」。
+      if (res.status >= 300 && res.status < 400) return { status: 401, body: {} }
+      const raw = await res.text()
+      try {
+        return { status: res.status, body: JSON.parse(raw) ?? {} }
+      } catch {
+        // 2xx なのに家の応答でないものは、受け付けたことにしない。
+        return { status: res.ok ? 0 : res.status, body: {} }
+      }
+    } catch {
+      return { status: 0, body: {} }
+    }
+  }
+  return {
+    // views: 家の画面と同じ指示文で答えてもらう印。
+    send: ({ requestId, text, expiresAt }) => call('POST', 'messages', { requestId, kind: 'text', text, expiresAt, views: true }),
+    request: (id) => call('GET', `requests/${id}`),
+    cancel: (id) => call('POST', `requests/${id}/cancel`, {}),
+    recheck: (id) => call('POST', `requests/${id}/retry`, {}),
+    transcript: (rev) => call('GET', `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ''}`),
+  }
+}
