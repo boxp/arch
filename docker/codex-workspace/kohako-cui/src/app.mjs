@@ -234,13 +234,13 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
 
   /** ログイン画面。QR が入らない大きさなら URL だけを出す。 */
   function loginScreen(rows, width_) {
-    const { phase, url, offline: cut } = access.state
-    const head = { preparing: cut ? '切断中・つなぎ直しています' : 'ログインの準備中', waiting: 'ログイン待ち', failed: 'ログインできませんでした' }[phase]
+    const { phase, url, offline: cut, reason } = access.state
+    const head = { preparing: cut ? '切断中・つなぎ直しています' : 'ログインの準備中', waiting: cut ? '切断中・つなぎ直しています' : 'ログイン待ち', failed: 'ログインできませんでした' }[phase]
     const guide = [
       ...(phase === 'waiting'
-        ? ['スマホか PC のブラウザで開いて、いつもの本人ログインをしてください。終わると自動で会話に進みます。', '', url, '', 'ログインはこの端末のメモリだけに置き、終了すると消えます。24 時間で切れます。']
+        ? ['スマホか PC のブラウザで開いて、いつもの本人ログインをしてください。終わると自動で会話に進みます。', '', url, '', '家の画面が開いただけなら、まだ通っていません。^L で新しい QR を出して開き直してください。', 'ログインはこの端末のメモリだけに置き、終了すると消えます。24 時間で切れます。']
         : phase === 'failed'
-          ? ['時間切れか、受け取れない応答でした。^L でやり直せます。']
+          ? [`${{ timeout: '10 分の間に、ブラウザからログインの証明が届きませんでした。', 'other-app': '届いた証明が、この家のものではありませんでした。', expired: '届いた証明は期限が切れていました。' }[reason] ?? '届いた証明を読めませんでした。'}^L でやり直せます。`]
           : []),
       '',
       hint || '^L やり直す  Esc 閉じる  ^C 2 回で終了',
@@ -256,6 +256,8 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     } else if (qr.length && room) {
       // URL より QR を優先し、残りの行に操作だけを出す。
       lines.push(...qr, ...wrap(guide.at(-1), width_))
+      // QR で行が埋まる時（60×26）は、操作と確認を 1 行目に出す。
+      if (qr.length + 1 >= rows) lines[0] = clip(hint || `${head}  ${guide.at(-1)}`, width_)
     } else lines.push('', ...text(width_))
     while (lines.length < rows) lines.push('')
     return { lines: lines.slice(0, rows), row: 0, col: 0 }
