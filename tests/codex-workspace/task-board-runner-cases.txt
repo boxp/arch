@@ -224,3 +224,4 @@ test_transition_done_hold_survives_stop
 test_card_recovery
 test_unreadable_ticket
 test_unreadable_ticket_end_to_end
+test_start_guard
