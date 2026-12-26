@@ -1,18 +1,24 @@
 // kohako: 端末でコハコと話す。使い方と決まりは README.md。
 // 会話の本文・下書き・証明はこのプロセスのメモリだけに置く。ログもファイルも書かない。
+import { spawn } from 'node:child_process'
 import { createApi, VERIFY_BASE, verifierHeaders } from './api.mjs'
 import { createApp } from './app.mjs'
 import { createKeys } from './keys.mjs'
+import { createLogin, ORIGIN, STORE } from './login.mjs'
+import { useWideFont } from './text.mjs'
 
-const usage = `使い方: kohako --verify
-  --verify      検証用の会話で動かす（本人の会話とは別で、混ざらない）
-  --then-shell  終わったら普通の shell に戻る（IS01 から直接開く時）
+const usage = `使い方: kohako
+  （なし）      本人の会話につなぐ。初めにブラウザでの本人ログインが要る
+  --verify      検証用の会話で動かす（codex-workspace の中だけ。本人の会話とは混ざらない）
+  --font=basic  絵文字などを 〓 に置き換える（IS01 では自動）
+  --font=wide   置き換えない（PC では自動）`
 
-本人の会話につなぐログインは、まだありません（BOXP-1406）。`
-
-if (!process.argv.includes('--verify')) {
+const args = process.argv.slice(2)
+const verify = args.includes('--verify')
+const unknown = args.find((a) => !['--verify', '--font=basic', '--font=wide', '--help'].includes(a))
+if (unknown || args.includes('--help')) {
   console.error(usage)
-  process.exit(process.argv.includes('--help') ? 0 : 64)
+  process.exit(unknown ? 64 : 0)
 }
 if (!process.stdin.isTTY || !process.stdout.isTTY) {
   console.error('端末の中で動かしてください。')
@@ -20,14 +26,40 @@ if (!process.stdin.isTTY || !process.stdout.isTTY) {
 }
 
 const out = process.stdout
-const api = createApi({
-  base: process.env.KOHAKO_CUI_BASE ?? VERIFY_BASE,
-  headers: verifierHeaders(process.env.KOHAKO_CUI_TOKEN_FILE),
-})
+// 端末の時計がずれていても送れるように、期限は家の応答の時刻で決める。
+let skew = 0
+const serverNow = () => Date.now() + skew
+const timed = async (url, init) => {
+  const res = await fetch(url, init)
+  const at = Date.parse(res.headers.get('date') ?? '')
+  if (at) skew = Math.abs(at - Date.now()) > 5000 ? at - Date.now() : 0
+  return res
+}
+// 試験用に、同じ端末の中の模擬の家へ向ける。証明を外へ送らないよう、行き先は 127.0.0.1 だけ。
+const local = /^http:\/\/127\.0\.0\.1:\d+$/.exec(process.env.KOHAKO_CUI_TEST_ORIGIN ?? '')?.[0]
+const origin = local ?? ORIGIN
+const login = verify
+  ? undefined
+  : createLogin({ origin, store: local ? `${local}/store/` : STORE, fetch: timed, now: serverNow, open: openBrowser, onChange: () => paint() })
+const api = createApi(
+  verify
+    ? { base: process.env.KOHAKO_CUI_BASE ?? VERIFY_BASE, headers: verifierHeaders(process.env.KOHAKO_CUI_TOKEN_FILE), fetch: timed }
+    : { base: `${origin}/kohako/api/v1/`, headers: login.headers, fetch: timed },
+)
+// IS01 の字体は CP932 の範囲だけ。検証用は IS01 の画面に映す使い方がある。
+useWideFont(args.includes('--font=wide') || (!args.includes('--font=basic') && !verify && process.arch !== 'arm'))
+
+/** PC では既定のブラウザを開く。開けなくても画面の QR と URL で進める。 */
+function openBrowser(url) {
+  const { DISPLAY, WAYLAND_DISPLAY } = process.env
+  const [cmd, ...rest] =
+    process.platform === 'darwin' ? ['open'] : process.platform === 'win32' ? ['rundll32', 'url.dll,FileProtocolHandler'] : DISPLAY || WAYLAND_DISPLAY ? ['xdg-open'] : []
+  if (cmd) spawn(cmd, [...rest, url], { stdio: 'ignore', detached: true }).on('error', () => {}).unref()
+}
 const keys = createKeys()
 let painted = [], queued = false, lastKey = Date.now(), lastRead = 0, escape
 
-const app = createApp({ api, limit: 500, label: '（検証用）', onChange: paint, onQuit: () => leave(0) })
+const app = createApp({ api, login, serverNow, limit: verify ? 500 : 100_000, label: verify ? '（検証用）' : '', onChange: paint, onQuit: () => leave(0) })
 
 function paint() {
   if (queued) return
@@ -82,7 +114,8 @@ function read() {
   lastRead = Date.now()
   void app.refresh()
 }
-read()
+if (verify) read()
+else app.signIn()
 // 触っている間は 15 秒ごと、10 分触らなければ 60 秒ごとに、ほかの画面での発言を読む。
 setInterval(() => {
   const every = Date.now() - lastKey > 600_000 ? 60_000 : 15_000

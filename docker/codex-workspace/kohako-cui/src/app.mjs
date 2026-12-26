@@ -1,5 +1,6 @@
 // 画面の状態と操作。端末とネットワークには触らない（main.mjs がつなぐ）。
 import { createEditor } from './editor.mjs'
+import { qrLines } from './qr.mjs'
 import { createSender } from './sender.mjs'
 import { clip, sanitize, width, wrap } from './text.mjs'
 
@@ -7,6 +8,8 @@ import { clip, sanitize, width, wrap } from './text.mjs'
 export const COMMIT_GUARD_MS = 400
 const CONFIRM_MS = 3000
 const INPUT_ROWS = 5
+// biome-ignore lint/suspicious/noControlCharactersInRegex: 色の指定
+const ESC = /\x1b\[[0-9;]*m/g
 
 const clock = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 
@@ -25,13 +28,13 @@ const ENDINGS = {
 const ending = (e) =>
   `${ENDINGS[e.error] ?? (e.status === 'unknown' ? '（結果を確認できませんでした）' : '（返事を作れませんでした）')}${e.retryable ? ' ^R で同じ発言のまま確かめ直せます' : ''}`
 
-export function createApp({ api, now = Date.now, sleep, newId, limit = 500, label = '', onChange = () => {}, onQuit = () => {} }) {
+export function createApp({ api, login: access, now = Date.now, serverNow = now, sleep, newId, limit = 500, label = '', onChange = () => {}, onQuit = () => {} }) {
   const editor = createEditor()
   let items = [], rev, offline = false, login = false, hint = '', fromBottom = 0, seen = 0, page = 10, cols = 60
   let guardUntil = 0, confirm = null, pick = -1, refreshing = null
 
   const sender = createSender({
-    api, now, sleep, newId,
+    api, now, serverNow, sleep, newId,
     onChange,
     onReturned: (text, reason) => {
       // 待つ間に書いた続きがあれば、消さずに後ろへ残す。
@@ -60,6 +63,16 @@ export function createApp({ api, now = Date.now, sleep, newId, limit = 500, labe
     })
     return refreshing
   }
+
+  /** 本人のログインを始める（検証用では無い）。通ったら履歴を読み、送りかけの発言も sender が同じ番号で送り直す。 */
+  const signIn = () =>
+    void access?.start().then((ok) => {
+      if (ok) {
+        login = false
+        void refresh()
+      }
+    })
+  const signingIn = () => ['preparing', 'waiting', 'failed'].includes(access?.state.phase)
 
   function submit() {
     const text = editor.text
@@ -153,12 +166,18 @@ export function createApp({ api, now = Date.now, sleep, newId, limit = 500, labe
     'ctrl-u': () => editor.killToStart(),
     'ctrl-c': interrupt,
     'ctrl-d': quit,
+    'ctrl-l': signIn,
     'ctrl-r': () => settle(sender.recheck()),
   }
   function input(event) {
     if (!(event.key === 'ctrl-c' || event.key === 'ctrl-d')) confirm = null
     if (event.key !== 'enter' && !confirm) hint = ''
-    if (event.text) {
+    if (signingIn()) {
+      // ログイン画面では書きかけに触らない。
+      if (event.key === 'escape') access.cancel()
+      else if (event.key === 'ctrl-l') signIn()
+      else if (event.key === 'ctrl-c' || event.key === 'ctrl-d') quit()
+    } else if (event.text) {
       // biome-ignore lint/suspicious/noControlCharactersInRegex: ASCII 以外を含むか
       if (/[^\x00-\x7f]/.test(event.text)) guardUntil = now() + COMMIT_GUARD_MS
       editor.insert(event.text)
@@ -212,8 +231,38 @@ export function createApp({ api, now = Date.now, sleep, newId, limit = 500, labe
     return out
   }
 
+  /** ログイン画面。QR が入らない大きさなら URL だけを出す。 */
+  function loginScreen(rows, width_) {
+    const { phase, url, offline: cut } = access.state
+    const head = { preparing: cut ? '切断中・つなぎ直しています' : 'ログインの準備中', waiting: 'ログイン待ち', failed: 'ログインできませんでした' }[phase]
+    const guide = [
+      ...(phase === 'waiting'
+        ? ['スマホか PC のブラウザで開いて、いつもの本人ログインをしてください。終わると自動で会話に進みます。', '', url, '', 'ログインはこの端末のメモリだけに置き、終了すると消えます。24 時間で切れます。']
+        : phase === 'failed'
+          ? ['時間切れか、受け取れない応答でした。^L でやり直せます。']
+          : []),
+      '',
+      hint || '^L やり直す  Esc 閉じる  ^C 2 回で終了',
+    ]
+    const text = (w) => guide.flatMap((l) => wrap(l, w))
+    const lines = [clip(`コハコ${label}  ${head}`, width_)]
+    const qr = phase === 'waiting' ? qrLines(url) : []
+    const wide = qr.length ? width(qr[0].replace(ESC, '')) : 0
+    const room = rows - 1 >= qr.length && width_ >= wide
+    if (qr.length && room && width_ - wide >= 32) {
+      const side = text(width_ - wide - 2)
+      qr.forEach((l, i) => lines.push(l + (side[i] ? `  ${side[i]}` : '')))
+    } else if (qr.length && room) {
+      // URL より QR を優先し、残りの行に操作だけを出す。
+      lines.push(...qr, ...wrap(guide.at(-1), width_))
+    } else lines.push('', ...text(width_))
+    while (lines.length < rows) lines.push('')
+    return { lines: lines.slice(0, rows), row: 0, col: 0 }
+  }
+
   /** 画面 1 枚。lines はちょうど rows 行で、どの行も cols 桁以内。 */
   function render(rows, width_) {
+    if (signingIn()) return loginScreen(rows, width_)
     cols = Math.max(10, width_ - 2)
     const box = editor.view(cols)
     const shown = Math.min(INPUT_ROWS, box.lines.length, Math.max(1, rows - 5))
@@ -230,7 +279,7 @@ export function createApp({ api, now = Date.now, sleep, newId, limit = 500, labe
     while (visible.length < body) visible.push('')
     const right = fromBottom > 0 ? `下に${fromBottom}行` : ''
     const left = clip(`コハコ${label}  ${status()}`, width_ - width(right) - 1)
-    const help = sender.state.phase === 'tracking' ? '^C 停止  ↑↓ 読み返す' : 'Enter 送信  ^J 改行  ↑↓ 読み返す  ^D 終了'
+    const help = access && (login || sender.state.login) ? '^L でログイン  書いた文は残ります' : sender.state.phase === 'tracking' ? '^C 停止  ↑↓ 読み返す' : 'Enter 送信  ^J 改行  ↑↓ 読み返す  ^D 終了'
     return {
       lines: [
         left + ' '.repeat(Math.max(1, width_ - width(left) - width(right))) + right,
@@ -244,5 +293,5 @@ export function createApp({ api, now = Date.now, sleep, newId, limit = 500, labe
     }
   }
 
-  return { input, refresh, render, status, sender, editor, get hint() { return hint } }
+  return { input, refresh, signIn, render, status, sender, editor, get hint() { return hint } }
 }

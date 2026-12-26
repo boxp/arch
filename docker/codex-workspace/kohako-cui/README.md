@@ -1,15 +1,30 @@
 # kohako-cui — 端末でコハコと話す
 
-IS01 の小さな画面（60×26）と物理キーボードから、codex-workspace の tmux 経由で使う。決まりの正本は vault `Projects/is01/kohako-cui-spec.md`（BOXP-1406）。
+IS01・PC など、手元の端末だけで動く日本語 CUI。家（`https://kohako-home.b0xp.io`）へ直接つなぎ、家の画面と同じ本人の会話の続きを読み書きする。SSH・tmux・codex-workspace は要らない。決まりの正本は vault `Projects/is01/kohako-cui-spec.md`（BOXP-1406）。
 
-**今は検証用の会話だけ。** 本人の会話につなぐログインは、まだ無い。
+## 入れる
+
+要る物は Node.js 18 以上だけ（IS01 の Debian で無ければ `sudo apt install nodejs`）。
 
 ```sh
-kohako --verify                                                      # codex-workspace の shell から
-IS01_TERM_POD_CMD='kohako --verify --then-shell' is01-term kohako     # IS01 から（終わると shell に戻る）
+mkdir -p ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/boxp/arch/main/docker/codex-workspace/kohako-cui/dist/kohako -o ~/.local/bin/kohako
+chmod +x ~/.local/bin/kohako
+~/.local/bin/kohako
 ```
 
-IS01 側の `IS01_TERM_POD_CMD` は is01-linux の main のソースにある。焼き込み済みの実機で効くかは未確認。効かない時は `is01-term` で開いた shell から上の 1 行目を打つ。
+Windows は同じファイルを置いて `node kohako`。更新は同じ手順で上書き、やめる時はこのファイルを消すだけ。設定ファイルは無い。
+
+## ログイン
+
+開くと QR と URL が出る（PC では既定のブラウザも開く）。スマホか PC のブラウザで開き、いつもの本人ログインを通すと、自動で会話に進む。Cloudflare Access の端末用ログインで、`cloudflared access login` と同じ仕組み。
+
+- 証明は 24 時間。この端末のメモリだけに置くので、終了すると消え、次に開く時はまたログインする。
+- 途中で切れたら `^L`。書きかけと送りかけの発言は残り、入り直すと同じ番号で送り直す（二重にならない）。
+- QR は 28 行 × 57 桁以上で出る。小さい画面では URL だけ。
+- 自分で開いていない時に届いた、この形の URL は開かない。開いて通すと、URL を作った側に 24 時間の証明が渡る。
+
+## 操作
 
 | キー | 動き |
 |---|---|
@@ -20,10 +35,19 @@ IS01 側の `IS01_TERM_POD_CMD` は is01-linux の main のソースにある。
 | Tab | 返事の選択肢を入力欄へ（送信は Enter） |
 | ^C 2 回 | 返事を待つ間は停止、それ以外は終了 |
 | ^D 2 回 | 終了 |
+| ^L | ログイン（切れた時・やり直す時） |
 | ^R | 届いたか分からずに終わった発言を、同じ番号のまま確かめ直す |
 
 - 許可はここではできない。家の画面で選ぶ。
 - 会話・下書き・証明はプロセスのメモリだけに置く。ログもファイルも書かない。終わると端末の履歴にも残らない。
 - 途中で終了すると下書きは消える。送った発言は家に残り、開き直すと続きが出る。
 
-試験は `node --test tests/codex-workspace/kohako-cui/*.test.mjs`、送信順序のモデルは `tests/codex-workspace/tla-kohako-cui-model/`。
+IS01 で日本語を打つのは、いつもの Ctrl+空白（uim-fep + anthy）。変換した語は anthy の学習として端末に残る（この CUI に限らない）。
+
+## codex-workspace の中で
+
+`kohako --verify` は検証用の会話につながる。本人の会話とは混ざらない。IS01 の旧い経路（`is01-term` から SSH で開く）も `IS01_TERM_POD_CMD='kohako --verify --then-shell' is01-term kohako` のまま残してある。
+
+## 直す
+
+`src/` を直したら `npm ci && npm run build` で `dist/kohako` を作り直し、一緒に commit する（CI が一致を確かめる）。試験は `node --test tests/codex-workspace/kohako-cui/*.test.mjs`、送信順序のモデルは `tests/codex-workspace/tla-kohako-cui-model/`。
