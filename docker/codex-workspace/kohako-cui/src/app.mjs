@@ -69,6 +69,7 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     void access?.start().then((ok) => {
       if (ok) {
         login = false
+        sender.loggedIn()
         void refresh()
       }
     })

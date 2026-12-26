@@ -94,6 +94,10 @@ export function createSender({ api, now = Date.now, serverNow = now, sleep = wai
       set({ requestId: id, text: undefined, since: now(), view: undefined, last: undefined, returned: undefined })
       return track(id)
     },
+    /** 入り直せた。前に断られた時の「ログイン切れ」を消す（送りかけの発言の番号や期限には触らない）。 */
+    loggedIn() {
+      if (state.login) set({ login: false })
+    },
     /** 家が「同じ発言で確かめ直せる」と言った依頼を、家に照合し直してもらう（新しい発言は作らない）。 */
     async recheck() {
       const id = state.last?.requestId
