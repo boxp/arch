@@ -4374,8 +4374,7 @@ async function fetchModels(download, files) {
   }
   return out2;
 }
-async function startEngine(models, { file: file2, args: args2 = ["--voice-worker"], loadMs = 12e4 } = {}) {
-  const child = (0, import_node_child_process.fork)(file2, args2, { serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [] });
+async function connect(child, models, loadMs, send) {
   const waiting = /* @__PURE__ */ new Map();
   let next = 1, alive = true;
   const closed = new Promise((resolve2) => {
@@ -4386,19 +4385,17 @@ async function startEngine(models, { file: file2, args: args2 = ["--voice-worker
     for (const { no } of waiting.values()) no(fail("engine"));
     waiting.clear();
   });
-  child.on("message", ({ id, error, ...result }) => {
+  const answer = (id, result) => {
     const p = waiting.get(id);
     waiting.delete(id);
-    if (error) p?.no(fail("engine"));
-    else p?.ok(result);
-  });
+    if (result) p?.ok(result);
+    else p?.no(fail("engine"));
+  };
   const ask = (message) => new Promise((ok, no) => {
     if (!alive) return no(fail("engine"));
     const id = next++;
     waiting.set(id, { ok, no });
-    child.send({ id, ...message }, (e) => {
-      if (e && waiting.delete(id)) no(fail("engine"));
-    });
+    send(id, message, answer);
   });
   const close = () => child.kill("SIGKILL");
   try {
@@ -4416,13 +4413,64 @@ async function startEngine(models, { file: file2, args: args2 = ["--voice-worker
   }
   return { speak: (text) => ask({ text }), close, closed };
 }
-var import_node_child_process, import_node_crypto2, import_node_os, fail;
+function startEngine(models, { file: file2, args: args2 = ["--voice-worker"], loadMs = 12e4 } = {}) {
+  const child = (0, import_node_child_process.fork)(file2, args2, { serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: [] });
+  let reply;
+  child.on("message", ({ id, error, ...result }) => reply(id, error ? null : result));
+  return connect(child, models, loadMs, (id, message, answer) => {
+    reply = answer;
+    child.send({ id, ...message }, (e) => e && answer(id, null));
+  });
+}
+function startNative(models, { file: file2, args: args2 = [], names, loadMs = 12e4 }) {
+  const child = (0, import_node_child_process.spawn)(file2, args2, { stdio: ["pipe", "pipe", "ignore"], env: {} });
+  const asked = [];
+  let reply, parts = [], size = 0;
+  const take = (n) => {
+    const all = Buffer.concat(parts);
+    parts = [all.subarray(n)];
+    size -= n;
+    return all.subarray(0, n);
+  };
+  let body = null;
+  child.stdout.on("data", (d) => {
+    parts.push(d);
+    size += d.length;
+    while (asked.length && size >= (body ?? 4)) {
+      if (body === null) {
+        const n = take(4).readUInt32LE();
+        if (n === FAILED) reply(asked.shift(), null);
+        else body = n;
+      } else {
+        const pcm = take(body);
+        body = null;
+        reply(asked.shift(), { pcm, rate: 24e3 });
+      }
+    }
+  });
+  child.stdin.on("error", () => {
+  });
+  const put = (bytes2) => {
+    const head = Buffer.alloc(4);
+    head.writeUInt32LE(bytes2.length);
+    child.stdin.write(head);
+    child.stdin.write(bytes2);
+  };
+  return connect(child, models, loadMs, (id, { models: models2, text }, answer) => {
+    reply = answer;
+    asked.push(id);
+    if (models2) for (const m of models2) put(m);
+    else put(Buffer.from(`${names(text).map((n) => n.join("	")).join("\n")}\0${text}`));
+  });
+}
+var import_node_child_process, import_node_crypto2, import_node_os, fail, FAILED;
 var init_engine = __esm({
   "src/engine.mjs"() {
     import_node_child_process = require("node:child_process");
     import_node_crypto2 = require("node:crypto");
     import_node_os = require("node:os");
     fail = (code) => Object.assign(new Error(code), { code });
+    FAILED = 4294967295;
   }
 });
 
@@ -7020,7 +7068,7 @@ var init_spoken = __esm({
 });
 
 // src/speech.mjs
-function createSpeech({ findPlayer: findPlayer2, loadEngine, onChange = () => {
+function createSpeech({ findPlayer: findPlayer2, loadEngine: loadEngine2, onChange = () => {
 }, synthMs = SYNTH_MS }) {
   let phase = "off", reason = null, engine = null, player = null, sound = null, waiting = null;
   let session = 0, turn = 0;
@@ -7051,7 +7099,7 @@ function createSpeech({ findPlayer: findPlayer2, loadEngine, onChange = () => {
       player ??= await findPlayer2();
       if (mine !== session) return;
       if (!player) return close("failed", "no-sound");
-      made = await loadEngine();
+      made = await loadEngine2();
       if (mine !== session) return made.close();
       engine = made;
       void made.closed.then(() => {
@@ -7169,6 +7217,7 @@ var init_voice_files = __esm({
   "src/voice-files.mjs"() {
     init_js();
     init_voice_g();
+    init_chibi();
     yomi = catalog_default.models.find((m) => m.name === "chibi-yomi");
     file = (type) => {
       const { file: file2, size, sha256 } = yomi.files.find((f) => f.type === type);
@@ -7185,6 +7234,11 @@ function openBrowser(url) {
   const [cmd, ...rest] = process.platform === "darwin" ? ["open"] : process.platform === "win32" ? ["rundll32", "url.dll,FileProtocolHandler"] : DISPLAY || WAYLAND_DISPLAY ? ["xdg-open"] : [];
   if (cmd) (0, import_node_child_process3.spawn)(cmd, [...rest, url], { stdio: "ignore", detached: true }).on("error", () => {
   }).unref();
+}
+async function loadEngine() {
+  const models = await fetchModels(api.download, VOICE_FILES);
+  if (process.arch === "arm" && (0, import_node_fs3.existsSync)(native)) return startNative(models, { file: native, names: nameReadings });
+  return startEngine(models, { file: process.argv[1] });
 }
 function paint() {
   if (queued) return;
@@ -7211,10 +7265,12 @@ function read() {
   lastRead = Date.now();
   void app.refresh();
 }
-var import_node_child_process3, usage, args, verify, unknown, out, skew, serverNow, timed, local, origin, login, api, faces, makeSpeech, keys, painted, queued, lastKey, lastRead, escape, app, wantVoice;
+var import_node_child_process3, import_node_fs3, import_node_path, usage, args, verify, unknown, out, skew, serverNow, timed, local, origin, login, api, faces, native, makeSpeech, keys, painted, queued, lastKey, lastRead, escape, app, wantVoice;
 var init_main = __esm({
   "src/main.mjs"() {
     import_node_child_process3 = require("node:child_process");
+    import_node_fs3 = require("node:fs");
+    import_node_path = require("node:path");
     init_c48v6_alert_color();
     init_c48v6_failed_color();
     init_c48v6_guiding_color();
@@ -7269,7 +7325,8 @@ var init_main = __esm({
     );
     useWideFont(args.includes("--font=wide") || !args.includes("--font=basic") && !verify && process.arch !== "arm");
     faces = createFaces({ alert: c48v6_alert_color_default, failed: c48v6_failed_color_default, guiding: c48v6_guiding_color_default, happy: c48v6_happy_color_default, idle: c48v6_idle_color_default, listening: c48v6_listening_color_default, offline: c48v6_offline_color_default, stopped: c48v6_stopped_color_default, thinking: c48v6_thinking_color_default }, args.includes("--no-face") ? 0 : colorDepth(process.env));
-    makeSpeech = (onChange) => createSpeech({ findPlayer, loadEngine: async () => startEngine(await fetchModels(api.download, VOICE_FILES), { file: process.argv[1] }), onChange });
+    native = (0, import_node_path.join)((0, import_node_path.dirname)((0, import_node_fs3.realpathSync)(process.argv[1])), "kohako-voice");
+    makeSpeech = (onChange) => createSpeech({ findPlayer, loadEngine, onChange });
     keys = createKeys();
     painted = [];
     queued = false;

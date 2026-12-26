@@ -13,7 +13,14 @@ chmod +x ~/.local/bin/kohako
 ~/.local/bin/kohako
 ```
 
-Windows は同じファイルを置いて `node kohako`。更新は同じ手順で上書き、やめる時はこのファイルを消すだけ。設定ファイルは無い。
+IS01 で声を使うなら、IS01 の CPU 用の合成も同じ場所に置く（無くても会話はできる）。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/boxp/arch/main/docker/codex-workspace/kohako-cui/dist/kohako-voice -o ~/.local/bin/kohako-voice
+chmod +x ~/.local/bin/kohako-voice
+```
+
+Windows は同じファイルを置いて `node kohako`。更新は同じ手順で上書き、やめる時は置いたファイルを消すだけ。設定ファイルは無い。
 
 ## ログイン
 
@@ -54,7 +61,7 @@ IS01 で日本語を打つのは、いつもの Ctrl+空白（uim-fep + anthy）
 - 声は初めは切れている。^T か、起動時の `kohako --voice` で入る。入れるたびに声と読みのモデル（約 10 MB）を家からメモリへ取り、この端末の中で合成する。返事の文は外へ送らず、ファイルにも書かない。
 - 読むのは、ここから送った発言の返事だけ。
 - 音は端末の再生コマンドで出す。Linux は `paplay`（pulseaudio-utils）・`aplay`（alsa-utils）・`play`（sox）・`ffplay` のどれか、Windows と WSL は標準の PowerShell、mac は `brew install sox`。無ければ理由を出して、会話だけ続ける。
-- **IS01 の今のカーネルには音のドライバが無いので、IS01 では声は出ない**（^T で「音を出せません」と出る）。Windows・WSL・mac の実機での音は未確認。
+- **IS01 の実機ではまだ音を確かめていない。** 今のカーネルには音のドライバが入っておらず、^T で「音を出せません」と出る。試すための再生モジュールは boxp/is01-linux の README「音を出すモジュール」、再生コマンドは `sudo apt install alsa-utils`。Windows・WSL・mac の実機での音も未確認。
 
 ## codex-workspace の中で
 
@@ -62,4 +69,8 @@ IS01 で日本語を打つのは、いつもの Ctrl+空白（uim-fep + anthy）
 
 ## 直す
 
-`src/` を直したら `npm ci && npm run build` で `dist/kohako` を作り直し、一緒に commit する（CI が一致を確かめる）。絵は `apps/kohako-studio/web/public/kohako/studio/`、名前の読みと声の照合値は `apps/kohako-studio/web/src/home/` の `chibi.ts`・`voice-g.ts` を取り込むので、そちらを直した時も作り直す。声の重みと非公開の絵は入れない。同梱する chibi-runtime の許諾は `chibi-runtime-LICENSE.txt`（Apache-2.0）。試験は `node --test tests/codex-workspace/kohako-cui/*.test.mjs`、送信順序のモデルは `tests/codex-workspace/tla-kohako-cui-model/`。
+`src/` を直したら `npm ci && npm run build` で `dist/kohako` を作り直し、一緒に commit する（CI が一致を確かめる）。絵は `apps/kohako-studio/web/public/kohako/studio/`、名前の読みと声の照合値は `apps/kohako-studio/web/src/home/` の `chibi.ts`・`voice-g.ts` を取り込むので、そちらを直した時も作り直す。声の重みと非公開の絵は入れない。同梱する chibi-runtime の許諾は `chibi-runtime-LICENSE.txt`（Apache-2.0）。
+
+`dist/kohako-voice` は `voice-arm/build.sh`（docker だけ要る）で作る。chibi-runtime と、その NEON 版 [chibi-runtime-armv7](https://github.com/shige0501/chibi-runtime-armv7)（どちらも Apache-2.0、固定した版。ほかに静的に入るのは musl（MIT、Copyright © 2005-2020 Rich Felker, et al.）と、Apache-2.0 でも配れる Rust の部品だけ）に、重みをファイルではなくメモリから読む変更（`models-from-memory.patch`）を足したもの。CI が作り直して一致を確かめる。
+
+試験は `node --test tests/codex-workspace/kohako-cui/*.test.mjs`、送信順序のモデルは `tests/codex-workspace/tla-kohako-cui-model/`。

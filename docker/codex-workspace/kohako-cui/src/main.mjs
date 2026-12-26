@@ -1,6 +1,8 @@
 // kohako: 端末でコハコと話す。使い方と決まりは README.md。
 // 会話の本文・下書き・証明はこのプロセスのメモリだけに置く。ログもファイルも書かない。
 import { spawn } from 'node:child_process'
+import { existsSync, realpathSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import alert from '../../../../apps/kohako-studio/web/public/kohako/studio/c48v6-alert-color.png'
 import failed from '../../../../apps/kohako-studio/web/public/kohako/studio/c48v6-failed-color.png'
 import guiding from '../../../../apps/kohako-studio/web/public/kohako/studio/c48v6-guiding-color.png'
@@ -12,14 +14,14 @@ import stopped from '../../../../apps/kohako-studio/web/public/kohako/studio/c48
 import thinking from '../../../../apps/kohako-studio/web/public/kohako/studio/c48v6-thinking-color.png'
 import { createApi, VERIFY_BASE, verifierHeaders } from './api.mjs'
 import { createApp } from './app.mjs'
-import { fetchModels, startEngine } from './engine.mjs'
+import { fetchModels, startEngine, startNative } from './engine.mjs'
 import { colorDepth, createFaces } from './face.mjs'
 import { createKeys } from './keys.mjs'
 import { createLogin, ORIGIN, STORE } from './login.mjs'
 import { findPlayer } from './player.mjs'
 import { createSpeech } from './speech.mjs'
 import { useWideFont } from './text.mjs'
-import { VOICE_FILES } from './voice-files.mjs'
+import { nameReadings, VOICE_FILES } from './voice-files.mjs'
 
 const usage = `使い方: kohako
   （なし）      本人の会話につなぐ。初めにブラウザでの本人ログインが要る
@@ -73,8 +75,14 @@ function openBrowser(url) {
   if (cmd) spawn(cmd, [...rest, url], { stdio: 'ignore', detached: true }).on('error', () => {}).unref()
 }
 const faces = createFaces({ alert, failed, guiding, happy, idle, listening, offline, stopped, thinking }, args.includes('--no-face') ? 0 : colorDepth(process.env))
-const makeSpeech = (onChange) =>
-  createSpeech({ findPlayer, loadEngine: async () => startEngine(await fetchModels(api.download, VOICE_FILES), { file: process.argv[1] }), onChange })
+// IS01 では、隣に置いた NEON 版の合成（voice-arm/）を使う。無ければほかの端末と同じ合成。
+const native = join(dirname(realpathSync(process.argv[1])), 'kohako-voice')
+async function loadEngine() {
+  const models = await fetchModels(api.download, VOICE_FILES)
+  if (process.arch === 'arm' && existsSync(native)) return startNative(models, { file: native, names: nameReadings })
+  return startEngine(models, { file: process.argv[1] })
+}
+const makeSpeech = (onChange) => createSpeech({ findPlayer, loadEngine, onChange })
 const keys = createKeys()
 let painted = [], queued = false, lastKey = Date.now(), lastRead = 0, escape
 

@@ -8,3 +8,4 @@ const file = (type) => {
   return { path: `../../chibi/chibi-yomi/${file}`, size, sha256 }
 }
 export const VOICE_FILES = [{ path: 'voice-g', size: VOICE_G_SIZE, sha256: VOICE_G_SHA256 }, file('int4'), file('words')]
+export { nameReadings } from '../../../../apps/kohako-studio/web/src/home/chibi.ts'
