@@ -27,6 +27,7 @@
                 "12-shutdown-home.bb"
                 "13-resume-storage.bb"
                 "14-card-recovery.bb"
+                "15-unreadable-tickets.bb"
   ]]
     (load-file (str (fs/path dir part)))))
 ;; BOXP-1246: end of ordered runner parts.

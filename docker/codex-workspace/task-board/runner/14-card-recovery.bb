@@ -330,7 +330,10 @@
             gap? (and (:last-at state) (> (- at (epoch-seconds (:last-at state))) card-recovery-gap-seconds))
             names (mapv (comp str fs/file-name) (fs/list-dir (tickets-dir)))
             linked (linked-ticket-ids lines)
-            ids (->> names (keep #(second (re-matches #"(BOXP-\d+)\.md" %))) (remove linked)
+            ;; BOXP-1434 U2: what is known about an unreadable ticket stays as it is.
+            unlinked (->> names (keep #(second (re-matches #"(BOXP-\d+)\.md" %))) (remove linked))
+            unreadable (set (filter ticket-problem unlinked))
+            ids (->> unlinked (remove unreadable)
                      (sort-by #(parse-long (subs % 5))))
             by-ticket (group-by :ticket-id cards)
             fms (into {} (map (juxt identity ticket-frontmatter)) ids)
@@ -339,7 +342,7 @@
                       (cond-> (or first-start? gap?) (assoc :since (str (now))))
                       ;; A Board rolled back to an older card does not undo what was seen.
                       (update :seen #(merge-with newer-rev % (update-vals by-ticket newest-rev)))
-                      (assoc :missing (observe-missing state ids first-start? fms)))
+                      (assoc :missing (merge (select-keys (:missing state) unreadable) (observe-missing state ids first-start? fms))))
             rechecks (with-recheck-lock read-rechecks)
             judged (for [id ids
                          :let [{:keys [since baseline?]} (get-in state [:missing id])]
@@ -374,7 +377,7 @@
                 resume (for [[id r] (:recoveries state) :when (= :stopping (:state r))] id)
                 follow (for [[id r] (:recoveries state)
                              :when (or (= :restored (:state r)) (and (= :restoring (:state r)) (by-ticket id)))] id)
-                exists (fn [ids] (filter #(fs/exists? (ticket-path %)) ids))]
+                exists (fn [ids] (filter #(and (fs/exists? (ticket-path %)) (not (ticket-problem %))) ids))]
             (as-> state s
               (each-ticket s (exists resume) (fn [s id] (with-ticket-lock-guard id #(finish-stop! s id))))
               (each-ticket s (exists follow) (fn [s id] (follow-start! s id (first (by-ticket id)))))

@@ -6,7 +6,7 @@
                {:reason reason
                 :previous-lock lock})
     (when (fs/exists? (ticket-path ticket-id))
-      (append-note! ticket-id (str "Codex run " interrupted-run " " note))))
+      (append-note-if-readable! ticket-id (str "Codex run " interrupted-run " " note))))
   (delete-lock-if-matches-under-guard! ticket-id lock))
 
 (defn close-stale-lock! [ticket-id lock]
@@ -23,7 +23,7 @@
 (defn close-corrupt-lock! [ticket-id path error]
   (log! (str "closing corrupt lock: " ticket-id " (" (.getMessage error) ")"))
   (when (fs/exists? (ticket-path ticket-id))
-    (append-note! ticket-id "Codex lock file was corrupt and was cleared so the runner can recover."))
+    (append-note-if-readable! ticket-id "Codex lock file was corrupt and was cleared so the runner can recover."))
   (fs/delete-if-exists path))
 
 (defn lock-ticket-id [path]
