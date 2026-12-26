@@ -949,7 +949,8 @@
   (let [path (ticket-path ticket-id)]
     (when (fs/exists? path)
       (try
-        (frontmatter-map (vec (str/split-lines (slurp (str path)))))
+        ;; BOXP-1434: nil for an unreadable ticket too, so nothing of it is pruned.
+        (ticket-frontmatter ticket-id)
         (catch Exception _ nil)))))
 
 (defn board-card-entries

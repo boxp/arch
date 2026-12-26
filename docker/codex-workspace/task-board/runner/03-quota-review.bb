@@ -257,7 +257,8 @@
   ([action ticket-id lane workspace agent]
    (prompt-for action ticket-id lane workspace agent (fetch-ai-ops-alerts)))
   ([action ticket-id lane workspace agent ai-ops]
-  (let [ticket-text (slurp (str (ticket-path ticket-id)))
+  (let [;; BOXP-1434 U2: no agent is started on a ticket that became unreadable.
+        ticket-text (:text (read-ticket ticket-id))
         previous (previous-run-summaries ticket-id)
         base-agent (:base-assignee (parse-codex-assignee agent))
         ;; Only the workers that are given the Conditions paragraph get the shortened Notes.

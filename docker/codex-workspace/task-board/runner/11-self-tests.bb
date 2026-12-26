@@ -20,7 +20,7 @@
       (with-redefs [with-ticket-lock-guard (fn [_ f] (f)) with-recheck-lock (fn [f] (f)) read-rechecks (fn [] @db) write-rechecks! #(reset! db %)
                     ticket-path (constantly "ticket") lock-path (constantly "lock") board-path (constantly "board")
                     fs/exists? (fn [p] (if (= "lock" (str p)) @locked true))
-                    ticket-frontmatter (fn [_] @fm) read-lines (constantly []) parse-board-cards (fn [_] [@card])
+                    ticket-frontmatter (fn [_] @fm) ticket-problem (constantly nil) read-lines (constantly []) parse-board-cards (fn [_] [@card])
                     move-card! (fn [& _] nil) update-frontmatter! (fn [_ values] (swap! fm merge values))
                     append-note! (fn [_ note] (swap! notes conj note)) new-rev (constantly "r2")
                     in-flight-futures (atom {})]

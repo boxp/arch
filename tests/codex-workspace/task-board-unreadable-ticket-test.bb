@@ -88,6 +88,24 @@
       (is (= {"BOXP-1" "read-error"} (:tickets @unreadable-state))))
     (is (nil? (ticket-problem "BOXP-3")))))
 
+(deftest u2-a-ticket-emptied-after-the-choice-starts-no-agent
+  (with-env
+    (setup! {"BOXP-1" "ready"})
+    (is (string? (prompt-for :implement "BOXP-1" "Ready" "/tmp" "codex" nil)))
+    (break! "BOXP-1")
+    (is (= :unreadable-ticket (try (prompt-for :implement "BOXP-1" "Ready" "/tmp" "codex" nil) :prompt
+                                   (catch Exception e (:type (ex-data e))))))))
+
+(deftest nothing-of-an-unreadable-ticket-is-pruned
+  (with-env
+    (setup! {"BOXP-1" "in-progress"})
+    (let [status #(prune-ticket-status {:today-date (java.time.LocalDate/parse "2027-01-30") :retention-days 3} "BOXP-1")]
+      ;; `not-done` is open to the stale prune, the reason below is not.
+      (is (contains? stale-ticket-reasons (:reason (status))))
+      (break! "BOXP-1")
+      (is (not (:eligible? (status))))
+      (is (not (contains? stale-ticket-reasons (:reason (status))))))))
+
 (deftest u4-lock-recovery-at-startup
   (with-env
     (setup! {"BOXP-1" "in-progress" "BOXP-2" "in-progress"})
