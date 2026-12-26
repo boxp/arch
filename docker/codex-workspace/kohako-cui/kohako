@@ -4,7 +4,7 @@ set -u
 shell=0
 args=()
 for a in "$@"; do
-	if [[ "${a}" == --then-shell ]]; then shell=1; else args+=("${a}"); fi
+  if [[ "${a}" == --then-shell ]]; then shell=1; else args+=("${a}"); fi
 done
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 node "${here}/src/main.mjs" ${args[@]+"${args[@]}"}
