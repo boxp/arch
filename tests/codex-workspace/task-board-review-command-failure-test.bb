@@ -173,5 +173,173 @@
         (is (str/includes? d "not a finding"))
         (is (str/includes? d "Do not rephrase, hide or remove"))))))
 
+;; --- BOXP-887: the PR state could not be read (spec section of the same name) ---
+
+(def ok-check {:name "t" :status "COMPLETED" :conclusion "SUCCESS"})
+(defn pr-json [& [checks]]
+  (json/generate-string {:url pr :state "OPEN" :isDraft false :mergeStateStatus "CLEAN"
+                         :headRefOid head-sha :baseRefOid head-sha
+                         :statusCheckRollup (or checks [ok-check])}))
+(defn gh-fail [err & [exit]] {:exit (or exit 1) :err err})
+(def http-502 (gh-fail "HTTP 502: Bad Gateway (https://api.github.com/graphql)"))
+(def http-401 (gh-fail "HTTP 401: Bad credentials (https://api.github.com/graphql)\nTry authenticating with:  gh auth login -h github.com"))
+(def refused (gh-fail "Post \"https://api.github.com/graphql\": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused"))
+(def no-pr (gh-fail "GraphQL: Could not resolve to a PullRequest with the number of 9. (repository.pullRequest)"))
+
+(defn with-gh
+  "Run `f` with a scripted `gh pr view`: each outcome is the stdout (a string)
+  or a failure {:exit :err}. The clock only moves by the gate's own sleeps."
+  [outcomes f & [{:keys [timeout] :or {timeout 1800}}]]
+  (let [calls (atom []) sleeps (atom []) now (atom 0) logs (atom [])]
+    (with-redefs [run-string! (fn [args & _]
+                                (let [o (nth outcomes (count @calls))]
+                                  (swap! calls conj args)
+                                  (if (string? o) o
+                                      (throw (ex-info (str "command failed: " (str/join " " args) "\n" (:err o))
+                                                      (assoc o :args args))))))
+                  gate-now-ms (fn [] @now)
+                  gate-sleep! (fn [s] (swap! sleeps conj s) (swap! now + (* 1000 s)))
+                  pr-gate-timeout-seconds (constantly timeout)
+                  pr-gate-poll-seconds (constantly 15)
+                  no-ci-repo? (constantly false)
+                  log! (fn [& xs] (swap! logs conj (str/join " " xs)))]
+      (let [r (f)] {:result r :calls @calls :sleeps @sleeps :logs @logs}))))
+
+(defn wait-with [outcomes & [opts]] (with-gh outcomes #(wait-for-pr-state! pr) opts))
+(defn lane [g] (final-status :implement "continue" 0 g))
+
+(deftest pr-state-retrieval-is-retried
+  (testing "S1: one failure, then the ordinary judgment"
+    (let [{r :result :keys [calls sleeps]} (wait-with [http-502 (pr-json)])]
+      (is (true? (:ok? r)))
+      (is (= head-sha (:head r)))
+      (is (= 2 (count calls)))
+      (is (= [15] sleeps))))
+  (testing "S2: two failures, then a CI failure is still a CI failure"
+    (let [{r :result :keys [sleeps]} (wait-with [refused (gh-fail "HTTP 503: Service Unavailable")
+                                                 (pr-json [(assoc ok-check :conclusion "FAILURE")])])]
+      (is (= [:ci :check-failure false] ((juxt :gate :failure-kind :ok?) r)))
+      (is (= [15 30] sleeps))))
+  (testing "S3: the limit ends in a failed, retryable gate"
+    (let [{r :result :keys [calls]} (wait-with [http-502 http-502 http-502 (pr-json)])
+          d (pr-gate-diagnostic r)]
+      (is (= 3 (count calls)))
+      (is (false? (:ok? r)))
+      (is (= "in-progress" (lane r)))
+      (is (= {:gate "pr-gate" :category "pr-gate-api-error" :pr-url pr :failure-stage "pr-state"
+              :failure-code "server-error" :http-status 502 :attempts 3}
+             (select-keys d [:gate :category :pr-url :failure-stage :failure-code :http-status :attempts])))))
+  (testing "S6: a readable answer resets the count"
+    (let [{r :result :keys [calls]} (wait-with [http-502 http-502 (pr-json [{:name "t" :status "IN_PROGRESS"}])
+                                                http-502 http-502 (pr-json)])]
+      (is (true? (:ok? r)))
+      (is (= 6 (count calls)))))
+  (testing "S7: no retry that could outlast the gate deadline"
+    (let [{r :result :keys [calls sleeps]} (wait-with [http-502 (pr-json)] {:timeout 40})]
+      (is (false? (:ok? r)))
+      (is (= 1 (count calls) (:attempts (pr-gate-diagnostic r))))
+      (is (= [] sleeps)))
+    (is (true? (:ok? (:result (wait-with [http-502 (pr-json)] {:timeout 45}))))))
+  (testing "rule 3: every call has its own time limit"
+    (is (= ["timeout" "-k" "5" "30" "gh" "pr" "view" pr] (take 8 (first (:calls (wait-with [(pr-json)]))))))))
+
+(deftest pr-state-failure-kinds
+  (doseq [[outcome kind status expected-lane]
+          [[(gh-fail "" 124) "timeout" nil "in-progress"]
+           [(gh-fail "" 137) "timeout" nil "in-progress"]
+           ["{\"url\":" "invalid-response" nil "in-progress"]
+           ["" "invalid-response" nil "in-progress"]
+           ["[]" "invalid-response" nil "in-progress"]
+           [(gh-fail "HTTP 429: Too Many Requests") "rate-limit" 429 "in-progress"]
+           [(gh-fail "HTTP 403: API rate limit exceeded for user ID 1. (https://api.github.com/graphql)") "rate-limit" 403 "in-progress"]
+           [(gh-fail "HTTP 403: You have exceeded a secondary rate limit") "rate-limit" 403 "in-progress"]
+           [(gh-fail "GraphQL: API rate limit exceeded for user ID 1.") "rate-limit" nil "in-progress"]
+           [http-502 "server-error" 502 "in-progress"]
+           [(gh-fail "non-200 OK status code: 504 Gateway Timeout body: \"\"") "server-error" 504 "in-progress"]
+           [(gh-fail "GraphQL: Something went wrong while executing your query.") "server-error" nil "in-progress"]
+           [http-401 "auth" 401 "blocked"]
+           [(gh-fail "To get started with GitHub CLI, please run:  gh auth login" 4) "auth" nil "blocked"]
+           [(gh-fail "HTTP 403: Resource not accessible by personal access token") "permission" 403 "blocked"]
+           [(gh-fail "GraphQL: Resource not accessible by integration (repository.pullRequest)") "permission" nil "blocked"]
+           [(gh-fail "GraphQL: Resource protected by organization SAML enforcement.") "permission" nil "blocked"]
+           [no-pr "not-found" nil "blocked"]
+           [(gh-fail "GraphQL: Could not resolve to a Repository with the name 'a/b'. (repository)") "not-found" nil "blocked"]
+           [(gh-fail "HTTP 404: Not Found (https://api.github.com/x)") "not-found" 404 "blocked"]
+           [refused "network" nil "in-progress"]
+           [(gh-fail "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com") "network" nil "in-progress"]
+           [(gh-fail "Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout") "network" nil "in-progress"]
+           [(gh-fail "Post \"https://api.github.com/graphql\": unexpected EOF") "network" nil "in-progress"]
+           [(gh-fail "something new") "unknown" nil "in-progress"]]]
+    (let [r (:result (wait-with [outcome outcome outcome])) d (pr-gate-diagnostic r)]
+      (is (= [false kind status 3 expected-lane]
+             [(:ok? r) (:failure-code d) (:http-status d) (:attempts d) (lane r)])
+          (pr-str outcome))))
+  (testing "S5: only an unbroken run of owner-only kinds stops for the Owner"
+    (doseq [[outcomes kind expected] [[[http-502 http-401 http-401] "server-error" "in-progress"]
+                                      [[http-401 http-401 refused] "network" "in-progress"]
+                                      [[http-401 no-pr http-401] "auth" "blocked"]]]
+      (let [r (:result (wait-with outcomes))]
+        (is (= [kind expected] [(:failure-code (pr-gate-diagnostic r)) (lane r)]))))))
+
+(deftest pr-state-failure-accounting
+  (let [gate (fn [err] (:result (wait-with (repeat 3 (gh-fail err)))))
+        a (gate "HTTP 502: Bad Gateway request 1") b (gate "HTTP 503: request 2")]
+    (testing "S9: one retry count per PR and kind, whatever the text"
+      (is (= (retry-fingerprint a) (retry-fingerprint b)))
+      (is (not= (retry-fingerprint a) (retry-fingerprint (gate "connection refused"))))
+      (is (not= (retry-fingerprint a) (retry-fingerprint (assoc a :url (str pr "0"))))))
+    (testing "rule 6: the existing limits stop it"
+      (is (= "blocked" (lane (assoc a :retry-exhausted? true))))
+      (is (= "blocked" (lane (assoc a :budget-exhausted? true)))))
+    (is (= "result-unknown" (gate-failure-class a)))
+    (is (= "unknown" (:correction_class (gate-correction a))))))
+
+(deftest pr-state-failure-in-the-whole-gate
+  (let [pr2 "https://github.com/example/project/pull/10"
+        secret "ghp_shouldneverbecopied0123456789"
+        leak (gh-fail (str "HTTP 502: Bad Gateway (https://api.github.com/x?access=" secret "&q=hidden-query) token " secret))
+        reviewed (fn [_ u & _] {:ok? true :url u :reviewed-head head-sha :gate-results [["codex-review" "pass"]]})
+        dir (fs/create-temp-dir)]
+    (testing "S8, S10: the failing PR, the passed one, and no raw text anywhere"
+      (with-redefs [run-codex-review-with-rerun! reviewed
+                    run-dir (constantly (str dir))]
+        (let [{g :result :keys [logs]} (with-gh [(pr-json) leak leak leak]
+                                         #(review-gate! (str dir) (str pr " " pr2 "?x=hidden-query") "BOXP-1"))
+              g (assoc g :diagnostic (persist-pr-gate-diagnostic! "BOXP-1" "r1" g))
+              kept (persisted-review-gate g)
+              prompt (with-redefs [latest-pr-gate-retry (constantly {:pr-url (:url g) :gate "pr-gate" :diagnostic (:diagnostic g)
+                                                                     :message (persisted-review-gate-reason g)})]
+                       (pr-gate-retry-prompt "BOXP-1"))
+              everything (str (pr-str g) (pr-str kept) prompt (str/join "\n" logs)
+                              (slurp (str (fs/path dir "pr-gate-diagnostic.edn"))))]
+          (is (= [false :pr-gate pr2] ((juxt :ok? :gate :url) kept)))
+          (is (= [pr] (:checked-pr-urls kept)))
+          (is (= {pr head-sha} (:checked-pr-heads kept)))
+          (is (some #{["codex-review" "pass"]} (:gate-results g)))
+          (is (= ["pr-gate" "fail"] (last (:gate-results g))))
+          (is (= ["pr-state" "server-error" 502 3]
+                 ((juxt :gate-failure-stage :gate-failure-code :gate-http-status :gate-attempts) kept)))
+          (is (str/includes? prompt "not a pass"))
+          (is (not (re-find #"ghp_|hidden-query|Bad Gateway" everything))))))
+    (testing "rule 8: an unexpected exception stays blocked and names stage, kind and PR"
+      (with-redefs [run-codex-review-with-rerun! (fn [& _] (throw (ex-info (str "command failed: gh\nHTTP 502: " secret)
+                                                                          {:exit 1 :err (str "HTTP 502: " secret)})))]
+        (let [g (:result (with-gh [(pr-json)] #(review-gate! (str dir) pr "BOXP-1"))) d (pr-gate-diagnostic g)]
+          (is (= "blocked" (lane g)))
+          (is (= ["pr-gate-api-error" "codex-review" "server-error" 502 pr]
+                 ((juxt :category :failure-stage :failure-code :http-status :pr-url) d)))
+          (is (not (str/includes? (str (pr-str g) (pr-str d)) secret))))))))
+
+(deftest a-silent-gh-is-stopped
+  (testing "S12: a real process that never answers is cut off by the per-call limit"
+    (let [bin (fs/create-temp-dir) gh (fs/path bin "gh")]
+      (spit (str gh) "#!/bin/sh\nexec sleep 60\n")
+      (fs/set-posix-file-permissions gh "rwxr-xr-x")
+      (let [run run-string! started (System/currentTimeMillis)]
+        (with-redefs [pr-view-timeout-seconds 1
+                      run-string! (fn [args opts] (run args (assoc opts :extra-env {"PATH" (str bin ":" (System/getenv "PATH"))})))]
+          (is (= "timeout" (:kind (try (pr-view pr) (catch Exception e (ex-data e))))))
+          (is (< (- (System/currentTimeMillis) started) 20000)))))))
+
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

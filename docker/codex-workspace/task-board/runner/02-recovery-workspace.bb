@@ -382,6 +382,8 @@
                             :head :review-history
                             ;; BOXP-1141: enumerated value, class and in-gate re-runs only.
                             :review-failure-code :review-failure-class :review-reruns
+                            ;; BOXP-887: enumerated stage and kind, HTTP status and attempts only.
+                            :gate-failure-stage :gate-failure-code :gate-http-status :gate-attempts
                             ;; BOXP-1143: designated reviewer records (enumerated/structured only).
                             :reviewer :reviewers :reviewer-designation
                             ;; BOXP-1200: progress counts (numbers and enumerated values only).
@@ -392,6 +394,21 @@
   [review-gate]
   (when (= :invalid-output (:failure-kind review-gate))
     (filterv #(and (string? %) (re-matches #"H[1-9][0-9]*" %)) (:review-judgment-ids review-gate))))
+
+(defn pr-gate-unreadable-detail
+  "BOXP-887: fixed text per failure kind."
+  [{:keys [gate-failure-stage gate-failure-code gate-attempts retryable?]}]
+  (str "The PR gate could not evaluate the PR (stage=" (or gate-failure-stage "unknown")
+       ", kind=" (or gate-failure-code "unknown")
+       (when gate-attempts (str ", attempts=" gate-attempts))
+       "). This is not a finding and not a pass. "
+       (if retryable?
+         "If nothing else needs fixing, return TASK_BOARD_RESULT: continue with the same PR URL; the gate reads the PR again within the retry limit."
+         (case gate-failure-code
+           "auth" "The runner's gh login was refused. The Owner renews it, then the gate is re-run."
+           "permission" "The runner's gh login may not read this PR. The Owner checks its access, then the gate is re-run."
+           "not-found" "GitHub does not show this PR or repository. Check the PR URL, then re-run the gate."
+           "Re-run the gate after checking GitHub availability."))))
 
 (defn pr-gate-diagnostic [review-gate]
   ;; A gate's :message may contain gh stderr or review-agent text.  Keep a
@@ -466,10 +483,15 @@
                                         "The Owner decides the next step (designate again for the current head, or withdraw the designation so the default codex review runs).")
                                    (str "Codex review command failed (" (or (:review-failure-code review-gate) "unknown") "); the gate could not evaluate and needs the Owner."))))
                :pr-url "Review was requested without a GitHub PR URL."
-               :pr-gate "PR gate evaluation failed. Re-run the gate after checking GitHub availability."
+               :pr-gate (pr-gate-unreadable-detail review-gate)
                "PR gate failed; inspect the PR and referenced run artifacts.")}
      (when-let [ids (seq (review-judgment-ids review-gate))]
        {:review-judgment-ids (vec ids)})
+     (when (= :pr-gate gate)
+       {:failure-stage (:gate-failure-stage review-gate)
+        :failure-code (:gate-failure-code review-gate)
+        :http-status (:gate-http-status review-gate)
+        :attempts (:gate-attempts review-gate)})
      (when (and (= :codex-review gate) (= :command-error (:failure-kind review-gate)))
        (cond-> {:review-failure-code (or (:review-failure-code review-gate) "unknown")}
          (:review-reruns review-gate) (assoc :review-reruns (:review-reruns review-gate))))

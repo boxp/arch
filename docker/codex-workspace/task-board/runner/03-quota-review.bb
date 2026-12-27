@@ -622,9 +622,66 @@
         repo (repo-from-pr-url pr-url)]
     (and (seq repos) repo (contains? repos repo))))
 
-(defn pr-view [pr-url]
-  (-> (run-string! ["gh" "pr" "view" pr-url "--json" "url,state,mergedAt,isDraft,mergeStateStatus,statusCheckRollup,headRefOid,baseRefOid"] {})
-      (json/parse-string true)))
+(defn gate-now-ms [] (System/currentTimeMillis))
+(defn gate-sleep! [seconds] (Thread/sleep (* 1000 seconds)))
+;; BOXP-887: a PR state that could not be read is retried here a bounded number of
+;; times and is never a pass. Only the values of this table are kept, no gh text
+;; (spec: Projects/task-board-review-command-failure/spec.md).
+(def pr-view-timeout-seconds 30)
+(def pr-view-failure-limit 3)
+
+(def gh-failure-kinds
+  ;; First match wins. gh exits 1 for nearly every failure, so stderr decides.
+  [["rate-limit" #"(?i)\bHTTP 429\b|status code: 429\b|rate limit"]
+   ["server-error" #"(?i)\bHTTP 5\d\d\b|status code: 5\d\d\b|something went wrong"]
+   ["auth" #"(?i)\bHTTP 401\b|status code: 401\b|bad credentials|gh auth login"]
+   ["permission" #"(?i)\bHTTP 403\b|status code: 403\b|resource not accessible|SAML enforcement"]
+   ["not-found" #"(?i)\bHTTP 404\b|status code: 404\b|could not resolve to a (?:PullRequest|Repository)\b"]
+   ["network" #"(?i)error connecting to|dial tcp|connection (?:refused|reset)|no such host|i/o timeout|TLS handshake|deadline exceeded|unexpected EOF|broken pipe|network is unreachable"]])
+
+;; Waiting does not fix these: they need the Owner.
+(def gh-owner-failure-kinds #{"auth" "permission" "not-found"})
+
+(defn gh-failure
+  "The kind and HTTP status of a failed gh call, from its exit code and stderr."
+  [{:keys [exit err]}]
+  {:kind (if (#{124 137} exit)
+           "timeout"
+           (or (some (fn [[kind re]] (when (re-find re (str err)) kind)) gh-failure-kinds) "unknown"))
+   :http-status (some-> (re-find #"(?i)(?:\bHTTP |status code: )([45]\d\d)\b" (str err)) second parse-long)})
+
+(defn pr-view
+  "The PR state. Throws an ex-info carrying only {:kind :http-status} when it could not be read."
+  [pr-url]
+  (let [out (try (run-string! ["timeout" "-k" "5" (str pr-view-timeout-seconds)
+                               "gh" "pr" "view" pr-url "--json" "url,state,mergedAt,isDraft,mergeStateStatus,statusCheckRollup,headRefOid,baseRefOid"] {})
+                 (catch InterruptedException e (throw e))
+                 (catch Exception e
+                   (throw (ex-info "the PR state could not be read" (gh-failure (ex-data e))))))
+        pr (try (json/parse-string out true) (catch Exception _ nil))]
+    (if (map? pr)
+      pr
+      (throw (ex-info "the PR state could not be read" {:kind "invalid-response"})))))
+
+(defn pr-state-unavailable
+  "The failed gate after `failures` (consecutive, oldest first). It stops for the
+  Owner only when every one of them is an owner-only kind."
+  [pr-url failures]
+  (let [owner? #(contains? gh-owner-failure-kinds (:kind %))
+        {:keys [kind http-status]} (or (last (remove owner? failures)) (last failures))]
+    {:ok? false
+     :gate :pr-gate
+     :failure-kind :state-unavailable
+     :gate-failure-stage "pr-state"
+     :gate-failure-code kind
+     :gate-http-status http-status
+     :gate-attempts (count failures)
+     :url pr-url
+     :retryable? (not (every? owner? failures))
+     ;; Same PR and kind = same retry count, whatever gh printed.
+     :fingerprint-key (str "pr-state\n" kind)
+     :gate-results [["pr-gate" "fail"]]
+     :message (str "The PR state could not be read (" kind "); this is not a pass.")}))
 
 (defn merged-pr? [pr]
   ;; GitHub reports mergeStateStatus=UNKNOWN for merged PRs, which merge-state
@@ -796,14 +853,27 @@
     (catch Exception _ nil)))
 
 (defn wait-for-pr-state! [pr-url]
-  (let [deadline (+ (System/currentTimeMillis) (* 1000 (pr-gate-timeout-seconds)))
+  (let [deadline (+ (gate-now-ms) (* 1000 (pr-gate-timeout-seconds)))
         skip-ci? (no-ci-repo? pr-url)]
-    (loop []
-      (let [pr (pr-view pr-url)
+    (loop [failures []]
+      (let [pr (try (pr-view pr-url)
+                    (catch InterruptedException e (throw e))
+                    (catch Exception e {::unread (merge {:kind "unknown"} (select-keys (ex-data e) [:kind :http-status]))}))
+            failures (if-let [f (::unread pr)] (conj failures f) [])
+            retry-delay (* (count failures) (pr-gate-poll-seconds))
             merge (merge-state pr)
             ci (ci-state (:statusCheckRollup pr))
             no-checks? (empty? (:statusCheckRollup pr))]
         (cond
+          ;; BOXP-887: nothing was read, so nothing below may judge it. A retry
+          ;; must also end before the gate deadline, which is not extended.
+          (seq failures)
+          (if (and (< (count failures) pr-view-failure-limit)
+                   (<= (+ (gate-now-ms) (* 1000 (+ retry-delay pr-view-timeout-seconds))) deadline))
+            (do (gate-sleep! retry-delay)
+                (recur failures))
+            (pr-state-unavailable pr-url failures))
+
           ;; Merged PRs are already on the base branch: nothing is left to gate.
           (merged-pr? pr)
           {:ok? true
@@ -865,7 +935,7 @@
            :gate-results (conj merge-pass-results ["ci" "skip"])
            :message (str (:message merge) " CI skipped: repo listed in CODEX_TASK_BOARD_NO_CI_REPOS.")}
 
-          (> (System/currentTimeMillis) deadline)
+          (> (gate-now-ms) deadline)
           {:ok? false
            :gate (if (= :pending (:state merge)) (:gate merge) :ci)
            :failure-kind :timeout
@@ -878,8 +948,8 @@
 
           :else
           (do
-            (Thread/sleep (* 1000 (pr-gate-poll-seconds)))
-            (recur)))))))
+            (gate-sleep! (pr-gate-poll-seconds))
+            (recur [])))))))
 
 (def review-finding-prior-run-re
   ;; BOXP-984 (spec rule 8): a finding may start with several [prior:Hn] tags
@@ -2013,7 +2083,7 @@
                  (try (run-string! ["gh" "api" (str "repos/" repo "/compare/" base "..." head)
                                     "-H" "Accept: application/vnd.github.v3.diff"] {})
                       (catch Exception e
-                        (log! (str "review diff: pinned compare failed: " (.getMessage e)))
+                        (log! (str "review diff: pinned compare failed: " (:kind (gh-failure (ex-data e)))))
                         nil)))]
     (if pinned
       {:diff pinned :head head}
