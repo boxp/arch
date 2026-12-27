@@ -28,6 +28,7 @@
                 "13-resume-storage.bb"
                 "14-card-recovery.bb"
                 "15-unreadable-tickets.bb"
+                "16-start-guard.bb"
   ]]
     (load-file (str (fs/path dir part)))))
 ;; BOXP-1246: end of ordered runner parts.

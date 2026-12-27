@@ -63,10 +63,10 @@ export function targets(body: HTMLElement, pdf: boolean): Target[] {
   const names = new Map<string, number>(),
     levels: string[] = []
   const nodes = body.querySelectorAll<HTMLElement>(
-    '.np-md > :is(p,pre,blockquote,h3,h4,h5,h6,.md-table):not(.np-scroll-hint),.np-md li',
+    '.np-md > :is(p,pre,blockquote,h3,h4,h5,h6,.md-table,.np-figure):not(.np-scroll-hint),.np-md li',
   )
   return Array.from(nodes, (node, index) => {
-    const raw = node.textContent.trim() || node.querySelector('img')?.getAttribute('alt') || ''
+    const raw = (node.dataset.source ?? node.textContent).trim() || node.querySelector('img')?.getAttribute('alt') || ''
     const heading = /^H[3-6]$/.test(node.tagName)
     if (heading) {
       const level = Number(node.tagName[1]) - 3
