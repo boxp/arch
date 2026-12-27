@@ -3,7 +3,7 @@
 # The annotated tag v1.0.8 records this index digest as dockerManifestDigest (BOXP-1341).
 # Do NOT drop the tag (a bare digest cannot be version-looked-up: "Updates: undefined")
 # and do NOT move to :latest / :stable (an unpinned moving tag).
-FROM docker.io/nousresearch/hermes-agent:v1.0.8@sha256:9e2becbb852d515be0261ae813bffbfc5bd0389446e90e7518f93b4d58be90a0
+FROM docker.io/nousresearch/hermes-agent:v1.1.0@sha256:33935c28e77a282086c6e976adb9887221b846fa7f8ef775a93b8b5d47f0c84e
 
 ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
 # BOXP-681: Renovate updates BABASHKA_VERSION only. Update BABASHKA_SHA256 in the same
