@@ -1665,9 +1665,9 @@ function createApi({ base, headers, timeoutMs = 2e4, downloadMs = 6e5, fetch: fe
           redirect: "manual",
           signal
         });
-        return { res: res2, raw: await res2.text() };
+        return { res: res2, raw: movedToLogin(res2) ? null : await res2.text() };
       });
-      if (res.status >= 300 && res.status < 400) return { status: 401, body: {} };
+      if (raw2 === null) return { status: 401, body: {} };
       try {
         return { status: res.status, body: JSON.parse(raw2) ?? {} };
       } catch {
@@ -1683,9 +1683,9 @@ function createApi({ base, headers, timeoutMs = 2e4, downloadMs = 6e5, fetch: fe
       if (!proof) return { status: 401 };
       const { status, bytes: bytes2 } = await withDeadline(downloadMs, async (signal) => {
         const res = await fetcher(base + path, { headers: proof, redirect: "manual", cache: "no-store", signal });
-        return { status: res.status, bytes: Buffer.from(await res.arrayBuffer()) };
+        return { status: res.status, bytes: movedToLogin(res) ? null : Buffer.from(await res.arrayBuffer()) };
       });
-      if (status >= 300 && status < 400) return { status: 401 };
+      if (!bytes2) return { status: 401 };
       return { status, bytes: bytes2 };
     } catch {
       return { status: 0 };
@@ -1703,7 +1703,7 @@ function createApi({ base, headers, timeoutMs = 2e4, downloadMs = 6e5, fetch: fe
     transcript: (rev) => call("GET", `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ""}`)
   };
 }
-var import_promises, VERIFY_BASE, VERIFY_TOKEN, verifierHeaders;
+var import_promises, VERIFY_BASE, VERIFY_TOKEN, verifierHeaders, movedToLogin;
 var init_api = __esm({
   "src/api.mjs"() {
     import_promises = require("node:fs/promises");
@@ -1713,6 +1713,12 @@ var init_api = __esm({
     verifierHeaders = (file2 = VERIFY_TOKEN) => async () => ({
       authorization: `Bearer ${(await (0, import_promises.readFile)(file2, "utf8")).trim()}`
     });
+    movedToLogin = (res) => {
+      if (res.status < 300 || res.status >= 400) return false;
+      res.body?.cancel().catch(() => {
+      });
+      return true;
+    };
   }
 });
 

@@ -29,6 +29,14 @@ test('盤と声の取得も、応答が来ない・途中で途切れた時に�
   assert.deepEqual(await within(2000, api(async () => ({ ...json(200, {}), arrayBuffer: never })).download('voice')), { status: 0 })
 })
 
+test('ログイン画面への転送は、本文が途中で止まっても「ログイン切れ」にする', async () => {
+  let closed = 0
+  const moved = async () => ({ ...json(302), text: never, arrayBuffer: never, body: { cancel: async () => { closed++; throw new Error('もう切れている') } } })
+  assert.deepEqual(await within(2000, api(moved).request('a')), { status: 401, body: {} })
+  assert.deepEqual(await within(2000, api(moved).download('voice')), { status: 401 })
+  assert.equal(closed, 2, '読まない本文の通信を閉じていない')
+})
+
 test('返事を待つ間に黙って途切れたら切断中になり、戻れば返事が届く。送信は 1 回だけ', async () => {
   let radio = true, posts = 0, done = false
   const seen = []

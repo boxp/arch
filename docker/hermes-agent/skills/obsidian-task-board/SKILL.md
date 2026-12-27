@@ -76,6 +76,25 @@ Create a ticket:
   --dry-run
 ```
 
+### 委任済み作業の残課題を起票する（BOXP-1448）
+
+仕様: vault `Projects/task-board-follow-up/spec.md`。委任された票の作業で見つかり、その票では終わらせない作業は、起票だけして Backlog に置かない。担当をつけて Ready に置く。
+
+```bash
+"$TASK_BOARD_HELPER" create --follow-up --parent BOXP-55 --assignee claude-opus \
+  --vault /home/boxp/Documents/obsidian-headless/BOXP \
+  --title "..." --summary-file /tmp/summary.md --repo boxp/arch --json
+```
+
+- 親票を `--parent` で指定する。親票の担当が `boxp`（完了後など）なら `--assignee` も要る。
+- 対象は、本人が委任した票から分かれた残課題だけ。本人用 Backlog にある既存の票をまとめて担当へ渡さない。
+- `--s1-trial` とは併用しない（残課題は S1 試行の判断の対象外）。
+- 他の票の完了を待つ、または同時に進めてはいけないなら `--wait-for BOXP-N[,BOXP-M]` をつける。
+- 本人の判断がないと最初の一歩も進められないときだけ `--hold "理由"` をつける（Backlog・`boxp`）。途中の実機操作や書込みにだけ承認が要る作業は保留にせず、どこから承認が要るかを summary に書く。
+- 親票の【制約】は子票に写るが、【承認】は引き継がれない。
+- 同じ親票・同じ題名（または `--follow-up-key`）なら、新しく作らず既存の票を返す（`existing: true`）。
+- 出力の `verified: true` を確かめる。終了コード 5 は、書いた票と盤が一致しなかったことを示す。`show` で確かめる。
+
 ### S1 限定試行（Sonnet）の起票（BOXP-585 / BOXP-849）
 
 仕様: vault `Projects/model-usage-attribution/s1-intake-spec.md`。対象条件と台帳は `Projects/model-usage-attribution/trial-s1.md`。
