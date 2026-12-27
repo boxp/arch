@@ -1873,6 +1873,18 @@
       (log! (str "handoff prompt read failed: " (.getMessage e)))
       nil)))
 
+;; BOXP-1448 (vault Projects/task-board-follow-up/spec.md): remaining work goes to
+;; an assignee when the ticket is created, not to the Owner's Backlog.
+(defn follow-up-contract []
+  (str "- Remaining work (残課題) you find and will not finish in this ticket: the Owner wants it assigned automatically, so do not leave it in Backlog or end with 'whether to start is the Owner's decision'. First finish here what belongs to this ticket's goal; splitting is not a way to close it early. For separate work that an agent can start, run: "
+       "bb ~/.claude/skills/obsidian-task-board/bin/task-board.bb create --follow-up --vault \"$CODEX_TASK_BOARD_VAULT\" --title TITLE --summary-file FILE --repo OWNER/REPO --json. "
+       "It creates the ticket in Ready with your assignee (or --assignee AGENT when another worker fits better), records parent and child, returns the existing ticket for the same title (or --follow-up-key), and copies this ticket's constraints but no approval. Check `verified: true` in its output (for `existing: true`, check the lane and assignee it prints). "
+       "Add --wait-for BOXP-N[,BOXP-M] when it depends on, or must not run beside, another ticket. "
+       "Work that needs an approval only for a later step (a device operation, a write, publishing) is still Ready: say in the summary what can be done first and what needs approval. "
+       "Use --hold \"REASON\" (Backlog, boxp) only when not even the first step can start without the Owner, or the Owner asked to hold it. "
+       "Do not move or assign tickets that were already in the Owner's Backlog. "
+       "In your final message list each follow-up with its ticket, lane and assignee, and give the reason for any remaining problem you did not ticket.\n"))
+
 (defn lane-contract []
   ;; BOXP-395: there is no Review lane. PR code review and the runner's gates remain.
   (str "Task Board contract: a run ending is not the task ending, and the board has no Review lane (PR code review and the runner's independent gates remain).\n"
@@ -1891,7 +1903,8 @@
            "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when the Owner or an outside person must act.\n")
          "Return blocked and give the clearing condition.\n")
        ;; BOXP-918: the only way for the worker to hand the ticket to another model.
-       (handoff-contract)))
+       (handoff-contract)
+       (follow-up-contract)))
 
 (defn continuation-gate-prompt
   "Tell a continuation run which PR heads the runner's gates passed, so a merge
