@@ -371,6 +371,19 @@
         (is (= 2 (:used (gate-budget-status {:failures (merge (fail 1 "T" "p1") (fail 1 "U" "p1") (fail 1 "T" "p2"))} :pr "p1"))))))))
 
 ;; ---------------------------------------------------------------------------
+;; BOXP-1448: remaining work is handed to an assignee (vault Projects/task-board-follow-up/spec.md)
+
+(deftest lane-contract-hands-remaining-work-to-an-assignee
+  (let [p (lane-contract)]
+    (is (str/includes? p "create --follow-up") "F1")
+    (is (str/includes? p "--hold \"REASON\" (Backlog, boxp) only when") "F2")
+    (is (str/includes? p "--wait-for BOXP-N") "F7")
+    (is (str/includes? p "but no approval") "F8")
+    (is (str/includes? p "verified: true") "F10")
+    (is (str/includes? p "list each follow-up with its ticket, lane and assignee") "F11")
+    (is (str/includes? p "Do not move or assign tickets that were already in the Owner's Backlog"))))
+
+;; ---------------------------------------------------------------------------
 ;; BOXP-673: the standard order of work in the prompts
 
 (deftest spec-first-contract-states-the-order-and-the-exemption
