@@ -1,5 +1,6 @@
 // 家の BFF を呼ぶ。応答の本文・証明をログにもファイルにも書かない。
 import { readFile } from 'node:fs/promises'
+import { withDeadline } from './deadline.mjs'
 
 export const VERIFY_BASE = 'http://kohako-studio.kohako-studio.svc.cluster.local/kohako/api/v1/'
 export const VERIFY_TOKEN = '/var/run/secrets/kohako-bff-verifier/token'
@@ -16,16 +17,18 @@ export function createApi({ base, headers, timeoutMs = 20_000, fetch: fetcher = 
       const proof = await headers()
       // 証明が無い・切れた時は、送らずに「ログイン切れ」。
       if (!proof) return { status: 401, body: {} }
-      const res = await fetcher(base + path, {
-        method,
-        headers: { ...proof, ...(data ? { 'content-type': 'application/json' } : {}) },
-        body: data ? JSON.stringify(data) : undefined,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
+      const { res, raw } = await withDeadline(timeoutMs, async (signal) => {
+        const res = await fetcher(base + path, {
+          method,
+          headers: { ...proof, ...(data ? { 'content-type': 'application/json' } : {}) },
+          body: data ? JSON.stringify(data) : undefined,
+          redirect: 'manual',
+          signal,
+        })
+        return { res, raw: await res.text() }
       })
       // Access のログイン画面への転送は「ログイン切れ」。
       if (res.status >= 300 && res.status < 400) return { status: 401, body: {} }
-      const raw = await res.text()
       try {
         return { status: res.status, body: JSON.parse(raw) ?? {} }
       } catch {
