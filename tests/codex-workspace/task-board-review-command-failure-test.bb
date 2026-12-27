@@ -328,7 +328,22 @@
           (is (= "blocked" (lane g)))
           (is (= ["pr-gate-api-error" "codex-review" "server-error" 502 pr]
                  ((juxt :category :failure-stage :failure-code :http-status :pr-url) d)))
-          (is (not (str/includes? (str (pr-str g) (pr-str d)) secret))))))))
+          (is (not (str/includes? (str (pr-str g) (pr-str d)) secret))))))
+    (testing "S13: an unexpected exception on the second PR keeps what the first one passed"
+      (with-redefs [run-codex-review-with-rerun! (fn [_ u & _]
+                                                   (if (= u pr)
+                                                     (assoc (reviewed nil u) :low-priority-findings {:count 1 :paths ["low.md"]})
+                                                     (throw (ex-info "command failed: gh" {:exit 1 :err "HTTP 502"}))))]
+        (let [g (:result (with-gh [(pr-json) (pr-json)] #(review-gate! (str dir) (str pr " " pr2) "BOXP-1")))]
+          (is (= "blocked" (lane g)))
+          (is (= [pr2 "codex-review"] ((juxt :url :gate-failure-stage) g)))
+          (is (= [pr] (:checked-pr-urls g)))
+          (is (= {pr head-sha} (:checked-pr-heads g)))
+          (is (= [pr pr2] (:pr-urls g)))
+          (is (= [] (:merged-pr-urls g)))
+          (is (= {:count 1 :paths ["low.md"]} (select-keys (:passed-low-priority-findings g) [:count :paths])))
+          (is (some #{["codex-review" "pass"]} (:gate-results g)))
+          (is (= ["pr-gate" "fail"] (last (:gate-results g)))))))))
 
 (deftest a-silent-gh-is-stopped
   (testing "S12: a real process that never answers is cut off by the per-call limit"

@@ -773,7 +773,14 @@
                ctx-missing []
                pass-notes []]
           (if-let [pr-url (first remaining)]
-            (let [_ (reset! progress {:stage "pr-state" :url pr-url})
+            (let [_ (reset! progress {:stage "pr-state" :url pr-url
+                                      ;; What the PRs before this one passed.
+                                      :kept {:gate-results results
+                                             :checked-pr-urls passed
+                                             :checked-pr-heads heads
+                                             :passed-low-priority-findings low-info
+                                             :merged-pr-urls merged
+                                             :pr-urls pr-urls}})
                   pr-state (wait-for-pr-state! pr-url)
                   _ (swap! progress assoc :stage "codex-review")]
               (cond
@@ -893,15 +900,17 @@
     (catch Exception e
       ;; BOXP-887: enumerated values only; the exception text can hold gh stderr.
       (let [{:keys [kind http-status]} (gh-failure (ex-data e))
-            {:keys [stage url]} @progress]
-        {:ok? false
+            {:keys [stage url kept]} @progress]
+        (assoc kept
+         :ok? false
          :gate :pr-gate
          :gate-failure-stage stage
          :gate-failure-code kind
          :gate-http-status http-status
          :url url
          :retryable? false
-         :message (str "The PR gate stopped at " stage " (" kind "); this is not a pass.")})))
+         :gate-results (conj (vec (:gate-results kept)) ["pr-gate" "fail"])
+         :message (str "The PR gate stopped at " stage " (" kind "); this is not a pass.")))))
      (some? @histories) (assoc :review-history @histories)
      (seq @reviewers) (assoc :reviewers @reviewers))))
 
