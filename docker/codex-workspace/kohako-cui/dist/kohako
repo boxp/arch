@@ -1627,21 +1627,47 @@ var init_c48v6_thinking_color = __esm({
   }
 });
 
+// src/deadline.mjs
+async function withDeadline(ms, work, outer) {
+  const stop = new AbortController();
+  let cut, timer;
+  const dead = new Promise((_, reject) => {
+    cut = () => {
+      stop.abort();
+      reject(new Error("timeout"));
+    };
+    timer = setTimeout(cut, ms);
+    outer?.addEventListener("abort", cut, { once: true });
+  });
+  try {
+    return await Promise.race([work(stop.signal), dead]);
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener("abort", cut);
+  }
+}
+var init_deadline = __esm({
+  "src/deadline.mjs"() {
+  }
+});
+
 // src/api.mjs
 function createApi({ base, headers, timeoutMs = 2e4, downloadMs = 6e5, fetch: fetcher = fetch }) {
   const call = async (method, path, data) => {
     try {
       const proof = await headers();
       if (!proof) return { status: 401, body: {} };
-      const res = await fetcher(base + path, {
-        method,
-        headers: { ...proof, ...data ? { "content-type": "application/json" } : {} },
-        body: data ? JSON.stringify(data) : void 0,
-        redirect: "manual",
-        signal: AbortSignal.timeout(timeoutMs)
+      const { res, raw: raw2 } = await withDeadline(timeoutMs, async (signal) => {
+        const res2 = await fetcher(base + path, {
+          method,
+          headers: { ...proof, ...data ? { "content-type": "application/json" } : {} },
+          body: data ? JSON.stringify(data) : void 0,
+          redirect: "manual",
+          signal
+        });
+        return { res: res2, raw: await res2.text() };
       });
       if (res.status >= 300 && res.status < 400) return { status: 401, body: {} };
-      const raw2 = await res.text();
       try {
         return { status: res.status, body: JSON.parse(raw2) ?? {} };
       } catch {
@@ -1655,9 +1681,12 @@ function createApi({ base, headers, timeoutMs = 2e4, downloadMs = 6e5, fetch: fe
     try {
       const proof = await headers();
       if (!proof) return { status: 401 };
-      const res = await fetcher(base + path, { headers: proof, redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(downloadMs) });
-      if (res.status >= 300 && res.status < 400) return { status: 401 };
-      return { status: res.status, bytes: Buffer.from(await res.arrayBuffer()) };
+      const { status, bytes: bytes2 } = await withDeadline(downloadMs, async (signal) => {
+        const res = await fetcher(base + path, { headers: proof, redirect: "manual", cache: "no-store", signal });
+        return { status: res.status, bytes: Buffer.from(await res.arrayBuffer()) };
+      });
+      if (status >= 300 && status < 400) return { status: 401 };
+      return { status, bytes: bytes2 };
     } catch {
       return { status: 0 };
     }
@@ -1678,6 +1707,7 @@ var import_promises, VERIFY_BASE, VERIFY_TOKEN, verifierHeaders;
 var init_api = __esm({
   "src/api.mjs"() {
     import_promises = require("node:fs/promises");
+    init_deadline();
     VERIFY_BASE = "http://kohako-studio.kohako-studio.svc.cluster.local/kohako/api/v1/";
     VERIFY_TOKEN = "/var/run/secrets/kohako-bff-verifier/token";
     verifierHeaders = (file2 = VERIFY_TOKEN) => async () => ({
@@ -6795,7 +6825,7 @@ function claims(token) {
     return {};
   }
 }
-function createLogin({ origin: origin2 = ORIGIN, store = STORE, fetch: fetcher = fetch, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), open = () => {
+function createLogin({ origin: origin2 = ORIGIN, store = STORE, timeoutMs = 2e4, fetch: fetcher = fetch, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), open = () => {
 }, onChange = () => {
 } }) {
   let state = { phase: "out" }, token = null, expires = 0, run = null;
@@ -6803,19 +6833,14 @@ function createLogin({ origin: origin2 = ORIGIN, store = STORE, fetch: fetcher =
     state = next;
     onChange();
   };
-  async function get(url, signal, timeoutMs = 2e4) {
-    const stop = new AbortController();
-    const abort = () => stop.abort();
-    const timer = setTimeout(abort, timeoutMs);
-    signal.addEventListener("abort", abort, { once: true });
+  async function get(url, signal, ms = timeoutMs) {
     try {
-      const res = await fetcher(url, { redirect: "manual", signal: stop.signal });
-      return { status: res.status, headers: res.headers, text: await res.text() };
+      return await withDeadline(ms, async (signal2) => {
+        const res = await fetcher(url, { redirect: "manual", signal: signal2 });
+        return { status: res.status, headers: res.headers, text: await res.text() };
+      }, signal);
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", abort);
     }
   }
   async function login2(signal) {
@@ -6889,6 +6914,7 @@ var import_tweetnacl, ORIGIN, STORE, WAIT_MS, b64url, bytes;
 var init_login = __esm({
   "src/login.mjs"() {
     import_tweetnacl = __toESM(require_nacl_fast(), 1);
+    init_deadline();
     ORIGIN = "https://kohako-home.b0xp.io";
     STORE = "https://login.cloudflareaccess.org/";
     WAIT_MS = 10 * 6e4;

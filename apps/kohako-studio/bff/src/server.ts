@@ -1,4 +1,5 @@
 import { createFilesReader } from './files.js'
+import { createMediaReader } from './media.js'
 import { createPdfReader } from './pdf.js'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
@@ -261,6 +262,7 @@ const server = createServer(
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
     notes,
     pdf: createPdfReader({ base: config.noteBase, fetch }),
+    media: createMediaReader({ base: config.noteBase, fetch }),
     files: createFilesReader({ base: config.noteBase, fetch }),
     noteChat,
     // 試聴ページの保存領域が使えなくても、家の起動は止めない（ページは 404）。

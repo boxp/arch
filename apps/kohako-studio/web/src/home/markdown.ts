@@ -1,4 +1,6 @@
 import { must } from '../must'
+import { type Figure, type FigureMedia, mediaPath, parseFigure } from './figure'
+import { MediaError, type MediaLoader, mediaNotice, UNPLAYABLE, UNREACHABLE, UNSHOWABLE } from './notemedia'
 export type Inline = {
   type: 'text' | 'code' | 'bold' | 'italic' | 'strike' | 'link' | 'image' | 'note'
   text: string
@@ -12,7 +14,10 @@ export type Inline = {
   children?: Inline[]
 }
 export type Block = {
-  type: 'paragraph' | 'heading' | 'list' | 'quote' | 'code' | 'rule' | 'table'
+  type: 'paragraph' | 'heading' | 'list' | 'quote' | 'code' | 'rule' | 'table' | 'figure'
+  /** コードブロックの言語（図にする mermaid だけ）。 */
+  lang?: string
+  figure?: Figure
   text?: string
   /** 表（プレビューだけ）: 1 行目が見出し。 */
   rows?: string[][]
@@ -274,7 +279,7 @@ function wikiNote(inner: string, base?: string, preview = false): Inline | undef
 // BOXP-1045: 票の欄とノートのプレビューの埋め込み画像（vault Projects/kohako-home/note-preview-spec.md
 // 「埋め込み画像（BOXP-1045）」）。基準のノート（vault 相対パス）から vault の中の候補だけを作り、今の
 // vault-image の口で順に試す。vault の外・隠しフォルダー・外部の URL は候補にしない（取りに行かない）。
-export type InlineContext = { base?: string; notePreview?: boolean }
+export type InlineContext = { base?: string; notePreview?: boolean; media?: MediaLoader }
 const EMBED_IMAGE = /\.(?:png|jpe?g|gif|webp)$/i
 /** F（基準のフォルダー）から見た T を vault 相対に解く。根より上・空・. で始まる部分は undefined。 */
 function resolveVault(folder: string, target: string): string | undefined {
@@ -514,11 +519,12 @@ export function parseMarkdown(src: string, opts: MarkdownOptions = {}): Block[] 
       continue
     }
     if (/^\s*```/.test(s)) {
-      const code: string[] = []
+      const code: string[] = [],
+        lang = s.trim().slice(3).trim().toLowerCase()
       i++
       while (i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i++])
       if (i < lines.length) i++
-      blocks.push({ type: 'code', text: code.join('\n') })
+      blocks.push({ type: 'code', text: code.join('\n'), ...(lang === 'mermaid' ? { lang } : {}) })
       continue
     }
     if (/^\s*---\s*$/.test(s)) {
@@ -563,6 +569,11 @@ export function parseMarkdown(src: string, opts: MarkdownOptions = {}): Block[] 
     i++
     while (i < lines.length && lines[i].trim() && !special(lines[i], i)) p.push(lines[i++])
     const text = p.join('\n')
+    const figure = opts.notePreview && opts.base ? parseFigure(text) : undefined
+    if (figure) {
+      blocks.push({ type: 'figure', text, figure })
+      continue
+    }
     blocks.push({ type: 'paragraph', text, inline: parseInline(text, opts) })
   }
   return blocks
@@ -592,6 +603,7 @@ export function renderMarkdown(src: string, doc: Document = document, opts: Mark
             'error',
             () => {
               if (index + 1 < urls.length) return attempt(index + 1)
+              if (opts.media && n.urls?.length) return void fromMedia(0)
               image.hidden = true
               const error = doc.createElement('span')
               error.textContent = `画像を表示できません（${n.text || '添付画像'}）。ファイルの移動・削除、対応形式、認証を確認してください。`
@@ -599,6 +611,30 @@ export function renderMarkdown(src: string, doc: Document = document, opts: Mark
             },
             { once: true },
           )
+        }
+        // BOXP-1441: vault に無い画像は、同じ場所を素材置き場で探す。
+        const fromMedia = async (index: number) => {
+          const loader = must(opts.media),
+            paths = urls.map((url) => decodeURIComponent(url.slice(vaultImagePath('').length)))
+          image.hidden = true
+          try {
+            const url = await loader.load(paths[index])
+            image.addEventListener(
+              'error',
+              () => {
+                image.hidden = true
+                wrap.append(mediaNotice(doc, lastPart(paths[index]), new MediaError(UNSHOWABLE)))
+              },
+              { once: true },
+            )
+            image.src = url
+            link.href = url
+            image.hidden = false
+          } catch (e) {
+            const error = e as MediaError
+            if (!error.retry && index + 1 < paths.length) return fromMedia(index + 1)
+            wrap.append(mediaNotice(doc, lastPart(paths[index]), error, () => void fromMedia(index)))
+          }
         }
         attempt(0)
         wrap.append(link)
@@ -659,7 +695,65 @@ export function renderMarkdown(src: string, doc: Document = document, opts: Mark
       parent.append(node)
     }
   }
+  // BOXP-1441: figure の 1 点。画像は今の埋め込みと同じ順、動画・音声は素材置き場だけ。自動では再生しない。
+  const figureMedia = (parent: HTMLElement, item: FigureMedia) => {
+    const base = must(opts.base),
+      path = mediaPath(item.src, base, item.tag),
+      name = lastPart(item.src) || item.tag
+    if (!path) {
+      parent.append(mediaNotice(doc, name, new MediaError(UNREACHABLE)))
+      return
+    }
+    if (item.tag === 'img') {
+      const image = embedImage(decodeURIComponent(item.src), base, 'md', item.alt)
+      if (image) inline(parent, [image])
+      return
+    }
+    const player = doc.createElement(item.tag)
+    player.controls = true
+    player.preload = 'metadata'
+    player.muted = item.muted
+    player.loop = item.loop
+    if (item.alt) player.setAttribute('aria-label', item.alt)
+    if (player.tagName === 'VIDEO') player.setAttribute('playsinline', '')
+    const load = async () => {
+      player.hidden = false
+      try {
+        const url = await must(opts.media).load(path)
+        player.addEventListener(
+          'error',
+          () => {
+            player.hidden = true
+            player.after(mediaNotice(doc, name, new MediaError(UNPLAYABLE)))
+          },
+          { once: true },
+        )
+        player.src = url
+      } catch (e) {
+        player.hidden = true
+        player.after(mediaNotice(doc, name, e as MediaError, () => void load()))
+      }
+    }
+    parent.append(player)
+    opts.media?.near(player, () => void load())
+  }
   for (const block of parseMarkdown(src, opts)) {
+    if (block.type === 'figure' && block.figure) {
+      const figure = doc.createElement('figure')
+      figure.className = 'np-figure'
+      // コメントの位置と指紋は、文字で出していた時と同じ元の文から作る（note-preview-spec「変えないもの」）。
+      figure.dataset.source = parseInline(block.text ?? '', opts)
+        .map((n) => (n.type === 'image' ? '' : n.text.replaceAll('\n', '')))
+        .join('')
+      for (const item of block.figure.media) figureMedia(figure, item)
+      if (block.figure.caption) {
+        const caption = doc.createElement('figcaption')
+        caption.textContent = block.figure.caption
+        figure.append(caption)
+      }
+      fragment.append(figure)
+      continue
+    }
     if (block.type === 'rule') {
       fragment.append(doc.createElement('hr'))
       continue
@@ -701,6 +795,7 @@ export function renderMarkdown(src: string, doc: Document = document, opts: Mark
     if (block.type === 'code') {
       const code = doc.createElement('code')
       code.textContent = block.text ?? ''
+      if (opts.notePreview && block.lang === 'mermaid') node.className = 'np-diagram'
       node.append(code)
     } else if (block.type === 'list') {
       let last: HTMLLIElement | undefined, nested: HTMLOListElement | HTMLUListElement | undefined

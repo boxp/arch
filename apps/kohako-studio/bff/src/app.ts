@@ -1,6 +1,7 @@
 import { fitsHomeText, HOME_JSON_BYTES } from './message-limit.js'
 import { reviewDelivery, reviewFollowup } from './review-delivery.js'
 import { type PdfResult, pdfPathOk, syntheticPdf } from './pdf.js'
+import { type MediaResult, mediaType, syntheticMedia } from './media.js'
 import { folderPathOk, syntheticFiles, type FilesResult } from './files.js'
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { type Notes, notePathOk, syntheticNote } from './notes.js'
@@ -177,6 +178,8 @@ export function createApp(opts: {
   files?: (path: string) => Promise<FilesResult>
   notes?: Notes
   pdf?: (path: string) => Promise<PdfResult>
+  /** BOXP-1441: vault に置かない素材（図・動画・音声）を専用の置き場から 1 件読む。 */
+  media?: (path: string) => Promise<MediaResult>
   /** BOXP-1046: ノートの相談（KOHAKO_NOTE_CHAT=1 の時だけ）。身元ごとに別の相談。本人のものはノートの読み取り口がある時だけ作る。 */
   noteChat?: { owner?: NoteChat; verifier?: NoteChat }
   now?: () => number
@@ -902,7 +905,7 @@ export function createApp(opts: {
           }),
         )
       }
-      if (route === 'notes' || route === 'notes/pdf' || route === 'notes/files' || route === 'notes/image') {
+      if (/^notes(?:\/(?:pdf|files|image|media))?$/.test(route)) {
         if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
         if (method !== 'POST') return json(405, { error: 'method_not_allowed' })
         const note = (status: number, data: unknown) => {
@@ -968,6 +971,23 @@ export function createApp(opts: {
           } catch {
             return note(502, { error: 'image_unavailable' })
           }
+        }
+        if (route === 'notes/media') {
+          if (typeof path !== 'string' || !mediaType(path)) return note(400, { error: 'invalid' })
+          const media = principal === 'verifier' ? syntheticMedia(path) : await opts.media?.(path)
+          if (media?.state === 'ok') {
+            res.writeHead(200, {
+              'content-type': media.mime,
+              'content-length': media.bytes.length,
+              'cache-control': 'private, no-store',
+              'x-content-type-options': 'nosniff',
+              'content-security-policy': "default-src 'none'; sandbox",
+            })
+            return res.end(media.bytes)
+          }
+          if (media?.state === 'not_found') return note(404, { error: 'not_found' })
+          if (media?.state === 'too_large') return note(413, { error: 'too_large' })
+          return note(503, { error: 'note_unavailable' })
         }
         if (route === 'notes/pdf') {
           if (typeof path !== 'string' || !pdfPathOk(path)) return note(400, { error: 'invalid' })

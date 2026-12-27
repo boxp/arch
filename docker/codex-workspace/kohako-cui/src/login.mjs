@@ -2,6 +2,7 @@
 // 本人が PC やスマホのブラウザで通すと、この起動だけの鍵で封をした 24 時間の証明が届く。
 // 証明はこのモジュールの変数だけに置く。ファイル・ログ・画面用の state には入れない。
 import nacl from 'tweetnacl'
+import { withDeadline } from './deadline.mjs'
 
 export const ORIGIN = 'https://kohako-home.b0xp.io'
 export const STORE = 'https://login.cloudflareaccess.org/'
@@ -17,7 +18,7 @@ function claims(token) {
   }
 }
 
-export function createLogin({ origin = ORIGIN, store = STORE, fetch: fetcher = fetch, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), open = () => {}, onChange = () => {} }) {
+export function createLogin({ origin = ORIGIN, store = STORE, timeoutMs = 20_000, fetch: fetcher = fetch, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), open = () => {}, onChange = () => {} }) {
   let state = { phase: 'out' }, token = null, expires = 0, run = null
   const set = (next) => {
     state = next
@@ -25,19 +26,14 @@ export function createLogin({ origin = ORIGIN, store = STORE, fetch: fetcher = f
   }
 
   /** 応答が無い時は null。signal はやり直し・取り消しで止めるため。 */
-  async function get(url, signal, timeoutMs = 20_000) {
-    const stop = new AbortController()
-    const abort = () => stop.abort()
-    const timer = setTimeout(abort, timeoutMs)
-    signal.addEventListener('abort', abort, { once: true })
+  async function get(url, signal, ms = timeoutMs) {
     try {
-      const res = await fetcher(url, { redirect: 'manual', signal: stop.signal })
-      return { status: res.status, headers: res.headers, text: await res.text() }
+      return await withDeadline(ms, async (signal) => {
+        const res = await fetcher(url, { redirect: 'manual', signal })
+        return { status: res.status, headers: res.headers, text: await res.text() }
+      }, signal)
     } catch {
       return null
-    } finally {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', abort)
     }
   }
 

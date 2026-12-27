@@ -39,7 +39,7 @@ jobs:
           git diff --exit-code -- dist
       - name: Unit tests
         timeout-minutes: 2
-        run: node --test tests/codex-workspace/kohako-cui/{app,board,face,login,sender,speech,voice-arm}.test.mjs
+        run: node --test tests/codex-workspace/kohako-cui/{app,board,deadline,face,login,sender,speech,voice-arm}.test.mjs
   # The synthesizer for IS01 (ARMv7 + NEON). Rebuilding it must give the committed file, byte for byte.
   voice-arm:
     permissions:
