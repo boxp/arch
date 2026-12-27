@@ -105,7 +105,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     (!team || !/^[A-Za-z0-9._-]{1,200}$/.test(phoneRelayClientId) || !/^[a-f\d]+$/i.test(phoneRelayAudience))
   )
     throw Error('invalid phone relay configuration')
-  // BOXP-1326: 家のコハコが自分から話しかける試行の開始時刻（時差つきの ISO 8601）。未設定なら無効。長さは talk.ts の定数（7 日）。
+  // BOXP-1326: 家のコハコが自分から話しかける試行の開始時刻（時差つきの ISO 8601）。未設定なら無効。長さは talk.ts の定数（72 時間）。
   const talkStart = env.KOHAKO_TALK_START_AT || undefined,
     talkStartAt = talkStart === undefined ? undefined : Date.parse(talkStart)
   if (
