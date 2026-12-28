@@ -91,12 +91,20 @@
   cancellation of an item that came from the Owner, from a caller that names one of
   these as its --source."
   #{"hermes-agent" "owner" "boxp"})
+(defn blank-line?
+  "A line that says nothing: empty, or only a list mark, an empty checkbox or both."
+  [line]
+  (boolean (re-matches #"\s*(?:(?:[-*+]|\d+[.)])\s*)?(?:\[[^\]]*\])?\s*" line)))
+(defn- origin-child? [line] (boolean (re-find #"^\s*[-*]\s*(?:由来|取消理由|取消者):" line)))
 (defn parse-conditions
-  "Every non-blank line of the section is one of three things: an item line in the exact
-  form, an indented line under an item line of either kind (its child), or an unreadable line. Nothing in the
-  section is skipped: a line with a bad or missing id, a line that is not a list item, a
-  code fence and an indented line with no item above it are all unreadable. An unreadable
-  line that carries no CD-NN id is named LINE-n after its place in the section."
+  "The conditions in force are what the section says now, however it was written there
+  (Projects/task-board-conditions/spec.md, rules 1-3). A line in the exact form is an
+  item of its kind. Any other line that says something is `:plain`: it is read as it is
+  written, as a constraint, and never as a permission. A line that says nothing (blank,
+  an empty bullet or checkbox, an id with no text) is skipped. An indented line belongs
+  to the item above it. A `:plain` line without a CD-NN id is named after its text, so
+  that moving it is not a change. Items that share a CD-NN id are all kept, with
+  `:duplicate?`."
   [text]
   (let [lines (str/split-lines (section text "Conditions"))
         item-like #"^\s*[-*]\s+(?:\[[^]]*\]\s+)?CD-"
@@ -105,27 +113,34 @@
                   out
                   (let [line (nth lines idx)
                         [_ id kind body] (re-matches #"^[-*]\s+(CD-\d+)【(承認|制約|要確認|取消)】(.*?)\s*" line)
-                        child? (and current (re-find #"^\s+\S" line) (not (re-find item-like line)))]
-                    (cond (str/blank? line) (recur (inc idx) nil out)
+                        indented? (and current (re-find #"^\s+\S" line))
+                        child? (and indented? (not (re-find item-like line)))]
+                    (cond (blank-line? line) (recur (inc idx) (when indented? current) out)
                           child?
                           (recur (inc idx) current
                                  (-> out
                                      (update-in [current :children] conj line)
                                      (update-in [current :child-indices] conj idx)))
                           :else
-                          (recur (inc idx) (count out)
-                                 (conj out {:id (or id
-                                                    (second (re-find #"^[-*]\s+(?:\[[^]]*\]\s+)?(CD-\d+)" line))
-                                                    (str "LINE-" (inc idx))),
-                                            ;; An unreadable line or an empty text is never a usable condition.
-                                            :kind (if (str/blank? body) :invalid (condition-kinds kind)),
-                                            :text (or body line),
-                                            :line line,
-                                            :line-index idx,
-                                            :children [],
-                                            :child-indices []}))))))
+                          (let [some-id (or id (second (re-find #"^\s*[-*]\s+(?:\[[^]]*\]\s+)?(CD-\d+)" line)))
+                                text (if id body
+                                         (str/trim (str/replace line #"^\s*(?:[-*]\s+)?(?:\[[^\]]*\]\s+)?" "")))
+                                empty-item? (or (and id (str/blank? body))
+                                                (re-matches #"CD-\d+\s*(?:【[^】]*】)?\s*" text))]
+                            (recur (inc idx) (count out)
+                                   (conj out {:id (or some-id (str "LINE-" (subs (sha (norm line)) 0 8))),
+                                              :kind (if (and id (not empty-item?)) (condition-kinds kind) :plain),
+                                              :empty? (boolean empty-item?),
+                                              :text text,
+                                              :line line,
+                                              :line-index idx,
+                                              :children [],
+                                              :child-indices []})))))))
+        items (remove #(and (:empty? %) (every? origin-child? (:children %))) items)
         counts (frequencies (map :id items))]
-    (mapv #(if (> (counts (:id %)) 1) (assoc % :kind :invalid) %) items)))
+    (mapv #(cond-> (dissoc % :empty?)
+             (and (> (counts (:id %)) 1) (str/starts-with? (:id %) "CD-")) (assoc :duplicate? true))
+          items)))
 (defn condition-hash
   "Every child counts: the origin and the cancellation are part of what the item says."
   [item]
@@ -142,75 +157,123 @@
   "An approval has to point at the Owner's reply it came from."
   [item]
   (boolean (some #(re-find #"^\s*[-*]\s*由来:.*\b(?:reply_id|event)=\S" %) (:children item))))
-(defn condition-problems
-  "What stands in Conditions that cannot be used as it is written. It is judged from
-  the ticket as it stands and from nothing else: a line that cannot be read (bad form,
-  empty text, a repeated id), and an 【承認】 whose origin is not an Owner path source
-  with the Owner's reply (reply_id or event). The source is the one written in the
-  ticket, so this finds mistakes and hand edits, not a forged source.
-  An item deleted, rewritten or turned into 【取消】 by hand is not found here: that
-  is `seal-problems`."
-  [conditions]
-  (vec (sort (distinct
-              (concat
-               (for [c conditions :when (= :invalid (:kind c))] (str (:id c) ":invalid"))
-               (for [c conditions
-                     :when (and (= :approval (:kind c))
-                                (not (and (contains? owner-path-sources (condition-source c)) (owner-reply? c))))]
-                 (str (:id c) ":approval-without-owner-reply")))))))
-(declare set-fm)
-(defn condition-seal
-  "The value of the front matter key `conditions_seal`: one `ID:hash` per line of the
-  section as the commands left it."
-  [conditions]
-  (if (seq conditions)
-    (str/join "," (map #(str (:id %) ":" (subs (condition-hash %) 0 12)) conditions))
-    "-"))
+(declare set-fm append-section note-line)
+;; The record (`conditions_seal`, front matter). It decides no condition: it proves that an
+;; 【承認】 was registered through the Owner path, and it is what direct edits are told from.
+;; ID:<hash> as a command wrote it; ID:x<hash> a direct edit already recorded in Notes;
+;; ID:gone removed by a direct edit; ID:withdrawn cancelled by the Owner path after that.
 (defn sealed
-  "ID -> hash from `conditions_seal`, or nil for a ticket no command has sealed yet."
+  "ID -> entry of the record, or nil for a ticket that has none yet."
   [text]
   (when-let [v (get (frontmatter text) "conditions_seal")]
     (into {} (keep #(let [[k h] (str/split % #":" 2)] (when (and k h) [k h])) (str/split v #",")))))
-(defn seal-problems
-  "Stage 1.5: where Conditions differ from what the commands last wrote. `conditions add`
-  and `conditions cancel` record a hash of the item they wrote in `conditions_seal`; an
-  item whose line or children differ from its hash (a rewrite, a hand-written 【取消】,
-  a changed 由来), a sealed id that is no longer in the section, and a line the commands
-  did not write are reported. It is judged from the ticket as it stands: nothing is kept
-  in the run directory and nothing is carried from one run to the next.
-  The seal is a front matter line of the same file. This finds mistakes and hand edits of
-  the section; it does not find an edit that also rewrites or deletes the seal, and a
-  ticket with no `conditions_seal` key is not checked at all (see plan.md)."
-  [text conditions]
-  (if-let [seal (sealed text)]
-    (let [by-id (group-by :id conditions)]
-      (vec (sort (concat
-                  (for [[id h] seal
-                        :let [found (by-id id)]
-                        :when (not (and (= 1 (count found)) (= h (subs (condition-hash (first found)) 0 12))))]
-                    (str id (if found ":changed-outside-commands" ":removed-outside-commands")))
-                  (for [id (keys by-id) :when (not (contains? seal id))]
-                    (str id ":added-outside-commands"))))))
-    []))
-(defn seal-own-change
-  "`new-text` with the seal brought up to date for what a command just wrote, and for
-  nothing else: an item the command did not touch keeps the entry it had, so a difference
-  that stood before the command still stands after it. A ticket that was never sealed
-  gets its first seal from the section as it is now."
-  [text new-text]
-  (let [hashes (fn [t] (into {} (map (juxt :id #(subs (condition-hash %) 0 12)) (parse-conditions t))))
-        before (hashes text)
-        after (parse-conditions new-text)]
-    (set-fm new-text "conditions_seal"
-            (if-let [seal (sealed text)]
-              (let [written (into {} (for [c after
-                                           :let [h (subs (condition-hash c) 0 12)]
-                                           :when (not= h (before (:id c)))]
-                                       [(:id c) h]))
-                    order (distinct (concat (map :id after) (keys seal)))]
-                (or (not-empty (str/join "," (keep #(when-let [h (or (written %) (seal %))] (str % ":" h)) order)))
-                    "-"))
-              (condition-seal after)))))
+(defn- with-record
+  [text order entries]
+  (set-fm text "conditions_seal"
+          (or (not-empty (str/join "," (keep #(when-let [h (entries %)] (str % ":" h)) (distinct (concat order (sort (keys entries))))))) "-")))
+(defn- record-hash
+  "One hash for every line that carries this id."
+  [items]
+  (subs (if (= 1 (count items)) (condition-hash (first items)) (sha (str/join "|" (map condition-hash items)))) 0 12))
+(defn as-commanded?
+  "Whether this item stands exactly as a command wrote it."
+  [text item]
+  (and (not (:duplicate? item))
+       (= (get (sealed text) (:id item)) (subs (condition-hash item) 0 12))))
+(defn approval-in-force?
+  "The only test for a permission (spec rule 5): an 【承認】 the Owner path registered, with
+  the Owner's reply, that stands exactly as it was registered. A direct edit can take an
+  approval away; it can neither make, widen nor bring back one. The source and the record
+  are in the ticket, so this does not find a deliberately forged pair."
+  [text item]
+  (and (= :approval (:kind item))
+       (contains? owner-path-sources (condition-source item))
+       (owner-reply? item)
+       (as-commanded? text item)))
+(defn direct-edits
+  "Where the section differs from the record: [{:change :added|:changed|:removed :id
+  :items}] in section order, removals last. Nothing for what is recorded already."
+  [text]
+  (let [seal (or (sealed text) {})
+        items (parse-conditions text)
+        by-id (group-by :id items)]
+    (vec (concat
+          (for [id (distinct (map :id items))
+                :let [h (record-hash (by-id id)), entry (seal id)]
+                :when (not (#{h (str "x" h)} entry))]
+            {:change (if (contains? #{nil "gone" "withdrawn"} entry) :added :changed) :id id :items (by-id id)})
+          (for [[id entry] (sort seal)
+                :when (not (or (by-id id) (#{"gone" "withdrawn"} entry)))]
+            {:change :removed :id id})))))
+(defn- item-words [item] (norm (str (:text item) " " (str/join " " (remove origin-child? (:children item))))))
+(defn recorded-texts
+  "ID -> [{:kind :text}], oldest first, from the Notes lines `conditions add` and
+  `record-direct-edits` wrote; [] once `conditions cancel` ended what they said."
+  [text]
+  (reduce (fn [m line]
+           (if-let [[_ id] (re-matches #"- \S+ UTC \[[^\]]+\]: Conditions cancel (\S+) .*" line)]
+            (assoc m id [])
+            (if-let [[_ id kind body]
+                     (or (re-matches #"- \S+ UTC \[[^\]]+\]: Conditions add (CD-\d+)【([^】]+)】(.*)" line)
+                         (re-matches #"- \S+ UTC \[direct-edit\]: Conditions 直接編集（(?:追加|変更)） (\S+?)【([^】]+)】(.*)" line))]
+              (update m id (fnil conj []) {:kind (get condition-kinds kind :plain) :text (str/trim body)})
+              m)))
+          {} (str/split-lines (section text "Notes"))))
+(defn record-direct-edits
+  "Spec rule 10: every direct edit since the last record gets one Notes line with what it
+  says now, and the record is brought up to the section. No condition is changed. The same
+  text comes back when there is nothing new."
+  [text]
+  (if-let [edits (seq (direct-edits text))]
+    (let [known (recorded-texts text)
+          note (fn [{:keys [change id items]}]
+                 (if (= :removed change)
+                   [(let [{:keys [kind] old :text} (last (known id))]
+                      (str "Conditions 直接編集（削除） " id (if old (str "【" (get condition-labels kind "記載のまま") "】" old) " （以前の文は記録に無い）")))]
+                   (for [i items]
+                     (str "Conditions 直接編集（" (if (= :added change) "追加" "変更") "） " id
+                          "【" (get condition-labels (:kind i) "記載のまま") "】" (item-words i)))))
+          entries (reduce (fn [m {:keys [change id items]}]
+                            (assoc m id (if (= :removed change) "gone" (str "x" (record-hash items)))))
+                          (or (sealed text) {}) edits)]
+      (reduce #(append-section %1 "Notes" (note-line "direct-edit" %2))
+              (with-record text (map :id (parse-conditions text)) entries)
+              (mapcat note edits)))
+    text))
+(defn lifted-limits
+  "Spec rule 8: limits a direct edit took away, [{:id :kind :text}], :text nil when Notes do
+  not say what it was. They stop no work, and their removal permits nothing: whatever is
+  judged by machine keeps to them until the Owner path cancels them."
+  [text]
+  (let [seal (or (sealed text) {})
+        by-id (group-by :id (parse-conditions text))
+        known (recorded-texts text)]
+    (vec (for [id (sort (distinct (concat (keys seal) (keys known))))
+               :let [found (by-id id), entry (seal id)]
+               :when (and (not= "withdrawn" entry)
+                          (not (and found (every? #(as-commanded? text %) found))))
+               :let [standing (set (map item-words (remove #(= :cancelled (:kind %)) found)))
+                     old (distinct (known id))]
+               limit (if (contains? known id)
+                       (remove #(or (= :cancelled (:kind %)) (standing (norm (:text %)))) old)
+                       [{:kind :plain :text nil}])]
+           (assoc limit :id id)))))
+(defn condition-notices
+  "What a reader of Conditions should know. None of it holds a result or a command."
+  [text]
+  (let [items (parse-conditions text)]
+    (vec (distinct (concat
+                    (for [i items :when (and (= :approval (:kind i)) (not (approval-in-force? text i)))]
+                      (str (:id i) ":approval-not-in-force"))
+                    (for [i items :when (:duplicate? i)] (str (:id i) ":same-id-twice"))
+                    (for [i items :when (= :plain (:kind i))] (str (:id i) ":read-as-written"))
+                    (for [l (lifted-limits text) :when (not= :approval (:kind l))] (str (:id l) ":limit-removed-by-edit")))))))
+(defn- record-command
+  "The record after a command wrote the item `id`; the caller recorded direct edits first."
+  [text id]
+  (let [items (parse-conditions text)]
+    (with-record text (map :id items)
+      (assoc (or (sealed text) {}) id (if-let [found (seq (filter #(= id (:id %)) items))] (record-hash found) "withdrawn")))))
 (defn item-hash
   [item]
   (sha (str/join "|"
@@ -235,9 +298,15 @@
         mode (if (= "v1" (get fm "todo_contract")) :v1 :legacy)
         items (if (= mode :v1) (parse-items text) [])
         conditions (parse-conditions text)
-        ;; A ticket with no non-blank line in Conditions keeps the revision it had before Conditions existed.
+        ;; A ticket whose Conditions say nothing keeps the revision it had before Conditions existed.
         hashes (into {"_BODY" (body-hash text mode)}
-                     (concat (map (juxt :id item-hash) items) (map (juxt :id condition-hash) conditions)))
+                     (concat (map (juxt :id item-hash) items)
+                             (for [[id same-id] (group-by :id conditions)]
+                               ;; Losing or lacking effect is news to the worker too, even when no line changed.
+                               [id (let [h (if (next same-id) (sha (str/join "|" (map condition-hash same-id))) (condition-hash (first same-id)))]
+                                     (if (some #(and (= :approval (:kind %)) (not (approval-in-force? text %))) same-id)
+                                       (sha (str h "|not in force"))
+                                       h))])))
         ack (into {}
                   (keep #(let [[k v] (str/split % #":" 2)] (when (and k v) [k v]))
                         (str/split (get fm "todo_ack_items" "") #",")))
@@ -269,8 +338,11 @@
         removed (vec (sort (remove #(contains? hashes %) (keys ack))))]
     {:mode mode,
      :items items,
-     :conditions (mapv #(assoc % :hash (get hashes (:id %)) :received? (same? (:id %))) conditions),
-     :condition-problems (vec (concat (condition-problems conditions) (seal-problems text conditions))),
+     :conditions (mapv #(cond-> (assoc % :hash (get hashes (:id %)) :received? (same? (:id %)))
+                          (= :approval (:kind %)) (assoc :in-force? (approval-in-force? text %)))
+                       conditions),
+     :condition-notices (condition-notices text),
+     :lifted-limits (lifted-limits text),
      :hashes hashes,
      :rev (revision hashes),
      :ack ack,
@@ -278,7 +350,7 @@
      :diff {:added added, :changed changed, :removed removed}}))
 (defn gate-decision
   [{:keys [view start-rev result]}]
-  (let [{:keys [mode items rev ack-rev diff ack conditions condition-problems]} view
+  (let [{:keys [mode items rev ack-rev diff ack conditions]} view
         ids (if (= mode :legacy)
               (if (and (not= rev start-rev) (not= rev ack-rev)) ["_BODY"] [])
               (vec (distinct (concat
@@ -299,13 +371,9 @@
                                                        (not= :verified (:state i)))))
                                         (:id i)))
                                     items)))))
-        ;; Acknowledging the revision does not make these usable: they hold a done result
-        ;; in both modes for as long as they stand in the ticket, whenever they were
-        ;; written. A blocked result is not held by them: it is how the worker hands them
-        ;; to the Owner, who is the one that can repair them.
-        ;; BOXP-883: a waiting result hands the ticket over like blocked (it resumes by
-        ;; itself later), so it is gated the same way: only unreceived items hold it.
-        ids (vec (concat ids (when-not (#{"blocked" "waiting"} result) condition-problems)))
+        ;; Nothing Conditions say, and no difference from the record, holds a result by itself
+        ;; (spec rule 1): only a revision the worker has not read does.
+        ids (vec ids)
         hold? (and (#{"done" "blocked" "waiting"} result) (seq ids))]
     {:hold? (boolean hold?),
      :reason (if hold? :unreceived-or-open :clear),
@@ -560,7 +628,8 @@
 (defn conditions-add
   "New text with the condition registered, or the same text for a retry of the same item."
   [text o]
-  (let [kind (or (condition-kinds (:kind o))
+  (let [text (record-direct-edits text)
+        kind (or (condition-kinds (:kind o))
                  (throw (ex-info "choose --kind 承認, 制約 or 要確認" {})))
         _ (when (= :cancelled kind) (throw (ex-info "use conditions cancel to cancel an item" {})))
         body (require-line (:text o) "--text")
@@ -575,24 +644,29 @@
             (when-not (or (not-empty (one-line (:reply-id o))) (not-empty (one-line (:event o))))
               (die "【承認】 needs the Owner's reply it came from: --reply-id or --event" 4)))
         existing (parse-conditions text)
-        same (some #(when (and (= kind (:kind %)) (= body (norm (:text %))) (= source (condition-source %))) %)
+        ;; An 【承認】 with the same words that is not in force is no retry: it is registered anew.
+        same (some #(when (and (= kind (:kind %)) (= body (norm (:text %))) (= source (condition-source %))
+                               (or (not= :approval kind) (approval-in-force? text %))) %)
                    existing)]
     (if same
       text
-      ;; A sealed id stays taken after its line is gone: a new item under that id would put its
-      ;; own hash over the record, and the removal would no longer be reported.
+      ;; A recorded id stays taken after its line is gone, so what is known about it stays its own.
       (let [id (format "CD-%02d" (inc (reduce max 0 (keep #(some-> (re-matches #"CD-(\d+)" %) second parse-long)
                                                            (concat (map :id existing) (keys (sealed text)))))))
             line (str "- " id "【" (condition-labels kind) "】" body)]
-        (->> (-> (ensure-conditions-section text)
-                 (append-section "Conditions" (str line "\n  - 由来: " (condition-origin o)))
-                 (append-section "Notes" (note-line source (str "Conditions add " id "【" (condition-labels kind) "】" body))))
-             (seal-own-change text))))))
+        (-> (ensure-conditions-section text)
+            (append-section "Conditions" (str line "\n  - 由来: " (condition-origin o)))
+            (append-section "Notes" (note-line source (str "Conditions add " id "【" (condition-labels kind) "】" body)))
+            (record-command id))))))
 (defn conditions-cancel
-  "New text with the item turned into 【取消】. The line, its text and its origin stay."
+  "New text with the item turned into 【取消】. The line, its text and its origin stay. For a
+  limit a direct edit already removed, the Owner path records that it is withdrawn."
   [text o cd-id]
-  (let [item (or (some #(when (= cd-id (:id %)) %) (parse-conditions text))
-                 (throw (ex-info "missing condition" {})))
+  (let [text (record-direct-edits text)
+        found (filter #(= cd-id (:id %)) (parse-conditions text))
+        item (first found)
+        gone? (and (nil? item) (= "gone" (get (sealed text) cd-id)))
+        _ (when-not (or item gone?) (throw (ex-info "missing condition" {})))
         source (:source o)
         _ (when-not (re-matches #"\S+" source) (throw (ex-info "--source must be one word" {})))
         why (or (:reason-kind o) "取消")
@@ -600,53 +674,57 @@
             (throw (ex-info "--reason-kind is 取消, 置換 or 履行済み" {})))
         _ (when (and (= "置換" why)
                      (not (some #(and (= (:replaced-by o) (:id %)) (not= cd-id (:id %))
-                                      (not (#{:cancelled :invalid} (:kind %))))
+                                      (not (#{:cancelled :plain} (:kind %))))
                                 (parse-conditions text))))
             (die "置換 needs --replaced-by with the id of the item in force that replaces this one" 4))
         reason (require-line (:reason o) "--reason")
-        owner? (contains? owner-path-sources source)]
-    (when (= :invalid (:kind item))
-      (die (str "unreadable condition line: " cd-id " cannot be cancelled as it is. Treat it as a constraint and leave the line as it is: its form is repaired through the Owner path, keeping its text. Return blocked for an Owner decision.") 4))
-    (when (= :cancelled (:kind item)) (die (str cd-id " is already cancelled") 4))
-    ;; The Owner path may cancel a line as it stands (that is how it withdraws an 【承認】
-    ;; written by hand); for anyone else the command would seal a hand edit as its own.
-    (when-not (and owner? (not (in-worker-run?)))
-      (when-let [problem (some #(when (str/starts-with? % (str cd-id ":")) %) (seal-problems text (parse-conditions text)))]
-        (die (str problem ": " cd-id " does not match what the commands last wrote, so a worker does not cancel it through the command."
-                  " Leave it as it is and return blocked for an Owner decision: the Owner path puts it back, cancels it or accepts it (conditions accept).") 4)))
-    (when (and (owner-derived? item) (or (not owner?) (in-worker-run?)))
-      (die (str cd-id " came from the Owner: it is cancelled by the Owner path (" (str/join ", " (sort owner-path-sources))
-                "), not by a Task Board worker (CODEX_TASK_BOARD_RUN_ID is set)."
-                " Return blocked for an Owner decision.") 4))
-    (when (and (not owner?) (not= source (condition-source item)))
-      (die (str cd-id " was registered by " (condition-source item)
-                ": only that source or the Owner path can cancel it") 4))
-    (->> (-> (replace-section-item
-         text "Conditions" item
-         (str "- " cd-id "【取消】" (:text item)
-              (when (seq (:children item)) (str "\n" (str/join "\n" (:children item))))
-              "\n  - 取消理由: " why (when (= "置換" why) (str "（" (:replaced-by o) "）")) " " reason
-              "\n  - 取消者: " (condition-origin o)))
-        (append-section "Notes" (note-line source (str "Conditions cancel " cd-id " (" why ") " reason))))
-         (seal-own-change text))))
+        owner? (contains? owner-path-sources source)
+        owner-path? (and owner? (not (in-worker-run?)))
+        note #(append-section % "Notes" (note-line source (str "Conditions cancel " cd-id " (" why ") " reason)))]
+    (if gone?
+      (do (when-not owner-path?
+            (die (str cd-id " was removed by a direct edit: only the Owner path can record it as withdrawn") 4))
+          (-> text note (record-command cd-id)))
+      (do
+        (when (> (count found) 1)
+          (die (str cd-id " is written " (count found) " times: give the lines their own ids or remove one in the ticket first") 4))
+        (when (= :plain (:kind item))
+          (die (str cd-id " is not in the form of an item: edit or remove the line in the ticket instead") 4))
+        (when (= :cancelled (:kind item)) (die (str cd-id " is already cancelled") 4))
+        (when (and (owner-derived? item) (not owner-path?))
+          (die (str cd-id " came from the Owner: it is cancelled by the Owner path (" (str/join ", " (sort owner-path-sources))
+                    "), not by a Task Board worker (CODEX_TASK_BOARD_RUN_ID is set)."
+                    " Return blocked for an Owner decision.") 4))
+        (when-not (or owner-path? (as-commanded? text item))
+          (die (str cd-id " was written or changed by a direct edit, so a worker does not cancel it. Keep to it as it reads now;"
+                    " if it has to go, return blocked for an Owner decision.") 4))
+        (when (and (not owner?) (not= source (condition-source item)))
+          (die (str cd-id " was registered by " (condition-source item)
+                    ": only that source or the Owner path can cancel it") 4))
+        (-> (replace-section-item
+             text "Conditions" item
+             (str "- " cd-id "【取消】" (:text item)
+                  (when (seq (:children item)) (str "\n" (str/join "\n" (:children item))))
+                  "\n  - 取消理由: " why (when (= "置換" why) (str "（" (:replaced-by o) "）")) " " reason
+                  "\n  - 取消者: " (condition-origin o)))
+            note
+            (record-command cd-id))))))
 (defn conditions-accept
-  "The Owner path takes the section as it stands: the seal is written anew from every
-  line, and the section itself is not touched. The differences it closes go to Notes."
+  "Kept for callers from before BOXP-1497; no edit needs it. It records the direct edits as
+  any command does, with a reason. It gives no 【承認】 effect: that takes `conditions add`."
   [text o]
   (let [source (:source o)
         reason (require-line (:reason o) "--reason")
-        conditions (parse-conditions text)
-        problems (seal-problems text conditions)]
+        edits (direct-edits text)]
     (when-not (contains? owner-path-sources source)
-      (die (str "conditions accept is for the Owner path (" (str/join ", " (sort owner-path-sources)) "). Return blocked for an Owner decision.") 4))
+      (die (str "conditions accept is for the Owner path (" (str/join ", " (sort owner-path-sources)) "); direct edits take effect without it.") 4))
     (when (in-worker-run?)
-      (die "conditions accept is not run by a Task Board worker (CODEX_TASK_BOARD_RUN_ID is set). Return blocked for an Owner decision." 4))
-    (if (and (sealed text) (empty? problems))
+      (die "conditions accept is not run by a Task Board worker (CODEX_TASK_BOARD_RUN_ID is set); direct edits take effect without it." 4))
+    (if (empty? edits)
       text
-      (-> text
-          (set-fm "conditions_seal" (condition-seal conditions))
+      (-> (record-direct-edits text)
           (append-section "Notes" (note-line (condition-origin o)
-                                             (str "Conditions accept (" (if (sealed text) (str/join ", " problems) "first seal") ") " reason)))))))
+                                             (str "Conditions accept (" (str/join ", " (map #(str (:id %) ":" (name (:change %))) edits)) ") " reason)))))))
 (defn parse-instant [s] (try (Instant/parse (str/trim (str s))) (catch Exception _ nil)))
 (defn checkpoint-recorded?
   "Whether Notes has the line `conditions checkpoint` writes for this instant."
@@ -657,18 +735,21 @@
 (defn checkpoint-problems
   "Stage 3: why the Notes of this ticket are not left out of a prompt, or nil when they
   may be. The Conditions section is then the only carrier of what the older Notes said,
-  so it has to be exactly what the commands wrote."
+  so a direct edit made after the checkpoint gives the full Notes
+  again until the next one."
   [text]
-  (let [conditions (parse-conditions text)
-        through (get (frontmatter text) "conditions_through")]
+  (let [through (get (frontmatter text) "conditions_through")]
     (cond (str/blank? through) "no conditions_through"
           (nil? (parse-instant through)) "conditions_through is not an instant"
           (nil? (sealed text)) "no conditions_seal"
           ;; The mark counts only with the Notes line `conditions checkpoint` wrote for this
           ;; very instant: a value put into the front matter by hand leaves nothing out.
           (not (checkpoint-recorded? text (parse-instant through))) "conditions_through has no checkpoint record in Notes"
-          :else (when-let [problems (seq (concat (condition-problems conditions) (seal-problems text conditions)))]
-                  (str/join ", " problems)))))
+          (seq (direct-edits text)) "a direct edit of Conditions is not recorded yet"
+          (some #(re-find #"^- \S+ UTC \[direct-edit\]: Conditions " %)
+                (take-while #(not (re-find #"^- \S+ UTC \[[^\]]+\]: Conditions checkpoint through " %))
+                            (reverse (str/split-lines (section text "Notes")))))
+          "Conditions were edited after the checkpoint")))
 (defn note-entry-latest
   "The latest instant the Notes entry starting at this line can have been written at, or
   nil when the line does not say. A line with seconds can be up to a second later than
@@ -682,7 +763,7 @@
         (some-> (parse-instant (str d "T00:00:00Z")) (.plusSeconds 86400)))))
 (defn omit-checkpointed-notes
   "Stage 3: the ticket text for a prompt. Only a ticket with `conditions_through`, a
-  `conditions_seal` and nothing to report in Conditions loses anything, and what it
+  `conditions_seal` and no edit of Conditions after the checkpoint loses anything, and what it
   loses is the leading run of Notes entries that were all written by `conditions_through`.
   The run ends at the first entry that is later or whose line does not say when it was
   written, and everything from there on stays, whatever its date. No wording is looked
@@ -724,15 +805,15 @@
 (defn conditions-checkpoint
   "Records that the Notes written up to --through were read and that what still holds in
   them is in Conditions. Stage 3 leaves those entries out of prompts. The mark only moves
-  forward, and only on a ticket whose Conditions are as the commands wrote them."
+  forward. Direct edits up to now are recorded first, so the checkpoint covers them."
   [text o]
-  (let [source (:source o)
+  (let [text (record-direct-edits text)
+        source (:source o)
         _ (when-not (re-matches #"\S+" source) (throw (ex-info "--source must be one word" {})))
         reason (require-line (:reason o) "--reason")
         through (or (parse-instant (:through o))
                     (die "--through is a UTC instant such as 2026-11-18T05:42:37Z" 4))
-        current (parse-instant (get (frontmatter text) "conditions_through"))
-        conditions (parse-conditions text)]
+        current (parse-instant (get (frontmatter text) "conditions_through"))]
     (when (.isAfter through (Instant/now)) (die "--through is in the future" 4))
     (when (and (not (str/blank? (get (frontmatter text) "conditions_through"))) (nil? current))
       (die "conditions_through in the ticket is not an instant: return blocked for an Owner decision" 4))
@@ -740,8 +821,6 @@
       (die (str "conditions_through only moves forward (it is " current "). To give the full Notes again, ask the Owner path.") 4))
     (when-not (sealed text)
       (die "no conditions_seal: register the conditions through conditions add first" 4))
-    (when-let [problems (seq (concat (condition-problems conditions) (seal-problems text conditions)))]
-      (die (str "Conditions are not as the commands wrote them (" (str/join ", " problems) "): no checkpoint. Return blocked for an Owner decision.") 4))
     (if (and (= through current) (checkpoint-recorded? text through))
       text
       (-> text
@@ -788,6 +867,19 @@
          "After doing an item: " (format cmd "done" "TD-NN ") " --evidence TEXT\n"
          "Optional item you will not do: " (format cmd "skip" "TD-NN ") " --reason TEXT\n"
          "Required items cannot be skipped: return blocked. A result from an older revision will not be applied.")))
+(defn notices-text
+  [view]
+  (let [no-force (map :id (filter #(false? (:in-force? %)) (:conditions view)))
+        lifted (remove #(= :approval (:kind %)) (:lifted-limits view))]
+    (str (when (or (seq (:conditions view)) (some #(str/starts-with? % "CD-") (get-in view [:diff :removed])))
+           "\nConditions hold as the ticket reads now; an edit in the ticket needs no confirmation. Read the section again and acknowledge.")
+         (when (seq no-force)
+           (str "\nNot in force, so no permission: " (str/join ", " no-force)
+                " (【承認】 written or changed by a direct edit). What needs it stays unapproved until the Owner path registers it."))
+         (when (seq lifted)
+           (str "\nLimits removed by a direct edit: "
+                (str/join "; " (map #(str (:id %) " " (or (:text %) "(text not recorded)")) lifted))
+                ". They no longer stop the work, but their removal approves nothing: what needs an approval still needs one in force.")))))
 (defn hook
   [o]
   (try
@@ -799,16 +891,7 @@
           start (edn/read-string (slurp (str (fs/path dir "todo-start.edn"))))
           rev (:rev view)
           gate (gate-decision {:view view, :start-rev (:rev start), :result "blocked"})
-          ;; An acknowledgement does not open merge or deploy while one of these stands.
-          problems (:condition-problems view)
-          msg (str (diff-text view) "\n" (worker-commands (:ticket o) (:vault o) rev)
-                   (when (seq problems)
-                     (str "\nConditions that cannot be used as they are written: " (str/join ", " problems)
-                          ". Leave those lines as they are and return blocked for an Owner decision: the Owner path"
-                          " repairs an unreadable line keeping its text, registers an 【承認】 with the Owner's reply, and"
-                          " for an item added, changed or removed outside the commands either puts it back or accepts the"
-                          " section as it stands (conditions accept)."
-                          " While one of them stands, merge and deploy are refused and a done result is held.")))
+          msg (str (diff-text view) "\n" (worker-commands (:ticket o) (:vault o) rev) (notices-text view))
           event (:event o)]
       (with-local-lock delivery
         (fn []
@@ -822,7 +905,7 @@
               "pre"
               (when
                (and
-                (or (:hold? gate) (seq problems))
+                (:hold? gate)
                 (re-find
                  #"(?im)(?:^|[;&|(]\s*)\s*(?:(?:\w+=\S*|env|timeout\s+\S+|sudo)\s+)*(?:gh\s+pr\s+merge\b|gh\s+api\b[^\n]*/merge\b|kubectl\s+apply\b|terraform\s+apply\b|git\s+push\b[^\n]*\b(?:main|master)\b)"
                  (or (get-in input [:tool_input :command]) "")))
@@ -839,7 +922,7 @@
 (defn -main
   [& args]
   (let [o (opts (rest args))
-        ;; `conditions <add|cancel|accept|checkpoint|list> ID [CD-NN]`
+        ;; `conditions <add|cancel|record|accept|checkpoint|list> ID [CD-NN]`
         conditions? (= "conditions" (first args))
         cmd (if conditions? (str "conditions-" (first (:args o))) (first args))
         [id item-id] (if conditions? (rest (:args o)) (:args o))
@@ -869,7 +952,8 @@
             (with-writer
             path
             (fn []
-              (let [text (slurp (str path))
+              (let [on-disk (slurp (str path))
+                    text (record-direct-edits on-disk)
                     view (ticket-view text)
                     items (:items view)
                     item (some #(when (= item-id (:id %)) %) items)
@@ -1003,8 +1087,9 @@
                                          (str "\n" (str/join "\n" children)))
                                        "\n  - 証拠: "
                                        (require-value (:evidence o) "--evidence"))))
+                      "conditions-record" text
                       "conditions-add" (conditions-add text (assoc o :source (require-value (:source o) "--source")))
-                      "conditions-accept" (conditions-accept text (assoc o :source (require-value (:source o) "--source")))
+                      "conditions-accept" (conditions-accept on-disk (assoc o :source (require-value (:source o) "--source")))
                       "conditions-checkpoint" (conditions-checkpoint text (assoc o :source (require-value (:source o) "--source")))
                       "conditions-cancel" (conditions-cancel text
                                                              (assoc o :source (require-value (:source o) "--source"))
@@ -1026,7 +1111,7 @@
                 (let [new-text (set-fm new-text
                                        "todo_state"
                                        (state-summary (ticket-view new-text)))]
-                  (when (and (not= text new-text) (not (write-if-unchanged path text new-text)))
+                  (when (and (not= on-disk new-text) (not (write-if-unchanged path on-disk new-text)))
                     (throw (ex-info "ticket changed during the write; retry" {:todo-conflict true}))))
                 (println (state-summary (ticket-view new-text)))
                 (when (and (= cmd "add")

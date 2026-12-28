@@ -767,8 +767,18 @@
     (is (= {:items [] :unreadable ["CD-02"]}
            (review-deploy-prerequisites (with-prereq designated "配備前提: EXAMPLE-1 が Done、かつ EXAMPLE-2 が Done")))
         "review P0: a compound prerequisite is unreadable, not EXAMPLE-1 only")
-    (is (= :unknown (review-deploy-prerequisites (str/replace-first (with-prereq designated prereq-body) "が Done" "が Done 手で")))
-        "a hand edit makes the whole Conditions unusable"))
+    (testing "an edited or removed prerequisite is still one until the Owner path cancels it (Projects/task-board-conditions/spec.md rule 8)"
+      (let [t (with-prereq designated prereq-body)
+            removed (str/replace t #"(?m)^- CD-02.*\n(  - .*\n)*" "")
+            read? {:items [{:id "CD-02" :tickets ["BOXP-1131"]}] :unreadable []}]
+        (is (not= t removed))
+        (is (= read? (review-deploy-prerequisites t) (review-deploy-prerequisites removed)
+               (review-deploy-prerequisites (str/replace-first t "が Done" "が Done 手で"))
+               (review-deploy-prerequisites (str/replace-first t "- CD-02【制約】" "- CD-02【取消】"))))
+        (is (= {:items [] :unreadable []}
+               (review-deploy-prerequisites ((todos 'conditions-cancel) removed {:source "hermes-agent" :reason "不要"} "CD-02"))))
+        (is (= ["CD-02"] (:unreadable (review-deploy-prerequisites (str/replace removed #"(?m)^.*Conditions add CD-02.*\n" ""))))
+            "unknown words may have been one"))))
   (testing "the real bundle builder keeps the prerequisites it read"
     (let [vault-dir (fs/create-temp-dir)
           tickets (doto (fs/path vault-dir "Tickets") fs/create-dirs)
