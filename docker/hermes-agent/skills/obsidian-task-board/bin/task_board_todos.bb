@@ -92,9 +92,10 @@
   these as its --source."
   #{"hermes-agent" "owner" "boxp"})
 (defn blank-line?
-  "A line that says nothing: empty, or only a list mark, an empty checkbox or both."
+  "A line that says nothing: empty, or only a list mark, an empty checkbox or both. Only a
+  bracket around one character or none is a checkbox: `[no deploy]` is text."
   [line]
-  (boolean (re-matches #"\s*(?:(?:[-*+]|\d+[.)])\s*)?(?:\[[^\]]*\])?\s*" line)))
+  (boolean (re-matches #"\s*(?:(?:[-*+]|\d+[.)])\s*)?(?:\[.?\])?\s*" line)))
 (defn- origin-child? [line] (boolean (re-find #"^\s*[-*]\s*(?:由来|取消理由|取消者):" line)))
 (defn parse-conditions
   "The conditions in force are what the section says now, however it was written there
@@ -107,7 +108,7 @@
   `:duplicate?`."
   [text]
   (let [lines (str/split-lines (section text "Conditions"))
-        item-like #"^\s*[-*]\s+(?:\[[^]]*\]\s+)?CD-"
+        item-like #"^\s*[-*]\s+(?:\[.?\]\s+)?CD-"
         items (loop [idx 0, current nil, out []]
                 (if (= idx (count lines))
                   out
@@ -122,9 +123,9 @@
                                      (update-in [current :children] conj line)
                                      (update-in [current :child-indices] conj idx)))
                           :else
-                          (let [some-id (or id (second (re-find #"^\s*[-*]\s+(?:\[[^]]*\]\s+)?(CD-\d+)" line)))
+                          (let [some-id (or id (second (re-find #"^\s*[-*]\s+(?:\[.?\]\s+)?(CD-\d+)" line)))
                                 text (if id body
-                                         (str/trim (str/replace line #"^\s*(?:[-*]\s+)?(?:\[[^\]]*\]\s+)?" "")))
+                                         (str/trim (str/replace line #"^\s*(?:[-*]\s+)?(?:\[.?\]\s+)?" "")))
                                 empty-item? (or (and id (str/blank? body))
                                                 (re-matches #"CD-\d+\s*(?:【[^】]*】)?\s*" text))]
                             (recur (inc idx) (count out)

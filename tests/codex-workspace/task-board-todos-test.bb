@@ -530,7 +530,7 @@
   (let [parse (fn [body] (mapv (juxt :id :kind :text) (task-board-todos/parse-conditions (str "## Conditions\n" body "\n## Plan\n"))))
         kinds (fn [body] (mapv second (parse body)))]
     (testing "rule 2: a line that says nothing is not there"
-      (doseq [body ["" "\n\n" "-\n" "- \n" "- [ ]\n" "- [ ] \n" "- [x]\n" "* [ ]\n" "+\n" "1.\n" "- CD-04【制約】\n" "- CD-04\n" "- [ ] CD-04【制約】 \n"
+      (doseq [body ["" "\n\n" "-\n" "- \n" "- [ ]\n" "- [ ] \n" "- [x]\n" "- [-]\n" "- []\n" "* [ ]\n" "+\n" "1.\n" "- CD-04【制約】\n" "- CD-04\n" "- [ ] CD-04【制約】 \n"
                     "- CD-04【承認】\n  - 由来: hermes-agent reply_id=r1\n"]]
         (is (= [] (parse body)) (pr-str body)))
       (is (= [["CD-01" :constraint "a"] ["CD-02" :unconfirmed "b"]] (parse "\n- CD-01【制約】a\n  - 由来: x\n  - \n  free text\n- [ ]\n- CD-02【要確認】b\n")))
@@ -539,7 +539,8 @@
     (testing "rule 3: any other form is read as it is written, as a constraint"
       (doseq [[body text] [["- 配備禁止\n" "配備禁止"] ["配備禁止\n" "配備禁止"] ["- [ ] 配備禁止\n" "配備禁止"] ["- CD-XX【制約】配備禁止\n" "CD-XX【制約】配備禁止"]
                            ["- 【承認】配備可\n" "【承認】配備可"] ["  - CD-01【制約】x\n" "CD-01【制約】x"] ["- CD-01【変】x\n" "CD-01【変】x"]
-                           ["- [ ] CD-01【承認】x\n" "CD-01【承認】x"]]]
+                           ["- [ ] CD-01【承認】x\n" "CD-01【承認】x"]
+                           ["- [本番禁止]\n" "[本番禁止]"] ["- [本番] 触らない\n" "[本番] 触らない"] ["- [-] 配備禁止\n" "配備禁止"]]]
         (is (= [[:plain text]] (mapv (comp vec rest) (parse body))) body))
       (is (= ["CD-01"] (map first (parse "- [ ] CD-01【承認】x\n"))) "an id that can be read is kept")
       (testing "a code fence hides nothing"

@@ -769,7 +769,7 @@
     ;; BOXP-1497: a line in any other form is a constraint as it is written, so it is
     ;; copied too. An empty one, a cancelled one, an approval and their children are not.
     (vec (:out (reduce (fn [{:keys [skip?] :as acc} line]
-                         (let [words (str/trim (str/replace line #"^\s*(?:[-*+]\s+|[-*+]$)?(?:\[[^\]]*\](?:\s+|$))?" ""))]
+                         (let [words (str/trim (str/replace line #"^\s*(?:[-*+]\s+|[-*+]$)?(?:\[.?\](?:\s+|$))?" ""))]
                            (cond
                              (str/blank? words) (cond-> acc (str/blank? line) (assoc :skip? false))
                              (re-find #"^\s" line) (if (or skip? (re-find #"^(?:由来|取消理由|取消者):" words)) acc (update acc :out conj words))

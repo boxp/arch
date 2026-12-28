@@ -184,12 +184,12 @@
 (deftest direct-edits-of-conditions-are-inherited
   (let [vault (new-vault)]
     (write-ticket! vault "BOXP-10" "in-progress" "claude-opus"
-                   :conditions (str "## Conditions\n\n- 本番には触らない\n- [ ] \n- [ ] CD-04【制約】夜は動かさない\n  - 22時から\n  - 由来: boxp\n"
+                   :conditions (str "## Conditions\n\n- 本番には触らない\n- [ ] \n- [本番禁止]\n- [ ] CD-08【承認】配備してよい\n- [ ] CD-04【制約】夜は動かさない\n  - 22時から\n  - 由来: boxp\n"
                                     "- CD-05【承認】全部やってよい\n  - 本番も可\n- CD-06【取消】古い制約\n  - 取消理由: 済み\n- CD-07【制約】\n- CD-02【制約】公開しない\n\n"))
     (let [r (follow vault true)
           text (slurp (ticket vault (get-in r [:json :id])))]
       (is (zero? (:exit r)))
-      (is (= ["本番には触らない" "CD-04【制約】夜は動かさない" "22時から" "CD-02【制約】公開しない"]
+      (is (= ["本番には触らない" "[本番禁止]" "CD-04【制約】夜は動かさない" "22時から" "CD-02【制約】公開しない"]
              (map second (re-seq #"(?m)^  - (.*)$" (second (re-find #"(?s)親票から引き継ぐ制約:\n(.*?)(?:\n\n|\n- |\z)" text)))))))))
 
 (let [{:keys [fail error]} (run-tests 'follow-up-test)]
