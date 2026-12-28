@@ -3,13 +3,13 @@
 # 結果 (ok / violated) を expected.tsv と比べる。CI の必須 check ではない。
 #
 # 使い方:
-#   ../tla-lock-model/run-tlc.sh --fetch DIR   # tla2tools.jar v1.8.0 の取得 (sha256 確認つき)
+#   ../tla-lock-model/run-tlc.sh --fetch DIR   # tla2tools.jar v1.7.4 の取得 (sha256 確認つき)
 #   JAVA=/path/to/java TLA2TOOLS_JAR=DIR/tla2tools.jar ./run-tlc.sh [small|large]
 #   TLC_JOBS=4 で並列数を変える
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-JAR_SHA256="b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
+JAR_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 size="${1:-small}"
 case "${size}" in
   small) bounds="MaxTicks = 2 MaxManual = 1 MaxCrashes = 2" ;;
@@ -48,7 +48,7 @@ INVARIANT TypeOK
 ${kind} ${p}
 CHECK_DEADLOCK FALSE
 CFG
-  "${JAVA}" -XX:+UseSerialGC -Xmx1g -Djava.io.tmpdir="${out}/tmp" -cp "${TLA2TOOLS_JAR}" tlc2.TLC -noGenerateSpecTE \
+  "${JAVA}" -XX:+UseSerialGC -Xmx1g -Djava.io.tmpdir="${out}/tmp" -cp "${TLA2TOOLS_JAR}" tlc2.TLC \
     -workers 1 -metadir "${out}/meta/${name}.${p}" -config "${cfg}" CronRecovery.tla >"${log}" 2>&1 || true
   states="$(sed -n 's/.* \([0-9]*\) distinct states found.*/\1/p' "${log}" | tail -n 1)"
   if grep -q 'Model checking completed. No error has been found.' "${log}"; then
