@@ -264,6 +264,24 @@
           - rsyslog_hourly_timer.stat.exists
         fail_msg: "logrotate-rsyslog-hourly.timer is missing — size limit only takes effect at daily logrotate without it"
 
+    # BOXP-1499: the hourly unit reads only /etc/logrotate.d/rsyslog, not the global
+    # `su root adm` / `create` in /etc/logrotate.conf. Both /var/log permissions seen on nodes:
+    # - 0775 root:syslog (rsyslog tmpfiles.d): without `su`, logrotate skips every log
+    # - 0755 root:syslog: without `create`, rsyslogd (user syslog) cannot recreate the log
+    - name: Check the hourly rsyslog logrotate under each /var/log mode
+      ansible.builtin.include_tasks: rsyslog-logrotate-case.yml
+      loop:
+        - '0775'
+        - '0755'
+      loop_control:
+        loop_var: var_log_mode
+
+    - name: Check that the daily logrotate config still parses (debug mode, rotates nothing)
+      ansible.builtin.command: /usr/sbin/logrotate --debug /etc/logrotate.conf
+      register: rsyslog_daily_logrotate
+      changed_when: false
+      failed_when: rsyslog_daily_logrotate.rc != 0 or 'error:' in rsyslog_daily_logrotate.stderr
+
     - name: Check if systemd watchdog drop-in exists
       ansible.builtin.stat:
         path: /etc/systemd/system.conf.d/10-watchdog.conf

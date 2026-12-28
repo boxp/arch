@@ -20,6 +20,7 @@
           - curl
           - gnupg
           - ca-certificates
+          - logrotate  # nodes have it; the image does not (BOXP-1499)
         state: present
       become: true
 
