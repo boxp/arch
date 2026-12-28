@@ -29,7 +29,7 @@ resource "aws_iam_role" "external_secrets_role" {
     Statement = [{
       Effect = "Allow",
       Principal = {
-        AWS = "*"
+        AWS = aws_iam_user.external_secrets_user.arn
       },
       Action = "sts:AssumeRole"
     }]

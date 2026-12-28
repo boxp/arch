@@ -1,0 +1,20 @@
+name: Test Orange Pi image kernel check
+# BOXP-839: PR では image を build しないため、upload 前検査の合否だけをここで確かめる。
+on:
+  pull_request:
+    paths:
+      - .github/scripts/verify-orange-pi-image-kernel*.sh
+      - .github/workflows/test-orange-pi-image-kernel.yml
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the kernel check
+        run: .github/scripts/verify-orange-pi-image-kernel.test.sh

@@ -42,7 +42,8 @@
     (with-ticket-lock-guard
      ticket-id
      (fn []
-       (when (and (fs/directory? ticket-dir {:nofollow-links true})
+       (when (and (not (protected-workspaces ticket-id))
+                  (fs/directory? ticket-dir {:nofollow-links true})
                   (not (fs/exists? (lock-path ticket-id))))
          (let [entries (fs/list-dir ticket-dir)]
            (cond
@@ -100,7 +101,8 @@
 (defn generated-ticket-hold [ticket-id]
   (let [cards (board-card-entries ticket-id)
         ticket (ticket-frontmatter-or-nil ticket-id)]
-    (cond (fs/exists? (lock-path ticket-id) {:nofollow-links true}) "locked"
+    (cond (protected-workspaces ticket-id) "workspace-protected"
+          (fs/exists? (lock-path ticket-id) {:nofollow-links true}) "locked"
           (nil? cards) "board-unreadable"
           (nil? ticket) "ticket-missing"
           ;; One Done card or one checked status::done Archive card (BOXP-1136).
@@ -396,7 +398,8 @@
   ([ticket-id] (outside-copy-ticket-hold ticket-id false))
   ([ticket-id allow-active?]
    (let [active (outside-copy-active-run ticket-id)]
-     (cond (and active (or (not allow-active?) (= :unreadable active))) "locked"
+     (cond (protected-workspaces ticket-id) "workspace-protected"
+           (and active (or (not allow-active?) (= :unreadable active))) "locked"
            (nil? (board-card-lanes ticket-id)) "board-unreadable"
            (nil? (ticket-frontmatter-or-nil ticket-id)) "ticket-missing"))))
 
@@ -939,6 +942,24 @@
                    [])]
       (prn (criteria-trial-report events window)))))
 
+(defn capacity-headroom [free hard soft budget]
+  ;; Advisory only. Two simultaneous ticket budgets can exhaust this margin.
+  (let [reserve (max hard soft)
+        remaining (when (some? free) (- free reserve))]
+    {:reserve reserve :remaining remaining
+     :level (cond (nil? remaining) :unknown
+                  (<= remaining (*' 2 budget)) :warning
+                  :else :normal)}))
+
+(defn storage-headroom []
+  (let [store (java.io.File. (str (root)))
+        free (try (when (pos? (.getTotalSpace store)) (.getUsableSpace store))
+                  (catch Exception _ nil))]
+    (capacity-headroom free
+                       (prune-setting "CODEX_TASK_BOARD_MIN_FREE_BYTES" #(parse-bounded-long % 8589934592 0))
+                       (prune-setting "CODEX_TASK_BOARD_SOFT_MIN_FREE_BYTES" #(parse-bounded-long % 17179869184 0))
+                       (prune-setting "CODEX_TASK_BOARD_TICKET_BUDGET_BYTES" #(parse-bounded-long % default-ticket-budget-bytes 0)))))
+
 (defn capacity-attribution!
   ([] (capacity-attribution! {}))
   ([outcomes]
@@ -1042,10 +1063,15 @@
                                                 (prune-setting "CODEX_TASK_BOARD_TICKET_BUDGET_BYTES" #(parse-bounded-long % default-ticket-budget-bytes 0))
                                                 (prune-setting "CODEX_TASK_BOARD_WORKSPACES_BUDGET_BYTES" #(parse-bounded-long % default-workspaces-budget-bytes 0))
                                                 complete)
-                event (merge (dissoc r :tickets :trial-runs) ticket-budget {:workspace-budget budget} {:event :capacity-attribution :root root-path :fs-total-bytes total :fs-free-bytes free :fs-used-bytes used
+                headroom (storage-headroom)
+                event (merge {:start-headroom headroom} (dissoc r :tickets :trial-runs) ticket-budget {:workspace-budget budget} {:event :capacity-attribution :root root-path :fs-total-bytes total :fs-free-bytes free :fs-used-bytes used
                                 :scan-ms (quot (- (System/nanoTime) started) 1000000) :scan-exit exit :scan-complete complete :fresh-window-hours 24 :subareas subareas
                                 :baseline-at (:at baseline) :baseline-hours hours :used-delta-bytes delta :used-bytes-per-day rate :area-delta-bytes area-deltas :days-to-guard days})]
             (workspace-metrics-write! event)
+            (when (not= :normal (:level headroom))
+              (log! (str "capacity-headroom: " (name (:level headroom))
+                         " reserve-bytes=" (:reserve headroom) " remaining-bytes=" (or (:remaining headroom) "unknown")
+                         " check workspace-budget and area-delta-bytes before large writes")))
             (when (or (:total-over? budget) (seq (:over-tickets budget)))
               (log! (str "capacity-budget: warning over-tickets="
                          (str/join "," (map (fn [[t v]] (str t ":" v)) (sort-by (fn [[t v]] [(- v) t]) (:over-tickets budget))))
@@ -1060,6 +1086,8 @@
                        " fresh24h=" (reduce + 0 (map :fresh-bytes (vals (:areas r)))) " days-to-guard=" days
                        " top-fresh=" (str/join "," (map (fn [[a v]] (str (one-line a) ":" (:fresh-bytes v))) (capacity-top-fresh (:areas r))))))))))
     (catch Throwable e (log! (str "capacity-attribution: warning " (one-line (.getMessage e))))))))
+
+(declare reclaim-scratch!)
 
 (defn prune-workspaces!
   ([] (prune-workspaces! {}))
@@ -1097,6 +1125,8 @@
                 #(prune-empty-ticket-dir! ctx ticket-dir)))
      (when-not (stop?)
        (guarded "ghq-worktrees" (root) #(prune-ghq-worktrees! ctx)))
+     (when-not (stop?)
+       (guarded "scratch" (root) #(reclaim-scratch! ctx)))
      (doseq [common-dir (sort @(:affected-repos ctx))]
        (let [pruned (command-result ["git" "--git-dir" common-dir "worktree" "prune"])]
          (when-not (zero? (:exit pruned))
@@ -1288,6 +1318,7 @@
             old-run (when previous (run-workspace-dir ticket-id previous))
             old (when old-run (fs/path old-run "ghq/github.com" repo))]
         (cond
+          (protected-workspaces ticket-id) (reject "workspace-protected")
           (not (workspace-reuse-enabled?)) (reject "disabled")
           (< (keep-latest-runs) 2) (reject "keep-latest-too-low")
           (nil? previous) (reject "no-previous-run")
@@ -1477,9 +1508,12 @@
            :relief-ok? (and low? (< relief-bytes min-bytes) (some? free-bytes) (>= free-bytes relief-bytes)
                             (not (and (some? free-inode-percent) (< free-inode-percent min-inode)))))))
 
+(declare capacity-incident-response?)
 (defn capacity-relief-ticket? [ticket-id]
-  (contains? #{"true" "yes" "on"}
-             (some-> (:capacity_relief (ticket-frontmatter-or-nil ticket-id)) str/trim str/lower-case)))
+  (or (contains? #{"true" "yes" "on"}
+                 (some-> (:capacity_relief (ticket-frontmatter-or-nil ticket-id)) str/trim str/lower-case))
+      ;; BOXP-1439: the response ticket of an open capacity incident.
+      (capacity-incident-response? ticket-id)))
 
 ;; codex review P1: localllm-coder (pi) cannot work without a repository
 ;; worktree (localllm-coder-workspace-check fails with no-repo-worktree), so
@@ -1525,7 +1559,7 @@
         (fn []
           (let [lines (vec (read-lines (board-path)))
                 p (plan lines {:today today :retain (retain-days (env "CODEX_TASK_BOARD_ARCHIVE_RETAIN_DAYS" ""))}
-                        (fn [id] (when (fs/exists? (ticket-path id)) (ticket-frontmatter id))))
+                        (fn [id] (when (fs/exists? (ticket-path id)) (when-readable nil #(ticket-frontmatter id)))))
                 moves (:move p)
                 new-lines (apply-board lines moves)
                 result (summary lines new-lines p)]
@@ -1572,30 +1606,37 @@
         (catch Exception e
           (log! (str "board archive failed: " (.getMessage e))))))))
 
+(declare sweep-card-recovery! observe-unreadable-tickets! observe-start-guard!)
 (defn tick! []
   (recover-locks!)
   (if (draining?)
     (log! (str "runner owner " (owner-id) " is draining; not accepting new tickets"))
     (do
+      (observe-unreadable-tickets!)
       (sync-all!)
       (let [done (collect-completed-futures!)
             _ (apply-wait-requests!)
             _ (sweep-rechecks!)
             _ (sweep-waits!)
+            _ (sweep-card-recovery!)
             _ (flush-all-pending-review-findings!)
             in-flight-ids (set (keys @in-flight-futures))
-            candidates (candidate-cards)
+            ;; Again right before the starts: the files may have changed since the tick began.
+            hold-starts? (:hold? (observe-unreadable-tickets!))
+            candidates (if hold-starts? [] (candidate-cards))
             new-candidates (vec (remove #(contains? in-flight-ids (:ticket-id %)) candidates))
             {:keys [low? soft? free-bytes free-inode-percent] :as guard} (when (seq new-candidates) (disk-guard))
             {:keys [start relief waiting]} (disk-guard-admit new-candidates guard)
             _ (when low?
                 (log! (str "disk-guard: low free space free-bytes=" free-bytes
                            " free-inode-percent=" free-inode-percent " ; not starting " waiting " candidate(s)"
-                           (when (seq relief) (str ", starting capacity-relief without checkout: " (str/join "," (sort relief))))))
-                (maybe-start-workspace-prune! true))
+                           (when (seq relief) (str ", starting capacity-relief without checkout: " (str/join "," (sort relief)))))))
             _ (when (and soft? (pos? waiting))
                 (log! (str "disk-guard: soft stage free-bytes=" free-bytes " ; " waiting
                            " candidate(s) without a run workspace wait, continuing tickets start")))
+            ;; BOXP-1439: records what waits and starts the finite early prunes.
+            _ (observe-start-guard! {:guard guard :hold-starts? hold-starts?
+                                     :held (remove (set start) new-candidates)})
             new-candidates start]
         (doseq [card new-candidates]
           (let [relief? (contains? relief (:ticket-id card))
@@ -1684,7 +1725,7 @@
     (->> (parse-board-cards (vec (read-lines (board-path))))
          (keep (fn [{:keys [ticket-id status]}]
                  (when (and (= "blocked" status) (fs/exists? (ticket-path ticket-id))
-                            (= "boxp" (:assignee (ticket-frontmatter ticket-id)))
+                            (= "boxp" (when-readable nil #(:assignee (ticket-frontmatter ticket-id))))
                             (not (contains? #{:pending :firing} (:state (get db ticket-id)))))
                    (let [lines (str/split-lines (slurp (str (ticket-path ticket-id))))
                          line (last (filter #(str/includes? % "Blocked transition recorded:") lines))
@@ -1694,7 +1735,7 @@
                         :wait-reason (:wait-reason (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {}))}))))) vec)))
 
 (defn usage []
-  (println "usage: task_board_runner.bb <wait-list|wait-audit|wait-reserve BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] --assignee AGENT --by NAME|wait-cancel BOXP-N --by NAME [--to blocked|ready]|waiting-migrate [--revert] [--apply] [--ticket BOXP-N]... [--limit N]|recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE>")
+  (println "usage: task_board_runner.bb <wait-list|wait-audit|wait-reserve BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] --assignee AGENT --by NAME|wait-cancel BOXP-N --by NAME [--to blocked|ready]|waiting-migrate [--revert] [--apply] [--ticket BOXP-N]... [--limit N]|card-audit|recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE>")
   (System/exit 2))
 
 (defn arg-value [args flag]

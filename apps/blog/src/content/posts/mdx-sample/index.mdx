@@ -1,0 +1,17 @@
+---
+title: "ダミー記事：MDX の部品"
+description: "MDX で Astro コンポーネントを記事に埋め込めるかを確かめるダミー記事です。"
+pubDate: 2026-12-17
+tags: ["blog", "dummy", "mdx"]
+draft: true
+---
+
+import Note from '../../../components/mdx/Note.astro';
+
+MDX では Astro のコンポーネントを本文に置けます。
+
+<Note title="ダミー">この枠は `Note` コンポーネントです。</Note>
+
+export const items = ['Astro', 'MDX', 'Tailwind CSS'];
+
+<ul>{items.map((item) => <li>{item}</li>)}</ul>

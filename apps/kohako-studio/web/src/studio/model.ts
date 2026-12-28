@@ -1,14 +1,6 @@
 import { LATEST_MODEL_ID, normalizeModelId, rigModels, type RigModelId } from '../live2d/model'
 export type State =
-  | 'idle'
-  | 'listening'
-  | 'thinking'
-  | 'speaking'
-  | 'done'
-  | 'approval'
-  | 'failed'
-  | 'offline'
-  | 'stopped'
+  'idle' | 'listening' | 'thinking' | 'speaking' | 'done' | 'approval' | 'failed' | 'offline' | 'stopped'
 export const presentation: Record<State, { label: string; face: string }> = {
   idle: { label: '待機中', face: 'idle' },
   listening: { label: '聞いています', face: 'listening' },

@@ -1,0 +1,12 @@
+# build output
+dist/
+# generated types
+.astro/
+# dependencies
+node_modules/
+.wrangler/
+.env
+.env.production
+.DS_Store
+# 取り込み検査の一時出力
+test/out/

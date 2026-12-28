@@ -1,0 +1,11 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import PostList from '../components/PostList.astro';
+import { getVisiblePosts } from '../lib/posts';
+
+const posts = await getVisiblePosts();
+---
+
+<BaseLayout>
+  {posts.length === 0 ? <p class="text-zinc-500">まだ記事はありません。</p> : <PostList posts={posts} />}
+</BaseLayout>

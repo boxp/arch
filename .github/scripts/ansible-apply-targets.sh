@@ -4,6 +4,7 @@
 # Usage:
 #   ansible-apply-targets.sh [-C <repo-root>] [--explain] <changed-file>...
 #   ... | ansible-apply-targets.sh [-C <repo-root>] [--explain] -
+#   (--skip-uv-lock-only can be added to both forms above, see below)
 #   ansible-apply-targets.sh --nodes <node>[,<node>...]   (explicit list, validated and ordered)
 #
 # Prints a JSON array of node names (in canonical order) to stdout.
@@ -26,12 +27,18 @@
 #   anything outside ansible/                 -> no node (workflow/doc edits do not change Ansible content)
 # Unresolvable references (role/file used nowhere we can see) fall back to every node,
 # which is the pre-existing behaviour of the workflow.
+#
+# With --skip-uv-lock-only (BOXP-1488), ansible/uv.lock maps to no node when it still exists and is
+# the only Ansible-side change. Ansible side = the push paths of apply-ansible.yml: everything under
+# ansible/ (tests and docs included) plus that workflow and its ansible-apply-* scripts.
+# The workflow uses the result only after ansible-apply-uv-lock-guard.sh has confirmed it.
 set -euo pipefail
 
 repo_root="."
 explain=0
 requested=""
 nodes_mode=0
+skip_uv_lock_only=0
 files=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -48,6 +55,10 @@ while [ $# -gt 0 ]; do
       explain=1
       shift
       ;;
+    --skip-uv-lock-only)
+      skip_uv_lock_only=1
+      shift
+      ;;
     -)
       while IFS= read -r line; do
         for token in $line; do
@@ -57,7 +68,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h | --help)
-      sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -152,8 +163,22 @@ nodes_for_asset() {
   return 0
 }
 
+uv_lock_is_only_ansible_change() {
+  local f found=0
+  for f in "${files[@]+"${files[@]}"}"; do
+    case "$f" in
+      ansible/uv.lock) found=1 ;;
+      ansible/* | .github/workflows/apply-ansible.yml | .github/scripts/ansible-apply-*) return 1 ;;
+    esac
+  done
+  [ "$found" -eq 1 ] && [ -f ansible/uv.lock ]
+}
+
 nodes_for_file() {
   local f="$1"
+  if [ "$f" = ansible/uv.lock ] && [ "$skip_uv_lock_only" -eq 1 ]; then
+    return 0
+  fi
   case "$f" in
     ansible/*) ;;
     *) return 0 ;;
@@ -197,6 +222,10 @@ if [ "$nodes_mode" -eq 1 ]; then
     echo "::error::--nodes needs at least one node" >&2
     exit 2
   fi
+fi
+
+if [ "$skip_uv_lock_only" -eq 1 ] && ! uv_lock_is_only_ansible_change; then
+  skip_uv_lock_only=0
 fi
 
 for f in "${files[@]+"${files[@]}"}"; do

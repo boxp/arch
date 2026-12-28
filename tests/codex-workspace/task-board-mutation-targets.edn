@@ -46,6 +46,6 @@
      :reason "Without it `continue` falls to the :else branch, which also returns \"continue\"."}]}
   {:name "todos-gate"
    :file "docker/codex-workspace/task-board/task_board_todos.bb"
-   ;; Whether a result is held for unreceived ticket changes and unusable Conditions.
-   :fns [gate-decision condition-problems owner-derived? owner-reply? seal-problems checkpoint-problems checkpoint-recorded?]
+   ;; Whether a result is held for unreceived ticket changes, and which 【承認】 is a permission.
+   :fns [gate-decision approval-in-force? as-commanded? direct-edits lifted-limits owner-derived? owner-reply? checkpoint-problems checkpoint-recorded?]
    :tests [["bb" "tests/codex-workspace/task-board-todos-test.bb"]]}]}

@@ -76,6 +76,26 @@ Create a ticket:
   --dry-run
 ```
 
+### 委任済み作業の残課題を起票する（BOXP-1448）
+
+仕様: vault `Projects/task-board-follow-up/spec.md`。委任された票の作業で見つかり、その票では終わらせない作業は、起票だけして Backlog に置かない。担当をつけて Ready に置く。
+
+```bash
+"$TASK_BOARD_HELPER" create --follow-up --parent BOXP-55 --assignee claude-opus \
+  --vault /home/boxp/Documents/obsidian-headless/BOXP \
+  --title "..." --summary-file /tmp/summary.md --repo boxp/arch --json
+```
+
+- 親票を `--parent` で指定する。親票の担当が `boxp`（完了後など）なら `--assignee` も要る。
+- 対象は、本人が委任した票から分かれた残課題だけ。本人用 Backlog にある既存の票をまとめて担当へ渡さない。
+- `--s1-trial` とは併用しない（残課題は S1 試行の判断の対象外）。
+- 他の票の完了を待つ、または同時に進めてはいけないなら `--wait-for BOXP-N[,BOXP-M]` をつける。
+- 本人の判断がないと最初の一歩も進められないときだけ `--hold "理由"` をつける（Backlog・`boxp`）。途中の実機操作や書込みにだけ承認が要る作業は保留にせず、どこから承認が要るかを summary に書く。
+- 親票の【制約】は子票に写るが、【承認】は引き継がれない。
+- 同じ親票・同じ題名（または `--follow-up-key`）なら、新しく作らず既存の票を返す（`existing: true`）。
+- 同じ親票から Ready で起こせるのは、未完了のものが同時に 5 件、通算 20 件まで。未完了が 5 件で断られたら、`--hold` にする前に、どれかが完了した後の run で起票できないかを考える。
+- 出力の `verified: true` を確かめる。終了コード 5 は、書いた票と盤が一致しなかったことを示す。`show` で確かめる。
+
 ### S1 限定試行（Sonnet）の起票（BOXP-585 / BOXP-849）
 
 仕様: vault `Projects/model-usage-attribution/s1-intake-spec.md`。対象条件と台帳は `Projects/model-usage-attribution/trial-s1.md`。
@@ -104,6 +124,25 @@ Create a ticket:
   --s1-trial "既存の CI 追従と同じ手順で直せる小型の修正" \
   --json
 ```
+
+### Claude の effort を票ごとに指定する（BOXP-1391）
+
+仕様: vault `Projects/task-board-claude-effort/spec.md`。Owner が effort を指定した Claude 担当の票にだけ付ける。指定しない票は今までどおり。
+
+```bash
+# 起票時に指定
+"$TASK_BOARD_HELPER" create --vault /home/boxp/Documents/obsidian-headless/BOXP \
+  --title "..." --summary "..." --lane Ready --priority medium \
+  --assignee claude-opus --claude-effort max --json
+# 既存の票に指定・変更（担当・レーン・rev は変わらず、実行中の run は止まらない。次の起動から効く）
+"$TASK_BOARD_HELPER" update BOXP-55 --vault /home/boxp/Documents/obsidian-headless/BOXP --claude-effort max --json
+# 解除
+"$TASK_BOARD_HELPER" update BOXP-55 --vault /home/boxp/Documents/obsidian-headless/BOXP --claude-effort none --json
+```
+
+- 値は `low` `medium` `high` `xhigh` `max`。Codex 担当には使えない（`codex-sol-high` のような担当名で指定する）。
+- 効いたかどうかは、run 終了後に票の Notes の `Claude effort: 要求=max / 実効=max×57 … / 判定=match` で確かめる。`match` 以外や、この行が無いうちは「適用済み」と報告しない。
+- 不正な値や、モデルが対応しない値の票は起動せず Blocked になる。別の値に置き換えない。
 
 Update only explicit fields:
 
@@ -312,25 +351,25 @@ kubectl -n hermes-agent exec deploy/hermes-agent -c hermes-agent -- /command/s6-
 - 登録: `bb bin/task_board_todos.bb conditions add ID --vault VAULT --kind 制約 --text 本文 --source 発信元 [--reply-id R | --event E] [--note-at "Notes の日時"]`
 - 取消: `bb bin/task_board_todos.bb conditions cancel ID CD-01 --vault VAULT --reason 理由 --source 発信元 [--reason-kind 取消|置換|履行済み] [--replaced-by CD-02] [--reply-id R]`
 - 一覧: `bb bin/task_board_todos.bb conditions list ID --vault VAULT`
-- 現状の受入れ: `bb bin/task_board_todos.bb conditions accept ID --vault VAULT --reason 理由 --source hermes-agent [--reply-id R | --event E]`
+- 編集の記録だけ: `bb bin/task_board_todos.bb conditions record ID --vault VAULT`（ふだんは不要）
 
-Owner の返答を票へ記録するときは、今までどおり Summary の更新と Notes への追記を行ったうえで、返答のうち承認に当たる部分を `承認`（`--reply-id` 付き）、取次ぎの際に足した注意（「これは停止の承認ではない」など）を `制約` として登録する。迷うものは `要確認` にする。内容を変えるときは書き換えず、新しい項目を登録してから古い項目を `--reason-kind 置換 --replaced-by 新しい ID` で取り消す。行を手で消したり書き換えたりしない。
+Owner の返答を票へ記録するときは、今までどおり Summary の更新と Notes への追記を行ったうえで、返答のうち承認に当たる部分を `承認`（`--reply-id` 付き）、取次ぎの際に足した注意（「これは停止の承認ではない」など）を `制約` として登録する。迷うものは `要確認` にする。Hermes や担当が内容を変えるときは、新しい項目を登録してから古い項目を `--reason-kind 置換 --replaced-by 新しい ID` で取り消す（本人の Obsidian での直接編集はこの限りでない）。
 
 項目は新しい権限を与えない。Conditions と他の節が食い違うときは狭い方に従う。登録や取消は TODO と同じ版（`status` の rev）を変えるので、作業中の担当には次のツール境界で届き、受領（`ack`）されるまで done / blocked の結果は保留になる。Hermes は担当の run が動いている間でも登録・取消してよい（命令が拒否するのは担当の process からの実行で、run の時間帯ではない）。
 
-読めない行（形が違う、本文が空、ID の重複、ID が無い・数字でない、箇条書きでない文や code fence。Conditions 節には項目行とその子の行だけを書く。ID の無い行は `LINE-n` と表示される）や、Owner の返答（`reply_id` / `event`）が無い `承認` が票にある間は、担当の done は保留になり、merge・配備の命令は拒否される。担当は blocked を返してくるので、Owner の経路で直す: 読めない行は本文を保ったまま形を直し、返答のない `承認` は `conditions cancel` で取り消して、必要なら Owner の返答を付けて登録し直す。
+票の `## Conditions` 節に今書いてある内容が、作業条件のただ一つの正本である（BOXP-1497。仕様は vault の `Projects/task-board-conditions/spec.md`）。本人は Obsidian で直接、足す・直す・消す・全部消すことができ、そのまま効く。戻す操作も、確認の命令も要らない。編集が理由で担当の結果や merge・配備が止まることはなく、作業中の担当は次のツール境界で知らされ、読み直して `ack` するまでの間だけ結果が保留になる。
 
-`conditions add` と `conditions cancel` は、書いた項目の hash を票の front matter `conditions_seal` に記録する。Conditions 節がこの記録と違う間（命令を通さずに項目が消された `CD-NN:removed-outside-commands`、書き換えられた・手書きで `取消` にされた・由来を変えられた `CD-NN:changed-outside-commands`、足された `CD-NN:added-outside-commands`）、担当の done は保留になり、merge・配備の命令は拒否される。担当は blocked を返してくるので、Owner の経路で次のどれかを行う。
+- 空行や空のチェック行（`- [ ]`）は無いのと同じ。ID の無い行や形の違う行は、書かれたまま制約として読まれる。
+- **編集で許可は増えない。** 効く `承認` は、`conditions add` で Owner の経路から登録し、その後だれも変えていない行だけ。手で書いた・文を変えた・消して貼り直した・取消から戻した `承認` は「効力なし」として担当に示され、許可に数えない（作業は止めない）。効かせるには Owner の返答を付けて `conditions add` で登録し直す。
+- **撤回はすぐ効く。** `承認` の行を消す・`取消` にする・文を変えると、その時点で許可でなくなる。承認を狭めたいときも、狭い内容で登録し直す。
+- **制約を消しても許可にはならない。** 止める条件ではなくなるが、担当には「外れた制限」として示され、承認の要る操作は引き続き効力のある承認が要る。モデルの引き継ぎ（`引き継ぎ不可`・`引き継ぎ先`）、指定レビューの `配備前提`、レビューに渡す承認の範囲は、`conditions cancel` を Owner の経路で実行するまで外れない（行を消した後でも、同じ ID で実行できる）。
+- 担当は、手で編集された項目と Owner 由来の項目を取り消せない。
 
-- 元に戻す: 項目を命令が書いたとおりの行に戻す（Notes の `Conditions add CD-NN…` / `Conditions cancel CD-NN…` の行に登録時の本文がある）。戻れば報告は消える。
-- 取り消す: 手書きの項目を `conditions cancel` で取り消す（Owner の経路からは、記録と違う行もそのまま取り消せる）。
-- 受け入れる: Owner に確かめたうえで `conditions accept` を実行する。Conditions 節は変えず、今の節を新しい記録にする。受け入れた違いは Notes に 1 行残る。読めない行の形を手で直した後もこれを実行する。
+編集の履歴は、run の開始・終了と票を書く各命令が Notes に `[direct-edit]: Conditions 直接編集（追加・変更・削除）…` として 1 回ずつ残す。front matter の `conditions_seal` はそのための記録と、`承認` が登録されたものかの証明で、条件そのものではない。手で直さない（消すと、票の `承認` は全て効力なしになる）。記録だけ進めたいときは `conditions record ID --vault VAULT`。`conditions accept` は古い手順との互換のために残してあるが、使う必要はなく、`承認` に効力を与えない。
 
-`conditions accept` は Owner の経路（`--source` が `hermes-agent`・`owner`・`boxp`）で、`CODEX_TASK_BOARD_RUN_ID` の無い process からだけ動く。`conditions_seal` を手で編集しない。
+発信元は `--source` に書かれた名前で判定し、記録は同じ票の中にある。誤りを止めるもので、偽った発信元までは防がない。Owner の返答は今までどおり Notes にも残す。
 
-この検査が見つけるのは誤りと Conditions 節だけの手編集で、`conditions_seal` も一緒に書き換えた・消した変更は見つけない。`conditions_seal` がまだ無い票（この検査より前に登録した票）は、次に `add`・`cancel` が項目を書いた時点、または `accept` を実行した時点の節が最初の記録になり（同じ内容の `add` の再実行は何も書かず記録も作らない）、それまでは検査されない。Owner の返答は今までどおり Notes にも残す。発信元は `--source` に書かれた名前で判定するので、命令の拒否は誤りを止めるもので、偽った発信元までは防がない。
-
-古い Notes が担当の prompt から省かれるのは、移行が済んで runner の一覧（`CODEX_TASK_BOARD_NOTES_OMISSION_TICKETS`、既定は BOXP-241 だけ）に入っている票の、front matter `conditions_through` までに書かれたエントリだけである。それ以外の票は全文のまま渡る。省かれる票でも、Conditions が命令の書いたとおりでない間（上の報告がある間）は全文に戻る。したがって、そういう票で Owner の返答を記録するときは、承認と注意を必ず Conditions に登録する（Notes への追記も今までどおり行う。`conditions_through` より後の Notes は全文で渡る）。`conditions_through` は `bb bin/task_board_todos.bb conditions checkpoint ID --vault VAULT --through UTC時刻 --reason 確かめた内容 --source 発信元` で進め、手で編集しない。票を一覧に足すのは、その票の移行（抽出と別担当の独立確認）と Owner の承認の後である。
+古い Notes が担当の prompt から省かれるのは、移行が済んで runner の一覧（`CODEX_TASK_BOARD_NOTES_OMISSION_TICKETS`、既定は BOXP-241 だけ）に入っている票の、front matter `conditions_through` までに書かれたエントリだけである。それ以外の票は全文のまま渡る。省かれる票でも、最後の checkpoint の後に Conditions が直接編集されたら、次の checkpoint まで全文に戻る。そういう票で Owner の返答を記録するときは、承認と注意を必ず Conditions に登録する（Notes への追記も今までどおり行う）。`conditions_through` は `bb bin/task_board_todos.bb conditions checkpoint ID --vault VAULT --through UTC時刻 --reason 確かめた内容 --source 発信元` で進め、手で編集しない。票を一覧に足すのは、その票の移行（抽出と別担当の独立確認）と Owner の承認の後である。
 
 ## ゲート失敗予算
 

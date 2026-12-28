@@ -1,5 +1,5 @@
 // Only the self-contained fallback is stored. Never cache authenticated pages or API responses.
-const CACHE = 'kohako-offline-v2'
+const CACHE = 'kohako-offline-v3'
 const OFFLINE = '/kohako/kohako/offline-v1.html'
 // BOXP-752 決まり 13: 試験の通知を扱える版。試験ページが問い合わせる（web/src/device-trial/logic.ts の SW_VERSION と揃える）。
 const SW_VERSION = 'device-trial-v1'

@@ -10,9 +10,9 @@ describe('送信待ち（BOXP-508）', () => {
     q.add('一つ目', 1)
     q.add('  二つ目  ', 2)
     q.add('A', 3)
-    expect(q.list().map((x) => x.text)).toEqual(['一つ目', '二つ目', 'A'])
+    expect(q.list().map((x) => x.text)).toEqual(['一つ目', '  二つ目  ', 'A'])
     expect(q.take()?.text).toBe('一つ目')
-    expect(q.take()?.text).toBe('二つ目')
+    expect(q.take()?.text).toBe('  二つ目  ')
     expect(q.take()?.text).toBe('A')
     expect(q.take()).toBeNull()
   })
@@ -106,8 +106,8 @@ describe('通知返信の送信待ち（BOXP-658）', () => {
       { ...notice('event-2222222'), kind: 'text', value: '  了解です  ', ticketId: undefined },
       4,
     )
-    expect(text.ok && text.item.text).toBe('通知「題」への返信: 了解です')
-    expect(q.noticeFor('event-2222222')?.notice?.value).toBe('了解です')
+    expect(text.ok && text.item.text).toBe('通知「題」への返信:   了解です  ')
+    expect(q.noticeFor('event-2222222')?.notice?.value).toBe('  了解です  ')
     expect(q.noticeFor('event-none')).toBeNull()
   })
   it('送信中の通知へは結果が出るまで別の返信を積まない（同じ replyId の既存返信として失われるのを防ぐ）', () => {

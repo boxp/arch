@@ -1,41 +1,43 @@
 FROM ubuntu:26.04@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944
 
 # Keep pinned versions here covered by renovate.json5 customManagers when adding new tools.
-ARG CODEX_VERSION=0.177.3
-ARG CLAUDE_CODE_VERSION=2.1.345
+ARG CODEX_VERSION=0.180.0
+ARG CLAUDE_CODE_VERSION=2.1.358
 # BOXP-735: official Grok Build CLI (xai-security). Used only for the Owner's device-code
 # login on codex-auth and the isolated X read check; never with XAI_API_KEY.
-ARG GROK_CLI_VERSION=1.0.111
-ARG EVEN_TERMINAL_VERSION=0.20.1
-ARG PI_AGENT_VERSION=1.9.1
+ARG GROK_CLI_VERSION=1.0.116
+ARG EVEN_TERMINAL_VERSION=0.20.2
+ARG PI_AGENT_VERSION=1.11.0
 ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
-ARG GH_VERSION=2.107.0
+ARG GH_VERSION=2.108.0
 ARG GHQ_VERSION=1.12.0
-ARG GWQ_VERSION=0.1.2
+ARG GWQ_VERSION=0.2.0
+# BOXP-1379: push 前ローカル検証の道具は、各リポジトリの aqua の設定の版で動かす。
+ARG AQUA_VERSION=2.66.7
 ARG CEEKER_VERSION=0.5.0
-ARG BABASHKA_VERSION=1.13.231
-ARG LAZYGIT_VERSION=0.67.0
+ARG BABASHKA_VERSION=1.13.232
+ARG LAZYGIT_VERSION=0.68.0
 ARG YAZI_VERSION=26.9.1
 ARG CURSOR_AGENT_VERSION=2026.06.12-19-59-36-f6aba9a
 # BOXP-630: Google Antigravity CLI (agy). Pinned to the release manifest
 # (https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json)
 # and verified with its sha512. Update all three values together.
-ARG ANTIGRAVITY_CLI_VERSION=1.5.12
-ARG ANTIGRAVITY_CLI_BUILD=5281398513336320
-ARG ANTIGRAVITY_CLI_SHA512=26de25fccb3fbf0b093e090ce14a14ac1df1ec3e90ef4ea6106887d3a81b0cc9edb0dadea7b9101d07f9606eba159062a6fb7b78e91b73f7520684a24db73428
+ARG ANTIGRAVITY_CLI_VERSION=1.6.4
+ARG ANTIGRAVITY_CLI_BUILD=4620199824064512
+ARG ANTIGRAVITY_CLI_SHA512=ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
 # BOXP-634: xterm.js for the auth gateway page, served from the image (no CDN).
 # sha512 = the npm registry dist.integrity of each tarball (hex). Update together.
 ARG XTERM_VERSION=5.5.0
 ARG XTERM_SHA512=86a24761a41be4ea6d36e9e7c809e41f233c6828d9d4c1080d342ed6221b6d30ffc68a6cf75341e72ab564afdd0b62436d55ad176df352d97d244d8dab04fcec
 ARG XTERM_ADDON_FIT_VERSION=0.10.0
 ARG XTERM_ADDON_FIT_SHA512=5056240e6e0751a85fda59c4c87be2a39d5334688b2baea6a8fd89a004f2ee14597976863110ebd34262485ee6eb7bd1e562804c5eb4e721208092acc3426931
-ARG KUBECTL_VERSION=1.37.3
+ARG KUBECTL_VERSION=1.38.0
 ARG KUSTOMIZE_VERSION=5.8.3
 ARG NODE_MAJOR=26
 # BOXP-851: Poteto official pstack (cursor/plugins). Claude Code loads the generated
 # harness/pstack/claude-code tree, only for tickets with `agent-plugins: pstack`.
 # Update by changing the commit (pstack 0.15.49 at this commit).
-ARG PSTACK_COMMIT=4d5593ed7f5d978ab643800443aad3d8c131d289
+ARG PSTACK_COMMIT=6e5454d3122958dd6a90e7299668a37cf2440ec3
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV CODEX_TASK_BOARD_CLAUDE_BIN=/usr/bin/claude
@@ -124,6 +126,9 @@ RUN set -eux; \
     download "https://github.com/d-kuro/gwq/releases/download/v${GWQ_VERSION}/gwq_Linux_x86_64.tar.gz" "$tmp/gwq.tar.gz"; \
     tar -xzf "$tmp/gwq.tar.gz" -C "$tmp"; \
     install -m 0755 "$(find "$tmp" -type f -name gwq | head -n 1)" /usr/local/bin/gwq; \
+    download "https://github.com/aquaproj/aqua/releases/download/v${AQUA_VERSION}/aqua_linux_amd64.tar.gz" "$tmp/aqua.tar.gz"; \
+    tar -xzf "$tmp/aqua.tar.gz" -C "$tmp" aqua; \
+    install -m 0755 "$tmp/aqua" /usr/local/bin/aqua; \
     download "https://github.com/boxp/ceeker/releases/download/v${CEEKER_VERSION}/ceeker-linux-amd64.tar.gz" "$tmp/ceeker.tar.gz"; \
     tar -xzf "$tmp/ceeker.tar.gz" -C "$tmp"; \
     install -m 0755 "$tmp/ceeker-linux-amd64" /usr/local/bin/ceeker; \
@@ -221,6 +226,10 @@ COPY even-terminal-config.sh /usr/local/bin/even-terminal-config
 # BOXP-1071: every even-terminal command uses config.v2.json, so 0.20 never
 # migrates the 0.10-era config.json that a revert to 0.10.5 needs.
 COPY even-terminal-wrapper.sh /usr/local/libexec/even-terminal-wrapper
+COPY aqua-shim.sh /usr/local/libexec/aqua-shim
+RUN chmod 0755 /usr/local/libexec/aqua-shim \
+    && for tool in shfmt shellcheck actionlint yq conftest; do ln -s /usr/local/libexec/aqua-shim "/usr/local/bin/$tool"; done \
+    && aqua version
 COPY dotfiles-sync.sh /opt/codex-workspace/dotfiles-sync.sh
 COPY cron/ /opt/codex-workspace/cron/
 # task_board_todos.bb refuses to update a ticket without `mv --exchange` (BOXP-408).
@@ -231,10 +240,18 @@ COPY qwen-eval/ /opt/codex-workspace/qwen-eval/
 COPY novel-board/ /opt/codex-workspace/novel-board/
 COPY recurring-events/ /opt/codex-workspace/recurring-events/
 COPY model-catalog.edn /opt/codex-workspace/model-catalog.edn
+COPY novel-model-overrides.edn /opt/codex-workspace/novel-model-overrides.edn
+RUN bb -e '(let [read-edn (comp clojure.edn/read-string slurp)] (prn (update (read-edn "/opt/codex-workspace/model-catalog.edn") :roles merge (read-edn "/opt/codex-workspace/novel-model-overrides.edn"))))' > /opt/codex-workspace/novel-model-catalog.edn
+ENV CODEX_NOVEL_BOARD_MODEL_CATALOG=/opt/codex-workspace/novel-model-catalog.edn
 COPY model-updates/ /opt/codex-workspace/model-updates/
 COPY infra-diagram-refresh/ /opt/codex-workspace/infra-diagram-refresh/
 COPY site-refresh/ /opt/codex-workspace/site-refresh/
+COPY ci-inventory/ /opt/codex-workspace/ci-inventory/
 COPY kohako-telop/ /opt/codex-workspace/kohako-telop/
+COPY kohako-talk/ /opt/codex-workspace/kohako-talk/
+# BOXP-1406: terminal client for Kohako. Devices run dist/kohako themselves; here it is for `kohako --verify`.
+COPY kohako-cui/ /opt/codex-workspace/kohako-cui/
+RUN ln -s /opt/codex-workspace/kohako-cui/kohako /usr/local/bin/kohako && kohako --help
 COPY skills/ /opt/codex-workspace/skills/
 # BOXP-634: Owner-only login page for the AI CLIs (codex-auth.b0xp.io).
 COPY auth-gateway/ /opt/codex-workspace/auth-gateway/
@@ -269,6 +286,7 @@ RUN chmod 0755 /usr/local/bin/codex-workspace-entrypoint /usr/local/bin/even-ter
     && find /opt/codex-workspace/recurring-events -type f -name "*.bb" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/model-updates -type f -name "*.bb" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/site-refresh -type f -name "*.bb" -exec chmod 0755 {} + \
+    && find /opt/codex-workspace/ci-inventory -type f -name "*.bb" -exec chmod 0755 {} + \
     && find /opt/codex-workspace/infra-diagram-refresh -type f \( -name "*.bb" -o -name "*.sh" \) -exec chmod 0755 {} +
 
 EXPOSE 2222 3456

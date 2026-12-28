@@ -1,3 +1,5 @@
+import { watchLength } from './message'
+import { browserReduceDeps, imageReduceProblem, reduceImage } from './image-reduce'
 import { initFiles } from './files'
 import { Seen, Shared, nextRev, planSync, validateTranscript } from './sync'
 import { classifyFailure, parseReauth, recentlyReloaded, restoredNotice, REAUTH_KEY, serializeReauth } from './reauth'
@@ -5,7 +7,7 @@ import { submitAction } from './composer'
 import { must } from '../must'
 import './activity.css'
 import { validateActivity, renderActivity, tickActivity } from './activity'
-import { createDictation, supportsDictation, appendDictation } from './dictation'
+import { createDictation, supportsDictation, appendDictation, captionsAllowed } from './dictation'
 import {
   createSegmenter,
   frameSize,
@@ -17,6 +19,11 @@ import {
 } from './watch'
 import {
   attachmentProblem,
+  reserveAttachment,
+  cancelAttachment,
+  MAX_ATTACHMENTS,
+  removeSentAttachments,
+  serialAttachmentUploads,
   attachmentSubmitAction,
   attachmentValidation,
   PASTE_UNAVAILABLE_NOTE,
@@ -25,6 +32,7 @@ import {
   composeAttachmentNote,
   remainingAttachmentNotice,
   uploadContentType,
+  isImage,
   uploadedState,
 } from './attachments'
 import { shouldSubmit } from './keys'
@@ -38,12 +46,15 @@ import {
   scrollReading,
   type Span,
 } from './readfollow'
+import { createCancelNotice } from './cancel-notice'
 import { chatEntries } from './chatlog'
 import { TouchBubble } from './touch-bubble'
 import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './markdown'
 import { initNotePreview } from './notepreview'
 import { initNoteConsult, type NoteConsult } from './notechat'
 import { initEvenaiApprovals } from './evenai-approvals'
+import { initPhoneRelay } from './phone-relay'
+import { initVrchatRoom } from './vrchat-room'
 import { initBoard } from './board'
 import { initIncidents } from './incident'
 import './incident.css'
@@ -121,9 +132,30 @@ import {
   type Rect,
   type Zone,
 } from './touch'
+import { createSpeechTurn } from './speechturn'
 import { createVoicePlayer, replyTextWaitMs, speechHoldsQueue, splitVoiceSentences } from './voice'
+import { chibiVoice, createChibiEngine } from './chibi'
+import { createLocalAsr, type LocalAsrStatus } from './local-asr'
 import { announcementText, canSpeak, spokenText } from './noticeSpeech'
-import { parsePrefs, parseVolume, type Prefs } from './prefs'
+import { initTalk } from './talk'
+import { createAsrWatch, parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
+import { createAvatarSource, wantsLight } from './avatar-set'
+import {
+  AVATAR_KEY,
+  type AvatarEvent,
+  createVideoAvatar,
+  createVoiceTap,
+  forcedRig,
+  initialAvatar,
+  LOAD_MS,
+  type Motion,
+  needFor,
+  nextAvatar,
+  parseAvatar,
+  STALL_MS,
+  videoVisible,
+  visemeMouth,
+} from './videoavatar'
 import {
   acquire,
   chipOf as locationChipOf,
@@ -136,7 +168,7 @@ import {
   type ShareView,
 } from './location'
 import { blendLook, followWeightFor, lookTarget, smoothLook, TouchLook, type Look } from './lookfollow'
-import { parseResume, parseUnconfirmed, pollVerdict, type Inflight } from './resume'
+import { messageBody, parseResume, parseUnconfirmed, pollVerdict, type Inflight } from './resume'
 import {
   addErrorText,
   holdLabel,
@@ -226,6 +258,7 @@ const prefBoxes: [keyof Prefs, HTMLInputElement][] = [
   ['idleActs', el('pref-idle')],
 ]
 const voiceSelect = el<HTMLSelectElement>('pref-voice'),
+  asrSelect = el<HTMLSelectElement>('pref-asr'),
   volumeInput = el<HTMLInputElement>('pref-volume'),
   volumeValue = el('pref-volume-value')
 const subtleBox = el<HTMLInputElement>('pref-subtle')
@@ -240,9 +273,13 @@ function applyNoteOpen() {
   setNoteOpen(prefs.noteTarget)
   refreshNoteLinks(document, prefs.noteTarget)
 }
+const asrWatch = createAsrWatch(() => local.get(PREFS_KEY))
 function applyPrefs() {
+  // 別のタブで変えた認識先を、このタブの古い値で上書きしない（BOXP-1388）。
+  adoptAsr()
   for (const [key, box] of prefBoxes) box.checked = prefs[key] as boolean
   voiceSelect.value = prefs.voice
+  asrSelect.value = prefs.asr
   volumeInput.value = String(prefs.volume)
   volumeValue.textContent = `${prefs.volume}%`
   subtleBox.checked = prefs.intensity === 'subtle'
@@ -250,6 +287,7 @@ function applyPrefs() {
   body.classList.toggle('reduce', reduced())
   body.classList.toggle('bg-still', !prefs.bgMotion || reduced())
   local.set(PREFS_KEY, JSON.stringify(prefs))
+  asrWatch.saved()
 }
 for (const [key, box] of prefBoxes)
   box.addEventListener('change', () => {
@@ -260,7 +298,7 @@ for (const [key, box] of prefBoxes)
 voiceSelect.addEventListener('change', () => {
   prefs = {
     ...prefs,
-    voice: voiceSelect.value === 'browser' ? 'browser' : 'kohaku',
+    voice: parseVoice(voiceSelect.value),
   }
   applyPrefs()
 })
@@ -430,7 +468,10 @@ addEventListener('storage', (e) => {
   // 別タブで変えたノートを開く先もこのタブに反映する（保存値が無い・壊れていれば家の中）。
   prefs = { ...prefs, noteTarget: parsePrefs(local.get(PREFS_KEY)).noteTarget }
   applyNoteOpen()
+  adoptAsr()
 })
+// 戻る操作で復元した画面には、隠れていた間の storage の知らせが届かない。
+addEventListener('pageshow', () => adoptAsr())
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) void openShare()
 })
@@ -463,11 +504,12 @@ const watchMuted = new Set<string>()
 
 // ---- 会話の状態（Studio と同じ） ----
 let voiceTrouble = false
-/** 読み上げを本人が止めて「続きから読む」を出している（送信待ちの自動送信で再開位置を消さないため）。 */
+/** 読み上げを本人が OFF にして止め「続きから読む」を出している（送信待ちの自動送信で再開位置を消さないため）。 */
 let speechPaused = false
 let state: State = 'offline',
   enabled = false,
   stt = false,
+  homeCaptions = false,
   requestId = '',
   started = 0,
   approvalId = '',
@@ -563,12 +605,34 @@ async function runningMixContext() {
   }
   return context.state === 'running' ? context : null
 }
+// BOXP-1320: chibi-tts は選んだ時だけ Worker を作り、端末内で合成する（BFF へは送らない）。読み上げ中の声は始めた時の声のまま。
+let chibiEngine: ReturnType<typeof createChibiEngine> | null = null,
+  speakingVoice: Prefs['voice'] = prefs.voice
+function chibi() {
+  if (!chibiEngine) {
+    chibiEngine = createChibiEngine({
+      createWorker: () => new Worker(new URL('./chibi.worker.ts', import.meta.url), { type: 'module' }),
+    })
+    report.chibi = chibiEngine.stats
+  }
+  return chibiEngine
+}
+const voiceTap = createVoiceTap()
 const voicePlayer = createVoicePlayer({
   fetcher: (input, init) => window.fetch(input, init),
+  synthesize: (text, signal) => {
+    const v = chibiVoice(speakingVoice)
+    return v ? chibi().synthesize(text, v, signal) : null
+  },
   audio: voiceAudio,
   createUrl: (blob) => URL.createObjectURL(blob),
   revokeUrl: (url) => URL.revokeObjectURL(url),
-  mixer: { enabled: () => prefs.mix, context: runningMixContext, gain: () => prefs.volume / 100 },
+  mixer: {
+    enabled: () => prefs.mix,
+    context: runningMixContext,
+    gain: () => prefs.volume / 100,
+    tap: (node) => (node ? voiceTap.tap(node) : voiceTap.clear()),
+  },
 })
 const syncVolume = () => {
   voiceAudio.volume = prefs.volume / 100
@@ -974,6 +1038,18 @@ el('cards-close').addEventListener('click', () => {
   refreshScene(true)
 })
 
+let sessionStarted = ''
+/** 接続した後の「音声入力はどこで認識するか・会話の開始」。認識先の設定を変えた時も書き直す。 */
+function renderFeatures() {
+  if (!sessionStarted) return
+  const where = prefs.asr === 'local' ? 'この端末の中' : '自宅サーバー内'
+  el('features').textContent =
+    `音声入力: ${micUsable() ? `利用可能（${where}で認識・音声保存なし）` : 'オフ'} ／ 会話の開始: ${sessionStarted}`
+}
+/** 🎤 を使えるか。端末内の認識を選んだ端末では、自宅サーバーの音声認識が止まっていても使える（BOXP-1388）。 */
+function micUsable(): boolean {
+  return stt || (enabled && prefs.asr === 'local')
+}
 function show(next: State) {
   if (actingEnabled && (next === 'failed' || next === 'stopped') && state !== next) interruptActing()
   if (next === 'thinking' && state !== 'thinking') thinkingSince = Date.now()
@@ -1019,10 +1095,10 @@ function show(next: State) {
   el<HTMLButtonElement>('visit').hidden = busy
   el<HTMLButtonElement>('visit').disabled =
     !enabled || !!unconfirmed || touchActive || !!recording || starting || queueing()
-  record.hidden = !stt
+  record.hidden = !micUsable()
   record.disabled =
     !enabled ||
-    !stt ||
+    !micUsable() ||
     busy ||
     netDown ||
     starting ||
@@ -1039,6 +1115,7 @@ function show(next: State) {
   el('voice-error').hidden = !voiceTrouble
   updateTrouble()
   refreshScene()
+  syncAvatarMotion()
   renderQueue()
   scheduleDispatch()
   watchOnShow(next)
@@ -1066,7 +1143,12 @@ const morph = createCharacterMorph({
   frameChanged: () => window.dispatchEvent(new Event('kohako-frame-change')),
   // リグを描いている間だけ。動きを減らす設定・OS の reduced-motion・転送ゲートの出入りの間は即時に切り替える。
   enabled: () =>
-    !!rig && !rigCanvas.hidden && !reduced() && !document.hidden && (character.dataset.arrival ?? 'home') === 'home',
+    !!rig &&
+    !rigCanvas.hidden &&
+    character.dataset.avatar !== 'video' &&
+    !reduced() &&
+    !document.hidden &&
+    (character.dataset.arrival ?? 'home') === 'home',
 })
 // BOXP-599 TD-01: 帰還の演出（転送ゲート）の状態。リグを読み込む間は「戻る途中」、現場の実行中は「出ている」、終わった直後だけ短く姿を現す。
 let rigLoading = wantsRig(location.search),
@@ -1082,6 +1164,7 @@ function refreshArrival() {
   }
   if (before === phase) return
   character.dataset.arrival = phase
+  renderAvatar()
   const note = el('arrival-note')
   note.textContent = arrivalNote[phase]
   note.hidden = !arrivalNote[phase]
@@ -1152,6 +1235,8 @@ window.addEventListener('resize', () => {
   if (shapeOf() === 'portrait') closeStatus()
 })
 window.visualViewport?.addEventListener('resize', () => refreshScene())
+const messageLength = watchLength(message)
+message.before(messageLength.note)
 message.addEventListener('input', () => {
   typedSinceLoad = true
   typingUntil = Date.now() + 2000
@@ -1242,10 +1327,7 @@ function problem(status: number, data: Record<string, unknown> | null): string {
     return '添付ファイルの期限が切れたか、別の会話のファイルです。追加し直してください。'
   if (data?.error === 'pdf_no_text') return 'PDFから文字を抽出できませんでした。'
   if (data?.error === 'pdf_unreadable') return 'PDFを読み取れませんでした。'
-  if (data?.error === 'attachments_too_large')
-    return '画像の合計サイズが大きすぎます（1回の送信で合計 5.5 MiB まで）。添付を減らしてください。'
-  if (data?.error === 'attachment_text_too_large')
-    return 'PDFやテキストの本文が長すぎます（合計約 48 KB まで）。ファイルを分けて送ってください。'
+  if (data?.error === 'too_many_attachments') return '添付できるのは1回につき30件までです。'
   if (status === 413) return 'サイズ超過です。'
   if (status === 415) return '対応していないファイル形式か、拡張子と中身が一致しません。'
   if (status === 422 || data?.error === 'no_speech') return '音声を認識できませんでした。'
@@ -1522,6 +1604,7 @@ async function initialize() {
           draftRestored = true
         }
       }
+      messageLength.check()
       if (restored) queue.hold('auth')
       if (restored || draftRestored) addHistory('お知らせ', restoredNotice(draftRestored, merged, restored))
       tab.set(REAUTH_KEY, null)
@@ -1529,11 +1612,15 @@ async function initialize() {
     }
     enabled = conv.data.enabled === true
     stt = enabled && !!conv.data.stt
+    homeCaptions = enabled && conv.data.homeCaptions === true
     netDown = false
     connection.title = 'Web専用の会話・端末間で共有中'
     connection.textContent = enabled ? '接続中' : '会話オフ'
-    el('features').textContent =
-      `音声入力: ${stt ? '利用可能（自宅サーバー内で認識・音声保存なし）' : 'オフ'} ／ 会話の開始: ${typeof conv.data.sessionStartedAt === 'number' ? new Date(conv.data.sessionStartedAt).toLocaleString('ja-JP') : '未開始'}`
+    sessionStarted =
+      typeof conv.data.sessionStartedAt === 'number'
+        ? new Date(conv.data.sessionStartedAt).toLocaleString('ja-JP')
+        : '未開始'
+    renderFeatures()
     error.textContent = ''
     show(enabled ? 'idle' : 'offline')
     if (enabled) {
@@ -1863,7 +1950,9 @@ function playReply() {
     return
   }
   // コハクは BFF の合成音声、端末の声はブラウザの音声合成。停止・追従・口パクは同じ経路。
-  const kohaku = prefs.voice !== 'browser'
+  const kohaku = prefs.voice !== 'browser',
+    local = chibiVoice(prefs.voice) !== null
+  speakingVoice = prefs.voice
   resumeSpeech.hidden = true
   voiceTrouble = false
   speechPaused = false
@@ -1893,6 +1982,7 @@ function playReply() {
       readGroup = { first: index, last, start: performance.now(), duration }
       updateReading()
       startViseme(sentence, duration || spokenSeconds(sentence), kohaku === false)
+      syncAvatarMotion(sentence)
       acting?.sentence(cueForSentence(sentence))
       if (acting) report.acting = acting.snapshot
     },
@@ -1906,12 +1996,8 @@ function playReply() {
       if (generation !== speechGeneration) return
       speechNext = index + 1
     },
-    // 読み上げ失敗で止めた送信待ちは、続きを読み終えたら元どおり自動送信へ戻す。
     onEnd: () => {
-      if (generation !== speechGeneration) return
-      clearSpeechResume()
-      if (queue.held === 'speech') queue.resume()
-      if (state === 'speaking') show('done')
+      if (generation === speechGeneration) speechTurn.finish()
     },
     onError: () => {
       if (generation !== speechGeneration) return
@@ -1919,9 +2005,11 @@ function playReply() {
       if (state !== 'speaking') return
       retainReply()
       voiceTrouble = true
-      error.textContent = kohaku
-        ? 'コハクの声で読み上げられませんでした。「続きから読む」で再試行できるほか、設定の「読み上げの声」から端末の声へ切り替えられます。'
-        : '読み上げが途中で止まりました。「続きから読む」で続きを読めます。'
+      error.textContent = local
+        ? 'chibi-tts の声で読み上げられませんでした。「続きから読む」で再試行できるほか、設定の「読み上げの声」からコハク・端末の声へ戻せます。'
+        : kohaku
+          ? 'コハクの声で読み上げられませんでした。「続きから読む」で再試行できるほか、設定の「読み上げの声」から端末の声へ切り替えられます。'
+          : '読み上げが途中で止まりました。「続きから読む」で続きを読めます。'
       offerSpeechResume()
       show('done')
     },
@@ -1989,6 +2077,7 @@ function deliver(text: string, views: View[] = [], id = '', quiet = false) {
       {
         onSentence: (_index, sentence) => {
           startViseme(sentence)
+          syncAvatarMotion(sentence)
           acting?.sentence(cueForSentence(sentence))
           if (acting) report.acting = acting.snapshot
         },
@@ -2035,7 +2124,7 @@ speech.addEventListener('change', () => {
 mixBox.addEventListener('change', () => {
   if (!mixBox.checked && speech.checked) primeVoiceAudio()
 })
-/** 読み上げを止める。pause は本人の「止める」/読み上げOFF で、続きが残るなら送信待ちの自動送信を止めて再開位置を守る（録音開始など新しい発言のための中断では止めない）。 */
+/** 読み上げを途中で止める。pause は読み上げOFF で、続きが残るなら送信待ちの自動送信を止めて再開位置を守る（録音開始など新しい発言のための中断では止めない）。 */
 function hushNow(pause = false) {
   clearReading()
   voicePlayer.cancel()
@@ -2047,7 +2136,19 @@ function hushNow(pause = false) {
     offerSpeechResume()
   }
 }
-hush.addEventListener('click', () => hushNow(true))
+// BOXP-1327: 「読み上げをスキップ」は今の発言の残りの音だけを飛ばし、読み終えた時と同じに次の発言へ進む。
+const speechTurn = createSpeechTurn({
+  speaking: () => state === 'speaking',
+  silence: () => {
+    voicePlayer.cancel()
+    speaker?.cancel()
+    if (actingEnabled) interruptActing()
+  },
+  clear: clearSpeechResume,
+  queue,
+  done: () => show('done'),
+})
+hush.addEventListener('click', speechTurn.skip)
 
 // ---- 送信待ち（BOXP-508） ----
 /** 入力欄からの送信を送信待ちへ積むか。応答待ち中・送信中・読み上げ中、または送信待ち（保留を含む）が残っている間は順序を守るため積む（読み上げを新しい発言で中断しない）。 */
@@ -2061,7 +2162,7 @@ function holdFor(): HoldReason | null {
   if (netDown || state === 'offline') return 'offline'
   if (state === 'stopped') return 'stopped'
   if (state === 'failed') return 'failed'
-  // 読み上げ失敗・本人の停止で「続きから読む」を出している間は、次の送信で再開位置が消えないよう自動送信を止める。
+  // 読み上げ失敗・読み上げ OFF で「続きから読む」を出している間は、次の送信で再開位置が消えないよう自動送信を止める。
   if (
     speechHoldsQueue({
       trouble: voiceTrouble,
@@ -2506,74 +2607,114 @@ function attachmentNote(text: string, tone: 'error' | 'warn' = 'error') {
   attachmentNoteBox.hidden = !shown
   if (text) addHistory('お知らせ', text)
 }
+const chipElements = new Map<Chip, { span: HTMLSpanElement; label: Text; cancel: HTMLButtonElement }>()
+// 通信の進捗だけで他のチップの取消ボタンを取り外さない。
+function updateChip(chip: Chip) {
+  const elements = chipElements.get(chip)
+  if (!elements) return
+  elements.label.textContent = `${chip.name} (${formatFileSize(chip.size)}) ${chip.state}`
+  elements.cancel.setAttribute('aria-label', `${chip.name}の添付を取り消す`)
+  elements.span.title = chip.state.startsWith('⚠') ? '本文の一部だけを読み取りました。読んだ範囲だけで答えます' : ''
+}
 function renderChips() {
-  // 添付がすべて送られたか取り消されたら、添付の注意も消す。
+  // 更新中も取消ボタンを付け替えず、操作中のフォーカスや押下を維持する。
   if (!chips.length) attachmentNote('')
-  chipBox.replaceChildren()
-  for (const chip of chips) {
-    const span = document.createElement('span'),
-      cancel = document.createElement('button')
-    span.textContent = `${chip.name} (${formatFileSize(chip.size)}) ${chip.state}`
-    cancel.type = 'button'
-    cancel.textContent = '×'
-    cancel.setAttribute('aria-label', `${chip.name}の添付を取り消す`)
-    cancel.onclick = () => {
-      const i = chips.indexOf(chip)
-      if (i >= 0) chips.splice(i, 1)
-      // 取り消した添付についての注意は消し、残る一部読取の添付があればその読取範囲と次の手順を出し直す。
-      // 履歴には既に残しているので、注意欄だけを出し直す。
-      const remaining = remainingAttachmentNotice(chips)
-      attachmentNoteBox.textContent = remaining
-      attachmentNoteBox.dataset.tone = 'warn'
-      attachmentNoteBox.hidden = !remaining
-      renderChips()
+  for (const [chip, elements] of chipElements) {
+    if (!chips.includes(chip)) {
+      elements.span.remove()
+      chipElements.delete(chip)
     }
-    if (chip.state.startsWith('⚠')) span.title = '本文の一部だけを読み取りました。読んだ範囲だけで答えます'
-    span.append(cancel)
-    chipBox.append(span)
+  }
+  for (const chip of chips) {
+    let elements = chipElements.get(chip)
+    if (!elements) {
+      const span = document.createElement('span'),
+        label = document.createTextNode(''),
+        cancel = document.createElement('button')
+      cancel.type = 'button'
+      cancel.textContent = '×'
+      cancel.onclick = () => {
+        cancelAttachment(chips, chip)
+        const remaining = remainingAttachmentNotice(chips)
+        attachmentNoteBox.textContent = remaining
+        attachmentNoteBox.dataset.tone = 'warn'
+        attachmentNoteBox.hidden = !remaining
+        renderChips()
+      }
+      span.append(label, cancel)
+      chipBox.append(span)
+      elements = { span, label, cancel }
+      chipElements.set(chip, elements)
+    }
+    updateChip(chip)
   }
 }
-async function addFiles(files: FileList | File[]) {
+const enqueueUpload = serialAttachmentUploads<Chip>((chip) => chips.includes(chip))
+function addFiles(files: FileList | File[]) {
   for (const file of Array.from(files)) {
     const validation = attachmentValidation(file, chips)
     if (validation) {
       attachmentNote(validation)
-      if (chips.length >= 3) break
+      if (chips.length >= MAX_ATTACHMENTS) break
       continue
     }
-    const chip: Chip = { name: file.name, size: file.size, type: file.type, state: 'アップロード中…' }
-    chips.push(chip)
-    renderChips()
-    try {
-      const result = await call('attachments', {
-        method: 'POST',
-        headers: {
-          'Content-Type': uploadContentType(file),
-          'X-Kohako-Filename': encodeURIComponent(file.name),
-        },
-        body: file,
-        // 30 MiB を遅い回線で送る場合も考え 5 分で打ち切り、無言で「アップロード中」のまま残さない。
-        signal: AbortSignal.timeout(300000),
-      })
-      if (result.status !== 201 || typeof result.data?.attachmentId !== 'string') {
-        chip.state = '✕ 失敗（× で取り消し）'
-        attachmentNote(attachmentProblem(result.status, result.data, file.name))
-      } else {
-        chip.id = result.data.attachmentId
-        chip.name = String(result.data.name)
-        const shown = uploadedState(chip.name, result.data)
-        chip.state = shown.chip
-        if (shown.notice) {
-          chip.notice = shown.notice
-          attachmentNote(shown.notice, 'warn')
+    const chip: Chip = { name: file.name, size: file.size, type: file.type, state: 'アップロード待ち…' }
+    reserveAttachment(chips, chip)
+    void enqueueUpload(chip, async () => {
+      // BOXP-1289: 画像は送る前に端末で縮小する（30 枚でも AI が一度に見られる量に収める）。縮小できなければ送らない。
+      let body: Blob = file,
+        reduced = false
+      if (isImage(file)) {
+        chip.state = '縮小中…'
+        updateChip(chip)
+        try {
+          ;({ blob: body, reduced } = await reduceImage(file, browserReduceDeps))
+        } catch {
+          if (!chips.includes(chip)) return
+          chip.state = '✕ 失敗（× で取り消し）'
+          attachmentNote(imageReduceProblem(file.name))
+          updateChip(chip)
+          return
         }
+        if (!chips.includes(chip)) return
+        chip.size = body.size
       }
-    } catch {
-      chip.state = '✕ 失敗（× で取り消し）'
-      attachmentNote(attachmentProblem(0, null, file.name))
-    }
-    renderChips()
+      chip.state = 'アップロード中…'
+      updateChip(chip)
+      try {
+        const result = await call('attachments', {
+          method: 'POST',
+          headers: {
+            'Content-Type': reduced ? 'image/jpeg' : uploadContentType(file),
+            'X-Kohako-Filename': encodeURIComponent(file.name),
+          },
+          body,
+          // 30 MiB を遅い回線で送る場合も考え 5 分で打ち切り、無言で「アップロード中」のまま残さない。
+          signal: AbortSignal.timeout(300000),
+        })
+        if (!chips.includes(chip)) return
+        if (result.status !== 201 || typeof result.data?.attachmentId !== 'string') {
+          chip.state = '✕ 失敗（× で取り消し）'
+          attachmentNote(attachmentProblem(result.status, result.data, file.name))
+        } else {
+          chip.id = result.data.attachmentId
+          chip.name = String(result.data.name)
+          const shown = uploadedState(chip.name, result.data, reduced)
+          chip.state = shown.chip
+          if (shown.notice) {
+            chip.notice = shown.notice
+            attachmentNote(shown.notice, 'warn')
+          }
+        }
+      } catch {
+        if (!chips.includes(chip)) return
+        chip.state = '✕ 失敗（× で取り消し）'
+        attachmentNote(attachmentProblem(0, null, file.name))
+      }
+      updateChip(chip)
+    })
   }
+  if (chips.length) renderChips()
 }
 el<HTMLButtonElement>('attach').onclick = () => fileInput.click()
 fileInput.onchange = () => {
@@ -2604,7 +2745,8 @@ el('visit').addEventListener('click', () => {
 })
 el<HTMLFormElement>('form').addEventListener('submit', (event) => {
   event.preventDefault()
-  const text = message.value.trim() || (chips.length ? '添付ファイルを見てください' : '')
+  if (!messageLength.check()) return
+  const text = message.value.trim() ? message.value : chips.length ? '添付ファイルを見てください' : ''
   if (!text || touchActive || !enabled || recording || starting) return
   if (chips.length && chips.some((x) => !x.id)) {
     attachmentNote('添付のアップロード完了を待つか、失敗した添付を × で取り消してから送信してください。')
@@ -2783,8 +2925,7 @@ async function sendText(
           pending.requestId,
         )
       if (pending.attachments) {
-        for (let i = chips.length - 1; i >= 0; i--)
-          if (chips[i].id && pending.attachments.includes(must(chips[i].id))) chips.splice(i, 1)
+        removeSentAttachments(chips, pending.attachments)
         renderChips()
       }
       addHistory('お知らせ', '前回の送信は受理済みでした。再送せずに結果を追います。')
@@ -2844,7 +2985,7 @@ async function sendText(
     result = await call('messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, views: true }),
+      body: messageBody(payload),
     })
   } catch {
     result = null
@@ -2860,8 +3001,7 @@ async function sendText(
         payload.requestId,
       )
     if (payload.attachments) {
-      for (let i = chips.length - 1; i >= 0; i--)
-        if (chips[i].id && payload.attachments.includes(must(chips[i].id))) chips.splice(i, 1)
+      removeSentAttachments(chips, payload.attachments)
       renderChips()
     }
     setInflight({ requestId, expiresAt: Date.now() + 11 * 60_000, accepted: true })
@@ -3003,11 +3143,71 @@ stop.addEventListener('click', async () => {
 })
 
 // ---- 音声入力 ----
+// BOXP-1388: 端末内の認識。選んだ端末だけで Worker を作り、録音は Worker にだけ渡す（サーバーの認識へは切り替えない）。
+const asrStatus = el('asr-status')
+let localAsrState: LocalAsrStatus = 'idle'
+const localAsr = createLocalAsr({
+  createWorker: () => new Worker(new URL('./local-asr.worker.ts', import.meta.url), { type: 'module' }),
+  onStatus: (status) => {
+    localAsrState = status
+    renderAsr()
+  },
+  setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: (id) => window.clearTimeout(id),
+})
+report.asr = localAsr.stats
+function renderAsr() {
+  const local = prefs.asr === 'local'
+  asrStatus.hidden = !local
+  asrStatus.textContent = {
+    idle: 'この端末の中で認識します。準備は次に 🎤 を押した時に始めます。',
+    loading: 'この端末の中で認識する準備をしています…（初回は約30MBを取得します）',
+    ready: 'この端末の中で認識する準備ができました。',
+    failed: 'この端末の中で認識する準備か処理に失敗しました。次に 🎤 を押すとやり直します。Haas にも戻せます。',
+  }[localAsrState]
+  const where = local
+    ? '音声はこの端末の中だけで文字にし、どこにも送らず保存しません。'
+    : '音声は自宅サーバー内の音声認識だけに送り、音声データは保存しません。'
+  el('dictation-where').textContent = where
+  record.title = `音声入力（${where.slice(0, -1)}）`
+}
+asrSelect.addEventListener('change', () => {
+  const next = asrSelect.value === 'local' ? 'local' : 'haas'
+  asrWatch.changed() // このタブで今選んだ値を優先する。
+  useAsr(next)
+  applyPrefs()
+  if (next === 'local') localAsr.prepare()
+})
+/** 別のタブが保存した認識先に合わせる。モデルは次に 🎤 を押すまで読まない。 */
+function adoptAsr() {
+  const next = asrWatch.changed()
+  if (next) useAsr(next)
+}
+function useAsr(next: Prefs['asr']) {
+  asrSelect.value = next
+  if (next === prefs.asr) return
+  prefs = { ...prefs, asr: next }
+  // 認識先は録音の開始時に決まる。表示と違う所へ送り続けないよう、途中の録音は捨てる。
+  if (dictation.state !== 'idle') void dictation.cancel()
+  // 「画面を一緒に見る」は声を自宅サーバーへ送るので、端末内を選んだら止める。
+  if (next === 'local') {
+    if (watchState.phase !== 'off') watchDispatch({ type: 'stop' })
+  } else releaseLocalAsr()
+  renderAsr()
+  renderFeatures()
+  renderWatch()
+  show(state)
+}
+/** Haas へ戻した後、端末内で認識中の録音がなければ Worker を止める。 */
+function releaseLocalAsr() {
+  if (prefs.asr !== 'local' && dictation.state === 'idle') localAsr.dispose()
+}
 const recordCancel = el<HTMLButtonElement>('record-cancel'),
   recordStatus = el('record-status'),
-  dictationNote = el('dictation-note')
+  dictationNote = el('dictation-note'),
+  caption = el('dictation-caption')
 const syncDictationNote = () => {
-  dictationNote.hidden = !stt || (dictation.state === 'idle' && !recordStatus.textContent)
+  dictationNote.hidden = !micUsable() || (dictation.state === 'idle' && !recordStatus.textContent)
 }
 const supported = supportsDictation({
   secure: window.isSecureContext,
@@ -3019,10 +3219,23 @@ if (!supported) recordStatus.textContent = 'このブラウザでは音声入力
 const dictation = createDictation({
   getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
   createContext: () => new AudioContext(),
-  transcribe: (pcm) =>
+  openLocal: (handlers) => (prefs.asr === 'local' ? localAsr.open(handlers) : null),
+  captionsEnabled: (local) => captionsAllowed(location.search, local || homeCaptions),
+  onCaption: (text) => {
+    caption.textContent = text
+    caption.hidden = !text
+    if (text) caption.scrollTop = caption.scrollHeight
+  },
+  transcribe: (pcm, options) =>
     call('transcriptions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream', 'X-Kohako-Transcription-Id': crypto.randomUUID() },
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Kohako-Transcription-Id': crypto.randomUUID(),
+        'X-Kohako-Transcription-Mode': 'home',
+        ...(options?.partial ? { 'X-Kohako-Transcription-Partial': '1' } : {}),
+      },
+      signal: options?.signal,
       body: new Blob([new Uint8Array(pcm)]),
     }),
   now: () => Date.now(),
@@ -3059,6 +3272,7 @@ const dictation = createDictation({
           : state,
     )
     syncDictationNote()
+    if (phase === 'idle') queueMicrotask(releaseLocalAsr)
   },
   onError: (text) => {
     setError(text)
@@ -3067,8 +3281,7 @@ const dictation = createDictation({
   },
   onAuth: (status, data) => fail(status, data),
   onText: (text) => {
-    const result = appendDictation(message.value, text, message.maxLength)
-    message.value = result.value
+    message.value = appendDictation(message.value, text)
     message.focus()
     message.setSelectionRange(message.value.length, message.value.length)
     message.dispatchEvent(new Event('input', { bubbles: true }))
@@ -3080,20 +3293,30 @@ const dictation = createDictation({
         syncDictationNote()
       }
     }, 10000)
-    if (result.truncated) setError('入力欄の上限（500文字）を超えたため、末尾を省略しました。')
     syncDictationNote()
   },
 })
+const cancelNotice = createCancelNotice({
+  read: () => recordStatus.textContent ?? '',
+  write: (text) => {
+    recordStatus.textContent = text
+    syncDictationNote()
+  },
+  setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: (id) => window.clearTimeout(id),
+})
+message.addEventListener('input', cancelNotice.dismiss)
 cancelDictation = () => {
   void dictation.cancel()
 }
 syncDictationNoteHook = syncDictationNote
+renderAsr()
 record.addEventListener('click', () => {
   if (dictation.state === 'recording') {
     void dictation.stop()
     return
   }
-  if (dictation.state !== 'idle' || !enabled || !stt || busy || netDown || !supported) return
+  if (dictation.state !== 'idle' || !enabled || !micUsable() || busy || netDown || !supported) return
   const wasSpeaking = state === 'speaking'
   recordStatus.dataset.hushed = String(wasSpeaking)
   hushNow()
@@ -3102,7 +3325,7 @@ record.addEventListener('click', () => {
   void dictation.start()
 })
 recordCancel.addEventListener('click', () => {
-  recordStatus.textContent = '録音を取り消しました（音声は破棄しました）。'
+  cancelNotice.show()
   void dictation.cancel().then(syncDictationNote)
 })
 document.addEventListener('visibilitychange', () => {
@@ -3138,6 +3361,7 @@ let watchRes: WatchResources | null = null
 const watchPending = new Set<MediaStream>()
 /** 区切れた発話の時点の共有画面（呼びかけでなければ捨てる。上げるのは呼びかけの時だけ）。 */
 let watchFrame: Promise<Blob | null> | null = null
+const WATCH_TITLE = watchButton.title
 function watchSay(note = '') {
   watchNote.textContent = note
   watchNote.hidden = !note
@@ -3145,7 +3369,12 @@ function watchSay(note = '') {
 function renderWatch() {
   const phase = watchState.phase
   watchButton.hidden = !watchEnabled
-  watchButton.disabled = phase !== 'off' || !watchSupported || !enabled || !stt
+  // BOXP-1388: 声を自宅サーバーへ送るため、音声入力の認識を「この端末の中」にしている間は始められない。
+  const localOnly = prefs.asr === 'local'
+  watchButton.disabled = phase !== 'off' || !watchSupported || !enabled || !stt || localOnly
+  watchButton.title = localOnly
+    ? '「音声入力の認識」を「この端末の中」にしている間は使えません（声を自宅サーバーへ送るため）'
+    : WATCH_TITLE
   watchButton.setAttribute('aria-pressed', String(phase !== 'off'))
   watchPanel.hidden = !watchEnabled || (phase === 'off' && watchNote.hidden)
   watchPanel.dataset.phase = phase
@@ -3551,6 +3780,7 @@ function touchReact(zone: Zone, kind: 'tap' | 'pat', via: 'pointer' | 'menu') {
       )
     }
   }
+  if (!quietOnly) avatarReact(reaction === 'patShy' || kind === 'pat' ? 'shy' : 'joy')
   const words = zone === 'hand' ? 'ハイタッチしました' : kind === 'pat' ? '頭をなでました' : '頭にタッチしました'
   announceTouch(`${words}。`)
   if (!touchActive && touchSendable()) {
@@ -3654,6 +3884,11 @@ character.addEventListener('click', () => {
     refreshScene(true)
   }
 })
+// BOXP-1304: 設定の「スマホ中継」欄。設定を開いている間だけ取り直す。
+// BOXP-1403: VRChat の部屋の試用欄。?vrchat=1 の時だけ出す（開いただけでは何も始めない）。
+if (new URLSearchParams(window.location.search).get('vrchat') === '1')
+  initVrchatRoom({ call, root: el('vrchat-panel') })
+const phoneRelay = initPhoneRelay({ call, root: el('phone-relay'), isOpen: () => !el('settings').hidden })
 // ---- 引き出し・Esc ----
 const drawers: [string, string][] = [
   ['history', 'history-open'],
@@ -3664,6 +3899,7 @@ for (const [id, opener] of drawers) {
     for (const [other] of drawers) if (other !== id) el(other).hidden = true
     el(id).hidden = !el(id).hidden
     if (!el(id).hidden) {
+      if (id === 'settings') void phoneRelay.refresh()
       if (id === 'history') {
         const list = el('history')
         list.scrollTop = list.scrollHeight
@@ -3808,6 +4044,7 @@ function seatKeep(): boolean {
     seatConfig.enabled &&
     prefs.idleActs &&
     !reduced() &&
+    character.dataset.avatar !== 'video' &&
     !document.hidden &&
     enabled &&
     character.dataset.arrival === 'home' &&
@@ -4024,6 +4261,7 @@ function showRig(m: MountedRig) {
   el('face-mode').textContent = `表示モデル: ${rigModel.name}（独自描画・公式 Live2D ではありません）`
   show(state)
   startRigTick()
+  renderAvatar()
 }
 // ---- BOXP-663: WebGL のコンテキストが失われた時（開き直し・GPU のメモリ逼迫）の静止画への切替と、戻った後の読み直し ----
 let rigLoad: RigLoad | null = null,
@@ -4183,6 +4421,132 @@ Object.assign(window, {
   },
 })
 setBubble('おかえりなさい、ご主人さま。')
+// ---- BOXP-1364: 動画の姿（仕様 vault Projects/kohako-home/video-avatar-spec.md「第10版」〜「第12版」） ----
+const avatarSelect = el<HTMLSelectElement>('pref-avatar'),
+  avatarStatus = el('avatar-status'),
+  avatarForced = forcedRig(location.search)
+let avatar = initialAvatar,
+  avatarSentence = '',
+  avatarStartedAt = 0,
+  avatarPlaying = false
+const saveData = () => (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData === true
+const loadAvatar = createAvatarSource({
+  fetcher: (input, init) => window.fetch(input, init),
+  light: () =>
+    wantsLight({
+      width: Math.min(screen.width, innerWidth),
+      height: innerHeight,
+      ratio: devicePixelRatio,
+      saveData: saveData(),
+    }),
+})
+const videoAvatar = createVideoAvatar({
+  canvas: el('video-avatar'),
+  fade: el('video-avatar-fade'),
+  request: (name) => {
+    loadAvatar(name).then(
+      (clip) => videoAvatar.receive(clip),
+      // 最初の 1 本の失敗はすぐ今の姿へ。ほかは 30 秒おいてから読み直す。
+      () => (name === 'rest' ? videoAvatar.refused(name) : setTimeout(() => videoAvatar.refused(name), 30000)),
+    )
+  },
+  gestures: () => prefs.idleActs,
+  mouth: (now) => {
+    if (state !== 'speaking' || !speakingSince) return [0, 0]
+    return (
+      voiceTap.read(now) ??
+      (visemes ? visemeMouth(visemeAt(visemes, visemeAnchor + (now - speakingSince) / 1000, visemeLive)) : [0, 0])
+    )
+  },
+  onPainted: () => {
+    if (avatar.phase === 'loading') avatarEvent({ type: 'painted', seq: avatar.seq })
+  },
+  onFailed: (reason) => avatarEvent({ type: 'failed', seq: avatar.seq, reason }),
+})
+Object.defineProperty(report, 'avatar', {
+  enumerable: true,
+  get: () => ({ ...avatar, shown: character.dataset.avatar, ...videoAvatar.report() }),
+})
+function avatarEvent(e: AvatarEvent) {
+  const before = avatar
+  avatar = nextAvatar(avatar, e)
+  if (avatar === before) return
+  if (avatar.phase === 'loading') {
+    avatarStartedAt = performance.now()
+    avatarPlaying = true
+    videoAvatar.start()
+    syncAvatarMotion(avatarSentence)
+  } else if (avatar.phase !== 'video') videoAvatar.stop()
+  renderAvatar()
+}
+function renderAvatar() {
+  const shown = videoVisible(avatar, {
+    forced: avatarForced,
+    reduced: reduced(),
+    arrival: character.dataset.arrival ?? 'home',
+  })
+  if ((character.dataset.avatar === 'video') !== shown) {
+    character.dataset.avatar = shown ? 'video' : 'rig'
+    // 見えていない方は描かない（端末の負担を二重にしない）。
+    if (shown) rig?.stop()
+    else rig?.start()
+  } else if (shown) rig?.stop()
+  const play = !document.hidden && (shown || avatar.phase === 'loading')
+  if (play !== avatarPlaying) {
+    avatarPlaying = play
+    videoAvatar.pause(!play)
+  }
+  avatarSelect.disabled = avatarForced
+  const failed = {
+    load: '動画を読み込めなかった',
+    alpha: 'このブラウザは動画の透過に対応していない',
+    stall: '動画が止まった',
+    play: '動画を再生できなかった',
+  }
+  const text = avatarForced
+    ? 'URL の指定（?avatar=rig）で、今の姿を表示しています。'
+    : avatar.phase === 'loading'
+      ? '動画を読み込んでいます。届くまで今の姿のままです。'
+      : avatar.phase === 'failed'
+        ? `${failed[avatar.reason ?? 'load']}ため、今の姿に戻しました。「今の姿」にしてから「動画」を選ぶとやり直します。`
+        : avatar.phase === 'video' && !shown
+          ? '動きを減らす設定の間などは、今の姿を表示します。'
+          : ''
+  if (avatarStatus.textContent !== text) avatarStatus.textContent = text
+}
+/** 会話の状態と読んでいる文から動きを選ぶ。声は待たせない。 */
+function syncAvatarMotion(sentence = '') {
+  avatarSentence = state === 'speaking' ? sentence : ''
+  if (state !== 'speaking') voiceTap.clear()
+  videoAvatar.choose(needFor(state, avatarSentence))
+}
+function avatarReact(motion: Motion) {
+  videoAvatar.choose({ ...needFor(state, avatarSentence), once: motion })
+}
+function chooseAvatar(value: string) {
+  if (avatarForced) return
+  const next = parseAvatar(value)
+  local.set(AVATAR_KEY, next)
+  avatarEvent({ type: 'choose', avatar: next })
+}
+avatarSelect.value = parseAvatar(local.get(AVATAR_KEY))
+avatarSelect.addEventListener('change', () => chooseAvatar(avatarSelect.value))
+document.addEventListener('visibilitychange', renderAvatar)
+systemReduce.addEventListener?.('change', renderAvatar)
+prefBoxes.find(([key]) => key === 'reducedMotion')?.[1].addEventListener('change', renderAvatar)
+setInterval(() => {
+  if (document.hidden) return
+  const now = performance.now()
+  if (avatar.phase === 'loading' && now - avatarStartedAt > LOAD_MS)
+    avatarEvent({ type: 'failed', seq: avatar.seq, reason: 'load' })
+  else if (character.dataset.avatar === 'video') {
+    if (videoAvatar.quiet() > STALL_MS) avatarEvent({ type: 'failed', seq: avatar.seq, reason: 'stall' })
+    else videoAvatar.preload(saveData())
+  }
+}, 500)
+if (!avatarForced && avatarSelect.value === 'video') avatarEvent({ type: 'choose', avatar: 'video' })
+renderAvatar()
+
 show('offline')
 void initialize()
 void startRig()
@@ -4212,8 +4576,7 @@ async function resumeUnconfirmed(pending: Outgoing) {
         pending.requestId,
       )
     if (pending.attachments) {
-      for (let i = chips.length - 1; i >= 0; i--)
-        if (chips[i].id && pending.attachments.includes(must(chips[i].id))) chips.splice(i, 1)
+      removeSentAttachments(chips, pending.attachments)
       renderChips()
     }
     addHistory('お知らせ', '再読み込み前の送信は受理済みでした。再送せずに結果を追います。')
@@ -4260,21 +4623,22 @@ function followRequest(id: string, text: string): boolean {
   void poll(requestId)
   return true
 }
+const canAnnounce = () =>
+  watchState.phase === 'off' &&
+  enabled &&
+  !busy &&
+  !unconfirmed &&
+  !queue.size &&
+  !dispatching &&
+  !netDown &&
+  !recording &&
+  !starting &&
+  !touchActive &&
+  !CONVERSING.includes(state)
 const inbox = initInbox(
   followRequest,
   {
-    canAnnounce: () =>
-      watchState.phase === 'off' &&
-      enabled &&
-      !busy &&
-      !unconfirmed &&
-      !queue.size &&
-      !dispatching &&
-      !netDown &&
-      !recording &&
-      !starting &&
-      !touchActive &&
-      !CONVERSING.includes(state),
+    canAnnounce,
     announce: (item, actions, more) => {
       const text = announcementText(item, more)
       // BOXP-756: 読み上げ ON なら、案内文（見出し＋本文）を返答と同じ声・同じ再生器で読む。
@@ -4310,11 +4674,13 @@ const inbox = initInbox(
       // BOXP-646: 受信箱（BOXP-568）と同じく、選択肢ボタンと自由文の返信を並べて出す。
       for (const choice of noticeChoices(item)) button(choice.text, () => void sendNotice('choice', choice.value))
       const input = document.createElement('textarea')
-      input.maxLength = 500
+      input.value = actions.draft
+      input.addEventListener('input', () => actions.edit(input.value))
+      const length = watchLength(input)
       input.placeholder = '返信を入力'
-      box.append(input)
+      box.append(input, length.note)
       button('返信する', () => {
-        if (input.value.trim()) void sendNotice('text', input.value)
+        if (length.check() && input.value.trim()) void sendNotice('text', input.value)
       })
       button('受信箱で開く', () => {
         box.hidden = true
@@ -4486,6 +4852,57 @@ function pruneHistory(gone: string[]) {
     setBubble('（前の返答は保存期間を過ぎたため、表示を終了しました）')
   } else renderChat()
 }
+/**
+ * BOXP-1326: コハコからの話しかけ（7 日間の試行）。お知らせの前置き・選択肢は付けず、コハコの発言として 1 回だけ出す。
+ * 返事はいつもの入力欄から送る（元の話しかけは BFF が添える）。
+ */
+const talk = initTalk({
+  call,
+  free: () => canAnnounce() && el('notice-actions').hidden && el('reply-choices').hidden && !message.value.trim(),
+  spoken: () => history.filter((e) => e.who === 'あなた').at(-1)?.at,
+  show: (text) => {
+    const speak = canSpeak({
+      on: speech.checked,
+      voice: prefs.voice,
+      deviceVoice: !!speaker,
+      resumePending: !resumeSpeech.hidden,
+    })
+    setBubble(text)
+    addHistory('コハコ', text)
+    stage?.setEmotion('smile')
+    const box = el('notice-actions'),
+      status = el('notice-status'),
+      stop = document.createElement('button')
+    stop.type = 'button'
+    stop.textContent = 'もう話しかけないで'
+    stop.addEventListener('click', async () => {
+      stop.disabled = true
+      if (await talk.stop())
+        setBubble('わかりました。こちらからは話しかけません。「話しかけを再開して」と言えば戻します。')
+      else {
+        stop.disabled = false
+        status.textContent = '止められませんでした。もう一度押してください。'
+      }
+    })
+    box.replaceChildren(stop)
+    status.textContent = ''
+    box.hidden = false
+    updateMessage()
+    // 返事がなければ 10 分でボタンをしまい、吹き出しはいつもどおり引っ込む。
+    window.setTimeout(() => {
+      if (stop.parentElement !== box || box.hidden) return
+      box.hidden = true
+      updateMessage()
+    }, 600_000)
+    report.talk = { shownAt: Date.now(), speak }
+    if (speak) {
+      clearSpeechResume()
+      speechChunks = splitVoiceSentences(splitSentences(spokenText(text)))
+      speechNext = 0
+      playReply()
+    }
+  },
+})
 // 家の盤。段 1 は閲覧、段 2a で並べ替え・メモ（本人で適用口が開いている時だけ）。
 // BOXP-1017 段 2: ノートのプレビュー（読むだけ）。盤と同じ戻り方で、盤の上にも重なる。
 // BOXP-1046: ノートのプレビューからコハコに相談する（いつもの会話とは別の会話）。プレビューの初期化中に届く知らせは、相談の初期化で読み直す。

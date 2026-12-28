@@ -1,4 +1,6 @@
+import { tooLong } from './message'
 // BOXP-565: 端末間の会話共有。BFF の会話履歴（conversation/transcript）を検証し、この端末の履歴へ足す操作を決める（DOM 非依存）。
+import { MAX_ATTACHMENTS } from './attachments'
 import { validateViews, type View } from './views'
 
 type Item = {
@@ -15,8 +17,7 @@ type Item = {
 }
 type Active = { requestId: string; kind: 'text' | 'reply' } | null
 export type Transcript =
-  | { rev: string; sessionStartedAt: number; items: Item[]; active: Active }
-  | { rev: string; unchanged: true }
+  { rev: string; sessionStartedAt: number; items: Item[]; active: Active } | { rev: string; unchanged: true }
 const object = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x)
 const str = (x: unknown, max: number): x is string => typeof x === 'string' && x.length <= max
 const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x)
@@ -33,20 +34,15 @@ export function validateTranscript(data: unknown): Transcript | null {
       !num(v.at) ||
       typeof v.current !== 'boolean' ||
       !['pending', 'done', 'failed', 'unknown'].includes(String(v.status)) ||
-      // 依頼の要約には最大1500文字の資料パスが入る。通常の発言上限は維持する。
       (v.text !== undefined &&
-        !str(
-          v.text,
-          v.requestId.startsWith('review-') &&
-            typeof v.text === 'string' &&
-            v.text.startsWith('資料のコメントの依頼 R-')
-            ? 1600
-            : 500,
-        )) ||
+        (typeof v.text !== 'string' ||
+          (v.requestId.startsWith('review-') && v.text.startsWith('資料のコメントの依頼 R-')
+            ? v.text.length > 1600
+            : tooLong(v.text)))) ||
       (v.error !== undefined && !str(v.error, 500)) ||
       (v.attachments !== undefined &&
         (!Array.isArray(v.attachments) ||
-          v.attachments.length > 20 ||
+          v.attachments.length > MAX_ATTACHMENTS ||
           !v.attachments.every((a: unknown) => str(a, 255))))
     )
       return null

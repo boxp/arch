@@ -4,8 +4,8 @@ import {
   attachmentProblem,
   attachmentSubmitAction,
   attachmentValidation,
+  FILE_MAX_BYTES,
   formatFileSize,
-  OTHER_MAX_BYTES,
   PASTE_UNAVAILABLE_NOTE,
   pastedAttachment,
   PDF_MAX_BYTES,
@@ -17,8 +17,12 @@ import {
 it('validates attachment count, size and supported formats', () => {
   const file = { name: 'a.txt', type: 'text/plain', size: 10 }
   expect(attachmentValidation(file, [])).toBeNull()
-  expect(attachmentValidation(file, [file, file, file])).toContain('3件まで')
-  expect(attachmentValidation({ ...file, size: 5 * 1024 * 1024 + 1 }, [])).toContain('大きすぎます')
+  expect(attachmentValidation(file, Array(29).fill(file))).toBeNull()
+  expect(attachmentValidation(file, Array(30).fill(file))).toContain('30件まで')
+  // BOXP-1289: テキストも 30 MiB まで。
+  expect(attachmentValidation({ ...file, size: 5 * 1024 * 1024 + 1 }, [])).toBeNull()
+  expect(attachmentValidation({ ...file, size: FILE_MAX_BYTES }, [])).toBeNull()
+  expect(attachmentValidation({ ...file, size: FILE_MAX_BYTES + 1 }, [])).toContain('大きすぎます')
   expect(attachmentValidation({ ...file, name: 'a.exe', type: 'application/octet-stream' }, [])).toContain(
     '対応していない',
   )
@@ -34,8 +38,10 @@ it('allows PDFs up to 30 MiB and shows the limit in the same unit (BOXP-677)', (
   expect(attachmentValidation({ name: 'b.PDF', type: '', size: 20 * 1024 * 1024 }, [])).toBeNull()
   expect(uploadContentType({ name: 'b.PDF', type: '' })).toBe('application/pdf')
   expect(uploadContentType({ name: 'b.bin', type: '' })).toBe('application/octet-stream')
-  expect(attachmentValidation({ name: 'a.png', type: 'image/png', size: OTHER_MAX_BYTES + 1 }, [])).toContain(
-    '5 MiB（5,242,880 バイト）',
+  // BOXP-1289: 画像も 30 MiB まで（送る前に縮小する）。
+  expect(attachmentValidation({ name: 'a.png', type: 'image/png', size: FILE_MAX_BYTES }, [])).toBeNull()
+  expect(attachmentValidation({ name: 'a.png', type: 'image/png', size: FILE_MAX_BYTES + 1 }, [])).toContain(
+    '1件 30 MiB（31,457,280 バイト）',
   )
   expect(formatFileSize(PDF_MAX_BYTES)).toBe('30.0 MiB')
   expect(formatFileSize(PDF_MAX_BYTES + 1)).toBe('30.0 MiB')
@@ -45,8 +51,10 @@ it('agrees with the Lean model on which sizes the screen refuses before upload',
   const cases = readFileSync(new URL('./attachment-cases.jsonl', import.meta.url), 'utf8')
     .trim()
     .split('\n')
-    .map((l) => JSON.parse(l) as { kind: string; size: number; clientRejects: boolean })
-  expect(cases.length).toBeGreaterThan(700)
+    .map((l) => JSON.parse(l) as { case?: string; kind: string; size: number; clientRejects: boolean })
+    // BOXP-1289: 本文の配分の照合例（case=allot）は BFF だけが照合する。
+    .filter((c) => c.case === undefined)
+  expect(cases.length).toBeGreaterThan(800)
   const file = (kind: string, size: number) =>
     kind === 'pdf'
       ? { name: 'a.pdf', type: 'application/pdf', size }
@@ -64,6 +72,10 @@ it('agrees with the Lean model on which sizes the screen refuses before upload',
 })
 it('separates uploaded from fully read and explains partial reads', () => {
   expect(uploadedState('a.png', { kind: 'image', read: 'none' })).toEqual({ chip: '✓ 添付済み', notice: null })
+  expect(uploadedState('a.png', { kind: 'image', read: 'none' }, true)).toEqual({
+    chip: '✓ 添付済み（縮小）',
+    notice: null,
+  })
   expect(uploadedState('a.pdf', { kind: 'pdf', read: 'full', pages: 12 })).toEqual({
     chip: '✓ 本文読取済（12ページ）',
     notice: null,
@@ -72,11 +84,12 @@ it('separates uploaded from fully read and explains partial reads', () => {
     kind: 'pdf',
     read: 'partial',
     partialReason: 'pages',
-    pages: 120,
-    pagesRead: 30,
+    pages: 2400,
+    pagesRead: 2000,
   })
   expect(pages.chip).toBe('⚠ 一部のみ読取')
-  expect(pages.notice).toContain('全120ページのうち先頭30ページだけ')
+  expect(pages.notice).toContain('全2400ページのうち先頭2000ページだけ')
+  expect(pages.notice).not.toContain('48KB')
   expect(pages.notice).toContain('ファイルを分けて')
   const text = uploadedState('c.pdf', { kind: 'pdf', read: 'partial', partialReason: 'text', pages: 10, pagesRead: 9 })
   expect(text.notice).toContain('9ページ目の途中まで')
@@ -105,11 +118,13 @@ it('tells what went wrong and what to do next for every upload failure', () => {
     expect(msg).toContain('「x.pdf」')
   }
 })
-it('limits the total image size per message', () => {
+it('BOXP-1289: never refuses by the total size of the attachments, only by count', () => {
   const img = (mb: number) => ({ name: 'a.png', type: 'image/png', size: mb * 1024 * 1024 })
-  expect(attachmentValidation(img(2.5), [img(2.5)])).toBeNull()
-  expect(attachmentValidation(img(5), [img(2.5)])).toContain('合計 5.5 MiB')
-  expect(attachmentValidation(img(5), [{ type: 'text/plain', size: 5 * 1024 * 1024 }])).toBeNull()
+  const doc = (mb: number) => ({ name: 'a.txt', type: 'text/plain', size: mb * 1024 * 1024 })
+  expect(attachmentValidation(img(5), [img(2.5)])).toBeNull()
+  expect(attachmentValidation(img(30), Array(29).fill(img(30)))).toBeNull()
+  expect(attachmentValidation(doc(30), Array(29).fill(doc(30)))).toBeNull()
+  expect(attachmentValidation(img(1), Array(30).fill(img(1)))).toContain('30件まで')
 })
 it('confirms an unconfirmed request before sending attachments instead of rejecting', () => {
   expect(attachmentSubmitAction(true, false, true)).toBe('confirm-pending')
@@ -215,4 +230,75 @@ describe('pastedAttachment (BOXP-773)', () => {
   it('has a guidance message pointing to the file picker', () => {
     expect(PASTE_UNAVAILABLE_NOTE).toContain('📎')
   })
+})
+
+it('replays Lean add and cancel traces against the reservation function', async () => {
+  const { reserveAttachment, cancelAttachment } = await import('./attachments')
+  const traces = readFileSync(new URL('../../contract/attachment-queue/traces.txt', import.meta.url), 'utf8')
+    .trim()
+    .split('\n')
+  expect(traces).toHaveLength(1296)
+  for (const trace of traces) {
+    const items: number[] = []
+    for (const entry of trace.split(';')) {
+      const [raw, expected] = entry.split(':')
+      const op = Number(raw)
+      if (op < 3) {
+        reserveAttachment(items, op)
+      } else {
+        cancelAttachment(items, op - 3)
+      }
+      expect(items.join(',')).toBe(expected)
+    }
+  }
+  const items: number[] = []
+  for (let i = 0; i < 30; i++) expect(reserveAttachment(items, i)).toBe(true)
+  expect(reserveAttachment(items, 30)).toBe(false)
+  cancelAttachment(items, 10)
+  expect(reserveAttachment(items, 30)).toBe(true)
+  expect(items).toEqual([...Array.from({ length: 30 }, (_, i) => i).filter((i) => i !== 10), 30])
+})
+
+it('serializes across entry points, skips cancelled waiting work and ignores late results', async () => {
+  const { reserveAttachment, serialAttachmentUploads } = await import('./attachments')
+  const items: { name: string; id?: string }[] = []
+  const enqueue = serialAttachmentUploads<(typeof items)[number]>((item) => items.includes(item))
+  let resolveFirst!: () => void
+  const gate = new Promise<void>((resolve) => {
+    resolveFirst = resolve
+  })
+  const started: string[] = []
+  const add = (name: string) => {
+    const item: (typeof items)[number] = { name }
+    reserveAttachment(items, item)
+    const done = enqueue(item, async () => {
+      started.push(name)
+      if (name === 'selection') await gate
+      if (items.includes(item)) item.id = name
+    })
+    return { item, done }
+  }
+  const first = add('selection')
+  const cancelled = add('drop')
+  await Promise.resolve()
+  await Promise.resolve()
+  items.splice(items.indexOf(first.item), 1)
+  items.splice(items.indexOf(cancelled.item), 1)
+  const replacement = add('paste')
+  expect(items.map((x) => x.name)).toEqual(['paste'])
+  resolveFirst()
+  await Promise.all([first.done, cancelled.done, replacement.done])
+  expect(started).toEqual(['selection', 'paste'])
+  expect(first.item.id).toBeUndefined()
+  expect(items).toEqual([{ name: 'paste', id: 'paste' }])
+})
+
+it('preserves attachments added while the message is in flight', async () => {
+  const { removeSentAttachments } = await import('./attachments')
+  const chips: { id?: string; name: string }[] = [{ id: 'old', name: 'old' }]
+  const sent = chips.map((x) => x.id as string)
+  chips.splice(0, 1)
+  chips.push({ id: 'new', name: 'old' }, { name: 'still uploading' })
+  removeSentAttachments(chips, sent)
+  expect(chips).toEqual([{ id: 'new', name: 'old' }, { name: 'still uploading' }])
 })

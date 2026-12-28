@@ -120,7 +120,7 @@ test('不正な応答は捨てる', () => {
     [],
     { ...ok, rev: '' },
     { ...ok, items: [{ requestId: 'a', at: 1, current: true, status: 'weird' }] },
-    { ...ok, items: [{ requestId: 'a', at: 1, current: true, status: 'done', text: 'x'.repeat(501) }] },
+    { ...ok, items: [{ requestId: 'a', at: 1, current: true, status: 'done', text: 'x'.repeat(100001) }] },
     { ...ok, items: [{ requestId: 'a', at: 1, current: true, status: 'done', reply: { text: 1, at: 1 } }] },
     { ...ok, active: { requestId: 'a', kind: 'other' } },
     { ...ok, active: undefined },
@@ -154,9 +154,9 @@ test('履歴の各フィールドは型と長さの上限を検証する', () =>
   const base = { rev: 'r', sessionStartedAt: 1, items: [item('a')], active: null }
   const validItem = {
     ...item('a'),
-    text: 'x'.repeat(500),
+    text: '😀'.repeat(100000),
     error: 'x'.repeat(500),
-    attachments: Array(20).fill('x'.repeat(255)),
+    attachments: Array(30).fill('x'.repeat(255)),
     reply: { text: 'x'.repeat(30000), at: 2, views: [] },
   }
   expect(validateTranscript({ ...base, rev: 'r'.repeat(100), items: Array(50).fill(validItem) })).not.toBeNull()
@@ -168,7 +168,7 @@ test('履歴の各フィールドは型と長さの上限を検証する', () =>
     { ...base, items: [{ ...validItem, at: NaN }] },
     { ...base, items: [{ ...validItem, current: 1 }] },
     { ...base, items: [{ ...validItem, error: 'x'.repeat(501) }] },
-    { ...base, items: [{ ...validItem, attachments: Array(21).fill('x') }] },
+    { ...base, items: [{ ...validItem, attachments: Array(31).fill('x') }] },
     { ...base, items: [{ ...validItem, attachments: ['ok', 42] }] },
     { ...base, items: [{ ...validItem, attachments: ['x'.repeat(256)] }] },
     { ...base, items: [{ ...validItem, reply: { text: 'x'.repeat(30001), at: 2 } }] },
@@ -329,9 +329,9 @@ test('BOXP-1074: an active Even AI request is not followed in the home conversat
   ])
 })
 
-test('資料依頼だけは長い原本パスのリンクも履歴に収める', () => {
+test('資料依頼と通常の発言は長い原本パスのリンクも履歴に収める', () => {
   const text = `資料のコメントの依頼 R-1: [[Projects/${'節/'.repeat(300)}原本.md]] の 1 件を相談`
   const data = { rev: 'r', sessionStartedAt: 1, active: null, items: [item('review-12345678', { text })] }
   expect(validateTranscript(data)).not.toBeNull()
-  expect(validateTranscript({ ...data, items: [item('normal', { text })] })).toBeNull()
+  expect(validateTranscript({ ...data, items: [item('normal', { text })] })).not.toBeNull()
 })

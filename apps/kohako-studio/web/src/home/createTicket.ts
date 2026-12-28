@@ -55,10 +55,7 @@ export function createMessage(lane: string, r: CreateReply): { text: string; ale
 /** 列ごとの入力欄の状態。locked＝1 回目が書けたか分からないので、同じ操作ID・同じ題名でしか送らない。 */
 export type CreateState = { text: string; opId: string; locked: boolean; sending: boolean }
 export type CreateEvent =
-  | { kind: 'input'; text: string }
-  | { kind: 'send' }
-  | { kind: 'reply'; outcome: CreateOutcome }
-  | { kind: 'cancel' }
+  { kind: 'input'; text: string } | { kind: 'send' } | { kind: 'reply'; outcome: CreateOutcome } | { kind: 'cancel' }
 
 /** 欄を開く。端末に残っていた記録に操作ID があれば（送れたか分からなかった）その ID で固定する。 */
 export function createOpen(newOp: string, left?: { text: string; opId?: string }): CreateState {

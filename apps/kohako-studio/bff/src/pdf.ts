@@ -11,8 +11,7 @@ export function pdfPathOk(path: string): boolean {
 }
 
 export type PdfResult =
-  | { state: 'ok'; bytes: Buffer; version: string }
-  | { state: 'invalid' | 'not_found' | 'too_large' | 'unavailable' }
+  { state: 'ok'; bytes: Buffer; version: string } | { state: 'invalid' | 'not_found' | 'too_large' | 'unavailable' }
 
 export function createPdfReader(opts: { base: string; fetch: typeof fetch }): (path: string) => Promise<PdfResult> {
   const base = opts.base.trim().replace(/\/+$/, '')

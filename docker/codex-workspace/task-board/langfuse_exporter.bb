@@ -1485,16 +1485,50 @@
 
 ;; ---------------------------------------------------------------- sanitizing
 
+;; BOXP-1500: a 1-3 character named value (password: 5) is masked as a word in every field, which also blanked the version
+;; in the model name (claude-fable-[REDACTED:env]-2) and broke the usage JSON, so the tokens were counted under no model or
+;; lost. Only these word pins skip an exact known model name and exporter-built counts; environment values, longer
+;; named values and the known formats still apply there. A name that is not listed is masked as before.
+(defn catalog-models [path]
+  (try
+    (->> (:roles (edn/read-string (slurp (str path)))) vals
+         (mapcat (fn [{:keys [model previous history]}] (list* model previous (map :model history))))
+         (filter string?) set)
+    (catch Exception _ #{})))
+
+;; Models that model-catalog.edn does not list: the Codex routes of the runner and Haiku.
+(def uncatalogued-models
+  #{"claude-haiku-5-5" "gpt-6.3-astra" "gpt-6.2-sol" "gpt-6.1-sol" "gpt-6.1-terra" "gpt-5.6-luna"})
+(def ^:private catalog-path (str (fs/path (fs/parent (fs/parent (fs/absolutize *file*))) "model-catalog.edn")))
+(def known-models (delay (into uncatalogued-models (catalog-models catalog-path))))
+
+(def ^:private usage-counts
+  (let [entry "\"(?:input|output|input_cached_tokens|input_cache_write_tokens|output_reasoning_tokens|cache_read_input_tokens|cache_creation_input_tokens)\":\\d{1,15}"]
+    (re-pattern (str "\\{" entry "(?:," entry ")*\\}"))))
+
+(defn- word-pin-exempt? [field s]
+  (case field
+    :name (and (str/starts-with? s "generation:") (contains? @known-models (subs s (count "generation:"))))
+    "langfuse.observation.model.name" (contains? @known-models s)
+    "langfuse.observation.usage_details" (boolean (re-matches usage-counts s))
+    false))
+
+(defn- field-values
+  "The values to mask in one field (:name or an attribute key)."
+  [cfg field s]
+  (cond->> (:secret-values cfg)
+    (word-pin-exempt? field s) (filterv #(not (instance? WordValue %)))))
+
 (defn sanitize-span
   "Mask before truncating; all spool payloads pass this and the final guard."
   [cfg tally span]
-  (let [clean (fn [s]
-                (let [{:keys [value redactions]} (*redact-field* s (:secret-values cfg))]
+  (let [clean (fn [field s]
+                (let [{:keys [value redactions]} (*redact-field* s (field-values cfg field (str s)))]
                   (when (seq redactions) (swap! tally #(merge-with + % redactions)))
                   (truncate-field value (:max-field-bytes cfg))))
         span (-> span
-                 (update :name clean)
-                 (update :attributes (fn [items] (mapv (fn [item] (update item :value #(walk/postwalk (fn [x] (if (string? x) (clean x) x)) %))) items))))
+                 (update :name #(clean :name %))
+                 (update :attributes (fn [items] (mapv (fn [item] (update item :value #(walk/postwalk (fn [x] (if (string? x) (clean (:key item) x) x)) %))) items))))
         attrs (:attributes span)
         current (some #(when (= "langfuse.observation.metadata.body_policy" (:key %)) (get-in % [:value :stringValue])) attrs)
         bodies (keep #(when (contains? #{"langfuse.observation.input" "langfuse.observation.output"} (:key %)) (get-in % [:value :stringValue])) attrs)
@@ -1508,8 +1542,11 @@
 (defn span-safe?
   "The final guard. It covers every string in the span, whatever the per-field pass did."
   [cfg span]
-  (let [strings (concat [(:name span)] (filter string? (tree-seq coll? seq (map :value (:attributes span)))))]
-    (every? #(guard-safe? % (:secret-values cfg)) strings)))
+  (let [strings (cons [:name (:name span)]
+                      (for [{:keys [key value]} (:attributes span)
+                            s (filter string? (tree-seq coll? seq value))]
+                        [key s]))]
+    (every? (fn [[field s]] (guard-safe? s (field-values cfg field (str s)))) strings)))
 
 (declare prepare-spans*)
 (defn prepare-spans

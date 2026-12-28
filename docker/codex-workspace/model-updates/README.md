@@ -1,12 +1,14 @@
 # Claude モデルの自動追従 (BOXP-487)
 
-Task Board と Novel Board の Claude 担当 (`claude-fable` / `claude-opus` / `claude-sonnet`) が使う model ID を、
+Task Board の Claude 担当 (`claude-fable` / `claude-opus` / `claude-sonnet`) が使う model ID を、
 同じ family の正式版へ追従させる仕組みです。差分が無い日は LLM を呼びません。
 
 ## 正本
 
 - `docker/codex-workspace/model-catalog.edn` (image では `/opt/codex-workspace/model-catalog.edn`):
-  role ごとの `:model` (現 pin)、`:previous` (旧正常版)、`:min-cli`、`:source`、`:verified-at`、`:history`。
+  role ごとの `:model` (現 pin)、`:previous` (旧正常版)、`:min-cli`、`:source`、`:verified-at`、`:history`。日次 check と pin の対象です。
+- Novel Board は image のビルド時に同じ catalog に `novel-model-overrides.edn` を重ね、生成した `novel-model-catalog.edn` を `CODEX_NOVEL_BOARD_MODEL_CATALOG` で指定します。Opus と Sonnet は 5.5 を維持し、Fable は引き続き共通です。
+- hold の state は両 Board で共有しますが、Novel Board ではその catalog の `:model` または `:previous` と一致する hold だけを適用します。
 - 両 runner は run 開始時に一度だけ model を解決し、起動引数の `--model` と run summary の
   `:model` / `:model-source` (`:catalog` / `:hold` / `:builtin`) に固定します。実行中の run は差し替えません。
 - catalog が読めない、または role の model が `claude-<family>-<major>-<minor>` でない場合は runner 内蔵の既定値を使います。
@@ -28,6 +30,18 @@ job 定義は `recurring-events/vault-seed/Infrastructure/Codex Cron/jobs.edn` �
    `unrecognized_model` 警告なし) を実行し、合格したら更新票を 1 枚作ります。同じ role と候補では 2 枚目を作りません。
 6. 更新票の担当 agent は `model_updates.bb pin` で catalog を更新し、通常の PR、review、CI、merge を通します。pin は候補 canary の合格記録 (`:candidate-verified`) が無ければその場で canary し、不合格なら catalog を変えません。waiting-cli の票は先に CLI 更新だけを配備し、tick で候補が `proposed` になってから pin します。
    image が配備されると、次の tick が新しい pin を canary で検証します。
+
+## 週枠の係数表 (BOXP-1371)
+
+モデルを足す・改名するときは、catalog の PR より先に boxp/lolice の `scripts/ai-ops-dashboard/quota-coefficients.edn` へ新しい model を足して merge します (改名も別の model として扱います)。
+
+1. 係数の根拠を選ぶ: 実測 (`:coef`、2 日以上の記録があり信号が誤差を上回るとき)、暫定 (`:provisional`、同じ family の旧版に実測係数があり公式の単価比が分かるとき)、どちらも無ければ未推定。旧版の係数を実測として写さない。
+2. 実測が無ければ `:reevaluate` に理由・条件・担当・票を書く。条件に届くと Hermes に 1 回通知される。
+3. lolice で `bb scripts/ai-ops-dashboard/quota_estimate.bb check --catalog <arch の model-catalog.edn>` を実行し、写し (`argoproj/codex-workspace/quota-estimate/`) と dashboard を更新して PR を出す。
+4. arch の PR では CI `check-model-quota-table` が lolice の main と照合する。lolice の merge 後に再実行する。
+5. 漏れたまま配備されても、`AiOpsQuotaModelUnreserved` が使われる前に知らせる。
+
+仕様: Obsidian `Projects/model-usage-attribution/quota-estimate-spec.md` 5-3。
 
 ## 配備後の検証と rollback
 

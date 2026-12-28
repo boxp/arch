@@ -1,0 +1,54 @@
+# kohako-cui — 端末でコハコと話す
+
+IS01・PC など、手元の端末だけで動く日本語 CUI。家（`https://kohako-home.b0xp.io`）へ直接つなぎ、家の画面と同じ本人の会話の続きを読み書きする。SSH・tmux・codex-workspace は要らない。決まりの正本は vault `Projects/is01/kohako-cui-spec.md`（BOXP-1406）。
+
+## 入れる
+
+要る物は Node.js 18 以上だけ（IS01 の Debian で無ければ `sudo apt install nodejs`）。
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/boxp/arch/main/docker/codex-workspace/kohako-cui/dist/kohako -o ~/.local/bin/kohako
+chmod +x ~/.local/bin/kohako
+~/.local/bin/kohako
+```
+
+Windows は同じファイルを置いて `node kohako`。更新は同じ手順で上書き、やめる時はこのファイルを消すだけ。設定ファイルは無い。
+
+## ログイン
+
+開くと QR と URL が出る（PC では既定のブラウザも開く）。スマホか PC のブラウザで開くと、自動で会話に進む（家にログインしていないブラウザでは、いつもの本人ログインが先に出る）。家の画面が開いただけなら通っていないので、`^L` で新しい QR を出して開き直す。進まない時は、理由（時間切れ・別のアプリ・期限切れ・読めない応答）か「切断中」が画面に出る。Cloudflare Access の端末用ログインで、`cloudflared access login` と同じ仕組み。URL は家の案内口 `/kohako/cli`（`apps/kohako-studio/nginx.conf`）で、そこから Access の端末用入口へ送る。
+
+- 証明は 24 時間。この端末のメモリだけに置くので、終了すると消え、次に開く時はまたログインする。
+- 無線が切れると 20 秒ほどで「切断中」が出て、自動でつなぎ直す（操作は要らない）。
+- ログインが途中で切れたら `^L`。書きかけと送りかけの発言は残り、入り直すと同じ番号で送り直す（二重にならない）。
+- QR は 26 行 × 53 桁以上で出る。小さい画面では URL だけ。
+- 自分で開いていない時に届いた、この形の URL は開かない。開いて通すと、URL を作った側に 24 時間の証明が渡る。
+
+## 操作
+
+| キー | 動き |
+|---|---|
+| Enter | 送信。かなの確定から 0.4 秒以内と、押し続けた時の連打では送らない |
+| ^J | 改行 |
+| ↑↓（トラックボール） | 会話を読み返す。入力が 2 行以上なら先にカーソルが動く |
+| ^B / ^F、Esc | 1 画面ずつ読み返す、最新へ戻る |
+| Tab | 返事の選択肢を入力欄へ（送信は Enter） |
+| ^C 2 回 | 返事を待つ間は停止、それ以外は終了 |
+| ^D 2 回 | 終了 |
+| ^L | ログイン（切れた時・やり直す時） |
+| ^R | 届いたか分からずに終わった発言を、同じ番号のまま確かめ直す |
+
+- 許可はここではできない。家の画面で選ぶ。
+- 会話・下書き・証明はプロセスのメモリだけに置く。ログもファイルも書かない。終わると端末の履歴にも残らない。
+- 途中で終了すると下書きは消える。送った発言は家に残り、開き直すと続きが出る。
+
+IS01 で日本語を打つのは、いつもの Ctrl+空白（uim-fep + anthy）。変換した語は anthy の学習として端末に残る（この CUI に限らない）。
+
+## codex-workspace の中で
+
+`kohako --verify` は検証用の会話につながる。本人の会話とは混ざらない。IS01 の旧い経路（`is01-term` から SSH で開く）も `IS01_TERM_POD_CMD='kohako --verify --then-shell' is01-term kohako` のまま残してある。
+
+## 直す
+
+`src/` を直したら `npm ci && npm run build` で `dist/kohako` を作り直し、一緒に commit する（CI が一致を確かめる）。試験は `node --test tests/codex-workspace/kohako-cui/*.test.mjs`、送信順序のモデルは `tests/codex-workspace/tla-kohako-cui-model/`。

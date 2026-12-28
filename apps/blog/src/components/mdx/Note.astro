@@ -1,0 +1,12 @@
+---
+// MDX 記事で使える注記ボックス。
+interface Props {
+  title?: string;
+}
+const { title = 'メモ' } = Astro.props;
+---
+
+<aside class="not-prose my-6 rounded-lg border border-sky-300 bg-sky-50 p-4 text-sky-950 dark:border-sky-700 dark:bg-sky-950 dark:text-sky-100">
+  <p class="mb-1 font-semibold">{title}</p>
+  <slot />
+</aside>

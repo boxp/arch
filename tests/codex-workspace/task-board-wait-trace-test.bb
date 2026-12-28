@@ -47,6 +47,8 @@
 (def crash-at (atom nil))
 ;; BOXP-903: the model's `F` turns CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY on for the rest of the sequence.
 (def owner-only (atom false))
+;; BOXP-1273: T's card line and lane while the sync has it off the board (`lo` ... `fo`).
+(def lost (atom nil))
 (def T "BOXP-1")
 (def D "BOXP-2")
 (def agent "claude-opus")
@@ -75,7 +77,7 @@
   (assert (str/starts-with? (str (root)) tmp))
   (fs/delete-tree (str tmp "/root"))
   (fs/delete-tree (str tmp "/vault"))
-  (reset! clock 0) (reset! runs 0) (reset! notices 0) (reset! crash-at nil) (reset! owner-only false)
+  (reset! clock 0) (reset! runs 0) (reset! notices 0) (reset! crash-at nil) (reset! owner-only false) (reset! lost nil)
   (reset! waiting-orphans {})
   (ensure-root!)
   (fs/create-dirs (str tmp "/vault/Tickets"))
@@ -140,8 +142,30 @@
                (= (get-in r [:from :card]) [(:status c) (attr-value (:line c) "assignee") (card-rev c)]))
       (sync-line! ["waiting" (:resume-assignee r) (:board-rev r)] {"wait" (wait-summary r)}))))
 
+;; BOXP-1273 R6'': the sync delivers a board without T's card (`lo`, only while the record
+;; is valid, as in the model) and later puts the same line back under its lane (`fo`).
+;; The frontmatter keeps its line.
+(defn lose! []
+  (when (and (nil? @lost) (wait-valid? (with-recheck-lock #(get (read-rechecks) T))))
+    (let [{:keys [line lane]} (card-of T)]
+      (reset! lost {:line line :lane lane})
+      (spit (str (board-path)) (str/join "\n" (remove #{line} (str/split-lines (slurp (str (board-path))))))))))
+
+(defn found! []
+  (when-let [{:keys [line lane]} @lost]
+    (let [heading (str "## " lane)]
+      (spit (str (board-path)) (str/join "\n" (mapcat #(if (= heading %) [% "" line] [%])
+                                                     (str/split-lines (slurp (str (board-path)))))))
+      (reset! lost nil))))
+
+;; Operations on a card the model blocks while the card is off the board.
+(def card-evs #{"Rt" "Rd" "Rb" "or" "ob" "ow" "S" "E" "C" "rb" "rr"})
+
 (defn apply-ev! [ev]
-  (case ev
+  (case (if (and @lost (card-evs ev)) "none" ev)
+    "none" nil
+    "lo" (lose!)
+    "fo" (found!)
     ("Rt" "Rd" "Rb") (reserve! (subs ev 1))
     "t" (swap! clock inc)
     "D" (let [rev (new-rev)]
@@ -176,12 +200,14 @@
   (let [c (card-of T)
         r (with-recheck-lock #(get (read-rechecks) T))
         rev (card-rev c)]
+    (if @lost
+      (str "L" (if c "?" "") "-" (if r (state-letter (:state r) "?") "-") "-" @runs @notices)
     (str (get lane-letter (:status c) "?")
          (case (attr-value (:line c) "assignee") "boxp" "b" "claude-opus" "a" "?")
          (if r (state-letter (:state r) "?") "-")
          (cond (nil? r) "-" (= rev (:board-rev r)) "r" (= rev (:fired-rev r)) "f"
                (= rev (get-in r [:from :card 2])) "o" :else "-")
-         @runs @notices)))
+         @runs @notices))))
 
 (defn replay-line [line]
   (let [[evs exp] (str/split line #"\|")

@@ -327,12 +327,32 @@
       depNameTemplate: "node",
       datasourceTemplate: "node-version"
     },
+    // BOXP-1343: GPU worker image の build で入れる ansible (scripts/images/build-gpu-worker-image.sh)。
+    // 版の範囲と自動 merge なしは下の packageRules。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^scripts/images/build-gpu-worker-image\\.sh$/"],
+      matchStrings: ["ANSIBLE_VERSION=(?<currentValue>[0-9.]+)"],
+      depNameTemplate: "ansible",
+      datasourceTemplate: "pypi",
+    },
     // BOXP-852: Renovate 監視漏れの是正。ここから下の manager は、検査
     // scripts/renovate-coverage/check.bb (test.yaml の job renovate-coverage) が見つけた
     // 「固定されているのに Renovate が抽出していなかった」依存を追わせるもの。
     // checksum を併置しているものは下の packageRules で automerge しない (版だけ上がる PR を
     // merge すると checksum 検証で build が止まるため、人が checksum を同じ PR で直す)。
     //
+    // BOXP-1379: 作業環境の aqua。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^docker/codex-workspace/Dockerfile$/"],
+      matchStrings: [
+        "ARG AQUA_VERSION=(?<currentValue>[0-9.]+)"
+      ],
+      depNameTemplate: "aquaproj/aqua",
+      datasourceTemplate: "github-releases",
+      extractVersionTemplate: "^v(?<version>.*)$"
+    },
     // pstack (BOXP-851): cursor/plugins に tag が無いので main の commit を git-refs で追う。
     // PR 作成までで自動 merge しない (下の packageRules)。
     {
@@ -393,7 +413,7 @@
     // TLA+ の検査で使う tla2tools.jar (JAR_SHA256 を併置)。
     {
       customType: "regex",
-      managerFilePatterns: ["/^tests/.+/run-tlc\\.sh$/"],
+      managerFilePatterns: ["/^tests/.+/run-tlc\\.sh$/", "/^apps/kohako-studio/shopping-clerk/tla/run-tlc\\.sh$/", "/^apps/kohako-studio/bff/contract/evenai-confirm-tla/run-tlc\\.sh$/"],
       matchStrings: [
         "releases/download/v(?<currentValue>[0-9.]+)/tla2tools\\.jar"
       ],
@@ -504,6 +524,30 @@
       packageNameTemplate: "firefox-esr",
       datasourceTemplate: "custom.firefox-esr",
       versioningTemplate: "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)esr$"
+    },
+    // BOXP-1303: 買い物の注文係の試験で使う Firefox ESR (FIREFOX_SHA256 を併置。下の packageRules で自動 merge しない)。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^\\.github/workflows/test-kohako-shopping-clerk\\.yml$/"],
+      matchStrings: [
+        "FIREFOX_VERSION: (?<currentValue>[0-9.]+esr)"
+      ],
+      depNameTemplate: "firefox-esr",
+      packageNameTemplate: "firefox-esr",
+      datasourceTemplate: "custom.firefox-esr",
+      versioningTemplate: "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)esr$"
+    },
+    // BOXP-839: Orange Pi image に入れる修正済み kernel。image と dtb は同じ版を使う (下の packageRules で自動 merge しない)。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^userpatches/extensions/fixed-kernel\\.sh$/"],
+      matchStrings: [
+        "FIXED_KERNEL_VERSION=\"(?<currentValue>[0-9.]+)\""
+      ],
+      depNameTemplate: "linux-image-current-sunxi64",
+      datasourceTemplate: "deb",
+      registryUrlTemplate: "https://apt.armbian.com?suite=noble&components=main&binaryArch=arm64",
+      versioningTemplate: "deb"
     }
   ],
   customDatasources: {
@@ -525,6 +569,11 @@
     }
   },
   packageRules: [
+    // BOXP-1379: push 前ローカル検証の gitleaks は gitleaks-action の既定の版に合わせるので、単独では上げない。
+    {
+      matchFileNames: ["aqua/imports/gitleaks.yaml"],
+      enabled: false,
+    },
     // SD.Next supports Python 3.12 on noble; keep OS upgrades manual.
     // Digest updates within Ubuntu 24.04 remain enabled.
     {
@@ -648,7 +697,7 @@
     // peerDependencies typescript "^5.0.0 || ^6.0.0" で TS7 を受けず lock 更新も失敗する
     // (arch#13832)。TS 6.x までは通常どおり追従する。
     {
-      matchFileNames: ["apps/portfolio/package.json"],
+      matchFileNames: ["apps/portfolio/package.json", "apps/blog/package.json"],
       matchPackageNames: ["typescript"],
       allowedVersions: "<7.0.0",
     },
@@ -730,22 +779,42 @@
     // BOXP-852: 監視漏れの是正で追わせた依存のうち、checksum の併置や実機確認が要るものは
     // PR 作成までで自動 merge しない。
     // - cursor/plugins (pstack, BOXP-851): commit 固定。plugin の中身を見て手動 merge する。
+    //   matchPackageNames は depName でなく packageName と照合する。git-refs の packageName は URL なので
+    //   URL で書く (depName で書くと当たらず、preset の automerge: true のままになる)。
     // - @xterm/* / antigravity-cli: Dockerfile の *_SHA512 を同じ PR で更新する。
     // - tlaplus/tlaplus: 全 run-tlc.sh の JAR_SHA256 (URL を持たない notify-redelivery 分も含む) を
     //   同じ PR で更新し、各 model の run-tlc.sh small が expected と一致することを確かめる。
     {
       matchManagers: ["custom.regex"],
-      matchPackageNames: ["cursor/plugins", "@xterm/xterm", "@xterm/addon-fit", "antigravity-cli", "tlaplus/tlaplus"],
+      matchPackageNames: ["https://github.com/cursor/plugins", "@xterm/xterm", "@xterm/addon-fit", "antigravity-cli", "tlaplus/tlaplus"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
+    // BOXP-1303: 注文係の試験の Firefox ESR は FIREFOX_SHA256 を同じ PR で更新する必要があるので自動 merge しない。
+    {
+      matchManagers: ["custom.regex"],
+      matchFileNames: [".github/workflows/test-kohako-shopping-clerk.yml"],
+      matchPackageNames: ["firefox-esr"],
       automerge: false,
       addLabels: ["manual-review-required"],
     },
     // tla2tools.jar は全 model で同じ jar を共有する (notify-redelivery は lock-model の jar を検証する)。
     // file ごとに PR が分かれると JAR_SHA256 を揃えて更新できないため 1 PR にまとめる
     // (BOXP-459: v1.8.0 で 5 PR に分かれ、どれも単独では sha256 不一致になった)。
+    // groupName だけでは上の全依存向け additionalBranchPrefix ('{{packageFileDir}}-') で branch が
+    // ディレクトリごとに分かれたままになる (12-18 にも #17051 / #17052 に分かれた) ので、ここで空に戻す。
     {
       matchManagers: ["custom.regex"],
       matchPackageNames: ["tlaplus/tlaplus"],
       groupName: "tlaplus tla2tools.jar",
+      additionalBranchPrefix: "",
+      commitMessageSuffix: "",
+      // BOXP-1496: 上流は開発中の版 (いまは v1.8.0) の release と tag を master の build のたびに作り直す
+      // (.github/workflows/main.yml の `git tag -f v1.8.0` と asset の差し替え。2026-12 だけで 20 回)。
+      // 同じ URL のまま jar が変わり JAR_SHA256 で固定できないので、候補から外して v1.7.4 に留める。
+      // 外すのは作り直される版だけ。上流が次の版 (v1.9.0 など) を出したら v1.8.0 は確定しているので、
+      // その時にこの行を新しい開発版へ書き換え、v1.8.0 への更新を全 run-tlc.sh の sha256 と一緒に行う。
+      allowedVersions: "!/^1\\.8\\.0$/",
     },
     // BOXP-852: 実機確認や組での更新が要る固定は、新版の検知を Dependency Dashboard に出すだけにし、
     // Owner が Dashboard でチェックするまで PR を作らない (チェックは PR 作成の許可で merge の承認ではない)。
@@ -755,15 +824,20 @@
     // - Qwen/Qwen-Image-2.1-Turbo: canonical.json の sha256 を取り直す評価票で上げる。
     {
       matchManagers: ["custom.regex"],
-      matchPackageNames: ["ggml-org/llama.cpp", "vladmandic/sdnext", "github/gh-actions-lock", "pi-web-ui", "Qwen/Qwen-Image-2.1-Turbo"],
+      matchPackageNames: ["https://github.com/ggml-org/llama.cpp", "https://github.com/vladmandic/sdnext", "github/gh-actions-lock", "pi-web-ui", "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo"],
       dependencyDashboardApproval: true,
       automerge: false,
       addLabels: ["manual-review-required"],
     },
-    // BOXP-852: @ffmpeg/core は @ffmpeg/ffmpeg と組で動くので PR までで自動 merge しない。
+    // BOXP-852, BOXP-459: video-rotator の @ffmpeg/core・@ffmpeg/ffmpeg・@ffmpeg/util は組で動くので、
+    // 1 つの PR にまとめて自動 merge しない。CI は build だけなので、ブラウザで WebM→MP4 変換を試してから merge する。
+    // branch 名の接頭辞が manager ごとの directory で分かれないように additionalBranchPrefix を空にする。
     {
-      matchManagers: ["custom.regex"],
-      matchPackageNames: ["@ffmpeg/core"],
+      matchFileNames: ["apps/video-rotator/**"],
+      matchPackageNames: ["@ffmpeg/core", "@ffmpeg/ffmpeg", "@ffmpeg/util"],
+      groupName: "video-rotator ffmpeg",
+      additionalBranchPrefix: "",
+      commitMessageSuffix: "",
       automerge: false,
       addLabels: ["manual-review-required"],
     },
@@ -780,11 +854,36 @@
       automerge: false,
       addLabels: ["manual-review-required"],
     },
-    // pstack は main の commit ごとに PR を作らないよう週 1 回にまとめる。
+    // BOXP-1343: GPU worker image の ansible。workflow (build-worker-image.yml) は base に jammy (Python 3.10) も
+    // 選べ、ansible 11 以降は Python 3.11 以上が要るので 10 系までに限る。image は手動 build でしか確かめられない
+    // ので自動 merge しない (版を上げるかは PR で Owner が決める)。
+    {
+      matchFileNames: ["scripts/images/build-gpu-worker-image.sh"],
+      matchPackageNames: ["ansible"],
+      allowedVersions: "<11",
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
+    // BOXP-852: 公開時刻を返さない datasource の更新は、preset の minimumReleaseAge (3 days) が何日待っても
+    // 満たされず、internalChecksFilter の既定 strict では PR も Dashboard の承認候補も出ない。git-refs の
+    // digest 更新は preset が enabled: false にもしている (pstack は 188 commit 遅れても検知が出なかった)。
+    // 人が merge するものに限り flexible にして検知を出す。
+    // 3 日待機そのものは外さない (PR には renovate/stability-days が pending で残る)。automerge はしない。
+    // commit ごとに PR の作成・作り直しと image build を繰り返さないよう、作成も更新も週 1 回にする。
     {
       matchManagers: ["custom.regex"],
-      matchPackageNames: ["cursor/plugins"],
+      matchPackageNames: [
+        "https://github.com/cursor/plugins",
+        "https://github.com/ggml-org/llama.cpp",
+        "https://github.com/vladmandic/sdnext",
+        "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo",
+        "antigravity-cli",
+      ],
+      enabled: true,
+      internalChecksFilter: "flexible",
       schedule: ["before 9am on monday"],
+      updateNotScheduled: false,
+      automerge: false,
     },
     // ⏸ BOXP-1125 [HASHICORP-HOLD] 一時抑止 (理由・解除条件・監視先の正本は docs/project_docs/BOXP-590/blockers.md)。
     // 2026-12-07 の Aikido の報告 (HashiCorp の CI から release 署名鍵や Terraform Registry 同期 token が
@@ -815,6 +914,12 @@
       matchManagers: ["terraform"],
       matchUpdateTypes: ["lockFileMaintenance"],
       enabled: false,
+    },
+    // BOXP-839: PR の CI は Orange Pi image を build も起動もしないため、control plane の kernel は自動 merge しない。
+    {
+      matchPackageNames: ["linux-image-current-sunxi64"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
     },
   ],
 }

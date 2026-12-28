@@ -46,7 +46,11 @@ gh workflow run build-orange-pi-images.yml -f node_name=shanghai-1
 
 1. **ベースイメージ作成**: Armbianビルドフレームワークでベースイメージを作成
 2. **ノード固有設定**: 各ノード用にAnsibleプレイブックを適用
-3. **S3アップロード**: 圧縮イメージをS3にアップロード
+3. **kernel の入れ替え**: `userpatches/extensions/fixed-kernel.sh` が、`linux-image` と `linux-dtb` を CVE-2026-99999 修正済みの固定版へ入れ替える（u-boot は変えない）
+4. **kernel の検査**: `.github/scripts/verify-orange-pi-image-kernel.sh` が、修正済み kernel で起動する構成かを確かめる。違えばアップロードせずに失敗する
+5. **S3アップロード**: 圧縮イメージをS3にアップロード
+
+固定した版が apt.armbian.com から消えると build は失敗します。`fixed-kernel.sh` の `FIXED_KERNEL_VERSION` を新しい版へ上げてください（Renovate も PR を出しますが、自動 merge はしません）。
 
 ### 3. 生成されるアーティファクト
 

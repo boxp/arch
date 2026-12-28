@@ -1,7 +1,7 @@
-import { QUEUE_MAX_CHARS, QUEUE_MAX_ITEMS, type NoticeReply } from './queue'
+import { tooLong } from './message'
+import { QUEUE_MAX_ITEMS, type NoticeReply } from './queue'
 
 export const REAUTH_KEY = 'kohako-home-reauth'
-export const REAUTH_DRAFT_MAX = 4000
 const TTL = 15 * 60_000,
   RELOAD_GUARD = 2 * 60_000
 /** 送信待ちの退避形式。通常の発言は本文の文字列、通知返信（BOXP-658）は返信先の文脈ごと退避する（復元後は保留）。 */
@@ -13,8 +13,7 @@ export type ReauthStash = {
   at: number
   reloadAt: number
 }
-const text = (t: unknown, max: number): t is string =>
-  typeof t === 'string' && t.length <= max && !!t.trim() && t === t.trim()
+const text = (t: unknown): t is string => typeof t === 'string' && !tooLong(t) && !!t.trim()
 export function validNotice(x: unknown): x is NoticeReply {
   if (!x || typeof x !== 'object' || Array.isArray(x)) return false
   const n = x as Record<string, unknown>
@@ -33,9 +32,8 @@ export function validNotice(x: unknown): x is NoticeReply {
     (n.kind === 'choice' || n.kind === 'text') &&
     // 選択肢の値は BFF と同じく前後の空白を許す（BFF は空白込みの選択肢をそのまま受け付ける）。
     typeof n.value === 'string' &&
-    n.value.length <= QUEUE_MAX_CHARS &&
+    (n.kind === 'choice' ? n.value.length <= 500 : !tooLong(n.value)) &&
     !!n.value.trim() &&
-    (n.kind === 'choice' || n.value === n.value.trim()) &&
     typeof n.replyId === 'string' &&
     /^[A-Za-z0-9-]{8,64}$/.test(n.replyId) &&
     (n.attempted === undefined || n.attempted === true)
@@ -53,10 +51,10 @@ export function parseReauth(raw: string | null, now: number): ReauthStash | null
       Object.keys(v).sort().join(',') !== 'at,draft,queue,reloadAt,v' ||
       v.v !== 1 ||
       typeof v.draft !== 'string' ||
-      v.draft.length > REAUTH_DRAFT_MAX ||
+      tooLong(v.draft) ||
       !Array.isArray(v.queue) ||
       v.queue.length > QUEUE_MAX_ITEMS ||
-      !v.queue.every((t) => text(t, QUEUE_MAX_CHARS) || validNotice(t)) ||
+      !v.queue.every((t) => text(t) || validNotice(t)) ||
       typeof v.at !== 'number' ||
       !Number.isFinite(v.at) ||
       v.at > now ||

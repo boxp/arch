@@ -39,7 +39,7 @@ npm run build:offline
 
 # 試用環境へ導入して起動（pi-web-agent に移動しているので arch 側は絶対パスで呼ぶ）
 "$ARCH/scripts/pi-web-trial/bin/pi-web-trial" install /path/to/pi-web-agent
-~/.local/share/pi-web-trial/bin/pi-web-trial start     # stop / restart / status
+~/.local/share/pi-web-trial/bin/pi-web-trial start     # stop / restart / status（Pod では見張り役が自動起動）
 ```
 
 手元の端末から:
@@ -58,6 +58,24 @@ JSON
 ~/.local/share/pi-web-trial/bin/pi-web-trial restart
 # PC / スマホのブラウザで https://pi-web.b0xp.io（初回は GitHub でログイン）
 ```
+
+## Pod 再作成後の自動起動・復旧・切り戻し（BOXP-1254）
+
+codex-workspace Pod には専用コンテナ `pi-web-trial`（boxp/lolice `argoproj/codex-workspace/deployment.yaml`）があり、`pi-web-trial supervise` が門番と本体を起動・見張る。Pod が作り直されても手作業なしで戻る。決まりは Obsidian の spec「起動・停止と Pod 再作成後の自動起動」。
+
+- 止める: `pi-web-trial stop`（`~/.local/share/pi-web-trial/stopped` が残り、Pod を作り直しても起動しない）。
+- 起こす: `pi-web-trial start`（印を消す。見張り役がいれば任せ、tmux 版は起動しない＝二重起動しない）。
+- 状態: `pi-web-trial status` → `manager: supervisor|tmux|none` と `stopped: yes|no`。見張り役のログは `kubectl logs -n codex-workspace deploy/codex-workspace -c pi-web-trial`、本体と門番のログは `~/.local/share/pi-web-trial/logs/`。
+- 起動スクリプトを更新したとき: `install -m 0755 scripts/pi-web-trial/bin/pi-web-trial ~/.local/share/pi-web-trial/bin/`（コンテナは home ボリューム上のこの版を使う。`supervise` を含まない版だと 30 秒ごとに待つだけで起動しない）。
+
+502 のときの切り分けと復旧:
+
+1. `pi-web-trial status`（どのコンテナからでも可）。`stopped: yes` なら本人の明示停止中。`start` で戻す。
+2. `manager: none` なら見張り役がいない（コンテナが無い・古い）。応急処置は `pi-web-trial start`（tmux 版で起動）。コンテナのログで原因を確認。
+3. 応答しないのに `manager: supervisor` なら `logs/server.log`・`logs/gate.log` を見る（子が落ちると 2〜60 秒の待ちを挟んで再起動している）。
+4. 外から: https://pi-web.b0xp.io の未認証 302 は Access の応答で、後ろが落ちていても出る。後ろの状態は cloudflared のログ（Loki `{app=~".*cloudflared.*"} |= "pi-web"` の `connection refused` の有無）と Pod 内の `curl -H 'Host: pi-web.b0xp.io' http://<Pod IP>:4319/`（JWT 無しで 403 なら門番は動いている）で見る。
+
+切り戻し: lolice の `pi-web-trial` コンテナを外す PR を revert で戻す（Pod は作り直される）。その後は従来どおり手動の `pi-web-trial start`（tmux 版）で動く。起動スクリプト側は `stopped` / `run/` を消せば以前と同じ挙動。
 
 ## 注意
 

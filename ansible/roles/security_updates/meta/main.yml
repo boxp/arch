@@ -1,0 +1,13 @@
+---
+galaxy_info:
+  author: boxp
+  description: Staggered Ubuntu security updates for the Orange Pi control planes
+  company: Personal
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+
+dependencies: []

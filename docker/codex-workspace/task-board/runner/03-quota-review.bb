@@ -209,21 +209,26 @@
        (stagnation-requester-prompt ticket-id ticket-text reviews quota-status)))))
 
 (defn conditions-prompt
-  "BOXP-588: standing conditions are ticket items (CD-NN in `## Conditions`), not Notes
-  entries. The ticket text below carries the section in full; this only tells the worker
-  how to read it and how to register one. Nothing is omitted from the prompt.
-  The helper compares the section with the seal its commands write (`:condition-problems`)."
+  "The standing conditions are what the ticket's `## Conditions` says now (vault
+  Projects/task-board-conditions/spec.md). The ticket text below carries the section in
+  full; this tells the worker how to read it, which 【承認】 is no permission, and which
+  limits a direct edit removed."
   [ticket-id agent view]
   (let [conditions (:conditions view)
-        in-force (remove #(#{:cancelled :invalid} (:kind %)) conditions)
-        invalid (filter #(= :invalid (:kind %)) conditions)
-        ;; Stage 1.5: lines that differ from what the commands last wrote (conditions_seal).
-        unsealed (filter #(re-find #":(?:added|changed|removed)-outside-commands$" %) (:condition-problems view))]
+        no-force (filter #(false? (:in-force? %)) conditions)
+        in-force (remove #(or (= :cancelled (:kind %)) (false? (:in-force? %))) conditions)
+        plain (filter #(= :plain (:kind %)) conditions)
+        lifted (remove #(= :approval (:kind %)) (:lifted-limits view))
+        ids #(str/join ", " (distinct (map :id %)))]
     (str "Conditions (the ticket's `## Conditions` section, CD-NN items): " (count in-force) " in force"
-         (when (seq invalid) (str ", " (count invalid) " unreadable (" (str/join ", " (distinct (map :id invalid))) "): treat each unreadable line as a constraint and leave it as it is written; return blocked so the Owner path repairs its form, keeping its text"))
-         (when (seq unsealed) (str ", " (count unsealed) " not as the commands wrote them (" (str/join ", " unsealed) "): keep to the stricter reading of each (an item that was removed or cancelled this way still holds; the ticket's Notes record what the commands registered), leave the section as it is and return blocked so the Owner path puts it back or accepts it"))
-         ". They hold during the whole work: 【承認】 = what the Owner allowed, 【制約】 = what must not be done or a limit on the scope, 【要確認】 = not known to be in force, so keep to it as a constraint, 【取消】 = no longer in force. Conditions grant no permission; where they and another section differ, follow the narrower one and ask the Owner.\n"
-         "When you decide or learn something that later runs of this ticket must keep to (a limit on the scope, an agreement with another ticket, a stop condition you set), register it instead of leaving it only in Notes: bb " todo-module-path " conditions add " ticket-id " --vault \"$CODEX_TASK_BOARD_VAULT\" --kind 制約 --text TEXT --source " agent " (use --kind 要確認 when you cannot tell whether it is in force). For another ticket, register it on that ticket with --source " agent "@" ticket-id ". Registering changes the revision: acknowledge it as above. Registering 【承認】 and cancelling an item that came from the Owner are for the Owner path, and the commands refuse them from your run; do not delete or rewrite an item by hand either: return blocked for an Owner decision instead. An item you registered yourself is cancelled with: conditions cancel " ticket-id " CD-NN --vault \"$CODEX_TASK_BOARD_VAULT\" --reason TEXT --source SOURCE, where SOURCE is the first word of that item's 由来 (" agent ", or " agent "@TICKET for one you registered from another ticket). While an unreadable line, an 【承認】 without the Owner's reply, or an item added, changed or removed outside the commands stands in Conditions, merge and deploy are refused and a done result is held.\n")))
+         (when (seq plain) (str ", " (count plain) " of them not in item form (" (ids plain) "): read each as a constraint, as it is written"))
+         (when (seq no-force) (str "; " (count no-force) " 【承認】 not in force (" (ids no-force) "): written or changed by a direct edit, so it is no permission; treat what it names as unapproved"))
+         ". The section as it reads now is the only source of the ticket's conditions: the Owner edits it in Obsidian directly, and an addition, change or removal there holds as it is. Do not restore it and do not ask for a confirmation of the edit. "
+         "They hold during the whole work: 【承認】 = what the Owner allowed, 【制約】 = what must not be done or a limit on the scope, 【要確認】 = not known to be in force, so keep to it as a constraint, 【取消】 = no longer in force. Conditions grant no permission; where they and another section differ, follow the narrower one and ask the Owner.\n"
+         (when (seq lifted)
+           (str "Limits a direct edit removed: " (str/join "; " (map #(str (:id %) " " (or (:text %) "(text not recorded)")) lifted))
+                ". They no longer stop the work, but a removal approves nothing: an operation that needs an approval still needs one that is in force, and no approval becomes wider by it.\n"))
+         "When you decide or learn something that later runs of this ticket must keep to (a limit on the scope, an agreement with another ticket, a stop condition you set), register it instead of leaving it only in Notes: bb " todo-module-path " conditions add " ticket-id " --vault \"$CODEX_TASK_BOARD_VAULT\" --kind 制約 --text TEXT --source " agent " (use --kind 要確認 when you cannot tell whether it is in force). For another ticket, register it on that ticket with --source " agent "@" ticket-id ". Registering changes the revision: acknowledge it as above. Registering 【承認】 and cancelling an item that came from the Owner or that was edited directly are for the Owner path, and the commands refuse them from your run; you do not edit or delete items by hand either: return blocked for an Owner decision when one has to go. An item you registered yourself is cancelled with: conditions cancel " ticket-id " CD-NN --vault \"$CODEX_TASK_BOARD_VAULT\" --reason TEXT --source SOURCE, where SOURCE is the first word of that item's 由来 (" agent ", or " agent "@TICKET for one you registered from another ticket). When the section changes while you work, read it again and acknowledge the new revision; until then merge and deploy are refused and the result is held.\n")))
 
 (defn notes-omission-tickets
   "BOXP-588 stage 3: the tickets whose checkpointed Notes are left out of the prompt.
@@ -236,8 +241,8 @@
 
 (defn prompt-ticket-contents
   "The ticket text for `Ticket contents`. A ticket outside `notes-omission-tickets`, one
-  without `conditions_through` or `conditions_seal`, and one whose Conditions differ from
-  what the commands wrote are given in full, as is any ticket when the helper fails.
+  without `conditions_through` or `conditions_seal`, and one whose Conditions were
+  edited after the checkpoint are given in full, as is any ticket when the helper fails.
   Returns {:text, :omitted, ...} as `task-board-todos/omit-checkpointed-notes` does."
   [ticket-id ticket-text]
   (or (when (and (contains? (notes-omission-tickets) ticket-id) @todo-module-loaded?)
@@ -257,7 +262,8 @@
   ([action ticket-id lane workspace agent]
    (prompt-for action ticket-id lane workspace agent (fetch-ai-ops-alerts)))
   ([action ticket-id lane workspace agent ai-ops]
-  (let [ticket-text (slurp (str (ticket-path ticket-id)))
+  (let [;; BOXP-1434 U2: no agent is started on a ticket that became unreadable.
+        ticket-text (:text (read-ticket ticket-id))
         previous (previous-run-summaries ticket-id)
         base-agent (:base-assignee (parse-codex-assignee agent))
         ;; Only the workers that are given the Conditions paragraph get the shortened Notes.
@@ -301,6 +307,7 @@
                     "Ticket contents:\n\n" (:text contents) "\n\n")
         review-contract (str "The codex review gate blocks only on P0/P1 findings; P2/P3/nit feedback is non-blocking and is not a reason to loop.\n"
                              "When repository changes are part of the work, create or update a GitHub PR before returning TASK_BOARD_RESULT: continue.\n"
+                             "Before every git push to boxp/arch or boxp/lolice, commit and run scripts/prepush-check when the worktree has it, and put the summary it prints last (### push 前ローカル検証) in the PR body; exit 3 is not a pass, never weaken a check to pass it, and still wait for CI (BOXP-1379 trial).\n"
                              "If you return TASK_BOARD_RESULT: continue, include either a GitHub PR URL or exactly one line TASK_BOARD_REVIEW_PR: none when no repository changes were made.\n"
                              (continuation-gate-prompt previous)
                              (lane-contract))]
@@ -1356,30 +1363,25 @@
 (def review-owner-approval-limit 600)
 
 (defn review-owner-approvals
-  "[{:id :source :text}] of every 【承認】 in Conditions, in order, that the
-  commands wrote from the Owner path with the Owner's reply and that is not
-  cancelled. Fail-closed for the whole list: no todo module, no seal, or any
-  unreadable, hand-written, hand-changed or reply-less item anywhere in
-  Conditions gives []."
+  "[{:id :source :text}] of every 【承認】 in force in Conditions, in order
+  (`approval-in-force?`: registered by the Owner path with the Owner's reply and
+  unchanged since). Another line, also one edited by hand, takes nothing from
+  them, but a limit that a direct edit removed goes along as :removed-limits: its
+  removal widens no approval. When the text of such a limit is not recorded the
+  list is [] (fail-closed), as it is without the todo module."
   [text]
   (if-not (and (string? text) @todo-module-loaded?)
     []
     (try
-      (let [parse (resolve 'task-board-todos/parse-conditions)
-            problems (resolve 'task-board-todos/condition-problems)
-            seal-problems (resolve 'task-board-todos/seal-problems)
-            sealed (resolve 'task-board-todos/sealed)
-            owner-path? (resolve 'task-board-todos/owner-derived?)
-            owner-reply? (resolve 'task-board-todos/owner-reply?)
+      (let [in-force? (resolve 'task-board-todos/approval-in-force?)
             source (resolve 'task-board-todos/condition-source)
-            conditions (parse text)]
-        (if (or (not (sealed text))
-                (seq (problems conditions))
-                (seq (seal-problems text conditions)))
+            lifted (remove #(= :approval (:kind %)) ((resolve 'task-board-todos/lifted-limits) text))]
+        (if (some #(nil? (:text %)) lifted)
           []
-          (vec (for [c conditions
-                     :when (and (= :approval (:kind c)) (owner-path? c) (owner-reply? c))]
-                 {:id (:id c) :source (source c) :text (str/trim (str (:text c)))}))))
+          (vec (for [c ((resolve 'task-board-todos/parse-conditions) text)
+                     :when (in-force? text c)]
+                 (cond-> {:id (:id c) :source (source c) :text (str/trim (str (:text c)))}
+                   (seq lifted) (assoc :removed-limits (mapv #(select-keys % [:id :text]) lifted)))))))
       (catch Throwable e
         (log! (str "review owner approvals unavailable: " (.getMessage e)))
         []))))
@@ -1398,6 +1400,9 @@
                                  (str/replace (review-context-bounded (:text %) review-owner-approval-limit) #"\s*\n\s*" " ")
                                  "\n")
                            approvals))
+         (when-let [limits (seq (distinct (mapcat :removed-limits approvals)))]
+           (str "Limits that a direct edit removed from Conditions. The removal is no approval and widens none of the items above: judge their scope as if each limit still stood.\n"
+                (str/join "" (map #(str "- " (:id %) ": " (str/replace (review-context-bounded (:text %) review-owner-approval-limit) #"\s*\n\s*" " ") "\n") limits))))
          "A defect that is exactly a trade-off an item explicitly accepts (inside the PR, head and scope the item names; the same nature; "
          "reach and impact no worse than the item describes) has been accepted by the Owner: still report it, as P2 with \"owner-accepted: <CD-NN>\" "
          "in the description (after its [prior:Hn] tag when it is an earlier finding), and do not ask for the approval again. "

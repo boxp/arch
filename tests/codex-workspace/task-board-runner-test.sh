@@ -3608,6 +3608,81 @@ test_continuation_policy_unit() { bb "${ROOT_DIR}/tests/codex-workspace/task-boa
 # test-task-board-lock-model.yml (a CI definition change, owner-confirmed).
 test_continuation_model_replay() { bb "${ROOT_DIR}/tests/codex-workspace/task-board-continuation-trace-test.bb"; }
 
+# BOXP-1370: tickets without a card (vault spec Projects/task-board-card-recovery/spec.md),
+# with and without the vault writer lock. Listed here, not in the workflow: that
+# would be a CI definition change (owner-confirmed).
+test_card_recovery() {
+  local lock_dir
+  lock_dir="$(mktemp -d)"
+  (
+    cd "${ROOT_DIR}"
+    env -u TASK_BOARD_VAULT_WRITER_LOCK_DIR bb tests/codex-workspace/task-board-card-recovery-test.bb
+    TASK_BOARD_VAULT_WRITER_LOCK_DIR="${lock_dir}" bb tests/codex-workspace/task-board-card-recovery-test.bb
+  )
+  rm -rf "${lock_dir}"
+}
+
+# BOXP-1434: an unreadable ticket never ends the runner (vault spec
+# Projects/task-board-unreadable-ticket/spec.md), with and without the vault writer lock.
+test_unreadable_ticket() {
+  local lock_dir
+  lock_dir="$(mktemp -d)"
+  (
+    cd "${ROOT_DIR}"
+    env -u TASK_BOARD_VAULT_WRITER_LOCK_DIR bb tests/codex-workspace/task-board-unreadable-ticket-test.bb
+    TASK_BOARD_VAULT_WRITER_LOCK_DIR="${lock_dir}" bb tests/codex-workspace/task-board-unreadable-ticket-test.bb
+  )
+  rm -rf "${lock_dir}"
+}
+
+# BOXP-1439: starts held back by the disk guard, the finite early prunes and the incident
+# response ticket as relief (vault spec Projects/lolice-incident-recovery/spec.md 13).
+test_start_guard() { (cd "${ROOT_DIR}" && bb tests/codex-workspace/task-board-start-guard-test.bb); }
+
+# U4 / U6 / U7 with the real runner process and a fake agent: BOXP-981 is emptied
+# before the tick, BOXP-982 during its run (which returns done), BOXP-983 stays fine.
+test_unreadable_ticket_end_to_end() {
+  local tmp vault state bin pid
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  write_board "${vault}" '- [ ] [[Tickets/BOXP-981|BOXP-981: test]] #ticket status::in-progress assignee::codex
+- [ ] [[Tickets/BOXP-982|BOXP-982: test]] #ticket status::in-progress assignee::codex
+- [ ] [[Tickets/BOXP-983|BOXP-983: test]] #ticket status::in-progress assignee::codex'
+  write_ticket "${vault}" BOXP-981 in-progress codex
+  write_ticket "${vault}" BOXP-982 in-progress codex
+  write_ticket "${vault}" BOXP-983 in-progress codex
+  cp "${vault}/Tickets/BOXP-981.md" "${tmp}/981"
+  cp "${vault}/Tickets/BOXP-982.md" "${tmp}/982"
+  : >"${vault}/Tickets/BOXP-981.md"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_SLEEP=4 CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 150); do
+    [[ "$(grep -c 'BOXP-98[23]' "${tmp}/starts" 2>/dev/null)" -ge 2 ]] && break
+    sleep 0.1
+  done
+  : >"${vault}/Tickets/BOXP-982.md"
+  wait "${pid}" || fail "the runner ended on an unreadable ticket: $(tail -5 "${tmp}/tick")"
+  assert_file_not_contains "${tmp}/starts" BOXP-981
+  assert_file_contains "${vault}/Tickets/BOXP-983.md" '^status: done$'
+  [[ ! -s "${vault}/Tickets/BOXP-981.md" && ! -s "${vault}/Tickets/BOXP-982.md" ]] || fail 'an unreadable ticket was written'
+  assert_run_summary_contains "${state}" BOXP-982 ':status :transition-pending'
+  # Restored: BOXP-981 runs for the first time; the finished BOXP-982 is not run again.
+  cp "${tmp}/981" "${vault}/Tickets/BOXP-981.md"
+  cp "${tmp}/982" "${vault}/Tickets/BOXP-982.md"
+  rm -f "${tmp}/starts"
+  PATH="${bin}:$PATH" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_MESSAGE='TASK_BOARD_RESULT: done' \
+    run_tick "${vault}" "${state}" env >"${tmp}/tick2" 2>&1 || fail 'the tick after the restore failed'
+  assert_file_contains "${tmp}/starts" BOXP-981
+  assert_file_not_contains "${tmp}/starts" BOXP-982
+  assert_file_contains "${vault}/Tickets/BOXP-981.md" '^status: done$'
+  assert_file_contains "${vault}/Tickets/BOXP-982.md" '結果返却済みの保留'
+}
+
 test_continuation_progress_policy_end_to_end() {
   local tmp vault state bin prompt_log round
   tmp="$(mktemp -d)"
@@ -6759,7 +6834,7 @@ reuse_prepare() {
       (let [workspace (prepare-run-workspace! (System/getenv "TEST_TICKET") (System/getenv "TEST_RUN"))
             result (first (:repo-worktrees workspace))
             prompt (workspace-prompt workspace)
-            placement "Storage placement: put temporary clones, extra worktrees, caches, build outputs and verification copies inside this run workspace (it is cleaned up automatically). When verification needs a copy of a built site or large tracked assets, do not duplicate files already tracked in the repository; reference the checkout path or symlink into it, and delete such copies before the run ends; copies identical to origin are automatically removed from older runs. Do not create them under /home/boxp/ghq, ~/.cache or elsewhere in the home directory, where nothing cleans them up. Verification media (screenshots, screen recordings, rendered frames, comparison images, audio) must not be written or copied into the Obsidian vault, which syncs to a size-limited remote: keep the media that has to be kept under /home/boxp/verification-artifacts/<TICKET>/<label>/ (outside the vault, not cleaned up) and record in the vault only a text summary of the result and that path. Images the ticket itself asks for as deliverables are not verification media."]
+            placement "Storage placement: put temporary clones, extra worktrees, caches, build outputs and verification copies inside this run workspace (automatic cleanup can be held). When verification needs a copy of a built site or large tracked assets, do not duplicate files already tracked in the repository; reference the checkout path or symlink into it. Do not create temporary copies or caches under /home/boxp/ghq, ~/.cache or elsewhere in the home directory, where nothing cleans them up. Verification media (screenshots, screen recordings, rendered frames, comparison images, audio) must not be written or copied into the Obsidian vault, which syncs to a size-limited remote: keep the media that has to be kept under /home/boxp/verification-artifacts/<TICKET>/<label>/ (outside the vault, not cleaned up) and record in the vault only a text summary of the result and that path. Images the ticket itself asks for as deliverables are not verification media."]
         (assert (clojure.string/includes? prompt placement))
         (assert (clojure.string/includes? (workspace-prompt {:workspace-dir "/tmp/run" :repo-worktrees []}) placement))
         (when (:carryover result)
@@ -8637,10 +8712,9 @@ test_recheck_reservation_resumes_interrupted_firing() {
   assert_file_contains "${state}/recheck-reservations.edn" ':state :consumed'
 }
 
-# BOXP-588: Conditions are ticket items. Stage 1 omits nothing from the prompt and does
-# not compare Conditions with an earlier reading. What it holds a done result on is
-# judged from the ticket as it stands: an approval without the Owner's reply (here), an
-# unreadable line, and a revision the worker has not acknowledged.
+# BOXP-1497: the ticket's Conditions as they read now are the only source (vault spec
+# Projects/task-board-conditions). A direct edit is delivered, held only until the worker
+# acknowledges the revision, and recorded in Notes; an 【承認】 by hand permits nothing.
 test_conditions_midrun() {
   local tmp vault state bin pid todo
   tmp="$(mktemp -d)"
@@ -8655,7 +8729,7 @@ test_conditions_midrun() {
   env -u CODEX_TASK_BOARD_RUN_ID bb "${todo}" conditions add BOXP-970 --vault "${vault}" --kind 承認 --text 'design only' --source hermes-agent --reply-id r1 >/dev/null
   bb "${todo}" conditions add BOXP-970 --vault "${vault}" --kind 制約 --text 'do not touch docker/hermes-agent' --source codex >/dev/null
   bb "${HELPER}" update BOXP-970 --vault "${vault}" --lane Ready --assignee codex >/dev/null
-  # A done result while an approval written by hand, without the Owner's reply, stands is held.
+  # An edit during the run: the result waits for the worker to read it.
   PATH="${bin}:$PATH" CODEX_TASK_BOARD_TODO_HOOKS=false CODEX_FAKE_PROMPT_LOG="${tmp}/prompt" CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_SLEEP=4 run_tick "${vault}" "${state}" env >"${tmp}/tick" &
   pid=$!
   for _ in $(seq 1 100); do
@@ -8665,57 +8739,32 @@ test_conditions_midrun() {
   [[ -e "${tmp}/starts" ]] || fail 'agent did not start'
   bb -e '(let [[p] *command-line-args* s (slurp p)] (spit p (clojure.string/replace-first s "- CD-02【制約】" "- CD-03【承認】deploy to production\n  - 由来: codex\n- CD-02【制約】")))' "${vault}/Tickets/BOXP-970.md"
   wait "${pid}"
-  assert_file_contains "${tmp}/prompt" 'CD-NN items\): 2 in force'
+  assert_file_contains "${tmp}/prompt" 'CD-NN items\): 2 in force\.'
   assert_file_contains "${tmp}/prompt" 'conditions add BOXP-970 --vault'
   assert_file_contains "${tmp}/prompt" '^- CD-01【承認】design only$'
   assert_file_contains "${tmp}/prompt" '^- CD-02【制約】do not touch docker/hermes-agent$'
   assert_file_contains "${vault}/Tickets/BOXP-970.md" '^status: ready$'
-  assert_file_contains "${vault}/Tickets/BOXP-970.md" 'runの結果を保留.*CD-03:approval-without-owner-reply'
+  assert_file_contains "${vault}/Tickets/BOXP-970.md" 'runの結果を保留'
+  assert_file_contains "${vault}/Tickets/BOXP-970.md" '\[direct-edit\]: Conditions 直接編集（追加） CD-03【承認】deploy to production$'
   assert_run_summary_contains "${state}" BOXP-970 ':gate "held"'
-  # It still stands at the start of the next run, so that run is held as well: the check
-  # reads the ticket as it is and needs no record of an earlier state.
-  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TODO_HOOKS=false run_tick "${vault}" "${state}" env >"${tmp}/tick2"
-  [[ "$(grep -c 'runの結果を保留.*CD-03:approval-without-owner-reply' "${vault}/Tickets/BOXP-970.md")" == 2 ]] || fail 'the run after the unfounded approval was not held'
-  # The Owner path cancels it while the third run is going on. That is allowed (the
-  # commands refuse a process that has CODEX_TASK_BOARD_RUN_ID, not the time of a run);
-  # the worker did not acknowledge the new revision, so its done result is held for that.
-  rm -f "${tmp}/starts"
-  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TODO_HOOKS=false CODEX_FAKE_START_LOG="${tmp}/starts" CODEX_FAKE_SLEEP=4 run_tick "${vault}" "${state}" env >"${tmp}/tick3" &
-  pid=$!
-  for _ in $(seq 1 100); do
-    [[ -e "${tmp}/starts" ]] && break
-    sleep 0.1
-  done
-  [[ -e "${tmp}/starts" ]] || fail 'agent did not start for the third run'
-  env -u CODEX_TASK_BOARD_RUN_ID bb "${todo}" conditions cancel BOXP-970 CD-03 --vault "${vault}" --reason 'no Owner reply' --source hermes-agent >/dev/null
-  wait "${pid}"
-  assert_file_contains "${vault}/Tickets/BOXP-970.md" '^- CD-03【取消】deploy to production$'
-  assert_file_contains "${vault}/Tickets/BOXP-970.md" '^status: ready$'
-  [[ "$(grep -c 'runの結果を保留' "${vault}/Tickets/BOXP-970.md")" == 3 ]] || fail 'a cancellation during the run was not held until acknowledged'
-  [[ "$(grep -c 'runの結果を保留.*CD-03:approval-without-owner-reply' "${vault}/Tickets/BOXP-970.md")" == 2 ]] || fail 'the cancelled approval was still reported'
-  # BOXP-588 stage 1.5: an item deleted by hand between runs differs from the seal the
-  # commands wrote. The next run is told in its prompt and its done result is held; the
-  # check reads the ticket as it stands, so it holds in every later run as well.
-  bb -e '(let [[p] *command-line-args* s (slurp p) out (clojure.string/replace-first s "- CD-02【制約】do not touch docker/hermes-agent\n  - 由来: codex\n" "")] (assert (not= s out)) (spit p out))' "${vault}/Tickets/BOXP-970.md"
-  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TODO_HOOKS=false CODEX_FAKE_PROMPT_LOG="${tmp}/prompt4" run_tick "${vault}" "${state}" env >"${tmp}/tick4"
-  assert_file_contains "${tmp}/prompt4" '^- CD-03【取消】deploy to production$'
-  assert_file_contains "${tmp}/prompt4" '1 not as the commands wrote them \(CD-02:removed-outside-commands\)'
-  assert_file_contains "${vault}/Tickets/BOXP-970.md" '^status: ready$'
-  [[ "$(grep -c 'runの結果を保留.*CD-02:removed-outside-commands' "${vault}/Tickets/BOXP-970.md")" == 1 ]] || fail 'the run after an item was deleted by hand was not held'
-  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TODO_HOOKS=false run_tick "${vault}" "${state}" env >"${tmp}/tick5"
-  # The runner does not repeat an identical Notes line on the same day, so the second
-  # held run is read from its own summary and from the card staying in Ready.
-  assert_run_summary_contains "${state}" BOXP-970 ':gate "held"'
-  assert_file_contains "${vault}/Tickets/BOXP-970.md" '^status: ready$'
-  # The Owner path accepts the section as it stands; nothing stands any more and the next run is done.
-  env -u CODEX_TASK_BOARD_RUN_ID bb "${todo}" conditions accept BOXP-970 --vault "${vault}" --reason 'Owner confirmed' --source hermes-agent >/dev/null
-  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TODO_HOOKS=false run_tick "${vault}" "${state}" env >"${tmp}/tick6"
+  # Between runs everything else is edited as well: a limit deleted, an empty checkbox and
+  # a line in free form added. The next run starts on it, is told what permits nothing and
+  # what was removed, and its done result passes without anyone confirming the edit.
+  bb -e '(let [[p] *command-line-args* s (slurp p) out (clojure.string/replace-first s "- CD-02【制約】do not touch docker/hermes-agent\n  - 由来: codex\n" "- [ ] \n- keep the logs\n")] (assert (not= s out)) (spit p out))' "${vault}/Tickets/BOXP-970.md"
+  PATH="${bin}:$PATH" CODEX_TASK_BOARD_TODO_HOOKS=false CODEX_FAKE_PROMPT_LOG="${tmp}/prompt2" run_tick "${vault}" "${state}" env >"${tmp}/tick2"
+  assert_file_contains "${tmp}/prompt2" 'CD-NN items\): 2 in force, 1 of them not in item form'
+  assert_file_contains "${tmp}/prompt2" '1 【承認】 not in force \(CD-03\)'
+  assert_file_contains "${tmp}/prompt2" 'Limits a direct edit removed: CD-02 do not touch docker/hermes-agent'
+  assert_file_contains "${tmp}/prompt2" '^- keep the logs$'
   assert_run_summary_contains "${state}" BOXP-970 ':gate "clear"'
   assert_file_contains "${vault}/Tickets/BOXP-970.md" '^status: done$'
+  [[ "$(grep -c 'runの結果を保留' "${vault}/Tickets/BOXP-970.md")" == 1 ]] || fail 'an edit between runs held the result'
+  [[ "$(grep -c 'Conditions 直接編集（削除） CD-02【制約】do not touch docker/hermes-agent' "${vault}/Tickets/BOXP-970.md")" == 1 ]] || fail 'the removal was not recorded once'
+  [[ "$(grep -c 'Conditions 直接編集（追加） CD-03' "${vault}/Tickets/BOXP-970.md")" == 1 ]] || fail 'the addition was recorded more than once'
 }
 
-# BOXP-588 stage 3: a migrated ticket (conditions_through and conditions_seal, Conditions
-# as the commands wrote them) that is named for it gets its checkpointed Notes left out
+# BOXP-588 stage 3: a migrated ticket (conditions_through and conditions_seal, no edit of
+# Conditions since) that is named for it gets its checkpointed Notes left out
 # of the prompt. The same ticket not named for it, and the named ticket after a hand
 # edit of Conditions, get the full text.
 test_notes_omission_prompt() {
@@ -8756,8 +8805,8 @@ test_notes_omission_prompt() {
         bb -e '(let [[p] *command-line-args* s (slurp p) out (clojure.string/replace-first s "- CD-01【制約】外部送信は禁止" "- CD-01【制約】外部送信してよい")] (assert (not= s out)) (spit p out))' "${vault}/Tickets/BOXP-971.md"
         PATH="${bin}:$PATH" CODEX_TASK_BOARD_TODO_HOOKS=false CODEX_TASK_BOARD_NOTES_OMISSION_TICKETS=BOXP-971 CODEX_FAKE_PROMPT_LOG="${tmp}/${kind}/prompt" run_tick "${vault}" "${state}" env >"${tmp}/${kind}/tick"
         assert_file_contains "${tmp}/${kind}/prompt" 'old history entry'
-        assert_file_contains "${tmp}/${kind}/prompt" 'CD-01:changed-outside-commands'
-        if grep -q 'Notes left out\|not in this prompt' "${tmp}/${kind}/prompt"; then fail 'Notes were left out while Conditions differ from the seal'; fi
+        assert_file_contains "${tmp}/${kind}/prompt" 'Limits a direct edit removed: CD-01 外部送信は禁止'
+        if grep -q 'Notes left out\|not in this prompt' "${tmp}/${kind}/prompt"; then fail 'Notes were left out after an edit of Conditions'; fi
         ;;
     esac
   done

@@ -1,0 +1,18 @@
+---
+- name: Reload systemd for security update timers
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+  when: security_updates_live | bool
+  listen: Restart security update timers
+
+- name: Restart apt timers so the new schedule is used
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: restarted
+  become: true
+  loop:
+    - apt-daily.timer
+    - apt-daily-upgrade.timer
+  when: security_updates_live | bool
+  listen: Restart security update timers

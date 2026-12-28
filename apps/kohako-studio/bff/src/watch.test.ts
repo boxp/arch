@@ -69,7 +69,9 @@ it('accepts watch turns only from the owner home with one image, and adds the tu
     expect(calls).toHaveLength(1)
     const input = calls[0][1] as { content: { type: string; text?: string; image_url?: { url: string } }[] }[]
     expect(input[0].content[0].text).toBe('ヘイ、コハコ。この景色どう？')
-    expect(input[0].content[1].image_url?.url).toBe(`data:image/jpeg;base64,${jpeg.toString('base64')}`)
+    // BOXP-1289: 画像の前に添付の見出し（名前・id）が入る。
+    expect(input[0].content[1].text).toMatch(/^\[添付 1\/1: /)
+    expect(input[0].content[2].image_url?.url).toBe(`data:image/jpeg;base64,${jpeg.toString('base64')}`)
     expect(String(calls[0][3])).toContain(watchInstructions)
   } finally {
     server.closeAllConnections()

@@ -8,7 +8,7 @@ const NOTE_MAX_BYTES = 2 * 1024 * 1024
 // 読み取り口の JSON は本文の 2 MiB に引用の分が乗るので、受け取る上限はその倍にする。
 const UPSTREAM_MAX_BYTES = 2 * NOTE_MAX_BYTES + 64 * 1024
 
-export type Note = { path: string; title: string; text: string; version: string }
+export type Note = { path: string; title: string; text: string; version: string; originalBase64?: string }
 export type NoteResult =
   | { state: 'ok'; fetchedAt: string; note: Note }
   | { state: 'disabled' | 'invalid' | 'not_found' | 'too_large' | 'unavailable' }
@@ -37,12 +37,14 @@ export function createNotes(opts: { base: string; fetch: typeof fetch; now: () =
       if (!notePathOk(path)) return { state: 'invalid' }
       try {
         const response = await opts.fetch(`${base}/notes?path=${encodeURIComponent(path)}`, {
+          headers: { accept: 'application/octet-stream' },
           signal: AbortSignal.timeout(4000),
           redirect: 'error',
         })
         if (response.status === 404) return { state: 'not_found' }
         if (response.status === 413) return { state: 'too_large' }
         if (!response.ok || !response.body) return { state: 'unavailable' }
+        const raw = response.headers.get('content-type') === 'application/octet-stream'
         const reader = response.body.getReader(),
           chunks: Uint8Array[] = []
         let size = 0
@@ -51,7 +53,7 @@ export function createNotes(opts: { base: string; fetch: typeof fetch; now: () =
             const { done, value } = await reader.read()
             if (done) break
             size += value.length
-            if (size > UPSTREAM_MAX_BYTES) {
+            if (size > (raw ? NOTE_MAX_BYTES : UPSTREAM_MAX_BYTES)) {
               await reader.cancel()
               return { state: 'too_large' }
             }
@@ -60,11 +62,16 @@ export function createNotes(opts: { base: string; fetch: typeof fetch; now: () =
         } finally {
           reader.releaseLock()
         }
-        const data: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        // 旧読み取り口は Accept を無視して JSON を返す。
+        const bytes = Buffer.concat(chunks)
+        const data: unknown = raw ? { text: bytes.toString('utf8') } : JSON.parse(bytes.toString('utf8'))
         const text = data && typeof data === 'object' ? (data as { text?: unknown }).text : undefined
         if (typeof text !== 'string') return { state: 'unavailable' }
         if (Buffer.byteLength(text, 'utf8') > NOTE_MAX_BYTES) return { state: 'too_large' }
-        return { state: 'ok', fetchedAt: new Date(opts.now()).toISOString(), note: noteOf(path, text) }
+        const note = noteOf(path, text)
+        // 置換文字は元から含まれていた場合と不正バイトの区別がつかないため原本を添える。
+        if (raw && text.includes('\ufffd')) note.originalBase64 = bytes.toString('base64')
+        return { state: 'ok', fetchedAt: new Date(opts.now()).toISOString(), note }
       } catch {
         return { state: 'unavailable' }
       }

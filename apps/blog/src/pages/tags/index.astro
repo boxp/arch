@@ -1,0 +1,13 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import { allTags, getVisiblePosts } from '../../lib/posts';
+
+const tags = allTags(await getVisiblePosts());
+---
+
+<BaseLayout title="タグ">
+  <h1 class="mb-6 text-2xl font-bold">タグ</h1>
+  <ul class="flex flex-wrap gap-3">
+    {tags.map((tag) => <li><a href={`/tags/${tag}/`} class="hover:underline">#{tag}</a></li>)}
+  </ul>
+</BaseLayout>

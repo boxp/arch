@@ -107,8 +107,8 @@
     (doseq [k keys]
       (is (re-find (re-pattern (str "\\b" k ": '")) js) (str "key mapped: " k)))
     (is (str/includes? js "applicationCursorKeysMode") "arrows follow DECCKM")
-    (is (= #{"antigravity" "claude" "codex" "grok"}
-           (set (map second (re-seq #"data-provider=\"([a-z]+)\"" html))))
+    (is (= #{"antigravity" "claude" "codex" "grok" "grok-video"}
+           (set (map second (re-seq #"data-provider=\"([a-z-]+)\"" html))))
         "one button per fixed command")))
 
 (deftest grok-session-environment
@@ -126,6 +126,17 @@
     (is (= (ag/child-env parent) x) "codex env unchanged")
     (is (= "/home/boxp" (ag/session-dir (get production-commands "codex") c)))))
 
+(deftest grok-video-login
+  (let [spec (get production-commands "grok-video")
+        c (assoc cfg :home "/home/boxp")
+        env (ag/session-env spec c {"HOME" "/home/boxp" "PATH" "/usr/bin"
+                                    "GROK_HOME" "/elsewhere" "XAI_API_KEY" "ignored"})]
+    (is (= ["/usr/bin/grok" "login" "--device-auth"] (:argv spec)))
+    (is (= "/home/boxp/.grok-video" (ag/session-dir spec c)
+           (get env "HOME") (get env "GROK_HOME")))
+    (is (= "false" (get env "GROK_TELEMETRY_ENABLED")))
+    (is (not (contains? env "XAI_API_KEY")))))
+
 (deftest child-environment
   (let [e (ag/child-env {"HOME" "/home/boxp" "PATH" "/usr/bin" "ANTHROPIC_API_KEY" "x" "OPENAI_API_KEY" "x"
                          "GEMINI_API_KEY" "x" "GOOGLE_API_KEY" "x" "GOOGLE_APPLICATION_CREDENTIALS" "/x"
@@ -133,7 +144,7 @@
     (is (= #{"HOME" "PATH" "TERM" "COLORTERM" "SHELL"} (set (keys e))))))
 
 (deftest fixed-commands
-  (is (= #{"antigravity" "claude" "codex" "grok"} (set (keys production-commands))))
+  (is (= #{"antigravity" "claude" "codex" "grok" "grok-video"} (set (keys production-commands))))
   (is (= ["/usr/bin/grok" "login" "--device-auth"] (:argv (get production-commands "grok")))
       "BOXP-735: official device-code login, no API key path")
   (is (= ".grok-x-read" (:private-home (get production-commands "grok"))) "dedicated credential area")
@@ -148,6 +159,51 @@
     (is (str/includes? (nth argv 3) "exec '/bin/x' 'a'\\''b'"))))
 
 (def tmp (fs/create-temp-dir {:prefix "auth-gateway-test-"}))
+(deftest privacy-cli-dialog
+  (let [test-file (str (fs/path repo "tests/codex-workspace/test_grok_privacy.py"))]
+    (is (zero? (:exit (babashka.process/shell {:continue true} "python3" "-B" test-file))))))
+
+(deftest privacy-actions
+  (with-certs
+    (fn []
+      (let [script (str (fs/path tmp "privacy.py"))
+            home (str (fs/path tmp "privacy-home"))
+            video (fs/path home ".grok-video")
+            calls (fs/path video "calls")
+            h (ag/handler (assoc cfg :home home :privacy-script script))
+            r {:uri "/api/grok-video/privacy" :request-method :post
+               :headers {"cf-access-jwt-assertion" (token good) "origin" (:public-origin cfg)
+                         "x-privacy-action" "read"}}
+            change (assoc-in r [:headers "x-privacy-action"] "confirm-opt-in")
+            revert (assoc-in r [:headers "x-privacy-action"] "confirm-opt-out")
+            html (slurp (fs/file (:static-dir cfg) "index.html"))]
+        (is (every? #(str/includes? html %) ["/privacy" "保持" "学習" "アカウント" "Opt in" "Opt out" "削除" "動画生成が制限"]))
+        (fs/create-dirs video)
+        (spit script (str "import sys,os\n"
+                          "assert os.getcwd()==os.environ['HOME']==os.environ['GROK_HOME']\n"
+                          "assert os.environ['GROK_TELEMETRY_ENABLED']=='false'\n"
+                          "open('calls','a').write(sys.argv[1]+'\\n')\n"
+                          "print({'read':'out','opt-in':'in','opt-out':'out'}[sys.argv[1]])\n"))
+        (is (= 403 (:status (h (update change :headers dissoc "cf-access-jwt-assertion")))))
+        (is (= 403 (:status (h (assoc-in change [:headers "origin"] "https://evil.example")))))
+        (is (= 404 (:status (h (assoc change :request-method :get)))))
+        (is (= 400 (:status (h (assoc-in change [:headers "x-privacy-action"] "opt-in")))))
+        (reset! ag/session {:provider "codex"})
+        (try (is (= 409 (:status (h change)))) (finally (reset! ag/session nil)))
+        (is (= 403 (:status (h (update revert :headers dissoc "cf-access-jwt-assertion")))))
+        (is (= 403 (:status (h (assoc-in revert [:headers "origin"] "https://evil.example")))))
+        (is (= 400 (:status (h (assoc-in revert [:headers "x-privacy-action"] "opt-out")))))
+        (is (not (fs/exists? calls)))
+        (is (= "{\"state\":\"out\"}" (:body (h r))))
+        (is (= "{\"state\":\"in\"}" (:body (h change))))
+        (is (= "{\"state\":\"out\"}" (:body (h revert))))
+        (is (= "read\nopt-in\nopt-out\n" (when (fs/exists? calls) (slurp (str calls)))))
+        (spit script "print('in')\n")
+        (is (= 503 (:status (h revert))))
+        (spit script "print('unexpected output')\n")
+        (is (= 503 (:status (h r))))
+        (is (nil? @ag/session))))))
+
 (def fake-cli (str (fs/path tmp "fake-cli.sh")))
 (spit fake-cli (str "#!/bin/bash\n"
                     "echo \"env-key=${GEMINI_API_KEY:-none} tty=$(tty >/dev/null && echo yes)\"\n"
@@ -190,14 +246,15 @@
                      "echo \"home=$HOME grok=$GROK_HOME pwd=$(pwd) tel=$GROK_TELEMETRY_ENABLED codex=${CODEX_HOME:-none}\"\n"
                      "sleep 1\n"))
     (fs/set-posix-file-permissions probe "rwx------")
-    (reset! ag/commands {"grok" (assoc (get production-commands "grok") :argv [probe])})
-    (let [ph (str (fs/path home ".grok-x-read"))
-          s (ag/start-session! "grok" 80 24 (assoc cfg :home (str home)))]
-      (is (some? s))
-      (is (wait-until #(str/includes? (str (:buffer s)) "home=") 5000))
-      (is (str/includes? (str (:buffer s)) (str "home=" ph " grok=" ph " pwd=" ph " tel=false codex=none")))
-      (is (= "rwx------" (fs/posix->str (fs/posix-file-permissions ph))))
-      (is (wait-until #(nil? @ag/session) 5000)))
+    (doseq [[provider area] [["grok" ".grok-x-read"] ["grok-video" ".grok-video"]]]
+      (reset! ag/commands {provider (assoc (get production-commands provider) :argv [probe])})
+      (let [ph (str (fs/path home area))
+            s (ag/start-session! provider 80 24 (assoc cfg :home (str home)))]
+        (is (some? s))
+        (is (wait-until #(str/includes? (str (:buffer s)) "home=") 5000))
+        (is (str/includes? (str (:buffer s)) (str "home=" ph " grok=" ph " pwd=" ph " tel=false codex=none")))
+        (is (= "rwx------" (fs/posix->str (fs/posix-file-permissions ph))))
+        (is (wait-until #(nil? @ag/session) 5000))))
     (fs/delete-tree home)))
 
 (deftest websocket-end-to-end

@@ -1,3 +1,4 @@
+import { MESSAGE_LIMIT, tooLong } from './message'
 // BOXP-508: 応答待ち中に書いた次の発言を送信待ちに積み、現在の依頼が正常に終わってから FIFO で 1 件ずつ同じ会話へ送る。
 // 本文は通常この画面のメモリだけに持つ。認証切れの手動再読み込み時のみ sessionStorage に一時退避する。
 // 送り出した先頭は既存の「受理未確認の控え」（受付番号付き）へ移り、二重実行防止はその規則に従う。
@@ -5,7 +6,7 @@
 // 通常の発言としては送らず、必ずその通知の返信 API へ送る（別通知・進行中の承認へ結び付けない）。
 
 export const QUEUE_MAX_ITEMS = 5
-export const QUEUE_MAX_CHARS = 500
+export const QUEUE_MAX_CHARS = MESSAGE_LIMIT
 
 /** 通知への返信の文脈。value は BFF へ送る値そのもの（選択肢は記号、自由文は本文）。 */
 export type NoticeReply = {
@@ -97,10 +98,9 @@ export class MessageQueue {
   }
 
   /** 本文を末尾へ積む。空・長すぎ・上限超過では積まない（呼び出し側は入力欄の本文を消さない）。 */
-  add(raw: string, now: number): AddResult {
-    const text = raw.trim()
-    if (!text) return { ok: false, error: 'empty' }
-    if (text.length > QUEUE_MAX_CHARS) return { ok: false, error: 'too_long' }
+  add(text: string, now: number): AddResult {
+    if (!text.trim()) return { ok: false, error: 'empty' }
+    if (tooLong(text)) return { ok: false, error: 'too_long' }
     if (this.occupied >= QUEUE_MAX_ITEMS) return { ok: false, error: 'full' }
     const item = { id: ++this.seq, text, addedAt: now }
     this.items.push(item)
@@ -109,14 +109,14 @@ export class MessageQueue {
 
   /** 通知への返信を末尾へ積む。上限・文字数は通常の発言と共通。同じ通知への返信がすでに待機中なら積まない（連打・重複防止）。 */
   addNotice(raw: NoticeReply, now: number): AddResult {
-    const value = raw.kind === 'text' ? raw.value.trim() : raw.value
+    const value = raw.value
     if (!value.trim()) return { ok: false, error: 'empty' }
-    if (value.length > QUEUE_MAX_CHARS) return { ok: false, error: 'too_long' }
+    if (raw.kind === 'text' ? tooLong(value) : value.length > 500) return { ok: false, error: 'too_long' }
     if (this.noticeFor(raw.eventId)) return { ok: false, error: 'duplicate' }
     // 送信中の同じ通知への返信は、登録時の replyId で送られている最中。別の内容を積むと同じ replyId の既存返信として扱われ失われるため拒否する。
     if (this.inflight?.notice?.eventId === raw.eventId) return { ok: false, error: 'sending' }
     if (this.occupied >= QUEUE_MAX_ITEMS) return { ok: false, error: 'full' }
-    const notice = { ...raw, value }
+    const notice = { ...raw }
     const item = {
       id: ++this.seq,
       text: noticeText(notice),

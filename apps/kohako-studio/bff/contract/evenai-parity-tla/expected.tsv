@@ -1,0 +1,9 @@
+# 版	性質	結果（ok / violated）。TLC を動かす前に、仕様（custom-agent-spec.md「家と同じ権限（BOXP-1309）」決まり 5）から書いた。
+impl	OnlySeenTarget	ok
+impl	OneUsePerShow	ok
+show-at-start	OnlySeenTarget	violated
+show-at-start	OneUsePerShow	ok
+no-consume	OnlySeenTarget	violated
+no-consume	OneUsePerShow	violated
+no-read-guard	OnlySeenTarget	violated
+no-read-guard	OneUsePerShow	ok

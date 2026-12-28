@@ -13,7 +13,7 @@ import { generateKeyPairSync, sign } from 'node:crypto'
 import { createServer, type IncomingMessage } from 'node:http'
 import { createAuth } from './auth.js'
 import { createNotes } from './notes.js'
-import { createApp, instructions, ownerTaskInstructions, studioInstructions } from './app.js'
+import { createApp, homeInstructions, instructions, ownerTaskInstructions, studioInstructions } from './app.js'
 import { locationGuide } from './location-share.js'
 import type { createHermes } from './hermes.js'
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
@@ -900,7 +900,7 @@ it('returns cleaned replies and only valid views', async () => {
       expect(item.reply.views).toEqual(valid ? [{ kind: 'usage' }] : undefined)
     }
     // Studio（views 未指定）では view 形式を指示せず、本文もそのまま返す（ブロックを消して結果を失わない）。
-    expect(seen.at(-1)).toBe(instructions + locationGuide + reviewFollowup + ownerTaskInstructions)
+    expect(seen.at(-1)).toBe(homeInstructions)
     output = '返答\n```kohako-view\n{"kind":"usage"}\n```'
     await fetch(`${base}messages`, {
       method: 'POST',
@@ -1194,11 +1194,12 @@ it('resumes a notification reply after a BFF restart without executing it twice 
     expect(executions).toBe(1)
   } finally {
     await stop(s)
-    await rm(dir, { recursive: true, force: true })
+    // 止めた後にも通知の保存が残り、消す途中のフォルダーへ書くことがある（ENOTEMPTY）。その時は少し待って消し直す（BOXP-1492）。
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
   }
 })
 
-it('asks Hermes to register home-requested tickets only on owner text turns', async () => {
+it('asks Hermes to register home-requested tickets only in the owner conversation', async () => {
   const seen: string[] = [],
     hermes = {
       run: async (_i: string, _t: string, _s: string, ins: string) => {
@@ -1213,6 +1214,7 @@ it('asks Hermes to register home-requested tickets only on owner text turns', as
   expect(reviewFollowup).toContain('重複')
   expect(ownerTaskInstructions).toContain('ナビログ/停止中.md')
   expect(ownerTaskInstructions).toContain('自動では消えません')
+  expect(homeInstructions).toContain(reviewFollowup + ownerTaskInstructions)
   for (const principal of ['owner', 'verifier'] as const) {
     const server = createServer(createApp({ authenticate: async () => principal, hermes }))
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
@@ -1226,12 +1228,11 @@ it('asks Hermes to register home-requested tickets only on owner text turns', as
         })
       await post({ requestId: `${principal}-text-1`, kind: 'text', text: 'これを票にして', views: true })
       await new Promise((r) => setTimeout(r, 10))
-      expect(seen.at(-1)).toBe(
-        instructions + locationGuide + (principal === 'owner' ? reviewFollowup + ownerTaskInstructions : ''),
-      )
+      // BOXP-1416: 本人の家の会話は発言の種類によらず同じ固定文（中に登録の指示を含む）。検証用は今までどおり。
+      expect(seen.at(-1)).toBe(principal === 'owner' ? homeInstructions : instructions + locationGuide)
       await post({ requestId: `${principal}-touch-1`, kind: 'touch', touch: { zone: 'head', action: 'pat', count: 1 } })
       await new Promise((r) => setTimeout(r, 10))
-      expect(seen.at(-1)).toBe(instructions)
+      expect(seen.at(-1)).toBe(principal === 'owner' ? homeInstructions : instructions)
     } finally {
       server.closeAllConnections()
       await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -2057,5 +2058,101 @@ it('BOXP-1233: PDF は本人だけ読み取り口に渡す。検証用は固定�
     expect(calls).toEqual(['Projects/a.pdf'])
   } finally {
     server.close()
+  }
+})
+
+it('BOXP-1336 routes only explicit home microphone to Haas, and disables partials without Haas', async () => {
+  const fetcher = vi.fn(async () => new Response(JSON.stringify({ text: 'ok' }))) as unknown as typeof fetch
+  const server = createServer(
+    createApp({
+      authenticate: async () => 'owner',
+      hermes: {} as ReturnType<typeof createHermes>,
+      sttUrl: 'http://whisper',
+      haasUrl: 'http://haas',
+      fetch: fetcher,
+    }),
+  )
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/`
+    const post = (headers: Record<string, string>) =>
+      fetch(`${base}transcriptions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream', ...headers },
+        body: Buffer.alloc(32000),
+      })
+    expect((await post({ 'x-kohako-transcription-mode': 'home' })).status).toBe(200)
+    expect(vi.mocked(fetcher).mock.calls[0][0]).toBe('http://haas/v1/audio/transcriptions')
+    const form = vi.mocked(fetcher).mock.calls[0][1]?.body as FormData
+    expect([...form.keys()].sort()).toEqual(['file', 'response_format', 'transcript_mode'])
+    expect(form.get('transcript_mode')).toBe('verbatim')
+    expect(vi.mocked(fetcher).mock.calls[0][1]?.headers).toBeUndefined()
+    const wav = Buffer.from(await (form.get('file') as Blob).arrayBuffer())
+    expect(wav.byteLength).toBe(32044)
+    expect(wav.toString('ascii', 0, 4)).toBe('RIFF')
+    expect(wav.toString('ascii', 8, 12)).toBe('WAVE')
+    await post({})
+    expect(vi.mocked(fetcher).mock.calls[1][0]).toBe('http://whisper/inference')
+    await post({ 'x-kohako-transcription-mode': 'watch' })
+    expect(vi.mocked(fetcher).mock.calls[2][0]).toBe('http://whisper/inference')
+    expect((await post({ 'x-kohako-transcription-mode': 'watch', 'x-kohako-transcription-partial': '1' })).status).toBe(
+      503,
+    )
+    expect(vi.mocked(fetcher)).toHaveBeenCalledTimes(3)
+    expect((await post({ 'x-kohako-transcription-mode': 'home', 'x-kohako-transcription-partial': '1' })).status).toBe(
+      200,
+    )
+    expect(vi.mocked(fetcher).mock.calls[3][0]).toBe('http://haas/v1/audio/transcriptions')
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+it('BOXP-1336 refuses partial requests without Haas instead of loading Whisper', async () => {
+  const fetcher = vi.fn(async () => new Response(JSON.stringify({ text: 'ok' }))) as unknown as typeof fetch
+  const server = createServer(
+    createApp({
+      authenticate: async () => 'owner',
+      hermes: {} as ReturnType<typeof createHermes>,
+      sttUrl: 'http://whisper',
+      fetch: fetcher,
+    }),
+  )
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/kohako/api/v1/`
+    const headers = {
+      'content-type': 'application/octet-stream',
+      'x-kohako-transcription-mode': 'home',
+      'x-kohako-transcription-partial': '1',
+    }
+    expect((await fetch(`${base}transcriptions`, { method: 'POST', headers, body: Buffer.alloc(32000) })).status).toBe(
+      503,
+    )
+    expect(fetcher).not.toHaveBeenCalled()
+    const { 'x-kohako-transcription-partial': _, ...finalHeaders } = headers
+    expect(
+      (await fetch(`${base}transcriptions`, { method: 'POST', headers: finalHeaders, body: Buffer.alloc(32000) }))
+        .status,
+    ).toBe(200)
+    expect(vi.mocked(fetcher).mock.calls[0][0]).toBe('http://whisper/inference')
+    const config = await (await fetch(`${base}conversation`)).json()
+    expect(config).toMatchObject({ homeCaptions: false, stt: 'whisper' })
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+it('BOXP-1336 restricts Haas to the internal service and keeps a Whisper fallback', async () => {
+  const { readConfig } = await import('./config.js')
+  const stt = { KOHAKO_STT_URL: 'http://whisper:8080' }
+  const haas = 'http://kohako-stt-haas.even-g2-lab.svc.cluster.local:8080'
+  expect(readConfig({}).haasUrl).toBeUndefined()
+  expect(readConfig({ ...stt, KOHAKO_HAAS_URL: haas }).haasUrl).toBe(haas)
+  expect(() => readConfig({ KOHAKO_HAAS_URL: haas })).toThrow('invalid Haas configuration')
+  for (const url of ['https://external.test', `${haas}/path`]) {
+    expect(() => readConfig({ ...stt, KOHAKO_HAAS_URL: url })).toThrow('invalid Haas configuration')
   }
 })

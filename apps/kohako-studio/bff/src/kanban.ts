@@ -198,9 +198,7 @@ export function parseKanbanTicket(id: string, text: string): KanbanTicket {
 }
 
 export type KanbanBoardResult =
-  | { state: 'ok'; fetchedAt: string; board: KanbanBoard }
-  | { state: 'disabled' }
-  | { state: 'unavailable' }
+  { state: 'ok'; fetchedAt: string; board: KanbanBoard } | { state: 'disabled' } | { state: 'unavailable' }
 export type KanbanTicketResult =
   | { state: 'ok'; fetchedAt: string; ticket: KanbanTicket }
   | { state: 'disabled' }

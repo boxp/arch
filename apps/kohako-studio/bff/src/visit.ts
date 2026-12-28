@@ -1,9 +1,9 @@
 export function isVisitText(text: string): boolean {
-  const value = text
-    .normalize('NFKC')
-    .trim()
-    .replace(/[。!]+$/u, '')
-    .trim()
+  // 長いログでも末尾の句読点だけを一度たどる。
+  const normalized = text.normalize('NFKC').trim()
+  let end = normalized.length
+  while (end && (normalized[end - 1] === '。' || normalized[end - 1] === '!')) end--
+  const value = normalized.slice(0, end).trimEnd()
   return [
     'プラグイン',
     'プラグインして',

@@ -1,23 +1,19 @@
 import { must } from './must.js'
 import { randomBytes } from 'node:crypto'
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isUtf8 } from 'node:buffer'
 import { atomic } from './storage.js'
 import {
   type AttachmentKind as Kind,
   classifyUpload,
-  OTHER_MAX_BYTES,
-  PDF_MAX_BYTES,
+  DOC_TEXT_MAX_BYTES,
+  FILE_MAX_BYTES,
   PDF_MAX_PAGES,
   type PartialReason,
   type PdfFacts,
   type ReadState,
-  TEXT_MAX_BYTES,
 } from './attachment-limits.js'
-/** 1 メッセージの画像合計（生バイト）。base64 化後も Hermes の要求上限 10MB に収まる値。 */
-export const ATTACHMENT_IMAGE_TOTAL = 5.5 * 1024 * 1024
-/** 1 メッセージの抽出テキスト合計（UTF-8 バイト）。枠・本文込みで Hermes の正規化テキスト上限 64KB に収まる値。1 件の上限も同じ。 */
-export const ATTACHMENT_TEXT_TOTAL = TEXT_MAX_BYTES
 /** PDF を開いて本文を読む時間の上限。30 MiB の PDF でも通常 1 秒未満（BOXP-677 実測）。nginx の応答待ち 60s より十分短くする。 */
 export const PDF_TIMEOUT_MS = 20000
 export type Attachment = {
@@ -36,9 +32,21 @@ export type Attachment = {
   /** PDF の総ページ数と、本文を読んだページ数。 */
   pages?: number
   pagesRead?: number
-  /** 保存領域で使うバイト数。PDF は本文だけを使うため原本を保存せず 0。古い保存分には無い（size と同じ）。 */
+  /** 保存領域で使うバイト数。PDF は抽出した本文だけを保存する。古い保存分には無い（size と同じ）。 */
   stored?: number
+  /** BOXP-1289: 文書（PDF・テキスト）の保持している本文の UTF-8 バイト数。本文は .bin に UTF-8 で保存する。 */
+  textBytes?: number
+  /** BOXP-1289 より前の保存分だけ: 抽出本文（48KB まで）をメタデータに持っていた。 */
   extractedText?: string
+}
+/** UTF-8 の継続バイト（10xxxxxx）。ここで切ると文字が割れる。 */
+const continuation = (b: number | undefined) => b !== undefined && (b & 0xc0) === 0x80
+/** 先頭 n バイト以内で、文字の途中で切らない長さ。 */
+export function utf8Prefix(buf: Buffer, n: number): number {
+  if (n >= buf.length) return buf.length
+  let end = Math.max(0, n)
+  while (end > 0 && continuation(buf[end])) end--
+  return end
 }
 export class AttachmentError extends Error {
   constructor(
@@ -52,11 +60,14 @@ const fail = (code: string, status: number): never => {
   throw new AttachmentError(code, status)
 }
 /**
- * PDF の本文を先頭 PDF_MAX_PAGES ページ、TEXT_MAX_BYTES を超えるまで読む。スクリプト・フォント読込・外部取得はしない。
+ * PDF の本文を先頭 PDF_MAX_PAGES ページ、DOC_TEXT_MAX_BYTES を超えるまで読む。スクリプト・フォント読込・外部取得はしない。
  * data の中身は pdfjs に渡したあと使わない（複製せずに渡し、30 MiB の PDF でメモリを二重に使わない）。
+ * BOXP-1289: 全ページ（2,000 ページまで）を読み、ページごとに pdfjs の資源を手放す。
  */
-async function readPdf(data: Buffer): Promise<{ facts: PdfFacts; text: string; pagesRead: number }> {
-  let text = '',
+async function readPdf(data: Buffer): Promise<{ facts: PdfFacts; text: Buffer; pagesRead: number }> {
+  const chunks: Buffer[] = []
+  let bytes = 0,
+    hasText = false,
     pagesRead = 0
   try {
     const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs')
@@ -75,10 +86,15 @@ async function readPdf(data: Buffer): Promise<{ facts: PdfFacts; text: string; p
           const pdf = await task.promise
           for (let i = 1; i <= Math.min(pdf.numPages, PDF_MAX_PAGES); i++) {
             const page = await pdf.getPage(i),
-              content = await page.getTextContent()
-            text += `${content.items.map((x) => ('str' in x ? x.str : '')).join(' ')}\n`
+              content = await page.getTextContent(),
+              line = `${content.items.map((x) => ('str' in x ? x.str : '')).join(' ')}\n`
+            page.cleanup()
+            if (line.trim()) hasText = true
+            const chunk = Buffer.from(line)
+            chunks.push(chunk)
+            bytes += chunk.length
             pagesRead = i
-            if (Buffer.byteLength(text) > TEXT_MAX_BYTES) break
+            if (bytes > DOC_TEXT_MAX_BYTES) break
           }
           return pdf.numPages
         })(),
@@ -87,8 +103,8 @@ async function readPdf(data: Buffer): Promise<{ facts: PdfFacts; text: string; p
         }),
       ])
       return {
-        facts: { status: 'ok', pages, textBytes: Buffer.byteLength(text), hasText: !!text.trim() },
-        text,
+        facts: { status: 'ok', pages, textBytes: bytes, hasText },
+        text: Buffer.concat(chunks, bytes),
         pagesRead,
       }
     } finally {
@@ -102,7 +118,7 @@ async function readPdf(data: Buffer): Promise<{ facts: PdfFacts; text: string; p
         : e && typeof e === 'object' && 'name' in e && e.name === 'PasswordException'
           ? 'encrypted'
           : 'unreadable'
-    return { facts: { status }, text: '', pagesRead }
+    return { facts: { status }, text: Buffer.alloc(0), pagesRead }
   }
 }
 class PdfTimeout extends Error {}
@@ -175,19 +191,41 @@ export function createAttachments(dir?: string, now = Date.now, quota = 200 * 10
         now() - meta.createdAt >= 86400000
       )
         return undefined
-      const data = folder ? await readFile(join(folder, `${id}.bin`)) : must(memory.get(id)).data
-      return { meta, data }
+      // BOXP-1289: 本体はここでは読まない（30 件 × 30 MiB をメモリへ載せない）。必要な範囲だけ readBytes で読む。
+      return { meta }
     } catch {
       return undefined
     }
   }
+  /** 保存した本体（画像は画像、文書は UTF-8 の本文）の [start, end) を読む。古い保存分の文書はメタデータの本文から。 */
+  async function readBytes(meta: Attachment, start = 0, end = Number.POSITIVE_INFINITY): Promise<Buffer> {
+    if (meta.kind !== 'image' && meta.extractedText !== undefined)
+      return Buffer.from(meta.extractedText).subarray(start, end)
+    if (!folder) return must(memory.get(meta.id)).data.subarray(start, end)
+    const file = await open(join(folder, `${meta.id}.bin`), 'r')
+    try {
+      const size = (await file.stat()).size,
+        from = Math.min(Math.max(0, start), size),
+        to = Math.min(end, size)
+      const buf = Buffer.alloc(Math.max(0, to - from))
+      let at = 0
+      while (at < buf.length) {
+        const { bytesRead } = await file.read(buf, at, buf.length - at, from + at)
+        if (!bytesRead) break
+        at += bytesRead
+      }
+      return buf.subarray(0, at)
+    } finally {
+      await file.close()
+    }
+  }
   async function upload(data: Buffer, claim: string, filename: string, principal: string, sessionKey: number) {
     const size = data.length
-    if (size > PDF_MAX_BYTES) fail('too_large', 413)
+    if (size > FILE_MAX_BYTES) fail('too_large', 413)
     const mime = claim.split(';')[0].trim().toLowerCase()
     let kind: Kind,
       detected: string,
-      extractedText: string | undefined,
+      text: Buffer | undefined,
       pdfFacts: PdfFacts | undefined,
       pagesRead = 0
     if (data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
@@ -206,21 +244,16 @@ export function createAttachments(dir?: string, now = Date.now, quota = 200 * 10
       kind = 'pdf'
       detected = 'application/pdf'
     } else {
-      // 未対応形式は PDF 上限 (30 MiB) 以下なら 415 を返す（モデルの limitOf unsupported = pdfMax）。
+      // 未対応形式は上限 (30 MiB) 以下なら 415 を返す（モデルの limitOf = fileMax）。
       if (!(mime.startsWith('text/') || /\.(txt|md|csv|json|log|yaml|yml|tsv)$/i.test(filename)))
         fail('unsupported_type', 415)
-      // テキストは復号より先にサイズを判定する（5 MiB 超のテキストを復号しない）。
-      if (size > OTHER_MAX_BYTES) fail('too_large', 413)
       if (data.includes(0)) fail('unsupported_type', 415)
-      try {
-        extractedText = new TextDecoder('utf-8', { fatal: true }).decode(data)
-      } catch {
-        return fail('unsupported_type', 415)
-      }
+      // UTF-8 として正しいかだけを確かめる（復号した文字列は持たない。本文はファイルのバイト列のまま保存する）。
+      if (!isUtf8(data)) fail('unsupported_type', 415)
+      text = data
       kind = 'text'
       detected = mime || 'text/plain'
     }
-    if (kind !== 'pdf' && size > OTHER_MAX_BYTES) fail('too_large', 413)
     if (
       (kind !== 'text' && mime !== detected) ||
       (kind === 'text' &&
@@ -233,27 +266,18 @@ export function createAttachments(dir?: string, now = Date.now, quota = 200 * 10
     if (kind === 'pdf') {
       const read = await readPdf(data)
       pdfFacts = read.facts
-      extractedText = read.text
+      text = read.text
       pagesRead = read.pagesRead
     }
     const outcome = classifyUpload(
       kind === 'pdf'
         ? { kind, size, ...(pdfFacts ? { pdf: pdfFacts } : {}) }
         : kind === 'text'
-          ? { kind, size, textBytes: Buffer.byteLength(extractedText ?? '') }
+          ? { kind, size, textBytes: text?.length ?? 0 }
           : { kind, size },
     )
     if (!outcome.ok) return fail(outcome.error, outcome.status)
-    if (extractedText && Buffer.byteLength(extractedText) > ATTACHMENT_TEXT_TOTAL) {
-      let low = 0,
-        high = extractedText.length
-      while (low < high) {
-        const mid = Math.ceil((low + high) / 2)
-        if (Buffer.byteLength(extractedText.slice(0, mid)) <= ATTACHMENT_TEXT_TOTAL) low = mid
-        else high = mid - 1
-      }
-      extractedText = extractedText.slice(0, low)
-    }
+    if (text && text.length > DOC_TEXT_MAX_BYTES) text = text.subarray(0, utf8Prefix(text, DOC_TEXT_MAX_BYTES))
     // biome-ignore lint/suspicious/noControlCharactersInRegex: 添付ファイル名の C0/C1 制御文字とパス区切りを置換して表示名を安全にする
     const displayName = filename.replace(/[\x00-\x1f\x7f-\x9f/\\]/g, '_').slice(0, 120) || 'file'
     const meta: Attachment = {
@@ -269,11 +293,11 @@ export function createAttachments(dir?: string, now = Date.now, quota = 200 * 10
       read: outcome.read,
       ...(outcome.reason ? { partialReason: outcome.reason } : {}),
       ...(pdfFacts?.status === 'ok' ? { pages: pdfFacts.pages, pagesRead } : {}),
-      stored: kind === 'pdf' ? 0 : size,
-      ...(extractedText !== undefined ? { extractedText } : {}),
+      ...(text ? { textBytes: text.length } : {}),
     }
-    // PDF は抽出した本文だけを Hermes へ渡すため、原本は保存しない（30 MiB の PDF で保存領域を使い切らない）。
-    const kept = kind === 'pdf' ? Buffer.alloc(0) : data
+    // PDF は原本を保存せず、抽出した本文（UTF-8）だけを保存する。テキストは原本がそのまま本文。
+    const kept = kind === 'pdf' ? (text ?? Buffer.alloc(0)) : data
+    meta.stored = kept.length
     const work = lock.then(async () => {
       await clean(kept.length)
       if (folder) {
@@ -287,5 +311,5 @@ export function createAttachments(dir?: string, now = Date.now, quota = 200 * 10
     return meta
   }
   lock = lock.then(() => clean()).catch(() => {})
-  return { upload, get, clean }
+  return { upload, get, readBytes, clean }
 }

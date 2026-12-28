@@ -1,6 +1,8 @@
 import { createFilesReader } from './files.js'
+import { createMediaReader } from './media.js'
 import { createPdfReader } from './pdf.js'
 import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
 import { readConfig } from './config.js'
 import { createJwksProvider } from './jwks.js'
 import { createAuth } from './auth.js'
@@ -12,6 +14,8 @@ import { createNoteChat } from './note-chat.js'
 import { createStatus } from './status.js'
 import { createPush } from './push.js'
 import { createDeviceTrial } from './device-trial.js'
+import { createPhoneRelay } from './phone-relay.js'
+import { createShutdown } from './shutdown.js'
 import { atomic, load } from './storage.js'
 import { join } from 'node:path'
 import { createNotifications } from './notifications.js'
@@ -22,10 +26,22 @@ import { createGateLedger, openLedger } from './gate-ledger.js'
 import { createAttachments } from './attachments.js'
 import { createTts } from './tts.js'
 import { createApp } from './app.js'
+import { createTalk } from './talk.js'
+import { createVrchatRoom } from './vrchat-room.js'
+import { createAvatarFiles } from './avatar-files.js'
+import { createVoiceLab, VOICE_G_SHA256 } from './voice-lab.js'
 import { createLocationStore, fileText } from './location-share.js'
 import { createBoardSummary, createG2Reference, createSharedContext } from './g2-context.js'
 const config = readConfig(process.env)
-const jwks = createJwksProvider({ url: `${config.team}/cdn-cgi/access/certs`, fetch, now: Date.now })
+const jwks = createJwksProvider({
+  url: `${config.team}/cdn-cgi/access/certs`,
+  fetch,
+  now: Date.now,
+  onError: (reason) => console.warn(`access keys refresh failed: ${reason}`),
+})
+// BOXP-1422: 控えの期限（10 分）が来る前に裏で取り直す。
+void jwks.maintain()
+setInterval(() => void jwks.maintain(), 10_000).unref()
 const authenticate = createAuth({
   jwks,
   issuer: config.team,
@@ -41,6 +57,8 @@ const authenticate = createAuth({
   g2Username: config.g2Username,
   g2Audience: config.g2Audience,
   evenaiUsername: config.evenaiUsername,
+  talkEnabled: config.talkStartAt !== undefined,
+  talkUsername: config.talkUsername,
   now: Date.now,
 })
 const hermes =
@@ -77,6 +95,15 @@ const deviceTrial =
         send: push.sendDevice,
       })
     : undefined
+// BOXP-1304: スマホ中継の依頼箱（保存先がある時だけ）。30 秒ごとの見回りで期限切れと「5 分で消す」を進める。
+const phoneRelayPath = config.dataDir ? join(config.dataDir, 'phone-relay.json') : undefined
+const phoneRelay = phoneRelayPath
+  ? await createPhoneRelay({
+      store: { load: () => load<unknown>(phoneRelayPath, undefined), save: (v) => atomic(phoneRelayPath, v) },
+      now: Date.now,
+      sweepMs: 30_000,
+    })
+  : undefined
 const geocode = createGeocoder({ fetcher: fetch })
 // BOXP-706: 家の会話（owner）にだけ渡す。検証用の会話には渡さない。
 const modelTrial =
@@ -129,6 +156,37 @@ await Promise.all([
   conversations?.evenai.restore(),
   ...[...(conversations?.verifierModels.values() ?? [])].map((c) => c.restore()),
 ])
+// BOXP-1326: 家のコハコが自分から話しかける試行。開始の設定が無くても、控えの 30 日削除と「話しかけないで」は続ける。
+const talkPath = config.dataDir ? join(config.dataDir, 'talk.json') : undefined
+const talk =
+  talkPath && conversations
+    ? await createTalk({
+        store: {
+          // 無ければ初回。読めない時は null（talk.ts が止まった状態から始める）。
+          load: () =>
+            readFile(talkPath, 'utf8').then(
+              (s) => {
+                try {
+                  return JSON.parse(s) as unknown
+                } catch {
+                  return null
+                }
+              },
+              (e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? undefined : null),
+            ),
+          save: (v) => atomic(talkPath, v),
+        },
+        now: Date.now,
+        startAt: config.talkStartAt,
+        source: conversations.owner.talkSource,
+        lastUse: () => Math.max(conversations.owner.lastUse, conversations.evenai.lastUse),
+        busy: () => conversations.owner.busy() || conversations.evenai.busy(),
+        notices: () =>
+          (notifications?.list().items ?? [])
+            .filter((i) => Date.now() - Date.parse(i.receivedAt) < 86_400_000)
+            .map((i) => `${i.title}\n${i.body}`),
+      })
+    : undefined
 // 会話が追っている依頼は会話が終了を確かめる。それ以外の台帳の行（結果不明・旧版から変換・通知返信）は台帳が裏で照会する。
 ledger?.track(
   ({ conv, requestId }) =>
@@ -174,9 +232,12 @@ const noteChat =
         }),
       }
     : undefined
+// BOXP-1403: VRChat の部屋の試用。何も保存しない（再起動で全部 OFF）。
+const vrchatRoom = createVrchatRoom({ port: config.vrchatOscPort, now: Date.now })
 const server = createServer(
   createApp({
     attachments: createAttachments(config.dataDir),
+    ...(config.hermesKey ? { attachmentReadKey: config.hermesKey, phoneRelayHermesKey: config.hermesKey } : {}),
     authenticate,
     g2Mode: config.g2Mode,
     g2Reference,
@@ -186,49 +247,69 @@ const server = createServer(
     push,
     notifications,
     deviceTrial,
+    phoneRelay,
+    phoneRelayAccess: {
+      jwks,
+      issuer: config.team,
+      audience: config.phoneRelayAudience,
+      clientId: config.phoneRelayClientId,
+    },
     telop: config.telopEnabled,
+    talk,
+    vrchatRoom,
     location,
     kanban: createKanban({ base: config.kanbanBase, fetch, now: Date.now }),
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
     notes,
     pdf: createPdfReader({ base: config.noteBase, fetch }),
+    media: createMediaReader({ base: config.noteBase, fetch }),
     files: createFilesReader({ base: config.noteBase, fetch }),
     noteChat,
+    // 試聴ページの保存領域が使えなくても、家の起動は止めない（ページは 404）。
+    voiceG: await createVoiceLab(config.dataDir, VOICE_G_SHA256, 'voice-g').catch((e: NodeJS.ErrnoException) => {
+      console.error(`kohako voice G disabled: ${e.code ?? e.name}`)
+      return undefined
+    }),
+    avatar: await createAvatarFiles(config.dataDir).catch((e: NodeJS.ErrnoException) => {
+      console.error(`kohako avatar files disabled: ${e.code ?? e.name}`)
+      return undefined
+    }),
+    voiceLab: await createVoiceLab(config.dataDir, config.voiceLabSha256).catch((e: NodeJS.ErrnoException) => {
+      console.error(`kohako voice lab disabled: ${e.code ?? e.name}`)
+      return undefined
+    }),
     status: createStatus({ fetch, now: Date.now, quotaUrl: config.quotaUrl, boardUrl: config.boardUrl }),
     sttUrl: config.sttUrl,
+    haasUrl: config.haasUrl,
     tts: config.ttsUrl
       ? createTts({ url: config.ttsUrl, fetcher: fetch, now: Date.now, concurrency: config.ttsConcurrency })
       : undefined,
   }),
 )
 server.listen(config.port, config.host)
-let closing = false
-const shutdown = () => {
-  if (closing) process.exit(0)
-  closing = true
-  console.log('kohako bff shutting down')
-  const timeout = setTimeout(() => {
-    server.closeAllConnections()
-    process.exit(0)
-  }, 20_000)
-  server.close(() => {
-    void (async () => {
-      await Promise.all([
-        deviceTrial?.flush(),
-        notifications?.flush(),
-        conversations?.owner.flush(),
-        conversations?.verifier.flush(),
-        // BOXP-1074: Even 専用の会話と台帳も保存を待ってから終える。
-        conversations?.evenai.flush(),
-        ...[...(conversations?.verifierModels.values() ?? [])].map((c) => c.flush()),
-        ledger?.flush(),
-      ])
-      await push?.flush()
-      clearTimeout(timeout)
-      process.exit(0)
-    })()
-  })
-  server.closeIdleConnections()
-}
+const shutdown = createShutdown({
+  server,
+  drain: () => {
+    console.log('kohako bff shutting down')
+    vrchatRoom.stop()
+    phoneRelay?.drain()
+  },
+  flush: [
+    () => deviceTrial?.flush(),
+    () => phoneRelay?.flush(),
+    () => talk?.flush(),
+    () => notifications?.flush(),
+    () => conversations?.owner.flush(),
+    () => conversations?.verifier.flush(),
+    // BOXP-1074: Even 専用の会話と台帳も保存を待ってから終える。
+    () => conversations?.evenai.flush(),
+    ...[...(conversations?.verifierModels.values() ?? [])].map((c) => () => c.flush()),
+    () => ledger?.flush(),
+  ],
+  // 保存の間に出た送信の控えまで書き出す。
+  flushLast: () => push?.flush(),
+  exit: () => process.exit(0),
+  onError: (message) => console.error(`kohako bff: ${message}`),
+})
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)

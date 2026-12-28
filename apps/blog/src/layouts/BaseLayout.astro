@@ -1,0 +1,55 @@
+---
+import '../styles/global.css';
+import { SITE_TITLE, SITE_DESCRIPTION, isStage } from '../lib/site';
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const { title, description = SITE_DESCRIPTION } = Astro.props;
+const pageTitle = title ? `${title} | ${SITE_TITLE}` : SITE_TITLE;
+const canonical = new URL(Astro.url.pathname, Astro.site);
+---
+
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href={canonical} />
+    <link rel="alternate" type="application/rss+xml" title={SITE_TITLE} href={new URL('/rss.xml', Astro.site)} />
+    <link rel="sitemap" href="/sitemap-index.xml" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    {isStage && <meta name="robots" content="noindex, nofollow" />}
+  </head>
+  <body class="min-h-screen bg-white text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100">
+    {
+      isStage && (
+        <div class="bg-amber-300 px-4 py-1 text-center text-sm font-medium text-amber-950" data-stage-banner>
+          非公開プレビュー（stage）: 下書きを含みます。この URL は共有しないでください。
+        </div>
+      )
+    }
+    <header class="mx-auto flex max-w-3xl items-center justify-between px-4 py-6">
+      <a href="/" class="text-lg font-bold tracking-tight">{SITE_TITLE}</a>
+      <nav class="flex gap-4 text-sm text-zinc-600 dark:text-zinc-400">
+        <a href="/tags/" class="hover:underline">タグ</a>
+        <a href="/search/" class="hover:underline">検索</a>
+        <a href="/rss.xml" class="hover:underline">RSS</a>
+      </nav>
+    </header>
+    <main class="mx-auto max-w-3xl px-4 pb-16">
+      <slot />
+    </main>
+    <footer class="mx-auto max-w-3xl px-4 py-8 text-sm text-zinc-500">
+      <a href="https://b0xp.io/" class="hover:underline">boxp</a>
+    </footer>
+  </body>
+</html>

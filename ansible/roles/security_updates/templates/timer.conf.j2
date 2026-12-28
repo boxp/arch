@@ -1,0 +1,7 @@
+# Managed by ansible role security_updates
+[Timer]
+OnCalendar=
+OnCalendar={{ security_updates_weekdays[security_updates_node] }} *-*-* {{ item.time }}:00 {{ security_updates_timezone }}
+RandomizedDelaySec=0
+# Never catch up after a power cut: all control planes would update at once.
+Persistent=false

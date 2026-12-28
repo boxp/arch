@@ -12,6 +12,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 EVENTS="${ROOT_DIR}/docker/codex-workspace/task-board/task_board_events.bb"
 export EVENTS
 bb "${ROOT_DIR}/tests/codex-workspace/task-board-reminder-test.bb"
+bb "${ROOT_DIR}/tests/codex-workspace/event-stop-model/replay.bb"
 SECRET="test-webhook-secret-$(date +%s)"
 # The two-phase digest claim has its own test; elsewhere the digest forms on the first tick.
 export CODEX_TASK_BOARD_EVENT_DIGEST_CLAIM_GRACE_SECONDS=0
@@ -330,7 +331,7 @@ test_home_inbox_copy_is_independent_of_telegram() {
   # An event older than the normal home window, whose "sent" receipt (after a quiet hold)
   # synced before its copy, keeps waiting and forwards the late copy instead of skipping.
   record "${CASE_VAULT}" "${CASE_STATE}" BOXP-908 r8 in-progress blocked blocked >/dev/null
-  old_event="$(grep -rl ':event-id "BOXP-908-r8-blocked"' "${CASE_STATE}/outbox" | grep -v '/home/' | head -1)"
+  old_event="$(grep -rl ':event-id "BOXP-908-r8-blocked"' "${CASE_STATE}/outbox" | grep -v '/outbox/home/' | head -1)"
   [[ -n "${old_event}" ]] || fail "BOXP-908 event file missing"
   sed -i -E "s/:created-at \"[^\"]+\"/:created-at \"$(date -u -d '-8 hours' +%Y-%m-%dT%H:%M:%SZ)\"/" "${old_event}"
   printf '{"event":"BOXP-908-r8-blocked","state":"sent"}' >"${CASE_VAULT}/Projects/task-board-events/delivery-receipts/BOXP-908-r8-blocked.md"

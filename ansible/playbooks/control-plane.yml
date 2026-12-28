@@ -95,18 +95,18 @@
     - role: kubernetes_components
       tags: [kubernetes, k8s-components]
       vars:
-        kubernetes_version: "1.37.2"
-        kubernetes_package_version: "1.37.2-1.1"
+        kubernetes_version: "1.37.4"
+        kubernetes_package_version: "1.37.4-1.1"
         crio_version: >-
           {{
             {
-              'shanghai-1': '1.37.4',
-              'shanghai-2': '1.37.4',
-              'shanghai-3': '1.37.4'
+              'shanghai-1': '1.37.5',
+              'shanghai-2': '1.37.5',
+              'shanghai-3': '1.37.5'
             }[node_name]
           }}
-        # BOXP-191 で全 CP に入れた deb revision (OBS v1.37, arm64)。baseline 比較で固定し downgrade はしない。
-        crio_package_version: "1.37.4-1.1"
+        # BOXP-1182 で全 CP に入れた deb revision (OBS v1.37, arm64)。baseline 比較で固定し downgrade はしない。
+        crio_package_version: "1.37.5-1.1"
         kubelet_cluster_dns: "{{ cluster_dns }}"
         kubelet_cluster_domain: "{{ cluster_domain }}"
         kubelet_node_ip: "{{ node_ip }}"
@@ -149,6 +149,13 @@
               'shanghai-3': '1792MiB'
             }[node_name]
           }}
+
+    # BOXP-839: Ubuntu security updates only, one control plane per weekday.
+    # Kernel and Armbian packages stay manual; no automatic reboot.
+    - role: security_updates
+      tags: [security-updates]
+      vars:
+        security_updates_live: "{{ not (chroot_build | default(false) | bool or ansible_facts.is_chroot | default(false) | bool) }}"
 
   post_tasks:
     # serial: 1 で次のノードへ進む前に、ハンドラ (Restart crio / Restart kubelet) を

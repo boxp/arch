@@ -138,7 +138,8 @@
 
 (defn flush-all-pending-review-findings! []
   (doseq [ticket-id (distinct (concat (keys (read-edn-safely (review-findings-pending-path) {}))
-                                      (keys @review-findings-memory-pending)))]
+                                      (keys @review-findings-memory-pending)))
+          :when (not (ticket-problem ticket-id))]
     (try (flush-pending-review-findings! ticket-id)
          (catch Exception e (log! (str "review findings: flush failed for " ticket-id ": " (sanitize-blocker-reason (.getMessage e))))))))
 
@@ -365,7 +366,7 @@
   ;; the one that was read.
   (doseq [[ticket r0] (with-recheck-lock read-rechecks)
           ;; BOXP-883: Waiting-lane records have their own sweep (`sweep-waits!`).
-          :when (and (not= :waiting (:lane r0)) (recheck-due? r0)
+          :when (and (not= :waiting (:lane r0)) (recheck-due? r0) (not (ticket-problem ticket))
                      (or (nil? @only-ticket) (= @only-ticket ticket)))]
     (try
       (with-ticket-lock-guard ticket
@@ -535,6 +536,8 @@
   [id]
   (if-not (fs/exists? (ticket-path id))
     :missing
+    ;; BOXP-1434 U5: an unreadable dependency is not known to be Done.
+    (when-readable :waiting (fn []
     (let [fm (ticket-frontmatter id)
           cards (board-cards-of id)
           card (when (= 1 (count cards)) (first cards))]
@@ -555,7 +558,7 @@
                         (or (nil? rev) (= (str/trim (str (:board_rev fm))) rev)))
                      (archived (vault) id))))
         :done
-        :else :waiting))))
+        :else :waiting))))))
 
 (defn wait-conditions-met? [r now]
   (and (if-let [at (wait-until r)] (not (.isAfter (java.time.Instant/parse at) now)) true)
@@ -760,41 +763,65 @@
   either still at the record's line (:original) or back on its line from
   before the reservation (`:from`), and at least one is back there: a sync
   that briefly restored the old line, not an Owner move (a new revision).
-  A record made before `:from` was kept (the reservations re-made on
-  2026-12-02) has no `:from`: there a side counts as back when its revision
-  was made before the record's own revision, since an Owner or helper move
-  always writes a newer one."
+  A side also counts as back when its revision was made before the record's
+  own revision, since an Owner or helper move always writes a newer one: a
+  record made before `:from` was kept (2026-12-02), or a sync that restored
+  a line older than `:from` (BOXP-1273 R6'', the BOXP-409 case; not In
+  Progress, which is a run started from the restored line)."
   [r card-side fm-side card fm]
   (let [older? (fn [rev] (let [t (rev-instant rev) t0 (rev-instant (:board-rev r))]
                            (boolean (and t t0 (.isBefore t t0)))))
         back? (fn [side status assignee rev]
-                (if (:from r)
-                  (= (get-in r [:from side]) [status assignee rev])
-                  (older? rev)))
+                (or (and (:from r) (= (get-in r [:from side]) [status assignee rev]))
+                    ;; A run started from the rolled-back line keeps its revision: a start, not a rollback.
+                    (and (older? rev) (or (nil? (:from r)) (not= "in-progress" status)))))
         sides [(or card-side (when (and card (back? :card (:status card) (attr-value (:line card) "assignee") (card-rev card))) :back))
                (or fm-side (when (and fm (back? :fm (:status fm) (:assignee fm) (:board_rev fm))) :back))]]
     (boolean (and (blocked-owner-only?) (= :pending (:state r))
                   (not (:reserve r)) (not (:blocking r)) (not (:cancel r)) (not (:revert r))
                   (every? #{:original :back} sides) (some #{:back} sides)))))
 
+(def wait-required-lanes ["Ready" "In Progress" "Waiting" "Blocked" "Done"])
+
+(defn missing-wait-lanes
+  "BOXP-1273 R6'' N1 (spec 16): the required lane headings `lines` lack. Such a
+  board is one a sync delivered half-written (2026-12-15 11:24:28Z); what it
+  shows, or does not show, of a card says nothing about the wait."
+  [lines]
+  (vec (remove #(section-range lines %) wait-required-lanes)))
+
 (defn sweep-wait-record!
   "Spec R3-R6 and R9 for one ticket's valid wait record. Called with the
   ticket guard and the recheck lock held, `r` re-read under them."
   [ticket r]
   (let [now (now)
+        ;; One read for the headings and the cards, so both speak of the same board.
+        lines (vec (read-lines (board-path)))
+        partial-board? (boolean (seq (missing-wait-lanes lines)))
         fm (when (fs/exists? (ticket-path ticket)) (ticket-frontmatter ticket))
-        cards (board-cards-of ticket)
+        cards (filter #(= ticket (:ticket-id %)) (parse-board-cards lines))
         card (when (= 1 (count cards)) (first cards))
         fm-side (when fm (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)))
         card-side (when card (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card)))
         pending? (= :pending (:state r))
         blocking (:blocking r)
         rolled-back? (and card fm (wait-rolled-back? r card-side fm-side card fm))
-        ;; R6': back on the record's line within the settle time: the watch is dropped.
-        r (if (and (:rollback-seen-at r) (= [:original :original] [card-side fm-side]))
-            (let [r (dissoc r :rollback-seen-at)] (write-rechecks! (assoc (read-rechecks) ticket r)) r)
-            r)
-        changed (cond (nil? fm) "票なし" (nil? card) "カードなし/重複"
+        ;; BOXP-1273 R6'' (spec 16): no card, or more than one, is not a move by the
+        ;; Owner or a helper (theirs leaves one card with a new revision). N2: the
+        ;; ticket still points at the record, so the record is kept without a limit.
+        ;; N3: nothing points at it any more (or the ticket file is gone while the
+        ;; card does not show a newer revision): superseded after the settle time.
+        card-lost? (and (nil? card) (some? fm-side))
+        unseen (cond (and (nil? card) (nil? fm-side)) (if fm "カードなし/重複" "票なし・カードなし/重複")
+                     (and (nil? fm) card
+                          (or card-side (wait-rolled-back? r card-side :original card nil))) "票なし")
+        ;; R6' / R6'': back within the settle time: the watch is dropped.
+        r (let [r' (cond-> r
+                     (and card fm (not partial-board?)) (dissoc :card-lost-at)
+                     (and card-side fm-side (not partial-board?)) (dissoc :rollback-seen-at))]
+            (when (not= r r') (write-rechecks! (assoc (read-rechecks) ticket r')))
+            r')
+        changed (cond (nil? fm) "票なし"
                       (nil? card-side) "カードのレーン/担当/rev"
                       (nil? fm-side) "票のレーン/担当/rev"
                       (and pending? blocking (not (every? #{:original :blocked} [card-side fm-side]))) "レーン/担当/rev"
@@ -848,6 +875,9 @@
                                             (when late (str "; 時刻条件からの超過=" late "分")))))
                   (put! (assoc r :state :fired :fired-at (now-str)))))]
     (cond
+      ;; BOXP-1273 R6'' N1 (spec 16): nothing is decided from a half-written board.
+      partial-board? nil
+
       ;; An interrupted `wait-cancel` (review P1): the cancellation was written
       ;; ahead on the record, so it is finished with the requested destination
       ;; before anything else (never fired, never handed to the orphan check).
@@ -864,14 +894,28 @@
       ;; the reservation is a sync rolling back, not an Owner change, until it
       ;; has stayed so for the settle time (R8's). The first sweep that sees it
       ;; starts the watch; the record is superseded only after the settle time.
-      rolled-back?
+      ;; BOXP-1273 R6'' N3 (spec 16) waits on the same watch.
+      (or rolled-back? unseen)
       (if-let [seen (some-> (:rollback-seen-at r) java.time.Instant/parse)]
         (when-not (.isBefore now (.plusSeconds seen (wait-orphan-settle-seconds)))
-          (put! (assoc r :state :superseded :reason "登録前の行のまま"))
-          (update-frontmatter! ticket {:wait_state "superseded"})
-          (let [note (str "待機記録 " (:id r) " は登録前の行へ戻ったまま settle を超えたため取消（自動再開しない）")]
-            (append-note-once! ticket note note)))
+          (put! (assoc r :state :superseded :reason (if unseen (str unseen "のまま") "登録前の行のまま")))
+          (log! (str "wait record " (:id r) " of " ticket " superseded after the settle time: " (or unseen "登録前の行")))
+          (when fm
+            (update-frontmatter! ticket {:wait_state "superseded"})
+            (let [note (str "待機記録 " (:id r) (if unseen (str " は" unseen "で票も記録を指さないまま") " は登録前の行へ戻ったまま")
+                            " settle を超えたため取消（自動再開しない）")]
+              (append-note-once! ticket note note))))
         (put! (assoc r :rollback-seen-at (str now))))
+
+      ;; BOXP-1273 R6'' N2 (spec 16): kept, never fired or handed over while the
+      ;; card is missing or duplicated; one Notes line once it lasts the settle time.
+      card-lost?
+      (if-let [seen (some-> (:card-lost-at r) java.time.Instant/parse)]
+        (when-not (.isBefore now (.plusSeconds seen (wait-orphan-settle-seconds)))
+          (append-note-once! ticket (str "待機記録 " (:id r) " を保持:")
+                             (str "待機記録 " (:id r) " を保持: 盤のカードが " (count cards)
+                                  " 枚（1 枚でない）のまま settle を超えた。記録は取り消さず、1 枚に戻るまで再開もしない（取り消すなら wait-cancel）")))
+        (put! (assoc r :card-lost-at (str now))))
 
       changed
       (do (put! (assoc r :state :superseded :reason changed))
@@ -1005,21 +1049,41 @@
          (gauge "codex_task_board_wait_generated_timestamp_seconds" "When this file was written.")
          "codex_task_board_wait_generated_timestamp_seconds " (.getEpochSecond now) "\n")))
 
+(declare unreadable-metrics-text)
 (defn write-wait-metrics!
   "Write `<root>/ai-ops/wait.prom` atomically. Never throws."
   []
   (try
     (write-lines! (fs/path (root) "ai-ops" "wait.prom")
-                  (str/split-lines (wait-metrics-text (with-recheck-lock read-rechecks) (now))))
+                  (str/split-lines (str (unreadable-metrics-text) (wait-metrics-text (with-recheck-lock read-rechecks) (now)))))
     (catch Exception e (log! (str "wait metrics write failed: " (.getMessage e))))))
 
+(declare sweep-waits*!)
+
+(def wait-lanes-missing
+  "The lane headings the last wait sweep found missing (logged on change only)."
+  (atom []))
+
 (defn sweep-waits!
-  "Every tick (not while draining): first the valid wait records (R3-R6, R9),
-  then Waiting cards without a record (R8). Locks: read the records under the
-  recheck lock, release it, then ticket guard -> recheck lock per ticket (R13)."
+  "Every tick (not while draining). BOXP-1273 R6'' N1 (spec 16): on a board
+  without every required lane heading nothing is decided, neither for the
+  records nor for the Waiting cards without one."
+  []
+  (let [missing (missing-wait-lanes (vec (read-lines (board-path))))
+        [before _] (reset-vals! wait-lanes-missing missing)]
+    (when (not= before missing)
+      (log! (if (seq missing)
+              (str "wait sweep skipped: the board has no heading for " (str/join ", " missing))
+              "wait sweep resumed: every required lane heading is back")))
+    (when (empty? missing) (sweep-waits*!))))
+
+(defn sweep-waits*!
+  "First the valid wait records (R3-R6, R9), then Waiting cards without a
+  record (R8). Locks: read the records under the recheck lock, release it,
+  then ticket guard -> recheck lock per ticket (R13)."
   []
   (doseq [[ticket r0] (with-recheck-lock read-rechecks)
-          :when (and (wait-valid? r0) (or (nil? @only-ticket) (= @only-ticket ticket)))]
+          :when (and (wait-valid? r0) (or (nil? @only-ticket) (= @only-ticket ticket)) (not (ticket-problem ticket)))]
     (try
       (with-ticket-lock-guard ticket
         (fn []
@@ -1035,7 +1099,7 @@
                      (map :ticket-id) distinct
                      (filter #(or (nil? @only-ticket) (= @only-ticket %))))]
     (swap! waiting-orphans select-keys waiting)
-    (doseq [ticket waiting]
+    (doseq [ticket waiting :when (not (ticket-problem ticket))]
       (try
         (with-ticket-lock-guard ticket #(sweep-waiting-orphan! ticket))
         (catch Exception e
@@ -1352,7 +1416,7 @@
             ;; started, e.g. on another replica) is closed as run-started; the lane
             ;; read here only skips, it never decides a request (spec 15).
             :when (and (#{"ready" "blocked" "waiting" "in-progress"} status) (or (nil? @only-ticket) (= @only-ticket ticket-id))
-                       (fs/exists? (ticket-path ticket-id)))]
+                       (fs/exists? (ticket-path ticket-id)) (not (ticket-problem ticket-id)))]
       (try
         (apply-wait-request! ticket-id status)
         ;; One broken ticket must not stop the tick; the request stays pending
@@ -1483,7 +1547,7 @@
   (let [db (with-recheck-lock read-rechecks)
         cards (parse-board-cards (vec (read-lines (board-path))))
         by-ticket (group-by :ticket-id cards)
-        fm-of #(when (fs/exists? (ticket-path %)) (ticket-frontmatter %))]
+        fm-of (fn [id] (when (fs/exists? (ticket-path id)) (when-readable nil #(ticket-frontmatter id))))]
     (vec (concat
           (for [{:keys [ticket-id status]} cards
                 :when (= "waiting" status)
@@ -1844,39 +1908,32 @@
           (or (nil? allowed) (contains? allowed assignee))))))
 
 (defn handoff-owner-rules
-  "H4 from Conditions: {:forbid? :narrow :unreadable?}. `引き継ぎ不可` in a
-  【制約】/【承認】/【要確認】 forbids; a 【制約】/【要確認】 `引き継ぎ先: <name>` narrows to
-  that name (any source: it can only narrow). An unreadable, hand-written or
-  rewritten line that mentions 引き継ぎ refuses (fail-closed). The Owner's
-  approved targets are `handoff-basis`."
+  "H4 from Conditions: {:forbid? :narrow :unreadable?}. `引き継ぎ不可` in any line in
+  force forbids; `引き継ぎ先: <name>` in a line that is not an approval in force narrows to
+  that name (any source, also written by hand: it can only narrow). Another line that is
+  not in item form and mentions 引き継ぎ refuses (fail-closed). A limit a direct edit
+  removed is kept to until the Owner path cancels it (Projects/task-board-conditions
+  rule 8). The Owner's approved targets are `handoff-basis`."
   [text]
   (if-not @todo-module-loaded?
     {:forbid? false :narrow [] :unreadable? (boolean (re-find #"引き継ぎ" (or text "")))}
-    (let [parse (resolve 'task-board-todos/parse-conditions)
-          problems (resolve 'task-board-todos/condition-problems)
-          seal-problems (resolve 'task-board-todos/seal-problems)
-          sealed (resolve 'task-board-todos/sealed)
-          conditions (parse text)
-          sealp (when (sealed text) (seal-problems text conditions))
-          bad (set (map #(first (str/split % #":" 2))
-                        (concat (problems conditions) sealp)))
-          ;; A sealed item removed or rewritten by hand: its sealed text is
-          ;; only a hash, so it may have been 引き継ぎ不可 / 引き継ぎ先 (codex
-          ;; review of arch#16000). Fail-closed for any such item.
-          hand-edited? (some #(re-find #":(removed|changed)-outside-commands$" %) sealp)
-          about? #(re-find #"引き継ぎ" (str (:line %) " " (:text %)))
-          live (remove #(or (contains? bad (:id %)) (#{:cancelled :invalid} (:kind %))) conditions)]
-      {:forbid? (boolean (some #(and (#{:constraint :approval :unconfirmed} (:kind %))
-                                     (re-find #"引き継ぎ不可" (:text %)))
-                               live))
-       :narrow (vec (distinct (for [c live
-                                    :when (#{:constraint :unconfirmed} (:kind c))
-                                    :let [[_ t] (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (:text c))]
-                                    :when t]
-                                t)))
-       :unreadable? (boolean (or hand-edited?
-                                 (some #(and (or (contains? bad (:id %)) (= :invalid (:kind %))) (about? %))
-                                       conditions)))})))
+    (let [in-force? (resolve 'task-board-todos/approval-in-force?)
+          words #(str (:text %) " " (str/join " " (:children %)))
+          standing (remove #(= :cancelled (:kind %)) ((resolve 'task-board-todos/parse-conditions) text))
+          lifted ((resolve 'task-board-todos/lifted-limits) text)
+          limits (concat standing (filter :text lifted))
+          target #(second (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (words %)))
+          forbids? #(re-find #"引き継ぎ不可" (words %))]
+      {:forbid? (boolean (some forbids? limits))
+       :narrow (vec (distinct (keep #(when-not (and (= :approval (:kind %))
+                                                    ;; An approval that was changed or removed is no limit.
+                                                    (or (in-force? text %) (not-any? #{%} standing)))
+                                       (target %))
+                                    limits)))
+       :unreadable? (boolean (or (some #(nil? (:text %)) lifted)
+                                 (some #(and (= :plain (:kind %)) (re-find #"引き継ぎ" (words %))
+                                             (not (forbids? %)) (not (target %)))
+                                       limits)))})))
 
 ;; BOXP-950 (spec 「遷移記録の一本化」 T1): one transition record per ticket
 ;; under the runner root (a worker process cannot write there) holds the start

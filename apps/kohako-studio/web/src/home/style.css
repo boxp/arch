@@ -172,9 +172,9 @@ body[data-scene="relax"] .bubble:has(#notice-actions:not([hidden])),body[data-sc
 #inbox-list>.inbox-row{flex:0 0 auto;height:auto}
 .md{white-space:normal;overflow-wrap:anywhere}.md p,.md ul,.md ol,.md pre,.md blockquote{margin:.3em 0}.md ul,.md ol{padding-left:1.4em}.md pre{overflow-x:auto;white-space:pre;max-width:100%}.md code{font-family:monospace}.md a{overflow-wrap:anywhere}.md h3,.md h4,.md h5,.md h6{font-size:1em;margin:.4em 0;font-weight:700}
 
-.bar{flex-wrap:wrap}.attachment-chips{flex-basis:100%;display:flex;gap:4px;flex-wrap:wrap}.attachment-chips:empty{display:none}.attachment-chips span{background:#eee4f7;border-radius:8px;padding:4px;font-size:12px}.attachment-chips button{padding:2px 5px;margin-left:4px}
+.bar{flex-wrap:wrap}.attachment-chips{flex-basis:100%;display:flex;gap:4px;flex-wrap:wrap;max-height:8rem;overflow-y:auto}.attachment-chips:empty{display:none}.attachment-chips span{overflow-wrap:anywhere;background:#eee4f7;border-radius:8px;padding:4px;font-size:12px}.attachment-chips button{padding:2px 5px;margin-left:4px}
 .dictation-note{flex-basis:100%;font-size:.8rem;display:flex;flex-wrap:wrap;gap:2px 8px;align-items:baseline}.dictation-note[hidden]{display:none}.bar button[hidden]{display:none}
-.attachment-note{flex-basis:100%;margin:0;white-space:pre-line;font-size:.85rem;line-height:1.4;background:#fff4f4;border:1px solid #e3a0aa;border-radius:8px;padding:4px 8px;color:#7a1f2b}.attachment-note[data-tone="warn"]{background:#fff8e6;border-color:#e6c27a;color:#6b4a00}.attachment-note[hidden]{display:none}
+.attachment-note{max-height:8rem;overflow-y:auto;overflow-wrap:anywhere;flex-basis:100%;margin:0;white-space:pre-line;font-size:.85rem;line-height:1.4;background:#fff4f4;border:1px solid #e3a0aa;border-radius:8px;padding:4px 8px;color:#7a1f2b}.attachment-note[data-tone="warn"]{background:#fff8e6;border-color:#e6c27a;color:#6b4a00}.attachment-note[hidden]{display:none}
 .bar.dictating #attach,.bar.dictating #send{display:none}#record{min-width:44px;white-space:nowrap}
 /* BOXP-648 TD-02: 位置の共有状態は入力欄横の小さなボタンにまとめ、詳しい理由は押したときだけ出す（会話・入力欄を圧迫しない）。 */
 .location-chip{padding:0 10px;font-size:.8125rem;white-space:nowrap;font-variant-numeric:tabular-nums}.location-chip.warn{background:#fff6e5;color:#8a4b00;border-color:#e3b25c}.location-note[hidden]{display:none}
@@ -290,6 +290,8 @@ body[data-shape="pc"] .status-row{grid-area:row;gap:8px}body[data-shape="pc"] .s
 body[data-shape="pc"] .status-widget:not(.is-stale) .status-tag{display:none}body[data-shape="pc"] .status-widget.is-stale{grid-template-areas:"row tag" "row minis" "chips minis"}body[data-shape="pc"] .status-widget.is-stale .status-tag{grid-area:tag;margin-bottom:2px}body[data-shape="pc"] .gauge-ring{width:52px;height:52px}body[data-shape="pc"] .gauge-value{font-size:.8125rem}body[data-shape="pc"] .task-total{font-size:1.5rem}
 body[data-shape="pc"] .status-panel,body[data-shape="pc"][data-scene="show"] .status-panel{top:auto;bottom:0;left:auto;right:0;width:min(400px,100%)}
 body[data-shape="pc"][data-scene="show"] .bubble{left:22%;width:28%}
+/* BOXP-1415: 枠の帯と状態の文字が増えても、左の吹き出し（右端 50%）に掛からない幅に抑える。 */
+body[data-shape="pc"][data-scene="show"] .status-anchor{max-width:47%}
 body[data-shape="pc"]:not([data-scene="relax"]) .bubble{max-height:calc(95cqh - var(--status-h,0px) - 14px)}
 body[data-shape="pc"][data-scene="show"] .cards{max-height:calc(95cqh - var(--status-h,0px) - 14px)}
 }
@@ -306,3 +308,25 @@ body[data-shape="portrait"][data-message="0"]:not([data-kbd="1"]):has(.bubble[da
 .home-link+.note-alt{color:var(--purple)}
 /* ノートは紙の印（角を折った紙） */
 .home-link.home-note::before{border-radius:2px;background:linear-gradient(225deg,currentColor 0 22%,transparent 22%),linear-gradient(transparent 45%,currentColor 45% 52%,transparent 52% 68%,currentColor 68% 75%,transparent 75%)}
+.phone-relay-list{list-style:none;margin:8px 0 0;padding:0}.phone-relay-list li{border-top:1px solid #ddd;padding:6px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center}.phone-relay input[type=text]{flex:1;min-width:10em}
+
+/* フォーカス時の自動拡大を避ける。盤など各パネルの小さい文字指定より優先する。 */
+@media (pointer: coarse){
+  textarea,input[type=text],input[type=search],input:not([type]){font-size:max(16px,1em) !important}
+}
+
+.dictation-caption {
+  width: 100%;
+  overflow: hidden;
+  line-height: 1.5;
+  max-height: 3em;
+  overflow-wrap: anywhere;
+}
+.dictation-caption[hidden] { display: none; }
+/* BOXP-1364: 動画の姿。ふれあいは下の #rig がそのまま受けるので、見た目だけ消して当たり判定は残す。 */
+/* 余白の違いを直し、頭の上端・足元・中心を今の姿とそろえる。 */
+.video-avatar{position:absolute;z-index:1;left:calc(50% - 1.3cqh);bottom:-2.7cqh;height:108.9cqh;width:auto;max-width:none;transform:translateX(-50%);pointer-events:none;visibility:hidden}
+#video-avatar-fade{opacity:0}
+.character[data-frame="upper"] .video-avatar{left:calc(50% - 2.4cqh);bottom:auto;top:-13.3cqh;height:201cqh}
+.character[data-avatar="video"] .video-avatar{visibility:visible}
+.character[data-avatar="video"] > #rig,.character[data-avatar="video"] > #face{opacity:0}

@@ -371,6 +371,19 @@
         (is (= 2 (:used (gate-budget-status {:failures (merge (fail 1 "T" "p1") (fail 1 "U" "p1") (fail 1 "T" "p2"))} :pr "p1"))))))))
 
 ;; ---------------------------------------------------------------------------
+;; BOXP-1448: remaining work is handed to an assignee (vault Projects/task-board-follow-up/spec.md)
+
+(deftest lane-contract-hands-remaining-work-to-an-assignee
+  (let [p (lane-contract)]
+    (is (str/includes? p "create --follow-up") "F1")
+    (is (str/includes? p "--hold \"REASON\" (Backlog, boxp) only when") "F2")
+    (is (str/includes? p "--wait-for BOXP-N") "F7")
+    (is (str/includes? p "but no approval") "F8")
+    (is (str/includes? p "verified: true") "F10")
+    (is (str/includes? p "list each follow-up with its ticket, lane and assignee") "F11")
+    (is (str/includes? p "Do not move or assign tickets that were already in the Owner's Backlog"))))
+
+;; ---------------------------------------------------------------------------
 ;; BOXP-673: the standard order of work in the prompts
 
 (deftest spec-first-contract-states-the-order-and-the-exemption
@@ -518,6 +531,67 @@
              :fs-free-bytes 1 :fs-used-bytes 1 :scan-complete true :alert []}
           late (assoc e :scan-at "2026-11-29T18:00:00Z" :at "2026-11-29T18:10:00Z")]
       (is (= 1 (:records (criteria-trial-report [e late] w)))))))
+
+(deftest explicit-workspace-protection-precedes-all-cleanup
+  (is (= #{"BOXP-1179"} (workspace-protected-tickets nil)))
+  (is (= #{"BOXP-1179" "BOXP-42" "BOXP-3"}
+         (workspace-protected-tickets " BOXP-42,,BOXP-3 ,BOXP-42")))
+  (let [id "BOXP-1179" fallback (atom nil)]
+    (with-redefs [protected-workspaces (workspace-protected-tickets nil)
+                  board-card-entries (constantly [{:lane "Done"}])
+                  board-card-lanes (constantly ["Done"])
+                  ticket-frontmatter-or-nil (constantly {:status "done" :closed "2026-12-13"})
+                  outside-copy-active-run (constantly nil)
+                  lock-path (constantly "nonexistent-test-lock")]
+      (is (= {:eligible? false :reason "workspace-protected"}
+             (prune-ticket-status {:today-date (java.time.LocalDate/parse "2026-12-16") :retention-days 3} id)))
+      (is (= "workspace-protected" (generated-ticket-hold id)))
+      (is (= "workspace-protected" (outside-copy-ticket-hold id true)))
+      (is (= "workspace-protected" (outside-copy-ticket-hold id)))
+      (is (nil? (generated-ticket-hold "BOXP-11790")))
+      (is (nil? (try-reuse-repo-worktree! nil nil id "invalid" "boxp/arch" nil fallback)))
+      (is (= "workspace-protected" @fallback)))))
+
+(deftest shallow-bundle-prerequisite
+  (with-root [dir]
+    (let [co (fs/path dir "src")
+          restore (str (fs/path dir "restore"))
+          archive (fs/create-dirs (fs/path dir "archive"))
+          scratch (fs/create-dirs (fs/path dir "scratch"))
+          git (fn [& args]
+                (let [r (command-result (into ["git" "-C" (str co) "-c" "user.name=test"
+                                               "-c" "user.email=test@example.org" "-c" "commit.gpgsign=false"] args))]
+                  (when-not (zero? (:exit r)) (throw (ex-info "fixture git failed" r)))
+                  (str/trim (:out r))))]
+      (fs/create-dirs co)
+      (git "init" "-q" "-b" "main")
+      (git "config" "core.logAllRefUpdates" "false")
+      (git "remote" "add" "origin" "https://github.com/boxp/example.git")
+      (git "commit" "--allow-empty" "-qm" "base")
+      (let [base (git "rev-parse" "HEAD")]
+        (git "commit" "--allow-empty" "-qm" "main")
+        (let [main (git "rev-parse" "HEAD")]
+          (git "clone" "-q" "--no-local" "--bare" "--single-branch" "." restore)
+          (git "update-ref" "refs/remotes/origin/main" main)
+          (git "checkout" "-qB" "main" base)
+          (git "commit" "--allow-empty" "-qm" "local")
+          (spit (str (fs/path co ".git" "shallow")) (str main "\n"))
+          (spit (str (fs/path co "edit.txt")) "keep me")
+          (is (= main (git "rev-list" main)) "source cannot see the parent of main")
+          (with-redefs [github-default-branch (constantly "main")
+                        github-on-default-branch (fn [_ _ _ sha] (if (= main sha) :yes :unknown))]
+            (let [r (salvage-checkout! {:gh-cache (atom {})} (fs/real-path dir) co archive scratch 100000)]
+              (is (= (git "rev-parse" "HEAD") (get-in r [:checkout :head])) (str (:hold r)))
+              (is (= 1 (get-in r [:checkout :untracked-paths])))
+              (git "-C" restore "fetch" "-q" (str (fs/path archive "commits.bundle")) "refs/salvage/HEAD")
+              (is (= (git "rev-parse" "HEAD") (git "-C" restore "rev-parse" "FETCH_HEAD")))
+              (is (= [base] (salvage-bundle-prerequisites (fs/path archive "commits.bundle")))))
+            (testing "a second prerequisite outside main still blocks salvage"
+              (with-redefs [salvage-bundle-prerequisites (constantly [base (git "rev-parse" "HEAD")])]
+                (is (= "salvage-verify-failed bundle-prerequisite"
+                       (:hold (salvage-checkout! {:gh-cache (atom {})} (fs/real-path dir) co
+                                                 (fs/create-dirs (fs/path dir "other-archive"))
+                                                 (fs/create-dirs (fs/path dir "other-scratch")) 100000))))))))))))
 
 (let [{:keys [fail error]} (run-tests)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

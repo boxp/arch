@@ -12,6 +12,12 @@
 # exclude-paths: 置かれた版が依存の固定ではないディレクトリ (test fixture 等) を検査対象から外す。
 
 exceptions:
+  - path: apps/kohako-studio/{bff/src/voice-lab.ts,web/src/home/voice-g.ts}
+    match: '^export const VOICE_G_SHA256 = '
+    reason: BOXP-1348 で本人が試聴して採用した非公開の声の識別値。外部依存の更新対象ではない。
+    alternative: BFF への投入時と端末での合成前に採用版の SHA-256 と照合し、不一致なら拒否する。
+    review: 本人が声を選び直すとき、または専用の配信経路を撤去するとき。
+
   - path: ansible/{inventories,playbooks}/**
     match: '(kubernetes|crio)_package_version:'
     reason: >-
@@ -57,10 +63,28 @@ exceptions:
     alternative: Babashka 本体の版は babashka/babashka (github-releases) を Renovate が追う。組の更新はその build 票で行う。
     review: armv7 build の手順を変えるとき、または上流が armv7 を正式に配布したとき。
 
+  - path: .github/workflows/test-kohako-shopping-clerk.yml
+    match: '^\s*FIREFOX_SHA256: '
+    reason: 注文係の試験 (BOXP-1303) で取得する Firefox ESR tarball の sha256。版の行 (FIREFOX_VERSION の 153.8.0esr) は esr 付きのため検査の pin 候補にならず、checksum の持ち主として見つからない。
+    alternative: 同じファイルの FIREFOX_VERSION を firefox-esr (custom.firefox-esr) として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
+    review: 版の行が検査の pin 候補として認識されるようになったとき。
+
   - path: tests/codex-workspace/tla-notify-redelivery-model/run-tlc.sh
     match: '^JAR_SHA256='
     reason: tla-lock-model の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い。
     alternative: 同じ jar の版 (tests/codex-workspace/tla-lock-model/run-tlc.sh の URL) を tlaplus/tlaplus として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
+    review: この script が自分で jar を取得するようになったとき。
+
+  - path: tests/codex-workspace/tla-cron-recovery-model/run-tlc.sh
+    match: '^JAR_SHA256='
+    reason: tla-lock-model の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い。
+    alternative: 同じ jar の版 (tests/codex-workspace/tla-lock-model/run-tlc.sh の URL) を tlaplus/tlaplus として Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
+    review: この script が自分で jar を取得するようになったとき。
+
+  - path: apps/kohako-studio/bff/contract/evenai-parity-tla/run-tlc.sh
+    match: '^JAR_SHA256='
+    reason: evenai-confirm-tla の run-tlc.sh が取得した tla2tools.jar を共有して検証する checksum で、この script には URL (版) が無い (--fetch は evenai-confirm-tla に委ねる)。
+    alternative: 同じ jar の版 (apps/kohako-studio/bff/contract/evenai-confirm-tla/run-tlc.sh の URL) を Renovate が追い、その PR (自動 merge しない) でこの値も更新する。
     review: この script が自分で jar を取得するようになったとき。
 
   # 以下 BOXP-852 (codex review P1): 検査対象を拡張子の許可リストから全追跡ファイルに広げて見えた、依存ではない値。
@@ -116,15 +140,6 @@ exceptions:
       Unity Hub / unity-cli の新版検知は無い (Owner 選択で固定、BOXP-865)。
     review: Unity Hub 4.x が Xvfb で描画できると確認できたとき、または unity-cli が安定版の配布元を持ったとき。
 
-  - path: docker/vrchat-unity-gpu-trial/Dockerfile
-    match: '^ARG (VIRTUALGL_VERSION|VIRTUALGL_SHA256)='
-    reason: >-
-      BOXP-920 の golyat-3 内蔵 GPU 隔離試験だけで使う一時の検証用イメージ。試験で確かめた VirtualGL 3.1.5 の
-      公式 deb を sha256 で fail-closed に固定し、試験中に版を動かさない。試験が終われば Dockerfile ごと消す。
-    alternative: >-
-      不要 (本番の vrchat-unity イメージ・Deployment には入らない。base image は dockerfile manager が digest で追う)。
-    review: 隔離試験を本番の構成へ取り込むとき (そのときは github-releases の custom manager で追わせる)、または試験終了で削除するとき。
-
   - path: docker/vrchat-unity/rootfs/etc/xdg/openbox/menu.xml
     match: '(<\?xml version="1\.0"|xmlns="http://openbox\.org/3\.4/menu")'
     reason: XML 宣言の版と openbox menu の名前空間 URI。依存の固定ではない。
@@ -139,6 +154,12 @@ exceptions:
     alternative: 不要 (取得物は実行コードではなく、出典ホストと日付を golyat-4 で検査する)。
     review: フィードを差し替えるとき。
 
+  - path: docker/codex-workspace/kohako-cui/dist/kohako
+    match: '<svg version="1\.1" xmlns='
+    reason: 生成物に同梱した qrcode-generator が書き出す SVG の規格の版 (1.1)。依存の固定ではない。
+    alternative: 不要。同梱する npm の版は隣の package.json で Renovate が追う。
+    review: 不要。
+
   - path: tests/codex-workspace/kohako-telop-relay-test.bb
     match: 'xmlns:dc=\\"http://purl\.org/dc/elements/1\.1/'
     reason: 中継テストの RSS fixture にある Dublin Core 名前空間 URI (elements/1.1)。依存の固定ではない。
@@ -151,11 +172,30 @@ exceptions:
     alternative: 不要。
     review: 不要。
 
+  - path: apps/kohako-phone-relay/**/*.xml
+    match: '<\?xml version="1\.0"'
+    reason: Android の XML 宣言の版 (XML 1.0)。依存の固定ではない。
+    alternative: 不要。
+    review: 不要。
+
+  - path: apps/kohako-phone-relay/gradlew.bat
+    match: 'apache\.org/licenses/LICENSE-2\.0'
+    reason: Gradle が生成する wrapper スクリプトのライセンス表記 URL (Apache License 2.0)。依存の固定ではない。
+    alternative: 不要 (Gradle 本体の版は gradle-wrapper.properties の distributionUrl を Renovate の gradle-wrapper manager が追う)。
+    review: 不要。
+
 exclude-paths:
   - path: ansible/roles/*/molecule/**
     reason: molecule の試験シナリオが再現する版 (例 kube-apiserver v1.36.1、upgrade 前後の版)。本番に入る版の固定ではない。
     alternative: 本番の版は ansible/playbooks・ansible/inventories を Renovate が抽出している。
     review: molecule の版を本番と揃えて追う必要が出たとき。
+
+  - path: apps/kohako-studio/rig/**
+    reason: >-
+      kohako の rig 素材を作り直すための版ごとの入口 script (BOXP-1179 / BOXP-1222 等)。再現のため Docker image を
+      tag + digest で、画像演算の依存を版で、script の中 (docker run の引数) に固定している。上げると同じ出力を再現できなくなる。
+    alternative: 不要 (script は手動で動かすだけで、CI・定期実行・本番の image には入らない)。週次の Renovate coverage audit が見直し条件を確認する。
+    review: rig の script を CI や定期実行で動かすようになったとき。
 
   - path: docker/codex-workspace/task-board/harness-eval-tasks/**
     reason: harness 評価用の課題 fixture (example.invalid の架空 image)。依存ではない。
@@ -166,6 +206,11 @@ exclude-paths:
     reason: 監視漏れ検査そのもののテストで、検出させるための架空の版・commit・URL を書いている。
     alternative: 不要 (検査の動作はこのテストと CI の実抽出で確かめる)。
     review: テストを別の場所へ移すとき。
+
+  - path: tests/prepush-check/**
+    reason: push 前ローカル検証 (scripts/prepush-check) のテストで、一時リポジトリに書く架空の workflow の action と版。依存ではない。
+    alternative: 不要。
+    review: テストが実在の外部依存の版を固定して取得するようになったとき。
 
   - path: ansible/tests/**
     reason: ansible の upgrade 入力検査・GPU worker image 検査の unittest で、検査させるための版 (1.37.1、1.36.1 等) を書いている。本番に入る版ではない。

@@ -1,0 +1,23 @@
+// BOXP-1297: blog の Workers Static Assets 設定（Worker コード無し、assets だけ）。
+// 常に `--env stage` で配備する。トップレベルには route を置かないので、--env 無しの配備は hostname を取らない。
+// production（blog.b0xp.io）の env は公開 DNS・本番公開の承認まで置かない。
+{
+  "name": "boxp-blog",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
+  "env": {
+    // blog-stage.b0xp.io は Cloudflare Access で本人限定（terraform/cloudflare/b0xp.io/blog）。
+    "stage": {
+      "name": "boxp-blog-stage",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [{ "pattern": "blog-stage.b0xp.io/*", "zone_name": "b0xp.io" }]
+    }
+  }
+}

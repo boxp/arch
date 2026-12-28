@@ -20,7 +20,7 @@
       (with-redefs [with-ticket-lock-guard (fn [_ f] (f)) with-recheck-lock (fn [f] (f)) read-rechecks (fn [] @db) write-rechecks! #(reset! db %)
                     ticket-path (constantly "ticket") lock-path (constantly "lock") board-path (constantly "board")
                     fs/exists? (fn [p] (if (= "lock" (str p)) @locked true))
-                    ticket-frontmatter (fn [_] @fm) read-lines (constantly []) parse-board-cards (fn [_] [@card])
+                    ticket-frontmatter (fn [_] @fm) ticket-problem (constantly nil) read-lines (constantly []) parse-board-cards (fn [_] [@card])
                     move-card! (fn [& _] nil) update-frontmatter! (fn [_ values] (swap! fm merge values))
                     append-note! (fn [_ note] (swap! notes conj note)) new-rev (constantly "r2")
                     in-flight-futures (atom {})]
@@ -825,6 +825,119 @@
           (rollback!) (mins 1) (sweep-waits!)
           (check "BOXP-903 R6' flag off: the first sweep supersedes as before"
                  (and (= :superseded (:state (rec-of "BOXP-1"))) (nil? (:rollback-seen-at (rec-of "BOXP-1"))))))
+        (reset! clk t0)
+        ;; BOXP-1273 R6'' (spec 16, examples 1-7): a board that does not show the card is
+        ;; not an Owner move. Expected values from the spec; settle = R8's 10 minutes.
+        (doseq [flag [true false]]
+          (let [label (str "BOXP-1273 R6'' " (if flag "flag on" "flag off") " 例")
+                mins #(reset! clk (.plusSeconds t0 (* 60 %)))
+                board #(slurp (str (board-path)))
+                board! #(spit (str (board-path)) %)
+                drop-card! (fn [id] (board! (str/join "\n" (remove #(str/includes? % (str "[[Tickets/" id "|")) (str/split-lines (board))))))
+                state #(:state (rec-of %))
+                lane #(:status (card-of %))
+                reserve! #(wait-reserve! % {:until (hrs 1) :assignee "claude-opus" :by "t"})
+                one! (fn [] (setup! true [["BOXP-1" "blocked" "boxp" "r0"]]) (reserve! "BOXP-1"))]
+            (with-redefs [blocked-owner-only? (constantly flag)]
+              ;; 1: the 2026-12-15 case, a board with `## Ready` only.
+              (setup! true [["BOXP-1" "blocked" "boxp" "r0"] ["BOXP-2" "blocked" "boxp" "s0"]])
+              (reserve! "BOXP-1") (reserve! "BOXP-2")
+              (let [full (board)]
+                (board! "# Task Board\n\n## Ready\n") (mins 1) (sweep-waits!)
+                (check (str label "1: a board without the lane headings leaves every record as it was")
+                       (and (= [:pending :pending] (map state ["BOXP-1" "BOXP-2"]))
+                            (every? #(nil? (some (rec-of %) [:card-lost-at :rollback-seen-at])) ["BOXP-1" "BOXP-2"])))
+                (board! full) (mins 2) (sweep-waits!) (mins 17) (sweep-waits!)
+                (check (str label "1: 15 minutes after the board is back both still wait")
+                       (and (= [:pending :pending] (map state ["BOXP-1" "BOXP-2"])) (= ["waiting" "waiting"] (map lane ["BOXP-1" "BOXP-2"]))
+                            (empty? @events)))
+                (mins 61) (sweep-waits!)
+                (check (str label "1: both resume once at their time")
+                       (and (= [:fired :fired] (map state ["BOXP-1" "BOXP-2"])) (= ["ready" "ready"] (map lane ["BOXP-1" "BOXP-2"])) (empty? @events))))
+              ;; 1, one heading only: the Waiting cards are read under the lane above it.
+              (one!)
+              (let [full (board)]
+                (board! (str/replace full "## Waiting\n" "")) (mins 1) (sweep-waits!) (mins 15) (sweep-waits!)
+                (check (str label "1: only the Waiting heading missing, the record is not superseded") (= :pending (state "BOXP-1")))
+                (board! full) (sweep-waits!)
+                (check (str label "1: and still points at its card") (wait-armed? (rec-of "BOXP-1") (card-of "BOXP-1") (ticket-frontmatter "BOXP-1"))))
+              ;; A Waiting card without a record is not looked at on such a board either (R8).
+              (setup! true [["BOXP-3" "waiting" "claude-opus" "c0"]])
+              (sweep-waits!) (mins 11)
+              (let [full (board)]
+                (board! (str/replace full "## Done" "")) (sweep-waits!)
+                (check (str label "1: no orphan is moved on a board without a heading") (= "waiting" (lane "BOXP-3")))
+                (board! full) (sweep-waits!)
+                (check (str label "1: the orphan leaves Waiting once the headings are back") (= (if flag "ready" "blocked") (lane "BOXP-3"))))
+              ;; 2: every heading, no card, the ticket still Waiting.
+              (one!)
+              (let [full (board)]
+                (drop-card! "BOXP-1") (mins 1) (sweep-waits!) (mins 6) (sweep-waits!)
+                (check (str label "2: no Notes line within the settle time") (not (str/includes? (notes-of "BOXP-1") "を保持:")))
+                (mins 16) (sweep-waits!) (mins 61) (sweep-waits!) (mins 70) (sweep-waits!)
+                (check (str label "2: no card, ticket Waiting: kept past the settle time and its time condition, not fired")
+                       (and (= :pending (state "BOXP-1")) (= "waiting" (:status (ticket-frontmatter "BOXP-1"))) (empty? @events)))
+                (check (str label "2: one Notes line") (= 1 (count (re-seq #"を保持:" (notes-of "BOXP-1")))))
+                (board! full) (mins 71) (sweep-waits!) (sweep-waits!)
+                (check (str label "2: the card is back: resumed once")
+                       (and (= :fired (state "BOXP-1")) (= "ready" (lane "BOXP-1")) (nil? (:card-lost-at (rec-of "BOXP-1")))
+                            (= 1 (count (re-seq #"条件成立:" (notes-of "BOXP-1")))) (empty? @events))))
+              ;; 3: the same card twice.
+              (one!)
+              (let [full (board) line (:line (card-of "BOXP-1"))]
+                (board! (str/replace full line (str line "\n" line))) (mins 1) (sweep-waits!) (mins 62) (sweep-waits!)
+                (check (str label "3: a duplicated card keeps the record and does not fire")
+                       (and (= :pending (state "BOXP-1")) (= 2 (count (board-cards-of "BOXP-1")))))
+                (board! full) (mins 63) (sweep-waits!)
+                (check (str label "3: one card again: resumed") (and (= :fired (state "BOXP-1")) (= "ready" (lane "BOXP-1")))))
+              ;; 4: neither the card nor the ticket points at the record.
+              (one!)
+              (drop-card! "BOXP-1") (update-frontmatter! "BOXP-1" {:status "blocked" :assignee "boxp" :board_rev "other"})
+              (mins 1) (sweep-waits!) (mins 6) (sweep-waits!)
+              (check (str label "4: no card and another ticket line: pending after 5 minutes") (= :pending (state "BOXP-1")))
+              (mins 12) (sweep-waits!)
+              (check (str label "4: superseded after 11 minutes, no event") (and (= :superseded (state "BOXP-1")) (empty? @events)))
+              ;; 5: the ticket file only.
+              (one!)
+              (let [text (notes-of "BOXP-1")]
+                (fs/delete (ticket-path "BOXP-1")) (mins 1) (sweep-waits!) (mins 6) (sweep-waits!)
+                (spit (str (ticket-path "BOXP-1")) text) (sweep-waits!)
+                (check (str label "5: the ticket file back after 5 minutes: pending, watch dropped")
+                       (and (= :pending (state "BOXP-1")) (nil? (:rollback-seen-at (rec-of "BOXP-1")))))
+                (fs/delete (ticket-path "BOXP-1")) (mins 7) (sweep-waits!) (mins 18) (sweep-waits!)
+                (check (str label "5: no ticket file for 11 minutes: superseded") (= :superseded (state "BOXP-1"))))
+              ;; 7: an Owner/helper move is still superseded at once, also when the ticket file is gone.
+              (one!)
+              (let [newer (str (Long/toString (+ (System/currentTimeMillis) 60000) 36) "-cd34")]
+                (move-card! "BOXP-1" "ready" "claude-opus" newer) (update-frontmatter! "BOXP-1" {:status "ready" :board_rev newer})
+                (mins 1) (sweep-waits!)
+                (check (str label "7: a new revision supersedes at once") (= :superseded (state "BOXP-1")))
+                (one!) (move-card! "BOXP-1" "ready" "claude-opus" newer) (fs/delete (ticket-path "BOXP-1"))
+                (mins 1) (sweep-waits!)
+                (check (str label "7: a new revision without the ticket file supersedes at once") (= :superseded (state "BOXP-1")))))))
+        ;; 6 (R6' extended, flag on): the board line back on a line older than the one before the reservation.
+        (with-redefs [blocked-owner-only? (constantly true)]
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (let [r (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+                older (str (Long/toString (- (.toEpochMilli (rev-instant (:board-rev r))) 3600000) 36) "-353e")
+                full (slurp (str (board-path)))]
+            (move-card! "BOXP-1" "ready" "claude-opus" older)
+            (reset! clk (.plusSeconds t0 60)) (sweep-waits!) (reset! clk (.plusSeconds t0 360)) (sweep-waits!)
+            (check "BOXP-1273 R6'' 例6: a line older than the one before the reservation is a rollback, not a candidate"
+                   (and (:from (rec-of "BOXP-1")) (= :pending (:state (rec-of "BOXP-1"))) (not-any? #(= "BOXP-1" (:ticket-id %)) (candidate-cards))))
+            (spit (str (board-path)) full) (reset! clk (.plusSeconds t0 420)) (sweep-waits!)
+            (check "BOXP-1273 R6'' 例6: back within the settle time, still armed"
+                   (wait-armed? (rec-of "BOXP-1") (card-of "BOXP-1") (ticket-frontmatter "BOXP-1")))
+            (move-card! "BOXP-1" "ready" "claude-opus" older)
+            (reset! clk (.plusSeconds t0 480)) (sweep-waits!) (reset! clk (.plusSeconds t0 1140)) (sweep-waits!)
+            (check "BOXP-1273 R6'' 例6: 11 minutes on the older line supersedes" (= :superseded (:state (rec-of "BOXP-1")))))
+          (setup! true [["BOXP-1" "blocked" "boxp" "r0"]])
+          (let [r (wait-reserve! "BOXP-1" {:until (hrs 1) :assignee "claude-opus" :by "t"})
+                older (str (Long/toString (- (.toEpochMilli (rev-instant (:board-rev r))) 3600000) 36) "-353e")]
+            (move-card! "BOXP-1" "in-progress" "claude-opus" older)
+            (reset! clk (.plusSeconds t0 60)) (sweep-waits!)
+            (check "BOXP-1273 R6'' 例8: a run started from the older line is not a rollback: superseded at once"
+                   (= :superseded (:state (rec-of "BOXP-1"))))))
         (reset! clk t0)
         ;; R4/R9 interrupted (review P1): the hand-over to the Owner is resumed by the
         ;; next sweep wherever it stopped; one Blocked move, one note, one event.
@@ -1837,6 +1950,18 @@
                       (do (println (str "FAIL: " label " actual=" (pr-str actual))) (swap! failures conj label))))
           stage (fn [free inode] (with-redefs [disk-guard-measure (fn [] {:free-bytes free :free-inode-percent inode})]
                                    (select-keys (disk-guard) [:low? :soft? :relief-ok?])))]
+      (check "headroom normal" (capacity-headroom 25 8 16 4) {:level :normal :reserve 16 :remaining 9})
+      (check "headroom inclusive" (capacity-headroom 24 8 16 4) {:level :warning :reserve 16 :remaining 8})
+      (check "headroom negative" (capacity-headroom 15 8 16 4) {:level :warning :reserve 16 :remaining -1})
+      (check "headroom soft disabled" (capacity-headroom 17 8 0 4) {:level :normal :reserve 8 :remaining 9})
+      (check "headroom unknown" (:level (capacity-headroom nil 8 16 4)) :unknown)
+      (with-redefs [storage-headroom (constantly {:level :warning :reserve 16 :remaining 1})]
+        (let [prompt (workspace-prompt {})]
+          (check "run pressure advice" (str/includes? prompt "remaining-bytes=1") true)
+          (check "bundle check option" (str/includes? prompt "studio-bundle-check.mjs") true)
+          (check "pinned dependency" (str/includes? prompt "--depth=1 --no-tags --revision=") true)
+          (check "no clone during relief" (str/includes? (workspace-prompt {:capacity-relief true}) "--revision=") false)
+          (check "relief takes priority" (str/includes? (workspace-prompt {:capacity-relief true}) "studio-bundle-check") false)))
       (check "guard ok above soft" (stage (* 20 gib) 50) {:low? false :soft? false :relief-ok? false})
       (check "guard soft between" (stage (* 12 gib) 50) {:low? false :soft? true :relief-ok? false})
       (check "guard hard relief ok" (stage (* 6 gib) 50) {:low? true :soft? false :relief-ok? true})
@@ -1856,6 +1981,8 @@
                  {:start ["R"] :relief #{"R"} :waiting 1})
           (check "admit soft coder relief starts with checkout" (ids (disk-guard-admit [{:ticket-id "L"}] {:soft? true}))
                  {:start ["L"] :relief #{} :waiting 0})))
+      ;; BOXP-1439: early prunes are 10 minutes apart; forget the one of the case above.
+      (fs/delete-if-exists (fs/path (root) "start-guard.json"))
       (let [seen (atom []) pruned (atom false)]
         (with-redefs [candidate-cards (fn [] [{:ticket-id "TEST-RELIEF" :lane "Ready"} {:ticket-id "TEST-NORMAL" :lane "Ready"}])
                       recover-locks! (fn [] nil) draining? (fn [] false) sync-all! (fn [] nil)

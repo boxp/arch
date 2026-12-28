@@ -44,7 +44,14 @@ export function createVoicePlayer(deps: {
   createUrl(blob: Blob): string
   revokeUrl(url: string): void
   retryDelay?(): Promise<void>
-  mixer?: { enabled(): boolean; context(): Promise<AudioContext | null>; gain(): number }
+  mixer?: {
+    enabled(): boolean
+    context(): Promise<AudioContext | null>
+    gain(): number
+    tap?(node: AudioNode | null): void
+  }
+  /** BOXP-1320: 端末で合成する声。Blob を返す約束を返せばそれを使い、null なら BFF の合成へ送る。 */
+  synthesize?(text: string, signal: AbortSignal): Promise<Blob> | null
 }) {
   let generation = 0,
     controller = new AbortController(),
@@ -116,10 +123,13 @@ export function createVoicePlayer(deps: {
       let timedOut = false
       const timer = setTimeout(() => {
         timedOut = true
-        request.abort()
+        // 理由を付けて打ち切る（端末合成は終わらない Worker を捨てる目印にする。BOXP-1320）。
+        request.abort(Error('timeout'))
       }, VOICE_REQUEST_TIMEOUT_MS)
       signal.addEventListener('abort', stop, { once: true })
       try {
+        const local = deps.synthesize?.(sentence, request.signal)
+        if (local) return await local
         const r = await fetcher('/kohako/api/v1/tts', {
           method: 'POST',
           credentials: 'same-origin',
@@ -215,6 +225,10 @@ export function createVoicePlayer(deps: {
             gain.gain.value = must(deps.mixer).gain()
             source.connect(gain)
             gain.connect(ctx.destination)
+            // BOXP-1364: 口の動き用の分岐（音量の手前）。失敗しても音はそのまま鳴らす。
+            try {
+              deps.mixer?.tap?.(source)
+            } catch {}
             source.onended = () => {
               if (current !== generation) return
               clearNodes()
@@ -226,6 +240,7 @@ export function createVoicePlayer(deps: {
             events.onSentence(group.first, group.text, decoded.duration)
           })
         } else {
+          deps.mixer?.tap?.(null)
           url = deps.createUrl(result.blob)
           audio.src = url
           await new Promise<void>((resolve, reject) => {

@@ -1,3 +1,4 @@
+import { watchLength } from './message'
 import { must } from '../must'
 import { renderMarkdown } from './markdown'
 import { atBottom } from './scroll'
@@ -126,6 +127,8 @@ type Announcer = {
   announce: (
     item: Item,
     actions: {
+      draft: string
+      edit: (value: string) => void
       send: (kind: 'choice' | 'text', value: string) => Promise<boolean>
       open: () => void
       later: () => void
@@ -307,6 +310,11 @@ export function initInbox(
       announcer.announce(
         item,
         {
+          draft: drafts.get(item.eventId),
+          edit: (value) => {
+            drafts.set(item.eventId, value)
+            renderedKey = null
+          },
           send: async (kind, value) => {
             const ok = await send(item, kind, value, status)
             if (ok) release()
@@ -455,14 +463,15 @@ export function initInbox(
           }),
         )
       const input = document.createElement('textarea')
-      input.maxLength = 500
       input.placeholder = '返信を入力'
       input.value = drafts.get(i.eventId)
       input.addEventListener('input', () => drafts.set(i.eventId, input.value))
+      const length = watchLength(input)
       detail.append(
         input,
+        length.note,
         button('返信する', () => {
-          if (input.value.trim()) void sendReply('text', input.value)
+          if (length.check() && input.value.trim()) void sendReply('text', input.value)
         }),
       )
       if (focused) {

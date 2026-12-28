@@ -314,3 +314,43 @@ it.each([{ decodeFails: true }, { unavailable: true }, { enabled: false }])(
     expect(events.onEnd).toHaveBeenCalledOnce()
   },
 )
+
+it('BOXP-1364: 波形の分岐は音量の手前につなぎ、分岐に失敗しても音は鳴る', async () => {
+  const run = async (tap: (node: unknown) => void) => {
+    const links: string[] = []
+    const source = {
+      buffer: null,
+      onended: null,
+      connect: () => links.push('gain'),
+      disconnect() {},
+      start: () => links.push('start'),
+      stop() {},
+    }
+    const context = {
+      state: 'running',
+      destination: {},
+      decodeAudioData: async () => ({ duration: 1 }),
+      createBufferSource: () => source,
+      createGain: () => ({ gain: { value: 0 }, connect: () => links.push('out'), disconnect() {} }),
+    } as unknown as AudioContext
+    const audio = { pause() {}, removeAttribute() {}, load() {} } as unknown as HTMLAudioElement
+    const player = createVoicePlayer({
+      fetcher: (async () => new Response(new Blob(['x']))) as typeof fetch,
+      audio,
+      createUrl: () => '',
+      revokeUrl() {},
+      mixer: { enabled: () => true, context: async () => context, gain: () => 0.1, tap },
+    })
+    await new Promise<void>((resolve) =>
+      player.speak(['はい。'], { onSentence: () => resolve(), onEnd() {}, onError() {} }),
+    )
+    return { links, source }
+  }
+  const tapped: unknown[] = []
+  const a = await run((node) => tapped.push(node))
+  expect(tapped).toEqual([a.source])
+  const b = await run(() => {
+    throw Error('no analyser')
+  })
+  expect(b.links).toEqual(['gain', 'out', 'start'])
+})

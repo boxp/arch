@@ -147,8 +147,7 @@ export function noteChunks(text: string): Chunk[] {
 }
 
 export type BuildResult =
-  | { input: string; scope: 'full' | 'partial' | 'none'; section?: string; sectionHash?: string }
-  | { error: BuildError }
+  { input: string; scope: 'full' | 'partial' | 'none'; section?: string; sectionHash?: string } | { error: BuildError }
 type BuildError = 'input_too_large' | 'quote_mismatch' | 'scope_changed' | 'section_changed'
 
 export function buildNoteInput(o: {

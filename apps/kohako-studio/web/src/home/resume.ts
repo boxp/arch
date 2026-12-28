@@ -1,4 +1,6 @@
+import { tooLong } from './message'
 // 再読み込み後に進行中の依頼を追い直すための控え（会話本文は保存しない）。受理未確認の送信は重複防止のため本文ごとタブ内に控える。
+import { MAX_ATTACHMENTS } from './attachments'
 import type { Outgoing } from '../studio/model'
 export type Inflight = { requestId: string; expiresAt: number; accepted: boolean }
 const ID = /^[A-Za-z0-9-]{8,64}$/
@@ -23,7 +25,7 @@ export function parseUnconfirmed(raw: string | null): Outgoing | null {
     return v &&
       v.kind === 'text' &&
       typeof v.text === 'string' &&
-      v.text.length <= 500 &&
+      !tooLong(v.text) &&
       typeof v.requestId === 'string' &&
       ID.test(v.requestId) &&
       typeof v.expiresAt === 'number'
@@ -33,12 +35,12 @@ export function parseUnconfirmed(raw: string | null): Outgoing | null {
           requestId: v.requestId,
           expiresAt: v.expiresAt,
           ...(Array.isArray(v.attachments) &&
-          v.attachments.length <= 3 &&
+          v.attachments.length <= MAX_ATTACHMENTS &&
           v.attachments.every((x: unknown) => typeof x === 'string' && /^[a-f0-9]{32}$/.test(x))
             ? {
                 attachments: v.attachments,
                 attachmentNames: Array.isArray(v.attachmentNames)
-                  ? v.attachmentNames.filter((x: unknown) => typeof x === 'string').slice(0, 3)
+                  ? v.attachmentNames.filter((x: unknown) => typeof x === 'string').slice(0, MAX_ATTACHMENTS)
                   : [],
                 ...(v.watch === true ? { watch: true as const } : {}),
               }
@@ -55,4 +57,9 @@ export function pollVerdict(status: number, hasData: boolean): 'ok' | 'terminal'
   if (status === 401 || status === 403 || status === 404 || status === 410) return 'terminal'
   if (status === 408 || status === 429 || status >= 500) return 'retry'
   return 'terminal'
+}
+
+/** 表示名はタブ内の控えと履歴用。BFF は ID で名前を引けるので、表示名は送信しない。 */
+export function messageBody(payload: Outgoing): string {
+  return JSON.stringify({ ...payload, attachmentNames: undefined, views: true })
 }

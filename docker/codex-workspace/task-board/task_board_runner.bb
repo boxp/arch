@@ -25,6 +25,10 @@
                 "10-prune-loop.bb"
                 "11-self-tests.bb"
                 "12-shutdown-home.bb"
+                "13-resume-storage.bb"
+                "14-card-recovery.bb"
+                "15-unreadable-tickets.bb"
+                "16-start-guard.bb"
   ]]
     (load-file (str (fs/path dir part)))))
 ;; BOXP-1246: end of ordered runner parts.
@@ -156,6 +160,8 @@
                                                    :tickets tickets :limit limit}))
                            (catch clojure.lang.ExceptionInfo e
                              (if (= :wait-refused (:type (ex-data e))) (fail (.getMessage e)) (throw e)))))
+  ;; BOXP-1370: tickets without a card, read-only.
+  "card-audit" (do (when (seq (rest *command-line-args*)) (usage)) (prn (card-audit)))
   "recheck-list" (do (when (seq (rest *command-line-args*)) (usage)) (prn (with-recheck-lock read-rechecks)))
   "recheck-audit" (do (when (seq (rest *command-line-args*)) (usage)) (prn (recheck-audit)))
   "recheck-reserve" (let [args (vec (rest *command-line-args*)) ticket (first args)
