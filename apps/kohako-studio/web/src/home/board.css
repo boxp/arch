@@ -163,6 +163,7 @@ body.reduce-motion .board{animation:none}
 .md-table th{background:#f5f1fb;text-align:left}
 /* BOXP-1441: 図・動画・音声と Mermaid */
 .np-figure{margin:1.25em 0}
+.np-image-wait{min-height:45vh}
 .np-figure video{display:block;width:100%;max-height:65vh;background:#1c1626;border-radius:8px}.np-figure audio{display:block;width:100%}
 .np-figure video[hidden],.np-figure audio[hidden]{display:none}
 .np-figure figcaption{margin-top:.4em;font-size:.85em;line-height:1.6;color:var(--muted)}

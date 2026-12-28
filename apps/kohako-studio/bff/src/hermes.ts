@@ -1,3 +1,15 @@
+/** BOXP-1485: 資料の画像 1 枚の上限。会話・票の欄の vaultImage は 5 MiB のまま。 */
+export const NOTE_IMAGE_MAX_BYTES = 30 * 1024 * 1024
+export type NoteImage =
+  { state: 'ok'; mime: string; size: number; body: ReadableStream<Uint8Array> } | { state: 'not_found' | 'too_large' }
+const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+const vaultPathOk = (path: string) =>
+  path.length > 0 &&
+  path.length <= 1500 &&
+  !path.split('/').some((p) => !p || p.startsWith('.')) &&
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: vault 相対パスにバックスラッシュと C0 制御文字を含むものを拒否する
+  !/[\\\x00-\x1f]/.test(path)
+
 export type Approval = {
   requestId?: string
   generation?: number
@@ -488,14 +500,7 @@ export function createHermes({
       return result.data?.applied === true ? 'ok' : result.data?.applied === false ? 'ignored' : 'invalid'
     },
     async vaultImage(path: string): Promise<{ mime: string; data: Buffer } | undefined> {
-      if (
-        !path ||
-        path.length > 1500 ||
-        path.split('/').some((p) => !p || p.startsWith('.')) ||
-        // biome-ignore lint/suspicious/noControlCharactersInRegex: vault 相対パスにバックスラッシュと C0 制御文字を含むものを拒否する
-        /[\\\x00-\x1f]/.test(path)
-      )
-        return undefined
+      if (!vaultPathOk(path)) return undefined
       const result = await request(
         `/v1/kohako/vault-image?path=${encodeURIComponent(path)}`,
         { headers: auth },
@@ -506,7 +511,7 @@ export function createHermes({
       if (
         result.code ||
         typeof mime !== 'string' ||
-        !['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(mime) ||
+        !IMAGE_MIMES.includes(mime) ||
         typeof encoded !== 'string' ||
         !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)
       )
@@ -514,6 +519,34 @@ export function createHermes({
       const data = Buffer.from(encoded, 'base64')
       if (!data.length || data.length > 5 * 1024 * 1024) return undefined
       return { mime, data }
+    },
+    /**
+     * BOXP-1485: 資料（通常ノートのプレビュー）の画像。30 MiB まで、原本のバイト列を溜めずに渡す。
+     * 最初の応答だけ 10 秒で諦める。流れ始めた後は signal（本人が閉じた）だけで止める。仕様は note-preview-spec。
+     */
+    async noteImage(path: string, signal: AbortSignal): Promise<NoteImage> {
+      if (!vaultPathOk(path)) return { state: 'not_found' }
+      const controller = new AbortController(),
+        timer = setTimeout(() => controller.abort(), 10_000)
+      let response: Response
+      try {
+        response = await fetcher(`${url}/v1/kohako/vault-image?path=${encodeURIComponent(path)}&raw=1`, {
+          headers: auth,
+          redirect: 'error',
+          signal: AbortSignal.any([signal, controller.signal]),
+        })
+      } finally {
+        clearTimeout(timer)
+      }
+      const mime = response.headers.get('content-type') ?? '',
+        length = response.headers.get('content-length') ?? '',
+        size = /^\d{1,10}$/.test(length) ? Number(length) : 0
+      if (response.ok && response.body && IMAGE_MIMES.includes(mime) && size > 0 && size <= NOTE_IMAGE_MAX_BYTES)
+        return { state: 'ok', mime, size, body: response.body }
+      await response.body?.cancel()
+      if (response.status === 413 || (response.ok && size > NOTE_IMAGE_MAX_BYTES)) return { state: 'too_large' }
+      if (response.status >= 500) throw Error('upstream')
+      return { state: 'not_found' }
     },
     async stop(runId: string): Promise<'ok' | 'not_pending' | 'unknown'> {
       if (!/^[A-Za-z0-9_-]{1,128}$/.test(runId)) return 'not_pending'
