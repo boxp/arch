@@ -1,6 +1,6 @@
 #!/usr/bin/env bb
 ;; BOXP-1448: 委任済み作業の残課題の起票 (create --follow-up)。
-;; 期待値は vault Projects/task-board-follow-up/spec.md の例 E1〜E14 から取る。
+;; 期待値は vault Projects/task-board-follow-up/spec.md の例 E1〜E16 から取る。
 ;; boxp/dotfiles と boxp/arch で同じ内容。対象の helper は TASK_BOARD_HELPER_UNDER_TEST か、各リポジトリの既定。
 (ns follow-up-test
   (:require [babashka.fs :as fs]
@@ -159,6 +159,30 @@
       (is (zero? (:exit (call v true "create" "--follow-up" "--title" (str "t" n) "--summary" "s")))))
     (unchanged v #(follow v true))
     (is (zero? (:exit (follow v true "--hold" "多い")))))
+
+(deftest e15-e16-finished-follow-ups-do-not-hold-up-the-next-one
+  (let [v (new-vault)
+        child! (fn [n status hold?]
+                 (write-ticket! v (str "BOXP-" n) status "claude-opus"
+                                :fm (str "follow_up_of: BOXP-10\nfollow_up_key: k" n "\n" (when hold? "follow_up_hold: true\n"))))]
+    (doseq [[n status] [[21 "ready"] [22 "in-progress"] [23 "waiting"] [24 "blocked"] [25 "backlog"]]] (child! n status false))
+    (testing "five unfinished ones, whatever lane they are in"
+      (unchanged v #(follow v true)))
+    (testing "one of them finished"
+      (child! 22 "done" false)
+      (let [r (follow v true)]
+        (is (= ["Ready" "claude-opus" true] ((juxt :lane :assignee :verified) (:json r)))))))
+  (let [v (new-vault)
+        child! (fn [n hold?]
+                 (write-ticket! v (str "BOXP-" n) "done" "boxp"
+                                :fm (str "follow_up_of: BOXP-10\nfollow_up_key: k" n "\n" (when hold? "follow_up_hold: true\n"))))]
+    (doseq [n (range 21 40)] (child! n false))
+    (child! 40 true)
+    (testing "the 20th is still made: held ones are not counted"
+      (is (= "Ready" (:lane (:json (follow v true))))))
+    (testing "20 in total, all finished or not"
+      (unchanged v #(call v true "create" "--follow-up" "--title" "21 件目" "--summary" "s"))
+      (is (zero? (:exit (call v true "create" "--follow-up" "--title" "21 件目" "--summary" "s" "--hold" "多い")))))))
   (let [v (new-vault)]
     (write-ticket! v "BOXP-10" "in-progress" "claude-opus" :fm "follow_up_of: BOXP-8\n")
     (write-ticket! v "BOXP-8" "done" "boxp" :fm "follow_up_of: BOXP-7\n")

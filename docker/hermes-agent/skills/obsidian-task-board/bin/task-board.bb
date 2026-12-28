@@ -711,7 +711,8 @@
 ;; BOXP-1448: 委任済み作業の残課題の起票。仕様: vault Projects/task-board-follow-up/spec.md
 ;; このブロックは boxp/dotfiles と boxp/arch (Hermes) の helper で同じ内容にする。
 (def follow-up-max-depth 3)
-(def follow-up-max-ready 5)
+(def follow-up-max-unfinished 5)
+(def follow-up-max-total 20)
 (def follow-up-assignee-re
   #"fable|claude-(?:fable|opus|sonnet)|codex(?:-[a-z0-9.-]+)?|localllm(?:-coder)?|antigravity")
 
@@ -879,8 +880,11 @@
                                     "; give --assignee, or --hold \"REASON\" when only the Owner can start it")))
                   _ (when (and (not hold?) (>= (follow-up-depth vault parent-id) follow-up-max-depth))
                       (refuse! (str parent-id " is already " follow-up-max-depth " follow-ups deep; use --hold \"REASON\" to ask the Owner")))
-                  _ (when (and (not hold?) (>= (count (remove :hold? siblings)) follow-up-max-ready))
-                      (refuse! (str parent-id " already has " follow-up-max-ready " started follow-ups; use --hold \"REASON\" to ask the Owner")))
+                  started (remove :hold? siblings)
+                  _ (when (and (not hold?) (>= (count (remove #(= "done" (fm-get (:fm %) "status")) started)) follow-up-max-unfinished))
+                      (refuse! (str parent-id " already has " follow-up-max-unfinished " unfinished follow-ups; create it after one of them is done, or use --hold \"REASON\" to ask the Owner")))
+                  _ (when (and (not hold?) (>= (count started) follow-up-max-total))
+                      (refuse! (str parent-id " already started " follow-up-max-total " follow-ups in total; use --hold \"REASON\" to ask the Owner")))
                   opts (check-claude-effort opts assignee)
                   id (next-ticket-id vault board)
                   rev (new-rev)
