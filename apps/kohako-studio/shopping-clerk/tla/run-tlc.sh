@@ -58,7 +58,11 @@ SPECIFICATION Spec
 INVARIANT TypeOK
 INVARIANT ${prop}
 CFG
-  if "${JAVA}" -Xmx512m -XX:+UseParallelGC -cp "${TLA2TOOLS_JAR}" tlc2.TLC -deadlock -workers 1 \
+  # v1.7.4 は標準 module (Naturals.tla など) を java.io.tmpdir に書き出してから読む。同時に動かす検査が
+  # 同じ場所を使うと書きかけを読んで解析に失敗するので、検査ごとに分ける (BOXP-1496)。
+  local tmp="${out}/tmp/${name}.${prop}"
+  mkdir -p "${tmp}"
+  if "${JAVA}" -Xmx512m -XX:+UseParallelGC -Djava.io.tmpdir="${tmp}" -cp "${TLA2TOOLS_JAR}" tlc2.TLC -deadlock -workers 1 \
     -metadir "${out}/states/${name}.${prop}" -config "${cfg}" ShoppingCommit.tla >"${log}" 2>&1; then
     result=ok
   elif grep -q "Invariant ${prop} is violated" "${log}"; then
