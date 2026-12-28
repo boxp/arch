@@ -766,7 +766,19 @@
   "F8: the parent's constraints in force. Approvals are never copied."
   [ticket]
   (when-let [[start end] (find-section-range (:body-lines ticket) "Conditions")]
-    (vec (keep #(second (re-matches #"- (CD-\d+【(?:制約|要確認)】.*)" %)) (subvec (:body-lines ticket) start end)))))
+    ;; BOXP-1497: a line in any other form is a constraint as it is written, so it is
+    ;; copied too. An empty one, a cancelled one, an approval and their children are not.
+    (vec (:out (reduce (fn [{:keys [skip?] :as acc} line]
+                         (let [words (str/trim (str/replace line #"^\s*(?:[-*+]\s+|[-*+]$)?(?:\[.?\](?:\s+|$))?" ""))]
+                           (cond
+                             (str/blank? words) (cond-> acc (str/blank? line) (assoc :skip? false))
+                             (re-find #"^\s" line) (if (or skip? (re-find #"^(?:由来|取消理由|取消者):" words)) acc (update acc :out conj words))
+                             (re-find #"^CD-\d+【(?:承認|取消)】" words) (assoc acc :skip? true)
+                             (re-matches #"CD-\d+\s*(?:【[^】]*】)?" words) (assoc acc :skip? false)
+                             :else (-> acc (assoc :skip? false) (update :out conj words)))))
+                       {:skip? false :out []}
+                       ;; The range starts at the heading.
+                       (rest (subvec (:body-lines ticket) start end)))))))
 
 (defn follow-up-context [opts parent constraints deps]
   (str (when-let [c (present (:context opts))] (str (str/trimr c) "\n"))

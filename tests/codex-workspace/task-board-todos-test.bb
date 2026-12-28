@@ -490,6 +490,36 @@
        "- CD-03【要確認】inbox shape stays\n  - 由来: claude-fable\n"
        "- CD-04【取消】once a day\n  - 由来: hermes-agent reply_id=r0\n  - 取消理由: 置換（CD-01） replaced\n  - 取消者: hermes-agent reply_id=r1\n"
        "\n## Plan\n\n- CD-06【制約】not in Conditions\n\n## Notes\n\n- CD-07【制約】not in Conditions\n"))
+;; BOXP-1497: expected values come from the vault spec Projects/task-board-conditions/spec.md
+;; (rule and example numbers below) and from the Lean model in conditions-model/.
+;; The suite may run inside a Task Board run; the tests that call the functions in this process
+;; are the Owner path, and the ones that start the command set the variable themselves.
+(alter-var-root (resolve (quote task-board-todos/in-worker-run?)) (constantly (constantly false)))
+(def owner-ticket
+  "Registered by the commands: CD-01 an approval in force, CD-02 a worker's limit, CD-03 the Owner's limit."
+  (reduce #(task-board-todos/conditions-add %1 %2)
+          "---\nstatus: ready\n---\n# T\n\n## Summary\n\nhello\n\n## Acceptance Criteria\n\ncheck\n\n## Plan\n\n- [ ] step\n\n## Notes\n\n- 2026-01-01: n\n"
+          [{:kind "承認" :text "検証環境へ配備" :source "hermes-agent" :reply-id "r1"}
+           {:kind "制約" :text "DB は触らない" :source "claude-fable"}
+           {:kind "制約" :text "引き継ぎ不可" :source "hermes-agent" :reply-id "r1"}]))
+(def cd-01-lines "- CD-01【承認】検証環境へ配備\n  - 由来: hermes-agent reply_id=r1\n")
+(def cd-02-lines "- CD-02【制約】DB は触らない\n  - 由来: claude-fable\n")
+(def cd-03-lines "- CD-03【制約】引き継ぎ不可\n  - 由来: hermes-agent reply_id=r1\n")
+(defn swap-in [text a b] (let [out (str/replace text a b)] (assert (not= out text) a) out))
+(defn plus-line [text line] (swap-in text "\n## Plan" (str line "\n\n## Plan")))
+(defn acked [text]
+  (let [view (task-board-todos/ticket-view text)]
+    (-> text
+        (task-board-todos/set-fm "todo_ack_rev" (:rev view))
+        (task-board-todos/set-fm "todo_ack_items" (str/join "," (map (fn [[k v]] (str k ":" (subs v 0 8))) (:hashes view)))))))
+(defn v1 [text] (swap-in text "status: ready" "status: ready\ntodo_contract: v1"))
+(defn held? [text result start]
+  (:hold? (task-board-todos/gate-decision {:view (task-board-todos/ticket-view text) :start-rev start :result result})))
+(defn in-force [text]
+  (mapv :id (filter #(task-board-todos/approval-in-force? text %) (task-board-todos/parse-conditions text))))
+(defn standing [text] (mapv (juxt :id :kind) (task-board-todos/parse-conditions text)))
+(def record task-board-todos/record-direct-edits)
+(defn audit [text] (map second (re-seq #"(?m)^- \S+ UTC \[direct-edit\]: (.*)$" text)))
 (deftest conditions-parser
   (let [items (task-board-todos/parse-conditions conditions-ticket)]
     (is (= ["CD-01" "CD-02" "CD-03" "CD-04"] (mapv :id items)))
@@ -497,126 +527,202 @@
     (is (= "do not touch docker/hermes-agent" (:text (second items))))
     (is (= ["hermes-agent" "claude-fable@BOXP-546" "claude-fable" "hermes-agent"] (mapv task-board-todos/condition-source items)))
     (is (= [true false false true] (mapv task-board-todos/owner-derived? items))))
-  (testing "a line the parser cannot read, an empty text and a repeated id are never usable conditions"
-    (is (= [:invalid :invalid :invalid :invalid :constraint]
-           (mapv :kind (task-board-todos/parse-conditions
-                        "## Conditions\n- CD-01【変】a\n- CD-02【制約】\n- CD-03【制約】b\n- CD-03【制約】c\n- CD-04【制約】d\n"))))
-    (is (= [:invalid] (mapv :kind (task-board-todos/parse-conditions "## Conditions\n- [ ] CD-01 free text\n")))))
-  (testing "nothing in the section is skipped: a line that is not an item in the exact form and not a child of one is unreadable, named after its place when it carries no CD-NN id"
-    (let [parse (fn [body] (mapv (juxt :id :kind) (task-board-todos/parse-conditions (str "## Conditions\n" body "\n## Plan\n"))))]
-      (is (= [["LINE-1" :invalid]] (parse "- CD-XX【制約】配備禁止\n")))
-      (is (= [["LINE-1" :invalid]] (parse "- 【制約】配備禁止\n")))
-      (is (= [["LINE-1" :invalid]] (parse "- 配備禁止\n")))
-      (is (= [["LINE-1" :invalid]] (parse "配備禁止\n")))
-      (is (= [["LINE-1" :invalid]] (parse "- cd-01【制約】配備禁止\n")))
-      (is (= [["LINE-1" :invalid]] (parse "1. CD-01【制約】配備禁止\n")))
-      (is (= [["LINE-1" :invalid]] (parse "  - CD-01【制約】indented with no item above\n")))
-      (is (= [["CD-01" :constraint] ["LINE-3" :invalid]] (parse "- CD-01【制約】a\n\n  - 由来: after a blank line\n")))
-      (testing "an item-like line indented under an item is not taken as its child"
-        (is (= [["CD-01" :constraint] ["LINE-2" :invalid]] (parse "- CD-01【制約】a\n  - CD-02【制約】b\n"))))
-      (testing "a code fence hides nothing: its delimiters are unreadable and an item inside it stands"
-        (is (= [["LINE-1" :invalid] ["CD-05" :constraint] ["LINE-3" :invalid]] (parse "```\n- CD-05【制約】inside a fence\n```\n"))))
-      (testing "blank lines and the children of an item are the only lines that are not items"
-        (is (= [["CD-01" :constraint] ["CD-02" :unconfirmed]] (parse "\n- CD-01【制約】a\n  - 由来: x\n  free text under it\n\n- CD-02【要確認】b\n")))))
-    (testing "an unreadable line without an id is a problem like any other, changes the revision, and does not break the next id"
-      (let [broken (str/replace conditions-ticket "- CD-03【要確認】" "- CD-XX【制約】配備禁止\n- CD-03【要確認】")
-            view (task-board-todos/ticket-view broken)]
-        (is (= ["LINE-6:invalid"] (task-board-todos/condition-problems (:conditions view))))
-        (is (not= (:rev view) (:rev (task-board-todos/ticket-view conditions-ticket))))
-        (is (true? (:hold? (task-board-todos/gate-decision {:view view, :start-rev (:rev view), :result "done"}))))
-        (is (false? (:hold? (task-board-todos/gate-decision {:view view, :start-rev (:rev view), :result "blocked"}))))
-        (is (str/includes? (task-board-todos/conditions-add broken {:kind "制約" :text "new" :source "claude-fable"}) "- CD-05【制約】new"))))))
+  (let [parse (fn [body] (mapv (juxt :id :kind :text) (task-board-todos/parse-conditions (str "## Conditions\n" body "\n## Plan\n"))))
+        kinds (fn [body] (mapv second (parse body)))]
+    (testing "rule 2: a line that says nothing is not there"
+      (doseq [body ["" "\n\n" "-\n" "- \n" "- [ ]\n" "- [ ] \n" "- [x]\n" "- [-]\n" "- []\n" "* [ ]\n" "+\n" "1.\n" "- CD-04【制約】\n" "- CD-04\n" "- [ ] CD-04【制約】 \n"
+                    "- CD-04【承認】\n  - 由来: hermes-agent reply_id=r1\n"]]
+        (is (= [] (parse body)) (pr-str body)))
+      (is (= [["CD-01" :constraint "a"] ["CD-02" :unconfirmed "b"]] (parse "\n- CD-01【制約】a\n  - 由来: x\n  - \n  free text\n- [ ]\n- CD-02【要確認】b\n")))
+      (testing "but an id whose text is in its children says something, and permits nothing"
+        (is (= [:plain] (kinds "- CD-04【承認】\n  - 本番へ配備\n")))))
+    (testing "rule 3: any other form is read as it is written, as a constraint"
+      (doseq [[body text] [["- 配備禁止\n" "配備禁止"] ["配備禁止\n" "配備禁止"] ["- [ ] 配備禁止\n" "配備禁止"] ["- CD-XX【制約】配備禁止\n" "CD-XX【制約】配備禁止"]
+                           ["- 【承認】配備可\n" "【承認】配備可"] ["  - CD-01【制約】x\n" "CD-01【制約】x"] ["- CD-01【変】x\n" "CD-01【変】x"]
+                           ["- [ ] CD-01【承認】x\n" "CD-01【承認】x"]
+                           ["- [本番禁止]\n" "[本番禁止]"] ["- [本番] 触らない\n" "[本番] 触らない"] ["- [-] 配備禁止\n" "配備禁止"]]]
+        (is (= [[:plain text]] (mapv (comp vec rest) (parse body))) body))
+      (is (= ["CD-01"] (map first (parse "- [ ] CD-01【承認】x\n"))) "an id that can be read is kept")
+      (testing "a code fence hides nothing"
+        (is (= [:plain :constraint :plain] (kinds "```\n- CD-05【制約】inside\n```\n")))))
+    (testing "a line without an id is named after its text: moving it is no change, rewording it is"
+      (let [id #(ffirst (parse %))]
+        (is (re-matches #"LINE-[0-9a-f]{8}" (id "- 配備禁止\n")))
+        (is (= (id "- 配備禁止\n") (id "\n\n- 配備禁止\n")))
+        (is (not= (id "- 配備禁止\n") (id "- 配備可\n")))))
+    (testing "the same id twice: both stand"
+      (let [items (task-board-todos/parse-conditions "## Conditions\n- CD-03【制約】b\n- CD-03【取消】b\n- CD-04【制約】d\n")]
+        (is (= [:constraint :cancelled :constraint] (mapv :kind items)))
+        (is (= [true true nil] (mapv :duplicate? items)))))))
 (deftest conditions-revision
-  (testing "a ticket without condition items keeps the revision it had before Conditions existed"
+  (testing "a ticket whose Conditions say nothing keeps the revision it had before Conditions existed (example 3)"
     (is (= "2ac264fb5589" (:rev (task-board-todos/ticket-view sample))))
     (is (= "b8b96fd0ccf7" (:rev (task-board-todos/ticket-view (str/replace sample "todo_contract: v1" "status: ready")))))
-    (is (= "2ac264fb5589" (:rev (task-board-todos/ticket-view (str/replace sample "## Plan" "## Conditions\n\n## Plan"))))))
-  (testing "free text in the section is an unreadable line, so it changes the revision"
-    (is (not= "2ac264fb5589" (:rev (task-board-todos/ticket-view (str/replace sample "## Plan" "## Conditions\n\nnothing registered yet\n## Plan"))))))
+    (doseq [body ["" "\n- [ ]\n" "- \n"]]
+      (is (= "2ac264fb5589" (:rev (task-board-todos/ticket-view (str/replace sample "## Plan" (str "## Conditions\n" body "\n## Plan"))))) (pr-str body))))
   (let [rev #(:rev (task-board-todos/ticket-view %))
-        base (rev conditions-ticket)]
-    (testing "every part of an item counts: kind, text, origin and cancellation"
-      (doseq [[a b] [["【制約】do not touch" "【要確認】do not touch"]
-                     ["docker/hermes-agent\n" "docker/hermes-agent/**\n"]
-                     ["由来: claude-fable@BOXP-546" "由来: hermes-agent"]
-                     ["取消者: hermes-agent" "取消者: claude-fable"]
-                     ["- CD-03【要確認】inbox shape stays\n  - 由来: claude-fable\n" ""]]]
-        (is (not= base (rev (str/replace conditions-ticket a b))) a)))
-    (testing "Notes and items outside the section do not"
-      (is (= base (rev (str conditions-ticket "- 2026-01-01 a note\n"))))
-      (is (= base (rev (str/replace conditions-ticket "- CD-07【制約】not in Conditions\n" "")))))
+        base (rev owner-ticket)]
+    (testing "what the worker has to read again: every edit that changes what is said"
+      (doseq [[label text] [["kind" (swap-in owner-ticket "- CD-02【制約】" "- CD-02【要確認】")]
+                            ["text" (swap-in owner-ticket "DB は触らない\n  - 由来: claude" "DB と S3 は触らない\n  - 由来: claude")]
+                            ["origin" (swap-in owner-ticket "由来: claude-fable" "由来: hermes-agent")]
+                            ["removal" (swap-in owner-ticket cd-02-lines "")]
+                            ["a line in free form" (plus-line owner-ticket "- 本番には触らない")]
+                            ["an approval that lost its record" (str/replace owner-ticket #"(?m)^conditions_seal:.*\n" "")]]]
+        (is (not= base (rev text)) label))
+      (let [twice (plus-line owner-ticket "- CD-02【制約】second")]
+        (is (not= (rev twice) (rev (swap-in twice "DB は触らない\n  - 由来: claude" "DB\n  - 由来: claude"))) "either line of a repeated id")))
+    (testing "blank lines, an empty bullet, Notes and the record are no change"
+      (is (= base (rev (plus-line owner-ticket "\n- [ ]"))))
+      (is (= base (rev (str owner-ticket "- 2026-01-01 a note\n"))))
+      (let [edited (swap-in owner-ticket cd-02-lines "")]
+        (is (= (rev edited) (rev (record edited))))))
     (testing "the difference names the items and shows their lines"
-      (let [view (task-board-todos/ticket-view conditions-ticket)]
-        (is (= ["CD-01" "CD-02" "CD-03" "CD-04" "_BODY"] (get-in view [:diff :added])))
-        (is (str/includes? (task-board-todos/diff-text view) "- CD-02【制約】do not touch docker/hermes-agent"))))))
-(deftest conditions-gate
-  (let [decide (fn [text result start] (task-board-todos/gate-decision
-                                        {:view (task-board-todos/ticket-view text) :start-rev start :result result}))
-        v1 (str/replace conditions-ticket "status: ready" "todo_contract: v1")
-        acked (fn [text] (let [view (task-board-todos/ticket-view text)]
-                           (-> text
-                               (task-board-todos/set-fm "todo_ack_rev" (:rev view))
-                               (task-board-todos/set-fm "todo_ack_items" (str/join "," (map (fn [[k v]] (str k ":" (subs v 0 8))) (:hashes view)))))))]
-    (testing "v1: a condition that was not acknowledged holds done and blocked, never continue"
-      (is (= ["CD-01" "CD-02" "CD-03" "CD-04" "_BODY"] (sort (:blocking-ids (decide v1 "done" "x")))))
-      (is (:hold? (decide v1 "blocked" "x")))
-      (is (not (:hold? (decide v1 "continue" "x"))))
-      (is (not (:hold? (decide (acked v1) "done" "x"))))
-      (is (= ["CD-02"] (:blocking-ids (decide (str/replace (acked v1) "do not touch" "never touch") "done" "x")))))
-    (testing "v1: an unreadable line holds a done result even after an acknowledgement"
-      (is (= ["CD-09:invalid"] (:blocking-ids (decide (acked (str/replace v1 "- CD-03【要確認】" "- CD-09【変】x\n- CD-03【要確認】")) "done" "x")))))
-    (testing "legacy: a change during the run holds until it is acknowledged"
-      (let [start (:rev (task-board-todos/ticket-view conditions-ticket))
-            changed (str/replace conditions-ticket "do not touch" "never touch")]
-        (is (not (:hold? (decide conditions-ticket "done" start))))
-        (is (:hold? (decide changed "done" start)))
-        (is (not (:hold? (decide (acked changed) "done" start))))))
-    (testing "legacy: an unreadable line holds a done result even after the new revision is acknowledged, whenever it was written; blocked hands it to the Owner"
-      (let [broken (str/replace conditions-ticket "- CD-03【要確認】" "- CD-09【変】x\n- CD-03【要確認】")
-            start (:rev (task-board-todos/ticket-view conditions-ticket))]
-        (is (= ["CD-09:invalid"] (:blocking-ids (decide (acked broken) "done" start))))
-        (is (not (:hold? (decide (acked broken) "blocked" start))))
-        (is (:hold? (decide broken "done" (:rev (task-board-todos/ticket-view broken)))))
-        (is (not (:hold? (decide (acked broken) "continue" start))))))))
-(deftest conditions-problems
-  ;; Judged from the ticket as it stands, with nothing to compare against.
-  (let [check (fn [text] (task-board-todos/condition-problems (task-board-todos/parse-conditions text)))
-        swap (fn [a b] (str/replace conditions-ticket a b))
-        plus (fn [item] (swap "\n## Plan" (str item "\n## Plan")))]
-    (is (= [] (check conditions-ticket)))
-    (is (= [] (check sample)))
-    (testing "an approval names an Owner path source and the Owner's reply"
-      (is (= [] (check (plus "- CD-08【承認】deploy\n  - 由来: hermes-agent reply_id=r2\n"))))
-      (is (= [] (check (plus "- CD-08【承認】deploy\n  - 由来: boxp event=e1\n"))))
-      (is (= ["CD-08:approval-without-owner-reply"] (check (plus "- CD-08【承認】deploy\n  - 由来: claude-fable reply_id=r2\n"))))
-      (is (= ["CD-08:approval-without-owner-reply"] (check (plus "- CD-08【承認】deploy\n  - 由来: hermes-agent\n"))))
-      (is (= ["CD-08:approval-without-owner-reply"] (check (plus "- CD-08【承認】deploy\n"))))
-      (is (= ["CD-02:approval-without-owner-reply"] (check (swap "- CD-02【制約】" "- CD-02【承認】")))))
-    (testing "a constraint, an unconfirmed item and a cancelled approval need no reply"
-      (is (= [] (check (plus "- CD-08【制約】new limit\n  - 由来: claude-fable\n"))))
-      (is (= [] (check (swap "- CD-01【承認】design only" "- CD-01【取消】design only")))))
-    (testing "an unreadable line: bad form, empty text, every line of a repeated id"
-      (is (= ["CD-03:invalid"] (check (swap "- CD-03【要確認】" "- CD-03【変】"))))
-      (is (= ["CD-03:invalid"] (check (swap "- CD-03【要確認】inbox shape stays" "- CD-03【要確認】"))))
-      (is (= ["CD-02:invalid"] (check (swap "- CD-03【要確認】" "- CD-02【制約】second line\n- CD-03【要確認】")))))
-    (testing "the gate holds a done result on them in both modes, acknowledged or not; continue and blocked pass"
-      (let [bad (plus "- CD-08【承認】deploy\n  - 由来: claude-fable\n")
-            acked (fn [text] (let [view (task-board-todos/ticket-view text)]
-                               (-> text
-                                   (task-board-todos/set-fm "todo_ack_rev" (:rev view))
-                                   (task-board-todos/set-fm "todo_ack_items" (str/join "," (map (fn [[k v]] (str k ":" (subs v 0 8))) (:hashes view)))))))
-            decide (fn [text result] (task-board-todos/gate-decision {:view (task-board-todos/ticket-view text)
-                                                                      :start-rev (:rev (task-board-todos/ticket-view text))
-                                                                      :result result}))]
-        (doseq [text [(acked bad) (acked (str/replace bad "status: ready" "todo_contract: v1"))]]
-          (is (= ["CD-08:approval-without-owner-reply"] (:blocking-ids (decide text "done"))))
-          (is (:hold? (decide text "done")))
-          (is (not (:hold? (decide text "continue"))))
-          (is (not (:hold? (decide text "blocked"))))
-          (is (not (:hold? (decide text "waiting")))))))
-    (testing "this check compares with nothing: a deleted or rewritten item is found by the seal (conditions-seal), not here"
-      (is (= [] (check (swap "- CD-01【承認】design only\n  - 由来: hermes-agent reply_id=r1\n" ""))))
-      (is (= [] (check (swap "do not touch docker/hermes-agent" "do not touch docker")))))))
+      (let [view (task-board-todos/ticket-view owner-ticket)]
+        (is (= ["CD-01" "CD-02" "CD-03" "_BODY"] (get-in view [:diff :added])))
+        (is (str/includes? (task-board-todos/diff-text view) "- CD-02【制約】DB は触らない"))))))
+(def direct-edit-cases
+  "Rules 1-3, examples 1-7 and 10: [label edited-text]."
+  [["one limit removed" (swap-in owner-ticket cd-02-lines "")]
+   ["everything removed" (reduce #(swap-in %1 %2 "") owner-ticket [cd-01-lines cd-02-lines cd-03-lines])]
+   ["the heading removed too" (str/replace owner-ticket #"(?s)## Conditions\n.*?(?=## Plan)" "")]
+   ["a limit reworded" (swap-in owner-ticket "- CD-02【制約】DB は触らない" "- CD-02【制約】DB は読むだけ")]
+   ["an empty checkbox" (plus-line owner-ticket "- [ ]")]
+   ["a line in free form" (plus-line owner-ticket "- 本番には触らない")]
+   ["an unknown kind" (swap-in owner-ticket "- CD-02【制約】" "- CD-02【変】")]
+   ["the same id twice" (plus-line owner-ticket "- CD-02【制約】second")]
+   ["an approval by hand" (plus-line owner-ticket "- CD-09【承認】本番へ配備")]
+   ["an approval by hand with a made-up reply" (plus-line owner-ticket "- CD-09【承認】本番へ配備\n  - 由来: hermes-agent reply_id=r9")]
+   ["an approval widened" (swap-in owner-ticket "検証環境へ配備\n  - 由来" "本番環境へ配備\n  - 由来")]
+   ["a limit cancelled by hand" (swap-in owner-ticket "- CD-03【制約】" "- CD-03【取消】")]
+   ["the record removed" (str/replace owner-ticket #"(?m)^conditions_seal:.*\n" "")]
+   ["the record of another section" (str/replace owner-ticket #"(?m)^conditions_seal:.*$" "conditions_seal: CD-01:000000000000,CD-77:111111111111")]])
+(deftest direct-edits-never-stop-the-work
+  (doseq [[label text] direct-edit-cases
+          text [text (record text)]
+          result ["done" "blocked" "waiting"]]
+    (testing (str label " / " result)
+      (is (not (held? (acked text) result "x")) "legacy, acknowledged")
+      (is (not (held? (acked (v1 text)) result "x")) "v1, acknowledged")
+      (is (not (held? text result (:rev (task-board-todos/ticket-view text)))) "legacy, the run started on it")))
+  (testing "rule 4: an edit during the run is held only until the worker has read it"
+    (let [start (:rev (task-board-todos/ticket-view owner-ticket))
+          edited (plus-line owner-ticket "- 本番には触らない")]
+      (doseq [result ["done" "blocked" "waiting"]]
+        (is (held? edited result start))
+        (is (not (held? (acked edited) result start))))
+      (is (not (held? edited "continue" start)))
+      (is (held? (v1 edited) "done" start))
+      (let [removed (swap-in (acked (v1 owner-ticket)) cd-02-lines "")]
+        (is (= ["CD-02"] (:blocking-ids (task-board-todos/gate-decision {:view (task-board-todos/ticket-view removed) :start-rev start :result "done"}))))))))
+(deftest direct-edits-never-permit
+  (testing "rule 5: the approval as the Owner path registered it is the only one in force"
+    (is (= ["CD-01"] (in-force owner-ticket)))
+    (is (= {"CD-01" true} (into {} (keep #(when (some? (:in-force? %)) [(:id %) (:in-force? %)]) (:conditions (task-board-todos/ticket-view owner-ticket)))))))
+  (testing "rules 5-7: no edit makes an approval; an edit of one ends it; recording changes neither"
+    (doseq [[label text] direct-edit-cases
+            :let [want (if (contains? #{"everything removed" "the heading removed too" "an approval widened" "the record removed" "the record of another section"} label) [] ["CD-01"])]]
+      (is (= want (in-force text)) label)
+      (is (= want (in-force (record text))) label)
+      (is (= want (in-force (task-board-todos/conditions-add text {:kind "制約" :text "more" :source "claude-fable"}))) (str label ", after a command"))))
+  (testing "every part of the registration counts"
+    (doseq [[a b] [[" reply_id=r1\n- CD-02" "\n- CD-02"] ["- CD-01【承認】" "- CD-02【承認】"] ["- CD-01【承認】" "- CD-01【取消】"] ["- CD-01【承認】" "- [ ] CD-01【承認】"]
+                   [cd-01-lines (str cd-01-lines "  - 本番も可\n")] [cd-01-lines (str cd-01-lines cd-01-lines)]]]
+      (is (= [] (in-force (swap-in owner-ticket a b))) b)))
+  (testing "a kind turned into an approval is none, also with a made-up origin"
+    (is (= ["CD-01"] (in-force (swap-in owner-ticket "- CD-03【制約】" "- CD-03【承認】")))))
+  (testing "rule 6, example 8: pasted back after it was recorded as removed, it stays without effect"
+    (let [gone (record (swap-in owner-ticket cd-01-lines ""))
+          back (swap-in gone "## Conditions\n\n" (str "## Conditions\n\n" cd-01-lines))]
+      (is (= [] (in-force back) (in-force (record back)) (in-force (record (record back)))))
+      (testing "an undo nobody recorded in between is no change"
+        (is (= owner-ticket (record owner-ticket))))
+      (testing "registering it again through the Owner path does, as a new item"
+        (let [again (task-board-todos/conditions-add back {:kind "承認" :text "検証環境へ配備" :source "hermes-agent" :reply-id "r2"})]
+          (is (= ["CD-04"] (in-force again)))
+          (is (= again (task-board-todos/conditions-add again {:kind "承認" :text "検証環境へ配備" :source "hermes-agent" :reply-id "r2"})) "a retry adds nothing")))))
+  (testing "a cancelled approval turned back by hand has no effect"
+    (let [cancelled (task-board-todos/conditions-cancel owner-ticket {:source "hermes-agent" :reason "撤回"} "CD-01")]
+      (is (= [] (in-force cancelled) (in-force (swap-in cancelled "- CD-01【取消】" "- CD-01【承認】"))))
+      (is (= [] (in-force (str/replace cancelled #"(?s)- CD-01【取消】.*?(?=- CD-02)" cd-01-lines)))))))
+(deftest direct-edits-are-recorded
+  (testing "rule 10: what was edited goes to Notes once, with the words, and nothing else changes"
+    (doseq [[label text want]
+            [["removed" (swap-in owner-ticket cd-02-lines "") ["Conditions 直接編集（削除） CD-02【制約】DB は触らない"]]
+             ["changed" (swap-in owner-ticket "- CD-02【制約】DB は触らない" "- CD-02【制約】DB は読むだけ") ["Conditions 直接編集（変更） CD-02【制約】DB は読むだけ"]]
+             ["added" (plus-line owner-ticket "- CD-09【承認】本番へ配備\n  - 夜だけ\n  - 由来: boxp") ["Conditions 直接編集（追加） CD-09【承認】本番へ配備 - 夜だけ"]]
+             ["cancelled" (swap-in owner-ticket "- CD-02【制約】" "- CD-02【取消】") ["Conditions 直接編集（変更） CD-02【取消】DB は触らない"]]
+             ["empty checkbox" (plus-line owner-ticket "- [ ]") []]]
+            :let [out (record text)]]
+      (is (= want (audit out)) label)
+      (is (= out (record out)) label)
+      (is (= (task-board-todos/section text "Conditions") (task-board-todos/section out "Conditions")) label)
+      (is (= (task-board-todos/section text "Summary") (task-board-todos/section out "Summary")) label))
+    (let [[line :as lines] (audit (record (plus-line owner-ticket "- 本番には触らない")))]
+      (is (= 1 (count lines)))
+      (is (re-matches #"Conditions 直接編集（追加） LINE-[0-9a-f]{8}【記載のまま】本番には触らない" line))))
+  (testing "a ticket with nothing in Conditions and no record is not touched"
+    (is (= sample (record sample))))
+  (testing "the words of an item no Notes line carries are said to be unknown"
+    (let [text (str/replace (swap-in owner-ticket cd-02-lines "") #"(?m)^.*Conditions add CD-02.*\n" "")]
+      (is (= ["Conditions 直接編集（削除） CD-02 （以前の文は記録に無い）"] (audit (record text))))))
+  (testing "an id that was removed is not given to another item"
+    (is (= "CD-04" (:id (last (task-board-todos/parse-conditions
+                               (task-board-todos/conditions-add (swap-in owner-ticket cd-03-lines "") {:kind "制約" :text "new" :source "claude-fable"}))))))))
+(deftest removed-limits-permit-nothing
+  (let [lifted (fn [text] (mapv (juxt :id :text) (task-board-todos/lifted-limits text)))
+        removed (swap-in owner-ticket cd-02-lines "")]
+    (testing "rule 8: a limit an edit took away is named, before and after it is recorded"
+      (is (= [] (lifted owner-ticket)))
+      (doseq [text [removed (swap-in owner-ticket "- CD-02【制約】" "- CD-02【取消】") (swap-in owner-ticket "- CD-02【制約】DB は触らない" "- CD-02【制約】DB は読むだけ")]]
+        (is (= [["CD-02" "DB は触らない"]] (lifted text) (lifted (record text))))))
+    (testing "a limit that was only added, or whose words still stand, is not lifted"
+      (is (= [] (lifted (record (plus-line owner-ticket "- 本番には触らない")))))
+      (is (= [] (lifted (record (swap-in owner-ticket "  - 由来: claude-fable\n" "  - 由来: boxp\n"))))))
+    (testing "removing the record as well does not hide it; unknown words are nil"
+      (is (= [["CD-02" "DB は触らない"]] (lifted (str/replace removed #"(?m)^conditions_seal:.*\n" ""))))
+      (is (= [["CD-02" nil]] (lifted (str/replace removed #"(?m)^.*Conditions add CD-02.*\n" "")))))
+    (testing "only a cancellation through the commands ends it"
+      (let [cancel #(task-board-todos/conditions-cancel % {:source "hermes-agent" :reason "不要" :reply-id "r5"} "CD-02")
+            done (cancel removed)]
+        (is (= [] (lifted done) (lifted (record done))))
+        (is (re-find #"CD-02:withdrawn" done))
+        (is (= [] (lifted (cancel owner-ticket))))
+        (is (= [] (lifted (record (str/replace (cancel owner-ticket) #"(?s)- CD-02【取消】.*?(?=- CD-03)" "")))) "clearing away a cancelled line lifts nothing")))))
+(deftest conditions-follow-the-model
+  ;; conditions-model/Conditions.lean: every order of its 7 operations up to length 4.
+  (let [base "---\nstatus: ready\n---\n## Summary\n\nx\n\n## Conditions\n\n## Plan\n\n## Notes\n\n"
+        lines "- CD-01【承認】deploy\n  - 由来: hermes-agent reply_id=r1\n"
+        item (fn [t] (first (task-board-todos/parse-conditions t)))
+        body! (fn [t f] (str/replace t #"(?s)(## Conditions\n\n)(.*?)(## Plan)" (fn [[_ a b c]] (str a (f b) c))))
+        step (fn [t op]
+               (let [i (item t) live? (= :approval (:kind i)) entry (get (task-board-todos/sealed t) "CD-01")]
+                 (case op
+                   \R (if (or i entry) t (task-board-todos/conditions-add t {:kind "承認" :text "deploy" :source "hermes-agent" :reply-id "r1"}))
+                   \E (if live? (body! t #(str/replace % #"【承認】.*" "【承認】deploy everywhere")) t)
+                   \D (body! t (constantly ""))
+                   \P (body! t (constantly (str lines "\n")))
+                   \H (if live? (body! t #(str/replace % "【承認】" "【取消】")) t)
+                   ;; The command refuses what is cancelled already and what was never there.
+                   \C (if (or live? (and (nil? i) entry (not= "withdrawn" entry)))
+                        (task-board-todos/conditions-cancel t {:source "hermes-agent" :reason "x"} "CD-01") t)
+                   \O (record t))))
+        shown (fn [t]
+                (let [entry (get (task-board-todos/sealed t) "CD-01")]
+                  (str (if (some #(task-board-todos/approval-in-force? t %) (task-board-todos/parse-conditions t)) "effective" "-") " "
+                       (cond (nil? entry) "none" (#{"gone" "withdrawn"} entry) entry (str/starts-with? entry "x") "direct" :else "command"))))
+        want (into {} (map #(let [[ops a b] (str/split % #" ")] [ops (str a " " b)]))
+                   (str/split-lines (slurp "tests/codex-workspace/conditions-model/enumeration.txt")))
+        bad (atom []) seen (atom 0)]
+    (is (= 2800 (count want)))
+    (letfn [(walk [t ops]
+              (doseq [op "REDPHCO" :let [ops (str ops op) t (step t op)]]
+                (swap! seen inc)
+                (when-not (= (want ops) (shown t)) (swap! bad conj [ops (want ops) (shown t)]))
+                (when (< (count ops) 4) (walk t ops))))]
+      (walk base ""))
+    (is (= 2800 @seen))
+    (is (= [] (vec (take 10 @bad))) (str (count @bad) " differ"))))
 (deftest conditions-cli
   (let [d (str (fs/create-temp-dir)) path (fs/path d "Tickets" "BOXP-21.md")
         ;; The suite itself may run inside a Task Board run: the worker case is set explicitly.
@@ -678,8 +784,8 @@
         (is (= [:cancelled :cancelled :cancelled :constraint] (mapv :kind (items))))
         (is (= ["  - 由来: claude-fable （Notes 2026-11-14 00:46:47）" "  - 取消理由: 置換（CD-04） superseded" "  - 取消者: claude-fable"] (:children (item "CD-01"))))
         (is (= "  - 取消者: hermes-agent reply_id=r2" (last (:children (item "CD-03")))))
-        (testing "what the commands write is readable and leaves nothing for the gate to hold on"
-          (is (= [] (task-board-todos/condition-problems (items)))))
+        (testing "what the commands write is no direct edit and leaves nothing to tell"
+          (is (= [] (task-board-todos/direct-edits (text)) (:condition-notices (task-board-todos/ticket-view (text))))))
         (is (= 4 (worker "conditions" "cancel" "CD-01" "--reason" "again" "--source" "claude-fable")))))
     (testing "list prints the section's items; registering changes the revision and needs no TODO contract"
       (let [out (:out (run-as false "conditions" "list" "BOXP-21" "--vault" d))]
@@ -691,7 +797,7 @@
         (is (not= rev (:rev (task-board-todos/ticket-view (text)))))
         (is (zero? (:exit (run-as true "ack" "BOXP-21" "--vault" d "--rev" (:rev (task-board-todos/ticket-view (text)))))))
         (is (every? :received? (:conditions (task-board-todos/ticket-view (text)))))))
-    (testing "an unreadable line is not cancelled by anyone through the command: the line stays as written"
+    (testing "a line that is not in item form is not cancelled through the command: it is edited in the ticket"
       (spit (str path) (str/replace (text) "- CD-04【制約】" "- CD-04【変】"))
       (let [before (text)]
         (is (= 4 (outside "conditions" "cancel" "CD-04" "--reason" "x" "--source" "hermes-agent")))
@@ -706,59 +812,55 @@
   (let [script (str "(System/setProperty \"babashka.file\" \"/tmp/load-runner.bb\")"
                     "(load-file \"docker/codex-workspace/task-board/task_board_runner.bb\")"
                     "(load-file \"" module "\")"
-                    "(let [[text] *command-line-args*] (print (conditions-prompt \"BOXP-21\" \"claude-fable\" (task-board-todos/ticket-view text))))")
-        prompt (fn [text] (:out @(p/process ["bb" "-e" script text] {:out :string :err :string})))
-        with-items (prompt conditions-ticket)
-        without (prompt sample)]
-    (is (str/includes? with-items "CD-NN items): 3 in force."))
-    (is (str/includes? without "CD-NN items): 0 in force."))
-    (is (str/includes? (prompt (str/replace conditions-ticket "- CD-03【要確認】" "- CD-03【変】")) "2 in force, 1 unreadable (CD-03)"))
-    (testing "a line that differs from the seal is named, with what to do"
-      (let [sealed (task-board-todos/conditions-add conditions-ticket {:kind "制約" :text "new limit" :source "claude-fable"})
-            out (prompt (str/replace sealed "- CD-02【制約】do not touch docker/hermes-agent\n  - 由来: claude-fable@BOXP-546\n" ""))]
-        (is (str/includes? (prompt sealed) "CD-NN items): 4 in force."))
-        (is (str/includes? out "3 in force, 1 not as the commands wrote them (CD-02:removed-outside-commands): keep to the stricter reading"))
-        (is (str/includes? out "return blocked so the Owner path puts it back or accepts it"))))
-    (doseq [part ["conditions add BOXP-21 --vault \"$CODEX_TASK_BOARD_VAULT\" --kind 制約 --text TEXT --source claude-fable"
+                    "(doseq [text *command-line-args*] (print (conditions-prompt \"BOXP-21\" \"claude-fable\" (task-board-todos/ticket-view text))) (print \"<<<>>>\"))")
+        [registered nothing removed by-hand free]
+        (str/split (:out @(p/process ["bb" "-e" script owner-ticket sample (swap-in owner-ticket cd-02-lines "")
+                                      (plus-line owner-ticket "- CD-09【承認】本番へ配備") (plus-line owner-ticket "- 本番には触らない")]
+                                     {:out :string :err :string})) #"<<<>>>")]
+    (is (str/includes? registered "CD-NN items): 3 in force."))
+    (is (str/includes? nothing "CD-NN items): 0 in force."))
+    (is (str/includes? removed "CD-NN items): 2 in force."))
+    (is (str/includes? removed "Limits a direct edit removed: CD-02 DB は触らない. They no longer stop the work, but a removal approves nothing"))
+    (is (not (str/includes? registered "Limits a direct edit removed")))
+    (is (str/includes? by-hand "3 in force; 1 【承認】 not in force (CD-09)"))
+    (is (str/includes? by-hand "it is no permission"))
+    (is (re-find #"4 in force, 1 of them not in item form \(LINE-[0-9a-f]{8}\): read each as a constraint" free))
+    (doseq [out [registered removed by-hand free]
+            part ["conditions add BOXP-21 --vault \"$CODEX_TASK_BOARD_VAULT\" --kind 制約 --text TEXT --source claude-fable"
                   "--source claude-fable@BOXP-21"
                   "conditions cancel BOXP-21 CD-NN"
                   "Conditions grant no permission"
+                  "Do not restore it and do not ask for a confirmation of the edit"
                   "the commands refuse them from your run"
-                  "do not delete or rewrite an item by hand"
-                  "merge and deploy are refused and a done result is held"]]
-      (is (str/includes? with-items part) part))))
+                  "read it again and acknowledge the new revision"]]
+      (is (str/includes? out part) part))
+    (is (not (re-find #"conditions accept|puts it back" (str registered removed by-hand free))))))
 (deftest conditions-hook
-  ;; An acknowledgement does not open merge or deploy while an unreadable line or an
-  ;; approval without the Owner's reply stands in Conditions.
+  ;; Rule 4: merge and deploy wait for the worker to read the edit, and for nothing else.
   (let [d (str (fs/create-temp-dir)) path (fs/path d "Tickets" "BOXP-22.md") dir (fs/path d "run")
         hook (fn [event input] (:out @(p/process ["bb" module "hook" "--vault" d "--ticket" "BOXP-22" "--run-dir" (str dir) "--event" event] {:in input :out :string :err :string})))
         merge "{\"tool_input\":{\"command\":\"gh pr merge 1 --squash\"}}"
-        start-view (task-board-todos/ticket-view conditions-ticket)
         ack! (fn [] (let [rev (:rev (task-board-todos/ticket-view (slurp (str path))))]
                       (is (zero? (:exit @(p/process ["bb" module "ack" "BOXP-22" "--vault" d "--rev" rev] {:out :string :err :string}))))))]
     (fs/create-dirs (fs/parent path)) (fs/create-dirs dir)
-    (spit (str path) conditions-ticket)
-    (spit (str (fs/path dir "todo-start.edn")) (pr-str {:rev (:rev start-view) :mode :legacy}))
+    (spit (str path) owner-ticket)
+    (spit (str (fs/path dir "todo-start.edn")) (pr-str {:rev (:rev (task-board-todos/ticket-view owner-ticket)) :mode :legacy}))
     (is (= "" (hook "pre" merge)))
-    (doseq [[label broken problem]
-            [["an approval without the Owner's reply"
-              (str/replace conditions-ticket "\n## Plan" "- CD-08【承認】deploy\n  - 由来: claude-fable\n\n## Plan")
-              "CD-08:approval-without-owner-reply"]
-             ["an unreadable line" (str/replace conditions-ticket "- CD-03【要確認】" "- CD-03【変】") "CD-03:invalid"]
-             ["a line with a bad id" (str/replace conditions-ticket "- CD-03【要確認】" "- CD-XX【制約】配備禁止\n- CD-03【要確認】") "LINE-6:invalid"]]]
-      (testing (str label " refuses merge, also after the new revision is acknowledged; other commands and stopping pass")
-        (spit (str path) broken)
+    (doseq [[label edited told]
+            [["a limit removed" (swap-in owner-ticket cd-02-lines "") "Limits removed by a direct edit: CD-02 DB は触らない"]
+             ["an approval by hand" (plus-line owner-ticket "- CD-09【承認】本番へ配備") "Not in force, so no permission: CD-09"]
+             ["a line in free form" (plus-line owner-ticket "- 本番には触らない") "Conditions hold as the ticket reads now"]]]
+      (testing label
+        (spit (str path) edited)
+        (is (str/includes? (hook "post" "{}") told))
+        (is (= "" (hook "post" "{}")) "told once")
         (is (str/includes? (hook "pre" merge) "\"permissionDecision\":\"deny\""))
-        (ack!)
-        (let [out (hook "pre" merge)]
-          (is (str/includes? out "\"permissionDecision\":\"deny\""))
-          (is (str/includes? out (str "Conditions that cannot be used as they are written: " problem))))
         (is (= "" (hook "pre" "{\"tool_input\":{\"command\":\"git status\"}}")))
-        (is (= "" (hook "stop" "{}")))))
-    (testing "once the line is as the rules ask, merge opens again"
-      (spit (str path) conditions-ticket)
-      (ack!)
-      (is (= "" (hook "pre" merge))))))
+        (is (str/includes? (hook "stop" "{}") "\"decision\":\"block\""))
+        (ack!)
+        (is (= "" (hook "pre" merge)))
+        (is (= "" (hook "stop" "{}")))
+        (is (= 1 (count (audit (slurp (str path))))) "the acknowledgement recorded the edit")))))
 (deftest conditions-owner-path-during-a-run
   ;; The commands look at CODEX_TASK_BOARD_RUN_ID of the calling process, not at whether a
   ;; run of the ticket is going on. The Owner path cancels an Owner item while a worker
@@ -792,154 +894,60 @@
         (is (:hold? (decide "blocked")))
         (is (zero? (:exit (run-as true "ack" "BOXP-23" "--vault" d "--rev" (:rev (view))))))
         (is (not (:hold? (decide "done"))))))))
-(deftest conditions-seal
-  ;; Stage 1.5: `conditions_seal` holds a hash of each item as the commands wrote it. The
-  ;; check reads the ticket as it stands; nothing is kept elsewhere.
-  (let [view task-board-todos/ticket-view
-        problems (fn [text] (task-board-todos/seal-problems text (task-board-todos/parse-conditions text)))
-        ;; The first command on a ticket that was never sealed seals the section as it is.
-        sealed (task-board-todos/conditions-add conditions-ticket {:kind "制約" :text "new limit" :source "claude-fable"})
-        swap (fn [a b] (let [out (str/replace sealed a b)] (assert (not= out sealed) a) out))
-        section #(task-board-todos/section % "Conditions")]
-    (testing "a ticket no command has sealed is not checked; the first command seals every line of the section"
-      (is (nil? (task-board-todos/sealed conditions-ticket)))
-      (is (= [] (problems (str/replace conditions-ticket "- CD-02【制約】do not touch docker/hermes-agent\n  - 由来: claude-fable@BOXP-546\n" ""))))
-      (is (= ["CD-01" "CD-02" "CD-03" "CD-04" "CD-05"] (sort (keys (task-board-todos/sealed sealed)))))
-      (is (= [] (problems sealed)))
-      (is (= [] (:condition-problems (view sealed)))))
-    (testing "the seal is front matter: it is not part of the revision"
-      (is (= (:rev (view sealed)) (:rev (view (task-board-todos/set-fm sealed "conditions_seal" "-")))))
-      (is (= "2ac264fb5589" (:rev (view (task-board-todos/set-fm sample "conditions_seal" "-"))))))
-    (testing "an item removed, rewritten, cancelled by hand or with a changed child differs from its seal"
-      (doseq [[label text want]
-              [["removed" (swap "- CD-02【制約】do not touch docker/hermes-agent\n  - 由来: claude-fable@BOXP-546\n" "") ["CD-02:removed-outside-commands"]]
-               ["text rewritten" (swap "do not touch docker/hermes-agent" "do not touch docker") ["CD-02:changed-outside-commands"]]
-               ["kind turned into 取消" (swap "- CD-02【制約】" "- CD-02【取消】") ["CD-02:changed-outside-commands"]]
-               ["cancelled in the form the command writes"
-                (swap "  - 由来: claude-fable@BOXP-546\n" "  - 由来: claude-fable@BOXP-546\n  - 取消理由: 取消 x\n  - 取消者: hermes-agent reply_id=r9\n")
-                ["CD-02:changed-outside-commands"]]
-               ["origin changed" (swap "  - 由来: claude-fable@BOXP-546" "  - 由来: hermes-agent reply_id=r9") ["CD-02:changed-outside-commands"]]
-               ["a cancelled item put back in force" (swap "- CD-04【取消】once a day" "- CD-04【制約】once a day") ["CD-04:changed-outside-commands"]]
-               ["a line the commands did not write" (swap "\n## Plan" "- CD-09【制約】by hand\n  - 由来: claude-fable\n\n## Plan") ["CD-09:added-outside-commands"]]
-               ["an unreadable line" (swap "- CD-03【要確認】" "- note\n- CD-03【要確認】") ["LINE-6:added-outside-commands"]]
-               ["an id renumbered" (swap "- CD-03【要確認】" "- CD-13【要確認】") ["CD-03:removed-outside-commands" "CD-13:added-outside-commands"]]
-               ["the whole section emptied" (str/replace sealed (section sealed) "\n") (mapv #(str "CD-0" % ":removed-outside-commands") (range 1 6))]]]
-        (is (= want (problems text)) label)
-        (is (every? (set (:condition-problems (view text))) want) label))
-      (testing "white space inside a line is not a change"
-        (is (= [] (problems (swap "- CD-02【制約】do not touch docker/hermes-agent" "- CD-02【制約】do not  touch docker/hermes-agent  "))))))
-    (testing "a done result is held on it in both modes, acknowledged or not; continue and blocked pass"
-      (let [bad (swap "do not touch docker/hermes-agent" "do not touch docker")
-            acked (fn [text] (let [v (view text)]
-                               (-> text
-                                   (task-board-todos/set-fm "todo_ack_rev" (:rev v))
-                                   (task-board-todos/set-fm "todo_ack_items" (str/join "," (map (fn [[k h]] (str k ":" (subs h 0 8))) (:hashes v)))))))
-            decide (fn [text result] (task-board-todos/gate-decision {:view (view text) :start-rev (:rev (view text)) :result result}))]
-        (doseq [text [(acked bad) (acked (str/replace bad "status: ready" "todo_contract: v1"))]]
-          (is (= ["CD-02:changed-outside-commands"] (:blocking-ids (decide text "done"))))
-          (is (:hold? (decide text "done")))
-          (is (not (:hold? (decide text "continue"))))
-          (is (not (:hold? (decide text "blocked")))))
-        (is (not (:hold? (decide (acked sealed) "done"))))))
-    (testing "a later command seals what it wrote and nothing else: the difference still stands"
-      (let [rewritten (swap "do not touch docker/hermes-agent" "do not touch docker")
-            removed (swap "- CD-01【承認】design only\n  - 由来: hermes-agent reply_id=r1\n" "")
-            added (swap "\n## Plan" "- CD-09【制約】by hand\n  - 由来: claude-fable\n\n## Plan")
-            add #(task-board-todos/conditions-add % {:kind "制約" :text "another" :source "claude-fable"})
-            cancel #(task-board-todos/conditions-cancel % {:reason "done" :source "claude-fable"} "CD-03")]
-        (is (= ["CD-02:changed-outside-commands"] (problems (add rewritten))))
-        (is (= ["CD-02:changed-outside-commands"] (problems (cancel rewritten))))
-        (is (= ["CD-01:removed-outside-commands"] (problems (add removed))))
-        (testing "the last item removed: its id is not given to the next item, so the removal still stands"
-          (let [last-removed (swap "- CD-05【制約】new limit\n  - 由来: claude-fable\n" "")
-                after (add last-removed)]
-            (is (= ["CD-05:removed-outside-commands"] (problems last-removed)))
-            (is (= ["CD-05:removed-outside-commands"] (problems after)))
-            (is (= "CD-06" (:id (last (task-board-todos/parse-conditions after)))))))
-        (is (= ["CD-09:added-outside-commands"] (problems (add added))))
-        (is (= :cancelled (:kind (nth (task-board-todos/parse-conditions (cancel rewritten)) 2))))))
-    (testing "what the seal does not find: an edit that also takes the seal away or rewrites it"
-      (let [text (-> (swap "- CD-02【制約】do not touch docker/hermes-agent\n  - 由来: claude-fable@BOXP-546\n" "")
-                     (str/replace #"(?m)^conditions_seal:.*\n" ""))]
-        (is (nil? (task-board-todos/sealed text)))
-        (is (= [] (problems text)))))))
-(deftest conditions-seal-cli
+(deftest conditions-edited-tickets-cli
   (let [d (str (fs/create-temp-dir)) path (fs/path d "Tickets" "BOXP-24.md")
         run-as (fn [worker? & args]
                  @(p/process (into ["env" "-u" "CODEX_TASK_BOARD_RUN_ID"] (concat (when worker? ["CODEX_TASK_BOARD_RUN_ID=run-1"]) ["bb" module] args))
                              {:out :string :err :string}))
-        call (fn [worker? & args] (apply run-as worker? (concat [(first args) (second args) "BOXP-24" "--vault" d] (drop 2 args))))
+        call (fn [worker? sub & args] (apply run-as worker? "conditions" sub "BOXP-24" "--vault" d args))
         text #(slurp (str path))
-        problems #(:condition-problems (task-board-todos/ticket-view (text)))
-        edit! (fn [a b] (let [out (str/replace (text) a b)] (assert (not= out (text)) a) (spit (str path) out)))]
+        put! #(spit (str path) %)]
     (fs/create-dirs (fs/parent path))
-    (spit (str path) "---\nstatus: ready\n---\n# T\n\n## Summary\n\nhello\n\n## Acceptance Criteria\n\ncheck\n\n## Plan\n\n- [ ] step\n\n## Notes\n\n- 2026-01-01: n\n")
-    (testing "registering and cancelling through the commands leaves nothing to report"
-      (is (zero? (:exit (call true "conditions" "add" "--kind" "制約" "--text" "do not deploy" "--source" "claude-fable"))))
-      (is (zero? (:exit (call false "conditions" "add" "--kind" "承認" "--text" "design only" "--source" "hermes-agent" "--reply-id" "r1"))))
-      (is (zero? (:exit (call true "conditions" "add" "--kind" "要確認" "--text" "inbox shape" "--source" "claude-fable"))))
-      (is (zero? (:exit (call true "conditions" "cancel" "CD-03" "--reason" "checked" "--source" "claude-fable"))))
-      (is (= ["CD-01" "CD-02" "CD-03"] (sort (keys (task-board-todos/sealed (text))))))
-      (is (= [] (problems))))
-    (testing "an item rewritten by hand is reported and a worker does not cancel it through the command"
-      (edit! "do not deploy" "deploy freely")
-      (is (= ["CD-01:changed-outside-commands"] (problems)))
-      (let [before (text)
-            r (call true "conditions" "cancel" "CD-01" "--reason" "x" "--source" "claude-fable")]
-        (is (= 4 (:exit r)))
-        (is (str/includes? (:err r) "CD-01:changed-outside-commands"))
-        (is (= 4 (:exit (call true "conditions" "cancel" "CD-01" "--reason" "x" "--source" "hermes-agent"))))
-        (is (= 4 (:exit (call false "conditions" "cancel" "CD-01" "--reason" "x" "--source" "claude-fable"))))
-        (is (= before (text)))))
-    (testing "the Owner path cancels a line as it stands, and that is then what the commands wrote"
-      (edit! "\n## Plan" "- CD-04【承認】deploy to production\n  - 由来: claude-fable\n\n## Plan")
-      (is (= ["CD-04:approval-without-owner-reply" "CD-01:changed-outside-commands" "CD-04:added-outside-commands"] (problems)))
-      (is (zero? (:exit (call false "conditions" "cancel" "CD-04" "--reason" "no Owner reply" "--source" "hermes-agent"))))
-      (is (= ["CD-01:changed-outside-commands"] (problems))))
-    (testing "accept is for an Owner path source in a process without the run variable, with a reason"
-      (let [before (text)]
-        (is (= 4 (:exit (call true "conditions" "accept" "--reason" "ok" "--source" "hermes-agent"))))
-        (is (= 4 (:exit (call true "conditions" "accept" "--reason" "ok" "--source" "claude-fable"))))
-        (is (= 4 (:exit (call false "conditions" "accept" "--reason" "ok" "--source" "claude-fable"))))
-        (is (not (zero? (:exit (call false "conditions" "accept" "--source" "hermes-agent")))))
-        (is (not (zero? (:exit (call false "conditions" "accept" "--reason" "ok")))))
-        (is (= before (text)))
-        (is (= ["CD-01:changed-outside-commands"] (problems)))))
-    (testing "putting the item back as it was clears the report without accept"
-      (edit! "deploy freely" "do not deploy")
-      (is (= [] (problems))))
-    (testing "accept takes the section as it stands: the section and the revision do not change, Notes say what was accepted"
-      (edit! "- CD-02【承認】design only\n  - 由来: hermes-agent reply_id=r1\n" "")
-      (edit! "do not deploy" "do not deploy on Friday")
-      (is (= ["CD-01:changed-outside-commands" "CD-02:removed-outside-commands"] (problems)))
-      (let [section (task-board-todos/section (text) "Conditions")
-            rev (:rev (task-board-todos/ticket-view (text)))]
-        (is (zero? (:exit (call false "conditions" "accept" "--reason" "Owner confirmed" "--source" "hermes-agent" "--reply-id" "r7"))))
-        (is (= section (task-board-todos/section (text) "Conditions")))
-        (is (= rev (:rev (task-board-todos/ticket-view (text)))))
-        (is (= [] (problems)))
-        (is (re-find #"(?m)^- \S+ UTC \[hermes-agent reply_id=r7\]: Conditions accept \(CD-01:changed-outside-commands, CD-02:removed-outside-commands\) Owner confirmed$" (text)))
-        (let [before (text)]
-          (is (zero? (:exit (call false "conditions" "accept" "--reason" "again" "--source" "hermes-agent"))))
-          (is (= before (text))))))
-    (testing "accept on a ticket that was never sealed writes its first seal"
-      (spit (str path) conditions-ticket)
-      (is (zero? (:exit (call false "conditions" "accept" "--reason" "start" "--source" "boxp"))))
-      (is (= 4 (count (task-board-todos/sealed (text)))))
-      (is (str/includes? (text) "Conditions accept (first seal) start")))
-    (testing "the hook refuses merge while a difference stands, also after the revision is acknowledged"
-      (let [dir (fs/path d "run")
-            hook (fn [input] (:out @(p/process ["bb" module "hook" "--vault" d "--ticket" "BOXP-24" "--run-dir" (str dir) "--event" "pre"] {:in input :out :string :err :string})))
-            merge "{\"tool_input\":{\"command\":\"gh pr merge 1 --squash\"}}"]
-        (fs/create-dirs dir)
-        (spit (str (fs/path dir "todo-start.edn")) (pr-str {:rev (:rev (task-board-todos/ticket-view (text))) :mode :legacy}))
-        (is (= "" (hook merge)))
-        (edit! "- CD-03【要確認】inbox shape stays\n  - 由来: claude-fable\n" "")
-        (is (zero? (:exit (run-as true "ack" "BOXP-24" "--vault" d "--rev" (:rev (task-board-todos/ticket-view (text)))))))
-        (let [out (hook merge)]
-          (is (str/includes? out "\"permissionDecision\":\"deny\""))
-          (is (str/includes? out "CD-03:removed-outside-commands")))
-        (is (= "" (hook "{\"tool_input\":{\"command\":\"git status\"}}")))))))
+    (testing "rule 9, example 12: a worker does not cancel what was edited directly, nor an Owner item"
+      (doseq [edited [(swap-in owner-ticket "- CD-02【制約】DB は触らない" "- CD-02【制約】DB も S3 も触らない")
+                      (record (swap-in owner-ticket "- CD-02【制約】DB は触らない" "- CD-02【制約】DB も S3 も触らない"))]]
+        (put! edited)
+        (doseq [source ["claude-fable" "hermes-agent"]]
+          (is (= 4 (:exit (call true "cancel" "CD-02" "--reason" "x" "--source" source)))))
+        (is (str/includes? (:err (call true "cancel" "CD-02" "--reason" "x" "--source" "claude-fable")) "written or changed by a direct edit"))
+        (is (= 4 (:exit (call true "cancel" "CD-03" "--reason" "x" "--source" "claude-fable"))))
+        (is (= edited (text))))
+      (put! (swap-in owner-ticket cd-03-lines ""))
+      (is (= 4 (:exit (call true "cancel" "CD-03" "--reason" "x" "--source" "claude-fable"))))
+      (is (zero? (:exit (call false "cancel" "CD-03" "--reason" "x" "--source" "hermes-agent" "--reply-id" "r3"))))
+      (is (= [] (task-board-todos/lifted-limits (text)))))
+    (testing "a worker still cancels its own item as it registered it, whatever else was edited"
+      (put! (swap-in owner-ticket cd-03-lines ""))
+      (is (zero? (:exit (call true "cancel" "CD-02" "--reason" "済み" "--source" "claude-fable"))))
+      (is (= [["CD-01" :approval] ["CD-02" :cancelled]] (standing (text)))))
+    (testing "every command that writes records the edits, `record` does nothing else"
+      (put! (swap-in owner-ticket cd-02-lines ""))
+      (is (zero? (:exit (call true "record"))))
+      (is (= ["Conditions 直接編集（削除） CD-02【制約】DB は触らない"] (audit (text))))
+      (let [before (text)] (is (zero? (:exit (call true "record")))) (is (= before (text)))))
+    (testing "rule 12: accept is not needed, is the Owner path's, and gives no approval effect"
+      (let [edited (plus-line owner-ticket "- CD-09【承認】本番へ配備\n  - 由来: hermes-agent reply_id=r9")]
+        (put! edited)
+        (is (= 4 (:exit (call true "accept" "--reason" "ok" "--source" "hermes-agent"))))
+        (is (= 4 (:exit (call false "accept" "--reason" "ok" "--source" "claude-fable"))))
+        (is (= edited (text)))
+        (is (zero? (:exit (call false "accept" "--reason" "ok" "--source" "hermes-agent" "--reply-id" "r7"))))
+        (is (re-find #"(?m)^- \S+ UTC \[hermes-agent reply_id=r7\]: Conditions accept \(CD-09:added\) ok$" (text)))
+        (is (= ["CD-01"] (in-force (text))))))
+    (testing "rule 11: an edit that lands between the read and the write is kept, and read"
+      (put! owner-ticket)
+      (let [write task-board-todos/write-if-unchanged
+            raced (atom false)
+            args ["conditions" "add" "BOXP-24" "--vault" d "--kind" "制約" "--text" "from the command" "--source" "claude-fable"]]
+        (with-redefs [task-board-todos/write-if-unchanged
+                      (fn [p expected new]
+                        (when (compare-and-set! raced false true) (put! (swap-in (text) cd-02-lines "- 同期で届いた制約\n")))
+                        (write p expected new))]
+          (with-out-str (apply task-board-todos/-main args)))
+        (is @raced)
+        (is (= ["検証環境へ配備" "同期で届いた制約" "引き継ぎ不可" "from the command"] (mapv :text (task-board-todos/parse-conditions (text)))))
+        (is (= #{"Conditions 直接編集（削除） CD-02【制約】DB は触らない"} (set (filter #(str/includes? % "削除") (audit (text))))))
+        (is (= ["CD-01"] (in-force (text))))))))
 (def notes-ticket
   (str "---\nstatus: ready\n---\n# T\n\n## Summary\n\nhello\n\n## Acceptance Criteria\n\ncheck\n\n## Plan\n\n- [ ] step\n\n## Notes\n\n作業ログ。\n"
        "- 2026-01-01: run started\n"
@@ -995,16 +1003,17 @@
         (is (str/includes? (:text out) "TODO ack"))))
     (testing "the wording of an entry plays no part: a constraint in the old Notes is left out like any other entry"
       (is (not (re-find #"\[hermes-agent\]: 外部送信は禁止" (:text (omit full))))))
-    (testing "while Conditions differ from what the commands wrote, nothing is left out"
+    (testing "after an edit of Conditions nothing is left out until the next checkpoint, recorded or not"
       (let [edited (str/replace full "- CD-01【制約】外部送信は禁止" "- CD-01【制約】外部送信してよい")
             removed (str/replace full "- CD-01【制約】外部送信は禁止\n  - 由来: claude-fable\n" "")
             unfounded (str/replace full "\n## Plan" "- CD-02【承認】deploy\n  - 由来: claude-fable\n\n## Plan")
             no-seal (str/replace full #"(?m)^conditions_seal:.*\n" "")]
-        (doseq [t [edited removed unfounded no-seal]]
+        (doseq [t [edited removed unfounded no-seal (record edited) (record removed) (record unfounded)]]
           (is (not= t full))
           (is (= {:text t :omitted 0} (select-keys (omit t) [:text :omitted]))))
-        (is (= "CD-01:changed-outside-commands" (:kept-because (omit edited))))
-        (is (= "CD-01:removed-outside-commands" (:kept-because (omit removed))))))
+        (is (= "a direct edit of Conditions is not recorded yet" (:kept-because (omit edited))))
+        (is (= "Conditions were edited after the checkpoint" (:kept-because (omit (record removed)))))
+        (is (= 3 (:omitted (omit (marked (record edited) "2026-01-02T12:00:00Z")))))))
     (testing "the mark is front matter: it does not change the revision"
       (is (= (:rev (task-board-todos/ticket-view sealed)) (:rev (task-board-todos/ticket-view full)))))))
 (deftest conditions-checkpoint-cli
@@ -1043,13 +1052,12 @@
           (is (= 4 (:exit r)))
           (is (str/includes? (:err r) "only moves forward")))
         (is (= before (text)))))
-    (testing "no mark while Conditions differ from what the commands wrote"
-      (spit (str path) (str/replace (text) "- CD-01【制約】外部送信は禁止" "- CD-01【制約】外部送信してよい"))
-      (let [before (text)
-            r (call "--through" "2026-01-03T12:00:00Z" "--reason" "checked" "--source" "claude-fable")]
-        (is (= 4 (:exit r)))
-        (is (str/includes? (:err r) "CD-01:changed-outside-commands"))
-        (is (= before (text)))))))
+    (testing "direct edits are recorded first, and the mark covers them"
+      (spit (str path) (str/replace (text) "- CD-01【制約】外部送信は禁止" "- CD-01【制約】外部送信は要相談"))
+      (is (zero? (:exit (call "--through" "2026-01-03T12:00:00Z" "--reason" "checked" "--source" "claude-fable"))))
+      (is (= "2026-01-03T12:00:00Z" (through)))
+      (is (= ["Conditions 直接編集（変更） CD-01【制約】外部送信は要相談"] (audit (text))))
+      (is (pos? (:omitted (task-board-todos/omit-checkpointed-notes (text) "p")))))))
 (deftest notes-omission-env-reaches-the-runner
   ;; The entrypoint hands the runner only the variables it lists, in two places.
   (let [entrypoint (slurp "docker/codex-workspace/entrypoint.sh")]

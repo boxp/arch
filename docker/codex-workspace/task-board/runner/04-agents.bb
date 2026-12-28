@@ -70,12 +70,14 @@
   "[{:id :text}] of `approvals` (verified by `review-owner-approvals`) that are
   not a reviewer designation, name this PR (at least one owner/repo reference and
   no other PR), name no head other than a prefix of `head`, fit
-  `claude-review-scope-limit` and carry no secret-shaped text or reply reference."
+  `claude-review-scope-limit` and carry no secret-shaped text or reply reference.
+  None when a direct edit removed a limit: claude gets no other line of Conditions, so
+  it could not tell that the approvals are no wider for it."
   [approvals pr-url head]
   (let [[_ o r num] (re-find #"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)" (str (normalize-pr-url pr-url)))
         h (some-> head str str/lower-case)
         this-pr? (fn [[ro rr rn]] (and (= rn num) (or (nil? ro) (and (= ro o) (= rr r)))))]
-    (if (or (nil? num) (str/blank? h) (not (sequential? approvals)))
+    (if (or (nil? num) (str/blank? h) (not (sequential? approvals)) (some :removed-limits approvals))
       []
       (vec (for [{:keys [id text]} approvals
                  :let [t (str/trim (str text))
@@ -138,32 +140,25 @@
   items of Conditions (not 【取消】) whose text mentions 配備前提: read when it
   starts exactly with `配備前提: <ticket>[、<ticket>…] が Done` and the free
   tail after it names no ticket id, `Done` or 前提; unreadable otherwise. :unknown
-  when Conditions as a whole fail the same check as `review-owner-approvals` (no todo module, no seal, an unreadable or
-  hand-changed line). Never throws."
+  without the todo module. A prerequisite a direct edit removed is still one until the
+  Owner path cancels it (Projects/task-board-conditions/spec.md rule 8); one whose text
+  is not recorded is unreadable. Never throws."
   [text]
   (if-not (and (string? text) @todo-module-loaded?)
     :unknown
     (try
-      (let [parse (resolve 'task-board-todos/parse-conditions)
-            problems (resolve 'task-board-todos/condition-problems)
-            seal-problems (resolve 'task-board-todos/seal-problems)
-            sealed (resolve 'task-board-todos/sealed)
-            conditions (parse text)]
-        (if (or (not (sealed text))
-                (seq (problems conditions))
-                (seq (seal-problems text conditions)))
-          :unknown
-          (let [found (for [c conditions
-                            :when (#{:approval :constraint :unconfirmed} (:kind c))
-                            :let [t (str/trim (str (:text c)))]
-                            :when (re-find deploy-prerequisite-marker-re t)]
+      (let [standing (remove (fn [c] (= :cancelled (:kind c))) ((resolve 'task-board-todos/parse-conditions) text))
+            lifted ((resolve 'task-board-todos/lifted-limits) text)
+            found (for [c (concat standing lifted)
+                        :let [t (if (nil? (:text c)) "配備前提" (str/trim (str (:text c) (when (= :plain (:kind c)) (str " " (str/join " " (:children c)))))))]
+                        :when (re-find deploy-prerequisite-marker-re t)]
                         (if-let [[_ ids] (let [m (re-find deploy-prerequisite-re t)]
                                                (when-not (and m (re-find deploy-prerequisite-tail-forbidden-re (str (nth m 2))))
                                                  m))]
                           {:id (:id c) :tickets (vec (distinct (re-seq #"[A-Z][A-Z0-9]*-[0-9]+" ids)))}
                           {:id (:id c) :unreadable? true}))]
-            {:items (vec (remove :unreadable? found))
-             :unreadable (vec (map :id (filter :unreadable? found)))})))
+        {:items (vec (distinct (remove :unreadable? found)))
+         :unreadable (vec (distinct (map :id (filter :unreadable? found))))})
       (catch Throwable e
         (log! (str "deploy prerequisites unavailable: " (.getMessage e)))
         :unknown))))
@@ -1389,7 +1384,7 @@
     (fs/create-dirs dir)
     (when-let [view (and (#{:implement :review-fix :blocked-retry} action) (todo-contract-agent? agent) (todo-view ticket-id))]
       (spit (str (fs/path dir "todo-start.edn")) (pr-str (select-keys view [:rev :mode])))
-      (refresh-todo-state! ticket-id))
+      (record-condition-edits! ticket-id))
     (spit (str prompt-path) (binding [*codex-plugin-plan* codex-plan] (prompt-for action ticket-id lane workspace agent ai-ops)))
     (mark-run! ticket-id run :running (merge {:action action :agent agent :lane lane :started-at (now-str)} ai-ops-fields))
     (let [todo-hooks? (and @todo-module-loaded? (#{:implement :review-fix :blocked-retry} action)
