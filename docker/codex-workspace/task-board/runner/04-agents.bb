@@ -747,7 +747,9 @@
   ;; the single exit below whichever branch (or exception) ends the gate.
   (let [histories (atom nil)
         ;; BOXP-1143 (spec rule 8): PRs a designated claude reviewed.
-        reviewers (atom {})]
+        reviewers (atom {})
+        ;; BOXP-887: where an unexpected exception happened.
+        progress (atom {:stage "pr-list"})]
    (cond-> (try
     ;; BOXP-952 (spec rule 8): one spelling per PR from the entry on.
     (let [pr-urls (vec (distinct (map normalize-pr-url (github-pr-urls last-message))))]
@@ -766,7 +768,16 @@
                ctx-missing []
                pass-notes []]
           (if-let [pr-url (first remaining)]
-            (let [pr-state (wait-for-pr-state! pr-url)]
+            (let [_ (reset! progress {:stage "pr-state" :url pr-url
+                                      ;; What the PRs before this one passed.
+                                      :kept {:gate-results results
+                                             :checked-pr-urls passed
+                                             :checked-pr-heads heads
+                                             :passed-low-priority-findings low-info
+                                             :merged-pr-urls merged
+                                             :pr-urls pr-urls}})
+                  pr-state (wait-for-pr-state! pr-url)
+                  _ (swap! progress assoc :stage "codex-review")]
               (cond
                 (not (:ok? pr-state))
                 (assoc pr-state
@@ -882,10 +893,19 @@
          :retryable? true
          :message "Review was requested without a GitHub PR URL or TASK_BOARD_REVIEW_PR: none marker."}))
     (catch Exception e
-      {:ok? false
-       :gate :pr-gate
-       :retryable? false
-       :message (.getMessage e)}))
+      ;; BOXP-887: enumerated values only; the exception text can hold gh stderr.
+      (let [{:keys [kind http-status]} (gh-failure (ex-data e))
+            {:keys [stage url kept]} @progress]
+        (assoc kept
+         :ok? false
+         :gate :pr-gate
+         :gate-failure-stage stage
+         :gate-failure-code kind
+         :gate-http-status http-status
+         :url url
+         :retryable? false
+         :gate-results (conj (vec (:gate-results kept)) ["pr-gate" "fail"])
+         :message (str "The PR gate stopped at " stage " (" kind "); this is not a pass.")))))
      (some? @histories) (assoc :review-history @histories)
      (seq @reviewers) (assoc :reviewers @reviewers))))
 

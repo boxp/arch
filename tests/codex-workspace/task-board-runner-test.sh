@@ -302,7 +302,7 @@ make_fake_gh() {
 set -euo pipefail
 
 if [[ "${GH_FAKE_FAIL:-false}" == true ]]; then
-  echo "gh api failed: token=super-secret-token" >&2
+  echo "${GH_FAKE_FAIL_TEXT:-gh api failed: token=super-secret-token}" >&2
   exit 1
 fi
 
@@ -2342,27 +2342,42 @@ test_review_with_conflict_is_blocked() {
   assert_run_summary_contains "${state}" BOXP-403 ':status :retrying'
 }
 
+# BOXP-887: only a refused login, missing access or a missing PR stops for the Owner;
+# any other unreadable PR state goes back to the assignee within the retry limit.
 test_pr_gate_api_failure_is_audited() {
-  local tmp vault state bin
-  tmp="$(mktemp -d)"
-  vault="${tmp}/vault"
-  state="${tmp}/state"
-  bin="${tmp}/bin"
-  mkdir -p "${bin}"
-  make_fake_codex "${bin}"
-  make_fake_gh "${bin}"
-  write_board "${vault}" "- [ ] [[Tickets/BOXP-417|BOXP-417: pr api failure]] #ticket status::in-progress"
-  write_ticket "${vault}" BOXP-417 in-progress codex boxp/example
+  local tmp vault state bin kind text lane summary
+  while IFS='|' read -r kind text lane; do
+    tmp="$(mktemp -d)"
+    vault="${tmp}/vault"
+    state="${tmp}/state"
+    bin="${tmp}/bin"
+    mkdir -p "${bin}"
+    make_fake_codex "${bin}"
+    make_fake_gh "${bin}"
+    write_board "${vault}" "- [ ] [[Tickets/BOXP-417|BOXP-417: pr api failure]] #ticket status::in-progress"
+    write_ticket "${vault}" BOXP-417 in-progress codex boxp/example
 
-  PATH="${bin}:$PATH" GH_FAKE_FAIL=true CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/123\nTASK_BOARD_RESULT: review' run_tick "${vault}" "${state}" env >/tmp/task-board-pr-api-failure.out
+    PATH="${bin}:$PATH" CODEX_TASK_BOARD_PR_GATE_POLL_SECONDS=1 GH_FAKE_FAIL=true GH_FAKE_FAIL_TEXT="${text}" CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/123\nTASK_BOARD_RESULT: review' run_tick "${vault}" "${state}" env >"${tmp}/out"
 
-  assert_file_contains "${vault}/Boards/Task Board.md" '\[\[Tickets/BOXP-417\|BOXP-417: pr api failure\]\].*status::blocked'
-  assert_file_contains "${vault}/Tickets/BOXP-417.md" 'category=pr-gate-pr-gate'
-  assert_file_contains "${vault}/Tickets/BOXP-417.md" 'reason='
-  assert_file_not_contains "${vault}/Tickets/BOXP-417.md" 'super-secret-token'
-  assert_file_contains "${vault}/Tickets/BOXP-417.md" 'inspect run artifacts:'
-  assert_run_summary_contains "${state}" BOXP-417 ':gate :pr-gate'
-  assert_file_not_contains "$(find "${state}/runs/BOXP-417" -name summary.edn -print | sort | tail -n 1)" 'super-secret-token'
+    assert_file_contains "${vault}/Boards/Task Board.md" "\[\[Tickets/BOXP-417\|BOXP-417: pr api failure\]\].*status::${lane}"
+    if [[ "${lane}" == blocked ]]; then
+      assert_file_contains "${vault}/Tickets/BOXP-417.md" 'category=pr-gate-pr-gate'
+      assert_file_contains "${vault}/Tickets/BOXP-417.md" 'reason='
+      assert_file_contains "${vault}/Tickets/BOXP-417.md" 'inspect run artifacts:'
+    else
+      assert_file_contains "${vault}/Tickets/BOXP-417.md" 'Retrying with Codex instruction 1/2'
+      assert_run_summary_contains "${state}" BOXP-417 ':status :retrying'
+    fi
+    assert_run_summary_contains "${state}" BOXP-417 ':gate :pr-gate'
+    assert_run_summary_contains "${state}" BOXP-417 ":gate-failure-code \"${kind}\""
+    summary="$(find "${state}/runs/BOXP-417" -name summary.edn -print | sort | tail -n 1)"
+    assert_file_not_contains "${summary}" 'super-secret-token'
+    assert_file_not_contains "${vault}/Tickets/BOXP-417.md" 'super-secret-token'
+    assert_file_not_contains "${tmp}/out" 'super-secret-token'
+  done <<'CASES'
+unknown|gh api failed: token=super-secret-token|in-progress
+auth|HTTP 401: Bad credentials token=super-secret-token|blocked
+CASES
 }
 
 test_fable_review_gate_retry_keeps_fable_assignee() {
