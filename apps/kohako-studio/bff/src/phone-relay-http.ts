@@ -160,9 +160,17 @@ export async function handleOwner(
 
 export const HERMES_PATH = '/internal/v1/phone-relay'
 
+/** Hermes の session id → 依頼の起点。本人の家の会話は kohako、本人の Even AI の会話は evenai、ほかは undefined。 */
+function hermesOrigin(sessionId: unknown): 'kohako' | 'evenai' | undefined {
+  if (sessionOwner(sessionId)?.principal === 'owner') return 'kohako'
+  const even = typeof sessionId === 'string' ? /^kohako-web-evenai-([0-9a-z]+)$/.exec(sessionId) : null
+  return even && sessionOwner(`kohako-web-${even[1]}`) ? 'evenai' : undefined
+}
+
 /**
- * コハコ（Hermes）の口。Hermes の API キーで認証し、本人の家の会話（kohako-web-<開始時刻>）からだけ、
- * 起点 kohako の依頼を置く・コハコ起点の依頼を見る。許可・取消・停止・機能の切り替えはできない。
+ * コハコ（Hermes）の口。Hermes の API キーで認証し、本人の家の会話（kohako-web-<開始時刻>）と、
+ * BOXP-1505 で本人の Even AI の会話（kohako-web-evenai-<開始時刻>、再生の操作 media だけ）から、
+ * 依頼を置く・同じ起点の依頼を見る。許可・取消・停止・機能の切り替えはできない。
  */
 export async function handleHermes(
   req: IncomingMessage,
@@ -179,17 +187,19 @@ export async function handleHermes(
   const p = parse(body)
   if (!p.ok || !isRecord(p.x)) return json(400, { error: 'invalid' })
   const { sessionId, op, ...rest } = p.x
-  if (sessionOwner(sessionId)?.principal !== 'owner') return json(403, { error: 'forbidden' })
+  const from = hermesOrigin(sessionId)
+  if (!from) return json(403, { error: 'forbidden' })
   if (op === 'create') {
     if (Object.keys(rest).some((k) => k !== 'verb' && k !== 'args')) return json(400, { error: 'invalid' })
-    return reply(json, await relay.create('kohako', rest))
+    if (from === 'evenai' && rest.verb !== 'media') return json(403, { error: 'forbidden' })
+    return reply(json, await relay.create(from, rest))
   }
   if (op === 'get') {
     const id = rest.id
     if (Object.keys(rest).length !== 1 || typeof id !== 'string' || !new RegExp(`^${ID}$`).test(id))
       return json(400, { error: 'invalid' })
     const r = await relay.get(id)
-    if (r.status !== 200 || r.request.origin !== 'kohako') return json(404, { error: 'not_found' })
+    if (r.status !== 200 || r.request.origin !== from) return json(404, { error: 'not_found' })
     return json(200, r.request)
   }
   return json(400, { error: 'invalid' })
