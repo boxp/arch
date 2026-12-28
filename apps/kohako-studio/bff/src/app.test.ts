@@ -1194,7 +1194,8 @@ it('resumes a notification reply after a BFF restart without executing it twice 
     expect(executions).toBe(1)
   } finally {
     await stop(s)
-    await rm(dir, { recursive: true, force: true })
+    // 止めた後にも通知の保存が残り、消す途中のフォルダーへ書くことがある（ENOTEMPTY）。その時は少し待って消し直す（BOXP-1492）。
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
   }
 })
 
