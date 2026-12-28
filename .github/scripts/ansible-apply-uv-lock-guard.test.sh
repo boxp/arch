@@ -117,7 +117,9 @@ step() { # step EVENT CHANGED_FILES [REQUESTED_NODES]
   (cd "$repo_root" && PATH="$tmp/bin:$PATH" GITHUB_REPOSITORY=o/r GITHUB_RUN_NUMBER=100 BEFORE_SHA=aaa AFTER_SHA=bbb \
     GITHUB_OUTPUT="$tmp/output" GITHUB_STEP_SUMMARY="$tmp/summary" \
     EVENT_NAME="$1" CHANGED_FILES="$2" REQUESTED_NODES="${3-}" bash -e "$tmp/step.sh") >"$tmp/out" 2>&1 ||
-    { echo "exit non-zero"; return; }
+    {
+      echo "exit non-zero"; return
+    }
   sed -n 's/^nodes=//p' "$tmp/output"
 }
 good
