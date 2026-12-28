@@ -448,7 +448,8 @@
       datasourceTemplate: "git-refs"
     },
     // - gh-actions-lock (BOXP-235): actions-lock-verify.yml の GH_ACTIONS_LOCK_VERSION と
-    //   この file 先頭の constraints.ghActionsLock を同じ depName で抽出し、1 つの PR で両方上げる。
+    //   この file 先頭の constraints.ghActionsLock を同じ depName で抽出し、1 つの PR で両方上げる
+    //   (1 つの PR にまとめるのは下の packageRules の group "gh-actions-lock"。BOXP-1494)。
     {
       customType: "regex",
       managerFilePatterns: ["/^\\.github/workflows/actions-lock-verify\\.yml$/", "/^renovate\\.json5$/"],
@@ -822,6 +823,23 @@
       dependencyDashboardApproval: true,
       automerge: false,
       addLabels: ["manual-review-required"],
+    },
+    // BOXP-1494: 承認制の依存を、承認制でない group に入れない。Renovate は branch の承認要否を
+    // 「中の更新に 1 つでも承認制があれば branch 全体が承認待ち」で決める (updates/generate.ts)。
+    // gh-actions-lock の版は actions-lock-verify.yml にもあり、上の BOXP-207 の週次 group
+    // (matchFileNames: .github/workflows/**) に入るので、BOXP-852 で承認制にした 2026-12-02 から
+    // 週次の workflows PR 全体が Pending Approval になり、4 週間出なかった (217 更新のうち承認制は 1 つ)。
+    // gh-actions-lock だけの group に分け、workflow と renovate.json5 (constraints.ghActionsLock) の
+    // 2 か所を 1 つの branch (renovate/gh-actions-lock) で上げる。承認制・自動 merge なしは上の rule のまま。
+    // この rule は上の週次 group の rule より後に置く (後の groupName が勝つ)。
+    // 承認制の依存を新しく足すときは、検査用 Renovate の dry-run で、同じ branch に承認制でない更新が
+    // 入っていないことを確かめる (仕様: Obsidian Projects/renovate-coverage-audit/coverage-gate-spec.md 10 章)。
+    {
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["github/gh-actions-lock"],
+      groupName: "gh-actions-lock",
+      additionalBranchPrefix: "",
+      commitMessageSuffix: "",
     },
     // BOXP-852, BOXP-459: video-rotator の @ffmpeg/core・@ffmpeg/ffmpeg・@ffmpeg/util は組で動くので、
     // 1 つの PR にまとめて自動 merge しない。CI は build だけなので、ブラウザで WebM→MP4 変換を試してから merge する。
