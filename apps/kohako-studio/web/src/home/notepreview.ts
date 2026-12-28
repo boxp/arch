@@ -273,7 +273,7 @@ export function initNotePreview(opts: {
             ...error,
             message:
               isImage && status === 404
-                ? '画像が見つからないか、形式が違うか、5 MiB を超えているため表示できません'
+                ? '画像が見つからないか、形式が違うため表示できません'
                 : error.message.replace('ノート', isImage ? '画像' : 'PDF'),
           })
           reloadBtn.hidden = !error.retry
