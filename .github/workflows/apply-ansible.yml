@@ -4,7 +4,9 @@ name: Apply Ansible
 # 対応表と fail-closed の規則は .github/scripts/ansible-apply-targets.sh を参照。
 #   - worker 限定の差分 (worker-image.yml / worker 専用 role・files) -> golyat-* のみ
 #   - control plane 限定の差分 (control-plane.yml / node-shanghai-N.yml / CP 専用 role) -> 該当 shanghai-* のみ
-#   - 共有物 (inventories, vars/nodes.yml, uv.lock, 共用 role ...) や参照先が解決できない差分 -> 従来通り全ノード
+#   - uv.lock だけの差分 -> 適用対象なし。push 全体の差分と過去の適用の成否を確かめられた時だけで、
+#     それ以外は全ノード (BOXP-1488、.github/scripts/ansible-apply-uv-lock-guard.sh)
+#   - 共有物 (inventories, vars/nodes.yml, 共用 role ...) や参照先が解決できない差分 -> 従来通り全ノード
 #   - vars/*.yml は読み込む playbook から解決 (worker 専用の vars/worker_nodes.yml -> golyat-* のみ)
 #   - tests / docs / workflow 自身のみの差分 -> 適用対象なし (apply job は起動しない)
 on:
@@ -15,6 +17,8 @@ on:
       - '.github/workflows/apply-ansible.yml'
       - '.github/scripts/ansible-apply-targets.sh'
       - '.github/scripts/ansible-apply-targets.test.sh'
+      - '.github/scripts/ansible-apply-uv-lock-guard.sh'
+      - '.github/scripts/ansible-apply-uv-lock-guard.test.sh'
   workflow_dispatch:
     inputs:
       nodes:
@@ -32,6 +36,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read # 過去の Apply Ansible の成否を読む (BOXP-1488)
     outputs:
       nodes: ${{ steps.select.outputs.nodes }}
     steps:
@@ -41,7 +46,9 @@ jobs:
           persist-credentials: false
 
       - name: Self-test target resolver
-        run: .github/scripts/ansible-apply-targets.test.sh
+        run: |
+          .github/scripts/ansible-apply-targets.test.sh
+          .github/scripts/ansible-apply-uv-lock-guard.test.sh
 
       - name: Get changed files
         id: changed-files
@@ -54,6 +61,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_and_modified_files }}
           REQUESTED_NODES: ${{ inputs.nodes }}
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -66,6 +76,14 @@ jobs:
             fi
             EXPLAIN="$(echo "$CHANGED_FILES" | .github/scripts/ansible-apply-targets.sh --explain - 2>&1 >/dev/null)"
             NODES="$(echo "$CHANGED_FILES" | .github/scripts/ansible-apply-targets.sh -)"
+            # BOXP-1488: uv.lock だけの変更は、guard が確かめられた時だけ適用しない
+            if [ "$NODES" != '[]' ] &&
+              [ "$(echo "$CHANGED_FILES" | .github/scripts/ansible-apply-targets.sh --skip-uv-lock-only -)" = '[]' ]; then
+              if REASON="$(.github/scripts/ansible-apply-uv-lock-guard.sh)"; then
+                NODES='[]'
+              fi
+              EXPLAIN="$EXPLAIN"$'\n'"${REASON:-uv.lock-only skip not used: the check itself failed}"
+            fi
           fi
           echo "nodes=$NODES" >> "$GITHUB_OUTPUT"
           {

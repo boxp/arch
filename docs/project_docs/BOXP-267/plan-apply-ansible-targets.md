@@ -27,6 +27,7 @@
 | `ansible/vars/*.yml` | その vars を読み込む playbook のノード (`nodes.yml` は CP+worker=全ノード、`worker_nodes.yml` は `golyat-*`、未参照は全ノード) — BOXP-269 #13811 で追加 |
 | `ansible/group_vars/control_plane.yml` | 全 `shanghai-*` |
 | `ansible/tests/**`, `*.md`, `.ansible-lint`, `roles/*/molecule/**` | なし |
+| `ansible/uv.lock` だけ (Ansible 側の他の変更なし) | なし。確かめられない時は全ノード — BOXP-1488 で追加、[計画](../BOXP-1488/plan.md) |
 | それ以外の `ansible/**` (inventories, vars, uv.lock, pyproject, ansible.cfg ...) | 全ノード (従来通り) |
 | `ansible/` 外 (workflow 自身、docs) | なし |
 
