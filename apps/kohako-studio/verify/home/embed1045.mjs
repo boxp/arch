@@ -177,7 +177,7 @@ for (const [device, viewport, mobile] of [
     check('np-name-only-tried-in-order', JSON.stringify(imageRequests.filter((p) => p.endsWith("合成図.png"))) === JSON.stringify([`${V}合成図.png`, `${V}attachments/合成図.png`]), imageRequests)
     check('np-markdown-image-percent', list[1].loaded && list[1].src === `${V}attachments/合成 写真.png`, list[1])
     check('np-width-120', list[2].loaded && list[2].w === 120 && list[2].src === 'attachments/合成の幅.png', list[2])
-    check('np-missing-shows-reason', list[3].hidden && list[3].msg === '表示できません（消えた図.png）: 素材が見つかりません。vault にも家の素材置き場にもありません。', list[3])
+    check('np-missing-shows-reason', list[3].hidden && list[3].msg === '表示できません（消えた図.png）: 画像が見つからないか、30 MiB を超えています。', list[3])
     check('np-missing-tried-4', imageRequests.filter((p) => p.endsWith('消えた図.png')).length === 4, imageRequests)
     const text = await page.$eval('#note-preview-body', (b) => b.textContent)
     check('np-text-continues', ['の後ろの文。', 'の後ろの文も読める。', '最後の段落。'].every((s) => text.includes(s)), text)

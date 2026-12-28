@@ -10,6 +10,7 @@ on:
       - '.github/workflows/plan-ansible-control-plane.yml'
       - '.github/scripts/ansible-plan-cp-*.sh'
       - '.github/scripts/cp-mutation-lock*.sh'
+      - '.github/scripts/ansible-apply-*.sh'
       - '.github/workflows/apply-ansible.yml'
       - '.github/workflows/upgrade-k8s.yml'
       - '.github/workflows/worker-hwe-kernel.yml'
@@ -39,5 +40,9 @@ jobs:
         run: .github/scripts/cp-mutation-lock.test.sh
       - name: Run control plane conflict search tests (BOXP-920)
         run: .github/scripts/ansible-plan-cp-conflicts.test.sh
+      - name: Run Apply target selection tests (BOXP-1488)
+        run: |
+          .github/scripts/ansible-apply-targets.test.sh
+          .github/scripts/ansible-apply-uv-lock-guard.test.sh
       - name: Run bastion Access credential reader tests (BOXP-1014)
         run: .github/scripts/bastion-cf-access-env.test.sh

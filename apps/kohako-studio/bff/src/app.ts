@@ -5,6 +5,7 @@ import { type MediaResult, mediaType, syntheticMedia } from './media.js'
 import { folderPathOk, syntheticFiles, type FilesResult } from './files.js'
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { type Notes, notePathOk, syntheticNote } from './notes.js'
+import { sendNoteImage } from './note-image.js'
 import type { NoteChat } from './note-chat.js'
 import { createIncidents, syntheticIncidents } from './incidents.js'
 import { must } from './must.js'
@@ -656,6 +657,11 @@ export function createApp(opts: {
         if (!opts.hermes) return json(503, { error: 'image_unavailable' })
         const params = new URL(req.url ?? '/', 'http://localhost').searchParams
         if (params.getAll('path').length !== 1) return json(400, { error: 'invalid' })
+        // BOXP-1485: 資料の埋め込みだけが for=note を付ける（1 枚 30 MiB）。会話・票の欄は付けず 5 MiB のまま。
+        const use = params.getAll('for')
+        if (use.length > 1 || (use.length === 1 && use[0] !== 'note')) return json(400, { error: 'invalid' })
+        if (use.length)
+          return await sendNoteImage(must(params.get('path')), opts.hermes, res, json, 'image_unavailable')
         try {
           const image = await opts.hermes.vaultImage(must(params.get('path')))
           if (!image) return json(404, { error: 'image_unavailable' })
@@ -957,20 +963,7 @@ export function createApp(opts: {
             return res.end(bytes)
           }
           if (!opts.hermes) return note(503, { error: 'image_unavailable' })
-          try {
-            const image = await opts.hermes.vaultImage(path)
-            if (!image) return note(404, { error: 'not_found' })
-            res.writeHead(200, {
-              'content-type': image.mime,
-              'content-length': image.data.length,
-              'cache-control': 'private, no-store',
-              'x-content-type-options': 'nosniff',
-              'content-security-policy': "default-src 'none'; sandbox",
-            })
-            return res.end(image.data)
-          } catch {
-            return note(502, { error: 'image_unavailable' })
-          }
+          return await sendNoteImage(path, opts.hermes, res, note, 'not_found')
         }
         if (route === 'notes/media') {
           if (typeof path !== 'string' || !mediaType(path)) return note(400, { error: 'invalid' })
