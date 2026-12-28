@@ -13,7 +13,7 @@ import type { createHermes } from './hermes.js'
 
 // 実際のファイルへ書き込み（fsync）の順番を待つので、混んだ CI では waitFor の既定 1 秒に収まらないことがある（BOXP-1307）。
 // 延ばすのは待つ上限だけ。条件が満たされなければ、これまでどおり落ちる。
-const waitFor = <T>(fn: () => T | Promise<T>) => vi.waitFor(fn, { timeout: 15_000 })
+const waitFor = <T>(fn: () => T | Promise<T>) => vi.waitFor(fn, { timeout: 15_000, interval: 5 })
 vi.setConfig({ testTimeout: 60_000 })
 
 type Approval = { description: string; command: string; choices: string[] }
