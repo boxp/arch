@@ -148,6 +148,43 @@
   become: true
   when: ansible_facts['os_family'] == "Debian"
 
+# BOXP-1499: the hourly service reads only this file, so repeat the two global directives of
+# Ubuntu's /etc/logrotate.conf that it needs. The daily logrotate already applies the same values.
+# - su: without it logrotate skips every log while /var/log is 0775 root:syslog (rsyslog tmpfiles.d)
+# - create: without it rsyslogd (user syslog) cannot recreate a rotated log while /var/log is 0755
+- name: Configure rsyslog logrotate directives needed by the hourly service
+  ansible.builtin.lineinfile:
+    path: /etc/logrotate.d/rsyslog
+    regexp: "{{ item.regexp }}"
+    line: "        {{ item.line }}"
+    insertafter: '^\{'
+    create: false
+  loop:
+    - { regexp: '^\s*su\s+', line: 'su root adm' }
+    - { regexp: '^\s*create(\s|$)', line: 'create' }
+  loop_control:
+    label: "{{ item.line }}"
+  become: true
+  when: ansible_facts['os_family'] == "Debian"
+
+# BOXP-1504: logrotate never creates a missing log (missingok), and rsyslogd (user syslog) cannot
+# while /var/log is 0755, so a lost file stays lost. Existing content and timestamps are kept.
+# No HUP or restart: rsyslogd retries by itself and resumes once the file exists.
+- name: Ensure rsyslog log files exist and are writable by rsyslogd
+  ansible.builtin.file:
+    path: "/var/log/{{ item }}"
+    state: touch
+    owner: syslog
+    group: adm
+    mode: '0640'
+    access_time: preserve
+    modification_time: preserve
+  loop:
+    - syslog
+    - auth.log
+  become: true
+  when: ansible_facts['os_family'] == "Debian"
+
 - name: Deploy hourly logrotate systemd service for rsyslog
   ansible.builtin.copy:
     dest: /etc/systemd/system/logrotate-rsyslog-hourly.service

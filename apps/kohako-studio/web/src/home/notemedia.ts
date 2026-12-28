@@ -4,9 +4,11 @@
  */
 export class MediaError extends Error {
   retry: boolean
-  constructor(message: string, retry = false) {
+  missing: boolean
+  constructor(message: string, retry = false, missing = false) {
     super(message)
     this.retry = retry
+    this.missing = missing
   }
 }
 export type MediaLoader = {
@@ -16,10 +18,13 @@ export type MediaLoader = {
 }
 export const UNPLAYABLE = 'この端末では再生できない形式です。'
 export const UNSHOWABLE = 'この端末では表示できない形式です。'
+/** BOXP-1485: <img> では vault の画像の 404 と 413 を見分けられないので、両方の可能性を出す。 */
+export const IMAGE_MISSING = '画像が見つからないか、30 MiB を超えています。'
 export const UNREACHABLE = '家では開けない場所か形式です。'
 
 export function mediaFailure(status: number): MediaError {
-  if (status === 404) return new MediaError('素材が見つかりません。vault にも家の素材置き場にもありません。')
+  if (status === 404)
+    return new MediaError('素材が見つかりません。vault にも家の素材置き場にもありません。', false, true)
   if (status === 413) return new MediaError('大きすぎます（画像 5 MiB・動画と音声 30 MiB まで）。')
   if (status === 400) return new MediaError(UNREACHABLE)
   if (status === 401 || status === 403) return new MediaError('Cloudflare Access でログインし直してください。', true)

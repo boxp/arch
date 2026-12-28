@@ -13,7 +13,7 @@ import type { createHermes } from './hermes.js'
 
 // 実際のファイルへ書き込み（fsync）の順番を待つので、混んだ CI では waitFor の既定 1 秒に収まらないことがある（BOXP-1307）。
 // 延ばすのは待つ上限だけ。条件が満たされなければ、これまでどおり落ちる。
-const waitFor = <T>(fn: () => T | Promise<T>) => vi.waitFor(fn, { timeout: 15_000 })
+const waitFor = <T>(fn: () => T | Promise<T>) => vi.waitFor(fn, { timeout: 15_000, interval: 5 })
 vi.setConfig({ testTimeout: 60_000 })
 
 type Approval = { description: string; command: string; choices: string[] }
@@ -88,7 +88,10 @@ const dirs: string[] = []
 afterEach(async () => {
   await Promise.all(ledgers.splice(0).map((l) => l.flush()))
   await stopServers()
-  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+  // 停止の後の終了処理が保存をもう 1 つ積み、消す途中のフォルダーへ書くことがある（ENOTEMPTY）。その時は少し待って消し直す（BOXP-1490）。
+  await Promise.all(
+    dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })),
+  )
   vi.restoreAllMocks()
 })
 type Reply = { requestId: string; runId: string; claimedAt: string }

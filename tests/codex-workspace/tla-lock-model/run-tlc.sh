@@ -4,14 +4,15 @@
 #
 # 使い方:
 #   JAVA=/path/to/java TLA2TOOLS_JAR=/path/to/tla2tools.jar ./run-tlc.sh [small|large]
-#   ./run-tlc.sh --fetch DIR      # tla2tools.jar v1.8.0 を DIR に取得 (sha256 を確認)
+#   ./run-tlc.sh --fetch DIR      # tla2tools.jar v1.7.4 を DIR に取得 (sha256 を確認)
 # 出力: 1 行 = 版 性質 結果 生成状態数 (違反なら反例の手数)。expected.tsv と違えば終了コード 1。
 # 反例の全文は $TLC_OUT (既定: 一時ディレクトリ) の <版>.<性質>.out に残る。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-JAR_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-JAR_SHA256="b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
+# v1.8.0 は上流の master build のたびに同じ URL のまま jar が作り直される版なので使わない (BOXP-1496)。
+JAR_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+JAR_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 if [[ "${1:-}" == "--fetch" ]]; then
   dir="${2:?usage: run-tlc.sh --fetch DIR}"
@@ -79,7 +80,7 @@ for v in "${variants[@]}"; do
       echo "CHECK_DEADLOCK FALSE"
     } >"${cfg}"
     log="${out}/${name}.${p}.out"
-    "${JAVA}" -XX:+UseParallelGC -Djava.io.tmpdir="${out}/tmp" -cp "${TLA2TOOLS_JAR}" tlc2.TLC -noGenerateSpecTE \
+    "${JAVA}" -XX:+UseParallelGC -Djava.io.tmpdir="${out}/tmp" -cp "${TLA2TOOLS_JAR}" tlc2.TLC \
       -workers 1 -metadir "${out}/meta/${name}.${p}" -config "${cfg}" TaskRunnerLock.tla >"${log}" 2>&1 || true
     states="$(sed -n 's/^\([0-9]*\) states generated.*/\1/p' "${log}" | tail -n 1)"
     if grep -q 'Model checking completed. No error has been found.' "${log}"; then

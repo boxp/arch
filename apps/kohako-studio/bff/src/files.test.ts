@@ -64,10 +64,7 @@ it('HTTP は本人の一覧・画像と検証用の合成一覧を分離する',
     key: 'key',
     fetch: async () => {
       calls++
-      return Response.json({
-        mime: 'image/png',
-        data: Buffer.from('synthetic').toString('base64'),
-      })
+      return new Response('synthetic', { headers: { 'content-type': 'image/png', 'content-length': '9' } })
     },
   })
   const server = createServer(

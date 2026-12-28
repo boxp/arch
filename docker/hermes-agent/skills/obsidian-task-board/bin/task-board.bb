@@ -711,7 +711,8 @@
 ;; BOXP-1448: 委任済み作業の残課題の起票。仕様: vault Projects/task-board-follow-up/spec.md
 ;; このブロックは boxp/dotfiles と boxp/arch (Hermes) の helper で同じ内容にする。
 (def follow-up-max-depth 3)
-(def follow-up-max-ready 5)
+(def follow-up-max-unfinished 5)
+(def follow-up-max-total 20)
 (def follow-up-assignee-re
   #"fable|claude-(?:fable|opus|sonnet)|codex(?:-[a-z0-9.-]+)?|localllm(?:-coder)?|antigravity")
 
@@ -765,8 +766,31 @@
 (defn inherited-constraints
   "F8: the parent's constraints in force. Approvals are never copied."
   [ticket]
-  (when-let [[start end] (find-section-range (:body-lines ticket) "Conditions")]
-    (vec (keep #(second (re-matches #"- (CD-\d+【(?:制約|要確認)】.*)" %)) (subvec (:body-lines ticket) start end)))))
+  ;; BOXP-1497/1503: lines are split into items and children as task_board_todos.bb
+  ;; parse-conditions splits them (spec rule 3). A line in any other form is a constraint as
+  ;; it is written, so it is copied too. A line written as an approval or a cancellation is
+  ;; not, with its children; unlike the parser, a blank line does not end those children.
+  (let [lines (->> (:body-lines ticket)
+                   (drop-while #(not (re-matches #"## Conditions[ \t]*" %)))
+                   rest
+                   (take-while #(not (str/starts-with? % "## "))))]
+    (:out
+     (reduce
+      (fn [{:keys [under] :as acc} line]
+        (let [words (str/trim (str/replace line #"^\s*(?:[-*+]\s+|[-*+]$)?(?:\[.?\](?:\s+|$))?" ""))
+              indented? (and under (re-find #"^\s+\S" line))]
+          (cond
+            (re-matches #"\s*(?:(?:[-*+]|\d+[.)])\s*)?(?:\[.?\])?\s*" line)
+            (if (or indented? (= :skip under)) acc (assoc acc :under nil))
+            (and indented? (not (re-find #"^\s*[-*]\s+(?:\[.?\]\s+)?CD-" line)))
+            (if (or (= :skip under) (re-find #"^\s*[-*]\s*(?:由来|取消理由|取消者):" line))
+              acc
+              (update acc :out conj words))
+            (re-find #"^CD-\d+【(?:承認|取消)】" words) (assoc acc :under :skip)
+            (re-matches #"CD-\d+\s*(?:【[^】]*】)?" words) (assoc acc :under :copy)
+            :else (-> acc (assoc :under :copy) (update :out conj words)))))
+      {:under nil :out []}
+      lines))))
 
 (defn follow-up-context [opts parent constraints deps]
   (str (when-let [c (present (:context opts))] (str (str/trimr c) "\n"))
@@ -856,8 +880,11 @@
                                     "; give --assignee, or --hold \"REASON\" when only the Owner can start it")))
                   _ (when (and (not hold?) (>= (follow-up-depth vault parent-id) follow-up-max-depth))
                       (refuse! (str parent-id " is already " follow-up-max-depth " follow-ups deep; use --hold \"REASON\" to ask the Owner")))
-                  _ (when (and (not hold?) (>= (count (remove :hold? siblings)) follow-up-max-ready))
-                      (refuse! (str parent-id " already has " follow-up-max-ready " started follow-ups; use --hold \"REASON\" to ask the Owner")))
+                  started (remove :hold? siblings)
+                  _ (when (and (not hold?) (>= (count (remove #(= "done" (fm-get (:fm %) "status")) started)) follow-up-max-unfinished))
+                      (refuse! (str parent-id " already has " follow-up-max-unfinished " unfinished follow-ups; create it after one of them is done, or use --hold \"REASON\" to ask the Owner")))
+                  _ (when (and (not hold?) (>= (count started) follow-up-max-total))
+                      (refuse! (str parent-id " already started " follow-up-max-total " follow-ups in total; use --hold \"REASON\" to ask the Owner")))
                   opts (check-claude-effort opts assignee)
                   id (next-ticket-id vault board)
                   rev (new-rev)
