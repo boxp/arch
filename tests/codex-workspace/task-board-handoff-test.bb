@@ -254,17 +254,27 @@
       (let [t (add-condition base-ticket "制約" "引き継ぎ不可" "claude-opus")
             t ((todos 'conditions-cancel) t {:source "claude-opus" :reason "不要"} "CD-01")]
         (is (= {:forbid? false :narrow [] :unreadable? false} (rules t)))))
-    (testing "a hand-written or rewritten line about 引き継ぎ refuses (fail-closed)"
+    (testing "a line written by hand limits like any other; one that mentions 引き継ぎ in another form refuses (Projects/task-board-conditions/spec.md rules 1, 3)"
       (let [t (add-condition base-ticket "制約" "テストは CI で" "claude-opus")]
-        (is (true? (:unreadable? (rules (str/replace t "テストは CI で" "引き継ぎ先: codex"))))))
-      (is (true? (:unreadable? (rules (str/replace base-ticket "## Plan" "## Conditions\n\n- 引き継ぎ不可\n\n## Plan")))))
-      (testing "a sealed 引き継ぎ不可 deleted or rewritten by hand refuses (codex review of arch#16000)"
+        (is (= {:forbid? false :narrow ["codex"] :unreadable? false} (rules (str/replace t "テストは CI で" "引き継ぎ先: codex")))))
+      (is (true? (:forbid? (rules (str/replace base-ticket "## Plan" "## Conditions\n\n- 引き継ぎ不可\n\n## Plan")))))
+      (is (= ["codex"] (:narrow (rules (str/replace base-ticket "## Plan" "## Conditions\n\n- CD-01【承認】引き継ぎ先: codex\n\n## Plan")))) "an approval by hand can only narrow")
+      (is (true? (:unreadable? (rules (str/replace base-ticket "## Plan" "## Conditions\n\n- 引き継ぎは相談してから\n\n## Plan")))))
+      (testing "引き継ぎ不可 deleted, rewritten or cancelled by hand still forbids until the Owner path cancels it (rule 8, example 9)"
         (let [t (add-condition base-ticket "制約" "引き継ぎ不可" "claude-opus")
+              record (todos 'record-direct-edits)
               deleted (str/replace t #"(?m)^- CD-01.*\n(  - .*\n)*" "")]
           (is (not (re-find #"(?m)^- CD-01" deleted)))
-          (is (not (:forbid? (rules deleted))) "the deleted line itself is gone")
-          (is (true? (:unreadable? (rules deleted))))
-          (is (true? (:unreadable? (rules (str/replace t "引き継ぎ不可" "テストは CI で")))))))
+          (doseq [text [deleted (str/replace t #"(?m)^- CD-01【制約】引き継ぎ不可" "- CD-01【制約】テストは CI で") (str/replace t #"(?m)^- CD-01【制約】" "- CD-01【取消】")]
+                  text [text (record text)]]
+            (is (true? (:forbid? (rules text)))))
+          (is (= {:forbid? false :narrow [] :unreadable? false}
+                 (rules ((todos 'conditions-cancel) deleted {:source "hermes-agent" :reason "不要"} "CD-01"))))
+          (testing "when Notes do not say what was removed, it may have been one"
+            (is (true? (:unreadable? (rules (str/replace deleted #"(?m)^.*Conditions add CD-01.*\n" ""))))))
+          (testing "removing something else forbids nothing"
+            (is (= {:forbid? false :narrow [] :unreadable? false}
+                   (rules (str/replace (add-condition base-ticket "制約" "テストは CI で" "claude-opus") #"(?m)^- CD-01.*\n(  - .*\n)*" "")))))))
       (testing "an unreadable line about something else does not"
         (is (false? (:unreadable? (rules (str/replace base-ticket "## Plan" "## Conditions\n\n- テストは CI で\n\n## Plan")))))))))
 

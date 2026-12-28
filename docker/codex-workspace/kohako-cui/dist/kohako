@@ -2260,6 +2260,28 @@ var import_node_child_process = require("node:child_process");
 
 // src/api.mjs
 var import_promises = require("node:fs/promises");
+
+// src/deadline.mjs
+async function withDeadline(ms, work, outer) {
+  const stop = new AbortController();
+  let cut, timer;
+  const dead = new Promise((_, reject) => {
+    cut = () => {
+      stop.abort();
+      reject(new Error("timeout"));
+    };
+    timer = setTimeout(cut, ms);
+    outer?.addEventListener("abort", cut, { once: true });
+  });
+  try {
+    return await Promise.race([work(stop.signal), dead]);
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener("abort", cut);
+  }
+}
+
+// src/api.mjs
 var VERIFY_BASE = "http://kohako-studio.kohako-studio.svc.cluster.local/kohako/api/v1/";
 var VERIFY_TOKEN = "/var/run/secrets/kohako-bff-verifier/token";
 var verifierHeaders = (file = VERIFY_TOKEN) => async () => ({
@@ -2270,15 +2292,17 @@ function createApi({ base, headers, timeoutMs = 2e4, fetch: fetcher = fetch }) {
     try {
       const proof = await headers();
       if (!proof) return { status: 401, body: {} };
-      const res = await fetcher(base + path, {
-        method,
-        headers: { ...proof, ...data ? { "content-type": "application/json" } : {} },
-        body: data ? JSON.stringify(data) : void 0,
-        redirect: "manual",
-        signal: AbortSignal.timeout(timeoutMs)
+      const { res, raw } = await withDeadline(timeoutMs, async (signal) => {
+        const res2 = await fetcher(base + path, {
+          method,
+          headers: { ...proof, ...data ? { "content-type": "application/json" } : {} },
+          body: data ? JSON.stringify(data) : void 0,
+          redirect: "manual",
+          signal
+        });
+        return { res: res2, raw: await res2.text() };
       });
       if (res.status >= 300 && res.status < 400) return { status: 401, body: {} };
-      const raw = await res.text();
       try {
         return { status: res.status, body: JSON.parse(raw) ?? {} };
       } catch {
@@ -4618,7 +4642,7 @@ function claims(token) {
     return {};
   }
 }
-function createLogin({ origin: origin2 = ORIGIN, store = STORE, fetch: fetcher = fetch, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), open = () => {
+function createLogin({ origin: origin2 = ORIGIN, store = STORE, timeoutMs = 2e4, fetch: fetcher = fetch, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), open = () => {
 }, onChange = () => {
 } }) {
   let state = { phase: "out" }, token = null, expires = 0, run = null;
@@ -4626,19 +4650,14 @@ function createLogin({ origin: origin2 = ORIGIN, store = STORE, fetch: fetcher =
     state = next;
     onChange();
   };
-  async function get(url, signal, timeoutMs = 2e4) {
-    const stop = new AbortController();
-    const abort = () => stop.abort();
-    const timer = setTimeout(abort, timeoutMs);
-    signal.addEventListener("abort", abort, { once: true });
+  async function get(url, signal, ms = timeoutMs) {
     try {
-      const res = await fetcher(url, { redirect: "manual", signal: stop.signal });
-      return { status: res.status, headers: res.headers, text: await res.text() };
+      return await withDeadline(ms, async (signal2) => {
+        const res = await fetcher(url, { redirect: "manual", signal: signal2 });
+        return { status: res.status, headers: res.headers, text: await res.text() };
+      }, signal);
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", abort);
     }
   }
   async function login2(signal) {

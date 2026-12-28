@@ -72,32 +72,21 @@
 
 (defn handoff-basis
   "Target name -> CD id for every Owner approval in Conditions whose text names
-  `引き継ぎ先: <name>`. Only an 【承認】 the commands wrote (the ticket is sealed,
-  no seal or condition problem for the item) counts; TODO items never do."
+  `引き継ぎ先: <name>`. Only an 【承認】 in force (`approval-in-force?`: registered by the
+  Owner path and unchanged since) counts; TODO items never do."
   [text]
   (if-not @todo-module-loaded?
     {}
-    (let [parse (resolve 'task-board-todos/parse-conditions)
-          problems (resolve 'task-board-todos/condition-problems)
-          seal-problems (resolve 'task-board-todos/seal-problems)
-          sealed (resolve 'task-board-todos/sealed)
-          owner-path? (resolve 'task-board-todos/owner-derived?)
-          owner-reply? (resolve 'task-board-todos/owner-reply?)
-          conditions (parse text)
-          bad (set (map #(first (str/split % #":" 2))
-                        (concat (problems conditions) (seal-problems text conditions))))]
-      (if-not (sealed text)
-        {}
-        (let [approvals (for [c (reverse conditions)
-                              :when (and (= :approval (:kind c)) (owner-path? c) (owner-reply? c)
-                                         (not (contains? bad (:id c))))
-                              :let [[_ target] (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (:text c))]
-                              :when target]
-                          [target (:id c)])]
-          ;; Every approval id is kept (metadata :ids): a new approval of a
-          ;; target that already had one starts the chain again (H5; codex
-          ;; review of arch#16000).
-          (with-meta (into {} approvals) {:ids (set (map second approvals))}))))))
+    (let [in-force? (resolve 'task-board-todos/approval-in-force?)
+          approvals (for [c (reverse ((resolve 'task-board-todos/parse-conditions) text))
+                          :when (in-force? text c)
+                          :let [[_ target] (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (:text c))]
+                          :when target]
+                      [target (:id c)])]
+      ;; Every approval id is kept (metadata :ids): a new approval of a
+      ;; target that already had one starts the chain again (H5; codex
+      ;; review of arch#16000).
+      (with-meta (into {} approvals) {:ids (set (map second approvals))}))))
 
 (defn basis-ids
   "Every CD id of the Owner approvals behind `basis` (the map keeps one id per

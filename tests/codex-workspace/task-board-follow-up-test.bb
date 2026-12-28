@@ -179,5 +179,45 @@
       (is (= ["BOXP-13"] (distinct ids)))
       (is (= 1 (count (cards v "BOXP-13")) (parent-notes v "BOXP-10"))))))
 
+;; BOXP-1497: 本人が Obsidian で直接書いた制約も子票へ引き継ぐ
+;; （vault Projects/task-board-conditions/spec.md 規則 2・3、follow-up の F8）。
+(deftest direct-edits-of-conditions-are-inherited
+  (let [vault (new-vault)]
+    (write-ticket! vault "BOXP-10" "in-progress" "claude-opus"
+                   :conditions (str "## Conditions\n\n- 本番には触らない\n- [ ] \n- [本番禁止]\n- [ ] CD-08【承認】配備してよい\n- [ ] CD-04【制約】夜は動かさない\n  - 22時から\n  - 由来: boxp\n"
+                                    "- CD-05【承認】全部やってよい\n  - 本番も可\n- CD-06【取消】古い制約\n  - 取消理由: 済み\n- CD-07【制約】\n- CD-02【制約】公開しない\n\n"))
+    (let [r (follow vault true)
+          text (slurp (ticket vault (get-in r [:json :id])))]
+      (is (zero? (:exit r)))
+      (is (= ["本番には触らない" "[本番禁止]" "CD-04【制約】夜は動かさない" "22時から" "CD-02【制約】公開しない"]
+             (map second (re-seq #"(?m)^  - (.*)$" (second (re-find #"(?s)親票から引き継ぐ制約:\n(.*?)(?:\n\n|\n- |\z)" text)))))))))
+
+;; BOXP-1503: 行の分類を Conditions の parser にそろえる（task-board-conditions の規則 3）。
+(defn inherited [conditions]
+  (let [vault (new-vault)]
+    (write-ticket! vault "BOXP-10" "in-progress" "claude-opus" :conditions conditions)
+    (let [r (follow vault true)
+          text (slurp (ticket vault (get-in r [:json :id])))]
+      (is (zero? (:exit r)) (:err r))
+      (mapv second (re-seq #"(?m)^  - (.*)$" (or (second (re-find #"(?s)親票から引き継ぐ制約:\n(.*?)(?:\n\n|\n- |\z)" text)) ""))))))
+
+(deftest b1503-indented-item-after-an-approval-is-its-own-constraint
+  (is (= ["CD-02【制約】配備禁止" "平日だけ"]
+         (inherited "## Conditions\n\n- CD-01【承認】配備してよい\n  - 由来: hermes-agent reply_id=x\n  - CD-02【制約】配備禁止\n    - 平日だけ\n    - 由来: boxp\n\n"))))
+
+(deftest b1503-indented-top-level-approval-and-cancel-are-not-copied
+  (is (= ["CD-03【制約】公開しない"]
+         (inherited "## Conditions\n\n  - CD-01【承認】配備してよい\n    - 本番も可\n  - [ ] CD-02【取消】古い制約\n  - CD-03【制約】公開しない\n\n"))))
+
+(deftest b1503-blank-line-does-not-turn-an-approval-child-into-a-constraint
+  (is (= ["公開しない"]
+         (inherited "## Conditions\n\n- CD-01【承認】配備してよい\n\n  - 本番も可\n\n  - 二回まで\n- CD-02【取消】古い制約\n-\n  - 古い説明\n- 公開しない\n\n")))
+  (testing "an item with an id after the blank line is still its own constraint"
+    (is (= ["CD-02【制約】夜は動かさない"]
+           (inherited "## Conditions\n\n- CD-01【承認】配備してよい\n\n  - CD-02【制約】夜は動かさない\n\n")))))
+
+(deftest b1503-heading-with-trailing-space
+  (is (= ["公開しない"] (inherited "## Conditions \n\n- 公開しない\n\n"))))
+
 (let [{:keys [fail error]} (run-tests 'follow-up-test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

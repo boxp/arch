@@ -765,8 +765,31 @@
 (defn inherited-constraints
   "F8: the parent's constraints in force. Approvals are never copied."
   [ticket]
-  (when-let [[start end] (find-section-range (:body-lines ticket) "Conditions")]
-    (vec (keep #(second (re-matches #"- (CD-\d+【(?:制約|要確認)】.*)" %)) (subvec (:body-lines ticket) start end)))))
+  ;; BOXP-1497/1503: lines are split into items and children as task_board_todos.bb
+  ;; parse-conditions splits them (spec rule 3). A line in any other form is a constraint as
+  ;; it is written, so it is copied too. A line written as an approval or a cancellation is
+  ;; not, with its children; unlike the parser, a blank line does not end those children.
+  (let [lines (->> (:body-lines ticket)
+                   (drop-while #(not (re-matches #"## Conditions[ \t]*" %)))
+                   rest
+                   (take-while #(not (str/starts-with? % "## "))))]
+    (:out
+     (reduce
+      (fn [{:keys [under] :as acc} line]
+        (let [words (str/trim (str/replace line #"^\s*(?:[-*+]\s+|[-*+]$)?(?:\[.?\](?:\s+|$))?" ""))
+              indented? (and under (re-find #"^\s+\S" line))]
+          (cond
+            (re-matches #"\s*(?:(?:[-*+]|\d+[.)])\s*)?(?:\[.?\])?\s*" line)
+            (if (or indented? (= :skip under)) acc (assoc acc :under nil))
+            (and indented? (not (re-find #"^\s*[-*]\s+(?:\[.?\]\s+)?CD-" line)))
+            (if (or (= :skip under) (re-find #"^\s*[-*]\s*(?:由来|取消理由|取消者):" line))
+              acc
+              (update acc :out conj words))
+            (re-find #"^CD-\d+【(?:承認|取消)】" words) (assoc acc :under :skip)
+            (re-matches #"CD-\d+\s*(?:【[^】]*】)?" words) (assoc acc :under :copy)
+            :else (-> acc (assoc :under :copy) (update :out conj words)))))
+      {:under nil :out []}
+      lines))))
 
 (defn follow-up-context [opts parent constraints deps]
   (str (when-let [c (present (:context opts))] (str (str/trimr c) "\n"))

@@ -11,6 +11,11 @@ import { createApp } from './app.js'
 import { createConversation } from './conversation.js'
 import type { createHermes } from './hermes.js'
 
+// 実際のファイルへ書き込み（fsync）の順番を待つので、混んだ CI では waitFor の既定 1 秒に収まらないことがある（BOXP-1307）。
+// 延ばすのは待つ上限だけ。条件が満たされなければ、これまでどおり落ちる。
+const waitFor = <T>(fn: () => T | Promise<T>) => vi.waitFor(fn, { timeout: 15_000, interval: 5 })
+vi.setConfig({ testTimeout: 60_000 })
+
 type Approval = { description: string; command: string; choices: string[] }
 function fakeHermes() {
   const calls: { id: string; session: string; key?: string }[] = [],
@@ -70,14 +75,23 @@ function fakeHermes() {
 }
 const servers: ReturnType<typeof createServer>[] = []
 const ledgers: { flush: () => Promise<void> }[] = []
-const dirs: string[] = []
-afterEach(async () => {
-  await Promise.all(ledgers.splice(0).map((l) => l.flush()))
+const probes: ReturnType<typeof setInterval>[] = []
+/** 開いている BFF を止める。裏の照会も止める（止めた BFF の照会が、次の BFF の試験中に動き続けないように）。 */
+async function stopServers() {
+  for (const p of probes.splice(0)) clearInterval(p)
   for (const s of servers.splice(0)) {
     s.closeAllConnections()
     await new Promise<void>((r) => s.close(() => r()))
   }
-  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+}
+const dirs: string[] = []
+afterEach(async () => {
+  await Promise.all(ledgers.splice(0).map((l) => l.flush()))
+  await stopServers()
+  // 停止の後の終了処理が保存をもう 1 つ積み、消す途中のフォルダーへ書くことがある（ENOTEMPTY）。その時は少し待って消し直す（BOXP-1490）。
+  await Promise.all(
+    dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })),
+  )
   vi.restoreAllMocks()
 })
 type Reply = { requestId: string; runId: string; claimedAt: string }
@@ -120,7 +134,7 @@ async function start(store?: string, h = fakeHermes(), o: { replies?: Reply[]; p
   ledger.probe()
   // 照会の繰り返しは会話を戻して track した後に始める。戻す前に照会が走ると（保存先が遅い時）、会話が追う run まで見てしまう。
   const probeMs = o.probeMs ?? 20
-  if (probeMs > 0) setInterval(ledger.probe, probeMs).unref()
+  if (probeMs > 0) probes.push(setInterval(ledger.probe, probeMs).unref())
   const server = createServer(
     createApp({
       authenticate: async (x) =>
@@ -167,7 +181,7 @@ it('home can talk while an Even request waits for approval, and Even never shows
   expect(home.status).toBe(202)
   expect(t.calls[1].session).toBe(`kohako-web-${t.conversations.owner.sessionStartedAt.toString(36)}`)
   t.done('home-0001', '晴れです')
-  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  await waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
   // 家の履歴・進行中に Even は出ない。
   const transcript = (await t.call('owner', 'conversation/transcript')).body
   expect(transcript.items.map((x: { requestId: string }) => x.requestId)).toEqual(['home-0001'])
@@ -192,8 +206,8 @@ it('home can talk while an Even request waits for approval, and Even never shows
     'running',
   ])
   t.done('evenai-0001', 'Ready にしました')
-  await vi.waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toEqual([]))
-  await vi.waitFor(async () =>
+  await waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toEqual([]))
+  await waitFor(async () =>
     expect((await t.call('evenai', 'requests/evenai-0001')).body).toMatchObject({
       status: 'done',
       reply: { text: 'Ready にしました' },
@@ -211,7 +225,7 @@ it('Even is not blocked by home either, and busy is per conversation (example 5)
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
   expect((await t.call('owner', 'messages', t.msg('home-0002'))).status).toBe(429)
   t.done('home-0001')
-  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  await waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
   expect((await t.call('owner', 'messages', t.msg('home-0002'))).status).toBe(202)
   // 同じ requestId の再送は同じ依頼（二重実行しない）、別の本文なら 409。
@@ -233,7 +247,7 @@ it('refuses once-approval while the other conversation runs an approved operatio
   expect(t.approve).toHaveBeenCalledTimes(1)
   // 家の許可済みの run が終われば許可できる。
   t.done('home-0001')
-  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  await waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
   expect((await t.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
   // 逆向き: Even の許可済みが実行中の間、家の許可は断るが拒否は通る。
   await t.call('owner', 'messages', t.msg('home-0002'))
@@ -269,9 +283,9 @@ it('keeps an Even approval across a home BFF restart without blocking home (exam
   dirs.push(dir)
   const t = await start(dir)
   await t.call('evenai', 'messages', t.msg('evenai-0001', 'Ready にして'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   t.ask('evenai-0001')
-  await vi.waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toHaveLength(1))
+  await waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toHaveLength(1))
   await t.conversations.evenai.flush()
   const again = await start(dir)
   expect(again.watched).toEqual(['run-evenai-0001'])
@@ -280,7 +294,7 @@ it('keeps an Even approval across a home BFF restart without blocking home (exam
   expect(items).toHaveLength(1)
   expect((await again.call('owner', 'messages', again.msg('home-0001'))).status).toBe(202)
   expect((await again.decide('evenai-0001', items[0].approval.approvalId, 'once')).status).toBe(200)
-  await vi.waitFor(() => expect(again.calls.map((c) => c.id)).toEqual(['home-0001']))
+  await waitFor(() => expect(again.calls.map((c) => c.id)).toEqual(['home-0001']))
   await again.conversations.evenai.flush()
   await again.conversations.owner.flush()
   await t.conversations.evenai.flush()
@@ -358,7 +372,7 @@ it('agrees with the Lean model on the enumerated event sequences', async () => {
         if (r.status === 202) {
           current[c] = rid
           approvalId[c] = '0000000000000000'
-          await vi.waitFor(() => expect(t.calls.map((x) => x.id)).toContain(rid))
+          await waitFor(() => expect(t.calls.map((x) => x.id)).toContain(rid))
         }
         got.push(r.status === 202 ? 'ok' : r.status === 429 ? 'busy' : `http${r.status}`)
       } else if (ev[0] === 'Q') {
@@ -367,7 +381,7 @@ it('agrees with the Lean model on the enumerated event sequences', async () => {
         got.push('ok')
       } else if (ev[0] === 'F') {
         t.done(id)
-        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('done'))
+        await waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('done'))
         got.push('ok')
       } else if (ev[0] === 'A' || ev[0] === 'D') {
         const r = await t.decide(id, approvalId[c], ev[0] === 'A' ? 'once' : 'deny')
@@ -382,7 +396,7 @@ it('agrees with the Lean model on the enumerated event sequences', async () => {
         )
       } else if (ev[0] === 'C') {
         const r = await t.call('owner', `requests/${id}/cancel`, {})
-        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('failed'))
+        await waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('failed'))
         got.push(r.status === 202 ? 'ok' : `http${r.status}`)
       }
     }
@@ -392,10 +406,7 @@ it('agrees with the Lean model on the enumerated event sequences', async () => {
     expect(`${seq} ${got.join(',')} ${final.join(' ')}`).toBe(
       `${seq} ${results} ${shown(homeState)} ${shown(evenState)}`,
     )
-    for (const s of servers.splice(0)) {
-      s.closeAllConnections()
-      await new Promise<void>((r) => s.close(() => r()))
-    }
+    await stopServers()
   }
 }, 600_000)
 
@@ -456,14 +467,14 @@ it('keeps the once exclusion across a BFF restart while the approved run continu
   const dir = await tempDir('once-restart')
   const t = await start(dir)
   await t.call('owner', 'messages', t.msg('home-0001'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   expect((await t.decide('home-0001', await askAndRead(t, 'home-0001'), 'once')).status).toBe(200)
   await flushAll(t)
   // BFF だけ再起動（Hermes の run は続く）。
   const again = await start(dir)
   expect(again.watched).toEqual(['run-home-0001'])
   await again.call('evenai', 'messages', again.msg('evenai-0001'))
-  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  await waitFor(() => expect(again.calls).toHaveLength(1))
   const evenApproval = await evenAsk(again, 'evenai-0001')
   expect(await again.decide('evenai-0001', evenApproval, 'once')).toEqual({
     status: 409,
@@ -472,7 +483,7 @@ it('keeps the once exclusion across a BFF restart while the approved run continu
   expect(again.approve).not.toHaveBeenCalled()
   // 許可した操作の後で次の承認待ちに止まれば、先の操作は終わっている。
   again.ask('home-0001')
-  await vi.waitFor(async () => expect((await again.call('owner', 'requests/home-0001')).body.status).toBe('approval'))
+  await waitFor(async () => expect((await again.call('owner', 'requests/home-0001')).body.status).toBe('approval'))
   expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
   await flushAll(t, again)
 })
@@ -481,7 +492,7 @@ it('keeps a once-approved running Even operation in the approvals panel with sto
   const dir = await tempDir('even-running-restart')
   const t = await start(dir)
   await t.call('evenai', 'messages', t.msg('evenai-0001'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   expect((await t.decide('evenai-0001', await evenAsk(t, 'evenai-0001'), 'once')).status).toBe(200)
   await flushAll(t)
   // BFF だけ再起動（Hermes の run は続く）。
@@ -499,13 +510,13 @@ it('keeps a once-approved running Even operation in the approvals panel with sto
   })
   // 家の承認待ちへの once はその間断る（例 9）。
   await again.call('owner', 'messages', again.msg('home-0001'))
-  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  await waitFor(() => expect(again.calls).toHaveLength(1))
   const homeApproval = await askAndRead(again, 'home-0001')
   expect((await again.decide('home-0001', homeApproval, 'once')).body).toEqual({ error: 'operation_running' })
   // 停止 → 202、run が止まり、表示は消える。
   expect((await again.call('owner', 'requests/evenai-0001/cancel', {})).status).toBe(202)
-  await vi.waitFor(() => expect(again.stop).toHaveBeenCalledWith('run-evenai-0001'))
-  await vi.waitFor(async () => expect((await again.call('owner', 'evenai/approvals')).body).toEqual({ items: [] }))
+  await waitFor(() => expect(again.stop).toHaveBeenCalledWith('run-evenai-0001'))
+  await waitFor(async () => expect((await again.call('owner', 'evenai/approvals')).body).toEqual({ items: [] }))
   await flushAll(t, again)
 })
 
@@ -529,12 +540,12 @@ it('counts a pre-split Even request in the Even busy lock and the once exclusion
   const legacyApproval = (await t.call('owner', 'evenai/approvals')).body.items[0].approval.approvalId
   expect((await t.decide('evenai-0009', legacyApproval, 'once')).status).toBe(200)
   // 旧依頼の許可済み操作が実行中なら、家の once も断る。
-  await vi.waitFor(() => expect(t.calls.map((c) => c.id)).toEqual(['home-0001']))
+  await waitFor(() => expect(t.calls.map((c) => c.id)).toEqual(['home-0001']))
   const homeApproval = await askAndRead(t, 'home-0001')
   expect((await t.decide('home-0001', homeApproval, 'once')).body).toEqual({ error: 'operation_running' })
   // 旧依頼が終われば Even の発言を受ける。
   t.done('evenai-0009')
-  await vi.waitFor(async () => expect((await t.call('owner', 'requests/evenai-0009')).body.status).toBe('done'))
+  await waitFor(async () => expect((await t.call('owner', 'requests/evenai-0009')).body.status).toBe('done'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0010'))).status).toBe(202)
   await flushAll(t)
 })
@@ -550,7 +561,7 @@ it('writes the once hold to the ledger before the approval reaches Hermes, and s
     return 'ok'
   })
   await t.call('owner', 'messages', t.msg('home-0001'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   const approvalId = await askAndRead(t, 'home-0001')
   await flushAll(t)
   const fix = await breakLedger(dir)
@@ -575,18 +586,18 @@ it('keeps a once-approved notification-reply run in the exclusion across a BFF r
     { sessionId: 'kohako-web-reply-reply-0001', idempotencyKey: 'kohako-reply-reply-0001' },
   )
   expect('payloadHash' in sent).toBe(true)
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   expect((await t.decide('reply-0001', await askAndRead(t, 'reply-0001'), 'once')).status).toBe(200)
   await flushAll(t)
   // 台帳に本文は無い。
   expect(readFileSync(ledgerFile(dir), 'utf8')).not.toContain('はい')
   const again = await start(dir)
   await again.call('evenai', 'messages', again.msg('evenai-0001'))
-  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  await waitFor(() => expect(again.calls).toHaveLength(1))
   const evenApproval = await evenAsk(again, 'evenai-0001')
   expect((await again.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
   // 通知返信の run が Hermes で終わり、家 BFF が裏の照会で確かめると許可できる。
-  await vi.waitFor(async () => {
+  await waitFor(async () => {
     again.done('reply-0001')
     expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
   })
@@ -604,13 +615,13 @@ it('converts a store written before the ledger once, counting unconfirmed runs a
     (await t.call('owner', 'conversation/transcript')).body.items.map((i: { requestId: string }) => i.requestId),
   ).toEqual(['home-0001'])
   await t.call('evenai', 'messages', t.msg('evenai-0001'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   const evenApproval = await evenAsk(t, 'evenai-0001')
   expect((await t.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
   t.done('home-0001')
-  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  await waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
   expect((await t.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
-  await vi.waitFor(async () => {
+  await waitFor(async () => {
     t.done('reply-0002')
     expect((await t.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
   })
@@ -618,7 +629,7 @@ it('converts a store written before the ledger once, counting unconfirmed runs a
   // 変換は 1 回だけ: 次の起動は台帳から戻す（通知の記録を渡しても行は増えない）。
   const again = await start(dir, fakeHermes(), { replies })
   await again.call('owner', 'messages', again.msg('home-0002'))
-  await vi.waitFor(() => expect(again.calls).toHaveLength(1))
+  await waitFor(() => expect(again.calls).toHaveLength(1))
   expect((await again.decide('home-0002', await askAndRead(again, 'home-0002'), 'once')).body).toEqual({
     error: 'operation_running',
   })
@@ -629,23 +640,23 @@ it('keeps the once exclusion when the approved run ends unconfirmed, until the r
   const dir = await tempDir('unconfirmed')
   const t = await start(dir)
   await t.call('owner', 'messages', t.msg('home-0001', 'やって'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   expect((await t.decide('home-0001', await askAndRead(t, 'home-0001'), 'once')).status).toBe(200)
   // 照会が打ち切られ、上流の終了を確かめられないまま家の依頼は結果不明で終わる。
   t.lost('home-0001')
-  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('unknown'))
+  await waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('unknown'))
   await t.call('evenai', 'messages', t.msg('evenai-0001'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(2))
+  await waitFor(() => expect(t.calls).toHaveLength(2))
   const evenApproval = await evenAsk(t, 'evenai-0001')
   expect((await t.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
   // 再起動しても同じ（台帳に残り、同じ run を裏で照会する）。
   await flushAll(t)
   const again = await start(dir)
-  await vi.waitFor(() => expect(again.watched).toContain('run-home-0001'))
+  await waitFor(() => expect(again.watched).toContain('run-home-0001'))
   const evenAgain = await evenAsk(again, 'evenai-0001')
   expect((await again.decide('evenai-0001', evenAgain, 'once')).body).toEqual({ error: 'operation_running' })
   // 裏の照会で終了を確かめると許可できる。結果不明の表示は変えない。
-  await vi.waitFor(async () => {
+  await waitFor(async () => {
     again.done('home-0001')
     expect((await again.decide('evenai-0001', evenAgain, 'once')).status).toBe(200)
   })
@@ -667,9 +678,9 @@ it('does not drop a running pre-split Even request when the home conversation re
   for (let i = 1; i <= 205; i++) {
     const id = `home-${String(i).padStart(4, '0')}`
     expect((await t.call('owner', 'messages', t.msg(id))).status).toBe(202)
-    await vi.waitFor(() => expect(t.calls.map((c) => c.id)).toContain(id))
+    await waitFor(() => expect(t.calls.map((c) => c.id)).toContain(id))
     t.done(id)
-    await vi.waitFor(() => expect(t.conversations.owner.get(id)?.status).toBe('done'))
+    await waitFor(() => expect(t.conversations.owner.get(id)?.status).toBe('done'))
   }
   // 旧依頼は消えず、確認待ち欄・停止の導線も残る。Even の別の発言は 429 のまま。
   t.ask('evenai-0009')
@@ -722,7 +733,7 @@ it('holds the Even busy lock when the create response for an accepted request is
       : (run as (...a: unknown[]) => unknown)(id, ...rest)) as typeof h.hermes.run
   const t = await start(dir, h)
   expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
-  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
+  await waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
   expect((await t.call('owner', 'messages', t.msg('home-0001'))).status).toBe(202)
   await flushAll(t)
@@ -734,12 +745,12 @@ it('holds the Even busy lock when the create response for an accepted request is
 it('keeps the Even busy lock when an Even run with a run id ends unconfirmed, until it is confirmed ended (example 17)', async () => {
   const t = await start(await tempDir('even-unknown'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   t.lost('evenai-0001')
-  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
+  await waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
   expect(t.calls).toHaveLength(1)
-  await vi.waitFor(async () => {
+  await waitFor(async () => {
     t.done('evenai-0001')
     expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(202)
   })
@@ -747,8 +758,6 @@ it('keeps the Even busy lock when an Even run with a run id ends unconfirmed, un
 })
 
 it('keeps all 250 holds across a restart, without a count limit (example 18)', { timeout: 60_000 }, async () => {
-  // 250 件を書くので、変異試験の計測つきの CI では waitFor の既定 1 秒に収まらないことがある。
-  const slow = { timeout: 15_000 }
   const dir = await tempDir('many')
   const now = Date.now()
   const replies = Array.from({ length: 250 }, (_, i) => ({
@@ -760,17 +769,17 @@ it('keeps all 250 holds across a restart, without a count limit (example 18)', {
   await flushAll(t)
   const again = await start(dir)
   await again.call('evenai', 'messages', again.msg('evenai-0001'))
-  await vi.waitFor(() => expect(again.calls).toHaveLength(1), slow)
+  await waitFor(() => expect(again.calls).toHaveLength(1))
   const evenApproval = await evenAsk(again, 'evenai-0001')
   // 最も古い返信だけが残っていても断る。
-  await vi.waitFor(() => expect(again.watched).toContain('run-reply-0249'), slow)
+  await waitFor(() => expect(again.watched).toContain('run-reply-0249'))
   for (const r of replies.slice(1)) again.done(r.requestId)
-  await vi.waitFor(() => expect(again.ledger.rows().filter((r) => r.kind === 'once')).toHaveLength(1), slow)
+  await waitFor(() => expect(again.ledger.rows().filter((r) => r.kind === 'once')).toHaveLength(1))
   expect((await again.decide('evenai-0001', evenApproval, 'once')).body).toEqual({ error: 'operation_running' })
-  await vi.waitFor(async () => {
+  await waitFor(async () => {
     again.done('reply-0000')
     expect((await again.decide('evenai-0001', evenApproval, 'once')).status).toBe(200)
-  }, slow)
+  })
   await flushAll(t, again)
 })
 
@@ -787,7 +796,7 @@ it('sends nothing to Hermes when the Even hold cannot be written (example 19)', 
   await t.ledger.flush()
   await fix()
   expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   await flushAll(t)
 })
 
@@ -797,7 +806,7 @@ it('starts with everything held when the ledger file is broken (example 20)', as
   const t = await start(dir)
   expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(429)
   expect((await t.call('owner', 'messages', t.msg('home-0001'))).status).toBe(202)
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   const approvalId = await askAndRead(t, 'home-0001')
   expect((await t.decide('home-0001', approvalId, 'once')).body).toEqual({ error: 'operation_running' })
   expect((await t.decide('home-0001', approvalId, 'deny')).status).toBe(200)
@@ -813,14 +822,14 @@ it('refuses the second of two concurrent once-approvals and of two concurrent Ev
   const t = await start(await tempDir('concurrent'))
   await t.call('owner', 'messages', t.msg('home-0001'))
   await t.call('evenai', 'messages', t.msg('evenai-0001'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(2))
+  await waitFor(() => expect(t.calls).toHaveLength(2))
   const home = await askAndRead(t, 'home-0001')
   const even = await evenAsk(t, 'evenai-0001')
   const results = await Promise.all([t.decide('home-0001', home, 'once'), t.decide('evenai-0001', even, 'once')])
   expect(results.map((r) => r.status).sort()).toEqual([200, 409])
   expect(t.approve).toHaveBeenCalledTimes(1)
   t.done('evenai-0001')
-  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('done'))
+  await waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('done'))
   const msgs = await Promise.all([
     t.call('evenai', 'messages', t.msg('evenai-0002')),
     t.call('evenai', 'messages', t.msg('evenai-0003')),
@@ -869,17 +878,13 @@ it('agrees with the Lean ledger model on the enumerated event sequences', async 
       if (v.approval) approvalId[c] = v.approval.approvalId
     }
     // 追っていない run を台帳の裏の照会が見始めるのを待つ。
-    const probed = (c: string) =>
-      vi.waitFor(() => expect(h.watched.slice(watchedFrom[c])).toContain(`run-${current[c]}`))
+    const probed = (c: string) => waitFor(() => expect(h.watched.slice(watchedFrom[c])).toContain(`run-${current[c]}`))
     for (const ev of seq.split(',')) {
       const c = ev[1],
         id = current[c]
       if (ev === 'R') {
         await flushAll(t)
-        for (const s of servers.splice(0)) {
-          s.closeAllConnections()
-          await new Promise<void>((r) => s.close(() => r()))
-        }
+        await stopServers()
         for (const k of Object.keys(current)) if (!tracked[k]) watchedFrom[k] = h.watched.length
         t = await start(dir, h)
         for (const k of Object.keys(current))
@@ -900,7 +905,7 @@ it('agrees with the Lean ledger model on the enumerated event sequences', async 
           tracked[c] = true
           asking[c] = false
           approvalId[c] = '0000000000000000'
-          await vi.waitFor(() => expect(h.calls.map((x) => x.id)).toContain(rid))
+          await waitFor(() => expect(h.calls.map((x) => x.id)).toContain(rid))
         }
         got.push(res(r))
       } else if (ev[0] === 'Q') {
@@ -912,7 +917,7 @@ it('agrees with the Lean ledger model on the enumerated event sequences', async 
           // 台帳に行の無い run は家 BFF が照会しない（Hermes の承認要求は誰にも届かず、台帳も変わらない）。
           await probed(c)
           t.ask(id)
-          await vi.waitFor(() =>
+          await waitFor(() =>
             expect(t.ledger.rows().filter((r) => r.kind === 'once' && r.requestId === id)).toEqual([]),
           )
         }
@@ -926,13 +931,13 @@ it('agrees with the Lean ledger model on the enumerated event sequences', async 
         got.push(res(r))
       } else if (ev[0] === 'F') {
         t.done(id)
-        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('done'))
+        await waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('done'))
         tracked[c] = false
         got.push('ok')
       } else if (ev[0] === 'U') {
         watchedFrom[c] = h.watched.length
         t.lost(id)
-        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('unknown'))
+        await waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('unknown'))
         tracked[c] = false
         got.push('ok')
       } else if (ev[0] === 'P') {
@@ -940,11 +945,11 @@ it('agrees with the Lean ledger model on the enumerated event sequences', async 
           await probed(c)
           t.done(id)
         }
-        await vi.waitFor(() => expect(t.ledger.rows().filter((r) => r.requestId === id)).toEqual([]))
+        await waitFor(() => expect(t.ledger.rows().filter((r) => r.requestId === id)).toEqual([]))
         got.push('ok')
       } else if (ev[0] === 'C') {
         const r = await t.call('owner', `requests/${id}/cancel`, {})
-        await vi.waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('failed'))
+        await waitFor(async () => expect((await t.call('owner', `requests/${id}`)).body.status).toBe('failed'))
         tracked[c] = false
         got.push(res(r))
       }
@@ -957,17 +962,14 @@ it('agrees with the Lean ledger model on the enumerated event sequences', async 
       `${seq} ${results} ${bits} ${[...bits].filter((b) => b === '1').length}`,
     )
     await flushAll(t)
-    for (const s of servers.splice(0)) {
-      s.closeAllConnections()
-      await new Promise<void>((r) => s.close(() => r()))
-    }
+    await stopServers()
   }
 }, 900_000)
 
 it('keeps request ids apart between home and Even, so a stop or an ended home run cannot touch the Even request (example 21)', async () => {
   const t = await start(await tempDir('shared-id'))
   await t.call('evenai', 'messages', t.msg('shared-0001', 'Even の依頼'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   await evenAsk(t, 'shared-0001')
   // 家が Even と同じ受付番号で送る → 409、Hermes へは送らない。
   expect(await t.call('owner', 'messages', t.msg('shared-0001', '家の依頼'))).toEqual({
@@ -977,9 +979,9 @@ it('keeps request ids apart between home and Even, so a stop or an ended home ru
   expect(t.calls).toHaveLength(1)
   // 家の別の依頼は通り、終わっても Even の保留は残る。
   await t.call('owner', 'messages', t.msg('home-0001'))
-  await vi.waitFor(() => expect(t.calls).toHaveLength(2))
+  await waitFor(() => expect(t.calls).toHaveLength(2))
   t.done('home-0001')
-  await vi.waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
+  await waitFor(async () => expect((await t.call('owner', 'requests/home-0001')).body.status).toBe('done'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
   // 確認待ち欄から止めると Even の依頼が止まる。
   expect((await t.call('owner', 'requests/shared-0001/cancel', {})).status).toBe(202)
@@ -1037,12 +1039,12 @@ it('keeps the Even hold when a concurrent message with the same request id and o
     t.call('evenai', 'messages', t.msg('evenai-0001', '二つ目')),
   ])
   expect(results.map((r) => r.status).sort()).toEqual([202, 409])
-  await vi.waitFor(() => expect(t.calls).toHaveLength(1))
+  await waitFor(() => expect(t.calls).toHaveLength(1))
   await t.ledger.flush()
   expect(t.ledger.rows().filter((r) => r.kind === 'even')).toHaveLength(1)
   // 作成の応答が失われて結果不明になっても、Even の別の発言は断る。
   t.lost('evenai-0001')
-  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
+  await waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('unknown'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
   await flushAll(t)
 })
@@ -1129,7 +1131,7 @@ it('keeps an Even hold restored from the ledger when a resend fails inside the B
         : (run as (...a: unknown[]) => unknown)(id, ...rest)) as typeof h.hermes.run
     const t = await start(dir, h, { probeMs: 0 })
     expect((await t.call('evenai', 'messages', t.msg('evenai-0001'))).status).toBe(202)
-    await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('failed'))
+    await waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0001')).body.status).toBe('failed'))
     // 先の run の終了は確かめていないので、Even の別の発言は断り続ける。
     expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(429)
     await flushAll(t)
@@ -1143,7 +1145,7 @@ it('keeps an Even hold restored from the ledger when a resend fails inside the B
       : (run as (...a: unknown[]) => unknown)(id, ...rest)) as typeof h.hermes.run
   const t = await start(await tempDir('fresh-prestart'), h, { probeMs: 0 })
   expect((await t.call('evenai', 'messages', t.msg('evenai-0003'))).status).toBe(202)
-  await vi.waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0003')).body.status).toBe('failed'))
+  await waitFor(async () => expect((await t.call('evenai', 'requests/evenai-0003')).body.status).toBe('failed'))
   expect((await t.call('evenai', 'messages', t.msg('evenai-0004'))).status).toBe(202)
   await flushAll(t)
 })
@@ -1163,7 +1165,7 @@ it('keeps a once-approved Even operation in the confirmation list with only a st
   // 家の画面（本人）から止められる。
   expect((await t.call('owner', 'requests/evenai-0001/cancel', {})).status).toBe(202)
   expect(t.stop).toHaveBeenCalledWith('run-evenai-0001')
-  await vi.waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toHaveLength(0))
+  await waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toHaveLength(0))
   // run が次の承認を求めた時は、承認待ちとして出る（実行中の表示は消える）。
   expect((await t.call('evenai', 'messages', t.msg('evenai-0002'))).status).toBe(202)
   const second = await evenAsk(t, 'evenai-0002')
@@ -1173,5 +1175,5 @@ it('keeps a once-approved Even operation in the confirmation list with only a st
   expect(next).toHaveLength(1)
   expect(next[0].status).toBe('approval')
   t.done('evenai-0002')
-  await vi.waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toHaveLength(0))
+  await waitFor(async () => expect((await t.call('owner', 'evenai/approvals')).body.items).toHaveLength(0))
 })
