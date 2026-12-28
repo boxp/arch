@@ -111,7 +111,8 @@ async function main() {
     ]) {
       const ctx = await browser.newContext({ viewport, isMobile: mobile, hasTouch: mobile, deviceScaleFactor: mobile ? 3 : 1, serviceWorkers: 'block' }),
         page = await ctx.newPage(),
-        got = []
+        got = [],
+        decodeMs = []
       page.on('response', (r) => r.url().includes('/vault-image?') && got.push({ status: r.status(), bytes: Number(r.headers()['content-length']) }))
       await page.route(/\/kohako\/api\/v1\/(?!notes$|notes\/image|notes\/media|vault-image)/, (route) => {
         const p = new URL(route.request().url()).pathname.split('/v1/')[1]
@@ -135,6 +136,15 @@ async function main() {
           i,
           { timeout: 15000 },
         )
+        // 読み込み済みでも展開と描画は後から終わる（decoding=async）。描けた画面を残す。
+        const began = Date.now()
+        await page.evaluate(async (k) => {
+          const img = document.querySelectorAll('#note-preview-body .vault-image')[k].querySelector('img')
+          await img.decode()
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+        }, i)
+        decodeMs.push(Date.now() - began)
+        await page.waitForTimeout(150)
         await page.screenshot({ path: `${out}/${device}-${String(i).padStart(2, '0')}.png` })
       }
       const images = await page.$$eval('#note-preview-body .vault-image', (ws) =>
@@ -158,6 +168,7 @@ async function main() {
         requests: got.length,
         totalMiB: +(got.reduce((n, g) => n + (g.status === 200 ? g.bytes : 0), 0) / 1048576).toFixed(1),
         scrollMs: Date.now() - start,
+        decodeMsMax: Math.max(...decodeMs),
         overflow: await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth),
       })
       if (r.shown !== expected.length || r.errors || r.sameAsOriginal !== expected.length || r.overflow || (expected.length > 6 && atOpen >= expected.length)) failed = true
