@@ -264,6 +264,44 @@
           - rsyslog_hourly_timer.stat.exists
         fail_msg: "logrotate-rsyslog-hourly.timer is missing — size limit only takes effect at daily logrotate without it"
 
+    # BOXP-1504: prepare.yml removed /var/log/syslog while rsyslogd could not recreate it.
+    # Must run before the logrotate cases below, which create the file themselves.
+    - name: Read rsyslog log files
+      ansible.builtin.stat:
+        path: "/var/log/{{ item }}"
+      loop:
+        - syslog
+        - auth.log
+      register: rsyslog_log_files
+
+    - name: Assert rsyslog log files exist and are writable by rsyslogd
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - item.stat.pw_name == 'syslog'
+          - item.stat.gr_name == 'adm'
+          - item.stat.mode == '0640'
+        fail_msg: "/var/log/{{ item.item }} is missing or not syslog:adm 0640 — rsyslogd cannot record to it"
+      loop: "{{ rsyslog_log_files.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Check that an existing log keeps its content
+      ansible.builtin.command: grep -c 'BOXP-1504 existing line' /var/log/auth.log
+      changed_when: false
+
+    # rsyslogd retries a failed file about every 30 seconds, without a HUP or restart.
+    - name: Check that rsyslogd writes to the recreated log again
+      ansible.builtin.shell: |
+        logger -p user.info "BOXP-1504 probe $(date +%s%N)"
+        sleep 1
+        grep -q 'BOXP-1504 probe' /var/log/syslog
+      register: rsyslog_resumed
+      changed_when: false
+      until: rsyslog_resumed.rc == 0
+      retries: 24
+      delay: 5
+
     # BOXP-1499: the hourly unit reads only /etc/logrotate.d/rsyslog, not the global
     # `su root adm` / `create` in /etc/logrotate.conf. Both /var/log permissions seen on nodes:
     # - 0775 root:syslog (rsyslog tmpfiles.d): without `su`, logrotate skips every log

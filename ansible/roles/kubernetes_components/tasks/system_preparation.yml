@@ -167,6 +167,24 @@
   become: true
   when: ansible_facts['os_family'] == "Debian"
 
+# BOXP-1504: logrotate never creates a missing log (missingok), and rsyslogd (user syslog) cannot
+# while /var/log is 0755, so a lost file stays lost. Existing content and timestamps are kept.
+# No HUP or restart: rsyslogd retries by itself and resumes once the file exists.
+- name: Ensure rsyslog log files exist and are writable by rsyslogd
+  ansible.builtin.file:
+    path: "/var/log/{{ item }}"
+    state: touch
+    owner: syslog
+    group: adm
+    mode: '0640'
+    access_time: preserve
+    modification_time: preserve
+  loop:
+    - syslog
+    - auth.log
+  become: true
+  when: ansible_facts['os_family'] == "Debian"
+
 - name: Deploy hourly logrotate systemd service for rsyslog
   ansible.builtin.copy:
     dest: /etc/systemd/system/logrotate-rsyslog-hourly.service
