@@ -88,7 +88,10 @@ const dirs: string[] = []
 afterEach(async () => {
   await Promise.all(ledgers.splice(0).map((l) => l.flush()))
   await stopServers()
-  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+  // 停止の後の終了処理が保存をもう 1 つ積み、消す途中のフォルダーへ書くことがある（ENOTEMPTY）。その時は少し待って消し直す（BOXP-1490）。
+  await Promise.all(
+    dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })),
+  )
   vi.restoreAllMocks()
 })
 type Reply = { requestId: string; runId: string; claimedAt: string }
