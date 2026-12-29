@@ -6,7 +6,7 @@
                {:reason reason
                 :previous-lock lock})
     (when (fs/exists? (ticket-path ticket-id))
-      (append-note! ticket-id (str "Codex run " interrupted-run " " note))))
+      (append-note-if-readable! ticket-id (str "Codex run " interrupted-run " " note))))
   (delete-lock-if-matches-under-guard! ticket-id lock))
 
 (defn close-stale-lock! [ticket-id lock]
@@ -23,7 +23,7 @@
 (defn close-corrupt-lock! [ticket-id path error]
   (log! (str "closing corrupt lock: " ticket-id " (" (.getMessage error) ")"))
   (when (fs/exists? (ticket-path ticket-id))
-    (append-note! ticket-id "Codex lock file was corrupt and was cleared so the runner can recover."))
+    (append-note-if-readable! ticket-id "Codex lock file was corrupt and was cleared so the runner can recover."))
   (fs/delete-if-exists path))
 
 (defn lock-ticket-id [path]
@@ -382,6 +382,8 @@
                             :head :review-history
                             ;; BOXP-1141: enumerated value, class and in-gate re-runs only.
                             :review-failure-code :review-failure-class :review-reruns
+                            ;; BOXP-887: enumerated stage and kind, HTTP status and attempts only.
+                            :gate-failure-stage :gate-failure-code :gate-http-status :gate-attempts
                             ;; BOXP-1143: designated reviewer records (enumerated/structured only).
                             :reviewer :reviewers :reviewer-designation
                             ;; BOXP-1200: progress counts (numbers and enumerated values only).
@@ -393,6 +395,21 @@
   (when (= :invalid-output (:failure-kind review-gate))
     (filterv #(and (string? %) (re-matches #"H[1-9][0-9]*" %)) (:review-judgment-ids review-gate))))
 
+(defn pr-gate-unreadable-detail
+  "BOXP-887: fixed text per failure kind."
+  [{:keys [gate-failure-stage gate-failure-code gate-attempts retryable?]}]
+  (str "The PR gate could not evaluate the PR (stage=" (or gate-failure-stage "unknown")
+       ", kind=" (or gate-failure-code "unknown")
+       (when gate-attempts (str ", attempts=" gate-attempts))
+       "). This is not a finding and not a pass. "
+       (if retryable?
+         "If nothing else needs fixing, return TASK_BOARD_RESULT: continue with the same PR URL; the gate reads the PR again within the retry limit."
+         (case gate-failure-code
+           "auth" "The runner's gh login was refused. The Owner renews it, then the gate is re-run."
+           "permission" "The runner's gh login may not read this PR. The Owner checks its access, then the gate is re-run."
+           "not-found" "GitHub does not show this PR or repository. Check the PR URL, then re-run the gate."
+           "Re-run the gate after checking GitHub availability."))))
+
 (defn pr-gate-diagnostic [review-gate]
   ;; A gate's :message may contain gh stderr or review-agent text.  Keep a
   ;; useful but entirely derived diagnosis: it identifies the failing class
@@ -402,7 +419,7 @@
      :gate (some-> gate name)
      :pr-url (:url review-gate)
      :category (case gate
-                 :ci (if (= :timeout (:failure-kind review-gate)) "ci-wait-timeout" "ci-check-failure")
+                 :ci "ci-check-failure"
                  :mergeability "mergeability"
                  :conflict "merge-conflict"
                  :codex-review (case (:failure-kind review-gate)
@@ -420,11 +437,7 @@
                  :pr-gate "pr-gate-api-error"
                  "pr-gate-failure")
      :detail (case gate
-               :ci (if (= :timeout (:failure-kind review-gate))
-                     "CI wait timed out. The result is unknown. Inspect the PR checks."
-                     (str "One or more required CI checks failed. "
-                          (or (:ci-handoff review-gate) "Failed check unconfirmed.")
-                          " Inspect the PR checks."))
+               :ci "One or more required CI checks failed. Inspect the PR checks."
                :mergeability "The PR is not mergeable yet. Inspect its merge state."
                :conflict "The PR has merge conflicts. Resolve conflicts and update the PR."
                :codex-review (case (:failure-kind review-gate)
@@ -466,10 +479,15 @@
                                         "The Owner decides the next step (designate again for the current head, or withdraw the designation so the default codex review runs).")
                                    (str "Codex review command failed (" (or (:review-failure-code review-gate) "unknown") "); the gate could not evaluate and needs the Owner."))))
                :pr-url "Review was requested without a GitHub PR URL."
-               :pr-gate "PR gate evaluation failed. Re-run the gate after checking GitHub availability."
+               :pr-gate (pr-gate-unreadable-detail review-gate)
                "PR gate failed; inspect the PR and referenced run artifacts.")}
      (when-let [ids (seq (review-judgment-ids review-gate))]
        {:review-judgment-ids (vec ids)})
+     (when (= :pr-gate gate)
+       {:failure-stage (:gate-failure-stage review-gate)
+        :failure-code (:gate-failure-code review-gate)
+        :http-status (:gate-http-status review-gate)
+        :attempts (:gate-attempts review-gate)})
      (when (and (= :codex-review gate) (= :command-error (:failure-kind review-gate)))
        (cond-> {:review-failure-code (or (:review-failure-code review-gate) "unknown")}
          (:review-reruns review-gate) (assoc :review-reruns (:review-reruns review-gate))))
@@ -1873,6 +1891,18 @@
       (log! (str "handoff prompt read failed: " (.getMessage e)))
       nil)))
 
+;; BOXP-1448 (vault Projects/task-board-follow-up/spec.md): remaining work goes to
+;; an assignee when the ticket is created, not to the Owner's Backlog.
+(defn follow-up-contract []
+  (str "- Remaining work (残課題) you find and will not finish in this ticket: the Owner wants it assigned automatically, so do not leave it in Backlog or end with 'whether to start is the Owner's decision'. First finish here what belongs to this ticket's goal; splitting is not a way to close it early. For separate work that an agent can start, run: "
+       "bb ~/.claude/skills/obsidian-task-board/bin/task-board.bb create --follow-up --vault \"$CODEX_TASK_BOARD_VAULT\" --title TITLE --summary-file FILE --repo OWNER/REPO --json. "
+       "It creates the ticket in Ready with your assignee (or --assignee AGENT when another worker fits better), records parent and child, returns the existing ticket for the same title (or --follow-up-key), and copies this ticket's constraints but no approval. Check `verified: true` in its output (for `existing: true`, check the lane and assignee it prints). "
+       "Add --wait-for BOXP-N[,BOXP-M] when it depends on, or must not run beside, another ticket. "
+       "Work that needs an approval only for a later step (a device operation, a write, publishing) is still Ready: say in the summary what can be done first and what needs approval. "
+       "Use --hold \"REASON\" (Backlog, boxp) only when not even the first step can start without the Owner, or the Owner asked to hold it. "
+       "Do not move or assign tickets that were already in the Owner's Backlog. "
+       "In your final message list each follow-up with its ticket, lane and assignee, and give the reason for any remaining problem you did not ticket.\n"))
+
 (defn lane-contract []
   ;; BOXP-395: there is no Review lane. PR code review and the runner's gates remain.
   (str "Task Board contract: a run ending is not the task ending, and the board has no Review lane (PR code review and the runner's independent gates remain).\n"
@@ -1891,7 +1921,8 @@
            "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when the Owner or an outside person must act.\n")
          "Return blocked and give the clearing condition.\n")
        ;; BOXP-918: the only way for the worker to hand the ticket to another model.
-       (handoff-contract)))
+       (handoff-contract)
+       (follow-up-contract)))
 
 (defn continuation-gate-prompt
   "Tell a continuation run which PR heads the runner's gates passed, so a merge
@@ -1997,7 +2028,7 @@
   (str "Observation routes (観測経路):\n"
        "- Use these when the task needs logs, metrics or the history of earlier runs; observation is not required for every task.\n"
        "- Pod logs and cluster or service metrics: read them first through Grafana with the existing read-only $GRAFANA_URL and $GRAFANA_SERVICE_ACCOUNT_TOKEN: Loki (labels namespace, pod, container, app) at $GRAFANA_URL/api/datasources/proxy/uid/<loki uid>/loki/api/v1/query_range, Prometheus metrics at .../proxy/uid/<prometheus uid>/api/v1/query; list the uids with $GRAFANA_URL/api/datasources. Pass the token without putting it in argv or on disk, as the runner does: curl --variable %GRAFANA_SERVICE_ACCOUNT_TOKEN --expand-header 'Authorization: Bearer {{GRAFANA_SERVICE_ACCOUNT_TOKEN}}'; never print it or write it into files, Notes, PRs or logs.\n"
-       "- Agent run history (what an earlier Task Board or agent run did, its tool calls, errors and timing): read Langfuse through the read-only langfuse MCP tools (listObservations, getObservation). A Task Board run's session id is the ticket ID, its trace has the tag ticket:<ID> and metadata run_id; a run is exported after it ends, so the current run is not there yet, and some bodies are masked or withheld.\n"
+       "- Agent run history (what an earlier Task Board or agent run did, its tool calls, errors and timing): read Langfuse through the read-only langfuse MCP tools (listObservations, getObservation). A Task Board run's session id is the ticket ID, its trace has the tag ticket:<ID> and metadata run_id; a running run is sent while it works, usually within a minute, and replaced by its final record after it ends (metadata run_state on the root: quiet means no new log lines for an unknown reason, only owner_wait is an explicit wait for the Owner), and some bodies are masked or withheld.\n"
        "- kubectl get, describe or logs within the permissions you already have is a fallback when Grafana lacks the data (for example a Pod that only just started). Do not create or bind ServiceAccounts, tokens, Roles or RoleBindings, or widen any permission, to read logs.\n"
        "- When a route is unavailable or empty (environment variable or MCP tool missing, request refused, outside retention, not yet exported, withheld), record in Notes (or in your final report when you cannot write Notes) which route and window you tried, what was missing and what you used instead. Treat missing data as unknown, never as zero or success; if only a new permission would close the gap, return blocked for the Owner instead of adding it.\n\n"))
 

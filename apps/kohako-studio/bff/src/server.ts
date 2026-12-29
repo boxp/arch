@@ -1,4 +1,5 @@
 import { createFilesReader } from './files.js'
+import { createMediaReader } from './media.js'
 import { createPdfReader } from './pdf.js'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
@@ -14,6 +15,7 @@ import { createStatus } from './status.js'
 import { createPush } from './push.js'
 import { createDeviceTrial } from './device-trial.js'
 import { createPhoneRelay } from './phone-relay.js'
+import { createShutdown } from './shutdown.js'
 import { atomic, load } from './storage.js'
 import { join } from 'node:path'
 import { createNotifications } from './notifications.js'
@@ -31,7 +33,15 @@ import { createVoiceLab, VOICE_G_SHA256 } from './voice-lab.js'
 import { createLocationStore, fileText } from './location-share.js'
 import { createBoardSummary, createG2Reference, createSharedContext } from './g2-context.js'
 const config = readConfig(process.env)
-const jwks = createJwksProvider({ url: `${config.team}/cdn-cgi/access/certs`, fetch, now: Date.now })
+const jwks = createJwksProvider({
+  url: `${config.team}/cdn-cgi/access/certs`,
+  fetch,
+  now: Date.now,
+  onError: (reason) => console.warn(`access keys refresh failed: ${reason}`),
+})
+// BOXP-1422: 控えの期限（10 分）が来る前に裏で取り直す。
+void jwks.maintain()
+setInterval(() => void jwks.maintain(), 10_000).unref()
 const authenticate = createAuth({
   jwks,
   issuer: config.team,
@@ -252,6 +262,7 @@ const server = createServer(
     kanbanApply: createKanbanApply({ url: config.kanbanApplyUrl, token: config.kanbanApplyToken, fetch }),
     notes,
     pdf: createPdfReader({ base: config.noteBase, fetch }),
+    media: createMediaReader({ base: config.noteBase, fetch }),
     files: createFilesReader({ base: config.noteBase, fetch }),
     noteChat,
     // 試聴ページの保存領域が使えなくても、家の起動は止めない（ページは 404）。
@@ -276,36 +287,29 @@ const server = createServer(
   }),
 )
 server.listen(config.port, config.host)
-let closing = false
-const shutdown = () => {
-  if (closing) process.exit(0)
-  closing = true
-  vrchatRoom.stop()
-  console.log('kohako bff shutting down')
-  const timeout = setTimeout(() => {
-    server.closeAllConnections()
-    process.exit(0)
-  }, 20_000)
-  server.close(() => {
-    void (async () => {
-      await Promise.all([
-        deviceTrial?.flush(),
-        phoneRelay?.flush(),
-        talk?.flush(),
-        notifications?.flush(),
-        conversations?.owner.flush(),
-        conversations?.verifier.flush(),
-        // BOXP-1074: Even 専用の会話と台帳も保存を待ってから終える。
-        conversations?.evenai.flush(),
-        ...[...(conversations?.verifierModels.values() ?? [])].map((c) => c.flush()),
-        ledger?.flush(),
-      ])
-      await push?.flush()
-      clearTimeout(timeout)
-      process.exit(0)
-    })()
-  })
-  server.closeIdleConnections()
-}
+const shutdown = createShutdown({
+  server,
+  drain: () => {
+    console.log('kohako bff shutting down')
+    vrchatRoom.stop()
+    phoneRelay?.drain()
+  },
+  flush: [
+    () => deviceTrial?.flush(),
+    () => phoneRelay?.flush(),
+    () => talk?.flush(),
+    () => notifications?.flush(),
+    () => conversations?.owner.flush(),
+    () => conversations?.verifier.flush(),
+    // BOXP-1074: Even 専用の会話と台帳も保存を待ってから終える。
+    () => conversations?.evenai.flush(),
+    ...[...(conversations?.verifierModels.values() ?? [])].map((c) => () => c.flush()),
+    () => ledger?.flush(),
+  ],
+  // 保存の間に出た送信の控えまで書き出す。
+  flushLast: () => push?.flush(),
+  exit: () => process.exit(0),
+  onError: (message) => console.error(`kohako bff: ${message}`),
+})
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)

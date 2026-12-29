@@ -73,3 +73,6 @@ __pycache__/
 
 # google-github-actions/auth credential config (BOXP-892)
 gha-creds-*.json
+
+# ansible-lint が requirements.yml の collection を入れる場所
+/ansible/.ansible/

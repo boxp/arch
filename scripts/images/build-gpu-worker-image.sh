@@ -147,7 +147,7 @@ virt-customize \
   --mkdir /opt/arch-ansible \
   --copy-in "$repo_root/ansible:/opt/arch-ansible" \
   --run-command "apt-get update" \
-  --run-command "DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg python3-apt python3-pip python3-venv sudo" \
+  --run-command "DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl git gnupg python3-apt python3-pip python3-venv sudo" \
   --run-command "python3 -m venv /opt/ansible-venv" \
   --run-command "/opt/ansible-venv/bin/python -m pip install --no-cache-dir ansible==${ANSIBLE_VERSION}" \
   --run-command "LANG=C.UTF-8 LC_ALL=C.UTF-8 PATH=/opt/ansible-venv/bin:\$PATH ansible-galaxy collection install -r /opt/arch-ansible/ansible/requirements.yml" \

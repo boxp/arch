@@ -1,30 +1,30 @@
 FROM ubuntu:26.04@sha256:c098726dd9b9733f3e885f8de0ef375206a311b0a317eadc40d347b1115fb944
 
 # Keep pinned versions here covered by renovate.json5 customManagers when adding new tools.
-ARG CODEX_VERSION=0.179.0
-ARG CLAUDE_CODE_VERSION=2.1.354
+ARG CODEX_VERSION=0.180.0
+ARG CLAUDE_CODE_VERSION=2.1.358
 # BOXP-735: official Grok Build CLI (xai-security). Used only for the Owner's device-code
 # login on codex-auth and the isolated X read check; never with XAI_API_KEY.
-ARG GROK_CLI_VERSION=1.0.116
-ARG EVEN_TERMINAL_VERSION=0.20.1
-ARG PI_AGENT_VERSION=1.11.0
+ARG GROK_CLI_VERSION=1.0.120
+ARG EVEN_TERMINAL_VERSION=0.20.2
+ARG PI_AGENT_VERSION=1.12.0
 ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
 ARG GH_VERSION=2.108.0
 ARG GHQ_VERSION=1.12.0
-ARG GWQ_VERSION=0.1.2
+ARG GWQ_VERSION=0.2.0
 # BOXP-1379: push 前ローカル検証の道具は、各リポジトリの aqua の設定の版で動かす。
 ARG AQUA_VERSION=2.66.7
 ARG CEEKER_VERSION=0.5.0
 ARG BABASHKA_VERSION=1.13.232
-ARG LAZYGIT_VERSION=0.68.0
+ARG LAZYGIT_VERSION=0.69.0
 ARG YAZI_VERSION=26.9.1
 ARG CURSOR_AGENT_VERSION=2026.06.12-19-59-36-f6aba9a
 # BOXP-630: Google Antigravity CLI (agy). Pinned to the release manifest
 # (https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json)
 # and verified with its sha512. Update all three values together.
-ARG ANTIGRAVITY_CLI_VERSION=1.6.1
-ARG ANTIGRAVITY_CLI_BUILD=5833254750781440
-ARG ANTIGRAVITY_CLI_SHA512=30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0
+ARG ANTIGRAVITY_CLI_VERSION=1.6.4
+ARG ANTIGRAVITY_CLI_BUILD=4620199824064512
+ARG ANTIGRAVITY_CLI_SHA512=ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272
 # BOXP-634: xterm.js for the auth gateway page, served from the image (no CDN).
 # sha512 = the npm registry dist.integrity of each tarball (hex). Update together.
 ARG XTERM_VERSION=5.5.0
@@ -249,6 +249,9 @@ COPY site-refresh/ /opt/codex-workspace/site-refresh/
 COPY ci-inventory/ /opt/codex-workspace/ci-inventory/
 COPY kohako-telop/ /opt/codex-workspace/kohako-telop/
 COPY kohako-talk/ /opt/codex-workspace/kohako-talk/
+# BOXP-1406: terminal client for Kohako. Devices run dist/kohako themselves; here it is for `kohako --verify`.
+COPY kohako-cui/ /opt/codex-workspace/kohako-cui/
+RUN ln -s /opt/codex-workspace/kohako-cui/kohako /usr/local/bin/kohako && kohako --help
 COPY skills/ /opt/codex-workspace/skills/
 # BOXP-634: Owner-only login page for the AI CLIs (codex-auth.b0xp.io).
 COPY auth-gateway/ /opt/codex-workspace/auth-gateway/

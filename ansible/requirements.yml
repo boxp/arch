@@ -1,8 +1,13 @@
 ---
+# ノード像の build (scripts/images/build-gpu-worker-image.sh, userpatches/customize-image.sh) で入れる collection。
+# Ansible Galaxy は使わず、公式 GitHub の commit に固定する (BOXP-1512)。後ろの版は人と Renovate 用の表示。
+# - 版は像の ansible-core (Orange Pi: noble の apt 2.16、GPU worker: 2.17) の両方が対応するものにする。
+# - git で取った collection が依存を宣言していると、依存先は Galaxy へ取りに行く。版を上げて依存が増えたら
+#   ここへ同じ形で足す (community.general は 13 以降 community.library_inventory_filtering_v1 が要る)。
 collections:
-  - name: community.general
-    version: ">=8.0.0"
-  - name: ansible.posix
-    version: ">=1.5.0"
-  - name: kubernetes.core
-    version: ">=3.0.0"
+  - name: https://github.com/ansible-collections/community.general
+    type: git
+    version: 19c23c5d46dc5d094845ce17792df7e38762f7ed # 11.4.10
+  - name: https://github.com/ansible-collections/ansible.posix
+    type: git
+    version: e98d9a0756458be1ac710988498000973889075c # 2.2.2

@@ -1,12 +1,14 @@
 #!/usr/bin/env bb
-;; BOXP-428: exports finished Task Board runs to self-hosted Langfuse over OTLP/HTTP JSON.
+;; BOXP-428: exports Task Board runs to self-hosted Langfuse over OTLP/HTTP JSON: finished ones once, and
+;; (BOXP-1510, `watch`) the progress of running ones, replaced by the final export when they end.
 ;; Stand-alone sidecar: reads run artifacts and session logs, writes only under
 ;; <root>/langfuse-exporter, shares no locks with the runner, and never affects a run.
 ;; Secrets are removed before anything reaches the spool or the network (fail closed).
 ;; Started by the `task-board-langfuse-exporter` sidecar in boxp/lolice
 ;; argoproj/codex-workspace/deployment.yaml (boxp/lolice#1071), not by the runner or the
-;; image entrypoint: the sidecar calls `once` every LANGFUSE_POLL_SECONDS and re-reads the
-;; ingest key from its Secret volume between ticks, so this file has no loop of its own.
+;; image entrypoint: the sidecar starts it again every LANGFUSE_POLL_SECONDS and re-reads the
+;; ingest key from its Secret volume each time. `once` is one tick; `watch` repeats ticks for
+;; LANGFUSE_WATCH_SECONDS with the logs and scan results kept in memory, then exits.
 (ns langfuse-exporter
   (:require [babashka.fs :as fs]
             [babashka.http-client :as http]
@@ -589,8 +591,23 @@
          (empty? (:redactions result))
          (not (re-find loose-word (str/replace text placeholder ""))))))
 
+;; A running run is read again every few seconds and almost all of it is unchanged. In `watch` the results
+;; of the scans are kept in memory (never on disk: the keys are unmasked text) while they are still used.
+(def ^:dynamic *memo* nil)
+
+(defn- memo [k f]
+  (if-not *memo*
+    (f)
+    (let [{:keys [new old]} @*memo*
+          hit (or (find new k) (find old k))
+          v (if hit (val hit) (f))]
+      (swap! *memo* assoc-in [:new k] v)
+      v)))
+
+(defn- forget-unused! [] (when *memo* (swap! *memo* (fn [m] {:old (:new m) :new {}}))))
+
 ;; The pass that runs on every field. Rebound in tests to prove the final guard catches a miss.
-(def ^:dynamic *redact-field* redact)
+(def ^:dynamic *redact-field* (fn [text values] (memo [:redact text values] #(redact text values))))
 
 ;; ------------------------------------------------------------------- config
 
@@ -626,6 +643,11 @@
      :connect-timeout-ms 3000
      :request-timeout-ms 15000
      :batch-pause-ms 200
+     :interrupted-settle-ms 600000
+     :live-interval-ms (* 1000 (env-long env "LANGFUSE_LIVE_SECONDS" 15))
+     :watch-ms (* 1000 (env-long env "LANGFUSE_WATCH_SECONDS" 600))
+     :live-lag-ms 5000
+     :root-refresh-ms 300000
      :backoff-base-ms 5000
      :backoff-max-ms 300000}))
 
@@ -665,6 +687,76 @@
   (with-open [r (java.io.BufferedReader. (java.io.FileReader. (str path)))]
     (doall (keep (fn [line] (try (json/parse-string line true) (catch Exception _ nil)))
                  (line-seq r)))))
+
+;; Set while a running run is read: lines younger than this wait for the next pass. A parent and its children
+;; write different files, so without a common cut a child could be judged before the parent's evidence is seen.
+(def ^:dynamic *horizon-ms* nil)
+;; In `watch`: path -> {:offset :carry :lines}, so that a growing log is parsed once.
+(def ^:dynamic *files* nil)
+
+(def ^:private image-types #{"image" "input_image" "image_url" "document" "audio" "input_audio"})
+
+(defn- slim-block [block]
+  (cond
+    (not (map? block)) block
+    (image-types (str (:type block))) (select-keys block [:type])
+    (sequential? (:content block)) (update block :content #(mapv slim-block %))
+    :else block))
+
+(defn- slim-line
+  "Only what the spans are built from. Pictures are most of a long log and never leave."
+  [line]
+  (let [blocks (fn [m k] (cond-> m (sequential? (get m k)) (update k #(mapv slim-block %))))]
+    (case (:type line)
+      ("assistant" "user") (update (select-keys line [:type :timestamp :message]) :message blocks :content)
+      "attachment" (select-keys line [:type :timestamp :attachment])
+      "api-request-blob" (when (= "system" (get-in line [:message :role])) (select-keys line [:type :timestamp :hash :message]))
+      ("session_meta" "turn_context") line
+      "event_msg" (when (= "token_count" (get-in line [:payload :type])) line)
+      "response_item" (when-not (= "reasoning" (get-in line [:payload :type]))
+                        (update line :payload #(-> % (blocks :content) (blocks :output))))
+      "thread.started" line
+      nil)))
+
+(defn- parse-line [^String line] (try (slim-line (json/parse-string line true)) (catch Exception _ nil)))
+
+(defn- join-bytes ^bytes [^bytes a ^bytes b from to]
+  (let [out (byte-array (+ (alength a) (- to from)))]
+    (System/arraycopy a 0 out 0 (alength a))
+    (System/arraycopy b from out (alength a) (- to from))
+    out))
+
+(defn- tail-lines
+  "The parsed complete lines of a growing file. An unfinished last line waits in :carry."
+  [path]
+  (let [known (get @*files* path)
+        known (if (and known (>= (fs/size path) (:offset known))) known {:offset 0 :carry (byte-array 0) :lines []})
+        chunk (byte-array (* 1024 1024))
+        state (with-open [file (java.io.RandomAccessFile. (str path) "r")]
+                (.seek file (:offset known))
+                (loop [{:keys [offset ^bytes carry lines] :as state} known]
+                  (let [n (.read file chunk)]
+                    (if (neg? n)
+                      state
+                      (let [end (loop [i (dec n)] (cond (neg? i) nil (= 10 (aget chunk i)) i :else (recur (dec i))))]
+                        (recur
+                         (if end
+                           {:offset (+ offset n)
+                            :carry (java.util.Arrays/copyOfRange chunk (int (inc end)) (int n))
+                            :lines (into lines (keep parse-line) (str/split (String. (join-bytes carry chunk 0 end) "UTF-8") #"\n"))}
+                           {:offset (+ offset n) :carry (join-bytes carry chunk 0 n) :lines lines})))))))]
+    (swap! *files* assoc path (assoc state :used true))
+    (:lines state)))
+
+(defn read-session [path]
+  (let [path (str path)
+        lines (if *files* (tail-lines path) (keep slim-line (read-jsonl path)))]
+    (if *horizon-ms*
+      (filterv #(<= (or (->millis (:timestamp %)) 0) *horizon-ms*) lines)
+      (vec lines))))
+
+(defn- close-unused-files! []
+  (when *files* (swap! *files* (fn [files] (into {} (for [[path state] files :when (:used state)] [path (dissoc state :used)]))))))
 
 (defn- safe-slurp [path] (when (fs/exists? path) (try (slurp (str path)) (catch Exception _ nil))))
 
@@ -1081,7 +1173,7 @@
               patterns)
         (:unpinned? (named-values text)))))
 
-(defn- tool-reason [tool result]
+(defn- tool-reason* [tool result]
   (try
     (cond (withhold-output? (:input tool)) "known_source"
           (> (bytes-of (str (:output result))) (* 1024 1024)) "unscanned_output"
@@ -1089,13 +1181,28 @@
           (exposure? (:output result)) "known_format_in_tool_output")
     (catch Throwable _ "unscanned_output")))
 
-(defn- tool-span [ctx {:keys [key parent name start end input output error? status policy]}]
+(defn- tool-reason [tool result]
+  (memo [:reason (:input tool) (:output result) *exposure-values*] #(tool-reason* tool result)))
+
+;; A run that reads its own trace would send what it read as a new body, and read that again (BOXP-1510).
+(def langfuse-read #"(?i)mcp_+langfuse_")
+(def omitted-langfuse-output "[omitted: result of reading Langfuse]")
+
+(defn- reads-langfuse? [{:keys [name input]}]
+  (boolean (or (re-find langfuse-read (str name))
+               ;; Codex calls MCP tools from the script of its exec tool.
+               (and (= "exec" name) (string? input) (re-find langfuse-read input)))))
+
+(defn- tool-span [ctx {:keys [key parent name start end input output error? status policy state repeat-count]}]
   (mk-span ctx {:key key :parent parent :name (str "tool:" name) :start start :end end
                 :level (when error? "ERROR")
                 :attrs-map (cond-> {"langfuse.observation.type" "tool"
                                     "langfuse.observation.input" (if (string? input) input (json/generate-string input))
                                     "langfuse.observation.output" (str (or output ""))
-                                    "langfuse.observation.metadata.body_policy" (or policy "sent")}
+                                    "langfuse.observation.metadata.body_policy" (or policy "sent")
+                                    "langfuse.observation.metadata.state" state
+                                    "langfuse.observation.metadata.repeat_count" (str repeat-count)}
+                             (= state "running") (assoc "langfuse.observation.status_message" "実行中")
                              status (assoc "langfuse.observation.metadata.status" status)
                              error? (assoc "langfuse.observation.level" "ERROR"))}))
 
@@ -1142,26 +1249,38 @@
     "attachment" (json/generate-string (:attachment line))
     nil))
 
+(defn- add-blocks
+  "A resumed session may copy earlier lines into its own file, so a block that is already there is skipped."
+  [blocks added ts]
+  (let [known (set (map #(if (map? %) (dissoc % :ts) %) blocks))]
+    (into (vec blocks) (comp (remove known) (map #(if (map? %) (assoc % :ts ts) %))) added)))
+
 (defn claude-generations
   "Group assistant lines by message id. :input holds what arrived since the previous one."
   [lines]
   (let [{:keys [gens]}
         (reduce
-         (fn [{:keys [pending gens] :as acc} line]
-           (if (= "assistant" (:type line))
+         (fn [{:keys [pending gens seen] :as acc} line]
+           (cond
+             (and (= "assistant" (:type line)) (contains? seen (get-in line [:message :id]))
+                  (not= (:id (peek gens)) (get-in line [:message :id])))
+             acc
+             (= "assistant" (:type line))
              (let [msg (:message line)
                    same? (and (seq gens) (= (:id (peek gens)) (:id msg)))
                    gen (if same?
                          (peek gens)
                          {:id (:id msg) :input (str/join "\n" pending) :ts (->millis (:timestamp line)) :blocks []})
                    gen (-> gen
-                           (assoc :model (:model msg) :usage (:usage msg))
-                           (update :blocks into (:content msg)))]
-               {:pending [] :gens (conj (if same? (pop gens) gens) gen)})
+                           (assoc :model (:model msg) :usage (:usage msg) :last-ts (->millis (:timestamp line)))
+                           (update :blocks add-blocks (:content msg) (->millis (:timestamp line))))]
+               {:pending [] :gens (conj (if same? (pop gens) gens) gen)
+                :seen (cond-> seen (:id msg) (conj (:id msg)))})
+             :else
              (if-let [entry (claude-pending-entry line)]
                (assoc acc :pending (conj pending entry))
                acc)))
-         {:pending [] :gens []}
+         {:pending [] :gens [] :seen #{}}
          lines)]
     gens))
 
@@ -1170,11 +1289,19 @@
   (let [tools-of (fn [gen] (if (= format :claude) (filter #(= "tool_use" (:type %)) (:blocks gen)) (:tools gen)))
         tool-id (if (= format :claude) :id :call-id)
         reason-of (fn [tool] (tool-reason tool (get results (tool-id tool))))
-        first-hit (first (keep-indexed (fn [i gen] (when-let [reason (some reason-of (tools-of gen))] [i reason])) gens))]
+        first-hit (first (keep-indexed (fn [i gen] (when-let [reason (some reason-of (tools-of gen))] [i reason])) gens))
+        live? (some? *horizon-ms*)
+        ;; The message id keeps the key of a generation when a resumed session adds a file; Codex appends to one file.
+        gen-keys (map-indexed (fn [idx gen] (str prefix "gen:" (or (:id gen) idx))) gens)
+        repeats (first (reduce (fn [[counts-by-id counts] tool]
+                                 (let [call [(:name tool) (:input tool)] n (inc (get counts call 0))]
+                                   [(assoc counts-by-id (tool-id tool) n) (assoc counts call n)]))
+                               [{} {}] (mapcat tools-of gens)))]
     (mapcat
-     (fn [gen next-gen idx]
-       (let [gen-key (str prefix "gen:" idx) tools (tools-of gen)
-             end (or (:ts next-gen) end-of-log (:ts gen))
+     (fn [gen next-gen idx gen-key]
+       (let [tools (tools-of gen)
+             ;; The last one of a running run ends where it has got to, not at the latest line of the log.
+             end (or (:ts next-gen) (if live? (or (:last-ts gen) (some :ts (reverse tools))) end-of-log) (:ts gen))
              later? (and first-hit (> idx (first first-hit)))
              output (if (= format :claude) (content-text (:blocks gen)) (str/join "\n" (:text gen)))
              output (str/trim (str/join "\n" (cons output (map #(str "[tool_use " (:name %) "]") tools))))]
@@ -1192,12 +1319,19 @@
                                     (= reason "known_format_in_tool_output") "masked_known_format"
                                     :else "sent")
                        withheld? (and reason (not= reason "known_format_in_tool_output"))
-                       body (cond withheld? withheld-tool-output prior withheld-model-output)]
+                       body (cond withheld? withheld-tool-output prior withheld-model-output)
+                       langfuse? (and result (nil? body) (reads-langfuse? tool))
+                       start (or (:ts tool) (:ts gen))
+                       error? (or (:error? tool) (:error? result))
+                       state (cond result (if error? "failed" "completed") live? "running" :else "no_result")]
                    (tool-span ctx {:key (str gen-key ":tool:" (tool-id tool)) :parent gen-key :name (:name tool)
-                                   :start (or (:ts tool) (:ts gen)) :end (or (:ts result) end)
-                                   :input (or body (:input tool)) :output (or body (:output result))
-                                   :policy policy :status (:status tool) :error? (or (:error? tool) (:error? result))}))) tools))))
-     gens (concat (rest gens) [nil]) (range))))
+                                   :start start :end (or (:ts result) (if live? start end))
+                                   :input (or body (:input tool))
+                                   :output (or body (when langfuse? omitted-langfuse-output) (:output result))
+                                   :policy (if (and langfuse? (= policy "sent")) "omitted_langfuse_read" policy)
+                                   :state state :repeat-count (get repeats (tool-id tool))
+                                   :status (:status tool) :error? error?}))) tools))))
+     gens (concat (rest gens) [nil]) (range) gen-keys)))
 
 (defn claude-spans [ctx parent prefix lines]
   (session-spans ctx parent prefix (claude-generations lines) (claude-results lines) :claude
@@ -1312,7 +1446,7 @@
   [ctx cfg started-ms {:keys [key name thread]}]
   (if-let [path (find-codex-session cfg started-ms thread)]
     (if (usable-log? cfg path)
-      (let [lines (read-jsonl path)
+      (let [lines (read-session path)
             [start end] (lines-span-range lines)]
         {:spans (cons (mk-span ctx {:key key :parent "root" :name name :start start :end end
                                     :attrs-map {"langfuse.observation.type" "agent"}})
@@ -1322,13 +1456,18 @@
       {:status "missing:too_large"})
     {:status "missing:no_session"}))
 
-(defn- review-threads [run-dir]
-  (->> (fs/glob run-dir "codex-review-*-usage.jsonl")
-       (map str)
-       sort
+(defn- review-files [run-dir] (when (fs/directory? run-dir) (sort (map str (fs/glob run-dir "codex-review-*-usage.jsonl")))))
+
+(defn- review-records
+  "In the order they were recorded, not by file name: a review added later must not renumber the earlier ones, whose
+  span ids and shared system prompt would then change and be stored twice."
+  [run-dir]
+  (->> (review-files run-dir)
        (mapcat read-jsonl)
-       (keep :thread_id)
-       distinct))
+       (filter :thread_id)
+       (sort-by #(or (->millis (:recorded_at %)) 0))))
+
+(defn- review-threads [run-dir] (distinct (map :thread_id (review-records run-dir))))
 
 (defn- merge-status [statuses]
   (cond
@@ -1338,13 +1477,18 @@
 
 (defn- claude-sources [ctx cfg ticket run]
   (let [dir (claude-project-dir cfg ticket run)
-        files (when (fs/directory? dir) (filter #(usable-log? cfg %) (sort (map str (fs/glob dir "*.jsonl")))))
+        ;; In the order they were started: the names are random ids.
+        sessions (when (fs/directory? dir)
+                   (->> (fs/glob dir "*.jsonl") (map str) sort (filter #(usable-log? cfg %))
+                        (mapv (fn [path] [path (read-session path)]))
+                        (sort-by (fn [[_ lines]] (or (some (comp ->millis :timestamp) lines) Long/MAX_VALUE)))))
+        files (map first sessions)
         subagents (when (fs/directory? dir)
                     (filter #(usable-log? cfg %) (sort (map str (fs/glob dir "*/subagents/*.jsonl")))))
-        main-lines (mapcat read-jsonl files)
+        main-lines (mapcat second sessions)
         sub-parts (map-indexed
                    (fn [idx path]
-                     (let [lines (read-jsonl path)
+                     (let [lines (read-session path)
                            key (str "subagent:" (fs/file-name path))
                            [start end] (lines-span-range lines)]
                        {:lines lines
@@ -1374,18 +1518,78 @@
   (let [values (->> spans
                     (mapcat :attributes)
                     (filter #(contains? #{"langfuse.observation.input" "langfuse.observation.output"} (:key %)))
-                    (mapcat #(let [{:keys [values words]} (named-values (get-in % [:value :stringValue]))]
+                    (mapcat #(let [text (get-in % [:value :stringValue])
+                                   {:keys [values words]} (memo [:named text] (fn [] (named-values text)))]
                                (concat values (map ->WordValue words))))
                     distinct vec)]
     (if (> (count values) max-run-pinned-values) :overflow values)))
 
+;; ---------------------------------------------------------------- run state
+
+(def owner-questions #{"tool:AskUserQuestion" "tool:request_user_input"})
+(def long-tool-ms 300000)
+(def quiet-ms 600000)
+
+(defn- observation-meta [span k]
+  (let [k (str "langfuse.observation.metadata." k)]
+    (some #(when (= k (:key %)) (get-in % [:value :stringValue])) (:attributes span))))
+
+(defn- start-ms [span] (quot (parse-long (:startTimeUnixNano span)) 1000000))
+(defn- end-ms [span] (quot (parse-long (:endTimeUnixNano span)) 1000000))
+
+(defn live-status
+  "What the log of a running run shows. Silence is reported as silence: only a pending question is a wait."
+  [spans started now-ms]
+  (let [tools (sort-by start-ms (filter #(observation-meta % "state") spans))
+        pending (filter #(= "running" (observation-meta % "state")) tools)
+        question (first (filter #(owner-questions (:name %)) pending))
+        oldest (first pending)
+        last-ms (reduce max started (mapcat (juxt start-ms end-ms) spans))
+        repeated (->> (take-last 20 tools)
+                      (map (fn [span] [(parse-long (or (observation-meta span "repeat_count") "1")) (:name span)]))
+                      (filter #(>= (first %) 3)) sort last)]
+    {:last-ms last-ms
+     :repeat (if repeated (str (second repeated) " x" (first repeated)) "none")
+     :state (cond question "owner_wait"
+                  (and oldest (>= (- now-ms (start-ms oldest)) long-tool-ms)) "long_tool"
+                  (and (nil? oldest) (>= (- now-ms last-ms) quiet-ms)) "quiet"
+                  :else "working")
+     :tool (:name (or question oldest))
+     :tool-ms (some-> (or question oldest) start-ms)}))
+
+(defn- iso [ms] (str (java.time.Instant/ofEpochMilli ms)))
+
+(defn- live-text [{:keys [state tool tool-ms last-ms repeat]}]
+  (str "[実行中の途中経過] "
+       (case state
+         "owner_wait" (str "本人の回答待ち: " tool "（" (iso tool-ms) " から）")
+         "long_tool" (str "長い処理の途中: " tool "（" (iso tool-ms) " から結果待ち）")
+         "quiet" "無通信: 10分以上新しい記録がない。本人待ちか考え中かは、記録からは分からない"
+         "作業中")
+       "\n最後の記録: " (iso last-ms)
+       "\n同じ呼び出しの反復: " (if (= repeat "none") "なし" repeat)))
+
+(defn- ended-state [{:keys [status wait-reason]}]
+  (cond (= :interrupted status) "interrupted"
+        (and (= :blocked status) (contains? #{"owner-decision" "new-scope"} (some-> wait-reason name))) "owner_wait"
+        :else "finished"))
+
+(defn- state-attrs [summary live now-ms last-ms]
+  (cond-> {"langfuse.observation.metadata.run_state" (if live (:state live) (ended-state summary))
+           "langfuse.observation.metadata.last_activity_at" (iso last-ms)}
+    live (assoc "langfuse.observation.metadata.repeat" (:repeat live)
+                "langfuse.observation.metadata.observed_at" (iso now-ms)
+                "langfuse.observation.output" (live-text live))
+    (:result summary) (assoc "langfuse.observation.metadata.result" (name (:result summary)))
+    (:wait-reason summary) (assoc "langfuse.observation.metadata.wait_reason" (name (:wait-reason summary)))))
+
 (defn- build-run*
-  "Returns {:spans raw-spans :root-key ...} for one terminal run. Nothing here is redacted yet."
+  "Returns {:spans raw-spans :root-key ...} for one run. Nothing here is redacted yet."
   [cfg ticket run]
   (let [run-dir (fs/path (:root cfg) "runs" ticket run)
         summary (edn/read-string (or (safe-slurp (fs/path run-dir "summary.edn")) "{}"))
         started (or (run-started-ms run) 0)
-        finished (or (->millis (:finished-at summary)) started)
+        finished (or (->millis (:finished-at summary)) (->millis (:updated-at summary)) started)
         tid (trace-id ticket run)
         agent-name (str (:agent summary "unknown"))
         action (some-> (:action summary) name)
@@ -1414,7 +1618,7 @@
                  (when main-thread [{:source "coverage.codex_session" :key "codex" :name "codex-session" :thread main-thread}])
                  (when delegate-thread [{:source "coverage.delegate" :key "delegate" :name "delegate:codex" :thread delegate-thread}])
                  (map-indexed (fn [i thread] {:source "coverage.review_gate" :key (str "review:" i) :name "review-gate" :thread thread})
-                              (when (fs/directory? run-dir) (review-threads run-dir))))
+                              (review-threads run-dir)))
         parts (mapv (fn [spec] (assoc (codex-thread-spans pre-ctx cfg started spec) :source (:source spec))) threads)
         coverage (merge {"coverage.claude_session" "not_applicable"
                          "coverage.subagents" "not_applicable"
@@ -1467,14 +1671,31 @@
                                   (or (and (child-span? span) (after? span main-evidence))
                                       (and (not (child-span? span)) (after? span child-evidence))))
                            (withhold span) span)) children0)
+        now-ms (when *horizon-ms* (+ *horizon-ms* (:live-lag-ms cfg)))
+        live (when now-ms (live-status children0 started now-ms))
+        last-ms (if live (:last-ms live) (reduce max started (map end-ms children0)))
+        ended-root root
         root (cond-> root reason (update :attributes (fn [items] (conj (mapv #(if (= "langfuse.observation.output" (:key %)) (assoc-in % [:value :stringValue] withheld-model-output) %) items)
                                                                              (attr "langfuse.observation.metadata.body_policy" (str "withheld_after_" reason))))))
         add-reason (fn [span] (update span :attributes conj (attr "langfuse.trace.metadata.coverage.withheld_reason" (or reason "none"))))
-        root (add-reason root)
+        ;; The state is made from names, times and counts, so it is shown even when the last message is withheld.
+        with-state (fn [span]
+                     (let [state (state-attrs summary live now-ms last-ms)]
+                       (cond-> (update span :attributes #(into (vec (remove (comp (set (keys state)) :key) %)) (attrs state)))
+                         live (assoc :endTimeUnixNano (nanos last-ms)))))
+        ;; Sent instead of everything else when the bodies cannot be masked.
+        bare-root (fn [why]
+                    (let [bodies #{"langfuse.observation.input" "langfuse.observation.output"}
+                          text (str "[withheld: " why "]")]
+                      (update (with-state ended-root) :attributes
+                              #(into (vec (remove (comp bodies :key) %)) (attrs (zipmap bodies (repeat text)))))))
+        root (with-state (add-reason root))
         children (mapv add-reason children)
         prompts (map add-reason prompts)]
     {:ticket ticket :run run :trace-id tid
      :root root
+     :bare-root bare-root
+     :live live
      :spans (concat prompts children)
      :pinned-values (pinned-values-of (concat [root] prompts children))
      :counts (:counts claude)}))
@@ -1485,16 +1706,50 @@
 
 ;; ---------------------------------------------------------------- sanitizing
 
+;; BOXP-1500: a 1-3 character named value (password: 5) is masked as a word in every field, which also blanked the version
+;; in the model name (claude-fable-[REDACTED:env]-2) and broke the usage JSON, so the tokens were counted under no model or
+;; lost. Only these word pins skip an exact known model name and exporter-built counts; environment values, longer
+;; named values and the known formats still apply there. A name that is not listed is masked as before.
+(defn catalog-models [path]
+  (try
+    (->> (:roles (edn/read-string (slurp (str path)))) vals
+         (mapcat (fn [{:keys [model previous history]}] (list* model previous (map :model history))))
+         (filter string?) set)
+    (catch Exception _ #{})))
+
+;; Models that model-catalog.edn does not list: the Codex routes of the runner and Haiku.
+(def uncatalogued-models
+  #{"claude-haiku-5-5" "gpt-6.3-astra" "gpt-6.2-sol" "gpt-6.1-sol" "gpt-6.1-terra" "gpt-5.6-luna"})
+(def ^:private catalog-path (str (fs/path (fs/parent (fs/parent (fs/absolutize *file*))) "model-catalog.edn")))
+(def known-models (delay (into uncatalogued-models (catalog-models catalog-path))))
+
+(def ^:private usage-counts
+  (let [entry "\"(?:input|output|input_cached_tokens|input_cache_write_tokens|output_reasoning_tokens|cache_read_input_tokens|cache_creation_input_tokens)\":\\d{1,15}"]
+    (re-pattern (str "\\{" entry "(?:," entry ")*\\}"))))
+
+(defn- word-pin-exempt? [field s]
+  (case field
+    :name (and (str/starts-with? s "generation:") (contains? @known-models (subs s (count "generation:"))))
+    "langfuse.observation.model.name" (contains? @known-models s)
+    "langfuse.observation.usage_details" (boolean (re-matches usage-counts s))
+    false))
+
+(defn- field-values
+  "The values to mask in one field (:name or an attribute key)."
+  [cfg field s]
+  (cond->> (:secret-values cfg)
+    (word-pin-exempt? field s) (filterv #(not (instance? WordValue %)))))
+
 (defn sanitize-span
   "Mask before truncating; all spool payloads pass this and the final guard."
   [cfg tally span]
-  (let [clean (fn [s]
-                (let [{:keys [value redactions]} (*redact-field* s (:secret-values cfg))]
+  (let [clean (fn [field s]
+                (let [{:keys [value redactions]} (*redact-field* s (field-values cfg field (str s)))]
                   (when (seq redactions) (swap! tally #(merge-with + % redactions)))
                   (truncate-field value (:max-field-bytes cfg))))
         span (-> span
-                 (update :name clean)
-                 (update :attributes (fn [items] (mapv (fn [item] (update item :value #(walk/postwalk (fn [x] (if (string? x) (clean x) x)) %))) items))))
+                 (update :name #(clean :name %))
+                 (update :attributes (fn [items] (mapv (fn [item] (update item :value #(walk/postwalk (fn [x] (if (string? x) (clean (:key item) x) x)) %))) items))))
         attrs (:attributes span)
         current (some #(when (= "langfuse.observation.metadata.body_policy" (:key %)) (get-in % [:value :stringValue])) attrs)
         bodies (keep #(when (contains? #{"langfuse.observation.input" "langfuse.observation.output"} (:key %)) (get-in % [:value :stringValue])) attrs)
@@ -1508,8 +1763,11 @@
 (defn span-safe?
   "The final guard. It covers every string in the span, whatever the per-field pass did."
   [cfg span]
-  (let [strings (concat [(:name span)] (filter string? (tree-seq coll? seq (map :value (:attributes span)))))]
-    (every? #(guard-safe? % (:secret-values cfg)) strings)))
+  (let [strings (cons [:name (:name span)]
+                      (for [{:keys [key value]} (:attributes span)
+                            s (filter string? (tree-seq coll? seq value))]
+                        [key s]))]
+    (every? (fn [[field s]] (let [values (field-values cfg field (str s))] (memo [:guard s values] #(guard-safe? s values)))) strings)))
 
 (declare prepare-spans*)
 (defn prepare-spans
@@ -1587,7 +1845,7 @@
                    (try (edn/read-string (slurp (str (:state-file cfg)))) (catch Exception _ nil)))]
     ;; A state file that cannot be read restarts the cutoff at now, so a bad file can never
     ;; turn into a backfill of older runs.
-    (merge {:cutoff-ms now-ms :markers {} :attempts {} :metrics {}} existing)))
+    (merge {:cutoff-ms now-ms :interrupted-cutoff-ms now-ms :markers {} :attempts {} :metrics {}} existing)))
 
 (defn- prune-state [cfg state now-ms]
   (update state :markers
@@ -1610,8 +1868,9 @@
         text (str/join "\n"
                        (concat
                         (map (fn [k] (line (name k) (get m k 0)))
-                             [:runs_exported :runs_failed :spans_sent :batches_sent :batches_failed
-                              :dropped_secret_guard :spool_evicted :last_success_timestamp])
+                             [:runs_exported :runs_resent :runs_failed :spans_sent :batches_sent :batches_failed
+                              :dropped_secret_guard :spool_evicted :last_success_timestamp
+                              :live_passes :live_spans :live_failed :live_runs :live_last_pass_timestamp])
                         [(line "spool_bytes" spool-bytes)
                          (line "idle" (if (:idle-reason state) 1 0))]
                         (labelled "batches_dropped" "reason" (:batches_dropped m))
@@ -1726,46 +1985,136 @@
                          (not (contains? (:markers state) (str ticket "/" run))))]
           {:ticket ticket :run run :dir run-dir})))))
 
-(defn terminal? [cfg dir now-ms]
-  (let [summary (try (edn/read-string (or (safe-slurp (fs/path dir "summary.edn")) "{}"))
-                     (catch Exception _ {}))
-        finished (->millis (:finished-at summary))]
-    (and finished
-         (not= :running (:status summary))
-         (>= (- now-ms finished) (:terminal-settle-ms cfg)))))
+(defn- run-summary [dir]
+  (try (edn/read-string (or (safe-slurp (fs/path dir "summary.edn")) "{}"))
+       (catch Exception _ {})))
+
+(defn terminal?
+  "An interrupted run has no finish time and gets no further run under its id. It waits longer, because the
+  runner can still record a final result for it, and only runs from after BOXP-1510 count (no backfill)."
+  [cfg state {:keys [dir run]} now-ms]
+  (let [{:keys [status finished-at updated-at]} (run-summary dir)
+        finished (->millis finished-at)
+        stopped (when (and (= :interrupted status) (>= (run-started-ms run) (:interrupted-cutoff-ms state)))
+                  (->millis updated-at))]
+    (and (not= :running status)
+         (cond finished (>= (- now-ms finished) (:terminal-settle-ms cfg))
+               stopped (>= (- now-ms stopped) (:interrupted-settle-ms cfg))))))
+
+(defn- late-review-runs
+  "The runner writes the finish time when the agent ends and reviews the PR after that, so a run can get reviews after
+  its final export (BOXP-1513). Runs whose marker has no review count were sent before this rule and stay as they are."
+  [cfg state now-ms]
+  (for [[run-key {:keys [status reviews]}] (:markers state)
+        :when (and (= :spooled status) reviews)
+        :let [[ticket run] (str/split run-key #"/")
+              dir (str (fs/path (:root cfg) "runs" ticket run))
+              candidate {:ticket ticket :run run :dir dir}]
+        :when (>= (or (run-started-ms run) 0) (- now-ms (:max-age-ms cfg)))
+        :let [files (review-files dir)]
+        :when (and (seq files)
+                   (every? #(>= (- now-ms (.toMillis (fs/last-modified-time %))) (:terminal-settle-ms cfg)) files)
+                   (> (count (review-records dir)) reviews)
+                   (terminal? cfg state candidate now-ms))]
+    candidate))
 
 (defn- apply-stats [state stats]
   (reduce (fn [st [kind n]] (bump-labelled st :redactions kind n))
           (bump state :dropped_secret_guard (:dropped-secret-guard stats 0))
           (:redactions stats)))
 
+(defn- bare-spans
+  "The root without bodies, still masked and guarded, or nothing."
+  [cfg built why]
+  (when-let [bare-root (:bare-root built)]
+    (:spans (prepare-spans cfg {:root (bare-root why) :spans [] :pinned-values []}))))
+
+(defn- discard-queued
+  "Progress still in the spool is older than the final export and must not arrive after it."
+  [cfg state tid]
+  (reduce (fn [st f] (fs/delete-if-exists f) (update st :attempts dissoc (str (fs/file-name f))))
+          state (filter #(str/includes? (str (fs/file-name %)) (str "-" tid "-")) (spool-files cfg))))
+
+(defn- span-hash
+  "Of the masked span. The trace attributes repeated on every span change during a run and are not a reason to
+  send all of them again; the final export carries their last value."
+  [span]
+  (subs (sha256-hex (json/generate-string (update span :attributes (fn [items] (remove #(str/starts-with? (:key %) "langfuse.trace.metadata.") items))))) 0 16))
+
+(defn export-live!
+  "Spool what changed in a running run since the last pass. Never throws."
+  [cfg state {:keys [ticket run]} now-ms]
+  (let [run-key (str ticket "/" run)]
+    (try
+      (let [built (binding [*horizon-ms* (- now-ms (:live-lag-ms cfg))] (build-run cfg ticket run))
+            {:keys [spans failed]} (prepare-spans cfg built)
+            [root & children] (if failed (bare-spans cfg built failed) spans)
+            {:keys [sent root-key root-ms]} (get-in state [:live run-key])
+            ;; Not on every new line: each version of the root is a row until the store merges them.
+            new-key (str (span-hash {:attributes (filter #(= "langfuse.observation.input" (:key %)) (:attributes root))})
+                         (pr-str ((juxt :state :repeat) (:live built)))
+                         (when (#{"long_tool" "owner_wait"} (:state (:live built))) (pr-str ((juxt :tool :tool-ms) (:live built)))))
+            root? (and root (or (not= new-key root-key) (>= (- now-ms root-ms) (:root-refresh-ms cfg))))
+            hashes (into {} (map (juxt :spanId span-hash)) children)
+            changed (cond->> (filter #(not= (hashes (:spanId %)) (get sent (:spanId %))) children)
+                      root? (cons root))]
+        (when (seq changed) (enqueue! cfg (trace-id ticket run) (batches cfg changed) now-ms))
+        (-> state
+            (bump :live_spans (count changed))
+            (assoc-in [:live run-key] {:sent (merge sent hashes)
+                                       :root-key (if root? new-key root-key)
+                                       :root-ms (if root? now-ms root-ms)})))
+      (catch Throwable _ (bump state :live_failed 1)))))
+
 (defn export-run!
-  "Spool one run. Never throws: a failed run gets a marker with a reason and is not retried."
+  "Spool one run. Never throws: a failed run gets a marker with a reason and is not retried. A second export has the
+  same span ids and start times, so it replaces the first one."
   [cfg state {:keys [ticket run]} now-ms]
   (let [marker-key (str ticket "/" run)]
     (try
-      (let [{:keys [spans failed stats]} (prepare-spans cfg (build-run cfg ticket run))
-            state (apply-stats state stats)]
+      (let [;; Counted before the run is read: a review that arrives in between is sent again, never missed.
+            reviews (count (review-records (fs/path (:root cfg) "runs" ticket run)))
+            resent? (contains? (:markers state) marker-key)
+            built (build-run cfg ticket run)
+            {:keys [spans failed stats]} (prepare-spans cfg built)
+            state (-> (discard-queued cfg state (trace-id ticket run))
+                      (apply-stats stats)
+                      (update :live dissoc marker-key))]
         (if failed
-          (-> state
-              (bump :runs_failed 1)
-              (assoc-in [:markers marker-key] {:status :failed :reason failed :at now-ms}))
+          (do
+            (when-let [bare (seq (bare-spans cfg built failed))]
+              (enqueue! cfg (trace-id ticket run) (batches cfg bare) now-ms))
+            (-> state
+                (bump :runs_failed 1)
+                (assoc-in [:markers marker-key] {:status :failed :reason failed :at now-ms})))
           (do
             (enqueue! cfg (trace-id ticket run) (batches cfg spans) now-ms)
             (-> state
-                (bump :runs_exported 1)
-                (assoc-in [:markers marker-key] {:status :spooled :at now-ms})))))
+                (bump (if resent? :runs_resent :runs_exported) 1)
+                (assoc-in [:markers marker-key] {:status :spooled :at now-ms :reviews reviews})))))
       (catch Throwable e
         (-> state
             (bump :runs_failed 1)
             ;; The class name only: exception messages can quote what was being parsed.
             (assoc-in [:markers marker-key] {:status :failed :reason (.getName (class e)) :at now-ms}))))))
 
-(defn once
+(defn- export-running
+  "While the service fails and a batch waits, nothing is added: what is missing is found again later."
+  [cfg state runs now-ms]
+  (if (and (:failures state) (seq (spool-files cfg)))
+    state
+    (let [state (reduce (fn [st r] (export-live! cfg st r now-ms)) state runs)]
+      (-> state
+          (update :live select-keys (map #(str (:ticket %) "/" (:run %)) runs))
+          (bump :live_passes 1)
+          (assoc-in [:metrics :live_runs] (count runs))
+          (assoc-in [:metrics :live_last_pass_timestamp] (quot now-ms 1000))))))
+
+(defn tick
   "One tick. Nothing escapes it. Without credentials it stays idle and consumes no run."
-  [cfg]
+  [cfg {:keys [live? now-ms]}]
   (try
-    (let [now-ms (System/currentTimeMillis)
+    (let [now-ms (or now-ms (System/currentTimeMillis))
           state (load-state cfg now-ms)
           state (prune-state cfg state now-ms)]
       (if-not (and (:public-key cfg) (:secret-key cfg))
@@ -1774,8 +2123,19 @@
           (write-metrics cfg state)
           state)
         (let [state (dissoc state :idle-reason)
-              runs (->> (candidate-runs cfg state now-ms)
-                        (filter #(terminal? cfg (:dir %) now-ms))
+              candidates (candidate-runs cfg state now-ms)
+              state (if live?
+                      (let [running (filter #(= :running (:status (run-summary (:dir %)))) candidates)
+                            state (export-running cfg state running now-ms)
+                            ;; Before the drain: an ended run is described by its final export alone.
+                            ended? #(terminal? (assoc cfg :terminal-settle-ms 0 :interrupted-settle-ms 0) state % now-ms)
+                            state (reduce #(discard-queued cfg %1 (trace-id (:ticket %2) (:run %2)))
+                                          state (when (seq (spool-files cfg)) (filter ended? candidates)))]
+                        (save-state cfg state)
+                        (drain-spool cfg state now-ms))
+                      state)
+              runs (->> (concat (filter #(terminal? cfg state % now-ms) candidates)
+                                (late-review-runs cfg state now-ms))
                         (take (:max-runs-per-tick cfg)))
               state (reduce (fn [st r]
                               (let [next-state (export-run! cfg st r now-ms)]
@@ -1789,7 +2149,25 @@
           state)))
     (catch Throwable e
       (binding [*out* *err*] (println "langfuse-exporter tick failed:" (.getName (class e))))
-      nil)))
+      nil)
+    (finally
+      (forget-unused!)
+      (close-unused-files!))))
+
+(defn once [cfg] (tick cfg {}))
+
+(defn watch
+  "Ticks with progress until the time is over. The caller starts it again, which also reads a new key."
+  [cfg]
+  (binding [*memo* (atom {}) *files* (atom {})]
+    (let [end (+ (System/currentTimeMillis) (:watch-ms cfg))]
+      (loop []
+        (tick cfg {:live? true})
+        (when (< (+ (System/currentTimeMillis) (:live-interval-ms cfg)) end)
+          (Thread/sleep (long (:live-interval-ms cfg)))
+          (recur))))))
+
+(defn delete-state! [cfg] (fs/delete-tree (:dir cfg)))
 
 (defn dry-run-report [cfg ticket run]
   (let [{:keys [spans failed stats]} (prepare-spans cfg (build-run cfg ticket run))
@@ -1819,8 +2197,9 @@
         [cmd a b flag] args]
     (case cmd
       "once" (do (once cfg) nil)
+      "watch" (do (watch cfg) nil)
       "status" (prn (status-report cfg))
-      "delete-state" (do (fs/delete-tree (:dir cfg)) (println "deleted exporter state and spool"))
+      "delete-state" (do (delete-state! cfg) (println "deleted exporter state and spool"))
       "export-run"
       (if (= "--dry-run" flag)
         (prn (dry-run-report cfg a b))
@@ -1836,7 +2215,7 @@
             (do (binding [*out* *err*] (println "run is older than the cutoff; backfill is not allowed"))
                 (System/exit 2)))))
       (do (binding [*out* *err*]
-            (println "usage: langfuse_exporter.bb once|status|delete-state|export-run <ticket> <run> [--dry-run]"))
+            (println "usage: langfuse_exporter.bb once|watch|status|delete-state|export-run <ticket> <run> [--dry-run]"))
           (System/exit 2)))))
 
 (when (= *file* (System/getProperty "babashka.file"))

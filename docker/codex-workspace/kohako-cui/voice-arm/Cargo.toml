@@ -1,0 +1,19 @@
+[package]
+name = "kohako-voice"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Dockerfile が work/ に取り出し、印を合わせた固定の版だけを使う
+[dependencies]
+chibi-say = { path = "work/chibi-runtime-armv7/lib" }
+
+[workspace]
+exclude = ["work"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

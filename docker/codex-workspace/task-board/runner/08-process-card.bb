@@ -293,7 +293,9 @@
                               :result (if (= "continue" intended) "continue" result)
                               :review-gate (persisted-review-gate review-gate)
                               :finished-at (now-str)}))
-                (let [;; BOXP-826: who gets the ticket (spec 「run 終了時の担当引き継ぎ」).
+                (let [;; Before anything is judged on Conditions (spec rule 10).
+                      _ (record-condition-edits! ticket-id)
+                      ;; BOXP-826: who gets the ticket (spec 「run 終了時の担当引き継ぎ」).
                       seen (resume-revisions ticket-id)
                       transition (cond->> (end-assignment-transition
                                            ticket-id assignee (superseded-revision ticket-id start-rev)
@@ -641,7 +643,8 @@
                   ;; transition-pending; `held-result-run` keeps it from being
                   ;; dispatched again from In Progress when the result is final (done /
                   ;; blocked); a `continue` resumes once the card is single again.
-                  (and (= :board-conflict (:type (ex-data e)))
+                  ;; BOXP-1434 (spec U6): the same when the ticket became unreadable.
+                  (and (contains? #{:board-conflict :unreadable-ticket} (:type (ex-data e)))
                        (not @docs-applied?)
                        (result-marker (try (slurp (str (fs/path (run-dir ticket-id (:run-id lock)) "last-message.md")))
                                            (catch Exception _ nil))))
@@ -675,6 +678,18 @@
                                                    "In Progress からは再実行しない。重複が解けたら Owner / helper で Done（受入）か Ready（再依頼）へ移す。"
                                                    "結果は最終ではないため、カードが1枚に戻れば In Progress から続行する。")))
                          (catch Exception ne (log! (str "transition-pending note failed: " (.getMessage ne))))))
+
+                  ;; BOXP-1434 (spec U3): no result, or a docs write to undo, while
+                  ;; the ticket cannot be read. Close the run as a crash would
+                  ;; (docs journal, interrupted summary); the start record stays for
+                  ;; the resume check once the ticket is readable again.
+                  (= :unreadable-ticket (:type (ex-data e)))
+                  (let [run-id (:run-id lock)]
+                    (try (recover-localllm-write! ticket-id run-id)
+                         (catch Exception re (log! (str "localllm write recovery failed for " ticket-id ": " (sanitize-blocker-reason (.getMessage re))))))
+                    (mark-run! ticket-id run-id :interrupted
+                               {:action action :agent assignee :lane effective-lane :reason "unreadable ticket"})
+                    (log! (str "run " run-id " for " ticket-id " interrupted: " (.getMessage e))))
 
                   ;; BOXP-918 / BOXP-950 (spec T3): a handoff committed before the
                   ;; writes is finished with the same target and revision (never

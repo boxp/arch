@@ -56,7 +56,8 @@ let ffmpeg: FFmpegInstance | null = null
 let fetchFileForFfmpeg: FetchFile | null = null
 let lastFfmpegLog = ''
 
-const ffmpegCoreBaseUrl = 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd'
+// @ffmpeg/ffmpeg の worker は module worker なので、default export がある ESM 版を使う (UMD 版は読み込みに失敗する)。
+const ffmpegCoreBaseUrl = 'https://unpkg.com/@ffmpeg/core@0.13.0/dist/esm'
 const rangeInputs = [timeline, rangeStart, rangeEnd]
 
 function getRotation(): Rotation {

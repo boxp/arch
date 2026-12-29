@@ -3,6 +3,7 @@
 (ns task-board
   (:require [babashka.fs :as fs]
             [clojure.edn :as edn]
+            [clojure.java.io]
             [clojure.java.shell :as shell]
             [clojure.string :as str])
   (:import [java.io RandomAccessFile PushbackReader StringReader]
@@ -151,6 +152,11 @@
           "--repo" (recur (nnext xs) (assoc opts :repo (first more)))
           "--s1-trial" (recur (nnext xs) (assoc opts :s1-trial (or (first more) "")))
           "--force-plan" (recur more (assoc opts :force-plan true))
+          "--follow-up" (recur more (assoc opts :follow-up true))
+          "--parent" (recur (nnext xs) (assoc opts :parent (first more)))
+          "--follow-up-key" (recur (nnext xs) (assoc opts :follow-up-key (first more)))
+          "--wait-for" (recur (nnext xs) (assoc opts :wait-for (first more)))
+          "--hold" (recur (nnext xs) (assoc opts :hold (first more)))
           "--dry-run" (recur more (assoc opts :dry-run true))
           "--confirm" (recur more (assoc opts :confirm true))
           "--json" (recur more (assoc opts :json true))
@@ -700,11 +706,221 @@
           (try (with-file-lock path #(f true)) (finally (.close held)))
           (f false))))))
 
-(defn cmd-create [opts]
+(defn follow-up-ticket-lock [opts path f] (with-ticket-lock opts path f))
+
+;; BOXP-1448: 委任済み作業の残課題の起票。仕様: vault Projects/task-board-follow-up/spec.md
+;; このブロックは boxp/dotfiles と boxp/arch (Hermes) の helper で同じ内容にする。
+(def follow-up-max-depth 3)
+(def follow-up-max-unfinished 5)
+(def follow-up-max-total 20)
+(def follow-up-assignee-re
+  #"fable|claude-(?:fable|opus|sonnet)|codex(?:-[a-z0-9.-]+)?|localllm(?:-coder)?|antigravity")
+
+(defn refuse! [message]
+  (binding [*out* *err*] (println (str "refused: " message)))
+  (System/exit 4))
+
+(defn run-ticket
+  "The ticket of the Task Board run this process belongs to, when it works on that run's own vault."
+  [vault]
+  (let [run-vault (System/getenv "CODEX_TASK_BOARD_VAULT")]
+    (when (and (present (System/getenv "CODEX_TASK_BOARD_RUN_ID")) (present run-vault)
+               (= (str (fs/canonicalize vault)) (str (fs/canonicalize run-vault))))
+      (present (System/getenv "CODEX_TASK_BOARD_TICKET")))))
+
+(defn refuse-idle-create!
+  "F3: a run never leaves a new ticket where nobody picks it up without saying why."
+  [opts vault lane]
+  (when (and (run-ticket vault) (not (:dry-run opts)) (not= "Done" lane)
+             (or (= "Backlog" lane) (contains? #{nil "boxp"} (present (:assignee opts)))))
+    (refuse! (str "a Task Board run does not leave a new ticket in Backlog or with boxp. "
+                  "Remaining work: create --follow-up --title T --summary S [--assignee AGENT] [--wait-for BOXP-N] (Ready, with an assignee). "
+                  "Only when it cannot start without the Owner: create --follow-up --hold \"REASON\" ..."))))
+
+(defn follow-up-frontmatter
+  "Frontmatter lines of a ticket, or nil when the file cannot be read as a ticket (another broken ticket never stops a create)."
+  [path]
+  (try
+    (with-open [r (clojure.java.io/reader (str path))]
+      (let [[head & more] (line-seq r)
+            [fm end] (split-with #(not= "---" %) more)]
+        (when (and (= "---" head) (seq end)) (vec fm))))
+    (catch Exception _ nil)))
+
+(defn follow-ups-of [vault parent]
+  (vec (for [p (sort (map str (fs/glob (tickets-dir vault) "BOXP-*.md")))
+             :let [id (ticket-id-from-path p)]
+             :when (and id (> (ticket-number id) (ticket-number parent)))
+             :let [fm (follow-up-frontmatter p)]
+             :when (and fm (= parent (fm-get fm "follow_up_of")))]
+         {:id id :fm fm :key (fm-get fm "follow_up_key") :hold? (= "true" (fm-get fm "follow_up_hold"))})))
+
+(defn follow-up-depth
+  "0 for a ticket that is not a follow-up itself."
+  [vault id]
+  (loop [id id depth 0]
+    (let [fm (follow-up-frontmatter (ticket-path vault id))
+          parent (some-> fm (fm-get "follow_up_of") present)]
+      (if (and parent (<= depth follow-up-max-depth)) (recur parent (inc depth)) depth))))
+
+(defn inherited-constraints
+  "F8: the parent's constraints in force. Approvals are never copied."
+  [ticket]
+  ;; BOXP-1497/1503: lines are split into items and children as task_board_todos.bb
+  ;; parse-conditions splits them (spec rule 3). A line in any other form is a constraint as
+  ;; it is written, so it is copied too. A line written as an approval or a cancellation is
+  ;; not, with its children; unlike the parser, a blank line does not end those children.
+  (let [lines (->> (:body-lines ticket)
+                   (drop-while #(not (re-matches #"## Conditions[ \t]*" %)))
+                   rest
+                   (take-while #(not (str/starts-with? % "## "))))]
+    (:out
+     (reduce
+      (fn [{:keys [under] :as acc} line]
+        (let [words (str/trim (str/replace line #"^\s*(?:[-*+]\s+|[-*+]$)?(?:\[.?\](?:\s+|$))?" ""))
+              indented? (and under (re-find #"^\s+\S" line))]
+          (cond
+            (re-matches #"\s*(?:(?:[-*+]|\d+[.)])\s*)?(?:\[.?\])?\s*" line)
+            (if (or indented? (= :skip under)) acc (assoc acc :under nil))
+            (and indented? (not (re-find #"^\s*[-*]\s+(?:\[.?\]\s+)?CD-" line)))
+            (if (or (= :skip under) (re-find #"^\s*[-*]\s*(?:由来|取消理由|取消者):" line))
+              acc
+              (update acc :out conj words))
+            (re-find #"^CD-\d+【(?:承認|取消)】" words) (assoc acc :under :skip)
+            (re-matches #"CD-\d+\s*(?:【[^】]*】)?" words) (assoc acc :under :copy)
+            :else (-> acc (assoc :under :copy) (update :out conj words)))))
+      {:under nil :out []}
+      lines))))
+
+(defn follow-up-context [opts parent constraints deps]
+  (str (when-let [c (present (:context opts))] (str (str/trimr c) "\n"))
+       "- 親票: [[Tickets/" (:id parent) "|" (:id parent) "]] の残課題\n"
+       "- 承認は親票から引き継がない。実機操作・書込み・公開・外部連絡・課金・本番変更など承認が要る操作は、この票に本人の承認がない限り行わず、できる所まで進めて blocked で確認する。"
+       (when (seq deps) (str "\n- 依存・排他: " (str/join ", " deps) " が終わるまで着手しない。"))
+       (when-let [h (present (:hold opts))] (str "\n- 保留の理由: " (str/trim (str/replace h #"\s+" " "))))
+       (when (seq constraints)
+         (str "\n- 親票から引き継ぐ制約:\n" (str/join "\n" (map #(str "  - " %) constraints))))))
+
+(defn follow-up-parent-note [id lane assignee hold deps]
+  (str "残課題 [[Tickets/" id "|" id "]] を起票: " lane "・担当 " assignee
+       (when (seq deps) (str "・" (str/join ", " deps) " の完了待ち"))
+       (when hold (str "・保留の理由: " (str/trim (str/replace hold #"\s+" " "))))))
+
+(defn verify-follow-up
+  "F10: read both files back; nil when they agree, else what is wrong."
+  [vault id lane assignee rev]
+  (let [fm (follow-up-frontmatter (ticket-path vault id))
+        cards (filterv #(= id (:id %)) (board-cards (read-text (board-path vault))))
+        card (first cards)]
+    (cond
+      (nil? fm) "ticket file is not readable"
+      (not= 1 (count cards)) (str (count cards) " cards on the board")
+      (not= [lane assignee rev] [(:lane card) (:assignee card) (:rev card)]) "card differs from what was written"
+      (not= [(lanes lane) assignee rev] (map #(fm-get fm %) ["status" "assignee" "board_rev"])) "ticket differs from what was written")))
+
+(defn note-follow-up-on-parent! [opts vault parent-id id note]
+  (let [path (ticket-path vault parent-id)]
+    (follow-up-ticket-lock opts path
+      (fn []
+        (when-not (str/includes? (read-text path) (str "残課題 [[Tickets/" id "|"))
+          (write-text! path (apply-ticket-update (ticket-data vault parent-id)
+                                                 {:append-note note :note-source (or (:source opts) "task-board")})))))))
+
+(defn existing-follow-up!
+  "F5/F6: the ticket already created for this key. A card lost before the first run is put back at the same rev."
+  [opts vault bpath board parent-id {:keys [id fm hold?]}]
+  (let [value #(present (fm-get fm %))
+        card (card-for board id)
+        lane (or (:lane card) (status->lane (value "status")) (value "status"))
+        assignee (or (value "assignee") "boxp")
+        restore? (and (nil? card) (#{"Ready" "Backlog"} lane) (value "board_rev") (nil? (value "run_epoch")))]
+    (when-not (:dry-run opts)
+      (when restore?
+        (write-text! bpath (insert-card board id {:id id :title (:title (ticket-data vault id)) :lane lane :priority (value "priority")
+                                                  :assignee assignee :repo (value "repo") :rev (value "board_rev") :keep-rev true})))
+      (note-follow-up-on-parent! opts vault parent-id id (follow-up-parent-note id lane assignee (when hold? "票に記載") nil)))
+    {:action "create" :id id :existing true :card-restored (boolean restore?) :parent parent-id :lane lane :assignee assignee
+     :rev (value "board_rev") :dry-run (boolean (:dry-run opts))}))
+
+(defn cmd-create-follow-up [opts]
+  (let [vault (vault-path opts)
+        title (or (present (:title opts)) (die "create requires --title"))
+        own (run-ticket vault)
+        parent-id (or (present (:parent opts)) own (die "--follow-up requires --parent BOXP-N outside a Task Board run"))
+        hold? (contains? opts :hold)
+        deps (vec (distinct (remove str/blank? (map str/trim (str/split (or (:wait-for opts) "") #",")))))
+        key (str/replace (str/trim (or (present (:follow-up-key opts)) title)) #"\s+" " ")
+        bpath (board-path vault)
+        result (atom nil)]
+    (when-not (re-matches #"BOXP-\d+" parent-id) (die "--parent takes BOXP-N"))
+    (when (and own (not= own parent-id)) (refuse! (str "the parent of a follow-up in this run is " own)))
+    (when-not (present (:summary opts)) (die "--follow-up requires --summary: the assignee starts from it"))
+    (when (and hold? (not (present (:hold opts)))) (die "--hold requires a reason"))
+    (when (some #{"--s1-trial"} (:positionals opts)) (die "--follow-up cannot be combined with --s1-trial"))
+    (when (contains? opts :s1-trial) (die "--follow-up cannot be combined with --s1-trial"))
+    (when (and (:lane opts) (not= (:lane opts) (if hold? "Backlog" "Ready")))
+      (die "--follow-up decides the lane: Ready, or Backlog with --hold"))
+    (when (and hold? (not (contains? #{nil "boxp"} (present (:assignee opts))))) (die "--hold leaves the ticket with boxp; drop --assignee"))
+    (when (and hold? (seq deps)) (die "--hold and --wait-for cannot be combined"))
+    (when (and (contains? opts :wait-for) (empty? deps)) (die "--wait-for takes BOXP-N[,BOXP-M]"))
+    (when (> (count deps) 5) (die "--wait-for takes at most 5 tickets"))
+    (doseq [d deps]
+      (when-not (and (re-matches #"BOXP-\d+" d) (fs/exists? (ticket-path vault d))) (die (str "--wait-for: no such ticket " d))))
+    (with-board-lock bpath
+      (fn []
+        (let [parent (ticket-data vault parent-id)
+              board (read-text bpath)
+              siblings (follow-ups-of vault parent-id)]
+          (if-let [found (first (filter #(= key (:key %)) siblings))]
+            (reset! result (existing-follow-up! opts vault bpath board parent-id found))
+            (let [lane (if hold? "Backlog" "Ready")
+                  assignee (if hold? "boxp" (or (present (:assignee opts)) (present (:assignee parent))))
+                  _ (when-not (or hold? (and assignee (re-matches follow-up-assignee-re assignee)))
+                      (refuse! (str "a follow-up needs an agent that starts it, not " (pr-str assignee)
+                                    "; give --assignee, or --hold \"REASON\" when only the Owner can start it")))
+                  _ (when (and (not hold?) (>= (follow-up-depth vault parent-id) follow-up-max-depth))
+                      (refuse! (str parent-id " is already " follow-up-max-depth " follow-ups deep; use --hold \"REASON\" to ask the Owner")))
+                  started (remove :hold? siblings)
+                  _ (when (and (not hold?) (>= (count (remove #(= "done" (fm-get (:fm %) "status")) started)) follow-up-max-unfinished))
+                      (refuse! (str parent-id " already has " follow-up-max-unfinished " unfinished follow-ups; create it after one of them is done, or use --hold \"REASON\" to ask the Owner")))
+                  _ (when (and (not hold?) (>= (count started) follow-up-max-total))
+                      (refuse! (str parent-id " already started " follow-up-max-total " follow-ups in total; use --hold \"REASON\" to ask the Owner")))
+                  opts (check-claude-effort opts assignee)
+                  id (next-ticket-id vault board)
+                  rev (new-rev)
+                  priority (or (present (:priority opts)) (present (:priority parent)) "medium")
+                  note (follow-up-parent-note id lane assignee (:hold opts) deps)
+                  content (create-ticket-content (assoc opts :id id :title title :lane lane :assignee assignee :priority priority
+                                                        :context (follow-up-context opts parent (inherited-constraints parent) deps)))
+                  {:keys [frontmatter-lines body-lines]} (parse-frontmatter content)
+                  extra (cond-> [["board_rev" rev] ["follow_up_of" parent-id] ["follow_up_key" key]]
+                          hold? (conj ["follow_up_hold" "true"])
+                          (System/getenv "CODEX_TASK_BOARD_RUN_ID") (conj ["follow_up_run" (System/getenv "CODEX_TASK_BOARD_RUN_ID")])
+                          ;; F7: read by the runner before it picks the Ready card (Waiting spec 15).
+                          (seq deps) (conj ["wait_request"
+                                            (str "id=wr-" (random-uuid) ";for=" (str/join "," deps) ";assignee=" assignee
+                                                 ";by=follow-up-of-" parent-id ";rev=" rev
+                                                 ";at=" (.truncatedTo (java.time.Instant/now) java.time.temporal.ChronoUnit/SECONDS))]))
+                  ticket (render-ticket (reduce (fn [fm [k v]] (fm-set fm k v)) frontmatter-lines extra) body-lines)]
+              (when-not (:dry-run opts)
+                (write-text! (ticket-path vault id) ticket)
+                (write-text! bpath (insert-card board id {:id id :title title :lane lane :priority priority :assignee assignee
+                                                          :repo (:repo opts) :rev rev :keep-rev true}))
+                (note-follow-up-on-parent! opts vault parent-id id note))
+              (let [problem (when-not (:dry-run opts) (verify-follow-up vault id lane assignee rev))]
+                (reset! result (cond-> {:action "create" :id id :existing false :parent parent-id :lane lane :assignee assignee :rev rev
+                                        :ticket-path (str (ticket-path vault id)) :dry-run (boolean (:dry-run opts))}
+                                 (not (:dry-run opts)) (assoc :verified (nil? problem))
+                                 problem (assoc :problem problem)))))))))
+    (print-result opts @result)
+    (when (= false (:verified @result)) (System/exit 5))))
+
+(defn cmd-create-ticket [opts]
   (let [vault (vault-path opts)
         title (or (:title opts) (die "create requires --title"))
         opts (check-claude-effort opts (:assignee opts))
         lane (require-lane (or (:lane opts) "Backlog"))
+        _ (refuse-idle-create! opts vault lane)
         s1? (contains? opts :s1-trial)
         reason (when s1? (s1-clean (:s1-trial opts)))
         _ (when (and s1? (str/blank? reason)) (die "--s1-trial requires a non-blank reason"))
@@ -789,6 +1005,13 @@
                           (reset! origin-note "failed")))))))
               (reset! result-atom (cond-> result @origin-note (assoc :s1-origin-note @origin-note))))))))
     (print-result opts @result-atom)))
+
+(defn cmd-create [opts]
+  (if (:follow-up opts)
+    (cmd-create-follow-up opts)
+    (do (when-let [flag (first (filter opts [:parent :follow-up-key :wait-for :hold]))]
+          (die (str "--" (name flag) " needs --follow-up")))
+        (cmd-create-ticket opts))))
 
 (defn cmd-update [opts id]
   (let [vault (vault-path opts)

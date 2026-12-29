@@ -264,6 +264,62 @@
           - rsyslog_hourly_timer.stat.exists
         fail_msg: "logrotate-rsyslog-hourly.timer is missing — size limit only takes effect at daily logrotate without it"
 
+    # BOXP-1504: prepare.yml removed /var/log/syslog while rsyslogd could not recreate it.
+    # Must run before the logrotate cases below, which create the file themselves.
+    - name: Read rsyslog log files
+      ansible.builtin.stat:
+        path: "/var/log/{{ item }}"
+      loop:
+        - syslog
+        - auth.log
+      register: rsyslog_log_files
+
+    - name: Assert rsyslog log files exist and are writable by rsyslogd
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - item.stat.pw_name == 'syslog'
+          - item.stat.gr_name == 'adm'
+          - item.stat.mode == '0640'
+        fail_msg: "/var/log/{{ item.item }} is missing or not syslog:adm 0640 — rsyslogd cannot record to it"
+      loop: "{{ rsyslog_log_files.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Check that an existing log keeps its content
+      ansible.builtin.command: grep -c 'BOXP-1504 existing line' /var/log/auth.log
+      changed_when: false
+
+    # rsyslogd retries a failed file about every 30 seconds, without a HUP or restart.
+    - name: Check that rsyslogd writes to the recreated log again
+      ansible.builtin.shell: |
+        logger -p user.info "BOXP-1504 probe $(date +%s%N)"
+        sleep 1
+        grep -q 'BOXP-1504 probe' /var/log/syslog
+      register: rsyslog_resumed
+      changed_when: false
+      until: rsyslog_resumed.rc == 0
+      retries: 24
+      delay: 5
+
+    # BOXP-1499: the hourly unit reads only /etc/logrotate.d/rsyslog, not the global
+    # `su root adm` / `create` in /etc/logrotate.conf. Both /var/log permissions seen on nodes:
+    # - 0775 root:syslog (rsyslog tmpfiles.d): without `su`, logrotate skips every log
+    # - 0755 root:syslog: without `create`, rsyslogd (user syslog) cannot recreate the log
+    - name: Check the hourly rsyslog logrotate under each /var/log mode
+      ansible.builtin.include_tasks: rsyslog-logrotate-case.yml
+      loop:
+        - '0775'
+        - '0755'
+      loop_control:
+        loop_var: var_log_mode
+
+    - name: Check that the daily logrotate config still parses (debug mode, rotates nothing)
+      ansible.builtin.command: /usr/sbin/logrotate --debug /etc/logrotate.conf
+      register: rsyslog_daily_logrotate
+      changed_when: false
+      failed_when: rsyslog_daily_logrotate.rc != 0 or 'error:' in rsyslog_daily_logrotate.stderr
+
     - name: Check if systemd watchdog drop-in exists
       ansible.builtin.stat:
         path: /etc/systemd/system.conf.d/10-watchdog.conf

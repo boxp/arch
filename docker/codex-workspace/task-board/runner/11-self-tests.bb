@@ -20,7 +20,7 @@
       (with-redefs [with-ticket-lock-guard (fn [_ f] (f)) with-recheck-lock (fn [f] (f)) read-rechecks (fn [] @db) write-rechecks! #(reset! db %)
                     ticket-path (constantly "ticket") lock-path (constantly "lock") board-path (constantly "board")
                     fs/exists? (fn [p] (if (= "lock" (str p)) @locked true))
-                    ticket-frontmatter (fn [_] @fm) read-lines (constantly []) parse-board-cards (fn [_] [@card])
+                    ticket-frontmatter (fn [_] @fm) ticket-problem (constantly nil) read-lines (constantly []) parse-board-cards (fn [_] [@card])
                     move-card! (fn [& _] nil) update-frontmatter! (fn [_ values] (swap! fm merge values))
                     append-note! (fn [_ note] (swap! notes conj note)) new-rev (constantly "r2")
                     in-flight-futures (atom {})]
@@ -1981,6 +1981,8 @@
                  {:start ["R"] :relief #{"R"} :waiting 1})
           (check "admit soft coder relief starts with checkout" (ids (disk-guard-admit [{:ticket-id "L"}] {:soft? true}))
                  {:start ["L"] :relief #{} :waiting 0})))
+      ;; BOXP-1439: early prunes are 10 minutes apart; forget the one of the case above.
+      (fs/delete-if-exists (fs/path (root) "start-guard.json"))
       (let [seen (atom []) pruned (atom false)]
         (with-redefs [candidate-cards (fn [] [{:ticket-id "TEST-RELIEF" :lane "Ready"} {:ticket-id "TEST-NORMAL" :lane "Ready"}])
                       recover-locks! (fn [] nil) draining? (fn [] false) sync-all! (fn [] nil)

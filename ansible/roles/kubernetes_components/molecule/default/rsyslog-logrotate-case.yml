@@ -1,0 +1,66 @@
+---
+# BOXP-1499: run the hourly logrotate service once with /var/log set to var_log_mode.
+- name: "Prepare /var/log with one log above and one below maxsize ({{ var_log_mode }})"
+  ansible.builtin.shell: |
+    set -eu
+    chown root:syslog /var/log
+    chmod {{ var_log_mode }} /var/log
+    rm -f /var/log/syslog.1 /var/log/kern.log.1
+    for f in syslog kern.log; do
+      touch "/var/log/$f"
+      chown syslog:adm "/var/log/$f"
+      chmod 0640 "/var/log/$f"
+    done
+    truncate -s 201M /var/log/syslog
+    truncate -s 1M /var/log/kern.log
+  changed_when: true
+
+- name: Run logrotate on the same config without the su directive (negative control)
+  ansible.builtin.shell: |
+    set -eu
+    umask 022  # logrotate ignores a config writable by group or others
+    dir="$(mktemp -d)"
+    trap 'rm -rf "$dir"' EXIT
+    sed '/^[[:space:]]*su[[:space:]]/d' /etc/logrotate.d/rsyslog > "$dir/rsyslog"
+    /usr/sbin/logrotate --state "$dir/status" "$dir/rsyslog"
+  register: rsyslog_logrotate_without_su
+  changed_when: false
+  failed_when: false
+  when: var_log_mode == '0775'
+
+- name: Assert the insecure permissions failure is reproduced without su
+  ansible.builtin.assert:
+    that:
+      - rsyslog_logrotate_without_su.rc != 0
+      - "'insecure permissions' in rsyslog_logrotate_without_su.stderr"
+    fail_msg: "the negative control did not fail, so the hourly check below proves nothing"
+  when: var_log_mode == '0775'
+
+- name: "Run the hourly logrotate service ({{ var_log_mode }})"
+  ansible.builtin.systemd:
+    name: logrotate-rsyslog-hourly.service
+    state: started
+    daemon_reload: true
+  changed_when: false
+
+- name: Read log files after the hourly run
+  ansible.builtin.stat:
+    path: "/var/log/{{ item }}"
+  loop:
+    - syslog
+    - syslog.1
+    - kern.log.1
+  register: rsyslog_hourly_result
+
+- name: "Assert only the log above maxsize was rotated and recreated ({{ var_log_mode }})"
+  ansible.builtin.assert:
+    that:
+      - rsyslog_hourly_result.results[1].stat.exists
+      - rsyslog_hourly_result.results[1].stat.size >= 201 * 1048576
+      - not rsyslog_hourly_result.results[2].stat.exists
+      - rsyslog_hourly_result.results[0].stat.exists
+      - rsyslog_hourly_result.results[0].stat.size < 1048576
+      - rsyslog_hourly_result.results[0].stat.pw_name == 'syslog'
+      - rsyslog_hourly_result.results[0].stat.gr_name == 'adm'
+      - rsyslog_hourly_result.results[0].stat.mode == '0640'
+    fail_msg: "hourly logrotate must rotate /var/log/syslog above 200M, recreate it, and leave smaller logs alone"

@@ -1,6 +1,6 @@
 name: Test Kohako Talk Model
 
-# BOXP-1326: Lean model of the kohako-home proactive talk trial
+# BOXP-1326, BOXP-1474: Lean model of the kohako-home proactive talk trial
 # (apps/kohako-studio/bff/contract/talk-model/). It checks the proofs (no sorry, no
 # added axiom) and that cases.txt.gz is what the model generates.
 # The implementation replay of cases.txt.gz runs in the bff unit tests (Docker build).

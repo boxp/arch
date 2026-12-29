@@ -20,6 +20,7 @@
           - curl
           - gnupg
           - ca-certificates
+          - logrotate  # nodes have it; the image does not (BOXP-1499)
         state: present
       become: true
 
@@ -36,6 +37,22 @@
         state: started
       become: true
       failed_when: false
+
+    # BOXP-1504: the state found on shanghai-3. /var/log is not writable by rsyslogd (user syslog)
+    # and /var/log/syslog is gone, so rsyslogd cannot record anything until the role recreates it.
+    # auth.log stays, to check that the role keeps an existing log.
+    - name: Reproduce a missing /var/log/syslog that rsyslogd cannot recreate
+      ansible.builtin.shell: |
+        set -eu
+        echo 'BOXP-1504 existing line' >> /var/log/auth.log
+        chown syslog:adm /var/log/auth.log
+        chmod 0640 /var/log/auth.log
+        chown root:syslog /var/log
+        chmod 0755 /var/log
+        rm -f /var/log/syslog
+        systemctl kill -s HUP rsyslog.service
+      become: true
+      changed_when: true
 
     - name: Create SSH host keys
       ansible.builtin.command: ssh-keygen -A

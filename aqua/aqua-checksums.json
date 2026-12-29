@@ -1,23 +1,23 @@
 {
   "checksums": [
     {
-      "id": "github_release/github.com/babarot/regomark/v0.6.3/regomark_darwin_amd64.tar.gz",
-      "checksum": "ED44097C1C434B54FAD02EF24288DDC6B81210C07A597E0D4F7A40FD1283DD3B",
+      "id": "github_release/github.com/babarot/regomark/v0.8.0/regomark_darwin_amd64.tar.gz",
+      "checksum": "D24311D257DE7216C5478C77AC4982114CBE192F37312424CBC66CA6C75E457C",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/babarot/regomark/v0.6.3/regomark_darwin_arm64.tar.gz",
-      "checksum": "AD99D917323F9F6BCACEFC802E9B8BA47DCCFCA38F674AE6DCFDAAF4C0B97211",
+      "id": "github_release/github.com/babarot/regomark/v0.8.0/regomark_darwin_arm64.tar.gz",
+      "checksum": "980DBC99A0D1A0A0B279BD6933515DAA42B49698D9CBA1B780B48AA890E5FDE3",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/babarot/regomark/v0.6.3/regomark_linux_amd64.tar.gz",
-      "checksum": "AE54986C19291566A5BE863F0C6F4109033832CBED2C5A53F54DD50B68458E3B",
+      "id": "github_release/github.com/babarot/regomark/v0.8.0/regomark_linux_amd64.tar.gz",
+      "checksum": "5E16C3DE841A504AEDC8EBE41137FD86BA52FC1FCEB032BD8570B59F6F9484DA",
       "algorithm": "sha256"
     },
     {
-      "id": "github_release/github.com/babarot/regomark/v0.6.3/regomark_linux_arm64.tar.gz",
-      "checksum": "1396DFC8F1A55B00499993CD206A36AEACEB0EE8B4FF9886AAEEBEA6B009C38E",
+      "id": "github_release/github.com/babarot/regomark/v0.8.0/regomark_linux_arm64.tar.gz",
+      "checksum": "34F702409D466BD7B11EDBE42D04B347BF12E59AD46F7490BD000F92E3CBC0AB",
       "algorithm": "sha256"
     },
     {
@@ -411,8 +411,8 @@
       "algorithm": "sha256"
     },
     {
-      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.610.0/registry.yaml",
-      "checksum": "3BC9BF3A95178037F6DE3FC935A76184B68EF3CF96FB91F49F360F44B4E1E958",
+      "id": "registries/github_content/github.com/aquaproj/aqua-registry/v4.611.0/registry.yaml",
+      "checksum": "2E53C9F8E3B156E9EF20F8AA021CA19E7133E739F6907E919C0BE7CC3A8BDE0F",
       "algorithm": "sha256"
     }
   ]

@@ -161,6 +161,20 @@ body.reduce-motion .board{animation:none}
 .md-table table{border-collapse:collapse;font-size:.88em}
 .md-table th,.md-table td{border:1px solid rgba(107,79,160,.2);padding:4px 8px;vertical-align:top;min-width:4em}
 .md-table th{background:#f5f1fb;text-align:left}
+/* BOXP-1441: 図・動画・音声と Mermaid */
+.np-figure{margin:1.25em 0}
+.np-image-wait{min-height:45vh}
+.np-figure video{display:block;width:100%;max-height:65vh;background:#1c1626;border-radius:8px}.np-figure audio{display:block;width:100%}
+.np-figure video[hidden],.np-figure audio[hidden]{display:none}
+.np-figure figcaption{margin-top:.4em;font-size:.85em;line-height:1.6;color:var(--muted)}
+.np-media-error{display:block;padding:10px 12px;border:1px dashed rgba(107,79,160,.4);border-radius:8px;background:#faf7ff;font-size:.85rem;line-height:1.6;white-space:normal;overflow-wrap:anywhere}
+.np-media-error button,.np-diagram-tools button{min-height:36px;padding:6px 12px;font-size:.82rem}
+.np-diagram.drawn{background:#fff;padding:0;overflow:auto;max-height:none}
+.np-diagram.drawn>img{display:block;max-width:100%;height:auto;margin:0 auto}
+.np-diagram.drawn.large{max-height:80vh}.np-diagram.drawn.large>img{max-width:none;margin:0}
+.np-diagram.drawn:not(.source)>code{display:none}.np-diagram.drawn.source>code{display:block;padding:8px 0}
+.np-diagram-tools{display:flex;flex-wrap:wrap;gap:8px;margin:.3em 0 1em}
+@media (max-width:720px),(pointer:coarse){.np-media-error button,.np-diagram-tools button{min-height:44px}}
 .np-scroll-hint{margin:-.2em 0 .6em;font-size:.75rem;color:var(--muted);text-align:right}
 .np-error{padding:12px 0}
 @media (max-width:720px){

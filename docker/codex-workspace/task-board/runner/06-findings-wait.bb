@@ -138,7 +138,8 @@
 
 (defn flush-all-pending-review-findings! []
   (doseq [ticket-id (distinct (concat (keys (read-edn-safely (review-findings-pending-path) {}))
-                                      (keys @review-findings-memory-pending)))]
+                                      (keys @review-findings-memory-pending)))
+          :when (not (ticket-problem ticket-id))]
     (try (flush-pending-review-findings! ticket-id)
          (catch Exception e (log! (str "review findings: flush failed for " ticket-id ": " (sanitize-blocker-reason (.getMessage e))))))))
 
@@ -365,7 +366,7 @@
   ;; the one that was read.
   (doseq [[ticket r0] (with-recheck-lock read-rechecks)
           ;; BOXP-883: Waiting-lane records have their own sweep (`sweep-waits!`).
-          :when (and (not= :waiting (:lane r0)) (recheck-due? r0)
+          :when (and (not= :waiting (:lane r0)) (recheck-due? r0) (not (ticket-problem ticket))
                      (or (nil? @only-ticket) (= @only-ticket ticket)))]
     (try
       (with-ticket-lock-guard ticket
@@ -535,6 +536,8 @@
   [id]
   (if-not (fs/exists? (ticket-path id))
     :missing
+    ;; BOXP-1434 U5: an unreadable dependency is not known to be Done.
+    (when-readable :waiting (fn []
     (let [fm (ticket-frontmatter id)
           cards (board-cards-of id)
           card (when (= 1 (count cards)) (first cards))]
@@ -555,7 +558,7 @@
                         (or (nil? rev) (= (str/trim (str (:board_rev fm))) rev)))
                      (archived (vault) id))))
         :done
-        :else :waiting))))
+        :else :waiting))))))
 
 (defn wait-conditions-met? [r now]
   (and (if-let [at (wait-until r)] (not (.isAfter (java.time.Instant/parse at) now)) true)
@@ -1046,12 +1049,13 @@
          (gauge "codex_task_board_wait_generated_timestamp_seconds" "When this file was written.")
          "codex_task_board_wait_generated_timestamp_seconds " (.getEpochSecond now) "\n")))
 
+(declare unreadable-metrics-text)
 (defn write-wait-metrics!
   "Write `<root>/ai-ops/wait.prom` atomically. Never throws."
   []
   (try
     (write-lines! (fs/path (root) "ai-ops" "wait.prom")
-                  (str/split-lines (wait-metrics-text (with-recheck-lock read-rechecks) (now))))
+                  (str/split-lines (str (unreadable-metrics-text) (wait-metrics-text (with-recheck-lock read-rechecks) (now)))))
     (catch Exception e (log! (str "wait metrics write failed: " (.getMessage e))))))
 
 (declare sweep-waits*!)
@@ -1079,7 +1083,7 @@
   then ticket guard -> recheck lock per ticket (R13)."
   []
   (doseq [[ticket r0] (with-recheck-lock read-rechecks)
-          :when (and (wait-valid? r0) (or (nil? @only-ticket) (= @only-ticket ticket)))]
+          :when (and (wait-valid? r0) (or (nil? @only-ticket) (= @only-ticket ticket)) (not (ticket-problem ticket)))]
     (try
       (with-ticket-lock-guard ticket
         (fn []
@@ -1095,7 +1099,7 @@
                      (map :ticket-id) distinct
                      (filter #(or (nil? @only-ticket) (= @only-ticket %))))]
     (swap! waiting-orphans select-keys waiting)
-    (doseq [ticket waiting]
+    (doseq [ticket waiting :when (not (ticket-problem ticket))]
       (try
         (with-ticket-lock-guard ticket #(sweep-waiting-orphan! ticket))
         (catch Exception e
@@ -1412,7 +1416,7 @@
             ;; started, e.g. on another replica) is closed as run-started; the lane
             ;; read here only skips, it never decides a request (spec 15).
             :when (and (#{"ready" "blocked" "waiting" "in-progress"} status) (or (nil? @only-ticket) (= @only-ticket ticket-id))
-                       (fs/exists? (ticket-path ticket-id)))]
+                       (fs/exists? (ticket-path ticket-id)) (not (ticket-problem ticket-id)))]
       (try
         (apply-wait-request! ticket-id status)
         ;; One broken ticket must not stop the tick; the request stays pending
@@ -1543,7 +1547,7 @@
   (let [db (with-recheck-lock read-rechecks)
         cards (parse-board-cards (vec (read-lines (board-path))))
         by-ticket (group-by :ticket-id cards)
-        fm-of #(when (fs/exists? (ticket-path %)) (ticket-frontmatter %))]
+        fm-of (fn [id] (when (fs/exists? (ticket-path id)) (when-readable nil #(ticket-frontmatter id))))]
     (vec (concat
           (for [{:keys [ticket-id status]} cards
                 :when (= "waiting" status)
@@ -1904,39 +1908,32 @@
           (or (nil? allowed) (contains? allowed assignee))))))
 
 (defn handoff-owner-rules
-  "H4 from Conditions: {:forbid? :narrow :unreadable?}. `引き継ぎ不可` in a
-  【制約】/【承認】/【要確認】 forbids; a 【制約】/【要確認】 `引き継ぎ先: <name>` narrows to
-  that name (any source: it can only narrow). An unreadable, hand-written or
-  rewritten line that mentions 引き継ぎ refuses (fail-closed). The Owner's
-  approved targets are `handoff-basis`."
+  "H4 from Conditions: {:forbid? :narrow :unreadable?}. `引き継ぎ不可` in any line in
+  force forbids; `引き継ぎ先: <name>` in a line that is not an approval in force narrows to
+  that name (any source, also written by hand: it can only narrow). Another line that is
+  not in item form and mentions 引き継ぎ refuses (fail-closed). A limit a direct edit
+  removed is kept to until the Owner path cancels it (Projects/task-board-conditions
+  rule 8). The Owner's approved targets are `handoff-basis`."
   [text]
   (if-not @todo-module-loaded?
     {:forbid? false :narrow [] :unreadable? (boolean (re-find #"引き継ぎ" (or text "")))}
-    (let [parse (resolve 'task-board-todos/parse-conditions)
-          problems (resolve 'task-board-todos/condition-problems)
-          seal-problems (resolve 'task-board-todos/seal-problems)
-          sealed (resolve 'task-board-todos/sealed)
-          conditions (parse text)
-          sealp (when (sealed text) (seal-problems text conditions))
-          bad (set (map #(first (str/split % #":" 2))
-                        (concat (problems conditions) sealp)))
-          ;; A sealed item removed or rewritten by hand: its sealed text is
-          ;; only a hash, so it may have been 引き継ぎ不可 / 引き継ぎ先 (codex
-          ;; review of arch#16000). Fail-closed for any such item.
-          hand-edited? (some #(re-find #":(removed|changed)-outside-commands$" %) sealp)
-          about? #(re-find #"引き継ぎ" (str (:line %) " " (:text %)))
-          live (remove #(or (contains? bad (:id %)) (#{:cancelled :invalid} (:kind %))) conditions)]
-      {:forbid? (boolean (some #(and (#{:constraint :approval :unconfirmed} (:kind %))
-                                     (re-find #"引き継ぎ不可" (:text %)))
-                               live))
-       :narrow (vec (distinct (for [c live
-                                    :when (#{:constraint :unconfirmed} (:kind c))
-                                    :let [[_ t] (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (:text c))]
-                                    :when t]
-                                t)))
-       :unreadable? (boolean (or hand-edited?
-                                 (some #(and (or (contains? bad (:id %)) (= :invalid (:kind %))) (about? %))
-                                       conditions)))})))
+    (let [in-force? (resolve 'task-board-todos/approval-in-force?)
+          words #(str (:text %) " " (str/join " " (:children %)))
+          standing (remove #(= :cancelled (:kind %)) ((resolve 'task-board-todos/parse-conditions) text))
+          lifted ((resolve 'task-board-todos/lifted-limits) text)
+          limits (concat standing (filter :text lifted))
+          target #(second (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (words %)))
+          forbids? #(re-find #"引き継ぎ不可" (words %))]
+      {:forbid? (boolean (some forbids? limits))
+       :narrow (vec (distinct (keep #(when-not (and (= :approval (:kind %))
+                                                    ;; An approval that was changed or removed is no limit.
+                                                    (or (in-force? text %) (not-any? #{%} standing)))
+                                       (target %))
+                                    limits)))
+       :unreadable? (boolean (or (some #(nil? (:text %)) lifted)
+                                 (some #(and (= :plain (:kind %)) (re-find #"引き継ぎ" (words %))
+                                             (not (forbids? %)) (not (target %)))
+                                       limits)))})))
 
 ;; BOXP-950 (spec 「遷移記録の一本化」 T1): one transition record per ticket
 ;; under the runner root (a worker process cannot write there) holds the start

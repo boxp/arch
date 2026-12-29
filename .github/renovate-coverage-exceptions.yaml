@@ -154,6 +154,38 @@ exceptions:
     alternative: 不要 (取得物は実行コードではなく、出典ホストと日付を golyat-4 で検査する)。
     review: フィードを差し替えるとき。
 
+  - path: docker/codex-workspace/kohako-cui/dist/kohako
+    match: '<svg version="1\.1" xmlns='
+    reason: 生成物に同梱した qrcode-generator が書き出す SVG の規格の版 (1.1)。依存の固定ではない。
+    alternative: 不要。同梱する npm の版は隣の package.json で Renovate が追う。
+    review: 不要。
+
+  - path: docker/codex-workspace/kohako-cui/dist/kohako
+    match: '^ +"(revision": "[0-9a-f]{40}|sha256": "[0-9a-f]{64})",?$'
+    reason: 生成物に同梱した chibi-runtime のモデル目録 (js/catalog.mjs) の写し。版は npm の版と一緒に決まり、単独では上げない。
+    alternative: 隣の package.json の chibi-runtime を Renovate が追う。生成物が元と一致するかは Test Kohako CUI が確かめる。
+    review: chibi-runtime の同梱をやめるとき。
+
+  - path: docker/codex-workspace/kohako-cui/dist/kohako
+    match: '^ +VOICE_G_SHA256 = '
+    reason: apps/kohako-studio/web/src/home/voice-g.ts の採用した声の識別値の写し。外部依存の更新対象ではない。
+    alternative: 合成の前に端末で SHA-256 を照合し、不一致なら読み上げない。生成物が元と一致するかは Test Kohako CUI が確かめる。
+    review: 本人が声を選び直すとき。
+
+  - path: docker/codex-workspace/kohako-cui/voice-arm/Dockerfile
+    match: '^ARG (ARMV7_REF|CHIBI_RUNTIME_REF)='
+    reason: >-
+      IS01 用の合成の元にする 2 つの commit。CHIBI_RUNTIME_REF は ARMV7_REF の差分が当たる版に決まっており、
+      隣の models-from-memory.patch もこの版に合わせたもの。版を上げるたびに声の聞き比べが要るので、単独では上げない。
+    alternative: 生成物が元と一致するかは Test Kohako CUI の voice-arm が確かめる。声の重みとの組み合わせは読み込み時に照合する。
+    review: 声の重みの形式が変わるとき、または IS01 の対応をやめるとき。
+
+  - path: docker/codex-workspace/kohako-cui/chibi-runtime-LICENSE.txt
+    match: 'apache\.org/licenses/LICENSE-2\.0'
+    reason: 同梱する chibi-runtime のライセンス本文の URL (Apache License 2.0)。依存の固定ではない。
+    alternative: 不要。
+    review: 不要。
+
   - path: tests/codex-workspace/kohako-telop-relay-test.bb
     match: 'xmlns:dc=\\"http://purl\.org/dc/elements/1\.1/'
     reason: 中継テストの RSS fixture にある Dublin Core 名前空間 URI (elements/1.1)。依存の固定ではない。

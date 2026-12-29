@@ -84,7 +84,7 @@
             :when run-id]
         (do
           (when-not (= run-id (get index ticket-id)) (update-held-result-index! assoc ticket-id run-id))
-          (when-not (= run-id (get @held-result-notices ticket-id))
+          (when-not (or (= run-id (get @held-result-notices ticket-id)) (ticket-problem ticket-id))
             (swap! held-result-notices assoc ticket-id run-id)
             (log! (str "holding " ticket-id ": latest run " run-id " already returned its result; not re-dispatching from In Progress"))
             (try (append-note-once! ticket-id (str "結果返却済みの保留: run " run-id)
@@ -116,10 +116,11 @@
                              (wait-rolled-back? r (wait-side r :card (:status card) (attr-value (:line card) "assignee") (card-rev card))
                                                 (wait-side r :fm (:status fm) (:assignee fm) (:board_rev fm)) card fm))))
         cancelling (with-recheck-lock
-                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (or (some r [:reserve :cancel :blocking :revert]) (rolled-back t r)))] t)))]
+                     #(set (for [[t r] (read-rechecks) :when (and (wait-valid? r) (or (some r [:reserve :cancel :blocking :revert]) (when-readable true (fn [] (rolled-back t r)))))] t)))]
     (->> cards
          (keep (fn [{:keys [ticket-id status] :as card}]
-                 (when (and (not (duplicates ticket-id)) (not (cancelling ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id)))
+                 (when (and (not (duplicates ticket-id)) (not (cancelling ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
+                            (not (ticket-problem ticket-id)))
                    (let [held? (and (= "in-progress" status) (held ticket-id))
                          pending? (pending-assignment-check? ticket-id)]
                      (cond
@@ -130,11 +131,11 @@
                        (and held? pending?) (assoc card :assignment-check-only? true)
                        held? nil
                        pending? card
-                       :else (let [assignee (ticket-assignee ticket-id)]
+                       :else (when-readable nil (fn [] (let [assignee (ticket-assignee ticket-id)]
                                (when (and assignee (not (rev-mismatch? card (ticket-frontmatter ticket-id)))
                                           (not (wait-request-holds? (ticket-frontmatter ticket-id) (now)))
                                           (some? (candidate-action card assignee)))
-                                 card)))))))
+                                 card)))))))))
          vec)))
 ;; ---------------------------------------------------------------------------
 ;; Run workspace pruning (BOXP-209)
@@ -948,7 +949,8 @@
   (let [path (ticket-path ticket-id)]
     (when (fs/exists? path)
       (try
-        (frontmatter-map (vec (str/split-lines (slurp (str path)))))
+        ;; BOXP-1434: nil for an unreadable ticket too, so nothing of it is pruned.
+        (ticket-frontmatter ticket-id)
         (catch Exception _ nil)))))
 
 (defn board-card-entries
