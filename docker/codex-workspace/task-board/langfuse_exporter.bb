@@ -2031,7 +2031,7 @@
             ;; Not on every new line: each version of the root is a row until the store merges them.
             new-key (str (span-hash {:attributes (filter #(= "langfuse.observation.input" (:key %)) (:attributes root))})
                          (pr-str ((juxt :state :repeat) (:live built)))
-                         (when (= "long_tool" (:state (:live built))) (:tool-ms (:live built))))
+                         (when (#{"long_tool" "owner_wait"} (:state (:live built))) (pr-str ((juxt :tool :tool-ms) (:live built)))))
             root? (and root (or (not= new-key root-key) (>= (- now-ms root-ms) (:root-refresh-ms cfg))))
             hashes (into {} (map (juxt :spanId span-hash)) children)
             changed (cond->> (filter #(not= (hashes (:spanId %)) (get sent (:spanId %))) children)
@@ -2100,7 +2100,11 @@
               candidates (candidate-runs cfg state now-ms)
               state (if live?
                       (let [running (filter #(= :running (:status (run-summary (:dir %)))) candidates)
-                            state (export-running cfg state running now-ms)]
+                            state (export-running cfg state running now-ms)
+                            ;; Before the drain: an ended run is described by its final export alone.
+                            ended? #(terminal? (assoc cfg :terminal-settle-ms 0 :interrupted-settle-ms 0) state % now-ms)
+                            state (reduce #(discard-queued cfg %1 (trace-id (:ticket %2) (:run %2)))
+                                          state (when (seq (spool-files cfg)) (filter ended? candidates)))]
                         (save-state cfg state)
                         (drain-spool cfg state now-ms))
                       state)
