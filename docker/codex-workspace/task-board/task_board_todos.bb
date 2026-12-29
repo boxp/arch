@@ -401,6 +401,26 @@
     (if (> (count s) 1950)
       (str (subs s 0 1950) "\n... truncated; read the ticket for the rest.")
       s)))
+(defn retry-false-deadlock
+  "Call `lock!`, again for up to `limit-ms` while it fails with a reported deadlock:
+  Linux looks for fcntl lock cycles per process, so locks held by unrelated threads look
+  like one (BOXP-1516, BOXP-1518; same as the runner's). Other errors are thrown at once."
+  [limit-ms lock!]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long limit-ms)))]
+    (loop []
+      (let [result (try (lock!)
+                        (catch java.io.IOException e
+                          (if (and (re-find #"(?i)resource deadlock" (str (.getMessage e)))
+                                   (< (System/nanoTime) deadline))
+                            ::reported-deadlock
+                            (throw e))))]
+        (if (= ::reported-deadlock result)
+          (do (Thread/sleep (+ 10 (rand-int 20)))
+              (recur))
+          result)))))
+(defn lock-channel!
+  [^java.nio.channels.FileChannel channel]
+  (retry-false-deadlock 60000 #(.lock channel)))
 (defn with-local-lock
   "Per-container lock in the temp dir; also what helpers without the shared lock take."
   [path f]
@@ -412,7 +432,7 @@
     (fs/create-dirs dir)
     (with-open [r (RandomAccessFile. (str (fs/path dir name)) "rw")
                 c (.getChannel r)]
-      (let [_lock (.lock c)] (f)))))
+      (let [_lock (lock-channel! c)] (f)))))
 (defn shared-lock-path
   "Lock for a ticket at <vault>/Tickets/<file>, on the vault's own volume. Containers
   sharing that volume have separate /tmp, so only this lock excludes them. It is named
@@ -432,7 +452,7 @@
     (fs/create-dirs (fs/parent lock-file))
     (with-open [r (RandomAccessFile. (str lock-file) "rw")
                 c (.getChannel r)]
-      (let [_lock (.lock c)] (with-local-lock path f)))))
+      (let [_lock (lock-channel! c)] (with-local-lock path f)))))
 (defn with-writer
   [path f]
   (if-let [dir (let [value (System/getenv "TASK_BOARD_VAULT_WRITER_LOCK_DIR")]
@@ -440,6 +460,7 @@
     (do (fs/create-dirs dir)
         (with-open [r (RandomAccessFile. (str (fs/path dir "vault-writer.lock")) "rw")
                     c (.getChannel r)]
+          ;; Taken first, by a one-thread CLI that holds nothing: no reported cycle is possible.
           (let [_lock (.lock c)] (with-lock path f))))
     (with-lock path f)))
 (defn file-owner [p] (Files/getOwner p (make-array java.nio.file.LinkOption 0)))

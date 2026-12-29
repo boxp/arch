@@ -5747,6 +5747,10 @@ test_lock_false_deadlock_is_waited_out() {
   bb "${ROOT_DIR}/tests/codex-workspace/task-board-lock-false-deadlock-test.bb"
 }
 
+test_shared_lock_false_deadlock_is_waited_out() {
+  bb "${ROOT_DIR}/tests/codex-workspace/task-board-shared-lock-false-deadlock-test.bb"
+}
+
 test_gate_failure_budget_concurrent_ticks_do_not_lose_counts() {
   local tmp vault state bin
   tmp="$(mktemp -d)"

@@ -140,6 +140,28 @@
                  :rate_limit_info (assoc (if newer? clean (:rate_limit_info data)) :unifiedWindows windows)}
           (if newer? stamp (:account_scope data)) (assoc :account_scope (if newer? stamp (:account_scope data))))))))
 
+(defn retry-false-deadlock
+  "Call `lock!`, again for up to `limit-ms` while it fails with a reported deadlock:
+  Linux looks for fcntl lock cycles per process, so locks held by unrelated threads look
+  like one (BOXP-1516, BOXP-1518; same as the runner's). Other errors are thrown at once."
+  [limit-ms lock!]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long limit-ms)))]
+    (loop []
+      (let [result (try (lock!)
+                        (catch java.io.IOException e
+                          (if (and (re-find #"(?i)resource deadlock" (str (.getMessage e)))
+                                   (< (System/nanoTime) deadline))
+                            ::reported-deadlock
+                            (throw e))))]
+        (if (= ::reported-deadlock result)
+          (do (Thread/sleep (+ 10 (rand-int 20)))
+              (recur))
+          result)))))
+
+(defn lock-channel!
+  [^java.nio.channels.FileChannel channel]
+  (retry-false-deadlock 60000 #(.lock channel)))
+
 (defn with-snapshot-file-lock
   "Serialize read-merge-write across runner processes. `locking` alone covers
   only this process, and a lost update would drop a window again."
@@ -151,7 +173,7 @@
                                                              java.nio.file.StandardOpenOption/WRITE]))]
     ;; Closing the channel releases the lock; the lock object itself must not be
     ;; closed, because babashka does not expose FileLock.close on every version.
-    (.lock channel)
+    (lock-channel! channel)
     (thunk)))
 
 (defn record-claude-rate-limit!
