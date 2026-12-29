@@ -336,6 +336,16 @@
       depNameTemplate: "ansible",
       datasourceTemplate: "pypi",
     },
+    // BOXP-1512: ノード像に入れる Ansible collection。Galaxy ではなく公式 GitHub の commit に固定し、
+    // 後ろのコメントの版と commit を一緒に上げる。版の範囲と自動 merge なしは下の packageRules。
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^ansible/requirements\\.yml$/"],
+      matchStrings: [
+        "name: https://github\\.com/(?<depName>ansible-collections/[^\\s]+)\\n\\s+type: git\\n\\s+version: (?<currentDigest>[0-9a-f]{40}) # (?<currentValue>[0-9.]+)"
+      ],
+      datasourceTemplate: "github-tags",
+    },
     // BOXP-852: Renovate 監視漏れの是正。ここから下の manager は、検査
     // scripts/renovate-coverage/check.bb (test.yaml の job renovate-coverage) が見つけた
     // 「固定されているのに Renovate が抽出していなかった」依存を追わせるもの。
@@ -863,6 +873,21 @@
       allowedVersions: "<11",
       automerge: false,
       addLabels: ["manual-review-required"],
+    },
+    // BOXP-1512: ノード像の Ansible collection。image は手動 build でしか確かめられないので自動 merge しない。
+    {
+      matchManagers: ["custom.regex"],
+      matchFileNames: ["ansible/requirements.yml"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
+    // community.general 12 以降は ansible-core 2.17 以上が要る。Orange Pi の像は noble の apt の 2.16 なので
+    // 11 系までに限る。
+    {
+      matchManagers: ["custom.regex"],
+      matchFileNames: ["ansible/requirements.yml"],
+      matchPackageNames: ["ansible-collections/community.general"],
+      allowedVersions: "<12",
     },
     // BOXP-852: 公開時刻を返さない datasource の更新は、preset の minimumReleaseAge (3 days) が何日待っても
     // 満たされず、internalChecksFilter の既定 strict では PR も Dashboard の承認候補も出ない。git-refs の
