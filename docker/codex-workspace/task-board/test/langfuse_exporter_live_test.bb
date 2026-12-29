@@ -429,5 +429,104 @@
           (when-not (= (normal final) (normal (:rows @service))) (swap! failures conj ops)))))
     (is (empty? (take 5 @failures)) (str (count @failures) " orders differ"))))
 
+;; BOXP-1513: the runner writes the finish time when the agent ends and runs the code reviews after that.
+(def review-ids {"boxp__lolice-2" "019e0000-0000-7000-8000-00000000000a" "boxp__arch-1" "019e0000-0000-7000-8000-00000000000b"
+                 "boxp__arch-1#2" "019e0000-0000-7000-8000-00000000000c"})
+(defn review!
+  "One finished review: its Codex session, then its line in the usage file."
+  [base seconds id & [said]]
+  (let [thread (review-ids id)
+        day (fs/path base ".codex" "sessions" "2026" "12" "01")
+        usage (fs/path (run-dir base run-id) (str "codex-review-" (first (str/split id #"#")) "-usage.jsonl"))
+        line (fn [ago type payload] {:timestamp (iso (- seconds ago)) :type type :payload payload})]
+    (fs/create-dirs day)
+    (spit (str (fs/path day (str "rollout-" thread ".jsonl")))
+          (jsonl [(line 9 "session_meta" {:base_instructions {:text "shared review instructions"}})
+                  (line 8 "turn_context" {:model "gpt-6.1-terra"})
+                  (line 7 "response_item" {:type "message" :role "user" :content [{:type "input_text" :text "review this"}]})
+                  (line 6 "response_item" {:type "message" :role "assistant" :content [{:type "output_text" :text (or said (str "reviewed " id))}]})
+                  (line 5 "event_msg" {:type "token_count" :info {:last_token_usage {:input_tokens 100 :cached_input_tokens 40 :output_tokens 30
+                                                                                     :reasoning_output_tokens 10 :total_tokens 130}}})]))
+    (spit (str usage) (jsonl [{:recorded_at (iso seconds) :thread_id thread}]) :append true)
+    (fs/set-last-modified-time usage (java.nio.file.attribute.FileTime/fromMillis (at seconds)))))
+(defn reviews [service] (named service "generation:gpt-6.1-terra"))
+
+(deftest a-review-after-the-end-is-delivered-once
+  (with-run [base service cfg]
+    (append! base "s.jsonl" [(assistant 2 "m1" (text "PR is ready"))])
+    (finish! base 60)
+    (pass! service cfg 130)
+    (is (= 1 (count (named service "generation:claude-opus-5-6"))))
+    (review! base 800 "boxp__arch-1")
+    (pass! service cfg 815)
+    (is (empty? (reviews service)) "the runner may still be writing")
+    (finish! base 850 {:status :blocked :result "blocked" :wait-reason "owner-decision"})
+    (pass! service cfg 870)
+    (is (empty? (reviews service)) "the summary is still settling")
+    (let [state (pass! service cfg 915)
+          before (count (:sent @service))]
+      (is (= 1 (count (reviews service))))
+      (is (= 130 (reduce + 0 (vals (json/parse-string (str (some-> (first (reviews service)) (attr-value "langfuse.observation.usage_details"))))))))
+      (is (= "owner_wait" (meta-of (root service) "run_state")) "the root shows how the run ended after the review")
+      (is (= "observed" (attr-value (root service) "langfuse.trace.metadata.coverage.review_gate")))
+      (is (= [1 1] ((juxt :runs_exported :runs_resent) (:metrics state))))
+      (doseq [seconds [930 945 5000]] (pass! service cfg seconds))
+      (is (= before (count (:sent @service))) "nothing is sent again without a new review"))))
+
+(deftest what-a-late-review-names-is-masked-in-the-earlier-observations
+  (with-run [base service cfg]
+    (append! base "s.jsonl" [(assistant 2 "m1" (text (str "the word is " s-late " here")))])
+    (finish! base 60)
+    (pass! service cfg 130)
+    (review! base 200 "boxp__arch-1" (str "found password: " s-late "\nvisible finding"))
+    (pass! service cfg 270)
+    (is (= 1 (count (reviews service))))
+    (is (not (str/includes? (pr-str (rows service)) s-late)))))
+
+(deftest runs-sent-before-reviews-were-counted-are-not-sent-again
+  (with-run [base service cfg]
+    (append! base "s.jsonl" [(assistant 2 "m1" (text "old run"))])
+    (finish! base 60)
+    (pass! service cfg 130)
+    (lf/save-state cfg (update-in (lf/load-state cfg 0) [:markers (str ticket "/" run-id)] dissoc :reviews))
+    (review! base 200 "boxp__arch-1")
+    (let [before (count (:sent @service))]
+      (is (some? (pass! service cfg 270)) "the pass itself works")
+      (is (= before (count (:sent @service)))))))
+
+;; Every order of the reviews, a pass, a pass that dies before it records what it queued, and the service stopping,
+;; after the end of a run. The store must then hold exactly what one export with all reviews gives. The second review's
+;; file sorts before the first one's, and the third is appended to a file that was already read.
+(deftest every-order-of-late-reviews-ends-in-the-same-record
+  (let [plan [[70 "boxp__lolice-2"] [71 "boxp__arch-1"] [72 "boxp__arch-1#2"]]
+        ;; Session times are fixed by the plan; only when the files appear differs.
+        add! (fn [base service] (when-let [[seconds id] (get plan (:used @service 0))]
+                                  (review! base seconds id)
+                                  (swap! service update :used (fnil inc 0))))
+        run (fn [ops]
+              (with-run [base service cfg]
+                (append! base "s.jsonl" [(assistant 2 "m1" (text "PR is ready"))])
+                (finish! base 60)
+                (doseq [[i op] (map-indexed vector ops) :let [seconds (+ 140 (* 70 i))]]
+                  (case op
+                    :review (add! base service)
+                    :pass (pass! service cfg seconds)
+                    :crash (let [before (slurp (str (:state-file cfg)))]
+                             (pass! service cfg seconds)
+                             (spit (str (:state-file cfg)) before))
+                    :toggle (swap! service update :up? not)))
+                (dotimes [_ 3] (add! base service))
+                (swap! service assoc :up? true)
+                (doseq [seconds [5000 5015]] (pass! service cfg seconds))
+                (:rows @service)))
+        final (run [])
+        depth (parse-long (or (System/getenv "LATE_TEST_DEPTH") "4"))
+        failures (doall (for [ops (sequences depth [:review :pass :crash :toggle])
+                              :when (not (re-find #"(:pass :pass|:toggle :toggle)" (str/join " " ops)))
+                              :when (not= final (run ops))]
+                          ops))]
+    (is (= 9 (count final)) "root, 1 generation, 3 reviews with 1 generation each and the instructions they share")
+    (is (empty? (take 5 failures)) (str (count failures) " orders differ"))))
+
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error)) (System/exit 1)))
