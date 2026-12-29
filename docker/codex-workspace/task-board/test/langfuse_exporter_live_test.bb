@@ -266,6 +266,31 @@
     (is (= ["completed"] (keep #(meta-of % "state") (:sent @service))))
     (is (empty? (fs/list-dir (:spool cfg))))))
 
+(deftest progress-that-waited-for-the-service-is-not-sent-after-the-run-ended
+  ;; The service comes back after the end: before the final export is due, or in the same pass.
+  (doseq [passes [[45 95] [95]]]
+    (with-run [base service cfg]
+      (append! base "s.jsonl" [(assistant 2 "m1" (bash "t1" "ls"))])
+      (swap! service assoc :up? false)
+      (pass! service cfg 20)
+      (append! base "s.jsonl" [(result 25 "t1" "ok")])
+      (finish! base 30)
+      (swap! service assoc :up? true)
+      (lf/save-state cfg (dissoc (lf/load-state cfg 0) :next-attempt-ms))
+      (doseq [seconds passes] (pass! service cfg seconds))
+      (is (= ["completed"] (keep #(meta-of % "state") (:sent @service))) (pr-str passes))
+      (is (= ["finished"] (keep #(meta-of % "run_state") (:sent @service))) (pr-str passes)))))
+
+(deftest the-next-question-replaces-the-answered-one
+  (with-run [base service cfg]
+    (append! base "s.jsonl" [(assistant 2 "m1" (call "q1" "AskUserQuestion" {:questions ["A or B"]}))])
+    (pass! service cfg 20)
+    (is (str/includes? (output (root service)) (iso 2)))
+    (append! base "s.jsonl" [(result 25 "q1" "A") (assistant 26 "m2" (call "q2" "AskUserQuestion" {:questions ["C or D"]}))])
+    (pass! service cfg 40)
+    (is (= "owner_wait" (meta-of (root service) "run_state")))
+    (is (str/includes? (output (root service)) (iso 26)) "the root names the question that is open now")))
+
 (deftest two-session-files-that-both-grow-keep-their-observations-apart
   (with-run [base service cfg]
     (append! base "s.jsonl" [(assistant 2 "m1" (text "one"))])
