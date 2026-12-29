@@ -643,7 +643,7 @@
           (fs/create-dirs (fs/parent (gate-failure-budget-lock-path)))
           (let [file (java.io.RandomAccessFile. (str (gate-failure-budget-lock-path)) "rw")]
             (try
-              (.lock (.getChannel file))
+              (lock-channel! (.getChannel file))
               (reset! gate-failure-budget-hold {:thread t :count 1 :file file})
               (catch Throwable e
                 (.close file)
@@ -714,7 +714,7 @@
     (let [path (fs/path (root) "locks" "same-file-review-streaks.lock")]
       (fs/create-dirs (fs/parent path))
       (with-open [file (java.io.RandomAccessFile. (str path) "rw") channel (.getChannel file)]
-        (let [_lock (.lock channel)] (with-inner-lock-hold :same-file-review f))))))
+        (let [_lock (lock-channel! channel)] (with-inner-lock-hold :same-file-review f))))))
 (defn read-same-file-review-streaks []
   (read-edn-file (same-file-review-path) {:format-version 1 :streaks {}}))
 (defn write-same-file-review-streaks! [state]
