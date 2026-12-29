@@ -1456,13 +1456,18 @@
       {:status "missing:too_large"})
     {:status "missing:no_session"}))
 
-(defn- review-threads [run-dir]
-  (->> (fs/glob run-dir "codex-review-*-usage.jsonl")
-       (map str)
-       sort
+(defn- review-files [run-dir] (when (fs/directory? run-dir) (sort (map str (fs/glob run-dir "codex-review-*-usage.jsonl")))))
+
+(defn- review-records
+  "In the order they were recorded, not by file name: a review added later must not renumber the earlier ones, whose
+  span ids and shared system prompt would then change and be stored twice."
+  [run-dir]
+  (->> (review-files run-dir)
        (mapcat read-jsonl)
-       (keep :thread_id)
-       distinct))
+       (filter :thread_id)
+       (sort-by #(or (->millis (:recorded_at %)) 0))))
+
+(defn- review-threads [run-dir] (distinct (map :thread_id (review-records run-dir))))
 
 (defn- merge-status [statuses]
   (cond
@@ -1613,7 +1618,7 @@
                  (when main-thread [{:source "coverage.codex_session" :key "codex" :name "codex-session" :thread main-thread}])
                  (when delegate-thread [{:source "coverage.delegate" :key "delegate" :name "delegate:codex" :thread delegate-thread}])
                  (map-indexed (fn [i thread] {:source "coverage.review_gate" :key (str "review:" i) :name "review-gate" :thread thread})
-                              (when (fs/directory? run-dir) (review-threads run-dir))))
+                              (review-threads run-dir)))
         parts (mapv (fn [spec] (assoc (codex-thread-spans pre-ctx cfg started spec) :source (:source spec))) threads)
         coverage (merge {"coverage.claude_session" "not_applicable"
                          "coverage.subagents" "not_applicable"
@@ -1863,7 +1868,7 @@
         text (str/join "\n"
                        (concat
                         (map (fn [k] (line (name k) (get m k 0)))
-                             [:runs_exported :runs_failed :spans_sent :batches_sent :batches_failed
+                             [:runs_exported :runs_resent :runs_failed :spans_sent :batches_sent :batches_failed
                               :dropped_secret_guard :spool_evicted :last_success_timestamp
                               :live_passes :live_spans :live_failed :live_runs :live_last_pass_timestamp])
                         [(line "spool_bytes" spool-bytes)
@@ -1996,6 +2001,23 @@
          (cond finished (>= (- now-ms finished) (:terminal-settle-ms cfg))
                stopped (>= (- now-ms stopped) (:interrupted-settle-ms cfg))))))
 
+(defn- late-review-runs
+  "The runner writes the finish time when the agent ends and reviews the PR after that, so a run can get reviews after
+  its final export (BOXP-1513). Runs whose marker has no review count were sent before this rule and stay as they are."
+  [cfg state now-ms]
+  (for [[run-key {:keys [status reviews]}] (:markers state)
+        :when (and (= :spooled status) reviews)
+        :let [[ticket run] (str/split run-key #"/")
+              dir (str (fs/path (:root cfg) "runs" ticket run))
+              candidate {:ticket ticket :run run :dir dir}]
+        :when (>= (or (run-started-ms run) 0) (- now-ms (:max-age-ms cfg)))
+        :let [files (review-files dir)]
+        :when (and (seq files)
+                   (every? #(>= (- now-ms (.toMillis (fs/last-modified-time %))) (:terminal-settle-ms cfg)) files)
+                   (> (count (review-records dir)) reviews)
+                   (terminal? cfg state candidate now-ms))]
+    candidate))
+
 (defn- apply-stats [state stats]
   (reduce (fn [st [kind n]] (bump-labelled st :redactions kind n))
           (bump state :dropped_secret_guard (:dropped-secret-guard stats 0))
@@ -2045,11 +2067,15 @@
       (catch Throwable _ (bump state :live_failed 1)))))
 
 (defn export-run!
-  "Spool one run. Never throws: a failed run gets a marker with a reason and is not retried."
+  "Spool one run. Never throws: a failed run gets a marker with a reason and is not retried. A second export has the
+  same span ids and start times, so it replaces the first one."
   [cfg state {:keys [ticket run]} now-ms]
   (let [marker-key (str ticket "/" run)]
     (try
-      (let [built (build-run cfg ticket run)
+      (let [;; Counted before the run is read: a review that arrives in between is sent again, never missed.
+            reviews (count (review-records (fs/path (:root cfg) "runs" ticket run)))
+            resent? (contains? (:markers state) marker-key)
+            built (build-run cfg ticket run)
             {:keys [spans failed stats]} (prepare-spans cfg built)
             state (-> (discard-queued cfg state (trace-id ticket run))
                       (apply-stats stats)
@@ -2064,8 +2090,8 @@
           (do
             (enqueue! cfg (trace-id ticket run) (batches cfg spans) now-ms)
             (-> state
-                (bump :runs_exported 1)
-                (assoc-in [:markers marker-key] {:status :spooled :at now-ms})))))
+                (bump (if resent? :runs_resent :runs_exported) 1)
+                (assoc-in [:markers marker-key] {:status :spooled :at now-ms :reviews reviews})))))
       (catch Throwable e
         (-> state
             (bump :runs_failed 1)
@@ -2108,8 +2134,8 @@
                         (save-state cfg state)
                         (drain-spool cfg state now-ms))
                       state)
-              runs (->> candidates
-                        (filter #(terminal? cfg state % now-ms))
+              runs (->> (concat (filter #(terminal? cfg state % now-ms) candidates)
+                                (late-review-runs cfg state now-ms))
                         (take (:max-runs-per-tick cfg)))
               state (reduce (fn [st r]
                               (let [next-state (export-run! cfg st r now-ms)]
