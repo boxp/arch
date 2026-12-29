@@ -214,6 +214,28 @@
            ;; the explicit Waiting fallback.
            :else (< (seconds-since (:created-at existing)) (dedupe-window-seconds))))))
 
+(defn retry-false-deadlock
+  "Call `lock!`, again for up to `limit-ms` while it fails with a reported deadlock:
+  Linux looks for fcntl lock cycles per process, so locks held by unrelated threads look
+  like one (BOXP-1516, BOXP-1518; same as the runner's). Other errors are thrown at once."
+  [limit-ms lock!]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long limit-ms)))]
+    (loop []
+      (let [result (try (lock!)
+                        (catch java.io.IOException e
+                          (if (and (re-find #"(?i)resource deadlock" (str (.getMessage e)))
+                                   (< (System/nanoTime) deadline))
+                            ::reported-deadlock
+                            (throw e))))]
+        (if (= ::reported-deadlock result)
+          (do (Thread/sleep (+ 10 (rand-int 20)))
+              (recur))
+          result)))))
+
+(defn lock-channel!
+  [^java.nio.channels.FileChannel channel]
+  (retry-false-deadlock 60000 #(.lock channel)))
+
 (def event-record-mutex (Object.))
 
 (defn with-event-record-lock [f]
@@ -225,7 +247,7 @@
                                      [java.nio.file.StandardOpenOption/CREATE
                                       java.nio.file.StandardOpenOption/WRITE]))]
       ;; Closing the channel releases the lock. CI Babashka cannot close FileLock directly.
-      (.lock channel)
+      (lock-channel! channel)
       (f))))
 
 (defn build-event [{:keys [event-id ticket-id run-id from-status to-status result source]}]
