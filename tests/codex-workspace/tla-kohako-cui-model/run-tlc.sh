@@ -55,8 +55,10 @@ INVARIANT TypeOK
 ${kind} ${p}
 CHECK_DEADLOCK FALSE
 CFG
+  # v1.7.4 は標準 module を java.io.tmpdir に書き出してから読む。同時に動かす検査で分ける (BOXP-1496)。
+  mkdir -p "${out}/tmp/${name}.${p}"
   # shellcheck disable=SC2086 # JAVA は "docker run ... java" のような複数語を許す
-  ${JAVA} -Xmx512m -XX:+UseSerialGC -Djava.io.tmpdir="${out}/tmp" -cp "${TLA2TOOLS_JAR}" tlc2.TLC \
+  ${JAVA} -Xmx512m -XX:+UseSerialGC -Djava.io.tmpdir="${out}/tmp/${name}.${p}" -cp "${TLA2TOOLS_JAR}" tlc2.TLC \
     -workers 1 -metadir "${out}/meta/${name}.${p}" -config "${base}.cfg" KohakoCuiSend.tla >"${base}.out" 2>&1 || true
   if grep -q 'Model checking completed. No error has been found.' "${base}.out"; then
     result=ok
