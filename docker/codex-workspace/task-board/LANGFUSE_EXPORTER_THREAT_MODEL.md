@@ -11,7 +11,7 @@
 - Progress of a running run (BOXP-1510, `watch`) passes the same rules, the same mask and the same final guard before the spool. Each pass judges the log up to one common cut (5 seconds old), so a child span is not sent before evidence its parent logged earlier. Scan results and parsed logs are kept in the memory of the exporter only; `state.edn` holds span ids and hashes of masked spans.
 - A run that gets code reviews after its final export (BOXP-1513) is exported again as a whole through the same rules, mask and final guard, once per growth of its review records. What a late review names is masked in the earlier observations too: they keep their ids and start times and are replaced. Runs sent before this rule are not sent again.
 - The output of a tool that reads Langfuse (`mcp__langfuse__*`, or a Codex `exec` script that calls one) is replaced by a fixed text, so a run that reads its own trace does not send it again.
-- A run whose bodies cannot be masked (`pinned_values_over_limit`, `secret_guard_root`) sends only its root with names, times and state. The root goes through the mask and the guard as well.
+- A run whose bodies cannot be masked (`pinned_values_over_limit`, `secret_guard_root`) sends only its root with names, times and state. The root goes through the mask and the guard as well. What the exporter adds to the root about dropped or cut observations is masked too: such a count can equal a short value the run names, and used to stop the whole run at the guard (BOXP-1513).
 
 ## Not guaranteed (accepted residual, Owner decision)
 
