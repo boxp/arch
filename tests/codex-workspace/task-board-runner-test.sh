@@ -5743,6 +5743,10 @@ test_gate_failure_budget_concurrent_updates_do_not_lose_counts() {
   [[ "${out}" == *':used 0'* && "${out}" == *':limit 28'* ]] || fail "concurrent grants lost: ${out}"
 }
 
+test_lock_false_deadlock_is_waited_out() {
+  bb "${ROOT_DIR}/tests/codex-workspace/task-board-lock-false-deadlock-test.bb"
+}
+
 test_gate_failure_budget_concurrent_ticks_do_not_lose_counts() {
   local tmp vault state bin
   tmp="$(mktemp -d)"
@@ -5758,10 +5762,14 @@ test_gate_failure_budget_concurrent_ticks_do_not_lose_counts() {
   write_ticket "${vault}" BOXP-467 in-progress codex boxp/example
   # Both tickets fail on the same PR in separate processes while the budget
   # writer holds the lock; the shared PR must count 2.
-  PATH="${bin}:$PATH" GH_FAKE_CHECKS='[{"name":"x","status":"COMPLETED","conclusion":"FAILURE"}]' CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/501\nTASK_BOARD_RESULT: review' CODEX_TASK_BOARD_TEST_GATE_BUDGET_HOLD_MILLIS=500 CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket BOXP-466 >/dev/null &
-  PATH="${bin}:$PATH" GH_FAKE_CHECKS='[{"name":"y","status":"COMPLETED","conclusion":"FAILURE"}]' CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/501\nTASK_BOARD_RESULT: review' CODEX_TASK_BOARD_TEST_GATE_BUDGET_HOLD_MILLIS=500 CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket BOXP-467 >/dev/null &
+  PATH="${bin}:$PATH" GH_FAKE_CHECKS='[{"name":"x","status":"COMPLETED","conclusion":"FAILURE"}]' CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/501\nTASK_BOARD_RESULT: review' CODEX_TASK_BOARD_TEST_GATE_BUDGET_HOLD_MILLIS=500 CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket BOXP-466 >"${tmp}/tick-466.log" 2>&1 &
+  PATH="${bin}:$PATH" GH_FAKE_CHECKS='[{"name":"y","status":"COMPLETED","conclusion":"FAILURE"}]' CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/501\nTASK_BOARD_RESULT: review' CODEX_TASK_BOARD_TEST_GATE_BUDGET_HOLD_MILLIS=500 CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket BOXP-467 >"${tmp}/tick-467.log" 2>&1 &
   wait
-  [[ "$(bb -e '(let [b (read-string (slurp (first *command-line-args*)))] (println (count (filter #(= "boxp/example#501" (:pr %)) (vals (:failures b))))))' "${state}/gate-failure-budget.edn")" == 2 ]] || fail "concurrent gate failures lost a count"
+  [[ "$(bb -e '(let [b (read-string (slurp (first *command-line-args*)))] (println (count (filter #(= "boxp/example#501" (:pr %)) (vals (:failures b))))))' "${state}/gate-failure-budget.edn")" == 2 ]] || {
+    # A tick that dies says why only on stdout (BOXP-1516).
+    tail -n 20 "${tmp}"/tick-*.log >&2
+    fail "concurrent gate failures lost a count"
+  }
 }
 
 test_delegation_gate_end_to_end() {

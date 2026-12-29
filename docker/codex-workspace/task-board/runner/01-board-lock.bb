@@ -422,6 +422,35 @@
   (when-let [inner (seq (current-thread-inner-locks))]
     (lock-order-violation! (str lock-name " requested while holding inner lock(s) " (str/join "," (map name (sort inner)))))))
 
+(def false-deadlock-wait-ms 60000)
+
+(defn retry-false-deadlock
+  "BOXP-1516: call `lock!`, again while it fails with a reported deadlock, for up to
+  `limit-ms`. Linux looks for fcntl lock cycles per process, not per thread, so
+  another process whose heartbeat thread holds the lock we want while its run thread
+  waits for one we hold looks like a cycle although every thread can go on. The
+  runner's lock order (spec R11/R13 of BOXP-737) leaves no real cycle; one that
+  outlasts the limit, and every other error, is thrown as before."
+  [limit-ms lock!]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long limit-ms)))]
+    (loop []
+      (let [result (try (lock!)
+                        (catch java.io.IOException e
+                          (if (and (re-find #"(?i)resource deadlock" (str (.getMessage e)))
+                                   (< (System/nanoTime) deadline))
+                            ::reported-deadlock
+                            (throw e))))]
+        (if (= ::reported-deadlock result)
+          (do (Thread/sleep (+ 10 (rand-int 20)))
+              (recur))
+          result)))))
+
+(defn lock-channel!
+  "Wait for the exclusive FileLock of `channel`. Every blocking file lock of the
+  runner is taken through this."
+  [^java.nio.channels.FileChannel channel]
+  (retry-false-deadlock false-deadlock-wait-ms #(.lock channel)))
+
 ;; BOXP-201 I3: opt-in lock shared with the helper and vault_writer.bb so that
 ;; Board/ticket read-modify-write cycles serialize across processes. Unset in
 ;; deployment, where writes behave exactly as before; every writer moves onto it
@@ -441,7 +470,7 @@
         (fs/create-dirs dir)
         (with-open [file (java.io.RandomAccessFile. (str (fs/path dir "vault-writer.lock")) "rw")
                     channel (.getChannel file)]
-          (let [_file-lock (.lock channel)]
+          (let [_file-lock (lock-channel! channel)]
             (binding [*vault-writer-lock-held* true]
               (with-inner-lock-hold :vault-writer f))))))))
 
@@ -576,7 +605,7 @@
       (fs/create-dirs (owner-lock-guards-dir))
       (with-open [file (java.io.RandomAccessFile. (str (owner-lock-guard-path guard-key)) "rw")
                   channel (.getChannel file)]
-        (let [_file-lock (.lock channel)]
+        (let [_file-lock (lock-channel! channel)]
           (f))))))
 
 (defn vault []
@@ -1845,7 +1874,7 @@
             (let [file (java.io.RandomAccessFile. (str (ticket-lock-guard-path ticket-id)) "rw")]
               (try
                 (let [channel (.getChannel file)]
-                  (.lock channel)
+                  (lock-channel! channel)
                   (swap! ticket-guard-holds assoc ticket-id
                          {:thread (Thread/currentThread) :count 1 :file file :channel channel}))
                 (catch Throwable t

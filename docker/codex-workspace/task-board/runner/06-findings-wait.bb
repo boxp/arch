@@ -288,7 +288,7 @@
       (fs/create-dirs (fs/parent path))
       (with-open [file (java.io.RandomAccessFile. (str path) "rw")
                   channel (.getChannel file)]
-        (let [_lock (.lock channel)] (with-inner-lock-hold :recheck f))))))
+        (let [_lock (lock-channel! channel)] (with-inner-lock-hold :recheck f))))))
 (defn read-rechecks [] (read-edn-file (recheck-path) {}))
 (defn write-rechecks! [db]
   (let [path (recheck-path) tmp (fs/path (fs/parent path) (str ".rechecks-" (random-uuid) ".tmp"))]
