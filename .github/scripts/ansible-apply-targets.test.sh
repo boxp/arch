@@ -204,6 +204,15 @@ check "repo: network_configuration role -> CP" "$CP" "$repo_root" ansible/roles/
 check "repo: gpu_worker_host_tools role -> worker" "$WORKER" "$repo_root" ansible/roles/gpu_worker_host_tools/tasks/main.yml ansible/roles/gpu_worker_host_tools/defaults/main.yml ansible/roles/gpu_worker_host_tools/handlers/main.yml
 check "repo: user_management role -> all" "$ALL" "$repo_root" ansible/roles/user_management/tasks/main.yml
 check "repo: uv.lock -> all" "$ALL" "$repo_root" ansible/uv.lock
+# BOXP-1512: requirements.yml is installed by the image builds and ansible-lint only; the apply job uses the
+# collections bundled in the uv environment. If the apply job starts installing it, this mapping is wrong.
+check "repo: requirements.yml -> none" '[]' "$repo_root" ansible/requirements.yml
+check "repo: requirements.yml + uv.lock -> all" "$ALL" "$repo_root" --skip-uv-lock-only ansible/requirements.yml ansible/uv.lock
+total=$((total + 1))
+if grep -nE 'ansible-galaxy|requirements\.yml' "$repo_root/.github/workflows/apply-ansible.yml"; then
+  echo "FAIL: apply-ansible.yml installs collections; map ansible/requirements.yml to every node again" >&2
+  failures=$((failures + 1))
+fi
 check "repo: vars/nodes.yml -> all" "$ALL" "$repo_root" ansible/vars/nodes.yml
 check "repo: vars/worker_nodes.yml -> worker" "$WORKER" "$repo_root" ansible/vars/worker_nodes.yml
 check "repo: group_vars/control_plane.yml -> CP" "$CP" "$repo_root" ansible/group_vars/control_plane.yml
