@@ -12,7 +12,7 @@ echo "  - Running as: $(whoami)"
 # Install Ansible
 echo "📦 Installing Ansible..."
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y ansible python3-pip
+DEBIAN_FRONTEND=noninteractive apt-get install -y ansible git python3-pip
 
 # Copy Ansible playbooks from build environment to rootfs
 # The /tmp/overlay is where Armbian mounts external files

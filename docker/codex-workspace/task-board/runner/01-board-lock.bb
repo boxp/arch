@@ -1536,7 +1536,11 @@
          (when (not= lines new-lines)
            (write-lines! path new-lines)))))))))
 
-(defn refresh-todo-state! [ticket-id]
+(defn refresh-todo-state!
+  "The TODO counts, and the direct edits of Conditions since the last record (spec
+  Projects/task-board-conditions rule 10): each gets its Notes line and the record is
+  brought up to the ticket. Neither changes a condition or the revision."
+  [ticket-id]
   ;; Re-read under the same locks as helper mutations so a concurrent add
   ;; cannot be overwritten with counts computed from an older snapshot.
   (when @todo-module-loaded?
@@ -1545,14 +1549,26 @@
        (fn []
          ((resolve 'task-board-todos/with-lock) (ticket-path ticket-id)
           (fn []
-            (let [path (ticket-path ticket-id)
-                  text (slurp (str path))
-                  view ((resolve 'task-board-todos/ticket-view) text)]
-              (when (= :v1 (:mode view))
-                (let [state ((resolve 'task-board-todos/state-summary) view)
-                      updated ((resolve 'task-board-todos/set-fm) text "todo_state" state)]
-                  (when (not= text updated)
-                    ((resolve 'task-board-todos/write-if-unchanged) path text updated))))))))))))
+            (loop [attempts 3]
+              (let [path (ticket-path ticket-id)
+                    on-disk (slurp (str path))
+                    text ((resolve 'task-board-todos/record-direct-edits) on-disk)
+                    view ((resolve 'task-board-todos/ticket-view) text)
+                    updated (if (= :v1 (:mode view))
+                              ((resolve 'task-board-todos/set-fm) text "todo_state" ((resolve 'task-board-todos/state-summary) view))
+                              text)]
+                ;; A write from outside our locks (Obsidian sync) wins: read again.
+                (when (and (not= on-disk updated)
+                           (not ((resolve 'task-board-todos/write-if-unchanged) path on-disk updated))
+                           (> attempts 1))
+                  (recur (dec attempts))))))))))))
+
+(defn record-condition-edits!
+  "`refresh-todo-state!` for a run's start and end. A failed record stops nothing: the
+  difference is still there for the next one."
+  [ticket-id]
+  (try (refresh-todo-state! ticket-id)
+       (catch Throwable e (log! (str "direct edits of Conditions not recorded for " ticket-id ": " (.getMessage e))))))
 
 (defn ticket-frontmatter [ticket-id]
   (frontmatter-map (readable-ticket-lines ticket-id)))

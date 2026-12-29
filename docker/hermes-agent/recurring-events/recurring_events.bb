@@ -9,6 +9,7 @@
         '[java.security MessageDigest])
 
 (def default-vault "/home/boxp/Documents/obsidian-headless/BOXP")
+(def default-cron-jobs "/opt/data/cron/jobs.json")
 (def allowed-lanes #{"Backlog" "Ready"})
 ;; BOXP-1181: 委任区分と、コハコが選べる担当 (Projects/recurring-events/spec.md 決まり 9・11)。
 (def delegations #{"owner" "prepare" "agent"})
@@ -617,7 +618,7 @@
       (empty? args) {:opts opts :pos pos}
       (= "--vault" (first args)) (do (System/setProperty "recurring.events.vault" (second args))
                                      (recur (drop 2 args) opts pos))
-      (#{"--today" "--key" "--assignee" "--reason" "--cache" "--now" "--fingerprint"} (first args))
+      (#{"--today" "--key" "--assignee" "--reason" "--cache" "--now" "--fingerprint" "--cron-jobs"} (first args))
       (recur (drop 2 args) (assoc opts (keyword (subs (first args) 2)) (second args)) pos)
       :else (recur (rest args) opts (conj pos (first args))))))
 
@@ -729,10 +730,41 @@
 (defn reported-path [cache]
   (fs/path cache "reported-anomaly"))
 
+(defn pending-path [cache]
+  (fs/path cache "pending-anomaly.edn"))
+
+(defn delivered-after?
+  "since より後に終わった回が、本人へ届いたと Hermes の job 記録で確かめられるか。読めなければ false (決まり 14)。"
+  [cron-jobs since]
+  (try
+    (boolean
+     (some (fn [{:keys [script deliver last_run_at last_status last_run_silent last_delivery_error last_delivery_unverified]}]
+             (and (= "recurring_events_gate.sh" script)
+                  (not (contains? #{nil "" "local"} deliver))
+                  last_run_at
+                  (.isAfter (.toInstant (java.time.OffsetDateTime/parse last_run_at)) (java.time.Instant/parse since))
+                  (= "ok" last_status)
+                  (false? last_run_silent)
+                  (empty? last_delivery_error)
+                  (empty? last_delivery_unverified)))
+           (:jobs (json/parse-string (slurp (str cron-jobs)) true))))
+    (catch Exception _ false)))
+
+(defn settle-pending!
+  "前の回の「報告中」を、配送を確かめられたら報告済みにし、どちらでも片付ける (決まり 14)。"
+  [cache cron-jobs]
+  (let [path (pending-path cache)]
+    (when (fs/exists? path)
+      (let [{:keys [fingerprint at]} (try (edn/read-string (slurp (str path))) (catch Exception _ nil))]
+        (when (and fingerprint at (delivered-after? cron-jobs at))
+          (spit (str (reported-path cache)) (str fingerprint "\n"))))
+      (fs/delete-if-exists path))))
+
 (defn gate!
-  "Hermes cron の前処理。1 行目に plan、最後の行に wakeAgent を出す (決まり 12)。"
-  [{:keys [today now cache]}]
+  "Hermes cron の前処理。1 行目に plan、最後の行に wakeAgent を出す (決まり 12・14)。"
+  [{:keys [today now cache cron-jobs]}]
   (when (str/blank? cache) (fail "gate needs --cache"))
+  (settle-pending! cache (or cron-jobs default-cron-jobs))
   (let [now (if now (java.time.Instant/parse now) (java.time.Instant/now))
         hour (.getHour (.atZone now (java.time.ZoneId/of "Asia/Tokyo")))
         quiet? (and (<= 2 hour) (< hour 9))
@@ -744,14 +776,16 @@
         notify? (boolean (and (not quiet?) fingerprint (not= fingerprint reported)))]
     ;; 異常がなくなったら報告済みの印を消し、同じ異常の再発をまた報告する。
     (when-not fingerprint (fs/delete-if-exists (reported-path cache)))
+    (when notify?
+      (fs/create-dirs cache)
+      (spit (str (pending-path cache)) (pr-str {:fingerprint fingerprint :at (str now)})))
     (println (json/generate-string (assoc plan :notify notify? :fingerprint fingerprint)))
     (println (json/generate-string {:wakeAgent (boolean (or (seq (:candidates plan)) notify?))}))))
 
-(defn gate-ack! [{:keys [cache fingerprint]}]
-  (when-not (and (not (str/blank? cache)) (re-matches #"[0-9a-f]{64}" (or fingerprint "")))
-    (fail "gate-ack needs --cache and --fingerprint"))
-  (fs/create-dirs cache)
-  (spit (str (reported-path cache)) (str fingerprint "\n")))
+(defn gate-ack!
+  "旧指示文が配送の前に呼ぶ。報告済みかどうかは次の gate が決めるので、何も記録しない (決まり 14)。"
+  [_]
+  (println "ok"))
 
 (let [{:keys [opts pos]} (parse-args *command-line-args*)
       command (or (first pos) "dry-run")]

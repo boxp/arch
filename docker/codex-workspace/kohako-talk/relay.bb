@@ -1,8 +1,8 @@
 #!/usr/bin/env bb
-;; BOXP-1326: 家のコハコが自分から話しかける試行の中継（仕様: vault Projects/kohako-home-proactive-talk/spec.md）。
+;; BOXP-1326・BOXP-1474: 家のコハコが自分から話しかける試行の中継（仕様: vault Projects/kohako-home-proactive-talk/spec.md）。
 ;; 家の BFF に材料を取りに行き、渡された時だけ既存契約の Claude Haiku を 1 回呼び、返事をそのまま BFF へ返す。
-;; いつ聞くか（1 日 1 回・期間・静音・停止）と、返事を採るかは全部 BFF のコードが決める。ここは判断しない。
-;; 材料と AI の返事は、保存もログもしない（標準入力と HTTP の本文だけ）。失敗しても同じ日に呼び直さない。
+;; いつ聞くか（通常 1 日 1 回と、控えがある日の夕方 1 回・期間・静音・停止）と、返事を採るかは全部 BFF のコードが決める。ここは判断しない。
+;; 材料と AI の返事は、保存もログもしない（標準入力と HTTP の本文だけ）。失敗しても呼び直さない。
 (require '[babashka.fs :as fs]
          '[babashka.http-client :as http]
          '[babashka.process :as p]

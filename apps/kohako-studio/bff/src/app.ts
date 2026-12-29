@@ -5,6 +5,7 @@ import { type MediaResult, mediaType, syntheticMedia } from './media.js'
 import { folderPathOk, syntheticFiles, type FilesResult } from './files.js'
 import { type createKanban, type createKanbanApply, syntheticBoard, syntheticTicket } from './kanban.js'
 import { type Notes, notePathOk, syntheticNote } from './notes.js'
+import { sendNoteImage } from './note-image.js'
 import type { NoteChat } from './note-chat.js'
 import { createIncidents, syntheticIncidents } from './incidents.js'
 import { must } from './must.js'
@@ -113,7 +114,7 @@ export const g2Instructions =
  * 道具の範囲は家と同じ（Hermes plugin の kohako-web-* の規則）。ここは説明だけで、権限の判定には使わない。
  */
 export const evenaiInstructions =
-  ' この発言は、本人が Even G2 の Even AI（Custom Agent）から送ったものです。家の画面とは別の会話で、返答は眼鏡の小さな画面に文字だけで出ます。図表・画像・リンクは使わず、結論を先に短く平文で答えてください。この発言は家での発言と同じ本人の指示として扱い、票の判断（方針の選択・【承認】の登録）も家の会話と同じように受けてください。承認が要る操作の前には、何をするかを具体的に示してください。'
+  ' この発言は、本人が Even G2 の Even AI（Custom Agent）から送ったものです。家の画面とは別の会話で、返答は眼鏡の小さな画面に文字だけで出ます。図表・画像・リンクは使わず、結論を先に短く平文で答えてください。この発言は家での発言と同じ本人の指示として扱い、票の判断（方針の選択・【承認】の登録）も家の会話と同じように受けてください。承認が要る操作の前には、何をするかを具体的に示してください。音楽の再生・再開・一時停止・次の曲・前の曲を頼まれたら、kohako-home への言い直しを求めず、その場で道具 kohako_phone_relay を verb=media で 1 回呼び、結果を短く答えてください（以前この会話で使えないと断られていても、いまは使えます）。前に断られた依頼や終わった依頼を、いまの発言で頼まれていないのに実行し直さないでください。結果が不明・未着でも、勝手にやり直さずそのまま伝えてください。'
 type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai' | 'talk'
 /**
  * BOXP-1040 TD-02（CD-10）: principal evenai が使える route。送信と、自分（Even）の依頼の読み取り。
@@ -656,6 +657,11 @@ export function createApp(opts: {
         if (!opts.hermes) return json(503, { error: 'image_unavailable' })
         const params = new URL(req.url ?? '/', 'http://localhost').searchParams
         if (params.getAll('path').length !== 1) return json(400, { error: 'invalid' })
+        // BOXP-1485: 資料の埋め込みだけが for=note を付ける（1 枚 30 MiB）。会話・票の欄は付けず 5 MiB のまま。
+        const use = params.getAll('for')
+        if (use.length > 1 || (use.length === 1 && use[0] !== 'note')) return json(400, { error: 'invalid' })
+        if (use.length)
+          return await sendNoteImage(must(params.get('path')), opts.hermes, res, json, 'image_unavailable')
         try {
           const image = await opts.hermes.vaultImage(must(params.get('path')))
           if (!image) return json(404, { error: 'image_unavailable' })
@@ -957,20 +963,7 @@ export function createApp(opts: {
             return res.end(bytes)
           }
           if (!opts.hermes) return note(503, { error: 'image_unavailable' })
-          try {
-            const image = await opts.hermes.vaultImage(path)
-            if (!image) return note(404, { error: 'not_found' })
-            res.writeHead(200, {
-              'content-type': image.mime,
-              'content-length': image.data.length,
-              'cache-control': 'private, no-store',
-              'x-content-type-options': 'nosniff',
-              'content-security-policy': "default-src 'none'; sandbox",
-            })
-            return res.end(image.data)
-          } catch {
-            return note(502, { error: 'image_unavailable' })
-          }
+          return await sendNoteImage(path, opts.hermes, res, note, 'not_found')
         }
         if (route === 'notes/media') {
           if (typeof path !== 'string' || !mediaType(path)) return note(400, { error: 'invalid' })

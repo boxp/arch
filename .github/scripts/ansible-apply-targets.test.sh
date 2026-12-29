@@ -123,6 +123,22 @@ check "vars loaded by worker playbook only -> worker" "$WORKER" "$fixture" ansib
 check "vars loaded nowhere -> all (fail closed)" "$ALL" "$fixture" ansible/vars/unused.yml
 check "inventory -> all" "$ALL" "$fixture" ansible/inventories/production/hosts.yml
 check "uv.lock -> all" "$ALL" "$fixture" ansible/uv.lock
+# BOXP-1488: only with --skip-uv-lock-only, and only when uv.lock is the sole Ansible-side change.
+S=--skip-uv-lock-only
+check "skip flag: uv.lock only -> none" '[]' "$fixture" $S ansible/uv.lock
+check "skip flag: uv.lock + files outside Ansible -> none" '[]' "$fixture" $S docs/plan.md ansible/uv.lock terraform/x.tf .github/workflows/other.yml
+check "skip flag: uv.lock + pyproject -> all" "$ALL" "$fixture" $S ansible/uv.lock ansible/pyproject.toml
+check "skip flag: uv.lock + worker role -> all" "$ALL" "$fixture" $S ansible/roles/worker_role/tasks/main.yml ansible/uv.lock
+check "skip flag: uv.lock + standalone playbook -> all" "$ALL" "$fixture" $S ansible/uv.lock ansible/playbooks/upgrade-k8s.yml
+check "skip flag: uv.lock + tests/md -> all" "$ALL" "$fixture" $S ansible/uv.lock ansible/tests/test_x.py ansible/README.md
+check "skip flag: uv.lock + apply workflow -> all" "$ALL" "$fixture" $S ansible/uv.lock .github/workflows/apply-ansible.yml
+check "skip flag: uv.lock + resolver -> all" "$ALL" "$fixture" $S ansible/uv.lock .github/scripts/ansible-apply-targets.sh
+check "skip flag: nested uv.lock -> all" "$ALL" "$fixture" $S ansible/inventories/uv.lock
+check "skip flag: inventory alone stays all" "$ALL" "$fixture" $S ansible/inventories/production/hosts.yml
+check "skip flag: worker role alone stays worker" "$WORKER" "$fixture" $S ansible/roles/worker_role/tasks/main.yml
+rm "$fixture/ansible/uv.lock"
+check "skip flag: deleted uv.lock -> all" "$ALL" "$fixture" $S ansible/uv.lock
+touch "$fixture/ansible/uv.lock"
 check "tests/md/lint -> none" '[]' "$fixture" ansible/tests/test_x.py ansible/README.md ansible/.ansible-lint
 check "union keeps canonical order" "$ALL" "$fixture" ansible/playbooks/worker-image.yml ansible/playbooks/control-plane.yml
 check "worker + cp-node union" '["shanghai-2","golyat-1","golyat-2","golyat-3","golyat-4"]' "$fixture" ansible/playbooks/worker-image.yml ansible/playbooks/node-shanghai-2.yml
@@ -188,6 +204,15 @@ check "repo: network_configuration role -> CP" "$CP" "$repo_root" ansible/roles/
 check "repo: gpu_worker_host_tools role -> worker" "$WORKER" "$repo_root" ansible/roles/gpu_worker_host_tools/tasks/main.yml ansible/roles/gpu_worker_host_tools/defaults/main.yml ansible/roles/gpu_worker_host_tools/handlers/main.yml
 check "repo: user_management role -> all" "$ALL" "$repo_root" ansible/roles/user_management/tasks/main.yml
 check "repo: uv.lock -> all" "$ALL" "$repo_root" ansible/uv.lock
+# BOXP-1512: requirements.yml is installed by the image builds and ansible-lint only; the apply job uses the
+# collections bundled in the uv environment. If the apply job starts installing it, this mapping is wrong.
+check "repo: requirements.yml -> none" '[]' "$repo_root" ansible/requirements.yml
+check "repo: requirements.yml + uv.lock -> all" "$ALL" "$repo_root" --skip-uv-lock-only ansible/requirements.yml ansible/uv.lock
+total=$((total + 1))
+if grep -nE 'ansible-galaxy|requirements\.yml' "$repo_root/.github/workflows/apply-ansible.yml"; then
+  echo "FAIL: apply-ansible.yml installs collections; map ansible/requirements.yml to every node again" >&2
+  failures=$((failures + 1))
+fi
 check "repo: vars/nodes.yml -> all" "$ALL" "$repo_root" ansible/vars/nodes.yml
 check "repo: vars/worker_nodes.yml -> worker" "$WORKER" "$repo_root" ansible/vars/worker_nodes.yml
 check "repo: group_vars/control_plane.yml -> CP" "$CP" "$repo_root" ansible/group_vars/control_plane.yml

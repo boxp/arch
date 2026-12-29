@@ -293,7 +293,9 @@
                               :result (if (= "continue" intended) "continue" result)
                               :review-gate (persisted-review-gate review-gate)
                               :finished-at (now-str)}))
-                (let [;; BOXP-826: who gets the ticket (spec 「run 終了時の担当引き継ぎ」).
+                (let [;; Before anything is judged on Conditions (spec rule 10).
+                      _ (record-condition-edits! ticket-id)
+                      ;; BOXP-826: who gets the ticket (spec 「run 終了時の担当引き継ぎ」).
                       seen (resume-revisions ticket-id)
                       transition (cond->> (end-assignment-transition
                                            ticket-id assignee (superseded-revision ticket-id start-rev)

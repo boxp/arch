@@ -56,7 +56,7 @@ ansible/
 │   └── network_configuration/  # Network settings
 ├── group_vars/
 │   └── control_plane.yml  # Group variables
-└── requirements.yml       # Ansible collections
+└── requirements.yml       # Ansible collections（公式 GitHub の commit に固定。Galaxy は使わない）
 ```
 
 ## Usage

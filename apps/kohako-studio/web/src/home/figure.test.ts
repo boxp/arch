@@ -93,7 +93,7 @@ describe('表示', () => {
   it('画像は vault の候補を先に試し、だめなら同じ場所を素材置き場で探す', async () => {
     const { body, loaded } = show('<figure><img src="./media/a.png" alt="図"><figcaption>説明</figcaption></figure>')
     const image = body.querySelector('img') as HTMLImageElement
-    expect(image.getAttribute('src')).toBe('/kohako/api/v1/vault-image?path=Projects%2Fblog%2Fmedia%2Fa.png')
+    expect(image.getAttribute('src')).toBe('/kohako/api/v1/vault-image?path=Projects%2Fblog%2Fmedia%2Fa.png&for=note')
     expect(loaded).toEqual([])
     image.dispatchEvent(new Event('error'))
     await flush()
@@ -110,15 +110,38 @@ describe('表示', () => {
     await flush()
     expect(loaded).toEqual(['Projects/blog/media/a.png'])
   })
+  // BOXP-1485: 期待値は同じノートの「資料の画像は 1 枚 30 MiB まで」。
+  it('資料の画像だけ for=note を付け、出るまで仮の高さを取る', () => {
+    const src = '![図](../../attachments/a.png)'
+    const { body } = show(src)
+    const image = body.querySelector('img') as HTMLImageElement
+    expect(image.getAttribute('src')).toBe('/kohako/api/v1/vault-image?path=attachments%2Fa.png&for=note')
+    expect(image.closest('a')?.getAttribute('href')).toBe(image.getAttribute('src'))
+    expect(image.loading).toBe('lazy')
+    expect(image.closest('.vault-image')?.classList.contains('np-image-wait')).toBe(true)
+    image.dispatchEvent(new Event('load'))
+    expect(image.closest('.vault-image')?.classList.contains('np-image-wait')).toBe(false)
+    const wiki = show('![[x/b.png|200]]').body.querySelector('img') as HTMLImageElement
+    expect(wiki.getAttribute('src')).toBe('/kohako/api/v1/vault-image?path=x%2Fb.png&for=note')
+    expect(wiki.width).toBe(200)
+    // 盤の票の欄（notePreview なし）と会話の kohako-vault: は今のまま。
+    for (const [text, base] of [
+      [src, N],
+      ['![図](kohako-vault:attachments/a.png)', undefined],
+    ] as const) {
+      const div = document.createElement('div')
+      div.append(renderMarkdown(text, document, { base }))
+      expect(div.querySelector('img')?.getAttribute('src')).toBe('/kohako/api/v1/vault-image?path=attachments%2Fa.png')
+      expect(div.querySelector('.np-image-wait')).toBeNull()
+    }
+  })
   it('どこにも無い画像は理由と説明文を出す', async () => {
     const { body } = show('<figure><img src="./media/none.png"><figcaption>説明</figcaption></figure>', async () => {
       throw mediaFailure(404)
     })
     body.querySelector('img')?.dispatchEvent(new Event('error'))
     await flush()
-    expect(body.textContent).toContain(
-      '表示できません（none.png）: 素材が見つかりません。vault にも家の素材置き場にもありません。',
-    )
+    expect(body.textContent).toContain('表示できません（none.png）: 画像が見つからないか、30 MiB を超えています。')
     expect(body.textContent).toContain('説明')
     expect(body.querySelector('button')).toBeNull()
   })

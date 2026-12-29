@@ -230,25 +230,25 @@ describe('受け取った後に待った画面が、出す直前に確かめる�
 
     const end = setup({ start: jst('2026-12-20T12:00') })
     const u = await end.open()
-    end.s.now = jst('2026-12-26T20:00')
+    end.s.now = jst('2026-12-22T20:00')
     await say(u, end.s, '喉が痛い')
-    end.s.now = jst('2026-12-27T11:00')
+    end.s.now = jst('2026-12-23T11:00')
     await decide(u, (await judge(u)).id, answer())
-    end.s.now = jst('2026-12-27T11:55')
+    end.s.now = jst('2026-12-23T11:55')
     const last = await show(u)
     expect(await u.confirm(last?.id)).toBe(true)
-    end.s.now = jst('2026-12-27T12:00')
+    end.s.now = jst('2026-12-23T12:00')
     expect(await u.confirm(last?.id)).toBe(false)
   })
 })
 
 describe('期間と停止（決まり 1・15、例 9）', () => {
-  it('開始前・開始が無い・ちょうど 7 日後は判定しない', async () => {
+  it('開始前・開始が無い・ちょうど 72 時間後は判定しない', async () => {
     for (const [start, at, reason] of [
       [START, '2026-12-20T08:59', 'off'],
       [null, '2026-12-21T10:00', 'off'],
-      [jst('2026-12-20T12:00'), '2026-12-27T11:59', null],
-      [jst('2026-12-20T12:00'), '2026-12-27T12:00', 'off'],
+      [jst('2026-12-20T12:00'), '2026-12-23T11:59', null],
+      [jst('2026-12-20T12:00'), '2026-12-23T12:00', 'off'],
     ] as const) {
       const { s, open } = setup({ start })
       const t = await open()
@@ -264,12 +264,12 @@ describe('期間と停止（決まり 1・15、例 9）', () => {
     const start = jst('2026-12-20T12:00')
     const { s, open } = setup({ start })
     const t = await open()
-    s.now = jst('2026-12-26T20:00')
+    s.now = jst('2026-12-22T20:00')
     await say(t, s, '喉が痛い')
-    s.now = jst('2026-12-27T11:00')
+    s.now = jst('2026-12-23T11:00')
     await decide(t, (await judge(t)).id, answer())
     expect(t.peek()).not.toBeNull()
-    s.now = jst('2026-12-27T12:00')
+    s.now = jst('2026-12-23T12:00')
     expect(t.peek()).toBeNull()
   })
   it.each([
@@ -294,12 +294,11 @@ describe('期間と停止（決まり 1・15、例 9）', () => {
     s.now = jst('2026-12-22T10:00')
     expect(await t2.material()).toEqual({ judge: null, reason: 'stopped' })
     expect(await say(t2, s, '話しかけを再開して')).toContain('再開しました')
-    s.now = jst('2026-12-22T20:00')
     await say(t2, s, '歯医者に行った')
-    s.now = jst('2026-12-23T10:00')
+    s.now = jst('2026-12-22T11:00')
     const j = await judge(t2)
     expect(j.user).not.toContain('再開して')
-    s.now = jst('2026-12-27T10:00')
+    s.now = jst('2026-12-23T10:00')
     expect(await t2.material()).toEqual({ judge: null, reason: 'off' })
   })
   it('「話しかけを再開しないで」では再開しない', async () => {
@@ -600,7 +599,7 @@ describe('判定（決まり 5〜8、例 10・12）', () => {
     s.now = jst('2026-12-21T10:00')
     const hold = answer({ decision: 'hold', topic: '歯医者', keywords: ['歯医者'], quote: '水曜に歯医者', message: '' })
     expect(await decide(t, (await judge(t)).id, hold)).toBe('hold')
-    s.now = jst('2026-12-23T10:00')
+    s.now = jst('2026-12-22T10:00')
     const j = await judge(t)
     expect(j.user).toContain('水曜に歯医者')
     const talk = answer({ topic: '歯医者', keywords: ['歯医者'], quote: '', message: '今日は歯医者の日ですね。' })
@@ -627,6 +626,216 @@ describe('判定（決まり 5〜8、例 10・12）', () => {
     s.now = jst('2026-12-21T10:00')
     const r = answer({ topic: '雪', keywords: ['雪'], quote: '明日は雪', message: '今日は雪だそうですよ。' })
     expect(await decide(t, (await judge(t)).id, r)).toBe('notice')
+  })
+})
+
+describe('夕方の判定（BOXP-1474、決まり 5・16・17、例 13〜21）', () => {
+  const HOLD = answer({ decision: 'hold', message: '' })
+  /** 12-20 20:00 に話し、12-21 の at に通常の判定で控える。 */
+  const held = async (at = '2026-12-21T11:00', result: string | null = HOLD) => {
+    const x = setup()
+    const t = await x.open()
+    x.s.now = jst('2026-12-20T20:00')
+    await say(t, x.s, '今日はちょっと喉が痛い')
+    x.s.now = jst(at)
+    const j = await judge(t)
+    await t.decide({ id: j.id, result, usage: { input: 100, output: 10 } })
+    return { ...x, t }
+  }
+  it('例 13: 控えがある日だけ、17:00 から 1 回だけ聞く。渡す案内文とモデルは同じ', async () => {
+    const { s, t } = await held()
+    s.now = jst('2026-12-21T16:59')
+    expect(await t.material()).toEqual({ judge: null, reason: 'judged' })
+    s.now = jst('2026-12-21T17:00')
+    const j = await judge(t)
+    expect(j.user).toContain('今日 11:00 に控えた話: 喉の調子')
+    expect(j.model).toBe('claude-haiku-5-5')
+    expect(await decide(t, j.id, HOLD)).toBe('hold')
+    s.now = jst('2026-12-21T20:00')
+    expect(await t.material()).toEqual({ judge: null, reason: 'judged' })
+    s.now = jst('2026-12-22T10:00')
+    expect((await t.material()).judge).not.toBeNull()
+  })
+  it('21:00 からは聞かない', async () => {
+    const { s, t } = await held()
+    s.now = jst('2026-12-21T20:59')
+    s.lastUse = s.now
+    expect(await t.material()).toEqual({ judge: null, reason: 'owner-recent' })
+    s.lastUse = 0
+    s.now = jst('2026-12-21T21:00')
+    expect(await t.material()).toEqual({ judge: null, reason: 'hours' })
+  })
+  it('例 14: 控えが無ければ、新しい発言があっても聞かない', async () => {
+    const { s, t } = await held('2026-12-21T11:00', answer({ decision: 'skip' }))
+    s.now = jst('2026-12-21T14:00')
+    await say(t, s, '明日は歯医者')
+    s.now = jst('2026-12-21T17:00')
+    expect(await t.material()).toEqual({ judge: null, reason: 'no-hold' })
+  })
+  it('例 15: 通常の判定から 2 時間たつまで聞かない', async () => {
+    const { s, t } = await held('2026-12-21T15:30')
+    s.now = jst('2026-12-21T17:00')
+    expect(await t.material()).toEqual({ judge: null, reason: 'evening-soon' })
+    s.now = jst('2026-12-21T17:30')
+    expect((await t.material()).judge).not.toBeNull()
+  })
+  it('夕方に初めて判定する日は、通常が先', async () => {
+    const { s, t } = await held('2026-12-21T18:00')
+    expect(t.snapshot().days.map((d) => d.slot)).toEqual([undefined])
+    s.now = jst('2026-12-21T19:59')
+    expect(await t.material()).toEqual({ judge: null, reason: 'evening-soon' })
+    s.now = jst('2026-12-21T20:00')
+    await judge(t)
+    expect(t.snapshot().days.map((d) => d.slot)).toEqual([undefined, 'evening'])
+  })
+  it('例 16: 拒否・停止で控えが消えた日は聞かない', async () => {
+    for (const [text, reason] of [
+      ['今日は記録なし', 'no-hold'],
+      ['もう話しかけないで', 'stopped'],
+    ] as const) {
+      const { s, t } = await held()
+      s.now = jst('2026-12-21T15:00')
+      await say(t, s, text)
+      s.now = jst('2026-12-21T17:00')
+      expect(await t.material()).toEqual({ judge: null, reason })
+    }
+  })
+  it('例 17: その日に出した・待ちがあるなら、別の控えがあっても聞かない', async () => {
+    const { s, t } = await held('2026-12-21T11:00')
+    s.now = jst('2026-12-21T20:00')
+    await say(t, s, '歯医者の予約をした')
+    s.now = jst('2026-12-22T11:00')
+    const talk = answer({ topic: '歯医者', keywords: ['歯医者'], quote: '', message: '歯医者はいかがでしたか？' })
+    expect(await decide(t, (await judge(t)).id, talk)).toBe('talk')
+    s.now = jst('2026-12-22T17:00')
+    expect(await t.material()).toEqual({ judge: null, reason: 'pending' })
+    expect(await show(t)).not.toBeNull()
+    s.now = jst('2026-12-22T19:00')
+    expect(await t.material()).toEqual({ judge: null, reason: 'daily-cap' })
+    // 夕方の機会にも数えない。
+    expect(s.logs.filter((l) => l.includes('2026-12-22 chance slot=evening'))).toEqual([])
+  })
+  it('例 18: 夕方に決めた話は、その夜だけ出る', async () => {
+    for (const [at, out] of [
+      ['2026-12-21T19:00', true],
+      ['2026-12-22T02:00', false],
+      ['2026-12-22T09:00', false],
+    ] as const) {
+      const { s, t } = await held()
+      s.now = jst('2026-12-21T17:00')
+      expect(await decide(t, (await judge(t)).id, answer())).toBe('talk')
+      s.now = jst(at)
+      expect(!!(await show(t))).toBe(out)
+      if (!out) continue
+      expect(s.logs.at(-1)).toBe('kohako_talk 2026-12-21 shown slot=evening wait_min=120')
+      s.now += 5 * MIN
+      await say(t, s, 'まだちょっと')
+      expect(s.logs.at(-1)).toBe('kohako_talk 2026-12-21 replied slot=evening after_min=5')
+    }
+  })
+  it('例 19: 夕方の途中で再起動しても、その日はもう聞かず、前の返事も受け取らない', async () => {
+    const { s, t, open } = await held()
+    s.now = jst('2026-12-21T17:00')
+    const j = await judge(t)
+    const t2 = await open()
+    expect(await t2.material()).toEqual({ judge: null, reason: 'judged' })
+    expect((await t2.decide({ id: j.id, result: answer() })).status).toBe(409)
+  })
+  it('通常の判定が失敗した日も、前の日の控えがあれば夕方は聞く', async () => {
+    const { s, t } = await held()
+    s.now = jst('2026-12-22T11:00')
+    expect(await decide(t, (await judge(t)).id, null)).toBe('failed')
+    s.now = jst('2026-12-22T17:00')
+    expect((await t.material()).judge).not.toBeNull()
+  })
+  it('夕方の判定の記録を保存できなければ材料を渡さない', async () => {
+    const { s, t } = await held()
+    s.now = jst('2026-12-21T17:00')
+    s.failSave = true
+    expect(await t.material()).toEqual({ judge: null, reason: 'persist' })
+  })
+  it('例 20: 前の試行の控えと出した話題は渡さず、夕方の理由にもしない', async () => {
+    const old = { topic: '前の話', keywords: ['前の語'], quote: '前の引用', createdAt: jst('2026-12-19T12:00') }
+    const { s, open } = setup({
+      saved: {
+        v: 1,
+        stopped: false,
+        cut: 0,
+        // 前の試行の記録には回の印が無い。
+        days: [
+          {
+            day: '2026-12-19',
+            id: 'talk-2026-12-19-a',
+            at: jst('2026-12-19T12:00'),
+            outcome: 'hold',
+            input: 1,
+            output: 1,
+          },
+        ],
+        items: [
+          { id: 'old-1', status: 'hold', ...old },
+          { id: 'old-2', status: 'shown', ...old, topic: '出した話', shownAt: jst('2026-12-19T12:30') },
+        ],
+      },
+    })
+    const t = await open()
+    s.now = jst('2026-12-20T10:00')
+    expect(await t.material()).toEqual({ judge: null, reason: 'empty' })
+    await say(t, s, '喉が痛い')
+    s.now = jst('2026-12-20T11:00')
+    const j = await judge(t)
+    expect(j.user).not.toMatch(/前の|出した話/)
+    expect(await decide(t, j.id, answer({ decision: 'skip' }))).toBe('skip')
+    expect(JSON.stringify(s.disk)).not.toContain('前の話')
+    s.now = jst('2026-12-20T17:00')
+    expect(await t.material()).toEqual({ judge: null, reason: 'no-hold' })
+  })
+  it('例 21: 控え直しても、30 日の起点は最初に控えた時刻のまま', async () => {
+    const { s, t } = await held()
+    s.now = jst('2026-12-21T17:00')
+    expect(await decide(t, (await judge(t)).id, HOLD)).toBe('hold')
+    s.now = jst('2026-12-22T11:00')
+    expect(await decide(t, (await judge(t)).id, HOLD)).toBe('hold')
+    s.now = jst('2026-12-22T17:00')
+    expect(await decide(t, (await judge(t)).id, answer())).toBe('talk')
+    expect(t.snapshot().items.map((i) => i.createdAt)).toEqual([jst('2026-12-21T11:00')])
+    s.now = jst('2026-12-21T11:00') + 30 * 24 * HOUR
+    await t.sweep()
+    expect(JSON.stringify(s.disk)).not.toContain('喉')
+  })
+  it('機会・実行・結果・使った量を、通常と夕方で分けて記録する（中身は出さない）', async () => {
+    const { s, t } = await held()
+    // 聞く材料はそろったが、本人が話した直後で聞けない（機会だけ。見回りのたびには出さない）。
+    s.now = jst('2026-12-21T17:00')
+    s.lastUse = s.now
+    expect(await t.material()).toEqual({ judge: null, reason: 'owner-recent' })
+    s.now = jst('2026-12-21T17:10')
+    expect(await t.material()).toEqual({ judge: null, reason: 'owner-recent' })
+    s.now = jst('2026-12-21T17:40')
+    const j = await judge(t)
+    await t.decide({ id: j.id, result: HOLD, usage: { input: 200, output: 20 } })
+    expect(s.logs).toEqual([
+      'kohako_talk 2026-12-21 chance slot=normal',
+      'kohako_talk 2026-12-21 asked slot=normal exchanges=1 holds=0',
+      'kohako_talk 2026-12-21 judged slot=normal outcome=hold input=100 output=10',
+      'kohako_talk 2026-12-21 chance slot=evening',
+      'kohako_talk 2026-12-21 asked slot=evening exchanges=1 holds=1',
+      'kohako_talk 2026-12-21 judged slot=evening outcome=hold input=200 output=20',
+    ])
+  })
+  it('夕方も、期間が終わったら聞かない', async () => {
+    const { s, open } = setup({ start: jst('2026-12-20T17:30') })
+    const t = await open()
+    s.now = jst('2026-12-22T20:00')
+    await say(t, s, '喉が痛い')
+    s.now = jst('2026-12-23T11:00')
+    expect(await decide(t, (await judge(t)).id, HOLD)).toBe('hold')
+    s.now = jst('2026-12-23T17:29')
+    s.busy = true
+    expect(await t.material()).toEqual({ judge: null, reason: 'owner-recent' })
+    s.busy = false
+    s.now = jst('2026-12-23T17:30')
+    expect(await t.material()).toEqual({ judge: null, reason: 'off' })
   })
 })
 
@@ -708,11 +917,11 @@ it('モデルの並びと実装が一致する', { timeout: 240_000 }, async () 
     .toString('utf8')
     .split('\n')
     .filter(Boolean)
-  expect(lines.length).toBeGreaterThan(60_000)
+  expect(lines.length).toBeGreaterThan(80_000)
   const T0 = jst('2026-12-20T00:00')
   const unit = 30 * MIN
   for (const line of lines) {
-    const [start, name, result, at, stopped, held, judged, until, shown] = line.split(' ')
+    const [start, name, result, at, stopped, held, judged, evening, until, shown] = line.split(' ')
     const { s, open } = setup({ start: T0 + Number(start) * unit, at: T0 + Number(start) * unit })
     let t = await open()
     let id = ''
@@ -761,17 +970,22 @@ it('モデルの並びと実装が一致する', { timeout: 240_000 }, async () 
     const d = t.snapshot()
     const pend = d.items.find((i) => i.status === 'pending')
     const shownAt = Math.max(-1, ...d.items.flatMap((i) => (i.shownAt === undefined ? [] : [i.shownAt])))
-    const day = d.days.at(-1)?.day
+    const lastAt = (slot?: string) => {
+      const at = d.days.filter((x) => x.slot === slot).at(-1)?.at
+      return at === undefined ? '-' : String((at - T0) / unit)
+    }
     const got = [
       last ? '1' : '0',
       String((s.now - T0) / unit),
       d.stopped ? '1' : '0',
       d.items.some((i) => i.status === 'hold') ? '1' : '0',
-      day === undefined ? '-' : String((Date.parse(`${day}T00:00:00+09:00`) - T0) / (48 * unit)),
+      lastAt(),
+      lastAt('evening'),
       pend ? String(((pend.until ?? 0) - T0) / unit) : '-',
       shownAt < 0 ? '-' : String((shownAt - T0) / unit),
     ].join(' ')
-    if (got !== [result, at, stopped, held, judged, until, shown].join(' ')) expect(`${name}: ${got}`).toBe(line)
+    if (got !== [result, at, stopped, held, judged, evening, until, shown].join(' '))
+      expect(`${name}: ${got}`).toBe(line)
   }
 })
 
