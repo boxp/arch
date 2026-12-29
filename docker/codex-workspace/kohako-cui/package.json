@@ -3,10 +3,11 @@
   "private": true,
   "description": "BOXP-1406 / BOXP-1440: 端末でコハコと話す CUI。各端末へ配る 1 ファイルは npm run build で dist/kohako に作り、commit する",
   "scripts": {
-    "build": "esbuild src/cli.mjs --bundle --platform=node --target=node18 --format=cjs --charset=utf8 --legal-comments=inline --loader:.png=binary '--banner:js=#!/usr/bin/env -S node --max-semi-space-size=1\n// kohako: 作り方と決まりは https://github.com/boxp/arch/tree/main/docker/codex-workspace/kohako-cui （これは生成物。直接直さない）\n// 同梱: tweetnacl (Unlicense), qrcode-generator (MIT, Copyright (c) 2009 Kazuhiko Arase, http://www.opensource.org/licenses/mit-license.php)' --outfile=dist/kohako"
+    "build": "esbuild src/cli.mjs --bundle --platform=node --target=node18 --format=cjs --charset=utf8 --legal-comments=inline --loader:.png=binary --loader:.wasm=binary --log-override:empty-import-meta=silent '--banner:js=#!/usr/bin/env -S node --max-semi-space-size=1\n// kohako: 作り方と決まりは https://github.com/boxp/arch/tree/main/docker/codex-workspace/kohako-cui （これは生成物。直接直さない）\n// 同梱: tweetnacl (Unlicense), qrcode-generator (MIT, Copyright (c) 2009 Kazuhiko Arase, http://www.opensource.org/licenses/mit-license.php), chibi-runtime (Apache-2.0, https://github.com/simulacra-inc/chibi-runtime)' --outfile=dist/kohako"
   },
   "engines": { "node": ">=18" },
   "devDependencies": {
+    "chibi-runtime": "0.6.0",
     "esbuild": "0.28.2",
     "qrcode-generator": "2.0.4",
     "tweetnacl": "1.0.3"

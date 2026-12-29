@@ -8,8 +8,10 @@ on:
     paths:
       - docker/codex-workspace/kohako-cui/**
       - apps/kohako-studio/nginx.conf
-      # The face pictures are bundled into dist/kohako (BOXP-1440).
+      # The face pictures, the readings of names and the voice's hash are bundled into dist/kohako (BOXP-1440).
       - apps/kohako-studio/web/public/kohako/studio/**
+      - apps/kohako-studio/web/src/home/chibi.ts
+      - apps/kohako-studio/web/src/home/voice-g.ts
       - tests/codex-workspace/kohako-cui/**
       - tests/codex-workspace/tla-kohako-cui-model/**
       - .github/workflows/test-kohako-cui.yml
@@ -37,7 +39,24 @@ jobs:
           git diff --exit-code -- dist
       - name: Unit tests
         timeout-minutes: 2
-        run: node --test tests/codex-workspace/kohako-cui/{app,board,deadline,face,login,sender}.test.mjs
+        run: node --test tests/codex-workspace/kohako-cui/{app,board,deadline,face,login,sender,speech,voice-arm}.test.mjs
+  # The synthesizer for IS01 (ARMv7 + NEON). Rebuilding it must give the committed file, byte for byte.
+  voice-arm:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: The program handed to IS01 (dist/kohako-voice) matches voice-arm/
+        timeout-minutes: 6
+        working-directory: docker/codex-workspace/kohako-cui
+        run: |
+          ./voice-arm/build.sh
+          git diff --exit-code -- dist
   tlc:
     permissions:
       contents: read

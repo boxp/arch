@@ -331,13 +331,14 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
   function render(rows, width_) {
     if (signingIn()) return loginScreen(rows, width_)
     if (board.open) return boardScreen(rows, width_)
-    const panel = picture && PANELS.find((p) => width_ >= p.cols && rows >= p.rows)
-    const talk = panel ? width_ - panel.width - 2 : width_
     cols = Math.max(10, width_ - 2)
     const box = editor.view(cols)
     const shown = Math.min(INPUT_ROWS, box.lines.length, Math.max(1, rows - 5))
     const first = Math.min(Math.max(0, box.row - shown + 1), box.lines.length - shown)
     const body = Math.max(1, rows - shown - 3)
+    // 入力欄が伸びて絵と状態が入り切らない時は、切らずに小さい方か顔文字へ替える。
+    const panel = picture && PANELS.find((p) => width_ >= p.cols && rows >= p.rows && body >= p.width / 2 + 2)
+    const talk = panel ? width_ - panel.width - 2 : width_
     page = Math.max(1, body - 2)
     const all = conversation(talk)
     // 読み返している間に返事が増えても、見ている場所を動かさない。

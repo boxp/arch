@@ -1,6 +1,6 @@
 # kohako-cui — 端末でコハコと話す
 
-IS01・PC など、手元の端末だけで動く日本語 CUI。家（`https://kohako-home.b0xp.io`）へ直接つなぎ、家の画面と同じ本人の会話の続きを読み書きする。SSH・tmux・codex-workspace は要らない。コハコの姿と、盤（タスク盤・障害盤）も入っている。決まりの正本は vault `Projects/is01/kohako-cui-spec.md`（BOXP-1406・BOXP-1440）。
+IS01・PC など、手元の端末だけで動く日本語 CUI。家（`https://kohako-home.b0xp.io`）へ直接つなぎ、家の画面と同じ本人の会話の続きを読み書きする。SSH・tmux・codex-workspace は要らない。コハコの姿、盤（タスク盤・障害盤）、コハコ G の声での読み上げも入っている。決まりの正本は vault `Projects/is01/kohako-cui-spec.md`（BOXP-1406・BOXP-1440）。
 
 ## 入れる
 
@@ -13,7 +13,14 @@ chmod +x ~/.local/bin/kohako
 ~/.local/bin/kohako
 ```
 
-Windows は同じファイルを置いて `node kohako`。更新は同じ手順で上書き、やめる時はこのファイルを消すだけ。設定ファイルは無い。
+IS01 で声を使うなら、IS01 の CPU 用の合成も同じ場所に置く（無くても会話はできる）。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/boxp/arch/main/docker/codex-workspace/kohako-cui/dist/kohako-voice -o ~/.local/bin/kohako-voice
+chmod +x ~/.local/bin/kohako-voice
+```
+
+Windows は同じファイルを置いて `node kohako`。更新は同じ手順で上書き、やめる時は置いたファイルを消すだけ。設定ファイルは無い。
 
 ## ログイン
 
@@ -39,6 +46,7 @@ Windows は同じファイルを置いて `node kohako`。更新は同じ手順�
 | ^L | ログイン（切れた時・やり直す時） |
 | ^R | 届いたか分からずに終わった発言を、同じ番号のまま確かめ直す |
 | ^O | 盤を開く・会話へ戻る |
+| ^T | 声を入れる・切る（読み上げ中に Esc で、その返事だけ止める） |
 | ^P | コハコの絵を消す・出す |
 
 - 許可はここではできない。家の画面で選ぶ。
@@ -47,10 +55,14 @@ Windows は同じファイルを置いて `node kohako`。更新は同じ手順�
 
 IS01 で日本語を打つのは、いつもの Ctrl+空白（uim-fep + anthy）。変換した語は anthy の学習として端末に残る（この CUI に限らない）。
 
-## 姿・盤
+## 姿・盤・声
 
 - 絵は 96 桁 × 24 行・256 色以上の端末で出る（150 桁 × 42 行以上なら大きい絵）。小さい画面では 1 行目の顔文字だけになり、会話の広さは変わらない。`--no-face` で初めから消せる。
 - 盤は読むだけ。↑↓ で選び、Enter で開き、←→ で列や節を飛び、Tab でタスク盤と障害盤を替え、Esc で戻る。書きかけの文は残る。
+- 声は初めは切れている。^T か、起動時の `kohako --voice` で入る。入れるたびに声と読みのモデル（約 10 MB）を家からメモリへ取り、この端末の中で合成する。返事の文は外へ送らず、ファイルにも書かない。
+- 読むのは、ここから送った発言の返事だけ。
+- 音は端末の再生コマンドで出す。Linux は `paplay`（pulseaudio-utils）・`aplay`（alsa-utils）・`play`（sox）・`ffplay` のどれか、Windows と WSL は標準の PowerShell、mac は `brew install sox`。無ければ理由を出して、会話だけ続ける。
+- **IS01 の実機ではまだ音を確かめていない。** 今のカーネルには音のドライバが入っておらず、^T で「音を出せません」と出る。試すための再生モジュールは boxp/is01-linux の README「音を出すモジュール」、再生コマンドは `sudo apt install alsa-utils`。Windows・WSL・mac の実機での音も未確認。
 
 ## codex-workspace の中で
 
@@ -58,6 +70,8 @@ IS01 で日本語を打つのは、いつもの Ctrl+空白（uim-fep + anthy）
 
 ## 直す
 
-`src/` を直したら `npm ci && npm run build` で `dist/kohako` を作り直し、一緒に commit する（CI が一致を確かめる）。絵は `apps/kohako-studio/web/public/kohako/studio/` を取り込むので、そちらを直した時も作り直す。非公開の絵は入れない。
+`src/` を直したら `npm ci && npm run build` で `dist/kohako` を作り直し、一緒に commit する（CI が一致を確かめる）。絵は `apps/kohako-studio/web/public/kohako/studio/`、名前の読みと声の照合値は `apps/kohako-studio/web/src/home/` の `chibi.ts`・`voice-g.ts` を取り込むので、そちらを直した時も作り直す。声の重みと非公開の絵は入れない。同梱する chibi-runtime の許諾は `chibi-runtime-LICENSE.txt`（Apache-2.0）。
+
+`dist/kohako-voice` は `voice-arm/build.sh`（docker だけ要る）で作る。chibi-runtime と、その NEON 版 [chibi-runtime-armv7](https://github.com/shige0501/chibi-runtime-armv7)（どちらも Apache-2.0、固定した版。ほかに静的に入るのは musl（MIT、Copyright © 2005-2020 Rich Felker, et al.）と、Apache-2.0 でも配れる Rust の部品だけ）に、重みをファイルではなくメモリから読む変更（`models-from-memory.patch`）を足したもの。CI が作り直して一致を確かめる。
 
 試験は `node --test tests/codex-workspace/kohako-cui/*.test.mjs`、送信順序のモデルは `tests/codex-workspace/tla-kohako-cui-model/`。
