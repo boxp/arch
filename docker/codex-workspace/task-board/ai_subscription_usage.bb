@@ -419,7 +419,8 @@
 
 (defn clean-grok-usage
   "{:buckets {limit {...}} :plan ..} of a billing answer, or nil when it names no
-  period. A missing or odd percentage stays absent (unknown), never 0."
+  period. An odd percentage stays absent (unknown), never 0; one the CLI left out
+  is marked :omitted for settle-grok-omission."
   [result]
   (let [config (:config result)
         period (when (map? config) (:currentPeriod config))
@@ -432,6 +433,7 @@
                    (enum-value (str/lower-case (:subscription_tier result)) nil))]
         (cond-> {:buckets {kind (cond-> {:window (if (= "weekly" kind) "7d" "unknown")}
                                   (and (number? used) (>= used 0)) (assoc :used (min used 100))
+                                  (not (contains? config :creditUsagePercent)) (assoc :omitted true)
                                   start (assoc :startsAt start)
                                   end (assoc :resetsAt end))}}
           plan (assoc :plan plan))))))
@@ -506,13 +508,32 @@
         n (try (grok-video-calls home startsAt resetsAt) (catch Exception _ nil))]
     (cond-> usage n (assoc-in [:buckets "weekly" :video_calls] n))))
 
+(defn settle-grok-omission
+  "While a week is unused the CLI leaves the percentage out, and its own /usage
+  screen shows 0%. Read it as 0 only for a running week in which no use was seen:
+  use does not go down within a week, so a later omission is missing data. :seen_use
+  carries that across failed and omitted answers until the reset time changes."
+  [{:keys [buckets] :as usage} prior now-s]
+  (if-let [{:keys [used omitted startsAt resetsAt]} (get buckets "weekly")]
+    (let [before (get-in prior [:buckets :weekly])
+          use? #(and (number? %) (pos? %))
+          seen (or (use? used)
+                   (and (= resetsAt (:resetsAt before)) (or (:seen_use before) (use? (:used before)))))]
+      (update-in usage [:buckets "weekly"]
+                 #(cond-> (dissoc % :omitted)
+                    seen (assoc :seen_use true)
+                    (and omitted (not seen) startsAt resetsAt (<= startsAt now-s) (< now-s resetsAt)) (assoc :used 0))))
+    usage))
+
 (defn refresh-grok!
   ([root] (let [home (grok-home)]
             (refresh-grok! root (quot (System/currentTimeMillis) 1000)
                            #(call-grok-usage (grok-bin) home 60000) home)))
   ([root now-s call home]
    (refresh-cli-usage! (grok-snapshot-path root) now-s (grok-interval-s)
-                       #(with-grok-video-calls (grok-classify (call)) home))))
+                       #(-> (grok-classify (call))
+                            (settle-grok-omission (:data (cli-usage-snapshot (grok-snapshot-path root))) now-s)
+                            (with-grok-video-calls home)))))
 
 (def grok-refresh-running (atom false))
 
