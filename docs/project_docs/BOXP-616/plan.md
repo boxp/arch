@@ -133,6 +133,9 @@ bb tests/codex-workspace/task-board-mutation.bb --group todos-gate --jobs 2   # 
 - 別ジョブ `mutation`（report-only）で runner-gates を `--direct-only` 実行し、結果を job summary に出す。
   `test`（必須の集約結果）の `needs` には入れないので、生存変異で PR は落ちない。ツールが壊れたときだけ失敗する。
   BOXP-1382 から PR では動かさず、main への push と手動実行（workflow_dispatch）だけで動かす。
+  変異 1 件の時間は、CI の bb 1.12.218 では変異を Runner 全文に書き戻す処理が大半だった（手元の計測で 11〜20 秒、
+  直接テスト 2 本は計 1.3〜1.6 秒）。BOXP-1517 から、対象関数だけを書き換えて元の文字列へ差し込む。
+  生成される変異は変更前と同じ文字列で、`--self-test` が全文での置き換えとの一致を確かめる。
 - todos-gate（直接テスト 1 本が約 15 秒 × 72 変異）と e2e ケース込みの計測は時間がかかるため手動実行に留める。
 
 ## 限界
