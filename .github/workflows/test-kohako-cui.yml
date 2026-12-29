@@ -8,6 +8,8 @@ on:
     paths:
       - docker/codex-workspace/kohako-cui/**
       - apps/kohako-studio/nginx.conf
+      # The face pictures are bundled into dist/kohako (BOXP-1440).
+      - apps/kohako-studio/web/public/kohako/studio/**
       - tests/codex-workspace/kohako-cui/**
       - tests/codex-workspace/tla-kohako-cui-model/**
       - .github/workflows/test-kohako-cui.yml
@@ -35,7 +37,7 @@ jobs:
           git diff --exit-code -- dist
       - name: Unit tests
         timeout-minutes: 2
-        run: node --test tests/codex-workspace/kohako-cui/{app,login,sender}.test.mjs
+        run: node --test tests/codex-workspace/kohako-cui/{app,board,deadline,face,login,sender}.test.mjs
   tlc:
     permissions:
       contents: read

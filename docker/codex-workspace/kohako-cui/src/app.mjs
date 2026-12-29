@@ -1,5 +1,7 @@
 // 画面の状態と操作。端末とネットワークには触らない（main.mjs がつなぐ）。
+import { createBoard } from './board.mjs'
 import { createEditor } from './editor.mjs'
+import { KAOMOJI } from './face.mjs'
 import { qrLines } from './qr.mjs'
 import { createSender } from './sender.mjs'
 import { clip, sanitize, width, wrap } from './text.mjs'
@@ -8,6 +10,12 @@ import { clip, sanitize, width, wrap } from './text.mjs'
 export const COMMIT_GUARD_MS = 400
 const CONFIRM_MS = 3000
 const INPUT_ROWS = 5
+const HAPPY_MS = 10_000
+/** 絵を出す画面の大きさ。scale 1 は 72 桁 × 36 行、2 は 36 桁 × 18 行。 */
+const PANELS = [
+  { cols: 150, rows: 42, scale: 1, width: 72 },
+  { cols: 96, rows: 24, scale: 2, width: 36 },
+]
 // biome-ignore lint/suspicious/noControlCharactersInRegex: 色の指定
 const ESC = /\x1b\[[0-9;]*m/g
 
@@ -28,7 +36,7 @@ const ENDINGS = {
 const ending = (e) =>
   `${ENDINGS[e.error] ?? (e.status === 'unknown' ? '（結果を確認できませんでした）' : '（返事を作れませんでした）')}${e.retryable ? ' ^R で同じ発言のまま確かめ直せます' : ''}`
 
-export function createApp({ api, login: access, now = Date.now, serverNow = now, sleep, newId, limit = 500, label = '', onChange = () => {}, onQuit = () => {} }) {
+export function createApp({ api, login: access, now = Date.now, serverNow = now, sleep, newId, limit = 500, label = '', faces = null, makeSpeech = null, onChange = () => {}, onQuit = () => {} }) {
   const editor = createEditor()
   let items = [], rev, offline = false, login = false, hint = '', fromBottom = 0, seen = 0, page = 10, cols = 60
   let guardUntil = 0, confirm = null, pick = -1, refreshing = null
@@ -43,7 +51,23 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
       hint = ERRORS[reason]
     },
   })
-  const settle = (done) => done?.then(() => refresh()).then(onChange)
+  const board = createBoard({ get: api.get, now, onChange })
+  const speech = makeSpeech?.(() => {
+    if (speech?.message) hint = speech.message
+    onChange()
+  })
+  // 声で読むのは、ここから送った発言の返事だけ。
+  const mine = new Set()
+  let repliedAt = Number.NEGATIVE_INFINITY, picture = !!faces?.depth
+  const settle = (done) =>
+    done?.then(() => {
+      const { last } = sender.state
+      if (last?.reply && mine.has(last.requestId)) {
+        repliedAt = now()
+        speech?.reply(last.requestId, last.reply.text)
+      }
+      return refresh()
+    }).then(onChange)
 
   /** 家にある履歴を読み直す。ほかの画面で進行中の依頼があれば、その返事も追う。 */
   function refresh() {
@@ -96,7 +120,9 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     pick = -1
     fromBottom = 0
     guardUntil = now() + COMMIT_GUARD_MS
-    settle(sender.send(text))
+    const sending = sender.send(text)
+    mine.add(sender.state.requestId)
+    settle(sending)
   }
 
   /** 2 度押しで実行する操作。小さなキーの押し間違いで終わらせない。 */
@@ -157,7 +183,7 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     home: () => editor.home(),
     end: () => editor.end(),
     escape: () => {
-      fromBottom = 0
+      if (!speech?.stop()) fromBottom = 0
     },
     'ctrl-a': () => editor.home(),
     'ctrl-e': () => editor.end(),
@@ -168,6 +194,14 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     'ctrl-c': interrupt,
     'ctrl-d': quit,
     'ctrl-l': signIn,
+    'ctrl-o': () => board.toggle(),
+    'ctrl-p': () => {
+      if (faces?.depth) picture = !picture
+      else hint = 'この端末の色数では絵を出せません。'
+    },
+    'ctrl-t': () => {
+      if (speech) speech.toggle()
+    },
     'ctrl-r': () => settle(sender.recheck()),
   }
   function input(event) {
@@ -178,6 +212,10 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
       if (event.key === 'escape') access.cancel()
       else if (event.key === 'ctrl-l') signIn()
       else if (event.key === 'ctrl-c' || event.key === 'ctrl-d') quit()
+    } else if (board.open) {
+      // 盤では文字を打っても何も起きない。書きかけにも触らない。
+      if (['ctrl-c', 'ctrl-d', 'ctrl-l', 'ctrl-o', 'ctrl-t'].includes(event.key)) KEYS[event.key]()
+      else if (event.key) board.input(event.key)
     } else if (event.text) {
       // biome-ignore lint/suspicious/noControlCharactersInRegex: ASCII 以外を含むか
       if (/[^\x00-\x7f]/.test(event.text)) guardUntil = now() + COMMIT_GUARD_MS
@@ -190,7 +228,7 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     const { phase, view, since } = sender.state
     const cut = offline || sender.state.offline ? '切断中・つなぎ直しています' : ''
     if (login || sender.state.login) return 'ログイン切れ'
-    if (phase === 'idle') return cut || '待機中'
+    if (phase === 'idle') return cut || (speech?.phase === 'speaking' ? '読み上げ中' : '待機中')
     if (phase === 'posting' && !sender.state.doubt) return '送信中'
     if (phase !== 'tracking') return '届いたか確認中'
     if (cut) return cut
@@ -200,6 +238,32 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     const sec = Math.floor((now() - since) / 5000) * 5
     const running = view?.activity?.steps?.filter((s) => s.status === 'running').at(-1)?.tool
     return `考え中 ${sec >= 60 ? `${Math.floor(sec / 60)}分` : ''}${sec % 60}秒${running ? ` ${running}` : ''}`
+  }
+
+  /** 表情。上から順に当てはまる物。 */
+  function face() {
+    const { phase, view, last } = sender.state
+    if (login || offline || sender.state.login || sender.state.offline) return 'offline'
+    if (phase === 'tracking' && view?.status === 'approval') return 'alert'
+    if (phase !== 'idle') return 'thinking'
+    if (speech?.phase === 'speaking') return 'guiding'
+    if (last?.error === 'cancelled') return 'stopped'
+    if (last?.status === 'failed' || last?.status === 'unknown') return 'failed'
+    if (now() - repliedAt < HAPPY_MS) return 'happy'
+    return editor.text ? 'listening' : 'idle'
+  }
+  const voiceLabel = () => ({ preparing: '声の準備中', ready: '声ON', speaking: '声ON', failed: '声×' })[speech?.phase] ?? ''
+
+  /** 1 行目。左に応答状態、右に note。絵が無い時は顔文字も出す。 */
+  function headline(width_, note, drawn) {
+    const right = [note, voiceLabel()].filter(Boolean).join('  ')
+    const left = clip(`コハコ${label}  ${drawn ? '' : `${KAOMOJI[face()]} `}${status()}`, width_ - width(right) - 1)
+    return left + ' '.repeat(Math.max(1, width_ - width(left) - width(right))) + right
+  }
+
+  function boardScreen(rows, width_) {
+    const { lines, cursor, help } = board.render(Math.max(2, rows - 2), width_)
+    return { lines: [headline(width_, '', false), ...lines, clip(sanitize(hint) || help, width_)].slice(0, rows), row: Math.min(rows - 1, cursor + 1), col: 0 }
   }
 
   function conversation(width) {
@@ -266,13 +330,16 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
   /** 画面 1 枚。lines はちょうど rows 行で、どの行も cols 桁以内。 */
   function render(rows, width_) {
     if (signingIn()) return loginScreen(rows, width_)
+    if (board.open) return boardScreen(rows, width_)
+    const panel = picture && PANELS.find((p) => width_ >= p.cols && rows >= p.rows)
+    const talk = panel ? width_ - panel.width - 2 : width_
     cols = Math.max(10, width_ - 2)
     const box = editor.view(cols)
     const shown = Math.min(INPUT_ROWS, box.lines.length, Math.max(1, rows - 5))
     const first = Math.min(Math.max(0, box.row - shown + 1), box.lines.length - shown)
     const body = Math.max(1, rows - shown - 3)
     page = Math.max(1, body - 2)
-    const all = conversation(width_)
+    const all = conversation(talk)
     // 読み返している間に返事が増えても、見ている場所を動かさない。
     if (fromBottom > 0 && all.length > seen) fromBottom += all.length - seen
     seen = all.length
@@ -280,12 +347,16 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     const start = Math.max(0, all.length - body - fromBottom)
     const visible = all.slice(start, start + body)
     while (visible.length < body) visible.push('')
-    const right = fromBottom > 0 ? `下に${fromBottom}行` : ''
-    const left = clip(`コハコ${label}  ${status()}`, width_ - width(right) - 1)
-    const help = access && (login || sender.state.login) ? '^L でログイン  書いた文は残ります' : sender.state.phase === 'tracking' ? '^C 停止  ↑↓ 読み返す' : 'Enter 送信  ^J 改行  ↑↓ 読み返す  ^D 終了'
+    const help = access && (login || sender.state.login) ? '^L でログイン  書いた文は残ります' : sender.state.phase === 'tracking' ? '^C 停止  ↑↓ 読み返す  ^O 盤' : speech?.phase === 'speaking' ? 'Enter 送信  Esc 声を止める  ^T 声を切る  ^O 盤' : `Enter 送信  ^J 改行  ↑↓ 読み返す  ^O 盤${speech ? '  ^T 声' : ''}  ^D 終了`
+    if (panel) {
+      const picture_ = [...faces.lines(face(), panel.scale), '', clip(status(), panel.width)]
+      visible.forEach((l, i) => {
+        if (picture_[i]) visible[i] = `${l}${' '.repeat(talk - width(l) + 2)}${picture_[i]}`
+      })
+    }
     return {
       lines: [
-        left + ' '.repeat(Math.max(1, width_ - width(left) - width(right))) + right,
+        headline(width_, fromBottom > 0 ? `下に${fromBottom}行` : '', !!panel),
         ...visible,
         '-'.repeat(width_),
         ...box.lines.slice(first, first + shown).map((l, i) => `${first + i === 0 ? '>' : ' '} ${l}`),
@@ -296,5 +367,14 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     }
   }
 
-  return { input, refresh, signIn, render, status, sender, editor, get hint() { return hint } }
+  /** 1 秒ごとに呼ぶ。描き直しが要る時に true。 */
+  let wasHappy = false
+  function tick() {
+    board.tick()
+    const happy = now() - repliedAt < HAPPY_MS, changed = wasHappy && !happy
+    wasHappy = happy
+    return changed
+  }
+
+  return { board, speech, face, tick, input, refresh, signIn, render, status, sender, editor, get hint() { return hint } }
 }

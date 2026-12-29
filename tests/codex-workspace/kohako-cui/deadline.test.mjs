@@ -13,7 +13,7 @@ const within = async (ms, promise) => {
   const late = new Promise((r) => { timer = setTimeout(r, ms, 'まだ待っている') })
   try { return await Promise.race([promise, late]) } finally { clearTimeout(timer) }
 }
-const api = (fetch) => createApi({ base: 'http://home/', headers: async () => ({}), timeoutMs: 30, fetch })
+const api = (fetch) => createApi({ base: 'http://home/', headers: async () => ({}), timeoutMs: 30, downloadMs: 30, fetch })
 
 test('応答が来ない通信は、打ち切りの合図が効かなくても時間で切る', async () => {
   assert.deepEqual(await within(2000, api(never).request('a')), { status: 0, body: {} })
@@ -21,6 +21,20 @@ test('応答が来ない通信は、打ち切りの合図が効かなくても�
 
 test('応答の途中で途切れた通信も時間で切る', async () => {
   assert.deepEqual(await within(2000, api(async () => ({ ...json(200, {}), text: never })).request('a')), { status: 0, body: {} })
+})
+
+test('盤と声の取得も、応答が来ない・途中で途切れた時に時間で切る', async () => {
+  assert.deepEqual(await within(2000, api(never).get('board')), { status: 0, body: {} })
+  assert.deepEqual(await within(2000, api(never).download('voice')), { status: 0 })
+  assert.deepEqual(await within(2000, api(async () => ({ ...json(200, {}), arrayBuffer: never })).download('voice')), { status: 0 })
+})
+
+test('ログイン画面への転送は、本文が途中で止まっても「ログイン切れ」にする', async () => {
+  let closed = 0
+  const moved = async () => ({ ...json(302), text: never, arrayBuffer: never, body: { cancel: async () => { closed++; throw new Error('もう切れている') } } })
+  assert.deepEqual(await within(2000, api(moved).request('a')), { status: 401, body: {} })
+  assert.deepEqual(await within(2000, api(moved).download('voice')), { status: 401 })
+  assert.equal(closed, 2, '読まない本文の通信を閉じていない')
 })
 
 test('返事を待つ間に黙って途切れたら切断中になり、戻れば返事が届く。送信は 1 回だけ', async () => {
