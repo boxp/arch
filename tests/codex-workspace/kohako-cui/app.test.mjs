@@ -241,6 +241,22 @@ test('絵の大きさ: IS01 の 120 桁は小、広い端末は大、60 桁で�
   }
 })
 
+test('入力欄が複数行に伸びて絵が入り切らない時は、切れた絵を出さずに小さい絵か顔文字へ替わる', async () => {
+  const t = withParts()
+  const height = (rows, cols) => t.lines(rows, cols).filter((l) => /\.{20}$/.test(l)).length
+  assert.deepEqual([height(24, 96), height(42, 150), height(32, 120)], [18, 36, 18])
+  t.type('一\n二')
+  assert.equal(height(24, 96), 0)
+  assert.match(t.lines(24, 96)[0], /コハコ {2}\(・o・\)/)
+  assert.deepEqual([height(25, 96), height(42, 150), height(43, 150)], [18, 18, 36])
+  t.type('\n三\n四\n五\n六')
+  assert.deepEqual([height(27, 120), height(28, 120), height(32, 120)], [0, 18, 18])
+  t.tick(1000)
+  t.type('\r')
+  await t.settle()
+  assert.equal(height(24, 96), 18)
+})
+
 test('表情は応答状態の表のとおりに変わる', async () => {
   let view = { status: 'pending' }
   const t = withParts({ request: async (id) => ({ status: 200, body: { requestId: id, ...view } }) })
