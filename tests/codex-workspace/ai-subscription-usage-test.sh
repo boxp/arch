@@ -530,6 +530,33 @@ XAI_API_KEY=SECRET_KEY bb -e '
       (lacks? out "ai_subscription_video_calls{"))
     (has? (show 0.0) (str "ai_subscription_window_used_percent" w "} 0"))
     (has? (show 100.0) (str "ai_subscription_window_status" w ",status=\"rejected\"} 1")))
+  ;; The CLI leaves the percentage out while a week is unused. That is 0% only for
+  ;; a running week in which no use was seen; anything else stays unknown.
+  (let [week 604800
+        config (fn [pct start] (cond-> {:currentPeriod {:type "USAGE_PERIOD_TYPE_WEEKLY" :start (str (java.time.Instant/ofEpochSecond start)) :end (str (java.time.Instant/ofEpochSecond (+ start week)))}}
+                                 (not= :omit pct) (assoc :creditUsagePercent pct)))
+        ;; Steps are [seconds-from-week-start percent-or-:omit-or-:fail], shown value per step.
+        play (fn [id steps]
+               (let [r (str root "-omit-" id)]
+                 (mapv (fn [[t pct]]
+                         (let [t (+ start t) from (if (>= t end) end start)]
+                           (ai-subscription-usage/refresh-grok! r t (fn [] (if (= :fail pct) {:timeout true} {:result {:config (config pct from)}})) "/nonexistent/home")
+                           (some-> (re-find #"(?m)^ai_subscription_window_used_percent\{provider=\"grok\"[^}]*\} (\S+)$" (ai-subscription-usage/prom-text r "/nonexistent" t)) second parse-double)))
+                       steps)))]
+    (assert (= [0.0 0.0] (play 1 [[400 :omit] [1100 :omit]])))
+    (assert (= [79.0 nil nil 80.0] (play 2 [[400 79.0] [1100 :omit] [1800 :omit] [2500 80.0]])))
+    (assert (= [79.0 79.0 nil] (play 3 [[400 79.0] [1100 :fail] [1800 :omit]])))
+    (assert (= [100.0 0.0 3.0 nil] (play 4 [[400 100.0] [(+ week 400) :omit] [(+ week 1100) 3.0] [(+ week 1800) :omit]])))
+    (assert (= [0.0 0.0] (play 5 [[400 0.0] [1100 :omit]])))
+    (assert (= [nil 0.0] (play 6 [[400 nil] [1100 :omit]])))
+    (assert (= [79.0 nil nil] (play 7 [[400 79.0] [1100 nil] [1800 :omit]])))
+    ;; A period that does not contain the observation, has no end, or is not weekly.
+    (let [used (fn [id period] (-> (ai-subscription-usage/refresh-grok! (str root "-odd-" id) now (fn [] {:result {:config {:currentPeriod period}}}) "/nonexistent/home")
+                                   :buckets vals first (find :used)))]
+      (assert (nil? (used 1 (:currentPeriod (config :omit (+ now 60))))))
+      (assert (nil? (used 2 (:currentPeriod (config :omit (- now week))))))
+      (assert (nil? (used 3 {:type "USAGE_PERIOD_TYPE_WEEKLY" :start "2030-03-15T00:00:00Z"})))
+      (assert (nil? (used 4 {:type "USAGE_PERIOD_TYPE_MONTHLY" :start "2030-03-01T00:00:00Z" :end "2030-04-01T00:00:00Z"})))))
   (assert (= 0 (ai-subscription-usage/grok-video-calls home end (+ end 604800))))
   (spit (str root "/ai-ops/subscription/grok.json") "{")
   (has? (prom now) "ai_subscription_source_state{provider=\"grok\",state=\"parse_error\"} 1")
