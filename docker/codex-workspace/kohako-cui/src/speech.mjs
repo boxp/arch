@@ -67,7 +67,7 @@ export function createSpeech({ findPlayer, loadEngine, onChange = () => {}, synt
     waiting = null
     silence()
     const mine = turn, list = chunks(spokenText(text))
-    if (!list.length) return
+    if (!list.length) return set('ready')
     set('speaking')
     let timer
     try {
