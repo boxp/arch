@@ -307,6 +307,17 @@
           (is (= 1 (count spans)))
           (is (not (str/includes? (json/generate-string spans) s-github)))
           (is (= "1" (attr-value (first spans) "langfuse.trace.metadata.coverage.dropped_guard")))))
+      (testing "the count of dropped observations can equal a short value the run names: only the count is masked (BOXP-1513)"
+        (let [safe-root (update (:root raw) :attributes (fn [items] (remove #(str/includes? (:key %) "observation.") items)))
+              good-span (assoc (first (:spans raw)) :name "kept" :attributes [])
+              {:keys [spans failed stats]}
+              (binding [lf/*redact-field* (fn [s values] (if (str/includes? s "leak ") (no-op s values) (lf/redact s values)))]
+                (lf/prepare-spans cfg {:root safe-root :spans [leaky-span good-span] :pinned-values [(lf/->WordValue "1")]}))]
+          (is (nil? failed))
+          (is (= 1 (:dropped-secret-guard stats)))
+          (is (= [(:spanId safe-root) (:spanId good-span)] (map :spanId spans)))
+          (is (= "[REDACTED:env]" (attr-value (first spans) "langfuse.trace.metadata.coverage.dropped_guard")))
+          (is (not (str/includes? (json/generate-string spans) s-github)))))
       (testing "a leaky root fails the whole run and spools nothing"
         (binding [lf/*redact-field* no-op]
           (let [state (lf/export-run! cfg (lf/load-state cfg 0) {:ticket ticket :run run-id} 0)]

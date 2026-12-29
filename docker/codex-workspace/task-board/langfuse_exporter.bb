@@ -1780,7 +1780,6 @@
 
 (defn- prepare-spans* [cfg root spans]
   (let [tally (atom {})
-        clean-root (sanitize-span cfg tally root)
         limit (dec (:max-spans cfg))
         raw (take (inc limit) spans)
         over-count? (> (count raw) limit)
@@ -1797,9 +1796,12 @@
                 {:kept [] :bytes 0}
                 guarded)
         truncated? (or over-count? (< (count kept) (count guarded)))
-        clean-root (cond-> clean-root
-                     truncated? (update :attributes conj (attr "langfuse.trace.metadata.coverage.truncated" "true"))
-                     (pos? guard-drops) (update :attributes conj (attr "langfuse.trace.metadata.coverage.dropped_guard" (str guard-drops))))]
+        ;; Masked together with the rest of the root: a count added after the mask ("1") can equal a short value that
+        ;; the run names (password: 1), and the final guard would then withhold the whole run (BOXP-1513).
+        clean-root (sanitize-span cfg tally
+                                  (cond-> root
+                                    truncated? (update :attributes (comp vec conj) (attr "langfuse.trace.metadata.coverage.truncated" "true"))
+                                    (pos? guard-drops) (update :attributes (comp vec conj) (attr "langfuse.trace.metadata.coverage.dropped_guard" (str guard-drops)))))]
     (if (span-safe? cfg clean-root)
       {:spans (into [clean-root] kept)
        :stats {:redactions @tally :dropped-secret-guard guard-drops :bytes bytes :truncated truncated?}}
