@@ -412,6 +412,125 @@ it('K7: Hermes のキーが無い・依頼箱が無い時は 404', async () => {
   }
 })
 
+// BOXP-1505: 本人の Even AI の会話からは再生の操作（media）だけ。例 K8〜K12。
+const EVEN_SESSION = 'kohako-web-evenai-abc123'
+const PLAY = { op: 'create', verb: 'media', args: { action: 'play' } }
+
+it('K8・K9: Even AI の会話から media play は起点 evenai で 1 件だけ端末に渡り、結果が見える', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  try {
+    expect((await s.register()).status).toBe(200)
+    expect((await s.call('POST', '/features', { verb: 'media', on: true })).status).toBe(200)
+    const r = await s.hermes({ sessionId: EVEN_SESSION, ...PLAY })
+    expect(r.status).toBe(201)
+    const { id, state } = (await r.json()) as { id: string; state: string }
+    expect(state).toBe('pending')
+    const again = await s.hermes({ sessionId: EVEN_SESSION, ...PLAY })
+    expect(again.status).toBe(409)
+    expect(await again.json()).toEqual({ error: 'busy' })
+    expect(await s.relay?.claim(0)).toMatchObject({ id, verb: 'media', args: { action: 'play' } })
+    expect(await s.relay?.claim(0)).toBeUndefined()
+    expect(await s.relay?.result(id, { outcome: 'done', result: { sent: true, musicActive: true } })).toEqual({
+      status: 200,
+    })
+    const g = await s.hermes({ sessionId: EVEN_SESSION, op: 'get', id })
+    expect(g.status).toBe(200)
+    expect(await g.json()).toMatchObject({
+      id,
+      origin: 'evenai',
+      verb: 'media',
+      state: 'done',
+      result: { sent: true, musicActive: true },
+    })
+  } finally {
+    s.close()
+  }
+})
+
+it('K2（Even AI）: status・search は機能 ON でも 403 で依頼を作らない', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  try {
+    expect((await s.register()).status).toBe(200)
+    for (const verb of ['status', 'search'])
+      expect((await s.call('POST', '/features', { verb, on: true })).status).toBe(200)
+    for (const x of [{ verb: 'status' }, { verb: 'search', args: { query: '夜に駆ける' } }]) {
+      const r = await s.hermes({ sessionId: EVEN_SESSION, op: 'create', ...x })
+      expect(r.status).toBe(403)
+      expect(await r.json()).toEqual({ error: 'forbidden' })
+    }
+    expect(await s.relay?.claim(0)).toBeUndefined()
+  } finally {
+    s.close()
+  }
+})
+
+it('K10: Even AI の会話でも未登録・機能 OFF・家の停止は断る', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  const refused = async () => {
+    const r = await s.hermes({ sessionId: EVEN_SESSION, ...PLAY })
+    return [r.status, await r.json()]
+  }
+  try {
+    expect(await refused()).toEqual([409, { error: 'no_device' }])
+    expect((await s.register()).status).toBe(200)
+    expect(await refused()).toEqual([409, { error: 'feature_off' }])
+    expect((await s.call('POST', '/features', { verb: 'media', on: true })).status).toBe(200)
+    expect((await s.call('POST', '/stop', { stopped: true })).status).toBe(200)
+    expect(await refused()).toEqual([409, { error: 'stopped' }])
+  } finally {
+    s.close()
+  }
+})
+
+it('K11: Even AI の会話と家の会話は、互いの依頼や家の画面の依頼を get で見られない', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  const status = async (sessionId: string, id: string) => (await s.hermes({ sessionId, op: 'get', id })).status
+  const settle = (id: string) => s.relay?.result(id, { outcome: 'refused', reason: 'unsupported' })
+  try {
+    expect((await s.register()).status).toBe(200)
+    expect((await s.call('POST', '/features', { verb: 'media', on: true })).status).toBe(200)
+    const place = async (sessionId: string) => {
+      const { id } = (await (await s.hermes({ sessionId, ...PLAY })).json()) as { id: string }
+      await s.relay?.claim(0)
+      await settle(id)
+      return id
+    }
+    const even = await place(EVEN_SESSION)
+    const home = await place(HOME_SESSION)
+    const { id: screen } = (await (
+      await s.call('POST', '/requests', { verb: 'media', args: { action: 'play' } })
+    ).json()) as { id: string }
+    expect(await status(EVEN_SESSION, even)).toBe(200)
+    expect(await status(EVEN_SESSION, home)).toBe(404)
+    expect(await status(EVEN_SESSION, screen)).toBe(404)
+    expect(await status(HOME_SESSION, even)).toBe(404)
+    expect(await status(HOME_SESSION, home)).toBe(200)
+  } finally {
+    s.close()
+  }
+})
+
+it('K12: Even AI の会話に似た別の session は 403', async () => {
+  const s = await setup({ hermesKey: HKEY })
+  try {
+    expect((await s.register()).status).toBe(200)
+    expect((await s.call('POST', '/features', { verb: 'media', on: true })).status).toBe(200)
+    for (const sessionId of [
+      'kohako-web-evenai-',
+      'kohako-web-evenai-ABC123',
+      'kohako-web-evenai-abc123-x',
+      'kohako-web-evenai-000abc',
+      'kohako-verify-evenai-abc123',
+      'kohako-verify-abc123',
+      'kohako-g2-abc123',
+    ])
+      expect((await s.hermes({ sessionId, ...PLAY })).status).toBe(403)
+    expect(await s.relay?.claim(0)).toBeUndefined()
+  } finally {
+    s.close()
+  }
+})
+
 // TD-01: 登録の失敗の理由は端末に返す（仕様「登録の結果と見え方」）。
 it('端末の登録: 合い言葉が無い・違うは理由つきの 401、Access の JWT が違えば unauthenticated', async () => {
   const s = await setup()

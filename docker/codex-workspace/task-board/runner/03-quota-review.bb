@@ -209,21 +209,26 @@
        (stagnation-requester-prompt ticket-id ticket-text reviews quota-status)))))
 
 (defn conditions-prompt
-  "BOXP-588: standing conditions are ticket items (CD-NN in `## Conditions`), not Notes
-  entries. The ticket text below carries the section in full; this only tells the worker
-  how to read it and how to register one. Nothing is omitted from the prompt.
-  The helper compares the section with the seal its commands write (`:condition-problems`)."
+  "The standing conditions are what the ticket's `## Conditions` says now (vault
+  Projects/task-board-conditions/spec.md). The ticket text below carries the section in
+  full; this tells the worker how to read it, which 【承認】 is no permission, and which
+  limits a direct edit removed."
   [ticket-id agent view]
   (let [conditions (:conditions view)
-        in-force (remove #(#{:cancelled :invalid} (:kind %)) conditions)
-        invalid (filter #(= :invalid (:kind %)) conditions)
-        ;; Stage 1.5: lines that differ from what the commands last wrote (conditions_seal).
-        unsealed (filter #(re-find #":(?:added|changed|removed)-outside-commands$" %) (:condition-problems view))]
+        no-force (filter #(false? (:in-force? %)) conditions)
+        in-force (remove #(or (= :cancelled (:kind %)) (false? (:in-force? %))) conditions)
+        plain (filter #(= :plain (:kind %)) conditions)
+        lifted (remove #(= :approval (:kind %)) (:lifted-limits view))
+        ids #(str/join ", " (distinct (map :id %)))]
     (str "Conditions (the ticket's `## Conditions` section, CD-NN items): " (count in-force) " in force"
-         (when (seq invalid) (str ", " (count invalid) " unreadable (" (str/join ", " (distinct (map :id invalid))) "): treat each unreadable line as a constraint and leave it as it is written; return blocked so the Owner path repairs its form, keeping its text"))
-         (when (seq unsealed) (str ", " (count unsealed) " not as the commands wrote them (" (str/join ", " unsealed) "): keep to the stricter reading of each (an item that was removed or cancelled this way still holds; the ticket's Notes record what the commands registered), leave the section as it is and return blocked so the Owner path puts it back or accepts it"))
-         ". They hold during the whole work: 【承認】 = what the Owner allowed, 【制約】 = what must not be done or a limit on the scope, 【要確認】 = not known to be in force, so keep to it as a constraint, 【取消】 = no longer in force. Conditions grant no permission; where they and another section differ, follow the narrower one and ask the Owner.\n"
-         "When you decide or learn something that later runs of this ticket must keep to (a limit on the scope, an agreement with another ticket, a stop condition you set), register it instead of leaving it only in Notes: bb " todo-module-path " conditions add " ticket-id " --vault \"$CODEX_TASK_BOARD_VAULT\" --kind 制約 --text TEXT --source " agent " (use --kind 要確認 when you cannot tell whether it is in force). For another ticket, register it on that ticket with --source " agent "@" ticket-id ". Registering changes the revision: acknowledge it as above. Registering 【承認】 and cancelling an item that came from the Owner are for the Owner path, and the commands refuse them from your run; do not delete or rewrite an item by hand either: return blocked for an Owner decision instead. An item you registered yourself is cancelled with: conditions cancel " ticket-id " CD-NN --vault \"$CODEX_TASK_BOARD_VAULT\" --reason TEXT --source SOURCE, where SOURCE is the first word of that item's 由来 (" agent ", or " agent "@TICKET for one you registered from another ticket). While an unreadable line, an 【承認】 without the Owner's reply, or an item added, changed or removed outside the commands stands in Conditions, merge and deploy are refused and a done result is held.\n")))
+         (when (seq plain) (str ", " (count plain) " of them not in item form (" (ids plain) "): read each as a constraint, as it is written"))
+         (when (seq no-force) (str "; " (count no-force) " 【承認】 not in force (" (ids no-force) "): written or changed by a direct edit, so it is no permission; treat what it names as unapproved"))
+         ". The section as it reads now is the only source of the ticket's conditions: the Owner edits it in Obsidian directly, and an addition, change or removal there holds as it is. Do not restore it and do not ask for a confirmation of the edit. "
+         "They hold during the whole work: 【承認】 = what the Owner allowed, 【制約】 = what must not be done or a limit on the scope, 【要確認】 = not known to be in force, so keep to it as a constraint, 【取消】 = no longer in force. Conditions grant no permission; where they and another section differ, follow the narrower one and ask the Owner.\n"
+         (when (seq lifted)
+           (str "Limits a direct edit removed: " (str/join "; " (map #(str (:id %) " " (or (:text %) "(text not recorded)")) lifted))
+                ". They no longer stop the work, but a removal approves nothing: an operation that needs an approval still needs one that is in force, and no approval becomes wider by it.\n"))
+         "When you decide or learn something that later runs of this ticket must keep to (a limit on the scope, an agreement with another ticket, a stop condition you set), register it instead of leaving it only in Notes: bb " todo-module-path " conditions add " ticket-id " --vault \"$CODEX_TASK_BOARD_VAULT\" --kind 制約 --text TEXT --source " agent " (use --kind 要確認 when you cannot tell whether it is in force). For another ticket, register it on that ticket with --source " agent "@" ticket-id ". Registering changes the revision: acknowledge it as above. Registering 【承認】 and cancelling an item that came from the Owner or that was edited directly are for the Owner path, and the commands refuse them from your run; you do not edit or delete items by hand either: return blocked for an Owner decision when one has to go. An item you registered yourself is cancelled with: conditions cancel " ticket-id " CD-NN --vault \"$CODEX_TASK_BOARD_VAULT\" --reason TEXT --source SOURCE, where SOURCE is the first word of that item's 由来 (" agent ", or " agent "@TICKET for one you registered from another ticket). When the section changes while you work, read it again and acknowledge the new revision; until then merge and deploy are refused and the result is held.\n")))
 
 (defn notes-omission-tickets
   "BOXP-588 stage 3: the tickets whose checkpointed Notes are left out of the prompt.
@@ -236,8 +241,8 @@
 
 (defn prompt-ticket-contents
   "The ticket text for `Ticket contents`. A ticket outside `notes-omission-tickets`, one
-  without `conditions_through` or `conditions_seal`, and one whose Conditions differ from
-  what the commands wrote are given in full, as is any ticket when the helper fails.
+  without `conditions_through` or `conditions_seal`, and one whose Conditions were
+  edited after the checkpoint are given in full, as is any ticket when the helper fails.
   Returns {:text, :omitted, ...} as `task-board-todos/omit-checkpointed-notes` does."
   [ticket-id ticket-text]
   (or (when (and (contains? (notes-omission-tickets) ticket-id) @todo-module-loaded?)
@@ -622,9 +627,66 @@
         repo (repo-from-pr-url pr-url)]
     (and (seq repos) repo (contains? repos repo))))
 
-(defn pr-view [pr-url]
-  (-> (run-string! ["gh" "pr" "view" pr-url "--json" "url,state,mergedAt,isDraft,mergeStateStatus,statusCheckRollup,headRefOid,baseRefOid"] {})
-      (json/parse-string true)))
+(defn gate-now-ms [] (System/currentTimeMillis))
+(defn gate-sleep! [seconds] (Thread/sleep (* 1000 seconds)))
+;; BOXP-887: a PR state that could not be read is retried here a bounded number of
+;; times and is never a pass. Only the values of this table are kept, no gh text
+;; (spec: Projects/task-board-review-command-failure/spec.md).
+(def pr-view-timeout-seconds 30)
+(def pr-view-failure-limit 3)
+
+(def gh-failure-kinds
+  ;; First match wins. gh exits 1 for nearly every failure, so stderr decides.
+  [["rate-limit" #"(?i)\bHTTP 429\b|status code: 429\b|rate limit"]
+   ["server-error" #"(?i)\bHTTP 5\d\d\b|status code: 5\d\d\b|something went wrong"]
+   ["auth" #"(?i)\bHTTP 401\b|status code: 401\b|bad credentials|gh auth login"]
+   ["permission" #"(?i)\bHTTP 403\b|status code: 403\b|resource not accessible|SAML enforcement"]
+   ["not-found" #"(?i)\bHTTP 404\b|status code: 404\b|could not resolve to a (?:PullRequest|Repository)\b"]
+   ["network" #"(?i)error connecting to|dial tcp|connection (?:refused|reset)|no such host|i/o timeout|TLS handshake|deadline exceeded|unexpected EOF|broken pipe|network is unreachable"]])
+
+;; Waiting does not fix these: they need the Owner.
+(def gh-owner-failure-kinds #{"auth" "permission" "not-found"})
+
+(defn gh-failure
+  "The kind and HTTP status of a failed gh call, from its exit code and stderr."
+  [{:keys [exit err]}]
+  {:kind (if (#{124 137} exit)
+           "timeout"
+           (or (some (fn [[kind re]] (when (re-find re (str err)) kind)) gh-failure-kinds) "unknown"))
+   :http-status (some-> (re-find #"(?i)(?:\bHTTP |status code: )([45]\d\d)\b" (str err)) second parse-long)})
+
+(defn pr-view
+  "The PR state. Throws an ex-info carrying only {:kind :http-status} when it could not be read."
+  [pr-url]
+  (let [out (try (run-string! ["timeout" "-k" "5" (str pr-view-timeout-seconds)
+                               "gh" "pr" "view" pr-url "--json" "url,state,mergedAt,isDraft,mergeStateStatus,statusCheckRollup,headRefOid,baseRefOid"] {})
+                 (catch InterruptedException e (throw e))
+                 (catch Exception e
+                   (throw (ex-info "the PR state could not be read" (gh-failure (ex-data e))))))
+        pr (try (json/parse-string out true) (catch Exception _ nil))]
+    (if (map? pr)
+      pr
+      (throw (ex-info "the PR state could not be read" {:kind "invalid-response"})))))
+
+(defn pr-state-unavailable
+  "The failed gate after `failures` (consecutive, oldest first). It stops for the
+  Owner only when every one of them is an owner-only kind."
+  [pr-url failures]
+  (let [owner? #(contains? gh-owner-failure-kinds (:kind %))
+        {:keys [kind http-status]} (or (last (remove owner? failures)) (last failures))]
+    {:ok? false
+     :gate :pr-gate
+     :failure-kind :state-unavailable
+     :gate-failure-stage "pr-state"
+     :gate-failure-code kind
+     :gate-http-status http-status
+     :gate-attempts (count failures)
+     :url pr-url
+     :retryable? (not (every? owner? failures))
+     ;; Same PR and kind = same retry count, whatever gh printed.
+     :fingerprint-key (str "pr-state\n" kind)
+     :gate-results [["pr-gate" "fail"]]
+     :message (str "The PR state could not be read (" kind "); this is not a pass.")}))
 
 (defn merged-pr? [pr]
   ;; GitHub reports mergeStateStatus=UNKNOWN for merged PRs, which merge-state
@@ -728,82 +790,28 @@
   (let [sha (str/trim (str (:headRefOid pr)))]
     (when (re-matches #"[0-9a-f]{40}" sha) sha)))
 
-;; BOXP-1252: names (including workflow, matrix and step names) are untrusted.
-;; Only render vocabulary from this table. A check identifies a kind of work,
-;; never a root cause such as sync lag or a formatting error.
-(def ci-handoff-checks
-  (let [suite ["runner tests" #{"Install Babashka" "Check coverage and aggregate fixtures"
-                                "Runner shard 0" "Runner shard 1" "Local LLM documentation shard 0"
-                                "Local LLM documentation shard 1" "Novel board" "Remaining suites"}]]
-    (into {["boxp/arch" "lint-shell" "lint-shell"]
-           ["shell lint" #{"Run scripts/lint-shell.sh"}]
-           ["boxp/arch" "actions-lock-verify" "actions-lock-verify"]
-           ["Actions lock" #{"Install gh-actions-lock" "Verify actions.lock (read-only)"}]
-           ["boxp/arch" "Build Kohako Studio Image" "verify"]
-           ["Kohako verification" #{"Build web image" "Build bff image"
-                                    "Run apps/kohako-studio/verify/home/check-docs.sh"
-                                    "Run apps/kohako-studio/verify/home/check-dolls.sh"}]
-           ["boxp/lolice" "ArgoCD Prune Guard" "argocd-prune-guard"]
-           ["Prune Guard" #{"Judge deletions" "Render parent before and after the PR"
-                            "Read production Argo CD applications (read-only)"
-                            "Install kustomize and argocd CLI" "Install Babashka"}]}
-          (for [group ["runner-0" "runner-1" "localllm-0" "localllm-1" "novel-board" "remaining"]]
-            [["boxp/arch" "Test Codex Task Board Runner" (str "suites (" group ")")] suite]))))
-
-(defn ci-actions-metadata [path]
-  ;; Bound each optional GET. No log, annotation, retry or write endpoint.
-  (json/parse-string (run-string! ["timeout" "-k" "1" "5" "gh" "api" path] {}) true))
-
-(defn ci-handoff-candidate [repo check]
-  (when (and (= "CheckRun" (:__typename check)) (= "COMPLETED" (:status check))
-             (= "FAILURE" (:conclusion check)) (string? (:detailsUrl check)))
-    (when-let [[[_ workflow job-name] [reason steps]]
-               (find ci-handoff-checks [repo (:workflowName check) (:name check)])]
-      (when-let [[link owner-repo run-id job-id]
-                 (re-matches #"https://github\.com/([^/]+/[^/]+)/actions/runs/([1-9]\d{0,18})/job/([1-9]\d{0,18})"
-                             (:detailsUrl check))]
-        (when (= repo owner-repo)
-          {:link link :run-id run-id :job-id job-id :workflow workflow
-           :job-name job-name :reason reason :steps steps})))))
-
-(defn ci-confirmed-job [base number sha {:keys [link run-id job-id workflow job-name]}]
-  (let [run (ci-actions-metadata (str base "runs/" run-id))]
-    (when (and (= run-id (str (:id run))) (= "pull_request" (:event run))
-               (= workflow (:name run)) (= sha (:head_sha run))
-               (some #(and (= number (str (:number %))) (= sha (get-in % [:head :sha])))
-                     (:pull_requests run)))
-      (let [job (ci-actions-metadata (str base "jobs/" job-id))]
-        (when (and (= job-id (str (:id job))) (= run-id (str (:run_id job)))
-                   (= link (:html_url job)) (= sha (:head_sha job)) (= job-name (:name job))
-                   (= "completed" (:status job)) (= "failure" (:conclusion job)))
-          job)))))
-
-(defn ci-failure-handoff [pr-url pr]
-  ;; Only historical evidence for the gated snapshot. Include the exact job
-  ;; ID so the trial can be audited even after a later push or rerun.
-  (try
-    (let [[_ repo number] (re-matches #"https://github\.com/([^/]+/[^/]+)/pull/([1-9]\d*)" pr-url)
-          sha (:headRefOid pr)]
-      (when (and repo (= pr-url (:url pr)) (string? sha) (re-matches #"[0-9a-f]{40}" sha))
-        (when-let [{:keys [job-id job-name reason steps] :as candidate}
-                   (some #(ci-handoff-candidate repo %) (:statusCheckRollup pr))]
-          (when-let [job (ci-confirmed-job (str "repos/" repo "/actions/") number sha candidate)]
-            (let [step (some #(when (and (= "completed" (:status %)) (= "failure" (:conclusion %)))
-                                (steps (:name %))) (:steps job))]
-              (str "Observed at " repo "#" number " head=" sha " job-id=" job-id
-                   " check=" job-name " job=" job-name
-                   (when step (str " step=" step)) " class=" reason "."))))))
-    (catch Exception _ nil)))
-
 (defn wait-for-pr-state! [pr-url]
-  (let [deadline (+ (System/currentTimeMillis) (* 1000 (pr-gate-timeout-seconds)))
+  (let [deadline (+ (gate-now-ms) (* 1000 (pr-gate-timeout-seconds)))
         skip-ci? (no-ci-repo? pr-url)]
-    (loop []
-      (let [pr (pr-view pr-url)
+    (loop [failures []]
+      (let [pr (try (pr-view pr-url)
+                    (catch InterruptedException e (throw e))
+                    (catch Exception e {::unread (merge {:kind "unknown"} (select-keys (ex-data e) [:kind :http-status]))}))
+            failures (if-let [f (::unread pr)] (conj failures f) [])
+            retry-delay (* (count failures) (pr-gate-poll-seconds))
             merge (merge-state pr)
             ci (ci-state (:statusCheckRollup pr))
             no-checks? (empty? (:statusCheckRollup pr))]
         (cond
+          ;; BOXP-887: nothing was read, so nothing below may judge it. A retry
+          ;; must also end before the gate deadline, which is not extended.
+          (seq failures)
+          (if (and (< (count failures) pr-view-failure-limit)
+                   (<= (+ (gate-now-ms) (* 1000 (+ retry-delay pr-view-timeout-seconds))) deadline))
+            (do (gate-sleep! retry-delay)
+                (recur failures))
+            (pr-state-unavailable pr-url failures))
+
           ;; Merged PRs are already on the base branch: nothing is left to gate.
           (merged-pr? pr)
           {:ok? true
@@ -834,7 +842,6 @@
           {:ok? false
            :gate :ci
            :failure-kind :check-failure
-           :ci-handoff (ci-failure-handoff pr-url pr)
            :url pr-url
            :retryable? true
            :gate-results (cond-> []
@@ -865,7 +872,7 @@
            :gate-results (conj merge-pass-results ["ci" "skip"])
            :message (str (:message merge) " CI skipped: repo listed in CODEX_TASK_BOARD_NO_CI_REPOS.")}
 
-          (> (System/currentTimeMillis) deadline)
+          (> (gate-now-ms) deadline)
           {:ok? false
            :gate (if (= :pending (:state merge)) (:gate merge) :ci)
            :failure-kind :timeout
@@ -878,8 +885,8 @@
 
           :else
           (do
-            (Thread/sleep (* 1000 (pr-gate-poll-seconds)))
-            (recur)))))))
+            (gate-sleep! (pr-gate-poll-seconds))
+            (recur [])))))))
 
 (def review-finding-prior-run-re
   ;; BOXP-984 (spec rule 8): a finding may start with several [prior:Hn] tags
@@ -1358,30 +1365,25 @@
 (def review-owner-approval-limit 600)
 
 (defn review-owner-approvals
-  "[{:id :source :text}] of every 【承認】 in Conditions, in order, that the
-  commands wrote from the Owner path with the Owner's reply and that is not
-  cancelled. Fail-closed for the whole list: no todo module, no seal, or any
-  unreadable, hand-written, hand-changed or reply-less item anywhere in
-  Conditions gives []."
+  "[{:id :source :text}] of every 【承認】 in force in Conditions, in order
+  (`approval-in-force?`: registered by the Owner path with the Owner's reply and
+  unchanged since). Another line, also one edited by hand, takes nothing from
+  them, but a limit that a direct edit removed goes along as :removed-limits: its
+  removal widens no approval. When the text of such a limit is not recorded the
+  list is [] (fail-closed), as it is without the todo module."
   [text]
   (if-not (and (string? text) @todo-module-loaded?)
     []
     (try
-      (let [parse (resolve 'task-board-todos/parse-conditions)
-            problems (resolve 'task-board-todos/condition-problems)
-            seal-problems (resolve 'task-board-todos/seal-problems)
-            sealed (resolve 'task-board-todos/sealed)
-            owner-path? (resolve 'task-board-todos/owner-derived?)
-            owner-reply? (resolve 'task-board-todos/owner-reply?)
+      (let [in-force? (resolve 'task-board-todos/approval-in-force?)
             source (resolve 'task-board-todos/condition-source)
-            conditions (parse text)]
-        (if (or (not (sealed text))
-                (seq (problems conditions))
-                (seq (seal-problems text conditions)))
+            lifted (remove #(= :approval (:kind %)) ((resolve 'task-board-todos/lifted-limits) text))]
+        (if (some #(nil? (:text %)) lifted)
           []
-          (vec (for [c conditions
-                     :when (and (= :approval (:kind c)) (owner-path? c) (owner-reply? c))]
-                 {:id (:id c) :source (source c) :text (str/trim (str (:text c)))}))))
+          (vec (for [c ((resolve 'task-board-todos/parse-conditions) text)
+                     :when (in-force? text c)]
+                 (cond-> {:id (:id c) :source (source c) :text (str/trim (str (:text c)))}
+                   (seq lifted) (assoc :removed-limits (mapv #(select-keys % [:id :text]) lifted)))))))
       (catch Throwable e
         (log! (str "review owner approvals unavailable: " (.getMessage e)))
         []))))
@@ -1400,6 +1402,9 @@
                                  (str/replace (review-context-bounded (:text %) review-owner-approval-limit) #"\s*\n\s*" " ")
                                  "\n")
                            approvals))
+         (when-let [limits (seq (distinct (mapcat :removed-limits approvals)))]
+           (str "Limits that a direct edit removed from Conditions. The removal is no approval and widens none of the items above: judge their scope as if each limit still stood.\n"
+                (str/join "" (map #(str "- " (:id %) ": " (str/replace (review-context-bounded (:text %) review-owner-approval-limit) #"\s*\n\s*" " ") "\n") limits))))
          "A defect that is exactly a trade-off an item explicitly accepts (inside the PR, head and scope the item names; the same nature; "
          "reach and impact no worse than the item describes) has been accepted by the Owner: still report it, as P2 with \"owner-accepted: <CD-NN>\" "
          "in the description (after its [prior:Hn] tag when it is an earlier finding), and do not ask for the approval again. "
@@ -2013,7 +2018,7 @@
                  (try (run-string! ["gh" "api" (str "repos/" repo "/compare/" base "..." head)
                                     "-H" "Accept: application/vnd.github.v3.diff"] {})
                       (catch Exception e
-                        (log! (str "review diff: pinned compare failed: " (.getMessage e)))
+                        (log! (str "review diff: pinned compare failed: " (:kind (gh-failure (ex-data e)))))
                         nil)))]
     (if pinned
       {:diff pinned :head head}

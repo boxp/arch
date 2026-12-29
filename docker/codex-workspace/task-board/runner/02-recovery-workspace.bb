@@ -382,6 +382,8 @@
                             :head :review-history
                             ;; BOXP-1141: enumerated value, class and in-gate re-runs only.
                             :review-failure-code :review-failure-class :review-reruns
+                            ;; BOXP-887: enumerated stage and kind, HTTP status and attempts only.
+                            :gate-failure-stage :gate-failure-code :gate-http-status :gate-attempts
                             ;; BOXP-1143: designated reviewer records (enumerated/structured only).
                             :reviewer :reviewers :reviewer-designation
                             ;; BOXP-1200: progress counts (numbers and enumerated values only).
@@ -393,6 +395,21 @@
   (when (= :invalid-output (:failure-kind review-gate))
     (filterv #(and (string? %) (re-matches #"H[1-9][0-9]*" %)) (:review-judgment-ids review-gate))))
 
+(defn pr-gate-unreadable-detail
+  "BOXP-887: fixed text per failure kind."
+  [{:keys [gate-failure-stage gate-failure-code gate-attempts retryable?]}]
+  (str "The PR gate could not evaluate the PR (stage=" (or gate-failure-stage "unknown")
+       ", kind=" (or gate-failure-code "unknown")
+       (when gate-attempts (str ", attempts=" gate-attempts))
+       "). This is not a finding and not a pass. "
+       (if retryable?
+         "If nothing else needs fixing, return TASK_BOARD_RESULT: continue with the same PR URL; the gate reads the PR again within the retry limit."
+         (case gate-failure-code
+           "auth" "The runner's gh login was refused. The Owner renews it, then the gate is re-run."
+           "permission" "The runner's gh login may not read this PR. The Owner checks its access, then the gate is re-run."
+           "not-found" "GitHub does not show this PR or repository. Check the PR URL, then re-run the gate."
+           "Re-run the gate after checking GitHub availability."))))
+
 (defn pr-gate-diagnostic [review-gate]
   ;; A gate's :message may contain gh stderr or review-agent text.  Keep a
   ;; useful but entirely derived diagnosis: it identifies the failing class
@@ -402,7 +419,7 @@
      :gate (some-> gate name)
      :pr-url (:url review-gate)
      :category (case gate
-                 :ci (if (= :timeout (:failure-kind review-gate)) "ci-wait-timeout" "ci-check-failure")
+                 :ci "ci-check-failure"
                  :mergeability "mergeability"
                  :conflict "merge-conflict"
                  :codex-review (case (:failure-kind review-gate)
@@ -420,11 +437,7 @@
                  :pr-gate "pr-gate-api-error"
                  "pr-gate-failure")
      :detail (case gate
-               :ci (if (= :timeout (:failure-kind review-gate))
-                     "CI wait timed out. The result is unknown. Inspect the PR checks."
-                     (str "One or more required CI checks failed. "
-                          (or (:ci-handoff review-gate) "Failed check unconfirmed.")
-                          " Inspect the PR checks."))
+               :ci "One or more required CI checks failed. Inspect the PR checks."
                :mergeability "The PR is not mergeable yet. Inspect its merge state."
                :conflict "The PR has merge conflicts. Resolve conflicts and update the PR."
                :codex-review (case (:failure-kind review-gate)
@@ -466,10 +479,15 @@
                                         "The Owner decides the next step (designate again for the current head, or withdraw the designation so the default codex review runs).")
                                    (str "Codex review command failed (" (or (:review-failure-code review-gate) "unknown") "); the gate could not evaluate and needs the Owner."))))
                :pr-url "Review was requested without a GitHub PR URL."
-               :pr-gate "PR gate evaluation failed. Re-run the gate after checking GitHub availability."
+               :pr-gate (pr-gate-unreadable-detail review-gate)
                "PR gate failed; inspect the PR and referenced run artifacts.")}
      (when-let [ids (seq (review-judgment-ids review-gate))]
        {:review-judgment-ids (vec ids)})
+     (when (= :pr-gate gate)
+       {:failure-stage (:gate-failure-stage review-gate)
+        :failure-code (:gate-failure-code review-gate)
+        :http-status (:gate-http-status review-gate)
+        :attempts (:gate-attempts review-gate)})
      (when (and (= :codex-review gate) (= :command-error (:failure-kind review-gate)))
        (cond-> {:review-failure-code (or (:review-failure-code review-gate) "unknown")}
          (:review-reruns review-gate) (assoc :review-reruns (:review-reruns review-gate))))
@@ -625,7 +643,7 @@
           (fs/create-dirs (fs/parent (gate-failure-budget-lock-path)))
           (let [file (java.io.RandomAccessFile. (str (gate-failure-budget-lock-path)) "rw")]
             (try
-              (.lock (.getChannel file))
+              (lock-channel! (.getChannel file))
               (reset! gate-failure-budget-hold {:thread t :count 1 :file file})
               (catch Throwable e
                 (.close file)
@@ -696,7 +714,7 @@
     (let [path (fs/path (root) "locks" "same-file-review-streaks.lock")]
       (fs/create-dirs (fs/parent path))
       (with-open [file (java.io.RandomAccessFile. (str path) "rw") channel (.getChannel file)]
-        (let [_lock (.lock channel)] (with-inner-lock-hold :same-file-review f))))))
+        (let [_lock (lock-channel! channel)] (with-inner-lock-hold :same-file-review f))))))
 (defn read-same-file-review-streaks []
   (read-edn-file (same-file-review-path) {:format-version 1 :streaks {}}))
 (defn write-same-file-review-streaks! [state]
@@ -2010,7 +2028,7 @@
   (str "Observation routes (観測経路):\n"
        "- Use these when the task needs logs, metrics or the history of earlier runs; observation is not required for every task.\n"
        "- Pod logs and cluster or service metrics: read them first through Grafana with the existing read-only $GRAFANA_URL and $GRAFANA_SERVICE_ACCOUNT_TOKEN: Loki (labels namespace, pod, container, app) at $GRAFANA_URL/api/datasources/proxy/uid/<loki uid>/loki/api/v1/query_range, Prometheus metrics at .../proxy/uid/<prometheus uid>/api/v1/query; list the uids with $GRAFANA_URL/api/datasources. Pass the token without putting it in argv or on disk, as the runner does: curl --variable %GRAFANA_SERVICE_ACCOUNT_TOKEN --expand-header 'Authorization: Bearer {{GRAFANA_SERVICE_ACCOUNT_TOKEN}}'; never print it or write it into files, Notes, PRs or logs.\n"
-       "- Agent run history (what an earlier Task Board or agent run did, its tool calls, errors and timing): read Langfuse through the read-only langfuse MCP tools (listObservations, getObservation). A Task Board run's session id is the ticket ID, its trace has the tag ticket:<ID> and metadata run_id; a run is exported after it ends, so the current run is not there yet, and some bodies are masked or withheld.\n"
+       "- Agent run history (what an earlier Task Board or agent run did, its tool calls, errors and timing): read Langfuse through the read-only langfuse MCP tools (listObservations, getObservation). A Task Board run's session id is the ticket ID, its trace has the tag ticket:<ID> and metadata run_id; a running run is sent while it works, usually within a minute, and replaced by its final record after it ends (metadata run_state on the root: quiet means no new log lines for an unknown reason, only owner_wait is an explicit wait for the Owner), and some bodies are masked or withheld.\n"
        "- kubectl get, describe or logs within the permissions you already have is a fallback when Grafana lacks the data (for example a Pod that only just started). Do not create or bind ServiceAccounts, tokens, Roles or RoleBindings, or widen any permission, to read logs.\n"
        "- When a route is unavailable or empty (environment variable or MCP tool missing, request refused, outside retention, not yet exported, withheld), record in Notes (or in your final report when you cannot write Notes) which route and window you tried, what was missing and what you used instead. Treat missing data as unknown, never as zero or success; if only a new permission would close the gap, return blocked for the Owner instead of adding it.\n\n"))
 

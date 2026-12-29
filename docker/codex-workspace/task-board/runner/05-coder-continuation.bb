@@ -1881,7 +1881,7 @@
     (let [path (fs/path (root) "locks" "review-findings.lock")]
       (fs/create-dirs (fs/parent path))
       (with-open [file (java.io.RandomAccessFile. (str path) "rw") channel (.getChannel file)]
-        (let [_lock (.lock channel)] (with-inner-lock-hold :review-findings f))))))
+        (let [_lock (lock-channel! channel)] (with-inner-lock-hold :review-findings f))))))
 
 (defn write-edn-atomically! [path value]
   (let [tmp (fs/path (fs/parent path) (str "." (fs/file-name path) "." (random-uuid) ".tmp"))]

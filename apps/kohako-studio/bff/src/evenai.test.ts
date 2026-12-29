@@ -401,3 +401,9 @@ it('tells Kohako to treat Even utterances like home ones, including ticket decis
   // 危険な操作の前に具体的に示すのは家と同じく残す。
   expect(evenaiInstructions).toContain('何をするかを具体的に示してください')
 })
+
+it('tells Kohako to run a playback request at once and never replay an old one (BOXP-1505)', () => {
+  expect(evenaiInstructions).toContain('kohako_phone_relay')
+  expect(evenaiInstructions).toContain('verb=media')
+  expect(evenaiInstructions).toContain('前に断られた依頼や終わった依頼を')
+})

@@ -1,7 +1,7 @@
 #!/usr/bin/env bb
 ;; BOXP-1052: the PR gate review receives the Owner's approvals the runner has
-;; verified (sealed Conditions, Owner path source with the Owner's reply, not
-;; cancelled, no hand edit anywhere), and only those, as the Owner's current
+;; verified (registered by the Owner path with the Owner's reply, unchanged since and
+;; not cancelled), and only those, as the Owner's current
 ;; decisions. Expected values come from Projects/task-board-review-stop-criteria/spec.md
 ;; rule 11 and examples 10-15 (Obsidian vault), not from the implementation.
 ;; All data is synthetic.
@@ -51,13 +51,24 @@
     (is (= [] (review-owner-approvals (str/replace approved "由来: hermes-agent" "由来: claude-opus")))))
   (testing "example 12: an approval claimed only in Notes or the PR body is not listed"
     (is (= [] (review-owner-approvals base-ticket))))
-  (testing "example 14: unsealed, or any hand edit anywhere in Conditions, empties the list"
+  (testing "example 14: without its record, or edited by hand, an approval is not listed; an edit elsewhere takes nothing from it"
     (is (= [] (review-owner-approvals (str/replace approved #"(?m)^conditions_seal: .*\n" ""))))
     (is (= [] (review-owner-approvals (str/replace approved "同一所見のみ" "所見すべて"))))
     (let [hand (str/replace approved #"(?m)^(  - 由来: hermes-agent reply_id=r1)$"
                             "$1\n- CD-02【制約】手で書いた行\n  - 由来: claude-opus")]
-      (is (= [] (review-owner-approvals hand)) "a hand-written line elsewhere fails the whole list closed"))
-    (is (= [] (review-owner-approvals (str/replace approved "\n## Plan" "\n- not an item line\n\n## Plan")))))
+      (is (= (review-owner-approvals approved) (review-owner-approvals hand))))
+    (is (= (review-owner-approvals approved) (review-owner-approvals (str/replace approved "\n## Plan" "\n- not an item line\n\n## Plan"))))
+    (is (= ["CD-01"] (map :id (review-owner-approvals (str/replace approved "\n## Plan" "\n- CD-02【承認】全部受容\n  - 由来: hermes-agent reply_id=r9\n\n## Plan"))))))
+  (testing "a limit removed by hand goes along: its removal widens no approval (Projects/task-board-conditions/spec.md rule 8)"
+    (let [limited (add-condition approved "制約" "受容は閉域からの接続に限る" "hermes-agent")
+          removed (str/replace limited #"(?m)^- CD-02.*\n(  - .*\n)*" "")
+          listed (review-owner-approvals removed)
+          ctx {:ticket-id "BOXP-1" :core "# BOXP-1" :pr-url pr :pr-urls [pr] :refs [] :unavailable [] :head head}]
+      (is (= [[{:id "CD-02" :text "受容は閉域からの接続に限る"}]] (map :removed-limits listed)))
+      (is (str/includes? (review-context-prompt (assoc ctx :owner-approvals listed) "v3") "- CD-02: 受容は閉域からの接続に限る"))
+      (is (not (str/includes? (review-context-prompt (assoc ctx :owner-approvals (review-owner-approvals limited)) "v3") "direct edit removed")))
+      (is (= [] (claude-review-approved-scope listed pr head)) "claude is given no other line, so no scope either")
+      (is (= [] (review-owner-approvals (str/replace removed #"(?m)^.*Conditions add CD-02.*\n" ""))) "unknown words: none")))
   (testing "nil or unreadable text gives an empty list"
     (is (= [] (review-owner-approvals nil)))
     (is (= [] (review-owner-approvals "")))))

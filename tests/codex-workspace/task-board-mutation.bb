@@ -152,11 +152,26 @@
            {:fn (str fname) :loc i :variant j :desc desc
             :line (first (z/position loc)) :original (first (str/split-lines (z/string loc)))}))))
 
-(defn apply-mutant [text {:keys [fn loc variant]}]
+(defn text-offset
+  "Index in text of a 1-based [row col] position."
+  [text [row col]]
+  (loop [r 1 i 0]
+    (if (= r row) (+ i (dec col)) (recur (inc r) (inc (str/index-of text "\n" i))))))
+
+(defn apply-mutant
+  "The whole file with one expression replaced. Only the target defn is rebuilt and put
+  back into the text: replacing it in the whole-file zipper took 11-20 s per mutant with
+  the babashka of CI, most of the mutation job (BOXP-1517)."
+  [text {:keys [fn loc variant]}]
   (let [d (find-defn (parse-file text) (symbol fn))
-        target (nth (body-locations d) loc)
+        original (z/string d)
+        start (text-offset text (z/position d))
+        end (+ start (count original))
+        _ (when-not (and (<= end (count text)) (= original (subs text start end)))
+            (throw (ex-info "defn text not found at its position" {:fn fn})))
+        target (nth (body-locations (parse-file original)) loc)
         [_ replacement] (nth (vec (node-mutations target)) variant)]
-    (z/root-string (z/replace target replacement))))
+    (str (subs text 0 start) (z/root-string (z/replace target replacement)) (subs text end))))
 
 ;; Coverage: one probe at the top of every target body. It writes the function name
 ;; once per process (a system property remembers it), and only when the variable is
@@ -479,6 +494,13 @@
         (assert (not= src out) (str "mutant did not change the source: " m))
         (assert (str/includes? out "(defn g [] (inc 0))") "a mutant keeps the rest of the file")
         (load-string (str "(ns tbm-self-" (gensym) ")" (str/replace out "(ns x)" "")))))
+    ;; Same text as a replacement in the whole-file zipper, wherever the defn stands (BOXP-1517).
+    (let [src (str "; 日本語\n(def x 1) " (subs src 7) "\n(def y \"(defn f [])\") ; end")]
+      (doseq [fname '[f g h] m (mutants-for src fname)]
+        (let [target (nth (body-locations (find-defn (parse-file src) fname)) (:loc m))
+              [_ replacement] (nth (vec (node-mutations target)) (:variant m))]
+          (assert (= (z/root-string (z/replace target replacement)) (apply-mutant src m))
+                  (str "mutant text differs from the whole-file replacement: " m)))))
     (let [inst (instrument src ['f 'g])]
       (assert (= 2 (count (re-seq #"TB_MUTATION_COVERAGE" inst))))
       (assert (= ['f 'g 'h] (all-defns src)))

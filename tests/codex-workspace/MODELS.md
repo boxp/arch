@@ -12,6 +12,7 @@ Obsidian vault の `Projects/lean-spec-driven-testing/standard.md`。ここに�
 | PR gate 失敗予算（ticket pool）と run 開始の予約（BOXP-673） | [gate-budget-model/](gate-budget-model/README.md) | `task-board-gate-budget-trace-test.bb` | vault `Projects/task-board-gate-budget/spec.md` |
 | Waiting レーンと待機記録の sweep（BOXP-883） | [wait-model/](wait-model/README.md) | `task-board-wait-trace-test.bb` | vault `Projects/task-board-waiting-lane/spec.md` |
 | 自動継続の進展と停滞（BOXP-1200） | [continuation-model/](continuation-model/README.md) | `task-board-continuation-trace-test.bb`（必須 CI への登録は後続） | vault `Projects/task-board-continuation-policy/spec.md` |
+| 承認の効力と Conditions の直接編集（BOXP-1497） | [conditions-model/](conditions-model/README.md) | `task-board-todos-test.bb` の `conditions-follow-the-model`（Lean の検査は必須 CI に載せていない） | vault `Projects/task-board-conditions/spec.md` |
 
 ## 進め方（新しい振る舞い・振る舞いの変更）
 
