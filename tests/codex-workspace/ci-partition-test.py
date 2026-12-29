@@ -142,6 +142,7 @@ class PartitionTest(unittest.TestCase):
             'bb tests/codex-workspace/ci-inventory-test.bb',
             'bb tests/codex-workspace/auth-gateway-test.bb',
             'bb docker/codex-workspace/task-board/test/langfuse_exporter_test.bb',
+            'bb docker/codex-workspace/task-board/test/langfuse_exporter_live_test.bb',
             'bb tests/codex-workspace/autonomy-policy-test.bb',
             'bb tests/codex-workspace/autonomy-control-test.bb',
             'bb tests/codex-workspace/vault-writer-test.bb',

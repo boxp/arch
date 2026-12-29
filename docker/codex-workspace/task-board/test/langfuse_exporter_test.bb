@@ -307,6 +307,17 @@
           (is (= 1 (count spans)))
           (is (not (str/includes? (json/generate-string spans) s-github)))
           (is (= "1" (attr-value (first spans) "langfuse.trace.metadata.coverage.dropped_guard")))))
+      (testing "the count of dropped observations can equal a short value the run names: only the count is masked (BOXP-1513)"
+        (let [safe-root (update (:root raw) :attributes (fn [items] (remove #(str/includes? (:key %) "observation.") items)))
+              good-span (assoc (first (:spans raw)) :name "kept" :attributes [])
+              {:keys [spans failed stats]}
+              (binding [lf/*redact-field* (fn [s values] (if (str/includes? s "leak ") (no-op s values) (lf/redact s values)))]
+                (lf/prepare-spans cfg {:root safe-root :spans [leaky-span good-span] :pinned-values [(lf/->WordValue "1")]}))]
+          (is (nil? failed))
+          (is (= 1 (:dropped-secret-guard stats)))
+          (is (= [(:spanId safe-root) (:spanId good-span)] (map :spanId spans)))
+          (is (= "[REDACTED:env]" (attr-value (first spans) "langfuse.trace.metadata.coverage.dropped_guard")))
+          (is (not (str/includes? (json/generate-string spans) s-github)))))
       (testing "a leaky root fails the whole run and spools nothing"
         (binding [lf/*redact-field* no-op]
           (let [state (lf/export-run! cfg (lf/load-state cfg 0) {:ticket ticket :run run-id} 0)]
@@ -1419,6 +1430,103 @@
       (is (str/includes? t "td12requestmarker"))
       (doseq [marker ["td12tooloutputmarker" "td12readmemarker" "td12nextturnmarker" "td12replymarker"]]
         (is (not (str/includes? t marker)) (str "after a known source " marker))))))
+
+;; BOXP-1500 (production 2026-12-27): a 1-3 character named value (password: 5) also blanked the version in the model name
+;; and numbers in the usage JSON. Expected values come from quota-estimate-spec 5-6.
+(def model-key "langfuse.observation.model.name")
+(def usage-key "langfuse.observation.usage_details")
+
+(defn generation-fixture [model usage body]
+  (let [span (fn [name attrs] {:traceId "t" :spanId "s" :name name :kind 1 :startTimeUnixNano "1" :endTimeUnixNano "2"
+                               :attributes (mapv (fn [[k v]] {:key k :value {:stringValue v}}) attrs)})]
+    {:root (span "root" {"langfuse.observation.input" "in"})
+     :spans [(span (str "generation:" model)
+                   {"langfuse.observation.type" "generation" model-key model usage-key usage "langfuse.observation.output" body})]}))
+
+(defn sent-generation [model usage body pins env-values]
+  (second (:spans (lf/prepare-spans (test-config "/nonexistent" :secret-values env-values)
+                                    (assoc (generation-fixture model usage body) :pinned-values pins)))))
+
+(deftest known-model-names-and-usage-survive-short-named-values
+  (doseq [[model pin] [["claude-fable-5-2" "5"] ["claude-fable-5-2" "2"] ["claude-opus-5-6" "5"] ["claude-haiku-5-5" "5"]
+                       ["gpt-6.1-terra" "1"] ["gpt-6.3-astra" "3"] ["gpt-6.2-sol" "6"] ["claude-fable-5-1" "1"]]]
+    (let [usage "{\"input\":2,\"output\":5,\"cache_read_input_tokens\":1,\"cache_creation_input_tokens\":3}"
+          span (sent-generation model usage (str "it is " pin " end") [(lf/->WordValue pin)] [])]
+      (is (some? span) (str model " passes the final guard"))
+      (is (= model (attr-value span model-key)))
+      (is (= (str "generation:" model) (:name span)))
+      (is (= usage (attr-value span usage-key)))
+      (is (= "it is [REDACTED:env] end" (attr-value span "langfuse.observation.output")) "the body stays masked")))
+  (testing "every count name the exporter writes is covered"
+    (let [usage (json/generate-string (merge (lf/claude-usage {:input_tokens 2 :output_tokens 2 :cache_read_input_tokens 2 :cache_creation_input_tokens 2})
+                                             (lf/codex-usage {:input_tokens 9 :cached_input_tokens 2 :cache_write_input_tokens 2 :output_tokens 4 :reasoning_output_tokens 2})))]
+      (is (= usage (attr-value (sent-generation "gpt-6.1-terra" usage "x" [(lf/->WordValue "2")] []) usage-key)))))
+  (testing "names without a colliding value are unchanged"
+    (is (= "claude-fable-5-2" (attr-value (sent-generation "claude-fable-5-2" "{\"input\":2}" "x" [] []) model-key)))))
+
+(deftest only-exact-known-models-and-counts-are-exempt
+  (let [five [(lf/->WordValue "5")]]
+    (doseq [[model expected] [["claude-nova-5-1" "claude-nova-[REDACTED:env]-1"]
+                              ["claude-fable-5-2 5" "claude-fable-[REDACTED:env]-2 [REDACTED:env]"]
+                              ["xclaude-fable-5-2" "xclaude-fable-[REDACTED:env]-2"]]]
+      (let [span (sent-generation model "{\"input\":2}" "x" five [])]
+        (is (= expected (attr-value span model-key)))
+        (is (= (str "generation:" expected) (:name span)))))
+    (doseq [usage ["{\"input\":\"5\"}" "{\"other\":5}" "{\"input\":5} 5"]]
+      (is (not (re-find #"(?<![0-9])5" (attr-value (sent-generation "claude-fable-5-2" usage "x" five []) usage-key))) usage))
+    (testing "a known model name in a body or another field is not exempt"
+      (is (= "claude-fable-[REDACTED:env]-2"
+             (attr-value (sent-generation "claude-fable-5-2" "{\"input\":2}" "claude-fable-5-2" five []) "langfuse.observation.output"))))))
+
+(deftest credentials-are-masked-in-model-names-and-usage
+  (testing "an environment value is masked even when it is short"
+    (let [span (sent-generation "claude-fable-5-2" "{\"input\":5}" "x" [] ["5"])]
+      (is (= "claude-fable-[REDACTED:env]-2" (attr-value span model-key)))
+      (is (= "{\"input\":[REDACTED:env]}" (attr-value span usage-key)))))
+  (testing "a longer named value is masked"
+    (is (= "claude-[REDACTED:env]-5-2" (attr-value (sent-generation "claude-fable-5-2" "{\"input\":2}" "x" ["fable"] []) model-key))))
+  (testing "a secret in place of a model name is masked"
+    (is (not (str/includes? (pr-str (sent-generation s-provider "{\"input\":2}" "x" [] [])) s-provider)))))
+
+(deftest known-models-cover-the-catalog-and-codex-routes
+  (doseq [model ["claude-fable-5-2" "claude-fable-5-1" "claude-opus-5-6" "claude-opus-5-5" "claude-sonnet-5-6" "claude-sonnet-5-5"
+                 "claude-haiku-5-5" "gpt-6.3-astra" "gpt-6.2-sol" "gpt-6.1-sol" "gpt-6.1-terra" "gpt-5.6-luna"]]
+    (is (contains? @lf/known-models model) model))
+  (is (= #{} (lf/catalog-models "/nonexistent/model-catalog.edn")) "an unreadable catalog exempts nothing more"))
+
+(deftest a-run-with-a-short-named-value-keeps-its-model-and-tokens
+  (doseq [[format pin model expected-usage]
+          [[:claude "5" "claude-fable-5-2" {"input" 2 "output" 5 "cache_read_input_tokens" 30 "cache_creation_input_tokens" 4}]
+           [:claude "2" "claude-fable-5-2" {"input" 2 "output" 5 "cache_read_input_tokens" 30 "cache_creation_input_tokens" 4}]
+           [:codex "1" "gpt-6.1-terra" {"input" 60 "input_cached_tokens" 40 "output" 29 "output_reasoning_tokens" 1}]]]
+    (let [ctx {:tid "01234567890123456789012345678901" :trace-attrs {}}
+          root (lf/mk-span ctx {:key "root" :name "task-board-run BOXP-1" :start 1 :end 2 :attrs-map {}})
+          result (str "password: " pin "\nconfigline") reply (str "it is " pin ", laterreplymarker")
+          usage {:input_tokens 2 :output_tokens 5 :cache_read_input_tokens 30 :cache_creation_input_tokens 4}
+          lines (if (= format :claude)
+                  [{:type "user" :message {:content "first request"}}
+                   {:type "assistant" :message {:id "a" :model model :usage usage
+                                                :content [{:type "tool_use" :id "t" :name "Bash" :input {:command "cat notes.txt"}}]}}
+                   {:type "user" :message {:content [{:type "tool_result" :tool_use_id "t" :content result}]}}
+                   {:type "assistant" :message {:id "b" :model model :usage usage :content [{:type "text" :text reply}]}}]
+                  [{:type "turn_context" :payload {:model model}}
+                   {:type "response_item" :payload {:type "message" :role "user" :content "first request"}}
+                   {:type "response_item" :payload {:type "function_call" :call_id "t" :name "exec" :arguments "{\"command\":\"cat notes.txt\"}"}}
+                   {:type "response_item" :payload {:type "function_call_output" :call_id "t" :output result}}
+                   {:type "response_item" :payload {:type "message" :role "assistant" :content reply}}
+                   {:type "event_msg" :payload {:type "token_count" :info {:last_token_usage {:input_tokens 100 :cached_input_tokens 40 :cache_write_input_tokens 0
+                                                                                         :output_tokens 30 :reasoning_output_tokens 1 :total_tokens 130}}}}])
+          spans ((if (= format :claude) lf/claude-spans lf/codex-spans) ctx "root" "test:" lines)
+          sent (lf/prepare-spans {:secret-values [] :max-spans 100 :max-field-bytes 65536 :max-run-bytes 10000000}
+                                 {:root root :spans spans :pinned-values (lf/pinned-values-of (cons root spans))})
+          gens (filter #(= "generation" (attr-value % "langfuse.observation.type")) (:spans sent))
+          label (str format " " pin)]
+      (is (nil? (:failed sent)) label)
+      (is (zero? (get-in sent [:stats :dropped-secret-guard])) label)
+      (is (seq gens) label)
+      (is (every? #(= model (attr-value % model-key)) gens) label)
+      (is (some #(= expected-usage (json/parse-string (attr-value % usage-key))) (filter #(attr-value % usage-key) gens)) label)
+      (is (str/includes? (pr-str (:spans sent)) "it is [REDACTED:env], laterreplymarker") label))))
 
 (let [{:keys [fail error]} (run-tests)]
   (when (pos? (+ fail error)) (System/exit 1)))

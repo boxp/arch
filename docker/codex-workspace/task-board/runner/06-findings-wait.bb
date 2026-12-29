@@ -1908,39 +1908,32 @@
           (or (nil? allowed) (contains? allowed assignee))))))
 
 (defn handoff-owner-rules
-  "H4 from Conditions: {:forbid? :narrow :unreadable?}. `引き継ぎ不可` in a
-  【制約】/【承認】/【要確認】 forbids; a 【制約】/【要確認】 `引き継ぎ先: <name>` narrows to
-  that name (any source: it can only narrow). An unreadable, hand-written or
-  rewritten line that mentions 引き継ぎ refuses (fail-closed). The Owner's
-  approved targets are `handoff-basis`."
+  "H4 from Conditions: {:forbid? :narrow :unreadable?}. `引き継ぎ不可` in any line in
+  force forbids; `引き継ぎ先: <name>` in a line that is not an approval in force narrows to
+  that name (any source, also written by hand: it can only narrow). Another line that is
+  not in item form and mentions 引き継ぎ refuses (fail-closed). A limit a direct edit
+  removed is kept to until the Owner path cancels it (Projects/task-board-conditions
+  rule 8). The Owner's approved targets are `handoff-basis`."
   [text]
   (if-not @todo-module-loaded?
     {:forbid? false :narrow [] :unreadable? (boolean (re-find #"引き継ぎ" (or text "")))}
-    (let [parse (resolve 'task-board-todos/parse-conditions)
-          problems (resolve 'task-board-todos/condition-problems)
-          seal-problems (resolve 'task-board-todos/seal-problems)
-          sealed (resolve 'task-board-todos/sealed)
-          conditions (parse text)
-          sealp (when (sealed text) (seal-problems text conditions))
-          bad (set (map #(first (str/split % #":" 2))
-                        (concat (problems conditions) sealp)))
-          ;; A sealed item removed or rewritten by hand: its sealed text is
-          ;; only a hash, so it may have been 引き継ぎ不可 / 引き継ぎ先 (codex
-          ;; review of arch#16000). Fail-closed for any such item.
-          hand-edited? (some #(re-find #":(removed|changed)-outside-commands$" %) sealp)
-          about? #(re-find #"引き継ぎ" (str (:line %) " " (:text %)))
-          live (remove #(or (contains? bad (:id %)) (#{:cancelled :invalid} (:kind %))) conditions)]
-      {:forbid? (boolean (some #(and (#{:constraint :approval :unconfirmed} (:kind %))
-                                     (re-find #"引き継ぎ不可" (:text %)))
-                               live))
-       :narrow (vec (distinct (for [c live
-                                    :when (#{:constraint :unconfirmed} (:kind c))
-                                    :let [[_ t] (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (:text c))]
-                                    :when t]
-                                t)))
-       :unreadable? (boolean (or hand-edited?
-                                 (some #(and (or (contains? bad (:id %)) (= :invalid (:kind %))) (about? %))
-                                       conditions)))})))
+    (let [in-force? (resolve 'task-board-todos/approval-in-force?)
+          words #(str (:text %) " " (str/join " " (:children %)))
+          standing (remove #(= :cancelled (:kind %)) ((resolve 'task-board-todos/parse-conditions) text))
+          lifted ((resolve 'task-board-todos/lifted-limits) text)
+          limits (concat standing (filter :text lifted))
+          target #(second (re-find #"引き継ぎ先[:：][ \t]*([A-Za-z0-9._@-]+)" (words %)))
+          forbids? #(re-find #"引き継ぎ不可" (words %))]
+      {:forbid? (boolean (some forbids? limits))
+       :narrow (vec (distinct (keep #(when-not (and (= :approval (:kind %))
+                                                    ;; An approval that was changed or removed is no limit.
+                                                    (or (in-force? text %) (not-any? #{%} standing)))
+                                       (target %))
+                                    limits)))
+       :unreadable? (boolean (or (some #(nil? (:text %)) lifted)
+                                 (some #(and (= :plain (:kind %)) (re-find #"引き継ぎ" (words %))
+                                             (not (forbids? %)) (not (target %)))
+                                       limits)))})))
 
 ;; BOXP-950 (spec 「遷移記録の一本化」 T1): one transition record per ticket
 ;; under the runner root (a worker process cannot write there) holds the start

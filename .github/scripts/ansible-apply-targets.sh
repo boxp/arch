@@ -22,6 +22,8 @@
 #                                                (nodes.yml -> every node, worker_nodes.yml -> golyat-*)
 #   ansible/group_vars/control_plane.yml      -> every shanghai-* node
 #   ansible/tests/**, *.md, molecule/**, lint -> no node
+#   ansible/requirements.yml                  -> no node (collections for image builds and ansible-lint; the
+#                                                apply job uses those bundled in the uv environment)
 #   **/__pycache__/**, *.pyc                  -> no node (Python bytecode is never Ansible content)
 #   anything else under ansible/              -> every node (shared: inventories, vars, uv.lock, ...)
 #   anything outside ansible/                 -> no node (workflow/doc edits do not change Ansible content)
@@ -184,7 +186,7 @@ nodes_for_file() {
     *) return 0 ;;
   esac
   case "$f" in
-    *.md | ansible/tests/* | ansible/.ansible-lint | ansible/roles/*/molecule/* | */__pycache__/* | *.pyc)
+    *.md | ansible/tests/* | ansible/.ansible-lint | ansible/requirements.yml | ansible/roles/*/molecule/* | */__pycache__/* | *.pyc)
       return 0
       ;;
     ansible/playbooks/*.yml | ansible/playbooks/*.yaml)

@@ -1,0 +1,110 @@
+--- a/lib/src/lib.rs
++++ b/lib/src/lib.rs
+@@ -31,10 +31,19 @@
+ impl Drop for Map { fn drop(&mut self) { unsafe { munmap(self.0, self.1); } } }
+ unsafe impl Send for Map {} // read-only
+ 
++/// Where the bytes of a model are. A Vec keeps its bytes in place when it is moved
++enum Bytes { Mapped(Map), Owned(Vec<u8>) }
++impl Bytes {
++    /// The caller must drop everything that borrows the bytes before this
++    unsafe fn bytes(&self) -> &'static [u8] {
++        match self { Bytes::Mapped(m) => unsafe { m.bytes() }, Bytes::Owned(v) => unsafe { std::slice::from_raw_parts(v.as_ptr(), v.len()) } }
++    }
++}
++
+ struct Models { yomi: chibi_yomi::model::Model<'static>, words: chibi_yomi::words::Words, tts: chibi_tts::model::Model<'static>, voice: usize, speed: f32, log: bool }
+ 
+ /// The loaded models. It holds about the size of the files in address space, most of which the OS can page out
+-pub struct Speaker { models: ManuallyDrop<Models>, files: ManuallyDrop<Vec<(Gguf<'static>, Map)>> }
++pub struct Speaker { models: ManuallyDrop<Models>, files: ManuallyDrop<Vec<(Gguf<'static>, Bytes)>> }
+ 
+ impl Drop for Speaker {
+     fn drop(&mut self) { unsafe { ManuallyDrop::drop(&mut self.models); ManuallyDrop::drop(&mut self.files) } } // the models borrow the files
+@@ -44,23 +53,40 @@
+     /// `dir` holds chibi-tts-int4.gguf, chibi-yomi-int4.gguf and words.tsv. `speed` 1.0 is normal
+     pub fn open(dir: &str, voice: &str, speed: f32) -> Result<Speaker, String> {
+         if !(0.25..=4.0).contains(&speed) { return Err("speed must be 0.25 to 4".into()) }
+-        let read = |name: &str| { let m = Map::open(&format!("{dir}/{name}"))?; Ok::<_, String>((gguf::read(unsafe { m.bytes() })?, m)) };
++        let read = |name: &str| { let m = Bytes::Mapped(Map::open(&format!("{dir}/{name}"))?); Ok::<_, String>((gguf::read(unsafe { m.bytes() })?, m)) };
+         let files = vec![read("chibi-yomi-int4.gguf")?, read("chibi-tts-int4.gguf")?];
++        let tsv = std::fs::read_to_string(format!("{dir}/words.tsv")).map_err(|e| format!("words.tsv: {e}"))?;
++        Speaker::new(files, &tsv, voice, speed)
++    }
++    fn new(files: Vec<(Gguf<'static>, Bytes)>, tsv: &str, voice: &str, speed: f32) -> Result<Speaker, String> {
+         let tts = chibi_tts::model::Model::new(&files[1].0)?;
+         let at = tts.config.voices.iter().position(|v| v == voice).ok_or_else(|| format!("voice must be one of {:?}", tts.config.voices))?;
+-        let tsv: String = std::fs::read_to_string(format!("{dir}/words.tsv")).map_err(|e| format!("words.tsv: {e}"))?.nfkc().collect();
++        let tsv: String = tsv.nfkc().collect();
+         let models = Models { yomi: chibi_yomi::model::Model::new(&files[0].0)?, words: chibi_yomi::words::Words::parse(&tsv)?, tts, voice: at, speed, log: false };
+         Ok(Speaker { models: ManuallyDrop::new(models), files: ManuallyDrop::new(files) })
+     }
++    /// The same from bytes the caller already holds, for models that must not be written to a file
++    pub fn from_bytes(tts: Vec<u8>, yomi: Vec<u8>, words: &str, voice: &str, speed: f32) -> Result<Speaker, String> {
++        if !(0.25..=4.0).contains(&speed) { return Err("speed must be 0.25 to 4".into()) }
++        let hold = |bytes: Vec<u8>| { let m = Bytes::Owned(bytes); Ok::<_, String>((gguf::read(unsafe { m.bytes() })?, m)) };
++        Speaker::new(vec![hold(yomi)?, hold(tts)?], words, voice, speed)
++    }
+     /// Writes the time each sentence took to stderr
+     pub fn log(&mut self, on: bool) { self.models.log = on }
+     /// Reads the text aloud, one sentence at a time, so the first sound comes early. `audio` gets each sentence's samples and returns false to stop.
+     /// A sentence that fails is skipped; the last error is returned after the rest was read
+-    pub fn say(&self, text: &str, mut audio: impl FnMut(&[i16]) -> bool) -> Result<(), String> {
++    pub fn say(&self, text: &str, audio: impl FnMut(&[i16]) -> bool) -> Result<(), String> { self.say_with(text, "", audio) }
++    /// `names` adds readings for this text only: a line for each, the word, a tab and its reading
++    pub fn say_with(&self, text: &str, names: &str, mut audio: impl FnMut(&[i16]) -> bool) -> Result<(), String> {
++        let mut given = chibi_yomi::words::Words::default();
++        for line in names.nfkc().collect::<String>().lines() {
++            let (word, reading) = line.split_once('\t').ok_or("a name is a word, a tab and its reading")?;
++            given.add(word, reading)?;
++        }
+         let mut result = Ok(());
+         for line in text.lines() {
+             for s in text::sentences(line) {
+-                match self.models.sentence(&s, &mut audio, 0) { Ok(true) => {} Ok(false) => return result, Err(e) => result = Err(e) }
++                match self.models.sentence(&s, &given, &mut audio, 0) { Ok(true) => {} Ok(false) => return result, Err(e) => result = Err(e) }
+             }
+         }
+         result
+@@ -68,10 +94,10 @@
+ }
+ 
+ impl Models {
+-    fn sentence(&self, s: &str, out: &mut dyn FnMut(&[i16]) -> bool, depth: usize) -> Result<bool, String> {
++    fn sentence(&self, s: &str, given: &chibi_yomi::words::Words, out: &mut dyn FnMut(&[i16]) -> bool, depth: usize) -> Result<bool, String> {
+         let t = Instant::now();
+         let s: String = s.nfkc().collect::<String>().trim().into();
+-        let (found, spans) = self.words.find(&s, &Default::default());
++        let (found, spans) = self.words.find(&s, given);
+         let c = &self.tts.config;
+         let input = match self.yomi.read(&found, &spans) {
+             Err(_) => None, // too long
+@@ -88,11 +114,11 @@
+                 }
+             }
+         };
+-        let Some((ids, stress)) = input else { return self.pieces(&s, out, depth) };
++        let Some((ids, stress)) = input else { return self.pieces(&s, given, out, depth) };
+         let read = t.elapsed();
+         let o = chibi_tts::model::Options { voice: self.voice, speed: self.speed, pitch_shift: 0.0, pitch_range: 1.0, seed: 0 };
+         let audio = match self.tts.synthesize(&ids, &stress, &o, None, None) {
+-            Err(e) if e.contains("max_frames") => return self.pieces(&s, out, depth), // over 30 seconds, as at a low speed
++            Err(e) if e.contains("max_frames") => return self.pieces(&s, given, out, depth), // over 30 seconds, as at a low speed
+             a => a?.audio,
+         };
+         let peak = audio.iter().fold(0f32, |m, v| m.max(v.abs()));
+@@ -103,12 +129,12 @@
+         Ok(out(&pcm))
+     }
+     /// A sentence that is too long, in smaller parts. A part that fails does not take the others with it
+-    fn pieces(&self, s: &str, out: &mut dyn FnMut(&[i16]) -> bool, depth: usize) -> Result<bool, String> {
++    fn pieces(&self, s: &str, given: &chibi_yomi::words::Words, out: &mut dyn FnMut(&[i16]) -> bool, depth: usize) -> Result<bool, String> {
+         let parts = text::shorter(s);
+         if depth > 10 || parts.is_empty() { return Err("cannot split the sentence".into()) }
+         let mut result = Ok(true);
+         for part in parts {
+-            match self.sentence(&part, out, depth + 1) { Ok(true) => {} Ok(false) => return Ok(false), Err(e) => result = Err(e) }
++            match self.sentence(&part, given, out, depth + 1) { Ok(true) => {} Ok(false) => return Ok(false), Err(e) => result = Err(e) }
+         }
+         result
+     }
