@@ -84,6 +84,26 @@ test('準備中に届いた返事は、最後の 1 件だけ読む', async () =>
   assert.deepEqual(t.heard, ['2 つ目。'])
 })
 
+// 仕様 5「新しい返事が来たら前の読み上げは止める」と、図の「読み上げ中 → ON: 読み終わる」。
+test('読み上げ中に、読む所の無い返事が来たら、前の音を止めて ON に戻る', async () => {
+  const t = make()
+  t.speech.toggle()
+  await settle()
+  t.hold = true
+  t.speech.reply('a', '長い話。')
+  await settle()
+  assert.equal(t.speech.phase, 'speaking')
+  t.speech.reply('b', '---')
+  await settle()
+  assert.equal(t.playing, 0)
+  assert.equal(t.speech.phase, 'ready')
+  t.hold = false
+  t.speech.reply('c', '次の話。')
+  await settle()
+  assert.deepEqual(t.heard, ['長い話。', '次の話。'])
+  assert.equal(t.speech.phase, 'ready')
+})
+
 test('Esc は今の読み上げだけを止める。次の返事は読む。重ねて鳴らさない', async () => {
   const t = make()
   t.hold = true
