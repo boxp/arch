@@ -20,13 +20,13 @@
 (deftest window-and-forecast
   (let [mk (fn [d amount] {:TimePeriod {:Start d} :Estimated false :Groups [{:Keys ["A" "123"] :Metrics {:UnblendedCost {:Amount amount}}}]})
         pages [{:ResultsByTime [(mk "2024-03-01" "1") (mk "2024-03-02" "2") (mk "2024-03-15" "3")]}]
-        forecast {:ForecastResultsByTime [{:MeanValue "4" :PredictionIntervalLowerBound "3" :PredictionIntervalUpperBound "5"}]}
+        ;; 仕様例(BOXP-1535): AWS の予測は今月の実績を含む月全体の値。予測 10・今月の累計 6 なら表示は 10（16 ではない）。
+        forecast {:ForecastResultsByTime [{:MeanValue "10" :PredictionIntervalLowerBound "9" :PredictionIntervalUpperBound "12"}]}
         x (transform (date "2024-03-16") 1710547200 "1234" pages forecast 2)]
     (is (= ["2024-03-02" "2024-03-15"] (get-in x [:daily :days])))
     (is (= [[2.0 3.0]] (get-in x [:daily :values])))
-    (is (= 10.0 (get-in x [:summary :forecast :mean])))
-    (is (= 9.0 (get-in x [:summary :forecast :lower])))
-    (is (= 11.0 (get-in x [:summary :forecast :upper])))))
+    (is (= 6.0 (get-in x [:summary :mtd_usd])))
+    (is (= {:available true :mean 10.0 :lower 9.0 :upper 12.0} (get-in x [:summary :forecast])))))
 (deftest daily-fits-4kb
   (let [services (map #(str "Amazon Example Service With A Fairly Long Name " %) (range 30))
         days (for [d (range 1 31)] {:TimePeriod {:Start (format "2024-03-%02d" d)} :Estimated true

@@ -27,7 +27,8 @@
         window-days (->> days (map #(date (get-in % [:TimePeriod :Start]))) (filter #(and (not (.isBefore % window)) (.isBefore % today))) distinct sort (mapv str))
         daily-services (vec (sort (keys daily-map)))
         common {:schema schema :snapshot_id epoch} forecast-row (first (:ForecastResultsByTime forecast))
-        f (if forecast-row {:available true :mean (round4 (+ mtd (Double/parseDouble (:MeanValue forecast-row)))) :lower (round4 (+ mtd (Double/parseDouble (:PredictionIntervalLowerBound forecast-row)))) :upper (round4 (+ mtd (Double/parseDouble (:PredictionIntervalUpperBound forecast-row))))} {:available false})]
+        ;; The MONTHLY forecast already covers the whole month including actuals so far (observed, not documented by AWS), so mtd must not be added.
+        f (if forecast-row {:available true :mean (round4 (Double/parseDouble (:MeanValue forecast-row))) :lower (round4 (Double/parseDouble (:PredictionIntervalLowerBound forecast-row))) :upper (round4 (Double/parseDouble (:PredictionIntervalUpperBound forecast-row)))} {:available false})]
     {:summary (merge common {:fetched_at epoch :data_through (str (.minusDays today 1)) :account_suffix suffix :linked_accounts (count (set (map :account rows))) :mtd_usd mtd :prev_month_total_usd (total previous) :prev_month_same_period_usd (total (filter #(.isBefore (:day %) prev-end) previous)) :estimated_current (estimated first-day today) :estimated_prev (estimated prev first-day) :forecast f :requests requests :pages (count pages)})
      :services (merge common {:services (update-vals (aggregate (map (juxt :service :amount) current)) round4)})
      ;; Matrix form keeps 14 days x 11 services well under the 4KB SSM standard limit (service names appear once).

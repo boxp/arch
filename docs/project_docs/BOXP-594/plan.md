@@ -35,7 +35,7 @@
 
 snapshot の中身（JSON、`snapshot_id` = 取得時刻 epoch 秒、全部に共通）:
 
-- summary: `schema` `snapshot_id` `fetched_at` `data_through`（今日-1日）`account_suffix` `linked_accounts`（LINKED_ACCOUNT の種類数。>1 なら組織の管理アカウントで他アカウント分も含む）`mtd_usd` `prev_month_total_usd` `prev_month_same_period_usd`（前月 1 日〜同じ日数、前月の日数で頭打ち）`estimated_current` `estimated_prev`（期間内に `Estimated=true` の日が 1 つでもあれば true、日が無ければ null）`forecast`（`available` と、今月累計＋残り予測の `mean` `lower` `upper`）`requests` `pages`。
+- summary: `schema` `snapshot_id` `fetched_at` `data_through`（今日-1日）`account_suffix` `linked_accounts`（LINKED_ACCOUNT の種類数。>1 なら組織の管理アカウントで他アカウント分も含む）`mtd_usd` `prev_month_total_usd` `prev_month_same_period_usd`（前月 1 日〜同じ日数、前月の日数で頭打ち）`estimated_current` `estimated_prev`（期間内に `Estimated=true` の日が 1 つでもあれば true、日が無ければ null）`forecast`（`available` と、AWS の予測値そのものの `mean` `lower` `upper`。予測は今月の実績を含む月全体の値なので累計は足さない、BOXP-1535）`requests` `pages`。
 - services: 今月累計のサービス別、上位 10 + `Other`。
 - daily: 直近 14 日（`days` 昇順）× 直近 14 日合計の上位 10 サービス + `Other` の行列。
 - status: `last_attempt_at` `last_success_at` `last_result`（ok/error/skipped）`error_code` `attempts`（24h 以内の試行 epoch）`requests_last`。
