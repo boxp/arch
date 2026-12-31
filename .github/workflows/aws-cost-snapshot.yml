@@ -1,10 +1,12 @@
-# BOXP-594: 1 日 1 回 Cost Explorer の集計値を取得し SSM (/lolice/aws-cost/*) に置く。
+# BOXP-594: 週 2 回 Cost Explorer の集計値を取得し SSM (/lolice/aws-cost/*) に置く。
+# 取得は 1 回ごとに課金される。毎日から週 2 回に減らした（BOXP-1540）。間隔は 3 日か 4 日で、毎回直近 14 日分を読み直すので日ごとの記録は欠けない。
+# 間隔を延ばすときは、lolice の警告 AwsCostSnapshotStale（更新が 5 日ないと知らせる）も合わせて直す。
 # arch は公開リポジトリなので、このログに金額を出さない（スクリプトは件数・成否・エラーコード名だけを出す）。
 # 1 回の Cost Explorer リクエストは最大 6（実績 5 ページ + S3 使用タイプ別 1 回。月末予測は手元で計算、BOXP-1535）、20h 以内に成功済み・24h で 3 回試行済みなら呼ばずに終わる。
 name: AWS cost snapshot
 on:
   schedule:
-    - cron: "0 23 * * *"
+    - cron: "0 23 * * 1,4" # 月・木 23:00 UTC（火・金 08:00 JST）
   workflow_dispatch: {}
 permissions: {}
 concurrency:

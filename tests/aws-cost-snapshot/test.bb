@@ -45,6 +45,17 @@
 (deftest no-forecast-request
   ;; 予測 API は呼ばない（1 回ごとに課金される）。
   (is (not (str/includes? (slurp "scripts/aws-cost-snapshot/snapshot.bb") "get-cost-forecast"))))
+(deftest schedule-spec
+  ;; 仕様(BOXP-1540): 取得は月・木 23:00 UTC の週 2 回だけ。間隔は 3 日か 4 日で、更新が 5 日ないと知らせる警告より短い。
+  (let [crons (map second (re-seq #"(?m)^\s*- cron:\s*\"([^\"]+)\"" (slurp ".github/workflows/aws-cost-snapshot.yml")))
+        [minute hour day-of-month month weekdays] (str/split (str (first crons)) #"\s+")
+        days (sort (keep parse-long (str/split (str weekdays) #",")))
+        gaps (map - (concat (rest days) (map #(+ 7 %) (take 1 days))) days)]
+    (is (= 1 (count crons)))
+    (is (= ["0" "23" "*" "*"] [minute hour day-of-month month]))
+    (is (= [1 4] days))
+    (is (= [3 4] gaps))
+    (is (every? #(< % 5) gaps))))
 (deftest daily-fits-4kb
   (let [services (map #(str "Amazon Example Service With A Fairly Long Name " %) (range 30))
         days (for [d (range 1 31)] {:TimePeriod {:Start (format "2024-03-%02d" d)} :Estimated true
