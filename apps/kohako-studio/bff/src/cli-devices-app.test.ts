@@ -34,13 +34,17 @@ function fakeHermes() {
   const runs: Run[] = [],
     settle = new Map<string, (r: { status: string; text?: string; error?: string }) => void>(),
     ask = new Map<string, (runId: string, a: unknown) => void>()
+  /** on の間は、Hermes につながらない（依頼は届く前で待つ）。stops は、届かずに終わる停止の頼みの残り。 */
+  const outage = { on: false, stops: 0 }
   const stop = vi.fn(async (runId: string) => {
+    if (outage.stops > 0) {
+      outage.stops--
+      return 'unknown' as const
+    }
     settle.get(runId.slice(4))?.({ status: 'failed', error: 'cancelled' })
     return 'ok' as const
   })
   const approve = vi.fn(async () => 'ok' as const)
-  /** on の間は、Hermes につながらない（依頼は届く前で待つ）。 */
-  const outage = { on: false }
   const hermes = {
     watch: (runId: string) => new Promise((r) => settle.set(runId.slice(4), r)),
     run: (
@@ -68,6 +72,8 @@ function fakeHermes() {
     stop,
     approve,
     done: (id: string, text: string) => settle.get(id)?.({ status: 'done', text }),
+    /** 返事の行方が分からなくなる。 */
+    lose: (id: string, error: string) => settle.get(id)?.({ status: 'unknown', error }),
     ask: (id: string) =>
       ask.get(id)?.(`run-${id}`, { description: '実行', command: 'ls /tmp', choices: ['once', 'deny'] }),
   }
@@ -90,10 +96,13 @@ async function setup(
     observe?: () => Promise<void>
     store?: string
     saved?: { value: unknown }
+    /** 起動した時から届かない、停止の頼みの数。 */
+    stops?: number
   } = {},
 ) {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {})
   const h = fakeHermes()
+  h.outage.stops = o.stops ?? 0
   const saved = o.saved ?? { value: undefined as unknown }
   const devices =
     o.devices === false
@@ -115,6 +124,7 @@ async function setup(
       sweepMs: 0,
       activityDrainMs: 0,
       cancelSettleMs: 50,
+      delivery: { baseMs: 5, maxMs: 20 },
       recover: prefix === 'kohako-web',
       ...(o.store && prefix === 'kohako-web' ? { store: o.store } : {}),
     })
@@ -654,6 +664,72 @@ it('端末の側で登録を消した時も、その端末から始まった進�
   await vi.waitFor(() => expect(s.stop).toHaveBeenCalledWith('run-dev-0001'))
 })
 
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms))
+/** 登録した端末から話し、返事が始まったところ。 */
+async function replying(o: Parameters<typeof setup>[0] = {}) {
+  const s = await setup(o)
+  const d = await s.add('IS01')
+  await s.device(d, 'POST', 'messages', s.msg('dev-0001'))
+  await vi.waitFor(() => expect(s.runs).toHaveLength(1))
+  const revoke = async () => expect((await s.home('owner', 'POST', `cli-devices/${d.id}/revoke`, {})).status).toBe(200)
+  return { ...s, revoke }
+}
+type Home = Pick<Awaited<ReturnType<typeof setup>>, 'home'>
+const settled = (s: Home, is: object) =>
+  vi.waitFor(async () => expect((await s.home('owner', 'GET', 'requests/dev-0001')).body).toMatchObject(is))
+
+it('決まり 18: 止める頼みがコハコに届かなければ、止まったと分かるまで頼み直す', async () => {
+  const s = await replying()
+  s.outage.stops = 3
+  await s.revoke()
+  await settled(s, { status: 'failed', error: 'cancelled' })
+  expect(s.stop).toHaveBeenCalledTimes(4)
+  await pause(100)
+  expect(s.stop).toHaveBeenCalledTimes(4)
+})
+
+it('決まり 18: 起き直した時の止める頼みが届かなくても、止まったと分かるまで頼み直す', async () => {
+  await withStore(async (store) => {
+    const s = await replying({ store })
+    await s.conversations.owner.flush()
+    const t = await setup({ store, saved: { value: { devices: [] } }, stops: 3 })
+    await settled(t, { status: 'failed', error: 'cancelled' })
+    await t.conversations.owner.flush()
+  })
+})
+
+it('決まり 18: 返事の行方が分からなくなっても、止める頼みが届くまで続ける', async () => {
+  for (const lostFirst of [false, true]) {
+    const s = await replying()
+    s.outage.stops = Number.POSITIVE_INFINITY
+    if (!lostFirst) await s.revoke()
+    s.lose('dev-0001', 'hermes_timeout')
+    await settled(s, { status: 'unknown' })
+    if (lostFirst) await s.revoke()
+    await pause(50)
+    s.outage.stops = 0
+    s.stop.mockClear()
+    await vi.waitFor(() => expect(s.stop).toHaveBeenCalledWith('run-dev-0001'))
+    await pause(100)
+    expect(s.stop).toHaveBeenCalledTimes(1)
+  }
+})
+
+it('決まり 18: 失効で止めた発言を、本人が家の画面からやり直したら、止め直さない', async () => {
+  const s = await replying()
+  s.outage.stops = Number.POSITIVE_INFINITY
+  await s.revoke()
+  s.lose('dev-0001', 'hermes_unreachable')
+  await settled(s, { status: 'unknown', retryable: true })
+  expect((await s.home('owner', 'POST', 'requests/dev-0001/retry', {})).status).toBe(202)
+  await vi.waitFor(() => expect(s.runs).toHaveLength(2))
+  await pause(100)
+  s.outage.stops = 0
+  await pause(100)
+  s.done('dev-0001', 'おかえり')
+  await settled(s, { status: 'done', reply: { text: 'おかえり' } })
+})
+
 it('現場を見てきてもらう文でも、QR と登録が切り替わって送り直した発言は 1 件のまま', async () => {
   const s = await setup()
   const d = await s.add('IS01')
@@ -729,6 +805,8 @@ it('大きすぎる本文は断る。記録には、端末の名前・番号・�
   await s.device(d, 'GET', 'notifications')
   await s.home('owner', 'POST', `cli-devices/${d.id}/revoke`, {})
   await s.device(d, 'GET', 'me')
+  await s.home('owner', 'POST', `cli-devices/${d.id}/revoke`, {})
+  await s.home('owner', 'POST', 'cli-devices', { name: 'ひみつ' })
   const lines = s.log.mock.calls.map((c) => c.join(' ')).filter((l) => l.startsWith('kohako_cli_device'))
   expect(lines).toEqual([
     'kohako_cli_device registered',
@@ -737,6 +815,8 @@ it('大きすぎる本文は断る。記録には、端末の名前・番号・�
     'kohako_cli_device GET notifications forbidden',
     'kohako_cli_device revoked',
     'kohako_cli_device GET me device_refused',
+    'kohako_cli_device not_revoked unknown_device',
+    'kohako_cli_device not_registered invalid',
   ])
 })
 

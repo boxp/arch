@@ -312,10 +312,11 @@ export function createApp(opts: {
     // BOXP-1198 決まり 19: Even の接続口へ返す返答の文・進行表示から、保存中の座標と一致する数値を伏せる。
     return principal === 'evenai' ? redactDeep(shown, opts.location?.owner?.fix() ?? null) : shown
   }
-  /** BOXP-1557: 登録が消えた端末から始まった、進行中の返事を止める。 */
+  /** BOXP-1557: 登録が消えた端末から始まった返事のうち、終わったと分かっていない物を止める。 */
   const stopReplies = (gone: (id: string) => boolean) => {
-    for (const e of conversations?.owner.where((e) => e.status === 'pending' && !!e.device && gone(e.device.id)) ?? [])
-      void conversations?.owner.cancel(e.requestId).catch(() => undefined)
+    const open = (e: { status: string }) => e.status === 'pending' || e.status === 'unknown'
+    for (const e of conversations?.owner.where((e) => open(e) && !!e.device && gone(e.device.id)) ?? [])
+      void conversations?.owner.halt(e.requestId).catch(() => undefined)
   }
   // 失効を保存してから返事を止めるまでの間に落ちた時のために、起動した時にも見る。
   stopReplies((id) => !opts.cliDevices?.active(id))

@@ -4241,9 +4241,13 @@ ${typed}` : text;
     const mine2 = form, { name } = device2;
     Object.assign(mine2, { busy: true, message: "消しています…" });
     void device2.remove(api2).then(({ told, erased }) => {
-      const home = told ? "この端末の登録を消しました。" : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`;
+      const kept = device2.ready;
+      const home = told ? `${kept ? "前" : "この端末"}の登録を消しました。` : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`;
       mine2.busy = false;
-      deviceGone(home + (erased ? told ? "" : "鍵は消しました。" : keyLeft()));
+      if (kept) {
+        form = null;
+        hint = `${home}ほかの kohako が登録し直したので、この端末は登録されたままです。`;
+      } else deviceGone(home + (erased ? told ? "" : "鍵は消しました。" : keyLeft()));
       onChange();
     });
   }
@@ -4257,6 +4261,7 @@ ${typed}` : text;
     } else if (key === "enter") enroll();
     else if (device2.ready)
       for (const c of text ?? "") {
+        if (form.busy) break;
         if (c === "x") twice("unenroll", "もう一度 x で、この端末の登録を消します。", unenroll);
         else confirm = null;
       }
@@ -4608,6 +4613,7 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
   let asking = null;
   let epoch = "", offset = 0;
   let expiresAt = null, problem2 = null;
+  const gone = /* @__PURE__ */ new Set();
   const onlyMine = (stat) => stat.isFile() && (uid === void 0 || stat.uid === uid && (stat.mode & 63) === 0);
   function read2() {
     problem2 = null;
@@ -4636,15 +4642,20 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
   }
   function reserve3() {
     fs.mkdirSync((0, import_node_path.dirname)(file2), { recursive: true, mode: 448 });
-    const temp = `${file2}.new`, create = () => fs.openSync(temp, "wx", 384);
-    let fd;
-    try {
+    const temp = `${file2}.new`;
+    const create = () => {
+      try {
+        return fs.openSync(temp, "wx", 384);
+      } catch (e) {
+        if (e.code !== "EEXIST") throw e;
+      }
+    };
+    let fd = create();
+    if (fd === void 0) {
+      if (Math.abs(now() - fs.statSync(temp, { throwIfNoEntry: false })?.mtimeMs) < STALE_MS) return null;
+      fs.rmSync(temp, { force: true });
       fd = create();
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
-      if (Math.abs(now() - fs.statSync(temp).mtimeMs) < STALE_MS) return null;
-      fs.rmSync(temp);
-      fd = create();
+      if (fd === void 0) return null;
     }
     const { ino } = fs.fstatSync(fd);
     const mine = () => fs.statSync(temp, { throwIfNoEntry: false })?.ino === ino;
@@ -4680,12 +4691,16 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       }
     };
   }
+  function load() {
+    const found = read2();
+    saved = found && !gone.has(found.id) ? found : null;
+    return found;
+  }
   function drop(id) {
-    const other = read2();
-    saved = other && other.id !== id ? other : null;
+    gone.add(id);
     expiresAt = null;
     try {
-      if (other?.id === id) fs.rmSync(file2, { force: true });
+      if (load()?.id === id) fs.rmSync(file2, { force: true });
     } catch {
     }
   }
@@ -4705,9 +4720,7 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
     get problem() {
       return problem2;
     },
-    load() {
-      saved = read2();
-    },
+    load,
     /** 要求 1 つ分の URL と見出し。番号は毎回新しい。 */
     sign(method, path, body = "") {
       const url = new URL(path, `${origin2}/kohako/cli-device/api/v1/`);
@@ -4760,7 +4773,7 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       if (status !== 200 && status !== 201) {
         place2.discard();
         if (renew && body.error === "unknown_device") {
-          if (saved === renew) drop(renew.id);
+          if (saved?.id === renew.id) drop(renew.id);
           return device2.enroll(api2, name);
         }
         return { ok: false, message: FAILED[body.error] ?? "登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。" };
@@ -4781,16 +4794,15 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       expiresAt = Date.parse(body.expiresAt) || null;
       return { ok: true, message: renew ? "登録の期限を延ばしました。" : "登録しました。次からは QR なしで開けます。" };
     },
-    /** この端末の側で登録を消す。told: 家が、登録を消したか、もう無いと答えた。erased: 鍵のファイルを消せた。 */
+    /**
+     * この端末の側で、今の登録を消す。told: 家が、登録を消したか、もう無いと答えた。erased: 鍵のファイルを消せた。
+     * 待つ間にほかの kohako が登録し直していたら、その登録は残る（ready のまま）。
+     */
     async remove(api2) {
-      let told = true;
-      while (saved) {
-        const { id } = saved;
-        const { status, body } = await api2.revoke(id);
-        if (status !== 200 && body.error !== "unknown_device") told = false;
-        if (saved?.id === id) drop(id);
-      }
-      return { told, erased: erased() };
+      const { id } = saved;
+      const { status, body } = await api2.revoke(id);
+      if (saved?.id === id) drop(id);
+      return { told: status === 200 || body.error === "unknown_device", erased: erased() };
     }
   };
   device2.load();

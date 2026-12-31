@@ -30,6 +30,7 @@ device	NeverLeftover	violated
 device	NeverUnsavedReturns	violated
 device	NeverRenewsGone	violated
 device	NeverStoppedReply	violated
+device	NeverOutlives	violated
 device-bad-no-recheck	NoneAfterRevoke	violated
 device-bad-stale-writes	NoRevival	violated
 device-bad-no-boot-rule	NoReplay	violated
@@ -40,3 +41,4 @@ device-bad-renew-revives	NoRevival	violated
 device-bad-forget-origin	RepliesStop	violated
 device-bad-no-sweep	RepliesStop	violated
 device-bad-begins-stopped	RepliesStop	violated
+device-bad-stop-once	RepliesStop	violated

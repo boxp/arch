@@ -131,7 +131,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
   }
   /** この端末の登録が無くなった。画面の会話を消し、理由を出して QR へ戻る。書きかけは残す。 */
   function deviceGone(reason) {
-    // 消した答えを待つ間は閉じない。登録し直すと、その登録まで消してしまう。
+    // 消した答えを待つ間は閉じない。答えはこの画面に出す。
     if (!form?.busy) form = null
     hint = ''
     // QR のログインが通っていれば、会話はそのまま続けられる。
@@ -183,9 +183,13 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     const mine = form, { name } = device
     Object.assign(mine, { busy: true, message: '消しています…' })
     void device.remove(api).then(({ told, erased }) => {
-      const home = told ? 'この端末の登録を消しました。' : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`
+      const kept = device.ready
+      const home = told ? `${kept ? '前' : 'この端末'}の登録を消しました。` : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`
       mine.busy = false
-      deviceGone(home + (erased ? (told ? '' : '鍵は消しました。') : keyLeft()))
+      if (kept) {
+        form = null
+        hint = `${home}ほかの kohako が登録し直したので、この端末は登録されたままです。`
+      } else deviceGone(home + (erased ? (told ? '' : '鍵は消しました。') : keyLeft()))
       onChange()
     })
   }
@@ -199,6 +203,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     } else if (key === 'enter') enroll()
     else if (device.ready)
       for (const c of text ?? '') {
+        if (form.busy) break
         if (c === 'x') twice('unenroll', 'もう一度 x で、この端末の登録を消します。', unenroll)
         else confirm = null
       }

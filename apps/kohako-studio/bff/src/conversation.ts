@@ -649,6 +649,26 @@ export function createConversation({
         : stopped
     },
     /**
+     * 止まったと分かるまで頼み直す（BOXP-1557: 登録が消えた端末から始まった返事）。1 回の頼みは Hermes に届かないことがある。
+     * run id を受け取れないまま終えた発言は、止める相手が分からない（分かるまで渡し直すと、そこで動き出しうる）。
+     */
+    async halt(requestId: string) {
+      const entry = entries.get(requestId)
+      if (!entry) return
+      entry.cancelRequested = true
+      // 途中で本人が同じ発言をやり直したら、そちらは止めない（やり直すと cancelRequested が消える）。
+      for (let wait = baseMs; entry.cancelRequested; wait = Math.min(wait * 2, maxMs)) {
+        const stopped =
+          entry.status === 'pending'
+            ? await conversation.cancel(requestId)
+            : entry.status === 'unknown' && entry.runId
+              ? await hermes.stop(entry.runId)
+              : 'ok'
+        if (stopped !== 'unknown') return
+        await new Promise<void>((r) => setTimeout(r, wait).unref?.())
+      }
+    },
+    /**
      * resume: 通知返信用。sessionId/idempotencyKey を固定して同じ本文なら Hermes の durable idempotency で同じ run を replay させる
      * （BFF 再起動後の再送でも二重実行しない）。runId が分かっていれば新しい run は作らず、その run の追跡だけを再開する。
      */
@@ -1266,6 +1286,8 @@ export function createConversation({
             onRun,
             undefined,
             route,
+            undefined,
+            () => !!entry.cancelRequested,
           )
           if (result.status === 'failed' && result.error === 'unknown_execution')
             result = { status: 'failed', error: 'session_paused' }

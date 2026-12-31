@@ -31,6 +31,8 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
   // 家の起動の印と、家との時刻の差。初めの要求で家が教える。
   let epoch = '', offset = 0
   let expiresAt = null, problem = null
+  /** やめた登録の番号。鍵のファイルを消せなくても、二度と使わない。 */
+  const gone = new Set()
 
   // Windows は権限の数字が無いので、利用者ごとのフォルダの決まりに任せる。
   const onlyMine = (stat) => stat.isFile() && (uid === undefined || (stat.uid === uid && (stat.mode & 0o077) === 0))
@@ -68,15 +70,20 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
    */
   function reserve() {
     fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    const temp = `${file}.new`, create = () => fs.openSync(temp, 'wx', 0o600)
-    let fd
-    try {
+    const temp = `${file}.new`
+    const create = () => {
+      try {
+        return fs.openSync(temp, 'wx', 0o600)
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw e
+      }
+    }
+    let fd = create()
+    if (fd === undefined) {
+      if (Math.abs(now() - fs.statSync(temp, { throwIfNoEntry: false })?.mtimeMs) < STALE_MS) return null
+      fs.rmSync(temp, { force: true })
       fd = create()
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e
-      if (Math.abs(now() - fs.statSync(temp).mtimeMs) < STALE_MS) return null
-      fs.rmSync(temp)
-      fd = create()
+      if (fd === undefined) return null
     }
     const { ino } = fs.fstatSync(fd)
     /** 古い書きかけとみなされて、ほかの kohako の物に替わっていないか。閉じる前に見る。 */
@@ -115,13 +122,17 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     }
   }
 
+  function load() {
+    const found = read()
+    saved = found && !gone.has(found.id) ? found : null
+    return found
+  }
   /** この登録をやめる。ほかの kohako が登録し直していたら、その鍵は消さずに替える。 */
   function drop(id) {
-    const other = read()
-    saved = other && other.id !== id ? other : null
+    gone.add(id)
     expiresAt = null
     try {
-      if (other?.id === id) fs.rmSync(file, { force: true })
+      if (load()?.id === id) fs.rmSync(file, { force: true })
     } catch {
       // 消せなくても、この登録はもう使わない。残ったことは erased() で伝える。
     }
@@ -143,9 +154,7 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     get problem() {
       return problem
     },
-    load() {
-      saved = read()
-    },
+    load,
     /** 要求 1 つ分の URL と見出し。番号は毎回新しい。 */
     sign(method, path, body = '') {
       const url = new URL(path, `${origin}/kohako/cli-device/api/v1/`)
@@ -200,7 +209,7 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
         place.discard()
         if (renew && body.error === 'unknown_device') {
           // もう失効していた。同じ鍵を登録し直すと、抜き取られた写しも生き返るので、鍵から作り直す。
-          if (saved === renew) drop(renew.id)
+          if (saved?.id === renew.id) drop(renew.id)
           return device.enroll(api, name)
         }
         return { ok: false, message: FAILED[body.error] ?? '登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。' }
@@ -222,18 +231,17 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       expiresAt = Date.parse(body.expiresAt) || null
       return { ok: true, message: renew ? '登録の期限を延ばしました。' : '登録しました。次からは QR なしで開けます。' }
     },
-    /** この端末の側で登録を消す。told: 家が、登録を消したか、もう無いと答えた。erased: 鍵のファイルを消せた。 */
+    /**
+     * この端末の側で、今の登録を消す。told: 家が、登録を消したか、もう無いと答えた。erased: 鍵のファイルを消せた。
+     * 待つ間にほかの kohako が登録し直していたら、その登録は残る（ready のまま）。
+     */
     async remove(api) {
-      let told = true
-      while (saved) {
-        const { id } = saved
-        const { status, body } = await api.revoke(id)
-        // 断られただけでは、家が失効を保存できていないことがある。家がこの機能を止めている時の 404 も同じ。
-        if (status !== 200 && body.error !== 'unknown_device') told = false
-        // 待つ間に、ほかの要求への答えで手放していることがある。
-        if (saved?.id === id) drop(id)
-      }
-      return { told, erased: erased() }
+      const { id } = saved
+      const { status, body } = await api.revoke(id)
+      // 待つ間に、ほかの要求への答えで手放していることがある。
+      if (saved?.id === id) drop(id)
+      // 断られただけでは、家が失効を保存できていないことがある。家がこの機能を止めている時の 404 も同じ。
+      return { told: status === 200 || body.error === 'unknown_device', erased: erased() }
     },
   }
   device.load()

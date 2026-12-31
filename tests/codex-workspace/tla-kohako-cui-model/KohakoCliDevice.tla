@@ -7,13 +7,15 @@
 (* る）と、少し後の Submit（会話へ入れる直前に登録だけをもう一度見る）。   *)
 (* 会話へ入れた発言は、さらに後の Begin でコハコ（Hermes）に渡る。         *)
 (* 失効は、メモリで断る (blocked) → 保存 (stopping) → その端末から始まった *)
-(* 返事（渡す前の発言を含む）を止めて「失効しました」(acked) の順。        *)
-(* 家はいつでも落ちて、保存した登録簿だけから起き直し、登録の無い端末の    *)
-(* 返事が続いていれば止める。                                              *)
+(* 発言を渡さないようにし、続いている返事に止める頼みを出して (halting)     *)
+(* 「失効しました」(acked) の順。頼みは届かないことがあり、止まるまで出し  *)
+(* 直す。家はいつでも落ちて、保存した登録簿だけから起き直し、登録の無い    *)
+(* 端末の返事が続いていれば止める頼みを出す。                              *)
 (*                                                                         *)
 (* 省くもの: 署名の計算、時刻のずれの幅（再起動より前に署名した要求を断る  *)
 (* ことだけを boot の回数で表す）、入口（Cloudflare Access）の中身、台数の *)
-(* 上限、返事が終わること（続いている間だけが問題になる）、端末の側で登録  *)
+(* 上限、返事がひとりでに終わること（続いている間だけが問題になる）、渡し  *)
+(* た応答が途中で切れて、動き出したか分からない発言、端末の側で登録        *)
 (* を消す操作（家の側の順序は失効と同じ）、CLI の画面（登録を失う前に聞い  *)
 (* た答えが後から届く順序は試験で見る）、失効・取り消しの後に遅れて届いた  *)
 (* 登録の要求（家は新しい番号で登録するので、端末の持つ番号は生き返らない。*)
@@ -33,7 +35,8 @@ CONSTANTS
     RenewRevives,  \* 壊した版: 延長の要求が来た時に、失効した鍵でも登録する
     ForgetOrigin,  \* 壊した版: 再起動すると、返事がどの端末から始まったかを忘れる
     NoSweep,       \* 壊した版: 起動した時に、登録の無い端末の返事を見直さない
-    BeginsStopped  \* 壊した版: 止めた時にまだ渡していなかった発言を、後から渡す
+    BeginsStopped, \* 壊した版: 止めた時にまだ渡していなかった発言を、後から渡す
+    StopOnce       \* 壊した版: 止める頼みが届かなくても、頼み直さない
 
 Other == 0         \* 先に登録してある別の端末。失効しない
 Keys == 1..2       \* この端末が作る鍵（登録のたびに新しい番号）
@@ -50,6 +53,7 @@ VARIABLES
     stopping,      \* 失効を保存できて、返事を止める前
     waiting,       \* 会話に入ったが、まだコハコに渡していない発言
     replies,       \* 続いている返事（それを始めた発言の番号）
+    halting,       \* そのうち、止める頼みを出している物
     unknown,       \* ForgetOrigin の時だけ: どの端末から始まったか分からなくなった返事
     renew,         \* 期限を延ばす要求（0 はまだ、鍵の番号は家へ向かう途中、3 は済み）
     snaps,         \* StaleWrites の時だけ: 書きかけの控え
@@ -58,7 +62,7 @@ VARIABLES
 
 cliVars == <<cli, memKey, file, nextKey, crashed, undoLost>>
 netVars == <<asks, answered, reqs, copies>>
-talkVars == <<stopping, waiting, replies, unknown, renew>>
+talkVars == <<stopping, waiting, replies, halting, unknown, renew>>
 regVars == <<mem, disk, revoking, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked>>
 homeVars == <<regVars, talkVars>>
 vars == <<cliVars, netVars, homeVars, faults>>
@@ -72,7 +76,7 @@ TypeOK ==
     /\ mem \in [{Other} \cup Keys -> {"none", "active", "blocked"}]
     /\ disk \subseteq ({Other} \cup Keys)
     /\ copies \in 0..MaxCopies /\ faults \in 0..MaxFaults /\ boot \in 0..1
-    /\ stopping \subseteq Keys /\ waiting \subseteq Ids /\ replies \subseteq Ids /\ unknown \subseteq Ids /\ renew \in 0..3
+    /\ stopping \subseteq Keys /\ waiting \subseteq Ids /\ replies \subseteq Ids /\ halting \subseteq replies /\ unknown \subseteq Ids /\ renew \in 0..3
 
 Init ==
     /\ cli = "qr" /\ memKey = 0 /\ file = 0 /\ nextKey = 1 /\ crashed = FALSE /\ undoLost = FALSE
@@ -81,7 +85,7 @@ Init ==
     /\ mem = [k \in {Other} \cup Keys |-> IF k = Other THEN "active" ELSE "none"]
     /\ disk = {Other} /\ revoking = {} /\ snaps = {} /\ seen = {} /\ handling = {} /\ boot = 0
     /\ acked = {} /\ expired = {} /\ runs = [i \in Ids |-> 0] /\ late = FALSE /\ everBlocked = {}
-    /\ faults = 0 /\ stopping = {} /\ waiting = {} /\ replies = {} /\ unknown = {} /\ renew = 0
+    /\ faults = 0 /\ stopping = {} /\ waiting = {} /\ replies = {} /\ halting = {} /\ unknown = {} /\ renew = 0
 
 Fault == faults < MaxFaults /\ faults' = faults + 1
 
@@ -147,7 +151,7 @@ PollEdge ==
 \* 期限を延ばす（QR のログインが通っている間）。要求が届くまでの間も、失効は別に進む。
 AskRenew ==
     /\ cli = "in" /\ renew = 0 /\ renew' = file
-    /\ UNCHANGED <<cliVars, netVars, regVars, stopping, waiting, replies, unknown, faults>>
+    /\ UNCHANGED <<cliVars, netVars, regVars, stopping, waiting, replies, halting, unknown, faults>>
 
 ----------------------------------------------------------------------------
 \* 家
@@ -167,7 +171,7 @@ RenewLands ==
     /\ IF RenewRevives /\ ~Active(renew)
          THEN mem' = [mem EXCEPT ![renew] = "active"] /\ disk' = disk \cup {renew}
          ELSE UNCHANGED <<mem, disk>>
-    /\ UNCHANGED <<cliVars, netVars, revoking, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked, stopping, waiting, replies, unknown, faults>>
+    /\ UNCHANGED <<cliVars, netVars, revoking, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked, stopping, waiting, replies, halting, unknown, faults>>
 
 \* 発言が届く。送った本人からでも、写しの送り直しでも同じ。
 Arrive(i) ==
@@ -183,12 +187,12 @@ Submit(i) ==
          IF NoRecheck \/ Active(k)
            THEN runs' = [runs EXCEPT ![i] = @ + 1] /\ late' = (late \/ k \in acked \cup expired) /\ waiting' = waiting \cup {i}
            ELSE UNCHANGED <<runs, late, waiting>>
-    /\ UNCHANGED <<cliVars, netVars, mem, disk, revoking, snaps, seen, boot, acked, expired, everBlocked, stopping, replies, unknown, renew, faults>>
+    /\ UNCHANGED <<cliVars, netVars, mem, disk, revoking, snaps, seen, boot, acked, expired, everBlocked, stopping, replies, halting, unknown, renew, faults>>
 
 \* 前の返事や Hermes の用意を待った後で、コハコに渡す。
 Begin(i) ==
     /\ i \in waiting /\ waiting' = waiting \ {i} /\ replies' = replies \cup {i}
-    /\ UNCHANGED <<cliVars, netVars, regVars, stopping, unknown, renew, faults>>
+    /\ UNCHANGED <<cliVars, netVars, regVars, stopping, halting, unknown, renew, faults>>
 
 Revoke(k) ==
     /\ mem[k] # "none" /\ k \notin revoking /\ k \notin expired
@@ -199,14 +203,21 @@ Revoke(k) ==
 Save ==
     /\ revoking # {} /\ disk' = Saved(mem) /\ stopping' = stopping \cup revoking /\ revoking' = {}
     /\ mem' = [k \in DOMAIN mem |-> IF k \in revoking THEN "none" ELSE mem[k]]
-    /\ UNCHANGED <<cliVars, netVars, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked, waiting, replies, unknown, renew, faults>>
+    /\ UNCHANGED <<cliVars, netVars, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked, waiting, replies, halting, unknown, renew, faults>>
 
-\* 保存できたら、その端末から始まった返事を止めて（渡す前の発言は渡さずに終えて）「失効しました」と答える。
+\* 保存できたら、渡す前の発言は渡さずに終え、続いている返事に止める頼みを出して「失効しました」と答える。
 StopAndAck ==
     /\ stopping # {} /\ stopping' = {} /\ acked' = acked \cup stopping
-    /\ replies' = {i \in replies : reqs[i].key \notin stopping}
+    /\ halting' = halting \cup {i \in replies : reqs[i].key \in stopping}
     /\ waiting' = {i \in waiting : BeginsStopped \/ reqs[i].key \notin stopping}
-    /\ UNCHANGED <<cliVars, netVars, mem, disk, revoking, snaps, seen, handling, boot, expired, runs, late, everBlocked, unknown, renew, faults>>
+    /\ UNCHANGED <<cliVars, netVars, mem, disk, revoking, snaps, seen, handling, boot, expired, runs, late, everBlocked, replies, unknown, renew, faults>>
+
+\* 止める頼みが届く。届かなければ、止まるまで頼み直す。
+Halt(i) ==
+    /\ i \in halting
+    /\ \/ halting' = halting \ {i} /\ replies' = replies \ {i} /\ UNCHANGED faults
+       \/ Fault /\ halting' = (IF StopOnce THEN halting \ {i} ELSE halting) /\ UNCHANGED replies
+    /\ UNCHANGED <<cliVars, netVars, regVars, stopping, waiting, unknown, renew>>
 
 \* 保存に失敗。「失効しました」とは答えない。メモリでは断り続け、一覧には残るので押し直せる。
 SaveFails ==
@@ -232,18 +243,19 @@ Restart ==
     /\ boot = 0 /\ boot' = 1 /\ seen' = {} /\ handling' = {} /\ revoking' = {} /\ snaps' = {}
     /\ mem' = [k \in DOMAIN mem |-> IF k \in disk THEN "active" ELSE "none"]
     /\ stopping' = {} /\ waiting' = {} \* 渡したか分からない発言は、起き直した後に渡さない（BOXP-811）
-    /\ LET left == {i \in replies : NoSweep \/ reqs[i].key \in disk} IN
-         IF ForgetOrigin THEN unknown' = replies /\ replies' = {} ELSE replies' = left /\ UNCHANGED unknown
+    /\ IF ForgetOrigin
+         THEN unknown' = replies /\ replies' = {} /\ halting' = {}
+         ELSE halting' = {i \in replies : ~NoSweep /\ reqs[i].key \notin disk} /\ UNCHANGED <<replies, unknown>>
     /\ UNCHANGED <<cliVars, netVars, disk, acked, expired, runs, late, everBlocked, renew, faults>>
 
 Next ==
     \/ Ask \/ AskAgain \/ GotAnswer \/ WriteFile \/ WriteFails \/ Undo \/ Crash
     \/ Poll \/ PollEdge \/ AskRenew \/ RenewLands \/ Save \/ StopAndAck \/ SaveFails \/ Touch \/ Restart
-    \/ \E i \in Ids : Send(i) \/ Arrive(i) \/ Submit(i) \/ Begin(i)
+    \/ \E i \in Ids : Send(i) \/ Arrive(i) \/ Submit(i) \/ Begin(i) \/ Halt(i)
     \/ \E k \in Keys : Register(k) \/ Revoke(k) \/ Expire(k)
     \/ \E s \in snaps : TouchLands(s)
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Poll)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Poll) /\ \A i \in Ids : WF_vars(Halt(i))
 
 ----------------------------------------------------------------------------
 \* 性質
@@ -260,8 +272,9 @@ OthersKept == mem[Other] = "active" /\ Other \in disk
 \* 署名した発言 1 つが会話に入るのは 1 回まで（家の再起動をまたいだ送り直しを含む）。
 NoReplay == \A i \in Ids : runs[i] <= 1
 
-\* 登録が消えた端末から始まった返事は、止める直前の間を除いて、続いていないし、新しく始まりもしない（家がどこで落ちても）。
-RepliesStop == \A i \in replies \cup unknown : mem[reqs[i].key] # "none" \/ reqs[i].key \in stopping
+\* 登録が消えた端末から始まった返事が続いているのは、止める直前か、止める頼みを出している間だけ（家がどこで落ちても）。
+\* 受け付けただけの発言が、後から新しく始まることも無い。
+RepliesStop == \A i \in replies \cup unknown : mem[reqs[i].key] # "none" \/ reqs[i].key \in stopping \/ i \in halting
 
 \* 誰も鍵を持たない登録が残るのは、CLI が落ちた・取り消しが届かない・「失効しました」の前に家が落ちた時だけ。
 \* 最後の場合は一覧に残っているので、もう一度失効する。
@@ -274,8 +287,10 @@ Safety == NoneAfterRevoke /\ NoRevival /\ OthersKept /\ NoReplay /\ RepliesStop 
 \* 使える登録の鍵を、CLI が消すことは無い。
 NoNeedlessErase == [][file # 0 /\ file' = 0 => ~Active(file)]_vars
 
-\* 失効・期限切れの鍵は、いつか消える（QR に戻る）。
-Settles == \A k \in Keys : (file = k /\ k \in acked \cup expired) ~> (file # k)
+\* 失効・期限切れの鍵は、いつか消える（QR に戻る）。止める頼みを出した返事は、いつか止まる。
+Settles ==
+    /\ \A k \in Keys : (file = k /\ k \in acked \cup expired) ~> (file # k)
+    /\ \A i \in Ids : i \in halting ~> i \notin replies
 
 \* 到達の確認（違反 = その状況が起きうる）。
 NeverRefusedLate == \A i \in handling : Active(reqs[i].key)
@@ -283,4 +298,5 @@ NeverLeftover == \A k \in Keys : Active(k) => k \in Kept
 NeverUnsavedReturns == \A k \in everBlocked : mem[k] # "active"
 NeverRenewsGone == renew \in Keys => Active(renew)
 NeverStoppedReply == boot = 0 => \A i \in Ids : runs[i] > 0 => i \in waiting \cup replies
+NeverOutlives == \A i \in halting : reqs[i].key \notin acked
 =============================================================================

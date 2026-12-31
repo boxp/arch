@@ -548,6 +548,26 @@ test('決まり 3: 登録の途中で落ちた kohako の書きかけは、し�
   assert.ok([...t.home.devices.keys()].includes(t.saved().id))
 })
 
+test('決まり 3: もう片方が書き終えたところ・取り直したところに当たっても、違う理由を出さない', async () => {
+  for (const [taken, says] of [
+    [1, /登録しました/],
+    [2, /ほかの kohako が登録の途中です/],
+  ]) {
+    const t = deviceSetup()
+    let left = taken
+    const openSync = (path, flags, mode) => {
+      if (flags === 'wx' && left-- > 0) throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
+      return nodeFs.openSync(path, flags, mode)
+    }
+    const cli = t.open({ fs: { ...nodeFs, openSync } })
+    await cli.qr()
+    await cli.enroll('IS01')
+    assert.match(cli.screen(), says)
+    assert.equal(t.home.devices.size, taken === 1 ? 1 : 0)
+    assert.equal(existsSync(t.file), taken === 1)
+  }
+})
+
 test('決まり 6: 自分だけが読める形で置けない場所では、家に頼まずにやめる', async () => {
   const t = deviceSetup()
   // 権限を持てないファイルシステム（FAT など）では、0600 で作っても 0777 に見える。
@@ -990,6 +1010,17 @@ test('決まり 21: ^G → x を 2 回で、家の登録も鍵も消えて QR �
   assert.ok(!existsSync(t.file))
 })
 
+test('決まり 21: x を押しっぱなしにして何文字もまとめて届いても、消すのは 1 回で「消しました」と出る', async () => {
+  const t = await enrolled(), { id } = t.saved()
+  const cli = t.open()
+  await cli.settle()
+  cli.type('\x07xxxxxx')
+  await until(() => cli.login.state.phase === 'waiting')
+  await cli.settle()
+  assert.match(cli.screen(), /この端末の登録を消しました/)
+  assert.deepEqual(t.home.log.filter((r) => r.route.endsWith('/revoke')).map((r) => r.route), [`cli-devices/${id}/revoke`])
+})
+
 test('決まり 21: QR でログインしている間に登録を消しても、会話はそのまま続く', async () => {
   const t = await enrolled()
   t.first.type('hello\r')
@@ -1044,6 +1075,60 @@ test('決まり 21: 消している間に別の要求が先に断られても、
   await cli.settle()
   assert.match(cli.screen(), /この端末の登録を消しました/)
   assert.doesNotMatch(cli.screen(), /失効してください/)
+})
+
+test('決まり 21: 消した答えを待つ間に、同じ端末のほかの kohako が登録し直しても、その登録は消さない', async () => {
+  const t = await enrolled(), { id } = t.saved()
+  const cli = t.open()
+  await cli.settle()
+  const release = t.home.hold(`cli-devices/${id}`)
+  cli.type('\x07xx')
+  await cli.settle()
+  const other = t.open()
+  await other.qr()
+  await other.enroll('IS01')
+  const fresh = t.saved()
+  assert.notEqual(fresh.id, id)
+  release()
+  await cli.settle()
+  assert.deepEqual(t.saved(), fresh)
+  assert.deepEqual([...t.home.devices.keys()], [fresh.id])
+  assert.match(cli.screen(), /前の登録を消しました[^]*登録されたままです/)
+  await cli.app.refresh()
+  assert.equal(cli.login.state.phase, 'out')
+  assert.match(cli.screen(), /待機中/)
+})
+
+test('決まり 19: 消せなかった前の鍵は二度と使わず、登録し直しは新しい鍵で 1 回だけ頼む', async () => {
+  for (const refusedFirst of [false, true]) {
+    const t = await enrolled(), old = t.saved()
+    const rmSync = (path, how) => {
+      if (path === t.file) throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+      return nodeFs.rmSync(path, how)
+    }
+    const cli = t.open({ fs: { ...nodeFs, rmSync } })
+    await cli.qr()
+    t.home.devices.clear()
+    if (refusedFirst) {
+      cli.login.cancel()
+      t.tick(DAY)
+      await cli.app.refresh()
+      await cli.qr()
+      cli.type('\x07')
+      assert.match(cli.screen(), /Enter 登録/)
+      cli.type('\x07')
+    }
+    let asked = 0
+    t.home.before = (method, route) => {
+      // 終わらない頼み直しなら、ここで切る。
+      if (method === 'POST' && route === 'cli-devices' && ++asked > 5) t.home.down = true
+    }
+    await cli.enroll()
+    assert.match(cli.screen(), /登録しました/)
+    assert.equal(asked, refusedFirst ? 1 : 2)
+    assert.notEqual(t.saved().key, old.key)
+    assert.deepEqual([...t.home.devices.keys()], [t.saved().id])
+  }
 })
 
 test('決まり 21: 消した答えを待つ間に QR を通して登録し直しても、新しい登録は一緒に消えない', async () => {

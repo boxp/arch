@@ -134,8 +134,8 @@ export async function handleCliDevices(
   if (!body) return json(413, { error: 'too_large' })
   if (one) {
     const r = await devices.revoke(one[1])
-    if (r.status !== 200) return json(r.status, { error: r.error })
-    console.log('kohako_cli_device revoked')
+    console.log(`kohako_cli_device ${'error' in r ? `not_revoked ${r.error}` : 'revoked'}`)
+    if ('error' in r) return json(r.status, { error: r.error })
     opts.stop(one[1])
     return json(200, { status: 'ok' })
   }
@@ -146,9 +146,11 @@ export async function handleCliDevices(
     return json(400, { error: 'invalid' })
   }
   const r = await devices.register(x)
+  console.log(
+    `kohako_cli_device ${'error' in r ? `not_registered ${r.error}` : r.status === 201 ? 'registered' : 'renewed'}`,
+  )
   if ('error' in r) return json(r.status, { error: r.error })
   if (r.status === 201) {
-    console.log('kohako_cli_device registered')
     // 知らせに失敗しても登録は成っている。一覧には必ず出る。
     await opts.notify(r.device).catch(() => console.warn('kohako_cli_device notice_failed'))
   }
