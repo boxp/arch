@@ -101,6 +101,7 @@
 - 各terraformディレクトリは独自の状態で独立して管理
 - 正しいツールバージョンを確保するために`aqua install`を使用
 - ポリシー検証は自動実行されますが、conftestでローカルテスト可能
+- Cloudflare トンネルの token が変わる PR（tunnel secret の `random_password` の `keepers` を変える、トンネルを作り直す）は、先に lolice で、その token を読む ExternalSecret を `refreshInterval: 1m` に戻して同期を確かめてからマージする。ふだんは `10m` なので、戻さずに apply すると、新しい token が届くまで最大 10 分、切れた接続をつなぎ直せない。終わったら `10m` へ戻す。手順は vault `Projects/lolice-cloudflared-separation/spec.md` の「token を変える手順」（BOXP-1538）
 
 ### 新しいインフラストラクチャーの追加
 1. 開始点として`templates/`ディレクトリのテンプレートを使用

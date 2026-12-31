@@ -22,6 +22,8 @@ provider `cloudflare/cloudflare` 5.29.0 の `cloudflare_zero_trust_tunnel_cloudf
 
 前提（公開出力の保護）: tunnel の in-place 更新では plan に computed の `connections`（コネクタの接続元 IP・接続時刻）が出る。このリポジトリは公開なので、先に boxp/arch#16114（plan 前の `::add-mask::` と tfcmt の `TFCMT_MASKS`）をマージし、それ以降に tunnel の変更を PR に入れる。CI 定義と terraform を同じ PR で変えると plan が止まるため、別 PR にする。
 
+**次に交換するときは、先に lolice の対象 ExternalSecret を `refreshInterval: 1m` に戻す。** 手順 4 の「1h 更新」はこの計画を書いた時点の値で、BOXP-1538 からふだんは 10 分。戻して同期を確かめるまで、このリポジトリの PR をマージしない。終わったら 10 分へ戻す。手順は vault `Projects/lolice-cloudflared-separation/spec.md` の「token を変える手順」。
+
 PR は 1 target ずつ。各回の確認:
 
 - PR の plan: `random_password` replace、tunnel `update in-place`、SSM `update in-place`、tunnel の replace がないこと。
