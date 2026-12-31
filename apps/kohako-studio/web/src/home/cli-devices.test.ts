@@ -138,8 +138,22 @@ describe('設定の「登録した端末」', () => {
       await t.devices.refresh()
       await t.press(0)
       expect(t.root.hidden).toBe(false)
-      expect(t.message()).toBe('「IS01」を失効できませんでした。もう一度押してください。')
+      expect(t.message()).toBe('「IS01」を失効できませんでした。一覧を読めませんでした。設定を開き直してください。')
     }
+  })
+
+  it('失効はできたが一覧を読み直せない時は、両方を出す（ほかの端末が無くなったように見せない）', async () => {
+    let read = ok(IS01, PC) as Answer
+    const t = setup({
+      list: () => read,
+      revoke: () => {
+        read = { status: 0, data: null }
+        return { status: 200, data: { status: 'ok' } }
+      },
+    })
+    await t.devices.refresh()
+    await t.press(0)
+    expect(t.message()).toBe('「IS01」を失効しました。一覧を読めませんでした。設定を開き直してください。')
   })
 
   it('1 台も無い時は、登録の仕方を出す', async () => {

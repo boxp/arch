@@ -13,7 +13,7 @@ export const MAX_DEVICES = 5
 /** 登録（延長）からの期限と、使わないと切れるまでの長さ。 */
 export const TTL_MS = 90 * DAY
 export const IDLE_MS = 30 * DAY
-/** 「最後に使った時刻」を保存し直す間隔。 */
+/** 続けて使う間に「最後に使った時刻」を保存し直す間隔。 */
 const TOUCH_MS = 3600_000
 const ID = /^[0-9a-f]{16}$/
 
@@ -209,9 +209,11 @@ export async function createCliDevices(opts: {
       if (Math.abs(t - Number(time)) > SKEW_MS || !nonce.startsWith(`${epoch}.`) || nonces.has(nonce))
         return { ok: false, error: 'stale', now: t, epoch }
       nonces.set(nonce, t)
+      // 久しぶりに使った時はすぐに保存する（次の通信が無いまま家が落ちても、使わずに切れたことにしない）。
+      const due = Math.max(t - savedAt, t - (d.usedAt ?? 0)) >= TOUCH_MS
       d.usedAt = t
       dirty = true
-      if (t - savedAt >= TOUCH_MS) void mutate(() => save())
+      if (due) void mutate(() => save())
       return { ok: true, device: view(d) }
     },
     /** 書きかけと、まだ保存していない「最後に使った時刻」を書き終える。 */

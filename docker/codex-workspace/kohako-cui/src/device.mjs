@@ -137,7 +137,14 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       // 消せなくても、この登録はもう使わない。残ったことは erased() で伝える。
     }
   }
-  const erased = () => !fs.existsSync(file)
+  /** 鍵のファイルが無いと確かめられたか。置き場所を見られない時は、残っているかもしれないので false。 */
+  const erased = () => {
+    try {
+      return !fs.lstatSync(file, { throwIfNoEntry: false })
+    } catch {
+      return false
+    }
+  }
 
   const device = {
     file,

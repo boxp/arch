@@ -4690,7 +4690,13 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
     } catch {
     }
   }
-  const erased = () => !fs.existsSync(file2);
+  const erased = () => {
+    try {
+      return !fs.lstatSync(file2, { throwIfNoEntry: false });
+    } catch {
+      return false;
+    }
+  };
   const device2 = {
     file: file2,
     get ready() {

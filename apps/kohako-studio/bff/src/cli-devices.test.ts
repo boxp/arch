@@ -2,7 +2,7 @@
 // 決まりと例、並びの性質は tests/codex-workspace/tla-kohako-cui-model/KohakoCliDevice.tla から取る（実装を読んで写さない）。
 import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createCliDevices } from './cli-devices.js'
 import { signedText } from './phone-relay.js'
 
@@ -130,6 +130,16 @@ describe('登録', () => {
     await s.devices.revoke(first.id)
     expect((await s.add('IS01')).name).toBe('IS01')
     expect(new Set(names()).size).toBe(3)
+  })
+  it('決まり 20: 久しぶりに使った記録は、その後に通信が無いまま家が落ちても残る', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    s.clock.t += 29 * DAY
+    const again = await s.restart()
+    expect(again.use(d)).toBe('ok')
+    await vi.waitFor(() => expect(JSON.stringify(s.store.value)).toContain(`"usedAt":${s.clock.t}`))
+    s.clock.t += 2 * DAY
+    expect((await s.restart()).use(d)).toBe('ok')
   })
   it('番号を付けても、名前は 32 文字に収まる', async () => {
     const s = await setup()

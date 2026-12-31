@@ -19,6 +19,7 @@ function readDevices(data: unknown): Device[] | null {
   }
   return devices
 }
+const UNREAD = '一覧を読めませんでした。設定を開き直してください。'
 const date = (t: number) => new Date(t).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo' })
 
 export function initCliDevices({
@@ -44,16 +45,16 @@ export function initCliDevices({
       headers: { 'content-type': 'application/json' },
       body: '{}',
     })
-    await refresh()
+    const listed = await refresh()
     // 家がこの機能を止めた直後（欄を隠す時）でも、失効できたかは見せる。
     root.hidden = false
-    say(
+    const result =
       status === 200
         ? `「${name}」を失効しました。`
         : data?.error === 'unknown_device'
           ? `「${name}」は、もう登録されていません。`
-          : `「${name}」を失効できませんでした。もう一度押してください。`,
-    )
+          : `「${name}」を失効できませんでした。${listed ? 'もう一度押してください。' : ''}`
+    say(result + (listed ? '' : UNREAD))
   }
   const row = (d: Device) => {
     const li = document.createElement('li'),
@@ -71,7 +72,7 @@ export function initCliDevices({
     return li
   }
 
-  /** 設定を開いた時と、失効した後に読む。 */
+  /** 設定を開いた時と、失効した後に読む。読めたかを返す。 */
   async function refresh() {
     const { status, data } = await ask('cli-devices')
     // 用意の無い家（合い鍵が未設定・前の版の BFF）では出さない。
@@ -80,11 +81,12 @@ export function initCliDevices({
     list?.replaceChildren(...(devices ?? []).map(row))
     say(
       !devices
-        ? '一覧を読めませんでした。設定を開き直してください。'
+        ? UNREAD
         : devices.length
           ? ''
           : '登録した端末はありません。kohako CLI で QR ログインした後に ^G を押すと登録できます。',
     )
+    return !!devices
   }
   return { refresh }
 }

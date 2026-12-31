@@ -920,6 +920,29 @@ test('決まり 19: 鍵のファイルを消せない時は、消したとは言
   }
 })
 
+test('決まり 19: 鍵の置き場所を見られない時は、消えたと言わない', async () => {
+  const t = await enrolled()
+  // 登録の後に、置き場所を見る権限が無くなった。鍵は、無いのではなく見られないだけ。
+  let closed = false
+  const fs = { ...nodeFs, existsSync: (p) => !closed && existsSync(p) }
+  for (const name of ['openSync', 'statSync', 'lstatSync', 'rmSync'])
+    fs[name] = (...a) => {
+      if (closed) throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+      return nodeFs[name](...a)
+    }
+  const cli = t.open({ fs })
+  await cli.settle()
+  assert.match(cli.screen(), /登録端末/)
+  closed = true
+  t.home.devices.clear()
+  await cli.app.refresh()
+  await cli.settle()
+  assert.ok(existsSync(t.file))
+  const shown = cli.screen().replace(/[\s▀▄█]/g, '')
+  assert.match(shown, /鍵のファイルを消せませんでした。手で消してください/)
+  assert.doesNotMatch(shown, /鍵は消しました/)
+})
+
 test('QR のログインが通った後で前の登録の断りが届いても、もう一度ログインさせない', async () => {
   const t = await enrolled()
   t.home.bff.receive({ requestId: 'old', text: '昨日の話', expiresAt: t.now() + 1000 })
