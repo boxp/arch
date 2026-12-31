@@ -28,14 +28,14 @@
 2. `/lolice/aws-cost/status` を読み、ガード判定。直近 20h 以内に成功があれば skip。直近 24h の試行が 3 回以上なら skip。skip は成功終了（値は書かない）。
 3. 試行を status に記録してから Cost Explorer を呼ぶ。
 4. `GetCostAndUsage`: 期間 = 前月 1 日〜今日（終端は排他）、DAILY、`UnblendedCost`、GroupBy `SERVICE` と `LINKED_ACCOUNT`。NextPageToken を最大 5 ページ。超えたら失敗（`PageLimitExceeded`）、何も上書きしない。
-5. `GetCostForecast`: 今日〜翌月 1 日、MONTHLY、`UNBLENDED_COST`、`PredictionIntervalLevel=80`。失敗（履歴不足の `DataUnavailableException` など）は致命扱いせず「予測なし」。
+5. 月末予測は手元で計算する（`GetCostForecast` は呼ばない、BOXP-1535）: 今月の累計（税込）＋ 直近 7 日の平均日額（`Tax` を除く）× 1.1（消費税）× 残り日数（取得日を含む）。費用のない日は 0、返らなかった日は平均に入れない。直近 7 日の分が 1 日も無ければ「予測なし」。
 6. 1 回の上限は合計 6 リクエスト。 Cost Explorer 呼び出しは AWS CLI の自動リトライを無効化（`AWS_MAX_ATTEMPTS=1`）し、計上数＝実リクエスト数とする。
 7. 変換して `daily` → `services` → `summary` の順に PutParameter（`--overwrite`、SecureString）。各 4000 バイト超なら失敗。最後に status を ok に更新。
 8. 失敗時は status に `last_result=error` と AWS エラーコード名（英字のみに無害化）を記録して非 0 終了。
 
 snapshot の中身（JSON、`snapshot_id` = 取得時刻 epoch 秒、全部に共通）:
 
-- summary: `schema` `snapshot_id` `fetched_at` `data_through`（今日-1日）`account_suffix` `linked_accounts`（LINKED_ACCOUNT の種類数。>1 なら組織の管理アカウントで他アカウント分も含む）`mtd_usd` `prev_month_total_usd` `prev_month_same_period_usd`（前月 1 日〜同じ日数、前月の日数で頭打ち）`estimated_current` `estimated_prev`（期間内に `Estimated=true` の日が 1 つでもあれば true、日が無ければ null）`forecast`（`available` と、AWS の予測値そのものの `mean` `lower` `upper`。予測は今月の実績を含む月全体の値なので累計は足さない、BOXP-1535）`requests` `pages`。
+- summary: `schema` `snapshot_id` `fetched_at` `data_through`（今日-1日）`account_suffix` `linked_accounts`（LINKED_ACCOUNT の種類数。>1 なら組織の管理アカウントで他アカウント分も含む）`mtd_usd` `prev_month_total_usd` `prev_month_same_period_usd`（前月 1 日〜同じ日数、前月の日数で頭打ち）`estimated_current` `estimated_prev`（期間内に `Estimated=true` の日が 1 つでもあれば true、日が無ければ null）`forecast`（`available` と、手元で計算した `mean`。幅の `lower` `upper` は出さない、BOXP-1535）`requests` `pages`。
 - services: 今月累計のサービス別、上位 10 + `Other`。
 - daily: 直近 14 日（`days` 昇順）× 直近 14 日合計の上位 10 サービス + `Other` の行列。
 - status: `last_attempt_at` `last_success_at` `last_result`（ok/error/skipped）`error_code` `attempts`（24h 以内の試行 epoch）`requests_last`。

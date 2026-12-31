@@ -10,8 +10,8 @@
 (deftest dates-and-transform
   (let [mk (fn [d service amount] {:TimePeriod {:Start d} :Estimated true :Groups [{:Keys [service "123"] :Metrics {:UnblendedCost {:Amount amount}}}]})
         pages [{:ResultsByTime [(mk "2024-02-28" "A" "2") (mk "2024-02-29" "B" "3") (mk "2024-03-01" "A" "4")]}]
-        x (transform (date "2024-03-31") 1711843200 "1234" pages nil 2)
-        first-day (transform (date "2024-03-01") 1709251200 "1234" pages nil 2)]
+        x (transform (date "2024-03-31") 1711843200 "1234" pages 2)
+        first-day (transform (date "2024-03-01") 1709251200 "1234" pages 2)]
     (is (= 5.0 (get-in x [:summary :prev_month_same_period_usd])))
     (is (= false (get-in x [:summary :forecast :available])))
     (is (empty? (get-in x [:daily :days])))
@@ -20,18 +20,36 @@
 (deftest window-and-forecast
   (let [mk (fn [d amount] {:TimePeriod {:Start d} :Estimated false :Groups [{:Keys ["A" "123"] :Metrics {:UnblendedCost {:Amount amount}}}]})
         pages [{:ResultsByTime [(mk "2024-03-01" "1") (mk "2024-03-02" "2") (mk "2024-03-15" "3")]}]
-        ;; 仕様例(BOXP-1535): AWS の予測は今月の実績を含む月全体の値。予測 10・今月の累計 6 なら表示は 10（16 ではない）。
-        forecast {:ForecastResultsByTime [{:MeanValue "10" :PredictionIntervalLowerBound "9" :PredictionIntervalUpperBound "12"}]}
-        x (transform (date "2024-03-16") 1710547200 "1234" pages forecast 2)]
+        x (transform (date "2024-03-16") 1710547200 "1234" pages 2)]
     (is (= ["2024-03-02" "2024-03-15"] (get-in x [:daily :days])))
-    (is (= [[2.0 3.0]] (get-in x [:daily :values])))
-    (is (= 6.0 (get-in x [:summary :mtd_usd])))
-    (is (= {:available true :mean 10.0 :lower 9.0 :upper 12.0} (get-in x [:summary :forecast])))))
+    (is (= [[2.0 3.0]] (get-in x [:daily :values])))))
+(deftest month-end-forecast-spec
+  ;; 仕様例(BOXP-1535): 月末予測 = 今月の累計 + 直近7日の平均日額(税を除く) x 1.1 x 残り日数(取得日を含む)。
+  (let [day (fn [d & groups] {:TimePeriod {:Start d} :Estimated true
+                              :Groups (for [[service amount] groups] {:Keys [service "123"] :Metrics {:UnblendedCost {:Amount amount}}})})
+        forecast (fn [today & days] (get-in (transform (date today) 1 "1234" [{:ResultsByTime days}] 2) [:summary :forecast]))
+        week (for [d (range 9 15)] (day (format "2024-03-%02d" d) ["A" "2"]))]
+    ;; 累計 24.7（8日前の 10 は平均に入れず累計だけ、税 0.7 も累計だけ）、平均 2、残り 16 日。
+    (is (= {:available true :mean 59.9}
+           (apply forecast "2024-03-16" (day "2024-03-08" ["A" "10"]) (day "2024-03-15" ["A" "2"] ["Tax" "0.7"]) week)))
+    ;; 月の初日: 累計 0、前月の直近7日の平均 2、残り 30 日。
+    (is (= {:available true :mean 66.0}
+           (apply forecast "2024-04-01" (for [d (range 25 32)] (day (format "2024-03-%02d" d) ["A" "2"])))))
+    ;; 月の末日: 残りは取得日の 1 日だけ。累計 14 + 2 x 1.1 x 1。
+    (is (= {:available true :mean 16.2}
+           (apply forecast "2024-03-31" (for [d (range 24 31)] (day (format "2024-03-%02d" d) ["A" "2"])))))
+    ;; 費用のない日は 0 として数え、返らなかった日は平均に入れない: 平均 (4+0)/2 = 2、累計 4、残り 16 日。
+    (is (= {:available true :mean 39.2} (forecast "2024-03-16" (day "2024-03-14" ["A" "4"]) (day "2024-03-15"))))
+    ;; 直近7日の分が1日も返っていなければ「なし」。
+    (is (= {:available false} (forecast "2024-03-16" (day "2024-03-08" ["A" "6"]))))))
+(deftest no-forecast-request
+  ;; 予測 API は呼ばない（1 回ごとに課金される）。
+  (is (not (str/includes? (slurp "scripts/aws-cost-snapshot/snapshot.bb") "get-cost-forecast"))))
 (deftest daily-fits-4kb
   (let [services (map #(str "Amazon Example Service With A Fairly Long Name " %) (range 30))
         days (for [d (range 1 31)] {:TimePeriod {:Start (format "2024-03-%02d" d)} :Estimated true
                                     :Groups (for [s services] {:Keys [s "123"] :Metrics {:UnblendedCost {:Amount "12345.678901"}}})})
-        x (transform (date "2024-03-31") 1711843200 "1234" [{:ResultsByTime days}] nil 1)]
+        x (transform (date "2024-03-31") 1711843200 "1234" [{:ResultsByTime days}] 1)]
     (is (= 14 (count (get-in x [:daily :days]))))
     (is (= 11 (count (get-in x [:daily :services]))))
     (is (every? fits? (vals x)))))
@@ -58,7 +76,6 @@
   (is (= "StatusReadFailed" (:code (ex-data (try (read-status (constantly "not json")) (catch Exception e e)))))))
 (deftest ce-single-attempt
   (is (= "1" (get (cli-env ["ce" "get-cost-and-usage"]) "AWS_MAX_ATTEMPTS")))
-  (is (= "1" (get (cli-env ["ce" "get-cost-forecast"]) "AWS_MAX_ATTEMPTS")))
   (is (nil? (cli-env ["ssm" "put-parameter"]))))
 (deftest s3-usage-transform-spec
   ;; 仕様例(BOXP-598): 直近14日(today-14〜today-1)の日別、使用タイプ別の費用と使用量。窓外の日は入れない。

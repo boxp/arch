@@ -12,7 +12,16 @@
                               top (->> sums (sort-by (fn [[k v]] [(- v) k])) (take 10) (map first) set)]
                           (reduce (fn [m [k v]] (update m (if (top k) k "Other") (fnil + 0.0) v)) {} sums)))
 (defn page-decision [pages token] (when (and token (>= pages 5)) (throw (ex-info "PageLimitExceeded" {:code "PageLimitExceeded"}))))
-(defn transform [today epoch suffix pages forecast requests]
+;; BOXP-1535: month-end estimate without the billed forecast API: month to date (tax included)
+;; + mean of the last 7 days without tax x 1.1 (consumption tax) x days left (today included).
+;; A returned day without cost counts as 0, a day Cost Explorer did not return is left out of the mean.
+(defn month-end-forecast [today mtd days rows]
+  (let [recent? #(and (not (.isBefore % (.minusDays today 7))) (.isBefore % today))
+        n (->> days (map #(date (get-in % [:TimePeriod :Start]))) (filter recent?) distinct count)
+        spent (reduce + 0.0 (map :amount (filter #(and (recent? (:day %)) (not= "Tax" (:service %))) rows)))
+        left (inc (- (.lengthOfMonth today) (.getDayOfMonth today)))]
+    (if (pos? n) {:available true :mean (round4 (+ mtd (* 1.1 (/ spent n) left)))} {:available false})))
+(defn transform [today epoch suffix pages requests]
   (let [first-day (.withDayOfMonth today 1) prev (.minusMonths first-day 1) prev-end (.plusDays prev (min (.lengthOfMonth prev) (dec (.getDayOfMonth today))))
         days (mapcat :ResultsByTime pages)
         rows (for [d days g (:Groups d)] {:day (date (get-in d [:TimePeriod :Start])) :service (first (:Keys g)) :account (second (:Keys g)) :amount (Double/parseDouble (get-in g [:Metrics :UnblendedCost :Amount])) :estimated (:Estimated d)})
@@ -26,9 +35,8 @@
         ;; Days come from ResultsByTime so a reported day without groups is a real 0, while a day Cost Explorer did not return is absent.
         window-days (->> days (map #(date (get-in % [:TimePeriod :Start]))) (filter #(and (not (.isBefore % window)) (.isBefore % today))) distinct sort (mapv str))
         daily-services (vec (sort (keys daily-map)))
-        common {:schema schema :snapshot_id epoch} forecast-row (first (:ForecastResultsByTime forecast))
-        ;; The MONTHLY forecast already covers the whole month including actuals so far (observed, not documented by AWS), so mtd must not be added.
-        f (if forecast-row {:available true :mean (round4 (Double/parseDouble (:MeanValue forecast-row))) :lower (round4 (Double/parseDouble (:PredictionIntervalLowerBound forecast-row))) :upper (round4 (Double/parseDouble (:PredictionIntervalUpperBound forecast-row)))} {:available false})]
+        common {:schema schema :snapshot_id epoch}
+        f (month-end-forecast today mtd days rows)]
     {:summary (merge common {:fetched_at epoch :data_through (str (.minusDays today 1)) :account_suffix suffix :linked_accounts (count (set (map :account rows))) :mtd_usd mtd :prev_month_total_usd (total previous) :prev_month_same_period_usd (total (filter #(.isBefore (:day %) prev-end) previous)) :estimated_current (estimated first-day today) :estimated_prev (estimated prev first-day) :forecast f :requests requests :pages (count pages)})
      :services (merge common {:services (update-vals (aggregate (map (juxt :service :amount) current)) round4)})
      ;; Matrix form keeps 14 days x 11 services well under the 4KB SSM standard limit (service names appear once).
@@ -79,7 +87,7 @@
           (= "uninitialized" (:state v)) {}
           :else v)))
 ;; Cost Explorer is billed per request and the AWS CLI retries throttling/5xx on its own (legacy mode: up to 5 attempts),
-;; which would bypass the request counter. ce calls run with a single attempt so `requests` equals real API calls (max 7: 5 pages + forecast + S3 usage types).
+;; which would bypass the request counter. ce calls run with a single attempt so `requests` equals real API calls (max 6: 5 pages + S3 usage types).
 (defn cli-env [args] (when (= "ce" (first args)) {"AWS_MAX_ATTEMPTS" "1" "AWS_RETRY_MODE" "standard"}))
 (defn main []
   (let [tmp (.toFile (if-let [d (System/getenv "RUNNER_TEMP")] (Files/createTempDirectory (.toPath (io/file d)) "aws-cost-" (make-array FileAttribute 0)) (Files/createTempDirectory "aws-cost-" (make-array FileAttribute 0))))
@@ -100,9 +108,8 @@
                 (let [start (str (.minusMonths (.withDayOfMonth today 1) 1)) end (str today)
                       pages (loop [acc [] token nil] (let [args (cond-> ["ce" "get-cost-and-usage" "--no-paginate" "--time-period" (str "Start=" start ",End=" end) "--granularity" "DAILY" "--metrics" "UnblendedCost" "--group-by" "Type=DIMENSION,Key=SERVICE" "Type=DIMENSION,Key=LINKED_ACCOUNT"] token (into ["--next-page-token" token]))
                                                         _ (swap! requests inc) page (call args) next (:NextPageToken page) acc (conj acc page)] (page-decision (count acc) next) (if next (recur acc next) acc)))
-                      forecast (try (swap! requests inc) (call ["ce" "get-cost-forecast" "--time-period" (str "Start=" today ",End=" (.plusMonths (.withDayOfMonth today 1) 1)) "--granularity" "MONTHLY" "--metric" "UNBLENDED_COST" "--prediction-interval-level" "80"]) (catch Exception _ nil))
                       s3-usage (s3-usage-snapshot now (fn [] (swap! requests inc) (call (s3-usage-args today))) #(s3-usage-transform today now %))
-                      result (assoc (transform today now (subs account (- (count account) 4)) pages forecast @requests) :s3_usage s3-usage)]
+                      result (assoc (transform today now (subs account (- (count account) 4)) pages @requests) :s3_usage s3-usage)]
                   (doseq [k [:daily :services :s3_usage :summary]] (when-not (fits? (k result)) (throw (ex-info "SizeLimitExceeded" {:code "SizeLimitExceeded"}))))
                   (write-snapshot! put! (assoc (into {} (for [k [:daily :services :s3_usage :summary]] [k (json/parse-string (get-value (name k)) true)])) :status @status)
                                    (assoc result :status (assoc @status :last_success_at now :last_result "ok" :error_code nil :requests_last @requests)))
