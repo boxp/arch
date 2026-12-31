@@ -7,7 +7,7 @@
 
 - コハコ・runner・クラスタ内 Pod に AWS 資格を渡さない。新しい長期キーを作らない。
 - 取得は GitHub Actions の OIDC 短期認証だけ。信頼条件は `repo:boxp/arch:ref:refs/heads/main` と `aud=sts.amazonaws.com`（environment は使わない。sub が変わるため）。
-- 権限は `ce:GetCostAndUsage` `ce:GetCostForecast`（`*`）と、`/lolice/aws-cost/*` に限った `ssm:PutParameter` `ssm:GetParameter`（GetParameter は回数ガード用に自分の status を読むためだけ）。支払・税務・請求書・S3・Organizations・CUR/Data Exports・時間粒度は付けない。
+- 権限は `ce:GetCostAndUsage`（`*`。月末予測は手元で計算するので、使わなくなった `ce:GetCostForecast` は BOXP-1540 で外した）と、`/lolice/aws-cost/*` に限った `ssm:PutParameter` `ssm:GetParameter`（GetParameter は回数ガード用に自分の status を読むためだけ）。支払・税務・請求書・S3・Organizations・CUR/Data Exports・時間粒度は付けない。
 - 公開 repo / Actions ログ / artifact / PR に請求値を出さない。ログに出すのは件数・成否・AWS のエラーコード名だけ。artifact は作らない。`set -x` を使わない。
 - 失敗・欠測を 0 と読ませない。失敗時は前回 snapshot を上書きしない。
 - Grafana の閲覧範囲を変えない（dashboard は追加しない。anonymous 無効・login form のみであることを確認済み）。
