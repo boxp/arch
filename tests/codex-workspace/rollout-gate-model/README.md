@@ -25,7 +25,8 @@ codex-workspace のふだんの更新を作業の切れ目に入れるために�
 | R8: 1 時間までは、動いている回があるうちは開けない | `first_hour_waits_for_idle` |
 | R9: 待つ間は、新しい回の開始を止めない | `waiting_never_holds_starts` |
 | R12: 待ち時間は数え直さない | `clock_never_restarts` |
-| R12: 譲るのは、まだ譲っていない画像より新しい画像が来た時と、最新の版なら Pod が替わらない時だけ。同じ画像を理由にやり直すのは 1 度だけ | `gives_up_once` `giving_up_is_recorded` `given_up_is_kept` |
+| R12: もっと新しい画像が来ている間は、切れ目でも古い方を入れない。同じ画像の門が何度立っても譲る（例外は 4 時間・急ぎ・手で始めた同期） | `older_image_always_gives_way` |
+| R12: 譲るのは、もっと新しい画像が来た時と、最新の版なら Pod が替わらない時だけ | `gives_way_with_reason` |
 | R10: 「Pod は替わらない」として開けるのは、門の待つ同期が最新で、差が無い時だけ | `no_restart_is_sure` |
 | R14: 開けた見回りでは、必ず開始を止める | `open_holds_starts` |
 | R14: 開始を止めるのは、最後に「開けた」と送ってから 5 分の間、同じ Pod だけ | `start_hold_is_short` |
@@ -37,7 +38,7 @@ codex-workspace のふだんの更新を作業の切れ目に入れるために�
 `見えたもの` = `今の分,実行器の Pod,動いている回,門,印`。門は `番号.画像.立った分`、`-`（無い）、`?`（読めない）。
 印は `r`（最新の commit と比べて Deployment に差がある）`s`（門の待つ同期は、その commit より古い）`n`（もっと新しい画像がある）`m`（人が手で始めた同期）`u`（急ぎの依頼から 60 分以内）。
 
-`答えと状態` = `答え.理由,開始を止めるか（H）,始まりの分,捨てた画像,送った答え（門.答え.理由.分.Pod.Pod が替わるか）`。
+`答えと状態` = `答え.理由,開始を止めるか（H）,始まりの分,送った答え（門.答え.理由.分.Pod.Pod が替わるか）`。
 
 手順は「まわりの出来事を 1 つ起こしてから見回り 1 回」を 1 手とする。出来事は、門が立つ・替わる・終わる、新しい画像が来る、
 待っている変更が取り消される、Pod が替わる（更新で・別の理由で）、急ぎの依頼、時間が区切りの 1 分前・区切りまで進む、など（`events`）。
@@ -57,7 +58,7 @@ codex-workspace のふだんの更新を作業の切れ目に入れるために�
 ```sh
 cd tests/codex-workspace/rollout-gate-model
 lean RolloutGateModel.lean                                            # 定理の検査（通れば何も出ない）
-lean --run RolloutGateModel.lean cover 4 | gzip -n -9 > rollout-gate-traces.txt.gz   # 36,618 本・見回り 140,740 回
+lean --run RolloutGateModel.lean cover 4 | gzip -n -9 > rollout-gate-traces.txt.gz   # 36,127 本・見回り 138,770 回
 bb ../task-board-rollout-gate-trace-test.bb                           # 再生（Lean 不要。数秒）
 ```
 

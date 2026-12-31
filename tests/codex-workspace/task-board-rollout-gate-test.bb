@@ -152,12 +152,18 @@
     (stand! "g2" 56 "img:b") (look! 57) (is (= [HOLD] (sent-to-gate)))
     (look! 60) (is (opened? (sent-to-gate)) "an hour from the first gate, not from this one")))
 
-(deftest an-image-is-given-up-once
+(deftest an-older-image-gives-way-every-time
+  ;; Argo CD tries the same commit five more times, with a new gate each time, before it
+  ;; takes the newest one. No run is going, and still the older image does not go in.
   (with-env
-    (setup! {}) (busy! 1)
-    (stand! "g1" 0 "img:a" :answer "newer-image") (look! 1) (is (= ["/gate/superseded"] (sent-to-gate)))
-    (stand! "g2" 2 "img:a" :answer "newer-image") (look! 3) (is (= [HOLD] (sent-to-gate)) "the same image again: it waits")
-    (stand! "g3" 4 "img:b" :answer "newer-image") (look! 5) (is (= ["/gate/superseded"] (sent-to-gate)))))
+    (setup! {"BOXP-1" {}})
+    (doseq [n (range 6)]
+      (stand! (str "g" n) n "img:a" :answer "newer-image")
+      (is (= #{"BOXP-1"} (look! (+ n 0.5))) "nothing goes in, so starts go on")
+      (is (= ["/gate/superseded"] (sent-to-gate)) (str "try " (inc n))))
+    (stand! "g6" 14 "img:b")
+    (is (= #{} (look! 14.5)))
+    (is (opened? (sent-to-gate)) "the newest one goes in at the break")))
 
 (deftest no-giving-up-after-four-hours
   (with-env
@@ -185,11 +191,6 @@
         (is (= #{"BOXP-1"} (look! 7)))
         (is (opened? (sent-to-gate)) "the newest version replaces nothing")
         (reset! gate nil) (look! 8) (is (= {} (state))))))
-  (testing "it does not use up the one time an image is given up for a newer one"
-    (with-env
-      (setup! {}) (busy! 1)
-      (stand! "g1" 0 "img:a" :answer "taken-back") (look! 1) (is (= ["/gate/superseded"] (sent-to-gate)))
-      (stand! "g2" 2 "img:a" :answer "newer-image") (look! 3) (is (= ["/gate/superseded"] (sent-to-gate)))))
   (testing "four hours, and an urgent request: the old change goes in and replaces the Pod"
     (doseq [[minute ask] [[240 (fn [])] [100 #(rollout-gate-request-open! "boxp" "急ぐ")]]]
       (with-env

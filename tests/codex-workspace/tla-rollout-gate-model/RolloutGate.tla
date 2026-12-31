@@ -5,7 +5,7 @@
 (* spec.md の R8・R11・R12・R14。                                          *)
 (*                                                                         *)
 (* 時間は粗い目盛りで進む。1・3 時間の段（R8）と、急ぎ・手動・Pod の替わ  *)
-(* らない同期（R10・R13）、画像ごとに 1 度（R12）は Lean のモデルが見る。  *)
+(* らない同期（R10・R13）は Lean のモデルが見る。                          *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -13,6 +13,7 @@ CONSTANTS Lease,        \* 門が「待って」を聞かなくなってから�
           Limit,        \* 待ち時間の上限（R8 の 4 時間）
           Hold,         \* 開けた後、新しい回を始めない長さ（R14）
           MaxRuns,
+          Retries,      \* 譲った門の同期を、Argo CD が同じ版でやり直す回数（R12。本番は 5）
           SelfOpen,     \* 門は自分で開く（R11）
           HasLimit,     \* 上限で必ず開ける（R8）
           KeepClock,    \* 新しい画像でやり直しても、待ち時間を数え直さない（R12）
@@ -22,6 +23,7 @@ CONSTANTS Lease,        \* 門が「待って」を聞かなくなってから�
 VARIABLES
   argo,      \* 同期: "idle" "pull"（取得中） "gate"（門が立っている） "apply"（門が終わった）
   newer,     \* この同期の版より新しい画像が来ている
+  tries,     \* この同期が、同じ版でやり直した回数
   file,      \* 門の Pod の中の合図: "none" "open" "superseded"
   quiet,     \* 最後に「待って」を聞いてからの時間
   up,        \* 実行器が動いている
@@ -44,9 +46,9 @@ VARIABLES
   alone,     \* 門が自分で開いた。その時 steady だった
   parity     \* 更新が入るたびに反転する
 
-vars == <<argo, newer, file, quiet, up, pc, plan, planFor, clock, sent, sentFor, foreign, held, runs, acted,
+vars == <<argo, newer, tries, file, quiet, up, pc, plan, planFor, clock, sent, sentFor, foreign, held, runs, acted,
           opened, early, late, bad, steady, alone, parity>>
-gateVars == <<argo, newer, file, quiet>>
+gateVars == <<argo, newer, tries, file, quiet>>
 fileVars == <<clock, sent, sentFor, foreign, held>>
 ghost == <<opened, early, late, bad, steady, alone, parity>>
 
@@ -54,7 +56,7 @@ NoClock == Limit + 1
 Min(a, b) == IF a < b THEN a ELSE b
 
 TypeOK ==
-  /\ argo \in {"idle", "pull", "gate", "apply"} /\ newer \in BOOLEAN
+  /\ argo \in {"idle", "pull", "gate", "apply"} /\ newer \in BOOLEAN /\ tries \in 0..Retries
   /\ file \in {"none", "open", "superseded"} /\ quiet \in 0..Lease
   /\ up \in BOOLEAN /\ pc \in {"look", "note", "send", "start"}
   /\ plan \in {"none", "open", "superseded"} /\ planFor \in BOOLEAN
@@ -63,7 +65,7 @@ TypeOK ==
   /\ opened \in 0..Hold /\ {early, late, bad, steady, alone} \subseteq BOOLEAN /\ parity \in {0, 1}
 
 Init ==
-  /\ argo = "idle" /\ newer = FALSE /\ file = "none" /\ quiet = 0
+  /\ argo = "idle" /\ newer = FALSE /\ tries = 0 /\ file = "none" /\ quiet = 0
   /\ up = TRUE /\ pc = "look" /\ plan = "none" /\ planFor = FALSE
   /\ clock = NoClock /\ sent = "none" /\ sentFor = FALSE /\ foreign = FALSE /\ held = Hold
   /\ runs = 0 /\ acted = FALSE
@@ -74,25 +76,26 @@ Init ==
 
 Commit ==      \* lolice の main に新しい画像が入る。何度でも起きる
   /\ IF argo = "idle" THEN argo' = "pull" /\ newer' = FALSE ELSE argo' = argo /\ newer' = TRUE
-  /\ UNCHANGED <<file, quiet, up, pc, plan, planFor, runs, acted>> /\ UNCHANGED fileVars /\ UNCHANGED ghost
+  /\ UNCHANGED <<tries, file, quiet, up, pc, plan, planFor, runs, acted>> /\ UNCHANGED fileVars /\ UNCHANGED ghost
 
 Pulled ==      \* 取得が終わり、新しい門が立つ
   /\ argo = "pull" /\ argo' = "gate" /\ file' = "none" /\ quiet' = 0
   /\ sentFor' = FALSE /\ planFor' = FALSE /\ steady' = up
-  /\ UNCHANGED <<newer, up, pc, plan, clock, sent, foreign, held, runs, acted, opened, early, late, bad, alone, parity>>
+  /\ UNCHANGED <<newer, tries, up, pc, plan, clock, sent, foreign, held, runs, acted, opened, early, late, bad, alone, parity>>
 
 GateEnds ==    \* 門が「開ける」を見つけて終わる
   /\ argo = "gate" /\ file = "open" /\ argo' = "apply"
-  /\ UNCHANGED <<newer, file, quiet, up, pc, plan, planFor, runs, acted>> /\ UNCHANGED fileVars /\ UNCHANGED ghost
+  /\ UNCHANGED <<newer, tries, file, quiet, up, pc, plan, planFor, runs, acted>> /\ UNCHANGED fileVars /\ UNCHANGED ghost
 
-GateGivesUp == \* 門が失敗で終わり、同期が新しい版の取得からやり直す
-  /\ argo = "gate" /\ file = "superseded" /\ argo' = "pull" /\ newer' = FALSE
+GateGivesUp == \* 門が失敗で終わる。同期は同じ版でやり直し、使い切ると最新の版で始まる
+  /\ argo = "gate" /\ file = "superseded" /\ argo' = "pull"
+  /\ IF tries < Retries THEN tries' = tries + 1 /\ newer' = newer ELSE tries' = 0 /\ newer' = FALSE
   /\ UNCHANGED <<file, quiet, up, pc, plan, planFor, runs, acted>> /\ UNCHANGED fileVars /\ UNCHANGED ghost
 
 GateOpensAlone == \* 「待って」が絶えたので、自分で開く（R11）
   /\ SelfOpen /\ argo = "gate" /\ file = "none" /\ quiet >= Lease
   /\ argo' = "apply" /\ alone' = (alone \/ steady)
-  /\ UNCHANGED <<newer, file, quiet, up, pc, plan, planFor, runs, acted>> /\ UNCHANGED fileVars
+  /\ UNCHANGED <<newer, tries, file, quiet, up, pc, plan, planFor, runs, acted>> /\ UNCHANGED fileVars
   /\ UNCHANGED <<opened, early, late, bad, steady, parity>>
 
 Replace ==     \* Deployment が替わり、古い Pod が消えて新しい Pod が立つ。新しい実行器は、動くとは限らない
@@ -101,7 +104,7 @@ Replace ==     \* Deployment が替わり、古い Pod が消えて新しい Pod
   /\ runs' = 0 /\ late' = FALSE /\ opened' = Hold /\ early' = FALSE
   /\ foreign' = TRUE /\ up' \in BOOLEAN /\ pc' = "look" /\ plan' = "none" /\ planFor' = FALSE /\ acted' = FALSE
   /\ argo' = IF newer THEN "pull" ELSE "idle"
-  /\ newer' = FALSE /\ parity' = 1 - parity
+  /\ newer' = FALSE /\ tries' = 0 /\ parity' = 1 - parity
   /\ UNCHANGED <<file, quiet, clock, sent, sentFor, held, steady, alone>>
 
 Crash ==       \* 実行器だけが落ちる（Pod は同じ）。抱えていた回も止まる
@@ -121,7 +124,7 @@ Time ==        \* 時間が進む。動いている実行器は、1 目盛りの
   /\ quiet' = Min(quiet + 1, Lease) /\ held' = Min(held + 1, Hold) /\ opened' = Min(opened + 1, Hold)
   /\ clock' = IF clock = NoClock THEN NoClock ELSE Min(clock + 1, Limit)
   /\ acted' = FALSE
-  /\ UNCHANGED <<argo, newer, file, up, pc, plan, planFor, sent, sentFor, foreign, runs, early, late, bad, steady, alone, parity>>
+  /\ UNCHANGED <<argo, newer, tries, file, up, pc, plan, planFor, sent, sentFor, foreign, runs, early, late, bad, steady, alone, parity>>
 
 ----------------------------------------------------------------------------
 \* 実行器の見回り
@@ -147,7 +150,7 @@ Look ==
              /\ IF act = "wait"
                 THEN quiet' = 0 /\ pc' = "start" /\ UNCHANGED <<plan, planFor>>
                 ELSE plan' = act /\ planFor' = TRUE /\ pc' = (IF RecordFirst THEN "note" ELSE "send") /\ UNCHANGED quiet
-  /\ UNCHANGED <<argo, newer, file, up, sentFor, foreign, held, runs, acted>> /\ UNCHANGED ghost
+  /\ UNCHANGED <<argo, newer, tries, file, up, sentFor, foreign, held, runs, acted>> /\ UNCHANGED ghost
 
 Note ==
   /\ up /\ pc = "note"
@@ -164,7 +167,7 @@ Send ==        \* 門の Pod がもう無ければ、何も起きない。「開
         /\ opened' = IF opens THEN 0 ELSE opened
         /\ early' = IF opens THEN clock < Limit ELSE early
   /\ pc' = IF RecordFirst THEN "start" ELSE "note"
-  /\ UNCHANGED <<argo, newer, quiet, up, plan, planFor, runs, acted, late, bad, steady, alone, parity>> /\ UNCHANGED fileVars
+  /\ UNCHANGED <<argo, newer, tries, quiet, up, plan, planFor, runs, acted, late, bad, steady, alone, parity>> /\ UNCHANGED fileVars
 
 Start ==       \* 回の開始。始める票が無いこともある
   /\ up /\ pc = "start"

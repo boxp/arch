@@ -20,8 +20,8 @@ echo "${JAR_SHA256}  ${TLA2TOOLS_JAR}" | sha256sum -c --quiet - || {
 
 size="${1:-small}"
 case "${size}" in
-  small) consts=("Limit = 3" "Hold = 2" "MaxRuns = 1") ;;
-  large) consts=("Limit = 4" "Hold = 3" "MaxRuns = 2") ;;
+  small) consts=("Limit = 3" "Hold = 2" "MaxRuns = 1" "Retries = 1") ;;
+  large) consts=("Limit = 4" "Hold = 3" "MaxRuns = 2" "Retries = 2") ;;
   *)
     echo "unknown size: ${size}" >&2
     exit 2

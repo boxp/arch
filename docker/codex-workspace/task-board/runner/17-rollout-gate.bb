@@ -28,7 +28,7 @@
 
 (defn rollout-gate-judge
   "The answer to a gate that has none yet. The first match wins."
-  [since given-up? {:keys [at running restart? stale? newer? manual? urgent?]}]
+  [since {:keys [at running restart? stale? newer? manual? urgent?]}]
   (cond
     ;; `restart?` compares with the newest commit; the sync of an older one may still
     ;; replace the Pod although no difference shows (its change was taken back).
@@ -36,8 +36,10 @@
     urgent? [:open :urgent]
     manual? [:open :manual-sync]
     (minutes-passed? since at rollout-gate-limit-minutes) [:open :limit]
-    (and newer? (not given-up?)) [:supersede :newer-image]
-    (not (or restart? newer?)) [:supersede :newest-no-restart]
+    ;; Argo CD tries the same commit five more times, with a new gate each time, before
+    ;; it takes the newest one: the same image gives way up to six times in a row.
+    newer? [:supersede :newer-image]
+    (not restart?) [:supersede :newest-no-restart]
     (<= running (rollout-gate-allowed-running since at)) [:open :break]
     :else [:hold :busy]))
 
@@ -49,7 +51,7 @@
 
 (defn rollout-gate-step
   "One look. `state` is what the file keeps: `:since` (when the first gate of the
-  update that is not in yet stood), `:given-up` images and `:sent`, the last answer.
+  update that is not in yet stood) and `:sent`, the last answer.
   `:gate` is the standing gate {:id :image :created}, :none or :unreadable."
   [{:keys [sent] :as state} {:keys [at owner gate restart? stale?] :as in}]
   (let [same? (boolean (and sent (map? gate) (= (:gate sent) (:id gate))))
@@ -64,9 +66,8 @@
       same? (out (update state :sent assoc :at (str at) :owner owner) (:act sent) (:reason sent))
       :else
       (let [since (or (:since state) (:created gate))
-            [act reason] (rollout-gate-judge since (contains? (set (:given-up state)) (:image gate)) in)]
-        (out (cond-> (-> state (assoc :since since) (dissoc :sent))
-               (= :newer-image reason) (update :given-up #(vec (cons (:image gate) %)))
+            [act reason] (rollout-gate-judge since in)]
+        (out (cond-> {:since since}
                (not= :hold act) (assoc :sent {:gate (:id gate) :act act :reason reason :at (str at) :owner owner
                                               :restart? (boolean (or restart? stale?))}))
              act reason)))))
@@ -191,15 +192,14 @@
   "What waits at the gate, for people and agents. Reads only."
   []
   (let [at (now)
-        {:keys [since given-up sent]} (read-edn-safely (rollout-gate-path) {})
+        {:keys [since sent]} (read-edn-safely (rollout-gate-path) {})
         gate (read-rollout-gate)
         since (or since (:created gate))]
     (cond-> (merge {:gate gate :urgent (rollout-gate-urgent at)} (read-rollout-app-facts))
       since (assoc :since since :waited-minutes (quot (seconds-between (java.time.Instant/parse since) at) 60)
                    :opens-at-running-or-less (rollout-gate-allowed-running since at)
                    :latest (str (.plusSeconds (java.time.Instant/parse since) (* 60 rollout-gate-limit-minutes))))
-      sent (assoc :sent sent)
-      (seq given-up) (assoc :given-up given-up))))
+      sent (assoc :sent sent))))
 
 ;; ---- R15: after a restart the interrupted tickets start first
 

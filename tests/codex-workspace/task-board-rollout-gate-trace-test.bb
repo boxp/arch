@@ -29,11 +29,10 @@
 (defn shown
   "The answer and the saved state as the model writes them."
   [{:keys [state act reason hold-starts?]}]
-  (let [{:keys [since given-up sent]} state]
+  (let [{:keys [since sent]} state]
     (str/join "," [(if act (str (name act) "." (name reason)) "-")
                    (if hold-starts? "H" "-")
                    (if since (minute since) "-")
-                   (if (seq given-up) (str/join "+" (map number given-up)) "-")
                    (if sent
                      (str/join "." [(number (:gate sent)) (name (:act sent)) (name (:reason sent)) (minute (:at sent))
                                     (number (:owner sent)) (if (:restart? sent) "r" "-")])

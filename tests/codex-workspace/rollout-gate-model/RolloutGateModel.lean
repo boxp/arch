@@ -19,7 +19,7 @@ structure Gate where
 inductive Act where
   | hold       -- 「待って」と言う
   | openIt     -- 開ける
-  | supersede  -- 古い画像を捨てて、新しい方の取得からやり直す
+  | supersede  -- 入れずに譲る。同期は同じ版で 5 回やり直し、その後に最新の版で始まる
   deriving DecidableEq, Repr, Hashable
 
 inductive Why where
@@ -39,7 +39,6 @@ structure Sent where
 /-- 実行器がファイルに残す状態。 -/
 structure St where
   since : Option Nat := none     -- まだ入っていない更新の、最初の門ができた時刻
-  givenUp : List Nat := []       -- 新しい方のために捨てた画像
   sent : Option Sent := none
   deriving DecidableEq, Repr, Hashable
 
@@ -82,13 +81,13 @@ def allowed (waited : Nat) : Nat :=
 def replaces (i : In) : Bool := i.restart || i.stale
 
 /-- まだ合図を送っていない門への判断。上から順に当てはめる。 -/
-def judge (waited : Nat) (img : Nat) (givenUp : List Nat) (i : In) : Act × Why :=
+def judge (waited : Nat) (i : In) : Act × Why :=
   if !replaces i then (.openIt, .noRestart)
   else if i.urgent then (.openIt, .urgent)
   else if i.manual then (.openIt, .manual)
   else if limitAt ≤ waited then (.openIt, .limit)
-  else if i.newer && !givenUp.contains img then (.supersede, .newer)
-  else if !i.restart && !i.newer then (.supersede, .newestNoRestart)   -- 最新の版なら、Pod を替えずに済む
+  else if i.newer then (.supersede, .newer)                            -- やり直しで立つ同じ画像の門にも、そのたびに譲る
+  else if !i.restart then (.supersede, .newestNoRestart)               -- 最新の版なら、Pod を替えずに済む
   else if i.running ≤ allowed waited then (.openIt, .break)
   else (.hold, .busy)
 
@@ -116,9 +115,8 @@ def forget (s : St) (i : In) : St :=
 def answer (s : St) (g : Gate) (i : In) : St × (Act × Why) :=
   let fresh : St × (Act × Why) :=
     let since := s.since.getD g.born
-    let j := judge (i.now - since) g.img s.givenUp i
+    let j := judge (i.now - since) i
     ({ since := some since
-       givenUp := if j.2 = .newer then g.img :: s.givenUp else s.givenUp
        sent := if j.1 = .hold then none else some ⟨g.id, j.1, j.2, i.now, i.owner, replaces i⟩ }, j)
   match s.sent with
   | some t =>
@@ -149,7 +147,7 @@ def unanswered (s : St) (g : Gate) (i : In) : Prop :=
 def waited (s : St) (g : Gate) (i : In) : Nat := i.now - (forget s i).since.getD g.born
 
 theorem tick_fresh (s : St) (g : Gate) (i : In) (hg : i.seen = .present g) (hu : unanswered s g i) :
-    (tick s i).act = some (judge (waited s g i) g.img (forget s i).givenUp i)
+    (tick s i).act = some (judge (waited s g i) i)
     ∧ (tick s i).st.since = some ((forget s i).since.getD g.born) := by
   unfold unanswered at hu
   cases h : (forget s i).sent with
@@ -203,7 +201,7 @@ theorem waiting_never_holds_starts (s : St) (g : Gate) (i : In) (hg : i.seen = .
     (w : Why) (h : (tick s i).act = some (.hold, w)) : (tick s i).holdStarts = false := by
   have hj := (tick_fresh s g i hg hu).1
   rw [h] at hj
-  have hj' : judge (waited s g i) g.img (forget s i).givenUp i = (.hold, w) := by simpa using hj.symm
+  have hj' : judge (waited s g i) i = (.hold, w) := by simpa using hj.symm
   unfold unanswered at hu
   cases hs : (forget s i).sent with
   | none => simp [tick, hg, answer, hs, holding, waited] at *; simp [hj']
@@ -231,28 +229,24 @@ theorem clock_never_restarts (s : St) (i : In) (t0 : Nat) (h0 : s.since = some t
       · simp [h0]
     · simp [h0]
 
-/-- R12: 新しい画像のために譲ると答えたら、その画像は記録に残る。 -/
-theorem giving_up_is_recorded (s : St) (g : Gate) (i : In) (hg : i.seen = .present g) (hu : unanswered s g i)
-    (h : (tick s i).act = some (.supersede, .newer)) : (tick s i).st.givenUp = g.img :: (forget s i).givenUp := by
-  have hj := (tick_fresh s g i hg hu).1
-  rw [h] at hj
-  have hj' : judge (waited s g i) g.img (forget s i).givenUp i = (.supersede, .newer) := by simpa using hj.symm
-  unfold unanswered at hu
-  cases hs : (forget s i).sent with
-  | none => simp [tick, hg, answer, hs, waited] at *; simp [hj']
-  | some t =>
-    have := hu t hs
-    simp [tick, hg, answer, hs, waited, this] at *; simp [hj']
+/-- R12: もっと新しい画像が来ている間は、切れ目でも古い方を入れない。同じ画像の門が何度立っても、そのたびに譲る。
+例外は、4 時間に達した時と、急ぎの依頼と、人が手で始めた同期だけ。 -/
+theorem older_image_always_gives_way (s : St) (g : Gate) (i : In) (hg : i.seen = .present g) (hu : unanswered s g i)
+    (hn : i.newer = true) (hr : replaces i = true) (h1 : i.urgent = false) (h2 : i.manual = false)
+    (hw : waited s g i < limitAt) : (tick s i).act = some (.supersede, .newer) := by
+  rw [(tick_fresh s g i hg hu).1]
+  have : ¬ limitAt ≤ waited s g i := by omega
+  simp [judge, hn, hr, h1, h2, this]
 
-/-- R12: 譲るのは、まだ譲っていない画像より新しい画像が来た時か、もっと新しい commit があって、それなら Pod が替わらない時だけ。
-だから 1 つの更新の間に、新しい画像を理由に同じ画像を捨てるのは 1 度だけ。 -/
-theorem gives_up_once (s : St) (g : Gate) (i : In) (hg : i.seen = .present g) (hu : unanswered s g i) (w : Why)
+/-- R12: 譲るのは、もっと新しい画像が来た時か、もっと新しい commit があって、それなら Pod が替わらない時だけ。
+どちらも、待ち時間が 4 時間に達する前だけ。 -/
+theorem gives_way_with_reason (s : St) (g : Gate) (i : In) (hg : i.seen = .present g) (hu : unanswered s g i) (w : Why)
     (h : (tick s i).act = some (.supersede, w)) :
-    (w = .newer ∧ i.newer = true ∧ g.img ∉ (forget s i).givenUp)
-    ∨ (w = .newestNoRestart ∧ i.restart = false ∧ i.stale = true) := by
+    waited s g i < limitAt
+    ∧ ((w = .newer ∧ i.newer = true) ∨ (w = .newestNoRestart ∧ i.restart = false ∧ i.stale = true)) := by
   have hj := (tick_fresh s g i hg hu).1
   rw [h] at hj
-  have hj' : judge (waited s g i) g.img (forget s i).givenUp i = (.supersede, w) := by simpa using hj.symm
+  have hj' : judge (waited s g i) i = (.supersede, w) := by simpa using hj.symm
   unfold judge at hj'
   split at hj'
   · simp at hj'
@@ -263,12 +257,14 @@ theorem gives_up_once (s : St) (g : Gate) (i : In) (hg : i.seen = .present g) (h
       · simp at hj'
       · split at hj'
         · simp at hj'
-        · split at hj'
-          · next hh => simp at hh hj'; exact Or.inl ⟨hj'.symm, hh.1, hh.2⟩
+        · next hl =>
+          refine ⟨by omega, ?_⟩
+          split at hj'
+          · next hn => simp at hj'; exact Or.inl ⟨hj'.symm, hn⟩
           · split at hj'
             · next hd =>
-              simp at hd hj' hr
-              exact Or.inr ⟨hj'.symm, hd.1, by simpa [replaces, hd.1] using hr⟩
+              simp at hd hj'
+              exact Or.inr ⟨hj'.symm, hd, by simpa [replaces, hd] using hr⟩
             · split at hj' <;> simp at hj'
 
 /-- R10: 「Pod は替わらない」として開けるのは、門の待つ同期が最新で、差が無い時だけ。 -/
@@ -277,26 +273,6 @@ theorem no_restart_is_sure (s : St) (g : Gate) (i : In) (hg : i.seen = .present 
   rw [(tick_fresh s g i hg hu).1] at h
   unfold judge at h
   (repeat' split at h) <;> simp_all [replaces]
-
-/-- 捨てた画像の記録は、更新が済むまで減らない。 -/
-theorem given_up_is_kept (s : St) (i : In) (x : Nat) (hx : x ∈ s.givenUp)
-    (hf : ∀ t, s.sent = some t → finished t i = false) (hr : i.seen = .absent → i.restart = true) :
-    x ∈ (tick s i).st.givenUp := by
-  have hk : forget s i = s := by
-    unfold forget; split
-    · next t ht => simp [hf t ht]
-    · rfl
-  cases hs : i.seen with
-  | unreadable => simp [tick, hs, hx]
-  | absent => simp [tick, hs, hk, hr hs, hx]
-  | present g =>
-    simp only [tick, hs, hk]
-    unfold answer
-    split
-    · split
-      · exact hx
-      · simp only; split <;> simp [hx]
-    · simp only; split <;> simp [hx]
 
 /-- R14: 開始を止めるのは、この実行器の Pod が、Pod の替わる更新の門へ「開ける」を最後に送ってから 5 分の間だけ。 -/
 theorem start_hold_is_short (s : St) (i : In) (h : (tick s i).holdStarts = true) :
@@ -322,7 +298,7 @@ theorem open_holds_starts (s : St) (g : Gate) (i : In) (hg : i.seen = .present g
     (hr : replaces i = true) (h : (tick s i).act = some (.openIt, w)) : (tick s i).holdStarts = true := by
   have hj := (tick_fresh s g i hg hu).1
   rw [h] at hj
-  have hj' : judge (waited s g i) g.img (forget s i).givenUp i = (.openIt, w) := by simpa using hj.symm
+  have hj' : judge (waited s g i) i = (.openIt, w) := by simpa using hj.symm
   unfold unanswered at hu
   cases hs : (forget s i).sent with
   | none => simp [tick, hg, answer, hs, holding, waited, startHold, hr] at *; simp [hj']
@@ -434,25 +410,22 @@ def showIn (i : In) : String :=
 
 def showOut (o : Out) : String :=
   let sent := opt (fun (t : Sent) => s!"{t.gate}.{t.act.name}.{t.why.name}.{t.at_}.{t.owner}.{if t.restart then "r" else "-"}") o.st.sent
-  let given := if o.st.givenUp.isEmpty then "-" else "+".intercalate (o.st.givenUp.map toString)
-  s!"{opt (fun (a : Act × Why) => s!"{a.1.name}.{a.2.name}") o.act},{if o.holdStarts then "H" else "-"},{opt toString o.st.since},{given},{sent}"
+  s!"{opt (fun (a : Act × Why) => s!"{a.1.name}.{a.2.name}") o.act},{if o.holdStarts then "H" else "-"},{opt toString o.st.since},{sent}"
 
 /-- 判断に効く違いだけを残した状態。同じ `Key` の状態からは、もう先へ進めない（生成が有限で終わる）。 -/
 structure Key where
-  gate : Option (Bool × Bool × Nat)      -- 合図を送った門か、捨てた画像か、立ってからの分（始まりの時刻が無い時だけ効く）
+  gate : Option (Bool × Nat)             -- 合図を送った門か、立ってからの分（始まりの時刻が無い時だけ効く）
   waited : Option Nat
   sent : Option (Act × Bool × Bool × Nat)  -- 合図、Pod が替わるか、今の実行器か、送ってからの分
-  imgGivenUp : Bool
   flags : Bool × Bool × Bool × Bool
   urgent : Option Nat
   deriving DecidableEq, Hashable
 
 def key (w : World) : Key :=
-  { gate := w.gate.map fun g => ((w.st.sent.map (·.gate)) == some g.id, w.st.givenUp.contains g.img,
+  { gate := w.gate.map fun g => ((w.st.sent.map (·.gate)) == some g.id,
       if w.st.since.isNone then min (w.now - g.born) (limitAt + 1) else 0)
     waited := w.st.since.map fun s => min (w.now - s) (limitAt + 1)
     sent := w.st.sent.map fun t => (t.act, t.restart, t.owner == w.owner, min (w.now - t.at_) (startHold + 1))
-    imgGivenUp := w.st.givenUp.contains w.img
     flags := (w.restart, w.stale, w.newer, w.manual)
     urgent := w.urgentAt.bind fun u => if w.now < u + urgentFor then some (w.now - u) else none }
 
