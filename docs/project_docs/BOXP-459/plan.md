@@ -23,6 +23,13 @@ GitHub の IdP は data source で読むだけの共有資源なので消えな�
 3. merge 後の apply の成功と、DNS の応答が消えたことを確かめる。
 4. 別の PR でこのディレクトリと、`docs/project-structure.md` などの記載を消す。
 
+`docs/infra-diagram-refresh/iac-baseline.json` は週次のインフラ図の確認が管理する基準なので、ここでは直さない。次の確認が差分として扱う。
+
+## 結果
+
+- 2026-12-31: #17503 の apply で 7 件を削除（追加 0・変更 0）。
+- 続く PR で、このディレクトリと `docs/project-structure.md` の記載を消す。
+
 ## 戻し方
 
-merge 前なら `destroy: true` を外す。apply の後に戻す時は、定義から作り直す。Tunnel の ID と token は新しい値になる。
+Git の履歴から定義を戻し、作り直す。Tunnel の ID と token は新しい値になる。

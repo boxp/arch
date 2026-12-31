@@ -107,7 +107,6 @@
 │   ├── external-secrets-operator/   # 外部シークレット操作ツールの設定
 │   ├── k8s/                         # クラスター全体の設定
 │   ├── k8s-ecr-token-updater/       # AWS ECRトークン更新ツールの設定
-│   ├── kubernetes-dashboard/        # Kubernetesダッシュボードの設定
 │   ├── local-volume-provisioner/    # ローカルボリュームプロビジョナーの設定
 │   ├── longhorn/                    # Longhornストレージシステムの設定
 │   ├── obsidian-self-live-sync/     # Obsidian同期アプリケーションの設定
