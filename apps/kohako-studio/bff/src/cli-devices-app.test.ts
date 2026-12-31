@@ -562,6 +562,15 @@ it('本人が失効すると、その端末から始まった進行中の返事�
   expect((await s.home('owner', 'POST', `cli-devices/${pc.id}/revoke`, {})).status).toBe(404)
 })
 
+/** 会話を保存する場所を 1 つ作って使い、終わったら消す。 */
+async function withStore(run: (store: string) => Promise<void>) {
+  const store = await mkdtemp(join(tmpdir(), 'cli-devices-'))
+  try {
+    await run(store)
+  } finally {
+    await rm(store, { recursive: true, force: true })
+  }
+}
 it('確かめ直せるのは、その端末から送った発言だけ。本人やほかの端末の依頼は、止めた後でもやり直せない', async () => {
   const s = await setup()
   const is01 = await s.add('IS01'),
@@ -600,8 +609,7 @@ it('確かめ直せるのは、その端末から送った発言だけ。本人�
 })
 
 it('家を再起動しても、履歴に端末の名前が残り、失効すると続いている返事も止まる', async () => {
-  const store = await mkdtemp(join(tmpdir(), 'cli-devices-'))
-  try {
+  await withStore(async (store) => {
     const s = await setup({ store })
     const d = await s.add('IS01')
     await s.device(d, 'POST', 'messages', s.msg('dev-0001'))
@@ -611,12 +619,24 @@ it('家を再起動しても、履歴に端末の名前が残り、失効する�
     expect((await t.home('owner', 'GET', 'conversation/transcript')).body.items).toMatchObject([
       { requestId: 'dev-0001', status: 'pending', origin: 'device', device: 'IS01' },
     ])
+    expect(t.stop).not.toHaveBeenCalled()
     expect((await t.home('owner', 'POST', `cli-devices/${d.id}/revoke`, {})).status).toBe(200)
     await vi.waitFor(() => expect(t.stop).toHaveBeenCalledWith('run-dev-0001'))
     await t.conversations.owner.flush()
-  } finally {
-    await rm(store, { recursive: true, force: true })
-  }
+  })
+})
+
+it('失効を保存した直後、返事を止める前に家が落ちても、起き直した時に止める', async () => {
+  await withStore(async (store) => {
+    const s = await setup({ store })
+    const d = await s.add('IS01')
+    await s.device(d, 'POST', 'messages', s.msg('dev-0001'))
+    await vi.waitFor(() => expect(s.runs).toHaveLength(1))
+    await s.conversations.owner.flush()
+    const t = await setup({ store, saved: { value: { devices: [] } } })
+    await vi.waitFor(() => expect(t.stop).toHaveBeenCalledWith('run-dev-0001'))
+    await t.conversations.owner.flush()
+  })
 })
 
 it('端末の側で登録を消した時も、その端末から始まった進行中の返事を止める', async () => {

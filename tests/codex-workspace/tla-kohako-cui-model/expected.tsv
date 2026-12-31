@@ -28,9 +28,14 @@ device	Settles	ok
 device	NeverRefusedLate	violated
 device	NeverLeftover	violated
 device	NeverUnsavedReturns	violated
+device	NeverRenewsGone	violated
+device	NeverStoppedReply	violated
 device-bad-no-recheck	NoneAfterRevoke	violated
 device-bad-stale-writes	NoRevival	violated
 device-bad-no-boot-rule	NoReplay	violated
 device-bad-ack-unsaved	NoRevival	violated
 device-bad-new-key	NoOrphan	violated
 device-bad-erase-on-edge	NoNeedlessErase	violated
+device-bad-renew-revives	NoRevival	violated
+device-bad-forget-origin	RepliesStop	violated
+device-bad-no-sweep	RepliesStop	violated

@@ -48,7 +48,7 @@ done
 # 登録した端末。状態が多いので、壊した版は狙った性質だけを見る。
 device() { # 版 性質 発言の写しの数 故障の数 [壊す定数]
   local c flags=""
-  for c in NoRecheck StaleWrites NoBootRule AckUnsaved NewKeyOnRetry EraseOnEdge; do
+  for c in NoRecheck StaleWrites NoBootRule AckUnsaved NewKeyOnRetry EraseOnEdge RenewRevives ForgetOrigin NoSweep; do
     [[ "${c}" == "${5:-}" ]] && flags+=" ${c}=TRUE" || flags+=" ${c}=FALSE"
   done
   add "$1 $2 KohakoCliDevice MaxCopies=$3 MaxFaults=$4${flags}"
@@ -59,12 +59,17 @@ device device Settles 1 1
 device device NeverRefusedLate 2 2
 device device NeverLeftover 2 2
 device device NeverUnsavedReturns 2 2
+device device NeverRenewsGone 2 2
+device device NeverStoppedReply 2 2
 device device-bad-no-recheck NoneAfterRevoke 2 2 NoRecheck
 device device-bad-stale-writes NoRevival 2 2 StaleWrites
 device device-bad-no-boot-rule NoReplay 2 2 NoBootRule
 device device-bad-ack-unsaved NoRevival 2 2 AckUnsaved
 device device-bad-new-key NoOrphan 2 2 NewKeyOnRetry
 device device-bad-erase-on-edge NoNeedlessErase 2 2 EraseOnEdge
+device device-bad-renew-revives NoRevival 2 2 RenewRevives
+device device-bad-forget-origin RepliesStop 2 2 ForgetOrigin
+device device-bad-no-sweep RepliesStop 2 2 NoSweep
 
 check() { # checks の 1 行を調べ、結果の 1 行をファイルに書く
   local name p module consts c kind=INVARIANT base result detail

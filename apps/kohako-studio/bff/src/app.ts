@@ -312,6 +312,13 @@ export function createApp(opts: {
     // BOXP-1198 決まり 19: Even の接続口へ返す返答の文・進行表示から、保存中の座標と一致する数値を伏せる。
     return principal === 'evenai' ? redactDeep(shown, opts.location?.owner?.fix() ?? null) : shown
   }
+  /** BOXP-1557: 登録が消えた端末から始まった、進行中の返事を止める。 */
+  const stopReplies = (gone: (id: string) => boolean) => {
+    for (const e of conversations?.owner.where((e) => e.status === 'pending' && !!e.device && gone(e.device.id)) ?? [])
+      void conversations?.owner.cancel(e.requestId).catch(() => undefined)
+  }
+  // 失効を保存してから返事を止めるまでの間に落ちた時のために、起動した時にも見る。
+  stopReplies((id) => !opts.cliDevices?.active(id))
   return async (incoming: IncomingMessage, res: ServerResponse) => {
     let req = incoming
     const json = (status: number, data: unknown) => {
@@ -465,10 +472,7 @@ export function createApp(opts: {
                 body: `kohako CLI の端末「${d.name}」が登録され、次からは QR なしで家の会話を読み、話せます。覚えがなければ、家の画面の 設定 →「登録した端末」で失効してください。`,
                 createdAt: new Date(d.createdAt).toISOString(),
               }),
-            stop: (id) => {
-              for (const e of conversations?.owner.where((e) => e.status === 'pending' && e.device?.id === id) ?? [])
-                void conversations?.owner.cancel(e.requestId).catch(() => undefined)
-            },
+            stop: (id) => stopReplies((from) => from === id),
           },
           json,
         )
