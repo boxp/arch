@@ -50,7 +50,7 @@ gh workflow run build-orange-pi-images.yml -f node_name=shanghai-1
 4. **kernel の検査**: `.github/scripts/verify-orange-pi-image-kernel.sh` が、修正済み kernel で起動する構成かを確かめる。違えばアップロードせずに失敗する
 5. **S3アップロード**: 圧縮イメージをS3にアップロード
 
-固定した版が apt.armbian.com から消えると build は失敗します。`fixed-kernel.sh` の `FIXED_KERNEL_VERSION` を新しい版へ上げてください（新版は Renovate の Dependency Dashboard の Pending Approval に出ます。チェックすると PR が作られ、自動 merge はしません）。
+固定した版が apt.armbian.com から消えると build は失敗します。`fixed-kernel.sh` の `FIXED_KERNEL_VERSION` を新しい版へ上げてください（Renovate も PR を出しますが、自動 merge はしません）。
 
 ### 3. 生成されるアーティファクト
 
