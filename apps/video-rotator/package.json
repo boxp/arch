@@ -17,5 +17,8 @@
   "dependencies": {
     "@ffmpeg/ffmpeg": "^0.13.0",
     "@ffmpeg/util": "^0.13.0"
+  },
+  "overrides": {
+    "ws": "^8.23.4"
   }
 }
