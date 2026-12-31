@@ -971,6 +971,12 @@
       automerge: false,
       addLabels: ["manual-review-required"],
     },
+    // 2023-minimal のままの更新は digest だけなので、preset の digest 無効 (enabled: false) をこの依存に限って戻す。
+    {
+      matchPackageNames: ["public.ecr.aws/amazonlinux/amazonlinux"],
+      matchUpdateTypes: ["digest"],
+      enabled: true,
+    },
     // ⏸ BOXP-1125 [HASHICORP-HOLD] 一時抑止 (理由・解除条件・監視先の正本は docs/project_docs/BOXP-590/blockers.md)。
     // 2026-12-07 の Aikido の報告 (HashiCorp の CI から release 署名鍵や Terraform Registry 同期 token が
     // 流出した疑い。HashiCorp の公式確認はまだない) を受け、HashiCorp が発行・署名する依存の新版を
