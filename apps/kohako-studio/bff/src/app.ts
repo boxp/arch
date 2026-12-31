@@ -1494,6 +1494,8 @@ export function createApp(opts: {
       // 台帳に残る）。新しい発言は Even 保留を台帳に書き終えてから Hermes へ送る（書けなければ送らず 503）。
       // 行は会話と受付番号の組。同じ受付番号の発言が書き込み待ちで重なっても行は 1 つで共有し、重なった要求が全部
       // 片付いた時にその依頼を Even の会話が受け付けていなければ外す（後から断られた要求が先に受け付けた依頼の行を消さない）。
+      // BOXP-1557: 確かめてから会話に入れるまでの間に、失効・期限切れになった端末か。
+      const lost = () => !!device && !opts.cliDevices?.active(device.id)
       // BOXP-1326: 本人の発言から停止・再開・記録拒否を拾い、待っている話しかけを取り下げる。話しかけの直後の返事には
       // 元の文を Hermes へ渡す本文の末尾にだけ添える（履歴・hash には入れない）。検証用の発言は見ない。
       if (opts.talk && input.kind === 'text' && principal !== 'verifier') {
@@ -1502,6 +1504,7 @@ export function createApp(opts: {
           home: (principal === 'owner' || principal === 'device') && !input.visit,
           requestId: input.requestId,
           accepted: !conv.get(input.requestId) && !conv.busy(),
+          lost,
         })
         if (note) input.note = note
         if (x.expiresAt <= now()) return json(410, { error: 'expired' })
@@ -1549,8 +1552,8 @@ export function createApp(opts: {
           ledger?.claimed('even', { conv: EVENAI_CONV, requestId: input.requestId }))
       )
         return json(409, { error: 'request_conflict' })
-      // BOXP-1557: 確かめてからここまでの間に失効・期限切れになった端末の発言は入れない（ここから submit までは待たない）。
-      if (device && !opts.cliDevices?.active(device.id)) return json(401, { error: 'device_refused' })
+      // ここから submit までは待たない。
+      if (lost()) return json(401, { error: 'device_refused' })
       const isNew = !conv.get(input.requestId),
         roomText = roomNote?.text ?? ''
       const entry =

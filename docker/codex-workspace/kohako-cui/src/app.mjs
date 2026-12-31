@@ -49,8 +49,10 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
   const editor = createEditor()
   let items = [], rev, offline = false, login = false, hint = '', fromBottom = 0, seen = 0, page = 10, cols = 60
   let guardUntil = 0, confirm = null, pick = -1, refreshing = null
-  // form は「この端末の登録」の画面 {name, busy, message}。notice はログイン画面に出す理由。
+  // form は「この端末の登録」の画面 {name, busy, message}。notice は登録について伝える文（tell）。
   let form = null, notice = ''
+  /** 開いてから、家の初めの答えが来るまで。 */
+  let connecting = false
 
   const sender = createSender({
     api, now, serverNow, sleep, newId,
@@ -85,6 +87,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     if (refreshing) return refreshing
     const mine = (async () => {
       const { status, body } = await api.transcript(rev)
+      connecting = false
       // 登録を失う前や、ログインし直す前に聞いた答え。
       if (refreshing !== mine) return
       login = status === 401 || status === 403
@@ -123,24 +126,29 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
       notice = UNUSED[device?.problem] ?? ''
       return signIn()
     }
+    connecting = true
     void refresh()
     void device?.look(api).then(() => {
       const left = device.expiresAt - serverNow()
-      if (device.expiresAt && left < 7 * DAY_MS) hint = `この端末の登録は、あと ${Math.ceil(left / DAY_MS)} 日で切れます。^L で QR を通してから ^G で延ばせます。`
+      if (device.expiresAt && left < 7 * DAY_MS) tell(`この端末の登録は、あと ${Math.ceil(left / DAY_MS)} 日で切れます。^L で QR を通してから ^G で延ばせます。`)
       onChange()
     })
+    // 電波が黙ると答えまで 20 秒かかるので、待たずに画面を出す。
+    onChange()
+  }
+  /** 登録について伝える。下の 1 行には入りきらないので、会話の末尾に全文を出し、次に送るまで残す。 */
+  function tell(text) {
+    notice = text
+    fromBottom = 0
   }
   /** この端末の登録が無くなった。画面の会話を消し、理由を出して QR へ戻る。書きかけは残す。 */
   function deviceGone(reason) {
     // 消した答えを待つ間は閉じない。答えはこの画面に出す。
     if (!form?.busy) form = null
     hint = ''
+    tell(reason)
     // QR のログインが通っていれば、会話はそのまま続けられる。
-    if (access.valid) {
-      hint = reason
-      return
-    }
-    notice = reason
+    if (access.valid) return
     login = true
     items = []
     rev = undefined
@@ -175,7 +183,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
         Object.assign(mine, { busy: false, message })
         if (ok) {
           form = null
-          hint = message
+          tell(message)
         }
         onChange()
       })
@@ -190,7 +198,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
       mine.busy = false
       if (kept) {
         form = null
-        hint = `${home}ほかの kohako が登録し直したので、この端末は登録されたままです。`
+        tell(`${home}ほかの kohako が登録し直したので、この端末は登録されたままです。`)
       } else deviceGone(left ? `${keyLeft(left)} ${home}` : home + (told ? '' : '鍵は消しました。'))
       onChange()
     })
@@ -236,6 +244,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
       return
     }
     editor.text = ''
+    notice = ''
     pick = -1
     fromBottom = 0
     guardUntil = now() + COMMIT_GUARD_MS
@@ -358,7 +367,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     const { phase, view, since } = sender.state
     const cut = offline || sender.state.offline ? '切断中・つなぎ直しています' : ''
     if (login || sender.state.login) return 'ログイン切れ'
-    if (phase === 'idle') return cut || (speech?.phase === 'speaking' ? '読み上げ中' : '待機中')
+    if (phase === 'idle') return cut || (connecting ? '家につないでいます' : speech?.phase === 'speaking' ? '読み上げ中' : '待機中')
     if (phase === 'posting' && !sender.state.doubt) return '送信中'
     if (phase !== 'tracking') return '届いたか確認中'
     if (cut) return cut
@@ -424,7 +433,6 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     const view = sender.busy ? sender.state.view : null
     if (view?.approval)
       block('許可が必要です', 0, `${view.approval.summary}\n家の画面（kohako-home）で許可か拒否を選んでください。ここでは ^C で止めるだけできます。`)
-    // QR の画面を閉じても、登録が無くなった理由を読めるようにする（小さな QR の画面には入りきらない）。
     if (notice) block('この端末の登録', 0, notice)
     return out
   }

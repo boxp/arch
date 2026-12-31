@@ -309,7 +309,7 @@ function deviceSetup({ skew = 0 } = {}) {
   const own = () => clock + skew
   /** PC の既定のブラウザ。live なら、本人のログインが残っていて、開くだけで通る。 */
   const browser = { live: false, opened: 0 }
-  function open({ fs, onQuit } = {}) {
+  function open({ fs, onQuit, onChange } = {}) {
     // 家の応答の時刻で、時計のずれを知る（main.mjs の timed と同じ）。
     let naps = 0, known = 0
     const timed = async (url, init) => {
@@ -330,7 +330,7 @@ function deviceSetup({ skew = 0 } = {}) {
     }
     const device = createDevice({ origin: ORIGIN, file, now: own, fs: { ...nodeFs, ...fs, openSync }, onGone: (left) => app.deviceGone(left) })
     const api = createApi({ base: `${ORIGIN}/kohako/api/v1/`, headers: login.headers, device, fetch: timed })
-    const app = createApp({ api, login, device, deviceName: 'is01', now: own, serverNow: () => own() + known, onQuit, sleep: () => new Promise((r) => { if (++naps < 30_000) setImmediate(r) }) })
+    const app = createApp({ api, login, device, deviceName: 'is01', now: own, serverNow: () => own() + known, onQuit, onChange, sleep: () => new Promise((r) => { if (++naps < 30_000) setImmediate(r) }) })
     const keys = createKeys()
     const cli = {
       app, api, login, device,
@@ -398,6 +398,17 @@ test('決まり 1・2・7: QR を通して ^G → 名前 → Enter。開き直�
   assert.match(again.screen(), /昨日の話/)
   assert.match(again.screen(), /登録端末/)
   assert.equal(t.home.log.at(-1).by, 'IS01')
+})
+
+test('決まり 21: 名前が長くても、登録できたことと、次から QR が要らないことを、小さな画面で最後まで読める', async () => {
+  const t = deviceSetup(), name = 'あ'.repeat(32)
+  const cli = t.open()
+  await cli.qr()
+  cli.type(`\x07\x15${name}`)
+  t.tick(1000)
+  cli.type('\r')
+  await cli.settle()
+  assert.ok(cli.screen(26, 60).replace(/\s/g, '').includes(`「${name}」として登録しました。次からはQRなしで開けます。`), cli.screen(26, 60))
 })
 
 test('決まり 1: QR を通していない時の ^G は、登録せずに案内だけを出す', async () => {
@@ -790,13 +801,20 @@ test('決まり 10: ほかの人も読める鍵・壊れた鍵・ほかの場所
   }
 })
 
-test('ほかの家のための鍵は使わない', async () => {
+test('決まり 6: 別の家の鍵は使わず、上書きもしない。場所を出して断る', async () => {
   const t = await enrolled()
-  writeFileSync(t.file, JSON.stringify({ ...t.saved(), origin: 'https://other.example' }), { mode: 0o600 })
+  const other = JSON.stringify({ ...t.saved(), origin: 'https://other.example' })
+  writeFileSync(t.file, other, { mode: 0o600 })
   const before = t.home.log.length
   const cli = t.open()
   await until(() => cli.login.state.phase === 'waiting')
   assert.equal(t.home.log.length, before)
+  await cli.qr()
+  await cli.enroll('IS01')
+  assert.equal(readFileSync(t.file, 'utf8'), other)
+  assert.deepEqual(readdirSync(dirname(t.file)), ['device.json'])
+  assert.equal(t.home.devices.size, 1, '家に、鍵の無い登録を増やしている')
+  assert.ok(cli.screen().replace(/\s/g, '').includes(`別の家の登録の鍵があるので、登録していません。要らなければ手で消してください:${t.file}`), cli.screen())
 })
 
 test('決まり 11: QR でログインしている間はそちらを使い、24 時間で切れたら登録の方へ自動で戻る', async () => {
@@ -858,6 +876,22 @@ test('決まり 19: 登録が無くなっても、ブラウザに残ったログ
     await until(() => cli.login.state.phase === 'in')
     assert.equal(t.browser.opened, 1)
   }
+})
+
+test('決まり 7: 開いたらすぐに画面を出す。家が黙っている間は「家につないでいます」、答えが来たら会話', async () => {
+  const t = await enrolled()
+  t.home.bff.receive({ requestId: 'old', text: '昨日の話', expiresAt: t.now() + 1000 })
+  const release = t.home.hold('conversation/transcript')
+  let drawn = 0
+  const cli = t.open({ onChange: () => { drawn++ } })
+  assert.equal(drawn, 1, '家の答えを待つ間、何も描いていない')
+  await cli.settle()
+  assert.match(cli.screen(), /家につないでいます/)
+  assert.doesNotMatch(cli.screen(), /待機中/)
+  release()
+  await cli.settle()
+  assert.match(cli.screen(), /待機中/)
+  assert.match(cli.screen(), /昨日の話/)
 })
 
 test('決まり 7: 圏外のまま開いて、家と一度もつながらないうちは送らない。文は残り、つながった後の Enter で送る', async () => {
@@ -1162,6 +1196,38 @@ test('決まり 21: QR でログインしている間に登録を消しても、
   assert.match(t.first.screen(), /返事: hello/)
 })
 
+test('決まり 21: QR でログインして読み返している小さな画面でも、結果を最後まで読める。続けて打っても消えず、次に送ると消える', async () => {
+  for (const [prepare, told] of [
+    [(t) => { t.home.down = true }, /家の画面で「IS01」を失効してください（設定→「登録した端末」）。.*確かめられませんでした。鍵は消しました。/],
+    [(t) => { t.stuck = true }, /鍵のファイルを消せませんでした。手で消してください:.*device\.jsonこの端末の登録を消しました。/],
+  ]) {
+    const t = await enrolled()
+    const rmSync = (path, how) => {
+      if (t.stuck && path === t.file) throw Object.assign(new Error('EROFS'), { code: 'EROFS' })
+      return nodeFs.rmSync(path, how)
+    }
+    t.home.bff.receive({ requestId: 'old', text: '長い話\n'.repeat(60), expiresAt: t.now() + 1000 })
+    const cli = t.open({ fs: { ...nodeFs, rmSync } })
+    await cli.qr()
+    prepare(t)
+    cli.screen(26, 60)
+    cli.app.input({ key: 'pageup' })
+    assert.match(cli.screen(26, 60), /下に\d+行/)
+    cli.type('\x07xx')
+    await cli.settle()
+    assert.equal(cli.login.state.phase, 'in')
+    const shown = () => cli.screen(26, 60).replace(/\s/g, '')
+    assert.match(shown(), told)
+    cli.type('xx')
+    assert.match(shown(), told)
+    t.home.down = false
+    cli.type('\r')
+    await cli.settle()
+    assert.doesNotMatch(shown(), told)
+    assert.match(shown(), /返事:xx/)
+  }
+})
+
 test('決まり 21: 家につながらない時は鍵だけを消し、家の画面での失効を案内する', async () => {
   const t = await enrolled()
   const cli = t.open()
@@ -1244,7 +1310,7 @@ test('決まり 21: 消した答えを待つ間に、同じ端末のほかの ko
   await cli.settle()
   assert.deepEqual(t.saved(), fresh)
   assert.deepEqual([...t.home.devices.keys()], [fresh.id])
-  assert.match(cli.screen(), /前の登録を消しました[^]*登録されたままです/)
+  assert.match(cli.screen(26, 60).replace(/\s/g, ''), /前の登録を消しました.*この端末は登録されたままです。/)
   await cli.app.refresh()
   assert.equal(cli.login.state.phase, 'out')
   assert.match(cli.screen(), /待機中/)
@@ -1375,7 +1441,7 @@ test('決まり 20: 残り 7 日を切ると、開いた時に延ばし方が出
   t.tick(4 * DAY)
   cli = t.open()
   await cli.settle()
-  assert.match(cli.screen(), /あと 6 日[^]*\^L[^]*\^G/)
+  assert.match(cli.screen(26, 60).replace(/\s/g, ''), /あと6日.*\^LでQRを通してから\^Gで延ばせます。/)
 })
 
 test('登録の名前をかなで打った時、確定直後の Enter では登録しない', async () => {

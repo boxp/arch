@@ -15,6 +15,7 @@ import { createHermes } from './hermes.js'
 import type { createKanban } from './kanban.js'
 import { createNotifications } from './notifications.js'
 import { signedText } from './phone-relay.js'
+import { createTalk, type Talk } from './talk.js'
 
 const ISSUER = 'https://team.cloudflareaccess.com'
 const DEVICE_AUD = 'def456'
@@ -95,6 +96,8 @@ async function setup(
     devices?: boolean
     access?: boolean
     observe?: () => Promise<void>
+    /** 本物の、家から話しかける仕組み。 */
+    talk?: Talk
     store?: string
     saved?: { value: unknown }
     /** 起動した時から届かない、停止の頼みの数。 */
@@ -170,6 +173,7 @@ async function setup(
     } as unknown as ReturnType<typeof createKanban>,
     kanbanApply: {} as never,
     ...(o.observe ? { talk: { observe: async () => void (await o.observe?.()), peek: () => null } as never } : {}),
+    ...(o.talk ? { talk: o.talk } : {}),
   })
   const server = createServer((req, res) => void app(req, res))
   servers.push(server)
@@ -599,6 +603,46 @@ it('失効した後は会話に入らない。確かめてから入れるまで�
   expect(s.runs).toHaveLength(0)
   expect((await s.home('owner', 'GET', 'conversation/transcript')).body.items).toEqual([])
 })
+
+it.each([false, true])(
+  '順番を待つ間に失効した端末の発言では、家から話しかける設定も変えない（失効: %s）',
+  async (revoked) => {
+    let open = () => {}
+    const gate = new Promise<void>((r) => {
+      open = r
+    })
+    let disk: unknown
+    const talk = await createTalk({
+      store: {
+        load: async () => undefined,
+        save: async (v) => {
+          await gate
+          disk = structuredClone(v)
+        },
+      },
+      now: Date.now,
+      startAt: Date.now() - 1000,
+      source: () => [],
+      lastUse: () => 0,
+      busy: () => false,
+      notices: () => [],
+      log: () => {},
+      sweepMs: 0,
+    })
+    const s = await setup({ talk })
+    const d = await s.add('IS01')
+    // 前の発言の保存が終わらず、端末の発言は順番を待っている。
+    const before = talk.observe({ text: '今日は記録なし', home: true, requestId: 'home-0001', accepted: true })
+    const observe = vi.spyOn(talk, 'observe')
+    const sending = s.device(d, 'POST', 'messages', s.msg('dev-0001', 'もう話しかけないで'))
+    await vi.waitFor(() => expect(observe).toHaveBeenCalled())
+    if (revoked) expect((await s.home('owner', 'POST', `cli-devices/${d.id}/revoke`, {})).status).toBe(200)
+    open()
+    await before
+    expect((await sending).status).toBe(revoked ? 401 : 202)
+    expect(disk).toMatchObject({ stopped: !revoked })
+  },
+)
 
 it('本人が失効すると、その端末から始まった進行中の返事だけを止める', async () => {
   const s = await setup()

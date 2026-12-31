@@ -55,7 +55,10 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
         return null
       }
       const { id, name, key, access, origin: home } = JSON.parse(fs.readFileSync(fd, 'utf8'))
-      if (home !== origin) return null
+      if (home !== origin) {
+        problem = 'other'
+        return null
+      }
       if (![id, name, access.id, access.secret].every(isText)) throw new Error('形が違う')
       return { id, name, access, key: createPrivateKey({ key: Buffer.from(key, 'base64url'), format: 'der', type: 'pkcs8' }) }
     } catch {
@@ -171,7 +174,7 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     get expiresAt() {
       return expiresAt
     },
-    /** ファイルはあったが使わなかった理由: 'open'（ほかの人も読める）| 'broken' */
+    /** ファイルはあったが使わなかった理由: 'open'（ほかの人も読める）| 'broken' | 'other'（別の家の鍵） */
     get problem() {
       return problem
     },
@@ -221,6 +224,10 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       if (!place) return { ok: false, message: 'ほかの kohako が登録の途中です。少し待ってから、もう一度 Enter を押してください。' }
       // 待つ間に、ほかの kohako が登録を済ませていることがある。
       if (!saved) device.load()
+      if (problem === 'other') {
+        place.discard()
+        return { ok: false, message: `別の家の登録の鍵があるので、登録していません。要らなければ手で消してください: ${file}` }
+      }
       const renew = saved
       if (!renew) asking ??= generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
       const key = renew?.key ?? asking
