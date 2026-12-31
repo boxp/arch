@@ -924,6 +924,8 @@
         "https://github.com/vladmandic/sdnext",
         "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo",
         "antigravity-cli",
+        // BOXP-1546: image に入れる Cursor CLI。checksum は無く、CI も起動までは見ないので手で merge する。
+        "cursor-agent",
       ],
       enabled: true,
       internalChecksFilter: "flexible",
@@ -938,6 +940,33 @@
     {
       matchManagers: ["dockerfile"],
       matchPackageNames: ["ghcr.io/actions/actions-runner"],
+      internalChecksFilter: "flexible",
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
+    // BOXP-1546: Firefox ESR も公開時刻が無く、上と同じ理由で PR が出なかった。セキュリティ修正を含むので曜日の
+    // 制限は付けない。vrchat-unity と注文係の試験は同じ版を使うので 1 つの PR にまとめ、2 か所の FIREFOX_SHA256
+    // (言語が ja と en-US で値は別) を同じ PR で手で更新する。注文係の試験は .github/workflows にあり、上の週次 group
+    // (BOXP-207) に入ると checksum 不一致で週次 PR 全体の CI が落ちるため、groupName と schedule をここで上書きする。
+    {
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["firefox-esr"],
+      groupName: "firefox-esr",
+      additionalBranchPrefix: "",
+      commitMessageSuffix: "",
+      separateMajorMinor: false,
+      schedule: ["at any time"],
+      internalChecksFilter: "flexible",
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
+    // BOXP-1546: 次の 2 つも公開時刻が無く PR が出なかった。PR は自動で作り、上げるかは merge の時に人が決める
+    // (2026-12-31 本人の判断。Dashboard での事前の承認は付けない)。
+    // - linux-image-current-sunxi64: 稼働中の control plane (shanghai-1..3) と同じ版に揃える固定で、PR の CI は
+    //   image を build しない。実機の kernel を上げる時に、image の build と一緒に merge する。
+    // - amazonlinux: Terraform の隔離試験の土台。major (2027 など) も PR にする。
+    {
+      matchPackageNames: ["linux-image-current-sunxi64", "public.ecr.aws/amazonlinux/amazonlinux"],
       internalChecksFilter: "flexible",
       automerge: false,
       addLabels: ["manual-review-required"],
