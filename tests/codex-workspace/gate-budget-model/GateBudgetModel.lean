@@ -1,7 +1,7 @@
 import Std.Data.HashSet
 
 /-!
-# Task Board runner: PR gate 失敗予算（ticket pool）と run 開始の予約の小さなモデル (BOXP-673, BOXP-753)
+# Task Board runner: PR gate 失敗予算（ticket pool）と run 開始の予約の小さなモデル (BOXP-673, BOXP-753, BOXP-1544)
 
 ticket 2 件 (T1・T2)、PR 2 件 (P1・P2)、unit（PR 1 件あたりの枠）は 2。
 規則は docs/project_docs/BOXP-369・448・450 の文章から起こした。規則の日本語での説明・定理との対応・
@@ -45,6 +45,9 @@ structure Tk where
   mark : Nat := 0
   /-- 補充で引き上げた上限の合計。 -/
   bonus : Nat := 0
+  /-- BOXP-1544: P1・P2 をこの ticket が PR gate に通したことがあるか（合否・持ち主を問わない）。 -/
+  g1 : Bool := false
+  g2 : Bool := false
   deriving DecidableEq, Hashable, Repr
 
 structure St where
@@ -84,11 +87,12 @@ def owner (s : St) : P → Option T
   | .P1 => s.o1
   | .P2 => s.o2
 
-/-- 持ち主がまだいない PR は、最初に通した ticket のものになる。いちど決まった持ち主は変わらない。 -/
+/-- 持ち主がまだいない PR は、最初に通した ticket のものになる。いちど決まった持ち主は変わらない。
+通したことは、持ち主でなくても ticket ごとに残る（BOXP-1544）。 -/
 def claim (s : St) (t : T) (p : P) : St :=
   match p with
-  | .P1 => if s.o1 = none then { s with o1 := some t } else s
-  | .P2 => if s.o2 = none then { s with o2 := some t } else s
+  | .P1 => setTk { s with o1 := if s.o1 = none then some t else s.o1 } t { tk s t with g1 := true }
+  | .P2 => setTk { s with o2 := if s.o2 = none then some t else s.o2 } t { tk s t with g2 := true }
 
 /-- ticket の失敗の総数。 -/
 def used (s : St) (t : T) : Nat := (tk s t).f1 + (tk s t).f2
@@ -124,7 +128,12 @@ def refresh (s : St) (t : T) : St :=
     else setTk s t { tk s t with pend := false }
   else s
 
-/-- 別 ticket の動いている run が予約している PR に、この ticket が失敗したことのある PR が含まれる。 -/
+/-- 触った PR（規則 10）: この ticket が PR gate に通した PR と、失敗を数えた PR。持ち主かどうか・除外されたかは見ない。 -/
+def touched (k : Tk) : P → Bool
+  | .P1 => k.g1 || decide (0 < k.f1)
+  | .P2 => k.g2 || decide (0 < k.f2)
+
+/-- この PR を、ticket の動いている run が予約している。 -/
 def holds (k : Tk) : P → Bool
   | .P1 => match k.run with
     | none => false
@@ -133,9 +142,10 @@ def holds (k : Tk) : P → Bool
     | none => false
     | some r => r.h2
 
+/-- 別 ticket の動いている run が、この ticket の触った PR を予約している。 -/
 abbrev conflict (s : St) (t : T) : Prop :=
-  (holds (tk s (other t)) .P1 = true ∧ 0 < (tk s t).f1)
-    ∨ (holds (tk s (other t)) .P2 = true ∧ 0 < (tk s t).f2)
+  (holds (tk s (other t)) .P1 = true ∧ touched (tk s t) .P1 = true)
+    ∨ (holds (tk s (other t)) .P2 = true ∧ touched (tk s t) .P2 = true)
 
 /-- 補充を判定する操作の前処理（規則 11）: run の開始（動いている run がないとき）、run の PR gate の結果の記録
 （合格による PR の登録・失敗の計上。動いている run があるとき）、ticket への grant の直前に、受領済みのレビューを判定する。
@@ -152,7 +162,7 @@ def core (s : St) : Ev → St
   | .start t =>
     -- run の開始。動いている run がある・上限に達している・PR が他 ticket の run に予約されている、のどれかなら始めない。
     if (tk s t).run = none ∧ ¬ exhausted s t ∧ ¬ conflict s t then
-      setTk s t { tk s t with run := some ⟨decide (0 < (tk s t).f1), decide (0 < (tk s t).f2), false⟩ }
+      setTk s t { tk s t with run := some ⟨touched (tk s t) .P1, touched (tk s t) .P2, false⟩ }
     else s
   | .finish t => setTk s t { tk s t with run := none }
   | .pass t p =>
@@ -198,7 +208,7 @@ macro "split_run" r:ident : tactic =>
 macro "unfold_model" : tactic =>
   `(tactic| ((try simp only [core, exhausted, conflict, claim] at *)
              (repeat' split)
-             all_goals (try simp only [used, limit, scopeN, holds, tk, setTk, owner, other, unit] at *)))
+             all_goals (try simp only [used, limit, scopeN, holds, touched, tk, setTk, owner, other, unit] at *)))
 
 /-! ### レビューの判定 `refresh` の性質 -/
 
@@ -254,6 +264,12 @@ theorem refresh_keeps (s : St) (t u : T) :
   · simp
   · cases t <;> cases u <;> simp_all [setTk, tk]
 
+theorem refresh_gated (s : St) (t u : T) :
+    (tk (refresh s t) u).g1 = (tk s u).g1 ∧ (tk (refresh s t) u).g2 = (tk s u).g2 := by
+  rcases refresh_shape s t with h | ⟨n, m, b, _, _, h⟩ <;> rw [h]
+  · simp
+  · cases t <;> cases u <;> simp_all [setTk, tk]
+
 theorem refresh_used (s : St) (t u : T) : used (refresh s t) u = used s u := by
   have := refresh_keeps s t u; simp only [used]; omega
 
@@ -266,7 +282,7 @@ theorem refresh_limit_mono (s : St) (t u : T) : limit s u ≤ limit (refresh s t
 theorem refresh_conflict (s : St) (t u : T) : conflict (refresh s t) u ↔ conflict s u := by
   have hu := refresh_keeps s t u
   have ho := refresh_keeps s t (other u)
-  simp only [conflict, holds, ho.2.2.2.2.2.2.1, hu.1, hu.2.1]
+  simp only [conflict, holds, touched, ho.2.2.2.2.2.2.1, hu.1, hu.2.1, refresh_gated s t u]
 
 /-- 上限に達している ticket は補充されない（止まった ticket を動かすのは Owner の grant だけ）。 -/
 theorem exhausted_no_refresh (s : St) (t : T) (h : exhausted s t) : limit (refresh s t) t = limit s t := by
@@ -357,7 +373,7 @@ theorem pre_keeps (s : St) (e : Ev) (u : T) :
 theorem core_never_reset (s : St) (e : Ev) (t : T) :
     used s t ≤ used (core s e) t ∧ (tk s t).additive ≤ (tk (core s e) t).additive
       ∧ (tk s t).legacy ≤ (tk (core s e) t).legacy := by
-  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb⟩, o1, o2⟩ := s
+  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab, ag1, ag2⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb, bg1, bg2⟩, o1, o2⟩ := s
   cases e with
   | start u => cases u <;> cases t <;> unfold_model <;> grind
   | finish u => cases u <;> cases t <;> unfold_model <;> grind
@@ -386,7 +402,7 @@ theorem one_failure_per_run (s : St) (t : T) (p : P) (r : Run)
   have h' : (tk (pre s (.fail t p)) t).run = some r := hp.2.2.2.1 ▸ h
   simp only [step]; rw [← hp.1]
   generalize pre s (.fail t p) = s' at h'
-  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb⟩, o1, o2⟩ := s'
+  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab, ag1, ag2⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb, bg1, bg2⟩, o1, o2⟩ := s'
   cases t <;> cases p <;> unfold_model <;> grind
 
 /-- 規則 3a: 上限は unit を下回らず、旧 grant と追加 grant を足した分、PR 数に応じた分のどちらも下回らない。 -/
@@ -449,7 +465,7 @@ theorem starts_when_budget_remains (s : St) (t : T)
 
 theorem core_owner_is_permanent (s : St) (e : Ev) (p : P) (t : T) (h : owner s p = some t) :
     owner (core s e) p = some t := by
-  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb⟩, o1, o2⟩ := s
+  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab, ag1, ag2⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb, bg1, bg2⟩, o1, o2⟩ := s
   cases e with
   | start u => cases u <;> cases p <;> unfold_model <;> grind
   | finish u => cases u <;> cases p <;> unfold_model <;> grind
@@ -477,7 +493,7 @@ def Ev.isExcl : Ev → Bool
 
 theorem core_limit_only_lowered_by_exclusion (s : St) (e : Ev) (t : T) (h : e.isExcl = false) :
     limit s t ≤ limit (core s e) t := by
-  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb⟩, o1, o2⟩ := s
+  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab, ag1, ag2⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb, bg1, bg2⟩, o1, o2⟩ := s
   cases e with
   | start u => cases u <;> cases t <;> unfold_model <;> grind
   | finish u => cases u <;> cases t <;> unfold_model <;> grind
@@ -499,7 +515,7 @@ theorem exclusion_only_lowers_own (s : St) (t : T) (p : P) :
     limit (step s (.excl t p)) t ≤ limit s t
       ∧ limit (step s (.excl t p)) (other t) = limit s (other t) := by
   simp only [step, pre]
-  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb⟩, o1, o2⟩ := s
+  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab, ag1, ag2⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb, bg1, bg2⟩, o1, o2⟩ := s
   cases t <;> cases p <;> unfold_model <;> grind
 
 /-- ticket 1 件分の不変条件: 失敗の数は上限以下。失敗をまだ数えていない run が動いている間は上限未満。 -/
@@ -530,7 +546,7 @@ theorem tkok_pre (s : St) (e : Ev) (t : T) (h : TkOk s t) : TkOk (pre s e) t := 
 set_option maxHeartbeats 2000000 in
 theorem tkok_core (s : St) (e : Ev) (t : T) (he : e.isExcl = false) (h : TkOk s t) :
     TkOk (core s e) t := by
-  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb⟩, o1, o2⟩ := s
+  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab, ag1, ag2⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb, bg1, bg2⟩, o1, o2⟩ := s
   simp only [TkOk] at *
   cases e with
   | start u => cases u <;> cases t <;> (split_run ar) <;> (split_run br) <;> unfold_model <;> grind
@@ -555,7 +571,7 @@ theorem never_over_limit (s : St) (h : ReachableNoExcl s) (t : T) : used s t ≤
   exact this.1
 
 theorem exclusive_core (s : St) (e : Ev) (h : Exclusive s) : Exclusive (core s e) := by
-  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb⟩, o1, o2⟩ := s
+  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab, ag1, ag2⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb, bg1, bg2⟩, o1, o2⟩ := s
   simp only [Exclusive] at *
   cases e with
   | start u => cases u <;> (split_run ar) <;> (split_run br) <;> unfold_model <;> grind
@@ -579,6 +595,62 @@ theorem reservations_exclusive (s : St) (h : Reachable s) : Exclusive s := by
   induction h with
   | init => simp [Exclusive]
   | step s e _ ih => exact exclusive_core (pre s e) e (exclusive_pre s e ih)
+
+/-- 規則 10b: 触った PR を他 ticket の run が予約している間は、枠が残っていても run は始まらない。 -/
+theorem conflict_does_not_start (s : St) (t : T) (h : conflict s t) :
+    (tk (step s (.start t)) t).run = (tk s t).run := by
+  have hp := pre_keeps s (.start t) t
+  have hc : conflict (pre s (.start t)) t := hp.2.2.2.2.2.2.2.1.mpr h
+  simp only [step]
+  rw [← hp.2.2.2.1]
+  generalize pre s (.start t) = s' at hc
+  cases t <;> unfold_model <;> grind
+
+theorem pre_gated (s : St) (e : Ev) (u : T) :
+    (tk (pre s e) u).g1 = (tk s u).g1 ∧ (tk (pre s e) u).g2 = (tk s u).g2 := by
+  rcases pre_shape s e with h | ⟨t, h⟩ <;> rw [h]
+  · exact ⟨rfl, rfl⟩
+  · exact refresh_gated s t u
+
+/-- PR の持ち主は、その PR を gate に通している。 -/
+def OwnerGated (s : St) : Prop :=
+  ∀ t, (s.o1 = some t → (tk s t).g1 = true) ∧ (s.o2 = some t → (tk s t).g2 = true)
+
+theorem ownergated_core (s : St) (e : Ev) (h : OwnerGated s) : OwnerGated (core s e) := by
+  intro t
+  have h1 := h .T1
+  have h2 := h .T2
+  clear h
+  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab, ag1, ag2⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb, bg1, bg2⟩, o1, o2⟩ := s
+  cases e with
+  | start u => cases u <;> cases t <;> unfold_model <;> grind
+  | finish u => cases u <;> cases t <;> unfold_model <;> grind
+  | pass u p => cases u <;> cases p <;> cases t <;> (split_run ar) <;> (split_run br) <;> unfold_model <;> grind
+  | fail u p => cases u <;> cases p <;> cases t <;> (split_run ar) <;> (split_run br) <;> unfold_model <;> grind
+  | grant u => cases u <;> cases t <;> unfold_model <;> grind
+  | legacy u => cases u <;> cases t <;> unfold_model <;> grind
+  | excl u p => cases u <;> cases p <;> cases t <;> unfold_model <;> grind
+  | review u => cases u <;> cases t <;> unfold_model <;> grind
+  | redeliver u => cases u <;> cases t <;> unfold_model <;> grind
+
+theorem owner_gated (s : St) (h : Reachable s) : OwnerGated s := by
+  induction h with
+  | init => intro t; simp
+  | step s e _ ih =>
+    apply ownergated_core
+    intro t
+    have hp := pre_keeps s e t
+    have hq := pre_gated s e t
+    simp only [owner] at hp
+    rw [hq.1, hq.2, hp.2.2.2.2.1, hp.2.2.2.2.2.1]
+    exact ih t
+
+/-- 規則 10c: どんな操作順・どんな長さでも、持ち主にとってその PR は「触った PR」である
+（失敗が 0 件でも、除外されていても、持ち主の排他は外れない）。 -/
+theorem owner_is_touched (s : St) (h : Reachable s) (t : T) (p : P) (ho : owner s p = some t) :
+    touched (tk s t) p = true := by
+  have := owner_gated s h t
+  cases p <;> simp_all [owner, touched]
 
 /-! ### 規則 11: レビュー補充は有限 -/
 
@@ -606,7 +678,7 @@ theorem refok_refresh (s : St) (t u : T) (h : RefOk s u) : RefOk (refresh s t) u
   · exact h
 
 theorem refok_core (s : St) (e : Ev) (t : T) (h : RefOk s t) : RefOk (core s e) t := by
-  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb⟩, o1, o2⟩ := s
+  obtain ⟨⟨af1, af2, al, aa, ax1, ax2, ar, ap, an, am, ab, ag1, ag2⟩, ⟨bf1, bf2, bl, ba, bx1, bx2, br, bp, bn, bm, bb, bg1, bg2⟩, o1, o2⟩ := s
   simp only [RefOk] at *
   cases e with
   | start u => cases u <;> cases t <;> unfold_model <;> grind
@@ -715,7 +787,11 @@ def seeds : List (List Ev) :=
     [.start .T1, .fail .T1 .P1, .finish .T1, .start .T1, .review .T1],
     -- T1 が 2 回補充を使い切った（次の受領では補充しない）
     [.start .T1, .fail .T1 .P1, .finish .T1, .review .T1, .start .T1, .fail .T1 .P1, .finish .T1,
-     .review .T1, .start .T1, .fail .T1 .P1, .finish .T1] ]
+     .review .T1, .start .T1, .fail .T1 .P1, .finish .T1],
+    -- BOXP-1544: 両方の ticket が P1 を合格で通している（失敗 0 のまま、次に P1 の予約が衝突しうる）
+    [.start .T1, .pass .T1 .P1, .finish .T1, .start .T2, .pass .T2 .P1, .finish .T2],
+    -- BOXP-1544: T1 は P1、T2 は P2 を合格で通している（1529・1530 の形。互いの開始を止めない）
+    [.start .T1, .pass .T1 .P1, .finish .T1, .start .T2, .pass .T2 .P2, .finish .T2] ]
 
 /-- 出発点（操作列 `seed` の後の状態）から `depth - 1` 手以内で届く全ての状態について、そこからの全操作を
 1 回ずつ通る手順の集合（手順は `seed` の後に最長 `depth` 手。`depth` 手目で初めて届く状態は、届くところまでで、

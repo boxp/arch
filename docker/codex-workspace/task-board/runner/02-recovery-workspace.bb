@@ -684,7 +684,7 @@
 
 (defn read-gate-failure-budget []
   (merge {:format-version 1 :failures {} :grants [] :reservations {}
-          :pr-registrations {} :pr-exclusions [] :stagnation-refreshes []}
+          :pr-registrations {} :pr-exclusions [] :stagnation-refreshes [] :start-waits {}}
          (read-edn-file (gate-failure-budget-path) {})))
 
 (defn write-gate-failure-budget! [budget]
@@ -978,36 +978,28 @@
           :statuses statuses
           :exhausted? (boolean (some :exhausted? statuses))})))))
 
-(defn referenced-pr-ids
-  "Canonical PR ids referenced anywhere in `text`.  Matched case-insensitively
-  and without requiring a scheme, so `https://GitHub.com/...` or a bare
-  `github.com/...` cannot slip past the budget check."
-  [text]
-  (->> (re-seq #"(?i)github\.com/[^/\s]+/[^/\s]+/pull/\d+" (or text ""))
-       (keep canonical-pr-id)
-       distinct))
-
-(defn gate-budget-ticket-pr-ids [budget ticket-id ticket-text]
-  ;; PRs the ticket has failed on plus PRs its body/Notes reference.
-  (->> (concat (->> (vals (:failures budget))
-                    (filter #(= ticket-id (:ticket %)))
-                    (keep :pr))
-               (referenced-pr-ids ticket-text))
+(defn gate-budget-touched-prs
+  "BOXP-1544 (spec rule 10): the PRs `ticket-id` took through a PR gate, whoever
+  owns them and whether or not the Owner excluded them, plus the PRs it has
+  failed on.  A PR URL in the ticket's body or Notes is not enough: handover
+  notes that quote each other's PR made tickets hold back each other's start."
+  [budget ticket-id]
+  (->> (concat (vals (:pr-registrations budget)) (vals (:failures budget)))
+       (filter #(= ticket-id (:ticket %)))
+       (keep :pr)
        distinct
+       sort
        vec))
 
-(defn gate-budget-exhausted-in? [budget ticket-id pr-ids]
+(defn gate-budget-exhausted-in? [budget ticket-id]
   (:exhausted? (gate-budget-status budget :ticket ticket-id)))
 
 (defn gate-budget-exhausted-for-ticket?
   "True when the ticket's own cumulative budget is spent. A cheap
   pre-check before taking the ticket lock; `reserve-gate-budget-run!` is the
-  authoritative check.  `ticket-text` is the ticket file content (nil when
-  unreadable)."
-  [ticket-id ticket-text]
-  (let [budget (read-gate-failure-budget)]
-    (gate-budget-exhausted-in? budget ticket-id
-                               (gate-budget-ticket-pr-ids budget ticket-id ticket-text))))
+  authoritative check."
+  [ticket-id]
+  (gate-budget-exhausted-in? (read-gate-failure-budget) ticket-id))
 
 (defn gate-budget-reservation-live?
   "A reservation lives exactly as long as the ticket lock of its run, so a
@@ -1030,37 +1022,65 @@
                      (catch Exception _ live-fallback))]
        (boolean (and lock (= run-id (:run-id lock)) (not (stale-lock? lock))))))))
 
+(defn note-start-wait!
+  "BOXP-1544 (spec rule 12): tell the ticket which PR of which ticket's run it
+  waits for.  The marker carries the wait, so one wait records each PR and holder
+  once however many ticks refuse the start.  A failed write is retried by the
+  next refused tick and never changes the start decision."
+  [ticket-id {:keys [wait-id pr holder]}]
+  (try
+    (let [marker (str "開始待ち（待ち=" wait-id "; PR=" pr "; 使用中=" holder "）:")]
+      (append-note-once! ticket-id marker
+                         (str marker " この票が触った PR " pr " を " holder
+                              " の run が使っているため、この票の run はまだ始めていません。"
+                              "同じ PR に2つの票が同時に書かないための待ちです。その run が終わると自動で始まります。")))
+    (catch Exception e
+      (log! (str "WARN: start wait of " ticket-id " not noted: " (.getMessage e))))))
+
 (defn reserve-gate-budget-run!
   "Authoritative start check, taken after the ticket lock and before any
   lane/Notes transition.  Under the budget lock it re-checks exhaustion and
   serializes runs per PR: while another ticket's live run holds a PR this
-  ticket references or has failed on, this run does not start.  Without that,
-  two tickets could concurrently modify the same PR.  Returns true when the run may start."
-  [ticket-id run-id ticket-text]
-  (with-gate-failure-budget-lock
-   (fn []
-     (let [budget (refresh-gate-budget-for-reviews (read-gate-failure-budget) ticket-id)
-           pr-ids (gate-budget-ticket-pr-ids budget ticket-id ticket-text)
-           live (into {} (filter (comp gate-budget-reservation-live? val))
-                      (:reservations budget))
-           held-by-other (->> (vals live)
-                              (remove #(= ticket-id (:ticket %)))
-                              (mapcat :prs)
-                              set)
-           conflict (first (filter held-by-other pr-ids))
-           exhausted? (gate-budget-exhausted-in? budget ticket-id pr-ids)
-           ok? (and (not exhausted?) (not conflict))]
-       (write-gate-failure-budget!
-        (assoc budget :reservations
-               (cond-> live
-                 ok? (assoc ticket-id {:ticket ticket-id :run-id run-id :prs pr-ids
-                                       :reserved-at (now-str)}))))
-       (cond
-         exhausted? (log! (str "gate failure budget exhausted; not starting " ticket-id
-                               " until an Owner gate-budget-grant"))
-         conflict (log! (str "gate failure budget: " conflict
-                             " is held by another ticket's run; not starting " ticket-id)))
-       ok?))))
+  ticket has touched (`gate-budget-touched-prs`), this run does not start.
+  Without that, two tickets could concurrently modify the same PR.  Returns
+  true when the run may start."
+  [ticket-id run-id]
+  (let [{:keys [ok? wait]}
+        (with-gate-failure-budget-lock
+         (fn []
+           (let [budget (refresh-gate-budget-for-reviews (read-gate-failure-budget) ticket-id)
+                 prs (gate-budget-touched-prs budget ticket-id)
+                 live (into {} (filter (comp gate-budget-reservation-live? val))
+                            (:reservations budget))
+                 holders (into {} (for [r (vals live) :when (not= ticket-id (:ticket r)) pr (:prs r)]
+                                    [pr (:ticket r)]))
+                 conflict (first (filter holders prs))
+                 exhausted? (gate-budget-exhausted-in? budget ticket-id)
+                 ok? (and (not exhausted?) (not conflict))
+                 ;; The wait lasts from the first refusal until the ticket starts
+                 ;; (or is exhausted); its id is the run-id of that refusal.
+                 wait (when (and conflict (not exhausted?))
+                        {:wait-id (get-in budget [:start-waits ticket-id] run-id)
+                         :pr conflict :holder (holders conflict)})]
+             (write-gate-failure-budget!
+              (-> budget
+                  (assoc :reservations
+                         (cond-> live
+                           ok? (assoc ticket-id {:ticket ticket-id :run-id run-id :prs prs
+                                                 :reserved-at (now-str)})))
+                  (assoc :start-waits
+                         (if wait
+                           (assoc (:start-waits budget) ticket-id (:wait-id wait))
+                           (dissoc (:start-waits budget) ticket-id)))))
+             (cond
+               exhausted? (log! (str "gate failure budget exhausted; not starting " ticket-id
+                                     " until an Owner gate-budget-grant"))
+               conflict (log! (str "gate failure budget: " conflict " is held by the run of "
+                                   (:holder wait) "; not starting " ticket-id)))
+             {:ok? ok? :wait wait})))]
+    ;; Outside the budget lock: Notes take the ticket and vault writer locks.
+    (when wait (note-start-wait! ticket-id wait))
+    ok?))
 
 (defn gate-budget-report
   "Japanese stop report.  Built only from counts, gate names, classes and the

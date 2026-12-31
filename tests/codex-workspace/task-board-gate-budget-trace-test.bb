@@ -68,12 +68,12 @@
   [k]
   (let [ticket (tickets k)
         pre-refused? (boolean (and (fs/exists? (gate-failure-budget-path))
-                                   (gate-budget-exhausted-for-ticket? ticket "")))
+                                   (gate-budget-exhausted-for-ticket? ticket)))
         exhausted? (:exhausted? (gate-budget-status (read-gate-failure-budget) :ticket ticket))]
     (when (not= pre-refused? (boolean exhausted?))
       (throw (ex-info "the pre-check disagrees with the ticket's status" {})))
     (if-let [lock (acquire-lock! ticket :implement "In Progress")]
-      (if (reserve-gate-budget-run! ticket (:run-id lock) "")
+      (if (reserve-gate-budget-run! ticket (:run-id lock))
         (do (when pre-refused? (throw (ex-info "a run started although the pre-check refused it" {})))
             (swap! runs assoc k lock)
             1)

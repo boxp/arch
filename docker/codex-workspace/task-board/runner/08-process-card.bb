@@ -13,7 +13,7 @@
                            (catch Exception _ nil)))
         action (if (and (#{:implement :review-fix :blocked-retry} candidate)
                         (fs/exists? (gate-failure-budget-path))
-                        (gate-budget-exhausted-for-ticket? ticket-id ticket-text))
+                        (gate-budget-exhausted-for-ticket? ticket-id))
                  (do (log! (str "gate failure budget exhausted; not starting " ticket-id
                                 " until an Owner gate-budget-grant"))
                      ;; A card left outside Blocked (interrupted transition, or
@@ -45,10 +45,7 @@
                                                         nil))))
                      (do (release-lock! ticket-id lock) nil)
                      (or (not (#{:implement :review-fix :blocked-retry} action))
-                           (reserve-gate-budget-run!
-                            ticket-id (:run-id lock)
-                            (try (slurp (str (ticket-path ticket-id)))
-                                 (catch Exception _ nil))))
+                           (reserve-gate-budget-run! ticket-id (:run-id lock)))
                      lock
                      :else
                      (do (clear-assignment-run! ticket-id (:run-id lock))

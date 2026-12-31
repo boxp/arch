@@ -50,7 +50,7 @@
              (boolean (or (provider-quota-held? ticket-id action assignee)
                           (stagnation-review-held? ticket-id action)
                           (and (#{:implement :review-fix :blocked-retry} action) (fs/exists? (gate-failure-budget-path))
-                               (gate-budget-exhausted-for-ticket? ticket-id (slurp (str (ticket-path ticket-id))))))))
+                               (gate-budget-exhausted-for-ticket? ticket-id)))))
            (catch Exception _ false))))
 
 (defn- seconds-between [from to]
