@@ -931,6 +931,17 @@
       updateNotScheduled: false,
       automerge: false,
     },
+    // BOXP-1545: 自前 CI runner の base image。ghcr.io も公開時刻を返さないので、上の rule と同じ理由で PR が
+    // 出なかった。古い版には GitHub が job を渡さなくなり CI が止まる (BOXP-269 で実際に起きた) ため、
+    // 同じく flexible にして PR を出す (stability-days は pending のまま残る)。曜日の制限は付けない。
+    // merge すると image の build を経て argocd-image-updater が本番の runner へ反映するので、automerge はしない。
+    {
+      matchManagers: ["dockerfile"],
+      matchPackageNames: ["ghcr.io/actions/actions-runner"],
+      internalChecksFilter: "flexible",
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
     // ⏸ BOXP-1125 [HASHICORP-HOLD] 一時抑止 (理由・解除条件・監視先の正本は docs/project_docs/BOXP-590/blockers.md)。
     // 2026-12-07 の Aikido の報告 (HashiCorp の CI から release 署名鍵や Terraform Registry 同期 token が
     // 流出した疑い。HashiCorp の公式確認はまだない) を受け、HashiCorp が発行・署名する依存の新版を
