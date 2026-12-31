@@ -62,7 +62,7 @@ const origin = local ?? ORIGIN
 const login = verify
   ? undefined
   : createLogin({ origin, store: local ? `${local}/store/` : STORE, fetch: timed, now: serverNow, open: openBrowser, onChange: () => paint() })
-const device = verify ? undefined : createDevice({ origin, onGone: (erased) => app.deviceGone(erased) })
+const device = verify ? undefined : createDevice({ origin, onGone: (left) => app.deviceGone(left) })
 const api = createApi(
   verify
     ? { base: process.env.KOHAKO_CUI_BASE ?? VERIFY_BASE, headers: verifierHeaders(process.env.KOHAKO_CUI_TOKEN_FILE), fetch: timed }

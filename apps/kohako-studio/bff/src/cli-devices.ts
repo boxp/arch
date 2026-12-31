@@ -114,11 +114,7 @@ export async function createCliDevices(opts: {
     const t = now()
     devices = devices.filter((d) => t < until(d))
   }
-  const find = (id: unknown) => devices.find((d) => d.id === id && now() < until(d))
-  const live = (id: unknown) => {
-    const d = find(id)
-    return d?.revoking ? undefined : d
-  }
+  const live = (id: unknown) => devices.find((d) => d.id === id && !d.revoking && now() < until(d))
 
   /** ほかの端末と重なる名前には (2) から番号を付ける。失効する時に取り違えないため。 */
   const uniqueName = (name: string, self?: Live) => {
@@ -170,9 +166,12 @@ export async function createCliDevices(opts: {
         devices.push(added)
         return { status: 201, device: view(added) }
       }),
-    /** 先にメモリで断り、保存できてから成功と答える。保存できなければ一覧に残し、押し直せるようにする。 */
+    /**
+     * 先にメモリで断り、保存できてから成功と答える。保存できなければ一覧に残し、押し直せるようにする。
+     * 期限が来ていても受ける（期限を延ばす保存の途中なら、断らずに「もう無い」と答えると、その後に生き返る）。
+     */
     revoke: async (id: string): Promise<{ status: 200 } | Fail> => {
-      const target = find(id)
+      const target = devices.find((d) => d.id === id)
       if (!target) return fail(404, 'unknown_device')
       target.revoking = true
       return mutate(async () => {

@@ -173,6 +173,22 @@ describe('設定の「登録した端末」', () => {
     expect(t.message()).toBe('「IS01」を失効しました。')
   })
 
+  it('失効の後の読み直しより新しい読み直しが失敗したら、失効できたことと両方を出す', async () => {
+    let arrive = (_: Answer) => {}
+    const slow = new Promise<Answer>((r) => {
+      arrive = r
+    })
+    const lists = [ok(IS01, PC), slow, { status: 503, data: null }]
+    const t = setup({ list: () => lists.shift() ?? ok() })
+    await t.devices.refresh()
+    await t.press(0)
+    await t.devices.refresh()
+    arrive(ok(PC))
+    for (let n = 0; n < 5; n++) await new Promise((r) => setTimeout(r, 0))
+    expect(t.rows()).toEqual([])
+    expect(t.message()).toBe('「IS01」を失効しました。一覧を読めませんでした。設定を開き直してください。')
+  })
+
   it('1 台も無い時は、登録の仕方を出す', async () => {
     const t = setup({ list: () => ok() })
     await t.devices.refresh()

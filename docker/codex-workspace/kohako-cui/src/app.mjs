@@ -151,7 +151,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     speech?.stop()
     if (!signingIn()) signIn()
   }
-  const keyLeft = () => `鍵のファイルを消せませんでした。手で消してください: ${sanitize(device.file)}`
+  const keyLeft = (path) => `鍵のファイルを消せませんでした。手で消してください: ${sanitize(path)}`
   function openForm() {
     if (!device) return
     // 同じ端末のほかの kohako が、先に登録していることがある。
@@ -183,14 +183,14 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
   function unenroll() {
     const mine = form, { name } = device
     Object.assign(mine, { busy: true, message: '消しています…' })
-    void device.remove(api).then(({ told, erased }) => {
+    void device.remove(api).then(({ told, left }) => {
       const kept = device.ready
       const home = told ? `${kept ? '前' : 'この端末'}の登録を消しました。` : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`
       mine.busy = false
       if (kept) {
         form = null
         hint = `${home}ほかの kohako が登録し直したので、この端末は登録されたままです。`
-      } else deviceGone(erased ? home + (told ? '' : '鍵は消しました。') : `${keyLeft()} ${home}`)
+      } else deviceGone(left ? `${keyLeft(left)} ${home}` : home + (told ? '' : '鍵は消しました。'))
       onChange()
     })
   }
@@ -539,5 +539,5 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     return changed
   }
 
-  return { board, speech, face, tick, input, refresh, start, deviceGone: (erased) => deviceGone(erased ? `${ENDED}鍵は消しました。` : `${keyLeft()} ${ENDED}`), signIn, render, status, sender, editor, get hint() { return hint } }
+  return { board, speech, face, tick, input, refresh, start, deviceGone: (left) => deviceGone(left ? `${keyLeft(left)} ${ENDED}` : `${ENDED}鍵は消しました。`), signIn, render, status, sender, editor, get hint() { return hint } }
 }

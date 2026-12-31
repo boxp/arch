@@ -31,6 +31,8 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
   // 家の起動の印と、家との時刻の差。初めの要求で家が教える。
   let epoch = '', offset = 0
   let expiresAt = null, problem = null
+  /** 書きかけ。登録の途中の印も兼ねる。 */
+  const temp = `${file}.new`
   /** やめた登録の番号。鍵のファイルを消せなくても、二度と使わない。 */
   const gone = new Set()
 
@@ -70,7 +72,6 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
    */
   function reserve() {
     fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    const temp = `${file}.new`
     const create = () => {
       try {
         return fs.openSync(temp, 'wx', 0o600)
@@ -133,17 +134,27 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     expiresAt = null
     try {
       if (load()?.id === id) fs.rmSync(file, { force: true })
+      if (halfWritten(id)) fs.rmSync(temp, { force: true })
     } catch {
-      // 消せなくても、この登録はもう使わない。残ったことは erased() で伝える。
+      // 消せなくても、この登録はもう使わない。残った場所は left() で伝える。
     }
   }
-  /** 鍵のファイルが無いと確かめられたか。置き場所を見られない時は、残っているかもしれないので false。 */
-  const erased = () => {
+  /** 書きかけに、この登録の鍵があるか（延ばす途中で電源が切れた時など）。見られない時は、あるとみなす。 */
+  function halfWritten(id) {
     try {
-      return !fs.lstatSync(file, { throwIfNoEntry: false })
-    } catch {
-      return false
+      return fs.readFileSync(temp, 'utf8').includes(`"id":"${id}"`)
+    } catch (e) {
+      return e.code !== 'ENOENT'
     }
+  }
+  /** この登録の鍵が残っている場所。どこにも無いと確かめられた時だけ ''。 */
+  function left(id) {
+    try {
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) return file
+    } catch {
+      return file
+    }
+    return halfWritten(id) ? temp : ''
   }
 
   const device = {
@@ -185,11 +196,11 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       if (Number.isFinite(home.now)) offset = home.now - now()
       if (/^[0-9a-f]{16}$/.test(home.epoch)) epoch = home.epoch
     },
-    /** 家が「この登録は無い」と答えた（失効・期限切れ）。onGone には、鍵のファイルを消せたかを渡す。 */
+    /** 家が「この登録は無い」と答えた（失効・期限切れ）。onGone には、消せなかった鍵の場所を渡す（消せたら ''）。 */
     refused(id) {
       if (saved?.id !== id) return
       drop(id)
-      if (!saved) onGone(erased())
+      if (!saved) onGone(left(id))
     },
     /** 期限を家に聞く。 */
     async look(api) {
@@ -239,7 +250,7 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       return { ok: true, message: renew ? '登録の期限を延ばしました。' : `「${next.name}」として登録しました。次からは QR なしで開けます。` }
     },
     /**
-     * この端末の側で、今の登録を消す。told: 家が、登録を消したか、もう無いと答えた。erased: 鍵のファイルを消せた。
+     * この端末の側で、今の登録を消す。told: 家が、登録を消したか、もう無いと答えた。left: 消せなかった鍵の場所（消せたら ''）。
      * 待つ間にほかの kohako が登録し直していたら、その登録は残る（ready のまま）。
      */
     async remove(api) {
@@ -248,7 +259,7 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       // 待つ間に、ほかの要求への答えで手放していることがある。
       if (saved?.id === id) drop(id)
       // 断られただけでは、家が失効を保存できていないことがある。家がこの機能を止めている時の 404 も同じ。
-      return { told: status === 200 || body.error === 'unknown_device', erased: erased() }
+      return { told: status === 200 || body.error === 'unknown_device', left: left(id) }
     },
   }
   device.load()

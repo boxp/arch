@@ -317,7 +317,7 @@ function deviceSetup({ skew = 0 } = {}) {
       if (flags === 'wx') nodeFs.futimesSync(fd, own() / 1000, own() / 1000)
       return fd
     }
-    const device = createDevice({ origin: ORIGIN, file, now: own, fs: { ...nodeFs, ...fs, openSync }, onGone: (erased) => app.deviceGone(erased) })
+    const device = createDevice({ origin: ORIGIN, file, now: own, fs: { ...nodeFs, ...fs, openSync }, onGone: (left) => app.deviceGone(left) })
     const api = createApi({ base: `${ORIGIN}/kohako/api/v1/`, headers: login.headers, device, fetch: home.fetch })
     const app = createApp({ api, login, device, deviceName: 'is01', now: own, onQuit, sleep: () => new Promise((r) => { if (++naps < 30_000) setImmediate(r) }) })
     const keys = createKeys()
@@ -1101,6 +1101,28 @@ test('決まり 21: 家につながらない時は鍵だけを消し、家の画
   assert.match(cli.screen(), /家の画面[^]*失効/)
   // 小さい画面では 1 行目しか出ないので、頼むことを先に書く。
   assert.match(cli.screen(26, 60).split('\n')[0], /家の画面で「IS01」を失効してください/)
+})
+
+test('決まり 21: 書きかけにも同じ鍵が残っていれば両方消し、残れば場所を出す。ほかの kohako の書きかけは消さない', async () => {
+  for (const [other, stuck] of [[false, false], [false, true], [true, false]]) {
+    const t = await enrolled()
+    const half = `${t.file}.new`, kept = JSON.parse(readFileSync(t.file, 'utf8'))
+    writeFileSync(half, JSON.stringify(other ? { ...kept, id: 'f'.repeat(16) } : kept), { mode: 0o600 })
+    const rmSync = (path, how) => {
+      if (stuck && path === half) throw Object.assign(new Error('EIO'), { code: 'EIO' })
+      return nodeFs.rmSync(path, how)
+    }
+    const cli = t.open({ fs: { ...nodeFs, rmSync } })
+    await cli.settle()
+    t.home.down = true
+    cli.type('\x07xx')
+    await cli.settle()
+    assert.ok(!existsSync(t.file))
+    assert.equal(existsSync(half), other || stuck)
+    const shown = cli.screen(26, 200).replace(/[\s▀▄█]/g, '')
+    assert.equal(shown.includes('鍵は消しました'), !stuck, shown)
+    assert.equal(shown.includes(`手で消してください:${half}`), stuck, shown)
+  }
 })
 
 test('決まり 21: 家でこの機能を止めている間に消した時も、家の画面での失効を案内する', async () => {

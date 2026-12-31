@@ -384,6 +384,25 @@ describe('失効と期限', () => {
       expect(s.devices.list()).toHaveLength(saves ? 1 : 0)
     }
   })
+  it('延ばす保存の途中に前の期限が来ても、失効は受ける。保存が終わっても生き返らない', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    s.clock.t += 30 * DAY - 1000
+    let open = () => {}
+    s.store.gate = new Promise<void>((r) => {
+      open = r
+    })
+    const renewal = s.devices.register({ name: 'IS01', publicKey: d.publicKey, renew: d.id })
+    await new Promise((r) => setTimeout(r))
+    s.clock.t += 2000
+    const revoked = s.devices.revoke(d.id)
+    open()
+    await renewal
+    expect((await revoked).status).toBe(200)
+    expect(s.use(d)).toBe('device_refused')
+    expect(s.devices.list()).toEqual([])
+    expect((await s.restart()).devices.list()).toEqual([])
+  })
   it('延長と失効が重なっても、失効した鍵は登録に戻らない', async () => {
     for (const renewFirst of [true, false]) {
       const s = await setup()
@@ -452,8 +471,11 @@ it('登録・使用・失効・再起動・保存の失敗を混ぜても、決�
         s.store.fail = rnd(3) === 0
         const listed = live(d) || (d.state === 'unsaved' && s.clock.t < d.until && s.clock.t < d.idle)
         const r = await s.devices.revoke(d.id)
-        expect(r.status).toBe(!listed ? 404 : s.store.fail ? 503 : 200)
-        if (listed) d.state = s.store.fail ? 'unsaved' : 'off'
+        // 期限の来た登録は、もう無くても、消してもよい。
+        if (listed || (d.state !== 'off' && r.status !== 404)) {
+          expect(r.status).toBe(s.store.fail ? 503 : 200)
+          d.state = s.store.fail ? 'unsaved' : 'off'
+        } else expect(r.status).toBe(404)
         s.store.fail = false
       } else if (op === 2) {
         await s.devices.flush()
@@ -475,6 +497,123 @@ it('登録・使用・失効・再起動・保存の失敗を混ぜても、決�
     }
     await s.devices.flush()
   }
+})
+
+/** 保存の途中に、ほかの事が割り込む並び。手本は決まり 3・16〜20 だけから作る（上の乱数の試験は、保存が終わってから次へ進む）。 */
+it('保存の途中に失効・延長・期限・再起動が割り込んでも、失効した端末は通らず、期限は答えたとおり（乱数 2000 通り）', async () => {
+  let seed = 20
+  const rnd = (n: number) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return Math.floor((seed / 2147483648) * n)
+  }
+  const keys = Array.from({ length: 3 }, () => pair()),
+    seen = { revoke: 0, expiry: 0, crash: 0, passed: 0 }
+  type Key = (typeof keys)[0]
+  /** until・idle: 家が答えた期限。revoked: 失効を頼んだ。gone: 「失効した」「もう無い」と答えた。 */
+  type Known = Key & { id: string; until: number; idle: number; revoked: boolean; gone: boolean }
+  for (let round = 0; round < 2000; round++) {
+    const clock = { t: T0 },
+      known: Known[] = [],
+      /** 鍵ごとの、登録か延長を頼んだ時刻。答えが届かなくても、家では成っていることがある。 */
+      asked = new Map(keys.map((k) => [k.publicKey, [] as number[]]))
+    let saved: { devices: { id: string; publicKey: string }[] } = { devices: [] }
+    let writing: { copy: typeof saved; end: (ok: boolean) => void } | undefined
+    const learn = (key: Key, id: string) => {
+      const x = known.find((k) => k.id === id) ?? { ...key, id, until: 0, idle: 0, revoked: false, gone: false }
+      if (!known.includes(x)) known.push(x)
+      return x
+    }
+    /** 期限は、頼んだ時から今までのどこかの 90 日後。 */
+    const honest = (key: Key, expiresAt: number) =>
+      asked.get(key.publicKey)?.some((from) => from <= expiresAt - 90 * DAY && expiresAt - 90 * DAY <= clock.t)
+    /** 家の 1 回の起動。落ちた後は、前の起動の保存も答えも届かない。 */
+    const boot = async () => {
+      const life = { up: true }
+      const save = (v: unknown) =>
+        new Promise<void>((done, fail) => {
+          if (!life.up) return
+          const copy = JSON.parse(JSON.stringify(v))
+          writing = {
+            copy,
+            end: (ok) => {
+              writing = undefined
+              if (ok) saved = copy
+              ok ? done() : fail(Error('disk'))
+            },
+          }
+        })
+      return { ...(await setup({ ...disk(), load: async () => saved, save }, clock)), life }
+    }
+    let s = await boot()
+    const register = (key: Key, renew?: string) => {
+      const { life } = s
+      asked.get(key.publicKey)?.push(clock.t)
+      void s.devices.register({ name: '端末', publicKey: key.publicKey, ...(renew ? { renew } : {}) }).then((r) => {
+        if (!life.up || (r.status !== 200 && r.status !== 201)) return
+        const { id, expiresAt } = r.device
+        expect(known.some((x) => x.id === id)).toBe(r.status === 200)
+        expect(honest(key, expiresAt)).toBe(true)
+        const x = learn(key, id)
+        Object.assign(x, { until: expiresAt, idle: Math.max(x.idle, expiresAt - 60 * DAY) })
+      })
+    }
+    for (let step = 0; step < 24; step++) {
+      // 新しい 2 台を中心に触り、同じ端末に事を重ねる。
+      const op = rnd(16),
+        recent = known.filter((x) => !x.gone).slice(-2),
+        d = recent[rnd(recent.length)]
+      if (op > 10 || (!d && writing)) writing?.end(rnd(4) > 0)
+      else if (op === 0 || !d) register(keys[rnd(3)])
+      else if (op < 4) register(d, d.id)
+      else if (op < 6) {
+        const { life } = s
+        if (writing) seen.revoke++
+        d.revoked = true
+        void s.devices.revoke(d.id).then((r) => {
+          if (life.up && r.status !== 503) d.gone = true
+        })
+      } else if (op < 8) {
+        if (writing) seen.expiry++
+        clock.t = Math.max(clock.t, Math.min(d.until, d.idle) - rnd(2))
+      } else if (op === 8) clock.t += rnd(20) * DAY
+      else if (op === 9) {
+        const ok = !d.revoked && clock.t < Math.min(d.until, d.idle)
+        expect(s.use(d)).toBe(ok ? 'ok' : 'device_refused')
+        if (ok) d.idle = clock.t + 30 * DAY
+      } else {
+        // 書いている途中で落ちた時は、書けていることも、いないこともある。
+        if (writing) seen.crash++
+        if (writing && rnd(2)) saved = writing.copy
+        writing = undefined
+        s.life.up = false
+        s = await boot()
+        for (const { id, publicKey } of saved.devices) learn(keys.find((k) => k.publicKey === publicKey) as Key, id)
+        for (const x of known) {
+          const found = s.devices.list().find((v) => v.id === x.id)
+          // 失効と答えた端末は戻らない。失効を頼んでいなければ、登録か延長から 30 日は必ず残る（使った記録は失うことがある）。
+          if (x.gone) expect(found).toBeUndefined()
+          else if (!x.revoked && clock.t < x.until - 60 * DAY) expect(found).toBeDefined()
+          if (!found) x.gone = true
+          else {
+            expect(found.expiresAt === x.until || honest(x, found.expiresAt)).toBe(true)
+            const idle = Math.max(found.expiresAt - 90 * DAY, found.usedAt ?? 0) + 30 * DAY
+            Object.assign(x, { until: found.expiresAt, idle, revoked: false })
+          }
+        }
+      }
+      await new Promise((r) => setImmediate(r))
+      const listed = s.devices.list().map((v) => v.id)
+      for (const x of known) {
+        const on = !x.gone && !x.revoked && clock.t < Math.min(x.until, x.idle)
+        expect(s.devices.active(x.id)).toBe(on)
+        if (on) expect(listed).toContain(x.id)
+        if (on) seen.passed++
+      }
+    }
+    s.life.up = false
+  }
+  // 割り込みが、実際に何度も起きている。
+  for (const n of Object.values(seen)) expect(n).toBeGreaterThan(500)
 })
 
 it('署名する文は、CLI と同じ約束（contract/cli-device-v1.json）どおり', () => {

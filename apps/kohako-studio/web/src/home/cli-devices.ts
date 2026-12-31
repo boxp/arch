@@ -72,13 +72,17 @@ export function initCliDevices({
     return li
   }
 
-  let latest = 0
+  let latest = 0,
+    newest: Promise<boolean>
   /** 設定を開いた時と、失効した後に読む。読めたかを返す。 */
-  async function refresh() {
-    const mine = ++latest
+  const refresh = () => {
+    newest = read(++latest)
+    return newest
+  }
+  async function read(mine: number): Promise<boolean> {
     const { status, data } = await ask('cli-devices')
-    // 後から読み直していれば、古い答えは使わない（失効した端末を一覧へ戻さない）。
-    if (mine !== latest) return true
+    // 後から読み直していれば、古い答えは使わず、新しい方の結果を待つ（失効した端末を一覧へ戻さない）。
+    if (mine !== latest) return newest
     // 用意の無い家（合い鍵が未設定・前の版の BFF）では出さない。
     root.hidden = status === 404 || data?.error === 'cli_devices_disabled'
     const devices = status === 200 ? readDevices(data) : null
