@@ -2,6 +2,7 @@
 
 設計の正本: Obsidian `Projects/aws-ai-agent-cost-readonly-role/research/shared-cost-reference-design.md`（BOXP-593、案 B）。
 定義の版: `aws-cost/v1-draft`。
+現行の決まり（取得の間隔・月末予測・警告）: Obsidian `Projects/aws-ai-agent-cost-readonly-role/README.md`。この文書は BOXP-594 の記録で、後の票で変わった所には票の番号を付ける。
 
 ## 原則（レビュー項目）
 
@@ -42,7 +43,7 @@ snapshot の中身（JSON、`snapshot_id` = 取得時刻 epoch 秒、全部に�
 
 ### `.github/workflows/aws-cost-snapshot.yml`
 
-- `schedule: "0 23 * * *"`（08:00 JST）と `workflow_dispatch`。pull_request では AWS を呼ばない。
+- `schedule: "0 23 * * 1,4"`（月・木 23:00 UTC ＝ 火・金 08:00 JST。BOXP-1540 で毎日から週 2 回に変更）と `workflow_dispatch`。pull_request では AWS を呼ばない。
 - `permissions: id-token: write, contents: read`、`concurrency` で多重実行なし、`timeout-minutes: 10`、ubuntu-latest。
 - bb を既存 workflow と同じ方法で入れ、`aws-actions/configure-aws-credentials`（既存と同じ SHA pin）で role を引き受ける。
 
@@ -57,15 +58,15 @@ snapshot の中身（JSON、`snapshot_id` = 取得時刻 epoch 秒、全部に�
 - `Deployment aws-cost-metrics`: `python:3.15-alpine`（ai-ops-metrics と同じ）、AWS 資格なし、Secret を読み取り専用で mount（subPath なし）、`server.py` は configMapGenerator。port 9465、`/metrics` `/healthz`。非 root・読み取り専用 rootfs。
 - `Service` / `ServiceMonitor`（`app.kubernetes.io/part-of: kube-prometheus`）/ `NetworkPolicy`（ingress は prometheus のみ、egress なし）。
 - metric（`aws_cost_` 接頭辞）: `snapshot_available` `snapshot_info{definition,account_suffix}` `snapshot_consistent` `fetched_timestamp_seconds` `data_through_timestamp_seconds` `mtd_usd` `mtd_by_service_usd{service}` `day_usd{service,days_ago}`（取得日基準 1〜14）`prev_month_total_usd` `prev_month_same_period_usd` `forecast_available` `forecast_month_end_usd{bound}` `estimated{period}` `fetch_requests` `linked_accounts` `last_attempt_timestamp_seconds` `last_attempt_success` `last_attempt_error_info{code}`。未初期化・壊れた JSON は `snapshot_available 0` だけを出し、金額 metric は出さない。
-- `PrometheusRule aws-cost-rules.yaml`（severity info、メール・Hermes 転送なし）: `AwsCostSnapshotStale`（取得から 36h 超、未取得、配信 Pod 不在）と `AwsCostFetchFailed`（直近の試行が失敗）。promtool テストを追加。
+- `PrometheusRule aws-cost-rules.yaml`: `AwsCostSnapshotStale`（未取得、配信 Pod 不在）と `AwsCostFetchFailed`（直近の試行が失敗）は severity info で、メール・Hermes 転送なし。更新が 5 日ないとき（以前は 36h）の `AwsCostSnapshotStale` と、費用が増えたときの `AwsCostIncreased` は、家・Telegram とメールへ知らせる（BOXP-1540）。promtool テストを追加。
 
 ## 利用側の読み方（コハコ・runner 共通）
 
-既存の Grafana datasource proxy（Prometheus uid `P1809F7CD0C75ACF3`）で同じ metric を読む。`time() - aws_cost_fetched_timestamp_seconds > 36h` または `aws_cost_snapshot_available == 0` は「不明」。金額系の欠測を 0 と読まない。今月分は `aws_cost_estimated{period="current"} == 1`（見込）。
+既存の Grafana datasource proxy（Prometheus uid `P1809F7CD0C75ACF3`）で同じ metric を読む。`time() - aws_cost_fetched_timestamp_seconds` が 5 日を超える（BOXP-1540。以前は 36h）か `aws_cost_snapshot_available == 0` は「不明」。金額系の欠測を 0 と読まない。今月分は `aws_cost_estimated{period="current"} == 1`（見込）。
 
 ## 費用
 
-通常 1 日 2 リクエスト（約 0.6 USD/月）。1 回 6 リクエスト上限、24h で 3 回までなので、失敗が続いた最悪でも 1 日 18 リクエスト（0.18 USD/日）。SSM standard は無料。
+1 回 2 リクエスト（実績、S3 の使用タイプ別）を週 2 回で、約 0.18 USD/月（BOXP-1540）。1 回 6 リクエスト上限、24h で 3 回までなので、失敗が続いた最悪でも 1 日 18 リクエスト（0.18 USD/日）。SSM standard は無料。
 
 ## 配備と確認
 

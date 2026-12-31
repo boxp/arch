@@ -1,9 +1,9 @@
 name: Test AWS cost snapshot
 on:
   pull_request:
-    paths: [scripts/aws-cost-snapshot/**, tests/aws-cost-snapshot/**, .github/workflows/test-aws-cost-snapshot.yml]
+    paths: [scripts/aws-cost-snapshot/**, tests/aws-cost-snapshot/**, .github/workflows/aws-cost-snapshot.yml, .github/workflows/test-aws-cost-snapshot.yml]
   push:
-    paths: [scripts/aws-cost-snapshot/**, tests/aws-cost-snapshot/**, .github/workflows/test-aws-cost-snapshot.yml]
+    paths: [scripts/aws-cost-snapshot/**, tests/aws-cost-snapshot/**, .github/workflows/aws-cost-snapshot.yml, .github/workflows/test-aws-cost-snapshot.yml]
 permissions: {}
 jobs:
   test:
