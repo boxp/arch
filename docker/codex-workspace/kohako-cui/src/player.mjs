@@ -78,8 +78,11 @@ function isWsl() {
     return false
   }
 }
+// tmux などから起動すると、WSL の PATH に Windows の場所が入っていないことがある。
+const POWERSHELL_PATH = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+// WSL では Windows 側を先に試す。WSL の ffplay は、音の装置を開けなくても終了コード 0 を返し、鳴ったように見えるので使わない。
 export const candidates = (platform = process.platform, wsl = platform === 'linux' && isWsl()) =>
-  platform === 'win32' ? [powershell] : platform === 'darwin' ? [SOX, FFPLAY] : [PAPLAY, APLAY, SOX, FFPLAY, ...(wsl ? [powershell] : [])]
+  platform === 'win32' ? [powershell] : platform === 'darwin' ? [SOX, FFPLAY] : wsl ? [powershell, { ...powershell, command: POWERSHELL_PATH }, PAPLAY, APLAY, SOX] : [PAPLAY, APLAY, SOX, FFPLAY]
 
 /** 再生を 1 本始める。done は、最後まで鳴らせたら true になる約束。 */
 export function start(player, rate) {

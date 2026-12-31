@@ -247,10 +247,10 @@ test('区切り: どれも 60 字以内で、つなげると元の文。初め�
   assert.deepEqual(chunks(''), [])
 })
 
-test('音を出す命令の順: Linux は装置の口から、WSL は Windows の口も、mac はファイルを要る物を使わない', () => {
+test('音を出す命令の順: Linux は装置の口から、WSL は Windows の口を先に、mac はファイルを要る物を使わない', () => {
   const names = (...a) => candidates(...a).map((p) => p.command)
   assert.deepEqual(names('linux', false), ['paplay', 'aplay', 'play', 'ffplay'])
-  assert.deepEqual(names('linux', true), ['paplay', 'aplay', 'play', 'ffplay', 'powershell.exe'])
+  assert.deepEqual(names('linux', true), ['powershell.exe', '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe', 'paplay', 'aplay', 'play'])
   assert.deepEqual(names('win32'), ['powershell.exe'])
   assert.deepEqual(names('darwin'), ['play', 'ffplay'])
 })

@@ -201,3 +201,63 @@ test('どの大きさでも行数と幅が合い、選んでいる行が見え�
       assert.ok(!lines.join('').includes('\x1b'))
     }
 })
+
+test('一覧の h j k l・G・gg・^D ^U は、矢印・端・半画面と同じ所を選ぶ', async () => {
+  const t = setup()
+  await t.open()
+  const same = async (typed, ...keys) => {
+    await t.keys('home', 'down', 'down')
+    t.board.type(typed)
+    const got = t.chosen()
+    await t.keys('home', 'down', 'down', ...keys)
+    assert.equal(got, t.chosen(), typed)
+  }
+  await same('j', 'down')
+  await same('jjk', 'down')
+  await same('k', 'up')
+  await same('l', 'right')
+  await same('h', 'left')
+  await same('G', 'end')
+  await same('Ggg', 'home')
+  // g 1 つ、間に別の字が入った g、割り当ての無い字では動かない。
+  await same('g')
+  await same('gxg')
+  await same('あいう 123 J K H L')
+  // g の後に別のキーを押したら、次の g は 1 つ目として数える。
+  await t.keys('home')
+  t.board.type('g')
+  await t.keys('down')
+  const here = t.chosen()
+  t.board.type('g')
+  assert.equal(t.chosen(), here)
+  // 高さ 9 の一覧は 8 行なので、半画面は 4 行。
+  await t.keys('home')
+  t.screen(9)
+  await t.keys('ctrl-d')
+  const down = t.chosen(9)
+  await t.keys('home', 'down', 'down', 'down', 'down')
+  assert.equal(t.chosen(9), down)
+  await t.keys('ctrl-u')
+  const top = t.chosen(9)
+  await t.keys('home')
+  assert.equal(t.chosen(9), top)
+})
+
+test('詳細の j k・G・gg・^D ^U で本文を送る', async () => {
+  const t = setup()
+  await t.open()
+  await t.keys('enter')
+  const first = () => t.screen(11)[1]
+  const all = t.screen(200).slice(1)
+  t.screen(11)
+  t.board.type('jjk')
+  assert.equal(first(), all[1])
+  await t.keys('ctrl-d')
+  assert.equal(first(), all[6])
+  await t.keys('ctrl-u')
+  assert.equal(first(), all[1])
+  t.board.type('G')
+  assert.match(t.screen(11).join('\n'), /（空）/)
+  t.board.type('gg')
+  assert.equal(first(), all[0])
+})
