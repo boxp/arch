@@ -971,6 +971,17 @@
       automerge: false,
       addLabels: ["manual-review-required"],
     },
+    // apt.armbian.com は要求ごとに各地のミラーへ転送し、取得に失敗すると Renovate は「更新なし」とみなして開いている
+    // PR を閉じる (2026-12-31 の arch#17508)。deb は複数の registry の結果を合わせるので、Armbian の固定ミラーを予備に
+    // 足し、1 つ失敗しても PR を保つ。使うのは版の一覧だけで、image の build が取る先は変えない。
+    {
+      matchPackageNames: ["linux-image-current-sunxi64"],
+      registryUrls: [
+        "https://apt.armbian.com?suite=noble&components=main&binaryArch=arm64",
+        "https://fi.mirror.armbian.de/apt?suite=noble&components=main&binaryArch=arm64",
+        "https://netcup-01.armbian.com/apt?suite=noble&components=main&binaryArch=arm64",
+      ],
+    },
     // 2023-minimal のままの更新は digest だけなので、preset の digest 無効 (enabled: false) をこの依存に限って戻す。
     {
       matchPackageNames: ["public.ecr.aws/amazonlinux/amazonlinux"],
