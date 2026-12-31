@@ -1,0 +1,548 @@
+{
+  "restart-needed": {
+    "app": {
+      "status": {
+        "sync": {
+          "status": "OutOfSync",
+          "revisions": [
+            "43619a8688f9ec258d021685cafa1c3813d271f4"
+          ]
+        },
+        "resources": [
+          {
+            "kind": "ConfigMap",
+            "namespace": "codex-workspace",
+            "name": "other",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "DaemonSet",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-image-prepull",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "Deployment",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace",
+            "status": "OutOfSync"
+          },
+          {
+            "group": "batch",
+            "kind": "Job",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "hook": true
+          },
+          {
+            "group": "networking.k8s.io",
+            "kind": "NetworkPolicy",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "status": "Synced"
+          }
+        ],
+        "operationState": {
+          "phase": "Running",
+          "operation": {
+            "initiatedBy": {
+              "automated": true
+            }
+          },
+          "syncResult": {
+            "revision": "",
+            "revisions": [
+              "43619a8688f9ec258d021685cafa1c3813d271f4"
+            ]
+          }
+        }
+      }
+    },
+    "pods": {
+      "items": [
+        {
+          "metadata": {
+            "name": "codex-workspace-rollout-gate-hnvg4",
+            "uid": "30ce4a13-cdfb-430c-a0c3-f5b75f807a14",
+            "creationTimestamp": "2026-12-31T09:03:12Z",
+            "labels": {
+              "app": "codex-workspace-rollout-gate",
+              "batch.kubernetes.io/controller-uid": "ef9206b2-d647-4630-b86b-891d7916915d",
+              "batch.kubernetes.io/job-name": "codex-workspace-rollout-gate",
+              "controller-uid": "ef9206b2-d647-4630-b86b-891d7916915d",
+              "job-name": "codex-workspace-rollout-gate"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "gate",
+                "image": "public.ecr.aws/docker/library/busybox:1.37.0"
+              }
+            ]
+          },
+          "status": {
+            "phase": "Running"
+          }
+        }
+      ]
+    }
+  },
+  "newer-image": {
+    "app": {
+      "status": {
+        "sync": {
+          "status": "OutOfSync",
+          "revisions": [
+            "ec5f2ae10df5f5ab91742f950c271482b4757fc7"
+          ]
+        },
+        "resources": [
+          {
+            "kind": "ConfigMap",
+            "namespace": "codex-workspace",
+            "name": "other",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "DaemonSet",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-image-prepull",
+            "status": "OutOfSync"
+          },
+          {
+            "group": "apps",
+            "kind": "Deployment",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace",
+            "status": "OutOfSync"
+          },
+          {
+            "group": "batch",
+            "kind": "Job",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "hook": true
+          },
+          {
+            "group": "networking.k8s.io",
+            "kind": "NetworkPolicy",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "status": "Synced"
+          }
+        ],
+        "operationState": {
+          "phase": "Running",
+          "operation": {
+            "initiatedBy": {
+              "automated": true
+            }
+          },
+          "syncResult": {
+            "revision": "",
+            "revisions": [
+              "43619a8688f9ec258d021685cafa1c3813d271f4"
+            ]
+          }
+        }
+      }
+    },
+    "pods": {
+      "items": [
+        {
+          "metadata": {
+            "name": "codex-workspace-rollout-gate-hnvg4",
+            "uid": "30ce4a13-cdfb-430c-a0c3-f5b75f807a14",
+            "creationTimestamp": "2026-12-31T09:03:12Z",
+            "labels": {
+              "app": "codex-workspace-rollout-gate",
+              "batch.kubernetes.io/controller-uid": "ef9206b2-d647-4630-b86b-891d7916915d",
+              "batch.kubernetes.io/job-name": "codex-workspace-rollout-gate",
+              "controller-uid": "ef9206b2-d647-4630-b86b-891d7916915d",
+              "job-name": "codex-workspace-rollout-gate"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "gate",
+                "image": "public.ecr.aws/docker/library/busybox:1.37.0"
+              }
+            ]
+          },
+          "status": {
+            "phase": "Running"
+          }
+        }
+      ]
+    }
+  },
+  "after-supersede": {
+    "app": {
+      "status": {
+        "sync": {
+          "status": "OutOfSync",
+          "revisions": [
+            "ec5f2ae10df5f5ab91742f950c271482b4757fc7"
+          ]
+        },
+        "resources": [
+          {
+            "kind": "ConfigMap",
+            "namespace": "codex-workspace",
+            "name": "other",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "DaemonSet",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-image-prepull",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "Deployment",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace",
+            "status": "OutOfSync"
+          },
+          {
+            "group": "batch",
+            "kind": "Job",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "hook": true
+          },
+          {
+            "group": "networking.k8s.io",
+            "kind": "NetworkPolicy",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "status": "Synced"
+          }
+        ],
+        "operationState": {
+          "phase": "Running",
+          "operation": {
+            "initiatedBy": {
+              "automated": true
+            }
+          },
+          "syncResult": {
+            "revision": "",
+            "revisions": [
+              "ec5f2ae10df5f5ab91742f950c271482b4757fc7"
+            ]
+          }
+        }
+      }
+    },
+    "pods": {
+      "items": [
+        {
+          "metadata": {
+            "name": "codex-workspace-rollout-gate-m8dsr",
+            "uid": "05024c07-e852-4499-a808-cd473b3f17c3",
+            "creationTimestamp": "2026-12-31T09:03:38Z",
+            "labels": {
+              "app": "codex-workspace-rollout-gate",
+              "batch.kubernetes.io/controller-uid": "7294fc2a-11b1-422b-a55f-b3f7e295317b",
+              "batch.kubernetes.io/job-name": "codex-workspace-rollout-gate",
+              "controller-uid": "7294fc2a-11b1-422b-a55f-b3f7e295317b",
+              "job-name": "codex-workspace-rollout-gate"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "gate",
+                "image": "public.ecr.aws/docker/library/busybox:1.35.0"
+              }
+            ]
+          },
+          "status": {
+            "phase": "Running"
+          }
+        }
+      ]
+    }
+  },
+  "no-restart": {
+    "app": {
+      "status": {
+        "sync": {
+          "status": "OutOfSync",
+          "revisions": [
+            "53e06b9c93f1feacec5dbaafabc9423e43ee259c"
+          ]
+        },
+        "resources": [
+          {
+            "kind": "ConfigMap",
+            "namespace": "codex-workspace",
+            "name": "other",
+            "status": "OutOfSync"
+          },
+          {
+            "group": "apps",
+            "kind": "DaemonSet",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-image-prepull",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "Deployment",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace",
+            "status": "Synced"
+          },
+          {
+            "group": "batch",
+            "kind": "Job",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "hook": true
+          },
+          {
+            "group": "networking.k8s.io",
+            "kind": "NetworkPolicy",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "status": "Synced"
+          }
+        ],
+        "operationState": {
+          "phase": "Running",
+          "operation": {
+            "initiatedBy": {
+              "automated": true
+            }
+          },
+          "syncResult": {
+            "revision": "",
+            "revisions": [
+              "53e06b9c93f1feacec5dbaafabc9423e43ee259c"
+            ]
+          }
+        }
+      }
+    },
+    "pods": {
+      "items": [
+        {
+          "metadata": {
+            "name": "codex-workspace-rollout-gate-5wz5j",
+            "uid": "0408c911-bd13-498d-afec-5c9008bc8136",
+            "creationTimestamp": "2026-12-31T09:03:54Z",
+            "labels": {
+              "app": "codex-workspace-rollout-gate",
+              "batch.kubernetes.io/controller-uid": "2e2c797a-d88d-4aa0-9721-511657548d70",
+              "batch.kubernetes.io/job-name": "codex-workspace-rollout-gate",
+              "controller-uid": "2e2c797a-d88d-4aa0-9721-511657548d70",
+              "job-name": "codex-workspace-rollout-gate"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "gate",
+                "image": "public.ecr.aws/docker/library/busybox:1.35.0"
+              }
+            ]
+          },
+          "status": {
+            "phase": "Running"
+          }
+        }
+      ]
+    }
+  },
+  "finished": {
+    "app": {
+      "status": {
+        "sync": {
+          "status": "Synced",
+          "revisions": [
+            "ec5f2ae10df5f5ab91742f950c271482b4757fc7"
+          ]
+        },
+        "resources": [
+          {
+            "kind": "ConfigMap",
+            "namespace": "codex-workspace",
+            "name": "other",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "DaemonSet",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-image-prepull",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "Deployment",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace",
+            "status": "Synced"
+          },
+          {
+            "group": "batch",
+            "kind": "Job",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "hook": true
+          },
+          {
+            "group": "networking.k8s.io",
+            "kind": "NetworkPolicy",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "status": "Synced"
+          }
+        ],
+        "operationState": {
+          "phase": "Succeeded",
+          "operation": {
+            "initiatedBy": {
+              "automated": true
+            }
+          },
+          "syncResult": {
+            "revision": "",
+            "revisions": [
+              "ec5f2ae10df5f5ab91742f950c271482b4757fc7"
+            ]
+          }
+        }
+      }
+    },
+    "pods": {
+      "items": [
+        {
+          "metadata": {
+            "name": "codex-workspace-rollout-gate-m8dsr",
+            "uid": "05024c07-e852-4499-a808-cd473b3f17c3",
+            "creationTimestamp": "2026-12-31T09:03:38Z",
+            "labels": {
+              "app": "codex-workspace-rollout-gate",
+              "batch.kubernetes.io/controller-uid": "7294fc2a-11b1-422b-a55f-b3f7e295317b",
+              "batch.kubernetes.io/job-name": "codex-workspace-rollout-gate",
+              "controller-uid": "7294fc2a-11b1-422b-a55f-b3f7e295317b",
+              "job-name": "codex-workspace-rollout-gate"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "gate",
+                "image": "public.ecr.aws/docker/library/busybox:1.35.0"
+              }
+            ]
+          },
+          "status": {
+            "phase": "Succeeded"
+          }
+        }
+      ]
+    }
+  },
+  "taken-back": {
+    "app": {
+      "status": {
+        "sync": {
+          "status": "Synced",
+          "revisions": [
+            "b597206c4bee5b3fc24aac605a1f6e29c485e862"
+          ]
+        },
+        "resources": [
+          {
+            "kind": "ConfigMap",
+            "namespace": "codex-workspace",
+            "name": "other",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "DaemonSet",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-image-prepull",
+            "status": "Synced"
+          },
+          {
+            "group": "apps",
+            "kind": "Deployment",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace",
+            "status": "Synced"
+          },
+          {
+            "group": "batch",
+            "kind": "Job",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "hook": true
+          },
+          {
+            "group": "networking.k8s.io",
+            "kind": "NetworkPolicy",
+            "namespace": "codex-workspace",
+            "name": "codex-workspace-rollout-gate",
+            "status": "Synced"
+          }
+        ],
+        "operationState": {
+          "phase": "Running",
+          "operation": {
+            "initiatedBy": {
+              "automated": true
+            }
+          },
+          "syncResult": {
+            "revision": "",
+            "revisions": [
+              "2540abfd253b2bca649886d6875a5b1f59830dc4"
+            ]
+          }
+        }
+      }
+    },
+    "pods": {
+      "items": [
+        {
+          "metadata": {
+            "name": "codex-workspace-rollout-gate-9gfqx",
+            "uid": "280084c3-4d0d-4f7f-8b05-20aa3057bc23",
+            "creationTimestamp": "2026-12-31T09:40:46Z",
+            "labels": {
+              "app": "codex-workspace-rollout-gate",
+              "batch.kubernetes.io/controller-uid": "e4b5734d-cd4a-4ad7-8b23-a3c5deeced7f",
+              "batch.kubernetes.io/job-name": "codex-workspace-rollout-gate",
+              "controller-uid": "e4b5734d-cd4a-4ad7-8b23-a3c5deeced7f",
+              "job-name": "codex-workspace-rollout-gate"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "gate",
+                "image": "public.ecr.aws/docker/library/busybox:1.37.0"
+              }
+            ]
+          },
+          "status": {
+            "phase": "Running"
+          }
+        }
+      ]
+    }
+  }
+}
