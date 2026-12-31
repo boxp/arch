@@ -14,6 +14,7 @@ describe('受信箱の表示', () => {
     expect(sourceLabel('hermes-cron')).toBe('定期通知')
     expect(sourceLabel('task-board-report')).toBe('Task Board')
     expect(sourceLabel('alertmanager')).toBe('アラート')
+    expect(sourceLabel('kohako-home')).toBe('家')
   })
   it('状態と経過時間を表示する', () => {
     expect(stateLabel({})).toBe('未読')

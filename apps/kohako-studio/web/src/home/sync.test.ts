@@ -335,3 +335,40 @@ test('資料依頼と通常の発言は長い原本パスのリンクも履歴�
   expect(validateTranscript(data)).not.toBeNull()
   expect(validateTranscript({ ...data, items: [item('normal', { text })] })).not.toBeNull()
 })
+
+test('BOXP-1557: 登録した端末からの発言には端末の名前が付く。形の違う名前と、ほかの入口が名乗った名前は使わない', () => {
+  const item = (requestId: string, at: number, over: Record<string, unknown>) => ({
+    requestId,
+    at,
+    current: true,
+    status: 'done',
+    text: requestId,
+    reply: { text: 'r', at },
+    ...over,
+  })
+  const data = validateTranscript({
+    rev: 'r',
+    sessionStartedAt: 1,
+    items: [
+      item('dev-1', 1, { origin: 'device', device: 'IS01' }),
+      item('dev-2', 2, { origin: 'device' }),
+      item('dev-3', 3, { origin: 'device', device: 5 }),
+      item('dev-4', 4, { origin: 'device', device: 'x'.repeat(65) }),
+      item('home-2', 5, { device: 'IS01' }),
+      item('dev-5', 6, { origin: 'device', device: 'x'.repeat(64) }),
+    ],
+    active: null,
+  })
+  if (!data || 'unchanged' in data) throw new Error('検証失敗')
+  const users = planSync(data.items, data.active, { seen: new Seen(), trackingId: '', canFollow: true }).filter(
+    (x) => x.op === 'user',
+  )
+  expect(users).toEqual([
+    { op: 'user', id: 'dev-1', text: 'dev-1', at: 1, device: 'IS01' },
+    { op: 'user', id: 'dev-2', text: 'dev-2', at: 2, device: '' },
+    { op: 'user', id: 'dev-3', text: 'dev-3', at: 3, device: '' },
+    { op: 'user', id: 'dev-4', text: 'dev-4', at: 4, device: '' },
+    { op: 'user', id: 'home-2', text: 'home-2', at: 5 },
+    { op: 'user', id: 'dev-5', text: 'dev-5', at: 6, device: 'x'.repeat(64) },
+  ])
+})

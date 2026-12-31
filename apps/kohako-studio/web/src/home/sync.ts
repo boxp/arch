@@ -9,6 +9,8 @@ type Item = {
   current: boolean
   /** BOXP-657: 眼鏡（Even G2）から送った発言。BFF が入口で決めた値で、端末の自己申告ではない。 */
   g2?: true
+  /** BOXP-1557: 登録した端末の kohako CLI から送った発言。値は端末の名前（読めなければ空）。 */
+  device?: string
   text?: string
   attachments?: string[]
   status: 'pending' | 'done' | 'failed' | 'unknown'
@@ -62,6 +64,7 @@ export function validateTranscript(data: unknown): Transcript | null {
       at: v.at,
       current: v.current,
       ...(v.origin === 'g2' ? { g2: true as const } : {}),
+      ...(v.origin === 'device' ? { device: str(v.device, 64) ? v.device : '' } : {}),
       status: v.status as Item['status'],
       ...(v.text === undefined ? {} : { text: v.text as string }),
       ...(v.attachments === undefined ? {} : { attachments: v.attachments as string[] }),
@@ -119,7 +122,7 @@ export class Shared {
   }
 }
 type Op =
-  | { op: 'user'; id: string; text: string; at: number; g2?: true }
+  | { op: 'user'; id: string; text: string; at: number; g2?: true; device?: string }
   | { op: 'reply'; id: string; text: string; views: View[]; at: number; latest: boolean }
   | { op: 'ended'; id: string; stopped: boolean; at: number }
   | { op: 'divider'; id: string; at: number }
@@ -142,6 +145,7 @@ export function planSync(
         text: item.text + (item.attachments ?? []).map((x) => `\n📎 ${x}`).join(''),
         at: item.at,
         ...(item.g2 ? { g2: true as const } : {}),
+        ...(item.device === undefined ? {} : { device: item.device }),
       })
     if (id === ctx.trackingId) return
     if (item.status === 'done' && item.reply && ctx.seen.markReply(id))
