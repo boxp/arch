@@ -1920,6 +1920,14 @@
            "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when only the Owner can act.\n"
            "Return waiting with its condition (a time or tickets reaching Done); return blocked and give the clearing condition only when the Owner or an outside person must act.\n")
          "Return blocked and give the clearing condition.\n")
+       ;; BOXP-1547: a run that waits for its own rollout keeps the gate closed.
+       "- Updates of codex-workspace itself (image from boxp/arch docker/codex-workspace, or boxp/lolice argoproj/codex-workspace) go in at a break between runs, at most 4 hours after they are ready. "
+       "Your own run counts as running, so do not wait for such a rollout inside the run: "
+       (if (waiting-lane-enabled?)
+         "return waiting with TASK_BOARD_WAIT_UNTIL about 1 hour ahead and check it in the next run. "
+         "finish the run and check it in the next one. ")
+       "See what waits with: bb /opt/codex-workspace/task-board/task_board_runner.bb rollout-gate-status. "
+       "Only for an outage or when the Owner asks for speed, `rollout-gate-open --by NAME --reason TEXT` lets it in at once; that cuts every running run.\n"
        ;; BOXP-918: the only way for the worker to hand the ticket to another model.
        (handoff-contract)
        (follow-up-contract)))

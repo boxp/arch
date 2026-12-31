@@ -227,3 +227,5 @@ test_unreadable_ticket_end_to_end
 test_start_guard
 test_lock_false_deadlock_is_waited_out
 test_shared_lock_false_deadlock_is_waited_out
+test_rollout_gate
+test_rollout_gate_model_replay

@@ -1606,7 +1606,8 @@
         (catch Exception e
           (log! (str "board archive failed: " (.getMessage e))))))))
 
-(declare sweep-card-recovery! observe-unreadable-tickets! observe-start-guard!)
+(declare sweep-card-recovery! observe-unreadable-tickets! observe-start-guard!
+         observe-rollout-gate! resume-interrupted-first loop-started-at)
 (defn tick! []
   (recover-locks!)
   (if (draining?)
@@ -1621,10 +1622,14 @@
             _ (sweep-card-recovery!)
             _ (flush-all-pending-review-findings!)
             in-flight-ids (set (keys @in-flight-futures))
+            ;; BOXP-1547: opens the update gate at a break between runs. Once it is
+            ;; open, a run started here would be cut by the new Pod.
+            replaced-soon? (observe-rollout-gate! (count in-flight-ids))
             ;; Again right before the starts: the files may have changed since the tick began.
-            hold-starts? (:hold? (observe-unreadable-tickets!))
+            unreadable? (:hold? (observe-unreadable-tickets!))
+            hold-starts? (or unreadable? replaced-soon?)
             candidates (if hold-starts? [] (candidate-cards))
-            new-candidates (vec (remove #(contains? in-flight-ids (:ticket-id %)) candidates))
+            new-candidates (resume-interrupted-first (vec (remove #(contains? in-flight-ids (:ticket-id %)) candidates)) in-flight-ids)
             {:keys [low? soft? free-bytes free-inode-percent] :as guard} (when (seq new-candidates) (disk-guard))
             {:keys [start relief waiting]} (disk-guard-admit new-candidates guard)
             _ (when low?
@@ -1671,6 +1676,7 @@
   (install-shutdown-hook!)
   (recover-locks! true)
   (activate-owner!)
+  (reset! loop-started-at (now))
   (log! (str "codex task-board runner started, vault=" (vault) ", root=" (root)
              ", owner=" (owner-id) ", instance=" runner-instance-id))
   (log! (if (workspace-prune-enabled?)
@@ -1735,7 +1741,7 @@
                         :wait-reason (:wait-reason (read-edn-file (fs/path (run-dir ticket-id run-id) "summary.edn") {}))}))))) vec)))
 
 (defn usage []
-  (println "usage: task_board_runner.bb <wait-list|wait-audit|wait-reserve BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] --assignee AGENT --by NAME|wait-cancel BOXP-N --by NAME [--to blocked|ready]|waiting-migrate [--revert] [--apply] [--ticket BOXP-N]... [--limit N]|card-audit|recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE>")
+  (println "usage: task_board_runner.bb <wait-list|wait-audit|wait-reserve BOXP-N (--until ISO|--for BOXP-M[,..]) [--deadline ISO] --assignee AGENT --by NAME|wait-cancel BOXP-N --by NAME [--to blocked|ready]|waiting-migrate [--revert] [--apply] [--ticket BOXP-N]... [--limit N]|card-audit|recheck-list|recheck-reserve BOXP-N --at ISO --assignee AGENT --by NAME|recheck-cancel BOXP-N --by NAME|recheck-audit|tick [--ticket BOXP-N]|loop|sync|prepare-shutdown|recover|prune-workspaces [--dry-run]|reclaim-generated [--dry-run]|workspace-metrics [--since-hours N]|criteria-trial-report|localllm-migrate-markers [--apply]|gate-budget-status BOXP-N|gate-budget-exclude-pr BOXP-N owner/repo#N --by NAME|gate-budget-grant <BOXP-N|owner/repo#N> --amount N --by NAME|quota-reprobe ROUTE|rollout-gate-status|rollout-gate-open --by NAME --reason TEXT>")
   (System/exit 2))
 
 (defn arg-value [args flag]

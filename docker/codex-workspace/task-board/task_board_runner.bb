@@ -29,6 +29,7 @@
                 "14-card-recovery.bb"
                 "15-unreadable-tickets.bb"
                 "16-start-guard.bb"
+                "17-rollout-gate.bb"
   ]]
     (load-file (str (fs/path dir part)))))
 ;; BOXP-1246: end of ordered runner parts.
@@ -188,5 +189,13 @@
                                     (when (:after out) (str " after=" (name (:after out))))
                                     (when-not out " (quota state unreadable)")))
                       (System/exit (if (:result out) 0 1))))
+  ;; BOXP-1547: what waits at the update gate, and the way in for an urgent update
+  ;; (vault spec Projects/codex-workspace-restart/spec.md R13). Opening only leaves a
+  ;; request; the loop opens the gate at its next look.
+  "rollout-gate-status" (do (when (seq (rest *command-line-args*)) (usage)) (prn (rollout-gate-status)))
+  "rollout-gate-open" (let [args (vec (rest *command-line-args*)) by (arg-value args "--by") reason (arg-value args "--reason")]
+                        (when-not (and (= 4 (count args)) (= #{"--by" "--reason"} (set (take-nth 2 args)))
+                                       (every? #(not (str/blank? %)) [by reason])) (usage))
+                        (prn (rollout-gate-request-open! by reason)))
   "test" (run-tests!)
   (usage)))
