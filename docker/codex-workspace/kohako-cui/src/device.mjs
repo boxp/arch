@@ -222,10 +222,11 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       drop(id)
       if (!saved) onGone(left(id))
     },
-    /** 期限を家に聞く。 */
+    /** 期限を家に聞く。待つ間に登録を延ばした・替えた時の答えは使わない。 */
     async look(api) {
+      const asked = saved
       const { status, body } = await api.me()
-      if (status === 200 && body.device) expiresAt = Date.parse(body.device.expiresAt) || null
+      if (saved === asked && status === 200 && body.device) expiresAt = Date.parse(body.device.expiresAt) || null
     },
     /** 登録する・延ばす。{ok, message}。 */
     async enroll(api, name) {
@@ -254,9 +255,9 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       if (status !== 200 && status !== 201) {
         place.discard()
         if (renew && body.error === 'unknown_device') {
-          // もう失効していた。同じ鍵を登録し直すと、抜き取られた写しも生き返るので、鍵から作り直す。
+          // もう消えていた。前の鍵は捨てる（登録し直すと、抜き取られた写しも生き返る）。登録し直すかは、本人が決める。
           if (saved?.id === renew.id) drop(renew.id)
-          return device.enroll(api, name)
+          return changed()
         }
         return { ok: false, message: FAILED[body.error] ?? '登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。' }
       }

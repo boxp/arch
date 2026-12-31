@@ -98,6 +98,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
         items = body.items
         rev = body.rev
       }
+      if (device?.ready && !access.valid && !device.expiresAt) look()
       if (body.active && !sender.busy) settle(sender.follow(body.active.requestId))
     })().finally(() => {
       if (refreshing === mine) refreshing = null
@@ -127,13 +128,16 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     }
     connecting = true
     void refresh()
-    void device?.look(api).then(() => {
+    // 電波が黙ると答えまで 20 秒かかるので、待たずに画面を出す。
+    onChange()
+  }
+  /** 登録の期限を家に聞く。近ければ、延ばし方を出す。 */
+  function look() {
+    void device.look(api).then(() => {
       const left = device.expiresAt - serverNow()
       if (device.expiresAt && left < 7 * DAY_MS) tell(`この端末の登録は、あと ${Math.ceil(left / DAY_MS)} 日で切れます。^L で QR を通してから ^G で延ばせます。`)
       onChange()
     })
-    // 電波が黙ると答えまで 20 秒かかるので、待たずに画面を出す。
-    onChange()
   }
   /** 登録について伝える。下の 1 行には入りきらないので、会話の末尾に全文を出し、次に送るまで残す。 */
   function tell(text) {
@@ -180,6 +184,8 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
       Object.assign(form, { busy: true, message: '登録しています…' })
       void device.enroll(api, name).then(({ ok, message }) => {
         Object.assign(mine, { busy: false, message })
+        // 登録が消えていた時も、同じ名前で登録し直せるようにする。
+        mine.name.text = name
         if (ok) {
           form = null
           tell(message)

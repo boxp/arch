@@ -486,7 +486,12 @@ test('決まり 4: 失効した後の登録し直しは、新しい鍵になる�
   t.home.devices.clear()
   cli.type('\x07\r')
   await cli.settle()
-  assert.equal(t.home.devices.size, 1)
+  assert.match(cli.screen(), /名前: IS01[^]*この端末の登録が消されていました。もう一度 Enter/)
+  assert.equal(t.home.devices.size, 0, '確かめずに登録し直している')
+  assert.ok(!existsSync(t.file))
+  cli.type('\r')
+  await cli.settle()
+  assert.deepEqual([...t.home.devices.values()].map((d) => d.name), ['IS01'])
   assert.notEqual(t.saved().key, copy.key)
   writeFileSync(t.file, JSON.stringify(copy))
   const thief = t.open()
@@ -494,7 +499,7 @@ test('決まり 4: 失効した後の登録し直しは、新しい鍵になる�
   assert.doesNotMatch(thief.screen(), /待機中/)
 })
 
-test('決まり 4: 期限を延ばす Enter と失効が重なっても、失効した鍵は延びない。新しい鍵で登録される', async () => {
+test('決まり 4: 期限を延ばす Enter と失効が重なっても、失効した鍵は延びない。もう一度 Enter で、新しい鍵で登録される', async () => {
   const t = await enrolled()
   const cli = t.open()
   await cli.qr()
@@ -504,6 +509,9 @@ test('決まり 4: 期限を延ばす Enter と失効が重なっても、失効
     if (method === 'POST' && route === 'cli-devices') t.home.devices.delete(copy.id)
   }
   cli.type('\x07\r')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 0)
+  cli.type('\r')
   await cli.settle()
   assert.match(cli.screen(), /登録しました/)
   assert.deepEqual([...t.home.devices.keys()], [t.saved().id])
@@ -580,6 +588,21 @@ test('決まり 21: 期限を延ばす答えを待つ間に、もう片方が登
   await one.settle()
   assert.match(one.screen(), /登録しました/)
   assert.deepEqual([...t.home.devices.keys()], [t.saved().id])
+})
+
+test('決まり 4: 延ばす要求が家に届く前に、もう片方が登録を消していたら、勝手に登録し直さない', async () => {
+  const t = await enrolled(), one = t.first, two = t.open(), { id } = t.saved()
+  await two.settle()
+  t.home.before = (method, route) => {
+    if (method !== 'POST' || route !== 'cli-devices') return
+    t.home.devices.delete(id)
+    two.device.refused(id)
+  }
+  one.type('\x07\r')
+  await one.settle()
+  assert.equal(t.home.devices.size, 0, '消した登録が戻っている')
+  assert.deepEqual(readdirSync(dirname(t.file)), [])
+  assert.match(one.screen(), /この端末の登録が消されていました。もう一度 Enter/)
 })
 
 test('決まり 21: もう片方が圏外で登録を消した・その後で登録し直した時は、開いたままの方の Enter で前の鍵に戻さない', async () => {
@@ -1434,6 +1457,11 @@ test('決まり 19: 消せなかった前の鍵は二度と使わず、登録し
       if (method === 'POST' && route === 'cli-devices' && ++asked > 5) t.home.down = true
     }
     await cli.enroll()
+    if (!refusedFirst) {
+      assert.match(cli.screen(), /この端末の登録が消されていました/)
+      cli.type('\r')
+      await cli.settle()
+    }
     assert.match(cli.screen(), /登録しました/)
     assert.equal(asked, refusedFirst ? 1 : 2)
     assert.notEqual(t.saved().key, old.key)
@@ -1538,6 +1566,72 @@ test('決まり 20: 残り 7 日を切ると、開いた時に延ばし方が出
   cli = t.open()
   await cli.settle()
   assert.match(cli.screen(26, 60).replace(/\s/g, ''), /あと6日.*\^LでQRを通してから\^Gで延ばせます。/)
+})
+
+test('決まり 20: 期限の答えが、延ばした後に遅れて届いても、延ばした期限と結果の案内を戻さない', async () => {
+  const t = await enrolled(), { fetch } = t.home
+  t.tick(84 * DAY)
+  // 止めるのは、番号合わせの答えではなく、期限の入った答え。
+  let release, held = 0
+  const gate = new Promise((r) => { release = r })
+  t.home.fetch = async (url, init) => {
+    const res = await fetch(url, init)
+    if (res.ok && url.endsWith('/me')) await (held++, gate)
+    return res
+  }
+  const cli = t.open()
+  await cli.settle()
+  assert.equal(held, 1)
+  await cli.qr()
+  cli.type('\x07\r')
+  await cli.settle()
+  assert.match(cli.screen(), /期限を延ばしました/)
+  release()
+  await cli.settle()
+  assert.match(cli.screen(), /期限を延ばしました/)
+  assert.doesNotMatch(cli.screen(), /日で切れます/)
+  cli.type('\x07')
+  const day = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'numeric', day: 'numeric' }).format(t.now() + 90 * DAY)
+  assert.ok(cli.screen().includes(`期限: ${day}`), cli.screen())
+})
+
+test('決まり 20: 圏外で開いた時・期限の答えだけが届かなかった時は、つながった後に聞き直す。分かれば、もう聞かない', async () => {
+  for (const [cut, back] of [[(h) => { h.down = true }, (h) => { h.down = false }], [(h) => { h.lose = 'me' }, () => {}]]) {
+    const t = await enrolled()
+    t.tick(84 * DAY)
+    cut(t.home)
+    const cli = t.open()
+    await cli.settle()
+    assert.doesNotMatch(cli.screen(), /日で切れます/)
+    back(t.home)
+    for (let i = 0; i < 4; i++) {
+      await cli.app.refresh()
+      await cli.settle()
+    }
+    assert.match(cli.screen(), /あと 6 日/)
+    const asked = t.home.log.filter((r) => r.route === 'me').length
+    for (let i = 0; i < 3; i++) await cli.app.refresh()
+    await cli.qr()
+    for (let i = 0; i < 3; i++) await cli.app.refresh()
+    await cli.settle()
+    assert.equal(t.home.log.filter((r) => r.route === 'me').length, asked)
+  }
+})
+
+test('決まり 20: QR でログインしている間は期限を聞かず、登録に戻ったら聞く', async () => {
+  const t = await enrolled()
+  t.tick(83 * DAY)
+  t.home.down = true
+  const cli = t.open()
+  await cli.settle()
+  t.home.down = false
+  await cli.qr()
+  for (let i = 0; i < 3; i++) await cli.app.refresh()
+  assert.equal(t.home.log.filter((r) => r.route === 'me').length, 0)
+  t.tick(DAY + 1000)
+  await cli.app.refresh()
+  await cli.settle()
+  assert.match(cli.screen(), /あと 6 日/)
 })
 
 test('登録の名前をかなで打った時、確定直後の Enter では登録しない', async () => {

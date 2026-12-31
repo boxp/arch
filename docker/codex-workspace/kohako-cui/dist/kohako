@@ -4154,6 +4154,7 @@ ${typed}` : text;
         items = body.items;
         rev = body.rev;
       }
+      if (device2?.ready && !access.valid && !device2.expiresAt) look();
       if (body.active && !sender.busy) settle(sender.follow(body.active.requestId));
     })().finally(() => {
       if (refreshing === mine2) refreshing = null;
@@ -4178,12 +4179,14 @@ ${typed}` : text;
     }
     connecting = true;
     void refresh();
-    void device2?.look(api2).then(() => {
+    onChange();
+  }
+  function look() {
+    void device2.look(api2).then(() => {
       const left = device2.expiresAt - serverNow2();
       if (device2.expiresAt && left < 7 * DAY_MS) tell(`この端末の登録は、あと ${Math.ceil(left / DAY_MS)} 日で切れます。^L で QR を通してから ^G で延ばせます。`);
       onChange();
     });
-    onChange();
   }
   function tell(text) {
     notice = text;
@@ -4224,6 +4227,7 @@ ${typed}` : text;
       Object.assign(form, { busy: true, message: "登録しています…" });
       void device2.enroll(api2, name).then(({ ok, message }) => {
         Object.assign(mine2, { busy: false, message });
+        mine2.name.text = name;
         if (ok) {
           form = null;
           tell(message);
@@ -4785,10 +4789,11 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       drop(id);
       if (!saved) onGone(left(id));
     },
-    /** 期限を家に聞く。 */
+    /** 期限を家に聞く。待つ間に登録を延ばした・替えた時の答えは使わない。 */
     async look(api2) {
+      const asked = saved;
       const { status, body } = await api2.me();
-      if (status === 200 && body.device) expiresAt = Date.parse(body.device.expiresAt) || null;
+      if (saved === asked && status === 200 && body.device) expiresAt = Date.parse(body.device.expiresAt) || null;
     },
     /** 登録する・延ばす。{ok, message}。 */
     async enroll(api2, name) {
@@ -4817,7 +4822,7 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
         place2.discard();
         if (renew && body.error === "unknown_device") {
           if (saved?.id === renew.id) drop(renew.id);
-          return device2.enroll(api2, name);
+          return changed();
         }
         return { ok: false, message: FAILED[body.error] ?? "登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。" };
       }
