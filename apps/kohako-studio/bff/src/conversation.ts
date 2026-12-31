@@ -73,6 +73,8 @@ type Entry = {
   origin?: Origin
   via?: Via
   device?: { id: string; name: string }
+  /** BOXP-1557: 端末の発言を、最後にやり直したのが本人。その端末の失効では止めない（再起動の後も分かるように保存する）。 */
+  resumed?: true
   status: 'pending' | 'done' | 'failed' | 'unknown'
   reply?: { text: string; at: number; views?: View[]; choices?: Choice[] }
   error?: string
@@ -292,6 +294,7 @@ export function createConversation({
             visit,
             origin,
             device,
+            resumed,
             via,
             resume,
           }) => ({
@@ -312,6 +315,7 @@ export function createConversation({
             ...(origin ? { origin } : {}),
             // BOXP-1557: 再起動の後も、履歴に端末の名前を出し、失効した時に続いている返事を止められるようにする。
             ...(device ? { device } : {}),
+            ...(resumed ? { resumed } : {}),
             ...(via ? { via } : {}),
             ...(cancelRequested ? { cancelRequested: true as const } : {}),
             ...(resume ? { resume: true as const } : {}),
@@ -532,7 +536,7 @@ export function createConversation({
       return !!e.redeliver && RETRYABLE_ERRORS.has(e.error ?? '') && now() - (e.firstPostAt ?? e.createdAt) < horizonMs
     },
     /** BOXP-811: 手動再試行。待ち中ならすぐ照合し、終わっていれば同じ key・同じ本文で新しい自動照合を始める。新しい key では送らない。 */
-    retry(requestId: string): 'ok' | 'busy' | 'not_retryable' | 'unknown_request' {
+    retry(requestId: string, byOwner = false): 'ok' | 'busy' | 'not_retryable' | 'unknown_request' {
       clean()
       const entry = entries.get(requestId)
       if (!entry) return 'unknown_request'
@@ -543,6 +547,7 @@ export function createConversation({
       }
       if (!conversation.retryable(entry)) return 'not_retryable'
       if (conversation.busy()) return 'busy'
+      entry.resumed = (byOwner && !!entry.device) || undefined
       must(entry.redeliver)()
       return 'ok'
     },

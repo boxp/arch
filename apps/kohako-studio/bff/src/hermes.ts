@@ -559,7 +559,9 @@ export function createHermes({
           headers: { ...auth, 'Content-Type': 'application/json' },
           body: '{}',
         })
-        return result.code ? 'not_pending' : 'ok'
+        if (!result.code) return 'ok'
+        // 止める相手がもう無い（404・409）と Hermes が明示した時だけ not_pending。ほかの断りでは、動き続けている事がある。
+        return result.code === '404' || result.code === '409' ? 'not_pending' : 'unknown'
       } catch {
         return 'unknown'
       }

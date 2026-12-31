@@ -57,10 +57,11 @@ const view = (d: Device): CliDevice => ({
   ...(d.usedAt === undefined ? {} : { usedAt: d.usedAt }),
   expiresAt: expires(d),
 })
+const NAME_MAX = 32
 /** 一覧と履歴に出す名前。改行や文字の向きを変える文字は断る。 */
 const readName = (v: unknown) => {
   const name = typeof v === 'string' ? v.trim() : ''
-  return name && [...name].length <= 32 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(name) ? name : undefined
+  return name && [...name].length <= NAME_MAX && !/[\p{C}\p{Zl}\p{Zp}]/u.test(name) ? name : undefined
 }
 function readSaved(x: unknown): Live[] {
   const items = isRecord(x) && Array.isArray(x.devices) ? x.devices : []
@@ -117,6 +118,14 @@ export async function createCliDevices(opts: {
     return d?.revoking ? undefined : d
   }
 
+  /** ほかの端末と重なる名前には (2) から番号を付ける。失効する時に取り違えないため。 */
+  const uniqueName = (name: string, self?: Live) => {
+    const taken = devices.filter((d) => d !== self).map((d) => d.name)
+    let shown = name
+    for (let n = 2; taken.includes(shown); n++) shown = `${[...name].slice(0, NAME_MAX - 4).join('')} (${n})`
+    return shown
+  }
+
   return {
     epoch,
     list: () => {
@@ -143,14 +152,21 @@ export async function createCliDevices(opts: {
         if (x.renew !== undefined && same?.id !== x.renew) return fail(409, 'unknown_device')
         if (same) {
           const before = { name: same.name, renewedAt: same.renewedAt }
-          Object.assign(same, { name, renewedAt: t })
+          Object.assign(same, { name: uniqueName(name, same), renewedAt: t })
           if (await save()) return { status: 200, device: view(same) }
           Object.assign(same, before)
           return fail(503, 'persist_failed')
         }
         if (devices.length >= MAX_DEVICES) return fail(409, 'too_many')
         const id = randomBytes(8).toString('hex')
-        const added: Live = { id, name, publicKey: x.publicKey as string, createdAt: t, renewedAt: t, key }
+        const added: Live = {
+          id,
+          name: uniqueName(name),
+          publicKey: x.publicKey as string,
+          createdAt: t,
+          renewedAt: t,
+          key,
+        }
         if (!(await save([...devices, added]))) return fail(503, 'persist_failed')
         devices.push(added)
         return { status: 201, device: view(added) }

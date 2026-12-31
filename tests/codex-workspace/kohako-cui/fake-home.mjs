@@ -45,6 +45,8 @@ export function createFakeHome({ now }) {
       const u = new URL(url), method = init.method ?? 'GET', headers = new Headers(init.headers), body = init.body ?? ''
       if (home.down) throw new TypeError('fetch failed')
       const device = u.pathname.startsWith('/kohako/cli-device/')
+      // 読みのモデルは、入口の合い鍵だけで取れる静的なファイル。
+      if (u.pathname.startsWith('/kohako/cli-device/chibi/') && headers.get('cf-access-client-secret') === home.edge.secret) return new Response('WORDS')
       if (u.origin !== ORIGIN || !(device || (u.pathname.startsWith('/kohako/api/v1/') && headers.has('cf-access-token')))) return access.fetch(url, init)
       let by = 'owner', route = u.pathname.slice('/kohako/api/v1/'.length)
       if (device) {
@@ -87,11 +89,15 @@ export function createFakeHome({ now }) {
         if (data.renew !== undefined && data.renew !== known?.[0]) return json(409, { error: 'unknown_device' })
         if (!known && home.devices.size >= 5) return json(409, { error: 'too_many' })
         const id = known?.[0] ?? randomBytes(8).toString('hex')
-        home.devices.set(id, { name: data.name, publicKey: data.publicKey, until: now() + 90 * DAY })
+        const taken = [...home.devices].filter(([i]) => i !== id).map(([, d]) => d.name)
+        let name = data.name
+        for (let n = 2; taken.includes(name); n++) name = `${data.name} (${n})`
+        home.devices.set(id, { name, publicKey: data.publicKey, until: now() + 90 * DAY })
         return json(known ? 200 : 201, { ...view([id, home.devices.get(id)]), access: { ...home.edge } })
       }
       if (route === 'me') return json(200, { authenticated: true, ...(by === 'owner' ? {} : { device: { name: by.name, expiresAt: new Date(by.until).toISOString() } }) })
       if (route.startsWith('conversation/transcript')) return json(200, bff.transcript().body)
+      if (route === 'voice-g') return new Response('VOICE')
       if (route === 'board') return json(200, { board: { columns: [{ name: 'In Progress', count: 1, items: [{ type: 'ticket', id: 'BOXP-7', title: '盤のひみつ' }] }] } })
       if (route === 'messages') {
         const { status, body } = bff.receive(data)

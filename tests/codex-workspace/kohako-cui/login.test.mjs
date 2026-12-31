@@ -506,6 +506,17 @@ test('決まり 3: 2 つ開いていて片方で登録したら、もう片方�
   assert.deepEqual([t.saved().id, t.saved().key], [id, key])
 })
 
+test('決まり 3: 同じ名前の端末がもうあれば、家が付けた番号つきの名前になる', async () => {
+  const t = deviceSetup(), cli = t.open()
+  t.home.devices.set('f'.repeat(16), { name: 'IS01', publicKey: 'ほかの端末', until: t.now() + DAY })
+  await cli.qr()
+  await cli.enroll('IS01')
+  assert.match(cli.screen(), /「IS01 \(2\)」として登録しました/)
+  assert.equal(t.saved().name, 'IS01 (2)')
+  cli.type('\x07')
+  assert.match(cli.screen(), /名前: IS01 \(2\)/)
+})
+
 test('決まり 3: 登録の画面を開いた後や、登録の途中に、もう片方が登録しても 1 台のまま', async () => {
   const t = deviceSetup()
   const [one, two] = [t.open(), t.open()]
@@ -673,26 +684,48 @@ test('決まり 8: 登録した端末から話し、盤を読める。要求ご�
   assert.equal(new Set(marks).size, marks.length, '番号か署名を使い回している')
 })
 
-test('登録した端末でも声のファイルを取れる。読みのモデルは登録端末の入口の中の置き場所から取る', async () => {
-  const t = await enrolled()
-  const asked = []
-  const { fetch } = t.home
-  t.home.fetch = async (url, init) => {
+/** 声のファイルを取りに行く時に手を入れる。at: その要求が家に届く直前に 1 回だけ呼ぶ。 */
+async function speaking(at = () => {}) {
+  const t = await enrolled(), asked = [], { fetch } = t.home
+  let armed = false
+  t.home.fetch = (url, init) => {
     const { pathname } = new URL(url)
-    if (!/voice-g$|chibi/.test(pathname)) return fetch(url, init)
-    asked.push(pathname)
-    assert.equal(new Headers(init.headers).get('cf-access-client-id'), t.home.edge.id)
-    return new Response('BYTES')
+    if (/voice-g$|chibi/.test(pathname)) {
+      asked.push(pathname)
+      if (armed) at(t.home)
+      armed = false
+    }
+    return fetch(url, init)
   }
   const cli = t.open()
-  for (const path of ['voice-g', '../../chibi/chibi-yomi/words.bin']) {
+  await cli.settle()
+  armed = true
+  return { ...t, cli, asked }
+}
+
+test('登録した端末でも声のファイルを取れる。読みのモデルは登録端末の入口の中の置き場所から取る', async () => {
+  const { home, cli, asked } = await speaking()
+  for (const [path, file] of [['voice-g', 'VOICE'], ['../../chibi/chibi-yomi/words.bin', 'WORDS']]) {
     const { status, bytes } = await cli.api.download(path)
-    assert.deepEqual([status, String(bytes)], [200, 'BYTES'])
+    assert.deepEqual([status, String(bytes)], [200, file])
   }
   assert.deepEqual(asked, ['/kohako/cli-device/api/v1/voice-g', '/kohako/cli-device/chibi/chibi-yomi/words.bin'])
-  t.home.devices.clear()
+  home.devices.clear()
   assert.equal((await cli.api.download('voice-g')).status, 401)
-  assert.equal(asked.length, 2)
+})
+
+test('決まり 19: 声を取る途中で失効したら、その断りで鍵と会話を消して QR に戻る', async () => {
+  const { cli, file } = await speaking((home) => home.devices.clear())
+  assert.equal((await cli.api.download('voice-g')).status, 401)
+  assert.ok(!existsSync(file), '鍵が残っている')
+  assert.equal(cli.device.ready, false)
+  assert.match(cli.screen(), /失効したか、期限が切れました/)
+})
+
+test('決まり 9: 声を取る直前に家が再起動しても、番号を合わせて取れる', async () => {
+  const { cli, asked } = await speaking((home) => home.restart())
+  const { status, bytes } = await cli.api.download('voice-g')
+  assert.deepEqual([status, String(bytes), asked.length], [200, 'VOICE', 2])
 })
 
 test('決まり 9: 端末の時計が 1 時間ずれていても、合わせて 1 回だけ署名し直す', async () => {

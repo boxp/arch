@@ -39,16 +39,18 @@ export function initCliDevices({
 
   async function revoke({ id, name }: Device) {
     if (!confirmFn(`「${name}」を失効しますか？ この端末は、QR で入り直すまで使えなくなります。`)) return
-    const { status } = await ask(`cli-devices/${id}/revoke`, {
+    const { status, data } = await ask(`cli-devices/${id}/revoke`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: '{}',
     })
     await refresh()
+    // 家がこの機能を止めた直後（欄を隠す時）でも、失効できたかは見せる。
+    root.hidden = false
     say(
       status === 200
         ? `「${name}」を失効しました。`
-        : status === 404
+        : data?.error === 'unknown_device'
           ? `「${name}」は、もう登録されていません。`
           : `「${name}」を失効できませんでした。もう一度押してください。`,
     )

@@ -113,13 +113,33 @@ describe('設定の「登録した端末」', () => {
       list: () => ok(...left),
       revoke: () => {
         left = []
-        return { status: 404, data: { error: 'not_found' } }
+        return { status: 404, data: { error: 'unknown_device' } }
       },
     })
     await t.devices.refresh()
     await t.press(0)
     expect(t.message()).toBe('「IS01」は、もう登録されていません。')
     expect(t.rows()).toEqual([])
+  })
+
+  it('一覧を開いた後に家がこの機能を止めた時も、失効できなかったと見せる（登録は残っている）', async () => {
+    for (const closed of [
+      { status: 404, data: { error: 'not_found' } },
+      { status: 503, data: { error: 'cli_devices_disabled' } },
+    ]) {
+      let open = true
+      const t = setup({
+        list: () => (open ? ok(IS01) : closed),
+        revoke: () => {
+          open = false
+          return closed
+        },
+      })
+      await t.devices.refresh()
+      await t.press(0)
+      expect(t.root.hidden).toBe(false)
+      expect(t.message()).toBe('「IS01」を失効できませんでした。もう一度押してください。')
+    }
   })
 
   it('1 台も無い時は、登録の仕方を出す', async () => {

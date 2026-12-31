@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { fitsHomeText, HOME_JSON_BYTES } from './message-limit.js'
 import { reviewDelivery, reviewFollowup } from './review-delivery.js'
 import { type PdfResult, pdfPathOk, syntheticPdf } from './pdf.js'
@@ -315,7 +316,7 @@ export function createApp(opts: {
   /** BOXP-1557: 登録が消えた端末から始まった返事のうち、終わったと分かっていない物を止める。 */
   const stopReplies = (gone: (id: string) => boolean) => {
     const open = (e: { status: string }) => e.status === 'pending' || e.status === 'unknown'
-    for (const e of conversations?.owner.where((e) => open(e) && !!e.device && gone(e.device.id)) ?? [])
+    for (const e of conversations?.owner.where((e) => open(e) && !!e.device && !e.resumed && gone(e.device.id)) ?? [])
       void conversations?.owner.halt(e.requestId).catch(() => undefined)
   }
   // 失効を保存してから返事を止めるまでの間に落ちた時のために、起動した時にも見る。
@@ -466,7 +467,7 @@ export function createApp(opts: {
             self: device?.id,
             notify: async (d) =>
               await opts.notifications?.ingest({
-                eventId: `cli-device:${d.id}`,
+                eventId: `cli-device-${randomUUID()}`,
                 source: 'kohako-home',
                 eventType: 'cli_device_registered',
                 title: `端末を登録しました: ${d.name}`,
@@ -1169,7 +1170,7 @@ export function createApp(opts: {
       if (again && conv && method === 'POST') {
         if (principal !== 'owner' && principal !== 'device') return json(403, { error: 'forbidden' })
         const target = conv.get(again[1])
-        const result = target && !canRetry(target) ? 'not_retryable' : conv.retry(again[1])
+        const result = target && !canRetry(target) ? 'not_retryable' : conv.retry(again[1], principal === 'owner')
         if (result === 'ok') return json(202, view(must(conv.get(again[1])), conv))
         return result === 'unknown_request'
           ? json(404, { error: result })

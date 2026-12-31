@@ -1654,24 +1654,25 @@ var init_deadline = __esm({
 // src/api.mjs
 function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs = 6e5, fetch: fetcher = fetch }) {
   let era = 0;
-  const ask = async (url, init, late) => {
+  const ask = async (url, init, { late, file: file2 } = {}) => {
     const asked = era;
-    const { res, raw: raw2 } = await withDeadline(timeoutMs, async (signal) => {
-      const res2 = await fetcher(url, { ...init, redirect: "manual", signal });
-      return { res: res2, raw: movedToLogin(res2) ? null : await res2.text() };
+    const { res, raw: raw2 } = await withDeadline(file2 ? downloadMs : timeoutMs, async (signal) => {
+      const res2 = await fetcher(url, { ...init, ...file2 && { cache: "no-store" }, redirect: "manual", signal });
+      return { res: res2, raw: movedToLogin(res2) ? null : file2 && res2.ok ? Buffer.from(await res2.arrayBuffer()) : await res2.text() };
     });
     if (asked !== era && !late) return { status: 0, body: {} };
     if (raw2 === null) return { status: 401, body: {} };
+    if (file2 && res.ok) return { status: res.status, body: {}, bytes: raw2 };
     try {
       return { status: res.status, body: JSON.parse(raw2) ?? {} };
     } catch {
       return { status: res.ok ? 0 : res.status, body: {} };
     }
   };
-  const askAsDevice = async (method, path, type, body, late) => {
+  const askAsDevice = async (method, path, type, body, how) => {
     for (let again = false; ; again = true) {
       const { id, url, headers: headers2 } = device2.sign(method, path, body);
-      const res = await ask(url, { method, headers: { ...headers2, ...type }, body }, late);
+      const res = await ask(url, { method, headers: { ...headers2, ...type }, body }, how);
       if (res.status !== 401 && res.status !== 403) return res;
       if (res.body.error === "stale") {
         if (again) return { status: 0, body: {} };
@@ -1682,40 +1683,25 @@ function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs
       } else return { status: 401, body: { error: "gate" } };
     }
   };
-  const call = async (method, path, data, late = false) => {
+  const call = async (method, path, data, how) => {
     try {
       const body = data ? JSON.stringify(data) : void 0, type = data ? { "content-type": "application/json" } : {};
       const proof = await headers();
-      if (proof) return await ask(base + path, { method, headers: { ...proof, ...type }, body }, late);
-      if (device2?.ready) return await askAsDevice(method, path, type, body, late);
+      if (proof) return await ask(base + path, { method, headers: { ...proof, ...type }, body }, how);
+      if (device2?.ready) return await askAsDevice(method, path, type, body, how);
       return { status: 401, body: {} };
     } catch {
       return { status: 0, body: {} };
     }
   };
-  const download = async (path) => {
-    try {
-      let url = base + path, proof = await headers();
-      if (!proof && device2?.ready) {
-        const { status: status2 } = await call("GET", "me");
-        if (status2 !== 200) return { status: status2 };
-        ({ url, headers: proof } = device2.sign("GET", path));
-      }
-      if (!proof) return { status: 401 };
-      const { status, bytes: bytes2 } = await withDeadline(downloadMs, async (signal) => {
-        const res = await fetcher(url, { headers: proof, redirect: "manual", cache: "no-store", signal });
-        return { status: res.status, bytes: movedToLogin(res) ? null : Buffer.from(await res.arrayBuffer()) };
-      });
-      if (!bytes2) return { status: 401 };
-      return { status, bytes: bytes2 };
-    } catch {
-      return { status: 0 };
-    }
-  };
   return {
     /** 読むだけの口（盤）。 */
     get: (path) => call("GET", path),
-    download,
+    /** 大きなファイルをメモリへ読む。{status, bytes}。応答が無い時は status 0。 */
+    download: async (path) => {
+      const { body: _, ...got } = await call("GET", path, void 0, { file: true });
+      return got;
+    },
     /** 登録を失った。前に聞いた答えが後から届いても渡さない（消した会話や盤を画面に戻さない）。 */
     forget() {
       era++;
@@ -1729,7 +1715,7 @@ function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs
     // 登録は、QR の本人ログインでだけ通る（家が端末からの分を断る）。
     enroll: (data) => call("POST", "cli-devices", data),
     // 待つ間に登録を失っても、家が消したかどうかの答えは要る。
-    revoke: (id) => call("POST", `cli-devices/${id}/revoke`, {}, true),
+    revoke: (id) => call("POST", `cli-devices/${id}/revoke`, {}, { late: true }),
     transcript: (rev) => call("GET", `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ""}`)
   };
 }
@@ -4792,7 +4778,7 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       asking = null;
       problem2 = null;
       expiresAt = Date.parse(body.expiresAt) || null;
-      return { ok: true, message: renew ? "登録の期限を延ばしました。" : "登録しました。次からは QR なしで開けます。" };
+      return { ok: true, message: renew ? "登録の期限を延ばしました。" : `「${next.name}」として登録しました。次からは QR なしで開けます。` };
     },
     /**
      * この端末の側で、今の登録を消す。told: 家が、登録を消したか、もう無いと答えた。erased: 鍵のファイルを消せた。

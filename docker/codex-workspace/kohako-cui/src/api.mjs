@@ -21,15 +21,16 @@ const movedToLogin = (res) => {
 export function createApi({ base, headers, device, timeoutMs = 20_000, downloadMs = 600_000, fetch: fetcher = fetch }) {
   /** forget() のたびに進める。 */
   let era = 0
-  /** 1 回分。転送は「ログイン切れ」。late: 登録を失う前に聞いた答えも渡す。 */
-  const ask = async (url, init, late) => {
+  /** 1 回分。転送は「ログイン切れ」。late: 登録を失う前に聞いた答えも渡す。file: 大きなファイルとして、解かずに bytes で渡す。 */
+  const ask = async (url, init, { late, file } = {}) => {
     const asked = era
-    const { res, raw } = await withDeadline(timeoutMs, async (signal) => {
-      const res = await fetcher(url, { ...init, redirect: 'manual', signal })
-      return { res, raw: movedToLogin(res) ? null : await res.text() }
+    const { res, raw } = await withDeadline(file ? downloadMs : timeoutMs, async (signal) => {
+      const res = await fetcher(url, { ...init, ...(file && { cache: 'no-store' }), redirect: 'manual', signal })
+      return { res, raw: movedToLogin(res) ? null : file && res.ok ? Buffer.from(await res.arrayBuffer()) : await res.text() }
     })
     if (asked !== era && !late) return { status: 0, body: {} }
     if (raw === null) return { status: 401, body: {} }
+    if (file && res.ok) return { status: res.status, body: {}, bytes: raw }
     try {
       return { status: res.status, body: JSON.parse(raw) ?? {} }
     } catch {
@@ -38,10 +39,10 @@ export function createApi({ base, headers, device, timeoutMs = 20_000, downloadM
     }
   }
   /** 登録した端末として 1 回。時刻と番号が合わなければ、家に合わせて 1 度だけ署名し直す。 */
-  const askAsDevice = async (method, path, type, body, late) => {
+  const askAsDevice = async (method, path, type, body, how) => {
     for (let again = false; ; again = true) {
       const { id, url, headers } = device.sign(method, path, body)
-      const res = await ask(url, { method, headers: { ...headers, ...type }, body }, late)
+      const res = await ask(url, { method, headers: { ...headers, ...type }, body }, how)
       if (res.status !== 401 && res.status !== 403) return res
       if (res.body.error === 'stale') {
         // 合わせても断られるなら、届いていない時と同じに扱う（後でつなぎ直す）。
@@ -56,43 +57,26 @@ export function createApi({ base, headers, device, timeoutMs = 20_000, downloadM
     }
   }
   /** {status, body}。応答が無い・読めない時は status 0（要求が届いたかは分からない）。 */
-  const call = async (method, path, data, late = false) => {
+  const call = async (method, path, data, how) => {
     try {
       const body = data ? JSON.stringify(data) : undefined, type = data ? { 'content-type': 'application/json' } : {}
       const proof = await headers()
-      if (proof) return await ask(base + path, { method, headers: { ...proof, ...type }, body }, late)
-      if (device?.ready) return await askAsDevice(method, path, type, body, late)
+      if (proof) return await ask(base + path, { method, headers: { ...proof, ...type }, body }, how)
+      if (device?.ready) return await askAsDevice(method, path, type, body, how)
       // 証明が無い・切れた時は、送らずに「ログイン切れ」。
       return { status: 401, body: {} }
     } catch {
       return { status: 0, body: {} }
     }
   }
-  /** 大きなファイルをメモリへ読む。応答が無い時は status 0。 */
-  const download = async (path) => {
-    try {
-      let url = base + path, proof = await headers()
-      if (!proof && device?.ready) {
-        // 先に小さな口で、時刻と番号を家に合わせておく。
-        const { status } = await call('GET', 'me')
-        if (status !== 200) return { status }
-        ;({ url, headers: proof } = device.sign('GET', path))
-      }
-      if (!proof) return { status: 401 }
-      const { status, bytes } = await withDeadline(downloadMs, async (signal) => {
-        const res = await fetcher(url, { headers: proof, redirect: 'manual', cache: 'no-store', signal })
-        return { status: res.status, bytes: movedToLogin(res) ? null : Buffer.from(await res.arrayBuffer()) }
-      })
-      if (!bytes) return { status: 401 }
-      return { status, bytes }
-    } catch {
-      return { status: 0 }
-    }
-  }
   return {
     /** 読むだけの口（盤）。 */
     get: (path) => call('GET', path),
-    download,
+    /** 大きなファイルをメモリへ読む。{status, bytes}。応答が無い時は status 0。 */
+    download: async (path) => {
+      const { body: _, ...got } = await call('GET', path, undefined, { file: true })
+      return got
+    },
     /** 登録を失った。前に聞いた答えが後から届いても渡さない（消した会話や盤を画面に戻さない）。 */
     forget() {
       era++
@@ -106,7 +90,7 @@ export function createApi({ base, headers, device, timeoutMs = 20_000, downloadM
     // 登録は、QR の本人ログインでだけ通る（家が端末からの分を断る）。
     enroll: (data) => call('POST', 'cli-devices', data),
     // 待つ間に登録を失っても、家が消したかどうかの答えは要る。
-    revoke: (id) => call('POST', `cli-devices/${id}/revoke`, {}, true),
+    revoke: (id) => call('POST', `cli-devices/${id}/revoke`, {}, { late: true }),
     transcript: (rev) => call('GET', `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ''}`),
   }
 }

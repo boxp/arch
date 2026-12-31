@@ -11,8 +11,9 @@ import { createApp, homeInstructions } from './app.js'
 import { createCliDevices } from './cli-devices.js'
 import { readConfig } from './config.js'
 import { createConversation, DEVICE_ENTRY, G2_ENTRY } from './conversation.js'
-import type { createHermes } from './hermes.js'
+import { createHermes } from './hermes.js'
 import type { createKanban } from './kanban.js'
+import { createNotifications } from './notifications.js'
 import { signedText } from './phone-relay.js'
 
 const ISSUER = 'https://team.cloudflareaccess.com'
@@ -98,6 +99,8 @@ async function setup(
     saved?: { value: unknown }
     /** 起動した時から届かない、停止の頼みの数。 */
     stops?: number
+    /** 本物の受信箱。 */
+    inbox?: Awaited<ReturnType<typeof createNotifications>>
   } = {},
 ) {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {})
@@ -152,12 +155,15 @@ async function setup(
             clientSecret: ACCESS.secret,
           },
         }),
-    notifications: {
-      ingest: async (x: Record<string, unknown>) => {
-        ingested.push(x)
-        return { status: 'stored' }
-      },
-    } as never,
+    notifications:
+      o.inbox ??
+      ({
+        ingest: async (x: Record<string, unknown>) => {
+          ingested.push(x)
+          return { status: 'stored' }
+        },
+      } as never),
+    ...(o.inbox ? { push: {} as never } : {}),
     kanban: {
       board: async () => ({ state: 'ok', board: { lanes: ['本物の盤'] } }),
       ticket: async (id: string) => ({ state: 'ok', ticket: { id } }),
@@ -258,6 +264,23 @@ it('本人が登録すると、番号・期限・入口の合い鍵が返り、�
   expect(list.body.items).toHaveLength(1)
   expect(JSON.stringify(list.body)).not.toContain(ACCESS.secret)
   expect(JSON.stringify(list.body)).not.toContain(body.publicKey)
+})
+
+it('決まり 5: 登録の知らせは、ほかの知らせと同じように案内・既読・処理済みにできる。番号に端末の番号は入らない', async () => {
+  await withStore(async (dir) => {
+    const s = await setup({ inbox: await createNotifications(dir, async () => ({})) })
+    const d = await s.add('IS01')
+    const inbox = async () => (await s.home('owner', 'GET', 'notifications')).body.items
+    const [{ eventId }] = await inbox()
+    expect(eventId).not.toContain(d.id)
+    // 家の画面（web/src/home/inbox.ts）と同じ呼び方。
+    for (const act of ['announcing', 'announced', 'read', 'handled']) {
+      const { status } = await s.home('owner', 'POST', `notifications/${encodeURIComponent(eventId)}/${act}`, {})
+      expect([act, status]).toEqual([act, 200])
+    }
+    const at = expect.any(String)
+    expect(await inbox()).toMatchObject([{ announcedAt: at, readAt: at, handledAt: at }])
+  })
 })
 
 it('登録・一覧・失効は本人のログインだけ。登録した端末からもできない', async () => {
@@ -728,6 +751,59 @@ it('決まり 18: 失効で止めた発言を、本人が家の画面からや�
   await pause(100)
   s.done('dev-0001', 'おかえり')
   await settled(s, { status: 'done', reply: { text: 'おかえり' } })
+})
+
+it('決まり 18: 失効で止めた発言を本人がやり直したら、その途中で家を再起動しても止めない', async () => {
+  await withStore(async (store) => {
+    const s = await replying({ store })
+    s.outage.stops = Number.POSITIVE_INFINITY
+    await s.revoke()
+    s.lose('dev-0001', 'hermes_unreachable')
+    await settled(s, { status: 'unknown', retryable: true })
+    expect((await s.home('owner', 'POST', 'requests/dev-0001/retry', {})).status).toBe(202)
+    await vi.waitFor(() => expect(s.runs).toHaveLength(2))
+    await s.conversations.owner.flush()
+    const t = await setup({ store, saved: s.saved })
+    await pause(100)
+    expect(t.stop).not.toHaveBeenCalled()
+    t.done('dev-0001', 'おかえり')
+    await settled(t, { status: 'done', reply: { text: 'おかえり' }, origin: 'device' })
+    await t.conversations.owner.flush()
+  })
+})
+
+it.each([
+  { by: ['owner'], stops: false },
+  { by: ['device'], stops: true },
+  { by: ['owner', 'device'], stops: true },
+  { by: ['device', 'owner'], stops: false },
+])('決まり 18: 失効で止めるかは、最後にやり直したのが誰かで決まる $by', async ({ by, stops }) => {
+  const s = await setup()
+  const d = await s.add('IS01')
+  // コハコに届く前に止めた発言を、順にやり直す。コハコにつながるのは最後の 1 回だけ。
+  s.outage.on = true
+  await s.device(d, 'POST', 'messages', s.msg('dev-0001'))
+  for (const [i, who] of by.entries()) {
+    await s.home('owner', 'POST', 'requests/dev-0001/cancel', {})
+    await settled(s, { status: 'failed', retryable: true })
+    s.outage.on = i + 1 < by.length
+    const again = 'requests/dev-0001/retry'
+    const r = await (who === 'owner' ? s.home('owner', 'POST', again, {}) : s.device(d, 'POST', again, {}))
+    expect(r.status).toBe(202)
+  }
+  await vi.waitFor(() => expect(s.runs).toHaveLength(1))
+  expect((await s.home('owner', 'POST', `cli-devices/${d.id}/revoke`, {})).status).toBe(200)
+  await pause(50)
+  expect(s.stop.mock.calls.length > 0).toBe(stops)
+})
+
+it('決まり 18: 止める頼みへの断りは、「もう無い」（404・409）の時だけ終わったと読み、ほかは頼み直す', async () => {
+  const stop = (status: number) =>
+    createHermes({ url: 'http://h', key: 'k', fetch: async () => new Response('{}', { status }) }).stop('run-1')
+  for (const status of [404, 409]) expect([status, await stop(status)]).toEqual([status, 'not_pending'])
+  for (const status of [400, 401, 403, 408, 429, 500, 503])
+    expect([status, await stop(status)]).toEqual([status, 'unknown'])
+  expect(await stop(200)).toBe('ok')
 })
 
 it('現場を見てきてもらう文でも、QR と登録が切り替わって送り直した発言は 1 件のまま', async () => {

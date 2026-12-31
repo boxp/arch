@@ -113,6 +113,31 @@ describe('登録', () => {
     expect((await s.devices.register({ name: '6 台目', publicKey: pair().publicKey })).status).toBe(201)
     expect(s.devices.list().map((d) => d.name)).toEqual(['6 台目'])
   })
+  it('同じ名前の端末があれば後ろに番号を付け、一覧で取り違えないようにする。失効した名前は空く', async () => {
+    const s = await setup()
+    const names = () => s.devices.list().map((d) => d.name)
+    const key = pair()
+    const first = await s.add('IS01'),
+      second = await s.add('IS01', key)
+    await s.add('IS01')
+    expect(names()).toEqual(['IS01', 'IS01 (2)', 'IS01 (3)'])
+    expect(second.name).toBe('IS01 (2)')
+    // 期限を延ばす・同じ鍵で頼み直す時は、自分の名前とは重ならない。ほかの端末の名前にはならない。
+    for (const name of ['IS01 (2)', 'IS01']) {
+      const r = await s.devices.register({ name, publicKey: key.publicKey, renew: second.id })
+      expect(r).toMatchObject({ status: 200, device: { id: second.id, name: 'IS01 (2)' } })
+    }
+    await s.devices.revoke(first.id)
+    expect((await s.add('IS01')).name).toBe('IS01')
+    expect(new Set(names()).size).toBe(3)
+  })
+  it('番号を付けても、名前は 32 文字に収まる', async () => {
+    const s = await setup()
+    const long = '家'.repeat(32)
+    await s.add(long)
+    expect((await s.add(long)).name).toBe(`${'家'.repeat(28)} (2)`)
+    expect((await s.restart()).devices.list().map((d) => d.name)).toEqual([long, `${'家'.repeat(28)} (2)`])
+  })
   it.each([
     ['名前が空', { name: '  ' }],
     ['名前が 33 文字', { name: 'あ'.repeat(33) }],

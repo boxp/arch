@@ -229,7 +229,7 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       asking = null
       problem = null
       expiresAt = Date.parse(body.expiresAt) || null
-      return { ok: true, message: renew ? '登録の期限を延ばしました。' : '登録しました。次からは QR なしで開けます。' }
+      return { ok: true, message: renew ? '登録の期限を延ばしました。' : `「${next.name}」として登録しました。次からは QR なしで開けます。` }
     },
     /**
      * この端末の側で、今の登録を消す。told: 家が、登録を消したか、もう無いと答えた。erased: 鍵のファイルを消せた。
