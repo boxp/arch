@@ -19,12 +19,17 @@ const movedToLogin = (res) => {
 
 /** device: 登録した端末（device.mjs）。QR のログインが無い時だけ使う。 */
 export function createApi({ base, headers, device, timeoutMs = 20_000, downloadMs = 600_000, fetch: fetcher = fetch }) {
+  /** forget() のたびに進める。 */
+  let era = 0
   /** 1 回分。転送は「ログイン切れ」。 */
   const ask = async (url, init) => {
+    const asked = era
     const { res, raw } = await withDeadline(timeoutMs, async (signal) => {
       const res = await fetcher(url, { ...init, redirect: 'manual', signal })
       return { res, raw: movedToLogin(res) ? null : await res.text() }
     })
+    // 登録を失う前に聞いた答え。
+    if (asked !== era) return { status: 0, body: {} }
     if (raw === null) return { status: 401, body: {} }
     try {
       return { status: res.status, body: JSON.parse(raw) ?? {} }
@@ -89,15 +94,18 @@ export function createApi({ base, headers, device, timeoutMs = 20_000, downloadM
     /** 読むだけの口（盤）。 */
     get: (path) => call('GET', path),
     download,
+    /** 登録を失った。前に聞いた答えが後から届いても渡さない（消した会話や盤を画面に戻さない）。 */
+    forget() {
+      era++
+    },
     // views: 家の画面と同じ指示文で答えてもらう印。
     send: ({ requestId, text, expiresAt }) => call('POST', 'messages', { requestId, kind: 'text', text, expiresAt, views: true }),
     request: (id) => call('GET', `requests/${id}`),
     cancel: (id) => call('POST', `requests/${id}/cancel`, {}),
     recheck: (id) => call('POST', `requests/${id}/retry`, {}),
     me: () => call('GET', 'me'),
-    // 登録と一覧は、QR の本人ログインでだけ通る（家が端末からの分を断る）。
+    // 登録は、QR の本人ログインでだけ通る（家が端末からの分を断る）。
     enroll: (data) => call('POST', 'cli-devices', data),
-    devices: () => call('GET', 'cli-devices'),
     revoke: (id) => call('POST', `cli-devices/${id}/revoke`, {}),
     transcript: (rev) => call('GET', `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ''}`),
   }

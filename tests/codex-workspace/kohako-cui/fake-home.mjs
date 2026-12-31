@@ -10,7 +10,7 @@ const json = (status, body) => new Response(JSON.stringify(body), { status, head
 export function createFakeHome({ now }) {
   const access = createFakeAccess({ now }), bff = createFakeBff({ now })
   const seen = new Set()
-  let epoch = randomBytes(8).toString('hex')
+  let epoch = randomBytes(8).toString('hex'), held = null
   const home = {
     access, bff,
     /** 番号 -> {name, publicKey, until} */
@@ -20,19 +20,33 @@ export function createFakeHome({ now }) {
     enabled: true, down: false, alwaysStale: false, transcripts: true,
     /** 次に届くこの口の要求は、処理はするが応答が届かない。 */
     lose: null,
+    /** 本人か端末かを確かめた後、処理の直前に呼ぶ。 */
+    before: () => {},
     /** 家に届いた要求。by は 'owner' か端末の名前。 */
     log: [],
     restart() {
       epoch = randomBytes(8).toString('hex')
       seen.clear()
     },
-    async fetch(url, init = {}) {
+    /** この口の答えを、処理は済ませたまま止めておく。返る関数を呼ぶと、止めていた分が届く。 */
+    hold(route) {
+      let release
+      held = { route, gate: new Promise((r) => { release = r }) }
+      return () => { held = null; release() }
+    },
+    async fetch(url, init) {
+      const answer = await home.answer(url, init), mine = held
+      if (mine && new URL(url).pathname.includes(`/api/v1/${mine.route}`)) await mine.gate
+      return answer
+    },
+    async answer(url, init = {}) {
       const u = new URL(url), method = init.method ?? 'GET', headers = new Headers(init.headers), body = init.body ?? ''
       if (home.down) throw new TypeError('fetch failed')
       const device = u.pathname.startsWith('/kohako/cli-device/')
       if (u.origin !== ORIGIN || !(device || (u.pathname.startsWith('/kohako/api/v1/') && headers.has('cf-access-token')))) return access.fetch(url, init)
       let by = 'owner', route = u.pathname.slice('/kohako/api/v1/'.length)
       if (device) {
+        if (!home.enabled) return json(404, { error: 'not_found' })
         if (headers.get('cf-access-client-id') !== home.edge.id || headers.get('cf-access-client-secret') !== home.edge.secret) return new Response('<html>Forbidden</html>', { status: 403 })
         const id = headers.get('x-kohako-device'), time = headers.get('x-kohako-device-time'), nonce = headers.get('x-kohako-device-nonce')
         const found = home.devices.get(id)
@@ -47,6 +61,7 @@ export function createFakeHome({ now }) {
       } else if (!access.issued.some((t) => t === headers.get('cf-access-token') && JSON.parse(Buffer.from(t.split('.')[1], 'base64url')).exp * 1000 > now()))
         return access.fetch(url, init)
       home.log.push({ method, route, by: by.name ?? by, body })
+      home.before(method, route)
       const answer = home.serve(method, route, by, body && JSON.parse(body))
       if (home.lose && route.startsWith(home.lose)) {
         home.lose = null
@@ -60,9 +75,10 @@ export function createFakeHome({ now }) {
         if (by !== 'owner' && one?.[1] !== by.id) return json(403, { error: 'forbidden' })
         if (!home.enabled) return json(503, { error: 'cli_devices_disabled' })
         const view = ([id, d]) => ({ id, name: d.name, createdAt: new Date(now()).toISOString(), expiresAt: new Date(d.until).toISOString() })
-        if (one) return home.devices.delete(one[1]) ? json(200, { status: 'ok' }) : json(404, { error: 'not_found' })
+        if (one) return home.devices.delete(one[1]) ? json(200, { status: 'ok' }) : json(404, { error: 'unknown_device' })
         if (method === 'GET') return json(200, { items: [...home.devices].map(view) })
         const known = [...home.devices].find(([, d]) => d.publicKey === data.publicKey)
+        if (data.renew !== undefined && data.renew !== known?.[0]) return json(409, { error: 'unknown_device' })
         if (!known && home.devices.size >= 5) return json(409, { error: 'too_many' })
         const id = known?.[0] ?? randomBytes(8).toString('hex')
         home.devices.set(id, { name: data.name, publicKey: data.publicKey, until: now() + 90 * DAY })

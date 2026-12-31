@@ -93,9 +93,14 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
   function drop(id) {
     const other = read()
     saved = other && other.id !== id ? other : null
-    if (other?.id === id) fs.rmSync(file, { force: true })
     expiresAt = null
+    try {
+      if (other?.id === id) fs.rmSync(file, { force: true })
+    } catch {
+      // 消せなくても、この登録はもう使わない。残ったことは erased() で伝える。
+    }
   }
+  const erased = () => !fs.existsSync(file)
 
   const device = {
     file,
@@ -138,11 +143,11 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       if (Number.isFinite(home.now)) offset = home.now - now()
       if (/^[0-9a-f]{16}$/.test(home.epoch)) epoch = home.epoch
     },
-    /** 家が「この登録は無い」と答えた（失効・期限切れ）。 */
+    /** 家が「この登録は無い」と答えた（失効・期限切れ）。onGone には、鍵のファイルを消せたかを渡す。 */
     refused(id) {
       if (saved?.id !== id) return
       drop(id)
-      if (!saved) onGone()
+      if (!saved) onGone(erased())
     },
     /** 期限を家に聞く。 */
     async look(api) {
@@ -151,12 +156,6 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     },
     /** 登録する・延ばす。{ok, message}。 */
     async enroll(api, name) {
-      if (saved) {
-        // 失効した鍵を登録し直すと、抜き取られた写しも生き返る。家の一覧に無ければ、鍵から作り直す。
-        const { status, body } = await api.devices()
-        if (status !== 200) return { ok: false, message: FAILED[body.error] ?? '家につながりませんでした。もう一度 Enter でやり直せます。' }
-        while (saved && !body.items?.some((d) => d.id === saved.id)) drop(saved.id)
-      }
       let place
       try {
         place = reserve()
@@ -167,9 +166,14 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       if (!renew) asking ??= generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
       const key = renew?.key ?? asking
       const publicKey = createPublicKey(key).export({ format: 'der', type: 'spki' }).toString('base64url')
-      const { status, body } = await api.enroll({ name: renew?.name ?? name, publicKey })
+      const { status, body } = await api.enroll({ name: renew?.name ?? name, publicKey, ...(renew ? { renew: renew.id } : {}) })
       if (status !== 200 && status !== 201) {
         place.discard()
+        if (renew && body.error === 'unknown_device') {
+          // もう失効していた。同じ鍵を登録し直すと、抜き取られた写しも生き返るので、鍵から作り直す。
+          if (saved === renew) drop(renew.id)
+          return device.enroll(api, name)
+        }
         return { ok: false, message: FAILED[body.error] ?? '登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。' }
       }
       const next = { id: body.id, name: body.name, key, access: body.access }
@@ -189,12 +193,19 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       expiresAt = Date.parse(body.expiresAt) || null
       return { ok: true, message: renew ? '登録の期限を延ばしました。' : '登録しました。次からは QR なしで開けます。' }
     },
-    /** この端末の側で登録を消す。家の登録も消せたら true。 */
+    /** この端末の側で登録を消す。told: 家の登録も無くなったと確かめた。erased: 鍵のファイルを消せた。 */
     async remove(api) {
-      const { id } = saved
-      const { status, body } = await api.revoke(id)
-      if (saved?.id === id) drop(id)
-      return status === 200 || status === 404 || body.error === 'device_refused'
+      let told = true
+      while (saved) {
+        const { id } = saved
+        const { status, body } = await api.revoke(id)
+        // 待つ間に家がこの登録を断っていれば、もう無い。
+        if (saved?.id !== id) continue
+        // 家がこの機能を止めている時も 404 が返るので、番号だけでは決めない。
+        if (status !== 200 && body.error !== 'unknown_device') told = false
+        drop(id)
+      }
+      return { told, erased: erased() }
     },
   }
   device.load()

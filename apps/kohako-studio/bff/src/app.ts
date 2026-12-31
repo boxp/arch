@@ -382,6 +382,8 @@ export function createApp(opts: {
        * BOXP-1074: 依頼を受付番号で探す。家の本人は家の会話と Even の会話の両方（BOXP-1309: Even 発の承認・停止は家と Even の両方から）。
        * Even は Even の依頼だけ（分ける前に家の会話へ入った Even 発を含む）。眼鏡・検証用は自分の会話の、Even 発でない依頼だけ。
        */
+      /** BOXP-1557: 登録した端末が確かめ直せるのは、その端末から送った発言だけ（ほかの依頼は本人の道具の範囲で動くため）。 */
+      const canRetry = (e: { device?: { id: string } }) => !device || e.device?.id === device.id
       const locate = (id: string) => {
         const own = conv?.get(id)
         if (principal === 'evenai') {
@@ -1161,7 +1163,8 @@ export function createApp(opts: {
       const again = /^requests\/([A-Za-z0-9-]{8,64})\/retry$/.exec(route)
       if (again && conv && method === 'POST') {
         if (principal !== 'owner' && principal !== 'device') return json(403, { error: 'forbidden' })
-        const result = conv.retry(again[1])
+        const target = conv.get(again[1])
+        const result = target && !canRetry(target) ? 'not_retryable' : conv.retry(again[1])
         if (result === 'ok') return json(202, view(must(conv.get(again[1])), conv))
         return result === 'unknown_request'
           ? json(404, { error: result })
@@ -1177,7 +1180,7 @@ export function createApp(opts: {
         if (!found || (principal === 'evenai' && found.entry.origin !== 'evenai'))
           return json(404, { error: 'unknown_request' })
         const entry = found.entry
-        if (!match[2]) return json(200, view(entry, found.conv, principal))
+        if (!match[2]) return json(200, view(entry, canRetry(entry) ? found.conv : undefined, principal))
         // BOXP-1040 CD-10 → BOXP-1309 CD-02: Even 発の依頼の停止は家の本人と Even（家と同じ処理）。
         if (entry.origin === 'evenai' && principal !== 'owner' && principal !== 'evenai')
           return json(403, { error: 'forbidden' })
@@ -1566,7 +1569,7 @@ export function createApp(opts: {
       // 受け付けなかった（busy・内容違い）なら置いた Even 保留を外す（Hermes へは送っていない。重なった要求が残れば任せる）。
       settleEven()
       return 'payloadHash' in entry
-        ? json(202, view(entry, conv, principal))
+        ? json(202, view(entry, canRetry(entry) ? conv : undefined, principal))
         : json(entry.error === 'busy' ? 429 : 409, entry)
     } catch {
       if (!res.headersSent) json(500, { error: 'internal_error' })

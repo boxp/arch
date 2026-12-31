@@ -1,7 +1,11 @@
 // BOXP-1557: 「登録した端末」の HTTP の口。期待値は vault の Projects/is01/kohako-cui-trusted-device.md の決まりと例から
 // 取る（実装を読んで写さない）。
 import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
+import { connect } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createApp, homeInstructions } from './app.js'
 import { createCliDevices } from './cli-devices.js'
@@ -35,7 +39,10 @@ function fakeHermes() {
     return 'ok' as const
   })
   const approve = vi.fn(async () => 'ok' as const)
+  /** on の間は、Hermes につながらない（依頼は届く前で待つ）。 */
+  const outage = { on: false }
   const hermes = {
+    watch: (runId: string) => new Promise((r) => settle.set(runId.slice(4), r)),
     run: (
       id: string,
       input: string,
@@ -45,6 +52,7 @@ function fakeHermes() {
       _: unknown,
       onRun: (id: string) => void,
     ) => {
+      if (outage.on) return Promise.resolve({ status: 'failed', error: 'hermes_unavailable' })
       runs.push({ id, input, session, instructions })
       ask.set(id, onApproval)
       onRun(`run-${id}`)
@@ -55,6 +63,7 @@ function fakeHermes() {
   } as unknown as ReturnType<typeof createHermes>
   return {
     hermes,
+    outage,
     runs,
     stop,
     approve,
@@ -73,10 +82,19 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function setup(o: { devices?: boolean; access?: boolean; observe?: () => Promise<void> } = {}) {
+/** store と saved を渡し直すと、同じ保存先から家を起動し直したことになる。 */
+async function setup(
+  o: {
+    devices?: boolean
+    access?: boolean
+    observe?: () => Promise<void>
+    store?: string
+    saved?: { value: unknown }
+  } = {},
+) {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {})
   const h = fakeHermes()
-  const saved: { value: unknown } = { value: undefined }
+  const saved = o.saved ?? { value: undefined as unknown }
   const devices =
     o.devices === false
       ? undefined
@@ -98,12 +116,14 @@ async function setup(o: { devices?: boolean; access?: boolean; observe?: () => P
       activityDrainMs: 0,
       cancelSettleMs: 50,
       recover: prefix === 'kohako-web',
+      ...(o.store && prefix === 'kohako-web' ? { store: o.store } : {}),
     })
   const conversations = {
     owner: conv('kohako-web'),
     verifier: conv('kohako-verify'),
     evenai: conv('kohako-web-evenai'),
   }
+  await conversations.owner.restore()
   const ingested: Record<string, unknown>[] = []
   const app = createApp({
     authenticate: async (x) => (x['x-who'] as Who | undefined) ?? null,
@@ -540,6 +560,139 @@ it('本人が失効すると、その端末から始まった進行中の返事�
   expect((await s.home('owner', 'POST', `cli-devices/${pc.id}/revoke`, {})).status).toBe(200)
   await vi.waitFor(() => expect(s.stop).toHaveBeenCalledWith('run-pc-00001'))
   expect((await s.home('owner', 'POST', `cli-devices/${pc.id}/revoke`, {})).status).toBe(404)
+})
+
+it('確かめ直せるのは、その端末から送った発言だけ。本人やほかの端末の依頼は、止めた後でもやり直せない', async () => {
+  const s = await setup()
+  const is01 = await s.add('IS01'),
+    pc = await s.add('PC')
+  const seen = async (id: string) => (await s.home('owner', 'GET', `requests/${id}`)).body
+  // どれも、Hermes に届く前に本人が止めた依頼。
+  s.outage.on = true
+  for (const [id, send] of [
+    ['home-0001', (x: object) => s.home('owner', 'POST', 'messages', x)],
+    ['pc-000001', (x: object) => s.device(pc, 'POST', 'messages', x)],
+    ['is01-0001', (x: object) => s.device(is01, 'POST', 'messages', x)],
+  ] as const) {
+    expect((await send(s.msg(id, 'このメールを送って'))).status).toBe(202)
+    await vi.waitFor(async () => expect((await seen(id)).delivery).toBeTruthy())
+    // 待っている間も、ほかの所の依頼には触れない。
+    if (id !== 'is01-0001')
+      expect((await s.device(is01, 'POST', `requests/${id}/retry`, {})).body).toEqual({ error: 'not_retryable' })
+    await s.home('owner', 'POST', `requests/${id}/cancel`, {})
+    await vi.waitFor(async () => expect(await seen(id)).toMatchObject({ error: 'cancelled', retryable: true }))
+  }
+  s.outage.on = false
+  for (const id of ['home-0001', 'pc-000001']) {
+    expect((await s.device(is01, 'GET', `requests/${id}`)).body.retryable).toBeUndefined()
+    expect(await s.device(is01, 'POST', `requests/${id}/retry`, {})).toMatchObject({
+      status: 409,
+      body: { error: 'not_retryable' },
+    })
+  }
+  expect((await s.device(is01, 'POST', 'requests/none-0001/retry', {})).status).toBe(404)
+  expect(s.runs).toEqual([])
+  // 自分の発言は、今までどおり確かめ直せる。道具は眼鏡と同じ範囲のまま。
+  expect((await s.device(is01, 'GET', 'requests/is01-0001')).body.retryable).toBe(true)
+  expect((await s.device(is01, 'POST', 'requests/is01-0001/retry', {})).status).toBe(202)
+  await vi.waitFor(() => expect(s.runs.map((r) => r.id)).toEqual(['is01-0001']))
+  expect(s.runs[0].input).toContain(G2_ENTRY)
+})
+
+it('家を再起動しても、履歴に端末の名前が残り、失効すると続いている返事も止まる', async () => {
+  const store = await mkdtemp(join(tmpdir(), 'cli-devices-'))
+  try {
+    const s = await setup({ store })
+    const d = await s.add('IS01')
+    await s.device(d, 'POST', 'messages', s.msg('dev-0001'))
+    await vi.waitFor(() => expect(s.runs).toHaveLength(1))
+    await s.conversations.owner.flush()
+    const t = await setup({ store, saved: s.saved })
+    expect((await t.home('owner', 'GET', 'conversation/transcript')).body.items).toMatchObject([
+      { requestId: 'dev-0001', status: 'pending', origin: 'device', device: 'IS01' },
+    ])
+    expect((await t.home('owner', 'POST', `cli-devices/${d.id}/revoke`, {})).status).toBe(200)
+    await vi.waitFor(() => expect(t.stop).toHaveBeenCalledWith('run-dev-0001'))
+    await t.conversations.owner.flush()
+  } finally {
+    await rm(store, { recursive: true, force: true })
+  }
+})
+
+it('端末の側で登録を消した時も、その端末から始まった進行中の返事を止める', async () => {
+  const s = await setup()
+  const d = await s.add('IS01')
+  await s.device(d, 'POST', 'messages', s.msg('dev-0001'))
+  await vi.waitFor(() => expect(s.runs).toHaveLength(1))
+  expect((await s.device(d, 'POST', `cli-devices/${d.id}/revoke`, {})).status).toBe(200)
+  await vi.waitFor(() => expect(s.stop).toHaveBeenCalledWith('run-dev-0001'))
+})
+
+it('現場を見てきてもらう文でも、QR と登録が切り替わって送り直した発言は 1 件のまま', async () => {
+  const s = await setup()
+  const d = await s.add('IS01')
+  const send = {
+    owner: (x: object) => s.home('owner', 'POST', 'messages', x),
+    device: (x: object) => s.device(d, 'POST', 'messages', x),
+  }
+  for (const [first, again] of [
+    ['owner', 'device'],
+    ['device', 'owner'],
+  ] as const) {
+    const x = s.msg(`${first}-0001`, '自宅クラスタを見てきて')
+    expect((await send[first](x)).status).toBe(202)
+    expect((await send[again](x)).status).toBe(202)
+    await vi.waitFor(() => expect(s.runs.map((r) => r.id)).toContain(x.requestId))
+    s.done(x.requestId, '見てきました')
+    await vi.waitFor(async () =>
+      expect((await s.home('owner', 'GET', `requests/${x.requestId}`)).body.status).toBe('done'),
+    )
+    // 違う本文なら、今までどおり別の依頼として断る。
+    expect((await send[again]({ ...x, text: 'ただいま' })).status).toBe(409)
+  }
+  expect(s.runs).toHaveLength(2)
+})
+
+it('失効した登録は延ばせない。前の鍵を新しい登録として受け付けることもない', async () => {
+  const s = await setup()
+  const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const body = { name: 'IS01', publicKey: publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') }
+  const { id } = (await s.home('owner', 'POST', 'cli-devices', body)).body
+  expect((await s.home('owner', 'POST', 'cli-devices', { ...body, renew: id })).body.id).toBe(id)
+  await s.home('owner', 'POST', `cli-devices/${id}/revoke`, {})
+  expect(await s.home('owner', 'POST', 'cli-devices', { ...body, renew: id })).toEqual({
+    status: 409,
+    body: { error: 'unknown_device' },
+  })
+  expect((await s.home('owner', 'GET', 'cli-devices')).body.items).toEqual([])
+  expect(await s.home('owner', 'POST', `cli-devices/${id}/revoke`, {})).toEqual({
+    status: 404,
+    body: { error: 'unknown_device' },
+  })
+})
+
+it('大きすぎる本文を断っても、同じ接続の次の要求は待たせない', async () => {
+  const s = await setup()
+  const head = (method: string, route: string, length: number) =>
+    [
+      `${method} /kohako/cli-device/api/v1/${route} HTTP/1.1`,
+      'host: home',
+      `cf-access-jwt-assertion: ${serviceJwt()}`,
+      `content-length: ${length}`,
+      '\r\n',
+    ].join('\r\n')
+  const socket = connect(Number(new URL(s.origin).port), '127.0.0.1')
+  let got = ''
+  socket.on('data', (x) => {
+    got += x
+  })
+  const answers = () => got.match(/HTTP\/1.1 \d+/g)
+  // 上限を越えた後にも、読む物が残る長さ。
+  socket.write(head('POST', 'messages', 2_000_000) + 'x'.repeat(2_000_000))
+  await vi.waitFor(() => expect(answers()).toEqual(['HTTP/1.1 413']))
+  socket.write(head('GET', 'me', 0))
+  await vi.waitFor(() => expect(answers()).toEqual(['HTTP/1.1 413', 'HTTP/1.1 401']))
+  socket.destroy()
 })
 
 it('大きすぎる本文は断る。記録には、端末の名前・番号・発言を残さない', async () => {

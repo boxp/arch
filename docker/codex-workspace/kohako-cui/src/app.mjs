@@ -81,8 +81,11 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
 
   /** 家にある履歴を読み直す。ほかの画面で進行中の依頼があれば、その返事も追う。 */
   function refresh() {
-    refreshing ??= (async () => {
+    if (refreshing) return refreshing
+    const mine = (async () => {
       const { status, body } = await api.transcript(rev)
+      // 登録を失う前や、ログインし直す前に聞いた答え。
+      if (refreshing !== mine) return
       login = status === 401 || status === 403
       offline = status !== 200 && !login
       if (body?.error === 'gate') hint = '入口で断られました。^L でログインし直せます（この端末の登録は残っています）。'
@@ -93,10 +96,11 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
       }
       if (body.active && !sender.busy) settle(sender.follow(body.active.requestId))
     })().finally(() => {
-      refreshing = null
+      if (refreshing === mine) refreshing = null
       onChange()
     })
-    return refreshing
+    refreshing = mine
+    return mine
   }
 
   /** 本人のログインを始める（検証用では無い）。通ったら履歴を読み、送りかけの発言も sender が同じ番号で送り直す。 */
@@ -106,6 +110,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
         login = false
         notice = ''
         sender.loggedIn()
+        refreshing = null
         void refresh()
       }
     })
@@ -125,17 +130,26 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     })
   }
   /** この端末の登録が無くなった。画面の会話を消し、理由を出して QR へ戻る。書きかけは残す。 */
-  function deviceGone(reason = 'この端末の登録は、失効したか、期限が切れました。鍵は消しました。') {
-    notice = reason
-    hint = ''
+  function deviceGone(reason) {
     form = null
+    hint = ''
+    // QR のログインが通っていれば、会話はそのまま続けられる。
+    if (access.valid) {
+      hint = reason
+      return
+    }
+    notice = reason
+    login = true
     items = []
     rev = undefined
+    refreshing = null
+    api.forget()
     sender.forget()
     board.forget()
     speech?.stop()
     if (!signingIn()) signIn()
   }
+  const keyLeft = () => `鍵のファイルを消せませんでした。手で消してください: ${sanitize(device.file)}`
   function openForm() {
     if (!device) return
     if (!device.ready && !access.valid) {
@@ -165,11 +179,9 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
   function unenroll() {
     const { name } = device
     Object.assign(form, { busy: true, message: '消しています…' })
-    void device.remove(api).then((told) => {
-      form = null
-      const message = told ? 'この端末の登録を消しました。' : `家につながらないので、鍵だけを消しました。家の画面の 設定 →「登録した端末」で「${name}」を失効してください。`
-      if (access.valid) hint = message
-      else deviceGone(message)
+    void device.remove(api).then(({ told, erased }) => {
+      const home = told ? 'この端末の登録を消しました。' : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`
+      deviceGone(home + (erased ? (told ? '' : '鍵は消しました。') : keyLeft()))
       onChange()
     })
   }
@@ -515,5 +527,5 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     return changed
   }
 
-  return { board, speech, face, tick, input, refresh, start, deviceGone: () => deviceGone(), signIn, render, status, sender, editor, get hint() { return hint } }
+  return { board, speech, face, tick, input, refresh, start, deviceGone: (erased) => deviceGone(`この端末の登録は、失効したか、期限が切れました。${erased ? '鍵は消しました。' : keyLeft()}`), signIn, render, status, sender, editor, get hint() { return hint } }
 }

@@ -1,5 +1,5 @@
 import { must } from './must.js'
-import { visitInstructions, visitStoppedReport, visitToolLabel } from './visit.js'
+import { isVisitText, visitInstructions, visitStoppedReport, visitToolLabel } from './visit.js'
 import { createActivity } from './activity.js'
 import { join } from 'node:path'
 import { atomic, load } from './storage.js'
@@ -291,6 +291,7 @@ export function createConversation({
             cancelRequested,
             visit,
             origin,
+            device,
             via,
             resume,
           }) => ({
@@ -309,6 +310,8 @@ export function createConversation({
             attachments,
             visit,
             ...(origin ? { origin } : {}),
+            // BOXP-1557: 再起動の後も、履歴に端末の名前を出し、失効した時に続いている返事を止められるようにする。
+            ...(device ? { device } : {}),
             ...(via ? { via } : {}),
             ...(cancelRequested ? { cancelRequested: true as const } : {}),
             ...(resume ? { resume: true as const } : {}),
@@ -329,11 +332,14 @@ export function createConversation({
           input.kind === 'text' ? input.text : input.touch,
           ...(input.kind === 'text' && input.review ? [input.review.key] : []),
           input.expiresAt,
-          ...(input.kind === 'text' && input.visit ? ['visit'] : []),
+          ...(input.kind === 'text' && (input.visit || (input.origin === 'device' && isVisitText(input.text)))
+            ? ['visit']
+            : []),
           ...(input.kind === 'text' && input.views ? ['views'] : []),
           ...(input.kind === 'text' && input.attachments?.length ? [input.attachments.map((x) => x.meta.id)] : []),
           // 家の依頼の hash は変えない（配備をまたいでも同じ依頼と判定できる）。別の入口から同じ requestId が来たら 409。
-          // BOXP-1557: 登録した端末は家と同じにする（CLI が QR のログインと登録の間で切り替わって送り直しても 1 件のまま）。
+          // BOXP-1557: 登録した端末は家と同じにする（CLI が QR のログインと登録の間で切り替わって送り直しても 1 件のまま。
+          // 端末の発言は見てくる手順に入らないが、家なら入る文は上で家と同じ印を足す）。
           ...(input.origin && input.origin !== 'device' ? [`origin:${input.origin}`] : []),
         ]),
       )

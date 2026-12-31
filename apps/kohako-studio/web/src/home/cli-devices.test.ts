@@ -1,4 +1,4 @@
-// BOXP-1557: 設定の「登録した端末」の欄。期待値は vault Projects/is01/kohako-cui-trusted-device.md の決まり 15〜16 と例から取る。
+// BOXP-1557: 設定の「登録した端末」の欄。期待値は vault Projects/is01/kohako-cui-trusted-device.md の決まり 16〜17 と例から取る。
 import { readFileSync } from 'node:fs'
 import { Window } from 'happy-dom'
 import { describe, expect, it } from 'vitest'

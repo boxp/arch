@@ -15,6 +15,7 @@ export const TTL_MS = 90 * DAY
 export const IDLE_MS = 30 * DAY
 /** 「最後に使った時刻」を保存し直す間隔。 */
 const TOUCH_MS = 3600_000
+const ID = /^[0-9a-f]{16}$/
 
 type Device = {
   id: string
@@ -64,7 +65,7 @@ const readName = (v: unknown) => {
 function readSaved(x: unknown): Live[] {
   const items = isRecord(x) && Array.isArray(x.devices) ? x.devices : []
   return items.flatMap((d: unknown) => {
-    if (!isRecord(d) || typeof d.id !== 'string' || !/^[0-9a-f]{16}$/.test(d.id)) return []
+    if (!isRecord(d) || typeof d.id !== 'string' || !ID.test(d.id)) return []
     const { id, createdAt, renewedAt, usedAt, publicKey } = d
     const name = readName(d.name),
       key = readDeviceKey(publicKey)
@@ -124,16 +125,22 @@ export async function createCliDevices(opts: {
     },
     /** 会話へ入れる直前にも見る（確かめてから入れるまでの間の失効を拾う）。 */
     active: (id: string) => !!live(id),
-    /** 新しい鍵なら 201、同じ鍵なら期限を延ばして 200。 */
+    /**
+     * 新しい鍵なら 201、同じ鍵なら期限を延ばして 200。renew は延ばすつもりの登録の番号で、その登録が生きていなければ断る
+     * （失効と重なっても、失効した鍵を新しい登録として生き返らせない。端末は鍵を作り直して登録する）。
+     */
     register: (x: unknown): Promise<{ status: 200 | 201; device: CliDevice } | Fail> =>
       mutate(async () => {
-        if (!isRecord(x) || Object.keys(x).some((k) => k !== 'name' && k !== 'publicKey')) return fail(400, 'invalid')
+        if (!isRecord(x) || Object.keys(x).some((k) => !['name', 'publicKey', 'renew'].includes(k)))
+          return fail(400, 'invalid')
         const name = readName(x.name),
           key = readDeviceKey(x.publicKey)
-        if (!name || !key) return fail(400, 'invalid')
+        if (!name || !key || !(x.renew === undefined || (typeof x.renew === 'string' && ID.test(x.renew))))
+          return fail(400, 'invalid')
         prune()
         const t = now()
         const same = devices.find((d) => d.publicKey === x.publicKey && !d.revoking)
+        if (x.renew !== undefined && same?.id !== x.renew) return fail(409, 'unknown_device')
         if (same) {
           const before = { name: same.name, renewedAt: same.renewedAt }
           Object.assign(same, { name, renewedAt: t })
@@ -151,7 +158,7 @@ export async function createCliDevices(opts: {
     /** 先にメモリで断り、保存できてから成功と答える。保存できなければ一覧に残し、押し直せるようにする。 */
     revoke: async (id: string): Promise<{ status: 200 } | Fail> => {
       const target = find(id)
-      if (!target) return fail(404, 'not_found')
+      if (!target) return fail(404, 'unknown_device')
       target.revoking = true
       return mutate(async () => {
         if (!(await save())) return fail(503, 'persist_failed')

@@ -309,11 +309,11 @@ function deviceSetup({ skew = 0 } = {}) {
   const own = () => clock + skew
   function open({ fs, onQuit } = {}) {
     let naps = 0
-    const sleep = (ms) => new Promise((r) => { if (++naps < 3000) { if (ms >= 3000) clock += ms; setImmediate(r) } })
+    const sleep = (ms) => new Promise((r) => { if (++naps < 30_000) { if (ms >= 3000) clock += ms; setImmediate(r) } })
     const login = createLogin({ origin: ORIGIN, store: STORE, fetch: home.access.fetch, now: own, sleep })
-    const device = createDevice({ origin: ORIGIN, file, now: own, fs: fs ?? nodeFs, onGone: () => app.deviceGone() })
+    const device = createDevice({ origin: ORIGIN, file, now: own, fs: fs ?? nodeFs, onGone: (erased) => app.deviceGone(erased) })
     const api = createApi({ base: `${ORIGIN}/kohako/api/v1/`, headers: login.headers, device, fetch: home.fetch })
-    const app = createApp({ api, login, device, deviceName: 'is01', now: own, onQuit, sleep: () => new Promise((r) => { if (++naps < 3000) setImmediate(r) }) })
+    const app = createApp({ api, login, device, deviceName: 'is01', now: own, onQuit, sleep: () => new Promise((r) => { if (++naps < 30_000) setImmediate(r) }) })
     const keys = createKeys()
     const cli = {
       app, api, login, device,
@@ -464,6 +464,23 @@ test('決まり 4: 失効した後の登録し直しは、新しい鍵になる�
   const thief = t.open()
   await until(() => thief.login.state.phase === 'waiting')
   assert.doesNotMatch(thief.screen(), /待機中/)
+})
+
+test('決まり 4: 期限を延ばす Enter と失効が重なっても、失効した鍵は延びない。新しい鍵で登録される', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.qr()
+  const copy = t.saved()
+  // 家の画面での失効が、延ばす要求の処理のすぐ前に済んだ。
+  t.home.before = (method, route) => {
+    if (method === 'POST' && route === 'cli-devices') t.home.devices.delete(copy.id)
+  }
+  cli.type('\x07\r')
+  await cli.settle()
+  assert.match(cli.screen(), /登録しました/)
+  assert.deepEqual([...t.home.devices.keys()], [t.saved().id])
+  assert.notEqual(t.saved().key, copy.key)
+  assert.notEqual(t.saved().id, copy.id)
 })
 
 test('決まり 6: 自分だけが読める形で置けない場所では、家に頼まずにやめる', async () => {
@@ -641,7 +658,7 @@ test('決まり 11: QR でログインしている間はそちらを使い、24 
   assert.doesNotMatch(cli.screen(), /ログイン切れ/)
 })
 
-test('決まり 18: 失効すると、鍵と画面の会話を消し、理由を出して QR に戻る。書きかけは残る', async () => {
+test('決まり 19: 失効すると、鍵と画面の会話を消し、理由を出して QR に戻る。書きかけは残る', async () => {
   const t = await enrolled()
   const cli = t.open()
   await cli.settle()
@@ -669,7 +686,7 @@ test('決まり 18: 失効すると、鍵と画面の会話を消し、理由を
   assert.doesNotMatch(cli.screen(), /盤のひみつ/)
 })
 
-test('決まり 18: QR を出している間に失効しても、出ている QR はそのまま使える', async () => {
+test('決まり 19: QR を出している間に失効しても、出ている QR はそのまま使える', async () => {
   const t = await enrolled()
   const cli = t.open()
   await cli.settle()
@@ -684,7 +701,101 @@ test('決まり 18: QR を出している間に失効しても、出ている QR
   await until(() => cli.login.state.phase === 'in')
 })
 
-test('決まり 19: 期限が切れた時も、同じように QR に戻る', async () => {
+test('決まり 19: 断られる前に聞いた答えが後から届いても、画面に戻さない。QR を通せば出る', async () => {
+  for (const [route, start, tell] of [
+    ['conversation/transcript', (cli) => void cli.app.refresh(), (cli) => cli.type('\x0f')],
+    ['board', (cli) => cli.type('\x0f'), (cli) => void cli.app.refresh()],
+    ['requests/', (cli) => cli.type('hello\r'), (cli) => void cli.app.refresh()],
+  ]) {
+    const t = await enrolled()
+    t.home.bff.receive({ requestId: 'old', text: '秘密の話', expiresAt: t.now() + 1000 })
+    const cli = t.open()
+    const release = t.home.hold(route)
+    start(cli)
+    await cli.settle()
+    t.home.devices.clear()
+    tell(cli)
+    await until(() => cli.login.state.phase === 'waiting')
+    release()
+    await cli.settle()
+    cli.app.input({ key: 'escape' })
+    assert.match(cli.screen(), /ログイン切れ/, route)
+    assert.doesNotMatch(cli.screen(), /秘密の話|返事: hello/, route)
+    t.home.down = true
+    cli.type('\x0f')
+    assert.doesNotMatch(cli.screen(), /盤のひみつ/, route)
+    cli.type('\x0f')
+    t.home.down = false
+    await cli.qr()
+    await until(() => /返事: 秘密の話/.test(cli.screen()))
+    if (route === 'requests/') await until(() => /返事: hello/.test(cli.screen()))
+    assert.match(cli.screen(), /待機中/)
+  }
+})
+
+test('決まり 19: 許可待ちの操作の内容と、追っていた発言も、画面に残さない', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.settle()
+  t.home.bff.entries.set('other', { view: { requestId: 'other', status: 'approval', approval: { summary: 'rm ひみつの場所' } } })
+  t.home.bff.receive = (m) => ({ status: 202, body: t.home.bff.entries.set(m.requestId, t.home.bff.entries.get('other')).get('other').view })
+  cli.type('片づけて')
+  t.tick(1000)
+  cli.type('\r')
+  await until(() => /許可が必要です[^]*ひみつの場所/.test(cli.screen()))
+  t.home.devices.clear()
+  await until(() => cli.login.state.phase === 'waiting')
+  cli.app.input({ key: 'escape' })
+  assert.doesNotMatch(cli.screen(), /ひみつの場所|片づけて/)
+  assert.match(cli.screen(), /ログイン切れ/)
+})
+
+test('決まり 19: 鍵のファイルを消せない時は、消したとは言わず、置き場所を出して QR に戻る', async () => {
+  for (const act of [(t) => t.home.devices.clear(), (_, cli) => cli.type('\x07xx')]) {
+    const t = await enrolled()
+    const rmSync = (path, how) => {
+      if (path === t.file) throw Object.assign(new Error('EROFS'), { code: 'EROFS' })
+      return nodeFs.rmSync(path, how)
+    }
+    t.home.bff.receive({ requestId: 'old', text: '秘密の話', expiresAt: t.now() + 1000 })
+    const cli = t.open({ fs: { ...nodeFs, rmSync } })
+    await cli.settle()
+    act(t, cli)
+    void cli.app.refresh()
+    await until(() => cli.login.state.phase === 'waiting')
+    await cli.settle()
+    assert.equal(t.home.devices.size, 0)
+    assert.doesNotMatch(cli.screen(), /鍵は消しました/)
+    assert.match(cli.screen().replace(/\s|[█▀▄]/g, ''), /鍵のファイルを消せませんでした/)
+    assert.match(cli.screen(30, 120), /\^C 2 回で終了/, '操作の案内まで入りきらない')
+    cli.app.input({ key: 'escape' })
+    assert.doesNotMatch(cli.screen(), /秘密の話/)
+  }
+})
+
+test('QR のログインが通った後で前の登録の断りが届いても、もう一度ログインさせない', async () => {
+  const t = await enrolled()
+  t.home.bff.receive({ requestId: 'old', text: '昨日の話', expiresAt: t.now() + 1000 })
+  const cli = t.open()
+  await cli.settle()
+  t.home.devices.clear()
+  const release = t.home.hold('conversation/transcript')
+  void cli.app.refresh()
+  await cli.settle()
+  cli.type('\x0c')
+  await until(() => cli.login.state.phase === 'waiting')
+  t.home.access.browse(cli.login.state.url)
+  await until(() => cli.login.state.phase === 'in')
+  release()
+  await cli.settle()
+  assert.equal(cli.login.state.phase, 'in')
+  assert.match(cli.screen(), /昨日の話/)
+  assert.match(cli.screen(), /失効したか、期限が切れました/)
+  assert.doesNotMatch(cli.screen(), /ログイン切れ/)
+  assert.ok(!existsSync(t.file))
+})
+
+test('決まり 20: 期限が切れた時も、同じように QR に戻る', async () => {
   const t = await enrolled()
   t.tick(90 * DAY + 1000)
   const cli = t.open()
@@ -693,7 +804,7 @@ test('決まり 19: 期限が切れた時も、同じように QR に戻る', as
   assert.ok(!existsSync(t.file))
 })
 
-test('決まり 18: 送信の途中で失効しても、発言は消えず、QR を通すと同じ番号で 1 回だけ届く', async () => {
+test('決まり 19: 送信の途中で失効しても、発言は消えず、QR を通すと同じ番号で 1 回だけ届く', async () => {
   const t = await enrolled()
   const cli = t.open()
   await cli.settle()
@@ -706,7 +817,7 @@ test('決まり 18: 送信の途中で失効しても、発言は消えず、QR 
   assert.equal(t.home.bff.runs, 1)
 })
 
-test('決まり 18: 同じ端末のほかの kohako が登録し直していたら、その鍵を消さずにそちらへ替える', async () => {
+test('決まり 19: 同じ端末のほかの kohako が登録し直していたら、その鍵を消さずにそちらへ替える', async () => {
   const t = await enrolled()
   const old = t.open()
   await old.settle()
@@ -767,7 +878,7 @@ test('圏外・家の停止では鍵を消さず、「切断中」のまま、�
   assert.match(cli.screen(), /待機中/)
 })
 
-test('決まり 20: ^G → x を 2 回で、家の登録も鍵も消えて QR に戻る', async () => {
+test('決まり 21: ^G → x を 2 回で、家の登録も鍵も消えて QR に戻る', async () => {
   const t = await enrolled()
   const cli = t.open()
   await cli.settle()
@@ -785,7 +896,7 @@ test('決まり 20: ^G → x を 2 回で、家の登録も鍵も消えて QR �
   assert.ok(!existsSync(t.file))
 })
 
-test('決まり 20: QR でログインしている間に登録を消しても、会話はそのまま続く', async () => {
+test('決まり 21: QR でログインしている間に登録を消しても、会話はそのまま続く', async () => {
   const t = await enrolled()
   t.first.type('hello\r')
   await t.first.settle()
@@ -797,7 +908,7 @@ test('決まり 20: QR でログインしている間に登録を消しても、
   assert.match(t.first.screen(), /返事: hello/)
 })
 
-test('決まり 20: 家につながらない時は鍵だけを消し、家の画面での失効を案内する', async () => {
+test('決まり 21: 家につながらない時は鍵だけを消し、家の画面での失効を案内する', async () => {
   const t = await enrolled()
   const cli = t.open()
   await cli.settle()
@@ -807,9 +918,41 @@ test('決まり 20: 家につながらない時は鍵だけを消し、家の画
   assert.ok(!existsSync(t.file))
   assert.equal(t.home.devices.size, 1)
   assert.match(cli.screen(), /家の画面[^]*失効/)
+  // 小さい画面では 1 行目しか出ないので、頼むことを先に書く。
+  assert.match(cli.screen(26, 60).split('\n')[0], /家の画面で「IS01」を失効してください/)
 })
 
-test('決まり 19: 残り 7 日を切ると、開いた時に延ばし方が出る。それより前は出ない', async () => {
+test('決まり 21: 家でこの機能を止めている間に消した時も、家の画面での失効を案内する', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.settle()
+  t.home.enabled = false
+  cli.type('\x07xx')
+  await cli.settle()
+  assert.ok(!existsSync(t.file))
+  assert.equal(t.home.devices.size, 1)
+  assert.match(cli.screen(), /家の画面[^]*失効/)
+  // 小さい画面では 1 行目しか出ないので、頼むことを先に書く。
+  assert.match(cli.screen(26, 60).split('\n')[0], /家の画面で「IS01」を失効してください/)
+})
+
+test('決まり 21: 消している間に別の要求が先に断られても、「消しました」で終わる', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.settle()
+  const release = t.home.hold('cli-devices')
+  cli.type('\x07xx')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 0)
+  await cli.app.refresh()
+  await until(() => cli.login.state.phase === 'waiting')
+  release()
+  await cli.settle()
+  assert.match(cli.screen(), /この端末の登録を消しました/)
+  assert.doesNotMatch(cli.screen(), /失効してください/)
+})
+
+test('決まり 20: 残り 7 日を切ると、開いた時に延ばし方が出る。それより前は出ない', async () => {
   const t = await enrolled()
   t.tick(80 * DAY)
   let cli = t.open()

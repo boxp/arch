@@ -98,9 +98,11 @@ export function createSender({ api, now = Date.now, serverNow = now, sleep = wai
     loggedIn() {
       if (state.login) set({ login: false })
     },
-    /** 終わった発言と返事を手放す（登録を失った端末の画面に会話を残さない）。送りかけの発言は残す。 */
+    /** 家に届いた発言・返事・許可待ちの内容を手放す（登録を失った端末の画面に会話を残さない）。送りかけの発言は残す。 */
     forget() {
-      state = state.phase === 'idle' ? { phase: 'idle' } : { ...state, last: undefined }
+      const { phase, requestId, since } = state
+      if (phase === 'idle') state = { phase }
+      else if (phase === 'tracking') state = { phase, requestId, since }
       onChange(state)
     },
     /** 家が「同じ発言で確かめ直せる」と言った依頼を、家に照合し直してもらう（新しい発言は作らない）。 */
@@ -109,7 +111,8 @@ export function createSender({ api, now = Date.now, serverNow = now, sleep = wai
       if (state.phase !== 'idle' || !state.last?.retryable) return false
       set({ phase: 'tracking', since: now() })
       const { status } = await api.recheck(id)
-      if (status === 202 || status === 0 || status >= 500) await track(id)
+      // 待つ間に手放していたら、入り直した後の結果を見る。
+      if (status === 202 || status === 0 || status >= 500 || !state.last) await track(id)
       // ログイン切れと混雑は後で変わるので、もう一度できるように残す。
       else {
         const login = status === 401 || status === 403

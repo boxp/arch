@@ -206,7 +206,7 @@ describe('失効と期限', () => {
     expect(await s.devices.revoke(is01.id)).toEqual({ status: 200 })
     expect([s.use(is01), s.use(pc)]).toEqual(['device_refused', 'ok'])
     expect(s.devices.active(is01.id)).toBe(false)
-    expect(await s.devices.revoke(is01.id)).toEqual({ status: 404, error: 'not_found' })
+    expect(await s.devices.revoke(is01.id)).toEqual({ status: 404, error: 'unknown_device' })
     const t = await s.restart()
     expect([t.use(is01), t.use(pc)]).toEqual(['device_refused', 'ok'])
   })
@@ -275,6 +275,34 @@ describe('失効と期限', () => {
     expect(s.use(d)).toBe('ok')
     s.clock.t = T0 + 90 * DAY
     expect(s.use(d)).toBe('device_refused')
+  })
+  it('期限を延ばせるのは、その登録が生きている間だけ', async () => {
+    const s = await setup()
+    const key = pair()
+    const d = await s.add('IS01', key),
+      pc = await s.add('PC')
+    const renew = (id: unknown) => s.devices.register({ name: 'IS01', publicKey: key.publicKey, renew: id })
+    s.clock.t += 10 * DAY
+    expect(await renew(d.id)).toMatchObject({ status: 200, device: { id: d.id, expiresAt: T0 + 100 * DAY } })
+    // ほかの端末の番号では延ばせない。
+    for (const id of [pc.id, '0'.repeat(16)]) expect(await renew(id)).toEqual({ status: 409, error: 'unknown_device' })
+    for (const id of [7, null, '']) expect(await renew(id)).toMatchObject({ status: 400 })
+    s.clock.t += 30 * DAY
+    expect(await renew(d.id)).toEqual({ status: 409, error: 'unknown_device' })
+    expect(s.devices.list()).toEqual([])
+  })
+  it('延長と失効が重なっても、失効した鍵は登録に戻らない', async () => {
+    for (const renewFirst of [true, false]) {
+      const s = await setup()
+      const key = pair()
+      const d = await s.add('IS01', key)
+      const renew = () => s.devices.register({ name: 'IS01', publicKey: key.publicKey, renew: d.id })
+      if (renewFirst) await Promise.all([renew(), s.devices.revoke(d.id)])
+      else await Promise.all([s.devices.revoke(d.id), renew()])
+      expect(s.devices.list()).toEqual([])
+      expect((await s.restart()).devices.list()).toEqual([])
+      expect(s.use(d)).toBe('device_refused')
+    }
   })
   it('失効した鍵で登録し直しても、前の番号は使えないまま', async () => {
     const s = await setup()

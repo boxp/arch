@@ -1653,11 +1653,14 @@ var init_deadline = __esm({
 
 // src/api.mjs
 function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs = 6e5, fetch: fetcher = fetch }) {
+  let era = 0;
   const ask = async (url, init) => {
+    const asked = era;
     const { res, raw: raw2 } = await withDeadline(timeoutMs, async (signal) => {
       const res2 = await fetcher(url, { ...init, redirect: "manual", signal });
       return { res: res2, raw: movedToLogin(res2) ? null : await res2.text() };
     });
+    if (asked !== era) return { status: 0, body: {} };
     if (raw2 === null) return { status: 401, body: {} };
     try {
       return { status: res.status, body: JSON.parse(raw2) ?? {} };
@@ -1713,15 +1716,18 @@ function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs
     /** 読むだけの口（盤）。 */
     get: (path) => call("GET", path),
     download,
+    /** 登録を失った。前に聞いた答えが後から届いても渡さない（消した会話や盤を画面に戻さない）。 */
+    forget() {
+      era++;
+    },
     // views: 家の画面と同じ指示文で答えてもらう印。
     send: ({ requestId, text, expiresAt }) => call("POST", "messages", { requestId, kind: "text", text, expiresAt, views: true }),
     request: (id) => call("GET", `requests/${id}`),
     cancel: (id) => call("POST", `requests/${id}/cancel`, {}),
     recheck: (id) => call("POST", `requests/${id}/retry`, {}),
     me: () => call("GET", "me"),
-    // 登録と一覧は、QR の本人ログインでだけ通る（家が端末からの分を断る）。
+    // 登録は、QR の本人ログインでだけ通る（家が端末からの分を断る）。
     enroll: (data) => call("POST", "cli-devices", data),
-    devices: () => call("GET", "cli-devices"),
     revoke: (id) => call("POST", `cli-devices/${id}/revoke`, {}),
     transcript: (rev) => call("GET", `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ""}`)
   };
@@ -4066,9 +4072,11 @@ function createSender({ api: api2, now = Date.now, serverNow: serverNow2 = now, 
     loggedIn() {
       if (state.login) set({ login: false });
     },
-    /** 終わった発言と返事を手放す（登録を失った端末の画面に会話を残さない）。送りかけの発言は残す。 */
+    /** 家に届いた発言・返事・許可待ちの内容を手放す（登録を失った端末の画面に会話を残さない）。送りかけの発言は残す。 */
     forget() {
-      state = state.phase === "idle" ? { phase: "idle" } : { ...state, last: void 0 };
+      const { phase, requestId, since } = state;
+      if (phase === "idle") state = { phase };
+      else if (phase === "tracking") state = { phase, requestId, since };
       onChange(state);
     },
     /** 家が「同じ発言で確かめ直せる」と言った依頼を、家に照合し直してもらう（新しい発言は作らない）。 */
@@ -4077,7 +4085,7 @@ function createSender({ api: api2, now = Date.now, serverNow: serverNow2 = now, 
       if (state.phase !== "idle" || !state.last?.retryable) return false;
       set({ phase: "tracking", since: now() });
       const { status } = await api2.recheck(id);
-      if (status === 202 || status === 0 || status >= 500) await track(id);
+      if (status === 202 || status === 0 || status >= 500 || !state.last) await track(id);
       else {
         const login2 = status === 401 || status === 403;
         set({ phase: "idle", login: login2, last: { ...state.last, retryable: login2 || status === 429 } });
@@ -4140,8 +4148,10 @@ ${typed}` : text;
     return refresh();
   }).then(onChange);
   function refresh() {
-    refreshing ??= (async () => {
+    if (refreshing) return refreshing;
+    const mine2 = (async () => {
       const { status: status2, body } = await api2.transcript(rev);
+      if (refreshing !== mine2) return;
       login2 = status2 === 401 || status2 === 403;
       offline = status2 !== 200 && !login2;
       if (body?.error === "gate") hint = "入口で断られました。^L でログインし直せます（この端末の登録は残っています）。";
@@ -4152,16 +4162,18 @@ ${typed}` : text;
       }
       if (body.active && !sender.busy) settle(sender.follow(body.active.requestId));
     })().finally(() => {
-      refreshing = null;
+      if (refreshing === mine2) refreshing = null;
       onChange();
     });
-    return refreshing;
+    refreshing = mine2;
+    return mine2;
   }
   const signIn = () => void access?.start().then((ok) => {
     if (ok) {
       login2 = false;
       notice = "";
       sender.loggedIn();
+      refreshing = null;
       void refresh();
     }
   });
@@ -4178,17 +4190,25 @@ ${typed}` : text;
       onChange();
     });
   }
-  function deviceGone(reason = "この端末の登録は、失効したか、期限が切れました。鍵は消しました。") {
-    notice = reason;
-    hint = "";
+  function deviceGone(reason) {
     form = null;
+    hint = "";
+    if (access.valid) {
+      hint = reason;
+      return;
+    }
+    notice = reason;
+    login2 = true;
     items = [];
     rev = void 0;
+    refreshing = null;
+    api2.forget();
     sender.forget();
     board.forget();
     speech?.stop();
     if (!signingIn()) signIn();
   }
+  const keyLeft = () => `鍵のファイルを消せませんでした。手で消してください: ${sanitize(device2.file)}`;
   function openForm() {
     if (!device2) return;
     if (!device2.ready && !access.valid) {
@@ -4218,11 +4238,9 @@ ${typed}` : text;
   function unenroll() {
     const { name } = device2;
     Object.assign(form, { busy: true, message: "消しています…" });
-    void device2.remove(api2).then((told) => {
-      form = null;
-      const message = told ? "この端末の登録を消しました。" : `家につながらないので、鍵だけを消しました。家の画面の 設定 →「登録した端末」で「${name}」を失効してください。`;
-      if (access.valid) hint = message;
-      else deviceGone(message);
+    void device2.remove(api2).then(({ told, erased }) => {
+      const home = told ? "この端末の登録を消しました。" : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`;
+      deviceGone(home + (erased ? told ? "" : "鍵は消しました。" : keyLeft()));
       onChange();
     });
   }
@@ -4530,7 +4548,7 @@ ${typed}` : text;
     wasHappy = happy;
     return changed;
   }
-  return { board, speech, face, tick, input, refresh, start: start2, deviceGone: () => deviceGone(), signIn, render, status, sender, editor, get hint() {
+  return { board, speech, face, tick, input, refresh, start: start2, deviceGone: (erased) => deviceGone(`この端末の登録は、失効したか、期限が切れました。${erased ? "鍵は消しました。" : keyLeft()}`), signIn, render, status, sender, editor, get hint() {
     return hint;
   } };
 }
@@ -4643,9 +4661,13 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
   function drop(id) {
     const other = read2();
     saved = other && other.id !== id ? other : null;
-    if (other?.id === id) fs.rmSync(file2, { force: true });
     expiresAt = null;
+    try {
+      if (other?.id === id) fs.rmSync(file2, { force: true });
+    } catch {
+    }
   }
+  const erased = () => !fs.existsSync(file2);
   const device2 = {
     file: file2,
     get ready() {
@@ -4687,11 +4709,11 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       if (Number.isFinite(home.now)) offset = home.now - now();
       if (/^[0-9a-f]{16}$/.test(home.epoch)) epoch = home.epoch;
     },
-    /** 家が「この登録は無い」と答えた（失効・期限切れ）。 */
+    /** 家が「この登録は無い」と答えた（失効・期限切れ）。onGone には、鍵のファイルを消せたかを渡す。 */
     refused(id) {
       if (saved?.id !== id) return;
       drop(id);
-      if (!saved) onGone();
+      if (!saved) onGone(erased());
     },
     /** 期限を家に聞く。 */
     async look(api2) {
@@ -4700,11 +4722,6 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
     },
     /** 登録する・延ばす。{ok, message}。 */
     async enroll(api2, name) {
-      if (saved) {
-        const { status: status2, body: body2 } = await api2.devices();
-        if (status2 !== 200) return { ok: false, message: FAILED[body2.error] ?? "家につながりませんでした。もう一度 Enter でやり直せます。" };
-        while (saved && !body2.items?.some((d) => d.id === saved.id)) drop(saved.id);
-      }
       let place2;
       try {
         place2 = reserve3();
@@ -4715,9 +4732,13 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       if (!renew) asking ??= (0, import_node_crypto2.generateKeyPairSync)("ec", { namedCurve: "P-256" }).privateKey;
       const key = renew?.key ?? asking;
       const publicKey = (0, import_node_crypto2.createPublicKey)(key).export({ format: "der", type: "spki" }).toString("base64url");
-      const { status, body } = await api2.enroll({ name: renew?.name ?? name, publicKey });
+      const { status, body } = await api2.enroll({ name: renew?.name ?? name, publicKey, ...renew ? { renew: renew.id } : {} });
       if (status !== 200 && status !== 201) {
         place2.discard();
+        if (renew && body.error === "unknown_device") {
+          if (saved === renew) drop(renew.id);
+          return device2.enroll(api2, name);
+        }
         return { ok: false, message: FAILED[body.error] ?? "登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。" };
       }
       const next = { id: body.id, name: body.name, key, access: body.access };
@@ -4736,12 +4757,17 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       expiresAt = Date.parse(body.expiresAt) || null;
       return { ok: true, message: renew ? "登録の期限を延ばしました。" : "登録しました。次からは QR なしで開けます。" };
     },
-    /** この端末の側で登録を消す。家の登録も消せたら true。 */
+    /** この端末の側で登録を消す。told: 家の登録も無くなったと確かめた。erased: 鍵のファイルを消せた。 */
     async remove(api2) {
-      const { id } = saved;
-      const { status, body } = await api2.revoke(id);
-      if (saved?.id === id) drop(id);
-      return status === 200 || status === 404 || body.error === "device_refused";
+      let told = true;
+      while (saved) {
+        const { id } = saved;
+        const { status, body } = await api2.revoke(id);
+        if (saved?.id !== id) continue;
+        if (status !== 200 && body.error !== "unknown_device") told = false;
+        drop(id);
+      }
+      return { told, erased: erased() };
     }
   };
   device2.load();
@@ -7723,7 +7749,7 @@ var init_main = __esm({
     local = /^http:\/\/127\.0\.0\.1:\d+$/.exec(process.env.KOHAKO_CUI_TEST_ORIGIN ?? "")?.[0];
     origin = local ?? ORIGIN;
     login = verify ? void 0 : createLogin({ origin, store: local ? `${local}/store/` : STORE, fetch: timed, now: serverNow, open: openBrowser, onChange: () => paint() });
-    device = verify ? void 0 : createDevice({ origin, onGone: () => app.deviceGone() });
+    device = verify ? void 0 : createDevice({ origin, onGone: (erased) => app.deviceGone(erased) });
     api = createApi(
       verify ? { base: process.env.KOHAKO_CUI_BASE ?? VERIFY_BASE, headers: verifierHeaders(process.env.KOHAKO_CUI_TOKEN_FILE), fetch: timed } : { base: `${origin}/kohako/api/v1/`, headers: login.headers, device, fetch: timed }
     );

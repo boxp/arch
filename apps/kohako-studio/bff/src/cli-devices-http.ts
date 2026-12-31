@@ -33,16 +33,16 @@ export const cliDeviceRoute = (method: string | undefined, route: string) =>
 /** 発言は文字 1 件だけ。端末が付けられる欄はこれで全部。 */
 export const CLI_DEVICE_MESSAGE_KEYS = ['requestId', 'kind', 'text', 'expiresAt', 'views']
 
+/** 長すぎれば undefined。先に断ると、同じ接続の次の要求が読まれずに止まるので、残りも捨てながら読み切る。 */
 async function readBody(req: IncomingMessage, max: number) {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
     const b = Buffer.from(chunk)
     size += b.length
-    if (size > max) return undefined
-    chunks.push(b)
+    if (size <= max) chunks.push(b)
   }
-  return Buffer.concat(chunks)
+  return size > max ? undefined : Buffer.concat(chunks)
 }
 
 /** 端末の要求を確かめる。通れば、家の口と同じ形に直した要求を返す。通らなければ応答まで済ませて undefined。 */
@@ -118,7 +118,7 @@ export async function handleCliDevices(
     self?: string
     /** 新しく登録された時に、受信箱へ知らせる。 */
     notify: (device: CliDevice) => Promise<unknown>
-    /** 本人が失効した時に、その端末から始まった返事を止める。 */
+    /** 登録が消えた時に、その端末から始まった返事を止める。 */
     stop: (id: string) => void
   },
   json: Json,
@@ -136,7 +136,7 @@ export async function handleCliDevices(
     const r = await devices.revoke(one[1])
     if (r.status !== 200) return json(r.status, { error: r.error })
     console.log('kohako_cli_device revoked')
-    if (principal === 'owner') opts.stop(one[1])
+    opts.stop(one[1])
     return json(200, { status: 'ok' })
   }
   let x: unknown
