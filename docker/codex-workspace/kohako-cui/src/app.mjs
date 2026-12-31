@@ -131,7 +131,8 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
   }
   /** この端末の登録が無くなった。画面の会話を消し、理由を出して QR へ戻る。書きかけは残す。 */
   function deviceGone(reason) {
-    form = null
+    // 消した答えを待つ間は閉じない。登録し直すと、その登録まで消してしまう。
+    if (!form?.busy) form = null
     hint = ''
     // QR のログインが通っていれば、会話はそのまま続けられる。
     if (access.valid) {
@@ -152,6 +153,8 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
   const keyLeft = () => `鍵のファイルを消せませんでした。手で消してください: ${sanitize(device.file)}`
   function openForm() {
     if (!device) return
+    // 同じ端末のほかの kohako が、先に登録していることがある。
+    if (!device.ready) device.load()
     if (!device.ready && !access.valid) {
       hint = '^L でログインしてから登録できます。'
       return
@@ -177,10 +180,11 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     }
   }
   function unenroll() {
-    const { name } = device
-    Object.assign(form, { busy: true, message: '消しています…' })
+    const mine = form, { name } = device
+    Object.assign(mine, { busy: true, message: '消しています…' })
     void device.remove(api).then(({ told, erased }) => {
       const home = told ? 'この端末の登録を消しました。' : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`
+      mine.busy = false
       deviceGone(home + (erased ? (told ? '' : '鍵は消しました。') : keyLeft()))
       onChange()
     })
@@ -434,10 +438,10 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
       const side = text(width_ - wide - 2)
       qr.forEach((l, i) => lines.push(l + (side[i] ? `  ${side[i]}` : '')))
     } else if (qr.length && room) {
-      // URL より QR を優先し、残りの行に操作だけを出す。
-      lines.push(...qr, ...wrap(guide.at(-1), width_))
-      // QR で行が埋まる時（60×26）は、操作と確認を 1 行目に出す。
-      if (qr.length + 1 >= rows) lines[0] = clip(hint || notice || `${head}  ${guide.at(-1)}`, width_)
+      // URL より QR を優先し、残りの行に理由と操作だけを出す。入りきらない時（60×26 など）は 1 行目にも出す。
+      const left = rows - 1 - qr.length, why = notice && !hint ? wrap(notice, width_) : [], help = wrap(guide.at(-1), width_)
+      if (why.length + help.length > left) lines[0] = why.shift() ?? clip(hint || `${head}  ${guide.at(-1)}`, width_)
+      lines.push(...qr, ...why.slice(0, Math.max(0, left - help.length)), ...help)
     } else lines.push('', ...text(width_))
     while (lines.length < rows) lines.push('')
     return { lines: lines.slice(0, rows), row: 0, col: 0 }
@@ -471,7 +475,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     const lines = [clip(`コハコ${label}  この端末の登録`, width_), '', ...about]
     const at = lines.length + name.row
     if (!known) lines.push(...name.lines.map((l, i) => `${i ? '      ' : '名前: '}${l}`))
-    lines.push('', ...wrapped([hint || form.message || (known ? `${access.valid ? 'Enter 延ばす  ' : ''}x 2 回 登録を消す  Esc 閉じる` : 'Enter 登録  Esc やめる')]))
+    lines.push('', ...wrapped([hint || sanitize(form.message) || (known ? `${access.valid ? 'Enter 延ばす  ' : ''}x 2 回 登録を消す  Esc 閉じる` : 'Enter 登録  Esc やめる')]))
     while (lines.length < rows) lines.push('')
     return { lines: lines.slice(0, rows), row: known ? 0 : Math.min(rows - 1, at), col: known ? 0 : Math.min(width_ - 1, 6 + name.col) }
   }

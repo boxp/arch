@@ -5,9 +5,11 @@
 (*                                                                         *)
 (* 家は 1 つの要求を 2 段で扱う。Arrive（署名・時刻・番号・登録を確かめ    *)
 (* る）と、少し後の Submit（会話へ入れる直前に登録だけをもう一度見る）。   *)
+(* 会話へ入れた発言は、さらに後の Begin でコハコ（Hermes）に渡る。         *)
 (* 失効は、メモリで断る (blocked) → 保存 (stopping) → その端末から始まった *)
-(* 返事を止めて「失効しました」(acked) の順。家はいつでも落ちて、保存した  *)
-(* 登録簿だけから起き直し、登録の無い端末の返事が続いていれば止める。      *)
+(* 返事（渡す前の発言を含む）を止めて「失効しました」(acked) の順。        *)
+(* 家はいつでも落ちて、保存した登録簿だけから起き直し、登録の無い端末の    *)
+(* 返事が続いていれば止める。                                              *)
 (*                                                                         *)
 (* 省くもの: 署名の計算、時刻のずれの幅（再起動より前に署名した要求を断る  *)
 (* ことだけを boot の回数で表す）、入口（Cloudflare Access）の中身、台数の *)
@@ -30,7 +32,8 @@ CONSTANTS
     EraseOnEdge,   \* 壊した版: 入口での拒否でも鍵のファイルを消す
     RenewRevives,  \* 壊した版: 延長の要求が来た時に、失効した鍵でも登録する
     ForgetOrigin,  \* 壊した版: 再起動すると、返事がどの端末から始まったかを忘れる
-    NoSweep        \* 壊した版: 起動した時に、登録の無い端末の返事を見直さない
+    NoSweep,       \* 壊した版: 起動した時に、登録の無い端末の返事を見直さない
+    BeginsStopped  \* 壊した版: 止めた時にまだ渡していなかった発言を、後から渡す
 
 Other == 0         \* 先に登録してある別の端末。失効しない
 Keys == 1..2       \* この端末が作る鍵（登録のたびに新しい番号）
@@ -45,6 +48,7 @@ VARIABLES
     mem, disk,     \* 家のメモリの登録簿（"none" "active" "blocked"）と、保存した登録簿
     revoking,      \* 失効の保存待ち
     stopping,      \* 失効を保存できて、返事を止める前
+    waiting,       \* 会話に入ったが、まだコハコに渡していない発言
     replies,       \* 続いている返事（それを始めた発言の番号）
     unknown,       \* ForgetOrigin の時だけ: どの端末から始まったか分からなくなった返事
     renew,         \* 期限を延ばす要求（0 はまだ、鍵の番号は家へ向かう途中、3 は済み）
@@ -54,7 +58,7 @@ VARIABLES
 
 cliVars == <<cli, memKey, file, nextKey, crashed, undoLost>>
 netVars == <<asks, answered, reqs, copies>>
-talkVars == <<stopping, replies, unknown, renew>>
+talkVars == <<stopping, waiting, replies, unknown, renew>>
 regVars == <<mem, disk, revoking, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked>>
 homeVars == <<regVars, talkVars>>
 vars == <<cliVars, netVars, homeVars, faults>>
@@ -68,7 +72,7 @@ TypeOK ==
     /\ mem \in [{Other} \cup Keys -> {"none", "active", "blocked"}]
     /\ disk \subseteq ({Other} \cup Keys)
     /\ copies \in 0..MaxCopies /\ faults \in 0..MaxFaults /\ boot \in 0..1
-    /\ stopping \subseteq Keys /\ replies \subseteq Ids /\ unknown \subseteq Ids /\ renew \in 0..3
+    /\ stopping \subseteq Keys /\ waiting \subseteq Ids /\ replies \subseteq Ids /\ unknown \subseteq Ids /\ renew \in 0..3
 
 Init ==
     /\ cli = "qr" /\ memKey = 0 /\ file = 0 /\ nextKey = 1 /\ crashed = FALSE /\ undoLost = FALSE
@@ -77,7 +81,7 @@ Init ==
     /\ mem = [k \in {Other} \cup Keys |-> IF k = Other THEN "active" ELSE "none"]
     /\ disk = {Other} /\ revoking = {} /\ snaps = {} /\ seen = {} /\ handling = {} /\ boot = 0
     /\ acked = {} /\ expired = {} /\ runs = [i \in Ids |-> 0] /\ late = FALSE /\ everBlocked = {}
-    /\ faults = 0 /\ stopping = {} /\ replies = {} /\ unknown = {} /\ renew = 0
+    /\ faults = 0 /\ stopping = {} /\ waiting = {} /\ replies = {} /\ unknown = {} /\ renew = 0
 
 Fault == faults < MaxFaults /\ faults' = faults + 1
 
@@ -143,7 +147,7 @@ PollEdge ==
 \* 期限を延ばす（QR のログインが通っている間）。要求が届くまでの間も、失効は別に進む。
 AskRenew ==
     /\ cli = "in" /\ renew = 0 /\ renew' = file
-    /\ UNCHANGED <<cliVars, netVars, regVars, stopping, replies, unknown, faults>>
+    /\ UNCHANGED <<cliVars, netVars, regVars, stopping, waiting, replies, unknown, faults>>
 
 ----------------------------------------------------------------------------
 \* 家
@@ -163,7 +167,7 @@ RenewLands ==
     /\ IF RenewRevives /\ ~Active(renew)
          THEN mem' = [mem EXCEPT ![renew] = "active"] /\ disk' = disk \cup {renew}
          ELSE UNCHANGED <<mem, disk>>
-    /\ UNCHANGED <<cliVars, netVars, revoking, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked, stopping, replies, unknown, faults>>
+    /\ UNCHANGED <<cliVars, netVars, revoking, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked, stopping, waiting, replies, unknown, faults>>
 
 \* 発言が届く。送った本人からでも、写しの送り直しでも同じ。
 Arrive(i) ==
@@ -177,9 +181,14 @@ Submit(i) ==
     /\ i \in handling /\ handling' = handling \ {i}
     /\ LET k == reqs[i].key IN
          IF NoRecheck \/ Active(k)
-           THEN runs' = [runs EXCEPT ![i] = @ + 1] /\ late' = (late \/ k \in acked \cup expired) /\ replies' = replies \cup {i}
-           ELSE UNCHANGED <<runs, late, replies>>
-    /\ UNCHANGED <<cliVars, netVars, mem, disk, revoking, snaps, seen, boot, acked, expired, everBlocked, stopping, unknown, renew, faults>>
+           THEN runs' = [runs EXCEPT ![i] = @ + 1] /\ late' = (late \/ k \in acked \cup expired) /\ waiting' = waiting \cup {i}
+           ELSE UNCHANGED <<runs, late, waiting>>
+    /\ UNCHANGED <<cliVars, netVars, mem, disk, revoking, snaps, seen, boot, acked, expired, everBlocked, stopping, replies, unknown, renew, faults>>
+
+\* 前の返事や Hermes の用意を待った後で、コハコに渡す。
+Begin(i) ==
+    /\ i \in waiting /\ waiting' = waiting \ {i} /\ replies' = replies \cup {i}
+    /\ UNCHANGED <<cliVars, netVars, regVars, stopping, unknown, renew, faults>>
 
 Revoke(k) ==
     /\ mem[k] # "none" /\ k \notin revoking /\ k \notin expired
@@ -190,12 +199,13 @@ Revoke(k) ==
 Save ==
     /\ revoking # {} /\ disk' = Saved(mem) /\ stopping' = stopping \cup revoking /\ revoking' = {}
     /\ mem' = [k \in DOMAIN mem |-> IF k \in revoking THEN "none" ELSE mem[k]]
-    /\ UNCHANGED <<cliVars, netVars, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked, replies, unknown, renew, faults>>
+    /\ UNCHANGED <<cliVars, netVars, snaps, seen, handling, boot, acked, expired, runs, late, everBlocked, waiting, replies, unknown, renew, faults>>
 
-\* 保存できたら、その端末から始まった返事を止めて「失効しました」と答える。
+\* 保存できたら、その端末から始まった返事を止めて（渡す前の発言は渡さずに終えて）「失効しました」と答える。
 StopAndAck ==
     /\ stopping # {} /\ stopping' = {} /\ acked' = acked \cup stopping
     /\ replies' = {i \in replies : reqs[i].key \notin stopping}
+    /\ waiting' = {i \in waiting : BeginsStopped \/ reqs[i].key \notin stopping}
     /\ UNCHANGED <<cliVars, netVars, mem, disk, revoking, snaps, seen, handling, boot, expired, runs, late, everBlocked, unknown, renew, faults>>
 
 \* 保存に失敗。「失効しました」とは答えない。メモリでは断り続け、一覧には残るので押し直せる。
@@ -221,7 +231,7 @@ Expire(k) ==
 Restart ==
     /\ boot = 0 /\ boot' = 1 /\ seen' = {} /\ handling' = {} /\ revoking' = {} /\ snaps' = {}
     /\ mem' = [k \in DOMAIN mem |-> IF k \in disk THEN "active" ELSE "none"]
-    /\ stopping' = {}
+    /\ stopping' = {} /\ waiting' = {} \* 渡したか分からない発言は、起き直した後に渡さない（BOXP-811）
     /\ LET left == {i \in replies : NoSweep \/ reqs[i].key \in disk} IN
          IF ForgetOrigin THEN unknown' = replies /\ replies' = {} ELSE replies' = left /\ UNCHANGED unknown
     /\ UNCHANGED <<cliVars, netVars, disk, acked, expired, runs, late, everBlocked, renew, faults>>
@@ -229,7 +239,7 @@ Restart ==
 Next ==
     \/ Ask \/ AskAgain \/ GotAnswer \/ WriteFile \/ WriteFails \/ Undo \/ Crash
     \/ Poll \/ PollEdge \/ AskRenew \/ RenewLands \/ Save \/ StopAndAck \/ SaveFails \/ Touch \/ Restart
-    \/ \E i \in Ids : Send(i) \/ Arrive(i) \/ Submit(i)
+    \/ \E i \in Ids : Send(i) \/ Arrive(i) \/ Submit(i) \/ Begin(i)
     \/ \E k \in Keys : Register(k) \/ Revoke(k) \/ Expire(k)
     \/ \E s \in snaps : TouchLands(s)
 
@@ -250,7 +260,7 @@ OthersKept == mem[Other] = "active" /\ Other \in disk
 \* 署名した発言 1 つが会話に入るのは 1 回まで（家の再起動をまたいだ送り直しを含む）。
 NoReplay == \A i \in Ids : runs[i] <= 1
 
-\* 登録が消えた端末から始まった返事は、止める直前の間を除いて、続いていない（家がどこで落ちても）。
+\* 登録が消えた端末から始まった返事は、止める直前の間を除いて、続いていないし、新しく始まりもしない（家がどこで落ちても）。
 RepliesStop == \A i \in replies \cup unknown : mem[reqs[i].key] # "none" \/ reqs[i].key \in stopping
 
 \* 誰も鍵を持たない登録が残るのは、CLI が落ちた・取り消しが届かない・「失効しました」の前に家が落ちた時だけ。
@@ -272,5 +282,5 @@ NeverRefusedLate == \A i \in handling : Active(reqs[i].key)
 NeverLeftover == \A k \in Keys : Active(k) => k \in Kept
 NeverUnsavedReturns == \A k \in everBlocked : mem[k] # "active"
 NeverRenewsGone == renew \in Keys => Active(renew)
-NeverStoppedReply == \A i \in Ids : runs[i] > 0 => i \in replies
+NeverStoppedReply == boot = 0 => \A i \in Ids : runs[i] > 0 => i \in waiting \cup replies
 =============================================================================

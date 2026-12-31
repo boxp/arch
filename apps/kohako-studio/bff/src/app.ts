@@ -921,7 +921,7 @@ export function createApp(opts: {
         if (r.state === 'unavailable') return json(503, { error: 'board_unavailable' })
         if (r.state === 'not_found') return json(404, { error: 'not_found' })
         // 書けるのは本人で、適用口が開いている時だけ（段 2a）。
-        return json(200, ticketMatch ? r : { ...r, writable: !!opts.kanbanApply })
+        return json(200, ticketMatch ? r : { ...r, writable: principal === 'owner' && !!opts.kanbanApply })
       }
       // BOXP-1043: Incident Board（閲覧のみ）。本人だけ。検証用の身元には合成の障害。ほかは 403。
       // ノートの読み取り口（段 2）で Incidents/Incident Board.md と Incidents/Tickets/INC-N.md だけを読む。

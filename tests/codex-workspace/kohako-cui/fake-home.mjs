@@ -18,6 +18,8 @@ export function createFakeHome({ now }) {
     /** 入口の合い鍵。替えると、前の合い鍵を持つ端末は入口で断られる。 */
     edge: { id: 'edge-1.access', secret: 'EDGE-SECRET-1' },
     enabled: true, down: false, alwaysStale: false, transcripts: true,
+    /** false の間は、失効を保存できない（その端末は断り始めるが、登録は残る）。 */
+    saves: true,
     /** 次に届くこの口の要求は、処理はするが応答が届かない。 */
     lose: null,
     /** 本人か端末かを確かめた後、処理の直前に呼ぶ。 */
@@ -50,7 +52,7 @@ export function createFakeHome({ now }) {
         if (headers.get('cf-access-client-id') !== home.edge.id || headers.get('cf-access-client-secret') !== home.edge.secret) return new Response('<html>Forbidden</html>', { status: 403 })
         const id = headers.get('x-kohako-device'), time = headers.get('x-kohako-device-time'), nonce = headers.get('x-kohako-device-nonce')
         const found = home.devices.get(id)
-        if (!found || now() >= found.until) return json(401, { error: 'device_refused' })
+        if (!found || found.blocked || now() >= found.until) return json(401, { error: 'device_refused' })
         const text = [method, u.pathname + u.search, time, nonce, createHash('sha256').update(body).digest('hex')].join('\n')
         const key = createPublicKey({ key: Buffer.from(found.publicKey, 'base64url'), format: 'der', type: 'spki' })
         if (!verify('sha256', Buffer.from(text), key, Buffer.from(headers.get('x-kohako-device-signature') ?? '', 'base64url'))) return json(401, { error: 'bad_signature' })
@@ -75,6 +77,10 @@ export function createFakeHome({ now }) {
         if (by !== 'owner' && one?.[1] !== by.id) return json(403, { error: 'forbidden' })
         if (!home.enabled) return json(503, { error: 'cli_devices_disabled' })
         const view = ([id, d]) => ({ id, name: d.name, createdAt: new Date(now()).toISOString(), expiresAt: new Date(d.until).toISOString() })
+        if (one && !home.saves && home.devices.has(one[1])) {
+          home.devices.get(one[1]).blocked = true
+          return json(503, { error: 'persist_failed' })
+        }
         if (one) return home.devices.delete(one[1]) ? json(200, { status: 'ok' }) : json(404, { error: 'unknown_device' })
         if (method === 'GET') return json(200, { items: [...home.devices].map(view) })
         const known = [...home.devices].find(([, d]) => d.publicKey === data.publicKey)

@@ -39,3 +39,4 @@ device-bad-erase-on-edge	NoNeedlessErase	violated
 device-bad-renew-revives	NoRevival	violated
 device-bad-forget-origin	RepliesStop	violated
 device-bad-no-sweep	RepliesStop	violated
+device-bad-begins-stopped	RepliesStop	violated

@@ -152,6 +152,7 @@ async function setup(
       board: async () => ({ state: 'ok', board: { lanes: ['本物の盤'] } }),
       ticket: async (id: string) => ({ state: 'ok', ticket: { id } }),
     } as unknown as ReturnType<typeof createKanban>,
+    kanbanApply: {} as never,
     ...(o.observe ? { talk: { observe: async () => void (await o.observe?.()), peek: () => null } as never } : {}),
   })
   const server = createServer((req, res) => void app(req, res))
@@ -361,7 +362,12 @@ it('会話を読む・話す・止める・盤を読む、までできる', asyn
   expect((await s.device(d, 'POST', 'requests/dev-0001/cancel', {})).status).toBe(202)
   expect(s.stop).toHaveBeenCalledWith('run-dev-0001')
   expect((await s.device(d, 'POST', 'requests/dev-0001/retry', {})).status).toBe(409)
-  expect(await s.device(d, 'GET', 'board')).toMatchObject({ status: 200, body: { board: { lanes: ['本物の盤'] } } })
+  // 並べ替えとメモは家の画面だけなので、書けないと答える。
+  expect(await s.device(d, 'GET', 'board')).toMatchObject({
+    status: 200,
+    body: { board: { lanes: ['本物の盤'] }, writable: false },
+  })
+  expect((await s.home('owner', 'GET', 'board')).body.writable).toBe(true)
   expect(await s.device(d, 'GET', 'board/tickets/BOXP-1')).toMatchObject({ body: { ticket: { id: 'BOXP-1' } } })
   // 口は開いていて、この試験の家に無いだけ。
   expect((await s.device(d, 'GET', 'incidents')).status).toBe(503)

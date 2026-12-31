@@ -1654,13 +1654,13 @@ var init_deadline = __esm({
 // src/api.mjs
 function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs = 6e5, fetch: fetcher = fetch }) {
   let era = 0;
-  const ask = async (url, init) => {
+  const ask = async (url, init, late) => {
     const asked = era;
     const { res, raw: raw2 } = await withDeadline(timeoutMs, async (signal) => {
       const res2 = await fetcher(url, { ...init, redirect: "manual", signal });
       return { res: res2, raw: movedToLogin(res2) ? null : await res2.text() };
     });
-    if (asked !== era) return { status: 0, body: {} };
+    if (asked !== era && !late) return { status: 0, body: {} };
     if (raw2 === null) return { status: 401, body: {} };
     try {
       return { status: res.status, body: JSON.parse(raw2) ?? {} };
@@ -1668,10 +1668,10 @@ function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs
       return { status: res.ok ? 0 : res.status, body: {} };
     }
   };
-  const askAsDevice = async (method, path, type, body) => {
+  const askAsDevice = async (method, path, type, body, late) => {
     for (let again = false; ; again = true) {
       const { id, url, headers: headers2 } = device2.sign(method, path, body);
-      const res = await ask(url, { method, headers: { ...headers2, ...type }, body });
+      const res = await ask(url, { method, headers: { ...headers2, ...type }, body }, late);
       if (res.status !== 401 && res.status !== 403) return res;
       if (res.body.error === "stale") {
         if (again) return { status: 0, body: {} };
@@ -1682,12 +1682,12 @@ function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs
       } else return { status: 401, body: { error: "gate" } };
     }
   };
-  const call = async (method, path, data) => {
+  const call = async (method, path, data, late = false) => {
     try {
       const body = data ? JSON.stringify(data) : void 0, type = data ? { "content-type": "application/json" } : {};
       const proof = await headers();
-      if (proof) return await ask(base + path, { method, headers: { ...proof, ...type }, body });
-      if (device2?.ready) return await askAsDevice(method, path, type, body);
+      if (proof) return await ask(base + path, { method, headers: { ...proof, ...type }, body }, late);
+      if (device2?.ready) return await askAsDevice(method, path, type, body, late);
       return { status: 401, body: {} };
     } catch {
       return { status: 0, body: {} };
@@ -1728,7 +1728,8 @@ function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs
     me: () => call("GET", "me"),
     // 登録は、QR の本人ログインでだけ通る（家が端末からの分を断る）。
     enroll: (data) => call("POST", "cli-devices", data),
-    revoke: (id) => call("POST", `cli-devices/${id}/revoke`, {}),
+    // 待つ間に登録を失っても、家が消したかどうかの答えは要る。
+    revoke: (id) => call("POST", `cli-devices/${id}/revoke`, {}, true),
     transcript: (rev) => call("GET", `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ""}`)
   };
 }
@@ -4191,7 +4192,7 @@ ${typed}` : text;
     });
   }
   function deviceGone(reason) {
-    form = null;
+    if (!form?.busy) form = null;
     hint = "";
     if (access.valid) {
       hint = reason;
@@ -4211,6 +4212,7 @@ ${typed}` : text;
   const keyLeft = () => `鍵のファイルを消せませんでした。手で消してください: ${sanitize(device2.file)}`;
   function openForm() {
     if (!device2) return;
+    if (!device2.ready) device2.load();
     if (!device2.ready && !access.valid) {
       hint = "^L でログインしてから登録できます。";
       return;
@@ -4236,10 +4238,11 @@ ${typed}` : text;
     }
   }
   function unenroll() {
-    const { name } = device2;
-    Object.assign(form, { busy: true, message: "消しています…" });
+    const mine2 = form, { name } = device2;
+    Object.assign(mine2, { busy: true, message: "消しています…" });
     void device2.remove(api2).then(({ told, erased }) => {
       const home = told ? "この端末の登録を消しました。" : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`;
+      mine2.busy = false;
       deviceGone(home + (erased ? told ? "" : "鍵は消しました。" : keyLeft()));
       onChange();
     });
@@ -4468,8 +4471,9 @@ ${typed}` : text;
       const side = text(width_ - wide2 - 2);
       qr.forEach((l, i) => lines.push(l + (side[i] ? `  ${side[i]}` : "")));
     } else if (qr.length && room) {
-      lines.push(...qr, ...wrap(guide.at(-1), width_));
-      if (qr.length + 1 >= rows) lines[0] = clip(hint || notice || `${head}  ${guide.at(-1)}`, width_);
+      const left = rows - 1 - qr.length, why = notice && !hint ? wrap(notice, width_) : [], help = wrap(guide.at(-1), width_);
+      if (why.length + help.length > left) lines[0] = why.shift() ?? clip(hint || `${head}  ${guide.at(-1)}`, width_);
+      lines.push(...qr, ...why.slice(0, Math.max(0, left - help.length)), ...help);
     } else lines.push("", ...text(width_));
     while (lines.length < rows) lines.push("");
     return { lines: lines.slice(0, rows), row: 0, col: 0 };
@@ -4499,7 +4503,7 @@ ${typed}` : text;
     const lines = [clip(`コハコ${label}  この端末の登録`, width_), "", ...about];
     const at = lines.length + name.row;
     if (!known) lines.push(...name.lines.map((l, i) => `${i ? "      " : "名前: "}${l}`));
-    lines.push("", ...wrapped([hint || form.message || (known ? `${access.valid ? "Enter 延ばす  " : ""}x 2 回 登録を消す  Esc 閉じる` : "Enter 登録  Esc やめる")]));
+    lines.push("", ...wrapped([hint || sanitize(form.message) || (known ? `${access.valid ? "Enter 延ばす  " : ""}x 2 回 登録を消す  Esc 閉じる` : "Enter 登録  Esc やめる")]));
     while (lines.length < rows) lines.push("");
     return { lines: lines.slice(0, rows), row: known ? 0 : Math.min(rows - 1, at), col: known ? 0 : Math.min(width_ - 1, 6 + name.col) };
   }
@@ -4632,27 +4636,45 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
   }
   function reserve3() {
     fs.mkdirSync((0, import_node_path.dirname)(file2), { recursive: true, mode: 448 });
-    const temp = `${file2}.${(0, import_node_crypto2.randomBytes)(6).toString("hex")}`;
-    const fd = fs.openSync(temp, "wx", 384);
+    const temp = `${file2}.new`, create = () => fs.openSync(temp, "wx", 384);
+    let fd;
+    try {
+      fd = create();
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      if (Math.abs(now() - fs.statSync(temp).mtimeMs) < STALE_MS) return null;
+      fs.rmSync(temp);
+      fd = create();
+    }
+    const { ino } = fs.fstatSync(fd);
+    const mine = () => fs.statSync(temp, { throwIfNoEntry: false })?.ino === ino;
     let open = true;
     const close = () => {
       if (open) fs.closeSync(fd);
       open = false;
     };
     const discard = () => {
-      close();
-      fs.rmSync(temp, { force: true });
+      try {
+        const left = mine();
+        close();
+        if (left) fs.rmSync(temp);
+        return true;
+      } catch {
+        return false;
+      }
     };
     if (!onlyMine(fs.fstatSync(fd))) {
       discard();
       throw new Error("ほかの人も読める");
     }
     return {
+      temp,
       discard,
       /** 書き終えてから名前を替えるので、途中で電源が切れても半端な鍵は残らない。 */
       commit({ id, name, key, access }) {
         fs.writeFileSync(fd, JSON.stringify({ origin: origin2, id, name, key: key.export({ format: "der", type: "pkcs8" }).toString("base64url"), access }));
         fs.fsyncSync(fd);
+        if (!mine()) throw new Error("ほかの kohako が取った");
         close();
         fs.renameSync(temp, file2);
       }
@@ -4728,6 +4750,8 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       } catch {
         return { ok: false, message: "ここには、鍵をあなただけが読める形で置けません。登録していません。" };
       }
+      if (!place2) return { ok: false, message: "ほかの kohako が登録の途中です。少し待ってから、もう一度 Enter を押してください。" };
+      if (!saved) device2.load();
       const renew = saved;
       if (!renew) asking ??= (0, import_node_crypto2.generateKeyPairSync)("ec", { namedCurve: "P-256" }).privateKey;
       const key = renew?.key ?? asking;
@@ -4745,11 +4769,11 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       try {
         place2.commit(next);
       } catch {
-        place2.discard();
-        if (renew) return { ok: false, message: "期限は延びましたが、鍵のファイルを書き直せませんでした。" };
+        const left = place2.discard() ? "" : `書きかけの鍵を消せませんでした。手で消してください: ${place2.temp}`;
+        if (renew) return { ok: false, message: `期限は延びましたが、鍵のファイルを書き直せませんでした。${left}` };
         const undone = (await api2.revoke(body.id)).status === 200;
         asking = null;
-        return { ok: false, message: `鍵のファイルを書けないので、登録できませんでした。${undone ? "" : `家の画面の 設定 →「登録した端末」で「${body.name}」を失効してください。`}` };
+        return { ok: false, message: `鍵のファイルを書けないので、登録できませんでした。${undone ? "" : `家の画面の 設定 →「登録した端末」で「${body.name}」を失効してください。`}${left}` };
       }
       saved = next;
       asking = null;
@@ -4757,15 +4781,14 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
       expiresAt = Date.parse(body.expiresAt) || null;
       return { ok: true, message: renew ? "登録の期限を延ばしました。" : "登録しました。次からは QR なしで開けます。" };
     },
-    /** この端末の側で登録を消す。told: 家の登録も無くなったと確かめた。erased: 鍵のファイルを消せた。 */
+    /** この端末の側で登録を消す。told: 家が、登録を消したか、もう無いと答えた。erased: 鍵のファイルを消せた。 */
     async remove(api2) {
       let told = true;
       while (saved) {
         const { id } = saved;
         const { status, body } = await api2.revoke(id);
-        if (saved?.id !== id) continue;
         if (status !== 200 && body.error !== "unknown_device") told = false;
-        drop(id);
+        if (saved?.id === id) drop(id);
       }
       return { told, erased: erased() };
     }
@@ -4773,7 +4796,7 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
   device2.load();
   return device2;
 }
-var import_node_crypto2, import_node_fs2, import_node_os, import_node_path, signedText, isText, FAILED;
+var import_node_crypto2, import_node_fs2, import_node_os, import_node_path, signedText, STALE_MS, isText, FAILED;
 var init_device = __esm({
   "src/device.mjs"() {
     import_node_crypto2 = require("node:crypto");
@@ -4781,6 +4804,7 @@ var init_device = __esm({
     import_node_os = require("node:os");
     import_node_path = require("node:path");
     signedText = (method, path, time, nonce, body) => [method, path, time, nonce, (0, import_node_crypto2.createHash)("sha256").update(body).digest("hex")].join("\n");
+    STALE_MS = 2 * 6e4;
     isText = (v) => typeof v === "string" && v !== "";
     FAILED = {
       too_many: "登録できるのは 5 台までです。家の画面の 設定 →「登録した端末」で、使わない端末を失効してください。",

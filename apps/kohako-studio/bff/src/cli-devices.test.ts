@@ -291,6 +291,19 @@ describe('失効と期限', () => {
     expect(await renew(d.id)).toEqual({ status: 409, error: 'unknown_device' })
     expect(s.devices.list()).toEqual([])
   })
+  it('延長を保存できなければ、期限も名前も前のまま', async () => {
+    const s = await setup()
+    const is01 = await s.add('IS01')
+    const before = s.devices.list()
+    s.clock.t += 10 * DAY
+    s.store.fail = true
+    expect(await s.devices.register({ name: 'PC', publicKey: is01.publicKey, renew: is01.id })).toEqual({
+      status: 503,
+      error: 'persist_failed',
+    })
+    expect(s.devices.list()).toEqual(before)
+  })
+
   it('延長と失効が重なっても、失効した鍵は登録に戻らない', async () => {
     for (const renewFirst of [true, false]) {
       const s = await setup()

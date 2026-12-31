@@ -13,6 +13,9 @@ export function deviceFile({ env = process.env, platform = process.platform, hom
 /** 署名する文。家の BFF と同じ約束（apps/kohako-studio/bff/contract/cli-device-v1.json）。 */
 export const signedText = (method, path, time, nonce, body) => [method, path, time, nonce, createHash('sha256').update(body).digest('hex')].join('\n')
 
+/** これより古い書きかけは、途中で落ちた kohako の残り物とみなす（登録の通信は 1 分以内に終わるか、時間切れになる）。 */
+const STALE_MS = 2 * 60_000
+
 const isText = (v) => typeof v === 'string' && v !== ''
 const FAILED = {
   too_many: '登録できるのは 5 台までです。家の画面の 設定 →「登録した端末」で、使わない端末を失効してください。',
@@ -59,30 +62,53 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     }
   }
 
-  /** 書く場所を先に取る。自分だけが読める形で置けなければ例外。 */
+  /**
+   * 書く場所を先に取る。名前は 1 つだけなので、同じ端末のほかの kohako と同時には登録しない（取られていれば null）。
+   * 自分だけが読める形で置けなければ例外。
+   */
   function reserve() {
     fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    const temp = `${file}.${randomBytes(6).toString('hex')}`
-    const fd = fs.openSync(temp, 'wx', 0o600)
+    const temp = `${file}.new`, create = () => fs.openSync(temp, 'wx', 0o600)
+    let fd
+    try {
+      fd = create()
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e
+      if (Math.abs(now() - fs.statSync(temp).mtimeMs) < STALE_MS) return null
+      fs.rmSync(temp)
+      fd = create()
+    }
+    const { ino } = fs.fstatSync(fd)
+    /** 古い書きかけとみなされて、ほかの kohako の物に替わっていないか。閉じる前に見る。 */
+    const mine = () => fs.statSync(temp, { throwIfNoEntry: false })?.ino === ino
     let open = true
     const close = () => {
       if (open) fs.closeSync(fd)
       open = false
     }
+    /** 消せなければ false。後片付けの失敗で、登録の取り消しや案内を止めない。 */
     const discard = () => {
-      close()
-      fs.rmSync(temp, { force: true })
+      try {
+        const left = mine()
+        close()
+        if (left) fs.rmSync(temp)
+        return true
+      } catch {
+        return false
+      }
     }
     if (!onlyMine(fs.fstatSync(fd))) {
       discard()
       throw new Error('ほかの人も読める')
     }
     return {
+      temp,
       discard,
       /** 書き終えてから名前を替えるので、途中で電源が切れても半端な鍵は残らない。 */
       commit({ id, name, key, access }) {
         fs.writeFileSync(fd, JSON.stringify({ origin, id, name, key: key.export({ format: 'der', type: 'pkcs8' }).toString('base64url'), access }))
         fs.fsyncSync(fd)
+        if (!mine()) throw new Error('ほかの kohako が取った')
         close()
         fs.renameSync(temp, file)
       },
@@ -162,6 +188,9 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       } catch {
         return { ok: false, message: 'ここには、鍵をあなただけが読める形で置けません。登録していません。' }
       }
+      if (!place) return { ok: false, message: 'ほかの kohako が登録の途中です。少し待ってから、もう一度 Enter を押してください。' }
+      // 待つ間に、ほかの kohako が登録を済ませていることがある。
+      if (!saved) device.load()
       const renew = saved
       if (!renew) asking ??= generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
       const key = renew?.key ?? asking
@@ -180,12 +209,12 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       try {
         place.commit(next)
       } catch {
-        place.discard()
+        const left = place.discard() ? '' : `書きかけの鍵を消せませんでした。手で消してください: ${place.temp}`
         // 延長なら、前の鍵のファイルがそのまま使える。
-        if (renew) return { ok: false, message: '期限は延びましたが、鍵のファイルを書き直せませんでした。' }
+        if (renew) return { ok: false, message: `期限は延びましたが、鍵のファイルを書き直せませんでした。${left}` }
         const undone = (await api.revoke(body.id)).status === 200
         asking = null
-        return { ok: false, message: `鍵のファイルを書けないので、登録できませんでした。${undone ? '' : `家の画面の 設定 →「登録した端末」で「${body.name}」を失効してください。`}` }
+        return { ok: false, message: `鍵のファイルを書けないので、登録できませんでした。${undone ? '' : `家の画面の 設定 →「登録した端末」で「${body.name}」を失効してください。`}${left}` }
       }
       saved = next
       asking = null
@@ -193,17 +222,16 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       expiresAt = Date.parse(body.expiresAt) || null
       return { ok: true, message: renew ? '登録の期限を延ばしました。' : '登録しました。次からは QR なしで開けます。' }
     },
-    /** この端末の側で登録を消す。told: 家の登録も無くなったと確かめた。erased: 鍵のファイルを消せた。 */
+    /** この端末の側で登録を消す。told: 家が、登録を消したか、もう無いと答えた。erased: 鍵のファイルを消せた。 */
     async remove(api) {
       let told = true
       while (saved) {
         const { id } = saved
         const { status, body } = await api.revoke(id)
-        // 待つ間に家がこの登録を断っていれば、もう無い。
-        if (saved?.id !== id) continue
-        // 家がこの機能を止めている時も 404 が返るので、番号だけでは決めない。
+        // 断られただけでは、家が失効を保存できていないことがある。家がこの機能を止めている時の 404 も同じ。
         if (status !== 200 && body.error !== 'unknown_device') told = false
-        drop(id)
+        // 待つ間に、ほかの要求への答えで手放していることがある。
+        if (saved?.id === id) drop(id)
       }
       return { told, erased: erased() }
     },

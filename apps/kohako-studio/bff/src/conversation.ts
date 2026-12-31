@@ -1145,7 +1145,10 @@ export function createConversation({
             // 作成の待ち・照会の連続不通の待ちも期限で打ち切る（hermes.run が戻ってからの確認だけだと、
             // 実行が長引いた後の不通で Hermes 側の 3 分待ちが期限を越え、家の画面の照会期限を超える）。
             deadline,
+            () => !!entry.cancelRequested,
           )
+          // 送る前に止められていた（失効した端末の発言が、失効の後に動き出さないようにするため。BOXP-1557）。
+          if (result.status === 'failed' && result.error === 'cancelled' && !acceptedNow) return giveUp()
           const kind = outage(result)
           if (kind === 'unconfirmed') {
             entry.sent = true
