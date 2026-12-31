@@ -230,8 +230,11 @@ describe('失効と期限', () => {
       open = r
     })
     expect(s.use(is01)).toBe('ok') // 最後に使った時刻の保存が始まる
+    await new Promise((r) => setTimeout(r))
+    s.store.gate = undefined // 詰まっているのは前の保存だけ
     const revoked = s.devices.revoke(is01.id)
     expect(s.use(is01)).toBe('device_refused')
+    await new Promise((r) => setTimeout(r))
     open()
     expect(await revoked).toEqual({ status: 200 })
     await s.devices.flush()
@@ -250,6 +253,14 @@ describe('失効と期限', () => {
     expect(t.use(d)).toBe('device_refused')
     expect(t.devices.active(d.id)).toBe(false)
     expect(t.devices.list()).toEqual([])
+  })
+  it('家が普通に終わる時は、直前に使った時刻まで残す', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    s.clock.t += 60_000
+    expect(s.use(d)).toBe('ok')
+    await s.devices.flush()
+    expect((await s.restart()).devices.list()[0].usedAt).toBe(T0 + 60_000)
   })
   it('使い続けても、登録から 90 日で切れる', async () => {
     const s = await setup()
