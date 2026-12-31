@@ -85,8 +85,10 @@ export async function createCliDevices(opts: {
   /** この起動の印。番号の先頭に付けさせ、再起動より前に署名した要求の送り直しを断る（番号の控えはメモリだけのため）。 */
   const epoch = randomBytes(8).toString('hex')
   const nonces = new Map<string, number>()
+  /** dirty: まだ保存していない変更がある。failed: 前の保存に失敗した。 */
   let savedAt = now(),
-    dirty = false
+    dirty = false,
+    failed = false
 
   // 保存は 1 本の列。書く時点の登録簿を書くので、前の控えが後から失効を消すことは無い。
   let queue: Promise<unknown> = Promise.resolve()
@@ -96,7 +98,7 @@ export async function createCliDevices(opts: {
     return result
   }
   const save = async (next = devices) => {
-    dirty = false
+    dirty = failed = false
     savedAt = now()
     try {
       await store.save({
@@ -104,7 +106,7 @@ export async function createCliDevices(opts: {
       })
       return true
     } catch {
-      dirty = true
+      dirty = failed = true
       return false
     }
   }
@@ -128,10 +130,7 @@ export async function createCliDevices(opts: {
 
   return {
     epoch,
-    list: () => {
-      prune()
-      return devices.map(view)
-    },
+    list: () => devices.filter((d) => now() < until(d)).map(view),
     /** 会話へ入れる直前にも見る（確かめてから入れるまでの間の失効を拾う）。 */
     active: (id: string) => !!live(id),
     /**
@@ -151,11 +150,11 @@ export async function createCliDevices(opts: {
         const same = devices.find((d) => d.publicKey === x.publicKey && !d.revoking)
         if (x.renew !== undefined && same?.id !== x.renew) return fail(409, 'unknown_device')
         if (same) {
-          const before = { name: same.name, renewedAt: same.renewedAt }
-          Object.assign(same, { name: uniqueName(name, same), renewedAt: t })
-          if (await save()) return { status: 200, device: view(same) }
-          Object.assign(same, before)
-          return fail(503, 'persist_failed')
+          // 保存できるまでは、延びた期限で通さない。
+          const renewed = { name: uniqueName(name, same), renewedAt: t }
+          if (!(await save(devices.map((d) => (d === same ? { ...d, ...renewed } : d)))))
+            return fail(503, 'persist_failed')
+          return { status: 200, device: view(Object.assign(same, renewed)) }
         }
         if (devices.length >= MAX_DEVICES) return fail(409, 'too_many')
         const id = randomBytes(8).toString('hex')
@@ -210,7 +209,7 @@ export async function createCliDevices(opts: {
         return { ok: false, error: 'stale', now: t, epoch }
       nonces.set(nonce, t)
       // 久しぶりに使った時はすぐに保存する（次の通信が無いまま家が落ちても、使わずに切れたことにしない）。
-      const due = Math.max(t - savedAt, t - (d.usedAt ?? 0)) >= TOUCH_MS
+      const due = failed || Math.max(t - savedAt, t - (d.usedAt ?? 0)) >= TOUCH_MS
       d.usedAt = t
       dirty = true
       if (due) void mutate(() => save())

@@ -293,10 +293,34 @@ describe('失効と期限', () => {
   it('家が普通に終わる時は、直前に使った時刻まで残す', async () => {
     const s = await setup()
     const d = await s.add('IS01')
+    expect(s.use(d)).toBe('ok')
+    await s.devices.flush()
     s.clock.t += 60_000
     expect(s.use(d)).toBe('ok')
     await s.devices.flush()
     expect((await s.restart()).devices.list()[0].usedAt).toBe(T0 + 60_000)
+  })
+  it('決まり 20: 続けて使う間も、使った時刻を 1 時間ごとに保存する', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    for (let minutes = 0; minutes <= 70; minutes += 10) {
+      s.clock.t = T0 + minutes * 60_000
+      expect(s.use(d)).toBe('ok')
+      await new Promise((r) => setTimeout(r))
+    }
+    expect((await s.restart()).devices.list()[0].usedAt).toBeGreaterThanOrEqual(T0 + 60 * 60_000)
+  })
+  it('決まり 20: 使った時刻を保存できなければ、次に使った時に保存し直す', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    s.clock.t += 29 * DAY
+    s.store.fail = true
+    expect(s.use(d)).toBe('ok')
+    await new Promise((r) => setTimeout(r))
+    s.store.fail = false
+    s.clock.t += 60_000
+    expect(s.use(d)).toBe('ok')
+    await vi.waitFor(async () => expect((await s.restart()).devices.list()[0].usedAt).toBe(s.clock.t))
   })
   it('使い続けても、登録から 90 日で切れる', async () => {
     const s = await setup()
@@ -339,6 +363,27 @@ describe('失効と期限', () => {
     expect(s.devices.list()).toEqual(before)
   })
 
+  it('延ばす保存を待つ間に前の期限が来たら、保存できるまで断る。保存できなければ、切れたまま', async () => {
+    for (const saves of [true, false]) {
+      const s = await setup()
+      const d = await s.add('IS01')
+      s.clock.t += 30 * DAY - 1000
+      let open = () => {}
+      s.store.gate = new Promise<void>((r) => {
+        open = r
+      })
+      s.store.fail = !saves
+      const renewal = s.devices.register({ name: 'IS01', publicKey: d.publicKey, renew: d.id })
+      await new Promise((r) => setTimeout(r))
+      s.clock.t += 2000
+      expect(s.use(d)).toBe('device_refused')
+      expect(s.devices.list()).toEqual([])
+      open()
+      expect((await renewal).status).toBe(saves ? 200 : 503)
+      expect(s.use(d)).toBe(saves ? 'ok' : 'device_refused')
+      expect(s.devices.list()).toHaveLength(saves ? 1 : 0)
+    }
+  })
   it('延長と失効が重なっても、失効した鍵は登録に戻らない', async () => {
     for (const renewFirst of [true, false]) {
       const s = await setup()

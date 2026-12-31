@@ -4233,7 +4233,7 @@ ${typed}` : text;
       if (kept) {
         form = null;
         hint = `${home}ほかの kohako が登録し直したので、この端末は登録されたままです。`;
-      } else deviceGone(home + (erased ? told ? "" : "鍵は消しました。" : keyLeft()));
+      } else deviceGone(erased ? home + (told ? "" : "鍵は消しました。") : `${keyLeft()} ${home}`);
       onChange();
     });
   }
@@ -4442,6 +4442,7 @@ ${typed}` : text;
     if (view?.approval)
       block("許可が必要です", 0, `${view.approval.summary}
 家の画面（kohako-home）で許可か拒否を選んでください。ここでは ^C で止めるだけできます。`);
+    if (notice) block("この端末の登録", 0, notice);
     return out2;
   }
   function loginScreen(rows, width_) {
@@ -4543,11 +4544,11 @@ ${typed}` : text;
     wasHappy = happy;
     return changed;
   }
-  return { board, speech, face, tick, input, refresh, start: start2, deviceGone: (erased) => deviceGone(`この端末の登録は、失効したか、期限が切れました。${erased ? "鍵は消しました。" : keyLeft()}`), signIn, render, status, sender, editor, get hint() {
+  return { board, speech, face, tick, input, refresh, start: start2, deviceGone: (erased) => deviceGone(erased ? `${ENDED}鍵は消しました。` : `${keyLeft()} ${ENDED}`), signIn, render, status, sender, editor, get hint() {
     return hint;
   } };
 }
-var COMMIT_GUARD_MS, CONFIRM_MS, INPUT_ROWS, HAPPY_MS, DAY_MS, PANELS, ESC, clock, date, ERRORS2, ENDINGS, ending, UNUSED;
+var COMMIT_GUARD_MS, CONFIRM_MS, INPUT_ROWS, HAPPY_MS, DAY_MS, PANELS, ESC, clock, date, ERRORS2, ENDINGS, ending, ENDED, UNUSED;
 var init_app = __esm({
   "src/app.mjs"() {
     init_board();
@@ -4581,6 +4582,7 @@ var init_app = __esm({
       gone: "（結果を確認できません。家の画面で確かめてください）"
     };
     ending = (e) => `${ENDINGS[e.error] ?? (e.status === "unknown" ? "（結果を確認できませんでした）" : "（返事を作れませんでした）")}${e.retryable ? " ^R で同じ発言のまま確かめ直せます" : ""}`;
+    ENDED = "この端末の登録は、失効したか、期限が切れました。";
     UNUSED = {
       open: "この端末の登録の鍵は、ほかの人も読める状態だったので使いません。家の画面の 設定 →「登録した端末」で失効し、^G で登録し直してください。",
       broken: "この端末の登録のファイルが壊れていました。^G で登録し直せます。"

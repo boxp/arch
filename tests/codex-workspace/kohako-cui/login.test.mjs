@@ -1248,6 +1248,29 @@ test('決まり 19: QR しか入らない画面でも、理由と操作の両方
   for (const rows of [26, 27, 30]) assert.match(cli.screen(rows, 60), /もう一度押すと終わります/)
 })
 
+test('決まり 19: QR しか入らない画面でも、鍵を消せなかったことが先に出て、Esc で置き場所まで読める', async () => {
+  const flat = (cli) => cli.screen(26, 60).replace(/[\s▀▄█]/g, '')
+  for (const act of [(t) => t.home.devices.clear(), (_, cli) => cli.type('\x07xx')]) {
+    const t = await enrolled()
+    const rmSync = (path, how) => {
+      if (path === t.file) throw Object.assign(new Error('EROFS'), { code: 'EROFS' })
+      return nodeFs.rmSync(path, how)
+    }
+    const cli = t.open({ fs: { ...nodeFs, rmSync } })
+    await cli.settle()
+    act(t, cli)
+    void cli.app.refresh()
+    await until(() => cli.login.state.phase === 'waiting')
+    await cli.settle()
+    assert.match(cli.screen(26, 60).split('\n')[0], /鍵のファイルを消せませんでした。手で消してください/)
+    cli.app.input({ key: 'escape' })
+    assert.ok(flat(cli).includes(`手で消してください:${t.file}`), flat(cli))
+    // QR を通せば、理由は消える。
+    await cli.qr()
+    assert.doesNotMatch(flat(cli), /消せませんでした/)
+  }
+})
+
 test('決まり 20: 残り 7 日を切ると、開いた時に延ばし方が出る。それより前は出ない', async () => {
   const t = await enrolled()
   t.tick(80 * DAY)

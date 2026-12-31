@@ -34,7 +34,7 @@ IS01・PC で QR の本人ログインを 1 回通した後、`^G` でその端�
 ## 反映の順（決まった後）
 
 1. この PR を merge する。Terraform が入口・合い鍵・SSM を作り、家の画面・BFF のイメージと `dist/kohako` が新しくなる。
-2. lolice の PR を merge する。BFF が合い鍵を受け取り、機能が開く（BFF が 1 回再起動する）。
+2. lolice の PR を merge する。BFF が 1 回再起動し、合い鍵を受け取って機能が開く。合い鍵の Secret が後からできた時は、reloader が BFF を起動し直す。
 3. 登録・再起動・失効・再接続の拒否を、検証用の PC の環境から本番の入口で確かめ、試しの登録を失効する。
 4. 仕様の提案を現行の仕様（`kohako-cui-spec.md`）へ移す。実機（IS01）の確認は BOXP-1509 の窓口で行う。
 
@@ -42,8 +42,8 @@ IS01・PC で QR の本人ログインを 1 回通した後、`^G` でその端�
 
 - 期限は 1 年。切れる前に Cloudflare の service token を [Refresh](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/#renew-service-tokens) すると、番号も秘密も変わらずに延びる。端末の作業は要らない。
 - 切れても端末の鍵は消えない。CLI は「入口で断られました」と出し、QR ログインで使える。
-- 漏れた時は Terraform の `client_secret_version` を上げる。登録した端末は、QR を通して `^G` で新しい合い鍵を受け取る。
+- 漏れた時は Terraform の `client_secret_version` を上げる。5 分以内に家へ届き、reloader が BFF を起動し直す。登録した端末は、その後に QR を通して `^G` で新しい合い鍵を受け取る。
 
 ## 戻し方
 
-lolice の PR を戻すと機能が閉じる（登録簿は残るが使われない）。入口ごと消す時は、この PR の Terraform の部分を戻す。
+lolice の PR を戻すと機能が閉じる（登録簿は残るが使われない）。入口ごと消す時は、その後でこの PR の Terraform の部分を戻す。逆の順でも、家のほかの更新は止まらない（入口は Cloudflare で閉じ、BFF は次の起動から閉じる）。

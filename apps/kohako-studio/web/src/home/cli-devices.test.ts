@@ -21,7 +21,7 @@ const html = readFileSync(new URL('../../home.html', import.meta.url), 'utf8')
 const section = /<section id="cli-devices"[\s\S]*?<\/section>/.exec(html)?.[0] ?? ''
 
 type Answer = { status: number; data: Record<string, unknown> | null }
-function setup(answers: { list: () => Answer; revoke?: () => Answer; confirmed?: boolean }) {
+function setup(answers: { list: () => Answer | Promise<Answer>; revoke?: () => Answer; confirmed?: boolean }) {
   const win = new Window()
   win.document.body.innerHTML = section
   Object.assign(globalThis, { document: win.document })
@@ -154,6 +154,23 @@ describe('設定の「登録した端末」', () => {
     await t.devices.refresh()
     await t.press(0)
     expect(t.message()).toBe('「IS01」を失効しました。一覧を読めませんでした。設定を開き直してください。')
+  })
+
+  it('設定を開き直した時の遅い答えが失効の後に届いても、失効した端末を一覧へ戻さない', async () => {
+    let arrive = (_: Answer) => {}
+    const slow = new Promise<Answer>((r) => {
+      arrive = r
+    })
+    const lists = [ok(IS01, PC), slow, ok(PC)]
+    const t = setup({ list: () => lists.shift() ?? ok() })
+    await t.devices.refresh()
+    const again = t.devices.refresh()
+    await t.press(0)
+    arrive(ok(IS01, PC))
+    await again
+    expect(t.rows()).toHaveLength(1)
+    expect(t.rows()[0]).toContain('PC')
+    expect(t.message()).toBe('「IS01」を失効しました。')
   })
 
   it('1 台も無い時は、登録の仕方を出す', async () => {

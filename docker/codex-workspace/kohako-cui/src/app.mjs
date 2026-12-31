@@ -38,6 +38,7 @@ const ENDINGS = {
 const ending = (e) =>
   `${ENDINGS[e.error] ?? (e.status === 'unknown' ? '（結果を確認できませんでした）' : '（返事を作れませんでした）')}${e.retryable ? ' ^R で同じ発言のまま確かめ直せます' : ''}`
 
+const ENDED = 'この端末の登録は、失効したか、期限が切れました。'
 /** 鍵のファイルがあるのに使わなかった理由。 */
 const UNUSED = {
   open: 'この端末の登録の鍵は、ほかの人も読める状態だったので使いません。家の画面の 設定 →「登録した端末」で失効し、^G で登録し直してください。',
@@ -189,7 +190,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
       if (kept) {
         form = null
         hint = `${home}ほかの kohako が登録し直したので、この端末は登録されたままです。`
-      } else deviceGone(home + (erased ? (told ? '' : '鍵は消しました。') : keyLeft()))
+      } else deviceGone(erased ? home + (told ? '' : '鍵は消しました。') : `${keyLeft()} ${home}`)
       onChange()
     })
   }
@@ -417,6 +418,8 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     const view = sender.busy ? sender.state.view : null
     if (view?.approval)
       block('許可が必要です', 0, `${view.approval.summary}\n家の画面（kohako-home）で許可か拒否を選んでください。ここでは ^C で止めるだけできます。`)
+    // QR の画面を閉じても、登録が無くなった理由を読めるようにする（小さな QR の画面には入りきらない）。
+    if (notice) block('この端末の登録', 0, notice)
     return out
   }
 
@@ -536,5 +539,5 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     return changed
   }
 
-  return { board, speech, face, tick, input, refresh, start, deviceGone: (erased) => deviceGone(`この端末の登録は、失効したか、期限が切れました。${erased ? '鍵は消しました。' : keyLeft()}`), signIn, render, status, sender, editor, get hint() { return hint } }
+  return { board, speech, face, tick, input, refresh, start, deviceGone: (erased) => deviceGone(erased ? `${ENDED}鍵は消しました。` : `${keyLeft()} ${ENDED}`), signIn, render, status, sender, editor, get hint() { return hint } }
 }
