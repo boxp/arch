@@ -1652,37 +1652,55 @@ var init_deadline = __esm({
 });
 
 // src/api.mjs
-function createApi({ base, headers, timeoutMs = 2e4, downloadMs = 6e5, fetch: fetcher = fetch }) {
+function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs = 6e5, fetch: fetcher = fetch }) {
+  const ask = async (url, init) => {
+    const { res, raw: raw2 } = await withDeadline(timeoutMs, async (signal) => {
+      const res2 = await fetcher(url, { ...init, redirect: "manual", signal });
+      return { res: res2, raw: movedToLogin(res2) ? null : await res2.text() };
+    });
+    if (raw2 === null) return { status: 401, body: {} };
+    try {
+      return { status: res.status, body: JSON.parse(raw2) ?? {} };
+    } catch {
+      return { status: res.ok ? 0 : res.status, body: {} };
+    }
+  };
+  const askAsDevice = async (method, path, type, body) => {
+    for (let again = false; ; again = true) {
+      const { id, url, headers: headers2 } = device2.sign(method, path, body);
+      const res = await ask(url, { method, headers: { ...headers2, ...type }, body });
+      if (res.status !== 401 && res.status !== 403) return res;
+      if (res.body.error === "stale") {
+        if (again) return { status: 0, body: {} };
+        device2.sync(res.body);
+      } else if (res.body.error === "device_refused") {
+        device2.refused(id);
+        return res;
+      } else return { status: 401, body: { error: "gate" } };
+    }
+  };
   const call = async (method, path, data) => {
     try {
+      const body = data ? JSON.stringify(data) : void 0, type = data ? { "content-type": "application/json" } : {};
       const proof = await headers();
-      if (!proof) return { status: 401, body: {} };
-      const { res, raw: raw2 } = await withDeadline(timeoutMs, async (signal) => {
-        const res2 = await fetcher(base + path, {
-          method,
-          headers: { ...proof, ...data ? { "content-type": "application/json" } : {} },
-          body: data ? JSON.stringify(data) : void 0,
-          redirect: "manual",
-          signal
-        });
-        return { res: res2, raw: movedToLogin(res2) ? null : await res2.text() };
-      });
-      if (raw2 === null) return { status: 401, body: {} };
-      try {
-        return { status: res.status, body: JSON.parse(raw2) ?? {} };
-      } catch {
-        return { status: res.ok ? 0 : res.status, body: {} };
-      }
+      if (proof) return await ask(base + path, { method, headers: { ...proof, ...type }, body });
+      if (device2?.ready) return await askAsDevice(method, path, type, body);
+      return { status: 401, body: {} };
     } catch {
       return { status: 0, body: {} };
     }
   };
   const download = async (path) => {
     try {
-      const proof = await headers();
+      let url = base + path, proof = await headers();
+      if (!proof && device2?.ready) {
+        const { status: status2 } = await call("GET", "me");
+        if (status2 !== 200) return { status: status2 };
+        ({ url, headers: proof } = device2.sign("GET", path));
+      }
       if (!proof) return { status: 401 };
       const { status, bytes: bytes2 } = await withDeadline(downloadMs, async (signal) => {
-        const res = await fetcher(base + path, { headers: proof, redirect: "manual", cache: "no-store", signal });
+        const res = await fetcher(url, { headers: proof, redirect: "manual", cache: "no-store", signal });
         return { status: res.status, bytes: movedToLogin(res) ? null : Buffer.from(await res.arrayBuffer()) };
       });
       if (!bytes2) return { status: 401 };
@@ -1700,6 +1718,11 @@ function createApi({ base, headers, timeoutMs = 2e4, downloadMs = 6e5, fetch: fe
     request: (id) => call("GET", `requests/${id}`),
     cancel: (id) => call("POST", `requests/${id}/cancel`, {}),
     recheck: (id) => call("POST", `requests/${id}/retry`, {}),
+    me: () => call("GET", "me"),
+    // 登録と一覧は、QR の本人ログインでだけ通る（家が端末からの分を断る）。
+    enroll: (data) => call("POST", "cli-devices", data),
+    devices: () => call("GET", "cli-devices"),
+    revoke: (id) => call("POST", `cli-devices/${id}/revoke`, {}),
     transcript: (rev) => call("GET", `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ""}`)
   };
 }
@@ -1960,6 +1983,12 @@ ${plain(facts)}`, cols), found = [];
       detail = null;
       g = false;
       if (open && now() - list().tried > 5e3) void load();
+    },
+    /** 読んだ中身を手放して閉じる。 */
+    forget() {
+      open = false;
+      detail = null;
+      for (const l of lists) Object.assign(l, { lanes: null, at: 0, tried: 0, error: null, selected: null });
     },
     /** 一覧を開いている間だけ、時間がたっていれば読み直す。 */
     tick() {
@@ -4037,6 +4066,11 @@ function createSender({ api: api2, now = Date.now, serverNow: serverNow2 = now, 
     loggedIn() {
       if (state.login) set({ login: false });
     },
+    /** 終わった発言と返事を手放す（登録を失った端末の画面に会話を残さない）。送りかけの発言は残す。 */
+    forget() {
+      state = state.phase === "idle" ? { phase: "idle" } : { ...state, last: void 0 };
+      onChange(state);
+    },
     /** 家が「同じ発言で確かめ直せる」と言った依頼を、家に照合し直してもらう（新しい発言は作らない）。 */
     async recheck() {
       const id = state.last?.requestId;
@@ -4069,12 +4103,13 @@ var init_sender = __esm({
 });
 
 // src/app.mjs
-function createApp({ api: api2, login: access, now = Date.now, serverNow: serverNow2 = now, sleep, newId, limit = 500, label = "", faces: faces2 = null, makeSpeech: makeSpeech2 = null, onChange = () => {
+function createApp({ api: api2, login: access, device: device2 = null, deviceName = "", now = Date.now, serverNow: serverNow2 = now, sleep, newId, limit = 500, label = "", faces: faces2 = null, makeSpeech: makeSpeech2 = null, onChange = () => {
 }, onQuit = () => {
 } }) {
   const editor = createEditor();
   let items = [], rev, offline = false, login2 = false, hint = "", fromBottom = 0, seen = 0, page = 10, cols = 60;
   let guardUntil = 0, confirm = null, pick = -1, refreshing = null;
+  let form = null, notice = "";
   const sender = createSender({
     api: api2,
     now,
@@ -4109,6 +4144,7 @@ ${typed}` : text;
       const { status: status2, body } = await api2.transcript(rev);
       login2 = status2 === 401 || status2 === 403;
       offline = status2 !== 200 && !login2;
+      if (body?.error === "gate") hint = "入口で断られました。^L でログインし直せます（この端末の登録は残っています）。";
       if (status2 !== 200) return;
       if (!body.unchanged && Array.isArray(body.items)) {
         items = body.items;
@@ -4124,11 +4160,88 @@ ${typed}` : text;
   const signIn = () => void access?.start().then((ok) => {
     if (ok) {
       login2 = false;
+      notice = "";
       sender.loggedIn();
       void refresh();
     }
   });
   const signingIn = () => ["preparing", "waiting", "failed"].includes(access?.state.phase);
+  function start2() {
+    if (access && !device2?.ready) {
+      notice = UNUSED[device2?.problem] ?? "";
+      return signIn();
+    }
+    void refresh();
+    void device2?.look(api2).then(() => {
+      const left = device2.expiresAt - serverNow2();
+      if (device2.expiresAt && left < 7 * DAY_MS) hint = `この端末の登録は、あと ${Math.ceil(left / DAY_MS)} 日で切れます。^L で QR を通してから ^G で延ばせます。`;
+      onChange();
+    });
+  }
+  function deviceGone(reason = "この端末の登録は、失効したか、期限が切れました。鍵は消しました。") {
+    notice = reason;
+    hint = "";
+    form = null;
+    items = [];
+    rev = void 0;
+    sender.forget();
+    board.forget();
+    speech?.stop();
+    if (!signingIn()) signIn();
+  }
+  function openForm() {
+    if (!device2) return;
+    if (!device2.ready && !access.valid) {
+      hint = "^L でログインしてから登録できます。";
+      return;
+    }
+    form = { name: createEditor(), busy: false, message: "" };
+    form.name.text = deviceName;
+  }
+  function enroll() {
+    const mine2 = form, name = (device2.name ?? form.name.text).trim();
+    if (now() < guardUntil) guardUntil = now() + COMMIT_GUARD_MS;
+    else if (!access.valid) form.message = "^L で QR を通してから、もう一度 ^G を押してください。";
+    else if (!name) form.message = "名前を入れてください。";
+    else {
+      Object.assign(form, { busy: true, message: "登録しています…" });
+      void device2.enroll(api2, name).then(({ ok, message }) => {
+        Object.assign(mine2, { busy: false, message });
+        if (ok) {
+          form = null;
+          hint = message;
+        }
+        onChange();
+      });
+    }
+  }
+  function unenroll() {
+    const { name } = device2;
+    Object.assign(form, { busy: true, message: "消しています…" });
+    void device2.remove(api2).then((told) => {
+      form = null;
+      const message = told ? "この端末の登録を消しました。" : `家につながらないので、鍵だけを消しました。家の画面の 設定 →「登録した端末」で「${name}」を失効してください。`;
+      if (access.valid) hint = message;
+      else deviceGone(message);
+      onChange();
+    });
+  }
+  function formInput({ key, text }) {
+    if (key === "ctrl-c" || key === "ctrl-d") quit();
+    else if (form.busy) return;
+    else if (key === "escape" || key === "ctrl-g") form = null;
+    else if (key === "ctrl-l") {
+      form = null;
+      signIn();
+    } else if (key === "enter") enroll();
+    else if (device2.ready)
+      for (const c of text ?? "") {
+        if (c === "x") twice("unenroll", "もう一度 x で、この端末の登録を消します。", unenroll);
+        else confirm = null;
+      }
+    else if (text) typing(form.name, text.replaceAll("\n", ""));
+    else edits(form.name)[key]?.();
+  }
   function submit() {
     const text = editor.text;
     if (!text.trim()) return;
@@ -4193,31 +4306,39 @@ ${typed}` : text;
   const scroll = (n) => {
     fromBottom = Math.max(0, fromBottom + n);
   };
+  const edits = (e) => ({
+    backspace: () => e.backspace(),
+    delete: () => e.delete(),
+    left: () => e.left(),
+    right: () => e.right(),
+    home: () => e.home(),
+    end: () => e.end(),
+    "ctrl-a": () => e.home(),
+    "ctrl-e": () => e.end(),
+    "ctrl-k": () => e.killToEnd(),
+    "ctrl-u": () => e.killToStart()
+  });
+  const typing = (e, text) => {
+    if (/[^\x00-\x7f]/.test(text)) guardUntil = now() + COMMIT_GUARD_MS;
+    e.insert(text);
+  };
   const KEYS = {
+    ...edits(editor),
     enter: submit,
     newline: () => editor.insert("\n"),
     tab: choose,
-    backspace: () => editor.backspace(),
-    delete: () => editor.delete(),
-    left: () => editor.left(),
-    right: () => editor.right(),
     up: () => editor.vertical(-1, cols) || scroll(2),
     down: () => editor.vertical(1, cols) || scroll(-2),
     pageup: () => scroll(page),
     pagedown: () => scroll(-page),
-    home: () => editor.home(),
-    end: () => editor.end(),
     escape: () => {
       if (!speech?.stop()) fromBottom = 0;
     },
-    "ctrl-a": () => editor.home(),
-    "ctrl-e": () => editor.end(),
     "ctrl-b": () => scroll(page),
     "ctrl-f": () => scroll(-page),
-    "ctrl-k": () => editor.killToEnd(),
-    "ctrl-u": () => editor.killToStart(),
     "ctrl-c": interrupt,
     "ctrl-d": quit,
+    "ctrl-g": openForm,
     "ctrl-l": signIn,
     "ctrl-o": () => board.toggle(),
     "ctrl-p": () => {
@@ -4231,20 +4352,19 @@ ${typed}` : text;
   };
   function input(event) {
     const quits = event.key === "ctrl-c" || event.key === "ctrl-d" && (signingIn() || !board.open);
-    if (!quits) confirm = null;
+    if (!quits && !(form && event.text)) confirm = null;
     if (event.key !== "enter" && !confirm) hint = "";
     if (signingIn()) {
       if (event.key === "escape") access.cancel();
       else if (event.key === "ctrl-l") signIn();
       else if (event.key === "ctrl-c" || event.key === "ctrl-d") quit();
-    } else if (board.open) {
+    } else if (form) formInput(event);
+    else if (board.open) {
       if (event.text) board.type(event.text);
       else if (["ctrl-c", "ctrl-l", "ctrl-o", "ctrl-t"].includes(event.key)) KEYS[event.key]();
       else if (event.key) board.input(event.key);
-    } else if (event.text) {
-      if (/[^\x00-\x7f]/.test(event.text)) guardUntil = now() + COMMIT_GUARD_MS;
-      editor.insert(event.text);
-    } else KEYS[event.key]?.();
+    } else if (event.text) typing(editor, event.text);
+    else KEYS[event.key]?.();
     onChange();
   }
   function status() {
@@ -4274,7 +4394,7 @@ ${typed}` : text;
   }
   const voiceLabel = () => ({ preparing: "声の準備中", ready: "声ON", speaking: "声ON", failed: "声×" })[speech?.phase] ?? "";
   function headline(width_, note, drawn) {
-    const right = [note, voiceLabel()].filter(Boolean).join("  ");
+    const right = [note, device2?.ready && !access.valid ? "登録端末" : "", voiceLabel()].filter(Boolean).join("  ");
     const left = clip(`コハコ${label}  ${drawn ? "" : `${KAOMOJI[face()]} `}${status()}`, width_ - width(right) - 1);
     return left + " ".repeat(Math.max(1, width_ - width(left) - width(right))) + right;
   }
@@ -4316,7 +4436,8 @@ ${typed}` : text;
     const { phase, url, offline: cut, reason } = access.state;
     const head = { preparing: cut ? "切断中・つなぎ直しています" : "ログインの準備中", waiting: cut ? "切断中・つなぎ直しています" : "ログイン待ち", failed: "ログインできませんでした" }[phase];
     const guide = [
-      ...phase === "waiting" ? ["スマホか PC のブラウザで開いて、いつもの本人ログインをしてください。終わると自動で会話に進みます。", "", url, "", "家の画面が開いただけなら、まだ通っていません。^L で新しい QR を出して開き直してください。", "ログインはこの端末のメモリだけに置き、終了すると消えます。24 時間で切れます。"] : phase === "failed" ? [`${{ timeout: "10 分の間に、ブラウザからログインの証明が届きませんでした。", "other-app": "届いた証明が、この家のものではありませんでした。", expired: "届いた証明は期限が切れていました。" }[reason] ?? "届いた証明を読めませんでした。"}^L でやり直せます。`] : [],
+      ...notice ? [notice, ""] : [],
+      ...phase === "waiting" ? ["スマホか PC のブラウザで開いて、いつもの本人ログインをしてください。終わると自動で会話に進みます。", "", url, "", "家の画面が開いただけなら、まだ通っていません。^L で新しい QR を出して開き直してください。", "ログインはこの端末のメモリだけに置き、終了すると消えます。24 時間で切れます。", ...device2 && !device2.ready ? ["通した後に ^G で、次から QR なしで開けるように登録できます。"] : []] : phase === "failed" ? [`${{ timeout: "10 分の間に、ブラウザからログインの証明が届きませんでした。", "other-app": "届いた証明が、この家のものではありませんでした。", expired: "届いた証明は期限が切れていました。" }[reason] ?? "届いた証明を読めませんでした。"}^L でやり直せます。`] : [],
       "",
       hint || "^L やり直す  Esc 閉じる  ^C 2 回で終了"
     ];
@@ -4330,13 +4451,43 @@ ${typed}` : text;
       qr.forEach((l, i) => lines.push(l + (side[i] ? `  ${side[i]}` : "")));
     } else if (qr.length && room) {
       lines.push(...qr, ...wrap(guide.at(-1), width_));
-      if (qr.length + 1 >= rows) lines[0] = clip(hint || `${head}  ${guide.at(-1)}`, width_);
+      if (qr.length + 1 >= rows) lines[0] = clip(hint || notice || `${head}  ${guide.at(-1)}`, width_);
     } else lines.push("", ...text(width_));
     while (lines.length < rows) lines.push("");
     return { lines: lines.slice(0, rows), row: 0, col: 0 };
   }
+  function formScreen(rows, width_) {
+    const wrapped = (list) => list.flatMap((l) => wrap(l, width_));
+    const known = device2.ready;
+    const about = wrapped(
+      known ? [
+        `名前: ${sanitize(device2.name)}`,
+        ...device2.expiresAt ? [`期限: ${date.format(device2.expiresAt)}（30 日使わないと、それより早く切れます）`] : [],
+        `鍵のファイル: ${sanitize(device2.file)}`,
+        "",
+        access.valid ? "Enter で、期限を今日から 90 日に延ばします。" : "期限を延ばす時は、^L で QR を通してから、もう一度 ^G。",
+        "x を 2 回押すと、この端末の登録を消します。次からはまた QR が要ります。",
+        "失くした時は、家の画面の 設定 →「登録した端末」で失効してください。"
+      ] : [
+        "登録すると、次から QR なしで開けます。90 日で切れます（30 日使わないと、それより早く切れます）。",
+        "",
+        `残る物: 鍵のファイル 1 つ（${sanitize(device2.file)}）。会話は残しません。`,
+        "できること: 会話を読む・話す、盤を読む、声。使える道具は眼鏡と同じで、操作の許可はできません。",
+        "失くした時: 家の画面の 設定 →「登録した端末」で失効します。それまでは、鍵を持つ人があなたとして話せます。",
+        ""
+      ]
+    );
+    const name = form.name.view(Math.max(1, width_ - 8));
+    const lines = [clip(`コハコ${label}  この端末の登録`, width_), "", ...about];
+    const at = lines.length + name.row;
+    if (!known) lines.push(...name.lines.map((l, i) => `${i ? "      " : "名前: "}${l}`));
+    lines.push("", ...wrapped([hint || form.message || (known ? `${access.valid ? "Enter 延ばす  " : ""}x 2 回 登録を消す  Esc 閉じる` : "Enter 登録  Esc やめる")]));
+    while (lines.length < rows) lines.push("");
+    return { lines: lines.slice(0, rows), row: known ? 0 : Math.min(rows - 1, at), col: known ? 0 : Math.min(width_ - 1, 6 + name.col) };
+  }
   function render(rows, width_) {
     if (signingIn()) return loginScreen(rows, width_);
+    if (form) return formScreen(rows, width_);
     if (board.open) return boardScreen(rows, width_);
     cols = Math.max(10, width_ - 2);
     const box = editor.view(cols);
@@ -4350,8 +4501,8 @@ ${typed}` : text;
     if (fromBottom > 0 && all.length > seen) fromBottom += all.length - seen;
     seen = all.length;
     fromBottom = Math.min(fromBottom, Math.max(0, all.length - body));
-    const start2 = Math.max(0, all.length - body - fromBottom);
-    const visible = all.slice(start2, start2 + body);
+    const start3 = Math.max(0, all.length - body - fromBottom);
+    const visible = all.slice(start3, start3 + body);
     while (visible.length < body) visible.push("");
     const help = access && (login2 || sender.state.login) ? "^L でログイン  書いた文は残ります" : sender.state.phase === "tracking" ? "^C 停止  ↑↓ 読み返す  ^O 盤" : speech?.phase === "speaking" ? "Enter 送信  Esc 声を止める  ^T 声を切る  ^O 盤" : `Enter 送信  ^J 改行  ↑↓ 読み返す  ^O 盤${speech ? "  ^T 声" : ""}  ^D 終了`;
     if (panel) {
@@ -4379,11 +4530,11 @@ ${typed}` : text;
     wasHappy = happy;
     return changed;
   }
-  return { board, speech, face, tick, input, refresh, signIn, render, status, sender, editor, get hint() {
+  return { board, speech, face, tick, input, refresh, start: start2, deviceGone: () => deviceGone(), signIn, render, status, sender, editor, get hint() {
     return hint;
   } };
 }
-var COMMIT_GUARD_MS, CONFIRM_MS, INPUT_ROWS, HAPPY_MS, PANELS, ESC, clock, ERRORS2, ENDINGS, ending;
+var COMMIT_GUARD_MS, CONFIRM_MS, INPUT_ROWS, HAPPY_MS, DAY_MS, PANELS, ESC, clock, date, ERRORS2, ENDINGS, ending, UNUSED;
 var init_app = __esm({
   "src/app.mjs"() {
     init_board();
@@ -4396,12 +4547,14 @@ var init_app = __esm({
     CONFIRM_MS = 3e3;
     INPUT_ROWS = 5;
     HAPPY_MS = 1e4;
+    DAY_MS = 864e5;
     PANELS = [
       { cols: 150, rows: 42, scale: 1, width: 72 },
       { cols: 96, rows: 24, scale: 2, width: 36 }
     ];
     ESC = /\x1b\[[0-9;]*m/g;
     clock = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    date = new Intl.DateTimeFormat("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "numeric", day: "numeric" });
     ERRORS2 = {
       busy: "ほかの返事の途中なので、送っていません。下書きに戻しました。",
       expired: "期限までに届かなかったので、送っていません。下書きに戻しました。",
@@ -4415,6 +4568,199 @@ var init_app = __esm({
       gone: "（結果を確認できません。家の画面で確かめてください）"
     };
     ending = (e) => `${ENDINGS[e.error] ?? (e.status === "unknown" ? "（結果を確認できませんでした）" : "（返事を作れませんでした）")}${e.retryable ? " ^R で同じ発言のまま確かめ直せます" : ""}`;
+    UNUSED = {
+      open: "この端末の登録の鍵は、ほかの人も読める状態だったので使いません。家の画面の 設定 →「登録した端末」で失効し、^G で登録し直してください。",
+      broken: "この端末の登録のファイルが壊れていました。^G で登録し直せます。"
+    };
+  }
+});
+
+// src/device.mjs
+function deviceFile({ env = process.env, platform = process.platform, home = (0, import_node_os.homedir)() } = {}) {
+  const base = platform === "win32" ? env.LOCALAPPDATA || (0, import_node_path.join)(home, "AppData", "Local") : env.XDG_STATE_HOME?.startsWith("/") ? env.XDG_STATE_HOME : (0, import_node_path.join)(home, ".local", "state");
+  return (0, import_node_path.join)(base, "kohako", "device.json");
+}
+function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import_node_fs2.default, now = Date.now, uid = process.getuid?.(), onGone = () => {
+} }) {
+  let saved = null;
+  let asking = null;
+  let epoch = "", offset = 0;
+  let expiresAt = null, problem2 = null;
+  const onlyMine = (stat) => stat.isFile() && (uid === void 0 || stat.uid === uid && (stat.mode & 63) === 0);
+  function read2() {
+    problem2 = null;
+    let fd;
+    try {
+      fd = fs.openSync(file2, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    } catch (e) {
+      if (e.code !== "ENOENT") problem2 = "open";
+      return null;
+    }
+    try {
+      if (!onlyMine(fs.fstatSync(fd))) {
+        problem2 = "open";
+        return null;
+      }
+      const { id, name, key, access, origin: home } = JSON.parse(fs.readFileSync(fd, "utf8"));
+      if (home !== origin2) return null;
+      if (![id, name, access.id, access.secret].every(isText)) throw new Error("形が違う");
+      return { id, name, access, key: (0, import_node_crypto2.createPrivateKey)({ key: Buffer.from(key, "base64url"), format: "der", type: "pkcs8" }) };
+    } catch {
+      problem2 = "broken";
+      return null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  function reserve3() {
+    fs.mkdirSync((0, import_node_path.dirname)(file2), { recursive: true, mode: 448 });
+    const temp = `${file2}.${(0, import_node_crypto2.randomBytes)(6).toString("hex")}`;
+    const fd = fs.openSync(temp, "wx", 384);
+    let open = true;
+    const close = () => {
+      if (open) fs.closeSync(fd);
+      open = false;
+    };
+    const discard = () => {
+      close();
+      fs.rmSync(temp, { force: true });
+    };
+    if (!onlyMine(fs.fstatSync(fd))) {
+      discard();
+      throw new Error("ほかの人も読める");
+    }
+    return {
+      discard,
+      /** 書き終えてから名前を替えるので、途中で電源が切れても半端な鍵は残らない。 */
+      commit({ id, name, key, access }) {
+        fs.writeFileSync(fd, JSON.stringify({ origin: origin2, id, name, key: key.export({ format: "der", type: "pkcs8" }).toString("base64url"), access }));
+        fs.fsyncSync(fd);
+        close();
+        fs.renameSync(temp, file2);
+      }
+    };
+  }
+  function drop(id) {
+    const other = read2();
+    saved = other && other.id !== id ? other : null;
+    if (other?.id === id) fs.rmSync(file2, { force: true });
+    expiresAt = null;
+  }
+  const device2 = {
+    file: file2,
+    get ready() {
+      return !!saved;
+    },
+    get name() {
+      return saved?.name;
+    },
+    get expiresAt() {
+      return expiresAt;
+    },
+    /** ファイルはあったが使わなかった理由: 'open'（ほかの人も読める）| 'broken' */
+    get problem() {
+      return problem2;
+    },
+    load() {
+      saved = read2();
+    },
+    /** 要求 1 つ分の URL と見出し。番号は毎回新しい。 */
+    sign(method, path, body = "") {
+      const url = new URL(path, `${origin2}/kohako/cli-device/api/v1/`);
+      const time = String(Math.round(now() + offset)), nonce = `${epoch}.${(0, import_node_crypto2.randomBytes)(12).toString("base64url")}`;
+      const signature = (0, import_node_crypto2.sign)("sha256", Buffer.from(signedText(method, url.pathname + url.search, time, nonce, body)), saved.key);
+      return {
+        id: saved.id,
+        url: url.href,
+        headers: {
+          "cf-access-client-id": saved.access.id,
+          "cf-access-client-secret": saved.access.secret,
+          "x-kohako-device": saved.id,
+          "x-kohako-device-time": time,
+          "x-kohako-device-nonce": nonce,
+          "x-kohako-device-signature": signature.toString("base64url")
+        }
+      };
+    },
+    /** 家が「時刻か番号が合わない」と答えた時に、家の値へ合わせる。 */
+    sync(home) {
+      if (Number.isFinite(home.now)) offset = home.now - now();
+      if (/^[0-9a-f]{16}$/.test(home.epoch)) epoch = home.epoch;
+    },
+    /** 家が「この登録は無い」と答えた（失効・期限切れ）。 */
+    refused(id) {
+      if (saved?.id !== id) return;
+      drop(id);
+      if (!saved) onGone();
+    },
+    /** 期限を家に聞く。 */
+    async look(api2) {
+      const { status, body } = await api2.me();
+      if (status === 200 && body.device) expiresAt = Date.parse(body.device.expiresAt) || null;
+    },
+    /** 登録する・延ばす。{ok, message}。 */
+    async enroll(api2, name) {
+      if (saved) {
+        const { status: status2, body: body2 } = await api2.devices();
+        if (status2 !== 200) return { ok: false, message: FAILED[body2.error] ?? "家につながりませんでした。もう一度 Enter でやり直せます。" };
+        while (saved && !body2.items?.some((d) => d.id === saved.id)) drop(saved.id);
+      }
+      let place2;
+      try {
+        place2 = reserve3();
+      } catch {
+        return { ok: false, message: "ここには、鍵をあなただけが読める形で置けません。登録していません。" };
+      }
+      const renew = saved;
+      if (!renew) asking ??= (0, import_node_crypto2.generateKeyPairSync)("ec", { namedCurve: "P-256" }).privateKey;
+      const key = renew?.key ?? asking;
+      const publicKey = (0, import_node_crypto2.createPublicKey)(key).export({ format: "der", type: "spki" }).toString("base64url");
+      const { status, body } = await api2.enroll({ name: renew?.name ?? name, publicKey });
+      if (status !== 200 && status !== 201) {
+        place2.discard();
+        return { ok: false, message: FAILED[body.error] ?? "登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。" };
+      }
+      const next = { id: body.id, name: body.name, key, access: body.access };
+      try {
+        place2.commit(next);
+      } catch {
+        place2.discard();
+        if (renew) return { ok: false, message: "期限は延びましたが、鍵のファイルを書き直せませんでした。" };
+        const undone = (await api2.revoke(body.id)).status === 200;
+        asking = null;
+        return { ok: false, message: `鍵のファイルを書けないので、登録できませんでした。${undone ? "" : `家の画面の 設定 →「登録した端末」で「${body.name}」を失効してください。`}` };
+      }
+      saved = next;
+      asking = null;
+      problem2 = null;
+      expiresAt = Date.parse(body.expiresAt) || null;
+      return { ok: true, message: renew ? "登録の期限を延ばしました。" : "登録しました。次からは QR なしで開けます。" };
+    },
+    /** この端末の側で登録を消す。家の登録も消せたら true。 */
+    async remove(api2) {
+      const { id } = saved;
+      const { status, body } = await api2.revoke(id);
+      if (saved?.id === id) drop(id);
+      return status === 200 || status === 404 || body.error === "device_refused";
+    }
+  };
+  device2.load();
+  return device2;
+}
+var import_node_crypto2, import_node_fs2, import_node_os, import_node_path, signedText, isText, FAILED;
+var init_device = __esm({
+  "src/device.mjs"() {
+    import_node_crypto2 = require("node:crypto");
+    import_node_fs2 = __toESM(require("node:fs"), 1);
+    import_node_os = require("node:os");
+    import_node_path = require("node:path");
+    signedText = (method, path, time, nonce, body) => [method, path, time, nonce, (0, import_node_crypto2.createHash)("sha256").update(body).digest("hex")].join("\n");
+    isText = (v) => typeof v === "string" && v !== "";
+    FAILED = {
+      too_many: "登録できるのは 5 台までです。家の画面の 設定 →「登録した端末」で、使わない端末を失効してください。",
+      cli_devices_disabled: "この家では、まだ登録できません。",
+      invalid: "この名前は使えません（32 文字まで）。"
+    };
   }
 });
 
@@ -4424,7 +4770,7 @@ async function fetchModels(download, files) {
   for (const { path, size, sha256 } of files) {
     const { status, bytes: bytes2 } = await download(path);
     if (status === 401 || status === 403) throw fail("login");
-    if (status !== 200 || bytes2.length !== size || (0, import_node_crypto2.createHash)("sha256").update(bytes2).digest("hex") !== sha256) throw fail("fetch");
+    if (status !== 200 || bytes2.length !== size || (0, import_node_crypto3.createHash)("sha256").update(bytes2).digest("hex") !== sha256) throw fail("fetch");
     out2.push(bytes2);
   }
   return out2;
@@ -4454,7 +4800,7 @@ async function connect(child, models, loadMs, send) {
   });
   const close = () => child.kill("SIGKILL");
   try {
-    (0, import_node_os.setPriority)(child.pid, import_node_os.constants.priority.PRIORITY_BELOW_NORMAL);
+    (0, import_node_os2.setPriority)(child.pid, import_node_os2.constants.priority.PRIORITY_BELOW_NORMAL);
   } catch {
   }
   const timer = setTimeout(close, loadMs);
@@ -4494,7 +4840,7 @@ function startNative(models, { file: file2, args: args2 = [], names, loadMs = 12
     while (asked.length && size >= (body ?? 4)) {
       if (body === null) {
         const n = take(4).readUInt32LE();
-        if (n === FAILED) reply(asked.shift(), null);
+        if (n === FAILED2) reply(asked.shift(), null);
         else body = n;
       } else {
         const pcm = take(body);
@@ -4518,14 +4864,14 @@ function startNative(models, { file: file2, args: args2 = [], names, loadMs = 12
     else put(Buffer.from(`${names(text).map((n) => n.join("	")).join("\n")}\0${text}`));
   });
 }
-var import_node_child_process, import_node_crypto2, import_node_os, fail, FAILED;
+var import_node_child_process, import_node_crypto3, import_node_os2, fail, FAILED2;
 var init_engine = __esm({
   "src/engine.mjs"() {
     import_node_child_process = require("node:child_process");
-    import_node_crypto2 = require("node:crypto");
-    import_node_os = require("node:os");
+    import_node_crypto3 = require("node:crypto");
+    import_node_os2 = require("node:os");
     fail = (code) => Object.assign(new Error(code), { code });
-    FAILED = 4294967295;
+    FAILED2 = 4294967295;
   }
 });
 
@@ -6914,7 +7260,10 @@ function createLogin({ origin: origin2 = ORIGIN, store = STORE, timeoutMs = 2e4,
     get state() {
       return state;
     },
-    headers: async () => token && now() < expires ? { "cf-access-token": token } : null,
+    get valid() {
+      return !!token && now() < expires;
+    },
+    headers: async () => api2.valid ? { "cf-access-token": token } : null,
     /** ログインを始める。前の続きがあれば止める。通ったら true。 */
     async start() {
       run?.abort();
@@ -6967,7 +7316,7 @@ function wav(pcm, rate) {
 }
 function isWsl() {
   try {
-    return /microsoft/i.test((0, import_node_fs2.readFileSync)("/proc/version", "utf8"));
+    return /microsoft/i.test((0, import_node_fs3.readFileSync)("/proc/version", "utf8"));
   } catch {
     return false;
   }
@@ -7016,12 +7365,12 @@ async function findPlayer(rate = 24e3, list = candidates()) {
   }
   return null;
 }
-var import_node_child_process2, import_node_events, import_node_fs2, PROBE_MS, POWERSHELL, frame, raw, powershell, PAPLAY, APLAY, SOX, FFPLAY, POWERSHELL_PATH, candidates;
+var import_node_child_process2, import_node_events, import_node_fs3, PROBE_MS, POWERSHELL, frame, raw, powershell, PAPLAY, APLAY, SOX, FFPLAY, POWERSHELL_PATH, candidates;
 var init_player = __esm({
   "src/player.mjs"() {
     import_node_child_process2 = require("node:child_process");
     import_node_events = require("node:events");
-    import_node_fs2 = require("node:fs");
+    import_node_fs3 = require("node:fs");
     PROBE_MS = 8e3;
     POWERSHELL = `
 $ErrorActionPreference='Stop'
@@ -7289,7 +7638,7 @@ function openBrowser(url) {
 }
 async function loadEngine() {
   const models = await fetchModels(api.download, VOICE_FILES);
-  if (process.arch === "arm" && (0, import_node_fs3.existsSync)(native)) return startNative(models, { file: native, names: nameReadings });
+  if (process.arch === "arm" && (0, import_node_fs4.existsSync)(native)) return startNative(models, { file: native, names: nameReadings });
   return startEngine(models, { file: process.argv[1] });
 }
 function paint() {
@@ -7317,12 +7666,13 @@ function read() {
   lastRead = Date.now();
   void app.refresh();
 }
-var import_node_child_process3, import_node_fs3, import_node_path, usage, args, verify, unknown, out, skew, serverNow, timed, local, origin, login, api, faces, native, makeSpeech, keys, painted, queued, lastKey, lastRead, escape, app, wantVoice;
+var import_node_child_process3, import_node_fs4, import_node_os3, import_node_path2, usage, args, verify, unknown, out, skew, serverNow, timed, local, origin, login, device, api, faces, native, makeSpeech, keys, painted, queued, lastKey, lastRead, escape, app, wantVoice;
 var init_main = __esm({
   "src/main.mjs"() {
     import_node_child_process3 = require("node:child_process");
-    import_node_fs3 = require("node:fs");
-    import_node_path = require("node:path");
+    import_node_fs4 = require("node:fs");
+    import_node_os3 = require("node:os");
+    import_node_path2 = require("node:path");
     init_c48v6_alert_color();
     init_c48v6_failed_color();
     init_c48v6_guiding_color();
@@ -7334,6 +7684,7 @@ var init_main = __esm({
     init_c48v6_thinking_color();
     init_api();
     init_app();
+    init_device();
     init_engine();
     init_face();
     init_keys();
@@ -7343,7 +7694,7 @@ var init_main = __esm({
     init_text();
     init_voice_files();
     usage = `使い方: kohako
-  （なし）      本人の会話につなぐ。初めにブラウザでの本人ログインが要る
+  （なし）      本人の会話につなぐ。初めにブラウザでの本人ログインが要る（^G で登録した端末では、次から要らない）
   --verify      検証用の会話で動かす（codex-workspace の中だけ。本人の会話とは混ざらない）
   --voice       ログインしたら読み上げを始める（中では ^T で入れる・切る）
   --no-face     コハコの絵を出さない
@@ -7372,19 +7723,20 @@ var init_main = __esm({
     local = /^http:\/\/127\.0\.0\.1:\d+$/.exec(process.env.KOHAKO_CUI_TEST_ORIGIN ?? "")?.[0];
     origin = local ?? ORIGIN;
     login = verify ? void 0 : createLogin({ origin, store: local ? `${local}/store/` : STORE, fetch: timed, now: serverNow, open: openBrowser, onChange: () => paint() });
+    device = verify ? void 0 : createDevice({ origin, onGone: () => app.deviceGone() });
     api = createApi(
-      verify ? { base: process.env.KOHAKO_CUI_BASE ?? VERIFY_BASE, headers: verifierHeaders(process.env.KOHAKO_CUI_TOKEN_FILE), fetch: timed } : { base: `${origin}/kohako/api/v1/`, headers: login.headers, fetch: timed }
+      verify ? { base: process.env.KOHAKO_CUI_BASE ?? VERIFY_BASE, headers: verifierHeaders(process.env.KOHAKO_CUI_TOKEN_FILE), fetch: timed } : { base: `${origin}/kohako/api/v1/`, headers: login.headers, device, fetch: timed }
     );
     useWideFont(args.includes("--font=wide") || !args.includes("--font=basic") && !verify && process.arch !== "arm");
     faces = createFaces({ alert: c48v6_alert_color_default, failed: c48v6_failed_color_default, guiding: c48v6_guiding_color_default, happy: c48v6_happy_color_default, idle: c48v6_idle_color_default, listening: c48v6_listening_color_default, offline: c48v6_offline_color_default, stopped: c48v6_stopped_color_default, thinking: c48v6_thinking_color_default }, args.includes("--no-face") ? 0 : colorDepth(process.env));
-    native = (0, import_node_path.join)((0, import_node_path.dirname)((0, import_node_fs3.realpathSync)(process.argv[1])), "kohako-voice");
+    native = (0, import_node_path2.join)((0, import_node_path2.dirname)((0, import_node_fs4.realpathSync)(process.argv[1])), "kohako-voice");
     makeSpeech = (onChange) => createSpeech({ findPlayer, loadEngine, onChange });
     keys = createKeys();
     painted = [];
     queued = false;
     lastKey = Date.now();
     lastRead = 0;
-    app = createApp({ api, login, serverNow, limit: verify ? 500 : 1e5, label: verify ? "（検証用）" : "", faces, makeSpeech, onChange: paint, onQuit: () => leave(0) });
+    app = createApp({ api, login, device, deviceName: (0, import_node_os3.hostname)().slice(0, 32), serverNow, limit: verify ? 500 : 1e5, label: verify ? "（検証用）" : "", faces, makeSpeech, onChange: paint, onQuit: () => leave(0) });
     process.title = "kohako";
     out.write("\x1B[?1049h\x1B[2J\x1B[?2004h");
     process.stdin.setRawMode(true);
@@ -7410,13 +7762,12 @@ var init_main = __esm({
         app.speech.close();
         process.exit(1);
       });
-    if (verify) read();
-    else app.signIn();
+    app.start();
     wantVoice = args.includes("--voice");
     setInterval(() => {
       const every = Date.now() - lastKey > 6e5 ? 6e4 : 15e3;
       if (!app.sender.busy && Date.now() - lastRead >= every) read();
-      if (wantVoice && (verify || login.state.phase === "in")) {
+      if (wantVoice && (verify || device.ready || login.state.phase === "in")) {
         wantVoice = false;
         if (app.speech.phase === "off") app.speech.toggle();
       }

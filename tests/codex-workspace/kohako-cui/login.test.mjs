@@ -669,6 +669,21 @@ test('決まり 18: 失効すると、鍵と画面の会話を消し、理由を
   assert.doesNotMatch(cli.screen(), /盤のひみつ/)
 })
 
+test('決まり 18: QR を出している間に失効しても、出ている QR はそのまま使える', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.settle()
+  cli.type('\x0c')
+  await until(() => cli.login.state.phase === 'waiting')
+  const { url } = cli.login.state
+  t.home.devices.clear()
+  await cli.app.refresh()
+  assert.equal(cli.login.state.url, url)
+  assert.match(cli.screen(), /失効したか、期限が切れました/)
+  t.home.access.browse(url)
+  await until(() => cli.login.state.phase === 'in')
+})
+
 test('決まり 19: 期限が切れた時も、同じように QR に戻る', async () => {
   const t = await enrolled()
   t.tick(90 * DAY + 1000)
@@ -722,6 +737,21 @@ test('入口で断られた時は鍵を消さず、^L と ^G で直る。番号�
   assert.deepEqual([t.saved().id, t.saved().access.secret], [id, 'EDGE-SECRET-2'])
   const again = t.open()
   await until(() => /待機中/.test(again.screen()))
+})
+
+test('入口で断られた後に失効した時は、「登録は残っています」を残さない', async () => {
+  const t = await enrolled()
+  const { edge } = t.home
+  t.home.edge = { id: 'edge-2.access', secret: 'EDGE-SECRET-2' }
+  const cli = t.open()
+  await cli.settle()
+  assert.match(cli.screen(), /登録は残っています/)
+  t.home.edge = edge
+  t.home.devices.clear()
+  await cli.app.refresh()
+  await until(() => cli.login.state.phase === 'waiting')
+  assert.match(cli.screen(26, 60).split('\n')[0], /失効したか、期限が切れました/)
+  assert.doesNotMatch(cli.screen().replace(/[^ぁ-ん一-龠]/g, ''), /登録は残っています/)
 })
 
 test('圏外・家の停止では鍵を消さず、「切断中」のまま、つながれば戻る', async () => {

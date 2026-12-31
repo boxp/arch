@@ -45,19 +45,19 @@ export function createApi({ base, headers, device, timeoutMs = 20_000, downloadM
         device.sync(res.body)
       } else if (res.body.error === 'device_refused') {
         device.refused(id)
-        return device.ready ? askAsDevice(method, path, type, body) : res
+        return res
       }
       // 登録ではなく入口で断られた。鍵は消さない。
       else return { status: 401, body: { error: 'gate' } }
     }
   }
   /** {status, body}。応答が無い・読めない時は status 0（要求が届いたかは分からない）。 */
-  const call = async (method, path, data, { owner = false } = {}) => {
+  const call = async (method, path, data) => {
     try {
       const body = data ? JSON.stringify(data) : undefined, type = data ? { 'content-type': 'application/json' } : {}
       const proof = await headers()
       if (proof) return await ask(base + path, { method, headers: { ...proof, ...type }, body })
-      if (device?.ready && !owner) return await askAsDevice(method, path, type, body)
+      if (device?.ready) return await askAsDevice(method, path, type, body)
       // 証明が無い・切れた時は、送らずに「ログイン切れ」。
       return { status: 401, body: {} }
     } catch {
@@ -95,9 +95,9 @@ export function createApi({ base, headers, device, timeoutMs = 20_000, downloadM
     cancel: (id) => call('POST', `requests/${id}/cancel`, {}),
     recheck: (id) => call('POST', `requests/${id}/retry`, {}),
     me: () => call('GET', 'me'),
-    // 登録と一覧は、QR の本人ログインでだけ頼む。
-    enroll: (data) => call('POST', 'cli-devices', data, { owner: true }),
-    devices: () => call('GET', 'cli-devices', undefined, { owner: true }),
+    // 登録と一覧は、QR の本人ログインでだけ通る（家が端末からの分を断る）。
+    enroll: (data) => call('POST', 'cli-devices', data),
+    devices: () => call('GET', 'cli-devices'),
     revoke: (id) => call('POST', `cli-devices/${id}/revoke`, {}),
     transcript: (rev) => call('GET', `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ''}`),
   }

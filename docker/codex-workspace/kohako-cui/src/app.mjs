@@ -127,6 +127,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
   /** この端末の登録が無くなった。画面の会話を消し、理由を出して QR へ戻る。書きかけは残す。 */
   function deviceGone(reason = 'この端末の登録は、失効したか、期限が切れました。鍵は消しました。') {
     notice = reason
+    hint = ''
     form = null
     items = []
     rev = undefined
