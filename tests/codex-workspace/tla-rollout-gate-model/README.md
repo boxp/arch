@@ -33,7 +33,7 @@
 - TLA+（ここ）: 実行器・門・Argo CD の割り込み。実行器が記録と合図の間で落ちる、落ちたまま戻らない、落ちて戻るのを繰り返す。
 - Lean: 実行器の 1 回の判断の全部の決まりと、実装への照合。
 - 実装の試験: 応答の読み取り、門への合図、見回りの中の順番、門の台本。
-- 本物の Argo CD v3.6.7: 隔離した kind で 1 度確かめた（boxp/lolice の `docs/project_docs/BOXP-1547/plan.md`）。
+- 本物の Argo CD v3.6.7: 隔離した kind に本番の Application の CRD を当てて確かめた（`docs/project_docs/BOXP-1547/plan.md`）。
 
 モデルの限界:
 
