@@ -79,12 +79,12 @@ describe('登録', () => {
     const s = await setup()
     const is01 = await s.add('IS01')
     expect(s.use(is01)).toBe('ok')
-    expect(is01.expiresAt).toBe(T0 + 30 * DAY)
+    expect(is01.expiresAt).toBe(T0 + 90 * DAY)
     const saved = JSON.stringify(s.store.value)
     expect(saved).toContain(is01.publicKey)
     expect(saved).not.toContain('PRIVATE')
     expect(s.devices.list()).toEqual([
-      { id: is01.id, name: 'IS01', createdAt: T0, usedAt: T0, expiresAt: T0 + 30 * DAY },
+      { id: is01.id, name: 'IS01', createdAt: T0, usedAt: T0, expiresAt: T0 + 90 * DAY },
     ])
   })
   it('同じ鍵でもう一度登録すると、台数も番号も変わらず期限が延びる', async () => {

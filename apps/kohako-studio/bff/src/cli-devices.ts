@@ -46,13 +46,15 @@ export type Checked =
   /** 時刻のずれ・家の再起動・番号の使い回し。正しい端末は now と epoch に合わせて署名し直せる。 */
   | { ok: false; error: 'stale'; now: number; epoch: string }
 
-const until = (d: Device) => Math.min(d.renewedAt + TTL_MS, Math.max(d.renewedAt, d.usedAt ?? 0) + IDLE_MS)
+/** 画面に出す期限。使わないと、これより早く切れる（until）。 */
+const expires = (d: Device) => d.renewedAt + TTL_MS
+const until = (d: Device) => Math.min(expires(d), Math.max(d.renewedAt, d.usedAt ?? 0) + IDLE_MS)
 const view = (d: Device): CliDevice => ({
   id: d.id,
   name: d.name,
   createdAt: d.createdAt,
   ...(d.usedAt === undefined ? {} : { usedAt: d.usedAt }),
-  expiresAt: until(d),
+  expiresAt: expires(d),
 })
 /** 一覧と履歴に出す名前。改行や文字の向きを変える文字は断る。 */
 const readName = (v: unknown) => {

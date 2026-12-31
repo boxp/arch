@@ -214,7 +214,7 @@ it('本人が登録すると、番号・期限・入口の合い鍵が返り、�
   expect(first.status).toBe(201)
   expect(first.body).toMatchObject({ name: 'IS01', access: ACCESS })
   expect(first.body.id).toMatch(/^[0-9a-f]{16}$/)
-  expect(Date.parse(first.body.expiresAt) - Date.now()).toBeGreaterThan(29 * 86_400_000)
+  expect(Math.round((Date.parse(first.body.expiresAt) - Date.now()) / 86_400_000)).toBe(90)
   expect(JSON.stringify(s.saved.value)).not.toContain(ACCESS.secret)
   expect(s.ingested).toHaveLength(1)
   expect(s.ingested[0]).toMatchObject({ title: '端末を登録しました: IS01' })

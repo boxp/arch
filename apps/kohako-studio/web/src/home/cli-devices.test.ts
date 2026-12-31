@@ -15,7 +15,7 @@ const PC = {
   id: 'fedcba9876543210',
   name: 'PC',
   createdAt: '2026-12-27T03:00:00.000Z',
-  expiresAt: '2027-01-26T03:00:00.000Z',
+  expiresAt: '2027-03-27T03:00:00.000Z',
 }
 const html = readFileSync(new URL('../../home.html', import.meta.url), 'utf8')
 const section = /<section id="cli-devices"[\s\S]*?<\/section>/.exec(html)?.[0] ?? ''
@@ -64,7 +64,7 @@ describe('設定の「登録した端末」', () => {
     expect(t.root.hidden).toBe(false)
     expect(t.rows()).toEqual([
       'IS01登録 2026/12/26・最後に使った日 2026/12/31・期限 2027/3/26失効',
-      'PC登録 2026/12/27・まだ使っていません・期限 2027/1/26失効',
+      'PC登録 2026/12/27・まだ使っていません・期限 2027/3/27失効',
     ])
   })
 
