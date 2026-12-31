@@ -1,0 +1,199 @@
+import { type KeyObject, randomBytes, verify } from 'node:crypto'
+import { NONCE_MS, readDeviceKey, SKEW_MS, signedText } from './phone-relay.js'
+import { isRecord } from './untrusted.js'
+
+/**
+ * BOXP-1557: kohako CLI の「登録した端末」の登録簿（家の BFF 側）。
+ * 仕様: Obsidian Projects/is01/kohako-cui-trusted-device.md。並びの性質は
+ * tests/codex-workspace/tla-kohako-cui-model/KohakoCliDevice.tla と同じ順序で守る。
+ * 持つのは公開鍵と名前・時刻だけ。署名の対象と鍵の形はスマホ中継（phone-relay.ts）と同じ。
+ */
+const DAY = 86_400_000
+export const MAX_DEVICES = 5
+/** 登録（延長）からの期限と、使わないと切れるまでの長さ。 */
+export const TTL_MS = 90 * DAY
+export const IDLE_MS = 30 * DAY
+/** 「最後に使った時刻」を保存し直す間隔。 */
+const TOUCH_MS = 3600_000
+
+type Device = {
+  id: string
+  name: string
+  publicKey: string
+  createdAt: number
+  renewedAt: number
+  usedAt?: number
+}
+/** revoking: 断り始めたが、失効をまだ保存できていない。 */
+type Live = Device & { key: KeyObject; revoking?: true }
+export type CliDevice = { id: string; name: string; createdAt: number; usedAt?: number; expiresAt: number }
+type Fail = { status: 400 | 404 | 409 | 503; error: string }
+const fail = (status: Fail['status'], error: string): Fail => ({ status, error })
+
+/** 端末が付ける見出しと、署名の対象。 */
+export type SignedRequest = {
+  id: unknown
+  time: unknown
+  nonce: unknown
+  signature: unknown
+  method: string
+  path: string
+  body: Buffer
+}
+export type Checked =
+  | { ok: true; device: CliDevice }
+  | { ok: false; error: 'device_refused' | 'bad_signature' }
+  /** 時刻のずれ・家の再起動・番号の使い回し。正しい端末は now と epoch に合わせて署名し直せる。 */
+  | { ok: false; error: 'stale'; now: number; epoch: string }
+
+const until = (d: Device) => Math.min(d.renewedAt + TTL_MS, Math.max(d.renewedAt, d.usedAt ?? 0) + IDLE_MS)
+const view = (d: Device): CliDevice => ({
+  id: d.id,
+  name: d.name,
+  createdAt: d.createdAt,
+  ...(d.usedAt === undefined ? {} : { usedAt: d.usedAt }),
+  expiresAt: until(d),
+})
+/** 一覧と履歴に出す名前。改行や文字の向きを変える文字は断る。 */
+const readName = (v: unknown) => {
+  const name = typeof v === 'string' ? v.trim() : ''
+  return name && [...name].length <= 32 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(name) ? name : undefined
+}
+function readSaved(x: unknown): Live[] {
+  const items = isRecord(x) && Array.isArray(x.devices) ? x.devices : []
+  return items.flatMap((d: unknown) => {
+    if (!isRecord(d) || typeof d.id !== 'string' || !/^[0-9a-f]{16}$/.test(d.id)) return []
+    const { id, createdAt, renewedAt, usedAt, publicKey } = d
+    const name = readName(d.name),
+      key = readDeviceKey(publicKey)
+    if (!name || !key || typeof createdAt !== 'number' || typeof renewedAt !== 'number') return []
+    const used = typeof usedAt === 'number' ? { usedAt } : {}
+    return [{ id, name, publicKey: publicKey as string, createdAt, renewedAt, ...used, key }]
+  })
+}
+
+export async function createCliDevices(opts: {
+  store: { load: () => Promise<unknown>; save: (v: { devices: Device[] }) => Promise<void> }
+  now: () => number
+}) {
+  const { store, now } = opts
+  let devices = readSaved(await store.load())
+  /** この起動の印。番号の先頭に付けさせ、再起動より前に署名した要求の送り直しを断る（番号の控えはメモリだけのため）。 */
+  const epoch = randomBytes(8).toString('hex')
+  const nonces = new Map<string, number>()
+  let savedAt = now(),
+    dirty = false
+
+  // 保存は 1 本の列。書く時点の登録簿を書くので、前の控えが後から失効を消すことは無い。
+  let queue: Promise<unknown> = Promise.resolve()
+  const mutate = <T>(fn: () => Promise<T>): Promise<T> => {
+    const result = queue.then(fn)
+    queue = result.catch(() => undefined)
+    return result
+  }
+  const save = async (next = devices) => {
+    dirty = false
+    savedAt = now()
+    try {
+      await store.save({
+        devices: next.filter((d) => !d.revoking).map(({ key: _, revoking: __, ...d }) => ({ ...d })),
+      })
+      return true
+    } catch {
+      dirty = true
+      return false
+    }
+  }
+  const prune = () => {
+    const t = now()
+    devices = devices.filter((d) => t < until(d))
+  }
+  const find = (id: unknown) => devices.find((d) => d.id === id && now() < until(d))
+  const live = (id: unknown) => {
+    const d = find(id)
+    return d?.revoking ? undefined : d
+  }
+
+  return {
+    epoch,
+    list: () => {
+      prune()
+      return devices.map(view)
+    },
+    /** 会話へ入れる直前にも見る（確かめてから入れるまでの間の失効を拾う）。 */
+    active: (id: string) => !!live(id),
+    /** 新しい鍵なら 201、同じ鍵なら期限を延ばして 200。 */
+    register: (x: unknown): Promise<{ status: 200 | 201; device: CliDevice } | Fail> =>
+      mutate(async () => {
+        if (!isRecord(x) || Object.keys(x).some((k) => k !== 'name' && k !== 'publicKey')) return fail(400, 'invalid')
+        const name = readName(x.name),
+          key = readDeviceKey(x.publicKey)
+        if (!name || !key) return fail(400, 'invalid')
+        prune()
+        const t = now()
+        const same = devices.find((d) => d.publicKey === x.publicKey && !d.revoking)
+        if (same) {
+          const before = { name: same.name, renewedAt: same.renewedAt }
+          Object.assign(same, { name, renewedAt: t })
+          if (await save()) return { status: 200, device: view(same) }
+          Object.assign(same, before)
+          return fail(503, 'persist_failed')
+        }
+        if (devices.length >= MAX_DEVICES) return fail(409, 'too_many')
+        const id = randomBytes(8).toString('hex')
+        const added: Live = { id, name, publicKey: x.publicKey as string, createdAt: t, renewedAt: t, key }
+        if (!(await save([...devices, added]))) return fail(503, 'persist_failed')
+        devices.push(added)
+        return { status: 201, device: view(added) }
+      }),
+    /** 先にメモリで断り、保存できてから成功と答える。保存できなければ一覧に残し、押し直せるようにする。 */
+    revoke: async (id: string): Promise<{ status: 200 } | Fail> => {
+      const target = find(id)
+      if (!target) return fail(404, 'not_found')
+      target.revoking = true
+      return mutate(async () => {
+        if (!(await save())) return fail(503, 'persist_failed')
+        devices = devices.filter((d) => d !== target)
+        return { status: 200 }
+      })
+    },
+    /** 端末の要求 1 つを確かめる。通った番号は 2 度使えない。 */
+    check: (r: SignedRequest): Checked => {
+      const d = live(r.id)
+      if (!d) return { ok: false, error: 'device_refused' }
+      const { time, nonce, signature } = r
+      const wellFormed =
+        typeof time === 'string' &&
+        /^[0-9]{1,16}$/.test(time) &&
+        typeof nonce === 'string' &&
+        /^[A-Za-z0-9_.-]{16,80}$/.test(nonce) &&
+        typeof signature === 'string' &&
+        /^[A-Za-z0-9_-]{16,200}$/.test(signature)
+      if (
+        !wellFormed ||
+        !verify(
+          'sha256',
+          Buffer.from(signedText(r.method, r.path, time, nonce, r.body)),
+          d.key,
+          Buffer.from(signature, 'base64url'),
+        )
+      )
+        return { ok: false, error: 'bad_signature' }
+      const t = now()
+      for (const [n, at] of nonces) if (t - at >= NONCE_MS) nonces.delete(n)
+      if (Math.abs(t - Number(time)) > SKEW_MS || !nonce.startsWith(`${epoch}.`) || nonces.has(nonce))
+        return { ok: false, error: 'stale', now: t, epoch }
+      nonces.set(nonce, t)
+      d.usedAt = t
+      dirty = true
+      if (t - savedAt >= TOUCH_MS) void mutate(() => save())
+      return { ok: true, device: view(d) }
+    },
+    /** 書きかけと、まだ保存していない「最後に使った時刻」を書き終える。 */
+    flush: async () => {
+      if (dirty) await mutate(() => save())
+      await queue
+    },
+  }
+}
+export type CliDevices = Awaited<ReturnType<typeof createCliDevices>>

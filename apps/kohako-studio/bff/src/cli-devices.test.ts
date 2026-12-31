@@ -1,0 +1,345 @@
+// BOXP-1557: kohako CLI の「登録した端末」の登録簿。期待値は vault の Projects/is01/kohako-cui-trusted-device.md の
+// 決まりと例、並びの性質は tests/codex-workspace/tla-kohako-cui-model/KohakoCliDevice.tla から取る（実装を読んで写さない）。
+import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
+import { describe, expect, it } from 'vitest'
+import { createCliDevices } from './cli-devices.js'
+import { signedText } from './phone-relay.js'
+
+const DAY = 86_400_000
+const T0 = Date.parse('2027-01-10T00:00:00Z')
+
+function pair(curve = 'prime256v1') {
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: curve })
+  return { privateKey, publicKey: publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') }
+}
+
+/** 保存先。fail の間は書けない。gate を置くと、書き終わりを待たせられる。 */
+function disk() {
+  const d = {
+    value: undefined as unknown,
+    fail: false,
+    gate: undefined as Promise<void> | undefined,
+    load: async () => (d.value === undefined ? undefined : JSON.parse(JSON.stringify(d.value))),
+    save: async (v: unknown) => {
+      const copy = JSON.parse(JSON.stringify(v))
+      await d.gate
+      if (d.fail) throw Error('disk')
+      d.value = copy
+    },
+  }
+  return d
+}
+
+async function setup(store = disk(), clock = { t: T0 }) {
+  const devices = await createCliDevices({ store, now: () => clock.t })
+  const add = async (name: string, key = pair()) => {
+    const r = await devices.register({ name, publicKey: key.publicKey })
+    if (r.status !== 200 && r.status !== 201) throw Error(`register ${r.status}`)
+    return { ...r.device, ...key }
+  }
+  type Signed = {
+    time?: number
+    nonce?: string
+    method?: string
+    path?: string
+    body?: string
+    key?: KeyObject
+    sent?: Partial<{ method: string; path: string; body: string; time: string; nonce: string }>
+  }
+  /** 正しく署名した要求。sent で、署名した後に書き換えた値を渡せる。 */
+  const signed = (d: { id: string; privateKey: KeyObject }, o: Signed = {}) => {
+    const method = o.method ?? 'GET',
+      path = o.path ?? '/kohako/cli-device/api/v1/conversation/transcript?rev=1',
+      body = o.body ?? '',
+      time = String(o.time ?? clock.t),
+      nonce = o.nonce ?? `${devices.epoch}.${randomBytes(16).toString('base64url')}`
+    const signature = sign('sha256', Buffer.from(signedText(method, path, time, nonce, body)), o.key ?? d.privateKey)
+    return {
+      id: d.id,
+      method,
+      path,
+      body: Buffer.from(body),
+      time,
+      nonce,
+      signature: signature.toString('base64url'),
+      ...o.sent,
+      ...(o.sent?.body === undefined ? {} : { body: Buffer.from(o.sent.body) }),
+    }
+  }
+  const use = (d: { id: string; privateKey: KeyObject }, o?: Signed) => {
+    const r = devices.check(signed(d, o))
+    return r.ok ? 'ok' : r.error
+  }
+  return { devices, store, clock, add, signed, use, restart: () => setup(store, clock) }
+}
+
+describe('登録', () => {
+  it('登録した端末の署名は通り、保存するのは公開鍵だけ', async () => {
+    const s = await setup()
+    const is01 = await s.add('IS01')
+    expect(s.use(is01)).toBe('ok')
+    expect(is01.expiresAt).toBe(T0 + 30 * DAY)
+    const saved = JSON.stringify(s.store.value)
+    expect(saved).toContain(is01.publicKey)
+    expect(saved).not.toContain('PRIVATE')
+    expect(s.devices.list()).toEqual([
+      { id: is01.id, name: 'IS01', createdAt: T0, usedAt: T0, expiresAt: T0 + 30 * DAY },
+    ])
+  })
+  it('同じ鍵でもう一度登録すると、台数も番号も変わらず期限が延びる', async () => {
+    const s = await setup()
+    const key = pair()
+    const first = await s.add('IS01', key)
+    s.clock.t += 20 * DAY
+    expect(s.use(first)).toBe('ok')
+    const again = await s.devices.register({ name: 'IS01 居間', publicKey: key.publicKey })
+    expect(again).toMatchObject({ status: 200, device: { id: first.id, name: 'IS01 居間' } })
+    for (let i = 0; i < 4; i++) {
+      s.clock.t += 20 * DAY
+      expect(s.use(first)).toBe('ok')
+    }
+    // 最初の登録からは 100 日、延ばしてからは 80 日。
+    expect(s.devices.list()).toHaveLength(1)
+  })
+  it('5 台まで。期限切れは数えない', async () => {
+    const s = await setup()
+    for (let i = 1; i <= 5; i++) await s.add(`PC${i}`)
+    expect(await s.devices.register({ name: '6 台目', publicKey: pair().publicKey })).toEqual({
+      status: 409,
+      error: 'too_many',
+    })
+    s.clock.t += 31 * DAY
+    expect((await s.devices.register({ name: '6 台目', publicKey: pair().publicKey })).status).toBe(201)
+    expect(s.devices.list().map((d) => d.name)).toEqual(['6 台目'])
+  })
+  it.each([
+    ['名前が空', { name: '  ' }],
+    ['名前が 33 文字', { name: 'あ'.repeat(33) }],
+    ['名前に改行', { name: 'IS\n01' }],
+    ['名前に表示を乱す文字', { name: 'IS\u202e01' }],
+    ['名前が無い', { name: undefined }],
+    ['鍵が P-256 でない', { publicKey: pair('secp384r1').publicKey }],
+    ['鍵が壊れている', { publicKey: 'A'.repeat(80) }],
+    ['余計な項目', { admin: true }],
+  ])('%s登録は断る', async (_, over) => {
+    const s = await setup()
+    const r = await s.devices.register({ name: 'IS01', publicKey: pair().publicKey, ...over })
+    expect(r).toEqual({ status: 400, error: 'invalid' })
+    expect(s.devices.list()).toEqual([])
+  })
+  it('保存できなければ登録しない', async () => {
+    const s = await setup()
+    s.store.fail = true
+    const r = await s.devices.register({ name: 'IS01', publicKey: pair().publicKey })
+    expect(r).toEqual({ status: 503, error: 'persist_failed' })
+    expect(s.devices.list()).toEqual([])
+  })
+})
+
+describe('署名の確認', () => {
+  it.each([
+    ['方法', { method: 'POST' }],
+    ['場所', { path: '/kohako/cli-device/api/v1/board' }],
+    ['問い合わせの値', { path: '/kohako/cli-device/api/v1/conversation/transcript?rev=2' }],
+    ['本文', { body: '{"text":"別の文"}' }],
+    ['時刻', { time: String(T0 + 1000) }],
+  ])('署名の後に%sを変えると断る', async (_, sent) => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    expect(s.use(d, { sent })).toBe('bad_signature')
+    expect(s.use(d)).toBe('ok')
+  })
+  it('別の端末の鍵では、番号を知っていても通らない', async () => {
+    const s = await setup()
+    const a = await s.add('IS01'),
+      b = await s.add('PC')
+    expect(s.use(a, { key: b.privateKey })).toBe('bad_signature')
+  })
+  it('時刻の差は 60 秒まで。外れたら家の時刻と起動の印を返す', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    expect(s.use(d, { time: T0 - 60_000 })).toBe('ok')
+    expect(s.use(d, { time: T0 + 60_000 })).toBe('ok')
+    expect(s.use(d, { time: T0 - 60_001 })).toBe('stale')
+    expect(s.devices.check(s.signed(d, { time: T0 + 60_001 }))).toEqual({
+      ok: false,
+      error: 'stale',
+      now: T0,
+      epoch: s.devices.epoch,
+    })
+  })
+  it('同じ要求の写しは断る。家を再起動しても、端末の時計が進んでいても断る', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    const once = s.signed(d, { time: T0 + 50_000 })
+    expect(s.devices.check(once).ok).toBe(true)
+    expect(s.devices.check(once)).toMatchObject({ error: 'stale' })
+    const t = await s.restart()
+    expect(t.devices.check(once)).toMatchObject({ error: 'stale' })
+    expect(t.use(d)).toBe('ok')
+  })
+  it('壊れた見出しは断る', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    const good = s.signed(d)
+    for (const bad of [
+      { id: undefined },
+      { time: undefined },
+      { time: '1e3' },
+      { nonce: 'short' },
+      { nonce: undefined },
+      { signature: undefined },
+      { signature: '' },
+      { signature: ['a', 'b'] },
+    ])
+      expect(s.devices.check({ ...good, ...bad } as never).ok).toBe(false)
+    expect(s.devices.check(good).ok).toBe(true)
+  })
+})
+
+describe('失効と期限', () => {
+  it('1 台だけ失効し、家を再起動しても戻らない。ほかの端末は変わらない', async () => {
+    const s = await setup()
+    const is01 = await s.add('IS01'),
+      pc = await s.add('PC')
+    expect(await s.devices.revoke(is01.id)).toEqual({ status: 200 })
+    expect([s.use(is01), s.use(pc)]).toEqual(['device_refused', 'ok'])
+    expect(s.devices.active(is01.id)).toBe(false)
+    expect(await s.devices.revoke(is01.id)).toEqual({ status: 404, error: 'not_found' })
+    const t = await s.restart()
+    expect([t.use(is01), t.use(pc)]).toEqual(['device_refused', 'ok'])
+  })
+  it('失効を保存できない時は、断り始めるが成功とは答えず、一覧に残して押し直せる', async () => {
+    const s = await setup()
+    const is01 = await s.add('IS01'),
+      pc = await s.add('PC')
+    s.store.fail = true
+    expect(await s.devices.revoke(is01.id)).toEqual({ status: 503, error: 'persist_failed' })
+    expect([s.use(is01), s.use(pc)]).toEqual(['device_refused', 'ok'])
+    expect(s.devices.list().map((d) => d.name)).toEqual(['IS01', 'PC'])
+    s.store.fail = false
+    expect(await s.devices.revoke(is01.id)).toEqual({ status: 200 })
+    expect((await s.restart()).devices.list().map((d) => d.name)).toEqual(['PC'])
+  })
+  it('保存の途中で失効しても、前の控えが後から書かれて戻ることは無い', async () => {
+    const s = await setup()
+    const is01 = await s.add('IS01')
+    s.clock.t += DAY
+    let open = () => {}
+    s.store.gate = new Promise<void>((r) => {
+      open = r
+    })
+    expect(s.use(is01)).toBe('ok') // 最後に使った時刻の保存が始まる
+    const revoked = s.devices.revoke(is01.id)
+    expect(s.use(is01)).toBe('device_refused')
+    open()
+    expect(await revoked).toEqual({ status: 200 })
+    await s.devices.flush()
+    expect((await s.restart()).devices.list()).toEqual([])
+  })
+  it('30 日使わないと切れる。使うと延び、使った時刻は家の再起動でも残る', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    s.clock.t += 30 * DAY - 1
+    expect(s.use(d)).toBe('ok')
+    await s.devices.flush()
+    const t = await s.restart()
+    t.clock.t += 30 * DAY - 1
+    expect(t.use(d)).toBe('ok')
+    t.clock.t += 30 * DAY
+    expect(t.use(d)).toBe('device_refused')
+    expect(t.devices.active(d.id)).toBe(false)
+    expect(t.devices.list()).toEqual([])
+  })
+  it('使い続けても、登録から 90 日で切れる', async () => {
+    const s = await setup()
+    const d = await s.add('IS01')
+    for (let i = 0; i < 8; i++) {
+      s.clock.t += 10 * DAY
+      expect(s.use(d)).toBe('ok')
+    }
+    expect(s.devices.list()[0].expiresAt).toBe(T0 + 90 * DAY)
+    s.clock.t = T0 + 90 * DAY - 1
+    expect(s.use(d)).toBe('ok')
+    s.clock.t = T0 + 90 * DAY
+    expect(s.use(d)).toBe('device_refused')
+  })
+  it('失効した鍵で登録し直しても、前の番号は使えないまま', async () => {
+    const s = await setup()
+    const key = pair()
+    const old = await s.add('IS01', key)
+    await s.devices.revoke(old.id)
+    const next = await s.add('IS01', key)
+    expect(next.id).not.toBe(old.id)
+    expect([s.use(old), s.use(next)]).toEqual(['device_refused', 'ok'])
+  })
+  it('登録簿が読めない形なら、誰も登録されていない所から始める', async () => {
+    for (const value of [null, [], { devices: 'x' }, { devices: [{ id: 'a' }, null] }]) {
+      const store = disk()
+      store.value = value
+      const s = await setup(store)
+      expect(s.devices.list()).toEqual([])
+      expect((await s.devices.register({ name: 'IS01', publicKey: pair().publicKey })).status).toBe(201)
+    }
+  })
+})
+
+/** 決まりだけから作った手本。モデルの NoneAfterRevoke・NoRevival・OthersKept・NoReplay を並びごとに確かめる。 */
+it('登録・使用・失効・再起動・保存の失敗を混ぜても、決まりどおりに通すか断る（乱数 300 通り）', async () => {
+  let seed = 1557
+  const rnd = (n: number) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return Math.floor((seed / 2147483648) * n)
+  }
+  const keys = Array.from({ length: 3 }, () => pair())
+  for (let round = 0; round < 300; round++) {
+    let s = await setup()
+    type Known = { id: string; privateKey: KeyObject; until: number; idle: number; state: 'on' | 'off' | 'unsaved' }
+    const known: Known[] = []
+    const sent: ReturnType<typeof s.signed>[] = []
+    const live = (d: Known) => d.state === 'on' && s.clock.t < d.until && s.clock.t < d.idle
+    for (let step = 0; step < 14; step++) {
+      const op = rnd(8),
+        d = known[rnd(known.length || 1)]
+      if (op === 0) {
+        const key = keys[rnd(3)]
+        const old = known.find((x) => x.privateKey === key.privateKey && live(x))
+        const added = await s.add('端末', key)
+        if (old) expect(added.id).toBe(old.id)
+        const next = {
+          id: added.id,
+          privateKey: key.privateKey,
+          until: s.clock.t + 90 * DAY,
+          idle: s.clock.t + 30 * DAY,
+          state: 'on' as const,
+        }
+        if (old) Object.assign(old, next)
+        else known.push(next)
+      } else if (op === 1 && d) {
+        s.store.fail = rnd(3) === 0
+        const listed = live(d) || (d.state === 'unsaved' && s.clock.t < d.until && s.clock.t < d.idle)
+        const r = await s.devices.revoke(d.id)
+        expect(r.status).toBe(!listed ? 404 : s.store.fail ? 503 : 200)
+        if (listed) d.state = s.store.fail ? 'unsaved' : 'off'
+        s.store.fail = false
+      } else if (op === 2) {
+        await s.devices.flush()
+        s = await s.restart()
+        // 保存できなかった失効は、再起動で戻りうる（本人には「失効できませんでした」と出ている）。その後に別の保存が
+        // 成っていれば戻らない。
+        const back = new Set(s.devices.list().map((x) => x.id))
+        for (const x of known) if (x.state === 'unsaved') x.state = back.has(x.id) ? 'on' : 'off'
+      } else if (op === 3) s.clock.t += rnd(20) * DAY
+      else if (op === 4 && sent.length) expect(s.devices.check(sent[rnd(sent.length)]).ok).toBe(false)
+      else if (d) {
+        const request = s.signed(d)
+        const want = live(d)
+        expect(s.devices.check(request).ok).toBe(want)
+        expect(s.devices.active(d.id)).toBe(want)
+        if (want) d.idle = s.clock.t + 30 * DAY
+        sent.push(request)
+      }
+    }
+    await s.devices.flush()
+  }
+})

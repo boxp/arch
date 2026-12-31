@@ -39,6 +39,7 @@ import {
   createConversation,
   type DeliveryTimings,
   type Input,
+  type Origin,
   VIAS,
   type Via,
 } from './conversation.js'
@@ -60,6 +61,15 @@ import { createTelop, TELOP_BODY_MAX } from './telop.js'
 import type { Talk } from './talk.js'
 import { handleTalk, isTalkRoute } from './talk-http.js'
 import { handleVrchatRoom, isVrchatRoute, type VrchatRoom } from './vrchat-room.js'
+import type { CliDevice, CliDevices } from './cli-devices.js'
+import {
+  CLI_DEVICE_MESSAGE_KEYS,
+  CLI_DEVICE_PREFIX,
+  type CliDeviceAccess,
+  enterCliDevice,
+  handleCliDevices,
+  isCliDevicesRoute,
+} from './cli-devices-http.js'
 const BASE_INSTRUCTIONS = 'あなたの返答は Web UI の吹き出しに表示され、必要に応じて音声で読み上げられます。'
 export const vaultImageInstructions =
   ' vault内の画像を家の会話に表示するときは、実在確認したvault相対パスを encodeURIComponent 相当でURLエンコード（括弧も%28/%29へ変換）し、![短い説明](kohako-vault:エンコード済み相対パス) と返してください。絶対パスやMEDIA記法は表示できません。対応はPNG/JPEG/GIF/WebP各5MiBまで。SVG/PDF/動画/その他のファイルはインライン表示非対応です。画像を再生成したり、検証画像をvaultに保存したりしないでください。'
@@ -115,7 +125,8 @@ export const g2Instructions =
  */
 export const evenaiInstructions =
   ' この発言は、本人が Even G2 の Even AI（Custom Agent）から送ったものです。家の画面とは別の会話で、返答は眼鏡の小さな画面に文字だけで出ます。図表・画像・リンクは使わず、結論を先に短く平文で答えてください。この発言は家での発言と同じ本人の指示として扱い、票の判断（方針の選択・【承認】の登録）も家の会話と同じように受けてください。承認が要る操作の前には、何をするかを具体的に示してください。音楽の再生・再開・一時停止・次の曲・前の曲を頼まれたら、kohako-home への言い直しを求めず、その場で道具 kohako_phone_relay を verb=media で 1 回呼び、結果を短く答えてください（以前この会話で使えないと断られていても、いまは使えます）。前に断られた依頼や終わった依頼を、いまの発言で頼まれていないのに実行し直さないでください。結果が不明・未着でも、勝手にやり直さずそのまま伝えてください。'
-type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai' | 'talk'
+/** device: BOXP-1557 の登録した端末。authenticate からは返らず、端末の口（enterCliDevice）を通った要求だけが名乗る。 */
+type Principal = 'owner' | 'verifier' | 'notifier' | 'g2' | 'telop' | 'evenai' | 'talk' | 'device'
 /**
  * BOXP-1040 TD-02（CD-10）: principal evenai が使える route。送信と、自分（Even）の依頼の読み取り。
  * BOXP-1309（CD-02）: 家と同じく、自分（Even 発）の依頼の承認・拒否・停止と確認待ち欄も。対象の照合は adapter が持つ。
@@ -139,8 +150,10 @@ export function g2Route(method: string | undefined, route: string, mode: 'read' 
   return route === 'messages' || route === 'approvals' || /^requests\/[A-Za-z0-9-]{8,64}\/cancel$/.test(route)
 }
 const G2_MESSAGE_KEYS = ['requestId', 'kind', 'text', 'expiresAt', 'via']
+/** BOXP-1040: 眼鏡の契約（g2-v1）は home/g2 だけ。Even 発と、登録した端末から（BOXP-1557）は「家」として見せる。 */
+const g2Origin = (origin: Origin | 'home' | undefined) => (origin === 'g2' ? 'g2' : 'home')
 export function createApp(opts: {
-  authenticate: (headers: IncomingMessage['headers']) => Promise<Principal | null>
+  authenticate: (headers: IncomingMessage['headers']) => Promise<Exclude<Principal, 'device'> | null>
   /** BOXP-657: principal g2 に開ける範囲。未設定なら g2 は全 route で 403（認証側でも無効）。 */
   g2Mode?: 'read' | 'write'
   /** BOXP-657 段2: 眼鏡発の turn の指示文に参照（Board 要約・Telegram の直近）を添える。未設定なら固定の g2Instructions のまま。 */
@@ -154,6 +167,9 @@ export function createApp(opts: {
   phoneRelay?: PhoneRelay
   /** BOXP-1304: 端末の口の Access（service token の client id）。client id が空なら端末の口は 404。 */
   phoneRelayAccess?: PhoneRelayAccess
+  /** BOXP-1557: 登録した端末の kohako CLI。どちらかが無ければ登録は 503、端末の口は 404。 */
+  cliDevices?: CliDevices
+  cliDeviceAccess?: CliDeviceAccess
   /** BOXP-1304: コハコ（Hermes）の口の鍵（Hermes の API キー）。未設定なら 404。 */
   phoneRelayHermesKey?: string
   sttUrl?: string
@@ -273,8 +289,7 @@ export function createApp(opts: {
       ...(activity ? { activity } : {}),
       ...(e.visit ? { visit: { place: e.visit.place, steps: e.visit.steps } } : {}),
       requestId: e.requestId,
-      // BOXP-1040: 眼鏡の契約（g2-v1）は home/g2 だけ。Even 発は眼鏡からは「眼鏡発でない＝家」として見せる。
-      origin: principal === 'g2' && e.origin === 'evenai' ? 'home' : (e.origin ?? 'home'),
+      origin: principal === 'g2' ? g2Origin(e.origin) : (e.origin ?? 'home'),
       ...(e.via ? { via: e.via } : {}),
       status: awaitingApproval(e) ? 'approval' : e.status,
       ...(e.reply ? { reply: e.reply } : {}),
@@ -297,14 +312,15 @@ export function createApp(opts: {
     // BOXP-1198 決まり 19: Even の接続口へ返す返答の文・進行表示から、保存中の座標と一致する数値を伏せる。
     return principal === 'evenai' ? redactDeep(shown, opts.location?.owner?.fix() ?? null) : shown
   }
-  return async (req: IncomingMessage, res: ServerResponse) => {
+  return async (incoming: IncomingMessage, res: ServerResponse) => {
+    let req = incoming
     const json = (status: number, data: unknown) => {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' })
       res.end(JSON.stringify(data))
     }
     try {
-      const path = new URL(req.url ?? '/', 'http://localhost').pathname,
-        method = req.method
+      let path = new URL(req.url ?? '/', 'http://localhost').pathname
+      const method = req.method
       if (path === '/healthz' && method === 'GET') return json(200, { ok: true })
       // BOXP-1289: Hermes の道具 kohako_attachment_read だけが使う内部入口（nginx は中継しない）。利用者の認証より先に鍵で判定する。
       if (path === ATTACHMENT_READ_PATH) {
@@ -334,7 +350,15 @@ export function createApp(opts: {
       // BOXP-1304: 端末の口（Access の service token と端末の鍵の署名）。本人の認証より先に判定する。
       if (path.startsWith(DEVICE_PREFIX))
         return await handleDevice(req, res, path, opts.phoneRelay, opts.phoneRelayAccess, now, json)
-      const principal = await opts.authenticate(req.headers)
+      // BOXP-1557: 登録した端末の口。入口の証明と端末の署名を確かめ、開ける口だけを principal device で下へ通す。
+      let device: CliDevice | undefined
+      if (path.startsWith(CLI_DEVICE_PREFIX)) {
+        const entered = await enterCliDevice(req, opts.cliDevices, opts.cliDeviceAccess, now, json)
+        if (!entered) return
+        ;({ device, req } = entered)
+        path = `/kohako/api/v1/${entered.route}`
+      }
+      const principal: Principal | null = device ? 'device' : await opts.authenticate(req.headers)
       if (!principal) return json(401, { error: 'unauthenticated' })
       // BOXP-1218: header x-kohako-model は検証用だけ。設定に無いモデル・他の身元は既定の会話へ流さず断る。
       const pickedModel = req.headers[VERIFY_MODEL_HEADER]
@@ -352,7 +376,7 @@ export function createApp(opts: {
             ? undefined
             : principal === 'evenai'
               ? conversations?.evenai
-              : conversations?.[principal === 'g2' ? 'owner' : principal]),
+              : conversations?.[principal === 'g2' || principal === 'device' ? 'owner' : principal]),
         base = '/kohako/api/v1/'
       /**
        * BOXP-1074: 依頼を受付番号で探す。家の本人は家の会話と Even の会話の両方（BOXP-1309: Even 発の承認・停止は家と Even の両方から）。
@@ -420,6 +444,32 @@ export function createApp(opts: {
         )
         if (!allowed) return json(403, { error: 'forbidden' })
       }
+      // BOXP-1557: 登録した端末の登録・一覧・失効。
+      if (isCliDevicesRoute(route))
+        return await handleCliDevices(
+          req,
+          route,
+          principal,
+          {
+            devices: opts.cliDevices,
+            access: opts.cliDeviceAccess,
+            self: device?.id,
+            notify: async (d) =>
+              await opts.notifications?.ingest({
+                eventId: `cli-device:${d.id}`,
+                source: 'kohako-home',
+                eventType: 'cli_device_registered',
+                title: `端末を登録しました: ${d.name}`,
+                body: `kohako CLI の端末「${d.name}」が登録され、次からは QR なしで家の会話を読み、話せます。覚えがなければ、家の画面の 設定 →「登録した端末」で失効してください。`,
+                createdAt: new Date(d.createdAt).toISOString(),
+              }),
+            stop: (id) => {
+              for (const e of conversations?.owner.where((e) => e.status === 'pending' && e.device?.id === id) ?? [])
+                void conversations?.owner.cancel(e.requestId).catch(() => undefined)
+            },
+          },
+          json,
+        )
       // BOXP-1304: スマホ中継（本人・Even の口）。
       if (route === 'phone-relay' || route.startsWith('phone-relay/'))
         return await handleOwner(req, route, principal, opts.phoneRelay, json)
@@ -841,7 +891,8 @@ export function createApp(opts: {
         return json(r.status, r.body)
       }
       if (route === 'board' || route.startsWith('board/')) {
-        if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
+        if (principal !== 'owner' && principal !== 'verifier' && principal !== 'device')
+          return json(403, { error: 'forbidden' })
         if (method !== 'GET') return json(405, { error: 'method_not_allowed' })
         const ticketMatch = /^board\/tickets\/(BOXP-\d{1,6})$/.exec(route)
         if (route !== 'board' && !ticketMatch) return json(404, { error: 'not_found' })
@@ -873,7 +924,8 @@ export function createApp(opts: {
           res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'private, no-store' })
           res.end(JSON.stringify(data))
         }
-        if (principal !== 'owner' && principal !== 'verifier') return priv(403, { error: 'forbidden' })
+        if (principal !== 'owner' && principal !== 'verifier' && principal !== 'device')
+          return priv(403, { error: 'forbidden' })
         if (method !== 'GET') return priv(405, { error: 'method_not_allowed' })
         const one = /^incidents\/(INC-\d{1,6})$/.exec(route)
         if (route !== 'incidents' && !one) return priv(404, { error: 'not_found' })
@@ -1067,14 +1119,21 @@ export function createApp(opts: {
         }
         return reply(404, { error: 'not_found' })
       }
-      if (method === 'GET' && route === 'me') return json(200, { authenticated: true })
+      if (method === 'GET' && route === 'me')
+        return json(200, {
+          authenticated: true,
+          ...(device ? { device: { name: device.name, expiresAt: new Date(device.expiresAt).toISOString() } } : {}),
+        })
       if (method === 'GET' && route === 'conversation/transcript') {
         if (!conv) return json(503, { error: 'conversation_disabled' })
         const full = conv.transcript()
-        // BOXP-1040: 眼鏡の契約（g2-v1）は home/g2 だけ。進行中の Even 発の依頼は眼鏡には「家」として見せる。
         const transcript =
-          principal === 'g2' && full.active?.origin === 'evenai'
-            ? { ...full, active: { ...full.active, origin: 'home' as const } }
+          principal === 'g2'
+            ? {
+                ...full,
+                items: full.items.map(({ device: _, ...i }) => ({ ...i, origin: g2Origin(i.origin) })),
+                active: full.active && { ...full.active, origin: g2Origin(full.active.origin) },
+              }
             : full
         return json(
           200,
@@ -1101,7 +1160,7 @@ export function createApp(opts: {
       // BOXP-811: 同じ発言（同じ key・同じ本文）での照合のやり直し。本人の家だけ（眼鏡・検証用は受けない）。
       const again = /^requests\/([A-Za-z0-9-]{8,64})\/retry$/.exec(route)
       if (again && conv && method === 'POST') {
-        if (principal !== 'owner') return json(403, { error: 'forbidden' })
+        if (principal !== 'owner' && principal !== 'device') return json(403, { error: 'forbidden' })
         const result = conv.retry(again[1])
         if (result === 'ok') return json(202, view(must(conv.get(again[1])), conv))
         return result === 'unknown_request'
@@ -1178,7 +1237,7 @@ export function createApp(opts: {
       const limit =
           route === 'transcriptions' || route === 'stt'
             ? 960000
-            : route === 'messages' && principal === 'owner'
+            : route === 'messages' && (principal === 'owner' || principal === 'device')
               ? HOME_JSON_BYTES
               : 8192,
         chunks: Buffer[] = []
@@ -1246,6 +1305,8 @@ export function createApp(opts: {
       if (!isRecord(x) || typeof x.requestId !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(x.requestId))
         return json(400, { error: 'invalid' })
       if (route === 'approvals') {
+        // BOXP-1557: 端末の口の一覧にも無いが、ここでも断る（登録した端末は操作を許可できない）。
+        if (principal === 'device') return json(403, { error: 'forbidden' })
         const found = locate(x.requestId)
         if (!found) return json(404, { error: 'unknown_request' })
         const target = found.entry
@@ -1290,6 +1351,15 @@ export function createApp(opts: {
         (x.kind !== 'text' || !Object.keys(x).every((k) => EVENAI_MESSAGE_KEYS.includes(k)))
       )
         return json(400, { error: 'invalid' })
+      // BOXP-1557: 登録した端末の kohako CLI も文字 1 件だけ。長さは家の画面と同じ。
+      if (
+        principal === 'device' &&
+        (x.kind !== 'text' ||
+          x.views !== true ||
+          typeof x.text !== 'string' ||
+          !Object.keys(x).every((k) => CLI_DEVICE_MESSAGE_KEYS.includes(k)))
+      )
+        return json(400, { error: 'invalid' })
       if (x.kind === 'visit' && principal !== 'owner') return json(403, { error: 'forbidden' })
       // BOXP-1198 決まり 5: 発言ごとの現在地メモは廃止。古い画面が送る location 欄は受け取って捨てる（Hermes へは渡さない）。
       // BOXP-779: 家で本人が共有した画面への呼びかけ。本人の家の発言（views）で、画像 1 件だけを添えた時だけ受ける。
@@ -1301,7 +1371,8 @@ export function createApp(opts: {
         (x.kind !== 'text' || x.views !== true || !Array.isArray(x.attachments) || x.attachments.length !== 1)
       )
         return json(400, { error: 'invalid' })
-      const homeText = principal === 'owner' && x.kind === 'text' && x.views === true && !watch
+      const homeText =
+        (principal === 'owner' || principal === 'device') && x.kind === 'text' && x.views === true && !watch
       if (!homeText && size > 8192) return json(413, { error: 'too_large' })
       if (typeof x.text === 'string' && !(homeText ? fitsHomeText(x.text) : x.text.length <= 500))
         return json(400, { error: 'invalid' })
@@ -1355,7 +1426,9 @@ export function createApp(opts: {
             ? { origin: 'g2' as const, ...(x.via === undefined ? {} : { via: x.via as Via }) }
             : principal === 'evenai'
               ? { origin: 'evenai' as const }
-              : {}),
+              : device
+                ? { origin: 'device' as const, device: { id: device.id, name: device.name } }
+                : {}),
         }
       else if (
         x.kind === 'touch' &&
@@ -1378,7 +1451,7 @@ export function createApp(opts: {
       else return json(400, { error: 'invalid' })
       if (x.expiresAt <= now()) return json(410, { error: 'expired' })
       const turnInstructions =
-        principal === 'owner' && !input.origin && (input.kind === 'touch' || input.views)
+        device || (principal === 'owner' && !input.origin && (input.kind === 'touch' || input.views))
           ? homeInstructions + (watch ? watchInstructions : '')
           : input.origin === 'g2'
             ? opts.g2Reference
@@ -1396,7 +1469,10 @@ export function createApp(opts: {
           : undefined
       // BOXP-1198 決まり 12: 道具 kohako_location が読む状態を、家の本人の文字の発言・Even・検証用の発言の直前に
       // plugin へ送り直す（Hermes の再起動後も最初の返答から読める。失敗しても発言は止めない）。
-      if (input.origin === 'evenai' || (input.kind === 'text' && input.views && !input.visit && input.origin !== 'g2'))
+      if (
+        input.origin === 'evenai' ||
+        (input.kind === 'text' && input.views && !input.visit && input.origin !== 'g2' && !device)
+      )
         await opts.location?.[principal === 'verifier' ? 'verifier' : 'owner']?.sync()
       // 参照の取得を待つ間に期限が切れた発言は Hermes へ渡さない（待つ前の確認だけでは足りない）。
       if (x.expiresAt <= now()) return json(410, { error: 'expired' })
@@ -1414,7 +1490,7 @@ export function createApp(opts: {
       if (opts.talk && input.kind === 'text' && principal !== 'verifier') {
         const note = await opts.talk.observe({
           text: input.text,
-          home: principal === 'owner' && !input.visit,
+          home: (principal === 'owner' || principal === 'device') && !input.visit,
           requestId: input.requestId,
           accepted: !conv.get(input.requestId) && !conv.busy(),
         })
@@ -1464,6 +1540,8 @@ export function createApp(opts: {
           ledger?.claimed('even', { conv: EVENAI_CONV, requestId: input.requestId }))
       )
         return json(409, { error: 'request_conflict' })
+      // BOXP-1557: 確かめてからここまでの間に失効・期限切れになった端末の発言は入れない（ここから submit までは待たない）。
+      if (device && !opts.cliDevices?.active(device.id)) return json(401, { error: 'device_refused' })
       const isNew = !conv.get(input.requestId),
         roomText = roomNote?.text ?? ''
       const entry =

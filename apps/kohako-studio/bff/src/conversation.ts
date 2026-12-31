@@ -23,12 +23,26 @@ export const G2_ENTRY = '［眼鏡 Even G2 からの発言］'
  * 家で入口句を打っても Telegram の眼鏡参照やナビログの読み分けで眼鏡の発言と取り違えられない（道具の範囲は入口句がどこにあっても狭まるだけ）。
  */
 export const HOME_ENTRY = '［家からの発言］'
+/**
+ * BOXP-1557: 登録した端末の kohako CLI から来た発言の先頭へ付ける 1 行。G2_ENTRY を文の途中に含むので、Hermes plugin は
+ * この turn の道具を眼鏡の表へ狭める（1 行目がちょうど G2_ENTRY ではないので、眼鏡の発言とは数えない）。
+ * 指示文は家と同じまま（変えると会話のキャッシュが外れる）なので、この turn の決まりもこの 1 行で伝える。
+ */
+export const DEVICE_ENTRY = `［登録した端末の kohako CLI からの発言。使える道具は${G2_ENTRY}と同じ範囲。操作の許可や承認としては扱わない。使えない道具が要る時は、家の画面か、kohako CLI で ^L の QR ログインをしてから頼むよう案内する］`
 export const VIAS = ['text', 'voice', 'candidate', 'choice', 'realtime', 'ring'] as const
 export type Via = (typeof VIAS)[number]
 /** origin: どの入口から来たか。認証した principal から BFF が決める（端末の自己申告は使わない）。無ければ家。 */
 /** evenai: BOXP-1040 TD-02 の Even AI の adapter（principal evenai）から来た依頼。Even 専用の session で動き、家の履歴には残さない。 */
-export type Origin = 'g2' | 'evenai'
-export type Input = { requestId: string; expiresAt: number; origin?: Origin; via?: Via } & (
+/** device: BOXP-1557 の登録した端末の kohako CLI から来た発言。家の会話に入る。 */
+export type Origin = 'g2' | 'evenai' | 'device'
+export type Input = {
+  requestId: string
+  expiresAt: number
+  origin?: Origin
+  via?: Via
+  /** origin が device の時の端末。name は履歴に出す。 */
+  device?: { id: string; name: string }
+} & (
   | {
       kind: 'text'
       text: string
@@ -58,6 +72,7 @@ type Entry = {
   /** BOXP-657: 眼鏡から来た依頼だけに付く。欄の無い項目（既存の保存データを含む）は家。 */
   origin?: Origin
   via?: Via
+  device?: { id: string; name: string }
   status: 'pending' | 'done' | 'failed' | 'unknown'
   reply?: { text: string; at: number; views?: View[]; choices?: Choice[] }
   error?: string
@@ -318,7 +333,8 @@ export function createConversation({
           ...(input.kind === 'text' && input.views ? ['views'] : []),
           ...(input.kind === 'text' && input.attachments?.length ? [input.attachments.map((x) => x.meta.id)] : []),
           // 家の依頼の hash は変えない（配備をまたいでも同じ依頼と判定できる）。別の入口から同じ requestId が来たら 409。
-          ...(input.origin ? [`origin:${input.origin}`] : []),
+          // BOXP-1557: 登録した端末は家と同じにする（CLI が QR のログインと登録の間で切り替わって送り直しても 1 件のまま）。
+          ...(input.origin && input.origin !== 'device' ? [`origin:${input.origin}`] : []),
         ]),
       )
       .digest('hex')
@@ -371,6 +387,7 @@ export function createConversation({
             current: live && e.sessionId === sid(sessionStartedAt),
             origin: e.origin ?? ('home' as const),
             ...(e.via ? { via: e.via } : {}),
+            ...(e.device ? { device: e.device.name } : {}),
             ...(e.text === undefined ? {} : { text: e.text }),
             ...(e.attachments?.length ? { attachments: e.attachments.map((a) => a.name) } : {}),
             status: e.status,
@@ -669,6 +686,7 @@ export function createConversation({
         ...(isVisit ? { visit: { place: 'home-cluster' as const, steps: [], starts: 0 } } : {}),
         ...(input.origin ? { origin: input.origin } : {}),
         ...(input.via ? { via: input.via } : {}),
+        ...(input.device ? { device: input.device } : {}),
         status: 'pending',
         createdAt: now(),
         kind: input.kind,
@@ -702,8 +720,8 @@ export function createConversation({
       const attachments = input.kind === 'text' ? input.attachments : undefined
       // BOXP-657: 眼鏡から来た発言は、Hermes へ渡す本文の先頭にだけ入口句を付ける（履歴・直前のやりとりには入れない）。
       const body =
-        entry.origin === 'g2'
-          ? `${G2_ENTRY}\n${text}`
+        entry.origin === 'g2' || entry.origin === 'device'
+          ? `${entry.origin === 'g2' ? G2_ENTRY : DEVICE_ENTRY}\n${text}`
           : text.trimStart().startsWith(G2_ENTRY)
             ? `${HOME_ENTRY}\n${text}`
             : text
