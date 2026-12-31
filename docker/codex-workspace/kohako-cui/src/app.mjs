@@ -105,8 +105,8 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
   }
 
   /** 本人のログインを始める（検証用では無い）。通ったら履歴を読み、送りかけの発言も sender が同じ番号で送り直す。 */
-  const signIn = () =>
-    void access?.start().then((ok) => {
+  const signIn = (how) =>
+    void access?.start(how).then((ok) => {
       if (ok) {
         login = false
         notice = ''
@@ -149,7 +149,8 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     sender.forget()
     board.forget()
     speech?.stop()
-    if (!signingIn()) signIn()
+    // ブラウザに本人のログインが残っていると、開くだけで通り、誰も操作しないまま登録より広い権限で入り直してしまう。
+    if (!signingIn()) signIn({ browser: false })
   }
   const keyLeft = (path) => `鍵のファイルを消せませんでした。手で消してください: ${sanitize(path)}`
   function openForm() {
@@ -205,7 +206,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     else if (device.ready)
       for (const c of text ?? '') {
         if (form.busy) break
-        if (c === 'x') twice('unenroll', 'もう一度 x で、この端末の登録を消します。', unenroll)
+        if (c === 'x') twice(`unenroll ${device.id}`, 'もう一度 x で、この端末の登録を消します。', unenroll)
         else confirm = null
       }
     else if (text) typing(form.name, text.replaceAll('\n', ''))
@@ -218,6 +219,11 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     if (now() < guardUntil) {
       guardUntil = now() + COMMIT_GUARD_MS
       hint = '確定の直後なので送っていません。もう一度 Enter で送信。'
+      return
+    }
+    // 登録した端末は、家とつながる前から書ける。時計のずれを知る前に送ると、発言の期限を誤る。
+    if (device?.ready && !access.valid && !api.heard) {
+      hint = '家とまだつながっていないので、まだ送っていません。つながったら、もう一度 Enter。'
       return
     }
     if (sender.busy) {

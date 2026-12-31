@@ -162,6 +162,9 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     get ready() {
       return !!saved
     },
+    get id() {
+      return saved?.id
+    },
     get name() {
       return saved?.name
     },

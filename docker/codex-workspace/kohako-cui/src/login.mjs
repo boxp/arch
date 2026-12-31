@@ -38,7 +38,7 @@ export function createLogin({ origin = ORIGIN, store = STORE, timeoutMs = 20_000
   }
 
   /** 通ったら null。通らなければ理由（timeout / unreadable / other-app / expired）。 */
-  async function login(signal) {
+  async function login(signal, browser) {
     const deadline = now() + WAIT_MS
     const alive = () => !signal.aborted && now() < deadline
     const retry = async (url, ok) => {
@@ -60,7 +60,7 @@ export function createLogin({ origin = ORIGIN, store = STORE, timeoutMs = 20_000
     // 入口の転送先（家のトップ）を代わりに出してはいけない。ログイン済みのブラウザでは普通の家が開くだけで、証明が渡らない。
     const url = `${origin}/kohako/cli?a=${aud}&k=${key.replace(/=+$/, '')}`
     set({ phase: 'waiting', url })
-    open(url)
+    if (browser) open(url)
     while (alive()) {
       // 通すまで 50 秒ほど応答を保留し、404 を返す口。
       const res = await get(`${store}transfer/${key}`, signal, 90_000)
@@ -94,13 +94,13 @@ export function createLogin({ origin = ORIGIN, store = STORE, timeoutMs = 20_000
       return !!token && now() < expires
     },
     headers: async () => (api.valid ? { 'cf-access-token': token } : null),
-    /** ログインを始める。前の続きがあれば止める。通ったら true。 */
-    async start() {
+    /** ログインを始める。前の続きがあれば止める。通ったら true。browser: false なら、PC でもブラウザは開かず、QR と URL だけを出す。 */
+    async start({ browser = true } = {}) {
       run?.abort()
       const mine = new AbortController()
       run = mine
       set({ phase: 'preparing' })
-      const reason = await login(mine.signal).catch(() => 'unreadable')
+      const reason = await login(mine.signal, browser).catch(() => 'unreadable')
       if (run !== mine) return false
       run = null
       set(reason ? { phase: 'failed', reason } : { phase: 'in' })

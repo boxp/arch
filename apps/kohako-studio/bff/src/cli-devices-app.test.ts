@@ -1,7 +1,7 @@
 // BOXP-1557: 「登録した端末」の HTTP の口。期待値は vault の Projects/is01/kohako-cui-trusted-device.md の決まりと例から
 // 取る（実装を読んで写さない）。
 import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -280,6 +280,18 @@ it('決まり 5: 登録の知らせは、ほかの知らせと同じように案
     }
     const at = expect.any(String)
     expect(await inbox()).toMatchObject([{ announcedAt: at, readAt: at, handledAt: at }])
+  })
+})
+
+it('決まり 5: 知らせの配信先が応答しなくても、登録の答えは待たせない', async () => {
+  await withStore(async (dir) => {
+    const s = await setup({ inbox: await createNotifications(dir, () => new Promise(() => {})) })
+    const late = new Promise<string>((r) => setTimeout(r, 1000, 'まだ答えが無い'))
+    expect(await Promise.race([s.add('IS01'), late])).toMatchObject({ name: 'IS01' })
+    expect((await s.home('owner', 'GET', 'notifications')).body.items).toMatchObject([
+      { title: '端末を登録しました: IS01' },
+    ])
+    await vi.waitFor(async () => expect(await readFile(join(dir, 'notifications.json'), 'utf8')).toContain('IS01'))
   })
 })
 

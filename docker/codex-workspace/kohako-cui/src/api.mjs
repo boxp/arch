@@ -20,7 +20,7 @@ const movedToLogin = (res) => {
 /** device: 登録した端末（device.mjs）。QR のログインが無い時だけ使う。 */
 export function createApi({ base, headers, device, timeoutMs = 20_000, downloadMs = 600_000, fetch: fetcher = fetch }) {
   /** forget() のたびに進める。 */
-  let era = 0
+  let era = 0, heard = false
   /** 1 回分。転送は「ログイン切れ」。late: 登録を失う前に聞いた答えも渡す。file: 大きなファイルとして、解かずに bytes で渡す。 */
   const ask = async (url, init, { late, file } = {}) => {
     const asked = era
@@ -28,6 +28,7 @@ export function createApi({ base, headers, device, timeoutMs = 20_000, downloadM
       const res = await fetcher(url, { ...init, ...(file && { cache: 'no-store' }), redirect: 'manual', signal })
       return { res, raw: movedToLogin(res) ? null : file && res.ok ? Buffer.from(await res.arrayBuffer()) : await res.text() }
     })
+    heard = true
     if (asked !== era && !late) return { status: 0, body: {} }
     if (raw === null) return { status: 401, body: {} }
     if (file && res.ok) return { status: res.status, body: {}, bytes: raw }
@@ -70,6 +71,10 @@ export function createApi({ base, headers, device, timeoutMs = 20_000, downloadM
     }
   }
   return {
+    /** 家か入口が一度でも答えたか。答えるまでは、端末の時計のずれが分からない。 */
+    get heard() {
+      return heard
+    },
     /** 読むだけの口（盤）。 */
     get: (path) => call('GET', path),
     /** 大きなファイルをメモリへ読む。{status, bytes}。応答が無い時は status 0。 */

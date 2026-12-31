@@ -151,8 +151,8 @@ export async function handleCliDevices(
   )
   if ('error' in r) return json(r.status, { error: r.error })
   if (r.status === 201) {
-    // 知らせに失敗しても登録は成っている。一覧には必ず出る。
-    await opts.notify(r.device).catch(() => console.warn('kohako_cli_device notice_failed'))
+    // 知らせは待たない（Push の配信先が応答しなくても、登録の答えを遅らせない）。失敗しても、一覧には必ず出る。
+    void opts.notify(r.device).catch(() => console.warn('kohako_cli_device notice_failed'))
   }
   return json(r.status, {
     ...shown(r.device),

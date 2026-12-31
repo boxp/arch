@@ -307,10 +307,21 @@ function deviceSetup({ skew = 0 } = {}) {
   const now = () => clock, home = createFakeHome({ now })
   const file = join(mkdtempSync(join(tmpdir(), 'kohako-device-')), 'state', 'kohako', 'device.json')
   const own = () => clock + skew
+  /** PC の既定のブラウザ。live なら、本人のログインが残っていて、開くだけで通る。 */
+  const browser = { live: false, opened: 0 }
   function open({ fs, onQuit } = {}) {
-    let naps = 0
+    // 家の応答の時刻で、時計のずれを知る（main.mjs の timed と同じ）。
+    let naps = 0, known = 0
+    const timed = async (url, init) => {
+      const res = await home.fetch(url, init)
+      known = -skew
+      return res
+    }
     const sleep = (ms) => new Promise((r) => { if (++naps < 30_000) { if (ms >= 3000) clock += ms; setImmediate(r) } })
-    const login = createLogin({ origin: ORIGIN, store: STORE, fetch: home.access.fetch, now: own, sleep })
+    const login = createLogin({
+      origin: ORIGIN, store: STORE, fetch: home.access.fetch, now: own, sleep,
+      open: (url) => { browser.opened++; if (browser.live) home.access.browse(url) },
+    })
     // 新しく作ったファイルの時刻も、試験の時計に合わせる。
     const openSync = (path, flags, mode) => {
       const fd = (fs ?? nodeFs).openSync(path, flags, mode)
@@ -318,8 +329,8 @@ function deviceSetup({ skew = 0 } = {}) {
       return fd
     }
     const device = createDevice({ origin: ORIGIN, file, now: own, fs: { ...nodeFs, ...fs, openSync }, onGone: (left) => app.deviceGone(left) })
-    const api = createApi({ base: `${ORIGIN}/kohako/api/v1/`, headers: login.headers, device, fetch: home.fetch })
-    const app = createApp({ api, login, device, deviceName: 'is01', now: own, onQuit, sleep: () => new Promise((r) => { if (++naps < 30_000) setImmediate(r) }) })
+    const api = createApi({ base: `${ORIGIN}/kohako/api/v1/`, headers: login.headers, device, fetch: timed })
+    const app = createApp({ api, login, device, deviceName: 'is01', now: own, serverNow: () => own() + known, onQuit, sleep: () => new Promise((r) => { if (++naps < 30_000) setImmediate(r) }) })
     const keys = createKeys()
     const cli = {
       app, api, login, device,
@@ -345,7 +356,7 @@ function deviceSetup({ skew = 0 } = {}) {
     app.start()
     return cli
   }
-  return { home, file, open, now, tick: (ms) => { clock += ms }, saved: () => JSON.parse(readFileSync(file, 'utf8')) }
+  return { home, file, browser, open, now, tick: (ms) => { clock += ms }, saved: () => JSON.parse(readFileSync(file, 'utf8')) }
 }
 /** QR を通して登録したところまで。 */
 async function enrolled(over) {
@@ -829,6 +840,68 @@ test('決まり 19: 失効すると、鍵と画面の会話を消し、理由を
   t.home.down = true
   cli.type('\x0f')
   assert.doesNotMatch(cli.screen(), /盤のひみつ/)
+})
+
+test('決まり 19: 登録が無くなっても、ブラウザに残ったログインで勝手に入り直さない。開くのは ^L を押した時だけ', async () => {
+  for (const act of [(t) => t.home.devices.clear(), (_, cli) => cli.type('\x07xx')]) {
+    const t = await enrolled()
+    const cli = t.open()
+    await cli.settle()
+    Object.assign(t.browser, { live: true, opened: 0 })
+    act(t, cli)
+    void cli.app.refresh()
+    await until(() => !cli.device.ready && ['waiting', 'in'].includes(cli.login.state.phase))
+    await cli.settle()
+    assert.equal(cli.login.state.phase, 'waiting')
+    assert.equal(t.browser.opened, 0)
+    cli.type('\x0c')
+    await until(() => cli.login.state.phase === 'in')
+    assert.equal(t.browser.opened, 1)
+  }
+})
+
+test('決まり 7: 圏外のまま開いて、家と一度もつながらないうちは送らない。文は残り、つながった後の Enter で送る', async () => {
+  for (const skew of [-3_600_000, 3_600_000]) {
+    const t = await enrolled({ skew })
+    t.home.down = true
+    const cli = t.open()
+    await cli.settle()
+    cli.type('圏外の発言')
+    t.tick(1000)
+    cli.type('\r')
+    await cli.settle()
+    assert.match(cli.screen(), /まだ送っていません/)
+    assert.equal(cli.app.editor.text, '圏外の発言')
+    t.home.down = false
+    await cli.app.refresh()
+    t.tick(1000)
+    cli.type('\r')
+    await cli.settle()
+    assert.equal(cli.app.editor.text, '')
+    assert.deepEqual([...t.home.bff.entries.values()].map((e) => e.view.status), ['done'])
+  }
+})
+
+test('決まり 21: x を 1 回押した後に登録が替わったら、2 回目では消さずに確かめ直す', async () => {
+  const t = await enrolled()
+  const cli = t.open(), other = t.open()
+  await cli.settle()
+  t.home.devices.clear()
+  await other.app.refresh()
+  await other.qr()
+  cli.type('\x07x')
+  assert.match(cli.screen(), /もう一度 x で/)
+  await other.enroll('IS01')
+  await cli.app.refresh()
+  await cli.settle()
+  assert.ok(cli.device.ready, '新しい登録に替わっていない')
+  cli.type('x')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 1)
+  assert.match(cli.screen(), /もう一度 x で/)
+  cli.type('x')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 0)
 })
 
 test('決まり 19: QR を出している間に失効しても、出ている QR はそのまま使える', async () => {

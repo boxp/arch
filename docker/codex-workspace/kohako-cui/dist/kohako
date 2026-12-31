@@ -1653,13 +1653,14 @@ var init_deadline = __esm({
 
 // src/api.mjs
 function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs = 6e5, fetch: fetcher = fetch }) {
-  let era = 0;
+  let era = 0, heard = false;
   const ask = async (url, init, { late, file: file2 } = {}) => {
     const asked = era;
     const { res, raw: raw2 } = await withDeadline(file2 ? downloadMs : timeoutMs, async (signal) => {
       const res2 = await fetcher(url, { ...init, ...file2 && { cache: "no-store" }, redirect: "manual", signal });
       return { res: res2, raw: movedToLogin(res2) ? null : file2 && res2.ok ? Buffer.from(await res2.arrayBuffer()) : await res2.text() };
     });
+    heard = true;
     if (asked !== era && !late) return { status: 0, body: {} };
     if (raw2 === null) return { status: 401, body: {} };
     if (file2 && res.ok) return { status: res.status, body: {}, bytes: raw2 };
@@ -1695,6 +1696,10 @@ function createApi({ base, headers, device: device2, timeoutMs = 2e4, downloadMs
     }
   };
   return {
+    /** 家か入口が一度でも答えたか。答えるまでは、端末の時計のずれが分からない。 */
+    get heard() {
+      return heard;
+    },
     /** 読むだけの口（盤）。 */
     get: (path) => call("GET", path),
     /** 大きなファイルをメモリへ読む。{status, bytes}。応答が無い時は status 0。 */
@@ -4155,7 +4160,7 @@ ${typed}` : text;
     refreshing = mine2;
     return mine2;
   }
-  const signIn = () => void access?.start().then((ok) => {
+  const signIn = (how) => void access?.start(how).then((ok) => {
     if (ok) {
       login2 = false;
       notice = "";
@@ -4193,7 +4198,7 @@ ${typed}` : text;
     sender.forget();
     board.forget();
     speech?.stop();
-    if (!signingIn()) signIn();
+    if (!signingIn()) signIn({ browser: false });
   }
   const keyLeft = (path) => `鍵のファイルを消せませんでした。手で消してください: ${sanitize(path)}`;
   function openForm() {
@@ -4248,7 +4253,7 @@ ${typed}` : text;
     else if (device2.ready)
       for (const c of text ?? "") {
         if (form.busy) break;
-        if (c === "x") twice("unenroll", "もう一度 x で、この端末の登録を消します。", unenroll);
+        if (c === "x") twice(`unenroll ${device2.id}`, "もう一度 x で、この端末の登録を消します。", unenroll);
         else confirm = null;
       }
     else if (text) typing(form.name, text.replaceAll("\n", ""));
@@ -4260,6 +4265,10 @@ ${typed}` : text;
     if (now() < guardUntil) {
       guardUntil = now() + COMMIT_GUARD_MS;
       hint = "確定の直後なので送っていません。もう一度 Enter で送信。";
+      return;
+    }
+    if (device2?.ready && !access.valid && !api2.heard) {
+      hint = "家とまだつながっていないので、まだ送っていません。つながったら、もう一度 Enter。";
       return;
     }
     if (sender.busy) {
@@ -4712,6 +4721,9 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
     file: file2,
     get ready() {
       return !!saved;
+    },
+    get id() {
+      return saved?.id;
     },
     get name() {
       return saved?.name;
@@ -7279,7 +7291,7 @@ function createLogin({ origin: origin2 = ORIGIN, store = STORE, timeoutMs = 2e4,
       return null;
     }
   }
-  async function login2(signal) {
+  async function login2(signal, browser) {
     const deadline = now() + WAIT_MS;
     const alive = () => !signal.aborted && now() < deadline;
     const retry = async (url2, ok) => {
@@ -7298,7 +7310,7 @@ function createLogin({ origin: origin2 = ORIGIN, store = STORE, timeoutMs = 2e4,
     const pair = import_tweetnacl.default.box.keyPair(), key = b64url(pair.publicKey);
     const url = `${origin2}/kohako/cli?a=${aud}&k=${key.replace(/=+$/, "")}`;
     set({ phase: "waiting", url });
-    open(url);
+    if (browser) open(url);
     while (alive()) {
       const res = await get(`${store}transfer/${key}`, signal, 9e4);
       if (signal.aborted) return "canceled";
@@ -7329,13 +7341,13 @@ function createLogin({ origin: origin2 = ORIGIN, store = STORE, timeoutMs = 2e4,
       return !!token && now() < expires;
     },
     headers: async () => api2.valid ? { "cf-access-token": token } : null,
-    /** ログインを始める。前の続きがあれば止める。通ったら true。 */
-    async start() {
+    /** ログインを始める。前の続きがあれば止める。通ったら true。browser: false なら、PC でもブラウザは開かず、QR と URL だけを出す。 */
+    async start({ browser = true } = {}) {
       run?.abort();
       const mine = new AbortController();
       run = mine;
       set({ phase: "preparing" });
-      const reason = await login2(mine.signal).catch(() => "unreadable");
+      const reason = await login2(mine.signal, browser).catch(() => "unreadable");
       if (run !== mine) return false;
       run = null;
       set(reason ? { phase: "failed", reason } : { phase: "in" });
