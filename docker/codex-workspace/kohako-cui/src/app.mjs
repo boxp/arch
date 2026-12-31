@@ -112,7 +112,6 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
     void access?.start(how).then((ok) => {
       if (ok) {
         login = false
-        notice = ''
         sender.loggedIn()
         refreshing = null
         void refresh()

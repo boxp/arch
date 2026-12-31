@@ -561,6 +561,99 @@ test('決まり 3: 登録の画面を開いた後や、登録の途中に、も�
   assert.deepEqual(readdirSync(dirname(t.file)), ['device.json'])
 })
 
+test('決まり 21: 期限を延ばす答えを待つ間に、もう片方が登録を消したら、鍵を書き戻さない', async () => {
+  const t = await enrolled(), one = t.first, two = t.open()
+  await two.settle()
+  const release = t.home.hold('cli-devices')
+  one.type('\x07\r')
+  await one.settle()
+  t.home.hold('ほかは止めない')
+  two.type('\x07xx')
+  await two.settle()
+  assert.match(two.screen(), /この端末の登録を消しました/)
+  assert.ok(!existsSync(t.file))
+  release()
+  await one.settle()
+  assert.deepEqual(readdirSync(dirname(t.file)), [], '消した鍵が戻っている')
+  assert.match(one.screen(), /この端末の登録が消されていました。もう一度 Enter/)
+  one.type('\r')
+  await one.settle()
+  assert.match(one.screen(), /登録しました/)
+  assert.deepEqual([...t.home.devices.keys()], [t.saved().id])
+})
+
+test('決まり 21: もう片方が圏外で登録を消した・その後で登録し直した時は、開いたままの方の Enter で前の鍵に戻さない', async () => {
+  for (const again of [false, true]) {
+    const t = await enrolled(), one = t.first, two = t.open(), { id } = t.saved()
+    await two.settle()
+    t.home.down = true
+    two.type('\x07xx')
+    await two.settle()
+    t.home.down = false
+    assert.ok(!existsSync(t.file))
+    if (again) {
+      await two.qr()
+      await two.enroll('IS01')
+    }
+    const kept = again ? t.saved() : null, { until } = t.home.devices.get(id)
+    t.tick(3_600_000)
+    one.type('\x07\r')
+    await one.settle()
+    assert.deepEqual(existsSync(t.file) ? t.saved() : null, kept)
+    assert.equal(t.home.devices.get(id).until, until, '消したつもりの登録の期限を延ばしている')
+    assert.match(one.screen(), again ? /登録し直していました。もう一度 Enter/ : /消されていました。もう一度 Enter/)
+    assert.doesNotMatch(one.screen(), /期限: /, '前の登録の期限を、今の登録の物として出している')
+    one.type('\r')
+    await one.settle()
+    assert.match(one.screen(), again ? /期限を延ばしました/ : /登録しました/)
+    assert.notEqual(t.saved().id, id)
+    if (again) assert.equal(t.saved().id, kept.id)
+    assert.deepEqual(readdirSync(dirname(t.file)), ['device.json'])
+  }
+})
+
+test('決まり 21: 期限を延ばした鍵へ名前を替える直前に、もう片方が登録を消しても、鍵は戻らない', async () => {
+  const t = await enrolled(), { id } = t.saved(), two = t.open()
+  await two.settle()
+  const one = t.open({ fs: { ...nodeFs, renameSync: (from, to) => {
+    two.device.refused(id)
+    nodeFs.renameSync(from, to)
+  } } })
+  await one.qr()
+  one.type('\x07\r')
+  await one.settle()
+  assert.deepEqual(readdirSync(dirname(t.file)), [])
+  assert.match(one.screen(), /この端末の登録が消されていました/)
+})
+
+test('決まり 19: 期限を延ばす答えを待つ間に断られ、鍵を消せなかった時も、その登録は使わない', async () => {
+  const t = await enrolled(), { id } = t.saved()
+  const rmSync = (path, how) => {
+    if (path === t.file) throw Object.assign(new Error('EROFS'), { code: 'EROFS' })
+    return nodeFs.rmSync(path, how)
+  }
+  const cli = t.open({ fs: { ...nodeFs, rmSync } })
+  await cli.qr()
+  const release = t.home.hold('cli-devices')
+  cli.type('\x07\r')
+  await cli.settle()
+  cli.device.refused(id)
+  release()
+  await cli.settle()
+  assert.equal(cli.device.ready, false)
+  assert.deepEqual(readdirSync(dirname(t.file)), ['device.json'])
+})
+
+test('決まり 10: 使っている間に鍵がほかの人にも読めるようになっていたら、期限を延ばす時に自分だけの物へ書き直す', async () => {
+  const t = await enrolled(), { id } = t.saved()
+  chmodSync(t.file, 0o644)
+  t.first.type('\x07\r')
+  await t.first.settle()
+  assert.match(t.first.screen(), /期限を延ばしました/)
+  assert.equal(t.saved().id, id)
+  assert.equal(statSync(t.file).mode & 0o777, 0o600)
+})
+
 test('決まり 3: 登録の途中で落ちた kohako の書きかけは、しばらくすると片付けて登録できる', async () => {
   const t = deviceSetup()
   const release = t.home.hold('cli-devices')
@@ -1426,8 +1519,11 @@ test('決まり 19: QR しか入らない画面でも、鍵を消せなかった
     assert.match(cli.screen(26, 60).split('\n')[0], /鍵のファイルを消せませんでした。手で消してください/)
     cli.app.input({ key: 'escape' })
     assert.ok(flat(cli).includes(`手で消してください:${t.file}`), flat(cli))
-    // QR を通せば、理由は消える。
+    // QR を通した後も、次に送るまでは読める。
     await cli.qr()
+    assert.ok(flat(cli).includes(`手で消してください:${t.file}`), flat(cli))
+    cli.type('hello\r')
+    await cli.settle()
     assert.doesNotMatch(flat(cli), /消せませんでした/)
   }
 })

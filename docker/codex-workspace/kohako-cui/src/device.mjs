@@ -115,11 +115,14 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     return {
       temp,
       discard,
-      /** 書き終えてから名前を替えるので、途中で電源が切れても半端な鍵は残らない。 */
-      commit({ id, name, key, access }) {
+      /**
+       * 書き終えてから名前を替えるので、途中で電源が切れても半端な鍵は残らない。
+       * still（まだ替えてよいか）は、書き終えた後に見る。登録を消す側は書きかけも消すので、見た直後に消されたら、名前を替えられずに終わる。
+       */
+      commit({ id, name, key, access }, still) {
         fs.writeFileSync(fd, JSON.stringify({ origin, id, name, key: key.export({ format: 'der', type: 'pkcs8' }).toString('base64url'), access }))
         fs.fsyncSync(fd)
-        if (!mine()) throw new Error('ほかの kohako が取った')
+        if (!mine() || !still()) throw new Error('ほかの kohako が取った')
         close()
         fs.renameSync(temp, file)
       },
@@ -141,6 +144,17 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     } catch {
       // 消せなくても、この登録はもう使わない。残った場所は left() で伝える。
     }
+  }
+  /** この登録が消されたか、ほかの kohako の登録に替わったか。ファイルはあるが使えない時は、そうとは言えない。 */
+  function replaced(id) {
+    const found = read()
+    return gone.has(id) || (found ? found.id !== id : problem !== 'open' && problem !== 'broken')
+  }
+  /** 今のファイルの登録へ替えて、もう一度確かめてもらう。 */
+  function changed(left = '') {
+    load()
+    expiresAt = null
+    return { ok: false, message: (saved ? 'ほかの kohako が登録し直していました。もう一度 Enter で、今の登録の期限を延ばします。' : 'この端末の登録が消されていました。もう一度 Enter で、新しく登録します。') + left }
   }
   /** 書きかけに、この登録の鍵があるか（延ばす途中で電源が切れた時など）。見られない時は、あるとみなす。 */
   function halfWritten(id) {
@@ -222,8 +236,12 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
         return { ok: false, message: 'ここには、鍵をあなただけが読める形で置けません。登録していません。' }
       }
       if (!place) return { ok: false, message: 'ほかの kohako が登録の途中です。少し待ってから、もう一度 Enter を押してください。' }
-      // 待つ間に、ほかの kohako が登録を済ませていることがある。
-      if (!saved) device.load()
+      // 待つ間に、ほかの kohako が登録を済ませたり、消したりしていることがある。
+      if (!saved) load()
+      else if (replaced(saved.id)) {
+        place.discard()
+        return changed()
+      }
       if (problem === 'other') {
         place.discard()
         return { ok: false, message: `別の家の登録の鍵があるので、登録していません。要らなければ手で消してください: ${file}` }
@@ -244,11 +262,14 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       }
       const next = { id: body.id, name: body.name, key, access: body.access }
       try {
-        place.commit(next)
+        place.commit(next, () => !renew || !replaced(renew.id))
       } catch {
         const left = place.discard() ? '' : `書きかけの鍵を消せませんでした。手で消してください: ${place.temp}`
-        // 延長なら、前の鍵のファイルがそのまま使える。
-        if (renew) return { ok: false, message: `期限は延びましたが、鍵のファイルを書き直せませんでした。${left}` }
+        if (renew) {
+          if (replaced(renew.id)) return changed(left)
+          // 前の鍵のファイルが、そのまま使える。
+          return { ok: false, message: `期限は延びましたが、鍵のファイルを書き直せませんでした。${left}` }
+        }
         const undone = (await api.revoke(body.id)).status === 200
         asking = null
         return { ok: false, message: `鍵のファイルを書けないので、登録できませんでした。${undone ? '' : `家の画面の 設定 →「登録した端末」で「${body.name}」を失効してください。`}${left}` }
