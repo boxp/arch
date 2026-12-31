@@ -573,11 +573,11 @@ it('設定の形を確かめる。3 つそろわなければ閉じたまま、�
     KOHAKO_CLI_DEVICE_ACCESS_AUD: 'def456',
   }
   expect(readConfig(base).cliDeviceAccess).toBeUndefined()
-  expect(readConfig({ ...base, ...set }).cliDeviceAccess).toEqual({
-    clientId: 'cli.access',
-    clientSecret: 's'.repeat(64),
-    audience: 'def456',
-  })
+  // Cloudflare の合い鍵の形は 2 つある（2026-08-26 からの cfast_… と、それより前の 16 進 64 文字）。
+  for (const clientSecret of [`cfast_${'aB3'.repeat(16)}`, '0f'.repeat(32)])
+    expect(
+      readConfig({ ...base, ...set, KOHAKO_CLI_DEVICE_ACCESS_CLIENT_SECRET: clientSecret }).cliDeviceAccess,
+    ).toEqual({ clientId: 'cli.access', clientSecret, audience: 'def456' })
   for (const over of [
     { KOHAKO_CLI_DEVICE_ACCESS_CLIENT_ID: '' },
     { KOHAKO_CLI_DEVICE_ACCESS_CLIENT_SECRET: '' },

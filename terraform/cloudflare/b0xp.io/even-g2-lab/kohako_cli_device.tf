@@ -10,6 +10,7 @@
 #   BFF は、本人が QR ログイン中に登録した端末にだけ、id と secret を渡す。
 # - 端末の紛失時: 家の画面の 設定 →「登録した端末」でその 1 台を失効する（この token は替えなくてよい）。
 #   token が漏れた時: client_secret_version を上げる。登録した端末は、QR を通して ^G で新しい token を受け取る。
+# - token の期限は 1 年。切れる前に Cloudflare で Refresh すると、id も secret も変わらずに延びる（端末の作業は要らない）。
 resource "cloudflare_zero_trust_access_service_token" "kohako_cli_device" {
   account_id = var.account_id
   name       = "kohako CLI registered devices (BOXP-1557)"
