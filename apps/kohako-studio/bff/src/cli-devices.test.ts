@@ -1,6 +1,7 @@
 // BOXP-1557: kohako CLI の「登録した端末」の登録簿。期待値は vault の Projects/is01/kohako-cui-trusted-device.md の
 // 決まりと例、並びの性質は tests/codex-workspace/tla-kohako-cui-model/KohakoCliDevice.tla から取る（実装を読んで写さない）。
 import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { createCliDevices } from './cli-devices.js'
 import { signedText } from './phone-relay.js'
@@ -353,4 +354,9 @@ it('登録・使用・失効・再起動・保存の失敗を混ぜても、決�
     }
     await s.devices.flush()
   }
+})
+
+it('署名する文は、CLI と同じ約束（contract/cli-device-v1.json）どおり', () => {
+  const { signed } = JSON.parse(readFileSync(new URL('../contract/cli-device-v1.json', import.meta.url), 'utf8'))
+  expect(signedText(signed.method, signed.path, signed.time, signed.nonce, signed.body)).toBe(signed.text)
 })

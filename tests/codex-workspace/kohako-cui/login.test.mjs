@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict'
+import nodeFs, { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { createApi } from '../../../docker/codex-workspace/kohako-cui/src/api.mjs'
 import { createApp } from '../../../docker/codex-workspace/kohako-cui/src/app.mjs'
+import { createDevice, deviceFile, signedText } from '../../../docker/codex-workspace/kohako-cui/src/device.mjs'
 import { createKeys } from '../../../docker/codex-workspace/kohako-cui/src/keys.mjs'
 import { createLogin } from '../../../docker/codex-workspace/kohako-cui/src/login.mjs'
 import { qrLines } from '../../../docker/codex-workspace/kohako-cui/src/qr.mjs'
 import { width } from '../../../docker/codex-workspace/kohako-cui/src/text.mjs'
 import { cliGate, createFakeAccess, ORIGIN, STORE } from './fake-access.mjs'
 import { createFakeBff } from './fake-bff.mjs'
+import { createFakeHome } from './fake-home.mjs'
 
 const turn = () => new Promise((r) => setImmediate(r))
 const until = async (ok) => {
@@ -291,4 +296,559 @@ test('QR は全部の行が同じ桁数で、まわりに 2 目盛り以上の�
   assert.ok(lines.length <= 25)
   assert.match(lines[0], /^ +$/)
   for (const l of lines) assert.match(l, /^ {2}.* {2}$/)
+})
+
+// ---- 登録した端末（BOXP-1557）。番号は vault Projects/is01/kohako-cui-trusted-device.md の決まり ----
+
+const DAY = 86_400_000
+/** 家 1 つと端末 1 台。open() は CLI を開き直すこと（メモリは空、ファイルだけが残る）。 */
+function deviceSetup({ skew = 0 } = {}) {
+  let clock = Date.UTC(2026, 11, 26, 3, 0)
+  const now = () => clock, home = createFakeHome({ now })
+  const file = join(mkdtempSync(join(tmpdir(), 'kohako-device-')), 'state', 'kohako', 'device.json')
+  const own = () => clock + skew
+  function open({ fs, onQuit } = {}) {
+    let naps = 0
+    const sleep = (ms) => new Promise((r) => { if (++naps < 3000) { if (ms >= 3000) clock += ms; setImmediate(r) } })
+    const login = createLogin({ origin: ORIGIN, store: STORE, fetch: home.access.fetch, now: own, sleep })
+    const device = createDevice({ origin: ORIGIN, file, now: own, fs: fs ?? nodeFs, onGone: () => app.deviceGone() })
+    const api = createApi({ base: `${ORIGIN}/kohako/api/v1/`, headers: login.headers, device, fetch: home.fetch })
+    const app = createApp({ api, login, device, deviceName: 'is01', now: own, onQuit, sleep: () => new Promise((r) => { if (++naps < 3000) setImmediate(r) }) })
+    const keys = createKeys()
+    const cli = {
+      app, api, login, device,
+      type: (s) => keys.feed(Buffer.from(s)).forEach(app.input),
+      screen: (r = 30, c = 120) => app.render(r, c).lines.map(plain).join('\n'),
+      settle: async () => { for (let i = 0; i < 40; i++) await new Promise((r) => setTimeout(r, 0)) },
+      /** 本人がスマホで QR を通す。 */
+      async qr() {
+        if (login.state.phase !== 'waiting') cli.type('\x0c')
+        await until(() => login.state.phase === 'waiting')
+        home.access.browse(login.state.url)
+        await until(() => login.state.phase === 'in')
+        await cli.settle()
+      },
+      async enroll(name) {
+        cli.type('\x07')
+        if (name) cli.type(`\x15${name}`)
+        clock += 1000
+        cli.type('\r')
+        await cli.settle()
+      },
+    }
+    app.start()
+    return cli
+  }
+  return { home, file, open, now, tick: (ms) => { clock += ms }, saved: () => JSON.parse(readFileSync(file, 'utf8')) }
+}
+/** QR を通して登録したところまで。 */
+async function enrolled(over) {
+  const t = deviceSetup(over)
+  const cli = t.open()
+  await cli.qr()
+  await cli.enroll('IS01')
+  assert.equal(t.home.devices.size, 1)
+  return { ...t, first: cli }
+}
+
+test('決まり 1・2・7: QR を通して ^G → 名前 → Enter。開き直すと QR は出ず、会話が出る', async () => {
+  const t = deviceSetup()
+  t.home.bff.receive({ requestId: 'old', text: '昨日の話', expiresAt: t.now() + 1000 })
+  const cli = t.open()
+  await cli.qr()
+  assert.ok(!existsSync(t.file), '登録する前にファイルを置いている')
+  cli.type('\x07')
+  assert.match(cli.screen(), /90 日/)
+  assert.match(cli.screen(), /device\.json/)
+  assert.match(cli.screen(), /名前: is01/)
+  assert.equal(t.home.devices.size, 0, 'Enter の前に登録している')
+  cli.type('\x15IS01\r')
+  await cli.settle()
+  assert.match(cli.screen(), /登録しました/)
+  assert.deepEqual([...t.home.devices.values()].map((d) => d.name), ['IS01'])
+  assert.equal(statSync(t.file).mode & 0o777, 0o600)
+  assert.equal(statSync(dirname(t.file)).mode & 0o777, 0o700)
+  assert.deepEqual(readdirSync(dirname(t.file)), ['device.json'], '書きかけのファイルを残している')
+  const sent = JSON.parse(t.home.log.find((r) => r.method === 'POST' && r.route === 'cli-devices').body)
+  assert.deepEqual(Object.keys(sent).sort(), ['name', 'publicKey'])
+  const kept = readFileSync(t.file, 'utf8')
+  for (const secret of [t.home.access.issued.at(-1), 'ORG-SECRET', '昨日の話']) assert.ok(!kept.includes(secret), '残してはいけない物がファイルにある')
+
+  t.tick(3 * DAY)
+  const again = t.open()
+  await again.settle()
+  assert.equal(again.login.state.phase, 'out', 'QR を出している')
+  assert.match(again.screen(), /昨日の話/)
+  assert.match(again.screen(), /登録端末/)
+  assert.equal(t.home.log.at(-1).by, 'IS01')
+})
+
+test('決まり 1: QR を通していない時の ^G は、登録せずに案内だけを出す', async () => {
+  const t = deviceSetup()
+  const cli = t.open()
+  await until(() => cli.login.state.phase === 'waiting')
+  cli.app.input({ key: 'escape' })
+  cli.type('\x07')
+  await cli.settle()
+  assert.match(cli.screen(), /\^L でログインしてから登録できます/)
+  cli.type('\r')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 0)
+})
+
+test('決まり 1: 24 時間で切れた後の ^G でも登録できない', async () => {
+  const t = deviceSetup()
+  const cli = t.open()
+  await cli.qr()
+  t.tick(DAY + 1000)
+  cli.type('\x07')
+  assert.match(cli.screen(), /\^L でログインしてから登録できます/)
+})
+
+test('登録しなければ、何も書かず、開き直すと今までどおり QR が出る', async () => {
+  const t = deviceSetup()
+  const cli = t.open()
+  await cli.qr()
+  cli.type('\x07')
+  cli.app.input({ key: 'escape' })
+  cli.type('hello\r')
+  await cli.settle()
+  assert.match(cli.screen(), /返事: hello/)
+  assert.ok(!existsSync(dirname(t.file)))
+  const again = t.open()
+  await until(() => again.login.state.phase === 'waiting')
+  assert.ok(t.home.log.every((r) => r.by === 'owner'))
+})
+
+test('決まり 4: 登録の応答が途中で切れても、もう一度 Enter で同じ鍵のまま 1 台だけ登録される', async () => {
+  const t = deviceSetup()
+  const cli = t.open()
+  await cli.qr()
+  t.home.lose = 'cli-devices'
+  await cli.enroll('IS01')
+  assert.match(cli.screen(), /もう一度 Enter/)
+  assert.ok(!existsSync(t.file))
+  cli.type('\r')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 1)
+  assert.equal(t.saved().id, [...t.home.devices.keys()][0])
+})
+
+test('決まり 4: 登録が生きている端末で ^G をもう一度 → 台数も番号も増えず、期限が延びる', async () => {
+  const t = await enrolled()
+  t.tick(20 * DAY)
+  const cli = t.open()
+  await cli.qr()
+  const before = t.saved()
+  cli.type('\x07')
+  assert.match(cli.screen(), /IS01/)
+  cli.type('\r')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 1)
+  assert.deepEqual([t.saved().id, t.saved().key], [before.id, before.key])
+  assert.equal([...t.home.devices.values()][0].until, t.now() + 90 * DAY)
+  assert.equal([...t.home.devices.values()][0].name, 'IS01')
+})
+
+test('決まり 4: 失効した後の登録し直しは、新しい鍵になる。前の鍵の写しでは入れない', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.qr()
+  const copy = t.saved()
+  t.home.devices.clear()
+  cli.type('\x07\r')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 1)
+  assert.notEqual(t.saved().key, copy.key)
+  writeFileSync(t.file, JSON.stringify(copy))
+  const thief = t.open()
+  await until(() => thief.login.state.phase === 'waiting')
+  assert.doesNotMatch(thief.screen(), /待機中/)
+})
+
+test('決まり 6: 自分だけが読める形で置けない場所では、家に頼まずにやめる', async () => {
+  const t = deviceSetup()
+  // 権限を持てないファイルシステム（FAT など）では、0600 で作っても 0777 に見える。
+  const fs = { ...nodeFs, fstatSync: (fd) => Object.assign(nodeFs.fstatSync(fd), { mode: 0o100777 }) }
+  const cli = t.open({ fs })
+  await cli.qr()
+  await cli.enroll('IS01')
+  assert.match(cli.screen(), /登録していません/)
+  assert.equal(t.home.devices.size, 0)
+  assert.ok(t.home.log.every((r) => r.route !== 'cli-devices'))
+  assert.deepEqual(readdirSync(dirname(t.file)), [])
+})
+
+test('家が受け付けた後にファイルを書けなければ、家の登録を取り消す', async () => {
+  const t = deviceSetup()
+  const fs = { ...nodeFs, renameSync: () => { throw new Error('ENOSPC') } }
+  const cli = t.open({ fs })
+  await cli.qr()
+  await cli.enroll('IS01')
+  assert.match(cli.screen(), /登録できませんでした/)
+  assert.equal(t.home.devices.size, 0)
+  assert.deepEqual(readdirSync(dirname(t.file)), [])
+})
+
+test('書けなかった後の取り消しも届かなければ、家の画面での失効を案内する', async () => {
+  const t = deviceSetup()
+  const fs = { ...nodeFs, renameSync: () => { t.home.down = true; throw new Error('ENOSPC') } }
+  const cli = t.open({ fs })
+  await cli.qr()
+  await cli.enroll('IS01')
+  assert.match(cli.screen(), /家の画面[^]*失効/)
+})
+
+test('6 台目・まだ用意の無い家・使えない名前は、理由を出して何も残さない', async () => {
+  for (const [prepare, name, message] of [
+    [(h) => { for (let i = 0; i < 5; i++) h.devices.set(String(i).repeat(16), { name: `d${i}`, publicKey: '', until: Number.MAX_SAFE_INTEGER }) }, 'IS01', /5 台/],
+    [(h) => { h.enabled = false }, 'IS01', /まだ登録できません/],
+    [() => {}, ' ', /名前/],
+  ]) {
+    const t = deviceSetup()
+    prepare(t.home)
+    const before = t.home.devices.size
+    const cli = t.open()
+    await cli.qr()
+    await cli.enroll(name)
+    assert.match(cli.screen(), message)
+    assert.equal(t.home.devices.size, before)
+    assert.ok(!existsSync(t.file))
+  }
+})
+
+test('決まり 8: 登録した端末から話し、盤を読める。要求ごとに番号も署名も違い、家を再起動しても続く', async () => {
+  const t = await enrolled()
+  const marks = []
+  const { fetch } = t.home
+  t.home.fetch = (url, init) => {
+    marks.push(new Headers(init.headers).get('x-kohako-device-nonce'), new Headers(init.headers).get('x-kohako-device-signature'))
+    return fetch(url, init)
+  }
+  const cli = t.open()
+  await cli.settle()
+  cli.type('hello\r')
+  await cli.settle()
+  assert.match(cli.screen(), /返事: hello/)
+  t.home.restart()
+  t.tick(1000)
+  cli.type('again\r')
+  await cli.settle()
+  assert.match(cli.screen(), /返事: again/)
+  cli.type('\x0f')
+  await cli.settle()
+  assert.match(cli.screen(), /BOXP-7/)
+  assert.equal(t.home.bff.runs, 2)
+  assert.ok(t.home.log.slice(-5).every((r) => r.by === 'IS01'))
+  assert.ok(marks.every(Boolean))
+  assert.equal(new Set(marks).size, marks.length, '番号か署名を使い回している')
+})
+
+test('登録した端末でも声のファイルを取れる。読みのモデルは登録端末の入口の中の置き場所から取る', async () => {
+  const t = await enrolled()
+  const asked = []
+  const { fetch } = t.home
+  t.home.fetch = async (url, init) => {
+    const { pathname } = new URL(url)
+    if (!/voice-g$|chibi/.test(pathname)) return fetch(url, init)
+    asked.push(pathname)
+    assert.equal(new Headers(init.headers).get('cf-access-client-id'), t.home.edge.id)
+    return new Response('BYTES')
+  }
+  const cli = t.open()
+  for (const path of ['voice-g', '../../chibi/chibi-yomi/words.bin']) {
+    const { status, bytes } = await cli.api.download(path)
+    assert.deepEqual([status, String(bytes)], [200, 'BYTES'])
+  }
+  assert.deepEqual(asked, ['/kohako/cli-device/api/v1/voice-g', '/kohako/cli-device/chibi/chibi-yomi/words.bin'])
+  t.home.devices.clear()
+  assert.equal((await cli.api.download('voice-g')).status, 401)
+  assert.equal(asked.length, 2)
+})
+
+test('決まり 9: 端末の時計が 1 時間ずれていても、合わせて 1 回だけ署名し直す', async () => {
+  for (const skew of [-3600_000, 3600_000]) {
+    const t = await enrolled({ skew })
+    let calls = 0
+    const { fetch } = t.home
+    t.home.fetch = (...a) => { calls++; return fetch(...a) }
+    const cli = t.open()
+    await until(() => /待機中/.test(cli.screen()))
+    await cli.settle()
+    assert.equal(cli.login.state.phase, 'out')
+    const settled = calls
+    await cli.app.refresh()
+    assert.equal(calls, settled + 1, '合わせた後も毎回やり直している')
+  }
+})
+
+test('決まり 9: 合わせても断られ続ける時は、繰り返さずに「切断中」とし、鍵は消さない', async () => {
+  const t = await enrolled()
+  t.home.alwaysStale = true
+  let calls = 0
+  const { fetch } = t.home
+  t.home.fetch = (...a) => { calls++; return fetch(...a) }
+  const cli = t.open()
+  await cli.settle()
+  assert.match(cli.screen(), /切断中/)
+  assert.ok(calls <= 4, `${calls} 回呼んだ`)
+  assert.ok(existsSync(t.file))
+})
+
+test('決まり 10: ほかの人も読める鍵・壊れた鍵・ほかの場所を指す物は使わず、理由を出して QR に進む', async () => {
+  for (const [spoil, reason] of [
+    [(f) => chmodSync(f, 0o644), /ほかの人も読める/],
+    [(f) => writeFileSync(f, '{'), /壊れて/],
+    [(f) => writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, 'utf8')), key: 'AAAA' })), /壊れて/],
+    [(f) => { renameSync(f, `${f}.real`); symlinkSync(`${f}.real`, f) }, /ほかの人も読める/],
+  ]) {
+    const t = await enrolled()
+    spoil(t.file)
+    const before = t.home.log.length
+    const cli = t.open()
+    await until(() => cli.login.state.phase === 'waiting')
+    assert.match(cli.screen(), reason)
+    assert.equal(t.home.log.length, before, '使わないはずの鍵で要求している')
+    await cli.qr()
+    await cli.enroll('IS01')
+    assert.equal(statSync(t.file).mode & 0o777, 0o600)
+    const again = t.open()
+    await until(() => /待機中/.test(again.screen()))
+  }
+})
+
+test('ほかの家のための鍵は使わない', async () => {
+  const t = await enrolled()
+  writeFileSync(t.file, JSON.stringify({ ...t.saved(), origin: 'https://other.example' }), { mode: 0o600 })
+  const before = t.home.log.length
+  const cli = t.open()
+  await until(() => cli.login.state.phase === 'waiting')
+  assert.equal(t.home.log.length, before)
+})
+
+test('決まり 11: QR でログインしている間はそちらを使い、24 時間で切れたら登録の方へ自動で戻る', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.qr()
+  assert.doesNotMatch(cli.screen(), /登録端末/)
+  cli.type('one\r')
+  await cli.settle()
+  assert.equal(t.home.log.at(-1).by, 'owner')
+  t.tick(DAY + 1000)
+  await cli.app.refresh()
+  assert.equal(t.home.log.at(-1).by, 'IS01')
+  assert.match(cli.screen(), /登録端末/)
+  assert.doesNotMatch(cli.screen(), /ログイン切れ/)
+})
+
+test('決まり 18: 失効すると、鍵と画面の会話を消し、理由を出して QR に戻る。書きかけは残る', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.settle()
+  cli.type('秘密の話\r')
+  t.tick(1000)
+  cli.type('\r')
+  await cli.settle()
+  assert.match(cli.screen(), /返事: 秘密の話/)
+  cli.type('\x0f')
+  await cli.settle()
+  assert.match(cli.screen(), /盤のひみつ/)
+  cli.type('\x0f')
+  cli.type('書きかけ')
+  t.home.devices.clear()
+  await cli.app.refresh()
+  await until(() => cli.login.state.phase === 'waiting')
+  assert.match(cli.screen(), /失効したか、期限が切れました/)
+  assert.match(cli.screen(26, 60).split('\n')[0], /失効したか、期限が切れました/)
+  assert.ok(!existsSync(t.file))
+  cli.app.input({ key: 'escape' })
+  assert.doesNotMatch(cli.screen(), /秘密の話/)
+  assert.match(cli.screen(), /> 書きかけ/)
+  t.home.down = true
+  cli.type('\x0f')
+  assert.doesNotMatch(cli.screen(), /盤のひみつ/)
+})
+
+test('決まり 19: 期限が切れた時も、同じように QR に戻る', async () => {
+  const t = await enrolled()
+  t.tick(90 * DAY + 1000)
+  const cli = t.open()
+  await until(() => cli.login.state.phase === 'waiting')
+  assert.match(cli.screen(), /失効したか、期限が切れました/)
+  assert.ok(!existsSync(t.file))
+})
+
+test('決まり 18: 送信の途中で失効しても、発言は消えず、QR を通すと同じ番号で 1 回だけ届く', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.settle()
+  t.home.devices.clear()
+  cli.type('hello\r')
+  await until(() => cli.login.state.phase === 'waiting')
+  assert.equal(t.home.bff.runs, 0)
+  await cli.qr()
+  await until(() => /返事: hello/.test(cli.screen()))
+  assert.equal(t.home.bff.runs, 1)
+})
+
+test('決まり 18: 同じ端末のほかの kohako が登録し直していたら、その鍵を消さずにそちらへ替える', async () => {
+  const t = await enrolled()
+  const old = t.open()
+  await old.settle()
+  t.home.devices.clear()
+  const other = t.open()
+  await other.qr()
+  await other.enroll('IS01')
+  const fresh = t.saved()
+  await old.app.refresh()
+  await old.settle()
+  assert.deepEqual(t.saved(), fresh)
+  await old.app.refresh()
+  assert.match(old.screen(), /待機中/)
+  assert.equal(old.login.state.phase, 'out')
+})
+
+test('入口で断られた時は鍵を消さず、^L と ^G で直る。番号は変わらない', async () => {
+  const t = await enrolled()
+  const { id } = t.saved()
+  t.home.edge = { id: 'edge-2.access', secret: 'EDGE-SECRET-2' }
+  const cli = t.open()
+  await cli.settle()
+  assert.match(cli.screen(), /入口で断られました/)
+  assert.equal(t.saved().id, id)
+  await cli.qr()
+  cli.type('\x07\r')
+  await cli.settle()
+  assert.deepEqual([t.saved().id, t.saved().access.secret], [id, 'EDGE-SECRET-2'])
+  const again = t.open()
+  await until(() => /待機中/.test(again.screen()))
+})
+
+test('圏外・家の停止では鍵を消さず、「切断中」のまま、つながれば戻る', async () => {
+  const t = await enrolled()
+  t.home.down = true
+  const cli = t.open()
+  await cli.settle()
+  assert.match(cli.screen(), /切断中/)
+  assert.equal(cli.login.state.phase, 'out')
+  assert.ok(existsSync(t.file))
+  t.home.down = false
+  await cli.app.refresh()
+  assert.match(cli.screen(), /待機中/)
+})
+
+test('決まり 20: ^G → x を 2 回で、家の登録も鍵も消えて QR に戻る', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.settle()
+  cli.type('\x07')
+  assert.match(cli.screen(), /x を 2 回/)
+  cli.type('x')
+  assert.match(cli.screen(), /もう一度 x/)
+  cli.type('ax')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 1, '続けて 2 回でないのに消している')
+  cli.type('x')
+  await until(() => cli.login.state.phase === 'waiting')
+  assert.match(cli.screen(), /登録を消しました/)
+  assert.equal(t.home.devices.size, 0)
+  assert.ok(!existsSync(t.file))
+})
+
+test('決まり 20: QR でログインしている間に登録を消しても、会話はそのまま続く', async () => {
+  const t = await enrolled()
+  t.first.type('hello\r')
+  await t.first.settle()
+  t.first.type('\x07xx')
+  await t.first.settle()
+  assert.equal(t.home.devices.size, 0)
+  assert.ok(!existsSync(t.file))
+  assert.equal(t.first.login.state.phase, 'in')
+  assert.match(t.first.screen(), /返事: hello/)
+})
+
+test('決まり 20: 家につながらない時は鍵だけを消し、家の画面での失効を案内する', async () => {
+  const t = await enrolled()
+  const cli = t.open()
+  await cli.settle()
+  t.home.down = true
+  cli.type('\x07xx')
+  await cli.settle()
+  assert.ok(!existsSync(t.file))
+  assert.equal(t.home.devices.size, 1)
+  assert.match(cli.screen(), /家の画面[^]*失効/)
+})
+
+test('決まり 19: 残り 7 日を切ると、開いた時に延ばし方が出る。それより前は出ない', async () => {
+  const t = await enrolled()
+  t.tick(80 * DAY)
+  let cli = t.open()
+  await cli.settle()
+  assert.doesNotMatch(cli.screen(), /延ばせます/)
+  t.tick(4 * DAY)
+  cli = t.open()
+  await cli.settle()
+  assert.match(cli.screen(), /あと 6 日[^]*\^L[^]*\^G/)
+})
+
+test('登録の名前をかなで打った時、確定直後の Enter では登録しない', async () => {
+  const t = deviceSetup()
+  const cli = t.open()
+  await cli.qr()
+  cli.type('\x07\x15')
+  cli.type('居間')
+  cli.type('\r')
+  await cli.settle()
+  assert.equal(t.home.devices.size, 0)
+  t.tick(1000)
+  cli.type('\r')
+  await cli.settle()
+  assert.deepEqual([...t.home.devices.values()].map((d) => d.name), ['居間'])
+})
+
+test('登録の画面は 60×26 と 120×30 に収まり、書きかけに触らず、^C 2 回で終われる', async () => {
+  const t = deviceSetup()
+  let quits = 0
+  const cli = t.open({ onQuit: () => quits++ })
+  await cli.qr()
+  cli.type('書きかけ')
+  for (const registered of [false, true]) {
+    cli.type('\x07')
+    for (const [rows, cols] of [[30, 120], [26, 60]]) {
+      const lines = cli.screen(rows, cols).split('\n')
+      assert.equal(lines.length, rows)
+      for (const l of lines) assert.ok(width(l) <= cols, `${cols} 桁を超えた: ${l}`)
+      assert.match(lines.join('\n'), registered ? /x を 2 回/ : /Enter 登録/)
+    }
+    t.tick(1000)
+    cli.type('\r')
+    await cli.settle()
+  }
+  assert.match(cli.screen(), /> 書きかけ/)
+  cli.type('\x07\x03')
+  assert.equal(quits, 0)
+  assert.match(cli.screen(), /もう一度押すと終わります/)
+  cli.type('\x03')
+  assert.equal(quits, 1)
+})
+
+test('鍵・証明・入口の合い鍵を、画面用の状態やエラーに出さない', async () => {
+  const t = await enrolled()
+  const { key, access } = t.saved()
+  const cli = t.open()
+  await cli.settle()
+  const shown = JSON.stringify([cli.app, cli.device, cli.login.state]) + cli.screen()
+  for (const secret of [key, access.secret]) assert.ok(!shown.includes(secret))
+})
+
+test('署名する文は、家の BFF と同じ約束（bff/contract/cli-device-v1.json）どおり', () => {
+  const { signed } = JSON.parse(readFileSync(new URL('../../../apps/kohako-studio/bff/contract/cli-device-v1.json', import.meta.url), 'utf8'))
+  assert.equal(signedText(signed.method, signed.path, signed.time, signed.nonce, signed.body), signed.text)
+})
+
+test('鍵のファイルの場所', () => {
+  assert.equal(deviceFile({ env: {}, platform: 'linux', home: '/home/me' }), '/home/me/.local/state/kohako/device.json')
+  assert.equal(deviceFile({ env: { XDG_STATE_HOME: '/s' }, platform: 'linux', home: '/home/me' }), '/s/kohako/device.json')
+  assert.equal(deviceFile({ env: { XDG_STATE_HOME: 'relative' }, platform: 'linux', home: '/home/me' }), '/home/me/.local/state/kohako/device.json')
+  assert.match(deviceFile({ env: { LOCALAPPDATA: 'C:/L' }, platform: 'win32', home: 'C:/U' }), /^C:[\\/]L[\\/]kohako[\\/]device\.json$/)
 })

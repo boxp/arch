@@ -90,7 +90,10 @@ export function createLogin({ origin = ORIGIN, store = STORE, timeoutMs = 20_000
     get state() {
       return state
     },
-    headers: async () => (token && now() < expires ? { 'cf-access-token': token } : null),
+    get valid() {
+      return !!token && now() < expires
+    },
+    headers: async () => (api.valid ? { 'cf-access-token': token } : null),
     /** ログインを始める。前の続きがあれば止める。通ったら true。 */
     async start() {
       run?.abort()

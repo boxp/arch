@@ -17,31 +17,49 @@ const movedToLogin = (res) => {
   return true
 }
 
-export function createApi({ base, headers, timeoutMs = 20_000, downloadMs = 600_000, fetch: fetcher = fetch }) {
-  /** {status, body}。応答が無い・読めない時は status 0（要求が届いたかは分からない）。 */
-  const call = async (method, path, data) => {
+/** device: 登録した端末（device.mjs）。QR のログインが無い時だけ使う。 */
+export function createApi({ base, headers, device, timeoutMs = 20_000, downloadMs = 600_000, fetch: fetcher = fetch }) {
+  /** 1 回分。転送は「ログイン切れ」。 */
+  const ask = async (url, init) => {
+    const { res, raw } = await withDeadline(timeoutMs, async (signal) => {
+      const res = await fetcher(url, { ...init, redirect: 'manual', signal })
+      return { res, raw: movedToLogin(res) ? null : await res.text() }
+    })
+    if (raw === null) return { status: 401, body: {} }
     try {
-      const proof = await headers()
-      // 証明が無い・切れた時は、送らずに「ログイン切れ」。
-      if (!proof) return { status: 401, body: {} }
-      const { res, raw } = await withDeadline(timeoutMs, async (signal) => {
-        const res = await fetcher(base + path, {
-          method,
-          headers: { ...proof, ...(data ? { 'content-type': 'application/json' } : {}) },
-          body: data ? JSON.stringify(data) : undefined,
-          redirect: 'manual',
-          signal,
-        })
-        return { res, raw: movedToLogin(res) ? null : await res.text() }
-      })
-      // 転送は「ログイン切れ」。
-      if (raw === null) return { status: 401, body: {} }
-      try {
-        return { status: res.status, body: JSON.parse(raw) ?? {} }
-      } catch {
-        // 2xx なのに家の応答でないものは、受け付けたことにしない。
-        return { status: res.ok ? 0 : res.status, body: {} }
+      return { status: res.status, body: JSON.parse(raw) ?? {} }
+    } catch {
+      // 2xx なのに家の応答でないものは、受け付けたことにしない。
+      return { status: res.ok ? 0 : res.status, body: {} }
+    }
+  }
+  /** 登録した端末として 1 回。時刻と番号が合わなければ、家に合わせて 1 度だけ署名し直す。 */
+  const askAsDevice = async (method, path, type, body) => {
+    for (let again = false; ; again = true) {
+      const { id, url, headers } = device.sign(method, path, body)
+      const res = await ask(url, { method, headers: { ...headers, ...type }, body })
+      if (res.status !== 401 && res.status !== 403) return res
+      if (res.body.error === 'stale') {
+        // 合わせても断られるなら、届いていない時と同じに扱う（後でつなぎ直す）。
+        if (again) return { status: 0, body: {} }
+        device.sync(res.body)
+      } else if (res.body.error === 'device_refused') {
+        device.refused(id)
+        return device.ready ? askAsDevice(method, path, type, body) : res
       }
+      // 登録ではなく入口で断られた。鍵は消さない。
+      else return { status: 401, body: { error: 'gate' } }
+    }
+  }
+  /** {status, body}。応答が無い・読めない時は status 0（要求が届いたかは分からない）。 */
+  const call = async (method, path, data, { owner = false } = {}) => {
+    try {
+      const body = data ? JSON.stringify(data) : undefined, type = data ? { 'content-type': 'application/json' } : {}
+      const proof = await headers()
+      if (proof) return await ask(base + path, { method, headers: { ...proof, ...type }, body })
+      if (device?.ready && !owner) return await askAsDevice(method, path, type, body)
+      // 証明が無い・切れた時は、送らずに「ログイン切れ」。
+      return { status: 401, body: {} }
     } catch {
       return { status: 0, body: {} }
     }
@@ -49,10 +67,16 @@ export function createApi({ base, headers, timeoutMs = 20_000, downloadMs = 600_
   /** 大きなファイルをメモリへ読む。応答が無い時は status 0。 */
   const download = async (path) => {
     try {
-      const proof = await headers()
+      let url = base + path, proof = await headers()
+      if (!proof && device?.ready) {
+        // 先に小さな口で、時刻と番号を家に合わせておく。
+        const { status } = await call('GET', 'me')
+        if (status !== 200) return { status }
+        ;({ url, headers: proof } = device.sign('GET', path))
+      }
       if (!proof) return { status: 401 }
       const { status, bytes } = await withDeadline(downloadMs, async (signal) => {
-        const res = await fetcher(base + path, { headers: proof, redirect: 'manual', cache: 'no-store', signal })
+        const res = await fetcher(url, { headers: proof, redirect: 'manual', cache: 'no-store', signal })
         return { status: res.status, bytes: movedToLogin(res) ? null : Buffer.from(await res.arrayBuffer()) }
       })
       if (!bytes) return { status: 401 }
@@ -70,6 +94,11 @@ export function createApi({ base, headers, timeoutMs = 20_000, downloadMs = 600_
     request: (id) => call('GET', `requests/${id}`),
     cancel: (id) => call('POST', `requests/${id}/cancel`, {}),
     recheck: (id) => call('POST', `requests/${id}/retry`, {}),
+    me: () => call('GET', 'me'),
+    // 登録と一覧は、QR の本人ログインでだけ頼む。
+    enroll: (data) => call('POST', 'cli-devices', data, { owner: true }),
+    devices: () => call('GET', 'cli-devices', undefined, { owner: true }),
+    revoke: (id) => call('POST', `cli-devices/${id}/revoke`, {}),
     transcript: (rev) => call('GET', `conversation/transcript${rev ? `?rev=${encodeURIComponent(rev)}` : ''}`),
   }
 }

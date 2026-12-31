@@ -1,7 +1,9 @@
 // kohako: 端末でコハコと話す。使い方と決まりは README.md。
 // 会話の本文・下書き・証明はこのプロセスのメモリだけに置く。ログもファイルも書かない。
+// 例外は、本人が ^G で登録した時の鍵のファイル 1 つ（device.mjs）。
 import { spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import alert from '../../../../apps/kohako-studio/web/public/kohako/studio/c48v6-alert-color.png'
 import failed from '../../../../apps/kohako-studio/web/public/kohako/studio/c48v6-failed-color.png'
@@ -14,6 +16,7 @@ import stopped from '../../../../apps/kohako-studio/web/public/kohako/studio/c48
 import thinking from '../../../../apps/kohako-studio/web/public/kohako/studio/c48v6-thinking-color.png'
 import { createApi, VERIFY_BASE, verifierHeaders } from './api.mjs'
 import { createApp } from './app.mjs'
+import { createDevice } from './device.mjs'
 import { fetchModels, startEngine, startNative } from './engine.mjs'
 import { colorDepth, createFaces } from './face.mjs'
 import { createKeys } from './keys.mjs'
@@ -24,7 +27,7 @@ import { useWideFont } from './text.mjs'
 import { nameReadings, VOICE_FILES } from './voice-files.mjs'
 
 const usage = `使い方: kohako
-  （なし）      本人の会話につなぐ。初めにブラウザでの本人ログインが要る
+  （なし）      本人の会話につなぐ。初めにブラウザでの本人ログインが要る（^G で登録した端末では、次から要らない）
   --verify      検証用の会話で動かす（codex-workspace の中だけ。本人の会話とは混ざらない）
   --voice       ログインしたら読み上げを始める（中では ^T で入れる・切る）
   --no-face     コハコの絵を出さない
@@ -59,10 +62,11 @@ const origin = local ?? ORIGIN
 const login = verify
   ? undefined
   : createLogin({ origin, store: local ? `${local}/store/` : STORE, fetch: timed, now: serverNow, open: openBrowser, onChange: () => paint() })
+const device = verify ? undefined : createDevice({ origin, onGone: () => app.deviceGone() })
 const api = createApi(
   verify
     ? { base: process.env.KOHAKO_CUI_BASE ?? VERIFY_BASE, headers: verifierHeaders(process.env.KOHAKO_CUI_TOKEN_FILE), fetch: timed }
-    : { base: `${origin}/kohako/api/v1/`, headers: login.headers, fetch: timed },
+    : { base: `${origin}/kohako/api/v1/`, headers: login.headers, device, fetch: timed },
 )
 // IS01 の字体は CP932 の範囲だけ。検証用は IS01 の画面に映す使い方がある。
 useWideFont(args.includes('--font=wide') || (!args.includes('--font=basic') && !verify && process.arch !== 'arm'))
@@ -86,7 +90,7 @@ const makeSpeech = (onChange) => createSpeech({ findPlayer, loadEngine, onChange
 const keys = createKeys()
 let painted = [], queued = false, lastKey = Date.now(), lastRead = 0, escape
 
-const app = createApp({ api, login, serverNow, limit: verify ? 500 : 100_000, label: verify ? '（検証用）' : '', faces, makeSpeech, onChange: paint, onQuit: () => leave(0) })
+const app = createApp({ api, login, device, deviceName: hostname().slice(0, 32), serverNow, limit: verify ? 500 : 100_000, label: verify ? '（検証用）' : '', faces, makeSpeech, onChange: paint, onQuit: () => leave(0) })
 
 function paint() {
   if (queued) return
@@ -143,14 +147,13 @@ function read() {
   lastRead = Date.now()
   void app.refresh()
 }
-if (verify) read()
-else app.signIn()
+app.start()
 let wantVoice = args.includes('--voice')
 // 触っている間は 15 秒ごと、10 分触らなければ 60 秒ごとに、ほかの画面での発言を読む。
 setInterval(() => {
   const every = Date.now() - lastKey > 600_000 ? 60_000 : 15_000
   if (!app.sender.busy && Date.now() - lastRead >= every) read()
-  if (wantVoice && (verify || login.state.phase === 'in')) {
+  if (wantVoice && (verify || device.ready || login.state.phase === 'in')) {
     wantVoice = false
     if (app.speech.phase === 'off') app.speech.toggle()
   }

@@ -1,0 +1,202 @@
+// 登録した端末（BOXP-1557）。鍵のファイル 1 つと、要求への署名。CLI が端末に書く物はこのファイルだけ。
+// 決まりは vault Projects/is01/kohako-cui-trusted-device.md、順序の性質は tests/codex-workspace/tla-kohako-cui-model/KohakoCliDevice.tla。
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
+import nodeFs from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+export function deviceFile({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  const base = platform === 'win32' ? env.LOCALAPPDATA || join(home, 'AppData', 'Local') : env.XDG_STATE_HOME?.startsWith('/') ? env.XDG_STATE_HOME : join(home, '.local', 'state')
+  return join(base, 'kohako', 'device.json')
+}
+
+/** 署名する文。家の BFF と同じ約束（apps/kohako-studio/bff/contract/cli-device-v1.json）。 */
+export const signedText = (method, path, time, nonce, body) => [method, path, time, nonce, createHash('sha256').update(body).digest('hex')].join('\n')
+
+const isText = (v) => typeof v === 'string' && v !== ''
+const FAILED = {
+  too_many: '登録できるのは 5 台までです。家の画面の 設定 →「登録した端末」で、使わない端末を失効してください。',
+  cli_devices_disabled: 'この家では、まだ登録できません。',
+  invalid: 'この名前は使えません（32 文字まで）。',
+}
+
+export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = Date.now, uid = process.getuid?.(), onGone = () => {} }) {
+  /** 今の登録 {id, name, key, access}。鍵はここの外へ出さない。 */
+  let saved = null
+  /** 登録の途中の鍵。応答が届かなかった時に、同じ鍵で頼み直すために持つ。 */
+  let asking = null
+  // 家の起動の印と、家との時刻の差。初めの要求で家が教える。
+  let epoch = '', offset = 0
+  let expiresAt = null, problem = null
+
+  // Windows は権限の数字が無いので、利用者ごとのフォルダの決まりに任せる。
+  const onlyMine = (stat) => stat.isFile() && (uid === undefined || (stat.uid === uid && (stat.mode & 0o077) === 0))
+
+  /** 鍵のファイルを読む。無い・使えない時は null（使えない理由は problem）。 */
+  function read() {
+    problem = null
+    let fd
+    try {
+      fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+    } catch (e) {
+      if (e.code !== 'ENOENT') problem = 'open'
+      return null
+    }
+    try {
+      if (!onlyMine(fs.fstatSync(fd))) {
+        problem = 'open'
+        return null
+      }
+      const { id, name, key, access, origin: home } = JSON.parse(fs.readFileSync(fd, 'utf8'))
+      if (home !== origin) return null
+      if (![id, name, access.id, access.secret].every(isText)) throw new Error('形が違う')
+      return { id, name, access, key: createPrivateKey({ key: Buffer.from(key, 'base64url'), format: 'der', type: 'pkcs8' }) }
+    } catch {
+      problem = 'broken'
+      return null
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
+
+  /** 書く場所を先に取る。自分だけが読める形で置けなければ例外。 */
+  function reserve() {
+    fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    const temp = `${file}.${randomBytes(6).toString('hex')}`
+    const fd = fs.openSync(temp, 'wx', 0o600)
+    let open = true
+    const close = () => {
+      if (open) fs.closeSync(fd)
+      open = false
+    }
+    const discard = () => {
+      close()
+      fs.rmSync(temp, { force: true })
+    }
+    if (!onlyMine(fs.fstatSync(fd))) {
+      discard()
+      throw new Error('ほかの人も読める')
+    }
+    return {
+      discard,
+      /** 書き終えてから名前を替えるので、途中で電源が切れても半端な鍵は残らない。 */
+      commit({ id, name, key, access }) {
+        fs.writeFileSync(fd, JSON.stringify({ origin, id, name, key: key.export({ format: 'der', type: 'pkcs8' }).toString('base64url'), access }))
+        fs.fsyncSync(fd)
+        close()
+        fs.renameSync(temp, file)
+      },
+    }
+  }
+
+  /** この登録をやめる。ほかの kohako が登録し直していたら、その鍵は消さずに替える。 */
+  function drop(id) {
+    const other = read()
+    saved = other && other.id !== id ? other : null
+    if (other?.id === id) fs.rmSync(file, { force: true })
+    expiresAt = null
+  }
+
+  const device = {
+    file,
+    get ready() {
+      return !!saved
+    },
+    get name() {
+      return saved?.name
+    },
+    get expiresAt() {
+      return expiresAt
+    },
+    /** ファイルはあったが使わなかった理由: 'open'（ほかの人も読める）| 'broken' */
+    get problem() {
+      return problem
+    },
+    load() {
+      saved = read()
+    },
+    /** 要求 1 つ分の URL と見出し。番号は毎回新しい。 */
+    sign(method, path, body = '') {
+      const url = new URL(path, `${origin}/kohako/cli-device/api/v1/`)
+      const time = String(Math.round(now() + offset)), nonce = `${epoch}.${randomBytes(12).toString('base64url')}`
+      const signature = sign('sha256', Buffer.from(signedText(method, url.pathname + url.search, time, nonce, body)), saved.key)
+      return {
+        id: saved.id,
+        url: url.href,
+        headers: {
+          'cf-access-client-id': saved.access.id,
+          'cf-access-client-secret': saved.access.secret,
+          'x-kohako-device': saved.id,
+          'x-kohako-device-time': time,
+          'x-kohako-device-nonce': nonce,
+          'x-kohako-device-signature': signature.toString('base64url'),
+        },
+      }
+    },
+    /** 家が「時刻か番号が合わない」と答えた時に、家の値へ合わせる。 */
+    sync(home) {
+      if (Number.isFinite(home.now)) offset = home.now - now()
+      if (/^[0-9a-f]{16}$/.test(home.epoch)) epoch = home.epoch
+    },
+    /** 家が「この登録は無い」と答えた（失効・期限切れ）。 */
+    refused(id) {
+      if (saved?.id !== id) return
+      drop(id)
+      if (!saved) onGone()
+    },
+    /** 期限を家に聞く。 */
+    async look(api) {
+      const { status, body } = await api.me()
+      if (status === 200 && body.device) expiresAt = Date.parse(body.device.expiresAt) || null
+    },
+    /** 登録する・延ばす。{ok, message}。 */
+    async enroll(api, name) {
+      if (saved) {
+        // 失効した鍵を登録し直すと、抜き取られた写しも生き返る。家の一覧に無ければ、鍵から作り直す。
+        const { status, body } = await api.devices()
+        if (status !== 200) return { ok: false, message: FAILED[body.error] ?? '家につながりませんでした。もう一度 Enter でやり直せます。' }
+        while (saved && !body.items?.some((d) => d.id === saved.id)) drop(saved.id)
+      }
+      let place
+      try {
+        place = reserve()
+      } catch {
+        return { ok: false, message: 'ここには、鍵をあなただけが読める形で置けません。登録していません。' }
+      }
+      const renew = saved
+      if (!renew) asking ??= generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey
+      const key = renew?.key ?? asking
+      const publicKey = createPublicKey(key).export({ format: 'der', type: 'spki' }).toString('base64url')
+      const { status, body } = await api.enroll({ name: renew?.name ?? name, publicKey })
+      if (status !== 200 && status !== 201) {
+        place.discard()
+        return { ok: false, message: FAILED[body.error] ?? '登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。' }
+      }
+      const next = { id: body.id, name: body.name, key, access: body.access }
+      try {
+        place.commit(next)
+      } catch {
+        place.discard()
+        // 延長なら、前の鍵のファイルがそのまま使える。
+        if (renew) return { ok: false, message: '期限は延びましたが、鍵のファイルを書き直せませんでした。' }
+        const undone = (await api.revoke(body.id)).status === 200
+        asking = null
+        return { ok: false, message: `鍵のファイルを書けないので、登録できませんでした。${undone ? '' : `家の画面の 設定 →「登録した端末」で「${body.name}」を失効してください。`}` }
+      }
+      saved = next
+      asking = null
+      problem = null
+      expiresAt = Date.parse(body.expiresAt) || null
+      return { ok: true, message: renew ? '登録の期限を延ばしました。' : '登録しました。次からは QR なしで開けます。' }
+    },
+    /** この端末の側で登録を消す。家の登録も消せたら true。 */
+    async remove(api) {
+      const { id } = saved
+      const { status, body } = await api.revoke(id)
+      if (saved?.id === id) drop(id)
+      return status === 200 || status === 404 || body.error === 'device_refused'
+    },
+  }
+  device.load()
+  return device
+}

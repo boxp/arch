@@ -98,6 +98,11 @@ export function createSender({ api, now = Date.now, serverNow = now, sleep = wai
     loggedIn() {
       if (state.login) set({ login: false })
     },
+    /** 終わった発言と返事を手放す（登録を失った端末の画面に会話を残さない）。送りかけの発言は残す。 */
+    forget() {
+      state = state.phase === 'idle' ? { phase: 'idle' } : { ...state, last: undefined }
+      onChange(state)
+    },
     /** 家が「同じ発言で確かめ直せる」と言った依頼を、家に照合し直してもらう（新しい発言は作らない）。 */
     async recheck() {
       const id = state.last?.requestId

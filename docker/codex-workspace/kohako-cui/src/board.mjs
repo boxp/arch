@@ -230,6 +230,12 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
       g = false
       if (open && now() - list().tried > 5000) void load()
     },
+    /** 読んだ中身を手放して閉じる。 */
+    forget() {
+      open = false
+      detail = null
+      for (const l of lists) Object.assign(l, { lanes: null, at: 0, tried: 0, error: null, selected: null })
+    },
     /** 一覧を開いている間だけ、時間がたっていれば読み直す。 */
     tick() {
       if (open && !detail && now() - list().tried >= refreshMs) void load()
