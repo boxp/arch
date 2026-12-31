@@ -10,7 +10,11 @@ import { parseVerifyModels } from './verify-models.js'
 type Run = { session: string; route: unknown }
 const both = 'openai-codex:gpt-6.2-sol,openai-codex:gpt-6.3-astra'
 
-async function serve(verifyModels: string | undefined, fn: (call: Call, runs: Run[]) => Promise<void>) {
+async function serve(
+  verifyModels: string | undefined,
+  fn: (call: Call, runs: Run[]) => Promise<void>,
+  now: () => number = Date.now,
+) {
   const runs: Run[] = []
   const hermes = {
     run: async (...args: unknown[]) => {
@@ -27,6 +31,7 @@ async function serve(verifyModels: string | undefined, fn: (call: Call, runs: Ru
         h.authorization === 'owner' ? 'owner' : h.authorization === 'verifier' ? 'verifier' : null,
       hermes,
       verifyModels: parseVerifyModels(verifyModels),
+      now,
     }),
   )
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -50,7 +55,7 @@ async function serve(verifyModels: string | undefined, fn: (call: Call, runs: Ru
   }
 }
 type Call = (who: string, path: string, model?: string, body?: object) => Promise<Response>
-const msg = (requestId: string) => ({ requestId, kind: 'text', text: 'hello', expiresAt: Date.now() + 60000 })
+const msg = (requestId: string, at = Date.now()) => ({ requestId, kind: 'text', text: 'hello', expiresAt: at + 60000 })
 const settle = () => new Promise((r) => setTimeout(r, 50))
 
 it('V1: 未設定なら header 無しの検証用会話は今までどおりモデル指定なし', async () => {
@@ -72,28 +77,33 @@ it('V2: 未設定で header を付けると 400 model_not_allowed', async () => 
   })
 })
 
-it('V3〜V5: モデルごとに別 session で、run にそのモデルを付ける。header 無しは既定の検証用会話', async () => {
-  await serve(both, async (call, runs) => {
-    expect((await call('verifier', 'messages', 'gpt-6.3-astra', msg('v3-000001'))).status).toBe(202)
-    await settle()
-    expect((await call('verifier', 'messages', 'gpt-6.2-sol', msg('v4-000001'))).status).toBe(202)
-    await settle()
-    expect((await call('verifier', 'messages', undefined, msg('v5-000001'))).status).toBe(202)
-    await settle()
-    expect(runs).toHaveLength(3)
-    const [astra, sol, plain] = runs
-    expect(astra.session).toMatch(/^kohako-verify-[0-9a-z]{6,10}m1$/)
-    expect(astra.route).toEqual({ provider: 'openai-codex', model: 'gpt-6.3-astra' })
-    expect(sol.session).toMatch(/^kohako-verify-[0-9a-z]{6,10}m0$/)
-    expect(sol.route).toEqual({ provider: 'openai-codex', model: 'gpt-6.2-sol' })
-    expect(plain.session).toMatch(/^kohako-verify-[0-9a-z]{6,12}$/)
-    expect(plain.session).not.toMatch(/m[0-3]$/)
-    expect(plain.route).toBeUndefined()
-    // Hermes 側の検証用 session の判定（kohako-verify-[0-9a-z]{6,12}）に収まる。
-    for (const r of runs) expect(r.session).toMatch(/^kohako-verify-[0-9a-z]{6,12}$/)
-    expect(new Set(runs.map((r) => r.session)).size).toBe(3)
-  })
-})
+// BOXP-1559: 会話の名前の時刻は 36 進数なので、末尾がモデルの印（m0〜m3）と同じ文字になる時刻がある。
+// 時計を止め、その時刻でも名前の全体が仕様どおり（header 無しは時刻だけ、モデル指定は時刻＋印）かを見る。
+it.each(['myc1rfm0', 'myc1rfm1', 'myc1rfm2', 'myc1rfm3', 'myc1rfzz'])(
+  'V3〜V5: モデルごとに別 session で、run にそのモデルを付ける。header 無しは既定の検証用会話（開始時刻 %s）',
+  async (started) => {
+    const at = Number.parseInt(started, 36)
+    await serve(
+      both,
+      async (call, runs) => {
+        expect((await call('verifier', 'messages', 'gpt-6.3-astra', msg('v3-000001', at))).status).toBe(202)
+        await settle()
+        expect((await call('verifier', 'messages', 'gpt-6.2-sol', msg('v4-000001', at))).status).toBe(202)
+        await settle()
+        expect((await call('verifier', 'messages', undefined, msg('v5-000001', at))).status).toBe(202)
+        await settle()
+        expect(runs).toEqual([
+          { session: `kohako-verify-${started}m1`, route: { provider: 'openai-codex', model: 'gpt-6.3-astra' } },
+          { session: `kohako-verify-${started}m0`, route: { provider: 'openai-codex', model: 'gpt-6.2-sol' } },
+          { session: `kohako-verify-${started}`, route: undefined },
+        ])
+        // Hermes 側の検証用 session の判定（kohako-verify-[0-9a-z]{6,12}）に収まる。
+        for (const r of runs) expect(r.session).toMatch(/^kohako-verify-[0-9a-z]{6,12}$/)
+      },
+      () => at,
+    )
+  },
+)
 
 it('V6・V7: 本人の header 付き、設定に無いモデル、空の値は 400', async () => {
   await serve(both, async (call, runs) => {
