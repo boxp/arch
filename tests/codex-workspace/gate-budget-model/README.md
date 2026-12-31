@@ -1,4 +1,4 @@
-# PR gate 失敗予算（ticket pool）と run 開始の予約のモデル（BOXP-673、BOXP-753）
+# PR gate 失敗予算（ticket pool）と run 開始の予約のモデル（BOXP-673、BOXP-753、BOXP-1544）
 
 Task Board runner の **PR gate 失敗予算（ticket ごとの枠、PR 数に応じた上限、grant、PR の除外、停滞レビュー受領による補充）と、run 開始時の予約** だけを
 小さなモデルにし、そこから「操作の並びと、各操作後にこうなっているはず」を機械的に作って、runner の実際の関数に流して比べる。
@@ -43,7 +43,7 @@ run の開始・終了（ticket ごと）、gate の合格・失敗（ticket × 
 | 7 | 除外以外の操作は、どの ticket の上限も下げない | `limit_only_lowered_by_exclusion` |
 | 8 | 除外はその ticket の上限を上げず、もう一方の ticket の上限を変えない | `exclusion_only_lowers_own` |
 | 9 | 除外が行われない限り、失敗の数は上限を超えない | `never_over_limit`（不変条件 `TkOk`） |
-| 10 | 2 つの ticket の run が同じ PR を同時に予約することはない | `reservations_exclusive`（不変条件 `Exclusive`） |
+| 10 | 2 つの ticket の run が同じ PR を同時に予約することはない / 触った PR（gate に通した PR と失敗を数えた PR）を他 ticket の run が予約している間は始まらない / 持ち主にとってその PR はいつも触った PR（失敗 0 件でも、除外されても） | `reservations_exclusive`（不変条件 `Exclusive`） `conflict_does_not_start` `owner_is_touched`（不変条件 `OwnerGated`） |
 | 11 | 停滞レビューの受領で上限 = 失敗の数 + 基本枠 に引き上げる（判定はレビュー 1 件 1 回、上限に達していれば・前回の補充より後に失敗がなければ・2 回使い切っていれば補充しない）。往復で上限は無限に延びない | `refresh_restores_base` `exhausted_no_refresh` `no_refresh_without_new_failure` `no_refresh_over_cap` `refresh_once` `review_does_not_raise` `refresh_bounded`（不変条件 `RefOk`） |
 
 規則 3 の「追加 grant 1 件は上限をちょうど 1 増やす」（`grant_adds_one`）は、未判定のレビューがないときの形。
@@ -78,8 +78,11 @@ run の開始・終了（ticket ごと）、gate の合格・失敗（ticket × 
 ## モデルが扱わないもの（この方式では見つけられない）
 
 - **同時実行**。手順は 1 操作ずつ順に実行する。2 つの process が同時に予算ファイルを書く場面と `with-gate-failure-budget-lock` の排他そのものは対象外（e2e の並行ケースが見ている）。
-- **開始後に知った PR の排他**。予約するのは開始時点で失敗歴のある PR だけ。仕様の穴として vault の仕様に記録した。
-- **ticket 本文・Notes が参照する PR**。再生では本文を空として渡す（実装は本文の PR URL も予約の対象にする）。
+- **開始後に知った PR の排他**。予約するのは開始時点で触った PR だけ。仕様の穴として vault の仕様に記録した。
+- **ticket 本文・Notes にある PR の URL**（BOXP-1544）。予約にも衝突判定にも使わない（規則 10）ので、モデルに操作がない。実装が URL を見ないことは e2e
+  （`test_gate_failure_budget_pr_url_in_notes_does_not_block_start`）が見る。
+- **開始待ちの Notes**（規則 12、BOXP-1544）。文面と「1 回だけ」は runner の self-test（`1544 ...`）と e2e が見る。
+- **失敗の記録だけがあり、gate に通した記録がない PR**（BOXP-448 より前の予算ファイル）。モデルの操作では作れない。self-test が見る。
 - **同じ時刻の登録**。再生では 1 操作ごとに時計を 1 秒進める。同時刻だと実装は両方を持ち主にするが、モデルは先着 1 件だけ。
 - **lock の期限切れによる予約の失効**。予約が無効になるのは run の終了（lock の解放）だけを扱う。期限切れ・計画停止での回収は `../lock-model/` の対象。
 - **停止の報告・Blocked への遷移・失敗の分類**、PR への grant、PR URL の表記ゆれ、unit の設定値の読み方（2 に固定）。
@@ -87,7 +90,7 @@ run の開始・終了（ticket ごと）、gate の合格・失敗（ticket × 
 - **レビュー票と Notes の中身**（BOXP-753）。モデルは「新しい done のレビューを受領した」「同じ受領をもう一度書いた」の 2 操作だけを持つ。
   レビュー票が done でない・受領行がない・票が読めない場合、`stagnation-review-of::` の書き方のゆれ、2 件以上の未判定レビューを同時に判定する順は、
   runner の self-test（`task_board_runner.bb test` の `753 ...`）が見る。「同じ方針の繰り返し」は「前回の補充より後に失敗があるか」で近似している。
-- 手順の長さは、初期状態から **最長 5 手**、下の 3 つの出発点から **最長 3 手**。それより長い並びでだけ出る違いは見つからない。
+- 手順の長さは、初期状態から **最長 5 手**、下の 7 つの出発点から **最長 3 手**。それより長い並びでだけ出る違いは見つからない。
   たとえば「3 つ目の PR」「上限到達 → grant → 再び上限 → もう一度 grant」「両方の ticket が上限に達した後の衝突」は入らない。
 
 ## 手順の生成（再現）
@@ -95,14 +98,14 @@ run の開始・終了（ticket ごと）、gate の合格・失敗（ticket × 
 ```sh
 cd tests/codex-workspace/gate-budget-model
 lean GateBudgetModel.lean                                   # 定理の検査（通れば何も出ない。2CPU で約 2 分）
-lean --run GateBudgetModel.lean cover 5 | gzip -n -9 > gate-budget-traces.txt.gz   # 手順の生成（2CPU で約 3.5 分、54,562 本・319,879 操作。圧縮後 約 0.21MB）
+lean --run GateBudgetModel.lean cover 5 | gzip -n -9 > gate-budget-traces.txt.gz   # 手順の生成（2CPU で約 3.5 分、59,026 本・358,771 操作。圧縮後 約 0.23MB）
 bb ../task-board-gate-budget-trace-test.bb                  # 再生（Lean 不要。BOXP-753 の作業環境 2CPU で約 11 分。BOXP-673 の 26,034 本は同じ環境で約 3 分、CI では約 40 秒だった）
 ```
 
 `cover N` は 2 種類の手順を出す。出力は決定的。
 
-1. 初期状態から N-1 手以内で届く全ての状態について、そこからの 24 操作を 1 回ずつ（意味は `../lock-model/README.md` と同じ）。N = 5 で 43,563 本。
-2. **途中の状態から始める手順**（`seeds`）。短い手順では届かない場面を、決めた操作列で作ってから、そこから 2 手以内で届く全ての状態について 24 操作を 1 回ずつ（出発点の後に最長 3 手）。計 10,999 本。
+1. 初期状態から N-1 手以内で届く全ての状態について、そこからの 24 操作を 1 回ずつ（意味は `../lock-model/README.md` と同じ）。N = 5 で 43,839 本。
+2. **途中の状態から始める手順**（`seeds`）。短い手順では届かない場面を、決めた操作列で作ってから、そこから 2 手以内で届く全ての状態について 24 操作を 1 回ずつ（出発点の後に最長 3 手）。計 15,187 本。
    出発点も初期状態からの操作列なので、再生では実装も同じ操作を実行してその状態に入る（状態を直接書き込まない）。
 
 | 出発点 | 操作列 | 届くようになる場面 |
@@ -112,6 +115,8 @@ bb ../task-board-gate-budget-trace-test.bb                  # 再生（Lean 不�
 | T1 が PR 2 件の持ち主で 3/4 | `s1,p1b,f1a,e1,s1,f1b,e1,s1,f1a,e1` | PR 数に応じた上限の境界（3 回失敗した後も始まり、4 回目の失敗で上限 4 に達する）、除外で上限が 2 に下がると始まらない（規則 8・4） |
 | T1 が 1/2 の run の中で受領（BOXP-749 の形） | `s1,f1a,e1,s1,v1` | 計上の直前の補充（2/3 で止まらない）、再配送・2 件目の受領（規則 11） |
 | T1 が補充を 2 回使い切った | `s1,f1a,e1,v1,s1,f1a,e1,v1,s1,f1a,e1` | 3 件目の受領で補充しない（規則 11 の回数の上限） |
+| 両方の ticket が P1 を合格で通した | `s1,p1a,e1,s2,p2a,e2` | 失敗が 0 件でも PR の予約が衝突する（規則 10、BOXP-1544） |
+| T1 は P1、T2 は P2 を合格で通した | `s1,p1a,e1,s2,p2b,e2` | 別々の PR の持ち主どうしは互いを止めない（規則 5・10、BOXP-1544） |
 
 出発点を足した理由: 初期状態から深さ 5 だけでは、PR の予約の衝突（最短 8 手）に届かず、衝突の判定を壊した変異を見逃した。
 深さを 6 に上げる案（72,581 本・再生 約 130 秒）でも届かないので、深さではなく出発点で補った。経緯と数字は

@@ -377,7 +377,7 @@
     (with-env
       (setup! {"BOXP-2" {:last-run :interrupted}})
       (let [at-reservation (atom nil)]
-        (with-redefs [reserve-gate-budget-run! (fn [id run-id _] (reset! at-reservation [run-id (last-run-interrupted? id)]) false)]
+        (with-redefs [reserve-gate-budget-run! (fn [id run-id] (reset! at-reservation [run-id (last-run-interrupted? id)]) false)]
           (process-card-inner! (first (candidate-cards))))
         (is (string? (first @at-reservation)))
         (is (true? (second @at-reservation))))))

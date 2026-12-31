@@ -5458,30 +5458,64 @@ test_gate_failure_budget_concurrent_start_on_shared_pr_is_serialized() {
   mkdir -p "${bin}"
   make_fake_codex "${bin}"
   make_fake_gh "${bin}"
-  # Two tickets referencing PR 601 start in separate runner processes at
-  # the same time: only one may hold the PR reservation.
-  write_board "${vault}" "- [ ] [[Tickets/BOXP-472|BOXP-472: seed]] #ticket status::in-progress"
-  write_ticket "${vault}" BOXP-472 in-progress codex boxp/example
-  budget_fail_tick "${vault}" "${state}" "${bin}" seed 601 CODEX_TASK_BOARD_GATE_FAILURE_BUDGET=2
+  # Two tickets that both took PR 601 through the gate start in separate runner
+  # processes at the same time: only one may hold the PR reservation.
+  for t in BOXP-473 BOXP-474; do
+    write_board "${vault}" "- [ ] [[Tickets/${t}|${t}: seed]] #ticket status::in-progress"
+    write_ticket "${vault}" "${t}" in-progress codex boxp/example
+    budget_fail_tick "${vault}" "${state}" "${bin}" "seed-${t}" 601 CODEX_TASK_BOARD_GATE_FAILURE_BUDGET=3
+  done
   write_board "${vault}" "- [ ] [[Tickets/BOXP-473|BOXP-473: race a]] #ticket status::in-progress
 - [ ] [[Tickets/BOXP-474|BOXP-474: race b]] #ticket status::in-progress"
   for t in BOXP-473 BOXP-474; do
-    write_ticket "${vault}" "${t}" in-progress codex boxp/example
-    printf '%s\n' '- continue https://github.com/boxp/example/pull/601' >>"${vault}/Tickets/${t}.md"
-  done
-  for t in BOXP-473 BOXP-474; do
-    PATH="${bin}:$PATH" GH_FAKE_CHECKS='[{"name":"r","status":"COMPLETED","conclusion":"FAILURE"}]' CODEX_FAKE_SLEEP=3 CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/601\nTASK_BOARD_RESULT: review' CODEX_TASK_BOARD_GATE_FAILURE_BUDGET=2 CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket "${t}" >/dev/null &
+    PATH="${bin}:$PATH" GH_FAKE_CHECKS='[{"name":"r","status":"COMPLETED","conclusion":"FAILURE"}]' CODEX_FAKE_SLEEP=3 CODEX_FAKE_MESSAGE=$'Created PR: https://github.com/boxp/example/pull/601\nTASK_BOARD_RESULT: review' CODEX_TASK_BOARD_GATE_FAILURE_BUDGET=3 CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket "${t}" >/dev/null &
   done
   wait
-  [[ "$(($(budget_run_count "${state}" BOXP-473) + $(budget_run_count "${state}" BOXP-474)))" == 1 ]] || fail "concurrent starts on one PR must be serialized"
-  [[ "$(bb -e '(let [b (read-string (slurp (first *command-line-args*)))] (println (count (filter #(= "boxp/example#601" (:pr %)) (vals (:failures b))))))' "${state}/gate-failure-budget.edn")" == 2 ]] || fail "serialized failures must be recorded for PR 601"
+  [[ "$(($(budget_run_count "${state}" BOXP-473) + $(budget_run_count "${state}" BOXP-474)))" == 3 ]] || fail "concurrent starts on one PR must be serialized"
+  [[ "$(bb -e '(let [b (read-string (slurp (first *command-line-args*)))] (println (count (filter #(= "boxp/example#601" (:pr %)) (vals (:failures b))))))' "${state}/gate-failure-budget.edn")" == 3 ]] || fail "serialized failures must be recorded for PR 601"
+  # Spec rule 12: the refused ticket says once which PR and ticket it waits for.
+  [[ "$(cat "${vault}"/Tickets/BOXP-47[34].md | grep -c '開始待ち（')" == 1 ]] || fail "the refused start must be noted once"
   # The loser may start on a later tick after the reservation is released.
   for t in BOXP-473 BOXP-474; do
-    if [[ "$(budget_run_count "${state}" "${t}")" == 0 ]]; then
-      PATH="${bin}:$PATH" CODEX_TASK_BOARD_GATE_FAILURE_BUDGET=2 CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket "${t}" >/dev/null
-      [[ "$(budget_run_count "${state}" "${t}")" == 1 ]] || fail "released PR must allow the other ticket"
+    if [[ "$(budget_run_count "${state}" "${t}")" == 1 ]]; then
+      grep -q '開始待ち（.*PR=boxp/example#601' "${vault}/Tickets/${t}.md" || fail "the start wait must name the PR"
+      PATH="${bin}:$PATH" CODEX_TASK_BOARD_GATE_FAILURE_BUDGET=3 CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket "${t}" >/dev/null
+      [[ "$(budget_run_count "${state}" "${t}")" == 2 ]] || fail "released PR must allow the other ticket"
     fi
   done
+}
+
+test_gate_failure_budget_pr_url_in_notes_does_not_block_start() {
+  # BOXP-1544 (spec rule 10): each ticket has its own PR and its Notes carry the URL of
+  # the other's (the shape of BOXP-1529 / 1530). A live run of one must not hold the other.
+  local tmp vault state bin t
+  tmp="$(mktemp -d)"
+  vault="${tmp}/vault"
+  state="${tmp}/state"
+  bin="${tmp}/bin"
+  mkdir -p "${bin}"
+  make_fake_codex "${bin}"
+  make_fake_gh "${bin}"
+  for t in BOXP-475:701 BOXP-476:702; do
+    write_board "${vault}" "- [ ] [[Tickets/${t%:*}|${t%:*}: seed]] #ticket status::in-progress"
+    write_ticket "${vault}" "${t%:*}" in-progress codex boxp/example
+    budget_fail_tick "${vault}" "${state}" "${bin}" "seed-${t%:*}" "${t#*:}"
+  done
+  printf '%s\n' '- handover: see https://github.com/boxp/example/pull/702' >>"${vault}/Tickets/BOXP-475.md"
+  printf '%s\n' '- handover: see https://github.com/boxp/example/pull/701' >>"${vault}/Tickets/BOXP-476.md"
+  write_board "${vault}" "- [ ] [[Tickets/BOXP-475|BOXP-475: a]] #ticket status::in-progress
+- [ ] [[Tickets/BOXP-476|BOXP-476: b]] #ticket status::in-progress"
+  PATH="${bin}:$PATH" CODEX_FAKE_SLEEP=15 CODEX_FAKE_MESSAGE=$'TASK_BOARD_RESULT: blocked' CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket BOXP-476 >/dev/null &
+  for _ in {1..100}; do
+    [[ "$(budget_run_count "${state}" BOXP-476)" == 2 ]] && break
+    sleep 0.1
+  done
+  [[ "$(budget_run_count "${state}" BOXP-476)" == 2 ]] || fail "the holder did not start"
+  PATH="${bin}:$PATH" CODEX_FAKE_MESSAGE=$'TASK_BOARD_RESULT: blocked' CODEX_TASK_BOARD_VAULT="${vault}" CODEX_TASK_BOARD_ROOT="${state}" bb "${RUNNER}" tick --ticket BOXP-475 >/dev/null
+  kill -0 $! 2>/dev/null || fail "the holder finished before the other ticket was tried"
+  [[ "$(budget_run_count "${state}" BOXP-475)" == 2 ]] || fail "a PR URL in Notes must not hold a start"
+  assert_file_not_contains "${vault}/Tickets/BOXP-475.md" '開始待ち（'
+  wait
 }
 
 test_gate_failure_budget_grant_resume_and_no_reset_on_success() {
