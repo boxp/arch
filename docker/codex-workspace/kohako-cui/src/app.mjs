@@ -205,7 +205,9 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     'ctrl-r': () => settle(sender.recheck()),
   }
   function input(event) {
-    if (!(event.key === 'ctrl-c' || event.key === 'ctrl-d')) confirm = null
+    // 盤の ^D は半画面送り。終了は ^C だけ。
+    const quits = event.key === 'ctrl-c' || (event.key === 'ctrl-d' && (signingIn() || !board.open))
+    if (!quits) confirm = null
     if (event.key !== 'enter' && !confirm) hint = ''
     if (signingIn()) {
       // ログイン画面では書きかけに触らない。
@@ -213,8 +215,9 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
       else if (event.key === 'ctrl-l') signIn()
       else if (event.key === 'ctrl-c' || event.key === 'ctrl-d') quit()
     } else if (board.open) {
-      // 盤では文字を打っても何も起きない。書きかけにも触らない。
-      if (['ctrl-c', 'ctrl-d', 'ctrl-l', 'ctrl-o', 'ctrl-t'].includes(event.key)) KEYS[event.key]()
+      // 盤で打った文字は移動にだけ使う。書きかけには触らない。
+      if (event.text) board.type(event.text)
+      else if (['ctrl-c', 'ctrl-l', 'ctrl-o', 'ctrl-t'].includes(event.key)) KEYS[event.key]()
       else if (event.key) board.input(event.key)
     } else if (event.text) {
       // biome-ignore lint/suspicious/noControlCharactersInRegex: ASCII 以外を含むか

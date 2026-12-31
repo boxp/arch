@@ -186,7 +186,7 @@ const nameOnly = { depth: 256, lines: (name, scale) => Array.from({ length: 36 /
 const bare = (l) => l.replace(/\x1b\[[0-9;]*m/g, '')
 function withParts(over = {}) {
   const spoken = [], speech = { phase: 'off', message: '', toggle: () => { speech.phase = speech.phase === 'off' ? 'ready' : 'off' }, reply: (id, text) => spoken.push(text), stop: () => false }
-  let clock = Date.UTC(2026, 11, 26, 3, 0), naps = 0, tell
+  let clock = Date.UTC(2026, 11, 26, 3, 0), naps = 0, tell, quits = 0
   const bff = createFakeBff({ now: () => clock }), asked = [], sent = []
   const api = {
     send: async (m) => { sent.push(m.text); return bff.receive(m) },
@@ -200,10 +200,11 @@ function withParts(over = {}) {
     },
     ...over,
   }
-  const app = createApp({ api, now: () => clock, sleep: () => new Promise((r) => { if (++naps <= 200) setImmediate(r) }), faces: nameOnly, makeSpeech: (changed) => { tell = changed; return speech } })
+  const app = createApp({ api, now: () => clock, sleep: () => new Promise((r) => { if (++naps <= 200) setImmediate(r) }), faces: nameOnly, onQuit: () => quits++, makeSpeech: (changed) => { tell = changed; return speech } })
   const keys = createKeys()
   return {
     app, bff, sent, asked, spoken, speech,
+    get quits() { return quits },
     fail: (message) => { Object.assign(speech, { phase: 'failed', message }); tell() },
     type: (s) => keys.feed(Buffer.from(s)).forEach(app.input),
     tick: (ms) => { clock += ms },
@@ -317,6 +318,22 @@ test('盤を見て戻っても書きかけは残り、何も送らない。盤�
   assert.deepEqual(t.asked, ['board', 'board/tickets/BOXP-1'])
   t.type('\x0f\x0f')
   assert.match(t.lines().join('\n'), /> 明日の/)
+})
+
+test('盤の ^D は半画面送りで終了しない。文字は書きかけに入らない。会話へ戻れば ^D 2 回で終了', async () => {
+  const t = withParts({})
+  t.type('明日の')
+  t.type('\x04')
+  t.type('\x0f')
+  await t.settle()
+  t.type('\x04\x04jkhlGgg')
+  assert.equal(t.quits, 0)
+  t.type('\x0f')
+  assert.match(t.lines().join('\n'), /> 明日の$/m)
+  t.type('\x04')
+  assert.equal(t.quits, 0)
+  t.type('\x04')
+  assert.equal(t.quits, 1)
 })
 
 test('声に渡すのは、ここから送った発言の返事だけ。前の会話・ほかの画面の返事・読み直しは渡さない', async () => {

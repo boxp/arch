@@ -88,8 +88,11 @@ const ERRORS = { login: 'ログイン切れです。^L で入り直せます。'
 const problem = ({ status, body }) =>
   status === 401 || status === 403 ? 'login' : status === 404 ? 'missing' : /_disabled$/.test(body?.error ?? '') ? 'off' : 'cut'
 
+// vim と同じ文字での操作。G と gg は端へ。
+const VIM = { h: 'left', j: 'down', k: 'up', l: 'right', G: 'end' }
+
 export function createBoard({ get, now = Date.now, onChange = () => {}, refreshMs = 60_000 }) {
-  let open = false, tab = 0, detail = null, page = 10
+  let open = false, tab = 0, detail = null, page = 10, g = false
   const kinds = [TASK, INCIDENT]
   const lists = kinds.map(() => ({ lanes: null, at: 0, tried: 0, error: null, loading: false, folded: new Map(), selected: null, top: 0 }))
   const list = () => lists[tab]
@@ -154,6 +157,7 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
     onChange()
   }
 
+  const half = () => Math.max(1, Math.floor(page / 2))
   function listKey(key) {
     const l = list(), all = rows(l), i = at(l, all)
     const go = (n) => {
@@ -164,6 +168,8 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
     else if (key === 'down') go(i + 1)
     else if (key === 'pageup' || key === 'ctrl-b') go(i - page)
     else if (key === 'pagedown' || key === 'ctrl-f') go(i + page)
+    else if (key === 'ctrl-u') go(i - half())
+    else if (key === 'ctrl-d') go(i + half())
     else if (key === 'home' || key === 'ctrl-a') go(0)
     else if (key === 'end' || key === 'ctrl-e') go(all.length - 1)
     else if (key === 'left') go(heads.filter((n) => n < i).at(-1) ?? 0)
@@ -188,6 +194,8 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
     else if (key === 'down') go(detail.top + 1)
     else if (key === 'pageup' || key === 'ctrl-b') go(detail.top - page + 1)
     else if (key === 'pagedown' || key === 'ctrl-f') go(detail.top + page - 1)
+    else if (key === 'ctrl-u') go(detail.top - half())
+    else if (key === 'ctrl-d') go(detail.top + half())
     else if (key === 'home' || key === 'ctrl-a') go(0)
     else if (key === 'end' || key === 'ctrl-e') go(length)
     else if (key === 'left') go(heads.filter((n) => n < detail.top).at(-1) ?? 0)
@@ -219,6 +227,7 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
     toggle() {
       open = !open
       detail = null
+      g = false
       if (open && now() - list().tried > 5000) void load()
     },
     /** 一覧を開いている間だけ、時間がたっていれば読み直す。 */
@@ -226,8 +235,18 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
       if (open && !detail && now() - list().tried >= refreshMs) void load()
     },
     input(key) {
+      g = false
       if (detail) detailKey(key)
       else listKey(key)
+    },
+    /** 打った文字。続けて届いた分は 1 字ずつ見る。割り当ての無い字は何もしない。 */
+    type(text) {
+      for (const ch of text) {
+        const top = ch === 'g' && g
+        if (top) this.input('home')
+        else if (Object.hasOwn(VIM, ch)) this.input(VIM[ch])
+        g = ch === 'g' && !top
+      }
     },
     /** ちょうど height 行。どの行も cols 桁以内。cursor は選んでいる行。 */
     render(height, cols) {
@@ -261,7 +280,7 @@ export function createBoard({ get, now = Date.now, onChange = () => {}, refreshM
       }
       body = body.slice(0, page)
       while (body.length < page) body.push('')
-      const help = detail ? '↑↓ 送る  ←→ 節  Esc 一覧へ  ^O 会話へ' : '↑↓ 選ぶ  ←→ 列  Enter 開く  Tab 盤を替える  Esc 会話へ'
+      const help = detail ? '↑↓jk 送る  ←→hl 節  Esc 一覧へ  ^O 会話へ' : '↑↓jk 選ぶ  ←→hl 列  Enter 開く  Tab 盤を替える  Esc 会話へ'
       return { lines: [head, ...body], cursor: detail ? 0 : cursor + 1, help }
     },
   }
