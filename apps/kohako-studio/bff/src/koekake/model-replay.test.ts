@@ -21,6 +21,8 @@ async function replay(start: number, fin: number, seq: string) {
   let now = start
   let disk: unknown
   let n = 0
+  let last: { text: string; requestId: string } | undefined
+  const held: string[] = []
   let shown = 0
   let result = false
   const open = () =>
@@ -46,9 +48,9 @@ async function replay(start: number, fin: number, seq: string) {
       .map((i) => (i.at - ZERO) / UNIT)
       .sort((a, b) => a - b)
       .join(',') || '-'
-  const tell = async (text: string) => {
+  const tell = async (text: string, requestId = `req-${++n}`) => {
     const before = times()
-    await k.observe({ text, home: true, requestId: `req-${++n}`, accepted: true })
+    await k.observe({ text, home: true, requestId, accepted: true })
     return times() !== before
   }
   for (const e of seq) {
@@ -56,16 +58,31 @@ async function replay(start: number, fin: number, seq: string) {
     if (TICK[e] !== undefined) {
       now += TICK[e]
       await k.sweep()
-    } else if (ADD[e] !== undefined) result = await tell(`${say(now + ADD[e])}に声をかけて`)
-    else if (MOVE[e] !== undefined) result = await tell(`声かけを${say(now + MOVE[e])}に変えて`)
+    } else if (ADD[e] !== undefined) {
+      const text = `${say(now + ADD[e])}に声をかけて`
+      result = await tell(text)
+      last = { text, requestId: `req-${n}` }
+    } else if (MOVE[e] !== undefined) result = await tell(`声かけを${say(now + MOVE[e])}に変えて`)
     else if (e === 'C') result = await tell('声かけは全部取り消して')
     else if (e === 'D') result = await tell('声かけはやめて')
     else if (e === 'Z') await tell('今日は寒いね')
     else if (e === 'F') {
       const p = k.peek()
-      result = !!p && !!(await k.claim(p.id))
+      result = !!p && !!(await k.claim(p.id)) && (await k.confirm(p.id))
       if (result) shown++
-    } else if (e === 'R') k = await open()
+    } else if (e === 'T') {
+      const p = k.peek()
+      result = !!p && !!(await k.claim(p.id))
+      if (p && result) held.push(p.id)
+    } else if (e === 'S') {
+      // 取消や時計で流れた分は、画面がもう持っていない。いちばん新しい分を確かめる。
+      const id = held.pop()
+      result = await k.confirm(id)
+      if (result) shown++
+      // 一度通った確認は、もう通らない。
+      if (await k.confirm(id)) shown++
+    } else if (e === 'A') await tell(last?.text ?? '', last?.requestId)
+    else if (e === 'R') k = await open()
     else throw Error(`unknown event ${e}`)
   }
   return `${result ? 1 : 0} ${now} ${times()} ${shown}`

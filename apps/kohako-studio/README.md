@@ -113,3 +113,7 @@ BFF は家の発言だけで位置を受け付け、10分より古い位置は�
 ## VRChat の部屋の試用（BOXP-1403）
 
 `home.html?vrchat=1` にだけ出る欄です。模擬の場面を選ぶと、部屋の中のコハコから見えている物（状態値。画像ではない）を、その発言の指示にだけ足します。接触の受信は、本人が始めている間だけ BFF が UDP の口（`KOHAKO_VRCHAT_OSC_PORT`、未設定なら使えない）を開き、許可した真偽 1 つだけを読みます。どちらも 60 分で終わり、何も保存しません。仕様は Obsidian の `Projects/kohako-home/vrchat-room-spec.md`。
+
+## 頼まれた時刻の声かけ（BOXP-1568、7 日だけの試行）
+
+本人が家の画面で「15時に声をかけて」とはっきり頼むと、BFF（`bff/src/koekake/`）が覚え、その時刻から 30 分以内に家が開いていれば、コハコの発言として 1 回だけ出します。登録も時刻の計算もコードが行い、AI の呼び出しは増えません。BFF の環境 `KOHAKO_KOEKAKE_START_AT`（時差つきの ISO 8601）から 7 日で自動的に終わり、外すと残っている約束も消えます。保存は `KOHAKO_DATA_DIR/koekake.json` だけです。ログは `kohako_koekake <日> <出来事>` で、話題も発言も出しません。仕様は vault の `Projects/kohako-home-koekake/spec.md`、順序の決まりは `bff/contract/koekake-model/`（Lean）、実ブラウザの確認は `verify/home/koekake1568.mjs`。

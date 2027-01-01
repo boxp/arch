@@ -1,6 +1,6 @@
 name: Test Kohako Koekake Model
 
-# BOXP-1568: Lean model of the kohako-home "speak once at the time the owner asked for" prototype
+# BOXP-1568: Lean model of the kohako-home "speak once at the time the owner asked for" trial
 # (apps/kohako-studio/bff/contract/koekake-model/). It checks the proofs (no sorry, no
 # added axiom) and that cases.txt.gz is what the model generates.
 # The implementation replay of cases.txt.gz runs in the bff unit tests (Docker build).

@@ -139,6 +139,7 @@ import { chibiVoice, createChibiEngine } from './chibi'
 import { createLocalAsr, type LocalAsrStatus } from './local-asr'
 import { announcementText, canSpeak, spokenText } from './noticeSpeech'
 import { initTalk } from './talk'
+import { initKoekake } from './koekake'
 import { createAsrWatch, parsePrefs, parseVoice, parseVolume, type Prefs } from './prefs'
 import { createAvatarSource, wantsLight } from './avatar-set'
 import {
@@ -4912,6 +4913,35 @@ const talk = initTalk({
       speechNext = 0
       playReply()
     }
+  },
+})
+/** BOXP-1568: 頼まれた時刻の声かけ（7 日間の試行）。コハコの発言として 1 回だけ出す。返事はいつもの入力欄から。 */
+initKoekake({
+  call,
+  free: () => canAnnounce() && el('notice-actions').hidden && el('reply-choices').hidden && !message.value.trim(),
+  show: (id, text) => {
+    const speak = canSpeak({
+      on: speech.checked,
+      voice: prefs.voice,
+      deviceVoice: !!speaker,
+      resumePending: !resumeSpeech.hidden,
+    })
+    // くつろぎ中でも、次の話まで吹き出しに残す（席を外していても後で読める）。
+    setBubble(text, false, true)
+    addHistory('コハコ', text, Date.now(), id)
+    stage?.setEmotion('smile')
+    report.koekake = { shownAt: Date.now(), speak }
+    if (speak) {
+      clearSpeechResume()
+      speechChunks = splitVoiceSentences(splitSentences(spokenText(text)))
+      speechNext = 0
+      playReply()
+    }
+  },
+  forget: (id) => {
+    const said = history.find((e) => e.rid === id)?.text
+    pruneHistory([id])
+    if (said !== undefined && bubbleText === said) setBubble('（前の声かけの表示を終了しました）')
   },
 })
 // 家の盤。段 1 は閲覧、段 2a で並べ替え・メモ（本人で適用口が開いている時だけ）。

@@ -1,4 +1,4 @@
-// BOXP-1568: 頼まれた時刻に一度だけ声をかける試作（未配線）。期待値は仕様（vault Projects/kohako-home-koekake/spec.md の
+// BOXP-1568: 頼まれた時刻に一度だけ声をかける試行。期待値は仕様（vault Projects/kohako-home-koekake/spec.md の
 // 決まりと具体例）から取る。順序の決まりは model-replay.test.ts。発言・通知はすべて架空。
 import { describe, expect, it } from 'vitest'
 import { createKoekake, PERIOD_MS } from './koekake.js'
@@ -14,7 +14,8 @@ async function setup(over: { start?: number | null; saved?: unknown; at?: string
     disk: over.saved as unknown,
     busy: false,
     fail: false,
-    notices: [] as { at: number; text: string }[],
+    notices: [] as { at: number; text: string; cron?: boolean }[],
+    replies: {} as Record<string, string | null>,
     logs: [] as string[],
   }
   const open = () =>
@@ -29,7 +30,8 @@ async function setup(over: { start?: number | null; saved?: unknown; at?: string
       now: () => s.now,
       ...(over.start === null ? {} : { startAt: over.start ?? START }),
       busy: () => s.busy,
-      notices: (since) => s.notices.filter((n) => n.at >= since).map((n) => n.text),
+      notices: (since, cron) => s.notices.filter((n) => n.at >= since && (!cron || n.cron)).map((n) => n.text),
+      reply: (id) => s.replies[id],
       log: (line) => s.logs.push(line),
       sweepMs: 0,
     })
@@ -51,7 +53,8 @@ async function setup(over: { start?: number | null; saved?: unknown; at?: string
     open: async (at: string) => {
       s.now = jst(at)
       const p = x.k.peek()
-      return p ? ((await x.k.claim(p.id))?.text ?? null) : null
+      const got = p ? await x.k.claim(p.id) : null
+      return got && (await x.k.confirm(got.id)) ? got.text : null
     },
   }
   return x
@@ -81,7 +84,7 @@ describe('登録と声かけ（例 1・18・19・22）', () => {
     await y.say(DENTIST)
     expect(await y.open('2027-01-05T15:30')).toBeNull()
     await y.k.sweep()
-    expect(y.s.disk).toEqual({ v: 1, items: [] })
+    expect(y.s.disk).toMatchObject({ v: 1, items: [] })
     expect(y.s.logs.join('\n')).toContain('expired')
   })
   it('2 つの画面が同時に受け取っても一度だけ', async () => {
@@ -114,10 +117,13 @@ describe('登録と声かけ（例 1・18・19・22）', () => {
 })
 
 describe('期間・上限・重複（決まり 4・7・18）', () => {
-  it('開始時刻が無い・始まる前・終わった後は、登録も声かけもない', async () => {
+  it('開始時刻が無い・始まる前・終わった後は、登録も声かけもない。終わった後は、そう伝える', async () => {
     for (const over of [{ start: null }, { start: NOW + MIN }, { start: NOW - PERIOD_MS }]) {
       const x = await setup(over)
-      expect(await x.say(DENTIST)).toBeUndefined()
+      const note = await x.say(DENTIST)
+      if (over.start === NOW - PERIOD_MS) expect(note).toContain('登録していません')
+      else expect(note).toBeUndefined()
+      expect(await x.say('今日は寒いね')).toBeUndefined()
       expect(x.waits()).toEqual([])
     }
   })
@@ -126,7 +132,7 @@ describe('期間・上限・重複（決まり 4・7・18）', () => {
     await x.say(DENTIST)
     const y = await setup({ start: null, saved: x.s.disk })
     await y.k.sweep()
-    expect(y.s.disk).toEqual({ v: 1, items: [] })
+    expect(y.s.disk).toMatchObject({ v: 1, items: [] })
   })
   it('期間の外の時刻は登録せず、理由を伝える', async () => {
     const x = await setup()
@@ -161,7 +167,7 @@ describe('期間・上限・重複（決まり 4・7・18）', () => {
       expect(!!(await x.open('2027-01-05T15:00'))).toBe(ok)
       if (ok) continue
       await x.k.sweep()
-      expect(x.s.disk).toEqual({ v: 1, items: [] })
+      expect(x.s.disk).toMatchObject({ v: 1, items: [] })
       expect(x.s.logs.join('\n')).toContain('notice')
     }
   })
@@ -277,14 +283,14 @@ describe('変更と取消（例 16・17・21）', () => {
     const x = await setup()
     await x.say(DENTIST)
     expect(await x.say('やっぱり声かけはやめて')).toContain('取り消しました')
-    expect(x.s.disk).toEqual({ v: 1, items: [] })
+    expect(x.s.disk).toMatchObject({ v: 1, items: [] })
     expect(await x.open('2027-01-05T15:00')).toBeNull()
   })
   it('記録拒否で約束を消して伝える。同じ発言で頼まれても登録しない', async () => {
     const x = await setup()
     await x.say(DENTIST)
     expect(await x.say('今日は記録なしで')).toContain('消しました')
-    expect(x.s.disk).toEqual({ v: 1, items: [] })
+    expect(x.s.disk).toMatchObject({ v: 1, items: [] })
     expect(await x.say('今日は記録なしで')).toBeUndefined()
     expect(await x.say('15時に声をかけて。記録はしないで')).toContain('登録していません')
     expect(x.waits()).toEqual([])
@@ -310,6 +316,7 @@ describe('受け取った後に待った画面（決まり 12）', () => {
   it('何も無ければ出してよい。知らない番号は出さない', async () => {
     const { k, id } = await claimed()
     expect(await k.confirm(id)).toBe(true)
+    expect(await k.confirm(id)).toBe(false)
     expect(await k.confirm('other')).toBe(false)
   })
   it('待つ間に取り消した・会話が始まった・期限が切れたら出さない', async () => {
@@ -337,7 +344,7 @@ describe('返事・保存・ログ（決まり 15〜17・19）', () => {
     expect(await x.say('天気は？')).toBeUndefined()
     x.s.now = jst('2027-01-05T16:00')
     await x.k.sweep()
-    expect(x.s.disk).toEqual({ v: 1, items: [] })
+    expect(x.s.disk).toMatchObject({ v: 1, items: [] })
     const y = await setup()
     await y.say(DENTIST)
     await y.open('2027-01-05T15:00')
@@ -379,16 +386,16 @@ describe('返事・保存・ログ（決まり 15〜17・19）', () => {
     expect(await x.open('2027-01-05T15:00')).toBeNull()
     x.s.fail = false
     await x.k.sweep()
-    expect(x.s.disk).toEqual({ v: 1, items: [] })
+    expect(x.s.disk).toMatchObject({ v: 1, items: [] })
   })
-  it('読めない保存は捨て、空から始める', async () => {
+  it('読めない保存は捨て、止まった状態から始める', async () => {
     for (const saved of [null, 'x', { v: 2 }, { v: 1, items: [{ at: 'x' }] }]) {
       const x = await setup({ saved })
       expect(x.k.snapshot().items).toEqual([])
       await x.k.sweep()
-      expect(x.s.disk).toEqual({ v: 1, items: [] })
-      await x.say(DENTIST)
-      expect(x.waits()).toHaveLength(1)
+      expect(x.s.disk).toMatchObject({ v: 1, items: [] })
+      expect(await x.say(DENTIST)).toContain('止めて')
+      expect(x.waits()).toEqual([])
     }
   })
   it('ログに話題も発言も出さない', async () => {
@@ -403,5 +410,146 @@ describe('返事・保存・ログ（決まり 15〜17・19）', () => {
     for (const word of ['registered', 'asked', 'changed', 'shown', 'cancelled']) expect(logs).toContain(word)
     expect(logs).toContain('late_min=10')
     expect(logs).not.toMatch(/歯医者|声/)
+  })
+})
+
+describe('取消と、出した声かけ・受け取り済みの声かけ（決まり 9・15、例 25・26）', () => {
+  it('例 25: 受け取り済みでまだ出していない声かけは、ほかの約束があってもなくても、取消で出なくなる', async () => {
+    for (const other of [true, false]) {
+      const x = await setup()
+      await x.say(DENTIST)
+      if (other) await x.say('16時に声をかけて')
+      x.s.now = jst('2027-01-05T15:00')
+      const id = x.k.peek()?.id
+      expect(await x.k.claim(id)).not.toBeNull()
+      // 出していないものを「声をかけた」とは伝えない。
+      expect(await x.say('声かけはやめて')).not.toContain('声をかけた文')
+      expect(await x.k.confirm(id)).toBe(false)
+    }
+  })
+  it('例 26: 別の約束を取り消しても、出した声かけへの返事には元の文を添える', async () => {
+    const x = await setup()
+    await x.say(DENTIST)
+    await x.say('16時に声をかけて')
+    await x.open('2027-01-05T15:00')
+    // 取消の発言そのものが最初の返事なら、そこに添える。
+    const note = await x.say('16時の声かけはやめて')
+    expect(note).toContain('「歯医者」の件で')
+    expect(note).toContain('取り消しました')
+    expect(x.waits()).toEqual([])
+    const y = await setup()
+    await y.say(DENTIST)
+    await y.open('2027-01-05T15:00')
+    expect(await y.say('声かけはやめて')).toContain('「歯医者」の件で')
+  })
+})
+
+describe('送り直し（決まり 18、例 27）', () => {
+  const text = '1分後に声をかけて'
+  it.each(['出した後', '取り消した後', '変更した後'])(
+    '%sに再起動しても、同じ受付番号では登録し直さない',
+    async (when) => {
+      const x = await setup()
+      await x.say(text, { requestId: 'same' })
+      if (when === '出した後') expect(await x.open('2027-01-05T13:01')).toContain('お約束の時間です')
+      if (when === '取り消した後') await x.say('声かけはやめて')
+      if (when === '変更した後') {
+        await x.say('声かけを5分後に変えて', { requestId: 'move' })
+        x.s.now += MIN
+        await x.reopen()
+        await x.say('声かけを5分後に変えて', { requestId: 'move' })
+        expect(x.waits()).toEqual(['01-05T13:05'])
+        return
+      }
+      await x.reopen()
+      expect(await x.say(text, { requestId: 'same' })).toContain('処理済み')
+      expect(x.waits()).toEqual([])
+      expect(x.s.logs.filter((l) => l.includes('registered'))).toHaveLength(1)
+    },
+  )
+  it('残すのは受付番号だけで、10 分で消す', async () => {
+    const x = await setup()
+    await x.say(DENTIST, { requestId: 'same' })
+    await x.say('声かけはやめて')
+    expect(JSON.stringify(x.s.disk)).toContain('same')
+    expect(JSON.stringify(x.s.disk)).not.toContain('歯医者')
+    x.s.now += 10 * MIN
+    await x.k.sweep()
+    expect(x.s.disk).toEqual({ v: 1, items: [], seen: [] })
+  })
+})
+
+describe('停止（決まり 21、例 28・29）', () => {
+  const stopped = async (x: Awaited<ReturnType<typeof setup>>, reason: string) => {
+    expect(x.s.logs.join('\n')).toContain(`stopped reason=${reason}`)
+    expect(x.s.disk).toMatchObject({ items: [], stopped: reason })
+    await x.reopen()
+    expect(await x.say('18時に声をかけて')).toContain('登録していません')
+    expect(x.waits()).toEqual([])
+  }
+  it('例 28: 本人が止めると約束が消え、再起動しても登録しない。家の外で言っても効く', async () => {
+    for (const home of [true, false]) {
+      const x = await setup()
+      await x.say(DENTIST)
+      const note = await x.say('声かけの試しを止めて', { home, accepted: home })
+      if (home) expect(note).toContain('止めました')
+      expect(await x.open('2027-01-05T15:00')).toBeNull()
+      await stopped(x, 'owner')
+    }
+  })
+  it('止めた時、受け取り済みの声かけも出さない', async () => {
+    const x = await setup()
+    await x.say(DENTIST)
+    x.s.now = jst('2027-01-05T15:00')
+    const id = x.k.peek()?.id
+    await x.k.claim(id)
+    await x.say('もう声をかけないで')
+    expect(await x.k.confirm(id)).toBe(false)
+  })
+  it('例 29: 約束が無いのにコハコが声をかけると約束したら止まる', async () => {
+    const x = await setup()
+    await x.say('15時に歯医者があるんだ', { requestId: 'a' })
+    await x.k.sweep()
+    expect(x.k.snapshot().stopped).toBeUndefined()
+    x.s.replies.a = 'わかりました。15時に声をかけますね。'
+    await x.k.sweep()
+    await stopped(x, 'promise')
+  })
+  it('登録した時・約束がある時・ふつうの返答・失敗した返答では止まらない', async () => {
+    const x = await setup()
+    await x.say('今日は寒いね', { requestId: 'a' })
+    await x.say('ねえ', { requestId: 'b' })
+    await x.say(DENTIST, { requestId: 'c' })
+    await x.say('ありがとう', { requestId: 'd' })
+    Object.assign(x.s.replies, {
+      a: '寒いですね。',
+      b: null,
+      c: '今日の15時に声をかけますね。',
+      d: '15時に声をかけます。',
+    })
+    await x.k.sweep()
+    expect(x.k.snapshot().stopped).toBeUndefined()
+    expect(x.waits()).toHaveLength(1)
+  })
+  it('声をかけた後に、同じ話題のリマインダーが届いたら止まる。ほかの通知では止まらない', async () => {
+    const x = await setup()
+    await x.say(DENTIST)
+    await x.open('2027-01-05T15:00')
+    x.s.notices.push({ at: jst('2027-01-05T15:01'), text: '歯医者の記事' })
+    await x.k.sweep()
+    expect(x.k.snapshot().stopped).toBeUndefined()
+    x.s.notices.push({ at: jst('2027-01-05T15:02'), text: '歯医者の時間です', cron: true })
+    await x.k.sweep()
+    await stopped(x, 'reminder')
+  })
+  it('止めたことを書けなければ、書けるまで書き直す', async () => {
+    const x = await setup()
+    await x.say(DENTIST)
+    x.s.fail = true
+    await x.say('声かけの試しを止めて')
+    expect(await x.open('2027-01-05T15:00')).toBeNull()
+    x.s.fail = false
+    await x.k.sweep()
+    await stopped(x, 'owner')
   })
 })

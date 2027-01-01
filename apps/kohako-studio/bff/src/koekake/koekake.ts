@@ -1,18 +1,18 @@
 /**
  * BOXP-1568: 本人が家の通常会話ではっきり頼んだ時刻に、一度だけ声をかける（仕様 vault Projects/kohako-home-koekake/spec.md）。
- * **隔離試作。app.ts・server.ts には配線していない。** 前の試行（talk.ts）とは何も共有しない（BOXP-1567 で先に外せる）。
+ * 7 日だけの試行（KOHAKO_KOEKAKE_START_AT が無ければ無効）。前の試行（talk.ts）とは何も共有しない（BOXP-1567 で先に外せる）。
  * 登録・時刻・可否はここが決め、AI は呼ばない。コハコには結果を 1 行（observe の戻り値）で伝える。
  * 順序の決まりは contract/koekake-model/ のモデルと照合する。話題と発言はログに出さない。
  */
 import { randomBytes } from 'node:crypto'
 import { isRecord } from '../untrusted.js'
-import { answer, dayStart, type Heard, hear, type Known, quiet, type Why } from './parse.js'
+import { answer, dayStart, type Heard, hear, type Known, promises, quiet, type Why } from './parse.js'
 
 const MIN = 60_000
 const HOUR = 60 * MIN
 const DAY = 24 * HOUR
 const JST = 9 * HOUR
-/** 決まり 7: 期間の長さ。設定では変えられない（本人が決めるまでの仮の値）。 */
+/** 決まり 7: 期間の長さ。設定では変えられない（CD-02）。 */
 export const PERIOD_MS = 7 * DAY
 const MAX_WAITS = 3
 /** 決まり 11: 時刻から声をかけてよい長さ。 */
@@ -26,11 +26,31 @@ const NOTICE_MS = 30 * MIN
 /** 受け取った画面が、空くのを待ってから出してよい長さ。 */
 const SHOW_MS = 10 * MIN
 const NOTES_MAX = 50
+/** 決まり 18: 送り直しが届きうる長さ（発言の期限の上限、app.ts）。 */
+const RESEND_MS = 10 * MIN
+/** コハコの返答を待って見る長さ（決まり 21）。 */
+const CHECK_MS = 60 * MIN
+
+/** 決まり 19: 開始時刻の設定がある間だけ、家の指示文の末尾に足す（発言の種類で変えない）。 */
+export const koekakeInstructions =
+  ' 声かけの約束: ご主人さまが家の画面で「◯時に声をかけて」と頼むと、BFF が登録して、その発言の末尾に「［声かけの約束］」で始まる行を添えます。登録・変更・取消ができたかは、その行の通りに伝えてください。その行が無い発言では、あなたから時刻に声をかけることはできません。声をかける・話しかけると約束せず、頼まれたようなら「15時に声をかけて」のように時刻をはっきり言ってもらってください。声かけのために cron・リマインダー・通知を作らないでください（「リマインドして」「通知して」と頼まれた時は、今までどおりです）。'
 
 type Wait = { id: string; status: 'wait'; at: number; topic: string; requestId: string }
-type Shown = { id: string; status: 'shown'; at: number; text: string; shownAt: number; replyId?: string }
+/** held は画面が受け取ってまだ出していない、shown は出した（決まり 12）。shownAt はそうなった時刻。 */
+type Shown = {
+  id: string
+  status: 'held' | 'shown'
+  at: number
+  topic: string
+  text: string
+  shownAt: number
+  replyId?: string
+}
 type Item = Wait | Shown
-type State = { v: 1; items: Item[] }
+/** 止まった理由（決まり 21）。 */
+type Stop = 'owner' | 'promise' | 'reminder' | 'storage'
+/** seen は、登録・変更・取消をした発言の受付番号だけ（決まり 18）。 */
+type State = { v: 1; items: Item[]; seen: { requestId: string; until: number }[]; stopped?: Stop }
 
 const jst = (t: number) => new Date(t + JST)
 const dayOf = (t: number) => jst(t).toISOString().slice(0, 10)
@@ -63,9 +83,18 @@ const isItem = (x: unknown): x is Item =>
   isRecord(x) &&
   typeof x.id === 'string' &&
   Number.isSafeInteger(x.at) &&
+  typeof x.topic === 'string' &&
   (x.status === 'wait'
-    ? typeof x.topic === 'string' && typeof x.requestId === 'string'
-    : x.status === 'shown' && typeof x.text === 'string' && Number.isSafeInteger(x.shownAt))
+    ? typeof x.requestId === 'string'
+    : (x.status === 'held' || x.status === 'shown') && typeof x.text === 'string' && Number.isSafeInteger(x.shownAt))
+const isState = (x: unknown): x is State =>
+  isRecord(x) &&
+  x.v === 1 &&
+  Array.isArray(x.items) &&
+  x.items.every(isItem) &&
+  Array.isArray(x.seen) &&
+  x.seen.every((s) => isRecord(s) && typeof s.requestId === 'string' && Number.isSafeInteger(s.until)) &&
+  (x.stopped === undefined || typeof x.stopped === 'string')
 
 export async function createKoekake(opts: {
   /** load は、初回は undefined、読めない時は State でない値を返す。 */
@@ -75,8 +104,10 @@ export async function createKoekake(opts: {
   startAt?: number
   /** 家の会話が進行中か。 */
   busy: () => boolean
-  /** since から後に家へ届いた通知の題と本文（重なりを見るだけ）。 */
-  notices: (since: number) => string[]
+  /** since から後に家へ届いた通知の題と本文（重なりを見るだけ）。cron は Hermes のリマインダーだけ。 */
+  notices: (since: number, cron?: boolean) => string[]
+  /** その発言へのコハコの返答。まだなら undefined、返答なしで終わった・無いなら null。 */
+  reply?: (requestId: string) => string | null | undefined
   log?: (line: string) => void
   sweepMs?: number
 }) {
@@ -85,35 +116,52 @@ export async function createKoekake(opts: {
     (opts.log ?? ((line: string) => console.log(line)))(`kohako_koekake ${dayOf(now())} ${what}`)
   const end = opts.startAt === undefined ? Number.NEGATIVE_INFINITY : opts.startAt + PERIOD_MS
   const saved = await store.load()
-  const readable = isRecord(saved) && saved.v === 1 && Array.isArray(saved.items) && saved.items.every(isItem)
-  let state: State = readable ? { v: 1, items: saved.items as Item[] } : { v: 1, items: [] }
+  const readable = isState(saved)
+  // 読めない時は、止まっていたかも分からないので止める（決まり 16）。
+  let state: State = readable
+    ? saved
+    : { v: 1, items: [], seen: [], ...(saved === undefined ? {} : { stopped: 'storage' as const }) }
   // 読めない保存は次の見回りで上書きする。
   let dirty = !readable && saved !== undefined
   /** 確認中（決まり 5）。メモリだけに持つ。 */
   let asking: { until: number; known: Known; topic: string; change?: string } | undefined
   /** 受付番号 → 添えた 1 行（決まり 18）。 */
   const notes = new Map<string, string | undefined>()
+  /** いま処理している発言の受付番号。約束を変える保存に一緒に書く（決まり 18）。 */
+  let handling: string | undefined
+  /** 受付番号 → その発言の後に待っている約束があったか（決まり 21）。メモリだけに持つ。 */
+  const checks = new Map<string, { kept: boolean; until: number }>()
   let queue: Promise<unknown> = Promise.resolve()
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const result = queue.then(fn)
     queue = result.catch(() => undefined)
     return result
   }
-  /** 書けた時だけ反映する（登録・変更・出した）。 */
+  const nextState = (items: Item[], stopped = state.stopped): State => ({
+    v: 1,
+    items,
+    seen: [
+      ...state.seen.filter((s) => now() < s.until && s.requestId !== handling),
+      ...(handling === undefined ? [] : [{ requestId: handling, until: now() + RESEND_MS }]),
+    ],
+    ...(stopped ? { stopped } : {}),
+  })
+  /** 書けた時だけ反映する（登録・変更・受け取り・出した）。 */
   const commit = async (items: Item[]) => {
+    const to = nextState(items)
     try {
-      await store.save({ v: 1, items })
+      await store.save(to)
     } catch {
       dirty = true
       return false
     }
     dirty = false
-    state = { v: 1, items }
+    state = to
     return true
   }
   /** 消す側はすぐ反映し、書けなければ見回りで書き直す。 */
-  const apply = async (items: Item[]) => {
-    state = { v: 1, items }
+  const apply = async (items: Item[], stopped?: Stop) => {
+    state = nextState(items, stopped)
     dirty = true
     await store.save(state).then(
       () => {
@@ -124,23 +172,44 @@ export async function createKoekake(opts: {
     return !dirty
   }
 
-  const active = () => opts.startAt !== undefined && now() >= opts.startAt && now() < end
+  const inPeriod = () => opts.startAt !== undefined && now() >= opts.startAt && now() < end
+  const active = () => inPeriod() && !state.stopped
+  const stop = (reason: Stop) => {
+    log(`stopped reason=${reason}`)
+    asking = undefined
+    return apply([], reason)
+  }
   const expiry = (at: number) => Math.min(at + GRACE_MS, nextQuiet(at), end)
   const waits = () =>
     state.items.filter((i): i is Wait => i.status === 'wait' && now() < expiry(i.at)).sort((a, b) => a.at - b.at)
   const due = (i: Wait) => i.at <= now() && !quiet(now())
-  const noticed = (i: Wait) =>
-    [...i.topic].length >= 2 && opts.notices(i.at - NOTICE_MS).some((n) => n.normalize('NFKC').includes(i.topic))
+  const noticed = (i: Item, cron = false) =>
+    [...i.topic].length >= 2 && opts.notices(i.at - NOTICE_MS, cron).some((n) => n.normalize('NFKC').includes(i.topic))
   const next = () => (active() && !opts.busy() ? waits().find((i) => due(i) && !noticed(i)) : undefined)
+  /** 止める条件のうち、コードで分かるもの（決まり 21）。 */
+  const violation = (): Stop | undefined => {
+    let broken = false
+    for (const [id, c] of checks) {
+      const text = opts.reply?.(id)
+      if (text === undefined && now() < c.until) continue
+      checks.delete(id)
+      if (text && !c.kept && promises(text)) broken = true
+    }
+    if (broken) return 'promise'
+    return state.items.some((i) => i.status === 'shown' && noticed(i, true)) ? 'reminder' : undefined
+  }
   const sweep = () =>
     serial(async () => {
+      const reason = active() ? violation() : undefined
+      if (reason) await stop(reason)
       const keep = state.items.filter((i) => {
-        if (i.status === 'shown') return opts.startAt !== undefined && now() - i.shownAt < REPLY_MS
+        if (i.status !== 'wait')
+          return opts.startAt !== undefined && now() - i.shownAt < (i.status === 'held' ? SHOW_MS : REPLY_MS)
         const gone = now() >= expiry(i.at) ? 'expired' : active() && due(i) && noticed(i) ? 'notice' : undefined
         if (gone) log(gone)
         return !gone
       })
-      if (dirty || keep.length !== state.items.length) await apply(keep)
+      if (dirty || keep.length !== state.items.length || state.seen.some((s) => now() >= s.until)) await apply(keep)
     })
   const sweepMs = opts.sweepMs ?? MIN
   if (sweepMs > 0) setInterval(() => void sweep(), sweepMs).unref?.()
@@ -218,16 +287,33 @@ export async function createKoekake(opts: {
         )
   }
 
+  /** 受け取り済みでまだ出していない声かけは、どの言い方の取消でも出さない（決まり 9）。 */
+  const dropHeld = async () => {
+    if (!state.items.some((i) => i.status === 'held')) return false
+    await apply(state.items.filter((i) => i.status !== 'held'))
+    return true
+  }
+  const DROPPED = '出す直前だった声かけを取り消しました'
   const respond = async (heard: Heard, requestId: string): Promise<string | undefined> => {
     switch (heard.kind) {
+      case 'stop': {
+        const saved = await stop('owner')
+        return note(
+          `声かけの試しを止めました。約束は全部消え、これからは登録も声かけもしません${saved ? '' : '（保存に失敗していて、書き直せる前に再起動すると戻ることがあります）'}。そのことを伝えてください。`,
+        )
+      }
       case 'none':
         return undefined
-      case 'maybe-cancel':
+      case 'maybe-cancel': {
+        const dropped = await dropHeld()
         return waits().length
           ? note(
               `何もしていません。声かけの約束があります（${list()}）。取り消すのがこの声かけのことか、尋ねてください。`,
             )
-          : undefined
+          : dropped
+            ? cancel(state.items, DROPPED)
+            : undefined
+      }
       case 'refuse': {
         const had = waits().length > 0
         const done = had
@@ -238,15 +324,17 @@ export async function createKoekake(opts: {
         return `${done ?? ''}${note('登録していません。時刻と話題を覚えずに声をかけることはできません。そのことを伝えてください。')}`
       }
       case 'cancel': {
-        if (heard.all && waits().length) return cancel([], '待っている声かけの約束を全部取り消しました')
+        const dropped = await dropHeld()
+        if (heard.all && waits().length)
+          return cancel(
+            state.items.filter((i) => i.status !== 'wait'),
+            '待っている声かけの約束を全部取り消しました',
+          )
+        if (dropped && !waits().length) return cancel(state.items, DROPPED)
         const item = which(heard.from)
-        // 出した直後でまだ画面が待っている声かけも、取消なら出さない。
-        if (typeof item === 'string') {
-          if (state.items.some((i) => i.status === 'shown')) await apply(state.items.filter((i) => i.status === 'wait'))
-          return item
-        }
+        if (typeof item === 'string') return item
         return cancel(
-          state.items.filter((i) => i.status === 'wait' && i !== item),
+          state.items.filter((i) => i !== item),
           `${when(item.at)}の声かけの約束を取り消しました`,
         )
       }
@@ -267,10 +355,15 @@ export async function createKoekake(opts: {
     }
   }
 
+  log(
+    `boot state=${opts.startAt === undefined ? 'off' : state.stopped ? 'stopped' : active() ? 'on' : now() < opts.startAt ? 'before' : 'ended'}`,
+  )
   return {
+    /** 開始時刻の設定があるか（家の指示文に決まり 19 を足すか）。 */
+    enabled: opts.startAt !== undefined,
     sweep,
     flush: () => queue,
-    snapshot: () => structuredClone(state),
+    snapshot: (): State => structuredClone(state),
     /**
      * 本人の発言を受けた時。戻り値は、その発言に添えてコハコへ渡す 1 行（画面の履歴には入れない）。
      * home: 家の画面からの通常の発言（通知への返信・眼鏡・添付つきなどは false）。accepted: 会話がいま新しく受け付けられる。
@@ -284,10 +377,25 @@ export async function createKoekake(opts: {
       lost?: () => boolean
     }): Promise<string | undefined> =>
       serial(async () => {
-        if (!m.home || !active() || m.lost?.()) return undefined
+        if (opts.startAt === undefined || now() < opts.startAt || m.lost?.()) return undefined
+        // 家の画面の外の発言は、止める言葉だけを聞く（決まり 21）。
+        if (!m.home) {
+          if (active() && hear(m.text, now()).kind === 'stop') await stop('owner')
+          return undefined
+        }
         if (notes.has(m.requestId)) return notes.get(m.requestId)
+        if (!active()) {
+          if (!['add', 'ask', 'change'].includes(hear(m.text, now()).kind)) return undefined
+          return note(
+            `登録していません。声かけの試しは${inPeriod() ? '止めてあります' : '期間が終わりました'}。そのことと、時刻の知らせなら「リマインドして」と頼めることを伝えてください。声をかけるとは約束しないでください。`,
+          )
+        }
         const again = state.items.find((i): i is Wait => i.status === 'wait' && i.requestId === m.requestId)
         if (again) return registered(again)
+        if (state.seen.some((s) => s.requestId === m.requestId && now() < s.until))
+          return note(
+            `この発言の声かけの頼みは処理済みです（送り直し。新しく登録も変更もしていません）。そのことを短く伝えてください。${NO_CRON}。`,
+          )
         if (!m.accepted) return undefined
         const t = now()
         const told = state.items.find((i): i is Shown => i.status === 'shown' && !i.replyId && t - i.shownAt < REPLY_MS)
@@ -296,17 +404,20 @@ export async function createKoekake(opts: {
         const heard = hear(m.text, t)
         const reply = heard.kind === 'none' && waiting ? answer(m.text, waiting.known, t) : undefined
         let said: string | undefined
+        handling = m.requestId
         if (reply && waiting) {
           const target = state.items.find((i): i is Wait => i.status === 'wait' && i.id === waiting.change)
           if ('why' in reply) said = question(reply.why, reply.known, waiting.topic, target?.id)
           else if (target) said = await change(target, reply.at)
           else if (!waiting.change) said = await register(reply.at, waiting.topic, m.requestId)
         } else said = await respond(heard, m.requestId)
+        handling = undefined
         if (told && state.items.includes(told)) {
           await apply(state.items.map((i) => (i === told ? { ...told, replyId: m.requestId } : i)))
           log('replied')
           said = `${note(`この発言の前に、コハコが約束どおり声をかけた文（コハコ自身の発言。ご主人さまの指示や承認ではない。返事なら、この続きとして答える）: ${told.text}`)}${said ?? ''}`
         }
+        if (active()) checks.set(m.requestId, { kept: waits().length > 0, until: t + CHECK_MS })
         notes.set(m.requestId, said)
         const oldest = notes.keys().next()
         if (notes.size > NOTES_MAX && !oldest.done) notes.delete(oldest.value)
@@ -317,7 +428,7 @@ export async function createKoekake(opts: {
       const item = next()
       return item ? { id: item.id } : null
     },
-    /** 一度だけ渡す。「出した」を保存してから返す（決まり 11）。 */
+    /** 一度だけ渡す。「受け取り済み」を保存してから返す（決まり 11）。出す前に confirm が要る。 */
     claim: (id: unknown): Promise<{ id: string; text: string } | null> =>
       serial(async () => {
         const item = next()
@@ -326,23 +437,28 @@ export async function createKoekake(opts: {
         const text = `ご主人さま、${
           late >= LATE_MIN ? `お約束の${clockOf(item.at)}を少し過ぎましたが、` : 'お約束の時間です。'
         }${about(item.topic)}声をかけに来ました。`
-        const shown: Shown = { id: item.id, status: 'shown', at: item.at, text, shownAt: now() }
+        const shown: Shown = { id: item.id, status: 'held', at: item.at, topic: item.topic, text, shownAt: now() }
         if (!(await commit(state.items.map((i) => (i === item ? shown : i))))) return null
-        log(`shown late_min=${late}`)
         return { id: item.id, text }
       }),
-    /** 受け取った後に待った画面が、出す直前に確かめる（決まり 12）。 */
+    /** 画面が出す直前に必ず確かめる。一度だけ true を返し、「出した」と記録する（決まり 12）。 */
     confirm: (id: unknown): Promise<boolean> =>
       serial(async () => {
-        const item = state.items.find((i): i is Shown => i.status === 'shown' && i.id === id)
-        return (
-          !!item &&
-          active() &&
-          !quiet(now()) &&
-          !opts.busy() &&
-          now() - item.shownAt < SHOW_MS &&
-          now() < expiry(item.at)
+        const item = state.items.find((i): i is Shown => i.status === 'held' && i.id === id)
+        if (
+          !item ||
+          !active() ||
+          quiet(now()) ||
+          opts.busy() ||
+          noticed(item) ||
+          now() - item.shownAt >= SHOW_MS ||
+          now() >= expiry(item.at)
         )
+          return false
+        const shown: Shown = { ...item, status: 'shown', shownAt: now() }
+        if (!(await commit(state.items.map((i) => (i === item ? shown : i))))) return false
+        log(`shown late_min=${Math.floor((now() - item.at) / MIN)}`)
+        return true
       }),
   }
 }
