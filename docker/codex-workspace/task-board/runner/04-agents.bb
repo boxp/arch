@@ -1358,29 +1358,53 @@
 
 (declare run-agent-process!)
 
+(def astra-hook (str (fs/path (fs/parent todo-module-path) "astra_effort.bb")))
+
+(defn astra-note [verdict]
+  (str "Astra effort 要求=persistent / "
+       (if (= "match" verdict) "実効=gpt-6.3-astra persistent" "実効未確認")
+       " / 判定=" verdict))
+
+(defn astra-stop [verdict]
+  (str (astra-note verdict) "。代替せず停止。本人指定と CLI の対応を確認してください。\n"
+       "TASK_BOARD_WAIT_REASON: owner-decision\nTASK_BOARD_RESULT: blocked"))
+
+(defn astra-stop-result [verdict shutdown? idle-timeout?]
+  ;; As for a preflight refusal, route to the Owner instead of process-error retry.
+  (when (and verdict (not= "match" verdict) (not shutdown?) (not idle-timeout?))
+    {:exit 0 :message (astra-stop verdict)}))
+
 (defn run-agent!
-  "Starts the worker, unless the ticket asks for a Claude effort that this
-  route cannot run: then nothing starts and the ticket goes to the Owner."
+  "Resolve ticket-scoped effort requests before starting the worker."
   [ticket-id action lane agent lock]
-  (let [fm (if (claude-assignee? agent)
+  (let [ticket (read-ticket ticket-id)
+        astra (astra-effort-plan agent (:text ticket))
+        refusal (or (:refused astra)
+                    (when (and (:requested astra)
+                               (not (and (= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true"))
+                                         (fs/regular-file? astra-hook))))
+                      "hook-unavailable"))
+        fm (if (claude-assignee? agent)
              (claude-effort-frontmatter ticket-id)
-             (try (ticket-frontmatter ticket-id) (catch Exception _ {})))
+             (or (:frontmatter ticket) {}))
         model (when (and (claude-assignee? agent) (not= agent "fable")) (resolve-claude-model agent))
         plan (if fm (claude-effort-plan agent fm (:model model)) {:requested "不明" :refused "unreadable-ticket"})
         run (:run-id lock)
         record (when-let [reason (or (:refused plan) (:not-applied plan))]
                  {:requested (let [v (sanitize-blocker-reason (:requested plan))] (subs v 0 (min 40 (count v)))) :verdict reason})]
     (when record (append-claude-effort-note! ticket-id run record))
-    (if (:refused plan)
+    (when refusal (append-note! ticket-id (str (astra-note refusal) " / run=" run)))
+    (if (or refusal (:refused plan))
       (let [dir (run-dir ticket-id run)
-            message (claude-effort-blocked-message nil record)]
+            message (if refusal (astra-stop refusal) (claude-effort-blocked-message nil record))]
         (fs/create-dirs dir)
         (spit (str (fs/path dir "last-message.md")) message)
         (mark-run! ticket-id run :succeeded
-                   (merge {:action action :agent agent :lane lane :exit-code 0 :result "blocked" :claude-effort record
-                           :started-at (now-str) :finished-at (now-str)} model))
+                   (merge {:action action :agent agent :lane lane :exit-code 0 :result "blocked"
+                           :started-at (now-str) :finished-at (now-str)} model
+                          (if refusal {:astra-effort {:verdict refusal}} {:claude-effort record})))
         {:exit 0 :result "blocked" :run-id run :dir (str dir) :last-message message :idle-timeout? false :shutdown? false})
-      (run-agent-process! ticket-id action lane agent lock {:model model :plan plan :record record}))))
+      (run-agent-process! ticket-id action lane agent lock {:model model :plan plan :record record :astra astra}))))
 
 (defn run-agent-process! [ticket-id action lane agent lock effort]
   (let [run (:run-id lock)
@@ -1390,6 +1414,7 @@
         workspace (binding [*ghq-worktree-route?* (and (or (claude-assignee? agent) (some? (parse-codex-assignee agent)))
                                                        (= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true")))]
                     (prepare-run-workspace! ticket-id run))
+        persistent? (= "persistent" (get-in effort [:astra :requested]))
         prompt-path (fs/path dir "prompt.md")
         stdout-path (fs/path dir "events.jsonl")
         stderr-path (fs/path dir "stderr.log")
@@ -1405,7 +1430,10 @@
     (when-let [view (and (#{:implement :review-fix :blocked-retry} action) (todo-contract-agent? agent) (todo-view ticket-id))]
       (spit (str (fs/path dir "todo-start.edn")) (pr-str (select-keys view [:rev :mode])))
       (record-condition-edits! ticket-id))
-    (spit (str prompt-path) (binding [*codex-plugin-plan* codex-plan] (prompt-for action ticket-id lane workspace agent ai-ops)))
+    (spit (str prompt-path)
+          (str (when persistent?
+                 "Before work verify and record this parent turn_context as gpt-6.3-astra / persistent. If unknown, denied or mismatched, stop with blocked. Do not substitute.\n")
+               (binding [*codex-plugin-plan* codex-plan] (prompt-for action ticket-id lane workspace agent ai-ops))))
     (mark-run! ticket-id run :running (merge {:action action :agent agent :lane lane :started-at (now-str)} ai-ops-fields))
     (let [todo-hooks? (and @todo-module-loaded? (#{:implement :review-fix :blocked-retry} action)
                            (not= "false" (env "CODEX_TASK_BOARD_TODO_HOOKS" "true")))
@@ -1427,7 +1455,12 @@
           ;; Only unattended bypass mode may bypass hook trust; approval mode must
           ;; leave hook trust decisions to the operator.
           codex-hooks? (and todo-hooks? (not (claude-assignee? agent)) (= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true")))
-          toml-hook (fn [event matcher] (str "[{matcher=" (pr-str matcher) ",hooks=[{type=\"command\",command=" (pr-str (hook-command event)) "}]}]"))
+          hook-entry (fn [matcher command]
+                       (str "{matcher=" (pr-str matcher) ",hooks=[{type=\"command\",command=" (pr-str command) "}]}"))
+          toml-hook (fn [event matcher] (str "[" (hook-entry matcher (hook-command event)) "]"))
+          pre-hooks (cond-> []
+                      persistent? (conj (hook-entry "*" (str "bb " (shell-quote astra-hook) " " (shell-quote dir) " || exit 2")))
+                      codex-hooks? (conj (hook-entry "Bash" (hook-command "pre"))))
           plugin-plan (agent-plugin-plan agent (try (ticket-frontmatter ticket-id) (catch Exception _ {})))
           model-info (cond (:model effort) (:model effort)
                            (antigravity-assignee? agent)
@@ -1471,10 +1504,18 @@
                    (not= "true" (env "CODEX_TASK_BOARD_BYPASS_APPROVALS" "true"))
                    (into (mapcat (fn [dir] ["--add-dir" dir]) (workspace-add-dirs workspace)))
 
+                   persistent?
+                   (into ["--enable" "hooks"])
+                   (or persistent? codex-hooks?)
+                   (conj "--dangerously-bypass-hook-trust")
                    codex-hooks?
-                   (into ["--dangerously-bypass-hook-trust" "-c" (str "hooks.PostToolUse=" (toml-hook "post" "*")) "-c" (str "hooks.PreToolUse=" (toml-hook "pre" "Bash")) "-c" (str "hooks.Stop=" (toml-hook "stop" "*"))])
+                   (into ["-c" (str "hooks.PostToolUse=" (toml-hook "post" "*"))])
+                   (or persistent? codex-hooks?)
+                   (into ["-c" (str "hooks.PreToolUse=" "[" (str/join "," pre-hooks) "]")])
+                   codex-hooks?
+                   (into ["-c" (str "hooks.Stop=" (toml-hook "stop" "*"))])
                    true
-                   (into (codex-model-profile-args agent))
+                   (into (worker-model-profile-args agent (:astra effort)))
 
                    true
                    (into (codex-plugin-args codex-plan))
@@ -1569,6 +1610,11 @@
           antigravity-init (when (antigravity-assignee? agent)
                              (try (antigravity-stream-init stdout-path)
                                   (catch Exception e (log! (str "antigravity init read failed: " (.getMessage e))) nil)))
+          astra-verdict (when persistent?
+                          (cond (fs/exists? (fs/path dir "astra-denied")) "denied"
+                                (fs/exists? (fs/path dir "astra-confirmed")) "match"
+                                :else "unverified"))
+          _ (when astra-verdict (append-note! ticket-id (str (astra-note astra-verdict) " / run=" run)))
           effort-record (or (:record effort)
                             (when (claude-assignee? agent)
                               (claude-effort-verdict (get-in effort [:plan :requested])
@@ -1578,6 +1624,7 @@
           _ (when (and (not (:record effort)) (:requested effort-record))
               (append-claude-effort-note! ticket-id run effort-record))
           model-info (cond-> model-info
+                       astra-verdict (assoc :astra-effort {:requested "persistent" :verdict astra-verdict :cli-exit raw-exit})
                        effort-record
                        (assoc :claude-effort effort-record)
                        plugin-plan
@@ -1600,6 +1647,12 @@
                            (spit (str last-message-path) message)
                            message)
                          last-message)
+          astra-block (astra-stop-result astra-verdict shutdown? idle-timeout?)
+          last-message (if astra-block
+                         (let [message (:message astra-block)]
+                           (spit (str last-message-path) message)
+                           message)
+                         last-message)
           marker (result-marker last-message)
           delegation-ok? (or (not (delegation-required? agent))
                              (not (zero? raw-exit))
@@ -1612,7 +1665,7 @@
                              (zero? (:exit @(p/process ["python3" delegation-helper "verify"]
                                                        {:extra-env {"TASK_BOARD_DELEGATION_EVIDENCE" evidence-path}
                                                         :out :string :err :string}))))
-          exit (if delegation-ok? raw-exit 1)]
+          exit (if delegation-ok? (:exit astra-block raw-exit) 1)]
       (if shutdown?
         ;; The agent stopped because this runner is shutting down. Record the
         ;; interruption from the terminating side (the next owner re-marks the

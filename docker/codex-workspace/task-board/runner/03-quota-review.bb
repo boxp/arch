@@ -599,6 +599,38 @@
        (seq env-profile)
        (conj "--profile" env-profile)))))
 
+(defn astra-effort-plan
+  "Interpret reserved Astra effort requests in the ticket's Conditions."
+  [agent text]
+  (cond
+    (and (string? text) (not (re-find #"(?i)codex-astra\s+effort\b" text))) {}
+    (not (and (string? text) @todo-module-loaded?))
+    {:refused "conditions-unavailable"}
+    :else
+    (try
+      (let [items ((resolve 'task-board-todos/parse-conditions) text)
+            candidates (filter #(and (not= :cancelled (:kind %))
+                                     (re-find #"(?i)codex-astra\s+effort\b"
+                                              (str (:text %) " " (str/join " " (:children %))))) items)
+            in-force? (resolve 'task-board-todos/approval-in-force?)]
+        (cond
+          (empty? candidates) {}
+          (some #(not (in-force? text %)) candidates) {:refused "invalid-approval"}
+          (some #(or (not= "codex-astra effort=persistent" (str/trim (:text %)))
+                     (some (fn [line] (not (re-find #"^\s*[-*]\s*由来:" line))) (:children %))) candidates)
+          {:refused "invalid-request"}
+          (not= agent "codex-astra") {:refused "wrong-agent"}
+          :else {:requested "persistent"}))
+      (catch Throwable _ {:refused "conditions-unavailable"}))))
+
+(defn worker-model-profile-args
+  "Keep ordinary worker arguments, pinning Astra only for an approved request."
+  [agent astra-plan]
+  (if (= "persistent" (:requested astra-plan))
+    (into (codex-model-profile-args agent "gpt-6.3-astra" (env "CODEX_TASK_BOARD_PROFILE" nil))
+          ["--effort" "persistent"])
+    (codex-model-profile-args agent)))
+
 ;; BOXP-1153: the PR review gate is back on GPT-6.1 Terra (BOXP-919 had switched it to
 ;; gpt-6.2-sol; rollback target gpt-6.2-sol). Only this constant changes; the
 ;; direct/delegation default route (assignee->model "codex") is gpt-6.1-terra as before.
