@@ -14,7 +14,8 @@ it('登録した端末の入口から届くのは、署名を確かめる BFF �
   expect(api).not.toMatch(/rewrite|try_files|alias|root /)
   // 声のデータは家の口と同じく、nginx に写しを残さない。
   expect(api).toContain('proxy_buffering off;')
-  expect(block('/kohako/cli-device/chibi/')?.trim()).toBe('alias /srv/www/kohako/chibi/;')
+  // 隣には、CLI が使わない認識と合成のモデルもある。
+  expect(block('/kohako/cli-device/chibi/chibi-yomi/')?.trim()).toBe('alias /srv/www/kohako/chibi/chibi-yomi/;')
   expect(conf.match(/kohako\/cli-device\//g)?.length).toBe(3)
 })
 

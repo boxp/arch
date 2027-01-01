@@ -50,19 +50,15 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
       return null
     }
     try {
-      if (!onlyMine(fs.fstatSync(fd))) {
-        problem = 'open'
-        return null
-      }
+      // 使えない形でも、別の家の鍵かは見る（登録で上書きしないため）。
+      if (!onlyMine(fs.fstatSync(fd))) problem = 'open'
       const { id, name, key, access, origin: home } = JSON.parse(fs.readFileSync(fd, 'utf8'))
-      if (home !== origin) {
-        problem = 'other'
-        return null
-      }
+      if (home !== origin) problem = 'other'
+      if (problem) return null
       if (![id, name, access.id, access.secret].every(isText)) throw new Error('形が違う')
       return { id, name, access, key: createPrivateKey({ key: Buffer.from(key, 'base64url'), format: 'der', type: 'pkcs8' }) }
     } catch {
-      problem = 'broken'
+      problem ??= 'broken'
       return null
     } finally {
       fs.closeSync(fd)

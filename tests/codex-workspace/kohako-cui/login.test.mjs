@@ -929,6 +929,7 @@ test('決まり 10: ほかの人も読める鍵・壊れた鍵・ほかの場所
   for (const [spoil, reason] of [
     [(f) => chmodSync(f, 0o644), /ほかの人も読める/],
     [(f) => writeFileSync(f, '{'), /壊れて/],
+    [(f) => { writeFileSync(f, '{'); chmodSync(f, 0o644) }, /ほかの人も読める/],
     [(f) => writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, 'utf8')), key: 'AAAA' })), /壊れて/],
     [(f) => { renameSync(f, `${f}.real`); symlinkSync(`${f}.real`, f) }, /ほかの人も読める/],
   ]) {
@@ -947,20 +948,23 @@ test('決まり 10: ほかの人も読める鍵・壊れた鍵・ほかの場所
   }
 })
 
-test('決まり 6: 別の家の鍵は使わず、上書きもしない。場所を出して断る', async () => {
-  const t = await enrolled()
-  const other = JSON.stringify({ ...t.saved(), origin: 'https://other.example' })
-  writeFileSync(t.file, other, { mode: 0o600 })
-  const before = t.home.log.length
-  const cli = t.open()
-  await until(() => cli.login.state.phase === 'waiting')
-  assert.equal(t.home.log.length, before)
-  await cli.qr()
-  await cli.enroll('IS01')
-  assert.equal(readFileSync(t.file, 'utf8'), other)
-  assert.deepEqual(readdirSync(dirname(t.file)), ['device.json'])
-  assert.equal(t.home.devices.size, 1, '家に、鍵の無い登録を増やしている')
-  assert.ok(cli.screen().replace(/\s/g, '').includes(`別の家の登録の鍵があるので、登録していません。要らなければ手で消してください:${t.file}`), cli.screen())
+test('決まり 6: 別の家の鍵は、ほかの人も読める形になっていても、使わず、上書きもしない。場所を出して断る', async () => {
+  for (const mode of [0o600, 0o644]) {
+    const t = await enrolled()
+    const other = JSON.stringify({ ...t.saved(), origin: 'https://other.example' })
+    writeFileSync(t.file, other)
+    chmodSync(t.file, mode)
+    const before = t.home.log.length
+    const cli = t.open()
+    await until(() => cli.login.state.phase === 'waiting')
+    assert.equal(t.home.log.length, before)
+    await cli.qr()
+    await cli.enroll('IS01')
+    assert.equal(readFileSync(t.file, 'utf8'), other)
+    assert.deepEqual(readdirSync(dirname(t.file)), ['device.json'])
+    assert.equal(t.home.devices.size, 1, '家に、鍵の無い登録を増やしている')
+    assert.ok(cli.screen().replace(/\s/g, '').includes(`別の家の登録の鍵があるので、登録していません。要らなければ手で消してください:${t.file}`), cli.screen())
+  }
 })
 
 test('決まり 11: QR でログインしている間はそちらを使い、24 時間で切れたら登録の方へ自動で戻る', async () => {
