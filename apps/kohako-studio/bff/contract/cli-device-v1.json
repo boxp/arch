@@ -1,0 +1,11 @@
+{
+  "_comment": "BOXP-1557: kohako CLI の「登録した端末」が署名する文の約束。家の BFF（src/cli-devices.test.ts）と CLI（tests/codex-workspace/kohako-cui/login.test.mjs）が同じ物を見る。最後の行は sha256sum で別に計算した本文の値。",
+  "signed": {
+    "method": "POST",
+    "path": "/kohako/cli-device/api/v1/messages?x=1",
+    "time": "1767139200000",
+    "nonce": "0123456789abcdef.Zm9vYmFyYmF6cXV4",
+    "body": "{\"requestId\":\"0123\",\"kind\":\"text\",\"text\":\"今日の予定は？\"}",
+    "text": "POST\n/kohako/cli-device/api/v1/messages?x=1\n1767139200000\n0123456789abcdef.Zm9vYmFyYmF6cXV4\nd9b89e6c97fa6eb8be49d5cc78378b5b38fba3cac9effbbb8d708527a595afbb"
+  }
+}

@@ -105,6 +105,23 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     (!team || !/^[A-Za-z0-9._-]{1,200}$/.test(phoneRelayClientId) || !/^[a-f\d]+$/i.test(phoneRelayAudience))
   )
     throw Error('invalid phone relay configuration')
+  // BOXP-1557: 登録した端末の kohako CLI の入口（Access の専用の service token と、その JWT の audience）。3 つとも無ければ閉じたまま。
+  const cliDevice = {
+    clientId: env.KOHAKO_CLI_DEVICE_ACCESS_CLIENT_ID ?? '',
+    clientSecret: env.KOHAKO_CLI_DEVICE_ACCESS_CLIENT_SECRET ?? '',
+    audience: env.KOHAKO_CLI_DEVICE_ACCESS_AUD ?? '',
+  }
+  const cliDeviceSet = Object.values(cliDevice).some(Boolean)
+  if (
+    cliDeviceSet &&
+    (!team ||
+      !/^[A-Za-z0-9._-]{1,200}$/.test(cliDevice.clientId) ||
+      !/^[A-Za-z0-9._-]{16,200}$/.test(cliDevice.clientSecret) ||
+      !/^[a-f\d]+$/i.test(cliDevice.audience) ||
+      // 家の画面と同じ入口は受け付けない（本人のログインの証明と混ざらないように）。
+      cliDevice.audience.toLowerCase() === audience.toLowerCase())
+  )
+    throw Error('invalid CLI device configuration')
   // BOXP-1326: 家のコハコが自分から話しかける試行の開始時刻（時差つきの ISO 8601）。未設定なら無効。長さは talk.ts の定数（72 時間）。
   const talkStart = env.KOHAKO_TALK_START_AT || undefined,
     talkStartAt = talkStart === undefined ? undefined : Date.parse(talkStart)
@@ -131,6 +148,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     evenaiUsername,
     phoneRelayClientId,
     phoneRelayAudience,
+    cliDeviceAccess: cliDeviceSet ? cliDevice : undefined,
     g2BoardContext: g2BoardContext === 'summary',
     g2SharedContext: g2SharedContext === 'telegram-dm',
     g2TelegramUserId,

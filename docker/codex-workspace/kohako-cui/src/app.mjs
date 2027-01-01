@@ -8,9 +8,12 @@ import { clip, sanitize, width, wrap } from './text.mjs'
 
 /** かなの確定直後の Enter を送信にしない時間。IS01 で Enter を押し続けた時の連打（約 33ms ごと）も止まる。 */
 export const COMMIT_GUARD_MS = 400
+/** 登録の結果が出た直後の Enter を受けない時間。押し続けた時の繰り返しは、遅い設定だと 1 秒近くたってから始まる。 */
+const RESULT_GUARD_MS = 1000
 const CONFIRM_MS = 3000
 const INPUT_ROWS = 5
 const HAPPY_MS = 10_000
+const DAY_MS = 86_400_000
 /** 絵を出す画面の大きさ。scale 1 は 72 桁 × 36 行、2 は 36 桁 × 18 行。 */
 const PANELS = [
   { cols: 150, rows: 42, scale: 1, width: 72 },
@@ -20,6 +23,7 @@ const PANELS = [
 const ESC = /\x1b\[[0-9;]*m/g
 
 const clock = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const date = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: 'numeric', day: 'numeric' })
 
 const ERRORS = {
   busy: 'ほかの返事の途中なので、送っていません。下書きに戻しました。',
@@ -36,10 +40,21 @@ const ENDINGS = {
 const ending = (e) =>
   `${ENDINGS[e.error] ?? (e.status === 'unknown' ? '（結果を確認できませんでした）' : '（返事を作れませんでした）')}${e.retryable ? ' ^R で同じ発言のまま確かめ直せます' : ''}`
 
-export function createApp({ api, login: access, now = Date.now, serverNow = now, sleep, newId, limit = 500, label = '', faces = null, makeSpeech = null, onChange = () => {}, onQuit = () => {} }) {
+const ENDED = 'この端末の登録は、失効したか、期限が切れました。'
+/** 鍵のファイルがあるのに使わなかった理由。 */
+const UNUSED = {
+  open: 'この端末の登録の鍵は、ほかの人も読める状態だったので使いません。家の画面の 設定 →「登録した端末」で失効し、^G で登録し直してください。',
+  broken: 'この端末の登録のファイルが壊れていました。^G で登録し直せます。',
+}
+
+export function createApp({ api, login: access, device = null, deviceName = '', now = Date.now, serverNow = now, sleep, newId, limit = 500, label = '', faces = null, makeSpeech = null, onChange = () => {}, onQuit = () => {} }) {
   const editor = createEditor()
   let items = [], rev, offline = false, login = false, hint = '', fromBottom = 0, seen = 0, page = 10, cols = 60
   let guardUntil = 0, confirm = null, pick = -1, refreshing = null
+  // form は「この端末の登録」の画面 {name, busy, message}。notice は登録について伝える文（tell）。
+  let form = null, notice = ''
+  /** 開いてから、家の初めの答えが来るまで。 */
+  let connecting = false
 
   const sender = createSender({
     api, now, serverNow, sleep, newId,
@@ -71,33 +86,150 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
 
   /** 家にある履歴を読み直す。ほかの画面で進行中の依頼があれば、その返事も追う。 */
   function refresh() {
-    refreshing ??= (async () => {
+    if (refreshing) return refreshing
+    const mine = (async () => {
       const { status, body } = await api.transcript(rev)
+      connecting = false
+      // 登録を失う前や、ログインし直す前に聞いた答え。
+      if (refreshing !== mine) return
       login = status === 401 || status === 403
       offline = status !== 200 && !login
+      if (body?.error === 'gate') hint = '入口で断られました。^L でログインし直せます（この端末の登録は残っています）。'
       if (status !== 200) return
       if (!body.unchanged && Array.isArray(body.items)) {
         items = body.items
         rev = body.rev
       }
+      if (device?.ready && !access.valid && !device.expiresAt) look()
       if (body.active && !sender.busy) settle(sender.follow(body.active.requestId))
     })().finally(() => {
-      refreshing = null
+      if (refreshing === mine) refreshing = null
       onChange()
     })
-    return refreshing
+    refreshing = mine
+    return mine
   }
 
   /** 本人のログインを始める（検証用では無い）。通ったら履歴を読み、送りかけの発言も sender が同じ番号で送り直す。 */
-  const signIn = () =>
-    void access?.start().then((ok) => {
+  const signIn = (how) =>
+    void access?.start(how).then((ok) => {
       if (ok) {
         login = false
         sender.loggedIn()
+        refreshing = null
         void refresh()
       }
     })
   const signingIn = () => ['preparing', 'waiting', 'failed'].includes(access?.state.phase)
+
+  /** 開いた時。登録した端末なら、QR を出さずに会話を読む。 */
+  function start() {
+    if (access && !device?.ready) {
+      notice = UNUSED[device?.problem] ?? ''
+      return signIn()
+    }
+    connecting = true
+    void refresh()
+    // 電波が黙ると答えまで 20 秒かかるので、待たずに画面を出す。
+    onChange()
+  }
+  /** 登録の期限を家に聞く。近ければ、延ばし方を出す。 */
+  function look() {
+    void device.look(api).then(() => {
+      const left = device.expiresAt - serverNow()
+      if (device.expiresAt && left < 7 * DAY_MS) tell(`この端末の登録は、あと ${Math.ceil(left / DAY_MS)} 日で切れます。^L で QR を通してから ^G で延ばせます。`)
+      onChange()
+    })
+  }
+  /** 登録について伝える。下の 1 行には入りきらないので、会話の末尾に全文を出し、次に送るまで残す。 */
+  function tell(text) {
+    notice = text
+    fromBottom = 0
+  }
+  /** この端末の登録が無くなった。画面の会話を消し、理由を出して QR へ戻る。書きかけは残す。 */
+  function deviceGone(reason) {
+    // 消した答えを待つ間は閉じない。答えはこの画面に出す。
+    if (!form?.busy) form = null
+    confirm = null
+    hint = ''
+    tell(reason)
+    // QR のログインが通っていれば、会話はそのまま続けられる。
+    if (access.valid) return
+    login = true
+    items = []
+    rev = undefined
+    refreshing = null
+    api.forget()
+    sender.forget()
+    board.forget()
+    speech?.stop()
+    // ブラウザに本人のログインが残っていると、開くだけで通り、誰も操作しないまま登録より広い権限で入り直してしまう。
+    if (!signingIn()) signIn({ browser: false })
+  }
+  const keyLeft = (path) => `鍵のファイルを消せませんでした。手で消してください: ${sanitize(path)}`
+  function openForm() {
+    if (!device) return
+    // 同じ端末のほかの kohako が、先に登録していることがある。
+    if (!device.ready) device.load()
+    if (!device.ready && !access.valid) {
+      hint = '^L でログインしてから登録できます。'
+      return
+    }
+    form = { name: createEditor(), busy: false, message: '' }
+    form.name.text = deviceName
+  }
+  function enroll() {
+    const mine = form, name = (device.name ?? form.name.text).trim()
+    if (now() < guardUntil) guardUntil = now() + COMMIT_GUARD_MS
+    else if (!access.valid) form.message = '^L で QR を通してから、もう一度 ^G を押してください。'
+    else if (!name) form.message = '名前を入れてください。'
+    else {
+      Object.assign(form, { busy: true, message: '登録しています…' })
+      void device.enroll(api, name).then(({ ok, message }) => {
+        Object.assign(mine, { busy: false, message })
+        // 登録が消えていた時も、同じ名前で登録し直せるようにする。
+        mine.name.text = name
+        // 押し続けた Enter で、書きかけを送ったり、確かめずに登録し直したりしない。
+        guardUntil = now() + RESULT_GUARD_MS
+        if (ok) {
+          form = null
+          tell(message)
+        }
+        onChange()
+      })
+    }
+  }
+  function unenroll() {
+    const mine = form, { name } = device
+    Object.assign(mine, { busy: true, message: '消しています…' })
+    void device.remove(api).then(({ told, left }) => {
+      const kept = device.ready
+      const home = told ? `${kept ? '前' : 'この端末'}の登録を消しました。` : `家の画面で「${name}」を失効してください（設定 →「登録した端末」）。家の登録が消えたか、ここからは確かめられませんでした。`
+      mine.busy = false
+      if (kept) {
+        form = null
+        tell(`${home}ほかの kohako が登録し直したので、この端末は登録されたままです。`)
+      } else deviceGone(left ? `${keyLeft(left)} ${home}` : home + (told ? '' : '鍵は消しました。'))
+      onChange()
+    })
+  }
+  function formInput({ key, text }) {
+    if (key === 'ctrl-c' || key === 'ctrl-d') quit()
+    else if (form.busy) return
+    else if (key === 'escape' || key === 'ctrl-g') form = null
+    else if (key === 'ctrl-l') {
+      form = null
+      signIn()
+    } else if (key === 'enter') enroll()
+    else if (device.ready)
+      for (const c of text ?? '') {
+        if (form.busy) break
+        if (c === 'x') twice(`unenroll ${device.id}`, 'もう一度 x で、この端末の登録を消します。', unenroll)
+        else confirm = null
+      }
+    else if (text) typing(form.name, text.replaceAll('\n', ''))
+    else edits(form.name)[key]?.()
+  }
 
   function submit() {
     const text = editor.text
@@ -105,6 +237,11 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     if (now() < guardUntil) {
       guardUntil = now() + COMMIT_GUARD_MS
       hint = '確定の直後なので送っていません。もう一度 Enter で送信。'
+      return
+    }
+    // 登録した端末は、家とつながる前から書ける。時計のずれを知る前に送ると、発言の期限を誤る。
+    if (device?.ready && !access.valid && !api.heard) {
+      hint = '家とまだつながっていないので、まだ送っていません。つながったら、もう一度 Enter。'
       return
     }
     if (sender.busy) {
@@ -117,6 +254,7 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
       return
     }
     editor.text = ''
+    notice = ''
     pick = -1
     fromBottom = 0
     guardUntil = now() + COMMIT_GUARD_MS
@@ -168,31 +306,41 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
   const scroll = (n) => {
     fromBottom = Math.max(0, fromBottom + n)
   }
+  /** 入力欄と登録の名前で同じ、1 行の中の編集。 */
+  const edits = (e) => ({
+    backspace: () => e.backspace(),
+    delete: () => e.delete(),
+    left: () => e.left(),
+    right: () => e.right(),
+    home: () => e.home(),
+    end: () => e.end(),
+    'ctrl-a': () => e.home(),
+    'ctrl-e': () => e.end(),
+    'ctrl-k': () => e.killToEnd(),
+    'ctrl-u': () => e.killToStart(),
+  })
+  const typing = (e, text) => {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: ASCII 以外を含むか
+    if (/[^\x00-\x7f]/.test(text)) guardUntil = now() + COMMIT_GUARD_MS
+    e.insert(text)
+  }
   const KEYS = {
+    ...edits(editor),
     enter: submit,
     newline: () => editor.insert('\n'),
     tab: choose,
-    backspace: () => editor.backspace(),
-    delete: () => editor.delete(),
-    left: () => editor.left(),
-    right: () => editor.right(),
     up: () => editor.vertical(-1, cols) || scroll(2),
     down: () => editor.vertical(1, cols) || scroll(-2),
     pageup: () => scroll(page),
     pagedown: () => scroll(-page),
-    home: () => editor.home(),
-    end: () => editor.end(),
     escape: () => {
       if (!speech?.stop()) fromBottom = 0
     },
-    'ctrl-a': () => editor.home(),
-    'ctrl-e': () => editor.end(),
     'ctrl-b': () => scroll(page),
     'ctrl-f': () => scroll(-page),
-    'ctrl-k': () => editor.killToEnd(),
-    'ctrl-u': () => editor.killToStart(),
     'ctrl-c': interrupt,
     'ctrl-d': quit,
+    'ctrl-g': openForm,
     'ctrl-l': signIn,
     'ctrl-o': () => board.toggle(),
     'ctrl-p': () => {
@@ -207,23 +355,21 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
   function input(event) {
     // 盤の ^D は半画面送り。終了は ^C だけ。
     const quits = event.key === 'ctrl-c' || (event.key === 'ctrl-d' && (signingIn() || !board.open))
-    if (!quits) confirm = null
+    if (!quits && !(form && event.text)) confirm = null
     if (event.key !== 'enter' && !confirm) hint = ''
     if (signingIn()) {
       // ログイン画面では書きかけに触らない。
       if (event.key === 'escape') access.cancel()
       else if (event.key === 'ctrl-l') signIn()
       else if (event.key === 'ctrl-c' || event.key === 'ctrl-d') quit()
-    } else if (board.open) {
+    } else if (form) formInput(event)
+    else if (board.open) {
       // 盤で打った文字は移動にだけ使う。書きかけには触らない。
       if (event.text) board.type(event.text)
       else if (['ctrl-c', 'ctrl-l', 'ctrl-o', 'ctrl-t'].includes(event.key)) KEYS[event.key]()
       else if (event.key) board.input(event.key)
-    } else if (event.text) {
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: ASCII 以外を含むか
-      if (/[^\x00-\x7f]/.test(event.text)) guardUntil = now() + COMMIT_GUARD_MS
-      editor.insert(event.text)
-    } else KEYS[event.key]?.()
+    } else if (event.text) typing(editor, event.text)
+    else KEYS[event.key]?.()
     onChange()
   }
 
@@ -231,7 +377,7 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     const { phase, view, since } = sender.state
     const cut = offline || sender.state.offline ? '切断中・つなぎ直しています' : ''
     if (login || sender.state.login) return 'ログイン切れ'
-    if (phase === 'idle') return cut || (speech?.phase === 'speaking' ? '読み上げ中' : '待機中')
+    if (phase === 'idle') return cut || (connecting ? '家につないでいます' : speech?.phase === 'speaking' ? '読み上げ中' : '待機中')
     if (phase === 'posting' && !sender.state.doubt) return '送信中'
     if (phase !== 'tracking') return '届いたか確認中'
     if (cut) return cut
@@ -259,7 +405,8 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
 
   /** 1 行目。左に応答状態、右に note。絵が無い時は顔文字も出す。 */
   function headline(width_, note, drawn) {
-    const right = [note, voiceLabel()].filter(Boolean).join('  ')
+    // 登録で入っている間は使える道具が限られるので、QR のログインと見分けられるようにする。
+    const right = [note, device?.ready && !access.valid ? '登録端末' : '', voiceLabel()].filter(Boolean).join('  ')
     const left = clip(`コハコ${label}  ${drawn ? '' : `${KAOMOJI[face()]} `}${status()}`, width_ - width(right) - 1)
     return left + ' '.repeat(Math.max(1, width_ - width(left) - width(right))) + right
   }
@@ -296,6 +443,7 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     const view = sender.busy ? sender.state.view : null
     if (view?.approval)
       block('許可が必要です', 0, `${view.approval.summary}\n家の画面（kohako-home）で許可か拒否を選んでください。ここでは ^C で止めるだけできます。`)
+    if (notice) block('この端末の登録', 0, notice)
     return out
   }
 
@@ -304,8 +452,9 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     const { phase, url, offline: cut, reason } = access.state
     const head = { preparing: cut ? '切断中・つなぎ直しています' : 'ログインの準備中', waiting: cut ? '切断中・つなぎ直しています' : 'ログイン待ち', failed: 'ログインできませんでした' }[phase]
     const guide = [
+      ...(notice ? [notice, ''] : []),
       ...(phase === 'waiting'
-        ? ['スマホか PC のブラウザで開いて、いつもの本人ログインをしてください。終わると自動で会話に進みます。', '', url, '', '家の画面が開いただけなら、まだ通っていません。^L で新しい QR を出して開き直してください。', 'ログインはこの端末のメモリだけに置き、終了すると消えます。24 時間で切れます。']
+        ? ['スマホか PC のブラウザで開いて、いつもの本人ログインをしてください。終わると自動で会話に進みます。', '', url, '', '家の画面が開いただけなら、まだ通っていません。^L で新しい QR を出して開き直してください。', 'ログインはこの端末のメモリだけに置き、終了すると消えます。24 時間で切れます。', ...(device && !device.ready ? ['通した後に ^G で、次から QR なしで開けるように登録できます。'] : [])]
         : phase === 'failed'
           ? [`${{ timeout: '10 分の間に、ブラウザからログインの証明が届きませんでした。', 'other-app': '届いた証明が、この家のものではありませんでした。', expired: '届いた証明は期限が切れていました。' }[reason] ?? '届いた証明を読めませんでした。'}^L でやり直せます。`]
           : []),
@@ -321,18 +470,53 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
       const side = text(width_ - wide - 2)
       qr.forEach((l, i) => lines.push(l + (side[i] ? `  ${side[i]}` : '')))
     } else if (qr.length && room) {
-      // URL より QR を優先し、残りの行に操作だけを出す。
-      lines.push(...qr, ...wrap(guide.at(-1), width_))
-      // QR で行が埋まる時（60×26）は、操作と確認を 1 行目に出す。
-      if (qr.length + 1 >= rows) lines[0] = clip(hint || `${head}  ${guide.at(-1)}`, width_)
+      // URL より QR を優先し、残りの行に理由と操作だけを出す。入りきらない時（60×26 など）は 1 行目にも出す。
+      // 理由より先に出すのは、押した操作の確認だけ。声の失敗などでは隠さない。
+      const left = rows - 1 - qr.length, why = notice && !confirm ? wrap(notice, width_) : [], help = wrap(guide.at(-1), width_)
+      if (why.length + help.length > left) lines[0] = why.shift() ?? clip(hint || `${head}  ${guide.at(-1)}`, width_)
+      lines.push(...qr, ...why.slice(0, Math.max(0, left - help.length)), ...help)
     } else lines.push('', ...text(width_))
     while (lines.length < rows) lines.push('')
     return { lines: lines.slice(0, rows), row: 0, col: 0 }
   }
 
+  /** 「この端末の登録」の画面。何が残るか・何ができるか・消し方を、決める前に読めるようにする。 */
+  function formScreen(rows, width_) {
+    const wrapped = (list) => list.flatMap((l) => wrap(l, width_))
+    const known = device.ready
+    const about = wrapped(
+      known
+        ? [
+            `名前: ${sanitize(device.name)}`,
+            ...(device.expiresAt ? [`期限: ${date.format(device.expiresAt)}（30 日使わないと、それより早く切れます）`] : []),
+            `鍵のファイル: ${sanitize(device.file)}`,
+            '',
+            access.valid ? 'Enter で、期限を今日から 90 日に延ばします。' : '期限を延ばす時は、^L で QR を通してから、もう一度 ^G。',
+            'x を 2 回押すと、この端末の登録を消します。次からはまた QR が要ります。',
+            '失くした時は、家の画面の 設定 →「登録した端末」で失効してください。',
+          ]
+        : [
+            '登録すると、次から QR なしで開けます。90 日で切れます（30 日使わないと、それより早く切れます）。',
+            '',
+            `残る物: 鍵のファイル 1 つ（${sanitize(device.file)}）。会話は残しません。`,
+            'できること: 会話を読む・話す、盤を読む、声。使える道具は眼鏡と同じで、操作の許可はできません。',
+            '失くした時: 家の画面の 設定 →「登録した端末」で失効します。それまでは、鍵を持つ人があなたとして話せます。',
+            '',
+          ],
+    )
+    const name = form.name.view(Math.max(1, width_ - 8))
+    const lines = [clip(`コハコ${label}  この端末の登録`, width_), '', ...about]
+    const at = lines.length + name.row
+    if (!known) lines.push(...name.lines.map((l, i) => `${i ? '      ' : '名前: '}${l}`))
+    lines.push('', ...wrapped([hint || sanitize(form.message) || (known ? `${access.valid ? 'Enter 延ばす  ' : ''}x 2 回 登録を消す  Esc 閉じる` : 'Enter 登録  Esc やめる')]))
+    while (lines.length < rows) lines.push('')
+    return { lines: lines.slice(0, rows), row: known ? 0 : Math.min(rows - 1, at), col: known ? 0 : Math.min(width_ - 1, 6 + name.col) }
+  }
+
   /** 画面 1 枚。lines はちょうど rows 行で、どの行も cols 桁以内。 */
   function render(rows, width_) {
     if (signingIn()) return loginScreen(rows, width_)
+    if (form) return formScreen(rows, width_)
     if (board.open) return boardScreen(rows, width_)
     cols = Math.max(10, width_ - 2)
     const box = editor.view(cols)
@@ -380,5 +564,5 @@ export function createApp({ api, login: access, now = Date.now, serverNow = now,
     return changed
   }
 
-  return { board, speech, face, tick, input, refresh, signIn, render, status, sender, editor, get hint() { return hint } }
+  return { board, speech, face, tick, input, refresh, start, deviceGone: (left) => deviceGone(left ? `${keyLeft(left)} ${ENDED}` : `${ENDED}鍵は消しました。`), signIn, render, status, sender, editor, get hint() { return hint } }
 }

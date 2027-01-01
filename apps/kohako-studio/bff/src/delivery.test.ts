@@ -27,6 +27,10 @@ function fakeHermes() {
     runs: new Map<string, Run>(),
     posts: [] as { key: string; body: string }[],
     toolsets: 0,
+    /** 照会した run を、この理由の失敗で終わらせる */
+    fail: null as string | null,
+    /** 道具の確認（送る直前）の応答を、これが済むまで待たせる */
+    gate: null as Promise<void> | null,
     clock: 0,
   }
   const json = (status: number, body: object) =>
@@ -35,6 +39,7 @@ function fakeHermes() {
     const path = new URL(url).pathname
     if (path === '/v1/toolsets') {
       s.toolsets++
+      await s.gate
       if (!s.up) throw TypeError('fetch failed')
       return json(200, { data: [] })
     }
@@ -62,6 +67,7 @@ function fakeHermes() {
       if (!s.up) throw TypeError('fetch failed')
       const run = s.runs.get(m[1])
       if (!run) return json(404, {})
+      if (s.fail) return json(200, { status: 'failed', error: s.fail })
       if (s.autoComplete) run.status = 'completed'
       return json(200, run.status === 'completed' ? { status: 'completed', output: run.output } : { status: 'running' })
     }
@@ -196,6 +202,68 @@ it('仕様6: 待ち中の取消は、未送信なら failed/cancelled（止め�
   await new Promise((r) => setTimeout(r, 40))
   expect(h.s.posts).toHaveLength(0)
   expect(conv.retryable(conv.get('req-00008') as never)).toBe(true)
+})
+
+it('仕様6: 送り始める前に止めた発言は、後から Hermes で始まらない', async () => {
+  // 送る前に待つ所は 2 つ: モデルの指定を決める間と、Hermes の道具を確かめる間。
+  for (const where of ['route', 'toolsets']) {
+    const h = fakeHermes()
+    let open = () => {},
+      waiting = false
+    const gate = new Promise<void>((r) => {
+      open = r
+    })
+    if (where === 'toolsets') h.s.gate = gate
+    const conv = createConversation({
+      now: Date.now,
+      hermes: h.hermes,
+      prefix: 'kohako-web',
+      delivery: fast,
+      cancelSettleMs: 1000,
+      recover: true,
+      modelTrial: {
+        take: async () => {
+          waiting = where === 'route'
+          if (waiting) await gate
+        },
+        settle: async () => {},
+      } as never,
+    })
+    conv.submit(text('req-00020'), 'inst')
+    await until(() => waiting || h.s.toolsets > 0)
+    const cancelled = conv.cancel('req-00020')
+    open()
+    expect(await cancelled).toBe('ok')
+    expect(conv.get('req-00020')).toMatchObject({ status: 'failed', error: 'cancelled' })
+    await new Promise((r) => setTimeout(r, 40))
+    expect([where, h.s.posts.length]).toEqual([where, 0])
+    // 発言は残っていて、今までどおり同じ発言で確かめ直せる。
+    expect(conv.retry('req-00020')).toBe('ok')
+    await until(() => conv.get('req-00020')?.status === 'done')
+    expect(runsCreated(h)).toBe(1)
+  }
+})
+
+it('仕様6: 会話の区切りを替えて渡し直すところで止めた発言は、Hermes で始まらない', async () => {
+  const h = fakeHermes()
+  h.s.autoComplete = false
+  const conv = make(h)
+  conv.submit(text('req-00021'), 'inst')
+  await until(() => conv.get('req-00021')?.runId === 'run1')
+  // 先の会話が止まっていたと分かり、新しい区切りで渡し直す直前（道具の確かめ直し）で待たせる。
+  let open = () => {}
+  h.s.gate = new Promise<void>((r) => {
+    open = r
+  })
+  h.s.clock += 600_001
+  h.s.fail = 'unknown_execution'
+  await until(() => h.s.toolsets === 2)
+  const cancelled = conv.cancel('req-00021')
+  open()
+  await cancelled
+  await until(() => conv.get('req-00021')?.status !== 'pending')
+  expect(conv.get('req-00021')).toMatchObject({ status: 'failed', error: 'cancelled' })
+  expect(h.s.posts).toHaveLength(1)
 })
 
 it('仕様6: 送った可能性がある待ち中の取消は、止めたとは言わず unknown/delivery_unconfirmed', async () => {

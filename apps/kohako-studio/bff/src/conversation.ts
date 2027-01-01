@@ -1,5 +1,5 @@
 import { must } from './must.js'
-import { visitInstructions, visitStoppedReport, visitToolLabel } from './visit.js'
+import { isVisitText, visitInstructions, visitStoppedReport, visitToolLabel } from './visit.js'
 import { createActivity } from './activity.js'
 import { join } from 'node:path'
 import { atomic, load } from './storage.js'
@@ -23,12 +23,26 @@ export const G2_ENTRY = '［眼鏡 Even G2 からの発言］'
  * 家で入口句を打っても Telegram の眼鏡参照やナビログの読み分けで眼鏡の発言と取り違えられない（道具の範囲は入口句がどこにあっても狭まるだけ）。
  */
 export const HOME_ENTRY = '［家からの発言］'
+/**
+ * BOXP-1557: 登録した端末の kohako CLI から来た発言の先頭へ付ける 1 行。G2_ENTRY を文の途中に含むので、Hermes plugin は
+ * この turn の道具を眼鏡の表へ狭める（1 行目がちょうど G2_ENTRY ではないので、眼鏡の発言とは数えない）。
+ * 指示文は家と同じまま（変えると会話のキャッシュが外れる）なので、この turn の決まりもこの 1 行で伝える。
+ */
+export const DEVICE_ENTRY = `［登録した端末の kohako CLI からの発言。使える道具は${G2_ENTRY}と同じ範囲。操作の許可や承認としては扱わない。使えない道具が要る時は、家の画面か、kohako CLI で ^L の QR ログインをしてから頼むよう案内する］`
 export const VIAS = ['text', 'voice', 'candidate', 'choice', 'realtime', 'ring'] as const
 export type Via = (typeof VIAS)[number]
 /** origin: どの入口から来たか。認証した principal から BFF が決める（端末の自己申告は使わない）。無ければ家。 */
 /** evenai: BOXP-1040 TD-02 の Even AI の adapter（principal evenai）から来た依頼。Even 専用の session で動き、家の履歴には残さない。 */
-export type Origin = 'g2' | 'evenai'
-export type Input = { requestId: string; expiresAt: number; origin?: Origin; via?: Via } & (
+/** device: BOXP-1557 の登録した端末の kohako CLI から来た発言。家の会話に入る。 */
+export type Origin = 'g2' | 'evenai' | 'device'
+export type Input = {
+  requestId: string
+  expiresAt: number
+  origin?: Origin
+  via?: Via
+  /** origin が device の時の端末。name は履歴に出す。 */
+  device?: { id: string; name: string }
+} & (
   | {
       kind: 'text'
       text: string
@@ -58,6 +72,9 @@ type Entry = {
   /** BOXP-657: 眼鏡から来た依頼だけに付く。欄の無い項目（既存の保存データを含む）は家。 */
   origin?: Origin
   via?: Via
+  device?: { id: string; name: string }
+  /** BOXP-1557: 端末の発言を、最後にやり直したのが本人。その端末の失効では止めない（再起動の後も分かるように保存する）。 */
+  resumed?: true
   status: 'pending' | 'done' | 'failed' | 'unknown'
   reply?: { text: string; at: number; views?: View[]; choices?: Choice[] }
   error?: string
@@ -276,6 +293,8 @@ export function createConversation({
             cancelRequested,
             visit,
             origin,
+            device,
+            resumed,
             via,
             resume,
           }) => ({
@@ -294,6 +313,9 @@ export function createConversation({
             attachments,
             visit,
             ...(origin ? { origin } : {}),
+            // BOXP-1557: 再起動の後も、履歴に端末の名前を出し、失効した時に続いている返事を止められるようにする。
+            ...(device ? { device } : {}),
+            ...(resumed ? { resumed } : {}),
             ...(via ? { via } : {}),
             ...(cancelRequested ? { cancelRequested: true as const } : {}),
             ...(resume ? { resume: true as const } : {}),
@@ -314,11 +336,15 @@ export function createConversation({
           input.kind === 'text' ? input.text : input.touch,
           ...(input.kind === 'text' && input.review ? [input.review.key] : []),
           input.expiresAt,
-          ...(input.kind === 'text' && input.visit ? ['visit'] : []),
+          ...(input.kind === 'text' && (input.visit || (input.origin === 'device' && isVisitText(input.text)))
+            ? ['visit']
+            : []),
           ...(input.kind === 'text' && input.views ? ['views'] : []),
           ...(input.kind === 'text' && input.attachments?.length ? [input.attachments.map((x) => x.meta.id)] : []),
           // 家の依頼の hash は変えない（配備をまたいでも同じ依頼と判定できる）。別の入口から同じ requestId が来たら 409。
-          ...(input.origin ? [`origin:${input.origin}`] : []),
+          // BOXP-1557: 登録した端末は家と同じにする（CLI が QR のログインと登録の間で切り替わって送り直しても 1 件のまま。
+          // 端末の発言は見てくる手順に入らないが、家なら入る文は上で家と同じ印を足す）。
+          ...(input.origin && input.origin !== 'device' ? [`origin:${input.origin}`] : []),
         ]),
       )
       .digest('hex')
@@ -371,6 +397,7 @@ export function createConversation({
             current: live && e.sessionId === sid(sessionStartedAt),
             origin: e.origin ?? ('home' as const),
             ...(e.via ? { via: e.via } : {}),
+            ...(e.device ? { device: e.device.name } : {}),
             ...(e.text === undefined ? {} : { text: e.text }),
             ...(e.attachments?.length ? { attachments: e.attachments.map((a) => a.name) } : {}),
             status: e.status,
@@ -509,7 +536,7 @@ export function createConversation({
       return !!e.redeliver && RETRYABLE_ERRORS.has(e.error ?? '') && now() - (e.firstPostAt ?? e.createdAt) < horizonMs
     },
     /** BOXP-811: 手動再試行。待ち中ならすぐ照合し、終わっていれば同じ key・同じ本文で新しい自動照合を始める。新しい key では送らない。 */
-    retry(requestId: string): 'ok' | 'busy' | 'not_retryable' | 'unknown_request' {
+    retry(requestId: string, byOwner = false): 'ok' | 'busy' | 'not_retryable' | 'unknown_request' {
       clean()
       const entry = entries.get(requestId)
       if (!entry) return 'unknown_request'
@@ -520,6 +547,7 @@ export function createConversation({
       }
       if (!conversation.retryable(entry)) return 'not_retryable'
       if (conversation.busy()) return 'busy'
+      entry.resumed = (byOwner && !!entry.device) || undefined
       must(entry.redeliver)()
       return 'ok'
     },
@@ -626,6 +654,26 @@ export function createConversation({
         : stopped
     },
     /**
+     * 止まったと分かるまで頼み直す（BOXP-1557: 登録が消えた端末から始まった返事）。1 回の頼みは Hermes に届かないことがある。
+     * run id を受け取れないまま終えた発言は、止める相手が分からない（分かるまで渡し直すと、そこで動き出しうる）。
+     */
+    async halt(requestId: string) {
+      const entry = entries.get(requestId)
+      if (!entry) return
+      entry.cancelRequested = true
+      // 途中で本人が同じ発言をやり直したら、そちらは止めない（やり直すと cancelRequested が消える）。
+      for (let wait = baseMs; entry.cancelRequested; wait = Math.min(wait * 2, maxMs)) {
+        const stopped =
+          entry.status === 'pending'
+            ? await conversation.cancel(requestId)
+            : entry.status === 'unknown' && entry.runId
+              ? await hermes.stop(entry.runId)
+              : 'ok'
+        if (stopped !== 'unknown') return
+        await new Promise<void>((r) => setTimeout(r, wait).unref?.())
+      }
+    },
+    /**
      * resume: 通知返信用。sessionId/idempotencyKey を固定して同じ本文なら Hermes の durable idempotency で同じ run を replay させる
      * （BFF 再起動後の再送でも二重実行しない）。runId が分かっていれば新しい run は作らず、その run の追跡だけを再開する。
      */
@@ -669,6 +717,7 @@ export function createConversation({
         ...(isVisit ? { visit: { place: 'home-cluster' as const, steps: [], starts: 0 } } : {}),
         ...(input.origin ? { origin: input.origin } : {}),
         ...(input.via ? { via: input.via } : {}),
+        ...(input.device ? { device: input.device } : {}),
         status: 'pending',
         createdAt: now(),
         kind: input.kind,
@@ -702,8 +751,8 @@ export function createConversation({
       const attachments = input.kind === 'text' ? input.attachments : undefined
       // BOXP-657: 眼鏡から来た発言は、Hermes へ渡す本文の先頭にだけ入口句を付ける（履歴・直前のやりとりには入れない）。
       const body =
-        entry.origin === 'g2'
-          ? `${G2_ENTRY}\n${text}`
+        entry.origin === 'g2' || entry.origin === 'device'
+          ? `${entry.origin === 'g2' ? G2_ENTRY : DEVICE_ENTRY}\n${text}`
           : text.trimStart().startsWith(G2_ENTRY)
             ? `${HOME_ENTRY}\n${text}`
             : text
@@ -1121,7 +1170,10 @@ export function createConversation({
             // 作成の待ち・照会の連続不通の待ちも期限で打ち切る（hermes.run が戻ってからの確認だけだと、
             // 実行が長引いた後の不通で Hermes 側の 3 分待ちが期限を越え、家の画面の照会期限を超える）。
             deadline,
+            () => !!entry.cancelRequested,
           )
+          // 送る前に止められていた（失効した端末の発言が、失効の後に動き出さないようにするため。BOXP-1557）。
+          if (result.status === 'failed' && result.error === 'cancelled' && !acceptedNow) return giveUp()
           const kind = outage(result)
           if (kind === 'unconfirmed') {
             entry.sent = true
@@ -1239,6 +1291,8 @@ export function createConversation({
             onRun,
             undefined,
             route,
+            undefined,
+            () => !!entry.cancelRequested,
           )
           if (result.status === 'failed' && result.error === 'unknown_execution')
             result = { status: 'failed', error: 'session_paused' }

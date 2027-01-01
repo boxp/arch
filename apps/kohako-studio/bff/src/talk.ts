@@ -505,9 +505,17 @@ export async function createTalk(opts: {
     /**
      * 本人の発言を受けた時（家・眼鏡・Even AI・通知への返信）。止める・再開・拒否を拾い、待ちを取り下げる。
      * home: 家の画面からの普通の発言。accepted: 会話がいま受け付けられる。戻り値は、その発言に添える 1 行。
+     * lost: 順番を待つ間に、発言した端末が失効したか（BOXP-1557。失効していれば何も変えない）。
      */
-    observe: (m: { text: string; home: boolean; requestId: string; accepted: boolean }): Promise<string | undefined> =>
+    observe: (m: {
+      text: string
+      home: boolean
+      requestId: string
+      accepted: boolean
+      lost?: () => boolean
+    }): Promise<string | undefined> =>
       serial(async () => {
+        if (m.lost?.()) return undefined
         const t = now()
         const kind = speechKind(m.text)
         if (kind === 'stop') {

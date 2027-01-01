@@ -53,6 +53,7 @@ import { plainText, refreshNoteLinks, renderMarkdown, setNoteOpen } from './mark
 import { initNotePreview } from './notepreview'
 import { initNoteConsult, type NoteConsult } from './notechat'
 import { initEvenaiApprovals } from './evenai-approvals'
+import { initCliDevices } from './cli-devices'
 import { initPhoneRelay } from './phone-relay'
 import { initVrchatRoom } from './vrchat-room'
 import { initBoard } from './board'
@@ -718,9 +719,15 @@ let lastReply = '',
   lastActivity = Date.now(),
   thinkingSince = 0,
   cardsOpen = false
-/** g2: 眼鏡（Even G2）から送った発言（BOXP-657）。表示の名前に印を足すだけで、who は「あなた」のまま。 */
-type Entry = { who: 'あなた' | 'コハコ' | 'お知らせ'; text: string; at: number; rid?: string; g2?: true }
-const whoLabel = (entry: Pick<Entry, 'who' | 'g2'>) => (entry.g2 ? `${entry.who}・眼鏡` : entry.who)
+/** どこから送った発言か。g2: 眼鏡（BOXP-657）、device: 登録した端末の名前（BOXP-1557）。表示の名前に印を足すだけで、who は「あなた」のまま。 */
+type From = { g2?: true; device?: string }
+type Entry = { who: 'あなた' | 'コハコ' | 'お知らせ'; text: string; at: number; rid?: string } & From
+const whoLabel = (entry: Pick<Entry, 'who' | 'g2' | 'device'>) =>
+  entry.g2
+    ? `${entry.who}・眼鏡`
+    : entry.device === undefined
+      ? entry.who
+      : `${entry.who}・登録端末 ${entry.device}`.trimEnd()
 const history: Entry[] = []
 // BOXP-565: 端末間の会話共有。seen は履歴へ出した発言・返答の受付番号、remoteIds は他端末が送り、この端末が追っているだけの依頼。
 const seen = new Seen()
@@ -764,8 +771,8 @@ function renderChat() {
   else chatlog.scrollTop = top
   if (readingFollowsChat()) updateReading()
 }
-function addHistory(who: Entry['who'], text: string, at = Date.now(), rid = '', g2 = false) {
-  history.push({ who, text, at, ...(rid ? { rid } : {}), ...(g2 ? { g2: true as const } : {}) })
+function addHistory(who: Entry['who'], text: string, at = Date.now(), rid = '', from: From = {}) {
+  history.push({ who, text, at, ...(rid ? { rid } : {}), ...from })
   if (history.length > 100) history.shift()
   const li = document.createElement('li'),
     w = document.createElement('span'),
@@ -777,7 +784,7 @@ function addHistory(who: Entry['who'], text: string, at = Date.now(), rid = '', 
   if (rid) li.dataset.rid = rid
   li.dataset.who = who
   w.className = 'who'
-  w.textContent = `${whoLabel({ who, ...(g2 ? { g2: true as const } : {}) })}（${time}）`
+  w.textContent = `${whoLabel({ who, ...from })}（${time}）`
   t.className = 'md'
   t.append(renderMarkdown(text))
   li.append(w, t)
@@ -3889,6 +3896,7 @@ character.addEventListener('click', () => {
 if (new URLSearchParams(window.location.search).get('vrchat') === '1')
   initVrchatRoom({ call, root: el('vrchat-panel') })
 const phoneRelay = initPhoneRelay({ call, root: el('phone-relay'), isOpen: () => !el('settings').hidden })
+const cliDevices = initCliDevices({ call, root: el('cli-devices') })
 // ---- 引き出し・Esc ----
 const drawers: [string, string][] = [
   ['history', 'history-open'],
@@ -3899,7 +3907,10 @@ for (const [id, opener] of drawers) {
     for (const [other] of drawers) if (other !== id) el(other).hidden = true
     el(id).hidden = !el(id).hidden
     if (!el(id).hidden) {
-      if (id === 'settings') void phoneRelay.refresh()
+      if (id === 'settings') {
+        void phoneRelay.refresh()
+        void cliDevices.refresh()
+      }
       if (id === 'history') {
         const list = el('history')
         list.scrollTop = list.scrollHeight
@@ -4774,7 +4785,7 @@ async function syncTranscript() {
       canFollow: !busy && !unconfirmed && !touchActive && enabled && !parseResume(tab.get(INFLIGHT_KEY), Date.now()),
     })
     for (const op of ops) {
-      if (op.op === 'user') addHistory('あなた', op.text, op.at, op.id, op.g2 === true)
+      if (op.op === 'user') addHistory('あなた', op.text, op.at, op.id, { g2: op.g2, device: op.device })
       else if (op.op === 'reply') {
         addHistory('コハコ', op.text, op.at, op.id)
         if (op.latest && !initial && !busy && state !== 'speaking' && state !== 'approval') {

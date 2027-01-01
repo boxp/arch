@@ -51,6 +51,8 @@ export type RunOptions = {
   onRun?: (runId: string) => void
   /** BOXP-811: 照合の期限（epoch ms）。作成の待ち・照会の連続不通の待ちをこの時刻で打ち切る（実行中の run 自体は打ち切らない）。 */
   until?: number
+  /** 送る直前に見る。true なら run を作らずに cancelled で返す。 */
+  cancelled?: () => boolean
 }
 export type SessionInfo = { id: string; userId: string; endedAt: unknown; lastActive: number; messageCount: number }
 export type SessionMessage = { role: string; content: string; toolCalls: boolean; at: number }
@@ -183,6 +185,7 @@ export function createHermes({
     } catch {
       return { status: 'failed', error: 'hermes_unavailable' }
     }
+    if (options.cancelled?.()) return { status: 'failed', error: 'cancelled' }
     try {
       const post = await request(
         '/v1/runs',
@@ -556,7 +559,9 @@ export function createHermes({
           headers: { ...auth, 'Content-Type': 'application/json' },
           body: '{}',
         })
-        return result.code ? 'not_pending' : 'ok'
+        if (!result.code) return 'ok'
+        // 止める相手がもう無い（404・409）と Hermes が明示した時だけ not_pending。ほかの断りでは、動き続けている事がある。
+        return result.code === '404' || result.code === '409' ? 'not_pending' : 'unknown'
       } catch {
         return 'unknown'
       }
@@ -576,6 +581,7 @@ export function createHermes({
       stableKey?: string,
       route?: RunOptions['route'],
       until?: number,
+      cancelled?: RunOptions['cancelled'],
     ): Promise<Result> {
       // stableKey は session を跨いで同じ返信を一度だけ受理させるための鍵（通知返信の再送用）。
       return execute({
@@ -588,6 +594,7 @@ export function createHermes({
         onRun,
         ...(route ? { route } : {}),
         ...(until === undefined ? {} : { until }),
+        cancelled,
       })
     },
     execute,

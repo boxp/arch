@@ -15,6 +15,7 @@ import { createStatus } from './status.js'
 import { createPush } from './push.js'
 import { createDeviceTrial } from './device-trial.js'
 import { createPhoneRelay } from './phone-relay.js'
+import { createCliDevices } from './cli-devices.js'
 import { createShutdown } from './shutdown.js'
 import { atomic, load } from './storage.js'
 import { join } from 'node:path'
@@ -102,6 +103,14 @@ const phoneRelay = phoneRelayPath
       store: { load: () => load<unknown>(phoneRelayPath, undefined), save: (v) => atomic(phoneRelayPath, v) },
       now: Date.now,
       sweepMs: 30_000,
+    })
+  : undefined
+// BOXP-1557: 登録した端末の登録簿。入口の設定がある時だけ開く。
+const cliDevicesPath = config.dataDir && config.cliDeviceAccess ? join(config.dataDir, 'cli-devices.json') : undefined
+const cliDevices = cliDevicesPath
+  ? await createCliDevices({
+      store: { load: () => load<unknown>(cliDevicesPath, undefined), save: (v) => atomic(cliDevicesPath, v) },
+      now: Date.now,
     })
   : undefined
 const geocode = createGeocoder({ fetcher: fetch })
@@ -254,6 +263,8 @@ const server = createServer(
       audience: config.phoneRelayAudience,
       clientId: config.phoneRelayClientId,
     },
+    cliDevices,
+    ...(config.cliDeviceAccess ? { cliDeviceAccess: { jwks, issuer: config.team, ...config.cliDeviceAccess } } : {}),
     telop: config.telopEnabled,
     talk,
     vrchatRoom,
@@ -297,6 +308,7 @@ const shutdown = createShutdown({
   flush: [
     () => deviceTrial?.flush(),
     () => phoneRelay?.flush(),
+    () => cliDevices?.flush(),
     () => talk?.flush(),
     () => notifications?.flush(),
     () => conversations?.owner.flush(),

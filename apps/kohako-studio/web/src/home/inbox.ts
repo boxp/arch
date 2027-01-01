@@ -55,7 +55,9 @@ export const sourceLabel = (source: string) =>
       ? '定期通知'
       : source === 'alertmanager'
         ? 'アラート'
-        : source
+        : source === 'kohako-home'
+          ? '家'
+          : source
 export const replyText = (i: Pick<Item, 'title' | 'ticketId'>, kind: 'choice' | 'text', value: string) =>
   `通知「${i.title}」${i.ticketId ? `（${i.ticketId}）` : ''}への${kind === 'choice' ? '選択' : '返信'}: ${value}`
 /** BOXP-658: BFF の choicesOf と同じく、明示の choices が無ければ本文から抽出した選択肢を有効な値とする（送信直前の確認で正当な選択を無効扱いにしない）。 */

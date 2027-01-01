@@ -86,6 +86,20 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "even_g2_lab" {
         }
       },
       {
+        # BOXP-1557: kohako CLI の「登録した端末」の入口（kohako_cli_device.tf）。家の ingress より前に置き、
+        # このパスだけは端末用 Access application の AUD の JWT だけを受け付ける。
+        hostname = local.kohako_home_hostname
+        path     = "^/kohako/cli-device/"
+        service  = "http://kohako-studio.kohako-studio.svc.cluster.local:80"
+        origin_request = {
+          access = {
+            required  = true
+            team_name = local.zero_trust_team_name
+            aud_tag   = [cloudflare_zero_trust_access_application.kohako_cli_device.aud]
+          }
+        }
+      },
+      {
         # BOXP-441: Studio also requires its own Access JWT at the tunnel.
         hostname = local.kohako_studio_hostname
         path     = "^/(kohako/|healthz$)"

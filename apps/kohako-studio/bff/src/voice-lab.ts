@@ -96,7 +96,8 @@ export async function handleVoiceLab(
   lab: VoiceLab,
   json: (status: number, data: unknown) => void,
 ) {
-  if (principal !== 'owner' && principal !== 'verifier') return json(403, { error: 'forbidden' })
+  if (principal !== 'owner' && principal !== 'verifier' && principal !== 'device')
+    return json(403, { error: 'forbidden' })
   if (!lab) return json(404, { error: 'not_found' })
   if (req.method === 'GET') {
     const page = await lab.open()

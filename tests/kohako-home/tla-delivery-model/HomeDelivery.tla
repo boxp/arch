@@ -134,9 +134,9 @@ Retry ==
     /\ key' = IF NewKeyOnRetry /\ key <= MaxPosts THEN key + 1 ELSE key
     /\ UNCHANGED <<up, flaps, reserved, completed, inflight, ack, sent, track, reply, posts, manual, lostAck>>
 
-\* 取消・自動の期間切れ（どちらも待ち中にだけ確定する）。
+\* 取消・自動の期間切れ（待ち中か、POST を出す直前に確定する。出した後の取消は返事を止めるだけ）。
 GiveUp ==
-    /\ phase = "waiting"
+    /\ phase \in {"waiting", "sending"}
     /\ phase' = IF sent /\ ~UnsentOnCancel THEN "unknown" ELSE "unsent"
     /\ UNCHANGED <<up, flaps, reserved, completed, inflight, ack, sent, key, track, reply, posts, manual, lostAck>>
 
