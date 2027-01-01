@@ -196,10 +196,10 @@
           :else {:model (get claude-builtin-models role) :model-source :builtin})))
 
 (def codex-assignee->model
-  {"codex" "gpt-5.6-terra"
+  {"codex" "gpt-6.1-terra"
    "codex-sol" "gpt-6.1-sol"
    "codex-full" "gpt-6.1-sol"
-   "codex-terra" "gpt-5.6-terra"
+   "codex-terra" "gpt-6.1-terra"
    "codex-mini" "gpt-5.6-luna"
    "codex-astra" "gpt-6-astra"})
 
@@ -3963,6 +3963,9 @@
 (defn run-tests! []
   (let [failures (atom [])
         check (fn [label ok?] (if ok? (println (str "PASS: " label)) (do (println (str "FAIL: " label)) (swap! failures conj label))))]
+    (check "codex default and terra model routes"
+           (= ["gpt-6.1-terra" "gpt-6.1-terra"]
+              (map codex-assignee->model ["codex" "codex-terra"])))
     (check "normalize localllm aliases" (= ["localllm" "localllm" "localllm" "claude-fable" "codex-sol"]
                                            (map normalize-assignee ["localllm" "Local-LLM" "local_llm" "fable" "codex-sol"])))
     (check "routes" (= [:localllm :claude :codex :codex nil nil]
