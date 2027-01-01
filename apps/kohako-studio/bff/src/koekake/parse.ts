@@ -260,6 +260,7 @@ function topicOf(pre: string, fill: string, restore: (s: string) => string): str
   const topic = restore(found)
     .replace(/[「」『』“”"\n]/g, '')
     .trim()
+    .replace(/(?<=.)[はがを]$/, '')
   return UNSAFE.test(topic) || redactSecrets(topic) !== topic ? '' : [...topic].slice(0, TOPIC_MAX).join('')
 }
 

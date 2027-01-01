@@ -232,3 +232,5 @@ it.each([
   '先ほど声をかけました。',
   '田中さんに声をかけますね',
 ])('約束していない: %s', (text) => expect(promises(text)).toBe(false))
+it('決まり 14: 話題の末尾の助詞は落とす', () =>
+  expect(hear('面接は15時だから、14時45分に声をかけて', NOW)).toMatchObject({ kind: 'add', topic: '面接' }))
