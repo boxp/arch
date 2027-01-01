@@ -17,8 +17,8 @@ ARG UNITYHUB_SHA256=f16b3441c6a5062245eef490415102b65d2034c491658f0b54b96cbba081
 # Hub 3.x の Sign in は「外部ブラウザで Unity ID のページを開き、終わると unityhub:// で Hub に戻る」方式。
 # ブラウザが無いと xdg-open が失敗し「Signing in...」のまま止まる（BOXP-865 TD-02 で再現）。
 # Ubuntu 22.04 の firefox は snap なので、Mozilla 公式の ESR tarball を版と sha256 で固定して入れる。
-ARG FIREFOX_VERSION=153.8.0esr
-ARG FIREFOX_SHA256=fd891ec2b4f8bfce970a82f6c6eb4de7395f4bcbd97c83c7aee6d11db7a98419
+ARG FIREFOX_VERSION=153.9.0esr
+ARG FIREFOX_SHA256=9944c83ede0cf6b1184a2509508346cf022a6ab85f1f9e159720e9ad7df0d13d
 
 # Unity 公式の CLI（unity-cli）。BOXP-865 TD-05（Owner 選択 A）でイメージに入れるだけ。
 # runner はこの CLI でサインイン・Editor 操作・ビルドをしない（チケットの CD-01/CD-02）。使うのは Owner 本人。
