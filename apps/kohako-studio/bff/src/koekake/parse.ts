@@ -29,6 +29,9 @@ export type Heard =
   | { kind: 'change'; at: number; from?: Pick }
   | { kind: 'ask'; why: Why; known: Known; topic: string; change: boolean; from?: Pick }
   | { kind: 'cancel'; all: boolean; from?: Pick }
+  | { kind: 'stop' }
+  /** 何をとは言わない「止めて」。声かけのことかは、前の話で決める（決まり 21）。 */
+  | { kind: 'bare'; stop: boolean }
   | { kind: 'refuse'; asked: boolean }
 
 // ---------- 時刻 ----------
@@ -227,6 +230,15 @@ const CANCEL = new RegExp(
   'i',
 )
 const DONT = new RegExp(`^(?<head>.*?)${CALL}(?:て(?:こ|来)?)?(?:ないで|なくて(?:も)?(?:いい|大丈夫|結構)?)${END}`)
+/** 決まり 21: 試行そのものを止める言い方。 */
+const STOP = new RegExp(
+  `^(?:コハコ(?:さん|ちゃん)?|もう|やっぱり?|、)*(?:${NOUN}の?(?:お?試し|試行|機能|仕組み|テスト)(?:を|は)?(?:もう|今すぐ|、)*(?:止め|やめ|停止し?|終わり?(?:に(?:し|する)|っ)?|終了し?|中止し?)|${NOUN}(?:を|は)?(?:もう|今すぐ|、)*(?:止め|停止し?|ストップし?))(?:て|たい|よう)?${END}`,
+)
+/** 何をとは言わず、発言の全部がこれだけの時。 */
+const BARE = new RegExp(
+  `^(?:コハコ(?:さん|ちゃん)?|もう(?:いいから|いい)?|やっぱり?|ごめん(?:ね)?|ちょっと|今すぐ|それ(?:は|を)?|、)*(?:(?<stop>止めて|とめて|停止(?:して)?|ストップ(?:して)?)|(?:やめて|辞めて|中止(?:して)?))(?:おいて|ほしい|欲しい|くれる?)?${END}`,
+)
+const NEVER = new RegExp(`(?:もう|二度と).*${CALL}(?:て(?:こ|来)?)?ないで${END}`)
 const ALL = /全部|すべて|全て|二度と|もう(?:声|話しかけ)/
 const PROMISE_CANCEL = new RegExp(`約束.*(?:取り?消し?て?|キャンセル(?:して|で)?|なし(?:で|にして)?)${END}`)
 /** 決まり 10。「財布を忘れて困った」を拾わないよう、言い切りの形だけ。 */
@@ -254,6 +266,7 @@ function topicOf(pre: string, fill: string, restore: (s: string) => string): str
   const topic = restore(found)
     .replace(/[「」『』“”"\n]/g, '')
     .trim()
+    .replace(/(?<=.)[はがを]$/, '')
   return UNSAFE.test(topic) || redactSecrets(topic) !== topic ? '' : [...topic].slice(0, TOPIC_MAX).join('')
 }
 
@@ -310,6 +323,8 @@ export function hear(raw: string, now: number): Heard {
   if (REFUSE.some((r) => lines.some((l) => r.test(l)))) return { kind: 'refuse', asked: asked.length > 0 }
   for (const line of lines) {
     if (EXAMPLE.test(line)) continue
+    if (STOP.test(line) || (NEVER.test(line) && !TO_PERSON.test(DONT.exec(line)?.groups?.head ?? '')))
+      return { kind: 'stop' }
     const c = CANCEL.exec(line)
     const dont = DONT.exec(line)
     if (c || (dont && !TO_PERSON.test(dont.groups?.head ?? ''))) {
@@ -325,6 +340,8 @@ export function hear(raw: string, now: number): Heard {
     if (CHANGE_WORD.test(line)) return ask('no-time', {}, '', true)
   }
   const one = asked[0]
+  const bareWord = BARE.exec(lines.join('、'))
+  if (bareWord) return { kind: 'bare', stop: !!bareWord.groups?.stop }
   if (!one) return lines.some((l) => PROMISE_CANCEL.test(l)) ? { kind: 'maybe-cancel' } : { kind: 'none' }
   if (asked.length > 1) return ask('many')
   if (REPEAT.test(text)) return ask('repeat', {}, one.topic)
@@ -357,4 +374,70 @@ export function answer(raw: string, known: Known, now: number): Time | undefined
   // 新しい時刻を言われたら、前の午前・午後は引き継がない。
   const part = g.part ?? (g.clock ? undefined : known.part)
   return resolve({ day: g.day ?? known.day, part, clock: g.clock ?? known.clock }, now)
+}
+
+// ---------- コハコの返答（決まり 21） ----------
+/** 「15時に」のように、声をかける時刻として言われた時刻。「15時からの」「15時の」は用事の時刻。 */
+const AIMED = new RegExp(
+  `(${bare(TIME_RE)})\\)?(?:頃|ごろ|くらい|ぐらい|ちょうど|きっかり)?(?=[にでとや、]|(?:${CALL})|$)`,
+  'gi',
+)
+/** 返答の時刻と約束のずれを許す長さ。「30分後」は、返答を書くまでに過ぎた分だけずれる。 */
+const SLACK = 5 * MIN
+/** その行で約束している時刻。「15時と18時に」は両方、ほかの時刻が混ざる時は最後。 */
+function aims(line: string): string[] {
+  const all = [...line.matchAll(AIMED)]
+  const last = all.at(-1)
+  if (!last) return []
+  const found = [last[1] ?? '']
+  for (let i = all.length - 1; i > 0; i--) {
+    const a = all[i - 1],
+      b = all[i]
+    if (!a || !b || !/^に?も?[と、や]+$/.test(line.slice(a.index + a[0].length, b.index))) break
+    found.push(a[1] ?? '')
+  }
+  return found
+}
+/** 返答の時刻が、その約束の時刻を指しているか。言い方の幅は広めに取る（夜中の「今夜0時半」など）。 */
+function points(time: string, at: number, now: number): boolean {
+  const g = TIME.exec(time)?.groups
+  if (!g) return false
+  if (g.rh || g.rm) {
+    const ahead = Number(g.rh ?? 0) * 60 + (g.rhalf ? 30 : Number(g.rhm ?? 0)) + Number(g.rm ?? 0)
+    return Math.abs(at - now - ahead * MIN) <= SLACK
+  }
+  const m = g.clock === '正午' ? ['', '12'] : /^(\d+)(?:(:)(\d+)|時(?:(半)|(\d+)分)?)$/.exec(g.clock ?? '')
+  const h = Number(m?.[1])
+  const read = hours(h, g.part, m?.[2] === ':')
+  const minutes = (m?.[4] ? 30 : Number(m?.[3] ?? m?.[5] ?? 0)) - Number(g.before ?? 0)
+  const day = dayOf(g.day, now)
+  const start = dayStart(at)
+  return (
+    (read.length ? read : [h, h + 12]).some(
+      (x) => (((x * 60 + minutes) % 1440) + 1440) % 1440 === (at - start) / MIN,
+    ) &&
+    (day === undefined || day === null || start === day || (start === day + DAY && at - start < 2 * HOUR))
+  )
+}
+const PROMISE =
+  /(?:声[をも]?(?:お)?(?:かけ|掛け)(?:し|いたし)?|お声(?:が|か)け(?:し|いたし)|話しかけ)(?:ます|に(?:来|き|参り|まいり|伺い|うかがい)ます|ておきます)(?!か|ん|せん|と(?:言|い|お|.*(?:ません|ない))|ので、?(?:いつ|何時))/
+/** 「言ってもらえれば」のような条件つきの説明は約束ではない。「15時になったら」は時刻なので条件と見ない。 */
+const CONDITION = /れば|たら|なら|場合|とき|時(?:は|に)は?、?(?:いつでも|教え)|いつでも|ことも|例えば|たとえば/
+const promised = (line: string) =>
+  PROMISE.test(line) &&
+  !CONDITION.test(line.replace(/(?:時間|時刻|時|分|頃|ころ)に?なったら/g, '')) &&
+  !TO_PERSON.test(line.slice(0, line.search(PROMISE)))
+const linesOf = (reply: string) => prepare(reply).text.split(/[。!?\n]/)
+/** コハコの返答が、本人に声をかけると約束しているか。引用・コードの中は見ない。 */
+export const promises = (reply: string): boolean => linesOf(reply).some(promised)
+/** 約束しているのに、それに当たる登録（ats）が無いか。時刻を言っていなければ、登録が 1 件も無い時だけ。 */
+export function unkept(reply: string, ats: number[], now: number): boolean {
+  let before: string[] = []
+  return linesOf(reply).some((line) => {
+    const here = aims(line.slice(0, promised(line) ? line.search(PROMISE) : undefined))
+    const times = here.length ? here : /その(?:時|とき|頃|ころ)/.test(line) ? before : []
+    if (here.length) before = here
+    if (!promised(line)) return false
+    return times.length ? times.some((t) => !ats.some((at) => points(t, at, now))) : !ats.length
+  })
 }

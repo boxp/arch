@@ -132,6 +132,16 @@ export function readConfig(env: NodeJS.ProcessEnv) {
       !dataDir)
   )
     throw Error('invalid talk configuration')
+  // BOXP-1568: 頼まれた時刻の声かけの試行の開始時刻（時差つきの ISO 8601）。未設定なら無効。長さは koekake.ts の定数（7 日）。
+  const koekakeStart = env.KOHAKO_KOEKAKE_START_AT || undefined,
+    koekakeStartAt = koekakeStart === undefined ? undefined : Date.parse(koekakeStart)
+  if (
+    koekakeStart !== undefined &&
+    (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$/.test(koekakeStart) ||
+      !Number.isFinite(koekakeStartAt) ||
+      !dataDir)
+  )
+    throw Error('invalid koekake configuration')
   // BOXP-1403: VRChat の接触の疎通確認で受ける UDP のポート。未設定なら始められない（開くのは本人が始めている間だけ）。
   const vrchatOscPort = env.KOHAKO_VRCHAT_OSC_PORT ? Number(env.KOHAKO_VRCHAT_OSC_PORT) : undefined
   if (
@@ -166,6 +176,7 @@ export function readConfig(env: NodeJS.ProcessEnv) {
     telopUsername: env.KOHAKO_TELOP_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',
     vrchatOscPort,
     talkStartAt,
+    koekakeStartAt,
     // 中継 kohako-talk-relay の token（audience kohako-bff-talk）だけを通す。
     talkUsername: env.KOHAKO_TALK_USERNAME ?? 'system:serviceaccount:codex-workspace:codex-workspace',
     quotaUrl:

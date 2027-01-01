@@ -28,6 +28,7 @@ import { createAttachments } from './attachments.js'
 import { createTts } from './tts.js'
 import { createApp } from './app.js'
 import { createTalk } from './talk.js'
+import { createKoekake } from './koekake/koekake.js'
 import { createVrchatRoom } from './vrchat-room.js'
 import { createAvatarFiles } from './avatar-files.js'
 import { createVoiceLab, VOICE_G_SHA256 } from './voice-lab.js'
@@ -196,6 +197,41 @@ const talk =
             .map((i) => `${i.title}\n${i.body}`),
       })
     : undefined
+// BOXP-1568: 頼まれた時刻の声かけの試行。開始の設定が無くても、残っている約束を消すために作る。
+const koekakePath = config.dataDir ? join(config.dataDir, 'koekake.json') : undefined
+const koekake =
+  koekakePath && conversations
+    ? await createKoekake({
+        store: {
+          // 無ければ初回。読めない時は null（koekake.ts が止まった状態から始める）。
+          load: () =>
+            readFile(koekakePath, 'utf8').then(
+              (s) => {
+                try {
+                  return JSON.parse(s) as unknown
+                } catch {
+                  return null
+                }
+              },
+              (e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? undefined : null),
+            ),
+          save: (v) => atomic(koekakePath, v),
+        },
+        now: Date.now,
+        startAt: config.koekakeStartAt,
+        busy: () => conversations.owner.busy() || conversations.evenai.busy(),
+        notices: () =>
+          (notifications?.list().items ?? []).map((i) => ({
+            at: Date.parse(i.receivedAt),
+            text: `${i.title}\n${i.body}`,
+            ...(i.source === 'hermes-cron' ? { job: i.jobId ?? '' } : {}),
+          })),
+        reply: (id) => {
+          const e = conversations.owner.get(id)
+          return !e || e.status === 'pending' ? undefined : (e.reply?.text ?? null)
+        },
+      })
+    : undefined
 // 会話が追っている依頼は会話が終了を確かめる。それ以外の台帳の行（結果不明・旧版から変換・通知返信）は台帳が裏で照会する。
 ledger?.track(
   ({ conv, requestId }) =>
@@ -267,6 +303,7 @@ const server = createServer(
     ...(config.cliDeviceAccess ? { cliDeviceAccess: { jwks, issuer: config.team, ...config.cliDeviceAccess } } : {}),
     telop: config.telopEnabled,
     talk,
+    koekake,
     vrchatRoom,
     location,
     kanban: createKanban({ base: config.kanbanBase, fetch, now: Date.now }),
@@ -310,6 +347,7 @@ const shutdown = createShutdown({
     () => phoneRelay?.flush(),
     () => cliDevices?.flush(),
     () => talk?.flush(),
+    () => koekake?.flush(),
     () => notifications?.flush(),
     () => conversations?.owner.flush(),
     () => conversations?.verifier.flush(),

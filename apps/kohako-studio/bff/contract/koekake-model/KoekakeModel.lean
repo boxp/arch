@@ -1,7 +1,7 @@
 /-!
 # コハコの家: 頼まれた時刻に一度だけ声をかける、小さなモデル (BOXP-1568)
 
-仕様（Obsidian の Projects/kohako-home-koekake/spec.md「決まり」6・7・8・9・11）から起こした規則。実装の写しではない。
+仕様（Obsidian の Projects/kohako-home-koekake/spec.md「決まり」6・7・8・9・11・12・18）から起こした規則。実装の写しではない。
 規則と定理の対応・省いたものは同じディレクトリの README.md にある。Lean 本体だけを使う。
 
 - 証明の検査:       `lean KoekakeModel.lean`
@@ -18,8 +18,12 @@ structure World where
   items : List Nat
   /-- 登録した回数（変更は数えない）。 -/
   added : Nat
+  /-- 画面が受け取って、まだ出していない数。 -/
+  held : Nat
   /-- 声をかけた回数。 -/
   shown : Nat
+  /-- 最後の登録の発言が、まだ送り直されうる（10 分 = 次の時計まで）。 -/
+  sent : Bool
   deriving DecidableEq, Repr
 
 inductive Event
@@ -34,8 +38,14 @@ inductive Event
   | cancelOne
   /-- 本人の別の発言。 -/
   | say
-  /-- 開いている家が受け取りに来る。 -/
+  /-- 開いている家が受け取り、そのまま出す。 -/
   | fetch
+  /-- 開いている家が受け取るが、まだ出さない（入力中など）。 -/
+  | take
+  /-- 受け取り済みの 1 件を出す直前に確かめ、通れば出す。 -/
+  | put
+  /-- 最後に登録した発言が、同じ受付番号で送り直される。 -/
+  | again
   | restart
   deriving DecidableEq, Repr
 
@@ -57,15 +67,21 @@ def alive (fin now t : Nat) : Bool := decide (now < expiry fin t)
 def pick (w : World) : Option Nat := (w.items.filter (due w)).min?
 
 def step (w : World) : Event → World
-  | .tick n => { w with now := w.now + n, items := w.items.filter (alive w.fin (w.now + n)) }
-  | .add n => if canAdd w (w.now + n) then { w with items := w.items ++ [w.now + n], added := w.added + 1 } else w
+  | .tick n => { w with now := w.now + n, items := w.items.filter (alive w.fin (w.now + n)), held := 0, sent := false }
+  | .add n => if canAdd w (w.now + n) then { w with items := w.items ++ [w.now + n], added := w.added + 1, sent := true }
+      else { w with sent := false }
   | .move n => if canMove w (w.now + n) then { w with items := [w.now + n] } else w
-  | .cancel => { w with items := [] }
-  | .cancelOne => if w.items.length = 1 then { w with items := [] } else w
+  | .cancel => { w with items := [], held := 0 }
+  | .cancelOne => if w.items.length = 1 then { w with items := [], held := 0 } else { w with held := 0 }
   | .say => w
   | .fetch => match pick w with
     | some t => { w with items := w.items.erase t, shown := w.shown + 1 }
     | none => w
+  | .take => match pick w with
+    | some t => { w with items := w.items.erase t, held := w.held + 1 }
+    | none => w
+  | .put => if 0 < w.held then { w with held := w.held - 1, shown := w.shown + 1 } else w
+  | .again => w
   | .restart => w
 
 /-- 外から見える結果: 登録した / 変えた / 消した / 声をかけた。 -/
@@ -75,6 +91,8 @@ def result (w : World) : Event → Bool
   | .cancel => !w.items.isEmpty
   | .cancelOne => decide (w.items.length = 1)
   | .fetch => (pick w).isSome
+  | .take => (pick w).isSome
+  | .put => decide (0 < w.held)
   | _ => false
 
 /-! ## 性質 -/
@@ -83,12 +101,12 @@ def result (w : World) : Event → Bool
 structure Safe (w : World) : Prop where
   /-- 決まり 6・7: 静音や期間の外の約束は無い。 -/
   times : ∀ t ∈ w.items, quiet t = false ∧ t < w.fin
-  /-- 決まり 11: 声をかけた回数と待っている数の合計は、登録した回数を超えない（1 つの登録で二度は出さない）。 -/
-  once : w.shown + w.items.length ≤ w.added
+  /-- 決まり 11: 声をかけた回数・受け取り済み・待っている数の合計は、登録した回数を超えない（1 つの登録で二度は出さない）。 -/
+  once : w.shown + w.held + w.items.length ≤ w.added
   /-- 決まり 7: 3 件まで。 -/
   cap : w.items.length ≤ 3
 
-def init (now fin : Nat) : World := { now := now, fin := fin, items := [], added := 0, shown := 0 }
+def init (now fin : Nat) : World := { now := now, fin := fin, items := [], added := 0, held := 0, shown := 0, sent := false }
 
 theorem safe_init (n f : Nat) : Safe (init n f) := by constructor <;> simp [init]
 
@@ -133,9 +151,24 @@ theorem safe_step (w : World) (e : Event) (hi : Safe w) : Safe (step w e) := by
     simp only [step]
     split
     · exact ⟨by simp, by simp; omega, by simp⟩
-    · exact ⟨h1, h2, h3⟩
+    · exact ⟨h1, by simp; omega, h3⟩
   | say => exact ⟨h1, h2, h3⟩
   | restart => exact ⟨h1, h2, h3⟩
+  | again => exact ⟨h1, h2, h3⟩
+  | put =>
+    simp only [step]
+    split
+    · exact ⟨h1, by simp only; omega, h3⟩
+    · exact ⟨h1, h2, h3⟩
+  | take =>
+    simp only [step]
+    split
+    · rename_i t hp
+      have hm := (pick_mem w t hp).1
+      have hl := List.length_erase_of_mem hm
+      have hpos := List.length_pos_of_mem hm
+      refine ⟨fun x hx => h1 x (List.mem_of_mem_erase hx), ?_, ?_⟩ <;> simp only [hl] <;> omega
+    · exact ⟨h1, h2, h3⟩
   | fetch =>
     simp only [step]
     split
@@ -192,8 +225,9 @@ theorem fetch_needs (w : World) (hi : Safe w) (h : result w .fetch = true) :
 
 /-- 決まり 9: 取り消したら、次に頼まれるまで何も出ない（時計・別の発言・再起動・変更では戻らない）。 -/
 theorem cancelled_stays (w : World) (es : List Event) (h : ∀ e ∈ es, ∀ n, e ≠ .add n) :
-    result (run (step w .cancel) es) .fetch = false := by
-  have key : ∀ (es : List Event) (v : World), v.items = [] → (∀ e ∈ es, ∀ n, e ≠ .add n) → (run v es).items = [] := by
+    result (run (step w .cancel) es) .fetch = false ∧ result (run (step w .cancel) es) .put = false := by
+  have key : ∀ (es : List Event) (v : World), v.items = [] ∧ v.held = 0 → (∀ e ∈ es, ∀ n, e ≠ .add n) →
+      (run v es).items = [] ∧ (run v es).held = 0 := by
     intro es
     induction es with
     | nil => intro v hv _; exact hv
@@ -202,7 +236,21 @@ theorem cancelled_stays (w : World) (es : List Event) (h : ∀ e ∈ es, ∀ n, 
       refine ih _ ?_ (fun x hx => he x (List.mem_cons_of_mem _ hx))
       have := he e List.mem_cons_self
       cases e <;> simp_all [step, canMove, pick]
-  simp [result, pick, key es (step w .cancel) rfl h]
+  have := key es (step w .cancel) ⟨rfl, rfl⟩ h
+  simp [result, pick, this]
+
+/-- 決まり 9・12: どの言い方の取消でも、受け取り済みの声かけは出ない。 -/
+theorem cancel_drops_held (w : World) :
+    result (step w .cancel) .put = false ∧ result (step w .cancelOne) .put = false := by
+  constructor
+  · simp [result, step]
+  · simp only [result, step]; split <;> simp
+
+/-- 決まり 12: 受け取ったまま 10 分（モデルでは次の時計）を過ぎたら出ない。 -/
+theorem held_expires (w : World) (n : Nat) : result (step w (.tick n)) .put = false := by simp [result, step]
+
+/-- 決まり 18: 送り直しでは何も変わらない。 -/
+theorem again_keeps (w : World) : step w .again = w := rfl
 
 /-- 決まり 8: 変更したら新しい時刻だけが残る。変えられなければ元のまま。 -/
 theorem move_replaces (w : World) (n : Nat) :
@@ -212,12 +260,13 @@ theorem move_replaces (w : World) (n : Nat) :
 
 /-- 決まり 8・9: 2 件以上ある時、どれか言わない変更・取消では何も変わらない。 -/
 theorem ambiguous_keeps (w : World) (n : Nat) (h : 2 ≤ w.items.length) :
-    step w (.move n) = w ∧ step w .cancelOne = w := by
+    step w (.move n) = w ∧ (step w .cancelOne).items = w.items := by
   have : ¬ w.items.length = 1 := by omega
   simp [step, canMove, this]
 
 /-- 決まり 7: 同じ時刻の 2 件目は登録しない。 -/
-theorem no_duplicate (w : World) (n : Nat) (h : w.now + n ∈ w.items) : step w (.add n) = w := by
+theorem no_duplicate (w : World) (n : Nat) (h : w.now + n ∈ w.items) :
+    (step w (.add n)).items = w.items ∧ (step w (.add n)).added = w.added := by
   simp [step, canAdd, h]
 
 /-- 決まり 7: 期間が終わったら、登録も声かけもない。 -/
@@ -237,13 +286,18 @@ theorem period_end (w : World) (n : Nat) (h : w.fin ≤ w.now) :
 
 def events : List (Char × Event) :=
   [('a', .tick 1), ('b', .tick 4), ('c', .tick 32), ('P', .add 1), ('Q', .add 4), ('L', .add 32),
-   ('V', .move 2), ('W', .move 36), ('C', .cancel), ('D', .cancelOne), ('Z', .say), ('F', .fetch), ('R', .restart)]
+   ('V', .move 2), ('W', .move 36), ('C', .cancel), ('D', .cancelOne), ('Z', .say), ('F', .fetch), ('R', .restart),
+   ('T', .take), ('S', .put), ('A', .again)]
 
 def eventOf (c : Char) : Event := ((events.find? (·.1 = c)).map (·.2)).getD .restart
 
 /-- 何も待っていない時の別の発言・再起動は省く。 -/
 def allowed (w : World) : Event → Bool
-  | .say | .restart => !w.items.isEmpty
+  | .say => !w.items.isEmpty || decide (0 < w.held)
+  | .restart => !w.items.isEmpty || decide (0 < w.held) || w.sent
+  | .take => (pick w).isSome
+  | .put => decide (0 < w.held)
+  | .again => w.sent
   | _ => true
 
 def bit (b : Bool) : String := if b then "1" else "0"
@@ -269,6 +323,8 @@ def main : IO Unit := do
   walkFrom 52 708 4 ""
   -- 15 分後と 1 時間後の 2 件がある所から。
   walkFrom 52 708 4 "PQ"
+  -- 15 分後の約束を、時刻が来て画面が受け取った所から（もう 1 件は 1 時間後）。
+  walkFrom 52 708 4 "PQaT"
   -- 夜 1 時 15 分（静音の 2 時の手前）から。
   walkFrom 101 708 4 ""
   -- 朝 8 時 45 分（静音の終わりの手前）から。

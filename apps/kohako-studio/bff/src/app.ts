@@ -61,6 +61,8 @@ import { parseWatch, watchInstructions } from './watch.js'
 import { createTelop, TELOP_BODY_MAX } from './telop.js'
 import type { Talk } from './talk.js'
 import { handleTalk, isTalkRoute } from './talk-http.js'
+import { type Koekake, koekakeInstructions } from './koekake/koekake.js'
+import { handleKoekake, isKoekakeRoute } from './koekake/koekake-http.js'
 import { handleVrchatRoom, isVrchatRoute, type VrchatRoom } from './vrchat-room.js'
 import type { CliDevice, CliDevices } from './cli-devices.js'
 import {
@@ -211,6 +213,8 @@ export function createApp(opts: {
   telop?: boolean
   /** BOXP-1326: 家のコハコが自分から話しかける試行。未設定なら何も出さない。 */
   talk?: Talk
+  /** BOXP-1568: 頼まれた時刻の声かけの試行。未設定なら何も登録しない。 */
+  koekake?: Koekake
   /** BOXP-1403: VRChat の部屋の試用（見えている物の模擬の場面と、接触の疎通確認）。未設定なら 503。 */
   vrchatRoom?: VrchatRoom
   /** BOXP-1198: 「最後に分かっている位置」（本人用と検証用の入れ物）。未設定なら位置の API は 503、送信前の同期はしない。 */
@@ -222,7 +226,9 @@ export function createApp(opts: {
   avatar?: AvatarFiles
 }) {
   const now = opts.now ?? Date.now,
-    fetcher = opts.fetch ?? fetch
+    fetcher = opts.fetch ?? fetch,
+    // BOXP-1568 決まり 19: 設定がある間だけ足す。発言の種類では変えない（BOXP-1416）。
+    ownerInstructions = homeInstructions + (opts.koekake?.enabled ? koekakeInstructions : '')
   const attachments = opts.attachments ?? createAttachments(undefined, now)
   // BOXP-677: 5 MiB を超える添付（PDF は最大 30 MiB）の受信・抽出は同時に 1 件だけにして、BFF のメモリ上限 256Mi を超えない。
   let largeUpload = false
@@ -435,6 +441,9 @@ export function createApp(opts: {
       // BOXP-1326: 話しかけの中継はこの口だけ。眼鏡・Even は下の許可一覧に無いので 403。
       if (principal === 'talk' || (isTalkRoute(route) && principal !== 'g2' && principal !== 'evenai'))
         return await handleTalk(req, route, principal, opts.talk, json)
+      // BOXP-1568: 家の画面だけ。眼鏡・Even は下の許可一覧に無いので 403、ほかは中で 403。
+      if (isKoekakeRoute(route) && principal !== 'g2' && principal !== 'evenai')
+        return await handleKoekake(req, route, principal, opts.koekake, json)
       // BOXP-1403: 本人の家の画面（と検証用の模擬の場面）だけ。眼鏡・Even などは中で 403。
       if (isVrchatRoute(route)) return await handleVrchatRoom(req, route, principal, opts.vrchatRoom, json)
       if (principal === 'g2') {
@@ -574,6 +583,13 @@ export function createApp(opts: {
                 requestId: reply.requestId,
                 accepted: false,
               })
+              // BOXP-1568: 通知への返信では、声かけの試行を止める言葉だけを聞く。
+              void opts.koekake?.observe({
+                text: reply.value,
+                home: false,
+                requestId: reply.requestId,
+                accepted: false,
+              })
               // session・本文・Idempotency-Key を返信ごとに固定する（再送しても Hermes が同じ run を replay し二重実行しない）。
               const resume = {
                 sessionId: reply.sessionId ?? `kohako-web-reply-${reply.requestId}`,
@@ -593,7 +609,7 @@ export function createApp(opts: {
                     expiresAt: now() + 600000,
                     ...(visit ? { visit: true as const } : {}),
                   },
-                  homeInstructions,
+                  ownerInstructions,
                   undefined,
                   resume,
                 )
@@ -1461,7 +1477,7 @@ export function createApp(opts: {
       if (x.expiresAt <= now()) return json(410, { error: 'expired' })
       const turnInstructions =
         device || (principal === 'owner' && !input.origin && (input.kind === 'touch' || input.views))
-          ? homeInstructions + (watch ? watchInstructions : '')
+          ? ownerInstructions + (watch ? watchInstructions : '')
           : input.origin === 'g2'
             ? opts.g2Reference
               ? await opts.g2Reference(g2Instructions)
@@ -1507,6 +1523,18 @@ export function createApp(opts: {
           lost,
         })
         if (note) input.note = note
+        if (x.expiresAt <= now()) return json(410, { error: 'expired' })
+      }
+      // BOXP-1568: 家の画面からの通常の発言だけを、時刻の声かけの頼みとして読む（仕様 決まり 1）。ほかは止める言葉だけ。
+      if (opts.koekake && input.kind === 'text' && principal !== 'verifier') {
+        const note = await opts.koekake.observe({
+          text: input.text,
+          home: principal === 'owner' && !!input.views && !input.visit && !input.attachments?.length && !watch,
+          requestId: input.requestId,
+          accepted: !conv.get(input.requestId) && !conv.busy(),
+          lost,
+        })
+        if (note) input.note = input.note ? `${input.note}\n${note}` : note
         if (x.expiresAt <= now()) return json(410, { error: 'expired' })
       }
       let evenRef: GateRef | undefined

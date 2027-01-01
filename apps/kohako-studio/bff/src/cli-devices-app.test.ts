@@ -456,6 +456,8 @@ it('操作の許可・書き込み・ほかの機能は開かない', async () =
     ['POST', 'phone-relay/requests'],
     ['GET', 'device-trial'],
     ['GET', 'talk'],
+    ['GET', 'koekake'],
+    ['POST', 'koekake/claim'],
     ['POST', 'telop/generate'],
     ['GET', 'evenai/approvals'],
     ['GET', 'status'],
