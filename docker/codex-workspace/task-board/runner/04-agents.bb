@@ -1369,6 +1369,11 @@
   (str (astra-note verdict) "。代替せず停止。本人指定と CLI の対応を確認してください。\n"
        "TASK_BOARD_WAIT_REASON: owner-decision\nTASK_BOARD_RESULT: blocked"))
 
+(defn astra-stop-result [verdict shutdown? idle-timeout?]
+  ;; As for a preflight refusal, route to the Owner instead of process-error retry.
+  (when (and verdict (not= "match" verdict) (not shutdown?) (not idle-timeout?))
+    {:exit 0 :message (astra-stop verdict)}))
+
 (defn run-agent!
   "Resolve ticket-scoped effort requests before starting the worker."
   [ticket-id action lane agent lock]
@@ -1619,7 +1624,7 @@
           _ (when (and (not (:record effort)) (:requested effort-record))
               (append-claude-effort-note! ticket-id run effort-record))
           model-info (cond-> model-info
-                       astra-verdict (assoc :astra-effort {:requested "persistent" :verdict astra-verdict})
+                       astra-verdict (assoc :astra-effort {:requested "persistent" :verdict astra-verdict :cli-exit raw-exit})
                        effort-record
                        (assoc :claude-effort effort-record)
                        plugin-plan
@@ -1642,8 +1647,9 @@
                            (spit (str last-message-path) message)
                            message)
                          last-message)
-          last-message (if (and persistent? (not= "match" astra-verdict) (not shutdown?) (not idle-timeout?))
-                         (let [message (astra-stop astra-verdict)]
+          astra-block (astra-stop-result astra-verdict shutdown? idle-timeout?)
+          last-message (if astra-block
+                         (let [message (:message astra-block)]
                            (spit (str last-message-path) message)
                            message)
                          last-message)
@@ -1659,7 +1665,7 @@
                              (zero? (:exit @(p/process ["python3" delegation-helper "verify"]
                                                        {:extra-env {"TASK_BOARD_DELEGATION_EVIDENCE" evidence-path}
                                                         :out :string :err :string}))))
-          exit (if delegation-ok? raw-exit 1)]
+          exit (if delegation-ok? (:exit astra-block raw-exit) 1)]
       (if shutdown?
         ;; The agent stopped because this runner is shutting down. Record the
         ;; interruption from the terminating side (the next owner re-marks the

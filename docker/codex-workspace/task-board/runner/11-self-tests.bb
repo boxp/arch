@@ -1,6 +1,21 @@
 
 (defn run-tests*! []
   (let [failures (atom [])]
+    (doseq [[verdict shutdown? idle? expected]
+            [["unverified" false false "agent-reported-blocked"]
+             ["denied" false false "agent-reported-blocked"]
+             ["match" false false "agent-process-error"]
+             [nil false false "agent-process-error"]
+             ["unverified" true false "agent-process-error"]
+             ["unverified" false true "agent-process-error"]]]
+      (let [stop (astra-stop-result verdict shutdown? idle?)
+            message (:message stop)
+            label (str "Astra CLI exit 2 " [verdict shutdown? idle?])]
+        (if (and (= expected (blocker-category (result-marker message) (:exit stop 2) nil nil))
+                 (or (nil? stop) (and (= "blocked" (result-marker message))
+                                      (= "owner-decision" (wait-reason-marker message)))))
+          (println "PASS:" label)
+          (do (println "FAIL:" label) (swap! failures conj label)))))
     (let [dir (fs/create-temp-dir)
           transcript (str (fs/path dir "session.jsonl"))
           hook (str (fs/path (fs/parent todo-module-path) "astra_effort.bb"))
