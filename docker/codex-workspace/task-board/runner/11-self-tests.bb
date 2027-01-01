@@ -1,6 +1,71 @@
 
 (defn run-tests*! []
   (let [failures (atom [])]
+    (let [dir (fs/create-temp-dir)
+          transcript (str (fs/path dir "session.jsonl"))
+          hook (str (fs/path (fs/parent todo-module-path) "astra_effort.bb"))
+          line #(str (json/generate-string %) "\n")
+          context {:turn_id "t" :model "gpt-6.3-astra" :effort "persistent"}
+          event {:session_id "s" :turn_id "t" :transcript_path transcript}]
+      (try
+        (spit (str (fs/path dir "events.jsonl")) (line {:type "thread.started" :thread_id "s"}))
+        (doseq [[label payload allow?] [["confirmed" context true]
+                                        ["different session" context false]
+                                        ["old turn" (assoc context :turn_id "previous") false]
+                                        ["wrong model" (assoc context :model "other") false]
+                                        ["missing" {} false]
+                                        ["medium" (assoc context :effort "medium") false]]]
+          (fs/delete-if-exists (fs/path dir "astra-denied"))
+          (fs/delete-if-exists (fs/path dir "astra-confirmed"))
+          (spit transcript (str (line {:type "session_meta" :payload {:id "s"}})
+                                (line {:type "turn_context" :payload payload})))
+          (let [input (if (= label "different session") (assoc event :session_id "child") event)
+                r @(p/process ["bb" hook (str dir)] {:in (line input) :out :string :err :string})]
+            (if (and (zero? (:exit r))
+                     (= allow? (fs/exists? (fs/path dir "astra-confirmed")))
+                     (= (not allow?) (fs/exists? (fs/path dir "astra-denied")))
+                     (if allow? (str/blank? (:out r))
+                         (= "deny" (get-in (json/parse-string (:out r) true) [:hookSpecificOutput :permissionDecision]))))
+              (println "PASS: Astra hook" label)
+              (do (println "FAIL: Astra hook" label (:err r)) (swap! failures conj label)))))
+        (finally (fs/delete-tree dir))))
+    ;; BOXP-1561: exercise actual Conditions parsing and approval seals.
+    (let [plan (resolve 'astra-effort-plan)
+          args (resolve 'worker-model-profile-args)
+          fixture (fn [body kind source sealed?]
+                    (let [base (str "---\nconditions_seal: -\n---\n## Conditions\n- CD-01【" kind "】" body "\n  - 由来: " source " reply_id=123\n")
+                          item (first ((resolve 'task-board-todos/parse-conditions) base))
+                          hash (subs ((resolve 'task-board-todos/condition-hash) item) 0 12)]
+                      (if sealed? (str/replace base "conditions_seal: -" (str "conditions_seal: CD-01:" hash)) base)))
+          _ @todo-module-loaded?
+          valid (fixture "codex-astra effort=persistent" "承認" "owner" true)
+          cases [["no request" "codex-astra" "## Summary\ncodex-astra effort=persistent\n## Conditions\n" {}]
+                 ["valid" "codex-astra" valid {:requested "persistent"}]
+                 ["cancelled" "codex-astra" (fixture "codex-astra effort=persistent" "取消" "owner" true) {}]
+                 ["unsealed" "codex-astra" (fixture "codex-astra effort=persistent" "承認" "owner" false) :refused]
+                 ["wrong source" "codex-astra" (fixture "codex-astra effort=persistent" "承認" "agent" true) :refused]
+                 ["unsupported" "codex-astra" (fixture "codex-astra effort=high" "承認" "owner" true) :refused]
+                 ["malformed" "codex-astra" (fixture "codex-astra effort persistent" "承認" "owner" true) :refused]
+                 ["extra text" "codex-astra" (fixture "codex-astra effort=persistent extra" "承認" "owner" true) :refused]
+                 ["wrong agent" "codex-astra-high" valid :refused]]]
+      (doseq [[label agent ticket expected] cases]
+        (let [actual (when plan (plan agent ticket))
+              ok (if (= expected :refused) (string? (:refused actual)) (= expected actual))]
+          (if ok (println (str "PASS: astra plan " label))
+              (do (println (str "FAIL: astra plan " label " " actual)) (swap! failures conj (str "astra plan " label))))))
+      (when args
+        (with-redefs [env (fn [key default] (if (= key "CODEX_TASK_BOARD_MODEL") "other-model" default))]
+          (let [actual (args "codex-astra" {:requested "persistent"})]
+            (if (= "gpt-6.3-astra" (arg-value actual "--model"))
+              (println "PASS: astra model overrides environment")
+              (do (println (str "FAIL: astra model override " actual)) (swap! failures conj "astra model override"))))))
+      (let [normal (codex-model-profile-args "codex-astra-high")
+            unchanged (when args (args "codex-astra-high" {}))
+            persistent (when args (args "codex-astra" {:requested "persistent"}))]
+        (if (and (= normal unchanged) (= "gpt-6.3-astra" (arg-value persistent "--model"))
+                 (= "persistent" (arg-value persistent "--effort")))
+          (println "PASS: astra worker args")
+          (do (println (str "FAIL: astra worker args " unchanged " " persistent)) (swap! failures conj "astra worker args")))))
     (let [now (java.time.Instant/parse "2026-11-13T00:00:00Z")
           check (fn [label ok] (if ok (println (str "PASS: " label)) (do (println (str "FAIL: " label)) (swap! failures conj label))))
           plan #(recheck-plan %1 %2 %3 %4 now)]

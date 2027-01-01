@@ -66,6 +66,7 @@
                                   ["codex" [:throw :throw :throw] false]]]
     (let [left (atom reads) started (atom nil) tmp (str (fs/create-temp-dir))]
       (with-redefs [root (constantly tmp) append-note! (fn [& _]) claude-effort-read-wait-ms 1
+                    read-ticket (constantly {:text "## Conditions\n" :frontmatter {}})
                     ticket-frontmatter (fn [_] (let [r (first @left)] (swap! left rest) (if (= :throw r) (throw (ex-info "io" {})) r)))
                     run-agent-process! (fn [_ _ _ _ _ effort] (reset! started effort) {:result "done"})]
         (let [r (run-agent! "BOXP-1" :implement "In Progress" agent {:run-id "r"})]
