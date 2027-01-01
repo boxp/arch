@@ -18,6 +18,26 @@
     cluster_vip: "{{ cluster.vip }}"
     cluster_domain: "{{ cluster.domain }}"
     cluster_dns: "{{ cluster.dns }}"
+    control_plane_kubernetes_version: "1.37.4"
+    control_plane_crio_version: >-
+      {{
+        {
+          'shanghai-1': '1.37.5',
+          'shanghai-2': '1.37.5',
+          'shanghai-3': '1.37.5'
+        }[node_name]
+      }}
+
+  pre_tasks:
+    # BOXP-1566: must stay before the first apt update of this play (roles run before tasks).
+    - name: Refresh apt signing keys
+      ansible.builtin.import_role:
+        name: kubernetes_components
+        tasks_from: apt_signing_keys.yml
+      vars:
+        kubernetes_version: "{{ control_plane_kubernetes_version }}"
+        crio_version: "{{ control_plane_crio_version }}"
+      tags: [ssh, bootstrap, users, kubernetes, k8s-components, security-updates]
 
   tasks:
     - name: Check if running in chroot environment
@@ -95,16 +115,9 @@
     - role: kubernetes_components
       tags: [kubernetes, k8s-components]
       vars:
-        kubernetes_version: "1.37.4"
+        kubernetes_version: "{{ control_plane_kubernetes_version }}"
         kubernetes_package_version: "1.37.4-1.1"
-        crio_version: >-
-          {{
-            {
-              'shanghai-1': '1.37.5',
-              'shanghai-2': '1.37.5',
-              'shanghai-3': '1.37.5'
-            }[node_name]
-          }}
+        crio_version: "{{ control_plane_crio_version }}"
         # BOXP-1182 で全 CP に入れた deb revision (OBS v1.37, arm64)。baseline 比較で固定し downgrade はしない。
         crio_package_version: "1.37.5-1.1"
         kubelet_cluster_dns: "{{ cluster_dns }}"
