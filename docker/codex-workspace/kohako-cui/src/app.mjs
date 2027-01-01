@@ -148,6 +148,7 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
   function deviceGone(reason) {
     // 消した答えを待つ間は閉じない。答えはこの画面に出す。
     if (!form?.busy) form = null
+    confirm = null
     hint = ''
     tell(reason)
     // QR のログインが通っていれば、会話はそのまま続けられる。
@@ -466,7 +467,8 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
       qr.forEach((l, i) => lines.push(l + (side[i] ? `  ${side[i]}` : '')))
     } else if (qr.length && room) {
       // URL より QR を優先し、残りの行に理由と操作だけを出す。入りきらない時（60×26 など）は 1 行目にも出す。
-      const left = rows - 1 - qr.length, why = notice && !hint ? wrap(notice, width_) : [], help = wrap(guide.at(-1), width_)
+      // 理由より先に出すのは、押した操作の確認だけ。声の失敗などでは隠さない。
+      const left = rows - 1 - qr.length, why = notice && !confirm ? wrap(notice, width_) : [], help = wrap(guide.at(-1), width_)
       if (why.length + help.length > left) lines[0] = why.shift() ?? clip(hint || `${head}  ${guide.at(-1)}`, width_)
       lines.push(...qr, ...why.slice(0, Math.max(0, left - help.length)), ...help)
     } else lines.push('', ...text(width_))

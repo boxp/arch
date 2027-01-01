@@ -4194,6 +4194,7 @@ ${typed}` : text;
   }
   function deviceGone(reason) {
     if (!form?.busy) form = null;
+    confirm = null;
     hint = "";
     tell(reason);
     if (access.valid) return;
@@ -4481,7 +4482,7 @@ ${typed}` : text;
       const side = text(width_ - wide2 - 2);
       qr.forEach((l, i) => lines.push(l + (side[i] ? `  ${side[i]}` : "")));
     } else if (qr.length && room) {
-      const left = rows - 1 - qr.length, why = notice && !hint ? wrap(notice, width_) : [], help = wrap(guide.at(-1), width_);
+      const left = rows - 1 - qr.length, why = notice && !confirm ? wrap(notice, width_) : [], help = wrap(guide.at(-1), width_);
       if (why.length + help.length > left) lines[0] = why.shift() ?? clip(hint || `${head}  ${guide.at(-1)}`, width_);
       lines.push(...qr, ...why.slice(0, Math.max(0, left - help.length)), ...help);
     } else lines.push("", ...text(width_));

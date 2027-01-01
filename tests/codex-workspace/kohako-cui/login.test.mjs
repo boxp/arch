@@ -6,9 +6,11 @@ import { test } from 'node:test'
 import { createApi } from '../../../docker/codex-workspace/kohako-cui/src/api.mjs'
 import { createApp } from '../../../docker/codex-workspace/kohako-cui/src/app.mjs'
 import { createDevice, deviceFile, signedText } from '../../../docker/codex-workspace/kohako-cui/src/device.mjs'
+import { fetchModels } from '../../../docker/codex-workspace/kohako-cui/src/engine.mjs'
 import { createKeys } from '../../../docker/codex-workspace/kohako-cui/src/keys.mjs'
 import { createLogin } from '../../../docker/codex-workspace/kohako-cui/src/login.mjs'
 import { qrLines } from '../../../docker/codex-workspace/kohako-cui/src/qr.mjs'
+import { createSpeech } from '../../../docker/codex-workspace/kohako-cui/src/speech.mjs'
 import { width } from '../../../docker/codex-workspace/kohako-cui/src/text.mjs'
 import { cliGate, createFakeAccess, ORIGIN, STORE } from './fake-access.mjs'
 import { createFakeBff } from './fake-bff.mjs'
@@ -309,7 +311,7 @@ function deviceSetup({ skew = 0 } = {}) {
   const own = () => clock + skew
   /** PC の既定のブラウザ。live なら、本人のログインが残っていて、開くだけで通る。 */
   const browser = { live: false, opened: 0 }
-  function open({ fs, onQuit, onChange } = {}) {
+  function open({ fs, onQuit, onChange, voice = false } = {}) {
     // 家の応答の時刻で、時計のずれを知る（main.mjs の timed と同じ）。
     let naps = 0, known = 0
     const timed = async (url, init) => {
@@ -330,7 +332,7 @@ function deviceSetup({ skew = 0 } = {}) {
     }
     const device = createDevice({ origin: ORIGIN, file, now: own, fs: { ...nodeFs, ...fs, openSync }, onGone: (left) => app.deviceGone(left) })
     const api = createApi({ base: `${ORIGIN}/kohako/api/v1/`, headers: login.headers, device, fetch: timed })
-    const app = createApp({ api, login, device, deviceName: 'is01', now: own, serverNow: () => own() + known, onQuit, onChange, sleep: () => new Promise((r) => { if (++naps < 30_000) setImmediate(r) }) })
+    const app = createApp({ api, login, device, deviceName: 'is01', now: own, serverNow: () => own() + known, onQuit, onChange, makeSpeech: voice ? (onChange) => createSpeech({ findPlayer: async () => ({}), loadEngine: () => fetchModels(api.download, [{ path: 'voice-g' }]), onChange }) : null, sleep: () => new Promise((r) => { if (++naps < 30_000) setImmediate(r) }) })
     const keys = createKeys()
     const cli = {
       app, api, login, device,
@@ -1528,6 +1530,23 @@ test('決まり 19: QR しか入らない画面でも、理由と操作の両方
   // 押した操作の確認は、理由より先に出す。
   cli.type('\x03')
   for (const rows of [26, 27, 30]) assert.match(cli.screen(rows, 60), /もう一度押すと終わります/)
+})
+
+test('決まり 19: 声を用意している間に失効しても、QR しか入らない画面に出るのは、声の失敗ではなく失効の理由', async () => {
+  for (const keys of ['\x14', '\x14\x03']) {
+    const t = await enrolled()
+    const cli = t.open({ voice: true })
+    await cli.settle()
+    t.home.devices.clear()
+    // ^T で声を取りに行き、その答えで失効を知る。2 つ目は、終了の確認を出している間。
+    cli.type(keys)
+    await until(() => cli.login.state.phase === 'waiting' && cli.app.speech.phase === 'failed')
+    await cli.settle()
+    assert.match(cli.app.hint, /声を取れませんでした/)
+    for (const rows of [26, 27, 30]) assert.match(cli.screen(rows, 60).replaceAll('\n', ''), /この端末の登録は、失効したか、期限が切れました/, `${rows} 行`)
+    cli.type('\x03')
+    for (const rows of [26, 27, 30]) assert.match(cli.screen(rows, 60), /もう一度押すと終わります/, `${rows} 行`)
+  }
 })
 
 test('決まり 19: QR しか入らない画面でも、鍵を消せなかったことが先に出て、Esc で置き場所まで読める', async () => {
