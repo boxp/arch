@@ -1,6 +1,6 @@
 # IS01（ARMv7 + NEON、Debian）で動く kohako-voice を作る。使い方は build.sh。
 # 元は shige0501/chibi-runtime-armv7（Apache-2.0）。chibi-runtime に NEON の計算を足したもの。版は下の 2 つで固定する。
-FROM rust:1.101.0-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang-16 git libc6-dev-armel-cross llvm-16 patch qemu-user-static \
  && rustup target add armv7-unknown-linux-musleabi
 WORKDIR /build

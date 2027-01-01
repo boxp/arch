@@ -809,6 +809,15 @@
       automerge: false,
       addLabels: ["manual-review-required"],
     },
+    // BOXP-459: IS01 へ配る dist/kohako-voice は、この Dockerfile の Rust で作った物と byte 単位で一致させる。Renovate は
+    // dist を作り直せず、一致を見る Test Kohako CUI の voice-arm は必須の check ではないので、自動 merge すると main で
+    // 食い違う (arch#17528)。上げる時は voice-arm/build.sh で作り直した dist を同じ PR に入れ、声を確かめてから手動 merge する。
+    {
+      matchManagers: ["dockerfile"],
+      matchFileNames: ["docker/codex-workspace/kohako-cui/voice-arm/Dockerfile"],
+      automerge: false,
+      addLabels: ["manual-review-required"],
+    },
     // tla2tools.jar は全 model で同じ jar を共有する (notify-redelivery は lock-model の jar を検証する)。
     // file ごとに PR が分かれると JAR_SHA256 を揃えて更新できないため 1 PR にまとめる
     // (BOXP-459: v1.8.0 で 5 PR に分かれ、どれも単独では sha256 不一致になった)。
