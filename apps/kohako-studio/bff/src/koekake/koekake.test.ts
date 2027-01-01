@@ -481,6 +481,64 @@ describe('送り直し（決まり 18、例 27）', () => {
   })
 })
 
+describe('「止めて」だけの発言（決まり 21、例 34〜36）', () => {
+  const stopped = (x: Awaited<ReturnType<typeof setup>>) => x.k.snapshot().stopped
+  it('例 34: 声をかけた後の最初の発言なら止まり、ほかの約束も消える。再起動しても戻らない', async () => {
+    for (const text of ['止めて', 'もうやめて。', 'コハコ、ストップ！', 'もういい。止めてください']) {
+      const x = await setup()
+      await x.say(DENTIST)
+      await x.say('16時に声をかけて')
+      expect(await x.open('2027-01-05T15:00')).toBeTruthy()
+      await x.reopen()
+      expect(await x.say(text), text).toContain('止めました')
+      expect(stopped(x), text).toBe('owner')
+      await x.reopen()
+      expect(await x.open('2027-01-05T16:00')).toBeNull()
+    }
+  })
+  it('例 35: 声かけの話の直後なら、「止めて」は止め、「やめて」はその約束だけを消す', async () => {
+    const x = await setup()
+    await x.say(DENTIST)
+    expect(await x.say('止めて')).toContain('止めました')
+    expect(stopped(x)).toBe('owner')
+    const y = await setup()
+    await y.say(DENTIST)
+    expect(await y.say('やっぱりやめて')).toContain('取り消しました')
+    expect(y.waits()).toEqual([])
+    expect(stopped(y)).toBeUndefined()
+  })
+  it('例 35: 10 分を過ぎた「止めて」は、直前の話と見ない', async () => {
+    for (const [min, done] of [
+      [9, 'owner'],
+      [10, undefined],
+    ] as const) {
+      const x = await setup()
+      await x.say(DENTIST)
+      x.s.now += min * MIN
+      await x.say('止めて')
+      expect(stopped(x)).toBe(done)
+    }
+  })
+  it('例 36: 別の話の後なら止めずに尋ねる。約束が無ければ何もしない', async () => {
+    const x = await setup()
+    await x.say(DENTIST)
+    await x.say('音楽をかけて')
+    expect(await x.say('止めて')).toContain('尋ねて')
+    expect(x.waits()).toEqual(['01-05T15:00'])
+    expect(stopped(x)).toBeUndefined()
+    const y = await setup()
+    expect(await y.say('止めて')).toBeUndefined()
+    expect(stopped(y)).toBeUndefined()
+  })
+  it('声をかけた後でも、何を止めるかを言った発言では止めない', async () => {
+    const x = await setup()
+    await x.say(DENTIST)
+    await x.open('2027-01-05T15:00')
+    await x.say('音楽を止めて')
+    expect(stopped(x)).toBeUndefined()
+  })
+})
+
 describe('停止（決まり 21、例 28・29）', () => {
   const stopped = async (x: Awaited<ReturnType<typeof setup>>, reason: string) => {
     expect(x.s.logs.join('\n')).toContain(`stopped reason=${reason}`)

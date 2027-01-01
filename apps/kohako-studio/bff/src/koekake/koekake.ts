@@ -140,6 +140,8 @@ export async function createKoekake(opts: {
   let dirty = !readable && saved !== undefined
   /** 確認中（決まり 5）。メモリだけに持つ。 */
   let asking: { until: number; known: Known; topic: string; change?: string } | undefined
+  /** 直前の発言が声かけの話だった時、その話が続いていると見る期限（決まり 21）。メモリだけに持つ。 */
+  let topicUntil = 0
   /** 受付番号 → 添えた 1 行（決まり 18）。 */
   const notes = new Map<string, string | undefined>()
   /** いま処理している発言の受付番号。約束を変える保存に一緒に書く（決まり 18）。 */
@@ -346,6 +348,8 @@ export async function createKoekake(opts: {
           `声かけの試しを止めました。約束は全部消え、これからは登録も声かけもしません${saved ? '' : '（保存に失敗していて、書き直せる前に再起動すると戻ることがあります）'}。そのことを伝えてください。`,
         )
       }
+      // observe が前の話から読み替えるので、ここには来ない。
+      case 'bare':
       case 'none':
         return undefined
       case 'maybe-cancel': {
@@ -446,7 +450,17 @@ export async function createKoekake(opts: {
         const told = state.items.find((i): i is Shown => i.status === 'shown' && !i.replyId && t - i.shownAt < REPLY_MS)
         const waiting = asking && t < asking.until ? asking : undefined
         asking = undefined
-        const heard = hear(m.text, t)
+        const plain = hear(m.text, t)
+        // 「止めて」だけの発言は、前の話から読み替える（決まり 21）。
+        const heard: Heard =
+          plain.kind !== 'bare'
+            ? plain
+            : told || (plain.stop && t < topicUntil)
+              ? { kind: 'stop' }
+              : t < topicUntil
+                ? { kind: 'cancel', all: false }
+                : { kind: 'maybe-cancel' }
+        topicUntil = 0
         const reply = heard.kind === 'none' && waiting ? answer(m.text, waiting.known, t) : undefined
         let said: string | undefined
         handling = m.requestId
@@ -457,6 +471,7 @@ export async function createKoekake(opts: {
           else if (!waiting.change) said = await register(reply.at, waiting.topic, m.requestId)
         } else said = await respond(heard, m.requestId)
         handling = undefined
+        if (said) topicUntil = t + ASK_MS
         if (told && state.items.includes(told)) {
           await apply(state.items.map((i) => (i === told ? { ...told, replyId: m.requestId } : i)))
           log('replied')

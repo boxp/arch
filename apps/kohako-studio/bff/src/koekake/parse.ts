@@ -30,6 +30,8 @@ export type Heard =
   | { kind: 'ask'; why: Why; known: Known; topic: string; change: boolean; from?: Pick }
   | { kind: 'cancel'; all: boolean; from?: Pick }
   | { kind: 'stop' }
+  /** 何をとは言わない「止めて」。声かけのことかは、前の話で決める（決まり 21）。 */
+  | { kind: 'bare'; stop: boolean }
   | { kind: 'refuse'; asked: boolean }
 
 // ---------- 時刻 ----------
@@ -232,6 +234,10 @@ const DONT = new RegExp(`^(?<head>.*?)${CALL}(?:て(?:こ|来)?)?(?:ないで|�
 const STOP = new RegExp(
   `^(?:コハコ(?:さん|ちゃん)?|もう|やっぱり?|、)*(?:${NOUN}の?(?:お?試し|試行|機能|仕組み|テスト)(?:を|は)?(?:もう|今すぐ|、)*(?:止め|やめ|停止し?|終わり?(?:に(?:し|する)|っ)?|終了し?|中止し?)|${NOUN}(?:を|は)?(?:もう|今すぐ|、)*(?:止め|停止し?|ストップし?))(?:て|たい|よう)?${END}`,
 )
+/** 何をとは言わず、発言の全部がこれだけの時。 */
+const BARE = new RegExp(
+  `^(?:コハコ(?:さん|ちゃん)?|もう(?:いいから|いい)?|やっぱり?|ごめん(?:ね)?|ちょっと|今すぐ|それ(?:は|を)?|、)*(?:(?<stop>止めて|とめて|停止(?:して)?|ストップ(?:して)?)|(?:やめて|辞めて|中止(?:して)?))(?:おいて|ほしい|欲しい|くれる?)?${END}`,
+)
 const NEVER = new RegExp(`(?:もう|二度と).*${CALL}(?:て(?:こ|来)?)?ないで${END}`)
 const ALL = /全部|すべて|全て|二度と|もう(?:声|話しかけ)/
 const PROMISE_CANCEL = new RegExp(`約束.*(?:取り?消し?て?|キャンセル(?:して|で)?|なし(?:で|にして)?)${END}`)
@@ -334,6 +340,8 @@ export function hear(raw: string, now: number): Heard {
     if (CHANGE_WORD.test(line)) return ask('no-time', {}, '', true)
   }
   const one = asked[0]
+  const bareWord = BARE.exec(lines.join('、'))
+  if (bareWord) return { kind: 'bare', stop: !!bareWord.groups?.stop }
   if (!one) return lines.some((l) => PROMISE_CANCEL.test(l)) ? { kind: 'maybe-cancel' } : { kind: 'none' }
   if (asked.length > 1) return ask('many')
   if (REPEAT.test(text)) return ask('repeat', {}, one.topic)

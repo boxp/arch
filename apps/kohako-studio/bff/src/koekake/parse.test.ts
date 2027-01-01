@@ -205,6 +205,22 @@ it.each([
   '二度と声をかけないで',
   'コハコ、声かけの機能を停止して',
 ])('止める: %s', (text) => expect(hear(text, NOW)).toEqual({ kind: 'stop' }))
+// 決まり 21: 何をとは言わない「止めて」。発言の全部がこれだけの時だけ。
+it.each(['止めて', 'もう止めて。', 'コハコ、ストップ！', 'もういいから、停止してください', 'ごめん。とめてほしい'])(
+  '止めてだけ: %s',
+  (text) => expect(hear(text, NOW)).toEqual({ kind: 'bare', stop: true }),
+)
+it.each(['やめて', 'やっぱりやめて', 'それはやめてください', 'ちょっと、中止して'])('やめてだけ: %s', (text) =>
+  expect(hear(text, NOW)).toEqual({ kind: 'bare', stop: false }),
+)
+it.each([
+  '音楽を止めて',
+  '動画はやめて',
+  '「止めて」',
+  '止めてって言ったら止まる？',
+  '雨が止んだ',
+  '車を止めてから行くね',
+])('止めてだけではない: %s', (text) => expect(hear(text, NOW)).toEqual({ kind: 'none' }))
 it.each([
   '声かけはやめて',
   '声をかけないで',
