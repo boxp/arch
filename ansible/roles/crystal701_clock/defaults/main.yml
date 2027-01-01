@@ -38,10 +38,10 @@ crystal701_clock_units:
 
 crystal701_clock_tools:
   - name: bb
-    url: https://github.com/babashka/babashka/releases/download/v1.13.233/babashka-1.13.232-linux-amd64-static.tar.gz
-    archive_sha256: 37fac9e46e36c6675a91154f047c19d5924085c9f9b99c93f602db6c3671e571
+    url: https://github.com/babashka/babashka/releases/download/v1.13.233/babashka-1.13.233-linux-amd64-static.tar.gz
+    archive_sha256: a0ec82656c95cef33926cc462a672035f2b4a505522d2db0fa887e8f03f6703f
     member: bb
-    sha256: ce573fa6eba571751093891eafc75d946cc24f6c34344b7ec8d015c48eadd200
+    sha256: 7ba5a23758c0428bdc24ff4df79a744ba1d386a851b2df4469abba9ff656a081
   - name: resvg
     url: https://github.com/linebender/resvg/releases/download/v0.49.0/resvg-linux-x86_64.tar.gz
     archive_sha256: 216637e75e909e53e3098b0875cd5f7da2fdc8b4359771b4a29b539afff9d3f5
