@@ -1,0 +1,34 @@
+---
+# BOXP-1566: 期限切れの署名鍵を持つノードで、鍵の更新が最初の apt 更新より前に効くことを確かめる。
+# - Kubernetes: 2026-12-29 に切れた本物の公開鍵と本物の配布元。
+# - CRI-O: 手元に作った配布元で「期限切れ -> 配布元が同じ鍵 ID のまま延長」を再現する (本物は 2027-04-22 に切れる)。
+# jammy は golyat-1..3、noble は golyat-4 と control plane に合わせる。
+dependency:
+  name: galaxy
+driver:
+  name: docker
+platforms:
+  - name: apt-keys-jammy
+    image: "geerlingguy/docker-ubuntu2204-ansible:latest"
+    platform: "${MOLECULE_DOCKER_PLATFORM:-linux/amd64}"
+    pre_build_image: true
+    command: sleep infinity
+  - name: apt-keys-noble
+    image: "geerlingguy/docker-ubuntu2404-ansible:latest"
+    platform: "${MOLECULE_DOCKER_PLATFORM:-linux/amd64}"
+    pre_build_image: true
+    command: sleep infinity
+provisioner:
+  name: ansible
+  playbooks:
+    prepare: prepare.yml
+  inventory:
+    group_vars:
+      all:
+        ansible_python_interpreter: /usr/bin/python3
+        kubernetes_version: "1.37.4"
+        crio_version: "1.37.5"
+        crio_apt_key_url: "file:///srv/crio-test/Release.key"
+        crio_version_apt_key_url: "file:///srv/crio-test/Release.key"
+verifier:
+  name: ansible

@@ -1,0 +1,54 @@
+---
+- name: Verify
+  hosts: all
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Update apt treating every warning as an error
+      ansible.builtin.command: apt-get -o APT::Update::Error-Mode=any update
+      changed_when: false
+
+    - name: Read the trusted keys
+      ansible.builtin.command: apt-key adv --batch --with-colons --list-keys
+      register: apt_keys_after
+      changed_when: false
+
+    - name: Assert no key is expired and the Kubernetes key was extended
+      ansible.builtin.assert:
+        that:
+          - apt_keys_after.stdout_lines | select('match', '^pub:e:') | list | length == 0
+          - apt_keys_after.stdout_lines | select('search', '^pub:.*:234654DA9A296436:') | list | length == 1
+          - apt_keys_after.stdout_lines | select('search', '^uid:.*crio-test') | list | length == 1
+
+    - name: Look for the retired prerelease repository
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/apt/sources.list.d/cri-o.list
+        - /etc/apt/keyrings/cri-o-apt-keyring.gpg
+        - /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      register: apt_keys_retired
+
+    - name: Assert it is gone
+      ansible.builtin.assert:
+        that: apt_keys_retired.results | map(attribute='stat.exists') | select | list | length == 0
+
+    # A new image has no legacy keyring and possibly no gpg yet: nothing to refresh.
+    - name: Remove the legacy keyring
+      ansible.builtin.file:
+        path: /etc/apt/trusted.gpg
+        state: absent
+
+    - name: Refresh the keys on a node that never had them
+      ansible.builtin.include_role:
+        name: ../../../../kubernetes_components
+        tasks_from: apt_signing_keys.yml
+
+    - name: Look for a legacy keyring
+      ansible.builtin.stat:
+        path: /etc/apt/trusted.gpg
+      register: apt_keys_fresh
+
+    - name: Assert the refresh did nothing
+      ansible.builtin.assert:
+        that: not apt_keys_fresh.stat.exists

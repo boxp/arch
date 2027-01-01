@@ -1,0 +1,39 @@
+---
+# BOXP-1566: refresh the Kubernetes / CRI-O apt signing keys before anything
+# updates the apt cache. An expired key makes every later `update_cache: true`
+# fail, so the playbooks import this file as the first apt-related pre_task.
+# Spec: Obsidian Projects/arch-ansible-plan/spec.md section 9.
+
+# Unmaintained since 2025-02 (CRI-O 1.33.0~dev) and its own Release.key has
+# expired, so it can only break `apt update`. CRI-O comes from isv:cri-o:stable.
+- name: Remove the retired CRI-O prerelease repository and its keyrings
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  become: true
+  loop:
+    - /etc/apt/sources.list.d/cri-o.list
+    - /etc/apt/keyrings/cri-o-apt-keyring.gpg
+    - /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+# crio.yml and kubernetes.yml put the keys here. Without it (a new image, where
+# gpg may be missing too) there is no key to refresh yet.
+- name: Check for existing legacy apt keys
+  ansible.builtin.stat:
+    path: /etc/apt/trusted.gpg
+  register: kubernetes_components_legacy_apt_keys
+  become: true
+
+# apt_key ignores expired keys when it looks for the key ID, so it imports the
+# extended key over the expired one and changes nothing while a key is valid.
+- name: Refresh expired Kubernetes and CRI-O repository keys
+  ansible.builtin.apt_key:
+    url: "{{ item }}"
+    state: present
+  become: true
+  loop: "{{ [kubernetes_apt_key_url, crio_apt_key_url, crio_version_apt_key_url] | unique }}"
+  when: kubernetes_components_legacy_apt_keys.stat.exists
+  register: kubernetes_components_apt_key_refresh
+  until: kubernetes_components_apt_key_refresh is succeeded
+  retries: 3
+  delay: 5

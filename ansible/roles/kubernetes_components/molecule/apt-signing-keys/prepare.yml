@@ -1,0 +1,66 @@
+---
+- name: Prepare nodes whose signing keys have expired
+  hosts: all
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Install gnupg like a live node
+      ansible.builtin.apt:
+        name: [gnupg, ca-certificates, python3-apt]
+        state: present
+        update_cache: true
+
+    - name: Create the keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Copy the real Kubernetes key that expired on 2026-12-29
+      ansible.builtin.copy:
+        src: isv-kubernetes-expired-2026-12-29.asc
+        dest: /root/kubernetes-expired.asc
+        mode: '0644'
+
+    - name: Build a local CRI-O repository with an expired then extended key
+      ansible.builtin.script:
+        cmd: make-local-crio-repo.sh /srv/crio-test /root/crio-expired.asc
+        creates: /srv/crio-test/InRelease
+
+    - name: Trust both expired keys through the legacy keyring
+      ansible.builtin.command: "apt-key add /root/{{ item }}-expired.asc"
+      loop: [kubernetes, crio]
+      changed_when: true
+
+    - name: Leave the keyrings of the retired prerelease repository
+      ansible.builtin.command: "gpg --batch --yes --dearmor -o /etc/apt/keyrings/{{ item }} /root/kubernetes-expired.asc"
+      loop: [cri-o-apt-keyring.gpg, kubernetes-apt-keyring.gpg]
+      changed_when: true
+
+    - name: Configure the repositories found on the nodes
+      ansible.builtin.copy:
+        dest: "/etc/apt/sources.list.d/{{ item.name }}"
+        content: "{{ item.line }}\n"
+        mode: '0644'
+      loop:
+        - name: kubernetes.list
+          line: "deb https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /"
+        - name: crio.list
+          line: "deb file:///srv/crio-test/ /"
+        - name: cri-o.list
+          line: "deb [signed-by=/etc/apt/keyrings/cri-o-apt-keyring.gpg] https://pkgs.k8s.io/addons:/cri-o:/prerelease:/main/deb/ /"
+
+    - name: Reproduce the failing apt update
+      ansible.builtin.command: apt-get update
+      register: apt_keys_before
+      changed_when: false
+      failed_when: false
+
+    - name: Require the production failure as the starting point
+      ansible.builtin.assert:
+        that:
+          - apt_keys_before.rc != 0
+          - apt_keys_before.stderr is search('EXPKEYSIG 234654DA9A296436')
+          - apt_keys_before.stderr is search("crio-test.* is not signed")
+          - apt_keys_before.stderr is search("prerelease.* is not signed")
+        fail_msg: "{{ apt_keys_before.stderr }}"

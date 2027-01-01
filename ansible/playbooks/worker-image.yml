@@ -96,6 +96,16 @@
         is_chroot: "{{ chroot_build | default(false) | bool }}"
       tags: [always]
 
+    # BOXP-1566: must stay before the first apt update of this play.
+    - name: Refresh apt signing keys
+      ansible.builtin.import_role:
+        name: kubernetes_components
+        tasks_from: apt_signing_keys.yml
+      vars:
+        kubernetes_version: "{{ worker_kubernetes_version }}"
+        crio_version: "{{ worker_crio_version }}"
+      tags: [bootstrap, packages, users, kubernetes, k8s-components, gpu]
+
     - name: Install worker base packages
       ansible.builtin.apt:
         name: "{{ worker_base_packages }}"
