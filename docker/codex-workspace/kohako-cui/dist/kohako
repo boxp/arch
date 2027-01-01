@@ -4653,6 +4653,7 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
   }
   function reserve3() {
     fs.mkdirSync((0, import_node_path.dirname)(file2), { recursive: true, mode: 448 });
+    if (uid !== void 0) fs.chmodSync((0, import_node_path.dirname)(file2), 448);
     const create = () => {
       try {
         return fs.openSync(temp, "wx", 384);
@@ -4823,7 +4824,8 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
         place2.discard();
         if (renew && body.error === "unknown_device") {
           if (saved?.id === renew.id) drop(renew.id);
-          return changed();
+          const kept = saved ? "" : left(renew.id);
+          return changed(kept && ` 鍵のファイルを消せませんでした。手で消してください: ${kept}`);
         }
         return { ok: false, message: FAILED[body.error] ?? "登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。" };
       }
@@ -4853,7 +4855,7 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
     async remove(api2) {
       const { id } = saved;
       const { status, body } = await api2.revoke(id);
-      if (saved?.id === id) drop(id);
+      if (!saved || saved.id === id) drop(id);
       return { told: status === 200 || body.error === "unknown_device", left: left(id) };
     }
   };

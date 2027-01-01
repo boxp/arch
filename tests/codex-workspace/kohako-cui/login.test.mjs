@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import nodeFs, { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import nodeFs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -732,6 +732,21 @@ test('決まり 6: 自分だけが読める形で置けない場所では、家�
   assert.deepEqual(readdirSync(dirname(t.file)), [])
 })
 
+test('決まり 6: 鍵のフォルダがほかの人も書ける形で先にあれば、本人だけの形に直してから書く。直せなければ登録しない', async () => {
+  for (const fixable of [true, false]) {
+    const t = deviceSetup(), dir = dirname(t.file)
+    mkdirSync(dir, { recursive: true })
+    chmodSync(dir, 0o777)
+    const chmodSync_ = () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }) }
+    const cli = t.open({ fs: fixable ? nodeFs : { ...nodeFs, chmodSync: chmodSync_ } })
+    await cli.qr()
+    await cli.enroll('IS01')
+    assert.match(cli.screen(), fixable ? /登録しました/ : /登録していません/)
+    assert.equal(t.home.devices.size, fixable ? 1 : 0)
+    assert.deepEqual([statSync(dir).mode & 0o777, readdirSync(dir)], fixable ? [0o700, ['device.json']] : [0o777, []])
+  }
+})
+
 test('家が受け付けた後にファイルを書けなければ、家の登録を取り消す', async () => {
   const t = deviceSetup()
   const fs = { ...nodeFs, renameSync: () => { throw new Error('ENOSPC') } }
@@ -1432,6 +1447,51 @@ test('決まり 21: 消した答えを待つ間に、同じ端末のほかの ko
   await cli.app.refresh()
   assert.equal(cli.login.state.phase, 'out')
   assert.match(cli.screen(), /待機中/)
+})
+
+test('決まり 21: 消した答えを待つ間に別の要求が先に断られ、ほかの kohako が登録し直しても、新しい鍵を消すようには言わない', async () => {
+  const t = await enrolled(), { id } = t.saved()
+  const cli = t.open()
+  await cli.settle()
+  const release = t.home.hold(`cli-devices/${id}`)
+  cli.type('\x07xx')
+  await cli.settle()
+  await cli.app.refresh()
+  assert.ok(!existsSync(t.file))
+  const other = t.open()
+  await other.qr()
+  await other.enroll('IS01')
+  const fresh = t.saved()
+  release()
+  await cli.settle()
+  assert.deepEqual(t.saved(), fresh)
+  assert.equal(cli.device.id, fresh.id)
+  const text = cli.screen(26, 60).replace(/\s/g, '')
+  assert.match(text, /^前の登録を消しました。ほかのkohakoが登録し直したので/)
+  cli.app.input({ key: 'escape' })
+  assert.match(cli.screen(26, 60).replace(/\s/g, ''), /この端末は登録されたままです。/)
+  await cli.app.refresh()
+  assert.match(cli.screen(), /待機中.*登録端末/)
+})
+
+test('決まり 19: 期限を延ばそうとしたら登録がもう無く、鍵のファイルも消せなければ、置き場所まで出す', async () => {
+  for (const removable of [true, false]) {
+    const t = await enrolled()
+    const rmSync = (path, how) => {
+      if (path === t.file && !removable) throw Object.assign(new Error('EROFS'), { code: 'EROFS' })
+      return nodeFs.rmSync(path, how)
+    }
+    const cli = t.open({ fs: { ...nodeFs, rmSync } })
+    await cli.qr()
+    t.home.devices.clear()
+    cli.type('\x07\r')
+    await cli.settle()
+    for (const [rows, cols] of [[30, 120], [26, 60]]) {
+      const text = cli.screen(rows, cols).replace(/\s/g, '')
+      assert.match(text, /この端末の登録が消されていました。もう一度Enterで、新しく登録します。/)
+      assert.equal(text.includes(`鍵のファイルを消せませんでした。手で消してください:${t.file}`), !removable, `${rows} 行`)
+    }
+  }
 })
 
 test('決まり 19: 消せなかった前の鍵は二度と使わず、登録し直しは新しい鍵で 1 回だけ頼む', async () => {

@@ -75,6 +75,8 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
    */
   function reserve() {
     fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    // 先にあったフォルダがほかの人も書ける形だと、鍵を消されたり替えられたりする。
+    if (uid !== undefined) fs.chmodSync(dirname(file), 0o700)
     const create = () => {
       try {
         return fs.openSync(temp, 'wx', 0o600)
@@ -257,7 +259,8 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
         if (renew && body.error === 'unknown_device') {
           // もう消えていた。前の鍵は捨てる（登録し直すと、抜き取られた写しも生き返る）。登録し直すかは、本人が決める。
           if (saved?.id === renew.id) drop(renew.id)
-          return changed()
+          const kept = saved ? '' : left(renew.id)
+          return changed(kept && ` 鍵のファイルを消せませんでした。手で消してください: ${kept}`)
         }
         return { ok: false, message: FAILED[body.error] ?? '登録が届いたか分かりません。もう一度 Enter で続けられます（2 台にはなりません）。' }
       }
@@ -288,8 +291,8 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
     async remove(api) {
       const { id } = saved
       const { status, body } = await api.revoke(id)
-      // 待つ間に、ほかの要求への答えで手放していることがある。
-      if (saved?.id === id) drop(id)
+      // 待つ間に、ほかの要求への答えで手放していることがある。その後でほかの kohako が登録し直していれば、そちらへ替える。
+      if (!saved || saved.id === id) drop(id)
       // 断られただけでは、家が失効を保存できていないことがある。家がこの機能を止めている時の 404 も同じ。
       return { told: status === 200 || body.error === 'unknown_device', left: left(id) }
     },
