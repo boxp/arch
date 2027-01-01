@@ -220,10 +220,12 @@ const koekake =
         now: Date.now,
         startAt: config.koekakeStartAt,
         busy: () => conversations.owner.busy() || conversations.evenai.busy(),
-        notices: (since, cron) =>
-          (notifications?.list().items ?? [])
-            .filter((i) => Date.parse(i.receivedAt) >= since && (!cron || i.source === 'hermes-cron'))
-            .map((i) => `${i.title}\n${i.body}`),
+        notices: () =>
+          (notifications?.list().items ?? []).map((i) => ({
+            at: Date.parse(i.receivedAt),
+            text: `${i.title}\n${i.body}`,
+            ...(i.source === 'hermes-cron' ? { job: i.jobId ?? '' } : {}),
+          })),
         reply: (id) => {
           const e = conversations.owner.get(id)
           return !e || e.status === 'pending' ? undefined : (e.reply?.text ?? null)

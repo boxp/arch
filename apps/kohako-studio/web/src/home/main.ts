@@ -4919,13 +4919,15 @@ const talk = initTalk({
 initKoekake({
   call,
   free: () => canAnnounce() && el('notice-actions').hidden && el('reply-choices').hidden && !message.value.trim(),
-  show: (id, text) => {
-    const speak = canSpeak({
-      on: speech.checked,
-      voice: prefs.voice,
-      deviceVoice: !!speaker,
-      resumePending: !resumeSpeech.hidden,
-    })
+  show: (id, text, quiet) => {
+    const speak =
+      !quiet &&
+      canSpeak({
+        on: speech.checked,
+        voice: prefs.voice,
+        deviceVoice: !!speaker,
+        resumePending: !resumeSpeech.hidden,
+      })
     // くつろぎ中でも、次の話まで吹き出しに残す（席を外していても後で読める）。
     setBubble(text, false, true)
     addHistory('コハコ', text, Date.now(), id)

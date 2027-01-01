@@ -369,18 +369,67 @@ export function answer(raw: string, known: Known, now: number): Time | undefined
 }
 
 // ---------- コハコの返答（決まり 21） ----------
+/** 「15時に」のように、声をかける時刻として言われた時刻。「15時からの」「15時の」は用事の時刻。 */
+const AIMED = new RegExp(
+  `(${bare(TIME_RE)})\\)?(?:頃|ごろ|くらい|ぐらい|ちょうど|きっかり)?(?=[にでとや、]|(?:${CALL})|$)`,
+  'gi',
+)
+/** 返答の時刻と約束のずれを許す長さ。「30分後」は、返答を書くまでに過ぎた分だけずれる。 */
+const SLACK = 5 * MIN
+/** その行で約束している時刻。「15時と18時に」は両方、ほかの時刻が混ざる時は最後。 */
+function aims(line: string): string[] {
+  const all = [...line.matchAll(AIMED)]
+  const last = all.at(-1)
+  if (!last) return []
+  const found = [last[1] ?? '']
+  for (let i = all.length - 1; i > 0; i--) {
+    const a = all[i - 1],
+      b = all[i]
+    if (!a || !b || !/^に?も?[と、や]+$/.test(line.slice(a.index + a[0].length, b.index))) break
+    found.push(a[1] ?? '')
+  }
+  return found
+}
+/** 返答の時刻が、その約束の時刻を指しているか。言い方の幅は広めに取る（夜中の「今夜0時半」など）。 */
+function points(time: string, at: number, now: number): boolean {
+  const g = TIME.exec(time)?.groups
+  if (!g) return false
+  if (g.rh || g.rm) {
+    const ahead = Number(g.rh ?? 0) * 60 + (g.rhalf ? 30 : Number(g.rhm ?? 0)) + Number(g.rm ?? 0)
+    return Math.abs(at - now - ahead * MIN) <= SLACK
+  }
+  const m = g.clock === '正午' ? ['', '12'] : /^(\d+)(?:(:)(\d+)|時(?:(半)|(\d+)分)?)$/.exec(g.clock ?? '')
+  const h = Number(m?.[1])
+  const read = hours(h, g.part, m?.[2] === ':')
+  const minutes = (m?.[4] ? 30 : Number(m?.[3] ?? m?.[5] ?? 0)) - Number(g.before ?? 0)
+  const day = dayOf(g.day, now)
+  const start = dayStart(at)
+  return (
+    (read.length ? read : [h, h + 12]).some(
+      (x) => (((x * 60 + minutes) % 1440) + 1440) % 1440 === (at - start) / MIN,
+    ) &&
+    (day === undefined || day === null || start === day || (start === day + DAY && at - start < 2 * HOUR))
+  )
+}
 const PROMISE =
   /(?:声[をも]?(?:お)?(?:かけ|掛け)(?:し|いたし)?|お声(?:が|か)け(?:し|いたし)|話しかけ)(?:ます|に(?:来|き|参り|まいり|伺い|うかがい)ます|ておきます)(?!か|ん|せん|と(?:言|い|お|.*(?:ません|ない))|ので、?(?:いつ|何時))/
 /** 「言ってもらえれば」のような条件つきの説明は約束ではない。「15時になったら」は時刻なので条件と見ない。 */
 const CONDITION = /れば|たら|なら|場合|とき|時(?:は|に)は?、?(?:いつでも|教え)|いつでも|ことも|例えば|たとえば/
+const promised = (line: string) =>
+  PROMISE.test(line) &&
+  !CONDITION.test(line.replace(/(?:時間|時刻|時|分|頃|ころ)に?なったら/g, '')) &&
+  !TO_PERSON.test(line.slice(0, line.search(PROMISE)))
+const linesOf = (reply: string) => prepare(reply).text.split(/[。!?\n]/)
 /** コハコの返答が、本人に声をかけると約束しているか。引用・コードの中は見ない。 */
-export function promises(reply: string): boolean {
-  return prepare(reply)
-    .text.split(/[。!?\n]/)
-    .some(
-      (line) =>
-        PROMISE.test(line) &&
-        !CONDITION.test(line.replace(/(?:時間|時刻|時|分|頃|ころ)に?なったら/g, '')) &&
-        !TO_PERSON.test(line.slice(0, line.search(PROMISE))),
-    )
+export const promises = (reply: string): boolean => linesOf(reply).some(promised)
+/** 約束しているのに、それに当たる登録（ats）が無いか。時刻を言っていなければ、登録が 1 件も無い時だけ。 */
+export function unkept(reply: string, ats: number[], now: number): boolean {
+  let before: string[] = []
+  return linesOf(reply).some((line) => {
+    const here = aims(line.slice(0, promised(line) ? line.search(PROMISE) : undefined))
+    const times = here.length ? here : /その(?:時|とき|頃|ころ)/.test(line) ? before : []
+    if (here.length) before = here
+    if (!promised(line)) return false
+    return times.length ? times.some((t) => !ats.some((at) => points(t, at, now))) : !ats.length
+  })
 }

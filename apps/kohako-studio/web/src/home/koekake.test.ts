@@ -11,7 +11,7 @@ afterEach(() => {
   hide(false)
 })
 
-function setup(onClaim?: () => void) {
+function setup(onClaim?: () => void, onConfirm?: () => void) {
   const s = {
     free: true,
     ready: { id: 'koe-1' } as { id: string } | null,
@@ -21,6 +21,7 @@ function setup(onClaim?: () => void) {
   }
   const shown: string[] = []
   const forgot: string[] = []
+  const silent: boolean[] = []
   initKoekake({
     call: async (path, init) => {
       s.calls.push(path)
@@ -28,6 +29,7 @@ function setup(onClaim?: () => void) {
       expect(JSON.parse(String(init?.body))).toEqual({ id: 'koe-1' })
       if (path === 'koekake/confirm') {
         if (s.down) throw Error('offline')
+        onConfirm?.()
         return { status: 200, data: { ok: s.ok } }
       }
       // BFF は 1 回だけ渡す。
@@ -37,18 +39,22 @@ function setup(onClaim?: () => void) {
       return { status: 200, data: { koekake: got } }
     },
     free: () => s.free,
-    show: (_id, text) => shown.push(text),
+    show: (_id, text, quiet) => {
+      shown.push(text)
+      silent.push(quiet)
+    },
     forget: (id) => forgot.push(id),
   })
-  return { s, shown, forgot }
+  return { s, shown, forgot, silent }
 }
 
 it('空いている時に、出す直前に確かめて 1 回だけ出し、60 分で画面から消す', async () => {
-  const { s, shown, forgot } = setup()
+  const { s, shown, forgot, silent } = setup()
   await vi.advanceTimersByTimeAsync(MIN)
   expect(s.calls.slice(0, 3)).toEqual(['koekake', 'koekake/claim', 'koekake/confirm'])
   await vi.advanceTimersByTimeAsync(58 * MIN)
   expect(shown).toEqual(['お約束の時間です。'])
+  expect(silent).toEqual([false])
   expect(forgot).toEqual([])
   await vi.advanceTimersByTimeAsync(3 * MIN)
   expect(forgot).toEqual(['koe-1'])
@@ -79,6 +85,15 @@ it('受け取る間に本人が打ち始めたら待ち、空いてから確か�
     x.s.free = true
     await vi.advanceTimersByTimeAsync(MIN)
     expect(x.shown).toHaveLength(count)
+  }
+})
+it('例 33: 確認の返事を待つ間に画面が隠れた・本人が動き始めたら、読み上げずに文字だけ 1 回出す', async () => {
+  for (const change of [() => hide(true), (x: { free: boolean }) => Object.assign(x, { free: false })]) {
+    const x = setup(undefined, () => change(x.s))
+    await vi.advanceTimersByTimeAsync(5 * MIN)
+    expect(x.shown).toEqual(['お約束の時間です。'])
+    expect(x.silent).toEqual([true])
+    hide(false)
   }
 })
 it('例 25: 確認に通らなければ（取消・静かな時間など）、その後も出さない', async () => {

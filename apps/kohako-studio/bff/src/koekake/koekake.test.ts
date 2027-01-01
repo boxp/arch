@@ -14,7 +14,7 @@ async function setup(over: { start?: number | null; saved?: unknown; at?: string
     disk: over.saved as unknown,
     busy: false,
     fail: false,
-    notices: [] as { at: number; text: string; cron?: boolean }[],
+    notices: [] as { at: number; text: string; job?: string }[],
     replies: {} as Record<string, string | null>,
     logs: [] as string[],
   }
@@ -30,7 +30,7 @@ async function setup(over: { start?: number | null; saved?: unknown; at?: string
       now: () => s.now,
       ...(over.start === null ? {} : { startAt: over.start ?? START }),
       busy: () => s.busy,
-      notices: (since, cron) => s.notices.filter((n) => n.at >= since && (!cron || n.cron)).map((n) => n.text),
+      notices: () => s.notices,
       reply: (id) => s.replies[id],
       log: (line) => s.logs.push(line),
       sweepMs: 0,
@@ -470,12 +470,14 @@ describe('送り直し（決まり 18、例 27）', () => {
   it('残すのは受付番号だけで、10 分で消す', async () => {
     const x = await setup()
     await x.say(DENTIST, { requestId: 'same' })
-    await x.say('声かけはやめて')
+    x.s.replies.same = '15:00に声をかけますね。'
+    await x.say('声かけはやめて', { requestId: 'b' })
+    x.s.replies.b = '取り消しました。'
     expect(JSON.stringify(x.s.disk)).toContain('same')
     expect(JSON.stringify(x.s.disk)).not.toContain('歯医者')
     x.s.now += 10 * MIN
     await x.k.sweep()
-    expect(x.s.disk).toEqual({ v: 1, items: [], seen: [] })
+    expect(x.s.disk).toEqual({ v: 1, items: [], seen: [], checks: [] })
   })
 })
 
@@ -531,6 +533,82 @@ describe('停止（決まり 21、例 28・29）', () => {
     expect(x.k.snapshot().stopped).toBeUndefined()
     expect(x.waits()).toHaveLength(1)
   })
+  it('例 30: 別の時刻の約束があっても、登録していない時刻を約束したら止まる', async () => {
+    const x = await setup()
+    await x.say(DENTIST)
+    await x.say('18時ごろは暇かな', { requestId: 'a' })
+    x.s.replies.a = '18時に声をかけますね。'
+    await x.k.sweep()
+    await stopped(x, 'promise')
+  })
+  it('登録した時刻の約束は、声をかけた後に見ても、次の発言で取り消しても、止まる理由にならない', async () => {
+    const x = await setup()
+    await x.say('1分後に声をかけて', { requestId: 'a' })
+    await x.open('2027-01-05T13:01')
+    x.s.replies.a = '1分後に声をかけますね。'
+    await x.say(DENTIST, { requestId: 'b' })
+    x.s.replies.b = '15:00に声をかけます。'
+    await x.say('声かけはやめて', { requestId: 'c' })
+    x.s.replies.c = '取り消しました。'
+    await x.k.sweep()
+    expect(x.k.snapshot()).toMatchObject({ checks: [] })
+    expect(x.k.snapshot().stopped).toBeUndefined()
+  })
+  it('約束したふりの後に本人が同じ時刻を頼んでも、見落とさない', async () => {
+    const x = await setup()
+    await x.say('15時に歯医者があるんだ', { requestId: 'a' })
+    x.s.replies.a = '15時に声をかけますね。'
+    expect(await x.say(DENTIST)).toContain('登録していません')
+    await stopped(x, 'promise')
+  })
+  it('例 32: 返答の前に再起動しても、後で見て止まる。保存するのは受付番号と受けた時刻だけ', async () => {
+    const x = await setup()
+    await x.say('15時に歯医者があるんだ', { requestId: 'a' })
+    expect(x.s.disk).toEqual({ v: 1, items: [], seen: [], checks: [{ requestId: 'a', at: NOW }] })
+    await x.reopen()
+    x.s.replies.a = '15時に声をかけますね。'
+    await x.k.sweep()
+    await stopped(x, 'promise')
+  })
+  it('60 分たっても返答が無ければ、見られなかったと残して終える', async () => {
+    const x = await setup()
+    await x.say('今日は寒いね', { requestId: 'a' })
+    x.s.now += 59 * MIN
+    await x.k.sweep()
+    expect(x.s.logs.join('\n')).not.toContain('unchecked')
+    x.s.now += MIN
+    await x.k.sweep()
+    expect(x.s.logs.join('\n')).toContain('unchecked')
+    expect(x.s.disk).toMatchObject({ checks: [] })
+  })
+  it('例 31: 話題の無い約束は、時刻の前後 5 分の初めてのリマインダーを同じ話と見る', async () => {
+    const plain = '15時に声をかけて'
+    const daily = { at: jst('2027-01-04T15:00'), text: '今日のまとめ', job: 'daily' }
+    for (const [at, job, ok] of [
+      ['2027-01-05T14:58', 'j1', false],
+      ['2027-01-05T14:50', 'j1', true],
+      ['2027-01-05T14:58', 'daily', true],
+      ['2027-01-05T14:58', undefined, true],
+    ] as const) {
+      const x = await setup()
+      await x.say(plain)
+      x.s.notices.push(daily, { at: jst(at), text: '薬の時間です', ...(job ? { job } : {}) })
+      expect(!!(await x.open('2027-01-05T15:00'))).toBe(ok)
+    }
+    for (const [at, job, halt] of [
+      ['2027-01-05T15:03', 'j1', true],
+      ['2027-01-05T15:20', 'j1', false],
+      ['2027-01-05T15:03', 'daily', false],
+    ] as const) {
+      const x = await setup()
+      await x.say(plain)
+      expect(await x.open('2027-01-05T15:00')).not.toBeNull()
+      x.s.notices.push(daily, { at: jst(at), text: '薬の時間です', job })
+      x.s.now = jst(at)
+      await x.k.sweep()
+      expect(x.k.snapshot().stopped).toBe(halt ? 'reminder' : undefined)
+    }
+  })
   it('声をかけた後に、同じ話題のリマインダーが届いたら止まる。ほかの通知では止まらない', async () => {
     const x = await setup()
     await x.say(DENTIST)
@@ -538,7 +616,7 @@ describe('停止（決まり 21、例 28・29）', () => {
     x.s.notices.push({ at: jst('2027-01-05T15:01'), text: '歯医者の記事' })
     await x.k.sweep()
     expect(x.k.snapshot().stopped).toBeUndefined()
-    x.s.notices.push({ at: jst('2027-01-05T15:02'), text: '歯医者の時間です', cron: true })
+    x.s.notices.push({ at: jst('2027-01-05T15:02'), text: '歯医者の時間です', job: 'j1' })
     await x.k.sweep()
     await stopped(x, 'reminder')
   })

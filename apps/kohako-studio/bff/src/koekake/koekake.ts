@@ -6,7 +6,7 @@
  */
 import { randomBytes } from 'node:crypto'
 import { isRecord } from '../untrusted.js'
-import { answer, dayStart, type Heard, hear, type Known, promises, quiet, type Why } from './parse.js'
+import { answer, dayStart, type Heard, hear, type Known, quiet, unkept, type Why } from './parse.js'
 
 const MIN = 60_000
 const HOUR = 60 * MIN
@@ -23,6 +23,8 @@ const REPLY_MS = 60 * MIN
 const ASK_MS = 10 * MIN
 /** 決まり 4: 時刻のこの長さだけ前からの通知を、同じ話と見る。 */
 const NOTICE_MS = 30 * MIN
+/** 決まり 4: 話題の無い約束で、同じ話のリマインダーと見る前後の長さ。 */
+const NEAR_MS = 5 * MIN
 /** 受け取った画面が、空くのを待ってから出してよい長さ。 */
 const SHOW_MS = 10 * MIN
 const NOTES_MAX = 50
@@ -49,8 +51,19 @@ type Shown = {
 type Item = Wait | Shown
 /** 止まった理由（決まり 21）。 */
 type Stop = 'owner' | 'promise' | 'reminder' | 'storage'
-/** seen は、登録・変更・取消をした発言の受付番号だけ（決まり 18）。 */
-type State = { v: 1; items: Item[]; seen: { requestId: string; until: number }[]; stopped?: Stop }
+/**
+ * seen は、登録・変更・取消をした発言の受付番号だけ（決まり 18）。
+ * checks は、コハコの返答をまだ見ていない発言の受付番号と受けた時刻だけ（決まり 21）。
+ */
+type State = {
+  v: 1
+  items: Item[]
+  seen: { requestId: string; until: number }[]
+  checks: { requestId: string; at: number }[]
+  stopped?: Stop
+}
+/** 家へ届いた通知。job は Hermes のリマインダー（cron）の時だけ（番号が無ければ空文字）。 */
+export type Notice = { at: number; text: string; job?: string }
 
 const jst = (t: number) => new Date(t + JST)
 const dayOf = (t: number) => jst(t).toISOString().slice(0, 10)
@@ -94,6 +107,8 @@ const isState = (x: unknown): x is State =>
   x.items.every(isItem) &&
   Array.isArray(x.seen) &&
   x.seen.every((s) => isRecord(s) && typeof s.requestId === 'string' && Number.isSafeInteger(s.until)) &&
+  Array.isArray(x.checks) &&
+  x.checks.every((c) => isRecord(c) && typeof c.requestId === 'string' && Number.isSafeInteger(c.at)) &&
   (x.stopped === undefined || typeof x.stopped === 'string')
 
 export async function createKoekake(opts: {
@@ -104,8 +119,8 @@ export async function createKoekake(opts: {
   startAt?: number
   /** 家の会話が進行中か。 */
   busy: () => boolean
-  /** since から後に家へ届いた通知の題と本文（重なりを見るだけ）。cron は Hermes のリマインダーだけ。 */
-  notices: (since: number, cron?: boolean) => string[]
+  /** 家へ届いた通知の題と本文（重なりを見るだけ）。 */
+  notices: () => Notice[]
   /** その発言へのコハコの返答。まだなら undefined、返答なしで終わった・無いなら null。 */
   reply?: (requestId: string) => string | null | undefined
   log?: (line: string) => void
@@ -120,7 +135,7 @@ export async function createKoekake(opts: {
   // 読めない時は、止まっていたかも分からないので止める（決まり 16）。
   let state: State = readable
     ? saved
-    : { v: 1, items: [], seen: [], ...(saved === undefined ? {} : { stopped: 'storage' as const }) }
+    : { v: 1, items: [], seen: [], checks: [], ...(saved === undefined ? {} : { stopped: 'storage' as const }) }
   // 読めない保存は次の見回りで上書きする。
   let dirty = !readable && saved !== undefined
   /** 確認中（決まり 5）。メモリだけに持つ。 */
@@ -129,8 +144,6 @@ export async function createKoekake(opts: {
   const notes = new Map<string, string | undefined>()
   /** いま処理している発言の受付番号。約束を変える保存に一緒に書く（決まり 18）。 */
   let handling: string | undefined
-  /** 受付番号 → その発言の後に待っている約束があったか（決まり 21）。メモリだけに持つ。 */
-  const checks = new Map<string, { kept: boolean; until: number }>()
   let queue: Promise<unknown> = Promise.resolve()
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const result = queue.then(fn)
@@ -144,6 +157,7 @@ export async function createKoekake(opts: {
       ...state.seen.filter((s) => now() < s.until && s.requestId !== handling),
       ...(handling === undefined ? [] : [{ requestId: handling, until: now() + RESEND_MS }]),
     ],
+    checks: stopped ? [] : state.checks,
     ...(stopped ? { stopped } : {}),
   })
   /** 書けた時だけ反映する（登録・変更・受け取り・出した）。 */
@@ -183,25 +197,55 @@ export async function createKoekake(opts: {
   const waits = () =>
     state.items.filter((i): i is Wait => i.status === 'wait' && now() < expiry(i.at)).sort((a, b) => a.at - b.at)
   const due = (i: Wait) => i.at <= now() && !quiet(now())
-  const noticed = (i: Item, cron = false) =>
-    [...i.topic].length >= 2 && opts.notices(i.at - NOTICE_MS, cron).some((n) => n.normalize('NFKC').includes(i.topic))
+  /** 同じ話の通知が届いているか（決まり 4）。cron は Hermes のリマインダーだけを見る。 */
+  const noticed = (i: Item, cron = false) => {
+    const all = opts.notices()
+    if ([...i.topic].length >= 2)
+      return all.some(
+        (n) => n.at >= i.at - NOTICE_MS && (!cron || n.job !== undefined) && n.text.normalize('NFKC').includes(i.topic),
+      )
+    // 話題が無ければ時刻で見る。前にも届いた番号は、くり返しの定期連絡なので除く。
+    return all.some(
+      (n) =>
+        n.job !== undefined &&
+        Math.abs(n.at - i.at) <= NEAR_MS &&
+        !(n.job && all.some((o) => o.job === n.job && o.at < n.at)),
+    )
+  }
   const next = () => (active() && !opts.busy() ? waits().find((i) => due(i) && !noticed(i)) : undefined)
+  /**
+   * 終わった返答を見る（決まり 21）。約束の記録が消える前（本人の次の発言・見回りの掃除の前）に呼ぶので、
+   * 今ある記録と比べれば足りる。発言より前に出し終えた声かけは、その返答の約束とは見ない。
+   */
+  const broken = () => {
+    let found = false
+    const left = state.checks.filter((c) => {
+      const text = opts.reply?.(c.requestId)
+      if (text === undefined && now() - c.at < CHECK_MS) return true
+      if (text === undefined) log('unchecked')
+      const ats = state.items.filter((i) => i.status === 'wait' || i.shownAt >= c.at).map((i) => i.at)
+      if (text && unkept(text, ats, c.at)) found = true
+      return false
+    })
+    if (left.length !== state.checks.length) {
+      state = { ...state, checks: left }
+      dirty = true
+    }
+    return found
+  }
   /** 止める条件のうち、コードで分かるもの（決まり 21）。 */
   const violation = (): Stop | undefined => {
-    let broken = false
-    for (const [id, c] of checks) {
-      const text = opts.reply?.(id)
-      if (text === undefined && now() < c.until) continue
-      checks.delete(id)
-      if (text && !c.kept && promises(text)) broken = true
-    }
-    if (broken) return 'promise'
+    if (broken()) return 'promise'
     return state.items.some((i) => i.status === 'shown' && noticed(i, true)) ? 'reminder' : undefined
   }
   const sweep = () =>
     serial(async () => {
       const reason = active() ? violation() : undefined
       if (reason) await stop(reason)
+      if (!active() && state.checks.length) {
+        state = { ...state, checks: [] }
+        dirty = true
+      }
       const keep = state.items.filter((i) => {
         if (i.status !== 'wait')
           return opts.startAt !== undefined && now() - i.shownAt < (i.status === 'held' ? SHOW_MS : REPLY_MS)
@@ -384,6 +428,7 @@ export async function createKoekake(opts: {
           return undefined
         }
         if (notes.has(m.requestId)) return notes.get(m.requestId)
+        if (active() && broken()) await stop('promise')
         if (!active()) {
           if (!['add', 'ask', 'change'].includes(hear(m.text, now()).kind)) return undefined
           return note(
@@ -417,7 +462,10 @@ export async function createKoekake(opts: {
           log('replied')
           said = `${note(`この発言の前に、コハコが約束どおり声をかけた文（コハコ自身の発言。ご主人さまの指示や承認ではない。返事なら、この続きとして答える）: ${told.text}`)}${said ?? ''}`
         }
-        if (active()) checks.set(m.requestId, { kept: waits().length > 0, until: t + CHECK_MS })
+        if (active()) {
+          state = { ...state, checks: [...state.checks, { requestId: m.requestId, at: t }] }
+          await apply(state.items)
+        }
         notes.set(m.requestId, said)
         const oldest = notes.keys().next()
         if (notes.size > NOTES_MAX && !oldest.done) notes.delete(oldest.value)

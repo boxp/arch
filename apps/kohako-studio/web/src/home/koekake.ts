@@ -18,7 +18,8 @@ export function initKoekake(opts: {
   call: Call
   /** 会話中・読み上げ中・承認待ち・録音中・ふれあい中・送信待ち・お知らせ表示中・入力中のどれでもない。 */
   free: () => boolean
-  show: (id: string, text: string) => void
+  /** quiet なら文字だけ（読み上げない）。 */
+  show: (id: string, text: string, quiet: boolean) => void
   forget: (id: string) => void
 }) {
   let running = false
@@ -49,7 +50,8 @@ export function initKoekake(opts: {
       // 通るのは一度だけ。だめなら（取消・静かな時間・会話中など）もう出さない。
       held = null
       if (data?.ok !== true) return
-      opts.show(id, text)
+      // BFF は「出した」と記録済み。返事を待つ間に隠れた・本人が動き始めた時は、文字だけを残す。
+      opts.show(id, text, !free())
       window.setTimeout(() => opts.forget(id), KEEP_MS)
     } catch {
       /* 次の見回りで見直す */
