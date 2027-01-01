@@ -4229,6 +4229,7 @@ ${typed}` : text;
       void device2.enroll(api2, name).then(({ ok, message }) => {
         Object.assign(mine2, { busy: false, message });
         mine2.name.text = name;
+        guardUntil = now() + RESULT_GUARD_MS;
         if (ok) {
           form = null;
           tell(message);
@@ -4567,7 +4568,7 @@ ${typed}` : text;
     return hint;
   } };
 }
-var COMMIT_GUARD_MS, CONFIRM_MS, INPUT_ROWS, HAPPY_MS, DAY_MS, PANELS, ESC, clock, date, ERRORS2, ENDINGS, ending, ENDED, UNUSED;
+var COMMIT_GUARD_MS, RESULT_GUARD_MS, CONFIRM_MS, INPUT_ROWS, HAPPY_MS, DAY_MS, PANELS, ESC, clock, date, ERRORS2, ENDINGS, ending, ENDED, UNUSED;
 var init_app = __esm({
   "src/app.mjs"() {
     init_board();
@@ -4577,6 +4578,7 @@ var init_app = __esm({
     init_sender();
     init_text();
     COMMIT_GUARD_MS = 400;
+    RESULT_GUARD_MS = 1e3;
     CONFIRM_MS = 3e3;
     INPUT_ROWS = 5;
     HAPPY_MS = 1e4;
@@ -4653,7 +4655,8 @@ function createDevice({ origin: origin2, file: file2 = deviceFile(), fs = import
   }
   function reserve3() {
     fs.mkdirSync((0, import_node_path.dirname)(file2), { recursive: true, mode: 448 });
-    if (uid !== void 0) fs.chmodSync((0, import_node_path.dirname)(file2), 448);
+    const folder = fs.statSync((0, import_node_path.dirname)(file2));
+    if (uid !== void 0 && (folder.uid !== uid || folder.mode & 18)) throw new Error("ほかの人も書ける");
     const create = () => {
       try {
         return fs.openSync(temp, "wx", 384);

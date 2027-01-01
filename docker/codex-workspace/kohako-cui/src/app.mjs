@@ -8,6 +8,8 @@ import { clip, sanitize, width, wrap } from './text.mjs'
 
 /** かなの確定直後の Enter を送信にしない時間。IS01 で Enter を押し続けた時の連打（約 33ms ごと）も止まる。 */
 export const COMMIT_GUARD_MS = 400
+/** 登録の結果が出た直後の Enter を受けない時間。押し続けた時の繰り返しは、遅い設定だと 1 秒近くたってから始まる。 */
+const RESULT_GUARD_MS = 1000
 const CONFIRM_MS = 3000
 const INPUT_ROWS = 5
 const HAPPY_MS = 10_000
@@ -187,6 +189,8 @@ export function createApp({ api, login: access, device = null, deviceName = '', 
         Object.assign(mine, { busy: false, message })
         // 登録が消えていた時も、同じ名前で登録し直せるようにする。
         mine.name.text = name
+        // 押し続けた Enter で、書きかけを送ったり、確かめずに登録し直したりしない。
+        guardUntil = now() + RESULT_GUARD_MS
         if (ok) {
           form = null
           tell(message)

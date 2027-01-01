@@ -353,6 +353,8 @@ function deviceSetup({ skew = 0 } = {}) {
         clock += 1000
         cli.type('\r')
         await cli.settle()
+        // 結果を読む間。この間の Enter は、押し続けた分とみなされて効かない。
+        clock += 1000
       },
     }
     app.start()
@@ -491,6 +493,7 @@ test('決まり 4: 失効した後の登録し直しは、新しい鍵になる�
   assert.match(cli.screen(), /名前: IS01[^]*この端末の登録が消されていました。もう一度 Enter/)
   assert.equal(t.home.devices.size, 0, '確かめずに登録し直している')
   assert.ok(!existsSync(t.file))
+  t.tick(1000)
   cli.type('\r')
   await cli.settle()
   assert.deepEqual([...t.home.devices.values()].map((d) => d.name), ['IS01'])
@@ -513,6 +516,7 @@ test('決まり 4: 期限を延ばす Enter と失効が重なっても、失効
   cli.type('\x07\r')
   await cli.settle()
   assert.equal(t.home.devices.size, 0)
+  t.tick(1000)
   cli.type('\r')
   await cli.settle()
   assert.match(cli.screen(), /登録しました/)
@@ -564,6 +568,7 @@ test('決まり 3: 登録の画面を開いた後や、登録の途中に、も�
   release()
   await one.settle()
   assert.match(one.screen(), /登録しました/)
+  t.tick(1000)
   two.type('\r')
   await two.settle()
   assert.match(two.screen(), /期限を延ばしました/)
@@ -586,6 +591,7 @@ test('決まり 21: 期限を延ばす答えを待つ間に、もう片方が登
   await one.settle()
   assert.deepEqual(readdirSync(dirname(t.file)), [], '消した鍵が戻っている')
   assert.match(one.screen(), /この端末の登録が消されていました。もう一度 Enter/)
+  t.tick(1000)
   one.type('\r')
   await one.settle()
   assert.match(one.screen(), /登録しました/)
@@ -628,6 +634,7 @@ test('決まり 21: もう片方が圏外で登録を消した・その後で登
     assert.equal(t.home.devices.get(id).until, until, '消したつもりの登録の期限を延ばしている')
     assert.match(one.screen(), again ? /登録し直していました。もう一度 Enter/ : /消されていました。もう一度 Enter/)
     assert.doesNotMatch(one.screen(), /期限: /, '前の登録の期限を、今の登録の物として出している')
+    t.tick(1000)
     one.type('\r')
     await one.settle()
     assert.match(one.screen(), again ? /期限を延ばしました/ : /登録しました/)
@@ -732,18 +739,24 @@ test('決まり 6: 自分だけが読める形で置けない場所では、家�
   assert.deepEqual(readdirSync(dirname(t.file)), [])
 })
 
-test('決まり 6: 鍵のフォルダがほかの人も書ける形で先にあれば、本人だけの形に直してから書く。直せなければ登録しない', async () => {
-  for (const fixable of [true, false]) {
-    const t = deviceSetup(), dir = dirname(t.file)
-    mkdirSync(dir, { recursive: true })
-    chmodSync(dir, 0o777)
-    const chmodSync_ = () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }) }
-    const cli = t.open({ fs: fixable ? nodeFs : { ...nodeFs, chmodSync: chmodSync_ } })
+test('決まり 6: 鍵のフォルダがほかの人の物か、ほかの人も書ける形で先にあれば、登録しない。フォルダの権限は変えない', async () => {
+  const foreign = (path, how) => Object.assign(nodeFs.statSync(path, how), { uid: process.getuid() + 1 })
+  for (const [mode, statSync_, registered] of [
+    [0o777, nodeFs.statSync, false],
+    [0o770, nodeFs.statSync, false],
+    [0o755, foreign, false],
+    [0o755, nodeFs.statSync, true],
+  ]) {
+    const t = deviceSetup(), dir = dirname(t.file), shared = join(dirname(dir), 'shared')
+    mkdirSync(shared, { recursive: true })
+    chmodSync(shared, mode)
+    symlinkSync(shared, dir)
+    const cli = t.open({ fs: { ...nodeFs, statSync: statSync_ } })
     await cli.qr()
     await cli.enroll('IS01')
-    assert.match(cli.screen(), fixable ? /登録しました/ : /登録していません/)
-    assert.equal(t.home.devices.size, fixable ? 1 : 0)
-    assert.deepEqual([statSync(dir).mode & 0o777, readdirSync(dir)], fixable ? [0o700, ['device.json']] : [0o777, []])
+    assert.match(cli.screen(), registered ? /登録しました/ : /登録していません/)
+    assert.equal(t.home.devices.size, registered ? 1 : 0)
+    assert.deepEqual([statSync(shared).mode & 0o777, readdirSync(shared)], [mode, registered ? ['device.json'] : []])
   }
 })
 
@@ -1711,6 +1724,52 @@ test('決まり 20: QR でログインしている間は期限を聞かず、登
   await cli.app.refresh()
   await cli.settle()
   assert.match(cli.screen(), /あと 6 日/)
+})
+
+test('決まり 4: 登録・延長の Enter を押し続けても、書きかけは送らず、消えていた登録も登録し直さない。離してから押すと効く', async () => {
+  // 押し続けた時の繰り返しは、遅い設定だと 1 秒近くたってから始まる。
+  const hold = (t, cli, first) => {
+    t.tick(first)
+    for (let i = 0; i < 20; i++) {
+      cli.type('\r')
+      t.tick(33)
+    }
+  }
+  for (const first of [33, 900]) {
+    const t = deviceSetup(), cli = t.open()
+    await cli.qr()
+    cli.type('あとで送る')
+    t.tick(1000)
+    cli.type('\x07\r')
+    await cli.settle()
+    assert.match(cli.screen(), /登録しました/)
+    hold(t, cli, first)
+    await cli.settle()
+    assert.equal(t.home.bff.runs, 0, '書きかけを送っている')
+    assert.equal(cli.app.editor.text, 'あとで送る')
+    t.tick(500)
+    cli.type('\r')
+    await cli.settle()
+    assert.equal(t.home.bff.runs, 1)
+
+    // もう片方が消していた。
+    const two = t.open()
+    await two.settle()
+    two.type('\x07xx')
+    await two.settle()
+    assert.equal(t.home.devices.size, 0)
+    t.tick(1000)
+    cli.type('\x07\r')
+    await cli.settle()
+    assert.match(cli.screen(), /消されていました。もう一度 Enter/)
+    hold(t, cli, first)
+    await cli.settle()
+    assert.equal(t.home.devices.size, 0, '押し続けた Enter で登録し直している')
+    t.tick(500)
+    cli.type('\r')
+    await cli.settle()
+    assert.equal(t.home.devices.size, 1)
+  }
 })
 
 test('登録の名前をかなで打った時、確定直後の Enter では登録しない', async () => {

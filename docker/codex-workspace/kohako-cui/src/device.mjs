@@ -75,8 +75,9 @@ export function createDevice({ origin, file = deviceFile(), fs = nodeFs, now = D
    */
   function reserve() {
     fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    // 先にあったフォルダがほかの人も書ける形だと、鍵を消されたり替えられたりする。
-    if (uid !== undefined) fs.chmodSync(dirname(file), 0o700)
+    // ほかの人も書けるフォルダでは、鍵を消されたり替えられたりする。別の場所を指すリンクかもしれないので、権限は直さない。
+    const folder = fs.statSync(dirname(file))
+    if (uid !== undefined && (folder.uid !== uid || folder.mode & 0o022)) throw new Error('ほかの人も書ける')
     const create = () => {
       try {
         return fs.openSync(temp, 'wx', 0o600)

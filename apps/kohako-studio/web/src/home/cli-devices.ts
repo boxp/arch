@@ -45,16 +45,16 @@ export function initCliDevices({
       headers: { 'content-type': 'application/json' },
       body: '{}',
     })
-    const listed = await refresh()
+    const left = await refresh()
     // 家がこの機能を止めた直後（欄を隠す時）でも、失効できたかは見せる。
     root.hidden = false
     const result =
       status === 200
         ? `「${name}」を失効しました。`
-        : data?.error === 'unknown_device'
+        : data?.error === 'unknown_device' || (left && !left.some((d) => d.id === id))
           ? `「${name}」は、もう登録されていません。`
-          : `「${name}」を失効できませんでした。${listed ? 'もう一度押してください。' : ''}`
-    say(result + (listed ? '' : UNREAD))
+          : `「${name}」を失効できませんでした。${left ? 'もう一度押してください。' : ''}`
+    say(result + (left ? '' : UNREAD))
   }
   const row = (d: Device) => {
     const li = document.createElement('li'),
@@ -73,13 +73,13 @@ export function initCliDevices({
   }
 
   let latest = 0,
-    newest: Promise<boolean>
-  /** 設定を開いた時と、失効した後に読む。読めたかを返す。 */
+    newest: Promise<Device[] | null>
+  /** 設定を開いた時と、失効した後に読む。読めなければ null。 */
   const refresh = () => {
     newest = read(++latest)
     return newest
   }
-  async function read(mine: number): Promise<boolean> {
+  async function read(mine: number): Promise<Device[] | null> {
     const { status, data } = await ask('cli-devices')
     // 後から読み直していれば、古い答えは使わず、新しい方の結果を待つ（失効した端末を一覧へ戻さない）。
     if (mine !== latest) return newest
@@ -94,7 +94,7 @@ export function initCliDevices({
           ? ''
           : '登録した端末はありません。kohako CLI で QR ログインした後に ^G を押すと登録できます。',
     )
-    return !!devices
+    return devices
   }
   return { refresh }
 }

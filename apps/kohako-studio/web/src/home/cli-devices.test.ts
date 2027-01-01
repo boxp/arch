@@ -122,6 +122,21 @@ describe('設定の「登録した端末」', () => {
     expect(t.rows()).toEqual([])
   })
 
+  it('失効の答えだけが途切れた時は、読み直した一覧にもう無ければ、押し直すようには言わない', async () => {
+    let left: unknown[] = [IS01, PC]
+    const t = setup({
+      list: () => ok(...left),
+      revoke: () => {
+        left = [PC]
+        return { status: 0, data: null }
+      },
+    })
+    await t.devices.refresh()
+    await t.press(0)
+    expect(t.message()).toBe('「IS01」は、もう登録されていません。')
+    expect(t.rows()).toHaveLength(1)
+  })
+
   it('一覧を開いた後に家がこの機能を止めた時も、失効できなかったと見せる（登録は残っている）', async () => {
     for (const closed of [
       { status: 404, data: { error: 'not_found' } },
