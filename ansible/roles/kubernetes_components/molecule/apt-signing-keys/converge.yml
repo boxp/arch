@@ -1,0 +1,18 @@
+---
+- name: Converge
+  hosts: all
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Refresh the apt signing keys
+      ansible.builtin.include_role:
+        name: ../../../../kubernetes_components
+        tasks_from: apt_signing_keys.yml
+
+    # The same call that stopped golyat-4 ("Install worker base packages").
+    - name: Update the apt cache like the playbooks do next
+      ansible.builtin.apt:
+        name: ca-certificates
+        state: present
+        update_cache: true
+      changed_when: false
