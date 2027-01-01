@@ -31,7 +31,7 @@ resource "aws_iam_policy" "aws_cost_snapshot" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      { Effect = "Allow", Action = ["ce:GetCostAndUsage", "ce:GetCostForecast"], Resource = "*" },
+      { Effect = "Allow", Action = ["ce:GetCostAndUsage"], Resource = "*" },
       { Effect = "Allow", Action = ["ssm:PutParameter", "ssm:GetParameter"], Resource = "arn:aws:ssm:ap-northeast-1:${var.aws_account_id}:parameter/lolice/aws-cost/*" },
     ]
   })
