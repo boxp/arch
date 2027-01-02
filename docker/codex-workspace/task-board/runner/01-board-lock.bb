@@ -1985,7 +1985,7 @@
         ;; survive the later blocked/held rewrite.
         previous-agent (try
                          (select-keys (read-edn-file path {}) [:agent :shutdown :todo :progress :model :model-source :agent-plugins :codex-plugins :claude-effort :astra-effort
-                                                              :hold-released-at :hold-released-lanes])
+                                                              :hold-released-at :hold-released-lanes :returned-result])
                          (catch Exception _ {}))
         summary (merge previous-agent
                        {:ticket ticket-id

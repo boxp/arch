@@ -165,6 +165,7 @@ jobs:
           time bb tests/codex-workspace/task-board-follow-up-parser-test.bb
           time bb tests/codex-workspace/task-board-follow-up-runner-test.bb
           time TASK_BOARD_VAULT_WRITER_LOCK_DIR="${RUNNER_TEMP}/duplicate-cards-lock" bb tests/codex-workspace/task-board-duplicate-cards-test.bb
+          time bb tests/codex-workspace/task-board-returned-result-test.bb
           time bb tests/codex-workspace/task-board-handoff-test.bb
           time bb tests/codex-workspace/task-board-archive-test.bb
           time bb tests/codex-workspace/task-board-home-apply-test.bb

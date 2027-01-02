@@ -1406,6 +1406,11 @@
         {:exit 0 :result "blocked" :run-id run :dir (str dir) :last-message message :idle-timeout? false :shutdown? false})
       (run-agent-process! ticket-id action lane agent lock {:model model :plan plan :record record :astra astra}))))
 
+(defn delegation-verified? [evidence-path]
+  (zero? (:exit @(p/process ["python3" delegation-helper "verify"]
+                            {:extra-env {"TASK_BOARD_DELEGATION_EVIDENCE" evidence-path}
+                             :out :string :err :string}))))
+
 (defn run-agent-process! [ticket-id action lane agent lock effort]
   (let [run (:run-id lock)
         dir (run-dir ticket-id run)
@@ -1662,9 +1667,7 @@
                              ;; the evidence, the next run gets its own, and done still has to verify.
                              ;; The continuation limit keeps this finite.
                              (= "continue" marker)
-                             (zero? (:exit @(p/process ["python3" delegation-helper "verify"]
-                                                       {:extra-env {"TASK_BOARD_DELEGATION_EVIDENCE" evidence-path}
-                                                        :out :string :err :string}))))
+                             (delegation-verified? evidence-path))
           exit (if delegation-ok? (:exit astra-block raw-exit) 1)]
       (if shutdown?
         ;; The agent stopped because this runner is shutting down. Record the

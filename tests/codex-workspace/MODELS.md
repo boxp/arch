@@ -13,6 +13,7 @@ Obsidian vault の `Projects/lean-spec-driven-testing/standard.md`。ここに�
 | Waiting レーンと待機記録の sweep（BOXP-883） | [wait-model/](wait-model/README.md) | `task-board-wait-trace-test.bb` | vault `Projects/task-board-waiting-lane/spec.md` |
 | 自動継続の進展と停滞（BOXP-1200） | [continuation-model/](continuation-model/README.md) | `task-board-continuation-trace-test.bb`（必須 CI への登録は後続） | vault `Projects/task-board-continuation-policy/spec.md` |
 | 更新の門: codex-workspace の更新を作業の切れ目に入れる（BOXP-1547） | [rollout-gate-model/](rollout-gate-model/README.md)、割り込みは [tla-rollout-gate-model/](tla-rollout-gate-model/README.md) | `task-board-rollout-gate-trace-test.bb`（Lean の検査は必須 CI に載せていない） | vault `Projects/codex-workspace-restart/spec.md` |
+| 結果を返し終えた run の反映の続き（BOXP-1553） | [tla-returned-result-model/](tla-returned-result-model/README.md)（TLA+ だけ。Lean は無い） | `task-board-returned-result-test.bb`（本物の runner を書込みごとに止める。モデルの再生ではない） | vault `Projects/task-board-assignment-integrity/spec.md` |
 | 承認の効力と Conditions の直接編集（BOXP-1497） | [conditions-model/](conditions-model/README.md) | `task-board-todos-test.bb` の `conditions-follow-the-model`（Lean の検査は必須 CI に載せていない） | vault `Projects/task-board-conditions/spec.md` |
 
 ## 進め方（新しい振る舞い・振る舞いの変更）

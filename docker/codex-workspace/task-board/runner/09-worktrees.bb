@@ -33,6 +33,7 @@
       run-id)))
 
 (def held-result-notices (atom {}))
+(declare returned-result-step note-held-result! settle-applied-wait!)
 
 ;; Holds born before this runner version, or while no runner process wrote
 ;; them through `mark-run!`, are not in the index. Seed it once per process from
@@ -76,7 +77,15 @@
              :let [cs (get by-ticket ticket-id)]]
        (cond
          (not= run-id (latest-run-id ticket-id)) (update-held-result-index! dissoc ticket-id)
-         (and (seq cs) (not (in-progress? cs))) (release-held-result-run! ticket-id run-id (distinct (map :lane cs)))))
+         (and (seq cs) (not (in-progress? cs)))
+         ;; BOXP-1553 (spec R3): a cut end that did move the card is finished, not released:
+         ;; its committed target by the resume check, its wait here.
+         (when-not (or (:apply (read-assignment-run ticket-id))
+                       (try (settle-applied-wait! ticket-id run-id)
+                            (catch Exception e
+                              (log! (str "wait of " ticket-id " run " run-id " not settled: " (.getMessage e)))
+                              true)))
+           (release-held-result-run! ticket-id run-id (distinct (map :lane cs))))))
      (set
       (for [[ticket-id cs] by-ticket
             :when (in-progress? cs)
@@ -85,12 +94,13 @@
         (do
           (when-not (= run-id (get index ticket-id)) (update-held-result-index! assoc ticket-id run-id))
           (when-not (or (= run-id (get @held-result-notices ticket-id)) (ticket-problem ticket-id))
-            (swap! held-result-notices assoc ticket-id run-id)
-            (log! (str "holding " ticket-id ": latest run " run-id " already returned its result; not re-dispatching from In Progress"))
-            (try (append-note-once! ticket-id (str "結果返却済みの保留: run " run-id)
-                                    (str "結果返却済みの保留: run " run-id " は最新の run で、結果を返し終えているため、In Progress からは再実行しない。"
-                                         "受入なら Done、やり直しなら Ready（再依頼）へ Owner / helper で移す。"))
-                 (catch Exception e (log! (str "held-result note failed: " (.getMessage e))))))
+            (try
+              (let [{:keys [step reason]} (returned-result-step ticket-id run-id)]
+                (when (= :hold step)
+                  (log! (str "holding " ticket-id ": latest run " run-id " already returned its result; not re-dispatching from In Progress"))
+                  (note-held-result! ticket-id run-id reason)
+                  (swap! held-result-notices assoc ticket-id run-id)))
+              (catch Exception e (log! (str "held-result note failed: " (.getMessage e))))))
           ticket-id))))))
 
 (defn candidate-cards []
@@ -122,8 +132,13 @@
                  (when (and (not (duplicates ticket-id)) (not (cancelling ticket-id)) (or (nil? @only-ticket) (= @only-ticket ticket-id))
                             (not (ticket-problem ticket-id)))
                    (let [held? (and (= "in-progress" status) (held ticket-id))
+                         returned (when (and held? (not= (held-result-run ticket-id) (get @held-result-notices ticket-id)))
+                                    (try (returned-result-step ticket-id (held-result-run ticket-id))
+                                         (catch Exception e (log! (str "returned result of " ticket-id " not read: " (.getMessage e))) nil)))
                          pending? (pending-assignment-check? ticket-id)]
                      (cond
+                       ;; BOXP-1553 (spec R2): only the returned result is applied, without an agent.
+                       (= :apply (:step returned)) (assoc card :returned-result returned)
                        ;; BOXP-918 (codex review of arch#16000): a held result
                        ;; whose run left a start record (an interrupted run that
                        ;; returned its result) still gets the resume check, but

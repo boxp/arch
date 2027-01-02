@@ -1631,7 +1631,10 @@
             candidates (if hold-starts? [] (candidate-cards))
             new-candidates (resume-interrupted-first (vec (remove #(contains? in-flight-ids (:ticket-id %)) candidates)) in-flight-ids)
             {:keys [low? soft? free-bytes free-inode-percent] :as guard} (when (seq new-candidates) (disk-guard))
-            {:keys [start relief waiting]} (disk-guard-admit new-candidates guard)
+            ;; BOXP-1553: a returned result is applied without a workspace or an agent.
+            returned (filterv :returned-result new-candidates)
+            {:keys [start relief waiting]} (disk-guard-admit (vec (remove :returned-result new-candidates)) guard)
+            start (into returned start)
             _ (when low?
                 (log! (str "disk-guard: low free space free-bytes=" free-bytes
                            " free-inode-percent=" free-inode-percent " ; not starting " waiting " candidate(s)"
@@ -1748,7 +1751,7 @@
   (let [idx (.indexOf args flag)]
     (when (>= idx 0) (nth args (inc idx)))))
 
-(declare run-tests*!)
+(declare run-tests*! record-result-hold-event!)
 
 (defn run-tests! []
   ;; BOXP-270: the lifecycle self-tests below drive the real finish path, whose
@@ -1757,6 +1760,8 @@
   (with-redefs [root (let [dir (str (fs/create-temp-dir))] (constantly dir))
                 vault (let [dir (str (fs/create-temp-dir))] (constantly dir))
                 record-task-board-event! (fn [& _] nil)
+                record-result-hold-event! (fn [& _] nil)
+                record-task-board-event-strict! (fn [& _] nil)
                 record-ai-ops-event! (fn [& _] nil)
                 record-ai-ops-gate! (fn [& _] nil)
                 ;; The live quota snapshot must not decide whether self-test cards start.

@@ -292,9 +292,10 @@
 (defn drop-done-target!
   "Spec T6: on the exception paths (a failed completion is Blocked, a Board
   conflict is settled by the Owner) a Done committed by this run did not
-  happen: its target is removed (the chain stays)."
+  happen: its target is removed (the chain stays). The same for the Blocked
+  target of a returned result (BOXP-1553)."
   [ticket-id run-id]
-  (update-transition-record! ticket-id #(if (and (= run-id (get-in % [:run :run-id])) (= :done (get-in % [:apply :kind])))
+  (update-transition-record! ticket-id #(if (and (= run-id (get-in % [:run :run-id])) (#{:done :blocked} (get-in % [:apply :kind])))
                                           (dissoc % :apply)
                                           %)))
 
@@ -409,7 +410,7 @@
         (mark-run! ticket-id (:run-id record) :blocked
                    (merge (dissoc summary :status :updated-at) blocked-summary))))))
 
-(declare resume-done-hold-target!)
+(declare resume-done-hold-target! finish-result-copies!)
 (defn apply-resume-transition!
   "Write a committed transition (:apply of the record): card, ticket, summary,
   Notes, the Owner event, then finish the record in one write (spec T3). The
@@ -438,17 +439,27 @@
     (update-frontmatter! ticket-id (cond-> {:status status :assignee assignee :board_rev rev}
                                      closed (assoc :closed closed))))
   (finish-transition-writes! ticket-id record target)
+  (let [finish! (fn []
+                  ;; BOXP-1553 (spec R3): the note, the event and the summary a cut end still owed.
+                  (finish-result-copies! ticket-id (:run-id record) (:copies target))
+                  (finish-run-record! ticket-id (:run-id record)))]
   (if (= :done (:kind target))
     ;; Spec T6 (codex review of arch#16048): as on the normal end, the TODO
-    ;; gate is read again after the card and the ticket moved, and the record
-    ;; is finished inside that same lock. A required item that came in before
+    ;; gate is read again after the card and the ticket moved, and the Done
+    ;; is made final inside that same lock. A required item that came in before
     ;; it turns the Done into the held result.
-    (when-let [held (resume-done-hold-target! ticket-id (assoc record :apply target)
-                                              #(finish-run-record! ticket-id (:run-id record)))]
-      (when (= :held (:kind held))
-        (record-todo-gate-hold! ticket-id (:run-id record) (:todo held)))
-      (apply-resume-transition! ticket-id (assoc (dissoc record :apply) :apply held) held))
-    (finish-run-record! ticket-id (:run-id record))))
+    (if-let [held (resume-done-hold-target! ticket-id (assoc record :apply target)
+                                            #(update-transition-record!
+                                              ticket-id
+                                              (fn [rec] (cond-> rec
+                                                          (= (:run-id record) (get-in rec [:run :run-id]))
+                                                          (assoc-in [:apply :kind] :done-final)))))]
+      (do
+        (when (= :held (:kind held))
+          (record-todo-gate-hold! ticket-id (:run-id record) (:todo held)))
+        (apply-resume-transition! ticket-id (assoc (dissoc record :apply) :apply held) held))
+      (finish!))
+    (finish!))))
 
 (def test-end-block-plan-failures
   (atom (or (parse-long (or (System/getenv "CODEX_TASK_BOARD_TEST_FAIL_END_BLOCK_PLAN") "")) 0)))
@@ -801,6 +812,13 @@
           true)
 
       (= run-id (:run-id lock)) nil
+
+      ;; BOXP-1553 (spec R3): a returned Blocked that reached neither the card nor the
+      ;; ticket is judged again from the kept result (a TODO may have come in).
+      (and (= :blocked (:kind (:apply record))) (= (:seen (:apply record)) (resume-revisions ticket-id)))
+      (do (drop-done-target! ticket-id run-id)
+          (log! (str "not starting " ticket-id ": the Blocked of run " run-id " was not written yet; its result is judged again"))
+          true)
 
       ;; A transition decided by an earlier check but not fully written:
       ;; finish it as planned without judging again.

@@ -291,6 +291,7 @@
         (let [_lock (lock-channel! channel)] (with-inner-lock-hold :recheck f))))))
 (defn read-rechecks [] (read-edn-file (recheck-path) {}))
 (defn write-rechecks! [db]
+  (test-halt-point! "rechecks")
   (let [path (recheck-path) tmp (fs/path (fs/parent path) (str ".rechecks-" (random-uuid) ".tmp"))]
     (write-edn-file! tmp db)
     (fs/move tmp path {:replace-existing true :atomic-move true})))
@@ -316,24 +317,35 @@
        "; 連続=" (:chain r) "/" (recheck-max-chain)
        "; 取消は recheck-cancel または票の担当/レーン変更"))
 (defn save-recheck! [db ticket r]
-  (write-rechecks! (assoc db ticket r))
+  (when-not (= r (get db ticket)) (write-rechecks! (assoc db ticket r)))
   (update-frontmatter! ticket {:recheck_id (:id r) :recheck_at (:due r)
                                :recheck_assignee (:resume-assignee r) :recheck_state "pending"})
-  (append-note! ticket (recheck-note r))
+  (append-note-once! ticket (str "再確認予約: id=" (:id r) ";") (recheck-note r))
   r)
-(defn create-agent-recheck! [ticket run-id assignee rev message]
+(defn create-agent-recheck!
+  "The reservation of a Blocked an agent returned. BOXP-1553 (spec R3): repeated for the
+  same run after a stop, it finishes the one already saved. `now`: when the result was returned."
+  [ticket run-id assignee rev message & [now]]
   (with-recheck-lock
     (fn []
-      (let [db (read-rechecks) plan (recheck-plan (get db ticket) run-id (wait-reason-marker message)
-                                                   (recheck-at-marker message) (java.time.Instant/now))]
+      (let [db (read-rechecks) saved (get db ticket)
+            plan (recheck-plan saved run-id (wait-reason-marker message)
+                               (recheck-at-marker message) (or now (java.time.Instant/now)))]
         (if-let [note (:note plan)]
           (do (when (= :pending (:state (get db ticket)))
                 (write-rechecks! (assoc db ticket (assoc (get db ticket) :state :superseded :reason "new blocked transition")))
                 (update-frontmatter! ticket {:recheck_state "superseded"}))
-              (append-note! ticket note))
-          (save-recheck! db ticket (merge plan {:id (str "rc-" (random-uuid)) :ticket ticket
-                                               :resume-assignee assignee :board-rev rev :run-id run-id
-                                               :created-at (now-str) :state :pending})))))))
+              (append-note-once! ticket (str note " (run " run-id ")") (str note " (run " run-id ")")))
+          (if (and (= run-id (:run-id saved)) (= rev (:board-rev saved)))
+            (when (= :pending (:state saved)) (save-recheck! db ticket saved))
+            (save-recheck! db ticket (merge plan {:id (str "rc-" (random-uuid)) :ticket ticket
+                                                 :resume-assignee assignee :board-rev rev :run-id run-id
+                                                 :created-at (now-str) :state :pending}))))))))
+(defn reserve-agent-recheck! [ticket run-id assignee rev message & [now]]
+  (try (create-agent-recheck! ticket run-id assignee rev message now)
+       (catch Exception e
+         (log! (str "recheck reservation failed: " (.getMessage e)))
+         (try (append-note! ticket "再確認予約の保存に失敗しました。Owner 確認が必要") (catch Exception _ nil)))))
 (defn consume-recheck! [ticket rev run-id]
   (with-recheck-lock
     (fn []
@@ -1676,6 +1688,10 @@
   is written (BOXP-918), so a repeat finishes the same one."
   nil)
 
+(def ^:dynamic *result-returned-at*
+  "When the result being applied was returned, if an earlier runner was cut (BOXP-1553)."
+  nil)
+
 (defn block-ticket! [ticket-id run-id action result exit review-gate exception last-message]
   (when (record-blocked-transition! ticket-id run-id action result exit review-gate exception)
     ;; Keep the post-audit transition inside this boundary.  Otherwise a
@@ -1699,10 +1715,7 @@
         (update-frontmatter! ticket-id {:status "blocked" :assignee "boxp" :board_rev rev})
         (when (and (supported-assignee? resume-assignee) (= "agent-reported-blocked" (blocker-category result exit review-gate exception))
                    (or (nil? review-gate) (:ok? review-gate)))
-          (try (create-agent-recheck! ticket-id run-id resume-assignee rev last-message)
-               (catch Exception e
-                 (log! (str "recheck reservation failed: " (.getMessage e)))
-                 (try (append-note! ticket-id "再確認予約の保存に失敗しました。Owner 確認が必要") (catch Exception _ nil))))))
+          (reserve-agent-recheck! ticket-id run-id resume-assignee rev last-message *result-returned-at*)))
       ;; run-agent! records a zero-exit agent as succeeded before its result is
       ;; interpreted. Correct that provisional status only after the Blocked
       ;; transition itself has succeeded.

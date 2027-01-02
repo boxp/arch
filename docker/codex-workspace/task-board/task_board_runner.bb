@@ -30,6 +30,7 @@
                 "15-unreadable-tickets.bb"
                 "16-start-guard.bb"
                 "17-rollout-gate.bb"
+                "18-returned-result.bb"
   ]]
     (load-file (str (fs/path dir part)))))
 ;; BOXP-1246: end of ordered runner parts.
