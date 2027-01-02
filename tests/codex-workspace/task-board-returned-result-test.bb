@@ -40,6 +40,8 @@
 (def answer {"waiting" (str "作業した。\nTASK_BOARD_PROGRESS: 区分=進展; 段階=検証; 進展=a; 根拠=b; 次=c\nTASK_BOARD_WAIT_UNTIL: 2099-01-01T00:00:00Z\nTASK_BOARD_RESULT: waiting")
              "blocked" "TASK_BOARD_WAIT_REASON: owner-decision\nTASK_BOARD_RESULT: blocked"
              "done" "作業した。\nTASK_BOARD_PROGRESS: 区分=進展; 段階=配備; 進展=a; 根拠=b; 次=c\nTASK_BOARD_RESULT: done"})
+(def reserved "TASK_BOARD_WAIT_REASON: external-hold\nTASK_BOARD_RESULT: blocked")
+(def no-waiting-lane {"CODEX_TASK_BOARD_WAITING_LANE" "off" "CODEX_TASK_BOARD_BLOCKED_OWNER_ONLY" "off"})
 (defn soon [seconds] (str (.truncatedTo (.plusSeconds (java.time.Instant/now) seconds) java.time.temporal.ChronoUnit/SECONDS)))
 (defn waiting-until [at] (str "TASK_BOARD_WAIT_UNTIL: " at "\nTASK_BOARD_RESULT: waiting"))
 
@@ -200,19 +202,19 @@
     "TASK_BOARD_REVIEW_PR: none\nTASK_BOARD_RESULT: continue"))
 
 ;; ---- R3: killed right before the N-th durable write, once or again in the next Pod
-(defn kill-at! [env n]
-  (let [{:keys [killed?]} (ticks! env 1 {"CODEX_TASK_BOARD_TEST_HALT_AT_WRITE" (str n)})
+(defn kill-at! [env n & [env-vars]]
+  (let [{:keys [killed?]} (ticks! env 1 (merge env-vars {"CODEX_TASK_BOARD_TEST_HALT_AT_WRITE" (str n)}))
         lock (file env "root" "locks" (str id ".edn"))]
     ;; The killed Pod is gone: its lock is old by the time the next one looks.
     (when (fs/exists? lock)
       (spit lock (pr-str (assoc (edn/read-string (slurp lock)) :heartbeat-at "2027-01-01T00:01:00Z"))))
     killed?))
 
-(defn sweep [result]
+(defn sweep [result & [{:keys [message env-vars check] :or {message (answer result) check (fn [_ _])}}]]
   (let [writes (with-state (fn [env]
-                             (ticks! env 1 {"CODEX_TASK_BOARD_TEST_HALT_TRACE" (file env "trace")})
+                             (ticks! env 1 (merge env-vars {"CODEX_TASK_BOARD_TEST_HALT_TRACE" (file env "trace")}))
                              (str/split-lines (slurp (file env "trace"))))
-                 (answer result))
+                 message)
         stops (for [n (range 1 (inc (count writes))) again [nil (inc (mod n 6))]] [n again])]
     (println (str "sweep " result ": " (str/join ", " writes)))
     (doseq [part (partition-all 2 stops)]
@@ -220,15 +222,25 @@
             (mapv (fn [[n again]]
                     (future
                       (with-state (fn [env]
-                                    (is (kill-at! env n) (str result " " n ": killed"))
-                                    (when again (kill-at! env again))
-                                    (ticks! env 3)
-                                    (check-applied env result (str result ", killed before " (nth writes (dec n)) (when again (str " and again before write " again)))))
-                        (answer result))))
+                                    (is (kill-at! env n env-vars) (str result " " n ": killed"))
+                                    (when again (kill-at! env again env-vars))
+                                    (ticks! env 3 env-vars)
+                                    (let [label (str result ", killed before " (nth writes (dec n)) (when again (str " and again before write " again)))]
+                                      (check env label)
+                                      (check-applied env result label)))
+                        message)))
                   part)))))
 
 (deftest sweep-waiting (sweep "waiting"))
-(deftest sweep-blocked (sweep "blocked"))
+(deftest sweep-blocked
+  (sweep "blocked" {:check (fn [env label] (is (= 1 (times (:notes (look env)) #"再確認予約なし")) (str label ": the reservation is decided once")))}))
+(deftest sweep-blocked-with-a-recheck
+  (sweep "blocked" {:message reserved :env-vars no-waiting-lane
+                    :check (fn [env label]
+                             (let [s (look env) r (get (edn/read-string (slurp (file env "root" "recheck-reservations.edn"))) id)]
+                               (is (= [run :pending "claude-opus" (:rev s)] ((juxt :run-id :state :resume-assignee :board-rev) r)) (str label ": reserved"))
+                               (is (str/includes? (:notes s) (str "recheck_id: " (:id r))) (str label ": on the ticket"))
+                               (is (= 1 (times (:notes s) #"再確認予約: id=")) (str label ": noted once"))))}))
 (deftest sweep-done (sweep "done"))
 
 (let [only (set (map symbol *command-line-args*))

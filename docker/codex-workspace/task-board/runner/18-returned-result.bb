@@ -44,6 +44,10 @@
           "最終出力が最後まで残っていない"))
       :else "この担当の結果は続きの対象外")))
 
+(defn result-returned-at [ticket-id run-id]
+  (let [path (fs/path (run-dir ticket-id run-id) "last-message.md")]
+    (when (fs/exists? path) (.toInstant (fs/last-modified-time path)))))
+
 (defn returned-result-step
   "R1 for the In Progress card of a held run: {:step :apply ...} (finish it without an
   agent), {:step :check} (the resume check has something to settle first), {:step :wait}
@@ -83,7 +87,7 @@
           {:step :apply :run-id run-id :agent agent :start-rev start-rev :action action
            :result (result-marker message) :message message
            ;; A wait is judged at the time the result was returned (R2).
-           :returned-at (.toInstant (fs/last-modified-time message-path))})))))
+           :returned-at (result-returned-at ticket-id run-id)})))))
 
 (defn returned-result-current?
   "Read again under the ticket lock: R1 still gives the same plan."
@@ -130,20 +134,26 @@
   "The Blocked target of a result the agent returned, committed before it is written."
   [ticket-id {:keys [run-id agent action status exit result review-gate message revisions]}]
   (let [category (blocker-category result exit review-gate nil)
-        reason (run-blocker-reason ticket-id run-id result exit review-gate nil)]
+        reason (run-blocker-reason ticket-id run-id result exit review-gate nil)
+        rev (new-rev)]
     (merge revisions
-           {:kind :blocked :rev (new-rev) :status "blocked" :assignee "boxp" :event-from status
+           {:kind :blocked :rev rev :status "blocked" :assignee "boxp" :event-from status
             :blocked-summary {:result result :blocker-category category :blocker-reason reason
                               :wait-reason (wait-reason-marker message)}
             :note-marker (str "Blocked transition recorded: ticket=" ticket-id "; run=" run-id
                               "; transition-id=" ticket-id "/" run-id ";")
             :note (blocker-note ticket-id run-id action category reason)
-            :copies {:ai-ops {:agent agent :action action :from (ai-ops-run-lane status) :to "blocked" :status "blocked"
-                              :fields {:result result :exit_code exit}}}})))
+            :copies (cond-> {:ai-ops {:agent agent :action action :from (ai-ops-run-lane status) :to "blocked" :status "blocked"
+                                      :fields {:result result :exit_code exit}}}
+                      ;; The same condition as in `block-ticket!`.
+                      (and (supported-assignee? agent) (= "agent-reported-blocked" category))
+                      (assoc :recheck {:assignee agent :rev rev :message message}))})))
 
 (defn finish-result-copies!
   "Write the `:copies` of a committed target, each once. Called before the record is finished."
-  [ticket-id run-id {:keys [summary note-marker note event ai-ops]}]
+  [ticket-id run-id {:keys [summary note-marker note event ai-ops recheck]}]
+  (when-let [{:keys [assignee rev message]} recheck]
+    (reserve-agent-recheck! ticket-id run-id assignee rev message (result-returned-at ticket-id run-id)))
   (when note (append-note-once! ticket-id note-marker note))
   (when-let [[from to result] event] (record-task-board-event-strict! ticket-id run-id from to result))
   (when-let [{:keys [agent action from to status fields]} ai-ops]

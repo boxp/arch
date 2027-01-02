@@ -443,6 +443,7 @@
                                                nil))))]
                         (reset! end-block-planned planned)
                         (binding [*planned-block-rev* (:rev planned)
+                                  *result-returned-at* (:returned-at returned-result)
                                   *expect-revs* (cond (and assignment-block planned) (expected-revs planned)
                                                       (:seen assignment-block) (expected-revs assignment-block))]
                         (block-ticket! ticket-id run-id action result exit review-gate nil last-message)))
