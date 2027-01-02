@@ -5,7 +5,7 @@
 # one that shanghai-1..3 run. If the repository no longer has it, the build fails.
 
 # Tracked by the custom manager in renovate.json5 (no automerge).
-FIXED_KERNEL_VERSION="26.11.4"
+FIXED_KERNEL_VERSION="26.11.13"
 
 # Runs after customize-image.sh, once the Armbian repository is enabled and apt is updated.
 function post_armbian_repo_customize_image__fixed_kernel() {
