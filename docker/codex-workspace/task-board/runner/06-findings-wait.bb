@@ -291,6 +291,7 @@
         (let [_lock (lock-channel! channel)] (with-inner-lock-hold :recheck f))))))
 (defn read-rechecks [] (read-edn-file (recheck-path) {}))
 (defn write-rechecks! [db]
+  (test-halt-point! "rechecks")
   (let [path (recheck-path) tmp (fs/path (fs/parent path) (str ".rechecks-" (random-uuid) ".tmp"))]
     (write-edn-file! tmp db)
     (fs/move tmp path {:replace-existing true :atomic-move true})))

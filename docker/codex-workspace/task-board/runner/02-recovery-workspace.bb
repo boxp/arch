@@ -1,6 +1,8 @@
 
 (defn close-interrupted-lock! [ticket-id lock reason note]
-  (when-let [interrupted-run (:run-id lock)]
+  ;; BOXP-1553: the lock of a resume check is no run. A run directory made for it here
+  ;; would become the latest run and hide a returned result, which would then run again.
+  (when-let [interrupted-run (when-not (= :assignment-check (:action lock)) (:run-id lock))]
     (recover-localllm-write! ticket-id interrupted-run)
     (mark-run! ticket-id interrupted-run :interrupted
                {:reason reason
@@ -239,7 +241,9 @@
     (write-edn-file! path lock)
     lock))
 
-(defn acquire-lock! [ticket-id action lane]
+(defn acquire-lock!
+  "`run`: the id of an earlier run whose returned result is applied (BOXP-1553); a new one otherwise."
+  [ticket-id action lane & [run]]
   (with-owner-lock-guard
    (owner-id)
    (fn []
@@ -248,7 +252,7 @@
         ticket-id
         (fn []
          (let [path (lock-path ticket-id)
-               run (run-id)
+               run (or run (run-id))
                lock {:ticket ticket-id
                      :run-id run
                      :action action

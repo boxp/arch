@@ -97,7 +97,7 @@
     (reset! held-result-notices {})
     (reset! held-result-index-seeded? false)
     (try
-      (with-redefs [root (fn [] (str root-dir)) vault (fn [] (str vault-dir)) log! (fn [& _] nil)
+      (with-redefs [root (fn [] (str root-dir)) vault (fn [] (str vault-dir)) log! (fn [& _] nil) record-result-hold-event! (fn [& _] nil)
                     now (fn [] @clock)]
         (f {:vault vault-dir :root root-dir}))
       (finally (fs/delete-tree dir)))))

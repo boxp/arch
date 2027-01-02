@@ -1,17 +1,22 @@
 
-(defn process-card-inner! [{:keys [ticket-id lane status assignment-check-only?] :as card}]
-  (when-not (or (resume-assignment-gate! ticket-id lane) assignment-check-only?)
+(declare returned-result-current? begin-returned-result! returned-agent-run done-copies returned-block-target)
+;; `:returned-result` (BOXP-1553): the plan of `returned-result-step`. The run is over and
+;; only its end is done here, under its own run id: no start transition, no agent, and no
+;; hold that only an agent needs (usage limit, budget, stagnation review).
+(defn process-card-inner! [{:keys [ticket-id lane status assignment-check-only? returned-result] :as card}]
+  (when-not (or (and (not returned-result) (resume-assignment-gate! ticket-id lane)) assignment-check-only?)
   (let [fm (ticket-frontmatter ticket-id)
-        assignee (:assignee fm)
-        start-rev (:board_rev fm)
-        candidate (candidate-action card assignee)
+        assignee (if returned-result (:agent returned-result) (:assignee fm))
+        start-rev (if returned-result (:start-rev returned-result) (:board_rev fm))
+        candidate (if returned-result (:action returned-result) (candidate-action card assignee))
         ;; BOXP-369: once the cumulative gate-failure budget is spent, no
         ;; automatic run may start again, even when the card or assignee was
         ;; moved back.  Only an Owner `gate-budget-grant` reopens it.
         ticket-text (when (#{:implement :review-fix :blocked-retry} candidate)
                       (try (slurp (str (ticket-path ticket-id)))
                            (catch Exception _ nil)))
-        action (if (and (#{:implement :review-fix :blocked-retry} candidate)
+        action (if (and (not returned-result)
+                        (#{:implement :review-fix :blocked-retry} candidate)
                         (fs/exists? (gate-failure-budget-path))
                         (gate-budget-exhausted-for-ticket? ticket-id))
                  (do (log! (str "gate failure budget exhausted; not starting " ticket-id
@@ -21,16 +26,21 @@
                      (stop-exhausted-ticket! ticket-id candidate status assignee lane ticket-text)
                      nil)
                  candidate)
-        action (when-not (provider-quota-hold! ticket-id action assignee) action)
-        action (when-not (stagnation-review-hold! ticket-id action) action)]
+        action (when-not (and (not returned-result) (provider-quota-hold! ticket-id action assignee)) action)
+        action (when-not (and (not returned-result) (stagnation-review-hold! ticket-id action)) action)]
     (when action
       (let [effective-lane (if (#{"ready" "review" "blocked"} status) "In Progress" lane)
-            lock (when-let [lock (acquire-lock! ticket-id action effective-lane)]
+            lock (when-let [lock (acquire-lock! ticket-id action effective-lane (:run-id returned-result))]
                    ;; BOXP-369: the pre-check above is not atomic with the
                    ;; start; reserve under the budget lock before any
                    ;; lane/Notes transition and back out if it is refused.
                    ;; BOXP-826: first the resume check of an interrupted run.
                    (cond
+                     ;; Its start record and lock id are the run's own, read again under the lock.
+                     returned-result
+                     (if (and (start-state-current? card fm) (returned-result-current? ticket-id returned-result))
+                       lock
+                       (do (release-lock! ticket-id lock) nil))
                      (resume-assignment-check! ticket-id lock)
                      (do (release-lock! ticket-id lock) nil)
                      (not (start-state-current? card fm))
@@ -103,6 +113,9 @@
               (begin-lifecycle-commit!)
               (reset! committing? true)
               (try
+                (if returned-result
+                (begin-returned-result! ticket-id returned-result)
+                (do
                 ;; BOXP-996 (spec 15, codex review of arch#16091): the first
                 ;; write of the start is the ticket's in-progress status, made
                 ;; only while no wait request is pending under the ticket lock
@@ -135,7 +148,7 @@
                 ;; state transition for the aggregator).
                 (when (#{"ready" "review" "blocked"} status)
                   (record-ai-ops-event! ticket-id (:run-id lock) assignee action "lane-start"
-                                        {:event_type "lane.changed" :lane_from status :lane_to "in-progress"}))
+                                        {:event_type "lane.changed" :lane_from status :lane_to "in-progress"}))))
                 (finally
                   (end-run-start! ticket-id)
                   (reset! committing? false)
@@ -143,12 +156,14 @@
               ;; Do not start an agent the hook would only have to stop again
               ;; (a TERM after this check is covered by `register-agent-process!`).
               (ensure-not-shutting-down! "before agent start")
-              (let [agent-run (case action
+              (let [agent-run (if returned-result
+                              (returned-agent-run ticket-id returned-result effective-lane)
+                              (case action
                                 :docs-edit (run-localllm-docs! ticket-id action effective-lane lane assignee lock)
                                 :docs-groom (run-localllm-groom! ticket-id action effective-lane lane assignee lock)
                                 (if (= localllm-coder-assignee assignee)
                                   (run-localllm-coder! ticket-id action effective-lane assignee lock)
-                                  (run-agent! ticket-id action effective-lane assignee lock)))
+                                  (run-agent! ticket-id action effective-lane assignee lock))))
                     {:keys [exit result run-id dir last-message idle-timeout? shutdown?]} agent-run
                     _ (when shutdown?
                         ;; `run-agent!` already recorded the interrupted run.
@@ -375,7 +390,8 @@
                                         (#{"agent-reported-blocked" "wait-condition-invalid"}
                                          (blocker-category result exit review-gate nil))
                                         (or (nil? review-gate) (:ok? review-gate)))
-                                   (wait-result-plan (with-recheck-lock read-rechecks) ticket-id run-id result last-message (now))
+                                   (wait-result-plan (with-recheck-lock read-rechecks) ticket-id run-id result last-message
+                                                     (or (:returned-at returned-result) (now)))
                                    ;; BOXP-903 T1: a process failure retries with
                                    ;; the same assignee (after the limit's reset).
                                    (and (waiting-lane-enabled?) (not held?)
@@ -410,10 +426,24 @@
                   (binding [*wait-blocker* (cond (= ::wait-entry-failed entered)
                                                  {:category "wait-record-failed" :reason "待機記録の保存またはWaitingへの移動に失敗しました"}
                                                  :else (:block run-wait))]
-                  (if (let [planned (when assignment-block (plan-end-block! ticket-id run-id status assignment-block))]
+                  (if (let [planned (if assignment-block
+                                      (plan-end-block! ticket-id run-id status assignment-block)
+                                      ;; BOXP-1553 (spec R3): like a Done, the Blocked an agent returned is
+                                      ;; committed before the card and the ticket, so a stop after either
+                                      ;; write is finished (the Owner's event included) by the next lock.
+                                      (when (and (not held?) (zero? (long (or exit 1))) (:ok? review-gate) (#{"blocked" "waiting"} result))
+                                        (try (:apply (commit-transition!
+                                                      ticket-id run-id
+                                                      (returned-block-target ticket-id {:run-id run-id :agent assignee :action action :status status
+                                                                                        :exit exit :result result :review-gate review-gate :message last-message
+                                                                                        :revisions (plan-revisions ticket-id transition)})))
+                                             (catch Exception e
+                                               (log! (str "WARN: Blocked of " ticket-id " not committed to the transition record: "
+                                                          (sanitize-blocker-reason (.getMessage e))))
+                                               nil))))]
                         (reset! end-block-planned planned)
                         (binding [*planned-block-rev* (:rev planned)
-                                  *expect-revs* (cond planned (expected-revs planned)
+                                  *expect-revs* (cond (and assignment-block planned) (expected-revs planned)
                                                       (:seen assignment-block) (expected-revs assignment-block))]
                         (block-ticket! ticket-id run-id action result exit review-gate nil last-message)))
                     ;; Same re-read as Done: a required item added while the card was
@@ -423,7 +453,9 @@
                           recheck (when latest ((resolve 'task-board-todos/gate-decision)
                                                 {:view latest :start-rev (:rev start-todo) :result "blocked"}))]
                       (if (:hold? recheck)
-                        (let [gate (consume-todo-hold! ticket-id run-id review-gate)
+                        (let [_ (drop-done-target! ticket-id run-id)
+                              _ (reset! end-block-planned nil)
+                              gate (consume-todo-hold! ticket-id run-id review-gate)
                               exhausted? (:continuation-exhausted? gate)
                               final (if exhausted? "blocked" "ready")
                               final-result (if exhausted? result "continue")
@@ -489,7 +521,9 @@
                     (when (= "done" next-status)
                       (try (commit-transition! ticket-id run-id
                                                (merge {:kind :done :rev rev :status "done" :assignee next-assignee
-                                                       :closed (today) :clear-chain? true}
+                                                       :closed (today) :clear-chain? true
+                                                       :copies (done-copies {:run-id run-id :agent assignee :action action :status status
+                                                                             :exit exit :review-gate review-gate :message last-message})}
                                                       (plan-revisions ticket-id transition)))
                            (catch Exception e
                              (log! (str "WARN: Done of " ticket-id " not committed to the transition record; the chain is kept: "
